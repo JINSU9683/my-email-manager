@@ -1,0 +1,243 @@
+"""한 작업 스레드가 영속 빌드 큐를 차례로 실행한다. SQLite 연결은 스레드마다 따로 연다."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
+from typing import Any, TypeVar
+
+from mailmgr.app.assembly import gateway, handlers
+from mailmgr.app.config import Settings
+from mailmgr.core.jobs import JobHandler, JobRunner, JobState
+from mailmgr.core.store import Store, now_utc
+from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
+from mailmgr.features.ingestion.com_job import COM_CAPTURE, ComCaptureJob
+from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob
+from mailmgr.features.search.service import clear_index
+
+PIPELINE = (
+    "ingestion.normalize",
+    "triage.classify",
+    "attachments.extract",
+    "interpretation.files",
+    "interpretation.mails",
+    "ingestion.okf_render",
+    "search.index",
+)
+Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
+T = TypeVar("T")
+
+
+def default_handlers(store: Store, settings: Settings) -> Mapping[str, JobHandler]:
+    result = dict(handlers(store, settings, gateway(settings)))
+
+    def open_mailbox() -> tuple[Any, Callable[[], None]]:
+        session = connect_outlook(True)
+        return session.mailbox(), session.close
+
+    result[PST_CAPTURE] = PstCaptureJob(store.blobs)
+    result[COM_CAPTURE] = ComCaptureJob(store.blobs, open_mailbox)
+    return result
+
+
+def enqueue(
+    store: Store,
+    kind: str,
+    source_ids: Sequence[int] | None = None,
+    *,
+    steps: Sequence[tuple[str, dict[str, Any]]] | None = None,
+    params: dict[str, Any] | None = None,
+) -> int:
+    if kind not in {"initial", "pst_add", "retry", "rebuild_index"}:
+        raise ValueError("지원하지 않는 빌드 종류")
+    if steps is None:
+        steps = []
+        if kind != "rebuild_index":
+            for row in store.writer.execute(
+                "SELECT id, kind FROM source WHERE status != 'unregistered' ORDER BY id"
+            ):
+                if source_ids is not None and row["id"] not in source_ids:
+                    continue
+                if row["kind"] == "pst":
+                    steps.append((PST_CAPTURE, {"source_id": row["id"]}))
+            for row in store.writer.execute(
+                "SELECT DISTINCT s.id FROM source s JOIN folder f ON f.source_id=s.id"
+                " WHERE s.kind='outlook' AND s.status='active' AND f.watched=1 ORDER BY s.id"
+            ):
+                steps.append(
+                    (COM_CAPTURE, {"source_id": row["id"], "mode": "full", "fetch_limit": 2147483647})
+                )
+            steps.extend((name, {}) for name in PIPELINE)
+        else:
+            steps.append(("search.index", {}))
+    with store.batch() as conn:
+        bid = conn.execute(
+            "INSERT INTO build(kind,state,params,created_at) VALUES (?,'queued',?,?)",
+            (kind, json.dumps(params or {}), now_utc()),
+        ).lastrowid
+        if bid is None:
+            raise RuntimeError("빌드 번호를 받지 못했습니다")
+        for seq, (name, arguments) in enumerate(steps):
+            conn.execute(
+                "INSERT INTO build_step(build_id,seq,kind,params) VALUES (?,?,?,?)",
+                (bid, seq, name, json.dumps(arguments)),
+            )
+    return bid
+
+
+def resume(store: Store, bid: int) -> None:
+    with store.batch() as conn:
+        row = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+        if row is None:
+            raise LookupError("빌드를 찾을 수 없습니다")
+        if row[0] not in {"paused", "failed"}:
+            raise ValueError("일시정지 또는 실패한 빌드만 재개할 수 있습니다")
+        conn.execute("UPDATE build SET state='queued', error=NULL WHERE id=?", (bid,))
+
+
+class BuildWorker:
+    def __init__(self, settings: Settings, factory: Factory = default_handlers) -> None:
+        self.settings, self.factory = settings, factory
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._pauses: set[int] = set()
+        self._guard = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._commands: queue.Queue[Callable[[Store], None]] = queue.Queue()
+
+    def execute(self, action: Callable[[Store], T]) -> Future[T]:
+        """묶음 경계에서 실행한다. HTTP 루프가 긴 SQLite 쓰기 잠금을 기다리며 멈추지 않게 한다."""
+        future: Future[T] = Future()
+
+        def command(store: Store) -> None:
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(action(store))
+                except Exception as exc:
+                    future.set_exception(exc)
+
+        self._commands.put(command)
+        self.wake()
+        return future
+
+    def _drain(self, store: Store) -> None:
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except queue.Empty:
+                break
+            command(store)
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="mailmgr-build", daemon=False)
+        self._thread.start()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def pause(self, bid: int) -> None:
+        # 묶음이 DB 쓰기 잠금을 갖고 있어도 즉시 멈춤 요청을 받을 수 있다.
+        with self._guard:
+            self._pauses.add(bid)
+        self.wake()
+
+    def clear_pause(self, bid: int) -> None:
+        with self._guard:
+            self._pauses.discard(bid)
+
+    def close(self) -> None:
+        self._stop.set()
+        self.wake()
+        if self._thread is not None:
+            self._thread.join()
+
+    def _requested(self, bid: int) -> bool:
+        with self._guard:
+            return self._stop.is_set() or bid in self._pauses
+
+    def _loop(self) -> None:
+        store = Store(self.settings.data_dir)
+        try:
+            while not self._stop.is_set():
+                self._wake.clear()
+                self._drain(store)
+                if not self.run_next(store):
+                    self._wake.wait(1)
+        finally:
+            store.close()
+
+    def run_next(self, store: Store) -> bool:
+        row = store.writer.execute(
+            "SELECT * FROM build WHERE state IN ('running','queued')"
+            " ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return False
+        bid = int(row["id"])
+        jobs: Mapping[str, JobHandler] = {}
+        try:
+            with store.batch() as conn:
+                conn.execute("UPDATE build SET state='running' WHERE id=?", (bid,))
+                if row["kind"] == "rebuild_index" and not row["prepared"]:
+                    clear_index(conn)
+                    conn.execute("DELETE FROM setting WHERE key IN ('embedding.model','embedding.dim')")
+                    conn.execute(
+                        "INSERT INTO setting VALUES ('embedding.model', ?)",
+                        (json.dumps(json.loads(row["params"])["model"]),),
+                    )
+                    conn.execute("UPDATE build SET prepared=1 WHERE id=?", (bid,))
+            jobs = self.factory(store, self.settings)
+            runner = JobRunner(store, jobs)
+            for step in store.writer.execute(
+                "SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)
+            ).fetchall():
+                if self._boundary(store, bid):
+                    self._paused(store, bid)
+                    return True
+                jid = step["job_id"]
+                if jid is None:
+                    jid = runner.submit(step["kind"], json.loads(step["params"]))
+                    with store.batch() as conn:
+                        conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
+                state = runner.run(jid, stop_requested=lambda: self._boundary(store, bid))
+                if state == JobState.PAUSED:
+                    self._paused(store, bid)
+                    return True
+                if state == JobState.FAILED:
+                    with store.batch() as conn:
+                        conn.execute(
+                            "UPDATE build SET state='failed',error=? WHERE id=?",
+                            ("단계 실행에 실패했습니다. 연결과 원천을 확인한 뒤 다시 시도하세요.", bid),
+                        )
+                    return True
+            with store.batch() as conn:
+                conn.execute(
+                    "UPDATE build SET state='done',finished_at=?,error=NULL WHERE id=?", (now_utc(), bid)
+                )
+        except Exception:
+            with store.batch() as conn:
+                conn.execute(
+                    "UPDATE build SET state='failed',error=? WHERE id=?",
+                    ("빌드를 시작하지 못했습니다. 설정과 원천을 확인하세요.", bid),
+                )
+        finally:
+            for handler in jobs.values():
+                close = getattr(handler, "close", None)
+                if close:
+                    close()
+        return True
+
+    def _boundary(self, store: Store, bid: int) -> bool:
+        self._drain(store)
+        return self._requested(bid)
+
+    def _paused(self, store: Store, bid: int) -> None:
+        # 정상 서버 종료도 재기동 때 자동으로 이어 하도록 running을 유지한다.
+        with store.batch() as conn:
+            conn.execute(
+                "UPDATE build SET state=? WHERE id=?", ("running" if self._stop.is_set() else "paused", bid)
+            )

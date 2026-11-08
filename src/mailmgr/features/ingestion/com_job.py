@@ -61,8 +61,13 @@ def register_outlook(conn: sqlite3.Connection, mailbox: Mailbox, folders: Sequen
         source_id = _rowid(cur)
     else:
         source_id = int(row["id"])
+        conn.execute("UPDATE source SET status='active' WHERE id=?", (source_id,))
+    conn.execute("UPDATE folder SET watched=0 WHERE source_id=?", (source_id,))
     for f in folders:
         upsert_folder(conn, source_id, f.entry_id, f.path)
+        conn.execute(
+            "UPDATE folder SET watched=1 WHERE source_id=? AND folder_key=?", (source_id, f.entry_id)
+        )
     return source_id
 
 

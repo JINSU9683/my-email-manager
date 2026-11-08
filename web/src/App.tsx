@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { DecisionsView, ExcludedView } from './triage.tsx'
+import { SettingsView, SetupWizard, SourcesView, type Setup } from './build.tsx'
+import { request } from './http.ts'
 
 type Health = { status: string; version: string }
 
@@ -11,6 +13,8 @@ const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제
 const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded' }
 
 export default function App() {
+  const [setup, setSetup] = useState<Setup | null>(null)
+  const loadSetup = async () => { setSetup(await request<Setup>('/setup')) }
   const [health, setHealth] = useState<Health | null>(null)
   const [error, setError] = useState(false)
   const [tab, setTab] = useState<Tab>(HASH[window.location.hash] ?? '초기 구축')
@@ -20,6 +24,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    void request<Setup>('/setup').then(setSetup).catch(() => setError(true))
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
       .then((data: Health) => setHealth(data))
@@ -38,7 +43,7 @@ export default function App() {
               className={name === tab ? 'tab active' : 'tab'}
               onClick={() => choose(name)}
             >
-              {name}
+              {name === '초기 구축' && setup?.completed ? '메일 원천' : name}
             </button>
           ))}
         </nav>
@@ -47,14 +52,12 @@ export default function App() {
         </span>
       </header>
       <main>
-        <h2>{tab}</h2>
+        <h2>{tab === '초기 구축' && setup?.completed ? '메일 원천' : tab}</h2>
         {tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '제외함' ? (
           <ExcludedView />
-        ) : (
-          <p className="muted">이 화면은 아직 준비 중입니다.</p>
-        )}
+        ) : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
       </main>
     </div>
   )

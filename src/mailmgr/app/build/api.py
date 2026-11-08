@@ -1,0 +1,512 @@
+"""초기 구축 API. DB를 쓰는 엔드포인트는 연결을 만든 이벤트 루프 스레드에서 실행한다."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field, SecretStr
+
+from mailmgr.app.assembly import gateway
+from mailmgr.app.build.dialogs import browse_pst
+from mailmgr.app.build.env import inspect_environment
+from mailmgr.app.build.models import ModelDownloads, cached_model, candidates, validate_model
+from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
+from mailmgr.app.build.worker import BuildWorker, enqueue, resume
+from mailmgr.app.config import Settings
+from mailmgr.core.llm import (
+    DataClass,
+    Endpoint,
+    EndpointKind,
+    WindowsCredentialStore,
+    load_endpoint,
+    save_endpoint,
+)
+from mailmgr.core.store import Store, now_utc
+from mailmgr.features.ingestion.sources import unregister_source
+
+
+def get_setting(store: Store, key: str) -> Any:
+    row = store.writer.execute("SELECT value FROM setting WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def set_setting(store: Store, key: str, value: Any) -> None:
+    with store.batch() as conn:
+        conn.execute(
+            "INSERT INTO setting VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value)),
+        )
+
+
+def locked(store: Store) -> bool:
+    return get_setting(store, "embedding.dim") is not None
+
+
+def busy(store: Store) -> bool:
+    return (
+        store.writer.execute("SELECT 1 FROM build WHERE state IN ('running','queued','paused')").fetchone()
+        is not None
+    )
+
+
+def require_idle(store: Store) -> None:
+    if busy(store):
+        raise HTTPException(409, "진행 중이거나 일시정지한 빌드를 마친 뒤 설정을 바꾸세요")
+
+
+class ModelIn(BaseModel):
+    model: str = Field(min_length=1, max_length=2000)
+    for_rebuild: bool = False
+
+
+class EndpointIn(BaseModel):
+    name: str = Field(pattern=r"^[\w-]{1,64}$")
+    kind: Literal["openai", "anthropic"] = "openai"
+    base_url: str = Field(max_length=2000)
+    allowed: list[DataClass] = Field(default_factory=lambda: [DataClass.PUBLIC])
+    api_key: SecretStr | None = None
+
+
+class TestIn(BaseModel):
+    model: str = Field(default="gemma4:e4b", min_length=1, max_length=200)
+
+
+class PstsIn(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=100)
+
+
+class FolderIn(BaseModel):
+    entry_id: str = Field(min_length=1, max_length=4096)
+    store_id: str = Field(min_length=1, max_length=4096)
+    path: str = Field(default="", max_length=2000)
+
+
+class OutlookIn(BaseModel):
+    folders: list[FolderIn] = Field(min_length=1, max_length=1000)
+
+
+class BuildIn(BaseModel):
+    kind: Literal["initial", "pst_add"] = "initial"
+    source_ids: list[int] | None = Field(default=None, min_length=1)
+
+
+class RetryIn(BaseModel):
+    step_id: int | None = None
+
+
+class RebuildIn(BaseModel):
+    confirmed: Literal[True]
+    model: str = Field(min_length=1, max_length=2000)
+
+
+def build_status(store: Store, bid: int) -> dict[str, Any]:
+    row = store.writer.execute("SELECT * FROM build WHERE id=?", (bid,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "빌드를 찾을 수 없습니다")
+    steps = [
+        dict(r)
+        for r in store.writer.execute(
+            "SELECT s.id,s.seq,s.kind,s.params,s.job_id,j.state,j.progress_done,j.progress_total,"
+            " (SELECT COUNT(*) FROM job_failure f WHERE f.job_id=s.job_id AND f.resolved=0) AS failures"
+            " FROM build_step s LEFT JOIN job j ON j.id=s.job_id WHERE s.build_id=? ORDER BY s.seq",
+            (bid,),
+        )
+    ]
+    for step in steps:
+        args = json.loads(step.pop("params"))
+        source = store.writer.execute(
+            "SELECT display_name FROM source WHERE id=?", (args.get("source_id"),)
+        ).fetchone()
+        step["source_name"] = source[0] if source else None
+    return {
+        "id": bid,
+        "kind": row["kind"],
+        "state": row["state"],
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "steps": steps,
+    }
+
+
+def make_router(
+    get_store: Callable[[], Store],
+    get_worker: Callable[[], BuildWorker],
+    downloads: ModelDownloads,
+    settings: Settings,
+) -> APIRouter:
+    r = APIRouter(prefix="/api", tags=["build"])
+
+    async def submit(kind: str, ids: list[int] | None = None, **kwargs: Any) -> dict[str, Any]:
+        bid = await asyncio.wrap_future(
+            get_worker().execute(lambda store: enqueue(store, kind, ids, **kwargs))
+        )
+        return {"id": bid}
+
+    @r.get("/setup")
+    async def setup() -> dict[str, Any]:
+        store = get_store()
+        model = get_setting(store, "embedding.model")
+        model_ready = bool(model) and await asyncio.to_thread(cached_model, model)
+        done = store.writer.execute("SELECT 1 FROM build WHERE kind='initial' AND state='done'").fetchone()
+        if done:
+            step = 6
+        elif store.writer.execute("SELECT 1 FROM build WHERE kind='initial'").fetchone():
+            step = 5
+        elif get_setting(store, "setup.ollama_tested"):
+            step = 4
+        elif model_ready:
+            step = 3
+        else:
+            step = 2 if model else 1
+        return {
+            "completed": bool(get_setting(store, "setup.completed_at")),
+            "current_step": step,
+            "embedding_model": model,
+            "model_locked": locked(store),
+            "data_dir": str(settings.data_dir),
+            "ollama_tested": bool(get_setting(store, "setup.ollama_tested")),
+        }
+
+    @r.get("/setup/env")
+    async def environment() -> dict[str, Any]:
+        ep = load_endpoint(get_store().writer, "ollama")
+        return await asyncio.to_thread(inspect_environment, settings.data_dir, ep.base_url)
+
+    @r.get("/embedding/candidates")
+    async def embedding_candidates() -> dict[str, Any]:
+        return {"items": await asyncio.to_thread(candidates)}
+
+    @r.post("/embedding/select")
+    async def select_model(body: ModelIn) -> dict[str, Any]:
+        store = get_store()
+        if not body.for_rebuild:
+            if locked(store):
+                raise HTTPException(409, "임베딩 모델이 고정되었습니다. 검색 색인 다시 만들기를 사용하세요")
+            require_idle(store)
+        try:
+            result = await asyncio.to_thread(downloads.select, body.model)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not body.for_rebuild:
+            require_idle(store)
+            if locked(store):
+                raise HTTPException(409, "임베딩 모델이 고정되었습니다")
+            set_setting(store, "embedding.model", result["model"])
+        return result
+
+    @r.get("/embedding/download")
+    async def download_status() -> dict[str, Any]:
+        result = downloads.status()
+        if result["state"] == "idle":
+            model = get_setting(get_store(), "embedding.model")
+            if model:
+                result.update(
+                    model=model, state="ready" if await asyncio.to_thread(cached_model, model) else "idle"
+                )
+        return result
+
+    @r.get("/llm/endpoints")
+    async def endpoints() -> dict[str, Any]:
+        return {
+            "items": [
+                {
+                    "name": row["name"],
+                    "kind": row["kind"],
+                    "base_url": row["base_url"],
+                    "allowed": json.loads(row["allowed"]),
+                    "has_key": bool(row["credential_name"]),
+                }
+                for row in get_store().writer.execute("SELECT * FROM llm_endpoint ORDER BY name")
+            ]
+        }
+
+    @r.post("/llm/endpoints")
+    async def endpoint_save(body: EndpointIn) -> dict[str, str]:
+        require_idle(get_store())
+        try:
+            parts = urlsplit(body.base_url)
+        except ValueError as exc:
+            raise HTTPException(400, "올바른 HTTP(S) 주소를 입력하세요") from exc
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username
+            or parts.password
+            or parts.query
+            or parts.fragment
+        ):
+            raise HTTPException(400, "키나 인증 정보가 없는 HTTP(S) 주소를 입력하세요")
+        if DataClass.PUBLIC not in body.allowed:
+            raise HTTPException(400, "연결 시험을 위해 public 등급이 필요합니다")
+        if body.name == "ollama" and (
+            body.kind != "openai" or parts.hostname not in {"127.0.0.1", "localhost", "::1"}
+        ):
+            raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
+        store = get_store()
+        old = store.writer.execute(
+            "SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,)
+        ).fetchone()
+        credential = old[0] if old else None
+        if body.api_key is not None:
+            try:
+                WindowsCredentialStore().set(body.name, body.api_key.get_secret_value())
+            except Exception as exc:
+                raise HTTPException(400, "Windows 자격 증명 관리자에 키를 저장하지 못했습니다") from exc
+            credential = body.name
+        with store.batch() as conn:
+            save_endpoint(
+                conn,
+                Endpoint(
+                    body.name,
+                    EndpointKind(body.kind),
+                    body.base_url.rstrip("/"),
+                    frozenset(body.allowed),
+                    credential,
+                ),
+            )
+            if body.name == "ollama":
+                conn.execute("DELETE FROM setting WHERE key='setup.ollama_tested'")
+        return {"status": "ok"}
+
+    @r.post("/llm/endpoints/{name}/test")
+    async def endpoint_test(name: str, body: TestIn) -> dict[str, Any]:
+        require_idle(get_store())
+        try:
+            ep = load_endpoint(get_store().writer, name)
+        except KeyError as exc:
+            raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
+        if ep.kind == EndpointKind.CODEX_EXEC:
+            raise HTTPException(400, "이 화면에서는 OpenAI 호환 또는 Claude 방식 연결을 사용하세요")
+        try:
+            ok, seconds, _ = await asyncio.to_thread(gateway(settings).test_endpoint, ep, body.model)
+        except Exception:
+            ok, seconds = False, 0.0
+        # provider의 오류·응답에는 키가 반사될 수 있어 원문을 돌려주지 않는다.
+        if name == "ollama":
+            require_idle(get_store())
+            set_setting(get_store(), "setup.ollama_tested", ok)
+        return {
+            "ok": ok,
+            "seconds": seconds,
+            "detail": "연결 성공" if ok else "연결 실패. 주소·모델·자격 증명을 확인하세요.",
+        }
+
+    @r.get("/sources")
+    async def sources() -> dict[str, Any]:
+        return {
+            "items": [
+                dict(row)
+                for row in get_store().writer.execute(
+                    "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
+                    " WHERE c.source_id=s.id) AS mail_count,"
+                    " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1) AS folder_count"
+                    " FROM source s ORDER BY s.id"
+                )
+            ]
+        }
+
+    @r.post("/sources/pst")
+    async def pst_add(body: PstsIn) -> dict[str, Any]:
+        def add(store: Store) -> dict[str, Any]:
+            items = add_psts(settings.data_dir, body.paths)
+            result: dict[str, Any] = {"items": items}
+            ids = list(dict.fromkeys(item["id"] for item in items if "id" in item))
+            initial_started = store.writer.execute("SELECT 1 FROM build WHERE kind='initial'").fetchone()
+            if ids and (get_setting(store, "setup.completed_at") or initial_started):
+                result["build"] = {"id": enqueue(store, "pst_add", ids)}
+            return result
+
+        return await asyncio.wrap_future(get_worker().execute(add))
+
+    @r.post("/sources/pst/browse")
+    async def pst_browse() -> dict[str, Any]:
+        try:
+            return {"paths": await asyncio.to_thread(browse_pst)}
+        except Exception as exc:
+            raise HTTPException(400, "파일 열기 창을 띄우지 못했습니다. 경로를 직접 입력하세요") from exc
+
+    @r.post("/sources/{source_id}/unregister")
+    async def unregister(source_id: int) -> dict[str, str]:
+        store = get_store()
+        require_idle(store)
+        try:
+            with store.batch() as conn:
+                unregister_source(conn, source_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"status": "ok"}
+
+    @r.post("/outlook/folders")
+    async def folders() -> dict[str, Any]:
+        try:
+            return {"items": await asyncio.to_thread(outlook_folders)}
+        except Exception as exc:
+            raise HTTPException(
+                400, "Outlook 폴더를 읽지 못했습니다. Outlook 설치와 프로필을 확인하세요"
+            ) from exc
+
+    @r.post("/sources/outlook")
+    async def outlook_add(body: OutlookIn) -> dict[str, Any]:
+        require_idle(get_store())
+        try:
+            ids = await asyncio.to_thread(
+                add_outlook, settings.data_dir, [f.model_dump() for f in body.folders]
+            )
+        except Exception as exc:
+            raise HTTPException(400, "Outlook 감시 폴더를 등록하지 못했습니다") from exc
+        return {"source_ids": ids}
+
+    @r.post("/builds")
+    async def build_start(body: BuildIn) -> dict[str, Any]:
+        store = get_store()
+        if body.kind == "pst_add" and not get_setting(store, "setup.completed_at"):
+            raise HTTPException(409, "초기 구축을 먼저 완료하세요")
+        if body.kind == "initial":
+            require_idle(store)
+            if get_setting(store, "setup.completed_at"):
+                raise HTTPException(409, "이미 구축을 완료했습니다")
+            model = get_setting(store, "embedding.model")
+            if not model or not await asyncio.to_thread(cached_model, model):
+                raise HTTPException(409, "임베딩 모델을 먼저 준비하세요")
+            if not get_setting(store, "setup.ollama_tested"):
+                raise HTTPException(409, "로컬 Ollama 연결 시험에 먼저 성공해야 합니다")
+        if not store.writer.execute("SELECT 1 FROM source WHERE status!='unregistered'").fetchone():
+            raise HTTPException(409, "메일 원천을 먼저 등록하세요")
+        if body.source_ids:
+            for sid in body.source_ids:
+                if not store.writer.execute(
+                    "SELECT 1 FROM source WHERE id=? AND status!='unregistered'", (sid,)
+                ).fetchone():
+                    raise HTTPException(400, "등록된 원천을 선택하세요")
+        return await submit(body.kind, body.source_ids)
+
+    @r.get("/builds/current")
+    async def current() -> dict[str, Any]:
+        store = get_store()
+        rows = store.writer.execute(
+            "SELECT id FROM build ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1"
+            " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
+        ).fetchall()
+        items = [build_status(store, row[0]) for row in rows]
+        return {"current": items[0] if items else None, "items": items}
+
+    @r.post("/builds/{bid}/pause")
+    async def pause(bid: int) -> dict[str, str]:
+        store = get_store()
+        row = store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "빌드를 찾을 수 없습니다")
+        if row[0] not in {"queued", "running"}:
+            raise HTTPException(409, "진행 중인 빌드만 일시정지할 수 있습니다")
+        get_worker().pause(bid)
+        return {"status": "requested"}
+
+    @r.post("/builds/{bid}/resume")
+    async def resume_build(bid: int) -> dict[str, str]:
+        try:
+            get_worker().clear_pause(bid)
+            await asyncio.wrap_future(get_worker().execute(lambda store: resume(store, bid)))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        get_worker().wake()
+        return {"status": "ok"}
+
+    @r.get("/builds/{bid}/failures")
+    async def failures(bid: int) -> dict[str, Any]:
+        store = get_store()
+        build_status(store, bid)
+        items = []
+        for row in store.writer.execute(
+            "SELECT f.id,f.item_ref,f.stage,f.attempts,s.id AS step_id,s.kind FROM build_step s"
+            " JOIN job_failure f ON f.job_id=s.job_id WHERE s.build_id=? AND f.resolved=0"
+            " ORDER BY s.seq,f.id",
+            (bid,),
+        ):
+            item = dict(row)
+            ref = row["item_ref"]
+            title = None
+            if ref.startswith("mail:") and ref[5:].isdigit():
+                got = store.writer.execute("SELECT subject FROM mail WHERE id=?", (int(ref[5:]),)).fetchone()
+                title = got[0] if got else None
+            elif ref.startswith("pst:"):
+                parts = ref.split(":")
+                src = store.writer.execute(
+                    "SELECT display_name FROM source WHERE id=?", (parts[1],)
+                ).fetchone()
+                folder = store.writer.execute(
+                    "SELECT path FROM folder WHERE source_id=? AND folder_key=?", (parts[1], parts[2])
+                ).fetchone()
+                title = (
+                    f"{src[0] if src else 'PST'} · {folder[0] if folder else parts[2]}"
+                    f" · 메일 {int(parts[3]) + 1}"
+                )
+            else:
+                h = ref.rsplit(":", 1)[-1]
+                got = store.writer.execute(
+                    "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY id LIMIT 1", (h,)
+                ).fetchone()
+                title = got[0] if got else "본문 이미지"
+            item.update(label=title or "제목 없는 메일", error="항목을 처리하지 못했습니다. 다시 시도하세요.")
+            items.append(item)
+        return {"items": items}
+
+    @r.post("/builds/{bid}/retry")
+    async def retry_build(bid: int, body: RetryIn) -> dict[str, Any]:
+        store = get_store()
+        build = build_status(store, bid)
+        if build["state"] not in {"done", "failed"}:
+            raise HTTPException(409, "빌드가 끝난 뒤 다시 시도하세요")
+        steps = []
+        for step in store.writer.execute("SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)):
+            if body.step_id is not None and step["id"] != body.step_id:
+                continue
+            if store.writer.execute(
+                "SELECT 1 FROM job_failure WHERE job_id=? AND resolved=0", (step["job_id"],)
+            ).fetchone():
+                params = json.loads(step["params"])
+                params.update(retry_failed=True, retry_job_id=step["job_id"])
+                steps.append((step["kind"], params))
+        if not steps:
+            if build["state"] == "failed":
+                get_worker().clear_pause(bid)
+                await asyncio.wrap_future(
+                    get_worker().execute(lambda worker_store: resume(worker_store, bid))
+                )
+                get_worker().wake()
+                return {"id": bid}
+            raise HTTPException(409, "다시 시도할 실패 항목이 없습니다")
+        return await submit("retry", steps=steps)
+
+    @r.post("/setup/complete")
+    async def complete() -> dict[str, str]:
+        store = get_store()
+        if not store.writer.execute("SELECT 1 FROM build WHERE kind='initial' AND state='done'").fetchone():
+            raise HTTPException(409, "초기 적재를 먼저 완료하세요")
+        await asyncio.wrap_future(
+            get_worker().execute(
+                lambda worker_store: set_setting(worker_store, "setup.completed_at", now_utc())
+            )
+        )
+        return {"status": "ok"}
+
+    @r.post("/index/rebuild")
+    async def rebuild(body: RebuildIn) -> dict[str, Any]:
+        store = get_store()
+        require_idle(store)
+        try:
+            model = await asyncio.to_thread(validate_model, body.model)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not await asyncio.to_thread(cached_model, model):
+            raise HTTPException(409, "새 임베딩 모델을 먼저 준비하세요")
+        require_idle(store)
+        return await submit("rebuild_index", params={"model": model})
+
+    return r

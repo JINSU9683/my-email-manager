@@ -15,6 +15,8 @@ last_verified: 2026-11-08
 |---|---|---|---|---|---|
 | KURE-v3 | 기본 임베딩 | 1.1B, 2048차원(1024로 축소 저장) | 0.8027 | Apache-2.0 표기, 직접 상위 모델은 OpenMDW-1.1 | [HF](https://huggingface.co/nlpai-lab/KURE-v3), [상위: Nemotron-3-Embed-1B](https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16), [기반: Ministral-3-3B](https://huggingface.co/mistralai/Ministral-3-3B-Base-2512) |
 | KURE-v1 | 임베딩 후보 | 568M, 1024차원 | 0.7616 | MIT | [HF](https://huggingface.co/nlpai-lab/KURE-v1) |
+| snowflake-arctic-embed-l-v2.0-ko (arctic-ko) | 임베딩 후보 | 568M, 1024차원 | 모델 카드에 같은 기준 점수 없음 | Apache-2.0 | [HF](https://huggingface.co/dragonkue/snowflake-arctic-embed-l-v2.0-ko) |
+| Qwen3-Embedding-4B | 임베딩 후보(16GB GPU) | 4B, 2560차원(1024로 축소 가능) | 모델 카드에 같은 기준 점수 없음 | Apache-2.0 | [HF](https://huggingface.co/Qwen/Qwen3-Embedding-4B) |
 | KURE-v2 | 재채점 보류 카드(토큰 단위 비교) | 154M | 0.8160 | Apache-2.0 | [HF](https://huggingface.co/nlpai-lab/KURE-v2) |
 | KURE-Reranker-nano | 리랭커 후보(CPU 친화) | 149M | 0.8757(리랭커 벤치) | Apache-2.0 | [HF](https://huggingface.co/nlpai-lab/KURE-Reranker-nano) |
 | Qwen3-Reranker-4B | 리랭커 후보(GPU) | 4B | 0.8916(리랭커 벤치) | Apache-2.0 | [HF](https://huggingface.co/Qwen/Qwen3-Reranker-4B) |

@@ -27,5 +27,40 @@ CREATE VIRTUAL TABLE chunk_vec USING vec0(
 );
 CREATE VIRTUAL TABLE mail_fts USING fts5(subject, body, attachments, tokenize='unicode61');
 """,
-    )
+    ),
+    Migration(
+        "search",
+        2,
+        """
+DROP TABLE chunk_vec;
+DROP TABLE index_chunk;
+DROP TABLE index_source;
+DROP TABLE mail_fts;
+CREATE TABLE index_source (
+ owner_kind TEXT NOT NULL, owner_key TEXT NOT NULL,
+ input_hash TEXT NOT NULL, triage_state TEXT NOT NULL,
+ embed_model TEXT NOT NULL, indexed_at TEXT NOT NULL,
+ PRIMARY KEY (owner_kind, owner_key)
+);
+CREATE TABLE index_chunk (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ owner_kind TEXT NOT NULL, owner_key TEXT NOT NULL, seq INTEGER NOT NULL,
+ part TEXT NOT NULL CHECK (part IN ('mail_body','attachment_text','scan_text','image_text')),
+ start INTEGER NOT NULL CHECK (start >= 0), end INTEGER NOT NULL CHECK (end > start),
+ token_count INTEGER NOT NULL, embed_model TEXT NOT NULL,
+ UNIQUE (owner_kind, owner_key, seq),
+ FOREIGN KEY (owner_kind, owner_key) REFERENCES index_source(owner_kind, owner_key) ON DELETE CASCADE
+);
+CREATE VIRTUAL TABLE chunk_vec USING vec0(
+ chunk_id INTEGER PRIMARY KEY,
+ embedding float[1024] distance_metric=cosine,
+ owner_kind TEXT, triage_state TEXT
+);
+CREATE VIRTUAL TABLE mail_fts USING fts5(subject, body, attachments, content='', tokenize='unicode61');
+CREATE TABLE fts_doc (
+ docid INTEGER PRIMARY KEY, mail_id INTEGER NOT NULL, live INTEGER NOT NULL CHECK (live IN (0,1))
+);
+CREATE UNIQUE INDEX fts_doc_live_mail ON fts_doc(mail_id) WHERE live=1;
+""",
+    ),
 ]

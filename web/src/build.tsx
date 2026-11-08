@@ -1,0 +1,251 @@
+import { useCallback, useEffect, useState } from 'react'
+import { request } from './http.ts'
+
+export type Setup = {
+  completed: boolean; current_step: number; embedding_model: string | null
+  model_locked: boolean; data_dir: string; ollama_tested: boolean
+}
+type Candidate = { name: string; model: string; size: string; vram_gb: number; score: string; license: string; available: boolean; speed: string }
+type Download = { state: string; model: string | null; received_bytes: number; total_bytes: number; error?: string }
+type Source = { id: number; kind: string; display_name: string; path: string | null; status: string; mail_count: number; last_scan_at: string | null; folder_count: number }
+type Folder = { entry_id: string; store_id: string; path: string; name: string; count: number; depth: number; default: boolean; selectable: boolean }
+// 전체 수를 미리 알 수 없는 단계(이벤트·표를 보고 고르는 단계)는 처리한 수만 보인다.
+function progressText(step: { state: string | null; progress_done: number | null; progress_total: number | null }) {
+  if (step.state == null) return ''
+  if (step.progress_total != null) return ` · ${step.progress_done ?? 0} / ${step.progress_total}`
+  return ` · ${step.progress_done ?? 0}건 처리`
+}
+
+function kindLabel(kind: string, url: string) {
+  if (/^https?:\/\/(127\.0\.0\.1|localhost):11434/.test(url)) return 'Ollama(로컬)'
+  return kind === 'anthropic' ? 'Claude 방식' : kind === 'codex_exec' ? 'Codex CLI' : 'OpenAI 호환'
+}
+
+type Step = { id: number; kind: string; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number }
+type Build = { id: number; kind: string; state: string; error: string | null; steps: Step[] }
+type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
+const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
+const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
+
+function useRemote<T>(url: string) {
+  const [data, setData] = useState<T | null>(null)
+  const [error, setError] = useState('')
+  const refresh = useCallback(async () => {
+    try { setData(await request<T>(url)); setError('') }
+    catch (e) { setError(String(e)) }
+  }, [url])
+  useEffect(() => {
+    let cancelled = false
+    void request<T>(url).then((value) => { if (!cancelled) setData(value) }).catch((e: unknown) => { if (!cancelled) setError(String(e)) })
+    return () => { cancelled = true }
+  }, [url])
+  return { data, error, refresh }
+}
+
+function bytes(n: number) { return `${(n / 1024 ** 3).toFixed(2)} GB` }
+function date(value: string | null) { return value ? new Date(value).toLocaleString('ko-KR') : '아직 읽지 않음' }
+
+export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: boolean; onReady: (model: string) => void }) {
+  const { data, error } = useRemote<{ items: Candidate[] }>('/embedding/candidates')
+  const { data: download } = useRemote<Download>('/embedding/download')
+  const [selected, setSelected] = useState('nlpai-lab/KURE-v3')
+  const [folder, setFolder] = useState('')
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const [result, setResult] = useState<Download | null>(null)
+  const progress = result ?? download
+  useEffect(() => {
+    if (progress?.state === 'ready' && progress.model) onReady(progress.model)
+  }, [progress, onReady])
+  useEffect(() => {
+    if (progress?.state === 'downloading') {
+      const timer = window.setInterval(() => {
+        void request<Download>('/embedding/download').then(setResult).catch((e: unknown) => setMessage(String(e)))
+      }, 1000)
+      return () => window.clearInterval(timer)
+    }
+  }, [progress?.state])
+  const select = async (model: string) => {
+    setPending(true); setMessage(''); onReady('')
+    try { setResult(await request<Download>('/embedding/select', { model, for_rebuild: forRebuild })) }
+    catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  const candidate = data?.items.find((item) => item.model === selected)
+  return <section className="card setup-form">
+    <p className="hint">첫 색인을 기록하면 모델이 고정되어 이후 변경할 수 없습니다. 변경할 때는 검색 색인을 처음부터 다시 만들어야 합니다. 모두 1024차원으로 저장합니다.</p>
+    <div className="table-scroll"><table className="list"><thead><tr><th>선택</th><th>크기</th><th>필요 VRAM</th><th>MTEB-ko v2</th><th>라이선스</th></tr></thead><tbody>
+      {data?.items.map((item) => <tr key={item.model}><td><label><input type="radio" name={forRebuild ? 'rebuild-model' : 'setup-model'} checked={selected === item.model} disabled={!item.available || pending || progress?.state === 'downloading'} onChange={() => { setSelected(item.model); onReady('') }} />{item.name}</label>{!item.available && <small className="error"> VRAM 부족</small>}<div className="reason">{item.speed}</div></td><td>{item.size}</td><td>{item.vram_gb}GB</td><td>{item.score}</td><td>{item.license}</td></tr>)}
+    </tbody></table></div>
+    <div className="actions"><button disabled={pending || !candidate?.available || progress?.state === 'downloading'} onClick={() => void select(selected)}>선택한 모델 준비 / 내려받기</button></div>
+    <label>로컬 모델 폴더<input value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="C:\models\KURE-v3" /></label>
+    <div className="actions"><button disabled={!folder.trim() || pending || progress?.state === 'downloading'} onClick={() => void select(folder.trim())}>로컬 폴더 사용</button></div>
+    {progress?.model && <p aria-live="polite">{progress.model} · {progress.state === 'ready' ? '준비됨' : progress.state === 'downloading' ? '내려받는 중' : '준비 필요'}</p>}
+    {progress?.state === 'downloading' && <div><progress max={progress.total_bytes || 1} value={progress.received_bytes} /><span> {bytes(progress.received_bytes)} / {progress.total_bytes ? bytes(progress.total_bytes) : '전체 크기 확인 중'}</span></div>}
+    {(error || message || progress?.error) && <p className="error" role="alert">{message || error || progress?.error}</p>}
+  </section>
+}
+
+function Environment() {
+  const { data, error, refresh } = useRemote<{ items: { name: string; status: string; detail: string }[] }>('/setup/env')
+  return <section className="card"><p>문제 항목이 있어도 다음 단계로 갈 수 있습니다. 적재 전에 안내에 따라 환경을 준비하세요.</p>
+    {!data && !error && <p>환경 확인 중…</p>}{data?.items.map((item) => <div key={item.name} className="env-item"><strong>{item.name} · {({ ok: '정상', warning: '주의', problem: '문제' })[item.status]}</strong><p className={item.status === 'problem' ? 'error' : 'muted'}>{item.detail}</p></div>)}
+    {error && <p className="error">{error}</p>}<div className="actions"><button onClick={() => void refresh()}>다시 점검</button></div>
+  </section>
+}
+
+function Connections({ onTested }: { onTested: (ok: boolean) => void }) {
+  const { data, error, refresh } = useRemote<{ items: { name: string; base_url: string; kind: string; allowed: string[]; has_key: boolean }[] }>('/llm/endpoints')
+  const [name, setName] = useState('')
+  const [url, setUrl] = useState('')
+  const [kind, setKind] = useState('openai')
+  const [key, setKey] = useState('')
+  const [company, setCompany] = useState(false)
+  const [model, setModel] = useState('gemma4:e4b')
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const test = async (endpoint: string) => {
+    setPending(true); setMessage('연결 시험 중…')
+    try {
+      const result = await request<{ ok: boolean; seconds: number; detail: string }>(`/llm/endpoints/${encodeURIComponent(endpoint)}/test`, { model })
+      setMessage(`${result.detail} (${result.seconds}초)`)
+      if (endpoint === 'ollama') onTested(result.ok)
+    } catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  const save = async () => {
+    setPending(true); setMessage('')
+    const secret = key; setKey('')
+    try {
+      await request('/llm/endpoints', { name, base_url: url, kind, allowed: company ? ['public', 'company_mail'] : ['public'], ...(secret ? { api_key: secret } : {}) })
+      setMessage('연결을 저장했습니다. 연결 시험을 실행하세요.'); await refresh()
+    } catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <section className="card setup-form"><p>로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: gemma4:e4b, qwen3-vl:8b-instruct</p>
+    <label>연결 시험 모델<input value={model} onChange={(e) => setModel(e.target.value)} /></label>
+    {data?.items.map((item) => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {kindLabel(item.kind, item.base_url)} · {item.base_url}<p className="muted">{item.allowed.includes('company_mail') ? '회사 메일 허용' : 'public만 허용: 회사 메일을 보내는 단계에는 사용할 수 없습니다.'} · 키 {item.has_key ? '저장됨' : '없음'}</p></div><div className="actions"><button disabled={pending || !model.trim()} onClick={() => void test(item.name)}>연결 시험</button></div></div>)}
+    <details><summary>사내·외부 연결 추가 / 수정</summary><label>이름<input value={name} onChange={(e) => setName(e.target.value)} /></label><label>주소<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" /></label><label>방식<select value={kind} onChange={(e) => setKind(e.target.value)}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option></select></label><label>API 키<input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} /></label><p className="muted">키는 Windows 자격 증명 관리자에 저장합니다. 빈 칸이면 기존 키를 유지합니다.</p><label><input type="checkbox" checked={company} onChange={(e) => setCompany(e.target.checked)} />회사 메일 전송 허용(로컬 또는 사내 연결만)</label><div className="actions"><button disabled={pending || !name || !url} onClick={() => void save()}>저장</button></div></details>
+    {(message || error) && <p role="status">{message || error}</p>}
+  </section>
+}
+
+export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?: (has: boolean) => void; showBuilds?: boolean }) {
+  const { data, error, refresh } = useRemote<{ items: Source[] }>('/sources')
+  const [paths, setPaths] = useState('')
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const [tree, setTree] = useState<Folder[]>([])
+  const [checked, setChecked] = useState<string[]>([])
+  const [buildRevision, setBuildRevision] = useState(0)
+  useEffect(() => { if (data) onHasSources?.(data.items.some((s) => s.status !== 'unregistered')) }, [data, onHasSources])
+  const act = async (action: () => Promise<void>) => {
+    setPending(true); setMessage('')
+    try { await action(); await refresh(); setBuildRevision((value) => value + 1) } catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  const add = (values: string[]) => act(async () => {
+    const result = await request<{ items: { path: string; status: string; detail?: string }[] }>('/sources/pst', { paths: values })
+    setMessage(result.items.map((item) => `${item.path}: ${STATE[item.status] ?? item.status}${item.detail ? ` · ${item.detail}` : ''}`).join('\n'))
+  })
+  const loadFolders = () => act(async () => {
+    const result = await request<{ items: Folder[] }>('/outlook/folders', {})
+    setTree(result.items); setChecked(result.items.filter((f) => f.default).map((f) => f.entry_id))
+  })
+  return <>
+    <section className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복 적재하지 않습니다.</p>
+      <label>파일 경로(한 줄에 하나)<textarea value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="C:\mail\archive.pst" /></label>
+      <div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ paths: string[] }>('/sources/pst/browse', {}); setPaths(result.paths.join('\n')) })}>찾아보기…</button><button disabled={pending || !paths.trim()} onClick={() => void add(paths.split(/\r?\n/).map((p) => p.trim().replace(/^"|"$/g, '')).filter(Boolean))}>PST 추가</button><button disabled={pending} onClick={() => void refresh()}>목록 새로고침</button></div>
+      {pending && <p aria-live="polite">처리 중… 파일 열기 창이 열렸다면 파일을 고르거나 취소하세요.</p>}
+      {(message || error) && <p className="result-message" role="status">{message || error}</p>}
+    </section>
+    <div className="table-scroll"><table className="list"><thead><tr><th>원천</th><th>경로 / 감시 폴더</th><th>상태</th><th>메일 수</th><th>마지막 읽은 시각</th><th>관리</th></tr></thead><tbody>{data?.items.map((source) => <tr key={source.id}><td>{source.display_name}<div className="reason">{source.kind === 'pst' ? 'PST' : 'Outlook'}</div></td><td className="path">{source.path ?? `${source.folder_count}개 폴더`}</td><td>{STATE[source.status]}</td><td>{source.mail_count}통</td><td>{date(source.last_scan_at)}</td><td><div className="actions">{source.status === 'pending_locked' && source.path && <button disabled={pending} onClick={() => void add([source.path!])}>지금 다시 시도</button>}{source.status !== 'unregistered' && <button disabled={pending} onClick={() => void act(async () => { await request(`/sources/${source.id}/unregister`, {}); setMessage('등록을 해제했습니다. 메일과 검색 색인은 유지됩니다.') })}>등록 해제</button>}</div></td></tr>)}</tbody></table></div>
+    <section className="card setup-form"><h3>Outlook 감시 폴더</h3><p className="muted">불러오기를 누르면 Outlook을 필요할 때 자동 실행합니다. 폴더 이름·경로·메일 수만 읽습니다.</p><div className="actions"><button disabled={pending} onClick={() => void loadFolders()}>Outlook 폴더 불러오기</button></div>
+      {tree.map((folder) => <label key={`${folder.store_id}:${folder.entry_id}`} style={{ paddingLeft: `${folder.depth * 20}px` }}><input type="checkbox" checked={checked.includes(folder.entry_id)} disabled={!folder.selectable || pending} onChange={(e) => setChecked(e.target.checked ? [...checked, folder.entry_id] : checked.filter((id) => id !== folder.entry_id))} />{folder.name} · {folder.count}통 <small className="muted">{folder.path}</small></label>)}
+      {tree.length > 0 && <div className="actions"><button disabled={pending || !checked.length} onClick={() => void act(async () => { await request('/sources/outlook', { folders: tree.filter((f) => checked.includes(f.entry_id)) }); setMessage('감시 폴더를 등록했습니다.') })}>선택한 폴더 등록</button></div>}
+    </section>
+    {showBuilds && <BuildProgress key={buildRevision} onUpdate={refresh} />}
+  </>
+}
+
+function Failures({ build, onChange }: { build: Build; onChange: () => Promise<void> }) {
+  const { data, error } = useRemote<{ items: Failure[] }>(`/builds/${build.id}/failures`)
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const retry = async (stepId: number) => {
+    setPending(true)
+    try { await request(`/builds/${build.id}/retry`, { step_id: stepId }); setMessage('실패 항목 재시도를 대기열에 넣었습니다.'); await onChange() }
+    catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <details><summary>실패 항목 {build.steps.reduce((sum, s) => sum + s.failures, 0)}개 보기</summary>{data?.items.map((item) => <p key={item.id}>{item.label} · {item.error} ({item.attempts}회)</p>)}<div className="actions">{[...new Set(data?.items.map((f) => f.step_id))].map((sid) => <button key={sid} disabled={pending || !['done', 'failed'].includes(build.state)} onClick={() => void retry(sid)}>{STAGE[build.steps.find((s) => s.id === sid)?.kind ?? '']} 실패 항목 다시 시도</button>)}</div>{(message || error) && <p role="status">{message || error}</p>}</details>
+}
+
+export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
+  const { data, error, refresh } = useRemote<{ items: Build[] }>('/builds/current')
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const active = data?.items.some((b) => ['queued', 'running'].includes(b.state))
+  useEffect(() => {
+    if (active) { const timer = window.setInterval(() => void refresh(), 1000); return () => window.clearInterval(timer) }
+  }, [active, refresh])
+  useEffect(() => { if (data?.items.some((b) => b.kind === 'initial' && b.state === 'done')) onDone?.() }, [data, onDone])
+  useEffect(() => { if (data?.items.some((b) => b.kind === 'initial')) onStarted?.() }, [data, onStarted])
+  useEffect(() => { if (data) void onUpdate?.() }, [data, onUpdate])
+  const act = async (url: string, body: unknown) => {
+    setPending(true); setMessage('')
+    try { await request(url, body); await refresh() } catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <section className="card"><h3>적재 및 검색 색인 진행</h3>
+    {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
+    {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
+    {data?.items.map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {({ initial: '초기 적재', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기' })[build.kind]} · {STATE[build.state]}</h4>
+      {build.error && <p className="error">{build.error}</p>}<ol className="build-steps">{build.steps.map((step) => <li key={step.id}><span>{STAGE[step.kind] ?? step.kind}{step.source_name ? ` · ${step.source_name}` : ''}</span><span>{step.state ? STATE[step.state] : '대기'}{progressText(step)} · 실패 {step.failures}</span>{step.progress_total != null && step.progress_total > 0 && <progress value={step.progress_done ?? 0} max={step.progress_total} />}</li>)}</ol>
+      <div className="actions">{['queued', 'running'].includes(build.state) && <button disabled={pending} onClick={() => void act(`/builds/${build.id}/pause`, {})}>일시정지</button>}{['paused', 'failed'].includes(build.state) && <button disabled={pending} onClick={() => void act(`/builds/${build.id}/resume`, {})}>{build.state === 'failed' ? '실패 단계부터 다시 시도' : '재개'}</button>}</div>
+      {build.steps.some((s) => s.failures > 0) && <Failures key={`${build.id}-${build.steps.reduce((n, s) => n + s.failures, 0)}`} build={build} onChange={refresh} />}
+    </div>)}
+    {(message || error) && <p className="error" role="alert">{message || error}</p>}
+  </section>
+}
+
+const STEPS = ['환경 점검', '임베딩 모델', 'LLM 연결', '메일 원천', '초기 적재', '일정 등록']
+export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted: () => Promise<void> }) {
+  const [step, setStep] = useState(setup.current_step)
+  const [ready, setReady] = useState('')
+  const [tested, setTested] = useState(setup.ollama_tested)
+  const [hasSources, setHasSources] = useState(false)
+  const [done, setDone] = useState(setup.current_step === 6)
+  const [started, setStarted] = useState(setup.current_step >= 5)
+  const [message, setMessage] = useState('')
+  const loaded = useCallback(() => setDone(true), [])
+  const began = useCallback(() => setStarted(true), [])
+  const nextAllowed = step === 1 || step === 2 && (!!ready || setup.model_locked) || step === 3 && tested || step === 4 && hasSources || step === 5 && done
+  const finish = async () => {
+    try { await request('/setup/complete', {}); await onCompleted() } catch (e) { setMessage(String(e)) }
+  }
+  return <><ol className="wizard-steps">{STEPS.map((name, n) => <li key={name} className={step === n + 1 ? 'active' : ''}>{n + 1}. {name}</li>)}</ol><h3>{step}. {STEPS[step - 1]}</h3><p className="muted">데이터 폴더: {setup.data_dir}</p>
+    {step === 1 && <Environment />}
+    {step === 2 && (setup.model_locked ? <p className="hint">고정된 모델: {setup.embedding_model}</p> : <ModelPicker onReady={setReady} />)}
+    {step === 3 && <Connections onTested={setTested} />}
+    {step === 4 && <SourcesView showBuilds={false} onHasSources={setHasSources} />}
+    {step === 5 && <BuildProgress initial onDone={loaded} onStarted={began} />}
+    {step === 6 && <section className="card"><h3>다음 단계에서 연결</h3><p>일정 등록은 다음 단계에서 연결합니다. 현재는 화면에서 적재와 PST 추가를 실행할 수 있습니다.</p><div className="actions"><button onClick={() => void finish()}>구축 완료</button></div></section>}
+    {message && <p className="error">{message}</p>}<div className="actions wizard-actions">{step > 1 && step <= 5 && !started && <button onClick={() => setStep(step - 1)}>이전</button>}{step < 6 && <button disabled={!nextAllowed} onClick={() => setStep(step + 1)}>다음</button>}</div>
+  </>
+}
+
+export function SettingsView() {
+  const [confirmed, setConfirmed] = useState(false)
+  const [model, setModel] = useState('')
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const [buildRevision, setBuildRevision] = useState(0)
+  const rebuild = async () => {
+    setPending(true)
+    try { const result = await request<{ id: number }>('/index/rebuild', { confirmed, model }); setMessage(`검색 색인 다시 만들기 #${result.id}를 시작했습니다.`); setConfirmed(false); setBuildRevision((value) => value + 1) }
+    catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <><details className="card"><summary>고급</summary><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details><BuildProgress key={buildRevision} /></>
+}

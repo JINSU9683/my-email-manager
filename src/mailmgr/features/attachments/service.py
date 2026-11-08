@@ -133,6 +133,12 @@ class ExtractJob:
         self.batch_size = batch_size
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if ctx.params.get("retry_failed"):
+            refs = ctx.failed_items("attachments.extract", str(cursor or ""), self.batch_size)
+            ex = Extractor(ctx.conn, self.blobs, self.mail_state)
+            for ref in refs:
+                ctx.isolate("attachments.extract", ref, partial(ex.process_mail, int(ref.split(":")[1])))
+            return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
         ex = Extractor(ctx.conn, self.blobs, self.mail_state)

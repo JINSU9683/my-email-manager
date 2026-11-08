@@ -639,6 +639,11 @@ class NormalizeJob:
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         before = cursor_of(ctx.conn, SUBSCRIBER)
         norm = Normalizer(ctx.conn, self.blobs, self.local_tz)
+        if ctx.params.get("retry_failed"):
+            refs = ctx.failed_items("normalize", str(cursor or ""), self.batch_size)
+            for ref in refs:
+                ctx.isolate("normalize", ref, partial(norm.normalize, int(ref.split(":")[1])))
+            return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
         # 수집 이벤트를 이미 소비했어도 정규화 규칙 판이 바뀌면 원본에서 다시 만든다.
         # 이번 작업에서 실패한 항목은 격리해 같은 항목을 끝없이 고르지 않는다.
         stale = ctx.conn.execute(

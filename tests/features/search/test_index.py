@@ -9,7 +9,7 @@ from mailmgr.core.embedding import ModelMismatch
 from mailmgr.core.jobs import BatchContext, JobState
 from mailmgr.core.store import Store
 from mailmgr.features.search.adapters.kiwi import KiwiTokenizer
-from mailmgr.features.search.service import INDEX
+from mailmgr.features.search.service import INDEX, chunk_text
 from mailmgr.features.triage.service import set_override
 
 from .conftest import BODY, FakeEmbedding, add_attachment, add_mail, indexer, run_index
@@ -54,6 +54,7 @@ def test_metadata_change_does_not_recreate_vectors_or_fts(store: Store) -> None:
     run_index(runner)
     before = [tuple(r) for r in store.writer.execute("SELECT * FROM index_chunk")]
     fts = [tuple(r) for r in store.writer.execute("SELECT rowid,* FROM mail_fts")]
+    docs = [tuple(r) for r in store.writer.execute("SELECT * FROM fts_doc")]
     calls = len(fake.calls)
     with store.batch() as c:
         set_override(c, 1, "record_only")
@@ -61,6 +62,7 @@ def test_metadata_change_does_not_recreate_vectors_or_fts(store: Store) -> None:
     assert len(fake.calls) == calls
     assert [tuple(r) for r in store.writer.execute("SELECT * FROM index_chunk")] == before
     assert [tuple(r) for r in store.writer.execute("SELECT rowid,* FROM mail_fts")] == fts
+    assert [tuple(r) for r in store.writer.execute("SELECT * FROM fts_doc")] == docs
     assert store.writer.execute("SELECT triage_state FROM chunk_vec").fetchone()[0] == "record_only"
     with store.batch() as c:
         set_override(c, 1, "indexed")
@@ -84,7 +86,9 @@ def test_shared_file_once_and_highest_state_and_last_owner_excluded(store: Store
     run_index(runner)
     c = store.writer
     files = c.execute("SELECT * FROM index_chunk WHERE owner_kind='attachment'").fetchall()
-    assert len(files) == 1 and files[0]["text"].startswith("첨부: 첫 이름.txt")
+    assert len(files) == 1 and chunk_text(c, files[0]["id"], count_tokens=fake.count_tokens).startswith(
+        "첨부: 첫 이름.txt"
+    )
     assert (
         c.execute("SELECT triage_state FROM chunk_vec WHERE owner_kind='attachment'").fetchone()[0]
         == "indexed"
@@ -130,8 +134,10 @@ def test_body_summary_relation_and_attachment_changes_rebuild(store: Store) -> N
         )
     run_index(runner)
     row = c.execute("SELECT * FROM index_chunk WHERE owner_kind='mail'").fetchone()
-    assert row["id"] != old and row["text"].startswith("스레드 제목\n예산 검토 요약\n")
-    assert row["text"].endswith("검토를 뒷받침하는 문서")
+    assert row["id"] != old and chunk_text(c, row["id"], count_tokens=fake.count_tokens).startswith(
+        "스레드 제목\n예산 검토 요약\n"
+    )
+    assert chunk_text(c, row["id"], count_tokens=fake.count_tokens).endswith("검토를 뒷받침하는 문서")
     with store.batch() as c:
         c.execute("UPDATE attachment_text SET text_md='변경된 첨부 결과'")
     before = len(fake.calls)
@@ -189,7 +195,15 @@ def test_whole_batch_rollback_including_existing_vectors_and_setting(store: Stor
     runner, _ = indexer(store, fake)
     jid = runner.submit(INDEX)
     assert runner.run(jid) == JobState.FAILED
-    for table in ("index_source", "index_chunk", "chunk_vec", "mail_fts", "setting", "job_checkpoint"):
+    for table in (
+        "index_source",
+        "index_chunk",
+        "chunk_vec",
+        "mail_fts",
+        "fts_doc",
+        "setting",
+        "job_checkpoint",
+    ):
         assert store.writer.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0  # noqa: S608 - 상수 목록
     assert fake.unloads == 1
     fake.fail_at = None
@@ -232,9 +246,10 @@ def test_gpu_batch_limit_and_readonly_store_extension(store: Store) -> None:
     runner, _ = indexer(store, fake)
     run_index(runner)
     # 묶음의 청크를 한 번에 넘기고, GPU 묶음(16) 나누기는 임베딩 어댑터가 한다.
-    assert [len(call) for call in fake.calls] == [18]
+    # 9,000토큰을 500토큰 창·50토큰 겹침으로 나누면 20개다.
+    assert [len(call) for call in fake.calls] == [20]
     with store.reader() as reader:
-        assert reader.execute("SELECT count(*) FROM chunk_vec").fetchone()[0] == 18
+        assert reader.execute("SELECT count(*) FROM chunk_vec").fetchone()[0] == 20
         with pytest.raises(Exception, match="not authorized"):
             reader.execute("SELECT load_extension('anything')")
 
@@ -269,12 +284,31 @@ def test_images_scanned_files_and_keyword_only_files(store: Store) -> None:
     runner, _ = indexer(store, fake, tokenize=lambda x: x)
     run_index(runner)
     c = store.writer
-    image = c.execute("SELECT text FROM index_chunk WHERE owner_kind='image'").fetchone()[0]
+    assert [
+        chunk_text(c, r[0], count_tokens=fake.count_tokens)
+        for r in c.execute("SELECT id FROM index_chunk ORDER BY id")
+    ] == fake.calls[0]
+    image = chunk_text(
+        c,
+        c.execute("SELECT id FROM index_chunk WHERE owner_kind='image'").fetchone()[0],
+        count_tokens=fake.count_tokens,
+    )
     assert "전압 측정 화면" in image and "측정 수치 100" in image
-    scan = c.execute("SELECT text FROM index_chunk WHERE owner_kind='attachment'").fetchone()[0]
+    scan = chunk_text(
+        c,
+        c.execute("SELECT id FROM index_chunk WHERE owner_kind='attachment'").fetchone()[0],
+        count_tokens=fake.count_tokens,
+    )
     assert "스캔 자료 설명" in scan and "인식한 문서의 중요한 글자" in scan
     assert c.execute("SELECT count(*) FROM index_source WHERE owner_kind='attachment'").fetchone()[0] == 1
-    assert "미지원.zip" in c.execute("SELECT attachments FROM mail_fts WHERE rowid=3").fetchone()[0]
+    assert (
+        c.execute(
+            "SELECT d.mail_id FROM mail_fts JOIN fts_doc d ON d.docid=mail_fts.rowid"
+            " WHERE mail_fts MATCH ? AND d.live=1",
+            ('"미지원.zip"',),
+        ).fetchone()[0]
+        == 3
+    )
     assert (
         c.execute("SELECT count(*) FROM index_chunk WHERE owner_kind='mail' AND owner_key='1'").fetchone()[0]
         == 1

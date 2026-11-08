@@ -475,6 +475,14 @@ class TriageJob:
         self.batch_size = batch_size  # LLM 호출이 있어 정규화보다 작게 묶는다
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if ctx.params.get("retry_failed"):
+            refs = ctx.failed_items("triage", str(cursor or ""), self.batch_size)
+            triager = Triager(ctx.conn, self.classify)
+            for ref in refs:
+                mid = int(ref.split(":")[1])
+                if ctx.isolate("triage", ref, partial(_triage, triager, mid)) is None:
+                    record_failure_default(ctx.conn, mid)
+            return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
         t = Triager(ctx.conn, self.classify)

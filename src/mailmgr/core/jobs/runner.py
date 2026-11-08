@@ -49,7 +49,9 @@ class BatchContext:
         """항목 하나를 처리한다. 예외가 나면 그 항목의 쓰기만 되돌리고 실패 목록에 남긴 뒤 None을 돌려준다."""
         try:
             with savepoint(self.conn, "job_item"):
-                return fn()
+                result = fn()
+                self.resolve(stage, item_ref)
+                return result
         except Exception as exc:  # 한 항목 때문에 전체가 멈추지 않게 한다
             self.failures += 1
             error = "".join(traceback.format_exception_only(exc)).strip()[:2000]
@@ -60,6 +62,43 @@ class BatchContext:
                 (self.job_id, stage, item_ref, error, now_utc()),
             )
             return None
+
+    def record_failure(self, stage: str, item_ref: str, error: str) -> None:
+        """트랜잭션을 되돌리지 않고 모델의 실패 상태와 함께 기록한다."""
+        self.failures += 1
+        self.conn.execute(
+            "INSERT INTO job_failure(job_id,stage,item_ref,error,last_at) VALUES (?,?,?,?,?)"
+            " ON CONFLICT(job_id,stage,item_ref) DO UPDATE SET error=excluded.error,"
+            " attempts=attempts+1,last_at=excluded.last_at,resolved=0",
+            (self.job_id, stage, item_ref, error, now_utc()),
+        )
+
+    def resolve(self, stage: str, item_ref: str) -> None:
+        """같은 작업 종류의 해당 항목 실패를 해결한다. 기능 모듈은 작업 표에 직접 쓰지 않는다."""
+        self.conn.execute(
+            "UPDATE job_failure SET resolved=1 WHERE stage=? AND item_ref=? AND resolved=0"
+            " AND job_id IN (SELECT id FROM job WHERE kind=(SELECT kind FROM job WHERE id=?))",
+            (stage, item_ref, self.job_id),
+        )
+
+    def failed_items(self, stage: str, after: str, limit: int) -> list[str]:
+        """이벤트 커서를 이미 지난 실패도 재시도할 수 있게 자기 작업의 실패 참조를 읽는다."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT f.item_ref FROM job_failure f JOIN job j ON j.id=f.job_id"
+                " WHERE j.kind=(SELECT kind FROM job WHERE id=?) AND f.stage=? AND f.resolved=0"
+                " AND f.item_ref>? AND (? IS NULL OR f.job_id=?) ORDER BY f.item_ref LIMIT ?",
+                (
+                    self.job_id,
+                    stage,
+                    after,
+                    self.params.get("retry_job_id"),
+                    self.params.get("retry_job_id"),
+                    limit,
+                ),
+            )
+        ]
 
 
 class JobHandler(Protocol):
@@ -92,20 +131,32 @@ class JobRunner:
         with self.store.batch() as conn:
             conn.execute("UPDATE job SET pause_requested = 1 WHERE id = ?", (job_id,))
 
-    def run(self, job_id: int, *, max_batches: int | None = None) -> JobState:
+    def run(
+        self,
+        job_id: int,
+        *,
+        max_batches: int | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> JobState:
         """작업을 끝나거나 멈출 때까지 돌린다. 이미 진행한 작업은 저장된 진행 위치부터 이어 한다."""
         job = self._load(job_id)
         if job["state"] == JobState.DONE:
             return JobState.DONE
         handler = self.handlers[job["kind"]]
         try:
-            return self._run(job_id, handler, max_batches)
+            return self._run(job_id, handler, max_batches, stop_requested)
         finally:
             finish = getattr(handler, "finish", None)
             if finish is not None:
                 finish()
 
-    def _run(self, job_id: int, handler: JobHandler, max_batches: int | None) -> JobState:
+    def _run(
+        self,
+        job_id: int,
+        handler: JobHandler,
+        max_batches: int | None,
+        stop_requested: Callable[[], bool] | None,
+    ) -> JobState:
         params = json.loads(self._load(job_id)["params"])
         with self.store.batch() as conn:
             conn.execute(
@@ -117,7 +168,7 @@ class JobRunner:
         while True:
             if max_batches is not None and batches >= max_batches:
                 return JobState.RUNNING
-            if self._load(job_id)["pause_requested"]:
+            if self._load(job_id)["pause_requested"] or (stop_requested and stop_requested()):
                 self._set_state(job_id, JobState.PAUSED)
                 return JobState.PAUSED
             try:
@@ -129,6 +180,9 @@ class JobRunner:
             except Exception as exc:
                 # 묶음 전체가 실패하면(원천을 열 수 없음 등) 진행 위치는 그대로 두고 작업을 실패로 표시한다.
                 with self.store.batch() as conn:
+                    on_failure = getattr(handler, "on_failure", None)
+                    if on_failure is not None:
+                        on_failure(BatchContext(conn, job_id, params), exc)
                     conn.execute(
                         "UPDATE job SET state = ?, error = ? WHERE id = ?",
                         (JobState.FAILED, "".join(traceback.format_exception_only(exc)).strip(), job_id),

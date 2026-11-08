@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from mailmgr.app.assembly import open_store
+from mailmgr.app.config import Settings
+from mailmgr.app.server import create_app
+from mailmgr.core.jobs import BatchContext, BatchResult
+
+
+def test_build_queue_order_and_fresh_handlers(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import PIPELINE, BuildWorker, enqueue
+
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    calls: list[str] = []
+    generations: list[int] = []
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            calls.append(self.kind)
+            return BatchResult(None, 1, True, 1)
+
+    def factory(*_: object) -> dict[str, Handler]:
+        generations.append(1)
+        return {kind: Handler(kind) for kind in PIPELINE}
+
+    first = enqueue(store, "initial")
+    second = enqueue(store, "pst_add")
+    worker = BuildWorker(settings, factory=factory)
+    assert worker.run_next(store)
+    assert worker.run_next(store)
+    assert not worker.run_next(store)
+    assert calls == list(PIPELINE) * 2
+    assert len(generations) == 2
+    assert [r[0] for r in store.writer.execute("SELECT state FROM build ORDER BY id")] == ["done", "done"]
+    assert first < second
+    store.close()
+
+
+def test_pause_restart_and_failed_stage_resume(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import BuildWorker, enqueue, resume
+
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    cursors: list[object] = []
+    fail = True
+
+    class Handler:
+        kind = "test"
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            nonlocal fail
+            cursors.append(cursor)
+            if cursor is None:
+                worker.pause(bid)
+                return BatchResult(1, 1, False, 2)
+            if fail:
+                fail = False
+                raise RuntimeError("시험 실패")
+            return BatchResult(2, 1, True, 2)
+
+    bid = enqueue(store, "retry", steps=[("test", {})])
+    worker = BuildWorker(settings, factory=lambda *_: {"test": Handler()})
+    worker.run_next(store)
+    assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "paused"
+    # paused 빌드는 서버가 다시 떠도 자동으로 돌지 않는다.
+    worker = BuildWorker(settings, factory=lambda *_: {"test": Handler()})
+    assert not worker.run_next(store)
+    resume(store, bid)
+    worker.run_next(store)
+    assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "failed"
+    resume(store, bid)
+    # 재시작 때 남아 있는 running 빌드도 같은 job·체크포인트로 이어 한다.
+    with store.batch() as conn:
+        conn.execute("UPDATE build SET state='running'")
+    worker.run_next(store)
+    assert cursors == [None, 1, 1]
+    assert store.writer.execute("SELECT COUNT(*) FROM job").fetchone()[0] == 1
+    assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "done"
+    store.close()
+
+
+def test_setup_api_guards_and_local_selection(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "data", web_dist=tmp_path / "no-web")
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "modules.json").write_text("[]", encoding="utf-8")
+    (model / "config_sentence_transformers.json").write_text("{}", encoding="utf-8")
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/setup").json()["completed"] is False
+        assert client.post("/api/setup/complete").status_code == 409
+        assert client.post("/api/index/rebuild", json={"model": str(model)}).status_code == 422
+        assert client.post("/api/embedding/select", json={"model": "unknown"}).status_code == 400
+        assert client.post("/api/embedding/select", json={"model": str(model)}).json()["state"] == "ready"
+        assert client.get("/api/setup").json()["embedding_model"] == str(model.resolve())
+        assert (
+            client.post("/api/sources/pst", json={"paths": [str(model)]}).json()["items"][0]["status"]
+            == "error"
+        )
+        store = open_store(settings.data_dir)
+        with store.batch() as conn:
+            conn.execute("INSERT INTO setting VALUES ('embedding.dim', '1024')")
+        store.close()
+        assert client.post("/api/embedding/select", json={"model": str(model)}).status_code == 409
+
+
+def test_search_reset_preserves_user_and_mail_data(tmp_path: Path) -> None:
+    from mailmgr.features.search.service import clear_index
+
+    store = open_store(tmp_path)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO setting VALUES ('test', ?)", (json.dumps("유지"),))
+        conn.execute("INSERT INTO mail (subject, created_at) VALUES ('유지할 메일', '2026-11-09')")
+        conn.execute("INSERT INTO mail_fts(rowid, subject) VALUES (1, '검색')")
+        clear_index(conn)
+    assert store.writer.execute("SELECT COUNT(*) FROM mail_fts").fetchone()[0] == 0
+    assert store.writer.execute("SELECT subject FROM mail").fetchone()[0] == "유지할 메일"
+    assert (
+        json.loads(store.writer.execute("SELECT value FROM setting WHERE key='test'").fetchone()[0]) == "유지"
+    )
+    store.close()
+
+
+def test_model_vram_and_offline_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.app.build import models
+
+    monkeypatch.setattr(models, "gpu_info", lambda: [{"name": "8GB", "vram_bytes": 8 * 1024**3}])
+    candidates = models.candidates()
+    assert candidates[0]["model"] == "nlpai-lab/KURE-v3"
+    assert candidates[0]["score"] == "0.8027"
+    assert candidates[-1]["available"] is False
+    with pytest.raises(ValueError, match="VRAM"):
+        models.validate_model("Qwen/Qwen3-Embedding-4B")
+    with pytest.raises(ValueError):
+        models.validate_model(str(tmp_path))
+
+
+def test_shutdown_stops_after_committed_batch_and_restart_continues(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import BuildWorker, enqueue
+
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    connections: list[int] = []
+
+    class Handler:
+        kind = "test"
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            connections.append(threading.get_ident())
+            if cursor is None:
+                entered.set()
+                assert release.wait(5)
+                return BatchResult(1, 1, False, 2)
+            return BatchResult(2, 1, True, 2)
+
+    enqueue(store, "retry", steps=[("test", {})])
+    worker = BuildWorker(settings, factory=lambda *_: {"test": Handler()})
+    worker.start()
+    assert entered.wait(5)
+    stopper = threading.Thread(target=worker.close)
+    stopper.start()
+    assert worker._stop.wait(5)
+    release.set()
+    stopper.join(5)
+    assert not stopper.is_alive()
+    assert connections == [connections[0]] and connections[0] != threading.get_ident()
+    assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "running"
+    restarted = BuildWorker(settings, factory=lambda *_: {"test": Handler()})
+    restarted.run_next(store)
+    assert store.writer.execute("SELECT progress_done FROM job").fetchone()[0] == 2
+    store.close()
+
+
+def test_environment_and_desktop_routes_use_only_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mailmgr.app.build import api, env
+
+    monkeypatch.setattr(env, "gpu_info", lambda: [{"name": "시험 GPU", "vram_bytes": 8 * 1024**3}])
+    monkeypatch.setattr(env, "outlook_installed", lambda: True)
+    monkeypatch.setattr(env, "outlook_running", lambda: False)
+    monkeypatch.setattr(
+        env, "ollama_status", lambda _: {"running": True, "models": [], "missing": ["gemma4:e4b"]}
+    )
+    result = env.inspect_environment(tmp_path, "http://127.0.0.1:11434")
+    assert result["items"][0]["status"] == "ok"
+    assert result["items"][1]["status"] == "warning"
+    assert result["items"][2]["status"] == "problem"
+    assert "ollama pull gemma4:e4b" in result["items"][2]["detail"]
+    monkeypatch.setattr(api, "browse_pst", lambda: [r"C:\사본\sample.pst"])
+    folder = {"entry_id": "f1", "store_id": "s1", "name": "받은편지함", "path": "계정/받은편지함", "count": 2}
+    monkeypatch.setattr(api, "outlook_folders", lambda: [folder])
+    monkeypatch.setattr(api, "add_outlook", lambda *_: [1])
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/setup/env").json()["gpus"][0]["name"] == "시험 GPU"
+        assert len(client.get("/api/embedding/candidates").json()["items"]) == 4
+        assert client.post("/api/sources/pst/browse").json()["paths"] == [r"C:\사본\sample.pst"]
+        assert client.post("/api/outlook/folders").json()["items"] == [folder]
+        assert client.post("/api/sources/outlook", json={"folders": [folder]}).json()["source_ids"] == [1]
+        assert client.post("/api/sources/outlook", json={"folders": []}).status_code == 422
+        assert client.post("/api/sources/999/unregister").status_code == 404
+
+
+def test_endpoint_keys_never_reflected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.app.build import api
+    from mailmgr.core.llm import MemoryCredentialStore
+
+    creds = MemoryCredentialStore()
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: creds)
+
+    class Gateway:
+        def test_endpoint(self, *args: object) -> tuple[bool, float, str]:
+            return False, 0.1, "provider reflected test-secret-key"
+
+    monkeypatch.setattr(api, "gateway", lambda _: Gateway())
+    settings = Settings(data_dir=tmp_path)
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        response = client.post(
+            "/api/llm/endpoints",
+            json={
+                "name": "fake",
+                "kind": "openai",
+                "base_url": "https://example.invalid/v1",
+                "api_key": "test-secret-key",
+            },
+        )
+        assert response.status_code == 200
+        assert creds.get("fake") == "test-secret-key"
+        assert "test-secret-key" not in client.get("/api/llm/endpoints").text
+        response = client.post("/api/llm/endpoints/fake/test", json={"model": "fake"})
+        assert response.status_code == 200 and response.json()["ok"] is False
+        assert "test-secret-key" not in response.text
+        response = client.post("/api/llm/endpoints", json={"name": {}, "api_key": "test-secret-key"})
+        assert response.status_code == 422 and "test-secret-key" not in response.text
+        assert b"test-secret-key" not in (tmp_path / "mail.db").read_bytes()
+        assert (
+            client.post(
+                "/api/llm/endpoints", json={"name": "bad", "base_url": "https://key@host"}
+            ).status_code
+            == 400
+        )
+
+
+def test_download_reports_bytes_without_loading_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.app.build import models
+
+    manager = models.ModelDownloads()
+    observed = []
+
+    def snapshot(*args: object, **kwargs: object) -> str:
+        bar = kwargs["tqdm_class"](
+            total=1000, initial=0, unit="B", desc="Reconstructing (incomplete total...)"
+        )
+        bar.update(250)
+        observed.append(manager.status())
+        bar.close()
+        return "cached"
+
+    monkeypatch.setattr(models, "snapshot_download", snapshot)
+    monkeypatch.setattr(models, "cached_model", lambda _: True)
+    manager._download("nlpai-lab/KURE-v3")
+    assert observed[0]["received_bytes"] == 250
+    assert observed[0]["total_bytes"] == 1000
+    assert manager.status()["state"] == "ready"
+
+
+def test_build_api_routes_and_confirmed_rebuild(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.app import server
+    from mailmgr.app.build.worker import PIPELINE, BuildWorker
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            return BatchResult(None, 1, True, 1)
+
+    monkeypatch.setattr(
+        server,
+        "BuildWorker",
+        lambda settings: BuildWorker(settings, factory=lambda *_: {kind: Handler(kind) for kind in PIPELINE}),
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "modules.json").write_text("[]", encoding="utf-8")
+    (model / "config_sentence_transformers.json").write_text("{}", encoding="utf-8")
+    settings = Settings(data_dir=tmp_path / "data")
+    store = open_store(settings.data_dir)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO setting VALUES ('setup.ollama_tested','true')")
+        conn.execute("INSERT INTO source(kind,display_name) VALUES ('outlook','시험 계정')")
+    store.close()
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/embedding/select", json={"model": str(model)}).status_code == 200
+        response = client.post("/api/builds", json={"kind": "initial"})
+        assert response.status_code == 200
+        bid = response.json()["id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            builds = client.get("/api/builds/current").json()["items"]
+            if builds[0]["state"] == "done":
+                break
+            time.sleep(0.01)
+        assert builds[0]["state"] == "done"
+        assert [s["kind"] for s in builds[0]["steps"]] == list(PIPELINE)
+        assert client.get(f"/api/builds/{bid}/failures").json() == {"items": []}
+        assert client.post(f"/api/builds/{bid}/retry", json={}).status_code == 409
+        assert client.post(f"/api/builds/{bid}/pause").status_code == 409
+        assert client.post("/api/builds/9999/resume").status_code == 404
+        assert client.post("/api/setup/complete").status_code == 200
+        assert client.get("/api/setup").json()["completed"] is True
+        assert (
+            client.post("/api/index/rebuild", json={"model": str(model), "confirmed": False}).status_code
+            == 422
+        )
+        assert (
+            client.post("/api/index/rebuild", json={"model": str(model), "confirmed": True}).status_code
+            == 200
+        )
+
+
+def test_rebuild_restart_does_not_erase_newly_written_index(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import BuildWorker, enqueue
+
+    store = open_store(tmp_path)
+    settings = Settings(data_dir=tmp_path)
+
+    class Handler:
+        kind = "search.index"
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            if cursor is None:
+                ctx.conn.execute("INSERT INTO mail_fts(rowid,subject) VALUES (1,'첫 묶음')")
+                worker.pause(bid)
+                return BatchResult(1, 1, False)
+            assert ctx.conn.execute("SELECT COUNT(*) FROM mail_fts").fetchone()[0] == 1
+            return BatchResult(2, 1, True)
+
+    bid = enqueue(store, "rebuild_index", params={"model": "fake"})
+    worker = BuildWorker(settings, factory=lambda *_: {"search.index": Handler()})
+    worker.run_next(store)
+    from mailmgr.app.build.worker import resume
+
+    resume(store, bid)
+    worker = BuildWorker(settings, factory=lambda *_: {"search.index": Handler()})
+    worker.run_next(store)
+    assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "done"
+    store.close()
+
+
+def test_server_holds_process_run_lock(tmp_path: Path) -> None:
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+
+    with (
+        RunLock(tmp_path),
+        pytest.raises(AlreadyRunningError),
+        TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765"),
+    ):
+        pass
+
+
+def test_worker_accepts_queue_commands_between_batches(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import BuildWorker, enqueue
+
+    store = open_store(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Handler:
+        kind = "test"
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            calls.append(ctx.job_id)
+            if len(calls) == 1:
+                entered.set()
+                assert release.wait(5)
+                return BatchResult(1, 1, False)
+            return BatchResult(2, 1, True)
+
+    first = enqueue(store, "retry", steps=[("test", {})])
+    worker = BuildWorker(Settings(data_dir=tmp_path), factory=lambda *_: {"test": Handler()})
+    worker.start()
+    try:
+        assert entered.wait(5)
+        future = worker.execute(lambda own_store: enqueue(own_store, "retry", steps=[("test", {})]))
+        assert not future.done()
+        release.set()
+        second = future.result(timeout=5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            states = [r[0] for r in store.writer.execute("SELECT state FROM build ORDER BY id")]
+            if states == ["done", "done"]:
+                break
+            time.sleep(0.01)
+        assert states == ["done", "done"] and second > first
+        assert calls[0] == calls[1] and calls[2] != calls[0]
+    finally:
+        release.set()
+        worker.close()
+        store.close()

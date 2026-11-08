@@ -14,13 +14,16 @@ from mailmgr.core.embedding import DIMENSION, Embedding, ModelMismatch
 from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import now_utc
-from mailmgr.features.search.adapters.kiwi import KiwiTokenizer
+from mailmgr.features.search.adapters.kiwi import default_tokenizer
+from mailmgr.features.search.adapters.tokens import model_counter
 from mailmgr.features.search.domain.rules import (
+    TokenCounter,
     clean_text,
     context_lines,
+    index_spans,
     input_fingerprint,
     is_short_reply,
-    split_chunks,
+    source_text,
     vector_text,
     without_signature,
 )
@@ -31,13 +34,32 @@ MailState = Callable[[sqlite3.Connection, int], str | None]
 PinModel = Callable[[sqlite3.Connection, str, int], None]
 
 
+def clear_index(conn: sqlite3.Connection) -> None:
+    """검색 소유 표만 비운다. 호출자의 트랜잭션에 참여한다."""
+    conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
+    for table in ("chunk_vec", "index_chunk", "index_source", "fts_doc"):
+        conn.execute(f"DELETE FROM {table}")  # noqa: S608 - 고정된 검색 표 목록
+
+
+class StaleChunk(ValueError):
+    """원천이 바뀌어 저장된 위치를 다시 색인해야 한다."""
+
+
 @dataclass(frozen=True)
 class Source:
     kind: str
     key: str
     state: str
-    texts: list[str]
+    part: str
+    content: str
+    prefix: str
+    suffix: str
+    spans: list[tuple[int, int]]
     keywords: tuple[str, str, str] | None = None
+
+    @property
+    def texts(self) -> list[str]:
+        return [vector_text(self.prefix, self.content[start:end], self.suffix) for start, end in self.spans]
 
     @property
     def fingerprint(self) -> str:
@@ -52,6 +74,10 @@ class FileInput:
     description: str
     text: str
     keywords: str
+    part: str
+
+
+FileCache = dict[tuple[str, str], FileInput]
 
 
 def _files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str, str]]:
@@ -79,11 +105,18 @@ def _files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str, str]]:
     return result
 
 
-def _file_input(conn: sqlite3.Connection, kind: str, key: str, name: str) -> FileInput:
+def _file_input(conn: sqlite3.Connection, kind: str, key: str, name: str, count: TokenCounter) -> FileInput:
     first = conn.execute(
         "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY mail_id, ordinal LIMIT 1", (key,)
     ).fetchone()
-    name = (first[0] or "") if first else name
+    if first:
+        name = first[0] or ""
+    else:
+        first_image = conn.execute(
+            "SELECT mail_id FROM body_image WHERE blob_hash=? ORDER BY mail_id,seq LIMIT 1", (key,)
+        ).fetchone()
+        if first_image:
+            name = next((n for _, h, n in _files(conn, first_image[0]) if h == key), name)
     raw = conn.execute("SELECT * FROM attachment_text WHERE blob_hash=?", (key,)).fetchone()
     att = conn.execute(
         "SELECT * FROM attachment_interpretation WHERE blob_hash=? AND status='done'", (key,)
@@ -94,10 +127,159 @@ def _file_input(conn: sqlite3.Connection, kind: str, key: str, name: str) -> Fil
     description = att["description"] if att else ""
     image_text = img["text_md"] if img else ""
     image_description = img["description"] if img else ""
-    keywords = "\n".join([raw_text, scan, description, image_description, image_text])
+    tokenizer = default_tokenizer()
     if kind == "image" or img:
-        return FileInput("image", key, name, image_description, image_text, keywords)
-    return FileInput("attachment", key, name, description, raw_text or scan, keywords)
+        keywords = tokenizer.file_keywords(
+            source_text("attachment_text", image_text), image_description, count
+        )
+        return FileInput("image", key, name, image_description, image_text, keywords, "image_text")
+    keywords = tokenizer.file_keywords(source_text("attachment_text", raw_text or scan), description, count)
+    return FileInput(
+        "attachment",
+        key,
+        name,
+        description,
+        raw_text or scan,
+        keywords,
+        "attachment_text" if raw_text else "scan_text",
+    )
+
+
+def _source(
+    kind: str,
+    key: str,
+    state: str,
+    part: str,
+    content: str,
+    title: str,
+    summary: str,
+    relations: list[str],
+    count: TokenCounter,
+    keywords: tuple[str, str, str] | None = None,
+    *,
+    short: bool = False,
+) -> Source:
+    prefix, suffix = context_lines(clean_text(title), clean_text(summary), relations, count)
+    spans = [] if short else index_spans(part, content, count)
+    return Source(kind, key, state, part, content, prefix, suffix, spans, keywords)
+
+
+def _mail_source(
+    conn: sqlite3.Connection,
+    mid: int,
+    state: str,
+    count: TokenCounter,
+    cache: FileCache,
+) -> tuple[Source | None, list[FileInput]]:
+    row = conn.execute(
+        "SELECT m.subject, b.new_body_md, b.signature_md, t.title, mi.summary"
+        " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
+        " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
+        " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done' WHERE m.id=?",
+        (mid,),
+    ).fetchone()
+    if row is None:
+        return None, []
+    refs = _files(conn, mid)
+    keyword_files: list[str] = []
+    files: list[FileInput] = []
+    for kind, key, name in refs:
+        if (kind, key) not in cache:
+            cache[(kind, key)] = _file_input(conn, kind, key, name, count)
+        value = cache[(kind, key)]
+        files.append(value)
+        # 이름은 추출 실패 첨부에도 남긴다. 원래 철자와 Kiwi 단어를 함께 검색한다.
+        keyword_files.append(
+            " ".join(dict.fromkeys([name, *default_tokenizer()(name).split(), *value.keywords.split()]))
+        )
+    body = without_signature(row["new_body_md"], row["signature_md"])
+    plain = plain_text(body)
+    relations = [
+        str(r[0])
+        for r in conn.execute(
+            "SELECT relation FROM file_relation WHERE mail_id=? AND status='done'"
+            " ORDER BY CASE kind WHEN 'image' THEN 0 ELSE 1 END, seq",
+            (mid,),
+        )
+    ]
+    return _source(
+        "mail",
+        str(mid),
+        state,
+        "mail_body",
+        source_text("mail_body", row["new_body_md"], signature=row["signature_md"]),
+        row["title"] or row["subject"] or "",
+        row["summary"] or "",
+        relations,
+        count,
+        (row["subject"] or "", plain, " ".join(keyword_files)),
+        short=is_short_reply(plain, bool(refs)),
+    ), files
+
+
+def _file_source(value: FileInput, state: str, count: TokenCounter) -> Source:
+    label = "이미지" if value.kind == "image" else "첨부"
+    return _source(
+        value.kind,
+        value.key,
+        state,
+        value.part,
+        source_text(value.part, value.text, description=value.description),
+        f"{label}: {value.name}",
+        "" if value.kind == "image" else value.description,
+        [],
+        count,
+    )
+
+
+def _matches_index(conn: sqlite3.Connection, source: Source, fingerprint: str) -> bool:
+    if source.fingerprint != fingerprint:
+        return False
+    # 청크 사이 공백만 바뀌면 벡터 글과 지문은 같아도 뒤 청크의 위치는 옮겨진다.
+    positions = conn.execute(
+        "SELECT seq,part,start,end FROM index_chunk WHERE owner_kind=? AND owner_key=? ORDER BY seq",
+        (source.kind, source.key),
+    )
+    return [tuple(r) for r in positions] == [
+        (seq, source.part, start, end) for seq, (start, end) in enumerate(source.spans)
+    ]
+
+
+def chunk_text(conn: sqlite3.Connection, chunk_id: int, *, count_tokens: TokenCounter | None = None) -> str:
+    """현재 원천으로 머리말 포함 벡터 텍스트를 조립한다. 낡은 위치는 StaleChunk다.
+
+    기본 토큰 계산은 고정 모델의 로컬 토크나이저만 쓴다(GPU·외부 통신 없음).
+    시험이나 이미 로드한 모델은 같은 모델의 count_tokens를 주입할 수 있다.
+    """
+    row = conn.execute(
+        "SELECT c.*, s.input_hash FROM index_chunk c JOIN index_source s"
+        " ON s.owner_kind=c.owner_kind AND s.owner_key=c.owner_key WHERE c.id=?",
+        (chunk_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(chunk_id)
+    count = count_tokens if count_tokens is not None else model_counter(row["embed_model"])
+    kind, key = row["owner_kind"], row["owner_key"]
+    source: Source | None = None
+    if kind == "mail":
+        source, _ = _mail_source(conn, int(key), "", count, {})
+    else:
+        # 본문 이미지의 대체 파일 이름도 색인 때와 같은 첫 메일·본문 순서로 고른다.
+        refs = conn.execute(
+            "SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
+            " SELECT mail_id FROM body_image WHERE blob_hash=? ORDER BY mail_id",
+            (key, key),
+        )
+        for ref in refs:
+            match = next(((k, name) for k, h, name in _files(conn, ref[0]) if h == key), None)
+            if match:
+                value = _file_input(conn, match[0], key, match[1], count)
+                if value.kind == kind:
+                    source = _file_source(value, "", count)
+                    break
+    if source is None or not _matches_index(conn, source, row["input_hash"]):
+        raise StaleChunk("원천이 바뀌었습니다. 다시 색인이 필요합니다")
+    return vector_text(source.prefix, source.content[row["start"] : row["end"]], source.suffix)
 
 
 class IndexJob:
@@ -115,83 +297,40 @@ class IndexJob:
         if batch_size < 1:
             raise ValueError("묶음 크기는 양수여야 한다")
         self.embedding, self.mail_state, self.pin_model = embedding, mail_state, pin_model
-        self.lease, self.tokenize, self.batch_size = lease, tokenize or KiwiTokenizer(), batch_size
-        # 한 번의 실행(run) 동안 바뀐 소유 목록을 한 번만 계산한다. 작업 실행은 한 프로세스만 하므로
-        # 실행 중에 입력 표가 바뀌지 않는다. 끝나면(완료·실패·일시정지) 버리고 다음 실행에서 다시 훑는다.
+        self.lease, self.tokenize, self.batch_size = lease, tokenize or default_tokenizer(), batch_size
+        # 실행 중 원천은 고정된다. 완료·실패·일시정지 뒤에는 목록을 버린다.
         self._plan: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] | None = None
 
     def finish(self) -> None:
         self._plan = None
         self.lease.release("embedding")
 
-    def _texts(self, title: str, summary: str, body: str, relations: list[str]) -> list[str]:
-        count = self.embedding.count_tokens
-        prefix, suffix = context_lines(clean_text(title), clean_text(summary), relations, count)
-        return [vector_text(prefix, chunk, suffix) for chunk in split_chunks(clean_text(body), count)]
-
     def sources(self, conn: sqlite3.Connection) -> dict[tuple[str, str], Source]:
         result: dict[tuple[str, str], Source] = {}
         files: dict[tuple[str, str], tuple[FileInput, str]] = {}
-        file_cache: dict[tuple[str, str], FileInput] = {}
-        for row in conn.execute(
-            "SELECT m.id, m.subject, b.new_body_md, b.signature_md, t.title, mi.summary"
-            " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
-            " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
-            " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done' ORDER BY m.id"
-        ):
-            mid = int(row["id"])
+        cache: FileCache = {}
+        for row in conn.execute("SELECT mail_id FROM mail_body ORDER BY mail_id"):
+            mid = int(row[0])
             state = self.mail_state(conn, mid)
             if state not in ELIGIBLE:
                 continue
             state = str(state)
-            refs = _files(conn, mid)
-            keyword_files: list[str] = []
-            for kind, key, name in refs:
-                cache_key = (kind, key)
-                if cache_key not in file_cache:
-                    file_cache[cache_key] = _file_input(conn, kind, key, name)
-                value = file_cache[cache_key]
-                keyword_files.append(f"{name}\n{value.keywords}")
-                # 첨부된 이미지도 이미지 소유로 한 번만 저장한다.
+            source, values = _mail_source(conn, mid, state, self.embedding.count_tokens, cache)
+            if source is None:
+                continue
+            result[("mail", str(mid))] = source
+            for value in values:
                 if (value.kind == "image" and value.description) or (
                     value.kind == "attachment" and value.text.strip()
                 ):
-                    owner = (value.kind, key)
+                    owner = value.kind, value.key
                     previous = files.get(owner)
                     effective = (
                         "indexed" if state == "indexed" or (previous and previous[1] == "indexed") else state
                     )
                     files[owner] = value, effective
-            body = without_signature(row["new_body_md"], row["signature_md"])
-            plain = plain_text(body)
-            relations = [
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT relation FROM file_relation WHERE mail_id=? AND status='done'"
-                    " ORDER BY CASE kind WHEN 'image' THEN 0 ELSE 1 END, seq",
-                    (mid,),
-                )
-            ]
-            texts = (
-                []
-                if is_short_reply(plain, bool(refs))
-                else self._texts(row["title"] or row["subject"] or "", row["summary"] or "", body, relations)
-            )
-            result[("mail", str(mid))] = Source(
-                "mail",
-                str(mid),
-                state,
-                texts,
-                (row["subject"] or "", plain, plain_text("\n".join(keyword_files))),
-            )
         for owner, (value, state) in files.items():
-            label = "이미지" if value.kind == "image" else "첨부"
-            if value.kind == "image":
-                # 설명과 그림 속 글자는 모두 내용이다. 긴 설명도 청크로 나눠 보존한다.
-                texts = self._texts(f"{label}: {value.name}", "", value.description + "\n" + value.text, [])
-            else:
-                texts = self._texts(f"{label}: {value.name}", value.description, value.text, [])
-            result[owner] = Source(*owner, state, texts)
+            result[owner] = _file_source(value, state, self.embedding.count_tokens)
         return result
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
@@ -202,7 +341,7 @@ class IndexJob:
         selected, rest = self._plan[: self.batch_size], self._plan[self.batch_size :]
         writes: list[Source] = []
         for owner, source, old in selected:
-            if source is not None and old is not None and old["input_hash"] == source.fingerprint:
+            if source is not None and old is not None and _matches_index(ctx.conn, source, old["input_hash"]):
                 ctx.conn.execute(
                     "UPDATE chunk_vec SET triage_state=? WHERE chunk_id IN"
                     " (SELECT id FROM index_chunk WHERE owner_kind=? AND owner_key=?)",
@@ -217,7 +356,8 @@ class IndexJob:
             if source is not None:
                 writes.append(source)
         self._write(ctx.conn, writes)
-        # 묶음이 커밋된 뒤에만 남은 목록으로 넘어간다. 예외가 나면 실행이 끝나고 목록을 버린다.
+        if not rest:
+            self._compact_keywords(ctx.conn)
         self._plan = rest
         return BatchResult(None, len(selected), not rest)
 
@@ -233,7 +373,7 @@ class IndexJob:
             old = previous.get(owner)
             if (
                 old is None
-                or old["input_hash"] != candidate.fingerprint
+                or not _matches_index(conn, candidate, old["input_hash"])
                 or old["triage_state"] != candidate.state
             ):
                 changes.append((owner, candidate, old))
@@ -249,11 +389,32 @@ class IndexJob:
         )
         conn.execute("DELETE FROM index_source WHERE owner_kind=? AND owner_key=?", owner)
         if owner[0] == "mail":
-            conn.execute("DELETE FROM mail_fts WHERE rowid=?", (int(owner[1]),))
+            conn.execute("UPDATE fts_doc SET live=0 WHERE mail_id=? AND live=1", (int(owner[1]),))
+
+    def _write_keywords(self, conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str]) -> None:
+        doc = conn.execute("INSERT INTO fts_doc(mail_id,live) VALUES (?,1)", (mid,))
+        conn.execute(
+            "INSERT INTO mail_fts(rowid, subject, body, attachments) VALUES (?,?,?,?)",
+            (doc.lastrowid, self.tokenize(keywords[0]), self.tokenize(keywords[1]), keywords[2]),
+        )
+
+    def _compact_keywords(self, conn: sqlite3.Connection) -> None:
+        live, dead = conn.execute(
+            "SELECT COALESCE(sum(live),0), COALESCE(sum(1-live),0) FROM fts_doc"
+        ).fetchone()
+        if dead * 5 <= live:
+            return
+        mids = [r[0] for r in conn.execute("SELECT mail_id FROM fts_doc WHERE live=1 ORDER BY mail_id")]
+        conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
+        conn.execute("DELETE FROM fts_doc")
+        cache: FileCache = {}
+        for mid in mids:
+            source, _ = _mail_source(conn, mid, "", self.embedding.count_tokens, cache)
+            if source is not None and source.keywords is not None:
+                self._write_keywords(conn, mid, source.keywords)
 
     def _write(self, conn: sqlite3.Connection, sources: list[Source]) -> None:
-        # 묶음의 모든 청크를 한 번에 임베딩한다(소유마다 따로 부르면 GPU 묶음이 1~2개로 작아진다).
-        texts = [t for s in sources for t in s.texts]
+        texts = [t for source in sources for t in source.texts]
         vectors = iter(self.embedding.encode_documents(texts) if texts else [])
         for source in sources:
             self._write_one(conn, source, vectors)
@@ -263,19 +424,21 @@ class IndexJob:
             "INSERT INTO index_source VALUES (?,?,?,?,?,?)",
             (source.kind, source.key, source.fingerprint, source.state, self.embedding.model_name, now_utc()),
         )
-        for seq, text in enumerate(source.texts):
+        for seq, ((start, end), text) in enumerate(zip(source.spans, source.texts, strict=True)):
             vector = next(vectors)
             norm = math.sqrt(sum(v * v for v in vector))
             if len(vector) != DIMENSION or not math.isfinite(norm) or abs(norm - 1) > 0.001:
                 raise ValueError("임베딩은 정규화된 1024차원 유한 벡터여야 한다")
             chunk = conn.execute(
-                "INSERT INTO index_chunk(owner_kind, owner_key, seq, text, token_count, embed_model)"
-                " VALUES (?,?,?,?,?,?)",
+                "INSERT INTO index_chunk(owner_kind,owner_key,seq,part,start,end,token_count,embed_model)"
+                " VALUES (?,?,?,?,?,?,?,?)",
                 (
                     source.kind,
                     source.key,
                     seq,
-                    text,
+                    source.part,
+                    start,
+                    end,
                     self.embedding.count_tokens(text),
                     self.embedding.model_name,
                 ),
@@ -285,7 +448,4 @@ class IndexJob:
                 (chunk.lastrowid, sqlite_vec.serialize_float32(vector), source.kind, source.state),
             )
         if source.keywords is not None:
-            conn.execute(
-                "INSERT INTO mail_fts(rowid, subject, body, attachments) VALUES (?,?,?,?)",
-                (int(source.key), *(self.tokenize(x) for x in source.keywords)),
-            )
+            self._write_keywords(conn, int(source.key), source.keywords)

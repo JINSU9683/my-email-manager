@@ -208,8 +208,24 @@ class FilesJob:
         self.loaded = stage
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
-        items = self.pending(ctx.conn, self.batch_size)
+        seen = list(cursor or []) if ctx.params.get("retry_failed") else []
+        if ctx.params.get("retry_failed"):
+            eligible = eligible_hashes(ctx.conn, self.mail_state)
+            items = [
+                (kind, str(r[0]))
+                for kind, table in (("image", "image_text"), ("attachment", "attachment_interpretation"))
+                for r in ctx.conn.execute(
+                    f"SELECT blob_hash FROM {table} WHERE status IN ('failed','refused') ORDER BY blob_hash"  # noqa: S608
+                )
+                if r[0] in eligible and f"{kind}:{r[0]}" not in seen
+            ][: self.batch_size]
+        else:
+            items = self.pending(ctx.conn, self.batch_size)
         for kind, h in items:
+            table = "image_text" if kind == "image" else "attachment_interpretation"
+            ref = f"{kind}:{h}"
+            if ctx.params.get("retry_failed"):
+                ctx.conn.execute(f"DELETE FROM {table} WHERE blob_hash=? AND status!='done'", (h,))  # noqa: S608
             try:
                 if kind == "image":
                     self._image(ctx.conn, h)
@@ -224,9 +240,15 @@ class FilesJob:
                     f"INSERT OR IGNORE INTO {table} (blob_hash, status, created_at) VALUES (?, 'failed', ?)",  # noqa: S608 - constant table names
                     (h, now_utc()),
                 )
+            status = ctx.conn.execute(f"SELECT status FROM {table} WHERE blob_hash=?", (h,)).fetchone()  # noqa: S608
+            if status and status[0] == "done":
+                ctx.resolve(FILES, ref)
+            else:
+                ctx.record_failure(FILES, ref, "파일 해석 실패 또는 모델 거부")
+            seen.append(ref)
         if not items:
             self._switch(ctx.conn, None)
-        return BatchResult(None, len(items), not items)
+        return BatchResult(seen if ctx.params.get("retry_failed") else None, len(items), not items)
 
     def _image(self, conn: sqlite3.Connection, h: str) -> None:
         if self.gateway is None:
@@ -416,6 +438,7 @@ class MailsJob:
         writer = InterpretationWriter(ctx.conn, self.root, self.mail_state)
         changed = writer.prune()
         inputs = []
+        seen = list(cursor or []) if ctx.params.get("retry_failed") else []
         for r in ctx.conn.execute("SELECT id FROM mail WHERE is_restored = 0 ORDER BY id"):
             mid = int(r[0])
             state = self.mail_state(ctx.conn, mid)
@@ -425,9 +448,11 @@ class MailsJob:
             if value is None:
                 continue
             old = ctx.conn.execute(
-                "SELECT input_hash FROM mail_interpretation WHERE mail_id = ?", (mid,)
+                "SELECT input_hash, status FROM mail_interpretation WHERE mail_id = ?", (mid,)
             ).fetchone()
-            if old and old[0] == value.input_hash:
+            if ctx.params.get("retry_failed") and (not old or old["status"] != "failed" or mid in seen):
+                continue
+            if old and old[0] == value.input_hash and not ctx.params.get("retry_failed"):
                 # 파일 출력과 DB 커밋 사이에 중단되었거나 AI 문서가 지워진 경우도 복구한다.
                 if not writer.exists(mid):
                     writer.render(mid)
@@ -442,7 +467,25 @@ class MailsJob:
                 break
         try:
             for value in inputs:
-                self._interpret(ctx.conn, value)
+                try:
+                    self._interpret(ctx.conn, value)
+                except LlmUnavailable:
+                    raise
+                except Exception:
+                    ctx.conn.execute(
+                        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+                        " VALUES (?,'failed','(해석 실패)','llm',?) ON CONFLICT(mail_id) DO UPDATE SET"
+                        " status='failed',input_hash=excluded.input_hash",
+                        (value.mid, value.input_hash),
+                    )
+                status = ctx.conn.execute(
+                    "SELECT status FROM mail_interpretation WHERE mail_id=?", (value.mid,)
+                ).fetchone()[0]
+                if status == "done":
+                    ctx.resolve(MAILS, f"mail:{value.mid}")
+                else:
+                    ctx.record_failure(MAILS, f"mail:{value.mid}", "메일 해석 실패")
+                seen.append(value.mid)
                 writer.render(value.mid)
                 publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": value.mid})
                 changed = True
@@ -451,7 +494,7 @@ class MailsJob:
                 self.release(ctx.conn, MAIL_STAGE)
         if changed or not (self.root / "ai/index.md").exists():
             writer.indexes()
-        return BatchResult(None, len(inputs), not inputs)
+        return BatchResult(seen if ctx.params.get("retry_failed") else None, len(inputs), not inputs)
 
     def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:
         method, summary = summary_rule(value.body, value.state)

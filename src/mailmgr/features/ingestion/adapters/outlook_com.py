@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -62,6 +63,36 @@ class OutlookMailbox:
             f = com_retry(partial(self.ns.GetDefaultFolder, kind))
             out.append(ComFolder(str(f.EntryID), str(f.StoreID), str(f.FolderPath)))
         return out
+
+    def folder_tree(self) -> list[dict[str, Any]]:
+        """폴더 메타데이터만 읽는다. 항목 본문과 첨부에는 접근하지 않는다."""
+        result: list[dict[str, Any]] = []
+
+        def walk(folder: Any, store_id: str, depth: int, defaults: set[str]) -> None:
+            entry_id = str(folder.EntryID)
+            result.append(
+                {
+                    "entry_id": entry_id,
+                    "store_id": store_id,
+                    "name": str(folder.Name),
+                    "path": str(folder.FolderPath),
+                    "count": int(com_retry(lambda: folder.Items.Count)),
+                    "depth": depth,
+                    "default": entry_id in defaults,
+                    "selectable": int(folder.DefaultItemType) == 0,
+                }
+            )
+            for child in folder.Folders:
+                walk(child, store_id, depth + 1, defaults)
+
+        for store in self.ns.Stores:
+            defaults: set[str] = set()
+            for kind in (OL_FOLDER_INBOX, OL_FOLDER_SENT):
+                # 기본 폴더가 없는 보관 스토어도 표시한다.
+                with suppress(Exception):
+                    defaults.add(str(com_retry(partial(store.GetDefaultFolder, kind)).EntryID))
+            walk(com_retry(store.GetRootFolder), str(store.StoreID), 0, defaults)
+        return result
 
     def folder(self, entry_id: str, store_id: str) -> Any:
         return com_retry(lambda: self.ns.GetFolderFromID(entry_id, store_id))

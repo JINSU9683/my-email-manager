@@ -47,3 +47,30 @@ button:disabled { opacity: 0.5; cursor: default; }
 .list td:nth-child(4), .actions button { white-space: nowrap; }
 .new { background: #fde68a; color: #92400e; border-radius: 6px; padding: 0 6px; margin-right: 6px; font-size: 0.75rem; }
 .reason { color: #6b7280; font-size: 0.8rem; white-space: normal; }
+.setup-form label { display: block; margin: 10px 0; }
+.setup-form input:not([type=checkbox]):not([type=radio]), .setup-form textarea, .setup-form select {
+  display: block; box-sizing: border-box; width: 100%; max-width: 650px; padding: 8px 10px;
+  border: 1px solid #d1d5db; border-radius: 8px; font: inherit; background: #fff;
+}
+.setup-form textarea { min-height: 90px; }
+input[type=radio], input[type=checkbox] { margin-right: 8px; }
+.setup-form .actions { margin: 12px 0; flex-wrap: wrap; }
+.wizard-steps { display: flex; gap: 12px; padding: 0; list-style: none; flex-wrap: wrap; color: #6b7280; }
+.wizard-steps li { padding: 6px 12px; border-radius: 8px; }
+.wizard-steps .active { color: #3b6fe0; background: #e8efff; font-weight: 600; }
+.wizard-actions { margin: 24px 0; justify-content: flex-end; }
+.env-item { padding: 8px 0; border-bottom: 1px solid #eef0f4; }
+.env-item p { margin: 4px 0; }
+.endpoint { padding: 12px 0; border-bottom: 1px solid #eef0f4; overflow-wrap: anywhere; }
+.endpoint p { margin: 4px 0; }
+.table-scroll { overflow-x: auto; margin-bottom: 16px; }
+.path { overflow-wrap: anywhere; max-width: 280px; }
+.result-message { white-space: pre-wrap; overflow-wrap: anywhere; }
+progress { accent-color: #3b6fe0; width: 220px; max-width: 100%; }
+.build-item { padding: 10px 0; border-top: 1px solid #eef0f4; }
+.build-steps { padding-left: 24px; }
+.build-steps li { padding: 5px; }
+.build-steps li span { display: inline-block; margin-right: 20px; }
+.build-steps progress { display: block; height: 8px; }
+details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+@media (max-width: 760px) { .topbar { flex-wrap: wrap; gap: 8px; } main { padding: 0 12px; } .status { width: 100%; } }

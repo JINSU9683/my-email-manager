@@ -5,10 +5,61 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Sequence
-from itertools import groupby
+from itertools import groupby, pairwise
 
 TokenCounter = Callable[[str], int]
+CHUNK_TOKENS = 500
+MAIL_OVERLAP_TOKENS = 50
+ATTACHMENT_TOKENS = 2000
+ATTACHMENT_CHUNKS = 4
+ATTACHMENT_KEYWORDS = 100
+MAIL_KEYWORD_POS = ("NN", "NR", "NP", "VV", "VA", "XR", "SL", "SN", "SH")
+ATTACHMENT_KEYWORD_POS = frozenset({"NNG", "NNP", "SL", "SN", "SH"})
+
+
+def attachment_prefix(text: str, count: TokenCounter) -> str:
+    return _prefix(text, count, ATTACHMENT_TOKENS)
+
+
+def attachment_keywords(tokens: Sequence[tuple[str, str]]) -> list[str]:
+    """첨부 하나의 빈도·첫 등장 순으로 정한다. 전체 메일함 통계는 쓰지 않는다."""
+    frequencies = Counter(form for form, tag in tokens if form and tag in ATTACHMENT_KEYWORD_POS)
+    # Counter의 삽입 순서와 stable sort로 같은 빈도의 첫 등장 순서를 보존한다.
+    if len(frequencies) > ATTACHMENT_KEYWORDS:
+        return sorted(frequencies, key=lambda word: -frequencies[word])[:ATTACHMENT_KEYWORDS]
+    return list(frequencies)
+
+
+def keyword_tokens(
+    text: str, tokens: Sequence[tuple[str, str, int, int]], *, attachment: bool = False
+) -> list[tuple[str, str]]:
+    """형태소 위치로 영문 품번을 보존하고 숫자에 붙은 단위도 남긴다."""
+    identifiers = list(
+        re.finditer(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![A-Za-z0-9])", text)
+    )
+    identifiers = [m for m in identifiers if re.search(r"[A-Za-z]", m[0]) and re.search(r"\d", m[0])]
+    result: list[tuple[str, str]] = []
+    emitted: set[int] = set()
+    previous_tag, previous_end = "", -1
+    identifier_index = 0
+    for form, tag, start, end in tokens:
+        while identifier_index < len(identifiers) and identifiers[identifier_index].end() <= start:
+            identifier_index += 1
+        identifier = identifiers[identifier_index] if identifier_index < len(identifiers) else None
+        if identifier is not None and not (identifier.start() <= start and end <= identifier.end()):
+            identifier = None
+        if identifier is not None:
+            if identifier.start() not in emitted:
+                result.append((identifier[0], "SL"))
+                emitted.add(identifier.start())
+        else:
+            # Kiwi는 원·개·대 같은 단위를 NNB로 나눈다. 숫자 바로 뒤일 때만 허용한다.
+            unit = attachment and tag == "NNB" and previous_tag == "SN" and start == previous_end
+            result.append((form, "SN" if unit else tag))
+        previous_tag, previous_end = tag, end
+    return result
 
 
 def clean_text(markdown: str) -> str:
@@ -40,49 +91,106 @@ def _prefix(text: str, count: TokenCounter, limit: int) -> str:
     return text[:lo]
 
 
-def split_chunks(text: str, count: TokenCounter, limit: int = 500) -> list[str]:
+def source_text(part: str, text: str, *, signature: str = "", description: str = "") -> str:
+    """위치의 기준이 되는 원천 글. 색인과 미리보기는 이 규칙을 공유한다."""
+    if part == "mail_body":
+        text = without_signature(text, signature)
+    elif part == "image_text":
+        text = description + "\n" + text
+    elif part not in {"attachment_text", "scan_text"}:
+        raise ValueError(f"알 수 없는 원천 칸: {part}")
+    return clean_text(text)
+
+
+def split_chunks(
+    text: str, count: TokenCounter, limit: int = CHUNK_TOKENS, *, overlap: int = 0
+) -> list[tuple[int, int]]:
+    """원천 글을 바꾸지 않고 문단·표·줄·토큰 창 경계의 위치를 돌려준다."""
     if limit < 1:
         raise ValueError("청크 한도는 양수여야 한다")
-    chunks: list[str] = []
-    pending = ""
+    if not 0 <= overlap < limit:
+        raise ValueError("겹침은 0 이상이고 청크 한도보다 작아야 한다")
+    chunks: list[tuple[int, int]] = []
+    pending: tuple[int, int] | None = None
 
-    def add(piece: str, separator: str) -> None:
+    def add(start: int, end: int) -> None:
         nonlocal pending
-        if not piece.strip():
+        while start < end and text[start].isspace():
+            start += 1
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        if start == end:
             return
-        joined = pending + separator + piece if pending else piece
-        if count(joined) <= limit:
-            pending = joined
+        if pending is not None and count(text[pending[0] : end]) <= limit:
+            pending = pending[0], end
         else:
-            if pending:
-                chunks.append(pending.strip())
-            pending = piece
+            if pending is not None:
+                chunks.append(pending)
+            pending = start, end
 
-    for paragraph in re.split(r"\n\s*\n", text.strip()):
+    boundaries = [0, *[m.end() for m in re.finditer(r"\n\s*\n", text)], len(text)]
+    for start, end in pairwise(boundaries):
+        paragraph = text[start:end]
         if not paragraph.strip():
             continue
         if count(paragraph) <= limit:
-            add(paragraph, "\n\n")
+            add(start, end)
             continue
-        # 문단 안에 표가 붙어 있어도 표 줄들을 먼저 묶어 보존한다.
-        units: list[str] = []
-        for table, lines in groupby(paragraph.splitlines(), key=lambda line: line.lstrip().startswith("|")):
-            rows = list(lines)
-            block = "\n".join(rows)
-            # 표 자체가 상한보다 길면 명세의 긴 문단 규칙대로 행 경계부터 나눈다.
-            units.extend([block] if table and count(block) <= limit else rows)
-        for unit in units:
-            if count(unit) <= limit:
-                add(unit, "\n")
-                continue
-            remaining = unit
-            while remaining:
-                piece = _prefix(remaining, count, limit)
-                add(piece, "\n")
-                remaining = remaining[len(piece) :]
-    if pending:
-        chunks.append(pending.strip())
+        lines: list[tuple[int, int]] = []
+        offset = start
+        for line in paragraph.splitlines(keepends=True):
+            lines.append((offset, offset + len(line)))
+            offset += len(line)
+        # 문단에 붙은 표도 한 덩어리로 보존한다. 큰 표는 행 경계부터 나눈다.
+        for table, group in groupby(lines, key=lambda span: text[span[0] : span[1]].lstrip().startswith("|")):
+            rows = list(group)
+            block = rows[0][0], rows[-1][1]
+            units = [block] if table and count(text[block[0] : block[1]]) <= limit else rows
+            for left, right in units:
+                forced = count(text[left:right]) > limit
+                if forced and pending is not None:
+                    chunks.append(pending)
+                    pending = None
+                while left < right:
+                    piece = _prefix(text[left:right], count, limit)
+                    end = left + len(piece)
+                    add(left, end)
+                    if end == right:
+                        break
+                    if forced and overlap:
+                        # 이 줄 안에서만 끝 overlap 토큰의 원천 위치를 되짚는다.
+                        lo, hi = left + 1, end
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if count(text[mid:end]) <= overlap:
+                                hi = mid
+                            else:
+                                lo = mid + 1
+                        left = lo
+                    else:
+                        left = end
+    if pending is not None:
+        chunks.append(pending)
     return chunks
+
+
+def index_spans(part: str, text: str, count: TokenCounter) -> list[tuple[int, int]]:
+    """원천 칸에 따른 색인 상한과 겹침. 위치는 정리된 전체 원천을 기준으로 한다."""
+    if part in {"attachment_text", "scan_text"}:
+        text = attachment_prefix(text, count)
+        spans: list[tuple[int, int]] = []
+        start = 0
+        # 첨부는 문단 크기에 따라 앞 2,000토큰 일부가 밀려나지 않게 네 토큰 창에 담는다.
+        for _ in range(ATTACHMENT_CHUNKS):
+            while start < len(text) and text[start].isspace():
+                start += 1
+            if start == len(text):
+                break
+            end = start + len(_prefix(text[start:], count, CHUNK_TOKENS))
+            spans.append((start, len(text[:end].rstrip())))
+            start = end
+        return spans
+    return split_chunks(text, count, overlap=MAIL_OVERLAP_TOKENS if part == "mail_body" else 0)
 
 
 def context_lines(
@@ -106,5 +214,14 @@ def vector_text(prefix: str, chunk: str, suffix: str = "") -> str:
 
 
 def input_fingerprint(texts: Sequence[str], keywords: Sequence[str] = ()) -> str:
-    payload = json.dumps([list(texts), list(keywords)], ensure_ascii=False, separators=(",", ":"))
+    policy = [
+        CHUNK_TOKENS,
+        MAIL_OVERLAP_TOKENS,
+        ATTACHMENT_TOKENS,
+        ATTACHMENT_CHUNKS,
+        ATTACHMENT_KEYWORDS,
+        sorted(ATTACHMENT_KEYWORD_POS),
+        "attachment-limits-v1",
+    ]
+    payload = json.dumps([policy, list(texts), list(keywords)], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()

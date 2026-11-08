@@ -69,6 +69,16 @@ class PstCaptureJob:
             self._reader[1].close()
             self._reader = None
 
+    def finish(self) -> None:
+        self.close()
+
+    def on_failure(self, ctx: BatchContext, exc: Exception) -> None:
+        # 묶음 롤백 뒤 별도 실패 기록 트랜잭션에서 원천의 대기 상태를 남긴다.
+        if isinstance(exc, PstLockedError):
+            ctx.conn.execute(
+                "UPDATE source SET status='pending_locked' WHERE id=?", (int(ctx.params["source_id"]),)
+            )
+
     def _open(self, job_id: int, path: str) -> PstReader:
         if self._reader is None or self._reader[0] != job_id:
             self.close()
@@ -87,6 +97,9 @@ class PstCaptureJob:
             raise
         cap = Capturer(ctx.conn, self.blobs)
         scan = Scan(id=ctx.job_id, source_id=source_id, full=True)
+
+        if ctx.params.get("retry_failed"):
+            return self._retry(ctx, cursor, reader, cap, source_id)
 
         if cursor is None:
             folders = [
@@ -133,6 +146,44 @@ class PstCaptureJob:
         return BatchResult(
             cursor={"folders": folders, "fi": fi, "mi": mi}, processed=processed, done=done, total=total
         )
+
+    def _retry(
+        self,
+        ctx: BatchContext,
+        cursor: Any | None,
+        reader: PstReader,
+        cap: Capturer,
+        source_id: int,
+    ) -> BatchResult:
+        reader.folders()
+        if cursor is None:
+            refs = [
+                r[0]
+                for r in ctx.conn.execute(
+                    "SELECT DISTINCT f.item_ref FROM job_failure f JOIN job j ON j.id=f.job_id"
+                    " WHERE j.kind=? AND f.resolved=0 AND f.item_ref LIKE ?"
+                    " AND (? IS NULL OR f.job_id=?) ORDER BY f.item_ref",
+                    (
+                        PST_CAPTURE,
+                        f"pst:{source_id}:%",
+                        ctx.params.get("retry_job_id"),
+                        ctx.params.get("retry_job_id"),
+                    ),
+                )
+            ]
+            cursor = {"refs": refs, "offset": 0}
+        refs, start = cursor["refs"], int(cursor["offset"])
+        selected = refs[start : start + self.batch_size]
+        scan = Scan(id=ctx.job_id, source_id=source_id, full=False)
+        for ref in selected:
+            _, _, nid_text, index_text = ref.split(":")
+            nid, index = int(nid_text), int(index_text)
+            folder = ctx.conn.execute(
+                "SELECT id FROM folder WHERE source_id=? AND folder_key=?", (source_id, str(nid))
+            ).fetchone()
+            ctx.isolate("capture", ref, partial(self._one, cap, scan, reader, nid, folder[0], index))
+        offset = start + len(selected)
+        return BatchResult({"refs": refs, "offset": offset}, len(selected), offset >= len(refs), len(refs))
 
     @staticmethod
     def _one(cap: Capturer, scan: Scan, reader: PstReader, nid: int, folder_id: int, index: int) -> None:
