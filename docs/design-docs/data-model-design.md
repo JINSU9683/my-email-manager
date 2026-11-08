@@ -27,7 +27,7 @@ run.lock                # 작업 실행권 잠금 파일
 - **시각**: 모두 UTC ISO 8601 문자열로 저장하고 화면에서 현지 시각으로 바꾼다. DASL 필터가 UTC로 비교하는 것과 맞춘다(PoC-3).
 - **식별자**: 내부 키는 정수 자동 증가다. 외부 식별자(SearchKey, EntryID, Message-ID)는 열로 따로 둔다. Outlook 식별자를 내부 키로 쓰지 않는 이유는 폴더 이동만으로 NID·EntryID가 바뀌기 때문이다(PoC-2).
 - **규칙 버전**: 정규화층 행에는 만든 규칙의 버전(`normalizer_version`)을 둔다. 규칙이 바뀌면 버전이 낮은 행만 다시 만든다.
-- **AI 실행 기록**: AI층 행은 `ai_run_id`로 실행 기록(단계, provider, 모델, 프롬프트 버전, 시각)을 가리킨다.
+- **AI 실행 기록**: AI층 행은 `ai_run_id`로 실행 기록(단계, endpoint, 모델, 프롬프트 버전, 시각)을 가리킨다.
 - **소유 모듈**: 각 표는 한 모듈만 쓴다. 아래 표의 "소유" 열이 기준이다.
 
 ## 원본 파일 보관소
@@ -80,7 +80,7 @@ run.lock                # 작업 실행권 잠금 파일
 
 | 표 | 소유 | 내용 | 주요 열 |
 |---|---|---|---|
-| `ai_run` | core.llm | 실행 기록 | `stage`, `provider`, `model`, `prompt_version`, `params`, `started_at`, `finished_at` |
+| `ai_run` | core.llm | 실행 기록 | `stage`, `endpoint`, `model`, `prompt_version`, `params`(effort·max_tokens), `started_at`, `finished_at`, `input_tokens`, `output_tokens` |
 | `triage_result` | triage | 규칙·LLM·상속 판정 | `mail_id`, `state`(indexed·record_only·excluded), `decided_by`(rule·llm·thread_inherit·default), `rule_id`, `confidence`, `reason`, `ai_run_id` |
 | `image_text` | attachments | 이미지 텍스트화 결과 | `blob_hash`, `text_md`, `description`, `method`(vlm·ocr), `ai_run_id`, `status`(done·refused·failed) |
 | `attachment_summary` | attachments | 첨부·이미지 요약 | `blob_hash`, `summary`, `ai_run_id` |
@@ -108,7 +108,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_answer` | triage | 판단 응답 |
 | `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다 |
 | `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |
-| `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트 |
+| `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트·프롬프트 버전·최대 출력 토큰 |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
 
 - `decision_request`는 앱이 만들지만 응답과 묶여 있고 만료 기록이 사용자 경험에 남아야 하므로 사용자 입력 쪽에 둔다.

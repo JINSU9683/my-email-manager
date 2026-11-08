@@ -1,0 +1,134 @@
+"""LLM endpoint·단계 설정과 허용 데이터 등급(docs/product-specs/llm-settings-spec.md)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+
+from mailmgr.core.store.db import Migration
+
+
+class DataClass(StrEnum):
+    """요청에 담긴 데이터의 등급. endpoint마다 받을 수 있는 등급을 정한다."""
+
+    PUBLIC = "public"  # 메일 내용이 없는 요청(연결 시험 등)
+    COMPANY_MAIL = "company_mail"  # 회사 메일 내용이 담긴 요청: 로컬 모델·사내 endpoint만
+
+
+class EndpointKind(StrEnum):
+    OPENAI = "openai"  # OpenAI 호환(Ollama, llama.cpp server, 사내 게이트웨이)
+    ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
+
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    name: str
+    kind: EndpointKind
+    base_url: str
+    allowed: frozenset[DataClass]
+    credential_name: str | None = None  # Windows 자격 증명 관리자의 이름. 키 값은 저장하지 않는다
+
+
+@dataclass(frozen=True)
+class StageConfig:
+    stage: str
+    endpoint: str
+    model: str
+    effort: str | None = None
+    system_prompt: str | None = None
+    prompt_version: str = "1"
+    max_tokens: int = 4096
+
+
+LLM_MIGRATIONS = [
+    Migration(
+        namespace="core.llm",
+        version=1,
+        sql="""
+CREATE TABLE llm_endpoint (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('openai', 'anthropic')),
+    base_url TEXT NOT NULL,
+    allowed TEXT NOT NULL,
+    credential_name TEXT
+);
+
+CREATE TABLE llm_stage (
+    stage TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL REFERENCES llm_endpoint(name),
+    model TEXT NOT NULL,
+    effort TEXT CHECK (effort IS NULL OR effort IN ('low', 'medium', 'high', 'xhigh', 'max')),
+    system_prompt TEXT,
+    prompt_version TEXT NOT NULL DEFAULT '1',
+    max_tokens INTEGER NOT NULL DEFAULT 4096
+);
+
+CREATE TABLE ai_run (
+    id INTEGER PRIMARY KEY,
+    stage TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    params TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER
+);
+""",
+    )
+]
+
+
+def save_endpoint(conn: sqlite3.Connection, ep: Endpoint) -> None:
+    conn.execute(
+        "INSERT INTO llm_endpoint (name, kind, base_url, allowed, credential_name) VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, base_url = excluded.base_url,"
+        " allowed = excluded.allowed, credential_name = excluded.credential_name",
+        (ep.name, ep.kind, ep.base_url, json.dumps(sorted(ep.allowed)), ep.credential_name),
+    )
+
+
+def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
+    if st.effort is not None and st.effort not in EFFORTS:
+        raise ValueError(f"알 수 없는 effort: {st.effort}")
+    conn.execute(
+        "INSERT INTO llm_stage (stage, endpoint, model, effort, system_prompt, prompt_version, max_tokens)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
+        " model = excluded.model, effort = excluded.effort, system_prompt = excluded.system_prompt,"
+        " prompt_version = excluded.prompt_version, max_tokens = excluded.max_tokens",
+        (st.stage, st.endpoint, st.model, st.effort, st.system_prompt, st.prompt_version, st.max_tokens),
+    )
+
+
+def load_endpoint(conn: sqlite3.Connection, name: str) -> Endpoint:
+    row = conn.execute("SELECT * FROM llm_endpoint WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        raise KeyError(f"등록되지 않은 endpoint: {name}")
+    return Endpoint(
+        name=row["name"],
+        kind=EndpointKind(row["kind"]),
+        base_url=row["base_url"],
+        allowed=frozenset(DataClass(v) for v in json.loads(row["allowed"])),
+        credential_name=row["credential_name"],
+    )
+
+
+def load_stage(conn: sqlite3.Connection, stage: str) -> StageConfig:
+    row = conn.execute("SELECT * FROM llm_stage WHERE stage = ?", (stage,)).fetchone()
+    if row is None:
+        raise KeyError(f"설정되지 않은 단계: {stage}")
+    return StageConfig(
+        stage=row["stage"],
+        endpoint=row["endpoint"],
+        model=row["model"],
+        effort=row["effort"],
+        system_prompt=row["system_prompt"],
+        prompt_version=row["prompt_version"],
+        max_tokens=row["max_tokens"],
+    )

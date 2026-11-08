@@ -38,10 +38,10 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 3. 공용 핵심
 
-- [ ] 메일 저장소: SQLite 스키마와 마이그레이션, 원본 파일 저장(해시 이름)
-- [ ] 작업 실행기: 묶음 처리, 데이터와 진행 위치를 한 트랜잭션으로 저장, 재개, 일시정지, 실패 메일 격리
-- [ ] 이벤트: 메일 수집됨, 메일 등재됨 등
-- [ ] LLM 게이트웨이 기본: OpenAI 호환·Claude 방식, 단계별 모델 설정, 허용 데이터 등급 차단, API 키를 Windows 자격 증명 관리자에 보관 ([명세](../product-specs/llm-settings-spec.md))
+- [x] 메일 저장소: SQLite 스키마와 마이그레이션, 원본 파일 저장(해시 이름)
+- [x] 작업 실행기: 묶음 처리, 데이터와 진행 위치를 한 트랜잭션으로 저장, 재개, 일시정지, 실패 메일 격리
+- [x] 이벤트: 메일 수집됨, 메일 등재됨 등
+- [x] LLM 게이트웨이 기본: OpenAI 호환·Claude 방식, 단계별 모델 설정, 허용 데이터 등급 차단, API 키를 Windows 자격 증명 관리자에 보관 ([명세](../product-specs/llm-settings-spec.md))
 
 ## 4. 수집과 정규화 ([명세](../product-specs/ingestion-spec.md))
 
@@ -67,6 +67,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 7. 임베딩
 
+- [ ] GPU 순서(임대·`keep_alive: 0`)는 GPU를 쓰는 단계(임베딩, 비전 모델)를 만들 때 작업 실행기에 붙인다
 - [ ] torch GPU판 색인 고정(`[tool.uv.sources]`, PyTorch cu130 색인). PyPI CPU판으로 바뀌는 문제(PoC-4)
 - [ ] KURE-v3 1024차원 벡터 생성, 스레드 제목 머리말, 짧은 회신 제외 ([검색 명세](../product-specs/search-spec.md)의 색인 절)
 

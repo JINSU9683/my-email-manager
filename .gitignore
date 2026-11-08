@@ -25,3 +25,6 @@ pst_sample/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+
+# 코드 지식 그래프 도구 산출물(로컬에서 다시 만든다)
+graphify-out/
