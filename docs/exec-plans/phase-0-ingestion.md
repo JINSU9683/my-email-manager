@@ -13,7 +13,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 ## 0. 준비와 PoC
 
 - [x] 개발용 샘플 PST 준비: `pst_sample/test_mailbox.pst`(약 37MB, Git 추적 제외). 한국어 Outlook 인용 머리글, 본문 삽입 이미지, 압축 RTF 본문, 첨부 메일, 사본이 들어 있는지는 PoC-1에서 확인한다.
-- [ ] PoC-1 pypff: SearchKey, Internet-Message-ID, Conversation Index, HTML·압축 RTF 본문, 임베디드 msg를 꺼낼 수 있는지 ([참고](../references/pst-outlook-reference.md))
+- [x] PoC-1 pypff: SearchKey, Internet-Message-ID, Conversation Index, HTML·압축 RTF 본문, 임베디드 msg를 꺼낼 수 있는지 ([결과](../references/pst-outlook-reference.md#poc-1-결과-2026-11-08-샘플-pst)). 임베디드 msg와 `ks_c_5601-1987` 문자셋은 샘플에 없어 미검증으로 남긴다.
 - [ ] PoC-2 식별자: 폴더 이동 시 NID 유지 여부, 읽음 표시 변경 시 수정 시각 갱신 여부
 - [ ] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부
 - [ ] PoC-4 KURE-v3: Windows에서 `sdpa`와 1024차원 축소로 로드, 3070 Ti에서 속도·VRAM 측정 ([참고](../references/korean-retrieval-reference.md))
@@ -43,7 +43,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 4. 수집과 정규화 ([명세](../product-specs/ingestion-spec.md))
 
-- [ ] PST 어댑터: 순차 읽기, 본문 처리 순서, cp949 디코딩, 임베디드 msg
+- [ ] PST 어댑터: 순차 읽기, 본문 처리 순서(순수 RTF는 striprtf 변환 포함), cp949 디코딩, 임베디드 msg
 - [ ] COM 어댑터: 증분 읽기, `.msg` 저장, 자동 실행 규칙, 재시도와 PST 대체
 - [ ] 사본 통합(SearchKey, Message-ID), 메일함 삭제·이동 기록, 플래그·범주 가벼운 기록
 - [ ] 스레드 복원(Conversation Index → 헤더 → 제목 보조), 가지와 파생 스레드
@@ -60,7 +60,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 - [ ] 장식 이미지 판별(해시 반복, 크기)
 - [ ] 첨부 문서 텍스트 추출(docling)
-- [ ] 내용 이미지 텍스트화(비전 모델·OCR)와 원래 위치 삽입
+- [ ] 내용 이미지 텍스트화(비전 모델·OCR)와 원래 위치 삽입. 순수 RTF 본문의 `\pict` 이미지도 대상에 넣는다.
 - [ ] 첨부·이미지 요약을 AI층에 저장
 
 ## 7. 임베딩
