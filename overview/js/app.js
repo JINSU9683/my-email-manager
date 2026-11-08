@@ -21,13 +21,12 @@
     sections.forEach(function (s) { observer.observe(s); });
   }
 
-  // SVG 모듈 블록(<g class="svg-module" data-title="..." data-desc="...">) 클릭 시 상세 패널을 표시한다.
+  // SVG 모듈 블록(<g class="svg-module" data-title="..." data-desc="...">)을 클릭하거나
+  // 키보드(Enter·Space)로 고르면 상세 패널을 표시한다. 블록이 겹쳐 있으면 가장 안쪽 블록을 고른다.
   var detail = document.getElementById("detail");
   var diagram = document.getElementById("system-diagram");
   if (diagram && detail) {
-    diagram.addEventListener("click", function (ev) {
-      var mod = ev.target.closest ? ev.target.closest(".svg-module") : null;
-      if (!mod) return;
+    var select = function (mod) {
       diagram.querySelectorAll(".svg-module.selected").forEach(function (m) {
         m.classList.remove("selected");
       });
@@ -41,6 +40,17 @@
       detail.appendChild(h);
       detail.appendChild(p);
       detail.hidden = false;
+    };
+    diagram.addEventListener("click", function (ev) {
+      var mod = ev.target.closest ? ev.target.closest(".svg-module") : null;
+      if (mod) select(mod);
+    });
+    diagram.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      var mod = ev.target.closest ? ev.target.closest(".svg-module") : null;
+      if (!mod) return;
+      ev.preventDefault();
+      select(mod);
     });
   }
 })();

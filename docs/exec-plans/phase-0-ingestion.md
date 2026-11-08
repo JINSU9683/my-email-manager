@@ -1,0 +1,85 @@
+---
+type: Execution Plan
+title: "P0 수집 기반 실행 계획"
+description: 메일 수집·정규화·등재 판정·첨부 텍스트화·초기 구축 UI를 만드는 P0 단계의 체크리스트
+status: planned
+last_updated: 2026-11-08
+---
+
+# P0 수집 기반 실행 계획
+
+P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행에 있는 기능별 명세다. 위험한 미확인 사항을 먼저 PoC로 확인하고, 설계 문서를 확정한 뒤(docs-first) 구현한다. 개발은 개인 PC에서 합성·개인 샘플 메일로 하고, 회사 PC 시험은 마지막 단계에서 한다.
+
+## 0. 준비와 PoC
+
+- [x] 개발용 샘플 PST 준비: `pst_sample/test_mailbox.pst`(약 37MB, Git 추적 제외). 한국어 Outlook 인용 머리글, 본문 삽입 이미지, 압축 RTF 본문, 첨부 메일, 사본이 들어 있는지는 PoC-1에서 확인한다.
+- [ ] PoC-1 pypff: SearchKey, Internet-Message-ID, Conversation Index, HTML·압축 RTF 본문, 임베디드 msg를 꺼낼 수 있는지 ([참고](../references/pst-outlook-reference.md))
+- [ ] PoC-2 식별자: 폴더 이동 시 NID 유지 여부, 읽음 표시 변경 시 수정 시각 갱신 여부
+- [ ] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부
+- [ ] PoC-4 KURE-v3: Windows에서 `sdpa`와 1024차원 축소로 로드, 3070 Ti에서 속도·VRAM 측정 ([참고](../references/korean-retrieval-reference.md))
+- [ ] PoC-5 SQLite: Python 3.12에서 sqlite-vec 확장 로드, FTS5에 Kiwi 토큰 색인, 한 트랜잭션 쓰기
+- [ ] PoC-6 이미지: Ollama 비전 모델(`qwen3-vl:8b`, `gemma4:e4b`)과 PaddleOCR로 한국어 스크린샷 텍스트화 품질 비교
+- [ ] PoC 결과를 참고 자료 문서의 "PoC로 확인할 사항"에 반영한다.
+
+## 1. 설계 문서 (구현 전 확정)
+
+- [ ] `design-docs/data-model-design.md`: 4계층과 사용자 입력의 저장 구조(메일, 사본, 스레드, 인용 블록, 첨부, AI 산출물의 모델·프롬프트·버전 기록, 작업 체크포인트)
+- [ ] `design-docs/ingestion-design.md`: 수집 포트와 COM·PST 어댑터, 증분·이어하기·사본 통합 절차, 스레드 복원과 인용 분리 규칙
+- [ ] `design-docs/mail-markdown-design.md`: 메일별 OKF Markdown 형식과 탐색용 index.md 구조
+- [ ] `design-docs/module-structure-design.md`: 패키지 구조, 공용 핵심의 포트·이벤트 목록, import 규칙 계약([ADR-0005](../design-docs/adr/0005-modular-monolith.md))
+
+## 2. 프로젝트 골격
+
+- [ ] uv 프로젝트(Python 3.12), 해시 고정 lock, ruff·타입 검사·pytest 설정, import 규칙 검사 도구 계약
+- [ ] FastAPI 서버(`127.0.0.1` 바인딩, Host·Origin 검사)와 React + TypeScript 셸
+- [ ] `AGENTS.md`의 환경·실행 명령(설치, 실행, 테스트, lint, type-check) 갱신
+
+## 3. 공용 핵심
+
+- [ ] 메일 저장소: SQLite 스키마와 마이그레이션, 원본 파일 저장(해시 이름)
+- [ ] 작업 실행기: 묶음 처리, 데이터와 진행 위치를 한 트랜잭션으로 저장, 재개, 일시정지, 실패 메일 격리
+- [ ] 이벤트: 메일 수집됨, 메일 등재됨 등
+- [ ] LLM 게이트웨이 기본: OpenAI 호환·Claude 방식, 단계별 모델 설정, 허용 데이터 등급 차단, API 키를 Windows 자격 증명 관리자에 보관 ([명세](../product-specs/llm-settings-spec.md))
+
+## 4. 수집과 정규화 ([명세](../product-specs/ingestion-spec.md))
+
+- [ ] PST 어댑터: 순차 읽기, 본문 처리 순서, cp949 디코딩, 임베디드 msg
+- [ ] COM 어댑터: 증분 읽기, `.msg` 저장, 자동 실행 규칙, 재시도와 PST 대체
+- [ ] 사본 통합(SearchKey, Message-ID), 메일함 삭제·이동 기록, 플래그·범주 가벼운 기록
+- [ ] 스레드 복원(Conversation Index → 헤더 → 제목 보조), 가지와 파생 스레드
+- [ ] 인용 분리(Outlook HTML 구조 + 한국어 규칙), 원본 매칭과 복원된 메일, 끼워 넣은 답변
+- [ ] 메일별 OKF Markdown 생성
+
+## 5. 등재 판정과 판단 요청 ([등재](../product-specs/triage-spec.md), [판단](../product-specs/decision-request-spec.md))
+
+- [ ] 규칙 판정, 로컬 LLM 판정, 등재된 스레드 상속
+- [ ] 판단함 기본 화면, 아침 Windows 알림, 하루 10개·7일 만료, 응답을 사용자 입력으로 저장
+- [ ] 제외함과 되돌리기
+
+## 6. 첨부와 이미지 ([명세](../product-specs/attachment-spec.md))
+
+- [ ] 장식 이미지 판별(해시 반복, 크기)
+- [ ] 첨부 문서 텍스트 추출(docling)
+- [ ] 내용 이미지 텍스트화(비전 모델·OCR)와 원래 위치 삽입
+- [ ] 첨부·이미지 요약을 AI층에 저장
+
+## 7. 임베딩
+
+- [ ] KURE-v3 1024차원 벡터 생성, 스레드 제목 머리말, 짧은 회신 제외 ([검색 명세](../product-specs/search-spec.md)의 색인 절)
+
+## 8. 초기 구축 UI와 PST 추가 ([명세](../product-specs/initial-build-spec.md))
+
+- [ ] 6단계 초기 구축 화면, 단계별 진행률, 일시정지·재개, 실패 메일 목록
+- [ ] PST 추가·대기·등록 해제, 같은 PST 재추가 감지
+- [ ] "검색 색인 처음부터 다시 만들기" (설정 → 고급)
+
+## 9. 일정
+
+- [ ] 작업 스케줄러 등록: 1시간 주기 작업, 02:00 작업(`StartWhenAvailable`)
+- [ ] 무거운 작업 순서: 대기 중인 PST 읽기 → Outlook 자동 실행 → COM 증분 → 이미지·요약
+
+## 10. 검증과 문서 동기화
+
+- [ ] P0 기능별 명세의 수용 기준 테스트
+- [ ] `ARCHITECTURE.md` → `overview/` 동기화, `AGENTS.md` 개요 재검토, `CHANGELOG.md`
+- [ ] 회사 PC 설치 시험: 기존 Outlook, A4000, 그룹 정책에 따른 COM 경고, 실제 PST 적재

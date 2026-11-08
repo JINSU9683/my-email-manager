@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>프로젝트 개요서</title>
+  <title>이메일 매니저 · 프로젝트 개요서</title>
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
@@ -11,13 +11,14 @@
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
-        <h1>프로젝트 개요서</h1>
+        <h1>이메일 매니저 개요서</h1>
         <p class="sub">출처: <code>docs/ARCHITECTURE.md</code> · Last Updated: 2026-11-08</p>
       </div>
     </div>
     <nav class="tabs" aria-label="섹션 이동">
       <a href="#intro" class="tab active">소개</a>
       <a href="#diagram" class="tab">시스템 구성도</a>
+      <a href="#layers" class="tab">데이터 계층</a>
       <a href="#modules" class="tab">모듈</a>
       <a href="#flow" class="tab">동작 흐름</a>
       <a href="#status" class="tab">구현 상태</a>
@@ -27,29 +28,275 @@
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="placeholder">프로젝트 분석 후 표시. 현재 저장소에는 문서 하네스만 있고 소스 코드는 아직 없습니다.</p>
+      <p class="notice"><span class="badge badge-progress">설계 확정 · 구현 전</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 아직 소스 코드는 없습니다.</p>
+      <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
+      <ul class="chips">
+        <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
+        <li>브라우저로 쓰는 로컬 웹앱(127.0.0.1)</li>
+        <li>기능 모듈끼리 직접 연결하지 않는 모듈러 모놀리스</li>
+        <li>P0 수집 → P1 검색 → P2 에이전트 → P3 업무 보조 → P4 지식층</li>
+      </ul>
     </section>
 
     <section id="diagram" class="card span-2">
       <h2>시스템 구성도</h2>
       <div class="diagram-wrap">
-        <svg id="system-diagram" viewBox="0 0 640 160" role="img" aria-label="시스템 구성도 (미작성)">
-          <rect x="20" y="20" width="600" height="120" rx="14" class="svg-empty"/>
-          <text x="320" y="86" text-anchor="middle" class="svg-empty-text">프로젝트 분석 후 표시</text>
+        <svg id="system-diagram" viewBox="0 0 1000 476" role="img" aria-label="이메일 매니저 시스템 구성도">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" class="svg-arrowhead"/>
+            </marker>
+            <marker id="arrow-danger" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" class="svg-arrowhead-danger"/>
+            </marker>
+          </defs>
+
+          <!-- 연결선 -->
+          <path class="svg-arrow" d="M168,42 H184 V112 H198"/>
+          <path class="svg-arrow" d="M168,128 H198"/>
+          <path class="svg-arrow dashed" d="M200,196 H96 V150"/>
+          <text class="svg-arrow-label" x="104" y="212">승인한 초안만</text>
+          <path class="svg-arrow" d="M500,48 V64"/>
+          <path class="svg-arrow" d="M500,234 V270"/>
+          <text class="svg-arrow-label" x="508" y="257">포트·이벤트로만 연결</text>
+          <path class="svg-arrow" d="M800,318 H830"/>
+          <path class="svg-arrow" d="M800,340 H814 V378 H830"/>
+          <path class="svg-arrow blocked" d="M800,360 H806 V434 H830"/>
+
+          <!-- 그룹 테두리 -->
+          <text class="svg-group-label" x="24" y="13">메일 원천</text>
+          <rect class="svg-group" x="190" y="66" width="620" height="168" rx="12"/>
+          <text class="svg-group-label" x="200" y="84">기능 모듈 · 서로 직접 연결하지 않음</text>
+          <rect class="svg-group" x="190" y="272" width="620" height="196" rx="12"/>
+          <text class="svg-group-label" x="200" y="290">공용 핵심</text>
+          <text class="svg-group-label" x="832" y="292">LLM</text>
+
+          <!-- 메일 원천 -->
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="PST 파일" data-desc="초기 구축, PST 추가, Outlook이 꺼져 있을 때 파서로 직접 읽습니다. Outlook이 연 PST는 잠겨 있으므로 꺼질 때까지 기다렸다가 읽습니다.">
+            <rect x="24" y="20" width="144" height="44" rx="10"/>
+            <text x="96" y="47" text-anchor="middle">PST 파일</text>
+          </g>
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="기존 Outlook (COM)" data-desc="주 수집 경로입니다. 1시간마다 마지막 동기화 이후 바뀐 메일만 소량 읽습니다. 사용자가 승인한 초안 저장과, 정해진 조건에서의 자동 실행에도 COM을 씁니다.">
+            <rect x="24" y="92" width="144" height="56" rx="10"/>
+            <text x="96" y="117" text-anchor="middle">기존 Outlook</text>
+            <text class="svg-sub" x="96" y="135" text-anchor="middle">COM</text>
+          </g>
+
+          <!-- 웹 UI -->
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="웹 UI (P0부터 단계별)" data-desc="브라우저로 127.0.0.1에 접속해 쓰는 화면입니다. 초기 구축 마법사, 검색·질문·토픽 탭, 판단함, 초안함, 할 일, 설정 탭을 제공합니다.">
+            <rect x="200" y="8" width="600" height="40" rx="10"/>
+            <text x="500" y="33" text-anchor="middle">웹 UI · 브라우저(127.0.0.1)</text>
+            <text class="svg-phase" x="790" y="22" text-anchor="end">P0~</text>
+          </g>
+
+          <!-- 기능 모듈 1행 -->
+          <g class="svg-module" tabindex="0" role="button" data-title="수집·정규화 (P0)" data-desc="Outlook과 PST에서 메일을 가져와 원본을 보관하고 정리합니다. 압축 RTF 본문 해제, 사본 통합, 회신 관계 기준 스레드 복원, 인용 블록 분리, 메일별 OKF Markdown 생성을 맡습니다.">
+            <rect x="200" y="92" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="336" y="105" text-anchor="end">P0</text>
+            <text x="272" y="122" text-anchor="middle">수집·정규화</text>
+            <text class="svg-sub" x="272" y="139" text-anchor="middle">COM·PST → 스레드·인용</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="선별 (P0)" data-desc="메일을 등재·기록 전용·제외로 가릅니다. 규칙 → 로컬 LLM → 판단 요청 순으로 판정하고, 애매한 일은 판단함에 모아 매일 아침 알림으로 묻습니다(하루 최대 10개, 7일 뒤 만료).">
+            <rect x="352" y="92" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="488" y="105" text-anchor="end">P0</text>
+            <text x="424" y="122" text-anchor="middle">선별</text>
+            <text class="svg-sub" x="424" y="139" text-anchor="middle">등재 판정·판단 요청</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 (P0)" data-desc="첨부 문서와 이미지 속 내용을 글로 바꿉니다. 반복되는 장식 이미지는 거르고, 스크린샷 같은 내용 이미지는 로컬 비전 모델·OCR로 글로 바꿔 본문 원래 자리에 넣습니다.">
+            <rect x="504" y="92" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="640" y="105" text-anchor="end">P0</text>
+            <text x="576" y="122" text-anchor="middle">첨부 처리</text>
+            <text class="svg-sub" x="576" y="139" text-anchor="middle">문서·이미지 → 글</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 질의 변환(필터·한영 변형 질의) → 키워드·의미 검색 결합(RRF) → 관계 확장 → 리랭커 순으로 처리하고, 결과는 스레드별로 접어 보여 줍니다.">
+            <rect x="656" y="92" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="792" y="105" text-anchor="end">P1</text>
+            <text x="728" y="122" text-anchor="middle">검색</text>
+            <text class="svg-sub" x="728" y="139" text-anchor="middle">질의 변환·하이브리드</text>
+          </g>
+
+          <!-- 기능 모듈 2행 -->
+          <g class="svg-module" tabindex="0" role="button" data-title="업무 보조 (P3)" data-desc="답장이 필요한 메일을 찾아 페르소나에 맞춘 초안을 초안함에 만듭니다. 사용자가 승인하면 Outlook 임시 보관함에 원 메일의 회신으로 저장합니다. 액션 아이템도 추출하고 완료를 추적합니다.">
+            <rect x="200" y="160" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="336" y="173" text-anchor="end">P3</text>
+            <text x="272" y="190" text-anchor="middle">업무 보조</text>
+            <text class="svg-sub" x="272" y="207" text-anchor="middle">회신 필요·초안·할 일</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="메일 뷰어 (P1)" data-desc="메일을 Outlook에서 보는 것과 같은 모양으로 보여 줍니다. 삽입 이미지 연결, 옛 한국어 인코딩 처리, HTML 정제, 외부 이미지 차단, 스크립트 격리를 하고 답변 출처 위치를 강조합니다.">
+            <rect x="352" y="160" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="488" y="173" text-anchor="end">P1</text>
+            <text x="424" y="190" text-anchor="middle">메일 뷰어</text>
+            <text class="svg-sub" x="424" y="207" text-anchor="middle">Outlook 같은 렌더링</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="질의응답 에이전트 (P2)" data-desc="질문 탭에서 출처가 달린 답변을 만듭니다. LangGraph 에이전트가 검색·구조화 조회·OKF 탐색·메모리 조회 중 도구를 고르고, 관련도가 낮으면 최대 2회 다시 찾으며, 문장마다 근거 메일을 확인합니다.">
+            <rect x="504" y="160" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="640" y="173" text-anchor="end">P2</text>
+            <text x="576" y="190" text-anchor="middle">질의응답 에이전트</text>
+            <text class="svg-sub" x="576" y="207" text-anchor="middle">도구 선택·근거 확인</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="지식·위키 (P3~P4)" data-desc="여러 메일을 종합한 위키를 쌓고 고쳐 씁니다. 스레드 페이지(요약·관계도), 토픽 다이제스트, 인물 통합과 관계, 장기 메모리를 갱신하며, 모든 사실에 근거 메일과 유효 기간을 붙입니다.">
+            <rect x="656" y="160" width="144" height="56" rx="10"/>
+            <text class="svg-phase" x="792" y="173" text-anchor="end">P3~P4</text>
+            <text x="728" y="190" text-anchor="middle">지식·위키</text>
+            <text class="svg-sub" x="728" y="207" text-anchor="middle">스레드 요약·토픽·메모리</text>
+          </g>
+
+          <!-- 공용 핵심: 메일 저장소 -->
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="메일 저장소 (P0)" data-desc="SQLite 파일 하나에 메타데이터, 4계층 데이터, 사용자 입력, 키워드 색인(FTS5 + Kiwi), 벡터(sqlite-vec), 관계 표, 작업 진행 위치를 함께 저장합니다. 원본 메일과 첨부는 해시 이름으로 별도 폴더에 둡니다.">
+            <rect x="200" y="298" width="380" height="160" rx="12"/>
+            <text x="212" y="318">메일 저장소</text>
+            <text class="svg-sub" x="568" y="318" text-anchor="end">SQLite + 원본 파일</text>
+            <g class="svg-module" tabindex="0" role="button" data-title="위키층" data-desc="스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지. LLM이 여러 메일을 종합해 만들며, 아래 계층과 사용자 입력으로 다시 만들 수 있습니다.">
+              <rect class="layer-wiki" x="212" y="328" width="252" height="26" rx="6"/>
+              <text class="svg-layer-text" x="338" y="346" text-anchor="middle">위키층</text>
+            </g>
+            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 첨부·이미지 요약. LLM이 메일·스레드·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
+              <rect class="layer-ai" x="212" y="358" width="252" height="26" rx="6"/>
+              <text class="svg-layer-text" x="338" y="376" text-anchor="middle">AI층</text>
+            </g>
+            <g class="svg-module" tabindex="0" role="button" data-title="정규화층" data-desc="스레드, 새 본문과 인용 블록, 메일별 Markdown, 첨부 텍스트. 원본에서 규칙만으로 계산하며 규칙을 다시 실행하면 같은 결과가 나옵니다.">
+              <rect class="layer-norm" x="212" y="388" width="252" height="26" rx="6"/>
+              <text class="svg-layer-text" x="338" y="406" text-anchor="middle">정규화층</text>
+            </g>
+            <g class="svg-module" tabindex="0" role="button" data-title="원본층" data-desc="메일함에서 가져온 그대로(MAPI 속성, 원본 본문, 첨부 파일). 다시 만들 수 없으며 앱은 절대 수정하지 않습니다.">
+              <rect class="layer-raw" x="212" y="418" width="252" height="26" rx="6"/>
+              <text class="svg-layer-text" x="338" y="436" text-anchor="middle">원본층</text>
+            </g>
+            <g class="svg-module" tabindex="0" role="button" data-title="사용자 입력" data-desc="판단 응답, 토픽 등록, 페르소나, 설정. AI가 만든 것이 아니므로 4계층과 따로 보관하며, AI층이나 위키층을 다시 만들어도 사라지지 않습니다.">
+              <rect class="layer-user" x="476" y="328" width="92" height="116" rx="8"/>
+              <text class="svg-layer-text" x="522" y="380" text-anchor="middle">사용자</text>
+              <text class="svg-layer-text" x="522" y="398" text-anchor="middle">입력</text>
+            </g>
+          </g>
+
+          <!-- 공용 핵심: 게이트웨이, 스케줄러 -->
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="LLM 게이트웨이 (P0 기본, P2 설정 탭)" data-desc="단계마다 정해진 LLM을 불러 주는 창구입니다. OpenAI 호환과 Claude 방식을 모두 지원하고, 단계별 모델·effort·프롬프트를 적용합니다. 허용 데이터 등급을 확인해 회사 메일이 공용 외부 API로 나가지 않게 막습니다.">
+            <rect x="592" y="298" width="208" height="72" rx="12"/>
+            <text x="696" y="328" text-anchor="middle">LLM 게이트웨이</text>
+            <text class="svg-sub" x="696" y="348" text-anchor="middle">단계별 모델 · 데이터 등급 차단</text>
+          </g>
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="스케줄러·이벤트 (P0)" data-desc="Windows 작업 스케줄러로 1시간마다(증분 수집)와 매일 02:00(무거운 작업)에 작업을 돌립니다. 작업을 작은 묶음으로 나눠 진행 위치를 저장하므로 멈춰도 이어서 하고, 모듈 사이에 이벤트를 전달합니다.">
+            <rect x="592" y="386" width="208" height="72" rx="12"/>
+            <text x="696" y="416" text-anchor="middle">스케줄러·이벤트</text>
+            <text class="svg-sub" x="696" y="436" text-anchor="middle">1시간 · 02:00 작업, 이어하기</text>
+          </g>
+
+          <!-- LLM 대상 -->
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="로컬 모델" data-desc="Ollama로 돌리는 로컬 LLM·비전 모델과, 항상 로컬에서 실행하는 임베딩 모델(KURE-v3). 등재 판정, 질의 변환, 이미지 설명 등에 씁니다.">
+            <rect x="832" y="298" width="152" height="48" rx="10"/>
+            <text x="908" y="318" text-anchor="middle">로컬 모델</text>
+            <text class="svg-sub" x="908" y="336" text-anchor="middle">Ollama · KURE-v3</text>
+          </g>
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="사내 endpoint" data-desc="회사 메일을 보내도 되는 사내 LLM endpoint입니다. 요약, 위키 갱신, 초안 작성, 엔티티 추출처럼 무거운 단계를 주로 맡습니다.">
+            <rect x="832" y="358" width="152" height="40" rx="10"/>
+            <text x="908" y="383" text-anchor="middle">사내 endpoint</text>
+          </g>
+          <g class="svg-module svg-blocked" tabindex="0" role="button" data-title="공용 외부 API (회사 메일 차단)" data-desc="OpenAI 등 공용 API입니다. 허용 데이터 등급에 따라 회사 메일이 담긴 요청은 게이트웨이가 차단하고 기록을 남깁니다.">
+            <rect x="832" y="410" width="152" height="48" rx="10"/>
+            <text x="908" y="430" text-anchor="middle">공용 외부 API</text>
+            <text class="svg-sub" x="908" y="448" text-anchor="middle">회사 메일 차단</text>
+          </g>
         </svg>
       </div>
-      <p class="hint">모듈이 확정되면 SVG 블록을 추가합니다. 블록을 클릭하면 아래 상세 패널에 설명이 표시됩니다.</p>
+      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계이며, 모든 모듈이 아직 구현 전입니다.</p>
       <div id="detail" class="detail" hidden></div>
     </section>
 
-    <section id="modules" class="card">
-      <h2>주요 모듈</h2>
-      <p class="placeholder">프로젝트 분석 후 표시.</p>
+    <section id="layers" class="card span-2">
+      <h2>데이터 계층</h2>
+      <p>메일 저장소의 데이터는 믿을 수 있는 정도에 따라 네 계층으로 나뉩니다. 아래 계층일수록 원본에 가깝고, 위 계층은 아래 계층으로부터 다시 만들 수 있습니다.</p>
+      <div class="layer-board">
+        <ol class="layer-stack">
+          <li class="layer-item layer-wiki"><strong>위키층</strong><span>스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지</span><em>LLM이 여러 메일을 종합 · 재구축 가능</em></li>
+          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 첨부·이미지 요약</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
+          <li class="layer-item layer-norm"><strong>정규화층</strong><span>스레드, 새 본문과 인용 블록, 메일별 Markdown, 첨부 텍스트</span><em>규칙으로 계산 · 규칙 재실행으로 재생성</em></li>
+          <li class="layer-item layer-raw"><strong>원본층</strong><span>메일함에서 가져온 그대로(MAPI 속성, 원본 본문, 첨부 파일)</span><em>다시 만들 수 없음 · 앱이 절대 수정하지 않음</em></li>
+        </ol>
+        <div class="layer-item layer-user user-box"><strong>사용자 입력</strong><span>판단 응답, 토픽 등록, 페르소나, 설정</span><em>AI 산출물이 아니므로 따로 보관 · 위키를 다시 만들어도 남음</em></div>
+      </div>
     </section>
 
-    <section id="flow" class="card">
+    <section id="modules" class="card span-2">
+      <h2>주요 모듈</h2>
+      <h3 class="group-title">공용 핵심</h3>
+      <div class="module-grid">
+        <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-planned">P0</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
+        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-planned">P0 · P2</span></header><p>OpenAI 호환·Claude 방식 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-planned">P0</span></header><p>1시간·02:00 작업 실행, 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달을 맡습니다.</p></article>
+      </div>
+      <h3 class="group-title">기능 모듈</h3>
+      <div class="module-grid">
+        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-planned">P0</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트</p></article>
+        <article class="module-card"><header><strong>선별</strong><span class="badge badge-planned">P0</span></header><p><b>입력</b> "메일 수집됨", 판단 응답<br><b>출력</b> 등재 상태, 판단 요청, "메일 등재됨" 이벤트</p></article>
+        <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-planned">P0</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 설명, 첨부 요약</p></article>
+        <article class="module-card"><header><strong>검색</strong><span class="badge badge-planned">P1</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트</p></article>
+        <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-planned">P1</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> Outlook과 같은 화면, 출처 위치 강조</p></article>
+        <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
+        <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> "메일 등재됨", AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
+        <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-planned">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 초안함, 할 일, 설정</p></article>
+      </div>
+    </section>
+
+    <section id="flow" class="card span-2">
       <h2>핵심 동작 흐름</h2>
-      <p class="placeholder">프로젝트 분석 후 표시.</p>
+      <div class="flow-grid">
+        <article class="flow-card">
+          <h3>초기 구축 <small>처음 한 번</small></h3>
+          <ol class="steps">
+            <li>환경 점검(GPU, 기존 Outlook, Ollama, 디스크)</li>
+            <li>임베딩 모델 선택(기본 KURE-v3, 이후 변경 불가)</li>
+            <li>LLM endpoint 연결과 시험</li>
+            <li>적재할 PST와 감시할 Outlook 폴더 선택</li>
+            <li>파싱 → 정규화 → 등재 판정 → 임베딩(멈추면 이어서)</li>
+            <li>작업 스케줄러에 1시간·02:00 작업 등록</li>
+          </ol>
+        </article>
+        <article class="flow-card">
+          <h3>1시간마다 <small>가벼운 작업</small></h3>
+          <ol class="steps">
+            <li>Outlook이 켜져 있으면 COM으로 바뀐 메일만 가져옴(실패 시 재시도)</li>
+            <li>원본 저장과 정규화</li>
+            <li>등재 판정, 등재된 메일의 벡터 생성</li>
+          </ol>
+        </article>
+        <article class="flow-card">
+          <h3>매일 02:00 <small>무거운 작업</small></h3>
+          <ol class="steps">
+            <li>Outlook이 꺼져 있으면 대기 중인 PST부터 읽기</li>
+            <li>필요하면 Outlook을 창 없이 자동 실행해 COM 증분 읽기</li>
+            <li>첨부·이미지를 글로 바꾸고 요약</li>
+            <li>스레드 요약, 토픽 다이제스트, 위키 갱신</li>
+            <li>회신 필요 판단, 초안함에 초안 생성</li>
+            <li>앱이 띄운 Outlook은 사용자가 창을 열지 않았다면 닫기</li>
+          </ol>
+        </article>
+        <article class="flow-card">
+          <h3>검색 탭</h3>
+          <ol class="steps">
+            <li>질문</li>
+            <li>질의 변환: 검색어, 기간·인물 필터(칩), 한영 변형 질의</li>
+            <li>키워드·의미 검색 결합 → 관계 확장 → 리랭커</li>
+            <li>스레드별로 접힌 목록, 클릭하면 메일 뷰어</li>
+          </ol>
+        </article>
+        <article class="flow-card">
+          <h3>질문 탭</h3>
+          <ol class="steps">
+            <li>에이전트가 도구 선택</li>
+            <li>검색·조회, 관련도가 낮으면 최대 2회 재검색</li>
+            <li>답변 작성, 문장마다 근거 메일 확인</li>
+            <li>출처가 달린 답변, 클릭하면 근거 위치 강조</li>
+          </ol>
+        </article>
+        <article class="flow-card">
+          <h3>초안 승인</h3>
+          <ol class="steps">
+            <li>초안함에서 확인·수정(페르소나 변경 가능)</li>
+            <li>승인하면 Outlook COM으로 원 메일에 전체 회신을 만들어 임시 보관함에 저장</li>
+          </ol>
+        </article>
+      </div>
     </section>
 
     <section id="status" class="card span-2">
@@ -57,7 +304,17 @@
       <table class="status-table">
         <thead><tr><th>기능 / 모듈</th><th>상태</th><th>설명</th></tr></thead>
         <tbody>
-          <tr><td>TODO</td><td><span class="badge badge-unknown">미확인</span></td><td>프로젝트 분석 후 작성</td></tr>
+          <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
+          <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
+          <tr><td>수집·정규화</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
+          <tr><td>선별(등재 판정·판단 요청)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
+          <tr><td>첨부 처리</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
+          <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-planned">계획</span></td><td>P0부터 단계별</td></tr>
+          <tr><td>검색, 메일 뷰어</td><td><span class="badge badge-planned">계획</span></td><td>P1</td></tr>
+          <tr><td>질의응답 에이전트</td><td><span class="badge badge-planned">계획</span></td><td>P2</td></tr>
+          <tr><td>지식·위키(스레드 요약, 토픽)</td><td><span class="badge badge-planned">계획</span></td><td>P3</td></tr>
+          <tr><td>업무 보조(회신 필요, 초안, 액션 아이템)</td><td><span class="badge badge-planned">계획</span></td><td>P3</td></tr>
+          <tr><td>지식·위키(장기 메모리, 인물·관계)</td><td><span class="badge badge-planned">계획</span></td><td>P4</td></tr>
         </tbody>
       </table>
     </section>

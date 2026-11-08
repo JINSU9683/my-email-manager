@@ -11,3 +11,12 @@ node_modules/
 !.env.example
 .DS_Store
 Thumbs.db
+
+# 메일 데이터(개인정보)는 커밋하지 않는다
+*.pst
+*.ost
+*.msg
+pst_sample/
+
+# 브라우저 자동화 도구 산출물
+.playwright-mcp/
