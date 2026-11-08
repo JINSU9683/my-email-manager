@@ -47,8 +47,10 @@ EXPIRE_AFTER = timedelta(days=7)
 Classifier = Callable[[sqlite3.Connection, MailFacts], tuple[str, int | None]]
 
 
-def gateway_classifier(gateway: LlmGateway) -> Classifier:
+def gateway_classifier(gateway: LlmGateway, acquire: Callable[[], None] | None = None) -> Classifier:
     def classify(conn: sqlite3.Connection, facts: MailFacts) -> tuple[str, int | None]:
+        if acquire:
+            acquire()
         res = gateway.invoke(
             conn,
             LLM_STAGE,

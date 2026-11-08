@@ -63,6 +63,8 @@ class BatchContext:
 
 
 class JobHandler(Protocol):
+    """묶음 처리 계약. 선택적인 finish()는 완료·실패·일시정지 등 run 종료 때 호출한다."""
+
     kind: str
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult: ...
@@ -96,7 +98,15 @@ class JobRunner:
         if job["state"] == JobState.DONE:
             return JobState.DONE
         handler = self.handlers[job["kind"]]
-        params = json.loads(job["params"])
+        try:
+            return self._run(job_id, handler, max_batches)
+        finally:
+            finish = getattr(handler, "finish", None)
+            if finish is not None:
+                finish()
+
+    def _run(self, job_id: int, handler: JobHandler, max_batches: int | None) -> JobState:
+        params = json.loads(self._load(job_id)["params"])
         with self.store.batch() as conn:
             conn.execute(
                 "UPDATE job SET state = ?, pause_requested = 0, error = NULL,"

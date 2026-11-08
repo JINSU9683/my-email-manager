@@ -160,10 +160,13 @@ class FilesJob:
         gateway: LlmGateway | None,
         release: Release | None = None,
         batch_size: int = 4,
+        *,
+        acquire: Callable[[], None] | None = None,
     ) -> None:
         self.blobs, self.mail_state, self.gateway = blobs, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.loaded: str | None = None
+        self.acquire = acquire
 
     def pending(self, conn: sqlite3.Connection, limit: int) -> list[tuple[str, str]]:
         if self.gateway is None:
@@ -198,6 +201,8 @@ class FilesJob:
         return result[:limit]
 
     def _switch(self, conn: sqlite3.Connection, stage: str | None) -> None:
+        if stage is not None and self.acquire:
+            self.acquire()
         if self.loaded and self.loaded != stage and self.release:
             self.release(conn, self.loaded)
         self.loaded = stage
@@ -398,9 +403,12 @@ class MailsJob:
         gateway: LlmGateway | None,
         release: Release | None = None,
         batch_size: int = 10,
+        *,
+        acquire: Callable[[], None] | None = None,
     ) -> None:
         self.root, self.mail_state, self.gateway = root, mail_state, gateway
         self.release, self.batch_size = release, batch_size
+        self.acquire = acquire
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         from mailmgr.features.interpretation.okf import InterpretationWriter
@@ -450,6 +458,8 @@ class MailsJob:
         relations: dict[str, str] = {}
         status, model, run_id = "done", None, None
         if self.gateway and (method == "llm" or value.files):
+            if self.acquire:
+                self.acquire()
             data = {
                 "title": value.subject,
                 "body": value.body[:6000],

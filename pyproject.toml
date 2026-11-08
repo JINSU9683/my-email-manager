@@ -7,6 +7,7 @@ dependencies = [
     "beautifulsoup4>=4.12",
     "compressed-rtf>=1.0.6",
     "fastapi>=0.115",
+    "kiwipiepy>=0.24.1,<0.25",
     "langchain-anthropic>=1.0",
     "langchain-core>=1.0",
     "langchain-ollama>=1.1.0",
@@ -22,7 +23,11 @@ dependencies = [
     "python-docx>=1.2.0",
     "pywin32>=308 ; sys_platform == 'win32'",
     "rtfde>=0.1",
+    "sentence-transformers>=6,<7",
+    "sqlite-vec>=0.1.9,<0.2",
     "striprtf>=0.0.26",
+    "torch>=2.14,<2.15",
+    "transformers>=5,<6",
     "uvicorn>=0.32",
 ]
 
@@ -118,6 +123,9 @@ forbidden_modules = [
     "win32com",
     "pythoncom",
     "torch",
+    "sqlite_vec",
+    "kiwipiepy",
+    "transformers",
     "sentence_transformers",
     "langchain_core",
     "langchain_openai",
@@ -125,3 +133,11 @@ forbidden_modules = [
     "langchain_ollama",
     "ollama",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }

@@ -88,12 +88,13 @@ run.lock                # 작업 실행권 잠금 파일
 | `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |
 | `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
 | `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
-| `index_chunk` | search | 색인 단위 | `owner_kind`(mail·attachment·이후 thread_summary 등), `owner_id`, `seq`, `text`, `token_count`, `embed_model` |
+| `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `triage_state`, `embed_model`, `indexed_at` |
+| `index_chunk` | search | 색인 단위 | `owner_kind`, `owner_key`, `seq`, `text`(머리말 포함 벡터 텍스트), `token_count`, `embed_model` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰) | `rowid = mail_id`, `subject`, `body`, `attachments` |
 
 - 판정이 바뀌어도 이전 행을 지우지 않고 새 행을 더한다. 메일의 현재 상태는 아래 "현재 등재 상태" 뷰가 고른다.
-- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_chunk`, `chunk_vec`, `mail_fts`만 비운다.
+- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_source`, `index_chunk`, `chunk_vec`, `mail_fts`만 비운다. 만드는 절차는 [검색 색인 생성](search-index-design.md)이다.
 - 이미지 텍스트에는 모델이 끝까지 거부하거나("이미지가 없다") 빈 결과를 낸 경우를 `status`로 남긴다(PoC-6). 시도 횟수는 `attempts`.
 - AI층 표는 interpretation 모듈 것이다. 6단계에서 attachments가 갖던 `image_text`(크기·장식 포함)·`attachment_summary`는 계층 분리 마이그레이션에서 정규화층 `image`와 AI층 표로 나뉜다([ADR-0009](adr/0009-layered-mail-documents.md)).
 

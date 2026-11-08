@@ -6,6 +6,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from mailmgr.core.markdown.text import plain_text
+
 VISION_PROMPT = (
     "이미지에 보이는 글자를 그대로 옮겨 적어라. 이미지 안에 표가 있을 때만 Markdown 표로 적는다. "
     "사진 속 부품 표기·라벨 같은 글자는 한 줄에 이어 적는다. 읽을 글자가 없으면 '없음' 한 단어만 적어라.\n"
@@ -63,25 +65,6 @@ def parse_vision_reply(reply: str) -> VisionReading:
     if body in {"없음", "(없음)", "-", "글자 없음"}:
         body = ""
     return VisionReading(body, " ".join(match.group(1).split()))
-
-
-def plain_text(md: str) -> str:
-    """규칙 요약용 한 줄 평문. 요약은 frontmatter `description`과 목차 표 칸에도 들어가므로
-    Markdown 기호(이미지, 링크, 굵게, 제목, 목록, 표)를 떼고 줄바꿈은 공백 하나로 바꾼다."""
-    lines = []
-    for line in md.splitlines():
-        line = line.strip()
-        if re.fullmatch(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?", line):
-            continue  # 표 구분선
-        if line.startswith("|"):
-            line = " ".join(c.strip() for c in re.split(r"(?<!\\)\|", line.strip("|")) if c.strip())
-        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
-        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
-        line = re.sub(r"^(?:#{1,6}\s+|>\s*|[-*+]\s+)", "", line)
-        line = re.sub(r"(\*\*|__|`)", "", line).replace("\\|", "|")
-        if line:
-            lines.append(line)
-    return " ".join(" ".join(lines).split())
 
 
 def summary_rule(body: str, state: str) -> tuple[str, str]:

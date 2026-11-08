@@ -9,6 +9,22 @@ from urllib.parse import urlsplit
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 
+def unload_all(base_url: str, timeout: float = 10) -> bool:
+    """로컬 Ollama에 올라 있는 모델 전부를 조회한 뒤 기존 내리기를 재사용한다."""
+    parts = urlsplit(base_url)
+    if parts.hostname not in LOCAL_HOSTS:
+        return False
+    root = f"{parts.scheme}://{parts.netloc}"
+    try:
+        with urllib.request.urlopen(f"{root}/api/ps", timeout=timeout) as resp:  # noqa: S310
+            models = json.load(resp)["models"]
+        # 하나가 실패해도 나머지 모델을 모두 내리기를 시도한다.
+        results = [unload(base_url, model["name"], timeout) for model in models]
+        return all(results)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def unload(base_url: str, model: str, timeout: float = 10) -> bool:
     """`base_url`은 OpenAI 호환 주소(…/v1). 로컬 Ollama가 아니거나 실패하면 False."""
     parts = urlsplit(base_url)

@@ -71,7 +71,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] 첨부 문서 텍스트 추출(python-docx·openpyxl·pypdfium2·HTML). 파일로 붙은 `.msg`·`.eml`은 메일로 읽어 본문과 그 안의 첨부를 텍스트로 바꾼다(샘플 N01-06~09, QA-B10-15·16). 정답 문서 57개와 평균 0.992
 - [x] 내용 이미지·스캔 PDF 텍스트화(로컬 `qwen3-vl:8b-instruct`)와 원래 위치 삽입. 순수 RTF 본문의 `\pict` 이미지도 대상에 넣는다. OCR 병행은 품질이 부족한 사례가 모이면 다시 본다
 - [x] 긴 첨부 요약을 AI층에 저장(로컬 `gemma4:e4b`)
-- [ ] 비전·요약 작업을 무거운 작업 시간에 돌리기(8단계 스케줄과 함께), GPU 임대(7단계)
+- [ ] 비전·요약 작업을 무거운 작업 시간에 돌리기(9단계 스케줄과 함께). GPU 임대는 7단계에서 붙였다
 
 ## 6.5 계층별 메일 문서 ([ADR-0009](../design-docs/adr/0009-layered-mail-documents.md))
 
@@ -81,11 +81,13 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] Ollama 고유 연결(단계별 문맥 길이), 생각 모드 유지(지원 모델), 모든 LLM 단계 재시도(최대 3번)
 - [x] 비교 리포트(원본 ↔ 메일 Markdown·메일 해석 문서) 다시 만들기
 
-## 7. 임베딩
+## 7. 임베딩 ([설계](../design-docs/search-index-design.md))
 
-- [ ] GPU 순서(임대·`keep_alive: 0`)는 GPU를 쓰는 단계(임베딩, 비전 모델)를 만들 때 작업 실행기에 붙인다
-- [ ] torch GPU판 색인 고정(`[tool.uv.sources]`, PyTorch cu130 색인). PyPI CPU판으로 바뀌는 문제(PoC-4)
-- [ ] KURE-v3 1024차원 벡터 생성, 스레드 제목 머리말, 짧은 회신 제외 ([검색 명세](../product-specs/search-spec.md)의 색인 절)
+- [x] GPU 순서(임대·`keep_alive: 0`)는 GPU를 쓰는 단계(임베딩, 비전 모델)를 만들 때 작업 실행기에 붙인다
+- [x] torch GPU판 색인 고정(`[tool.uv.sources]`, PyTorch cu130 색인). PyPI CPU판으로 바뀌는 문제(PoC-4)
+- [x] KURE-v3 1024차원 벡터 생성, 머리말(스레드 제목·메일 요약·관계 문장), 짧은 회신 제외 ([검색 명세](../product-specs/search-spec.md)의 색인 절)
+- [x] 첨부·이미지 벡터(해시 단위), Kiwi 키워드 색인(`mail_fts`), 등재 상태 반영과 제외 시 삭제
+- [x] 샘플 전체 색인 실측: 302통(등재 272·기록 전용 30), 청크 475개(메일 349·첨부 100·이미지 26), 21.6초, GPU 메모리 최대 2.7GiB, 변경 없을 때 다시 실행 2.5초. 짧은 회신 제외는 샘플에 해당 메일이 없었다
 
 ## 8. 초기 구축 UI와 PST 추가 ([명세](../product-specs/initial-build-spec.md))
 
