@@ -28,7 +28,7 @@
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="notice"><span class="badge badge-progress">설계 확정 · 수집·정규화·선별·첨부 처리 기본 구현</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 패키지 구조, 127.0.0.1 전용 웹 서버, 화면 셸, 모듈 경계 검사와 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리)과 수집·정규화(PST·COM 수집, 사본 통합, 스레드, 인용 분리, 메일별 Markdown)와 선별(등재 판정, 판단함·제외함 화면, 아침 알림)과 첨부 처리(문서 텍스트 추출, 장식 이미지 거르기, 로컬 비전 모델 이미지 텍스트화, 긴 첨부 요약)의 기본이 만들어져 있습니다. 나머지 기능 모듈은 아직 구현 전입니다.</p>
+      <p class="notice"><span class="badge badge-progress">설계 확정 · 수집·정규화·선별·첨부 처리 기본 구현</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 패키지 구조, 127.0.0.1 전용 웹 서버, 화면 셸, 모듈 경계 검사와 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리)과 수집·정규화(PST·COM 수집, 사본 통합, 스레드, 인용 분리, 메일 Markdown·원본 파일 폴더)와 선별(등재 판정, 판단함·제외함 화면, 아침 알림)과 첨부 처리(문서 텍스트 추출, 장식 이미지 거르기)와 메일 해석(이미지·첨부 설명, 본문과의 관계, 100자 메일 요약, 메일 해석 문서)의 기본이 만들어져 있습니다. 나머지 기능 모듈은 아직 구현 전입니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
         <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
@@ -102,11 +102,11 @@
             <text x="424" y="122" text-anchor="middle">선별</text>
             <text class="svg-sub" x="424" y="139" text-anchor="middle">등재 판정·판단 요청</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 (P0)" data-desc="첨부 문서와 이미지 속 내용을 글로 바꿉니다. Word·Excel·PDF·HTML과 첨부된 메일 파일에서 텍스트를 뽑고, 작은 서명 로고 같은 장식 이미지는 크기로 거르며, 같은 파일은 한 번만 처리합니다. 내용 이미지와 스캔 PDF는 로컬 비전 모델로 글로 바꿔 본문 원래 자리에 넣고, 긴 첨부는 로컬 모델로 요약합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 · 메일 해석 (P0)" data-desc="첨부 처리는 Word·Excel·PDF·HTML과 첨부된 메일 파일에서 규칙으로 텍스트를 뽑고(병합 칸은 모든 칸에 같은 값), 작은 서명 로고 같은 장식 이미지는 크기로 거릅니다. 메일 해석은 내용 이미지·스캔 PDF·첨부를 로컬 모델로 설명하고, 메일마다 100자 요약과 이미지·첨부가 본문과 어떤 관계인지를 만들어 메일 해석 문서(AI층)에 둡니다. 같은 파일은 한 번만 처리합니다.">
             <rect x="504" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="640" y="105" text-anchor="end">P0</text>
-            <text x="576" y="122" text-anchor="middle">첨부 처리</text>
-            <text class="svg-sub" x="576" y="139" text-anchor="middle">문서·이미지 → 글</text>
+            <text x="576" y="122" text-anchor="middle">첨부 · 메일 해석</text>
+            <text class="svg-sub" x="576" y="139" text-anchor="middle">추출 → 설명·요약</text>
           </g>
           <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 질의 변환(필터·한영 변형 질의) → 키워드·의미 검색 결합(RRF) → 관계 확장 → 리랭커 순으로 처리하고, 결과는 스레드별로 접어 보여 줍니다.">
             <rect x="656" y="92" width="144" height="56" rx="10"/>
@@ -150,11 +150,11 @@
               <rect class="layer-wiki" x="212" y="328" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="346" text-anchor="middle">위키층</text>
             </g>
-            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 첨부·이미지 요약. LLM이 메일·스레드·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
+            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약과 메일 해석 문서. LLM이 메일·스레드·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
               <rect class="layer-ai" x="212" y="358" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="376" text-anchor="middle">AI층</text>
             </g>
-            <g class="svg-module" tabindex="0" role="button" data-title="정규화층" data-desc="스레드, 새 본문과 인용 블록, 메일별 Markdown, 첨부 텍스트. 원본에서 규칙만으로 계산하며 규칙을 다시 실행하면 같은 결과가 나옵니다.">
+            <g class="svg-module" tabindex="0" role="button" data-title="정규화층" data-desc="스레드, 새 본문과 인용 블록, 서명, 메일 Markdown(원본 이미지·첨부 링크), 첨부 텍스트 문서. 모델 결과는 담지 않습니다. 원본에서 규칙만으로 계산하며 규칙을 다시 실행하면 같은 결과가 나옵니다.">
               <rect class="layer-norm" x="212" y="388" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="406" text-anchor="middle">정규화층</text>
             </g>
@@ -208,8 +208,8 @@
       <div class="layer-board">
         <ol class="layer-stack">
           <li class="layer-item layer-wiki"><strong>위키층</strong><span>스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지</span><em>LLM이 여러 메일을 종합 · 재구축 가능</em></li>
-          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 첨부·이미지 요약</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
-          <li class="layer-item layer-norm"><strong>정규화층</strong><span>스레드, 새 본문과 인용 블록, 메일별 Markdown, 첨부 텍스트</span><em>규칙으로 계산 · 규칙 재실행으로 재생성</em></li>
+          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약·메일 해석 문서</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
+          <li class="layer-item layer-norm"><strong>정규화층</strong><span>스레드, 새 본문과 인용 블록, 서명, 메일 Markdown, 첨부 텍스트 문서</span><em>규칙으로 계산 · 규칙 재실행으로 재생성</em></li>
           <li class="layer-item layer-raw"><strong>원본층</strong><span>메일함에서 가져온 그대로(MAPI 속성, 원본 본문, 첨부 파일)</span><em>다시 만들 수 없음 · 앱이 절대 수정하지 않음</em></li>
         </ol>
         <div class="layer-item layer-user user-box"><strong>사용자 입력</strong><span>판단 응답, 토픽 등록, 페르소나, 설정</span><em>AI 산출물이 아니므로 따로 보관 · 위키를 다시 만들어도 남음</em></div>
@@ -228,7 +228,8 @@
       <div class="module-grid">
         <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-planned">P0</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트</p></article>
         <article class="module-card"><header><strong>선별</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답<br><b>출력</b> 등재 상태, 판단 요청, "메일 등재됨" 이벤트</p></article>
-        <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 설명, 첨부 요약</p></article>
+        <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
+        <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 100자 요약, 메일 해석 문서</p></article>
         <article class="module-card"><header><strong>검색</strong><span class="badge badge-planned">P1</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트</p></article>
         <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-planned">P1</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> Outlook과 같은 화면, 출처 위치 강조</p></article>
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
@@ -265,7 +266,7 @@
           <ol class="steps">
             <li>Outlook이 꺼져 있으면 대기 중인 PST부터 읽기</li>
             <li>필요하면 Outlook을 창 없이 자동 실행해 COM 증분 읽기, 폴더별 목록 비교로 이동·삭제 반영</li>
-            <li>첨부·이미지를 글로 바꾸고 요약</li>
+            <li>이미지·첨부 설명, 메일 요약과 본문과의 관계로 메일 해석 문서 작성</li>
             <li>스레드 요약, 토픽 다이제스트, 위키 갱신</li>
             <li>회신 필요 판단, 초안함에 초안 생성</li>
             <li>앱이 띄운 Outlook은 사용자가 창을 열지 않았다면 닫기</li>
@@ -309,7 +310,8 @@
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트)</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 3단계 기본 구현. 작업 스케줄러 등록·GPU 순서는 이후</td></tr>
           <tr><td>수집·정규화</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 4단계 기본 구현. 범주 기록·작업 스케줄러 연결은 이후</td></tr>
           <tr><td>선별(등재 판정·판단 요청)</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 5단계 기본 구현. 아침 알림 작업 스케줄러 등록은 이후</td></tr>
-          <tr><td>첨부 처리</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 6단계 기본 구현. 무거운 작업 시간 스케줄·GPU 임대는 이후</td></tr>
+          <tr><td>첨부 처리</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 6단계 기본 구현</td></tr>
+          <tr><td>메일 해석(계층별 메일 문서)</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 6.5단계 기본 구현. 무거운 작업 시간 스케줄·GPU 임대는 이후</td></tr>
           <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-planned">계획</span></td><td>P0부터 단계별</td></tr>
           <tr><td>검색, 메일 뷰어</td><td><span class="badge badge-planned">계획</span></td><td>P1</td></tr>
           <tr><td>질의응답 에이전트</td><td><span class="badge badge-planned">계획</span></td><td>P2</td></tr>

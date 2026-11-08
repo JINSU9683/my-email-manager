@@ -75,11 +75,11 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 6.5 계층별 메일 문서 ([ADR-0009](../design-docs/adr/0009-layered-mail-documents.md))
 
-- [ ] 정규화 버그 수정: 병합 칸 채우기(본문 HTML·순수 RTF·Word·Excel), 레이아웃 표 풀기(N02 계열), 순수 RTF 표 머리 행(C01-M05·C02-M06), 서명 떼어 내기
-- [ ] 원본 파일 폴더 `okf/files/`, 메일 Markdown에 원본 이미지·첨부 링크, 첨부 텍스트 문서(`AttachmentText`)
-- [ ] interpretation 모듈: 이미지 설명·첨부 설명(해시 단위), 본문과의 관계·메일 요약(메일 단위), 메일 해석 문서(`MailInterpretation`)
-- [ ] Ollama 고유 연결(단계별 문맥 길이), 생각 모드 유지, 모든 LLM 단계 재시도(최대 3번)
-- [ ] 비교 리포트(원본 ↔ 메일 Markdown·메일 해석 문서) 다시 만들기
+- [x] 정규화 버그 수정: 병합 칸 채우기(본문 HTML·순수 RTF·Word·Excel), 레이아웃 표 풀기(N02 계열), 순수 RTF 표 머리 행(C01-M05·C02-M06), 서명 떼어 내기
+- [x] 원본 파일 폴더 `okf/files/`, 메일 Markdown에 원본 이미지·첨부 링크, 첨부 텍스트 문서(`AttachmentText`)
+- [x] interpretation 모듈: 이미지 설명·첨부 설명(해시 단위), 본문과의 관계·메일 요약(메일 단위), 메일 해석 문서(`MailInterpretation`)
+- [x] Ollama 고유 연결(단계별 문맥 길이), 생각 모드 유지(지원 모델), 모든 LLM 단계 재시도(최대 3번)
+- [x] 비교 리포트(원본 ↔ 메일 Markdown·메일 해석 문서) 다시 만들기
 
 ## 7. 임베딩
 

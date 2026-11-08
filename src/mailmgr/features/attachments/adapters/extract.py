@@ -8,13 +8,12 @@ import email.policy
 import io
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
 
 from mailmgr.core.markdown.html import markdown_of_html
 from mailmgr.features.attachments.domain.rules import (
-    MAX_SCAN_PAGES,
     SCAN_MIN_CHARS_PER_PAGE,
     kind_of,
     md_table,
@@ -26,10 +25,9 @@ EXTRACTOR_VERSION = 2
 
 @dataclass
 class Extracted:
-    status: str  # done · empty · unsupported · failed · needs_vision
+    status: str  # done · empty · unsupported · failed · no_text_layer
     text: str
     extractor: str
-    pages: list[bytes] = field(default_factory=list)  # 스캔 PDF의 쪽 이미지(PNG)
 
 
 def extract(data: bytes, filename: str | None, mime: str | None, *, depth: int = 0) -> Extracted:
@@ -150,21 +148,13 @@ def _pdf(data: bytes) -> Extracted:
                 f"<!-- {i + 1}쪽 -->\n{t}" if len(texts) > 1 else t for i, t in enumerate(texts) if t
             )
             return _done(body, "pypdfium2")
-        pages = []
-        for i in range(min(len(pdf), MAX_SCAN_PAGES)):
-            page = pdf[i]
-            image = page.render(scale=2).to_pil()
-            buf = io.BytesIO()
-            image.save(buf, format="PNG")
-            pages.append(buf.getvalue())
-            page.close()
-        return Extracted("needs_vision", "", "pypdfium2", pages)
+        return Extracted("no_text_layer", "", "pypdfium2")
     finally:
         pdf.close()
 
 
 def pdf_has_text(data: bytes) -> bool:
-    return _pdf(data).status != "needs_vision"
+    return _pdf(data).status != "no_text_layer"
 
 
 # --- HTML --------------------------------------------------------------------------------------
@@ -187,7 +177,7 @@ def _mail_text(
         sub = extract(data, name, mime, depth=depth + 1) if kind == "document" else None
         if sub is not None and sub.status == "done":
             out.append(sub.text)
-        elif kind == "image" or (sub is not None and sub.status == "needs_vision"):
+        elif kind == "image" or (sub is not None and sub.status == "no_text_layer"):
             out.append("(텍스트 층 없음: 스캔본·이미지)")
         else:
             out.append("(텍스트로 바꾸지 않은 첨부)")

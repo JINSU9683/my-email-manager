@@ -108,7 +108,12 @@ def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connecti
         "qwen3:8b",
         "1",
     )
-    assert json.loads(row["params"]) == {"effort": "low", "max_tokens": 4096}
+    assert json.loads(row["params"]) == {
+        "effort": "low",
+        "max_tokens": 4096,
+        "num_ctx": 8192,
+        "thinking": False,
+    }
     assert (row["input_tokens"], row["output_tokens"]) == (11, 3)
 
 
@@ -164,7 +169,7 @@ def test_connection_test_reports_failure_instead_of_raising(tmp_path: Path) -> N
 
 def test_openai_factory_passes_base_url_and_effort() -> None:
     st = StageConfig("triage", "ollama", "qwen3:8b", effort="low", max_tokens=512)
-    model = default_chat_factory(LOCAL, st, None)
+    model = default_chat_factory(Endpoint("llamacpp", LOCAL.kind, LOCAL.base_url, LOCAL.allowed), st, None)
     payload = model._get_request_payload([HumanMessage("hi")])  # type: ignore[attr-defined]
     assert payload["model"] == "qwen3:8b"
     assert payload["reasoning_effort"] == "low"
@@ -198,6 +203,8 @@ def test_windows_credential_store_round_trip() -> None:
 
 
 def _ollama_model() -> str | None:
+    if os.environ.get("MAILMGR_TEST_LLM") != "1":
+        return None
     model = os.environ.get("MAILMGR_TEST_OLLAMA_MODEL", "qwen3:8b")
     try:
         with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1) as resp:

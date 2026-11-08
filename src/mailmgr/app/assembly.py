@@ -23,23 +23,26 @@ from mailmgr.core.llm import (
     save_stage,
 )
 from mailmgr.core.store import CORE_MIGRATIONS, Store
-from mailmgr.features.attachments.adapters.ollama import unload
-from mailmgr.features.attachments.domain.rules import SUMMARY_SYSTEM_PROMPT
 from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
 from mailmgr.features.attachments.service import (
-    ENRICH,
     EXTRACT,
-    SUMMARY_STAGE,
-    VISION_STAGE,
-    EnrichJob,
     ExtractJob,
-    blob_text,
-    gateway_summarizer,
-    gateway_vision,
 )
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
+from mailmgr.features.interpretation.adapters.ollama import unload
+from mailmgr.features.interpretation.domain.rules import DESCRIPTION_SYSTEM_PROMPT, MAIL_SYSTEM_PROMPT
+from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
+from mailmgr.features.interpretation.service import (
+    DESCRIPTION_STAGE,
+    FILES,
+    MAIL_STAGE,
+    MAILS,
+    VISION_STAGE,
+    FilesJob,
+    MailsJob,
+)
 from mailmgr.features.triage.adapters.toast import show_toast
 from mailmgr.features.triage.domain.rules import DEFAULT_SYSTEM_PROMPT
 from mailmgr.features.triage.schema import TRIAGE_MIGRATIONS
@@ -61,12 +64,13 @@ MIGRATIONS = [
     *INGESTION_MIGRATIONS,
     *TRIAGE_MIGRATIONS,
     *ATTACHMENTS_MIGRATIONS,
+    *INTERPRETATION_MIGRATIONS,
 ]
 
 LOCAL_ENDPOINT = Endpoint(
     name="ollama",
     kind=EndpointKind.OPENAI,
-    base_url="http://127.0.0.1:11434/v1",
+    base_url="http://127.0.0.1:11434",
     allowed=frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
 )
 LAST_NOTICE = "last_notified_at"
@@ -93,15 +97,22 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
             LOCAL_ENDPOINT.name,
             DEFAULT_TRIAGE_MODEL,
             system_prompt=DEFAULT_SYSTEM_PROMPT,
-            max_tokens=512,
+            max_tokens=2048,
         ),
         StageConfig(VISION_STAGE, LOCAL_ENDPOINT.name, DEFAULT_VISION_MODEL, max_tokens=2048),
         StageConfig(
-            SUMMARY_STAGE,
+            DESCRIPTION_STAGE,
             LOCAL_ENDPOINT.name,
             DEFAULT_SUMMARY_MODEL,
-            system_prompt=SUMMARY_SYSTEM_PROMPT,
-            max_tokens=1024,
+            system_prompt=DESCRIPTION_SYSTEM_PROMPT,
+            max_tokens=2048,
+        ),
+        StageConfig(
+            MAIL_STAGE,
+            LOCAL_ENDPOINT.name,
+            DEFAULT_SUMMARY_MODEL,
+            system_prompt=MAIL_SYSTEM_PROMPT,
+            max_tokens=2048,
         ),
     ]
     for st in defaults:
@@ -115,12 +126,24 @@ def gateway(settings: Settings) -> LlmGateway:
 
 def okf_blob_text(conn: sqlite3.Connection, blob_hash: str) -> BlobText | None:
     """첨부 처리 결과를 메일 Markdown 형식으로 넘긴다(두 기능 모듈은 서로 import하지 않는다)."""
-    got = blob_text(conn, blob_hash)
+    got = conn.execute(
+        "SELECT status, text_md, extractor FROM attachment_text WHERE blob_hash = ?", (blob_hash,)
+    ).fetchone()
     if got is None:
         return None
-    return BlobText(
-        got.kind, got.status, got.text_md, got.description, got.model, got.summary, got.summary_model
-    )
+    return BlobText(got["status"], got["text_md"], got["extractor"])
+
+
+def interpretation_exists(conn: sqlite3.Connection, mid: int) -> bool:
+    row = conn.execute(
+        "SELECT COALESCE(m.sent_at, m.received_at, m.created_at) AS date FROM mail m"
+        " JOIN mail_interpretation i ON i.mail_id = m.id WHERE m.id = ?",
+        (mid,),
+    ).fetchone()
+    if row is None:
+        return False
+    data_dir = Path(conn.execute("PRAGMA database_list").fetchone()["file"]).parent
+    return (data_dir / f"okf/ai/mails/{row['date'][:7]}/m-{mid:06d}.md").is_file()
 
 
 def release_model(conn: sqlite3.Connection, stage: str) -> None:
@@ -135,15 +158,13 @@ def handlers(store: Store, settings: Settings, llm: LlmGateway | None) -> Mappin
         NORMALIZE: NormalizeJob(store.blobs),
         TRIAGE: TriageJob(gateway_classifier(llm) if llm is not None else None),
         EXTRACT: ExtractJob(store.blobs, current_state),
-        ENRICH: EnrichJob(
-            store.blobs,
-            current_state,
-            gateway_vision(llm) if llm is not None else None,
-            gateway_summarizer(llm) if llm is not None else None,
-            release_model,
-        ),
+        FILES: FilesJob(store.blobs, current_state, llm, release_model),
+        MAILS: MailsJob(settings.data_dir / "okf", current_state, llm, release_model),
         OKF_RENDER: OkfRenderJob(
-            settings.data_dir / "okf", triage_state=current_state, blob_text=okf_blob_text
+            settings.data_dir / "okf",
+            triage_state=current_state,
+            blob_text=okf_blob_text,
+            interpretation_exists=interpretation_exists,
         ),
     }
 

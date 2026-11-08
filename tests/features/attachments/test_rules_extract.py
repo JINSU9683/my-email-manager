@@ -1,25 +1,21 @@
 from __future__ import annotations
 
 import io
-import json
-import os
-import shutil
-import urllib.request
 from email.message import EmailMessage
-from pathlib import Path
 
 import pytest
 
 from mailmgr.features.attachments.adapters.extract import extract
-from mailmgr.features.attachments.adapters.images import image_size, to_png
-from mailmgr.features.attachments.adapters.ollama import unload
+from mailmgr.features.attachments.adapters.images import image_size
 from mailmgr.features.attachments.domain.rules import (
     is_decorative,
     kind_of,
     md_table,
-    parse_vision_reply,
     trim_grid,
 )
+from mailmgr.features.interpretation.adapters.images import to_png
+from mailmgr.features.interpretation.adapters.ollama import unload
+from mailmgr.features.interpretation.domain.rules import VisionRefused, parse_vision_reply
 
 
 def test_decorative_and_kind() -> None:
@@ -40,9 +36,12 @@ def test_vision_reply_parsing() -> None:
     assert (r.status, r.text_md, r.description) == ("done", "| a | b |\n|---|---|", "표 사진이다. 둘째 줄")
     r = parse_vision_reply("없음\n설명: 풍경 사진")
     assert (r.text_md, r.description) == ("", "풍경 사진")
-    assert parse_vision_reply("이미지가 제공되지 않았습니다. 다시 보내 주세요.").status == "refused"
-    assert parse_vision_reply("").status == "refused"
-    assert parse_vision_reply("본문 글자만 있다").text_md == "본문 글자만 있다"
+    with pytest.raises(VisionRefused):
+        parse_vision_reply("no image")
+    with pytest.raises(ValueError):
+        parse_vision_reply("")
+    with pytest.raises(ValueError):
+        parse_vision_reply("text without description")
     # 출력 한도까지 같은 행을 되풀이한 응답은 앞의 두 줄만 남긴다
     looped = "| 위치 | 글자 |\n" + "| 열 | 없음 |\n" * 40 + "설명: 사진"
     assert parse_vision_reply(looped).text_md == "| 위치 | 글자 |\n| 열 | 없음 |\n| 열 | 없음 |"
@@ -147,96 +146,3 @@ def test_images_and_unload_guard() -> None:
 
 
 # --- 로컬 비전 모델 시험(MAILMGR_TEST_LLM=1) ----------------------------------------------------
-def _vision_model() -> str | None:
-    if os.environ.get("MAILMGR_TEST_LLM") != "1":
-        return None
-    model = os.environ.get("MAILMGR_TEST_VISION_MODEL", "qwen3-vl:8b-instruct")
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1) as resp:
-            names = {m["name"] for m in json.load(resp)["models"]}
-    except OSError:
-        return None
-    return model if model in names else None
-
-
-@pytest.mark.skipif(
-    _vision_model() is None, reason="로컬 비전 모델 시험은 MAILMGR_TEST_LLM=1이고 Ollama 모델이 있을 때만"
-)
-def test_local_vision_reads_sample_images(extracted_dir: Path, tmp_path: Path) -> None:
-    """로컬 비전 모델로 샘플 내용 이미지 3개와 스캔 PDF 1쪽을 읽는다. 거부 없이 글자·설명이 나와야 한다."""
-    from mailmgr.app.assembly import ensure_default_llm, gateway, release_model
-    from mailmgr.app.config import Settings
-    from mailmgr.core.llm import StageConfig, load_stage, save_stage
-    from mailmgr.core.store import Store
-    from mailmgr.features.attachments.service import VISION_STAGE, gateway_vision
-
-    shutil.copytree(extracted_dir, tmp_path / "data")
-    store = Store(tmp_path / "data")
-    conn = store.writer
-    with store.batch() as c:
-        ensure_default_llm(c)
-        st = load_stage(c, VISION_STAGE)
-        save_stage(
-            c,
-            StageConfig(
-                st.stage,
-                st.endpoint,
-                str(_vision_model()),
-                st.effort,
-                st.system_prompt,
-                st.prompt_version,
-                2048,
-            ),
-        )
-    read = gateway_vision(gateway(Settings(data_dir=tmp_path / "data")))
-    hashes = [
-        r[0]
-        for r in conn.execute(
-            "SELECT blob_hash FROM image_text WHERE status = 'pending' ORDER BY width * height DESC"
-        )
-    ][:3]
-    scan = conn.execute(
-        "SELECT blob_hash FROM attachment_text WHERE status = 'needs_vision' LIMIT 1"
-    ).fetchone()
-    inputs = [to_png(store.blobs.read(h)) for h in hashes]
-    if scan:
-        inputs.append(to_png(extract(store.blobs.read(scan[0]), "s.pdf", None).pages[0]))
-    try:
-        with store.batch() as c:
-            for png in inputs:
-                reply, _, _ = read(c, png)
-                got = parse_vision_reply(reply)
-                print("\n---\n", reply[:400])
-                assert got.status == "done", reply
-                assert got.text_md or got.description
-    finally:
-        with store.batch() as c:
-            release_model(c, VISION_STAGE)
-        store.close()
-
-
-@pytest.mark.skipif(
-    _vision_model() is None, reason="로컬 요약 시험은 MAILMGR_TEST_LLM=1이고 Ollama 모델이 있을 때만"
-)
-def test_local_summary_of_long_attachment(extracted_dir: Path, tmp_path: Path) -> None:
-    """기본 요약 모델로 샘플의 가장 긴 첨부를 요약한다. 한국어 몇 문장이 나와야 한다."""
-    from mailmgr.app.assembly import ensure_default_llm, gateway, release_model
-    from mailmgr.app.config import Settings
-    from mailmgr.core.store import Store
-    from mailmgr.features.attachments.service import SUMMARY_STAGE, gateway_summarizer
-
-    shutil.copytree(extracted_dir, tmp_path / "data")
-    store = Store(tmp_path / "data")
-    try:
-        with store.batch() as c:
-            ensure_default_llm(c)
-            text = c.execute(
-                "SELECT text_md FROM attachment_text WHERE status = 'done' ORDER BY length(text_md) DESC"
-            ).fetchone()[0]
-            summary, _, model = gateway_summarizer(gateway(Settings(data_dir=tmp_path / "data")))(c, text)
-            release_model(c, SUMMARY_STAGE)
-        print(f"\n[{model}] {summary}")
-        assert 40 <= len(summary) <= 1200
-        assert sum("가" <= ch <= "힣" for ch in summary) > 20
-    finally:
-        store.close()

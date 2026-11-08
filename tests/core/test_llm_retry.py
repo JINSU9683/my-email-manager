@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_ollama import ChatOllama
+
+from mailmgr.app.assembly import LOCAL_ENDPOINT, open_store
+from mailmgr.core.llm import (
+    DataClass,
+    LlmGateway,
+    LlmUnavailable,
+    MemoryCredentialStore,
+    StageConfig,
+    default_chat_factory,
+)
+from mailmgr.core.llm.gateway import InvalidResponse, _ollama_supports_thinking
+from mailmgr.features.interpretation.domain.rules import parse_mail_reply
+from mailmgr.features.interpretation.service import _validate_vision
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        AIMessage(""),
+        AIMessage("ok", response_metadata={"done_reason": "length"}),
+        AIMessage("ok", response_metadata={"finish_reason": "length"}),
+        AIMessage("ok", response_metadata={"stop_reason": "max_tokens"}),
+        AIMessage("invalid json"),
+        AIMessage(json.dumps({"summary": "x" * 101, "relations": []})),
+    ],
+)
+def test_retries_validate_and_record_each_attempt(tmp_path: Path, bad: AIMessage) -> None:
+    store = open_store(tmp_path)
+    replies = iter([bad, AIMessage('{"summary":"요약","relations":[]}')])
+    model = GenericFakeChatModel(messages=replies)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: model)
+    result = gw.invoke(
+        store.writer,
+        "mail_interpretation",
+        [HumanMessage("data")],
+        DataClass.COMPANY_MAIL,
+        validate=lambda text: parse_mail_reply(text, set()),
+    )
+    assert result.status == "done" and result.attempts == 2
+    rows = store.writer.execute("SELECT status, attempt FROM ai_run ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [("failed", 1), ("done", 2)]
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("reply", "status"), [("", "failed"), ("no image", "refused"), ("text without description", "failed")]
+)
+def test_three_failures_stop_and_preserve_runs(tmp_path: Path, reply: str, status: str) -> None:
+    store = open_store(tmp_path)
+    model = GenericFakeChatModel(messages=iter([AIMessage(reply)] * 3))
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: model)
+    result = gw.invoke(
+        store.writer, "image_text", [HumanMessage("data")], DataClass.COMPANY_MAIL, validate=_validate_vision
+    )
+    assert (result.status, result.attempts) == (status, 3)
+    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 3
+    store.close()
+
+
+def test_item_errors_are_recorded_without_sensitive_error(tmp_path: Path) -> None:
+    class Broken(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            raise RuntimeError("secret mail or API key")
+
+    store = open_store(tmp_path)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Broken(messages=iter([])))
+    result = gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+    assert result.status == "failed" and result.attempts == 3
+    rows = store.writer.execute("SELECT error FROM ai_run").fetchall()
+    assert [r[0] for r in rows] == ["RuntimeError"] * 3
+    store.close()
+
+
+class _StatusError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__("secret")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "exc", [ConnectionError("down"), TimeoutError(), _StatusError(500), _StatusError(404), _StatusError(429)]
+)
+def test_connection_errors_stop_the_job_instead_of_failing_items(tmp_path: Path, exc: Exception) -> None:
+    """Ollama가 꺼져 있을 때 항목을 failed로 굳히면 다시 고르지 않으므로 작업을 멈춰야 한다."""
+
+    class Down(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            raise exc
+
+    store = open_store(tmp_path)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Down(messages=iter([])))
+    with pytest.raises(LlmUnavailable) as caught:
+        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+    assert "secret" not in str(caught.value)
+    store.close()
+
+
+def test_ollama_uses_native_context_thinking_and_body_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailmgr.core.llm.gateway._ollama_supports_thinking", lambda url, model: True)
+    st = StageConfig("image_text", "ollama", "qwen3-vl:8b-instruct", max_tokens=2048, num_ctx=12345)
+    model = default_chat_factory(LOCAL_ENDPOINT, st, None)
+    assert isinstance(model, ChatOllama)
+    assert model.num_ctx == 12345 and model.num_predict == 2048 and model.reasoning is True
+    assert str(model.base_url) == "http://127.0.0.1:11434"
+    store = open_store(tmp_path)
+    fake = GenericFakeChatModel(
+        messages=iter([AIMessage("본문", additional_kwargs={"reasoning_content": "생각"})])
+    )
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: fake)
+    assert gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL).text == "본문"
+    store.close()
+
+
+def test_ollama_omits_think_for_unsupported_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mailmgr.core.llm.gateway._ollama_supports_thinking", lambda url, model: False)
+    model = default_chat_factory(
+        LOCAL_ENDPOINT, StageConfig("image_text", "ollama", "qwen3-vl:8b-instruct"), None
+    )
+    assert isinstance(model, ChatOllama) and model.reasoning is None
+
+
+def test_ollama_capabilities_cached_per_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def response(request: Any, **kwargs: Any) -> io.BytesIO:
+        model = json.loads(request.data)["model"]
+        calls.append(model)
+        return io.BytesIO(
+            json.dumps({"capabilities": ["thinking"] if model == "text" else ["vision"]}).encode()
+        )
+
+    monkeypatch.setattr("mailmgr.core.llm.gateway.urllib.request.urlopen", response)
+    _ollama_supports_thinking.cache_clear()
+    try:
+        assert _ollama_supports_thinking("http://127.0.0.1:11434", "text")
+        assert _ollama_supports_thinking("http://127.0.0.1:11434", "text")
+        assert not _ollama_supports_thinking("http://127.0.0.1:11434", "vision")
+        assert not _ollama_supports_thinking("https://example.com", "text")
+        assert calls == ["text", "vision"]
+    finally:
+        _ollama_supports_thinking.cache_clear()
+
+
+def test_vision_refusal_retry_then_success(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    model = GenericFakeChatModel(messages=iter([AIMessage("no image"), AIMessage("없음\n설명: 사진")]))
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: model)
+    result = gw.invoke(
+        store.writer, "image_text", [HumanMessage("data")], DataClass.COMPANY_MAIL, validate=_validate_vision
+    )
+    assert result.status == "done" and result.attempts == 2
+    assert isinstance(InvalidResponse("refused", refused=True), ValueError)
+    store.close()
+
+
+def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path) -> None:
+    seen: list[Any] = []
+
+    class Model(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            seen.append(list(input))
+            return AIMessage("" if len(seen) == 1 else "ok")
+
+    store = open_store(tmp_path)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
+    result = gw.invoke(
+        store.writer,
+        "mail_interpretation",
+        [HumanMessage("source")],
+        DataClass.COMPANY_MAIL,
+        retry_instruction="short JSON only",
+    )
+    assert result.status == "done" and result.attempts == 2
+    assert seen[0][-1] == HumanMessage("source")
+    assert seen[1][-1] == HumanMessage("short JSON only")
+    assert seen[1][:-1] == seen[0]
+    store.close()

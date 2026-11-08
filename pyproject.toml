@@ -9,6 +9,7 @@ dependencies = [
     "fastapi>=0.115",
     "langchain-anthropic>=1.0",
     "langchain-core>=1.0",
+    "langchain-ollama>=1.1.0",
     "langchain-openai>=1.0",
     "lark>=1.2",
     "libpff-python>=20231205",
@@ -92,6 +93,7 @@ modules = [
     "mailmgr.features.ingestion",
     "mailmgr.features.triage",
     "mailmgr.features.attachments",
+    "mailmgr.features.interpretation",
     "mailmgr.features.search",
 ]
 
@@ -102,6 +104,7 @@ source_modules = [
     "mailmgr.features.ingestion.domain",
     "mailmgr.features.triage.domain",
     "mailmgr.features.attachments.domain",
+    "mailmgr.features.interpretation.domain",
     "mailmgr.features.search.domain",
 ]
 forbidden_modules = [
@@ -119,4 +122,6 @@ forbidden_modules = [
     "langchain_core",
     "langchain_openai",
     "langchain_anthropic",
+    "langchain_ollama",
+    "ollama",
 ]

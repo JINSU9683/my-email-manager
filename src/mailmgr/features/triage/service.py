@@ -49,8 +49,17 @@ Classifier = Callable[[sqlite3.Connection, MailFacts], tuple[str, int | None]]
 
 def gateway_classifier(gateway: LlmGateway) -> Classifier:
     def classify(conn: sqlite3.Connection, facts: MailFacts) -> tuple[str, int | None]:
-        res = gateway.invoke(conn, LLM_STAGE, [HumanMessage(llm_prompt(facts))], DataClass.COMPANY_MAIL)
-        return res.text, res.ai_run_id
+        res = gateway.invoke(
+            conn,
+            LLM_STAGE,
+            [HumanMessage(llm_prompt(facts))],
+            DataClass.COMPANY_MAIL,
+            validate=parse_llm_reply,
+        )
+        text = (
+            res.text if res.status == "done" else '{"state":"indexed","confidence":0,"reason":"LLM failed"}'
+        )
+        return text, res.ai_run_id
 
     return classify
 

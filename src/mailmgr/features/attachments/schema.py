@@ -1,7 +1,6 @@
-"""첨부 처리 모듈이 소유한 표(데이터 모델 문서의 AI층 `attachment_text`·`image_text`·`attachment_summary`).
+"""첨부의 규칙 추출 텍스트와 이미지 크기·장식 여부(정규화층).
 
-모두 원본 파일 해시 단위다. 수집 모듈의 `attachment`·`body_image`는 읽기만 한다. 다시 만들 수 있는 층이라
-지우고 다시 돌려도 같은 결과가 나온다(비전 모델 출력은 다를 수 있다).
+이전 마이그레이션은 그대로 두고 v2에서 모델 결과를 정규화 표에서 분리한다.
 """
 
 from __future__ import annotations
@@ -52,6 +51,37 @@ CREATE TABLE attachment_summary (
     ai_run_id INTEGER REFERENCES ai_run(id),
     created_at TEXT NOT NULL
 );
+""",
+    ),
+    Migration(
+        namespace="attachments",
+        version=2,
+        sql="""
+ALTER TABLE image_text RENAME TO legacy_image_text;
+DROP INDEX image_text_status;
+CREATE TABLE image (
+ blob_hash TEXT PRIMARY KEY,
+ status TEXT NOT NULL CHECK (status IN ('ok', 'unsupported')),
+ width INTEGER, height INTEGER,
+ is_decorative INTEGER NOT NULL CHECK (is_decorative IN (0, 1))
+);
+INSERT INTO image SELECT blob_hash, CASE WHEN status = 'unsupported' THEN 'unsupported' ELSE 'ok' END,
+ width, height, CASE WHEN status = 'decorative' THEN 1 ELSE 0 END FROM legacy_image_text;
+ALTER TABLE attachment_summary RENAME TO legacy_attachment_summary;
+ALTER TABLE attachment_text RENAME TO legacy_attachment_text;
+DROP INDEX attachment_text_status;
+CREATE TABLE attachment_text (
+ blob_hash TEXT PRIMARY KEY,
+ status TEXT NOT NULL CHECK (status IN ('done', 'empty', 'unsupported', 'failed', 'no_text_layer')),
+ text_md TEXT NOT NULL DEFAULT '', extractor TEXT NOT NULL,
+ extractor_version INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+INSERT INTO attachment_text SELECT blob_hash,
+ CASE WHEN extractor = 'vlm' OR status IN ('needs_vision', 'refused') THEN 'no_text_layer' ELSE status END,
+ CASE WHEN extractor = 'vlm' THEN '' ELSE text_md END,
+ CASE WHEN extractor = 'vlm' THEN 'pypdfium2' ELSE extractor END,
+ extractor_version, created_at FROM legacy_attachment_text;
+CREATE INDEX attachment_text_status ON attachment_text(status);
 """,
     ),
 ]

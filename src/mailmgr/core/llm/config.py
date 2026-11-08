@@ -44,6 +44,7 @@ class StageConfig:
     system_prompt: str | None = None
     prompt_version: str = "1"
     max_tokens: int = 4096
+    num_ctx: int = 8192
 
 
 LLM_MIGRATIONS = [
@@ -82,7 +83,21 @@ CREATE TABLE ai_run (
     output_tokens INTEGER
 );
 """,
-    )
+    ),
+    Migration(
+        namespace="core.llm",
+        version=2,
+        sql="""
+ALTER TABLE llm_stage ADD COLUMN num_ctx INTEGER NOT NULL DEFAULT 8192;
+ALTER TABLE ai_run ADD COLUMN status TEXT NOT NULL DEFAULT 'done';
+ALTER TABLE ai_run ADD COLUMN error TEXT;
+ALTER TABLE ai_run ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+UPDATE llm_endpoint SET base_url = 'http://127.0.0.1:11434'
+ WHERE name = 'ollama' AND base_url = 'http://127.0.0.1:11434/v1';
+UPDATE llm_stage SET max_tokens = 2048 WHERE endpoint = 'ollama'
+ AND stage IN ('triage', 'image_text', 'attachment_summary');
+""",
+    ),
 ]
 
 
@@ -99,11 +114,22 @@ def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
     if st.effort is not None and st.effort not in EFFORTS:
         raise ValueError(f"알 수 없는 effort: {st.effort}")
     conn.execute(
-        "INSERT INTO llm_stage (stage, endpoint, model, effort, system_prompt, prompt_version, max_tokens)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
+        "INSERT INTO llm_stage (stage, endpoint, model, effort, system_prompt, prompt_version,"
+        " max_tokens, num_ctx)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
         " model = excluded.model, effort = excluded.effort, system_prompt = excluded.system_prompt,"
-        " prompt_version = excluded.prompt_version, max_tokens = excluded.max_tokens",
-        (st.stage, st.endpoint, st.model, st.effort, st.system_prompt, st.prompt_version, st.max_tokens),
+        " prompt_version = excluded.prompt_version, max_tokens = excluded.max_tokens,"
+        " num_ctx = excluded.num_ctx",
+        (
+            st.stage,
+            st.endpoint,
+            st.model,
+            st.effort,
+            st.system_prompt,
+            st.prompt_version,
+            st.max_tokens,
+            st.num_ctx,
+        ),
     )
 
 
@@ -132,4 +158,5 @@ def load_stage(conn: sqlite3.Connection, stage: str) -> StageConfig:
         system_prompt=row["system_prompt"],
         prompt_version=row["prompt_version"],
         max_tokens=row["max_tokens"],
+        num_ctx=row["num_ctx"],
     )

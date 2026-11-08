@@ -1,0 +1,515 @@
+"""해시 단위 파일 해석과 메일 단위 요약·관계 작업. 다른 기능의 표는 읽기만 한다."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from langchain_core.messages import HumanMessage
+
+from mailmgr.core.events import MAIL_INTERPRETED, publish
+from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, LlmUnavailable
+from mailmgr.core.llm.gateway import InvalidResponse
+from mailmgr.core.store import BlobStore, now_utc
+from mailmgr.features.interpretation.adapters.images import scan_pages, to_png
+from mailmgr.features.interpretation.domain.rules import (
+    MAIL_RETRY_INSTRUCTION,
+    VISION_PROMPT,
+    VisionRefused,
+    description_prompt,
+    parse_mail_reply,
+    parse_vision_reply,
+    summary_rule,
+)
+
+FILES = "interpretation.files"
+MAILS = "interpretation.mails"
+VISION_STAGE = "image_text"
+DESCRIPTION_STAGE = "attachment_description"
+MAIL_STAGE = "mail_interpretation"
+ELIGIBLE = frozenset({"indexed", "record_only"})
+MailState = Callable[[sqlite3.Connection, int], str | None]
+Release = Callable[[sqlite3.Connection, str], None]
+
+
+def _validate_vision(text: str) -> None:
+    try:
+        parse_vision_reply(text)
+    except VisionRefused as exc:
+        raise InvalidResponse("비전 거부", refused=True) from exc
+
+
+def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) -> LlmResult:
+    url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    return gateway.invoke(
+        conn,
+        VISION_STAGE,
+        [
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": VISION_PROMPT},
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]
+            )
+        ],
+        DataClass.COMPANY_MAIL,
+        validate=_validate_vision,
+    )
+
+
+@dataclass(frozen=True)
+class FileRef:
+    id: str
+    blob_hash: str
+    kind: str
+    seq: int
+    filename: str | None
+    mime: str | None
+    context: str = ""
+    text_document: str | None = None
+
+
+def listed_attachments(conn: sqlite3.Connection, mid: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM attachment a WHERE a.mail_id = ? AND a.is_inline = 0 AND NOT EXISTS"
+        " (SELECT 1 FROM body_image b WHERE b.mail_id = a.mail_id AND b.blob_hash = a.blob_hash"
+        " AND a.content_id IS NOT NULL) ORDER BY a.ordinal",
+        (mid,),
+    ).fetchall()
+
+
+def mail_files(conn: sqlite3.Connection, mid: int, body: str) -> list[FileRef]:
+    result: list[FileRef] = []
+    for r in conn.execute(
+        "SELECT b.*, i.is_decorative FROM body_image b LEFT JOIN image i ON i.blob_hash = b.blob_hash"
+        " WHERE b.mail_id = ? ORDER BY b.seq",
+        (mid,),
+    ):
+        if r["is_decorative"]:
+            continue
+        att = conn.execute(
+            "SELECT filename, mime FROM attachment WHERE mail_id = ? AND blob_hash = ?"
+            " ORDER BY ordinal LIMIT 1",
+            (mid, r["blob_hash"]),
+        ).fetchone()
+        marker = f"img:{r['blob_hash']}"
+        pos = body.find(marker)
+        context = body[max(0, pos - 150) : pos + len(marker) + 150] if pos >= 0 else "인용 부분의 이미지"
+        n = len(result) + 1
+        result.append(
+            FileRef(
+                f"img{n}",
+                r["blob_hash"],
+                "image",
+                r["seq"],
+                att["filename"] if att else f"image{n}",
+                att["mime"] if att else None,
+                context,
+            )
+        )
+    for n, r in enumerate(listed_attachments(conn, mid), 1):
+        if r["blob_hash"]:
+            image = conn.execute(
+                "SELECT is_decorative FROM image WHERE blob_hash = ?", (r["blob_hash"],)
+            ).fetchone()
+            if image and image[0]:
+                continue
+            text = conn.execute(
+                "SELECT text_md, status FROM attachment_text WHERE blob_hash = ?", (r["blob_hash"],)
+            ).fetchone()
+            result.append(
+                FileRef(
+                    f"att{n}",
+                    r["blob_hash"],
+                    "attachment",
+                    n,
+                    r["filename"],
+                    r["mime"],
+                    text_document=f"m-{mid:06d}.a{n}.md"
+                    if text and text["status"] == "done" and text["text_md"]
+                    else None,
+                )
+            )
+    return result
+
+
+def eligible_hashes(conn: sqlite3.Connection, state: MailState) -> set[str]:
+    mids = [
+        int(r[0])
+        for r in conn.execute("SELECT id FROM mail WHERE is_restored = 0")
+        if state(conn, int(r[0])) in ELIGIBLE
+    ]
+    return {ref.blob_hash for mid in mids for ref in mail_files(conn, mid, "")}
+
+
+class FilesJob:
+    kind = FILES
+
+    def __init__(
+        self,
+        blobs: BlobStore,
+        mail_state: MailState,
+        gateway: LlmGateway | None,
+        release: Release | None = None,
+        batch_size: int = 4,
+    ) -> None:
+        self.blobs, self.mail_state, self.gateway = blobs, mail_state, gateway
+        self.release, self.batch_size = release, batch_size
+        self.loaded: str | None = None
+
+    def pending(self, conn: sqlite3.Connection, limit: int) -> list[tuple[str, str]]:
+        if self.gateway is None:
+            return []
+        eligible = eligible_hashes(conn, self.mail_state)
+        result: list[tuple[str, str]] = []
+        for r in conn.execute(
+            "SELECT i.blob_hash FROM image i LEFT JOIN image_text t ON t.blob_hash = i.blob_hash"
+            " WHERE i.status = 'ok' AND i.is_decorative = 0 AND t.blob_hash IS NULL ORDER BY i.blob_hash"
+        ):
+            if r[0] in eligible:
+                result.append(("image", str(r[0])))
+        attachments = {
+            ref.blob_hash
+            for r in conn.execute("SELECT id FROM mail WHERE is_restored = 0")
+            if self.mail_state(conn, int(r[0])) in ELIGIBLE
+            for ref in mail_files(conn, int(r[0]), "")
+            if ref.kind == "attachment"
+        }
+        for h in sorted(attachments):
+            if conn.execute("SELECT 1 FROM attachment_interpretation WHERE blob_hash = ?", (h,)).fetchone():
+                continue
+            image = conn.execute("SELECT * FROM image WHERE blob_hash = ?", (h,)).fetchone()
+            if (
+                image is not None
+                and image["status"] == "ok"
+                and not image["is_decorative"]
+                and not conn.execute("SELECT 1 FROM image_text WHERE blob_hash = ?", (h,)).fetchone()
+            ):
+                continue
+            result.append(("attachment", h))
+        return result[:limit]
+
+    def _switch(self, conn: sqlite3.Connection, stage: str | None) -> None:
+        if self.loaded and self.loaded != stage and self.release:
+            self.release(conn, self.loaded)
+        self.loaded = stage
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        items = self.pending(ctx.conn, self.batch_size)
+        for kind, h in items:
+            try:
+                if kind == "image":
+                    self._image(ctx.conn, h)
+                else:
+                    self._attachment(ctx.conn, h)
+            except LlmUnavailable:
+                raise  # 연결 문제는 항목 실패가 아니다. 작업을 멈추고 다음 실행에서 다시 고른다.
+            except Exception:
+                # 게이트웨이는 시도 기록을 이미 썼을 수 있으므로 savepoint로 되돌리지 않는다.
+                table = "image_text" if kind == "image" else "attachment_interpretation"
+                ctx.conn.execute(
+                    f"INSERT OR IGNORE INTO {table} (blob_hash, status, created_at) VALUES (?, 'failed', ?)",  # noqa: S608 - constant table names
+                    (h, now_utc()),
+                )
+        if not items:
+            self._switch(ctx.conn, None)
+        return BatchResult(None, len(items), not items)
+
+    def _image(self, conn: sqlite3.Connection, h: str) -> None:
+        if self.gateway is None:
+            return
+        self._switch(conn, VISION_STAGE)
+        result = gateway_vision(self.gateway, conn, to_png(self.blobs.read(h)))
+        reading = parse_vision_reply(result.text) if result.status == "done" else None
+        conn.execute(
+            "INSERT INTO image_text (blob_hash, status, text_md, description, model, ai_run_id, attempts,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                h,
+                result.status,
+                reading.text_md if reading else "",
+                reading.description if reading else "",
+                result.model,
+                result.ai_run_id,
+                result.attempts,
+                now_utc(),
+            ),
+        )
+
+    def _attachment(self, conn: sqlite3.Connection, h: str) -> None:
+        if self.gateway is None:
+            return
+        raw = conn.execute("SELECT * FROM attachment_text WHERE blob_hash = ?", (h,)).fetchone()
+        image = conn.execute("SELECT * FROM image_text WHERE blob_hash = ?", (h,)).fetchone()
+        text, scan, attempts = raw["text_md"] if raw else "", "", 0
+        scan_model = None
+        if raw and raw["status"] == "no_text_layer":
+            self._switch(conn, VISION_STAGE)
+            parts: list[str] = []
+            for n, png in enumerate(scan_pages(self.blobs.read(h)), 1):
+                result = gateway_vision(self.gateway, conn, png)
+                scan_model = result.model
+                attempts += result.attempts
+                if result.status != "done":
+                    self._save_attachment(conn, h, result, "", "\n\n".join(parts), attempts, scan_model)
+                    return
+                reading = parse_vision_reply(result.text)
+                parts.append(f"<!-- {n}쪽 -->\n{reading.text_md}")
+            scan = "\n\n".join(parts)
+            text = scan
+        elif image:
+            if image["status"] != "done":
+                conn.execute(
+                    "INSERT INTO attachment_interpretation (blob_hash, status, model, ai_run_id, attempts,"
+                    " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (h, image["status"], image["model"], image["ai_run_id"], image["attempts"], now_utc()),
+                )
+                return
+            text = f"{image['description']}\n{image['text_md']}"
+        if not text:
+            meta = conn.execute(
+                "SELECT filename, mime FROM attachment WHERE blob_hash = ? ORDER BY mail_id, ordinal LIMIT 1",
+                (h,),
+            ).fetchone()
+            text = f"파일 이름: {meta['filename'] if meta else ''}; 형식: {meta['mime'] if meta else ''}; "
+            text += f"규칙 추출 상태: {raw['status'] if raw else '이미지 형식 미지원 또는 장식'}. "
+            text += "내용은 읽지 못했다."
+        self._switch(conn, DESCRIPTION_STAGE)
+        result = self.gateway.invoke(
+            conn, DESCRIPTION_STAGE, [HumanMessage(description_prompt(text))], DataClass.COMPANY_MAIL
+        )
+        self._save_attachment(
+            conn,
+            h,
+            result,
+            result.text if result.status == "done" else "",
+            scan,
+            attempts + result.attempts,
+            scan_model,
+        )
+
+    @staticmethod
+    def _save_attachment(
+        conn: sqlite3.Connection,
+        h: str,
+        result: LlmResult,
+        description: str,
+        scan: str,
+        attempts: int,
+        scan_model: str | None = None,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO attachment_interpretation (blob_hash, status, description, scan_text, model,"
+            " ai_run_id, attempts, scan_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                h,
+                result.status,
+                description,
+                scan,
+                result.model,
+                result.ai_run_id,
+                attempts,
+                scan_model,
+                now_utc(),
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class MailInput:
+    mid: int
+    state: str
+    subject: str
+    body: str
+    files: list[FileRef]
+    readings: list[dict[str, Any]]
+    input_hash: str
+
+
+def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | None:
+    mail = conn.execute("SELECT * FROM mail WHERE id = ? AND is_restored = 0", (mid,)).fetchone()
+    body = conn.execute("SELECT * FROM mail_body WHERE mail_id = ?", (mid,)).fetchone()
+    if mail is None or body is None:
+        return None
+    text = body["new_body_md"].strip()
+    signature = body["signature_md"].strip()
+    if signature and text.endswith(signature):
+        text = text[: -len(signature)].rstrip()
+    # 원본 이미지 표시는 요약 본문 길이·짧은 메일의 body 결과에 포함하지 않는다.
+    refs = mail_files(conn, mid, text)
+    text = re.sub(r"!\[[^\]]*\]\(img:[a-f0-9]{64}\)", "", text).strip()
+    readings: list[dict[str, Any]] = []
+    for ref in refs:
+        image = conn.execute("SELECT * FROM image WHERE blob_hash = ?", (ref.blob_hash,)).fetchone()
+        if ref.kind == "image":
+            if image is None:
+                return None
+            table = "image_text"
+            if image["status"] == "unsupported":
+                readings.append({"status": "failed"})
+                continue
+        else:
+            if (
+                image is None
+                and not conn.execute(
+                    "SELECT 1 FROM attachment_text WHERE blob_hash = ?", (ref.blob_hash,)
+                ).fetchone()
+            ):
+                return None
+            table = "attachment_interpretation"
+        sql = (
+            "SELECT * FROM image_text WHERE blob_hash = ?"
+            if table == "image_text"
+            else "SELECT * FROM attachment_interpretation WHERE blob_hash = ?"
+        )
+        got = conn.execute(sql, (ref.blob_hash,)).fetchone()
+        if got is None:
+            return None
+        readings.append(
+            {key: dict(got)[key] for key in dict(got) if key not in {"created_at", "ai_run_id", "attempts"}}
+        )
+    subject = mail["subject"] or "(제목 없음)"
+    payload = {
+        "state": state,
+        "subject": subject,
+        "body": text,
+        "files": [asdict(ref) for ref in refs],
+        "readings": readings,
+    }
+    fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    return MailInput(mid, state, subject, text, refs, readings, fingerprint)
+
+
+class MailsJob:
+    kind = MAILS
+
+    def __init__(
+        self,
+        root: Path,
+        mail_state: MailState,
+        gateway: LlmGateway | None,
+        release: Release | None = None,
+        batch_size: int = 10,
+    ) -> None:
+        self.root, self.mail_state, self.gateway = root, mail_state, gateway
+        self.release, self.batch_size = release, batch_size
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        from mailmgr.features.interpretation.okf import InterpretationWriter
+
+        writer = InterpretationWriter(ctx.conn, self.root, self.mail_state)
+        changed = writer.prune()
+        inputs = []
+        for r in ctx.conn.execute("SELECT id FROM mail WHERE is_restored = 0 ORDER BY id"):
+            mid = int(r[0])
+            state = self.mail_state(ctx.conn, mid)
+            if state not in ELIGIBLE:
+                continue
+            value = mail_input(ctx.conn, mid, str(state))
+            if value is None:
+                continue
+            old = ctx.conn.execute(
+                "SELECT input_hash FROM mail_interpretation WHERE mail_id = ?", (mid,)
+            ).fetchone()
+            if old and old[0] == value.input_hash:
+                # 파일 출력과 DB 커밋 사이에 중단되었거나 AI 문서가 지워진 경우도 복구한다.
+                if not writer.exists(mid):
+                    writer.render(mid)
+                    publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
+                    changed = True
+                continue
+            method, _ = summary_rule(value.body, value.state)
+            if self.gateway is None and (method == "llm" or value.files):
+                continue
+            inputs.append(value)
+            if len(inputs) >= self.batch_size:
+                break
+        try:
+            for value in inputs:
+                self._interpret(ctx.conn, value)
+                writer.render(value.mid)
+                publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": value.mid})
+                changed = True
+        finally:
+            if self.release and inputs and self.gateway:
+                self.release(ctx.conn, MAIL_STAGE)
+        if changed or not (self.root / "ai/index.md").exists():
+            writer.indexes()
+        return BatchResult(None, len(inputs), not inputs)
+
+    def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:
+        method, summary = summary_rule(value.body, value.state)
+        relations: dict[str, str] = {}
+        status, model, run_id = "done", None, None
+        if self.gateway and (method == "llm" or value.files):
+            data = {
+                "title": value.subject,
+                "body": value.body[:6000],
+                "files": [
+                    {
+                        "id": ref.id,
+                        "name": ref.filename,
+                        "position": ref.context,
+                        "content": reading.get("description", ""),
+                        "status": reading["status"],
+                    }
+                    for ref, reading in zip(value.files, value.readings, strict=True)
+                ],
+            }
+            ids = {ref.id for ref in value.files}
+            result = self.gateway.invoke(
+                conn,
+                MAIL_STAGE,
+                [HumanMessage(json.dumps(data, ensure_ascii=False))],
+                DataClass.COMPANY_MAIL,
+                validate=lambda text: parse_mail_reply(text, ids),
+                retry_instruction=MAIL_RETRY_INSTRUCTION,
+            )
+            status = "done" if result.status == "done" else "failed"
+            model, run_id = result.model, result.ai_run_id
+            if status == "done":
+                got = parse_mail_reply(result.text, ids)
+                if method == "llm":
+                    summary = got.summary
+                relations = got.relations
+        if method == "llm" and status == "failed":
+            summary = "(해석 실패)"
+        conn.execute(
+            "INSERT INTO mail_interpretation (mail_id, status, summary, summary_method, input_hash, model,"
+            " ai_run_id) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(mail_id) DO UPDATE SET"
+            " status=excluded.status,"
+            " summary=excluded.summary, summary_method=excluded.summary_method,"
+            " input_hash=excluded.input_hash,"
+            " model=excluded.model, ai_run_id=excluded.ai_run_id",
+            (value.mid, status, summary, method, value.input_hash, model, run_id),
+        )
+        conn.execute("DELETE FROM file_relation WHERE mail_id = ?", (value.mid,))
+        for ref in value.files:
+            conn.execute(
+                "INSERT INTO file_relation (mail_id, blob_hash, kind, seq, relation, status)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (value.mid, ref.blob_hash, ref.kind, ref.seq, relations.get(ref.id, ""), status),
+            )
+
+
+def retry(conn: sqlite3.Connection, hashes: Sequence[str] = (), mail_ids: Sequence[int] = ()) -> int:
+    count = 0
+    for h in hashes:
+        for table in ("image_text", "attachment_interpretation"):
+            count += conn.execute(
+                f"DELETE FROM {table} WHERE blob_hash = ? AND status != 'done'",  # noqa: S608 - 상수 목록
+                (h,),
+            ).rowcount
+    for mid in mail_ids:
+        count += conn.execute(
+            "DELETE FROM mail_interpretation WHERE mail_id = ? AND status = 'failed'", (mid,)
+        ).rowcount
+    return count

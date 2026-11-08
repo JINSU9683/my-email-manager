@@ -17,7 +17,13 @@ from mailmgr.core.llm.credentials import (
     MemoryCredentialStore,
     WindowsCredentialStore,
 )
-from mailmgr.core.llm.gateway import LlmBlockedError, LlmGateway, LlmResult, default_chat_factory
+from mailmgr.core.llm.gateway import (
+    LlmBlockedError,
+    LlmGateway,
+    LlmResult,
+    LlmUnavailable,
+    default_chat_factory,
+)
 
 __all__ = [
     "LLM_MIGRATIONS",
@@ -29,6 +35,7 @@ __all__ = [
     "LlmBlockedError",
     "LlmGateway",
     "LlmResult",
+    "LlmUnavailable",
     "MemoryCredentialStore",
     "StageConfig",
     "WindowsCredentialStore",
