@@ -172,5 +172,17 @@ CREATE TABLE subject_hint (
     PRIMARY KEY (thread_id, candidate_thread_id)
 );
 """,
-    )
+    ),
+    Migration(
+        namespace="ingestion",
+        version=2,
+        sql="""
+-- 전송 헤더의 자동 발송 표시(등재 판정이 읽는다). 정규화할 때마다 다시 쓴다.
+CREATE TABLE mail_marker (
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    marker TEXT NOT NULL,
+    PRIMARY KEY (mail_id, marker)
+);
+""",
+    ),
 ]

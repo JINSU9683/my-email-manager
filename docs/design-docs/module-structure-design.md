@@ -130,6 +130,13 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 | `normalize.py` | 정규화 작업: 본문 블록, 인용 원본 매칭·복원된 메일, 스레드 재계산 |
 | `okf.py` | 메일별 OKF Markdown과 목록 문서 |
 | `pst_job.py`, `com_job.py` | PST 적재 작업, COM 수집 작업과 동기화 흐름(자동 실행·재시도·PST 대체) |
+| `domain/headers.py` | 전송 헤더의 자동 발송 표시(`mail_marker`에 기록, 선별이 읽음) |
+
+선별 모듈 안쪽은 [등재 판정과 판단 요청](triage-design.md#모듈-안쪽-featurestriage)에 있다.
+
+### 조립 (`app.assembly`)
+
+기능 모듈은 서로 import하지 않으므로, 둘을 잇는 일은 `app/assembly.py`가 한다: 모든 마이그레이션 목록, 처음 실행 때 로컬 Ollama endpoint와 등재 판정 단계 기본값, 작업 처리기 묶음(정규화 → 등재 판정 → 메일 Markdown, 메일 Markdown에 현재 등재 상태 함수를 넘김), 아침 알림.
 
 ### 포트 (`core.ports`)
 

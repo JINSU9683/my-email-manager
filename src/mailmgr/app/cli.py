@@ -51,7 +51,20 @@ def main(argv: list[str] | None = None) -> None:
     key.add_argument("--credential", help="set-key로 저장한 자격 증명 이름")
     key.add_argument("--key-env", help="키가 든 환경 변수 이름(개발 PC 시험 전용, 예: DEEPSEEK_API_KEY)")
     test.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    sub.add_parser("notify", help="아침 알림: 오늘의 판단 요청을 고르고 Windows 알림을 띄운다")
     args = parser.parse_args(argv)
+
+    if args.command == "notify":
+        from mailmgr.app.assembly import notify_decisions, open_store
+
+        settings = Settings.from_env()
+        store = open_store(settings.data_dir)
+        try:
+            open_count, excluded = notify_decisions(store, settings)
+            print(f"열린 판단 요청 {open_count}개, 자동 제외 {excluded}통")
+        finally:
+            store.close()
+        return
 
     if args.command == "llm":
         sys.exit(_llm(args))

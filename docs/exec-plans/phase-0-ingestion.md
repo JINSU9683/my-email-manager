@@ -57,9 +57,12 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 5. 등재 판정과 판단 요청 ([등재](../product-specs/triage-spec.md), [판단](../product-specs/decision-request-spec.md))
 
-- [ ] 규칙 판정, 로컬 LLM 판정, 등재된 스레드 상속
-- [ ] 판단함 기본 화면, 아침 Windows 알림, 하루 10개·7일 만료, 응답을 사용자 입력으로 저장
-- [ ] 제외함과 되돌리기
+- [x] 설계 확정: [등재 판정과 판단 요청](../design-docs/triage-design.md). LLM 제외는 바로 적용하고 다음 날 알린다. 단순 알림 메일 QA는 품질 평가에서 뺀다
+- [x] 규칙 판정, 로컬 LLM 판정(`gemma4:e4b`), 등재된 스레드 상속
+- [x] 판단함 기본 화면, 아침 Windows 알림(`mailmgr notify`), 하루 10개·7일 만료, 응답을 사용자 입력으로 저장
+- [x] 제외함과 되돌리기
+- [ ] 아침 알림 작업 스케줄러 등록(8단계와 함께)
+- [ ] 판단 응답을 장기 메모리에 반영(메모리 기능 단계에서)
 
 ## 6. 첨부와 이미지 ([명세](../product-specs/attachment-spec.md))
 

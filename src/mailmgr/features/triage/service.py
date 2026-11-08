@@ -1,0 +1,500 @@
+"""등재 판정과 판단 요청(등재 판정 설계). 수집 모듈의 표는 읽기만 한다."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, tzinfo
+from functools import partial
+from typing import Any
+
+from langchain_core.messages import HumanMessage
+
+from mailmgr.core.events import (
+    DECISION_ANSWERED,
+    MAIL_NORMALIZED,
+    MAIL_TRIAGED,
+    advance,
+    cursor_of,
+    fetch,
+    publish,
+)
+from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.llm import DataClass, LlmGateway
+from mailmgr.core.store import now_utc
+from mailmgr.features.triage.domain.rules import (
+    STATES,
+    Decision,
+    MailFacts,
+    is_noreply,
+    is_sent_folder,
+    llm_decision,
+    llm_prompt,
+    match_sender_rule,
+    parse_llm_reply,
+    rule_decision,
+)
+
+TRIAGE = "triage.classify"
+SUBSCRIBER = "triage"
+LLM_STAGE = "triage"
+DAILY_LIMIT = 10
+EXPIRE_AFTER = timedelta(days=7)
+
+# LLM 호출: (연결, 메일 정보) → (응답 글, 실행 기록 번호). 시험에서는 가짜로 바꾼다.
+Classifier = Callable[[sqlite3.Connection, MailFacts], tuple[str, int | None]]
+
+
+def gateway_classifier(gateway: LlmGateway) -> Classifier:
+    def classify(conn: sqlite3.Connection, facts: MailFacts) -> tuple[str, int | None]:
+        res = gateway.invoke(conn, LLM_STAGE, [HumanMessage(llm_prompt(facts))], DataClass.COMPANY_MAIL)
+        return res.text, res.ai_run_id
+
+    return classify
+
+
+def current_state(conn: sqlite3.Connection, mail_id: int) -> str | None:
+    """메일 Markdown 등이 쓰는 현재 등재 상태. 아직 판정 전이면 None."""
+    row = conn.execute("SELECT state FROM mail_status WHERE mail_id = ?", (mail_id,)).fetchone()
+    return str(row[0]) if row is not None and row[0] is not None else None
+
+
+@contextmanager
+def publishing_changes(conn: sqlite3.Connection, mail_ids: Iterable[int]) -> Iterator[None]:
+    """블록 안에서 바뀐 메일의 현재 상태를 비교해 바뀐 메일만 `mail.triaged`를 발행한다."""
+    ids = sorted(set(mail_ids))
+    before = {i: current_state(conn, i) for i in ids}
+    yield
+    for i in ids:
+        after = current_state(conn, i)
+        if after != before[i]:
+            publish(conn, MAIL_TRIAGED, {"mail_id": i, "state": after, "previous": before[i]})
+
+
+class Triager:
+    def __init__(self, conn: sqlite3.Connection, classify: Classifier | None) -> None:
+        self.conn = conn
+        self.classify = classify
+        self._owners: set[str] | None = None
+
+    # --- 사실 읽기 -------------------------------------------------------------------------
+    def owners(self) -> set[str]:
+        """사용자 주소: 보낸 편지함 사본의 보낸 사람 주소."""
+        if self._owners is None:
+            self._owners = {
+                str(r[0]).lower()
+                for r in self.conn.execute(
+                    "SELECT DISTINCT m.sender_address, f.path FROM mail m"
+                    " JOIN mail_copy c ON c.mail_id = m.id JOIN folder f ON f.id = c.folder_id"
+                    " WHERE m.sender_address IS NOT NULL"
+                )
+                if is_sent_folder(r[1])
+            }
+        return self._owners
+
+    def _from_owner(self, mail: sqlite3.Row) -> bool:
+        return (mail["sender_address"] or "").lower() in self.owners()
+
+    def _rules(self) -> dict[str, str]:
+        return {str(r[0]): str(r[1]) for r in self.conn.execute("SELECT pattern, state FROM sender_rule")}
+
+    def _markers(self, mail_id: int) -> list[str]:
+        return [
+            str(r[0])
+            for r in self.conn.execute("SELECT marker FROM mail_marker WHERE mail_id = ?", (mail_id,))
+        ]
+
+    def _thread_of(self, mail_id: int) -> int | None:
+        row = self.conn.execute(
+            "SELECT thread_id FROM thread_member WHERE mail_id = ?", (mail_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    def _conversation(self, thread_id: int | None) -> bool:
+        """사용자가 보낸 메일이나 사람이 보낸 회신이 있는 스레드."""
+        if thread_id is None:
+            return False
+        for r in self.conn.execute(
+            "SELECT m.id, m.sender_address, tm.parent_mail_id FROM thread_member tm"
+            " JOIN mail m ON m.id = tm.mail_id WHERE tm.thread_id = ? AND m.is_restored = 0",
+            (thread_id,),
+        ):
+            if (r["sender_address"] or "").lower() in self.owners():
+                return True
+            if (
+                r["parent_mail_id"] is not None
+                and not is_noreply(r["sender_address"])
+                and not self._markers(r["id"])
+            ):
+                return True
+        return False
+
+    def _latest(self, mail_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.conn.execute(
+            "SELECT * FROM triage_result WHERE mail_id = ? ORDER BY id DESC LIMIT 1", (mail_id,)
+        ).fetchone()
+        return row
+
+    def _facts(self, mail: sqlite3.Row) -> MailFacts:
+        rec = self.conn.execute(
+            "SELECT kind, address FROM recipient WHERE mail_id = ?", (mail["id"],)
+        ).fetchall()
+        body = self.conn.execute(
+            "SELECT new_body_md FROM mail_body WHERE mail_id = ?", (mail["id"],)
+        ).fetchone()
+        return MailFacts(
+            sender_name=mail["sender_name"],
+            sender_address=mail["sender_address"],
+            subject=mail["subject"],
+            recipients=len(rec),
+            to_owner=any(r["kind"] == "to" and (r["address"] or "").lower() in self.owners() for r in rec),
+            attachments=[
+                str(r[0])
+                for r in self.conn.execute(
+                    "SELECT filename FROM attachment WHERE mail_id = ? AND is_inline = 0 ORDER BY ordinal",
+                    (mail["id"],),
+                )
+                if r[0]
+            ],
+            body_md=body[0] if body else "",
+        )
+
+    # --- 판정 ------------------------------------------------------------------------------
+    def triage(self, mail_id: int) -> None:
+        """메일 하나를 판정하고, 같은 스레드에서 승격할 메일을 함께 고친다."""
+        mail = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mail_id,)).fetchone()
+        if mail is None:
+            return
+        thread_id = self._thread_of(mail_id)
+        siblings = (
+            [
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT mail_id FROM thread_member WHERE thread_id = ?", (thread_id,)
+                )
+            ]
+            if thread_id is not None
+            else []
+        )
+        # 이 메일이 인용한 복원된 메일: 인용한 메일의 상태를 따르므로 함께 다시 정한다
+        quoted = [
+            int(r[0])
+            for r in self.conn.execute(
+                "SELECT DISTINCT b.quoted_mail_id FROM body_block b JOIN mail m ON m.id = b.quoted_mail_id"
+                " WHERE b.mail_id = ? AND m.is_restored = 1",
+                (mail_id,),
+            )
+        ]
+        with publishing_changes(self.conn, [mail_id, *siblings, *quoted]):
+            if mail["is_restored"]:
+                self._triage_restored(mail_id)
+            else:
+                self._triage_mail(mail, thread_id)
+            if self._conversation(thread_id):
+                for sid in siblings:
+                    self._upgrade(sid)
+            for rid in quoted:
+                self._triage_restored(rid)
+
+    def _triage_mail(self, mail: sqlite3.Row, thread_id: int | None) -> None:
+        mail_id = int(mail["id"])
+        decision = rule_decision(
+            sender_rule=match_sender_rule(self._rules(), mail["sender_address"]),
+            from_owner=self._from_owner(mail),
+            markers=self._markers(mail_id),
+            noreply=is_noreply(mail["sender_address"]),
+            conversation=self._conversation(thread_id),
+        )
+        latest = self._latest(mail_id)
+        if decision is None:
+            done = ("llm", "thread_inherit")
+            asked = ("llm_unsure",)
+            if latest is not None and (latest["decided_by"] in done or latest["rule_id"] in asked):
+                return  # LLM 판정은 한 번만 한다(다시 정규화돼도 다시 부르지 않는다)
+            decision = self._ask_llm(mail)
+        self._record(mail_id, decision, latest)
+        if decision.ask:
+            self._open_request(mail, decision)
+
+    def _ask_llm(self, mail: sqlite3.Row) -> Decision:
+        if self.classify is None:
+            return Decision("indexed", "default", "llm_unavailable")
+        text, run_id = self.classify(self.conn, self._facts(mail))
+        d = llm_decision(parse_llm_reply(text))
+        return d if run_id is None else _with_run(d, run_id)
+
+    def _record(self, mail_id: int, d: Decision, latest: sqlite3.Row | None) -> None:
+        if (
+            latest is not None
+            and latest["state"] == d.state
+            and latest["decided_by"] == d.decided_by
+            and latest["rule_id"] == d.rule_id
+        ):
+            return
+        self.conn.execute(
+            "INSERT INTO triage_result (mail_id, state, decided_by, rule_id, confidence, reason, ai_run_id,"
+            " decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (mail_id, d.state, d.decided_by, d.rule_id, d.confidence, d.reason, _run_of(d), now_utc()),
+        )
+
+    def _upgrade(self, mail_id: int) -> None:
+        """대화 중인 스레드: LLM·기본값으로 기록 전용이던 메일을 등재로 올린다(내리지는 않는다)."""
+        latest = self._latest(mail_id)
+        if latest is None or latest["state"] == "indexed" or latest["decided_by"] not in ("llm", "default"):
+            return
+        mail = self.conn.execute(
+            "SELECT sender_address, is_restored FROM mail WHERE id = ?", (mail_id,)
+        ).fetchone()
+        if mail["is_restored"] or is_noreply(mail["sender_address"]) or self._markers(mail_id):
+            return
+        self._record(mail_id, Decision("indexed", "thread_inherit", "conversation"), latest)
+
+    def _restored_users(self, mail_id: int) -> list[int]:
+        return [
+            int(r[0])
+            for r in self.conn.execute(
+                "SELECT DISTINCT b.mail_id FROM body_block b JOIN mail m ON m.id = b.mail_id"
+                " WHERE b.quoted_mail_id = ? ORDER BY m.sent_at, m.id",
+                (mail_id,),
+            )
+        ]
+
+    def _triage_restored(self, mail_id: int) -> None:
+        """복원된 메일은 자기를 인용한 가장 이른 메일의 상태를 따른다."""
+        for u in self._restored_users(mail_id):
+            state = current_state(self.conn, u)
+            if state is not None:
+                self._record(
+                    mail_id, Decision(state, "rule", "restored_follows_quoting"), self._latest(mail_id)
+                )
+                return
+
+    # --- 판단 요청 ---------------------------------------------------------------------------
+    def _open_request(self, mail: sqlite3.Row, d: Decision) -> None:
+        key = (mail["sender_address"] or mail["sender_name"] or "(알 수 없음)").lower()
+        row = self.conn.execute(
+            "SELECT id FROM decision_request WHERE kind = 'triage_sender' AND group_key = ?"
+            " AND status = 'open'",
+            (key,),
+        ).fetchone()
+        if row is None:
+            who = mail["sender_name"] or mail["sender_address"] or key
+            cur = self.conn.execute(
+                "INSERT INTO decision_request (kind, group_key, title, default_state, created_at)"
+                " VALUES ('triage_sender', ?, ?, ?, ?)",
+                (key, f"{who}의 메일을 어떻게 둘까요?", d.state, now_utc()),
+            )
+            req_id = cur.lastrowid
+        else:
+            req_id = int(row[0])
+        self.conn.execute(
+            "INSERT OR IGNORE INTO decision_request_mail (request_id, mail_id, reason) VALUES (?, ?, ?)",
+            (req_id, mail["id"], d.ask),
+        )
+
+
+@dataclass(frozen=True)
+class _RunDecision(Decision):
+    ai_run_id: int | None = None
+
+
+def _with_run(d: Decision, run_id: int) -> Decision:
+    return _RunDecision(d.state, d.decided_by, d.rule_id, d.confidence, d.reason, d.ask, run_id)
+
+
+def _run_of(d: Decision) -> int | None:
+    return d.ai_run_id if isinstance(d, _RunDecision) else None
+
+
+# --- 판단함 ------------------------------------------------------------------------------------
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def expire_requests(conn: sqlite3.Connection, now: datetime) -> int:
+    """보여 준 지 7일이 지난 열린 요청을 만료한다. 기본값(`triage_result`의 default 행)은 그대로 남는다."""
+    cur = conn.execute(
+        "UPDATE decision_request SET status = 'expired', closed_at = ? WHERE status = 'open'"
+        " AND expires_at IS NOT NULL AND expires_at <= ?",
+        (_iso(now), _iso(now)),
+    )
+    return cur.rowcount
+
+
+def surface_requests(conn: sqlite3.Connection, now: datetime, local_tz: tzinfo | None = None) -> int:
+    """오늘 새로 보여 줄 요청을 고른다(하루 최대 10개, 중요한 순서). 새로 보여 준 개수를 돌려준다."""
+    expire_requests(conn, now)
+    tz = local_tz or datetime.now().astimezone().tzinfo or UTC
+    day_start = now.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    shown_today = conn.execute(
+        "SELECT COUNT(*) FROM decision_request WHERE shown_at >= ?", (_iso(day_start),)
+    ).fetchone()[0]
+    room = DAILY_LIMIT - int(shown_today)
+    if room <= 0:
+        return 0
+    owners = Triager(conn, None).owners()
+    domains = {o.split("@")[-1] for o in owners}
+    candidates = []
+    for r in conn.execute(
+        "SELECT r.id, r.group_key, COUNT(rm.mail_id) AS n, MAX(m.sent_at) AS last_at FROM decision_request r"
+        " JOIN decision_request_mail rm ON rm.request_id = r.id JOIN mail m ON m.id = rm.mail_id"
+        " WHERE r.status = 'open' AND r.shown_at IS NULL GROUP BY r.id"
+    ):
+        internal = r["group_key"].split("@")[-1] in domains
+        candidates.append((-int(r["n"]), not internal, _neg_time(r["last_at"]), int(r["id"])))
+    picked = [c[3] for c in sorted(candidates)[:room]]
+    for rid in picked:
+        conn.execute(
+            "UPDATE decision_request SET shown_at = ?, expires_at = ? WHERE id = ?",
+            (_iso(now), _iso(now + EXPIRE_AFTER), rid),
+        )
+    return len(picked)
+
+
+def _neg_time(iso: str | None) -> float:
+    return -_parse(iso).timestamp() if iso else 0.0
+
+
+def answer_request(
+    conn: sqlite3.Connection,
+    request_id: int,
+    choice: str,
+    *,
+    note: str | None = None,
+    make_rule: bool = False,
+    classify: Classifier | None = None,
+) -> None:
+    """판단 응답을 저장하고 묶인 메일에 적용한다. 규칙을 만들면 그 보낸 사람의 다른 메일도 다시 판정한다."""
+    if choice not in (*STATES, "other"):
+        raise ValueError(f"알 수 없는 선택: {choice}")
+    req = conn.execute("SELECT * FROM decision_request WHERE id = ?", (request_id,)).fetchone()
+    if req is None or req["status"] != "open":
+        raise LookupError("열린 판단 요청이 아니다")
+    mails = [
+        int(r[0])
+        for r in conn.execute("SELECT mail_id FROM decision_request_mail WHERE request_id = ?", (request_id,))
+    ]
+    rule = make_rule and choice != "other"
+    with publishing_changes(conn, mails):
+        conn.execute(
+            "INSERT INTO decision_answer (request_id, choice, note, make_rule, answered_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (request_id, choice, note, int(rule), now_utc()),
+        )
+        conn.execute(
+            "UPDATE decision_request SET status = 'answered', closed_at = ? WHERE id = ?",
+            (now_utc(), request_id),
+        )
+    publish(conn, DECISION_ANSWERED, {"request_id": request_id, "choice": choice})
+    if rule:
+        conn.execute(
+            "INSERT INTO sender_rule (pattern, state, created_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(pattern) DO UPDATE SET state = excluded.state",
+            (req["group_key"], choice, now_utc()),
+        )
+        t = Triager(conn, classify)
+        for r in conn.execute(
+            "SELECT id FROM mail WHERE lower(sender_address) = ? AND is_restored = 0", (req["group_key"],)
+        ).fetchall():
+            t.triage(int(r[0]))
+
+
+def set_override(conn: sqlite3.Connection, mail_id: int, state: str) -> None:
+    """사용자가 직접 정한 상태(제외함에서 되돌리기, 직접 제외)."""
+    if state not in STATES:
+        raise ValueError(f"알 수 없는 상태: {state}")
+    if conn.execute("SELECT 1 FROM mail WHERE id = ?", (mail_id,)).fetchone() is None:
+        raise LookupError("메일이 없다")
+    with publishing_changes(conn, [mail_id]):
+        conn.execute(
+            "INSERT INTO triage_override (mail_id, state, created_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(mail_id) DO UPDATE SET state = excluded.state, created_at = excluded.created_at",
+            (mail_id, state, now_utc()),
+        )
+
+
+def auto_excluded_since(conn: sqlite3.Connection, since: str | None) -> list[int]:
+    """`since` 뒤에 LLM이 자동 제외했고 지금도 제외 상태인 메일(다음 날 알려 줄 대상)."""
+    rows = conn.execute(
+        "SELECT DISTINCT t.mail_id FROM triage_result t JOIN mail_status s ON s.mail_id = t.mail_id"
+        " WHERE t.decided_by = 'llm' AND t.state = 'excluded' AND s.state = 'excluded' AND s.source = 'llm'"
+        " AND t.decided_at > ? ORDER BY t.mail_id",
+        (since or "",),
+    ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def get_notice(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM triage_notice WHERE key = ?", (key,)).fetchone()
+    return str(row[0]) if row else None
+
+
+def set_notice(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO triage_notice (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def suggested_choice(conn: sqlite3.Connection, group_key: str) -> str | None:
+    """같은 보낸 사람에 같은 답을 이미 한 적이 있으면 그 답(다음 응답 때 규칙 저장을 권한다)."""
+    row = conn.execute(
+        "SELECT a.choice, COUNT(*) FROM decision_answer a JOIN decision_request r ON r.id = a.request_id"
+        " WHERE r.group_key = ? AND a.choice != 'other' GROUP BY a.choice ORDER BY COUNT(*) DESC LIMIT 1",
+        (group_key,),
+    ).fetchone()
+    return str(row[0]) if row else None
+
+
+# --- 작업 ---------------------------------------------------------------------------------------
+class TriageJob:
+    """`mail.normalized`를 받아 판정한다. 이벤트 커서와 판정을 한 트랜잭션에 저장한다."""
+
+    kind = TRIAGE
+
+    def __init__(self, classify: Classifier | None, batch_size: int = 20) -> None:
+        self.classify = classify
+        self.batch_size = batch_size  # LLM 호출이 있어 정규화보다 작게 묶는다
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        before = cursor_of(ctx.conn, SUBSCRIBER)
+        page = fetch(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
+        t = Triager(ctx.conn, self.classify)
+        seen: set[int] = set()
+        for e in page.events:
+            mid = int(e.payload["mail_id"])
+            if mid in seen:
+                continue
+            seen.add(mid)
+            if ctx.isolate("triage", f"mail:{mid}", partial(_triage, t, mid)) is None:
+                record_failure_default(ctx.conn, mid)
+        if page.scanned_to:
+            advance(ctx.conn, SUBSCRIBER, page.scanned_to)
+        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)
+
+
+def _triage(t: Triager, mail_id: int) -> bool:
+    t.triage(mail_id)
+    return True
+
+
+def record_failure_default(conn: sqlite3.Connection, mail_id: int) -> None:
+    """판정이 실패한 메일(LLM 오류 등): 아직 판정이 없으면 등재로 둔다.
+
+    다음 정규화 이벤트 때 다시 판정한다.
+    """
+    if conn.execute("SELECT 1 FROM triage_result WHERE mail_id = ?", (mail_id,)).fetchone() is not None:
+        return
+    with publishing_changes(conn, [mail_id]):
+        conn.execute(
+            "INSERT INTO triage_result (mail_id, state, decided_by, rule_id, decided_at)"
+            " VALUES (?, 'indexed', 'default', 'llm_failed', ?)",
+            (mail_id, now_utc()),
+        )

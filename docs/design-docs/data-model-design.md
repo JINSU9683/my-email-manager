@@ -72,6 +72,7 @@ run.lock                # 작업 실행권 잠금 파일
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
 | `attachment_text` | 첨부 문서에서 뽑은 텍스트 | `blob_hash`, `text_md`, `extractor`, `extractor_version` |
 | `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
+| `mail_marker` | 전송 헤더의 자동 발송 표시(등재 판정이 읽음) | `mail_id`, `marker`(`auto-submitted:…`, `precedence:bulk`, `list-id`, `list-unsubscribe` 등) |
 
 - 스레드 표에는 가지를 따로 저장하지 않는다. `parent_mail_id`로 트리를 만들면 자식이 둘 이상인 지점에서 가지가 나뉜다. 화면과 위키는 이 트리에서 가지를 계산한다.
 - 인용 블록이 저장된 메일과 맞으면 `quoted_mail_id`를 채운다. 맞는 메일이 없으면 인용에서 되살린 **복원된 메일**(`mail.is_restored = 1`)을 만들고 그 메일을 가리킨다. 복원된 메일은 원본 개체가 없다.
@@ -105,8 +106,9 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 |---|---|---|
 | `triage_override` | triage | 사용자가 직접 정한 등재 상태(제외함에서 되돌리기, 직접 제외) |
 | `sender_rule` | triage | 사용자 발신자 규칙(주소·도메인 → 상태) |
-| `decision_request` | triage | 판단 요청(묻는 내용, 선택지, 기본값, 상태 open·answered·expired, 만료 시각) |
-| `decision_answer` | triage | 판단 응답 |
+| `decision_request` | triage | 판단 요청(묶는 기준인 보낸 사람 주소, 질문, 기본값, 상태 open·answered·expired, 처음 보여 준 시각, 만료 시각) |
+| `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
+| `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
 | `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다 |
 | `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |
 | `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트·프롬프트 버전·최대 출력 토큰 |
@@ -120,9 +122,10 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 판정은 우선순위가 다른 여러 출처에서 오므로 뷰 `mail_status`로 하나를 고른다.
 
 1. `triage_override`(사용자가 직접 정함)
-2. `decision_answer`에서 나온 판정
-3. `triage_result`의 최신 행(규칙, 스레드 상속, LLM)
-4. 판단 요청이 열려 있으면 그 요청의 기본값(등재 쪽)
+2. `decision_answer`에서 나온 판정("기타" 제외)
+3. `triage_result`의 최신 행(규칙, 스레드 상속, LLM, 기본값)
+
+판단 요청이 열려 있는 동안의 기본값은 `triage_result`에 `default` 행으로 들어가므로 따로 보지 않는다. 뷰는 상태와 함께 출처(user·decision·rule·llm·thread_inherit·default)를 돌려준다. 자세한 규칙은 [등재 판정과 판단 요청](triage-design.md)에 있다.
 
 ### 작업과 이벤트 (소유: core.jobs, core.events)
 

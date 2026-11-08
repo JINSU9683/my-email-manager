@@ -34,7 +34,8 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.ingestion.adapters.msg_file import parse_msg
 from mailmgr.features.ingestion.body import PICT_TOKEN_RE, Body, extract_body
-from mailmgr.features.ingestion.domain.props import MessageBag, iso_utc
+from mailmgr.features.ingestion.domain.headers import auto_markers
+from mailmgr.features.ingestion.domain.props import PR_TRANSPORT_HEADERS, MessageBag, iso_utc
 from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
@@ -79,11 +80,12 @@ class Normalizer:
         mail = self._mail(mail_id)
         if mail is None or mail["is_restored"]:
             return
-        body = extract_body(self.load_bag(mail))
+        bag = self.load_bag(mail)
+        body = extract_body(bag)
         images: list[tuple[str, str]] = []  # (blob_hash, origin) 본문 순서
         segments = self._segments(mail_id, body, images)
 
-        for t in ("body_block", "body_image", "mail_body"):
+        for t in ("body_block", "body_image", "mail_body", "mail_marker"):
             self.conn.execute(f"DELETE FROM {t} WHERE mail_id = ?", (mail_id,))  # noqa: S608
         self.rebuild_threads(mail)
         blocks = self._resolve_quotes(mail, segments)
@@ -105,6 +107,10 @@ class Normalizer:
                 "INSERT INTO body_image (mail_id, seq, blob_hash, origin) VALUES (?, ?, ?, ?)",
                 (mail_id, seq, digest, origin),
             )
+        self.conn.executemany(
+            "INSERT INTO mail_marker (mail_id, marker) VALUES (?, ?)",
+            [(mail_id, m) for m in auto_markers(bag.text(PR_TRANSPORT_HEADERS))],
+        )
         self._place_restored(mail_id, blocks)
         self._adopt_restored(mail)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
