@@ -16,10 +16,10 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] PoC-1 pypff: SearchKey, Internet-Message-ID, Conversation Index, HTML·압축 RTF 본문, 임베디드 msg를 꺼낼 수 있는지 ([결과](../references/pst-outlook-reference.md#poc-1-결과-2026-11-08-샘플-pst)). 임베디드 msg와 `ks_c_5601-1987` 문자셋은 샘플에 없어 미검증으로 남긴다.
 - [x] PoC-2 식별자: 폴더 이동 시 NID 유지 여부, 읽음 표시 변경 시 수정 시각 갱신 여부 ([결과](../references/pst-outlook-reference.md#poc-2-결과-2026-11-08-샘플-pst-복사본)). 이동하면 NID가 바뀌고, 이동·읽음 변경은 수정 시각을 바꾸지 않는다. Exchange 메일함은 회사 PC에서 다시 확인한다.
 - [x] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부 ([결과](../references/pst-outlook-reference.md#poc-3-결과-2026-11-08-샘플-pst-복사본)). 증분 필터는 DASL에 UTC 시각을 쓴다. 보안 경고는 회사 PC에서 다시 확인한다.
-- [ ] PoC-4 KURE-v3: Windows에서 `sdpa`와 1024차원 축소로 로드, 3070 Ti에서 속도·VRAM 측정 ([참고](../references/korean-retrieval-reference.md))
-- [ ] PoC-5 SQLite: Python 3.12에서 sqlite-vec 확장 로드, FTS5에 Kiwi 토큰 색인, 한 트랜잭션 쓰기
-- [ ] PoC-6 이미지: Ollama 비전 모델(`qwen3-vl:8b`, `gemma4:e4b`)과 PaddleOCR로 한국어 스크린샷 텍스트화 품질 비교
-- [ ] PoC 결과를 참고 자료 문서의 "PoC로 확인할 사항"에 반영한다.
+- [x] PoC-4 KURE-v3: Windows에서 `sdpa`와 1024차원 축소로 로드, 3070 Ti에서 속도·VRAM 측정 ([결과](../references/korean-retrieval-reference.md#poc-4-결과-2026-11-08-rtx-3070-ti-8gb)). 카드 점수 재현, 최대 4,096토큰에서 8.5통/초·5.5GiB.
+- [x] PoC-5 SQLite: Python 3.12에서 sqlite-vec 확장 로드, FTS5에 Kiwi 토큰 색인, 한 트랜잭션 쓰기 ([결과](../references/korean-retrieval-reference.md#poc-5-결과-2026-11-08)). 실패 시 4개 테이블 모두 되돌려짐, Kiwi 색인 재현율 0.971.
+- [x] PoC-6 이미지: Ollama 비전 모델과 PaddleOCR로 한국어 스크린샷 텍스트화 품질 비교 ([결과](../references/mail-content-reference.md#poc-6-결과-2026-11-08-rtx-3070-ti-ollama-0311)). 기본은 `qwen3-vl:8b-instruct`. `gemma4:e4b`는 Ollama 0.31.1에서 적재 실패로 미검증.
+- [x] PoC 결과를 참고 자료 문서에 반영한다(각 문서의 "PoC-N 결과" 절).
 
 ## 1. 설계 문서 (구현 전 확정)
 
@@ -58,7 +58,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 6. 첨부와 이미지 ([명세](../product-specs/attachment-spec.md))
 
-- [ ] 장식 이미지 판별(해시 반복, 크기)
+- [ ] 장식 이미지 판별(크기 기준, 반복 여부만으로는 거르지 않음), 같은 해시 이미지는 한 번만 텍스트화
 - [ ] 첨부 문서 텍스트 추출(docling)
 - [ ] 내용 이미지 텍스트화(비전 모델·OCR)와 원래 위치 삽입. 순수 RTF 본문의 `\pict` 이미지도 대상에 넣는다.
 - [ ] 첨부·이미지 요약을 AI층에 저장
@@ -76,7 +76,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 ## 9. 일정
 
 - [ ] 작업 스케줄러 등록: 1시간 주기 작업, 02:00 작업(`StartWhenAvailable`)
-- [ ] 무거운 작업 순서: 대기 중인 PST 읽기 → Outlook 자동 실행 → COM 증분 → 이미지·요약
+- [ ] 무거운 작업 순서: 대기 중인 PST 읽기 → Outlook 자동 실행 → COM 증분 → 이미지·요약. GPU 모델(비전 모델, 임베딩)은 8GB에서 함께 올릴 수 없으므로 단계별로 올리고 내린다
 
 ## 10. 검증과 문서 동기화
 

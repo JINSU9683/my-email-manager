@@ -21,6 +21,40 @@ last_verified: 2026-11-08
 
 - KURE-v3 사용법: sentence-transformers에서 질문은 `encode_query`, 문서는 `encode_document`로 변환한다(접두어 자동 부여). `truncate_dim=1024`로 축소한다. Windows에서는 attention 구현으로 `sdpa`를 쓴다. Ministral3 구조라 최신 transformers가 필요하다.
 - 리더보드: [nlpai-lab/KURE](https://github.com/nlpai-lab/KURE)
+- PyTorch GPU판은 PyPI에 없고 PyTorch 색인(`https://download.pytorch.org/whl/cu130`)에서 받는다. 다른 패키지를 `-U`로 올리면 PyPI의 CPU판으로 바뀌므로, uv 설정에서 torch의 색인을 고정한다.
+- 처음 로드할 때 Hugging Face에서 모델(약 2.2GB)을 받는다. 받은 뒤에는 `HF_HUB_OFFLINE=1`로 네트워크 없이 로드된다. 회사 PC에는 모델 파일을 미리 옮겨 설치할 수 있다.
+
+## PoC-4 결과 (2026-11-08, RTX 3070 Ti 8GB)
+
+스크립트는 `poc/poc4_kure.py`다. 환경은 Python 3.12, torch 2.14.1+cu130, transformers 5.22.2, sentence-transformers 6.2.0, bfloat16, `attn_implementation="sdpa"`.
+
+| 항목 | 결과 |
+|---|---|
+| 로드 | sdpa로 로드됨. 캐시에서 3.1초(최초 다운로드 포함 67초). 로드 직후 VRAM 2.13GiB |
+| 모델 카드 재현 | 카드 예시 점수와 최대 차이 0.0004(카드는 flash_attention_2). 1024차원으로 줄여도 순위 같음 |
+| `truncate_dim=1024` | 출력 1024차원 확인 |
+| 샘플 메일 길이(인용 포함 전체 본문) | 중앙값 1,040토큰, 90% 2,245, 최대 3,939 |
+| 문서 임베딩(256통, 배치 16) | 최대 512토큰: 35.5통/초, 최대 VRAM 2.58GiB · 1,024: 18.8통/초, 3.02GiB · 2,048: 12.1통/초, 3.95GiB · 4,096: 8.5통/초, 5.5GiB |
+| 질문 임베딩 | 1건당 11.3ms |
+
+- 실제 색인은 인용을 뺀 새 본문만 임베딩하므로 위 길이보다 짧다. 최대 4,096토큰으로 잡아도 5천 통은 약 10분, 5만 통은 약 1.6시간(단순 비례 추정)이다.
+- 로드할 때 transformers가 `rope_parameters`의 `apply_yarn_scaling` 키를 모른다는 경고를 내지만 점수는 카드와 일치했다.
+
+## PoC-5 결과 (2026-11-08)
+
+스크립트는 `poc/poc5_sqlite.py`다. Python 3.12.0의 내장 SQLite 3.42.0, sqlite-vec 0.1.9, kiwipiepy 0.24.1을 썼다. 벡터는 무작위 1024차원 값으로 대신했다.
+
+| 항목 | 결과 |
+|---|---|
+| 확장 로드 | `enable_load_extension` + `sqlite_vec.load`로 로드됨. 내장 SQLite에 FTS5 포함 |
+| 한 트랜잭션 쓰기 | 메일·FTS·벡터·진행 위치 4개 테이블을 한 트랜잭션으로 쓰고, 중간 실패 시 4개 모두 0건으로 되돌려짐. 256통 쓰기 0.16초 |
+| Kiwi 토큰화 | 256통 3.1초(초당 약 17만 자) |
+| 키워드 재현율 | 본문 명사 40개에 받침에 맞는 조사(을/를)를 붙여 검색: Kiwi 토큰 색인 0.971, 원문 그대로 `unicode61` 색인 0.637. `bm25()` 동작 |
+| 벡터 KNN | 결과가 numpy 전수 비교와 같음. 메타데이터 열(`folder`) 조건을 KNN과 함께 걸 수 있음 |
+| 5만 건 | 1024차원 float32 5만 건 넣기 18.5초, 파일 197MiB, k=20 KNN 중앙값 145ms |
+
+- Kiwi는 복합명사를 한 토큰으로 두기도 한다(예: "냉각수"). "냉각"으로 찾으면 놓치므로 질의 확장이나 접두 검색 여부를 검색 설계에서 정한다.
+- 색인에 남길 품사는 명사류(NN*, NR, NP), 동사·형용사 어간(VV, VA), 어근(XR), 외국어·숫자·한자(SL, SN, SH)로 시험했다. 잘못된 조사가 붙은 질의는 Kiwi가 조사를 동사로 분석할 수 있다.
 
 ## 키워드 색인과 벡터 저장
 
