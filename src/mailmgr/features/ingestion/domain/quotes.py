@@ -226,6 +226,11 @@ def normalize_line(line: str) -> str:
 
     같은 메일도 원본(예: 순수 RTF)과 인용(예: HTML)에서 글머리표, 링크 표시, 줄 바꿈이 다르게 나온다.
     """
+    if line.lstrip().startswith("|"):
+        # 원본과 인용의 병합 표현이 달라도 반복된 같은 칸은 같은 내용이다.
+        cells = re.split(r"(?<!\\)\|", line.strip().strip("|"))
+        keys = [normalize_line(cell) for cell in cells]
+        return "".join(k for i, k in enumerate(keys) if i == 0 or k != keys[i - 1])
     line = _IMAGE_RE.sub("", _URL_RE.sub("", line))
     line = re.sub(r"^[\s*_#>]+", "", line)  # 앞쪽 Markdown 기호(굵게 등)를 먼저 뗀다
     line = re.sub(r"^\s*((\d+[.)]|[-*•·])\s+)+", "", line)  # 목록 번호·글머리(두 번 붙은 경우 포함)

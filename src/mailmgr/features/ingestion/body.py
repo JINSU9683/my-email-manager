@@ -15,6 +15,7 @@ from lark import Lark
 from RTFDE.deencapsulate import DeEncapsulator  # type: ignore[import-untyped]
 from striprtf.striprtf import rtf_to_text
 
+from mailmgr.core.markdown import md_table
 from mailmgr.features.ingestion.domain.props import (
     PR_BODY,
     PR_HTML,
@@ -117,11 +118,105 @@ def _pure_rtf(rtf: bytes) -> Body:
     m = re.search(r"\\ansicpg(\d+)", text[:2048])
     codec = codec_for_codepage(int(m.group(1)) if m else None)
     text, picts = _take_picts(_drop_groups(text, "{\\*\\fldinst"))
+    text, table_cells = _mark_tables(text)
     out: str = rtf_to_text(text, encoding=codec, errors="replace")  # type: ignore[no-untyped-call]
+    out = _render_tables(out, table_cells)
     # Word 목록 표시(`•<탭>`, `1.<탭>`)를 HTML 본문 변환 결과와 같은 Markdown 목록으로 맞춘다
     out = _BULLET_RE.sub("- ", out)
     out = _NUMBER_RE.sub(r"\1. ", out)
     return Body("rtf_pure", text=out, picts=picts)
+
+
+_RTF_CONTROL = re.compile(r"\\(?:'[0-9a-fA-F]{2}|[a-zA-Z]+-?\d* ?|.)")
+_RTF_ROW = re.compile("\u2063ROW-(\\d+)\u2063(.*?)\u2063ENDROW\u2063", re.S)
+_RTF_CELL = "\u2063CELL\u2063"
+
+
+@dataclass(frozen=True)
+class _RtfCell:
+    right: int
+    flags: frozenset[str]
+
+
+def _mark_tables(rtf: str) -> tuple[str, list[list[_RtfCell]]]:
+    """striprtf로 글자·문자셋을 읽되 표 경계와 칸 병합 속성은 잃지 않게 표시한다."""
+    rows: list[list[_RtfCell]] = []
+    flags: set[str] = set()
+    in_row = False
+
+    def control(m: re.Match[str]) -> str:
+        nonlocal flags, in_row
+        word = m.group().rstrip()
+        if word == r"\trowd":
+            rows.append([])
+            flags = set()
+            in_row = True
+            return f"\u2063ROW-{len(rows) - 1}\u2063"
+        if not in_row:
+            return m.group()
+        if word in (r"\clmgf", r"\clmrg", r"\clvmgf", r"\clvmrg"):
+            flags.add(word[1:])
+        elif word.startswith(r"\cellx"):
+            rows[-1].append(_RtfCell(int(word[len(r"\cellx") :]), frozenset(flags)))
+            flags = set()
+        elif word == r"\cell":
+            return _RTF_CELL
+        elif word == r"\row":
+            in_row = False
+            return "\u2063ENDROW\u2063"
+        return m.group()
+
+    return _RTF_CONTROL.sub(control, rtf), rows
+
+
+def _render_tables(text: str, definitions: list[list[_RtfCell]]) -> str:
+    out: list[str] = []
+    pending: list[tuple[list[str], list[_RtfCell]]] = []
+    end = 0
+
+    def flush() -> None:
+        if pending:
+            out.append("\n\n" + md_table(_rtf_grid(pending)) + "\n\n")
+            pending.clear()
+
+    for row in _RTF_ROW.finditer(text):
+        between = text[end : row.start()]
+        if between.strip():
+            flush()
+            out.append(between.rstrip())
+        elif not pending:
+            out.append(between.rstrip())
+        cells = row.group(2).split(_RTF_CELL)
+        if not cells[-1].strip():
+            cells.pop()
+        pending.append((cells, definitions[int(row.group(1))]))
+        end = row.end()
+    flush()
+    out.append(text[end:].lstrip("\n") if end else text)
+    return "".join(out)
+
+
+def _rtf_grid(rows: list[tuple[list[str], list[_RtfCell]]]) -> list[list[str]]:
+    # Word는 가로 병합을 clmgf/clmrg 대신 넓은 cellx 하나로 저장하기도 한다.
+    # 표 전체의 칸 경계로 논리 격자를 만들어 두 표현을 같은 규칙으로 채운다.
+    edges = sorted({0, *(cell.right for _, defs in rows for cell in defs)})
+    positions = {edge: i for i, edge in enumerate(edges)}
+    grid: list[list[str]] = []
+    for values, defs in rows:
+        row = [""] * (len(edges) - 1)
+        left, horizontal = 0, ""
+        for i, cell in enumerate(defs):
+            value = values[i] if i < len(values) else ""
+            if "clmrg" in cell.flags:
+                value = horizontal
+            for x in range(positions[left], positions[cell.right]):
+                row[x] = grid[-1][x] if "clvmrg" in cell.flags and grid else value
+            horizontal = row[positions[left]] if "clmgf" in cell.flags else horizontal
+            if not ({"clmgf", "clmrg"} & cell.flags):
+                horizontal = ""
+            left = cell.right
+        grid.append(row)
+    return grid
 
 
 _BULLET_RE = re.compile(r"^[ \t]*[•·▪◦●○■□][ \t]+", re.M)

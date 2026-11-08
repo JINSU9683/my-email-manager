@@ -185,4 +185,9 @@ CREATE TABLE mail_marker (
 );
 """,
     ),
+    Migration(
+        namespace="ingestion",
+        version=3,
+        sql="ALTER TABLE mail_body ADD COLUMN signature_md TEXT NOT NULL DEFAULT '';",
+    ),
 ]

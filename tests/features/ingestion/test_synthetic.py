@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from mailmgr.core.jobs import BatchContext
+from mailmgr.core.jobs import BatchContext, JobRunner, JobState
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.ingestion.capture import Capturer, Scan
-from mailmgr.features.ingestion.normalize import Normalizer
+from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
 from .synth import ci_child, ci_root, embedded_attachment, html_reply, mail, put
@@ -51,6 +51,58 @@ def _thread(store: Store, mail_id: int) -> tuple[int, int | None, str]:
         "SELECT thread_id, parent_mail_id, link_basis FROM thread_member WHERE mail_id = ?", (mail_id,)
     ).fetchone()
     return int(r[0]), r[1], r[2]
+
+
+def test_old_normalization_is_rebuilt_without_new_capture_event(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    store, cap, scan, folder = env
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "old",
+            subject="재정규화",
+            sender=PARK,
+            to=[KIM],
+            minutes=0,
+            html="<p>내용</p><p>박지훈 드림<br>회사 PE팀</p>",
+        ),
+    )
+    store.writer.commit()
+    runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, batch_size=1)})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    with store.batch() as conn:
+        conn.execute(
+            "UPDATE mail_body SET new_body_md = 'old result', signature_md = '', normalizer_version = ?"
+            " WHERE mail_id = ?",
+            (NORMALIZER_VERSION - 1, mid),
+        )
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    body, signature, version = store.writer.execute(
+        "SELECT new_body_md, signature_md, normalizer_version FROM mail_body WHERE mail_id = ?", (mid,)
+    ).fetchone()
+    assert "내용" in body and "박지훈 드림" in body
+    assert signature == "박지훈 드림\n회사 PE팀"
+    assert version == NORMALIZER_VERSION
+
+
+def test_signature_migration_preserves_existing_body(tmp_path: Path) -> None:
+    store = Store(tmp_path / "old")
+    try:
+        store.migrate([*CORE_MIGRATIONS, *INGESTION_MIGRATIONS[:2]])
+        with store.batch() as conn:
+            conn.execute("INSERT INTO mail (id, created_at) VALUES (1, '2026-11-08')")
+            conn.execute("INSERT INTO mail_body VALUES (1, 'plain', '기존 본문', 1)")
+        store.migrate(INGESTION_MIGRATIONS)
+        assert tuple(
+            store.writer.execute(
+                "SELECT new_body_md, normalizer_version, signature_md FROM mail_body"
+            ).fetchone()
+        ) == ("기존 본문", 1, "")
+    finally:
+        store.close()
 
 
 def test_same_subject_without_reply_relation_is_different_thread(

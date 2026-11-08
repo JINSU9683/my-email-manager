@@ -45,6 +45,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     similarity,
     strip_reply_prefix,
 )
+from mailmgr.features.ingestion.domain.signatures import signature_of
 from mailmgr.features.ingestion.domain.threads import (
     conversation_key,
     opens_conversation,
@@ -53,7 +54,7 @@ from mailmgr.features.ingestion.domain.threads import (
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
 
-NORMALIZER_VERSION = 1
+NORMALIZER_VERSION = 2
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -91,9 +92,9 @@ class Normalizer:
         blocks = self._resolve_quotes(mail, segments)
         new_md = "\n\n".join(b.text for b in blocks if b.kind == "new" and b.text).strip()
         self.conn.execute(
-            "INSERT INTO mail_body (mail_id, body_source, new_body_md, normalizer_version) VALUES (?, ?, ?, "
-            "?)",
-            (mail_id, body.source, new_md, NORMALIZER_VERSION),
+            "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (mail_id, body.source, new_md, signature_of(new_md), NORMALIZER_VERSION),
         )
         self._new_text_cache[mail_id] = new_md
         for seq, b in enumerate(blocks):
@@ -274,9 +275,9 @@ class Normalizer:
         )
         mail_id = _rowid(cur)
         self.conn.execute(
-            "INSERT INTO mail_body (mail_id, body_source, new_body_md, normalizer_version) VALUES (?, "
-            "'quote', ?, ?)",
-            (mail_id, seg.text, NORMALIZER_VERSION),
+            "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
+            " VALUES (?, 'quote', ?, ?, ?)",
+            (mail_id, seg.text, signature_of(seg.text), NORMALIZER_VERSION),
         )
         self.conn.execute(
             "INSERT INTO body_block (mail_id, seq, kind, text_md) VALUES (?, 0, 'new', ?)",
@@ -637,8 +638,29 @@ class NormalizeJob:
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         before = cursor_of(ctx.conn, SUBSCRIBER)
-        page = fetch(ctx.conn, SUBSCRIBER, {MAIL_CAPTURED}, limit=self.batch_size)
         norm = Normalizer(ctx.conn, self.blobs, self.local_tz)
+        # 수집 이벤트를 이미 소비했어도 정규화 규칙 판이 바뀌면 원본에서 다시 만든다.
+        # 이번 작업에서 실패한 항목은 격리해 같은 항목을 끝없이 고르지 않는다.
+        stale = ctx.conn.execute(
+            "SELECT b.mail_id, b.new_body_md, m.is_restored FROM mail_body b"
+            " JOIN mail m ON m.id = b.mail_id WHERE b.normalizer_version < ?"
+            " AND NOT EXISTS (SELECT 1 FROM job_failure f WHERE f.job_id = ?"
+            " AND f.stage = 'normalize' AND f.item_ref = 'mail:' || b.mail_id AND f.resolved = 0)"
+            " ORDER BY b.mail_id LIMIT ?",
+            (NORMALIZER_VERSION, ctx.job_id, self.batch_size),
+        ).fetchall()
+        for row in stale:
+            mid = int(row["mail_id"])
+            if row["is_restored"]:
+                ctx.conn.execute(
+                    "UPDATE mail_body SET signature_md = ?, normalizer_version = ? WHERE mail_id = ?",
+                    (signature_of(row["new_body_md"]), NORMALIZER_VERSION, mid),
+                )
+            else:
+                ctx.isolate("normalize", f"mail:{mid}", partial(norm.normalize, mid))
+        if stale:
+            return BatchResult(cursor=before, processed=len(stale), done=False)
+        page = fetch(ctx.conn, SUBSCRIBER, {MAIL_CAPTURED}, limit=self.batch_size)
         for mail_id in _unique(int(e.payload["mail_id"]) for e in page.events):
             ctx.isolate("normalize", f"mail:{mail_id}", partial(norm.normalize, mail_id))
         if page.scanned_to:

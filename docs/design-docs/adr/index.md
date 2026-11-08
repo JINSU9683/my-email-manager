@@ -12,3 +12,4 @@
 - [ADR-0006: SQLite 단일 저장소](0006-sqlite-single-store.md) - 별도 벡터 DB·그래프 DB 없이 SQLite로 기준 저장소, 하이브리드 검색 색인, 관계 그래프 구성
 - [ADR-0007: 로컬 웹앱과 자체 UI](0007-local-web-app.md) - FastAPI + React 로컬 웹앱, 기성 RAG 앱·Outlook 추가 기능 미채택
 - [ADR-0008: 임베딩 모델은 초기 구축 때 고정](0008-embedding-model-fixed-at-setup.md) - 임베딩 모델을 처음 한 번만 고르고 운영 중에는 바꾸지 않음
+- [ADR-0009: 메일 문서를 계층별로 나누고 원본 파일을 okf/files로 노출](0009-layered-mail-documents.md) - 메일 Markdown(정규화층)과 메일 해석 문서(AI층) 분리, 첨부·이미지 원본 링크

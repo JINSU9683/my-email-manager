@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -11,6 +13,8 @@ from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
+from ..markdown_tables import tables
+from .conftest import GROUND_TRUTH
 from .ground_truth import check_ground_truth
 
 
@@ -128,3 +132,90 @@ def test_okf_documents_are_deterministic_and_links_resolve(loaded: Store, tmp_pa
 def test_matches_ground_truth(loaded: Store) -> None:
     """샘플 배포본의 ground truth(메일별 부모·인용·첨부·새 본문)와 맞춘다."""
     check_ground_truth(loaded)
+
+
+def _sample_bodies(store: Store) -> tuple[list[dict[str, object]], dict[str, str], dict[str, str]]:
+    messages = json.loads(GROUND_TRUTH.read_text("utf-8"))["messages"]
+    bodies, signatures = {}, {}
+    for m in messages:
+        row = store.writer.execute(
+            "SELECT new_body_md, signature_md FROM mail_body b JOIN mail m ON m.id = b.mail_id"
+            " WHERE lower(m.internet_message_id) = ?",
+            (m["internet_message_id"].lower(),),
+        ).fetchone()
+        bodies[m["id"]], signatures[m["id"]] = row
+    return messages, bodies, signatures
+
+
+def test_sample_newsletter_and_rtf_tables_have_headers_and_rows(loaded: Store) -> None:
+    _, bodies, _ = _sample_bodies(loaded)
+    for key, expected in (
+        ("N02-01-M01", ["Public fast chargers added in Europe (Feb)", "4,210"]),
+        ("N02-02-M01", ["SiC 웨이퍼 6인치 평균가", "**▲ 3.1%**"]),
+    ):
+        body = bodies[key]
+        grid = tables(body)
+        assert len(grid) == 1
+        assert grid[0][0] == expected
+        assert len(grid[0]) == 3
+        assert not body.startswith("|") and "| Numbers of the week" not in body
+    assert tables(bodies["C01-M05"])[0] == [
+        ["정정 항목", "이전 값", "최종 값"],
+        ["유럽 4WD 항속형 배터리 최대 방전 전류", "420 A", "400 A"],
+    ]
+    assert tables(bodies["C02-M06"])
+
+
+def test_all_sample_body_merge_regions_are_filled(loaded: Store) -> None:
+    messages, bodies, _ = _sample_bodies(loaded)
+    # 원본 표를 확인해 적은 병합 영역. 행·열 좌표는 머리 행을 포함하고 구분선은 제외한다.
+    regions = {
+        "P06-M02": [(1, 3, 0, 1, "CISPR 25 방사성 방출(RE)"), (4, 5, 0, 2, "합계(VAT 별도)")],
+        "P06-M04": [(1, 3, 0, 1, "CISPR 25 방사성 방출(RE)"), (4, 5, 0, 2, "합계(VAT 별도)")],
+        "D06-W12-M01": [(1, 2, 0, 3, "이번 주 관리 구간"), (2, 5, 0, 1, "YK4 EV")],
+        "D06-W14-M01": [(1, 2, 0, 3, "공용 설비 협의 구간"), (2, 4, 0, 1, "YK4 HEV")],
+        "D03-M05": [(1, 4, 0, 1, "2026-04-16(목)")],
+        "D09-M02": [(0, 1, 4, 7, "차량 단계"), (2, 8, 0, 1, "YK4")]
+        + [(0, 2, i, i + 1, v) for i, v in enumerate(["코드", "기관", "시장", "트림 / 배터리"])],
+        "D05-M01": [(0, 2, 0, 1, "이름"), (0, 1, 1, 6, "5월 첫째 주")],
+        "P04-M01": [(1, 3, 0, 1, "NW26-0302")],
+        "D06-W18-M01": [(1, 2, 0, 3, "18주차 후속 관리"), (2, 5, 0, 1, "YK4")],
+        "P02-M06": [(0, 2, 0, 1, "품목 / 사용량"), (0, 1, 1, 3, "1차 견적"), (0, 1, 3, 5, "2차 견적")],
+        "P02-M08": [(0, 2, 0, 1, "HPM-1200S"), (0, 1, 1, 3, "1차 견적"), (0, 1, 3, 5, "2차 견적")],
+        "C01-M09": [
+            (0, 2, 0, 1, "구분"),
+            (0, 2, 1, 2, "항목"),
+            (0, 1, 2, 5, "내수"),
+            (0, 1, 5, 7, "유럽"),
+            (2, 4, 0, 1, "후륜 인버터"),
+            (4, 5, 2, 7, "350"),
+            (5, 6, 2, 5, "65"),
+            (5, 6, 5, 7, "60"),
+        ],
+        "D12-M01": [(1, 3, 0, 1, "설계 근거"), (3, 5, 0, 1, "공정 근거"), (5, 7, 0, 1, "검증 근거")],
+    }
+    assert set(regions) == {
+        m["id"] for m in messages if m["merged_new"]["colspan"] or m["merged_new"]["rowspan"]
+    }
+    for key, merges in regions.items():
+        grid = tables(bodies[key])[0]
+        for y1, y2, x1, x2, value in merges:
+            for y in range(y1, y2):
+                for x in range(x1, x2):
+                    assert grid[y][x].replace("**", "") == value, (key, y, x, grid[y][x])
+
+
+def test_sample_signatures_meet_accuracy_limits(loaded: Store) -> None:
+    messages, bodies, signatures = _sample_bodies(loaded)
+
+    def key(text: str) -> str:
+        text = re.sub(r"!\[[^]]*\]\([^)]*\)", "", text)
+        return re.sub(r"[\s*_#>|`\\-]+", "", text)
+
+    positive = [m for m in messages if m["signature_text"]]
+    negative = [m for m in messages if not m["signature_text"]]
+    missed = [m["id"] for m in positive if key(signatures[m["id"]]) != key(m["signature_text"])]
+    false = [m["id"] for m in negative if signatures[m["id"]]]
+    assert 1 - len(missed) / len(positive) >= 0.9, missed
+    assert len(false) / len(negative) < 0.05, false
+    assert all(not signatures[k] or signatures[k] in bodies[k] for k in signatures)

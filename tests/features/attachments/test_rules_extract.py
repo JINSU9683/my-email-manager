@@ -65,15 +65,33 @@ def _docx_with_merged_table() -> bytes:
     return buf.getvalue()
 
 
-def test_docx_merged_cells_keep_top_left_only() -> None:
+def test_docx_merged_cells_repeat_value() -> None:
     got = extract(_docx_with_merged_table(), "a.docx", None)
     assert got.status == "done" and got.extractor == "python-docx"
     assert got.text.startswith("## 시험 결과\n\n본문 문단\n\n")
     lines = got.text.splitlines()
     table = [ln for ln in lines if ln.startswith("|")]
-    assert table[0].count("|") == 4 and table[0].split("|")[2].strip() == ""
-    # 병합하면 python-docx가 두 칸의 글을 왼쪽 위 칸에 합친다. 나머지 칸은 비운다
-    assert table[2].split("|")[3].strip() == "12 22" and table[3].split("|")[3].strip() == ""
+    assert table[0] == "| 00 01 | 00 01 | 02 |"
+    assert table[2] == "| 10 | 11 | 12 22 |"
+    assert table[3] == "| 20 | 21 | 12 22 |"
+
+
+def test_xlsx_merged_cells_repeat_value() -> None:
+    import openpyxl  # type: ignore[import-untyped]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "병합"
+    ws.append(["A", "B", "C"])
+    ws.append(["value", "x", None])
+    ws.append([None, "y", "z"])
+    ws.merge_cells("A2:A3")
+    ws.merge_cells("B2:C2")
+    buf = io.BytesIO()
+    wb.save(buf)
+    assert extract(buf.getvalue(), "a.xlsx", None).text == (
+        "## 병합\n\n| A | B | C |\n|---|---|---|\n| value | x | x |\n| value | y | z |"
+    )
 
 
 def test_xlsx_values_and_dates() -> None:

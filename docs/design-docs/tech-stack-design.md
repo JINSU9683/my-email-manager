@@ -23,7 +23,7 @@ last_updated: 2026-11-08
 | 로컬 LLM 실행기 | Ollama(기본), llama.cpp server(대체) | 둘 다 OpenAI 호환 API라 설정만 바꾸면 된다. | 설정 |
 | 로컬 모델 | Apache-2.0 계열 중 실측(Qwen3.5 4B/9B, Gemma 4 E4B, Kanana-1.5-8B, A.X 4.0 Light) | EXAONE·jina는 비상업 라이선스라 제외한다. | 설정 |
 | 에이전트 | LangGraph 1.x + SQLite 체크포인터 | 필수 요구 기술이며 사람 승인 단계(`interrupt`)를 지원한다. | 어려움 |
-| LLM 연결 | LangChain `ChatOpenAI` / `ChatAnthropic`(base_url 지정), Codex CLI(`codex exec`) | OpenAI 호환과 Claude 방식을 모두 지원한다. `codex exec`는 API 키 대신 Codex 로그인으로 OpenAI 모델을 쓰는 경로다. LiteLLM은 공급망 사고 이력으로 제외한다. | LLM 게이트웨이 안 |
+| LLM 연결 | LangChain `ChatOllama`(로컬 Ollama, 단계별 문맥 길이) / `ChatOpenAI` / `ChatAnthropic`(base_url 지정), Codex CLI(`codex exec`) | OpenAI 호환과 Claude 방식을 모두 지원한다. `codex exec`는 API 키 대신 Codex 로그인으로 OpenAI 모델을 쓰는 경로다. LiteLLM은 공급망 사고 이력으로 제외한다. | LLM 게이트웨이 안 |
 | 트레이싱 | Arize Phoenix(로컬) | Langfuse는 Docker가 필요하고 LangSmith는 데이터가 외부로 나간다. | 쉬움 |
 | 스케줄 | Windows 작업 스케줄러(사용자 계정) + 앱 실행 중 APScheduler 3.x | 서비스 등록 없이 앱이 꺼져 있어도 실행된다. APScheduler 4는 알파 상태다. | 쉬움 |
 | 웹 | FastAPI + React + TypeScript, 메일 HTML 정제는 DOMPurify | [ADR-0007](adr/0007-local-web-app.md) | 어려움 |

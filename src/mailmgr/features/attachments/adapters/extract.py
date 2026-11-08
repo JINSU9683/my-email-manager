@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from email.message import EmailMessage
 from typing import Any
 
+from mailmgr.core.markdown.html import markdown_of_html
 from mailmgr.features.attachments.domain.rules import (
     MAX_SCAN_PAGES,
     SCAN_MIN_CHARS_PER_PAGE,
@@ -20,7 +21,7 @@ from mailmgr.features.attachments.domain.rules import (
     trim_grid,
 )
 
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2
 
 
 @dataclass
@@ -97,18 +98,8 @@ def _docx(data: bytes) -> str:
 
 
 def _docx_table(table: Any) -> str:
-    """병합 셀은 왼쪽 위 칸에만 값을 둔다(가로 병합은 같은 셀 객체가 반복되고, 세로 병합은 vMerge)."""
-    rows: list[list[str]] = []
-    prev_row: list[Any] = []
-    for row in table.rows:
-        cells = list(row.cells)
-        texts: list[str] = []
-        for i, c in enumerate(cells):
-            same_left = i > 0 and cells[i - 1]._tc is c._tc
-            same_above = i < len(prev_row) and prev_row[i]._tc is c._tc
-            texts.append("" if same_left or same_above else c.text.strip())
-        rows.append(texts)
-        prev_row = cells
+    """python-docx의 논리 격자는 gridSpan·vMerge 칸을 병합 시작 셀로 해석한다."""
+    rows = [[c.text.strip() for c in row.cells] for row in table.rows]
     return md_table(trim_grid(rows))
 
 
@@ -119,6 +110,11 @@ def _xlsx(data: bytes) -> str:
     out: list[str] = []
     for ws in wb.worksheets:
         grid = [[_cell(v) for v in row] for row in ws.iter_rows(values_only=True)]
+        for merged in ws.merged_cells.ranges:
+            value = _cell(ws.cell(merged.min_row, merged.min_col).value)
+            for y in range(merged.min_row - 1, merged.max_row):
+                for x in range(merged.min_col - 1, merged.max_col):
+                    grid[y][x] = value
         grid = trim_grid(grid)
         if grid:
             out.append(f"## {ws.title}\n\n{md_table(grid)}")
@@ -173,14 +169,7 @@ def pdf_has_text(data: bytes) -> bool:
 
 # --- HTML --------------------------------------------------------------------------------------
 def _html(html: str) -> str:
-    from bs4 import BeautifulSoup
-    from markdownify import markdownify
-
-    soup = BeautifulSoup(html, "lxml")
-    for t in soup(["script", "style", "head"]):
-        t.decompose()
-    md = markdownify(str(soup), heading_style="ATX", strip=["a", "img"])
-    return "\n".join(line.rstrip() for line in md.splitlines())
+    return markdown_of_html(html)
 
 
 # --- 메일 파일 -----------------------------------------------------------------------------------

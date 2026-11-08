@@ -13,8 +13,8 @@ from collections.abc import Callable
 from typing import Any
 
 from bs4 import BeautifulSoup, Comment, Tag
-from markdownify import MarkdownConverter
 
+from mailmgr.core.markdown.html import TableConverter
 from mailmgr.features.ingestion.domain.quotes import QuoteHeader, Segment, parse_header, split_text
 
 _MARK = "data-mailmgr-q"
@@ -146,7 +146,7 @@ def _header_of(tag: Tag) -> QuoteHeader:
     return parse_header("\n".join(merged))
 
 
-class _Converter(MarkdownConverter):
+class _Converter(TableConverter):
     def __init__(self, image_ref: Callable[[str], str | None], **options: Any) -> None:
         super().__init__(**options)
         self._image_ref = image_ref

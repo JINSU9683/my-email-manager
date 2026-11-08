@@ -60,22 +60,23 @@ run.lock                # 작업 실행권 잠금 파일
 - **임베디드 msg**: 첨부 안의 메일도 `mail` 행이 되고 `embedded_in_attachment_id`로 부모 첨부를 가리킨다. 원본 파일은 따로 없고 부모 메일의 속성 묶음 안에 있다. 합성 표본으로만 확인했다(샘플 PST에 없음).
 - **이동·사라짐 판단**: 전체 목록을 훑는 수집(PST 적재, 02:00 COM)만 판단한다. 사본마다 마지막으로 본 수집 작업 번호(`last_seen_scan`)를 남기고, 훑기가 끝났을 때 이번에 보지 못한 사본을 `removed_from_mailbox`로 둔다. 같은 원천에서 처음 보는 사본 키가 아직 이번 훑기에서 보지 못한 같은 메일의 사본과 SearchKey가 같으면 이동으로 본다.
 
-### 정규화층 (소유: ingestion, 첨부 텍스트는 attachments)
+### 정규화층 (소유: ingestion, 첨부 텍스트·이미지 정보는 attachments)
 
 | 표 | 내용 | 주요 열 |
 |---|---|---|
 | `thread` | 스레드 | `conversation_key`(Conversation Index 머리 22바이트 중 GUID 16바이트), `title`, `first_at`, `last_at`, `derived_from_thread_id`, `derived_from_mail_id` |
 | `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(new·conversation_index·in_reply_to·references·root·quote), `depth` |
-| `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `normalizer_version` |
+| `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `signature_md`(새 본문 끝에서 서명으로 본 부분, 새 본문에도 그대로 있음), `normalizer_version` |
 | `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
-| `attachment_text` | 첨부 문서에서 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·needs_vision·refused), `text_md`, `extractor`(python-docx·openpyxl·pypdfium2·html·text·email·olefile·vlm), `extractor_version`, 스캔본을 비전 모델로 읽었으면 `model`·`ai_run_id` |
+| `attachment_text` | 첨부 문서에서 규칙으로 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·no_text_layer), `text_md`, `extractor`(python-docx·openpyxl·pypdfium2·html·text·email·olefile), `extractor_version` |
+| `image` | 이미지 크기와 장식 여부(해시 단위) | `blob_hash`, `status`(ok·unsupported), `width`, `height`, `is_decorative` |
 | `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
 | `mail_marker` | 전송 헤더의 자동 발송 표시(등재 판정이 읽음) | `mail_id`, `marker`(`auto-submitted:…`, `precedence:bulk`, `list-id`, `list-unsubscribe` 등) |
 
 - 스레드 표에는 가지를 따로 저장하지 않는다. `parent_mail_id`로 트리를 만들면 자식이 둘 이상인 지점에서 가지가 나뉜다. 화면과 위키는 이 트리에서 가지를 계산한다.
 - 인용 블록이 저장된 메일과 맞으면 `quoted_mail_id`를 채운다. 맞는 메일이 없으면 인용에서 되살린 **복원된 메일**(`mail.is_restored = 1`)을 만들고 그 메일을 가리킨다. 복원된 메일은 원본 개체가 없다.
-- 첨부 텍스트와 이미지는 해시 단위라 같은 파일은 한 번만 처리한다. 이미지 크기와 장식 여부는 따로 표를 두지 않고 `image_text`에 둔다(장식이면 `status = decorative`).
+- 첨부 텍스트와 이미지는 해시 단위라 같은 파일은 한 번만 처리한다. 정규화층 표에는 모델이 만든 값을 넣지 않는다(스캔 PDF를 모델로 읽은 글자는 AI층 `attachment_interpretation`).
 
 ### AI층 (소유: 표마다 표시)
 
@@ -83,15 +84,18 @@ run.lock                # 작업 실행권 잠금 파일
 |---|---|---|---|
 | `ai_run` | core.llm | 실행 기록 | `stage`, `endpoint`, `model`, `prompt_version`, `params`(effort·max_tokens), `started_at`, `finished_at`, `input_tokens`, `output_tokens` |
 | `triage_result` | triage | 규칙·LLM·상속 판정 | `mail_id`, `state`(indexed·record_only·excluded), `decided_by`(rule·llm·thread_inherit·default), `rule_id`, `confidence`, `reason`, `ai_run_id` |
-| `image_text` | attachments | 이미지 크기·장식 판별과 텍스트화 결과(해시 단위) | `blob_hash`, `status`(pending·decorative·done·refused·failed·unsupported), `width`, `height`, `text_md`, `description`, `method`(vlm·ocr), `model`, `ai_run_id` |
-| `attachment_summary` | attachments | 긴 첨부 텍스트 요약 | `blob_hash`, `status`(done·failed), `summary`, `model`, `ai_run_id` |
+| `image_text` | interpretation | 이미지 설명(해시 단위, 장식 이미지는 없음) | `blob_hash`, `status`(done·refused·failed), `text_md`(그림 속 글자), `description`(내용), `method`(vlm·ocr), `model`, `ai_run_id`, `attempts` |
+| `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |
+| `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
+| `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
 | `index_chunk` | search | 색인 단위 | `owner_kind`(mail·attachment·이후 thread_summary 등), `owner_id`, `seq`, `text`, `token_count`, `embed_model` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰) | `rowid = mail_id`, `subject`, `body`, `attachments` |
 
 - 판정이 바뀌어도 이전 행을 지우지 않고 새 행을 더한다. 메일의 현재 상태는 아래 "현재 등재 상태" 뷰가 고른다.
 - 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_chunk`, `chunk_vec`, `mail_fts`만 비운다.
-- 이미지 텍스트에는 모델이 거부하거나("이미지가 없다") 빈 결과를 낸 경우를 `status`로 남긴다(PoC-6).
+- 이미지 텍스트에는 모델이 끝까지 거부하거나("이미지가 없다") 빈 결과를 낸 경우를 `status`로 남긴다(PoC-6). 시도 횟수는 `attempts`.
+- AI층 표는 interpretation 모듈 것이다. 6단계에서 attachments가 갖던 `image_text`(크기·장식 포함)·`attachment_summary`는 계층 분리 마이그레이션에서 정규화층 `image`와 AI층 표로 나뉜다([ADR-0009](adr/0009-layered-mail-documents.md)).
 
 ### 위키층 (P3 이후)
 

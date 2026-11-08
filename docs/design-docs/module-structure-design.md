@@ -26,7 +26,8 @@ src/mailmgr/
   features/
     ingestion/                   # 수집·정규화(메일별 Markdown 포함)
     triage/                      # 등재 판정, 판단 요청, 제외함
-    attachments/                 # 첨부·이미지 텍스트화
+    attachments/                 # 첨부 텍스트 추출·이미지 크기와 장식 판별(정규화층)
+    interpretation/              # 이미지·첨부 설명, 본문과의 관계, 메일 요약, 메일 해석 문서(AI층)
     search/                      # P0: 색인(키워드·벡터) 생성, P1: 검색
     viewer/, qa/, knowledge/, work/   # P1 이후
   app/                           # 조립 지점: 설정 읽기, 의존성 연결, FastAPI 앱, CLI
@@ -69,7 +70,8 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 | `mail.captured` 메일 수집됨(새 메일, 원본 변경) | 수집 | 정규화(같은 모듈) |
 | `mail.normalized` 정규화 완료 | 수집 | 선별 |
 | `mail.triaged` 등재 상태가 정해지거나 바뀜(등재·기록 전용·제외) | 선별 | 첨부 처리, 색인, 메일 Markdown |
-| `attachment.text_ready` 첨부·이미지 텍스트 준비됨 | 첨부 처리 | 색인, 메일 Markdown |
+| `attachment.text_ready` 첨부 텍스트·이미지 정보 준비됨 | 첨부 처리 | 메일 Markdown, 메일 해석, 색인 |
+| `mail.interpreted` 메일 해석 문서가 만들어지거나 바뀜 | 메일 해석 | 메일 Markdown(링크), 색인 |
 | `copy.changed` 사본 위치·상태 변화(이동, 메일함에서 삭제, PST 등록 해제) | 수집 | 메일 Markdown |
 | `decision.answered` 판단 응답 | 선별(판단함) | 선별, 이후 P3·P4 기능 |
 | `mail.purged` 완전 삭제 | 저장소 | 모든 모듈(자기 표 정리) |
@@ -136,7 +138,7 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 
 ### 조립 (`app.assembly`)
 
-기능 모듈은 서로 import하지 않으므로, 둘을 잇는 일은 `app/assembly.py`가 한다: 모든 마이그레이션 목록, 처음 실행 때 로컬 Ollama endpoint와 등재 판정 단계 기본값, 작업 처리기 묶음(정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 비전·요약), 기능 사이 함수 넘기기(메일 Markdown과 첨부 처리에 현재 등재 상태 함수, 메일 Markdown에 첨부·이미지 텍스트 읽기, 첨부 처리에 로컬 모델 내리기), 아침 알림. 비전(`image_text`)·요약(`attachment_summary`) 단계 기본값도 여기서 만든다.
+기능 모듈은 서로 import하지 않으므로, 둘을 잇는 일은 `app/assembly.py`가 한다: 모든 마이그레이션 목록, 처음 실행 때 로컬 Ollama endpoint와 등재 판정 단계 기본값, 작업 처리기 묶음(정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 GPU 작업인 파일 해석·메일 해석), 기능 사이 함수 넘기기(메일 Markdown·첨부 처리·메일 해석에 현재 등재 상태 함수, 메일 Markdown에 첨부 텍스트 문서 값과 메일 해석 문서 존재 여부, 메일 해석에 로컬 모델 내리기), 아침 알림. LLM 단계 기본값(`triage`, `image_text`, `attachment_description`, `mail_interpretation`)과 로컬 Ollama endpoint도 여기서 만든다.
 
 ### 포트 (`core.ports`)
 

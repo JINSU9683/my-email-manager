@@ -13,6 +13,13 @@ from mailmgr.core.store import Store
 from .conftest import GROUND_TRUTH
 
 
+def plain(s: str) -> str:
+    s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\[cid:[^\]]*\]|이미지", "", s)
+    # '-'는 끝에 둔다. '\\-•'로 쓰면 역슬래시부터 •까지의 문자 범위가 되어 영문도 지워진다.
+    return re.sub(r"[\s*_#>|`\\•·-]+", " ", s).strip()
+
+
 def check_ground_truth(store: Store) -> None:
     """메일별 부모·인용 유무·첨부(파일명·해시)·새 본문을 ground truth와 맞춘다. 스레드는 대화 키로 본다."""
     if not GROUND_TRUTH.exists():
@@ -27,11 +34,6 @@ def check_ground_truth(store: Store) -> None:
     }
     assert set(ours) == set(gt)
     gid = {mid: gt[k]["id"] for k, mid in ours.items()}
-
-    def plain(s: str) -> str:
-        s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)
-        s = re.sub(r"\[cid:[^\]]*\]|이미지", "", s)
-        return re.sub(r"[\s*_#>|`\\-•·]+", " ", s).strip()
 
     conv: dict[str, set[str]] = {}
     for key, mid in ours.items():

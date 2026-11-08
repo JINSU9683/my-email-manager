@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass
+
+from mailmgr.core.markdown import md_table as md_table
 
 DECOR_MAX_AREA = 40_000  # 픽셀. 샘플 서명 로고는 240x64(15,360), 가장 작은 내용 이미지는 408x396
 DECOR_MIN_SIDE = 48
@@ -33,24 +34,6 @@ def kind_of(filename: str | None, mime: str | None) -> str:
     if ext in DOC_EXTS:
         return "document"
     return "other"
-
-
-def md_table(rows: Sequence[Sequence[str]]) -> str:
-    """첫 행을 머리로 하는 Markdown 표. 칸 안의 `|`와 줄바꿈은 바꾼다."""
-    if not rows:
-        return ""
-    width = max(len(r) for r in rows)
-
-    def cell(v: str) -> str:
-        return " ".join(str(v).split()).replace("|", "\\|")
-
-    lines = []
-    for i, r in enumerate(rows):
-        cells = [cell(v) for v in r] + [""] * (width - len(r))
-        lines.append("| " + " | ".join(cells) + " |")
-        if i == 0:
-            lines.append("|" + "---|" * width)
-    return "\n".join(lines)
 
 
 def trim_grid(rows: list[list[str]]) -> list[list[str]]:

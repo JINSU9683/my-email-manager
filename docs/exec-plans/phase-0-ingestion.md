@@ -73,6 +73,14 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] 긴 첨부 요약을 AI층에 저장(로컬 `gemma4:e4b`)
 - [ ] 비전·요약 작업을 무거운 작업 시간에 돌리기(8단계 스케줄과 함께), GPU 임대(7단계)
 
+## 6.5 계층별 메일 문서 ([ADR-0009](../design-docs/adr/0009-layered-mail-documents.md))
+
+- [ ] 정규화 버그 수정: 병합 칸 채우기(본문 HTML·순수 RTF·Word·Excel), 레이아웃 표 풀기(N02 계열), 순수 RTF 표 머리 행(C01-M05·C02-M06), 서명 떼어 내기
+- [ ] 원본 파일 폴더 `okf/files/`, 메일 Markdown에 원본 이미지·첨부 링크, 첨부 텍스트 문서(`AttachmentText`)
+- [ ] interpretation 모듈: 이미지 설명·첨부 설명(해시 단위), 본문과의 관계·메일 요약(메일 단위), 메일 해석 문서(`MailInterpretation`)
+- [ ] Ollama 고유 연결(단계별 문맥 길이), 생각 모드 유지, 모든 LLM 단계 재시도(최대 3번)
+- [ ] 비교 리포트(원본 ↔ 메일 Markdown·메일 해석 문서) 다시 만들기
+
 ## 7. 임베딩
 
 - [ ] GPU 순서(임대·`keep_alive: 0`)는 GPU를 쓰는 단계(임베딩, 비전 모델)를 만들 때 작업 실행기에 붙인다

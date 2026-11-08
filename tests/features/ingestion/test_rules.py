@@ -59,6 +59,13 @@ def test_interleaved_lines_ignore_formatting_differences() -> None:
     assert interleaved_lines(quote, original) == [(2, 3)]
 
 
+def test_merged_quote_header_is_not_an_interleaved_reply() -> None:
+    original = "| Header |\n|---|\n| a | b | c |"
+    quoted = "| Header | Header | Header |\n|---|---|---|\n| a | b | c |"
+    assert interleaved_lines(quoted, original) == []
+    assert interleaved_lines(quoted + "\n추가 회신입니다.", original) == [(3, 4)]
+
+
 def test_subject_and_thread_keys() -> None:
     assert normalize_subject("RE: FW: 회신: 시험  일정") == "시험 일정"
     root = "01" + "01dcaaa25a" + "ab" * 16
