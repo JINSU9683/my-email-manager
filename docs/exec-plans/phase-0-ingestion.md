@@ -14,8 +14,8 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 - [x] 개발용 샘플 PST 준비: `pst_sample/test_mailbox.pst`(약 37MB, Git 추적 제외). 한국어 Outlook 인용 머리글, 본문 삽입 이미지, 압축 RTF 본문, 첨부 메일, 사본이 들어 있는지는 PoC-1에서 확인한다.
 - [x] PoC-1 pypff: SearchKey, Internet-Message-ID, Conversation Index, HTML·압축 RTF 본문, 임베디드 msg를 꺼낼 수 있는지 ([결과](../references/pst-outlook-reference.md#poc-1-결과-2026-11-08-샘플-pst)). 임베디드 msg와 `ks_c_5601-1987` 문자셋은 샘플에 없어 미검증으로 남긴다.
-- [ ] PoC-2 식별자: 폴더 이동 시 NID 유지 여부, 읽음 표시 변경 시 수정 시각 갱신 여부
-- [ ] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부
+- [x] PoC-2 식별자: 폴더 이동 시 NID 유지 여부, 읽음 표시 변경 시 수정 시각 갱신 여부 ([결과](../references/pst-outlook-reference.md#poc-2-결과-2026-11-08-샘플-pst-복사본)). 이동하면 NID가 바뀌고, 이동·읽음 변경은 수정 시각을 바꾸지 않는다. Exchange 메일함은 회사 PC에서 다시 확인한다.
+- [x] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부 ([결과](../references/pst-outlook-reference.md#poc-3-결과-2026-11-08-샘플-pst-복사본)). 증분 필터는 DASL에 UTC 시각을 쓴다. 보안 경고는 회사 PC에서 다시 확인한다.
 - [ ] PoC-4 KURE-v3: Windows에서 `sdpa`와 1024차원 축소로 로드, 3070 Ti에서 속도·VRAM 측정 ([참고](../references/korean-retrieval-reference.md))
 - [ ] PoC-5 SQLite: Python 3.12에서 sqlite-vec 확장 로드, FTS5에 Kiwi 토큰 색인, 한 트랜잭션 쓰기
 - [ ] PoC-6 이미지: Ollama 비전 모델(`qwen3-vl:8b`, `gemma4:e4b`)과 PaddleOCR로 한국어 스크린샷 텍스트화 품질 비교
@@ -45,7 +45,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 - [ ] PST 어댑터: 순차 읽기, 본문 처리 순서(순수 RTF는 striprtf 변환 포함), cp949 디코딩, 임베디드 msg
 - [ ] COM 어댑터: 증분 읽기, `.msg` 저장, 자동 실행 규칙, 재시도와 PST 대체
-- [ ] 사본 통합(SearchKey, Message-ID), 메일함 삭제·이동 기록, 플래그·범주 가벼운 기록
+- [ ] 사본 통합(SearchKey, Message-ID), 메일함 삭제·이동 기록(폴더별 EntryID 목록 비교, 수정 시각만으로는 감지 안 됨), 플래그·범주 가벼운 기록
 - [ ] 스레드 복원(Conversation Index → 헤더 → 제목 보조), 가지와 파생 스레드
 - [ ] 인용 분리(Outlook HTML 구조 + 한국어 규칙), 원본 매칭과 복원된 메일, 끼워 넣은 답변
 - [ ] 메일별 OKF Markdown 생성
