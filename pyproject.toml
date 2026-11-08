@@ -1,0 +1,104 @@
+[project]
+name = "mailmgr"
+version = "0.1.0"
+description = "Outlook 메일을 로컬에서 수집·정규화해 검색·질의응답·요약·회신 초안을 돕는 1인용 이메일 매니저"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
+
+[project.scripts]
+mailmgr = "mailmgr.app.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.16",
+    "import-linter>=2.1",
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.13"]
+build-backend = "uv_build"
+
+[tool.uv]
+# 의존성은 uv.lock의 해시로 고정한다(PyPI 공급망 사고 대비, SECURITY.md).
+required-version = ">=0.9"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+# PoC 스크립트(일회성 실험 코드)와 문서는 검사 대상에서 뺀다.
+extend-exclude = ["poc", "web", "docs", "overview"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "S", "PTH"]
+ignore = [
+    "RUF001", "RUF002", "RUF003", # 한국어 문서·주석의 전각 문자 경고
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["mailmgr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.importlinter]
+root_package = "mailmgr"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "계층: app → features → core (아래가 위를 import하지 않는다)"
+type = "layers"
+layers = [
+    "mailmgr.app",
+    "mailmgr.features",
+    "mailmgr.core",
+]
+
+[[tool.importlinter.contracts]]
+name = "기능 독립: 기능 모듈끼리 import하지 않는다"
+type = "independence"
+modules = [
+    "mailmgr.features.ingestion",
+    "mailmgr.features.triage",
+    "mailmgr.features.attachments",
+    "mailmgr.features.search",
+]
+
+[[tool.importlinter.contracts]]
+name = "도메인 순수성: 기능 domain은 외부 입출력 라이브러리를 import하지 않는다"
+type = "forbidden"
+source_modules = [
+    "mailmgr.features.ingestion.domain",
+    "mailmgr.features.triage.domain",
+    "mailmgr.features.attachments.domain",
+    "mailmgr.features.search.domain",
+]
+forbidden_modules = [
+    "fastapi",
+    "uvicorn",
+    "sqlite3",
+    "httpx",
+    "httpx2",
+    "requests",
+    "pypff",
+    "win32com",
+    "pythoncom",
+    "torch",
+    "sentence_transformers",
+    "langchain_core",
+    "langchain_openai",
+    "langchain_anthropic",
+]

@@ -32,9 +32,9 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 2. 프로젝트 골격
 
-- [ ] uv 프로젝트(Python 3.12), 해시 고정 lock, ruff·타입 검사·pytest 설정, import 규칙 검사 도구 계약
-- [ ] FastAPI 서버(`127.0.0.1` 바인딩, Host·Origin 검사)와 React + TypeScript 셸
-- [ ] `AGENTS.md`의 환경·실행 명령(설치, 실행, 테스트, lint, type-check) 갱신
+- [x] uv 프로젝트(Python 3.12), 해시 고정 lock, ruff·타입 검사·pytest 설정, import 규칙 검사 도구 계약
+- [x] FastAPI 서버(`127.0.0.1` 바인딩, Host·Origin 검사)와 React + TypeScript 셸
+- [x] `AGENTS.md`의 환경·실행 명령(설치, 실행, 테스트, lint, type-check) 갱신
 
 ## 3. 공용 핵심
 
@@ -67,6 +67,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 7. 임베딩
 
+- [ ] torch GPU판 색인 고정(`[tool.uv.sources]`, PyTorch cu130 색인). PyPI CPU판으로 바뀌는 문제(PoC-4)
 - [ ] KURE-v3 1024차원 벡터 생성, 스레드 제목 머리말, 짧은 회신 제외 ([검색 명세](../product-specs/search-spec.md)의 색인 절)
 
 ## 8. 초기 구축 UI와 PST 추가 ([명세](../product-specs/initial-build-spec.md))

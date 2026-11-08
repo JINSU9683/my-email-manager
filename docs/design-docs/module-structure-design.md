@@ -127,12 +127,13 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 
 ## import 규칙 계약
 
-import-linter로 CI와 로컬 검사에서 강제한다.
+import-linter로 로컬 검사에서 강제한다(`uv run lint-imports`, 계약은 `pyproject.toml`).
 
 1. **계층**: `mailmgr.app` → `mailmgr.features` → `mailmgr.core`. 아래가 위를 import하지 않는다.
 2. **기능 독립**: `mailmgr.features`의 하위 모듈끼리 import하지 않는다.
-3. **도메인 순수성**: `mailmgr.features.*.domain`은 `pypff`, `win32com`, `pythoncom`, `sqlite3`, `fastapi`, `langchain*`, `torch`, `sentence_transformers`, `requests`, `httpx`를 import하지 않는다.
-4. **PoC 격리**: `mailmgr`는 `poc`를 import하지 않는다.
+3. **도메인 순수성**: `mailmgr.features.*.domain`은 `pypff`, `win32com`, `pythoncom`, `sqlite3`, `fastapi`, `langchain*`, `torch`, `sentence_transformers`, `requests`, `httpx`·`httpx2`, `uvicorn`을 import하지 않는다.
+
+`poc/`는 패키지 밖이라 `mailmgr`에서 import할 경로가 없으므로 따로 계약을 두지 않는다. 기능 모듈을 새로 만들면 2·3번 계약의 모듈 목록에 더한다.
 
 ## 대안과 선택 이유
 
@@ -143,7 +144,7 @@ import-linter로 CI와 로컬 검사에서 강제한다.
 
 ## 검증 기준
 
-- import-linter 계약 4개가 통과한다.
+- import-linter 계약 3개가 통과하고, 일부러 어긴 import를 넣으면 실패한다.
 - 수집 묶음 커밋 직후 프로세스를 강제 종료하고 다시 실행하면, 그 묶음의 메일이 판정·색인까지 진행된다.
 - 같은 이벤트를 두 번 전달해도 판정·색인 결과가 바뀌지 않는다.
 - 웹 서버 실행 중에 작업 스케줄러 CLI를 부르면 작업이 서버 쪽에서 한 번만 실행된다.

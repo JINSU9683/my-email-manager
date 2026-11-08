@@ -25,3 +25,4 @@ last_updated: 2026-11-08
 | 트레이싱 | Arize Phoenix(로컬) | Langfuse는 Docker가 필요하고 LangSmith는 데이터가 외부로 나간다. | 쉬움 |
 | 스케줄 | Windows 작업 스케줄러(사용자 계정) + 앱 실행 중 APScheduler 3.x | 서비스 등록 없이 앱이 꺼져 있어도 실행된다. APScheduler 4는 알파 상태다. | 쉬움 |
 | 웹 | FastAPI + React + TypeScript, 메일 HTML 정제는 DOMPurify | [ADR-0007](adr/0007-local-web-app.md) | 어려움 |
+| 개발 도구 | ruff(lint·서식), mypy(strict), pytest, import-linter(모듈 경계), Vite + oxlint + tsc(화면) | 빠르고 설정이 적다. 모듈 경계는 사람 대신 도구가 검사한다([모듈 구조](module-structure-design.md)). | 쉬움 |

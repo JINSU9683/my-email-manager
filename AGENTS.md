@@ -33,6 +33,14 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 
 - Python은 프로젝트 루트 `.venv`를 사용하며 전역 설치를 피한다.
 - 다른 스택은 프로젝트 로컬 격리 환경을 사용한다.
+- 설치: `uv sync`(Python 3.12, `uv.lock` 해시 고정), `cd web && npm ci`(`package-lock.json` 고정)
+- 실행: `uv run mailmgr serve` → http://127.0.0.1:8765 (빌드한 화면 포함)
+- 화면 개발: `uv run mailmgr serve --dev`와 `cd web && npm run dev`를 함께 띄우고 http://127.0.0.1:5173
+- 테스트: `uv run pytest`
+- lint: `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `cd web && npm run lint`
+- type-check: `uv run mypy`, `cd web && npm run typecheck`
+- 화면 빌드: `cd web && npm run build`
+- `poc/` 스크립트의 의존성(pypff, torch 등)은 lock에 없다. 다시 돌릴 때만 `uv pip install`로 넣는다.
 <!-- 확정된 프로젝트별 실행·빌드·테스트 명령만 기록 -->
 
 ## 핵심 운영 규칙

@@ -28,7 +28,7 @@
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="notice"><span class="badge badge-progress">설계 확정 · 구현 전</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 아직 소스 코드는 없습니다.</p>
+      <p class="notice"><span class="badge badge-progress">설계 확정 · 골격 구현</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 패키지 구조, 127.0.0.1 전용 웹 서버, 화면 셸, 모듈 경계 검사만 만들어져 있고 기능 모듈은 아직 구현 전입니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
         <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
@@ -198,7 +198,7 @@
           </g>
         </svg>
       </div>
-      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계이며, 모든 모듈이 아직 구현 전입니다.</p>
+      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계이며, 모든 기능 모듈이 아직 구현 전입니다.</p>
       <div id="detail" class="detail" hidden></div>
     </section>
 
@@ -305,6 +305,7 @@
         <thead><tr><th>기능 / 모듈</th><th>상태</th><th>설명</th></tr></thead>
         <tbody>
           <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획, PoC 결과, P0 설계 문서)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
+          <tr><td>프로젝트 골격(패키지 구조, 로컬 웹 서버, 화면 셸, 검사 도구)</td><td><span class="badge badge-done">완료</span></td><td>P0 2단계</td></tr>
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
           <tr><td>수집·정규화</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
           <tr><td>선별(등재 판정·판단 요청)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
