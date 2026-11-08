@@ -215,3 +215,46 @@ def test_ollama_connection(tmp_path: Path) -> None:
     ok, seconds, detail = gw.test_endpoint(LOCAL, model)
     assert ok, detail
     assert seconds > 0
+
+
+def test_env_credential_store_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.core.llm import EnvCredentialStore
+
+    monkeypatch.setenv("MAILMGR_TEST_KEY", " sk-env ")
+    monkeypatch.delenv("MAILMGR_MISSING_KEY", raising=False)
+    store = EnvCredentialStore()
+    assert store.get("MAILMGR_TEST_KEY") == "sk-env"
+    assert store.get("MAILMGR_MISSING_KEY") is None
+
+
+def test_codex_command_is_sandboxed(tmp_path: Path) -> None:
+    from mailmgr.core.llm.codex import build_command, render_prompt
+
+    cmd = build_command("codex", "gpt-5.6-luna", "max", tmp_path / "w", tmp_path / "o.txt")
+    joined = " ".join(cmd)
+    for flag in ("--sandbox read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules"):
+        assert flag in joined
+    assert "dangerously" not in joined
+    assert 'model_reasoning_effort="xhigh"' in cmd  # max는 xhigh로
+    assert cmd[-1] == "-"  # 프롬프트는 표준 입력으로
+    prompt = render_prompt([SystemMessage("규칙"), HumanMessage("질문")])
+    assert "<system>\n규칙\n</system>" in prompt
+    assert "<user>\n질문\n</user>" in prompt
+
+
+def test_codex_factory_and_kind_round_trip(conn: sqlite3.Connection) -> None:
+    from mailmgr.core.llm.codex import ChatCodexExec
+
+    ep = Endpoint("codex", EndpointKind.CODEX_EXEC, "codex", frozenset({DataClass.PUBLIC}))
+    save_endpoint(conn, ep)
+    assert load_endpoint(conn, "codex") == ep
+    model = default_chat_factory(ep, StageConfig("s", "codex", "gpt-5.6-luna", effort="low"), None)
+    assert isinstance(model, ChatCodexExec)
+    assert (model.executable, model.model, model.effort) == ("codex", "gpt-5.6-luna", "low")
+
+
+def test_codex_rejects_unsafe_model_name(tmp_path: Path) -> None:
+    from mailmgr.core.llm.codex import build_command
+
+    with pytest.raises(ValueError, match="모델 이름"):
+        build_command("codex", "gpt & calc", None, tmp_path, tmp_path / "o.txt")

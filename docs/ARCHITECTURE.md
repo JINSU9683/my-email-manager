@@ -92,10 +92,10 @@ flowchart TB
 #### LLM 게이트웨이
 - 역할: 단계마다 정해진 LLM을 불러 주는 창구다.
 - 입력: 단계 이름과 프롬프트(등재 판정, 이미지 설명, 질의 변환, 요약, 답변, 초안 등)
-- 처리: OpenAI 호환 방식과 Claude 방식 endpoint를 모두 지원하고, 단계별 모델·effort·시스템 프롬프트 설정을 적용한다. provider마다 허용 데이터 등급을 확인해 회사 메일이 공용 외부 API로 나가지 않게 막는다. API 키는 Windows 자격 증명 관리자에 보관한다. 임베딩은 항상 로컬 모델(KURE-v3)로 만든다.
+- 처리: OpenAI 호환 방식과 Claude 방식 endpoint, Codex CLI 로그인으로 쓰는 `codex exec` 경로(읽기 전용 샌드박스)를 지원하고, 단계별 모델·effort·시스템 프롬프트 설정을 적용한다. provider마다 허용 데이터 등급을 확인해 회사 메일이 공용 외부 API로 나가지 않게 막는다. API 키는 Windows 자격 증명 관리자에 보관한다. 임베딩은 항상 로컬 모델(KURE-v3)로 만든다.
 - 출력: LLM 응답, 차단 기록
 - 관련 모듈: 선별, 첨부 처리, 검색, 질의응답 에이전트, 지식·위키, 업무 보조
-- 구현 상태: 기본 구현(`core/llm`). endpoint·단계 설정 표, 허용 데이터 등급(`public`·`company_mail`) 차단과 차단 기록(`logs/llm-blocked.jsonl`), 실행 기록(`ai_run`), Windows 자격 증명 관리자 키 보관, 연결 시험. 설정 탭은 P2다.
+- 구현 상태: 기본 구현(`core/llm`). endpoint·단계 설정 표, 허용 데이터 등급(`public`·`company_mail`) 차단과 차단 기록(`logs/llm-blocked.jsonl`), 실행 기록(`ai_run`), Windows 자격 증명 관리자 키 보관, 연결 시험(`mailmgr llm test`, 개발 PC에서는 `.env` 키 허용). 설정 탭은 P2다. 자동 테스트는 로컬 Ollama만 쓴다.
 
 #### 스케줄러·이벤트
 - 역할: 정해진 시각에 작업을 돌리고, 모듈 사이에 이벤트를 전달한다.

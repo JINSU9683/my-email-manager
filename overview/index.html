@@ -170,7 +170,7 @@
           </g>
 
           <!-- 공용 핵심: 게이트웨이, 스케줄러 -->
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="LLM 게이트웨이 (P0 기본, P2 설정 탭)" data-desc="단계마다 정해진 LLM을 불러 주는 창구입니다. OpenAI 호환과 Claude 방식을 모두 지원하고, 단계별 모델·effort·프롬프트를 적용합니다. 허용 데이터 등급을 확인해 회사 메일이 공용 외부 API로 나가지 않게 막습니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="LLM 게이트웨이 (P0 기본, P2 설정 탭)" data-desc="단계마다 정해진 LLM을 불러 주는 창구입니다. OpenAI 호환, Claude 방식, codex exec 경로를 지원하고, 단계별 모델·effort·프롬프트를 적용합니다. 허용 데이터 등급을 확인해 회사 메일이 공용 외부 API로 나가지 않게 막습니다.">
             <rect x="592" y="298" width="208" height="72" rx="12"/>
             <text x="696" y="328" text-anchor="middle">LLM 게이트웨이</text>
             <text class="svg-sub" x="696" y="348" text-anchor="middle">단계별 모델 · 데이터 등급 차단</text>
@@ -221,7 +221,7 @@
       <h3 class="group-title">공용 핵심</h3>
       <div class="module-grid">
         <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-planned">P0</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
-        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-planned">P0 · P2</span></header><p>OpenAI 호환·Claude 방식 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-planned">P0 · P2</span></header><p>OpenAI 호환·Claude 방식·codex exec 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
         <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-planned">P0</span></header><p>1시간·02:00 작업 실행, 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>

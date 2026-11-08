@@ -20,6 +20,7 @@ class DataClass(StrEnum):
 class EndpointKind(StrEnum):
     OPENAI = "openai"  # OpenAI 호환(Ollama, llama.cpp server, 사내 게이트웨이)
     ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
+    CODEX_EXEC = "codex_exec"  # Codex CLI 로그인으로 부르는 경로. base_url 칸에 실행 파일 이름
 
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -52,7 +53,7 @@ LLM_MIGRATIONS = [
         sql="""
 CREATE TABLE llm_endpoint (
     name TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('openai', 'anthropic')),
+    kind TEXT NOT NULL CHECK (kind IN ('openai', 'anthropic', 'codex_exec')),
     base_url TEXT NOT NULL,
     allowed TEXT NOT NULL,
     credential_name TEXT

@@ -7,7 +7,8 @@
   트랜잭션이 되돌려져도 기록이 남게 하려는 것이다.
 - 성공한 호출은 같은 트랜잭션에 실행 기록(`ai_run`)을 남기고 그 번호를 돌려준다.
   AI층 결과는 이 번호를 저장한다.
-- 연결은 LangChain `ChatOpenAI`(OpenAI 호환)와 `ChatAnthropic`(Claude 방식)으로 한다(기술 스택 문서).
+- 연결은 LangChain `ChatOpenAI`(OpenAI 호환), `ChatAnthropic`(Claude 방식),
+  `ChatCodexExec`(`codex exec`)로 한다.
 """
 
 from __future__ import annotations
@@ -60,6 +61,10 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
         if st.effort:
             kwargs["reasoning_effort"] = st.effort
         return ChatOpenAI(**kwargs)
+    if ep.kind == EndpointKind.CODEX_EXEC:
+        from mailmgr.core.llm.codex import ChatCodexExec
+
+        return ChatCodexExec(executable=ep.base_url, model=st.model, effort=st.effort)
     from langchain_anthropic import ChatAnthropic
 
     kwargs = {
@@ -122,10 +127,15 @@ class LlmGateway:
             raise RuntimeError("실행 기록 번호를 받지 못했다")
         return LlmResult(text=text, ai_run_id=cur.lastrowid, model=st.model, endpoint=ep.name)
 
-    def test_endpoint(self, ep: Endpoint, model: str) -> tuple[bool, float, str]:
-        """연결 시험: 메일 내용 없는 짧은 요청을 보내 (성공 여부, 걸린 초, 응답 또는 오류)를 돌려준다."""
+    def test_endpoint(self, ep: Endpoint, model: str, effort: str | None = None) -> tuple[bool, float, str]:
+        """연결 시험: 메일 내용 없는 짧은 요청을 보내 (성공 여부, 걸린 초, 응답 또는 오류)를 돌려준다.
+
+        추론 모델은 출력 토큰 일부를 생각에 쓰므로 한도를 넉넉히 둔다.
+        """
         self._check_allowed("connection_test", ep, DataClass.PUBLIC)
-        st = StageConfig(stage="connection_test", endpoint=ep.name, model=model, max_tokens=256)
+        st = StageConfig(
+            stage="connection_test", endpoint=ep.name, model=model, effort=effort, max_tokens=2048
+        )
         started = time.perf_counter()
         try:
             reply = self._model(ep, st).invoke([HumanMessage("Reply with the single word: pong")])

@@ -101,6 +101,7 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 - 응답과 함께 실행 기록 번호(`ai_run`: 단계, endpoint, 모델, 프롬프트 버전, 시각, 토큰 수)를 돌려준다. AI층 결과는 이 기록을 함께 저장한다.
 - API 키는 Windows 자격 증명 관리자에서 읽는다(대상 이름 `mailmgr:<이름>`). 설정 표에는 자격 증명 이름만 둔다.
 - 연결은 LangChain `ChatOpenAI`·`ChatAnthropic`으로 한다. effort는 두 클라이언트의 `reasoning_effort`로 넘긴다(Claude는 요청의 `output_config.effort`). Claude 방식에는 temperature를 보내지 않는다(최신 모델은 샘플링 인자를 거부한다).
+- `codex exec` 경로는 LangChain 채팅 모델 어댑터(`ChatCodexExec`)로 감싸 같은 `invoke`로 부른다. 메시지를 한 프롬프트로 합쳐 표준 입력으로 넘기고, 마지막 응답 파일(`-o`)을 읽는다. effort는 `model_reasoning_effort`로 넘긴다(`max`는 `xhigh`로). endpoint의 주소 칸에는 실행 파일 이름(기본 `codex`)을 둔다.
 
 ### 임베딩 (`core.embedding`)
 

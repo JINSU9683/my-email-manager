@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import Protocol
 
@@ -31,6 +32,20 @@ class MemoryCredentialStore:
 
     def delete(self, name: str) -> None:
         self._data.pop(name, None)
+
+
+class EnvCredentialStore:
+    """개발 PC 연결 시험 전용: 자격 증명 이름을 환경 변수 이름으로 읽는다(SECURITY.md 예외)."""
+
+    def get(self, name: str) -> str | None:
+        value = os.environ.get(name, "").strip()
+        return value or None
+
+    def set(self, name: str, secret: str) -> None:
+        raise NotImplementedError("환경 변수 키는 .env에서 관리한다")
+
+    def delete(self, name: str) -> None:
+        raise NotImplementedError("환경 변수 키는 .env에서 관리한다")
 
 
 class WindowsCredentialStore:

@@ -11,7 +11,12 @@ from mailmgr.core.llm.config import (
     save_endpoint,
     save_stage,
 )
-from mailmgr.core.llm.credentials import CredentialStore, MemoryCredentialStore, WindowsCredentialStore
+from mailmgr.core.llm.credentials import (
+    CredentialStore,
+    EnvCredentialStore,
+    MemoryCredentialStore,
+    WindowsCredentialStore,
+)
 from mailmgr.core.llm.gateway import LlmBlockedError, LlmGateway, LlmResult, default_chat_factory
 
 __all__ = [
@@ -20,6 +25,7 @@ __all__ = [
     "DataClass",
     "Endpoint",
     "EndpointKind",
+    "EnvCredentialStore",
     "LlmBlockedError",
     "LlmGateway",
     "LlmResult",

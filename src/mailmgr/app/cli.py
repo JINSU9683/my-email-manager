@@ -1,16 +1,32 @@
-"""명령줄 진입점: `mailmgr serve`.
+"""명령줄 진입점.
 
-작업 스케줄러가 부를 `mailmgr run hourly|nightly`는 작업 실행기(3단계)와 함께 추가한다.
+- `mailmgr serve`: 로컬 웹 서버
+- `mailmgr llm set-key|delete-key <이름>`: endpoint API 키를 Windows 자격 증명 관리자에 저장·삭제
+- `mailmgr llm test`: endpoint 연결 시험(메일 내용 없는 짧은 요청만 보낸다).
+  개발 PC에서는 `--key-env`로 환경 변수의 키를 쓸 수 있다(SECURITY.md 예외)
+
+작업 스케줄러가 부를 `mailmgr run hourly|nightly`는 수집 단계와 함께 추가한다.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
+import sys
 
 import uvicorn
 
 from mailmgr.app.config import BIND_HOST, Settings
 from mailmgr.app.server import create_app
+from mailmgr.core.llm import (
+    CredentialStore,
+    DataClass,
+    Endpoint,
+    EndpointKind,
+    EnvCredentialStore,
+    LlmGateway,
+    WindowsCredentialStore,
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -19,7 +35,26 @@ def main(argv: list[str] | None = None) -> None:
     serve = sub.add_parser("serve", help="로컬 웹 서버 실행(127.0.0.1 전용)")
     serve.add_argument("--port", type=int, help="포트(기본 8765)")
     serve.add_argument("--dev", action="store_true", help="Vite 개발 서버(5173)의 Origin 허용")
+
+    llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
+        dest="llm_cmd", required=True
+    )
+    set_key = llm.add_parser("set-key", help="API 키 저장(입력은 화면에 보이지 않는다)")
+    set_key.add_argument("name", help="자격 증명 이름(예: deepseek)")
+    del_key = llm.add_parser("delete-key", help="API 키 삭제")
+    del_key.add_argument("name")
+    test = llm.add_parser("test", help="연결 시험")
+    test.add_argument("--kind", choices=[k.value for k in EndpointKind], required=True)
+    test.add_argument("--base-url", help="endpoint 주소. codex_exec는 실행 파일 이름(기본 codex)")
+    test.add_argument("--model", required=True)
+    key = test.add_mutually_exclusive_group()
+    key.add_argument("--credential", help="set-key로 저장한 자격 증명 이름")
+    key.add_argument("--key-env", help="키가 든 환경 변수 이름(개발 PC 시험 전용, 예: DEEPSEEK_API_KEY)")
+    test.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     args = parser.parse_args(argv)
+
+    if args.command == "llm":
+        sys.exit(_llm(args))
 
     if args.command == "serve":
         settings = Settings.from_env()
@@ -31,6 +66,45 @@ def main(argv: list[str] | None = None) -> None:
                 dev=args.dev or settings.dev,
             )
         uvicorn.run(create_app(settings), host=BIND_HOST, port=settings.port, log_level="info")
+
+
+def _llm(args: argparse.Namespace) -> int:
+    creds: CredentialStore = WindowsCredentialStore()
+    if args.llm_cmd == "set-key":
+        secret = getpass.getpass(f"{args.name} API 키: ").strip()
+        if not secret:
+            print("빈 값이라 저장하지 않았다", file=sys.stderr)
+            return 1
+        creds.set(args.name, secret)
+        print(f"저장함: Windows 자격 증명 관리자 > 일반 자격 증명 > mailmgr:{args.name}")
+        return 0
+    if args.llm_cmd == "delete-key":
+        creds.delete(args.name)
+        print(f"삭제함: mailmgr:{args.name}")
+        return 0
+    if args.base_url is None and args.kind != EndpointKind.CODEX_EXEC:
+        print("--base-url이 필요하다", file=sys.stderr)
+        return 1
+    cred_name = args.credential
+    if args.key_env:
+        creds, cred_name = EnvCredentialStore(), args.key_env
+        if creds.get(cred_name) is None:
+            print(f"환경 변수가 비어 있다: {cred_name} (uv run --env-file .env ...)", file=sys.stderr)
+            return 1
+    elif cred_name and creds.get(cred_name) is None:
+        print(f"자격 증명이 없다: mailmgr:{cred_name} (먼저 set-key)", file=sys.stderr)
+        return 1
+    ep = Endpoint(
+        name=cred_name or "test",
+        kind=EndpointKind(args.kind),
+        base_url=args.base_url or "codex",
+        allowed=frozenset({DataClass.PUBLIC}),
+        credential_name=cred_name,
+    )
+    gw = LlmGateway(creds, Settings.from_env().data_dir / "logs")
+    ok, seconds, detail = gw.test_endpoint(ep, args.model, effort=args.effort)
+    print(f"{'성공' if ok else '실패'} ({seconds}초): {detail}")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
