@@ -5,5 +5,10 @@
 ## 문서
 
 - [ADR-0001: 1인용 로컬 우선, 데이터 경계](0001-local-first-single-user.md) - 사용 범위와 LLM 호출 시 메일 데이터가 갈 수 있는 곳
-- [ADR-0002: 4계층 데이터 분리](0002-four-layer-data.md) - 원본·정규화·AI·위키 계층의 역할과 신뢰 순서
-- [ADR-0003: Outlook 비간섭](0003-outlook-non-interference.md) - "영향 없음"의 정의와 초안 쓰기 예외
+- [ADR-0002: 4계층 데이터 분리](0002-four-layer-data.md) - 원본·정규화·AI·위키 계층과 사용자 입력의 역할·신뢰 순서
+- [ADR-0003: Outlook 비간섭](0003-outlook-non-interference.md) - (대체됨 → ADR-0004)
+- [ADR-0004: Outlook 접근 원칙과 메일 수집 경로](0004-outlook-access-and-ingestion.md) - COM 증분 읽기 주 경로, PST 직접 읽기 보조 경로, COM 허용 범위
+- [ADR-0005: 모듈러 모놀리스](0005-modular-monolith.md) - 공용 핵심과 독립 기능 모듈, 포트·이벤트로만 연결
+- [ADR-0006: SQLite 단일 저장소](0006-sqlite-single-store.md) - 별도 벡터 DB·그래프 DB 없이 SQLite로 기준 저장소, 하이브리드 검색 색인, 관계 그래프 구성
+- [ADR-0007: 로컬 웹앱과 자체 UI](0007-local-web-app.md) - FastAPI + React 로컬 웹앱, 기성 RAG 앱·Outlook 추가 기능 미채택
+- [ADR-0008: 임베딩 모델은 초기 구축 때 고정](0008-embedding-model-fixed-at-setup.md) - 임베딩 모델을 처음 한 번만 고르고 운영 중에는 바꾸지 않음

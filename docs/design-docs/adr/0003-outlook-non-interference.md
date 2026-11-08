@@ -2,11 +2,14 @@
 type: Design
 title: "ADR-0003: 실행 중인 Outlook에 영향을 주지 않으며, 초안 쓰기만 사용자 승인 시 허용"
 description: Outlook 비간섭의 정의와 유일한 예외에 관한 결정
-status: accepted
+status: superseded
+superseded_by: ADR-0004
 date: 2026-11-08
 ---
 
 # ADR-0003: 실행 중인 Outlook에 영향을 주지 않으며, 초안 쓰기만 사용자 승인 시 허용
+
+> 이 결정은 [ADR-0004](0004-outlook-access-and-ingestion.md)로 대체되었다. COM 소량 증분 읽기와 Outlook 자동 실행이 허용 범위에 추가되었다.
 
 사용자의 주 업무 도구인 Outlook이 이 앱 때문에 느려지거나 데이터가 손상되면 안 된다. 그래서 "영향 없음"을 다음 세 가지로 정의한다.
 

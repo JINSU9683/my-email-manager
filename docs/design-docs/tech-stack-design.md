@@ -1,0 +1,27 @@
+---
+type: Design
+title: 기술 스택
+description: 영역별 채택 기술과 선택 이유, 교체 가능성
+status: draft
+last_updated: 2026-11-08
+---
+
+# 기술 스택
+
+교체 비용이 큰 영역만 확정한다. 나머지는 포트·어댑터 뒤에 두어 실측 후 바꿀 수 있게 한다([ADR-0005](adr/0005-modular-monolith.md)).
+
+| 영역 | 채택 | 이유 | 교체 |
+|---|---|---|---|
+| 언어·환경 | Python 3.12 + uv, 의존성 해시 고정 lock | 주요 라이브러리가 3.12 이상을 요구한다. PyPI 공급망 사고에 대비해 해시로 고정한다. | 어려움 |
+| PST 파서 | libpff-python(pypff) | Windows 휠이 있고 활발히 관리되며 모든 MAPI 속성에 접근한다. | 수집 어댑터 안 |
+| Outlook 연동 | pywin32(COM) | 증분 읽기, 초안 저장, 자동 실행([ADR-0004](adr/0004-outlook-access-and-ingestion.md)) | 수집·초안 어댑터 안 |
+| 기준 저장소·검색 색인 | SQLite + FTS5 + Kiwi 형태소 + sqlite-vec, 원본 파일은 해시 이름 폴더 | [ADR-0006](adr/0006-sqlite-single-store.md) | 검색 포트 뒤 |
+| 임베딩 | 초기 구축 때 선택(기본 KURE-v3, 후보 KURE-v1·arctic-ko·Qwen3-Embedding-4B), 인프로세스 sentence-transformers(`encode_query`/`encode_document`, attention은 `sdpa`) | KURE-v3는 한국어 검색 점수가 높고(MTEB-ko v2 0.8027, KURE-v1 0.7616, 모델 카드 자체 측정) 8,192토큰을 처리한다. 최신 transformers(Ministral3 구조)가 필요하다. | 불가([ADR-0008](adr/0008-embedding-model-fixed-at-setup.md)) |
+| 리랭커 | 설정에서 선택(후보 KURE-Reranker-nano, Qwen3-Reranker-4B) | 평가 세트로 비교한다. | 설정 |
+| 로컬 LLM 실행기 | Ollama(기본), llama.cpp server(대체) | 둘 다 OpenAI 호환 API라 설정만 바꾸면 된다. | 설정 |
+| 로컬 모델 | Apache-2.0 계열 중 실측(Qwen3.5 4B/9B, Gemma 4 E4B, Kanana-1.5-8B, A.X 4.0 Light) | EXAONE·jina는 비상업 라이선스라 제외한다. | 설정 |
+| 에이전트 | LangGraph 1.x + SQLite 체크포인터 | 필수 요구 기술이며 사람 승인 단계(`interrupt`)를 지원한다. | 어려움 |
+| LLM 연결 | LangChain `ChatOpenAI` / `ChatAnthropic`(base_url 지정) | OpenAI 호환과 Claude 방식을 모두 지원한다. LiteLLM은 공급망 사고 이력으로 제외한다. | LLM 게이트웨이 안 |
+| 트레이싱 | Arize Phoenix(로컬) | Langfuse는 Docker가 필요하고 LangSmith는 데이터가 외부로 나간다. | 쉬움 |
+| 스케줄 | Windows 작업 스케줄러(사용자 계정) + 앱 실행 중 APScheduler 3.x | 서비스 등록 없이 앱이 꺼져 있어도 실행된다. APScheduler 4는 알파 상태다. | 쉬움 |
+| 웹 | FastAPI + React + TypeScript, 메일 HTML 정제는 DOMPurify | [ADR-0007](adr/0007-local-web-app.md) | 어려움 |
