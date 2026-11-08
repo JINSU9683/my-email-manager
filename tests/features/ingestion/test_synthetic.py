@@ -1,0 +1,385 @@
+"""합성 메일로 사본 통합·스레드·인용 규칙을 시험한다(수집 설계 문서 "검증 기준")."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from mailmgr.core.jobs import BatchContext
+from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.features.ingestion.capture import Capturer, Scan
+from mailmgr.features.ingestion.normalize import Normalizer
+from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
+
+from .synth import ci_child, ci_root, embedded_attachment, html_reply, mail, put
+
+KST = timezone(timedelta(hours=9))
+PARK = ("박지훈", "park@example.test")
+KIM = ("김도윤", "kim@example.test")
+LEE = ("이수연", "lee@example.test")
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Iterator[tuple[Store, Capturer, Scan, int]]:
+    store = Store(tmp_path)
+    store.migrate([*CORE_MIGRATIONS, *INGESTION_MIGRATIONS])
+    conn = store.writer
+    conn.execute(
+        "INSERT INTO source (kind, path, store_record_key, display_name) VALUES ('pst', 'a.pst', 'aa', 'a')"
+    )
+    conn.execute(
+        "INSERT INTO source (kind, path, store_record_key, display_name) VALUES ('pst', 'b.pst', 'bb', 'b')"
+    )
+    cap = Capturer(conn, store.blobs)
+    folder = cap.folder_id(1, "inbox", "받은 편지함")
+    yield store, cap, Scan(id=1, source_id=1, full=False), folder
+    store.close()
+
+
+def _norm(store: Store, *ids: int) -> Normalizer:
+    n = Normalizer(store.writer, store.blobs, local_tz=KST)
+    for i in ids:
+        n.normalize(i)
+    return n
+
+
+def _thread(store: Store, mail_id: int) -> tuple[int, int | None, str]:
+    r = store.writer.execute(
+        "SELECT thread_id, parent_mail_id, link_basis FROM thread_member WHERE mail_id = ?", (mail_id,)
+    ).fetchone()
+    return int(r[0]), r[1], r[2]
+
+
+def test_same_subject_without_reply_relation_is_different_thread(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    store, cap, scan, f = env
+    a = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "a", subject="주간 보고", sender=PARK, to=[KIM], minutes=0, html="<p>1주차</p>", ci=ci_root("a")
+        ),
+    )
+    b = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "b",
+            subject="주간 보고",
+            sender=PARK,
+            to=[KIM],
+            minutes=60 * 24 * 7,
+            html="<p>2주차</p>",
+            ci=ci_root("b"),
+        ),
+    )
+    _norm(store, a, b)
+    assert _thread(store, a)[0] != _thread(store, b)[0]
+
+
+def test_subject_change_stays_in_thread_and_late_parent_is_adopted(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    store, cap, scan, f = env
+    root = ci_root("c")
+    child = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "c2",
+            subject="RE: 일정 변경(장소 확정)",
+            sender=KIM,
+            to=[PARK],
+            minutes=30,
+            html="<p>장소 확정</p>",
+            ci=ci_child(root, 1),
+            in_reply_to="c1",
+        ),
+    )
+    _norm(store, child)  # 부모보다 자식이 먼저 들어옴
+    parent = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "c1", subject="일정 변경", sender=PARK, to=[KIM], minutes=0, html="<p>일정 바꿉시다</p>", ci=root
+        ),
+    )
+    _norm(store, parent)
+    t_child, p_child, basis = _thread(store, child)
+    assert (p_child, basis) == (parent, "conversation_index")
+    assert _thread(store, parent)[0] == t_child
+    assert _thread(store, parent)[1] is None
+    assert store.writer.execute("SELECT COUNT(*) FROM thread").fetchone()[0] == 1
+
+
+def test_in_reply_to_without_conversation_index(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, scan, f = env
+    a = put(cap, scan, f, mail("x1", subject="질문", sender=LEE, to=[PARK], minutes=0, html="<p>질문</p>"))
+    b = put(
+        cap,
+        scan,
+        f,
+        mail("x2", subject="Re: 질문", sender=PARK, to=[LEE], minutes=5, html="<p>답</p>", in_reply_to="x1"),
+    )
+    _norm(store, b, a)
+    assert _thread(store, b)[1:] == (a, "in_reply_to")
+
+
+def test_forward_to_new_person_starts_derived_thread(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, scan, f = env
+    root = ci_root("d")
+    a = put(
+        cap,
+        scan,
+        f,
+        mail("d1", subject="설계 검토", sender=KIM, to=[PARK], minutes=0, html="<p>검토</p>", ci=root),
+    )
+    fw = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "d2",
+            subject="FW: 설계 검토",
+            sender=PARK,
+            to=[LEE],
+            minutes=10,
+            html="<p>참고</p>",
+            ci=ci_child(root, 1),
+        ),
+    )
+    re_fw = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "d3",
+            subject="RE: FW: 설계 검토",
+            sender=LEE,
+            to=[PARK],
+            minutes=20,
+            html="<p>확인</p>",
+            ci=ci_child(ci_child(root, 1), 2),
+        ),
+    )
+    _norm(store, a, fw, re_fw)
+    t_a, t_fw, t_re = (_thread(store, m)[0] for m in (a, fw, re_fw))
+    assert t_fw != t_a and t_re == t_fw
+    row = store.writer.execute(
+        "SELECT derived_from_thread_id, derived_from_mail_id FROM thread WHERE id = ?", (t_fw,)
+    ).fetchone()
+    assert tuple(row) == (t_a, a)
+
+
+def test_interleaved_answer_moves_to_new_body(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, scan, f = env
+    root = ci_root("e")
+    orig = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "e1",
+            subject="확인 요청",
+            sender=PARK,
+            to=[KIM],
+            minutes=0,
+            ci=root,
+            html="<p>1. 데드타임 설정 확인</p><p>2. 예약 가능 여부</p>",
+        ),
+    )
+    # 2026-03-02 00:00 UTC = 한국 시각 오전 9:00
+    reply_html = html_reply(
+        "아래에 답했습니다.",
+        [
+            (
+                "박지훈",
+                "park@example.test",
+                "2026년 3월 2일 월요일 오전 9:00",
+                "확인 요청\n1. 데드타임 설정 확인\n→ v2.3.1 기준입니다.\n2. 예약 가능 여부\n→ 3월 10일 "
+                "가능합니다.",
+            ),
+        ],
+    )
+    reply = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "e2",
+            subject="RE: 확인 요청",
+            sender=KIM,
+            to=[PARK],
+            minutes=30,
+            ci=ci_child(root, 1),
+            html=reply_html,
+        ),
+    )
+    _norm(store, orig, reply)
+    body = store.writer.execute("SELECT new_body_md FROM mail_body WHERE mail_id = ?", (reply,)).fetchone()[0]
+    assert "v2.3.1 기준입니다" in body and "3월 10일 가능합니다" in body
+    quote = store.writer.execute(
+        "SELECT text_md, quoted_mail_id FROM body_block WHERE mail_id = ? AND kind = 'quote'", (reply,)
+    ).fetchone()
+    assert quote[1] == orig
+    assert "v2.3.1" not in quote[0] and "데드타임 설정 확인" in quote[0]
+
+
+def test_restored_mail_is_shared_and_replaced_by_late_original(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    store, cap, scan, f = env
+    quoted = ("이수연", "lee@example.test", "2026년 3월 2일 월요일 오전 8:00", "원 공지\n공지 내용입니다.")
+    r1 = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "r1",
+            subject="RE: 원 공지",
+            sender=PARK,
+            to=[LEE],
+            minutes=60,
+            html=html_reply("첫 회신", [quoted]),
+        ),
+    )
+    r2 = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "r2",
+            subject="RE: 원 공지",
+            sender=KIM,
+            to=[LEE],
+            minutes=90,
+            html=html_reply("둘째 회신", [quoted]),
+        ),
+    )
+    _norm(store, r1, r2)
+    restored = store.writer.execute("SELECT id FROM mail WHERE is_restored = 1").fetchall()
+    assert len(restored) == 1  # 같은 인용은 복원된 메일 하나
+    rid = int(restored[0][0])
+    assert (
+        store.writer.execute("SELECT COUNT(*) FROM body_block WHERE quoted_mail_id = ?", (rid,)).fetchone()[0]
+        == 2
+    )
+    # 원본이 나중에 들어오면 복원된 메일을 대신한다(2026-03-01 23:00 UTC = 한국 3/2 08:00)
+    orig = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "r0", subject="원 공지", sender=LEE, to=[PARK, KIM], minutes=-60, html="<p>공지 내용입니다.</p>"
+        ),
+    )
+    _norm(store, orig)
+    assert store.writer.execute("SELECT COUNT(*) FROM mail WHERE is_restored = 1").fetchone()[0] == 0
+    assert (
+        store.writer.execute("SELECT COUNT(*) FROM body_block WHERE quoted_mail_id = ?", (orig,)).fetchone()[
+            0
+        ]
+        == 2
+    )
+
+
+def test_copies_merge_move_and_removal(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, _, f = env
+    bag = mail("m1", subject="사본", sender=PARK, to=[KIM], minutes=0, html="<p>x</p>")
+    full1 = Scan(id=10, source_id=1, full=True)
+    a = put(cap, full1, f, bag, copy_key="nid-1")
+    cap.finish_scan(full1, [f])
+    # 다른 원천(PST)의 같은 메일: 메일 하나, 사본 둘
+    fb = cap.folder_id(2, "inbox", "받은 편지함")
+    b = put(cap, Scan(id=11, source_id=2, full=True), fb, bag, copy_key="nid-9")
+    assert a == b
+    # 같은 원천 안에서 폴더 이동: 사본 키가 바뀌어도 사본은 그대로 하나, 폴더만 바뀐다
+    archive = cap.folder_id(1, "archive", "보관")
+    full2 = Scan(id=12, source_id=1, full=True)
+    put(cap, full2, archive, bag, copy_key="nid-2")
+    cap.finish_scan(full2, [f, archive])
+    rows = store.writer.execute(
+        "SELECT source_id, folder_id, copy_key, status FROM mail_copy ORDER BY source_id"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [(1, archive, "nid-2", "present"), (2, fb, "nid-9", "present")]
+    # 메일함에서 지움: 사본 상태만 바뀌고 메일은 남는다
+    full3 = Scan(id=13, source_id=1, full=True)
+    cap.finish_scan(full3, [f, archive])
+    assert (
+        store.writer.execute("SELECT status FROM mail_copy WHERE source_id = 1").fetchone()[0]
+        == "removed_from_mailbox"
+    )
+    assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
+
+
+def test_purged_mail_is_not_captured_again(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, scan, f = env
+    bag = mail("p1", subject="지운 메일", sender=PARK, to=[KIM], minutes=0, html="<p>x</p>")
+    store.writer.execute(
+        "INSERT INTO purge_tombstone (search_key, purged_at) VALUES (?, '2026-01-01T00:00:00Z')",
+        (bag.raw(0x300B).hex(),),  # type: ignore[union-attr]
+    )
+    from mailmgr.features.ingestion.capture import Captured, Outcome, copy_ref_from_bag
+
+    outcome, _ = cap.capture(scan, f, copy_ref_from_bag(bag, "k"), lambda: Captured("pst_props", bag, {}))
+    assert outcome == Outcome.SKIPPED
+    assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 0
+
+
+def test_embedded_message_becomes_mail(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, scan, f = env
+    inner = mail(
+        "in1", subject="원래 메일", sender=LEE, to=[PARK], minutes=-100, html="<p>첨부된 메일 본문</p>"
+    )
+    outer = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "out1",
+            subject="FW: 원래 메일(첨부)",
+            sender=PARK,
+            to=[KIM],
+            minutes=0,
+            html="<p>첨부 확인</p>",
+            attachments=[embedded_attachment(inner)],
+        ),
+    )
+    child = store.writer.execute(
+        "SELECT id FROM mail WHERE embedded_in_attachment_id IS NOT NULL"
+    ).fetchone()[0]
+    _norm(store, outer, child)
+    assert store.writer.execute("SELECT new_body_md FROM mail_body WHERE mail_id = ?", (child,)).fetchone()[
+        0
+    ] == ("첨부된 메일 본문")
+    assert store.writer.execute("SELECT method FROM attachment WHERE mail_id = ?", (outer,)).fetchone()[
+        0
+    ] == ("embedded_msg")
+
+
+def test_broken_mail_is_isolated(env: tuple[Store, Capturer, Scan, int]) -> None:
+    store, cap, scan, f = env
+    from mailmgr.features.ingestion.capture import Captured, copy_ref_from_bag
+
+    good = mail("g1", subject="정상", sender=PARK, to=[KIM], minutes=0, html="<p>ok</p>")
+    bad = mail("b1", subject="손상", sender=PARK, to=[KIM], minutes=1, html="<p>x</p>")
+
+    def broken() -> Captured:
+        raise OSError("손상된 메시지 블록")
+
+    store.writer.execute(
+        "INSERT INTO job (kind, params, state, created_at) VALUES ('t', '{}', 'running', 'x')"
+    )
+    ctx = BatchContext(store.writer, 1, {})
+    ctx.isolate("capture", "bad", lambda: cap.capture(scan, f, copy_ref_from_bag(bad, "kb"), broken))
+    ctx.isolate("capture", "good", lambda: put(cap, scan, f, good))
+    assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
+    assert store.writer.execute("SELECT item_ref FROM job_failure").fetchone()[0] == "bad"

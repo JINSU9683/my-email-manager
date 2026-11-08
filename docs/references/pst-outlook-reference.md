@@ -53,7 +53,7 @@ last_verified: 2026-11-08
 
 ## PoC-1 결과 (2026-11-08, 샘플 PST)
 
-스크립트는 `poc/poc1_pypff.py`다. 대상은 `pst_sample/test_mailbox.pst`로, 받은 편지함 163통과 보낸 편지함 93통이 있고 모두 `IPM.Note`다.
+스크립트는 `poc/poc1_pypff.py`다. 대상은 당시 샘플 `pst_sample/test_mailbox.pst`(지금은 `pst_sample/legacy/test_mailbox_legacy.pst`)로, 받은 편지함 163통과 보낸 편지함 93통이 있고 모두 `IPM.Note`다.
 
 | 확인 항목 | 결과 |
 |---|---|
@@ -103,3 +103,26 @@ last_verified: 2026-11-08
 
 - `.msg` 읽기는 GPL인 extract-msg 없이 olefile(BSD)로 속성 스트림(`__substg1.0_XXXXYYYY`)을 직접 읽으면 된다. 압축 RTF 이후 처리는 PST와 같다.
 - 보안 경고 여부는 이 PC 기준이다. 회사 PC의 그룹 정책·백신 상태에서는 다시 확인한다.
+
+## 4단계 구현 중 확인한 사실 (2026-11-08)
+
+- pypff에는 NID로 항목을 꺼내는 기능이 없다. (폴더 NID, 순번)으로 찾아간다.
+- 샘플 PST의 PR_SUBJECT 일부가 `\x01` + 접두 길이 문자로 시작한다. 그대로 쓰면 제목 비교가 어긋난다.
+- 받는 사람은 `message.recipients`의 레코드셋 하나가 한 명이다(PR_RECIPIENT_TYPE, PR_DISPLAY_NAME, PR_SMTP_ADDRESS).
+- 첨부 레코드셋에 첨부 바이트(PR_ATTACH_DATA_BIN)가 들어 있다. 속성 묶음에서는 빼고 원본 파일 보관소에 따로 둔다.
+- 실제 Outlook 시험(`tests/features/ingestion/test_outlook_live.py`, `MAILMGR_TEST_OUTLOOK=1`): 옛 샘플 PST 사본을 붙인 받은 편지함 163통을 GetTable 전체 목록과 `SaveAs(.msg)`로 오류 없이 받았다. 같은 메일을 PST로 다시 읽으면 메일은 256통 그대로이고 163통이 사본 2개로 합쳐졌다.
+- COM `.msg`는 PST와 RTF가 조금 다르다. 1통에서 RTFDE가 cp949 디코딩 오류를 냈고(관대한 디코딩으로 해결), 번호 목록이 `1. 1.`처럼 두 번 나왔다(HTML 정리에서 해결). 고친 뒤 COM 163통 + PST 93통 데이터를 다시 정규화해 오류 0건, 회신 192통 모두 부모를 찾음을 확인했다.
+- 첫 시험 때는 같은 PC의 다른 작업이 같은 Outlook 프로필을 쓰고 있었고, 그 시간대에 Outlook 비정상 종료(combase.dll) 기록이 두 번 있었다. Outlook을 혼자 쓰는 상태에서 새 샘플로 다시 시험했다: 받은 편지함 201통을 약 5초에 받았고, `.msg` 본문으로 정규화한 결과도 ground truth와 맞았다. 시험이 띄운 Outlook은 끝난 뒤 종료됐고 비정상 종료 기록은 없었다.
+
+## 샘플 배포본 2026-11-08_v1.0.0
+
+`pst_sample/2026-11-08_v1.0.0/`(Git 추적 제외)에 PST, 메일별 ground truth, QA 96개, 원본 EML·RTF·첨부가 있다. 테스트가 이 판을 쓴다(`tests/features/ingestion/conftest.py`). 판이 바뀌면 새 날짜·버전 폴더가 생긴다.
+
+| 항목 | 내용 |
+|---|---|
+| 메일 | 296통(받은 편지함 201, 보낸 편지함 95), 정답 스레드 93개 |
+| 저장된 본문 | 캡슐화 HTML RTF 216, 순수 RTF 50, HTML 20, 텍스트만 10 |
+| 첨부 | docx·xlsx·pdf·html·이미지와, 파일로 붙은 `.msg` 2·`.eml` 2(첨부 방식 1) |
+| Conversation Index | 다른 대화로 보이는 첫 메일들이 머리 GUID를 같이 쓴다(C05 3통, S12 2통, 시각만 다름). 정답은 한 스레드다. 옛 샘플에도 같은 경우가 2쌍 있어 대화 키를 GUID로 바꿨다 |
+| 순수 RTF | 링크가 `HYPERLINK` 필드다. striprtf는 필드 명령의 URL을 본문에 남기므로 필드 명령을 빼고 읽는다. 목록 표시는 `•<탭>`, `1.<탭>`이다 |
+| 원본 없는 전달 | 6통이 메일함에 없는 메일을 전달한다. 복원된 메일이 생긴다 |

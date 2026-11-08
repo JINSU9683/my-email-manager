@@ -1,0 +1,117 @@
+"""Outlook COM 어댑터: 목록은 `Folder.GetTable`(열 4개), 원본은 `SaveAs(.msg)`(수집 설계 문서 "COM 어댑터").
+
+- 목록에는 본문을 읽지 않는다. EntryID, SearchKey, Message-ID, 마지막 수정 시각만 받는다.
+- 증분 필터의 시각은 UTC로 넣는다. 현지 시각을 넣으면 9시간 어긋난다(PoC-3).
+- `.msg`는 임시 폴더에 저장해 읽은 뒤 바로 지운다.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from mailmgr.core.outlook import OutlookSession, com_retry
+from mailmgr.features.ingestion.adapters.msg_file import parse_msg
+from mailmgr.features.ingestion.capture import Captured, CopyRef
+
+PT = "http://schemas.microsoft.com/mapi/proptag/"
+COL_SEARCH_KEY = PT + "0x300B0102"
+COL_MESSAGE_ID = PT + "0x1035001F"
+COL_LAST_MOD = PT + "0x30080040"
+OL_USER_ITEMS = 0
+OL_MSG_UNICODE = 9
+OL_FOLDER_INBOX = 6
+OL_FOLDER_SENT = 5
+
+
+@dataclass(frozen=True)
+class ComFolder:
+    entry_id: str
+    store_id: str
+    path: str
+
+
+def _iso(value: Any) -> str | None:
+    """GetTable의 MAPI 속성 열 시각(UTC로 온다)을 저장 형식으로."""
+    if value is None:
+        return None
+    dt = datetime(value.year, value.month, value.day, value.hour, value.minute, value.second, tzinfo=UTC)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+class OutlookMailbox:
+    def __init__(self, session: OutlookSession) -> None:
+        self.ns = session.namespace
+
+    def store_info(self, folder: ComFolder) -> tuple[str, str]:
+        """폴더가 있는 스토어의 (StoreID, 표시 이름)."""
+        for store in self.ns.Stores:
+            if str(store.StoreID) == folder.store_id:
+                return str(store.StoreID), str(store.DisplayName)
+        return folder.store_id, folder.path.strip("\\").split("\\")[0]
+
+    def default_folders(self) -> list[ComFolder]:
+        """초기 구축 기본 감시 폴더: 받은 편지함과 보낸 편지함."""
+        out = []
+        for kind in (OL_FOLDER_INBOX, OL_FOLDER_SENT):
+            f = com_retry(partial(self.ns.GetDefaultFolder, kind))
+            out.append(ComFolder(str(f.EntryID), str(f.StoreID), str(f.FolderPath)))
+        return out
+
+    def folder(self, entry_id: str, store_id: str) -> Any:
+        return com_retry(lambda: self.ns.GetFolderFromID(entry_id, store_id))
+
+    def list_items(self, folder: ComFolder, since_utc: datetime | None) -> Iterator[CopyRef]:
+        f = self.folder(folder.entry_id, folder.store_id)
+        flt = ""
+        if since_utc is not None:
+            flt = f"@SQL=\"{COL_LAST_MOD}\" > '{since_utc.astimezone(UTC):%Y-%m-%d %H:%M:%S}'"
+        table = com_retry(lambda: f.GetTable(flt, OL_USER_ITEMS))
+        cols = table.Columns
+        cols.RemoveAll()
+        for c in ("EntryID", COL_SEARCH_KEY, COL_MESSAGE_ID, COL_LAST_MOD):
+            cols.Add(c)
+        while not table.EndOfTable:
+            r = table.GetNextRow()
+            entry_id = str(r.Item(1))
+            search_key = r.BinaryToString(2)
+            yield CopyRef(
+                copy_key=entry_id,
+                entry_id=entry_id,
+                search_key=search_key.lower() if search_key else None,
+                message_id=(r.Item(3) or None),
+                last_modified=_iso(r.Item(4)),
+            )
+
+    def fetch(self, ref: CopyRef, folder: ComFolder) -> Captured:
+        item = com_retry(lambda: self.ns.GetItemFromID(ref.entry_id, folder.store_id))
+        with tempfile.TemporaryDirectory(prefix="mailmgr-msg-") as tmp:
+            path = Path(tmp) / "item.msg"
+            com_retry(lambda: item.SaveAs(str(path), OL_MSG_UNICODE))
+            item = None  # COM 참조를 바로 놓는다(남아 있으면 Outlook이 종료되지 않는다)
+            data = path.read_bytes()
+        bag, attachments = parse_msg(data)
+        return Captured(format="msg", bag=bag, attachment_data=attachments, raw_bytes=data)
+
+
+class ComConnection:
+    """동기화 흐름이 쓰는 연결: 메일함 어댑터를 주고, 닫을 때 Outlook 수명 규칙을 따른다."""
+
+    def __init__(self, session: OutlookSession) -> None:
+        self.session = session
+
+    def mailbox(self) -> OutlookMailbox:
+        return OutlookMailbox(self.session)
+
+    def close(self) -> None:
+        self.session.close()
+
+
+def connect_outlook(launch: bool) -> ComConnection:
+    """`launch`가 거짓이면 실행 중인 Outlook에만 붙는다(1시간 작업)."""
+    return ComConnection(OutlookSession.launch() if launch else OutlookSession.attach())

@@ -1,0 +1,245 @@
+"""Outlook COM 수집 작업과 동기화 흐름(수집 설계 문서 "COM 어댑터", "Outlook 자동 실행과 대체 경로").
+
+- 증분(`incremental`, 1시간 작업): 감시 폴더마다 마지막 동기화 2분 전부터 수정된 항목만 목록으로 받는다.
+- 전체(`full`, 02:00 작업): 감시 폴더의 전체 목록을 받아 이동·사라짐까지 판단한다. 수정 시각으로는
+  이동·읽음 변경이 잡히지 않기 때문이다(PoC-2).
+- 부하 제한: 한 번 실행에 가져오기(`fetch`) 최대 개수(기본 200)와 항목 사이 쉼(50ms). 남은 항목은 다음
+  실행으로
+  넘긴다. 다 처리하지 못한 폴더는 동기화 시각을 올리지 않고, 사라짐 판단도 하지 않는다.
+- 묶음 하나가 폴더 하나다. 폴더마다 데이터·진행 위치·이벤트를 한 트랜잭션에 저장한다.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from typing import Any, Protocol
+
+from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
+from mailmgr.core.outlook import OutlookUnavailableError, launch_with_retries
+from mailmgr.core.store import BlobStore, Store
+from mailmgr.features.ingestion.adapters.outlook_com import ComFolder
+from mailmgr.features.ingestion.capture import (
+    Captured,
+    Capturer,
+    CopyRef,
+    Outcome,
+    Scan,
+    _rowid,
+    upsert_folder,
+)
+from mailmgr.features.ingestion.pst_job import PST_CAPTURE
+
+COM_CAPTURE = "ingestion.com_capture"
+HOURLY_FETCH_LIMIT = 200
+NIGHTLY_FETCH_LIMIT = 2000
+ITEM_PAUSE_S = 0.05
+SYNC_OVERLAP = timedelta(minutes=2)  # 시계 오차·저장 지연 대비
+
+
+class Mailbox(Protocol):
+    def store_info(self, folder: ComFolder) -> tuple[str, str]: ...
+    def list_items(self, folder: ComFolder, since_utc: datetime | None) -> Iterator[CopyRef]: ...
+    def fetch(self, ref: CopyRef, folder: ComFolder) -> Captured: ...
+
+
+def register_outlook(conn: sqlite3.Connection, mailbox: Mailbox, folders: Sequence[ComFolder]) -> int:
+    """Outlook 메일함을 원천으로, 고른 폴더를 감시 폴더로 등록한다(초기 구축)."""
+    store_id, name = mailbox.store_info(folders[0])
+    row = conn.execute(
+        "SELECT id FROM source WHERE kind = 'outlook' AND store_record_key = ?", (store_id,)
+    ).fetchone()
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO source (kind, store_record_key, display_name) VALUES ('outlook', ?, ?)",
+            (store_id, name),
+        )
+        source_id = _rowid(cur)
+    else:
+        source_id = int(row["id"])
+    for f in folders:
+        upsert_folder(conn, source_id, f.entry_id, f.path)
+    return source_id
+
+
+@dataclass
+class _Session:
+    mailbox: Mailbox
+    close: Callable[[], None]
+
+
+class ComCaptureJob:
+    kind = COM_CAPTURE
+
+    def __init__(
+        self,
+        blobs: BlobStore,
+        open_mailbox: Callable[[], tuple[Mailbox, Callable[[], None]]],
+        *,
+        pause: float = ITEM_PAUSE_S,
+        sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.blobs = blobs
+        self.open_mailbox = open_mailbox
+        self.pause = pause
+        self.sleep = sleep
+        self.now = now
+        self._session: _Session | None = None
+
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def _mailbox(self) -> Mailbox:
+        if self._session is None:
+            mailbox, close = self.open_mailbox()
+            self._session = _Session(mailbox, close)
+        return self._session.mailbox
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        source_id = int(ctx.params["source_id"])
+        full = ctx.params.get("mode", "incremental") == "full"
+        limit = int(ctx.params.get("fetch_limit", NIGHTLY_FETCH_LIMIT if full else HOURLY_FETCH_LIMIT))
+        if cursor is None:
+            src = ctx.conn.execute(
+                "SELECT store_record_key FROM source WHERE id = ?", (source_id,)
+            ).fetchone()
+            folders = [
+                [int(r["id"]), r["folder_key"], src["store_record_key"], r["path"]]
+                for r in ctx.conn.execute(
+                    "SELECT id, folder_key, path FROM folder WHERE source_id = ? AND watched = 1 ORDER BY id",
+                    (source_id,),
+                )
+            ]
+            cursor = {"folders": folders, "fi": 0, "fetched": 0}
+        folders, fi, fetched = cursor["folders"], int(cursor["fi"]), int(cursor["fetched"])
+        if fi >= len(folders):
+            self.close()
+            return BatchResult(cursor=cursor, processed=0, done=True)
+
+        folder_id, entry_id, store_id, path = folders[fi]
+        com_folder = ComFolder(entry_id, store_id, path)
+        mailbox = self._mailbox()
+        cap = Capturer(ctx.conn, self.blobs)
+        scan = Scan(id=ctx.job_id, source_id=source_id, full=full)
+        listed_at = self.now()
+        since = None
+        if not full:
+            row = ctx.conn.execute("SELECT last_sync_utc FROM folder WHERE id = ?", (folder_id,)).fetchone()
+            if row["last_sync_utc"]:
+                since = datetime.fromisoformat(row["last_sync_utc"].replace("Z", "+00:00")) - SYNC_OVERLAP
+
+        processed = 0
+        complete = True
+        for ref in mailbox.list_items(com_folder, since):
+            processed += 1
+            if fetched >= limit and self._needs_fetch(ctx.conn, source_id, ref):
+                complete = False  # 남은 항목은 다음 실행으로
+                continue
+
+            def fetch(ref: CopyRef = ref) -> Captured:
+                nonlocal fetched
+                fetched += 1
+                captured = mailbox.fetch(ref, com_folder)
+                self.sleep(self.pause)
+                return captured
+
+            outcome = ctx.isolate(
+                "capture",
+                f"outlook:{source_id}:{ref.copy_key}",
+                partial(cap.capture, scan, folder_id, ref, fetch),
+            )
+            if outcome is None:
+                complete = False  # 실패한 항목이 있으면 다음 실행에서 다시 본다
+            elif outcome[0] == Outcome.SKIPPED:
+                continue
+
+        if complete:
+            if full:
+                cap.finish_scan(scan, [folder_id])
+            ctx.conn.execute(
+                "UPDATE folder SET last_sync_utc = ? WHERE id = ?",
+                (listed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), folder_id),
+            )
+        done = fi + 1 >= len(folders)
+        if done:
+            ctx.conn.execute(
+                "UPDATE source SET last_scan_at = ?, status = 'active' WHERE id = ?",
+                (listed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), source_id),
+            )
+            self.close()
+        return BatchResult(
+            cursor={"folders": folders, "fi": fi + 1, "fetched": fetched}, processed=processed, done=done
+        )
+
+    @staticmethod
+    def _needs_fetch(conn: sqlite3.Connection, source_id: int, ref: CopyRef) -> bool:
+        """한도를 넘은 뒤에도 원본을 가져오지 않는 항목(이미 아는 사본, 다른 원천의 사본)은 계속 처리한다."""
+        row = conn.execute(
+            "SELECT last_modified_utc FROM mail_copy WHERE source_id = ? AND copy_key = ?",
+            (source_id, ref.copy_key),
+        ).fetchone()
+        if row is not None:
+            return ref.last_modified is not None and ref.last_modified != row["last_modified_utc"]
+        if ref.search_key:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM mail WHERE search_key = ? AND is_restored = 0 LIMIT 1", (ref.search_key,)
+                ).fetchone()
+                is None
+            )
+        return True
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    path: str  # com | pst_fallback | skipped | failed
+    state: JobState | None
+    detail: str = ""
+
+
+def sync_outlook(
+    store: Store,
+    runner: JobRunner,
+    *,
+    source_id: int,
+    mode: str,
+    allow_launch: bool,
+    connect: Callable[[bool], Any],
+    fallback_pst_sources: Sequence[int] = (),
+    sleep: Callable[[float], None] = time.sleep,
+) -> SyncResult:
+    """Outlook 동기화 한 번. ADR-0004의 자동 실행 규칙과 PST 대체 경로를 따른다.
+
+    - 1시간 작업(`allow_launch=False`): Outlook이 꺼져 있으면 띄우지 않고 건너뛴다.
+    - 02:00 작업·"지금 동기화"(`allow_launch=True`): 창 없이 띄우고, 실패하면 15분 간격으로 최대 4회 다시
+      시도한다.
+      모두 실패하면 Outlook 메일함을 복사해 두는 PST(`fallback_pst_sources`)를 읽는다.
+    `connect(launch)`는 열린 세션(닫기 가능한 객체)을 돌려주거나 `OutlookUnavailableError`를 올린다.
+    """
+    try:
+        session = launch_with_retries(lambda: connect(True), sleep=sleep) if allow_launch else connect(False)
+    except OutlookUnavailableError as exc:
+        if not allow_launch:
+            return SyncResult("skipped", None, str(exc))
+        if not fallback_pst_sources:
+            return SyncResult("failed", None, str(exc))
+        states = [runner.run(runner.submit(PST_CAPTURE, {"source_id": s})) for s in fallback_pst_sources]
+        worst = JobState.FAILED if JobState.FAILED in states else JobState.DONE
+        return SyncResult("pst_fallback", worst, str(exc))
+    handler = runner.handlers[COM_CAPTURE]
+    if not isinstance(handler, ComCaptureJob):
+        raise TypeError("COM 수집 처리기가 등록되지 않았다")
+    handler.open_mailbox = lambda: (session.mailbox(), session.close)
+    job = runner.submit(COM_CAPTURE, {"source_id": source_id, "mode": mode})
+    try:
+        state = runner.run(job)
+    finally:
+        handler.close()
+    return SyncResult("com", state)

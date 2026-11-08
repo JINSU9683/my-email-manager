@@ -28,7 +28,7 @@
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="notice"><span class="badge badge-progress">설계 확정 · 공용 핵심 기본 구현</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 패키지 구조, 127.0.0.1 전용 웹 서버, 화면 셸, 모듈 경계 검사와 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이)의 기본이 만들어져 있고 기능 모듈은 아직 구현 전입니다.</p>
+      <p class="notice"><span class="badge badge-progress">설계 확정 · 수집·정규화 기본 구현</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 패키지 구조, 127.0.0.1 전용 웹 서버, 화면 셸, 모듈 경계 검사와 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리)과 수집·정규화(PST·COM 수집, 사본 통합, 스레드, 인용 분리, 메일별 Markdown)의 기본이 만들어져 있습니다. 나머지 기능 모듈은 아직 구현 전입니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
         <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
@@ -307,7 +307,7 @@
           <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획, PoC 결과, P0 설계 문서)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
           <tr><td>프로젝트 골격(패키지 구조, 로컬 웹 서버, 화면 셸, 검사 도구)</td><td><span class="badge badge-done">완료</span></td><td>P0 2단계</td></tr>
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트)</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 3단계 기본 구현. 작업 스케줄러 등록·GPU 순서는 이후</td></tr>
-          <tr><td>수집·정규화</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
+          <tr><td>수집·정규화</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 4단계 기본 구현. 범주 기록·작업 스케줄러 연결은 이후</td></tr>
           <tr><td>선별(등재 판정·판단 요청)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
           <tr><td>첨부 처리</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
           <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-planned">계획</span></td><td>P0부터 단계별</td></tr>

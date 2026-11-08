@@ -1,0 +1,176 @@
+"""수집 모듈이 소유한 표(데이터 모델 문서의 원본층·정규화층)."""
+
+from __future__ import annotations
+
+from mailmgr.core.store.db import Migration
+
+INGESTION_MIGRATIONS = [
+    Migration(
+        namespace="ingestion",
+        version=1,
+        sql="""
+CREATE TABLE source (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('pst', 'outlook')),
+    path TEXT,
+    store_record_key TEXT,
+    display_name TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_locked', 'unregistered')),
+    file_size INTEGER,
+    file_mtime TEXT,
+    last_scan_at TEXT,
+    UNIQUE (kind, store_record_key)
+);
+
+CREATE TABLE folder (
+    id INTEGER PRIMARY KEY,
+    source_id INTEGER NOT NULL REFERENCES source(id),
+    path TEXT NOT NULL,
+    folder_key TEXT NOT NULL,               -- PST 폴더 NID 또는 Outlook 폴더 EntryID
+    watched INTEGER NOT NULL DEFAULT 1,
+    last_sync_utc TEXT,
+    UNIQUE (source_id, folder_key)
+);
+
+CREATE TABLE raw_object (
+    id INTEGER PRIMARY KEY,
+    blob_hash TEXT NOT NULL UNIQUE,
+    format TEXT NOT NULL CHECK (format IN ('msg', 'pst_props')),
+    size INTEGER NOT NULL,
+    captured_at TEXT NOT NULL
+);
+
+CREATE TABLE mail (
+    id INTEGER PRIMARY KEY,
+    search_key TEXT,
+    internet_message_id TEXT,
+    fallback_key TEXT,
+    canonical_raw_id INTEGER REFERENCES raw_object(id),
+    subject TEXT,
+    sender_name TEXT,
+    sender_address TEXT,
+    sent_at TEXT,
+    received_at TEXT,
+    conversation_index TEXT,
+    conversation_topic TEXT,
+    in_reply_to TEXT,
+    references_header TEXT,
+    message_class TEXT,
+    is_restored INTEGER NOT NULL DEFAULT 0,
+    embedded_in_attachment_id INTEGER REFERENCES attachment(id),
+    restored_key TEXT UNIQUE,               -- 복원된 메일: 머리 블록과 본문으로 만든 키
+    created_at TEXT NOT NULL
+);
+CREATE INDEX mail_search_key ON mail(search_key);
+CREATE INDEX mail_message_id ON mail(internet_message_id);
+CREATE INDEX mail_fallback_key ON mail(fallback_key);
+CREATE INDEX mail_conversation_index ON mail(conversation_index);
+CREATE INDEX mail_sender_sent ON mail(sender_address, sent_at);
+
+CREATE TABLE mail_copy (
+    id INTEGER PRIMARY KEY,
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    source_id INTEGER NOT NULL REFERENCES source(id),
+    folder_id INTEGER REFERENCES folder(id),
+    copy_key TEXT NOT NULL,                 -- 같은 원천 안의 사본 키: PST NID 또는 EntryID(16진)
+    nid INTEGER,
+    entry_id TEXT,
+    raw_id INTEGER REFERENCES raw_object(id),
+    match_basis TEXT NOT NULL CHECK (match_basis IN ('new', 'search_key', 'message_id', 'fallback')),
+    last_modified_utc TEXT,
+    status TEXT NOT NULL DEFAULT 'present'
+        CHECK (status IN ('present', 'removed_from_mailbox', 'source_unregistered')),
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_seen_scan INTEGER,                 -- 이 사본을 마지막으로 본 수집 작업 번호
+    read INTEGER,
+    flag_status INTEGER,
+    categories TEXT,
+    UNIQUE (source_id, copy_key)
+);
+CREATE INDEX mail_copy_mail ON mail_copy(mail_id);
+
+CREATE TABLE recipient (
+    id INTEGER PRIMARY KEY,
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('to', 'cc', 'bcc')),
+    name TEXT,
+    address TEXT
+);
+CREATE INDEX recipient_mail ON recipient(mail_id);
+
+CREATE TABLE attachment (
+    id INTEGER PRIMARY KEY,
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    ordinal INTEGER NOT NULL,
+    filename TEXT,
+    mime TEXT,
+    content_id TEXT,
+    size INTEGER,
+    blob_hash TEXT,
+    method TEXT NOT NULL CHECK (method IN ('file', 'embedded_msg', 'ole')),
+    is_inline INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (mail_id, ordinal)
+);
+
+-- 정규화층 --------------------------------------------------------------------------------
+
+CREATE TABLE thread (
+    id INTEGER PRIMARY KEY,
+    conversation_key TEXT,
+    title TEXT,
+    first_at TEXT,
+    last_at TEXT,
+    derived_from_thread_id INTEGER REFERENCES thread(id),
+    derived_from_mail_id INTEGER REFERENCES mail(id)
+);
+CREATE INDEX thread_conversation_key ON thread(conversation_key);
+
+CREATE TABLE thread_member (
+    mail_id INTEGER PRIMARY KEY REFERENCES mail(id),
+    thread_id INTEGER NOT NULL REFERENCES thread(id),
+    parent_mail_id INTEGER REFERENCES mail(id),
+    link_basis TEXT NOT NULL
+        CHECK (link_basis IN ('new', 'conversation_index', 'in_reply_to', 'references', 'root', 'quote')),
+    depth INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX thread_member_thread ON thread_member(thread_id);
+CREATE INDEX thread_member_parent ON thread_member(parent_mail_id);
+
+CREATE TABLE mail_body (
+    mail_id INTEGER PRIMARY KEY REFERENCES mail(id),
+    body_source TEXT NOT NULL CHECK (body_source IN ('html', 'rtf_html', 'rtf_text', 'rtf_pure', 'plain',
+    'none', 'quote')),
+    new_body_md TEXT NOT NULL,
+    normalizer_version INTEGER NOT NULL
+);
+
+CREATE TABLE body_block (
+    id INTEGER PRIMARY KEY,
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('new', 'quote')),
+    text_md TEXT NOT NULL,
+    quoted_mail_id INTEGER REFERENCES mail(id),
+    quote_header TEXT,
+    UNIQUE (mail_id, seq)
+);
+
+CREATE TABLE body_image (
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    seq INTEGER NOT NULL,
+    blob_hash TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('cid', 'rtf_pict', 'attachment')),
+    PRIMARY KEY (mail_id, seq)
+);
+
+CREATE TABLE subject_hint (
+    thread_id INTEGER NOT NULL REFERENCES thread(id),
+    candidate_thread_id INTEGER NOT NULL REFERENCES thread(id),
+    score REAL NOT NULL,
+    PRIMARY KEY (thread_id, candidate_thread_id)
+);
+""",
+    )
+]

@@ -15,7 +15,7 @@ last_verified: 2026-11-08
 |---|---|---|---|
 | mail-parser-reply | 텍스트 인용 분리(한국어 규칙 포함, 작성자 미검증 표시) | MIT | [GitHub](https://github.com/alfonsrv/mail-parser-reply) |
 | talon, quotequail | Outlook HTML 인용 구조 판별 로직 참고 | Apache-2.0, MIT | [talon](https://github.com/mailgun/talon), [quotequail](https://github.com/closeio/quotequail) |
-| datasketch | MinHash 기반 근사 중복 탐지 | MIT | [GitHub](https://github.com/ekzhu/datasketch) |
+| datasketch | MinHash 기반 근사 중복 탐지(현재 미사용: 후보가 같은 대화로 좁혀져 정확한 유사도로 충분) | MIT | [GitHub](https://github.com/ekzhu/datasketch) |
 | BeautifulSoup4 + lxml | 메일 HTML 구조 읽기(인용 분리, 정리) | MIT, BSD-3-Clause | [BeautifulSoup](https://www.crummy.com/software/BeautifulSoup/), [lxml](https://lxml.de/) |
 | markdownify | HTML 조각을 Markdown으로 변환 | MIT | [GitHub](https://github.com/matthewwithanm/python-markdownify) |
 

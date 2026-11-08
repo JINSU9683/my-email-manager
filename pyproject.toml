@@ -4,11 +4,20 @@ version = "0.1.0"
 description = "Outlook 메일을 로컬에서 수집·정규화해 검색·질의응답·요약·회신 초안을 돕는 1인용 이메일 매니저"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "beautifulsoup4>=4.12",
+    "compressed-rtf>=1.0.6",
     "fastapi>=0.115",
     "langchain-anthropic>=1.0",
     "langchain-core>=1.0",
     "langchain-openai>=1.0",
+    "lark>=1.2",
+    "libpff-python>=20231205",
+    "lxml>=5.3",
+    "markdownify>=0.14",
+    "olefile>=0.47",
     "pywin32>=308 ; sys_platform == 'win32'",
+    "rtfde>=0.1",
+    "striprtf>=0.0.26",
     "uvicorn>=0.32",
 ]
 

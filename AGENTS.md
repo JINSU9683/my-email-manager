@@ -36,7 +36,7 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 - 설치: `uv sync`(Python 3.12, `uv.lock` 해시 고정), `cd web && npm ci`(`package-lock.json` 고정)
 - 실행: `uv run mailmgr serve` → http://127.0.0.1:8765 (빌드한 화면 포함)
 - 화면 개발: `uv run mailmgr serve --dev`와 `cd web && npm run dev`를 함께 띄우고 http://127.0.0.1:5173
-- 테스트: `uv run pytest`
+- 테스트: `uv run pytest` (실제 Outlook 시험은 사본 PST만 붙이며 `MAILMGR_TEST_OUTLOOK=1`일 때만 돈다)
 - lint: `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `cd web && npm run lint`
 - type-check: `uv run mypy`, `cd web && npm run typecheck`
 - 화면 빌드: `cd web && npm run build`

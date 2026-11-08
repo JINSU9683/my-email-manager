@@ -1,0 +1,259 @@
+"""속성 묶음: PST·.msg 두 원천을 같은 내부 표현으로 읽는다(데이터 모델 문서).
+
+MAPI 속성은 (속성 ID, 자료형, 원래 바이트)로 그대로 보관한다. 값 해석은 읽을 때 한다.
+원본층 조건(그대로 보관, 해시 검증)을 지키려고 바이트를 바꾸지 않는다.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import struct
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+# 자료형
+PT_LONG = 0x0003
+PT_BOOLEAN = 0x000B
+PT_STRING8 = 0x001E
+PT_UNICODE = 0x001F
+PT_SYSTIME = 0x0040
+PT_BINARY = 0x0102
+
+# 메시지 속성 ID
+PR_MESSAGE_CLASS = 0x001A
+PR_SUBJECT = 0x0037
+PR_CLIENT_SUBMIT_TIME = 0x0039
+PR_SENT_REPRESENTING_NAME = 0x0042
+PR_SENT_REPRESENTING_EMAIL = 0x0065
+PR_CONVERSATION_TOPIC = 0x0070
+PR_CONVERSATION_INDEX = 0x0071
+PR_TRANSPORT_HEADERS = 0x007D
+PR_SENDER_NAME = 0x0C1A
+PR_SENDER_ADDRTYPE = 0x0C1E
+PR_SENDER_EMAIL = 0x0C1F
+PR_MESSAGE_DELIVERY_TIME = 0x0E06
+PR_MESSAGE_FLAGS = 0x0E07
+PR_BODY = 0x1000
+PR_RTF_COMPRESSED = 0x1009
+PR_HTML = 0x1013
+PR_INTERNET_MESSAGE_ID = 0x1035
+PR_INTERNET_REFERENCES = 0x1039
+PR_IN_REPLY_TO = 0x1042
+PR_FLAG_STATUS = 0x1090
+PR_LAST_MODIFICATION_TIME = 0x3008
+PR_SEARCH_KEY = 0x300B
+PR_INTERNET_CPID = 0x3FDE
+PR_MESSAGE_CODEPAGE = 0x3FFD
+PR_SENDER_SMTP = 0x5D01
+
+# 받는 사람
+PR_RECIPIENT_TYPE = 0x0C15
+PR_DISPLAY_NAME = 0x3001
+PR_ADDRTYPE = 0x3002
+PR_EMAIL_ADDRESS = 0x3003
+PR_SMTP_ADDRESS = 0x39FE
+RECIPIENT_KIND = {1: "to", 2: "cc", 3: "bcc"}
+
+# 첨부
+PR_ATTACH_DATA_BIN = 0x3701
+PR_ATTACH_FILENAME = 0x3704
+PR_ATTACH_METHOD = 0x3705
+PR_ATTACH_LONG_FILENAME = 0x3707
+PR_ATTACH_MIME_TAG = 0x370E
+PR_ATTACH_CONTENT_ID = 0x3712
+PR_ATTACHMENT_HIDDEN = 0x7FFE
+ATTACH_BY_VALUE = 1
+ATTACH_EMBEDDED_MSG = 5
+ATTACH_OLE = 6
+
+MSGFLAG_READ = 0x0001
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
+
+# 문자셋 이름 → Python 코덱. ks_c_5601-1987은 euc_kr가 아니라 cp949로 읽어야 한글이 깨지지 않는다.
+_CHARSET_ALIASES = {"ks_c_5601-1987": "cp949", "ks_c_5601": "cp949", "euc-kr": "cp949", "euc_kr": "cp949"}
+
+
+def codec_for_charset(name: str | None, default: str = "utf-8") -> str:
+    if not name:
+        return default
+    return _CHARSET_ALIASES.get(name.strip().lower(), name.strip().lower())
+
+
+def codec_for_codepage(cp: int | None, default: str = "cp949") -> str:
+    if cp is None:
+        return default
+    if cp in (949, 51949):
+        return "cp949"
+    if cp == 65001:
+        return "utf-8"
+    if cp == 20127:
+        return "ascii"
+    return f"cp{cp}"
+
+
+@dataclass(frozen=True)
+class Prop:
+    ptype: int
+    data: bytes
+
+
+@dataclass
+class AttachmentBag:
+    props: dict[int, Prop]
+    blob_hash: str | None = None  # 첨부 바이트는 원본 파일 보관소에 따로 둔다
+    size: int = 0
+    embedded: MessageBag | None = None  # 첨부 방식 5: 첨부 안의 메일
+
+
+@dataclass
+class MessageBag:
+    props: dict[int, Prop]
+    recipients: list[dict[int, Prop]] = field(default_factory=list)
+    attachments: list[AttachmentBag] = field(default_factory=list)
+
+    # --- 값 읽기 -------------------------------------------------------------------------
+    def raw(self, tag: int) -> bytes | None:
+        return _raw(self.props, tag)
+
+    def text(self, tag: int) -> str | None:
+        return _text(self.props, tag, self.string8_codec)
+
+    def subject(self) -> str | None:
+        """제목. PST의 PR_SUBJECT는 앞에 \x01과 접두 길이 문자 한 개가 붙을 수 있어 뗀다."""
+        value = self.text(PR_SUBJECT)
+        if value and value[0] == "" and len(value) >= 2:
+            value = value[2:]
+        return value or None
+
+    def integer(self, tag: int) -> int | None:
+        return _int(self.props, tag)
+
+    def time(self, tag: int) -> datetime | None:
+        return _time(self.props, tag)
+
+    @property
+    def string8_codec(self) -> str:
+        return codec_for_codepage(_int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID))
+
+    def recipient_list(self) -> list[tuple[str, str | None, str | None]]:
+        """(종류 to·cc·bcc, 이름, 주소). 주소는 SMTP 주소를 우선한다."""
+        out: list[tuple[str, str | None, str | None]] = []
+        for r in self.recipients:
+            kind = RECIPIENT_KIND.get(_int(r, PR_RECIPIENT_TYPE) or 1, "to")
+            name = _text(r, PR_DISPLAY_NAME, self.string8_codec)
+            addr = _text(r, PR_SMTP_ADDRESS, self.string8_codec)
+            if not addr and (_text(r, PR_ADDRTYPE, self.string8_codec) or "").upper() == "SMTP":
+                addr = _text(r, PR_EMAIL_ADDRESS, self.string8_codec)
+            out.append((kind, name, addr or _text(r, PR_EMAIL_ADDRESS, self.string8_codec)))
+        return out
+
+    def sender(self) -> tuple[str | None, str | None]:
+        name = self.text(PR_SENDER_NAME) or self.text(PR_SENT_REPRESENTING_NAME)
+        addr = self.text(PR_SENDER_SMTP)
+        if not addr and (self.text(PR_SENDER_ADDRTYPE) or "").upper() == "SMTP":
+            addr = self.text(PR_SENDER_EMAIL)
+        return name, addr or self.text(PR_SENDER_EMAIL) or self.text(PR_SENT_REPRESENTING_EMAIL)
+
+    # --- 직렬화(원본층의 PST 속성 묶음 파일) -----------------------------------------------
+    def to_bytes(self) -> bytes:
+        """같은 입력이면 같은 바이트(해시가 같아야 원본 파일이 한 번만 저장된다)."""
+        body = json.dumps(_bag_to_json(self), sort_keys=True, separators=(",", ":")).encode()
+        return gzip.compress(body, mtime=0)
+
+    @staticmethod
+    def from_bytes(data: bytes) -> MessageBag:
+        return _bag_from_json(json.loads(gzip.decompress(data)))
+
+
+def attachment_text(att: AttachmentBag, tag: int, codec: str = "cp949") -> str | None:
+    return _text(att.props, tag, codec)
+
+
+def attachment_int(att: AttachmentBag, tag: int) -> int | None:
+    return _int(att.props, tag)
+
+
+def _raw(props: dict[int, Prop], tag: int) -> bytes | None:
+    p = props.get(tag)
+    return p.data if p is not None and p.data else None
+
+
+def _text(props: dict[int, Prop], tag: int, string8_codec: str) -> str | None:
+    p = props.get(tag)
+    if p is None or not p.data:
+        return None
+    if p.ptype == PT_UNICODE:
+        value = p.data.decode("utf-16-le", errors="replace")
+    elif p.ptype == PT_STRING8:
+        value = p.data.decode(string8_codec, errors="replace")
+    else:
+        return None
+    return value.rstrip("\x00") or None
+
+
+def _int(props: dict[int, Prop], tag: int) -> int | None:
+    p = props.get(tag)
+    if p is None or p.ptype not in (PT_LONG, PT_BOOLEAN) or len(p.data) < 1:
+        return None
+    data = p.data[:4].ljust(4, b"\x00")
+    return int(struct.unpack("<i", data)[0])
+
+
+def _time(props: dict[int, Prop], tag: int) -> datetime | None:
+    p = props.get(tag)
+    if p is None or p.ptype != PT_SYSTIME or len(p.data) < 8:
+        return None
+    ticks = struct.unpack("<Q", p.data[:8])[0]
+    if ticks == 0:
+        return None
+    return (_FILETIME_EPOCH + timedelta(microseconds=ticks // 10)).replace(microsecond=0)
+
+
+def _props_to_json(props: dict[int, Prop]) -> list[list[Any]]:
+    return [[tag, p.ptype, base64.b64encode(p.data).decode()] for tag, p in sorted(props.items())]
+
+
+def _props_from_json(items: list[list[Any]]) -> dict[int, Prop]:
+    return {int(t): Prop(int(pt), base64.b64decode(d)) for t, pt, d in items}
+
+
+def _bag_to_json(bag: MessageBag) -> dict[str, Any]:
+    return {
+        "format": 1,
+        "props": _props_to_json(bag.props),
+        "recipients": [_props_to_json(r) for r in bag.recipients],
+        "attachments": [
+            {
+                "props": _props_to_json(a.props),
+                "blob_hash": a.blob_hash,
+                "size": a.size,
+                "embedded": _bag_to_json(a.embedded) if a.embedded else None,
+            }
+            for a in bag.attachments
+        ],
+    }
+
+
+def _bag_from_json(d: dict[str, Any]) -> MessageBag:
+    return MessageBag(
+        props=_props_from_json(d["props"]),
+        recipients=[_props_from_json(r) for r in d["recipients"]],
+        attachments=[
+            AttachmentBag(
+                props=_props_from_json(a["props"]),
+                blob_hash=a["blob_hash"],
+                size=a["size"],
+                embedded=_bag_from_json(a["embedded"]) if a["embedded"] else None,
+            )
+            for a in d["attachments"]
+        ],
+    )
+
+
+def iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")

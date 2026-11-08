@@ -114,8 +114,22 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 - 실행 여부를 확인하고, 앱이 띄웠는지 기록한다.
 - 기동 직후 `RPC_E_SERVERCALL_RETRYLATER`·`RPC_E_CALL_REJECTED`와 동적 디스패치의 `AttributeError`를 재시도한다(PoC-3).
 - 5분 응답 제한, 15분 간격 최대 4회 재시도.
-- 종료는 앱이 띄웠고 열린 창(Explorer)이 0개일 때만 한다.
+- 종료는 앱이 띄웠고 열린 창(Explorer·Inspector)이 0개일 때만 한다.
+- 붙기만 하는 연결(`attach`, 1시간 작업)과 필요하면 띄우는 연결(`launch`, 02:00 작업·"지금 동기화")을 나눈다.
 - COM 호출은 한 스레드(STA)에서만 한다.
+
+### 수집 모듈 안쪽 (`features.ingestion`)
+
+| 파일 | 담는 것 |
+|---|---|
+| `domain/props.py` | 속성 묶음(MAPI 속성 ID·자료형·원래 바이트)과 값 해석, PST 속성 묶음 직렬화 |
+| `domain/quotes.py`, `domain/threads.py` | 인용 머리 블록·텍스트 인용 분리·끼워 넣은 답변 판별, 스레드 키 규칙 |
+| `adapters/pst.py`, `adapters/msg_file.py`, `adapters/outlook_com.py` | pypff, olefile(`.msg`), Outlook COM(GetTable·SaveAs) |
+| `capture.py` | 원본 확보: 메일 식별, 사본 통합, 이동·사라짐 판단 |
+| `body.py`, `html.py` | 본문 추출(HTML·RTF), HTML 정리·인용 분리·Markdown 변환 |
+| `normalize.py` | 정규화 작업: 본문 블록, 인용 원본 매칭·복원된 메일, 스레드 재계산 |
+| `okf.py` | 메일별 OKF Markdown과 목록 문서 |
+| `pst_job.py`, `com_job.py` | PST 적재 작업, COM 수집 작업과 동기화 흐름(자동 실행·재시도·PST 대체) |
 
 ### 포트 (`core.ports`)
 

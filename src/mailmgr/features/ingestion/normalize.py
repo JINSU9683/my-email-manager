@@ -1,0 +1,650 @@
+"""정규화: 원본층에서 본문·인용·스레드를 만든다(수집 설계 문서 "정규화 작업").
+
+- 규칙만으로 만든다(LLM 없음). 같은 원본이면 같은 결과다. 다시 돌리면 그 메일의 정규화층 행을 지우고 새로
+  쓴다.
+- 스레드는 메일을 정규화할 때마다 그 메일과 이어진 대화 묶음 전체를 다시 계산한다. 그래서 부모보다 자식이
+  먼저 들어와도, 처리 순서가 달라도 같은 메일 집합이면 같은 스레드가 나온다.
+- 인용 블록은 머리 블록(보낸 사람·날짜·제목)으로 저장된 원본을 찾고, 없으면 본문 유사도로 찾는다.
+  그래도 없으면 복원된 메일을 만든다. 같은 인용이 여러 회신에 반복돼도 복원된 메일은 하나다.
+- 원본을 찾은 인용 블록 안에서 원본에 없는 줄 묶음은 끼워 넣은 답변으로 보고 새 본문으로 옮긴다.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, tzinfo
+from functools import partial
+from typing import Any
+
+from bs4 import BeautifulSoup, Tag
+
+from mailmgr.core.events import (
+    MAIL_CAPTURED,
+    MAIL_NORMALIZED,
+    MAIL_PURGED,
+    advance,
+    cursor_of,
+    fetch,
+    publish,
+)
+from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.store import BlobStore, now_utc
+from mailmgr.features.ingestion.adapters.msg_file import parse_msg
+from mailmgr.features.ingestion.body import PICT_TOKEN_RE, Body, extract_body
+from mailmgr.features.ingestion.domain.props import MessageBag, iso_utc
+from mailmgr.features.ingestion.domain.quotes import (
+    QuoteHeader,
+    Segment,
+    interleaved_lines,
+    is_forward_subject,
+    normalize_subject,
+    similarity,
+    strip_reply_prefix,
+)
+from mailmgr.features.ingestion.domain.threads import (
+    conversation_key,
+    opens_conversation,
+    parent_index,
+    references,
+)
+from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
+
+NORMALIZER_VERSION = 1
+NORMALIZE = "ingestion.normalize"
+SUBSCRIBER = "ingestion.normalize"
+QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
+SIMILARITY_THRESHOLD = 0.6
+
+
+@dataclass
+class Block:
+    kind: str
+    text: str
+    quoted_mail_id: int | None = None
+    header: QuoteHeader | None = None
+
+
+class Normalizer:
+    def __init__(self, conn: sqlite3.Connection, blobs: BlobStore, local_tz: tzinfo | None = None) -> None:
+        self.conn = conn
+        self.blobs = blobs
+        self.local_tz = local_tz
+        self._new_text_cache: dict[int, str] = {}
+
+    # --- 공개 -------------------------------------------------------------------------------
+    def normalize(self, mail_id: int) -> None:
+        mail = self._mail(mail_id)
+        if mail is None or mail["is_restored"]:
+            return
+        body = extract_body(self.load_bag(mail))
+        images: list[tuple[str, str]] = []  # (blob_hash, origin) 본문 순서
+        segments = self._segments(mail_id, body, images)
+
+        for t in ("body_block", "body_image", "mail_body"):
+            self.conn.execute(f"DELETE FROM {t} WHERE mail_id = ?", (mail_id,))  # noqa: S608
+        self.rebuild_threads(mail)
+        blocks = self._resolve_quotes(mail, segments)
+        new_md = "\n\n".join(b.text for b in blocks if b.kind == "new" and b.text).strip()
+        self.conn.execute(
+            "INSERT INTO mail_body (mail_id, body_source, new_body_md, normalizer_version) VALUES (?, ?, ?, "
+            "?)",
+            (mail_id, body.source, new_md, NORMALIZER_VERSION),
+        )
+        self._new_text_cache[mail_id] = new_md
+        for seq, b in enumerate(blocks):
+            self.conn.execute(
+                "INSERT INTO body_block (mail_id, seq, kind, text_md, quoted_mail_id, quote_header)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (mail_id, seq, b.kind, b.text, b.quoted_mail_id, b.header.raw if b.header else None),
+            )
+        for seq, (digest, origin) in enumerate(images):
+            self.conn.execute(
+                "INSERT INTO body_image (mail_id, seq, blob_hash, origin) VALUES (?, ?, ?, ?)",
+                (mail_id, seq, digest, origin),
+            )
+        self._place_restored(mail_id, blocks)
+        self._adopt_restored(mail)
+        publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
+
+    def load_bag(self, mail: sqlite3.Row) -> MessageBag:
+        if mail["canonical_raw_id"] is not None:
+            raw = self.conn.execute(
+                "SELECT blob_hash, format FROM raw_object WHERE id = ?", (mail["canonical_raw_id"],)
+            ).fetchone()
+            data = self.blobs.read(raw["blob_hash"])
+            if raw["format"] == "msg":
+                return parse_msg(data)[0]
+            return MessageBag.from_bytes(data)
+        if mail["embedded_in_attachment_id"] is not None:
+            att = self.conn.execute(
+                "SELECT mail_id, ordinal FROM attachment WHERE id = ?", (mail["embedded_in_attachment_id"],)
+            ).fetchone()
+            parent_mail = self._mail(int(att["mail_id"]))
+            if parent_mail is None:
+                raise ValueError(f"첨부의 부모 메일이 없다: 메일 {mail['id']}")
+            embedded: MessageBag | None = self.load_bag(parent_mail).attachments[int(att["ordinal"])].embedded
+            if embedded is None:
+                raise ValueError(f"첨부 안의 메일을 찾지 못했다: 메일 {mail['id']}")
+            return embedded
+        raise ValueError(f"원본이 없는 메일: {mail['id']}")
+
+    # --- 본문 조각 ---------------------------------------------------------------------------
+    def _segments(self, mail_id: int, body: Body, images: list[tuple[str, str]]) -> list[Segment]:
+        if body.html is not None:
+            cid_map = {
+                (r["content_id"] or "").strip("<>").lower(): r["blob_hash"]
+                for r in self.conn.execute(
+                    "SELECT content_id, blob_hash FROM attachment WHERE mail_id = ? AND content_id IS NOT "
+                    "NULL",
+                    (mail_id,),
+                )
+                if r["blob_hash"]
+            }
+
+            def image_ref(src: str) -> str | None:
+                if not src.lower().startswith("cid:"):
+                    return None  # 원격 이미지는 불러오지도 남기지도 않는다
+                digest = cid_map.get(src[4:].strip("<>").lower())
+                if digest:
+                    images.append((digest, "cid"))
+                return digest
+
+            def to_md(node: Tag | BeautifulSoup) -> str:
+                return markdown_of(node, image_ref)
+
+            return split_html(body.html, to_md)
+
+        segments = segments_of_text(body.text or "")
+        if not body.picts:
+            return segments
+        hashes = [self.blobs.put(p) for p in body.picts]
+
+        def put_image(m: Any) -> str:
+            digest = hashes[int(m.group(1))]
+            images.append((digest, "rtf_pict"))
+            return f"![이미지](img:{digest})"
+
+        return [Segment(s.kind, PICT_TOKEN_RE.sub(put_image, s.text), s.header) for s in segments]
+
+    # --- 인용 --------------------------------------------------------------------------------
+    def _resolve_quotes(self, mail: sqlite3.Row, segments: list[Segment]) -> list[Block]:
+        blocks: list[Block] = []
+        for seg in segments:
+            if seg.kind == "new":
+                blocks.append(Block("new", seg.text))
+                continue
+            original = self._find_original(mail, seg)
+            if original is None:
+                blocks.append(Block("quote", seg.text, self._restored_mail(seg), seg.header))
+                continue
+            # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
+            lines = seg.text.splitlines()
+            ranges = interleaved_lines(seg.text, self._new_text(original))
+            if not ranges:
+                blocks.append(Block("quote", seg.text, original, seg.header))
+                continue
+            keep = [True] * len(lines)
+            for a, b in ranges:
+                for i in range(a, b):
+                    keep[i] = False
+            kept = "\n".join(x for x, k in zip(lines, keep, strict=True) if k)
+            blocks.append(Block("quote", kept, original, seg.header))
+            for a, b in ranges:
+                blocks.append(Block("new", "\n".join(lines[a:b]).strip()))
+        return blocks
+
+    def _find_original(self, mail: sqlite3.Row, seg: Segment) -> int | None:
+        h = seg.header
+        if h is not None and h.sent_local is not None and (h.sender_address or h.sender_name):
+            sent = self._to_utc(h.sent_local)
+            rows = self.conn.execute(
+                "SELECT id, subject, sent_at FROM mail"
+                " WHERE is_restored = 0 AND id != ? AND sent_at IS NOT NULL"
+                " AND abs(julianday(sent_at) - julianday(?)) * 86400 <= ?"
+                " AND (lower(sender_address) = lower(?) OR (? IS NULL AND sender_name = ?))",
+                (mail["id"], sent, QUOTE_TIME_WINDOW_S, h.sender_address, h.sender_address, h.sender_name),
+            ).fetchall()
+            want = normalize_subject(h.subject)
+            hits = [r for r in rows if not want or normalize_subject(r["subject"]) == want]
+            if hits:
+                best = min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))
+                return int(best["id"])
+        # 머리 블록으로 못 찾으면 같은 대화 키의 메일과 본문 유사도로 찾는다
+        key = conversation_key(mail["conversation_index"])
+        if key is None or not seg.text.strip():
+            return None
+        best_id, best_score = None, 0.0
+        for r in self.conn.execute(
+            "SELECT id FROM mail WHERE is_restored = 0 AND id != ? AND substr(conversation_index, 13, 32) = ?"
+            " ORDER BY id",
+            (mail["id"], key),
+        ):
+            score = similarity(seg.text, self._new_text(int(r["id"])))
+            if score > best_score:
+                best_id, best_score = int(r["id"]), score
+        return best_id if best_score >= SIMILARITY_THRESHOLD else None
+
+    def _new_text(self, mail_id: int) -> str:
+        """다른 메일의 새 본문(인용 제외). 정규화 순서와 상관없게 원본에서 계산한다."""
+        if mail_id in self._new_text_cache:
+            return self._new_text_cache[mail_id]
+        mail = self._mail(mail_id)
+        text = ""
+        row = self.conn.execute(
+            "SELECT new_body_md, normalizer_version FROM mail_body WHERE mail_id = ?", (mail_id,)
+        ).fetchone()
+        restored = bool(mail["is_restored"]) if mail is not None else False
+        if row is not None and (row["normalizer_version"] == NORMALIZER_VERSION or restored):
+            text = row["new_body_md"]  # 이미 정규화된 메일은 저장된 새 본문을 쓴다
+        elif mail is not None and not restored:
+            segs = self._segments(mail_id, extract_body(self.load_bag(mail)), [])
+            text = "\n\n".join(s.text for s in segs if s.kind == "new")
+        self._new_text_cache[mail_id] = text
+        return text
+
+    def _restored_mail(self, seg: Segment) -> int:
+        h = seg.header or QuoteHeader(raw="")
+        sent = self._to_utc(h.sent_local) if h.sent_local else None
+        key_src = "\x1f".join(
+            [
+                (h.sender_address or h.sender_name or ""),
+                sent or "",
+                normalize_subject(h.subject),
+                seg.text.strip(),
+            ]
+        )
+        key = hashlib.sha256(key_src.encode()).hexdigest()
+        row = self.conn.execute("SELECT id FROM mail WHERE restored_key = ?", (key,)).fetchone()
+        if row is not None:
+            return int(row["id"])
+        cur = self.conn.execute(
+            "INSERT INTO mail (subject, sender_name, sender_address, sent_at, is_restored, restored_key, "
+            "created_at)"
+            " VALUES (?, ?, ?, ?, 1, ?, ?)",
+            (h.subject, h.sender_name, h.sender_address, sent, key, now_utc()),
+        )
+        mail_id = _rowid(cur)
+        self.conn.execute(
+            "INSERT INTO mail_body (mail_id, body_source, new_body_md, normalizer_version) VALUES (?, "
+            "'quote', ?, ?)",
+            (mail_id, seg.text, NORMALIZER_VERSION),
+        )
+        self.conn.execute(
+            "INSERT INTO body_block (mail_id, seq, kind, text_md) VALUES (?, 0, 'new', ?)",
+            (mail_id, seg.text),
+        )
+        publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
+        return mail_id
+
+    def _place_restored(self, mail_id: int, blocks: list[Block]) -> None:
+        """복원된 메일을 스레드의 조상 자리에 둔다: 인용 순서상 다음(더 오래된) 인용의 메일이 부모다."""
+        member = self._member(mail_id)
+        chain = [b.quoted_mail_id for b in blocks if b.kind == "quote" and b.quoted_mail_id is not None]
+        placed = False
+        for i, qid in enumerate(chain):
+            if not self.conn.execute("SELECT is_restored FROM mail WHERE id = ?", (qid,)).fetchone()[0]:
+                continue
+            if self._member(qid) is not None:
+                continue
+            parent = chain[i + 1] if i + 1 < len(chain) else None
+            self._insert_member(qid, int(member["thread_id"]), parent, "quote")  # type: ignore[index]
+            placed = True
+        if placed and member is not None:
+            self._recompute_thread(int(member["thread_id"]))
+
+    def _adopt_restored(self, mail: sqlite3.Row) -> None:
+        """늦게 들어온 원본: 이 메일과 머리가 맞는 복원된 메일을 이 메일로 바꾼다."""
+        if mail["sent_at"] is None:
+            return
+        rows = self.conn.execute(
+            "SELECT id, subject FROM mail WHERE is_restored = 1 AND sent_at IS NOT NULL"
+            " AND abs(julianday(sent_at) - julianday(?)) * 86400 <= ?"
+            " AND (lower(sender_address) = lower(?) OR (sender_address IS NULL AND sender_name = ?))",
+            (mail["sent_at"], QUOTE_TIME_WINDOW_S, mail["sender_address"], mail["sender_name"]),
+        ).fetchall()
+        for r in rows:
+            if normalize_subject(r["subject"]) != normalize_subject(mail["subject"]):
+                continue
+            rid = int(r["id"])
+            quoting = [
+                int(x["mail_id"])
+                for x in self.conn.execute(
+                    "SELECT DISTINCT mail_id FROM body_block WHERE quoted_mail_id = ?", (rid,)
+                )
+            ]
+            self.conn.execute(
+                "UPDATE body_block SET quoted_mail_id = ? WHERE quoted_mail_id = ?", (mail["id"], rid)
+            )
+            self.conn.execute(
+                "UPDATE thread_member SET parent_mail_id = ? WHERE parent_mail_id = ?", (mail["id"], rid)
+            )
+            for t in ("body_block", "mail_body", "thread_member"):
+                self.conn.execute(f"DELETE FROM {t} WHERE mail_id = ?", (rid,))  # noqa: S608
+            self.conn.execute("DELETE FROM mail WHERE id = ?", (rid,))
+            publish(self.conn, MAIL_PURGED, {"mail_id": rid, "reason": "restored_replaced", "by": mail["id"]})
+            for q in quoting:
+                publish(self.conn, MAIL_NORMALIZED, {"mail_id": q})
+
+    # --- 스레드 -------------------------------------------------------------------------------
+    def rebuild_threads(self, mail: sqlite3.Row) -> None:
+        """이 메일과 이어진 대화 묶음의 스레드를 통째로 다시 계산한다.
+
+        스레드 번호는 그 스레드를 시작한 메일이 예전에 속했던 스레드 번호를 다시 쓴다.
+        """
+        group = sorted(self._group(int(mail["id"])))
+        marks = ",".join("?" * len(group))
+        rows = {
+            int(r["id"]): r
+            for r in self.conn.execute(f"SELECT * FROM mail WHERE id IN ({marks})", group)  # noqa: S608
+        }
+        old = {
+            int(r["mail_id"]): int(r["thread_id"])
+            for r in self.conn.execute(
+                f"SELECT mail_id, thread_id FROM thread_member WHERE mail_id IN ({marks})",  # noqa: S608
+                group,
+            )
+        }
+        parent, basis = self._parents(rows)
+
+        # 스레드 나누기: 뿌리와, 새 사람에게 간 전달 메일(파생 스레드)이 스레드를 시작한다
+        children: dict[int | None, list[int]] = {}
+        for mid in sorted(rows):
+            children.setdefault(parent[mid], []).append(mid)
+        start_of: dict[int, int] = {}
+        derived: dict[int, tuple[int, int]] = {}  # 시작 메일 → (원래 스레드 시작 메일, 전달한 부모)
+        roots = children.get(None, [])
+        queue = [(m, _co_root(m, roots, rows)) for m in roots]
+        while queue:
+            mid, start = queue.pop(0)
+            p = parent[mid]
+            if (
+                p is not None
+                and is_forward_subject(rows[mid]["subject"])
+                and self._forward_to_new_people(mid, [m for m, s in start_of.items() if s == start])
+            ):
+                derived[mid] = (start, p)
+                start = mid
+            start_of[mid] = start
+            queue.extend((c, start) for c in children.get(mid, []))
+
+        starts = sorted(set(start_of.values()))
+        tid: dict[int, int] = {}
+        claimed: set[int] = set()
+        for s in starts:
+            t = old.get(s)
+            if t is not None and t not in claimed:
+                tid[s] = t
+                claimed.add(t)
+        for s in starts:
+            if s not in tid:
+                cur = self.conn.execute("INSERT INTO thread (conversation_key) VALUES (NULL)")
+                tid[s] = _rowid(cur)
+        for s in starts:
+            orig = derived.get(s)
+            self.conn.execute(
+                "UPDATE thread SET conversation_key = ?, derived_from_thread_id = ?, derived_from_mail_id = ?"
+                " WHERE id = ?",
+                (
+                    conversation_key(rows[s]["conversation_index"]),
+                    tid[orig[0]] if orig else None,
+                    orig[1] if orig else None,
+                    tid[s],
+                ),
+            )
+        for mid in rows:
+            self._insert_member(mid, tid[start_of[mid]], parent[mid], basis[mid])
+
+        # 복원된 메일은 자기를 인용한 메일의 스레드를 따른다. 비게 된 예전 스레드는 지운다.
+        new_threads = set(tid.values())
+        for t in set(old.values()) - new_threads:
+            self.conn.execute(
+                "UPDATE thread_member SET thread_id = (SELECT tm.thread_id FROM body_block b"
+                " JOIN thread_member tm ON tm.mail_id = b.mail_id WHERE b.quoted_mail_id = "
+                "thread_member.mail_id"
+                " AND tm.thread_id != ? ORDER BY b.mail_id LIMIT 1)"
+                " WHERE thread_id = ? AND link_basis = 'quote'",
+                (t, t),
+            )
+            self.conn.execute("DELETE FROM thread_member WHERE thread_id IS NULL")
+        for t in sorted(set(old.values()) | new_threads):
+            self._recompute_thread(t)
+
+    def _parents(self, rows: dict[int, sqlite3.Row]) -> tuple[dict[int, int | None], dict[int, str]]:
+        parent: dict[int, int | None] = {}
+        basis: dict[int, str] = {}
+        for mid in sorted(rows):
+            p, b = self._parent_of(rows[mid])
+            parent[mid], basis[mid] = (p, b) if p in rows else (None, "new")
+        # 부모를 못 찾은 메일: 같은 대화 키에 대화를 연 메일이 있으면 그 아래(root)
+        # 대화를 다시 연 메일(머리뿐인 인덱스)은 부모 없이 그 스레드의 또 다른 뿌리가 된다(`_co_roots`).
+        primary: dict[str, int] = {}
+        for mid in sorted(rows, key=lambda m: _root_rank(rows[m])):
+            index = rows[mid]["conversation_index"]
+            key = conversation_key(index)
+            if parent[mid] is None and key is not None:
+                if key not in primary:
+                    primary[key] = mid
+                elif not opens_conversation(index):
+                    parent[mid], basis[mid] = primary[key], "root"
+        # 순환(이상 데이터) 방지
+        for mid in sorted(rows):
+            seen, cur = {mid}, parent[mid]
+            while cur is not None:
+                if cur in seen:
+                    parent[mid], basis[mid] = None, "new"
+                    break
+                seen.add(cur)
+                cur = parent[cur]
+        return parent, basis
+
+    def _group(self, mail_id: int) -> set[int]:
+        """이어진 대화 묶음: 같은 대화 키, In-Reply-To·References로 이어진 메일(복원된 메일 제외)."""
+        group: set[int] = set()
+        todo = [mail_id]
+        while todo:
+            mid = todo.pop()
+            if mid in group:
+                continue
+            group.add(mid)
+            r = self._mail(mid)
+            if r is None:
+                continue
+            linked: list[sqlite3.Row] = []
+            key = conversation_key(r["conversation_index"])
+            if key:
+                linked += self.conn.execute(
+                    "SELECT id FROM mail WHERE is_restored = 0 AND substr(conversation_index, 13, 32) = ?",
+                    (key,),
+                ).fetchall()
+            for x in [r["in_reply_to"], *references(r["references_header"])]:
+                if x:
+                    linked += self.conn.execute(
+                        "SELECT id FROM mail WHERE is_restored = 0 AND internet_message_id = ?", (x.strip(),)
+                    ).fetchall()
+            if r["internet_message_id"]:
+                linked += self.conn.execute(
+                    "SELECT id FROM mail WHERE is_restored = 0 AND (in_reply_to = ?"
+                    " OR instr(COALESCE(references_header, ''), ?) > 0)",
+                    (r["internet_message_id"], r["internet_message_id"]),
+                ).fetchall()
+            todo.extend(int(x["id"]) for x in linked if int(x["id"]) not in group)
+        return group
+
+    def _parent_of(self, mail: sqlite3.Row) -> tuple[int | None, str]:
+        pi = parent_index(mail["conversation_index"])
+        if pi:
+            row = self.conn.execute(
+                "SELECT id FROM mail WHERE conversation_index = ? AND id != ? AND is_restored = 0 ORDER BY "
+                "id LIMIT 1",
+                (pi, mail["id"]),
+            ).fetchone()
+            if row is not None:
+                return int(row["id"]), "conversation_index"
+        if mail["in_reply_to"]:
+            found = self._by_message_id(mail["in_reply_to"], mail["id"])
+            if found is not None:
+                return found, "in_reply_to"
+        for ref in reversed(references(mail["references_header"])):
+            found = self._by_message_id(ref, mail["id"])
+            if found is not None:
+                return found, "references"
+        return None, "new"
+
+    def _by_message_id(self, message_id: str, exclude: int) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM mail WHERE internet_message_id = ? AND id != ? AND is_restored = 0 ORDER BY id "
+            "LIMIT 1",
+            (message_id.strip(), exclude),
+        ).fetchone()
+        return int(row["id"]) if row is not None else None
+
+    def _forward_to_new_people(self, mail_id: int, thread_mails: list[int]) -> bool:
+        """전달 메일이 스레드 참여자(앞선 메일의 보낸 사람·받는 사람)에 없던 사람에게 가는가."""
+        if not thread_mails:
+            return False
+        marks = ",".join("?" * len(thread_mails))
+        people = {
+            (r[0] or "").lower()
+            for r in self.conn.execute(
+                f"SELECT sender_address FROM mail WHERE id IN ({marks})"  # noqa: S608
+                f" UNION SELECT address FROM recipient WHERE mail_id IN ({marks})",
+                (*thread_mails, *thread_mails),
+            )
+        }
+        targets = {
+            (r[0] or "").lower()
+            for r in self.conn.execute("SELECT address FROM recipient WHERE mail_id = ?", (mail_id,))
+        }
+        return bool(targets - people - {""})
+
+    def _insert_member(self, mail_id: int, thread_id: int, parent: int | None, basis: str) -> None:
+        self.conn.execute(
+            "INSERT INTO thread_member (mail_id, thread_id, parent_mail_id, link_basis) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(mail_id) DO UPDATE SET thread_id = excluded.thread_id,"
+            " parent_mail_id = excluded.parent_mail_id, link_basis = excluded.link_basis",
+            (mail_id, thread_id, parent, basis),
+        )
+
+    def _member(self, mail_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.conn.execute(
+            "SELECT * FROM thread_member WHERE mail_id = ?", (mail_id,)
+        ).fetchone()
+        return row
+
+    def _recompute_thread(self, thread_id: int) -> None:
+        """깊이와 스레드 제목·기간을 다시 계산한다(스레드는 작아 통째로 계산한다). 빈 스레드는 지운다."""
+        members = self.conn.execute(
+            "SELECT tm.mail_id, tm.parent_mail_id, m.subject, m.sent_at FROM thread_member tm"
+            " JOIN mail m ON m.id = tm.mail_id WHERE tm.thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+        if not members:
+            self.conn.execute(
+                "UPDATE thread SET derived_from_thread_id = NULL WHERE derived_from_thread_id = ?",
+                (thread_id,),
+            )
+            self.conn.execute(
+                "DELETE FROM subject_hint WHERE thread_id = ? OR candidate_thread_id = ?",
+                (thread_id, thread_id),
+            )
+            self.conn.execute("DELETE FROM thread WHERE id = ?", (thread_id,))
+            return
+        in_thread = {int(r["mail_id"]) for r in members}
+        children: dict[int | None, list[int]] = {}
+        for r in members:
+            p = r["parent_mail_id"] if r["parent_mail_id"] in in_thread else None
+            children.setdefault(p, []).append(int(r["mail_id"]))
+        depth: dict[int, int] = {}
+        stack = [(m, 0) for m in children.get(None, [])]
+        while stack:
+            m, d = stack.pop()
+            if m in depth:
+                continue
+            depth[m] = d
+            stack.extend((c, d + 1) for c in children.get(m, []))
+        for m in in_thread - depth.keys():
+            depth[m] = 0
+        for m, d in depth.items():
+            self.conn.execute("UPDATE thread_member SET depth = ? WHERE mail_id = ?", (d, m))
+        dated = sorted((r for r in members if r["sent_at"]), key=lambda r: r["sent_at"])
+        roots = sorted(
+            children.get(None, []),
+            key=lambda m: next((r["sent_at"] or "", m) for r in members if int(r["mail_id"]) == m),
+        )
+        title_row = next(r for r in members if int(r["mail_id"]) == roots[0]) if roots else members[0]
+        self.conn.execute(
+            "UPDATE thread SET title = ?, first_at = ?, last_at = ? WHERE id = ?",
+            (
+                strip_reply_prefix(title_row["subject"]),
+                dated[0]["sent_at"] if dated else None,
+                dated[-1]["sent_at"] if dated else None,
+                thread_id,
+            ),
+        )
+
+    # --- 공통 --------------------------------------------------------------------------------
+    def _mail(self, mail_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mail_id,)).fetchone()
+        return row
+
+    def _to_utc(self, local: datetime) -> str:
+        aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()
+        return iso_utc(aware.astimezone(UTC)) or ""
+
+
+def _co_root(mid: int, roots: list[int], rows: dict[int, sqlite3.Row]) -> int:
+    """뿌리 메일이 속할 스레드의 시작 메일: 같은 대화 키의 뿌리 중 대화를 처음 연 메일."""
+    key = conversation_key(rows[mid]["conversation_index"])
+    if key is None:
+        return mid
+    same = [m for m in roots if conversation_key(rows[m]["conversation_index"]) == key]
+    return min(same, key=lambda m: _root_rank(rows[m]))
+
+
+def _root_rank(mail: sqlite3.Row) -> tuple[int, str, int]:
+    """대화 키의 대표 뿌리 고르기: 인덱스가 짧은(대화를 연) 메일, 이른 메일 순."""
+    return (len(mail["conversation_index"] or ""), mail["sent_at"] or "", int(mail["id"]))
+
+
+def _ts(iso: str) -> float:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def _rowid(cur: sqlite3.Cursor) -> int:
+    if cur.lastrowid is None:
+        raise RuntimeError("행 번호를 받지 못했다")
+    return cur.lastrowid
+
+
+class NormalizeJob:
+    """`mail.captured` 이벤트를 받아 정규화한다. 이벤트 커서와 결과를 한 트랜잭션에 저장한다."""
+
+    kind = NORMALIZE
+
+    def __init__(self, blobs: BlobStore, batch_size: int = 50, local_tz: tzinfo | None = None) -> None:
+        self.blobs = blobs
+        self.batch_size = batch_size
+        self.local_tz = local_tz
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        before = cursor_of(ctx.conn, SUBSCRIBER)
+        page = fetch(ctx.conn, SUBSCRIBER, {MAIL_CAPTURED}, limit=self.batch_size)
+        norm = Normalizer(ctx.conn, self.blobs, self.local_tz)
+        for mail_id in _unique(int(e.payload["mail_id"]) for e in page.events):
+            ctx.isolate("normalize", f"mail:{mail_id}", partial(norm.normalize, mail_id))
+        if page.scanned_to:
+            advance(ctx.conn, SUBSCRIBER, page.scanned_to)
+        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)
+
+
+def _unique(ids: Iterable[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for i in ids:
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out

@@ -47,25 +47,26 @@ run.lock                # 작업 실행권 잠금 파일
 | 표 | 내용 | 주요 열 |
 |---|---|---|
 | `source` | 메일 원천(PST 파일, Outlook 메일함) | `kind`(pst·outlook), `path`, `store_record_key`, `display_name`, `status`(active·pending_locked·unregistered), `file_size`, `file_mtime`, `last_scan_at` |
-| `folder` | 원천 안의 폴더 | `source_id`, `path`, `folder_entry_id`, `watched`, `last_sync_utc` |
+| `folder` | 원천 안의 폴더 | `source_id`, `path`, `folder_key`(PST 폴더 NID 또는 Outlook 폴더 EntryID), `watched`, `last_sync_utc` |
 | `raw_object` | 보관한 원본 개체 | `blob_hash`, `format`(msg·pst_props), `size`, `captured_at` |
-| `mail` | 메일 한 통(사본이 여럿이어도 하나) | `search_key`, `internet_message_id`, `canonical_raw_id`, `subject`, `sender_name`, `sender_address`, `sent_at`, `received_at`, `conversation_index`, `conversation_topic`, `in_reply_to`, `references_header`, `message_class`, `is_restored`, `embedded_in_attachment_id` |
-| `mail_copy` | 사본(메일이 있는 위치) | `mail_id`, `source_id`, `folder_id`, `nid`, `entry_id`, `raw_id`, `last_modified_utc`, `status`(present·removed_from_mailbox·source_unregistered), `first_seen_at`, `last_seen_at`, `read`, `flag_status`, `categories` |
-| `recipient` | 받는 사람·참조·숨은 참조 | `mail_id`, `kind`(to·cc·bcc), `name`, `address` |
+| `mail` | 메일 한 통(사본이 여럿이어도 하나) | `search_key`, `internet_message_id`, `canonical_raw_id`, `subject`, `sender_name`, `sender_address`, `sent_at`, `received_at`, `conversation_index`, `conversation_topic`, `in_reply_to`, `references_header`, `message_class`, `is_restored`, `embedded_in_attachment_id`, `fallback_key`(대체 키), `restored_key`(복원된 메일 식별) |
+| `mail_copy` | 사본(메일이 있는 위치) | `mail_id`, `source_id`, `folder_id`, `copy_key`(원천 안 사본 키), `nid`, `entry_id`, `raw_id`, `match_basis`(new·search_key·message_id·fallback), `last_seen_scan`, `last_modified_utc`, `status`(present·removed_from_mailbox·source_unregistered), `first_seen_at`, `last_seen_at`, `read`, `flag_status`, `categories` |
+| `recipient` | 받는 사람·참조·숨은 참조 | `mail_id`, `seq`, `kind`(to·cc·bcc), `name`, `address` |
 | `attachment` | 첨부 | `mail_id`, `ordinal`, `filename`, `mime`, `content_id`, `size`, `blob_hash`, `method`(file·embedded_msg·ole), `is_inline` |
 
 - **메일 식별**: SearchKey가 같으면 같은 메일이다. SearchKey가 없거나 다르면 Internet-Message-ID가 같고 보낸 사람·보낸 시각(1분 이내)이 같을 때 같은 메일로 본다. 둘 다 없으면 보낸 사람·보낸 시각·제목·본문 해시로 만든 대체 키를 쓴다. 어떤 근거로 합쳤는지 `mail_copy`에 기록한다.
 - **사본 키**: 같은 원천 안에서는 `entry_id`(COM) 또는 `nid`(PST)다. 이동하면 이 값이 바뀌므로, 같은 원천에서 사라진 사본과 새로 나타난 사본의 SearchKey가 같으면 새 사본을 만들지 않고 위치를 고친다.
 - **메일함에서 지운 메일**: 사본 `status`만 `removed_from_mailbox`로 바꾼다. 메일 행은 그대로라 계속 검색된다.
-- **임베디드 msg**: 첨부 안의 메일도 `mail` 행이 되고 `embedded_in_attachment_id`로 부모 첨부를 가리킨다(PoC-1에서 미검증).
+- **임베디드 msg**: 첨부 안의 메일도 `mail` 행이 되고 `embedded_in_attachment_id`로 부모 첨부를 가리킨다. 원본 파일은 따로 없고 부모 메일의 속성 묶음 안에 있다. 합성 표본으로만 확인했다(샘플 PST에 없음).
+- **이동·사라짐 판단**: 전체 목록을 훑는 수집(PST 적재, 02:00 COM)만 판단한다. 사본마다 마지막으로 본 수집 작업 번호(`last_seen_scan`)를 남기고, 훑기가 끝났을 때 이번에 보지 못한 사본을 `removed_from_mailbox`로 둔다. 같은 원천에서 처음 보는 사본 키가 아직 이번 훑기에서 보지 못한 같은 메일의 사본과 SearchKey가 같으면 이동으로 본다.
 
 ### 정규화층 (소유: ingestion, 첨부 텍스트는 attachments)
 
 | 표 | 내용 | 주요 열 |
 |---|---|---|
-| `thread` | 스레드 | `conversation_key`(Conversation Index 앞 22바이트), `title`, `first_at`, `last_at`, `derived_from_thread_id`, `derived_from_mail_id` |
-| `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(conversation_index·in_reply_to·references·root), `depth` |
-| `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain), `new_body_md`, `normalizer_version` |
+| `thread` | 스레드 | `conversation_key`(Conversation Index 머리 22바이트 중 GUID 16바이트), `title`, `first_at`, `last_at`, `derived_from_thread_id`, `derived_from_mail_id` |
+| `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(new·conversation_index·in_reply_to·references·root·quote), `depth` |
+| `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `normalizer_version` |
 | `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
 | `image` | 이미지(해시 단위) | `blob_hash`, `width`, `height`, `is_decorative`, `decorative_reason` |
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |

@@ -12,7 +12,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 0. 준비와 PoC
 
-- [x] 개발용 샘플 PST 준비: `pst_sample/test_mailbox.pst`(약 37MB, Git 추적 제외). 한국어 Outlook 인용 머리글, 본문 삽입 이미지, 압축 RTF 본문, 첨부 메일, 사본이 들어 있는지는 PoC-1에서 확인한다.
+- [x] 개발용 샘플 PST 준비: `pst_sample/test_mailbox.pst`(약 37MB, Git 추적 제외. 지금은 `pst_sample/legacy/`로 옮기고 ground truth가 있는 [배포본 2026-11-08_v1.0.0](../references/pst-outlook-reference.md#샘플-배포본-2026-11-08_v100)을 쓴다). 한국어 Outlook 인용 머리글, 본문 삽입 이미지, 압축 RTF 본문, 첨부 메일, 사본이 들어 있는지는 PoC-1에서 확인한다.
 - [x] PoC-1 pypff: SearchKey, Internet-Message-ID, Conversation Index, HTML·압축 RTF 본문, 임베디드 msg를 꺼낼 수 있는지 ([결과](../references/pst-outlook-reference.md#poc-1-결과-2026-11-08-샘플-pst)). 임베디드 msg와 `ks_c_5601-1987` 문자셋은 샘플에 없어 미검증으로 남긴다.
 - [x] PoC-2 식별자: 폴더 이동 시 NID 유지 여부, 읽음 표시 변경 시 수정 시각 갱신 여부 ([결과](../references/pst-outlook-reference.md#poc-2-결과-2026-11-08-샘플-pst-복사본)). 이동하면 NID가 바뀌고, 이동·읽음 변경은 수정 시각을 바꾸지 않는다. Exchange 메일함은 회사 PC에서 다시 확인한다.
 - [x] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부 ([결과](../references/pst-outlook-reference.md#poc-3-결과-2026-11-08-샘플-pst-복사본)). 증분 필터는 DASL에 UTC 시각을 쓴다. 보안 경고는 회사 PC에서 다시 확인한다.
@@ -45,12 +45,15 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 4. 수집과 정규화 ([명세](../product-specs/ingestion-spec.md))
 
-- [ ] PST 어댑터: 순차 읽기, 본문 처리 순서(순수 RTF는 striprtf 변환 포함), cp949 디코딩, 임베디드 msg
-- [ ] COM 어댑터: 증분 읽기, `.msg` 저장, 자동 실행 규칙, 재시도와 PST 대체
-- [ ] 사본 통합(SearchKey, Message-ID), 메일함 삭제·이동 기록(폴더별 EntryID 목록 비교, 수정 시각만으로는 감지 안 됨), 플래그·범주 가벼운 기록
-- [ ] 스레드 복원(Conversation Index → 헤더 → 제목 보조), 가지와 파생 스레드
-- [ ] 인용 분리(Outlook HTML 구조 + 한국어 규칙), 원본 매칭과 복원된 메일, 끼워 넣은 답변
-- [ ] 메일별 OKF Markdown 생성
+- [x] PST 어댑터: 순차 읽기, 본문 처리 순서(순수 RTF는 striprtf 변환 포함), cp949 디코딩, 임베디드 msg
+- [x] COM 어댑터: 증분 읽기, `.msg` 저장, 자동 실행 규칙, 재시도와 PST 대체
+- [x] 사본 통합(SearchKey, Message-ID), 메일함 삭제·이동 기록(폴더별 EntryID 목록 비교, 수정 시각만으로는 감지 안 됨), 플래그·범주 가벼운 기록
+- [x] 스레드 복원(Conversation Index → 헤더 → 제목 보조), 가지와 파생 스레드
+- [x] 인용 분리(Outlook HTML 구조 + 한국어 규칙), 원본 매칭과 복원된 메일, 끼워 넣은 답변
+- [x] 메일별 OKF Markdown 생성
+- [ ] Outlook 범주(categories) 기록: 이름 있는 속성(Keywords)이라 이름-ID 대응표를 읽어야 한다. 읽음·플래그만 기록 중
+- [x] 실제 Outlook 시험 재확인: 새 샘플 201통, ground truth 일치, 시험이 띄운 Outlook이 끝난 뒤 종료됨
+- [ ] 회사 PC에서 COM 보안 경고 확인
 
 ## 5. 등재 판정과 판단 요청 ([등재](../product-specs/triage-spec.md), [판단](../product-specs/decision-request-spec.md))
 
@@ -61,7 +64,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 ## 6. 첨부와 이미지 ([명세](../product-specs/attachment-spec.md))
 
 - [ ] 장식 이미지 판별(크기 기준, 반복 여부만으로는 거르지 않음), 같은 해시 이미지는 한 번만 텍스트화
-- [ ] 첨부 문서 텍스트 추출(docling)
+- [ ] 첨부 문서 텍스트 추출(docling). 파일로 붙은 `.msg`·`.eml`은 메일로 읽어 본문과 그 안의 첨부를 텍스트로 바꾼다(샘플 N01-06~09, QA-B10-15·16)
 - [ ] 내용 이미지 텍스트화(비전 모델·OCR)와 원래 위치 삽입. 순수 RTF 본문의 `\pict` 이미지도 대상에 넣는다.
 - [ ] 첨부·이미지 요약을 AI층에 저장
 
