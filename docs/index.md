@@ -14,6 +14,7 @@ okf_version: "0.2"
 - [현재 시스템 구조](ARCHITECTURE.md) - 아키텍처, 모듈 역할, 데이터 흐름 및 구현 상태
 - [보안 정책](SECURITY.md) - 보안 원칙과 위협 모델
 - [릴리스 이력](CHANGELOG.md) - 버전별 주요 변경 사항
+- [용어집](GLOSSARY.md) - 도메인 공식 용어와 피해야 할 표현
 
 ## 문서 분류
 

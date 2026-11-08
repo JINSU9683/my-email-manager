@@ -66,6 +66,7 @@ status: stable
 - **제한:** 단순 구현 변경은 제외한다.
 - **명명:** `{component}-design.md`, 필요 시 하위 분류 사용.
 - **OKF type:** `Design`.
+- **ADR:** 되돌리기 어렵고, 맥락 없이는 의외이며, 실제 대안 간 트레이드오프가 있었던 결정만 `adr/NNNN-{slug}.md`로 짧게 기록하고 `adr/index.md`에 등록한다. 결정이 바뀌면 기존 ADR의 status를 `superseded`로 바꾸고 새 ADR을 만든다.
 
 ## product-specs/ 업데이트 규칙
 
@@ -97,6 +98,13 @@ status: stable
 - 미출시 변경은 Unreleased에 관리하고 사소한 내부 구현은 제외한다.
 - OKF type은 `Changelog`를 사용한다.
 - OKF log.md와 이력을 중복 관리하지 않는다.
+
+## GLOSSARY.md 업데이트 규칙
+
+- 도메인 용어가 확정되거나 의미가 바뀔 때 즉시 갱신한다.
+- 용어마다 1~2문장 정의와 피해야 할 표현(_Avoid_)을 적는다.
+- 프로젝트 고유 개념만 다루고 구현 세부·일반 프로그래밍 개념은 적지 않는다.
+- OKF type은 `Glossary`를 사용한다.
 
 ## SECURITY.md 업데이트 규칙
 

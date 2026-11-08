@@ -19,6 +19,7 @@
 | [overview/index.html](overview/index.html) | 사용자용 시각적 개요서 |
 | [SECURITY.md](docs/SECURITY.md) | 보안 정책 |
 | [CHANGELOG.md](docs/CHANGELOG.md) | 릴리스 이력 |
+| [GLOSSARY.md](docs/GLOSSARY.md) | 도메인 용어집 |
 
 ## 문서 탐색
 
