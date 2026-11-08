@@ -18,7 +18,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] PoC-3 Outlook COM: `GetTable` 증분 조회, `.msg` 저장, 창 없는 기동과 종료, 보안 경고 여부 ([결과](../references/pst-outlook-reference.md#poc-3-결과-2026-11-08-샘플-pst-복사본)). 증분 필터는 DASL에 UTC 시각을 쓴다. 보안 경고는 회사 PC에서 다시 확인한다.
 - [x] PoC-4 KURE-v3: Windows에서 `sdpa`와 1024차원 축소로 로드, 3070 Ti에서 속도·VRAM 측정 ([결과](../references/korean-retrieval-reference.md#poc-4-결과-2026-11-08-rtx-3070-ti-8gb)). 카드 점수 재현, 최대 4,096토큰에서 8.5통/초·5.5GiB.
 - [x] PoC-5 SQLite: Python 3.12에서 sqlite-vec 확장 로드, FTS5에 Kiwi 토큰 색인, 한 트랜잭션 쓰기 ([결과](../references/korean-retrieval-reference.md#poc-5-결과-2026-11-08)). 실패 시 4개 테이블 모두 되돌려짐, Kiwi 색인 재현율 0.971.
-- [x] PoC-6 이미지: Ollama 비전 모델과 PaddleOCR로 한국어 스크린샷 텍스트화 품질 비교 ([결과](../references/mail-content-reference.md#poc-6-결과-2026-11-08-rtx-3070-ti-ollama-0311)). 기본은 `qwen3-vl:8b-instruct`. `gemma4:e4b`는 Ollama 0.31.1에서 적재 실패로 미검증.
+- [x] PoC-6 이미지: Ollama 비전 모델과 PaddleOCR로 한국어 스크린샷 텍스트화 품질 비교 ([결과](../references/mail-content-reference.md#poc-6-결과-2026-11-08-rtx-3070-ti)). 기본은 `qwen3-vl:8b-instruct`. `gemma4:e4b`는 Ollama 0.40.15에서 빠르지만 지시문에 민감하다.
 - [x] PoC 결과를 참고 자료 문서에 반영한다(각 문서의 "PoC-N 결과" 절).
 
 ## 1. 설계 문서 (구현 전 확정)
