@@ -6,5 +6,9 @@
 
 - [결정 기록 (ADR)](adr/index.md) - 되돌리기 어려운 핵심 결정과 그 이유
 - [기술 스택](tech-stack-design.md) - 영역별 채택 기술, 선택 이유, 교체 가능성
+- [모듈 구조](module-structure-design.md) - 패키지 구조, 공용 핵심의 포트·이벤트(아웃박스), 작업 실행 방식, import 규칙 계약
+- [데이터 모델](data-model-design.md) - 4계층과 사용자 입력의 표 구조, 메일·사본 식별, 원본 파일 보관 방식
+- [수집과 정규화](ingestion-design.md) - COM·PST 어댑터, 증분과 이동·삭제 감지, 본문 추출, 스레드 복원, 인용 분리
+- [메일 Markdown](mail-markdown-design.md) - 메일별 OKF Markdown 형식과 탐색용 index.md 구조
 
 <!-- 문서 생성 시 제목·상대경로·짧은 설명을 추가 -->

@@ -90,7 +90,7 @@
           </g>
 
           <!-- 기능 모듈 1행 -->
-          <g class="svg-module" tabindex="0" role="button" data-title="수집·정규화 (P0)" data-desc="Outlook과 PST에서 메일을 가져와 원본을 보관하고 정리합니다. 압축 RTF 본문 해제, 사본 통합, 회신 관계 기준 스레드 복원, 인용 블록 분리, 메일별 OKF Markdown 생성을 맡습니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="수집·정규화 (P0)" data-desc="Outlook과 PST에서 메일을 가져와 원본을 보관하고 정리합니다. 압축 RTF 본문 해제, 사본 통합, 회신 관계 기준 스레드 복원, 인용 블록 분리, 메일별 OKF Markdown 생성을 맡습니다. 메일 이동·삭제는 수정 시각이 바뀌지 않아 하루 한 번 폴더별 메일 목록을 비교해 찾습니다.">
             <rect x="200" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="336" y="105" text-anchor="end">P0</text>
             <text x="272" y="122" text-anchor="middle">수집·정규화</text>
@@ -142,7 +142,7 @@
           </g>
 
           <!-- 공용 핵심: 메일 저장소 -->
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="메일 저장소 (P0)" data-desc="SQLite 파일 하나에 메타데이터, 4계층 데이터, 사용자 입력, 키워드 색인(FTS5 + Kiwi), 벡터(sqlite-vec), 관계 표, 작업 진행 위치를 함께 저장합니다. 원본 메일과 첨부는 해시 이름으로 별도 폴더에 둡니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="메일 저장소 (P0)" data-desc="SQLite 파일 하나에 메타데이터, 4계층 데이터, 사용자 입력, 키워드 색인(FTS5 + Kiwi), 벡터(sqlite-vec), 관계 표, 작업 진행 위치를 함께 저장합니다. 원본 메일(Outlook에서 받은 .msg, PST에서 읽은 속성 묶음)과 첨부는 해시 이름으로 별도 폴더에 둡니다.">
             <rect x="200" y="298" width="380" height="160" rx="12"/>
             <text x="212" y="318">메일 저장소</text>
             <text class="svg-sub" x="568" y="318" text-anchor="end">SQLite + 원본 파일</text>
@@ -175,7 +175,7 @@
             <text x="696" y="328" text-anchor="middle">LLM 게이트웨이</text>
             <text class="svg-sub" x="696" y="348" text-anchor="middle">단계별 모델 · 데이터 등급 차단</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="스케줄러·이벤트 (P0)" data-desc="Windows 작업 스케줄러로 1시간마다(증분 수집)와 매일 02:00(무거운 작업)에 작업을 돌립니다. 작업을 작은 묶음으로 나눠 진행 위치를 저장하므로 멈춰도 이어서 하고, 모듈 사이에 이벤트를 전달합니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="스케줄러·이벤트 (P0)" data-desc="Windows 작업 스케줄러로 1시간마다(증분 수집)와 매일 02:00(무거운 작업)에 작업을 돌립니다. 작업을 작은 묶음으로 나눠 진행 위치를 저장하므로 멈춰도 이어서 하고, 모듈 사이에 이벤트를 전달합니다. 이벤트는 데이터와 같은 트랜잭션에 기록해 멈춰도 사라지지 않고, 쓰기 작업은 한 프로세스만 실행합니다.">
             <rect x="592" y="386" width="208" height="72" rx="12"/>
             <text x="696" y="416" text-anchor="middle">스케줄러·이벤트</text>
             <text class="svg-sub" x="696" y="436" text-anchor="middle">1시간 · 02:00 작업, 이어하기</text>
@@ -222,7 +222,7 @@
       <div class="module-grid">
         <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-planned">P0</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
         <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-planned">P0 · P2</span></header><p>OpenAI 호환·Claude 방식 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
-        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-planned">P0</span></header><p>1시간·02:00 작업 실행, 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-planned">P0</span></header><p>1시간·02:00 작업 실행, 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
@@ -264,7 +264,7 @@
           <h3>매일 02:00 <small>무거운 작업</small></h3>
           <ol class="steps">
             <li>Outlook이 꺼져 있으면 대기 중인 PST부터 읽기</li>
-            <li>필요하면 Outlook을 창 없이 자동 실행해 COM 증분 읽기</li>
+            <li>필요하면 Outlook을 창 없이 자동 실행해 COM 증분 읽기, 폴더별 목록 비교로 이동·삭제 반영</li>
             <li>첨부·이미지를 글로 바꾸고 요약</li>
             <li>스레드 요약, 토픽 다이제스트, 위키 갱신</li>
             <li>회신 필요 판단, 초안함에 초안 생성</li>
@@ -304,7 +304,7 @@
       <table class="status-table">
         <thead><tr><th>기능 / 모듈</th><th>상태</th><th>설명</th></tr></thead>
         <tbody>
-          <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
+          <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획, PoC 결과, P0 설계 문서)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
           <tr><td>수집·정규화</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>
           <tr><td>선별(등재 판정·판단 요청)</td><td><span class="badge badge-planned">계획</span></td><td>P0</td></tr>

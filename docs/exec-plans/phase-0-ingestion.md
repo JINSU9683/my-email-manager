@@ -23,10 +23,12 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 1. 설계 문서 (구현 전 확정)
 
-- [ ] `design-docs/data-model-design.md`: 4계층과 사용자 입력의 저장 구조(메일, 사본, 스레드, 인용 블록, 첨부, AI 산출물의 모델·프롬프트·버전 기록, 작업 체크포인트)
-- [ ] `design-docs/ingestion-design.md`: 수집 포트와 COM·PST 어댑터, 증분·이어하기·사본 통합 절차, 스레드 복원과 인용 분리 규칙
-- [ ] `design-docs/mail-markdown-design.md`: 메일별 OKF Markdown 형식과 탐색용 index.md 구조
-- [ ] `design-docs/module-structure-design.md`: 패키지 구조, 공용 핵심의 포트·이벤트 목록, import 규칙 계약([ADR-0005](../design-docs/adr/0005-modular-monolith.md))
+2026-11-08 사용자 검토를 거쳐 확정(`accepted`)했다.
+
+- [x] `design-docs/data-model-design.md`: 4계층과 사용자 입력의 저장 구조(메일, 사본, 스레드, 인용 블록, 첨부, AI 산출물의 모델·프롬프트·버전 기록, 작업 체크포인트)
+- [x] `design-docs/ingestion-design.md`: 수집 포트와 COM·PST 어댑터, 증분·이어하기·사본 통합 절차, 스레드 복원과 인용 분리 규칙
+- [x] `design-docs/mail-markdown-design.md`: 메일별 OKF Markdown 형식과 탐색용 index.md 구조
+- [x] `design-docs/module-structure-design.md`: 패키지 구조, 공용 핵심의 포트·이벤트 목록, import 규칙 계약([ADR-0005](../design-docs/adr/0005-modular-monolith.md))
 
 ## 2. 프로젝트 골격
 

@@ -1,0 +1,159 @@
+---
+type: Design
+title: 데이터 모델
+description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
+status: accepted
+last_updated: 2026-11-08
+---
+
+# 데이터 모델
+
+[ADR-0002](adr/0002-four-layer-data.md)의 4계층과 사용자 입력을 [ADR-0006](adr/0006-sqlite-single-store.md)의 SQLite 파일 하나와 원본 파일 폴더에 담는 방법이다. 표 이름과 주요 열만 적는다. 정확한 자료형과 인덱스는 마이그레이션 코드가 기준이다.
+
+## 데이터 폴더
+
+메일 데이터는 저장소(Git)가 아니라 사용자 데이터 폴더에 둔다. 기본 위치는 `%LOCALAPPDATA%\MailManager\`이고 초기 구축에서 바꿀 수 있다.
+
+```
+mail.db                 # SQLite(WAL): 모든 표와 검색 색인
+blobs/ab/abcdef…        # 원본 파일 보관소(SHA-256 이름, 앞 2글자 하위 폴더)
+okf/                    # 메일별 Markdown(정규화층, 다시 만들 수 있음)
+logs/                   # 앱 로그(메일 본문을 쓰지 않는다)
+run.lock                # 작업 실행권 잠금 파일
+```
+
+## 공통 규칙
+
+- **시각**: 모두 UTC ISO 8601 문자열로 저장하고 화면에서 현지 시각으로 바꾼다. DASL 필터가 UTC로 비교하는 것과 맞춘다(PoC-3).
+- **식별자**: 내부 키는 정수 자동 증가다. 외부 식별자(SearchKey, EntryID, Message-ID)는 열로 따로 둔다. Outlook 식별자를 내부 키로 쓰지 않는 이유는 폴더 이동만으로 NID·EntryID가 바뀌기 때문이다(PoC-2).
+- **규칙 버전**: 정규화층 행에는 만든 규칙의 버전(`normalizer_version`)을 둔다. 규칙이 바뀌면 버전이 낮은 행만 다시 만든다.
+- **AI 실행 기록**: AI층 행은 `ai_run_id`로 실행 기록(단계, provider, 모델, 프롬프트 버전, 시각)을 가리킨다.
+- **소유 모듈**: 각 표는 한 모듈만 쓴다. 아래 표의 "소유" 열이 기준이다.
+
+## 원본 파일 보관소
+
+- 파일 이름은 내용의 SHA-256이다. 같은 내용은 한 번만 저장된다(서명 로고처럼 반복되는 첨부, 같은 메일의 여러 사본).
+- 쓰기는 임시 파일에 쓴 뒤 이름 바꾸기로 끝낸다. 한번 쓴 파일은 바꾸지 않는다.
+- DB 트랜잭션보다 먼저 파일을 쓴다. 트랜잭션이 실패하면 아무 행도 가리키지 않는 파일이 남는데, 이것은 정리 작업이 지운다. 반대 순서면 행이 없는 파일을 가리킬 수 있어 더 위험하다.
+- 무엇을 보관하는가:
+  - COM으로 받은 메일: Outlook이 저장한 `.msg` 파일 그대로.
+  - PST에서 읽은 메일: `.msg`를 만들 수 없으므로 MAPI 속성 전체를 그대로 옮긴 **속성 묶음**(속성 태그, 자료형, 원래 바이트를 담은 JSON을 gzip으로 압축). 정규화는 두 형식을 같은 내부 표현으로 읽는다.
+  - 첨부 파일과 이미지: 원래 바이트.
+
+## 표 목록
+
+### 원본층 (소유: ingestion)
+
+| 표 | 내용 | 주요 열 |
+|---|---|---|
+| `source` | 메일 원천(PST 파일, Outlook 메일함) | `kind`(pst·outlook), `path`, `store_record_key`, `display_name`, `status`(active·pending_locked·unregistered), `file_size`, `file_mtime`, `last_scan_at` |
+| `folder` | 원천 안의 폴더 | `source_id`, `path`, `folder_entry_id`, `watched`, `last_sync_utc` |
+| `raw_object` | 보관한 원본 개체 | `blob_hash`, `format`(msg·pst_props), `size`, `captured_at` |
+| `mail` | 메일 한 통(사본이 여럿이어도 하나) | `search_key`, `internet_message_id`, `canonical_raw_id`, `subject`, `sender_name`, `sender_address`, `sent_at`, `received_at`, `conversation_index`, `conversation_topic`, `in_reply_to`, `references_header`, `message_class`, `is_restored`, `embedded_in_attachment_id` |
+| `mail_copy` | 사본(메일이 있는 위치) | `mail_id`, `source_id`, `folder_id`, `nid`, `entry_id`, `raw_id`, `last_modified_utc`, `status`(present·removed_from_mailbox·source_unregistered), `first_seen_at`, `last_seen_at`, `read`, `flag_status`, `categories` |
+| `recipient` | 받는 사람·참조·숨은 참조 | `mail_id`, `kind`(to·cc·bcc), `name`, `address` |
+| `attachment` | 첨부 | `mail_id`, `ordinal`, `filename`, `mime`, `content_id`, `size`, `blob_hash`, `method`(file·embedded_msg·ole), `is_inline` |
+
+- **메일 식별**: SearchKey가 같으면 같은 메일이다. SearchKey가 없거나 다르면 Internet-Message-ID가 같고 보낸 사람·보낸 시각(1분 이내)이 같을 때 같은 메일로 본다. 둘 다 없으면 보낸 사람·보낸 시각·제목·본문 해시로 만든 대체 키를 쓴다. 어떤 근거로 합쳤는지 `mail_copy`에 기록한다.
+- **사본 키**: 같은 원천 안에서는 `entry_id`(COM) 또는 `nid`(PST)다. 이동하면 이 값이 바뀌므로, 같은 원천에서 사라진 사본과 새로 나타난 사본의 SearchKey가 같으면 새 사본을 만들지 않고 위치를 고친다.
+- **메일함에서 지운 메일**: 사본 `status`만 `removed_from_mailbox`로 바꾼다. 메일 행은 그대로라 계속 검색된다.
+- **임베디드 msg**: 첨부 안의 메일도 `mail` 행이 되고 `embedded_in_attachment_id`로 부모 첨부를 가리킨다(PoC-1에서 미검증).
+
+### 정규화층 (소유: ingestion, 첨부 텍스트는 attachments)
+
+| 표 | 내용 | 주요 열 |
+|---|---|---|
+| `thread` | 스레드 | `conversation_key`(Conversation Index 앞 22바이트), `title`, `first_at`, `last_at`, `derived_from_thread_id`, `derived_from_mail_id` |
+| `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(conversation_index·in_reply_to·references·root), `depth` |
+| `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain), `new_body_md`, `normalizer_version` |
+| `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
+| `image` | 이미지(해시 단위) | `blob_hash`, `width`, `height`, `is_decorative`, `decorative_reason` |
+| `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
+| `attachment_text` | 첨부 문서에서 뽑은 텍스트 | `blob_hash`, `text_md`, `extractor`, `extractor_version` |
+| `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
+
+- 스레드 표에는 가지를 따로 저장하지 않는다. `parent_mail_id`로 트리를 만들면 자식이 둘 이상인 지점에서 가지가 나뉜다. 화면과 위키는 이 트리에서 가지를 계산한다.
+- 인용 블록이 저장된 메일과 맞으면 `quoted_mail_id`를 채운다. 맞는 메일이 없으면 인용에서 되살린 **복원된 메일**(`mail.is_restored = 1`)을 만들고 그 메일을 가리킨다. 복원된 메일은 원본 개체가 없다.
+- 첨부 텍스트와 이미지는 해시 단위라 같은 파일은 한 번만 처리한다.
+
+### AI층 (소유: 표마다 표시)
+
+| 표 | 소유 | 내용 | 주요 열 |
+|---|---|---|---|
+| `ai_run` | core.llm | 실행 기록 | `stage`, `provider`, `model`, `prompt_version`, `params`, `started_at`, `finished_at` |
+| `triage_result` | triage | 규칙·LLM·상속 판정 | `mail_id`, `state`(indexed·record_only·excluded), `decided_by`(rule·llm·thread_inherit·default), `rule_id`, `confidence`, `reason`, `ai_run_id` |
+| `image_text` | attachments | 이미지 텍스트화 결과 | `blob_hash`, `text_md`, `description`, `method`(vlm·ocr), `ai_run_id`, `status`(done·refused·failed) |
+| `attachment_summary` | attachments | 첨부·이미지 요약 | `blob_hash`, `summary`, `ai_run_id` |
+| `index_chunk` | search | 색인 단위 | `owner_kind`(mail·attachment·이후 thread_summary 등), `owner_id`, `seq`, `text`, `token_count`, `embed_model` |
+| `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
+| `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰) | `rowid = mail_id`, `subject`, `body`, `attachments` |
+
+- 판정이 바뀌어도 이전 행을 지우지 않고 새 행을 더한다. 메일의 현재 상태는 아래 "현재 등재 상태" 뷰가 고른다.
+- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_chunk`, `chunk_vec`, `mail_fts`만 비운다.
+- 이미지 텍스트에는 모델이 거부하거나("이미지가 없다") 빈 결과를 낸 경우를 `status`로 남긴다(PoC-6).
+
+### 위키층 (P3 이후)
+
+P0에서는 표를 만들지 않는다. 위키 페이지는 `okf/wiki/` 아래 파일과 근거 메일 링크 표로 설계한다.
+
+### 사용자 입력 (소유: 표마다 표시)
+
+AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
+
+| 표 | 소유 | 내용 |
+|---|---|---|
+| `triage_override` | triage | 사용자가 직접 정한 등재 상태(제외함에서 되돌리기, 직접 제외) |
+| `sender_rule` | triage | 사용자 발신자 규칙(주소·도메인 → 상태) |
+| `decision_request` | triage | 판단 요청(묻는 내용, 선택지, 기본값, 상태 open·answered·expired, 만료 시각) |
+| `decision_answer` | triage | 판단 응답 |
+| `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다 |
+| `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |
+| `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트 |
+| `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
+
+- `decision_request`는 앱이 만들지만 응답과 묶여 있고 만료 기록이 사용자 경험에 남아야 하므로 사용자 입력 쪽에 둔다.
+- **완전 삭제 흔적**: 사용자가 완전 삭제한 메일도 PST나 메일함에는 남아 있어 다음 수집에서 다시 들어올 수 있다. 그래서 식별 키만 `purge_tombstone`에 남기고, 수집은 여기 있는 메일을 건너뛴다.
+
+### 현재 등재 상태
+
+판정은 우선순위가 다른 여러 출처에서 오므로 뷰 `mail_status`로 하나를 고른다.
+
+1. `triage_override`(사용자가 직접 정함)
+2. `decision_answer`에서 나온 판정
+3. `triage_result`의 최신 행(규칙, 스레드 상속, LLM)
+4. 판단 요청이 열려 있으면 그 요청의 기본값(등재 쪽)
+
+### 작업과 이벤트 (소유: core.jobs, core.events)
+
+| 표 | 내용 | 주요 열 |
+|---|---|---|
+| `job` | 작업 | `kind`, `params`, `state`(queued·running·paused·done·failed), `progress_done`, `progress_total`, `created_at`, `started_at`, `finished_at` |
+| `job_checkpoint` | 작업 진행 위치 | `job_id`, `cursor`(JSON), `updated_at` |
+| `job_failure` | 실패한 항목 | `job_id`, `stage`, `item_ref`, `error`, `attempts`, `last_at`, `resolved` |
+| `event` | 이벤트 아웃박스 | `id`(증가), `type`, `payload`(JSON), `created_at` |
+| `event_cursor` | 구독자 커서 | `subscriber`, `last_event_id` |
+| `schema_migration` | 스키마 버전 | `version`, `applied_at` |
+
+- 처리한 이벤트는 모든 구독자의 커서가 지난 뒤 7일이 지나면 지운다.
+
+## 삭제와 정리
+
+- **제외**: 표에서 지우지 않는다. 등재 상태만 바뀌고, 색인과 메일 Markdown이 이벤트를 받아 정리한다.
+- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)).
+- **정리 작업**: 어떤 행도 가리키지 않는 원본 파일과 오래된 이벤트를 주 1회 지운다.
+
+## 대안과 선택 이유
+
+- **PST 메일도 `.msg`로 저장**: 파일 형식이 하나로 통일되지만, `.msg`를 만들려면 Outlook이나 MAPI 쓰기 라이브러리가 필요하다. 쓸 만한 Python 라이브러리가 없고 직접 쓰면 형식 오류 위험이 크다. 속성 묶음은 원래 바이트를 잃지 않으므로 원본층의 조건(그대로 보관, 해시 검증)을 만족한다.
+- **메일 Markdown을 DB에만 두기**: 에이전트가 파일을 따라 탐색하는 OKF 방식([메일 Markdown](mail-markdown-design.md))을 쓰려면 파일이 있어야 한다. 파일은 정규화층 산출물로 언제든 다시 만든다.
+- **판정을 덮어쓰기**: 표는 단순해지지만, 판정이 왜 바뀌었는지(규칙 변경, 사용자 응답, 모델 교체)를 잃는다. 판정은 적게 바뀌므로 이력을 남겨도 비용이 작다.
+- **Outlook EntryID를 메일 키로 쓰기**: 폴더 이동만으로 바뀐다(PoC-2).
+
+## 검증 기준
+
+- 같은 PST를 두 번 적재해도 `mail`, `mail_copy`, 원본 파일 수가 늘지 않는다.
+- 같은 메일이 받은 편지함과 PST에 모두 있으면 `mail` 1행, `mail_copy` 2행이다.
+- 폴더 이동 뒤 다시 수집하면 `mail_copy` 수는 그대로이고 폴더만 바뀐다.
+- "검색 색인 처음부터 다시 만들기" 뒤에도 판정, 판단 응답, 첨부 텍스트, 이미지 텍스트가 남는다.
+- 완전 삭제한 메일은 다시 수집해도 돌아오지 않는다.
+- 묶음 쓰기 중 실패하면 원본층·정규화층·작업 진행 위치·이벤트가 모두 이전 상태로 남는다(PoC-5).
