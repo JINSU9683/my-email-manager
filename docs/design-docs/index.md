@@ -11,5 +11,6 @@
 - [수집과 정규화](ingestion-design.md) - COM·PST 어댑터, 증분과 이동·삭제 감지, 본문 추출, 스레드 복원, 인용 분리
 - [메일 Markdown](mail-markdown-design.md) - 메일별 OKF Markdown 형식과 탐색용 index.md 구조
 - [등재 판정과 판단 요청](triage-design.md) - 규칙·스레드 상속·로컬 LLM 판정 순서, 판단 요청 묶기·하루 한도·만료, 제외함, 아침 알림
+- [첨부와 이미지 텍스트화](attachments-design.md) - 형식별 문서 추출, 장식 이미지 판별, 로컬 비전 모델 텍스트화, 해시 단위 재사용, 요약, 메일 Markdown 삽입
 
 <!-- 문서 생성 시 제목·상대경로·짧은 설명을 추가 -->

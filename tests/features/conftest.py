@@ -12,7 +12,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
 
-from ..ingestion.conftest import SAMPLE_PST
+from .ingestion.conftest import SAMPLE_PST
 
 
 @pytest.fixture(scope="session")

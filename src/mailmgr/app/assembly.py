@@ -17,12 +17,28 @@ from mailmgr.core.llm import (
     LlmGateway,
     StageConfig,
     WindowsCredentialStore,
+    load_endpoint,
+    load_stage,
     save_endpoint,
     save_stage,
 )
 from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.features.attachments.adapters.ollama import unload
+from mailmgr.features.attachments.domain.rules import SUMMARY_SYSTEM_PROMPT
+from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
+from mailmgr.features.attachments.service import (
+    ENRICH,
+    EXTRACT,
+    SUMMARY_STAGE,
+    VISION_STAGE,
+    EnrichJob,
+    ExtractJob,
+    blob_text,
+    gateway_summarizer,
+    gateway_vision,
+)
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
-from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
+from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.triage.adapters.toast import show_toast
 from mailmgr.features.triage.domain.rules import DEFAULT_SYSTEM_PROMPT
@@ -39,7 +55,13 @@ from mailmgr.features.triage.service import (
     surface_requests,
 )
 
-MIGRATIONS = [*CORE_MIGRATIONS, *LLM_MIGRATIONS, *INGESTION_MIGRATIONS, *TRIAGE_MIGRATIONS]
+MIGRATIONS = [
+    *CORE_MIGRATIONS,
+    *LLM_MIGRATIONS,
+    *INGESTION_MIGRATIONS,
+    *TRIAGE_MIGRATIONS,
+    *ATTACHMENTS_MIGRATIONS,
+]
 
 LOCAL_ENDPOINT = Endpoint(
     name="ollama",
@@ -49,6 +71,8 @@ LOCAL_ENDPOINT = Endpoint(
 )
 LAST_NOTICE = "last_notified_at"
 DEFAULT_TRIAGE_MODEL = "gemma4:e4b"  # 등재 판정 설계 "샘플 실측"
+DEFAULT_VISION_MODEL = "qwen3-vl:8b-instruct"  # 첨부와 이미지 텍스트화 설계, PoC-6
+DEFAULT_SUMMARY_MODEL = "gemma4:e4b"
 
 
 def open_store(data_dir: Path) -> Store:
@@ -60,32 +84,67 @@ def open_store(data_dir: Path) -> Store:
 
 
 def ensure_default_llm(conn: sqlite3.Connection) -> None:
-    """처음 실행: 로컬 Ollama endpoint와 등재 판정 단계를 만든다. 사용자가 바꾼 설정은 건드리지 않는다."""
+    """처음 실행: 로컬 Ollama endpoint와 기본 단계를 만든다. 사용자가 바꾼 설정은 건드리지 않는다."""
     if conn.execute("SELECT 1 FROM llm_endpoint WHERE name = ?", (LOCAL_ENDPOINT.name,)).fetchone() is None:
         save_endpoint(conn, LOCAL_ENDPOINT)
-    if conn.execute("SELECT 1 FROM llm_stage WHERE stage = ?", (LLM_STAGE,)).fetchone() is None:
-        save_stage(
-            conn,
-            StageConfig(
-                LLM_STAGE,
-                LOCAL_ENDPOINT.name,
-                DEFAULT_TRIAGE_MODEL,
-                system_prompt=DEFAULT_SYSTEM_PROMPT,
-                max_tokens=512,
-            ),
-        )
+    defaults = [
+        StageConfig(
+            LLM_STAGE,
+            LOCAL_ENDPOINT.name,
+            DEFAULT_TRIAGE_MODEL,
+            system_prompt=DEFAULT_SYSTEM_PROMPT,
+            max_tokens=512,
+        ),
+        StageConfig(VISION_STAGE, LOCAL_ENDPOINT.name, DEFAULT_VISION_MODEL, max_tokens=2048),
+        StageConfig(
+            SUMMARY_STAGE,
+            LOCAL_ENDPOINT.name,
+            DEFAULT_SUMMARY_MODEL,
+            system_prompt=SUMMARY_SYSTEM_PROMPT,
+            max_tokens=1024,
+        ),
+    ]
+    for st in defaults:
+        if conn.execute("SELECT 1 FROM llm_stage WHERE stage = ?", (st.stage,)).fetchone() is None:
+            save_stage(conn, st)
 
 
 def gateway(settings: Settings) -> LlmGateway:
     return LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs")
 
 
+def okf_blob_text(conn: sqlite3.Connection, blob_hash: str) -> BlobText | None:
+    """첨부 처리 결과를 메일 Markdown 형식으로 넘긴다(두 기능 모듈은 서로 import하지 않는다)."""
+    got = blob_text(conn, blob_hash)
+    if got is None:
+        return None
+    return BlobText(
+        got.kind, got.status, got.text_md, got.description, got.model, got.summary, got.summary_model
+    )
+
+
+def release_model(conn: sqlite3.Connection, stage: str) -> None:
+    """단계의 모델이 로컬 Ollama에 있으면 GPU에서 내린다(`keep_alive: 0`)."""
+    st = load_stage(conn, stage)
+    unload(load_endpoint(conn, st.endpoint).base_url, st.model)
+
+
 def handlers(store: Store, settings: Settings, llm: LlmGateway | None) -> Mapping[str, JobHandler]:
-    """이벤트 구독 작업 묶음: 정규화 → 등재 판정 → 메일 Markdown."""
+    """이벤트 구독 작업 묶음: 정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 비전·요약."""
     return {
         NORMALIZE: NormalizeJob(store.blobs),
         TRIAGE: TriageJob(gateway_classifier(llm) if llm is not None else None),
-        OKF_RENDER: OkfRenderJob(settings.data_dir / "okf", triage_state=current_state),
+        EXTRACT: ExtractJob(store.blobs, current_state),
+        ENRICH: EnrichJob(
+            store.blobs,
+            current_state,
+            gateway_vision(llm) if llm is not None else None,
+            gateway_summarizer(llm) if llm is not None else None,
+            release_model,
+        ),
+        OKF_RENDER: OkfRenderJob(
+            settings.data_dir / "okf", triage_state=current_state, blob_text=okf_blob_text
+        ),
     }
 
 

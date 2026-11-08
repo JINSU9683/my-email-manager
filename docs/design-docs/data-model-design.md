@@ -68,15 +68,14 @@ run.lock                # 작업 실행권 잠금 파일
 | `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(new·conversation_index·in_reply_to·references·root·quote), `depth` |
 | `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `normalizer_version` |
 | `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
-| `image` | 이미지(해시 단위) | `blob_hash`, `width`, `height`, `is_decorative`, `decorative_reason` |
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
-| `attachment_text` | 첨부 문서에서 뽑은 텍스트 | `blob_hash`, `text_md`, `extractor`, `extractor_version` |
+| `attachment_text` | 첨부 문서에서 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·needs_vision·refused), `text_md`, `extractor`(python-docx·openpyxl·pypdfium2·html·text·email·olefile·vlm), `extractor_version`, 스캔본을 비전 모델로 읽었으면 `model`·`ai_run_id` |
 | `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
 | `mail_marker` | 전송 헤더의 자동 발송 표시(등재 판정이 읽음) | `mail_id`, `marker`(`auto-submitted:…`, `precedence:bulk`, `list-id`, `list-unsubscribe` 등) |
 
 - 스레드 표에는 가지를 따로 저장하지 않는다. `parent_mail_id`로 트리를 만들면 자식이 둘 이상인 지점에서 가지가 나뉜다. 화면과 위키는 이 트리에서 가지를 계산한다.
 - 인용 블록이 저장된 메일과 맞으면 `quoted_mail_id`를 채운다. 맞는 메일이 없으면 인용에서 되살린 **복원된 메일**(`mail.is_restored = 1`)을 만들고 그 메일을 가리킨다. 복원된 메일은 원본 개체가 없다.
-- 첨부 텍스트와 이미지는 해시 단위라 같은 파일은 한 번만 처리한다.
+- 첨부 텍스트와 이미지는 해시 단위라 같은 파일은 한 번만 처리한다. 이미지 크기와 장식 여부는 따로 표를 두지 않고 `image_text`에 둔다(장식이면 `status = decorative`).
 
 ### AI층 (소유: 표마다 표시)
 
@@ -84,8 +83,8 @@ run.lock                # 작업 실행권 잠금 파일
 |---|---|---|---|
 | `ai_run` | core.llm | 실행 기록 | `stage`, `endpoint`, `model`, `prompt_version`, `params`(effort·max_tokens), `started_at`, `finished_at`, `input_tokens`, `output_tokens` |
 | `triage_result` | triage | 규칙·LLM·상속 판정 | `mail_id`, `state`(indexed·record_only·excluded), `decided_by`(rule·llm·thread_inherit·default), `rule_id`, `confidence`, `reason`, `ai_run_id` |
-| `image_text` | attachments | 이미지 텍스트화 결과 | `blob_hash`, `text_md`, `description`, `method`(vlm·ocr), `ai_run_id`, `status`(done·refused·failed) |
-| `attachment_summary` | attachments | 첨부·이미지 요약 | `blob_hash`, `summary`, `ai_run_id` |
+| `image_text` | attachments | 이미지 크기·장식 판별과 텍스트화 결과(해시 단위) | `blob_hash`, `status`(pending·decorative·done·refused·failed·unsupported), `width`, `height`, `text_md`, `description`, `method`(vlm·ocr), `model`, `ai_run_id` |
+| `attachment_summary` | attachments | 긴 첨부 텍스트 요약 | `blob_hash`, `status`(done·failed), `summary`, `model`, `ai_run_id` |
 | `index_chunk` | search | 색인 단위 | `owner_kind`(mail·attachment·이후 thread_summary 등), `owner_id`, `seq`, `text`, `token_count`, `embed_model` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰) | `rowid = mail_id`, `subject`, `body`, `attachments` |

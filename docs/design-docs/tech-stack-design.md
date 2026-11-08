@@ -15,6 +15,7 @@ last_updated: 2026-11-08
 | 언어·환경 | Python 3.12 + uv, 의존성 해시 고정 lock | 주요 라이브러리가 3.12 이상을 요구한다. PyPI 공급망 사고에 대비해 해시로 고정한다. | 어려움 |
 | PST 파서 | libpff-python(pypff) | Windows 휠이 있고 활발히 관리되며 모든 MAPI 속성에 접근한다. | 수집 어댑터 안 |
 | 본문 변환 | compressed-rtf, RTFDE(+ Lark 파서 재사용), striprtf, olefile(`.msg`), BeautifulSoup4 + lxml, markdownify | 압축 RTF·캡슐화 HTML·순수 RTF·`.msg`를 모두 같은 속성 묶음으로 읽고 Markdown으로 바꾼다([본문 참고 자료](../references/mail-content-reference.md)). | 정규화 안 |
+| 첨부 문서·이미지 | python-docx, openpyxl(값 모드), pypdfium2, Pillow, 로컬 비전 모델(`qwen3-vl:8b-instruct`) | 형식별 가벼운 추출기로 샘플 정답 텍스트와 맞는다. docling은 CPU판 torch를 끌어와 임베딩의 GPU판 고정과 충돌한다([첨부와 이미지 텍스트화](attachments-design.md)). | 첨부 처리 어댑터 안 |
 | Outlook 연동 | pywin32(COM) | 증분 읽기, 초안 저장, 자동 실행([ADR-0004](adr/0004-outlook-access-and-ingestion.md)) | 수집·초안 어댑터 안 |
 | 기준 저장소·검색 색인 | SQLite + FTS5 + Kiwi 형태소 + sqlite-vec, 원본 파일은 해시 이름 폴더 | [ADR-0006](adr/0006-sqlite-single-store.md) | 검색 포트 뒤 |
 | 임베딩 | 초기 구축 때 선택(기본 KURE-v3, 후보 KURE-v1·arctic-ko·Qwen3-Embedding-4B), 인프로세스 sentence-transformers(`encode_query`/`encode_document`, attention은 `sdpa`) | KURE-v3는 한국어 검색 점수가 높고(MTEB-ko v2 0.8027, KURE-v1 0.7616, 모델 카드 자체 측정) 8,192토큰을 처리한다. 최신 transformers(Ministral3 구조)가 필요하다. | 불가([ADR-0008](adr/0008-embedding-model-fixed-at-setup.md)) |

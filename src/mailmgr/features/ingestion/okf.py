@@ -16,6 +16,7 @@ import re
 import sqlite3
 import tempfile
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,12 +42,49 @@ _TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9]*(\s[^<>]*)?/?>")
 _IMG_RE = re.compile(r"!\[[^\]]*\]\(img:([0-9a-f]{64})\)")
 _EXT_LINK_RE = re.compile(r"\[([^\]]*)\]\((?!\.{0,2}/?[\w-]+\.md\))[^)]*\)")
 
+ATTACHMENT_INLINE_LIMIT = 2000  # 이보다 긴 첨부 텍스트는 m-*.aN.md로 따로 둔다
+_HEADING_RE = re.compile(r"^(#{1,6})\s", re.M)
+
 TriageState = Callable[[sqlite3.Connection, int], str | None]
+
+
+@dataclass(frozen=True)
+class BlobText:
+    """첨부 처리 모듈의 결과(조립이 변환해 넘긴다). 수집 모듈은 첨부 처리 모듈을 import하지 않는다."""
+
+    kind: str  # image · document
+    status: str
+    text_md: str
+    description: str
+    model: str | None  # 비전 모델로 만든 텍스트면 모델 이름
+    summary: str
+    summary_model: str | None
+
+
+BlobLookup = Callable[[sqlite3.Connection, str], BlobText | None]
 
 
 def pending_state(conn: sqlite3.Connection, mail_id: int) -> str | None:
     """등재 판정이 아직 없을 때: 모든 메일을 대상으로 두고 상태를 pending으로 적는다."""
     return "pending"
+
+
+def no_blob_text(conn: sqlite3.Connection, blob_hash: str) -> BlobText | None:
+    """첨부 처리가 연결되지 않았을 때: 모든 이미지를 텍스트화 대기로 둔다."""
+    return None
+
+
+def _quote(label: str, lines: Iterable[str]) -> list[str]:
+    return [f"> **[{label}]**", *[f"> {line}".rstrip() for line in lines]]
+
+
+def _demote(text: str, base: int = 3) -> str:
+    """첨부 안의 제목이 메일 문서의 절 구조를 깨지 않게 낮춘다."""
+    return _HEADING_RE.sub(lambda m: "#" * min(len(m.group(1)) + base, 6) + " ", text)
+
+
+def _indent(lines: Iterable[str], pad: str = "  ") -> list[str]:
+    return [f"{pad}{line}" if line else "" for line in lines]
 
 
 def _q(value: Any) -> str:
@@ -86,6 +124,18 @@ def _clean_md(text: str) -> str:
     return _EXT_LINK_RE.sub(r"\1", text)
 
 
+def _clean_md_keep_images(text: str) -> str:
+    """`_clean_md`와 같되 이미지 자리표시자(`![](img:해시)`)는 남긴다."""
+    keep: list[str] = []
+
+    def stash(m: re.Match[str]) -> str:
+        keep.append(m.group(0))
+        return f"\x00{len(keep) - 1}\x00"
+
+    cleaned = _clean_md(_IMG_RE.sub(stash, text))
+    return re.sub("\x00(\\d+)\x00", lambda m: keep[int(m.group(1))], cleaned)
+
+
 def _write(path: Path, content: str) -> bool:
     """내용이 바뀐 때만 임시 파일에 쓴 뒤 이름 바꾸기로 바꾼다."""
     data = content.encode("utf-8")
@@ -105,11 +155,16 @@ def _write(path: Path, content: str) -> bool:
 
 class OkfWriter:
     def __init__(
-        self, conn: sqlite3.Connection, root: Path, triage_state: TriageState = pending_state
+        self,
+        conn: sqlite3.Connection,
+        root: Path,
+        triage_state: TriageState = pending_state,
+        blob_text: BlobLookup = no_blob_text,
     ) -> None:
         self.conn = conn
         self.root = root
         self.triage_state = triage_state
+        self.blob_text = blob_text
 
     # --- 경로 ---------------------------------------------------------------------------------
     def mail_rel(self, mail_id: int) -> str | None:
@@ -129,18 +184,19 @@ class OkfWriter:
         for old in self.root.glob(f"mails/*/m-{mail_id:06d}.md"):
             months.add(old.parent.name)
         rel = self.mail_rel(mail_id)
-        if rel is None:
-            for old in self.root.glob(f"mails/*/m-{mail_id:06d}.md"):
-                old.unlink()
-            return months
-        for old in self.root.glob(f"mails/*/m-{mail_id:06d}.md"):
-            if old != self.root / rel:
-                old.unlink()  # 보낸 시각이 고쳐져 달이 바뀐 경우
-        _write(self.root / rel, self._mail_doc(mail_id, rel))
-        months.add(rel.split("/")[1])
+        keep: set[Path] = set()
+        if rel is not None:
+            keep.add(self.root / rel)
+            _write(self.root / rel, self._mail_doc(mail_id, rel, keep))
+            months.add(rel.split("/")[1])
+        # 문서를 만들지 않게 됐거나, 보낸 시각이 고쳐져 달이 바뀌었거나, 첨부 텍스트가 짧아진 경우
+        for pattern in (f"mails/*/m-{mail_id:06d}.md", f"mails/*/m-{mail_id:06d}.a*.md"):
+            for old in self.root.glob(pattern):
+                if old not in keep:
+                    old.unlink()
         return months
 
-    def _mail_doc(self, mail_id: int, rel: str) -> str:
+    def _mail_doc(self, mail_id: int, rel: str, written: set[Path]) -> str:
         m = self._mail(mail_id)
         if m is None:
             raise KeyError(f"없는 메일: {mail_id}")
@@ -151,8 +207,8 @@ class OkfWriter:
         to = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "to"]
         cc = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "cc"]
         atts = self.conn.execute(
-            "SELECT filename, size, content_id, is_inline, method FROM attachment WHERE mail_id = ? ORDER BY "
-            "ordinal",
+            "SELECT filename, size, content_id, is_inline, method, blob_hash FROM attachment"
+            " WHERE mail_id = ? ORDER BY ordinal",
             (mail_id,),
         ).fetchall()
         body_cids = self._body_image_hashes(mail_id)
@@ -238,20 +294,94 @@ class OkfWriter:
             out.append("")
         if listed:
             out += ["## 첨부", ""]
-            for a in listed:
-                kind = " (첨부 메일)" if a["method"] == "embedded_msg" else ""
-                out.append(
-                    f"- `{(a['filename'] or '(이름 없음)').replace('`', '')}` ({_size(a['size'])}){kind}"
-                )
-            out.append("")
+            for n, a in enumerate(listed, 1):
+                out += self._attachment(mail_id, n, a, rel, title, written)
         return "\n".join(out)
+
+    def _attachment(
+        self, mail_id: int, n: int, a: sqlite3.Row, rel: str, mail_title: str, written: set[Path]
+    ) -> list[str]:
+        """첨부 목록 한 항목: 이름·크기, 그 아래 요약과 첨부 텍스트(길면 따로 둔 문서 링크)."""
+        name = (a["filename"] or "(이름 없음)").replace("`", "")
+        head = f"- `{name}` ({_size(a['size'])})" + (" (첨부 메일)" if a["method"] == "embedded_msg" else "")
+        c = self.blob_text(self.conn, a["blob_hash"]) if a["blob_hash"] else None
+        body: list[str] = []
+        if c is not None and c.kind == "image":
+            body = self._image_lines(c)
+        elif c is not None and c.status == "needs_vision":
+            body = ["(스캔본: 텍스트화 대기)"]
+        elif c is not None and c.status in ("refused", "failed"):
+            body = ["(텍스트로 바꾸지 못함)"]
+        elif c is not None and c.status == "done" and c.text_md:
+            text = _demote(_clean_md(c.text_md))
+            if c.summary:
+                body += [*_quote(f"요약 · 자동 생성 · {c.summary_model or '모델 미상'}", [c.summary]), ""]
+            if len(c.text_md) > ATTACHMENT_INLINE_LIMIT:
+                a_rel = rel[: -len(".md")] + f".a{n}.md"
+                head += f" — [추출 텍스트]({Path(a_rel).name})"
+                self._write_attachment(mail_id, a_rel, name, mail_title, c, text)
+                written.add(self.root / a_rel)
+            elif c.model:
+                body += _quote(f"첨부 텍스트 · 자동 생성 · {c.model}", text.splitlines())
+            else:
+                body += text.splitlines()
+        while body and not body[-1]:
+            body.pop()
+        if not body:
+            return [head, ""]
+        return [head, "", *_indent(body), ""]
+
+    def _write_attachment(
+        self, mail_id: int, a_rel: str, name: str, mail_title: str, c: BlobText, text: str
+    ) -> None:
+        label = f"자동 생성 · {c.model}" if c.model else "자동 추출"
+        out = [
+            "---",
+            "type: Attachment",
+            f"title: {_q(name)}",
+            f"description: {_q(f'메일 「{mail_title}」의 첨부 텍스트, {len(c.text_md):,}자')}",
+            f"mail: {_q(f'm-{mail_id:06d}.md')}",
+            f"format_version: {FORMAT_VERSION}",
+            "---",
+            "",
+            f"# {name}",
+            "",
+            f"[메일로 돌아가기](m-{mail_id:06d}.md) · {label}",
+            "",
+        ]
+        if c.summary:
+            out += [*_quote(f"요약 · 자동 생성 · {c.summary_model or '모델 미상'}", [c.summary]), ""]
+        out += [text, ""]
+        _write(self.root / a_rel, "\n".join(out))
+
+    def _image_lines(self, c: BlobText | None) -> list[str]:
+        """이미지 자리에 넣을 줄. 장식·형식 미지원은 아무것도 넣지 않는다."""
+        if c is None or c.status == "pending":
+            return ["[이미지: 텍스트화 대기]"]
+        if c.status in ("refused", "failed"):
+            return ["[이미지: 텍스트화하지 못함]"]
+        if c.status != "done" or not (c.text_md or c.description):
+            return []
+        lines = _clean_md(c.text_md).splitlines() if c.text_md else []
+        if c.description:
+            lines += (
+                ["", f"설명: {_clean_md(c.description)}"] if lines else [f"설명: {_clean_md(c.description)}"]
+            )
+        return _quote(f"이미지 텍스트 · 자동 생성 · {c.model or '모델 미상'}", lines)
 
     def _body(self, text: str, known_images: set[str]) -> str:
         def image(m: re.Match[str]) -> str:
-            # 이미지 텍스트화(첨부 처리 모듈)가 생기기 전에는 대기 표시만 둔다
-            return "[이미지: 텍스트화 대기]" if m.group(1) in known_images else ""
+            if m.group(1) not in known_images:
+                return ""
+            lines = self._image_lines(self.blob_text(self.conn, m.group(1)))
+            if not lines:
+                return ""
+            if len(lines) == 1:
+                return lines[0]
+            return "\n\n" + "\n".join(lines) + "\n\n"  # 인용 블록은 문단 사이에 둔다
 
-        return _clean_md(_IMG_RE.sub(image, text))  # 이미지 자리표시자를 먼저 바꾼다(링크 정리에 걸리지 않게)
+        # 본문의 남은 태그·외부 링크를 먼저 지우고 이미지 자리를 바꾼다(이미지 텍스트도 따로 정리한다)
+        return re.sub(r"\n{3,}", "\n\n", _IMG_RE.sub(image, _clean_md_keep_images(text)))
 
     def _body_image_hashes(self, mail_id: int) -> set[str]:
         return {
@@ -456,7 +586,7 @@ class OkfWriter:
     def render_top(self) -> None:
         months = sorted({p.parent.name for p in self.root.glob("mails/*/index.md")}, reverse=True)
         tmonths = sorted({p.stem for p in self.root.glob("threads/????-??.md")}, reverse=True)
-        n_mail = sum(1 for _ in self.root.glob("mails/*/m-*.md"))
+        n_mail = sum(1 for p in self.root.glob("mails/*/m-*.md") if re.fullmatch(r"m-\d{6}", p.stem))
         n_thread = sum(1 for _ in self.root.glob("threads/t-*.md"))
         period = f"{months[-1]} ~ {months[0]}" if months else "없음"
         _write(
@@ -562,10 +692,15 @@ class OkfRenderJob:
     TYPES = frozenset({MAIL_NORMALIZED, MAIL_TRIAGED, ATTACHMENT_TEXT_READY, COPY_CHANGED, MAIL_PURGED})
 
     def __init__(
-        self, okf_root: Path, triage_state: TriageState = pending_state, batch_size: int = 200
+        self,
+        okf_root: Path,
+        triage_state: TriageState = pending_state,
+        blob_text: BlobLookup = no_blob_text,
+        batch_size: int = 200,
     ) -> None:
         self.root = okf_root
         self.triage_state = triage_state
+        self.blob_text = blob_text
         self.batch_size = batch_size
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
@@ -573,7 +708,7 @@ class OkfRenderJob:
         page = fetch(ctx.conn, SUBSCRIBER, self.TYPES, limit=self.batch_size)
         ids = [int(e.payload["mail_id"]) for e in page.events if "mail_id" in e.payload]
         if ids:
-            OkfWriter(ctx.conn, self.root, self.triage_state).render(ids)
+            OkfWriter(ctx.conn, self.root, self.triage_state, self.blob_text).render(ids)
         if page.scanned_to:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
         return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)

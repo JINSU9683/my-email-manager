@@ -26,7 +26,11 @@ last_verified: 2026-11-08
 
 | 이름 | 용도 | 라이선스 | 링크 |
 |---|---|---|---|
-| docling | PDF·Office → Markdown(표 포함) | MIT | [GitHub](https://github.com/docling-project/docling), [지원 포맷](https://docling-project.github.io/docling/usage/supported_formats/) |
+| python-docx | `.docx` 문단·표 읽기(채택) | MIT | [GitHub](https://github.com/python-openxml/python-docx) |
+| openpyxl | `.xlsx` 값 읽기(채택) | MIT | [문서](https://openpyxl.readthedocs.io/) |
+| pypdfium2 | PDF 텍스트 층·쪽 렌더링(채택) | Apache-2.0 / BSD-3-Clause | [GitHub](https://github.com/pypdfium2-team/pypdfium2) |
+| Pillow | 이미지 크기·PNG 변환(채택) | MIT-CMU | [GitHub](https://github.com/python-pillow/Pillow) |
+| docling | PDF·Office → Markdown(표 포함). torch 의존으로 보류 | MIT | [GitHub](https://github.com/docling-project/docling), [지원 포맷](https://docling-project.github.io/docling/usage/supported_formats/) |
 | markitdown | 가벼운 대체 변환기 | MIT | [GitHub](https://github.com/microsoft/markitdown) |
 | PaddleOCR (PP-OCRv5 한국어) | 한국어 OCR(대체 경로) | Apache-2.0 | [GitHub](https://github.com/PaddlePaddle/PaddleOCR), [한국어 모델](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec) |
 | Ollama `qwen3-vl:8b-instruct` | 내용 이미지 텍스트화·설명(기본 로컬 비전 모델) | Apache-2.0 | [qwen3-vl](https://ollama.com/library/qwen3-vl) |

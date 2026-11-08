@@ -43,7 +43,7 @@ tests/                           # 모듈별 단위 테스트, 수용 기준 테
 |---|---|---|
 | `domain/` | 순수 규칙(스레드 복원, 인용 분리, 장식 이미지 판별, 판정 규칙). 입출력이 없다. | 표준 라이브러리, `core.ports`의 자료형 |
 | `service.py` | 사용 사례(묶음 처리, 이벤트 구독 처리) | `domain`, `core.*` |
-| `adapters/` | 외부 라이브러리 감싸기(pypff, COM, docling, Ollama 비전 등) | 외부 라이브러리 |
+| `adapters/` | 외부 라이브러리 감싸기(pypff, COM, python-docx·openpyxl·pypdfium2, Pillow, Ollama 등) | 외부 라이브러리 |
 | `api.py` | 이 모듈의 FastAPI 라우터 | `service` |
 
 도메인 규칙을 순수 함수로 두는 이유는, 스레드·인용·판정 규칙이 가장 자주 바뀌고 실제 메일 없이 합성 데이터로 시험해야 하기 때문이다.
@@ -136,7 +136,7 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 
 ### 조립 (`app.assembly`)
 
-기능 모듈은 서로 import하지 않으므로, 둘을 잇는 일은 `app/assembly.py`가 한다: 모든 마이그레이션 목록, 처음 실행 때 로컬 Ollama endpoint와 등재 판정 단계 기본값, 작업 처리기 묶음(정규화 → 등재 판정 → 메일 Markdown, 메일 Markdown에 현재 등재 상태 함수를 넘김), 아침 알림.
+기능 모듈은 서로 import하지 않으므로, 둘을 잇는 일은 `app/assembly.py`가 한다: 모든 마이그레이션 목록, 처음 실행 때 로컬 Ollama endpoint와 등재 판정 단계 기본값, 작업 처리기 묶음(정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 비전·요약), 기능 사이 함수 넘기기(메일 Markdown과 첨부 처리에 현재 등재 상태 함수, 메일 Markdown에 첨부·이미지 텍스트 읽기, 첨부 처리에 로컬 모델 내리기), 아침 알림. 비전(`image_text`)·요약(`attachment_summary`) 단계 기본값도 여기서 만든다.
 
 ### 포트 (`core.ports`)
 
