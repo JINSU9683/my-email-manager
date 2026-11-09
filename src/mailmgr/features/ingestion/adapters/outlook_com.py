@@ -73,7 +73,7 @@ class OutlookMailbox:
         """폴더 메타데이터만 읽는다. 항목 본문과 첨부에는 접근하지 않는다."""
         result: list[dict[str, Any]] = []
 
-        def walk(folder: Any, store_id: str, depth: int, defaults: set[str]) -> None:
+        def walk(folder: Any, store_id: str, depth: int, defaults: set[str], pst: bool) -> None:
             entry_id = str(folder.EntryID)
             result.append(
                 {
@@ -85,10 +85,11 @@ class OutlookMailbox:
                     "depth": depth,
                     "default": entry_id in defaults,
                     "selectable": int(folder.DefaultItemType) == 0,
+                    "pst": pst,
                 }
             )
             for child in folder.Folders:
-                walk(child, store_id, depth + 1, defaults)
+                walk(child, store_id, depth + 1, defaults, pst)
 
         for store in self.ns.Stores:
             defaults: set[str] = set()
@@ -96,7 +97,11 @@ class OutlookMailbox:
                 # 기본 폴더가 없는 보관 스토어도 표시한다.
                 with suppress(Exception):
                     defaults.add(str(com_retry(partial(store.GetDefaultFolder, kind)).EntryID))
-            walk(com_retry(store.GetRootFolder), str(store.StoreID), 0, defaults)
+            # 경로는 내보내지 않고 PST 파일 스토어인지만 알린다(대용량 백업을 고를 때 안내).
+            pst = False
+            with suppress(Exception):
+                pst = str(store.FilePath).lower().endswith(".pst")
+            walk(com_retry(store.GetRootFolder), str(store.StoreID), 0, defaults, pst)
         return result
 
     def folder(self, entry_id: str, store_id: str) -> Any:

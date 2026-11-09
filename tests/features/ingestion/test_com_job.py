@@ -358,3 +358,56 @@ def test_sync_rules_skip_retry_and_fallback(tmp_path: Path) -> None:
     assert (r.path, r.state, conn_obj.closed) == ("com", JobState.DONE, True)
     assert _count(store, "SELECT COUNT(*) FROM mail") == 1
     store.close()
+
+
+def _chunked(store: Store, box: FakeMailbox) -> tuple[JobRunner, ComCaptureJob]:
+    handler = ComCaptureJob(
+        store.blobs,
+        lambda: (box, lambda: None),
+        pause=0,
+        now=lambda: datetime(2026, 3, 10, tzinfo=UTC),
+        chunk=2,
+    )
+    return JobRunner(store, {COM_CAPTURE: handler}), handler
+
+
+def test_large_folder_is_processed_in_chunks_with_progress(
+    env: tuple[Store, FakeMailbox, Callable[..., JobState], int],
+) -> None:
+    store, box, _, source_id = env
+    for i in range(5):
+        box.add(f"k{i}", i)
+    runner, _ = _chunked(store, box)
+    jid = runner.submit(COM_CAPTURE, {"source_id": source_id, "mode": "full"})
+    assert runner.run(jid, max_batches=1) == JobState.RUNNING
+    # 큰 폴더도 묶음마다 진행 숫자가 오른다(처음에는 폴더 하나가 묶음 하나라 0에 머물렀다).
+    assert store.writer.execute("SELECT progress_done FROM job WHERE id=?", (jid,)).fetchone()[0] == 2
+    assert _count(store, "SELECT COUNT(*) FROM mail") == 2
+    assert runner.run(jid) == JobState.DONE
+    assert store.writer.execute("SELECT progress_done FROM job WHERE id=?", (jid,)).fetchone()[0] == 5
+    assert _count(store, "SELECT COUNT(*) FROM mail") == 5
+    assert store.writer.execute("SELECT last_sync_utc FROM folder").fetchone()[0] == "2026-03-10T00:00:00Z"
+
+
+def test_restart_mid_folder_resumes_without_marking_folder_complete(
+    env: tuple[Store, FakeMailbox, Callable[..., JobState], int],
+) -> None:
+    store, box, run, source_id = env
+    for i in range(5):
+        box.add(f"k{i}", i)
+    run("full")  # 모두 알고 있는 상태
+    box.remove("k4")
+    for i in range(5, 9):
+        box.add(f"k{i}", i)
+    runner, _ = _chunked(store, box)
+    jid = runner.submit(COM_CAPTURE, {"source_id": source_id, "mode": "full"})
+    assert runner.run(jid, max_batches=1) == JobState.RUNNING
+    # 프로세스가 다시 시작된 것처럼 새 작업 객체가 목록을 새로 받아 저장된 위치부터 잇는다.
+    runner, _ = _chunked(store, box)
+    assert runner.run(jid) == JobState.DONE
+    assert _count(store, "SELECT COUNT(*) FROM mail") == 9  # 빠지거나 겹치지 않는다
+    assert len(box.fetched) == len(set(box.fetched))
+    # 목록을 다시 받은 폴더는 이번 실행에서 완료로 치지 않으므로 사라짐 판단도 미룬다.
+    assert _count(store, "SELECT COUNT(*) FROM mail_copy WHERE status != 'present'") == 0
+    run("full")
+    assert _count(store, "SELECT COUNT(*) FROM mail_copy WHERE status = 'removed_from_mailbox'") == 1

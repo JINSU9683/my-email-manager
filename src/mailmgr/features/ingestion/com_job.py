@@ -6,7 +6,8 @@
 - 부하 제한: 한 번 실행에 가져오기(`fetch`) 최대 개수(기본 200)와 항목 사이 쉼(50ms). 남은 항목은 다음
   실행으로
   넘긴다. 다 처리하지 못한 폴더는 동기화 시각을 올리지 않고, 사라짐 판단도 하지 않는다.
-- 묶음 하나가 폴더 하나다. 폴더마다 데이터·진행 위치·이벤트를 한 트랜잭션에 저장한다.
+- 폴더 목록을 한 번 받아 200개씩 묶음으로 처리하고, 묶음마다 데이터·진행 위치·이벤트를 한 트랜잭션에
+  저장한다. 다시 시작해 목록을 새로 받은 폴더는 이번 실행에서 완료로 치지 않는다.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ COM_CAPTURE = "ingestion.com_capture"
 HOURLY_FETCH_LIMIT = 200
 NIGHTLY_FETCH_LIMIT = 2000
 ITEM_PAUSE_S = 0.05
+CHUNK_SIZE = 200  # 묶음 하나의 항목 수. 큰 폴더도 진행 숫자가 오르고 중간부터 이어 한다.
 SYNC_OVERLAP = timedelta(minutes=2)  # 시계 오차·저장 지연 대비
 
 
@@ -88,8 +90,12 @@ class ComCaptureJob:
         pause: float = ITEM_PAUSE_S,
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        chunk: int = CHUNK_SIZE,
     ) -> None:
         self.blobs = blobs
+        self.chunk = chunk
+        # (작업 번호, 폴더 번호, 목록 받은 시각, 목록). 폴더가 끝나거나 작업이 바뀌면 버린다.
+        self._listing: tuple[int, int, datetime, list[CopyRef]] | None = None
         self.open_mailbox = open_mailbox
         self.pause = pause
         self.sleep = sleep
@@ -97,6 +103,7 @@ class ComCaptureJob:
         self._session: _Session | None = None
 
     def close(self) -> None:
+        self._listing = None
         if self._session is not None:
             self._session.close()
             self._session = None
@@ -133,17 +140,29 @@ class ComCaptureJob:
         mailbox = self._mailbox()
         cap = Capturer(ctx.conn, self.blobs)
         scan = Scan(id=ctx.job_id, source_id=source_id, full=full)
-        listed_at = self.now()
-        since = None
-        if not full:
-            row = ctx.conn.execute("SELECT last_sync_utc FROM folder WHERE id = ?", (folder_id,)).fetchone()
-            if row["last_sync_utc"]:
-                since = datetime.fromisoformat(row["last_sync_utc"].replace("Z", "+00:00")) - SYNC_OVERLAP
+        mi = int(cursor.get("mi", 0))
+        # 이 폴더 안에서의 상태: 지금까지 모두 처리했는지, 가장 오래된 받은 시각
+        complete = bool(cursor.get("complete", True))
+        oldest_received = cursor.get("oldest")
+        listing = self._listing
+        if listing is None or listing[0] != ctx.job_id or listing[1] != folder_id:
+            since = None
+            if not full:
+                row = ctx.conn.execute(
+                    "SELECT last_sync_utc FROM folder WHERE id = ?", (folder_id,)
+                ).fetchone()
+                if row["last_sync_utc"]:
+                    since = datetime.fromisoformat(row["last_sync_utc"].replace("Z", "+00:00")) - SYNC_OVERLAP
+            listed_at = self.now()
+            listing = (ctx.job_id, folder_id, listed_at, list(mailbox.list_items(com_folder, since)))
+            self._listing = listing
+            if mi > 0:
+                # 다시 시작해 목록을 새로 받았다. 순서가 바뀌었을 수 있어 이번 실행에서는 완료로 치지 않는다.
+                complete = False
+        listed_at, refs = listing[2], listing[3]
 
         processed = 0
-        complete = True
-        oldest_received = None
-        for ref in mailbox.list_items(com_folder, since):
+        for ref in refs[mi : mi + self.chunk]:
             processed += 1
             if ref.received_at is not None and (oldest_received is None or ref.received_at < oldest_received):
                 oldest_received = ref.received_at
@@ -167,10 +186,20 @@ class ComCaptureJob:
                 complete = False  # 실패한 항목이 있으면 다음 실행에서 다시 본다
             elif outcome[0] == Outcome.SKIPPED:
                 continue
+        mi += processed
 
+        state = {"folders": folders, "fetched": fetched, "completed": cursor.get("completed", {})}
+        if mi < len(refs):
+            return BatchResult(
+                cursor={**state, "fi": fi, "mi": mi, "complete": complete, "oldest": oldest_received},
+                processed=processed,
+                done=False,
+            )
+
+        self._listing = None
         if complete:
             if full:
-                cursor.setdefault("completed", {})[str(folder_id)] = oldest_received
+                state["completed"][str(folder_id)] = oldest_received
             ctx.conn.execute(
                 "UPDATE folder SET last_sync_utc = ? WHERE id = ?",
                 (listed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), folder_id),
@@ -179,23 +208,14 @@ class ComCaptureJob:
         if done:
             if full:
                 # 다른 폴더의 새 EntryID·같은 SearchKey를 먼저 처리한 뒤 사라짐을 확정한다.
-                boundaries = {int(k): v for k, v in cursor.get("completed", {}).items()}
+                boundaries = {int(k): v for k, v in state["completed"].items()}
                 cap.finish_scan(scan, list(boundaries), boundaries)
             ctx.conn.execute(
                 "UPDATE source SET last_scan_at = ?, status = 'active' WHERE id = ?",
                 (listed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), source_id),
             )
             self.close()
-        return BatchResult(
-            cursor={
-                "folders": folders,
-                "fi": fi + 1,
-                "fetched": fetched,
-                "completed": cursor.get("completed", {}),
-            },
-            processed=processed,
-            done=done,
-        )
+        return BatchResult(cursor={**state, "fi": fi + 1, "mi": 0}, processed=processed, done=done)
 
     @staticmethod
     def _needs_fetch(conn: sqlite3.Connection, source_id: int, ref: CopyRef) -> bool:

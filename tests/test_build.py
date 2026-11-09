@@ -409,3 +409,52 @@ def test_worker_accepts_queue_commands_between_batches(tmp_path: Path) -> None:
         release.set()
         worker.close()
         store.close()
+
+
+def test_locked_pst_is_skipped_and_initial_build_continues(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import PIPELINE, BuildWorker, enqueue
+    from mailmgr.features.ingestion.adapters.pst import PstLockedError
+    from mailmgr.features.ingestion.pst_job import PST_CAPTURE
+
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    with store.batch() as conn:
+        conn.execute(
+            "INSERT INTO source (kind, path, display_name, status) VALUES ('pst','x.pst','백업','active')"
+        )
+    calls: list[str] = []
+
+    class Locked:
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            raise PstLockedError("잠김")
+
+        def on_failure(self, ctx: BatchContext, exc: Exception) -> None:
+            # 실제 PST 작업처럼 롤백 뒤 실패 기록에서 원천을 대기로 바꾼다.
+            ctx.conn.execute("UPDATE source SET status='pending_locked'")
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            calls.append(self.kind)
+            return BatchResult(None, 1, True, 1)
+
+    def factory(*_: object) -> dict[str, object]:
+        return {PST_CAPTURE: Locked(), **{kind: Handler(kind) for kind in PIPELINE}}
+
+    sid = store.writer.execute("SELECT id FROM source").fetchone()[0]
+    bid = enqueue(
+        store, "initial", steps=[(PST_CAPTURE, {"source_id": sid}), *((kind, {}) for kind in PIPELINE)]
+    )
+    worker = BuildWorker(settings, factory=factory)  # type: ignore[arg-type]
+    assert worker.run_next(store)
+    # 잠긴 PST 하나 때문에 초기 적재 전체가 실패하지 않는다(회사 PC 시험에서 발견).
+    assert store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0] == "done"
+    assert calls == list(PIPELINE)
+    result = store.writer.execute(
+        "SELECT result FROM build_step WHERE build_id=? AND kind=?", (bid, PST_CAPTURE)
+    ).fetchone()[0]
+    assert json.loads(result) == {"path": "locked"}
+    assert store.writer.execute("SELECT status FROM source").fetchone()[0] == "pending_locked"
+    store.close()

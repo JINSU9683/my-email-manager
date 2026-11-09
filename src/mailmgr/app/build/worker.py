@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
@@ -128,6 +129,12 @@ def enqueue(
                 (bid, seq, name, json.dumps(arguments)),
             )
     return bid
+
+
+def _locked(store: Store, step: sqlite3.Row) -> bool:
+    source_id = json.loads(step["params"]).get("source_id")
+    row = store.writer.execute("SELECT status FROM source WHERE id=?", (source_id,)).fetchone()
+    return row is not None and row[0] == "pending_locked"
 
 
 def resume(store: Store, bid: int) -> None:
@@ -270,6 +277,14 @@ class BuildWorker:
                 if state == JobState.PAUSED:
                     self._paused(store, bid)
                     return True
+                if state == JobState.FAILED and step["kind"] == PST_CAPTURE and _locked(store, step):
+                    # Outlook이 연 PST는 잠겨 있다. 빌드는 멈추지 않고 그 PST만 건너뛴다(야간에 다시 읽음).
+                    with store.batch() as conn:
+                        conn.execute(
+                            "UPDATE build_step SET result=? WHERE id=?",
+                            (json.dumps({"path": "locked"}), step["id"]),
+                        )
+                    continue
                 if state == JobState.FAILED:
                     with store.batch() as conn:
                         conn.execute(
