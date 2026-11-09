@@ -30,6 +30,7 @@ class SearchInput(BaseModel):
     filters: dict[str, Any] | None = None
     previous_rewrite: dict[str, Any] | None = None
     page: int = Field(default=1, ge=1, le=5)
+    attachments: bool = True
 
 
 class EvaluationInput(BaseModel):
@@ -77,6 +78,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
                             filters=body.filters,
                             previous_rewrite=body.previous_rewrite,
                             page=body.page,
+                            attachments=body.attachments,
                         )
                     except ValueError as exc:
                         raise HTTPException(422, "검색 입력을 확인하세요") from exc

@@ -47,21 +47,22 @@ def test_query_combines_only_adjacent_nouns_in_one_word() -> None:
 
 @pytest.mark.parametrize("query", ["절연저항", "절연저항은", '"절연저항" OR * : ( )'])
 def test_real_query_analysis_and_safe_phrase(query: str) -> None:
-    assert KiwiTokenizer().gram_phrases(query) == ['grams : "절연 연저 저항"']
+    assert KiwiTokenizer().gram_phrases(query) == ['{grams file_grams} : "절연 연저 저항"']
 
 
 def test_multiple_query_words_keep_separate_phrases_and_quote_safely() -> None:
     assert KiwiTokenizer().gram_phrases("절연저항 측정값") == [
-        'grams : "절연 연저 저항"',
-        'grams : "측정 정값"',
+        '{grams file_grams} : "절연 연저 저항"',
+        '{grams file_grams} : "측정 정값"',
     ]
     assert KiwiTokenizer().gram_phrases('" OR * : ( )') == []
     assert KiwiTokenizer().gram_phrases("반절") == []
-    assert gram_phrase(['a" OR body : "secret']) == 'grams : "a"" OR body : ""secret"'
+    assert gram_phrase(['a" OR body : "secret'], ("grams",)) == 'grams : "a"" OR body : ""secret"'
+    assert KiwiTokenizer().gram_phrases("절연저항", ("grams",)) == ['grams : "절연 연저 저항"']
     conn = sqlite3.connect(":memory:")
     try:
-        conn.execute("CREATE VIRTUAL TABLE f USING fts5(grams,body)")
-        conn.execute("INSERT INTO f VALUES ('other','secret')")
+        conn.execute("CREATE VIRTUAL TABLE f USING fts5(grams,file_grams,body)")
+        conn.execute("INSERT INTO f VALUES ('other','other','secret')")
         assert (
             conn.execute(
                 "SELECT rowid FROM f WHERE f MATCH ?", (gram_phrase(['a" OR body : "secret']),)
@@ -117,6 +118,7 @@ def test_file_grams_only_use_selected_nouns_plus_name_and_description(
     run_index(runner)
     source = job.sources(store.writer)[("mail", "1")]
     assert source.grams.split().count("파일") == 1
+    assert "파일" not in source.file_grams.split()  # 제목·본문에 있는 명사는 첨부 조각에 다시 넣지 않는다
     for word in [*words[:100], "파일이름", "항상설명"]:
         assert matches(store, gram_phrase(noun_grams(word))) == [1]
     for word in [*words[100:], "금지어휘"]:
@@ -146,7 +148,11 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
 
         # v2 쓰기 형식만 재현하고 나머지는 현재 색인 경로와 같은 지문·벡터를 쓴다.
         def old_keywords(
-            conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str], grams: str = ""
+            conn: sqlite3.Connection,
+            mid: int,
+            keywords: tuple[str, str, str],
+            grams: str = "",
+            file_grams: str = "",
         ) -> None:
             doc = conn.execute("INSERT INTO fts_doc(mail_id,live) VALUES (?,1)", (mid,))
             conn.execute(
@@ -162,7 +168,7 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
             table: [tuple(r) for r in store.writer.execute(f"SELECT * FROM {table}")]  # noqa: S608
             for table in ("index_source", "index_chunk", "chunk_vec")
         }
-        assert store.migrate(MIGRATIONS) == [("search", 3), ("search", 4), ("search", 5)]
+        assert store.migrate(MIGRATIONS) == [("search", 3), ("search", 4), ("search", 5), ("search", 6)]
         assert matches(store, 'grams : "절연 연저 저항"') == []
         fake.calls.clear()
         runner, job = indexer(store, fake)

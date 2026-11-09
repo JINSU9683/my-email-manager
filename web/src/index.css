@@ -97,6 +97,7 @@ details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 @media (max-width: 760px) { .topbar { flex-wrap: wrap; gap: 8px; } main { padding: 0 12px; } .status { width: 100%; } }
 .search-box { align-items: flex-end; margin-bottom: 18px; }
 .search-question { flex: 1; }
+.search-option { display: flex; align-items: center; gap: 6px; padding-bottom: 12px; white-space: nowrap; }
 .search-question input { display: block; width: 100%; box-sizing: border-box; padding: 12px; font: inherit; border: 1px solid #c7d2fe; border-radius: 8px; background: #fff; }
 .filter-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .filter-chip { display: inline-flex; background: #e8efff; border-radius: 20px; overflow: hidden; }

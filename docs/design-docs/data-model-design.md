@@ -93,7 +93,7 @@ run.lock                # 작업 실행권 잠금 파일
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
 | `index_chunk` | search | 색인 단위(글 원문 없음, 위치만) | `owner_kind`, `owner_key`, `seq`, `part`(원천 칸), `start`, `end`(정리된 원천 글 안 위치), `token_count`, `embed_model` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
-| `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰, 원문 저장 안 함 `content=''`) | `rowid = fts_doc.docid`, `subject`, `body`, `attachments`, `grams`(3글자 이상 한글 명사의 2글자 조각) |
+| `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰, 원문 저장 안 함 `content=''`) | `rowid = fts_doc.docid`, `subject`, `body`, `attachments`, `grams`(제목·본문의 3글자 이상 한글 명사의 2글자 조각), `file_grams`(첨부에만 있는 명사의 조각) |
 | `search_keyword_rebuild` | search | 키워드 색인만 다시 채우라는 예약(행 하나). 다음 색인 실행 끝에 비운다 | `id = 1` |
 | `fts_doc` | search | 키워드 행과 메일 연결 | `docid`, `mail_id`, `live` |
 

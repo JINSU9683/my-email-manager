@@ -319,3 +319,31 @@ def test_request_source_cache_matches_uncached_and_invalidates_changes(
         module.chunk_text(search_conn, chunks[0][0], count_tokens=fake.count_tokens, cache=cache)
     if external:
         search_conn.close()
+
+
+def test_search_without_attachments_uses_only_subject_and_body(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        add_attachment(conn, 1, name="검토.txt")
+        conn.execute("UPDATE attachment_text SET text_md='첨부전용단어와 배전반절연저항 측정 결과 문서'")
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    for query in ("첨부전용단어", "절연저항"):
+        hit = service.search(store.writer, query, mode="keyword", rewrite=False, rerank=False)
+        assert hit["mail_ids"] == [1]
+        miss = service.search(
+            store.writer, query, mode="keyword", rewrite=False, rerank=False, attachments=False
+        )
+        assert miss["mail_ids"] == []
+    chunk = store.writer.execute("SELECT id FROM index_chunk WHERE owner_kind='attachment'").fetchone()[0]
+    from mailmgr.features.search.service import chunk_text
+
+    text = chunk_text(store.writer, chunk, count_tokens=fake.count_tokens)
+    with_files = service.search(store.writer, text, mode="vector", rewrite=False, rerank=False)
+    assert with_files["items"][0]["location"]["owner_kind"] == "attachment"
+    body_only = service.search(
+        store.writer, text, mode="vector", rewrite=False, rerank=False, attachments=False
+    )
+    assert body_only["items"] and all(
+        item["location"] is None or item["location"]["owner_kind"] == "mail" for item in body_only["items"]
+    )

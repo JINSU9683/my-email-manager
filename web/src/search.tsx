@@ -64,14 +64,15 @@ export function SearchView() {
   const [to, setTo] = useState('')
   const [person, setPerson] = useState('')
   const [editing, setEditing] = useState<number | null>(null)
+  const [attachments, setAttachments] = useState(true)
 
-  const search = async (filters?: Filters, page = 1, reuse = true) => {
+  const search = async (filters?: Filters, page = 1, reuse = true, inFiles = attachments) => {
     const text = reuse && result ? submitted : question.trim()
     if (!text || busy) return
     setBusy(true); setError('')
     try {
       const next = await request<Result>('/search', {
-        question: text, page, ...(filters !== undefined ? { filters } : {}),
+        question: text, page, attachments: inFiles, ...(filters !== undefined ? { filters } : {}),
         ...(reuse && result ? { previous_rewrite: result.rewrite } : {}),
       })
       setResult(page > 1 && result ? { ...next, items: [...result.items, ...next.items] } : next)
@@ -95,6 +96,12 @@ export function SearchView() {
   return <section aria-busy={busy}>
     <form className="search-box actions" onSubmit={(e) => { e.preventDefault(); void search(undefined, 1, false) }}>
       <label className="search-question">찾을 메일<input value={question} maxLength={2000} onChange={(e) => setQuestion(e.target.value)} placeholder="예: 지난달 박지훈님이 보낸 예산 검토 메일" /></label>
+      <label className="search-option"><input type="checkbox" checked={attachments} disabled={busy} onChange={(e) => {
+        const value = e.target.checked
+        setAttachments(value)
+        // 검색 뒤에 바꾸면 지난 질의 변환과 필터로 다시 계산한다(LLM 다시 안 부름).
+        if (result) void search(result.filters, 1, true, value)
+      }} />첨부 안에서도 찾기</label>
       <button disabled={busy || !question.trim()}>검색</button>
     </form>
     {result && <div className="filter-chips" aria-label="검색 필터">

@@ -90,10 +90,22 @@ def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
         with store.batch() as conn:
             add_mail(conn, 1)
         fake = FakeEmbedding()
-        runner, _ = indexer(store, fake)
+        runner, job = indexer(store, fake)
+        write_keywords = job._write_keywords
+
+        # v3 표에는 file_grams 칸이 없으므로 v3 쓰기 형식(조각을 grams 한 칸에)만 재현한다.
+        def v3_keywords(conn, mid, keywords, grams="", file_grams=""):  # type: ignore[no-untyped-def]
+            doc = conn.execute("INSERT INTO fts_doc(mail_id,live) VALUES (?,1)", (mid,))
+            conn.execute(
+                "INSERT INTO mail_fts(rowid,subject,body,attachments,grams) VALUES (?,?,?,?,?)",
+                (doc.lastrowid, job.tokenize(keywords[0]), job.tokenize(keywords[1]), keywords[2], grams),
+            )
+
+        job._write_keywords = v3_keywords  # type: ignore[method-assign]
         run_index(runner)
         calls = len(fake.calls)
-        assert store.migrate(MIGRATIONS) == [("search", 4), ("search", 5)]
+        assert store.migrate(MIGRATIONS) == [("search", 4), ("search", 5), ("search", 6)]
+        job._write_keywords = write_keywords  # type: ignore[method-assign]
         run_index(runner)
         assert len(fake.calls) == calls
         value = store.writer.execute("SELECT raw_input_hash FROM index_source").fetchone()[0]

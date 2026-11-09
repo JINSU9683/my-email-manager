@@ -92,7 +92,7 @@ def test_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         train, holdout = _split(questions)
         report["split"] = {"train": sorted(train), "holdout": sorted(holdout)}
         base = SearchTuning(
-            bm25=(3.0, 1.0, 0.7, 0.5),
+            bm25=(3.0, 1.0, 0.7, 0.5, 0.5),
             rrf_k=60,
             keyword_weight=1.0,
             variant_weight=0.7,
@@ -103,7 +103,7 @@ def test_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # 목록만 한 번 수집한다. 조정 반복에서 LLM·모델을 다시 부르지 않는다.
         candidate_path = root / "candidate_lists.json"
         cached: dict[str, Any] = json.loads(candidate_path.read_text()) if candidate_path.exists() else {}
-        bm25s = [(3.0, 1.0, 0.7, 0.5), (3.0, 1.0, 1.5, 0.5), (1.0, 1.0, 1.0, 0.25)]
+        bm25s = [(3.0, 1.0, 0.7, 0.5, 0.5), (3.0, 1.0, 1.5, 0.5, 0.5), (1.0, 1.0, 1.0, 0.25, 0.25)]
         for i, q in enumerate(questions):
             if q["id"] in cached:
                 continue

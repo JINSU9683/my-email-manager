@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
-from mailmgr.features.search.domain.grams import NOUN_POS, gram_phrase, query_grams
+from mailmgr.features.search.domain.grams import GRAM_COLUMNS, NOUN_POS, gram_phrase, query_grams
 from mailmgr.features.search.domain.rules import (
     ATTACHMENT_KEYWORD_POS,
     MAIL_KEYWORD_POS,
@@ -41,8 +42,8 @@ class KiwiTokenizer:
             self._kiwi = Kiwi()
         return [(t.form, t.tag, t.start, t.start + t.len) for t in self._kiwi.tokenize(text)]
 
-    def gram_phrases(self, text: str) -> list[str]:
-        return [gram_phrase(grams) for grams in query_grams(self._analyze_positions(text))]
+    def gram_phrases(self, text: str, columns: Sequence[str] = GRAM_COLUMNS) -> list[str]:
+        return [gram_phrase(grams, columns) for grams in query_grams(self._analyze_positions(text))]
 
     def file_keyword_tokens(self, text: str, description: str, count: TokenCounter) -> list[tuple[str, str]]:
         tokens = self.analyze(attachment_prefix(text, count), attachment=True)

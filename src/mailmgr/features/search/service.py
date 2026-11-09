@@ -19,7 +19,7 @@ from mailmgr.core.store import now_utc
 from mailmgr.features.search.adapters.kiwi import default_tokenizer
 from mailmgr.features.search.adapters.tokens import model_counter
 from mailmgr.features.search.domain import rules
-from mailmgr.features.search.domain.grams import gram_field
+from mailmgr.features.search.domain.grams import split_gram_fields
 from mailmgr.features.search.domain.rules import (
     TokenCounter,
     clean_text,
@@ -77,6 +77,7 @@ class Source:
     keywords: tuple[str, str, str] | None = None
     grams: str = ""
     raw_input_hash: str = ""
+    file_grams: str = ""
 
     @property
     def texts(self) -> list[str]:
@@ -213,10 +214,13 @@ def _source(
     short: bool = False,
     grams: str = "",
     raw_input_hash: str = "",
+    file_grams: str = "",
 ) -> Source:
     prefix, suffix = context_lines(clean_text(title), clean_text(summary), relations, count)
     spans = [] if short else index_spans(part, content, count)
-    return Source(kind, key, state, part, content, prefix, suffix, spans, keywords, grams, raw_input_hash)
+    return Source(
+        kind, key, state, part, content, prefix, suffix, spans, keywords, grams, raw_input_hash, file_grams
+    )
 
 
 def _mail_raw_hash(
@@ -295,6 +299,9 @@ def _mail_source(
         )
     body = without_signature(row["new_body_md"], row["signature_md"])
     plain = plain_text(body)
+    grams, file_grams = split_gram_fields(
+        [*tokenizer.analyze(row["subject"] or ""), *tokenizer.analyze(plain)], file_tokens
+    )
     relations = [
         str(r[0])
         for r in conn.execute(
@@ -315,7 +322,8 @@ def _mail_source(
         count,
         (row["subject"] or "", plain, " ".join(keyword_files)),
         short=is_short_reply(plain, bool(refs)),
-        grams=gram_field([*tokenizer.analyze(row["subject"] or ""), *tokenizer.analyze(plain), *file_tokens]),
+        grams=grams,
+        file_grams=file_grams,
         raw_input_hash=_raw_hash(
             "mail",
             mid,
@@ -653,12 +661,19 @@ class IndexJob:
             conn.execute("UPDATE fts_doc SET live=0 WHERE mail_id=? AND live=1", (int(owner[1]),))
 
     def _write_keywords(
-        self, conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str], grams: str
+        self, conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str], grams: str, file_grams: str
     ) -> None:
         doc = conn.execute("INSERT INTO fts_doc(mail_id,live) VALUES (?,1)", (mid,))
         conn.execute(
-            "INSERT INTO mail_fts(rowid, subject, body, attachments, grams) VALUES (?,?,?,?,?)",
-            (doc.lastrowid, self.tokenize(keywords[0]), self.tokenize(keywords[1]), keywords[2], grams),
+            "INSERT INTO mail_fts(rowid, subject, body, attachments, grams, file_grams) VALUES (?,?,?,?,?,?)",
+            (
+                doc.lastrowid,
+                self.tokenize(keywords[0]),
+                self.tokenize(keywords[1]),
+                keywords[2],
+                grams,
+                file_grams,
+            ),
         )
 
     def _compact_keywords(self, conn: sqlite3.Connection) -> None:
@@ -684,7 +699,7 @@ class IndexJob:
         for mid in mids:
             source, _ = _mail_source(conn, mid, "", self.embedding.count_tokens, cache, names)
             if source is not None and source.keywords is not None:
-                self._write_keywords(conn, mid, source.keywords, source.grams)
+                self._write_keywords(conn, mid, source.keywords, source.grams, source.file_grams)
         conn.execute("DELETE FROM search_keyword_rebuild")
 
     def _write(self, conn: sqlite3.Connection, sources: list[Source]) -> None:
@@ -747,4 +762,4 @@ class IndexJob:
                 (chunk.lastrowid, sqlite_vec.serialize_float32(vector), source.kind, source.state),
             )
         if source.keywords is not None:
-            self._write_keywords(conn, int(source.key), source.keywords, source.grams)
+            self._write_keywords(conn, int(source.key), source.keywords, source.grams, source.file_grams)

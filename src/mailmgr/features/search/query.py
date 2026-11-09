@@ -49,10 +49,24 @@ def _bounded(call: Callable[[], str], seconds: float) -> str:
     return future.result(timeout=seconds)
 
 
-def keyword_expression(tokenizer: KiwiTokenizer, query: str) -> str:
+_VECTOR_BASE = (
+    "SELECT c.*,v.distance FROM chunk_vec v JOIN index_chunk c ON c.id=v.chunk_id"
+    " WHERE v.embedding MATCH ? AND k=?"
+)
+# 첨부를 빼면 메일 본문 조각만 고른다(sqlite-vec 메타데이터 필터라 k개는 거른 뒤 기준이다).
+VECTOR_SQL = {
+    True: _VECTOR_BASE + " ORDER BY v.distance",
+    False: _VECTOR_BASE + " AND v.owner_kind='mail' ORDER BY v.distance",
+}
+WORD_COLUMNS = {True: "{subject body attachments}", False: "{subject body}"}
+GRAM_COLUMNS = {True: ("grams", "file_grams"), False: ("grams",)}
+
+
+def keyword_expression(tokenizer: KiwiTokenizer, query: str, *, attachments: bool = True) -> str:
+    """attachments=False면 제목·본문 칸과 제목·본문 조각만 찾는다."""
     words = dict.fromkeys(tokenizer(query).split())
-    literals = ['{subject body attachments} : "' + word.replace('"', '""') + '"' for word in words]
-    return " OR ".join([*literals, *tokenizer.gram_phrases(query)])
+    literals = [WORD_COLUMNS[attachments] + ' : "' + word.replace('"', '""') + '"' for word in words]
+    return " OR ".join([*literals, *tokenizer.gram_phrases(query, GRAM_COLUMNS[attachments])])
 
 
 class SearchService:
@@ -82,6 +96,7 @@ class SearchService:
         mode: str = "hybrid",
         rewrite: bool = True,
         rerank: bool = True,
+        attachments: bool = True,
     ) -> dict[str, Any]:
         question = question.strip()
         if (
@@ -116,7 +131,7 @@ class SearchService:
         timings["rewrite"] = perf_counter() - tick
         effective = parse_filters(filters) if filters is not None else transformed.filters
         resolved = self._resolve_people(conn, effective)
-        request = _Request(self, conn, effective, resolved)
+        request = _Request(self, conn, effective, resolved, attachments=attachments)
         lists: list[tuple[list[int], float]] = []
         for index, query in enumerate((transformed.query, *transformed.variants)):
             weight = 1.0 if index == 0 else self.tuning.variant_weight
@@ -224,9 +239,15 @@ class SearchService:
 
 class _Request:
     def __init__(
-        self, service: SearchService, conn: sqlite3.Connection, filters: Filters, people: list[dict[str, Any]]
+        self,
+        service: SearchService,
+        conn: sqlite3.Connection,
+        filters: Filters,
+        people: list[dict[str, Any]],
+        *,
+        attachments: bool = True,
     ) -> None:
-        self.s, self.conn, self.filters = service, conn, filters
+        self.s, self.conn, self.filters, self.attachments = service, conn, filters, attachments
         self.addresses = {a for p in people for a in p["addresses"]}
         self.rows: dict[int, sqlite3.Row | None] = {}
         self.chunks: dict[int, tuple[int, int]] = {}  # mail → (best rank, chunk id)
@@ -275,11 +296,11 @@ class _Request:
         return True
 
     def keyword(self, query: str) -> list[int]:
-        expression = keyword_expression(self.s.tokenizer, query)
+        expression = keyword_expression(self.s.tokenizer, query, attachments=self.attachments)
         if not expression:
             return []
         rows = self.conn.execute(
-            "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?) AS score FROM mail_fts"
+            "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?,?) AS score FROM mail_fts"
             " JOIN fts_doc d ON d.docid=mail_fts.rowid WHERE mail_fts MATCH ? AND d.live=1"
             " ORDER BY score,d.mail_id LIMIT ?",
             (*self.s.tuning.bm25, expression, self.s.tuning.candidates),
@@ -292,10 +313,11 @@ class _Request:
                 continue
             result.append(mid)
             fields = self.fields.setdefault(mid, [])
-            for field in ("subject", "body", "attachments", "grams"):
+            fields_to_check = ("subject", "body", "attachments", "grams", "file_grams")
+            for field in fields_to_check if self.attachments else ("subject", "body", "grams"):
                 expr = (
-                    " OR ".join(self.s.tokenizer.gram_phrases(query))
-                    if field == "grams"
+                    " OR ".join(self.s.tokenizer.gram_phrases(query, (field,)))
+                    if field in {"grams", "file_grams"}
                     else " OR ".join(f'{field} : "' + w.replace('"', '""') + '"' for w in words)
                 )
                 if (
@@ -315,8 +337,7 @@ class _Request:
 
         def find(limit: int) -> tuple[list[int], dict[int, int]]:
             rows = self.conn.execute(
-                "SELECT c.*,v.distance FROM chunk_vec v JOIN index_chunk c ON c.id=v.chunk_id"
-                " WHERE v.embedding MATCH ? AND k=? ORDER BY v.distance",
+                VECTOR_SQL[self.attachments],
                 (vector, limit),
             ).fetchall()
             distances: dict[int, float] = {}
@@ -354,7 +375,7 @@ class _Request:
         threads = {r["thread_id"] for r in seeds if r["thread_id"] is not None}
         senders = {r["sender_address"] for r in seeds if r["sender_address"]}
         matched: set[int] = set()
-        expression = keyword_expression(self.s.tokenizer, query)
+        expression = keyword_expression(self.s.tokenizer, query, attachments=self.attachments)
         if expression:
             for sender in sorted(senders):
                 matched.update(
@@ -362,7 +383,7 @@ class _Request:
                     for row in self.conn.execute(
                         "SELECT d.mail_id FROM mail_fts JOIN fts_doc d ON d.docid=mail_fts.rowid"
                         " JOIN mail m ON m.id=d.mail_id WHERE mail_fts MATCH ? AND d.live=1"
-                        " AND m.sender_address=? ORDER BY bm25(mail_fts,?,?,?,?) LIMIT ?",
+                        " AND m.sender_address=? ORDER BY bm25(mail_fts,?,?,?,?,?) LIMIT ?",
                         (expression, sender, *self.s.tuning.bm25, self.s.tuning.expansion_limit),
                     )
                 )

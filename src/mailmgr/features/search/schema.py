@@ -96,4 +96,18 @@ CREATE TABLE search_eval_run (
 );
 """,
     ),
+    Migration(
+        "search",
+        6,
+        # 첨부를 빼고 찾을 수 있게 조각 칸을 제목·본문(grams)과 첨부(file_grams)로 나눈다.
+        # 벡터는 그대로 두고 다음 색인 실행 끝에 키워드 색인만 원천에서 다시 채운다.
+        """
+DROP TABLE mail_fts;
+CREATE VIRTUAL TABLE mail_fts USING fts5(
+ subject, body, attachments, grams, file_grams, content='', tokenize='unicode61'
+);
+DELETE FROM fts_doc;
+INSERT OR IGNORE INTO search_keyword_rebuild VALUES (1);
+""",
+    ),
 ]

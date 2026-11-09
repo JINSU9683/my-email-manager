@@ -18,6 +18,14 @@ def gram_field(tokens: Sequence[tuple[str, str]]) -> str:
     return " ".join(gram for word in words for gram in noun_grams(word))
 
 
+def split_gram_fields(
+    mail_tokens: Sequence[tuple[str, str]], file_tokens: Sequence[tuple[str, str]]
+) -> tuple[str, str]:
+    """제목·본문 조각과 첨부에만 있는 명사의 조각. 첨부를 빼고 찾을 때 제목·본문 칸만 쓴다."""
+    mail_words = {form for form, tag in mail_tokens if tag in NOUN_POS}
+    return gram_field(mail_tokens), gram_field([t for t in file_tokens if t[0] not in mail_words])
+
+
 def query_grams(tokens: Sequence[tuple[str, str, int, int]]) -> list[list[str]]:
     """같은 어절의 이어진 명사만 합친다. 위치는 원문 글자 시작·끝이다."""
     result: list[list[str]] = []
@@ -36,6 +44,10 @@ def query_grams(tokens: Sequence[tuple[str, str, int, int]]) -> list[list[str]]:
     return result
 
 
-def gram_phrase(grams: Sequence[str]) -> str:
+GRAM_COLUMNS = ("grams", "file_grams")
+
+
+def gram_phrase(grams: Sequence[str], columns: Sequence[str] = GRAM_COLUMNS) -> str:
     """조각을 FTS5 구 리터럴로 감싼다. 사용자 글은 검색 문법이 되지 않는다."""
-    return 'grams : "' + " ".join(grams).replace('"', '""') + '"'
+    target = columns[0] if len(columns) == 1 else "{" + " ".join(columns) + "}"
+    return target + ' : "' + " ".join(grams).replace('"', '""') + '"'

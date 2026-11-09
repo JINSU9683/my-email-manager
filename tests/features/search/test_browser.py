@@ -171,6 +171,12 @@ def test_search_chips_threads_pagination_and_viewer(
         sync_api.expect(page.get_by_role("button", name="없는담당자 필터 지우기")).to_have_count(0)
         assert requests[-1]["filters"]["people"] == ["검수자"]
         assert len(llm_calls) == 1
+        assert requests[-1]["attachments"] is True
+        page.get_by_role("checkbox", name="첨부 안에서도 찾기").uncheck()
+        sync_api.expect(page.get_by_role("checkbox", name="첨부 안에서도 찾기")).to_be_enabled()
+        assert requests[-1]["attachments"] is False and "previous_rewrite" in requests[-1]
+        assert requests[-1]["filters"]["people"] == ["검수자"]
+        assert len(llm_calls) == 1
         page.get_by_role("button", name="더 보기", exact=True).click()
         sync_api.expect(page.locator(".search-group")).to_have_count(2)
         # 화면에 넣는 질문·메일은 모두 위에서 만든 합성 데이터다.

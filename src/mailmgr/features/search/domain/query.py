@@ -12,7 +12,8 @@ from typing import cast
 
 @dataclass(frozen=True)
 class SearchTuning:
-    bm25: tuple[float, float, float, float] = (3.0, 1.0, 0.7, 0.5)
+    # 제목, 본문, 첨부, 제목·본문 조각, 첨부 조각
+    bm25: tuple[float, float, float, float, float] = (3.0, 1.0, 0.7, 0.5, 0.5)
     rrf_k: int = 30
     variant_weight: float = 0.35
     keyword_weight: float = 0.25

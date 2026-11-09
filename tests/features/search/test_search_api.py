@@ -43,6 +43,12 @@ def test_search_api_contract_and_security(
             "has_more",
             "mail_ids",
         } <= payload.keys()
+        body_only = client.post(
+            "/api/search",
+            json={"question": "예산", "previous_rewrite": {"query": "예산"}, "attachments": False},
+        )
+        assert body_only.status_code == 200 and body_only.json()["mail_ids"] == [1]
+        assert client.post("/api/search", json={"question": "예산", "attachments": "x"}).status_code == 422
         assert client.post("/api/search", json={"question": " "}).status_code == 422
         assert client.post("/api/search", json={"question": "예산", "page": 0}).status_code == 422
         assert (
