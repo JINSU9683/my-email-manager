@@ -197,6 +197,10 @@ class BuildWorker:
             self._pauses.add(bid)
         self.wake()
 
+    def pausing(self, bid: int) -> bool:
+        with self._guard:
+            return bid in self._pauses
+
     def clear_pause(self, bid: int) -> None:
         with self._guard:
             self._pauses.discard(bid)

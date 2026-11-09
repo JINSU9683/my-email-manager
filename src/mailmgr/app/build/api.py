@@ -497,6 +497,9 @@ def make_router(
             " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
         ).fetchall()
         items = [build_status(store, row[0]) for row in rows]
+        for item in items:
+            # 멈춤 요청 뒤 묶음 경계까지는 아직 running이다. 화면이 "일시정지하는 중"을 보이게 한다.
+            item["pausing"] = item["state"] in {"queued", "running"} and get_worker().pausing(item["id"])
         return {"current": items[0] if items else None, "items": items}
 
     @r.post("/builds/{bid}/pause")

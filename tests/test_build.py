@@ -314,6 +314,7 @@ def test_build_api_routes_and_confirmed_rebuild(tmp_path: Path, monkeypatch: pyt
             time.sleep(0.01)
         assert builds[0]["state"] == "done"
         assert [s["kind"] for s in builds[0]["steps"]] == list(PIPELINE)
+        assert builds[0]["pausing"] is False
         assert client.get(f"/api/builds/{bid}/failures").json() == {"items": []}
         assert client.post(f"/api/builds/{bid}/retry", json={}).status_code == 409
         assert client.post(f"/api/builds/{bid}/pause").status_code == 409
@@ -458,3 +459,15 @@ def test_locked_pst_is_skipped_and_initial_build_continues(tmp_path: Path) -> No
     assert json.loads(result) == {"path": "locked"}
     assert store.writer.execute("SELECT status FROM source").fetchone()[0] == "pending_locked"
     store.close()
+
+
+def test_pause_request_is_visible_until_resume(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import BuildWorker
+
+    worker = BuildWorker(Settings(data_dir=tmp_path))
+    assert not worker.pausing(1)
+    # 묶음 경계까지 걸리는 동안 화면이 "일시정지하는 중"을 보이도록 요청 상태를 알려 준다.
+    worker.pause(1)
+    assert worker.pausing(1) and not worker.pausing(2)
+    worker.clear_pause(1)
+    assert not worker.pausing(1)
