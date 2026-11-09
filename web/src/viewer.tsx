@@ -96,6 +96,18 @@ export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmen
     return () => { live = false }
   }, [api, mailId, attachmentId, chunk])
 
+  // 본문 높이에 맞춰 iframe을 늘린다(Outlook처럼 본문 전체가 한 화면 흐름에 보이게). 이미지가 늦게 와도 따라간다.
+  useEffect(() => {
+    const frame = iframe.current
+    const doc = frame?.contentDocument
+    if (!loaded || !frame || !doc?.documentElement) return
+    const fit = () => { frame.style.height = `${Math.max(480, doc.documentElement.scrollHeight + 2)}px` }
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(doc.documentElement)
+    return () => observer.disconnect()
+  }, [loaded])
+
   useEffect(() => {
     if (!evidence || !mail) return
     if (evidence.part !== 'mail_body') {

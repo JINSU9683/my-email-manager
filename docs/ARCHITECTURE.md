@@ -15,7 +15,7 @@ Last Updated: 2026-11-08
 > [문서 관리 정책](documentation-policy.md)
 > [시각적 개요서](../overview/index.html)
 
-> **현재 상태: P0 기본 구현 완료, 회사 PC 설치 시험 전.** 지금 있는 코드는 패키지 구조(`src/mailmgr`), 127.0.0.1 전용 웹 서버(Host·Origin 검사), React 화면(`web/`), 모듈 경계 검사 설정, 공용 핵심(`core/store`, `core/jobs`, `core/events`, `core/llm`, `core/outlook`, `core/embedding`, `core/markdown`), 기능 모듈 다섯 개(`features/ingestion`, `triage`, `attachments`, `interpretation`, `search`의 색인·검색, `viewer`), 조립 계층(`app/`: 초기 구축 빌드, 정기 실행, 작업 스케줄러 등록, 검색·뷰어 API)이다. P1은 검색(백엔드·탭·평가·품질 조정)과 메일 뷰어를 만들었고 수용 기준 시험, 실제 Outlook 비교, 회사 PC 평가가 남았다. 구현이 진행되면 실제 코드를 기준으로 이 문서를 고친다.
+> **현재 상태: P0 기본 구현 완료, 회사 PC 설치 시험 전.** 지금 있는 코드는 패키지 구조(`src/mailmgr`), 127.0.0.1 전용 웹 서버(Host·Origin 검사), React 화면(`web/`), 모듈 경계 검사 설정, 공용 핵심(`core/store`, `core/jobs`, `core/events`, `core/llm`, `core/outlook`, `core/embedding`, `core/markdown`), 기능 모듈 다섯 개(`features/ingestion`, `triage`, `attachments`, `interpretation`, `search`의 색인·검색, `viewer`), 조립 계층(`app/`: 초기 구축 빌드, 정기 실행, 작업 스케줄러 등록, 검색·뷰어 API)이다. P1은 검색(백엔드·탭·평가·품질 조정)과 메일 뷰어를 만들고 샘플 수용 기준 시험을 마쳤다. 실제 Outlook 나란히 비교(사용자 확인)와 회사 PC 평가가 남았다. 구현이 진행되면 실제 코드를 기준으로 이 문서를 고친다.
 
 ## 1. 프로젝트 소개
 
@@ -156,7 +156,7 @@ flowchart TB
 - 처리: 삽입 이미지 연결, 옛 한국어 인코딩 처리, HTML 정제, 외부 이미지 차단, 스크립트 격리
 - 출력: 렌더링된 메일 화면, 답변 출처 위치 강조
 - 관련 모듈: 검색, 질의응답 에이전트
-- 구현 상태: 구현(P1, `features/viewer`, ingestion의 `MailReadPort`). 원본 HTML·캡슐화 HTML·순수 RTF·텍스트를 nh3로 정제해 별도 응답(CSP `default-src 'none'`)으로 내주고 스크립트 없는 sandbox iframe에 넣는다. `ks_c_5601-1987`은 cp949로 읽고, `cid:` 이미지는 원본 파일 보관소에서 내준다. 외부 이미지는 누를 때만 불러온다. 첨부 이미지·PDF 미리보기, 첨부된 메일 열기, 스레드 목록, AI 요약 상자, 검색 조각 위치 강조가 있다([메일 뷰어](design-docs/mail-viewer-design.md)). 샘플 296통 본문 변환 실패 0, 브라우저로 20통 열어 외부 요청 0건. Outlook과 나란히 비교는 아직이다.
+- 구현 상태: 구현(P1, `features/viewer`, ingestion의 `MailReadPort`). 원본 HTML·캡슐화 HTML·순수 RTF·텍스트를 nh3로 정제해 별도 응답(CSP `default-src 'none'`)으로 내주고 스크립트 없는 sandbox iframe에 넣는다. `ks_c_5601-1987`은 cp949로 읽고, `cid:` 이미지는 원본 파일 보관소에서 내준다. 외부 이미지는 누를 때만 불러온다. 첨부 이미지·PDF 미리보기, 첨부된 메일 열기, 스레드 목록, AI 요약 상자, 검색 조각 위치 강조가 있다([메일 뷰어](design-docs/mail-viewer-design.md)). 순수 RTF의 병합 셀은 colspan·rowspan으로 옮기고, 본문 칸 높이는 본문에 맞춘다. 샘플 296통 본문 변환 실패 0, 브라우저로 20통 열어 외부 요청 0건. Outlook과 나란히 비교(샘플 20통, [절차](exec-plans/2026-11-09-viewer-outlook-comparison.md))는 사용자 확인 대기다.
 
 #### 질의응답 에이전트
 - 역할: 질문 탭에서 출처 메일이 달린 답변을 만든다.
@@ -243,7 +243,7 @@ flowchart TB
 | 메일 해석(계층별 메일 문서) | 진행 중 | P0 6.5단계 기본 구현, 9단계에서 야간 빌드에 연결, 10단계 해석 시간대·최근 메일 우선 |
 | 검색 색인(벡터·키워드) | 진행 중 | P0 7단계 기본 구현. 검색 흐름·검색 탭은 P1 |
 | 웹 UI(초기 구축 마법사부터) | 진행 중 | P0 8·9단계: 초기 구축 마법사(일정 등록 포함), 메일 원천(지금 동기화·정기 작업 상태), 색인 다시 만들기 |
-| 검색(질의 변환·하이브리드 검색·리랭커), 메일 뷰어 | 진행 중 | P1: 검색 백엔드·탭·평가·품질 조정, 메일 뷰어 구현. 수용 기준 시험·실제 Outlook 20통 비교·회사 PC 평가 남음 |
+| 검색(질의 변환·하이브리드 검색·리랭커), 메일 뷰어 | 진행 중 | P1: 검색 백엔드·탭·평가·품질 조정, 메일 뷰어 구현. 샘플 수용 기준 시험 통과. 실제 Outlook 20통 비교(사용자)·회사 PC 평가 남음 |
 | 질의응답 에이전트 | 계획 | P2 |
 | 지식·위키(스레드 요약, 토픽) | 계획 | P3 |
 | 업무 보조(회신 필요, 초안, 액션 아이템) | 계획 | P3 |

@@ -46,6 +46,6 @@ P1 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P1 행([
 
 ## 6. 검증과 문서 동기화
 
-- [ ] 검색·뷰어 수용 기준 시험, 브라우저 확인(외부 요청 0건, 스크립트 미실행)
-- [ ] 샘플 PST 사본을 실제 Outlook과 나란히 20통 비교(수동)
-- [ ] `ARCHITECTURE.md` → `overview/` 동기화, `CHANGELOG.md`
+- [x] 검색·뷰어 수용 기준 시험, 브라우저 확인(외부 요청 0건, 스크립트 미실행). 샘플 사본·실제 KURE 수용 시험(`MAILMGR_TEST_EVAL=1`): Recall@10 0.979, 영어 문항 4/4, 평균 0.96초
+- [ ] 샘플 PST 사본을 실제 Outlook과 나란히 20통 비교(수동, [절차와 목록](2026-11-09-viewer-outlook-comparison.md)). 사전 확인에서 순수 RTF 병합 셀과 본문 높이를 고침
+- [x] `ARCHITECTURE.md` → `overview/` 동기화, `CHANGELOG.md`

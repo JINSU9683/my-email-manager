@@ -457,3 +457,29 @@ def test_sample_copy_all_original_mails_render(tmp_path: Path) -> None:
                 assert reader.file(mid, image.blob_hash) is not None
     finally:
         store.close()
+
+
+def test_rtf_merged_cells_become_colspan_and_rowspan() -> None:
+    from mailmgr.features.viewer.rtf import rtf_html
+
+    rtf = (
+        r"{\rtf1\ansi"
+        r"\trowd\cellx1000\cellx2000\cellx3000\intbl 과제\cell 구간\cell 상태\cell\row"
+        # 넓은 칸 하나(\cellx 하나)가 세 열을 덮는다
+        r"\trowd\cellx3000\intbl 18주차\cell\row"
+        # 첫 열 세로 병합 시작, 다음 두 행은 이어짐
+        r"\trowd\clvmgf\cellx1000\cellx2000\cellx3000\intbl YK4\cell 모듈\cell 납품\cell\row"
+        r"\trowd\clvmrg\cellx1000\cellx2000\cellx3000\intbl\cell T-car\cell 대기\cell\row"
+        r"\trowd\clvmrg\cellx1000\cellx2000\cellx3000\intbl\cell 벤치\cell 착수\cell\row"
+        # 가로 병합 표시
+        r"\trowd\clmgf\cellx1000\clmrg\cellx2000\cellx3000\intbl 합친칸\cell\cell 끝\cell\row"
+        r"\pard 뒤 문단\par}"
+    )
+    soup = BeautifulSoup(rtf_html(rtf, "cp1252", {}), "lxml")
+    rows = soup.find_all("tr")
+    assert [len(r.find_all("td")) for r in rows] == [3, 1, 3, 2, 2, 2]
+    assert rows[1].td["colspan"] == "3" and rows[1].td.get_text() == "18주차"
+    assert rows[2].td["rowspan"] == "3" and rows[2].td.get_text() == "YK4"
+    assert [td.get_text() for td in rows[3].find_all("td")] == ["T-car", "대기"]
+    assert rows[5].td["colspan"] == "2" and rows[5].td.get_text() == "합친칸"
+    assert "뒤 문단" in soup.get_text()

@@ -241,6 +241,11 @@ def test_sample_twenty_mails_in_browser(sample_store: Store, tmp_path: Path) -> 
                     !img.getAttribute('src')?.startsWith('/api/') || (img.complete && img.naturalWidth > 0));
             }""")
             assert not page.locator('[role="alert"]').count()
+            # 본문 전체가 iframe 안 스크롤 없이 보인다(높이를 본문에 맞춤).
+            page.wait_for_function("""() => {
+                const frame = document.querySelector('iframe');
+                return frame.clientHeight + 4 >= frame.contentDocument.documentElement.scrollHeight;
+            }""")
         assert external == []
         page.screenshot(path=str(tmp_path / "sample-viewer.png"), full_page=True)
         browser.close()

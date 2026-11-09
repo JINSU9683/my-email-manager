@@ -24,6 +24,12 @@ DESTINATIONS = {
 
 
 @dataclass
+class CellDef:
+    right: int  # \cellx 오른쪽 경계(twip)
+    merge: str = ""  # "h_first"·"h_next"·"v_first"·"v_next" 또는 ""
+
+
+@dataclass
 class State:
     bold: bool = False
     italic: bool = False
@@ -31,6 +37,56 @@ class State:
     color: int = 0
     skip: bool = False
     uc: int = 1
+
+
+MERGE_WORDS = {"clmgf": "h_first", "clmrg": "h_next", "clvmgf": "v_first", "clvmrg": "v_next"}
+
+
+def table_html(rows: list[tuple[list[CellDef], list[str]]]) -> str:
+    r"""병합 셀을 colspan·rowspan으로 옮긴다.
+
+    가로 병합은 \clmgf/\clmrg 표시나 넓은 칸(다른 행보다 적은 \cellx)으로 온다.
+    칸 경계를 표 전체의 \cellx 값으로 모아 칸이 덮는 열 수를 센다. 세로 병합은 같은
+    왼쪽 경계의 \clvmgf 칸에 \clvmrg 칸 수만큼 rowspan을 더한다.
+    """
+    bounds = sorted({d.right for defs, _ in rows for d in defs})
+    out: list[str] = []
+    grid: list[list[dict[str, object]]] = []
+    open_cells: dict[int, dict[str, object]] = {}
+    for defs, cells in rows:
+        row: list[dict[str, object]] = []
+        left = 0
+        for index, content in enumerate(cells):
+            cell_def = defs[index] if index < len(defs) else None
+            right = cell_def.right if cell_def else left
+            span = max(1, sum(1 for b in bounds if left < b <= right)) if cell_def else 1
+            merge = cell_def.merge if cell_def else ""
+            if merge == "h_next" and row:
+                row[-1]["colspan"] = int(row[-1]["colspan"]) + span  # type: ignore[call-overload]
+                row[-1]["content"] = str(row[-1]["content"]) + content
+            elif merge == "v_next" and left in open_cells:
+                target = open_cells[left]
+                target["rowspan"] = int(target["rowspan"]) + 1  # type: ignore[call-overload]
+            else:
+                cell: dict[str, object] = {"content": content, "colspan": span, "rowspan": 1}
+                row.append(cell)
+                if merge == "v_first":
+                    open_cells[left] = cell
+                else:
+                    open_cells.pop(left, None)
+            left = right
+        grid.append(row)
+    for row in grid:
+        tds = []
+        for cell in row:
+            attrs = "".join(
+                f' {name}="{cell[name]}"'
+                for name in ("colspan", "rowspan")
+                if int(cell[name]) > 1  # type: ignore[call-overload]
+            )
+            tds.append(f"<td{attrs}>{cell['content']}</td>")
+        out.append("<tr>" + "".join(tds) + "</tr>")
+    return '<table border="1" cellspacing="0" cellpadding="3">' + "".join(out) + "</table>"
 
 
 def rtf_html(rtf: str, charset: str, pictures: dict[int, str]) -> str:
@@ -65,13 +121,15 @@ def rtf_html(rtf: str, charset: str, pictures: dict[int, str]) -> str:
     output: list[str] = []
     line: list[str] = []
     cells: list[str] = []
-    rows: list[str] = []
+    rows: list[tuple[list[CellDef], list[str]]] = []
+    defs: list[CellDef] = []
+    pending_merge = ""
     in_row = False
     fallback = 0
 
     def flush_table() -> None:
         if rows:
-            output.append('<table border="1" cellspacing="0" cellpadding="3">' + "".join(rows) + "</table>")
+            output.append(table_html(rows))
             rows.clear()
 
     def emit(value: str) -> None:
@@ -118,19 +176,25 @@ def rtf_html(rtf: str, charset: str, pictures: dict[int, str]) -> str:
                     emit(html.escape(chr(number_value if number_value >= 0 else number_value + 65536)))
                     fallback = state.uc
                 elif word == "trowd":
-                    if line:
+                    if line and not in_row:
                         flush_table()
                         output.append("<p>" + "".join(line) + "</p>")
                         line.clear()
                     in_row = True
+                    defs, pending_merge = [], ""
+                elif word in MERGE_WORDS:
+                    pending_merge = MERGE_WORDS[word]
+                elif word == "cellx":
+                    defs.append(CellDef(int(number or 0), pending_merge))
+                    pending_merge = ""
                 elif word == "cell":
-                    cells.append("<td>" + "".join(line) + "</td>")
+                    cells.append("".join(line))
                     line.clear()
                 elif word == "row":
                     if line:
-                        cells.append("<td>" + "".join(line) + "</td>")
+                        cells.append("".join(line))
                         line.clear()
-                    rows.append("<tr>" + "".join(cells) + "</tr>")
+                    rows.append((list(defs), list(cells)))
                     cells.clear()
                     in_row = False
                 elif word in {"par", "line"}:

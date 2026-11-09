@@ -10,4 +10,6 @@
 
 - [회사 PC 설치 시험](2026-11-09-company-pc-install-test.md) - 저장소 옮기기·설치, 실제 메일 초기 구축, 하룻밤 정기 실행, Outlook 자동 실행·대체 PST 확인
 
+- [메일 뷰어 Outlook 나란히 비교](2026-11-09-viewer-outlook-comparison.md) - 샘플 PST 사본 20통을 Outlook과 뷰어에서 나란히 열어 표·이미지·서식 손실 확인
+
 <!-- 문서 생성 시 제목·상대경로·짧은 설명을 추가 -->
