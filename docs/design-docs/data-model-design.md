@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-11-08
+last_updated: 2026-11-09
 ---
 
 # 데이터 모델
@@ -117,13 +117,13 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_request` | triage | 판단 요청(묶는 기준인 보낸 사람 주소, 질문, 기본값, 상태 open·answered·expired, 처음 보여 준 시각, 만료 시각) |
 | `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
-| `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다. 해석 시간대는 `interpretation.window` |
+| `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다. 해석 시간대는 `interpretation.window`, 검색 리랭커는 `search.reranker_model`(없으면 끔) |
 | `search_eval_question` | search | 검색 평가 세트 문항 | `id`, `question`, `answer_mail_ids`(JSON), `type`, `source`(sample·user), `enabled` |
 | `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON) |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |
-| `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트·프롬프트 버전·최대 출력 토큰 |
+| `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트·프롬프트 버전·최대 출력 토큰·문맥 길이·시간 제한·재시도 횟수·생각 켜기(비우면 모델 지원에 따름)·응답 형식(JSON) |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
 
 - `decision_request`는 앱이 만들지만 응답과 묶여 있고 만료 기록이 사용자 경험에 남아야 하므로 사용자 입력 쪽에 둔다.

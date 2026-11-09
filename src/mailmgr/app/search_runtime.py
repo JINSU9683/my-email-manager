@@ -22,6 +22,9 @@ from mailmgr.features.search.evaluation import run_evaluation
 from mailmgr.features.search.query import SearchService
 
 QUERY_REWRITE_STAGE = "query_rewrite"
+RERANKER_SETTING = "search.reranker_model"
+# 기본은 끔: 샘플 평가에서 리랭커가 조정한 RRF보다 낫지 않았고 4B는 8GB GPU에서 너무 느렸다.
+RERANKER_CHOICES = ("nlpai-lab/KURE-Reranker-nano", "Qwen/Qwen3-Reranker-4B")
 
 
 class SearchRuntime:
@@ -51,11 +54,20 @@ class SearchRuntime:
             configured = conn.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
             if configured and (name := json.loads(configured[0])) != self.embedding.model_name:
                 self.embedding.configure(name)
-            reranker = conn.execute("SELECT value FROM setting WHERE key='search.reranker_model'").fetchone()
-            if reranker and (name := json.loads(reranker[0])) != self.reranker.model_name:
+            name = self.reranker_choice(conn)
+            if name is not None and name != self.reranker.model_name:
                 with self.lease.lock:
                     self.reranker.unload()
                     self.reranker.model_name = name
+            elif name is None and self.reranker.loaded:
+                with self.lease.lock:
+                    self.reranker.unload()
+
+    @staticmethod
+    def reranker_choice(conn: sqlite3.Connection) -> str | None:
+        row = conn.execute("SELECT value FROM setting WHERE key=?", (RERANKER_SETTING,)).fetchone()
+        name = json.loads(row[0]) if row else None
+        return name if isinstance(name, str) and name else None
 
     def rewrite(self, question: str, today: date) -> str:
         store = Store(self.settings.data_dir)
@@ -75,9 +87,8 @@ class SearchRuntime:
 
     def service(self, conn: sqlite3.Connection) -> SearchService:
         self.configure(conn)
-        return SearchService(
-            self.embedding, rewrite_call=self.rewrite, reranker=self.reranker, lease=self.lease
-        )
+        reranker = self.reranker if self.reranker_choice(conn) is not None else None
+        return SearchService(self.embedding, rewrite_call=self.rewrite, reranker=reranker, lease=self.lease)
 
     def release_build(self) -> None:
         for user in ("embedding", "ollama"):
@@ -105,7 +116,7 @@ class SearchRuntime:
             "settings": settings,
             "tuning": tuning_summary(),
             "embedding": self.embedding.model_name,
-            "reranker": self.reranker.model_name,
+            "reranker": self.reranker_choice(conn),
         }
 
     def evaluate_if_changed(self, store: Store) -> bool:
@@ -114,17 +125,18 @@ class SearchRuntime:
             return False
         self.configure(conn)
         configuration = self.configuration(conn)
+        rerank = configuration["reranker"] is not None
         latest = conn.execute("SELECT settings FROM search_eval_run ORDER BY id DESC LIMIT 1").fetchone()
         if latest:
             previous = json.loads(latest[0])
             if (
                 previous.get("configuration") == configuration
                 and previous.get("rewrite")
-                and previous.get("rerank")
+                and previous.get("rerank") == rerank
                 and previous.get("mode") == "hybrid"
             ):
                 return False
         run_evaluation(
-            conn, self.service(conn), rewrite=True, rerank=True, settings={"configuration": configuration}
+            conn, self.service(conn), rewrite=True, rerank=rerank, settings={"configuration": configuration}
         )
         return True

@@ -3,15 +3,16 @@ import { DecisionsView, ExcludedView } from './triage.tsx'
 import { SettingsView, SetupWizard, SourcesView, type Setup } from './build.tsx'
 import { request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
+import { SearchView } from './search.tsx'
 
 type Health = { status: string; version: string }
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
-const TABS = ['초기 구축', '판단함', '제외함', '설정'] as const
+const TABS = ['초기 구축', '검색', '판단함', '제외함', '설정'] as const
 type Tab = (typeof TABS)[number]
 // 아침 알림은 #decisions로 연다
-const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제외함' }
-const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded' }
+const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정' }
+const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings' }
 
 export default function App() {
   const route = /^\/mail\/(\d+)(?:\/attachment\/(\d+))?\/?$/.exec(window.location.pathname)
@@ -42,7 +43,7 @@ function HomeApp() {
       <header className="topbar">
         <h1>이메일 매니저</h1>
         <nav>
-          {TABS.map((name) => (
+          {TABS.filter((name) => name !== '검색' || setup?.completed).map((name) => (
             <button
               key={name}
               type="button"
@@ -59,7 +60,7 @@ function HomeApp() {
       </header>
       <main>
         <h2>{tab === '초기 구축' && setup?.completed ? '메일 원천' : tab}</h2>
-        {tab === '판단함' ? (
+        {tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '제외함' ? (
           <ExcludedView />

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from contextlib import closing
 from typing import Any, Literal
@@ -10,9 +11,17 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.app.search_runtime import RERANKER_CHOICES, RERANKER_SETTING, SearchRuntime
+from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
 from mailmgr.core.store import Store
-from mailmgr.features.search.evaluation import recent_results, run_evaluation
+from mailmgr.features.search.evaluation import (
+    delete_question,
+    generate_candidates,
+    list_questions,
+    recent_results,
+    run_evaluation,
+    save_question,
+)
 
 
 class SearchInput(BaseModel):
@@ -28,6 +37,25 @@ class EvaluationInput(BaseModel):
     mode: Literal["keyword", "vector", "hybrid"] = "hybrid"
     rewrite: bool = True
     rerank: bool = True
+    source: Literal["sample", "user"] | None = None
+
+
+class SearchSettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reranker: str | None = None
+
+
+class CandidateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count: int = Field(default=20, ge=1, le=20)
+
+
+class QuestionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=1, max_length=2000)
+    answer_mail_ids: list[int] = Field(min_length=1, max_length=100)
+    type: str = Field(default="body", min_length=1, max_length=50)
+    enabled: bool = True
 
 
 def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRouter:
@@ -57,6 +85,28 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
 
         return await asyncio.to_thread(execute)
 
+    @router.get("/search/settings")
+    async def search_settings() -> dict[str, Any]:
+        return {
+            "reranker": runtime.reranker_choice(get_store().writer),
+            "reranker_choices": list(RERANKER_CHOICES),
+        }
+
+    @router.post("/search/settings")
+    async def save_search_settings(body: SearchSettingsInput) -> dict[str, Any]:
+        if body.reranker is not None and body.reranker not in RERANKER_CHOICES:
+            raise HTTPException(422, "리랭커를 확인하세요")
+        with get_store().batch() as conn:
+            if body.reranker is None:
+                conn.execute("DELETE FROM setting WHERE key=?", (RERANKER_SETTING,))
+            else:
+                conn.execute(
+                    "INSERT INTO setting(key,value) VALUES(?,?)"
+                    " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (RERANKER_SETTING, json.dumps(body.reranker)),
+                )
+        return {"reranker": body.reranker}
+
     @router.post("/search/evaluation/run")
     async def evaluate(body: EvaluationInput) -> dict[str, Any]:
         data_dir = get_store().data_dir
@@ -71,6 +121,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
                         mode=body.mode,
                         rewrite=body.rewrite,
                         rerank=body.rerank,
+                        source=body.source,
                         settings={"configuration": runtime.configuration(store.writer)},
                     )
                 except ValueError as exc:
@@ -83,5 +134,62 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
     @router.get("/search/evaluation/recent")
     async def recent() -> dict[str, Any]:
         return {"items": recent_results(get_store().writer)}
+
+    @router.post("/search/evaluation/candidates")
+    async def candidates(body: CandidateInput) -> dict[str, Any]:
+        data_dir = get_store().data_dir
+
+        def execute() -> dict[str, Any]:
+            store = Store(data_dir)
+            try:
+                gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs")
+                return {"items": generate_candidates(store.writer, gateway, count=body.count)}
+            except Exception as exc:
+                # 예외에 모델 응답이나 메일이 들어 있을 수 있어 응답·로그에 복제하지 않는다.
+                raise HTTPException(
+                    422, "후보를 만들지 못했습니다. 최근 등재 메일과 로컬 LLM 설정을 확인하세요"
+                ) from exc
+            finally:
+                store.close()
+
+        return await asyncio.to_thread(execute)
+
+    @router.get("/search/evaluation/questions")
+    async def questions(source: Literal["sample", "user"] | None = None) -> dict[str, Any]:
+        return {"items": list_questions(get_store().writer, source)}
+
+    def write_question(body: QuestionInput, question_id: str | None = None) -> dict[str, Any]:
+        try:
+            with get_store().batch() as conn:
+                saved_id = save_question(
+                    conn,
+                    question=body.question,
+                    answer_mail_ids=body.answer_mail_ids,
+                    kind=body.type,
+                    enabled=body.enabled,
+                    question_id=question_id,
+                )
+            return {"id": saved_id}
+        except KeyError as exc:
+            raise HTTPException(404, "평가 문항을 찾지 못했습니다") from exc
+        except ValueError as exc:
+            raise HTTPException(422, "질문과 정답 메일 번호를 확인하세요") from exc
+
+    @router.post("/search/evaluation/questions")
+    async def add_question(body: QuestionInput) -> dict[str, Any]:
+        return write_question(body)
+
+    @router.post("/search/evaluation/questions/{question_id}")
+    async def update_question(question_id: str, body: QuestionInput) -> dict[str, Any]:
+        return write_question(body, question_id)
+
+    @router.post("/search/evaluation/questions/{question_id}/delete")
+    async def remove_question(question_id: str) -> dict[str, Any]:
+        try:
+            with get_store().batch() as conn:
+                delete_question(conn, question_id)
+        except KeyError as exc:
+            raise HTTPException(404, "평가 문항을 찾지 못했습니다") from exc
+        return {"deleted": True}
 
     return router

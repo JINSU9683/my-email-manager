@@ -3,7 +3,7 @@ type: Design
 title: 기술 스택
 description: 영역별 채택 기술과 선택 이유, 교체 가능성
 status: draft
-last_updated: 2026-11-08
+last_updated: 2026-11-09
 ---
 
 # 기술 스택
@@ -19,7 +19,7 @@ last_updated: 2026-11-08
 | Outlook 연동 | pywin32(COM) | 증분 읽기, 초안 저장, 자동 실행([ADR-0004](adr/0004-outlook-access-and-ingestion.md)) | 수집·초안 어댑터 안 |
 | 기준 저장소·검색 색인 | SQLite + FTS5 + Kiwi 형태소 + sqlite-vec, 원본 파일은 해시 이름 폴더 | [ADR-0006](adr/0006-sqlite-single-store.md) | 검색 포트 뒤 |
 | 임베딩 | 초기 구축 때 선택(기본 KURE-v3, 후보 KURE-v1·arctic-ko·Qwen3-Embedding-4B), 인프로세스 sentence-transformers(`encode_query`/`encode_document`, attention은 `sdpa`) | KURE-v3는 한국어 검색 점수가 높고(MTEB-ko v2 0.8027, KURE-v1 0.7616, 모델 카드 자체 측정) 8,192토큰을 처리한다. 최신 transformers(Ministral3 구조)가 필요하다. | 불가([ADR-0008](adr/0008-embedding-model-fixed-at-setup.md)) |
-| 리랭커 | 기본 Qwen3-Reranker-4B(로컬 GPU, transformers), 설정에서 KURE-Reranker-nano로 바꿀 수 있음 | 리랭커 벤치 점수가 높다(0.892 대 0.876). GPU를 빌드와 나눠 쓰므로 빌드 중에는 리랭커 없이 RRF로 결과를 낸다([검색 흐름](search-design.md#gpu-나눠-쓰기)). 평가 세트로 비교한다. | 설정 |
+| 리랭커 | 기본 끔. 설정에서 KURE-Reranker-nano 또는 Qwen3-Reranker-4B(로컬 GPU, transformers)를 켤 수 있음 | 샘플 평가에서 조정한 RRF보다 점수가 낮았고 4B는 8GB GPU에서 검색 한 번에 15초를 넘었다([검색 흐름](search-design.md)). 회사 PC 평가 세트로 다시 비교한다. | 설정 |
 | 로컬 LLM 실행기 | Ollama(기본), llama.cpp server(대체) | 둘 다 OpenAI 호환 API라 설정만 바꾸면 된다. | 설정 |
 | 로컬 모델 | Apache-2.0 계열 중 실측(Qwen3.5 4B/9B, Gemma 4 E4B, Kanana-1.5-8B, A.X 4.0 Light) | EXAONE·jina는 비상업 라이선스라 제외한다. | 설정 |
 | 에이전트 | LangGraph 1.x + SQLite 체크포인터 | 필수 요구 기술이며 사람 승인 단계(`interrupt`)를 지원한다. | 어려움 |

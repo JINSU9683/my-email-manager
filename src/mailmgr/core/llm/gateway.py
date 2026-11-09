@@ -100,9 +100,9 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             from langchain_ollama import ChatOllama
 
             try:
-                thinking = (
-                    False if st.stage == "query_rewrite" else _ollama_supports_thinking(ep.base_url, st.model)
-                )
+                thinking = st.thinking
+                if thinking is None:
+                    thinking = _ollama_supports_thinking(ep.base_url, st.model)
             except (OSError, ValueError):
                 # 일시적인 연결 실패는 캐시에 넣지 않는다. 실제 호출 실패는 ai_run에 남는다.
                 thinking = False
@@ -111,8 +111,9 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 base_url=ep.base_url.removesuffix("/v1"),
                 num_ctx=st.num_ctx,
                 num_predict=st.max_tokens,
-                reasoning=True if thinking else None,
-                client_kwargs={"timeout": 8 if st.stage == "query_rewrite" else 600},
+                reasoning=thinking if st.thinking is not None else (True if thinking else None),
+                format=st.response_format or "",
+                client_kwargs={"timeout": st.timeout},
             )
         from langchain_openai import ChatOpenAI
 
@@ -121,11 +122,13 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "base_url": ep.base_url,
             "api_key": api_key or NO_KEY,
             "max_tokens": st.max_tokens,
-            "timeout": 8 if st.stage == "query_rewrite" else 600,
-            "max_retries": 0 if st.stage == "query_rewrite" else 2,
+            "timeout": st.timeout,
+            "max_retries": st.retries,
         }
         if st.effort:
             kwargs["reasoning_effort"] = st.effort
+        if st.response_format:
+            kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
         return ChatOpenAI(**kwargs)
     if ep.kind == EndpointKind.CODEX_EXEC:
         from mailmgr.core.llm.codex import ChatCodexExec
@@ -138,8 +141,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
         "base_url": ep.base_url,
         "api_key": api_key or NO_KEY,
         "max_tokens": st.max_tokens,
-        "timeout": 8 if st.stage == "query_rewrite" else 600,
-        "max_retries": 0 if st.stage == "query_rewrite" else 2,
+        "timeout": st.timeout,
+        "max_retries": st.retries,
     }
     if st.effort:
         kwargs["reasoning_effort"] = st.effort  # 요청의 output_config.effort로 들어간다
@@ -173,7 +176,7 @@ class LlmGateway:
         thinking = getattr(model, "reasoning", None)
         full: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         full.extend(messages)
-        attempts = 1 if stage == "query_rewrite" else 3
+        attempts = st.retries + 1
         for attempt in range(1, attempts + 1):
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}

@@ -51,7 +51,9 @@ class LocalReranker:
             self._classifier = any(
                 "ForSequenceClassification" in name for name in config.get("architectures", [])
             )
-            self._device = "cpu" if self._classifier else "cuda"
+            self._device = "cuda" if torch.cuda.is_available() else "cpu"
+            if not self._classifier and self._device == "cpu":
+                raise RerankerUnavailable("GPU 없음")
             if self._device == "cuda" and not torch.cuda.is_available():
                 raise RerankerUnavailable("GPU 없음")
             self._tokenizer = AutoTokenizer.from_pretrained(path, padding_side="left", local_files_only=True)
@@ -63,7 +65,13 @@ class LocalReranker:
             self._model = (
                 loader(
                     path,
-                    dtype=torch.float32 if self._classifier else torch.bfloat16,
+                    dtype=(
+                        torch.float32
+                        if self._device == "cpu"
+                        else torch.bfloat16
+                        if torch.cuda.is_bf16_supported()
+                        else torch.float16
+                    ),
                     attn_implementation="sdpa",
                     local_files_only=True,
                 )
@@ -82,15 +90,18 @@ class LocalReranker:
 
         if self._classifier:
             with torch.inference_mode():
-                encoded = self._tokenizer(
-                    [query] * len(documents),
-                    list(documents),
-                    padding=True,
-                    truncation=True,
-                    max_length=2048,
-                    return_tensors="pt",
-                ).to(self._device)
-                values: list[float] = self._model(**encoded).logits.reshape(-1).float().tolist()
+                values: list[float] = []
+                for at in range(0, len(documents), 8):
+                    batch = list(documents[at : at + 8])
+                    encoded = self._tokenizer(
+                        [query] * len(batch),
+                        batch,
+                        padding=True,
+                        truncation=True,
+                        max_length=2048,
+                        return_tensors="pt",
+                    ).to(self._device)
+                    values.extend(self._model(**encoded).logits.reshape(-1).float().tolist())
             return values
 
         prefix = (
@@ -114,7 +125,7 @@ class LocalReranker:
                 + body
                 + self._tokenizer.encode(suffix, add_special_tokens=False)
             )
-            tokens = torch.tensor([ids], device="cuda")
+            tokens = torch.tensor([ids], device=self._device)
             with torch.inference_mode():
                 logits = (
                     self._model(input_ids=tokens, attention_mask=torch.ones_like(tokens), logits_to_keep=1)
@@ -126,6 +137,10 @@ class LocalReranker:
                 raise RerankerUnavailable("점수 오류")
             result.append(value)
         return result
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
 
     def unload(self) -> None:
         self._model = None

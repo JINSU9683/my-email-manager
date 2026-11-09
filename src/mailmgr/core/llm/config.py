@@ -6,6 +6,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 from mailmgr.core.store.db import Migration
 
@@ -45,6 +46,10 @@ class StageConfig:
     prompt_version: str = "1"
     max_tokens: int = 4096
     num_ctx: int = 8192
+    timeout: float = 600.0
+    retries: int = 2
+    thinking: bool | None = None
+    response_format: Literal["json"] | None = None
 
 
 LLM_MIGRATIONS = [
@@ -98,6 +103,17 @@ UPDATE llm_stage SET max_tokens = 2048 WHERE endpoint = 'ollama'
  AND stage IN ('triage', 'image_text', 'attachment_summary');
 """,
     ),
+    Migration(
+        namespace="core.llm",
+        version=3,
+        sql="""
+ALTER TABLE llm_stage ADD COLUMN timeout REAL NOT NULL DEFAULT 600 CHECK (timeout > 0);
+ALTER TABLE llm_stage ADD COLUMN retries INTEGER NOT NULL DEFAULT 2 CHECK (retries >= 0);
+ALTER TABLE llm_stage ADD COLUMN thinking INTEGER CHECK (thinking IS NULL OR thinking IN (0,1));
+ALTER TABLE llm_stage ADD COLUMN response_format TEXT
+ CHECK (response_format IS NULL OR response_format='json');
+""",
+    ),
 ]
 
 
@@ -115,11 +131,13 @@ def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
         raise ValueError(f"알 수 없는 effort: {st.effort}")
     conn.execute(
         "INSERT INTO llm_stage (stage, endpoint, model, effort, system_prompt, prompt_version,"
-        " max_tokens, num_ctx)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
+        " max_tokens, num_ctx, timeout, retries, thinking, response_format)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
         " model = excluded.model, effort = excluded.effort, system_prompt = excluded.system_prompt,"
         " prompt_version = excluded.prompt_version, max_tokens = excluded.max_tokens,"
-        " num_ctx = excluded.num_ctx",
+        " num_ctx = excluded.num_ctx, timeout = excluded.timeout, retries = excluded.retries,"
+        " thinking = excluded.thinking, response_format = excluded.response_format",
         (
             st.stage,
             st.endpoint,
@@ -129,6 +147,10 @@ def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
             st.prompt_version,
             st.max_tokens,
             st.num_ctx,
+            st.timeout,
+            st.retries,
+            st.thinking,
+            st.response_format,
         ),
     )
 
@@ -159,4 +181,8 @@ def load_stage(conn: sqlite3.Connection, stage: str) -> StageConfig:
         prompt_version=row["prompt_version"],
         max_tokens=row["max_tokens"],
         num_ctx=row["num_ctx"],
+        timeout=row["timeout"],
+        retries=row["retries"],
+        thinking=bool(row["thinking"]) if row["thinking"] is not None else None,
+        response_format=row["response_format"],
     )

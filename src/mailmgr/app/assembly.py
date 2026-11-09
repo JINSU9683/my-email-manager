@@ -50,6 +50,7 @@ from mailmgr.features.interpretation.service import (
     FilesJob,
     MailsJob,
 )
+from mailmgr.features.search.evaluation import EVAL_QUESTION_STAGE
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
@@ -175,9 +176,35 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
             system_prompt=MAIL_SYSTEM_PROMPT,
             max_tokens=2048,
         ),
-        StageConfig(QUERY_REWRITE_STAGE, LOCAL_ENDPOINT.name, DEFAULT_SUMMARY_MODEL, max_tokens=1024),
+        StageConfig(
+            QUERY_REWRITE_STAGE,
+            LOCAL_ENDPOINT.name,
+            DEFAULT_SUMMARY_MODEL,
+            max_tokens=256,
+            timeout=8,
+            retries=0,
+            thinking=False,
+            response_format="json",
+        ),
+        StageConfig(
+            EVAL_QUESTION_STAGE, LOCAL_ENDPOINT.name, DEFAULT_SUMMARY_MODEL, max_tokens=4096, num_ctx=32768
+        ),
     ]
     for st in defaults:
+        if (
+            st.stage == QUERY_REWRITE_STAGE
+            and conn.execute("SELECT 1 FROM setting WHERE key='llm.query_rewrite_execution_v1'").fetchone()
+            is None
+        ):
+            # 새 칸의 보편 기본값으로 마이그레이션된 기존 검색 단계만 이전 실행 정책으로 복원한다.
+            conn.execute(
+                "UPDATE llm_stage SET timeout=8,retries=0,thinking=0,response_format='json',"
+                " max_tokens=CASE WHEN max_tokens=1024 THEN 256 ELSE max_tokens END"
+                " WHERE stage=? AND timeout=600 AND retries=2 AND thinking IS NULL"
+                " AND response_format IS NULL",
+                (st.stage,),
+            )
+            conn.execute("INSERT INTO setting(key,value) VALUES('llm.query_rewrite_execution_v1','true')")
         if conn.execute("SELECT 1 FROM llm_stage WHERE stage = ?", (st.stage,)).fetchone() is None:
             save_stage(conn, st)
 

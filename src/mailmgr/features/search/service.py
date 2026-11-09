@@ -7,7 +7,7 @@ import json
 import math
 import sqlite3
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
@@ -362,7 +362,22 @@ def _matches_index(conn: sqlite3.Connection, source: Source, fingerprint: str) -
     ]
 
 
-def chunk_text(conn: sqlite3.Connection, chunk_id: int, *, count_tokens: TokenCounter | None = None) -> str:
+@dataclass
+class ChunkTextCache:
+    """한 요청 안에서만 공유한다. DB 변경을 발견하면 검증한 원천도 버린다."""
+
+    revision: tuple[int, int] | None = None
+    sources: dict[tuple[str, str, str], Source] = field(default_factory=dict)
+    files: FileCache = field(default_factory=dict)
+
+
+def chunk_text(
+    conn: sqlite3.Connection,
+    chunk_id: int,
+    *,
+    count_tokens: TokenCounter | None = None,
+    cache: ChunkTextCache | None = None,
+) -> str:
     """현재 원천으로 머리말 포함 벡터 텍스트를 조립한다. 낡은 위치는 StaleChunk다.
 
     기본 토큰 계산은 고정 모델의 로컬 토크나이저만 쓴다(GPU·외부 통신 없음).
@@ -377,9 +392,21 @@ def chunk_text(conn: sqlite3.Connection, chunk_id: int, *, count_tokens: TokenCo
         raise KeyError(chunk_id)
     count = count_tokens if count_tokens is not None else model_counter(row["embed_model"])
     kind, key = row["owner_kind"], row["owner_key"]
+    cache_key = (kind, key, row["input_hash"])
+    if cache is not None:
+        revision = (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
+        if cache.revision != revision:
+            cache.sources.clear()
+            cache.files.clear()
+            cache.revision = revision
+        if cache_key in cache.sources:
+            cached_source = cache.sources[cache_key]
+            return vector_text(
+                cached_source.prefix, cached_source.content[row["start"] : row["end"]], cached_source.suffix
+            )
     source: Source | None = None
     if kind == "mail":
-        source, _ = _mail_source(conn, int(key), "", count, {})
+        source, _ = _mail_source(conn, int(key), "", count, cache.files if cache is not None else {})
     else:
         # 본문 이미지의 대체 파일 이름도 색인 때와 같은 첫 메일·본문 순서로 고른다.
         refs = conn.execute(
@@ -396,6 +423,8 @@ def chunk_text(conn: sqlite3.Connection, chunk_id: int, *, count_tokens: TokenCo
                     break
     if source is None or not _matches_index(conn, source, row["input_hash"]):
         raise StaleChunk("원천이 바뀌었습니다. 다시 색인이 필요합니다")
+    if cache is not None:
+        cache.sources[cache_key] = source
     return vector_text(source.prefix, source.content[row["start"] : row["end"]], source.suffix)
 
 

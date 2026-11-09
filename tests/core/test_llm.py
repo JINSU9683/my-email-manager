@@ -7,6 +7,7 @@ import sys
 import urllib.request
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,79 @@ def test_stage_change_applies_to_next_call(conn: sqlite3.Connection, tmp_path: P
     save_stage(conn, StageConfig("triage", "ollama", "gemma4:e4b", effort="medium"))
     gw.invoke(conn, "triage", [HumanMessage("b")], DataClass.COMPANY_MAIL)
     assert [c[1].model for c in rec.calls] == ["qwen3:8b", "gemma4:e4b"]
+
+
+def test_stage_execution_options_round_trip_and_model_edit(conn: sqlite3.Connection) -> None:
+    st = StageConfig(
+        "synthetic_fast",
+        "ollama",
+        "old",
+        timeout=8,
+        retries=0,
+        thinking=False,
+        response_format="json",
+        max_tokens=256,
+    )
+    save_stage(conn, st)
+    assert load_stage(conn, st.stage) == st
+    # 설정 편집은 읽은 단계의 모델만 바꿔도 나머지 실행 정책을 보존한다.
+    save_stage(conn, replace(load_stage(conn, st.stage), model="new", effort="low"))
+    assert load_stage(conn, st.stage) == replace(st, model="new", effort="low")
+
+
+def test_timeout_and_json_factory_follow_config_without_stage_name(conn: sqlite3.Connection) -> None:
+    st = StageConfig(
+        "arbitrary_stage", "ollama", "synthetic", timeout=7, retries=0, thinking=False, response_format="json"
+    )
+    model = default_chat_factory(LOCAL, st, None)
+    assert model.reasoning is False and model.format == "json"  # type: ignore[attr-defined]
+    assert model.client_kwargs["timeout"] == 7  # type: ignore[attr-defined]
+    remote = default_chat_factory(Endpoint("local_api", LOCAL.kind, LOCAL.base_url, LOCAL.allowed), st, None)
+    assert remote.request_timeout == 7 and remote.max_retries == 0  # type: ignore[attr-defined]
+
+
+def test_zero_retry_uses_one_attempt_for_any_stage(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    save_stage(conn, StageConfig("synthetic_fast", "ollama", "fake", retries=0))
+    rec = Recorder("")
+    result = LlmGateway(MemoryCredentialStore(), tmp_path, rec).invoke(
+        conn, "synthetic_fast", [HumanMessage("synthetic")], DataClass.PUBLIC
+    )
+    assert result.status == "failed" and result.attempts == 1 and len(rec.sent) == 1
+
+
+def test_execution_migration_keeps_existing_general_stage_defaults(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    try:
+        store.migrate(LLM_MIGRATIONS[:2])
+        conn = store.writer
+        save_endpoint(conn, LOCAL)
+        conn.execute("INSERT INTO llm_stage(stage,endpoint,model) VALUES('old','ollama','old')")
+        store.migrate(LLM_MIGRATIONS)
+        st = load_stage(conn, "old")
+        assert (st.timeout, st.retries, st.thinking, st.response_format) == (600, 2, None, None)
+    finally:
+        store.close()
+
+
+def test_default_registration_preserves_edited_execution_policy(tmp_path: Path) -> None:
+    from mailmgr.app.assembly import ensure_default_llm, open_store
+
+    store = open_store(tmp_path)
+    try:
+        conn = store.writer
+        initial = load_stage(conn, "query_rewrite")
+        assert (initial.timeout, initial.retries, initial.thinking, initial.response_format) == (
+            8,
+            0,
+            False,
+            "json",
+        )
+        edited = replace(initial, timeout=600, retries=2, thinking=None, response_format=None)
+        save_stage(conn, edited)
+        ensure_default_llm(conn)
+        assert load_stage(conn, "query_rewrite") == edited
+    finally:
+        store.close()
 
 
 def test_company_mail_to_external_is_blocked_and_logged(conn: sqlite3.Connection, tmp_path: Path) -> None:

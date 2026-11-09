@@ -6,22 +6,24 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import cast
 
 
 @dataclass(frozen=True)
 class SearchTuning:
     bm25: tuple[float, float, float, float] = (3.0, 1.0, 0.7, 0.5)
-    rrf_k: int = 60
-    variant_weight: float = 0.7
+    rrf_k: int = 30
+    variant_weight: float = 0.35
+    keyword_weight: float = 0.25
+    vector_weight: float = 1.0
     candidates: int = 50
     vector_chunks: int = 200
     wider_chunks: int = 1000
     minimum_filtered: int = 10
     expansion_seeds: int = 10
     expansion_limit: int = 20
-    rerank_limit: int = 30
+    rerank_limit: int = 10
     document_tokens: int = 500
     result_limit: int = 100
     page_size: int = 20
@@ -80,7 +82,9 @@ class Rewrite:
         return {"query": self.query, "variants": list(self.variants), "filters": self.filters.payload()}
 
 
-def parse_rewrite(response: str | Mapping[str, object], original: str) -> Rewrite:
+def parse_rewrite(
+    response: str | Mapping[str, object], original: str, *, today: date | None = None
+) -> Rewrite:
     try:
         raw = (
             json.loads(response.removeprefix("```json").removesuffix("```").strip())
@@ -99,18 +103,42 @@ def parse_rewrite(response: str | Mapping[str, object], original: str) -> Rewrit
         else ()
     )
     filters = raw.get("filters", raw)
-    return Rewrite(
-        query, cleaned[:MAX_VARIANTS], parse_filters(filters) if isinstance(filters, Mapping) else Filters()
-    )
+    parsed_filters = parse_filters(filters) if isinstance(filters, Mapping) else Filters()
+    # 모델이 명시한 달력 주와 모순되는 날짜를 돌려주는 경우만 바로잡는다.
+    # 여러 기간을 비교하거나 범위를 확장하는 질문은 모델 해석을 보존한다.
+    if (
+        today is not None
+        and isinstance(raw.get("filters"), Mapping)
+        and re.search(r"지난\s*주|\blast\s+week\b", original, re.I)
+        and not re.search(
+            r"이번|다음|지난\s*달|비교|대비|이후|이전|부터|까지|\d+\s*(월|일)|\d{4}[-./]|[월화수목금토일]요일"
+            r"|\b(this|next|after|before|since|until|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+            original,
+            re.I,
+        )
+    ):
+        start, end = _last_week(today)
+        parsed_filters = Filters(start, end, parsed_filters.people)
+    return Rewrite(query, cleaned[:MAX_VARIANTS], parsed_filters)
+
+
+def _last_week(today: date) -> tuple[str, str]:
+    monday = today - timedelta(days=today.weekday())
+    return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
 
 
 def rewrite_prompt(today: date) -> str:
+    last_start, last_end = _last_week(today)
     return (
-        f"오늘은 {today.isoformat()}이다. 메일 검색 질문을 JSON으로 변환하라. "
+        f"오늘 {today.isoformat()}. 메일 검색용 짧은 키워드를 JSON으로 출력한다. "
         '형식: {"query":"다듬은 검색어", "variants":["변형 질의"], '
         '"filters":{"from":null,"to":null,"people":[]}}. '
-        "변형은 2~3개이며 한국어 질문이면 영어를, 영어 질문이면 한국어를 하나 포함한다. "
-        "기간은 YYYY-MM-DD로 변환하며 질문에 없는 기간과 사람은 추측하지 않는다. JSON만 출력하라."
+        "query와 variants는 각각 핵심 검색어만 3~8단어. variants는 2개: 동의어와 번역"
+        "(한국어 질문은 영어, 영어 질문은 한국어). "
+        f"지난주는 {last_start}~{last_end}이다. "
+        "기간이 있으면 filters.from/to에 YYYY-MM-DD로 양끝 날짜를 반드시 넣는다. "
+        "특정 월은 그 달 1일부터 마지막 날까지다. 연도가 없으면 올해. 사람은 이름·주소만. "
+        "질문에 없는 기간·사람은 추측하지 말고 null·빈 목록. 설명 없이 JSON만."
     )
 
 

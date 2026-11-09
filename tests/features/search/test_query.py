@@ -205,6 +205,8 @@ def test_compound_grams_and_fts_escaping(store: Store) -> None:
     result = service.search(store.writer, '절연저항 " OR *', mode="keyword", rewrite=False, rerank=False)
     assert result["mail_ids"] == [1]
     assert "grams" in result["items"][0]["matched_fields"]
+    # 리랭커를 꺼 둔 것(None)은 생략으로 표시하지 않는다.
+    assert "reranker" not in service.search(store.writer, "절연저항", rewrite=False)["skipped"]
 
 
 def test_reranker_failure_keeps_original_ranking(store: Store) -> None:
@@ -284,3 +286,36 @@ def test_keyword_attachment_hit_has_filename_and_chunk_location(store: Store) ->
     assert result["mail_ids"] == [1]
     assert result["items"][0]["attachments"] == ["검토.txt"]
     assert result["items"][0]["location"]["owner_kind"] == "attachment"
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_request_source_cache_matches_uncached_and_invalidates_changes(
+    store: Store, monkeypatch: pytest.MonkeyPatch, external: bool
+) -> None:
+    from mailmgr.features.search import service as module
+
+    fake = populated(store)
+    chunks = store.writer.execute("SELECT id FROM index_chunk WHERE owner_kind='mail'").fetchall()
+    cache = module.ChunkTextCache()
+    calls = []
+    original = module._mail_source
+    search_conn = store.reader() if external else store.writer
+
+    def counted(*args: object, **kwargs: object) -> object:
+        calls.append(True)
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    expected = module.chunk_text(search_conn, chunks[0][0], count_tokens=fake.count_tokens)
+    monkeypatch.setattr(module, "_mail_source", counted)
+    for _ in range(2):
+        assert (
+            module.chunk_text(search_conn, chunks[0][0], count_tokens=fake.count_tokens, cache=cache)
+            == expected
+        )
+    assert len(calls) == 1
+    with store.batch() as conn:
+        conn.execute("UPDATE mail_body SET new_body_md='원천 변경' WHERE mail_id=1")
+    with pytest.raises(module.StaleChunk):
+        module.chunk_text(search_conn, chunks[0][0], count_tokens=fake.count_tokens, cache=cache)
+    if external:
+        search_conn.close()

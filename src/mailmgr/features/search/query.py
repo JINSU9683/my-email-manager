@@ -30,7 +30,7 @@ from mailmgr.features.search.domain.query import (
     rrf,
 )
 from mailmgr.features.search.domain.rules import attachment_prefix, clean_text, without_signature
-from mailmgr.features.search.service import StaleChunk, _file_raw_input, _files, chunk_text
+from mailmgr.features.search.service import ChunkTextCache, StaleChunk, _file_raw_input, _files, chunk_text
 
 RewriteCall = Callable[[str, date], str]
 
@@ -102,8 +102,9 @@ class SearchService:
             transformed = parse_rewrite(previous_rewrite, question)
         elif rewrite and self.rewrite_call is not None:
             try:
-                raw = _bounded(lambda: self.rewrite_call(question, self.today()), self.tuning.rewrite_timeout)  # type: ignore[misc]
-                transformed = parse_rewrite(raw, question)
+                today = self.today()
+                raw = _bounded(lambda: self.rewrite_call(question, today), self.tuning.rewrite_timeout)  # type: ignore[misc]
+                transformed = parse_rewrite(raw, question, today=today)
                 if transformed == Rewrite(question):
                     skipped["rewrite"] = "질의 변환 생략: 유효한 변환 없음"
             except TimeoutError:
@@ -121,11 +122,11 @@ class SearchService:
             weight = 1.0 if index == 0 else self.tuning.variant_weight
             if mode != "vector":
                 tick = perf_counter()
-                lists.append((request.keyword(query), weight))
+                lists.append((request.keyword(query), weight * self.tuning.keyword_weight))
                 timings["keyword"] += perf_counter() - tick
             if mode != "keyword":
                 tick = perf_counter()
-                lists.append((request.vector(query), weight))
+                lists.append((request.vector(query), weight * self.tuning.vector_weight))
                 timings["vector"] += perf_counter() - tick
         tick = perf_counter()
         fused = rrf(lists, self.tuning)[: self.tuning.result_limit]
@@ -138,7 +139,7 @@ class SearchService:
         unranked = [*ranking, *extra][: self.tuning.result_limit]
         tick = perf_counter()
         if rerank and self.reranker is not None and unranked:
-            # 확장 후보도 30통 안에 들어가야 실제로 재채점될 기회가 있다.
+            # RRF 시드를 우선하고 남은 후보 예산에 확장 메일을 넣는다.
             selected = list(dict.fromkeys([*ranking[: self.tuning.expansion_seeds], *extra, *ranking]))[
                 : self.tuning.rerank_limit
             ]
@@ -158,10 +159,9 @@ class SearchService:
                         skipped["reranker"] = f"리랭커 생략: {exc}"
                     except Exception:
                         skipped["reranker"] = "리랭커 생략: 실행 실패"
-        elif rerank:
-            skipped["reranker"] = (
-                "리랭커 생략: 모델 없음" if self.reranker is None else "리랭커 생략: 후보 없음"
-            )
+        elif rerank and self.reranker is not None:
+            # 리랭커를 꺼 둔 것(None)은 생략이 아니므로 표시하지 않는다.
+            skipped["reranker"] = "리랭커 생략: 후보 없음"
         timings["reranker"] = perf_counter() - tick
         tick = perf_counter()
         # 쪽 밖의 메일은 정렬·접기에 필요한 머리글만 읽는다.
@@ -234,11 +234,12 @@ class _Request:
         self.texts: dict[int, str] = {}
         self.locations: dict[int, dict[str, Any] | None] = {}
         self.chunk_texts: dict[int, str] = {}
+        self.source_cache = ChunkTextCache()
 
     def chunk(self, chunk_id: int) -> str:
         if chunk_id not in self.chunk_texts:
             self.chunk_texts[chunk_id] = chunk_text(
-                self.conn, chunk_id, count_tokens=self.s.embedding.count_tokens
+                self.conn, chunk_id, count_tokens=self.s.embedding.count_tokens, cache=self.source_cache
             )
         return self.chunk_texts[chunk_id]
 

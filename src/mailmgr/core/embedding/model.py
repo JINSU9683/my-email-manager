@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections import OrderedDict
 from collections.abc import Sequence
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol
@@ -58,6 +59,7 @@ class LocalEmbedding:
         self._cpu_model: SentenceTransformer | None = None
         self._lock = RLock()
         self._tokenizer: Any = None
+        self._token_counts: OrderedDict[str, int] = OrderedDict()
 
     def configure(self, model_name: str) -> None:
         with self._lock:
@@ -66,6 +68,7 @@ class LocalEmbedding:
                 self.model_name = model_name
                 self._cpu_model = None
                 self._tokenizer = None
+                self._token_counts.clear()
 
     def _load(self) -> SentenceTransformer:
         if self._model is None:
@@ -84,7 +87,16 @@ class LocalEmbedding:
 
     def count_tokens(self, text: str) -> int:
         with self._lock:
-            return self._count_tokens(text)
+            if text in self._token_counts:
+                self._token_counts.move_to_end(text)
+                return self._token_counts[text]
+            count = self._count_tokens(text)
+            # 사내 본문은 메모리에만 보관하고 모델 변경 시 폐기한다.
+            if len(text) <= 20000:
+                self._token_counts[text] = count
+                if len(self._token_counts) > 2048:
+                    self._token_counts.popitem(last=False)
+            return count
 
     def _count_tokens(self, text: str) -> int:
         # 토큰 수만 셀 때는 GPU 모델을 올리지 않고 같은 모델의 토크나이저만 쓴다.
