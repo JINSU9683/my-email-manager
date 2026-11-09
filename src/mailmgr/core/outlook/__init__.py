@@ -35,6 +35,7 @@ def outlook_running() -> bool:
         capture_output=True,
         text=True,
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
     return "OUTLOOK.EXE" in out.upper()
 

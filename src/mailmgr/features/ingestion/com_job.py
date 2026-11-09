@@ -219,6 +219,8 @@ def sync_outlook(
     connect: Callable[[bool], Any],
     fallback_pst_sources: Sequence[int] = (),
     sleep: Callable[[float], None] = time.sleep,
+    execute: Callable[[str, dict[str, Any]], JobState] | None = None,
+    fetch_limit: int | None = None,
 ) -> SyncResult:
     """Outlook 동기화 한 번. ADR-0004의 자동 실행 규칙과 PST 대체 경로를 따른다.
 
@@ -228,23 +230,46 @@ def sync_outlook(
       모두 실패하면 Outlook 메일함을 복사해 두는 PST(`fallback_pst_sources`)를 읽는다.
     `connect(launch)`는 열린 세션(닫기 가능한 객체)을 돌려주거나 `OutlookUnavailableError`를 올린다.
     """
+
+    def run(kind: str, params: dict[str, Any]) -> JobState:
+        return execute(kind, params) if execute else runner.run(runner.submit(kind, params))
+
+    def fallback(detail: str) -> SyncResult:
+        if not fallback_pst_sources:
+            return SyncResult("failed", JobState.FAILED, detail)
+        for source in fallback_pst_sources:
+            state = run(PST_CAPTURE, {"source_id": source})
+            if state != JobState.DONE:
+                return SyncResult("pst_fallback", state, detail)
+        return SyncResult("pst_fallback", JobState.DONE, detail)
+
     try:
         session = launch_with_retries(lambda: connect(True), sleep=sleep) if allow_launch else connect(False)
     except OutlookUnavailableError as exc:
         if not allow_launch:
             return SyncResult("skipped", None, str(exc))
-        if not fallback_pst_sources:
-            return SyncResult("failed", None, str(exc))
-        states = [runner.run(runner.submit(PST_CAPTURE, {"source_id": s})) for s in fallback_pst_sources]
-        worst = JobState.FAILED if JobState.FAILED in states else JobState.DONE
-        return SyncResult("pst_fallback", worst, str(exc))
-    handler = runner.handlers[COM_CAPTURE]
+        return fallback(str(exc))
+    handler = runner.handlers.get(COM_CAPTURE)
     if not isinstance(handler, ComCaptureJob):
+        session.close()
         raise TypeError("COM 수집 처리기가 등록되지 않았다")
-    handler.open_mailbox = lambda: (session.mailbox(), session.close)
-    job = runner.submit(COM_CAPTURE, {"source_id": source_id, "mode": mode})
+    closed = False
+
+    def close_session() -> None:
+        nonlocal closed
+        if not closed:
+            closed = True
+            session.close()
+
+    handler.open_mailbox = lambda: (session.mailbox(), close_session)
     try:
-        state = runner.run(job)
+        arguments: dict[str, Any] = {"source_id": source_id, "mode": mode}
+        if fetch_limit is not None:
+            arguments["fetch_limit"] = fetch_limit
+        state = run(COM_CAPTURE, arguments)
     finally:
         handler.close()
+        close_session()
+    if state == JobState.FAILED and allow_launch:
+        return fallback("COM 수집 실패")
     return SyncResult("com", state)

@@ -167,7 +167,8 @@ def test_model_and_dimension_fixed_atomically(store: Store) -> None:
             pin_embedding(c, model, dim)
     fake.model_name = "another"
     assert runner.run(runner.submit(INDEX)) == JobState.FAILED
-    assert fake.unloads == 2
+    # 모델 고정 검사에서 멈추면 GPU 임대를 받기 전이라 내릴 모델이 없다.
+    assert fake.unloads == 1
 
 
 def test_korean_particle_search_with_kiwi(store: Store) -> None:
@@ -338,3 +339,15 @@ def test_mail_delete_prunes_all_owned_rows(store: Store) -> None:
     assert store.writer.execute("SELECT count(*) FROM index_source").fetchone()[0] == 0
     assert store.writer.execute("SELECT count(*) FROM chunk_vec").fetchone()[0] == 0
     assert store.writer.execute("SELECT count(*) FROM mail_fts").fetchone()[0] == 0
+
+
+def test_unchanged_index_run_does_not_take_gpu(store: Store) -> None:
+    with store.batch() as c:
+        add_mail(c, 1)
+    fake = FakeEmbedding()
+    runner, _ = indexer(store, fake)
+    run_index(runner)
+    calls, unloads = len(fake.calls), fake.unloads
+    run_index(runner)
+    # 바뀐 것이 없으면 임베딩도, GPU 임대(다른 사용자의 모델 내리기)도 없다.
+    assert len(fake.calls) == calls and fake.unloads == unloads

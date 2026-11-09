@@ -42,7 +42,13 @@ def toast_script(title: str, body: str, url: str) -> str:
 
 
 def _run(cmd: list[str]) -> int:
-    return subprocess.run(cmd, capture_output=True, check=False, timeout=60).returncode  # noqa: S603
+    return subprocess.run(  # noqa: S603 - 앱이 만드는 고정 PowerShell 명령
+        cmd,
+        capture_output=True,
+        check=False,
+        timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ).returncode
 
 
 def show_toast(title: str, body: str, url: str, run: Runner = _run) -> bool:

@@ -5,7 +5,7 @@
 - `mailmgr llm test`: endpoint 연결 시험(메일 내용 없는 짧은 요청만 보낸다).
   개발 PC에서는 `--key-env`로 환경 변수의 키를 쓸 수 있다(SECURITY.md 예외)
 
-작업 스케줄러가 부를 `mailmgr run hourly|nightly`는 수집 단계와 함께 추가한다.
+작업 스케줄러는 `mailmgr run hourly|nightly`와 `mailmgr notify`를 부른다.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+from dataclasses import replace
+from pathlib import Path
 
 import uvicorn
 
@@ -35,6 +37,10 @@ def main(argv: list[str] | None = None) -> None:
     serve = sub.add_parser("serve", help="로컬 웹 서버 실행(127.0.0.1 전용)")
     serve.add_argument("--port", type=int, help="포트(기본 8765)")
     serve.add_argument("--dev", action="store_true", help="Vite 개발 서버(5173)의 Origin 허용")
+    serve.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    run = sub.add_parser("run", help="정기 수집·야간 처리·지금 동기화")
+    run.add_argument("kind", choices=["hourly", "nightly", "sync"])
+    run.add_argument("--data-dir", type=Path, help="데이터 폴더")
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
@@ -51,19 +57,19 @@ def main(argv: list[str] | None = None) -> None:
     key.add_argument("--credential", help="set-key로 저장한 자격 증명 이름")
     key.add_argument("--key-env", help="키가 든 환경 변수 이름(개발 PC 시험 전용, 예: DEEPSEEK_API_KEY)")
     test.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
-    sub.add_parser("notify", help="아침 알림: 오늘의 판단 요청을 고르고 Windows 알림을 띄운다")
+    notify = sub.add_parser("notify", help="아침 알림: 오늘의 판단 요청을 고르고 Windows 알림을 띄운다")
+    notify.add_argument("--data-dir", type=Path, help="데이터 폴더")
     args = parser.parse_args(argv)
 
-    if args.command == "notify":
-        from mailmgr.app.assembly import notify_decisions, open_store
+    if args.command in {"run", "notify"}:
+        from mailmgr.app.build.run_cli import run_once
 
         settings = Settings.from_env()
-        store = open_store(settings.data_dir)
-        try:
-            open_count, excluded = notify_decisions(store, settings)
-            print(f"열린 판단 요청 {open_count}개, 자동 제외 {excluded}통")
-        finally:
-            store.close()
+        if args.data_dir:
+            settings = replace(settings, data_dir=args.data_dir.resolve())
+        code = run_once(settings, args.kind if args.command == "run" else "notify")
+        if code:
+            sys.exit(code)
         return
 
     if args.command == "llm":
@@ -71,6 +77,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "serve":
         settings = Settings.from_env()
+        if args.data_dir:
+            settings = replace(settings, data_dir=args.data_dir.resolve())
         if args.port or args.dev:
             settings = Settings(
                 port=args.port or settings.port,

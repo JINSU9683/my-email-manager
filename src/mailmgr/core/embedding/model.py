@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -54,6 +54,7 @@ class LocalEmbedding:
     def __init__(self, name_or_path: str = DEFAULT_MODEL) -> None:
         self.model_name = name_or_path
         self._model: SentenceTransformer | None = None
+        self._tokenizer: Any = None
 
     def _load(self) -> SentenceTransformer:
         if self._model is None:
@@ -71,7 +72,16 @@ class LocalEmbedding:
         return self._model
 
     def count_tokens(self, text: str) -> int:
-        return len(self._load().tokenizer(text, add_special_tokens=False)["input_ids"])
+        # 토큰 수만 셀 때는 GPU 모델을 올리지 않고 같은 모델의 토크나이저만 쓴다.
+        if self._model is not None:
+            tokenizer = self._model.tokenizer
+        else:
+            if self._tokenizer is None:
+                from transformers import AutoTokenizer
+
+                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            tokenizer = self._tokenizer
+        return len(tokenizer(text, add_special_tokens=False)["input_ids"])
 
     def encode_documents(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:

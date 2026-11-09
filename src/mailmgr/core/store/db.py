@@ -101,7 +101,7 @@ class Store:
         conn.execute("COMMIT")
 
     def migrate(self, migrations: Sequence[Migration]) -> list[tuple[str, int]]:
-        """아직 적용하지 않은 마이그레이션을 이름공간·버전 순으로 적용하고, 적용한 목록을 돌려준다."""
+        """core를 먼저, 나머지는 이름공간·버전 순으로 적용하고 적용한 목록을 돌려준다."""
         conn = self.writer
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migration ("
@@ -110,7 +110,8 @@ class Store:
         )
         done = {(r["namespace"], r["version"]) for r in conn.execute("SELECT * FROM schema_migration")}
         applied: list[tuple[str, int]] = []
-        for m in sorted(migrations, key=lambda m: (m.namespace, m.version)):
+        # FK가 있는 기능 표를 재구성할 때도 참조 대상 작업 표가 먼저 존재해야 한다.
+        for m in sorted(migrations, key=lambda m: (m.namespace != "core", m.namespace, m.version)):
             if (m.namespace, m.version) in done:
                 continue
             with self.batch() as tx:

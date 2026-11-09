@@ -224,16 +224,40 @@ def notify_decisions(
         excluded = len(auto_excluded_since(conn, get_notice(conn, LAST_NOTICE)))
         stamp = at.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         set_notice(conn, LAST_NOTICE, stamp)
+        last_sync_notice = conn.execute(
+            "SELECT value FROM setting WHERE key='sync.last_notice_build'"
+        ).fetchone()
+        after = json.loads(last_sync_notice[0]) if last_sync_notice else 0
+        night = conn.execute(
+            "SELECT MAX(id) FROM build WHERE kind='nightly' AND state IN ('done','failed')"
+        ).fetchone()[0]
+        sync_failed = False
+        if night and night > after:
+            sync_failed = any(
+                json.loads(row[0]).get("state") == "failed"
+                for row in conn.execute(
+                    "SELECT result FROM build_step WHERE build_id=? AND kind='app.outlook_sync'"
+                    " AND result IS NOT NULL",
+                    (night,),
+                )
+            )
+            conn.execute(
+                "INSERT INTO setting VALUES ('sync.last_notice_build',?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(night),),
+            )
     parts = []
     if open_count:
         parts.append(f"확인할 판단 요청 {open_count}개")
     if excluded:
         parts.append(f"자동 제외된 메일 {excluded}통")
+    if sync_failed:
+        parts.append("메일 동기화 실패")
     if parts:
         target = "decisions" if open_count else "excluded"
         toast(
             "이메일 매니저",
-            ", ".join(parts) + "이 있습니다.",
+            ", ".join(parts),
             f"http://127.0.0.1:{settings.port}/#{target}",
         )
     return open_count, excluded

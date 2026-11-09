@@ -10,6 +10,7 @@ from concurrent.futures import Future
 from typing import Any, TypeVar
 
 from mailmgr.app.assembly import gateway, handlers
+from mailmgr.app.build.runs import OUTLOOK_SYNC, PENDING_PST, RUN_KINDS, log_run, run_capture_step
 from mailmgr.app.config import Settings
 from mailmgr.core.jobs import JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
@@ -50,12 +51,50 @@ def enqueue(
     *,
     steps: Sequence[tuple[str, dict[str, Any]]] | None = None,
     params: dict[str, Any] | None = None,
-) -> int:
-    if kind not in {"initial", "pst_add", "retry", "rebuild_index"}:
+) -> int | None:
+    if kind not in {"initial", "pst_add", "retry", "rebuild_index", *RUN_KINDS}:
         raise ValueError("지원하지 않는 빌드 종류")
+    if kind in RUN_KINDS:
+        if (
+            kind == "hourly"
+            and store.writer.execute(
+                "SELECT 1 FROM build WHERE kind='nightly' AND state='running'"
+            ).fetchone()
+        ):
+            return None
+        existing = store.writer.execute(
+            "SELECT id FROM build WHERE kind=? AND state IN ('queued','running') ORDER BY id LIMIT 1", (kind,)
+        ).fetchone()
+        if existing:
+            return int(existing[0])
     if steps is None:
         steps = []
-        if kind != "rebuild_index":
+        if kind in RUN_KINDS:
+            if kind != "hourly":
+                steps.extend(
+                    (PENDING_PST, {"source_id": row[0]})
+                    for row in store.writer.execute(
+                        "SELECT id FROM source WHERE kind='pst' AND status='pending_locked' ORDER BY id"
+                    )
+                )
+            steps.extend(
+                (
+                    OUTLOOK_SYNC,
+                    {
+                        "source_id": row[0],
+                        "mode": "incremental" if kind == "hourly" else "full",
+                        "allow_launch": kind != "hourly",
+                    },
+                )
+                for row in store.writer.execute(
+                    "SELECT DISTINCT s.id FROM source s JOIN folder f ON f.source_id=s.id"
+                    " WHERE s.kind='outlook' AND s.status='active' AND f.watched=1 ORDER BY s.id"
+                )
+            )
+            steps.extend(
+                (name, {}) for name in PIPELINE if kind != "hourly" or not name.startswith("interpretation.")
+            )
+        elif kind != "rebuild_index":
             for row in store.writer.execute(
                 "SELECT id, kind FROM source WHERE status != 'unregistered' ORDER BY id"
             ):
@@ -199,11 +238,14 @@ class BuildWorker:
                     self._paused(store, bid)
                     return True
                 jid = step["job_id"]
-                if jid is None:
-                    jid = runner.submit(step["kind"], json.loads(step["params"]))
-                    with store.batch() as conn:
-                        conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
-                state = runner.run(jid, stop_requested=lambda: self._boundary(store, bid))
+                if step["kind"] in {OUTLOOK_SYNC, PENDING_PST}:
+                    state = run_capture_step(store, runner, step, lambda: self._boundary(store, bid))
+                else:
+                    if jid is None:
+                        jid = runner.submit(step["kind"], json.loads(step["params"]))
+                        with store.batch() as conn:
+                            conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
+                    state = runner.run(jid, stop_requested=lambda: self._boundary(store, bid))
                 if state == JobState.PAUSED:
                     self._paused(store, bid)
                     return True
@@ -229,6 +271,14 @@ class BuildWorker:
                 close = getattr(handler, "close", None)
                 if close:
                     close()
+            final = store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0]
+            if row["kind"] in RUN_KINDS and final in {"done", "failed"}:
+                count = store.writer.execute(
+                    "SELECT COALESCE(SUM(j.progress_done),0) FROM job j JOIN build_step s ON s.job_id=j.id"
+                    " WHERE s.build_id=?",
+                    (bid,),
+                ).fetchone()[0]
+                log_run(self.settings, row["kind"], final, count)
         return True
 
     def _boundary(self, store: Store, bid: int) -> bool:

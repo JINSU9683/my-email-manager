@@ -11,10 +11,12 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
-from mailmgr.app.assembly import gateway
+from mailmgr.app.assembly import gateway, notify_decisions
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
 from mailmgr.app.build.models import ModelDownloads, cached_model, candidates, validate_model
+from mailmgr.app.build.runs import log_run
+from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.worker import BuildWorker, enqueue, resume
 from mailmgr.app.config import Settings
@@ -104,6 +106,14 @@ class RebuildIn(BaseModel):
     model: str = Field(min_length=1, max_length=2000)
 
 
+class ScheduleIn(BaseModel):
+    morning: str = Field(default="08:30", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class FallbackIn(BaseModel):
+    enabled: bool
+
+
 def build_status(store: Store, bid: int) -> dict[str, Any]:
     row = store.writer.execute("SELECT * FROM build WHERE id=?", (bid,)).fetchone()
     if row is None:
@@ -112,12 +122,17 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
         dict(r)
         for r in store.writer.execute(
             "SELECT s.id,s.seq,s.kind,s.params,s.job_id,j.state,j.progress_done,j.progress_total,"
-            " (SELECT COUNT(*) FROM job_failure f WHERE f.job_id=s.job_id AND f.resolved=0) AS failures"
+            " s.result, (SELECT COUNT(*) FROM job_failure f"
+            " WHERE f.job_id=s.job_id AND f.resolved=0) AS failures"
             " FROM build_step s LEFT JOIN job j ON j.id=s.job_id WHERE s.build_id=? ORDER BY s.seq",
             (bid,),
         )
     ]
     for step in steps:
+        result = json.loads(step["result"] or "{}")
+        step["result"] = result
+        if result.get("state"):
+            step["state"] = result["state"]
         args = json.loads(step.pop("params"))
         source = store.writer.execute(
             "SELECT display_name FROM source WHERE id=?", (args.get("source_id"),)
@@ -298,9 +313,10 @@ def make_router(
 
     @r.get("/sources")
     async def sources() -> dict[str, Any]:
+        fallback = get_setting(get_store(), "sync.fallback_pst") or []
         return {
             "items": [
-                dict(row)
+                dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
                 for row in get_store().writer.execute(
                     "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
                     " WHERE c.source_id=s.id) AS mail_count,"
@@ -309,6 +325,63 @@ def make_router(
                 )
             ]
         }
+
+    @r.post("/sources/{source_id}/fallback")
+    async def fallback_source(source_id: int, body: FallbackIn) -> dict[str, str]:
+        def update(store: Store) -> None:
+            source = store.writer.execute(
+                "SELECT kind,status FROM source WHERE id=?", (source_id,)
+            ).fetchone()
+            if not source or source["kind"] != "pst" or source["status"] == "unregistered":
+                raise HTTPException(400, "등록된 PST 원천만 선택하세요")
+            ids = set(get_setting(store, "sync.fallback_pst") or [])
+            if body.enabled:
+                ids.add(source_id)
+            else:
+                ids.discard(source_id)
+            set_setting(store, "sync.fallback_pst", sorted(ids))
+
+        await asyncio.wrap_future(get_worker().execute(update))
+        return {"status": "ok"}
+
+    @r.post("/runs/{kind}")
+    async def run_start(kind: Literal["hourly", "nightly", "sync"]) -> dict[str, Any]:
+        if (
+            kind == "hourly"
+            and get_store()
+            .writer.execute("SELECT 1 FROM build WHERE kind='nightly' AND state='running'")
+            .fetchone()
+        ):
+            log_run(settings, kind, "skipped")
+            return {"id": None, "status": "skipped"}
+        result = await submit(kind)
+        result["status"] = "accepted" if result["id"] else "skipped"
+        return result
+
+    @r.post("/notify")
+    async def notify() -> dict[str, str]:
+        await asyncio.wrap_future(get_worker().execute(lambda store: notify_decisions(store, settings)))
+        return {"status": "ok"}
+
+    @r.get("/schedule")
+    async def schedule_status() -> dict[str, Any]:
+        return {
+            "items": await asyncio.to_thread(TaskScheduler(settings).status),
+            "morning": get_setting(get_store(), "schedule.morning") or "08:30",
+        }
+
+    @r.post("/schedule/register")
+    async def schedule_register(body: ScheduleIn) -> dict[str, Any]:
+        items = await asyncio.to_thread(TaskScheduler(settings).register, body.morning)
+        if any(item["kind"] == "morning" and item["ok"] for item in items):
+            await asyncio.wrap_future(
+                get_worker().execute(lambda store: set_setting(store, "schedule.morning", body.morning))
+            )
+        return {"items": items}
+
+    @r.post("/schedule/unregister")
+    async def schedule_unregister() -> dict[str, Any]:
+        return {"items": await asyncio.to_thread(TaskScheduler(settings).unregister)}
 
     @r.post("/sources/pst")
     async def pst_add(body: PstsIn) -> dict[str, Any]:

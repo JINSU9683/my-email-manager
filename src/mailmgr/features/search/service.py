@@ -334,7 +334,6 @@ class IndexJob:
         return result
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
-        self.lease.acquire("embedding")
         self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)
         if self._plan is None:
             self._plan = self._changes(ctx.conn)
@@ -355,6 +354,9 @@ class IndexJob:
             self._delete(ctx.conn, owner)
             if source is not None:
                 writes.append(source)
+        if any(source.texts for source in writes):
+            # GPU는 실제로 임베딩할 때만 받는다. 바뀐 것이 없는 1시간 작업이 Ollama 모델을 내리지 않게 한다.
+            self.lease.acquire("embedding")
         self._write(ctx.conn, writes)
         if not rest:
             self._compact_keywords(ctx.conn)
