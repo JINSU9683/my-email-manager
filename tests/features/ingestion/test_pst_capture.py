@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -134,3 +137,91 @@ def test_pst_locked_after_registration_stays_pending(
     assert (
         store.writer.execute("SELECT status FROM source WHERE id=?", (sid,)).fetchone()[0] == "pending_locked"
     )
+
+
+def test_pst_process_death_rolls_back_batch_and_resumes_without_reprocessing(
+    store: Store, sample_pst: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """초기 구축 수용 기준: PST 적재 중 강제 종료 뒤 빠짐·중복·기처리 메일 재처리 없이 이어간다."""
+    script = textwrap.dedent(
+        f"""
+        import os
+        from pathlib import Path
+        from mailmgr.core.store import Store
+        from mailmgr.core.jobs import JobRunner
+        from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
+
+        class Interrupted(PstCaptureJob):
+            batches = 0
+            def run_batch(self, ctx, cursor):
+                result = super().run_batch(ctx, cursor)
+                self.batches += 1
+                if self.batches == 3:
+                    os._exit(23)
+                return result
+
+        store = Store(Path({str(store.data_dir)!r}))
+        with store.batch() as conn:
+            sid = register_pst(conn, Path({str(sample_pst)!r}))
+        runner = JobRunner(store, {{PST_CAPTURE: Interrupted(store.blobs, batch_size=40)}})
+        runner.run(runner.submit(PST_CAPTURE, {{"source_id": sid}}))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60
+    )
+    assert result.returncode == 23, result.stderr
+    assert _count(store, "SELECT COUNT(*) FROM mail") == 80
+    committed = {r[0] for r in store.writer.execute("SELECT nid FROM mail_copy")}
+    fetched: list[int] = []
+    original = PstCaptureJob._one
+
+    def record(cap, scan, reader, nid, folder_id, index):  # type: ignore[no-untyped-def]
+        _, msg = next(reader.messages(nid, index))
+        fetched.append(msg.identifier)
+        original(cap, scan, reader, nid, folder_id, index)
+
+    monkeypatch.setattr(PstCaptureJob, "_one", staticmethod(record))
+    handler = PstCaptureJob(store.blobs, batch_size=40)
+    jid = store.writer.execute("SELECT id FROM job").fetchone()[0]
+    assert JobRunner(store, {PST_CAPTURE: handler}).run(jid) == JobState.DONE
+    assert len(fetched) == 216 and not committed.intersection(fetched)
+    assert _count(store, "SELECT COUNT(*) FROM mail") == 296
+    assert _count(store, "SELECT COUNT(DISTINCT search_key) FROM mail") == 296
+    assert _count(store, "SELECT COUNT(*) FROM mail_copy") == 296
+    assert _count(store, "SELECT COUNT(*) FROM event WHERE type='mail.captured'") == 296
+    assert _count(store, "SELECT COUNT(*) FROM job_failure") == 0
+
+
+def test_corrupt_pst_item_is_visible_in_build_failure_api(
+    store: Store, sample_pst: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """초기 구축 수용 기준: 손상 메일 외에는 적재되고 실패한 메일 목록을 표시한다."""
+    from mailmgr.app.build.worker import enqueue
+
+    store.migrate(MIGRATIONS)
+    original = PstCaptureJob._one
+    calls = 0
+
+    def fail_one(*args: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("손상된 합성 메일")
+        original(*args)
+
+    monkeypatch.setattr(PstCaptureJob, "_one", staticmethod(fail_one))
+    jid, state = _load(store, sample_pst)
+    assert state == JobState.DONE and _count(store, "SELECT COUNT(*) FROM mail") == 295
+    bid = enqueue(store, "initial", steps=[(PST_CAPTURE, {})])
+    with store.batch() as conn:
+        conn.execute("UPDATE build_step SET job_id=? WHERE build_id=?", (jid, bid))
+        conn.execute("UPDATE build SET state='done' WHERE id=?", (bid,))
+    with TestClient(
+        create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "no-web")),
+        base_url="http://127.0.0.1:8765",
+    ) as client:
+        failures = client.get(f"/api/builds/{bid}/failures").json()["items"]
+        assert len(failures) == 1
+        assert failures[0]["stage"] == "capture"
+        assert failures[0]["item_ref"].startswith("pst:")

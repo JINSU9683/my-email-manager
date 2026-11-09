@@ -16,6 +16,7 @@ from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import now_utc
 from mailmgr.features.search.adapters.kiwi import default_tokenizer
 from mailmgr.features.search.adapters.tokens import model_counter
+from mailmgr.features.search.domain.grams import gram_field
 from mailmgr.features.search.domain.rules import (
     TokenCounter,
     clean_text,
@@ -37,7 +38,7 @@ PinModel = Callable[[sqlite3.Connection, str, int], None]
 def clear_index(conn: sqlite3.Connection) -> None:
     """검색 소유 표만 비운다. 호출자의 트랜잭션에 참여한다."""
     conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
-    for table in ("chunk_vec", "index_chunk", "index_source", "fts_doc"):
+    for table in ("chunk_vec", "index_chunk", "index_source", "fts_doc", "search_keyword_rebuild"):
         conn.execute(f"DELETE FROM {table}")  # noqa: S608 - 고정된 검색 표 목록
 
 
@@ -56,6 +57,7 @@ class Source:
     suffix: str
     spans: list[tuple[int, int]]
     keywords: tuple[str, str, str] | None = None
+    grams: str = ""
 
     @property
     def texts(self) -> list[str]:
@@ -63,6 +65,8 @@ class Source:
 
     @property
     def fingerprint(self) -> str:
+        # 조각은 기존 키워드에서 파생한다. 규칙 판은 FTS 마이그레이션으로 관리해
+        # 지문을 유지하고 키워드 칸 추가 때문에 벡터를 다시 만들지 않는다.
         return input_fingerprint(self.texts, self.keywords or ())
 
 
@@ -75,6 +79,7 @@ class FileInput:
     text: str
     keywords: str
     part: str
+    keyword_tokens: list[tuple[str, str]]
 
 
 FileCache = dict[tuple[str, str], FileInput]
@@ -129,11 +134,15 @@ def _file_input(conn: sqlite3.Connection, kind: str, key: str, name: str, count:
     image_description = img["description"] if img else ""
     tokenizer = default_tokenizer()
     if kind == "image" or img:
-        keywords = tokenizer.file_keywords(
+        tokens = tokenizer.file_keyword_tokens(
             source_text("attachment_text", image_text), image_description, count
         )
-        return FileInput("image", key, name, image_description, image_text, keywords, "image_text")
-    keywords = tokenizer.file_keywords(source_text("attachment_text", raw_text or scan), description, count)
+        keywords = " ".join(dict.fromkeys(form for form, _ in tokens))
+        return FileInput("image", key, name, image_description, image_text, keywords, "image_text", tokens)
+    tokens = tokenizer.file_keyword_tokens(
+        source_text("attachment_text", raw_text or scan), description, count
+    )
+    keywords = " ".join(dict.fromkeys(form for form, _ in tokens))
     return FileInput(
         "attachment",
         key,
@@ -142,6 +151,7 @@ def _file_input(conn: sqlite3.Connection, kind: str, key: str, name: str, count:
         raw_text or scan,
         keywords,
         "attachment_text" if raw_text else "scan_text",
+        tokens,
     )
 
 
@@ -158,10 +168,11 @@ def _source(
     keywords: tuple[str, str, str] | None = None,
     *,
     short: bool = False,
+    grams: str = "",
 ) -> Source:
     prefix, suffix = context_lines(clean_text(title), clean_text(summary), relations, count)
     spans = [] if short else index_spans(part, content, count)
-    return Source(kind, key, state, part, content, prefix, suffix, spans, keywords)
+    return Source(kind, key, state, part, content, prefix, suffix, spans, keywords, grams)
 
 
 def _mail_source(
@@ -182,12 +193,16 @@ def _mail_source(
         return None, []
     refs = _files(conn, mid)
     keyword_files: list[str] = []
+    file_tokens: list[tuple[str, str]] = []
+    tokenizer = default_tokenizer()
     files: list[FileInput] = []
     for kind, key, name in refs:
         if (kind, key) not in cache:
             cache[(kind, key)] = _file_input(conn, kind, key, name, count)
         value = cache[(kind, key)]
         files.append(value)
+        file_tokens.extend(tokenizer.analyze(name))
+        file_tokens.extend(value.keyword_tokens)
         # 이름은 추출 실패 첨부에도 남긴다. 원래 철자와 Kiwi 단어를 함께 검색한다.
         keyword_files.append(
             " ".join(dict.fromkeys([name, *default_tokenizer()(name).split(), *value.keywords.split()]))
@@ -214,6 +229,7 @@ def _mail_source(
         count,
         (row["subject"] or "", plain, " ".join(keyword_files)),
         short=is_short_reply(plain, bool(refs)),
+        grams=gram_field([*tokenizer.analyze(row["subject"] or ""), *tokenizer.analyze(plain), *file_tokens]),
     ), files
 
 
@@ -393,27 +409,39 @@ class IndexJob:
         if owner[0] == "mail":
             conn.execute("UPDATE fts_doc SET live=0 WHERE mail_id=? AND live=1", (int(owner[1]),))
 
-    def _write_keywords(self, conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str]) -> None:
+    def _write_keywords(
+        self, conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str], grams: str
+    ) -> None:
         doc = conn.execute("INSERT INTO fts_doc(mail_id,live) VALUES (?,1)", (mid,))
         conn.execute(
-            "INSERT INTO mail_fts(rowid, subject, body, attachments) VALUES (?,?,?,?)",
-            (doc.lastrowid, self.tokenize(keywords[0]), self.tokenize(keywords[1]), keywords[2]),
+            "INSERT INTO mail_fts(rowid, subject, body, attachments, grams) VALUES (?,?,?,?,?)",
+            (doc.lastrowid, self.tokenize(keywords[0]), self.tokenize(keywords[1]), keywords[2], grams),
         )
 
     def _compact_keywords(self, conn: sqlite3.Connection) -> None:
+        rebuild = conn.execute("SELECT 1 FROM search_keyword_rebuild").fetchone() is not None
         live, dead = conn.execute(
             "SELECT COALESCE(sum(live),0), COALESCE(sum(1-live),0) FROM fts_doc"
         ).fetchone()
-        if dead * 5 <= live:
+        if not rebuild and dead * 5 <= live:
             return
-        mids = [r[0] for r in conn.execute("SELECT mail_id FROM fts_doc WHERE live=1 ORDER BY mail_id")]
+        mids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT owner_key FROM index_source WHERE owner_kind='mail'"
+                " ORDER BY CAST(owner_key AS INTEGER)"
+                if rebuild
+                else "SELECT mail_id FROM fts_doc WHERE live=1 ORDER BY mail_id"
+            )
+        ]
         conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
         conn.execute("DELETE FROM fts_doc")
         cache: FileCache = {}
         for mid in mids:
             source, _ = _mail_source(conn, mid, "", self.embedding.count_tokens, cache)
             if source is not None and source.keywords is not None:
-                self._write_keywords(conn, mid, source.keywords)
+                self._write_keywords(conn, mid, source.keywords, source.grams)
+        conn.execute("DELETE FROM search_keyword_rebuild")
 
     def _write(self, conn: sqlite3.Connection, sources: list[Source]) -> None:
         texts = [t for source in sources for t in source.texts]
@@ -450,4 +478,4 @@ class IndexJob:
                 (chunk.lastrowid, sqlite_vec.serialize_float32(vector), source.kind, source.state),
             )
         if source.keywords is not None:
-            self._write_keywords(conn, int(source.key), source.keywords)
+            self._write_keywords(conn, int(source.key), source.keywords, source.grams)

@@ -372,6 +372,31 @@ def test_copies_merge_move_and_removal(env: tuple[Store, Capturer, Scan, int]) -
     assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
 
 
+def test_simultaneous_folder_and_source_copies_preserve_every_location(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    """수집 수용 기준: 여러 폴더·수집 경로에 동시에 있는 사본은 메일 하나와 모든 위치로 남는다."""
+    store, cap, _, inbox = env
+    store.writer.execute("UPDATE source SET kind='outlook' WHERE id=2")
+    archive = cap.folder_id(1, "archive", "보관")
+    outlook = cap.folder_id(2, "outlook-inbox", "Outlook/받은 편지함")
+    bag = mail("shared", subject="동시 사본", sender=PARK, to=[KIM], minutes=0, html="<p>공유 자료</p>")
+    locations = [(1, inbox, "pst-inbox"), (1, archive, "pst-archive"), (2, outlook, "com-inbox")]
+    mids = set()
+    for scan_id, order in ((20, locations), (21, list(reversed(locations)))):
+        for source_id, folder_id, key in order:
+            mids.add(put(cap, Scan(id=scan_id, source_id=source_id, full=True), folder_id, bag, copy_key=key))
+        for source_id, folders in ((1, [inbox, archive]), (2, [outlook])):
+            cap.finish_scan(Scan(id=scan_id, source_id=source_id, full=True), folders)
+        rows = store.writer.execute(
+            "SELECT source_id,folder_id,copy_key,status FROM mail_copy ORDER BY source_id,folder_id"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [(*location, "present") for location in locations]
+        assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
+        assert store.writer.execute("SELECT COUNT(*) FROM raw_object").fetchone()[0] == 1
+    assert len(mids) == 1
+
+
 def test_purged_mail_is_not_captured_again(env: tuple[Store, Capturer, Scan, int]) -> None:
     store, cap, scan, f = env
     bag = mail("p1", subject="지운 메일", sender=PARK, to=[KIM], minutes=0, html="<p>x</p>")

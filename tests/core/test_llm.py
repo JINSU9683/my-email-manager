@@ -167,6 +167,20 @@ def test_connection_test_reports_failure_instead_of_raising(tmp_path: Path) -> N
     assert "refused" in detail
 
 
+@pytest.mark.parametrize("kind", list(EndpointKind))
+def test_connection_paths_use_synthetic_probe_with_fake_provider(tmp_path: Path, kind: EndpointKind) -> None:
+    """LLM 연결 수용 기준: 세 연결 경로를 가짜로 시험하고 실제 외부 API·codex exec는 실행하지 않는다."""
+    endpoint = Endpoint("synthetic", kind, "https://example.invalid", frozenset({DataClass.PUBLIC}))
+    rec = Recorder("ok")
+    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
+    ok, seconds, detail = gateway.test_endpoint(endpoint, "synthetic-model")
+    assert ok, detail
+    assert seconds >= 0
+    assert len(rec.calls) == 1
+    assert rec.calls[0][0] == endpoint and rec.calls[0][1].model == "synthetic-model"
+    assert len(rec.sent) == 1 and rec.sent[0]
+
+
 def test_openai_factory_passes_base_url_and_effort() -> None:
     st = StageConfig("triage", "ollama", "qwen3:8b", effort="low", max_tokens=512)
     model = default_chat_factory(Endpoint("llamacpp", LOCAL.kind, LOCAL.base_url, LOCAL.allowed), st, None)

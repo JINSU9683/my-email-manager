@@ -28,7 +28,7 @@
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="notice"><span class="badge badge-progress">설계 확정 · 수집·정규화·선별·첨부 처리 기본 구현</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 패키지 구조, 127.0.0.1 전용 웹 서버, 화면 셸, 모듈 경계 검사와 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리)과 수집·정규화(PST·COM 수집, 사본 통합, 스레드, 인용 분리, 메일 Markdown·원본 파일 폴더)와 선별(등재 판정, 판단함·제외함 화면, 아침 알림)과 첨부 처리(문서 텍스트 추출, 장식 이미지 거르기)와 메일 해석(이미지·첨부 설명, 본문과의 관계, 100자 메일 요약, 메일 해석 문서)의 기본이 만들어져 있습니다. 나머지 기능 모듈은 아직 구현 전입니다.</p>
+      <p class="notice"><span class="badge badge-progress">P0 기본 구현 완료 · 회사 PC 설치 시험 전</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인(벡터·키워드), 초기 구축 마법사와 메일 원천 관리, 작업 스케줄러 정기 실행(1시간·02:00·아침 알림)이 만들어져 있습니다. 검색 흐름과 메일 뷰어(P1)부터는 아직 구현 전입니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
         <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
@@ -108,7 +108,7 @@
             <text x="576" y="122" text-anchor="middle">첨부 · 메일 해석</text>
             <text class="svg-sub" x="576" y="139" text-anchor="middle">추출 → 설명·요약</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 질의 변환(필터·한영 변형 질의) → 키워드·의미 검색 결합(RRF) → 관계 확장 → 리랭커 순으로 처리하고, 결과는 스레드별로 접어 보여 줍니다. P0에서는 색인만 만듭니다: 본문 청크마다 스레드 제목·메일 요약·관계 문장을 붙인 KURE-v3 벡터, 파일 해시마다 한 번 만드는 첨부·이미지 벡터, Kiwi 키워드 색인.">
+          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 질의 변환(필터·한영 변형 질의) → 키워드·의미 검색 결합(RRF) → 관계 확장 → 리랭커 순으로 처리하고, 결과는 스레드별로 접어 보여 줍니다. P0에서는 색인만 만듭니다: 본문 청크마다 스레드 제목·메일 요약·관계 문장을 붙인 KURE-v3 벡터, 파일 해시마다 한 번 만드는 첨부·이미지 벡터, Kiwi 키워드 색인(붙여 쓴 복합명사는 2글자 조각도 함께).">
             <rect x="656" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="792" y="105" text-anchor="end">P1</text>
             <text x="728" y="122" text-anchor="middle">검색</text>
@@ -198,7 +198,7 @@
           </g>
         </svg>
       </div>
-      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계이며, 모든 기능 모듈이 아직 구현 전입니다.</p>
+      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계입니다. P0 모듈은 기본 구현을 마치고 회사 PC 설치 시험을 앞두고 있으며, P1~P4는 아직 구현 전입니다.</p>
       <div id="detail" class="detail" hidden></div>
     </section>
 
@@ -220,22 +220,22 @@
       <h2>주요 모듈</h2>
       <h3 class="group-title">공용 핵심</h3>
       <div class="module-grid">
-        <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-planned">P0</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
-        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-planned">P0 · P2</span></header><p>OpenAI 호환·Claude 방식·codex exec 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
-        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-planned">P0</span></header><p>1시간·02:00 작업 실행, 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-progress">P0 진행 중</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
+        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-progress">P0 기본 · P2</span></header><p>OpenAI 호환·Claude 방식·codex exec 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-progress">P0 진행 중</span></header><p>1시간·02:00 작업 실행, 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
-        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-planned">P0</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트</p></article>
+        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트</p></article>
         <article class="module-card"><header><strong>선별</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답<br><b>출력</b> 등재 상태, 판단 요청, "메일 등재됨" 이벤트</p></article>
         <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
         <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 100자 요약, 메일 해석 문서</p></article>
-        <article class="module-card"><header><strong>검색</strong><span class="badge badge-progress">P0 색인 · P1 검색</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개). 색인에는 글 원문 없이 위치만</p></article>
+        <article class="module-card"><header><strong>검색</strong><span class="badge badge-progress">P0 색인 · P1 검색</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만</p></article>
         <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-planned">P1</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> Outlook과 같은 화면, 출처 위치 강조</p></article>
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> "메일 등재됨", AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
-        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(진행률·일시정지·재개·실패 재시도), 메일 원천(PST 추가·등록 해제), 판단함·제외함, 색인 다시 만들기</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(진행률·일시정지·재개·실패 재시도), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함, 색인 다시 만들기</p></article>
       </div>
     </section>
 

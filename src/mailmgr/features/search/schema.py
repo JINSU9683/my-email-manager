@@ -63,4 +63,17 @@ CREATE TABLE fts_doc (
 CREATE UNIQUE INDEX fts_doc_live_mail ON fts_doc(mail_id) WHERE live=1;
 """,
     ),
+    Migration(
+        "search",
+        3,
+        """
+DROP TABLE mail_fts;
+CREATE VIRTUAL TABLE mail_fts USING fts5(
+ subject, body, attachments, grams, content='', tokenize='unicode61'
+);
+DELETE FROM fts_doc;
+CREATE TABLE search_keyword_rebuild (id INTEGER PRIMARY KEY CHECK (id=1));
+INSERT INTO search_keyword_rebuild VALUES (1);
+""",
+    ),
 ]

@@ -108,6 +108,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 ## 10. 검증과 문서 동기화
 
-- [ ] P0 기능별 명세의 수용 기준 테스트
-- [ ] `ARCHITECTURE.md` → `overview/` 동기화, `AGENTS.md` 개요 재검토, `CHANGELOG.md`
-- [ ] 회사 PC 설치 시험: 기존 Outlook, A4000, 그룹 정책에 따른 COM 경고, 실제 PST 적재
+- [x] P0 기능별 명세의 수용 기준 테스트(32개: 자동 25, 옵트인 1, 회사 PC 수동 5, P0 범위 밖 1. 복합명사 검색 미충족은 2글자 조각 색인으로 해결)
+- [x] `ARCHITECTURE.md` → `overview/` 동기화, `AGENTS.md` 개요 재검토, `CHANGELOG.md`
+- [ ] 회사 PC 설치 시험([절차](2026-11-09-company-pc-install-test.md)): 설치, 실제 PST·Outlook 초기 구축, 하룻밤 정기 실행
+- [ ] 회사 메일 환경(Exchange Online) 확인: 기존 Outlook(확인), 캐시 모드 오프라인 유지 3개월(확인), COM 사용 가능·임시 보관함 쓰기 가능·폴더 이동 시 EntryID 바뀜·SearchKey 유지(확인), 캐시 기간 밖 메일의 사라짐 표시, Outlook 자동 실행과 대체 PST([참고](../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인))

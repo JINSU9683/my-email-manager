@@ -43,13 +43,27 @@ last_verified: 2026-11-08
   - 초안 저장: 원본에 `ReplyAll()` → 본문 삽입 → `Save()`. `Reply`와 `Save`는 보호 대상이 아니다.
 - **New Outlook**: COM을 지원하지 않는다. 이 앱은 기존(Classic) Outlook을 전제로 한다.
 
+## 회사 메일 환경 (2026-11-09 사용자 확인)
+
+회사 메일 서버는 `outlook.office365.com`, 곧 **Exchange Online(Microsoft 365)** 이다. 문서에 "사내 Exchange 서버(추정)"로 적었던 가정을 이것으로 바꾼다.
+
+- **수집 경로는 그대로다.** Graph API는 앱 등록이 불가능해 쓸 수 없고, EWS는 Microsoft가 Exchange Online에서 2026년 10월부터 차단한다고 발표했다([공지](https://techcommunity.microsoft.com/blog/exchange/retirement-of-exchange-web-services-in-exchange-online/3924440)). 기존 Outlook의 COM 증분 읽기(주 경로)와 사용자 규칙이 복사해 두는 PST 직접 읽기(보조 경로)를 유지한다([ADR-0004](../design-docs/adr/0004-outlook-access-and-ingestion.md)).
+- **메일함은 OST에 캐시된다.** Exchange Online을 쓰는 기존 Outlook은 보통 캐시 모드로 메일함을 로컬 OST에 둔다. OST는 Outlook이 잠그고, 이 앱은 OST를 읽거나 복사하지 않는다(VSS 금지, [ADR-0003](../design-docs/adr/0003-outlook-non-interference.md)). 과거 메일은 PST에서, 이후 메일은 COM으로 받는다.
+- **회사 PC에서 확인할 것**
+  - 확인됨: **기존(Classic) Outlook**을 쓴다. COM 주 경로가 유효하다. 새 Outlook은 COM을 지원하지 않으므로, 회사가 새 Outlook으로 옮기면 PST 경로만 남는다. 그때 수집 설계를 다시 본다.
+  - 확인됨: 캐시 모드의 **오프라인 유지 기간은 3개월**이다. COM은 캐시된 최근 3개월만 본다(그보다 오래된 메일은 Outlook 폴더 아래 "서버에 항목이 더 있음"으로만 보인다). 3개월보다 오래된 메일은 초기 구축 때 사용자 규칙이 복사해 둔 PST로 채운다. 3개월이 지나 캐시에서 빠진 메일은 이미 저장소에 있으므로 COM에서 사라져도 지우지 않는다(아래 확인 필요).
+  - 확인됨: **폴더를 옮기면 EntryID가 바뀐다.** 앱은 같은 원천 안에서 처음 보는 EntryID라도 SearchKey가 같으면 이동으로 보고 기존 사본의 폴더·사본 키만 고친다([변화 판단](../design-docs/ingestion-design.md#변화-판단)). 이동은 수정 시각을 바꾸지 않으므로 02:00 전체 목록 비교에서 반영된다(최대 하루 늦음). 같은 스토어 안에서 옮겨도 **SearchKey는 그대로**인 것을 확인했다(회사 PC 수동 확인).
+  - 캐시 기간(3개월) 밖으로 밀려난 메일을 02:00 전체 목록 비교가 "메일함에서 사라짐"으로 표시하는지. 사라짐 표시는 기록일 뿐 메일을 지우지 않지만, 화면에서 삭제된 메일처럼 보이지 않게 구분해야 할 수 있다.
+  - 확인됨: 회사 PC에서 **COM 읽기를 쓸 수 있다**(보안 경고로 막히지 않음).
+  - 확인됨: **COM으로 임시 보관함에 메일을 만들 수 있다.** 사용자가 승인한 회신 초안을 임시 보관함에 넣는 경로(P3, [ADR-0003](../design-docs/adr/0003-outlook-non-interference.md))가 유효하다.
+- 회사 메일이 Microsoft 클라우드에 있다는 사실이 데이터 등급 정책을 바꾸지는 않는다. 앱은 회사 메일을 로컬 모델과 허용된 사내 endpoint에만 보낸다([SECURITY](../SECURITY.md)).
+
 ## PoC로 확인할 사항
 
-- 회사 Exchange 메일함(OST)에서 폴더 이동 시 EntryID와 수정 시각이 어떻게 바뀌는지(PoC-2는 PST만 확인)
+- 회사 Exchange 메일함에서 폴더 이동 시 수정 시각이 그대로인지(EntryID가 바뀌는 것은 확인됨)
 - 사내 메일에 Internet-Message-ID가 항상 있는지(샘플 PST에서는 보낸 편지함까지 모두 있었다. 회사 Exchange 메일로 다시 확인한다)
 - pypff로 임베디드 msg를 꺼낼 수 있는지(API에 `attachment.sub_items`가 있으나 샘플 PST에 첨부 메일이 없어 미검증)
 - 회사 메일의 문자셋(`ks_c_5601-1987`)이 PST에 어떻게 남는지(샘플은 모두 코드 페이지 65001)
-- 회사 PC의 그룹 정책에서 COM 읽기 시 보안 경고가 뜨는지
 
 ## PoC-1 결과 (2026-11-08, 샘플 PST)
 

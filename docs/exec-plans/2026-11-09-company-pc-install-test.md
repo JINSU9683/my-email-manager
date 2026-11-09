@@ -1,0 +1,55 @@
+---
+type: Execution Plan
+title: 회사 PC 설치 시험
+description: 회사 PC(기존 Outlook, Exchange Online, RTX A4000)에 앱을 설치하고 실제 메일로 P0를 확인하는 절차와 체크리스트
+status: planned
+last_updated: 2026-11-09
+---
+
+# 회사 PC 설치 시험
+
+P0의 마지막 확인이다([P0 실행 계획](phase-0-ingestion.md) 10단계). 개발 PC에서는 실제 회사 메일을 다루지 않으므로, 실제 Outlook·실제 PST·하룻밤 정기 실행은 여기서 처음 확인한다. 회사 메일 환경에서 이미 확인한 사실은 [PST·Outlook 참고](../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인)에 있다.
+
+## 지킬 것
+
+- 회사 메일과 그 파생물(데이터 폴더, 보고서, 화면 캡처)은 회사 PC 밖으로 가져오지 않는다. 결과는 숫자와 예·아니오로만 옮겨 적는다.
+- 메일 내용은 로컬 모델(Ollama)과 허용된 사내 endpoint에만 보낸다([SECURITY](../SECURITY.md)).
+- OST는 건드리지 않는다. PST는 앱이 읽기만 한다. 시험 중 PST 규칙이 쓰고 있는 PST를 앱이 읽으면 잠김 대기(`pending_locked`)로 넘어가는 것이 정상이다.
+
+## 1. 옮기기와 설치
+
+회사 PC에서는 GitHub에 접근할 수 없다(사내 정책). 앱이 받는 패키지·모델은 GitHub를 거치지 않으므로(PyPI, download.pytorch.org, npm, Hugging Face, Ollama 모델 저장소) 회사 PC에서 직접 받고, GitHub를 거치는 설치 경로만 피한다. Ollama는 회사 PC에 이미 설치돼 있다.
+
+- [ ] 개발 PC에서 저장소를 묶는다: `git bundle create mailmgr.bundle --all`(약 0.6MB. 추적 파일만 들어가므로 `pst_sample/`·`.env`·`.venv`·데이터 폴더는 빠진다). 화면을 미리 빌드해 가려면 `web/dist`(약 265KB)도 함께 옮긴다. 회사 PC에서 `git clone mailmgr.bundle`.
+- [ ] Python 3.12는 python.org 설치본을 먼저 설치한다. Python이 없으면 uv가 GitHub에서 Python을 받으려 하기 때문이다.
+- [ ] uv는 `py -3.12 -m pip install --user uv`(PyPI)로 설치한다. 공식 설치 스크립트는 GitHub 릴리스에서 받으므로 쓰지 않는다. `uv`가 PATH에 없다고 나오면 `py -3.12 -m uv …`로 부른다.
+- [ ] `nvidia-smi`의 CUDA Version이 13.0 이상인지 본다(torch CUDA 13.0 휠).
+- [ ] `uv sync`. 화면을 회사 PC에서 빌드할 때만 Node.js(LTS)를 설치하고 `cd web && npm ci && npm run build`. 옮겨 온 `web/dist`를 쓰면 Node.js는 필요 없다.
+- [ ] `ollama pull gemma4:e4b`, `ollama pull qwen3-vl:8b-instruct`.
+- [ ] `uv run pytest`가 통과한다(기본 시험은 실제 Outlook·모델을 쓰지 않는다). 가능하면 `MAILMGR_TEST_EMBED=1`, `MAILMGR_TEST_LLM=1`도 돌려 GPU 경로를 본다.
+
+## 2. 초기 구축
+
+`uv run mailmgr serve` 뒤 http://127.0.0.1:8765 에서 마법사를 따른다.
+
+- [ ] 환경 점검: GPU(A4000 16GB), Outlook 설치, Ollama "실행 중 · 필요한 모델 준비됨"이 보인다.
+- [ ] 임베딩 모델(KURE-v3) 내려받기와 확인이 끝난다.
+- [ ] LLM 연결 시험: 로컬 Ollama가 통과한다. 사내 endpoint를 쓸 경우 `mailmgr llm set-key`로 키를 넣고 연결 시험만 한다.
+- [ ] 원천 지정: 3개월보다 오래된 메일을 담은 PST(사용자 규칙이 복사해 두는 PST)를 추가하고 "Outlook 대체 원천"으로 표시한다. Outlook 감시 폴더를 고른다("Outlook 폴더 불러오기").
+- [ ] 초기 적재가 끝난다. 기록할 것: 메일 수, 걸린 시간, 실패 항목 수, GPU 메모리 최대값(`nvidia-smi`), 데이터 폴더 크기.
+- [ ] 일시정지·재개와 서버 강제 종료 뒤 이어하기가 동작한다.
+- [ ] PST와 COM에 같이 있는 최근 메일이 한 통으로 합쳐진다(메일 수가 PST+COM 합보다 적다).
+
+## 3. 정기 실행
+
+- [ ] 마법사 6단계에서 세 작업(`mailmgr-hourly`, `mailmgr-nightly`, `mailmgr-morning`)을 등록하고, 작업 스케줄러에서 사용자 권한·로그온 시에만 실행으로 보이는지 확인한다.
+- [ ] Outlook을 켠 채 1시간 작업이 돌고, 새 메일이 다음 작업에서 들어온다. 콘솔 창이 뜨지 않는다.
+- [ ] 하룻밤 뒤: 02:00 작업 결과가 "메일 원천" 화면에 성공으로 보이고, 해석·색인이 새 메일까지 끝났다. 08:30 아침 알림이 뜬다.
+- [ ] 메일을 다른 폴더로 옮긴 다음 날, 메일 수가 늘지 않고 폴더만 바뀐다(EntryID 바뀜·SearchKey 유지는 확인됨).
+- [ ] 3개월 캐시 밖으로 밀려난 메일이 "메일함에서 사라짐"으로 표시되는지 본다. 표시되면 화면에서 삭제와 구분할 방법을 정한다(개발 PC로 가져갈 과제).
+- [ ] Outlook을 끈 채 "지금 동기화": 앱이 Outlook을 창 없이 띄워 동기화하고 닫는다. Outlook을 띄울 수 없게 하면(예: 프로필 선택 창이 뜨는 경우) 대체 PST를 읽고, 둘 다 실패하면 아침 알림에 "메일 동기화 실패"가 뜬다.
+
+## 4. 결과 정리
+
+- [ ] 위 기록(숫자·예/아니오)을 개발 PC로 옮겨 [P0 실행 계획](phase-0-ingestion.md) 10단계와 `ARCHITECTURE.md` 구현 상태에 반영한다.
+- [ ] 실패·이상은 메일 내용 없이 증상과 단계만 적어 다음 작업으로 남긴다.

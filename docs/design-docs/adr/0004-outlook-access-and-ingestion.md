@@ -9,7 +9,7 @@ supersedes: ADR-0003
 
 # ADR-0004: Outlook 접근 원칙과 메일 수집 경로
 
-회사 메일은 사내 Exchange 서버(추정)에 있고 앱 등록이 불가능해 Graph API를 쓸 수 없다. 사용자는 Outlook 규칙으로 받은 메일과 보낸 메일을 PST에 복사해 두지만, Outlook이 연결해 둔 PST는 Outlook이 실행 중일 때 잠겨 있어 직접 읽을 수 없다. 그래서 수집 경로를 교체 가능한 어댑터로 나누고, 실행 중인 Outlook의 COM을 소량 증분 읽기에 한해 허용한다.
+회사 메일은 Exchange Online(`outlook.office365.com`, 2026-11-09 확인)에 있고 앱 등록이 불가능해 Graph API를 쓸 수 없다([회사 메일 환경](../../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인)). 사용자는 Outlook 규칙으로 받은 메일과 보낸 메일을 PST에 복사해 두지만, Outlook이 연결해 둔 PST는 Outlook이 실행 중일 때 잠겨 있어 직접 읽을 수 없다. 그래서 수집 경로를 교체 가능한 어댑터로 나누고, 실행 중인 Outlook의 COM을 소량 증분 읽기에 한해 허용한다.
 
 ## 수집 경로
 
@@ -36,4 +36,4 @@ supersedes: ADR-0003
 
 - **Microsoft Graph**: 신규·변경·삭제 추적과 초안 생성이 가장 깔끔하지만 앱 등록이 불가능해 제외했다.
 - **볼륨 섀도 복사(VSS)로 잠긴 PST 복사**: 관리자 권한이 필요하고, `esentutl /vss`는 자격 증명 탈취 기법(MITRE T1003.003)으로 분류돼 사내 보안 솔루션에 탐지될 위험이 있어 제외했다.
-- **EWS**: Exchange Online에서는 폐지가 진행 중이다. 사내 Exchange 서버라면 쓸 수 있는지 아직 확인하지 않았다.
+- **EWS**: 회사 메일이 Exchange Online이고, Microsoft가 Exchange Online의 EWS를 2026년 10월부터 차단한다고 발표해 제외했다.

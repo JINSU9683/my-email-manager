@@ -17,7 +17,7 @@ Outlook 메일을 읽어 와 RAG와 LLM 위키로 질문에 답하고, 스레드
 ## 사용자와 운영 환경
 
 - 사용자 1명이 자기 PC에서 실행하는 로컬 웹앱이다([ADR-0001](../design-docs/adr/0001-local-first-single-user.md), [ADR-0007](../design-docs/adr/0007-local-web-app.md)).
-- 운영: 회사 PC(Windows, RTX A4000 16GB, 기존 Outlook, 사내 Exchange 서버로 추정, 관리자 권한과 모델 다운로드 가능, 밤에도 켜 둠).
+- 운영: 회사 PC(Windows, RTX A4000 16GB, 기존(Classic) Outlook 캐시 모드(오프라인 유지 3개월), Exchange Online(`outlook.office365.com`), 관리자 권한과 모델 다운로드 가능, 밤에도 켜 둠).
 - 개발: 개인 PC(RTX 3070 Ti 8GB). 실제 회사 메일은 개발 PC로 가져오지 않는다.
 - 메일 규모: 현재 5,000통 이하이며, 저장소 교체 없이 5만 통까지 감당한다. 짧은 본문과 불필요한 메일이 많고, 본문 삽입 이미지가 많다. HWP 첨부는 없다.
 
