@@ -63,7 +63,8 @@ last_verified: 2026-11-08
 
 | 이름 | 용도 | 라이선스 | 링크 |
 |---|---|---|---|
-| DOMPurify | 메일 HTML 정제 | Apache-2.0 / MPL-2.0 | [GitHub](https://github.com/cure53/DOMPurify) |
+| DOMPurify | 메일 HTML 정제(브라우저 쪽 후보, 채택 안 함: CSP 머리글을 주려고 서버 정제를 택함) | Apache-2.0 / MPL-2.0 | [GitHub](https://github.com/cure53/DOMPurify) |
+| nh3 | 메일 HTML 정제(서버, Rust ammonia 바인딩, 채택) | MIT | [PyPI](https://pypi.org/project/nh3/) |
 
 - 서버에서 `cid:` 이미지 주소를 앱 내부 주소로 바꾸고, 원격 이미지는 기본 차단한다.
 - 정제한 HTML은 스크립트를 허용하지 않는 sandbox iframe에 넣는다.

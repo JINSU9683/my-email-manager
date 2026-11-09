@@ -20,7 +20,9 @@ from mailmgr.features.ingestion.domain.props import (
     PR_BODY,
     PR_HTML,
     PR_INTERNET_CPID,
+    PR_MESSAGE_CODEPAGE,
     PR_RTF_COMPRESSED,
+    PT_STRING8,
     MessageBag,
     codec_for_codepage,
 )
@@ -66,29 +68,44 @@ class Body:
     html: str | None = None
     text: str | None = None
     picts: list[bytes] = field(default_factory=list)  # 순수 RTF 그림(본문 순서)
+    rtf: str | None = None  # 뷰어가 단락·표·최소 서식을 재현할 순수 RTF
+    charset: str | None = None
 
 
 def extract_body(bag: MessageBag) -> Body:
     html = bag.raw(PR_HTML)
     if html:
         codec = codec_for_codepage(bag.integer(PR_INTERNET_CPID), default="utf-8")
-        return Body("html", html=_decode(html, codec))
+        meta = re.search(rb"charset\s*=\s*[\"']?([\w-]+)", html[:8192], re.I)
+        if meta:
+            from mailmgr.features.ingestion.domain.props import codec_for_charset
+
+            codec = codec_for_charset(meta[1].decode("ascii", errors="ignore"))
+        return Body("html", html=_decode(html, codec), charset=codec)
     rtf_raw = bag.raw(PR_RTF_COMPRESSED)
     if rtf_raw:
         body = _from_rtf(rtf_raw)
         if body is not None:
             return body
     plain = bag.text(PR_BODY)
+    prop = bag.props.get(PR_BODY)
+    plain_codec = codec_for_codepage(
+        bag.integer(PR_MESSAGE_CODEPAGE) or bag.integer(PR_INTERNET_CPID), default="utf-8"
+    )
+    if prop and prop.ptype == PT_STRING8:
+        plain = _decode(prop.data, plain_codec).rstrip("\x00")
     if plain:
-        return Body("plain", text=plain)
+        return Body("plain", text=plain, charset=plain_codec)
     return Body("none", text="")
 
 
 def _decode(data: bytes, codec: str) -> str:
-    try:
-        return data.decode(codec)
-    except (UnicodeDecodeError, LookupError):
-        return data.decode("cp949" if codec == "utf-8" else "utf-8", errors="replace")
+    for candidate in dict.fromkeys((codec, "utf-8", "cp949")):
+        try:
+            return data.decode(candidate)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return data.decode("cp949", errors="replace")
 
 
 def _from_rtf(raw: bytes) -> Body | None:
@@ -124,7 +141,7 @@ def _pure_rtf(rtf: bytes) -> Body:
     # Word 목록 표시(`•<탭>`, `1.<탭>`)를 HTML 본문 변환 결과와 같은 Markdown 목록으로 맞춘다
     out = _BULLET_RE.sub("- ", out)
     out = _NUMBER_RE.sub(r"\1. ", out)
-    return Body("rtf_pure", text=out, picts=picts)
+    return Body("rtf_pure", text=out, picts=picts, rtf=rtf.decode("latin-1"), charset=codec)
 
 
 _RTF_CONTROL = re.compile(r"\\(?:'[0-9a-fA-F]{2}|[a-zA-Z]+-?\d* ?|.)")

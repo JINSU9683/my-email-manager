@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { DecisionsView, ExcludedView } from './triage.tsx'
 import { SettingsView, SetupWizard, SourcesView, type Setup } from './build.tsx'
 import { request } from './http.ts'
+import { MailViewer } from './viewer.tsx'
 
 type Health = { status: string; version: string }
 
@@ -13,6 +14,11 @@ const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제
 const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded' }
 
 export default function App() {
+  const route = /^\/mail\/(\d+)(?:\/attachment\/(\d+))?\/?$/.exec(window.location.pathname)
+  return route ? <MailViewer key={window.location.pathname} mailId={Number(route[1])} attachmentId={route[2] ? Number(route[2]) : undefined} /> : <HomeApp />
+}
+
+function HomeApp() {
   const [setup, setSetup] = useState<Setup | null>(null)
   const loadSetup = async () => { setSetup(await request<Setup>('/setup')) }
   const [health, setHealth] = useState<Health | null>(null)

@@ -73,4 +73,25 @@ progress { accent-color: #3b6fe0; width: 220px; max-width: 100%; }
 .build-steps li span { display: inline-block; margin-right: 20px; }
 .build-steps progress { display: block; height: 8px; }
 details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.viewer-main { max-width: 1450px; }
+.mail-header p { margin: 6px 0; overflow-wrap: anywhere; }
+.mail-header h2 { margin: 0 0 16px; }
+.viewer-columns { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 20px; align-items: start; }
+.mail-content { min-width: 0; }
+.mail-body { width: 100%; height: 72vh; min-height: 480px; box-sizing: border-box; border: 1px solid #e5e7eb; background: white; border-radius: 8px; }
+.attachment-list { list-style: none; padding: 0; }
+.attachment-list li { display: flex; gap: 16px; padding: 12px 4px; border-bottom: 1px solid #e5e7eb; overflow-wrap: anywhere; }
+.attachment-list small { display: block; color: #6b7280; }
+.attachment-thumb { width: 72px; height: 64px; object-fit: contain; }
+.evidence-file { background: #fef3c7; outline: 2px solid #fbbf24; border-radius: 6px; }
+.attachment-preview img { max-width: 100%; max-height: 700px; object-fit: contain; }
+.attachment-preview iframe { width: 100%; height: 600px; border: 1px solid #e5e7eb; }
+.thread-list { position: sticky; top: 16px; }
+.thread-list ol { list-style: none; padding: 0; margin: 0; }
+.thread-list li { padding: 10px 8px; border-bottom: 1px solid #e5e7eb; }
+.thread-list a { display: flex; flex-direction: column; gap: 4px; text-decoration: none; color: inherit; font-size: 0.85rem; overflow-wrap: anywhere; }
+.thread-list .current { background: #e8efff; border-radius: 6px; }
+.ai-summary { margin: 10px 0; border-left: 3px solid #c7d2fe; padding-left: 12px; }
+.hint button { font: inherit; border: 0; color: #245bb2; background: transparent; cursor: pointer; text-decoration: underline; }
+@media (max-width: 1000px) { .viewer-columns { grid-template-columns: 1fr; } .thread-list { position: static; } }
 @media (max-width: 760px) { .topbar { flex-wrap: wrap; gap: 8px; } main { padding: 0 12px; } .status { width: 100%; } }

@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from mailmgr.app.assembly import ensure_default_llm
+from mailmgr.app.config import Settings
+from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.core.store import Store
+from mailmgr.features.search.evaluation import import_sample_questions, recent_results, run_evaluation
+from mailmgr.features.search.query import SearchService
+
+from .conftest import FakeEmbedding, add_mail, indexer, run_index
+
+RELEASE = Path(__file__).resolve().parents[3] / "pst_sample" / "2026-11-08_v1.0.0"
+
+
+def test_sample_96_qa_message_ids_resolve_idempotently(store: Store) -> None:
+    if not RELEASE.exists():
+        pytest.skip("샘플 배포본 없음")
+    ground = json.loads(next(RELEASE.glob("ground_truth_*.json")).read_text("utf-8"))
+    ids = {}
+    with store.batch() as conn:
+        for mid, message in enumerate(ground["messages"], 101):
+            ids[message["id"]] = mid
+            conn.execute(
+                "INSERT INTO mail(id,internet_message_id,created_at) VALUES(?,?,'2026-01-01')",
+                (mid, message["internet_message_id"].upper()),
+            )
+        assert import_sample_questions(conn, RELEASE) == 96
+        assert import_sample_questions(conn, RELEASE) == 96
+    assert store.writer.execute("SELECT count(*) FROM search_eval_question").fetchone()[0] == 96
+    question = store.writer.execute("SELECT * FROM search_eval_question WHERE id='QA-S01-01'").fetchone()
+    assert json.loads(question["answer_mail_ids"]) == [ids["S01-M03"]]
+
+
+def test_missing_sample_evidence_does_not_partially_import(store: Store) -> None:
+    if not RELEASE.exists():
+        pytest.skip("샘플 배포본 없음")
+    with pytest.raises(ValueError, match="근거"):
+        import_sample_questions(store.writer, RELEASE)
+    assert store.writer.execute("SELECT count(*) FROM search_eval_question").fetchone()[0] == 0
+
+
+def test_evaluation_saves_metrics_and_no_mail_or_question_text(store: Store) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1, body="비공개예산 측정 결과와 검토 의견을 길게 공유합니다.")
+        conn.execute("INSERT INTO search_eval_question VALUES('a','비공개예산','[1]','body','user',1)")
+        conn.execute("INSERT INTO search_eval_question VALUES('disabled','없는질문','[9]','body','user',0)")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    result = run_evaluation(store.writer, SearchService(fake), mode="keyword")
+    assert result["recall_at_10"] == 1 and result["mrr"] == 1
+    assert result["timings"]["count"] == 1
+    assert recent_results(store.writer)[0]["id"] == result["id"]
+    record = store.writer.execute("SELECT * FROM search_eval_run").fetchone()
+    assert "비공개" not in json.dumps(dict(record), ensure_ascii=False)
+    assert all(isinstance(v, (float, int, dict)) for v in json.loads(record["timings"]).values())
+
+
+def test_changed_configuration_is_evaluated_once_and_user_stage_survives(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with store.batch() as conn:
+        ensure_default_llm(conn)
+        conn.execute("UPDATE llm_stage SET model='user-choice' WHERE stage='query_rewrite'")
+        ensure_default_llm(conn)
+        assert (
+            conn.execute("SELECT model FROM llm_stage WHERE stage='query_rewrite'").fetchone()[0]
+            == "user-choice"
+        )
+        add_mail(conn, 1, body="예산 프로젝트 검토 내용과 진행 상황을 충분히 공유합니다.")
+        conn.execute("INSERT INTO search_eval_question VALUES('a','예산','[1]','body','user',1)")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    runtime = SearchRuntime(Settings(data_dir=store.data_dir))
+    monkeypatch.setattr(runtime, "service", lambda conn: SearchService(fake))
+    assert runtime.evaluate_if_changed(store)
+    assert not runtime.evaluate_if_changed(store)
+    with store.batch() as conn:
+        conn.execute("UPDATE llm_stage SET prompt_version='2' WHERE stage='query_rewrite'")
+    assert runtime.evaluate_if_changed(store)
+    assert store.writer.execute("SELECT count(*) FROM search_eval_run").fetchone()[0] == 2

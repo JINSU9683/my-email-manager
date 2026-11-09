@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -12,6 +13,7 @@ from typing import Any, TypeVar
 from mailmgr.app.assembly import gateway, handlers
 from mailmgr.app.build.runs import OUTLOOK_SYNC, PENDING_PST, RUN_KINDS, log_run, run_capture_step
 from mailmgr.app.config import Settings
+from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.jobs import JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
@@ -31,8 +33,10 @@ Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
 T = TypeVar("T")
 
 
-def default_handlers(store: Store, settings: Settings) -> Mapping[str, JobHandler]:
-    result = dict(handlers(store, settings, gateway(settings)))
+def default_handlers(
+    store: Store, settings: Settings, runtime: SearchRuntime | None = None
+) -> Mapping[str, JobHandler]:
+    result = dict(handlers(store, settings, gateway(settings), runtime))
 
     def open_mailbox() -> tuple[Any, Callable[[], None]]:
         session = connect_outlook(True)
@@ -137,8 +141,11 @@ def resume(store: Store, bid: int) -> None:
 
 
 class BuildWorker:
-    def __init__(self, settings: Settings, factory: Factory = default_handlers) -> None:
+    def __init__(
+        self, settings: Settings, factory: Factory = default_handlers, *, runtime: SearchRuntime | None = None
+    ) -> None:
         self.settings, self.factory = settings, factory
+        self.runtime = runtime
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._pauses: set[int] = set()
@@ -228,7 +235,11 @@ class BuildWorker:
                         (json.dumps(json.loads(row["params"])["model"]),),
                     )
                     conn.execute("UPDATE build SET prepared=1 WHERE id=?", (bid,))
-            jobs = self.factory(store, self.settings)
+            jobs = (
+                default_handlers(store, self.settings, self.runtime)
+                if self.factory is default_handlers
+                else self.factory(store, self.settings)
+            )
             runner = JobRunner(store, jobs)
             for step in store.writer.execute(
                 "SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)
@@ -281,7 +292,15 @@ class BuildWorker:
                 close = getattr(handler, "close", None)
                 if close:
                     close()
+            if self.runtime is not None:
+                self.runtime.release_build()
             final = store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0]
+            if row["kind"] == "nightly" and final == "done" and self.runtime is not None:
+                try:
+                    self.runtime.evaluate_if_changed(store)
+                except Exception as exc:
+                    # 평가 실패는 수집 완료를 되돌리지 않는다. 다음 야간 실행에서 재시도한다.
+                    logging.getLogger(__name__).warning("검색 평가 실행 실패: %s", type(exc).__name__)
             if row["kind"] in RUN_KINDS and final in {"done", "failed"}:
                 count = store.writer.execute(
                     "SELECT COALESCE(SUM(j.progress_done),0) FROM job j JOIN build_step s ON s.job_id=j.id"

@@ -1,0 +1,486 @@
+"""메일 단위 하이브리드 검색. 색인과 정본 표를 읽기만 한다."""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, TimeoutError
+from datetime import date
+from threading import Thread
+from time import perf_counter
+from typing import Any
+
+import sqlite_vec  # type: ignore[import-untyped]
+
+from mailmgr.core.embedding import Embedding
+from mailmgr.core.jobs import GpuLease
+from mailmgr.features.search.adapters.kiwi import KiwiTokenizer, default_tokenizer
+from mailmgr.features.search.adapters.reranker import Reranker, RerankerUnavailable
+from mailmgr.features.search.domain.query import (
+    MAX_QUERY_LENGTH,
+    TUNING,
+    Filters,
+    Rewrite,
+    SearchTuning,
+    fold_threads,
+    parse_filters,
+    parse_rewrite,
+    preview,
+    rrf,
+)
+from mailmgr.features.search.domain.rules import attachment_prefix, clean_text, without_signature
+from mailmgr.features.search.service import StaleChunk, _file_raw_input, _files, chunk_text
+
+RewriteCall = Callable[[str, date], str]
+
+
+def _bounded(call: Callable[[], str], seconds: float) -> str:
+    # 호출자는 자기 연결을 연다. 요청 연결을 시간 초과 뒤의 스레드에 넘기지 않는다.
+    future: Future[str] = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(call())
+        except Exception as exc:
+            future.set_exception(exc)
+
+    Thread(target=run, name="mailmgr-query-rewrite", daemon=True).start()
+    return future.result(timeout=seconds)
+
+
+def keyword_expression(tokenizer: KiwiTokenizer, query: str) -> str:
+    words = dict.fromkeys(tokenizer(query).split())
+    literals = ['{subject body attachments} : "' + word.replace('"', '""') + '"' for word in words]
+    return " OR ".join([*literals, *tokenizer.gram_phrases(query)])
+
+
+class SearchService:
+    def __init__(
+        self,
+        embedding: Embedding,
+        *,
+        rewrite_call: RewriteCall | None = None,
+        reranker: Reranker | None = None,
+        lease: GpuLease | None = None,
+        tokenizer: KiwiTokenizer | None = None,
+        tuning: SearchTuning = TUNING,
+        today: Callable[[], date] = date.today,
+    ) -> None:
+        self.embedding, self.rewrite_call, self.reranker = embedding, rewrite_call, reranker
+        self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
+        self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
+
+    def search(
+        self,
+        conn: sqlite3.Connection,
+        question: str,
+        *,
+        filters: Mapping[str, object] | None = None,
+        previous_rewrite: Mapping[str, object] | None = None,
+        page: int = 1,
+        mode: str = "hybrid",
+        rewrite: bool = True,
+        rerank: bool = True,
+    ) -> dict[str, Any]:
+        question = question.strip()
+        if (
+            not question
+            or len(question) > MAX_QUERY_LENGTH
+            or page < 1
+            or mode not in {"keyword", "vector", "hybrid"}
+        ):
+            raise ValueError("검색 입력을 확인하세요")
+        started = perf_counter()
+        timings = dict.fromkeys(
+            ("rewrite", "keyword", "vector", "fusion", "expansion", "reranker", "presentation"), 0.0
+        )
+        skipped: dict[str, str] = {}
+        transformed = Rewrite(question)
+        tick = perf_counter()
+        if previous_rewrite is not None:
+            transformed = parse_rewrite(previous_rewrite, question)
+        elif rewrite and self.rewrite_call is not None:
+            try:
+                raw = _bounded(lambda: self.rewrite_call(question, self.today()), self.tuning.rewrite_timeout)  # type: ignore[misc]
+                transformed = parse_rewrite(raw, question)
+                if transformed == Rewrite(question):
+                    skipped["rewrite"] = "질의 변환 생략: 유효한 변환 없음"
+            except TimeoutError:
+                skipped["rewrite"] = "질의 변환 생략: 시간 초과"
+            except Exception:
+                skipped["rewrite"] = "질의 변환 생략: 호출 실패"
+        elif rewrite:
+            skipped["rewrite"] = "질의 변환 생략: 모델 없음"
+        timings["rewrite"] = perf_counter() - tick
+        effective = parse_filters(filters) if filters is not None else transformed.filters
+        resolved = self._resolve_people(conn, effective)
+        request = _Request(self, conn, effective, resolved)
+        lists: list[tuple[list[int], float]] = []
+        for index, query in enumerate((transformed.query, *transformed.variants)):
+            weight = 1.0 if index == 0 else self.tuning.variant_weight
+            if mode != "vector":
+                tick = perf_counter()
+                lists.append((request.keyword(query), weight))
+                timings["keyword"] += perf_counter() - tick
+            if mode != "keyword":
+                tick = perf_counter()
+                lists.append((request.vector(query), weight))
+                timings["vector"] += perf_counter() - tick
+        tick = perf_counter()
+        fused = rrf(lists, self.tuning)[: self.tuning.result_limit]
+        scores = dict(fused)
+        ranking = [mid for mid, _ in fused]
+        timings["fusion"] = perf_counter() - tick
+        tick = perf_counter()
+        extra = request.expand(ranking, transformed.query) if mode == "hybrid" else []
+        timings["expansion"] = perf_counter() - tick
+        unranked = [*ranking, *extra][: self.tuning.result_limit]
+        tick = perf_counter()
+        if rerank and self.reranker is not None and unranked:
+            # 확장 후보도 30통 안에 들어가야 실제로 재채점될 기회가 있다.
+            selected = list(dict.fromkeys([*ranking[: self.tuning.expansion_seeds], *extra, *ranking]))[
+                : self.tuning.rerank_limit
+            ]
+            with self.lease.search_use() as available:
+                if not available:
+                    skipped["reranker"] = "야간 작업 중이라 리랭커 생략"
+                else:
+                    try:
+                        documents = [request.document(mid, transformed.query) for mid in selected]
+                        values = self.reranker.score(transformed.query, documents)
+                        if len(values) != len(selected) or not all(math.isfinite(v) for v in values):
+                            raise ValueError("리랭커 점수 오류")
+                        head = sorted(zip(selected, values, strict=True), key=lambda item: -item[1])
+                        scores.update(head)
+                        unranked = [mid for mid, _ in head] + [mid for mid in unranked if mid not in selected]
+                    except RerankerUnavailable as exc:
+                        skipped["reranker"] = f"리랭커 생략: {exc}"
+                    except Exception:
+                        skipped["reranker"] = "리랭커 생략: 실행 실패"
+        elif rerank:
+            skipped["reranker"] = (
+                "리랭커 생략: 모델 없음" if self.reranker is None else "리랭커 생략: 후보 없음"
+            )
+        timings["reranker"] = perf_counter() - tick
+        tick = perf_counter()
+        # 쪽 밖의 메일은 정렬·접기에 필요한 머리글만 읽는다.
+        folded = fold_threads(
+            [
+                {"mail_id": mid, "thread_id": row["thread_id"]}
+                for mid in unranked
+                if (row := request.row(mid)) is not None
+            ]
+        )
+        offset = (page - 1) * self.tuning.page_size
+        page_items = []
+        for group in folded[offset : offset + self.tuning.page_size]:
+            mid = int(str(group["mail_id"]))
+            item = request.item(mid, scores.get(mid, 0.0), transformed.query)
+            children = group["thread_matches"]
+            item["thread_matches"] = (
+                [
+                    request.item(
+                        int(child["mail_id"]), scores.get(int(child["mail_id"]), 0.0), transformed.query
+                    )
+                    for child in children
+                ]
+                if isinstance(children, list)
+                else []
+            )
+            item["more_in_thread"] = group["more_in_thread"]
+            page_items.append(item)
+        timings["presentation"] = perf_counter() - tick
+        timings["total"] = perf_counter() - started
+        return {
+            "items": page_items,
+            "page": page,
+            "has_more": offset + self.tuning.page_size < len(folded),
+            "total": len(folded),
+            "mail_ids": unranked,
+            "rewrite": transformed.payload(),
+            "filters": effective.payload(),
+            "people": resolved,
+            "skipped": skipped,
+            "timings": timings,
+        }
+
+    @staticmethod
+    def _resolve_people(conn: sqlite3.Connection, filters: Filters) -> list[dict[str, Any]]:
+        result = []
+        for person in filters.people:
+            rows = conn.execute(
+                "SELECT sender_address AS address FROM mail WHERE sender_address IS NOT NULL"
+                " AND (instr(lower(COALESCE(sender_name,'')),lower(?))>0"
+                " OR instr(lower(sender_address),lower(?))>0)"
+                " UNION SELECT address FROM recipient WHERE address IS NOT NULL"
+                " AND (instr(lower(COALESCE(name,'')),lower(?))>0 OR instr(lower(address),lower(?))>0)",
+                (person, person, person, person),
+            )
+            addresses = sorted({r[0].casefold() for r in rows if r[0]})
+            result.append({"text": person, "addresses": addresses, "found": bool(addresses)})
+        return result
+
+
+class _Request:
+    def __init__(
+        self, service: SearchService, conn: sqlite3.Connection, filters: Filters, people: list[dict[str, Any]]
+    ) -> None:
+        self.s, self.conn, self.filters = service, conn, filters
+        self.addresses = {a for p in people for a in p["addresses"]}
+        self.rows: dict[int, sqlite3.Row | None] = {}
+        self.chunks: dict[int, tuple[int, int]] = {}  # mail → (best rank, chunk id)
+        self.fields: dict[int, list[str]] = {}
+        self.texts: dict[int, str] = {}
+        self.locations: dict[int, dict[str, Any] | None] = {}
+        self.chunk_texts: dict[int, str] = {}
+
+    def chunk(self, chunk_id: int) -> str:
+        if chunk_id not in self.chunk_texts:
+            self.chunk_texts[chunk_id] = chunk_text(
+                self.conn, chunk_id, count_tokens=self.s.embedding.count_tokens
+            )
+        return self.chunk_texts[chunk_id]
+
+    def row(self, mid: int) -> sqlite3.Row | None:
+        if mid not in self.rows:
+            self.rows[mid] = self.conn.execute(
+                "SELECT m.*,s.state,tm.thread_id,b.new_body_md,b.signature_md FROM mail m"
+                " JOIN mail_status s ON s.mail_id=m.id LEFT JOIN thread_member tm ON tm.mail_id=m.id"
+                " LEFT JOIN mail_body b ON b.mail_id=m.id WHERE m.id=?",
+                (mid,),
+            ).fetchone()
+        return self.rows[mid]
+
+    def allowed(self, mid: int) -> bool:
+        row = self.row(mid)
+        if row is None or row["state"] not in {"indexed", "record_only"}:
+            return False
+        stamp = (row["received_at"] or row["sent_at"] or "")[:10]
+        if (self.filters.from_date or self.filters.to_date) and not stamp:
+            return False
+        if (self.filters.from_date and stamp < self.filters.from_date) or (
+            self.filters.to_date and stamp > self.filters.to_date
+        ):
+            return False
+        if self.addresses:
+            participants = {(row["sender_address"] or "").casefold()}
+            participants.update(
+                (r[0] or "").casefold()
+                for r in self.conn.execute("SELECT address FROM recipient WHERE mail_id=?", (mid,))
+            )
+            if not participants & self.addresses:
+                return False
+        return True
+
+    def keyword(self, query: str) -> list[int]:
+        expression = keyword_expression(self.s.tokenizer, query)
+        if not expression:
+            return []
+        rows = self.conn.execute(
+            "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?) AS score FROM mail_fts"
+            " JOIN fts_doc d ON d.docid=mail_fts.rowid WHERE mail_fts MATCH ? AND d.live=1"
+            " ORDER BY score,d.mail_id LIMIT ?",
+            (*self.s.tuning.bm25, expression, self.s.tuning.candidates),
+        ).fetchall()
+        result = []
+        words = self.s.tokenizer(query).split()
+        for row in rows:
+            mid = int(row["mail_id"])
+            if not self.allowed(mid):
+                continue
+            result.append(mid)
+            fields = self.fields.setdefault(mid, [])
+            for field in ("subject", "body", "attachments", "grams"):
+                expr = (
+                    " OR ".join(self.s.tokenizer.gram_phrases(query))
+                    if field == "grams"
+                    else " OR ".join(f'{field} : "' + w.replace('"', '""') + '"' for w in words)
+                )
+                if (
+                    expr
+                    and self.conn.execute(
+                        "SELECT 1 FROM mail_fts WHERE rowid=? AND mail_fts MATCH ?", (row["docid"], expr)
+                    ).fetchone()
+                    and field not in fields
+                ):
+                    fields.append(field)
+        return result
+
+    def vector(self, query: str) -> list[int]:
+        if self.conn.execute("SELECT 1 FROM index_chunk LIMIT 1").fetchone() is None:
+            return []
+        vector = sqlite_vec.serialize_float32(self.s.embedding.encode_query(query))
+
+        def find(limit: int) -> tuple[list[int], dict[int, int]]:
+            rows = self.conn.execute(
+                "SELECT c.*,v.distance FROM chunk_vec v JOIN index_chunk c ON c.id=v.chunk_id"
+                " WHERE v.embedding MATCH ? AND k=? ORDER BY v.distance",
+                (vector, limit),
+            ).fetchall()
+            distances: dict[int, float] = {}
+            best_chunks: dict[int, int] = {}
+            for chunk in rows:
+                if chunk["owner_kind"] == "mail":
+                    mids = [int(chunk["owner_key"])]
+                else:
+                    mids = [
+                        int(r[0])
+                        for r in self.conn.execute(
+                            "SELECT mail_id FROM attachment WHERE blob_hash=?"
+                            " UNION SELECT mail_id FROM body_image WHERE blob_hash=?",
+                            (chunk["owner_key"], chunk["owner_key"]),
+                        )
+                    ]
+                for mid in mids:
+                    if not self.allowed(mid):
+                        continue
+                    distances.setdefault(mid, float(chunk["distance"]))
+                    best_chunks.setdefault(mid, int(chunk["id"]))
+            ranked = sorted(distances, key=lambda mid: (distances[mid], mid))[: self.s.tuning.candidates]
+            return ranked, best_chunks
+
+        result, best_chunks = find(self.s.tuning.vector_chunks)
+        if len(result) < self.s.tuning.minimum_filtered:
+            result, best_chunks = find(self.s.tuning.wider_chunks)
+        for rank, mid in enumerate(result, 1):
+            if mid not in self.chunks or rank < self.chunks[mid][0]:
+                self.chunks[mid] = (rank, best_chunks[mid])
+        return result
+
+    def expand(self, ranking: list[int], query: str) -> list[int]:
+        seeds = [r for mid in ranking[: self.s.tuning.expansion_seeds] if (r := self.row(mid)) is not None]
+        threads = {r["thread_id"] for r in seeds if r["thread_id"] is not None}
+        senders = {r["sender_address"] for r in seeds if r["sender_address"]}
+        matched: set[int] = set()
+        expression = keyword_expression(self.s.tokenizer, query)
+        if expression:
+            for sender in sorted(senders):
+                matched.update(
+                    int(row[0])
+                    for row in self.conn.execute(
+                        "SELECT d.mail_id FROM mail_fts JOIN fts_doc d ON d.docid=mail_fts.rowid"
+                        " JOIN mail m ON m.id=d.mail_id WHERE mail_fts MATCH ? AND d.live=1"
+                        " AND m.sender_address=? ORDER BY bm25(mail_fts,?,?,?,?) LIMIT ?",
+                        (expression, sender, *self.s.tuning.bm25, self.s.tuning.expansion_limit),
+                    )
+                )
+        candidates: list[int] = []
+        for thread in sorted(threads):
+            candidates.extend(
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT mail_id FROM thread_member WHERE thread_id=? ORDER BY mail_id", (thread,)
+                )
+            )
+        for mid in sorted(matched):
+            row = self.row(mid)
+            if row is not None and row["sender_address"] in senders and row["thread_id"] not in threads:
+                candidates.append(mid)
+        return [mid for mid in dict.fromkeys(candidates) if mid not in ranking and self.allowed(mid)][
+            : self.s.tuning.expansion_limit
+        ]
+
+    def text(self, mid: int, query: str) -> str:
+        if mid in self.texts:
+            return self.texts[mid]
+        chunk_id = self.chunks[mid][1] if mid in self.chunks else None
+        if chunk_id is None:
+            # 키워드만 맞은 메일은 본문·파일 중 질의 단어를 가장 많이 가진 조각을 고른다.
+            candidates = self.conn.execute(
+                "SELECT id FROM index_chunk WHERE (owner_kind='mail' AND owner_key=?)"
+                " OR (owner_kind IN ('attachment','image') AND owner_key IN"
+                " (SELECT blob_hash FROM attachment WHERE mail_id=? UNION"
+                " SELECT blob_hash FROM body_image WHERE mail_id=?)) ORDER BY id",
+                (str(mid), mid, mid),
+            ).fetchall()
+            best = -1
+            terms = self.s.tokenizer(query).casefold().split()
+            for candidate in candidates:
+                try:
+                    text = self.chunk(candidate[0])
+                except (StaleChunk, KeyError):
+                    continue
+                score = sum(term in text.casefold() for term in terms)
+                if score > best:
+                    best, chunk_id = score, int(candidate[0])
+        location: dict[str, Any] | None = None
+        if chunk_id is not None:
+            try:
+                text = self.chunk(chunk_id)
+                location_row = self.conn.execute(
+                    "SELECT id,owner_kind,owner_key,part,start,end FROM index_chunk WHERE id=?", (chunk_id,)
+                ).fetchone()
+                location = dict(location_row) if location_row else None
+            except (StaleChunk, KeyError):
+                text = "다시 색인 필요"
+                location = {"chunk_id": chunk_id, "stale": True}
+        else:
+            row = self.row(mid)
+            text = (
+                clean_text(without_signature(row["new_body_md"] or "", row["signature_md"] or ""))
+                if row
+                else ""
+            )
+        self.texts[mid], self.locations[mid] = text, location
+        return text
+
+    def attachment_names(self, mid: int, query: str) -> list[str]:
+        terms = self.s.tokenizer(query).casefold().split()
+        location = self.locations.get(mid)
+        key = (
+            location.get("owner_key")
+            if location and location.get("owner_kind") in {"attachment", "image"}
+            else None
+        )
+        names: list[str] = []
+        for kind, digest, name in _files(self.conn, mid):
+            _kind, _key, _name, description, content, _part = _file_raw_input(self.conn, kind, digest, name)
+            searchable = " ".join(
+                (name, description, attachment_prefix(content, self.s.embedding.count_tokens))
+            )
+            if (digest == key or any(term in searchable.casefold() for term in terms)) and name not in names:
+                names.append(name)
+        return names
+
+    def document(self, mid: int, query: str) -> str:
+        row = self.row(mid)
+        text = self.text(mid, query)
+        # 조각 머리말까지 포함해 모델 토크나이저 기준 500토큰으로 제한한다.
+        if self.s.embedding.count_tokens(text) > self.s.tuning.document_tokens:
+            lo, hi = 0, len(text)
+            while lo < hi:
+                at = (lo + hi + 1) // 2
+                if self.s.embedding.count_tokens(text[:at]) <= self.s.tuning.document_tokens:
+                    lo = at
+                else:
+                    hi = at - 1
+            text = text[:lo]
+        return "\n".join(
+            [
+                str(row["subject"] or "") if row else "",
+                str(row["sender_name"] or row["sender_address"] or "") if row else "",
+                text,
+                *self.attachment_names(mid, query),
+            ]
+        )
+
+    def item(self, mid: int, score: float, query: str) -> dict[str, object]:
+        row = self.row(mid)
+        if row is None:
+            raise LookupError("메일 없음")
+        text = self.text(mid, query)
+        return {
+            "mail_id": mid,
+            "thread_id": row["thread_id"],
+            "subject": row["subject"] or "",
+            "sender_name": row["sender_name"],
+            "sender_address": row["sender_address"],
+            "date": row["received_at"] or row["sent_at"],
+            "record_only": row["state"] == "record_only",
+            "score": score,
+            "preview": preview(text, self.s.tokenizer(query).split(), self.s.tuning.preview_chars),
+            "matched_fields": self.fields.get(mid, []),
+            "attachments": self.attachment_names(mid, query),
+            "location": self.locations.get(mid),
+        }

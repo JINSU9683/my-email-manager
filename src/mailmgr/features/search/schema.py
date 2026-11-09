@@ -81,4 +81,19 @@ INSERT INTO search_keyword_rebuild VALUES (1);
         4,
         "ALTER TABLE index_source ADD COLUMN raw_input_hash TEXT NOT NULL DEFAULT '';",
     ),
+    Migration(
+        "search",
+        5,
+        """
+CREATE TABLE search_eval_question (
+ id TEXT PRIMARY KEY, question TEXT NOT NULL, answer_mail_ids TEXT NOT NULL,
+ type TEXT NOT NULL, source TEXT NOT NULL CHECK (source IN ('sample','user')),
+ enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))
+);
+CREATE TABLE search_eval_run (
+ id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, settings TEXT NOT NULL,
+ recall_at_10 REAL NOT NULL, mrr REAL NOT NULL, by_type TEXT NOT NULL, timings TEXT NOT NULL
+);
+""",
+    ),
 ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Sequence
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -54,7 +55,17 @@ class LocalEmbedding:
     def __init__(self, name_or_path: str = DEFAULT_MODEL) -> None:
         self.model_name = name_or_path
         self._model: SentenceTransformer | None = None
+        self._cpu_model: SentenceTransformer | None = None
+        self._lock = RLock()
         self._tokenizer: Any = None
+
+    def configure(self, model_name: str) -> None:
+        with self._lock:
+            if model_name != self.model_name:
+                self._unload()
+                self.model_name = model_name
+                self._cpu_model = None
+                self._tokenizer = None
 
     def _load(self) -> SentenceTransformer:
         if self._model is None:
@@ -72,6 +83,10 @@ class LocalEmbedding:
         return self._model
 
     def count_tokens(self, text: str) -> int:
+        with self._lock:
+            return self._count_tokens(text)
+
+    def _count_tokens(self, text: str) -> int:
         # 토큰 수만 셀 때는 GPU 모델을 올리지 않고 같은 모델의 토크나이저만 쓴다.
         if self._model is not None:
             tokenizer = self._model.tokenizer
@@ -84,6 +99,10 @@ class LocalEmbedding:
         return len(tokenizer(text, add_special_tokens=False)["input_ids"])
 
     def encode_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        with self._lock:
+            return self._encode_documents(texts)
+
+    def _encode_documents(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
         result: list[list[float]] = (
@@ -96,10 +115,28 @@ class LocalEmbedding:
         return [_normalize(vector) for vector in result]
 
     def encode_query(self, text: str) -> list[float]:
-        result: list[float] = self._load().encode_query(text, normalize_embeddings=True).tolist()
-        return _normalize(result)
+        with self._lock:
+            model = self._model
+            if model is None:
+                if self._cpu_model is None:
+                    from sentence_transformers import SentenceTransformer
+
+                    self._cpu_model = SentenceTransformer(
+                        self.model_name,
+                        truncate_dim=DIMENSION,
+                        device="cpu",
+                        model_kwargs={"attn_implementation": "sdpa"},
+                    )
+                    self._cpu_model.max_seq_length = MAX_TOKENS
+                model = self._cpu_model
+            result: list[float] = model.encode_query(text, normalize_embeddings=True).tolist()
+            return _normalize(result)
 
     def unload(self) -> None:
+        with self._lock:
+            self._unload()
+
+    def _unload(self) -> None:
         self._model = None
         # 생성자가 중간에 실패한 경우에도 이미 할당한 CUDA 캐시는 비운다.
         if "torch" in sys.modules:

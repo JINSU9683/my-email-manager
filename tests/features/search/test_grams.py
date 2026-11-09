@@ -162,7 +162,7 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
             table: [tuple(r) for r in store.writer.execute(f"SELECT * FROM {table}")]  # noqa: S608
             for table in ("index_source", "index_chunk", "chunk_vec")
         }
-        assert store.migrate(MIGRATIONS) == [("search", 3), ("search", 4)]
+        assert store.migrate(MIGRATIONS) == [("search", 3), ("search", 4), ("search", 5)]
         assert matches(store, 'grams : "절연 연저 저항"') == []
         fake.calls.clear()
         runner, job = indexer(store, fake)

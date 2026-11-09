@@ -17,6 +17,7 @@ dependencies = [
     "libpff-python>=20231205",
     "lxml>=5.3",
     "markdownify>=0.14",
+    "nh3>=0.3.7",
     "olefile>=0.47",
     "openpyxl>=3.1.5",
     "pillow>=13.0.0",
@@ -101,6 +102,7 @@ modules = [
     "mailmgr.features.attachments",
     "mailmgr.features.interpretation",
     "mailmgr.features.search",
+    "mailmgr.features.viewer",
 ]
 
 [[tool.importlinter.contracts]]
@@ -112,6 +114,7 @@ source_modules = [
     "mailmgr.features.attachments.domain",
     "mailmgr.features.interpretation.domain",
     "mailmgr.features.search.domain",
+    "mailmgr.features.viewer.domain",
 ]
 forbidden_modules = [
     "fastapi",

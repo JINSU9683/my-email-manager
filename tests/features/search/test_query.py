@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import date
+from threading import Event, Thread
+
+import pytest
+
+from mailmgr.core.jobs import GpuLease
+from mailmgr.core.store import Store
+from mailmgr.features.search.domain.query import TUNING
+from mailmgr.features.search.query import SearchService
+from mailmgr.features.triage.service import set_override
+
+from .conftest import FakeEmbedding, add_attachment, add_mail, indexer, run_index
+
+
+class FakeReranker:
+    model_name = "fake-reranker"
+
+    def __init__(self) -> None:
+        self.documents: list[str] = []
+        self.unloads = 0
+
+    def score(self, query: str, documents: Sequence[str]) -> list[float]:
+        self.documents = list(documents)
+        return [float("special" in d) for d in documents]
+
+    def unload(self) -> None:
+        self.unloads += 1
+
+
+def populated(store: Store) -> FakeEmbedding:
+    with store.batch() as conn:
+        add_mail(conn, 1, body="예산 프로젝트 검토 결과와 회의 일정을 길게 공유합니다.")
+        add_mail(conn, 2, "record_only", body="예산 프로젝트 담당자와 다음 회의의 결정을 공유합니다.")
+        add_mail(conn, 3, body="Budget review approved for the next special project meeting.")
+        conn.execute("UPDATE mail SET received_at='2026-03-01T10:00:00Z',sender_address='a@test' WHERE id=1")
+        conn.execute("UPDATE mail SET received_at='2026-04-01T10:00:00Z',sender_address='b@test' WHERE id=2")
+        conn.execute("UPDATE mail SET sent_at='2026-03-20T10:00:00Z',sender_address='c@test' WHERE id=3")
+        conn.execute(
+            "INSERT INTO recipient(mail_id,seq,kind,name,address) VALUES(2,1,'to','박지훈','park@test')"
+        )
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    return fake
+
+
+def test_filters_people_dates_and_unknown_chips(store: Store) -> None:
+    fake = populated(store)
+    service = SearchService(fake)
+    result = service.search(
+        store.writer,
+        "예산",
+        mode="keyword",
+        rewrite=False,
+        rerank=False,
+        filters={"from": "2026-03-01", "to": "2026-03-31", "people": ["a@test", "없음"]},
+    )
+    assert result["mail_ids"] == [1]
+    assert result["people"][1] == {"text": "없음", "addresses": [], "found": False}
+    result = service.search(
+        store.writer, "예산", mode="keyword", rewrite=False, rerank=False, filters={"people": ["박지훈"]}
+    )
+    assert result["mail_ids"] == [2]
+    assert result["items"][0]["record_only"]
+    assert result["items"][0]["preview"]["highlights"]
+
+
+def test_rewrite_reuse_chip_removal_and_cross_language(store: Store) -> None:
+    fake = populated(store)
+    calls: list[date] = []
+
+    def rewrite(question: str, today: date) -> str:
+        calls.append(today)
+        return json.dumps({"query": "예산", "variants": ["budget"], "filters": {"people": ["박지훈"]}})
+
+    service = SearchService(fake, rewrite_call=rewrite, today=lambda: date(2026, 11, 9))
+    first = service.search(store.writer, "예산 승인", mode="keyword", rerank=False)
+    assert first["mail_ids"] == [2]
+    second = service.search(
+        store.writer, "예산 승인", mode="keyword", previous_rewrite=first["rewrite"], filters={}, rerank=False
+    )
+    assert set(second["mail_ids"]) == {1, 2, 3}
+    assert calls == [date(2026, 11, 9)]
+
+
+def test_timeout_and_failed_rewrite_fall_back(store: Store) -> None:
+    fake = populated(store)
+    finish = Event()
+
+    def blocked(question: str, today: date) -> str:
+        finish.wait(1)
+        return "{}"
+
+    service = SearchService(fake, rewrite_call=blocked, tuning=replace(TUNING, rewrite_timeout=0.01))
+    try:
+        result = service.search(store.writer, "예산", mode="keyword", rerank=False)
+        assert set(result["mail_ids"]) == {1, 2}
+        assert "시간 초과" in result["skipped"]["rewrite"]
+    finally:
+        finish.set()
+
+
+def test_stale_live_and_excluded_results_never_leak(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        set_override(conn, 1, "excluded")
+        conn.execute("INSERT INTO fts_doc(docid,mail_id,live) VALUES(999,1,0)")
+        conn.execute("INSERT INTO mail_fts(rowid,subject) VALUES(999,'예산')")
+    result = SearchService(fake).search(store.writer, "예산", rewrite=False, rerank=False)
+    assert 1 not in result["mail_ids"]
+    assert 2 in result["mail_ids"]
+
+
+def test_shared_attachment_chunk_maps_to_all_mails_and_preview(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        add_attachment(conn, 1)
+        add_attachment(conn, 2)
+    run_index(indexer(store, fake)[0])
+    chunk = store.writer.execute("SELECT id FROM index_chunk WHERE owner_kind='attachment'").fetchone()[0]
+    from mailmgr.features.search.service import chunk_text
+
+    text = chunk_text(store.writer, chunk, count_tokens=fake.count_tokens)
+    result = SearchService(fake, tuning=replace(TUNING, vector_chunks=1)).search(
+        store.writer, text, mode="vector", rewrite=False, rerank=False
+    )
+    assert set(result["mail_ids"][:2]) == {1, 2}
+    assert result["items"][0]["location"]["owner_kind"] == "attachment"
+    assert result["items"][0]["attachments"] == ["일정.txt"]
+
+
+def test_expansion_reranker_and_thread_folding(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO thread(id,title) VALUES(1,'시험')")
+        conn.execute(
+            "INSERT INTO thread_member(mail_id,thread_id,link_basis) VALUES(1,1,'root'),(3,1,'root')"
+        )
+    # 스레드 변경 뒤 조각 원천을 갱신한다.
+    run_index(indexer(store, fake)[0])
+    reranker = FakeReranker()
+    result = SearchService(fake, reranker=reranker).search(store.writer, "예산", rewrite=False)
+    assert result["mail_ids"][0] == 3
+    assert len(reranker.documents) == 3
+    assert result["items"][0]["more_in_thread"] == 1
+    assert result["items"][0]["thread_matches"][0]["mail_id"] == 1
+
+
+def test_build_lease_skips_without_waiting_and_unloads_on_handoff(store: Store) -> None:
+    fake = populated(store)
+    reranker = FakeReranker()
+    lease = GpuLease({"reranker": reranker.unload, "embedding": fake.unload, "ollama": lambda: None})
+    service = SearchService(fake, reranker=reranker, lease=lease)
+    lease.acquire("embedding")
+    result = service.search(store.writer, "예산", mode="keyword", rewrite=False)
+    assert "야간" in result["skipped"]["reranker"] and not reranker.documents
+    lease.release("embedding")
+    result = service.search(store.writer, "예산", mode="keyword", rewrite=False)
+    assert "reranker" not in result["skipped"]
+    lease.acquire("ollama")
+    assert reranker.unloads == 1
+    lease.release("ollama")
+
+
+def test_busy_lock_does_not_block_and_idle_clock_unloads() -> None:
+    at = [0.0]
+    unloaded: list[bool] = []
+    lease = GpuLease({"reranker": lambda: unloaded.append(True)}, clock=lambda: at[0])
+    ready, finish = Event(), Event()
+
+    def hold() -> None:
+        with lease.lock:
+            ready.set()
+            finish.wait(1)
+
+    thread = Thread(target=hold)
+    thread.start()
+    ready.wait(1)
+    try:
+        with lease.search_use() as available:
+            assert not available
+    finally:
+        finish.set()
+        thread.join()
+    with lease.search_use() as available:
+        assert available
+    at[0] = 599
+    lease.expire_idle()
+    assert not unloaded
+    at[0] = 600
+    lease.expire_idle()
+    assert unloaded == [True] and lease.owner is None
+
+
+def test_compound_grams_and_fts_escaping(store: Store) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1, body="배전반절연저항 측정 결과와 일정 검토 내용을 공유합니다.")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    result = service.search(store.writer, '절연저항 " OR *', mode="keyword", rewrite=False, rerank=False)
+    assert result["mail_ids"] == [1]
+    assert "grams" in result["items"][0]["matched_fields"]
+
+
+def test_reranker_failure_keeps_original_ranking(store: Store) -> None:
+    fake = populated(store)
+
+    class Broken(FakeReranker):
+        def score(self, query: str, documents: Sequence[str]) -> list[float]:
+            raise ValueError("secret question")
+
+    service = SearchService(fake, reranker=Broken())
+    before = service.search(store.writer, "예산", mode="keyword", rewrite=False, rerank=False)
+    after = service.search(store.writer, "예산", mode="keyword", rewrite=False)
+    assert before["mail_ids"] == after["mail_ids"]
+    assert after["skipped"]["reranker"] == "리랭커 생략: 실행 실패"
+
+
+def test_sender_expansion_includes_mail_outside_initial_keyword_limit(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        conn.execute("UPDATE mail SET sender_address='a@test' WHERE id=2")
+        conn.execute("UPDATE mail SET subject='예산 예산 예산 예산 예산' WHERE id=1")
+    run_index(indexer(store, fake)[0])
+    from mailmgr.features.search.service import chunk_text
+
+    chunk = store.writer.execute(
+        "SELECT id FROM index_chunk WHERE owner_kind='mail' AND owner_key='1'"
+    ).fetchone()[0]
+    vector = fake.encode_documents([chunk_text(store.writer, chunk, count_tokens=fake.count_tokens)])[0]
+    monkeypatch.setattr(fake, "encode_query", lambda _: vector)
+    service = SearchService(fake, tuning=replace(TUNING, candidates=1))
+    result = service.search(store.writer, "예산", mode="hybrid", rewrite=False, rerank=False)
+    assert result["mail_ids"] == [1, 2]
+
+
+def test_pagination_and_mail_limit_after_thread_folding(store: Store) -> None:
+    with store.batch() as conn:
+        for mid in range(1, 27):
+            add_mail(conn, mid, body="예산 프로젝트 검토와 일정 조정 사항을 길게 공유합니다.")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    first = service.search(store.writer, "예산", mode="keyword", rewrite=False, rerank=False)
+    second = service.search(store.writer, "예산", mode="keyword", rewrite=False, rerank=False, page=2)
+    assert len(first["items"]) == 20 and first["has_more"]
+    assert len(second["items"]) == 6 and not second["has_more"]
+    assert {r["mail_id"] for r in first["items"]}.isdisjoint(r["mail_id"] for r in second["items"])
+    assert set(first["timings"]) >= {"rewrite", "keyword", "vector", "reranker", "total"}
+
+
+def test_unknown_dates_are_excluded_even_with_only_end_filter(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        conn.execute("UPDATE mail SET received_at=NULL,sent_at=NULL WHERE id=1")
+    result = SearchService(fake).search(
+        store.writer, "예산", mode="keyword", rewrite=False, rerank=False, filters={"to": "2026-12-31"}
+    )
+    assert result["mail_ids"] == [2]
+
+
+def test_empty_index_does_not_load_embedding(store: Store) -> None:
+    fake = FakeEmbedding()
+    result = SearchService(fake).search(store.writer, "예산", rewrite=False, rerank=False)
+    assert result["items"] == [] and fake.calls == []
+
+
+def test_keyword_attachment_hit_has_filename_and_chunk_location(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        add_attachment(conn, 1, name="검토.txt")
+        conn.execute("UPDATE attachment_text SET text_md='첨부전용단어를 포함하는 자세한 검토 결과 문서'")
+    run_index(indexer(store, fake)[0])
+    result = SearchService(fake).search(
+        store.writer, "첨부전용단어", mode="keyword", rewrite=False, rerank=False
+    )
+    assert result["mail_ids"] == [1]
+    assert result["items"][0]["attachments"] == ["검토.txt"]
+    assert result["items"][0]["location"]["owner_kind"] == "attachment"

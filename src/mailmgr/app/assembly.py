@@ -11,6 +11,7 @@ from pathlib import Path
 from mailmgr.app.config import Settings
 from mailmgr.app.interpretation import WINDOW_KEY, load_window
 from mailmgr.app.schema import APP_MIGRATIONS
+from mailmgr.app.search_runtime import QUERY_REWRITE_STAGE, SearchRuntime
 from mailmgr.core.embedding import LocalEmbedding, check_model
 from mailmgr.core.jobs import GpuLease, JobHandler
 from mailmgr.core.llm import (
@@ -34,6 +35,7 @@ from mailmgr.features.attachments.service import (
 )
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
+from mailmgr.features.ingestion.read import MailReader
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.interpretation.adapters.ollama import unload, unload_all
 from mailmgr.features.interpretation.domain.rules import DESCRIPTION_SYSTEM_PROMPT, MAIL_SYSTEM_PROMPT
@@ -49,7 +51,7 @@ from mailmgr.features.interpretation.service import (
     MailsJob,
 )
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
-from mailmgr.features.search.service import INDEX, IndexJob
+from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
 from mailmgr.features.triage.domain.rules import DEFAULT_SYSTEM_PROMPT
 from mailmgr.features.triage.schema import TRIAGE_MIGRATIONS
@@ -64,6 +66,7 @@ from mailmgr.features.triage.service import (
     set_notice,
     surface_requests,
 )
+from mailmgr.features.viewer.service import Viewer
 
 MIGRATIONS = [
     *CORE_MIGRATIONS,
@@ -86,6 +89,51 @@ LAST_NOTICE = "last_notified_at"
 DEFAULT_TRIAGE_MODEL = "gemma4:e4b"  # 등재 판정 설계 "샘플 실측"
 DEFAULT_VISION_MODEL = "qwen3-vl:8b-instruct"  # 첨부와 이미지 텍스트화 설계, PoC-6
 DEFAULT_SUMMARY_MODEL = "gemma4:e4b"
+
+
+def viewer_services(
+    store: Store,
+) -> tuple[Viewer, Callable[[int, int], dict[str, object]], Callable[[], None]]:
+    """요청별 읽기 연결과 기능 간 조회 함수를 연결한다."""
+    conn = store.reader()
+
+    def summary(mid: int) -> str | None:
+        row = conn.execute(
+            "SELECT summary FROM mail_interpretation WHERE mail_id=? AND status='done'", (mid,)
+        ).fetchone()
+        return str(row[0])[:100] if row else None
+
+    def evidence(mid: int, cid: int) -> dict[str, object]:
+        row = conn.execute("SELECT owner_kind,owner_key,part FROM index_chunk WHERE id=?", (cid,)).fetchone()
+        if row is None:
+            raise KeyError(cid)
+        attachment_id = None
+        if row["owner_kind"] == "mail":
+            if row["owner_key"] != str(mid):
+                raise KeyError(cid)
+        else:
+            ref = conn.execute(
+                "SELECT id FROM attachment WHERE mail_id=? AND blob_hash=? ORDER BY ordinal LIMIT 1",
+                (mid, row["owner_key"]),
+            ).fetchone()
+            image = conn.execute(
+                "SELECT 1 FROM body_image WHERE mail_id=? AND blob_hash=?", (mid, row["owner_key"])
+            ).fetchone()
+            if ref is None and image is None:
+                raise KeyError(cid)
+            attachment_id = ref[0] if ref else None
+        return {
+            "text": chunk_text(conn, cid),
+            "part": row["part"],
+            "attachment_id": attachment_id,
+            "blob_hash": row["owner_key"] if row["owner_kind"] != "mail" else None,
+        }
+
+    return (
+        Viewer(MailReader(conn, store.blobs, current_state), store.data_dir / "okf", summary),
+        evidence,
+        conn.close,
+    )
 
 
 def open_store(data_dir: Path) -> Store:
@@ -127,6 +175,7 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
             system_prompt=MAIL_SYSTEM_PROMPT,
             max_tokens=2048,
         ),
+        StageConfig(QUERY_REWRITE_STAGE, LOCAL_ENDPOINT.name, DEFAULT_SUMMARY_MODEL, max_tokens=1024),
     ]
     for st in defaults:
         if conn.execute("SELECT 1 FROM llm_stage WHERE stage = ?", (st.stage,)).fetchone() is None:
@@ -183,11 +232,18 @@ def release_ollama(conn: sqlite3.Connection) -> None:
         raise RuntimeError("로컬 Ollama 모델을 모두 내리지 못했다")
 
 
-def handlers(store: Store, settings: Settings, llm: LlmGateway | None) -> Mapping[str, JobHandler]:
+def handlers(
+    store: Store, settings: Settings, llm: LlmGateway | None, runtime: SearchRuntime | None = None
+) -> Mapping[str, JobHandler]:
     """이벤트 구독 작업 묶음: 정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 비전·요약."""
     configured = store.writer.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
-    embedding = LocalEmbedding(json.loads(configured[0])) if configured else LocalEmbedding()
-    lease = GpuLease({"ollama": lambda: release_ollama(store.writer), "embedding": embedding.unload})
+    if runtime is not None:
+        runtime.configure(store.writer)
+        embedding = runtime.embedding
+        lease = runtime.lease
+    else:
+        embedding = LocalEmbedding(json.loads(configured[0])) if configured else LocalEmbedding()
+        lease = GpuLease({"ollama": lambda: release_ollama(store.writer), "embedding": embedding.unload})
 
     def acquire_ollama() -> None:
         lease.acquire("ollama")

@@ -93,7 +93,7 @@ def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
         runner, _ = indexer(store, fake)
         run_index(runner)
         calls = len(fake.calls)
-        assert store.migrate(MIGRATIONS) == [("search", 4)]
+        assert store.migrate(MIGRATIONS) == [("search", 4), ("search", 5)]
         run_index(runner)
         assert len(fake.calls) == calls
         value = store.writer.execute("SELECT raw_input_hash FROM index_source").fetchone()[0]

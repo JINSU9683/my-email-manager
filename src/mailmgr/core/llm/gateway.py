@@ -100,7 +100,9 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             from langchain_ollama import ChatOllama
 
             try:
-                thinking = _ollama_supports_thinking(ep.base_url, st.model)
+                thinking = (
+                    False if st.stage == "query_rewrite" else _ollama_supports_thinking(ep.base_url, st.model)
+                )
             except (OSError, ValueError):
                 # 일시적인 연결 실패는 캐시에 넣지 않는다. 실제 호출 실패는 ai_run에 남는다.
                 thinking = False
@@ -110,7 +112,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 num_ctx=st.num_ctx,
                 num_predict=st.max_tokens,
                 reasoning=True if thinking else None,
-                client_kwargs={"timeout": 600},
+                client_kwargs={"timeout": 8 if st.stage == "query_rewrite" else 600},
             )
         from langchain_openai import ChatOpenAI
 
@@ -119,8 +121,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "base_url": ep.base_url,
             "api_key": api_key or NO_KEY,
             "max_tokens": st.max_tokens,
-            "timeout": 600,
-            "max_retries": 2,
+            "timeout": 8 if st.stage == "query_rewrite" else 600,
+            "max_retries": 0 if st.stage == "query_rewrite" else 2,
         }
         if st.effort:
             kwargs["reasoning_effort"] = st.effort
@@ -136,8 +138,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
         "base_url": ep.base_url,
         "api_key": api_key or NO_KEY,
         "max_tokens": st.max_tokens,
-        "timeout": 600,
-        "max_retries": 2,
+        "timeout": 8 if st.stage == "query_rewrite" else 600,
+        "max_retries": 0 if st.stage == "query_rewrite" else 2,
     }
     if st.effort:
         kwargs["reasoning_effort"] = st.effort  # 요청의 output_config.effort로 들어간다
@@ -171,7 +173,8 @@ class LlmGateway:
         thinking = getattr(model, "reasoning", None)
         full: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         full.extend(messages)
-        for attempt in range(1, 4):
+        attempts = 1 if stage == "query_rewrite" else 3
+        for attempt in range(1, attempts + 1):
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
             try:
@@ -224,7 +227,7 @@ class LlmGateway:
             )
             if cur.lastrowid is None:
                 raise RuntimeError("실행 기록 번호를 받지 못했다")
-            if status == "done" or attempt == 3:
+            if status == "done" or attempt == attempts:
                 return LlmResult(text, cur.lastrowid, st.model, ep.name, status, attempt)
         raise AssertionError("도달할 수 없는 재시도 상태")
 
