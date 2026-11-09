@@ -23,6 +23,8 @@ status: stable
 - 검색 색인: KURE-v3 벡터와 Kiwi 키워드 색인(원문 사본 없음, 첨부 상한).
 - 초기 구축 마법사와 메일 원천 관리(PST 추가·등록 해제, 진행률·일시정지·이어하기·실패 재시도, 색인 다시 만들기).
 - 정기 실행: Windows 작업 스케줄러(1시간·02:00·아침 알림)와 `mailmgr run hourly|nightly|sync`, 지금 동기화, Outlook 대체 PST.
+- Outlook 범주 기록, 캐시 모드 오프라인 기간 밖 메일 구분(`outside_offline_window`).
+- 합성 메일 5만 통 성능 시험(`MAILMGR_TEST_SCALE=1`)과 병목 수정: 검색 훑기를 형태소 분석 전 입력 요약값으로 거름, 정규화·Markdown·등재 판정·첨부의 반복 전체 조회 제거.
 
 ## [0.1.0] - 2026-11-08
 

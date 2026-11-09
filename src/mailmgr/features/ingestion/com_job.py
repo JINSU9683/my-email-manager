@@ -122,7 +122,7 @@ class ComCaptureJob:
                     (source_id,),
                 )
             ]
-            cursor = {"folders": folders, "fi": 0, "fetched": 0}
+            cursor = {"folders": folders, "fi": 0, "fetched": 0, "completed": {}}
         folders, fi, fetched = cursor["folders"], int(cursor["fi"]), int(cursor["fetched"])
         if fi >= len(folders):
             self.close()
@@ -142,8 +142,11 @@ class ComCaptureJob:
 
         processed = 0
         complete = True
+        oldest_received = None
         for ref in mailbox.list_items(com_folder, since):
             processed += 1
+            if ref.received_at is not None and (oldest_received is None or ref.received_at < oldest_received):
+                oldest_received = ref.received_at
             if fetched >= limit and self._needs_fetch(ctx.conn, source_id, ref):
                 complete = False  # 남은 항목은 다음 실행으로
                 continue
@@ -167,20 +170,31 @@ class ComCaptureJob:
 
         if complete:
             if full:
-                cap.finish_scan(scan, [folder_id])
+                cursor.setdefault("completed", {})[str(folder_id)] = oldest_received
             ctx.conn.execute(
                 "UPDATE folder SET last_sync_utc = ? WHERE id = ?",
                 (listed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), folder_id),
             )
         done = fi + 1 >= len(folders)
         if done:
+            if full:
+                # 다른 폴더의 새 EntryID·같은 SearchKey를 먼저 처리한 뒤 사라짐을 확정한다.
+                boundaries = {int(k): v for k, v in cursor.get("completed", {}).items()}
+                cap.finish_scan(scan, list(boundaries), boundaries)
             ctx.conn.execute(
                 "UPDATE source SET last_scan_at = ?, status = 'active' WHERE id = ?",
                 (listed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), source_id),
             )
             self.close()
         return BatchResult(
-            cursor={"folders": folders, "fi": fi + 1, "fetched": fetched}, processed=processed, done=done
+            cursor={
+                "folders": folders,
+                "fi": fi + 1,
+                "fetched": fetched,
+                "completed": cursor.get("completed", {}),
+            },
+            processed=processed,
+            done=done,
         )
 
     @staticmethod

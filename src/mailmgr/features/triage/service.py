@@ -473,11 +473,22 @@ class TriageJob:
     def __init__(self, classify: Classifier | None, batch_size: int = 20) -> None:
         self.classify = classify
         self.batch_size = batch_size  # LLM 호출이 있어 정규화보다 작게 묶는다
+        self._triager: Triager | None = None
+
+    def finish(self) -> None:
+        self._triager = None
+
+    def _handler(self, conn: sqlite3.Connection) -> Triager:
+        # 사용자 주소의 원천인 수집 표는 이 작업 동안 바뀌지 않는다. 소유자 주소를
+        # 묶음마다 전체 메일·사본에서 다시 구하면 메일 수의 제곱으로 느려진다.
+        if self._triager is None:
+            self._triager = Triager(conn, self.classify)
+        return self._triager
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("triage", str(cursor or ""), self.batch_size)
-            triager = Triager(ctx.conn, self.classify)
+            triager = self._handler(ctx.conn)
             for ref in refs:
                 mid = int(ref.split(":")[1])
                 if ctx.isolate("triage", ref, partial(_triage, triager, mid)) is None:
@@ -485,7 +496,7 @@ class TriageJob:
             return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
-        t = Triager(ctx.conn, self.classify)
+        t = self._handler(ctx.conn)
         seen: set[int] = set()
         for e in page.events:
             mid = int(e.payload["mail_id"])

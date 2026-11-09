@@ -64,18 +64,36 @@ def _eligible_mails(conn: sqlite3.Connection, state: MailState, blob_hash: str) 
     return [m for m in mails_using(conn, blob_hash) if state(conn, m) in ELIGIBLE]
 
 
-def _announce(conn: sqlite3.Connection, state: MailState, blob_hash: str) -> None:
+def _announce(
+    conn: sqlite3.Connection,
+    state: MailState,
+    blob_hash: str,
+    mail_ids: list[int] | None = None,
+) -> None:
     """결과가 생긴 해시를 쓰는 메일마다 `attachment.text_ready`를 발행한다(메일 Markdown이 받는다)."""
-    for m in _eligible_mails(conn, state, blob_hash):
+    eligible = (
+        _eligible_mails(conn, state, blob_hash)
+        if mail_ids is None
+        else [mid for mid in mail_ids if state(conn, mid) in ELIGIBLE]
+    )
+    for m in eligible:
         publish(conn, ATTACHMENT_TEXT_READY, {"mail_id": m, "blob_hash": blob_hash})
 
 
 # --- 추출 -----------------------------------------------------------------------------------------
 class Extractor:
-    def __init__(self, conn: sqlite3.Connection, blobs: BlobStore, state: MailState) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        blobs: BlobStore,
+        state: MailState,
+        *,
+        users: dict[str, list[int]] | None = None,
+    ) -> None:
         self.conn = conn
         self.blobs = blobs
         self.state = state
+        self.users = users
 
     def process_mail(self, mail_id: int) -> int:
         """새로 처리한 해시 수."""
@@ -85,7 +103,12 @@ class Extractor:
         for ref in mail_blobs(self.conn, mail_id):
             changed = self._image(ref) if ref.kind == "image" else self._document(ref)
             if changed:
-                _announce(self.conn, self.state, ref.blob_hash)
+                _announce(
+                    self.conn,
+                    self.state,
+                    ref.blob_hash,
+                    self.users.get(ref.blob_hash, []) if self.users is not None else None,
+                )
                 done += 1
         return done
 
@@ -131,19 +154,39 @@ class ExtractJob:
         self.blobs = blobs
         self.mail_state = mail_state
         self.batch_size = batch_size
+        self._extractor: Extractor | None = None
+
+    def finish(self) -> None:
+        self._extractor = None
+
+    def _handler(self, conn: sqlite3.Connection) -> Extractor:
+        if self._extractor is None:
+            # 수집 표는 단계 실행 동안 고정된다. 새 해시마다 첨부 전체를 다시 훑지 않는다.
+            users: dict[str, list[int]] = {}
+            for mid, digest in conn.execute(
+                "SELECT mail_id,blob_hash FROM attachment WHERE blob_hash IS NOT NULL UNION"
+                " SELECT mail_id,blob_hash FROM body_image ORDER BY mail_id"
+            ):
+                users.setdefault(digest, []).append(mid)
+            self._extractor = Extractor(conn, self.blobs, self.mail_state, users=users)
+        return self._extractor
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("attachments.extract", str(cursor or ""), self.batch_size)
-            ex = Extractor(ctx.conn, self.blobs, self.mail_state)
             for ref in refs:
-                ctx.isolate("attachments.extract", ref, partial(ex.process_mail, int(ref.split(":")[1])))
+                ctx.isolate(
+                    "attachments.extract",
+                    ref,
+                    partial(self._handler(ctx.conn).process_mail, int(ref.split(":")[1])),
+                )
             return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
-        ex = Extractor(ctx.conn, self.blobs, self.mail_state)
         for mid in dict.fromkeys(int(e.payload["mail_id"]) for e in page.events):
-            ctx.isolate("attachments.extract", f"mail:{mid}", partial(ex.process_mail, mid))
+            ctx.isolate(
+                "attachments.extract", f"mail:{mid}", partial(self._handler(ctx.conn).process_mail, mid)
+            )
         if page.scanned_to:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
         return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)

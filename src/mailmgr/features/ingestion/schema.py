@@ -190,4 +190,37 @@ CREATE TABLE mail_marker (
         version=3,
         sql="ALTER TABLE mail_body ADD COLUMN signature_md TEXT NOT NULL DEFAULT '';",
     ),
+    Migration(
+        namespace="ingestion",
+        version=4,
+        sql="""
+-- CHECK 변경은 표를 재구성한다. mail_copy를 참조하는 표는 없으며 외래 키 검사를 유지한다.
+CREATE TABLE mail_copy_offline (
+    id INTEGER PRIMARY KEY,
+    mail_id INTEGER NOT NULL REFERENCES mail(id),
+    source_id INTEGER NOT NULL REFERENCES source(id),
+    folder_id INTEGER REFERENCES folder(id),
+    copy_key TEXT NOT NULL,
+    nid INTEGER,
+    entry_id TEXT,
+    raw_id INTEGER REFERENCES raw_object(id),
+    match_basis TEXT NOT NULL CHECK (match_basis IN ('new', 'search_key', 'message_id', 'fallback')),
+    last_modified_utc TEXT,
+    status TEXT NOT NULL DEFAULT 'present'
+        CHECK (status IN ('present', 'removed_from_mailbox', 'outside_offline_window',
+                         'source_unregistered')),
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_seen_scan INTEGER,
+    read INTEGER,
+    flag_status INTEGER,
+    categories TEXT,
+    UNIQUE (source_id, copy_key)
+);
+INSERT INTO mail_copy_offline SELECT * FROM mail_copy;
+DROP TABLE mail_copy;
+ALTER TABLE mail_copy_offline RENAME TO mail_copy;
+CREATE INDEX mail_copy_mail ON mail_copy(mail_id);
+""",
+    ),
 ]

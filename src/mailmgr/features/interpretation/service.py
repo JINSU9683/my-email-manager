@@ -431,16 +431,29 @@ class MailsJob:
         self.root, self.mail_state, self.gateway = root, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.acquire = acquire
+        self._after = 0
+        self._started = False
+
+    def finish(self) -> None:
+        # 멈춘 동안 앞 번호의 본문·등재 상태가 바뀔 수 있으므로 재개 때는 다시 비교한다.
+        self._after = 0
+        self._started = False
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         from mailmgr.features.interpretation.okf import InterpretationWriter
 
         writer = InterpretationWriter(ctx.conn, self.root, self.mail_state)
-        changed = writer.prune()
+        if not self._started:
+            writer.prune()
+            self._started = True
         inputs = []
         seen = list(cursor or []) if ctx.params.get("retry_failed") else []
-        for r in ctx.conn.execute("SELECT id FROM mail WHERE is_restored = 0 ORDER BY id"):
+        after = 0 if ctx.params.get("retry_failed") else self._after
+        for r in ctx.conn.execute(
+            "SELECT id FROM mail WHERE is_restored = 0 AND id > ? ORDER BY id", (after,)
+        ):
             mid = int(r[0])
+            after = mid
             state = self.mail_state(ctx.conn, mid)
             if state not in ELIGIBLE:
                 continue
@@ -457,7 +470,6 @@ class MailsJob:
                 if not writer.exists(mid):
                     writer.render(mid)
                     publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
-                    changed = True
                 continue
             method, _ = summary_rule(value.body, value.state)
             if self.gateway is None and (method == "llm" or value.files):
@@ -488,12 +500,12 @@ class MailsJob:
                 seen.append(value.mid)
                 writer.render(value.mid)
                 publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": value.mid})
-                changed = True
         finally:
             if self.release and inputs and self.gateway:
                 self.release(ctx.conn, MAIL_STAGE)
-        if changed or not (self.root / "ai/index.md").exists():
+        if not inputs:
             writer.indexes()
+        self._after = after
         return BatchResult(seen if ctx.params.get("retry_failed") else None, len(inputs), not inputs)
 
     def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:

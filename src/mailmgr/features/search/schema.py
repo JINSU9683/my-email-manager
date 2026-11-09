@@ -76,4 +76,9 @@ CREATE TABLE search_keyword_rebuild (id INTEGER PRIMARY KEY CHECK (id=1));
 INSERT INTO search_keyword_rebuild VALUES (1);
 """,
     ),
+    Migration(
+        "search",
+        4,
+        "ALTER TABLE index_source ADD COLUMN raw_input_hash TEXT NOT NULL DEFAULT '';",
+    ),
 ]

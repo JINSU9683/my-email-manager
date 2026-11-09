@@ -71,6 +71,8 @@ class CopyRef:
     last_modified: str | None
     nid: int | None = None
     entry_id: str | None = None
+    received_at: str | None = None
+    categories: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,9 @@ def copy_ref_from_bag(bag: MessageBag, copy_key: str, *, nid: int | None = None)
         message_id=_clean_id(bag.text(PR_INTERNET_MESSAGE_ID)),
         last_modified=iso_utc(bag.time(PR_LAST_MODIFICATION_TIME)),
         nid=nid,
+        received_at=iso_utc(bag.time(PR_MESSAGE_DELIVERY_TIME)),
+        # pypff의 name_to_id_map_entry는 이름 조회 API를 노출하지 않는다.
+        # Keywords를 임의의 0x8000 이상 속성 ID로 추측하지 않고 PST 범주는 비워 둔다.
     )
 
 
@@ -129,15 +134,16 @@ class Capturer:
             was_removed = copy["status"] != "present"
             self.conn.execute(
                 "UPDATE mail_copy SET folder_id = ?, status = 'present', last_seen_at = ?, last_seen_scan = ?"
-                " WHERE id = ?",
-                (folder_id, now, scan.id, copy["id"]),
+                ", categories = ? WHERE id = ?",
+                (folder_id, now, scan.id, ref.categories, copy["id"]),
             )
             if ref.last_modified is not None and ref.last_modified != copy["last_modified_utc"]:
                 self._refresh_copy(copy, ref, fetch())
                 return Outcome.CHANGED, int(copy["mail_id"])
-            if moved_folder or was_removed:
+            if moved_folder or was_removed or copy["categories"] != ref.categories:
                 publish(self.conn, COPY_CHANGED, {"mail_id": copy["mail_id"], "copy_id": copy["id"]})
-                return Outcome.MOVED, int(copy["mail_id"])
+                outcome = Outcome.MOVED if moved_folder or was_removed else Outcome.CHANGED
+                return outcome, int(copy["mail_id"])
             return Outcome.UNCHANGED, int(copy["mail_id"])
 
         # 처음 보는 사본 키
@@ -155,7 +161,7 @@ class Capturer:
             return Outcome.NEW, mail_id
 
         mail_id, basis = found
-        if scan.full:
+        if scan.full and basis == "search_key":
             # 같은 원천에서 이번 훑기에 아직 보지 못한 같은 메일의 사본이 있으면 이동으로 본다(PoC-2).
             stale = self.conn.execute(
                 "SELECT id FROM mail_copy WHERE mail_id = ? AND source_id = ?"
@@ -166,7 +172,8 @@ class Capturer:
                 self.conn.execute(
                     "UPDATE mail_copy SET copy_key = ?, nid = ?, entry_id = ?, folder_id = ?, status = "
                     "'present',"
-                    " last_modified_utc = ?, last_seen_at = ?, last_seen_scan = ? WHERE id = ?",
+                    " last_modified_utc = ?, last_seen_at = ?, last_seen_scan = ?, categories = ?"
+                    " WHERE id = ?",
                     (
                         ref.copy_key,
                         ref.nid,
@@ -175,6 +182,7 @@ class Capturer:
                         ref.last_modified,
                         now,
                         scan.id,
+                        ref.categories,
                         stale["id"],
                     ),
                 )
@@ -185,20 +193,53 @@ class Capturer:
         publish(self.conn, COPY_CHANGED, {"mail_id": mail_id})
         return Outcome.NEW_COPY, mail_id
 
-    def finish_scan(self, scan: Scan, folder_ids: list[int]) -> int:
-        """전체 목록을 다 훑은 뒤: 이번에 보지 못한 사본을 '메일함에서 지움'으로 둔다. 메일 행은 그대로다."""
+    def finish_scan(
+        self,
+        scan: Scan,
+        folder_ids: list[int],
+        oldest_received: dict[int, str | None] | None = None,
+    ) -> int:
+        """이동 판단 뒤 보지 못한 사본의 상태만 바꾼다. Outlook의 빈 폴더는 모두 기간 밖이다.
+
+        COM은 저장하지 않은 목록 항목까지 포함한 폴더별 경계를 넘긴다. 직접 수집 호출은 이번에
+        본 사본의 받은 시각으로 경계를 구한다. PST 원천에는 오프라인 기간 구분을 적용하지 않는다.
+        """
         if not scan.full or not folder_ids:
             return 0
         marks = ",".join("?" * len(folder_ids))
+        source = self.conn.execute("SELECT kind FROM source WHERE id = ?", (scan.source_id,)).fetchone()
+        outlook = source is not None and source["kind"] == "outlook"
+        if outlook and oldest_received is None:
+            oldest_received = {
+                r["folder_id"]: r["oldest"]
+                for r in self.conn.execute(
+                    "SELECT c.folder_id, MIN(COALESCE(m.received_at, m.sent_at)) AS oldest FROM mail_copy c"
+                    " JOIN mail m ON m.id = c.mail_id WHERE c.source_id = ? AND c.last_seen_scan = ?"
+                    " GROUP BY c.folder_id",
+                    (scan.source_id, scan.id),
+                )
+            }
         rows = self.conn.execute(
-            f"SELECT id, mail_id FROM mail_copy WHERE source_id = ? AND folder_id IN ({marks})"  # noqa: S608
-            " AND status = 'present' AND (last_seen_scan IS NULL OR last_seen_scan != ?)",
+            "SELECT c.id, c.mail_id, c.folder_id, c.status, COALESCE(m.received_at, m.sent_at) AS received_at"  # noqa: S608
+            " FROM mail_copy c"
+            " JOIN mail m ON m.id = c.mail_id"
+            f" WHERE c.source_id = ? AND c.folder_id IN ({marks})"
+            " AND c.status != 'source_unregistered' AND (c.last_seen_scan IS NULL OR c.last_seen_scan != ?)",
             (scan.source_id, *folder_ids, scan.id),
         ).fetchall()
+        changed = 0
         for r in rows:
-            self.conn.execute("UPDATE mail_copy SET status = 'removed_from_mailbox' WHERE id = ?", (r["id"],))
+            status = "removed_from_mailbox"
+            if outlook:
+                oldest = (oldest_received or {}).get(r["folder_id"])
+                if oldest is None or (r["received_at"] is not None and r["received_at"] < oldest):
+                    status = "outside_offline_window"
+            if status == r["status"]:
+                continue
+            self.conn.execute("UPDATE mail_copy SET status = ? WHERE id = ?", (status, r["id"]))
             publish(self.conn, COPY_CHANGED, {"mail_id": r["mail_id"], "copy_id": r["id"]})
-        return len(rows)
+            changed += 1
+        return changed
 
     # --- 내부 ---------------------------------------------------------------------------------
     def _tombstoned(self, ref: CopyRef) -> bool:
@@ -341,8 +382,8 @@ class Capturer:
         self.conn.execute(
             "INSERT INTO mail_copy (mail_id, source_id, folder_id, copy_key, nid, entry_id, raw_id, "
             "match_basis,"
-            " last_modified_utc, first_seen_at, last_seen_at, last_seen_scan, read, flag_status)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " last_modified_utc, first_seen_at, last_seen_at, last_seen_scan, read, flag_status, categories)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 mail_id,
                 scan.source_id,
@@ -358,6 +399,7 @@ class Capturer:
                 scan.id,
                 read,
                 flag,
+                ref.categories,
             ),
         )
 

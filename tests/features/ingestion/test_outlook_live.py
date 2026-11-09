@@ -47,6 +47,16 @@ def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
         inbox = st.GetRootFolder().Folders["받은 편지함"]
         folder = ComFolder(str(inbox.EntryID), str(st.StoreID), str(inbox.FolderPath))
         mailbox = OutlookMailbox(session)
+        # 임시로 연결한 사본 PST의 항목만 수정한다. GetTable의 범주 열과 UTC 받은 시각을 확인한다.
+        item = inbox.Items.GetFirst()
+        item.Categories = "mailmgr 시험, 범주 확인"
+        com_retry(item.Save)
+        category_entry_id, expected_categories = str(item.EntryID), str(item.Categories)
+        item = None
+        listed = list(mailbox.list_items(folder, None))
+        category_ref = next(ref for ref in listed if ref.entry_id == category_entry_id)
+        assert category_ref.categories == expected_categories
+        assert category_ref.received_at is not None and category_ref.received_at.endswith("Z")
         with store.batch() as conn:
             source_id = register_outlook(conn, mailbox, [folder])
         handler = ComCaptureJob(store.blobs, lambda: (mailbox, lambda: None), pause=0)
@@ -54,6 +64,12 @@ def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
         started = time.perf_counter()
         job = runner.submit(COM_CAPTURE, {"source_id": source_id, "mode": "full", "fetch_limit": 500})
         assert runner.run(job) == JobState.DONE
+        assert (
+            store.writer.execute(
+                "SELECT categories FROM mail_copy WHERE entry_id=?", (category_entry_id,)
+            ).fetchone()[0]
+            == expected_categories
+        )
         seconds = time.perf_counter() - started
         del inbox, st
     finally:

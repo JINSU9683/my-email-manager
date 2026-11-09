@@ -153,6 +153,8 @@ class OkfWriter:
         triage_state: TriageState = pending_state,
         blob_text: BlobLookup = no_blob_text,
         interpretation_exists: InterpretationExists = no_interpretation,
+        *,
+        cache_paths: bool = False,
     ) -> None:
         self.conn = conn
         self.root = root
@@ -160,6 +162,30 @@ class OkfWriter:
         self.blob_text = blob_text
         self.interpretation_exists = interpretation_exists
         self.blobs = BlobStore(root.parent / "blobs")
+        self._mail_paths: dict[int, set[Path]] | None = None
+        self._quoting: dict[int, set[int]] | None = None
+        self._rendered_mails: dict[int, set[str]] = {}
+        self._rendered_threads: dict[int, str | None] = {}
+        if cache_paths:
+            self._mail_paths = {}
+            for path in root.glob("mails/*/m-*.md"):
+                stem = path.stem.split(".")[0]
+                if re.fullmatch(r"m-\d+", stem):
+                    self._mail_paths.setdefault(int(stem[2:]), set()).add(path)
+            self._quoting = {}
+            for row in conn.execute(
+                "SELECT mail_id,quoted_mail_id FROM body_block WHERE quoted_mail_id IS NOT NULL"
+            ):
+                self._quoting.setdefault(int(row[1]), set()).add(int(row[0]))
+
+    def forget_rendered(self, mail_ids: Iterable[int]) -> None:
+        """이 메일들의 렌더 기억을 지운다. 스레드는 어느 메일이 바뀌어도 달라질 수 있어 모두 지운다.
+
+        파일 경로 기억은 이 작성기가 직접 고치므로 남긴다.
+        """
+        for mid in mail_ids:
+            self._rendered_mails.pop(mid, None)
+        self._rendered_threads.clear()
 
     # --- 경로 ---------------------------------------------------------------------------------
     def mail_rel(self, mail_id: int) -> str | None:
@@ -175,8 +201,16 @@ class OkfWriter:
     # --- 메일 문서 ----------------------------------------------------------------------------
     def render_mail(self, mail_id: int) -> set[str]:
         """메일 문서를 만들거나 지운다. 다시 만들어야 할 월(YYYY-MM)을 돌려준다."""
+        if self._mail_paths is not None and mail_id in self._rendered_mails:
+            return self._rendered_mails[mail_id]
         months: set[str] = set()
-        for old in self.root.glob(f"mails/*/m-{mail_id:06d}.md"):
+        old_paths = (
+            self._mail_paths.get(mail_id, set())
+            if self._mail_paths is not None
+            else set(self.root.glob(f"mails/*/m-{mail_id:06d}.md"))
+            | set(self.root.glob(f"mails/*/m-{mail_id:06d}.a*.md"))
+        )
+        for old in old_paths:
             months.add(old.parent.name)
         rel = self.mail_rel(mail_id)
         keep: set[Path] = set()
@@ -185,10 +219,11 @@ class OkfWriter:
             _write(self.root / rel, self._mail_doc(mail_id, rel, keep))
             months.add(rel.split("/")[1])
         # 문서를 만들지 않게 됐거나, 보낸 시각이 고쳐져 달이 바뀌었거나, 첨부 텍스트가 짧아진 경우
-        for pattern in (f"mails/*/m-{mail_id:06d}.md", f"mails/*/m-{mail_id:06d}.a*.md"):
-            for old in self.root.glob(pattern):
-                if old not in keep:
-                    old.unlink()
+        for old in old_paths - keep:
+            old.unlink(missing_ok=True)
+        if self._mail_paths is not None:
+            self._mail_paths[mail_id] = keep
+            self._rendered_mails[mail_id] = months
         return months
 
     def _mail_doc(self, mail_id: int, rel: str, written: set[Path]) -> str:
@@ -408,6 +443,8 @@ class OkfWriter:
     # --- 스레드 문서 --------------------------------------------------------------------------
     def render_thread(self, thread_id: int) -> str | None:
         """스레드 문서를 만들거나 지운다. 마지막 활동 달을 돌려준다(목록 문서를 다시 만들 때 쓴다)."""
+        if self._mail_paths is not None and thread_id in self._rendered_threads:
+            return self._rendered_threads[thread_id]
         path = self.root / f"threads/t-{thread_id:06d}.md"
         t = self.conn.execute("SELECT * FROM thread WHERE id = ?", (thread_id,)).fetchone()
         members = self.conn.execute(
@@ -419,6 +456,8 @@ class OkfWriter:
         shown = [r for r in members if self.mail_rel(int(r["mail_id"])) is not None]
         if t is None or not shown:
             path.unlink(missing_ok=True)
+            if self._mail_paths is not None:
+                self._rendered_threads[thread_id] = None
             return None
         ids = {int(r["mail_id"]) for r in shown}
         parent_of = {int(r["mail_id"]): r["parent_mail_id"] for r in members}
@@ -487,7 +526,10 @@ class OkfWriter:
         if derived:
             out.append("")
         _write(path, "\n".join(out))
-        return str(t["last_at"])[:7] if t["last_at"] else None
+        month = str(t["last_at"])[:7] if t["last_at"] else None
+        if self._mail_paths is not None:
+            self._rendered_threads[thread_id] = month
+        return month
 
     def _thread_ref(self, thread_id: int | None) -> str | None:
         if thread_id is None:
@@ -645,7 +687,7 @@ class OkfWriter:
         )
 
     # --- 묶음 ---------------------------------------------------------------------------------
-    def render(self, mail_ids: Iterable[int]) -> None:
+    def render(self, mail_ids: Iterable[int], *, defer_indexes: bool = False) -> None:
         """메일 문서와 관련 스레드·월 목록·최상위 목록을 다시 만든다."""
         months: set[str] = set()
         threads: set[int] = set()
@@ -653,14 +695,26 @@ class OkfWriter:
             months |= self.render_mail(mid)
             for r in self.conn.execute("SELECT thread_id FROM thread_member WHERE mail_id = ?", (mid,)):
                 threads.add(int(r[0]))
-            for r in self.conn.execute(
-                "SELECT mail_id FROM body_block WHERE quoted_mail_id = ? UNION"
-                " SELECT mail_id FROM thread_member WHERE parent_mail_id = ?",
-                (mid, mid),
-            ):
+            quoting = (
+                self._quoting.get(mid, set())
+                if self._quoting is not None
+                else {
+                    int(r[0])
+                    for r in self.conn.execute(
+                        "SELECT mail_id FROM body_block WHERE quoted_mail_id = ?", (mid,)
+                    )
+                }
+            )
+            children = {
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT mail_id FROM thread_member WHERE parent_mail_id = ?", (mid,)
+                )
+            }
+            for child in sorted(quoting | children):
                 # 이 메일을 인용·부모로 가리키는 문서의 링크도 바뀔 수 있다
-                months |= self.render_mail(int(r[0]))
-        for p in self.root.glob("threads/t-*.md"):
+                months |= self.render_mail(child)
+        for p in () if defer_indexes else self.root.glob("threads/t-*.md"):
             tid = int(p.stem[2:])
             if (
                 tid in threads
@@ -672,6 +726,17 @@ class OkfWriter:
             m = self.render_thread(tid)
             if m:
                 thread_months.add(m)
+        if defer_indexes:
+            return
+        # 작업의 마지막 묶음은 메일 목록 없이 호출될 수 있다. 재개 전 묶음의 월과
+        # 마지막 메일이 사라진 월도 실제 디렉터리에서 찾아 목록을 복구한다.
+        months |= {p.name for p in (self.root / "mails").glob("????-??") if p.is_dir()}
+        thread_months |= {
+            str(r[0])
+            for r in self.conn.execute(
+                "SELECT DISTINCT substr(last_at,1,7) FROM thread WHERE last_at IS NOT NULL"
+            )
+        }
         for m in sorted(months):
             self.render_month(m)
         for m in sorted(thread_months | {p.stem for p in self.root.glob("threads/????-??.md")}):
@@ -681,10 +746,11 @@ class OkfWriter:
 
     def _prune_files(self) -> None:
         referenced: set[Path] = set()
+        files_root = (self.root / "files").resolve()
         for doc in self.root.rglob("*.md"):
             for link in re.findall(r"\]\(([^)]+)\)", doc.read_text("utf-8")):
                 candidate = (doc.parent / link).resolve()
-                if candidate.is_relative_to((self.root / "files").resolve()):
+                if candidate.is_relative_to(files_root):
                     referenced.add(candidate)
         for original in self.root.glob("files/*/*"):
             if original.is_file() and original.resolve() not in referenced:
@@ -716,15 +782,43 @@ class OkfRenderJob:
         self.blob_text = blob_text
         self.batch_size = batch_size
         self.interpretation_exists = interpretation_exists
+        self._writer: OkfWriter | None = None
+        self._start_event = 0
+
+    def finish(self) -> None:
+        self._writer = None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, self.TYPES, limit=self.batch_size)
         ids = [int(e.payload["mail_id"]) for e in page.events if "mail_id" in e.payload]
+        if self._writer is None:
+            self._start_event = int(ctx.conn.execute("SELECT COALESCE(MAX(id), 0) FROM event").fetchone()[0])
+            self._writer = OkfWriter(
+                ctx.conn,
+                self.root,
+                self.triage_state,
+                self.blob_text,
+                self.interpretation_exists,
+                cache_paths=True,
+            )
+        writer = self._writer
+        # 작업을 시작한 뒤 생긴 이벤트(작업 중 화면에서 바꾼 판정 등)는 이미 렌더한 메일이라도 다시 렌더한다.
+        # 그 전 이벤트의 변경은 첫 렌더 때 이미 DB에 있었으므로 같은 작업 안에서 다시 렌더하지 않는다.
+        late = [
+            int(e.payload["mail_id"])
+            for e in page.events
+            if e.id > self._start_event and "mail_id" in e.payload
+        ]
+        if late:
+            writer.forget_rendered(late)
         if ids:
-            OkfWriter(
-                ctx.conn, self.root, self.triage_state, self.blob_text, self.interpretation_exists
-            ).render(ids)
+            writer.render(ids, defer_indexes=True)
+        done = page.scanned_to <= before
+        if done and cursor is not None:
+            # 매 묶음마다 전체 Markdown을 읽고 목록을 다시 쓰면 초기 구축이 제곱으로 느려진다.
+            # 파일·커서는 계속 묶음마다 저장하고 목록·고아 파일 정리는 마지막에 한 번 한다.
+            writer.render(())
         if page.scanned_to:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
-        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)
+        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=done)

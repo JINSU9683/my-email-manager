@@ -50,15 +50,16 @@ run.lock                # 작업 실행권 잠금 파일
 | `folder` | 원천 안의 폴더 | `source_id`, `path`, `folder_key`(PST 폴더 NID 또는 Outlook 폴더 EntryID), `watched`, `last_sync_utc` |
 | `raw_object` | 보관한 원본 개체 | `blob_hash`, `format`(msg·pst_props), `size`, `captured_at` |
 | `mail` | 메일 한 통(사본이 여럿이어도 하나) | `search_key`, `internet_message_id`, `canonical_raw_id`, `subject`, `sender_name`, `sender_address`, `sent_at`, `received_at`, `conversation_index`, `conversation_topic`, `in_reply_to`, `references_header`, `message_class`, `is_restored`, `embedded_in_attachment_id`, `fallback_key`(대체 키), `restored_key`(복원된 메일 식별) |
-| `mail_copy` | 사본(메일이 있는 위치) | `mail_id`, `source_id`, `folder_id`, `copy_key`(원천 안 사본 키), `nid`, `entry_id`, `raw_id`, `match_basis`(new·search_key·message_id·fallback), `last_seen_scan`, `last_modified_utc`, `status`(present·removed_from_mailbox·source_unregistered), `first_seen_at`, `last_seen_at`, `read`, `flag_status`, `categories` |
+| `mail_copy` | 사본(메일이 있는 위치) | `mail_id`, `source_id`, `folder_id`, `copy_key`(원천 안 사본 키), `nid`, `entry_id`, `raw_id`, `match_basis`(new·search_key·message_id·fallback), `last_seen_scan`, `last_modified_utc`, `status`(present·removed_from_mailbox·outside_offline_window·source_unregistered), `first_seen_at`, `last_seen_at`, `read`, `flag_status`, `categories` |
 | `recipient` | 받는 사람·참조·숨은 참조 | `mail_id`, `seq`, `kind`(to·cc·bcc), `name`, `address` |
 | `attachment` | 첨부 | `mail_id`, `ordinal`, `filename`, `mime`, `content_id`, `size`, `blob_hash`, `method`(file·embedded_msg·ole), `is_inline` |
 
 - **메일 식별**: SearchKey가 같으면 같은 메일이다. SearchKey가 없거나 다르면 Internet-Message-ID가 같고 보낸 사람·보낸 시각(1분 이내)이 같을 때 같은 메일로 본다. 둘 다 없으면 보낸 사람·보낸 시각·제목·본문 해시로 만든 대체 키를 쓴다. 어떤 근거로 합쳤는지 `mail_copy`에 기록한다.
 - **사본 키**: 같은 원천 안에서는 `entry_id`(COM) 또는 `nid`(PST)다. 이동하면 이 값이 바뀌므로, 같은 원천에서 사라진 사본과 새로 나타난 사본의 SearchKey가 같으면 새 사본을 만들지 않고 위치를 고친다.
 - **메일함에서 지운 메일**: 사본 `status`만 `removed_from_mailbox`로 바꾼다. 메일 행은 그대로라 계속 검색된다.
+- **오프라인 기간 밖 메일**: 캐시 모드 Outlook은 오프라인 유지 기간(회사 PC 3개월) 안의 메일만 로컬에 두고 COM도 그것만 보여 준다. 기간 밖으로 밀려난 메일은 지운 것이 아니므로 `outside_offline_window`로 둔다. 다시 보이면 `present`로 돌린다. 메일 행은 그대로라 계속 검색된다.
 - **임베디드 msg**: 첨부 안의 메일도 `mail` 행이 되고 `embedded_in_attachment_id`로 부모 첨부를 가리킨다. 원본 파일은 따로 없고 부모 메일의 속성 묶음 안에 있다. 합성 표본으로만 확인했다(샘플 PST에 없음).
-- **이동·사라짐 판단**: 전체 목록을 훑는 수집(PST 적재, 02:00 COM)만 판단한다. 사본마다 마지막으로 본 수집 작업 번호(`last_seen_scan`)를 남기고, 훑기가 끝났을 때 이번에 보지 못한 사본을 `removed_from_mailbox`로 둔다. 같은 원천에서 처음 보는 사본 키가 아직 이번 훑기에서 보지 못한 같은 메일의 사본과 SearchKey가 같으면 이동으로 본다.
+- **이동·사라짐 판단**: 전체 목록을 훑는 수집(PST 적재, 02:00 COM)만 판단한다. 사본마다 마지막으로 본 수집 작업 번호(`last_seen_scan`)를 남기고, 훑기가 끝났을 때 이번에 보지 못한 사본을 `removed_from_mailbox`로 둔다. 단 Outlook 원천에서는 보지 못한 사본의 받은 시각이 이번 훑기에서 그 폴더에 보인 가장 오래된 메일보다 오래됐으면 `outside_offline_window`로 둔다(폴더가 비어 있었으면 보지 못한 사본 모두). PST 원천에는 이 구분이 없다. 같은 원천에서 처음 보는 사본 키가 아직 이번 훑기에서 보지 못한 같은 메일의 사본과 SearchKey가 같으면 이동으로 본다.
 
 ### 정규화층 (소유: ingestion, 첨부 텍스트·이미지 정보는 attachments)
 
@@ -88,7 +89,7 @@ run.lock                # 작업 실행권 잠금 파일
 | `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |
 | `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
 | `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
-| `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `triage_state`, `embed_model`, `indexed_at` |
+| `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
 | `index_chunk` | search | 색인 단위(글 원문 없음, 위치만) | `owner_kind`, `owner_key`, `seq`, `part`(원천 칸), `start`, `end`(정리된 원천 글 안 위치), `token_count`, `embed_model` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰, 원문 저장 안 함 `content=''`) | `rowid = fts_doc.docid`, `subject`, `body`, `attachments`, `grams`(3글자 이상 한글 명사의 2글자 조각) |

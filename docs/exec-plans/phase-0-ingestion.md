@@ -51,9 +51,9 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] 스레드 복원(Conversation Index → 헤더 → 제목 보조), 가지와 파생 스레드
 - [x] 인용 분리(Outlook HTML 구조 + 한국어 규칙), 원본 매칭과 복원된 메일, 끼워 넣은 답변
 - [x] 메일별 OKF Markdown 생성
-- [ ] Outlook 범주(categories) 기록: 이름 있는 속성(Keywords)이라 이름-ID 대응표를 읽어야 한다. 읽음·플래그만 기록 중
+- [x] Outlook 범주(categories) 기록: COM은 목록의 `Categories` 열로 기록한다. PST는 pypff가 이름-ID 대응표의 항목을 내주지 않아 비워 둔다
 - [x] 실제 Outlook 시험 재확인: 새 샘플 201통, ground truth 일치, 시험이 띄운 Outlook이 끝난 뒤 종료됨
-- [ ] 회사 PC에서 COM 보안 경고 확인
+- [x] 회사 PC에서 COM 보안 경고 확인(경고 없이 COM 사용 가능)
 
 ## 5. 등재 판정과 판단 요청 ([등재](../product-specs/triage-spec.md), [판단](../product-specs/decision-request-spec.md))
 
@@ -110,5 +110,7 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 
 - [x] P0 기능별 명세의 수용 기준 테스트(32개: 자동 25, 옵트인 1, 회사 PC 수동 5, P0 범위 밖 1. 복합명사 검색 미충족은 2글자 조각 색인으로 해결)
 - [x] `ARCHITECTURE.md` → `overview/` 동기화, `AGENTS.md` 개요 재검토, `CHANGELOG.md`
+- [x] 오프라인 기간(3개월) 밖 메일을 `outside_offline_window`로 구분(받은 시각과 폴더의 가장 오래된 메일 비교, 수집 마이그레이션 v4)
+- [x] 대용량 성능 확인: 합성 메일 5만 통(LLM 없이 코드로 생성, `MAILMGR_TEST_SCALE=1`). 바뀐 것 없는 1시간 빌드 28초, 새 메일 50통 1시간 빌드 41초, 초기 구축의 LLM 밖 단계 합계 약 26분(정규화 4.7분, Markdown 9.7분, 색인 7.9분), 실제 KURE 39조각/초(5만 통 약 22분), 메모리 최대 0.7GiB(KURE 제외), DB 365MiB. 메일 해석 LLM은 샘플 통당 약 7초로 5만 통이면 약 4일이라 회사 PC 실측 뒤 정한다
 - [ ] 회사 PC 설치 시험([절차](2026-11-09-company-pc-install-test.md)): 설치, 실제 PST·Outlook 초기 구축, 하룻밤 정기 실행
 - [ ] 회사 메일 환경(Exchange Online) 확인: 기존 Outlook(확인), 캐시 모드 오프라인 유지 3개월(확인), COM 사용 가능·임시 보관함 쓰기 가능·폴더 이동 시 EntryID 바뀜·SearchKey 유지(확인), 캐시 기간 밖 메일의 사라짐 표시, Outlook 자동 실행과 대체 PST([참고](../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인))

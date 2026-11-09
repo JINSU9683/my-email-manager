@@ -70,8 +70,16 @@ def test_image_text_keyword_query_returns_each_owning_mail(store: Store, query: 
         ] == [1, 2]
 
 
-def test_removed_mailbox_copy_and_unregistered_pst_remain_searchable(store: Store) -> None:
-    """수집·초기 구축 수용 기준: 메일함 삭제나 PST 등록 해제 뒤에도 메일은 검색된다."""
+@pytest.mark.parametrize(
+    ("source_kind", "missing_status"),
+    [("pst", "removed_from_mailbox"), ("outlook", "outside_offline_window")],
+)
+def test_removed_mailbox_copy_and_unregistered_pst_remain_searchable(
+    store: Store,
+    source_kind: str,
+    missing_status: str,
+) -> None:
+    """메일함 삭제·오프라인 기간 밖·원천 등록 해제 뒤에도 검색되고 다시 임베딩하지 않는다."""
     bag = mail(
         "retained",
         subject="보관",
@@ -81,7 +89,10 @@ def test_removed_mailbox_copy_and_unregistered_pst_remain_searchable(store: Stor
         html="<p>절연저항 검토 자료입니다.</p>",
     )
     with store.batch() as conn:
-        conn.execute("INSERT INTO source(kind,path,display_name) VALUES ('pst','synthetic.pst','합성 PST')")
+        conn.execute(
+            "INSERT INTO source(kind,path,display_name) VALUES (?,'synthetic.pst','합성 원천')",
+            (source_kind,),
+        )
         cap = Capturer(conn, store.blobs)
         folder = cap.folder_id(1, "inbox", "받은 편지함")
         mid = put(cap, Scan(id=1, source_id=1, full=True), folder, bag)
@@ -97,7 +108,7 @@ def test_removed_mailbox_copy_and_unregistered_pst_remain_searchable(store: Stor
     with store.batch() as conn:
         Capturer(conn, store.blobs).finish_scan(Scan(id=2, source_id=1, full=True), [folder])
     run_index(runner)
-    assert store.writer.execute("SELECT status FROM mail_copy").fetchone()[0] == "removed_from_mailbox"
+    assert store.writer.execute("SELECT status FROM mail_copy").fetchone()[0] == missing_status
     assert hits(store, "절연저항") == [mid]
     with store.batch() as conn:
         unregister_source(conn, 1)

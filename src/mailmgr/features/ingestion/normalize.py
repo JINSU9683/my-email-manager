@@ -69,12 +69,84 @@ class Block:
     header: QuoteHeader | None = None
 
 
+class ThreadLookup:
+    """작업 실행 동안 고정된 원본 메타데이터. 메일마다 전체 표를 조회하지 않는다.
+
+    수집과 정규화는 한 작업 스레드에서 순서대로 돈다. 정규화가 추가·삭제하는 복원
+    메일은 이 목록에서 제외하며, 일시정지·실패 뒤에는 새 목록을 만든다.
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.rows = {
+            int(r["id"]): r
+            for r in conn.execute(
+                "SELECT id,conversation_index,internet_message_id,in_reply_to,references_header"
+                " FROM mail WHERE is_restored=0"
+            )
+        }
+        self.conversations: dict[str, list[int]] = {}
+        self.messages: dict[str, list[int]] = {}
+        self.replies: dict[str, list[int]] = {}
+        self.headers: list[tuple[int, str]] = []
+        self.has_restored = (
+            conn.execute("SELECT 1 FROM mail WHERE is_restored=1 LIMIT 1").fetchone() is not None
+        )
+        for mid, row in self.rows.items():
+            key = conversation_key(row["conversation_index"])
+            if key:
+                self.conversations.setdefault(key, []).append(mid)
+            if row["internet_message_id"]:
+                self.messages.setdefault(row["internet_message_id"], []).append(mid)
+            if row["in_reply_to"]:
+                self.replies.setdefault(row["in_reply_to"], []).append(mid)
+            header = row["references_header"]
+            if header:
+                self.headers.append((mid, header))
+                for ref in references(header):
+                    self.replies.setdefault(ref, []).append(mid)
+
+    def group(self, mail_id: int) -> set[int]:
+        group: set[int] = set()
+        todo = [mail_id]
+        while todo:
+            mid = todo.pop()
+            if mid in group:
+                continue
+            group.add(mid)
+            row = self.rows.get(mid)
+            if row is None:
+                continue
+            linked: list[int] = []
+            key = conversation_key(row["conversation_index"])
+            if key:
+                linked.extend(self.conversations.get(key, ()))
+            for ref in [row["in_reply_to"], *references(row["references_header"])]:
+                if ref:
+                    linked.extend(self.messages.get(ref.strip(), ()))
+            message_id = row["internet_message_id"]
+            if message_id:
+                linked.extend(self.replies.get(message_id, ()))
+                if references(message_id) != [message_id]:
+                    # 비표준 Message-ID도 종전 instr(References, Message-ID) 동작을 유지한다.
+                    linked.extend(m for m, header in self.headers if message_id in header)
+            todo.extend(m for m in linked if m not in group)
+        return group
+
+
 class Normalizer:
-    def __init__(self, conn: sqlite3.Connection, blobs: BlobStore, local_tz: tzinfo | None = None) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        blobs: BlobStore,
+        local_tz: tzinfo | None = None,
+        *,
+        lookup: ThreadLookup | None = None,
+    ) -> None:
         self.conn = conn
         self.blobs = blobs
         self.local_tz = local_tz
         self._new_text_cache: dict[int, str] = {}
+        self.lookup = lookup
 
     # --- 공개 -------------------------------------------------------------------------------
     def normalize(self, mail_id: int) -> None:
@@ -224,14 +296,24 @@ class Normalizer:
         if key is None or not seg.text.strip():
             return None
         best_id, best_score = None, 0.0
-        for r in self.conn.execute(
-            "SELECT id FROM mail WHERE is_restored = 0 AND id != ? AND substr(conversation_index, 13, 32) = ?"
-            " ORDER BY id",
-            (mail["id"], key),
-        ):
-            score = similarity(seg.text, self._new_text(int(r["id"])))
+        candidates = (
+            self.lookup.conversations.get(key, [])
+            if self.lookup is not None
+            else [
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT id FROM mail WHERE is_restored = 0 AND substr(conversation_index, 13, 32) = ?"
+                    " ORDER BY id",
+                    (key,),
+                )
+            ]
+        )
+        for mid in sorted(candidates):
+            if mid == mail["id"]:
+                continue
+            score = similarity(seg.text, self._new_text(mid))
             if score > best_score:
-                best_id, best_score = int(r["id"]), score
+                best_id, best_score = mid, score
         return best_id if best_score >= SIMILARITY_THRESHOLD else None
 
     def _new_text(self, mail_id: int) -> str:
@@ -274,6 +356,8 @@ class Normalizer:
             (h.subject, h.sender_name, h.sender_address, sent, key, now_utc()),
         )
         mail_id = _rowid(cur)
+        if self.lookup is not None:
+            self.lookup.has_restored = True
         self.conn.execute(
             "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
             " VALUES (?, 'quote', ?, ?, ?)",
@@ -305,6 +389,8 @@ class Normalizer:
     def _adopt_restored(self, mail: sqlite3.Row) -> None:
         """늦게 들어온 원본: 이 메일과 머리가 맞는 복원된 메일을 이 메일로 바꾼다."""
         if mail["sent_at"] is None:
+            return
+        if self.lookup is not None and not self.lookup.has_restored:
             return
         rows = self.conn.execute(
             "SELECT id, subject FROM mail WHERE is_restored = 1 AND sent_at IS NOT NULL"
@@ -449,6 +535,8 @@ class Normalizer:
 
     def _group(self, mail_id: int) -> set[int]:
         """이어진 대화 묶음: 같은 대화 키, In-Reply-To·References로 이어진 메일(복원된 메일 제외)."""
+        if self.lookup is not None:
+            return self.lookup.group(mail_id)
         group: set[int] = set()
         todo = [mail_id]
         while todo:
@@ -635,10 +723,16 @@ class NormalizeJob:
         self.blobs = blobs
         self.batch_size = batch_size
         self.local_tz = local_tz
+        self._normalizer: Normalizer | None = None
+
+    def finish(self) -> None:
+        self._normalizer = None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         before = cursor_of(ctx.conn, SUBSCRIBER)
-        norm = Normalizer(ctx.conn, self.blobs, self.local_tz)
+        if self._normalizer is None:
+            self._normalizer = Normalizer(ctx.conn, self.blobs, self.local_tz, lookup=ThreadLookup(ctx.conn))
+        norm = self._normalizer
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("normalize", str(cursor or ""), self.batch_size)
             for ref in refs:

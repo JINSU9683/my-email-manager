@@ -4,11 +4,11 @@ import json
 
 import pytest
 
-from mailmgr.app.assembly import pin_embedding
+from mailmgr.app.assembly import MIGRATIONS, pin_embedding
 from mailmgr.core.embedding import ModelMismatch
 from mailmgr.core.jobs import BatchContext, JobState
 from mailmgr.core.store import Store
-from mailmgr.features.search.adapters.kiwi import KiwiTokenizer
+from mailmgr.features.search.adapters.kiwi import KiwiTokenizer, default_tokenizer
 from mailmgr.features.search.service import INDEX, chunk_text
 from mailmgr.features.triage.service import set_override
 
@@ -44,6 +44,62 @@ def test_eligible_restored_short_and_excluded(store: Store) -> None:
     before = len(fake.calls)
     run_index(runner)
     assert len(fake.calls) == before
+
+
+def test_raw_input_summary_skips_kiwi_and_limits_analysis_to_changed_mail(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1, body="첫 번째 메일의 본문에 고유한 단어를 넣었습니다.")
+        for mid in range(2, 11):
+            add_mail(conn, mid, body=f"두 번째 메일 {mid}의 본문에 별도의 문장을 넣었습니다.")
+    tokenizer = default_tokenizer()
+    original = tokenizer.analyze
+    analyzed: list[str] = []
+
+    def observe(text: str, *, attachment: bool = False):
+        analyzed.append(text)
+        return original(text, attachment=attachment)
+
+    monkeypatch.setattr(tokenizer, "analyze", observe)
+    fake = FakeEmbedding()
+    runner, _ = indexer(store, fake)
+    run_index(runner)
+    analyzed.clear()
+    calls = len(fake.calls)
+    run_index(runner)
+    assert analyzed == []
+    assert len(fake.calls) == calls
+
+    with store.batch() as conn:
+        conn.execute(
+            "UPDATE mail_body SET new_body_md=? WHERE mail_id=1",
+            ("수정된 본문에 회의 결과와 예산 변경 사항을 자세히 정리했습니다.",),
+        )
+    analyzed.clear()
+    run_index(runner)
+    assert "수정된 본문에 회의 결과와 예산 변경 사항을 자세히 정리했습니다." in analyzed
+    assert not any(text.startswith("두 번째 메일") for text in analyzed)
+    assert len(fake.calls) == calls + 1
+
+
+def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
+    store = Store(tmp_path / "v3-store")
+    try:
+        store.migrate([m for m in MIGRATIONS if m.namespace != "search" or m.version <= 3])
+        with store.batch() as conn:
+            add_mail(conn, 1)
+        fake = FakeEmbedding()
+        runner, _ = indexer(store, fake)
+        run_index(runner)
+        calls = len(fake.calls)
+        assert store.migrate(MIGRATIONS) == [("search", 4)]
+        run_index(runner)
+        assert len(fake.calls) == calls
+        value = store.writer.execute("SELECT raw_input_hash FROM index_source").fetchone()[0]
+        assert len(value) == 64
+    finally:
+        store.close()
 
 
 def test_metadata_change_does_not_recreate_vectors_or_fts(store: Store) -> None:

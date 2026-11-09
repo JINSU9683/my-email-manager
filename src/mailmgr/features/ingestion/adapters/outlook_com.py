@@ -1,6 +1,6 @@
-"""Outlook COM 어댑터: 목록은 `Folder.GetTable`(열 4개), 원본은 `SaveAs(.msg)`(수집 설계 문서 "COM 어댑터").
+"""Outlook COM 어댑터: 목록은 `Folder.GetTable`(열 6개), 원본은 `SaveAs(.msg)`(수집 설계 문서 "COM 어댑터").
 
-- 목록에는 본문을 읽지 않는다. EntryID, SearchKey, Message-ID, 마지막 수정 시각만 받는다.
+- 목록에는 본문을 읽지 않는다. 식별자·수정 시각·받은 시각·범주만 받는다.
 - 증분 필터의 시각은 UTC로 넣는다. 현지 시각을 넣으면 9시간 어긋난다(PoC-3).
 - `.msg`는 임시 폴더에 저장해 읽은 뒤 바로 지운다.
 """
@@ -24,6 +24,11 @@ PT = "http://schemas.microsoft.com/mapi/proptag/"
 COL_SEARCH_KEY = PT + "0x300B0102"
 COL_MESSAGE_ID = PT + "0x1035001F"
 COL_LAST_MOD = PT + "0x30080040"
+# ReceivedTime과 같은 속성. Table의 namespace 시각은 UTC이며 내장 이름은 현지 시각이다.
+# https://learn.microsoft.com/en-us/office/client-developer/outlook/pia/
+# how-to-filter-and-display-multivalued-properties-when-enumerating-items-in-a-folder
+COL_RECEIVED = PT + "0x0E060040"
+COL_CATEGORIES = "Categories"  # 내장 이름으로 받으면 쉼표로 구분한 문자열이다.
 OL_USER_ITEMS = 0
 OL_MSG_UNICODE = 9
 OL_FOLDER_INBOX = 6
@@ -105,7 +110,7 @@ class OutlookMailbox:
         table = com_retry(lambda: f.GetTable(flt, OL_USER_ITEMS))
         cols = table.Columns
         cols.RemoveAll()
-        for c in ("EntryID", COL_SEARCH_KEY, COL_MESSAGE_ID, COL_LAST_MOD):
+        for c in ("EntryID", COL_SEARCH_KEY, COL_MESSAGE_ID, COL_LAST_MOD, COL_RECEIVED, COL_CATEGORIES):
             cols.Add(c)
         while not table.EndOfTable:
             r = table.GetNextRow()
@@ -117,6 +122,8 @@ class OutlookMailbox:
                 search_key=search_key.lower() if search_key else None,
                 message_id=(r.Item(3) or None),
                 last_modified=_iso(r.Item(4)),
+                received_at=_iso(r.Item(5)),
+                categories=r.Item(6) or None,
             )
 
     def fetch(self, ref: CopyRef, folder: ComFolder) -> Captured:
