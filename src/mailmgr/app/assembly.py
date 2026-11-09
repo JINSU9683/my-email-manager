@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from mailmgr.app.config import Settings
+from mailmgr.app.interpretation import WINDOW_KEY, load_window
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.core.embedding import LocalEmbedding, check_model
 from mailmgr.core.jobs import GpuLease, JobHandler
@@ -36,6 +37,7 @@ from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.interpretation.adapters.ollama import unload, unload_all
 from mailmgr.features.interpretation.domain.rules import DESCRIPTION_SYSTEM_PROMPT, MAIL_SYSTEM_PROMPT
+from mailmgr.features.interpretation.recent import RECENT, RecentJob
 from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
 from mailmgr.features.interpretation.service import (
     DESCRIPTION_STAGE,
@@ -91,6 +93,10 @@ def open_store(data_dir: Path) -> Store:
     store.migrate(MIGRATIONS)
     with store.batch() as conn:
         ensure_default_llm(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO setting(key,value) VALUES (?,?)",
+            (WINDOW_KEY, json.dumps({"start": "02:00", "end": "07:00"})),
+        )
     return store
 
 
@@ -186,13 +192,22 @@ def handlers(store: Store, settings: Settings, llm: LlmGateway | None) -> Mappin
     def acquire_ollama() -> None:
         lease.acquire("ollama")
 
-    # 무거운 작업: 파일 해석 → interpretation.mails → 메일 Markdown → search.index.
+    # 무거운 작업: 최근 메일 묶음의 파일·메일 해석 → 메일 Markdown → 검색 색인.
     return {
         NORMALIZE: NormalizeJob(store.blobs),
         TRIAGE: TriageJob(gateway_classifier(llm, acquire_ollama) if llm is not None else None),
         EXTRACT: ExtractJob(store.blobs, current_state),
         FILES: FilesJob(store.blobs, current_state, llm, release_model, acquire=acquire_ollama),
         MAILS: MailsJob(settings.data_dir / "okf", current_state, llm, release_model, acquire=acquire_ollama),
+        RECENT: RecentJob(
+            store.blobs,
+            settings.data_dir / "okf",
+            current_state,
+            llm,
+            release_model,
+            window=load_window(store.writer),
+            acquire=acquire_ollama,
+        ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",
             triage_state=current_state,

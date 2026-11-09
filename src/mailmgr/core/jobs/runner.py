@@ -74,11 +74,12 @@ class BatchContext:
         )
 
     def resolve(self, stage: str, item_ref: str) -> None:
-        """같은 작업 종류의 해당 항목 실패를 해결한다. 기능 모듈은 작업 표에 직접 쓰지 않는다."""
+        """같은 종류 또는 명시한 재시도 원본의 실패를 해결한다. 기능은 작업 표에 직접 쓰지 않는다."""
         self.conn.execute(
             "UPDATE job_failure SET resolved=1 WHERE stage=? AND item_ref=? AND resolved=0"
-            " AND job_id IN (SELECT id FROM job WHERE kind=(SELECT kind FROM job WHERE id=?))",
-            (stage, item_ref, self.job_id),
+            " AND (job_id IN (SELECT id FROM job WHERE kind=(SELECT kind FROM job WHERE id=?))"
+            " OR job_id=?)",
+            (stage, item_ref, self.job_id, self.params.get("retry_job_id")),
         )
 
     def failed_items(self, stage: str, after: str, limit: int) -> list[str]:

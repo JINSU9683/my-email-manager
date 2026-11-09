@@ -9,7 +9,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from mailmgr.app.assembly import gateway, notify_decisions
 from mailmgr.app.build.dialogs import browse_pst
@@ -20,6 +20,7 @@ from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.worker import BuildWorker, enqueue, resume
 from mailmgr.app.config import Settings
+from mailmgr.app.interpretation import WINDOW_KEY, backlog, load_window
 from mailmgr.core.llm import (
     DataClass,
     Endpoint,
@@ -30,6 +31,9 @@ from mailmgr.core.llm import (
 )
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.sources import unregister_source
+from mailmgr.features.interpretation.domain.window import InterpretationWindow
+from mailmgr.features.interpretation.recent import RECENT
+from mailmgr.features.interpretation.service import FILES, MAILS
 
 
 def get_setting(store: Store, key: str) -> Any:
@@ -112,6 +116,16 @@ class ScheduleIn(BaseModel):
 
 class FallbackIn(BaseModel):
     enabled: bool
+
+
+class WindowIn(BaseModel):
+    start: str
+    end: str
+
+    @model_validator(mode="after")
+    def valid_window(self) -> WindowIn:
+        InterpretationWindow(self.start, self.end)
+        return self
 
 
 def build_status(store: Store, bid: int) -> dict[str, Any]:
@@ -315,6 +329,7 @@ def make_router(
     async def sources() -> dict[str, Any]:
         fallback = get_setting(get_store(), "sync.fallback_pst") or []
         return {
+            "interpretation": backlog(get_store().writer),
             "items": [
                 dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
                 for row in get_store().writer.execute(
@@ -323,8 +338,24 @@ def make_router(
                     " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1) AS folder_count"
                     " FROM source s ORDER BY s.id"
                 )
-            ]
+            ],
         }
+
+    @r.get("/settings/interpretation-window")
+    async def interpretation_window() -> dict[str, str]:
+        window = load_window(get_store().writer)
+        return {"start": window.start, "end": window.end}
+
+    @r.post("/settings/interpretation-window")
+    async def save_interpretation_window(body: WindowIn) -> dict[str, str]:
+        require_idle(get_store())
+
+        def update(store: Store) -> None:
+            require_idle(store)
+            set_setting(store, WINDOW_KEY, body.model_dump())
+
+        await asyncio.wrap_future(get_worker().execute(update))
+        return body.model_dump()
 
     @r.post("/sources/{source_id}/fallback")
     async def fallback_source(source_id: int, body: FallbackIn) -> dict[str, str]:
@@ -536,7 +567,7 @@ def make_router(
         build = build_status(store, bid)
         if build["state"] not in {"done", "failed"}:
             raise HTTPException(409, "빌드가 끝난 뒤 다시 시도하세요")
-        steps = []
+        steps: list[tuple[str, dict[str, Any]]] = []
         for step in store.writer.execute("SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)):
             if body.step_id is not None and step["id"] != body.step_id:
                 continue
@@ -545,7 +576,11 @@ def make_router(
             ).fetchone():
                 params = json.loads(step["params"])
                 params.update(retry_failed=True, retry_job_id=step["job_id"])
-                steps.append((step["kind"], params))
+                if step["kind"] == RECENT:
+                    # 합친 단계도 실패 재시도는 기존 두 핸들러로 처리하며 시간대를 무시한다.
+                    steps.extend((kind, params) for kind in (FILES, MAILS))
+                else:
+                    steps.append((step["kind"], params))
         if not steps:
             if build["state"] == "failed":
                 get_worker().clear_pause(bid)

@@ -23,8 +23,7 @@ PIPELINE = (
     "ingestion.normalize",
     "triage.classify",
     "attachments.extract",
-    "interpretation.files",
-    "interpretation.mails",
+    "interpretation.recent",
     "ingestion.okf_render",
     "search.index",
 )
@@ -246,6 +245,17 @@ class BuildWorker:
                         with store.batch() as conn:
                             conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
                     state = runner.run(jid, stop_requested=lambda: self._boundary(store, bid))
+                    if step["kind"] == "interpretation.recent":
+                        with store.batch() as conn:
+                            checkpoint = conn.execute(
+                                "SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)
+                            ).fetchone()
+                            result = (json.loads(checkpoint[0]) or {}) if checkpoint else {}
+                            result.pop("after", None)
+                            conn.execute(
+                                "UPDATE build_step SET result=? WHERE id=?",
+                                (json.dumps(result), step["id"]),
+                            )
                 if state == JobState.PAUSED:
                     self._paused(store, bid)
                     return True

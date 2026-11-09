@@ -43,3 +43,20 @@ CREATE TABLE file_relation (
 """,
     )
 ]
+
+# 스캔 비전과 첨부 설명을 별도 항목으로 이어 처리한다. 시간대가 끝나도 쪽을 다시 읽지 않는다.
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=2,
+        sql="""
+CREATE TABLE scan_reading (
+ blob_hash TEXT PRIMARY KEY,
+ status TEXT NOT NULL CHECK (status IN ('done', 'refused', 'failed')),
+ scan_text TEXT NOT NULL DEFAULT '', model TEXT,
+ ai_run_id INTEGER REFERENCES ai_run(id), attempts INTEGER NOT NULL DEFAULT 1,
+ created_at TEXT NOT NULL
+);
+""",
+    )
+)

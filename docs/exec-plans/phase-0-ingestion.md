@@ -111,6 +111,6 @@ P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행�
 - [x] P0 기능별 명세의 수용 기준 테스트(32개: 자동 25, 옵트인 1, 회사 PC 수동 5, P0 범위 밖 1. 복합명사 검색 미충족은 2글자 조각 색인으로 해결)
 - [x] `ARCHITECTURE.md` → `overview/` 동기화, `AGENTS.md` 개요 재검토, `CHANGELOG.md`
 - [x] 오프라인 기간(3개월) 밖 메일을 `outside_offline_window`로 구분(받은 시각과 폴더의 가장 오래된 메일 비교, 수집 마이그레이션 v4)
-- [x] 대용량 성능 확인: 합성 메일 5만 통(LLM 없이 코드로 생성, `MAILMGR_TEST_SCALE=1`). 바뀐 것 없는 1시간 빌드 28초, 새 메일 50통 1시간 빌드 41초, 초기 구축의 LLM 밖 단계 합계 약 26분(정규화 4.7분, Markdown 9.7분, 색인 7.9분), 실제 KURE 39조각/초(5만 통 약 22분), 메모리 최대 0.7GiB(KURE 제외), DB 365MiB. 메일 해석 LLM은 샘플 통당 약 7초로 5만 통이면 약 4일이라 회사 PC 실측 뒤 정한다
+- [x] 대용량 성능 확인: 합성 메일 5만 통(LLM 없이 코드로 생성, `MAILMGR_TEST_SCALE=1`). 바뀐 것 없는 1시간 빌드 28초, 새 메일 50통 1시간 빌드 41초, 초기 구축의 LLM 밖 단계 합계 약 26분(정규화 4.7분, Markdown 9.7분, 색인 7.9분), 실제 KURE 39조각/초(5만 통 약 22분), 메모리 최대 0.7GiB(KURE 제외), DB 365MiB. 메일 해석 LLM은 샘플 통당 약 7초로 5만 통이면 약 4일이라 해석 시간대(기본 02:00~07:00)에 최근 메일부터 며칠에 걸쳐 하도록 바꿨다
 - [ ] 회사 PC 설치 시험([절차](2026-11-09-company-pc-install-test.md)): 설치, 실제 PST·Outlook 초기 구축, 하룻밤 정기 실행
 - [ ] 회사 메일 환경(Exchange Online) 확인: 기존 Outlook(확인), 캐시 모드 오프라인 유지 3개월(확인), COM 사용 가능·임시 보관함 쓰기 가능·폴더 이동 시 EntryID 바뀜·SearchKey 유지(확인), 캐시 기간 밖 메일의 사라짐 표시, Outlook 자동 실행과 대체 PST([참고](../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인))

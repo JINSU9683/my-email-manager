@@ -87,6 +87,7 @@ run.lock                # 작업 실행권 잠금 파일
 | `triage_result` | triage | 규칙·LLM·상속 판정 | `mail_id`, `state`(indexed·record_only·excluded), `decided_by`(rule·llm·thread_inherit·default), `rule_id`, `confidence`, `reason`, `ai_run_id` |
 | `image_text` | interpretation | 이미지 설명(해시 단위, 장식 이미지는 없음) | `blob_hash`, `status`(done·refused·failed), `text_md`(그림 속 글자), `description`(내용), `method`(vlm·ocr), `model`, `ai_run_id`, `attempts` |
 | `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |
+| `scan_reading` | interpretation | 스캔 PDF를 비전 모델로 읽은 중간 결과(해시 단위). 해석 시간대가 끝나 첨부 설명 전에 멈춰도 다음 날 쪽을 다시 읽지 않게 한다 | `blob_hash`, `status`(done·refused·failed), `scan_text`, `model`, `ai_run_id`, `attempts` |
 | `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
 | `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
@@ -116,7 +117,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_request` | triage | 판단 요청(묶는 기준인 보낸 사람 주소, 질문, 기본값, 상태 open·answered·expired, 처음 보여 준 시각, 만료 시각) |
 | `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
-| `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다 |
+| `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다. 해석 시간대는 `interpretation.window` |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |

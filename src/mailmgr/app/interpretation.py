@@ -1,0 +1,39 @@
+"""앱 소유 해석 설정과 내용 없는 잔여량·처리 속도 조회."""
+
+import json
+import math
+import sqlite3
+from typing import Any
+
+from mailmgr.features.interpretation.domain.window import InterpretationWindow
+from mailmgr.features.interpretation.recent import pending_mails
+from mailmgr.features.triage.service import current_state
+
+WINDOW_KEY = "interpretation.window"
+
+
+def load_window(conn: sqlite3.Connection) -> InterpretationWindow:
+    row = conn.execute("SELECT value FROM setting WHERE key=?", (WINDOW_KEY,)).fetchone()
+    return InterpretationWindow(**json.loads(row[0])) if row else InterpretationWindow()
+
+
+def backlog(conn: sqlite3.Connection) -> dict[str, Any]:
+    remaining = len(pending_mails(conn, current_state))
+    speed = None
+    # 0통 처리하고 미룬 실행은 이전의 실제 측정값을 지우지 않는다.
+    for row in conn.execute(
+        "SELECT result FROM build_step WHERE kind='interpretation.recent'"
+        " AND result IS NOT NULL ORDER BY id DESC"
+    ):
+        result = json.loads(row[0])
+        count, elapsed = result.get("processed_mails", 0), result.get("elapsed_seconds", 0)
+        if count > 0 and elapsed > 0:
+            speed = elapsed / count
+            break
+    return {
+        "remaining_mails": remaining,
+        "seconds_per_mail": speed,
+        "estimated_days": math.ceil(remaining * speed / load_window(conn).daily_seconds)
+        if speed is not None
+        else None,
+    }

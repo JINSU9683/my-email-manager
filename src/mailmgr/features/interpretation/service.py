@@ -168,10 +168,17 @@ class FilesJob:
         self.loaded: str | None = None
         self.acquire = acquire
 
-    def pending(self, conn: sqlite3.Connection, limit: int) -> list[tuple[str, str]]:
+    def pending(
+        self, conn: sqlite3.Connection, limit: int, mail_ids: Sequence[int] | None = None
+    ) -> list[tuple[str, str]]:
         if self.gateway is None:
             return []
-        eligible = eligible_hashes(conn, self.mail_state)
+        refs = (
+            [ref for mid in mail_ids for ref in mail_files(conn, mid, "")] if mail_ids is not None else None
+        )
+        eligible = (
+            {ref.blob_hash for ref in refs} if refs is not None else eligible_hashes(conn, self.mail_state)
+        )
         result: list[tuple[str, str]] = []
         for r in conn.execute(
             "SELECT i.blob_hash FROM image i LEFT JOIN image_text t ON t.blob_hash = i.blob_hash"
@@ -179,15 +186,29 @@ class FilesJob:
         ):
             if r[0] in eligible:
                 result.append(("image", str(r[0])))
-        attachments = {
-            ref.blob_hash
-            for r in conn.execute("SELECT id FROM mail WHERE is_restored = 0")
-            if self.mail_state(conn, int(r[0])) in ELIGIBLE
-            for ref in mail_files(conn, int(r[0]), "")
-            if ref.kind == "attachment"
-        }
+        attachments = (
+            {ref.blob_hash for ref in refs if ref.kind == "attachment"}
+            if refs is not None
+            else {
+                ref.blob_hash
+                for r in conn.execute("SELECT id FROM mail WHERE is_restored = 0")
+                if self.mail_state(conn, int(r[0])) in ELIGIBLE
+                for ref in mail_files(conn, int(r[0]), "")
+                if ref.kind == "attachment"
+            }
+        )
+        scans: list[tuple[str, str]] = []
+        descriptions: list[tuple[str, str]] = []
         for h in sorted(attachments):
             if conn.execute("SELECT 1 FROM attachment_interpretation WHERE blob_hash = ?", (h,)).fetchone():
+                continue
+            raw = conn.execute("SELECT status FROM attachment_text WHERE blob_hash=?", (h,)).fetchone()
+            if (
+                raw
+                and raw[0] == "no_text_layer"
+                and not conn.execute("SELECT 1 FROM scan_reading WHERE blob_hash=?", (h,)).fetchone()
+            ):
+                scans.append(("scan", h))
                 continue
             image = conn.execute("SELECT * FROM image WHERE blob_hash = ?", (h,)).fetchone()
             if (
@@ -197,8 +218,8 @@ class FilesJob:
                 and not conn.execute("SELECT 1 FROM image_text WHERE blob_hash = ?", (h,)).fetchone()
             ):
                 continue
-            result.append(("attachment", h))
-        return result[:limit]
+            descriptions.append(("attachment", h))
+        return (result + scans + descriptions)[:limit]
 
     def _switch(self, conn: sqlite3.Connection, stage: str | None) -> None:
         if stage is not None and self.acquire:
@@ -222,33 +243,46 @@ class FilesJob:
         else:
             items = self.pending(ctx.conn, self.batch_size)
         for kind, h in items:
-            table = "image_text" if kind == "image" else "attachment_interpretation"
             ref = f"{kind}:{h}"
-            if ctx.params.get("retry_failed"):
-                ctx.conn.execute(f"DELETE FROM {table} WHERE blob_hash=? AND status!='done'", (h,))  # noqa: S608
-            try:
-                if kind == "image":
-                    self._image(ctx.conn, h)
-                else:
-                    self._attachment(ctx.conn, h)
-            except LlmUnavailable:
-                raise  # 연결 문제는 항목 실패가 아니다. 작업을 멈추고 다음 실행에서 다시 고른다.
-            except Exception:
-                # 게이트웨이는 시도 기록을 이미 썼을 수 있으므로 savepoint로 되돌리지 않는다.
-                table = "image_text" if kind == "image" else "attachment_interpretation"
-                ctx.conn.execute(
-                    f"INSERT OR IGNORE INTO {table} (blob_hash, status, created_at) VALUES (?, 'failed', ?)",  # noqa: S608 - constant table names
-                    (h, now_utc()),
-                )
-            status = ctx.conn.execute(f"SELECT status FROM {table} WHERE blob_hash=?", (h,)).fetchone()  # noqa: S608
-            if status and status[0] == "done":
-                ctx.resolve(FILES, ref)
-            else:
-                ctx.record_failure(FILES, ref, "파일 해석 실패 또는 모델 거부")
+            self.process_item(ctx, kind, h)
             seen.append(ref)
         if not items:
             self._switch(ctx.conn, None)
         return BatchResult(seen if ctx.params.get("retry_failed") else None, len(items), not items)
+
+    def process_item(self, ctx: BatchContext, kind: str, h: str) -> None:
+        """합친 해석 단계와 실패 재시도가 같은 항목 처리·실패 기록을 사용한다."""
+        table = {"image": "image_text", "scan": "scan_reading", "attachment": "attachment_interpretation"}[
+            kind
+        ]
+        ref = f"{'attachment' if kind == 'scan' else kind}:{h}"
+        if ctx.params.get("retry_failed"):
+            ctx.conn.execute(f"DELETE FROM {table} WHERE blob_hash=? AND status!='done'", (h,))  # noqa: S608
+            if kind == "attachment":
+                ctx.conn.execute("DELETE FROM scan_reading WHERE blob_hash=? AND status!='done'", (h,))
+        try:
+            if kind == "image":
+                self._image(ctx.conn, h)
+            elif kind == "scan":
+                self._scan(ctx.conn, h)
+            else:
+                self._attachment(ctx.conn, h)
+        except LlmUnavailable:
+            raise
+        except Exception:
+            # 게이트웨이의 시도 기록도 보존한다.
+            ctx.conn.execute(
+                f"INSERT OR IGNORE INTO {table} (blob_hash, status, created_at) VALUES (?, 'failed', ?)",  # noqa: S608
+                (h, now_utc()),
+            )
+        status = ctx.conn.execute(f"SELECT status FROM {table} WHERE blob_hash=?", (h,)).fetchone()  # noqa: S608
+        if status and status[0] == "done":
+            if kind != "scan":
+                ctx.resolve(FILES, ref)
+        else:
+            if kind == "scan":
+                self._failed_scan(ctx.conn, h)
+            ctx.record_failure(FILES, ref, "파일 해석 실패 또는 모델 거부")
 
     def _image(self, conn: sqlite3.Connection, h: str) -> None:
         if self.gateway is None:
@@ -279,18 +313,14 @@ class FilesJob:
         text, scan, attempts = raw["text_md"] if raw else "", "", 0
         scan_model = None
         if raw and raw["status"] == "no_text_layer":
-            self._switch(conn, VISION_STAGE)
-            parts: list[str] = []
-            for n, png in enumerate(scan_pages(self.blobs.read(h)), 1):
-                result = gateway_vision(self.gateway, conn, png)
-                scan_model = result.model
-                attempts += result.attempts
-                if result.status != "done":
-                    self._save_attachment(conn, h, result, "", "\n\n".join(parts), attempts, scan_model)
-                    return
-                reading = parse_vision_reply(result.text)
-                parts.append(f"<!-- {n}쪽 -->\n{reading.text_md}")
-            scan = "\n\n".join(parts)
+            cached = conn.execute("SELECT * FROM scan_reading WHERE blob_hash=?", (h,)).fetchone()
+            if cached is None:
+                self._scan(conn, h)
+                cached = conn.execute("SELECT * FROM scan_reading WHERE blob_hash=?", (h,)).fetchone()
+            if cached["status"] != "done":
+                self._failed_scan(conn, h)
+                return
+            scan, scan_model, attempts = cached["scan_text"], cached["model"], cached["attempts"]
             text = scan
         elif image:
             if image["status"] != "done":
@@ -321,6 +351,36 @@ class FilesJob:
             scan,
             attempts + result.attempts,
             scan_model,
+        )
+
+    def _scan(self, conn: sqlite3.Connection, h: str) -> None:
+        if self.gateway is None:
+            return
+        self._switch(conn, VISION_STAGE)
+        parts: list[str] = []
+        attempts, status, model, run_id = 0, "done", None, None
+        for n, png in enumerate(scan_pages(self.blobs.read(h)), 1):
+            result = gateway_vision(self.gateway, conn, png)
+            model, run_id, status = result.model, result.ai_run_id, result.status
+            attempts += result.attempts
+            if status != "done":
+                break
+            reading = parse_vision_reply(result.text)
+            parts.append(f"<!-- {n}쪽 -->\n{reading.text_md}")
+        conn.execute(
+            "INSERT INTO scan_reading(blob_hash,status,scan_text,model,ai_run_id,attempts,created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (h, status, "\n\n".join(parts), model, run_id, attempts, now_utc()),
+        )
+
+    @staticmethod
+    def _failed_scan(conn: sqlite3.Connection, h: str) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO attachment_interpretation"
+            " (blob_hash,status,scan_text,scan_model,model,ai_run_id,attempts,created_at)"
+            " SELECT blob_hash,status,scan_text,model,model,ai_run_id,attempts,created_at"
+            " FROM scan_reading WHERE blob_hash=? AND status!='done'",
+            (h,),
         )
 
     @staticmethod
@@ -479,24 +539,7 @@ class MailsJob:
                 break
         try:
             for value in inputs:
-                try:
-                    self._interpret(ctx.conn, value)
-                except LlmUnavailable:
-                    raise
-                except Exception:
-                    ctx.conn.execute(
-                        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
-                        " VALUES (?,'failed','(해석 실패)','llm',?) ON CONFLICT(mail_id) DO UPDATE SET"
-                        " status='failed',input_hash=excluded.input_hash",
-                        (value.mid, value.input_hash),
-                    )
-                status = ctx.conn.execute(
-                    "SELECT status FROM mail_interpretation WHERE mail_id=?", (value.mid,)
-                ).fetchone()[0]
-                if status == "done":
-                    ctx.resolve(MAILS, f"mail:{value.mid}")
-                else:
-                    ctx.record_failure(MAILS, f"mail:{value.mid}", "메일 해석 실패")
+                self.process_item(ctx, value)
                 seen.append(value.mid)
                 writer.render(value.mid)
                 publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": value.mid})
@@ -507,6 +550,26 @@ class MailsJob:
             writer.indexes()
         self._after = after
         return BatchResult(seen if ctx.params.get("retry_failed") else None, len(inputs), not inputs)
+
+    def process_item(self, ctx: BatchContext, value: MailInput) -> None:
+        try:
+            self._interpret(ctx.conn, value)
+        except LlmUnavailable:
+            raise
+        except Exception:
+            ctx.conn.execute(
+                "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+                " VALUES (?,'failed','(해석 실패)','llm',?) ON CONFLICT(mail_id) DO UPDATE SET"
+                " status='failed',input_hash=excluded.input_hash",
+                (value.mid, value.input_hash),
+            )
+        status = ctx.conn.execute(
+            "SELECT status FROM mail_interpretation WHERE mail_id=?", (value.mid,)
+        ).fetchone()[0]
+        if status == "done":
+            ctx.resolve(MAILS, f"mail:{value.mid}")
+        else:
+            ctx.record_failure(MAILS, f"mail:{value.mid}", "메일 해석 실패")
 
     def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:
         method, summary = summary_rule(value.body, value.state)
@@ -568,7 +631,7 @@ class MailsJob:
 def retry(conn: sqlite3.Connection, hashes: Sequence[str] = (), mail_ids: Sequence[int] = ()) -> int:
     count = 0
     for h in hashes:
-        for table in ("image_text", "attachment_interpretation"):
+        for table in ("image_text", "attachment_interpretation", "scan_reading"):
             count += conn.execute(
                 f"DELETE FROM {table} WHERE blob_hash = ? AND status != 'done'",  # noqa: S608 - 상수 목록
                 (h,),
