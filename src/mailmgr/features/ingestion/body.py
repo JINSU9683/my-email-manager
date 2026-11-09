@@ -1,12 +1,14 @@
 """본문 추출: 속성 묶음에서 HTML 또는 텍스트 본문을 꺼낸다(수집 설계 문서 "본문 추출").
 
-순서: HTML 본문 → 압축 RTF(캡슐화 HTML·텍스트는 RTFDE) → 순수 RTF(striprtf, cp949) → 텍스트 본문.
+순서: HTML 본문 → 압축 RTF(캡슐화 HTML은 빠른 경로 `rtf_fast`, 모르는 구조와 캡슐화 텍스트는 RTFDE)
+→ 순수 RTF(striprtf, cp949) → 텍스트 본문.
 순수 RTF의 그림(`\\pict`)은 첨부 목록에 없을 수 있으므로 꺼내서 돌려준다(PoC-1).
 """
 
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 import compressed_rtf  # type: ignore[import-untyped]
@@ -16,6 +18,7 @@ from RTFDE.deencapsulate import DeEncapsulator  # type: ignore[import-untyped]
 from striprtf.striprtf import rtf_to_text
 
 from mailmgr.core.markdown import md_table
+from mailmgr.features.ingestion import rtf_fast
 from mailmgr.features.ingestion.domain.props import (
     PR_BODY,
     PR_HTML,
@@ -110,10 +113,17 @@ def _decode(data: bytes, codec: str) -> str:
 
 def _from_rtf(raw: bytes) -> Body | None:
     try:
-        rtf = compressed_rtf.decompress(raw)
-    except Exception:  # 압축이 깨졌으면 다음 수단(텍스트 본문)으로 넘어간다
-        return None
+        rtf = rtf_fast.decompress(raw)
+    except Exception:
+        try:
+            rtf = compressed_rtf.decompress(raw)
+        except Exception:  # 압축이 깨졌으면 다음 수단(텍스트 본문)으로 넘어간다
+            return None
     head = rtf[:1024]
+    if b"\\fromhtml" in head:
+        # 빠른 경로가 모르는 구조면 RTFDE로 넘어간다(결과는 RTFDE와 같아야 한다: 샘플 전체 비교 시험).
+        with suppress(rtf_fast.Unsupported):
+            return Body("rtf_html", html=rtf_fast.deencapsulate_html(rtf))
     if b"\\fromhtml" in head or b"\\fromtext" in head:
         de = _CachedDeEncapsulator(rtf)
         de.deencapsulate()
@@ -273,21 +283,20 @@ def _take_picts(rtf: str) -> tuple[str, list[bytes]]:
     return "".join(out), picts
 
 
+_GROUP_MARK = re.compile(r"\.|[{}]", re.S)
+
+
 def _group_end(rtf: str, start: int) -> int:
+    """`start`의 `{`와 짝인 `}` 다음 위치. 그림 16진 데이터가 길어 글자 하나씩 훑지 않고 괄호만 건너뛴다."""
     depth = 0
-    i = start
-    while i < len(rtf):
-        c = rtf[i]
-        if c == "\\":
-            i += 2
-            continue
+    for m in _GROUP_MARK.finditer(rtf, start):
+        c = m.group()
         if c == "{":
             depth += 1
         elif c == "}":
             depth -= 1
             if depth == 0:
-                return i + 1
-        i += 1
+                return m.end()
     return len(rtf)
 
 

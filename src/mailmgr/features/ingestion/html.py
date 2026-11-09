@@ -1,13 +1,12 @@
 """HTML 본문 정리, 인용 분리(HTML 구조 규칙), Markdown 변환(수집 설계 문서 2·4절).
 
 - BeautifulSoup(lxml)로 읽고 스크립트·스타일·주석을 지운다.
-- Outlook 회신 머리 블록 등 표시 요소를 문서 순서대로 찾아 그 앞뒤로 문서를 자른다.
+- Outlook 회신 머리 블록 등 표시 요소를 문서 순서대로 찾아 그 앞뒤로 문서를 자른다(복사 없이 차례로 나눈다).
 - 각 조각을 markdownify로 바꾼다. 이미지는 `![이미지](img:<해시>)` 자리표시자로 남기고, 링크는 글자만 남긴다.
 """
 
 from __future__ import annotations
 
-import copy
 import re
 from collections.abc import Callable
 from typing import Any
@@ -71,59 +70,6 @@ def _markers(soup: BeautifulSoup) -> list[Tag]:
     return found
 
 
-def _cut_before(node: Tag) -> None:
-    """node 앞의 모든 내용을 지운다(조상마다 앞 형제 제거)."""
-    cur: Tag | None = node
-    while cur is not None and cur.name != "[document]":
-        for sib in list(cur.previous_siblings):
-            sib.extract()
-        cur = cur.parent
-
-
-def _cut_from(node: Tag) -> None:
-    """node와 그 뒤의 모든 내용을 지운다."""
-    cur: Tag | None = node
-    while cur is not None and cur.name != "[document]":
-        for sib in list(cur.next_siblings):
-            sib.extract()
-        parent = cur.parent
-        if cur is node:
-            cur.extract()
-        cur = parent
-
-
-def _find(soup: BeautifulSoup, idx: int) -> Tag:
-    tag = soup.select_one(f'[{_MARK}="{idx}"]')
-    if tag is None:
-        raise LookupError(f"인용 표시 {idx}를 찾지 못했다")
-    return tag
-
-
-def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> list[Segment]:
-    soup = clean(html)
-    markers = _markers(soup)
-    if not markers:
-        return [Segment("new", to_markdown(soup))]
-    for i, m in enumerate(markers):
-        m[_MARK] = str(i)
-    segments: list[Segment] = []
-    for k in range(len(markers) + 1):
-        part = copy.copy(soup)
-        if k > 0:
-            _cut_before(_find(part, k - 1))
-        if k < len(markers):
-            _cut_from(_find(part, k))
-        if k == 0:
-            segments.append(Segment("new", to_markdown(part)))
-            continue
-        head = _find(part, k - 1)
-        header = _header_of(head)
-        if _is_header_block(head):
-            head.extract()  # 머리 블록은 header로 따로 두고 본문에서 뺀다
-        segments.append(Segment("quote", to_markdown(part), header))
-    return segments
-
-
 def _is_header_block(tag: Tag) -> bool:
     return (
         tag.name == "div" and not ({"gmail_quote"} & set(tag.get("class") or [])) and tag.name != "blockquote"
@@ -170,3 +116,50 @@ def markdown_of(node: Tag | BeautifulSoup, image_ref: Callable[[str], str | None
 
 def segments_of_text(text: str) -> list[Segment]:
     return split_text(text)
+
+
+def _split_at(part: BeautifulSoup, node: Tag) -> BeautifulSoup:
+    """part를 node 앞(part에 남김)과 node부터 뒤(새 문서)로 나눈다.
+
+    앞쪽은 node와 그 뒤 형제(조상마다)를 지운 것, 뒤쪽은 node 앞 형제를 지운 것과 같다. 조상은 속성만
+    복제하고 내용은 옮긴다. 인용 표시마다 문서 전체를 복사하면 긴 회신 사슬에서 제곱으로 느려졌다.
+    """
+    rest = BeautifulSoup("", "lxml")
+    cur: Tag = node
+    built: Tag = node
+    while True:
+        parent = cur.parent
+        if parent is None:
+            raise LookupError("인용 표시가 문서에 붙어 있지 않다")
+        after = list(cur.next_siblings)
+        target: Tag = rest if parent.name == "[document]" else parent.copy_self()
+        target.append(built)  # 첫 단계에서는 node 자신을 옮긴다
+        for sib in after:
+            target.append(sib)
+        if parent.name == "[document]":
+            return rest
+        built, cur = target, parent
+
+
+def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> list[Segment]:
+    soup = clean(html)
+    markers = _markers(soup)
+    if not markers:
+        return [Segment("new", to_markdown(soup))]
+    for i, m in enumerate(markers):
+        m[_MARK] = str(i)
+    segments: list[Segment] = []
+    part = soup
+    for k in range(len(markers) + 1):
+        rest = _split_at(part, markers[k]) if k < len(markers) else None
+        if k == 0:
+            segments.append(Segment("new", to_markdown(part)))
+        else:
+            head = markers[k - 1]
+            header = _header_of(head)
+            if _is_header_block(head):
+                head.extract()
+            segments.append(Segment("quote", to_markdown(part), header))
+        if rest is not None:
+            part = rest
+    return segments

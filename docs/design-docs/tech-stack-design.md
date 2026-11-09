@@ -3,7 +3,7 @@ type: Design
 title: 기술 스택
 description: 영역별 채택 기술과 선택 이유, 교체 가능성
 status: draft
-last_updated: 2026-11-09
+last_updated: 2026-11-10
 ---
 
 # 기술 스택
@@ -14,7 +14,7 @@ last_updated: 2026-11-09
 |---|---|---|---|
 | 언어·환경 | Python 3.12 + uv, 의존성 해시 고정 lock | 주요 라이브러리가 3.12 이상을 요구한다. PyPI 공급망 사고에 대비해 해시로 고정한다. | 어려움 |
 | PST 파서 | libpff-python(pypff) | Windows 휠이 있고 활발히 관리되며 모든 MAPI 속성에 접근한다. | 수집 어댑터 안 |
-| 본문 변환 | compressed-rtf, RTFDE(+ Lark 파서 재사용), striprtf, olefile(`.msg`), BeautifulSoup4 + lxml, markdownify | 압축 RTF·캡슐화 HTML·순수 RTF·`.msg`를 모두 같은 속성 묶음으로 읽고 Markdown으로 바꾼다([본문 참고 자료](../references/mail-content-reference.md)). | 정규화 안 |
+| 본문 변환 | 자체 빠른 경로(압축 RTF·캡슐화 HTML), compressed-rtf·RTFDE(빠른 경로가 모르는 구조와 캡슐화 텍스트), striprtf, olefile(`.msg`), BeautifulSoup4 + lxml, markdownify | 압축 RTF·캡슐화 HTML·순수 RTF·`.msg`를 모두 같은 속성 묶음으로 읽고 Markdown으로 바꾼다([본문 참고 자료](../references/mail-content-reference.md)). | 정규화 안 |
 | 첨부 문서·이미지 | python-docx, openpyxl(값 모드), pypdfium2, Pillow, 로컬 비전 모델(`qwen3-vl:8b-instruct`) | 형식별 가벼운 추출기로 샘플 정답 텍스트와 맞는다. docling은 CPU판 torch를 끌어와 임베딩의 GPU판 고정과 충돌한다([첨부와 이미지 텍스트화](attachments-design.md)). | 첨부 처리 어댑터 안 |
 | Outlook 연동 | pywin32(COM) | 증분 읽기, 초안 저장, 자동 실행([ADR-0004](adr/0004-outlook-access-and-ingestion.md)) | 수집·초안 어댑터 안 |
 | 기준 저장소·검색 색인 | SQLite + FTS5 + Kiwi 형태소 + sqlite-vec, 원본 파일은 해시 이름 폴더 | [ADR-0006](adr/0006-sqlite-single-store.md) | 검색 포트 뒤 |
