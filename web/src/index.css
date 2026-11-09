@@ -79,11 +79,20 @@ details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .viewer-columns { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 20px; align-items: start; }
 .mail-content { min-width: 0; }
 .mail-body { width: 100%; height: 480px; min-height: 480px; box-sizing: border-box; border: 1px solid #e5e7eb; background: white; border-radius: 8px; }
-.attachment-list { list-style: none; padding: 0; }
-.attachment-list li { display: flex; gap: 16px; padding: 12px 4px; border-bottom: 1px solid #e5e7eb; overflow-wrap: anywhere; }
-.attachment-list small { display: block; color: #6b7280; }
-.attachment-thumb { width: 72px; height: 64px; object-fit: contain; }
-.evidence-file { background: #fef3c7; outline: 2px solid #fbbf24; border-radius: 6px; }
+.attachment-bar { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+.attachment-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.attachment-chips li { display: flex; align-items: center; gap: 6px; border: 1px solid #d1d5db; border-radius: 6px; padding: 4px 8px 4px 4px; max-width: 340px; background: #fafafa; }
+.attachment-chips li:hover { border-color: #93c5fd; background: #f0f7ff; }
+.chip-main { display: flex; align-items: center; gap: 8px; min-width: 0; border: 0; background: none; padding: 0; font: inherit; color: inherit; text-decoration: none; cursor: pointer; text-align: left; }
+.chip-main span { min-width: 0; }
+.chip-main strong { display: block; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.chip-main small { display: block; font-size: 12px; color: #6b7280; }
+.chip-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 4px; }
+.chip-icon { width: 32px; height: 32px; border-radius: 4px; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #fff; background: #6b7280; flex: none; }
+.chip-pdf { background: #dc2626; } .chip-xlsx, .chip-xls, .chip-csv { background: #15803d; } .chip-docx, .chip-doc { background: #1d4ed8; } .chip-pptx, .chip-ppt { background: #c2410c; } .chip-msg, .chip-eml { background: #0369a1; } .chip-zip { background: #78716c; }
+.chip-actions { display: flex; gap: 6px; font-size: 12px; white-space: nowrap; }
+.evidence-file { background: #fef3c7 !important; outline: 2px solid #fbbf24; }
+.attachment-preview { margin-top: 10px; }
 .attachment-preview img { max-width: 100%; max-height: 700px; object-fit: contain; }
 .attachment-preview iframe { width: 100%; height: 600px; border: 1px solid #e5e7eb; }
 .thread-list { position: sticky; top: 16px; }

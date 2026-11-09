@@ -73,6 +73,12 @@ function highlight(document: Document, chunk: string): boolean {
   return false
 }
 
+function chipIcon(file: Attachment) {
+  if (file.mime.startsWith('image/')) return <img className="chip-thumb" src={file.url} alt="" loading="lazy" />
+  const ext = (file.filename.split('.').pop() ?? '').slice(0, 4).toUpperCase() || 'FILE'
+  return <span className={`chip-icon chip-${ext.toLowerCase()}`} aria-hidden="true">{ext}</span>
+}
+
 export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmentId?: number }) {
   const [mail, setMail] = useState<Mail | null>(null)
   const [error, setError] = useState('')
@@ -87,6 +93,7 @@ export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmen
   const chunk = new URLSearchParams(window.location.search).get('chunk')
   const evidenceFile = mail?.attachments.find(a => a.id === evidence?.attachment_id || (!!evidence?.blob_hash && a.blob_hash === evidence.blob_hash))
   const selectedPreview = preview ?? (evidence?.part !== 'mail_body' ? evidenceFile : null)
+  const files = mail?.attachments.filter(a => !a.inline || a.id === evidenceFile?.id) ?? []
 
   useEffect(() => {
     let live = true
@@ -138,19 +145,21 @@ export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmen
         {notice && <p role="status" className="hint">{notice}</p>}
       </header>
       <div className="viewer-columns"><section className="mail-content">
-        <iframe ref={iframe} className="mail-body" title="메일 본문" sandbox={SANDBOX} referrerPolicy="no-referrer" src={`${mail.body_url}${external ? '?external=1' : ''}`} onLoad={() => setLoaded(n => n + 1)} />
-        <div className="card" ref={attachments}><h3>첨부 {mail.attachments.filter(a => !a.inline).length}개</h3>
-          <ul className="attachment-list">{mail.attachments.filter(a => !a.inline || a.id === evidenceFile?.id).map(file => <li key={file.id} data-attachment={file.id} className={file.id === evidenceFile?.id ? 'evidence-file' : ''}>
-            {file.mime.startsWith('image/') && <img className="attachment-thumb" src={file.url} alt={file.filename} loading="lazy" />}
-            <div><strong>{file.filename}</strong><small>{size(file.size)} · {file.mime}</small><div className="actions">
-              {file.open_url ? <a href={file.open_url}>메일 열기</a> : (file.mime.startsWith('image/') || file.mime === 'application/pdf') && <button type="button" onClick={() => setPreview(file)}>미리보기</button>}
-              <a href={file.url} download={file.filename}>내려받기</a>{file.text_url && <a href={file.text_url} target="_blank" rel="noopener noreferrer">추출 텍스트</a>}
-            </div></div>
-          </li>)}</ul>
-          {selectedPreview && <section className="attachment-preview"><div className="actions"><h3>{selectedPreview.filename}</h3><button type="button" onClick={() => { setPreview(null); setEvidence(null) }}>닫기</button></div>
+        {files.length > 0 && <section className="attachment-bar" ref={attachments} aria-label={`첨부 ${files.length}개`}>
+          <ul className="attachment-chips">{files.map(file => {
+            const previewable = file.mime.startsWith('image/') || file.mime === 'application/pdf'
+            return <li key={file.id} data-attachment={file.id} className={file.id === evidenceFile?.id ? 'evidence-file' : ''}>
+              {file.open_url ? <a className="chip-main" href={file.open_url} aria-label={`${file.filename} 메일 열기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></a>
+                : previewable ? <button type="button" className="chip-main" onClick={() => setPreview(file)} aria-label={`${file.filename} 미리보기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></button>
+                : <a className="chip-main" href={file.url} download={file.filename} aria-label={`${file.filename} 내려받기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></a>}
+              <span className="chip-actions">{(file.open_url || previewable) && <a href={file.url} download={file.filename}>내려받기</a>}{file.text_url && <a href={file.text_url} target="_blank" rel="noopener noreferrer">추출 텍스트</a>}</span>
+            </li>
+          })}</ul>
+          {selectedPreview && <div className="attachment-preview"><div className="actions"><h3>{selectedPreview.filename}</h3><button type="button" onClick={() => { setPreview(null); setEvidence(null) }}>닫기</button></div>
             {selectedPreview.text_url && selectedPreview.id === evidenceFile?.id ? <iframe title="첨부 추출 텍스트" src={selectedPreview.text_url} sandbox={SANDBOX} /> : selectedPreview.mime.startsWith('image/') ? <img src={selectedPreview.url} alt={selectedPreview.filename} /> : <iframe title="PDF 미리보기" src={selectedPreview.url} />}
-          </section>}
-        </div>
+          </div>}
+        </section>}
+        <iframe ref={iframe} className="mail-body" title="메일 본문" sandbox={SANDBOX} referrerPolicy="no-referrer" src={`${mail.body_url}${external ? '?external=1' : ''}`} onLoad={() => setLoaded(n => n + 1)} />
       </section><aside className="card thread-list"><h3>같은 스레드 · {mail.thread.length}통</h3><ol>{mail.thread.map(item => <li key={item.id} className={item.id === mail.id ? 'current' : ''}><a href={`/mail/${item.id}`} aria-current={item.id === mail.id ? 'page' : undefined}><span className="date">{date(item.sent_at)}</span><strong>{person(item.sender_name, item.sender_address)}</strong><span>{item.preview || item.subject}</span></a></li>)}</ol></aside></div>
     </>}
   </main></div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import socket
 import struct
 import threading
@@ -172,7 +173,7 @@ def test_external_images_require_click_and_script_never_runs(
         )
         assert body.locator("script,form,iframe").count() == 0
         sync_api.expect(body.locator("mark[data-evidence]")).to_have_text("근거 문장입니다.")
-        preview = page.get_by_role("button", name="미리보기", exact=True)
+        preview = page.get_by_role("button", name=re.compile(r" 미리보기$"))
         preview.nth(0).click()
         sync_api.expect(page.locator(".attachment-preview img")).to_be_visible()
         page.get_by_role("button", name="닫기", exact=True).click()
