@@ -224,3 +224,31 @@ CREATE INDEX mail_copy_mail ON mail_copy(mail_id);
 """,
     ),
 ]
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        namespace="ingestion",
+        version=5,
+        sql="""
+ALTER TABLE mail ADD COLUMN captured_event_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mail ADD COLUMN normalization_attempted_event_id INTEGER NOT NULL DEFAULT 0;
+WITH revisions AS (
+    SELECT CAST(json_extract(payload,'$.mail_id') AS INTEGER) AS mail_id,MAX(id) AS event_id
+    FROM event WHERE type='mail.captured' GROUP BY mail_id
+)
+UPDATE mail SET captured_event_id=revisions.event_id
+FROM revisions WHERE mail.id=revisions.mail_id;
+UPDATE mail SET normalization_attempted_event_id=captured_event_id
+WHERE captured_event_id<=COALESCE(
+    (SELECT last_event_id FROM event_cursor WHERE subscriber='ingestion.normalize'),0);
+-- 물결과 일반 사건 경로가 동일한 원본 변경 번호를 사용한다.
+CREATE TRIGGER ingestion_capture_revision AFTER INSERT ON event
+WHEN NEW.type='mail.captured'
+BEGIN
+    UPDATE mail SET captured_event_id=NEW.id
+    WHERE id=CAST(json_extract(NEW.payload,'$.mail_id') AS INTEGER);
+END;
+CREATE INDEX mail_recent ON mail(COALESCE(received_at,sent_at) DESC,id DESC);
+""",
+    )
+)

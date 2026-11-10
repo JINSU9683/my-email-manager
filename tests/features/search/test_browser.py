@@ -36,6 +36,60 @@ pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", r
 WEB_DIST = Path(__file__).resolve().parents[3] / "web/dist"
 
 
+def test_setup_next_is_enabled_after_first_searchable_wave(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    service = SearchService(FakeEmbedding())
+    with search_server(store, service, monkeypatch) as origin, sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        usable = False
+        page.route(
+            "**/api/setup",
+            lambda route: route.fulfill(
+                json={
+                    "completed": False,
+                    "current_step": 5,
+                    "embedding_model": "fake",
+                    "model_locked": True,
+                    "data_dir": "synthetic",
+                    "ollama_tested": True,
+                }
+            ),
+        )
+        page.route(
+            "**/api/builds/current",
+            lambda route: route.fulfill(
+                json={
+                    "items": [
+                        {
+                            "id": 1,
+                            "kind": "initial",
+                            "state": "running",
+                            "error": None,
+                            "usable": usable,
+                            "searchable_mails": 3,
+                            "remaining_mails": 6,
+                            "steps": [],
+                        }
+                    ]
+                }
+            ),
+        )
+        page.route("**/api/schedule", lambda route: route.fulfill(json={"items": [], "morning": "08:30"}))
+        page.goto(origin)
+        sync_api.expect(page.get_by_role("button", name="다음", exact=True)).to_be_disabled()
+        usable = True
+        sync_api.expect(
+            page.get_by_text("바로 쓸 수 있음 · 최근 3통 검색 가능 · 나머지 6통 배경에서 적재 중", exact=True)
+        ).to_be_visible()
+        sync_api.expect(page.get_by_role("button", name="다음", exact=True)).to_be_enabled()
+        page.get_by_role("button", name="다음", exact=True).click()
+        sync_api.expect(page.get_by_role("heading", name="6. 일정 등록", exact=True)).to_be_visible()
+        browser.close()
+
+
 @contextmanager
 def search_server(store: Store, service: SearchService, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     if not (WEB_DIST / "index.html").is_file():

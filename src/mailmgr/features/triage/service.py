@@ -125,11 +125,13 @@ class Triager:
 
     def _conversation(self, thread_id: int | None) -> bool:
         """사용자가 보낸 메일이나 사람이 보낸 회신이 있는 스레드."""
+        # 다음 물결의 원본에는 자동 발송 표시가 아직 없으므로 정규화한 메일만 근거로 쓴다.
         if thread_id is None:
             return False
         for r in self.conn.execute(
             "SELECT m.id, m.sender_address, tm.parent_mail_id FROM thread_member tm"
-            " JOIN mail m ON m.id = tm.mail_id WHERE tm.thread_id = ? AND m.is_restored = 0",
+            " JOIN mail m ON m.id = tm.mail_id JOIN mail_body b ON b.mail_id=m.id"
+            " WHERE tm.thread_id = ? AND m.is_restored = 0",
             (thread_id,),
         ):
             if (r["sender_address"] or "").lower() in self.owners():

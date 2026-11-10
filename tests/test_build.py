@@ -15,7 +15,7 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 
 
 def test_build_queue_order_and_fresh_handlers(tmp_path: Path) -> None:
-    from mailmgr.app.build.worker import PIPELINE, BuildWorker, enqueue
+    from mailmgr.app.build.worker import PIPELINE, WAVE_PIPELINE, BuildWorker, enqueue
 
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
@@ -39,9 +39,12 @@ def test_build_queue_order_and_fresh_handlers(tmp_path: Path) -> None:
     worker = BuildWorker(settings, factory=factory)
     assert worker.run_next(store)
     assert worker.run_next(store)
+    assert worker.run_next(store)
+    assert worker.run_next(store)
     assert not worker.run_next(store)
-    assert calls == list(PIPELINE) * 2
-    assert len(generations) == 2
+    expected = [*WAVE_PIPELINE, "interpretation.recent", "ingestion.okf_render", "search.index"]
+    assert calls == expected * 2
+    assert len(generations) == 4
     assert [r[0] for r in store.writer.execute("SELECT state FROM build ORDER BY id")] == ["done", "done"]
     assert first < second
     store.close()
@@ -129,6 +132,22 @@ def test_search_reset_preserves_user_and_mail_data(tmp_path: Path) -> None:
         json.loads(store.writer.execute("SELECT value FROM setting WHERE key='test'").fetchone()[0]) == "유지"
     )
     store.close()
+
+
+def test_setup_can_complete_after_first_wave_while_background_is_paused(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "data")
+    store = open_store(settings.data_dir)
+    with store.batch() as conn:
+        conn.execute(
+            "INSERT INTO build(kind,state,params,created_at) VALUES ('initial','paused',?, '2026-11-10')",
+            (json.dumps({"wave_mode": True, "usable": True}),),
+        )
+    store.close()
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/setup").json()["current_step"] == 6
+        assert client.get("/api/builds/current").json()["items"][0]["usable"] is True
+        assert client.post("/api/setup/complete").status_code == 200
+        assert client.get("/api/setup").json()["completed"] is True
 
 
 def test_model_vram_and_offline_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -313,7 +332,12 @@ def test_build_api_routes_and_confirmed_rebuild(tmp_path: Path, monkeypatch: pyt
                 break
             time.sleep(0.01)
         assert builds[0]["state"] == "done"
-        assert [s["kind"] for s in builds[0]["steps"]] == list(PIPELINE)
+        assert [s["kind"] for s in builds[0]["steps"]] == [
+            *(name for name in PIPELINE if name != "interpretation.recent"),
+            "interpretation.recent",
+            "ingestion.okf_render",
+            "search.index",
+        ]
         assert builds[0]["pausing"] is False
         assert client.get(f"/api/builds/{bid}/failures").json() == {"items": []}
         assert client.post(f"/api/builds/{bid}/retry", json={}).status_code == 409

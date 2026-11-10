@@ -148,10 +148,26 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
         if result.get("state"):
             step["state"] = result["state"]
         args = json.loads(step.pop("params"))
+        step["wave"] = args.get("wave")
         source = store.writer.execute(
             "SELECT display_name FROM source WHERE id=?", (args.get("source_id"),)
         ).fetchone()
         step["source_name"] = source[0] if source else None
+    options = json.loads(row["params"])
+    searchable = int(
+        store.writer.execute("SELECT COUNT(*) FROM index_source WHERE owner_kind='mail'").fetchone()[0]
+    )
+    remaining = int(
+        store.writer.execute(
+            "SELECT COUNT(*) FROM mail WHERE is_restored=0"
+            " AND captured_event_id>normalization_attempted_event_id"
+        ).fetchone()[0]
+    )
+    if "wave_total_mails" in options:
+        remaining = max(0, options["wave_total_mails"] - options.get("completed_mails", 0))
+    totals: dict[str, int] = {}
+    for step in steps:
+        totals[step["kind"]] = totals.get(step["kind"], 0) + int(step["progress_done"] or 0)
     return {
         "id": bid,
         "kind": row["kind"],
@@ -159,6 +175,11 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
         "error": row["error"],
         "created_at": row["created_at"],
         "steps": steps,
+        "usable": row["kind"] in {"initial", "pst_add"}
+        and (bool(options.get("usable")) or row["state"] == "done"),
+        "searchable_mails": searchable,
+        "remaining_mails": remaining,
+        "stage_totals": totals,
     }
 
 
@@ -181,7 +202,9 @@ def make_router(
         store = get_store()
         model = get_setting(store, "embedding.model")
         model_ready = bool(model) and await asyncio.to_thread(cached_model, model)
-        done = store.writer.execute("SELECT 1 FROM build WHERE kind='initial' AND state='done'").fetchone()
+        done = store.writer.execute(
+            "SELECT 1 FROM build WHERE kind='initial' AND (state='done' OR json_extract(params,'$.usable')=1)"
+        ).fetchone()
         if done:
             step = 6
         elif store.writer.execute("SELECT 1 FROM build WHERE kind='initial'").fetchone():
@@ -598,8 +621,10 @@ def make_router(
     @r.post("/setup/complete")
     async def complete() -> dict[str, str]:
         store = get_store()
-        if not store.writer.execute("SELECT 1 FROM build WHERE kind='initial' AND state='done'").fetchone():
-            raise HTTPException(409, "초기 적재를 먼저 완료하세요")
+        if not store.writer.execute(
+            "SELECT 1 FROM build WHERE kind='initial' AND (state='done' OR json_extract(params,'$.usable')=1)"
+        ).fetchone():
+            raise HTTPException(409, "첫 물결의 검색 색인을 먼저 완료하세요")
         await asyncio.wrap_future(
             get_worker().execute(
                 lambda worker_store: set_setting(worker_store, "setup.completed_at", now_utc())

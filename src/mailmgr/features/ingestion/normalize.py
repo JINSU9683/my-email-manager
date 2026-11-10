@@ -714,6 +714,21 @@ def _rowid(cur: sqlite3.Cursor) -> int:
     return cur.lastrowid
 
 
+def pending_wave(conn: sqlite3.Connection, limit: int) -> list[int]:
+    """미처리 원본을 최신순으로 고른다. 실패한 같은 사건은 명시적 재시도에 남긴다."""
+    return [
+        int(row[0])
+        for row in conn.execute(
+            "SELECT m.id FROM mail m LEFT JOIN mail_body b ON b.mail_id=m.id"
+            " WHERE m.is_restored=0 AND (m.captured_event_id>m.normalization_attempted_event_id"
+            " OR (b.normalizer_version<? AND NOT EXISTS (SELECT 1 FROM job_failure f"
+            " WHERE f.stage='normalize' AND f.item_ref='mail:' || m.id AND f.resolved=0)))"
+            " ORDER BY COALESCE(m.received_at,m.sent_at) DESC,m.id DESC LIMIT ?",
+            (NORMALIZER_VERSION, limit),
+        )
+    ]
+
+
 class NormalizeJob:
     """`mail.captured` 이벤트를 받아 정규화한다. 이벤트 커서와 결과를 한 트랜잭션에 저장한다."""
 
@@ -736,8 +751,10 @@ class NormalizeJob:
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("normalize", str(cursor or ""), self.batch_size)
             for ref in refs:
-                ctx.isolate("normalize", ref, partial(norm.normalize, int(ref.split(":")[1])))
+                self._attempt(ctx, norm, int(ref.split(":")[1]))
             return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
+        if "wave_limit" in ctx.params:
+            return self._wave(ctx, cursor, norm)
         # 수집 이벤트를 이미 소비했어도 정규화 규칙 판이 바뀌면 원본에서 다시 만든다.
         # 이번 작업에서 실패한 항목은 격리해 같은 항목을 끝없이 고르지 않는다.
         stale = ctx.conn.execute(
@@ -756,15 +773,43 @@ class NormalizeJob:
                     (signature_of(row["new_body_md"]), NORMALIZER_VERSION, mid),
                 )
             else:
-                ctx.isolate("normalize", f"mail:{mid}", partial(norm.normalize, mid))
+                self._attempt(ctx, norm, mid)
         if stale:
             return BatchResult(cursor=before, processed=len(stale), done=False)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_CAPTURED}, limit=self.batch_size)
+        processed = 0
         for mail_id in _unique(int(e.payload["mail_id"]) for e in page.events):
-            ctx.isolate("normalize", f"mail:{mail_id}", partial(norm.normalize, mail_id))
+            row = ctx.conn.execute(
+                "SELECT captured_event_id,normalization_attempted_event_id FROM mail WHERE id=?", (mail_id,)
+            ).fetchone()
+            if row is None or row[0] <= row[1]:
+                continue
+            self._attempt(ctx, norm, mail_id)
+            processed += 1
         if page.scanned_to:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
-        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)
+        return BatchResult(cursor=page.scanned_to, processed=processed, done=page.scanned_to <= before)
+
+    @staticmethod
+    def _attempt(ctx: BatchContext, norm: Normalizer, mid: int) -> None:
+        ctx.isolate("normalize", f"mail:{mid}", partial(norm.normalize, mid))
+        ctx.conn.execute(
+            "UPDATE mail SET normalization_attempted_event_id=captured_event_id WHERE id=?", (mid,)
+        )
+
+    def _wave(self, ctx: BatchContext, cursor: Any, norm: Normalizer) -> BatchResult:
+        state: dict[str, Any] = (
+            cursor
+            if cursor is not None
+            else {"mail_ids": pending_wave(ctx.conn, int(ctx.params["wave_limit"])), "after": 0}
+        )
+        ids = state["mail_ids"]
+        after = int(state["after"])
+        batch = ids[after : after + self.batch_size]
+        for mid in batch:
+            self._attempt(ctx, norm, mid)
+        state["after"] = after + len(batch)
+        return BatchResult(state, len(batch), state["after"] >= len(ids), len(ids))
 
 
 def _unique(ids: Iterable[int]) -> list[int]:
