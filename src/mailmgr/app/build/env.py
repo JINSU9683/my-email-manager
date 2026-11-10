@@ -11,6 +11,7 @@ from typing import Any
 from urllib.request import urlopen
 
 from mailmgr.core.outlook import outlook_running
+from mailmgr.features.attachments.adapters.office_com import installed as office_installed
 
 REQUIRED_MODELS = ("gemma4:e4b", "qwen3-vl:8b-instruct")
 
@@ -94,4 +95,14 @@ def inspect_environment(data_dir: Path, ollama_url: str) -> dict[str, Any]:
             "detail": f"{data_dir} · 여유 {free / 1024**3:.1f}GB. PST와 모델 크기 이상의 여유를 확보하세요.",
         },
     ]
+    for name, available in office_installed().items():
+        items.append(
+            {
+                "name": {"word": "Word", "excel": "Excel", "powerpoint": "PowerPoint"}[name],
+                "status": "ok" if available else "warning",
+                "detail": "Office 보안 문서 처리 가능"
+                if available
+                else "미설치 · 필요한 문서는 Office 대기로 남습니다.",
+            }
+        )
     return {"items": items, "gpus": gpus, "ollama": ollama, "free_bytes": free, "data_dir": str(data_dir)}

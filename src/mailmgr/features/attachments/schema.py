@@ -84,4 +84,24 @@ INSERT INTO attachment_text SELECT blob_hash,
 CREATE INDEX attachment_text_status ON attachment_text(status);
 """,
     ),
+    Migration(
+        namespace="attachments",
+        version=3,
+        sql="""
+ALTER TABLE attachment_text RENAME TO previous_attachment_text;
+DROP INDEX attachment_text_status;
+CREATE TABLE attachment_text (
+ blob_hash TEXT PRIMARY KEY,
+ status TEXT NOT NULL CHECK (status IN
+ ('done','empty','unsupported','failed','no_text_layer','needs_office','protected')),
+ text_md TEXT NOT NULL DEFAULT '', extractor TEXT NOT NULL,
+ extractor_version INTEGER NOT NULL, created_at TEXT NOT NULL,
+ detected_type TEXT NOT NULL DEFAULT 'unknown'
+);
+INSERT INTO attachment_text
+ SELECT *, 'unknown' FROM previous_attachment_text;
+DROP TABLE previous_attachment_text;
+CREATE INDEX attachment_text_status ON attachment_text(status);
+""",
+    ),
 ]

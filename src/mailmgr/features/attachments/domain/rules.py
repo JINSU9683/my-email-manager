@@ -10,7 +10,25 @@ SCAN_MIN_CHARS_PER_PAGE = 20  # 쪽당 이보다 글자가 적으면 텍스트 �
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff"})
 DOC_EXTS = frozenset(
-    {".docx", ".xlsx", ".xlsm", ".pdf", ".html", ".htm", ".txt", ".csv", ".md", ".eml", ".msg"}
+    {
+        ".doc",
+        ".docx",
+        ".docm",
+        ".xls",
+        ".xlsx",
+        ".xlsm",
+        ".ppt",
+        ".pptx",
+        ".pptm",
+        ".pdf",
+        ".html",
+        ".htm",
+        ".txt",
+        ".csv",
+        ".md",
+        ".eml",
+        ".msg",
+    }
 )
 
 

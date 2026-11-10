@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
-from mailmgr.app.assembly import gateway, notify_decisions
+from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
 from mailmgr.app.build.models import ModelDownloads, cached_model, candidates, validate_model
@@ -30,6 +30,8 @@ from mailmgr.core.llm import (
     save_endpoint,
 )
 from mailmgr.core.store import Store, now_utc
+from mailmgr.features.attachments.adapters.office_com import installed as office_installed
+from mailmgr.features.attachments.office import OFFICE_SETTING
 from mailmgr.features.ingestion.sources import unregister_source
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT
@@ -180,7 +182,14 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
         "searchable_mails": searchable,
         "remaining_mails": remaining,
         "stage_totals": totals,
+        "office_pending": office_pending(store),
     }
+
+
+def office_pending(store: Store) -> int:
+    return int(
+        store.writer.execute("SELECT COUNT(*) FROM attachment_text WHERE status='needs_office'").fetchone()[0]
+    )
 
 
 def make_router(
@@ -353,6 +362,7 @@ def make_router(
         fallback = get_setting(get_store(), "sync.fallback_pst") or []
         return {
             "interpretation": backlog(get_store().writer),
+            "office_pending": office_pending(get_store()),
             "items": [
                 dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
                 for row in get_store().writer.execute(
@@ -363,6 +373,31 @@ def make_router(
                 )
             ],
         }
+
+    @r.get("/settings/office")
+    async def office_settings() -> dict[str, Any]:
+        store = get_store()
+        return {
+            "enabled": office_enabled(store.writer),
+            "available": office_installed(),
+            "pending": office_pending(store),
+            "detected_types": dict(
+                store.writer.execute(
+                    "SELECT detected_type,COUNT(*) FROM attachment_text GROUP BY detected_type"
+                ).fetchall()
+            ),
+        }
+
+    @r.post("/settings/office")
+    async def save_office_settings(body: FallbackIn) -> dict[str, bool]:
+        require_idle(get_store())
+
+        def update(store: Store) -> None:
+            require_idle(store)
+            set_setting(store, OFFICE_SETTING, body.enabled)
+
+        await asyncio.wrap_future(get_worker().execute(update))
+        return {"enabled": body.enabled}
 
     @r.get("/settings/interpretation-window")
     async def interpretation_window() -> dict[str, str]:

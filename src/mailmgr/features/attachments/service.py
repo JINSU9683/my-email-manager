@@ -17,6 +17,7 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.attachments.adapters.extract import EXTRACTOR_VERSION, extract
 from mailmgr.features.attachments.adapters.images import image_size
+from mailmgr.features.attachments.adapters.sniff import sniff
 from mailmgr.features.attachments.domain.rules import is_decorative, kind_of
 
 EXTRACT = "attachments.extract"
@@ -101,7 +102,15 @@ class Extractor:
             return 0
         done = 0
         for ref in mail_blobs(self.conn, mail_id):
-            changed = self._image(ref) if ref.kind == "image" else self._document(ref)
+            # MIME·확장자가 이미지라고 해도 Office/PDF 서명이 있으면 문서로 읽는다.
+            if ref.kind == "image":
+                data = self.blobs.read(ref.blob_hash)
+                detected = sniff(data, ref.filename)
+                changed = (
+                    self._image(ref, data) if detected in {"image", "unknown"} else self._document(ref, data)
+                )
+            else:
+                changed = self._document(ref)
             if changed:
                 _announce(
                     self.conn,
@@ -112,10 +121,10 @@ class Extractor:
                 done += 1
         return done
 
-    def _image(self, ref: BlobRef) -> bool:
+    def _image(self, ref: BlobRef, data: bytes | None = None) -> bool:
         if self.conn.execute("SELECT 1 FROM image WHERE blob_hash = ?", (ref.blob_hash,)).fetchone():
             return False
-        size = image_size(self.blobs.read(ref.blob_hash))
+        size = image_size(data if data is not None else self.blobs.read(ref.blob_hash))
         if size is None:
             status, w, h = "unsupported", None, None
         else:
@@ -127,20 +136,31 @@ class Extractor:
         )
         return True
 
-    def _document(self, ref: BlobRef) -> bool:
+    def _document(self, ref: BlobRef, data: bytes | None = None) -> bool:
         row = self.conn.execute(
             "SELECT extractor_version FROM attachment_text WHERE blob_hash = ?", (ref.blob_hash,)
         ).fetchone()
         if row is not None and int(row[0]) >= EXTRACTOR_VERSION:
             return False
-        got = extract(self.blobs.read(ref.blob_hash), ref.filename, ref.mime)
+        content = data if data is not None else self.blobs.read(ref.blob_hash)
+        if sniff(content, ref.filename) == "image":
+            return self._image(ref, content)
+        got = extract(content, ref.filename, ref.mime)
         self.conn.execute(
             "INSERT INTO attachment_text (blob_hash, status, text_md, extractor, extractor_version,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(blob_hash) DO UPDATE SET"
+            " created_at, detected_type) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(blob_hash) DO UPDATE SET"
             " status = excluded.status, text_md = excluded.text_md, extractor = excluded.extractor,"
             " extractor_version = excluded.extractor_version,"
-            " created_at = excluded.created_at",
-            (ref.blob_hash, got.status, got.text, got.extractor, EXTRACTOR_VERSION, now_utc()),
+            " created_at = excluded.created_at, detected_type = excluded.detected_type",
+            (
+                ref.blob_hash,
+                got.status,
+                got.text,
+                got.extractor,
+                EXTRACTOR_VERSION,
+                now_utc(),
+                got.detected_type,
+            ),
         )
         return True
 
@@ -155,9 +175,11 @@ class ExtractJob:
         self.mail_state = mail_state
         self.batch_size = batch_size
         self._extractor: Extractor | None = None
+        self._upgrade_done = False
 
     def finish(self) -> None:
         self._extractor = None
+        self._upgrade_done = False
 
     def _handler(self, conn: sqlite3.Connection) -> Extractor:
         if self._extractor is None:
@@ -181,6 +203,26 @@ class ExtractJob:
                     partial(self._handler(ctx.conn).process_mail, int(ref.split(":")[1])),
                 )
             return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
+        # 이벤트를 이미 지난 이전 판의 결과도 버전 증가 때 다시 검사한다.
+        old = (
+            []
+            if self._upgrade_done
+            else ctx.conn.execute(
+                "SELECT DISTINCT a.mail_id FROM attachment a"
+                " JOIN attachment_text t ON t.blob_hash=a.blob_hash"
+                " WHERE t.extractor_version<? AND a.mail_id>? ORDER BY a.mail_id LIMIT ?",
+                (
+                    EXTRACTOR_VERSION,
+                    int((cursor or {}).get("upgrade", 0)) if isinstance(cursor, dict) else 0,
+                    self.batch_size,
+                ),
+            ).fetchall()
+        )
+        if old:
+            for row in old:
+                ctx.isolate(EXTRACT, f"mail:{row[0]}", partial(self._handler(ctx.conn).process_mail, row[0]))
+            return BatchResult({"upgrade": old[-1][0]}, len(old), False)
+        self._upgrade_done = True
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
         for mid in dict.fromkeys(int(e.payload["mail_id"]) for e in page.events):

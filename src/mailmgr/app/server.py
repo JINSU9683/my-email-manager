@@ -22,6 +22,7 @@ from mailmgr.app.security import LocalOnlyMiddleware
 from mailmgr.app.viewer_api import make_router as viewer_router
 from mailmgr.core.jobs import RunLock
 from mailmgr.core.store import Store
+from mailmgr.features.attachments.office import clean_office_temp
 from mailmgr.features.triage.api import make_router as triage_router
 
 
@@ -37,6 +38,7 @@ def create_app(settings: Settings) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with RunLock(settings.data_dir):
+            clean_office_temp(settings.data_dir)
             holder["store"] = app.state.store = open_store(settings.data_dir)
             worker.start()
             try:

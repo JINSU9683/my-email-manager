@@ -70,7 +70,7 @@ run.lock                # 작업 실행권 잠금 파일
 | `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `signature_md`(새 본문 끝에서 서명으로 본 부분, 새 본문에도 그대로 있음), `normalizer_version` |
 | `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
-| `attachment_text` | 첨부 문서에서 규칙으로 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·no_text_layer), `text_md`, `extractor`(python-docx·openpyxl·pypdfium2·html·text·email·olefile), `extractor_version` |
+| `attachment_text` | 첨부 문서에서 규칙으로 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·no_text_layer·needs_office·protected), `detected_type`(바이트 판별 유형), `text_md`, `extractor`(python-docx·openpyxl·python-pptx·office-word/excel/powerpoint·pypdfium2·html·text·email·olefile), `extractor_version` |
 | `image` | 이미지 크기와 장식 여부(해시 단위) | `blob_hash`, `status`(ok·unsupported), `width`, `height`, `is_decorative` |
 | `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
 | `mail_marker` | 전송 헤더의 자동 발송 표시(등재 판정이 읽음) | `mail_id`, `marker`(`auto-submitted:…`, `precedence:bulk`, `list-id`, `list-unsubscribe` 등) |
