@@ -57,9 +57,9 @@ triage 마이그레이션 3은 `user_rule`에 이름·enabled·position·조건 
 
 `domain/user_rules.py`는 순수 매칭과 검증을 담당한다. 서비스가 받는 사람 이름·주소·종류, 인라인 아닌 첨부, 새 본문, 폴더 사본, 사용자 To·Cc·유일 수신 여부를 한 번 읽은 `MailFacts`를 사용자 규칙과 LLM에 함께 넘긴다. 값은 casefold 부분 일치, 조건 AND·예외 OR다. 첨부 있음은 이름 없는 비인라인 첨부도 포함한다. “나에게만”은 모든 수신자 중 한 명이고 To에 사용자 주소가 있는 경우다.
 
-API `/api/rules`의 CRUD·`/reorder`·`/preview`는 검증 후 짧은 트랜잭션으로 처리한다. 삭제된 규칙은 판정 당시 reason에 남긴 이름으로 표시하고 과거 `sender_rule:`도 표시한다. 미리보기는 임시 규칙을 저장하지 않고 정규화 원본을 훑어 최근 20통과 총수를 돌려준다. `/apply-preview`는 직접 지정·응답, 현재 사용자·기본 규칙, 재사용을 제외한 LLM 필요 수를 추정한다.
+API `/api/rules`의 CRUD·`/reorder`·`/preview`는 검증 후 짧은 트랜잭션으로 처리한다. 삭제된 규칙은 판정 당시 reason에 남긴 이름으로 표시하고 과거 `sender_rule:`도 표시한다. 미리보기는 임시 규칙을 저장하지 않고 정규화 원본을 훑어 최근 20통과 총수를 돌려준다. `/apply-preview`는 직접 지정·응답, 현재 사용자·기본 규칙, 자기 LLM 이력 복원과 반복 자동 메일 재사용을 제외한 LLM 필요 수를 추정한다.
 
-빌드 `rules`는 `triage.classify(reapply=true)` → `ingestion.okf_render` → `search.index`를 기존 큐에서 실행한다. 재판정은 `(sent_at,id)` 최신순 커서와 시작 시점 최대 mail id를 checkpoint에 남기므로 같은 날짜·날짜 없는 메일도 빠짐없이 재개한다. 기존 LLM 완료 판정도 일반 경로를 다시 타며 상태 차이만 기존 `mail.triaged` 사건을 발행한다. 규칙을 묶음마다 다시 읽어 작업 중 저장된 변경도 다음 묶음에서 반영한다.
+빌드 `rules`는 `triage.classify(reapply=true)` → `ingestion.okf_render` → `search.index`를 기존 큐에서 실행한다. 재판정은 `(sent_at,id)` 최신순 커서와 시작 시점 최대 mail id를 checkpoint에 남기므로 같은 날짜·날짜 없는 메일도 빠짐없이 재개한다. 사용자·자동 규칙이 정하지 못하면 해당 메일 이력에서 `decided_by=llm`(template_reuse 포함) 또는 `rule_id=llm_unsure`인 마지막 행을 복원한다. 상태·출처·rule_id와 ai_run_id·confidence·reason을 그대로 새 판정에 남기며 새 모델 호출이나 판단 요청을 만들지 않는다. 이력이 없는 메일만 반복 자동 메일 재사용 → LLM 경로를 탄다. 일반 정규화 판정도 자기 LLM 이력을 같은 방식으로 사용하되 기존 대화 상속 최신 판정 보호는 유지한다. 규칙 적용은 모델 전체 재실행이 아니므로 대량 메일에서 불필요한 수천 번 호출을 막는다. 상태 차이만 기존 `mail.triaged` 사건을 발행하며 규칙은 묶음마다 다시 읽는다.
 
 판단함에서 저장하는 보낸 사람 규칙은 같은 단일 sender 조건·예외 없음 규칙을 찾아 state만 바꾼다. 새로운 규칙은 맨 앞에 넣어 즉시 기존 보낸 사람 메일에 적용한다. 직접 지정·판단 응답은 항상 보존한다.
 

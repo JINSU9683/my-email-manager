@@ -284,7 +284,7 @@ def test_sample_rule_counts_and_state_equivalence(sample_store: Store) -> None:
     after_seconds = perf_counter() - start
     after = {r[0]: r[1] for r in sample_store.writer.execute("SELECT mail_id,state FROM mail_status")}
     assert before == after
-    assert len(after_llm.calls) == expected["llm_count"]
+    assert len(after_llm.calls) == expected["llm_count"] == 0
     assert len(after_llm.calls) < len(before_llm.calls)
     assert sample_store.writer.execute("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
     print(

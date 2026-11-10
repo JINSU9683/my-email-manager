@@ -152,6 +152,18 @@ class Triager:
         ).fetchone()
         return row
 
+    def _historical_llm_decision(self, mail_id: int) -> Decision | None:
+        """규칙에 가려진 자기 LLM 판정도 복원한다. 모델·판단 요청을 새로 만들지 않는다."""
+        row = self.conn.execute(
+            "SELECT * FROM triage_result WHERE mail_id=?"
+            " AND (decided_by='llm' OR rule_id='llm_unsure') ORDER BY id DESC LIMIT 1",
+            (mail_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        decision = Decision(row["state"], row["decided_by"], row["rule_id"], row["confidence"], row["reason"])
+        return _with_run(decision, row["ai_run_id"]) if row["ai_run_id"] is not None else decision
+
     def _facts(self, mail: sqlite3.Row) -> MailFacts:
         rec = self.conn.execute(
             "SELECT kind, name, address FROM recipient WHERE mail_id = ?", (mail["id"],)
@@ -246,15 +258,11 @@ class Triager:
         decision = self._automatic_decision(mail, thread_id, facts)
         latest = self._latest(mail_id)
         if decision is None:
-            done = ("llm", "thread_inherit")
-            asked = ("llm_unsure",)
-            if (
-                not reapply
-                and latest is not None
-                and (latest["decided_by"] in done or latest["rule_id"] in asked)
-            ):
-                return  # LLM 판정은 한 번만 한다(다시 정규화돼도 다시 부르지 않는다)
-            decision = self._reuse_llm(mail) or self._ask_llm(mail, facts)
+            if not reapply and latest is not None and latest["decided_by"] == "thread_inherit":
+                return  # 기존 정규화 경로의 대화 상속 보호를 유지한다.
+            decision = (
+                self._historical_llm_decision(mail_id) or self._reuse_llm(mail) or self._ask_llm(mail, facts)
+            )
         self._record(mail_id, decision, latest)
         if decision.ask:
             self._open_request(mail, decision)
@@ -585,6 +593,7 @@ def preview_apply(conn: sqlite3.Connection) -> dict[str, int]:
             protected += 1
         elif (
             t._automatic_decision(mail, t._thread_of(mail["id"]), t._facts(mail)) is None
+            and t._historical_llm_decision(mail["id"]) is None
             and t._reuse_llm(mail) is None
         ):
             llm += 1
