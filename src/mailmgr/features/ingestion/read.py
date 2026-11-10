@@ -156,9 +156,19 @@ class MailReader:
             )
         )
         thread = tuple(
-            dict(r)
+            dict(
+                r,
+                restored=bool(r["restored"]),
+                has_attachments=bool(r["has_attachments"]),
+                status=self.state(self.conn, r["id"]),
+                normalized=bool(r["normalized"]),
+            )
             for r in self.conn.execute(
                 "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.sent_at,t.depth,"
+                "m.is_restored AS restored,"
+                "b.body_source!='none' AND length(trim(b.new_body_md))>0 AS normalized,"
+                "EXISTS(SELECT 1 FROM attachment a "
+                "WHERE a.mail_id=m.id AND a.is_inline=0) AS has_attachments,"
                 "substr(replace(b.new_body_md,char(10),' '),1,100) AS preview FROM thread_member t"
                 " JOIN mail m ON m.id=t.mail_id LEFT JOIN mail_body b ON b.mail_id=m.id"
                 " WHERE t.thread_id=(SELECT thread_id FROM thread_member WHERE mail_id=?)"

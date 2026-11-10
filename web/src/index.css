@@ -13,7 +13,7 @@ body { margin: 0; }
 nav { display: flex; gap: 4px; flex: 1; }
 .tab {
   border: 0; background: none; padding: 6px 12px; border-radius: 8px;
-  color: #6b7280; font: inherit; cursor: pointer;
+  color: #6b7280; font: inherit; cursor: pointer; white-space: nowrap;
 }
 .tab.active { background: #e8efff; color: #3b6fe0; font-weight: 600; }
 .status { font-size: 0.85rem; color: #166534; }
@@ -131,3 +131,46 @@ mark { background: #fef08a; color: inherit; }
 /* 등재 규칙은 기존 카드·폼·목록의 간격을 따른다. */
 .rule-condition { margin: .55rem 0; }
 .rule-condition > input { display: block; width: min(100%, 40rem); margin-top: .3rem; }
+.filter-chip-label { padding: 6px 10px; color: #245bb2; }
+.mailbox-main { max-width: 1800px; }
+.mailbox-layout { display: grid; grid-template-columns: minmax(320px, 35%) minmax(0, 1fr); gap: 20px; align-items: start; }
+.mailbox-left, .mailbox-reading { min-width: 0; }
+.mailbox-toolbar { padding: 14px; background: #fff; border: 1px solid #dbe3ef; border-radius: 10px; }
+.mailbox-toolbar label { display: block; margin-bottom: 8px; }
+.mailbox-toolbar input:not([type="checkbox"]), .mailbox-toolbar select { width: 100%; box-sizing: border-box; }
+.mailbox-quick { gap: 6px; }
+.mailbox-quick button { font-size: .8rem; }
+.mailbox-quick [aria-pressed="true"] { background: #dbeafe; color: #174ca0; }
+.mailbox-filters { margin-top: 10px; }
+.mailbox-list { max-height: 58vh; min-height: 120px; overflow-y: auto; border: 1px solid #dbe3ef; border-radius: 10px; background: #fff; margin-top: 12px; }
+.mailbox-list:focus { outline: 2px solid #3b6fe0; outline-offset: 2px; }
+.mailbox-row { display: flex; flex-direction: column; gap: 6px; padding: 16px 14px; cursor: pointer; border-bottom: 1px solid #e5e7eb; }
+.mailbox-row:hover, .mailbox-row[aria-selected="true"] { background: #e8efff; }
+.mailbox-row[aria-selected="true"] { box-shadow: inset 3px 0 #3b6fe0; }
+.mailbox-row-top { display: grid; grid-template-columns: minmax(65px, .8fr) minmax(85px, 1.2fr) auto; gap: 8px; align-items: baseline; font-size: .8rem; }
+.mailbox-row-top strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mailbox-row time { white-space: nowrap; color: #64748b; font-size: .75rem; }
+.mailbox-subject, .mailbox-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mailbox-subject { font-weight: 600; }
+.mailbox-summary, .mailbox-badges { font-size: .8rem; }
+.mailbox-badges { display: flex; flex-wrap: wrap; gap: 8px; }
+.mailbox-badges .search-badge { margin-left: 0; }
+.record-only { color: #64748b; background: #f8fafc; }
+.mailbox-child { margin-left: 20px; border-left: 2px solid #c7d2fe; }
+.mailbox-expand { margin: 6px 12px; font-size: .8rem; }
+.mailbox-sentinel { height: 1px; }
+.viewer-embedded .viewer-columns { grid-template-columns: minmax(0, 1fr); }
+.viewer-embedded .thread-list { position: static; }
+.viewer-embedded .viewer-main { padding: 0; }
+.reading-actions { margin-bottom: 12px; }
+.mailbox-placeholder { padding: 80px 24px; text-align: center; border: 1px dashed #c7d2fe; border-radius: 10px; }
+.mailbox-back { display: none; }
+@media (max-width: 899px) {
+  .topbar nav { flex-wrap: wrap; }
+  .mailbox-layout { display: block; }
+  .mailbox-reading { display: none; }
+  .mailbox-layout.reading .mailbox-left { display: none; }
+  .mailbox-layout.reading .mailbox-reading { display: block; }
+  .mailbox-back { display: inline-block; }
+  .mailbox-list { max-height: 65vh; }
+}

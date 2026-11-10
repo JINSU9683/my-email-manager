@@ -5,14 +5,19 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from dataclasses import asdict
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from pydantic import BaseModel, ConfigDict, StrictBool
 
+from mailmgr.app.mailbox import mailbox_settings, save_mailbox_settings
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
+from mailmgr.features.viewer.mailbox import MailboxCursor, MailboxFilter, MailboxQueryPort
 from mailmgr.features.viewer.service import Viewer
 
 CSP = (
@@ -21,6 +26,109 @@ CSP = (
 )
 HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 ViewerFactory = Callable[[Store], tuple[Viewer, Callable[[int, int], dict[str, Any]], Callable[[], None]]]
+MailboxFactory = Callable[[Store], tuple[MailboxQueryPort, Callable[[], None]]]
+
+
+class MailboxSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    show_interpretation_pending: StrictBool
+
+
+def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @contextmanager
+    def session() -> Iterator[MailboxQueryPort]:
+        query, close = factory(get_store())
+        try:
+            yield query
+        finally:
+            close()
+
+    @router.get("/mailbox")
+    async def mailbox(
+        view: Literal["thread", "mail"] = "thread",
+        folder: Annotated[list[int] | None, Query()] = None,
+        start: Annotated[date | None, Query(alias="from")] = None,
+        end: Annotated[date | None, Query(alias="to")] = None,
+        sender: str = Query("", max_length=200),
+        participant: str = Query("", max_length=200),
+        recipient: Literal["to_me", "cc_me"] | None = None,
+        state: Literal["indexed", "record_only"] | None = None,
+        has_attachment: bool = False,
+        q: str = Query("", max_length=200),
+        cursor: str | None = Query(None, max_length=300),
+        limit: int = Query(50, ge=1, le=50),
+    ) -> dict[str, Any]:
+        folder = folder or []
+        if (start and end and start > end) or len(folder) > 100 or any(f <= 0 for f in folder):
+            raise HTTPException(422, "메일함 필터가 올바르지 않습니다")
+        try:
+            after = MailboxCursor.decode(cursor) if cursor else None
+            # 날짜 칩은 사용자 PC의 날짜다. UTC 저장 시각과 비교하기 전에 경계를 바꾼다.
+            since = (
+                datetime.combine(start, time.min).astimezone(UTC).isoformat().replace("+00:00", "Z")
+                if start
+                else None
+            )
+            until = (
+                (
+                    datetime.combine(end + timedelta(days=1), time.min)
+                    .astimezone(UTC)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+                if end
+                else None
+            )
+        except (ValueError, OverflowError) as error:
+            raise HTTPException(422, str(error)) from None
+        filters = MailboxFilter(
+            view,
+            tuple(folder),
+            since,
+            until,
+            sender,
+            participant,
+            recipient,
+            state,
+            has_attachment,
+            q,
+        )
+        with session() as query:
+            return asdict(query.page(filters, after, limit))
+
+    @router.get("/mailbox/threads/{thread_id}")
+    async def thread(thread_id: int) -> dict[str, Any]:
+        with session() as query:
+            rows = query.thread(thread_id)
+            if not rows:
+                raise HTTPException(404, "스레드를 찾을 수 없습니다")
+            return {"items": [asdict(row) for row in rows]}
+
+    @router.get("/mailbox/facets")
+    async def facets(q: str = Query("", max_length=200)) -> dict[str, Any]:
+        with session() as query:
+            return query.facets(q)
+
+    @router.get("/settings/mailbox")
+    async def settings() -> dict[str, bool]:
+        conn = get_store().reader()
+        try:
+            return mailbox_settings(conn)
+        finally:
+            conn.close()
+
+    @router.post("/settings/mailbox")
+    async def save_settings(value: MailboxSettings) -> dict[str, bool]:
+        store = Store(get_store().data_dir)
+        try:
+            with store.batch() as conn:
+                return save_mailbox_settings(conn, value.show_interpretation_pending)
+        finally:
+            store.close()
+
+    return router
 
 
 def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRouter:

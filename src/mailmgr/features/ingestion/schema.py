@@ -264,3 +264,15 @@ CREATE INDEX body_image_blob_mail ON body_image(blob_hash,mail_id);
 """,
     )
 )
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        7,
+        """
+-- 메일함의 정렬식과 사본 필터에 맞춘 읽기 인덱스. 스레드 시각은 질의에서 계산한다.
+CREATE INDEX mail_mailbox_recent ON mail(COALESCE(received_at,sent_at,'') DESC,id DESC);
+CREATE INDEX mail_copy_folder_mail ON mail_copy(folder_id,mail_id);
+""",
+    )
+)

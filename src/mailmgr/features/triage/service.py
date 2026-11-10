@@ -41,7 +41,7 @@ from mailmgr.features.triage.domain.rules import (
     rule_decision,
     template_key,
 )
-from mailmgr.features.triage.domain.user_rules import UserRule, first_rule, matches
+from mailmgr.features.triage.domain.user_rules import UserRule, first_rule, matches, owner_recipient
 from mailmgr.features.triage.user_rules import load_rules, save_sender_rule
 
 TRIAGE = "triage.classify"
@@ -185,7 +185,7 @@ class Triager:
         attachments = self.conn.execute(
             "SELECT filename FROM attachment WHERE mail_id=? AND is_inline=0 ORDER BY ordinal", (mail["id"],)
         ).fetchall()
-        to_owner = any(r["kind"] == "to" and (r["address"] or "").lower() in self.owners() for r in rec)
+        to_owner = any(owner_recipient(r["kind"], r["address"], "to", self.owners()) for r in rec)
         return MailFacts(
             sender_name=mail["sender_name"],
             sender_address=mail["sender_address"],
@@ -204,7 +204,7 @@ class Triager:
                     (mail["id"],),
                 )
             ),
-            cc_owner=any(r["kind"] == "cc" and (r["address"] or "").lower() in self.owners() for r in rec),
+            cc_owner=any(owner_recipient(r["kind"], r["address"], "cc", self.owners()) for r in rec),
             only_owner=len(rec) == 1 and to_owner,
             has_attachments=bool(attachments),
         )

@@ -16,9 +16,11 @@ from mailmgr.app.build.api import make_router as build_router
 from mailmgr.app.build.models import ModelDownloads
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
+from mailmgr.app.mailbox import mailbox_services
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
+from mailmgr.app.viewer_api import mailbox_router
 from mailmgr.app.viewer_api import make_router as viewer_router
 from mailmgr.core.jobs import RunLock
 from mailmgr.core.store import Store
@@ -68,6 +70,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(build_router(lambda: holder["store"], lambda: worker, downloads, settings))
     app.include_router(search_router(lambda: holder["store"], search_runtime))
     app.include_router(viewer_router(lambda: holder["store"], viewer_services))
+    app.include_router(mailbox_router(lambda: holder["store"], mailbox_services))
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

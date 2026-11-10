@@ -7,7 +7,7 @@ type Attachment = {
   blob_hash: string | null
   url: string; text_url: string | null; open_url: string | null
 }
-type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null }
+type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null; restored: boolean; has_attachments: boolean; normalized: boolean; status: string | null }
 type Mail = {
   id: number; subject: string; sender_name: string | null; sender_address: string | null
   sent_at: string | null; received_at: string | null; restored: boolean; status: string | null
@@ -79,7 +79,14 @@ function chipIcon(file: Attachment) {
   return <span className={`chip-icon chip-${ext.toLowerCase()}`} aria-hidden="true">{ext}</span>
 }
 
-export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmentId?: number }) {
+type ViewerProps = { mailId: number; attachmentId?: number; embedded?: boolean; onSelect?: (id: number) => void; onBack?: () => void }
+
+export function MailViewer(props: ViewerProps) {
+  return <ViewerContent key={`${props.mailId}/${props.attachmentId ?? ''}`} {...props} />
+}
+
+function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: ViewerProps) {
+  const Main = embedded ? 'div' : 'main'
   const [mail, setMail] = useState<Mail | null>(null)
   const [error, setError] = useState('')
   const [external, setExternal] = useState(false)
@@ -94,6 +101,7 @@ export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmen
   const evidenceFile = mail?.attachments.find(a => a.id === evidence?.attachment_id || (!!evidence?.blob_hash && a.blob_hash === evidence.blob_hash))
   const selectedPreview = preview ?? (evidence?.part !== 'mail_body' ? evidenceFile : null)
   const files = mail?.attachments.filter(a => !a.inline || a.id === evidenceFile?.id) ?? []
+  const thread = mail?.thread.filter(item => !embedded || (item.normalized && ['indexed', 'record_only'].includes(item.status ?? ''))) ?? []
 
   useEffect(() => {
     let live = true
@@ -128,7 +136,10 @@ export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmen
     }
   }, [evidence, mail, loaded, evidenceFile])
 
-  return <div className="shell"><header className="topbar"><h1><a href="/">이메일 매니저</a></h1><span>메일 보기</span></header><main className="viewer-main">
+  return <div className={embedded ? 'viewer-embedded' : 'shell'}>
+    {!embedded && <header className="topbar"><h1><a href="/">이메일 매니저</a></h1><span>메일 보기</span></header>}
+    {embedded && <div className="actions reading-actions"><button className="mailbox-back" onClick={onBack}>목록으로</button><a href={`/mail/${mailId}`} target="_blank" rel="noopener noreferrer">따로 열기</a></div>}
+    <Main className="viewer-main">
     {error ? <p role="alert" className="error">{error}</p> : !mail ? <p className="muted">메일을 불러오고 있습니다.</p> : <>
       <header className="card mail-header">
         <h2>{mail.subject}</h2>
@@ -160,7 +171,7 @@ export function MailViewer({ mailId, attachmentId }: { mailId: number; attachmen
           </div>}
         </section>}
         <iframe ref={iframe} className="mail-body" title="메일 본문" sandbox={SANDBOX} referrerPolicy="no-referrer" src={`${mail.body_url}${external ? '?external=1' : ''}`} onLoad={() => setLoaded(n => n + 1)} />
-      </section><aside className="card thread-list"><h3>같은 스레드 · {mail.thread.length}통</h3><ol>{mail.thread.map(item => <li key={item.id} className={item.id === mail.id ? 'current' : ''}><a href={`/mail/${item.id}`} aria-current={item.id === mail.id ? 'page' : undefined}><span className="date">{date(item.sent_at)}</span><strong>{person(item.sender_name, item.sender_address)}</strong><span>{item.preview || item.subject}</span></a></li>)}</ol></aside></div>
+      </section><aside className="card thread-list"><h3>같은 스레드 · {thread.length}통</h3><ol>{thread.map(item => <li key={item.id} className={item.id === mail.id ? 'current' : ''}><a href={`/mail/${item.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(item.id) } : undefined} aria-current={item.id === mail.id ? 'page' : undefined}><span className="date">{date(item.sent_at)}</span><strong>{person(item.sender_name, item.sender_address)}</strong><span>{item.preview || item.subject}</span>{item.has_attachments && <span>📎 첨부 있음</span>}{item.restored && <span>원본 없음(인용에서 복원)</span>}</a></li>)}</ol></aside></div>
     </>}
-  </main></div>
+  </Main></div>
 }

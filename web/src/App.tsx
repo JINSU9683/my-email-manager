@@ -5,15 +5,17 @@ import { request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
 import { SearchView } from './search.tsx'
 import { RulesView } from './rules.tsx'
+import { MailboxView } from './mailbox.tsx'
 
 type Health = { status: string; version: string }
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
-const TABS = ['초기 구축', '검색', '판단함', '제외함', '등재 규칙', '설정'] as const
+const TABS = ['메일함', '검색', '판단함', '제외함', '등재 규칙', '초기 구축', '설정'] as const
 type Tab = (typeof TABS)[number]
 // 아침 알림은 #decisions로 연다
-const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙' }
-const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules' }
+const HASH: Record<string, Tab> = { '#mail': '메일함', '#sources': '초기 구축', '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙' }
+const HASH_OF: Partial<Record<Tab, string>> = { 메일함: '#mail', '초기 구축': '#sources', 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules' }
+const hashTab = () => HASH[window.location.hash.replace(/^#mail\/\d+$/, '#mail')] ?? null
 
 export default function App() {
   const route = /^\/mail\/(\d+)(?:\/attachment\/(\d+))?\/?$/.exec(window.location.pathname)
@@ -25,18 +27,22 @@ function HomeApp() {
   const loadSetup = async () => { setSetup(await request<Setup>('/setup')) }
   const [health, setHealth] = useState<Health | null>(null)
   const [error, setError] = useState(false)
-  const [tab, setTab] = useState<Tab>(HASH[window.location.hash] ?? '초기 구축')
+  const [chosenTab, setTab] = useState<Tab | null>(hashTab)
+  const tab = chosenTab ?? (setup?.completed ? '메일함' : '초기 구축')
   const choose = (name: Tab) => {
     setTab(name)
-    window.history.replaceState(null, '', HASH_OF[name] ?? window.location.pathname)
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${HASH_OF[name] ?? ''}`)
   }
 
   useEffect(() => {
+    const sync = () => setTab(hashTab())
+    window.addEventListener('hashchange', sync)
     void request<Setup>('/setup').then(setSetup).catch(() => setError(true))
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
       .then((data: Health) => setHealth(data))
       .catch(() => setError(true))
+    return () => window.removeEventListener('hashchange', sync)
   }, [])
 
   return (
@@ -44,7 +50,7 @@ function HomeApp() {
       <header className="topbar">
         <h1>이메일 매니저</h1>
         <nav>
-          {TABS.filter((name) => name !== '검색' || setup?.completed).map((name) => (
+          {TABS.filter((name) => !['메일함', '검색'].includes(name) || setup?.completed).map((name) => (
             <button
               key={name}
               type="button"
@@ -59,9 +65,9 @@ function HomeApp() {
           {error ? '서버 연결 실패' : health ? `서버 연결됨 · v${health.version}` : '연결 확인 중'}
         </span>
       </header>
-      <main>
+      <main className={tab === '메일함' ? 'mailbox-main' : undefined}>
         <h2>{tab === '초기 구축' && setup?.completed ? '메일 원천' : tab}</h2>
-        {tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
+        {tab === '메일함' ? setup?.completed ? <MailboxView /> : <p className="muted">초기 구축을 마치면 메일함을 볼 수 있습니다.</p> : tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '제외함' ? (
           <ExcludedView />

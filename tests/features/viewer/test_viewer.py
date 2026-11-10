@@ -276,6 +276,8 @@ def test_api_body_files_permissions_and_restored(env: tuple[Store, Capturer, Sca
     metadata = response.json()
     assert metadata["subject"] == "뷰어 시험" and metadata["external_images"] == 1
     assert "body" not in metadata and len(metadata["recipients"]) == 1
+    assert metadata["thread"][0]["has_attachments"] is True
+    assert metadata["thread"][0]["restored"] is False
     body = client.get(metadata["body_url"])
     assert body.headers["x-content-type-options"] == "nosniff"
     assert "img-src 'self' data:;" in body.headers["content-security-policy"]

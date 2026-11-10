@@ -26,12 +26,21 @@ def test_existing_copies_survive_offline_status_migration(tmp_path: Path) -> Non
             )
         before = [tuple(row) for row in conn.execute("SELECT * FROM mail_copy ORDER BY id")]
         foreign_keys = [tuple(row) for row in conn.execute("PRAGMA foreign_key_list(mail_copy)")]
-        assert store.migrate(INGESTION_MIGRATIONS) == [("ingestion", 4), ("ingestion", 5), ("ingestion", 6)]
+        assert store.migrate(INGESTION_MIGRATIONS) == [
+            ("ingestion", 4),
+            ("ingestion", 5),
+            ("ingestion", 6),
+            ("ingestion", 7),
+        ]
         assert [tuple(row) for row in conn.execute("SELECT * FROM mail_copy ORDER BY id")] == before
         assert [tuple(row) for row in conn.execute("PRAGMA foreign_key_list(mail_copy)")] == foreign_keys
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert any(row["name"] == "mail_copy_mail" for row in conn.execute("PRAGMA index_list(mail_copy)"))
+        assert any(
+            row["name"] == "mail_copy_folder_mail" for row in conn.execute("PRAGMA index_list(mail_copy)")
+        )
+        assert any(row["name"] == "mail_mailbox_recent" for row in conn.execute("PRAGMA index_list(mail)"))
         conn.execute("UPDATE mail_copy SET status='outside_offline_window' WHERE id=1")
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE mail_copy SET status='invalid' WHERE id=1")

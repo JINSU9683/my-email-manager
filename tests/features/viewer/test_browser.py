@@ -9,12 +9,13 @@ import socket
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import uvicorn
+from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -107,10 +108,14 @@ def browser_server(env: tuple) -> Iterator[tuple[str, int]]:
 
 
 @contextmanager
-def serve_viewer(store: Store, evidence: dict | None = None) -> Iterator[str]:
+def serve_viewer(
+    store: Store, evidence: dict | None = None, configure: Callable[[FastAPI], None] | None = None
+) -> Iterator[str]:
     if not (WEB_DIST / "index.html").is_file():
         pytest.fail("브라우저 시험 전에 cd web && npm run build 필요")
     app = viewer_app(store, evidence=evidence)
+    if configure:
+        configure(app)
 
     @app.get("/mail/{mid}")
     async def page(mid: int) -> FileResponse:

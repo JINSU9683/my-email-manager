@@ -13,6 +13,11 @@ TEXT_KINDS = frozenset(
 BOOL_KINDS = frozenset({"only_me", "to_me", "cc_me", "has_attachment"})
 
 
+def owner_recipient(kind: str, address: str | None, wanted: str, owners: set[str]) -> bool:
+    """등재 규칙과 메일함이 공유하는 내 수신 주소 판정."""
+    return kind == wanted and (address or "").lower() in owners
+
+
 @dataclass(frozen=True)
 class Condition:
     kind: str

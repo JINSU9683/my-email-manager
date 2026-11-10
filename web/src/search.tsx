@@ -1,5 +1,6 @@
 import { Fragment, useState, type ReactNode } from 'react'
 import { request } from './http.ts'
+import { FilterChip } from './filter-chip.tsx'
 
 type Filters = { from?: string | null; to?: string | null; people?: string[] }
 type Rewrite = { query: string; variants: string[]; filters: Filters }
@@ -53,7 +54,7 @@ function MailResult({ hit }: { hit: Hit }) {
 }
 
 export function SearchView() {
-  const [question, setQuestion] = useState('')
+  const [question, setQuestion] = useState(new URLSearchParams(window.location.search).get('q') ?? '')
   const [submitted, setSubmitted] = useState('')
   const [result, setResult] = useState<Result | null>(null)
   const [busy, setBusy] = useState(false)
@@ -105,16 +106,14 @@ export function SearchView() {
       <button disabled={busy || !question.trim()}>검색</button>
     </form>
     {result && <div className="filter-chips" aria-label="검색 필터">
-      {(result.filters.from || result.filters.to) && <span className="filter-chip">
-        <button disabled={busy} onClick={() => { setFilterOpen(true); setEditing(null); setPerson('') }}>기간 {result.filters.from || '처음'} ~ {result.filters.to || '제한 없음'} 고치기</button>
-        <button aria-label="기간 필터 지우기" disabled={busy} onClick={() => change({ ...result.filters, from: null, to: null })}>×</button>
-      </span>}
-      {(result.filters.people ?? []).map((name, index) => <span className="filter-chip" key={name}>
-        <button disabled={busy} onClick={() => { setPerson(name); setEditing(index); setFilterOpen(true) }}>
-          {name}{result.people.find((p) => p.text === name)?.found === false ? ' · 찾지 못함(필터 제외)' : ''} 고치기
-        </button>
-        <button aria-label={`${name} 필터 지우기`} disabled={busy} onClick={() => change({ ...result.filters, people: result.filters.people?.filter((_, i) => i !== index) })}>×</button>
-      </span>)}
+      {(result.filters.from || result.filters.to) && <FilterChip label="기간" disabled={busy}
+        onEdit={() => { setFilterOpen(true); setEditing(null); setPerson('') }}
+        onRemove={() => change({ ...result.filters, from: null, to: null })}>기간 {result.filters.from || '처음'} ~ {result.filters.to || '제한 없음'} 고치기</FilterChip>}
+      {(result.filters.people ?? []).map((name, index) => <FilterChip key={name} label={name} disabled={busy}
+        onEdit={() => { setPerson(name); setEditing(index); setFilterOpen(true) }}
+        onRemove={() => change({ ...result.filters, people: result.filters.people?.filter((_, i) => i !== index) })}>
+        {name}{result.people.find((p) => p.text === name)?.found === false ? ' · 찾지 못함(필터 제외)' : ''} 고치기
+      </FilterChip>)}
     </div>}
     <details className="card setup-form" open={filterOpen} onToggle={(e) => setFilterOpen(e.currentTarget.open)}>
       <summary>기간·사람 필터 직접 더하기 / 고치기</summary>
