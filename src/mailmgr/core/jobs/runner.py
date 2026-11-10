@@ -15,9 +15,16 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
+from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.store.db import Store, now_utc, savepoint
 
 T = TypeVar("T")
+
+FAILED_ITEMS = (
+    " FROM job_failure f JOIN job j ON j.id=f.job_id"
+    " WHERE j.kind=(SELECT kind FROM job WHERE id=?) AND f.stage=? AND f.resolved=0"
+    " AND f.item_ref>? AND (? IS NULL OR f.job_id=?)"
+)
 
 
 class JobState(StrEnum):
@@ -34,6 +41,7 @@ class BatchResult:
     processed: int  # 이번 묶음에서 다룬 항목 수(실패 포함)
     done: bool
     total: int | None = None  # 알면 전체 항목 수
+    remaining: int | None = None  # 이번 묶음 뒤 이 작업이 처리할 항목 수
 
 
 class BatchContext:
@@ -87,9 +95,7 @@ class BatchContext:
         return [
             str(row[0])
             for row in self.conn.execute(
-                "SELECT DISTINCT f.item_ref FROM job_failure f JOIN job j ON j.id=f.job_id"
-                " WHERE j.kind=(SELECT kind FROM job WHERE id=?) AND f.stage=? AND f.resolved=0"
-                " AND f.item_ref>? AND (? IS NULL OR f.job_id=?) ORDER BY f.item_ref LIMIT ?",
+                "SELECT DISTINCT f.item_ref" + FAILED_ITEMS + " ORDER BY f.item_ref LIMIT ?",
                 (
                     self.job_id,
                     stage,
@@ -100,6 +106,15 @@ class BatchContext:
                 ),
             )
         ]
+
+    def failed_count(self, stage: str, after: str) -> int:
+        """재시도 선택과 같은 범위에서 다음 커서 뒤의 실패 참조만 센다."""
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(DISTINCT f.item_ref)" + FAILED_ITEMS,
+                (self.job_id, stage, after, self.params.get("retry_job_id"), self.params.get("retry_job_id")),
+            ).fetchone()[0]
+        )
 
 
 class JobHandler(Protocol):
@@ -178,6 +193,13 @@ class JobRunner:
                     ctx = BatchContext(conn, job_id, params)
                     result = handler.run_batch(ctx, cursor)
                     self._save_progress(conn, job_id, result)
+            except GpuInterrupted as exc:
+                with self.store.batch() as conn:
+                    conn.execute(
+                        "UPDATE job SET state=?,pause_requested=0,error=? WHERE id=?",
+                        (JobState.PAUSED, exc.reason, job_id),
+                    )
+                return JobState.PAUSED
             except Exception as exc:
                 # 묶음 전체가 실패하면(원천을 열 수 없음 등) 진행 위치는 그대로 두고 작업을 실패로 표시한다.
                 with self.store.batch() as conn:
@@ -219,10 +241,14 @@ class JobRunner:
             (job_id, json.dumps(result.cursor, sort_keys=True), now),
         )
         conn.execute(
-            "UPDATE job SET progress_done = progress_done + ?, progress_total = COALESCE(?, progress_total),"
+            "UPDATE job SET progress_done = progress_done + ?, progress_total = CASE"
+            " WHEN ? IS NOT NULL THEN progress_done + ? + ? ELSE COALESCE(?, progress_total) END,"
             " state = ?, finished_at = ? WHERE id = ?",
             (
                 result.processed,
+                result.remaining,
+                result.processed,
+                result.remaining,
                 result.total,
                 JobState.DONE if result.done else JobState.RUNNING,
                 now if result.done else None,

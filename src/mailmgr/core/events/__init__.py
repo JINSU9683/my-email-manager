@@ -92,6 +92,61 @@ def advance(conn: sqlite3.Connection, subscriber: str, last_event_id: int) -> No
     )
 
 
+def pending_count(conn: sqlite3.Connection, subscriber: str, types: Collection[str]) -> int:
+    """fetch와 같은 구독 종류 중 커서 뒤에 남은 사건만 센다(본문은 읽지 않는다)."""
+    marks = ",".join("?" for _ in types)
+    return int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM event WHERE id>? AND type IN ({marks})",  # noqa: S608
+            (cursor_of(conn, subscriber), *types),
+        ).fetchone()[0]
+    )
+
+
+def unfinished(stage: str, types: Collection[str], version: str = "1") -> tuple[str, tuple[Any, ...]]:
+    """기능이 고른 입력 사건 판의 완료 기록을 SQL 조건으로 노출한다. 바깥 메일 별칭은 m이다."""
+    marks = ",".join("?" for _ in types)
+    return (
+        "NOT EXISTS (SELECT 1 FROM job_mail_done d WHERE d.stage=? AND d.mail_id=m.id AND d.version=?"  # noqa: S608
+        " AND d.revision>=COALESCE((SELECT MAX(r.event_id) FROM event_mail_revision r"
+        f" WHERE r.mail_id=m.id AND r.type IN ({marks})),0))",
+        (stage, version, *types),
+    )
+
+
+def mark_done(
+    conn: sqlite3.Connection,
+    stage: str,
+    mail_ids: Collection[int],
+    types: Collection[str],
+    version: str = "1",
+    *,
+    revision_limit: int = 2**63 - 1,
+) -> None:
+    """실제 항목 시도와 같은 트랜잭션에 입력 판을 저장한다. 실패 재시도는 이 기록을 우회한다."""
+    marks = ",".join("?" for _ in types)
+    query = (
+        "INSERT INTO job_mail_done(stage,mail_id,version,revision) VALUES (?,?,?,MIN(COALESCE("  # noqa: S608
+        f"(SELECT MAX(event_id) FROM event_mail_revision WHERE mail_id=? AND type IN ({marks})),0),?))"
+        " ON CONFLICT(stage,mail_id) DO UPDATE SET version=excluded.version,revision=excluded.revision"
+    )
+    conn.executemany(query, [(stage, mid, version, mid, *types, revision_limit) for mid in mail_ids])
+
+
+def unfinished_ids(
+    conn: sqlite3.Connection,
+    condition: tuple[str, tuple[Any, ...]],
+    mail_ids: Collection[int],
+    limit: int | None = None,
+) -> list[int]:
+    if not mail_ids:
+        return []
+    predicate, args = condition
+    query = "SELECT m.id FROM mail m WHERE m.id IN (" + ",".join("?" for _ in mail_ids) + ") AND ("  # noqa: S608
+    query += predicate + ") ORDER BY COALESCE(m.received_at,m.sent_at) DESC,m.id DESC LIMIT ?"
+    return [int(r[0]) for r in conn.execute(query, (*mail_ids, *args, limit if limit is not None else -1))]
+
+
 def prune(conn: sqlite3.Connection, *, older_than: str) -> int:
     """모든 구독자가 지나간 이벤트 중 `older_than`(UTC ISO)보다 오래된 것을 지운다."""
     row = conn.execute("SELECT MIN(last_event_id) AS m FROM event_cursor").fetchone()

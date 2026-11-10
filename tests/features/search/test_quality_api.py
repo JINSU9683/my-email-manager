@@ -102,6 +102,34 @@ def test_candidates_review_toggle_and_selected_evaluation(
     assert calls == ["eval_question"]
 
 
+def test_candidates_use_only_search_indexed_mails(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+    monkeypatch.setattr(LlmGateway, "invoke", lambda *args, **kwargs: calls.append(True))
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        # 등재됐지만 색인 전이면 검색이 찾을 수 없으므로 정답 후보로 쓰지 않는다.
+        response = client.post("/api/search/evaluation/candidates", json={})
+        assert response.status_code == 422
+        assert "색인" in response.json()["detail"]
+    assert not calls
+
+    run_index(indexer(store, FakeEmbedding())[0])
+    with store.batch() as conn:
+        add_mail(conn, 2)
+
+    def invoke(self, conn, stage, messages, data_class):
+        assert [mail["mail_id"] for mail in json.loads(messages[-1].content)] == [1]
+        return LlmResult('{"questions":[]}', 0, "fake", "ollama")
+
+    monkeypatch.setattr(LlmGateway, "invoke", invoke)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/search/evaluation/candidates", json={}).status_code == 200
+
+
 def test_candidates_reject_remote_before_calling_llm(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

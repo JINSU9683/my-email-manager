@@ -10,6 +10,54 @@ from mailmgr.core.jobs import GpuLease
 from mailmgr.features.interpretation.adapters.ollama import unload_all
 
 
+def test_memory_shortage_waits_then_acquires_and_search_never_waits() -> None:
+    from mailmgr.core.jobs.gpu import GpuMemory
+
+    values = iter([GpuMemory(3, 2), GpuMemory(3, 4)])
+    waited = []
+    at = [0.0]
+
+    def wait(seconds: float) -> None:
+        waited.append(seconds)
+        at[0] += seconds
+
+    lease = GpuLease(
+        {"embedding": lambda: None},
+        checker=lambda *_: next(values),
+        wait=wait,
+        clock=lambda: at[0],
+        poll_seconds=0.01,
+    )
+    lease.acquire("embedding", "model")
+    assert waited and lease.owner == "embedding" and lease.waiting is None
+    lease = GpuLease(
+        {"reranker": lambda: None},
+        checker=lambda *_: GpuMemory(3, 2),
+        wait=lambda _: pytest.fail("검색이 기다림"),
+    )
+    with lease.search_use() as usable:
+        assert not usable
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_memory_wait_timeout_and_cancel_interrupt_without_ownership(cancel: bool) -> None:
+    from mailmgr.core.jobs.gpu import GpuInterrupted, GpuMemory
+
+    at = [0.0]
+    lease = GpuLease(
+        {"embedding": lambda: None},
+        checker=lambda *_: GpuMemory(3, 2),
+        clock=lambda: at[0],
+        wait=lambda seconds: at.__setitem__(0, at[0] + seconds),
+        poll_seconds=0.1,
+    )
+    lease.configure_wait(timeout=0.3, stop_requested=lambda: cancel and at[0] > 0)
+    with pytest.raises(GpuInterrupted) as caught:
+        lease.acquire("embedding")
+    assert caught.value.reason == (None if cancel else "gpu_busy")
+    assert lease.owner is None and lease.waiting is None
+
+
 def test_handoff_unloads_previous_before_next_load() -> None:
     events: list[str] = []
     lease = GpuLease(

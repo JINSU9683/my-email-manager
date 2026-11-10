@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from mailmgr.app.config import Settings
+from mailmgr.app.gpu import GpuMonitor, remember_ollama
 from mailmgr.app.interpretation import WINDOW_KEY, load_window
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import QUERY_REWRITE_STAGE, SearchRuntime
@@ -279,27 +280,66 @@ def handlers(
         lease = runtime.lease
     else:
         embedding = LocalEmbedding(json.loads(configured[0])) if configured else LocalEmbedding()
-        lease = GpuLease({"ollama": lambda: release_ollama(store.writer), "embedding": embedding.unload})
+        monitor = GpuMonitor(
+            store.data_dir, lambda user: embedding.model_name if user == "embedding" else None
+        )
+        lease = GpuLease(
+            {"ollama": lambda: release_ollama(store.writer), "embedding": embedding.unload},
+            checker=monitor.check,
+        )
 
-    def acquire_ollama() -> None:
-        lease.acquire("ollama")
+    def acquire_ollama(stage: str = LLM_STAGE) -> None:
+        if llm is None:
+            lease.acquire("ollama")
+            return
+        st = load_stage(store.writer, stage)
+        if st.endpoint == "ollama":
+            lease.acquire("ollama", st.model)
+
+    def release_checked(conn: sqlite3.Connection, stage: str) -> None:
+        remember_ollama(conn, load_stage(conn, stage).model)
+        release_model(conn, stage)
+        lease.forget_model("ollama")
 
     # 무거운 작업: 최근 메일 묶음의 파일·메일 해석 → 메일 Markdown → 검색 색인.
     return {
         NORMALIZE: NormalizeJob(store.blobs),
-        TRIAGE: TriageJob(gateway_classifier(llm, acquire_ollama) if llm is not None else None),
+        TRIAGE: TriageJob(
+            gateway_classifier(
+                llm,
+                acquire_ollama,
+                loaded=lambda conn: remember_ollama(conn, load_stage(conn, LLM_STAGE).model),
+            )
+            if llm is not None
+            else None
+        ),
         EXTRACT: ExtractJob(store.blobs, current_state),
         OFFICE: OfficeJob(store.blobs, current_state, ComOfficeReader(), settings.data_dir, office_enabled),
-        FILES: FilesJob(store.blobs, current_state, llm, release_model, acquire=acquire_ollama),
-        MAILS: MailsJob(settings.data_dir / "okf", current_state, llm, release_model, acquire=acquire_ollama),
+        FILES: FilesJob(
+            store.blobs,
+            current_state,
+            llm,
+            release_checked,
+            acquire=acquire_ollama,
+            acquire_model=acquire_ollama,
+        ),
+        MAILS: MailsJob(
+            settings.data_dir / "okf",
+            current_state,
+            llm,
+            release_checked,
+            acquire=acquire_ollama,
+            acquire_model=acquire_ollama,
+        ),
         RECENT: RecentJob(
             store.blobs,
             settings.data_dir / "okf",
             current_state,
             llm,
-            release_model,
+            release_checked,
             window=load_window(store.writer),
             acquire=acquire_ollama,
+            acquire_model=acquire_ollama,
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",

@@ -10,10 +10,13 @@ type Candidate = { name: string; model: string; size: string; vram_gb: number; s
 type Download = { state: string; model: string | null; received_bytes: number; total_bytes: number; error?: string }
 type Source = { id: number; kind: string; display_name: string; path: string | null; status: string; mail_count: number; last_scan_at: string | null; folder_count: number; fallback: boolean }
 type Folder = { entry_id: string; store_id: string; path: string; name: string; count: number; depth: number; default: boolean; selectable: boolean; pst?: boolean }
-// 전체 수를 미리 알 수 없는 단계(이벤트·표를 보고 고르는 단계)는 처리한 수만 보인다.
+// 묶음 뒤 남은 수로 갱신한 전체·처리·잔여 수를 보이고, 셀 수 없는 단계는 처리 수만 보인다.
 function progressText(step: { state: string | null; progress_done: number | null; progress_total: number | null }) {
   if (step.state == null) return ''
-  if (step.progress_total != null) return ` · ${step.progress_done ?? 0} / ${step.progress_total}`
+  if (step.progress_total != null) {
+    const done = step.progress_done ?? 0
+    return ` · 처리 ${done.toLocaleString('ko-KR')} / 전체 ${step.progress_total.toLocaleString('ko-KR')} · 남은 ${(step.progress_total - done).toLocaleString('ko-KR')}`
+  }
   return ` · ${step.progress_done ?? 0}건 처리`
 }
 
@@ -23,7 +26,7 @@ function kindLabel(kind: string, url: string) {
 }
 
 type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
-type Build = { id: number; kind: string; state: string; error: string | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; steps: Step[] }
+type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[] }
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
 const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
@@ -277,7 +280,7 @@ function expanded(build: Build, index: number) {
 }
 
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
-  const { data, error, refresh } = useRemote<{ items: Build[] }>('/builds/current')
+  const { data, error, refresh } = useRemote<{ items: Build[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const active = data?.items.some((b) => ['queued', 'running'].includes(b.state))
@@ -294,10 +297,14 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     finally { setPending(false) }
   }
   return <section className="card"><h3>적재 및 검색 색인 진행</h3>
-    {initial && <p>최신 메일부터 첫 200통, 이후 1000통씩 검색을 준비합니다. 첫 물결이 끝나면 바로 사용할 수 있고 나머지는 배경에서 계속 적재합니다. 해석은 모든 물결 뒤 해석 시간대(기본 02:00~07:00)에 진행합니다.</p>}
+    {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
+    {initial && <p>최신 메일부터 200통씩 검색을 준비합니다. 첫 물결이 끝나면 바로 사용할 수 있고 나머지는 배경에서 계속 적재합니다. 해석은 모든 물결 뒤 해석 시간대(기본 02:00~07:00)에 진행합니다.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
+      {build.waves && <p role="status">배치 {build.waves.current.toLocaleString('ko-KR')} / {build.waves.total.toLocaleString('ko-KR')} · 남은 배치 {build.waves.remaining.toLocaleString('ko-KR')}개{build.state !== 'done' && build.waves.period && ` · ${build.waves.period.from} ~ ${build.waves.period.to} 메일 처리 중`}</p>}
+      {build.gpu_waiting && <p role="status">GPU 메모리 대기(필요 {build.gpu_waiting.required_gb.toFixed(1)} GB · 사용 가능 {build.gpu_waiting.available_gb.toFixed(1)} GB)</p>}
+      {build.pause_reason === 'gpu_busy' && <p className="hint" role="status">GPU 메모리 부족으로 일시정지했습니다. 다음 정기 실행이나 재개 버튼으로 같은 배치부터 이어 합니다.</p>}
       <p role="status">Office로 열 문서 {(build.office_pending ?? 0).toLocaleString('ko-KR')}개</p>
       {build.usable && <p role="status">바로 쓸 수 있음 · 최근 {build.searchable_mails ?? 0}통 검색 가능{build.state !== 'done' && ` · 나머지 ${build.remaining_mails ?? 0}통 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '적재 실패 · 재개 필요' : '배경에서 적재 중'}`}</p>}
       {build.stage_totals && <p className="muted">단계별 누적 처리: {Object.entries(build.stage_totals).map(([kind, count]) => `${STAGE[kind] ?? kind} ${count}건`).join(' · ')}</p>}
@@ -349,5 +356,22 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details><BuildProgress key={buildRevision} /></>
+  return <><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details><BuildProgress key={buildRevision} /></>
+}
+
+function GpuSettings() {
+  const { data, error, refresh } = useRemote<{ items: { model: string; required_gb: number | null }[] }>('/settings/gpu')
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [message, setMessage] = useState('')
+  const [pending, setPending] = useState(false)
+  const save = async (model: string, value: string) => {
+    setPending(true); setMessage('')
+    try { await request('/settings/gpu', { model, required_gb: Number(value) }); await refresh(); setMessage('필요 GPU 메모리를 저장했습니다.') }
+    catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <section className="setup-form"><h3>모델별 GPU 메모리</h3><p className="muted">모델 필요량에 여유 1 GB를 더해 확인합니다. 부족하면 1분마다 확인하고 1시간 수집은 10분, 나머지 빌드는 30분 뒤 일시정지합니다.</p>
+    {data?.items.map((item) => { const value = drafts[item.model] ?? (item.required_gb == null ? '' : String(item.required_gb)); return <div key={item.model}><label>{item.model} · 필요 GB<input aria-label={`${item.model} 필요 GB`} type="number" min="0" max="128" step="0.1" value={value} onChange={(e) => setDrafts({ ...drafts, [item.model]: e.target.value })} /></label><button disabled={pending || value === '' || !Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 128} onClick={() => void save(item.model, value)}>저장</button></div> })}
+    {(message || error) && <p role="status">{message || error}</p>}
+  </section>
 }

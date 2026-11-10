@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
+from mailmgr.app.gpu import gpu_memory
 from mailmgr.core.outlook import outlook_running
 from mailmgr.features.attachments.adapters.office_com import installed as office_installed
 
@@ -60,6 +61,7 @@ def ollama_status(base_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
 
 def inspect_environment(data_dir: Path, ollama_url: str) -> dict[str, Any]:
     gpus = gpu_info()
+    memory_check = gpu_memory() if gpus else None
     installed, running = outlook_installed(), outlook_running()
     ollama = ollama_status(ollama_url)
     free = shutil.disk_usage(data_dir).free
@@ -67,8 +69,15 @@ def inspect_environment(data_dir: Path, ollama_url: str) -> dict[str, Any]:
         {
             "name": "GPU",
             "status": "ok" if gpus else "warning",
-            "detail": ", ".join(f"{g['name']} · {g['vram_bytes'] / 1024**3:.1f}GB" for g in gpus)
-            or "NVIDIA GPU를 찾지 못했습니다. 드라이버와 nvidia-smi를 확인하세요.",
+            "detail": (
+                ", ".join(f"{g['name']} · {g['vram_bytes'] / 1024**3:.1f}GB" for g in gpus)
+                or "NVIDIA GPU를 찾지 못했습니다. 드라이버와 nvidia-smi를 확인하세요."
+            )
+            + (
+                f" · 빈 메모리 {memory_check[0]:.1f}GB"
+                if memory_check is not None
+                else " · GPU 여유 확인을 생략하고 진행합니다."
+            ),
         },
         {
             "name": "Outlook",
@@ -105,4 +114,11 @@ def inspect_environment(data_dir: Path, ollama_url: str) -> dict[str, Any]:
                 else "미설치 · 필요한 문서는 Office 대기로 남습니다.",
             }
         )
-    return {"items": items, "gpus": gpus, "ollama": ollama, "free_bytes": free, "data_dir": str(data_dir)}
+    return {
+        "items": items,
+        "gpus": gpus,
+        "ollama": ollama,
+        "free_bytes": free,
+        "data_dir": str(data_dir),
+        "gpu_memory_check": memory_check is not None,
+    }

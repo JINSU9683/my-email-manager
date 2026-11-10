@@ -12,7 +12,18 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from mailmgr.core.events import ATTACHMENT_TEXT_READY, MAIL_TRIAGED, advance, cursor_of, fetch, publish
+from mailmgr.core.events import (
+    ATTACHMENT_TEXT_READY,
+    MAIL_TRIAGED,
+    advance,
+    cursor_of,
+    fetch,
+    mark_done,
+    pending_count,
+    publish,
+    unfinished,
+    unfinished_ids,
+)
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.attachments.adapters.extract import EXTRACTOR_VERSION, extract
@@ -165,6 +176,24 @@ class Extractor:
         return True
 
 
+UPGRADE_SCOPE = (
+    " FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"
+    " WHERE t.extractor_version<? AND a.mail_id>?"
+)
+
+
+def extraction_pending() -> tuple[str, tuple[Any, ...]]:
+    receipt, args = unfinished(EXTRACT, {MAIL_TRIAGED}, str(EXTRACTOR_VERSION))
+    return (
+        "EXISTS (SELECT 1 FROM (SELECT blob_hash FROM body_image WHERE mail_id=m.id UNION"  # noqa: S608
+        " SELECT blob_hash FROM attachment WHERE mail_id=m.id AND is_inline=0 AND blob_hash IS NOT NULL) refs"
+        " WHERE NOT EXISTS (SELECT 1 FROM image i WHERE i.blob_hash=refs.blob_hash)"
+        " AND NOT EXISTS (SELECT 1 FROM attachment_text t WHERE t.blob_hash=refs.blob_hash"
+        " AND t.extractor_version>=?)) AND (" + receipt + ")",
+        (EXTRACTOR_VERSION, *args),
+    )
+
+
 class ExtractJob:
     """`mail.triaged`를 받아 등재·기록 전용 메일의 첨부 텍스트와 이미지 크기를 처리한다."""
 
@@ -194,6 +223,14 @@ class ExtractJob:
         return self._extractor
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
+            ids = ctx.params["mail_ids"]
+            targets = unfinished_ids(ctx.conn, extraction_pending(), ids, self.batch_size)
+            for mid in targets:
+                ctx.isolate(EXTRACT, f"mail:{mid}", partial(self._handler(ctx.conn).process_mail, mid))
+            mark_done(ctx.conn, EXTRACT, targets, {MAIL_TRIAGED}, str(EXTRACTOR_VERSION))
+            remaining = len(unfinished_ids(ctx.conn, extraction_pending(), ids))
+            return BatchResult(None, len(targets), remaining == 0, remaining=remaining)
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("attachments.extract", str(cursor or ""), self.batch_size)
             for ref in refs:
@@ -202,15 +239,16 @@ class ExtractJob:
                     ref,
                     partial(self._handler(ctx.conn).process_mail, int(ref.split(":")[1])),
                 )
-            return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
+            after = refs[-1] if refs else str(cursor or "")
+            return BatchResult(
+                after, len(refs), not refs, remaining=ctx.failed_count("attachments.extract", after)
+            )
         # 이벤트를 이미 지난 이전 판의 결과도 버전 증가 때 다시 검사한다.
         old = (
             []
             if self._upgrade_done
             else ctx.conn.execute(
-                "SELECT DISTINCT a.mail_id FROM attachment a"
-                " JOIN attachment_text t ON t.blob_hash=a.blob_hash"
-                " WHERE t.extractor_version<? AND a.mail_id>? ORDER BY a.mail_id LIMIT ?",
+                "SELECT DISTINCT a.mail_id" + UPGRADE_SCOPE + " ORDER BY a.mail_id LIMIT ?",
                 (
                     EXTRACTOR_VERSION,
                     int((cursor or {}).get("upgrade", 0)) if isinstance(cursor, dict) else 0,
@@ -221,17 +259,35 @@ class ExtractJob:
         if old:
             for row in old:
                 ctx.isolate(EXTRACT, f"mail:{row[0]}", partial(self._handler(ctx.conn).process_mail, row[0]))
-            return BatchResult({"upgrade": old[-1][0]}, len(old), False)
+            remaining = int(
+                ctx.conn.execute(
+                    "SELECT COUNT(DISTINCT a.mail_id)" + UPGRADE_SCOPE, (EXTRACTOR_VERSION, old[-1][0])
+                ).fetchone()[0]
+            )
+            return BatchResult(
+                {"upgrade": old[-1][0]},
+                len(old),
+                False,
+                remaining=remaining + pending_count(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}),
+            )
         self._upgrade_done = True
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
         for mid in dict.fromkeys(int(e.payload["mail_id"]) for e in page.events):
+            if not unfinished_ids(ctx.conn, extraction_pending(), [mid]):
+                continue
             ctx.isolate(
                 "attachments.extract", f"mail:{mid}", partial(self._handler(ctx.conn).process_mail, mid)
             )
+            mark_done(ctx.conn, EXTRACT, [mid], {MAIL_TRIAGED}, str(EXTRACTOR_VERSION))
         if page.scanned_to:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
-        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)
+        return BatchResult(
+            cursor=page.scanned_to,
+            processed=len(page.events),
+            done=page.scanned_to <= before,
+            remaining=pending_count(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}),
+        )
 
 
 # --- 비전·요약 ------------------------------------------------------------------------------------

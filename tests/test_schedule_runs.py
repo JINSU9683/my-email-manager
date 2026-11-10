@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ def test_regular_queue_deduplicates_and_hourly_has_no_interpretation(tmp_path: P
     store = open_store(tmp_path)
     try:
         bid = enqueue(store, "hourly")
-        assert enqueue(store, "hourly") == bid
+        assert enqueue(store, "hourly") is None
         steps = [r[0] for r in store.writer.execute("SELECT kind FROM build_step WHERE build_id=?", (bid,))]
         assert steps == [p for p in PIPELINE if not p.startswith("interpretation.")]
         night = enqueue(store, "nightly")
@@ -29,11 +30,62 @@ def test_regular_queue_deduplicates_and_hourly_has_no_interpretation(tmp_path: P
         store.close()
 
 
+@pytest.mark.parametrize("state", ["queued", "running", "paused", "failed"])
+@pytest.mark.parametrize("kind", ["initial", "hourly", "nightly", "sync"])
+def test_hourly_skips_oldest_unfinished_and_resets(tmp_path: Path, state: str, kind: str) -> None:
+    with closing(open_store(tmp_path)) as store:
+        first = enqueue(store, kind)
+        with store.batch() as conn:
+            conn.execute("UPDATE build SET state=? WHERE id=?", (state, first))
+        enqueue(store, "pst_add")
+        for count in (1, 2):
+            assert enqueue(store, "hourly") is None
+            value = json.loads(
+                store.writer.execute(
+                    "SELECT value FROM setting WHERE key='schedule.hourly_skipped'"
+                ).fetchone()[0]
+            )
+            assert value["count"] == count
+            assert value["build_id"] == first
+            assert value["last_at"].endswith("Z")
+        with store.batch() as conn:
+            conn.execute("UPDATE build SET state='done'")
+        assert enqueue(store, "hourly") is not None
+        assert (
+            store.writer.execute("SELECT 1 FROM setting WHERE key='schedule.hourly_skipped'").fetchone()
+            is None
+        )
+
+
+@pytest.mark.parametrize("kind", ["nightly", "sync"])
+def test_other_regular_builds_keep_same_kind_deduplication(tmp_path: Path, kind: str) -> None:
+    with closing(open_store(tmp_path)) as store:
+        enqueue(store, "initial")
+        bid = enqueue(store, kind)
+        assert bid is not None
+        assert enqueue(store, kind) == bid
+
+
+def test_hourly_cli_logs_skip_for_paused_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.app.build import run_cli
+
+    with closing(open_store(tmp_path)) as store:
+        bid = enqueue(store, "initial")
+        with store.batch() as conn:
+            conn.execute("UPDATE build SET state='paused' WHERE id=?", (bid,))
+    monkeypatch.setattr(run_cli, "request_server", lambda *_: False)
+    assert run_cli.run_once(Settings(data_dir=tmp_path), "hourly") == 0
+    assert "hourly skipped" in (tmp_path / "logs/run.log").read_text()
+    with closing(open_store(tmp_path)) as store:
+        assert store.writer.execute("SELECT COUNT(*) FROM build").fetchone()[0] == 1
+
+
 @pytest.mark.parametrize("running", [False, True])
 def test_nightly_runs_pending_before_sync_and_records_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, running: bool
 ) -> None:
     from mailmgr.app.build import runs
+    from mailmgr.app.build.worker import WAVE_PIPELINE
     from mailmgr.core.jobs import JobState
     from mailmgr.features.ingestion.com_job import SyncResult
 
@@ -70,8 +122,15 @@ def test_nightly_runs_pending_before_sync_and_records_fallback(
     worker = BuildWorker(
         Settings(data_dir=tmp_path), lambda *_: {k: Handler(k) for k in (*PIPELINE, "ingestion.pst_capture")}
     )
-    worker.run_next(store)
-    assert calls == ([] if running else ["ingestion.pst_capture"]) + ["sync", *PIPELINE]
+    while worker.run_next(store):
+        pass
+    assert calls == ([] if running else ["ingestion.pst_capture"]) + [
+        "sync",
+        *WAVE_PIPELINE,
+        "interpretation.recent",
+        "ingestion.okf_render",
+        "search.index",
+    ]
     results = [
         json.loads(r[0])
         for r in store.writer.execute(

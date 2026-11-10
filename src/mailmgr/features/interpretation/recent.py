@@ -73,10 +73,19 @@ class RecentJob:
         clock: Callable[[], datetime] = datetime.now,
         timer: Callable[[], float] = time.monotonic,
         acquire: Callable[[], None] | None = None,
+        acquire_model: Callable[[str], None] | None = None,
     ) -> None:
-        self.files = FilesJob(blobs, mail_state, gateway, release, acquire=acquire)
-        self.mails = MailsJob(root, mail_state, gateway, release, acquire=acquire)
+        self.files = FilesJob(
+            blobs, mail_state, gateway, release, acquire=acquire, acquire_model=acquire_model
+        )
+        self.mails = MailsJob(
+            root, mail_state, gateway, release, acquire=acquire, acquire_model=acquire_model
+        )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
+        self._pending: list[int] | None = None
+
+    def finish(self) -> None:
+        self._pending = None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         started = self.timer()
@@ -84,7 +93,9 @@ class RecentJob:
         processed, file_count = 0, 0
         deferred = not self.window.contains(self.clock())
         after = previous.get("after")
-        pending = pending_mails(ctx.conn, self.mails.mail_state, after=after, limit=50 if after else None)
+        if self._pending is None:
+            self._pending = pending_mails(ctx.conn, self.mails.mail_state, after=after)
+        pending = self._pending
         baseline = previous.get("remaining_mails", len(pending))
         writer = InterpretationWriter(ctx.conn, self.mails.root, self.mails.mail_state)
         attempted_mail = False
@@ -123,6 +134,9 @@ class RecentJob:
             if self.mails.release and self.mails.gateway and attempted_mail:
                 self.mails.release(ctx.conn, MAIL_STAGE)
         done = deferred or len(pending) < 50
+        # 입력 지문은 SQL COUNT로 비교할 수 없다. 이미 고른 최근순 실행 목록의 길이를
+        # 재사용한다. 멈췄다 재개하면 커서 뒤를 새로 골라 바뀐 메일도 반영한다.
+        self._pending = pending[50:]
         # 각 묶음마다 앞선 메일을 다시 비교하지 않는다. 종료 때 실제 잔여량을 한 번 확인한다.
         remaining = len(pending_mails(ctx.conn, self.mails.mail_state)) if done else baseline - processed
         if pending:
@@ -147,4 +161,4 @@ class RecentJob:
             "deferred": deferred,
             "after": after,
         }
-        return BatchResult(result, processed, done)
+        return BatchResult(result, processed, done, remaining=0 if done else len(self._pending))

@@ -18,7 +18,7 @@ def store(tmp_path: Path) -> Store:
 
 def test_migrate_is_idempotent(tmp_path: Path) -> None:
     s = Store(tmp_path)
-    assert s.migrate(CORE_MIGRATIONS) == [("core", 1)]
+    assert s.migrate(CORE_MIGRATIONS) == [("core", 1), ("core", 2), ("core", 3)]
     assert s.migrate(CORE_MIGRATIONS) == []
     tables = {r["name"] for r in s.writer.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"job", "job_checkpoint", "job_failure", "event", "event_cursor", "purge_tombstone"} <= tables

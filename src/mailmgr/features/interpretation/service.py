@@ -162,11 +162,13 @@ class FilesJob:
         batch_size: int = 4,
         *,
         acquire: Callable[[], None] | None = None,
+        acquire_model: Callable[[str], None] | None = None,
     ) -> None:
         self.blobs, self.mail_state, self.gateway = blobs, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.loaded: str | None = None
         self.acquire = acquire
+        self.acquire_model = acquire_model
 
     def pending(
         self, conn: sqlite3.Connection, limit: int, mail_ids: Sequence[int] | None = None
@@ -222,8 +224,11 @@ class FilesJob:
         return (result + scans + descriptions)[:limit]
 
     def _switch(self, conn: sqlite3.Connection, stage: str | None) -> None:
-        if stage is not None and self.acquire:
-            self.acquire()
+        if stage is not None:
+            if self.acquire_model:
+                self.acquire_model(stage)
+            elif self.acquire:
+                self.acquire()
         if self.loaded and self.loaded != stage and self.release:
             self.release(conn, self.loaded)
         self.loaded = stage
@@ -248,7 +253,14 @@ class FilesJob:
             seen.append(ref)
         if not items:
             self._switch(ctx.conn, None)
-        return BatchResult(seen if ctx.params.get("retry_failed") else None, len(items), not items)
+        # 선택은 mail_state 콜백·mail_files의 파일 참조/장식 판정을 거친다. SQL COUNT만으로
+        # 셀 수 없고 매 묶음마다 전체 메일과 파일을 다시 조립하면 5만 통에서 제곱 비용이 든다.
+        return BatchResult(
+            seen if ctx.params.get("retry_failed") else None,
+            len(items),
+            not items,
+            remaining=None if items else 0,
+        )
 
     def process_item(self, ctx: BatchContext, kind: str, h: str) -> None:
         """합친 해석 단계와 실패 재시도가 같은 항목 처리·실패 기록을 사용한다."""
@@ -487,10 +499,12 @@ class MailsJob:
         batch_size: int = 10,
         *,
         acquire: Callable[[], None] | None = None,
+        acquire_model: Callable[[str], None] | None = None,
     ) -> None:
         self.root, self.mail_state, self.gateway = root, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.acquire = acquire
+        self.acquire_model = acquire_model
         self._after = 0
         self._started = False
 
@@ -549,7 +563,14 @@ class MailsJob:
         if not inputs:
             writer.indexes()
         self._after = after
-        return BatchResult(seen if ctx.params.get("retry_failed") else None, len(inputs), not inputs)
+        # 대기는 Python에서 본문·파일을 조립한 입력 지문과 콜백으로 판별한다. 잔여 수만
+        # 구하려고 커서 뒤 전체를 매번 조립하면 제곱 비용이므로 진행 중에는 알 수 없음이다.
+        return BatchResult(
+            seen if ctx.params.get("retry_failed") else None,
+            len(inputs),
+            not inputs,
+            remaining=None if inputs else 0,
+        )
 
     def process_item(self, ctx: BatchContext, value: MailInput) -> None:
         try:
@@ -576,7 +597,9 @@ class MailsJob:
         relations: dict[str, str] = {}
         status, model, run_id = "done", None, None
         if self.gateway and (method == "llm" or value.files):
-            if self.acquire:
+            if self.acquire_model:
+                self.acquire_model(MAIL_STAGE)
+            elif self.acquire:
                 self.acquire()
             data = {
                 "title": value.subject,

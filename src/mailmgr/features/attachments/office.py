@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from mailmgr.core.events import ATTACHMENT_TEXT_READY, mark_done, unfinished
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.attachments.adapters.sniff import extension
@@ -18,6 +19,25 @@ from mailmgr.features.attachments.service import MailState, _announce, _eligible
 OFFICE = "attachments.office"
 OFFICE_SETTING = "attachments.office_enabled"
 MAX_BYTES = 50 * 1024**2
+PENDING_SCOPE = " FROM attachment_text WHERE status='needs_office' AND blob_hash>?"
+
+
+def office_pending() -> tuple[str, tuple[Any, ...]]:
+    receipt, args = unfinished(OFFICE, {ATTACHMENT_TEXT_READY})
+    return (
+        "EXISTS (SELECT 1 FROM attachment a JOIN attachment_text t ON t.blob_hash=a.blob_hash"  # noqa: S608
+        " WHERE a.mail_id=m.id AND t.status='needs_office') AND (" + receipt + ")",
+        args,
+    )
+
+
+def _scope(mail_ids: list[int]) -> tuple[str, tuple[Any, ...]]:
+    marks = ",".join("?" for _ in mail_ids)
+    return (
+        " AND blob_hash IN (SELECT blob_hash FROM attachment WHERE mail_id IN (" + marks + ")"  # noqa: S608
+        " UNION SELECT blob_hash FROM body_image WHERE mail_id IN (" + marks + "))",
+        (*mail_ids, *mail_ids),
+    )
 
 
 def office_format(detected: str, filename: str | None) -> tuple[str, str] | None:
@@ -97,11 +117,17 @@ class OfficeJob:
         return "OfficeReadFailed" if got.status == "failed" else None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        ids = ctx.params.get("mail_ids")
+        scope, scope_args = _scope(ids) if ids is not None else ("", ())
         if not self.enabled(ctx.conn):
-            return BatchResult(cursor, 0, True)
+            if ids is not None:
+                mark_done(ctx.conn, OFFICE, ids, {ATTACHMENT_TEXT_READY})
+            return BatchResult(cursor, 0, True, remaining=0)
         available = self.reader.available()
         if not any(available.values()):
-            return BatchResult(cursor, 0, True)
+            if ids is not None:
+                mark_done(ctx.conn, OFFICE, ids, {ATTACHMENT_TEXT_READY})
+            return BatchResult(cursor, 0, True, remaining=0)
         retry = bool(ctx.params.get("retry_failed"))
         if retry:
             hashes = ctx.failed_items(OFFICE, str(cursor or ""), 1)
@@ -109,13 +135,14 @@ class OfficeJob:
             hashes = [
                 r[0]
                 for r in ctx.conn.execute(
-                    "SELECT blob_hash FROM attachment_text WHERE status='needs_office' AND blob_hash>?"
-                    " ORDER BY blob_hash LIMIT 1",
-                    (str(cursor or ""),),
+                    "SELECT blob_hash" + PENDING_SCOPE + scope + " ORDER BY blob_hash LIMIT 1",
+                    (str(cursor or ""), *scope_args),
                 )
             ]
         if not hashes:
-            return BatchResult(cursor, 0, True)
+            if ids is not None:
+                mark_done(ctx.conn, OFFICE, ids, {ATTACHMENT_TEXT_READY})
+            return BatchResult(cursor, 0, True, remaining=0)
         digest = hashes[0]
         row = ctx.conn.execute(
             "SELECT detected_type FROM attachment_text WHERE blob_hash=?", (digest,)
@@ -134,4 +161,13 @@ class OfficeJob:
                 failure = ctx.isolate(OFFICE, digest, partial(self._process, ctx, digest, *target))
                 if failure:
                     ctx.record_failure(OFFICE, digest, failure)
-        return BatchResult(digest, 1, False)
+        remaining = (
+            ctx.failed_count(OFFICE, digest)
+            if retry
+            else int(
+                ctx.conn.execute("SELECT COUNT(*)" + PENDING_SCOPE + scope, (digest, *scope_args)).fetchone()[
+                    0
+                ]
+            )
+        )
+        return BatchResult(digest, 1, False, remaining=remaining)

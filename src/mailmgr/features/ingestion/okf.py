@@ -31,6 +31,10 @@ from mailmgr.core.events import (
     advance,
     cursor_of,
     fetch,
+    mark_done,
+    pending_count,
+    unfinished,
+    unfinished_ids,
 )
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.markdown.documents import clean, expose, extension, label
@@ -688,7 +692,9 @@ class OkfWriter:
         )
 
     # --- 묶음 ---------------------------------------------------------------------------------
-    def render(self, mail_ids: Iterable[int], *, defer_indexes: bool = False) -> None:
+    def render(
+        self, mail_ids: Iterable[int], *, defer_indexes: bool = False, expand_related: bool = True
+    ) -> None:
         """메일 문서와 관련 스레드·월 목록·최상위 목록을 다시 만든다."""
         months: set[str] = set()
         threads: set[int] = set()
@@ -712,7 +718,7 @@ class OkfWriter:
                     "SELECT mail_id FROM thread_member WHERE parent_mail_id = ?", (mid,)
                 )
             }
-            for child in sorted(quoting | children):
+            for child in sorted(quoting | children) if expand_related else ():
                 # 이 메일을 인용·부모로 가리키는 문서의 링크도 바뀔 수 있다
                 months |= self.render_mail(child)
         for p in () if defer_indexes else self.root.glob("threads/t-*.md"):
@@ -779,6 +785,18 @@ class OkfWriter:
         return row
 
 
+def rendering_pending(version: str = str(FORMAT_VERSION)) -> tuple[str, tuple[Any, ...]]:
+    return unfinished(OKF_RENDER, OkfRenderJob.TYPES, version)
+
+
+def rendering_cleanup() -> tuple[str, tuple[Any, ...]]:
+    predicate, args = rendering_pending()
+    return (
+        "(" + predicate + ") AND EXISTS (SELECT 1 FROM job_mail_done d WHERE d.stage=? AND d.mail_id=m.id)",  # noqa: S608
+        (*args, OKF_RENDER),
+    )
+
+
 class OkfRenderJob:
     """정규화·등재·첨부 텍스트·사본·삭제 이벤트를 받아 해당 메일 문서와 목록을 다시 만든다."""
 
@@ -802,14 +820,31 @@ class OkfRenderJob:
         self.interpretation_exists = interpretation_exists
         self._writer: OkfWriter | None = None
         self._start_event = 0
+        self._version: str | None = None
 
     def finish(self) -> None:
         self._writer = None
+        self._version = None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        revision_limit = int(ctx.conn.execute("SELECT COALESCE(MAX(id),0) FROM event").fetchone()[0])
+        if self._version is None:
+            canonical = Path(ctx.conn.execute("PRAGMA database_list").fetchone()["file"]).parent / "okf"
+            self._version = str(FORMAT_VERSION)
+            if self.root.resolve() != canonical.resolve():
+                self._version += ":" + str(self.root.resolve())
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, self.TYPES, limit=self.batch_size)
-        ids = [int(e.payload["mail_id"]) for e in page.events if "mail_id" in e.payload]
+        scoped = "mail_ids" in ctx.params
+        ids = (
+            unfinished_ids(
+                ctx.conn, rendering_pending(self._version), ctx.params["mail_ids"], self.batch_size
+            )
+            if scoped
+            else [int(e.payload["mail_id"]) for e in page.events if "mail_id" in e.payload]
+        )
+        if not scoped:
+            ids = unfinished_ids(ctx.conn, rendering_pending(self._version), ids)
         if self._writer is None:
             self._start_event = int(ctx.conn.execute("SELECT COALESCE(MAX(id), 0) FROM event").fetchone()[0])
             self._writer = OkfWriter(
@@ -831,12 +866,23 @@ class OkfRenderJob:
         if late:
             writer.forget_rendered(late)
         if ids:
-            writer.render(ids, defer_indexes=True)
-        done = page.scanned_to <= before
-        if done and cursor is not None:
+            writer.render(ids, defer_indexes=True, expand_related=not scoped)
+            mark_done(ctx.conn, OKF_RENDER, ids, self.TYPES, self._version, revision_limit=revision_limit)
+        remaining = (
+            len(unfinished_ids(ctx.conn, rendering_pending(self._version), ctx.params["mail_ids"]))
+            if scoped
+            else pending_count(ctx.conn, SUBSCRIBER, self.TYPES)
+        )
+        done = remaining == 0 if scoped else page.scanned_to <= before
+        if done and (scoped or cursor is not None):
             # 매 묶음마다 전체 Markdown을 읽고 목록을 다시 쓰면 초기 구축이 제곱으로 느려진다.
             # 파일·커서는 계속 묶음마다 저장하고 목록·고아 파일 정리는 마지막에 한 번 한다.
             writer.render(())
-        if page.scanned_to:
+        if page.scanned_to and not scoped:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
-        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=done)
+        return BatchResult(
+            cursor=page.scanned_to,
+            processed=len(ids) if scoped else len(page.events),
+            done=done,
+            remaining=remaining,
+        )

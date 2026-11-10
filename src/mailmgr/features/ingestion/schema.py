@@ -236,6 +236,7 @@ WITH revisions AS (
     SELECT CAST(json_extract(payload,'$.mail_id') AS INTEGER) AS mail_id,MAX(id) AS event_id
     FROM event WHERE type='mail.captured' GROUP BY mail_id
 )
+
 UPDATE mail SET captured_event_id=revisions.event_id
 FROM revisions WHERE mail.id=revisions.mail_id;
 UPDATE mail SET normalization_attempted_event_id=captured_event_id
@@ -249,6 +250,17 @@ BEGIN
     WHERE id=CAST(json_extract(NEW.payload,'$.mail_id') AS INTEGER);
 END;
 CREATE INDEX mail_recent ON mail(COALESCE(received_at,sent_at) DESC,id DESC);
+""",
+    )
+)
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        6,
+        """
+CREATE INDEX attachment_blob_mail ON attachment(blob_hash,mail_id);
+CREATE INDEX body_image_blob_mail ON body_image(blob_hash,mail_id);
 """,
     )
 )

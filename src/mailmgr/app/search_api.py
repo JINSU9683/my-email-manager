@@ -149,7 +149,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
             except Exception as exc:
                 # 예외에 모델 응답이나 메일이 들어 있을 수 있어 응답·로그에 복제하지 않는다.
                 raise HTTPException(
-                    422, "후보를 만들지 못했습니다. 최근 등재 메일과 로컬 LLM 설정을 확인하세요"
+                    422, "후보를 만들지 못했습니다. 검색 색인까지 끝난 등재 메일과 로컬 LLM 설정을 확인하세요"
                 ) from exc
             finally:
                 store.close()

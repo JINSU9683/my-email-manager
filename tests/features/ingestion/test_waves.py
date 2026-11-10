@@ -88,8 +88,7 @@ def test_recent_wave_is_usable_then_pause_restart(
 ) -> None:
     from mailmgr.app.build import worker as module
 
-    monkeypatch.setattr(module, "FIRST_WAVE_SIZE", 3)
-    monkeypatch.setattr(module, "NEXT_WAVE_SIZE", 5)
+    monkeypatch.setitem(module.WAVE_SIZES, kind, 3)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     for mid in range(1, 10):
@@ -180,7 +179,7 @@ def test_restart_mid_wave_keeps_selected_ids_and_checkpoint(
 ) -> None:
     from mailmgr.app.build import worker as module
 
-    monkeypatch.setattr(module, "FIRST_WAVE_SIZE", 3)
+    monkeypatch.setitem(module.WAVE_SIZES, "initial", 3)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     for mid in range(1, 7):
@@ -218,11 +217,104 @@ def test_restart_mid_wave_keeps_selected_ids_and_checkpoint(
     store.close()
 
 
+@pytest.mark.parametrize(
+    "kind,size", [("initial", 200), ("pst_add", 200), ("hourly", 50), ("nightly", 200), ("sync", 200)]
+)
+def test_build_kind_selects_wave_size(tmp_path: Path, kind: str, size: int) -> None:
+    store = open_store(tmp_path)
+    try:
+        bid = enqueue(store, kind)
+        params = json.loads(
+            store.writer.execute(
+                "SELECT params FROM build_step WHERE build_id=? AND kind='ingestion.normalize'", (bid,)
+            ).fetchone()[0]
+        )
+        assert params == {"wave": 1, "wave_limit": size}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("kind", ["initial", "pst_add", "hourly", "nightly", "sync"])
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_all_waves_resume_fixed_ids_after_new_mail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, shutdown: bool
+) -> None:
+    from mailmgr.app.build import worker as module
+
+    monkeypatch.setitem(module.WAVE_SIZES, kind, 3)
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    for mid in range(1, 6):
+        add_raw(store, mid)
+    bid = enqueue(store, kind)
+
+    class Pausing(NormalizeJob):
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            result = super().run_batch(ctx, cursor)
+            if shutdown:
+                worker._stop.set()
+            else:
+                worker.pause(bid)
+            return result
+
+    def paused(s: Store, config: Settings) -> dict:
+        return {**factory(s, config), "ingestion.normalize": Pausing(s.blobs, batch_size=2)}
+
+    worker = BuildWorker(settings, paused)
+    worker.run_next(store)
+    before = build_status(store, bid)
+    assert before["waves"] == {
+        "current": 1,
+        "total": 2,
+        "remaining": 1,
+        "size": 3,
+        "period": {"from": "2026-01-03", "to": "2026-01-05"},
+    }
+    job_id = store.writer.execute(
+        "SELECT job_id FROM build_step WHERE build_id=? AND kind='ingestion.normalize'", (bid,)
+    ).fetchone()[0]
+
+    def checkpoint() -> dict:
+        return json.loads(
+            store.writer.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (job_id,)).fetchone()[0]
+        )
+
+    assert checkpoint()["mail_ids"] == [5, 4, 3]
+    add_raw(store, 6)
+    assert build_status(store, bid)["waves"]["period"] == before["waves"]["period"]
+    store.close()
+    store = open_store(tmp_path)
+    worker = BuildWorker(settings, factory)
+    if not shutdown:
+        assert not worker.run_next(store)
+        resume(store, bid)
+    worker.run_next(store)
+    assert checkpoint()["mail_ids"] == [5, 4, 3]
+    assert checkpoint()["after"] == 3
+    assert [r[0] for r in store.writer.execute("SELECT mail_id FROM mail_body ORDER BY mail_id")] == [3, 4, 5]
+    while worker.run_next(store):
+        pass
+    status = build_status(store, bid)
+    assert status["state"] == "done"
+    assert status["usable"] is (kind in {"initial", "pst_add"})
+    assert status["waves"] == {"current": 2, "total": 2, "remaining": 0, "size": 3, "period": None}
+    jobs = store.writer.execute(
+        "SELECT c.cursor FROM build_step s JOIN job_checkpoint c ON c.job_id=s.job_id"
+        " WHERE s.build_id=? AND s.kind='ingestion.normalize' ORDER BY s.seq",
+        (bid,),
+    ).fetchall()
+    assert [json.loads(row[0])["mail_ids"] for row in jobs] == [[5, 4, 3], [6, 2, 1]]
+    names = [r[0] for r in store.writer.execute("SELECT kind FROM build_step WHERE build_id=?", (bid,))]
+    assert names.count("interpretation.recent") == (0 if kind == "hourly" else 1)
+    assert names.count("search.index") == (2 if kind == "hourly" else 3)
+    store.close()
+
+
 def test_failed_wave_item_is_isolated_and_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from mailmgr.app.build import worker as module
     from mailmgr.features.ingestion.normalize import Normalizer
 
-    monkeypatch.setattr(module, "FIRST_WAVE_SIZE", 3)
+    monkeypatch.setitem(module.WAVE_SIZES, "initial", 3)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     for mid in range(1, 6):
@@ -311,8 +403,7 @@ def test_old_wave_promotes_recent_mail_only_after_human_reply(
 ) -> None:
     from mailmgr.app.build import worker as module
 
-    monkeypatch.setattr(module, "FIRST_WAVE_SIZE", 1)
-    monkeypatch.setattr(module, "NEXT_WAVE_SIZE", 1)
+    monkeypatch.setitem(module.WAVE_SIZES, "initial", 1)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     add_raw(store, 2)

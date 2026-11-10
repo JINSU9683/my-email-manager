@@ -23,7 +23,11 @@ EVAL_QUESTION_STAGE = "eval_question"
 def generate_candidates(
     conn: sqlite3.Connection, gateway: LlmGateway, *, count: int = 20
 ) -> list[dict[str, Any]]:
-    """최근 등재 메일로 후보를 만든다. 사용자가 채택하기 전에는 저장하지 않는다."""
+    """검색 색인까지 끝난 최근 등재 메일로 후보를 만든다. 사용자가 채택하기 전에는 저장하지 않는다.
+
+    `mail_status.state='indexed'`는 등재 판정일 뿐이라, 색인 전 메일을 정답으로 쓰면
+    검색이 찾을 수 없어 recall이 품질과 무관하게 0이 된다.
+    """
     stage = load_stage(conn, EVAL_QUESTION_STAGE)
     endpoint = load_endpoint(conn, stage.endpoint)
     url = urlparse(endpoint.base_url)
@@ -36,12 +40,14 @@ def generate_candidates(
     mails = conn.execute(
         "SELECT m.id,m.subject,b.new_body_md FROM mail m"
         " JOIN mail_status s ON s.mail_id=m.id JOIN mail_body b ON b.mail_id=m.id"
+        " JOIN index_source i ON i.owner_kind='mail' AND i.owner_key=CAST(m.id AS TEXT)"
+        " AND i.triage_state='indexed'"
         " WHERE s.state='indexed' AND trim(b.new_body_md)<>''"
         " ORDER BY COALESCE(m.received_at,m.sent_at,m.created_at) DESC,m.id DESC LIMIT ?",
         (min(max(count, 1), 20),),
     ).fetchall()
     if not mails:
-        raise ValueError("후보를 만들 최근 등재 메일이 없습니다")
+        raise ValueError("후보를 만들 검색 색인된 등재 메일이 없습니다")
     result = gateway.invoke(
         conn,
         EVAL_QUESTION_STAGE,

@@ -58,6 +58,22 @@ def test_runs_to_completion(store: Store) -> None:
     assert row["finished_at"] is not None
 
 
+def test_remaining_updates_total_after_batch_and_overrides_total(store: Store) -> None:
+    class Growing:
+        kind = "growing"
+
+        def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+            remaining = [3, 5, 0][cursor or 0]
+            return BatchResult((cursor or 0) + 1, 2, remaining == 0, total=99, remaining=remaining)
+
+    runner = JobRunner(store, {"growing": Growing()})
+    jid = runner.submit("growing")
+    for done, total in [(2, 5), (4, 9), (6, 6)]:
+        runner.run(jid, max_batches=1)
+        row = runner._load(jid)
+        assert (row["progress_done"], row["progress_total"]) == (done, total)
+
+
 def test_failed_item_is_isolated(store: Store) -> None:
     runner = JobRunner(store, {"count": CountHandler(total=6, size=4, bad=frozenset({2}))})
     job = runner.submit("count")

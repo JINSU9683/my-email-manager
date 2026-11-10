@@ -13,13 +13,13 @@ from typing import Any, TypeVar
 
 from mailmgr.app.assembly import gateway, handlers
 from mailmgr.app.build.runs import OUTLOOK_SYNC, PENDING_PST, RUN_KINDS, log_run, run_capture_step
+from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
-from mailmgr.core.jobs import JobHandler, JobRunner, JobState
+from mailmgr.core.jobs import GpuLease, JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
 from mailmgr.features.ingestion.com_job import COM_CAPTURE, ComCaptureJob
-from mailmgr.features.ingestion.normalize import pending_wave
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob
 from mailmgr.features.search.service import clear_index
 
@@ -33,8 +33,7 @@ PIPELINE = (
     "search.index",
 )
 WAVE_PIPELINE = tuple(name for name in PIPELINE if name != "interpretation.recent")
-FIRST_WAVE_SIZE = 200
-NEXT_WAVE_SIZE = 1000
+WAVE_SIZES = {"initial": 200, "pst_add": 200, "hourly": 50, "nightly": 200, "sync": 200}
 Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
 T = TypeVar("T")
 
@@ -71,13 +70,39 @@ def enqueue(
     if kind not in {"initial", "pst_add", "retry", "rebuild_index", "rules", *RUN_KINDS}:
         raise ValueError("지원하지 않는 빌드 종류")
     if kind in RUN_KINDS:
-        if (
-            kind == "hourly"
-            and store.writer.execute(
-                "SELECT 1 FROM build WHERE kind='nightly' AND state='running'"
+        with store.batch() as conn:
+            waiting = conn.execute(
+                "SELECT id FROM build WHERE state='paused' AND pause_reason='gpu_busy'"
+                " ORDER BY created_at,id LIMIT 1"
             ).fetchone()
-        ):
-            return None
+            if waiting:
+                conn.execute(
+                    "UPDATE build SET state='queued',pause_reason=NULL,error=NULL WHERE id=?", (waiting[0],)
+                )
+                if kind == "hourly":
+                    conn.execute("DELETE FROM setting WHERE key='schedule.hourly_skipped'")
+                return int(waiting[0])
+        if kind == "hourly":
+            with store.batch() as conn:
+                blocking = conn.execute(
+                    "SELECT id FROM build WHERE state IN ('queued','running','paused','failed')"
+                    " ORDER BY created_at,id LIMIT 1"
+                ).fetchone()
+                if blocking:
+                    previous = conn.execute(
+                        "SELECT value FROM setting WHERE key='schedule.hourly_skipped'"
+                    ).fetchone()
+                    value = {
+                        "count": (json.loads(previous[0])["count"] if previous else 0) + 1,
+                        "last_at": now_utc(),
+                        "build_id": blocking[0],
+                    }
+                    conn.execute(
+                        "INSERT INTO setting(key,value) VALUES ('schedule.hourly_skipped',?)"
+                        " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (json.dumps(value),),
+                    )
+                    return None
         existing = store.writer.execute(
             "SELECT id FROM build WHERE kind=? AND state IN ('queued','running') ORDER BY id LIMIT 1", (kind,)
         ).fetchone()
@@ -114,9 +139,8 @@ def enqueue(
                     " WHERE s.kind='outlook' AND s.status='active' AND f.watched=1 ORDER BY s.id"
                 )
             )
-            steps.extend(
-                (name, {}) for name in PIPELINE if kind != "hourly" or not name.startswith("interpretation.")
-            )
+            options.update(wave_mode=True, wave_size=WAVE_SIZES[kind], wave_scope=2)
+            steps.extend(_wave_steps(WAVE_SIZES[kind], 1))
         elif kind != "rebuild_index":
             for row in store.writer.execute(
                 "SELECT id, kind FROM source WHERE status != 'unregistered' ORDER BY id"
@@ -133,13 +157,15 @@ def enqueue(
                     (COM_CAPTURE, {"source_id": row["id"], "mode": "full", "fetch_limit": 2147483647})
                 )
             if kind in {"initial", "pst_add"}:
-                options["wave_mode"] = True
-                steps.extend(_wave_steps(FIRST_WAVE_SIZE, 1))
+                options.update(wave_mode=True, wave_size=WAVE_SIZES[kind], wave_scope=2)
+                steps.extend(_wave_steps(WAVE_SIZES[kind], 1))
             else:
                 steps.extend((name, {}) for name in PIPELINE)
         else:
             steps.append(("search.index", {}))
     with store.batch() as conn:
+        if kind == "hourly":
+            conn.execute("DELETE FROM setting WHERE key='schedule.hourly_skipped'")
         bid = conn.execute(
             "INSERT INTO build(kind,state,params,created_at) VALUES (?,'queued',?,?)",
             (kind, json.dumps(options), now_utc()),
@@ -167,7 +193,7 @@ def resume(store: Store, bid: int) -> None:
             raise LookupError("빌드를 찾을 수 없습니다")
         if row[0] not in {"paused", "failed"}:
             raise ValueError("일시정지 또는 실패한 빌드만 재개할 수 있습니다")
-        conn.execute("UPDATE build SET state='queued', error=NULL WHERE id=?", (bid,))
+        conn.execute("UPDATE build SET state='queued', error=NULL,pause_reason=NULL WHERE id=?", (bid,))
 
 
 class BuildWorker:
@@ -182,6 +208,12 @@ class BuildWorker:
         self._guard = threading.Lock()
         self._thread: threading.Thread | None = None
         self._commands: queue.Queue[Callable[[Store], None]] = queue.Queue()
+        self._gpu_lease: GpuLease | None = None
+        self._gpu_bid: int | None = None
+
+    def gpu_waiting(self, bid: int) -> dict[str, float | str] | None:
+        lease = self._gpu_lease
+        return lease.waiting if lease is not None and self._gpu_bid == bid else None
 
     def execute(self, action: Callable[[Store], T]) -> Future[T]:
         """묶음 경계에서 실행한다. HTTP 루프가 긴 SQLite 쓰기 잠금을 기다리며 멈추지 않게 한다."""
@@ -275,6 +307,13 @@ class BuildWorker:
                 else self.factory(store, self.settings)
             )
             runner = JobRunner(store, jobs)
+            lease = getattr(jobs.get("search.index"), "lease", None)
+            if isinstance(lease, GpuLease):
+                self._gpu_lease, self._gpu_bid = lease, bid
+                lease.configure_wait(
+                    timeout=600 if row["kind"] == "hourly" else 1800,
+                    stop_requested=lambda: self._requested(bid),
+                )
             for step in store.writer.execute(
                 "SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)
             ).fetchall():
@@ -285,6 +324,29 @@ class BuildWorker:
                 if step["kind"] in {OUTLOOK_SYNC, PENDING_PST}:
                     state = run_capture_step(store, runner, step, lambda: self._boundary(store, bid))
                 else:
+                    arguments = json.loads(step["params"])
+                    if "wave" in arguments:
+                        with store.batch() as conn:
+                            options = json.loads(
+                                conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
+                            )
+                            selected = options.setdefault("wave_mail_ids", {})
+                            key = str(arguments["wave"])
+                            if key not in selected:
+                                selected[key] = pending_pipeline(
+                                    conn, int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
+                                )
+                                conn.execute(
+                                    "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
+                                )
+                                conn.execute(
+                                    "UPDATE build_step SET params=json_set(params,'$.mail_ids',json(?))"
+                                    " WHERE build_id=? AND json_extract(params,'$.wave')=?",
+                                    (json.dumps(selected[key]), bid, arguments["wave"]),
+                                )
+                            step = conn.execute(
+                                "SELECT * FROM build_step WHERE id=?", (step["id"],)
+                            ).fetchone()
                     if jid is None:
                         if "wave_limit" in json.loads(step["params"]):
                             with store.batch() as conn:
@@ -292,7 +354,7 @@ class BuildWorker:
                                     conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
                                 )
                                 if "wave_total_mails" not in options:
-                                    options["wave_total_mails"] = len(pending_wave(conn, 2147483647))
+                                    options["wave_total_mails"] = pending_pipeline_count(conn)
                                     conn.execute(
                                         "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
                                     )
@@ -312,7 +374,8 @@ class BuildWorker:
                                 (json.dumps(result), step["id"]),
                             )
                 if state == JobState.PAUSED:
-                    self._paused(store, bid)
+                    reason = runner._load(jid)["error"] if jid else None
+                    self._paused(store, bid, reason="gpu_busy" if reason == "gpu_busy" else None)
                     return True
                 if state == JobState.FAILED and step["kind"] == PST_CAPTURE and _locked(store, step):
                     # Outlook이 연 PST는 잠겨 있다. 빌드는 멈추지 않고 그 PST만 건너뛴다(야간에 다시 읽음).
@@ -342,6 +405,7 @@ class BuildWorker:
                     ("빌드를 시작하지 못했습니다. 설정과 원천을 확인하세요.", bid),
                 )
         finally:
+            self._gpu_lease, self._gpu_bid = None, None
             for handler in jobs.values():
                 close = getattr(handler, "close", None)
                 if close:
@@ -349,6 +413,12 @@ class BuildWorker:
             if self.runtime is not None:
                 self.runtime.release_build()
             final = store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0]
+            if (
+                final == "paused"
+                and store.writer.execute("SELECT pause_reason FROM build WHERE id=?", (bid,)).fetchone()[0]
+                == "gpu_busy"
+            ):
+                log_run(self.settings, row["kind"], "gpu_busy")
             if row["kind"] == "nightly" and final == "done" and self.runtime is not None:
                 try:
                     self.runtime.evaluate_if_changed(store)
@@ -368,31 +438,35 @@ class BuildWorker:
     def _next_wave(store: Store, bid: int) -> bool:
         """완료한 물결과 다음 단계 목록을 함께 저장한다. 중단해도 같은 물결을 두 번 만들지 않는다."""
         with store.batch() as conn:
-            options = json.loads(conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0])
+            row = conn.execute("SELECT kind,params FROM build WHERE id=?", (bid,)).fetchone()
+            options = json.loads(row["params"])
             if not options.get("wave_mode") or options.get("waves_done"):
                 return False
-            options["usable"] = True
+            initial = row["kind"] in {"initial", "pst_add"}
+            if initial:
+                options["usable"] = True
             options["waves_completed"] = options.get("waves_completed", 0) + 1
-            if options["waves_completed"] == 1:
+            if initial and options["waves_completed"] == 1:
                 conn.execute(
                     "UPDATE build_step SET result=? WHERE build_id=?"
                     " AND seq=(SELECT MAX(seq) FROM build_step WHERE build_id=?)",
                     (json.dumps({"usable": True}), bid, bid),
                 )
-            options["completed_mails"] = int(
-                conn.execute(
-                    "SELECT COALESCE(SUM(j.progress_done),0) FROM job j JOIN build_step s ON s.job_id=j.id"
-                    " WHERE s.build_id=? AND s.kind='ingestion.normalize'",
-                    (bid,),
-                ).fetchone()[0]
-            )
-            if pending_wave(conn, 1):
-                steps = _wave_steps(NEXT_WAVE_SIZE, options["waves_completed"] + 1)
+            options["completed_mails"] = sum(len(ids) for ids in options.get("wave_mail_ids", {}).values())
+            if pending_pipeline(conn, 1):
+                steps = _wave_steps(
+                    options.get("wave_size", WAVE_SIZES[row["kind"]]), options["waves_completed"] + 1
+                )
             else:
                 options["waves_done"] = True
-                steps = [
-                    (name, {}) for name in ("interpretation.recent", "ingestion.okf_render", "search.index")
-                ]
+                steps = (
+                    []
+                    if row["kind"] == "hourly"
+                    else [
+                        (name, {})
+                        for name in ("interpretation.recent", "ingestion.okf_render", "search.index")
+                    ]
+                )
             seq = int(
                 conn.execute("SELECT MAX(seq)+1 FROM build_step WHERE build_id=?", (bid,)).fetchone()[0]
             )
@@ -402,15 +476,16 @@ class BuildWorker:
                     (bid, seq + offset, name, json.dumps(arguments)),
                 )
             conn.execute("UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid))
-        return True
+        return bool(steps)
 
     def _boundary(self, store: Store, bid: int) -> bool:
         self._drain(store)
         return self._requested(bid)
 
-    def _paused(self, store: Store, bid: int) -> None:
+    def _paused(self, store: Store, bid: int, *, reason: str | None = None) -> None:
         # 정상 서버 종료도 재기동 때 자동으로 이어 하도록 running을 유지한다.
         with store.batch() as conn:
             conn.execute(
-                "UPDATE build SET state=? WHERE id=?", ("running" if self._stop.is_set() else "paused", bid)
+                "UPDATE build SET state=?,pause_reason=? WHERE id=?",
+                ("running" if self._stop.is_set() else "paused", reason, bid),
             )

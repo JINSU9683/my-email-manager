@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -18,9 +20,12 @@ from mailmgr.app.build.models import ModelDownloads, cached_model, candidates, v
 from mailmgr.app.build.runs import log_run
 from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
-from mailmgr.app.build.worker import BuildWorker, enqueue, resume
+from mailmgr.app.build.waves import pending_pipeline_count
+from mailmgr.app.build.worker import WAVE_SIZES, BuildWorker, enqueue, resume
 from mailmgr.app.config import Settings
+from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import WINDOW_KEY, backlog, load_window
+from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.llm import (
     DataClass,
     Endpoint,
@@ -130,7 +135,73 @@ class WindowIn(BaseModel):
         return self
 
 
-def build_status(store: Store, bid: int) -> dict[str, Any]:
+class GpuRequiredIn(BaseModel):
+    model: str = Field(min_length=1, max_length=2000)
+    required_gb: float = Field(ge=0, le=128, allow_inf_nan=False)
+
+
+def _gpu_settings_items(data_dir: Path, names: dict[str, GpuUser]) -> list[dict[str, Any]]:
+    store = Store(data_dir)
+    try:
+        return [
+            {"model": model, "required_gb": required_gb(store.writer, model, user)}
+            for model, user in sorted(names.items())
+        ]
+    finally:
+        store.close()
+
+
+def _waves(
+    store: Store, kind: str, state: str, options: dict[str, Any], steps: list[dict[str, Any]], pending: int
+) -> dict[str, Any] | None:
+    if not options.get("wave_mode"):
+        return None
+    size = int(options.get("wave_size", WAVE_SIZES[kind]))
+    completed = int(options.get("waves_completed", 0))
+    if options.get("waves_done") or state == "done":
+        return {"current": completed, "total": completed, "remaining": 0, "size": size, "period": None}
+    if completed and str(completed + 1) not in options.get("wave_mail_ids", {}):
+        remaining = (pending + size - 1) // size
+        return {
+            "current": completed,
+            "total": completed + remaining,
+            "remaining": remaining,
+            "size": size,
+            "period": None,
+        }
+    current = completed + 1
+    step = next((s for s in steps if s["kind"] == "ingestion.normalize" and s["wave"] == current), None)
+    checkpoint = (
+        store.writer.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (step["job_id"],)).fetchone()
+        if step
+        else None
+    )
+    ids = options.get("wave_mail_ids", {}).get(str(current))
+    if ids is None and checkpoint:
+        ids = json.loads(checkpoint[0]).get("mail_ids")
+    period = None
+    if ids is not None:
+        # 정규화를 끝낸 현재 배치도 후속 단계가 남아 있다. 고정 대상을 별도 한 배치로 세어
+        # 정규화 도중 전체 배치 수가 줄거나 새 메일이 현재 배치에 끼어들지 않게 한다.
+        # 공용 COUNT 뒤 새 원본이 커밋되어도 다음 폴링 전까지 음수 배치 수를 보이지 않는다.
+        pending = max(0, pending - pending_pipeline_count(store.writer, ids))
+        total = current + (pending + size - 1) // size
+        if ids:
+            query = "SELECT COALESCE(received_at,sent_at) FROM mail WHERE id IN ("
+            query += ",".join("?" for _ in ids) + ")"
+            dates = [
+                datetime.fromisoformat(r[0]).astimezone().date().isoformat()
+                for r in store.writer.execute(query, ids)
+                if r[0]
+            ]
+            if dates:
+                period = {"from": min(dates), "to": max(dates)}
+    else:
+        total = completed + max(1, (pending + size - 1) // size)
+    return {"current": current, "total": total, "remaining": total - current, "size": size, "period": period}
+
+
+def build_status(store: Store, bid: int, *, pending_total: int | None = None) -> dict[str, Any]:
     row = store.writer.execute("SELECT * FROM build WHERE id=?", (bid,)).fetchone()
     if row is None:
         raise HTTPException(404, "빌드를 찾을 수 없습니다")
@@ -165,8 +236,8 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
             " AND captured_event_id>normalization_attempted_event_id"
         ).fetchone()[0]
     )
-    if "wave_total_mails" in options:
-        remaining = max(0, options["wave_total_mails"] - options.get("completed_mails", 0))
+    if options.get("wave_mode"):
+        remaining = pending_pipeline_count(store.writer) if pending_total is None else pending_total
     totals: dict[str, int] = {}
     for step in steps:
         totals[step["kind"]] = totals.get(step["kind"], 0) + int(step["progress_done"] or 0)
@@ -175,6 +246,7 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
         "kind": row["kind"],
         "state": row["state"],
         "error": row["error"],
+        "pause_reason": row["pause_reason"],
         "created_at": row["created_at"],
         "steps": steps,
         "usable": row["kind"] in {"initial", "pst_add"}
@@ -183,6 +255,7 @@ def build_status(store: Store, bid: int) -> dict[str, Any]:
         "remaining_mails": remaining,
         "stage_totals": totals,
         "office_pending": office_pending(store),
+        "waves": _waves(store, row["kind"], row["state"], options, steps, remaining),
     }
 
 
@@ -388,6 +461,37 @@ def make_router(
             ),
         }
 
+    @r.get("/settings/gpu")
+    async def gpu_settings() -> dict[str, Any]:
+        store = get_store()
+        embedding = get_setting(store, "embedding.model") or "nlpai-lab/KURE-v3"
+        names: dict[str, GpuUser] = {
+            str(row[0]): "ollama" for row in store.writer.execute("SELECT DISTINCT model FROM llm_stage")
+        }
+        names[embedding] = "embedding"
+        reranker = get_setting(store, "search.reranker_model")
+        if reranker:
+            names[reranker] = "reranker"
+        names.update(
+            {
+                row[0][len(REQUIRED_PREFIX) :]: "ollama"
+                for row in store.writer.execute("SELECT key FROM setting WHERE key LIKE 'gpu.required_gb.%'")
+                if row[0][len(REQUIRED_PREFIX) :] not in names
+            }
+        )
+        # /api/tags는 로컬 네트워크 조회이므로 HTTP 이벤트 루프 밖에서 읽는다.
+        items = await asyncio.to_thread(lambda: _gpu_settings_items(settings.data_dir, names))
+        return {"items": items}
+
+    @r.post("/settings/gpu")
+    async def save_gpu_settings(body: GpuRequiredIn) -> dict[str, str]:
+        await asyncio.wrap_future(
+            get_worker().execute(
+                lambda store: set_setting(store, REQUIRED_PREFIX + body.model, body.required_gb)
+            )
+        )
+        return {"status": "ok"}
+
     @r.post("/settings/office")
     async def save_office_settings(body: FallbackIn) -> dict[str, bool]:
         require_idle(get_store())
@@ -395,6 +499,9 @@ def make_router(
         def update(store: Store) -> None:
             require_idle(store)
             set_setting(store, OFFICE_SETTING, body.enabled)
+            if body.enabled:
+                with store.batch() as conn:
+                    conn.execute("DELETE FROM job_mail_done WHERE stage='attachments.office'")
 
         await asyncio.wrap_future(get_worker().execute(update))
         return {"enabled": body.enabled}
@@ -435,15 +542,9 @@ def make_router(
 
     @r.post("/runs/{kind}")
     async def run_start(kind: Literal["hourly", "nightly", "sync"]) -> dict[str, Any]:
-        if (
-            kind == "hourly"
-            and get_store()
-            .writer.execute("SELECT 1 FROM build WHERE kind='nightly' AND state='running'")
-            .fetchone()
-        ):
-            log_run(settings, kind, "skipped")
-            return {"id": None, "status": "skipped"}
         result = await submit(kind)
+        if result["id"] is None:
+            log_run(settings, kind, "skipped")
         result["status"] = "accepted" if result["id"] else "skipped"
         return result
 
@@ -557,11 +658,18 @@ def make_router(
             "SELECT id FROM build ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1"
             " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
         ).fetchall()
-        items = [build_status(store, row[0]) for row in rows]
+        # 미처리 수는 모든 빌드가 같은 저장소를 보므로 한 응답에서 한 번만 센다.
+        pending_total = pending_pipeline_count(store.writer) if rows else 0
+        items = [build_status(store, row[0], pending_total=pending_total) for row in rows]
         for item in items:
             # 멈춤 요청 뒤 묶음 경계까지는 아직 running이다. 화면이 "일시정지하는 중"을 보이게 한다.
             item["pausing"] = item["state"] in {"queued", "running"} and get_worker().pausing(item["id"])
-        return {"current": items[0] if items else None, "items": items}
+            item["gpu_waiting"] = get_worker().gpu_waiting(item["id"])
+        return {
+            "current": items[0] if items else None,
+            "items": items,
+            "hourly_skipped": get_setting(store, "schedule.hourly_skipped"),
+        }
 
     @r.post("/builds/{bid}/pause")
     async def pause(bid: int) -> dict[str, str]:

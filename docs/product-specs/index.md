@@ -18,7 +18,7 @@
 ### P1 검색
 
 - [검색](search-spec.md) - 질의 변환, 계층 색인, 하이브리드 검색, 리랭킹, 품질 평가
-- [메일 뷰어](mail-viewer-spec.md) - Outlook과 같은 렌더링, 출처 위치 강조
+- [메일 뷰어](mail-viewer-spec.md) - 등재 메일 메일함 목록, Outlook과 같은 렌더링, 출처 위치 강조
 
 ### P2 에이전트 질의응답
 

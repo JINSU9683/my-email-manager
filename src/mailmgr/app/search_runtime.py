@@ -11,6 +11,7 @@ from threading import RLock
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from mailmgr.app.config import Settings
+from mailmgr.app.gpu import GpuMonitor
 from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.llm import DataClass, LlmGateway, WindowsCredentialStore, load_endpoint
@@ -32,12 +33,23 @@ class SearchRuntime:
         self.settings = settings
         self.embedding = LocalEmbedding()
         self.reranker = LocalReranker()
+        self._gpu_monitor = GpuMonitor(
+            settings.data_dir,
+            lambda user: (
+                self.embedding.model_name
+                if user == "embedding"
+                else self.reranker.model_name
+                if user == "reranker"
+                else None
+            ),
+        )
         self.lease = GpuLease(
             {
                 "ollama": self._unload_ollama,
                 "embedding": self.embedding.unload,
                 "reranker": self.reranker.unload,
-            }
+            },
+            checker=self._gpu_monitor.check,
         )
         self._guard = RLock()
 
@@ -58,10 +70,12 @@ class SearchRuntime:
             if name is not None and name != self.reranker.model_name:
                 with self.lease.lock:
                     self.reranker.unload()
+                    self.lease.forget_model("reranker")
                     self.reranker.model_name = name
             elif name is None and self.reranker.loaded:
                 with self.lease.lock:
                     self.reranker.unload()
+                    self.lease.forget_model("reranker")
 
     @staticmethod
     def reranker_choice(conn: sqlite3.Connection) -> str | None:

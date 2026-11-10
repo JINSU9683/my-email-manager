@@ -101,6 +101,7 @@ def test_window_rejects_invalid_api_values(tmp_path: Path, body: object) -> None
 def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: str) -> None:
     from datetime import datetime
 
+    from features.ingestion.test_waves import factory as wave_factory
     from features.interpretation.test_recent import Clock, Models, add_mail
     from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
     from mailmgr.features.interpretation.recent import RECENT, RecentJob
@@ -118,16 +119,25 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
     fake = Models(clock)
 
     class Handler:
-        def __init__(self, kind: str) -> None:
-            self.kind = kind
+        def __init__(self, inner: Any) -> None:
+            self.inner, self.kind = inner, inner.kind
+            self.lease = getattr(inner, "lease", None)
+            self._seen: set[int] = set()
 
         def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
-            calls.append(self.kind)
-            return BatchResult(None, 1, True)
+            if ctx.job_id not in self._seen:
+                calls.append(self.kind)
+                self._seen.add(ctx.job_id)
+            return self.inner.run_batch(ctx, cursor)
+
+        def finish(self) -> None:
+            finish = getattr(self.inner, "finish", None)
+            if finish:
+                finish()
 
     def factory(*_: Any) -> Any:
         gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", fake)
-        jobs = {k: Handler(k) for k in PIPELINE}
+        jobs = {k: Handler(job) for k, job in wave_factory(store, Settings(data_dir=tmp_path)).items()}
         jobs[RECENT] = RecentJob(store.blobs, tmp_path / "okf", lambda *_: "indexed", gw, clock=clock)
         return jobs
 
@@ -139,8 +149,7 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
         while worker.run_next(store):
             pass
         expected = [k for k in PIPELINE if k != RECENT]
-        if kind in {"initial", "pst_add"}:
-            expected += ["ingestion.okf_render", "search.index"]
+        expected += ["ingestion.okf_render", "search.index"]
         assert calls == expected
         assert store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0] == "done"
         result = store.writer.execute(

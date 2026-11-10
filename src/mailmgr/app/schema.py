@@ -33,6 +33,7 @@ CREATE INDEX build_queue ON build(state, id);
     )
 )
 
+
 # 기존 빌드·단계·작업 번호와 FK를 보존하며 종류 제약을 확장한다.
 APP_MIGRATIONS.append(
     Migration(
@@ -104,6 +105,42 @@ DROP TABLE build;
 ALTER TABLE build_new RENAME TO build;
 ALTER TABLE build_step_new RENAME TO build_step;
 CREATE INDEX build_queue ON build(state,id);
+""",
+    )
+)
+
+APP_MIGRATIONS.append(Migration("app", 5, "ALTER TABLE build ADD COLUMN pause_reason TEXT;"))
+
+APP_MIGRATIONS.append(
+    Migration(
+        "app",
+        6,
+        """
+CREATE TEMP TABLE wave_upgrade_build AS SELECT id,kind FROM build
+ WHERE kind IN ('initial','pst_add','hourly','nightly','sync')
+ AND state IN ('queued','running','paused','failed') AND COALESCE(json_extract(params,'$.wave_scope'),0)<2;
+CREATE TEMP TABLE wave_upgrade_step AS SELECT s.id,s.job_id FROM build_step s
+ JOIN wave_upgrade_build b ON b.id=s.build_id
+ WHERE s.kind IN ('ingestion.normalize','triage.classify','attachments.extract','attachments.office',
+ 'interpretation.recent','interpretation.files','interpretation.mails','ingestion.okf_render','search.index');
+UPDATE job SET state='failed',error='물결 적재 전환으로 취소됨',
+ params=json_set(params,'$.cancelled',json('true'))
+ WHERE state!='done' AND id IN (SELECT job_id FROM wave_upgrade_step);
+DELETE FROM build_step WHERE id IN (SELECT id FROM wave_upgrade_step);
+INSERT INTO build_step(build_id,seq,kind,params)
+ SELECT b.id,COALESCE((SELECT MAX(seq)+1 FROM build_step WHERE build_id=b.id),0)
+ +CAST(j.key AS INTEGER),j.value,
+ CASE WHEN j.value='ingestion.normalize' THEN json_object('wave',1,'wave_limit',
+ CASE b.kind WHEN 'hourly' THEN 50 ELSE 200 END)
+ ELSE json_object('wave',1) END
+ FROM wave_upgrade_build b,json_each('["ingestion.normalize","triage.classify","attachments.extract",
+ "attachments.office","ingestion.okf_render","search.index"]') j;
+UPDATE build SET params=json_set(json_remove(params,
+ '$.wave_mail_ids','$.wave_total_mails','$.completed_mails'),
+ '$.wave_mode',json('true'),'$.wave_scope',2,'$.wave_size',CASE kind WHEN 'hourly' THEN 50 ELSE 200 END,
+ '$.waves_completed',0,'$.waves_done',json('false')) WHERE id IN (SELECT id FROM wave_upgrade_build);
+DROP TABLE wave_upgrade_build;
+DROP TABLE wave_upgrade_step;
 """,
     )
 )

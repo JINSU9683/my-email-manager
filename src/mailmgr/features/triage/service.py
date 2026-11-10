@@ -19,7 +19,11 @@ from mailmgr.core.events import (
     advance,
     cursor_of,
     fetch,
+    mark_done,
+    pending_count,
     publish,
+    unfinished,
+    unfinished_ids,
 )
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.llm import DataClass, LlmGateway
@@ -50,7 +54,12 @@ EXPIRE_AFTER = timedelta(days=7)
 Classifier = Callable[[sqlite3.Connection, MailFacts], tuple[str, int | None]]
 
 
-def gateway_classifier(gateway: LlmGateway, acquire: Callable[[], None] | None = None) -> Classifier:
+def gateway_classifier(
+    gateway: LlmGateway,
+    acquire: Callable[[], None] | None = None,
+    *,
+    loaded: Callable[[sqlite3.Connection], None] | None = None,
+) -> Classifier:
     def classify(conn: sqlite3.Connection, facts: MailFacts) -> tuple[str, int | None]:
         if acquire:
             acquire()
@@ -61,6 +70,8 @@ def gateway_classifier(gateway: LlmGateway, acquire: Callable[[], None] | None =
             DataClass.COMPANY_MAIL,
             validate=parse_llm_reply,
         )
+        if loaded:
+            loaded(conn)
         text = (
             res.text if res.status == "done" else '{"state":"indexed","confidence":0,"reason":"LLM failed"}'
         )
@@ -601,6 +612,28 @@ def preview_apply(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 # --- 작업 ---------------------------------------------------------------------------------------
+REAPPLY_SCOPE = (
+    " FROM mail m JOIN mail_body b ON b.mail_id=m.id WHERE m.is_restored=0 AND m.id<=?"
+    " AND (? IS NULL OR (COALESCE(m.sent_at,'') < ?"
+    " OR (COALESCE(m.sent_at,'') = ? AND m.id < ?)))"
+)
+
+
+def triage_pending() -> tuple[str, tuple[Any, ...]]:
+    predicate, args = unfinished(TRIAGE, {MAIL_NORMALIZED})
+    # 이전 버전의 판정도 구독 커서까지 소비한 정규화 입력이면 끝난 것으로 인정한다.
+    # 새 정규화 사건은 기존 결과가 있어도 다시 판정한다.
+    return (
+        "((" + predicate + ") OR NOT EXISTS (SELECT 1 FROM mail_status ms"  # noqa: S608
+        " WHERE ms.mail_id=m.id AND ms.state IS NOT NULL))"
+        " AND (EXISTS (SELECT 1 FROM job_mail_done d WHERE d.stage=? AND d.mail_id=m.id)"
+        " OR NOT EXISTS (SELECT 1 FROM triage_result t WHERE t.mail_id=m.id)"
+        " OR EXISTS (SELECT 1 FROM event_mail_revision r WHERE r.mail_id=m.id AND r.type=?"
+        " AND r.event_id>COALESCE((SELECT last_event_id FROM event_cursor WHERE subscriber=?),0)))",
+        (*args, TRIAGE, MAIL_NORMALIZED, SUBSCRIBER),
+    )
+
+
 class TriageJob:
     """`mail.normalized`를 받아 판정한다. 이벤트 커서와 판정을 한 트랜잭션에 저장한다."""
 
@@ -623,6 +656,16 @@ class TriageJob:
         return self._triager
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
+            ids = ctx.params["mail_ids"]
+            targets = unfinished_ids(ctx.conn, triage_pending(), ids, self.batch_size)
+            triager = self._handler(ctx.conn)
+            for mid in targets:
+                if ctx.isolate("triage", f"mail:{mid}", partial(_triage, triager, mid)) is None:
+                    record_failure_default(ctx.conn, mid)
+            mark_done(ctx.conn, TRIAGE, targets, {MAIL_NORMALIZED})
+            remaining = len(unfinished_ids(ctx.conn, triage_pending(), ids))
+            return BatchResult(None, len(targets), remaining == 0, remaining=remaining)
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("triage", str(cursor or ""), self.batch_size)
             triager = self._handler(ctx.conn)
@@ -635,26 +678,17 @@ class TriageJob:
                     is None
                 ):
                     record_failure_default(ctx.conn, mid)
-            return BatchResult(refs[-1] if refs else cursor, len(refs), not refs)
+            after = refs[-1] if refs else str(cursor or "")
+            return BatchResult(after, len(refs), not refs, remaining=ctx.failed_count("triage", after))
         if ctx.params.get("reapply"):
             progress = cursor or {
                 "max_id": ctx.conn.execute("SELECT COALESCE(MAX(id),0) FROM mail").fetchone()[0]
             }
-            after = progress.get("after")
             rows = ctx.conn.execute(
-                "SELECT m.id,COALESCE(m.sent_at,'') AS sent FROM mail m JOIN mail_body b ON b.mail_id=m.id"
-                " WHERE m.is_restored=0 AND m.id<=?"
-                " AND (? IS NULL OR (COALESCE(m.sent_at,'') < ?"
-                " OR (COALESCE(m.sent_at,'') = ? AND m.id < ?)))"
-                " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC LIMIT ?",
-                (
-                    progress["max_id"],
-                    after[0] if after else None,
-                    after[0] if after else None,
-                    after[0] if after else None,
-                    after[1] if after else None,
-                    self.batch_size,
-                ),
+                "SELECT m.id,COALESCE(m.sent_at,'') AS sent"
+                + REAPPLY_SCOPE
+                + " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC LIMIT ?",
+                (*self._reapply_args(progress), self.batch_size),
             ).fetchall()
             t = self._handler(ctx.conn)
             for row in rows:
@@ -662,7 +696,12 @@ class TriageJob:
                     record_failure_default(ctx.conn, row["id"])
             if rows:
                 progress["after"] = [rows[-1]["sent"], rows[-1]["id"]]
-            return BatchResult(progress, len(rows), not rows)
+            remaining = int(
+                ctx.conn.execute("SELECT COUNT(*)" + REAPPLY_SCOPE, self._reapply_args(progress)).fetchone()[
+                    0
+                ]
+            )
+            return BatchResult(progress, len(rows), not rows, remaining=remaining)
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
         t = self._handler(ctx.conn)
@@ -672,11 +711,34 @@ class TriageJob:
             if mid in seen:
                 continue
             seen.add(mid)
+            if not unfinished_ids(ctx.conn, triage_pending(), [mid]):
+                # 정상 사건 경로는 앞선 LLM 실패 기본값을 다시 시도할 수 있다.
+                # 물결은 같은 실패를 끝없이 고르지 않고 명시적 재시도에 남긴다.
+                latest = ctx.conn.execute(
+                    "SELECT rule_id FROM triage_result WHERE mail_id=? ORDER BY id DESC LIMIT 1", (mid,)
+                ).fetchone()
+                if latest is None or latest[0] != "llm_failed":
+                    continue
             if ctx.isolate("triage", f"mail:{mid}", partial(_triage, t, mid)) is None:
                 record_failure_default(ctx.conn, mid)
+            mark_done(ctx.conn, TRIAGE, [mid], {MAIL_NORMALIZED})
         if page.scanned_to:
             advance(ctx.conn, SUBSCRIBER, page.scanned_to)
-        return BatchResult(cursor=page.scanned_to, processed=len(page.events), done=page.scanned_to <= before)
+        return BatchResult(
+            cursor=page.scanned_to,
+            processed=len(page.events),
+            done=page.scanned_to <= before,
+            remaining=pending_count(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}),
+        )
+
+    @staticmethod
+    def _reapply_args(progress: dict[str, Any]) -> tuple[Any, ...]:
+        after = progress.get("after")
+        return (
+            progress["max_id"],
+            *(after[0] if after else None for _ in range(3)),
+            after[1] if after else None,
+        )
 
 
 def _triage(t: Triager, mail_id: int, reapply: bool = False) -> bool:

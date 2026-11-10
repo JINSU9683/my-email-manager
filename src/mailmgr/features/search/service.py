@@ -13,6 +13,15 @@ from typing import Any
 import sqlite_vec  # type: ignore[import-untyped]
 
 from mailmgr.core.embedding import DIMENSION, Embedding, ModelMismatch
+from mailmgr.core.events import (
+    ATTACHMENT_TEXT_READY,
+    MAIL_INTERPRETED,
+    MAIL_NORMALIZED,
+    MAIL_PURGED,
+    MAIL_TRIAGED,
+    mark_done,
+    unfinished,
+)
 from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import now_utc
@@ -36,6 +45,7 @@ INDEX = "search.index"
 ELIGIBLE = frozenset({"indexed", "record_only"})
 MailState = Callable[[sqlite3.Connection, int], str | None]
 PinModel = Callable[[sqlite3.Connection, str, int], None]
+INDEX_TYPES = frozenset({MAIL_NORMALIZED, MAIL_TRIAGED, MAIL_INTERPRETED, ATTACHMENT_TEXT_READY, MAIL_PURGED})
 
 
 def _raw_hash(*parts: Any) -> str:
@@ -49,9 +59,27 @@ def _raw_hash(*parts: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def indexing_pending() -> tuple[str, tuple[Any, ...]]:
+    predicate, args = unfinished(INDEX, INDEX_TYPES, _raw_hash("pipeline"))
+    return (
+        "(" + predicate + ") OR (EXISTS (SELECT 1 FROM mail_body b WHERE b.mail_id=m.id)"  # noqa: S608
+        " AND NOT EXISTS (SELECT 1 FROM index_source i WHERE i.owner_kind='mail'"
+        " AND i.owner_key=CAST(m.id AS TEXT)))",
+        args,
+    )
+
+
+def indexing_cleanup() -> tuple[str, tuple[Any, ...]]:
+    return (
+        "EXISTS (SELECT 1 FROM index_source i WHERE i.owner_kind='mail' AND i.owner_key=CAST(m.id AS TEXT))",
+        (),
+    )
+
+
 def clear_index(conn: sqlite3.Connection) -> None:
     """검색 소유 표만 비운다. 호출자의 트랜잭션에 참여한다."""
     conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
+    conn.execute("DELETE FROM job_mail_done WHERE stage=?", (INDEX,))
     for table in ("chunk_vec", "index_chunk", "index_source", "fts_doc", "search_keyword_rebuild"):
         conn.execute(f"DELETE FROM {table}")  # noqa: S608 - 고정된 검색 표 목록
 
@@ -469,7 +497,12 @@ class IndexJob:
         files: dict[tuple[str, str], tuple[FileInput, str]] = {}
         cache: FileCache = {}
         names = _file_names(conn)
-        for row in conn.execute("SELECT mail_id FROM mail_body ORDER BY mail_id"):
+        query = "SELECT mail_id FROM mail_body"
+        args: tuple[Any, ...] = ()
+        if mail_ids is not None and file_keys is None:
+            query += " WHERE mail_id IN (" + ",".join("?" for _ in mail_ids) + ")"
+            args = tuple(mail_ids)
+        for row in conn.execute(query + " ORDER BY mail_id", args):
             mid = int(row[0])
             if (
                 mail_ids is not None
@@ -505,7 +538,11 @@ class IndexJob:
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)
         if self._plan is None:
-            self._plan = self._changes(ctx.conn)
+            self._plan = (
+                self._scoped_changes(ctx.conn, set(ctx.params["mail_ids"]))
+                if "mail_ids" in ctx.params
+                else self._changes(ctx.conn)
+            )
         selected, rest = self._plan[: self.batch_size], self._plan[self.batch_size :]
         writes: list[Source] = []
         for owner, source, old in selected:
@@ -529,8 +566,71 @@ class IndexJob:
         self._write(ctx.conn, writes)
         if not rest:
             self._compact_keywords(ctx.conn)
+            ids = (
+                ctx.params["mail_ids"]
+                if "mail_ids" in ctx.params
+                else [int(r[0]) for r in ctx.conn.execute("SELECT mail_id FROM mail_body")]
+            )
+            mark_done(ctx.conn, INDEX, ids, INDEX_TYPES, _raw_hash("pipeline"))
         self._plan = rest
-        return BatchResult(None, len(selected), not rest)
+        # 입력 지문 비교로 만든 실행 계획을 재사용한다. 다시 전체를 조립하거나 세지 않는다.
+        return BatchResult(None, len(selected), not rest, remaining=len(rest))
+
+    def _scoped_changes(
+        self, conn: sqlite3.Connection, ids: set[int]
+    ) -> list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]]:
+        if not ids:
+            return []
+        sources = self.sources(conn, ids)
+        for owner, file_source in list(sources.items()):
+            if owner[0] != "mail" and file_source.state != "indexed":
+                users = conn.execute(
+                    "SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
+                    " SELECT mail_id FROM body_image WHERE blob_hash=?",
+                    (owner[1], owner[1]),
+                )
+                if any(self.mail_state(conn, int(row[0])) == "indexed" for row in users):
+                    sources[owner] = replace(file_source, state="indexed")
+        owners = {("mail", str(mid)) for mid in ids}
+        owners.update((kind, key) for mid in ids for kind, key, _ in _files(conn, mid))
+        groups: list[str] = []
+        args: list[str] = []
+        for kind in {owner[0] for owner in owners}:
+            keys = [key for owner_kind, key in owners if owner_kind == kind]
+            groups.append("(owner_kind=? AND owner_key IN (" + ",".join("?" for _ in keys) + "))")
+            args.extend([kind, *keys])
+        previous = {
+            (r["owner_kind"], r["owner_key"]): r
+            for r in conn.execute("SELECT * FROM index_source WHERE " + " OR ".join(groups), args)  # noqa: S608
+        }
+        changes: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] = []
+        for owner in owners | set(sources):
+            old, source = previous.get(owner), sources.get(owner)
+            if old is not None and old["embed_model"] != self.embedding.model_name:
+                raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
+            if source is None and owner[0] != "mail":
+                users = conn.execute(
+                    "SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
+                    " SELECT mail_id FROM body_image WHERE blob_hash=?",
+                    (owner[1], owner[1]),
+                )
+                if any(self.mail_state(conn, int(r[0])) in ELIGIBLE for r in users):
+                    continue
+            if old is None and source is None:
+                continue
+            if (
+                old is None
+                or source is None
+                or not _matches_index(conn, source, old["input_hash"])
+                or old["triage_state"] != source.state
+            ):
+                changes.append((owner, source, old))
+            elif _has_raw_input_column(conn) and old["raw_input_hash"] != source.raw_input_hash:
+                conn.execute(
+                    "UPDATE index_source SET raw_input_hash=? WHERE owner_kind=? AND owner_key=?",
+                    (source.raw_input_hash, *owner),
+                )
+        return changes
 
     def _changes(
         self, conn: sqlite3.Connection
