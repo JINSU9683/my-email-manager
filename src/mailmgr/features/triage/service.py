@@ -25,6 +25,7 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.llm import DataClass, LlmGateway
 from mailmgr.core.store import now_utc
 from mailmgr.features.triage.domain.rules import (
+    REUSE_CONFIDENCE,
     STATES,
     Decision,
     MailFacts,
@@ -35,6 +36,7 @@ from mailmgr.features.triage.domain.rules import (
     match_sender_rule,
     parse_llm_reply,
     rule_decision,
+    template_key,
 )
 
 TRIAGE = "triage.classify"
@@ -89,6 +91,7 @@ class Triager:
         self.conn = conn
         self.classify = classify
         self._owners: set[str] | None = None
+        self._templates: dict[tuple[str, str], set[int]] | None = None
 
     # --- 사실 읽기 -------------------------------------------------------------------------
     def owners(self) -> set[str]:
@@ -224,7 +227,7 @@ class Triager:
             asked = ("llm_unsure",)
             if latest is not None and (latest["decided_by"] in done or latest["rule_id"] in asked):
                 return  # LLM 판정은 한 번만 한다(다시 정규화돼도 다시 부르지 않는다)
-            decision = self._ask_llm(mail)
+            decision = self._reuse_llm(mail) or self._ask_llm(mail)
         self._record(mail_id, decision, latest)
         if decision.ask:
             self._open_request(mail, decision)
@@ -235,6 +238,60 @@ class Triager:
         text, run_id = self.classify(self.conn, self._facts(mail))
         d = llm_decision(parse_llm_reply(text))
         return d if run_id is None else _with_run(d, run_id)
+
+    def _template_candidates(self) -> dict[tuple[str, str], set[int]]:
+        if self._templates is None:
+            self._templates = {}
+            for r in self.conn.execute(
+                "SELECT DISTINCT m.id, m.sender_address, m.subject FROM mail m"
+                " JOIN triage_result t ON t.mail_id=m.id"
+                " WHERE (t.decided_by='llm' AND t.rule_id IS NULL) OR t.rule_id='llm_unsure'"
+            ):
+                key = template_key(r["sender_address"], r["subject"])
+                if key is not None:
+                    self._templates.setdefault(key, set()).add(int(r["id"]))
+        return self._templates
+
+    def _reuse_llm(self, mail: sqlite3.Row) -> Decision | None:
+        """company_mail 등급의 직접 판정만 재사용한다. 사용자 수정·상충·재사용 연쇄는 막는다."""
+        key = template_key(mail["sender_address"], mail["subject"])
+        if key is None:
+            return None
+        candidates = self._template_candidates().get(key, set()) - {int(mail["id"])}
+        source = None
+        for mid in sorted(candidates):
+            row = self.conn.execute(
+                "SELECT t.*, s.state AS current_state, s.source, m.sender_address, m.subject,"
+                " a.stage AS ai_stage, a.status AS ai_status FROM triage_result t"
+                " JOIN mail_status s ON s.mail_id=t.mail_id"
+                " JOIN mail m ON m.id=t.mail_id LEFT JOIN ai_run a ON a.id=t.ai_run_id"
+                " WHERE t.mail_id=? ORDER BY t.id DESC LIMIT 1",
+                (mid,),
+            ).fetchone()
+            if row is None:  # 실패 항목 savepoint로 되돌린 후보는 무시한다.
+                continue
+            if template_key(row["sender_address"], row["subject"]) != key:
+                continue  # 재정규화로 원천의 주소·제목이 바뀌면 이전 키를 쓰지 않는다.
+            if (
+                row["decided_by"] != "llm"
+                or row["rule_id"] is not None
+                or row["source"] != "llm"
+                or row["current_state"] != row["state"]
+                or row["state"] not in ("record_only", "excluded")
+                or (row["confidence"] or 0) < REUSE_CONFIDENCE
+                or (
+                    row["ai_run_id"] is not None
+                    and (row["ai_stage"] != LLM_STAGE or row["ai_status"] != "done")
+                )
+                or (source is not None and source["state"] != row["state"])
+            ):
+                return None
+            source = row
+        if source is None:
+            return None
+        return Decision(
+            source["state"], "llm", f"template_reuse:{source['id']}", source["confidence"], source["reason"]
+        )
 
     def _record(self, mail_id: int, d: Decision, latest: sqlite3.Row | None) -> None:
         if (
@@ -249,6 +306,15 @@ class Triager:
             " decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (mail_id, d.state, d.decided_by, d.rule_id, d.confidence, d.reason, _run_of(d), now_utc()),
         )
+        if self._templates is not None and (
+            (d.decided_by == "llm" and d.rule_id is None) or d.rule_id == "llm_unsure"
+        ):
+            mail = self.conn.execute(
+                "SELECT sender_address, subject FROM mail WHERE id=?", (mail_id,)
+            ).fetchone()
+            key = template_key(mail["sender_address"], mail["subject"])
+            if key is not None:
+                self._templates.setdefault(key, set()).add(mail_id)
 
     def _upgrade(self, mail_id: int) -> None:
         """대화 중인 스레드: LLM·기본값으로 기록 전용이던 메일을 등재로 올린다(내리지는 않는다)."""

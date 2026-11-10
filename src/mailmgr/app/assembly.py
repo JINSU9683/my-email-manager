@@ -159,7 +159,9 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
             LOCAL_ENDPOINT.name,
             DEFAULT_TRIAGE_MODEL,
             system_prompt=DEFAULT_SYSTEM_PROMPT,
-            max_tokens=2048,
+            max_tokens=256,
+            thinking=False,
+            response_format="json",
         ),
         StageConfig(VISION_STAGE, LOCAL_ENDPOINT.name, DEFAULT_VISION_MODEL, max_tokens=2048),
         StageConfig(

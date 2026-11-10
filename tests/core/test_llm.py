@@ -179,6 +179,70 @@ def test_execution_migration_keeps_existing_general_stage_defaults(tmp_path: Pat
         store.close()
 
 
+@pytest.mark.parametrize(
+    "edited",
+    [
+        None,
+        "model",
+        "system_prompt",
+        "max_tokens",
+        "thinking",
+        "timeout",
+        "retries",
+        "response_format",
+        "num_ctx",
+        "prompt_version",
+        "effort",
+    ],
+)
+def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, edited: str | None) -> None:
+    from mailmgr.features.triage.domain.rules import DEFAULT_SYSTEM_PROMPT
+
+    store = Store(tmp_path)
+    try:
+        store.migrate(LLM_MIGRATIONS[:3])
+        save_endpoint(store.writer, LOCAL)
+        old = StageConfig(
+            "triage", "ollama", "gemma4:e4b", system_prompt=DEFAULT_SYSTEM_PROMPT, max_tokens=2048
+        )
+        changes: dict[str, Any] = {
+            "model": "custom",
+            "system_prompt": "사용자 프롬프트",
+            "max_tokens": 512,
+            "thinking": True,
+            "timeout": 30,
+            "retries": 0,
+            "response_format": "json",
+            "num_ctx": 4096,
+            "prompt_version": "custom",
+            "effort": "low",
+        }
+        if edited:
+            old = replace(old, **{edited: changes[edited]})
+        save_stage(store.writer, old)
+        store.migrate(LLM_MIGRATIONS)
+        expected = old if edited else replace(old, max_tokens=256, thinking=False, response_format="json")
+        assert load_stage(store.writer, "triage") == expected
+        assert store.migrate(LLM_MIGRATIONS) == []
+    finally:
+        store.close()
+
+
+def test_new_triage_uses_fast_policy_and_preserves_edits(tmp_path: Path) -> None:
+    from mailmgr.app.assembly import ensure_default_llm, open_store
+
+    store = open_store(tmp_path)
+    try:
+        initial = load_stage(store.writer, "triage")
+        assert (initial.max_tokens, initial.thinking, initial.response_format) == (256, False, "json")
+        edited = replace(initial, max_tokens=1024, thinking=True, response_format=None)
+        save_stage(store.writer, edited)
+        ensure_default_llm(store.writer)
+        assert load_stage(store.writer, "triage") == edited
+    finally:
+        store.close()
+
+
 def test_default_registration_preserves_edited_execution_policy(tmp_path: Path) -> None:
     from mailmgr.app.assembly import ensure_default_llm, open_store
 
