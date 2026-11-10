@@ -19,6 +19,7 @@ from mailmgr.core.jobs import JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
 from mailmgr.features.ingestion.com_job import COM_CAPTURE, ComCaptureJob
+from mailmgr.features.ingestion.normalize import pending_wave
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob
 from mailmgr.features.search.service import clear_index
 
@@ -30,8 +31,18 @@ PIPELINE = (
     "ingestion.okf_render",
     "search.index",
 )
+WAVE_PIPELINE = tuple(name for name in PIPELINE if name != "interpretation.recent")
+FIRST_WAVE_SIZE = 200
+NEXT_WAVE_SIZE = 1000
 Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
 T = TypeVar("T")
+
+
+def _wave_steps(size: int, number: int) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (name, {"wave": number, **({"wave_limit": size} if name == "ingestion.normalize" else {})})
+        for name in WAVE_PIPELINE
+    ]
 
 
 def default_handlers(
@@ -71,6 +82,7 @@ def enqueue(
         ).fetchone()
         if existing:
             return int(existing[0])
+    options = dict(params or {})
     if steps is None:
         steps = []
         if kind in RUN_KINDS:
@@ -113,13 +125,17 @@ def enqueue(
                 steps.append(
                     (COM_CAPTURE, {"source_id": row["id"], "mode": "full", "fetch_limit": 2147483647})
                 )
-            steps.extend((name, {}) for name in PIPELINE)
+            if kind in {"initial", "pst_add"}:
+                options["wave_mode"] = True
+                steps.extend(_wave_steps(FIRST_WAVE_SIZE, 1))
+            else:
+                steps.extend((name, {}) for name in PIPELINE)
         else:
             steps.append(("search.index", {}))
     with store.batch() as conn:
         bid = conn.execute(
             "INSERT INTO build(kind,state,params,created_at) VALUES (?,'queued',?,?)",
-            (kind, json.dumps(params or {}), now_utc()),
+            (kind, json.dumps(options), now_utc()),
         ).lastrowid
         if bid is None:
             raise RuntimeError("빌드 번호를 받지 못했습니다")
@@ -263,6 +279,16 @@ class BuildWorker:
                     state = run_capture_step(store, runner, step, lambda: self._boundary(store, bid))
                 else:
                     if jid is None:
+                        if "wave_limit" in json.loads(step["params"]):
+                            with store.batch() as conn:
+                                options = json.loads(
+                                    conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
+                                )
+                                if "wave_total_mails" not in options:
+                                    options["wave_total_mails"] = len(pending_wave(conn, 2147483647))
+                                    conn.execute(
+                                        "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
+                                    )
                         jid = runner.submit(step["kind"], json.loads(step["params"]))
                         with store.batch() as conn:
                             conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
@@ -296,6 +322,8 @@ class BuildWorker:
                             ("단계 실행에 실패했습니다. 연결과 원천을 확인한 뒤 다시 시도하세요.", bid),
                         )
                     return True
+            if self._next_wave(store, bid):
+                return True
             with store.batch() as conn:
                 conn.execute(
                     "UPDATE build SET state='done',finished_at=?,error=NULL WHERE id=?", (now_utc(), bid)
@@ -327,6 +355,46 @@ class BuildWorker:
                     (bid,),
                 ).fetchone()[0]
                 log_run(self.settings, row["kind"], final, count)
+        return True
+
+    @staticmethod
+    def _next_wave(store: Store, bid: int) -> bool:
+        """완료한 물결과 다음 단계 목록을 함께 저장한다. 중단해도 같은 물결을 두 번 만들지 않는다."""
+        with store.batch() as conn:
+            options = json.loads(conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0])
+            if not options.get("wave_mode") or options.get("waves_done"):
+                return False
+            options["usable"] = True
+            options["waves_completed"] = options.get("waves_completed", 0) + 1
+            if options["waves_completed"] == 1:
+                conn.execute(
+                    "UPDATE build_step SET result=? WHERE build_id=?"
+                    " AND seq=(SELECT MAX(seq) FROM build_step WHERE build_id=?)",
+                    (json.dumps({"usable": True}), bid, bid),
+                )
+            options["completed_mails"] = int(
+                conn.execute(
+                    "SELECT COALESCE(SUM(j.progress_done),0) FROM job j JOIN build_step s ON s.job_id=j.id"
+                    " WHERE s.build_id=? AND s.kind='ingestion.normalize'",
+                    (bid,),
+                ).fetchone()[0]
+            )
+            if pending_wave(conn, 1):
+                steps = _wave_steps(NEXT_WAVE_SIZE, options["waves_completed"] + 1)
+            else:
+                options["waves_done"] = True
+                steps = [
+                    (name, {}) for name in ("interpretation.recent", "ingestion.okf_render", "search.index")
+                ]
+            seq = int(
+                conn.execute("SELECT MAX(seq)+1 FROM build_step WHERE build_id=?", (bid,)).fetchone()[0]
+            )
+            for offset, (name, arguments) in enumerate(steps):
+                conn.execute(
+                    "INSERT INTO build_step(build_id,seq,kind,params) VALUES (?,?,?,?)",
+                    (bid, seq + offset, name, json.dumps(arguments)),
+                )
+            conn.execute("UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid))
         return True
 
     def _boundary(self, store: Store, bid: int) -> bool:

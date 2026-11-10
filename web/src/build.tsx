@@ -22,8 +22,8 @@ function kindLabel(kind: string, url: string) {
   return kind === 'anthropic' ? 'Claude 방식' : kind === 'codex_exec' ? 'Codex CLI' : 'OpenAI 호환'
 }
 
-type Step = { id: number; kind: string; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
-type Build = { id: number; kind: string; state: string; error: string | null; pausing?: boolean; steps: Step[] }
+type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
+type Build = { id: number; kind: string; state: string; error: string | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; stage_totals?: Record<string, number>; steps: Step[] }
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
 const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
@@ -262,7 +262,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
   useEffect(() => {
     if (active) { const timer = window.setInterval(() => void refresh(), 1000); return () => window.clearInterval(timer) }
   }, [active, refresh])
-  useEffect(() => { if (data?.items.some((b) => b.kind === 'initial' && b.state === 'done')) onDone?.() }, [data, onDone])
+  useEffect(() => { if (data?.items.some((b) => b.kind === 'initial' && (b.state === 'done' || b.usable))) onDone?.() }, [data, onDone])
   useEffect(() => { if (data?.items.some((b) => b.kind === 'initial')) onStarted?.() }, [data, onStarted])
   useEffect(() => { if (data) void onUpdate?.() }, [data, onUpdate])
   const act = async (url: string, body: unknown) => {
@@ -271,11 +271,13 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     finally { setPending(false) }
   }
   return <section className="card"><h3>적재 및 검색 색인 진행</h3>
-    {initial && <p>해석은 해석 시간대(기본 02:00~07:00)에 최근 메일부터 며칠에 걸쳐 진행합니다. 시간대 밖에서는 해석을 미루고 메일 Markdown과 검색 색인을 만듭니다. 해석 전에도 본문으로 검색할 수 있습니다.</p>}
+    {initial && <p>최신 메일부터 첫 200통, 이후 1000통씩 검색을 준비합니다. 첫 물결이 끝나면 바로 사용할 수 있고 나머지는 배경에서 계속 적재합니다. 해석은 모든 물결 뒤 해석 시간대(기본 02:00~07:00)에 진행합니다.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
-      {build.error && <p className="error">{build.error}</p>}<ol className="build-steps">{build.steps.map((step) => <li key={step.id}><span>{STAGE[step.kind] ?? step.kind}{step.source_name ? ` · ${step.source_name}` : ''}</span><span>{step.result.deferred ? '미룸' : step.result.path === 'locked' ? '건너뜀' : step.state ? STATE[step.state] : '대기'}{step.result.path && ` · ${RUN_RESULT[step.result.path] ?? step.result.path}`}{progressText(step)}{step.result.remaining_mails != null && ` · 해석 남음 ${step.result.remaining_mails}통`}{step.result.elapsed_seconds != null && ` · ${Math.round(step.result.elapsed_seconds)}초`} · 실패 {step.failures}</span>{step.progress_total != null && step.progress_total > 0 && <progress value={step.progress_done ?? 0} max={step.progress_total} />}</li>)}</ol>
+      {build.usable && <p role="status">바로 쓸 수 있음 · 최근 {build.searchable_mails ?? 0}통 검색 가능{build.state !== 'done' && ` · 나머지 ${build.remaining_mails ?? 0}통 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '적재 실패 · 재개 필요' : '배경에서 적재 중'}`}</p>}
+      {build.stage_totals && <p className="muted">단계별 누적 처리: {Object.entries(build.stage_totals).map(([kind, count]) => `${STAGE[kind] ?? kind} ${count}건`).join(' · ')}</p>}
+      {build.error && <p className="error">{build.error}</p>}<ol className="build-steps">{build.steps.map((step) => <li key={step.id}><span>{STAGE[step.kind] ?? step.kind}{step.wave != null && ` / ${step.wave}`}{step.source_name ? ` · ${step.source_name}` : ''}</span><span>{step.result.deferred ? '미룸' : step.result.path === 'locked' ? '건너뜀' : step.state ? STATE[step.state] : '대기'}{step.result.path && ` · ${RUN_RESULT[step.result.path] ?? step.result.path}`}{progressText(step)}{step.result.remaining_mails != null && ` · 해석 남음 ${step.result.remaining_mails}통`}{step.result.elapsed_seconds != null && ` · ${Math.round(step.result.elapsed_seconds)}초`} · 실패 {step.failures}</span>{step.progress_total != null && step.progress_total > 0 && <progress value={step.progress_done ?? 0} max={step.progress_total} />}</li>)}</ol>
       {build.pausing && ['queued', 'running'].includes(build.state) && <p className="hint" role="status">처리 중인 묶음을 마치면 멈춥니다. 잠시만 기다려 주세요(보통 수십 초, 길면 몇 분).</p>}<div className="actions">{['queued', 'running'].includes(build.state) && <button disabled={pending || build.pausing} onClick={() => void act(`/builds/${build.id}/pause`, {})}>{build.pausing ? '일시정지하는 중…' : '일시정지'}</button>}{['paused', 'failed'].includes(build.state) && <button disabled={pending} onClick={() => void act(`/builds/${build.id}/resume`, {})}>{build.state === 'failed' ? '실패 단계부터 다시 시도' : '재개'}</button>}</div>
       {build.steps.some((s) => s.failures > 0) && <Failures key={`${build.id}-${build.steps.reduce((n, s) => n + s.failures, 0)}`} build={build} onChange={refresh} />}
     </div>)}

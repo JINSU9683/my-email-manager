@@ -108,6 +108,11 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
     store = open_store(tmp_path)
     calls = []
     add_mail(store, 1, "2026-11-09")
+    # 정규화는 이 시험의 가짜 핸들러 범위 밖이다. 이미 현재 판으로 만든 본문을 쓴다.
+    from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION
+
+    with store.batch() as conn:
+        conn.execute("UPDATE mail_body SET normalizer_version=?", (NORMALIZER_VERSION,))
     clock = Clock()
     clock.now = datetime(2026, 11, 9, 12)
     fake = Models(clock)
@@ -131,8 +136,12 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
         assert "interpretation.files" not in PIPELINE and "interpretation.mails" not in PIPELINE
         bid = enqueue(store, kind)
         worker = BuildWorker(Settings(data_dir=tmp_path), factory)
-        worker.run_next(store)
-        assert calls == [k for k in PIPELINE if k != RECENT]
+        while worker.run_next(store):
+            pass
+        expected = [k for k in PIPELINE if k != RECENT]
+        if kind in {"initial", "pst_add"}:
+            expected += ["ingestion.okf_render", "search.index"]
+        assert calls == expected
         assert store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0] == "done"
         result = store.writer.execute(
             "SELECT result FROM build_step WHERE build_id=? AND kind='interpretation.recent'", (bid,)
