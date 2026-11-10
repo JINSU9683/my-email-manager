@@ -235,7 +235,7 @@
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> "메일 등재됨", AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
-        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(진행률·일시정지·재개·실패 재시도), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함, 색인 다시 만들기</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(최신순 물결 적재·첫 200통 바로 사용, 진행률·일시정지·재개·실패 재시도), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함, 색인 다시 만들기</p></article>
       </div>
     </section>
 
@@ -249,7 +249,7 @@
             <li>임베딩 모델 선택(기본 KURE-v3, 이후 변경 불가)</li>
             <li>LLM endpoint 연결과 시험</li>
             <li>적재할 PST와 감시할 Outlook 폴더 선택</li>
-            <li>파싱 → 정규화 → 등재 판정 → 임베딩(멈추면 이어서)</li>
+            <li>원본 확보 뒤 최신 메일부터 물결로 정규화 → 등재 판정 → 임베딩(첫 200통이면 바로 검색, 나머지는 배경에서, 멈추면 이어서)</li>
             <li>작업 스케줄러에 1시간·02:00 작업 등록</li>
           </ol>
         </article>

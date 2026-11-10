@@ -24,6 +24,11 @@ def add_mail(store: Store, mid: int, sender: str = "robot@example.test", title: 
         "INSERT INTO mail(id,sender_address,subject,created_at) VALUES (?,?,?,'now')",
         (mid, sender, title or f"일일 시스템 현황 2026-11-{mid:02d}"),
     )
+    # 판정은 정규화 뒤에 돈다. 스레드 대화 판단은 정규화된 메일만 근거로 쓴다(물결 적재).
+    store.writer.execute(
+        "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version) VALUES (?,'plain','',2)",
+        (mid,),
+    )
 
 
 def classifier(state: str = "record_only", confidence: float = 0.99) -> tuple[Classifier, list[MailFacts]]:
