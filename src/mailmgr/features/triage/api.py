@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from mailmgr.core.store import Store
+from mailmgr.features.triage.domain.user_rules import UserRule, validate_rule
 from mailmgr.features.triage.service import (
     answer_request,
     auto_excluded_since,
     get_notice,
+    preview_apply,
+    preview_rule,
     set_override,
     suggested_choice,
     surface_requests,
 )
+from mailmgr.features.triage.user_rules import load_rules, reorder_rules, rule_from_data, rule_name, save_rule
 
 SAMPLE_MAILS = 5
 LAST_NOTICE_KEY = "last_notified_at"  # app.assembly.LAST_NOTICE와 같은 키
@@ -41,9 +46,99 @@ class StateIn(BaseModel):
     state: Literal["indexed", "record_only", "excluded"]
 
 
+class ConditionIn(BaseModel):
+    kind: Literal[
+        "sender",
+        "recipient",
+        "only_me",
+        "to_me",
+        "cc_me",
+        "subject",
+        "body",
+        "subject_or_body",
+        "has_attachment",
+        "attachment_name",
+        "folder",
+    ]
+    values: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=20)
+
+
+class RuleIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    enabled: bool = True
+    conditions: list[ConditionIn] = Field(min_length=1, max_length=12)
+    exceptions: list[ConditionIn] = Field(default_factory=list, max_length=12)
+    state: Literal["indexed", "record_only", "excluded"]
+
+    def rule(self) -> UserRule:
+        try:
+            rule = rule_from_data(self.model_dump())
+            validate_rule(rule)
+            return rule
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+class OrderIn(BaseModel):
+    ids: list[int] = Field(max_length=10000)
+
+
 def make_router(get_store: Callable[[], Store]) -> APIRouter:
     """엔드포인트는 async다: 저장소 연결을 연 이벤트 루프 스레드에서 돌아야 한다."""
     r = APIRouter(prefix="/api", tags=["triage"])
+
+    @r.get("/rules")
+    async def rules() -> dict[str, Any]:
+        conn = get_store().writer
+        times = {
+            x["id"]: (x["created_at"], x["updated_at"])
+            for x in conn.execute("SELECT id,created_at,updated_at FROM user_rule")
+        }
+        return {
+            "items": [
+                dict(asdict(x), created_at=times[x.id][0], updated_at=times[x.id][1])
+                for x in load_rules(conn)
+            ]
+        }
+
+    @r.post("/rules/preview")
+    async def preview(body: RuleIn) -> dict[str, Any]:
+        return preview_rule(get_store().writer, body.rule())
+
+    @r.get("/rules/apply-preview")
+    async def apply_preview() -> dict[str, int]:
+        return preview_apply(get_store().writer)
+
+    @r.post("/rules/reorder")
+    async def reorder(body: OrderIn) -> dict[str, str]:
+        try:
+            with get_store().batch() as conn:
+                reorder_rules(conn, body.ids)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"status": "ok"}
+
+    @r.post("/rules")
+    async def create_rule(body: RuleIn) -> dict[str, int]:
+        with get_store().batch() as conn:
+            rid = save_rule(conn, body.rule())
+        return {"id": rid}
+
+    @r.put("/rules/{rule_id}")
+    async def update_rule(rule_id: int, body: RuleIn) -> dict[str, int]:
+        try:
+            with get_store().batch() as conn:
+                save_rule(conn, body.rule(), rule_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"id": rule_id}
+
+    @r.delete("/rules/{rule_id}")
+    async def delete_rule(rule_id: int) -> dict[str, str]:
+        with get_store().batch() as conn:
+            if conn.execute("DELETE FROM user_rule WHERE id=?", (rule_id,)).rowcount == 0:
+                raise HTTPException(404, "규칙을 찾을 수 없습니다")
+        return {"status": "ok"}
 
     @r.get("/decisions")
     async def decisions() -> dict[str, Any]:
@@ -57,8 +152,11 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
             " ORDER BY shown_at, id"
         ).fetchall():
             mails = conn.execute(
-                "SELECT m.id, m.subject, m.sent_at, rm.reason FROM decision_request_mail rm"
-                " JOIN mail m ON m.id = rm.mail_id WHERE rm.request_id = ? ORDER BY m.sent_at DESC",
+                "SELECT m.id, m.subject, m.sent_at, rm.reason, t.rule_id, t.reason AS triage_reason"
+                " FROM decision_request_mail rm"
+                " JOIN mail m ON m.id = rm.mail_id"
+                " LEFT JOIN triage_result t ON t.id=(SELECT MAX(id) FROM triage_result WHERE mail_id=m.id)"
+                " WHERE rm.request_id = ? ORDER BY m.sent_at DESC",
                 (q["id"],),
             ).fetchall()
             items.append(
@@ -69,7 +167,10 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
                     "default_state": q["default_state"],
                     "expires_at": q["expires_at"],
                     "mail_count": len(mails),
-                    "mails": [dict(m) for m in mails[:SAMPLE_MAILS]],
+                    "mails": [
+                        dict(m, rule_name=rule_name(conn, m["rule_id"], m["triage_reason"]))
+                        for m in mails[:SAMPLE_MAILS]
+                    ],
                     "suggested": suggested_choice(conn, q["group_key"]),
                 }
             )
@@ -95,13 +196,16 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         since = get_notice(store.writer, LAST_NOTICE_KEY)
         rows = store.writer.execute(
             "SELECT m.id, m.subject, m.sender_name, m.sender_address, m.sent_at, s.source,"
-            " t.reason, t.decided_at FROM mail_status s JOIN mail m ON m.id = s.mail_id"
+            " t.reason, t.rule_id, t.decided_at FROM mail_status s JOIN mail m ON m.id = s.mail_id"
             " LEFT JOIN triage_result t ON t.id = (SELECT MAX(id) FROM triage_result WHERE mail_id = m.id)"
             " WHERE s.state = 'excluded' ORDER BY t.decided_at DESC, m.sent_at DESC LIMIT 500"
         ).fetchall()
         items = []
         for x in rows:
             d = dict(x)
+            d["rule_name"] = (
+                rule_name(store.writer, x["rule_id"], x["reason"]) if x["source"] == "rule" else None
+            )
             # 아직 아침 알림으로 알리지 않은 자동 제외(또는 최근 7일)는 "새로" 표시
             d["recent"] = x["source"] == "llm" and (
                 (since is None or (x["decided_at"] or "") > since) or _within_days(x["decided_at"], 7)

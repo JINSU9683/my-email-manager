@@ -131,6 +131,11 @@ class MailFacts:
     to_owner: bool
     attachments: list[str]
     body_md: str
+    recipient_text: tuple[str, ...] = ()
+    folders: tuple[str, ...] = ()
+    cc_owner: bool = False
+    only_owner: bool = False
+    has_attachments: bool = False
 
 
 def llm_prompt(f: MailFacts) -> str:

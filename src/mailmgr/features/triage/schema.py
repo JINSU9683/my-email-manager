@@ -102,4 +102,27 @@ CREATE TABLE triage_notice (
 );
 """,
     ),
+    Migration(
+        namespace="triage",
+        version=3,
+        sql="""
+CREATE TABLE user_rule (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    position INTEGER NOT NULL,
+    conditions TEXT NOT NULL,
+    exceptions TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK (state IN ('indexed','record_only','excluded')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX user_rule_order ON user_rule(position,id);
+INSERT INTO user_rule(name,enabled,position,conditions,exceptions,state,created_at,updated_at)
+SELECT '보낸 사람: ' || pattern, 1,
+    ROW_NUMBER() OVER (ORDER BY (substr(pattern,1,1)='@'),id),
+    json_array(json_object('kind','sender','values',json_array(pattern))), '[]',
+    state,created_at,created_at FROM sender_rule;
+""",
+    ),
 ]

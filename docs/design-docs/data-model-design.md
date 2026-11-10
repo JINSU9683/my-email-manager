@@ -113,7 +113,8 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | 표 | 소유 | 내용 |
 |---|---|---|
 | `triage_override` | triage | 사용자가 직접 정한 등재 상태(제외함에서 되돌리기, 직접 제외) |
-| `sender_rule` | triage | 사용자 발신자 규칙(주소·도메인 → 상태) |
+| `user_rule` | triage | 이름·켜기·순서·조건·예외·동작·만든/고친 시각을 갖는 사용자 등재 규칙. 조건 구조와 실행 순서는 [등재 판정 설계](triage-design.md) 참조 |
+| `sender_rule` | triage | 과거 발신자 규칙 보존용. 마이그레이션에서 `user_rule`로 옮긴 뒤 읽고 쓰지 않음 |
 | `decision_request` | triage | 판단 요청(묶는 기준인 보낸 사람 주소, 질문, 기본값, 상태 open·answered·expired, 처음 보여 준 시각, 만료 시각) |
 | `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |

@@ -128,3 +128,6 @@ details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .answer-links a { display: inline-block; margin-right: 12px; }
 fieldset { border: 1px solid #e5e7eb; border-radius: 8px; min-width: 0; }
 mark { background: #fef08a; color: inherit; }
+/* 등재 규칙은 기존 카드·폼·목록의 간격을 따른다. */
+.rule-condition { margin: .55rem 0; }
+.rule-condition > input { display: block; width: min(100%, 40rem); margin-top: .3rem; }

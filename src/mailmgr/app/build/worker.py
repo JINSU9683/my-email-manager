@@ -67,7 +67,7 @@ def enqueue(
     steps: Sequence[tuple[str, dict[str, Any]]] | None = None,
     params: dict[str, Any] | None = None,
 ) -> int | None:
-    if kind not in {"initial", "pst_add", "retry", "rebuild_index", *RUN_KINDS}:
+    if kind not in {"initial", "pst_add", "retry", "rebuild_index", "rules", *RUN_KINDS}:
         raise ValueError("지원하지 않는 빌드 종류")
     if kind in RUN_KINDS:
         if (
@@ -85,7 +85,13 @@ def enqueue(
     options = dict(params or {})
     if steps is None:
         steps = []
-        if kind in RUN_KINDS:
+        if kind == "rules":
+            steps = [
+                ("triage.classify", {"reapply": True}),
+                ("ingestion.okf_render", {}),
+                ("search.index", {}),
+            ]
+        elif kind in RUN_KINDS:
             if kind != "hourly":
                 steps.extend(
                     (PENDING_PST, {"source_id": row[0]})

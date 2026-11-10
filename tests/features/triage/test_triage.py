@@ -108,11 +108,10 @@ def test_retriage_is_idempotent_and_calls_llm_once(sample_store: Store) -> None:
 
 
 def test_sender_rule_decides_without_llm(sample_store: Store) -> None:
+    from mailmgr.features.triage.user_rules import save_sender_rule
+
     with sample_store.batch() as conn:
-        conn.execute(
-            "INSERT INTO sender_rule (pattern, state, created_at)"
-            " VALUES ('@evpt-weekly.example', 'excluded', 'x')"
-        )
+        save_sender_rule(conn, "@evpt-weekly.example", "excluded")
     llm = FakeLlm()
     _triage(sample_store, llm)
     assert NEWSLETTER not in llm.calls
@@ -181,7 +180,12 @@ def test_unsure_exclusion_asks_and_answer_with_rule_survives_rebuild(sample_stor
         set_override(conn, some, "excluded")
     news = [r[0] for r in _q(sample_store, "SELECT id FROM mail WHERE sender_address = ?", (NEWSLETTER,))]
     assert all(current_state(sample_store.writer, i) == "excluded" for i in news)
-    assert _q(sample_store, "SELECT pattern, state FROM sender_rule")[0][:] == (NEWSLETTER, "excluded")
+    from mailmgr.features.triage.user_rules import load_rules
+
+    saved = load_rules(sample_store.writer)
+    assert saved[0].conditions[0].values == (NEWSLETTER,)
+    assert saved[0].state == "excluded"
+    assert _q(sample_store, "SELECT COUNT(*) FROM sender_rule")[0][0] == 0
     triaged = _q(sample_store, "SELECT payload FROM event WHERE type = 'mail.triaged'")
     assert {json.loads(p[0])["mail_id"] for p in triaged} >= {*news, some}
     assert suggested_choice(sample_store.writer, NEWSLETTER) == "excluded"
