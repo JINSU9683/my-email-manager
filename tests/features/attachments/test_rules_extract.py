@@ -126,7 +126,7 @@ def test_text_html_eml_and_errors() -> None:
     assert got.status == "done"
     assert "보낸 사람: a@x.example" in got.text and "제목: 증빙" in got.text and "본문입니다" in got.text
     assert "### 첨부: n.txt\ninner text" in got.text and "### 첨부: p.png\n(텍스트 층 없음" in got.text
-    assert extract(b"not a zip", "a.docx", None).status == "failed"
+    assert extract(b"not a zip", "a.docx", None).status == "needs_office"
     assert extract(b"x", "a.hwp", None).status == "unsupported"
     assert extract(b"   ", "a.txt", None).status == "empty"
 

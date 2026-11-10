@@ -8,11 +8,12 @@ import email.policy
 import io
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
 
 from mailmgr.core.markdown.html import markdown_of_html
+from mailmgr.features.attachments.adapters.sniff import OFFICE_EXTS, OOXML, extension, sniff
+from mailmgr.features.attachments.domain.result import Extracted as Extracted
 from mailmgr.features.attachments.domain.rules import (
     SCAN_MIN_CHARS_PER_PAGE,
     kind_of,
@@ -20,37 +21,41 @@ from mailmgr.features.attachments.domain.rules import (
     trim_grid,
 )
 
-EXTRACTOR_VERSION = 2
-
-
-@dataclass
-class Extracted:
-    status: str  # done · empty · unsupported · failed · no_text_layer
-    text: str
-    extractor: str
+EXTRACTOR_VERSION = 3
 
 
 def extract(data: bytes, filename: str | None, mime: str | None, *, depth: int = 0) -> Extracted:
-    name = (filename or "").lower()
-    ext = name[name.rfind(".") :] if "." in name else ""
+    detected = sniff(data, filename)
+    got = _extract(data, filename, detected, depth)
+    got.detected_type = detected
+    return got
+
+
+def _extract(data: bytes, filename: str | None, detected: str, depth: int) -> Extracted:
     try:
-        if ext == ".docx":
+        if detected == "docx":
             return _done(_docx(data), "python-docx")
-        if ext in (".xlsx", ".xlsm"):
+        if detected in ("xlsx", "xlsm"):
             return _done(_xlsx(data), "openpyxl")
-        if ext == ".pdf":
+        if detected == "pptx":
+            return _done(_pptx(data), "python-pptx")
+        if detected in {"doc", "xls", "ppt", "encrypted_ooxml", "drm_suspect"} or (
+            detected == "unknown_ole" and extension(filename) in OFFICE_EXTS
+        ):
+            return Extracted("needs_office", "", detected)
+        if detected == "pdf":
             return _pdf(data)
-        if ext in (".html", ".htm"):
+        if detected in ("html", "htm"):
             return _done(_html(_decode(data)), "html")
-        if ext in (".txt", ".csv", ".md"):
+        if detected in ("txt", "csv", "md"):
             return _done(_decode(data), "text")
-        if ext == ".eml" and depth < 2:
+        if detected == "eml" and depth < 2:
             return _done(_eml(data, depth), "email")
-        if ext == ".msg" and depth < 2:
+        if detected == "msg" and depth < 2:
             return _done(_msg(data, depth), "olefile")
-    except Exception as exc:  # 손상 파일 하나가 작업을 멈추지 않게 한다
-        return Extracted("failed", f"{type(exc).__name__}: {exc}"[:500], ext.lstrip(".") or "unknown")
-    return Extracted("unsupported", "", ext.lstrip(".") or "unknown")
+    except Exception:  # 손상 파일 하나가 작업을 멈추지 않게 하며 오류에 원문을 남기지 않는다
+        return Extracted("needs_office" if detected in OOXML else "failed", "", detected)
+    return Extracted("unsupported", "", detected)
 
 
 def _done(text: str, extractor: str) -> Extracted:
@@ -127,6 +132,34 @@ def _cell(v: object) -> str:
     if isinstance(v, dt.date):
         return v.isoformat()
     return str(v)
+
+
+def _pptx(data: bytes) -> str:
+    from pptx import Presentation
+
+    out: list[str] = []
+    for number, slide in enumerate(Presentation(io.BytesIO(data)).slides, 1):
+        parts: list[str] = []
+
+        def shapes_text(shapes: Any, parts: list[str]) -> None:
+            for shape in shapes:
+                if shape.has_text_frame and shape.text.strip():
+                    parts.append(shape.text)
+                if shape.has_table:
+                    parts.append(
+                        md_table(trim_grid([[c.text for c in row.cells] for row in shape.table.rows]))
+                    )
+                if hasattr(shape, "shapes"):
+                    shapes_text(shape.shapes, parts)
+
+        shapes_text(slide.shapes, parts)
+        if slide.has_notes_slide:
+            notes = slide.notes_slide.notes_text_frame
+            if notes is not None and notes.text.strip():
+                parts.append("발표자 노트: " + notes.text)
+        if parts:
+            out.append(f"## 슬라이드 {number}\n\n" + "\n\n".join(parts))
+    return "\n\n".join(out)
 
 
 # --- PDF ---------------------------------------------------------------------------------------

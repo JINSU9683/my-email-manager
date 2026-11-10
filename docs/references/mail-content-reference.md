@@ -9,6 +9,10 @@ last_verified: 2026-11-08
 
 정규화·첨부 처리·메일 뷰어가 쓰는 외부 라이브러리와 모델이다. 버전·날짜는 2026-11-08 조사 기준이다.
 
+## Office 개체 모델과 PPTX
+
+Office 보안 문서는 변환 저장 없이 개체 모델에서 읽는다. Word의 링크 자동 갱신은 [Options.UpdateLinksAtOpen](https://learn.microsoft.com/en-us/office/vba/api/word.options.updatelinksatopen)로 끄고, 매크로는 [Application.AutomationSecurity](https://learn.microsoft.com/en-us/office/vba/api/word.application.automationsecurity)의 ForceDisable로 차단한다. PowerPoint는 [Presentations.Open](https://learn.microsoft.com/en-us/office/vba/api/powerpoint.presentations.open)의 ReadOnly·WithWindow를 사용한다. 평문 PPTX는 [python-pptx 문서](https://python-pptx.readthedocs.io/en/latest/)의 도형·표·노트 API로 읽는다.
+
 ## 인용 분리와 중복
 
 | 이름 | 용도 | 라이선스 | 링크 |

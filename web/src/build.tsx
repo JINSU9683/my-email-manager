@@ -23,7 +23,7 @@ function kindLabel(kind: string, url: string) {
 }
 
 type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
-type Build = { id: number; kind: string; state: string; error: string | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; stage_totals?: Record<string, number>; steps: Step[] }
+type Build = { id: number; kind: string; state: string; error: string | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; steps: Step[] }
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
 const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
@@ -33,6 +33,7 @@ BUILD_KIND.rules = '등재 규칙 적용'
 STAGE['app.pending_pst'] = '대기 PST 읽기'
 STAGE['app.outlook_sync'] = 'Outlook 동기화'
 STAGE['interpretation.recent'] = '최근 메일부터 해석'
+STAGE['attachments.office'] = 'Office 보안 문서 텍스트 추출'
 
 function useRemote<T>(url: string) {
   const [data, setData] = useState<T | null>(null)
@@ -149,6 +150,26 @@ export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: bool
   </section>
 }
 
+function OfficeSettings() {
+  const { data, error, refresh } = useRemote<{ enabled: boolean; available: Record<string, boolean>; pending: number; detected_types: Record<string, number> }>('/settings/office')
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState('')
+  const save = async (enabled: boolean) => {
+    setPending(true); setMessage('')
+    try { await request('/settings/office', { enabled }); await refresh() }
+    catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <section className="card"><h3>Office 보안 문서</h3>
+    {data && <><p>{Object.entries(data.available).map(([name, available]) => `${({ word: 'Word', excel: 'Excel', powerpoint: 'PowerPoint' })[name] ?? name}: ${available ? '사용 가능' : '미설치'}`).join(' · ')}</p>
+      <label><input type="checkbox" disabled={pending} checked={data.enabled} onChange={(e) => void save(e.target.checked)} />사내 보안 문서를 Office로 열기</label>
+      <p className="hint">매크로를 끄고 읽기 전용으로 엽니다. Office 보안 업데이트를 유지하세요. 끄면 문서는 대기로 남습니다.</p>
+      <p>Office로 열 문서 {data.pending.toLocaleString('ko-KR')}개</p>
+      <details><summary>판별한 문서 유형</summary><p>{Object.entries(data.detected_types).map(([type, count]) => `${type}: ${count}개`).join(' · ') || '아직 없음'}</p></details></>}
+    {(error || message) && <p className="error" role="alert">{message || error}</p>}
+  </section>
+}
+
 function Environment() {
   const { data, error, refresh } = useRemote<{ items: { name: string; status: string; detail: string }[] }>('/setup/env')
   return <section className="card"><p>문제 항목이 있어도 다음 단계로 갈 수 있습니다. 적재 전에 안내에 따라 환경을 준비하세요.</p>
@@ -194,7 +215,7 @@ function Connections({ onTested }: { onTested: (ok: boolean) => void }) {
 }
 
 export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?: (has: boolean) => void; showBuilds?: boolean }) {
-  const { data, error, refresh } = useRemote<{ items: Source[]; interpretation: InterpretationBacklog }>('/sources')
+  const { data, error, refresh } = useRemote<{ items: Source[]; interpretation: InterpretationBacklog; office_pending: number }>('/sources')
   const [paths, setPaths] = useState('')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -216,6 +237,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
     setTree(result.items); setChecked(result.items.filter((f) => f.default).map((f) => f.entry_id))
   })
   return <>
+    {data && <p role="status">Office로 열 문서 {data.office_pending.toLocaleString('ko-KR')}개</p>}
     {showBuilds && data?.interpretation && <p role="status">해석 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`}</p>}
     {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. 해석은 해석 시간대 안에서 진행합니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div></section><SchedulePanel /></>}
     <section className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복 적재하지 않습니다.</p>
@@ -276,6 +298,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
+      <p role="status">Office로 열 문서 {(build.office_pending ?? 0).toLocaleString('ko-KR')}개</p>
       {build.usable && <p role="status">바로 쓸 수 있음 · 최근 {build.searchable_mails ?? 0}통 검색 가능{build.state !== 'done' && ` · 나머지 ${build.remaining_mails ?? 0}통 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '적재 실패 · 재개 필요' : '배경에서 적재 중'}`}</p>}
       {build.stage_totals && <p className="muted">단계별 누적 처리: {Object.entries(build.stage_totals).map(([kind, count]) => `${STAGE[kind] ?? kind} ${count}건`).join(' · ')}</p>}
       {build.error && <p className="error">{build.error}</p>}<ol className="build-steps">{build.steps.map((step) => <li key={step.id}><span>{STAGE[step.kind] ?? step.kind}{step.wave != null && ` / ${step.wave}`}{step.source_name ? ` · ${step.source_name}` : ''}</span><span>{step.result.deferred ? '미룸' : step.result.path === 'locked' ? '건너뜀' : step.state ? STATE[step.state] : '대기'}{step.result.path && ` · ${RUN_RESULT[step.result.path] ?? step.result.path}`}{progressText(step)}{step.result.remaining_mails != null && ` · 해석 남음 ${step.result.remaining_mails}통`}{step.result.elapsed_seconds != null && ` · ${Math.round(step.result.elapsed_seconds)}초`} · 실패 {step.failures}</span>{step.progress_total != null && step.progress_total > 0 && <progress value={step.progress_done ?? 0} max={step.progress_total} />}</li>)}</ol>
@@ -303,7 +326,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
     try { await request('/setup/complete', {}); await onCompleted() } catch (e) { setMessage(String(e)) }
   }
   return <><ol className="wizard-steps">{STEPS.map((name, n) => <li key={name} className={step === n + 1 ? 'active' : ''}>{n + 1}. {name}</li>)}</ol><h3>{step}. {STEPS[step - 1]}</h3><p className="muted">데이터 폴더: {setup.data_dir}</p>
-    {step === 1 && <Environment />}
+    {step === 1 && <><Environment /><OfficeSettings /></>}
     {step === 2 && (setup.model_locked ? <p className="hint">고정된 모델: {setup.embedding_model}</p> : <ModelPicker onReady={setReady} />)}
     {step === 3 && <Connections onTested={setTested} />}
     {step === 4 && <SourcesView showBuilds={false} onHasSources={setHasSources} />}
@@ -326,5 +349,5 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><SearchQuality /><details className="card"><summary>고급</summary><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details><BuildProgress key={buildRevision} /></>
+  return <><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details><BuildProgress key={buildRevision} /></>
 }

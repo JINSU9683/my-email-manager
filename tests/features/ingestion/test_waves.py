@@ -15,6 +15,8 @@ from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.events import MAIL_CAPTURED, advance, publish
 from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease, JobRunner
 from mailmgr.core.store import Store
+from mailmgr.features.attachments.adapters.office_com import ComOfficeReader
+from mailmgr.features.attachments.office import OfficeJob
 from mailmgr.features.attachments.service import ExtractJob
 from mailmgr.features.ingestion.domain.props import PR_BODY, PR_TRANSPORT_HEADERS, MessageBag, Prop
 from mailmgr.features.ingestion.normalize import NormalizeJob
@@ -69,6 +71,9 @@ def factory(store: Store, settings: Settings) -> dict:
         "ingestion.normalize": NormalizeJob(store.blobs, batch_size=2),
         "triage.classify": TriageJob(None),
         "attachments.extract": ExtractJob(store.blobs, current_state),
+        "attachments.office": OfficeJob(
+            store.blobs, current_state, ComOfficeReader(), settings.data_dir, lambda _: False
+        ),
         "ingestion.okf_render": OkfRenderJob(settings.data_dir / "okf", current_state),
         "search.index": IndexJob(
             fake, current_state, pin_embedding, GpuLease({"embedding": fake.unload}), tokenize=lambda x: x
@@ -101,7 +106,9 @@ def test_recent_wave_is_usable_then_pause_restart(
     assert status["searchable_mails"] == 3
     assert status["remaining_mails"] == 6
     assert status["stage_totals"]["ingestion.normalize"] == 3
-    assert status["steps"][4]["result"]["usable"] is True
+    assert (
+        next(step for step in status["steps"] if step["kind"] == "search.index")["result"]["usable"] is True
+    )
     selected = store.writer.execute(
         "SELECT c.cursor FROM job_checkpoint c JOIN job j ON j.id=c.job_id WHERE j.kind='ingestion.normalize'"
     ).fetchone()[0]

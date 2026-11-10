@@ -28,6 +28,8 @@ from mailmgr.core.llm import (
     save_stage,
 )
 from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.features.attachments.adapters.office_com import ComOfficeReader, installed
+from mailmgr.features.attachments.office import OFFICE, OFFICE_SETTING, OfficeJob
 from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
 from mailmgr.features.attachments.service import (
     EXTRACT,
@@ -261,6 +263,11 @@ def release_ollama(conn: sqlite3.Connection) -> None:
         raise RuntimeError("로컬 Ollama 모델을 모두 내리지 못했다")
 
 
+def office_enabled(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM setting WHERE key=?", (OFFICE_SETTING,)).fetchone()
+    return json.loads(row[0]) is True if row else any(installed().values())
+
+
 def handlers(
     store: Store, settings: Settings, llm: LlmGateway | None, runtime: SearchRuntime | None = None
 ) -> Mapping[str, JobHandler]:
@@ -282,6 +289,7 @@ def handlers(
         NORMALIZE: NormalizeJob(store.blobs),
         TRIAGE: TriageJob(gateway_classifier(llm, acquire_ollama) if llm is not None else None),
         EXTRACT: ExtractJob(store.blobs, current_state),
+        OFFICE: OfficeJob(store.blobs, current_state, ComOfficeReader(), settings.data_dir, office_enabled),
         FILES: FilesJob(store.blobs, current_state, llm, release_model, acquire=acquire_ollama),
         MAILS: MailsJob(settings.data_dir / "okf", current_state, llm, release_model, acquire=acquire_ollama),
         RECENT: RecentJob(

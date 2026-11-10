@@ -3,10 +3,20 @@ type: Design
 title: 첨부와 메일 해석
 description: 정규화층의 첨부 텍스트 추출·장식 이미지 판별과, AI층의 이미지 설명·첨부 설명·본문과의 관계·메일 요약(메일 해석 문서)
 status: accepted
-last_updated: 2026-11-08
+last_updated: 2026-11-10
 ---
 
 # 첨부와 메일 해석
+
+## Office 보안 문서 처리
+
+- 문서 형식은 바이트를 우선한다. ZIP의 `[Content_Types].xml`로 OOXML을, OLE 디렉터리의 WordDocument·Workbook/Book·PowerPoint Document·EncryptionInfo/EncryptedPackage·MSG 속성·HWP 스트림으로 유형을 구분한다. PDF 머리도 확인한다. Office 확장자만 남은 파일은 `drm_suspect`, 불명 OLE는 `unknown_ole`이다. HWP는 판별만 한다.
+- `attachment_text.detected_type`을 저장한다. 평문 OOXML은 기존 라이브러리와 python-pptx로 읽고 PowerPoint의 도형·표·노트는 슬라이드 순서로 읽는다. Office 대상 파싱 실패와 옛 형식·암호화 OOXML·DRM 의심 문서는 `needs_office`로 둔다.
+- `attachments.office`는 추출 바로 다음 단계이며 최신순 물결·정기 실행에 포함한다. Windows의 해당 Office가 설치되어 있고 설정이 켜진 경우만 처리한다. 기본값은 설치 여부다. 미설치·꺼짐은 대기 상태를 보존한다.
+- Office 포트 뒤의 COM 어댑터는 별도 프로세스에서 한 번에 한 문서, 기본 120초·50MiB 제한으로 실행한다. 실행 스레드에서 COM을 초기화한다. Word·Excel은 DispatchEx, PowerPoint는 기존 인스턴스가 있으면 공유하며 우리 문서만 닫고 앱을 종료하지 않는다. 시간 초과에는 우리가 만든 것으로 확인한 PID의 프로세스 핸들만 종료한다.
+- 원본은 데이터 폴더 전용 임시 디렉터리에 올바른 확장자로 잠시 쓰고 finally에서 삭제한다. 서버 시작 시 잔여 임시 파일을 청소한다. SaveAs 없이 개체 모델에서 텍스트만 읽는다. 안전 설정과 남는 위험은 SECURITY.md를 따른다.
+- 성공은 기존 text_ready 사건으로 전파한다. 암호는 `protected`, 실행 오류는 일반화한 오류 코드로 job_failure에 격리하고 재시도한다. 원문·파일명·COM 오류 메시지를 실패 로그에 기록하지 않는다.
+- 추출기 버전을 올리고 이미 소비한 이벤트와 별개로 이전 버전 결과를 재검사한다. 같은 해시의 Office 결과를 뒤따르는 추출 단계가 덮어쓰지 않는다.
 
 [첨부 명세](../product-specs/attachment-spec.md)를 구현하는 방법이다. 계층마다 모듈을 나눈다([ADR-0009](adr/0009-layered-mail-documents.md)).
 
@@ -25,6 +35,7 @@ last_updated: 2026-11-08
 | 작업 | 모듈 | 자원 | 구독·대상 | 결과 |
 |---|---|---|---|---|
 | `attachments.extract` | attachments | CPU | `mail.triaged` | 첨부 텍스트(규칙), 이미지 크기·장식 여부 → `attachment.text_ready` |
+| `attachments.office` | attachments | Office COM | `needs_office` 및 실패 재시도 | 읽기 전용 텍스트 → `attachment.text_ready` |
 | `interpretation.files` | interpretation | GPU | 표에서 처리 전 해시를 찾음 | 이미지 설명, 스캔 PDF 글자, 첨부 설명(해시 단위) |
 | `interpretation.mails` | interpretation | GPU | 표에서 처리 전·입력이 바뀐 메일을 찾음 | 본문과의 관계, 메일 요약, 메일 해석 문서 → `mail.interpreted` |
 
@@ -51,6 +62,8 @@ last_updated: 2026-11-08
 |---|---|---|
 | `.docx` | python-docx | 문단과 표를 문서 순서대로. 머리말·바닥글은 뺀다. 가로 병합(`gridSpan`)·세로 병합(`vMerge`) 칸을 채운다 |
 | `.xlsx` | openpyxl(값 모드) | 시트마다 `## 시트 이름` + 표. 병합 범위의 모든 칸에 왼쪽 위 값을 채운다. 빈 행·열은 잘라 낸다 |
+| `.pptx` | python-pptx | 슬라이드 순서로 텍스트 상자·그룹·표·발표자 노트를 읽는다 |
+| 옛 Office·암호화 OOXML·DRM 의심·파싱 실패 | Office COM | needs_office 단계에서 해당 설치 앱으로 읽는다 |
 | `.pdf` | pypdfium2 | 쪽마다 텍스트 층. 쪽당 20자 미만이면 텍스트 층이 없는 스캔본(`no_text_layer`)으로 남기고 글자 읽기는 AI층에 맡긴다 |
 | `.html`, `.htm` | BeautifulSoup4 + 본문과 같은 표 변환 | 스크립트·스타일 제거, 레이아웃 표 풀기 |
 | `.txt`, `.csv`, `.md` | 문자 코드 추정(utf-8 → cp949) | |
