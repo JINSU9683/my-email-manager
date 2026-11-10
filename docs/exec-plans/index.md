@@ -19,6 +19,8 @@
 
 - [회사 PC 설치 시험](2026-11-09-company-pc-install-test.md) - 저장소 옮기기·설치, 실제 메일 초기 구축, 하룻밤 정기 실행, Outlook 자동 실행·대체 PST 확인
 
+- [회사 PC 필수 확인](2026-11-11-company-pc-check.md) - 실제 메일·Exchange·사내 DRM·A4000·사내 정책에 의존하는 항목만 추린 체크리스트
+
 - [메일 뷰어 Outlook 나란히 비교](2026-11-09-viewer-outlook-comparison.md) - 샘플 PST 사본 20통을 Outlook과 뷰어에서 나란히 열어 표·이미지·서식 손실 확인
 
 - [등재 판정 속도 개선과 실측 검증](2026-11-10-triage-speed.md) - 짧은 JSON 실행 정책, 반복 자동 메일 재사용, 샘플 사본 속도·정확도 비교

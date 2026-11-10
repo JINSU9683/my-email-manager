@@ -2,13 +2,13 @@
 type: Execution Plan
 title: 회사 PC 설치 시험
 description: 회사 PC(기존 Outlook, Exchange Online, RTX A4000)에 앱을 설치하고 실제 메일로 P0를 확인하는 절차와 체크리스트
-status: planned
-last_updated: 2026-11-09
+status: in-progress
+last_updated: 2026-11-11
 ---
 
 # 회사 PC 설치 시험
 
-P0의 마지막 확인이다([P0 실행 계획](phase-0-ingestion.md) 10단계). P1의 회사 PC 확인(실제 메일 평가 세트, 뷰어)도 함께 한다([P1 실행 계획](phase-1-search.md)). 개발 PC에서는 실제 회사 메일을 다루지 않으므로, 실제 Outlook·실제 PST·하룻밤 정기 실행은 여기서 처음 확인한다. 회사 메일 환경에서 이미 확인한 사실은 [PST·Outlook 참고](../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인)에 있다.
+남은 확인은 [회사 PC 필수 확인](2026-11-11-company-pc-check.md)에서 관리한다. P0의 마지막 확인이다([P0 실행 계획](phase-0-ingestion.md) 10단계). P1의 회사 PC 확인(실제 메일 평가 세트, 뷰어)도 함께 한다([P1 실행 계획](phase-1-search.md)). 개발 PC에서는 실제 회사 메일을 다루지 않으므로, 실제 Outlook·실제 PST·하룻밤 정기 실행은 여기서 처음 확인한다. 회사 메일 환경에서 이미 확인한 사실은 [PST·Outlook 참고](../references/pst-outlook-reference.md#회사-메일-환경-2026-11-09-사용자-확인)에 있다.
 
 ## 지킬 것
 
@@ -22,24 +22,24 @@ Office 보안 문서 확인: 설정에서 Word·Excel·PowerPoint 설치 여부(
 
 회사 PC에서는 GitHub에 접근할 수 없다(사내 정책). 앱이 받는 패키지·모델은 GitHub를 거치지 않으므로(PyPI, download.pytorch.org, npm, Hugging Face, Ollama 모델 저장소) 회사 PC에서 직접 받고, GitHub를 거치는 설치 경로만 피한다. Ollama는 회사 PC에 이미 설치돼 있다.
 
-- [ ] 개발 PC에서 저장소를 묶는다: `git bundle create mailmgr.bundle --all`(약 0.6MB. 추적 파일만 들어가므로 `pst_sample/`·`.env`·`.venv`·데이터 폴더는 빠진다). 화면을 미리 빌드해 가려면 `web/dist`(약 265KB)도 함께 옮긴다. 회사 PC에서 `git clone mailmgr.bundle mailmgr`, 옮긴 `web-dist`는 `mailmgr\web\dist`로 복사한다. 개발 PC에서 만든 묶음은 `%USERPROFILE%\mailmgr-transfer`에 둔다.
-- [ ] Python 3.12는 python.org 설치본을 먼저 설치한다. Python이 없으면 uv가 GitHub에서 Python을 받으려 하기 때문이다.
-- [ ] uv는 `py -3.12 -m pip install --user uv`(PyPI)로 설치한다. 공식 설치 스크립트는 GitHub 릴리스에서 받으므로 쓰지 않는다. `uv`가 PATH에 없다고 나오면 `py -3.12 -m uv …`로 부른다.
-- [ ] `nvidia-smi`의 CUDA Version이 13.0 이상인지 본다(torch CUDA 13.0 휠).
-- [ ] `uv sync`(torch CUDA 휠 등 수 GB를 받는다). 화면을 회사 PC에서 빌드할 때만 Node.js(LTS)를 설치하고 `cd web && npm ci && npm run build`. 옮겨 온 `web/dist`를 쓰면 Node.js는 필요 없다.
-- [ ] `ollama pull gemma4:e4b`, `ollama pull qwen3-vl:8b-instruct`.
-- [ ] `uv run pytest`가 통과한다(기본 시험은 실제 Outlook·모델을 쓰지 않는다). 가능하면 `MAILMGR_TEST_EMBED=1`, `MAILMGR_TEST_LLM=1`도 돌려 GPU 경로를 본다.
+- [x] 개발 PC에서 저장소를 묶는다: `git bundle create mailmgr.bundle --all`(약 0.6MB. 추적 파일만 들어가므로 `pst_sample/`·`.env`·`.venv`·데이터 폴더는 빠진다). 화면을 미리 빌드해 가려면 `web/dist`(약 265KB)도 함께 옮긴다. 회사 PC에서 `git clone mailmgr.bundle mailmgr`, 옮긴 `web-dist`는 `mailmgr\web\dist`로 복사한다. 개발 PC에서 만든 묶음은 `%USERPROFILE%\mailmgr-transfer`에 둔다.
+- [x] Python 3.12는 python.org 설치본을 먼저 설치한다. Python이 없으면 uv가 GitHub에서 Python을 받으려 하기 때문이다.
+- [x] uv는 `py -3.12 -m pip install --user uv`(PyPI)로 설치한다. 공식 설치 스크립트는 GitHub 릴리스에서 받으므로 쓰지 않는다. `uv`가 PATH에 없다고 나오면 `py -3.12 -m uv …`로 부른다.
+- [x] `nvidia-smi`의 CUDA Version이 13.0 이상인지 본다(torch CUDA 13.0 휠).
+- [x] `uv sync`(torch CUDA 휠 등 수 GB를 받는다). 화면을 회사 PC에서 빌드할 때만 Node.js(LTS)를 설치하고 `cd web && npm ci && npm run build`. 옮겨 온 `web/dist`를 쓰면 Node.js는 필요 없다.
+- [x] `ollama pull gemma4:e4b`, `ollama pull qwen3-vl:8b-instruct`.
+- [x] `uv run pytest`가 통과한다(기본 시험은 실제 Outlook·모델을 쓰지 않는다). 가능하면 `MAILMGR_TEST_EMBED=1`, `MAILMGR_TEST_LLM=1`도 돌려 GPU 경로를 본다.
 
 ## 2. 초기 구축
 
 `uv run mailmgr serve` 뒤 http://127.0.0.1:8765 에서 마법사를 따른다.
 
-- [ ] 환경 점검: GPU(A4000 16GB), Outlook 설치, Ollama "실행 중 · 필요한 모델 준비됨"이 보인다.
-- [ ] 임베딩 모델(KURE-v3) 내려받기와 확인이 끝난다.
-- [ ] LLM 연결 시험: 로컬 Ollama가 통과한다. 사내 endpoint를 쓸 경우 `mailmgr llm set-key`로 키를 넣고 연결 시험만 한다.
-- [ ] 원천 지정: 3개월보다 오래된 메일을 담은 PST(사용자 규칙이 복사해 두는 PST)를 추가하고 "Outlook 대체 원천"으로 표시한다. Outlook 감시 폴더를 고른다("Outlook 폴더 불러오기").
+- [x] 환경 점검: GPU(A4000 16GB), Outlook 설치, Ollama "실행 중 · 필요한 모델 준비됨"이 보인다.
+- [x] 임베딩 모델(KURE-v3) 내려받기와 확인이 끝난다.
+- [x] LLM 연결 시험: 로컬 Ollama가 통과한다. 사내 endpoint를 쓸 경우 `mailmgr llm set-key`로 키를 넣고 연결 시험만 한다.
+- [x] 원천 지정: 3개월보다 오래된 메일을 담은 PST(사용자 규칙이 복사해 두는 PST)를 추가하고 "Outlook 대체 원천"으로 표시한다. Outlook 감시 폴더를 고른다("Outlook 폴더 불러오기").
 - [ ] 초기 적재가 끝난다. 기록할 것: 메일 수, 걸린 시간, 실패 항목 수, GPU 메모리 최대값(`nvidia-smi`), 데이터 폴더 크기. 낮에 하면 해석은 "해석 대기 N통"으로 미뤄지는 것이 정상이다.
-- [ ] 해석 속도 실측: 설정 → 고급의 해석 시간대를 지금부터 1시간으로 잠시 바꾸고 "지금 동기화"를 눌러 1시간 동안 해석한 메일 수를 기록한다(통당 시간, 메일 원천 화면의 예상 일수). 끝나면 시간대를 02:00~07:00으로 되돌린다.
+- [x] 해석 속도 실측: 설정 → 고급의 해석 시간대를 지금부터 1시간으로 잠시 바꾸고 "지금 동기화"를 눌러 1시간 동안 해석한 메일 수를 기록한다(통당 시간, 메일 원천 화면의 예상 일수). 끝나면 시간대를 02:00~07:00으로 되돌린다.
 - [ ] 일시정지·재개와 서버 강제 종료 뒤 이어하기가 동작한다.
 - [ ] PST와 COM에 같이 있는 최근 메일이 한 통으로 합쳐진다(메일 수가 PST+COM 합보다 적다).
 
