@@ -12,7 +12,7 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>이메일 매니저 개요서</h1>
-        <p class="sub">출처: <code>docs/ARCHITECTURE.md</code> · Last Updated: 2026-11-08</p>
+        <p class="sub">출처: <code>docs/ARCHITECTURE.md</code> · Last Updated: 2026-11-10</p>
       </div>
     </div>
     <nav class="tabs" aria-label="섹션 이동">
@@ -96,7 +96,7 @@
             <text x="272" y="122" text-anchor="middle">수집·정규화</text>
             <text class="svg-sub" x="272" y="139" text-anchor="middle">COM·PST → 스레드·인용</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="선별 (P0)" data-desc="메일을 등재·기록 전용·제외로 가릅니다. 발신자 규칙 → 사용자 발신 → 자동 발송 표시 → 대화 중인 스레드 상속 → 로컬 LLM 순으로 판정합니다. LLM이 제외를 고르면 바로 적용하고 다음 아침 알림과 제외함에서 알려 줍니다. 확신이 낮을 때만 판단함에서 보낸 사람 단위로 묻습니다(하루 최대 10개, 보여 준 뒤 7일 만료).">
+          <g class="svg-module" tabindex="0" role="button" data-title="선별 (P0)" data-desc="메일을 등재·기록 전용·제외로 가릅니다. 직접 지정·판단 응답 → 사용자 등재 규칙 → 사용자 발신·자동 발송 표시·대화 상속 → 반복 자동 메일 재사용 → 로컬 LLM 순입니다. 등재 규칙은 조건이 모두 맞고 예외가 없는 첫 규칙에서 멈추며 LLM을 부르지 않습니다. 규칙 화면에서 저장 전 미리보기와 기존 메일 재판정을 실행합니다. LLM 제외는 바로 적용하고 다음 아침 알림·제외함에서 알리며, 확신이 낮으면 판단함에서 묻습니다(하루 최대 10개, 7일 만료).">
             <rect x="352" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="488" y="105" text-anchor="end">P0</text>
             <text x="424" y="122" text-anchor="middle">선별</text>
@@ -227,7 +227,7 @@
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
         <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트</p></article>
-        <article class="module-card"><header><strong>선별</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답<br><b>출력</b> 등재 상태, 판단 요청, "메일 등재됨" 이벤트</p></article>
+        <article class="module-card"><header><strong>선별</strong><span class="badge badge-progress">P0 구현</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답, 사용자 등재 규칙<br><b>처리</b> 조건 AND·예외 OR, 켜진 첫 규칙에서 멈춤. 직접 지정·판단 응답 우선<br><b>출력</b> 등재 상태, 판단 요청, 상태가 바뀐 메일의 "메일 등재됨" 이벤트</p></article>
         <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
         <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 100자 요약, 메일 해석 문서</p></article>
         <article class="module-card"><header><strong>검색</strong><span class="badge badge-progress">P0 색인 · P1 검색</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만</p></article>
@@ -235,7 +235,7 @@
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> "메일 등재됨", AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
-        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(최신순 물결 적재·첫 200통 바로 사용, 진행률·일시정지·재개·실패 재시도), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함, 색인 다시 만들기</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 등재 규칙, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(최신순 물결 적재·첫 200통 바로 사용, 진행률·일시정지·재개·실패 재시도), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
       </div>
     </section>
 

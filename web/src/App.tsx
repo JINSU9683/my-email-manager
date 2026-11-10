@@ -4,15 +4,16 @@ import { SettingsView, SetupWizard, SourcesView, type Setup } from './build.tsx'
 import { request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
 import { SearchView } from './search.tsx'
+import { RulesView } from './rules.tsx'
 
 type Health = { status: string; version: string }
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
-const TABS = ['초기 구축', '검색', '판단함', '제외함', '설정'] as const
+const TABS = ['초기 구축', '검색', '판단함', '제외함', '등재 규칙', '설정'] as const
 type Tab = (typeof TABS)[number]
 // 아침 알림은 #decisions로 연다
-const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정' }
-const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings' }
+const HASH: Record<string, Tab> = { '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙' }
+const HASH_OF: Partial<Record<Tab, string>> = { 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules' }
 
 export default function App() {
   const route = /^\/mail\/(\d+)(?:\/attachment\/(\d+))?\/?$/.exec(window.location.pathname)
@@ -64,7 +65,7 @@ function HomeApp() {
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '제외함' ? (
           <ExcludedView />
-        ) : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
+        ) : tab === '등재 규칙' ? <RulesView /> : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
       </main>
     </div>
   )

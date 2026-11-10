@@ -29,6 +29,7 @@ const STATE: Record<string, string> = { queued: '대기', running: '진행 중',
 const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
 const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback: '대체 PST', skipped: '건너뜀', failed: '동기화 실패', pst: '대기 PST 읽기', locked: 'Outlook이 사용 중 · 야간에 다시 시도' }
 const BUILD_KIND: Record<string, string> = { initial: '초기 적재', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기', hourly: '1시간 수집', nightly: '야간 동기화', sync: '지금 동기화' }
+BUILD_KIND.rules = '등재 규칙 적용'
 STAGE['app.pending_pst'] = '대기 PST 읽기'
 STAGE['app.outlook_sync'] = 'Outlook 동기화'
 STAGE['interpretation.recent'] = '최근 메일부터 해석'

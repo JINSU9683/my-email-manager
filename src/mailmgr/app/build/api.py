@@ -97,7 +97,7 @@ class OutlookIn(BaseModel):
 
 
 class BuildIn(BaseModel):
-    kind: Literal["initial", "pst_add"] = "initial"
+    kind: Literal["initial", "pst_add", "rules"] = "initial"
     source_ids: list[int] | None = Field(default=None, min_length=1)
 
 
@@ -502,7 +502,10 @@ def make_router(
                 raise HTTPException(409, "임베딩 모델을 먼저 준비하세요")
             if not get_setting(store, "setup.ollama_tested"):
                 raise HTTPException(409, "로컬 Ollama 연결 시험에 먼저 성공해야 합니다")
-        if not store.writer.execute("SELECT 1 FROM source WHERE status!='unregistered'").fetchone():
+        if (
+            body.kind != "rules"
+            and not store.writer.execute("SELECT 1 FROM source WHERE status!='unregistered'").fetchone()
+        ):
             raise HTTPException(409, "메일 원천을 먼저 등록하세요")
         if body.source_ids:
             for sid in body.source_ids:

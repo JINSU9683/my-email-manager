@@ -16,7 +16,7 @@ const STATE_HELP: Record<State, string> = {
   excluded: '검색에서도 뺌',
 }
 
-type DecisionMail = { id: number; subject: string | null; sent_at: string | null; reason: string | null }
+type DecisionMail = { id: number; subject: string | null; sent_at: string | null; reason: string | null; rule_name: string | null }
 type Decision = {
   id: number
   title: string
@@ -28,6 +28,7 @@ type Decision = {
   suggested: State | null
 }
 type ExcludedMail = {
+  rule_name: string | null
   id: number
   subject: string | null
   sender_name: string | null
@@ -101,7 +102,7 @@ function DecisionCard({ item, onDone }: { item: Decision; onDone: () => void }) 
       <ul className="mails">
         {item.mails.map((m) => (
           <li key={m.id}>
-            <span className="date">{localDate(m.sent_at)}</span> {m.subject || '(제목 없음)'}
+            <span className="date">{localDate(m.sent_at)}</span> {m.subject || '(제목 없음)'}{m.rule_name && <span className="muted"> · 규칙: {m.rule_name}</span>}
           </li>
         ))}
         {item.mail_count > item.mails.length && <li className="muted">외 {item.mail_count - item.mails.length}통</li>}
@@ -204,7 +205,7 @@ export function ExcludedView() {
                 <td>{m.subject || '(제목 없음)'}</td>
                 <td title={m.reason ?? ''}>
                   {m.recent && <span className="new">새로</span>}
-                  {SOURCE_LABEL[m.source ?? ''] ?? '보낸 사람 규칙'}
+                  {m.rule_name ? `규칙: ${m.rule_name}` : SOURCE_LABEL[m.source ?? ''] ?? '등재 규칙'}
                   {m.source === 'llm' && m.reason && <div className="reason">{m.reason}</div>}
                 </td>
                 <td className="actions">

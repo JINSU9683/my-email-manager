@@ -111,9 +111,9 @@ def test_sender_rule_precedes_reuse(store: Store) -> None:
     add_mail(store, 1)
     t.triage(1)
     add_mail(store, 2)
-    store.writer.execute(
-        "INSERT INTO sender_rule(pattern,state,created_at) VALUES('robot@example.test','indexed','now')"
-    )
+    from mailmgr.features.triage.user_rules import save_sender_rule
+
+    save_sender_rule(store.writer, "robot@example.test", "indexed")
     t.triage(2)
     assert len(calls) == 1
     assert store.writer.execute("SELECT state FROM mail_status WHERE mail_id=2").fetchone()[0] == "indexed"

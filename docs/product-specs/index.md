@@ -10,7 +10,7 @@
 
 - [초기 구축과 PST 추가](initial-build-spec.md) - 첫 실행 UI 구축, PST 추가, 이어하기
 - [메일 수집과 정규화](ingestion-spec.md) - COM·PST 수집, 일정, 스레드·인용·사본, 메일별 Markdown
-- [등재 판정](triage-spec.md) - 등재·기록 전용·제외 판정
+- [등재 판정](triage-spec.md) - 등재·기록 전용·제외 판정, 사용자 등재 규칙 관리·미리보기·기존 메일 적용
 - [판단 요청](decision-request-spec.md) - 판단함과 아침 알림, 응답의 장기 보관
 - [첨부와 이미지 텍스트화](attachment-spec.md) - 첨부 문서·내용 이미지 텍스트화와 요약
 - [LLM 연결과 단계별 설정](llm-settings-spec.md) - OpenAI·Claude 방식 연결, 단계별 모델 설정, 데이터 경계
