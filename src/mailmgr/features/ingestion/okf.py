@@ -166,6 +166,7 @@ class OkfWriter:
         self._quoting: dict[int, set[int]] | None = None
         self._rendered_mails: dict[int, set[str]] = {}
         self._rendered_threads: dict[int, str | None] = {}
+        self._document_links: dict[Path, tuple[int, int, list[str]]] = {}
         if cache_paths:
             self._mail_paths = {}
             for path in root.glob("mails/*/m-*.md"):
@@ -216,7 +217,7 @@ class OkfWriter:
         keep: set[Path] = set()
         if rel is not None:
             keep.add(self.root / rel)
-            _write(self.root / rel, self._mail_doc(mail_id, rel, keep))
+            self._write_document(self.root / rel, self._mail_doc(mail_id, rel, keep))
             months.add(rel.split("/")[1])
         # 문서를 만들지 않게 됐거나, 보낸 시각이 고쳐져 달이 바뀌었거나, 첨부 텍스트가 짧아진 경우
         for old in old_paths - keep:
@@ -376,7 +377,7 @@ class OkfWriter:
                 _demote(_clean_md(c.text_md)),
                 "",
             ]
-            _write(self.root / a_rel, "\n".join(out))
+            self._write_document(self.root / a_rel, "\n".join(out))
             written.add(self.root / a_rel)
         elif c and c.status == "no_text_layer":
             head += " (텍스트 층 없음)"
@@ -525,7 +526,7 @@ class OkfWriter:
                 ]
         if derived:
             out.append("")
-        _write(path, "\n".join(out))
+        self._write_document(path, "\n".join(out))
         month = str(t["last_at"])[:7] if t["last_at"] else None
         if self._mail_paths is not None:
             self._rendered_threads[thread_id] = month
@@ -581,7 +582,7 @@ class OkfWriter:
                 f"[m-{mid:06d}](m-{mid:06d}.md) |"
             )
         out.append("")
-        _write(path, "\n".join(out))
+        self._write_document(path, "\n".join(out))
 
     def render_thread_month(self, month: str) -> None:
         rows = [
@@ -620,7 +621,7 @@ class OkfWriter:
                 f"[t-{tid:06d}](t-{tid:06d}.md) |"
             )
         out.append("")
-        _write(path, "\n".join(out))
+        self._write_document(path, "\n".join(out))
 
     def render_top(self) -> None:
         months = sorted({p.parent.name for p in self.root.glob("mails/*/index.md")}, reverse=True)
@@ -628,7 +629,7 @@ class OkfWriter:
         n_mail = sum(1 for p in self.root.glob("mails/*/m-*.md") if re.fullmatch(r"m-\d{6}", p.stem))
         n_thread = sum(1 for _ in self.root.glob("threads/t-*.md"))
         period = f"{months[-1]} ~ {months[0]}" if months else "없음"
-        _write(
+        self._write_document(
             self.root / "mails/index.md",
             "\n".join(
                 [
@@ -645,7 +646,7 @@ class OkfWriter:
                 ]
             ),
         )
-        _write(
+        self._write_document(
             self.root / "threads/index.md",
             "\n".join(
                 [
@@ -662,7 +663,7 @@ class OkfWriter:
                 ]
             ),
         )
-        _write(
+        self._write_document(
             self.root / "index.md",
             "\n".join(
                 [
@@ -744,11 +745,28 @@ class OkfWriter:
         self.render_top()
         self._prune_files()
 
+    def _write_document(self, path: Path, content: str) -> None:
+        _write(path, content)
+        stat = path.stat()
+        # 방금 쓴 문서를 고아 정리에서 다시 열지 않는다. 본문 대신 링크만 기억한다.
+        self._document_links[path] = (
+            stat.st_size,
+            stat.st_mtime_ns,
+            re.findall(r"\]\(([^)]+)\)", content),
+        )
+
     def _prune_files(self) -> None:
         referenced: set[Path] = set()
         files_root = (self.root / "files").resolve()
         for doc in self.root.rglob("*.md"):
-            for link in re.findall(r"\]\(([^)]+)\)", doc.read_text("utf-8")):
+            cached = self._document_links.get(doc)
+            stat = doc.stat() if cached is not None else None
+            if cached is not None and stat is not None and (stat.st_size, stat.st_mtime_ns) == cached[:2]:
+                links = cached[2]
+            else:
+                # 다른 작업이 만든 문서와 작성 뒤 바뀐 문서는 실제 링크를 읽는다.
+                links = re.findall(r"\]\(([^)]+)\)", doc.read_text("utf-8"))
+            for link in links:
                 candidate = (doc.parent / link).resolve()
                 if candidate.is_relative_to(files_root):
                     referenced.add(candidate)
