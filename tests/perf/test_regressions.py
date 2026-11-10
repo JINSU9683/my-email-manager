@@ -263,3 +263,46 @@ def test_okf_rerenders_mail_changed_after_job_started(
     assert runner.run(runner.submit(OKF_RENDER)) == JobState.DONE
     assert rendered == [1, 2, 3, 4, 1]
     store.close()
+
+
+def test_okf_pruning_reuses_written_links_and_reads_other_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """재읽기 생략과 기존 문서·외부 변경의 참조 보존을 함께 확인한다."""
+    store = open_store(tmp_path)
+    root = tmp_path / "okf"
+    files = root / "files/aa"
+    files.mkdir(parents=True)
+    for name in ("written", "existing", "changed", "orphan"):
+        (files / name).write_bytes(b"file")
+    with store.batch() as conn:
+        conn.execute("INSERT INTO mail(id,subject,created_at) VALUES (1,'확인','2024-01-01T12:00:00Z')")
+    writer = OkfWriter(store.writer, root)
+    # 실제 작성 경로를 통해 링크 기억을 만든다.
+    monkeypatch.setattr(writer, "_mail_doc", lambda *_: "[원본](../../files/aa/written)")
+    writer.render_mail(1)
+    generated = root / "mails/2024-01/m-000001.md"
+    existing = root / "existing.md"
+    existing.write_text("[원본](files/aa/existing)", encoding="utf-8")
+    read = []
+    original_read = Path.read_text
+
+    def observe(path, *args, **kwargs):
+        read.append(path)
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    writer._prune_files()
+    assert generated not in read
+    assert existing in read
+    assert (files / "written").exists() and (files / "existing").exists()
+    assert not (files / "orphan").exists()
+    # 작성한 뒤 바뀐 문서는 새 링크를 읽어야 한다.
+    (files / "changed").write_bytes(b"file")
+    generated.write_text("[새 원본](../../files/aa/changed)\n", encoding="utf-8")
+    read.clear()
+    writer._prune_files()
+    assert generated in read
+    assert (files / "changed").exists() and (files / "existing").exists()
+    assert not (files / "written").exists()
+    store.close()
