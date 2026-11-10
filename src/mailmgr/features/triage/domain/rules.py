@@ -10,6 +10,17 @@ from dataclasses import dataclass
 STATES = ("indexed", "record_only", "excluded")
 LOW_CONFIDENCE = 0.6
 BODY_LIMIT = 1500
+REUSE_CONFIDENCE = 0.95
+
+
+def template_key(address: str | None, subject: str | None) -> tuple[str, str] | None:
+    """날짜·회차 숫자를 가린 제목 틀. 빈 주소와 숫자뿐인 제목은 재사용하지 않는다."""
+    sender = (address or "").strip().lower()
+    title = " ".join((subject or "").casefold().split())
+    if not sender or not any(c.isalpha() for c in title):
+        return None
+    return sender, re.sub(r"\d+", "#", title)
+
 
 # 보낸 편지함으로 보는 폴더 이름(마지막 경로 조각). 사용자 주소를 찾는 데 쓴다.
 SENT_FOLDER_NAMES = frozenset({"보낸 편지함", "보낸 메일", "sent items", "sent", "sent mail"})

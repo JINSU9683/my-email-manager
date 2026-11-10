@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -145,7 +146,7 @@ def test_local_llm_triage_matches_ground_truth(normalized_dir: Path, tmp_path: P
     """로컬 모델(기본 gemma4:e4b)로 샘플을 판정해 정답 noise 표시와 맞춘다."""
     from mailmgr.app.assembly import ensure_default_llm, gateway
     from mailmgr.core.jobs import JobRunner, JobState
-    from mailmgr.core.llm import StageConfig, load_stage, save_stage
+    from mailmgr.core.llm import load_stage, save_stage
     from mailmgr.features.triage.service import TRIAGE, TriageJob, gateway_classifier
 
     from ..ingestion.conftest import GROUND_TRUTH
@@ -157,15 +158,7 @@ def test_local_llm_triage_matches_ground_truth(normalized_dir: Path, tmp_path: P
         st = load_stage(conn, "triage")
         save_stage(
             conn,
-            StageConfig(
-                st.stage,
-                st.endpoint,
-                str(_local_model()),
-                st.effort,
-                st.system_prompt,
-                st.prompt_version,
-                st.max_tokens,
-            ),
+            replace(st, model=str(_local_model())),
         )
     settings = Settings(data_dir=tmp_path / "data")
     runner = JobRunner(store, {TRIAGE: TriageJob(gateway_classifier(gateway(settings)))})
@@ -191,7 +184,7 @@ def test_local_llm_triage_matches_ground_truth(normalized_dir: Path, tmp_path: P
     for r in llm_rows:
         m = gt[r[0].lower()]
         if (r["state"] != "indexed") != bool(m["noise"]):
-            print("  다름:", m["id"], m["subject"], "→", r["state"])
+            print("  다름:", m["id"], "→", r["state"])
     # 위험한 쪽(업무 메일을 기록 전용으로 내려 요약에서 빠짐)은 거의 없어야 하고, 반대쪽은 조금 허용한다
     demoted = [r for r in llm_rows if not gt[r[0].lower()]["noise"] and r["state"] != "indexed"]
     assert len(demoted) <= 1, demoted
