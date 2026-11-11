@@ -3,7 +3,7 @@ type: Specification
 title: 이메일 매니저 개요 명세
 description: 제품 목적, 사용자·운영 환경, 단계별 범위와 기능별 명세 지도
 status: accepted
-last_updated: 2026-11-08
+last_updated: 2026-11-11
 ---
 
 # 이메일 매니저 개요 명세
@@ -26,6 +26,8 @@ Outlook 메일을 읽어 와 RAG와 LLM 위키로 질문에 답하고, 스레드
 - 데이터는 원본·정규화·AI·위키 4계층과 사용자 입력으로 나눈다([ADR-0002](../design-docs/adr/0002-four-layer-data.md)).
 - 실행 중인 Outlook에 영향을 주지 않는다([ADR-0004](../design-docs/adr/0004-outlook-access-and-ingestion.md)).
 - 기능 모듈은 서로 직접 의존하지 않는다([ADR-0005](../design-docs/adr/0005-modular-monolith.md)).
+- 화면 최상단에 서버 상태를 한 줄로 보인다. 우선순위는 서버 연결 끊김 > 서버 오류 발생 > 검색 준비 중 > 사용 중·적재 일시중지(N분 뒤 재개, 지금 재개) > 적재 실행 중(단계·진행 수) > 정상 대기다. 5초마다 확인하고, 누르면 설정의 적재 진행 표로 간다. 서버를 끄면 5초 안에 "서버 연결 끊김"이 된다(2026-11-11 사용자 요청).
+- 서버 로그는 `<data>/logs/server.log`에 날짜별로 남기고 14일 지난 파일은 지운다.
 
 ## 단계와 기능별 명세
 

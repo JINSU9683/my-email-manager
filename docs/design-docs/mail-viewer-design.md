@@ -1,7 +1,7 @@
 ---
 type: Design
 title: 메일 뷰어
-description: 메일함 목록(2단 화면, 스레드 접기, 필터, 커서 불러오기)과 원본 본문(HTML·RTF·텍스트)을 Outlook과 같은 모양으로 보여 주는 방법, 본문 이미지·첨부 미리보기, 외부 이미지 차단과 스크립트 격리, 근거 위치 강조
+description: 메일함 목록(2단 화면, 스레드 접기, 필터, 커서 불러오기)과 원본 본문(HTML·RTF·텍스트)을 Outlook과 같은 모양으로 보여 주는 방법, 본문 이미지·첨부 미리보기, 외부 이미지 표시 설정과 스크립트 격리, 근거 위치 강조
 status: accepted
 last_updated: 2026-11-11
 ---
@@ -83,7 +83,7 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 
 - 본문은 `/api/mails/{id}/body` 별도 문서로 내주고 iframe `sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"`에 넣는다. `allow-scripts`가 없으므로 본문 스크립트는 실행되지 않는다. `allow-same-origin`은 부모 화면이 근거 위치를 찾아 강조하려고 둔다(스크립트가 없으므로 본문이 부모에 접근할 길은 없다).
 - 본문 응답에 CSP 머리글: `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'self'`. 그래서 서버 정리를 빠져나간 외부 이미지·글꼴·스크립트도 브라우저가 요청하지 않는다.
-- **외부 이미지**: 기본은 차단한다. 본문에 외부 이미지가 있으면 머리글에 "외부 이미지 N개 차단됨 · 표시"를 보인다. 누르면 같은 본문을 `?external=1`로 다시 받는다. 이때만 CSP `img-src`에 `https:`를 더한다. 선택은 메일마다이고 저장하지 않는다.
+- **외부 이미지**: 설정 "외부 이미지 차단"(기본 끔)을 따른다. 끄면 본문을 `external` 상태로 내주고 CSP `img-src`에 `https:`를 더한다. 켜면 지금처럼 머리글에 "외부 이미지 N개 차단됨 · 표시"를 보이고, 누르면 같은 본문을 `?external=1`로 다시 받는다(메일마다, 저장 안 함). http 이미지는 어느 경우에도 차단한다. 2026-11-11 사용자가 열람 추적 위험보다 클릭 불편을 더 크게 보아 기본값을 표시로 바꿨다. 차단 경로를 지우지 않고 설정으로 남긴 이유는 의심 메일을 다룰 때 되돌릴 수 있게 하기 위해서다.
 - 첨부 미리보기도 `Content-Disposition: inline`은 이미지·PDF에만 쓰고, 나머지는 `attachment`로 내려받게 한다. 응답에 `X-Content-Type-Options: nosniff`.
 
 ## 근거 위치 강조
@@ -97,7 +97,7 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 - 문자셋: `ks_c_5601-1987` HTML·텍스트 본문이 깨지지 않음(합성 메일, 샘플에 없음).
 - 본문 고르기 순서, 복원된 메일 표시, 순수 RTF 표·그림, 텍스트 본문 줄바꿈.
 - 정리: `script`·`on*`·`javascript:`·`iframe`·`form`이 빠짐, `style` 블록의 외부 `url()`이 빠짐, 표·서식은 남음.
-- 격리: 본문 응답 CSP·nosniff 머리글, 외부 이미지가 있는 메일을 브라우저(Playwright)로 열어 외부 요청이 0건, "표시"를 누른 뒤에만 요청됨, 본문 스크립트가 실행되지 않음(수용 기준).
+- 격리: 본문 응답 CSP·nosniff 머리글, "외부 이미지 차단"을 켠 상태에서 외부 이미지가 있는 메일을 브라우저(Playwright)로 열어 외부 요청이 0건, "표시"를 누른 뒤에만 요청됨, 기본 설정에서는 https 이미지가 바로 보임, 본문 스크립트가 실행되지 않음(수용 기준).
 - `cid:` 이미지와 RTF 그림이 원래 자리에 보임, 이미지·PDF 미리보기, 그 밖의 첨부는 내려받기.
 - 근거 강조: 조각 글 찾기(공백 차이, 표 안 글).
 - 수동: 샘플 PST 사본을 실제 Outlook에 붙여 20통을 나란히 비교(수용 기준, [절차와 목록](../exec-plans/2026-11-09-viewer-outlook-comparison.md)). 회사 PC에서는 실제 메일 몇 통만 같은 방법으로 본다.
