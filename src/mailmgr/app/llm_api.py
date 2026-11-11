@@ -8,7 +8,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from mailmgr.app.build.api import STAGE_LABELS, require_idle
+from mailmgr.app.build.api import STAGE_LABELS
 from mailmgr.app.llm_defaults import default_stages
 from mailmgr.core.llm import (
     StageConfig,
@@ -47,8 +47,9 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
             raise HTTPException(404, "단계를 찾을 수 없습니다") from exc
 
     def change(stage: str, changes: dict[str, Any], action: str) -> dict[str, Any]:
+        # 단계 설정은 LLM을 부를 때마다 다시 읽으므로 적재 중에도 저장하고 다음 호출부터 쓴다.
+        # 결과마다 모델·프롬프트 버전이 ai_run에 남아 바뀌기 전 결과와 구분된다.
         store = get_store()
-        require_idle(store)
         before = read(stage)
         if any(changes.get(key, "") is None for key in ("endpoint", "model")):
             raise HTTPException(400, "연결과 모델을 입력하세요")

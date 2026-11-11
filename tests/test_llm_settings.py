@@ -271,7 +271,7 @@ def test_model_list_seeds_defaults_adds_and_protects_used_entries(tmp_path: Path
         assert any(m["model"] == "other-fake" and m["used_by"] == ["eval_question"] for m in listed)
 
 
-def test_paused_build_allows_connection_work_but_blocks_stage_changes(
+def test_paused_build_allows_connection_model_and_stage_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import mailmgr.app.build.api as api
@@ -305,10 +305,18 @@ def test_paused_build_allows_connection_work_but_blocks_stage_changes(
         added = client.post("/api/llm/models", json={"endpoint": "company", "model": "company-model"})
         assert added.status_code == 200
 
+        # 단계·연결 설정은 LLM 호출마다 다시 읽으므로 적재 중에도 저장한다(다음 호출부터 적용).
         stage = client.put("/api/llm/stages/triage", json={"endpoint": "company", "model": "company-model"})
-        assert stage.status_code == 409 and "지금 재개" in stage.json()["detail"]
+        assert stage.status_code == 200 and stage.json()["model"] == "company-model"
+        assert client.post("/api/llm/stages/triage/reset").status_code == 200
         local = client.post(
             "/api/llm/endpoints",
             json={"name": "ollama", "kind": "openai", "base_url": "http://127.0.0.1:11434"},
         )
-        assert local.status_code == 409 and "등재 판정" in local.json()["detail"]
+        assert local.status_code == 200
+    store = open_store(settings.data_dir)
+    try:
+        assert load_stage(store.writer, "triage").endpoint == "company"
+        assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "paused"
+    finally:
+        store.close()

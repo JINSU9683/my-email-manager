@@ -119,7 +119,7 @@ function Stages({ revision }: { revision: number }) {
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   const showHistory = async () => { try { setHistory((await request<{ items: History[] }>(`/llm/stages/${selected}/history`)).items) } catch (e) { setMessage(errorText(e)) } }
-  return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 실행부터 연결·모델·프롬프트가 바뀝니다. 완료된 결과는 당시 프롬프트 버전을 유지합니다.</p>
+  return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트가 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
     <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
     {draft && <><p>프롬프트 버전 {draft.prompt_version}</p>
       <label>단계 모델<select value={pairKey(draft.endpoint, draft.model)} onChange={e => { const [endpoint, model] = JSON.parse(e.target.value) as [string, string]; setDraft({ ...draft, endpoint, model }) }}>

@@ -60,7 +60,11 @@ status: completed
 | 수용 기준 | 시험 | 결과 |
 |---|---|---|
 | 모델 목록 시드·추가·사용 중 삭제 거부, 단계에서 목록으로 선택 | `tests/test_llm_settings.py::test_model_list_seeds_defaults_adds_and_protects_used_entries`, `test_legacy_prompt_migration_preserves_edits_and_runs_once`, 브라우저 `test_llm_settings_browser.py`(옵트인) | 통과 |
-| 일시정지 적재 중 연결 시험·새 연결 저장·모델 추가 성공, 단계 저장·쓰는 연결 수정 409 | `tests/test_llm_settings.py::test_paused_build_allows_connection_work_but_blocks_stage_changes` | 통과 |
+| 일시정지 적재 중 연결 시험·연결 저장·모델 추가·단계 저장 성공(후속 변경 반영) | `tests/test_llm_settings.py::test_paused_build_allows_connection_model_and_stage_changes` | 통과 |
 | 연결 이름 `gpt-4.1` 거부 시 칸·이유 표시 | 브라우저 `test_llm_settings_browser.py`(`MAILMGR_TEST_BROWSER=1`) | 통과 |
 
 검증: `uv run pytest` 전체 통과, ruff·format·mypy·lint-imports 통과, `npm run lint`·`typecheck`·`build` 통과.
+
+### 후속(2026-11-12 회사 PC 피드백)
+
+단계 저장도 적재가 일시정지된 동안 409로 막혀 모델을 바꾸지 못했다. 화면을 쓰는 동안 적재는 늘 자동 일시정지되므로 "적재가 끝난 뒤에만 단계 변경"은 실제로 쓸 수 없는 규칙이었다. 게이트웨이가 호출마다 단계·연결을 다시 읽고(`core/llm/gateway.py`) 결과마다 모델·프롬프트 버전을 `ai_run`에 남기므로, 단계 변경과 단계가 쓰는 연결의 수정도 적재 중에 허용했다(다음 호출부터 적용). 시험: `tests/test_llm_settings.py::test_paused_build_allows_connection_model_and_stage_changes`.
