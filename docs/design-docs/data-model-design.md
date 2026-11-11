@@ -124,6 +124,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |
+| `llm_model` | core.llm | 모델 목록(템플릿): 단계에서 고를 "연결 + 모델" 쌍. 단계가 쓰는 쌍은 항상 들어 있다 |
 | `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트·프롬프트 버전·최대 출력 토큰·문맥 길이·시간 제한·재시도 횟수·생각 켜기(비우면 모델 지원에 따름)·응답 형식(JSON) |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
 

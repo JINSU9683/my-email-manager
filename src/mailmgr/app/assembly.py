@@ -28,8 +28,9 @@ from mailmgr.core.llm import (
     load_stage,
     save_endpoint,
     save_stage,
+    sync_stage_models,
 )
-from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.core.store import CORE_MIGRATIONS, Store, now_utc
 from mailmgr.features.attachments.adapters.office_com import ComOfficeReader, installed
 from mailmgr.features.attachments.office import OFFICE, OFFICE_SETTING, OfficeJob
 from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
@@ -190,6 +191,8 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
                 (st.retry_prompt, st.stage),
             )
     conn.execute("INSERT OR IGNORE INTO setting VALUES('llm.prompt_db_v1','true')")
+    # 기본 단계·이전 판 단계의 모델도 단계 화면의 모델 목록에서 고를 수 있어야 한다.
+    sync_stage_models(conn, now_utc())
 
 
 def gateway(settings: Settings) -> LlmGateway:

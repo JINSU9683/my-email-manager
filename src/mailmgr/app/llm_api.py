@@ -8,9 +8,19 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from mailmgr.app.build.api import require_idle
+from mailmgr.app.build.api import STAGE_LABELS, require_idle
 from mailmgr.app.llm_defaults import default_stages
-from mailmgr.core.llm import StageConfig, load_endpoint, load_stage, save_stage
+from mailmgr.core.llm import (
+    StageConfig,
+    add_model,
+    delete_model,
+    list_models,
+    load_endpoint,
+    load_stage,
+    save_stage,
+    sync_stage_models,
+)
+from mailmgr.core.llm.config import DataClass
 from mailmgr.core.store import Store, now_utc
 
 
@@ -22,8 +32,13 @@ class StageIn(BaseModel):
     retry_prompt: str | None = Field(default=None, max_length=50000)
 
 
+class ModelIn(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=64)
+    model: str = Field(min_length=1, max_length=200)
+
+
 def make_router(get_store: Callable[[], Store]) -> APIRouter:
-    router = APIRouter(prefix="/api/llm/stages")
+    router = APIRouter(prefix="/api/llm")
 
     def read(stage: str) -> StageConfig:
         try:
@@ -52,6 +67,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
             after = replace(after, prompt_version=str(version))
         with store.batch() as conn:
             save_stage(conn, after)
+            sync_stage_models(conn, now_utc())
             conn.execute(
                 "INSERT INTO llm_stage_history(stage,action,before_config,after_config,created_at)"
                 " VALUES (?,?,?,?,?)",
@@ -65,7 +81,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
             )
         return asdict(after)
 
-    @router.get("")
+    @router.get("/stages")
     async def listing() -> dict[str, Any]:
         return {
             "items": [
@@ -74,11 +90,11 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
             ]
         }
 
-    @router.put("/{stage}")
+    @router.put("/stages/{stage}")
     async def update(stage: str, body: StageIn) -> dict[str, Any]:
         return change(stage, body.model_dump(exclude_unset=True), "update")
 
-    @router.post("/{stage}/reset")
+    @router.post("/stages/{stage}/reset")
     async def reset(stage: str) -> dict[str, Any]:
         default = default_stages().get(stage)
         if default is None:
@@ -88,7 +104,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
             stage, {"system_prompt": default.system_prompt, "retry_prompt": default.retry_prompt}, "reset"
         )
 
-    @router.get("/{stage}/history")
+    @router.get("/stages/{stage}/history")
     async def history(stage: str) -> dict[str, Any]:
         read(stage)
         return {
@@ -105,5 +121,50 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
                 )
             ]
         }
+
+    # 모델 목록은 단계 실행에 영향이 없어 적재 중에도 바꿀 수 있다(단계가 쓰는 항목은 지우지 않는다).
+    @router.get("/models")
+    async def models() -> dict[str, Any]:
+        conn = get_store().writer
+        company = {
+            row["name"]: DataClass.COMPANY_MAIL.value in json.loads(row["allowed"])
+            for row in conn.execute("SELECT name, allowed FROM llm_endpoint")
+        }
+        return {
+            "items": [
+                {
+                    "id": m.id,
+                    "endpoint": m.endpoint,
+                    "model": m.model,
+                    "used_by": list(m.used_by),
+                    "company_mail": company.get(m.endpoint, False),
+                }
+                for m in list_models(conn)
+            ]
+        }
+
+    @router.post("/models")
+    async def model_add(body: ModelIn) -> dict[str, Any]:
+        model = body.model.strip()
+        if not model:
+            raise HTTPException(400, "모델 이름을 입력하세요")
+        with get_store().batch() as conn:
+            try:
+                model_id = add_model(conn, body.endpoint, model, now_utc())
+            except KeyError as exc:
+                raise HTTPException(400, "등록된 연결을 선택하세요") from exc
+        return {"id": model_id, "endpoint": body.endpoint, "model": model}
+
+    @router.delete("/models/{model_id}")
+    async def model_delete(model_id: int) -> dict[str, str]:
+        with get_store().batch() as conn:
+            try:
+                used_by = delete_model(conn, model_id)
+            except KeyError as exc:
+                raise HTTPException(404, "모델 목록에 없는 항목입니다") from exc
+        if used_by:
+            names = ", ".join(STAGE_LABELS.get(s, s) for s in used_by)
+            raise HTTPException(409, f"이 모델을 쓰는 단계가 있어 지울 수 없습니다: {names}")
+        return {"status": "ok"}
 
     return router

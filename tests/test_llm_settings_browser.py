@@ -90,6 +90,26 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_role("button", name="프롬프트 기본값 되돌리기", exact=True).click()
             page.get_by_text("기본 프롬프트로 되돌렸습니다.", exact=True).wait_for()
             assert prompt.input_value() == original
+            # 입력 검사로 거부되면 칸과 이유가 보인다(일반 문구가 아니다).
+            page.get_by_label("이름", exact=True).fill("gpt-4.1")
+            page.get_by_role("button", name="연결 저장", exact=True).click()
+            page.get_by_text("이름: 글자·숫자·_·-만 64자까지", exact=False).wait_for()
+            # 모델 목록에 추가하고 단계에서 목록으로 고른다.
+            models = page.get_by_role("region", name="모델 목록")
+            expect(models.get_by_text("ollama / qwen3-vl:8b-instruct", exact=True)).to_be_visible()
+            models.get_by_label("추가할 모델의 연결").select_option("ollama")
+            models.get_by_label("추가할 모델 이름", exact=True).fill("tiny-fake")
+            models.get_by_role("button", name="모델 추가", exact=True).click()
+            page.get_by_text("모델을 목록에 추가했습니다.", exact=False).wait_for()
+            page.get_by_label("단계 모델").select_option(label="ollama / tiny-fake")
+            page.get_by_role("button", name="단계 저장", exact=True).click()
+            page.get_by_text("단계를 저장했습니다.", exact=True).wait_for()
+            stages = page.request.get(f"http://127.0.0.1:{port}/api/llm/stages").json()["items"]
+            assert next(s for s in stages if s["stage"] == "image_summary")["model"] == "tiny-fake"
+            page.reload()
+            page.get_by_role("tab", name="LLM 단계", exact=True).click()
+            expect(page.get_by_role("button", name="ollama / tiny-fake 삭제", exact=True)).to_be_disabled()
+            page.screenshot(path=".pytest_cache/llm-model-list.png", full_page=True)
             page.get_by_role("button", name="초기 구축", exact=True).click()
             page.get_by_role("heading", name="3. LLM 연결", exact=True).wait_for()
             page.get_by_role("button", name="ollama 수정", exact=True).click()

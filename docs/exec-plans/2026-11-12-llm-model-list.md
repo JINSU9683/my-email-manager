@@ -2,7 +2,7 @@
 type: Execution Plan
 title: LLM 모델 목록과 적재 중 연결 설정
 description: 단계 모델을 목록(템플릿)에서 고르게 하고, 적재 중에도 연결 시험·새 연결·모델 추가를 허용하며, 거부 이유를 화면에 보인다
-status: active
+status: completed
 ---
 
 # LLM 모델 목록과 적재 중 연결 설정
@@ -37,13 +37,13 @@ status: active
 
 ## 체크리스트
 
-- [ ] 마이그레이션·저장 함수와 단위 시험(기존 단계 쌍 시드, 중복 무시, 새 DB 기본 쌍)
-- [ ] 모델 목록 API와 시험(추가·중복·없는 연결 400·사용 중 삭제 409·적재 중 허용)
-- [ ] 적재 중 허용 범위 변경과 시험(일시정지 빌드가 있을 때 연결 시험·안 쓰는 연결 저장 성공, 쓰는 연결 저장·단계 저장 409와 문구)
-- [ ] `http.ts` 검증 오류 표시와 시험(가능하면 기존 브라우저/화면 시험 방식, 아니면 함수 단위)
-- [ ] 화면: 모델 목록 영역, 단계 모델 select
-- [ ] 자동 시험은 가짜 게이트웨이·로컬 모델만
-- [ ] ARCHITECTURE·개요서·CHANGELOG 동기화, 전체 검증(pytest, ruff, mypy, lint-imports, web lint·typecheck·build)
+- [x] 마이그레이션·저장 함수와 단위 시험(기존 단계 쌍 시드, 중복 무시, 새 DB 기본 쌍)
+- [x] 모델 목록 API와 시험(추가·중복·없는 연결 400·사용 중 삭제 409·적재 중 허용)
+- [x] 적재 중 허용 범위 변경과 시험(일시정지 빌드가 있을 때 연결 시험·안 쓰는 연결 저장 성공, 쓰는 연결 저장·단계 저장 409와 문구)
+- [x] `http.ts` 검증 오류 표시와 시험(가능하면 기존 브라우저/화면 시험 방식, 아니면 함수 단위)
+- [x] 화면: 모델 목록 영역, 단계 모델 select
+- [x] 자동 시험은 가짜 게이트웨이·로컬 모델만
+- [x] ARCHITECTURE·개요서·CHANGELOG 동기화, 전체 검증(pytest, ruff, mypy, lint-imports, web lint·typecheck·build)
 
 ## 수용 기준
 
@@ -51,4 +51,16 @@ status: active
 
 ## 결과
 
-(구현 뒤 기록)
+2026-11-12 구현(Orca 워커 없이 조정자 직접 구현, 사용자 지시).
+
+- `core.llm` 6번 마이그레이션 `llm_model`과 `add_model`·`list_models`·`delete_model`·`sync_stage_models`. 시작할 때(`ensure_default_llm`)와 단계 저장 때 단계가 쓰는 쌍을 목록에 넣는다.
+- API `GET/POST /api/llm/models`, `DELETE /api/llm/models/{id}`(쓰는 단계가 있으면 409와 단계 이름). 연결 시험 두 경로의 `require_idle` 제거, 연결 저장은 단계가 쓰는 연결일 때만 적재 중 409. 409 문구에 '지금 재개' 안내.
+- 화면: "모델 목록" 카드(연결 시험·삭제·추가), 단계의 연결 select + 모델 입력을 "단계 모델" select 하나로 교체. 모델 목록이 바뀌어도 고치던 단계 내용은 유지한다. `http.ts`가 422 칸별 오류를 `칸: 이유`로 보인다.
+
+| 수용 기준 | 시험 | 결과 |
+|---|---|---|
+| 모델 목록 시드·추가·사용 중 삭제 거부, 단계에서 목록으로 선택 | `tests/test_llm_settings.py::test_model_list_seeds_defaults_adds_and_protects_used_entries`, `test_legacy_prompt_migration_preserves_edits_and_runs_once`, 브라우저 `test_llm_settings_browser.py`(옵트인) | 통과 |
+| 일시정지 적재 중 연결 시험·새 연결 저장·모델 추가 성공, 단계 저장·쓰는 연결 수정 409 | `tests/test_llm_settings.py::test_paused_build_allows_connection_work_but_blocks_stage_changes` | 통과 |
+| 연결 이름 `gpt-4.1` 거부 시 칸·이유 표시 | 브라우저 `test_llm_settings_browser.py`(`MAILMGR_TEST_BROWSER=1`) | 통과 |
+
+검증: `uv run pytest` 전체 통과, ruff·format·mypy·lint-imports 통과, `npm run lint`·`typecheck`·`build` 통과.

@@ -71,9 +71,25 @@ def busy(store: Store) -> bool:
     )
 
 
+BUSY_MESSAGE = (
+    "적재가 진행 중이거나 일시정지 상태라 지금은 바꿀 수 없습니다."
+    " 상단 상태 배지에서 '지금 재개'로 적재를 끝낸 뒤 다시 시도하세요."
+)
+# 화면에 보이는 단계 이름(web/src/llm-settings.tsx의 LABELS와 같다).
+STAGE_LABELS = {
+    "triage": "등재 판정",
+    "image_text": "이미지 해석",
+    "image_summary": "이미지 요약",
+    "attachment_description": "첨부 설명",
+    "mail_interpretation": "메일 해석",
+    "query_rewrite": "질의 변환",
+    "eval_question": "평가 질문",
+}
+
+
 def require_idle(store: Store) -> None:
     if busy(store):
-        raise HTTPException(409, "진행 중이거나 일시정지한 빌드를 마친 뒤 설정을 바꾸세요")
+        raise HTTPException(409, BUSY_MESSAGE)
 
 
 class ModelIn(BaseModel):
@@ -463,9 +479,18 @@ def make_router(
 
     @r.post("/llm/endpoints")
     async def endpoint_save(body: EndpointIn) -> dict[str, str]:
-        require_idle(get_store())
         validate_endpoint(body)
         store = get_store()
+        # 새 연결이나 단계가 쓰지 않는 연결은 적재 중에도 저장한다. 단계가 쓰는 연결을 바꾸면
+        # 진행 중인 적재 결과에 서로 다른 연결 결과가 섞이므로 적재가 끝난 뒤에만 바꾼다.
+        stages = [
+            STAGE_LABELS.get(row[0], row[0])
+            for row in store.writer.execute(
+                "SELECT stage FROM llm_stage WHERE endpoint=? ORDER BY stage", (body.name,)
+            )
+        ]
+        if stages and busy(store):
+            raise HTTPException(409, f"이 연결을 쓰는 단계({', '.join(stages)})가 있어 {BUSY_MESSAGE}")
         old = store.writer.execute(
             "SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,)
         ).fetchone()
@@ -530,7 +555,7 @@ def make_router(
 
     @r.post("/llm/endpoints/test")
     async def draft_test(body: DraftTestIn) -> dict[str, Any]:
-        require_idle(get_store())
+        # 연결 시험은 설정을 바꾸지 않으므로 적재 중에도 한다.
         validate_endpoint(body)
         # 같은 이름의 연결을 편집하는 동안 키를 생략하면 기존 키를 쓴다.
         old = (
@@ -549,14 +574,12 @@ def make_router(
 
     @r.post("/llm/endpoints/{name}/test")
     async def endpoint_test(name: str, body: TestIn) -> dict[str, Any]:
-        require_idle(get_store())
         try:
             ep = load_endpoint(get_store().writer, name)
         except KeyError as exc:
             raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
         result = await perform_test(ep, body.model)
         if name == "ollama":
-            require_idle(get_store())
             set_setting(get_store(), "setup.ollama_tested", result["ok"])
         return result
 

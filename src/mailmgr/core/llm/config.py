@@ -153,6 +153,77 @@ INSERT OR IGNORE INTO llm_stage(stage,endpoint,model,max_tokens,thinking)
     )
 )
 
+# 모델 목록(템플릿): 단계는 이 목록에서 "연결 + 모델"을 골라 쓴다. 기존 단계가 쓰던 쌍을 그대로 남긴다.
+LLM_MIGRATIONS.append(
+    Migration(
+        "core.llm",
+        6,
+        """
+CREATE TABLE llm_model (
+ id INTEGER PRIMARY KEY,
+ endpoint TEXT NOT NULL REFERENCES llm_endpoint(name),
+ model TEXT NOT NULL,
+ created_at TEXT NOT NULL,
+ UNIQUE (endpoint, model)
+);
+INSERT OR IGNORE INTO llm_model(endpoint, model, created_at)
+ SELECT DISTINCT endpoint, model, strftime('%Y-%m-%dT%H:%M:%SZ', 'now') FROM llm_stage
+ ORDER BY endpoint, model;
+""",
+    )
+)
+
+
+@dataclass(frozen=True)
+class ModelEntry:
+    id: int
+    endpoint: str
+    model: str
+    used_by: tuple[str, ...]  # 이 항목을 쓰는 단계
+
+
+def add_model(conn: sqlite3.Connection, endpoint: str, model: str, created_at: str) -> int:
+    """목록에 "연결 + 모델"을 더한다. 이미 있으면 그 항목 id를 돌려준다. 연결이 없으면 KeyError."""
+    load_endpoint(conn, endpoint)
+    conn.execute(
+        "INSERT OR IGNORE INTO llm_model(endpoint, model, created_at) VALUES (?, ?, ?)",
+        (endpoint, model, created_at),
+    )
+    row = conn.execute("SELECT id FROM llm_model WHERE endpoint=? AND model=?", (endpoint, model)).fetchone()
+    return int(row[0])
+
+
+def sync_stage_models(conn: sqlite3.Connection, created_at: str) -> None:
+    """단계가 쓰는 쌍은 항상 목록에 있게 한다(이전 판 DB·새 기본 단계·API로 바꾼 단계)."""
+    conn.execute(
+        "INSERT OR IGNORE INTO llm_model(endpoint, model, created_at)"
+        " SELECT DISTINCT endpoint, model, ? FROM llm_stage ORDER BY endpoint, model",
+        (created_at,),
+    )
+
+
+def list_models(conn: sqlite3.Connection) -> list[ModelEntry]:
+    used: dict[tuple[str, str], list[str]] = {}
+    for row in conn.execute("SELECT stage, endpoint, model FROM llm_stage ORDER BY stage"):
+        used.setdefault((row["endpoint"], row["model"]), []).append(row["stage"])
+    return [
+        ModelEntry(
+            row["id"], row["endpoint"], row["model"], tuple(used.get((row["endpoint"], row["model"]), []))
+        )
+        for row in conn.execute("SELECT * FROM llm_model ORDER BY endpoint, model")
+    ]
+
+
+def delete_model(conn: sqlite3.Connection, model_id: int) -> tuple[str, ...]:
+    """목록 항목을 지운다. 쓰는 단계가 있으면 지우지 않고 그 단계 이름들을 돌려준다. 없으면 KeyError."""
+    entry = next((m for m in list_models(conn) if m.id == model_id), None)
+    if entry is None:
+        raise KeyError(f"모델 목록에 없는 항목: {model_id}")
+    if entry.used_by:
+        return entry.used_by
+    conn.execute("DELETE FROM llm_model WHERE id=?", (model_id,))
+    return ()
+
 
 def save_endpoint(conn: sqlite3.Connection, ep: Endpoint) -> None:
     conn.execute(

@@ -1,5 +1,6 @@
 """묶음 D: 저장 전 연결 시험, 프롬프트 이력과 호출 시 데이터 경계."""
 
+import json
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -16,6 +17,7 @@ from mailmgr.core.llm import (
     LlmBlockedError,
     LlmGateway,
     MemoryCredentialStore,
+    list_models,
     load_stage,
     save_endpoint,
     save_stage,
@@ -167,6 +169,9 @@ def test_legacy_prompt_migration_preserves_edits_and_runs_once(tmp_path: Path) -
         assert load_stage(store.writer, "image_text").system_prompt
         assert load_stage(store.writer, "image_summary").model == "gemma4:e4b"
         assert load_stage(store.writer, "mail_interpretation").retry_prompt
+        # 이전 판에서 쓰던 모델과 기본 모델이 모두 모델 목록(템플릿)에 남는다.
+        listed = {(m.endpoint, m.model) for m in list_models(store.writer)}
+        assert {("ollama", "custom-model"), ("ollama", "vision"), ("ollama", "gemma4:e4b")} <= listed
         assert store.migrate(MIGRATIONS) == []
         store.writer.execute("UPDATE llm_stage SET system_prompt=NULL WHERE stage='image_text'")
     finally:
@@ -238,3 +243,72 @@ def test_query_rewrite_uses_database_prompt_and_separate_date(
         assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == "custom-query"
     finally:
         store.close()
+
+
+def test_model_list_seeds_defaults_adds_and_protects_used_entries(tmp_path: Path) -> None:
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        items = {(m["endpoint"], m["model"]): m for m in client.get("/api/llm/models").json()["items"]}
+        assert {("ollama", "gemma4:e4b"), ("ollama", "qwen3-vl:8b-instruct")} <= set(items)
+        assert "image_text" in items[("ollama", "qwen3-vl:8b-instruct")]["used_by"]
+        assert items[("ollama", "gemma4:e4b")]["company_mail"] is True
+
+        added = client.post("/api/llm/models", json={"endpoint": "ollama", "model": " tiny-fake "})
+        assert added.status_code == 200 and added.json()["model"] == "tiny-fake"
+        again = client.post("/api/llm/models", json={"endpoint": "ollama", "model": "tiny-fake"})
+        assert again.json()["id"] == added.json()["id"]
+        missing = client.post("/api/llm/models", json={"endpoint": "missing", "model": "x"})
+        assert missing.status_code == 400 and missing.json()["detail"] == "등록된 연결을 선택하세요"
+
+        used = items[("ollama", "qwen3-vl:8b-instruct")]["id"]
+        refused = client.delete(f"/api/llm/models/{used}")
+        assert refused.status_code == 409 and "이미지 해석" in refused.json()["detail"]
+        assert client.delete(f"/api/llm/models/{added.json()['id']}").status_code == 200
+        assert client.delete(f"/api/llm/models/{added.json()['id']}").status_code == 404
+
+        # API로 단계에 새 모델을 넣어도 목록에 생긴다(이전 클라이언트 호환).
+        assert client.put("/api/llm/stages/eval_question", json={"model": "other-fake"}).status_code == 200
+        listed = client.get("/api/llm/models").json()["items"]
+        assert any(m["model"] == "other-fake" and m["used_by"] == ["eval_question"] for m in listed)
+
+
+def test_paused_build_allows_connection_work_but_blocks_stage_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mailmgr.app.build.api as api
+
+    credentials = MemoryCredentialStore()
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
+    monkeypatch.setattr(
+        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("pong"))
+    )
+    settings = Settings(data_dir=tmp_path / "data")
+    store = open_store(settings.data_dir)
+    with store.batch() as conn:
+        # 화면을 쓰는 동안 자동 일시정지된 적재와 같은 상태.
+        conn.execute(
+            "INSERT INTO build(kind,state,params,created_at) VALUES ('hourly','paused',?, '2026-11-12')",
+            (json.dumps({}),),
+        )
+    store.close()
+    company = {
+        "name": "company",
+        "kind": "openai",
+        "base_url": "https://llm.example.invalid/v1",
+        "allowed": ["public", "company_mail"],
+        "api_key": "test-secret",
+    }
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        tested = client.post("/api/llm/endpoints/test", json={**company, "model": "company-model"})
+        assert tested.status_code == 200 and tested.json()["ok"]
+        assert client.post("/api/llm/endpoints", json=company).status_code == 200
+        assert client.post("/api/llm/endpoints/company/test", json={"model": "company-model"}).json()["ok"]
+        added = client.post("/api/llm/models", json={"endpoint": "company", "model": "company-model"})
+        assert added.status_code == 200
+
+        stage = client.put("/api/llm/stages/triage", json={"endpoint": "company", "model": "company-model"})
+        assert stage.status_code == 409 and "지금 재개" in stage.json()["detail"]
+        local = client.post(
+            "/api/llm/endpoints",
+            json={"name": "ollama", "kind": "openai", "base_url": "http://127.0.0.1:11434"},
+        )
+        assert local.status_code == 409 and "등재 판정" in local.json()["detail"]
