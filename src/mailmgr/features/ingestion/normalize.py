@@ -56,7 +56,7 @@ from mailmgr.features.ingestion.domain.threads import (
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
 
-NORMALIZER_VERSION = 2
+NORMALIZER_VERSION = 3  # 3: 앵커 기반 서명 판별
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
