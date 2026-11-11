@@ -82,7 +82,7 @@ def factory(store: Store, settings: Settings) -> dict:
     }
 
 
-@pytest.mark.parametrize("kind", ["initial", "pst_add"])
+@pytest.mark.parametrize("kind", ["pst_add"])
 def test_recent_wave_is_usable_then_pause_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -179,12 +179,12 @@ def test_restart_mid_wave_keeps_selected_ids_and_checkpoint(
 ) -> None:
     from mailmgr.app.build import worker as module
 
-    monkeypatch.setitem(module.WAVE_SIZES, "initial", 3)
+    monkeypatch.setitem(module.WAVE_SIZES, "pst_add", 3)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     for mid in range(1, 7):
         add_raw(store, mid)
-    bid = enqueue(store, "initial")
+    bid = enqueue(store, "pst_add")
 
     class StopAfterBatch(NormalizeJob):
         def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
@@ -234,7 +234,7 @@ def test_build_kind_selects_wave_size(tmp_path: Path, kind: str, size: int) -> N
         store.close()
 
 
-@pytest.mark.parametrize("kind", ["initial", "pst_add", "hourly", "nightly", "sync"])
+@pytest.mark.parametrize("kind", ["pst_add", "hourly", "nightly", "sync"])
 @pytest.mark.parametrize("shutdown", [False, True])
 def test_all_waves_resume_fixed_ids_after_new_mail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, shutdown: bool
@@ -314,7 +314,7 @@ def test_failed_wave_item_is_isolated_and_can_retry(tmp_path: Path, monkeypatch:
     from mailmgr.app.build import worker as module
     from mailmgr.features.ingestion.normalize import Normalizer
 
-    monkeypatch.setitem(module.WAVE_SIZES, "initial", 3)
+    monkeypatch.setitem(module.WAVE_SIZES, "pst_add", 3)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     for mid in range(1, 6):
@@ -327,7 +327,7 @@ def test_failed_wave_item_is_isolated_and_can_retry(tmp_path: Path, monkeypatch:
         original(self, mid)
 
     monkeypatch.setattr(Normalizer, "normalize", fail_one)
-    bid = enqueue(store, "initial")
+    bid = enqueue(store, "pst_add")
     worker = BuildWorker(settings, factory)
     while worker.run_next(store):
         pass
@@ -403,7 +403,7 @@ def test_old_wave_promotes_recent_mail_only_after_human_reply(
 ) -> None:
     from mailmgr.app.build import worker as module
 
-    monkeypatch.setitem(module.WAVE_SIZES, "initial", 1)
+    monkeypatch.setitem(module.WAVE_SIZES, "pst_add", 1)
     settings = Settings(data_dir=tmp_path)
     store = open_store(tmp_path)
     add_raw(store, 2)
@@ -418,7 +418,7 @@ def test_old_wave_promotes_recent_mail_only_after_human_reply(
     def configured(s: Store, config: Settings) -> dict:
         return {**factory(s, config), "triage.classify": TriageJob(classify)}
 
-    enqueue(store, "initial")
+    enqueue(store, "pst_add")
     worker = BuildWorker(settings, configured)
     worker.run_next(store)
     assert current_state(store.writer, 2) == "record_only"
@@ -481,7 +481,7 @@ def test_sample_waves_equal_serial_and_measure(
             return jobs
 
         steps = [(PST_CAPTURE, {"source_id": sid}), *((name, {}) for name in PIPELINE)]
-        bid = enqueue(store, "initial", steps=steps if mode == "serial" else None)
+        bid = enqueue(store, "pst_add", steps=steps if mode == "serial" else None)
         worker = BuildWorker(settings, sample_factory)
         started = perf_counter()
         worker.run_next(store)
@@ -513,3 +513,53 @@ def test_sample_waves_equal_serial_and_measure(
     print(f"wave timings ({embedding} embedding, no interpretation): {timings}")
     for key in results[0]:
         assert results[0][key] == results[1][key], key
+
+
+def test_initial_build_finishes_after_first_wave_and_next_run_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """초기 적재는 첫 배치만 하고 완료한다. 남은 메일은 다음 정기 실행이 이어 처리한다."""
+    from mailmgr.app.build import worker as module
+
+    monkeypatch.setitem(module.WAVE_SIZES, "initial", 3)
+    monkeypatch.setitem(module.WAVE_SIZES, "hourly", 3)
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    for mid in range(1, 10):
+        add_raw(store, mid)
+    bid = enqueue(store, "initial")
+    worker = BuildWorker(settings, factory)
+    while worker.run_next(store):
+        pass
+    status = build_status(store, bid)
+    assert status["state"] == "done"
+    assert status["usable"] is True
+    assert status["searchable_mails"] == 3
+    assert status["remaining_mails"] == 6
+    assert status["waves"] == {"current": 1, "total": 1, "remaining": 0, "size": 3, "period": None}
+    assert [r[0] for r in store.writer.execute("SELECT mail_id FROM mail_body ORDER BY mail_id")] == [7, 8, 9]
+
+    nid = enqueue(store, "hourly")
+    while worker.run_next(store):
+        pass
+    assert build_status(store, nid)["state"] == "done"
+    assert store.writer.execute("SELECT COUNT(*) FROM mail_body").fetchone()[0] == 9
+    assert build_status(store, nid)["remaining_mails"] == 0
+    store.close()
+
+
+def test_initial_build_reports_single_wave_while_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mailmgr.app.build import worker as module
+
+    monkeypatch.setitem(module.WAVE_SIZES, "initial", 3)
+    store = open_store(tmp_path)
+    try:
+        for mid in range(1, 10):
+            add_raw(store, mid)
+        bid = enqueue(store, "initial")
+        waves = build_status(store, bid)["waves"]
+        assert (waves["current"], waves["total"], waves["remaining"]) == (1, 1, 0)
+    finally:
+        store.close()

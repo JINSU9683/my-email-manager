@@ -97,7 +97,7 @@ def test_window_rejects_invalid_api_values(tmp_path: Path, body: object) -> None
         assert client.get("/api/settings/interpretation-window").json() == {"start": "02:00", "end": "07:00"}
 
 
-@pytest.mark.parametrize("kind", ["initial", "pst_add", "nightly", "sync"])
+@pytest.mark.parametrize("kind", ["pst_add", "nightly", "sync"])
 def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: str) -> None:
     from datetime import datetime
 

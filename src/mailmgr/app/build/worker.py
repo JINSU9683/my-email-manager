@@ -158,6 +158,9 @@ def enqueue(
                 )
             if kind in {"initial", "pst_add"}:
                 options.update(wave_mode=True, wave_size=WAVE_SIZES[kind], wave_scope=2)
+                if kind == "initial":
+                    # 초기 적재는 첫 배치로 검색을 열고 끝낸다. 남은 메일은 다음 정기 실행이 이어 받는다.
+                    options["max_waves"] = 1
                 steps.extend(_wave_steps(WAVE_SIZES[kind], 1))
             else:
                 steps.extend((name, {}) for name in PIPELINE)
@@ -453,7 +456,7 @@ class BuildWorker:
                     (json.dumps({"usable": True}), bid, bid),
                 )
             options["completed_mails"] = sum(len(ids) for ids in options.get("wave_mail_ids", {}).values())
-            if pending_pipeline(conn, 1):
+            if pending_pipeline(conn, 1) and options["waves_completed"] < options.get("max_waves", 2**31):
                 steps = _wave_steps(
                     options.get("wave_size", WAVE_SIZES[row["kind"]]), options["waves_completed"] + 1
                 )
@@ -461,7 +464,7 @@ class BuildWorker:
                 options["waves_done"] = True
                 steps = (
                     []
-                    if row["kind"] == "hourly"
+                    if row["kind"] == "hourly" or "max_waves" in options
                     else [
                         (name, {})
                         for name in ("interpretation.recent", "ingestion.okf_render", "search.index")

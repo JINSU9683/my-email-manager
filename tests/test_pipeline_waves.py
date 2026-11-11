@@ -45,7 +45,7 @@ def test_triaged_thousand_first_two_hundred_are_searchable_then_resume_fixed_bat
         runner.run(runner.submit(triage.kind))
         assert store.writer.execute("SELECT COUNT(*) FROM attachment_text").fetchone()[0] == 0
         assert pending_pipeline_count(store.writer) == 1000
-        bid = enqueue(store, "initial")
+        bid = enqueue(store, "pst_add")
         worker = BuildWorker(settings, factory)
         started = perf_counter()
         worker.run_next(store)

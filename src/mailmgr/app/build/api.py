@@ -154,6 +154,17 @@ def _gpu_settings_items(data_dir: Path, names: dict[str, GpuUser]) -> list[dict[
 def _waves(
     store: Store, kind: str, state: str, options: dict[str, Any], steps: list[dict[str, Any]], pending: int
 ) -> dict[str, Any] | None:
+    waves = _wave_counts(store, kind, state, options, steps, pending)
+    limit = options.get("max_waves")
+    if waves is None or limit is None or waves["total"] <= limit:
+        return waves
+    # 배치 수가 정해진 빌드(초기 적재)는 남은 메일이 있어도 정한 배치까지만 센다.
+    return {**waves, "total": limit, "remaining": max(0, limit - waves["current"])}
+
+
+def _wave_counts(
+    store: Store, kind: str, state: str, options: dict[str, Any], steps: list[dict[str, Any]], pending: int
+) -> dict[str, Any] | None:
     if not options.get("wave_mode"):
         return None
     size = int(options.get("wave_size", WAVE_SIZES[kind]))
