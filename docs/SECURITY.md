@@ -7,7 +7,7 @@ status: draft
 
 # SECURITY.md
 
-Last Updated: 2026-11-10
+Last Updated: 2026-11-12
 
 회사 메일을 다루는 1인용 로컬 앱의 보안 정책과 위협 모델이다. 근거 결정은 [ADR-0001](design-docs/adr/0001-local-first-single-user.md)(데이터 경계)과 [ADR-0004](design-docs/adr/0004-outlook-access-and-ingestion.md)(Outlook 접근)이다.
 
@@ -46,3 +46,4 @@ Last Updated: 2026-11-10
 - 예외: 개발 PC에서 연결 시험을 할 때만 환경 변수로 키를 줄 수 있다(`uv run --env-file .env mailmgr llm test --key-env 변수명`). `.env`는 git에서 제외되어 있고, 앱의 endpoint 설정 표에는 쓰이지 않는다. 회사 PC와 운영은 자격 증명 관리자만 쓴다.
 - 실제 회사 메일과 메일 저장소는 회사 PC에만 둔다. 개발과 테스트에는 합성 메일이나 개인 샘플 메일을 쓴다.
 - 메일 저장소 파일의 디스크 암호화는 회사 PC 정책(예: BitLocker)에 따른다(확인 필요).
+- 복원 메일 진단 CLI의 원문·머리글은 화면 표준 출력으로만 제공하며 별도 파일·서버 로그에는 저장하지 않는다. 제목 보정 명령도 원문을 출력하지 않고 변경 건수만 알린다.

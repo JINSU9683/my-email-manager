@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from mailmgr.app.viewer_settings import save_viewer_settings
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.domain.props import (
     PR_ATTACH_LONG_FILENAME,
@@ -90,6 +91,7 @@ def browser_server(env: tuple) -> Iterator[tuple[str, int]]:
             """<style>td{background:url(https://track.test/css)}</style>
       <table><tr><td>근거 문장입니다.</td><td>둘째 칸</td></tr></table>
       <img src="https://track.test/pixel"><script>parent.pwned=true;fetch('https://track.test/script')</script>
+      <img src="http://track.test/plain">
       <img onerror="parent.pwned=true" src="javascript:alert(1)">
       <iframe src="https://track.test/frame"></iframe>""",
             attachments=[image, pdf],
@@ -160,6 +162,7 @@ def test_external_images_require_click_and_script_never_runs(
         browser = playwright.chromium.launch(channel="chromium", headless=True)
         page = browser.new_page()
         requests: list[str] = []
+        page.request.post(origin + "/api/settings/viewer", data={"block_external_images": True})
 
         def intercept(route: object) -> None:
             requests.append(route.request.url)
@@ -206,8 +209,122 @@ def test_external_images_require_click_and_script_never_runs(
         browser.close()
 
 
+def test_default_https_images_load_without_click_and_http_stays_blocked(
+    browser_server: tuple[str, int],
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    origin, mid = browser_server
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        requests: list[str] = []
+
+        def intercept(route: object) -> None:
+            requests.append(route.request.url)
+            route.fulfill(status=200, content_type="image/png", body=PIXEL)
+
+        page.route("**://track.test/**", intercept)
+        page.goto(f"{origin}/mail/{mid}", wait_until="networkidle")
+        assert requests == ["https://track.test/pixel"]
+        assert page.get_by_role("button", name="표시", exact=True).count() == 0
+        page.wait_for_function(
+            "document.querySelector('iframe')?.contentDocument?.images[0]?.naturalWidth > 0"
+        )
+        assert page.evaluate("window.pwned === undefined")
+        browser.close()
+
+
+def test_restored_cid_images_render_in_browser_and_parent(env: tuple) -> None:
+    from mailmgr.features.ingestion.domain.props import PR_ATTACH_CONTENT_ID
+    from mailmgr.features.ingestion.normalize import Normalizer
+
+    store, cap, scan, folder = env
+    digest = store.blobs.put(PIXEL)
+    image = AttachmentBag(
+        {
+            PR_ATTACH_CONTENT_ID: u("quoted"),
+            PR_ATTACH_LONG_FILENAME: u("quoted.png"),
+            PR_ATTACH_MIME_TAG: u("image/png"),
+        },
+        blob_hash=digest,
+        size=len(PIXEL),
+    )
+    mid = put(
+        cap,
+        scan,
+        folder,
+        synthetic(
+            '<p>새 본문</p><div id="divRplyFwdMsg">From: old@test<br>'
+            'Subject: 인용 이미지</div><p>이전 본문<img src="cid:quoted"></p>',
+            attachments=[image],
+        ),
+    )
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    restored = store.writer.execute("SELECT id FROM mail WHERE is_restored=1").fetchone()[0]
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with serve_viewer(store) as origin, sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        for mail_id in (restored, mid):
+            page.goto(f"{origin}/mail/{mail_id}")
+            frame = page.frame_locator('iframe[title="메일 본문"]')
+            sync_api.expect(frame.locator("img")).to_have_attribute(
+                "src", f"/api/mails/{mail_id}/images/{digest}"
+            )
+            page.wait_for_function(
+                "document.querySelector('iframe')?.contentDocument?.images[0]?.naturalWidth > 0"
+            )
+            assert "img:" not in frame.locator("body").inner_text()
+        browser.close()
+
+
+def test_external_image_setting_checkbox_persists(env: tuple) -> None:
+    from mailmgr.app.mailbox import mailbox_services
+    from mailmgr.app.viewer_api import mailbox_router
+
+    store = env[0]
+
+    def configure(app: FastAPI) -> None:
+        app.include_router(mailbox_router(lambda: store, mailbox_services))
+
+        @app.get("/api/setup")
+        def setup() -> dict:
+            return {"completed": True}
+
+        @app.get("/api/health")
+        def health() -> dict:
+            return {"status": "ok", "version": "test"}
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with serve_viewer(store, configure=configure) as origin, sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(origin + "/#settings")
+        checkbox = page.get_by_label("외부 이미지 차단", exact=True)
+        sync_api.expect(checkbox).to_be_enabled()
+        sync_api.expect(checkbox).not_to_be_checked()
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/settings/viewer") and response.request.method == "POST"
+            )
+        ):
+            checkbox.check()
+        page.reload()
+        sync_api.expect(checkbox).to_be_checked()
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/settings/viewer") and response.request.method == "POST"
+            )
+        ):
+            checkbox.uncheck()
+        page.reload()
+        sync_api.expect(checkbox).not_to_be_checked()
+        browser.close()
+
+
 def test_sample_twenty_mails_in_browser(sample_store: Store, tmp_path: Path) -> None:
     sync_api = pytest.importorskip("playwright.sync_api")
+    save_viewer_settings(sample_store.writer, True)
     rows = sample_store.writer.execute(
         "SELECT m.id,b.body_source FROM mail m JOIN mail_body b ON b.mail_id=m.id"
         " WHERE m.is_restored=0 ORDER BY m.id"

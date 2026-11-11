@@ -43,6 +43,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     interleaved_lines,
     is_forward_subject,
     normalize_subject,
+    restored_subject,
     similarity,
     strip_reply_prefix,
 )
@@ -218,7 +219,24 @@ class Normalizer:
         raise ValueError(f"원본이 없는 메일: {mail['id']}")
 
     # --- 본문 조각 ---------------------------------------------------------------------------
-    def _segments(self, mail_id: int, body: Body, images: list[tuple[str, str]]) -> list[Segment]:
+    def inspect_source(self, mail_id: int) -> tuple[Body, list[Segment]]:
+        """진단·제목 보정용 원본 해석. DB와 파일 보관소에는 쓰지 않는다."""
+        mail = self._mail(mail_id)
+        if mail is None:
+            raise ValueError("메일이 없다")
+        body = extract_body(self.load_bag(mail))
+        return body, self._segments(mail_id, body, [], persist_images=False)
+
+    def refresh_thread_titles(self, mail_ids: Iterable[int]) -> None:
+        threads = {row["thread_id"] for mid in mail_ids if (row := self._member(mid)) is not None}
+        for tid in threads:
+            self._recompute_thread(tid)
+            for row in self.conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (tid,)):
+                publish(self.conn, MAIL_NORMALIZED, {"mail_id": row[0]})
+
+    def _segments(
+        self, mail_id: int, body: Body, images: list[tuple[str, str]], *, persist_images: bool = True
+    ) -> list[Segment]:
         if body.html is not None:
             cid_map = {
                 (r["content_id"] or "").strip("<>").lower(): r["blob_hash"]
@@ -246,7 +264,7 @@ class Normalizer:
         segments = segments_of_text(body.text or "")
         if not body.picts:
             return segments
-        hashes = [self.blobs.put(p) for p in body.picts]
+        hashes = [self.blobs.put(p) if persist_images else hashlib.sha256(p).hexdigest() for p in body.picts]
 
         def put_image(m: Any) -> str:
             digest = hashes[int(m.group(1))]
@@ -264,7 +282,7 @@ class Normalizer:
                 continue
             original = self._find_original(mail, seg)
             if original is None:
-                blocks.append(Block("quote", seg.text, self._restored_mail(seg), seg.header))
+                blocks.append(Block("quote", seg.text, self._restored_mail(seg, mail["subject"]), seg.header))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
             lines = seg.text.splitlines()
@@ -341,7 +359,7 @@ class Normalizer:
         self._new_text_cache[mail_id] = text
         return text
 
-    def _restored_mail(self, seg: Segment) -> int:
+    def _restored_mail(self, seg: Segment, parent_subject: str | None = None) -> int:
         h = seg.header or QuoteHeader(raw="")
         sent = self._to_utc(h.sent_local) if h.sent_local else None
         key_src = "\x1f".join(
@@ -354,13 +372,34 @@ class Normalizer:
         )
         key = hashlib.sha256(key_src.encode()).hexdigest()
         row = self.conn.execute("SELECT id FROM mail WHERE restored_key = ?", (key,)).fetchone()
+        if row is None:
+            # 제목 보정 전의 키도 유지한다. 같은 머리글·본문이면 뒤에 같은 인용을 읽어도 복제하지 않는다.
+            row = self.conn.execute(
+                "SELECT m.id FROM mail m JOIN mail_body b ON b.mail_id=m.id"
+                " WHERE m.is_restored=1 AND m.subject IS ? AND m.sender_name IS ?"
+                " AND m.sender_address IS ? AND m.sent_at IS ? AND b.new_body_md=? ORDER BY m.id LIMIT 1",
+                (
+                    restored_subject(h.subject, parent_subject),
+                    h.sender_name,
+                    h.sender_address,
+                    sent,
+                    seg.text,
+                ),
+            ).fetchone()
         if row is not None:
             return int(row["id"])
         cur = self.conn.execute(
             "INSERT INTO mail (subject, sender_name, sender_address, sent_at, is_restored, restored_key, "
             "created_at)"
             " VALUES (?, ?, ?, ?, 1, ?, ?)",
-            (h.subject, h.sender_name, h.sender_address, sent, key, now_utc()),
+            (
+                restored_subject(h.subject, parent_subject),
+                h.sender_name,
+                h.sender_address,
+                sent,
+                key,
+                now_utc(),
+            ),
         )
         mail_id = _rowid(cur)
         if self.lookup is not None:

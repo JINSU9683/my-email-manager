@@ -3,7 +3,7 @@ type: Design
 title: 메일 뷰어
 description: 메일함 목록(2단 화면, 스레드 접기, 필터, 커서 불러오기)과 원본 본문(HTML·RTF·텍스트)을 Outlook과 같은 모양으로 보여 주는 방법, 본문 이미지·첨부 미리보기, 외부 이미지 표시 설정과 스크립트 격리, 근거 위치 강조
 status: accepted
-last_updated: 2026-11-11
+last_updated: 2026-11-12
 ---
 
 # 메일 뷰어
@@ -75,15 +75,15 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 2. **문자셋**: HTML·텍스트의 문자셋 표시(`PR_INTERNET_CPID`, HTML `meta charset`)를 읽는다. `ks_c_5601-1987`·`euc-kr`은 `cp949`로 디코딩한다. 표시가 없으면 UTF-8, 실패하면 cp949, 그래도 실패하면 대체 문자로 읽는다.
 3. **순수 RTF**: 지금 정규화가 순수 RTF를 텍스트·표로 읽는 규칙을 써서 단락·표·글꼴 굵기·기울임·밑줄·색만 HTML로 옮긴다. 병합 셀은 표 전체의 칸 경계(`\cellx`)로 열을 정해 넓은 칸·`\clmgf`/`\clmrg`는 colspan, `\clvmgf`/`\clvmrg`는 rowspan으로 옮긴다(Word가 보내는 주간 보고 표가 이 형태다). RTF 그림(`\pict`)은 본문 이미지와 같이 원래 자리에 넣는다. 완전한 RTF 렌더러는 쓰지 않는다(Outlook과 다를 수 있는 부분은 이 경로뿐이다).
 4. **텍스트**: `<pre>`가 아니라 줄바꿈을 지키는 `<div style="white-space:pre-wrap">`로 넣고, URL만 링크로 바꾼다.
-5. **본문 이미지**: `cid:` 참조를 `/api/mails/{id}/images/{해시}`로 바꾼다. 원본 파일 보관소(해시)에서 그대로 내준다. `Content-Location` 참조와 RTF 그림도 같은 방식이다.
+5. **본문 이미지**: `cid:` 참조를 `/api/mails/{id}/images/{해시}`로 바꾼다. 원본 파일 보관소(해시)에서 그대로 내준다. `Content-Location` 참조와 RTF 그림도 같은 방식이다. 복원 메일의 Markdown `![이미지](img:<해시>)`도 이미지 URL로 바꾸고, 이미지 API는 `body_block.quoted_mail_id`로 그 인용을 담은 원래 메일의 본문 이미지·첨부만 조회한다. 관계없는 보관소 파일은 해시를 알아도 내주지 않는다.
 6. **정리(서버)**: `nh3`(Rust ammonia 바인딩)로 허용 목록 정리를 한다. 허용: 서식·표·목록·이미지·링크 태그, `style`·`class`·`width`·`align` 같은 표시 속성. 버림: `script`, `iframe`, `object`, `embed`, `form`, `base`, `meta refresh`, 모든 `on*` 속성, `javascript:`·`vbscript:` 주소. 원본에 있던 `<style>` 블록은 Outlook 모양에 필요하므로 남기되 `@import`와 `url(...)`의 외부 주소를 지운다.
 7. **링크**: 모든 `<a>`에 `target="_blank" rel="noopener noreferrer"`를 단다. `mailto:`는 그대로 둔다.
 
 ## 격리와 외부 이미지
 
 - 본문은 `/api/mails/{id}/body` 별도 문서로 내주고 iframe `sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"`에 넣는다. `allow-scripts`가 없으므로 본문 스크립트는 실행되지 않는다. `allow-same-origin`은 부모 화면이 근거 위치를 찾아 강조하려고 둔다(스크립트가 없으므로 본문이 부모에 접근할 길은 없다).
-- 본문 응답에 CSP 머리글: `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'self'`. 그래서 서버 정리를 빠져나간 외부 이미지·글꼴·스크립트도 브라우저가 요청하지 않는다.
-- **외부 이미지**: 설정 "외부 이미지 차단"(기본 끔)을 따른다. 끄면 본문을 `external` 상태로 내주고 CSP `img-src`에 `https:`를 더한다. 켜면 지금처럼 머리글에 "외부 이미지 N개 차단됨 · 표시"를 보이고, 누르면 같은 본문을 `?external=1`로 다시 받는다(메일마다, 저장 안 함). http 이미지는 어느 경우에도 차단한다. 2026-11-11 사용자가 열람 추적 위험보다 클릭 불편을 더 크게 보아 기본값을 표시로 바꿨다. 차단 경로를 지우지 않고 설정으로 남긴 이유는 의심 메일을 다룰 때 되돌릴 수 있게 하기 위해서다.
+- 차단 경로의 본문 응답에 CSP 머리글: `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'self'`. 그래서 서버 정리를 빠져나간 외부 이미지·글꼴·스크립트도 브라우저가 요청하지 않는다.
+- **외부 이미지**: `GET/POST /api/settings/viewer`의 `block_external_images`로 저장한다. 설정 "외부 이미지 차단"(기본 끔)을 따른다. 끄면 본문을 `external` 상태로 내주고 CSP `img-src`에 `https:`를 더한다. 켜면 지금처럼 머리글에 "외부 이미지 N개 차단됨 · 표시"를 보이고, 누르면 같은 본문을 `?external=1`로 다시 받는다(메일마다, 저장 안 함). http 이미지는 어느 경우에도 차단한다. 2026-11-11 사용자가 열람 추적 위험보다 클릭 불편을 더 크게 보아 기본값을 표시로 바꿨다. 차단 경로를 지우지 않고 설정으로 남긴 이유는 의심 메일을 다룰 때 되돌릴 수 있게 하기 위해서다.
 - 첨부 미리보기도 `Content-Disposition: inline`은 이미지·PDF에만 쓰고, 나머지는 `attachment`로 내려받게 한다. 응답에 `X-Content-Type-Options: nosniff`.
 
 ## 근거 위치 강조

@@ -123,7 +123,7 @@
             <text x="272" y="190" text-anchor="middle">업무 보조</text>
             <text class="svg-sub" x="272" y="207" text-anchor="middle">회신 필요·초안·할 일</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="메일 뷰어 (P1)" data-desc="등재 메일을 스레드·메일 목록으로 훑고 오른쪽 읽기 창에서 엽니다(900px 미만은 한 화면씩). 폴더·기간·사람·내 수신 필터, 50줄 커서 불러오기, 주소 복원과 목록 방향키를 제공합니다. 메일을 Outlook에서 보는 것과 같은 모양으로 보여 줍니다. 삽입 이미지 연결, 옛 한국어 인코딩 처리, HTML 정제, 외부 이미지 차단, 스크립트 격리를 하고 답변 출처 위치를 강조합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="메일 뷰어 (P1)" data-desc="등재 메일을 스레드·메일 목록으로 훑고 오른쪽 읽기 창에서 엽니다(900px 미만은 한 화면씩). 폴더·기간·사람·내 수신 필터, 50줄 커서 불러오기, 주소 복원과 목록 방향키를 제공합니다. 메일을 Outlook에서 보는 것과 같은 모양으로 보여 줍니다. 삽입 이미지 연결, 옛 한국어 인코딩 처리, HTML 정제, https 외부 이미지 기본 표시와 차단 설정, 스크립트 격리를 하고 답변 출처 위치를 강조합니다.">
             <rect x="352" y="160" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="488" y="173" text-anchor="end">P1</text>
             <text x="424" y="190" text-anchor="middle">메일 뷰어</text>
@@ -227,12 +227,12 @@
       </div>
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
-        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트</p></article>
+        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트<br><b>복원 제목</b> 괄호·이어지는 줄 보존, 짧으면 부모 제목 대체. 진단 CLI와 재정규화 없는 제목 보정 명령 제공</p></article>
         <article class="module-card"><header><strong>선별</strong><span class="badge badge-progress">P0 구현</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답, 사용자 등재 규칙<br><b>처리</b> 조건 AND·예외 OR, 켜진 첫 규칙에서 멈춤. 직접 지정·판단 응답 우선<br><b>출력</b> 등재 상태, 판단 요청, 상태가 바뀐 메일의 "메일 등재됨" 이벤트</p></article>
         <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
         <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 100자 요약, 메일 해석 문서</p></article>
         <article class="module-card"><header><strong>검색</strong><span class="badge badge-progress">P0 색인 · P1 검색</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만</p></article>
-        <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-progress">P1 구현</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> 메일함 목록과 2단 읽기 창, Outlook과 같은 화면, 출처 위치 강조<br><b>메일함</b> 스레드/메일 보기, 폴더·기간·사람·내 수신·상태·첨부 필터, 50줄 무한 스크롤. 요약 대체와 색인 전·해석 대기 표시, 첨부·인용 복원 표시. 합성 5만 통 성능 기준 충족</p></article>
+        <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-progress">P1 구현</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> 메일함 목록과 2단 읽기 창, Outlook과 같은 화면, 출처 위치 강조<br><b>메일함</b> 스레드/메일 보기, 폴더·기간·사람·내 수신·상태·첨부 필터, 50줄 무한 스크롤. 요약 대체와 색인 전·해석 대기 표시, 첨부·인용 복원 표시. 합성 5만 통 성능 기준 충족<br><b>이미지</b> https 기본 표시, 설정에서 외부 이미지 차단(클릭 해제), http 항상 차단. 복원 메일 이미지는 인용을 담은 부모 메일에서 읽음</p></article>
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> "메일 등재됨", AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>

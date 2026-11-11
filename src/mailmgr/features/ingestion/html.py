@@ -79,17 +79,14 @@ def _is_header_block(tag: Tag) -> bool:
 def _header_of(tag: Tag) -> QuoteHeader:
     if not _is_header_block(tag):
         return QuoteHeader(raw="")
-    lines = [ln.strip() for ln in tag.get_text("\n").splitlines()]
-    # "보낸 사람:" 과 값이 다른 텍스트 노드로 나뉘므로 항목 이름 다음 줄을 붙인다
-    merged: list[str] = []
-    for ln in lines:
-        if not ln:
-            continue
-        if merged and merged[-1].endswith(":"):
-            merged[-1] = f"{merged[-1]} {ln}"
-        else:
-            merged.append(ln)
-    return parse_header("\n".join(merged))
+    # inline span/b 경계를 줄로 바꾸면 "(<span>공지</span>)"가 "("에서 잘린다.
+    header = BeautifulSoup(str(tag), "lxml")
+    for br in header.find_all("br"):
+        br.replace_with("\n")
+    for block in header.find_all(["p", "div", "tr", "td"]):
+        block.append("\n")
+    lines = [ln.strip() for ln in header.get_text().splitlines()]
+    return parse_header("\n".join(ln for ln in lines if ln))
 
 
 class _Converter(TableConverter):
@@ -156,10 +153,11 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
             segments.append(Segment("new", to_markdown(part)))
         else:
             head = markers[k - 1]
+            raw_html = str(part)
             header = _header_of(head)
             if _is_header_block(head):
                 head.extract()
-            segments.append(Segment("quote", to_markdown(part), header))
+            segments.append(Segment("quote", to_markdown(part), header, raw_html))
         if rest is not None:
             part = rest
     return segments

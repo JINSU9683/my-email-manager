@@ -122,6 +122,7 @@ def markdown_html(text: str) -> str:
 
     def inline(value: str) -> str:
         value = html.escape(value)
+        value = re.sub(r"!\[([^\]]*)\]\((img:[a-f0-9]{64})\)", r'<img src="\2" alt="\1">', value)
         value = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", value)
         value = re.sub(r"`([^`]+)`", r"<code>\1</code>", value)
         value = re.sub(r"(?<!!)\[([^\]]+)\]\((https?://[^)]+)\)", r'<a href="\2">\1</a>', value)
@@ -158,7 +159,9 @@ def markdown_html(text: str) -> str:
     return "".join(out)
 
 
-def render_body(body: MailBody, mail_id: int, *, base_url: str | None = None) -> RenderedBody:
+def render_body(
+    body: MailBody, mail_id: int, *, base_url: str | None = None, external: bool = True
+) -> RenderedBody:
     base = base_url or f"/api/mails/{mail_id}"
     if body.source in {"html", "rtf_html"}:
         raw = body.content
@@ -184,6 +187,11 @@ def render_body(body: MailBody, mail_id: int, *, base_url: str | None = None) ->
         tag.decompose()
     refs: dict[str, str] = {}
     local_images = set()
+    if body.source == "markdown":
+        for digest in re.findall(r"!\[[^\]]*\]\(img:([a-f0-9]{64})\)", body.content):
+            url = f"{base}/images/{digest}"
+            refs["img:" + digest] = url
+            local_images.add(url)
     for image in body.images:
         url = f"{base}/images/{image.blob_hash}"
         local_images.add(url)
@@ -191,7 +199,7 @@ def render_body(body: MailBody, mail_id: int, *, base_url: str | None = None) ->
             refs["cid:" + image.content_id.strip("<>").lower()] = url
         if image.location:
             refs[image.location] = url
-    external = 0
+    external_count = 0
     for tag in soup.find_all(True):
         if tag.name == "style":
             tag.string = safe_css(tag.get_text(), refs)
@@ -211,9 +219,9 @@ def render_body(body: MailBody, mail_id: int, *, base_url: str | None = None) ->
                 tag["src"] = ""
                 continue
             if parsed.scheme.lower() in {"http", "https"}:
-                external += 1
+                external_count += 1
                 # external=1 허용도 HTTPS에 한정한다.
-                if parsed.scheme.lower() != "https":
+                if parsed.scheme.lower() != "https" or not external:
                     src = ""
             elif src not in local_images and not re.match(
                 r"^data:image/(?:png|jpeg|gif|webp|bmp);base64,", src, re.I
@@ -231,4 +239,4 @@ def render_body(body: MailBody, mail_id: int, *, base_url: str | None = None) ->
     )
     text = BeautifulSoup(safe, "lxml").get_text(" ", strip=True)
     document = '<!doctype html><html><head><meta charset="utf-8"></head><body>' + safe + "</body></html>"
-    return RenderedBody(document, external, text)
+    return RenderedBody(document, external_count, text)

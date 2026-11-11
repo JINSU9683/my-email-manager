@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from mailmgr.app.assembly import MIGRATIONS, viewer_services
 from mailmgr.app.security import LocalOnlyMiddleware
-from mailmgr.app.viewer_api import make_router
+from mailmgr.app.viewer_api import make_router, viewer_settings_router
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.ports import MailBody, MailImage
 from mailmgr.core.store import Store
@@ -80,6 +80,7 @@ def viewer_app(store: Store, evidence: dict | None = None) -> FastAPI:
         return viewer, (lambda mid, cid: evidence) if evidence else lookup, close
 
     app.include_router(make_router(lambda: store, factory))
+    app.include_router(viewer_settings_router(lambda: store))
     app.add_middleware(
         LocalOnlyMiddleware,
         allowed_hosts=frozenset({"testserver", "127.0.0.1:8765"}),
@@ -279,7 +280,7 @@ def test_api_body_files_permissions_and_restored(env: tuple[Store, Capturer, Sca
     assert "body" not in metadata and len(metadata["recipients"]) == 1
     assert metadata["thread"][0]["has_attachments"] is True
     assert metadata["thread"][0]["restored"] is False
-    body = client.get(metadata["body_url"])
+    body = client.get(metadata["body_url"] + "?external=0")
     assert body.headers["x-content-type-options"] == "nosniff"
     assert "img-src 'self' data:;" in body.headers["content-security-policy"]
     assert " https:" not in body.headers["content-security-policy"]

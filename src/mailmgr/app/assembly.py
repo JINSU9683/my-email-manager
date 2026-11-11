@@ -13,6 +13,7 @@ from mailmgr.app.gpu import GpuMonitor, remember_ollama
 from mailmgr.app.interpretation import WINDOW_KEY, load_window
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import QUERY_REWRITE_STAGE, SearchRuntime
+from mailmgr.app.viewer_settings import viewer_settings
 from mailmgr.core.embedding import LocalEmbedding, check_model
 from mailmgr.core.jobs import GpuLease, JobHandler
 from mailmgr.core.llm import (
@@ -134,7 +135,12 @@ def viewer_services(
         }
 
     return (
-        Viewer(MailReader(conn, store.blobs, current_state), store.data_dir / "okf", summary),
+        Viewer(
+            MailReader(conn, store.blobs, current_state),
+            store.data_dir / "okf",
+            summary,
+            block_external_images=viewer_settings(conn)["block_external_images"],
+        ),
         evidence,
         conn.close,
     )

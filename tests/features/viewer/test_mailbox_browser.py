@@ -8,6 +8,7 @@ from fastapi import FastAPI
 
 from mailmgr.app.mailbox import mailbox_services
 from mailmgr.app.viewer_api import mailbox_router
+from mailmgr.app.viewer_settings import save_viewer_settings
 from mailmgr.features.ingestion.normalize import Normalizer
 
 from ..ingestion.synth import mail, put
@@ -20,6 +21,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", r
 
 def test_mailbox_layout_keys_url_empty_and_security(env: tuple, tmp_path: Path) -> None:
     store, cap, scan, folder = env
+    save_viewer_settings(store.writer, True)
     mid = put(
         cap,
         scan,

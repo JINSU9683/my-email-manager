@@ -59,7 +59,25 @@ def main(argv: list[str] | None = None) -> None:
     test.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     notify = sub.add_parser("notify", help="아침 알림: 오늘의 판단 요청을 고르고 Windows 알림을 띄운다")
     notify.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    debug = sub.add_parser("debug", help="복원 메일을 화면에서만 진단").add_subparsers(
+        dest="debug_cmd", required=True
+    )
+    restored = debug.add_parser("restored", help="원 인용 조각과 읽은 머리글 출력")
+    restored.add_argument("mail_id", type=int)
+    restored.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
+    subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
+    subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
     args = parser.parse_args(argv)
+
+    if args.command in {"debug", "repair"}:
+        from mailmgr.app.restored_cli import restored_command
+
+        directory = args.data_dir.resolve() if args.data_dir else Settings.from_env().data_dir
+        code = restored_command(directory, args.mail_id if args.command == "debug" else None)
+        if code:
+            sys.exit(code)
+        return
 
     if args.command in {"run", "notify"}:
         from mailmgr.app.build.run_cli import run_once

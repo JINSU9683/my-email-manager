@@ -203,6 +203,24 @@ class MailReader:
     def file(self, mail_id: int, blob_hash: str, *, attachment_id: int | None = None) -> MailFile | None:
         if attachment_id is not None:
             return self._attached_content(mail_id, attachment_id)[1].get(blob_hash)
+        # 복원 메일에는 원본을 복제하지 않는다. 그 인용을 실제로 담은 메일만 파일 소유자로 인정한다.
+        owners = [mail_id]
+        owners.extend(
+            r[0]
+            for r in self.conn.execute(
+                "SELECT DISTINCT b.mail_id FROM body_block b JOIN mail m ON m.id=b.mail_id"
+                " WHERE b.quoted_mail_id=? AND m.is_restored=0"
+                " AND EXISTS(SELECT 1 FROM mail WHERE id=? AND is_restored=1) ORDER BY b.mail_id",
+                (mail_id, mail_id),
+            )
+        )
+        for owner in owners:
+            value = self._owned_file(owner, blob_hash)
+            if value is not None:
+                return value
+        return None
+
+    def _owned_file(self, mail_id: int, blob_hash: str) -> MailFile | None:
         a = self.conn.execute(
             "SELECT filename,mime FROM attachment WHERE mail_id=? AND blob_hash=?", (mail_id, blob_hash)
         ).fetchone()

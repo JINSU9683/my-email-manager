@@ -5,6 +5,7 @@ HTML 구조 규칙은 `features/ingestion/html.py`에 있다. 여기는 입출�
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,7 +19,9 @@ _FIELD = {
     "subject": ("제목", "Subject"),
 }
 _FIELD_RE = {
-    key: re.compile(r"^\s*\**\s*(?:" + "|".join(re.escape(n) for n in names) + r")\s*\**\s*:\s*(.*)$", re.I)
+    key: re.compile(
+        r"^\s*\**\s*(?:" + "|".join(re.escape(n) for n in names) + r")\s*\**\s*:\**\s*(.*)$", re.I
+    )
     for key, names in _FIELD.items()
 }
 _SEPARATOR_RE = re.compile(
@@ -59,6 +62,7 @@ class Segment:
     kind: str  # new | quote
     text: str
     header: QuoteHeader | None = None
+    raw_html: str | None = None  # 진단 화면 전용. DB·로그에 추가로 저장하지 않는다.
 
 
 def normalize_subject(subject: str | None) -> str:
@@ -120,12 +124,24 @@ def _hour(h: int, ampm: str | None) -> int:
 
 def parse_header(text: str) -> QuoteHeader:
     fields: dict[str, str] = {}
+    current: str | None = None
     for line in text.splitlines():
+        if not line.strip():
+            current = None
+            continue
         for key, rx in _FIELD_RE.items():
             m = rx.match(line)
-            if m and key not in fields:
-                fields[key] = m.group(1).strip()
+            if m:
+                current = key
+                fields.setdefault(key, _header_value(m.group(1)))
                 break
+        else:
+            if current is not None:
+                previous, value = fields[current], _header_value(line)
+                separator = (
+                    "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
+                )
+                fields[current] = (previous + separator + value).strip()
     name, addr = parse_address(fields["from"]) if "from" in fields else (None, None)
     return QuoteHeader(
         raw=text.strip(),
@@ -134,6 +150,16 @@ def parse_header(text: str) -> QuoteHeader:
         sent_local=parse_date(fields["sent"]) if "sent" in fields else None,
         subject=fields.get("subject"),
     )
+
+
+def _header_value(value: str) -> str:
+    return html.unescape(re.sub(r"\\([\\`*_{}\[\]()<>#+.!|\-])", r"\1", value)).strip()
+
+
+def restored_subject(subject: str | None, parent_subject: str | None) -> str | None:
+    """괄호·기호만 남은 머리글은 대화의 표시 제목으로 대체한다."""
+    value = _header_value(subject or "")
+    return value if sum(c.isalnum() for c in value) >= 2 else strip_reply_prefix(parent_subject)
 
 
 def header_field(line: str) -> str | None:
@@ -153,11 +179,17 @@ def _header_block_at(lines: list[str], i: int) -> int:
         return -1
     j = i + 1
     seen = {"from"}
-    while j < len(lines) and j - i <= 8:
+    current = "from"
+    while j < len(lines) and j - i <= 64:
         key = header_field(lines[j])
         if key is None:
-            break
+            # 제목은 빈 줄 또는 다음 항목까지 이어질 수 있다. 본문과 머리글의 빈 줄은 보존한다.
+            if not lines[j].strip() or (current != "subject" and not lines[j][0:1].isspace()):
+                break
+            j += 1
+            continue
         seen.add(key)
+        current = key
         j += 1
     if len(seen) >= 3 and ("sent" in seen or "subject" in seen):
         return j

@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from mailmgr.app.mailbox import mailbox_settings, save_mailbox_settings
+from mailmgr.app.viewer_settings import save_viewer_settings, viewer_settings
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
 from mailmgr.features.viewer.mailbox import MailboxCursor, MailboxFilter, MailboxQueryPort
@@ -32,6 +33,38 @@ MailboxFactory = Callable[[Store], tuple[MailboxQueryPort, Callable[[], None]]]
 class MailboxSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     show_interpretation_pending: StrictBool
+
+
+class ViewerSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    block_external_images: StrictBool
+
+
+def viewer_settings_router(get_store: Callable[[], Store]) -> APIRouter:
+    router = APIRouter(prefix="/api/settings/viewer")
+
+    @router.get("")
+    def settings() -> dict[str, bool]:
+        store = Store(get_store().data_dir)
+        try:
+            conn = store.reader()
+            try:
+                return viewer_settings(conn)
+            finally:
+                conn.close()
+        finally:
+            store.close()
+
+    @router.post("")
+    def save(value: ViewerSettings) -> dict[str, bool]:
+        store = Store(get_store().data_dir)
+        try:
+            with store.batch() as conn:
+                return save_viewer_settings(conn, value.block_external_images)
+        finally:
+            store.close()
+
+    return router
 
 
 def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> APIRouter:
@@ -169,13 +202,17 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
         return value
 
     def body_response(
-        viewer: Viewer, value: MailView, external: int, base: str | None = None
+        viewer: Viewer, value: MailView, external: int | None, base: str | None = None
     ) -> HTMLResponse:
         return HTMLResponse(
-            viewer.body(value, base).html,
+            viewer.body(value, base, external=external == 1 if external is not None else None).html,
             headers={
                 **HEADERS,
-                "Content-Security-Policy": CSP.format(external=" https:" if external == 1 else ""),
+                "Content-Security-Policy": CSP.format(
+                    external=" https:"
+                    if (external == 1 if external is not None else not viewer.block_external_images)
+                    else ""
+                ),
             },
         )
 
@@ -207,7 +244,7 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             return viewer.metadata(mail(viewer, mid))
 
     @router.get("/{mid}/body")
-    def body(mid: int, external: int = Query(0, ge=0, le=1)) -> HTMLResponse:
+    def body(mid: int, external: int | None = Query(None, ge=0, le=1)) -> HTMLResponse:
         with session() as (viewer, _):
             return body_response(viewer, mail(viewer, mid), external)
 
@@ -242,7 +279,7 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             return viewer.metadata(attachment(viewer, mid, aid), f"/api/mails/{mid}/attachments/{aid}/mail")
 
     @router.get("/{mid}/attachments/{aid}/mail/body")
-    def attached_body(mid: int, aid: int, external: int = Query(0, ge=0, le=1)) -> HTMLResponse:
+    def attached_body(mid: int, aid: int, external: int | None = Query(None, ge=0, le=1)) -> HTMLResponse:
         with session() as (viewer, _):
             return body_response(
                 viewer, attachment(viewer, mid, aid), external, f"/api/mails/{mid}/attachments/{aid}/mail"

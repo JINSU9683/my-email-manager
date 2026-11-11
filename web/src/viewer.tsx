@@ -12,7 +12,7 @@ type Mail = {
   id: number; subject: string; sender_name: string | null; sender_address: string | null
   sent_at: string | null; received_at: string | null; restored: boolean; status: string | null
   recipients: Person[]; categories: string[]; copies: { source: string | null; folder: string | null; status: string }[]
-  attachments: Attachment[]; thread: ThreadMail[]; body_url: string; external_images: number
+  attachments: Attachment[]; thread: ThreadMail[]; body_url: string; external_images: number; external_allowed: boolean
   summary: string | null; interpretation_url: string | null
 }
 type Evidence = { text: string; part: string; attachment_id: number | null; blob_hash: string | null }
@@ -89,7 +89,8 @@ function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: Vie
   const Main = embedded ? 'div' : 'main'
   const [mail, setMail] = useState<Mail | null>(null)
   const [error, setError] = useState('')
-  const [external, setExternal] = useState(false)
+  const [showExternal, setExternal] = useState(false)
+  const external = showExternal || !!mail?.external_allowed
   const [preview, setPreview] = useState<Attachment | null>(null)
   const [evidence, setEvidence] = useState<Evidence | null>(null)
   const [notice, setNotice] = useState('')

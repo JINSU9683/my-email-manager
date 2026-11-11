@@ -12,8 +12,16 @@ from mailmgr.features.viewer.render import RenderedBody, render_body
 
 
 class Viewer:
-    def __init__(self, reader: MailReadPort, okf: Path, summary: Callable[[int], str | None]) -> None:
+    def __init__(
+        self,
+        reader: MailReadPort,
+        okf: Path,
+        summary: Callable[[int], str | None],
+        *,
+        block_external_images: bool = False,
+    ) -> None:
         self.reader, self.okf, self.summary = reader, okf, summary
+        self.block_external_images = block_external_images
 
     def document(self, mail: MailView, attachment: int | None = None) -> Path | None:
         month = mail.document_month or (mail.sent_at or mail.received_at or "")[:7]
@@ -42,6 +50,7 @@ class Viewer:
         data.update(
             body_url=url + "/body",
             external_images=rendered.external_images,
+            external_allowed=not self.block_external_images,
             body_source=mail.body.source,
             charset=mail.body.charset,
             summary=self.summary(mail.id) if not nested and self.document(mail) else None,
@@ -84,5 +93,10 @@ class Viewer:
             )
         return data
 
-    def body(self, mail: MailView, base: str | None = None) -> RenderedBody:
-        return render_body(mail.body, mail.id, base_url=base)
+    def body(self, mail: MailView, base: str | None = None, *, external: bool | None = None) -> RenderedBody:
+        return render_body(
+            mail.body,
+            mail.id,
+            base_url=base,
+            external=not self.block_external_images if external is None else external,
+        )
