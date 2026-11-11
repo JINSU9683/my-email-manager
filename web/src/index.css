@@ -18,6 +18,16 @@ nav { display: flex; gap: 4px; flex: 1; }
 .tab.active { background: #e8efff; color: #3b6fe0; font-weight: 600; }
 .status { font-size: 0.85rem; color: #166534; }
 .status.bad { color: #b91c1c; }
+.health-status { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.health-badge { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 20px; cursor: pointer; padding: 5px 10px; }
+.health-badge.bad { background: #fef2f2; border-color: #fecaca; }
+.build-table-scroll { overflow-x: auto; }
+.build-table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: .88rem; }
+.build-table th, .build-table td { text-align: left; border-bottom: 1px solid #e5e7eb; padding: 8px; }
+.build-table thead { background: #f4f6fa; }
+.build-table th { white-space: nowrap; }
+#build-progress { scroll-margin-top: 20px; }
+.search-sort { display: flex; gap: 12px; align-items: center; margin: 16px 0; }
 main { max-width: 1100px; margin: 24px auto; padding: 0 24px; }
 .muted { color: #6b7280; }
 .error { color: #b91c1c; }

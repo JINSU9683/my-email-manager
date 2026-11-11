@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -17,7 +19,7 @@ from mailmgr.app.build.models import ModelDownloads
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.mailbox import mailbox_services
-from mailmgr.app.observability import ActivityMiddleware, log_server
+from mailmgr.app.observability import ActivityMiddleware, RecentErrors, log_server
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
@@ -36,10 +38,15 @@ def create_app(settings: Settings) -> FastAPI:
     worker = BuildWorker(settings)
     worker.runtime = search_runtime
     downloads = ModelDownloads()
+    errors = RecentErrors()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with RunLock(settings.data_dir), log_server(settings.data_dir), ExitStack() as cleanup:
+            for name in ("mailmgr", "uvicorn.error"):
+                target = logging.getLogger(name)
+                target.addHandler(errors)
+                cleanup.callback(target.removeHandler, errors)
             clean_office_temp(settings.data_dir)
             holder["store"] = app.state.store = open_store(settings.data_dir)
             cleanup.callback(holder["store"].close)
@@ -66,7 +73,45 @@ def create_app(settings: Settings) -> FastAPI:
 
     @api.get("/health")
     def health() -> dict[str, object]:
-        return {"status": "ok", "version": __version__, "search_warmup": search_runtime.warmup_status()}
+        with closing(Store(settings.data_dir)) as store, closing(store.reader()) as conn:
+            row = conn.execute(
+                "SELECT id,state,pause_reason FROM build"
+                " WHERE state IN ('running','queued','paused','failed')"
+                " ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1"
+                " WHEN 'queued' THEN 2 ELSE 3 END,id DESC LIMIT 1"
+            ).fetchone()
+            build = dict(row) if row else None
+            if build:
+                step = conn.execute(
+                    "SELECT s.kind,j.progress_done,j.progress_total FROM build_step s"
+                    " LEFT JOIN job j ON j.id=s.job_id WHERE s.build_id=?"
+                    " AND (j.state IS NULL OR j.state!='done') ORDER BY s.seq LIMIT 1",
+                    (build["id"],),
+                ).fetchone()
+                build.update(
+                    dict(step) if step else {"kind": None, "progress_done": 0, "progress_total": None}
+                )
+                activity = worker.activity_status()
+                seconds = activity["resume_in_seconds"] if build["pause_reason"] == "user_active" else 0
+                build["resume_in_seconds"] = seconds
+                build["resume_at"] = (
+                    (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat() if seconds else None
+                )
+            failure = conn.execute(
+                "SELECT COALESCE(finished_at,created_at) FROM build"
+                " WHERE state='failed' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        recent_error = errors.latest()
+        if failure and (recent_error is None or failure[0] > recent_error["time"]):
+            recent_error = {"time": failure[0], "summary": "적재 실행 실패"}
+        return {
+            "status": "ok",
+            "connected": True,
+            "version": __version__,
+            "recent_error": recent_error,
+            "search_warmup": search_runtime.warmup_status(),
+            "build": build,
+        }
 
     app.include_router(api)
     app.include_router(triage_router(lambda: holder["store"]))

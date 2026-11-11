@@ -6,8 +6,7 @@ import { MailViewer } from './viewer.tsx'
 import { SearchView } from './search.tsx'
 import { RulesView } from './rules.tsx'
 import { MailboxView } from './mailbox.tsx'
-
-type Health = { status: string; version: string }
+import { HealthBadge } from './health.tsx'
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
 const TABS = ['메일함', '검색', '판단함', '제외함', '등재 규칙', '초기 구축', '설정'] as const
@@ -25,7 +24,6 @@ export default function App() {
 function HomeApp() {
   const [setup, setSetup] = useState<Setup | null>(null)
   const loadSetup = async () => { setSetup(await request<Setup>('/setup')) }
-  const [health, setHealth] = useState<Health | null>(null)
   const [error, setError] = useState(false)
   const [chosenTab, setTab] = useState<Tab | null>(hashTab)
   const tab = chosenTab ?? (setup?.completed ? '메일함' : '초기 구축')
@@ -45,10 +43,6 @@ function HomeApp() {
     const sync = () => setTab(hashTab())
     window.addEventListener('hashchange', sync)
     void request<Setup>('/setup').then(setSetup).catch(() => setError(true))
-    fetch('/api/health')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
-      .then((data: Health) => setHealth(data))
-      .catch(() => setError(true))
     return () => window.removeEventListener('hashchange', sync)
   }, [])
 
@@ -68,11 +62,10 @@ function HomeApp() {
             </button>
           ))}
         </nav>
-        <span className={error ? 'status bad' : 'status'}>
-          {error ? '서버 연결 실패' : health ? `서버 연결됨 · v${health.version}` : '연결 확인 중'}
-        </span>
+        <HealthBadge onNavigate={() => { choose('설정'); window.setTimeout(() => document.getElementById('build-progress')?.scrollIntoView({ behavior: 'smooth' }), 0) }} />
       </header>
       <main className={tab === '메일함' ? 'mailbox-main' : undefined}>
+        {error && <p className="error" role="alert">초기 구축 상태를 읽지 못했습니다. 서버 연결을 확인하고 새로고침하세요.</p>}
         <h2>{tab === '초기 구축' && setup?.completed ? '메일 원천' : tab}</h2>
         {tab === '메일함' ? setup?.completed ? <MailboxView /> : <p className="muted">초기 구축을 마치면 메일함을 볼 수 있습니다.</p> : tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />

@@ -28,12 +28,200 @@ from mailmgr.app.viewer_api import make_router as viewer_router
 from mailmgr.core.llm import LlmGateway, LlmResult
 from mailmgr.core.store import Store
 from mailmgr.features.search.domain.query import TUNING
-from mailmgr.features.search.query import SearchService
+from mailmgr.features.search.query import SearchService, _Request
 
 from .conftest import FakeEmbedding, add_mail, indexer, run_index
 
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 WEB_DIST = Path(__file__).resolve().parents[3] / "web/dist"
+
+
+def screen_payload() -> dict:
+    return {
+        "items": [
+            {
+                "mail_id": mid,
+                "thread_id": None,
+                "subject": name,
+                "sender_name": None,
+                "sender_address": None,
+                "date": stamp,
+                "record_only": False,
+                "score": score,
+                "keyword_rank": keyword,
+                "semantic_rank": semantic,
+                "preview": {"text": name, "highlights": []},
+                "attachments": [],
+                "location": None,
+            }
+            for mid, name, stamp, score, keyword, semantic in [
+                (1, "종합 선두", "2026-06-01", 0.9, 3, 2),
+                (2, "키워드 선두", "2026-01-01", 0.7, 1, 3),
+                (3, "의미 선두", "2026-11-01", 0.5, 2, 1),
+            ]
+        ],
+        "page": 1,
+        "has_more": False,
+        "total": 3,
+        "rewrite": {"query": "예산", "variants": [], "filters": {}},
+        "filters": {},
+        "people": [],
+        "skipped": {},
+        "timings": {},
+    }
+
+
+def test_sort_without_request_stop_and_url(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    artifacts = WEB_DIST.parents[1] / ".pytest_cache/b-screens"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    with (
+        search_server(store, SearchService(FakeEmbedding()), monkeypatch) as origin,
+        sync_api.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        calls = []
+        pending = []
+
+        def first(route):
+            calls.append(route.request.url)
+            route.fulfill(json=screen_payload())
+
+        page.route("**/api/search", first)
+        page.route("**/api/search/enrich", lambda route: pending.append(route))
+        page.goto(origin + "/?sort=semantic#search")
+        page.get_by_role("textbox", name="찾을 메일").fill("예산")
+        page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+        sync_api.expect(page.locator(".search-group h3").first).to_have_text("의미 선두")
+        for sort, title in [
+            ("keyword", "키워드 선두"),
+            ("newest", "의미 선두"),
+            ("oldest", "키워드 선두"),
+            ("combined", "종합 선두"),
+        ]:
+            page.get_by_label("결과 정렬").select_option(sort)
+            sync_api.expect(page.locator(".search-group h3").first).to_have_text(title)
+            assert f"sort={sort}" in page.url
+        assert len(calls) == 1
+        page.get_by_label("결과 정렬").select_option("keyword")
+        pending[0].fulfill(json=screen_payload())
+        sync_api.expect(page.get_by_text("보강된 결과 0건 추가", exact=True)).to_be_visible()
+        sync_api.expect(page.locator(".search-group h3").first).to_have_text("키워드 선두")
+        page.screenshot(path=str(artifacts / "search-sorted.png"), full_page=True)
+        page.get_by_role("textbox", name="찾을 메일").fill("중지할 입력")
+        page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+        sync_api.expect(page.get_by_role("button", name="중지", exact=True)).to_be_visible()
+        page.get_by_role("button", name="중지", exact=True).click()
+        sync_api.expect(page.get_by_role("textbox", name="찾을 메일")).to_have_value("중지할 입력")
+        sync_api.expect(page.get_by_text("검색 결과 보강 중…", exact=True)).not_to_be_visible()
+        browser.close()
+
+
+def test_health_poll_priority_navigation_and_stage_table(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    artifacts = WEB_DIST.parents[1] / ".pytest_cache/b-screens"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    with (
+        search_server(store, SearchService(FakeEmbedding()), monkeypatch) as origin,
+        sync_api.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        state = {"status": "ok", "search_warmup": {"ready": True}, "build": None}
+        offline = False
+        health_status = 200
+
+        def health(route):
+            if offline:
+                route.abort("connectionrefused")
+            else:
+                route.fulfill(json=state, status=health_status)
+
+        page.route("**/api/health", health)
+        page.route(
+            "**/api/settings/mailbox", lambda route: route.fulfill(json={"show_interpretation_pending": True})
+        )
+        page.route(
+            "**/api/settings/viewer", lambda route: route.fulfill(json={"block_external_images": False})
+        )
+        page.route(
+            "**/api/settings/office",
+            lambda route: route.fulfill(
+                json={
+                    "enabled": False,
+                    "available": {"Word": True, "Excel": True, "PowerPoint": True},
+                    "pending": 0,
+                    "detected_types": {},
+                }
+            ),
+        )
+        page.route(
+            "**/api/builds/current",
+            lambda route: route.fulfill(
+                json={
+                    "items": [],
+                    "stages": [
+                        {
+                            "kind": kind,
+                            "state": "queued",
+                            "processed": 9,
+                            "cumulative": 12,
+                            "last_at": "2026-11-12",
+                            "error": None,
+                        }
+                        for kind in [
+                            "ingestion.normalize",
+                            "triage.classify",
+                            "attachments.extract",
+                            "attachments.office",
+                            "interpretation.recent",
+                            "ingestion.okf_render",
+                            "search.index",
+                        ]
+                    ],
+                    "recent_errors": [{"time": "2026-11-12", "summary": f"오류 {n}"} for n in range(20)],
+                }
+            ),
+        )
+        page.clock.install()
+        page.goto(origin + "/#search")
+        badge = page.get_by_role("button", name="정상 대기", exact=True)
+        sync_api.expect(badge).to_be_visible()
+        state["build"] = {"state": "running", "kind": "search.index", "progress_done": 3, "progress_total": 8}
+        page.clock.fast_forward(5000)
+        sync_api.expect(
+            page.get_by_role("button", name="적재 실행 중 · 검색 색인 · 3/8", exact=True)
+        ).to_be_visible()
+        state["build"].update(state="paused", pause_reason="user_active", resume_in_seconds=120)
+        page.clock.fast_forward(5000)
+        sync_api.expect(page.get_by_role("button", name="지금 재개", exact=True)).to_be_visible()
+        state["search_warmup"] = {"ready": False}
+        page.clock.fast_forward(5000)
+        sync_api.expect(page.get_by_role("button", name="검색 준비 중", exact=True)).to_be_visible()
+        state["recent_error"] = {"time": "2026-11-12", "summary": "서버 처리 중 오류 발생"}
+        page.clock.fast_forward(5000)
+        sync_api.expect(page.get_by_role("button", name="서버 오류 발생", exact=True)).to_be_visible()
+        state = {"status": "ok", "search_warmup": {"ready": True}, "build": None}
+        page.clock.fast_forward(5000)
+        sync_api.expect(page.get_by_role("button", name="정상 대기", exact=True)).to_be_visible()
+        health_status = 500
+        page.clock.fast_forward(5000)
+        sync_api.expect(page.get_by_role("button", name="서버 오류 발생", exact=True)).to_be_visible()
+        offline = True
+        page.clock.fast_forward(5000)
+        sync_api.expect(page.get_by_role("button", name="서버 연결 끊김", exact=True)).to_be_visible()
+        page.get_by_role("button", name="서버 연결 끊김", exact=True).click()
+        page.clock.run_for(500)
+        sync_api.expect(page.get_by_role("table", name="적재 단계 진행")).to_be_visible()
+        sync_api.expect(page.locator("#build-progress tbody tr")).to_have_count(7)
+        sync_api.expect(page.locator("#build-progress")).to_be_in_viewport()
+        assert page.locator("#build-progress tbody tr").count() == 7
+        assert page.locator(".recent-build-errors li").count() == 20
+        page.screenshot(path=str(artifacts / "health-build-table.png"), full_page=True)
+        browser.close()
 
 
 def test_first_results_enrichment_and_stale_responses(
@@ -102,6 +290,61 @@ def test_first_results_enrichment_and_stale_responses(
         assert page.locator(".search-group").count() == 2
         page.screenshot(path=str(tmp_path / "search-enriched.png"), full_page=True)
         browser.close()
+
+
+def test_new_search_aborts_http_and_server_stops_at_boundary(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    entered, release, cancelled = threading.Event(), threading.Event(), threading.Event()
+    vectors = []
+    keyword = _Request.keyword
+    vector = _Request.vector
+
+    def blocked_keyword(self: _Request, query: str) -> list[int]:
+        if query == "old":
+            entered.set()
+            release.wait(5)
+        return keyword(self, query)
+
+    def tracked_vector(self: _Request, query: str) -> list[int]:
+        vectors.append(query)
+        return vector(self, query)
+
+    class Service(SearchService):
+        def search(self, *args, **kwargs):
+            try:
+                return super().search(*args, **kwargs)
+            except InterruptedError:
+                cancelled.set()
+                raise
+
+    monkeypatch.setattr(_Request, "keyword", blocked_keyword)
+    monkeypatch.setattr(_Request, "vector", tracked_vector)
+    with (
+        search_server(store, Service(FakeEmbedding()), monkeypatch) as origin,
+        sync_api.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        failures = []
+        page.on("requestfailed", lambda req: failures.append(req.url))
+        try:
+            page.goto(origin + "/#search")
+            page.get_by_role("textbox", name="찾을 메일").fill("old")
+            page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+            assert entered.wait(2)
+            page.get_by_role("textbox", name="찾을 메일").fill("new")
+            page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+            sync_api.expect(page.get_by_text("검색어 · new · 0개 결과(스레드별)", exact=True)).to_be_visible()
+            page.wait_for_timeout(100)
+            release.set()
+            assert cancelled.wait(2)
+            assert "old" not in vectors
+            assert any(url.endswith("/api/search") for url in failures)
+        finally:
+            release.set()
+            browser.close()
 
 
 def test_setup_next_is_enabled_after_first_searchable_wave(

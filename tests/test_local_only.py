@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,10 @@ from mailmgr.app.server import create_app
 
 
 @pytest.fixture
-def client(tmp_path: Path) -> TestClient:
+def client(tmp_path: Path) -> Iterator[TestClient]:
     settings = Settings(port=8765, data_dir=tmp_path, web_dist=tmp_path / "no-web")
-    return TestClient(create_app(settings), base_url="http://127.0.0.1:8765")
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as value:
+        yield value
 
 
 def test_bind_host_is_loopback() -> None:
@@ -56,5 +58,5 @@ def test_cross_site_post_without_origin_is_rejected(client: TestClient) -> None:
 
 def test_dev_mode_allows_vite_origin(tmp_path: Path) -> None:
     settings = Settings(port=8765, data_dir=tmp_path, web_dist=tmp_path / "no-web", dev=True)
-    client = TestClient(create_app(settings), base_url="http://127.0.0.1:8765")
-    assert client.get("/api/health", headers={"Origin": "http://localhost:5173"}).status_code == 200
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/health", headers={"Origin": "http://localhost:5173"}).status_code == 200

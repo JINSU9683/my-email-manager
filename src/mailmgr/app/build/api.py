@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from mailmgr.app.build.runs import log_run
 from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.waves import pending_pipeline_count
-from mailmgr.app.build.worker import WAVE_SIZES, BuildWorker, enqueue, resume
+from mailmgr.app.build.worker import PIPELINE, WAVE_SIZES, BuildWorker, enqueue, resume
 from mailmgr.app.config import Settings
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import WINDOW_KEY, backlog, load_window
@@ -268,6 +269,58 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
         "office_pending": office_pending(store),
         "waves": _waves(store, row["kind"], row["state"], options, steps, remaining),
     }
+
+
+def stage_progress(conn: sqlite3.Connection, bid: int | None) -> list[dict[str, Any]]:
+    """물결을 일곱 단계로 합치고 전체 이력의 처리 수를 별도로 유지한다."""
+    build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+    rows = conn.execute(
+        "SELECT s.kind,s.build_id,j.state,j.progress_done,"
+        " COALESCE(j.finished_at,c.updated_at,j.started_at) AS last_at,"
+        " (j.error IS NOT NULL OR EXISTS(SELECT 1 FROM job_failure f"
+        " WHERE f.job_id=j.id AND f.resolved=0)) AS error"
+        " FROM build_step s LEFT JOIN job j ON j.id=s.job_id"
+        " LEFT JOIN job_checkpoint c ON c.job_id=j.id ORDER BY s.build_id,s.seq"
+    ).fetchall()
+    stages = []
+    for kind in PIPELINE:
+        kinds = {kind}
+        if kind == RECENT:
+            # 실패 재시도는 기존 파일·메일 해석 핸들러로 나누어 실행한다.
+            kinds.update((FILES, MAILS))
+        members = [r for r in rows if r["kind"] in kinds]
+        current = [r for r in members if r["build_id"] == bid]
+        states = [r["state"] for r in current]
+        state = "queued"
+        if build and build[0] not in {"done", "failed"}:
+            if any(r["error"] for r in current) or "failed" in states:
+                state = "failed"
+            elif "running" in states:
+                state = "running"
+            elif current and all(s == "done" for s in states):
+                state = "done"
+        stages.append(
+            {
+                "kind": kind,
+                "state": state,
+                "processed": sum(r["progress_done"] or 0 for r in current),
+                "cumulative": sum(r["progress_done"] or 0 for r in members),
+                "last_at": max((r["last_at"] for r in members if r["last_at"]), default=None),
+                "error": "처리 실패 · 최근 오류를 확인하세요" if any(r["error"] for r in current) else None,
+            }
+        )
+    return stages
+
+
+def recent_build_errors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in conn.execute(
+            "SELECT last_at AS time,'항목 처리 실패' AS summary FROM job_failure"
+            " UNION ALL SELECT COALESCE(finished_at,created_at),'적재 실행 실패' FROM build"
+            " WHERE error IS NOT NULL ORDER BY time DESC LIMIT 20"
+        )
+    ]
 
 
 def office_pending(store: Store) -> int:
@@ -679,6 +732,8 @@ def make_router(
         return {
             "current": items[0] if items else None,
             "items": items,
+            "stages": stage_progress(store.writer, items[0]["id"] if items else None),
+            "recent_errors": recent_build_errors(store.writer),
             "hourly_skipped": get_setting(store, "schedule.hourly_skipped"),
             "activity": get_worker().activity_status(),
         }

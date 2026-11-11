@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Callable
 from contextlib import closing
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from mailmgr.app.search_runtime import RERANKER_CHOICES, RERANKER_SETTING, SearchRuntime
@@ -69,15 +70,25 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
     store_dependency = Depends(session_store)
 
     @router.post("/search")
-    async def search(body: SearchInput) -> dict[str, Any]:
-        return await execute_search(body, enrich=False)
+    async def search(body: SearchInput, request: Request) -> dict[str, Any]:
+        return await execute_search(body, request, enrich=False)
 
     @router.post("/search/enrich")
-    async def enrich(body: SearchInput) -> dict[str, Any]:
-        return await execute_search(body, enrich=True)
+    async def enrich(body: SearchInput, request: Request) -> dict[str, Any]:
+        return await execute_search(body, request, enrich=True)
 
-    async def execute_search(body: SearchInput, *, enrich: bool) -> dict[str, Any]:
+    async def execute_search(body: SearchInput, request: Request, *, enrich: bool) -> dict[str, Any]:
         data_dir = get_store().data_dir
+        cancelled = threading.Event()
+
+        def check_cancel() -> None:
+            if cancelled.is_set():
+                raise InterruptedError("검색 중지")
+
+        async def disconnected() -> None:
+            while not await request.is_disconnected():
+                await asyncio.sleep(0.025)
+            cancelled.set()
 
         def execute() -> dict[str, Any]:
             store = Store(data_dir)
@@ -94,13 +105,27 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
                             attachments=body.attachments,
                             rewrite=enrich,
                             rerank=enrich,
+                            check_cancel=check_cancel,
                         )
+                    except InterruptedError as exc:
+                        raise HTTPException(499, "검색을 중지했습니다") from exc
                     except ValueError as exc:
                         raise HTTPException(422, "검색 입력을 확인하세요") from exc
             finally:
                 store.close()
 
-        return await asyncio.to_thread(execute)
+        task = asyncio.create_task(asyncio.to_thread(execute))
+        monitor = asyncio.create_task(disconnected())
+        try:
+            done, _ = await asyncio.wait((task, monitor), return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return task.result()
+            raise HTTPException(499, "검색을 중지했습니다")
+        finally:
+            cancelled.set()
+            monitor.cancel()
+            task.cancel()
+            await asyncio.gather(monitor, task, return_exceptions=True)
 
     @router.get("/search/settings")
     def search_settings(store: Store = store_dependency) -> dict[str, Any]:

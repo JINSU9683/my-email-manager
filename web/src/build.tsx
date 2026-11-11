@@ -11,15 +11,6 @@ type Candidate = { name: string; model: string; size: string; vram_gb: number; s
 type Download = { state: string; model: string | null; received_bytes: number; total_bytes: number; error?: string }
 type Source = { id: number; kind: string; display_name: string; path: string | null; status: string; mail_count: number; last_scan_at: string | null; folder_count: number; fallback: boolean }
 type Folder = { entry_id: string; store_id: string; path: string; name: string; count: number; depth: number; default: boolean; selectable: boolean; pst?: boolean }
-// 묶음 뒤 남은 수로 갱신한 전체·처리·잔여 수를 보이고, 셀 수 없는 단계는 처리 수만 보인다.
-function progressText(step: { state: string | null; progress_done: number | null; progress_total: number | null }) {
-  if (step.state == null) return ''
-  if (step.progress_total != null) {
-    const done = step.progress_done ?? 0
-    return ` · 처리 ${done.toLocaleString('ko-KR')} / 전체 ${step.progress_total.toLocaleString('ko-KR')} · 남은 ${(step.progress_total - done).toLocaleString('ko-KR')}`
-  }
-  return ` · ${step.progress_done ?? 0}건 처리`
-}
 
 function kindLabel(kind: string, url: string) {
   if (/^https?:\/\/(127\.0\.0\.1|localhost):11434/.test(url)) return 'Ollama(로컬)'
@@ -29,6 +20,7 @@ function kindLabel(kind: string, url: string) {
 type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
 type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[] }
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
+type StageProgress = { kind: string; state: string; processed: number; cumulative: number; last_at: string | null; error: string | null }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
 const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
 const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback: '대체 PST', skipped: '건너뜀', failed: '동기화 실패', pst: '대기 PST 읽기', locked: 'Outlook이 사용 중 · 야간에 다시 시도' }
@@ -281,14 +273,15 @@ function expanded(build: Build, index: number) {
 }
 
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
-  const { data, error, refresh } = useRemote<{ items: Build[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
+  const { data, error, refresh } = useRemote<{ items: Build[]; stages?: StageProgress[]; recent_errors?: { time: string; summary: string }[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
-  const active = data?.items.some((b) => ['queued', 'running'].includes(b.state))
+  const pollingMs = data?.items.some(build => ['queued', 'running'].includes(build.state)) ? 1000 : 5000
   const older = data?.items.filter((build, index) => !expanded(build, index)) ?? []
   useEffect(() => {
-    if (active) { const timer = window.setInterval(() => void refresh(), 1000); return () => window.clearInterval(timer) }
-  }, [active, refresh])
+    const timer = window.setInterval(() => void refresh(), pollingMs)
+    return () => window.clearInterval(timer)
+  }, [refresh, pollingMs])
   useEffect(() => { if (data?.items.some((b) => b.kind === 'initial' && (b.state === 'done' || b.usable))) onDone?.() }, [data, onDone])
   useEffect(() => { if (data?.items.some((b) => b.kind === 'initial')) onStarted?.() }, [data, onStarted])
   useEffect(() => { if (data) void onUpdate?.() }, [data, onUpdate])
@@ -297,7 +290,11 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     try { await request(url, body); await refresh() } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <section className="card"><h3>적재 및 검색 색인 진행</h3>
+  return <section id="build-progress" className="card"><h3>적재 및 검색 색인 진행</h3>
+    <div className="build-table-scroll"><table aria-label="적재 단계 진행" className="build-table"><thead><tr><th>단계</th><th>상태</th><th>이번 빌드 처리 수</th><th>누적 처리 수</th><th>마지막 실행 시각</th><th>오류</th></tr></thead>
+      <tbody>{data?.stages?.map(stage => <tr key={stage.kind}><th scope="row">{STAGE[stage.kind] ?? stage.kind}</th><td>{({ queued: '대기', running: '진행', done: '완료', failed: '오류' } as Record<string, string>)[stage.state] ?? '대기'}</td><td>{stage.processed.toLocaleString('ko-KR')}</td><td>{stage.cumulative.toLocaleString('ko-KR')}</td><td>{stage.last_at ? date(stage.last_at) : '아직 실행하지 않음'}</td><td>{stage.error ?? '—'}</td></tr>)}</tbody>
+    </table></div>
+    <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
     {initial && <p>원본을 모두 가져온 뒤 최신 메일 200통(배치 1개)만 검색까지 준비하고 초기 적재를 마칩니다. 나머지 메일은 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 처리합니다. 해석은 해석 시간대(기본 02:00~07:00)에 진행합니다.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
@@ -310,7 +307,8 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
       <p role="status">Office로 열 문서 {(build.office_pending ?? 0).toLocaleString('ko-KR')}개</p>
       {build.usable && <p role="status">바로 쓸 수 있음 · 최근 {build.searchable_mails ?? 0}통 검색 가능{build.state !== 'done' ? ` · 나머지 ${build.remaining_mails ?? 0}통 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '적재 실패 · 재개 필요' : '배경에서 적재 중'}` : build.kind === 'initial' && (build.remaining_mails ?? 0) > 0 ? ` · 나머지 ${build.remaining_mails}통은 다음 정기 실행에서 이어서 처리` : ''}</p>}
       {build.stage_totals && <p className="muted">단계별 누적 처리: {Object.entries(build.stage_totals).map(([kind, count]) => `${STAGE[kind] ?? kind} ${count}건`).join(' · ')}</p>}
-      {build.error && <p className="error">{build.error}</p>}<ol className="build-steps">{build.steps.map((step) => <li key={step.id}><span>{STAGE[step.kind] ?? step.kind}{step.wave != null && ` / ${step.wave}`}{step.source_name ? ` · ${step.source_name}` : ''}</span><span>{step.result.deferred ? '미룸' : step.result.path === 'locked' ? '건너뜀' : step.state ? STATE[step.state] : '대기'}{step.result.path && ` · ${RUN_RESULT[step.result.path] ?? step.result.path}`}{progressText(step)}{step.result.remaining_mails != null && ` · 해석 남음 ${step.result.remaining_mails}통`}{step.result.elapsed_seconds != null && ` · ${Math.round(step.result.elapsed_seconds)}초`} · 실패 {step.failures}</span>{step.progress_total != null && step.progress_total > 0 && <progress value={step.progress_done ?? 0} max={step.progress_total} />}</li>)}</ol>
+      {build.error && <p className="error">{build.error}</p>}
+      {build.steps.filter(step => step.result.path).map(step => <p key={step.id} className="muted">{STAGE[step.kind] ?? step.kind} · {RUN_RESULT[step.result.path ?? ''] ?? step.result.path}{step.source_name && ` · ${step.source_name}`}</p>)}
       {build.pausing && ['queued', 'running'].includes(build.state) && <p className="hint" role="status">처리 중인 메일·파일 한 건을 마치면 멈춥니다. 잠시만 기다려 주세요.</p>}<div className="actions">{['queued', 'running'].includes(build.state) && <button disabled={pending || build.pausing} onClick={() => void act(`/builds/${build.id}/pause`, {})}>{build.pausing ? '일시정지하는 중…' : '일시정지'}</button>}{['paused', 'failed'].includes(build.state) && <button disabled={pending} onClick={() => void act(`/builds/${build.id}/resume`, {})}>{build.state === 'failed' ? '실패 단계부터 다시 시도' : '재개'}</button>}</div>
       {build.steps.some((s) => s.failures > 0) && <Failures key={`${build.id}-${build.steps.reduce((n, s) => n + s.failures, 0)}`} build={build} onChange={refresh} />}
     </div>)}
@@ -358,7 +356,7 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><MailboxSettings /><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details><BuildProgress key={buildRevision} /></>
+  return <><BuildProgress key={buildRevision} /><MailboxSettings /><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>
 }
 
 function GpuSettings() {

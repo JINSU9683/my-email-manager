@@ -35,7 +35,7 @@ from mailmgr.features.search.service import ChunkTextCache, StaleChunk, _file_ra
 RewriteCall = Callable[[str, date], str]
 
 
-def _bounded(call: Callable[[], str], seconds: float) -> str:
+def _bounded(call: Callable[[], str], seconds: float, check_cancel: Callable[[], None]) -> str:
     # 호출자는 자기 연결을 연다. 요청 연결을 시간 초과 뒤의 스레드에 넘기지 않는다.
     future: Future[str] = Future()
 
@@ -46,7 +46,17 @@ def _bounded(call: Callable[[], str], seconds: float) -> str:
             future.set_exception(exc)
 
     Thread(target=run, name="mailmgr-query-rewrite", daemon=True).start()
-    return future.result(timeout=seconds)
+    deadline = perf_counter() + seconds
+    while True:
+        check_cancel()
+        remaining = deadline - perf_counter()
+        if remaining <= 0:
+            raise TimeoutError()
+        try:
+            return future.result(timeout=min(0.05, remaining))
+        except TimeoutError:
+            if future.done():
+                raise
 
 
 _VECTOR_BASE = (
@@ -97,7 +107,10 @@ class SearchService:
         rewrite: bool = True,
         rerank: bool = True,
         attachments: bool = True,
+        check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        check = check_cancel or (lambda: None)
+        check()
         question = question.strip()
         if (
             not question
@@ -118,10 +131,12 @@ class SearchService:
         elif rewrite and self.rewrite_call is not None:
             try:
                 today = self.today()
-                raw = _bounded(lambda: self.rewrite_call(question, today), self.tuning.rewrite_timeout)  # type: ignore[misc]
+                raw = _bounded(lambda: self.rewrite_call(question, today), self.tuning.rewrite_timeout, check)  # type: ignore[misc]
                 transformed = parse_rewrite(raw, question, today=today)
                 if transformed == Rewrite(question):
                     skipped["rewrite"] = "질의 변환 생략: 유효한 변환 없음"
+            except InterruptedError:
+                raise
             except TimeoutError:
                 skipped["rewrite"] = "질의 변환 생략: 시간 초과"
             except Exception:
@@ -129,20 +144,31 @@ class SearchService:
         elif rewrite:
             skipped["rewrite"] = "질의 변환 생략: 모델 없음"
         timings["rewrite"] = perf_counter() - tick
+        check()
         effective = parse_filters(filters) if filters is not None else transformed.filters
         resolved = self._resolve_people(conn, effective)
         request = _Request(self, conn, effective, resolved, attachments=attachments)
         lists: list[tuple[list[int], float]] = []
+        keyword_ranks: dict[int, int] = {}
+        semantic_ranks: dict[int, int] = {}
         for index, query in enumerate((transformed.query, *transformed.variants)):
             weight = 1.0 if index == 0 else self.tuning.variant_weight
             if mode != "vector":
                 tick = perf_counter()
-                lists.append((request.keyword(query), weight * self.tuning.keyword_weight))
+                matches = request.keyword(query)
+                lists.append((matches, weight * self.tuning.keyword_weight))
+                for rank, mid in enumerate(matches, 1):
+                    keyword_ranks[mid] = min(keyword_ranks.get(mid, rank), rank)
                 timings["keyword"] += perf_counter() - tick
+                check()
             if mode != "keyword":
                 tick = perf_counter()
-                lists.append((request.vector(query), weight * self.tuning.vector_weight))
+                matches = request.vector(query)
+                lists.append((matches, weight * self.tuning.vector_weight))
+                for rank, mid in enumerate(matches, 1):
+                    semantic_ranks[mid] = min(semantic_ranks.get(mid, rank), rank)
                 timings["vector"] += perf_counter() - tick
+                check()
         tick = perf_counter()
         fused = rrf(lists, self.tuning)[: self.tuning.result_limit]
         scores = dict(fused)
@@ -151,6 +177,7 @@ class SearchService:
         tick = perf_counter()
         extra = request.expand(ranking, transformed.query) if mode == "hybrid" else []
         timings["expansion"] = perf_counter() - tick
+        check()
         unranked = [*ranking, *extra][: self.tuning.result_limit]
         tick = perf_counter()
         if rerank and self.reranker is not None and unranked:
@@ -178,6 +205,7 @@ class SearchService:
             # 리랭커를 꺼 둔 것(None)은 생략이 아니므로 표시하지 않는다.
             skipped["reranker"] = "리랭커 생략: 후보 없음"
         timings["reranker"] = perf_counter() - tick
+        check()
         tick = perf_counter()
         # 쪽 밖의 메일은 정렬·접기에 필요한 머리글만 읽는다.
         folded = fold_threads(
@@ -191,20 +219,21 @@ class SearchService:
         page_items = []
         for group in folded[offset : offset + self.tuning.page_size]:
             mid = int(str(group["mail_id"]))
-            item = request.item(mid, scores.get(mid, 0.0), transformed.query)
+
+            def present(mid: int) -> dict[str, Any]:
+                hit = request.item(mid, scores.get(mid, 0.0), transformed.query)
+                hit["keyword_rank"] = keyword_ranks.get(mid)
+                hit["semantic_rank"] = semantic_ranks.get(mid)
+                return hit
+
+            item = present(mid)
             children = group["thread_matches"]
             item["thread_matches"] = (
-                [
-                    request.item(
-                        int(child["mail_id"]), scores.get(int(child["mail_id"]), 0.0), transformed.query
-                    )
-                    for child in children
-                ]
-                if isinstance(children, list)
-                else []
+                [present(int(child["mail_id"])) for child in children] if isinstance(children, list) else []
             )
             item["more_in_thread"] = group["more_in_thread"]
             page_items.append(item)
+        check()
         timings["presentation"] = perf_counter() - tick
         timings["total"] = perf_counter() - started
         return {

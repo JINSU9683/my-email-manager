@@ -10,6 +10,7 @@ type Hit = {
   preview: { text: string; highlights: [number, number][] }
   attachments: string[]; location: { id?: number; stale?: boolean } | null
   thread_matches?: Hit[]; more_in_thread?: number
+  score?: number; keyword_rank?: number | null; semantic_rank?: number | null
 }
 type Result = {
   items: Hit[]; page: number; has_more: boolean; total: number; rewrite: Rewrite; filters: Filters
@@ -20,6 +21,28 @@ type Result = {
 const STAGES: Record<string, string> = {
   rewrite: '질의 변환', keyword: '키워드', vector: '의미 검색', fusion: '결합',
   expansion: '확장', reranker: '리랭커', presentation: '결과 정리', total: '전체',
+}
+
+const SORTS = { combined: '종합', keyword: '키워드 일치', semantic: '의미 유사도', newest: '최신순', oldest: '오래된순' } as const
+type Sort = keyof typeof SORTS
+function sorted(items: Hit[], sort: Sort): Hit[] {
+  const compare = (a: Hit, b: Hit) => {
+    if (sort === 'keyword' || sort === 'semantic') {
+      const field = sort === 'keyword' ? 'keyword_rank' : 'semantic_rank'
+      return (a[field] ?? Infinity) - (b[field] ?? Infinity) || (b.score ?? 0) - (a.score ?? 0) || a.mail_id - b.mail_id
+    }
+    if (sort === 'newest' || sort === 'oldest') {
+      if (!a.date || !b.date) return a.date ? -1 : b.date ? 1 : a.mail_id - b.mail_id
+      const order = new Date(a.date).getTime() - new Date(b.date).getTime()
+      return (sort === 'newest' ? -order : order) || a.mail_id - b.mail_id
+    }
+    return (b.score ?? 0) - (a.score ?? 0) || a.mail_id - b.mail_id
+  }
+  // 정렬 기준에 맞는 메일을 스레드 대표로 삼아 접힌 결과도 같은 기준을 따른다.
+  return items.map(hit => {
+    const members = [hit, ...(hit.thread_matches ?? [])].sort(compare)
+    return { ...members[0], thread_matches: members.slice(1), more_in_thread: members.length - 1 }
+  }).sort(compare)
 }
 
 function Highlight({ text, ranges }: { text: string; ranges: [number, number][] }) {
@@ -54,6 +77,10 @@ function MailResult({ hit }: { hit: Hit }) {
 }
 
 export function SearchView() {
+  const [sort, setSort] = useState<Sort>(() => {
+    const value = new URLSearchParams(window.location.search).get('sort')
+    return value && value in SORTS ? value as Sort : 'combined'
+  })
   const [question, setQuestion] = useState(new URLSearchParams(window.location.search).get('q') ?? '')
   const [submitted, setSubmitted] = useState('')
   const [result, setResult] = useState<Result | null>(null)
@@ -71,6 +98,10 @@ export function SearchView() {
   const sequence = useRef(0)
   const controller = useRef<AbortController | null>(null)
   useEffect(() => () => { sequence.current++; controller.current?.abort() }, [])
+  const stop = () => {
+    sequence.current++; controller.current?.abort(); controller.current = null
+    setBusy(false); setEnriching(false); setAdded(null)
+  }
 
   const search = async (filters?: Filters, page = 1, reuse = true, inFiles = attachments) => {
     const text = reuse && result ? submitted : question.trim()
@@ -79,7 +110,11 @@ export function SearchView() {
     controller.current?.abort()
     const pending = new AbortController()
     controller.current = pending
+    const url = new URL(window.location.href)
+    url.searchParams.set('q', text); url.searchParams.set('sort', sort)
+    window.history.replaceState(null, '', url)
     setBusy(true); setError(''); setEnriching(false); setAdded(null)
+    if (!reuse && page === 1) setResult(null)
     try {
       const payload = {
         question: text, page, attachments: inFiles, ...(filters !== undefined ? { filters } : {}),
@@ -108,8 +143,9 @@ export function SearchView() {
             if (!previous) groups.set(key, hit)
             else {
               const members = new Map([previous, ...(previous.thread_matches ?? []), hit, ...(hit.thread_matches ?? [])].map(member => [member.mail_id, member]))
-              members.delete(previous.mail_id)
-              groups.set(key, { ...previous, thread_matches: [...members.values()], more_in_thread: members.size })
+              const representative = members.get(hit.mail_id) ?? hit
+              members.delete(hit.mail_id)
+              groups.set(key, { ...representative, thread_matches: [...members.values()], more_in_thread: members.size })
             }
           }
           setResult({ ...extra, items: [...groups.values()], total: Math.max(extra.total, groups.size) })
@@ -143,6 +179,7 @@ export function SearchView() {
         if (result) void search(result.filters, 1, true, value)
       }} />첨부 안에서도 찾기</label>
       <button disabled={!question.trim()}>검색</button>
+      {(busy || enriching) && <button type="button" onClick={stop}>중지</button>}
     </form>
     {result && <div className="filter-chips" aria-label="검색 필터">
       {(result.filters.from || result.filters.to) && <FilterChip label="기간" disabled={busy}
@@ -171,10 +208,17 @@ export function SearchView() {
     {added !== null && <p role="status">보강된 결과 {added}건 추가</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {result && <>
+      <label className="search-sort">결과 정렬<select value={sort} onChange={e => {
+        const value = e.target.value as Sort
+        setSort(value)
+        const url = new URL(window.location.href)
+        url.searchParams.set('sort', value)
+        window.history.replaceState(null, '', url)
+      }}>{Object.entries(SORTS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
       <p className="muted">검색어 · {result.rewrite.query} · {result.total}개 결과(스레드별)</p>
       {Object.entries(result.skipped).map(([stage, reason]) => <p className="hint" key={stage}>{reason}</p>)}
       {!result.items.length && !busy && <p role="status">맞는 메일이 없습니다. 검색어를 바꾸거나 기간·사람 필터를 줄여 보세요.</p>}
-      {result.items.map((hit) => <article className="card search-group" key={hit.mail_id}>
+      {sorted(result.items, sort).map((hit) => <article className="card search-group" key={hit.mail_id}>
         <MailResult hit={hit} />
         {!!hit.more_in_thread && <div className="actions"><button aria-expanded={expanded.includes(hit.mail_id)} disabled={busy} onClick={() => setExpanded(expanded.includes(hit.mail_id) ? expanded.filter((id) => id !== hit.mail_id) : [...expanded, hit.mail_id])}>
           {expanded.includes(hit.mail_id) ? '스레드 접기' : `이 스레드에서 ${hit.more_in_thread}통 더`}

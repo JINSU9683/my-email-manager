@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from logging.handlers import TimedRotatingFileHandler
@@ -14,8 +16,26 @@ from typing import Any
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mailmgr.app.build.worker import BuildWorker
+from mailmgr.core.store import now_utc
 
 logger = logging.getLogger(__name__)
+
+
+class RecentErrors(logging.Handler):
+    """화면에는 원문·예외 문자열 대신 고정 요약만 전달한다."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+        self.items: deque[dict[str, str]] = deque(maxlen=20)
+        self.guard = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with self.guard:
+            self.items.append({"time": now_utc(), "summary": "서버 처리 중 오류 발생"})
+
+    def latest(self) -> dict[str, str] | None:
+        with self.guard:
+            return dict(self.items[-1]) if self.items else None
 
 
 class OncePerFile(logging.Filter):

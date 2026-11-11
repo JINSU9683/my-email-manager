@@ -1,7 +1,7 @@
 """검색 저장소 교체 경계. 결과는 API와 평가가 공유하는 메일 단위 계약이다."""
 
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 
@@ -17,4 +17,5 @@ class SearchPort(Protocol):
         mode: str = "hybrid",
         rewrite: bool = True,
         rerank: bool = True,
+        check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, Any]: ...
