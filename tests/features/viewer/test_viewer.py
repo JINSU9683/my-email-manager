@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import struct
 from collections.abc import Iterator
@@ -459,6 +460,71 @@ def test_sample_copy_all_original_mails_render(tmp_path: Path) -> None:
                 assert reader.file(mid, image.blob_hash) is not None
     finally:
         store.close()
+
+
+def test_sample_copy_mailbox_and_viewer_under_active_build(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.build.worker import enqueue
+    from mailmgr.app.config import Settings
+    from mailmgr.app.server import create_app
+    from mailmgr.core.jobs import BatchContext, BatchResult
+    from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
+
+    if not SAMPLE_PST.is_file():
+        pytest.skip("샘플 배포본 없음")
+    pst = tmp_path / "stability-copy.pst"
+    shutil.copyfile(SAMPLE_PST, pst)
+    data = tmp_path / "stability-data"
+    store = open_store(data)
+    source = register_pst(store.writer, pst)
+    capture = PstCaptureJob(store.blobs, batch_size=2)
+    runner = JobRunner(store, {PST_CAPTURE: capture, NORMALIZE: NormalizeJob(store.blobs, batch_size=1)})
+    assert runner.run(runner.submit(PST_CAPTURE, {"source_id": source}), max_batches=1) in {
+        JobState.RUNNING,
+        JobState.DONE,
+    }
+    capture.close()
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    with store.batch() as conn:
+        conn.execute("INSERT INTO triage_override SELECT id,'indexed','now' FROM mail")
+    mid = store.writer.execute("SELECT id FROM mail WHERE is_restored=0 ORDER BY id LIMIT 1").fetchone()[0]
+    store.close()
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowBuild:
+        kind = "slow"
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            ctx.conn.execute("INSERT INTO setting VALUES('sample-build','true')")
+            entered.set()
+            assert release.wait(10)
+            return BatchResult(None, 1, True)
+
+    app = create_app(Settings(data_dir=data))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        worker = app.state.worker
+        worker.factory = lambda *_: {"slow": SlowBuild()}
+        worker.execute(lambda own: enqueue(own, "retry", steps=[("slow", {})])).result(2)
+        worker.wake()
+        try:
+            assert entered.wait(5)
+            started = time.monotonic()
+            listed = client.get("/api/mailbox")
+            mailbox_seconds = time.monotonic() - started
+            started = time.monotonic()
+            opened = client.get(f"/api/mails/{mid}/body")
+            viewer_seconds = time.monotonic() - started
+            assert listed.status_code == opened.status_code == 200
+            assert listed.json()["items"]
+            assert mailbox_seconds < 3 and viewer_seconds < 3
+            (tmp_path / "sample-response-times.json").write_text(
+                json.dumps({"mailbox": mailbox_seconds, "viewer": viewer_seconds}), encoding="utf-8"
+            )
+        finally:
+            release.set()
 
 
 def test_rtf_merged_cells_become_colspan_and_rowspan() -> None:

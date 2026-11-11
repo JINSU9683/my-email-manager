@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from datetime import date
-from threading import RLock
+from threading import Event, RLock, Thread
+from time import monotonic, sleep
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -14,9 +16,17 @@ from mailmgr.app.config import Settings
 from mailmgr.app.gpu import GpuMonitor
 from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.jobs import GpuLease
-from mailmgr.core.llm import DataClass, LlmGateway, WindowsCredentialStore, load_endpoint
+from mailmgr.core.llm import (
+    DataClass,
+    LlmGateway,
+    LlmResult,
+    WindowsCredentialStore,
+    load_endpoint,
+    load_stage,
+)
 from mailmgr.core.store import Store
-from mailmgr.features.interpretation.adapters.ollama import unload_all
+from mailmgr.features.interpretation.adapters.ollama import unload_all, warm
+from mailmgr.features.search.adapters.kiwi import default_tokenizer
 from mailmgr.features.search.adapters.reranker import LocalReranker
 from mailmgr.features.search.domain.query import rewrite_prompt, tuning_summary
 from mailmgr.features.search.evaluation import run_evaluation
@@ -52,6 +62,69 @@ class SearchRuntime:
             checker=self._gpu_monitor.check,
         )
         self._guard = RLock()
+        self._warmup_guard = RLock()
+        self._warmup = {"embedding": "pending", "rewrite": "pending"}
+        self._warmup_thread: Thread | None = None
+        self._closing = Event()
+
+    def warmup_status(self) -> dict[str, object]:
+        with self._warmup_guard:
+            return {
+                "ready": all(
+                    value in {"ready", "unconfigured", "external"} for value in self._warmup.values()
+                ),
+                **self._warmup,
+            }
+
+    def start_warmup(self) -> None:
+        self._warmup_thread = Thread(target=self._prepare_search, name="mailmgr-search-warmup", daemon=True)
+        self._warmup_thread.start()
+
+    def _prepare_search(self) -> None:
+        from mailmgr.app.build.models import cached_model
+
+        store = Store(self.settings.data_dir)
+        try:
+            conn = store.writer
+            self.configure(conn)
+            configured = conn.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
+            tested = conn.execute("SELECT value FROM setting WHERE key='setup.ollama_tested'").fetchone()
+            for component in ("embedding", "rewrite"):
+                if self._closing.is_set():
+                    return
+                try:
+                    if component == "embedding":
+                        state = "unconfigured"
+                        if configured:
+                            if not cached_model(self.embedding.model_name):
+                                state = "not_cached"
+                            else:
+                                self.embedding.encode_query("검색 준비", prefer_cpu=True)
+                                default_tokenizer()("검색 준비")
+                                state = "ready"
+                    else:
+                        stage = load_stage(conn, QUERY_REWRITE_STAGE)
+                        if stage.endpoint != "ollama":
+                            state = "external"
+                        elif not tested or json.loads(tested[0]) is not True:
+                            state = "unconfigured"
+                        else:
+                            endpoint = load_endpoint(conn, stage.endpoint)
+                            state = "pending"
+                            while not self._closing.is_set():
+                                with self.lease.query_use(stage.model) as available:
+                                    if available:
+                                        state = "ready" if warm(endpoint.base_url, stage.model) else "failed"
+                                        break
+                                self._closing.wait(0.1)
+                    with self._warmup_guard:
+                        self._warmup[component] = state
+                except Exception:
+                    with self._warmup_guard:
+                        self._warmup[component] = "failed"
+                    logging.getLogger(__name__).exception("", extra={"safe_event": "search_warmup_exception"})
+        finally:
+            store.close()
 
     def _unload_ollama(self) -> None:
         store = Store(self.settings.data_dir)
@@ -87,12 +160,28 @@ class SearchRuntime:
         store = Store(self.settings.data_dir)
         try:
             llm = LlmGateway(WindowsCredentialStore(), self.settings.data_dir / "logs")
-            result = llm.invoke(
-                store.writer,
-                QUERY_REWRITE_STAGE,
-                [SystemMessage(rewrite_prompt(today)), HumanMessage(question)],
-                DataClass.COMPANY_MAIL,
-            )
+            stage = load_stage(store.writer, QUERY_REWRITE_STAGE)
+
+            def invoke() -> LlmResult:
+                return llm.invoke(
+                    store.writer,
+                    QUERY_REWRITE_STAGE,
+                    [SystemMessage(rewrite_prompt(today)), HumanMessage(question)],
+                    DataClass.COMPANY_MAIL,
+                )
+
+            if stage.endpoint == "ollama":
+                deadline = monotonic() + 5
+                while True:
+                    with self.lease.query_use(stage.model) as available:
+                        if available:
+                            result = invoke()
+                            break
+                    if monotonic() >= deadline or self._closing.is_set():
+                        raise TimeoutError("검색 모델 준비 대기 시간 초과")
+                    sleep(0.05)
+            else:
+                result = invoke()
             if result.status != "done":
                 raise ValueError("질의 변환 실패")
             return result.text
@@ -106,11 +195,15 @@ class SearchRuntime:
 
     def release_build(self) -> None:
         for user in ("embedding", "ollama"):
-            self.lease.release(user)
+            self.lease.release_background(user)
 
     def close(self) -> None:
+        self._closing.set()
+        if self._warmup_thread is not None:
+            self._warmup_thread.join(timeout=1)
         self.lease.release("reranker")
-        self.release_build()
+        self.lease.release("embedding")
+        self.lease.release("ollama")
 
     def configuration(self, conn: sqlite3.Connection) -> dict[str, object]:
         stage = conn.execute("SELECT * FROM llm_stage WHERE stage=?", (QUERY_REWRITE_STAGE,)).fetchone()

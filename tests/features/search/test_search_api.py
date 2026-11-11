@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,9 +12,89 @@ from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.server import create_app
 from mailmgr.core.store import Store
+from mailmgr.features.search.domain.query import TUNING
 from mailmgr.features.search.query import SearchService
 
 from .conftest import FakeEmbedding, add_mail, indexer, run_index
+
+
+def test_index_embedding_does_not_hold_writer_lock(store: Store) -> None:
+    class ConcurrentEmbedding(FakeEmbedding):
+        def encode_documents(self, texts):
+            other = Store(store.data_dir)
+            try:
+                other.writer.execute("PRAGMA busy_timeout=50")
+                with other.batch() as conn:
+                    conn.execute("INSERT OR REPLACE INTO setting VALUES('concurrent-index','true')")
+            finally:
+                other.close()
+            return super().encode_documents(texts)
+
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    run_index(indexer(store, ConcurrentEmbedding())[0])
+    assert (
+        store.writer.execute("SELECT value FROM setting WHERE key='concurrent-index'").fetchone()[0] == "true"
+    )
+
+
+def test_first_results_do_not_wait_for_rewrite(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked = threading.Event()
+    started_rewrite = threading.Event()
+
+    def rewrite(*_: object) -> str:
+        started_rewrite.set()
+        assert blocked.wait(5)
+        return '{"query":"예산","filters":{"people":["홍길동"]}}'
+
+    with store.batch() as conn:
+        add_mail(conn, 1, body="예산 프로젝트 검토 결과입니다.")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake, rewrite_call=rewrite)
+    monkeypatch.setattr(SearchRuntime, "service", lambda self, conn: service)
+    app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        started = time.monotonic()
+        first = client.post("/api/search", json={"question": "예산"})
+        assert time.monotonic() - started < 2
+        assert first.json()["items"][0]["mail_id"] == 1
+        assert not started_rewrite.is_set()
+        blocked.set()
+        enriched = client.post("/api/search/enrich", json={"question": "예산"})
+        assert enriched.status_code == 200 and started_rewrite.is_set()
+        assert enriched.json()["filters"]["people"] == ["홍길동"]
+
+
+def test_rewrite_timeout_does_not_remove_first_results(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+
+    def rewrite(*_: object) -> str:
+        release.wait(3)
+        raise TimeoutError()
+
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake, rewrite_call=rewrite, tuning=replace(TUNING, rewrite_timeout=0.02))
+    monkeypatch.setattr(SearchRuntime, "service", lambda self, conn: service)
+    with TestClient(
+        create_app(Settings(data_dir=store.data_dir)), base_url="http://127.0.0.1:8765"
+    ) as client:
+        try:
+            started = time.monotonic()
+            first = client.post("/api/search", json={"question": "예산"}).json()
+            assert time.monotonic() - started < 2 and first["items"]
+            extra = client.post("/api/search/enrich", json={"question": "예산"}).json()
+            assert extra["mail_ids"] == first["mail_ids"]
+            assert "시간 초과" in extra["skipped"]["rewrite"]
+        finally:
+            release.set()
 
 
 def test_search_api_contract_and_security(

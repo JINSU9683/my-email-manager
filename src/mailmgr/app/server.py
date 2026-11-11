@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -17,6 +17,7 @@ from mailmgr.app.build.models import ModelDownloads
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.mailbox import mailbox_services
+from mailmgr.app.observability import ActivityMiddleware, log_server
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
@@ -29,8 +30,7 @@ from mailmgr.features.triage.api import make_router as triage_router
 
 
 def create_app(settings: Settings) -> FastAPI:
-    # SQLite 연결은 만든 스레드에서만 쓸 수 있다. 저장소는 이벤트 루프 스레드에서 열고, 저장소를 쓰는
-    # 엔드포인트는 async로 둬 같은 스레드에서 돈다(1인용이라 짧은 쓰기가 루프를 잠깐 막아도 괜찮다).
+    # 제어 API의 연결은 루프 소유, 무거운 조회는 요청 스레드에서 별도 연결을 연다.
     holder: dict[str, Store] = {}
     search_runtime = SearchRuntime(settings)
     worker = BuildWorker(settings)
@@ -39,16 +39,19 @@ def create_app(settings: Settings) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        with RunLock(settings.data_dir):
+        with RunLock(settings.data_dir), log_server(settings.data_dir), ExitStack() as cleanup:
             clean_office_temp(settings.data_dir)
             holder["store"] = app.state.store = open_store(settings.data_dir)
+            cleanup.callback(holder["store"].close)
+            cleanup.callback(search_runtime.close)
+            app.state.worker = worker
             worker.start()
+            cleanup.callback(worker.close)
+            search_runtime.start_warmup()
             try:
                 yield
             finally:
-                worker.close()
-                search_runtime.close()
-                holder.pop("store").close()
+                holder.pop("store")
 
     app = FastAPI(
         title="mailmgr",
@@ -62,8 +65,8 @@ def create_app(settings: Settings) -> FastAPI:
     api = APIRouter(prefix="/api")
 
     @api.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
+    def health() -> dict[str, object]:
+        return {"status": "ok", "version": __version__, "search_warmup": search_runtime.warmup_status()}
 
     app.include_router(api)
     app.include_router(triage_router(lambda: holder["store"]))
@@ -95,6 +98,7 @@ def create_app(settings: Settings) -> FastAPI:
 
         app.mount("/", StaticFiles(directory=settings.web_dist, html=True), name="web")
 
+    app.add_middleware(ActivityMiddleware, worker=worker)
     app.add_middleware(
         LocalOnlyMiddleware,
         allowed_hosts=settings.allowed_hosts,

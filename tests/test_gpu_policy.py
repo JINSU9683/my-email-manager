@@ -145,7 +145,7 @@ def test_gpu_wait_observes_pause_and_exposes_memory_status(tmp_path: Path) -> No
         assert statuses[0]["required_gb"] == 4 and statuses[0]["available_gb"] == 2
         assert statuses[0]["started_at"].endswith("Z")
         status = build_status(store, bid)
-        assert status["state"] == "paused" and status["pause_reason"] is None
+        assert status["state"] == "paused" and status["pause_reason"] == "user"
         assert worker.gpu_waiting(bid) is None
 
 

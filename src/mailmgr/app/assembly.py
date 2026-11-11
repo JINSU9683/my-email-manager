@@ -303,7 +303,7 @@ def handlers(
 
     # 무거운 작업: 최근 메일 묶음의 파일·메일 해석 → 메일 Markdown → 검색 색인.
     return {
-        NORMALIZE: NormalizeJob(store.blobs),
+        NORMALIZE: NormalizeJob(store.blobs, batch_size=1),
         TRIAGE: TriageJob(
             gateway_classifier(
                 llm,
@@ -311,9 +311,10 @@ def handlers(
                 loaded=lambda conn: remember_ollama(conn, load_stage(conn, LLM_STAGE).model),
             )
             if llm is not None
-            else None
+            else None,
+            batch_size=1,
         ),
-        EXTRACT: ExtractJob(store.blobs, current_state),
+        EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1),
         OFFICE: OfficeJob(store.blobs, current_state, ComOfficeReader(), settings.data_dir, office_enabled),
         FILES: FilesJob(
             store.blobs,
@@ -322,6 +323,7 @@ def handlers(
             release_checked,
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
+            batch_size=1,
         ),
         MAILS: MailsJob(
             settings.data_dir / "okf",
@@ -330,6 +332,7 @@ def handlers(
             release_checked,
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
+            batch_size=1,
         ),
         RECENT: RecentJob(
             store.blobs,
@@ -340,14 +343,16 @@ def handlers(
             window=load_window(store.writer),
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
+            batch_size=1,
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",
             triage_state=current_state,
             blob_text=okf_blob_text,
             interpretation_exists=interpretation_exists,
+            batch_size=1,
         ),
-        INDEX: IndexJob(embedding, current_state, pin_embedding, lease),
+        INDEX: IndexJob(embedding, current_state, pin_embedding, lease, batch_size=1),
     }
 
 

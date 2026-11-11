@@ -74,6 +74,7 @@ class RecentJob:
         timer: Callable[[], float] = time.monotonic,
         acquire: Callable[[], None] | None = None,
         acquire_model: Callable[[str], None] | None = None,
+        batch_size: int = 50,
     ) -> None:
         self.files = FilesJob(
             blobs, mail_state, gateway, release, acquire=acquire, acquire_model=acquire_model
@@ -83,6 +84,7 @@ class RecentJob:
         )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
         self._pending: list[int] | None = None
+        self.batch_size = batch_size
 
     def finish(self) -> None:
         self._pending = None
@@ -101,7 +103,7 @@ class RecentJob:
         attempted_mail = False
         try:
             if not deferred:
-                mids = pending[:50]
+                mids = pending[: self.batch_size]
                 # 이미지가 끝나야 이미지 첨부 설명도 고를 수 있다. 같은 모델의 일을 모은다.
                 while items := self.files.pending(ctx.conn, 2**31 - 1, mids):
                     for kind, blob_hash in items:
@@ -110,6 +112,14 @@ class RecentJob:
                             break
                         self.files.process_item(ctx, kind, blob_hash)
                         file_count += 1
+                        if self.batch_size == 1:
+                            # 한 메일의 여러 파일도 각각 커밋해 중지·GPU 양보 경계를 만든다.
+                            return BatchResult(
+                                {**previous, "processed_files": previous.get("processed_files", 0) + 1},
+                                0,
+                                False,
+                                remaining=baseline,
+                            )
                     if deferred:
                         break
                 self.files._switch(ctx.conn, None)
@@ -133,17 +143,18 @@ class RecentJob:
             self.files._switch(ctx.conn, None)
             if self.mails.release and self.mails.gateway and attempted_mail:
                 self.mails.release(ctx.conn, MAIL_STAGE)
-        done = deferred or len(pending) < 50
+        done = deferred or len(pending) < self.batch_size
         # 입력 지문은 SQL COUNT로 비교할 수 없다. 이미 고른 최근순 실행 목록의 길이를
         # 재사용한다. 멈췄다 재개하면 커서 뒤를 새로 골라 바뀐 메일도 반영한다.
-        self._pending = pending[50:]
+        self._pending = pending[self.batch_size :]
         # 각 묶음마다 앞선 메일을 다시 비교하지 않는다. 종료 때 실제 잔여량을 한 번 확인한다.
         remaining = len(pending_mails(ctx.conn, self.mails.mail_state)) if done else baseline - processed
         if pending:
             last = ctx.conn.execute(
-                "SELECT COALESCE(received_at,sent_at,'') FROM mail WHERE id=?", (pending[:50][-1],)
+                "SELECT COALESCE(received_at,sent_at,'') FROM mail WHERE id=?",
+                (pending[: self.batch_size][-1],),
             ).fetchone()
-            after = (last[0], pending[:50][-1])
+            after = (last[0], pending[: self.batch_size][-1])
         if done:
             writer.prune()
             # 출력 뒤 DB 커밋 전 중단되었거나 문서가 지워져도 모델 재실행 없이 복구한다.

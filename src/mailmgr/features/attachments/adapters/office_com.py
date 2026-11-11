@@ -246,6 +246,7 @@ class ComOfficeReader:
         handle = None
         result = Extracted("failed", "", "office-" + app)
         deadline = time.monotonic() + timeout
+        received = False
         try:
             process.start()
             child.close()
@@ -264,6 +265,7 @@ class ComOfficeReader:
                             handle = win32api.OpenProcess(0x100001, False, item[1])
                     elif item[0] == "result":
                         result = item[1]
+                        received = True
                         break
                 if not process.is_alive():
                     break
@@ -281,4 +283,6 @@ class ComOfficeReader:
                 process.close()
             child.close()
             parent.close()
+        if not received and time.monotonic() >= deadline:
+            result.failure_reason = "timeout"
         return result

@@ -39,14 +39,16 @@ def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> A
 
     @contextmanager
     def session() -> Iterator[MailboxQueryPort]:
-        query, close = factory(get_store())
+        store = Store(get_store().data_dir)
+        query, close = factory(store)
         try:
             yield query
         finally:
             close()
+            store.close()
 
     @router.get("/mailbox")
-    async def mailbox(
+    def mailbox(
         view: Literal["thread", "mail"] = "thread",
         folder: Annotated[list[int] | None, Query()] = None,
         start: Annotated[date | None, Query(alias="from")] = None,
@@ -99,7 +101,7 @@ def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> A
             return asdict(query.page(filters, after, limit))
 
     @router.get("/mailbox/threads/{thread_id}")
-    async def thread(thread_id: int) -> dict[str, Any]:
+    def thread(thread_id: int) -> dict[str, Any]:
         with session() as query:
             rows = query.thread(thread_id)
             if not rows:
@@ -107,20 +109,24 @@ def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> A
             return {"items": [asdict(row) for row in rows]}
 
     @router.get("/mailbox/facets")
-    async def facets(q: str = Query("", max_length=200)) -> dict[str, Any]:
+    def facets(q: str = Query("", max_length=200)) -> dict[str, Any]:
         with session() as query:
             return query.facets(q)
 
     @router.get("/settings/mailbox")
-    async def settings() -> dict[str, bool]:
-        conn = get_store().reader()
+    def settings() -> dict[str, bool]:
+        store = Store(get_store().data_dir)
         try:
-            return mailbox_settings(conn)
+            conn = store.reader()
+            try:
+                return mailbox_settings(conn)
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            store.close()
 
     @router.post("/settings/mailbox")
-    async def save_settings(value: MailboxSettings) -> dict[str, bool]:
+    def save_settings(value: MailboxSettings) -> dict[str, bool]:
         store = Store(get_store().data_dir)
         try:
             with store.batch() as conn:
@@ -136,11 +142,13 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
 
     @contextmanager
     def session() -> Iterator[tuple[Viewer, Callable[[int, int], dict[str, Any]]]]:
-        viewer, chunk, close = factory(get_store())
+        store = Store(get_store().data_dir)
+        viewer, chunk, close = factory(store)
         try:
             yield viewer, chunk
         finally:
             close()
+            store.close()
 
     def mail(viewer: Viewer, mid: int) -> MailView:
         try:
@@ -194,17 +202,17 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
         )
 
     @router.get("/{mid}")
-    async def metadata(mid: int) -> dict[str, Any]:
+    def metadata(mid: int) -> dict[str, Any]:
         with session() as (viewer, _):
             return viewer.metadata(mail(viewer, mid))
 
     @router.get("/{mid}/body")
-    async def body(mid: int, external: int = Query(0, ge=0, le=1)) -> HTMLResponse:
+    def body(mid: int, external: int = Query(0, ge=0, le=1)) -> HTMLResponse:
         with session() as (viewer, _):
             return body_response(viewer, mail(viewer, mid), external)
 
     @router.get("/{mid}/evidence")
-    async def evidence(mid: int, chunk: int = Query(gt=0)) -> dict[str, Any]:
+    def evidence(mid: int, chunk: int = Query(gt=0)) -> dict[str, Any]:
         with session() as (viewer, lookup):
             mail(viewer, mid)
             try:
@@ -215,40 +223,40 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
                 raise HTTPException(409, "근거 조각을 다시 색인한 뒤 열어 주세요") from None
 
     @router.get("/{mid}/images/{digest}")
-    async def image(mid: int, digest: str) -> Response:
+    def image(mid: int, digest: str) -> Response:
         if not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise HTTPException(404, "이미지를 찾을 수 없습니다")
         with session() as (viewer, _):
             return file_response(viewer.reader.file(mid, digest), image=True)
 
     @router.get("/{mid}/attachments/{aid}")
-    async def download(mid: int, aid: int) -> Response:
+    def download(mid: int, aid: int) -> Response:
         with session() as (viewer, _):
             value = mail(viewer, mid)
             att = next((a for a in value.attachments if a.id == aid), None)
             return file_response(viewer.reader.file(mid, att.blob_hash) if att and att.blob_hash else None)
 
     @router.get("/{mid}/attachments/{aid}/mail")
-    async def attached(mid: int, aid: int) -> dict[str, Any]:
+    def attached(mid: int, aid: int) -> dict[str, Any]:
         with session() as (viewer, _):
             return viewer.metadata(attachment(viewer, mid, aid), f"/api/mails/{mid}/attachments/{aid}/mail")
 
     @router.get("/{mid}/attachments/{aid}/mail/body")
-    async def attached_body(mid: int, aid: int, external: int = Query(0, ge=0, le=1)) -> HTMLResponse:
+    def attached_body(mid: int, aid: int, external: int = Query(0, ge=0, le=1)) -> HTMLResponse:
         with session() as (viewer, _):
             return body_response(
                 viewer, attachment(viewer, mid, aid), external, f"/api/mails/{mid}/attachments/{aid}/mail"
             )
 
     @router.get("/{mid}/attachments/{aid}/mail/images/{digest}")
-    async def attached_image(mid: int, aid: int, digest: str) -> Response:
+    def attached_image(mid: int, aid: int, digest: str) -> Response:
         if not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise HTTPException(404, "이미지를 찾을 수 없습니다")
         with session() as (viewer, _):
             return file_response(viewer.reader.file(mid, digest, attachment_id=aid), image=True)
 
     @router.get("/{mid}/attachments/{aid}/mail/attachments/{item_id}")
-    async def attached_download(mid: int, aid: int, item_id: int) -> Response:
+    def attached_download(mid: int, aid: int, item_id: int) -> Response:
         with session() as (viewer, _):
             value = attachment(viewer, mid, aid)
             item = next((a for a in value.attachments if a.id == item_id), None)
@@ -259,7 +267,7 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             )
 
     @router.get("/{mid}/interpretation")
-    async def interpretation(mid: int) -> PlainTextResponse:
+    def interpretation(mid: int) -> PlainTextResponse:
         with session() as (viewer, _):
             path = viewer.document(mail(viewer, mid))
             if path is None:
@@ -267,7 +275,7 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             return PlainTextResponse(path.read_text(encoding="utf-8"), headers=HEADERS)
 
     @router.get("/{mid}/attachments/{aid}/text")
-    async def attachment_text(mid: int, aid: int) -> PlainTextResponse:
+    def attachment_text(mid: int, aid: int) -> PlainTextResponse:
         with session() as (viewer, _):
             value = mail(viewer, mid)
             listed = [a for a in value.attachments if not a.inline]

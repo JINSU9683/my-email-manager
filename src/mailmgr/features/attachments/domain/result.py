@@ -9,3 +9,4 @@ class Extracted:
     text: str
     extractor: str
     detected_type: str = "unknown"
+    failure_reason: str | None = None

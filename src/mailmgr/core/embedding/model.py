@@ -58,11 +58,12 @@ class LocalEmbedding:
         self._model: SentenceTransformer | None = None
         self._cpu_model: SentenceTransformer | None = None
         self._lock = RLock()
+        self._query_lock = RLock()
         self._tokenizer: Any = None
         self._token_counts: OrderedDict[str, int] = OrderedDict()
 
     def configure(self, model_name: str) -> None:
-        with self._lock:
+        with self._lock, self._query_lock:
             if model_name != self.model_name:
                 self._unload()
                 self.model_name = model_name
@@ -126,21 +127,27 @@ class LocalEmbedding:
         )
         return [_normalize(vector) for vector in result]
 
-    def encode_query(self, text: str) -> list[float]:
-        with self._lock:
-            model = self._model
-            if model is None:
-                if self._cpu_model is None:
-                    from sentence_transformers import SentenceTransformer
+    def encode_query(self, text: str, *, prefer_cpu: bool = False) -> list[float]:
+        # 적재 추론이 잠금을 가진 동안은 예열한 CPU 사본으로 검색한다.
+        if not prefer_cpu and self._lock.acquire(blocking=False):
+            try:
+                if self._model is not None:
+                    values: list[float] = self._model.encode_query(text, normalize_embeddings=True).tolist()
+                    return _normalize(values)
+            finally:
+                self._lock.release()
+        with self._query_lock:
+            if self._cpu_model is None:
+                from sentence_transformers import SentenceTransformer
 
-                    self._cpu_model = SentenceTransformer(
-                        self.model_name,
-                        truncate_dim=DIMENSION,
-                        device="cpu",
-                        model_kwargs={"attn_implementation": "sdpa"},
-                    )
-                    self._cpu_model.max_seq_length = MAX_TOKENS
-                model = self._cpu_model
+                self._cpu_model = SentenceTransformer(
+                    self.model_name,
+                    truncate_dim=DIMENSION,
+                    device="cpu",
+                    model_kwargs={"attn_implementation": "sdpa"},
+                )
+                self._cpu_model.max_seq_length = MAX_TOKENS
+            model = self._cpu_model
             result: list[float] = model.encode_query(text, normalize_embeddings=True).tolist()
             return _normalize(result)
 

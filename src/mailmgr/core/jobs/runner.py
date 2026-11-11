@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import traceback
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, TypeVar
@@ -45,7 +47,7 @@ class BatchResult:
 
 
 class BatchContext:
-    """묶음 하나를 처리하는 동안 주어지는 문맥. `conn`은 이미 열린 트랜잭션이다."""
+    """run_batch는 쓰기 트랜잭션, 선택적 prepare_batch는 별도 읽기 연결을 받는다."""
 
     def __init__(self, conn: sqlite3.Connection, job_id: int, params: Mapping[str, Any]) -> None:
         self.conn = conn
@@ -61,6 +63,9 @@ class BatchContext:
                 self.resolve(stage, item_ref)
                 return result
         except Exception as exc:  # 한 항목 때문에 전체가 멈추지 않게 한다
+            logging.getLogger(__name__).exception(
+                "", extra={"safe_event": "job_item_exception", "job_id": self.job_id}
+            )
             self.failures += 1
             error = "".join(traceback.format_exception_only(exc)).strip()[:2000]
             self.conn.execute(
@@ -118,7 +123,7 @@ class BatchContext:
 
 
 class JobHandler(Protocol):
-    """묶음 처리 계약. 선택적인 finish()는 완료·실패·일시정지 등 run 종료 때 호출한다."""
+    """선택적 prepare_batch는 읽기·계산만 한다. finish는 완료·실패·일시정지 때 정리한다."""
 
     kind: str
 
@@ -188,8 +193,16 @@ class JobRunner:
                 self._set_state(job_id, JobState.PAUSED)
                 return JobState.PAUSED
             try:
+                cursor = self._cursor(self.store.writer, job_id)
+                prepare = getattr(handler, "prepare_batch", None)
+                if prepare is not None:
+                    # 파일 열기·모델 추론은 쓰기 트랜잭션 전에 한다. 결과와 체크포인트만 함께 저장한다.
+                    with closing(self.store.reader()) as reader:
+                        reader.execute("BEGIN")
+                        prepare(BatchContext(reader, job_id, params), cursor)
+                    if stop_requested and stop_requested():
+                        raise GpuInterrupted()
                 with self.store.batch() as conn:
-                    cursor = self._cursor(conn, job_id)
                     ctx = BatchContext(conn, job_id, params)
                     result = handler.run_batch(ctx, cursor)
                     self._save_progress(conn, job_id, result)
@@ -201,6 +214,9 @@ class JobRunner:
                     )
                 return JobState.PAUSED
             except Exception as exc:
+                logging.getLogger(__name__).exception(
+                    "", extra={"safe_event": "job_exception", "job_id": job_id}
+                )
                 # 묶음 전체가 실패하면(원천을 열 수 없음 등) 진행 위치는 그대로 두고 작업을 실패로 표시한다.
                 with self.store.batch() as conn:
                     on_failure = getattr(handler, "on_failure", None)

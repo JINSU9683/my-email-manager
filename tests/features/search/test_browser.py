@@ -36,6 +36,74 @@ pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", r
 WEB_DIST = Path(__file__).resolve().parents[3] / "web/dist"
 
 
+def test_first_results_enrichment_and_stale_responses(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+
+    def payload(mid: int, title: str) -> dict:
+        return {
+            "items": [
+                {
+                    "mail_id": mid,
+                    "thread_id": None,
+                    "subject": title,
+                    "sender_name": None,
+                    "sender_address": None,
+                    "date": None,
+                    "record_only": False,
+                    "preview": {"text": title, "highlights": []},
+                    "attachments": [],
+                    "location": None,
+                }
+            ],
+            "page": 1,
+            "has_more": False,
+            "total": 1,
+            "rewrite": {"query": title, "variants": [], "filters": {"from": None, "to": None, "people": []}},
+            "filters": {"from": None, "to": None, "people": []},
+            "people": [],
+            "skipped": {},
+            "timings": {},
+        }
+
+    with (
+        search_server(store, SearchService(FakeEmbedding()), monkeypatch) as origin,
+        sync_api.sync_playwright() as playwright,
+    ):
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        pending = []
+        page.route("**/api/search/enrich", lambda route: pending.append(route))
+        page.route(
+            "**/api/search",
+            lambda route: route.fulfill(
+                json=payload(
+                    1 if route.request.post_data_json["question"] == "first" else 2,
+                    route.request.post_data_json["question"],
+                )
+            ),
+        )
+        page.goto(origin + "/#search")
+        page.get_by_role("textbox", name="찾을 메일").fill("first")
+        page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+        sync_api.expect(page.get_by_role("heading", name="first", exact=True)).to_be_visible()
+        sync_api.expect(page.get_by_text("검색 결과 보강 중…", exact=True)).to_be_visible()
+        page.get_by_role("textbox", name="찾을 메일").fill("second")
+        page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+        sync_api.expect(page.get_by_role("heading", name="second", exact=True)).to_be_visible()
+        page.wait_for_timeout(100)
+        assert len(pending) == 2
+        pending[0].fulfill(json=payload(99, "stale"))
+        pending[1].fulfill(json=payload(3, "extra"))
+        sync_api.expect(page.get_by_text("보강된 결과 1건 추가", exact=True)).to_be_visible()
+        sync_api.expect(page.get_by_role("heading", name="extra", exact=True)).to_be_visible()
+        assert page.get_by_role("heading", name="stale", exact=True).count() == 0
+        assert page.locator(".search-group").count() == 2
+        page.screenshot(path=str(tmp_path / "search-enriched.png"), full_page=True)
+        browser.close()
+
+
 def test_setup_next_is_enabled_after_first_searchable_wave(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:

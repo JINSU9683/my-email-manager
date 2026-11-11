@@ -8,7 +8,7 @@ from collections.abc import Callable
 from contextlib import closing
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from mailmgr.app.search_runtime import RERANKER_CHOICES, RERANKER_SETTING, SearchRuntime
@@ -62,8 +62,21 @@ class QuestionInput(BaseModel):
 def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRouter:
     router = APIRouter(prefix="/api")
 
+    def session_store() -> Store:
+        # 연결은 각 동기 라우트의 스레드에서 열고 closing으로 같은 스레드에서 닫는다.
+        return Store(get_store().data_dir)
+
+    store_dependency = Depends(session_store)
+
     @router.post("/search")
     async def search(body: SearchInput) -> dict[str, Any]:
+        return await execute_search(body, enrich=False)
+
+    @router.post("/search/enrich")
+    async def enrich(body: SearchInput) -> dict[str, Any]:
+        return await execute_search(body, enrich=True)
+
+    async def execute_search(body: SearchInput, *, enrich: bool) -> dict[str, Any]:
         data_dir = get_store().data_dir
 
         def execute() -> dict[str, Any]:
@@ -79,6 +92,8 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
                             previous_rewrite=body.previous_rewrite,
                             page=body.page,
                             attachments=body.attachments,
+                            rewrite=enrich,
+                            rerank=enrich,
                         )
                     except ValueError as exc:
                         raise HTTPException(422, "검색 입력을 확인하세요") from exc
@@ -88,17 +103,18 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return await asyncio.to_thread(execute)
 
     @router.get("/search/settings")
-    async def search_settings() -> dict[str, Any]:
-        return {
-            "reranker": runtime.reranker_choice(get_store().writer),
-            "reranker_choices": list(RERANKER_CHOICES),
-        }
+    def search_settings(store: Store = store_dependency) -> dict[str, Any]:
+        with closing(store):
+            return {
+                "reranker": runtime.reranker_choice(store.writer),
+                "reranker_choices": list(RERANKER_CHOICES),
+            }
 
     @router.post("/search/settings")
-    async def save_search_settings(body: SearchSettingsInput) -> dict[str, Any]:
+    def save_search_settings(body: SearchSettingsInput, store: Store = store_dependency) -> dict[str, Any]:
         if body.reranker is not None and body.reranker not in RERANKER_CHOICES:
             raise HTTPException(422, "리랭커를 확인하세요")
-        with get_store().batch() as conn:
+        with closing(store), store.batch() as conn:
             if body.reranker is None:
                 conn.execute("DELETE FROM setting WHERE key=?", (RERANKER_SETTING,))
             else:
@@ -134,8 +150,9 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return await asyncio.to_thread(execute)
 
     @router.get("/search/evaluation/recent")
-    async def recent() -> dict[str, Any]:
-        return {"items": recent_results(get_store().writer)}
+    def recent(store: Store = store_dependency) -> dict[str, Any]:
+        with closing(store):
+            return {"items": recent_results(store.writer)}
 
     @router.post("/search/evaluation/candidates")
     async def candidates(body: CandidateInput) -> dict[str, Any]:
@@ -157,12 +174,15 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return await asyncio.to_thread(execute)
 
     @router.get("/search/evaluation/questions")
-    async def questions(source: Literal["sample", "user"] | None = None) -> dict[str, Any]:
-        return {"items": list_questions(get_store().writer, source)}
+    def questions(
+        source: Literal["sample", "user"] | None = None, store: Store = store_dependency
+    ) -> dict[str, Any]:
+        with closing(store):
+            return {"items": list_questions(store.writer, source)}
 
-    def write_question(body: QuestionInput, question_id: str | None = None) -> dict[str, Any]:
+    def write_question(store: Store, body: QuestionInput, question_id: str | None = None) -> dict[str, Any]:
         try:
-            with get_store().batch() as conn:
+            with closing(store), store.batch() as conn:
                 saved_id = save_question(
                     conn,
                     question=body.question,
@@ -178,17 +198,19 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
             raise HTTPException(422, "질문과 정답 메일 번호를 확인하세요") from exc
 
     @router.post("/search/evaluation/questions")
-    async def add_question(body: QuestionInput) -> dict[str, Any]:
-        return write_question(body)
+    def add_question(body: QuestionInput, store: Store = store_dependency) -> dict[str, Any]:
+        return write_question(store, body)
 
     @router.post("/search/evaluation/questions/{question_id}")
-    async def update_question(question_id: str, body: QuestionInput) -> dict[str, Any]:
-        return write_question(body, question_id)
+    def update_question(
+        question_id: str, body: QuestionInput, store: Store = store_dependency
+    ) -> dict[str, Any]:
+        return write_question(store, body, question_id)
 
     @router.post("/search/evaluation/questions/{question_id}/delete")
-    async def remove_question(question_id: str) -> dict[str, Any]:
+    def remove_question(question_id: str, store: Store = store_dependency) -> dict[str, Any]:
         try:
-            with get_store().batch() as conn:
+            with closing(store), store.batch() as conn:
                 delete_question(conn, question_id)
         except KeyError as exc:
             raise HTTPException(404, "평가 문항을 찾지 못했습니다") from exc

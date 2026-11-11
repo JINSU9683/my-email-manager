@@ -482,9 +482,11 @@ class IndexJob:
         self.lease, self.tokenize, self.batch_size = lease, tokenize or default_tokenizer(), batch_size
         # 실행 중 원천은 고정된다. 완료·실패·일시정지 뒤에는 목록을 버린다.
         self._plan: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] | None = None
+        self._prepared_vectors: list[list[float]] | None = None
 
     def finish(self) -> None:
         self._plan = None
+        self._prepared_vectors = None
         self.lease.release("embedding")
 
     def sources(
@@ -535,14 +537,29 @@ class IndexJob:
             result[owner] = _file_source(value, state, self.embedding.count_tokens)
         return result
 
-    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
-        self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
         if self._plan is None:
             self._plan = (
                 self._scoped_changes(ctx.conn, set(ctx.params["mail_ids"]))
                 if "mail_ids" in ctx.params
                 else self._changes(ctx.conn)
             )
+        writes = [
+            source
+            for _, source, old in self._plan[: self.batch_size]
+            if source is not None and (old is None or not _matches_index(ctx.conn, source, old["input_hash"]))
+        ]
+        texts = [text for source in writes for text in source.texts]
+        if texts:
+            self.lease.acquire("embedding")
+        self._prepared_vectors = self.embedding.encode_documents(texts) if texts else []
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)
+        if self._prepared_vectors is None:
+            self.prepare_batch(ctx, cursor)
+        if self._plan is None:
+            raise RuntimeError("색인 실행 목록을 준비하지 못했습니다")
         selected, rest = self._plan[: self.batch_size], self._plan[self.batch_size :]
         writes: list[Source] = []
         for owner, source, old in selected:
@@ -556,14 +573,17 @@ class IndexJob:
                     "UPDATE index_source SET triage_state=? WHERE owner_kind=? AND owner_key=?",
                     (source.state, *owner),
                 )
+                if _has_raw_input_column(ctx.conn):
+                    ctx.conn.execute(
+                        "UPDATE index_source SET raw_input_hash=? WHERE owner_kind=? AND owner_key=?",
+                        (source.raw_input_hash, *owner),
+                    )
                 continue
             self._delete(ctx.conn, owner)
             if source is not None:
                 writes.append(source)
-        if any(source.texts for source in writes):
-            # GPU는 실제로 임베딩할 때만 받는다. 바뀐 것이 없는 1시간 작업이 Ollama 모델을 내리지 않게 한다.
-            self.lease.acquire("embedding")
-        self._write(ctx.conn, writes)
+        self._write(ctx.conn, writes, self._prepared_vectors)
+        self._prepared_vectors = None
         if not rest:
             self._compact_keywords(ctx.conn)
             ids = (
@@ -623,13 +643,8 @@ class IndexJob:
                 or source is None
                 or not _matches_index(conn, source, old["input_hash"])
                 or old["triage_state"] != source.state
-            ):
+            ) or (_has_raw_input_column(conn) and old["raw_input_hash"] != source.raw_input_hash):
                 changes.append((owner, source, old))
-            elif _has_raw_input_column(conn) and old["raw_input_hash"] != source.raw_input_hash:
-                conn.execute(
-                    "UPDATE index_source SET raw_input_hash=? WHERE owner_kind=? AND owner_key=?",
-                    (source.raw_input_hash, *owner),
-                )
         return changes
 
     def _changes(
@@ -673,22 +688,10 @@ class IndexJob:
                     if owner in snapshot:
                         if candidate is None:
                             raise RuntimeError(f"변경 원천을 만들지 못했다: {owner}")
-                        raw_hash, state = snapshot[owner]
+                        _raw_hash_value, state = snapshot[owner]
                         if candidate.state != state:
                             candidate = replace(candidate, state=state)
-                        if old is not None and _matches_index(conn, candidate, old["input_hash"]):
-                            conn.execute(
-                                "UPDATE chunk_vec SET triage_state=? WHERE chunk_id IN"
-                                " (SELECT id FROM index_chunk WHERE owner_kind=? AND owner_key=?)",
-                                (state, *owner),
-                            )
-                            conn.execute(
-                                "UPDATE index_source SET triage_state=?,raw_input_hash=?"
-                                " WHERE owner_kind=? AND owner_key=?",
-                                (state, raw_hash, *owner),
-                            )
-                        else:
-                            changes.append((owner, candidate, old))
+                        changes.append((owner, candidate, old))
                     else:
                         changes.append((owner, None, old))
                 return changes
@@ -707,10 +710,7 @@ class IndexJob:
                 and old["raw_input_hash"] != candidate.raw_input_hash
             ):
                 # 이전 색인의 원문 요약값을 임베딩 없이 채운다.
-                conn.execute(
-                    "UPDATE index_source SET raw_input_hash=? WHERE owner_kind=? AND owner_key=?",
-                    (candidate.raw_input_hash, *owner),
-                )
+                changes.append((owner, candidate, old))
         changes.extend((owner, None, old) for owner, old in previous.items() if owner not in sources)
         return changes
 
@@ -802,9 +802,13 @@ class IndexJob:
                 self._write_keywords(conn, mid, source.keywords, source.grams, source.file_grams)
         conn.execute("DELETE FROM search_keyword_rebuild")
 
-    def _write(self, conn: sqlite3.Connection, sources: list[Source]) -> None:
+    def _write(
+        self, conn: sqlite3.Connection, sources: list[Source], prepared: list[list[float]] | None = None
+    ) -> None:
         texts = [t for source in sources for t in source.texts]
-        vectors = iter(self.embedding.encode_documents(texts) if texts else [])
+        vectors = iter(
+            prepared if prepared is not None else self.embedding.encode_documents(texts) if texts else []
+        )
         for source in sources:
             self._write_one(conn, source, vectors)
 

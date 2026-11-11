@@ -42,6 +42,7 @@ class GpuLease:
         self._unloaders = dict(unloaders)
         self.lock = RLock()
         self.owner: GpuUser | None = None
+        self._foreground = False
         self._clock, self._idle_seconds = clock, idle_seconds
         self._last_search = clock()
         self._timer: Timer | None = None
@@ -63,6 +64,30 @@ class GpuLease:
     def acquire(self, user: GpuUser, model: str | None = None) -> None:
         with self.lock:
             self._acquire(user, model)
+            self._foreground = False
+
+    def release_background(self, user: GpuUser) -> None:
+        with self.lock:
+            if not self._foreground:
+                self.release(user)
+
+    @contextmanager
+    def query_use(self, model: str) -> Iterator[bool]:
+        """적재가 양보한 뒤에만 질의 모델을 사용한다. 추론 동안 소유권을 보호한다."""
+        acquired = self.lock.acquire(blocking=False)
+        if not acquired:
+            yield False
+            return
+        try:
+            if self.owner is not None and not self._foreground:
+                yield False
+                return
+            available = self._acquire("ollama", model, wait=False)
+            if available:
+                self._foreground = True
+            yield available
+        finally:
+            self.lock.release()
 
     def _acquire(self, user: GpuUser, model: str | None = None, *, wait: bool = True) -> bool:
         if user not in self._unloaders:
@@ -127,12 +152,13 @@ class GpuLease:
             return
         try:
             self.expire_idle()
-            if self.owner in {"ollama", "embedding"}:
+            if self.owner in {"ollama", "embedding"} and not self._foreground:
                 yield False
                 return
             if not self._acquire("reranker", wait=False):
                 yield False
                 return
+            self._foreground = True
             self._last_search = self._clock()
             if self._timer is not None:
                 self._timer.cancel()

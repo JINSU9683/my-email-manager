@@ -57,6 +57,120 @@ def test_disabled_or_missing_keeps_pending(tmp_path: Path, enabled: bool, instal
     store.close()
 
 
+def test_transient_office_failure_retries_and_protected_does_not(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    add_attachment(store)
+
+    class Transient(FakeOffice):
+        calls = 0
+
+        def read(self, path: Path, app: str, timeout: float) -> Extracted:
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("private document")
+            return super().read(path, app, timeout)
+
+    fake = Transient()
+    waits: list[float] = []
+    job = OfficeJob(
+        store.blobs, lambda *_: "indexed", fake, tmp_path, lambda _: True, timeout=0.1, wait=waits.append
+    )
+    runner = JobRunner(store, {OFFICE: job})
+    assert runner.run(runner.submit(OFFICE)) == JobState.DONE
+    assert fake.calls == 2 and waits == [1.0]
+    assert store.writer.execute("SELECT status FROM attachment_text").fetchone()[0] == "done"
+    with store.batch() as conn:
+        conn.execute("UPDATE attachment_text SET status='needs_office'")
+    fake.calls = 3
+    fake.status = "protected"
+    assert runner.run(runner.submit(OFFICE)) == JobState.DONE
+    assert fake.calls == 4 and len(waits) == 1
+    assert store.writer.execute("SELECT status FROM attachment_text").fetchone()[0] == "protected"
+    store.close()
+
+
+def test_office_read_and_retry_wait_do_not_hold_writer_lock(tmp_path: Path) -> None:
+    from mailmgr.core.store import Store
+
+    store = open_store(tmp_path)
+    add_attachment(store)
+
+    class Concurrent(FakeOffice):
+        def read(self, path: Path, app: str, timeout: float) -> Extracted:
+            other = Store(tmp_path)
+            try:
+                other.writer.execute("PRAGMA busy_timeout=50")
+                with other.batch() as conn:
+                    conn.execute("INSERT OR REPLACE INTO setting VALUES('concurrent-office','true')")
+            finally:
+                other.close()
+            return super().read(path, app, timeout)
+
+    runner = JobRunner(
+        store,
+        {
+            OFFICE: OfficeJob(
+                store.blobs,
+                lambda *_: "indexed",
+                Concurrent(),
+                tmp_path,
+                lambda _: True,
+                timeout=0.1,
+                wait=lambda _: None,
+            )
+        },
+    )
+    assert runner.run(runner.submit(OFFICE)) == JobState.DONE
+    assert store.writer.execute("SELECT status FROM attachment_text").fetchone()[0] == "done"
+    assert (
+        store.writer.execute("SELECT value FROM setting WHERE key='concurrent-office'").fetchone()[0]
+        == "true"
+    )
+    store.close()
+
+
+def test_office_cleanup_failure_is_an_item_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = open_store(tmp_path)
+    add_attachment(store)
+    job = OfficeJob(store.blobs, lambda *_: "indexed", FakeOffice(), tmp_path, lambda _: True, timeout=0.1)
+
+    def broken(*_: object) -> None:
+        raise RuntimeError("private cleanup detail")
+
+    monkeypatch.setattr(job, "_read_document", broken)
+    runner = JobRunner(store, {OFFICE: job})
+    assert runner.run(runner.submit(OFFICE)) == JobState.DONE
+    assert store.writer.execute("SELECT error FROM job_failure").fetchone()[0] == "OfficeTempCleanupFailed"
+    store.close()
+
+
+def test_office_timeout_retries_at_most_twice_and_records_category(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    add_attachment(store)
+
+    class Timeout(FakeOffice):
+        calls = 0
+
+        def read(self, path: Path, app: str, timeout: float) -> Extracted:
+            self.calls += 1
+            raise TimeoutError("private timeout details")
+
+    fake = Timeout()
+    waits: list[float] = []
+    runner = JobRunner(
+        store,
+        {
+            OFFICE: OfficeJob(
+                store.blobs, lambda *_: "indexed", fake, tmp_path, lambda _: True, wait=waits.append
+            )
+        },
+    )
+    assert runner.run(runner.submit(OFFICE)) == JobState.DONE
+    assert fake.calls == 3 and waits == [1.0, 2.0]
+    assert store.writer.execute("SELECT error FROM job_failure").fetchone()[0] == "OfficeTimeout"
+    store.close()
+
+
 def test_office_done_emits_event_and_deletes_original(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     digest = add_attachment(store)

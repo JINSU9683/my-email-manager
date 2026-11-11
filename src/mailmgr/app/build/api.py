@@ -680,7 +680,13 @@ def make_router(
             "current": items[0] if items else None,
             "items": items,
             "hourly_skipped": get_setting(store, "schedule.hourly_skipped"),
+            "activity": get_worker().activity_status(),
         }
+
+    @r.post("/builds/resume-now")
+    async def resume_now() -> dict[str, str]:
+        await asyncio.wrap_future(get_worker().execute(get_worker().resume_now))
+        return {"status": "ok"}
 
     @r.post("/builds/{bid}/pause")
     async def pause(bid: int) -> dict[str, str]:

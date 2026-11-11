@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { request } from './http.ts'
 import { FilterChip } from './filter-chip.tsx'
 
@@ -66,22 +66,61 @@ export function SearchView() {
   const [person, setPerson] = useState('')
   const [editing, setEditing] = useState<number | null>(null)
   const [attachments, setAttachments] = useState(true)
+  const [enriching, setEnriching] = useState(false)
+  const [added, setAdded] = useState<number | null>(null)
+  const sequence = useRef(0)
+  const controller = useRef<AbortController | null>(null)
+  useEffect(() => () => { sequence.current++; controller.current?.abort() }, [])
 
   const search = async (filters?: Filters, page = 1, reuse = true, inFiles = attachments) => {
     const text = reuse && result ? submitted : question.trim()
-    if (!text || busy) return
-    setBusy(true); setError('')
+    if (!text) return
+    const current = ++sequence.current
+    controller.current?.abort()
+    const pending = new AbortController()
+    controller.current = pending
+    setBusy(true); setError(''); setEnriching(false); setAdded(null)
     try {
-      const next = await request<Result>('/search', {
+      const payload = {
         question: text, page, attachments: inFiles, ...(filters !== undefined ? { filters } : {}),
         ...(reuse && result ? { previous_rewrite: result.rewrite } : {}),
-      })
+      }
+      const next = await request<Result>('/search', payload, pending.signal)
+      if (current !== sequence.current) return
       setResult(page > 1 && result ? { ...next, items: [...result.items, ...next.items] } : next)
       setSubmitted(text); setFrom(next.filters.from ?? ''); setTo(next.filters.to ?? '')
       setPerson(''); setEditing(null)
       if (page === 1) setExpanded([])
-    } catch (e) { setError(e instanceof Error ? e.message : '검색하지 못했습니다.') }
-    finally { setBusy(false) }
+      setBusy(false)
+      if (!reuse || !result) {
+        setEnriching(true)
+        try {
+          const extra = await request<Result>('/search/enrich', payload, pending.signal)
+          if (current !== sequence.current) return
+          const before = new Set(next.items.flatMap(hit => [hit.mail_id, ...(hit.thread_matches ?? []).map(child => child.mail_id)]))
+          const additions = extra.items.flatMap(hit => [hit.mail_id, ...(hit.thread_matches ?? []).map(child => child.mail_id)]).filter(id => !before.has(id))
+          // 자동 필터가 생기면 그 범위로 교체해 칩과 결과가 일치하게 한다.
+          const filtersChanged = JSON.stringify(next.filters) !== JSON.stringify(extra.filters)
+          const groups = new Map<string, Hit>()
+          for (const hit of [...(filtersChanged ? [] : next.items), ...extra.items]) {
+            const key = hit.thread_id === null ? `mail:${hit.mail_id}` : `thread:${hit.thread_id}`
+            const previous = groups.get(key)
+            if (!previous) groups.set(key, hit)
+            else {
+              const members = new Map([previous, ...(previous.thread_matches ?? []), hit, ...(hit.thread_matches ?? [])].map(member => [member.mail_id, member]))
+              members.delete(previous.mail_id)
+              groups.set(key, { ...previous, thread_matches: [...members.values()], more_in_thread: members.size })
+            }
+          }
+          setResult({ ...extra, items: [...groups.values()], total: Math.max(extra.total, groups.size) })
+          setFrom(extra.filters.from ?? ''); setTo(extra.filters.to ?? '')
+          setAdded(new Set(additions).size)
+        } catch (e) {
+          if (current === sequence.current && !pending.signal.aborted) setError(e instanceof Error ? e.message : '검색 보강을 완료하지 못했습니다.')
+        }
+      }
+    } catch (e) { if (current === sequence.current && !pending.signal.aborted) setError(e instanceof Error ? e.message : '검색하지 못했습니다.') }
+    finally { if (current === sequence.current) { setBusy(false); setEnriching(false) } }
   }
   const change = (filters: Filters) => { void search(filters) }
   const apply = () => {
@@ -103,7 +142,7 @@ export function SearchView() {
         // 검색 뒤에 바꾸면 지난 질의 변환과 필터로 다시 계산한다(LLM 다시 안 부름).
         if (result) void search(result.filters, 1, true, value)
       }} />첨부 안에서도 찾기</label>
-      <button disabled={busy || !question.trim()}>검색</button>
+      <button disabled={!question.trim()}>검색</button>
     </form>
     {result && <div className="filter-chips" aria-label="검색 필터">
       {(result.filters.from || result.filters.to) && <FilterChip label="기간" disabled={busy}
@@ -128,6 +167,8 @@ export function SearchView() {
       </form>
     </details>
     {busy && <p role="status">검색 중…</p>}
+    {enriching && <p className="muted" role="status">검색 결과 보강 중…</p>}
+    {added !== null && <p role="status">보강된 결과 {added}건 추가</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {result && <>
       <p className="muted">검색어 · {result.rewrite.query} · {result.total}개 결과(스레드별)</p>

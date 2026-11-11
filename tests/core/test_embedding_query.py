@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -46,3 +47,38 @@ def test_model_switch_clears_cpu_copy_and_tokenizer(monkeypatch: pytest.MonkeyPa
     model._tokenizer = object()
     model.configure("different")
     assert model.model_name == "different" and model._cpu_model is None and model._tokenizer is None
+
+
+def test_query_uses_warm_cpu_copy_during_background_inference() -> None:
+    model = LocalEmbedding()
+    model._cpu_model = FakeModel()  # type: ignore[assignment]
+    entered, release = threading.Event(), threading.Event()
+
+    def background() -> None:
+        with model._lock:
+            entered.set()
+            release.wait(3)
+
+    thread = threading.Thread(target=background)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor() as pool:
+            assert len(pool.submit(model.encode_query, "foreground").result(timeout=1)) == 1024
+    finally:
+        release.set()
+        thread.join()
+
+
+def test_warmup_prepares_cpu_copy_even_when_gpu_model_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    cpu = FakeModel()
+    monkeypatch.setitem(
+        sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=lambda *a, **k: cpu)
+    )
+    model = LocalEmbedding()
+    gpu = FakeModel()
+    model._model = gpu  # type: ignore[assignment]
+    model.encode_query("warmup", prefer_cpu=True)
+    assert cpu.calls == ["warmup"] and gpu.calls == []

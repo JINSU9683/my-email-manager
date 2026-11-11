@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import tempfile
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 from mailmgr.core.events import ATTACHMENT_TEXT_READY, mark_done, unfinished
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.attachments.adapters.sniff import extension
+from mailmgr.features.attachments.domain.result import Extracted
 from mailmgr.features.attachments.ports import OfficeReader
 from mailmgr.features.attachments.service import MailState, _announce, _eligible_mails
 
@@ -75,46 +78,128 @@ class OfficeJob:
         *,
         timeout: float = 120,
         max_bytes: int = MAX_BYTES,
+        wait: Callable[[float], None] = sleep,
     ) -> None:
         self.blobs, self.state, self.reader = blobs, state, reader
         self.folder = data_dir / "office-temp"
         self.enabled, self.timeout, self.max_bytes = enabled, timeout, max_bytes
+        self.wait = wait
+        self._prepared: tuple[str, tuple[Extracted | None, str | None]] | None = None
 
-    def _process(self, ctx: BatchContext, digest: str, app: str, suffix: str) -> str | None:
-        if self.blobs.path_for(digest).stat().st_size > self.max_bytes:
-            ctx.conn.execute(
-                "UPDATE attachment_text SET status='failed',text_md='' WHERE blob_hash=?",
-                (digest,),
+    def _read(self, path: Path, app: str) -> tuple[Extracted | None, str | None]:
+        got = None
+        error = None
+        for attempt in range(3):
+            try:
+                got = self.reader.read(path, app, self.timeout)
+                category = (
+                    "protected"
+                    if got.status == "protected"
+                    else "timeout"
+                    if got.failure_reason == "timeout"
+                    else "other"
+                )
+                error = "OfficeTimeout" if category == "timeout" else "OfficeReadFailed"
+                if got.status == "done":
+                    return got, None
+            except Exception as exc:
+                category = "timeout" if isinstance(exc, TimeoutError) else "other"
+                error = "OfficeTimeout" if category == "timeout" else "OfficeReadError"
+            logging.getLogger(__name__).warning(
+                "", extra={"safe_event": "office_attempt", "category": category, "attempt": attempt + 1}
             )
-            return "OfficeSizeLimit"
-        data = self.blobs.read(digest)
-        self.folder.mkdir(parents=True, exist_ok=True)
+            if category == "protected":
+                return got, None
+            if attempt < 2:
+                self.wait(float(attempt + 1))
+        return got, error
+
+    def finish(self) -> None:
+        self._prepared = None
+
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
+        self._prepared = None
+        if not self.enabled(ctx.conn):
+            return
+        available = self.reader.available()
+        if not any(available.values()):
+            return
+        ids = ctx.params.get("mail_ids")
+        scope, args = _scope(ids) if ids is not None else ("", ())
+        hashes = (
+            ctx.failed_items(OFFICE, str(cursor or ""), 1)
+            if ctx.params.get("retry_failed")
+            else [
+                row[0]
+                for row in ctx.conn.execute(
+                    "SELECT blob_hash" + PENDING_SCOPE + scope + " ORDER BY blob_hash LIMIT 1",
+                    (str(cursor or ""), *args),
+                )
+            ]
+        )
+        if not hashes:
+            return
+        digest = hashes[0]
+        row = ctx.conn.execute(
+            "SELECT detected_type FROM attachment_text WHERE blob_hash=?", (digest,)
+        ).fetchone()
+        if row is None or not _eligible_mails(ctx.conn, self.state, digest):
+            return
+        candidates = [
+            office_format(row[0], r[0])
+            for r in ctx.conn.execute(
+                "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY id", (digest,)
+            )
+        ]
+        target = next((value for value in candidates if value and available.get(value[0])), None)
+        if target:
+            try:
+                self._prepared = digest, self._read_document(digest, *target)
+            except Exception:
+                # 임시 원본 정리 실패도 한 문서의 실패로 격리하며 다음 문서를 막지 않는다.
+                self._prepared = digest, (None, "OfficeTempCleanupFailed")
+
+    def _read_document(self, digest: str, app: str, suffix: str) -> tuple[Extracted | None, str | None]:
         path: Path | None = None
         try:
+            if self.blobs.path_for(digest).stat().st_size > self.max_bytes:
+                return None, "OfficeSizeLimit"
+            data = self.blobs.read(digest)
+            self.folder.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 prefix="office-", suffix="." + suffix, dir=self.folder, delete=False
             ) as f:
                 path = Path(f.name)
                 f.write(data)
-            got = self.reader.read(path, app, self.timeout)
+            return self._read(path, app)
         except Exception:
-            # COM의 오류 문자열에는 경로·문서 내용이 섞일 수 있다.
-            ctx.conn.execute(
-                "UPDATE attachment_text SET status='failed',text_md='' WHERE blob_hash=?", (digest,)
-            )
-            return "OfficeReadError"
+            return None, "OfficeReadError"
         finally:
             if path is not None:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
                     raise RuntimeError("OfficeTempCleanupFailed") from None
+
+    def _process(self, ctx: BatchContext, digest: str, app: str, suffix: str) -> str | None:
+        got, error = (
+            self._prepared[1]
+            if self._prepared is not None and self._prepared[0] == digest
+            else self._read_document(digest, app, suffix)
+        )
+        self._prepared = None
         ctx.conn.execute(
             "UPDATE attachment_text SET status=?,text_md=?,extractor=?,created_at=? WHERE blob_hash=?",
-            (got.status, got.text if got.status == "done" else "", got.extractor, now_utc(), digest),
+            (
+                got.status if got else "failed",
+                got.text if got and got.status == "done" else "",
+                got.extractor if got else "office-" + app,
+                now_utc(),
+                digest,
+            ),
         )
         _announce(ctx.conn, self.state, digest)
-        return "OfficeReadFailed" if got.status == "failed" else None
+        return error
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         ids = ctx.params.get("mail_ids")

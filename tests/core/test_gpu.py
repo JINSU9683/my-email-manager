@@ -75,6 +75,45 @@ def test_handoff_unloads_previous_before_next_load() -> None:
     assert lease.owner == "ollama"
 
 
+def test_query_lease_waits_for_build_release_and_survives_build_cleanup() -> None:
+    events = []
+    lease = GpuLease(
+        {
+            "embedding": lambda: events.append("embedding"),
+            "ollama": lambda: events.append("ollama"),
+            "reranker": lambda: None,
+        }
+    )
+    lease.acquire("embedding")
+    with lease.query_use("rewrite") as available:
+        assert not available
+    lease.release_background("embedding")
+    with lease.query_use("rewrite") as available:
+        assert available and lease.owner == "ollama"
+    lease.release_background("ollama")
+    assert lease.owner == "ollama" and events == ["embedding"]
+    with lease.search_use() as available:
+        assert available
+    lease.release("reranker")
+
+
+def test_ollama_warm_uses_local_prompt_free_keep_alive() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from mailmgr.features.interpretation.adapters.ollama import warm
+
+    response = MagicMock()
+    response.__enter__.return_value = SimpleNamespace(status=200)
+    with patch("urllib.request.urlopen", return_value=response) as request:
+        assert warm("http://localhost:11434/v1", "local-model")
+        sent = request.call_args.args[0]
+        assert sent.full_url == "http://localhost:11434/api/generate"
+        assert json.loads(sent.data) == {"model": "local-model", "stream": False, "keep_alive": -1}
+        assert not warm("https://outside.test", "model")
+        assert request.call_count == 1
+
+
 def test_failed_unload_does_not_transfer_lease() -> None:
     def fail() -> None:
         raise RuntimeError("내리기 실패")

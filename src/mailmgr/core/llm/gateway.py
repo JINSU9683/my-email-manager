@@ -113,6 +113,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 num_predict=st.max_tokens,
                 reasoning=thinking if st.thinking is not None else (True if thinking else None),
                 format=st.response_format or "",
+                keep_alive=-1 if st.stage == "query_rewrite" else None,
                 client_kwargs={"timeout": st.timeout},
             )
         from langchain_openai import ChatOpenAI

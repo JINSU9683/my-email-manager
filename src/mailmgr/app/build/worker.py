@@ -9,6 +9,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
+from time import monotonic
 from typing import Any, TypeVar
 
 from mailmgr.app.assembly import gateway, handlers
@@ -54,8 +55,8 @@ def default_handlers(
         session = connect_outlook(True)
         return session.mailbox(), session.close
 
-    result[PST_CAPTURE] = PstCaptureJob(store.blobs)
-    result[COM_CAPTURE] = ComCaptureJob(store.blobs, open_mailbox)
+    result[PST_CAPTURE] = PstCaptureJob(store.blobs, batch_size=1)
+    result[COM_CAPTURE] = ComCaptureJob(store.blobs, open_mailbox, chunk=1)
     return result
 
 
@@ -201,7 +202,12 @@ def resume(store: Store, bid: int) -> None:
 
 class BuildWorker:
     def __init__(
-        self, settings: Settings, factory: Factory = default_handlers, *, runtime: SearchRuntime | None = None
+        self,
+        settings: Settings,
+        factory: Factory = default_handlers,
+        *,
+        runtime: SearchRuntime | None = None,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         self.settings, self.factory = settings, factory
         self.runtime = runtime
@@ -213,6 +219,41 @@ class BuildWorker:
         self._commands: queue.Queue[Callable[[Store], None]] = queue.Queue()
         self._gpu_lease: GpuLease | None = None
         self._gpu_bid: int | None = None
+        self._clock = clock
+        self._last_activity: float | None = None
+        self._resume_override = False
+
+    def activity(self) -> None:
+        with self._guard:
+            self._last_activity = self._clock()
+            self._resume_override = False
+        self.wake()
+
+    def _active(self) -> bool:
+        return (
+            not self._resume_override
+            and self._last_activity is not None
+            and self._clock() - self._last_activity < 600
+        )
+
+    def resume_now(self, store: Store) -> None:
+        with self._guard:
+            self._resume_override = True
+        with store.batch() as conn:
+            conn.execute(
+                "UPDATE build SET state='queued',pause_reason=NULL WHERE state='paused'"
+                " AND pause_reason='user_active'"
+            )
+        self.wake()
+
+    def activity_status(self) -> dict[str, Any]:
+        with self._guard:
+            return {
+                "active": self._active(),
+                "resume_in_seconds": max(0, int(600 - (self._clock() - self._last_activity)))
+                if self._active() and self._last_activity is not None
+                else 0,
+            }
 
     def gpu_waiting(self, bid: int) -> dict[str, float | str] | None:
         lease = self._gpu_lease
@@ -257,11 +298,12 @@ class BuildWorker:
 
     def pausing(self, bid: int) -> bool:
         with self._guard:
-            return bid in self._pauses
+            return bid in self._pauses or self._active()
 
     def clear_pause(self, bid: int) -> None:
         with self._guard:
             self._pauses.discard(bid)
+            self._resume_override = True
 
     def close(self) -> None:
         self._stop.set()
@@ -271,20 +313,40 @@ class BuildWorker:
 
     def _requested(self, bid: int) -> bool:
         with self._guard:
-            return self._stop.is_set() or bid in self._pauses
+            return self._stop.is_set() or bid in self._pauses or self._active()
 
     def _loop(self) -> None:
         store = Store(self.settings.data_dir)
         try:
+            with store.batch() as conn:
+                conn.execute(
+                    "UPDATE build SET state='queued',pause_reason=NULL WHERE state='paused'"
+                    " AND pause_reason='user_active'"
+                )
             while not self._stop.is_set():
                 self._wake.clear()
                 self._drain(store)
-                if not self.run_next(store):
+                try:
+                    if not self.run_next(store):
+                        self._wake.wait(1)
+                except Exception:
+                    logging.getLogger(__name__).exception("", extra={"safe_event": "build_thread_exception"})
                     self._wake.wait(1)
         finally:
             store.close()
 
     def run_next(self, store: Store) -> bool:
+        if (
+            not self._active()
+            and store.writer.execute(
+                "SELECT 1 FROM build WHERE state='paused' AND pause_reason='user_active' LIMIT 1"
+            ).fetchone()
+        ):
+            with store.batch() as conn:
+                conn.execute(
+                    "UPDATE build SET state='queued',pause_reason=NULL WHERE state='paused'"
+                    " AND pause_reason='user_active'"
+                )
         row = store.writer.execute(
             "SELECT * FROM build WHERE state IN ('running','queued')"
             " ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, id LIMIT 1"
@@ -304,6 +366,9 @@ class BuildWorker:
                         (json.dumps(json.loads(row["params"])["model"]),),
                     )
                     conn.execute("UPDATE build SET prepared=1 WHERE id=?", (bid,))
+            if self._boundary(store, bid):
+                self._paused(store, bid)
+                return True
             jobs = (
                 default_handlers(store, self.settings, self.runtime)
                 if self.factory is default_handlers
@@ -402,6 +467,9 @@ class BuildWorker:
                     "UPDATE build SET state='done',finished_at=?,error=NULL WHERE id=?", (now_utc(), bid)
                 )
         except Exception:
+            logging.getLogger(__name__).exception(
+                "", extra={"safe_event": "build_exception", "build_id": bid}
+            )
             with store.batch() as conn:
                 conn.execute(
                     "UPDATE build SET state='failed',error=? WHERE id=?",
@@ -486,6 +554,8 @@ class BuildWorker:
         return self._requested(bid)
 
     def _paused(self, store: Store, bid: int, *, reason: str | None = None) -> None:
+        with self._guard:
+            reason = "user" if bid in self._pauses else "user_active" if self._active() else reason
         # 정상 서버 종료도 재기동 때 자동으로 이어 하도록 running을 유지한다.
         with store.batch() as conn:
             conn.execute(

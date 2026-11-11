@@ -29,6 +29,7 @@
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
       <p class="notice"><span class="badge badge-progress">P0 기본 구현 완료 · 회사 PC 설치 시험 전</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인(벡터·키워드), 초기 구축 마법사와 메일 원천 관리, 작업 스케줄러 정기 실행(1시간·02:00·아침 알림)이 만들어져 있습니다. P1은 검색(백엔드·검색 탭·평가·품질 조정)과 메일 뷰어를 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤습니다. 메일함 목록과 2단 읽기 창도 구현했고 합성 5만 통 성능·브라우저 격리를 검증했습니다. 회사 PC 평가가 남았습니다.</p>
+      <p class="notice">서버는 읽기 요청을 별도 스레드에서 처리하며 적재는 한 항목씩 커밋합니다. 검색·메일함·메일 열기를 사용하면 적재와 GPU를 양보하고, 마지막 사용 10분 뒤 자동 재개합니다. 검색은 원 질문 결과를 먼저 보인 뒤 별도 변환 결과와 필터 칩으로 보강합니다. 로컬 모델 예열 상태는 헬스 API로 제공하며 서버 로그는 민감한 값 없이 매일 회전해 14일 보관합니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
         <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
@@ -102,13 +103,13 @@
             <text x="424" y="122" text-anchor="middle">선별</text>
             <text class="svg-sub" x="424" y="139" text-anchor="middle">등재 판정·판단 요청</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 · 메일 해석 (P0)" data-desc="첨부 처리는 바이트로 문서 형식을 판별하고 Word·Excel·PowerPoint·PDF·HTML과 첨부된 메일의 텍스트를 읽습니다. 옛 Office·암호화·사내 DRM 의심 문서는 다음 Office 단계에서 읽기 전용·매크로 끔으로 엽니다(50MiB·120초 제한, 임시 원본 즉시 삭제). 설정에서 설치 여부·켜짐을 확인하며 원천·진행 화면에 Office 대기 수를 보입니다. 사용자 PowerPoint는 종료하지 않습니다. 장식 이미지는 크기로 거르고 내용 이미지·첨부를 로컬 모델로 설명해 메일마다 100자 요약과 본문과의 관계를 AI층에 둡니다. 해석은 기본 02:00~07:00에 최근 메일부터 합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 · 메일 해석 (P0)" data-desc="첨부 처리는 바이트로 문서 형식을 판별하고 Word·Excel·PowerPoint·PDF·HTML과 첨부된 메일의 텍스트를 읽습니다. 옛 Office·암호화·사내 DRM 의심 문서는 다음 Office 단계에서 읽기 전용·매크로 끔으로 엽니다(50MiB·120초 제한, 임시 원본 즉시 삭제). 설정에서 설치 여부·켜짐을 확인하며 원천·진행 화면에 Office 대기 수를 보입니다. 일시 실패는 1·2초 대기 뒤 최대 2회 재시도하고 암호 문서는 재시도하지 않습니다. 실패 원인은 시간초과·보호됨·기타로만 기록합니다. 사용자 PowerPoint는 종료하지 않습니다. 장식 이미지는 크기로 거르고 내용 이미지·첨부를 로컬 모델로 설명해 메일마다 100자 요약과 본문과의 관계를 AI층에 둡니다. 해석은 기본 02:00~07:00에 최근 메일부터 합니다.">
             <rect x="504" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="640" y="105" text-anchor="end">P0</text>
             <text x="576" y="122" text-anchor="middle">첨부 · 메일 해석</text>
             <text class="svg-sub" x="576" y="139" text-anchor="middle">추출 → 설명·요약</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 질의 변환(필터·한영 변형 질의) → 키워드·의미 검색 결합(RRF) → 관계 확장 순으로 처리하고(리랭커는 켜는 선택, 기본 끔), 결과는 스레드별로 접어 보여 줍니다. "첨부 안에서도 찾기"를 끄면 제목·본문 글에서만 찾습니다. 샘플 96문항 Recall@10 0.98, 평균 응답 변환 포함 2.3초. P0에서는 색인만 만듭니다: 본문 청크마다 스레드 제목·메일 요약·관계 문장을 붙인 KURE-v3 벡터, 파일 해시마다 한 번 만드는 첨부·이미지 벡터, Kiwi 키워드 색인(붙여 쓴 복합명사는 2글자 조각도 함께).">
+          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 원 질문의 키워드·의미 결과를 먼저 보이고, 별도 질의 변환(필터·한영 변형 질의)과 관계 확장 결과로 보강합니다(리랭커는 보강에서만 켜는 선택, 기본 끔). 서버 시작 때 질의 모델을 예열하고 로컬 Ollama를 유지하며, 결과는 스레드별로 접어 보여 줍니다. &quot;첨부 안에서도 찾기&quot;를 끄면 제목·본문 글에서만 찾습니다. 샘플 96문항 Recall@10 0.98, 평균 응답 변환 포함 2.3초. P0에서는 색인만 만듭니다: 본문 청크마다 스레드 제목·메일 요약·관계 문장을 붙인 KURE-v3 벡터, 파일 해시마다 한 번 만드는 첨부·이미지 벡터, Kiwi 키워드 색인(붙여 쓴 복합명사는 2글자 조각도 함께).">
             <rect x="656" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="792" y="105" text-anchor="end">P1</text>
             <text x="728" y="122" text-anchor="middle">검색</text>
@@ -222,7 +223,7 @@
       <div class="module-grid">
         <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-progress">P0 진행 중</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
         <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-progress">P0 기본 · P2</span></header><p>OpenAI 호환·Claude 방식·codex exec 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
-        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-progress">P0 진행 중</span></header><p>1시간·02:00 작업 실행, 미완료 빌드가 있으면 1시간 수집을 건너뛰고 그 횟수와 사유를 알립니다. GPU 여유가 부족하면 중단 요청을 확인하며 기다리고 한도 뒤 일시정지합니다. 묶음 단위 진행 위치 저장(이어하기), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-progress">P0 진행 중</span></header><p>1시간·02:00 작업 실행, 미완료 빌드가 있으면 1시간 수집을 건너뛰고 그 횟수와 사유를 알립니다. GPU 여유가 부족하면 중단 요청을 확인하며 기다리고 한도 뒤 일시정지합니다. 메일·파일 한 건 단위 진행 위치 저장(이어하기), 사용 중 자동 일시중지와 GPU 반환·10분 유휴 재개(수동 중지는 유지), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
@@ -276,8 +277,9 @@
           <h3>검색 탭</h3>
           <ol class="steps">
             <li>질문</li>
-            <li>질의 변환: 검색어, 기간·인물 필터(칩), 한영 변형 질의</li>
-            <li>키워드·의미 검색 결합 → 관계 확장(리랭커는 켰을 때만)</li>
+            <li>원 질문 키워드·의미 검색 결과 먼저 표시</li>
+            <li>별도 질의 변환: 검색어, 기간·인물 필터(칩), 한영 변형 질의 → 보강된 결과 N건 추가. 새 검색은 지난 응답을 취소·무시</li>
+            <li>보강 결과는 같은 메일·스레드를 중복 없이 합치고, 자동 필터가 생기면 그 범위로 맞춤(리랭커는 켰을 때만)</li>
             <li>스레드별로 접힌 목록, 클릭하면 메일 뷰어</li>
           </ol>
         </article>
@@ -306,6 +308,7 @@
         <thead><tr><th>기능 / 모듈</th><th>상태</th><th>설명</th></tr></thead>
         <tbody>
           <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획, PoC 결과, P0 설계 문서)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
+          <tr><td>서버 안정성과 검색 첫 결과</td><td><span class="badge badge-done">구현</span></td><td>요청 스레드·한 항목 커밋·사용 중 자동 중지·두 단계 검색·로컬 예열·Office 재시도. 회사 PC 실측 남음</td></tr>
           <tr><td>프로젝트 골격(패키지 구조, 로컬 웹 서버, 화면 셸, 검사 도구)</td><td><span class="badge badge-done">완료</span></td><td>P0 2단계</td></tr>
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트, 임베딩)</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 3단계 기본 구현, 7단계 임베딩·GPU 임대, 9단계 작업 스케줄러 정기 실행</td></tr>
           <tr><td>수집·정규화</td><td><span class="badge badge-progress">진행 중</span></td><td>P0 4단계 기본 구현, 9단계에서 정기 실행 연결, 10단계 범주·오프라인 기간 밖 구분과 5만 통 성능 확인</td></tr>

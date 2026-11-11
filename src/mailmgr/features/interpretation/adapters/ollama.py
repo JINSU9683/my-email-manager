@@ -6,7 +6,25 @@ import json
 import urllib.request
 from urllib.parse import urlsplit
 
-LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def warm(base_url: str, model: str, timeout: float = 30) -> bool:
+    """프롬프트 없이 로컬 모델만 올리고 명시적인 GPU 양보 전까지 유지한다."""
+    parts = urlsplit(base_url)
+    if parts.scheme not in {"http", "https"} or parts.hostname not in LOCAL_HOSTS:
+        return False
+    body = json.dumps({"model": model, "stream": False, "keep_alive": -1}).encode()
+    request = urllib.request.Request(  # noqa: S310 - 로컬 주소만 허용
+        f"{parts.scheme}://{parts.netloc}/api/generate",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            return bool(200 <= response.status < 300)
+    except (OSError, ValueError):
+        return False
 
 
 def unload_all(base_url: str, timeout: float = 10) -> bool:
