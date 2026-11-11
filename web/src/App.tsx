@@ -32,6 +32,13 @@ function HomeApp() {
   const choose = (name: Tab) => {
     setTab(name)
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${HASH_OF[name] ?? ''}`)
+    // 마법사는 탭을 나가면 사라지고 돌아올 때 setup으로 단계를 정한다. 처음 받은 값은 그사이
+    // 진행(연결 시험·적재 시작·첫 물결)을 모르므로 돌아올 때마다 서버 단계를 다시 받는다.
+    if (name === '초기 구축' && setup && !setup.completed) {
+      const previous = setup
+      setSetup(null)
+      request<Setup>('/setup').then(setSetup).catch(() => { setSetup(previous); setError(true) })
+    }
   }
 
   useEffect(() => {
