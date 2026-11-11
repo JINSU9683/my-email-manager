@@ -3,9 +3,9 @@ export class HttpError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status }
 }
 
-export async function request<T>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function request<T>(url: string, body?: unknown, signal?: AbortSignal, method = 'POST'): Promise<T> {
   const response = await fetch(`/api${url}`, body === undefined ? { signal } : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   })
   let data: T & { detail?: unknown }
   try { data = await response.json() as T & { detail?: unknown } }

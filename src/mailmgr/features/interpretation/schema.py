@@ -60,3 +60,19 @@ CREATE TABLE scan_reading (
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        "interpretation",
+        3,
+        """
+CREATE TABLE image_summary (
+ blob_hash TEXT PRIMARY KEY REFERENCES image_text(blob_hash) ON DELETE CASCADE,
+ status TEXT NOT NULL CHECK(status IN ('done','failed','refused')),
+ summary TEXT NOT NULL DEFAULT '' CHECK(length(summary)<=100),
+ model TEXT, ai_run_id INTEGER REFERENCES ai_run(id),
+ attempts INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+);
+""",
+    )
+)

@@ -161,6 +161,11 @@ def _file_raw_input(
     description = att["description"] if att else ""
     image_text = img["text_md"] if img else ""
     image_description = img["description"] if img else ""
+    summary = conn.execute(
+        "SELECT summary FROM image_summary WHERE blob_hash=? AND status='done'", (key,)
+    ).fetchone()
+    if summary:
+        image_description = f"{summary[0]}\n{image_description}"
     if kind == "image" or img:
         return "image", key, name, image_description, image_text, "image_text"
     return (

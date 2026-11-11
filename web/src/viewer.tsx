@@ -5,6 +5,7 @@ type Person = { kind: string; name: string | null; address: string | null }
 type Attachment = {
   id: number; filename: string; size: number; mime: string; inline: boolean
   blob_hash: string | null
+  summary?: string | null
   url: string; text_url: string | null; open_url: string | null
 }
 type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null; restored: boolean; has_attachments: boolean; normalized: boolean; status: string | null }
@@ -101,7 +102,7 @@ function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: Vie
   const chunk = new URLSearchParams(window.location.search).get('chunk')
   const evidenceFile = mail?.attachments.find(a => a.id === evidence?.attachment_id || (!!evidence?.blob_hash && a.blob_hash === evidence.blob_hash))
   const selectedPreview = preview ?? (evidence?.part !== 'mail_body' ? evidenceFile : null)
-  const files = mail?.attachments.filter(a => !a.inline || a.id === evidenceFile?.id) ?? []
+  const files = mail?.attachments.filter(a => !a.inline || a.summary || a.id === evidenceFile?.id) ?? []
   const thread = mail?.thread.filter(item => !embedded || (item.normalized && ['indexed', 'record_only'].includes(item.status ?? ''))) ?? []
 
   useEffect(() => {
@@ -160,10 +161,11 @@ function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: Vie
         {files.length > 0 && <section className="attachment-bar" ref={attachments} aria-label={`첨부 ${files.length}개`}>
           <ul className="attachment-chips">{files.map(file => {
             const previewable = file.mime.startsWith('image/') || file.mime === 'application/pdf'
-            return <li key={file.id} data-attachment={file.id} className={file.id === evidenceFile?.id ? 'evidence-file' : ''}>
+            return <li key={file.id} data-attachment={file.id} className={[file.id === evidenceFile?.id ? 'evidence-file' : '', file.summary ? 'has-summary' : ''].filter(Boolean).join(' ')}>
               {file.open_url ? <a className="chip-main" href={file.open_url} aria-label={`${file.filename} 메일 열기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></a>
                 : previewable ? <button type="button" className="chip-main" onClick={() => setPreview(file)} aria-label={`${file.filename} 미리보기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></button>
                 : <a className="chip-main" href={file.url} download={file.filename} aria-label={`${file.filename} 내려받기`}>{chipIcon(file)}<span><strong>{file.filename}</strong><small>{size(file.size)}</small></span></a>}
+              {file.summary && <span className="image-summary" title={file.summary}>{file.summary}</span>}
               <span className="chip-actions">{(file.open_url || previewable) && <a href={file.url} download={file.filename}>내려받기</a>}{file.text_url && <a href={file.text_url} target="_blank" rel="noopener noreferrer">추출 텍스트</a>}</span>
             </li>
           })}</ul>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { request } from './http.ts'
 import { SearchQuality } from './search-quality.tsx'
 import { MailboxSettings } from './mailbox.tsx'
+import { Connections, LlmSettings } from './llm-settings.tsx'
 
 export type Setup = {
   completed: boolean; current_step: number; embedding_model: string | null
@@ -11,11 +12,6 @@ type Candidate = { name: string; model: string; size: string; vram_gb: number; s
 type Download = { state: string; model: string | null; received_bytes: number; total_bytes: number; error?: string }
 type Source = { id: number; kind: string; display_name: string; path: string | null; status: string; mail_count: number; last_scan_at: string | null; folder_count: number; fallback: boolean }
 type Folder = { entry_id: string; store_id: string; path: string; name: string; count: number; depth: number; default: boolean; selectable: boolean; pst?: boolean }
-
-function kindLabel(kind: string, url: string) {
-  if (/^https?:\/\/(127\.0\.0\.1|localhost):11434/.test(url)) return 'Ollama(로컬)'
-  return kind === 'anthropic' ? 'Claude 방식' : kind === 'codex_exec' ? 'Codex CLI' : 'OpenAI 호환'
-}
 
 type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
 type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[] }
@@ -174,42 +170,6 @@ function Environment() {
   </section>
 }
 
-function Connections({ onTested }: { onTested: (ok: boolean) => void }) {
-  const { data, error, refresh } = useRemote<{ items: { name: string; base_url: string; kind: string; allowed: string[]; has_key: boolean }[] }>('/llm/endpoints')
-  const [name, setName] = useState('')
-  const [url, setUrl] = useState('')
-  const [kind, setKind] = useState('openai')
-  const [key, setKey] = useState('')
-  const [company, setCompany] = useState(false)
-  const [model, setModel] = useState('gemma4:e4b')
-  const [message, setMessage] = useState('')
-  const [pending, setPending] = useState(false)
-  const test = async (endpoint: string) => {
-    setPending(true); setMessage('연결 시험 중…')
-    try {
-      const result = await request<{ ok: boolean; seconds: number; detail: string }>(`/llm/endpoints/${encodeURIComponent(endpoint)}/test`, { model })
-      setMessage(`${result.detail} (${result.seconds}초)`)
-      if (endpoint === 'ollama') onTested(result.ok)
-    } catch (e) { setMessage(String(e)) }
-    finally { setPending(false) }
-  }
-  const save = async () => {
-    setPending(true); setMessage('')
-    const secret = key; setKey('')
-    try {
-      await request('/llm/endpoints', { name, base_url: url, kind, allowed: company ? ['public', 'company_mail'] : ['public'], ...(secret ? { api_key: secret } : {}) })
-      setMessage('연결을 저장했습니다. 연결 시험을 실행하세요.'); await refresh()
-    } catch (e) { setMessage(String(e)) }
-    finally { setPending(false) }
-  }
-  return <section className="card setup-form"><p>로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: gemma4:e4b, qwen3-vl:8b-instruct</p>
-    <label>연결 시험 모델<input value={model} onChange={(e) => setModel(e.target.value)} /></label>
-    {data?.items.map((item) => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {kindLabel(item.kind, item.base_url)} · {item.base_url}<p className="muted">{item.allowed.includes('company_mail') ? '회사 메일 허용' : 'public만 허용: 회사 메일을 보내는 단계에는 사용할 수 없습니다.'} · 키 {item.has_key ? '저장됨' : '없음'}</p></div><div className="actions"><button disabled={pending || !model.trim()} onClick={() => void test(item.name)}>연결 시험</button></div></div>)}
-    <details><summary>사내·외부 연결 추가 / 수정</summary><label>이름<input value={name} onChange={(e) => setName(e.target.value)} /></label><label>주소<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" /></label><label>방식<select value={kind} onChange={(e) => setKind(e.target.value)}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option></select></label><label>API 키<input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} /></label><p className="muted">키는 Windows 자격 증명 관리자에 저장합니다. 빈 칸이면 기존 키를 유지합니다.</p><label><input type="checkbox" checked={company} onChange={(e) => setCompany(e.target.checked)} />회사 메일 전송 허용(로컬 또는 사내 연결만)</label><div className="actions"><button disabled={pending || !name || !url} onClick={() => void save()}>저장</button></div></details>
-    {(message || error) && <p role="status">{message || error}</p>}
-  </section>
-}
-
 export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?: (has: boolean) => void; showBuilds?: boolean }) {
   const { data, error, refresh } = useRemote<{ items: Source[]; interpretation: InterpretationBacklog; office_pending: number }>('/sources')
   const [paths, setPaths] = useState('')
@@ -345,6 +305,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
 }
 
 export function SettingsView() {
+  const [tab, setTab] = useState('일반')
   const [confirmed, setConfirmed] = useState(false)
   const [model, setModel] = useState('')
   const [message, setMessage] = useState('')
@@ -356,7 +317,7 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><BuildProgress key={buildRevision} /><MailboxSettings /><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>
+  return <><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === 'LLM 단계' ? <LlmSettings /> : <><BuildProgress key={buildRevision} /><MailboxSettings /><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</>
 }
 
 function GpuSettings() {

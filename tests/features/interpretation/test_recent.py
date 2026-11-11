@@ -17,7 +17,12 @@ from mailmgr.core.llm import LlmGateway, LlmUnavailable, MemoryCredentialStore
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT, RecentJob, pending_mails
-from mailmgr.features.interpretation.service import DESCRIPTION_STAGE, MAIL_STAGE, VISION_STAGE
+from mailmgr.features.interpretation.service import (
+    DESCRIPTION_STAGE,
+    IMAGE_SUMMARY_STAGE,
+    MAIL_STAGE,
+    VISION_STAGE,
+)
 
 
 @pytest.mark.parametrize(
@@ -247,13 +252,15 @@ def test_shared_images_vision_before_descriptions_and_mails(tmp_path: Path) -> N
                 return GenericFakeChatModel(messages=iter([AIMessage("글자\n설명: 파란 그림")]))
             if st.stage == DESCRIPTION_STAGE:
                 return GenericFakeChatModel(messages=iter([AIMessage("파란 그림 첨부")]))
+            if st.stage == IMAGE_SUMMARY_STAGE:
+                return GenericFakeChatModel(messages=iter([AIMessage("파란 그림")]))
             return fake(ep, st, key)
 
         gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", models)
         job = RecentJob(store.blobs, tmp_path / "okf", lambda *_: "indexed", gw, clock=Clock())
         runner = JobRunner(store, {RECENT: job})
         assert runner.run(runner.submit(RECENT)) == JobState.DONE
-        assert calls == [VISION_STAGE, DESCRIPTION_STAGE, MAIL_STAGE, MAIL_STAGE]
+        assert calls == [VISION_STAGE, IMAGE_SUMMARY_STAGE, DESCRIPTION_STAGE, MAIL_STAGE, MAIL_STAGE]
         assert store.writer.execute("SELECT COUNT(*) FROM image_text").fetchone()[0] == 1
     finally:
         store.close()

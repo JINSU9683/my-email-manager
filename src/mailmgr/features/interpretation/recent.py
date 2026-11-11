@@ -23,6 +23,7 @@ from mailmgr.features.interpretation.service import (
     MailsJob,
     MailState,
     Release,
+    mail_files,
     mail_input,
 )
 
@@ -51,7 +52,15 @@ def pending_mails(
         if current not in ELIGIBLE:
             continue
         value = mail_input(conn, mid, str(current)) if row["input_hash"] else None
-        if value is None or row["input_hash"] != value.input_hash:
+        summary_pending = any(
+            conn.execute(
+                "SELECT 1 FROM image_text t LEFT JOIN image_summary s USING(blob_hash)"
+                " WHERE t.blob_hash=? AND t.status='done' AND s.blob_hash IS NULL",
+                (ref.blob_hash,),
+            ).fetchone()
+            for ref in mail_files(conn, mid, "")
+        )
+        if value is None or row["input_hash"] != value.input_hash or summary_pending:
             result.append(mid)
             if limit is not None and len(result) >= limit:
                 break

@@ -119,4 +119,4 @@ def parse_mail_reply(reply: str, ids: set[str]) -> MailReading:
 
 
 def description_prompt(text: str) -> str:
-    return f"<문서>\n{text[:12000]}\n</문서>\n\n위 문서를 평문 서너 문장으로 설명하라."
+    return f"<문서>\n{text[:12000]}\n</문서>"

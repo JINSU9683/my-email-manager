@@ -171,6 +171,7 @@ class LlmGateway:
         retry_instruction: str | None = None,
     ) -> LlmResult:
         st = load_stage(conn, stage)
+        retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         ep = load_endpoint(conn, st.endpoint)
         self._check_allowed(stage, ep, data_class)
         model = self._model(ep, st)
@@ -245,18 +246,25 @@ class LlmGateway:
             stage="connection_test", endpoint=ep.name, model=model, effort=effort, max_tokens=2048
         )
         started = time.perf_counter()
+        secret = self.credentials.get(ep.credential_name) if ep.credential_name else None
+
+        def redact(text: str) -> str:
+            return text.replace(secret, "[키 제거됨]") if secret else text
+
         try:
             reply = self._model(ep, st).invoke([HumanMessage("Reply with the single word: pong")])
         except Exception as exc:  # 연결 시험은 실패 원인을 화면에 보여 준다
-            return False, round(time.perf_counter() - started, 2), f"{type(exc).__name__}: {exc}"
-        return True, round(time.perf_counter() - started, 2), _text_of(reply)[:200]
+            return False, round(time.perf_counter() - started, 2), redact(f"{type(exc).__name__}: {exc}")
+        return True, round(time.perf_counter() - started, 2), redact(_text_of(reply))[:200]
 
     def _model(self, ep: Endpoint, st: StageConfig) -> BaseChatModel:
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
         return self.chat_factory(ep, st, api_key)
 
     def _check_allowed(self, stage: str, ep: Endpoint, data_class: DataClass) -> None:
-        if data_class in ep.allowed:
+        if data_class in ep.allowed and not (
+            ep.kind == EndpointKind.CODEX_EXEC and data_class != DataClass.PUBLIC
+        ):
             return
         self.blocked_log.parent.mkdir(parents=True, exist_ok=True)
         record = {"at": now_utc(), "stage": stage, "endpoint": ep.name, "data_class": str(data_class)}

@@ -184,3 +184,13 @@ mark { background: #fef08a; color: inherit; }
   .mailbox-back { display: inline-block; }
   .mailbox-list { max-height: 65vh; }
 }
+/* 연결과 단계는 같은 화면에서 비교하며 작은 화면에서는 세로로 읽는다. */
+.llm-settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 1rem; align-items: start; }
+.llm-settings-grid .card { min-width: 0; }
+.llm-settings-grid textarea { width: 100%; box-sizing: border-box; resize: vertical; line-height: 1.5; }
+.llm-settings-grid .endpoint { flex-wrap: wrap; overflow-wrap: anywhere; }
+.llm-history pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: .75rem; background: #f4f6f8; }
+.attachment-chips li.has-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: min(340px, 100%); }
+.attachment-chips .has-summary .chip-actions { grid-column: 2; grid-row: 1; }
+.image-summary { grid-column: 1 / -1; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #526172; font-size: .85rem; }
+@media (max-width: 1000px) { .llm-settings-grid { grid-template-columns: 1fr; } }

@@ -19,6 +19,7 @@ from mailmgr.features.interpretation.domain.rules import parse_mail_reply, summa
 from mailmgr.features.interpretation.service import (
     DESCRIPTION_STAGE,
     FILES,
+    IMAGE_SUMMARY_STAGE,
     MAILS,
     VISION_STAGE,
     FilesJob,
@@ -49,6 +50,8 @@ class FakeModels:
                     return AIMessage(owner.vision)
                 if st.stage == DESCRIPTION_STAGE:
                     return AIMessage(DESCRIPTION)
+                if st.stage == IMAGE_SUMMARY_STAGE:
+                    return AIMessage("측정 화면의 주파수는 10kHz다.")
                 if owner.mail is not None:
                     return AIMessage(owner.mail)
                 value = json.loads(input[-1].content)

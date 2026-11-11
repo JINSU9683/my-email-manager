@@ -14,6 +14,28 @@ from mailmgr.features.search.query import SearchService
 
 from .conftest import FakeEmbedding, add_mail, indexer, run_index
 
+
+def test_evaluation_candidates_use_database_prompt(store: Store) -> None:
+    from core.test_llm import Recorder
+    from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+    from mailmgr.features.search.evaluation import generate_candidates
+
+    with store.batch() as conn:
+        ensure_default_llm(conn)
+        add_mail(conn, 1)
+        conn.execute(
+            "UPDATE llm_stage SET system_prompt='custom eval instruction',prompt_version='eval-v2'"
+            " WHERE stage='eval_question'"
+        )
+    run_index(indexer(store, FakeEmbedding())[0])
+    recorder = Recorder('{"questions":[{"question":"프로젝트 검토 결과는?","mail_id":1,"type":"body"}]}')
+    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", recorder)
+    assert generate_candidates(store.writer, gateway)[0]["answer_mail_ids"] == [1]
+    assert recorder.sent[0][0].content == "custom eval instruction"
+    assert len(recorder.sent[0]) == 2
+    assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == "eval-v2"
+
+
 RELEASE = Path(__file__).resolve().parents[3] / "pst_sample" / "2026-11-08_v1.0.0"
 
 

@@ -237,6 +237,8 @@ def test_endpoint_keys_never_reflected(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(api, "WindowsCredentialStore", lambda: creds)
 
     class Gateway:
+        credentials = creds
+
         def test_endpoint(self, *args: object) -> tuple[bool, float, str]:
             return False, 0.1, "provider reflected test-secret-key"
 

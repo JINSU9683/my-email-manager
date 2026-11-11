@@ -21,8 +21,6 @@ from mailmgr.core.llm.gateway import InvalidResponse
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.interpretation.adapters.images import scan_pages, to_png
 from mailmgr.features.interpretation.domain.rules import (
-    MAIL_RETRY_INSTRUCTION,
-    VISION_PROMPT,
     VisionRefused,
     description_prompt,
     parse_mail_reply,
@@ -33,6 +31,7 @@ from mailmgr.features.interpretation.domain.rules import (
 FILES = "interpretation.files"
 MAILS = "interpretation.mails"
 VISION_STAGE = "image_text"
+IMAGE_SUMMARY_STAGE = "image_summary"
 DESCRIPTION_STAGE = "attachment_description"
 MAIL_STAGE = "mail_interpretation"
 ELIGIBLE = frozenset({"indexed", "record_only"})
@@ -55,7 +54,7 @@ def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) ->
         [
             HumanMessage(
                 content=[
-                    {"type": "text", "text": VISION_PROMPT},
+                    {"type": "text", "text": "이미지 자료"},
                     {"type": "image_url", "image_url": {"url": url}},
                 ]
             )
@@ -188,6 +187,14 @@ class FilesJob:
         ):
             if r[0] in eligible:
                 result.append(("image", str(r[0])))
+        summaries = [
+            ("image_summary", str(row[0]))
+            for row in conn.execute(
+                "SELECT t.blob_hash FROM image_text t LEFT JOIN image_summary s USING(blob_hash)"
+                " WHERE t.status='done' AND s.blob_hash IS NULL ORDER BY t.blob_hash"
+            )
+            if row[0] in eligible
+        ]
         attachments = (
             {ref.blob_hash for ref in refs if ref.kind == "attachment"}
             if refs is not None
@@ -221,7 +228,7 @@ class FilesJob:
             ):
                 continue
             descriptions.append(("attachment", h))
-        return (result + scans + descriptions)[:limit]
+        return (result + summaries + scans + descriptions)[:limit]
 
     def _switch(self, conn: sqlite3.Connection, stage: str | None) -> None:
         if stage is not None:
@@ -239,7 +246,11 @@ class FilesJob:
             eligible = eligible_hashes(ctx.conn, self.mail_state)
             items = [
                 (kind, str(r[0]))
-                for kind, table in (("image", "image_text"), ("attachment", "attachment_interpretation"))
+                for kind, table in (
+                    ("image", "image_text"),
+                    ("image_summary", "image_summary"),
+                    ("attachment", "attachment_interpretation"),
+                )
                 for r in ctx.conn.execute(
                     f"SELECT blob_hash FROM {table} WHERE status IN ('failed','refused') ORDER BY blob_hash"  # noqa: S608
                 )
@@ -264,9 +275,12 @@ class FilesJob:
 
     def process_item(self, ctx: BatchContext, kind: str, h: str) -> None:
         """합친 해석 단계와 실패 재시도가 같은 항목 처리·실패 기록을 사용한다."""
-        table = {"image": "image_text", "scan": "scan_reading", "attachment": "attachment_interpretation"}[
-            kind
-        ]
+        table = {
+            "image": "image_text",
+            "image_summary": "image_summary",
+            "scan": "scan_reading",
+            "attachment": "attachment_interpretation",
+        }[kind]
         ref = f"{'attachment' if kind == 'scan' else kind}:{h}"
         if ctx.params.get("retry_failed"):
             ctx.conn.execute(f"DELETE FROM {table} WHERE blob_hash=? AND status!='done'", (h,))  # noqa: S608
@@ -275,6 +289,8 @@ class FilesJob:
         try:
             if kind == "image":
                 self._image(ctx.conn, h)
+            elif kind == "image_summary":
+                self._summary(ctx.conn, h)
             elif kind == "scan":
                 self._scan(ctx.conn, h)
             else:
@@ -364,6 +380,55 @@ class FilesJob:
             attempts + result.attempts,
             scan_model,
         )
+
+    def _summary(self, conn: sqlite3.Connection, h: str) -> None:
+        if self.gateway is None:
+            return
+        reading = conn.execute(
+            "SELECT * FROM image_text WHERE blob_hash=? AND status='done'", (h,)
+        ).fetchone()
+        if reading is None:
+            return
+        self._switch(conn, IMAGE_SUMMARY_STAGE)
+
+        def validate(text: str) -> None:
+            if not text.strip() or len(text.strip()) > 100 or "\n" in text.strip():
+                raise InvalidResponse("이미지 요약은 한 줄 1~100자여야 한다")
+
+        result = self.gateway.invoke(
+            conn,
+            IMAGE_SUMMARY_STAGE,
+            [
+                HumanMessage(
+                    json.dumps(
+                        {"text": reading["text_md"], "description": reading["description"]},
+                        ensure_ascii=False,
+                    )
+                )
+            ],
+            DataClass.COMPANY_MAIL,
+            validate=validate,
+        )
+        conn.execute(
+            "INSERT INTO image_summary(blob_hash,status,summary,model,ai_run_id,attempts,created_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (
+                h,
+                result.status,
+                result.text.strip() if result.status == "done" else "",
+                result.model,
+                result.ai_run_id,
+                result.attempts,
+                now_utc(),
+            ),
+        )
+        # 공유 이미지를 쓰는 메일 모두의 검색 색인을 갱신한다.
+        for row in conn.execute(
+            "SELECT mail_id FROM body_image WHERE blob_hash=? UNION"
+            " SELECT mail_id FROM attachment WHERE blob_hash=?",
+            (h, h),
+        ):
+            publish(conn, MAIL_INTERPRETED, {"mail_id": row[0]})
 
     def _scan(self, conn: sqlite3.Connection, h: str) -> None:
         if self.gateway is None:
@@ -622,7 +687,6 @@ class MailsJob:
                 [HumanMessage(json.dumps(data, ensure_ascii=False))],
                 DataClass.COMPANY_MAIL,
                 validate=lambda text: parse_mail_reply(text, ids),
-                retry_instruction=MAIL_RETRY_INSTRUCTION,
             )
             status = "done" if result.status == "done" else "failed"
             model, run_id = result.model, result.ai_run_id
@@ -654,7 +718,7 @@ class MailsJob:
 def retry(conn: sqlite3.Connection, hashes: Sequence[str] = (), mail_ids: Sequence[int] = ()) -> int:
     count = 0
     for h in hashes:
-        for table in ("image_text", "attachment_interpretation", "scan_reading"):
+        for table in ("image_summary", "image_text", "attachment_interpretation", "scan_reading"):
             count += conn.execute(
                 f"DELETE FROM {table} WHERE blob_hash = ? AND status != 'done'",  # noqa: S608 - 상수 목록
                 (h,),

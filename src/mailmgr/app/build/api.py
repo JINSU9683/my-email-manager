@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
@@ -31,6 +32,8 @@ from mailmgr.core.llm import (
     DataClass,
     Endpoint,
     EndpointKind,
+    LlmGateway,
+    MemoryCredentialStore,
     WindowsCredentialStore,
     load_endpoint,
     save_endpoint,
@@ -80,7 +83,7 @@ class ModelIn(BaseModel):
 
 class EndpointIn(BaseModel):
     name: str = Field(pattern=r"^[\w-]{1,64}$")
-    kind: Literal["openai", "anthropic"] = "openai"
+    kind: Literal["openai", "anthropic", "codex_exec"] = "openai"
     base_url: str = Field(max_length=2000)
     allowed: list[DataClass] = Field(default_factory=lambda: [DataClass.PUBLIC])
     api_key: SecretStr | None = None
@@ -88,6 +91,40 @@ class EndpointIn(BaseModel):
 
 class TestIn(BaseModel):
     model: str = Field(default="gemma4:e4b", min_length=1, max_length=200)
+
+
+class DraftTestIn(EndpointIn):
+    model: str = Field(min_length=1, max_length=200)
+
+
+def validate_endpoint(body: EndpointIn) -> None:
+    if DataClass.PUBLIC not in body.allowed:
+        raise HTTPException(400, "연결 시험을 위해 public 등급이 필요합니다")
+    if body.kind == "codex_exec":
+        if DataClass.COMPANY_MAIL in body.allowed:
+            raise HTTPException(400, "Codex CLI는 public 데이터만 허용합니다")
+        if not body.base_url.strip() or any(c in body.base_url for c in "\r\n\x00"):
+            raise HTTPException(400, "Codex 실행 파일 경로를 입력하세요")
+        if body.name == "ollama":
+            raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
+        return
+    try:
+        parts = urlsplit(body.base_url)
+    except ValueError as exc:
+        raise HTTPException(400, "올바른 HTTP(S) 주소를 입력하세요") from exc
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise HTTPException(400, "키나 인증 정보가 없는 HTTP(S) 주소를 입력하세요")
+    if body.name == "ollama" and (
+        body.kind != "openai" or parts.hostname not in {"127.0.0.1", "localhost", "::1"}
+    ):
+        raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
 
 
 class PstsIn(BaseModel):
@@ -418,6 +455,7 @@ def make_router(
                     "base_url": row["base_url"],
                     "allowed": json.loads(row["allowed"]),
                     "has_key": bool(row["credential_name"]),
+                    "test_supported": True,
                 }
                 for row in get_store().writer.execute("SELECT * FROM llm_endpoint ORDER BY name")
             ]
@@ -426,25 +464,7 @@ def make_router(
     @r.post("/llm/endpoints")
     async def endpoint_save(body: EndpointIn) -> dict[str, str]:
         require_idle(get_store())
-        try:
-            parts = urlsplit(body.base_url)
-        except ValueError as exc:
-            raise HTTPException(400, "올바른 HTTP(S) 주소를 입력하세요") from exc
-        if (
-            parts.scheme not in {"http", "https"}
-            or not parts.hostname
-            or parts.username
-            or parts.password
-            or parts.query
-            or parts.fragment
-        ):
-            raise HTTPException(400, "키나 인증 정보가 없는 HTTP(S) 주소를 입력하세요")
-        if DataClass.PUBLIC not in body.allowed:
-            raise HTTPException(400, "연결 시험을 위해 public 등급이 필요합니다")
-        if body.name == "ollama" and (
-            body.kind != "openai" or parts.hostname not in {"127.0.0.1", "localhost", "::1"}
-        ):
-            raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
+        validate_endpoint(body)
         store = get_store()
         old = store.writer.execute(
             "SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,)
@@ -471,6 +491,62 @@ def make_router(
                 conn.execute("DELETE FROM setting WHERE key='setup.ollama_tested'")
         return {"status": "ok"}
 
+    @r.get("/llm/endpoints/{name}/key")
+    async def endpoint_key(name: str, response: Response) -> dict[str, str | None]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            ep = load_endpoint(get_store().writer, name)
+        except KeyError as exc:
+            raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
+        try:
+            key = WindowsCredentialStore().get(ep.credential_name) if ep.credential_name else None
+        except Exception as exc:
+            raise HTTPException(400, "저장된 키를 읽지 못했습니다") from exc
+        return {"api_key": key}
+
+    async def perform_test(ep: Endpoint, model: str, api_key: str | None = None) -> dict[str, Any]:
+        gw = gateway(settings)
+        if api_key is not None:
+            # 저장 전 시험 키는 메모리에만 둔다.
+            memory = MemoryCredentialStore()
+            memory.set(ep.name, api_key)
+            gw = LlmGateway(memory, settings.data_dir / "logs", gw.chat_factory)
+            ep = Endpoint(ep.name, ep.kind, ep.base_url, ep.allowed, ep.name)
+        started = time.perf_counter()
+        try:
+            ok, seconds, detail = await asyncio.to_thread(gw.test_endpoint, ep, model)
+        except Exception as exc:
+            ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
+        # 응답은 보여 주되 반사된 자격 증명 값은 제거한다.
+        secret = api_key
+        if secret is None and ep.credential_name:
+            try:
+                secret = gw.credentials.get(ep.credential_name)
+            except Exception:
+                ok, detail = False, "자격 증명을 읽지 못했습니다"
+        if secret:
+            detail = detail.replace(secret, "[키 제거됨]")
+        return {"ok": ok, "seconds": seconds, "detail": detail[:2000], "test_supported": True}
+
+    @r.post("/llm/endpoints/test")
+    async def draft_test(body: DraftTestIn) -> dict[str, Any]:
+        require_idle(get_store())
+        validate_endpoint(body)
+        # 같은 이름의 연결을 편집하는 동안 키를 생략하면 기존 키를 쓴다.
+        old = (
+            get_store()
+            .writer.execute("SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,))
+            .fetchone()
+        )
+        ep = Endpoint(
+            body.name,
+            EndpointKind(body.kind),
+            body.base_url,
+            frozenset(body.allowed),
+            old[0] if old else None,
+        )
+        return await perform_test(ep, body.model, body.api_key.get_secret_value() if body.api_key else None)
+
     @r.post("/llm/endpoints/{name}/test")
     async def endpoint_test(name: str, body: TestIn) -> dict[str, Any]:
         require_idle(get_store())
@@ -478,21 +554,11 @@ def make_router(
             ep = load_endpoint(get_store().writer, name)
         except KeyError as exc:
             raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
-        if ep.kind == EndpointKind.CODEX_EXEC:
-            raise HTTPException(400, "이 화면에서는 OpenAI 호환 또는 Claude 방식 연결을 사용하세요")
-        try:
-            ok, seconds, _ = await asyncio.to_thread(gateway(settings).test_endpoint, ep, body.model)
-        except Exception:
-            ok, seconds = False, 0.0
-        # provider의 오류·응답에는 키가 반사될 수 있어 원문을 돌려주지 않는다.
+        result = await perform_test(ep, body.model)
         if name == "ollama":
             require_idle(get_store())
-            set_setting(get_store(), "setup.ollama_tested", ok)
-        return {
-            "ok": ok,
-            "seconds": seconds,
-            "detail": "연결 성공" if ok else "연결 실패. 주소·모델·자격 증명을 확인하세요.",
-        }
+            set_setting(get_store(), "setup.ollama_tested", result["ok"])
+        return result
 
     @r.get("/sources")
     async def sources() -> dict[str, Any]:

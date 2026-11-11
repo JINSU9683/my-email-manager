@@ -176,6 +176,9 @@ def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path
 
     store = open_store(tmp_path)
     gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
+    store.writer.execute(
+        "UPDATE llm_stage SET retry_prompt='DB retry instruction' WHERE stage='mail_interpretation'"
+    )
     result = gw.invoke(
         store.writer,
         "mail_interpretation",
@@ -185,6 +188,6 @@ def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path
     )
     assert result.status == "done" and result.attempts == 2
     assert seen[0][-1] == HumanMessage("source")
-    assert seen[1][-1] == HumanMessage("short JSON only")
+    assert seen[1][-1] == HumanMessage("DB retry instruction")
     assert seen[1][:-1] == seen[0]
     store.close()

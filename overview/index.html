@@ -171,7 +171,7 @@
           </g>
 
           <!-- 공용 핵심: 게이트웨이, 스케줄러 -->
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="LLM 게이트웨이 (P0 기본, P2 설정 탭)" data-desc="단계마다 정해진 LLM을 불러 주는 창구입니다. OpenAI 호환, Claude 방식, codex exec 경로를 지원하고, 단계별 모델·effort·프롬프트를 적용합니다. 허용 데이터 등급을 확인해 회사 메일이 공용 외부 API로 나가지 않게 막습니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="LLM 게이트웨이와 단계 설정" data-desc="단계마다 정해진 LLM을 불러 주는 창구입니다. 설정의 LLM 단계 탭에서 연결·모델·effort·모든 프롬프트를 바꾸고 기본값 복원·변경 이력을 확인합니다. 저장 전 연결 시험은 응답·오류·소요 시간을 보여 줍니다. API 키는 로컬 화면에 그대로 보이며 Windows 자격 증명 관리자에 저장합니다. 결과마다 당시 프롬프트 버전을 남기고, 연결·모델 변경 후에도 허용 데이터 등급 차단을 적용합니다.">
             <rect x="592" y="298" width="208" height="72" rx="12"/>
             <text x="696" y="328" text-anchor="middle">LLM 게이트웨이</text>
             <text class="svg-sub" x="696" y="348" text-anchor="middle">단계별 모델 · 데이터 등급 차단</text>
@@ -222,7 +222,7 @@
       <h3 class="group-title">공용 핵심</h3>
       <div class="module-grid">
         <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-progress">P0 진행 중</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
-        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-progress">P0 기본 · P2</span></header><p>OpenAI 호환·Claude 방식·codex exec 연결, 단계별 모델·effort·프롬프트, 허용 데이터 등급 차단, API 키 보관을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-done">단계 설정 구현</span></header><p>설정의 LLM 단계 탭에서 연결·모델·effort·모든 프롬프트를 관리합니다. 저장 전 연결 시험, 로컬 API 키 표시, 프롬프트 복원·이력·결과별 버전을 지원하며 마법사와 연결 화면을 공유합니다. 허용 데이터 등급 차단은 변경 뒤에도 적용합니다.</p></article>
         <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-progress">P0 진행 중</span></header><p>1시간·02:00 작업 실행, 미완료 빌드가 있으면 1시간 수집을 건너뛰고 그 횟수와 사유를 알립니다. GPU 여유가 부족하면 중단 요청을 확인하며 기다리고 한도 뒤 일시정지합니다. 메일·파일 한 건 단위 진행 위치 저장(이어하기), 사용 중 자동 일시중지와 GPU 반환·10분 유휴 재개(수동 중지는 유지), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>
@@ -230,7 +230,7 @@
         <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트<br><b>복원 제목</b> 괄호·이어지는 줄 보존, 짧으면 부모 제목 대체. 진단 CLI와 재정규화 없는 제목 보정 명령 제공</p></article>
         <article class="module-card"><header><strong>선별</strong><span class="badge badge-progress">P0 구현</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답, 사용자 등재 규칙<br><b>처리</b> 조건 AND·예외 OR, 켜진 첫 규칙에서 멈춤. 직접 지정·판단 응답 우선<br><b>출력</b> 등재 상태, 판단 요청, 상태가 바뀐 메일의 "메일 등재됨" 이벤트</p></article>
         <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
-        <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-progress">P0 진행 중</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 100자 요약, 메일 해석 문서</p></article>
+        <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-progress">P0 기본 구현</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 메일 100자 요약, 메일 해석 문서<br>이미지는 해석 뒤 별도 단계로 100자 이내 한 줄 요약을 만듭니다(기본 gemma4:e4b). 원문을 보존하고 뷰어 카드·검색에 반영하며 기존 이미지도 다음 해석 시간대에 채웁니다.</p></article>
         <article class="module-card"><header><strong>검색</strong><span class="badge badge-progress">P0 색인 · P1 검색</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만</p></article>
         <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-progress">P1 구현</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> 메일함 목록과 2단 읽기 창, Outlook과 같은 화면, 출처 위치 강조<br><b>메일함</b> 스레드/메일 보기, 폴더·기간·사람·내 수신·상태·첨부 필터, 50줄 무한 스크롤. 요약 대체와 색인 전·해석 대기 표시, 첨부·인용 복원 표시. 합성 5만 통 성능 기준 충족<br><b>이미지</b> https 기본 표시, 설정에서 외부 이미지 차단(클릭 해제), http 항상 차단. 복원 메일 이미지는 인용을 담은 부모 메일에서 읽음</p></article>
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
@@ -267,7 +267,7 @@
           <ol class="steps">
             <li>Outlook이 꺼져 있으면 대기 중인 PST부터 읽기</li>
             <li>필요하면 Outlook을 창 없이 자동 실행해 COM 증분 읽기, 폴더별 목록 비교로 이동·삭제 반영</li>
-            <li>이미지·첨부 설명, 메일 요약과 본문과의 관계로 메일 해석 문서 작성</li>
+            <li>이미지 해석 → 100자 한 줄 요약(원문 유지·뷰어 카드·검색 반영), 첨부 설명 → 메일 요약과 본문과의 관계로 해석 문서 작성</li>
             <li>스레드 요약, 토픽 다이제스트, 위키 갱신</li>
             <li>회신 필요 판단, 초안함에 초안 생성</li>
             <li>앱이 띄운 Outlook은 사용자가 창을 열지 않았다면 닫기</li>

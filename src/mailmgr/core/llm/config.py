@@ -50,6 +50,7 @@ class StageConfig:
     retries: int = 2
     thinking: bool | None = None
     response_format: Literal["json"] | None = None
+    retry_prompt: str | None = None
 
 
 LLM_MIGRATIONS = [
@@ -135,6 +136,23 @@ JSON 하나만 출력한다: {"state": "...", "confidence": 0.0~1.0, "reason": "
     ),
 ]
 
+LLM_MIGRATIONS.append(
+    Migration(
+        "core.llm",
+        5,
+        """
+ALTER TABLE llm_stage ADD COLUMN retry_prompt TEXT;
+CREATE TABLE llm_stage_history (
+ id INTEGER PRIMARY KEY, stage TEXT NOT NULL REFERENCES llm_stage(stage),
+ action TEXT NOT NULL, before_config TEXT NOT NULL, after_config TEXT NOT NULL,
+ created_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO llm_stage(stage,endpoint,model,max_tokens,thinking)
+ SELECT 'image_summary',name,'gemma4:e4b',256,0 FROM llm_endpoint WHERE name='ollama';
+""",
+    )
+)
+
 
 def save_endpoint(conn: sqlite3.Connection, ep: Endpoint) -> None:
     conn.execute(
@@ -150,13 +168,14 @@ def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
         raise ValueError(f"알 수 없는 effort: {st.effort}")
     conn.execute(
         "INSERT INTO llm_stage (stage, endpoint, model, effort, system_prompt, prompt_version,"
-        " max_tokens, num_ctx, timeout, retries, thinking, response_format)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " max_tokens, num_ctx, timeout, retries, thinking, response_format, retry_prompt)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
         " model = excluded.model, effort = excluded.effort, system_prompt = excluded.system_prompt,"
         " prompt_version = excluded.prompt_version, max_tokens = excluded.max_tokens,"
         " num_ctx = excluded.num_ctx, timeout = excluded.timeout, retries = excluded.retries,"
-        " thinking = excluded.thinking, response_format = excluded.response_format",
+        " thinking = excluded.thinking, response_format = excluded.response_format,"
+        " retry_prompt = excluded.retry_prompt",
         (
             st.stage,
             st.endpoint,
@@ -170,6 +189,7 @@ def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
             st.retries,
             st.thinking,
             st.response_format,
+            st.retry_prompt,
         ),
     )
 
@@ -204,4 +224,5 @@ def load_stage(conn: sqlite3.Connection, stage: str) -> StageConfig:
         retries=row["retries"],
         thinking=bool(row["thinking"]) if row["thinking"] is not None else None,
         response_format=row["response_format"],
+        retry_prompt=row["retry_prompt"],
     )

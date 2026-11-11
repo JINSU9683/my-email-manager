@@ -7,7 +7,7 @@ import sys
 import urllib.request
 import uuid
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +93,29 @@ def test_config_round_trip(conn: sqlite3.Connection) -> None:
         load_stage(conn, "nope")
     with pytest.raises(ValueError, match="effort"):
         save_stage(conn, StageConfig("x", "ollama", "m", effort="extreme"))
+
+
+def test_connection_reply_redacts_secret_before_truncation(tmp_path: Path) -> None:
+    secret = "private-key-" * 30
+    credentials = MemoryCredentialStore()
+    credentials.set("key", secret)
+    recorder = Recorder("reply: " + secret)
+    gateway = LlmGateway(credentials, tmp_path / "logs", recorder)
+    endpoint = replace(LOCAL, credential_name="key")
+    ok, _, detail = gateway.test_endpoint(endpoint, "fake")
+    assert ok and "private-key" not in detail
+
+
+def test_codex_company_mail_is_blocked_even_if_configuration_allows_it(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    save_endpoint(conn, replace(LOCAL, name="bad-codex", kind=EndpointKind.CODEX_EXEC, base_url="codex"))
+    save_stage(conn, StageConfig("bad", "bad-codex", "fake"))
+    recorder = Recorder()
+    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
+    with pytest.raises(LlmBlockedError):
+        gateway.invoke(conn, "bad", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
+    assert recorder.calls == []
 
 
 def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -219,7 +242,14 @@ def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, e
         }
         if edited:
             old = replace(old, **{edited: changes[edited]})
-        save_stage(store.writer, old)
+        # 당시 스키마의 행을 만든다. 현재 저장 함수는 최신 스키마를 대상으로 한다.
+        historical = asdict(old)
+        historical.pop("retry_prompt")
+        names = ",".join(historical)
+        placeholders = ",".join("?" for _ in historical)
+        store.writer.execute(
+            f"INSERT INTO llm_stage({names}) VALUES({placeholders})", tuple(historical.values())
+        )
         store.migrate(LLM_MIGRATIONS)
         expected = old if edited else replace(old, max_tokens=256, thinking=False, response_format="json")
         assert load_stage(store.writer, "triage") == expected

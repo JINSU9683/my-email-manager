@@ -19,9 +19,11 @@ class Viewer:
         summary: Callable[[int], str | None],
         *,
         block_external_images: bool = False,
+        file_summary: Callable[[str], str | None] = lambda _: None,
     ) -> None:
         self.reader, self.okf, self.summary = reader, okf, summary
         self.block_external_images = block_external_images
+        self.file_summary = file_summary
 
     def document(self, mail: MailView, attachment: int | None = None) -> Path | None:
         month = mail.document_month or (mail.sent_at or mail.received_at or "")[:7]
@@ -90,6 +92,12 @@ class Viewer:
                     "text_url": data["interpretation_url"],
                     "open_url": None,
                 }
+            )
+        for attachment in data["attachments"]:
+            attachment["summary"] = (
+                self.file_summary(attachment["blob_hash"])
+                if attachment.get("blob_hash") and not nested
+                else None
             )
         return data
 

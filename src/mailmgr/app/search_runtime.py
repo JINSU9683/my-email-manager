@@ -10,7 +10,7 @@ from datetime import date
 from threading import Event, RLock, Thread
 from time import monotonic, sleep
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 
 from mailmgr.app.config import Settings
 from mailmgr.app.gpu import GpuMonitor
@@ -28,7 +28,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.adapters.ollama import unload_all, warm
 from mailmgr.features.search.adapters.kiwi import default_tokenizer
 from mailmgr.features.search.adapters.reranker import LocalReranker
-from mailmgr.features.search.domain.query import rewrite_prompt, tuning_summary
+from mailmgr.features.search.domain.query import rewrite_context, tuning_summary
 from mailmgr.features.search.evaluation import run_evaluation
 from mailmgr.features.search.query import SearchService
 
@@ -166,7 +166,7 @@ class SearchRuntime:
                 return llm.invoke(
                     store.writer,
                     QUERY_REWRITE_STAGE,
-                    [SystemMessage(rewrite_prompt(today)), HumanMessage(question)],
+                    [HumanMessage(rewrite_context(today)), HumanMessage(question)],
                     DataClass.COMPANY_MAIL,
                 )
 

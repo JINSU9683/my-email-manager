@@ -11,6 +11,7 @@ from pathlib import Path
 from mailmgr.app.config import Settings
 from mailmgr.app.gpu import GpuMonitor, remember_ollama
 from mailmgr.app.interpretation import WINDOW_KEY, load_window
+from mailmgr.app.llm_defaults import default_stages
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import QUERY_REWRITE_STAGE, SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
@@ -22,7 +23,6 @@ from mailmgr.core.llm import (
     Endpoint,
     EndpointKind,
     LlmGateway,
-    StageConfig,
     WindowsCredentialStore,
     load_endpoint,
     load_stage,
@@ -42,23 +42,17 @@ from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.read import MailReader
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.interpretation.adapters.ollama import unload, unload_all
-from mailmgr.features.interpretation.domain.rules import DESCRIPTION_SYSTEM_PROMPT, MAIL_SYSTEM_PROMPT
 from mailmgr.features.interpretation.recent import RECENT, RecentJob
 from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
 from mailmgr.features.interpretation.service import (
-    DESCRIPTION_STAGE,
     FILES,
-    MAIL_STAGE,
     MAILS,
-    VISION_STAGE,
     FilesJob,
     MailsJob,
 )
-from mailmgr.features.search.evaluation import EVAL_QUESTION_STAGE
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
-from mailmgr.features.triage.domain.rules import DEFAULT_SYSTEM_PROMPT
 from mailmgr.features.triage.schema import TRIAGE_MIGRATIONS
 from mailmgr.features.triage.service import (
     LLM_STAGE,
@@ -91,9 +85,6 @@ LOCAL_ENDPOINT = Endpoint(
     allowed=frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
 )
 LAST_NOTICE = "last_notified_at"
-DEFAULT_TRIAGE_MODEL = "gemma4:e4b"  # 등재 판정 설계 "샘플 실측"
-DEFAULT_VISION_MODEL = "qwen3-vl:8b-instruct"  # 첨부와 이미지 텍스트화 설계, PoC-6
-DEFAULT_SUMMARY_MODEL = "gemma4:e4b"
 
 
 def viewer_services(
@@ -107,6 +98,12 @@ def viewer_services(
             "SELECT summary FROM mail_interpretation WHERE mail_id=? AND status='done'", (mid,)
         ).fetchone()
         return str(row[0])[:100] if row else None
+
+    def file_summary(blob_hash: str) -> str | None:
+        row = conn.execute(
+            "SELECT summary FROM image_summary WHERE blob_hash=? AND status='done'", (blob_hash,)
+        ).fetchone()
+        return str(row[0]) if row else None
 
     def evidence(mid: int, cid: int) -> dict[str, object]:
         row = conn.execute("SELECT owner_kind,owner_key,part FROM index_chunk WHERE id=?", (cid,)).fetchone()
@@ -140,6 +137,7 @@ def viewer_services(
             store.data_dir / "okf",
             summary,
             block_external_images=viewer_settings(conn)["block_external_images"],
+            file_summary=file_summary,
         ),
         evidence,
         conn.close,
@@ -162,45 +160,8 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
     """처음 실행: 로컬 Ollama endpoint와 기본 단계를 만든다. 사용자가 바꾼 설정은 건드리지 않는다."""
     if conn.execute("SELECT 1 FROM llm_endpoint WHERE name = ?", (LOCAL_ENDPOINT.name,)).fetchone() is None:
         save_endpoint(conn, LOCAL_ENDPOINT)
-    defaults = [
-        StageConfig(
-            LLM_STAGE,
-            LOCAL_ENDPOINT.name,
-            DEFAULT_TRIAGE_MODEL,
-            system_prompt=DEFAULT_SYSTEM_PROMPT,
-            max_tokens=256,
-            thinking=False,
-            response_format="json",
-        ),
-        StageConfig(VISION_STAGE, LOCAL_ENDPOINT.name, DEFAULT_VISION_MODEL, max_tokens=2048),
-        StageConfig(
-            DESCRIPTION_STAGE,
-            LOCAL_ENDPOINT.name,
-            DEFAULT_SUMMARY_MODEL,
-            system_prompt=DESCRIPTION_SYSTEM_PROMPT,
-            max_tokens=2048,
-        ),
-        StageConfig(
-            MAIL_STAGE,
-            LOCAL_ENDPOINT.name,
-            DEFAULT_SUMMARY_MODEL,
-            system_prompt=MAIL_SYSTEM_PROMPT,
-            max_tokens=2048,
-        ),
-        StageConfig(
-            QUERY_REWRITE_STAGE,
-            LOCAL_ENDPOINT.name,
-            DEFAULT_SUMMARY_MODEL,
-            max_tokens=256,
-            timeout=8,
-            retries=0,
-            thinking=False,
-            response_format="json",
-        ),
-        StageConfig(
-            EVAL_QUESTION_STAGE, LOCAL_ENDPOINT.name, DEFAULT_SUMMARY_MODEL, max_tokens=4096, num_ctx=32768
-        ),
-    ]
+    defaults = default_stages().values()
+    migrate_prompts = conn.execute("SELECT 1 FROM setting WHERE key='llm.prompt_db_v1'").fetchone() is None
     for st in defaults:
         if (
             st.stage == QUERY_REWRITE_STAGE
@@ -218,6 +179,17 @@ def ensure_default_llm(conn: sqlite3.Connection) -> None:
             conn.execute("INSERT INTO setting(key,value) VALUES('llm.query_rewrite_execution_v1','true')")
         if conn.execute("SELECT 1 FROM llm_stage WHERE stage = ?", (st.stage,)).fetchone() is None:
             save_stage(conn, st)
+        # 이전 버전에서 코드에 있던 지시문만 빈 DB 칸에 옮긴다. 사용자 편집은 보존한다.
+        if migrate_prompts:
+            conn.execute(
+                "UPDATE llm_stage SET system_prompt=? WHERE stage=? AND system_prompt IS NULL",
+                (st.system_prompt, st.stage),
+            )
+            conn.execute(
+                "UPDATE llm_stage SET retry_prompt=? WHERE stage=? AND retry_prompt IS NULL",
+                (st.retry_prompt, st.stage),
+            )
+    conn.execute("INSERT OR IGNORE INTO setting VALUES('llm.prompt_db_v1','true')")
 
 
 def gateway(settings: Settings) -> LlmGateway:
