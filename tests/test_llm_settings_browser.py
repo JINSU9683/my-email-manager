@@ -31,7 +31,11 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
     monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
     monkeypatch.setattr(api, "cached_model", lambda _: True)
     monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("pong"))
+        api,
+        "gateway",
+        lambda _: LlmGateway(
+            credentials, tmp_path / "logs", Recorder("pong"), lambda ep, key: ["tiny-fake", "other-fake"]
+        ),
     )
     data = tmp_path / "data"
     store = open_store(data)
@@ -67,10 +71,12 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             key = page.get_by_label("API 키", exact=True)
             expect(key).to_have_value("synthetic-key")
             assert key.get_attribute("type") == "text"
-            page.get_by_label("연결 시험 모델", exact=True).fill("tiny-fake")
+            # 연결 시험: 모델 없이 접속·모델 목록 확인 → 모델마다 시험.
             page.get_by_label("주소", exact=True).fill("http://127.0.0.1:9999/v1")
             page.get_by_role("button", name="입력한 연결 시험", exact=True).click()
-            page.get_by_text("pong", exact=False).wait_for()
+            page.get_by_text("모델 2개 중 2개 시험 성공", exact=False).wait_for()
+            results = page.get_by_role("list", name="모델별 시험 결과")
+            expect(results.get_by_text("tiny-fake", exact=True)).to_be_visible()
             assert (
                 page.request.get(f"http://127.0.0.1:{port}/api/llm/endpoints").json()["items"][0]["base_url"]
                 == "http://127.0.0.1:11434"
@@ -94,21 +100,45 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_label("이름", exact=True).fill("gpt-4.1")
             page.get_by_role("button", name="연결 저장", exact=True).click()
             page.get_by_text("이름: 글자·숫자·_·-만 64자까지", exact=False).wait_for()
-            # 모델 목록에 추가하고 단계에서 목록으로 고른다.
+            # 사내 연결: 시험 → 저장하면 시험에 성공한 모델이 모델 목록에 들어간다.
+            page.get_by_label("이름", exact=True).fill("company")
+            page.get_by_label("주소", exact=True).fill("https://llm.example.invalid/v1")
+            page.get_by_role("button", name="입력한 연결 시험", exact=True).click()
+            page.get_by_text("모델 2개 중 2개 시험 성공", exact=False).wait_for()
+            page.get_by_role("button", name="연결 저장", exact=True).click()
+            page.get_by_text("시험에 성공한 모델 2개를 저장했습니다.", exact=False).wait_for()
             models = page.get_by_role("region", name="모델 목록")
-            expect(models.get_by_text("ollama / qwen3-vl:8b-instruct", exact=True)).to_be_visible()
-            models.get_by_label("추가할 모델의 연결").select_option("ollama")
-            models.get_by_label("추가할 모델 이름", exact=True).fill("tiny-fake")
-            models.get_by_role("button", name="모델 추가", exact=True).click()
-            page.get_by_text("모델을 목록에 추가했습니다.", exact=False).wait_for()
-            page.get_by_label("단계 모델").select_option(label="ollama / tiny-fake")
+            expect(models.get_by_text("company / tiny-fake", exact=True)).to_be_visible()
+            # 단계: 연결을 고르면 그 연결의 모델만 고를 수 있고, 토큰 값도 저장한다.
+            page.get_by_label("단계 연결").select_option("company")
+            page.get_by_label("단계 모델").select_option("other-fake")
+            page.get_by_label("문맥 길이(토큰)", exact=False).fill("8192")
+            page.get_by_label("출력 최대 토큰", exact=False).fill("1024")
             page.get_by_role("button", name="단계 저장", exact=True).click()
             page.get_by_text("단계를 저장했습니다.", exact=True).wait_for()
             stages = page.request.get(f"http://127.0.0.1:{port}/api/llm/stages").json()["items"]
-            assert next(s for s in stages if s["stage"] == "image_summary")["model"] == "tiny-fake"
+            saved = next(s for s in stages if s["stage"] == "image_summary")
+            assert (saved["endpoint"], saved["model"], saved["num_ctx"], saved["max_tokens"]) == (
+                "company",
+                "other-fake",
+                8192,
+                1024,
+            )
             page.reload()
             page.get_by_role("tab", name="LLM 단계", exact=True).click()
-            expect(page.get_by_role("button", name="ollama / tiny-fake 삭제", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="company / other-fake 삭제", exact=True)).to_be_disabled()
+            page.screenshot(path=".pytest_cache/llm-model-list.png", full_page=True)
+            # 단계가 쓰는 연결은 지우지 않고, 쓰지 않게 바꾸면 지워진다.
+            page.get_by_role("button", name="company 삭제", exact=True).click()
+            page.get_by_text(
+                "이 연결을 쓰는 단계가 있어 지울 수 없습니다: 이미지 요약", exact=False
+            ).wait_for()
+            page.get_by_label("단계 연결").select_option("ollama")
+            page.get_by_role("button", name="단계 저장", exact=True).click()
+            page.get_by_text("단계를 저장했습니다.", exact=True).wait_for()
+            page.get_by_role("button", name="company 삭제", exact=True).click()
+            page.get_by_text("company 연결을 지웠습니다.", exact=True).wait_for()
+            expect(models.get_by_text("company / tiny-fake", exact=True)).to_have_count(0)
             page.screenshot(path=".pytest_cache/llm-model-list.png", full_page=True)
             page.get_by_role("button", name="초기 구축", exact=True).click()
             page.get_by_role("heading", name="3. LLM 연결", exact=True).wait_for()

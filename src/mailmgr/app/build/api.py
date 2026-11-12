@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from mailmgr.core.llm import (
     LlmGateway,
     MemoryCredentialStore,
     WindowsCredentialStore,
+    add_model,
     load_endpoint,
     save_endpoint,
 )
@@ -103,6 +105,8 @@ class EndpointIn(BaseModel):
     base_url: str = Field(max_length=2000)
     allowed: list[DataClass] = Field(default_factory=lambda: [DataClass.PUBLIC])
     api_key: SecretStr | None = None
+    # 연결 시험에 성공한 모델 이름. 저장할 때 모델 목록에 넣는다.
+    models: list[str] = Field(default_factory=list, max_length=500)
 
 
 class TestIn(BaseModel):
@@ -507,6 +511,9 @@ def make_router(
             )
             if body.name == "ollama":
                 conn.execute("DELETE FROM setting WHERE key='setup.ollama_tested'")
+            for model in dict.fromkeys(m.strip() for m in body.models):
+                if 0 < len(model) <= 200:
+                    add_model(conn, body.name, model, now_utc())
         return {"status": "ok"}
 
     @r.get("/llm/endpoints/{name}/key")
@@ -522,33 +529,60 @@ def make_router(
             raise HTTPException(400, "저장된 키를 읽지 못했습니다") from exc
         return {"api_key": key}
 
-    async def perform_test(ep: Endpoint, model: str, api_key: str | None = None) -> dict[str, Any]:
+    def scoped(ep: Endpoint, api_key: str | None) -> tuple[LlmGateway, Endpoint]:
         gw = gateway(settings)
-        if api_key is not None:
-            # 저장 전 시험 키는 메모리에만 둔다.
-            memory = MemoryCredentialStore()
-            memory.set(ep.name, api_key)
-            gw = LlmGateway(memory, settings.data_dir / "logs", gw.chat_factory)
-            ep = Endpoint(ep.name, ep.kind, ep.base_url, ep.allowed, ep.name)
-        started = time.perf_counter()
-        try:
-            ok, seconds, detail = await asyncio.to_thread(gw.test_endpoint, ep, model)
-        except Exception as exc:
-            ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
+        if api_key is None:
+            return gw, ep
+        # 저장 전 시험 키는 메모리에만 둔다.
+        memory = MemoryCredentialStore()
+        memory.set(ep.name, api_key)
+        scoped_gw = LlmGateway(memory, settings.data_dir / "logs", gw.chat_factory, gw.model_lister)
+        return scoped_gw, Endpoint(ep.name, ep.kind, ep.base_url, ep.allowed, ep.name)
+
+    def redact(gw: LlmGateway, ep: Endpoint, api_key: str | None, ok: bool, detail: str) -> tuple[bool, str]:
         # 응답은 보여 주되 반사된 자격 증명 값은 제거한다.
         secret = api_key
         if secret is None and ep.credential_name:
             try:
                 secret = gw.credentials.get(ep.credential_name)
             except Exception:
-                ok, detail = False, "자격 증명을 읽지 못했습니다"
-        if secret:
-            detail = detail.replace(secret, "[키 제거됨]")
-        return {"ok": ok, "seconds": seconds, "detail": detail[:2000], "test_supported": True}
+                return False, "자격 증명을 읽지 못했습니다"
+        return ok, (detail.replace(secret, "[키 제거됨]") if secret else detail)[:2000]
 
-    @r.post("/llm/endpoints/test")
-    async def draft_test(body: DraftTestIn) -> dict[str, Any]:
-        # 연결 시험은 설정을 바꾸지 않으므로 적재 중에도 한다.
+    async def perform_test(ep: Endpoint, model: str, api_key: str | None = None) -> dict[str, Any]:
+        gw, ep = scoped(ep, api_key)
+        started = time.perf_counter()
+        try:
+            ok, seconds, detail = await asyncio.to_thread(gw.test_endpoint, ep, model)
+        except Exception as exc:
+            ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
+        ok, detail = redact(gw, ep, api_key, ok, detail)
+        return {"ok": ok, "seconds": seconds, "detail": detail, "test_supported": True}
+
+    async def perform_discover(ep: Endpoint, api_key: str | None = None) -> dict[str, Any]:
+        """모델 이름 없이 접속을 확인하고 연결이 제공하는 모델 목록을 받는다."""
+        gw, ep = scoped(ep, api_key)
+        started = time.perf_counter()
+        models: list[str] = []
+        supported = True
+        try:
+            models = await asyncio.to_thread(gw.list_models, ep)
+            ok, detail = True, f"연결 성공 · 모델 {len(models)}개"
+        except NotImplementedError:
+            ok, supported = True, False
+            detail = "이 연결은 모델 목록을 주지 않습니다. 모델 이름을 직접 넣어 시험하세요."
+        except Exception as exc:  # 연결 시험은 실패 원인을 화면에 보여 준다
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        ok, detail = redact(gw, ep, api_key, ok, detail)
+        return {
+            "ok": ok,
+            "seconds": round(time.perf_counter() - started, 2),
+            "detail": detail,
+            "models": models[:500],
+            "listing_supported": supported,
+        }
+
+    def draft_endpoint(body: EndpointIn) -> Endpoint:
         validate_endpoint(body)
         # 같은 이름의 연결을 편집하는 동안 키를 생략하면 기존 키를 쓴다.
         old = (
@@ -556,24 +590,65 @@ def make_router(
             .writer.execute("SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,))
             .fetchone()
         )
-        ep = Endpoint(
+        return Endpoint(
             body.name,
             EndpointKind(body.kind),
             body.base_url,
             frozenset(body.allowed),
             old[0] if old else None,
         )
+
+    def saved_endpoint(name: str) -> Endpoint:
+        try:
+            return load_endpoint(get_store().writer, name)
+        except KeyError as exc:
+            raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
+
+    @r.post("/llm/endpoints/discover")
+    async def draft_discover(body: EndpointIn) -> dict[str, Any]:
+        ep = draft_endpoint(body)
+        return await perform_discover(ep, body.api_key.get_secret_value() if body.api_key else None)
+
+    @r.post("/llm/endpoints/{name}/discover")
+    async def endpoint_discover(name: str) -> dict[str, Any]:
+        return await perform_discover(saved_endpoint(name))
+
+    @r.delete("/llm/endpoints/{name}")
+    async def endpoint_delete(name: str) -> dict[str, str]:
+        if name == "ollama":
+            raise HTTPException(400, "기본 로컬 연결(ollama)은 초기 구축에 필요해 지울 수 없습니다")
+        ep = saved_endpoint(name)
+        store = get_store()
+        stages = [
+            STAGE_LABELS.get(row[0], row[0])
+            for row in store.writer.execute(
+                "SELECT stage FROM llm_stage WHERE endpoint=? ORDER BY stage", (name,)
+            )
+        ]
+        if stages:
+            raise HTTPException(409, f"이 연결을 쓰는 단계가 있어 지울 수 없습니다: {', '.join(stages)}")
+        with store.batch() as conn:
+            conn.execute("DELETE FROM llm_model WHERE endpoint=?", (name,))
+            conn.execute("DELETE FROM llm_endpoint WHERE name=?", (name,))
+        if ep.credential_name:
+            try:
+                WindowsCredentialStore().delete(ep.credential_name)
+            except Exception:
+                logging.getLogger(__name__).warning("", extra={"safe_event": "credential_delete_failed"})
+        return {"status": "ok"}
+
+    @r.post("/llm/endpoints/test")
+    async def draft_test(body: DraftTestIn) -> dict[str, Any]:
+        # 연결 시험은 설정을 바꾸지 않으므로 적재 중에도 한다.
+        ep = draft_endpoint(body)
         return await perform_test(ep, body.model, body.api_key.get_secret_value() if body.api_key else None)
 
     @r.post("/llm/endpoints/{name}/test")
     async def endpoint_test(name: str, body: TestIn) -> dict[str, Any]:
-        try:
-            ep = load_endpoint(get_store().writer, name)
-        except KeyError as exc:
-            raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
-        result = await perform_test(ep, body.model)
-        if name == "ollama":
-            set_setting(get_store(), "setup.ollama_tested", result["ok"])
+        result = await perform_test(saved_endpoint(name), body.model)
+        # 여러 모델을 차례로 시험하므로 성공만 기록한다(실패한 다른 모델이 지우지 않게).
+        if name == "ollama" and result["ok"]:
+            set_setting(get_store(), "setup.ollama_tested", True)
         return result
 
     @r.get("/sources")

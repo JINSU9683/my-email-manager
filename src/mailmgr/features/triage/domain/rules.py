@@ -138,8 +138,9 @@ class MailFacts:
     has_attachments: bool = False
 
 
-def llm_prompt(f: MailFacts) -> str:
-    body = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[이미지]", f.body_md or "")[:BODY_LIMIT]
+def llm_prompt(f: MailFacts, limit: int = BODY_LIMIT) -> str:
+    """limit은 모델 문맥 길이에 맞춘 본문 글자 수(게이트웨이가 정한다)."""
+    body = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[이미지]", f.body_md or "")[: min(BODY_LIMIT, limit)]
     return (
         f"보낸 사람: {f.sender_name or ''} <{f.sender_address or ''}>\n"
         f"받는 사람 수: {f.recipients}명, 사용자가 받는 사람(To)에 있음: "

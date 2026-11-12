@@ -195,3 +195,7 @@ mark { background: #fef08a; color: inherit; }
 .attachment-chips .has-summary .chip-actions { grid-column: 2; grid-row: 1; }
 .image-summary { grid-column: 1 / -1; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #526172; font-size: .85rem; }
 @media (max-width: 1000px) { .llm-settings-grid { grid-template-columns: 1fr; } }
+.model-tests { list-style: none; padding: 0; margin: 8px 0; }
+.model-tests li { padding: 4px 0; border-bottom: 1px solid #eef0f4; overflow-wrap: anywhere; }
+.model-tests li.ok strong { color: #1a7f37; }
+.model-tests li.fail strong { color: #b42318; }

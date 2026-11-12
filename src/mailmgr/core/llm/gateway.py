@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import urllib.request
@@ -65,6 +66,95 @@ class LlmUnavailable(RuntimeError):
 
 
 _RETRY_LATER_CODES = frozenset({404, 408, 429})  # 모델 없음(설정)·시간 초과·과부하
+
+
+# 사내·외부 모델의 토크나이저는 모른다. 한국어는 글자당 약 1.4~1.5토큰(회사 PC 실측 12,000자 → 17,483)이라
+# 보수적으로 1.5로 어림한다. 로컬 Ollama는 num_ctx를 넘는 입력을 스스로 잘라 이 계산을 쓰지 않는다.
+TOKENS_PER_CHAR = 1.5
+CONTEXT_MARGIN_TOKENS = 256
+MIN_INPUT_CHARS = 500
+NO_LIMIT = 10**9
+# fit(limit): 변하는 내용(문서·본문)을 limit자 이내로 자른 메시지를 만든다.
+Fit = Callable[[int], Sequence[BaseMessage]]
+
+_OVERFLOW_NUMBERS = (
+    # transformers 토크나이저 경고를 그대로 돌려주는 게이트웨이: "(17483>8192)"
+    (re.compile(r"sequence length[^()]*\((\d+)\s*>\s*(\d+)\)", re.I), False),
+    # vLLM: "maximum context length is 8192 tokens. However, you requested 17483 tokens"
+    (re.compile(r"maximum context length is (\d+)\D+?(\d+) tokens", re.I), True),
+    # TGI: "must be <= 8192. Given: 17483"
+    (re.compile(r"must be <=? ?(\d+)\D+?Given: (\d+)", re.I), True),
+)
+_OVERFLOW_WORDS = re.compile(
+    r"context[_ ]length|maximum (?:context|sequence) length|sequence length"
+    r"|too many tokens|prompt is too long",
+    re.I,
+)
+
+
+def context_overflow(detail: str) -> tuple[int, int] | None:
+    """길이 초과 오류면 (요청 토큰, 한도 토큰)을 돌려준다. 숫자를 못 읽으면 (0, 0). 아니면 None."""
+    for pattern, limit_first in _OVERFLOW_NUMBERS:
+        m = pattern.search(detail)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            return (b, a) if limit_first else (a, b)
+    return (0, 0) if _OVERFLOW_WORDS.search(detail) else None
+
+
+def _is_local_ollama(ep: Endpoint) -> bool:
+    return (
+        ep.kind == EndpointKind.OPENAI
+        and ep.name == "ollama"
+        and urlparse(ep.base_url).hostname
+        in {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        }
+    )
+
+
+def input_limit(ep: Endpoint, st: StageConfig) -> int:
+    """변하는 내용에 쓸 수 있는 글자 수. 로컬 Ollama는 단계 자체 상한만 쓴다."""
+    if _is_local_ollama(ep):
+        return NO_LIMIT
+    system = len(st.system_prompt or "") + len(st.retry_prompt or "")
+    tokens = st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS - system * TOKENS_PER_CHAR
+    return max(MIN_INPUT_CHARS, int(tokens / TOKENS_PER_CHAR))
+
+
+def _shrunk(limit: int, sent_chars: int, overflow: tuple[int, int], st: StageConfig) -> int:
+    requested, allowed = overflow
+    ratio = 0.5
+    if requested > 0 and allowed > 0:
+        ratio = max(0.1, (allowed - st.max_tokens - CONTEXT_MARGIN_TOKENS) / requested * 0.9)
+    return max(MIN_INPUT_CHARS // 2, int(min(limit, sent_chars) * ratio))
+
+
+def _chars(messages: Sequence[BaseMessage]) -> int:
+    return sum(len(m.content) if isinstance(m.content, str) else len(str(m.content)) for m in messages)
+
+
+def default_model_lister(ep: Endpoint, api_key: str | None) -> list[str]:
+    """연결이 제공하는 모델 이름 목록(OpenAI 호환 /models, Anthropic 모델 목록)."""
+    if ep.kind == EndpointKind.ANTHROPIC:
+        import anthropic
+
+        client = anthropic.Anthropic(
+            base_url=ep.base_url, api_key=api_key or NO_KEY, timeout=20, max_retries=0
+        )
+        return sorted(m.id for m in client.models.list(limit=1000))
+    import openai
+
+    base = ep.base_url.rstrip("/")
+    if _is_local_ollama(ep) and not base.endswith("/v1"):
+        base += "/v1"
+    oa = openai.OpenAI(base_url=base, api_key=api_key or NO_KEY, timeout=20, max_retries=0)
+    return sorted(m.id for m in oa.models.list())
+
+
+ModelLister = Callable[[Endpoint, str | None], list[str]]
 
 
 def _unavailable(exc: Exception) -> bool:
@@ -156,10 +246,12 @@ class LlmGateway:
         credentials: CredentialStore,
         log_dir: Path,
         chat_factory: ChatFactory = default_chat_factory,
+        model_lister: ModelLister = default_model_lister,
     ) -> None:
         self.credentials = credentials
         self.blocked_log = log_dir / "llm-blocked.jsonl"
         self.chat_factory = chat_factory
+        self.model_lister = model_lister
 
     def invoke(
         self,
@@ -169,15 +261,22 @@ class LlmGateway:
         data_class: DataClass,
         validate: Callable[[str], object] | None = None,
         retry_instruction: str | None = None,
+        fit: Fit | None = None,
     ) -> LlmResult:
+        """단계 모델을 부른다.
+
+        fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
+        """
         st = load_stage(conn, stage)
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         ep = load_endpoint(conn, st.endpoint)
         self._check_allowed(stage, ep, data_class)
         model = self._model(ep, st)
         thinking = getattr(model, "reasoning", None)
-        full: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
-        full.extend(messages)
+        system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
+        limit = input_limit(ep, st) if fit is not None else NO_LIMIT
+        body = list(fit(limit)) if fit is not None else list(messages)
+        full = [*system, *body]
         attempts = st.retries + 1
         for attempt in range(1, attempts + 1):
             started, text, status, error = now_utc(), "", "done", None
@@ -198,7 +297,13 @@ class LlmGateway:
                 if validate is not None:
                     validate(text)
             except Exception as exc:
-                if not isinstance(exc, InvalidResponse) and _unavailable(exc):
+                overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
+                if overflow is not None and fit is not None:
+                    # 문맥 길이 초과: 서버가 알려 준 길이 비율로 줄여 다음 시도에 쓴다(메일 탓이 아님).
+                    limit = _shrunk(limit, _chars(body), overflow, st)
+                    body = list(fit(limit))
+                    full = [*system, *body]
+                elif not isinstance(exc, InvalidResponse) and _unavailable(exc):
                     raise LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}") from exc
                 status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
                 # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
@@ -256,6 +361,14 @@ class LlmGateway:
         except Exception as exc:  # 연결 시험은 실패 원인을 화면에 보여 준다
             return False, round(time.perf_counter() - started, 2), redact(f"{type(exc).__name__}: {exc}")
         return True, round(time.perf_counter() - started, 2), redact(_text_of(reply))[:200]
+
+    def list_models(self, ep: Endpoint) -> list[str]:
+        """연결의 모델 목록(메일 내용 없는 요청). 목록 API가 없으면 NotImplementedError."""
+        self._check_allowed("connection_test", ep, DataClass.PUBLIC)
+        if ep.kind == EndpointKind.CODEX_EXEC:
+            raise NotImplementedError("모델 목록을 주지 않는 연결입니다")
+        api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
+        return self.model_lister(ep, api_key)
 
     def _model(self, ep: Endpoint, st: StageConfig) -> BaseChatModel:
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None

@@ -69,6 +69,7 @@ def gateway_classifier(
             [HumanMessage(llm_prompt(facts))],
             DataClass.COMPANY_MAIL,
             validate=parse_llm_reply,
+            fit=lambda limit: [HumanMessage(llm_prompt(facts, limit))],
         )
         if loaded:
             loaded(conn)

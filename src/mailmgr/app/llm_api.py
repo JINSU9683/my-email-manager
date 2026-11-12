@@ -30,6 +30,9 @@ class StageIn(BaseModel):
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     system_prompt: str | None = Field(default=None, max_length=50000)
     retry_prompt: str | None = Field(default=None, max_length=50000)
+    # 토큰 값: 출력 최대 토큰과 문맥 길이(입력+출력 한도, 모델이 받는 최대 길이에 맞춘다).
+    max_tokens: int | None = Field(default=None, ge=16, le=262144)
+    num_ctx: int | None = Field(default=None, ge=512, le=2_000_000)
 
 
 class ModelIn(BaseModel):
@@ -51,11 +54,13 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         # 결과마다 모델·프롬프트 버전이 ai_run에 남아 바뀌기 전 결과와 구분된다.
         store = get_store()
         before = read(stage)
-        if any(changes.get(key, "") is None for key in ("endpoint", "model")):
-            raise HTTPException(400, "연결과 모델을 입력하세요")
+        if any(changes.get(key, "") is None for key in ("endpoint", "model", "max_tokens", "num_ctx")):
+            raise HTTPException(400, "연결·모델·토큰 값을 입력하세요")
         after = replace(before, **changes)
         if not after.model.strip() or not after.endpoint.strip():
             raise HTTPException(400, "연결과 모델을 입력하세요")
+        if after.max_tokens >= after.num_ctx:
+            raise HTTPException(400, "출력 최대 토큰은 문맥 길이보다 작아야 합니다")
         try:
             load_endpoint(store.writer, after.endpoint)
         except KeyError as exc:

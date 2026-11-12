@@ -12,12 +12,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import MAIL_INTERPRETED, publish
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, LlmUnavailable
-from mailmgr.core.llm.gateway import InvalidResponse
+from mailmgr.core.llm.gateway import NO_LIMIT, InvalidResponse
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.interpretation.adapters.images import scan_pages, to_png
 from mailmgr.features.interpretation.domain.rules import (
@@ -34,6 +34,8 @@ VISION_STAGE = "image_text"
 IMAGE_SUMMARY_STAGE = "image_summary"
 DESCRIPTION_STAGE = "attachment_description"
 MAIL_STAGE = "mail_interpretation"
+MAIL_BODY_CHARS = 6000  # 메일 해석에 넣는 본문 최대 글자 수
+MIN_BODY_CHARS = 300  # 문맥이 아주 짧아도 본문 앞부분은 넣는다
 ELIGIBLE = frozenset({"indexed", "record_only"})
 MailState = Callable[[sqlite3.Connection, int], str | None]
 Release = Callable[[sqlite3.Connection, str], None]
@@ -369,7 +371,11 @@ class FilesJob:
             text += "내용은 읽지 못했다."
         self._switch(conn, DESCRIPTION_STAGE)
         result = self.gateway.invoke(
-            conn, DESCRIPTION_STAGE, [HumanMessage(description_prompt(text))], DataClass.COMPANY_MAIL
+            conn,
+            DESCRIPTION_STAGE,
+            [HumanMessage(description_prompt(text))],
+            DataClass.COMPANY_MAIL,
+            fit=lambda limit: [HumanMessage(description_prompt(text, limit))],
         )
         self._save_attachment(
             conn,
@@ -395,19 +401,19 @@ class FilesJob:
             if not text.strip() or len(text.strip()) > 100 or "\n" in text.strip():
                 raise InvalidResponse("이미지 요약은 한 줄 1~100자여야 한다")
 
+        def summary_input(limit: int) -> list[BaseMessage]:
+            # 설명을 먼저 두고 그림 속 글자는 남는 길이만큼 넣는다.
+            description = (reading["description"] or "")[:limit]
+            text = (reading["text_md"] or "")[: max(0, limit - len(description))]
+            return [HumanMessage(json.dumps({"text": text, "description": description}, ensure_ascii=False))]
+
         result = self.gateway.invoke(
             conn,
             IMAGE_SUMMARY_STAGE,
-            [
-                HumanMessage(
-                    json.dumps(
-                        {"text": reading["text_md"], "description": reading["description"]},
-                        ensure_ascii=False,
-                    )
-                )
-            ],
+            summary_input(NO_LIMIT),
             DataClass.COMPANY_MAIL,
             validate=validate,
+            fit=summary_input,
         )
         conn.execute(
             "INSERT INTO image_summary(blob_hash,status,summary,model,ai_run_id,attempts,created_at)"
@@ -666,9 +672,9 @@ class MailsJob:
                 self.acquire_model(MAIL_STAGE)
             elif self.acquire:
                 self.acquire()
-            data = {
+            data: dict[str, Any] = {
                 "title": value.subject,
-                "body": value.body[:6000],
+                "body": "",
                 "files": [
                     {
                         "id": ref.id,
@@ -681,12 +687,20 @@ class MailsJob:
                 ],
             }
             ids = {ref.id for ref in value.files}
+
+            def mail_input(limit: int) -> list[BaseMessage]:
+                # 제목·첨부 설명을 먼저 두고 본문은 남는 길이만큼(최대 6,000자) 넣는다.
+                room = max(MIN_BODY_CHARS, limit - len(json.dumps(data, ensure_ascii=False)))
+                body = value.body[: min(MAIL_BODY_CHARS, room)]
+                return [HumanMessage(json.dumps({**data, "body": body}, ensure_ascii=False))]
+
             result = self.gateway.invoke(
                 conn,
                 MAIL_STAGE,
-                [HumanMessage(json.dumps(data, ensure_ascii=False))],
+                mail_input(NO_LIMIT),
                 DataClass.COMPANY_MAIL,
                 validate=lambda text: parse_mail_reply(text, ids),
+                fit=mail_input,
             )
             status = "done" if result.status == "done" else "failed"
             model, run_id = result.model, result.ai_run_id

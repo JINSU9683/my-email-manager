@@ -1,12 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 
 type Endpoint = { name: string; kind: string; base_url: string; allowed: string[]; has_key: boolean; test_supported: boolean }
-type Stage = { stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string }
+type Stage = { stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: number; action: string; created_at: string; before: Stage; after: Stage }
 type ModelItem = { id: number; endpoint: string; model: string; used_by: string[]; company_mail: boolean }
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', query_rewrite: '질의 변환', eval_question: '평가 질문' }
-const pairKey = (endpoint: string, model: string) => JSON.stringify([endpoint, model])
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
 
 // 쓸 모델을 "연결 / 모델" 항목으로 목록에 추가해 두고, 단계에서는 이 목록에서 고른다.
@@ -47,6 +46,11 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
   </section>
 }
 
+type Discover = { ok: boolean; seconds: number; detail: string; models: string[]; listing_supported: boolean }
+type TestRow = { model: string; state: 'waiting' | 'testing' | 'ok' | 'fail'; detail?: string; seconds?: number }
+const ROW_STATE: Record<TestRow['state'], string> = { waiting: '대기', testing: '시험 중…', ok: '성공', fail: '실패' }
+
+// 연결 시험: 모델 없이 접속을 확인해 모델 목록을 받고, 모델마다 시험한 뒤 성공한 모델을 저장한다.
 export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) => void; onSaved?: () => void }) {
   const [items, setItems] = useState<Endpoint[]>([])
   const [name, setName] = useState('')
@@ -54,79 +58,161 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   const [kind, setKind] = useState('openai')
   const [key, setKey] = useState('')
   const [company, setCompany] = useState(false)
-  const [model, setModel] = useState('gemma4:e4b')
+  const [manual, setManual] = useState('')
+  const [target, setTarget] = useState<string | null>(null) // 결과가 저장된 연결의 것이면 그 이름
+  const [tested, setTested] = useState(false)
+  const [rows, setRows] = useState<TestRow[]>([])
+  const [listingSupported, setListingSupported] = useState(true)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
+  const stop = useRef(false)
   const refresh = async () => setItems((await request<{ items: Endpoint[] }>('/llm/endpoints')).items)
   useEffect(() => { void request<{ items: Endpoint[] }>('/llm/endpoints').then(data => setItems(data.items)).catch(e => setMessage(errorText(e))) }, [])
+  const clearResults = () => { setRows([]); setTarget(null); setTested(false); setListingSupported(true) }
   const edit = async (item: Endpoint) => {
     setPending(true); setMessage('')
     try {
       const result = await request<{ api_key: string | null }>(`/llm/endpoints/${encodeURIComponent(item.name)}/key`)
-      setName(item.name); setUrl(item.base_url); setKind(item.kind); setKey(result.api_key ?? ''); setCompany(item.allowed.includes('company_mail'))
+      setName(item.name); setUrl(item.base_url); setKind(item.kind); setKey(result.api_key ?? ''); setCompany(item.allowed.includes('company_mail')); clearResults()
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   const payload = () => ({ name, base_url: url, kind, allowed: company && kind !== 'codex_exec' ? ['public', 'company_mail'] : ['public'], ...(key ? { api_key: key } : {}) })
-  const test = async (saved?: Endpoint) => {
-    setPending(true); setMessage('연결 시험 중…')
+  const testOne = async (model: string, saved: string | null): Promise<TestRow> => {
     try {
-      const result = await request<{ ok: boolean; seconds: number; detail: string }>(saved ? `/llm/endpoints/${encodeURIComponent(saved.name)}/test` : '/llm/endpoints/test', saved ? { model } : { ...payload(), model })
-      setMessage(`${result.ok ? '성공' : '실패'} · ${result.detail} (${result.seconds}초)`)
-      if (saved?.name === 'ollama') onTested?.(result.ok)
+      const result = await request<{ ok: boolean; seconds: number; detail: string }>(saved ? `/llm/endpoints/${encodeURIComponent(saved)}/test` : '/llm/endpoints/test', saved ? { model } : { ...payload(), model })
+      return { model, state: result.ok ? 'ok' : 'fail', detail: result.detail, seconds: result.seconds }
+    } catch (e) { return { model, state: 'fail', detail: errorText(e) } }
+  }
+  // 모델을 차례로 하나씩 시험한다(로컬 GPU·사내 호출 한도를 넘지 않게).
+  const testAll = async (models: string[], saved: string | null) => {
+    let current: TestRow[] = models.map(model => ({ model, state: 'waiting' }))
+    setRows(current)
+    let anyOk = false
+    for (const model of models) {
+      if (stop.current) break
+      current = current.map(r => r.model === model ? { ...r, state: 'testing' } : r); setRows(current)
+      const done = await testOne(model, saved)
+      anyOk ||= done.state === 'ok'
+      current = current.map(r => r.model === model ? done : r); setRows(current)
+    }
+    if (saved === 'ollama' && anyOk) onTested?.(true)
+    return current
+  }
+  const discover = async (saved?: Endpoint) => {
+    setPending(true); stop.current = false; clearResults(); setMessage('연결 확인 중…')
+    const prefix = saved ? `${saved.name}: ` : ''
+    try {
+      const found = await request<Discover>(saved ? `/llm/endpoints/${encodeURIComponent(saved.name)}/discover` : '/llm/endpoints/discover', saved ? {} : payload())
+      setMessage(`${prefix}${found.ok ? '' : '연결 실패 · '}${found.detail} (${found.seconds}초)`)
+      if (!found.ok) return
+      setTarget(saved?.name ?? null); setTested(true); setListingSupported(found.listing_supported)
+      const done = await testAll(found.models, saved?.name ?? null)
+      const ok = done.filter(r => r.state === 'ok').length
+      if (found.models.length) setMessage(`${prefix}연결 성공 · 모델 ${found.models.length}개 중 ${ok}개 시험 성공${stop.current ? ' (중지함)' : ''}`)
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
+  const testManual = async () => {
+    const model = manual.trim()
+    setPending(true)
+    try {
+      setRows(r => [...r.filter(x => x.model !== model), { model, state: 'testing' }])
+      const done = await testOne(model, target)
+      setRows(r => r.map(x => x.model === model ? done : x)); setManual('')
+      if (target === 'ollama' && done.state === 'ok') onTested?.(true)
+    } finally { setPending(false) }
+  }
+  const okModels = rows.filter(r => r.state === 'ok').map(r => r.model)
   const save = async () => {
     setPending(true); setMessage('')
-    try { await request('/llm/endpoints', payload()); await refresh(); onSaved?.(); if (name === 'ollama') onTested?.(false); setMessage('연결을 저장했습니다. 저장된 연결로 시험할 수 있습니다.') }
+    const models = target === null ? okModels : []
+    try {
+      await request('/llm/endpoints', { ...payload(), models })
+      await refresh(); onSaved?.(); if (name === 'ollama') onTested?.(false)
+      setMessage(models.length ? `연결과 시험에 성공한 모델 ${models.length}개를 저장했습니다. 단계에서 고를 수 있습니다.` : '연결을 저장했습니다. 연결 시험으로 모델을 추가할 수 있습니다.')
+      clearResults()
+    } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
+  }
+  const saveModels = async () => {
+    if (!target) return
+    setPending(true)
+    try {
+      for (const model of okModels) await request('/llm/models', { endpoint: target, model })
+      onSaved?.(); setMessage(`${target}: 시험에 성공한 모델 ${okModels.length}개를 모델 목록에 저장했습니다.`); clearResults()
+    } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
+  }
+  const remove = async (item: Endpoint) => {
+    setPending(true); setMessage('')
+    try { await request(`/llm/endpoints/${encodeURIComponent(item.name)}`, undefined, undefined, 'DELETE'); await refresh(); onSaved?.(); clearResults(); setMessage(`${item.name} 연결을 지웠습니다.`) }
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   return <section className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
     {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: gemma4:e4b, qwen3-vl:8b-instruct</p>}
-    <label>연결 시험 모델<input value={model} onChange={e => setModel(e.target.value)} /></label>
-    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url}<p className="muted">{item.allowed.includes('company_mail') ? '회사 메일 허용' : 'public만 허용 · 회사 메일 차단'} · 연결 시험 {item.test_supported ? '지원' : '미지원'}</p></div><div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending || !model.trim() || !item.test_supported} onClick={() => void test(item)}>연결 시험</button></div></div>)}
+    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url}<p className="muted">{item.allowed.includes('company_mail') ? '회사 메일 허용' : 'public만 허용 · 회사 메일 차단'}</p></div>
+      <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
     <h4>연결 추가 / 수정</h4>
-    <label>이름<input value={name} onChange={e => setName(e.target.value)} /></label>
-    <label>방식<select value={kind} onChange={e => { setKind(e.target.value); if (e.target.value === 'codex_exec') setCompany(false) }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="codex_exec">Codex CLI</option></select></label>
-    <label>주소<input value={url} onChange={e => setUrl(e.target.value)} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : 'http://127.0.0.1:11434'} /></label>
+    <label>이름<input value={name} onChange={e => { setName(e.target.value); clearResults() }} /></label>
+    <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'codex_exec') setCompany(false) }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="codex_exec">Codex CLI</option></select></label>
+    <label>주소<input value={url} onChange={e => { setUrl(e.target.value); clearResults() }} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : 'https://사내주소/v1 또는 http://127.0.0.1:11434'} /></label>
     <label>API 키<input type="text" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} /></label>
     <p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p>
     <label><input type="checkbox" checked={company} disabled={kind === 'codex_exec'} onChange={e => setCompany(e.target.checked)} />회사 메일 전송 허용(로컬 또는 사내 연결만)</label>
-    {kind === 'codex_exec' && <p className="hint">Codex CLI 연결 시험을 지원합니다. public 데이터만 전송할 수 있습니다.</p>}
-    <div className="actions"><button disabled={pending || !name.trim() || !url.trim() || !model.trim()} onClick={() => void test()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button></div>
-    <p className="muted">입력한 연결 시험은 저장하지 않습니다. 저장 후 선택한 단계에 적용됩니다.</p>
+    <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{pending && rows.some(r => r.state === 'waiting') && <button onClick={() => { stop.current = true }}>시험 중지</button>}</div>
+    <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 연결 저장을 누르면 시험에 성공한 모델이 모델 목록에 들어갑니다.</p>
     {message && <p role="status">{message}</p>}
+    {rows.length > 0 && <ul className="model-tests" aria-label="모델별 시험 결과">{rows.map(r => <li key={r.model} className={r.state}><strong>{r.model}</strong> · {ROW_STATE[r.state]}{r.seconds !== undefined ? ` (${r.seconds}초)` : ''}{r.state === 'fail' && r.detail ? ` · ${r.detail.slice(0, 160)}` : ''}</li>)}</ul>}
+    {tested && <div className="actions"><label>모델 이름 직접 시험<input value={manual} onChange={e => setManual(e.target.value)} placeholder={listingSupported ? '목록에 없는 모델 이름' : '모델 이름'} /></label><button disabled={pending || !manual.trim()} onClick={() => void testManual()}>모델 시험</button></div>}
+    {target !== null && okModels.length > 0 && <div className="actions"><button disabled={pending} onClick={() => void saveModels()}>시험에 성공한 모델 {okModels.length}개를 목록에 저장</button></div>}
   </section>
 }
 
 function Stages({ revision }: { revision: number }) {
   const [items, setItems] = useState<Stage[]>([])
   const [models, setModels] = useState<ModelItem[]>([])
+  const [endpoints, setEndpoints] = useState<Endpoint[]>([])
   const [selected, setSelected] = useState('image_summary')
   const [draft, setDraft] = useState<Stage | null>(null)
   const [history, setHistory] = useState<History[] | null>(null)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   useEffect(() => { let cancelled = false; void request<{ items: Stage[] }>('/llm/stages').then(stages => { if (!cancelled) { setItems(stages.items); setDraft(stages.items.find(s => s.stage === selected) ?? null); setHistory(null) } }).catch(e => { if (!cancelled) setMessage(errorText(e)) }); return () => { cancelled = true } }, [selected])
-  // 모델 목록이 바뀌어도 고치던 단계 내용은 그대로 두고 선택지만 새로 읽는다.
-  useEffect(() => { let cancelled = false; void request<{ items: ModelItem[] }>('/llm/models').then(list => { if (!cancelled) setModels(list.items) }).catch(e => { if (!cancelled) setMessage(errorText(e)) }); return () => { cancelled = true } }, [revision])
+  // 연결·모델 목록이 바뀌어도 고치던 단계 내용은 그대로 두고 선택지만 새로 읽는다.
+  useEffect(() => {
+    let cancelled = false
+    void Promise.all([request<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints')])
+      .then(([list, eps]) => { if (!cancelled) { setModels(list.items); setEndpoints(eps.items) } })
+      .catch(e => { if (!cancelled) setMessage(errorText(e)) })
+    return () => { cancelled = true }
+  }, [revision])
   const act = async (reset: boolean) => {
     if (!draft) return
     setPending(true); setMessage('')
     try {
-      const result = await request<Stage>(`/llm/stages/${selected}${reset ? '/reset' : ''}`, reset ? {} : { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt }, undefined, reset ? 'POST' : 'PUT')
+      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx }
+      const result = await request<Stage>(`/llm/stages/${selected}${reset ? '/reset' : ''}`, reset ? {} : body, undefined, reset ? 'POST' : 'PUT')
       setDraft(result); setItems(items.map(s => s.stage === result.stage ? result : s)); setHistory(null)
       setMessage(reset ? '기본 프롬프트로 되돌렸습니다.' : '단계를 저장했습니다.')
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   const showHistory = async () => { try { setHistory((await request<{ items: History[] }>(`/llm/stages/${selected}/history`)).items) } catch (e) { setMessage(errorText(e)) } }
-  return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트가 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
+  const choices = draft ? models.filter(m => m.endpoint === draft.endpoint) : []
+  const pickEndpoint = (endpoint: string) => {
+    if (!draft) return
+    const first = models.find(m => m.endpoint === endpoint)
+    setDraft({ ...draft, endpoint, model: endpoint === draft.endpoint ? draft.model : first?.model ?? '' })
+  }
+  const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><span className="muted">{hint}</span></label>
+  return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
     <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
     {draft && <><p>프롬프트 버전 {draft.prompt_version}</p>
-      <label>단계 모델<select value={pairKey(draft.endpoint, draft.model)} onChange={e => { const [endpoint, model] = JSON.parse(e.target.value) as [string, string]; setDraft({ ...draft, endpoint, model }) }}>
-        {!models.some(m => m.endpoint === draft.endpoint && m.model === draft.model) && <option value={pairKey(draft.endpoint, draft.model)}>(목록에 없음) {draft.endpoint} / {draft.model}</option>}
-        {models.map(m => <option key={m.id} value={pairKey(m.endpoint, m.model)}>{m.endpoint} / {m.model}{m.company_mail ? '' : ' · 회사 메일 차단'}</option>)}
+      <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}{ep.allowed.includes('company_mail') ? '' : ' · 회사 메일 차단'}</option>)}</select></label>
+      <label>단계 모델<select value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}>
+        {draft.model && !choices.some(m => m.model === draft.model) && <option value={draft.model}>(목록에 없음) {draft.model}</option>}
+        {!draft.model && <option value="">모델을 고르세요</option>}
+        {choices.map(m => <option key={m.id} value={m.model}>{m.model}</option>)}
       </select></label>
-      <p className="muted">모델은 왼쪽 모델 목록에 추가한 항목에서 고릅니다.</p>
+      {choices.length === 0 && <p className="hint">이 연결의 모델이 목록에 없습니다. 연결 시험으로 모델을 저장하거나 모델 목록에서 추가하세요.</p>}
+      {tokenInput('출력 최대 토큰', 'max_tokens', '한 번 응답의 최대 길이')}
+      {tokenInput('문맥 길이(토큰)', 'num_ctx', '입력+출력 한도. 모델이 받는 최대 길이(예: 사내 모델 8192)로 맞추면 입력을 그 안으로 줄여 보냅니다.')}
       <label>추론 수준<select value={draft.effort ?? ''} onChange={e => setDraft({ ...draft, effort: e.target.value || null })}><option value="">기본</option>{['low', 'medium', 'high', 'xhigh', 'max'].map(e => <option key={e}>{e}</option>)}</select></label>
       <label>시스템 프롬프트<textarea aria-label="시스템 프롬프트" rows={8} value={draft.system_prompt ?? ''} onChange={e => setDraft({ ...draft, system_prompt: e.target.value })} /></label>
       {selected === 'mail_interpretation' && <label>재시도 프롬프트<textarea aria-label="재시도 프롬프트" rows={4} value={draft.retry_prompt ?? ''} onChange={e => setDraft({ ...draft, retry_prompt: e.target.value })} /></label>}

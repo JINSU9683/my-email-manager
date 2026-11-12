@@ -118,5 +118,9 @@ def parse_mail_reply(reply: str, ids: set[str]) -> MailReading:
     return MailReading(summary, result)
 
 
-def description_prompt(text: str) -> str:
-    return f"<문서>\n{text[:12000]}\n</문서>"
+DESCRIPTION_CHARS = 12000
+
+
+def description_prompt(text: str, limit: int = DESCRIPTION_CHARS) -> str:
+    """첨부 설명 입력. limit은 모델 문맥 길이에 맞춘 글자 수(게이트웨이가 정한다)."""
+    return f"<문서>\n{text[: min(DESCRIPTION_CHARS, limit)]}\n</문서>"

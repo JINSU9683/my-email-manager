@@ -320,3 +320,110 @@ def test_paused_build_allows_connection_model_and_stage_changes(
         assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "paused"
     finally:
         store.close()
+
+
+def test_discover_lists_models_and_save_keeps_only_successful_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mailmgr.app.build.api as api
+
+    credentials = MemoryCredentialStore()
+    seen: list[str | None] = []
+
+    def lister(ep: object, key: str | None) -> list[str]:
+        seen.append(key)
+        return ["model-b", "model-a"]
+
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
+    monkeypatch.setattr(
+        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("pong"), lister)
+    )
+    draft = {
+        "name": "company",
+        "kind": "openai",
+        "base_url": "https://llm.example.invalid/v1",
+        "allowed": ["public", "company_mail"],
+        "api_key": "test-secret",
+    }
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        found = client.post("/api/llm/endpoints/discover", json=draft).json()
+        assert found["ok"] and found["listing_supported"] and found["models"] == ["model-b", "model-a"]
+        assert seen == ["test-secret"]  # 저장 전 키는 메모리로만 넘긴다
+        assert (
+            client.post(
+                "/api/llm/endpoints", json={**draft, "models": ["model-a", " ", "model-a"]}
+            ).status_code
+            == 200
+        )
+        listed = {(m["endpoint"], m["model"]) for m in client.get("/api/llm/models").json()["items"]}
+        assert ("company", "model-a") in listed and ("company", "model-b") not in listed
+        assert client.post("/api/llm/endpoints/company/discover").json()["models"] == ["model-b", "model-a"]
+        codex = {"name": "codex", "kind": "codex_exec", "base_url": "codex", "allowed": ["public"]}
+        manual = client.post("/api/llm/endpoints/discover", json=codex).json()
+        assert manual["listing_supported"] is False and manual["models"] == []
+
+
+def test_discover_failure_reports_reason_without_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mailmgr.app.build.api as api
+
+    def lister(ep: object, key: str | None) -> list[str]:
+        raise PermissionError(f"401 invalid key {key}")
+
+    monkeypatch.setattr(
+        api, "gateway", lambda _: LlmGateway(MemoryCredentialStore(), tmp_path / "logs", Recorder(), lister)
+    )
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        result = client.post(
+            "/api/llm/endpoints/discover",
+            json={"name": "company", "base_url": "https://llm.example.invalid/v1", "api_key": "test-secret"},
+        ).json()
+        assert result["ok"] is False and "PermissionError" in result["detail"]
+        assert "test-secret" not in str(result)
+
+
+def test_endpoint_delete_removes_models_and_key_but_protects_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mailmgr.app.build.api as api
+
+    credentials = MemoryCredentialStore()
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
+    draft = {"name": "company", "base_url": "https://llm.example.invalid/v1", "api_key": "test-secret"}
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/llm/endpoints", json={**draft, "models": ["m"]}).status_code == 200
+        assert (
+            client.put(
+                "/api/llm/stages/eval_question", json={"endpoint": "company", "model": "m"}
+            ).status_code
+            == 200
+        )
+        used = client.delete("/api/llm/endpoints/company")
+        assert used.status_code == 409 and "평가 질문" in used.json()["detail"]
+        assert (
+            client.put(
+                "/api/llm/stages/eval_question", json={"endpoint": "ollama", "model": "gemma4:e4b"}
+            ).status_code
+            == 200
+        )
+        assert client.delete("/api/llm/endpoints/company").status_code == 200
+        assert all(m["endpoint"] != "company" for m in client.get("/api/llm/models").json()["items"])
+        assert all(ep["name"] != "company" for ep in client.get("/api/llm/endpoints").json()["items"])
+        assert credentials.get("company") is None
+        assert client.delete("/api/llm/endpoints/company").status_code == 404
+        assert client.delete("/api/llm/endpoints/ollama").status_code == 400
+
+
+def test_stage_token_values_are_saved_and_validated(tmp_path: Path) -> None:
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        saved = client.put(
+            "/api/llm/stages/attachment_description", json={"max_tokens": 1024, "num_ctx": 8192}
+        )
+        assert saved.status_code == 200
+        assert (saved.json()["max_tokens"], saved.json()["num_ctx"]) == (1024, 8192)
+        assert (
+            client.put(
+                "/api/llm/stages/attachment_description", json={"max_tokens": 8192, "num_ctx": 8192}
+            ).status_code
+            == 400
+        )
+        assert client.put("/api/llm/stages/attachment_description", json={"num_ctx": 100}).status_code == 422
