@@ -145,6 +145,34 @@ def test_legacy_export_preserves_settings_rules_history_and_decision(tmp_path: P
     db.close()
 
 
+def test_legacy_export_keeps_korean_endpoint_name(tmp_path: Path) -> None:
+    """예전 연결 저장 API는 한글 이름을 받았다. 옮기기가 이를 거부하면 서버가 시작하지 못한다."""
+    from mailmgr.app.assembly import MIGRATIONS
+    from mailmgr.app.config_export import export_legacy
+    from mailmgr.core.config import ConfigStore
+    from mailmgr.core.llm import load_endpoint, load_stage
+    from mailmgr.core.store import Store
+
+    config = ConfigStore(tmp_path / "config")
+    db = Store(tmp_path / "data")
+    db.migrate(MIGRATIONS)
+    conn = db.writer
+    name, model = "사내API", "nvidia/nemotron-3.5-super-vl"
+    conn.execute(
+        "INSERT INTO llm_endpoint VALUES(?,'openai','https://llm.example.test/v1','[\"company_mail\"]',?)",
+        (name, name),
+    )
+    conn.execute("INSERT INTO llm_model(endpoint,model,created_at) VALUES(?,?,'2026-11-12')", (name, model))
+    conn.execute("INSERT INTO llm_stage(stage,endpoint,model) VALUES('triage',?,?)", (name, model))
+
+    assert export_legacy(conn, config)
+
+    assert config.errors() == []
+    assert load_endpoint(config, "사내API").base_url == "https://llm.example.test/v1"
+    assert load_stage(config, "triage").endpoint == "사내API"
+    db.close()
+
+
 def test_settings_saves_ignore_mail_write_transaction(tmp_path: Path) -> None:
     from time import monotonic
 
