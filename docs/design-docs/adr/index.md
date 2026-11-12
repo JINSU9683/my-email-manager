@@ -13,3 +13,4 @@
 - [ADR-0007: 로컬 웹앱과 자체 UI](0007-local-web-app.md) - FastAPI + React 로컬 웹앱, 기성 RAG 앱·Outlook 추가 기능 미채택
 - [ADR-0008: 임베딩 모델은 초기 구축 때 고정](0008-embedding-model-fixed-at-setup.md) - 임베딩 모델을 처음 한 번만 고르고 운영 중에는 바꾸지 않음
 - [ADR-0009: 메일 문서를 계층별로 나누고 원본 파일을 okf/files로 노출](0009-layered-mail-documents.md) - 메일 Markdown(정규화층)과 메일 해석 문서(AI층) 분리, 첨부·이미지 원본 링크
+- [ADR-0010: 사용자 설정을 설정 폴더(YAML·Markdown)로 분리](0010-settings-folder-and-prompt-files.md) - LLM 연결·단계·프롬프트, 화면·앱 설정, 등재 규칙을 mail.db 밖 파일로 관리
