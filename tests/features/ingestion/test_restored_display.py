@@ -50,6 +50,7 @@ def test_restored_subject_falls_back_to_parent(env: tuple, subject: str, prefix:
             to=[],
             minutes=0,
             html='<p>현재 본문</p><div id="divRplyFwdMsg">From: old@test<br>'
+            "Sent: 2026-11-01 09:00<br>To: receiver@test<br>"
             f"Subject: {subject}</div><p>이전 본문</p>",
         ),
     )
@@ -77,6 +78,7 @@ def test_debug_and_bulk_repair_preserve_existing_normalization(
             to=[],
             minutes=0,
             html='<p>현재 본문</p><div id="divRplyFwdMsg">From: old@test<br>'
+            "Sent: 2026-11-01 09:00<br>To: receiver@test<br>"
             "Subject: (<span>공지</span>) 주간<br>보고</div><p>이전 본문</p>",
         ),
     )

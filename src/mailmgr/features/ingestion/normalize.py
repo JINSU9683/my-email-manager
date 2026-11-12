@@ -42,6 +42,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     Segment,
     interleaved_lines,
     is_forward_subject,
+    missing_fields,
     normalize_subject,
     restored_subject,
     similarity,
@@ -56,7 +57,7 @@ from mailmgr.features.ingestion.domain.threads import (
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
 
-NORMALIZER_VERSION = 3  # 3: 앵커 기반 서명 판별
+NORMALIZER_VERSION = 4  # 4: 필수 머리글·받는 사람 복원과 고아 정리
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -166,6 +167,15 @@ class Normalizer:
         images: list[tuple[str, str]] = []  # (blob_hash, origin) 본문 순서
         segments = self._segments(mail_id, body, images)
 
+        previous_restored = [
+            int(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT m.id FROM body_block b JOIN mail m ON m.id=b.quoted_mail_id"
+                " WHERE b.mail_id=? AND m.is_restored=1",
+                (mail_id,),
+            )
+        ]
+
         for t in ("body_block", "body_image", "mail_body", "mail_marker"):
             self.conn.execute(f"DELETE FROM {t} WHERE mail_id = ?", (mail_id,))  # noqa: S608
         self.rebuild_threads(mail)
@@ -194,6 +204,11 @@ class Normalizer:
         )
         self._place_restored(mail_id, blocks)
         self._adopt_restored(mail)
+        for rid in previous_restored:
+            if not self.conn.execute(
+                "SELECT 1 FROM body_block WHERE quoted_mail_id=? LIMIT 1", (rid,)
+            ).fetchone():
+                self._delete_restored(rid, "restored_orphaned")
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
 
     def load_bag(self, mail: sqlite3.Row) -> MessageBag:
@@ -282,7 +297,8 @@ class Normalizer:
                 continue
             original = self._find_original(mail, seg)
             if original is None:
-                blocks.append(Block("quote", seg.text, self._restored_mail(seg, mail["subject"]), seg.header))
+                restored = None if missing_fields(seg.header) else self._restored_mail(seg, mail["subject"])
+                blocks.append(Block("quote", seg.text, restored, seg.header))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
             lines = seg.text.splitlines()
@@ -387,6 +403,8 @@ class Normalizer:
                 ),
             ).fetchone()
         if row is not None:
+            if self._restored_recipients(int(row["id"]), h):
+                publish(self.conn, MAIL_NORMALIZED, {"mail_id": int(row["id"])})
             return int(row["id"])
         cur = self.conn.execute(
             "INSERT INTO mail (subject, sender_name, sender_address, sent_at, is_restored, restored_key, "
@@ -402,6 +420,7 @@ class Normalizer:
             ),
         )
         mail_id = _rowid(cur)
+        self._restored_recipients(mail_id, h)
         if self.lookup is not None:
             self.lookup.has_restored = True
         self.conn.execute(
@@ -415,6 +434,20 @@ class Normalizer:
         )
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
         return mail_id
+
+    def _restored_recipients(self, mail_id: int, header: QuoteHeader) -> bool:
+        if self.conn.execute("SELECT 1 FROM recipient WHERE mail_id=? LIMIT 1", (mail_id,)).fetchone():
+            return False
+        self.conn.executemany(
+            "INSERT INTO recipient(mail_id,seq,kind,name,address) VALUES (?,?,?,?,?)",
+            [
+                (mail_id, seq, kind, p.name, p.address)
+                for seq, (kind, p) in enumerate(
+                    (kind, p) for kind, people in (("to", header.to), ("cc", header.cc)) for p in people
+                )
+            ],
+        )
+        return bool(header.to or header.cc)
 
     def _place_restored(self, mail_id: int, blocks: list[Block]) -> None:
         """복원된 메일을 스레드의 조상 자리에 둔다: 인용 순서상 다음(더 오래된) 인용의 메일이 부모다."""
@@ -460,12 +493,24 @@ class Normalizer:
             self.conn.execute(
                 "UPDATE thread_member SET parent_mail_id = ? WHERE parent_mail_id = ?", (mail["id"], rid)
             )
-            for t in ("body_block", "mail_body", "thread_member"):
-                self.conn.execute(f"DELETE FROM {t} WHERE mail_id = ?", (rid,))  # noqa: S608
-            self.conn.execute("DELETE FROM mail WHERE id = ?", (rid,))
-            publish(self.conn, MAIL_PURGED, {"mail_id": rid, "reason": "restored_replaced", "by": mail["id"]})
+            self._delete_restored(rid, "restored_replaced", by=mail["id"])
             for q in quoting:
                 publish(self.conn, MAIL_NORMALIZED, {"mail_id": q})
+
+    def _delete_restored(self, rid: int, reason: str, **extra: Any) -> None:
+        row = self._mail(rid)
+        if row is None or not row["is_restored"]:
+            return
+        member = self._member(rid)
+        self.conn.execute("UPDATE thread_member SET parent_mail_id=NULL WHERE parent_mail_id=?", (rid,))
+        self.conn.execute("UPDATE thread SET derived_from_mail_id=NULL WHERE derived_from_mail_id=?", (rid,))
+        for table in ("body_block", "body_image", "mail_body", "mail_marker", "recipient", "thread_member"):
+            self.conn.execute(f"DELETE FROM {table} WHERE mail_id=?", (rid,))  # noqa: S608
+        self.conn.execute("DELETE FROM mail WHERE id=?", (rid,))
+        self._new_text_cache.pop(rid, None)
+        publish(self.conn, MAIL_PURGED, {"mail_id": rid, "reason": reason, **extra})
+        if member is not None:
+            self._recompute_thread(member["thread_id"])
 
     # --- 스레드 -------------------------------------------------------------------------------
     def rebuild_threads(self, mail: sqlite3.Row) -> None:

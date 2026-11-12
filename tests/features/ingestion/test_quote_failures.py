@@ -1,0 +1,305 @@
+"""복원 조건·삭제 연동·읽기 전용 진단의 회귀 시험."""
+
+import json
+from datetime import UTC
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from mailmgr.app.quote_failures_api import make_router
+from mailmgr.core.jobs import JobRunner, JobState
+from mailmgr.features.ingestion.domain.quotes import (
+    Person,
+    Segment,
+    missing_fields,
+    parse_header,
+    split_text,
+)
+from mailmgr.features.ingestion.normalize import Normalizer
+from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
+from mailmgr.features.triage.service import current_state
+
+from ..search.conftest import FakeEmbedding, indexer, run_index
+from ..viewer.test_viewer import env as env
+from .synth import mail, put
+
+
+@pytest.mark.parametrize(
+    "labels", [("From", "Sent", "To", "Cc"), ("보낸 사람", "보낸 날짜", "받는 사람", "참조")]
+)
+@pytest.mark.parametrize("prefix", ["", "> "])
+@pytest.mark.parametrize("separator", ["; ", ", "])
+def test_header_people_and_missing(labels: tuple, prefix: str, separator: str) -> None:
+    sender, sent, to, cc = labels
+    raw = f"{sender}: Sender <S@test>\n{sent}: 2026-11-01 09:00\n"
+    raw += f'{to}: "Hong, Jinsu" <A@test>{separator}Other <B@test>\n{cc}: 이름; c@test'
+    header = parse_header("\n".join(prefix + line for line in raw.splitlines()))
+    assert header.to == (Person("Hong, Jinsu", "a@test"), Person("Other", "b@test"))
+    assert header.cc == (Person("이름", None), Person(None, "c@test"))
+    assert missing_fields(header) == []
+    assert missing_fields(parse_header("")) == ["sender", "sent", "to"]
+    assert missing_fields(parse_header("Cc: c@test")) == ["sender", "sent", "to"]
+    assert parse_header("To: Hong, Jinsu").to == (Person("Hong, Jinsu", None),)
+
+
+@pytest.mark.parametrize("date", ["2026-99-99 09:00", "2026년 13월 1일 오전 9:00", "알 수 없는 시각"])
+def test_invalid_date_is_a_missing_field(date: str) -> None:
+    assert missing_fields(parse_header(f"From: sender@test\nSent: {date}\nTo: receiver@test")) == ["sent"]
+
+
+def test_headerless_angle_quote_is_a_failure() -> None:
+    quote = split_text("답변\n> 인용 본문")[1]
+    assert missing_fields(quote.header) == ["sender", "sent", "to"]
+
+
+def test_subject_closing_angle_on_continuation_is_not_a_quote_prefix() -> None:
+    assert parse_header("Subject: <공지\n> 주간 보고").subject == "<공지> 주간 보고"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Sent: 2026-11-01 09:00\nTo: receiver@test",
+        "From: sender@test\nTo: receiver@test",
+        "From: sender@test\nSent: 2026-11-01 09:00",
+    ],
+)
+def test_each_missing_field_blocks_restoration(env: tuple, raw: str) -> None:
+    store = env[0]
+    mid = capture(env)
+    parent = store.writer.execute("SELECT * FROM mail WHERE id=?", (mid,)).fetchone()
+    blocks = Normalizer(store.writer, store.blobs)._resolve_quotes(
+        parent, [Segment("quote", "원본 없는 인용", parse_header(raw))]
+    )
+    assert blocks[0].quoted_mail_id is None
+    assert store.writer.execute("SELECT count(*) FROM mail WHERE is_restored=1").fetchone()[0] == 0
+
+
+def test_missing_to_does_not_prevent_linking_an_existing_original(env: tuple) -> None:
+    store = env[0]
+    mid = capture(env)
+    conn = store.writer
+    parent = conn.execute("SELECT * FROM mail WHERE id=?", (mid,)).fetchone()
+    rid = conn.execute(
+        "INSERT INTO mail(subject,sender_address,sent_at,created_at)"
+        " VALUES ('원본','original@test','2026-11-01T09:00:00Z','now')"
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+        " VALUES (?,'plain','동일 본문',4)",
+        (rid,),
+    )
+    blocks = Normalizer(conn, store.blobs, local_tz=UTC)._resolve_quotes(
+        parent,
+        [
+            Segment(
+                "quote",
+                "동일 본문",
+                parse_header("From: original@test\nSent: 2026-11-01 09:00\nSubject: 원본"),
+            )
+        ],
+    )
+    assert blocks[0].quoted_mail_id == rid
+
+
+def capture(env: tuple, key: str = "quote", *, valid: bool = False, extra: str = "") -> int:
+    store, cap, scan, folder = env
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            key,
+            subject="RE: 부모 제목",
+            sender=("부모", "parent@test"),
+            to=[],
+            minutes=sum(map(ord, key)),
+            html='<p>새 본문</p><div id="divRplyFwdMsg">From: old@test<br>'
+            "Sent: 2026-11-01 09:00<br>"
+            + ("To: recipient@test<br>Cc: 참조 &lt;cc@test&gt;<br>" if valid else "")
+            + "Subject: 이전 제목<br>이어진 제목</div><p>인용 본문</p>"
+            + extra,
+        ),
+    )
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    return mid
+
+
+def client_for(store: object) -> TestClient:
+    app = FastAPI()
+    app.include_router(make_router(lambda: store))
+    return TestClient(app)
+
+
+def test_missing_to_stays_unlinked_and_valid_recipients_are_reused(env: tuple) -> None:
+    store = env[0]
+    mid = capture(env)
+    assert (
+        store.writer.execute(
+            "SELECT quoted_mail_id FROM body_block WHERE mail_id=? AND kind='quote'", (mid,)
+        ).fetchone()[0]
+        is None
+    )
+    assert store.writer.execute("SELECT count(*) FROM mail WHERE is_restored=1").fetchone()[0] == 0
+    capture(env, "valid", valid=True)
+    rid = store.writer.execute("SELECT id FROM mail WHERE is_restored=1").fetchone()[0]
+    expected = [("to", None, "recipient@test"), ("cc", "참조", "cc@test")]
+    sql = "SELECT kind,name,address FROM recipient WHERE mail_id=? ORDER BY seq"
+    assert [tuple(r) for r in store.writer.execute(sql, (rid,))] == expected
+    before = store.writer.execute(
+        "SELECT count(*) FROM event WHERE type='mail.normalized' AND json_extract(payload,'$.mail_id')=?",
+        (rid,),
+    ).fetchone()[0]
+    store.writer.execute("DELETE FROM recipient WHERE mail_id=?", (rid,))
+    capture(env, "reuse", valid=True)
+    assert [tuple(r) for r in store.writer.execute(sql, (rid,))] == expected
+    assert store.writer.execute("SELECT count(*) FROM mail WHERE is_restored=1").fetchone()[0] == 1
+    assert (
+        store.writer.execute(
+            "SELECT count(*) FROM event WHERE type='mail.normalized' AND json_extract(payload,'$.mail_id')=?",
+            (rid,),
+        ).fetchone()[0]
+        == before + 1
+    )
+
+
+def test_orphan_cleanup_preserves_shared_then_removes_all_owned_data(env: tuple) -> None:
+    store = env[0]
+    mids = [capture(env, "a"), capture(env, "b")]
+    conn = store.writer
+    normalizer = Normalizer(conn, store.blobs)
+    # v3에서 허용하던 받는 사람 없는 복원 메일을 재현한다.
+    rid = normalizer._restored_mail(
+        Segment("quote", "예전 본문", parse_header("From: old@test\nSent: 2026-11-01 09:00"))
+    )
+    conn.execute("UPDATE body_block SET quoted_mail_id=? WHERE kind='quote'", (rid,))
+    conn.execute("INSERT INTO recipient(mail_id,seq,kind,address) VALUES (?,0,'to','legacy@test')", (rid,))
+    conn.execute(
+        "INSERT INTO triage_result(mail_id,state,decided_by,decided_at) VALUES (?,'indexed','default','now')",
+        (rid,),
+    )
+    conn.execute("INSERT INTO triage_override VALUES (?,'indexed','now')", (rid,))
+    conn.execute(
+        "INSERT INTO decision_request(kind,group_key,title,default_state,created_at)"
+        " VALUES ('triage_sender','old','old','indexed','now')"
+    )
+    conn.execute("INSERT INTO decision_request_mail(request_id,mail_id) VALUES (1,?)", (rid,))
+    conn.execute(
+        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+        " VALUES (?,'done','요약','body','hash')",
+        (rid,),
+    )
+    conn.execute(
+        "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,status) VALUES (?,'hash','image',0,'done')",
+        (rid,),
+    )
+    conn.commit()
+    search_runner, _ = indexer(store, FakeEmbedding())
+    run_index(search_runner)
+    okf_root = store.data_dir / "okf"
+    okf_runner = JobRunner(store, {OKF_RENDER: OkfRenderJob(okf_root, triage_state=current_state)})
+    assert okf_runner.run(okf_runner.submit(OKF_RENDER)) == JobState.DONE
+    assert list(okf_root.rglob(f"m-{rid:06d}.md"))
+    assert conn.execute(
+        "SELECT 1 FROM index_source WHERE owner_kind='mail' AND owner_key=?", (str(rid),)
+    ).fetchone()
+    normalizer.normalize(mids[0])
+    assert conn.execute("SELECT 1 FROM mail WHERE id=?", (rid,)).fetchone()
+    normalizer.normalize(mids[1])
+    assert not conn.execute("SELECT 1 FROM mail WHERE id=?", (rid,)).fetchone()
+    for table in (
+        "recipient",
+        "triage_result",
+        "triage_override",
+        "decision_request_mail",
+        "mail_interpretation",
+        "file_relation",
+    ):
+        assert not conn.execute(f"SELECT 1 FROM {table} WHERE mail_id=?", (rid,)).fetchone()  # noqa: S608
+    payload = conn.execute(
+        "SELECT payload FROM event WHERE type='mail.purged' ORDER BY id DESC LIMIT 1"
+    ).fetchone()[0]
+    assert json.loads(payload)["reason"] == "restored_orphaned"
+    assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+    conn.commit()
+    run_index(search_runner)
+    assert okf_runner.run(okf_runner.submit(OKF_RENDER)) == JobState.DONE
+    assert not conn.execute(
+        "SELECT 1 FROM index_source WHERE owner_kind='mail' AND owner_key=?", (str(rid),)
+    ).fetchone()
+    assert not conn.execute("SELECT 1 FROM fts_doc WHERE mail_id=? AND live=1", (rid,)).fetchone()
+    assert not list(okf_root.rglob(f"m-{rid:06d}.md"))
+
+
+def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
+    store = env[0]
+    mid = capture(env, extra='<img src="https://track.test/pixel"><script>alert(1)</script>')
+    for seq in range(2, 55):
+        store.writer.execute(
+            "INSERT INTO body_block(mail_id,seq,kind,text_md,quote_header) VALUES (?,?,'quote',?,?)",
+            (mid, seq, "x" * 220, "From: sender@test" if seq % 2 else "To: target@test"),
+        )
+    capture(env, "restored", valid=True)
+    store.writer.commit()
+    with client_for(store) as client:
+        first = client.get("/api/quote-failures")
+        assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
+        data = first.json()
+        assert data["counts"] == {"total": 54, "sender": 27, "sent": 53, "to": 27}
+        assert len(data["items"]) == 50
+        assert len(data["items"][0]["preview"]) == 200
+        second = client.get("/api/quote-failures", params={"cursor": data["next_cursor"]}).json()
+        assert len(second["items"]) == 4 and second["next_cursor"] is None
+        assert not {r["seq"] for r in data["items"]} & {r["seq"] for r in second["items"]}
+        filtered = client.get("/api/quote-failures?missing=sender").json()
+        assert len(filtered["items"]) == 27 and filtered["counts"] == data["counts"]
+        for query in ("missing=bad", "cursor=bad", "cursor=[]"):
+            assert client.get("/api/quote-failures?" + query).status_code == 422
+        before = store.writer.total_changes
+        detail = client.get(f"/api/quote-failures/{mid}/1").json()
+        assert detail["missing"] == ["to"]
+        assert detail["parsed_header"]["subject"] == "이전 제목 이어진 제목"
+        assert "인용 본문" in detail["raw_quote_text"]
+        assert "divRplyFwdMsg" in detail["raw_quote_html"]
+        assert "<script>alert(1)</script>" in detail["source_html"]
+        assert detail["parent_copies"] == [
+            {"source": "시험 사본", "folder": "받은 편지함", "status": "present"}
+        ]
+        restored = client.get("/api/quote-failures/restored").json()["items"][0]
+        assert restored["parent_count"] == 1
+        result = client.get(f"/api/quote-failures/restored/{restored['id']}").json()
+        assert result["subject"] == "이전 제목 이어진 제목"
+        assert result["parents"][0]["stored_header"]["to"][0]["address"] == "recipient@test"
+        parent = result["parents"][0]
+        assert parent["parent_copies"] == [
+            {"source": "시험 사본", "folder": "받은 편지함", "status": "present"}
+        ]
+        assert parent["parent_subject"] and parent["parent_sent_at"]
+        assert "parent_sender_name" in parent and "parent_sender_address" in parent
+        assert store.writer.total_changes == before
+        assert client.get("/api/quote-failures/9999/0").status_code == 404
+        assert client.get("/api/quote-failures/restored/9999").status_code == 404
+        store.writer.execute("UPDATE mail SET canonical_raw_id=NULL WHERE id=?", (mid,))
+        store.writer.commit()
+        failed = client.get(f"/api/quote-failures/{mid}/1").json()
+        assert failed["source_error"] == "ValueError" and failed["raw_quote_text"] is None
+
+
+def test_restored_list_pages_and_invalid_cursors(env: tuple) -> None:
+    store = env[0]
+    for index in range(53):
+        store.writer.execute(
+            "INSERT INTO mail(subject,sender_name,is_restored,sent_at,created_at)"
+            " VALUES (?, '보낸 사람',1,?, 'now')",
+            (str(index), None if index < 2 else "2026-11-01T00:00:00Z"),
+        )
+    store.writer.commit()
+    with client_for(store) as client:
+        first = client.get("/api/quote-failures/restored").json()
+        assert len(first["items"]) == 50
+        second = client.get("/api/quote-failures/restored", params={"cursor": first["next_cursor"]}).json()
+        assert len(second["items"]) == 3 and second["next_cursor"] is None
+        assert not {r["id"] for r in first["items"]} & {r["id"] for r in second["items"]}
+        assert second["items"][-1]["sent_at"] is None
+        assert client.get("/api/quote-failures/restored?cursor=bad").status_code == 422

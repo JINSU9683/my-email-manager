@@ -125,4 +125,16 @@ SELECT '보낸 사람: ' || pattern, 1,
     state,created_at,created_at FROM sender_rule;
 """,
     ),
+    Migration(
+        namespace="triage",
+        version=4,
+        sql="""
+-- mail 삭제 트랜잭션 안에서 소유 표의 외래 키를 정리한다. 비동기 purged 소비보다 먼저 필요하다.
+CREATE TRIGGER triage_mail_delete BEFORE DELETE ON mail BEGIN
+    DELETE FROM triage_result WHERE mail_id=OLD.id;
+    DELETE FROM triage_override WHERE mail_id=OLD.id;
+    DELETE FROM decision_request_mail WHERE mail_id=OLD.id;
+END;
+""",
+    ),
 ]

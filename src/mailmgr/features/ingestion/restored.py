@@ -9,6 +9,7 @@ from typing import Any
 from mailmgr.core.events import MAIL_NORMALIZED, publish
 from mailmgr.core.store import BlobStore
 from mailmgr.features.ingestion.domain.quotes import parse_header, restored_subject
+from mailmgr.features.ingestion.locations import mail_locations
 from mailmgr.features.ingestion.normalize import Normalizer
 
 
@@ -17,48 +18,70 @@ def restored_details(conn: sqlite3.Connection, blobs: BlobStore, mail_id: int) -
     if row is None:
         raise ValueError("복원 메일을 찾을 수 없습니다")
     parents = []
-    normalizer = Normalizer(conn, blobs)
     sources: dict[int, tuple[Any, list[Any]]] = {}
     for block in conn.execute(
-        "SELECT b.*,m.subject AS parent_subject FROM body_block b JOIN mail m ON m.id=b.mail_id"
+        "SELECT b.*,m.subject AS parent_subject,m.sender_name AS parent_sender_name,"
+        "m.sender_address AS parent_sender_address,m.sent_at AS parent_sent_at"
+        " FROM body_block b JOIN mail m ON m.id=b.mail_id"
         " WHERE b.quoted_mail_id=? AND m.is_restored=0 ORDER BY b.mail_id,b.seq",
         (mail_id,),
     ):
         stored = parse_header(block["quote_header"] or "")
-        item: dict[str, Any] = {
-            "parent_id": block["mail_id"],
-            "stored_header": asdict(stored),
-            "parsed_header": asdict(stored),
-            "raw_quote_html": None,
-            "subject": restored_subject(stored.subject, block["parent_subject"]),
-        }
-        try:
-            pid = block["mail_id"]
-            if pid not in sources:
-                body, segments = normalizer.inspect_source(pid)
-                sources[pid] = body, [s for s in segments if s.kind == "quote"]
-            body, quotes = sources[pid]
-            ordinal = conn.execute(
-                "SELECT count(*) FROM body_block WHERE mail_id=? AND kind='quote' AND seq<?",
-                (pid, block["seq"]),
-            ).fetchone()[0]
-            matched = next((s for s in quotes if s.text == block["text_md"]), None)
-            if matched is None and ordinal < len(quotes):
-                matched = quotes[ordinal]
-            if matched is not None:
-                header = matched.header or stored
-                item.update(
-                    parsed_header=asdict(header),
-                    raw_quote_html=matched.raw_html,
-                    raw_quote_text=matched.text,
-                    subject=restored_subject(header.subject, block["parent_subject"]),
-                )
-            # 파서 전 원문도 함께 보여 주어 HTML 직렬화 과정의 변화까지 진단할 수 있게 한다.
-            item["source_html"] = body.html
-        except (OSError, ValueError, IndexError) as error:
-            item["source_error"] = type(error).__name__
+        item = inspect_quote(conn, blobs, block, sources)
+        item.update(
+            parent_id=block["mail_id"],
+            parent_subject=block["parent_subject"],
+            parent_sender_name=block["parent_sender_name"],
+            parent_sender_address=block["parent_sender_address"],
+            parent_sent_at=block["parent_sent_at"],
+            parent_copies=mail_locations(conn, block["mail_id"]),
+            stored_header=asdict(stored),
+            subject=restored_subject(item["parsed_header"]["subject"], block["parent_subject"]),
+        )
         parents.append(item)
     return {"mail_id": mail_id, "subject": row["subject"], "parents": parents}
+
+
+def inspect_quote(
+    conn: sqlite3.Connection,
+    blobs: BlobStore,
+    block: sqlite3.Row,
+    sources: dict[int, tuple[Any, list[Any]]] | None = None,
+) -> dict[str, Any]:
+    """두 진단 경로가 공유하는 원본 재해석. 원문은 메모리 응답에만 둔다."""
+    stored = parse_header(block["quote_header"] or "")
+    item: dict[str, Any] = {
+        "parsed_header": asdict(stored),
+        "raw_quote_html": None,
+        "raw_quote_text": None,
+        "source_html": None,
+    }
+    sources = sources if sources is not None else {}
+    try:
+        pid = block["mail_id"]
+        if pid not in sources:
+            body, segments = Normalizer(conn, blobs).inspect_source(pid)
+            sources[pid] = body, [s for s in segments if s.kind == "quote"]
+        body, quotes = sources[pid]
+        ordinal = conn.execute(
+            "SELECT count(*) FROM body_block WHERE mail_id=? AND kind='quote' AND seq<?",
+            (pid, block["seq"]),
+        ).fetchone()[0]
+        matched = next((s for s in quotes if s.text == block["text_md"]), None)
+        if matched is None and ordinal < len(quotes):
+            matched = quotes[ordinal]
+        if matched is not None:
+            item.update(
+                parsed_header=asdict(matched.header or stored),
+                raw_quote_html=matched.raw_html,
+                raw_quote_text=matched.text,
+            )
+        else:
+            item["source_error"] = "QuoteNotFound"
+        item["source_html"] = body.html
+    except (OSError, ValueError, IndexError) as error:
+        item["source_error"] = type(error).__name__
+    return item
 
 
 def repair_restored_subjects(conn: sqlite3.Connection, blobs: BlobStore) -> dict[str, int]:

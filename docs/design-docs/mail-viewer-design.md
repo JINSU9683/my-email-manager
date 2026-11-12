@@ -71,7 +71,7 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 
 ## 본문 만들기
 
-1. **원본 고르기**: `MailReadPort`가 원본 개체에서 HTML 본문(`PR_HTML`) → RTF에서 꺼낸 HTML(캡슐화된 HTML) → 순수 RTF → 텍스트 순서로 첫 번째 있는 것을 준다. 정규화가 쓰는 `body.py`와 같은 추출을 쓴다. 복원된 메일(원본 없음)은 정규화한 새 본문 Markdown을 HTML로 바꿔 보이고 "원본 없음(인용에서 복원)"을 표시한다.
+1. **원본 고르기**: `MailReadPort`가 원본 개체에서 HTML 본문(`PR_HTML`) → RTF에서 꺼낸 HTML(캡슐화된 HTML) → 순수 RTF → 텍스트 순서로 첫 번째 있는 것을 준다. 정규화가 쓰는 `body.py`와 같은 추출을 쓴다. 복원된 메일(원본 없음)은 정규화한 새 본문 Markdown을 HTML로 바꿔 보이고 "원본 없음(인용에서 복원)"을 표시한다. 머리글 아래에 "인용한 메일" 목록을 둔다. `MailView.quoted_by`는 `body_block.quoted_mail_id`가 이 메일인 복원 아닌 메일(보낸 시각 순)이며, 각 항목은 id·제목·보낸 사람·보낸 시각과 사본 위치(`mail_copy`의 원천·폴더·상태)를 담는다. 메일함 읽기 창에서는 누르면 그 메일로 바뀌고, 따로 연 뷰어에서는 `/mail/{id}`로 이동한다.
 2. **문자셋**: HTML·텍스트의 문자셋 표시(`PR_INTERNET_CPID`, HTML `meta charset`)를 읽는다. `ks_c_5601-1987`·`euc-kr`은 `cp949`로 디코딩한다. 표시가 없으면 UTF-8, 실패하면 cp949, 그래도 실패하면 대체 문자로 읽는다.
 3. **순수 RTF**: 지금 정규화가 순수 RTF를 텍스트·표로 읽는 규칙을 써서 단락·표·글꼴 굵기·기울임·밑줄·색만 HTML로 옮긴다. 병합 셀은 표 전체의 칸 경계(`\cellx`)로 열을 정해 넓은 칸·`\clmgf`/`\clmrg`는 colspan, `\clvmgf`/`\clvmrg`는 rowspan으로 옮긴다(Word가 보내는 주간 보고 표가 이 형태다). RTF 그림(`\pict`)은 본문 이미지와 같이 원래 자리에 넣는다. 완전한 RTF 렌더러는 쓰지 않는다(Outlook과 다를 수 있는 부분은 이 경로뿐이다).
 4. **텍스트**: `<pre>`가 아니라 줄바꿈을 지키는 `<div style="white-space:pre-wrap">`로 넣고, URL만 링크로 바꾼다.

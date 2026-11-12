@@ -255,6 +255,7 @@ def test_restored_cid_images_render_in_browser_and_parent(env: tuple) -> None:
         folder,
         synthetic(
             '<p>새 본문</p><div id="divRplyFwdMsg">From: old@test<br>'
+            "Sent: 2026-01-02 09:00<br>To: me@test<br>"
             'Subject: 인용 이미지</div><p>이전 본문<img src="cid:quoted"></p>',
             attachments=[image],
         ),
@@ -275,6 +276,12 @@ def test_restored_cid_images_render_in_browser_and_parent(env: tuple) -> None:
                 "document.querySelector('iframe')?.contentDocument?.images[0]?.naturalWidth > 0"
             )
             assert "img:" not in frame.locator("body").inner_text()
+        page.goto(f"{origin}/mail/{restored}")
+        source = page.get_by_role("region", name="인용한 메일")
+        sync_api.expect(source).to_contain_text("받은 편지함")
+        source.get_by_role("link", name="뷰어 시험").click()
+        sync_api.expect(page).to_have_url(f"{origin}/mail/{mid}")
+        sync_api.expect(page.get_by_role("region", name="인용한 메일")).to_have_count(0)
         browser.close()
 
 

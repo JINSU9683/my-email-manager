@@ -7,13 +7,14 @@ import { SearchView } from './search.tsx'
 import { RulesView } from './rules.tsx'
 import { MailboxView } from './mailbox.tsx'
 import { HealthBadge } from './health.tsx'
+import { QuoteFailuresView } from './quote-failures.tsx'
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
-const TABS = ['메일함', '검색', '판단함', '제외함', '등재 규칙', '초기 구축', '설정'] as const
+const TABS = ['메일함', '검색', '판단함', '제외함', '등재 규칙', '파싱 실패', '초기 구축', '설정'] as const
 type Tab = (typeof TABS)[number]
 // 아침 알림은 #decisions로 연다
-const HASH: Record<string, Tab> = { '#mail': '메일함', '#sources': '초기 구축', '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙' }
-const HASH_OF: Partial<Record<Tab, string>> = { 메일함: '#mail', '초기 구축': '#sources', 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules' }
+const HASH: Record<string, Tab> = { '#mail': '메일함', '#sources': '초기 구축', '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙', '#quote-failures': '파싱 실패' }
+const HASH_OF: Partial<Record<Tab, string>> = { 메일함: '#mail', '초기 구축': '#sources', 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules', '파싱 실패': '#quote-failures' }
 const hashTab = () => HASH[window.location.hash.replace(/^#mail\/\d+$/, '#mail')] ?? null
 
 export default function App() {
@@ -51,7 +52,7 @@ function HomeApp() {
       <header className="topbar">
         <h1>이메일 매니저</h1>
         <nav>
-          {TABS.filter((name) => !['메일함', '검색'].includes(name) || setup?.completed).map((name) => (
+          {TABS.filter((name) => !['메일함', '검색', '파싱 실패'].includes(name) || setup?.completed).map((name) => (
             <button
               key={name}
               type="button"
@@ -71,7 +72,7 @@ function HomeApp() {
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '제외함' ? (
           <ExcludedView />
-        ) : tab === '등재 규칙' ? <RulesView /> : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
+        ) : tab === '등재 규칙' ? <RulesView /> : tab === '파싱 실패' ? setup?.completed ? <QuoteFailuresView /> : <p className="muted">초기 구축을 마치면 파싱 실패를 볼 수 있습니다.</p> : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
       </main>
     </div>
   )

@@ -298,6 +298,9 @@ def test_build_api_routes_and_confirmed_rebuild(tmp_path: Path, monkeypatch: pyt
     from mailmgr.app import server
     from mailmgr.app.build.worker import PIPELINE, BuildWorker
 
+    # 가짜 빌드 경로 시험에서 실제 로컬 모델 예열·종료에 기대지 않는다.
+    monkeypatch.setattr(server.SearchRuntime, "start_warmup", lambda self: None)
+
     class Handler:
         def __init__(self, kind: str) -> None:
             self.kind = kind

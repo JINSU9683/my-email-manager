@@ -845,6 +845,8 @@ class OkfRenderJob:
         )
         if not scoped:
             ids = unfinished_ids(ctx.conn, rendering_pending(self._version), ids)
+            # 완전 삭제된 ID는 mail 기반 미완료 조회에 없다. 문서 삭제 경로에는 전달해야 한다.
+            ids.extend(int(e.payload["mail_id"]) for e in page.events if e.type == MAIL_PURGED)
         if self._writer is None:
             self._start_event = int(ctx.conn.execute("SELECT COALESCE(MAX(id), 0) FROM event").fetchone()[0])
             self._writer = OkfWriter(

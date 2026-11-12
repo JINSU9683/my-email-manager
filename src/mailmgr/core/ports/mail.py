@@ -61,6 +61,8 @@ class MailView:
     status: str | None = None
     new_body_md: str = ""
     document_month: str = ""
+    # 복원 메일의 출처: 이 인용을 담은 실제 메일과 그 Outlook 위치(사본). 복원 메일이 아니면 비어 있다.
+    quoted_by: tuple[dict[str, object], ...] = ()
 
 
 class MailReadPort(Protocol):

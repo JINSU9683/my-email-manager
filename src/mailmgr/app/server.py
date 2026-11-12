@@ -21,6 +21,7 @@ from mailmgr.app.config import Settings
 from mailmgr.app.llm_api import make_router as llm_router
 from mailmgr.app.mailbox import mailbox_services
 from mailmgr.app.observability import ActivityMiddleware, RecentErrors, log_server
+from mailmgr.app.quote_failures_api import make_router as quote_failures_router
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
@@ -117,6 +118,7 @@ def create_app(settings: Settings) -> FastAPI:
         }
 
     app.include_router(api)
+    app.include_router(quote_failures_router(lambda: holder["store"]))
     app.include_router(triage_router(lambda: holder["store"]))
     app.include_router(build_router(lambda: holder["store"], lambda: worker, downloads, settings))
     app.include_router(llm_router(lambda: holder["store"]))

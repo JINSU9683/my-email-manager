@@ -49,12 +49,20 @@ _EN_DATE_FORMATS = (
 
 
 @dataclass(frozen=True)
+class Person:
+    name: str | None
+    address: str | None
+
+
+@dataclass(frozen=True)
 class QuoteHeader:
     raw: str
     sender_name: str | None = None
     sender_address: str | None = None
     sent_local: datetime | None = None  # 머리 블록의 시각(현지 시각, 시간대 없음)
     subject: str | None = None
+    to: tuple[Person, ...] = ()
+    cc: tuple[Person, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,6 +102,14 @@ def parse_address(value: str) -> tuple[str | None, str | None]:
 
 
 def parse_date(value: str) -> datetime | None:
+    try:
+        return _parse_date(value)
+    except ValueError:
+        # 날짜 형식은 맞지만 달·일 등이 범위를 벗어나도 인용 전체를 버리지 않는다.
+        return None
+
+
+def _parse_date(value: str) -> datetime | None:
     value = value.strip()
     m = _KO_DATE_RE.search(value)
     if m:
@@ -125,7 +141,10 @@ def _hour(h: int, ampm: str | None) -> int:
 def parse_header(text: str) -> QuoteHeader:
     fields: dict[str, str] = {}
     current: str | None = None
+    quoted = text.lstrip().startswith(">")
     for line in text.splitlines():
+        if quoted:
+            line = re.sub(r"^\s*(?:>\s*)+", "", line)
         if not line.strip():
             current = None
             continue
@@ -149,7 +168,28 @@ def parse_header(text: str) -> QuoteHeader:
         sender_address=addr,
         sent_local=parse_date(fields["sent"]) if "sent" in fields else None,
         subject=fields.get("subject"),
+        to=parse_people(fields.get("to", "")),
+        cc=parse_people(fields.get("cc", "")),
     )
+
+
+def parse_people(value: str) -> tuple[Person, ...]:
+    parts = value.split(";") if ";" in value else re.split(r"(?<=>)\s*,\s*", value)
+    return tuple(Person(*parse_address(part)) for part in parts if part.strip())
+
+
+def missing_fields(header: QuoteHeader | None) -> list[str]:
+    if header is None or not header.raw.strip():
+        return ["sender", "sent", "to"]
+    return [
+        key
+        for key, missing in (
+            ("sender", not (header.sender_name or header.sender_address)),
+            ("sent", header.sent_local is None),
+            ("to", not header.to),
+        )
+        if missing
+    ]
 
 
 def _header_value(value: str) -> str:

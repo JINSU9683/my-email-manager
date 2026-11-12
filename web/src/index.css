@@ -199,3 +199,14 @@ mark { background: #fef08a; color: inherit; }
 .model-tests li { padding: 4px 0; border-bottom: 1px solid #eef0f4; overflow-wrap: anywhere; }
 .model-tests li.ok strong { color: #1a7f37; }
 .model-tests li.fail strong { color: #b42318; }
+/* 인용 진단 원문은 실행하지 않고 길이에 관계없이 줄을 감아 표시한다. */
+.quote-diagnostics-layout { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: 1.5rem; margin-top: 1rem; }
+.quote-diagnostic-row { display: flex; flex-direction: column; text-align: left; width: 100%; gap: .4rem; margin-bottom: .5rem; overflow-wrap: anywhere; }
+.quote-diagnostic-row[aria-pressed="true"] { border-color: var(--accent, #285bc4); background: #edf3ff; }
+.quote-failures pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32rem; overflow: auto; padding: .75rem; background: #f5f6f8; }
+.quote-failures th { text-align: left; vertical-align: top; padding-right: 1rem; white-space: nowrap; }
+.quote-failures td { overflow-wrap: anywhere; }
+.quote-failures article { border-bottom: 1px solid #d8dce5; padding-bottom: 1rem; }
+@media (max-width: 850px) { .quote-diagnostics-layout { grid-template-columns: minmax(0, 1fr); } }
+.quoted-by ol { margin: 4px 0 0; padding-left: 20px; }
+.quoted-by li { margin: 4px 0; overflow-wrap: anywhere; }

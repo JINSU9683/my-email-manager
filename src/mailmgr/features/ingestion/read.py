@@ -28,6 +28,7 @@ from mailmgr.features.ingestion.domain.props import (
     attachment_text,
     iso_utc,
 )
+from mailmgr.features.ingestion.locations import mail_locations
 from mailmgr.features.ingestion.normalize import Normalizer
 
 
@@ -198,6 +199,24 @@ class MailReader:
             self.state(self.conn, mail_id),
             row["new_body_md"] or "",
             (row["sent_at"] or row["received_at"] or row["created_at"] or "")[:7],
+            self._quoted_by(mail_id) if row["is_restored"] else (),
+        )
+
+    def _quoted_by(self, mail_id: int) -> tuple[dict[str, object], ...]:
+        """복원 메일은 Outlook에 없으므로 그 인용을 담은 실제 메일과 위치를 출처로 돌려준다."""
+        parents = self.conn.execute(
+            "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.sent_at FROM mail m"
+            " WHERE m.is_restored=0 AND EXISTS(SELECT 1 FROM body_block b WHERE b.mail_id=m.id"
+            " AND b.quoted_mail_id=?) ORDER BY COALESCE(m.sent_at,m.received_at,m.created_at),m.id",
+            (mail_id,),
+        ).fetchall()
+        return tuple(
+            dict(
+                p,
+                subject=p["subject"] or "(제목 없음)",
+                copies=mail_locations(self.conn, p["id"]),
+            )
+            for p in parents
         )
 
     def file(self, mail_id: int, blob_hash: str, *, attachment_id: int | None = None) -> MailFile | None:

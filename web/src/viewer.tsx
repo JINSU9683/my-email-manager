@@ -8,11 +8,13 @@ type Attachment = {
   summary?: string | null
   url: string; text_url: string | null; open_url: string | null
 }
+type Copy = { source: string | null; folder: string | null; status: string }
+type QuotedBy = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; copies: Copy[] }
 type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null; restored: boolean; has_attachments: boolean; normalized: boolean; status: string | null }
 type Mail = {
   id: number; subject: string; sender_name: string | null; sender_address: string | null
   sent_at: string | null; received_at: string | null; restored: boolean; status: string | null
-  recipients: Person[]; categories: string[]; copies: { source: string | null; folder: string | null; status: string }[]
+  recipients: Person[]; categories: string[]; copies: Copy[]; quoted_by: QuotedBy[]
   attachments: Attachment[]; thread: ThreadMail[]; body_url: string; external_images: number; external_allowed: boolean
   summary: string | null; interpretation_url: string | null
 }
@@ -151,7 +153,14 @@ function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: Vie
         <p className="date">보낸 시각 {date(mail.sent_at)} · 받은 시각 {date(mail.received_at)}</p>
         <p>{STATES[mail.status ?? 'pending'] ?? mail.status}{mail.categories.length > 0 && ` · 범주: ${mail.categories.join(', ')}`}</p>
         {mail.copies.map((copy, i) => <p key={i} className="muted">{copy.source} / {copy.folder} {COPY_STATES[copy.status] && `· ${COPY_STATES[copy.status]}`}</p>)}
-        {mail.restored && <p className="hint">원본 없음(인용에서 복원)</p>}
+        {mail.restored && <section className="quoted-by" aria-label="인용한 메일">
+          <p className="hint">원본 없음(인용에서 복원) · 아래 메일의 인용에서 읽었습니다. Outlook에서는 이 메일들로 찾아보세요.</p>
+          {mail.quoted_by.length ? <ol>{mail.quoted_by.map(q => <li key={q.id}>
+            <a href={`/mail/${q.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(q.id) } : undefined}><strong>{q.subject}</strong></a>
+            <span> · {person(q.sender_name, q.sender_address)} · {date(q.sent_at)}</span>
+            <span className="muted"> · {q.copies.length ? q.copies.map(c => `${c.source ?? '원천 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'}</span>
+          </li>)}</ol> : <p className="muted">이 인용을 담은 메일을 찾을 수 없습니다.</p>}
+        </section>}
         {mail.summary && <details className="ai-summary"><summary>AI 요약</summary><p>{mail.summary}</p>{mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 해석 문서</a>}</details>}
         {!mail.summary && mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 해석 문서</a>}
         {mail.external_images > 0 && <p className="hint">외부 이미지 {mail.external_images}개 {external ? '표시 중' : '차단됨'}{!external && <> · <button type="button" onClick={() => setExternal(true)}>표시</button></>}</p>}
