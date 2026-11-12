@@ -1,0 +1,2 @@
+# 기본 프롬프트는 내용 해시로 버전을 정하므로 PC와 관계없이 같은 바이트(LF)로 받는다.
+src/mailmgr/prompts/*.md text eol=lf
