@@ -98,10 +98,12 @@ def create_app(settings: Settings) -> FastAPI:
                 build["resume_at"] = (
                     (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat() if seconds else None
                 )
-            failure = conn.execute(
-                "SELECT COALESCE(finished_at,created_at) FROM build"
-                " WHERE state='failed' ORDER BY id DESC LIMIT 1"
+            # 마지막으로 끝난 적재가 실패했을 때만 보인다. 뒤에 성공한 적재가 있으면 지난 일이다.
+            last = conn.execute(
+                "SELECT state,COALESCE(finished_at,created_at) FROM build"
+                " WHERE state IN ('done','failed') ORDER BY id DESC LIMIT 1"
             ).fetchone()
+            failure = (last[1],) if last and last[0] == "failed" else None
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
             recent_error = {"time": failure[0], "summary": "적재 실행 실패"}

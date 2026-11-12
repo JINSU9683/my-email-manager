@@ -233,7 +233,7 @@ function expanded(build: Build, index: number) {
 }
 
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
-  const { data, error, refresh } = useRemote<{ items: Build[]; stages?: StageProgress[]; recent_errors?: { time: string; summary: string }[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
+  const { data, error, refresh } = useRemote<{ items: Build[]; stages?: StageProgress[]; recent_errors?: { time: string; summary: string; stage?: string | null }[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const pollingMs = data?.items.some(build => ['queued', 'running'].includes(build.state)) ? 1000 : 5000
@@ -254,7 +254,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     <div className="build-table-scroll"><table aria-label="적재 단계 진행" className="build-table"><thead><tr><th>단계</th><th>상태</th><th>이번 빌드 처리 수</th><th>누적 처리 수</th><th>마지막 실행 시각</th><th>오류</th></tr></thead>
       <tbody>{data?.stages?.map(stage => <tr key={stage.kind}><th scope="row">{STAGE[stage.kind] ?? stage.kind}</th><td>{({ queued: '대기', running: '진행', done: '완료', failed: '오류' } as Record<string, string>)[stage.state] ?? '대기'}</td><td>{stage.processed.toLocaleString('ko-KR')}</td><td>{stage.cumulative.toLocaleString('ko-KR')}</td><td>{stage.last_at ? date(stage.last_at) : '아직 실행하지 않음'}</td><td>{stage.error ?? '—'}</td></tr>)}</tbody>
     </table></div>
-    <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
+    <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
     {initial && <p>원본을 모두 가져온 뒤 최신 메일 200통(배치 1개)만 검색까지 준비하고 초기 적재를 마칩니다. 나머지 메일은 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 처리합니다. 해석은 해석 시간대(기본 02:00~07:00)에 진행합니다.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}

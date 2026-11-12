@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -21,21 +22,32 @@ from mailmgr.core.store import now_utc
 logger = logging.getLogger(__name__)
 
 
+# 상단 배지는 "지금" 상태다. 서버 오류는 이 시간 동안만 보이고, 기록은 server.log에 남는다.
+RECENT_ERROR_SECONDS = 30 * 60
+# 격리·기록·재시도되는 한 통 실패는 서버 오류가 아니다(설정의 적재 표 "최근 오류"에 보인다).
+HANDLED_EVENTS = frozenset({"job_item_exception"})
+
+
 class RecentErrors(logging.Handler):
     """화면에는 원문·예외 문자열 대신 고정 요약만 전달한다."""
 
     def __init__(self) -> None:
         super().__init__(logging.ERROR)
-        self.items: deque[dict[str, str]] = deque(maxlen=20)
+        self.items: deque[tuple[float, dict[str, str]]] = deque(maxlen=20)
         self.guard = threading.Lock()
 
     def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, "safe_event", None) in HANDLED_EVENTS:
+            return
         with self.guard:
-            self.items.append({"time": now_utc(), "summary": "서버 처리 중 오류 발생"})
+            self.items.append((time.monotonic(), {"time": now_utc(), "summary": "서버 처리 중 오류 발생"}))
 
     def latest(self) -> dict[str, str] | None:
         with self.guard:
-            return dict(self.items[-1]) if self.items else None
+            if not self.items:
+                return None
+            at, item = self.items[-1]
+            return dict(item) if time.monotonic() - at <= RECENT_ERROR_SECONDS else None
 
 
 class OncePerFile(logging.Filter):

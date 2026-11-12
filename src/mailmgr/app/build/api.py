@@ -369,8 +369,10 @@ def recent_build_errors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [
         dict(row)
         for row in conn.execute(
-            "SELECT last_at AS time,'항목 처리 실패' AS summary FROM job_failure"
-            " UNION ALL SELECT COALESCE(finished_at,created_at),'적재 실행 실패' FROM build"
+            # 단계(작업 종류)만 함께 준다. 실패 문구는 메일 내용을 담을 수 있어 화면에 보내지 않는다.
+            "SELECT f.last_at AS time,'항목 처리 실패' AS summary,j.kind AS stage FROM job_failure f"
+            " LEFT JOIN job j ON j.id=f.job_id"
+            " UNION ALL SELECT COALESCE(finished_at,created_at),'적재 실행 실패',NULL FROM build"
             " WHERE error IS NOT NULL ORDER BY time DESC LIMIT 20"
         )
     ]

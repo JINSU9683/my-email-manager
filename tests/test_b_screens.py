@@ -34,6 +34,51 @@ def test_health_safe_error_and_polling(tmp_path: Path, monkeypatch: pytest.Monke
         assert not activities
 
 
+def test_handled_item_failure_and_old_build_failure_do_not_stick_on_health(tmp_path: Path) -> None:
+    """회사 PC: 적재가 시작되면 배지가 "서버 오류 발생"으로 바뀌고 서버를 다시 켤 때까지 남았다."""
+    settings = Settings(data_dir=tmp_path)
+    with closing(open_store(tmp_path)) as store, store.batch() as conn:
+        conn.execute(
+            "INSERT INTO build(kind,state,params,created_at,finished_at,error)"
+            " VALUES ('hourly','failed','{}','2026-11-10T01:00:00Z','2026-11-10T01:05:00Z','x')"
+        )
+        conn.execute(
+            "INSERT INTO build(kind,state,params,created_at,finished_at)"
+            " VALUES ('hourly','done','{}','2026-11-12T01:00:00Z','2026-11-12T01:05:00Z')"
+        )
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        # 예전 실패 뒤 성공한 적재가 있으면 지금 상태는 정상이다.
+        assert client.get("/api/health").json()["recent_error"] is None
+        # 한 통 실패는 격리·기록·재시도되는 정상 경로라 서버 오류가 아니다(적재 표에는 남는다).
+        try:
+            raise ValueError("broken mail")
+        except ValueError:
+            logging.getLogger("mailmgr.core.jobs.runner").exception(
+                "", extra={"safe_event": "job_item_exception", "job_id": 1}
+            )
+        assert client.get("/api/health").json()["recent_error"] is None
+    with closing(open_store(tmp_path)) as store, store.batch() as conn:
+        conn.execute(
+            "INSERT INTO build(kind,state,params,created_at,finished_at,error)"
+            " VALUES ('hourly','failed','{}','2026-11-12T02:00:00Z','2026-11-12T02:05:00Z','x')"
+        )
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        latest = client.get("/api/health").json()["recent_error"]
+        assert latest == {"time": "2026-11-12T02:05:00Z", "summary": "적재 실행 실패"}
+
+
+def test_recent_server_error_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.app import observability
+
+    now = [1000.0]
+    monkeypatch.setattr(observability.time, "monotonic", lambda: now[0])
+    errors = observability.RecentErrors()
+    errors.emit(logging.LogRecord("mailmgr", logging.ERROR, __file__, 1, "", None, None))
+    assert errors.latest() is not None
+    now[0] += observability.RECENT_ERROR_SECONDS + 1
+    assert errors.latest() is None
+
+
 def test_stage_rows_combine_waves_keep_counts_after_finish(tmp_path: Path) -> None:
     from mailmgr.app.build.api import stage_progress
 
@@ -91,6 +136,22 @@ def test_recent_build_errors_are_safe_and_bounded(tmp_path: Path) -> None:
         assert len(errors) == 20
         assert all(item["time"] for item in errors)
         assert "SECRET" not in str(errors)
+        with store.batch() as conn:
+            job = conn.execute(
+                "INSERT INTO job(kind,state,created_at) VALUES ('ingestion.normalize','done','2026-11-12')"
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO job_failure(job_id,stage,item_ref,error,last_at)"
+                " VALUES (?,'normalize','mail:1','SECRET mail body','2099-01-01T00:00:00Z')",
+                (job,),
+            )
+        item = recent_build_errors(store.writer)[0]
+        # 어느 단계에서 실패했는지는 보이고, 메일 내용이 담길 수 있는 실패 문구는 보내지 않는다.
+        assert item == {
+            "time": "2099-01-01T00:00:00Z",
+            "summary": "항목 처리 실패",
+            "stage": "ingestion.normalize",
+        }
 
 
 def test_interpretation_retry_counts_in_recent_stage(tmp_path: Path) -> None:
