@@ -128,26 +128,14 @@ def _last_week(today: date) -> tuple[str, str]:
     return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
 
 
-REWRITE_SYSTEM_PROMPT = (
-    "메일 검색용 짧은 키워드를 JSON으로 출력한다. "
-    '형식: {"query":"다듬은 검색어", "variants":["변형 질의"], '
-    '"filters":{"from":null,"to":null,"people":[]}}. '
-    "query와 variants는 각각 핵심 검색어만 3~8단어. variants는 2개: 동의어와 번역"
-    "(한국어 질문은 영어, 영어 질문은 한국어). "
-    "기간이 있으면 filters.from/to에 YYYY-MM-DD로 양끝 날짜를 반드시 넣는다. "
-    "특정 월은 그 달 1일부터 마지막 날까지다. 연도가 없으면 올해. 사람은 이름·주소만. "
-    "질문에 없는 기간·사람은 추측하지 말고 null·빈 목록. 설명 없이 JSON만."
-)
-
-
 def rewrite_context(today: date) -> str:
     last_start, last_end = _last_week(today)
     return f"오늘 {today.isoformat()}. 지난주는 {last_start}~{last_end}이다."
 
 
-def rewrite_prompt(today: date) -> str:
+def rewrite_prompt(today: date, system_prompt: str) -> str:
     """직접 호출하는 도메인 시험과 도구용 기본 지시문."""
-    return f"{rewrite_context(today)} {REWRITE_SYSTEM_PROMPT}"
+    return f"{rewrite_context(today)} {system_prompt}"
 
 
 def rrf(

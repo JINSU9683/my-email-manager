@@ -65,7 +65,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
 
     def session_store() -> Store:
         # 연결은 각 동기 라우트의 스레드에서 열고 closing으로 같은 스레드에서 닫는다.
-        return Store(get_store().data_dir)
+        return Store(get_store().data_dir, config=get_store().config)
 
     store_dependency = Depends(session_store)
 
@@ -91,7 +91,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
             cancelled.set()
 
         def execute() -> dict[str, Any]:
-            store = Store(data_dir)
+            store = Store(data_dir, config=get_store().config)
             try:
                 with closing(store.reader()) as conn:
                     conn.execute("BEGIN")
@@ -155,7 +155,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         data_dir = get_store().data_dir
 
         def execute() -> dict[str, Any]:
-            store = Store(data_dir)
+            store = Store(data_dir, config=get_store().config)
             try:
                 try:
                     return run_evaluation(
@@ -184,9 +184,9 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         data_dir = get_store().data_dir
 
         def execute() -> dict[str, Any]:
-            store = Store(data_dir)
+            store = Store(data_dir, config=get_store().config)
             try:
-                gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs")
+                gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=store.config)
                 return {"items": generate_candidates(store.writer, gateway, count=body.count)}
             except Exception as exc:
                 # 예외에 모델 응답이나 메일이 들어 있을 수 있어 응답·로그에 복제하지 않는다.

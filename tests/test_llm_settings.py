@@ -13,6 +13,7 @@ from core.test_llm import Recorder
 from mailmgr.app.assembly import LOCAL_ENDPOINT, MIGRATIONS, open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
+from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LlmBlockedError,
     LlmGateway,
@@ -23,6 +24,7 @@ from mailmgr.core.llm import (
     save_stage,
 )
 from mailmgr.core.llm.config import DataClass
+from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.service import gateway_vision
 
@@ -72,8 +74,8 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
         assert reset.status_code == 200 and reset.json()["system_prompt"] == original
         assert reset.json()["prompt_version"] != version
         history = client.get("/api/llm/stages/image_text/history").json()["items"]
-        assert [h["action"] for h in history] == ["reset", "update"]
-        assert history[1]["before"]["system_prompt"] == original
+        assert {h["after"]["system_prompt"] for h in history} == {original, "사용자 이미지 지시"}
+        assert any(h["is_default"] for h in history)
         assert client.put("/api/llm/stages/image_text", json={"endpoint": "missing"}).status_code == 400
 
 
@@ -118,7 +120,7 @@ def test_draft_connection_test_does_not_save_and_redacts_keys(
                 gw.invoke(conn, "image_summary", [HumanMessage("회사 자료")], DataClass.COMPANY_MAIL)
             assert len(recorder.calls) == calls
             assert "company_mail" in (tmp_path / "logs/llm-blocked.jsonl").read_text()
-            assert load_stage(store.writer, "image_summary").endpoint == "trial"
+            assert load_stage(default_config_store(), "image_summary").endpoint == "trial"
         finally:
             store.close()
 
@@ -151,7 +153,9 @@ def test_legacy_prompt_migration_preserves_edits_and_runs_once(tmp_path: Path) -
         ]
     )
     with store.batch() as conn:
-        save_endpoint(conn, LOCAL_ENDPOINT)
+        conn.execute(
+            "INSERT INTO llm_endpoint VALUES('ollama','openai','http://127.0.0.1:11434','[\"public\",\"company_mail\"]',NULL)"
+        )
         conn.execute(
             "INSERT INTO llm_stage(stage,endpoint,model,system_prompt,prompt_version)"
             " VALUES('triage','ollama','custom-model','custom prompt','custom-version')"
@@ -160,17 +164,17 @@ def test_legacy_prompt_migration_preserves_edits_and_runs_once(tmp_path: Path) -
     store.close()
     store = open_store(tmp_path)
     try:
-        original = load_stage(store.writer, "triage")
+        original = load_stage(default_config_store(), "triage")
         assert (original.model, original.system_prompt, original.prompt_version) == (
             "custom-model",
             "custom prompt",
-            "custom-version",
+            prompt_version("custom prompt", None),
         )
-        assert load_stage(store.writer, "image_text").system_prompt
-        assert load_stage(store.writer, "image_summary").model == "gemma4:e4b"
-        assert load_stage(store.writer, "mail_interpretation").retry_prompt
+        assert load_stage(default_config_store(), "image_text").system_prompt
+        assert load_stage(default_config_store(), "image_summary").model == "gemma4:e4b"
+        assert load_stage(default_config_store(), "mail_interpretation").retry_prompt
         # 이전 판에서 쓰던 모델과 기본 모델이 모두 모델 목록(템플릿)에 남는다.
-        listed = {(m.endpoint, m.model) for m in list_models(store.writer)}
+        listed = {(m.endpoint, m.model) for m in list_models(default_config_store())}
         assert {("ollama", "custom-model"), ("ollama", "vision"), ("ollama", "gemma4:e4b")} <= listed
         assert store.migrate(MIGRATIONS) == []
         store.writer.execute("UPDATE llm_stage SET system_prompt=NULL WHERE stage='image_text'")
@@ -178,7 +182,7 @@ def test_legacy_prompt_migration_preserves_edits_and_runs_once(tmp_path: Path) -
         store.close()
     store = open_store(tmp_path)
     try:
-        assert load_stage(store.writer, "image_text").system_prompt is None
+        assert load_stage(default_config_store(), "image_text").system_prompt
     finally:
         store.close()
 
@@ -221,12 +225,12 @@ def test_query_rewrite_uses_database_prompt_and_separate_date(
 
     store = open_store(tmp_path)
     try:
-        with store.batch() as conn:
-            save_endpoint(conn, replace(LOCAL_ENDPOINT, name="fake-local"))
+        with store.batch():
+            save_endpoint(default_config_store(), replace(LOCAL_ENDPOINT, name="fake-local"))
             save_stage(
-                conn,
+                default_config_store(),
                 replace(
-                    load_stage(conn, "query_rewrite"),
+                    load_stage(default_config_store(), "query_rewrite"),
                     endpoint="fake-local",
                     system_prompt="custom query instruction",
                     prompt_version="custom-query",
@@ -234,13 +238,15 @@ def test_query_rewrite_uses_database_prompt_and_separate_date(
             )
         recorder = Recorder('{"query":"measurement","variants":[],"filters":{}}')
         gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
-        monkeypatch.setattr(runtime_module, "LlmGateway", lambda *_: gateway)
+        monkeypatch.setattr(runtime_module, "LlmGateway", lambda *_, **__: gateway)
         runtime = runtime_module.SearchRuntime(Settings(data_dir=tmp_path))
         assert runtime.rewrite("측정", date(2026, 11, 12))
         assert recorder.sent[0][0].content == "custom query instruction"
         assert "2026-11-12" in recorder.sent[0][1].content
         assert recorder.sent[0][-1].content == "측정"
-        assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == "custom-query"
+        assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == prompt_version(
+            "custom query instruction", None
+        )
     finally:
         store.close()
 
@@ -316,7 +322,7 @@ def test_paused_build_allows_connection_model_and_stage_changes(
         assert local.status_code == 200
     store = open_store(settings.data_dir)
     try:
-        assert load_stage(store.writer, "triage").endpoint == "company"
+        assert load_stage(default_config_store(), "triage").endpoint == "company"
         assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "paused"
     finally:
         store.close()

@@ -5,6 +5,7 @@ import math
 import sqlite3
 from typing import Any
 
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import pending_mails
 from mailmgr.features.triage.service import current_state
@@ -12,12 +13,11 @@ from mailmgr.features.triage.service import current_state
 WINDOW_KEY = "interpretation.window"
 
 
-def load_window(conn: sqlite3.Connection) -> InterpretationWindow:
-    row = conn.execute("SELECT value FROM setting WHERE key=?", (WINDOW_KEY,)).fetchone()
-    return InterpretationWindow(**json.loads(row[0])) if row else InterpretationWindow()
+def load_window(config: ConfigStore) -> InterpretationWindow:
+    return InterpretationWindow(**config.get(WINDOW_KEY, {}))
 
 
-def backlog(conn: sqlite3.Connection) -> dict[str, Any]:
+def backlog(conn: sqlite3.Connection, config: ConfigStore | None = None) -> dict[str, Any]:
     remaining = len(pending_mails(conn, current_state))
     speed = None
     # 0통 처리하고 미룬 실행은 이전의 실제 측정값을 지우지 않는다.
@@ -33,7 +33,9 @@ def backlog(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "remaining_mails": remaining,
         "seconds_per_mail": speed,
-        "estimated_days": math.ceil(remaining * speed / load_window(conn).daily_seconds)
+        "estimated_days": math.ceil(
+            remaining * speed / load_window(config or default_config_store()).daily_seconds
+        )
         if speed is not None
         else None,
     }

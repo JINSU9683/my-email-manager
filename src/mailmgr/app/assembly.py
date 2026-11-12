@@ -9,12 +9,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from mailmgr.app.config import Settings
+from mailmgr.app.config_export import export_legacy
 from mailmgr.app.gpu import GpuMonitor, remember_ollama
-from mailmgr.app.interpretation import WINDOW_KEY, load_window
-from mailmgr.app.llm_defaults import default_stages
+from mailmgr.app.interpretation import load_window
 from mailmgr.app.schema import APP_MIGRATIONS
-from mailmgr.app.search_runtime import QUERY_REWRITE_STAGE, SearchRuntime
+from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
+from mailmgr.core.config import ConfigStore, config_store, default_config_store
 from mailmgr.core.embedding import LocalEmbedding, check_model
 from mailmgr.core.jobs import GpuLease, JobHandler
 from mailmgr.core.llm import (
@@ -26,11 +27,8 @@ from mailmgr.core.llm import (
     WindowsCredentialStore,
     load_endpoint,
     load_stage,
-    save_endpoint,
-    save_stage,
-    sync_stage_models,
 )
-from mailmgr.core.store import CORE_MIGRATIONS, Store, now_utc
+from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.attachments.adapters.office_com import ComOfficeReader, installed
 from mailmgr.features.attachments.office import OFFICE, OFFICE_SETTING, OfficeJob
 from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
@@ -137,7 +135,7 @@ def viewer_services(
             MailReader(conn, store.blobs, current_state),
             store.data_dir / "okf",
             summary,
-            block_external_images=viewer_settings(conn)["block_external_images"],
+            block_external_images=viewer_settings(store.config)["block_external_images"],
             file_summary=file_summary,
         ),
         evidence,
@@ -145,58 +143,18 @@ def viewer_services(
     )
 
 
-def open_store(data_dir: Path) -> Store:
-    store = Store(data_dir)
+def open_store(data_dir: Path, config_dir: Path | None = None) -> Store:
+    config = config_store(config_dir) if config_dir else default_config_store()
+    store = Store(data_dir, config=config)
     store.migrate(MIGRATIONS)
-    with store.batch() as conn:
-        ensure_default_llm(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO setting(key,value) VALUES (?,?)",
-            (WINDOW_KEY, json.dumps({"start": "02:00", "end": "07:00"})),
-        )
+    export_legacy(store.writer, config)
     return store
 
 
-def ensure_default_llm(conn: sqlite3.Connection) -> None:
-    """처음 실행: 로컬 Ollama endpoint와 기본 단계를 만든다. 사용자가 바꾼 설정은 건드리지 않는다."""
-    if conn.execute("SELECT 1 FROM llm_endpoint WHERE name = ?", (LOCAL_ENDPOINT.name,)).fetchone() is None:
-        save_endpoint(conn, LOCAL_ENDPOINT)
-    defaults = default_stages().values()
-    migrate_prompts = conn.execute("SELECT 1 FROM setting WHERE key='llm.prompt_db_v1'").fetchone() is None
-    for st in defaults:
-        if (
-            st.stage == QUERY_REWRITE_STAGE
-            and conn.execute("SELECT 1 FROM setting WHERE key='llm.query_rewrite_execution_v1'").fetchone()
-            is None
-        ):
-            # 새 칸의 보편 기본값으로 마이그레이션된 기존 검색 단계만 이전 실행 정책으로 복원한다.
-            conn.execute(
-                "UPDATE llm_stage SET timeout=8,retries=0,thinking=0,response_format='json',"
-                " max_tokens=CASE WHEN max_tokens=1024 THEN 256 ELSE max_tokens END"
-                " WHERE stage=? AND timeout=600 AND retries=2 AND thinking IS NULL"
-                " AND response_format IS NULL",
-                (st.stage,),
-            )
-            conn.execute("INSERT INTO setting(key,value) VALUES('llm.query_rewrite_execution_v1','true')")
-        if conn.execute("SELECT 1 FROM llm_stage WHERE stage = ?", (st.stage,)).fetchone() is None:
-            save_stage(conn, st)
-        # 이전 버전에서 코드에 있던 지시문만 빈 DB 칸에 옮긴다. 사용자 편집은 보존한다.
-        if migrate_prompts:
-            conn.execute(
-                "UPDATE llm_stage SET system_prompt=? WHERE stage=? AND system_prompt IS NULL",
-                (st.system_prompt, st.stage),
-            )
-            conn.execute(
-                "UPDATE llm_stage SET retry_prompt=? WHERE stage=? AND retry_prompt IS NULL",
-                (st.retry_prompt, st.stage),
-            )
-    conn.execute("INSERT OR IGNORE INTO setting VALUES('llm.prompt_db_v1','true')")
-    # 기본 단계·이전 판 단계의 모델도 단계 화면의 모델 목록에서 고를 수 있어야 한다.
-    sync_stage_models(conn, now_utc())
-
-
 def gateway(settings: Settings) -> LlmGateway:
-    return LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs")
+    return LlmGateway(
+        WindowsCredentialStore(), settings.data_dir / "logs", config=config_store(settings.config_dir)
+    )
 
 
 def okf_blob_text(conn: sqlite3.Connection, blob_hash: str) -> BlobText | None:
@@ -221,10 +179,10 @@ def interpretation_exists(conn: sqlite3.Connection, mid: int) -> bool:
     return (data_dir / f"okf/ai/mails/{row['date'][:7]}/m-{mid:06d}.md").is_file()
 
 
-def release_model(conn: sqlite3.Connection, stage: str) -> None:
+def release_model(conn: sqlite3.Connection, stage: str, config: ConfigStore | None = None) -> None:
     """단계의 모델이 로컬 Ollama에 있으면 GPU에서 내린다(`keep_alive: 0`)."""
-    st = load_stage(conn, stage)
-    unload(load_endpoint(conn, st.endpoint).base_url, st.model)
+    st = load_stage(config or default_config_store(), stage)
+    unload(load_endpoint(config or default_config_store(), st.endpoint).base_url, st.model)
 
 
 def pin_embedding(conn: sqlite3.Connection, model: str, dimension: int) -> None:
@@ -240,14 +198,14 @@ def pin_embedding(conn: sqlite3.Connection, model: str, dimension: int) -> None:
         conn.execute("INSERT OR IGNORE INTO setting(key, value) VALUES (?,?)", (key, json.dumps(value)))
 
 
-def release_ollama(conn: sqlite3.Connection) -> None:
-    if not unload_all(load_endpoint(conn, LOCAL_ENDPOINT.name).base_url):
+def release_ollama(conn: sqlite3.Connection, config: ConfigStore | None = None) -> None:
+    if not unload_all(load_endpoint(config or default_config_store(), LOCAL_ENDPOINT.name).base_url):
         raise RuntimeError("로컬 Ollama 모델을 모두 내리지 못했다")
 
 
-def office_enabled(conn: sqlite3.Connection) -> bool:
-    row = conn.execute("SELECT value FROM setting WHERE key=?", (OFFICE_SETTING,)).fetchone()
-    return json.loads(row[0]) is True if row else any(installed().values())
+def office_enabled(config: ConfigStore) -> bool:
+    value = config.get(OFFICE_SETTING)
+    return value if value is not None else any(installed().values())
 
 
 def handlers(
@@ -255,6 +213,18 @@ def handlers(
 ) -> Mapping[str, JobHandler]:
     """이벤트 구독 작업 묶음: 정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 비전·요약."""
     configured = store.writer.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
+    office_snapshot = office_enabled(store.config)
+    previous_office = store.writer.execute(
+        "SELECT value FROM setting WHERE key='office.last_enabled'"
+    ).fetchone()
+    if office_snapshot and (previous_office is None or json.loads(previous_office[0]) is not True):
+        # 비활성 상태에서 건너뛴 문서는 다음 작업 시작 때 다시 대상으로 삼는다.
+        store.writer.execute("DELETE FROM job_mail_done WHERE stage='attachments.office'")
+    store.writer.execute(
+        "INSERT INTO setting VALUES('office.last_enabled',?)"
+        " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (json.dumps(office_snapshot),),
+    )
     if runtime is not None:
         runtime.configure(store.writer)
         embedding = runtime.embedding
@@ -262,10 +232,12 @@ def handlers(
     else:
         embedding = LocalEmbedding(json.loads(configured[0])) if configured else LocalEmbedding()
         monitor = GpuMonitor(
-            store.data_dir, lambda user: embedding.model_name if user == "embedding" else None
+            store.data_dir,
+            lambda user: embedding.model_name if user == "embedding" else None,
+            config=store.config,
         )
         lease = GpuLease(
-            {"ollama": lambda: release_ollama(store.writer), "embedding": embedding.unload},
+            {"ollama": lambda: release_ollama(store.writer, store.config), "embedding": embedding.unload},
             checker=monitor.check,
         )
 
@@ -273,13 +245,13 @@ def handlers(
         if llm is None:
             lease.acquire("ollama")
             return
-        st = load_stage(store.writer, stage)
+        st = load_stage(store.config, stage)
         if st.endpoint == "ollama":
             lease.acquire("ollama", st.model)
 
     def release_checked(conn: sqlite3.Connection, stage: str) -> None:
-        remember_ollama(conn, load_stage(conn, stage).model)
-        release_model(conn, stage)
+        remember_ollama(conn, load_stage(store.config, stage).model, config=store.config)
+        release_model(conn, stage, store.config)
         lease.forget_model("ollama")
 
     # 무거운 작업: 최근 메일 묶음의 파일·메일 해석 → 메일 Markdown → 검색 색인.
@@ -289,14 +261,23 @@ def handlers(
             gateway_classifier(
                 llm,
                 acquire_ollama,
-                loaded=lambda conn: remember_ollama(conn, load_stage(conn, LLM_STAGE).model),
+                loaded=lambda conn: remember_ollama(
+                    conn, load_stage(store.config, LLM_STAGE).model, config=store.config
+                ),
             )
             if llm is not None
             else None,
             batch_size=1,
+            config=store.config,
         ),
         EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1),
-        OFFICE: OfficeJob(store.blobs, current_state, ComOfficeReader(), settings.data_dir, office_enabled),
+        OFFICE: OfficeJob(
+            store.blobs,
+            current_state,
+            ComOfficeReader(),
+            settings.data_dir,
+            lambda _conn: office_snapshot,
+        ),
         FILES: FilesJob(
             store.blobs,
             current_state,
@@ -321,7 +302,7 @@ def handlers(
             current_state,
             llm,
             release_checked,
-            window=load_window(store.writer),
+            window=load_window(store.config),
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,

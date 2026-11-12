@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 
 type Endpoint = { name: string; kind: string; base_url: string; allowed: string[]; has_key: boolean; test_supported: boolean }
-type Stage = { stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
-type History = { id: number; action: string; created_at: string; before: Stage; after: Stage }
+type Stage = { prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
+type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
 type ModelItem = { id: number; endpoint: string; model: string; used_by: string[]; company_mail: boolean }
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', query_rewrite: '질의 변환', eval_question: '평가 질문' }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
@@ -203,7 +203,7 @@ function Stages({ revision }: { revision: number }) {
   const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><span className="muted">{hint}</span></label>
   return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
     <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
-    {draft && <><p>프롬프트 버전 {draft.prompt_version}</p>
+    {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일: <code>{draft.prompt_path}</code></p><p className="muted">편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</p>
       <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}{ep.allowed.includes('company_mail') ? '' : ' · 회사 메일 차단'}</option>)}</select></label>
       <label>단계 모델<select value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}>
         {draft.model && !choices.some(m => m.model === draft.model) && <option value={draft.model}>(목록에 없음) {draft.model}</option>}
@@ -219,7 +219,7 @@ function Stages({ revision }: { revision: number }) {
       <div className="actions"><button disabled={pending || !draft.model.trim()} onClick={() => void act(false)}>단계 저장</button><button disabled={pending} onClick={() => void act(true)}>프롬프트 기본값 되돌리기</button><button disabled={pending} onClick={() => void showHistory()}>변경 이력</button></div>
     </>}
     {message && <p role="status">{message}</p>}
-    {history && <div className="llm-history"><h4>변경 이력</h4>{history.length === 0 && <p>변경 이력이 없습니다.</p>}{history.map(h => <details key={h.id}><summary>{new Date(h.created_at).toLocaleString('ko-KR')} · {h.action === 'reset' ? '기본값 복원' : '수정'} · 버전 {h.before.prompt_version} → {h.after.prompt_version}</summary><p>{h.before.endpoint} / {h.before.model} → {h.after.endpoint} / {h.after.model}</p><p>변경 전</p><pre>{h.before.system_prompt}</pre><p>변경 후</p><pre>{h.after.system_prompt}</pre>{(h.before.retry_prompt || h.after.retry_prompt) && <><p>재시도 변경 전</p><pre>{h.before.retry_prompt}</pre><p>재시도 변경 후</p><pre>{h.after.retry_prompt}</pre></>}</details>)}</div>}
+    {history && <div className="llm-history"><h4>변경 이력</h4>{history.length === 0 && <p>변경 이력이 없습니다.</p>}{history.map(h => <details key={h.id}><summary>{new Date(h.created_at).toLocaleString('ko-KR')} · 버전 {h.version} · {h.is_default ? '기본값' : '사용자 설정'}</summary><pre>{h.content}</pre></details>)}</div>}
   </section>
 }
 

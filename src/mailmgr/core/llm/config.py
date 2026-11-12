@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import sqlite3
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
+from mailmgr.core.config import ConfigStore
 from mailmgr.core.store.db import Migration
 
 
@@ -182,118 +181,175 @@ class ModelEntry:
     used_by: tuple[str, ...]  # 이 항목을 쓰는 단계
 
 
-def add_model(conn: sqlite3.Connection, endpoint: str, model: str, created_at: str) -> int:
-    """목록에 "연결 + 모델"을 더한다. 이미 있으면 그 항목 id를 돌려준다. 연결이 없으면 KeyError."""
-    load_endpoint(conn, endpoint)
-    conn.execute(
-        "INSERT OR IGNORE INTO llm_model(endpoint, model, created_at) VALUES (?, ?, ?)",
-        (endpoint, model, created_at),
-    )
-    row = conn.execute("SELECT id FROM llm_model WHERE endpoint=? AND model=?", (endpoint, model)).fetchone()
-    return int(row[0])
+LOCAL_ENDPOINT = Endpoint(
+    "ollama",
+    EndpointKind.OPENAI,
+    "http://127.0.0.1:11434",
+    frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
+)
 
 
-def sync_stage_models(conn: sqlite3.Connection, created_at: str) -> None:
-    """단계가 쓰는 쌍은 항상 목록에 있게 한다(이전 판 DB·새 기본 단계·API로 바꾼 단계)."""
-    conn.execute(
-        "INSERT OR IGNORE INTO llm_model(endpoint, model, created_at)"
-        " SELECT DISTINCT endpoint, model, ? FROM llm_stage ORDER BY endpoint, model",
-        (created_at,),
-    )
-
-
-def list_models(conn: sqlite3.Connection) -> list[ModelEntry]:
-    used: dict[tuple[str, str], list[str]] = {}
-    for row in conn.execute("SELECT stage, endpoint, model FROM llm_stage ORDER BY stage"):
-        used.setdefault((row["endpoint"], row["model"]), []).append(row["stage"])
-    return [
-        ModelEntry(
-            row["id"], row["endpoint"], row["model"], tuple(used.get((row["endpoint"], row["model"]), []))
+def list_endpoints(config: ConfigStore) -> list[Endpoint]:
+    endpoints = {"ollama": LOCAL_ENDPOINT}
+    for row in config.get("llm.endpoints", []):
+        endpoints[row["name"]] = Endpoint(
+            row["name"],
+            EndpointKind(row["kind"]),
+            row["base_url"],
+            frozenset(DataClass(v) for v in row["allowed"]),
+            row.get("credential_name"),
         )
-        for row in conn.execute("SELECT * FROM llm_model ORDER BY endpoint, model")
-    ]
+    return sorted(endpoints.values(), key=lambda ep: ep.name)
 
 
-def delete_model(conn: sqlite3.Connection, model_id: int) -> tuple[str, ...]:
-    """목록 항목을 지운다. 쓰는 단계가 있으면 지우지 않고 그 단계 이름들을 돌려준다. 없으면 KeyError."""
-    entry = next((m for m in list_models(conn) if m.id == model_id), None)
+def load_endpoint(config: ConfigStore, name: str) -> Endpoint:
+    for endpoint in list_endpoints(config):
+        if endpoint.name == name:
+            return endpoint
+    raise KeyError(f"등록되지 않은 endpoint: {name}")
+
+
+def save_endpoint(config: ConfigStore, ep: Endpoint) -> None:
+    row = asdict(ep)
+    row["kind"] = str(ep.kind)
+    row["allowed"] = sorted(str(v) for v in ep.allowed)
+
+    def update(doc: dict[str, Any]) -> None:
+        rows = doc.setdefault("llm", {}).setdefault("endpoints", [])
+        for i, existing in enumerate(rows):
+            if existing["name"] == ep.name:
+                rows[i].update(row)
+                break
+        else:
+            rows.append(row)
+
+    config.update_yaml("settings.yaml", update)
+
+
+def list_stages(config: ConfigStore) -> list[StageConfig]:
+    from mailmgr.core.llm.defaults import default_stages
+
+    names = default_stages().keys() | config.get("llm.stages", {}).keys()
+    return [load_stage(config, name) for name in sorted(names)]
+
+
+def load_stage(config: ConfigStore, stage: str) -> StageConfig:
+    from mailmgr.core.llm.defaults import default_stages
+    from mailmgr.core.llm.prompts import prompt_version
+
+    default = default_stages().get(stage)
+    row = config.get("llm.stages", {}).get(stage)
+    if default is None and row is None:
+        raise KeyError(f"설정되지 않은 단계: {stage}")
+    value = replace(default, **row) if default and row else default or StageConfig(stage=stage, **row)
+    system = config.read_text(f"prompts/{stage}.md", value.system_prompt or "")
+    retry = config.read_text(f"prompts/{stage}.retry.md", value.retry_prompt or "")
+    return replace(
+        value,
+        system_prompt=system or None,
+        retry_prompt=retry or None,
+        prompt_version=prompt_version(system, retry),
+    )
+
+
+def save_stage(config: ConfigStore, st: StageConfig) -> None:
+    from mailmgr.core.config.models import StageDocument
+    from mailmgr.core.llm.defaults import default_stages
+    from mailmgr.core.llm.prompts import remember_prompt
+
+    try:
+        before = load_stage(config, st.stage)
+    except KeyError:
+        before = None
+    row = asdict(st)
+    for key in ("stage", "system_prompt", "retry_prompt", "prompt_version"):
+        row.pop(key)
+    StageDocument.model_validate(row)
+    load_endpoint(config, st.endpoint)
+    # YAML이 깨져 있으면 프롬프트도 변경하지 않는다.
+    config.read_yaml("settings.yaml")
+    if config.errors():
+        from mailmgr.core.config import ConfigBrokenError
+
+        raise ConfigBrokenError("설정 파일 오류를 먼저 고치세요")
+    if before:
+        remember_prompt(config, before)
+    default = default_stages().get(st.stage)
+    for suffix, value, fallback in (
+        ("", st.system_prompt, default.system_prompt if default else None),
+        (".retry", st.retry_prompt, default.retry_prompt if default else None),
+    ):
+        config.write_text(f"prompts/{st.stage}{suffix}.md", None if value == fallback else value or "")
+    row = asdict(st)
+    for key in ("stage", "system_prompt", "retry_prompt", "prompt_version"):
+        row.pop(key)
+
+    def update(doc: dict[str, Any]) -> None:
+        stages = doc.setdefault("llm", {}).setdefault("stages", {})
+        stages.setdefault(st.stage, {}).update(row)
+
+    config.update_yaml("settings.yaml", update)
+    remember_prompt(config, load_stage(config, st.stage))
+
+
+def add_model(config: ConfigStore, endpoint: str, model: str, created_at: str) -> int:
+    load_endpoint(config, endpoint)
+
+    def update(doc: dict[str, Any]) -> int:
+        rows = doc.setdefault("llm", {}).setdefault("models", [])
+        for row in rows:
+            if (row["endpoint"], row["model"]) == (endpoint, model):
+                return int(row["id"])
+        ident = max((r["id"] for r in rows), default=0) + 1
+        rows.append(dict(id=ident, endpoint=endpoint, model=model, created_at=created_at))
+        return ident
+
+    return int(config.update_yaml("settings.yaml", update))
+
+
+def sync_stage_models(config: ConfigStore, created_at: str) -> None:
+    for st in list_stages(config):
+        add_model(config, st.endpoint, st.model, created_at)
+
+
+def list_models(config: ConfigStore) -> list[ModelEntry]:
+    used: dict[tuple[str, str], list[str]] = {}
+    for st in list_stages(config):
+        used.setdefault((st.endpoint, st.model), []).append(st.stage)
+    rows = config.get("llm.models", [])
+    pairs = {(r["endpoint"], r["model"]): r for r in rows}
+    next_id = max((r["id"] for r in rows), default=0) + 1
+    for pair in sorted(used):
+        if pair not in pairs:
+            pairs[pair] = dict(id=next_id, endpoint=pair[0], model=pair[1])
+            next_id += 1
+    return [ModelEntry(r["id"], *pair, tuple(used.get(pair, []))) for pair, r in sorted(pairs.items())]
+
+
+def delete_model(config: ConfigStore, model_id: int) -> tuple[str, ...]:
+    entry = next((m for m in list_models(config) if m.id == model_id), None)
     if entry is None:
-        raise KeyError(f"모델 목록에 없는 항목: {model_id}")
+        raise KeyError(model_id)
     if entry.used_by:
         return entry.used_by
-    conn.execute("DELETE FROM llm_model WHERE id=?", (model_id,))
+
+    def update(doc: dict[str, Any]) -> None:
+        rows = doc.setdefault("llm", {}).setdefault("models", [])
+        rows[:] = [r for r in rows if r["id"] != model_id]
+
+    config.update_yaml("settings.yaml", update)
     return ()
 
 
-def save_endpoint(conn: sqlite3.Connection, ep: Endpoint) -> None:
-    conn.execute(
-        "INSERT INTO llm_endpoint (name, kind, base_url, allowed, credential_name) VALUES (?, ?, ?, ?, ?)"
-        " ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, base_url = excluded.base_url,"
-        " allowed = excluded.allowed, credential_name = excluded.credential_name",
-        (ep.name, ep.kind, ep.base_url, json.dumps(sorted(ep.allowed)), ep.credential_name),
-    )
+def delete_endpoint(config: ConfigStore, name: str) -> None:
+    if name == "ollama" or any(st.endpoint == name for st in list_stages(config)):
+        raise ValueError("이 연결은 삭제할 수 없습니다")
+    load_endpoint(config, name)
 
+    def update(doc: dict[str, Any]) -> None:
+        llm = doc.setdefault("llm", {})
+        for key, field in (("endpoints", "name"), ("models", "endpoint")):
+            rows = llm.setdefault(key, [])
+            rows[:] = [r for r in rows if r[field] != name]
 
-def save_stage(conn: sqlite3.Connection, st: StageConfig) -> None:
-    if st.effort is not None and st.effort not in EFFORTS:
-        raise ValueError(f"알 수 없는 effort: {st.effort}")
-    conn.execute(
-        "INSERT INTO llm_stage (stage, endpoint, model, effort, system_prompt, prompt_version,"
-        " max_tokens, num_ctx, timeout, retries, thinking, response_format, retry_prompt)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(stage) DO UPDATE SET endpoint = excluded.endpoint,"
-        " model = excluded.model, effort = excluded.effort, system_prompt = excluded.system_prompt,"
-        " prompt_version = excluded.prompt_version, max_tokens = excluded.max_tokens,"
-        " num_ctx = excluded.num_ctx, timeout = excluded.timeout, retries = excluded.retries,"
-        " thinking = excluded.thinking, response_format = excluded.response_format,"
-        " retry_prompt = excluded.retry_prompt",
-        (
-            st.stage,
-            st.endpoint,
-            st.model,
-            st.effort,
-            st.system_prompt,
-            st.prompt_version,
-            st.max_tokens,
-            st.num_ctx,
-            st.timeout,
-            st.retries,
-            st.thinking,
-            st.response_format,
-            st.retry_prompt,
-        ),
-    )
-
-
-def load_endpoint(conn: sqlite3.Connection, name: str) -> Endpoint:
-    row = conn.execute("SELECT * FROM llm_endpoint WHERE name = ?", (name,)).fetchone()
-    if row is None:
-        raise KeyError(f"등록되지 않은 endpoint: {name}")
-    return Endpoint(
-        name=row["name"],
-        kind=EndpointKind(row["kind"]),
-        base_url=row["base_url"],
-        allowed=frozenset(DataClass(v) for v in json.loads(row["allowed"])),
-        credential_name=row["credential_name"],
-    )
-
-
-def load_stage(conn: sqlite3.Connection, stage: str) -> StageConfig:
-    row = conn.execute("SELECT * FROM llm_stage WHERE stage = ?", (stage,)).fetchone()
-    if row is None:
-        raise KeyError(f"설정되지 않은 단계: {stage}")
-    return StageConfig(
-        stage=row["stage"],
-        endpoint=row["endpoint"],
-        model=row["model"],
-        effort=row["effort"],
-        system_prompt=row["system_prompt"],
-        prompt_version=row["prompt_version"],
-        max_tokens=row["max_tokens"],
-        num_ctx=row["num_ctx"],
-        timeout=row["timeout"],
-        retries=row["retries"],
-        thinking=bool(row["thinking"]) if row["thinking"] is not None else None,
-        response_format=row["response_format"],
-        retry_prompt=row["retry_prompt"],
-    )
+    config.update_yaml("settings.yaml", update)

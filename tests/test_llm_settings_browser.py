@@ -5,6 +5,7 @@ import os
 import socket
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,8 @@ from core.test_llm import Recorder
 from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
-from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+from mailmgr.core.config import default_config_store
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_endpoint, save_endpoint
 
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 
@@ -40,7 +42,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
     data = tmp_path / "data"
     store = open_store(data)
     with store.batch() as conn:
-        conn.execute("UPDATE llm_endpoint SET credential_name='ollama'")
+        save_endpoint(store.config, replace(load_endpoint(store.config, "ollama"), credential_name="ollama"))
         conn.execute("INSERT INTO setting VALUES('embedding.model','\"fake\"')")
     store.close()
     with socket.socket() as sock:
@@ -82,6 +84,10 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
                 == "http://127.0.0.1:11434"
             )
             page.get_by_label("단계 선택").select_option("image_summary")
+            expect(page.get_by_text("프롬프트 파일:", exact=False)).to_contain_text("image_summary.md")
+            expect(
+                page.get_by_text("편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.", exact=True)
+            ).to_be_visible()
             prompt = page.get_by_label("시스템 프롬프트", exact=True)
             original = prompt.input_value()
             prompt.fill("변경된 이미지 요약 지시")
@@ -205,6 +211,22 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_label("시스템 프롬프트", exact=True).wait_for()
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             page.screenshot(path=".pytest_cache/d-llm-mobile.png", full_page=True)
+            # 깨진 설정은 서버·편집기 파일을 보존하고 배지에서 오류 위치로 이동한다.
+            broken = "version: 1\nviewer:\n  block_external_images: 잘못된 값\n"
+            config = default_config_store()
+            config.path("settings.yaml").write_text(broken, encoding="utf-8")
+            badge = page.get_by_role("button", name="설정 파일 오류", exact=True)
+            expect(badge).to_be_visible(timeout=10000)
+            badge.click()
+            errors = page.get_by_role("region", name="설정 파일 상태")
+            expect(errors).to_contain_text("settings.yaml")
+            expect(errors).to_contain_text("3줄")
+            response = page.request.post(
+                f"http://127.0.0.1:{port}/api/settings/viewer", data={"block_external_images": True}
+            )
+            assert response.status == 409
+            assert config.path("settings.yaml").read_text(encoding="utf-8") == broken
+            page.screenshot(path=".pytest_cache/settings-file-errors.png", full_page=True)
             browser.close()
     finally:
         server.should_exit = True

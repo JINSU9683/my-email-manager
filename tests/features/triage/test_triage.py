@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
@@ -110,8 +111,8 @@ def test_retriage_is_idempotent_and_calls_llm_once(sample_store: Store) -> None:
 def test_sender_rule_decides_without_llm(sample_store: Store) -> None:
     from mailmgr.features.triage.user_rules import save_sender_rule
 
-    with sample_store.batch() as conn:
-        save_sender_rule(conn, "@evpt-weekly.example", "excluded")
+    with sample_store.batch():
+        save_sender_rule(default_config_store(), "@evpt-weekly.example", "excluded")
     llm = FakeLlm()
     _triage(sample_store, llm)
     assert NEWSLETTER not in llm.calls
@@ -182,7 +183,7 @@ def test_unsure_exclusion_asks_and_answer_with_rule_survives_rebuild(sample_stor
     assert all(current_state(sample_store.writer, i) == "excluded" for i in news)
     from mailmgr.features.triage.user_rules import load_rules
 
-    saved = load_rules(sample_store.writer)
+    saved = load_rules(default_config_store())
     assert saved[0].conditions[0].values == (NEWSLETTER,)
     assert saved[0].state == "excluded"
     assert _q(sample_store, "SELECT COUNT(*) FROM sender_rule")[0][0] == 0

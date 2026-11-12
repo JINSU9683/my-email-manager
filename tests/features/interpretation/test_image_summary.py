@@ -7,6 +7,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
 from mailmgr.app.assembly import open_store, viewer_services
+from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_stage, save_stage
 from mailmgr.core.ports import MailAttachment, MailBody, MailView
@@ -111,7 +112,8 @@ def test_existing_reading_summarized_next_window_preserves_original_and_indexes(
         finally:
             close()
         run = store.writer.execute("SELECT * FROM ai_run WHERE id=?", (row["ai_run_id"],)).fetchone()
-        assert run["stage"] == "image_summary" and run["prompt_version"] == "1"
+        assert run["stage"] == "image_summary"
+        assert run["prompt_version"] == load_stage(default_config_store(), "image_summary").prompt_version
     finally:
         store.close()
 
@@ -160,9 +162,9 @@ def test_local_smallest_generative_model_image_summary(tmp_path: Path) -> None:
                 " VALUES(?,'done','주파수 10kHz, 측정 완료','공진 주파수 측정 차트','2026-11-01')",
                 (digest,),
             )
-            stage = load_stage(conn, "image_summary")
+            stage = load_stage(default_config_store(), "image_summary")
             save_stage(
-                conn,
+                default_config_store(),
                 replace(
                     stage,
                     model="deepseek-r1:7b",

@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from mailmgr.app.viewer_settings import save_viewer_settings
+from mailmgr.core.config import default_config_store
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.domain.props import (
     PR_ATTACH_LONG_FILENAME,
@@ -331,7 +332,7 @@ def test_external_image_setting_checkbox_persists(env: tuple) -> None:
 
 def test_sample_twenty_mails_in_browser(sample_store: Store, tmp_path: Path) -> None:
     sync_api = pytest.importorskip("playwright.sync_api")
-    save_viewer_settings(sample_store.writer, True)
+    save_viewer_settings(default_config_store(), True)
     rows = sample_store.writer.execute(
         "SELECT m.id,b.body_source FROM mail m JOIN mail_body b ON b.mail_id=m.id"
         " WHERE m.is_restored=0 ORDER BY m.id"

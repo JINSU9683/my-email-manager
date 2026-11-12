@@ -4,6 +4,7 @@ from datetime import date
 
 import pytest
 
+from mailmgr.core.llm.defaults import default_stages
 from mailmgr.features.search.domain.query import (
     Filters,
     Rewrite,
@@ -36,10 +37,18 @@ def test_rewrite_validates_each_field_independently() -> None:
 
 
 def test_relative_dates_are_anchored_in_the_prompt() -> None:
-    assert "2026-11-09" in rewrite_prompt(date(2026, 11, 9))
-    assert "추측하지" in rewrite_prompt(date(2026, 11, 9))
-    assert "2026-11-02~2026-11-08" in rewrite_prompt(date(2026, 11, 9))
-    assert "2025-12-29~2026-01-04" in rewrite_prompt(date(2026, 1, 5))
+    assert "2026-11-09" in rewrite_prompt(
+        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or ""
+    )
+    assert "추측하지" in rewrite_prompt(
+        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or ""
+    )
+    assert "2026-11-02~2026-11-08" in rewrite_prompt(
+        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or ""
+    )
+    assert "2025-12-29~2026-01-04" in rewrite_prompt(
+        date(2026, 1, 5), default_stages()["query_rewrite"].system_prompt or ""
+    )
 
 
 def test_rrf_weights_and_deduplication() -> None:

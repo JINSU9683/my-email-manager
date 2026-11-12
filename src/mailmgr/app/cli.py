@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -68,7 +69,15 @@ def main(argv: list[str] | None = None) -> None:
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    args = parser.parse_args(argv)
+    for command_parser in (parser, serve, run, set_key, del_key, test, notify, restored, subjects):
+        command_parser.add_argument("--config-dir", type=Path, help="설정 폴더")
+    # 공통 옵션은 명령 앞뒤와 하위 명령 뒤에서 모두 받는다.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config-dir", type=Path, help="설정 폴더")
+    common_args, remaining = common.parse_known_args(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(remaining)
+    if common_args.config_dir:
+        os.environ["MAILMGR_CONFIG_DIR"] = str(common_args.config_dir.resolve())
 
     if args.command in {"debug", "repair"}:
         from mailmgr.app.restored_cli import restored_command
@@ -102,6 +111,7 @@ def main(argv: list[str] | None = None) -> None:
                 port=args.port or settings.port,
                 data_dir=settings.data_dir,
                 web_dist=settings.web_dist,
+                config_dir=settings.config_dir,
                 dev=args.dev or settings.dev,
             )
         uvicorn.run(create_app(settings), host=BIND_HOST, port=settings.port, log_level="info")

@@ -52,7 +52,7 @@ def run_once(settings: Settings, kind: str) -> int:
         return 1
     try:
         with RunLock(settings.data_dir):
-            store = open_store(settings.data_dir)
+            store = open_store(settings.data_dir, settings.config_dir)
             try:
                 if kind == "notify":
                     notify_decisions(store, settings)

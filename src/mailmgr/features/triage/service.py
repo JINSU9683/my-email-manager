@@ -12,6 +12,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage
 
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.events import (
     DECISION_ANSWERED,
     MAIL_NORMALIZED,
@@ -100,7 +101,10 @@ def publishing_changes(conn: sqlite3.Connection, mail_ids: Iterable[int]) -> Ite
 
 
 class Triager:
-    def __init__(self, conn: sqlite3.Connection, classify: Classifier | None) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, classify: Classifier | None, config: ConfigStore | None = None
+    ) -> None:
+        self.config = config or default_config_store()
         self.conn = conn
         self.classify = classify
         self._owners: set[str] | None = None
@@ -250,7 +254,9 @@ class Triager:
     def _automatic_decision(
         self, mail: sqlite3.Row, thread_id: int | None, facts: MailFacts
     ) -> Decision | None:
-        rule = first_rule(self._user_rules if self._user_rules is not None else load_rules(self.conn), facts)
+        rule = first_rule(
+            self._user_rules if self._user_rules is not None else load_rules(self.config), facts
+        )
         if rule:
             return Decision(rule.state, "rule", f"user_rule:{rule.id}", reason=rule.name)
         return rule_decision(
@@ -492,6 +498,7 @@ def answer_request(
     *,
     note: str | None = None,
     make_rule: bool = False,
+    config: ConfigStore | None = None,
     classify: Classifier | None = None,
 ) -> None:
     """판단 응답을 저장하고 묶인 메일에 적용한다. 규칙을 만들면 그 보낸 사람의 다른 메일도 다시 판정한다."""
@@ -517,8 +524,8 @@ def answer_request(
         )
     publish(conn, DECISION_ANSWERED, {"request_id": request_id, "choice": choice})
     if rule:
-        save_sender_rule(conn, req["group_key"], choice)
-        t = Triager(conn, classify)
+        save_sender_rule(config or default_config_store(), req["group_key"], choice)
+        t = Triager(conn, classify, config)
         for r in conn.execute(
             "SELECT id FROM mail WHERE lower(sender_address) = ? AND is_restored = 0", (req["group_key"],)
         ).fetchall():
@@ -591,10 +598,10 @@ def preview_rule(conn: sqlite3.Connection, rule: UserRule) -> dict[str, Any]:
     return {"count": count, "items": items}
 
 
-def preview_apply(conn: sqlite3.Connection) -> dict[str, int]:
+def preview_apply(conn: sqlite3.Connection, config: ConfigStore | None = None) -> dict[str, int]:
     """현재 사실 기준 예상치. 실행 중 새 재사용 원천이 생기면 호출 수는 줄 수 있다."""
     t = Triager(conn, None)
-    t._user_rules = load_rules(conn)
+    t._user_rules = load_rules(config or default_config_store())
     count = llm = protected = 0
     for mail in conn.execute(
         "SELECT m.*,s.source FROM mail m JOIN mail_body b ON b.mail_id=m.id"
@@ -640,7 +647,10 @@ class TriageJob:
 
     kind = TRIAGE
 
-    def __init__(self, classify: Classifier | None, batch_size: int = 20) -> None:
+    def __init__(
+        self, classify: Classifier | None, batch_size: int = 20, *, config: ConfigStore | None = None
+    ) -> None:
+        self.config = config or default_config_store()
         self.classify = classify
         self.batch_size = batch_size  # LLM 호출이 있어 정규화보다 작게 묶는다
         self._triager: Triager | None = None
@@ -652,8 +662,8 @@ class TriageJob:
         # 사용자 주소의 원천인 수집 표는 이 작업 동안 바뀌지 않는다. 소유자 주소를
         # 묶음마다 전체 메일·사본에서 다시 구하면 메일 수의 제곱으로 느려진다.
         if self._triager is None:
-            self._triager = Triager(conn, self.classify)
-        self._triager._user_rules = load_rules(conn)
+            self._triager = Triager(conn, self.classify, self.config)
+        self._triager._user_rules = load_rules(self.config)
         return self._triager
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:

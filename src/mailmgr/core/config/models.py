@@ -1,0 +1,88 @@
+"""설정 파일의 형식. 기능별 도메인 정책은 각 기능의 어댑터가 검사한다."""
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+
+
+class ConfigModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Viewer(ConfigModel):
+    block_external_images: bool = False
+
+
+class Mailbox(ConfigModel):
+    show_interpretation_pending: bool = False
+
+
+class Window(ConfigModel):
+    start: str = Field(default="02:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field(default="07:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+    @model_validator(mode="after")
+    def distinct(self) -> "Window":
+        if self.start == self.end:
+            raise ValueError("시작과 종료 시각은 달라야 합니다")
+        return self
+
+
+class Interpretation(ConfigModel):
+    window: Window = Field(default_factory=Window)
+
+
+class Attachments(ConfigModel):
+    # 옛 attachments.office는 불리언·객체 양쪽을 손실 없이 내보낸다.
+    office: JsonValue = None
+    office_enabled: bool | None = None
+
+
+class EndpointDocument(ConfigModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    kind: Literal["openai", "anthropic", "codex_exec"]
+    base_url: str = Field(min_length=1)
+    allowed: list[Literal["public", "company_mail"]]
+    credential_name: str | None = None
+
+
+class StageDocument(ConfigModel):
+    endpoint: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    max_tokens: int = Field(default=4096, gt=0, le=262144)
+    num_ctx: int = Field(default=8192, ge=512, le=2_000_000)
+    timeout: float = Field(default=600, gt=0)
+    retries: int = Field(default=2, ge=0)
+    thinking: bool | None = None
+    response_format: Literal["json"] | None = None
+
+    @model_validator(mode="after")
+    def token_budget(self) -> "StageDocument":
+        if self.max_tokens >= self.num_ctx:
+            raise ValueError("출력 최대 토큰은 문맥 길이보다 작아야 합니다")
+        return self
+
+
+class ModelDocument(ConfigModel):
+    id: int = Field(gt=0)
+    endpoint: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    created_at: str = ""
+
+
+class LlmDocument(ConfigModel):
+    endpoints: list[EndpointDocument] = Field(default_factory=list)
+    models: list[ModelDocument] = Field(default_factory=list)
+    stages: dict[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")], StageDocument] = Field(
+        default_factory=dict
+    )
+
+
+class SettingsDocument(ConfigModel):
+    version: Literal[1] = 1
+    viewer: Viewer = Field(default_factory=Viewer)
+    mailbox: Mailbox = Field(default_factory=Mailbox)
+    attachments: Attachments = Field(default_factory=Attachments)
+    interpretation: Interpretation = Field(default_factory=Interpretation)
+    llm: LlmDocument = Field(default_factory=LlmDocument)

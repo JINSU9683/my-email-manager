@@ -22,7 +22,15 @@ from mailmgr.features.triage.service import (
     suggested_choice,
     surface_requests,
 )
-from mailmgr.features.triage.user_rules import load_rules, reorder_rules, rule_from_data, rule_name, save_rule
+from mailmgr.features.triage.user_rules import delete_rule as remove_rule
+from mailmgr.features.triage.user_rules import (
+    load_rules,
+    reorder_rules,
+    rule_from_data,
+    rule_name,
+    rules_document,
+    save_rule,
+)
 
 SAMPLE_MAILS = 5
 LAST_NOTICE_KEY = "last_notified_at"  # app.assembly.LAST_NOTICE와 같은 키
@@ -89,15 +97,12 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
 
     @r.get("/rules")
     async def rules() -> dict[str, Any]:
-        conn = get_store().writer
-        times = {
-            x["id"]: (x["created_at"], x["updated_at"])
-            for x in conn.execute("SELECT id,created_at,updated_at FROM user_rule")
-        }
+        config = get_store().config
+        times = {x["id"]: (x["created_at"], x["updated_at"]) for x in rules_document(config).get("rules", [])}
         return {
             "items": [
                 dict(asdict(x), created_at=times[x.id][0], updated_at=times[x.id][1])
-                for x in load_rules(conn)
+                for x in load_rules(config)
             ]
         }
 
@@ -107,37 +112,35 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
 
     @r.get("/rules/apply-preview")
     async def apply_preview() -> dict[str, int]:
-        return preview_apply(get_store().writer)
+        return preview_apply(get_store().writer, get_store().config)
 
     @r.post("/rules/reorder")
     async def reorder(body: OrderIn) -> dict[str, str]:
         try:
-            with get_store().batch() as conn:
-                reorder_rules(conn, body.ids)
+            reorder_rules(get_store().config, body.ids)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"status": "ok"}
 
     @r.post("/rules")
     async def create_rule(body: RuleIn) -> dict[str, int]:
-        with get_store().batch() as conn:
-            rid = save_rule(conn, body.rule())
+        rid = save_rule(get_store().config, body.rule())
         return {"id": rid}
 
     @r.put("/rules/{rule_id}")
     async def update_rule(rule_id: int, body: RuleIn) -> dict[str, int]:
         try:
-            with get_store().batch() as conn:
-                save_rule(conn, body.rule(), rule_id)
+            save_rule(get_store().config, body.rule(), rule_id)
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"id": rule_id}
 
     @r.delete("/rules/{rule_id}")
     async def delete_rule(rule_id: int) -> dict[str, str]:
-        with get_store().batch() as conn:
-            if conn.execute("DELETE FROM user_rule WHERE id=?", (rule_id,)).rowcount == 0:
-                raise HTTPException(404, "규칙을 찾을 수 없습니다")
+        try:
+            remove_rule(get_store().config, rule_id)
+        except LookupError as exc:
+            raise HTTPException(404, "규칙을 찾을 수 없습니다") from exc
         return {"status": "ok"}
 
     @r.get("/decisions")
@@ -168,7 +171,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
                     "expires_at": q["expires_at"],
                     "mail_count": len(mails),
                     "mails": [
-                        dict(m, rule_name=rule_name(conn, m["rule_id"], m["triage_reason"]))
+                        dict(m, rule_name=rule_name(get_store().config, m["rule_id"], m["triage_reason"]))
                         for m in mails[:SAMPLE_MAILS]
                     ],
                     "suggested": suggested_choice(conn, q["group_key"]),
@@ -185,7 +188,14 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         store = get_store()
         try:
             with store.batch() as conn:
-                answer_request(conn, request_id, body.choice, note=body.note, make_rule=body.make_rule)
+                answer_request(
+                    conn,
+                    request_id,
+                    body.choice,
+                    note=body.note,
+                    make_rule=body.make_rule,
+                    config=store.config,
+                )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"status": "ok"}
@@ -204,7 +214,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         for x in rows:
             d = dict(x)
             d["rule_name"] = (
-                rule_name(store.writer, x["rule_id"], x["reason"]) if x["source"] == "rule" else None
+                rule_name(store.config, x["rule_id"], x["reason"]) if x["source"] == "rule" else None
             )
             # 아직 아침 알림으로 알리지 않은 자동 제외(또는 최근 7일)는 "새로" 표시
             d["recent"] = x["source"] == "llm" and (

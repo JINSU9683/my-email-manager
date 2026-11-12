@@ -7,10 +7,11 @@ from fastapi.testclient import TestClient
 from mailmgr.app.assembly import MIGRATIONS
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
+from mailmgr.core.config import default_config_store
 from mailmgr.core.store import Store
 from mailmgr.features.triage.domain.user_rules import Condition, UserRule
 from mailmgr.features.triage.service import Triager, answer_request, current_state, set_override
-from mailmgr.features.triage.user_rules import load_rules, save_rule, save_sender_rule
+from mailmgr.features.triage.user_rules import delete_rule, load_rules, save_rule, save_sender_rule
 
 from .test_template_reuse import add_mail, classifier
 from .test_template_reuse import store as store
@@ -20,7 +21,7 @@ def test_rule_precedes_llm_and_user_answers_precede_rule(store: Store) -> None:
     classify, calls = classifier()
     for mid in range(1, 4):
         add_mail(store, mid)
-    rid = save_sender_rule(store.writer, "robot@example.test", "excluded")
+    rid = save_sender_rule(default_config_store(), "robot@example.test", "excluded")
     set_override(store.writer, 2, "indexed")
     store.writer.execute(
         "INSERT INTO decision_request(id,kind,group_key,title,default_state,created_at)"
@@ -45,11 +46,14 @@ def test_sender_migration_preserves_state_and_order(tmp_path: Path) -> None:
         [("@example.test", "excluded", "then"), ("robot@example.test", "indexed", "then")],
     )
     s.migrate(MIGRATIONS)
-    rules = load_rules(s.writer)
+    from mailmgr.app.config_export import export_legacy
+
+    export_legacy(s.writer, default_config_store())
+    rules = load_rules(default_config_store())
     assert [r.conditions[0].values for r in rules] == [("robot@example.test",), ("@example.test",)]
     assert [r.state for r in rules] == ["indexed", "excluded"]
     s.migrate(MIGRATIONS)
-    assert len(load_rules(s.writer)) == 2
+    assert len(load_rules(default_config_store())) == 2
     s.close()
 
 
@@ -59,11 +63,11 @@ def test_answer_rule_updates_new_store_only(store: Store) -> None:
     Triager(store.writer, classify).triage(1)
     rid = store.writer.execute("SELECT id FROM decision_request").fetchone()[0]
     answer_request(store.writer, rid, "excluded", make_rule=True)
-    rule = load_rules(store.writer)[0]
+    rule = load_rules(default_config_store())[0]
     assert rule.conditions == (Condition("sender", ("robot@example.test",)),)
     assert rule.state == "excluded"
-    assert save_sender_rule(store.writer, "robot@example.test", "record_only") == rule.id
-    assert len(load_rules(store.writer)) == 1
+    assert save_sender_rule(default_config_store(), "robot@example.test", "record_only") == rule.id
+    assert len(load_rules(default_config_store())) == 1
     assert store.writer.execute("SELECT COUNT(*) FROM sender_rule").fetchone()[0] == 0
 
 
@@ -75,7 +79,7 @@ def test_user_rule_precedes_conversation_and_legacy_name_is_visible(store: Store
     store.writer.execute(
         "INSERT INTO thread_member(mail_id,thread_id,parent_mail_id,link_basis) VALUES(2,1,1,'in_reply_to')"
     )
-    rid = save_sender_rule(store.writer, "robot@example.test", "excluded")
+    rid = save_sender_rule(default_config_store(), "robot@example.test", "excluded")
     classify, calls = classifier()
     triager = Triager(store.writer, classify)
     triager.triage(1)
@@ -83,7 +87,7 @@ def test_user_rule_precedes_conversation_and_legacy_name_is_visible(store: Store
     assert calls == []
     assert [current_state(store.writer, mid) for mid in (1, 2)] == ["excluded", "excluded"]
     store.writer.execute("UPDATE triage_result SET rule_id='sender_rule:@legacy.test' WHERE mail_id=2")
-    store.writer.execute("DELETE FROM user_rule WHERE id=?", (rid,))
+    delete_rule(default_config_store(), rid)
     with TestClient(
         create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none")),
         base_url="http://127.0.0.1:8765",
@@ -119,7 +123,7 @@ def test_facts_apply_recipient_cc_inline_attachment_and_folder_rules(store: Stor
         (Condition("has_attachment"), Condition("to_me"), Condition("only_me")),
         "excluded",
     )
-    save_rule(conn, rule)
+    save_rule(default_config_store(), rule)
     classify, calls = classifier()
     Triager(conn, classify).triage(2)
     assert calls == [] and current_state(conn, 2) == "excluded"
@@ -170,7 +174,8 @@ def test_reapply_job_latest_order_and_removed_rule_uses_llm(store: Store) -> Non
         add_mail(store, mid)
     store.writer.execute("UPDATE mail SET sent_at='2026-01-01' WHERE id IN (1,3)")
     rid = save_rule(
-        store.writer, UserRule(0, "전체 발신자", True, 0, (Condition("sender", ("robot@",)),), (), "excluded")
+        default_config_store(),
+        UserRule(0, "전체 발신자", True, 0, (Condition("sender", ("robot@",)),), (), "excluded"),
     )
     classify, calls = classifier("indexed")
     runner = JobRunner(store, {TRIAGE: TriageJob(classify, batch_size=2)})
@@ -183,7 +188,7 @@ def test_reapply_job_latest_order_and_removed_rule_uses_llm(store: Store) -> Non
         4,
         2,
     ]
-    store.writer.execute("DELETE FROM user_rule WHERE id=?", (rid,))
+    delete_rule(default_config_store(), rid)
     assert runner.run(runner.submit(TRIAGE, {"reapply": True})) == JobState.DONE
     assert len(calls) == 5
     assert all(current_state(store.writer, mid) == "indexed" for mid in range(1, 6))
@@ -219,7 +224,7 @@ def test_rules_build_changes_markdown_and_search_and_resumes(store: Store) -> No
     assert store.writer.execute("SELECT state FROM build WHERE id=?", (baseline,)).fetchone()[0] == "done"
     assert len(list(root.glob("mails/*/m-*.md"))) == 1
     assert store.writer.execute("SELECT COUNT(*) FROM index_source").fetchone()[0] == 1
-    save_sender_rule(store.writer, "robot@example.test", "excluded")
+    save_sender_rule(default_config_store(), "robot@example.test", "excluded")
     bid = enqueue(store, "rules")
     later = enqueue(store, "rules")
     worker.pause(bid)
@@ -243,7 +248,7 @@ def test_reapply_checkpoint_survives_job_restart(store: Store) -> None:
 
     for mid in range(1, 6):
         add_mail(store, mid)
-    save_sender_rule(store.writer, "robot@example.test", "excluded")
+    save_sender_rule(default_config_store(), "robot@example.test", "excluded")
     classify, calls = classifier()
     runner = JobRunner(store, {TRIAGE: TriageJob(classify, batch_size=2)})
     jid = runner.submit(TRIAGE, {"reapply": True})
@@ -275,7 +280,7 @@ def test_sample_rule_counts_and_state_equivalence(sample_store: Store) -> None:
     assert runner.run(runner.submit(TRIAGE)) == JobState.DONE
     before_seconds = perf_counter() - start
     before = {r[0]: r[1] for r in sample_store.writer.execute("SELECT mail_id,state FROM mail_status")}
-    save_sender_rule(sample_store.writer, NEWSLETTER, "excluded")
+    save_sender_rule(default_config_store(), NEWSLETTER, "excluded")
     expected = preview_apply(sample_store.writer)
     after_llm = FakeLlm()
     runner = JobRunner(sample_store, {TRIAGE: TriageJob(after_llm)})

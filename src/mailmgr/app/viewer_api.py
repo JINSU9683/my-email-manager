@@ -45,24 +45,11 @@ def viewer_settings_router(get_store: Callable[[], Store]) -> APIRouter:
 
     @router.get("")
     def settings() -> dict[str, bool]:
-        store = Store(get_store().data_dir)
-        try:
-            conn = store.reader()
-            try:
-                return viewer_settings(conn)
-            finally:
-                conn.close()
-        finally:
-            store.close()
+        return viewer_settings(get_store().config)
 
     @router.post("")
     def save(value: ViewerSettings) -> dict[str, bool]:
-        store = Store(get_store().data_dir)
-        try:
-            with store.batch() as conn:
-                return save_viewer_settings(conn, value.block_external_images)
-        finally:
-            store.close()
+        return save_viewer_settings(get_store().config, value.block_external_images)
 
     return router
 
@@ -72,7 +59,7 @@ def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> A
 
     @contextmanager
     def session() -> Iterator[MailboxQueryPort]:
-        store = Store(get_store().data_dir)
+        store = Store(get_store().data_dir, config=get_store().config)
         query, close = factory(store)
         try:
             yield query
@@ -148,24 +135,11 @@ def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> A
 
     @router.get("/settings/mailbox")
     def settings() -> dict[str, bool]:
-        store = Store(get_store().data_dir)
-        try:
-            conn = store.reader()
-            try:
-                return mailbox_settings(conn)
-            finally:
-                conn.close()
-        finally:
-            store.close()
+        return mailbox_settings(get_store().config)
 
     @router.post("/settings/mailbox")
     def save_settings(value: MailboxSettings) -> dict[str, bool]:
-        store = Store(get_store().data_dir)
-        try:
-            with store.batch() as conn:
-                return save_mailbox_settings(conn, value.show_interpretation_pending)
-        finally:
-            store.close()
+        return save_mailbox_settings(get_store().config, value.show_interpretation_pending)
 
     return router
 
@@ -175,7 +149,7 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
 
     @contextmanager
     def session() -> Iterator[tuple[Viewer, Callable[[int, int], dict[str, Any]]]]:
-        store = Store(get_store().data_dir)
+        store = Store(get_store().data_dir, config=get_store().config)
         viewer, chunk, close = factory(store)
         try:
             yield viewer, chunk

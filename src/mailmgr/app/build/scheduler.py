@@ -86,6 +86,7 @@ def task_xml(
     arguments = ["-m", "mailmgr.app.cli", *(["notify"] if kind == "morning" else ["run", kind])]
     if settings.data_dir.resolve() != Settings().data_dir.resolve():
         arguments.extend(["--data-dir", str(settings.data_dir.resolve())])
+    arguments.extend(["--config-dir", str(settings.config_dir.resolve())])
     child(action, "Arguments", subprocess.list2cmdline(arguments))
     child(action, "WorkingDirectory", str(project_dir))
     return '<?xml version="1.0" encoding="UTF-16"?>\n' + ET.tostring(task, encoding="unicode")

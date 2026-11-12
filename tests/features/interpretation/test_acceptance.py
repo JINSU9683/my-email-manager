@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 
 from mailmgr.app.assembly import open_store
+from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import (
     DataClass,
@@ -37,10 +38,11 @@ def test_company_file_content_is_blocked_before_provider_creation(
     try:
         with store.batch() as conn:
             save_endpoint(
-                conn, Endpoint("external", kind, "https://example.invalid", frozenset({DataClass.PUBLIC}))
+                default_config_store(),
+                Endpoint("external", kind, "https://example.invalid", frozenset({DataClass.PUBLIC})),
             )
             stage = VISION_STAGE if file_kind == "image" else DESCRIPTION_STAGE
-            save_stage(conn, StageConfig(stage, "external", "synthetic-model"))
+            save_stage(default_config_store(), StageConfig(stage, "external", "synthetic-model"))
             conn.execute("INSERT INTO mail(id,subject,created_at) VALUES (1,'합성 메일','now')")
             if file_kind == "image":
                 stream = io.BytesIO()

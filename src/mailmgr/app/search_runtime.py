@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+from dataclasses import asdict
 from datetime import date
 from threading import Event, RLock, Thread
 from time import monotonic, sleep
@@ -14,6 +15,7 @@ from langchain_core.messages import HumanMessage
 
 from mailmgr.app.config import Settings
 from mailmgr.app.gpu import GpuMonitor
+from mailmgr.core.config import config_store
 from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.llm import (
@@ -41,6 +43,7 @@ RERANKER_CHOICES = ("nlpai-lab/KURE-Reranker-nano", "Qwen/Qwen3-Reranker-4B")
 class SearchRuntime:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.config = config_store(settings.config_dir)
         self.embedding = LocalEmbedding()
         self.reranker = LocalReranker()
         self._gpu_monitor = GpuMonitor(
@@ -52,6 +55,7 @@ class SearchRuntime:
                 if user == "reranker"
                 else None
             ),
+            config=self.config,
         )
         self.lease = GpuLease(
             {
@@ -103,13 +107,13 @@ class SearchRuntime:
                                 default_tokenizer()("검색 준비")
                                 state = "ready"
                     else:
-                        stage = load_stage(conn, QUERY_REWRITE_STAGE)
+                        stage = load_stage(self.config, QUERY_REWRITE_STAGE)
                         if stage.endpoint != "ollama":
                             state = "external"
                         elif not tested or json.loads(tested[0]) is not True:
                             state = "unconfigured"
                         else:
-                            endpoint = load_endpoint(conn, stage.endpoint)
+                            endpoint = load_endpoint(self.config, stage.endpoint)
                             state = "pending"
                             while not self._closing.is_set():
                                 with self.lease.query_use(stage.model) as available:
@@ -129,7 +133,7 @@ class SearchRuntime:
     def _unload_ollama(self) -> None:
         store = Store(self.settings.data_dir)
         try:
-            if not unload_all(load_endpoint(store.writer, "ollama").base_url):
+            if not unload_all(load_endpoint(self.config, "ollama").base_url):
                 raise RuntimeError("로컬 Ollama 모델을 모두 내리지 못했다")
         finally:
             store.close()
@@ -159,8 +163,8 @@ class SearchRuntime:
     def rewrite(self, question: str, today: date) -> str:
         store = Store(self.settings.data_dir)
         try:
-            llm = LlmGateway(WindowsCredentialStore(), self.settings.data_dir / "logs")
-            stage = load_stage(store.writer, QUERY_REWRITE_STAGE)
+            llm = LlmGateway(WindowsCredentialStore(), self.settings.data_dir / "logs", config=self.config)
+            stage = load_stage(self.config, QUERY_REWRITE_STAGE)
 
             def invoke() -> LlmResult:
                 return llm.invoke(
@@ -206,11 +210,9 @@ class SearchRuntime:
         self.lease.release("ollama")
 
     def configuration(self, conn: sqlite3.Connection) -> dict[str, object]:
-        stage = conn.execute("SELECT * FROM llm_stage WHERE stage=?", (QUERY_REWRITE_STAGE,)).fetchone()
+        stage = load_stage(self.config, QUERY_REWRITE_STAGE)
         # 지시문 원문 대신 요약값만 비교하고 평가 실행 기록에 남긴다.
-        stage_digest = hashlib.sha256(
-            json.dumps(dict(stage) if stage else {}, sort_keys=True).encode()
-        ).hexdigest()
+        stage_digest = hashlib.sha256(json.dumps(asdict(stage), sort_keys=True).encode()).hexdigest()
         settings = {
             row[0]: json.loads(row[1])
             for row in conn.execute(

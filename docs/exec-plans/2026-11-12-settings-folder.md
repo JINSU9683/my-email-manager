@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 설정 폴더 분리와 프롬프트 Markdown 파일
 description: LLM 연결·단계·프롬프트, 앱·화면 설정, 등재 규칙을 mail.db에서 설정 폴더(YAML·Markdown)로 옮기고 기존 설정을 한 번 내보낸다
-status: planned
+status: completed
 ---
 
 # 설정 폴더 분리와 프롬프트 Markdown 파일
@@ -82,18 +82,62 @@ status: planned
 
 ## 체크리스트
 
-- [ ] `core/config`: 저장소·캐시·잠금·원자적 쓰기·pydantic 검사·오류 상태와 단위 시험(동시 쓰기 두 프로세스, 깨진 YAML 줄 번호, 편집기 수정 반영, 주석 보존)
-- [ ] `Settings.config_dir`·환경 변수·CLI 인자와 시험 공용 준비의 임시 설정 폴더
-- [ ] 기본 프롬프트 Markdown 이전(내용 동일성 시험: 옮기기 전 상수와 바이트 단위 비교), 상수 제거
-- [ ] LLM 연결·모델 목록·단계·프롬프트 버전(해시)·`.history`·기본값 되돌리기를 설정 저장소로 교체, `ai_run` 기록 시험
-- [ ] 앱·화면 설정 키 교체, Office 설정·해석 시간대의 적재 중 저장 허용 시험
-- [ ] 등재 규칙 `rules.yaml` 교체(ID 안정성, 판단함 보낸 사람 규칙, 순서 바꾸기, 삭제, 기존 메일 적용) 시험
-- [ ] mail.db 한 번 내보내기 시험(기본값과 같은 프롬프트는 파일을 만들지 않음, 이력 보존, 이미 있으면 건너뜀, 내보낸 뒤 결과 동일: 같은 메일의 등재 판정·단계 설정이 이전과 같음)
-- [ ] 적재 쓰기 트랜잭션을 잡은 상태에서 설정 저장이 즉시 성공하는 시험(잠금 분리 증거)
-- [ ] 화면: 프롬프트 파일 경로·버전, 이력, 설정 파일 오류 배지·목록, 브라우저 시험
-- [ ] 문서 동기화: [데이터 모델 설계](../design-docs/data-model-design.md) 데이터 폴더·표 소유, [LLM 설정 명세](../product-specs/llm-settings-spec.md) 구현 결과, ARCHITECTURE, 개요서, CHANGELOG, SECURITY, AGENTS.md 환경/실행(설정 폴더 인자), 회사 PC 전달 README
-- [ ] 전체 검증(pytest, ruff check·format, mypy, lint-imports, web lint·typecheck·build), `graphify update .`
+- [x] `core/config`: 저장소·캐시·잠금·원자적 쓰기·pydantic 검사·오류 상태와 단위 시험(동시 쓰기 두 프로세스, 깨진 YAML 줄 번호, 편집기 수정 반영, 주석 보존)
+- [x] `Settings.config_dir`·환경 변수·CLI 인자와 시험 공용 준비의 임시 설정 폴더
+- [x] 기본 프롬프트 Markdown 이전(내용 동일성 시험: 옮기기 전 상수와 바이트 단위 비교), 상수 제거
+- [x] LLM 연결·모델 목록·단계·프롬프트 버전(해시)·`.history`·기본값 되돌리기를 설정 저장소로 교체, `ai_run` 기록 시험
+- [x] 앱·화면 설정 키 교체, Office 설정·해석 시간대의 적재 중 저장 허용 시험
+- [x] 등재 규칙 `rules.yaml` 교체(ID 안정성, 판단함 보낸 사람 규칙, 순서 바꾸기, 삭제, 기존 메일 적용) 시험
+- [x] mail.db 한 번 내보내기 시험(기본값과 같은 프롬프트는 파일을 만들지 않음, 이력 보존, 이미 있으면 건너뜀, 내보낸 뒤 결과 동일: 같은 메일의 등재 판정·단계 설정이 이전과 같음)
+- [x] 적재 쓰기 트랜잭션을 잡은 상태에서 설정 저장이 즉시 성공하는 시험(잠금 분리 증거)
+- [x] 화면: 프롬프트 파일 경로·버전, 이력, 설정 파일 오류 배지·목록, 브라우저 시험
+- [x] 문서 동기화: [데이터 모델 설계](../design-docs/data-model-design.md) 데이터 폴더·표 소유, [LLM 설정 명세](../product-specs/llm-settings-spec.md) 구현 결과, ARCHITECTURE, 개요서, CHANGELOG, SECURITY, AGENTS.md 환경/실행(설정 폴더 인자), 회사 PC 전달 README
+- [x] 전체 검증(pytest, ruff check·format, mypy, lint-imports, web lint·typecheck·build), `graphify update .`
 
 ## 수용 기준
 
 [LLM 연결과 단계별 설정](../product-specs/llm-settings-spec.md)의 2026-11-12 "설정 저장" 수용 기준과 같다.
+
+## 결과
+
+결정 1~8을 구현했으며 결정 9의 P2·P3 기능·페르소나 파일은 추가하지 않았다. 기본 프롬프트 8개는 기존 상수를 읽어 UTF-8 바이트와 생성한 Markdown을 직접 비교한 뒤 상수를 제거했다. 그 바이트의 SHA-256을 `tests/core/prompt_hashes.json`으로 고정하고 패키지 자원 시험에서도 확인한다.
+
+### 수용 기준별 증거
+
+| 2026-11-12 수용 기준 | 시험·증거 |
+|---|---|
+| 메일 DB 쓰기 중 단계·프롬프트·화면·규칙·Office·해석 시간대 저장 | `test_settings_saves_ignore_mail_write_transaction`: 적재 일시정지 상태에서 별도 연결의 BEGIN IMMEDIATE를 잡은 채 8종 API 저장이 2초 이내 성공(SQLite 대기 한도 5초 미만) |
+| 데이터 초기화 뒤 연결·키·단계·프롬프트·규칙 보존 | `test_settings_survive_data_directory_reset`: 임시 데이터 폴더를 지우고 재시작해 설정·규칙 ID와 별도 MemoryCredentialStore의 키로 가짜 모델 호출을 확인 |
+| 편집기 프롬프트 변경의 다음 호출 반영과 버전별 원문 조회 | `test_gateway_editor_change_records_retrievable_hash`: 같은 게이트웨이의 연속 호출에서 Markdown 변경·ai_run 해시 변화·이력 원문 일치 |
+| 깨진 YAML에도 서버 동작·오류 위치 표시·저장 거부 | `test_broken_yaml_health_and_save_refusal`, `test_broken_rule_shape_keeps_last_good_without_overwrite`, `test_llm_settings_draft_prompt_history_and_shared_wizard`: 마지막 정상값·409·원본 보존, 브라우저 배지→파일·3줄 표시 |
+| 기존 DB 한 번 내보내기와 같은 메일·단계 결과 | `test_legacy_export_preserves_settings_rules_history_and_decision`: ID 7·삭제된 ID 상한 42·시각·기본/사용자 프롬프트·이력·옛 Office 불리언 값 보존, 같은 메일 제외 판정·모델 유지, 재내보내기 건너뜀 |
+
+공통 기반은 `test_two_processes_preserve_concurrent_updates`(두 프로세스 60회 갱신 유실 없음), `test_editor_change_and_broken_yaml_keep_last_good`(편집기 변경·주석·오류 줄), `test_common_cli_config_dir`(6종 명령의 앞·뒤 옵션 12가지), `test_rule_ids_survive_delete_reorder_and_new_data`, `test_office_setting_changes_apply_to_next_job`, `test_invalid_stage_path_is_reported_as_config_error`로 검증한다. 브라우저 캡처는 `.pytest_cache/settings-file-errors.png`, `.pytest_cache/d-llm-settings.png`, `.pytest_cache/d-llm-mobile.png`에 있다.
+
+### 계획과 달라진 점과 이유
+
+- 기본 단계 실행값·프롬프트 자원 로더의 실제 구현은 `core/llm/defaults.py`에 두고 `app/llm_defaults.py`는 재노출한다. 게이트웨이가 기본값을 읽을 때 core→app 의존성을 만들지 않기 위해서며 lint-imports 계약을 유지한다.
+- `rules.yaml.next_id`는 현존 ID 최대값뿐 아니라 옛 `sqlite_sequence` 상한도 반영한다. 삭제된 규칙 번호를 다시 쓰면 과거 `triage_result.user_rule:<id>`가 다른 규칙을 가리킬 수 있기 때문이다.
+- Office 비활성 상태에서 완료 처리한 문서의 재시도 표식 정리는 설정 저장 시점 대신 다음 작업 시작에 한다(`office.last_enabled`는 실행 상태). 설정 저장에서 메일 DB 쓰기 잠금을 잡지 않으면서 기존 문서 재처리를 유지하기 위해서다.
+- Windows의 다른 읽기 핸들 때문에 원자적 교체가 잠시 거부되면 최대 0.2초만 재시도한다. 짧은 읽기 경쟁으로 설정 저장이 실패하는 경우를 전체 시험에서 확인해 보강했다.
+- 회사 PC 전달 README는 저장소 밖 전달 스크립트의 템플릿(`mailmgr-transfer/README-template.txt`)이 원본이라, 워커가 만든 `scripts/README.md`는 지우고 조정자가 템플릿에 설정 폴더 안내(명령 인자, 5. 설정 폴더 절)를 더했다. 파일 형식이 바뀐 등재 판정 설계도 함께 동기화했다.
+- 새 작업은 직접 구현하고 최종 diff를 자체 검토했다. 작업 지시의 하위 작업자 금지와 커밋·푸시 금지를 지켰다.
+
+### 검증 결과
+
+전체 검증과 `graphify update .`의 최종 결과를 아래에 기록한다. 상세 출력과 변경 파일 목록은 `.pytest_cache/settings-folder/`에 보관한다.
+
+| 명령 | 최종 결과 |
+|---|---|
+| `MAILMGR_TEST_BROWSER=1` + `uv run pytest` | 891 passed, 24 skipped; 322.34s (0:05:22); 종료 0 |
+| `uv run ruff check .` | All checks passed; 종료 0 |
+| `uv run ruff format --check .` | 263 files already formatted; 종료 0 |
+| `uv run mypy` | 147 source files, 문제 없음; 종료 0 |
+| `uv run lint-imports` | 3 kept, 0 broken; 종료 0 |
+| `cd web` → `npm run lint` | 종료 0 |
+| `cd web` → `npm run typecheck` | 종료 0 |
+| `cd web` → `npm run build` | Vite 28 modules, 종료 0 |
+| `graphify update .` | 종료 0; 4222 nodes, 12592 edges, 227 communities |
+| 추가 검증 | 설정 폴더 시험 26개 통과, wheel에 Markdown 8개 포함, HTML 개요서 로컬 자원·외부 요청 없음·키보드 상세 패널 확인, OKF·문서 링크·diff 공백·시크릿 패턴 확인 |
+
+실제 Outlook·실제 LLM·실제 임베딩·실제 작업 스케줄러는 해당 옵트인 환경 변수를 켜지 않아 시험하지 않았다. 자동 시험은 임시 설정·데이터와 가짜 모델을 썼으며 외부 API를 호출하지 않았다. `master`의 기준 커밋 `5bd4c0f`를 유지했고 커밋·푸시는 하지 않았다. 최종 상세 출력은 `.pytest_cache/settings-folder/pytest-complete.log` 및 같은 폴더의 검증 로그, 변경 파일 목록은 `files-modified.txt`에 있다.

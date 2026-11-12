@@ -34,8 +34,9 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 - Python은 프로젝트 루트 `.venv`를 사용하며 전역 설치를 피한다.
 - 다른 스택은 프로젝트 로컬 격리 환경을 사용한다.
 - 설치: `uv sync`(Python 3.12, `uv.lock` 해시 고정), `cd web && npm ci`(`package-lock.json` 고정)
-- 실행: `uv run mailmgr serve` → http://127.0.0.1:8765 (빌드한 화면 포함)
+- 실행: `uv run mailmgr serve [--config-dir 폴더]` → http://127.0.0.1:8765 (빌드한 화면 포함)
 - 정기 실행: `uv run mailmgr run hourly|nightly|sync [--data-dir 폴더]` (서버가 떠 있으면 요청만 하고 끝난다)
+- 설정 폴더: 기본 `%APPDATA%\MailManager\config`, `MAILMGR_CONFIG_DIR` 또는 공통 `--config-dir`(`serve`·`run`·`llm`·`notify`·`debug`·`repair`)로 변경한다.
 - 화면 개발: `uv run mailmgr serve --dev`와 `cd web && npm run dev`를 함께 띄우고 http://127.0.0.1:5173
 - 테스트: `uv run pytest` (실제 Outlook 시험은 사본 PST만 붙이며 `MAILMGR_TEST_OUTLOOK=1`, 로컬 LLM 시험(등재 판정·이미지 텍스트화·첨부 요약)은 `MAILMGR_TEST_LLM=1`, 실제 임베딩 모델 시험은 `MAILMGR_TEST_EMBED=1`, 실제 작업 스케줄러 시험(시험 전용 이름)은 `MAILMGR_TEST_SCHEDULER=1`일 때만 돈다)
 - lint: `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `cd web && npm run lint`

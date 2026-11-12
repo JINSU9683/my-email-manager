@@ -3,24 +3,39 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-11-09
+last_updated: 2026-11-12
 ---
 
 # 데이터 모델
 
-[ADR-0002](adr/0002-four-layer-data.md)의 4계층과 사용자 입력을 [ADR-0006](adr/0006-sqlite-single-store.md)의 SQLite 파일 하나와 원본 파일 폴더에 담는 방법이다. 표 이름과 주요 열만 적는다. 정확한 자료형과 인덱스는 마이그레이션 코드가 기준이다.
+[ADR-0002](adr/0002-four-layer-data.md)의 4계층과 메일별 사용자 응답을 [ADR-0006](adr/0006-sqlite-single-store.md)의 SQLite 파일 하나와 원본 파일 폴더에 담고, 사용자 설정은 [ADR-0010](adr/0010-settings-folder-and-prompt-files.md)의 별도 설정 폴더에 두는 방법이다. 표 이름과 주요 열만 적는다. 정확한 자료형과 인덱스는 마이그레이션 코드가 기준이다.
 
 ## 데이터 폴더
 
 메일 데이터는 저장소(Git)가 아니라 사용자 데이터 폴더에 둔다. 기본 위치는 `%LOCALAPPDATA%\MailManager\`이고 초기 구축에서 바꿀 수 있다.
 
 ```
-mail.db                 # SQLite(WAL): 모든 표와 검색 색인
+mail.db                 # SQLite(WAL): 메일·색인·사용자 응답·실행 상태
 blobs/ab/abcdef…        # 원본 파일 보관소(SHA-256 이름, 앞 2글자 하위 폴더)
 okf/                    # 메일별 Markdown(정규화층, 다시 만들 수 있음)
 logs/                   # 앱 로그(메일 본문을 쓰지 않는다)
 run.lock                # 작업 실행권 잠금 파일
 ```
+
+## 설정 폴더
+
+사용자 설정은 데이터 폴더 밖의 `%APPDATA%\MailManager\config`에 둔다(`MAILMGR_CONFIG_DIR`·`--config-dir`로 변경). 데이터 폴더를 지워도 이 폴더와 Windows 자격 증명 관리자의 키는 남는다([ADR-0010](adr/0010-settings-folder-and-prompt-files.md)).
+
+```
+settings.yaml           # core.llm 연결·모델·단계 실행값, app 화면·Office·해석 시간대
+rules.yaml              # triage 소유: 적용 순서·고유 ID·next_id·생성/수정 시각
+prompts/<단계>.md        # 사용자 시스템 프롬프트(없으면 패키지 기본값)
+prompts/<단계>.retry.md  # 사용자 재시도 프롬프트
+.history/<단계>/         # 실제 사용·편집한 프롬프트의 내용 해시별 스냅샷
+config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰기 잠금
+```
+
+`core/config`는 형식 검사·주석 보존·캐시·원자적 쓰기만 담당한다. 등재 규칙의 의미 검사는 triage 어댑터가 담당한다. 규칙 ID는 삭제 후에도 재사용하지 않으며, 이전 DB의 AUTOINCREMENT 상한도 내보내기에 반영한다. 예전 설정 표·키는 내보내기 이후 읽거나 쓰지 않고 되돌리기용으로 남긴다. 내보내기 완료 표식은 `setting.config.exported_v1`이다. 임베딩 모델·차원, 구축·스케줄 실행 상태와 GPU 측정값은 메일 DB에 남는다.
 
 ## 공통 규칙
 
@@ -113,19 +128,19 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | 표 | 소유 | 내용 |
 |---|---|---|
 | `triage_override` | triage | 사용자가 직접 정한 등재 상태(제외함에서 되돌리기, 직접 제외) |
-| `user_rule` | triage | 이름·켜기·순서·조건·예외·동작·만든/고친 시각을 갖는 사용자 등재 규칙. 조건 구조와 실행 순서는 [등재 판정 설계](triage-design.md) 참조 |
+| `user_rule` | triage | 이전 판 보존용. 첫 실행 내보내기 뒤 읽기·쓰기를 중단하고 `rules.yaml`을 사용 |
 | `sender_rule` | triage | 과거 발신자 규칙 보존용. 마이그레이션에서 `user_rule`로 옮긴 뒤 읽고 쓰지 않음 |
 | `decision_request` | triage | 판단 요청(묶는 기준인 보낸 사람 주소, 질문, 기본값, 상태 open·answered·expired, 처음 보여 준 시각, 만료 시각) |
 | `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
-| `setting` | app | 설정(키·JSON 값). 임베딩 모델·차원은 초기 구축 뒤 바꿀 수 없는 키로 둔다. 해석 시간대는 `interpretation.window`, 검색 리랭커는 `search.reranker_model`(없으면 끔) |
+| `setting` | app | 실행 상태와 기존 보조 설정(키·JSON). 임베딩 모델·차원, 구축·스케줄·GPU 상태, 검색 리랭커. 화면·Office·해석 시간대의 옛 키는 보존만 함 |
 | `search_eval_question` | search | 검색 평가 세트 문항 | `id`, `question`, `answer_mail_ids`(JSON), `type`, `source`(sample·user), `enabled` |
 | `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON) |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
-| `llm_endpoint` | core.llm | endpoint 설정(종류, 주소, 허용 데이터 등급, 자격 증명 이름). 키 값은 넣지 않는다 |
-| `llm_model` | core.llm | 모델 목록(템플릿): 단계에서 고를 "연결 + 모델" 쌍. 단계가 쓰는 쌍은 항상 들어 있다 |
-| `llm_stage` | core.llm | 단계별 endpoint·모델·effort·시스템 프롬프트·프롬프트 버전·최대 출력 토큰·문맥 길이·시간 제한·재시도 횟수·생각 켜기(비우면 모델 지원에 따름)·응답 형식(JSON) |
+| `llm_endpoint` | core.llm | 이전 연결 설정 보존용. 내보내기 뒤 `settings.yaml` 사용 |
+| `llm_model` | core.llm | 이전 모델 목록 보존용. 내보내기 뒤 `settings.yaml` 사용 |
+| `llm_stage`·`llm_stage_history` | core.llm | 이전 단계·프롬프트·이력 보존용. 내보내기 뒤 YAML·Markdown·`.history` 사용 |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
 
 - `decision_request`는 앱이 만들지만 응답과 묶여 있고 만료 기록이 사용자 경험에 남아야 하므로 사용자 입력 쪽에 둔다.

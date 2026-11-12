@@ -16,6 +16,7 @@ from pathlib import Path
 
 import sqlite_vec  # type: ignore[import-untyped]
 
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.store.blobs import BlobStore
 
 DB_FILE = "mail.db"
@@ -69,7 +70,8 @@ def savepoint(conn: sqlite3.Connection, name: str = "item") -> Iterator[None]:
 class Store:
     """메일 저장소: 데이터 폴더의 `mail.db`와 원본 파일 보관소."""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, *, config: ConfigStore | None = None) -> None:
+        self.config = config or default_config_store()
         self.data_dir = data_dir
         data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = data_dir / DB_FILE

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.server import create_app
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult
+from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, load_endpoint, save_endpoint
 from mailmgr.core.store import Store
 from mailmgr.features.search.query import SearchService
 
@@ -139,8 +140,9 @@ def test_candidates_reject_remote_before_calling_llm(
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         # 이벤트 루프 스레드가 가진 연결은 그 스레드에서만 변경한다.
         async def remote() -> None:
-            app.state.store.writer.execute(
-                "UPDATE llm_endpoint SET base_url='https://remote.invalid' WHERE name='ollama'"
+            save_endpoint(
+                app.state.store.config,
+                replace(load_endpoint(app.state.store.config, "ollama"), base_url="https://remote.invalid"),
             )
 
         assert client.portal is not None

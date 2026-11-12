@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import ensure_default_llm
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.core.config import default_config_store
+from mailmgr.core.llm import load_stage, save_stage
+from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store
 from mailmgr.features.search.evaluation import import_sample_questions, recent_results, run_evaluation
 from mailmgr.features.search.query import SearchService
@@ -21,11 +24,13 @@ def test_evaluation_candidates_use_database_prompt(store: Store) -> None:
     from mailmgr.features.search.evaluation import generate_candidates
 
     with store.batch() as conn:
-        ensure_default_llm(conn)
+        pass  # Defaults no longer need database registration.
         add_mail(conn, 1)
-        conn.execute(
-            "UPDATE llm_stage SET system_prompt='custom eval instruction',prompt_version='eval-v2'"
-            " WHERE stage='eval_question'"
+        save_stage(
+            default_config_store(),
+            replace(
+                load_stage(default_config_store(), "eval_question"), system_prompt="custom eval instruction"
+            ),
         )
     run_index(indexer(store, FakeEmbedding())[0])
     recorder = Recorder('{"questions":[{"question":"프로젝트 검토 결과는?","mail_id":1,"type":"body"}]}')
@@ -33,7 +38,9 @@ def test_evaluation_candidates_use_database_prompt(store: Store) -> None:
     assert generate_candidates(store.writer, gateway)[0]["answer_mail_ids"] == [1]
     assert recorder.sent[0][0].content == "custom eval instruction"
     assert len(recorder.sent[0]) == 2
-    assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == "eval-v2"
+    assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == prompt_version(
+        "custom eval instruction", None
+    )
 
 
 RELEASE = Path(__file__).resolve().parents[3] / "pst_sample" / "2026-11-08_v1.0.0"
@@ -86,13 +93,13 @@ def test_changed_configuration_is_evaluated_once_and_user_stage_survives(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with store.batch() as conn:
-        ensure_default_llm(conn)
-        conn.execute("UPDATE llm_stage SET model='user-choice' WHERE stage='query_rewrite'")
-        ensure_default_llm(conn)
-        assert (
-            conn.execute("SELECT model FROM llm_stage WHERE stage='query_rewrite'").fetchone()[0]
-            == "user-choice"
+        pass  # Defaults no longer need database registration.
+        save_stage(
+            default_config_store(),
+            replace(load_stage(default_config_store(), "query_rewrite"), model="user-choice"),
         )
+        pass  # Defaults no longer need database registration.
+        assert load_stage(default_config_store(), "query_rewrite").model == "user-choice"
         add_mail(conn, 1, body="예산 프로젝트 검토 내용과 진행 상황을 충분히 공유합니다.")
         conn.execute("INSERT INTO search_eval_question VALUES('a','예산','[1]','body','user',1)")
     fake = FakeEmbedding()
@@ -102,6 +109,9 @@ def test_changed_configuration_is_evaluated_once_and_user_stage_survives(
     assert runtime.evaluate_if_changed(store)
     assert not runtime.evaluate_if_changed(store)
     with store.batch() as conn:
-        conn.execute("UPDATE llm_stage SET prompt_version='2' WHERE stage='query_rewrite'")
+        save_stage(
+            default_config_store(),
+            replace(load_stage(default_config_store(), "query_rewrite"), system_prompt="new content"),
+        )
     assert runtime.evaluate_if_changed(store)
     assert store.writer.execute("SELECT count(*) FROM search_eval_run").fetchone()[0] == 2

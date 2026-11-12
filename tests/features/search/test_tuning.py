@@ -18,6 +18,7 @@ import pytest
 from mailmgr.app.assembly import handlers, open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
 from mailmgr.features.search.adapters.reranker import LocalReranker, RerankerUnavailable
@@ -366,7 +367,7 @@ def test_rewrite_filters(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = SearchRuntime(Settings(data_dir=root / "data"))
     store = open_store(root / "data")
     try:
-        stage = load_stage(store.writer, "query_rewrite")
+        stage = load_stage(default_config_store(), "query_rewrite")
         assert stage.endpoint == "ollama"
     finally:
         store.close()

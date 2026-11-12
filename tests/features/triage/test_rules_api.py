@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
+from mailmgr.core.config import default_config_store
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.domain.headers import auto_markers
 from mailmgr.features.triage.adapters.toast import show_toast, toast_xml
@@ -144,7 +145,7 @@ def _local_model() -> str | None:
 )
 def test_local_llm_triage_matches_ground_truth(normalized_dir: Path, tmp_path: Path) -> None:
     """로컬 모델(기본 gemma4:e4b)로 샘플을 판정해 정답 noise 표시와 맞춘다."""
-    from mailmgr.app.assembly import ensure_default_llm, gateway
+    from mailmgr.app.assembly import gateway
     from mailmgr.core.jobs import JobRunner, JobState
     from mailmgr.core.llm import load_stage, save_stage
     from mailmgr.features.triage.service import TRIAGE, TriageJob, gateway_classifier
@@ -153,11 +154,11 @@ def test_local_llm_triage_matches_ground_truth(normalized_dir: Path, tmp_path: P
 
     shutil.copytree(normalized_dir, tmp_path / "data")
     store = Store(tmp_path / "data")
-    with store.batch() as conn:
-        ensure_default_llm(conn)
-        st = load_stage(conn, "triage")
+    with store.batch():
+        pass  # Defaults no longer need database registration.
+        st = load_stage(default_config_store(), "triage")
         save_stage(
-            conn,
+            default_config_store(),
             replace(st, model=str(_local_model())),
         )
     settings = Settings(data_dir=tmp_path / "data")

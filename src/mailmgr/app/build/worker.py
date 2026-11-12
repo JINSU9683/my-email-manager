@@ -17,6 +17,7 @@ from mailmgr.app.build.runs import OUTLOOK_SYNC, PENDING_PST, RUN_KINDS, log_run
 from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.core.config import config_store
 from mailmgr.core.jobs import GpuLease, JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
@@ -316,7 +317,7 @@ class BuildWorker:
             return self._stop.is_set() or bid in self._pauses or self._active()
 
     def _loop(self) -> None:
-        store = Store(self.settings.data_dir)
+        store = Store(self.settings.data_dir, config=config_store(self.settings.config_dir))
         try:
             with store.batch() as conn:
                 conn.execute(

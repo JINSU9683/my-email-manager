@@ -9,7 +9,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from mailmgr.app.assembly import ensure_default_llm, interpretation_exists, okf_blob_text
+from mailmgr.app.assembly import interpretation_exists, okf_blob_text
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 from mailmgr.core.markdown.documents import clean, extension
@@ -73,8 +73,8 @@ class FakeModels:
 
 def pipeline(store: Store, fake: FakeModels) -> tuple[JobRunner, Path]:
     root = store.data_dir / "okf"
-    with store.batch() as c:
-        ensure_default_llm(c)
+    with store.batch():
+        pass  # Defaults no longer need database registration.
     gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
     runner = JobRunner(
         store,
@@ -278,8 +278,8 @@ def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store:
 
 def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> None:
     fake = FakeModels(vision="no image")
-    with extracted_store.batch() as c:
-        ensure_default_llm(c)
+    with extracted_store.batch():
+        pass  # Defaults no longer need database registration.
     gw = LlmGateway(MemoryCredentialStore(), extracted_store.data_dir / "logs", fake)
     job = FilesJob(extracted_store.blobs, current_state, gw)
     runner = JobRunner(extracted_store, {FILES: job})
@@ -309,8 +309,8 @@ def test_failed_mail_is_not_selected_again(extracted_store: Store) -> None:
 
 def test_excluded_mail_not_processed(extracted_store: Store) -> None:
     fake = FakeModels()
-    with extracted_store.batch() as c:
-        ensure_default_llm(c)
+    with extracted_store.batch():
+        pass  # Defaults no longer need database registration.
     gw = LlmGateway(MemoryCredentialStore(), extracted_store.data_dir / "logs", fake)
     job = FilesJob(extracted_store.blobs, lambda c, m: "excluded", gw)
     assert not job.pending(extracted_store.writer, 100)

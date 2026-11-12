@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { HttpError, request } from './http.ts'
 
 type Health = {
+  config_errors?: { file: string; line: number; message: string }[]
   recent_error?: { time: string; summary: string } | null
   search_warmup?: { ready: boolean }
   build?: { id: number; state: string; kind: string | null; pause_reason?: string | null
@@ -17,7 +18,7 @@ const STAGE: Record<string, string> = {
   'ingestion.com_capture': 'Outlook 전체 읽기',
 }
 
-export function HealthBadge({ onNavigate }: { onNavigate: () => void }) {
+export function HealthBadge({ onNavigate }: { onNavigate: (target?: string) => void }) {
   const [health, setHealth] = useState<Health | null>(null)
   const [offline, setOffline] = useState(false)
   const [resumeError, setResumeError] = useState('')
@@ -50,7 +51,7 @@ export function HealthBadge({ onNavigate }: { onNavigate: () => void }) {
   const build = health?.build
   const autoPaused = build?.state === 'paused' && build.pause_reason === 'user_active'
   const warming = health?.search_warmup?.ready === false
-  const label = offline ? '서버 연결 끊김' : health?.recent_error ? '서버 오류 발생' : warming ? '검색 준비 중'
+  const label = offline ? '서버 연결 끊김' : health?.recent_error ? '서버 오류 발생' : health?.config_errors?.length ? '설정 파일 오류' : warming ? '검색 준비 중'
     : autoPaused ? `사용 중 · 적재 일시중지(${Math.max(1, Math.ceil((build.resume_in_seconds ?? 0) / 60))}분 뒤 재개)`
     : build?.state === 'paused' ? `적재 일시중지 · ${build.pause_reason === 'user' ? '사용자 요청' : '재개 대기'}`
     : build && ['running', 'queued'].includes(build.state) ? `적재 실행 중 · ${STAGE[build.kind ?? ''] ?? '준비 중'} · ${build.progress_done ?? 0}/${build.progress_total ?? '?'}`
@@ -62,8 +63,8 @@ export function HealthBadge({ onNavigate }: { onNavigate: () => void }) {
     finally { setResuming(false) }
   }
   return <div className="health-status" aria-live="polite">
-    <button className={`status health-badge${offline || health?.recent_error ? ' bad' : ''}`} onClick={onNavigate}
-      title={health?.recent_error ? `${new Date(health.recent_error.time).toLocaleString('ko-KR')} · ${health.recent_error.summary}` : '설정의 적재 진행 표로 이동'}>{label}</button>
+    <button className={`status health-badge${offline || health?.recent_error || health?.config_errors?.length ? ' bad' : ''}`} onClick={() => onNavigate(health?.config_errors?.length ? 'config-errors' : 'build-progress')}
+      title={health?.recent_error ? `${new Date(health.recent_error.time).toLocaleString('ko-KR')} · ${health.recent_error.summary}` : health?.config_errors?.length ? '설정 파일 오류 목록으로 이동' : '설정의 적재 진행 표로 이동'}>{label}</button>
     {!offline && !health?.recent_error && !warming && autoPaused && <button disabled={resuming} onClick={() => void resume()}>지금 재개</button>}
     {resumeError && <span role="alert" className="error">{resumeError}</span>}
   </div>

@@ -16,6 +16,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
     DataClass,
@@ -31,6 +32,7 @@ from mailmgr.core.llm import (
     save_endpoint,
     save_stage,
 )
+from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store
 
 LOCAL = Endpoint(
@@ -75,24 +77,29 @@ class Recorder:
 def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     store = Store(tmp_path)
     store.migrate(LLM_MIGRATIONS)
-    with store.batch() as c:
-        save_endpoint(c, LOCAL)
-        save_endpoint(c, EXTERNAL)
-        save_stage(c, StageConfig("triage", "ollama", "qwen3:8b", effort="low", system_prompt="분류하라"))
-        save_stage(c, StageConfig("summary_external", "claude-public", "claude-opus-5-5"))
+    with store.batch():
+        save_endpoint(default_config_store(), LOCAL)
+        save_endpoint(default_config_store(), EXTERNAL)
+        save_stage(
+            default_config_store(),
+            StageConfig("triage", "ollama", "qwen3:8b", effort="low", system_prompt="분류하라"),
+        )
+        save_stage(
+            default_config_store(), StageConfig("summary_external", "claude-public", "claude-opus-5-5")
+        )
     yield store.writer
     store.close()
 
 
 def test_config_round_trip(conn: sqlite3.Connection) -> None:
-    assert load_endpoint(conn, "ollama") == LOCAL
-    assert load_endpoint(conn, "claude-public") == EXTERNAL
-    st = load_stage(conn, "triage")
+    assert load_endpoint(default_config_store(), "ollama") == LOCAL
+    assert load_endpoint(default_config_store(), "claude-public") == EXTERNAL
+    st = load_stage(default_config_store(), "triage")
     assert (st.endpoint, st.model, st.effort, st.system_prompt) == ("ollama", "qwen3:8b", "low", "분류하라")
     with pytest.raises(KeyError):
-        load_stage(conn, "nope")
+        load_stage(default_config_store(), "nope")
     with pytest.raises(ValueError, match="effort"):
-        save_stage(conn, StageConfig("x", "ollama", "m", effort="extreme"))
+        save_stage(default_config_store(), StageConfig("x", "ollama", "m", effort="extreme"))
 
 
 def test_connection_reply_redacts_secret_before_truncation(tmp_path: Path) -> None:
@@ -109,8 +116,11 @@ def test_connection_reply_redacts_secret_before_truncation(tmp_path: Path) -> No
 def test_codex_company_mail_is_blocked_even_if_configuration_allows_it(
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:
-    save_endpoint(conn, replace(LOCAL, name="bad-codex", kind=EndpointKind.CODEX_EXEC, base_url="codex"))
-    save_stage(conn, StageConfig("bad", "bad-codex", "fake"))
+    save_endpoint(
+        default_config_store(),
+        replace(LOCAL, name="bad-codex", kind=EndpointKind.CODEX_EXEC, base_url="codex"),
+    )
+    save_stage(default_config_store(), StageConfig("bad", "bad-codex", "fake"))
     recorder = Recorder()
     gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
     with pytest.raises(LlmBlockedError):
@@ -130,7 +140,7 @@ def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connecti
         "triage",
         "ollama",
         "qwen3:8b",
-        "1",
+        load_stage(default_config_store(), "triage").prompt_version,
     )
     assert json.loads(row["params"]) == {
         "effort": "low",
@@ -145,7 +155,7 @@ def test_stage_change_applies_to_next_call(conn: sqlite3.Connection, tmp_path: P
     rec = Recorder()
     gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
     gw.invoke(conn, "triage", [HumanMessage("a")], DataClass.COMPANY_MAIL)
-    save_stage(conn, StageConfig("triage", "ollama", "gemma4:e4b", effort="medium"))
+    save_stage(default_config_store(), StageConfig("triage", "ollama", "gemma4:e4b", effort="medium"))
     gw.invoke(conn, "triage", [HumanMessage("b")], DataClass.COMPANY_MAIL)
     assert [c[1].model for c in rec.calls] == ["qwen3:8b", "gemma4:e4b"]
 
@@ -161,11 +171,18 @@ def test_stage_execution_options_round_trip_and_model_edit(conn: sqlite3.Connect
         response_format="json",
         max_tokens=256,
     )
-    save_stage(conn, st)
-    assert load_stage(conn, st.stage) == st
+    save_stage(default_config_store(), st)
+    assert load_stage(default_config_store(), st.stage) == replace(
+        st, prompt_version=prompt_version(st.system_prompt, st.retry_prompt)
+    )
     # 설정 편집은 읽은 단계의 모델만 바꿔도 나머지 실행 정책을 보존한다.
-    save_stage(conn, replace(load_stage(conn, st.stage), model="new", effort="low"))
-    assert load_stage(conn, st.stage) == replace(st, model="new", effort="low")
+    save_stage(
+        default_config_store(),
+        replace(load_stage(default_config_store(), st.stage), model="new", effort="low"),
+    )
+    assert load_stage(default_config_store(), st.stage) == replace(
+        st, model="new", effort="low", prompt_version=prompt_version(st.system_prompt, st.retry_prompt)
+    )
 
 
 def test_timeout_and_json_factory_follow_config_without_stage_name(conn: sqlite3.Connection) -> None:
@@ -180,7 +197,7 @@ def test_timeout_and_json_factory_follow_config_without_stage_name(conn: sqlite3
 
 
 def test_zero_retry_uses_one_attempt_for_any_stage(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    save_stage(conn, StageConfig("synthetic_fast", "ollama", "fake", retries=0))
+    save_stage(default_config_store(), StageConfig("synthetic_fast", "ollama", "fake", retries=0))
     rec = Recorder("")
     result = LlmGateway(MemoryCredentialStore(), tmp_path, rec).invoke(
         conn, "synthetic_fast", [HumanMessage("synthetic")], DataClass.PUBLIC
@@ -193,10 +210,12 @@ def test_execution_migration_keeps_existing_general_stage_defaults(tmp_path: Pat
     try:
         store.migrate(LLM_MIGRATIONS[:2])
         conn = store.writer
-        save_endpoint(conn, LOCAL)
+        store.writer.execute(
+            "INSERT INTO llm_endpoint VALUES('ollama','openai','http://127.0.0.1:11434','[\"public\",\"company_mail\"]',NULL)"
+        )
         conn.execute("INSERT INTO llm_stage(stage,endpoint,model) VALUES('old','ollama','old')")
         store.migrate(LLM_MIGRATIONS)
-        st = load_stage(conn, "old")
+        st = StageConfig(**dict(conn.execute("SELECT * FROM llm_stage WHERE stage='old'").fetchone()))
         assert (st.timeout, st.retries, st.thinking, st.response_format) == (600, 2, None, None)
     finally:
         store.close()
@@ -219,12 +238,16 @@ def test_execution_migration_keeps_existing_general_stage_defaults(tmp_path: Pat
     ],
 )
 def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, edited: str | None) -> None:
-    from mailmgr.features.triage.domain.rules import DEFAULT_SYSTEM_PROMPT
+    from mailmgr.core.llm.defaults import default_stages
+
+    DEFAULT_SYSTEM_PROMPT = default_stages()["triage"].system_prompt
 
     store = Store(tmp_path)
     try:
         store.migrate(LLM_MIGRATIONS[:3])
-        save_endpoint(store.writer, LOCAL)
+        store.writer.execute(
+            "INSERT INTO llm_endpoint VALUES('ollama','openai','http://127.0.0.1:11434','[\"public\",\"company_mail\"]',NULL)"
+        )
         old = StageConfig(
             "triage", "ollama", "gemma4:e4b", system_prompt=DEFAULT_SYSTEM_PROMPT, max_tokens=2048
         )
@@ -252,34 +275,38 @@ def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, e
         )
         store.migrate(LLM_MIGRATIONS)
         expected = old if edited else replace(old, max_tokens=256, thinking=False, response_format="json")
-        assert load_stage(store.writer, "triage") == expected
+        assert (
+            StageConfig(
+                **dict(store.writer.execute("SELECT * FROM llm_stage WHERE stage='triage'").fetchone())
+            )
+            == expected
+        )
         assert store.migrate(LLM_MIGRATIONS) == []
     finally:
         store.close()
 
 
 def test_new_triage_uses_fast_policy_and_preserves_edits(tmp_path: Path) -> None:
-    from mailmgr.app.assembly import ensure_default_llm, open_store
+    from mailmgr.app.assembly import open_store
 
     store = open_store(tmp_path)
     try:
-        initial = load_stage(store.writer, "triage")
+        initial = load_stage(default_config_store(), "triage")
         assert (initial.max_tokens, initial.thinking, initial.response_format) == (256, False, "json")
         edited = replace(initial, max_tokens=1024, thinking=True, response_format=None)
-        save_stage(store.writer, edited)
-        ensure_default_llm(store.writer)
-        assert load_stage(store.writer, "triage") == edited
+        save_stage(default_config_store(), edited)
+        pass  # Defaults no longer need database registration.
+        assert load_stage(default_config_store(), "triage") == edited
     finally:
         store.close()
 
 
 def test_default_registration_preserves_edited_execution_policy(tmp_path: Path) -> None:
-    from mailmgr.app.assembly import ensure_default_llm, open_store
+    from mailmgr.app.assembly import open_store
 
     store = open_store(tmp_path)
     try:
-        conn = store.writer
-        initial = load_stage(conn, "query_rewrite")
+        initial = load_stage(default_config_store(), "query_rewrite")
         assert (initial.timeout, initial.retries, initial.thinking, initial.response_format) == (
             8,
             0,
@@ -287,9 +314,9 @@ def test_default_registration_preserves_edited_execution_policy(tmp_path: Path) 
             "json",
         )
         edited = replace(initial, timeout=600, retries=2, thinking=None, response_format=None)
-        save_stage(conn, edited)
-        ensure_default_llm(conn)
-        assert load_stage(conn, "query_rewrite") == edited
+        save_stage(default_config_store(), edited)
+        pass  # Defaults no longer need database registration.
+        assert load_stage(default_config_store(), "query_rewrite") == edited
     finally:
         store.close()
 
@@ -317,8 +344,8 @@ def test_public_request_to_external_uses_stored_credential(conn: sqlite3.Connect
     gw = LlmGateway(creds, tmp_path / "logs", rec)
     gw.invoke(conn, "summary_external", [HumanMessage("hello")], DataClass.PUBLIC)
     assert rec.calls[0][2] == "sk-test"
-    stored = conn.execute("SELECT * FROM llm_endpoint WHERE name = 'claude-public'").fetchone()
-    assert "sk-test" not in json.dumps(dict(stored))  # 키 값은 DB에 없다
+    stored = default_config_store().path("settings.yaml").read_text(encoding="utf-8")
+    assert "sk-test" not in stored  # 키 값은 DB에 없다
 
 
 def test_connection_test_reports_failure_instead_of_raising(tmp_path: Path) -> None:
@@ -435,8 +462,8 @@ def test_codex_factory_and_kind_round_trip(conn: sqlite3.Connection) -> None:
     from mailmgr.core.llm.codex import ChatCodexExec
 
     ep = Endpoint("codex", EndpointKind.CODEX_EXEC, "codex", frozenset({DataClass.PUBLIC}))
-    save_endpoint(conn, ep)
-    assert load_endpoint(conn, "codex") == ep
+    save_endpoint(default_config_store(), ep)
+    assert load_endpoint(default_config_store(), "codex") == ep
     model = default_chat_factory(ep, StageConfig("s", "codex", "gpt-5.6-luna", effort="low"), None)
     assert isinstance(model, ChatCodexExec)
     assert (model.executable, model.model, model.effort) == ("codex", "gpt-5.6-luna", "low")

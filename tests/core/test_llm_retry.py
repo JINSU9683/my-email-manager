@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_ollama import ChatOllama
 
 from mailmgr.app.assembly import LOCAL_ENDPOINT, open_store
+from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     DataClass,
     LlmGateway,
@@ -18,6 +20,8 @@ from mailmgr.core.llm import (
     MemoryCredentialStore,
     StageConfig,
     default_chat_factory,
+    load_stage,
+    save_stage,
 )
 from mailmgr.core.llm.gateway import InvalidResponse, _ollama_supports_thinking
 from mailmgr.features.interpretation.domain.rules import parse_mail_reply
@@ -176,8 +180,11 @@ def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path
 
     store = open_store(tmp_path)
     gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
-    store.writer.execute(
-        "UPDATE llm_stage SET retry_prompt='DB retry instruction' WHERE stage='mail_interpretation'"
+    save_stage(
+        default_config_store(),
+        replace(
+            load_stage(default_config_store(), "mail_interpretation"), retry_prompt="DB retry instruction"
+        ),
     )
     result = gw.invoke(
         store.writer,

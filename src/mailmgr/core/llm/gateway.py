@@ -29,8 +29,10 @@ import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_endpoint, load_stage
 from mailmgr.core.llm.credentials import CredentialStore
+from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.store.db import now_utc
 
 ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
@@ -247,7 +249,10 @@ class LlmGateway:
         log_dir: Path,
         chat_factory: ChatFactory = default_chat_factory,
         model_lister: ModelLister = default_model_lister,
+        *,
+        config: ConfigStore | None = None,
     ) -> None:
+        self.config = config or default_config_store()
         self.credentials = credentials
         self.blocked_log = log_dir / "llm-blocked.jsonl"
         self.chat_factory = chat_factory
@@ -267,10 +272,11 @@ class LlmGateway:
 
         fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
         """
-        st = load_stage(conn, stage)
+        st = load_stage(self.config, stage)
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
-        ep = load_endpoint(conn, st.endpoint)
+        ep = load_endpoint(self.config, st.endpoint)
         self._check_allowed(stage, ep, data_class)
+        remember_prompt(self.config, st)
         model = self._model(ep, st)
         thinking = getattr(model, "reasoning", None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []

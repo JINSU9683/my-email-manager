@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Callable
 from typing import Any
 
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.mailbox import (
@@ -30,21 +30,18 @@ from mailmgr.features.viewer.mailbox import (
 SETTING = "mailbox.show_interpretation_pending"
 
 
-def mailbox_settings(conn: sqlite3.Connection) -> dict[str, bool]:
-    row = conn.execute("SELECT value FROM setting WHERE key=?", (SETTING,)).fetchone()
-    return {"show_interpretation_pending": bool(row and row[0] == "true")}
+def mailbox_settings(config: ConfigStore) -> dict[str, bool]:
+    return {"show_interpretation_pending": config.get(SETTING, False)}
 
 
-def save_mailbox_settings(conn: sqlite3.Connection, value: bool) -> dict[str, bool]:
-    conn.execute(
-        "INSERT INTO setting(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (SETTING, json.dumps(value)),
-    )
-    return mailbox_settings(conn)
+def save_mailbox_settings(config: ConfigStore, value: bool) -> dict[str, bool]:
+    config.set(SETTING, value)
+    return mailbox_settings(config)
 
 
 class MailboxQuery:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, config: ConfigStore | None = None) -> None:
+        self.config = config or default_config_store()
         self.conn = conn
         self.target = (
             "SELECT i.*,s.state FROM ("  # noqa: S608 - 기능이 제공하는 고정 SQL, 값은 모두 바인딩
@@ -145,7 +142,7 @@ class MailboxQuery:
         )
         has_mail = bool(items or self._rows("SELECT 1 FROM target LIMIT 1"))
         return MailboxPage(
-            tuple(items), next_cursor, has_mail, mailbox_settings(self.conn)["show_interpretation_pending"]
+            tuple(items), next_cursor, has_mail, mailbox_settings(self.config)["show_interpretation_pending"]
         )
 
     def thread(self, thread_id: int) -> tuple[MailboxLine, ...]:
@@ -160,4 +157,4 @@ def mailbox_services(store: Store) -> tuple[MailboxQueryPort, Callable[[], None]
     conn = store.reader()
     # 물결 적재가 동시에 진행되어도 목록 선택과 세부 자료가 같은 시점의 자료를 읽는다.
     conn.execute("BEGIN")
-    return MailboxQuery(conn), conn.close
+    return MailboxQuery(conn, store.config), conn.close

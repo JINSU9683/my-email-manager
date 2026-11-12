@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from mailmgr.app.assembly import open_store
+from mailmgr.core.config import default_config_store
 from mailmgr.core.store import Store
 from mailmgr.features.triage.domain.rules import MailFacts, template_key
 from mailmgr.features.triage.service import Classifier, Triager, auto_excluded_since, set_override
@@ -113,7 +114,7 @@ def test_sender_rule_precedes_reuse(store: Store) -> None:
     add_mail(store, 2)
     from mailmgr.features.triage.user_rules import save_sender_rule
 
-    save_sender_rule(store.writer, "robot@example.test", "indexed")
+    save_sender_rule(default_config_store(), "robot@example.test", "indexed")
     t.triage(2)
     assert len(calls) == 1
     assert store.writer.execute("SELECT state FROM mail_status WHERE mail_id=2").fetchone()[0] == "indexed"

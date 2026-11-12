@@ -12,6 +12,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
+from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
     DataClass,
@@ -71,11 +72,14 @@ class Limited:
 def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     store = Store(tmp_path)
     store.migrate(LLM_MIGRATIONS)
-    with store.batch() as c:
-        save_endpoint(c, LOCAL)
-        save_endpoint(c, COMPANY)
-        save_stage(c, StageConfig("describe", "company", "m", system_prompt="요약하라", max_tokens=1024))
-        save_stage(c, StageConfig("describe_local", "ollama", "m", max_tokens=1024))
+    with store.batch():
+        save_endpoint(default_config_store(), LOCAL)
+        save_endpoint(default_config_store(), COMPANY)
+        save_stage(
+            default_config_store(),
+            StageConfig("describe", "company", "m", system_prompt="요약하라", max_tokens=1024),
+        )
+        save_stage(default_config_store(), StageConfig("describe_local", "ollama", "m", max_tokens=1024))
     yield store.writer
     store.close()
 

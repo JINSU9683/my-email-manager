@@ -12,7 +12,9 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.jobs.gpu import GpuMemory, GpuUser
+from mailmgr.core.llm import load_endpoint
 from mailmgr.core.store.db import connect
 
 GB = 1024**3
@@ -64,9 +66,8 @@ def ollama_models(base_url: str, path: str) -> list[dict[str, Any]]:
         return []
 
 
-def _url(conn: Any) -> str:
-    row = conn.execute("SELECT base_url FROM llm_endpoint WHERE name='ollama'").fetchone()
-    return str(row[0]) if row else "http://127.0.0.1:11434"
+def _url(config: ConfigStore | None = None) -> str:
+    return load_endpoint(config or default_config_store(), "ollama").base_url
 
 
 def _saved(conn: Any, key: str) -> float | None:
@@ -74,7 +75,9 @@ def _saved(conn: Any, key: str) -> float | None:
     return float(json.loads(row[0])) if row else None
 
 
-def required_gb(conn: Any, model: str, user: GpuUser = "ollama") -> float | None:
+def required_gb(
+    conn: Any, model: str, user: GpuUser = "ollama", *, config: ConfigStore | None = None
+) -> float | None:
     for prefix in (REQUIRED_PREFIX, MEASURED_PREFIX):
         saved = _saved(conn, prefix + model)
         if saved is not None:
@@ -83,15 +86,15 @@ def required_gb(conn: Any, model: str, user: GpuUser = "ollama") -> float | None
         return 3.0
     if user == "reranker":
         return 8.0 if "4B" in model else 1.0
-    for entry in ollama_models(_url(conn), "tags"):
+    for entry in ollama_models(_url(config), "tags"):
         if entry.get("name") in {model, model + ":latest"}:
             return float(entry.get("size", 0)) * 1.2 / GB
     return None
 
 
-def remember_ollama(conn: Any, model: str | None = None) -> None:
+def remember_ollama(conn: Any, model: str | None = None, *, config: ConfigStore | None = None) -> None:
     """로드된 모델의 실측을 기억한다. 사용자가 편집한 필요량은 덮어쓰지 않는다."""
-    for entry in ollama_models(_url(conn), "ps"):
+    for entry in ollama_models(_url(config), "ps"):
         name = str(entry.get("name") or entry.get("model") or "")
         value = float(entry.get("size_vram", 0)) / GB
         if name and value > 0:
@@ -104,7 +107,10 @@ def remember_ollama(conn: Any, model: str | None = None) -> None:
 
 
 class GpuMonitor:
-    def __init__(self, data_dir: Path, model: Callable[[GpuUser], str | None]) -> None:
+    def __init__(
+        self, data_dir: Path, model: Callable[[GpuUser], str | None], *, config: ConfigStore | None = None
+    ) -> None:
+        self.config = config or default_config_store()
         self.data_dir, self.model = data_dir, model
 
     def check(self, user: GpuUser, model: str | None) -> GpuMemory | None:
@@ -116,10 +122,12 @@ class GpuMonitor:
             return None
         conn = connect(self.data_dir / "mail.db", readonly=True)
         try:
-            need = required_gb(conn, name, user)
+            need = required_gb(conn, name, user, config=self.config)
             if need is None:
                 return None
-            own_ollama = sum(float(m.get("size_vram", 0)) / GB for m in ollama_models(_url(conn), "ps"))
+            own_ollama = sum(
+                float(m.get("size_vram", 0)) / GB for m in ollama_models(_url(self.config), "ps")
+            )
             return GpuMemory(need, memory[0] + memory[1] + own_ollama)
         finally:
             conn.close()

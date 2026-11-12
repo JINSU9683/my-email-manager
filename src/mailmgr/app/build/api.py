@@ -26,6 +26,7 @@ from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.waves import pending_pipeline_count
 from mailmgr.app.build.worker import PIPELINE, WAVE_SIZES, BuildWorker, enqueue, resume
 from mailmgr.app.config import Settings
+from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import WINDOW_KEY, backlog, load_window
 from mailmgr.core.jobs.gpu import GpuUser
@@ -40,6 +41,7 @@ from mailmgr.core.llm import (
     load_endpoint,
     save_endpoint,
 )
+from mailmgr.core.llm.config import delete_endpoint, list_endpoints, list_stages
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.attachments.adapters.office_com import installed as office_installed
 from mailmgr.features.attachments.office import OFFICE_SETTING
@@ -50,11 +52,16 @@ from mailmgr.features.interpretation.service import FILES, MAILS
 
 
 def get_setting(store: Store, key: str) -> Any:
+    if key in SETTING_KEYS:
+        return store.config.get(key)
     row = store.writer.execute("SELECT value FROM setting WHERE key=?", (key,)).fetchone()
     return json.loads(row[0]) if row else None
 
 
 def set_setting(store: Store, key: str, value: Any) -> None:
+    if key in SETTING_KEYS:
+        store.config.set(key, value)
+        return
     with store.batch() as conn:
         conn.execute(
             "INSERT INTO setting VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -431,7 +438,7 @@ def make_router(
 
     @r.get("/setup/env")
     async def environment() -> dict[str, Any]:
-        ep = load_endpoint(get_store().writer, "ollama")
+        ep = load_endpoint(get_store().config, "ollama")
         return await asyncio.to_thread(inspect_environment, settings.data_dir, ep.base_url)
 
     @r.get("/embedding/candidates")
@@ -471,15 +478,15 @@ def make_router(
     async def endpoints() -> dict[str, Any]:
         return {
             "items": [
-                {
-                    "name": row["name"],
-                    "kind": row["kind"],
-                    "base_url": row["base_url"],
-                    "allowed": json.loads(row["allowed"]),
-                    "has_key": bool(row["credential_name"]),
-                    "test_supported": True,
-                }
-                for row in get_store().writer.execute("SELECT * FROM llm_endpoint ORDER BY name")
+                dict(
+                    name=ep.name,
+                    kind=ep.kind,
+                    base_url=ep.base_url,
+                    allowed=sorted(ep.allowed),
+                    has_key=bool(ep.credential_name),
+                    test_supported=True,
+                )
+                for ep in list_endpoints(get_store().config)
             ]
         }
 
@@ -488,39 +495,34 @@ def make_router(
         validate_endpoint(body)
         store = get_store()
         # 연결도 LLM 호출마다 다시 읽으므로 적재 중에도 저장하고 다음 호출부터 쓴다.
-        old = store.writer.execute(
-            "SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,)
-        ).fetchone()
-        credential = old[0] if old else None
+        old = next((ep for ep in list_endpoints(store.config) if ep.name == body.name), None)
+        credential = old.credential_name if old else None
         if body.api_key is not None:
             try:
                 WindowsCredentialStore().set(body.name, body.api_key.get_secret_value())
             except Exception as exc:
                 raise HTTPException(400, "Windows 자격 증명 관리자에 키를 저장하지 못했습니다") from exc
             credential = body.name
-        with store.batch() as conn:
-            save_endpoint(
-                conn,
-                Endpoint(
-                    body.name,
-                    EndpointKind(body.kind),
-                    body.base_url.rstrip("/"),
-                    frozenset(body.allowed),
-                    credential,
-                ),
-            )
-            if body.name == "ollama":
-                conn.execute("DELETE FROM setting WHERE key='setup.ollama_tested'")
-            for model in dict.fromkeys(m.strip() for m in body.models):
-                if 0 < len(model) <= 200:
-                    add_model(conn, body.name, model, now_utc())
+        save_endpoint(
+            store.config,
+            Endpoint(
+                body.name,
+                EndpointKind(body.kind),
+                body.base_url.rstrip("/"),
+                frozenset(body.allowed),
+                credential,
+            ),
+        )
+        for model in dict.fromkeys(m.strip() for m in body.models):
+            if 0 < len(model) <= 200:
+                add_model(store.config, body.name, model, now_utc())
         return {"status": "ok"}
 
     @r.get("/llm/endpoints/{name}/key")
     async def endpoint_key(name: str, response: Response) -> dict[str, str | None]:
         response.headers["Cache-Control"] = "no-store"
         try:
-            ep = load_endpoint(get_store().writer, name)
+            ep = load_endpoint(get_store().config, name)
         except KeyError as exc:
             raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
         try:
@@ -585,22 +587,18 @@ def make_router(
     def draft_endpoint(body: EndpointIn) -> Endpoint:
         validate_endpoint(body)
         # 같은 이름의 연결을 편집하는 동안 키를 생략하면 기존 키를 쓴다.
-        old = (
-            get_store()
-            .writer.execute("SELECT credential_name FROM llm_endpoint WHERE name=?", (body.name,))
-            .fetchone()
-        )
+        old = next((ep for ep in list_endpoints(get_store().config) if ep.name == body.name), None)
         return Endpoint(
             body.name,
             EndpointKind(body.kind),
             body.base_url,
             frozenset(body.allowed),
-            old[0] if old else None,
+            old.credential_name if old else None,
         )
 
     def saved_endpoint(name: str) -> Endpoint:
         try:
-            return load_endpoint(get_store().writer, name)
+            return load_endpoint(get_store().config, name)
         except KeyError as exc:
             raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
 
@@ -620,16 +618,11 @@ def make_router(
         ep = saved_endpoint(name)
         store = get_store()
         stages = [
-            STAGE_LABELS.get(row[0], row[0])
-            for row in store.writer.execute(
-                "SELECT stage FROM llm_stage WHERE endpoint=? ORDER BY stage", (name,)
-            )
+            STAGE_LABELS.get(st.stage, st.stage) for st in list_stages(store.config) if st.endpoint == name
         ]
         if stages:
             raise HTTPException(409, f"이 연결을 쓰는 단계가 있어 지울 수 없습니다: {', '.join(stages)}")
-        with store.batch() as conn:
-            conn.execute("DELETE FROM llm_model WHERE endpoint=?", (name,))
-            conn.execute("DELETE FROM llm_endpoint WHERE name=?", (name,))
+        delete_endpoint(store.config, name)
         if ep.credential_name:
             try:
                 WindowsCredentialStore().delete(ep.credential_name)
@@ -655,7 +648,7 @@ def make_router(
     async def sources() -> dict[str, Any]:
         fallback = get_setting(get_store(), "sync.fallback_pst") or []
         return {
-            "interpretation": backlog(get_store().writer),
+            "interpretation": backlog(get_store().writer, get_store().config),
             "office_pending": office_pending(get_store()),
             "items": [
                 dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
@@ -672,7 +665,7 @@ def make_router(
     async def office_settings() -> dict[str, Any]:
         store = get_store()
         return {
-            "enabled": office_enabled(store.writer),
+            "enabled": office_enabled(store.config),
             "available": office_installed(),
             "pending": office_pending(store),
             "detected_types": dict(
@@ -686,9 +679,7 @@ def make_router(
     async def gpu_settings() -> dict[str, Any]:
         store = get_store()
         embedding = get_setting(store, "embedding.model") or "nlpai-lab/KURE-v3"
-        names: dict[str, GpuUser] = {
-            str(row[0]): "ollama" for row in store.writer.execute("SELECT DISTINCT model FROM llm_stage")
-        }
+        names: dict[str, GpuUser] = {st.model: "ollama" for st in list_stages(store.config)}
         names[embedding] = "embedding"
         reranker = get_setting(store, "search.reranker_model")
         if reranker:
@@ -715,32 +706,17 @@ def make_router(
 
     @r.post("/settings/office")
     async def save_office_settings(body: FallbackIn) -> dict[str, bool]:
-        require_idle(get_store())
-
-        def update(store: Store) -> None:
-            require_idle(store)
-            set_setting(store, OFFICE_SETTING, body.enabled)
-            if body.enabled:
-                with store.batch() as conn:
-                    conn.execute("DELETE FROM job_mail_done WHERE stage='attachments.office'")
-
-        await asyncio.wrap_future(get_worker().execute(update))
+        get_store().config.set(OFFICE_SETTING, body.enabled)
         return {"enabled": body.enabled}
 
     @r.get("/settings/interpretation-window")
     async def interpretation_window() -> dict[str, str]:
-        window = load_window(get_store().writer)
+        window = load_window(get_store().config)
         return {"start": window.start, "end": window.end}
 
     @r.post("/settings/interpretation-window")
     async def save_interpretation_window(body: WindowIn) -> dict[str, str]:
-        require_idle(get_store())
-
-        def update(store: Store) -> None:
-            require_idle(store)
-            set_setting(store, WINDOW_KEY, body.model_dump())
-
-        await asyncio.wrap_future(get_worker().execute(update))
+        get_store().config.set(WINDOW_KEY, body.model_dump())
         return body.model_dump()
 
     @r.post("/sources/{source_id}/fallback")

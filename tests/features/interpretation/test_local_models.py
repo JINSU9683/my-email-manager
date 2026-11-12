@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from mailmgr.app.assembly import ensure_default_llm, interpretation_exists, okf_blob_text, release_model
+from mailmgr.app.assembly import interpretation_exists, okf_blob_text, release_model
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 from mailmgr.core.store import Store
@@ -84,7 +84,7 @@ def test_local_layered_mail_pipeline(extracted_store: Store) -> None:
 
     root = store.data_dir / "okf"
     with store.batch() as c:
-        ensure_default_llm(c)
+        pass  # Defaults no longer need database registration.
     gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs")
     runner = JobRunner(
         store,

@@ -2,9 +2,10 @@
 
 import pytest
 
+from mailmgr.core.config import default_config_store
 from mailmgr.core.store import Store
 from mailmgr.features.triage.service import Triager, current_state, preview_apply
-from mailmgr.features.triage.user_rules import save_sender_rule
+from mailmgr.features.triage.user_rules import delete_rule, save_sender_rule
 
 from .test_template_reuse import add_mail, classifier
 from .test_template_reuse import store as store
@@ -40,10 +41,10 @@ def test_rule_roundtrip_restores_latest_llm_history_without_calls(
     expected = tuple(conn.execute(query).fetchone())
     classify, calls = classifier("indexed")
     triager = Triager(conn, classify)
-    rid = save_sender_rule(conn, "robot@example.test", "excluded")
+    rid = save_sender_rule(default_config_store(), "robot@example.test", "excluded")
     triager.triage(1, reapply=reapply)
     assert current_state(conn, 1) == "excluded" and calls == []
-    conn.execute("DELETE FROM user_rule WHERE id=?", (rid,))
+    delete_rule(default_config_store(), rid)
     triager.triage(1, reapply=reapply)
     assert calls == []
     restored = tuple(conn.execute(query).fetchone())
@@ -60,10 +61,10 @@ def test_rule_only_mail_calls_llm_once_after_rule_removed(store: Store) -> None:
     conn = store.writer
     classify, calls = classifier("indexed")
     triager = Triager(conn, classify)
-    rid = save_sender_rule(conn, "robot@example.test", "excluded")
+    rid = save_sender_rule(default_config_store(), "robot@example.test", "excluded")
     triager.triage(1, reapply=True)
     assert calls == [] and current_state(conn, 1) == "excluded"
-    conn.execute("DELETE FROM user_rule WHERE id=?", (rid,))
+    delete_rule(default_config_store(), rid)
     assert preview_apply(conn)["llm_count"] == 1
     triager.triage(1, reapply=True)
     assert len(calls) == 1 and current_state(conn, 1) == "indexed"
@@ -83,9 +84,9 @@ def test_apply_preview_api_skips_own_history_and_counts_rule_only_mail(store: St
     classify, calls = classifier("indexed")
     triager = Triager(store.writer, classify)
     triager.triage(1)
-    rid = save_sender_rule(store.writer, "other@example.test", "excluded")
+    rid = save_sender_rule(default_config_store(), "other@example.test", "excluded")
     triager.triage(2)
-    store.writer.execute("DELETE FROM user_rule WHERE id=?", (rid,))
+    delete_rule(default_config_store(), rid)
     calls.clear()
     with TestClient(
         create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none")),

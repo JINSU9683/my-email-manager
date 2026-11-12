@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager, closing
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, FastAPI, Request
@@ -27,10 +28,13 @@ from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
 from mailmgr.app.viewer_api import mailbox_router, viewer_settings_router
 from mailmgr.app.viewer_api import make_router as viewer_router
+from mailmgr.core.config import ConfigBrokenError
 from mailmgr.core.jobs import RunLock
+from mailmgr.core.llm.config import list_stages
 from mailmgr.core.store import Store
 from mailmgr.features.attachments.office import clean_office_temp
 from mailmgr.features.triage.api import make_router as triage_router
+from mailmgr.features.triage.user_rules import load_rules
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -50,7 +54,7 @@ def create_app(settings: Settings) -> FastAPI:
                 target.addHandler(errors)
                 cleanup.callback(target.removeHandler, errors)
             clean_office_temp(settings.data_dir)
-            holder["store"] = app.state.store = open_store(settings.data_dir)
+            holder["store"] = app.state.store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(holder["store"].close)
             cleanup.callback(search_runtime.close)
             app.state.worker = worker
@@ -108,7 +112,11 @@ def create_app(settings: Settings) -> FastAPI:
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
             recent_error = {"time": failure[0], "summary": "적재 실행 실패"}
+        config = holder["store"].config
+        load_rules(config)
+        list_stages(config)
         return {
+            "config_errors": [asdict(error) for error in config.errors()],
             "status": "ok",
             "connected": True,
             "version": __version__,
@@ -116,6 +124,19 @@ def create_app(settings: Settings) -> FastAPI:
             "search_warmup": search_runtime.warmup_status(),
             "build": build,
         }
+
+    @api.get("/settings/config")
+    def config_status() -> dict[str, object]:
+        config = holder["store"].config
+        load_rules(config)
+        list_stages(config)
+        return dict(config_dir=str(config.config_dir), errors=[asdict(error) for error in config.errors()])
+
+    @app.exception_handler(ConfigBrokenError)
+    async def broken_config(request: Request, exc: ConfigBrokenError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409, content={"detail": "설정 파일 오류를 먼저 고치세요. 파일을 덮어쓰지 않았습니다."}
+        )
 
     app.include_router(api)
     app.include_router(quote_failures_router(lambda: holder["store"]))

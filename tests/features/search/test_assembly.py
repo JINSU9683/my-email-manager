@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from mailmgr.app.assembly import ensure_default_llm, handlers, pin_embedding, release_ollama
+from mailmgr.app.assembly import handlers, pin_embedding, release_ollama
 from mailmgr.app.config import Settings
+from mailmgr.core.config import default_config_store
 from mailmgr.core.embedding import LocalEmbedding
+from mailmgr.core.llm import load_endpoint, save_endpoint
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.service import FILES, MAILS, FilesJob, MailsJob
 from mailmgr.features.search.service import INDEX, IndexJob
@@ -32,9 +35,12 @@ def test_saved_local_model_path_and_shared_gpu_lease(store: Store) -> None:
 
 
 def test_gpu_unload_uses_saved_ollama_address(store: Store) -> None:
-    with store.batch() as conn:
-        ensure_default_llm(conn)
-        conn.execute("UPDATE llm_endpoint SET base_url='http://localhost:11435' WHERE name='ollama'")
+    with store.batch():
+        pass  # Defaults no longer need database registration.
+        save_endpoint(
+            default_config_store(),
+            replace(load_endpoint(default_config_store(), "ollama"), base_url="http://localhost:11435"),
+        )
     with patch("mailmgr.app.assembly.unload_all", return_value=True) as unload:
         release_ollama(store.writer)
         unload.assert_called_once_with("http://localhost:11435")

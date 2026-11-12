@@ -1,0 +1,73 @@
+"""LLM 단계 기본 실행값과 패키지 프롬프트. 누락된 단계는 기본값을 쓴다."""
+
+from importlib.resources import files
+
+from mailmgr.core.llm.config import StageConfig
+
+
+def package_prompt(stage: str) -> str:
+    return files("mailmgr").joinpath("prompts", stage + ".md").read_text(encoding="utf-8")
+
+
+def default_stages() -> dict[str, StageConfig]:
+    stages = [
+        StageConfig(
+            "triage",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("triage"),
+            max_tokens=256,
+            thinking=False,
+            response_format="json",
+        ),
+        StageConfig(
+            "image_text",
+            "ollama",
+            "qwen3-vl:8b-instruct",
+            system_prompt=package_prompt("image_text"),
+            max_tokens=2048,
+        ),
+        StageConfig(
+            "image_summary",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("image_summary"),
+            max_tokens=256,
+            thinking=False,
+        ),
+        StageConfig(
+            "attachment_description",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("attachment_description"),
+            max_tokens=2048,
+        ),
+        StageConfig(
+            "mail_interpretation",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("mail_interpretation"),
+            retry_prompt=package_prompt("mail_interpretation.retry"),
+            max_tokens=2048,
+        ),
+        StageConfig(
+            "query_rewrite",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("query_rewrite"),
+            max_tokens=256,
+            timeout=8,
+            retries=0,
+            thinking=False,
+            response_format="json",
+        ),
+        StageConfig(
+            "eval_question",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("eval_question"),
+            max_tokens=4096,
+            num_ctx=32768,
+        ),
+    ]
+    return {stage.stage: stage for stage in stages}
