@@ -216,7 +216,7 @@ export function SearchView() {
         window.history.replaceState(null, '', url)
       }}>{Object.entries(SORTS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
       <p className="muted">검색어 · {result.rewrite.query} · {result.total}개 결과(스레드별)</p>
-      {Object.entries(result.skipped).map(([stage, reason]) => <p className="hint" key={stage}>{reason}</p>)}
+      {Object.entries(result.skipped).map(([stage, reason]) => <p className="hint" role={stage === 'vector' ? 'status' : undefined} key={stage}>{reason}</p>)}
       {!result.items.length && !busy && <p role="status">맞는 메일이 없습니다. 검색어를 바꾸거나 기간·사람 필터를 줄여 보세요.</p>}
       {sorted(result.items, sort).map((hit) => <article className="card search-group" key={hit.mail_id}>
         <MailResult hit={hit} />

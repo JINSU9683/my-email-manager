@@ -6,11 +6,12 @@ import sqlite3
 import time
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from mailmgr.core.events import MAIL_INTERPRETED, publish
-from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import LlmGateway
 from mailmgr.core.store import BlobStore
 from mailmgr.features.interpretation.domain.rules import summary_rule
@@ -20,6 +21,7 @@ from mailmgr.features.interpretation.service import (
     ELIGIBLE,
     MAIL_STAGE,
     FilesJob,
+    MailInput,
     MailsJob,
     MailState,
     Release,
@@ -84,12 +86,27 @@ class RecentJob:
         acquire: Callable[[], None] | None = None,
         acquire_model: Callable[[str], None] | None = None,
         batch_size: int = 50,
+        stop_grace: float = STOP_GRACE_SECONDS,
     ) -> None:
+        # 파일·메일 해석의 LLM 호출·GPU 자리 대기는 쓰기 트랜잭션 밖에서 한다(OutsideWork).
+        self.outside = OutsideWork(stop_grace)
         self.files = FilesJob(
-            blobs, mail_state, gateway, release, acquire=acquire, acquire_model=acquire_model
+            blobs,
+            mail_state,
+            gateway,
+            release,
+            acquire=acquire,
+            acquire_model=acquire_model,
+            outside=self.outside,
         )
         self.mails = MailsJob(
-            root, mail_state, gateway, release, acquire=acquire, acquire_model=acquire_model
+            root,
+            mail_state,
+            gateway,
+            release,
+            acquire=acquire,
+            acquire_model=acquire_model,
+            outside=self.outside,
         )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
         self._pending: list[int] | None = None
@@ -97,26 +114,39 @@ class RecentJob:
 
     def finish(self) -> None:
         self._pending = None
+        self.outside.clear()
+
+    def _input(self, conn: sqlite3.Connection, mid: int) -> MailInput | None:
+        return mail_input(conn, mid, str(self.mails.mail_state(conn, mid)))
+
+    def _open(self, key: object) -> bool:
+        # 다시 도는 시도도 처음 시도의 시간대 판단을 쓴다. 밖에서 모델을 부르는 동안 시간대가 끝나도
+        # 이미 시작한 항목은 지금처럼 끝까지 한다.
+        return self.outside.remember(("window", key), lambda: self.window.contains(self.clock()))
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        with self.outside.attempt():
+            return self._run_batch(ctx, cursor)
+
+    def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         started = self.timer()
         previous = cursor or {}
         processed, file_count = 0, 0
-        deferred = not self.window.contains(self.clock())
+        deferred = not self._open("start")
         after = previous.get("after")
         if self._pending is None:
             self._pending = pending_mails(ctx.conn, self.mails.mail_state, after=after)
         pending = self._pending
         baseline = previous.get("remaining_mails", len(pending))
         writer = InterpretationWriter(ctx.conn, self.mails.root, self.mails.mail_state)
-        attempted_mail = False
+        attempted_mail = preparing = False
         try:
             if not deferred:
                 mids = pending[: self.batch_size]
                 # 이미지가 끝나야 이미지 첨부 설명도 고를 수 있다. 같은 모델의 일을 모은다.
                 while items := self.files.pending(ctx.conn, 2**31 - 1, mids):
                     for kind, blob_hash in items:
-                        if not self.window.contains(self.clock()):
+                        if not self._open(("file", kind, blob_hash)):
                             deferred = True
                             break
                         self.files.process_item(ctx, kind, blob_hash)
@@ -124,7 +154,14 @@ class RecentJob:
                         if self.batch_size == 1:
                             # 한 메일의 여러 파일도 각각 커밋해 중지·GPU 양보 경계를 만든다.
                             return BatchResult(
-                                {**previous, "processed_files": previous.get("processed_files", 0) + 1},
+                                {
+                                    **previous,
+                                    "processed_files": previous.get("processed_files", 0) + 1,
+                                    "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
+                                    + self.timer()
+                                    - started
+                                    + self.outside.seconds,
+                                },
                                 0,
                                 False,
                                 remaining=baseline,
@@ -134,13 +171,17 @@ class RecentJob:
                 self.files._switch(ctx.conn, None)
                 if not deferred:
                     for mid in mids:
-                        value = mail_input(ctx.conn, mid, str(self.mails.mail_state(ctx.conn, mid)))
+                        # 밖에서 모델을 부른 뒤 다시 도는 시도는 앞 메일의 입력을 다시 조립하지 않는다.
+                        value = self.outside.remember(
+                            ("input", mid),
+                            partial(self._input, ctx.conn, mid),
+                        )
                         if value is None:
                             continue
                         method, _ = summary_rule(value.body, value.state)
                         if self.mails.gateway is None and (method == "llm" or value.files):
                             continue
-                        if not self.window.contains(self.clock()):
+                        if not self._open(("mail", mid)):
                             deferred = True
                             break
                         attempted_mail = True
@@ -148,10 +189,15 @@ class RecentJob:
                         writer.render(mid)
                         publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
                         processed += 1
+        except NeedsPreparation:
+            # 밖에서 모델을 부른 뒤 같은 묶음을 다시 돈다. 그 사이 모델을 내리지 않는다.
+            preparing = True
+            raise
         finally:
-            self.files._switch(ctx.conn, None)
-            if self.mails.release and self.mails.gateway and attempted_mail:
-                self.mails.release(ctx.conn, MAIL_STAGE)
+            if not preparing:
+                self.files._switch(ctx.conn, None)
+                if self.mails.release and self.mails.gateway and attempted_mail:
+                    self.mails.release(ctx.conn, MAIL_STAGE)
         done = deferred or len(pending) < self.batch_size
         # 입력 지문은 SQL COUNT로 비교할 수 없다. 이미 고른 최근순 실행 목록의 길이를
         # 재사용한다. 멈췄다 재개하면 커서 뒤를 새로 골라 바뀐 메일도 반영한다.
@@ -176,7 +222,11 @@ class RecentJob:
         result = {
             "processed_mails": previous.get("processed_mails", 0) + processed,
             "processed_files": previous.get("processed_files", 0) + file_count,
-            "elapsed_seconds": previous.get("elapsed_seconds", 0.0) + self.timer() - started,
+            # 트랜잭션 밖에서 모델을 부른 시간도 함께 센다.
+            "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
+            + self.timer()
+            - started
+            + self.outside.seconds,
             "remaining_mails": remaining,
             "deferred": deferred,
             "after": after,

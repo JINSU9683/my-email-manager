@@ -17,8 +17,8 @@ import sqlite3
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -267,79 +267,32 @@ class LlmGateway:
 
         fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
         """
+        return self.prepare(stage, messages, data_class, validate, retry_instruction, fit).run(
+            partial(_insert_run, conn)
+        )
+
+    def prepare(
+        self,
+        stage: str,
+        messages: Sequence[BaseMessage],
+        data_class: DataClass,
+        validate: Callable[[str], object] | None = None,
+        retry_instruction: str | None = None,
+        fit: Fit | None = None,
+    ) -> LlmCall:
+        """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
+
+        쓰기 트랜잭션 밖에서 `LlmCall.run_detached()`로 부르고, 트랜잭션 안에서 `save(conn)`으로 실행 기록을
+        남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
+        """
         st = load_stage(self.config, stage)
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         ep = load_endpoint(self.config, st.endpoint)
         remember_prompt(self.config, st)
-        model = self._model(ep, st)
-        thinking = getattr(model, "reasoning", None)
-        system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
-        limit = input_limit(ep, st) if fit is not None else NO_LIMIT
-        body = list(fit(limit)) if fit is not None else list(messages)
-        full = [*system, *body]
-        attempts = st.retries + 1
-        for attempt in range(1, attempts + 1):
-            started, text, status, error = now_utc(), "", "done", None
-            usage: dict[str, Any] = {}
-            try:
-                attempt_messages = (
-                    [*full, HumanMessage(retry_instruction)] if attempt > 1 and retry_instruction else full
-                )
-                reply = model.invoke(attempt_messages)
-                text = _text_of(reply).strip()
-                usage = getattr(reply, "usage_metadata", None) or {}
-                meta = reply.response_metadata
-                reason = meta.get("done_reason") or meta.get("finish_reason") or meta.get("stop_reason")
-                if reason in {"length", "max_tokens"}:
-                    raise InvalidResponse("출력 한도에 도달함")
-                if not text:
-                    raise InvalidResponse("빈 응답")
-                if validate is not None:
-                    validate(text)
-            except Exception as exc:
-                overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
-                if overflow is not None and fit is not None:
-                    # 문맥 길이 초과: 서버가 알려 준 길이 비율로 줄여 다음 시도에 쓴다(메일 탓이 아님).
-                    limit = _shrunk(limit, _chars(body), overflow, st)
-                    body = list(fit(limit))
-                    full = [*system, *body]
-                elif not isinstance(exc, InvalidResponse) and _unavailable(exc):
-                    raise LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}") from exc
-                status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
-                # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
-                error = type(exc).__name__
-            cur = conn.execute(
-                "INSERT INTO ai_run (stage, endpoint, model, prompt_version, params, started_at, finished_at,"
-                " input_tokens, output_tokens, status, error, attempt)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    stage,
-                    ep.name,
-                    st.model,
-                    st.prompt_version,
-                    json.dumps(
-                        {
-                            "effort": st.effort,
-                            "max_tokens": st.max_tokens,
-                            "num_ctx": st.num_ctx,
-                            "thinking": thinking is True,
-                        },
-                        sort_keys=True,
-                    ),
-                    started,
-                    now_utc(),
-                    usage.get("input_tokens"),
-                    usage.get("output_tokens"),
-                    status,
-                    error,
-                    attempt,
-                ),
-            )
-            if cur.lastrowid is None:
-                raise RuntimeError("실행 기록 번호를 받지 못했다")
-            if status == "done" or attempt == attempts:
-                return LlmResult(text, cur.lastrowid, st.model, ep.name, status, attempt)
-        raise AssertionError("도달할 수 없는 재시도 상태")
+        # 모델 객체는 실제로 부를 때 만든다(밖에서 부르는 호출을 다시 준비해도 연결을 새로 만들지 않는다).
+        return LlmCall(
+            stage, st, ep, partial(self._model, ep, st), messages, validate, retry_instruction, fit
+        )
 
     def test_endpoint(self, ep: Endpoint, model: str, effort: str | None = None) -> tuple[bool, float, str]:
         """연결 시험: 메일 내용 없는 짧은 요청을 보내 (성공 여부, 걸린 초, 응답 또는 오류)를 돌려준다.
@@ -377,3 +330,141 @@ def _text_of(reply: BaseMessage) -> str:
     if isinstance(reply, AIMessage):
         return reply.text
     return str(reply.content)
+
+
+RunRow = tuple[Any, ...]
+
+
+def _insert_run(conn: sqlite3.Connection, row: RunRow) -> int:
+    cur = conn.execute(
+        "INSERT INTO ai_run (stage, endpoint, model, prompt_version, params, started_at, finished_at,"
+        " input_tokens, output_tokens, status, error, attempt)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        row,
+    )
+    if cur.lastrowid is None:
+        raise RuntimeError("실행 기록 번호를 받지 못했다")
+    return cur.lastrowid
+
+
+@dataclass
+class DetachedResult:
+    """DB 없이 끝낸 호출. save(conn)이 실행 기록을 남기고 바로 부른 것과 같은 결과·예외를 돌려준다."""
+
+    rows: list[RunRow]
+    result: LlmResult | None
+    error: Exception | None = None
+
+    def save(self, conn: sqlite3.Connection) -> LlmResult:
+        last = 0
+        for row in self.rows:
+            last = _insert_run(conn, row)
+        if self.error is not None:
+            raise self.error
+        if self.result is None:
+            raise AssertionError("결과 없는 호출")
+        return replace(self.result, ai_run_id=last)
+
+
+class LlmCall:
+    """설정을 읽은 단계 호출 하나. 재시도·문맥 길이 맞추기·응답 검증을 하며 시도마다 기록 한 줄을 남긴다."""
+
+    def __init__(
+        self,
+        stage: str,
+        st: StageConfig,
+        ep: Endpoint,
+        model: Callable[[], BaseChatModel],
+        messages: Sequence[BaseMessage],
+        validate: Callable[[str], object] | None,
+        retry_instruction: str | None,
+        fit: Fit | None,
+    ) -> None:
+        self.stage, self.st, self.ep, self.model = stage, st, ep, model
+        self.messages, self.validate, self.retry_instruction, self.fit = (
+            messages,
+            validate,
+            retry_instruction,
+            fit,
+        )
+
+    def run_detached(self) -> DetachedResult:
+        """DB 연결 없이 모델을 부른다(보조 스레드에서 불러도 된다). 기록은 save(conn) 때 쓴다."""
+        rows: list[RunRow] = []
+
+        def keep(row: RunRow) -> int:
+            rows.append(row)
+            return 0
+
+        try:
+            return DetachedResult(rows, self.run(keep))
+        except Exception as exc:  # 바로 부른 경우처럼 쓰기 단계에서 다시 낸다
+            return DetachedResult(rows, None, exc)
+
+    def run(self, record: Callable[[RunRow], int]) -> LlmResult:
+        st, ep, model, fit = self.st, self.ep, self.model(), self.fit
+        thinking = getattr(model, "reasoning", None)
+        system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
+        limit = input_limit(ep, st) if fit is not None else NO_LIMIT
+        body = list(fit(limit)) if fit is not None else list(self.messages)
+        full = [*system, *body]
+        attempts = st.retries + 1
+        for attempt in range(1, attempts + 1):
+            started, text, status, error = now_utc(), "", "done", None
+            usage: dict[str, Any] = {}
+            try:
+                attempt_messages = (
+                    [*full, HumanMessage(self.retry_instruction)]
+                    if attempt > 1 and self.retry_instruction
+                    else full
+                )
+                reply = model.invoke(attempt_messages)
+                text = _text_of(reply).strip()
+                usage = getattr(reply, "usage_metadata", None) or {}
+                meta = reply.response_metadata
+                reason = meta.get("done_reason") or meta.get("finish_reason") or meta.get("stop_reason")
+                if reason in {"length", "max_tokens"}:
+                    raise InvalidResponse("출력 한도에 도달함")
+                if not text:
+                    raise InvalidResponse("빈 응답")
+                if self.validate is not None:
+                    self.validate(text)
+            except Exception as exc:
+                overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
+                if overflow is not None and fit is not None:
+                    # 문맥 길이 초과: 서버가 알려 준 길이 비율로 줄여 다음 시도에 쓴다(메일 탓이 아님).
+                    limit = _shrunk(limit, _chars(body), overflow, st)
+                    body = list(fit(limit))
+                    full = [*system, *body]
+                elif not isinstance(exc, InvalidResponse) and _unavailable(exc):
+                    raise LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}") from exc
+                status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
+                # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
+                error = type(exc).__name__
+            run_id = record(
+                (
+                    self.stage,
+                    ep.name,
+                    st.model,
+                    st.prompt_version,
+                    json.dumps(
+                        {
+                            "effort": st.effort,
+                            "max_tokens": st.max_tokens,
+                            "num_ctx": st.num_ctx,
+                            "thinking": thinking is True,
+                        },
+                        sort_keys=True,
+                    ),
+                    started,
+                    now_utc(),
+                    usage.get("input_tokens"),
+                    usage.get("output_tokens"),
+                    status,
+                    error,
+                    attempt,
+                )
+            )
+            if status == "done" or attempt == attempts:
+                return LlmResult(text, run_id, st.model, ep.name, status, attempt)
+        raise AssertionError("도달할 수 없는 재시도 상태")

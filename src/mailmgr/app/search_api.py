@@ -16,6 +16,8 @@ from mailmgr.app.search_runtime import RERANKER_CHOICES, RERANKER_SETTING, Searc
 from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
 from mailmgr.core.store import Store
 from mailmgr.features.search.evaluation import (
+    LLM_FAILED,
+    CandidateError,
     delete_question,
     generate_candidates,
     list_questions,
@@ -188,11 +190,11 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
             try:
                 gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=store.config)
                 return {"items": generate_candidates(store.writer, gateway, count=body.count)}
+            except CandidateError as exc:
+                raise HTTPException(422, str(exc)) from exc
             except Exception as exc:
                 # 예외에 모델 응답이나 메일이 들어 있을 수 있어 응답·로그에 복제하지 않는다.
-                raise HTTPException(
-                    422, "후보를 만들지 못했습니다. 검색 색인까지 끝난 등재 메일과 로컬 LLM 설정을 확인하세요"
-                ) from exc
+                raise HTTPException(422, LLM_FAILED) from exc
             finally:
                 store.close()
 

@@ -7,17 +7,29 @@ import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage
 
-from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, load_endpoint, load_stage
+from mailmgr.core.llm import DataClass, LlmGateway
 from mailmgr.core.ports.search import SearchPort
 from mailmgr.core.store import now_utc
 from mailmgr.features.search.domain.query import metrics, tuning_summary
 
 EVAL_QUESTION_STAGE = "eval_question"
+
+
+class CandidateError(ValueError):
+    """화면에 그대로 보여도 되는 고정 문구(메일·모델 응답을 담지 않음)."""
+
+
+# 원인이 색인 쪽인지 LLM 쪽인지 화면에서 바로 가를 수 있게 문구 앞에 구분을 붙인다.
+NO_INDEXED_MAIL = (
+    "색인 문제: 검색 색인까지 끝난 등재 메일이 없습니다. 적재가 검색 색인 단계까지 끝난 뒤 다시 시도하세요"
+)
+LLM_NO_RESPONSE = "LLM 호출 문제: 응답을 받지 못했습니다. 이 단계의 연결·모델·API 키를 확인하세요"
+LLM_BAD_FORMAT = "LLM 호출 문제: 응답이 질문 후보 형식(JSON)이 아닙니다. 다시 시도하거나 다른 모델을 고르세요"
+LLM_FAILED = "LLM 호출 문제: 호출에 실패했습니다. 이 단계의 연결·모델과 API 키를 확인하세요"
 
 
 def generate_candidates(
@@ -28,15 +40,6 @@ def generate_candidates(
     `mail_status.state='indexed'`는 등재 판정일 뿐이라, 색인 전 메일을 정답으로 쓰면
     검색이 찾을 수 없어 recall이 품질과 무관하게 0이 된다.
     """
-    stage = load_stage(gateway.config, EVAL_QUESTION_STAGE)
-    endpoint = load_endpoint(gateway.config, stage.endpoint)
-    url = urlparse(endpoint.base_url)
-    if (
-        endpoint.kind != EndpointKind.OPENAI
-        or url.scheme not in {"http", "https"}
-        or url.hostname not in {"127.0.0.1", "localhost", "::1"}
-    ):
-        raise ValueError("질문 후보 생성에는 로컬 LLM을 설정하세요")
     mails = conn.execute(
         "SELECT m.id,m.subject,b.new_body_md FROM mail m"
         " JOIN mail_status s ON s.mail_id=m.id JOIN mail_body b ON b.mail_id=m.id"
@@ -47,7 +50,7 @@ def generate_candidates(
         (min(max(count, 1), 20),),
     ).fetchall()
     if not mails:
-        raise ValueError("후보를 만들 검색 색인된 등재 메일이 없습니다")
+        raise CandidateError(NO_INDEXED_MAIL)
     result = gateway.invoke(
         conn,
         EVAL_QUESTION_STAGE,
@@ -69,16 +72,16 @@ def generate_candidates(
         DataClass.COMPANY_MAIL,
     )
     if result.status != "done":
-        raise ValueError("질문 후보를 만들지 못했습니다")
+        raise CandidateError(LLM_NO_RESPONSE)
     try:
         payload = json.loads(
             result.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         )
     except (ValueError, TypeError) as exc:
-        raise ValueError("질문 후보 형식을 확인하지 못했습니다") from exc
+        raise CandidateError(LLM_BAD_FORMAT) from exc
     values = payload.get("questions") if isinstance(payload, dict) else None
     if not isinstance(values, list):
-        raise ValueError("질문 후보 형식을 확인하지 못했습니다")
+        raise CandidateError(LLM_BAD_FORMAT)
     allowed = {m["id"] for m in mails}
     seen: set[int] = set()
     candidates = []

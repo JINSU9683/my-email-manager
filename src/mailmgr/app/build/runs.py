@@ -24,6 +24,21 @@ RUN_KINDS = frozenset({"hourly", "nightly", "sync"})
 OUTLOOK_SYNC = "app.outlook_sync"
 PENDING_PST = "app.pending_pst"
 
+# 수집 단계는 한 단계 안에서 COM·대체 PST 작업을 여럿 만들 수 있다.
+BUILD_JOBS = (
+    "SELECT job_id FROM build_step WHERE build_id=:bid"
+    " UNION SELECT j.value FROM build_step s,json_each(s.result,'$.jobs') j WHERE s.build_id=:bid"
+)
+
+
+def processed_count(store: Store, bid: int) -> int:
+    return int(
+        store.writer.execute(
+            "SELECT COALESCE(SUM(progress_done),0) FROM job WHERE id IN (" + BUILD_JOBS + ")",  # noqa: S608 -- 고정 SQL
+            {"bid": bid},
+        ).fetchone()[0]
+    )
+
 
 def remaining_fetches(store: Store, step: sqlite3.Row, limit: int) -> int:
     """부하 한도는 메일함마다가 아니라 빌드 한 번 전체에 적용한다. 재시작도 체크포인트로 센다."""
@@ -112,6 +127,7 @@ def run_capture_step(
             fetch_limit=remaining_fetches(
                 store, step, NIGHTLY_FETCH_LIMIT if params["allow_launch"] else HOURLY_FETCH_LIMIT
             ),
+            stop_requested=stop_requested,
         )
     except Exception:
         result.update(path="failed", state="failed")

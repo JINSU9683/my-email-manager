@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+from mailmgr.core.embedding import ml_load_lock
+
 DEFAULT_RERANKER = "Qwen/Qwen3-Reranker-4B"
 
 
@@ -34,6 +36,12 @@ class LocalReranker:
     def _load(self) -> None:
         if self._model is not None:
             return
+        # 임베딩·토크나이저 적재와 같은 잠금으로 첫 import 경합(ImportError)을 막는다.
+        with ml_load_lock:
+            if self._model is None:
+                self._load_unlocked()
+
+    def _load_unlocked(self) -> None:
         import torch
         from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 

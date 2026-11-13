@@ -13,7 +13,15 @@ from time import monotonic
 from typing import Any, TypeVar
 
 from mailmgr.app.assembly import gateway, handlers
-from mailmgr.app.build.runs import OUTLOOK_SYNC, PENDING_PST, RUN_KINDS, log_run, run_capture_step
+from mailmgr.app.build.runs import (
+    BUILD_JOBS,
+    OUTLOOK_SYNC,
+    PENDING_PST,
+    RUN_KINDS,
+    log_run,
+    processed_count,
+    run_capture_step,
+)
 from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
@@ -201,6 +209,35 @@ def resume(store: Store, bid: int) -> None:
         conn.execute("UPDATE build SET state='queued', error=NULL,pause_reason=NULL WHERE id=?", (bid,))
 
 
+def cancel_build(store: Store, bid: int, settings: Settings) -> None:
+    """작업 경계에서 취소를 저장한다. 처리한 데이터·진행 위치·완료 작업은 보존한다.
+
+    요청 쪽과 작업 스레드가 같은 취소를 함께 확정할 수 있어 이미 취소된 빌드는 그대로 둔다.
+    """
+    with store.batch() as conn:
+        row = conn.execute("SELECT kind,state FROM build WHERE id=?", (bid,)).fetchone()
+        if row is None:
+            raise LookupError("빌드를 찾을 수 없습니다")
+        if row["state"] == "cancelled":
+            return
+        if row["kind"] == "rebuild_index" or row["state"] not in {"queued", "running", "paused", "failed"}:
+            raise ValueError("대기·진행·일시정지·실패한 적재만 취소할 수 있습니다")
+        now = now_utc()
+        conn.execute(
+            "UPDATE job SET state='failed',params=json_set(params,'$.cancelled',json('true')),"  # noqa: S608 -- 고정 SQL
+            " error=NULL,pause_requested=0,finished_at=:now WHERE state!='done' AND id IN ("
+            + BUILD_JOBS
+            + ")",
+            {"bid": bid, "now": now},
+        )
+        conn.execute(
+            "UPDATE build SET state='cancelled',finished_at=?,pause_reason=NULL,error=NULL WHERE id=?",
+            (now, bid),
+        )
+    if row["kind"] in RUN_KINDS:
+        log_run(settings, row["kind"], "cancelled", processed_count(store, bid))
+
+
 class BuildWorker:
     def __init__(
         self,
@@ -215,7 +252,8 @@ class BuildWorker:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._pauses: set[int] = set()
-        self._guard = threading.Lock()
+        self._cancels: set[int] = set()
+        self._guard = threading.RLock()
         self._thread: threading.Thread | None = None
         self._commands: queue.Queue[Callable[[Store], None]] = queue.Queue()
         self._gpu_lease: GpuLease | None = None
@@ -260,8 +298,49 @@ class BuildWorker:
         lease = self._gpu_lease
         return lease.waiting if lease is not None and self._gpu_bid == bid else None
 
+    def write_now(self, action: Callable[[Store], T]) -> T:
+        """요청 쪽 스레드에서 자기 연결의 짧은 트랜잭션으로 바로 쓰고 적재 스레드를 깨운다.
+
+        적재 스레드는 LLM·임베딩·파일 읽기를 쓰기 트랜잭션 밖에서 하고, 이 쓰기가 기다리는 동안 다음
+        트랜잭션을 열지 않고 양보한다(`Store(background=True)`). 그래도 적재 트랜잭션 하나가 잠금 대기
+        시간(5초)을 넘기면 sqlite3.OperationalError가 나며, 호출한 쪽이 execute로 넘긴다.
+        """
+        store = Store(self.settings.data_dir, config=config_store(self.settings.config_dir))
+        try:
+            return action(store)
+        finally:
+            store.close()
+            self.wake()
+
+    def request_resume(self, store: Store, bid: int) -> str:
+        """재개 요청. 아직 멈추기 전(일시정지하는 중)이면 메모리의 멈춤 요청만 철회한다.
+
+        완료·일시정지 저장과 같은 잠금으로 상태를 확인한다. 잠금을 놓은 뒤 작업 스레드가 철회 전에 본
+        요청으로 멈추려 하면 `_paused`가 철회를 보고 running을 유지한다.
+        """
+        with self._guard:
+            if bid in self._cancels:
+                raise ValueError("취소 중인 빌드는 재개할 수 없습니다")
+            row = store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+            if row is None:
+                raise LookupError("빌드를 찾을 수 없습니다")
+            withdrawn = row[0] in {"queued", "running"}
+            if withdrawn and not (bid in self._pauses or self._active()):
+                raise ValueError("일시정지 또는 실패한 빌드만 재개할 수 있습니다")
+            self._pauses.discard(bid)
+            self._resume_override = True
+        if withdrawn:
+            self.wake()
+            return "withdrawn"
+        resume(store, bid)
+        self.wake()
+        return "queued"
+
     def execute(self, action: Callable[[Store], T]) -> Future[T]:
-        """묶음 경계에서 실행한다. HTTP 루프가 긴 SQLite 쓰기 잠금을 기다리며 멈추지 않게 한다."""
+        """적재 스레드 연결이 꼭 필요한 일을 넘긴다.
+
+        항목 사이·GPU 대기·Outlook 대기·LLM 응답 대기 중(쓰기 트랜잭션 밖)에 실행한다.
+        """
         future: Future[T] = Future()
 
         def command(store: Store) -> None:
@@ -299,7 +378,40 @@ class BuildWorker:
 
     def pausing(self, bid: int) -> bool:
         with self._guard:
-            return bid in self._pauses or self._active()
+            return bid not in self._cancels and (bid in self._pauses or self._active())
+
+    def cancel(self, bid: int) -> None:
+        with self._guard:
+            self._cancels.add(bid)
+        self.wake()
+
+    def request_cancel(self, store: Store, bid: int) -> str:
+        # 완료·일시정지 저장과 같은 잠금으로 검증한다. 읽기 직후 상태가 끝나는 경쟁을 막는다.
+        with self._guard:
+            row = store.writer.execute("SELECT kind,state FROM build WHERE id=?", (bid,)).fetchone()
+            if row is None:
+                raise LookupError("빌드를 찾을 수 없습니다")
+            if row["kind"] == "rebuild_index" or row["state"] not in {
+                "queued",
+                "running",
+                "paused",
+                "failed",
+            }:
+                raise ValueError("대기·진행·일시정지·실패한 적재만 취소할 수 있습니다")
+            self.cancel(bid)
+            return str(row["state"])
+
+    def cancelling(self, bid: int) -> bool:
+        with self._guard:
+            return bid in self._cancels
+
+    def finish_cancel(self, store: Store, bid: int) -> None:
+        try:
+            cancel_build(store, bid, self.settings)
+        finally:
+            with self._guard:
+                self._cancels.discard(bid)
+                self._pauses.discard(bid)
 
     def clear_pause(self, bid: int) -> None:
         with self._guard:
@@ -314,10 +426,11 @@ class BuildWorker:
 
     def _requested(self, bid: int) -> bool:
         with self._guard:
-            return self._stop.is_set() or bid in self._pauses or self._active()
+            return self._stop.is_set() or bid in self._cancels or bid in self._pauses or self._active()
 
     def _loop(self) -> None:
-        store = Store(self.settings.data_dir, config=config_store(self.settings.config_dir))
+        # 적재 스레드는 묶음 트랜잭션을 이어 열므로 요청 쪽 쓰기가 기다리면 양보한다(쓰기 잠금 공정성).
+        store = Store(self.settings.data_dir, config=config_store(self.settings.config_dir), background=True)
         try:
             with store.batch() as conn:
                 conn.execute(
@@ -355,10 +468,15 @@ class BuildWorker:
         if row is None:
             return False
         bid = int(row["id"])
+        owner = threading.get_ident()
         jobs: Mapping[str, JobHandler] = {}
         try:
             with store.batch() as conn:
-                conn.execute("UPDATE build SET state='running' WHERE id=?", (bid,))
+                # 요청 쪽이 방금 취소를 확정했으면 다시 running으로 되살리지 않는다.
+                if not conn.execute(
+                    "UPDATE build SET state='running' WHERE id=? AND state IN ('queued','running')", (bid,)
+                ).rowcount:
+                    return True
                 if row["kind"] == "rebuild_index" and not row["prepared"]:
                     clear_index(conn)
                     conn.execute("DELETE FROM setting WHERE key IN ('embedding.model','embedding.dim')")
@@ -381,7 +499,11 @@ class BuildWorker:
                 self._gpu_lease, self._gpu_bid = lease, bid
                 lease.configure_wait(
                     timeout=600 if row["kind"] == "hourly" else 1800,
-                    stop_requested=lambda: self._requested(bid),
+                    # GPU 자리 대기 중에도 대기열을 비운다(쓰기 트랜잭션 안이면 비우지 않는다).
+                    # 적재 스레드의 연결은 그 스레드에서만 쓴다.
+                    stop_requested=lambda: (
+                        self._boundary(store, bid) if threading.get_ident() == owner else self._requested(bid)
+                    ),
                 )
             for step in store.writer.execute(
                 "SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)
@@ -446,6 +568,9 @@ class BuildWorker:
                     reason = runner._load(jid)["error"] if jid else None
                     self._paused(store, bid, reason="gpu_busy" if reason == "gpu_busy" else None)
                     return True
+                if self._boundary(store, bid):
+                    self._paused(store, bid)
+                    return True
                 if state == JobState.FAILED and step["kind"] == PST_CAPTURE and _locked(store, step):
                     # Outlook이 연 PST는 잠겨 있다. 빌드는 멈추지 않고 그 PST만 건너뛴다(야간에 다시 읽음).
                     with store.batch() as conn:
@@ -455,27 +580,29 @@ class BuildWorker:
                         )
                     continue
                 if state == JobState.FAILED:
-                    with store.batch() as conn:
-                        conn.execute(
-                            "UPDATE build SET state='failed',error=? WHERE id=?",
-                            ("단계 실행에 실패했습니다. 연결과 원천을 확인한 뒤 다시 시도하세요.", bid),
-                        )
+                    self._failed(
+                        store, bid, "단계 실행에 실패했습니다. 연결과 원천을 확인한 뒤 다시 시도하세요."
+                    )
                     return True
+            if self._boundary(store, bid):
+                self._paused(store, bid)
+                return True
             if self._next_wave(store, bid):
                 return True
-            with store.batch() as conn:
-                conn.execute(
-                    "UPDATE build SET state='done',finished_at=?,error=NULL WHERE id=?", (now_utc(), bid)
-                )
+            with self._guard:
+                if bid in self._cancels:
+                    self.finish_cancel(store, bid)
+                else:
+                    with store.batch() as conn:
+                        conn.execute(
+                            "UPDATE build SET state='done',finished_at=?,error=NULL WHERE id=?",
+                            (now_utc(), bid),
+                        )
         except Exception:
             logging.getLogger(__name__).exception(
                 "", extra={"safe_event": "build_exception", "build_id": bid}
             )
-            with store.batch() as conn:
-                conn.execute(
-                    "UPDATE build SET state='failed',error=? WHERE id=?",
-                    ("빌드를 시작하지 못했습니다. 설정과 원천을 확인하세요.", bid),
-                )
+            self._failed(store, bid, "빌드를 시작하지 못했습니다. 설정과 원천을 확인하세요.")
         finally:
             self._gpu_lease, self._gpu_bid = None, None
             for handler in jobs.values():
@@ -498,12 +625,7 @@ class BuildWorker:
                     # 평가 실패는 수집 완료를 되돌리지 않는다. 다음 야간 실행에서 재시도한다.
                     logging.getLogger(__name__).warning("검색 평가 실행 실패: %s", type(exc).__name__)
             if row["kind"] in RUN_KINDS and final in {"done", "failed"}:
-                count = store.writer.execute(
-                    "SELECT COALESCE(SUM(j.progress_done),0) FROM job j JOIN build_step s ON s.job_id=j.id"
-                    " WHERE s.build_id=?",
-                    (bid,),
-                ).fetchone()[0]
-                log_run(self.settings, row["kind"], final, count)
+                log_run(self.settings, row["kind"], final, processed_count(store, bid))
         return True
 
     @staticmethod
@@ -551,15 +673,42 @@ class BuildWorker:
         return bool(steps)
 
     def _boundary(self, store: Store, bid: int) -> bool:
-        self._drain(store)
-        return self._requested(bid)
+        """멈춤 확인. 항목 사이·GPU 대기·Outlook 대기·LLM 대기 중에 불리며 대기열도 비운다.
+
+        쓰기 트랜잭션 안(기존 묶음의 GPU 대기 등)에서는 대기열 명령이 트랜잭션을 열 수 없어 비우지 않는다.
+        """
+        if not store.writer.in_transaction:
+            self._drain(store)
+        return (
+            self._requested(bid)
+            or store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0] == "cancelled"
+        )
+
+    def _failed(self, store: Store, bid: int, error: str) -> None:
+        with self._guard:
+            if bid in self._cancels:
+                self.finish_cancel(store, bid)
+            else:
+                with store.batch() as conn:
+                    conn.execute("UPDATE build SET state='failed',error=? WHERE id=?", (error, bid))
 
     def _paused(self, store: Store, bid: int, *, reason: str | None = None) -> None:
         with self._guard:
+            if bid in self._cancels:
+                self.finish_cancel(store, bid)
+                return
+            if (
+                store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0]
+                == "cancelled"
+            ):
+                return
+            if reason is None and not self._requested(bid):
+                # 멈추는 사이 재개로 멈춤 요청이 철회됐다. running을 유지해 다음 차례에 이어 한다.
+                return
             reason = "user" if bid in self._pauses else "user_active" if self._active() else reason
-        # 정상 서버 종료도 재기동 때 자동으로 이어 하도록 running을 유지한다.
-        with store.batch() as conn:
-            conn.execute(
-                "UPDATE build SET state=?,pause_reason=? WHERE id=?",
-                ("running" if self._stop.is_set() else "paused", reason, bid),
-            )
+            # 정상 서버 종료도 재기동 때 자동으로 이어 하도록 running을 유지한다.
+            with store.batch() as conn:
+                conn.execute(
+                    "UPDATE build SET state=?,pause_reason=? WHERE id=?",
+                    ("running" if self._stop.is_set() else "paused", reason, bid),
+                )

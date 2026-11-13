@@ -13,9 +13,10 @@ from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
 
-from mailmgr.core.embedding import Embedding
+from mailmgr.core.embedding import Embedding, EmbeddingNotReady
+from mailmgr.core.embedding.readiness import query_readiness_budget
 from mailmgr.core.jobs import GpuLease
-from mailmgr.features.search.adapters.kiwi import KiwiTokenizer, default_tokenizer
+from mailmgr.features.search.adapters.kiwi import Tokenizer, default_tokenizer
 from mailmgr.features.search.adapters.reranker import Reranker, RerankerUnavailable
 from mailmgr.features.search.domain.query import (
     MAX_QUERY_LENGTH,
@@ -72,7 +73,7 @@ WORD_COLUMNS = {True: "{subject body attachments}", False: "{subject body}"}
 GRAM_COLUMNS = {True: ("grams", "file_grams"), False: ("grams",)}
 
 
-def keyword_expression(tokenizer: KiwiTokenizer, query: str, *, attachments: bool = True) -> str:
+def keyword_expression(tokenizer: Tokenizer, query: str, *, attachments: bool = True) -> str:
     """attachments=False면 제목·본문 칸과 제목·본문 조각만 찾는다."""
     words = dict.fromkeys(tokenizer(query).split())
     literals = [WORD_COLUMNS[attachments] + ' : "' + word.replace('"', '""') + '"' for word in words]
@@ -87,7 +88,7 @@ class SearchService:
         rewrite_call: RewriteCall | None = None,
         reranker: Reranker | None = None,
         lease: GpuLease | None = None,
-        tokenizer: KiwiTokenizer | None = None,
+        tokenizer: Tokenizer | None = None,
         tuning: SearchTuning = TUNING,
         today: Callable[[], date] = date.today,
     ) -> None:
@@ -95,6 +96,7 @@ class SearchService:
         self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
         self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
 
+    @query_readiness_budget()
     def search(
         self,
         conn: sqlite3.Connection,
@@ -149,6 +151,8 @@ class SearchService:
         resolved = self._resolve_people(conn, effective)
         request = _Request(self, conn, effective, resolved, attachments=attachments)
         lists: list[tuple[list[int], float]] = []
+        keyword_lists: list[tuple[list[int], float]] = []
+        semantic_unavailable = False
         keyword_ranks: dict[int, int] = {}
         semantic_ranks: dict[int, int] = {}
         for index, query in enumerate((transformed.query, *transformed.variants)):
@@ -157,18 +161,39 @@ class SearchService:
                 tick = perf_counter()
                 matches = request.keyword(query)
                 lists.append((matches, weight * self.tuning.keyword_weight))
+                keyword_lists.append(lists[-1])
                 for rank, mid in enumerate(matches, 1):
                     keyword_ranks[mid] = min(keyword_ranks.get(mid, rank), rank)
                 timings["keyword"] += perf_counter() - tick
                 check()
-            if mode != "keyword":
+            if mode != "keyword" and not semantic_unavailable:
                 tick = perf_counter()
-                matches = request.vector(query)
+                try:
+                    matches = request.vector(query)
+                except EmbeddingNotReady:
+                    semantic_unavailable = True
+                    skipped["vector"] = "의미 검색 준비 중이라 키워드 결과만 보였습니다"
+                    matches = []
                 lists.append((matches, weight * self.tuning.vector_weight))
                 for rank, mid in enumerate(matches, 1):
                     semantic_ranks[mid] = min(semantic_ranks.get(mid, rank), rank)
                 timings["vector"] += perf_counter() - tick
                 check()
+        if semantic_unavailable:
+            # 변형 질의 중 준비 상태가 바뀌어도 이 응답 전체는 키워드 결과로 일관되게 낸다.
+            semantic_ranks.clear()
+            request.chunks.clear()
+            lists = keyword_lists
+            if mode == "vector":
+                tick = perf_counter()
+                for index, query in enumerate((transformed.query, *transformed.variants)):
+                    check()
+                    weight = 1.0 if index == 0 else self.tuning.variant_weight
+                    matches = request.keyword(query)
+                    lists.append((matches, weight * self.tuning.keyword_weight))
+                    for rank, mid in enumerate(matches, 1):
+                        keyword_ranks[mid] = min(keyword_ranks.get(mid, rank), rank)
+                timings["keyword"] += perf_counter() - tick
         tick = perf_counter()
         fused = rrf(lists, self.tuning)[: self.tuning.result_limit]
         scores = dict(fused)
@@ -520,7 +545,17 @@ class _Request:
         row = self.row(mid)
         if row is None:
             raise LookupError("메일 없음")
-        text = self.text(mid, query)
+        try:
+            text = self.text(mid, query)
+            names = self.attachment_names(mid, query)
+        except EmbeddingNotReady:
+            # 키워드 첫 결과가 청크 재구성의 모델 토크나이저를 다시 기다리지 않게 한다.
+            # 위치 검증을 근사 토큰 수로 대신하지 않고 현재 본문의 미리보기를 먼저 낸다.
+            text = clean_text(without_signature(row["new_body_md"] or "", row["signature_md"] or ""))
+            names = (
+                list(dict.fromkeys(name for _, _, name in _files(self.conn, mid))) if self.attachments else []
+            )
+            self.locations[mid] = None
         return {
             "mail_id": mid,
             "thread_id": row["thread_id"],
@@ -532,6 +567,6 @@ class _Request:
             "score": score,
             "preview": preview(text, self.s.tokenizer(query).split(), self.s.tuning.preview_chars),
             "matched_fields": self.fields.get(mid, []),
-            "attachments": self.attachment_names(mid, query),
+            "attachments": names,
             "location": self.locations.get(mid),
         }

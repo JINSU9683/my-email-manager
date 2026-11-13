@@ -7,17 +7,18 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import export_legacy
-from mailmgr.app.gpu import GpuMonitor, remember_ollama
+from mailmgr.app.gpu import remember_ollama
 from mailmgr.app.interpretation import load_window
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
 from mailmgr.core.config import ConfigStore, config_store, default_config_store
-from mailmgr.core.embedding import LocalEmbedding, check_model
-from mailmgr.core.jobs import GpuLease, JobHandler
+from mailmgr.core.embedding import check_model
+from mailmgr.core.jobs import JobHandler
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
     DataClass,
@@ -84,6 +85,7 @@ LOCAL_ENDPOINT = Endpoint(
     allowed=frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
 )
 LAST_NOTICE = "last_notified_at"
+_standalone_runtimes: WeakKeyDictionary[Store, SearchRuntime] = WeakKeyDictionary()
 
 
 def viewer_services(
@@ -212,7 +214,6 @@ def handlers(
     store: Store, settings: Settings, llm: LlmGateway | None, runtime: SearchRuntime | None = None
 ) -> Mapping[str, JobHandler]:
     """이벤트 구독 작업 묶음: 정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 비전·요약."""
-    configured = store.writer.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
     office_snapshot = office_enabled(store.config)
     previous_office = store.writer.execute(
         "SELECT value FROM setting WHERE key='office.last_enabled'"
@@ -225,21 +226,16 @@ def handlers(
         " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (json.dumps(office_snapshot),),
     )
-    if runtime is not None:
-        runtime.configure(store.writer)
-        embedding = runtime.embedding
-        lease = runtime.lease
-    else:
-        embedding = LocalEmbedding(json.loads(configured[0])) if configured else LocalEmbedding()
-        monitor = GpuMonitor(
-            store.data_dir,
-            lambda user: embedding.model_name if user == "embedding" else None,
-            config=store.config,
-        )
-        lease = GpuLease(
-            {"ollama": lambda: release_ollama(store.writer, store.config), "embedding": embedding.unload},
-            checker=monitor.check,
-        )
+    if runtime is None:
+        runtime = _standalone_runtimes.get(store)
+        if runtime is None:
+            runtime = SearchRuntime(settings)
+            _standalone_runtimes[store] = runtime
+            store.on_close(runtime.close)
+        runtime.bind_tokenizer()
+    runtime.configure(store.writer)
+    embedding = runtime.index_embedding
+    lease = runtime.lease
 
     def acquire_ollama(stage: str = LLM_STAGE) -> None:
         if llm is None:
@@ -344,22 +340,24 @@ def notify_decisions(
         ).fetchone()
         after = json.loads(last_sync_notice[0]) if last_sync_notice else 0
         night = conn.execute(
-            "SELECT MAX(id) FROM build WHERE kind='nightly' AND state IN ('done','failed')"
-        ).fetchone()[0]
+            "SELECT id,state FROM build WHERE kind='nightly' AND state IN ('done','failed','cancelled')"
+            " ORDER BY id DESC LIMIT 1"
+        ).fetchone()
         sync_failed = False
-        if night and night > after:
-            sync_failed = any(
+        if night and night["id"] > after:
+            # 취소는 오류 알림 대상이 아니며 이전 야간 실행의 실패도 다시 알리지 않는다.
+            sync_failed = night["state"] != "cancelled" and any(
                 json.loads(row[0]).get("state") == "failed"
                 for row in conn.execute(
                     "SELECT result FROM build_step WHERE build_id=? AND kind='app.outlook_sync'"
                     " AND result IS NOT NULL",
-                    (night,),
+                    (night["id"],),
                 )
             )
             conn.execute(
                 "INSERT INTO setting VALUES ('sync.last_notice_build',?)"
                 " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps(night),),
+                (json.dumps(night["id"]),),
             )
     parts = []
     if open_count:

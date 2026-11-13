@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
-from contextlib import ExitStack, asynccontextmanager, closing
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -37,6 +38,19 @@ from mailmgr.features.triage.api import make_router as triage_router
 from mailmgr.features.triage.user_rules import load_rules
 
 
+def _config_stamp(directory: Path) -> tuple[tuple[str, int, int], ...]:
+    stamps = []
+    for path in directory.rglob("*"):
+        if path.suffix not in {".yaml", ".md"}:
+            continue
+        try:
+            stat = path.stat()
+        except FileNotFoundError:  # 편집기의 원자적 교체와 겹치면 다음 확인 때 다시 본다.
+            continue
+        stamps.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(sorted(stamps))
+
+
 def create_app(settings: Settings) -> FastAPI:
     # 제어 API의 연결은 루프 소유, 무거운 조회는 요청 스레드에서 별도 연결을 연다.
     holder: dict[str, Store] = {}
@@ -45,6 +59,19 @@ def create_app(settings: Settings) -> FastAPI:
     worker.runtime = search_runtime
     downloads = ModelDownloads()
     errors = RecentErrors()
+    config_stamp: tuple[tuple[str, int, int], ...] | None = None
+    config_errors: list[dict[str, object]] = []
+
+    def health_config_errors() -> list[dict[str, object]]:
+        nonlocal config_stamp, config_errors
+        config = holder["store"].config
+        stamp = _config_stamp(config.config_dir)
+        if stamp != config_stamp:
+            load_rules(config)
+            list_stages(config)
+            config_errors = [asdict(error) for error in config.errors()]
+            config_stamp = stamp
+        return config_errors
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -56,6 +83,9 @@ def create_app(settings: Settings) -> FastAPI:
             clean_office_temp(settings.data_dir)
             holder["store"] = app.state.store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(holder["store"].close)
+            # 상태 확인은 이벤트 루프의 같은 스레드에서 짧은 읽기 연결을 계속 쓴다.
+            app.state.health_reader = holder["store"].reader()
+            cleanup.callback(app.state.health_reader.close)
             cleanup.callback(search_runtime.close)
             app.state.worker = worker
             worker.start()
@@ -78,8 +108,8 @@ def create_app(settings: Settings) -> FastAPI:
     api = APIRouter(prefix="/api")
 
     @api.get("/health")
-    def health() -> dict[str, object]:
-        with closing(Store(settings.data_dir)) as store, closing(store.reader()) as conn:
+    async def health() -> dict[str, object]:
+        with app.state.health_reader as conn:
             row = conn.execute(
                 "SELECT id,state,pause_reason FROM build"
                 " WHERE state IN ('running','queued','paused','failed')"
@@ -100,23 +130,21 @@ def create_app(settings: Settings) -> FastAPI:
                 activity = worker.activity_status()
                 seconds = activity["resume_in_seconds"] if build["pause_reason"] == "user_active" else 0
                 build["resume_in_seconds"] = seconds
+                build["cancelling"] = worker.cancelling(build["id"])
                 build["resume_at"] = (
                     (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat() if seconds else None
                 )
             # 마지막으로 끝난 적재가 실패했을 때만 보인다. 뒤에 성공한 적재가 있으면 지난 일이다.
             last = conn.execute(
                 "SELECT state,COALESCE(finished_at,created_at) FROM build"
-                " WHERE state IN ('done','failed') ORDER BY id DESC LIMIT 1"
+                " WHERE state IN ('done','failed','cancelled') ORDER BY id DESC LIMIT 1"
             ).fetchone()
             failure = (last[1],) if last and last[0] == "failed" else None
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
             recent_error = {"time": failure[0], "summary": "적재 실행 실패"}
-        config = holder["store"].config
-        load_rules(config)
-        list_stages(config)
         return {
-            "config_errors": [asdict(error) for error in config.errors()],
+            "config_errors": health_config_errors(),
             "status": "ok",
             "connected": True,
             "version": __version__,

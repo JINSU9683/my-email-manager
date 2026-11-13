@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -87,3 +89,99 @@ def test_blob_store_detects_tampering(store: Store) -> None:
 def test_blob_store_rejects_path_tricks(store: Store) -> None:
     with pytest.raises(ValueError):
         store.blobs.path_for("../../evil")
+
+
+def _busy_loader(tmp_path: Path, stop: threading.Event, batches: list[int], hold: float) -> None:
+    """적재 스레드 흉내: 짧은 쓰기 트랜잭션을 쉬지 않고 이어 연다."""
+    s = Store(tmp_path, background=True)
+    try:
+        while not stop.is_set():
+            with s.batch() as conn:
+                conn.execute("INSERT INTO t VALUES (1)")
+                time.sleep(hold)
+            batches.append(1)
+    finally:
+        s.close()
+
+
+def test_request_write_is_not_starved_by_back_to_back_background_batches(
+    store: Store, tmp_path: Path
+) -> None:
+    store.writer.execute("CREATE TABLE t (x INTEGER)")
+    stop, batches = threading.Event(), []
+    loader = threading.Thread(target=_busy_loader, args=(tmp_path, stop, batches, 0.03))
+    loader.start()
+    try:
+        while len(batches) < 5:
+            time.sleep(0.01)
+        for _ in range(5):
+            started = time.perf_counter()
+            request = Store(tmp_path)
+            try:
+                with request.batch() as conn:
+                    conn.execute("INSERT INTO t VALUES (2)")
+            finally:
+                request.close()
+            assert time.perf_counter() - started < 0.5
+        # 요청 쪽 쓰기가 끝나면 적재는 이어 간다.
+        before = len(batches)
+        while len(batches) < before + 3:
+            time.sleep(0.01)
+    finally:
+        stop.set()
+        loader.join()
+    assert store.writer.execute("SELECT COUNT(*) FROM t WHERE x=2").fetchone()[0] == 5
+
+
+def test_background_waits_for_request_write_then_continues(store: Store, tmp_path: Path) -> None:
+    store.writer.execute("CREATE TABLE t (x INTEGER)")
+    order: list[str] = []
+    inside = threading.Event()
+    release = threading.Event()
+
+    def request() -> None:
+        own = Store(tmp_path)
+        with own.batch() as conn:
+            inside.set()
+            release.wait(5)
+            conn.execute("INSERT INTO t VALUES (2)")
+            order.append("request")
+        own.close()
+
+    def loader() -> None:
+        own = Store(tmp_path, background=True)
+        with own.batch() as conn:
+            conn.execute("INSERT INTO t VALUES (1)")
+            order.append("loader")
+        own.close()
+
+    first = threading.Thread(target=request)
+    first.start()
+    assert inside.wait(5)
+    second = threading.Thread(target=loader)
+    second.start()
+    time.sleep(0.2)
+    # 요청 쪽 트랜잭션이 열려 있는 동안 적재는 기다린다.
+    assert order == [] and second.is_alive()
+    release.set()
+    first.join()
+    second.join()
+    assert order == ["request", "loader"]
+
+
+def test_request_write_gives_up_like_sqlite_when_background_holds_too_long(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mailmgr.core.store import db
+
+    monkeypatch.setattr(db, "WRITE_WAIT_S", 0.2)
+    background = Store(tmp_path, background=True)
+    with background.batch():
+        started = time.perf_counter()
+        with pytest.raises(sqlite3.OperationalError, match="locked"), store.batch():
+            pass
+        assert time.perf_counter() - started < 1
+    background.close()
+    # 포기한 뒤 대기자 표시가 남지 않아 적재가 막히지 않는다.
+    with background.batch() as conn:
+        conn.execute("SELECT 1")

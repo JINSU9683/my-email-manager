@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Response
@@ -24,7 +24,7 @@ from mailmgr.app.build.runs import log_run
 from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.waves import pending_pipeline_count
-from mailmgr.app.build.worker import PIPELINE, WAVE_SIZES, BuildWorker, enqueue, resume
+from mailmgr.app.build.worker import PIPELINE, WAVE_SIZES, BuildWorker, enqueue
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
@@ -49,6 +49,8 @@ from mailmgr.features.ingestion.sources import unregister_source
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT
 from mailmgr.features.interpretation.service import FILES, MAILS
+
+T = TypeVar("T")
 
 
 def get_setting(store: Store, key: str) -> Any:
@@ -281,7 +283,9 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
         for r in store.writer.execute(
             "SELECT s.id,s.seq,s.kind,s.params,s.job_id,j.state,j.progress_done,j.progress_total,"
             " s.result, (SELECT COUNT(*) FROM job_failure f"
-            " WHERE f.job_id=s.job_id AND f.resolved=0) AS failures"
+            " WHERE f.job_id=s.job_id AND f.resolved=0"
+            " AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0"
+            " AND (SELECT state FROM build WHERE id=s.build_id)!='cancelled') AS failures"
             " FROM build_step s LEFT JOIN job j ON j.id=s.job_id WHERE s.build_id=? ORDER BY s.seq",
             (bid,),
         )
@@ -336,9 +340,11 @@ def stage_progress(conn: sqlite3.Connection, bid: int | None) -> list[dict[str, 
     rows = conn.execute(
         "SELECT s.kind,s.build_id,j.state,j.progress_done,"
         " COALESCE(j.finished_at,c.updated_at,j.started_at) AS last_at,"
-        " (j.error IS NOT NULL OR EXISTS(SELECT 1 FROM job_failure f"
-        " WHERE f.job_id=j.id AND f.resolved=0)) AS error"
+        " (b.state!='cancelled' AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0"
+        " AND (j.error IS NOT NULL OR EXISTS(SELECT 1 FROM job_failure f"
+        " WHERE f.job_id=j.id AND f.resolved=0))) AS error"
         " FROM build_step s LEFT JOIN job j ON j.id=s.job_id"
+        " JOIN build b ON b.id=s.build_id"
         " LEFT JOIN job_checkpoint c ON c.job_id=j.id ORDER BY s.build_id,s.seq"
     ).fetchall()
     stages = []
@@ -351,7 +357,7 @@ def stage_progress(conn: sqlite3.Connection, bid: int | None) -> list[dict[str, 
         current = [r for r in members if r["build_id"] == bid]
         states = [r["state"] for r in current]
         state = "queued"
-        if build and build[0] not in {"done", "failed"}:
+        if build and build[0] not in {"done", "failed", "cancelled"}:
             if any(r["error"] for r in current) or "failed" in states:
                 state = "failed"
             elif "running" in states:
@@ -378,8 +384,12 @@ def recent_build_errors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             # 단계(작업 종류)만 함께 준다. 실패 문구는 메일 내용을 담을 수 있어 화면에 보내지 않는다.
             "SELECT f.last_at AS time,'항목 처리 실패' AS summary,j.kind AS stage FROM job_failure f"
             " LEFT JOIN job j ON j.id=f.job_id"
+            " WHERE COALESCE(json_extract(j.params,'$.cancelled'),0)=0"
+            " AND NOT EXISTS(SELECT 1 FROM build_step s JOIN build b ON b.id=s.build_id"
+            " WHERE (s.job_id=j.id OR EXISTS(SELECT 1 FROM json_each(s.result,'$.jobs') x"
+            " WHERE x.value=j.id)) AND b.state='cancelled')"
             " UNION ALL SELECT COALESCE(finished_at,created_at),'적재 실행 실패',NULL FROM build"
-            " WHERE error IS NOT NULL ORDER BY time DESC LIMIT 20"
+            " WHERE error IS NOT NULL AND state!='cancelled' ORDER BY time DESC LIMIT 20"
         )
     ]
 
@@ -398,10 +408,22 @@ def make_router(
 ) -> APIRouter:
     r = APIRouter(prefix="/api", tags=["build"])
 
+    async def write(action: Callable[[Store], T]) -> T:
+        """요청 쪽 연결의 짧은 트랜잭션으로 바로 쓰고 적재 스레드를 깨운다(적재를 기다리지 않는다).
+
+        이벤트 루프는 막지 않는다. 적재가 쓰기 잠금을 잠금 대기 시간보다 오래 쥐고 있으면(트랜잭션 안에서
+        모델을 부르는 이전 방식의 작업) 적재 스레드 대기열로 넘겨 다음 항목 경계에서 쓴다.
+        """
+        worker = get_worker()
+        try:
+            return await asyncio.to_thread(worker.write_now, action)
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) and "busy" not in str(exc):
+                raise
+            return await asyncio.wrap_future(worker.execute(action))
+
     async def submit(kind: str, ids: list[int] | None = None, **kwargs: Any) -> dict[str, Any]:
-        bid = await asyncio.wrap_future(
-            get_worker().execute(lambda store: enqueue(store, kind, ids, **kwargs))
-        )
+        bid = await write(lambda store: enqueue(store, kind, ids, **kwargs))
         return {"id": bid}
 
     @r.get("/setup")
@@ -456,6 +478,8 @@ def make_router(
             if locked(store):
                 raise HTTPException(409, "임베딩 모델이 고정되었습니다")
             set_setting(store, "embedding.model", result["model"])
+            if (runtime := get_worker().runtime) is not None:
+                runtime.warm_query()
         return result
 
     @r.get("/embedding/download")
@@ -691,11 +715,7 @@ def make_router(
 
     @r.post("/settings/gpu")
     async def save_gpu_settings(body: GpuRequiredIn) -> dict[str, str]:
-        await asyncio.wrap_future(
-            get_worker().execute(
-                lambda store: set_setting(store, REQUIRED_PREFIX + body.model, body.required_gb)
-            )
-        )
+        await write(lambda store: set_setting(store, REQUIRED_PREFIX + body.model, body.required_gb))
         return {"status": "ok"}
 
     @r.post("/settings/office")
@@ -728,7 +748,7 @@ def make_router(
                 ids.discard(source_id)
             set_setting(store, "sync.fallback_pst", sorted(ids))
 
-        await asyncio.wrap_future(get_worker().execute(update))
+        await write(update)
         return {"status": "ok"}
 
     @r.post("/runs/{kind}")
@@ -741,7 +761,7 @@ def make_router(
 
     @r.post("/notify")
     async def notify() -> dict[str, str]:
-        await asyncio.wrap_future(get_worker().execute(lambda store: notify_decisions(store, settings)))
+        await write(lambda store: notify_decisions(store, settings))
         return {"status": "ok"}
 
     @r.get("/schedule")
@@ -755,9 +775,7 @@ def make_router(
     async def schedule_register(body: ScheduleIn) -> dict[str, Any]:
         items = await asyncio.to_thread(TaskScheduler(settings).register, body.morning)
         if any(item["kind"] == "morning" and item["ok"] for item in items):
-            await asyncio.wrap_future(
-                get_worker().execute(lambda store: set_setting(store, "schedule.morning", body.morning))
-            )
+            await write(lambda store: set_setting(store, "schedule.morning", body.morning))
         return {"items": items}
 
     @r.post("/schedule/unregister")
@@ -775,7 +793,7 @@ def make_router(
                 result["build"] = {"id": enqueue(store, "pst_add", ids)}
             return result
 
-        return await asyncio.wrap_future(get_worker().execute(add))
+        return await write(add)
 
     @r.post("/sources/pst/browse")
     async def pst_browse() -> dict[str, Any]:
@@ -855,6 +873,9 @@ def make_router(
         for item in items:
             # 멈춤 요청 뒤 묶음 경계까지는 아직 running이다. 화면이 "일시정지하는 중"을 보이게 한다.
             item["pausing"] = item["state"] in {"queued", "running"} and get_worker().pausing(item["id"])
+            item["cancelling"] = item["state"] in {"queued", "running"} and get_worker().cancelling(
+                item["id"]
+            )
             item["gpu_waiting"] = get_worker().gpu_waiting(item["id"])
         return {
             "current": items[0] if items else None,
@@ -867,7 +888,7 @@ def make_router(
 
     @r.post("/builds/resume-now")
     async def resume_now() -> dict[str, str]:
-        await asyncio.wrap_future(get_worker().execute(get_worker().resume_now))
+        await write(get_worker().resume_now)
         return {"status": "ok"}
 
     @r.post("/builds/{bid}/pause")
@@ -883,24 +904,42 @@ def make_router(
 
     @r.post("/builds/{bid}/resume")
     async def resume_build(bid: int) -> dict[str, str]:
+        worker = get_worker()
+        if worker.cancelling(bid):
+            raise HTTPException(409, "취소 중인 빌드는 재개할 수 없습니다")
         try:
-            get_worker().clear_pause(bid)
-            await asyncio.wrap_future(get_worker().execute(lambda store: resume(store, bid)))
+            # 일시정지하는 중이면 메모리의 멈춤 요청만 철회하고, 멈춘 빌드는 바로 대기로 되돌린다.
+            await write(lambda store: worker.request_resume(store, bid))
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        get_worker().wake()
         return {"status": "ok"}
+
+    @r.post("/builds/{bid}/cancel")
+    async def cancel(bid: int) -> dict[str, str]:
+        worker = get_worker()
+        try:
+            state = worker.request_cancel(get_store(), bid)
+            if state != "running":
+                await write(lambda store: worker.finish_cancel(store, bid))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"status": "requested"}
 
     @r.get("/builds/{bid}/failures")
     async def failures(bid: int) -> dict[str, Any]:
         store = get_store()
-        build_status(store, bid)
+        build = build_status(store, bid)
+        if build["state"] == "cancelled":
+            return {"items": []}
         items = []
         for row in store.writer.execute(
             "SELECT f.id,f.item_ref,f.stage,f.attempts,s.id AS step_id,s.kind FROM build_step s"
             " JOIN job_failure f ON f.job_id=s.job_id WHERE s.build_id=? AND f.resolved=0"
+            " AND COALESCE((SELECT json_extract(params,'$.cancelled') FROM job WHERE id=s.job_id),0)=0"
             " ORDER BY s.seq,f.id",
             (bid,),
         ):
@@ -943,7 +982,9 @@ def make_router(
             if body.step_id is not None and step["id"] != body.step_id:
                 continue
             if store.writer.execute(
-                "SELECT 1 FROM job_failure WHERE job_id=? AND resolved=0", (step["job_id"],)
+                "SELECT 1 FROM job_failure f JOIN job j ON j.id=f.job_id"
+                " WHERE f.job_id=? AND f.resolved=0 AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0",
+                (step["job_id"],),
             ).fetchone():
                 params = json.loads(step["params"])
                 params.update(retry_failed=True, retry_job_id=step["job_id"])
@@ -954,11 +995,8 @@ def make_router(
                     steps.append((step["kind"], params))
         if not steps:
             if build["state"] == "failed":
-                get_worker().clear_pause(bid)
-                await asyncio.wrap_future(
-                    get_worker().execute(lambda worker_store: resume(worker_store, bid))
-                )
-                get_worker().wake()
+                worker = get_worker()
+                await write(lambda own: worker.request_resume(own, bid))
                 return {"id": bid}
             raise HTTPException(409, "다시 시도할 실패 항목이 없습니다")
         return await submit("retry", steps=steps)
@@ -970,11 +1008,7 @@ def make_router(
             "SELECT 1 FROM build WHERE kind='initial' AND (state='done' OR json_extract(params,'$.usable')=1)"
         ).fetchone():
             raise HTTPException(409, "첫 물결의 검색 색인을 먼저 완료하세요")
-        await asyncio.wrap_future(
-            get_worker().execute(
-                lambda worker_store: set_setting(worker_store, "setup.completed_at", now_utc())
-            )
-        )
+        await write(lambda own: set_setting(own, "setup.completed_at", now_utc()))
         return {"status": "ok"}
 
     @r.post("/index/rebuild")

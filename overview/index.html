@@ -29,7 +29,7 @@
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
       <p class="notice"><span class="badge badge-progress">P0 기본 구현 완료 · 회사 PC 설치 시험 전</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. 지금은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인(벡터·키워드), 초기 구축 마법사와 메일 원천 관리, 작업 스케줄러 정기 실행(1시간·02:00·아침 알림)이 만들어져 있습니다. P1은 검색(백엔드·검색 탭·평가·품질 조정)과 메일 뷰어를 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤습니다. 메일함 목록과 2단 읽기 창도 구현했고 합성 5만 통 성능·브라우저 격리를 검증했습니다. 회사 PC 평가가 남았습니다.</p>
-      <p class="notice">서버는 읽기 요청을 별도 스레드에서 처리하며 적재는 한 항목씩 커밋합니다. 검색·메일함·메일 열기를 사용하면 적재와 GPU를 양보하고, 마지막 사용 10분 뒤 자동 재개합니다. 검색은 원 질문 결과를 먼저 보인 뒤 별도 변환 결과와 필터 칩으로 보강합니다. 로컬 모델 예열 상태는 헬스 API로 제공하며 서버 로그는 민감한 값 없이 매일 회전해 14일 보관합니다.</p>
+      <p class="notice">서버는 읽기 요청을 별도 스레드에서 처리하며 적재는 한 항목씩 커밋합니다. 검색·메일함·메일 열기를 사용하면 적재와 GPU를 양보하고, 마지막 사용 10분 뒤 자동 재개합니다. 검색은 원 질문 결과를 먼저 보인 뒤 별도 변환 결과와 필터 칩으로 보강합니다. 임베딩·Kiwi·리랭커는 서버가 띄우는 별도 모델 프로세스에서 돌아 모델을 불러오는 동안에도 화면 요청이 멈추지 않습니다(준비 전 검색은 키워드 결과만 먼저). 모델 예열 상태는 헬스 API로 제공하며 서버 로그는 민감한 값 없이 매일 회전해 14일 보관합니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
         <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
@@ -183,7 +183,7 @@
           </g>
 
           <!-- LLM 대상 -->
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="로컬 모델" data-desc="Ollama로 돌리는 로컬 LLM·비전 모델과, 항상 로컬에서 실행하는 임베딩 모델(KURE-v3). 등재 판정, 질의 변환, 이미지 설명 등에 씁니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="로컬 모델" data-desc="Ollama로 돌리는 로컬 LLM·비전 모델과, 서버가 띄우는 별도 모델 프로세스에서 항상 로컬로 실행하는 임베딩(KURE-v3)·Kiwi·리랭커. 모델 프로세스는 서버가 강제 종료되면 함께 끝나고, 죽으면 서버가 다시 띄웁니다. 등재 판정, 질의 변환, 이미지 설명, 검색 색인에 씁니다.">
             <rect x="832" y="298" width="152" height="48" rx="10"/>
             <text x="908" y="318" text-anchor="middle">로컬 모델</text>
             <text class="svg-sub" x="908" y="336" text-anchor="middle">Ollama · KURE-v3</text>
@@ -223,7 +223,7 @@
       <div class="module-grid">
         <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-progress">P0 진행 중</span></header><p>모든 데이터를 SQLite 파일 하나(4계층, 사용자 입력, 키워드 색인, 벡터, 관계 표, 작업 진행 위치)와 원본 파일 폴더에 보관합니다.</p></article>
         <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-done">단계 설정 구현</span></header><p>설정의 LLM 단계 탭에서 연결·모델 목록(단계에서 골라 쓰는 템플릿)·effort·모든 프롬프트를 관리합니다. 저장 전 연결 시험, 로컬 API 키 표시, 프롬프트 복원·이력·내용 해시별 결과 기록을 지원하며 마법사와 연결 화면을 공유합니다. 설정은 별도 폴더의 YAML·Markdown에 남아 메일 데이터를 지워도 유지됩니다. 편집기로 고친 프롬프트는 다음 호출부터 반영되며 화면에 파일 위치를 보입니다. 잘못된 파일은 마지막 정상값으로 읽고 오류 배지에서 파일·줄·이유를 확인합니다. API 접근 제한은 실행 환경의 네트워크 정책이 담당합니다.</p></article>
-        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-progress">P0 진행 중</span></header><p>1시간·02:00 작업 실행, 미완료 빌드가 있으면 1시간 수집을 건너뛰고 그 횟수와 사유를 알립니다. GPU 여유가 부족하면 중단 요청을 확인하며 기다리고 한도 뒤 일시정지합니다. 메일·파일 한 건 단위 진행 위치 저장(이어하기), 사용 중 자동 일시중지와 GPU 반환·10분 유휴 재개(수동 중지는 유지), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다.</p></article>
+        <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-progress">P0 진행 중</span></header><p>1시간·02:00 작업 실행, 미완료 빌드가 있으면 1시간 수집을 건너뛰고 그 횟수와 사유를 알립니다. GPU 여유가 부족하면 중단 요청을 확인하며 기다리고 한도 뒤 일시정지합니다. 메일·파일 한 건 단위 진행 위치 저장(이어하기), 사용 중 자동 일시중지와 GPU 반환·10분 유휴 재개(수동 중지는 유지), 이번 실행 취소(처리 결과 보존·다음 정기 실행이 잔여 처리·오류와 1시간 수집 차단에서 제외), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다. Outlook 실행 재시도 대기 중에도 멈춤 요청에 반응합니다. 적재 중에도 재개·1시간 실행·설정 저장 요청은 바로 처리하고, 모델 호출은 쓰기 잠금 밖에서 한 건씩 저장해 일시정지·취소가 최대 5초 안에 멈춥니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
@@ -236,7 +236,7 @@
         <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-planned">P2</span></header><p><b>입력</b> 질문<br><b>출력</b> 출처가 달린 답변, 근거가 없으면 "모름"</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> "메일 등재됨", AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
-        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 등재 규칙, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(최신순 물결 적재·첫 200통 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간, 일시정지·재개·실패 재시도), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-progress">P0~</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 초기 구축 마법사, 검색, 질문, 토픽, 판단함, 등재 규칙, 초안함, 할 일, 설정<br><b>지금</b> 초기 구축 마법사(최신순 물결 적재·첫 200통 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간, 일시정지·재개·실패 재시도·이번 실행 취소(화면 안 확인·취소 대기 안내·취소됨 표시·검색 준비 전 취소하면 다시 시작)), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
       </div>
     </section>
 

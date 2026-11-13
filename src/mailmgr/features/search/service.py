@@ -12,7 +12,7 @@ from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
 
-from mailmgr.core.embedding import DIMENSION, Embedding, ModelMismatch
+from mailmgr.core.embedding import BATCH_SIZE, DIMENSION, Embedding, ModelMismatch
 from mailmgr.core.events import (
     ATTACHMENT_TEXT_READY,
     MAIL_INTERPRETED,
@@ -22,7 +22,8 @@ from mailmgr.core.events import (
     mark_done,
     unfinished,
 )
-from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease
+from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease, call_with_stop
+from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import now_utc
 from mailmgr.features.search.adapters.kiwi import default_tokenizer
@@ -480,9 +481,12 @@ class IndexJob:
         lease: GpuLease,
         tokenize: Callable[[str], str] | None = None,
         batch_size: int = 50,
+        embed_slice: int = BATCH_SIZE,
     ) -> None:
-        if batch_size < 1:
+        if batch_size < 1 or embed_slice < 1:
             raise ValueError("묶음 크기는 양수여야 한다")
+        # 임베딩은 GPU에서 1초 안팎인 작은 묶음으로 나눠 사이마다 멈춤 요청을 확인한다.
+        self.embed_slice = embed_slice
         self.embedding, self.mail_state, self.pin_model = embedding, mail_state, pin_model
         self.lease, self.tokenize, self.batch_size = lease, tokenize or default_tokenizer(), batch_size
         # 실행 중 원천은 고정된다. 완료·실패·일시정지 뒤에는 목록을 버린다.
@@ -509,6 +513,7 @@ class IndexJob:
         if mail_ids is not None and file_keys is None:
             query += " WHERE mail_id IN (" + ",".join("?" for _ in mail_ids) + ")"
             args = tuple(mail_ids)
+        selected: list[tuple[int, str]] = []
         for row in conn.execute(query + " ORDER BY mail_id", args):
             mid = int(row[0])
             if (
@@ -523,7 +528,10 @@ class IndexJob:
             state = self.mail_state(conn, mid)
             if state not in ELIGIBLE:
                 continue
-            state = str(state)
+            selected.append((mid, str(state)))
+        for index, (mid, state) in enumerate(selected):
+            if index % 64 == 0:
+                self._prime_source_inputs(conn, [item[0] for item in selected[index : index + 64]])
             source, values = _mail_source(conn, mid, state, self.embedding.count_tokens, cache, names)
             if source is None:
                 continue
@@ -542,8 +550,68 @@ class IndexJob:
             result[owner] = _file_source(value, state, self.embedding.count_tokens)
         return result
 
+    def _prime_source_inputs(self, conn: sqlite3.Connection, ids: list[int]) -> None:
+        """원격 어댑터가 있으면 실행 목록의 공통 입력을 묶어 보내 최근 결과 캐시를 채운다."""
+        count_batch = getattr(self.embedding, "count_tokens_batch", None)
+        analyze_batch = getattr(default_tokenizer(), "analyze_batch", None)
+        if not callable(count_batch) and not callable(analyze_batch):
+            return
+        words: list[str] = []
+        counts: list[str] = []
+        marks = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            "SELECT m.subject,b.new_body_md,b.signature_md,t.title,mi.summary FROM mail m"  # noqa: S608
+            " JOIN mail_body b ON b.mail_id=m.id"
+            " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
+            " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done'"
+            f" WHERE m.id IN ({marks}) ORDER BY m.id",
+            ids,
+        )
+        for row in rows:
+            body = source_text("mail_body", row["new_body_md"], signature=row["signature_md"])
+            plain = plain_text(without_signature(row["new_body_md"], row["signature_md"]))
+            words.extend((row["subject"] or "", plain))
+            prefix = "\n".join(
+                text.strip()
+                for text in (
+                    clean_text(row["title"] or row["subject"] or ""),
+                    clean_text(row["summary"] or ""),
+                )
+                if text.strip()
+            )
+            counts.extend((body, prefix))
+        if callable(analyze_batch):
+            analyze_batch(list(dict.fromkeys(text for text in words if len(text) <= 20000)))
+        if callable(count_batch):
+            count_batch(list(dict.fromkeys(text for text in counts if len(text) <= 20000)))
+
+    def _preload(self, *, weights: bool) -> None:
+        """끊을 수 없는 모델 불러오기를 보조 스레드에서 하고, 멈춤 요청이 오면 기다리지 않고 바로 멈춘다.
+
+        불러오기는 버리지 않는다(보조 스레드가 끝까지 읽어 두고 재개 때 쓴다). 그래서 항목 끊기와 달리
+        유예 시간을 두지 않는다. 재시작 직후 불러오기는 토크나이저 약 4초, Kiwi 약 2초,
+        가중치 약 6초가 걸린다.
+        """
+        preload = getattr(self.embedding, "preload", None)  # 선택: 미리 불러올 것이 없는 임베딩도 있다.
+        preload_query = getattr(self.embedding, "preload_query", None)
+
+        def load() -> None:
+            if not weights:
+                # 실행 목록의 키워드 분석기(Kiwi)도 처음 준비에 약 2초가 걸린다.
+                default_tokenizer().preload()
+                # 색인이 GPU 모델을 쓰는 동안 검색은 CPU 사본을 쓴다. 첫 검색이 사본 불러오기(약 4초)를
+                # 기다리지 않게 색인을 시작할 때 미리 불러 둔다.
+                if preload_query is not None:
+                    preload_query()
+            if preload is not None:
+                preload(weights=weights)
+
+        call_with_stop(load, self.lease.stop_requested, grace=0)
+
     def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
         if self._plan is None:
+            # 실행 목록을 만들며 토큰을 세므로 토크나이저를 먼저 불러온다.
+            self._preload(weights=False)
             self._plan = (
                 self._scoped_changes(ctx.conn, set(ctx.params["mail_ids"]))
                 if "mail_ids" in ctx.params
@@ -556,8 +624,16 @@ class IndexJob:
         ]
         texts = [text for source in writes for text in source.texts]
         if texts:
+            # 가중치는 GPU 자리를 잡기 전에 CPU로 읽어 둔다. 자리를 잡은 뒤 GPU로 옮기기는 1초 안팎이다.
+            self._preload(weights=True)
             self.lease.acquire("embedding")
-        self._prepared_vectors = self.embedding.encode_documents(texts) if texts else []
+        vectors: list[list[float]] = []
+        for at in range(0, len(texts), self.embed_slice):
+            # 멈춤 요청이 있으면 이 묶음의 결과를 쓰지 않고 멈춘다. 재개하면 이 묶음부터 다시 한다.
+            if self.lease.stop_requested():
+                raise GpuInterrupted()
+            vectors.extend(self.embedding.encode_documents(texts[at : at + self.embed_slice]))
+        self._prepared_vectors = vectors
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)

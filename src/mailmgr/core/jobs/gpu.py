@@ -14,8 +14,20 @@ GpuUser = Literal["ollama", "embedding", "reranker"]
 
 @dataclass(frozen=True)
 class GpuMemory:
+    """측정 어댑터가 보는 사실. Ollama가 보고하는 크기는 믿지 않고(0.40은 4.7GB를 0.33GB로 보고) 이름만 쓴다.
+
+    model_loaded: 쓰려는 Ollama 모델이 이미 올라가 있다(같은 모델을 다시 쓰므로 더 필요한 메모리가 없다).
+    reclaimable: 이 앱이 내릴 수 있는 다른 Ollama 모델이 올라가 있다(내린 뒤 빈 메모리를 다시 잰다).
+    """
+
     required_gb: float
     available_gb: float
+    model_loaded: bool = False
+    reclaimable: bool = False
+
+    @property
+    def enough(self) -> bool:
+        return self.model_loaded or self.required_gb + 1 <= self.available_gb
 
 
 class GpuInterrupted(BaseException):
@@ -38,8 +50,11 @@ class GpuLease:
         checker: MemoryChecker | None = None,
         wait: Callable[[float], None] = sleep,
         poll_seconds: float = 0.25,
+        reclaim: Callable[[], None] | None = None,
     ) -> None:
         self._unloaders = dict(unloaders)
+        # 다른 Ollama 모델을 내리고 내려갈 때까지 짧게 확인한다. 기다리는 적재 경로에서만 부른다.
+        self._reclaim = reclaim
         self.lock = RLock()
         self.owner: GpuUser | None = None
         self._foreground = False
@@ -54,6 +69,10 @@ class GpuLease:
 
     def configure_wait(self, *, timeout: float, stop_requested: Callable[[], bool]) -> None:
         self._timeout, self._stop_requested = timeout, stop_requested
+
+    def stop_requested(self) -> bool:
+        """긴 계산이 항목 사이에 멈춤 요청을 확인할 수 있게 같은 수단을 열어 준다."""
+        return self._stop_requested()
 
     def forget_model(self, user: GpuUser) -> None:
         """기능이 같은 사용자 안에서 모델을 직접 내린 경우 다음 적재 전에 다시 확인한다."""
@@ -96,15 +115,23 @@ class GpuLease:
             return True
         started = self._clock()
         check_at = started
+        reclaimed = False
         try:
             while self.checker is not None:
                 if wait and self._stop_requested():
                     raise GpuInterrupted()
                 memory = self.checker(user, model)
-                if memory is None or memory.required_gb + 1 <= memory.available_gb:
+                if memory is None or memory.enough:
                     break
                 if not wait:
+                    # 질의 경로는 모델을 내려 적재·다른 질의를 방해하지 않는다.
                     return False
+                if memory.reclaimable and self._reclaim is not None and not reclaimed:
+                    # Ollama가 스스로 내리는 5분(keep_alive)을 기다리지 않고 회수한 뒤 바로 다시 잰다.
+                    reclaimed = True
+                    self._reclaim()
+                    continue
+                reclaimed = False
                 self.waiting = {
                     "required_gb": memory.required_gb + 1,
                     "available_gb": memory.available_gb,

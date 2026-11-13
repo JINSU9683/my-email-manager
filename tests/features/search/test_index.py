@@ -314,9 +314,9 @@ def test_gpu_batch_limit_and_readonly_store_extension(store: Store) -> None:
     fake = FakeEmbedding()
     runner, _ = indexer(store, fake)
     run_index(runner)
-    # 묶음의 청크를 한 번에 넘기고, GPU 묶음(16) 나누기는 임베딩 어댑터가 한다.
+    # 묶음의 청크를 GPU 묶음(16)씩 나눠 넘기고 사이마다 멈춤 요청을 확인한다.
     # 9,000토큰을 500토큰 창·50토큰 겹침으로 나누면 20개다.
-    assert [len(call) for call in fake.calls] == [20]
+    assert [len(call) for call in fake.calls] == [16, 4]
     with store.reader() as reader:
         assert reader.execute("SELECT count(*) FROM chunk_vec").fetchone()[0] == 20
         with pytest.raises(Exception, match="not authorized"):

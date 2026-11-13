@@ -26,8 +26,8 @@ from mailmgr.core.events import (
     unfinished,
     unfinished_ids,
 )
-from mailmgr.core.jobs import BatchContext, BatchResult
-from mailmgr.core.llm import DataClass, LlmGateway
+from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, call_with_stop
+from mailmgr.core.llm import DataClass, LlmGateway, LlmResult
 from mailmgr.core.store import now_utc
 from mailmgr.features.triage.domain.rules import (
     REUSE_CONFIDENCE,
@@ -53,18 +53,30 @@ EXPIRE_AFTER = timedelta(days=7)
 
 # LLM 호출: (연결, 메일 정보) → (응답 글, 실행 기록 번호). 시험에서는 가짜로 바꾼다.
 Classifier = Callable[[sqlite3.Connection, MailFacts], tuple[str, int | None]]
+# 쓰기 트랜잭션 안에서 미리 받은 응답을 저장한다: (쓰기 연결) → (응답 글, 실행 기록 번호).
+SaveReply = Callable[[sqlite3.Connection], tuple[str, int | None]]
+LLM_FAILED_REPLY = '{"state":"indexed","confidence":0,"reason":"LLM failed"}'
 
 
-def gateway_classifier(
-    gateway: LlmGateway,
-    acquire: Callable[[], None] | None = None,
-    *,
-    loaded: Callable[[sqlite3.Connection], None] | None = None,
-) -> Classifier:
-    def classify(conn: sqlite3.Connection, facts: MailFacts) -> tuple[str, int | None]:
-        if acquire:
-            acquire()
-        res = gateway.invoke(
+class GatewayClassifier:
+    """게이트웨이로 부르는 분류기.
+
+    바로 부르면(판단 응답의 다시 판정 등) 지금처럼 한 번에 처리한다. 등재 판정 작업은 `begin`으로 나눠
+    GPU 자리 잡기(작업 스레드)·모델 호출(보조 스레드, DB 없음)·실행 기록 저장(쓰기 트랜잭션)을 따로 한다.
+    """
+
+    def __init__(
+        self,
+        gateway: LlmGateway,
+        acquire: Callable[[], None] | None = None,
+        loaded: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
+        self.gateway, self.acquire, self.loaded = gateway, acquire, loaded
+
+    def __call__(self, conn: sqlite3.Connection, facts: MailFacts) -> tuple[str, int | None]:
+        if self.acquire:
+            self.acquire()
+        res = self.gateway.invoke(
             conn,
             LLM_STAGE,
             [HumanMessage(llm_prompt(facts))],
@@ -72,14 +84,73 @@ def gateway_classifier(
             validate=parse_llm_reply,
             fit=lambda limit: [HumanMessage(llm_prompt(facts, limit))],
         )
-        if loaded:
-            loaded(conn)
-        text = (
-            res.text if res.status == "done" else '{"state":"indexed","confidence":0,"reason":"LLM failed"}'
-        )
-        return text, res.ai_run_id
+        return self._reply(conn, res)
 
-    return classify
+    def begin(self, facts: MailFacts) -> Callable[[], SaveReply]:
+        """작업 스레드에서 GPU 자리를 잡고 호출을 준비한다. 돌려준 함수가 모델을 부른다."""
+        if self.acquire:
+            self.acquire()
+        call = self.gateway.prepare(
+            LLM_STAGE,
+            [HumanMessage(llm_prompt(facts))],
+            DataClass.COMPANY_MAIL,
+            validate=parse_llm_reply,
+            fit=lambda limit: [HumanMessage(llm_prompt(facts, limit))],
+        )
+
+        def work() -> SaveReply:
+            detached = call.run_detached()
+            return lambda conn: self._reply(conn, detached.save(conn))
+
+        return work
+
+    def _reply(self, conn: sqlite3.Connection, res: LlmResult) -> tuple[str, int | None]:
+        if self.loaded:
+            self.loaded(conn)
+        return (res.text if res.status == "done" else LLM_FAILED_REPLY), res.ai_run_id
+
+
+def gateway_classifier(
+    gateway: LlmGateway,
+    acquire: Callable[[], None] | None = None,
+    *,
+    loaded: Callable[[sqlite3.Connection], None] | None = None,
+) -> GatewayClassifier:
+    return GatewayClassifier(gateway, acquire, loaded)
+
+
+def _begin(classify: Classifier, facts: MailFacts, conn: sqlite3.Connection) -> Callable[[], SaveReply]:
+    """모델 호출을 쓰기 트랜잭션 밖에서 할 함수로 만든다. 예외는 저장 때(항목 격리 안에서) 다시 낸다."""
+    work: Callable[[], SaveReply]
+    try:
+        work = (
+            classify.begin(facts)
+            if isinstance(classify, GatewayClassifier)
+            else partial(_plain_reply, classify, conn, facts)
+        )
+    except Exception as exc:
+        work = partial(_failing, exc)
+
+    def guarded() -> SaveReply:
+        try:
+            return work()
+        except Exception as exc:
+            return partial(_raise, exc)
+
+    return guarded
+
+
+def _plain_reply(classify: Classifier, conn: sqlite3.Connection, facts: MailFacts) -> SaveReply:
+    reply = classify(conn, facts)
+    return lambda _conn: reply
+
+
+def _failing(error: Exception) -> SaveReply:
+    return partial(_raise, error)
+
+
+def _raise(error: Exception, _conn: sqlite3.Connection) -> tuple[str, int | None]:
+    raise error
 
 
 def current_state(conn: sqlite3.Connection, mail_id: int) -> str | None:
@@ -110,6 +181,8 @@ class Triager:
         self._owners: set[str] | None = None
         self._templates: dict[tuple[str, str], set[int]] | None = None
         self._user_rules: list[UserRule] | None = None
+        # 쓰기 트랜잭션 밖에서 미리 받은 LLM 응답: 메일 번호 → (그때의 메일 정보, 저장 함수)
+        self.prepared: dict[int, tuple[MailFacts, SaveReply]] = {}
 
     # --- 사실 읽기 -------------------------------------------------------------------------
     def owners(self) -> set[str]:
@@ -267,28 +340,53 @@ class Triager:
             conversation=self._conversation(thread_id),
         )
 
-    def _triage_mail(self, mail: sqlite3.Row, thread_id: int | None, *, reapply: bool = False) -> None:
+    def _plan(
+        self, mail: sqlite3.Row, thread_id: int | None, *, reapply: bool
+    ) -> tuple[MailFacts, Decision | None, sqlite3.Row | None] | None:
+        """LLM 없이 정할 수 있는 만큼 정한다. None이면 건너뛰고, 판정이 None이면 LLM에 묻는다."""
         mail_id = int(mail["id"])
         source = self.conn.execute("SELECT source FROM mail_status WHERE mail_id=?", (mail_id,)).fetchone()
         if source and source[0] in ("user", "decision"):
-            return
+            return None
         facts = self._facts(mail)
         decision = self._automatic_decision(mail, thread_id, facts)
         latest = self._latest(mail_id)
         if decision is None:
             if not reapply and latest is not None and latest["decided_by"] == "thread_inherit":
-                return  # 기존 정규화 경로의 대화 상속 보호를 유지한다.
-            decision = (
-                self._historical_llm_decision(mail_id) or self._reuse_llm(mail) or self._ask_llm(mail, facts)
-            )
-        self._record(mail_id, decision, latest)
+                return None  # 기존 정규화 경로의 대화 상속 보호를 유지한다.
+            decision = self._historical_llm_decision(mail_id) or self._reuse_llm(mail)
+        return facts, decision, latest
+
+    def pending_llm(self, mail_id: int, *, reapply: bool = False) -> MailFacts | None:
+        """지금 판정하면 LLM을 부를 메일이면 그 메일 정보. 쓰지 않으므로 읽기 연결에서 불러도 된다."""
+        if self.classify is None:
+            return None
+        mail = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mail_id,)).fetchone()
+        if mail is None or mail["is_restored"]:
+            return None
+        plan = self._plan(mail, self._thread_of(mail_id), reapply=reapply)
+        return plan[0] if plan is not None and plan[1] is None else None
+
+    def _triage_mail(self, mail: sqlite3.Row, thread_id: int | None, *, reapply: bool = False) -> None:
+        plan = self._plan(mail, thread_id, reapply=reapply)
+        if plan is None:
+            return
+        facts, decision, latest = plan
+        if decision is None:
+            decision = self._ask_llm(mail, facts)
+        self._record(int(mail["id"]), decision, latest)
         if decision.ask:
             self._open_request(mail, decision)
 
     def _ask_llm(self, mail: sqlite3.Row, facts: MailFacts) -> Decision:
         if self.classify is None:
             return Decision("indexed", "default", "llm_unavailable")
-        text, run_id = self.classify(self.conn, facts)
+        ready = self.prepared.pop(int(mail["id"]), None)
+        if ready is not None and ready[0] == facts:
+            text, run_id = ready[1](self.conn)
+        else:
+            # 미리 받은 응답이 없거나 그 뒤 메일 정보가 바뀌었으면 지금 부른다(드문 경쟁).
+            text, run_id = self.classify(self.conn, facts)
         d = llm_decision(parse_llm_reply(text))
         return d if run_id is None else _with_run(d, run_id)
 
@@ -643,16 +741,28 @@ def triage_pending() -> tuple[str, tuple[Any, ...]]:
 
 
 class TriageJob:
-    """`mail.normalized`를 받아 판정한다. 이벤트 커서와 판정을 한 트랜잭션에 저장한다."""
+    """`mail.normalized`를 받아 판정한다. 메일 한 통마다 판정과 진행 위치를 한 트랜잭션에 저장한다.
+
+    LLM 호출은 쓰기 트랜잭션 밖(`prepare_batch`)에서 하고 저장 때 응답과 실행 기록만 쓴다. 호출을 기다리는
+    동안 멈춤 요청을 확인하고, 요청 뒤 `stop_grace`초 안에 끝나지 않으면 응답을 버린 채 멈춘다(그 메일은
+    쓰지 않으며 실패로 세지 않고, 재개하면 그 메일부터 다시 한다).
+    """
 
     kind = TRIAGE
 
     def __init__(
-        self, classify: Classifier | None, batch_size: int = 20, *, config: ConfigStore | None = None
+        self,
+        classify: Classifier | None,
+        batch_size: int = 20,
+        *,
+        config: ConfigStore | None = None,
+        stop_grace: float = STOP_GRACE_SECONDS,
     ) -> None:
         self.config = config or default_config_store()
         self.classify = classify
-        self.batch_size = batch_size  # LLM 호출이 있어 정규화보다 작게 묶는다
+        # 사건 경로에서 한 번에 훑는 사건 수. 판정·저장은 늘 메일 한 통씩 한다.
+        self.batch_size = batch_size
+        self.stop_grace = stop_grace
         self._triager: Triager | None = None
 
     def finish(self) -> None:
@@ -663,48 +773,67 @@ class TriageJob:
         # 묶음마다 전체 메일·사본에서 다시 구하면 메일 수의 제곱으로 느려진다.
         if self._triager is None:
             self._triager = Triager(conn, self.classify, self.config)
+        self._triager.conn = conn
         self._triager._user_rules = load_rules(self.config)
         return self._triager
 
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
+        """다음 메일이 LLM 판정이 필요한지 읽기 연결에서 보고, 필요하면 트랜잭션 밖에서 미리 부른다."""
+        t = self._handler(ctx.conn)
+        t.prepared.clear()
+        if self.classify is None:
+            return
+        picked = self._pick(ctx, cursor)
+        if picked is None:
+            return
+        mid, reapply = picked
+        facts = t.pending_llm(mid, reapply=reapply)
+        if facts is None:
+            return
+        work = _begin(self.classify, facts, ctx.conn)
+        t.prepared[mid] = (facts, call_with_stop(work, ctx.stop_requested, grace=self.stop_grace))
+
+    def _pick(self, ctx: BatchContext, cursor: Any | None) -> tuple[int, bool] | None:
+        """run_batch가 이번에 판정할 메일과 reapply 여부. 두 단계가 같은 규칙으로 고른다."""
+        if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
+            ids = unfinished_ids(ctx.conn, triage_pending(), ctx.params["mail_ids"], 1)
+            return (ids[0], False) if ids else None
+        if ctx.params.get("retry_failed"):
+            refs = ctx.failed_items("triage", str(cursor or ""), 1)
+            return (int(refs[0].split(":")[1]), bool(ctx.params.get("reapply"))) if refs else None
+        if ctx.params.get("reapply"):
+            rows = self._reapply_rows(ctx.conn, self._reapply_progress(ctx.conn, cursor))
+            return (int(rows[0]["id"]), True) if rows else None
+        mid, _, _ = self._next_event(ctx.conn)
+        return (mid, False) if mid is not None else None
+
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        t = self._handler(ctx.conn)
+        try:
+            return self._run_one(ctx, cursor, t)
+        finally:
+            t.prepared.clear()
+
+    def _run_one(self, ctx: BatchContext, cursor: Any | None, t: Triager) -> BatchResult:
         if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
             ids = ctx.params["mail_ids"]
-            targets = unfinished_ids(ctx.conn, triage_pending(), ids, self.batch_size)
-            triager = self._handler(ctx.conn)
+            targets = unfinished_ids(ctx.conn, triage_pending(), ids, 1)
             for mid in targets:
-                if ctx.isolate("triage", f"mail:{mid}", partial(_triage, triager, mid)) is None:
-                    record_failure_default(ctx.conn, mid)
+                _triage_item(ctx, t, f"mail:{mid}", mid)
             mark_done(ctx.conn, TRIAGE, targets, {MAIL_NORMALIZED})
             remaining = len(unfinished_ids(ctx.conn, triage_pending(), ids))
             return BatchResult(None, len(targets), remaining == 0, remaining=remaining)
         if ctx.params.get("retry_failed"):
-            refs = ctx.failed_items("triage", str(cursor or ""), self.batch_size)
-            triager = self._handler(ctx.conn)
+            refs = ctx.failed_items("triage", str(cursor or ""), 1)
             for ref in refs:
-                mid = int(ref.split(":")[1])
-                if (
-                    ctx.isolate(
-                        "triage", ref, partial(_triage, triager, mid, bool(ctx.params.get("reapply")))
-                    )
-                    is None
-                ):
-                    record_failure_default(ctx.conn, mid)
+                _triage_item(ctx, t, ref, int(ref.split(":")[1]), bool(ctx.params.get("reapply")))
             after = refs[-1] if refs else str(cursor or "")
             return BatchResult(after, len(refs), not refs, remaining=ctx.failed_count("triage", after))
         if ctx.params.get("reapply"):
-            progress = cursor or {
-                "max_id": ctx.conn.execute("SELECT COALESCE(MAX(id),0) FROM mail").fetchone()[0]
-            }
-            rows = ctx.conn.execute(
-                "SELECT m.id,COALESCE(m.sent_at,'') AS sent"
-                + REAPPLY_SCOPE
-                + " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC LIMIT ?",
-                (*self._reapply_args(progress), self.batch_size),
-            ).fetchall()
-            t = self._handler(ctx.conn)
+            progress = self._reapply_progress(ctx.conn, cursor)
+            rows = self._reapply_rows(ctx.conn, progress)
             for row in rows:
-                if ctx.isolate("triage", f"mail:{row['id']}", partial(_triage, t, row["id"], True)) is None:
-                    record_failure_default(ctx.conn, row["id"])
+                _triage_item(ctx, t, f"mail:{row['id']}", int(row["id"]), True)
             if rows:
                 progress["after"] = [rows[-1]["sent"], rows[-1]["id"]]
             remaining = int(
@@ -714,33 +843,48 @@ class TriageJob:
             )
             return BatchResult(progress, len(rows), not rows, remaining=remaining)
         before = cursor_of(ctx.conn, SUBSCRIBER)
-        page = fetch(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
-        t = self._handler(ctx.conn)
-        seen: set[int] = set()
-        for e in page.events:
-            mid = int(e.payload["mail_id"])
-            if mid in seen:
-                continue
-            seen.add(mid)
-            if not unfinished_ids(ctx.conn, triage_pending(), [mid]):
-                # 정상 사건 경로는 앞선 LLM 실패 기본값을 다시 시도할 수 있다.
-                # 물결은 같은 실패를 끝없이 고르지 않고 명시적 재시도에 남긴다.
-                latest = ctx.conn.execute(
-                    "SELECT rule_id FROM triage_result WHERE mail_id=? ORDER BY id DESC LIMIT 1", (mid,)
-                ).fetchone()
-                if latest is None or latest[0] != "llm_failed":
-                    continue
-            if ctx.isolate("triage", f"mail:{mid}", partial(_triage, t, mid)) is None:
-                record_failure_default(ctx.conn, mid)
-            mark_done(ctx.conn, TRIAGE, [mid], {MAIL_NORMALIZED})
-        if page.scanned_to:
-            advance(ctx.conn, SUBSCRIBER, page.scanned_to)
+        target, upto, consumed = self._next_event(ctx.conn)
+        if target is not None:
+            _triage_item(ctx, t, f"mail:{target}", target)
+            mark_done(ctx.conn, TRIAGE, [target], {MAIL_NORMALIZED})
+        if upto:
+            advance(ctx.conn, SUBSCRIBER, upto)
         return BatchResult(
-            cursor=page.scanned_to,
-            processed=len(page.events),
-            done=page.scanned_to <= before,
+            cursor=upto,
+            processed=consumed,
+            done=target is None and upto <= before,
             remaining=pending_count(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}),
         )
+
+    def _next_event(self, conn: sqlite3.Connection) -> tuple[int | None, int, int]:
+        """(판정할 메일 또는 None, 커서를 옮길 사건 번호, 그때까지 소비한 구독 사건 수)."""
+        page = fetch(conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
+        for consumed, e in enumerate(page.events, 1):
+            mid = int(e.payload["mail_id"])
+            if unfinished_ids(conn, triage_pending(), [mid]):
+                return mid, e.id, consumed
+            # 정상 사건 경로는 앞선 LLM 실패 기본값을 다시 시도할 수 있다.
+            # 물결은 같은 실패를 끝없이 고르지 않고 명시적 재시도에 남긴다.
+            latest = conn.execute(
+                "SELECT rule_id FROM triage_result WHERE mail_id=? ORDER BY id DESC LIMIT 1", (mid,)
+            ).fetchone()
+            if latest is not None and latest[0] == "llm_failed":
+                return mid, e.id, consumed
+        return None, page.scanned_to, len(page.events)
+
+    @staticmethod
+    def _reapply_progress(conn: sqlite3.Connection, cursor: Any | None) -> dict[str, Any]:
+        if cursor:
+            return dict(cursor)
+        return {"max_id": conn.execute("SELECT COALESCE(MAX(id),0) FROM mail").fetchone()[0]}
+
+    def _reapply_rows(self, conn: sqlite3.Connection, progress: dict[str, Any]) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT m.id,COALESCE(m.sent_at,'') AS sent"
+            + REAPPLY_SCOPE
+            + " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC LIMIT 1",
+            self._reapply_args(progress),
+        ).fetchall()
 
     @staticmethod
     def _reapply_args(progress: dict[str, Any]) -> tuple[Any, ...]:
@@ -750,6 +894,11 @@ class TriageJob:
             *(after[0] if after else None for _ in range(3)),
             after[1] if after else None,
         )
+
+
+def _triage_item(ctx: BatchContext, t: Triager, ref: str, mail_id: int, reapply: bool = False) -> None:
+    if ctx.isolate("triage", ref, partial(_triage, t, mail_id, reapply)) is None:
+        record_failure_default(ctx.conn, mail_id)
 
 
 def _triage(t: Triager, mail_id: int, reapply: bool = False) -> bool:

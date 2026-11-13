@@ -10,6 +10,43 @@ import pytest
 from mailmgr.core.embedding import LocalEmbedding
 
 
+@pytest.mark.parametrize("kind", ["embedding", "reranker"])
+def test_unload_collects_model_cycles_before_emptying_cuda_cache(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    import gc
+    import weakref
+
+    from mailmgr.features.search.adapters.reranker import LocalReranker
+
+    model = LocalEmbedding() if kind == "embedding" else LocalReranker()
+
+    class CyclicWeights:
+        def __init__(self):
+            self.cycle = self
+
+    weights = CyclicWeights()
+    reference = weakref.ref(weights)
+    model._model = weights
+    del weights
+    original_collect = gc.collect
+    calls = []
+
+    def collect():
+        assert model._model is None
+        calls.append("collect")
+        return original_collect()
+
+    def empty_cache():
+        assert reference() is None, "CUDA 캐시 반환 전에 가중치 순환 참조가 남았다"
+        calls.append("empty_cache")
+
+    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(empty_cache=empty_cache)))
+    model.unload()
+    assert calls == ["collect", "empty_cache"]
+
+
 class FakeModel:
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -36,6 +73,7 @@ def test_query_reuses_gpu_model_and_uses_cpu_copy_after_unload(monkeypatch: pyte
     model.unload()
     assert len(model.encode_query("second")) == 1024
     assert loaded[0]["device"] == "cpu"
+    assert loaded[0]["model_kwargs"] == {"attn_implementation": "sdpa", "torch_dtype": "float32"}
     model.encode_query("third")
     assert len(loaded) == 1
 

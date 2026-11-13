@@ -18,13 +18,23 @@ from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
 from mailmgr.core.jobs.gpu import GpuInterrupted
+from mailmgr.core.jobs.interrupt import JobInterrupted, NeedsPreparation, background_work
 from mailmgr.core.store.db import Store, now_utc, savepoint
 
 T = TypeVar("T")
 
+# 한 묶음이 트랜잭션 밖 계산을 요청할 수 있는 최대 횟수(스캔 문서의 쪽마다 한 번 등).
+MAX_PREPARATIONS = 10_000
+
+
+def _never() -> bool:
+    return False
+
+
 FAILED_ITEMS = (
     " FROM job_failure f JOIN job j ON j.id=f.job_id"
     " WHERE j.kind=(SELECT kind FROM job WHERE id=?) AND f.stage=? AND f.resolved=0"
+    " AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0"
     " AND f.item_ref>? AND (? IS NULL OR f.job_id=?)"
 )
 
@@ -47,13 +57,23 @@ class BatchResult:
 
 
 class BatchContext:
-    """run_batch는 쓰기 트랜잭션, 선택적 prepare_batch는 별도 읽기 연결을 받는다."""
+    """run_batch는 쓰기 트랜잭션, 선택적 prepare_batch는 별도 읽기 연결을 받는다.
 
-    def __init__(self, conn: sqlite3.Connection, job_id: int, params: Mapping[str, Any]) -> None:
+    stop_requested는 prepare_batch가 오래 걸리는 호출을 기다리는 동안 멈춤 요청을 확인할 때 쓴다.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        params: Mapping[str, Any],
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
         self.conn = conn
         self.job_id = job_id
         self.params = params
         self.failures = 0
+        self.stop_requested: Callable[[], bool] = stop_requested or (lambda: False)
 
     def isolate(self, stage: str, item_ref: str, fn: Callable[[], T]) -> T | None:
         """항목 하나를 처리한다. 예외가 나면 그 항목의 쓰기만 되돌리고 실패 목록에 남긴 뒤 None을 돌려준다."""
@@ -163,9 +183,12 @@ class JobRunner:
         job = self._load(job_id)
         if job["state"] == JobState.DONE:
             return JobState.DONE
+        if json.loads(job["params"]).get("cancelled"):
+            return JobState.FAILED
         handler = self.handlers[job["kind"]]
         try:
-            return self._run(job_id, handler, max_batches, stop_requested)
+            with background_work(stop_requested):
+                return self._run(job_id, handler, max_batches, stop_requested)
         finally:
             finish = getattr(handler, "finish", None)
             if finish is not None:
@@ -185,7 +208,7 @@ class JobRunner:
                 " started_at = COALESCE(started_at, ?) WHERE id = ?",
                 (JobState.RUNNING, now_utc(), job_id),
             )
-        batches = 0
+        batches = preparations = 0
         while True:
             if max_batches is not None and batches >= max_batches:
                 return JobState.RUNNING
@@ -199,17 +222,27 @@ class JobRunner:
                     # 파일 열기·모델 추론은 쓰기 트랜잭션 전에 한다. 결과와 체크포인트만 함께 저장한다.
                     with closing(self.store.reader()) as reader:
                         reader.execute("BEGIN")
-                        prepare(BatchContext(reader, job_id, params), cursor)
+                        prepare(BatchContext(reader, job_id, params, stop_requested), cursor)
                     if stop_requested and stop_requested():
                         raise GpuInterrupted()
-                with self.store.batch() as conn:
-                    ctx = BatchContext(conn, job_id, params)
-                    result = handler.run_batch(ctx, cursor)
-                    self._save_progress(conn, job_id, result)
-            except GpuInterrupted as exc:
+                try:
+                    with self.store.batch() as conn:
+                        ctx = BatchContext(conn, job_id, params, stop_requested)
+                        result = handler.run_batch(ctx, cursor)
+                        self._save_progress(conn, job_id, result)
+                except NeedsPreparation as need:
+                    # 묶음은 되돌려졌다. LLM 호출·GPU 자리 대기를 트랜잭션 밖에서 하고 같은 묶음을 다시 돈다.
+                    preparations += 1
+                    if preparations > MAX_PREPARATIONS:
+                        raise RuntimeError("묶음이 밖에서 할 계산을 끝없이 요청했다") from None
+                    need.work(stop_requested or _never)
+                    continue
+                preparations = 0
+            except (GpuInterrupted, JobInterrupted) as exc:
                 with self.store.batch() as conn:
                     conn.execute(
-                        "UPDATE job SET state=?,pause_requested=0,error=? WHERE id=?",
+                        "UPDATE job SET state=?,pause_requested=0,error=? WHERE id=?"
+                        " AND COALESCE(json_extract(params,'$.cancelled'),0)=0",
                         (JobState.PAUSED, exc.reason, job_id),
                     )
                 return JobState.PAUSED
@@ -241,7 +274,11 @@ class JobRunner:
 
     def _set_state(self, job_id: int, state: JobState) -> None:
         with self.store.batch() as conn:
-            conn.execute("UPDATE job SET state = ?, pause_requested = 0 WHERE id = ?", (state, job_id))
+            conn.execute(
+                "UPDATE job SET state = ?, pause_requested = 0 WHERE id = ?"
+                " AND COALESCE(json_extract(params,'$.cancelled'),0)=0",
+                (state, job_id),
+            )
 
     @staticmethod
     def _cursor(conn: sqlite3.Connection, job_id: int) -> Any | None:

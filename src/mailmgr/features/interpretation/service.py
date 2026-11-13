@@ -9,13 +9,14 @@ import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import MAIL_INTERPRETED, publish
-from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, LlmUnavailable
 from mailmgr.core.llm.gateway import NO_LIMIT, InvalidResponse
 from mailmgr.core.store import BlobStore, now_utc
@@ -48,22 +49,64 @@ def _validate_vision(text: str) -> None:
         raise InvalidResponse("비전 거부", refused=True) from exc
 
 
-def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) -> LlmResult:
+def vision_messages(png: bytes) -> list[BaseMessage]:
     url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    return [
+        HumanMessage(
+            content=[
+                {"type": "text", "text": "이미지 자료"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]
+        )
+    ]
+
+
+def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) -> LlmResult:
     return gateway.invoke(
-        conn,
-        VISION_STAGE,
-        [
-            HumanMessage(
-                content=[
-                    {"type": "text", "text": "이미지 자료"},
-                    {"type": "image_url", "image_url": {"url": url}},
-                ]
-            )
-        ],
-        DataClass.COMPANY_MAIL,
-        validate=_validate_vision,
+        conn, VISION_STAGE, vision_messages(png), DataClass.COMPANY_MAIL, validate=_validate_vision
     )
+
+
+def _digest(messages: Sequence[BaseMessage]) -> str:
+    payload = json.dumps([m.content for m in messages], ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+class _Writes:
+    """트랜잭션 밖에서 부른 모델 내리기 콜백의 DB 쓰기를 모았다가 트랜잭션 안에서 그대로 실행한다."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+        self.calls.append((sql, tuple(params)))
+
+
+class _OutsideCalls:
+    """해석 작업 공통: LLM 호출·GPU 자리 잡기·이미지 변환을 쓰기 트랜잭션 밖에서 한다(OutsideWork).
+
+    트랜잭션 안 코드는 지금과 같은 순서로 같은 일을 하고, 결과만 밖에서 미리 계산한 것을 받는다.
+    """
+
+    gateway: LlmGateway | None
+    outside: OutsideWork
+
+    def _invoke(
+        self,
+        conn: sqlite3.Connection,
+        stage: str,
+        messages: Sequence[BaseMessage],
+        *,
+        validate: Callable[[str], object] | None = None,
+        fit: Callable[[int], Sequence[BaseMessage]] | None = None,
+    ) -> LlmResult:
+        if self.gateway is None:
+            raise RuntimeError("LLM 연결이 없다")
+        call = self.gateway.prepare(stage, messages, DataClass.COMPANY_MAIL, validate, None, fit)
+        return self.outside.get(("llm", stage, _digest(messages)), call.run_detached).save(conn)
+
+    def _vision(self, conn: sqlite3.Connection, png: bytes) -> LlmResult:
+        return self._invoke(conn, VISION_STAGE, vision_messages(png), validate=_validate_vision)
 
 
 @dataclass(frozen=True)
@@ -151,7 +194,7 @@ def eligible_hashes(conn: sqlite3.Connection, state: MailState) -> set[str]:
     return {ref.blob_hash for mid in mids for ref in mail_files(conn, mid, "")}
 
 
-class FilesJob:
+class FilesJob(_OutsideCalls):
     kind = FILES
 
     def __init__(
@@ -164,12 +207,18 @@ class FilesJob:
         *,
         acquire: Callable[[], None] | None = None,
         acquire_model: Callable[[str], None] | None = None,
+        outside: OutsideWork | None = None,
+        stop_grace: float = STOP_GRACE_SECONDS,
     ) -> None:
         self.blobs, self.mail_state, self.gateway = blobs, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.loaded: str | None = None
         self.acquire = acquire
         self.acquire_model = acquire_model
+        self.outside = outside or OutsideWork(stop_grace)
+
+    def finish(self) -> None:
+        self.outside.clear()
 
     def pending(
         self, conn: sqlite3.Connection, limit: int, mail_ids: Sequence[int] | None = None
@@ -233,16 +282,33 @@ class FilesJob:
         return (result + summaries + scans + descriptions)[:limit]
 
     def _switch(self, conn: sqlite3.Connection, stage: str | None) -> None:
-        if stage is not None:
-            if self.acquire_model:
-                self.acquire_model(stage)
-            elif self.acquire:
-                self.acquire()
+        if stage is None:
+            # 묶음 끝의 모델 내리기는 트랜잭션 안에서 한다(짧은 로컬 요청).
+            if self.loaded and self.release:
+                self.release(conn, self.loaded)
+            self.loaded = None
+            return
+        # GPU 자리 대기와 이전 모델 내리기는 트랜잭션 밖(작업 스레드)에서 하고 그 기록만 여기서 쓴다.
+        writes = self.outside.get(("switch", stage), partial(self._switch_outside, stage), thread=False)
+        for sql, params in writes:
+            conn.execute(sql, params)
+
+    def _switch_outside(self, stage: str) -> list[tuple[str, tuple[Any, ...]]]:
+        if self.acquire_model:
+            self.acquire_model(stage)
+        elif self.acquire:
+            self.acquire()
+        writes = _Writes()
         if self.loaded and self.loaded != stage and self.release:
-            self.release(conn, self.loaded)
+            self.release(writes, self.loaded)  # type: ignore[arg-type]
         self.loaded = stage
+        return writes.calls
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        with self.outside.attempt():
+            return self._run_batch(ctx, cursor)
+
+    def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         seen = list(cursor or []) if ctx.params.get("retry_failed") else []
         if ctx.params.get("retry_failed"):
             eligible = eligible_hashes(ctx.conn, self.mail_state)
@@ -318,7 +384,8 @@ class FilesJob:
         if self.gateway is None:
             return
         self._switch(conn, VISION_STAGE)
-        result = gateway_vision(self.gateway, conn, to_png(self.blobs.read(h)))
+        png = self.outside.get(("png", h), lambda: to_png(self.blobs.read(h)))
+        result = self._vision(conn, png)
         reading = parse_vision_reply(result.text) if result.status == "done" else None
         conn.execute(
             "INSERT INTO image_text (blob_hash, status, text_md, description, model, ai_run_id, attempts,"
@@ -370,11 +437,10 @@ class FilesJob:
             text += f"규칙 추출 상태: {raw['status'] if raw else '이미지 형식 미지원 또는 장식'}. "
             text += "내용은 읽지 못했다."
         self._switch(conn, DESCRIPTION_STAGE)
-        result = self.gateway.invoke(
+        result = self._invoke(
             conn,
             DESCRIPTION_STAGE,
             [HumanMessage(description_prompt(text))],
-            DataClass.COMPANY_MAIL,
             fit=lambda limit: [HumanMessage(description_prompt(text, limit))],
         )
         self._save_attachment(
@@ -407,13 +473,8 @@ class FilesJob:
             text = (reading["text_md"] or "")[: max(0, limit - len(description))]
             return [HumanMessage(json.dumps({"text": text, "description": description}, ensure_ascii=False))]
 
-        result = self.gateway.invoke(
-            conn,
-            IMAGE_SUMMARY_STAGE,
-            summary_input(NO_LIMIT),
-            DataClass.COMPANY_MAIL,
-            validate=validate,
-            fit=summary_input,
+        result = self._invoke(
+            conn, IMAGE_SUMMARY_STAGE, summary_input(NO_LIMIT), validate=validate, fit=summary_input
         )
         conn.execute(
             "INSERT INTO image_summary(blob_hash,status,summary,model,ai_run_id,attempts,created_at)"
@@ -442,8 +503,9 @@ class FilesJob:
         self._switch(conn, VISION_STAGE)
         parts: list[str] = []
         attempts, status, model, run_id = 0, "done", None, None
-        for n, png in enumerate(scan_pages(self.blobs.read(h)), 1):
-            result = gateway_vision(self.gateway, conn, png)
+        pages = self.outside.get(("pages", h), lambda: list(scan_pages(self.blobs.read(h))))
+        for n, png in enumerate(pages, 1):
+            result = self._vision(conn, png)
             model, run_id, status = result.model, result.ai_run_id, result.status
             attempts += result.attempts
             if status != "done":
@@ -558,7 +620,7 @@ def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | No
     return MailInput(mid, state, subject, text, refs, readings, fingerprint)
 
 
-class MailsJob:
+class MailsJob(_OutsideCalls):
     kind = MAILS
 
     def __init__(
@@ -571,11 +633,14 @@ class MailsJob:
         *,
         acquire: Callable[[], None] | None = None,
         acquire_model: Callable[[str], None] | None = None,
+        outside: OutsideWork | None = None,
+        stop_grace: float = STOP_GRACE_SECONDS,
     ) -> None:
         self.root, self.mail_state, self.gateway = root, mail_state, gateway
         self.release, self.batch_size = release, batch_size
         self.acquire = acquire
         self.acquire_model = acquire_model
+        self.outside = outside or OutsideWork(stop_grace)
         self._after = 0
         self._started = False
 
@@ -583,8 +648,13 @@ class MailsJob:
         # 멈춘 동안 앞 번호의 본문·등재 상태가 바뀔 수 있으므로 재개 때는 다시 비교한다.
         self._after = 0
         self._started = False
+        self.outside.clear()
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        with self.outside.attempt():
+            return self._run_batch(ctx, cursor)
+
+    def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         from mailmgr.features.interpretation.okf import InterpretationWriter
 
         writer = InterpretationWriter(ctx.conn, self.root, self.mail_state)
@@ -628,9 +698,15 @@ class MailsJob:
                 seen.append(value.mid)
                 writer.render(value.mid)
                 publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": value.mid})
-        finally:
+        except NeedsPreparation:
+            # 밖에서 모델을 부른 뒤 같은 묶음을 다시 돈다. 그 사이 모델을 내리지 않는다.
+            raise
+        except BaseException:
             if self.release and inputs and self.gateway:
                 self.release(ctx.conn, MAIL_STAGE)
+            raise
+        if self.release and inputs and self.gateway:
+            self.release(ctx.conn, MAIL_STAGE)
         if not inputs:
             writer.indexes()
         self._after = after
@@ -668,10 +744,10 @@ class MailsJob:
         relations: dict[str, str] = {}
         status, model, run_id = "done", None, None
         if self.gateway and (method == "llm" or value.files):
-            if self.acquire_model:
-                self.acquire_model(MAIL_STAGE)
-            elif self.acquire:
-                self.acquire()
+            acquire = partial(self.acquire_model, MAIL_STAGE) if self.acquire_model else self.acquire
+            if acquire:
+                # GPU 자리 대기는 트랜잭션 밖(작업 스레드)에서 한다.
+                self.outside.get(("acquire", MAIL_STAGE), acquire, thread=False)
             data: dict[str, Any] = {
                 "title": value.subject,
                 "body": "",
@@ -694,11 +770,10 @@ class MailsJob:
                 body = value.body[: min(MAIL_BODY_CHARS, room)]
                 return [HumanMessage(json.dumps({**data, "body": body}, ensure_ascii=False))]
 
-            result = self.gateway.invoke(
+            result = self._invoke(
                 conn,
                 MAIL_STAGE,
                 mail_input(NO_LIMIT),
-                DataClass.COMPANY_MAIL,
                 validate=lambda text: parse_mail_reply(text, ids),
                 fit=mail_input,
             )

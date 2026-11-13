@@ -24,9 +24,9 @@ from mailmgr.core.events import (
     unfinished,
     unfinished_ids,
 )
-from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, JobInterrupted, call_with_stop
 from mailmgr.core.store import BlobStore, now_utc
-from mailmgr.features.attachments.adapters.extract import EXTRACTOR_VERSION, extract
+from mailmgr.features.attachments.adapters.extract import EXTRACTOR_VERSION, Extracted, extract
 from mailmgr.features.attachments.adapters.images import image_size
 from mailmgr.features.attachments.adapters.sniff import sniff
 from mailmgr.features.attachments.domain.rules import is_decorative, kind_of
@@ -106,6 +106,38 @@ class Extractor:
         self.blobs = blobs
         self.state = state
         self.users = users
+        # 쓰기 트랜잭션 밖에서 미리 읽은 문서 텍스트: (해시, 파일 이름, MIME) → 추출 결과
+        self.ready: dict[tuple[str, str | None, str | None], Extracted] = {}
+
+    def prepare_mail(
+        self, mail_id: int, stop_requested: Callable[[], bool], grace: float = STOP_GRACE_SECONDS
+    ) -> None:
+        """process_mail이 읽을 문서를 미리 추출한다(읽기 연결). 파일 하나마다 멈춤 요청을 확인한다."""
+        if self.state(self.conn, mail_id) not in ELIGIBLE:
+            return
+        for ref in mail_blobs(self.conn, mail_id):
+            if stop_requested():
+                raise JobInterrupted()
+            key = (ref.blob_hash, ref.filename, ref.mime)
+            if key in self.ready:
+                continue
+            row = self.conn.execute(
+                "SELECT extractor_version FROM attachment_text WHERE blob_hash = ?", (ref.blob_hash,)
+            ).fetchone()
+            if row is not None and int(row[0]) >= EXTRACTOR_VERSION:
+                continue
+            try:
+                data = self.blobs.read(ref.blob_hash)
+                detected = sniff(data, ref.filename)
+                # process_mail과 같은 규칙: 이미지로 읽을 파일은 문서 추출을 하지 않는다.
+                if detected == "image" or (ref.kind == "image" and detected == "unknown"):
+                    continue
+                # 큰 문서 하나가 오래 걸려도 멈춤 요청 뒤 grace초 안에 끊는다(그 메일은 쓰지 않음).
+                self.ready[key] = call_with_stop(
+                    partial(extract, data, ref.filename, ref.mime), stop_requested, grace=grace
+                )
+            except Exception:  # noqa: S112 - 저장 단계가 같은 파일을 다시 읽고 실패를 항목에 기록한다
+                continue
 
     def process_mail(self, mail_id: int) -> int:
         """새로 처리한 해시 수."""
@@ -156,7 +188,9 @@ class Extractor:
         content = data if data is not None else self.blobs.read(ref.blob_hash)
         if sniff(content, ref.filename) == "image":
             return self._image(ref, content)
-        got = extract(content, ref.filename, ref.mime)
+        got = self.ready.pop((ref.blob_hash, ref.filename, ref.mime), None)
+        if got is None:
+            got = extract(content, ref.filename, ref.mime)
         self.conn.execute(
             "INSERT INTO attachment_text (blob_hash, status, text_md, extractor, extractor_version,"
             " created_at, detected_type) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(blob_hash) DO UPDATE SET"
@@ -199,10 +233,18 @@ class ExtractJob:
 
     kind = EXTRACT
 
-    def __init__(self, blobs: BlobStore, mail_state: MailState, batch_size: int = 100) -> None:
+    def __init__(
+        self,
+        blobs: BlobStore,
+        mail_state: MailState,
+        batch_size: int = 100,
+        *,
+        stop_grace: float = STOP_GRACE_SECONDS,
+    ) -> None:
         self.blobs = blobs
         self.mail_state = mail_state
         self.batch_size = batch_size
+        self.stop_grace = stop_grace
         self._extractor: Extractor | None = None
         self._upgrade_done = False
 
@@ -220,9 +262,48 @@ class ExtractJob:
             ):
                 users.setdefault(digest, []).append(mid)
             self._extractor = Extractor(conn, self.blobs, self.mail_state, users=users)
+        self._extractor.conn = conn
         return self._extractor
 
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
+        """이번 묶음 메일의 문서를 쓰기 트랜잭션 밖에서 미리 추출한다. 고르는 규칙은 run_batch와 같다."""
+        extractor = self._handler(ctx.conn)
+        extractor.ready.clear()
+        if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
+            targets = unfinished_ids(ctx.conn, extraction_pending(), ctx.params["mail_ids"], self.batch_size)
+        elif ctx.params.get("retry_failed"):
+            refs = ctx.failed_items("attachments.extract", str(cursor or ""), self.batch_size)
+            targets = [int(ref.split(":")[1]) for ref in refs]
+        else:
+            targets = [] if self._upgrade_done else [int(row[0]) for row in self._upgrades(ctx.conn, cursor)]
+            if not targets:
+                page = fetch(ctx.conn, SUBSCRIBER, {MAIL_TRIAGED}, limit=self.batch_size)
+                targets = [
+                    mid
+                    for mid in dict.fromkeys(int(e.payload["mail_id"]) for e in page.events)
+                    if unfinished_ids(ctx.conn, extraction_pending(), [mid])
+                ]
+        for mid in targets:
+            extractor.prepare_mail(mid, ctx.stop_requested, self.stop_grace)
+
+    def _upgrades(self, conn: sqlite3.Connection, cursor: Any | None) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT DISTINCT a.mail_id" + UPGRADE_SCOPE + " ORDER BY a.mail_id LIMIT ?",
+            (
+                EXTRACTOR_VERSION,
+                int((cursor or {}).get("upgrade", 0)) if isinstance(cursor, dict) else 0,
+                self.batch_size,
+            ),
+        ).fetchall()
+
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        try:
+            return self._run_batch(ctx, cursor)
+        finally:
+            if self._extractor is not None:
+                self._extractor.ready.clear()
+
+    def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         if "mail_ids" in ctx.params and not ctx.params.get("retry_failed"):
             ids = ctx.params["mail_ids"]
             targets = unfinished_ids(ctx.conn, extraction_pending(), ids, self.batch_size)
@@ -244,18 +325,7 @@ class ExtractJob:
                 after, len(refs), not refs, remaining=ctx.failed_count("attachments.extract", after)
             )
         # 이벤트를 이미 지난 이전 판의 결과도 버전 증가 때 다시 검사한다.
-        old = (
-            []
-            if self._upgrade_done
-            else ctx.conn.execute(
-                "SELECT DISTINCT a.mail_id" + UPGRADE_SCOPE + " ORDER BY a.mail_id LIMIT ?",
-                (
-                    EXTRACTOR_VERSION,
-                    int((cursor or {}).get("upgrade", 0)) if isinstance(cursor, dict) else 0,
-                    self.batch_size,
-                ),
-            ).fetchall()
-        )
+        old = [] if self._upgrade_done else self._upgrades(ctx.conn, cursor)
         if old:
             for row in old:
                 ctx.isolate(EXTRACT, f"mail:{row[0]}", partial(self._handler(ctx.conn).process_mail, row[0]))

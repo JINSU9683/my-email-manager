@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
@@ -12,11 +11,11 @@ from contextlib import contextmanager
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from time import perf_counter
-from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mailmgr.app.build.worker import BuildWorker
+from mailmgr.app.log_formatter import SafeFormatter as SafeFormatter
 from mailmgr.core.store import now_utc
 
 logger = logging.getLogger(__name__)
@@ -57,35 +56,6 @@ class OncePerFile(logging.Filter):
             return False
         record._server_file_seen = True
         return True
-
-
-class SafeFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        # 라이브러리 로그의 메시지·인자·exc_text는 신뢰하지 않는다. 소스 줄도 메일을 포함할 수 있다.
-        value: dict[str, Any] = {
-            "time": self.formatTime(record),
-            "level": record.levelname,
-            "logger": record.name,
-            "event": getattr(record, "safe_event", "log"),
-        }
-        for name in ("route", "method", "status", "seconds", "job_id", "build_id", "category", "attempt"):
-            if hasattr(record, name):
-                value[name] = getattr(record, name)
-        if record.exc_info and record.exc_info[0]:
-            value["exception"] = record.exc_info[0].__name__
-            frames = []
-            tb = record.exc_info[2]
-            while tb:
-                frames.append(
-                    {
-                        "file": Path(tb.tb_frame.f_code.co_filename).name,
-                        "function": tb.tb_frame.f_code.co_name,
-                        "line": tb.tb_lineno,
-                    }
-                )
-                tb = tb.tb_next
-            value["stack"] = frames
-        return json.dumps(value, ensure_ascii=False)
 
 
 def server_logging(data_dir: Path) -> tuple[TimedRotatingFileHandler, list[tuple[logging.Logger, int]]]:

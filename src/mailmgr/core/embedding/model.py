@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import sys
 from collections import OrderedDict
 from collections.abc import Sequence
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol
+
+from mailmgr.core.embedding.load_lock import ml_load_lock
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -30,6 +33,10 @@ class Embedding(Protocol):
 
 class ModelMismatch(ValueError):
     """색인에 고정된 모델·차원과 실행 설정이 다르다."""
+
+
+class EmbeddingNotReady(RuntimeError):
+    """준비 전이거나 모델 프로세스가 없어 질의 임베딩을 지금 할 수 없다."""
 
 
 def _normalize(vector: list[float]) -> list[float]:
@@ -56,6 +63,8 @@ class LocalEmbedding:
     def __init__(self, name_or_path: str = DEFAULT_MODEL) -> None:
         self.model_name = name_or_path
         self._model: SentenceTransformer | None = None
+        # 미리 CPU에 읽어 둔 가중치(이름, 모델). GPU 임대를 받은 뒤 _load가 GPU로 옮긴다.
+        self._staged: tuple[str, SentenceTransformer] | None = None
         self._cpu_model: SentenceTransformer | None = None
         self._lock = RLock()
         self._query_lock = RLock()
@@ -67,23 +76,63 @@ class LocalEmbedding:
             if model_name != self.model_name:
                 self._unload()
                 self.model_name = model_name
+                self._staged = None
                 self._cpu_model = None
                 self._tokenizer = None
                 self._token_counts.clear()
 
-    def _load(self) -> SentenceTransformer:
-        if self._model is None:
+    def preload(self, *, weights: bool = False) -> None:
+        """끊을 수 없는 긴 불러오기(무거운 import·토크나이저, weights면 CPU로 가중치 읽기)를 미리 한다.
+
+        GPU 메모리는 쓰지 않으므로 GPU 임대 전에 보조 스레드에서 불러도 된다. 호출한 쪽이 멈춰 기다리기를
+        그만둬도 다 읽은 가중치는 버리지 않고 다음 _load가 GPU로 옮겨 쓴다(실측: 첫 불러오기 약 10초 중
+        GPU로 옮기기는 0.5초).
+        """
+        if self._model is not None:
+            return
+        if self._tokenizer is None:
+            self._load_tokenizer()
+        if weights:
+            self._stage()
+
+    def _load_tokenizer(self) -> None:
+        with ml_load_lock:
+            if self._tokenizer is None:
+                from transformers import AutoTokenizer
+
+                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+
+    def _stage(self) -> SentenceTransformer:
+        name = self.model_name
+        # import와 적재는 다른 스레드의 첫 import와 겹치면 ImportError가 난다.
+        with ml_load_lock:
+            if self._staged is not None and self._staged[0] == name:
+                return self._staged[1]
             import torch
             from sentence_transformers import SentenceTransformer
 
             model = SentenceTransformer(
-                self.model_name,
+                name,
                 truncate_dim=DIMENSION,
-                device="cuda" if torch.cuda.is_available() else "cpu",
+                device="cpu",
                 model_kwargs={"attn_implementation": "sdpa", "torch_dtype": torch.bfloat16},
             )
             model.max_seq_length = MAX_TOKENS
-            self._model = model
+            if name == self.model_name:  # 읽는 동안 모델 설정이 바뀌면 남기지 않는다.
+                self._staged = (name, model)
+            return model
+
+    def _load(self) -> SentenceTransformer:
+        if self._model is None:
+            with ml_load_lock:
+                if self._model is None:
+                    import torch
+
+                    model = self._stage()
+                    self._staged = None
+                    if torch.cuda.is_available():
+                        model.to("cuda")
+                    self._model = model
         return self._model
 
     def count_tokens(self, text: str) -> int:
@@ -105,9 +154,7 @@ class LocalEmbedding:
             tokenizer = self._model.tokenizer
         else:
             if self._tokenizer is None:
-                from transformers import AutoTokenizer
-
-                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+                self._load_tokenizer()
             tokenizer = self._tokenizer
         return len(tokenizer(text, add_special_tokens=False)["input_ids"])
 
@@ -137,19 +184,35 @@ class LocalEmbedding:
             finally:
                 self._lock.release()
         with self._query_lock:
-            if self._cpu_model is None:
+            result: list[float] = self._query_model().encode_query(text, normalize_embeddings=True).tolist()
+            return _normalize(result)
+
+    @property
+    def query_ready(self) -> bool:
+        return self._cpu_model is not None
+
+    def preload_query(self) -> None:
+        """검색용 CPU 사본을 미리 불러 둔다(처음 약 4초).
+
+        색인이 GPU 모델을 쓰는 동안 검색이 이 사본을 쓴다.
+        """
+        with self._query_lock:
+            self._query_model()
+
+    def _query_model(self) -> SentenceTransformer:
+        if self._cpu_model is None:
+            with ml_load_lock:
                 from sentence_transformers import SentenceTransformer
 
-                self._cpu_model = SentenceTransformer(
+                cpu_model = SentenceTransformer(
                     self.model_name,
                     truncate_dim=DIMENSION,
                     device="cpu",
-                    model_kwargs={"attn_implementation": "sdpa"},
+                    model_kwargs={"attn_implementation": "sdpa", "torch_dtype": "float32"},
                 )
-                self._cpu_model.max_seq_length = MAX_TOKENS
-            model = self._cpu_model
-            result: list[float] = model.encode_query(text, normalize_embeddings=True).tolist()
-            return _normalize(result)
+                cpu_model.max_seq_length = MAX_TOKENS
+                self._cpu_model = cpu_model
+        return self._cpu_model
 
     def unload(self) -> None:
         with self._lock:
@@ -161,4 +224,6 @@ class LocalEmbedding:
         if "torch" in sys.modules:
             import torch
 
+            # 모델의 순환 참조가 CUDA 가중치를 붙잡으면 empty_cache만으로 반환되지 않는다.
+            gc.collect()
             torch.cuda.empty_cache()

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from functools import lru_cache
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, Protocol
 
 from mailmgr.features.search.domain.grams import GRAM_COLUMNS, NOUN_POS, gram_phrase, query_grams
 from mailmgr.features.search.domain.rules import (
@@ -23,9 +23,34 @@ if TYPE_CHECKING:
 KEEP = MAIL_KEYWORD_POS
 
 
+class Tokenizer(Protocol):
+    def __call__(self, text: str) -> str: ...
+    def analyze(self, text: str, *, attachment: bool = False) -> list[tuple[str, str]]: ...
+    def gram_phrases(self, text: str, columns: Sequence[str] = GRAM_COLUMNS) -> list[str]: ...
+    def file_keyword_tokens(
+        self, text: str, description: str, count: TokenCounter
+    ) -> list[tuple[str, str]]: ...
+    def file_keywords(self, text: str, description: str, count: TokenCounter) -> str: ...
+    def preload(self) -> None: ...
+
+
 class KiwiTokenizer:
     def __init__(self) -> None:
         self._kiwi: Kiwi | None = None
+        self._load_lock = Lock()
+
+    def preload(self) -> None:
+        """끊을 수 없는 분석기 준비(약 2초)를 미리 한다. 보조 스레드에서 불러도 된다."""
+        self._load()
+
+    def _load(self) -> Kiwi:
+        if self._kiwi is None:
+            with self._load_lock:
+                if self._kiwi is None:
+                    from kiwipiepy import Kiwi
+
+                    self._kiwi = Kiwi()
+        return self._kiwi
 
     def __call__(self, text: str) -> str:
         return " ".join(form for form, tag in self.analyze(text) if tag.startswith(KEEP))
@@ -36,11 +61,7 @@ class KiwiTokenizer:
     def _analyze_positions(self, text: str) -> list[tuple[str, str, int, int]]:
         if not text:
             return []
-        if self._kiwi is None:
-            from kiwipiepy import Kiwi
-
-            self._kiwi = Kiwi()
-        return [(t.form, t.tag, t.start, t.start + t.len) for t in self._kiwi.tokenize(text)]
+        return [(t.form, t.tag, t.start, t.start + t.len) for t in self._load().tokenize(text)]
 
     def gram_phrases(self, text: str, columns: Sequence[str] = GRAM_COLUMNS) -> list[str]:
         return [gram_phrase(grams, columns) for grams in query_grams(self._analyze_positions(text))]
@@ -60,7 +81,21 @@ class KiwiTokenizer:
         return " ".join(dict.fromkeys(form for form, _ in self.file_keyword_tokens(text, description, count)))
 
 
-@lru_cache(maxsize=1)
-def default_tokenizer() -> KiwiTokenizer:
+_tokenizer: Tokenizer | None = None
+_tokenizer_lock = Lock()
+
+
+def use_tokenizer(tokenizer: Tokenizer) -> None:
+    """이후 색인·검색이 쓸 분석기를 바꾼다."""
+    global _tokenizer
+    with _tokenizer_lock:
+        _tokenizer = tokenizer
+
+
+def default_tokenizer() -> Tokenizer:
     """색인과 조립 검증에서 같은 분석기를 지연 초기화해 재사용한다."""
-    return KiwiTokenizer()
+    global _tokenizer
+    with _tokenizer_lock:
+        if _tokenizer is None:
+            _tokenizer = KiwiTokenizer()
+        return _tokenizer

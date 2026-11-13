@@ -148,6 +148,26 @@ def test_setup_can_complete_after_first_wave_while_background_is_paused(tmp_path
         assert client.get("/api/setup").json()["completed"] is True
 
 
+def test_selecting_embedding_model_warms_search_query_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 서버 시작 뒤 고른 모델도 검색용 CPU 사본을 미리 불러 둬야 첫 대체 검색이 약 4초를 기다리지 않는다.
+    from mailmgr.app.search_runtime import SearchRuntime
+
+    warmed: list[str] = []
+    monkeypatch.setattr(SearchRuntime, "warm_query", lambda self: warmed.append(self.embedding.model_name))
+    settings = Settings(data_dir=tmp_path / "data", web_dist=tmp_path / "no-web")
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "modules.json").write_text("[]", encoding="utf-8")
+    (model / "config_sentence_transformers.json").write_text("{}", encoding="utf-8")
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/embedding/select", json={"model": "unknown"}).status_code == 400
+        assert warmed == []
+        assert client.post("/api/embedding/select", json={"model": str(model)}).status_code == 200
+        assert len(warmed) == 1
+
+
 def test_model_vram_and_offline_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from mailmgr.app.build import models
 

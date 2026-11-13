@@ -71,6 +71,34 @@ def screen_payload() -> dict:
     }
 
 
+def test_search_shows_keyword_only_notice_before_model_ready(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    payload = screen_payload()
+    payload["skipped"] = {"vector": "의미 검색 준비 중이라 키워드 결과만 보였습니다"}
+    with (
+        search_server(store, SearchService(FakeEmbedding()), monkeypatch) as origin,
+        sync_api.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.route("**/api/search", lambda route: route.fulfill(json=payload))
+        page.route("**/api/search/enrich", lambda route: route.fulfill(json=payload))
+        page.goto(origin + "/#search")
+        page.get_by_role("textbox", name="찾을 메일").fill("예산")
+        page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+        notice = page.get_by_role("status").filter(has_text=payload["skipped"]["vector"])
+        sync_api.expect(notice).to_be_visible()
+        first = page.locator(".search-group").first
+        sync_api.expect(first).to_be_visible()
+        assert notice.bounding_box()["y"] < first.bounding_box()["y"]
+        artifacts = WEB_DIST.parents[1] / ".pytest_cache/task-f"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(artifacts / "search-warming.png"), full_page=True)
+        browser.close()
+
+
 def test_sort_without_request_stop_and_url(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     sync_api = pytest.importorskip("playwright.sync_api")
     artifacts = WEB_DIST.parents[1] / ".pytest_cache/b-screens"

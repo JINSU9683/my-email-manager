@@ -22,11 +22,12 @@ from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease
 from mailmgr.core.jobs.gpu import GpuMemory
 
 
-def test_monitor_adds_our_ollama_and_process_memory_and_remembers_override(
+def test_monitor_adds_process_memory_but_not_ollama_reports_and_remembers_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with closing(open_store(tmp_path)) as store:
         monkeypatch.setattr(gpu, "gpu_memory", lambda: (2.0, 1.0))
+        monkeypatch.setattr(gpu, "gpu_total_gb", lambda: 8.0)
         monkeypatch.setattr(
             gpu,
             "ollama_models",
@@ -38,14 +39,17 @@ def test_monitor_adds_our_ollama_and_process_memory_and_remembers_override(
         )
         monitor = gpu.GpuMonitor(tmp_path, lambda _: "fake")
         result = monitor.check("ollama", "fake")
-        assert result == GpuMemory(2.4, 6.0)
+        # Ollama의 size_vram은 더하지 않는다(빈 2GB + 이 프로세스 1GB). 같은 모델이 올라가 있다는 사실만 본다.
+        assert result == GpuMemory(2.4, 3.0, model_loaded=True)
         with store.batch() as conn:
             gpu.remember_ollama(conn, "fake")
-        assert monitor.check("ollama", "fake") == GpuMemory(3.0, 6.0)
+        assert monitor.check("ollama", "fake") == GpuMemory(3.0, 3.0, model_loaded=True)
         with store.batch() as conn:
             conn.execute("INSERT INTO setting VALUES ('gpu.required_gb.fake','4.5')")
             gpu.remember_ollama(conn, "fake")
-        assert monitor.check("ollama", "fake") == GpuMemory(4.5, 6.0)
+        assert monitor.check("ollama", "fake") == GpuMemory(4.5, 3.0, model_loaded=True)
+        # 임베딩이 쓰려 할 때 올라간 Ollama 모델은 회수할 수 있는 다른 모델이다.
+        assert monitor.check("embedding", "kure") == GpuMemory(3.0, 3.0, reclaimable=True)
         monkeypatch.setattr(gpu, "gpu_memory", lambda: None)
         assert monitor.check("ollama", "fake") is None
 

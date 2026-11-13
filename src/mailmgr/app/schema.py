@@ -144,3 +144,42 @@ DROP TABLE wave_upgrade_step;
 """,
     )
 )
+
+# CHECK 제약을 확장하면서 단계 번호와 작업 FK, 진행 결과를 그대로 보존한다.
+APP_MIGRATIONS.append(
+    Migration(
+        "app",
+        7,
+        """
+CREATE TABLE build_new (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN
+        ('initial','pst_add','retry','rebuild_index','hourly','nightly','sync','rules')),
+    state TEXT NOT NULL CHECK(state IN ('queued','running','paused','done','failed','cancelled')),
+    params TEXT NOT NULL DEFAULT '{}',
+    prepared INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    pause_reason TEXT
+);
+INSERT INTO build_new SELECT * FROM build;
+CREATE TABLE build_step_new (
+    id INTEGER PRIMARY KEY,
+    build_id INTEGER NOT NULL REFERENCES build_new(id),
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    params TEXT NOT NULL,
+    job_id INTEGER REFERENCES job(id),
+    result TEXT,
+    UNIQUE(build_id, seq)
+);
+INSERT INTO build_step_new SELECT * FROM build_step;
+DROP TABLE build_step;
+DROP TABLE build;
+ALTER TABLE build_new RENAME TO build;
+ALTER TABLE build_step_new RENAME TO build_step;
+CREATE INDEX build_queue ON build(state,id);
+""",
+    )
+)

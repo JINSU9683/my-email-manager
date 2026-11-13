@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from core.test_llm import Recorder
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.server import create_app
@@ -115,7 +116,7 @@ def test_candidates_use_only_search_indexed_mails(
         # 등재됐지만 색인 전이면 검색이 찾을 수 없으므로 정답 후보로 쓰지 않는다.
         response = client.post("/api/search/evaluation/candidates", json={})
         assert response.status_code == 422
-        assert "색인" in response.json()["detail"]
+        assert response.json()["detail"].startswith("색인 문제:")
     assert not calls
 
     run_index(indexer(store, FakeEmbedding())[0])
@@ -131,26 +132,76 @@ def test_candidates_use_only_search_indexed_mails(
         assert client.post("/api/search/evaluation/candidates", json={}).status_code == 200
 
 
-def test_candidates_reject_remote_before_calling_llm(
+def _set_eval_endpoint(app, client: TestClient, **changes: object) -> None:
+    # 이벤트 루프 스레드가 가진 연결은 그 스레드에서만 변경한다.
+    async def change() -> None:
+        config = app.state.store.config
+        save_endpoint(config, replace(load_endpoint(config, "ollama"), **changes))
+
+    assert client.portal is not None
+    client.portal.call(change)
+
+
+def test_candidates_use_company_endpoint_allowed_for_company_mail(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """사내 API처럼 회사 메일이 허용된 원격 연결로도 후보를 만든다(2026-11-12 사용자 결정)."""
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    run_index(indexer(store, FakeEmbedding())[0])
     calls = []
-    monkeypatch.setattr(LlmGateway, "invoke", lambda *args, **kwargs: calls.append(True))
+
+    def invoke(self, conn, stage, messages, data_class):
+        calls.append(data_class)
+        return LlmResult('{"questions":[{"mail_id":1,"question":"질문"}]}', 0, "fake", "ollama")
+
+    monkeypatch.setattr(LlmGateway, "invoke", invoke)
     app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        # 이벤트 루프 스레드가 가진 연결은 그 스레드에서만 변경한다.
-        async def remote() -> None:
-            save_endpoint(
-                app.state.store.config,
-                replace(load_endpoint(app.state.store.config, "ollama"), base_url="https://remote.invalid"),
-            )
+        _set_eval_endpoint(app, client, base_url="https://llm.company.invalid/v1")
+        response = client.post("/api/search/evaluation/candidates", json={})
+        assert response.status_code == 200
+        assert response.json()["items"][0]["answer_mail_ids"] == [1]
+    assert calls == [DataClass.COMPANY_MAIL]
 
-        assert client.portal is not None
-        client.portal.call(remote)
+
+def test_candidates_ignore_legacy_allowed_and_use_selected_endpoint(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    run_index(indexer(store, FakeEmbedding())[0])
+    recorder = Recorder('{"questions":[{"mail_id":1,"question":"합성 질문"}]}')
+    monkeypatch.setattr(LlmGateway, "_model", lambda self, ep, st: recorder(ep, st, None))
+    app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        _set_eval_endpoint(
+            app, client, base_url="https://remote.invalid", allowed=frozenset({DataClass.PUBLIC})
+        )
+        response = client.post("/api/search/evaluation/candidates", json={})
+        assert response.status_code == 200
+        assert response.json()["items"][0]["answer_mail_ids"] == [1]
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0][0].base_url == "https://remote.invalid"
+
+
+def test_candidates_llm_failure_has_distinct_reason(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    run_index(indexer(store, FakeEmbedding())[0])
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("mail secret from server")
+
+    monkeypatch.setattr(LlmGateway, "invoke", broken)
+    app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         response = client.post("/api/search/evaluation/candidates", json={})
         assert response.status_code == 422
-        assert "remote.invalid" not in response.text
-    assert not calls
+        assert response.json()["detail"].startswith("LLM 호출 문제:")
+        assert "mail secret" not in response.text
 
 
 @pytest.mark.parametrize("reply", ["mail secret", '{"questions":42}', '{"questions":[null]}'])

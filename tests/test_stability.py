@@ -191,7 +191,6 @@ def test_search_warmup_is_background_local_and_reports_components(
 ) -> None:
     from mailmgr.app import search_runtime
     from mailmgr.app.build import models
-    from mailmgr.core.embedding import LocalEmbedding
 
     entered = threading.Event()
     release = threading.Event()
@@ -203,14 +202,25 @@ def test_search_warmup_is_background_local_and_reports_components(
     store.close()
     monkeypatch.setattr(models, "cached_model", lambda _: True)
 
-    def embed(*_: object, **options: object) -> list[float]:
-        assert options.get("prefer_cpu") is True
-        entered.set()
-        assert release.wait(5)
-        calls.append("embedding")
-        return [1.0]
+    class FakeHost:
+        def __init__(self, _: Path) -> None:
+            self.options: dict[str, object] = {}
+            self.pid = None
+            self.state = "starting"
 
-    monkeypatch.setattr(LocalEmbedding, "encode_query", embed)
+        def start(self) -> None:
+            entered.set()
+            assert release.wait(5)
+            calls.append("embedding")
+            self.state = "ready"
+
+        def status(self) -> dict[str, object]:
+            return {"state": self.state, "query_ready": self.state == "ready"}
+
+        def close(self) -> None:
+            release.set()
+
+    monkeypatch.setattr(search_runtime, "ModelHost", FakeHost)
     monkeypatch.setattr(search_runtime, "warm", lambda url, model: calls.append((url, model)) or True)
     monkeypatch.setattr(search_runtime.SearchRuntime, "_unload_ollama", lambda self: None)
     monkeypatch.setattr(search_runtime.GpuMonitor, "check", lambda *_: None)
@@ -224,7 +234,12 @@ def test_search_warmup_is_background_local_and_reports_components(
             if status["ready"]:
                 break
             time.sleep(0.01)
-        assert status == {"ready": True, "embedding": "ready", "rewrite": "ready"}
+        assert status == {
+            "ready": True,
+            "embedding": "ready",
+            "rewrite": "ready",
+            "model_process": "ready",
+        }
         assert calls[0] == "embedding" and calls[1][0] == "http://127.0.0.1:11434"
 
 

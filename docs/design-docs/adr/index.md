@@ -15,3 +15,4 @@
 - [ADR-0008: 임베딩 모델은 초기 구축 때 고정](0008-embedding-model-fixed-at-setup.md) - 임베딩 모델을 처음 한 번만 고르고 운영 중에는 바꾸지 않음
 - [ADR-0009: 메일 문서를 계층별로 나누고 원본 파일을 okf/files로 노출](0009-layered-mail-documents.md) - 메일 Markdown(정규화층)과 메일 해석 문서(AI층) 분리, 첨부·이미지 원본 링크
 - [ADR-0010: 사용자 설정을 설정 폴더(YAML·Markdown)로 분리](0010-settings-folder-and-prompt-files.md) - LLM 연결·단계·프롬프트, 화면·앱 설정, 등재 규칙을 mail.db 밖 파일로 관리
+- [ADR-0011: 로컬 모델은 별도 모델 프로세스에서](0011-model-process.md) - 임베딩·토큰 세기·Kiwi·리랭커를 서버 밖 프로세스로 옮겨 화면 요청이 모델 불러오기에 멈추지 않게 함

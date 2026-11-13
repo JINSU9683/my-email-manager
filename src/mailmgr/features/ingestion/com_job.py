@@ -21,6 +21,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
+from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.outlook import OutlookUnavailableError, launch_with_retries
 from mailmgr.core.store import BlobStore, Store
 from mailmgr.features.ingestion.adapters.outlook_com import ComFolder
@@ -255,6 +256,8 @@ def sync_outlook(
     sleep: Callable[[float], None] = time.sleep,
     execute: Callable[[str, dict[str, Any]], JobState] | None = None,
     fetch_limit: int | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> SyncResult:
     """Outlook 동기화 한 번. ADR-0004의 자동 실행 규칙과 PST 대체 경로를 따른다.
 
@@ -266,19 +269,53 @@ def sync_outlook(
     """
 
     def run(kind: str, params: dict[str, Any]) -> JobState:
-        return execute(kind, params) if execute else runner.run(runner.submit(kind, params))
+        return (
+            execute(kind, params)
+            if execute
+            else runner.run(runner.submit(kind, params), stop_requested=stop_requested)
+        )
+
+    def check_stop() -> None:
+        if stop_requested and stop_requested():
+            raise GpuInterrupted()
+
+    def wait(seconds: float) -> None:
+        # 주입한 sleep이 실제 시계를 움직이지 않는 기존 시험도 같은 대기량을 소비한다.
+        remaining = seconds
+        while remaining > 0:
+            check_stop()
+            interval = min(0.25, remaining)
+            started = clock()
+            sleep(interval)
+            remaining -= max(interval, clock() - started)
+        check_stop()
+
+    def launch() -> Any:
+        check_stop()
+        return connect(True)
 
     def fallback(detail: str) -> SyncResult:
+        if stop_requested and stop_requested():
+            return SyncResult("pst_fallback", JobState.PAUSED)
         if not fallback_pst_sources:
             return SyncResult("failed", JobState.FAILED, detail)
         for source in fallback_pst_sources:
+            if stop_requested and stop_requested():
+                return SyncResult("pst_fallback", JobState.PAUSED)
             state = run(PST_CAPTURE, {"source_id": source})
             if state != JobState.DONE:
                 return SyncResult("pst_fallback", state, detail)
         return SyncResult("pst_fallback", JobState.DONE, detail)
 
     try:
-        session = launch_with_retries(lambda: connect(True), sleep=sleep) if allow_launch else connect(False)
+        check_stop()
+        session = (
+            launch_with_retries(launch, sleep=wait if stop_requested else sleep)
+            if allow_launch
+            else connect(False)
+        )
+    except GpuInterrupted:
+        return SyncResult("com", JobState.PAUSED)
     except OutlookUnavailableError as exc:
         if not allow_launch:
             return SyncResult("skipped", None, str(exc))

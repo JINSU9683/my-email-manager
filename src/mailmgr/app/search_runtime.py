@@ -15,9 +15,15 @@ from langchain_core.messages import HumanMessage
 
 from mailmgr.app.config import Settings
 from mailmgr.app.gpu import GpuMonitor
+from mailmgr.app.model_host import (
+    ModelHost,
+    ModelProcessLost,
+    RemoteEmbedding,
+    RemoteReranker,
+    RemoteTokenizer,
+)
 from mailmgr.core.config import config_store
-from mailmgr.core.embedding import LocalEmbedding
-from mailmgr.core.jobs import GpuLease
+from mailmgr.core.jobs import GpuLease, JobInterrupted
 from mailmgr.core.llm import (
     DataClass,
     LlmGateway,
@@ -28,8 +34,8 @@ from mailmgr.core.llm import (
 )
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.adapters.ollama import unload_all, warm
-from mailmgr.features.search.adapters.kiwi import default_tokenizer
-from mailmgr.features.search.adapters.reranker import LocalReranker
+from mailmgr.features.search.adapters.kiwi import Tokenizer, default_tokenizer, use_tokenizer
+from mailmgr.features.search.adapters.tokens import CounterFactory, use_model_counter
 from mailmgr.features.search.domain.query import rewrite_context, tuning_summary
 from mailmgr.features.search.evaluation import run_evaluation
 from mailmgr.features.search.query import SearchService
@@ -44,8 +50,13 @@ class SearchRuntime:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.config = config_store(settings.config_dir)
-        self.embedding = LocalEmbedding()
-        self.reranker = LocalReranker()
+        self.model_host = ModelHost(settings.data_dir)
+        self.embedding = RemoteEmbedding(self.model_host)
+        self.index_embedding = self.embedding.for_lane("ingest")
+        self.reranker = RemoteReranker(self.model_host)
+        self.tokenizer = RemoteTokenizer(self.model_host)
+        self._previous_tokenizer: Tokenizer | None = None
+        self._previous_counter: CounterFactory | None = None
         self._gpu_monitor = GpuMonitor(
             settings.data_dir,
             lambda user: (
@@ -56,6 +67,8 @@ class SearchRuntime:
                 else None
             ),
             config=self.config,
+            model_pid=lambda: self.model_host.pid,
+            model_reserved=lambda: float(self.model_host.status().get("gpu_reserved_gb", 0)),
         )
         self.lease = GpuLease(
             {
@@ -64,35 +77,89 @@ class SearchRuntime:
                 "reranker": self.reranker.unload,
             },
             checker=self._gpu_monitor.check,
+            reclaim=self._gpu_monitor.reclaim,
         )
         self._guard = RLock()
         self._warmup_guard = RLock()
         self._warmup = {"embedding": "pending", "rewrite": "pending"}
         self._warmup_thread: Thread | None = None
+        self._query_warmer: Thread | None = None
         self._closing = Event()
 
     def warmup_status(self) -> dict[str, object]:
         with self._warmup_guard:
+            model = self.model_host.status()
+            embedding = self._warmup["embedding"]
+            if embedding not in {"unconfigured", "not_cached"}:
+                embedding = "ready" if self.embedding.query_ready else model["state"]
             return {
-                "ready": all(
-                    value in {"ready", "unconfigured", "external"} for value in self._warmup.values()
-                ),
+                "ready": model["state"] == "ready"
+                and embedding in {"ready", "unconfigured"}
+                and self._warmup["rewrite"] in {"ready", "unconfigured", "external"},
                 **self._warmup,
+                "embedding": embedding,
+                "model_process": model["state"],
             }
 
+    def bind_tokenizer(self) -> None:
+        if self._previous_tokenizer is None:
+            self._previous_tokenizer = default_tokenizer()
+            use_tokenizer(self.tokenizer)
+            self._previous_counter = use_model_counter(lambda _model: self.embedding.count_tokens)
+
     def start_warmup(self) -> None:
+        self.bind_tokenizer()
         self._warmup_thread = Thread(target=self._prepare_search, name="mailmgr-search-warmup", daemon=True)
         self._warmup_thread.start()
+
+    def warm_query(self) -> None:
+        """임베딩 모델을 고른 뒤 검색용 CPU 사본을 보조 스레드에서 미리 불러 둔다.
+
+        서버 시작 때만 데우면 시작 뒤 고른 모델의 첫 대체 검색이 약 4초 걸린다.
+        이미 불러 두었거나 데우는 중이면 아무것도 하지 않는다.
+        """
+        with self._warmup_guard:
+            if self._closing.is_set() or (self._query_warmer is not None and self._query_warmer.is_alive()):
+                return
+            self._query_warmer = Thread(target=self._warm_query, name="mailmgr-query-warmup", daemon=True)
+            self._query_warmer.start()
+
+    def _warm_query(self) -> None:
+        from mailmgr.app.build.models import cached_model
+
+        if self._closing.is_set():
+            return
+        store = Store(self.settings.data_dir)
+        try:
+            self.configure(store.writer)
+            if not self.embedding.query_ready and cached_model(self.embedding.model_name):
+                self.model_host.options["warm_embedding"] = True
+                self.embedding.preload_query()
+                with self._warmup_guard:
+                    self._warmup["embedding"] = "ready"
+        except (JobInterrupted, ModelProcessLost, Exception):
+            if not self._closing.is_set():
+                logging.getLogger(__name__).exception("", extra={"safe_event": "search_warmup_exception"})
+        finally:
+            store.close()
 
     def _prepare_search(self) -> None:
         from mailmgr.app.build.models import cached_model
 
+        if self._closing.is_set():
+            return
         store = Store(self.settings.data_dir)
         try:
             conn = store.writer
             self.configure(conn)
             configured = conn.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
             tested = conn.execute("SELECT value FROM setting WHERE key='setup.ollama_tested'").fetchone()
+            cached = bool(configured) and cached_model(self.embedding.model_name)
+            self.model_host.options["warm_embedding"] = cached
+            self.model_host.start()
+            if cached and not self.embedding.query_ready:
+                # 첫 검색이 준비 스레드보다 먼저 자식을 띄웠어도 CPU 예열 요청을 놓치지 않는다.
+                self.model_host.submit("embedding.preload_query", lane="ingest")
             for component in ("embedding", "rewrite"):
                 if self._closing.is_set():
                     return
@@ -100,12 +167,7 @@ class SearchRuntime:
                     if component == "embedding":
                         state = "unconfigured"
                         if configured:
-                            if not cached_model(self.embedding.model_name):
-                                state = "not_cached"
-                            else:
-                                self.embedding.encode_query("검색 준비", prefer_cpu=True)
-                                default_tokenizer()("검색 준비")
-                                state = "ready"
+                            state = "not_cached" if not cached else "starting"
                     else:
                         stage = load_stage(self.config, QUERY_REWRITE_STAGE)
                         if stage.endpoint != "ollama":
@@ -127,6 +189,9 @@ class SearchRuntime:
                     with self._warmup_guard:
                         self._warmup[component] = "failed"
                     logging.getLogger(__name__).exception("", extra={"safe_event": "search_warmup_exception"})
+        except (JobInterrupted, ModelProcessLost):
+            if not self._closing.is_set():
+                logging.getLogger(__name__).exception("", extra={"safe_event": "search_warmup_exception"})
         finally:
             store.close()
 
@@ -203,11 +268,18 @@ class SearchRuntime:
 
     def close(self) -> None:
         self._closing.set()
-        if self._warmup_thread is not None:
-            self._warmup_thread.join(timeout=1)
-        self.lease.release("reranker")
-        self.lease.release("embedding")
-        self.lease.release("ollama")
+        self.model_host.close()
+        for thread in (self._warmup_thread, self._query_warmer):
+            if thread is not None:
+                thread.join(timeout=1)
+        try:
+            self.lease.release("ollama")
+        except Exception:
+            logging.getLogger(__name__).exception("", extra={"safe_event": "model_shutdown_unload_failed"})
+        finally:
+            if self._previous_tokenizer is not None and default_tokenizer() is self.tokenizer:
+                use_tokenizer(self._previous_tokenizer)
+                use_model_counter(self._previous_counter)
 
     def configuration(self, conn: sqlite3.Connection) -> dict[str, object]:
         stage = load_stage(self.config, QUERY_REWRITE_STAGE)

@@ -9,6 +9,7 @@ import pytest
 
 from mailmgr.app.assembly import handlers, pin_embedding, release_ollama
 from mailmgr.app.config import Settings
+from mailmgr.app.model_host import RemoteEmbedding
 from mailmgr.core.config import default_config_store
 from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.llm import load_endpoint, save_endpoint
@@ -26,8 +27,9 @@ def test_saved_local_model_path_and_shared_gpu_lease(store: Store) -> None:
     assert isinstance(index, IndexJob)
     assert isinstance(files, FilesJob) and files.acquire is not None
     assert isinstance(mails, MailsJob) and mails.acquire is not None
-    assert isinstance(index.embedding, LocalEmbedding)
-    assert index.embedding.model_name == path and index.embedding._model is None
+    assert isinstance(index.embedding, RemoteEmbedding)
+    assert index.embedding.model_name == path and index.embedding.host.pid is None
+    assert index.embedding.lane == "ingest"
     files.acquire()
     assert index.lease.owner == "ollama"
     mails.acquire()

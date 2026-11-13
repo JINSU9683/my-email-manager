@@ -14,10 +14,10 @@ type Source = { id: number; kind: string; display_name: string; path: string | n
 type Folder = { entry_id: string; store_id: string; path: string; name: string; count: number; depth: number; default: boolean; selectable: boolean; pst?: boolean }
 
 type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
-type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[] }
+type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; cancelling?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[] }
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 type StageProgress = { kind: string; state: string; processed: number; cumulative: number; last_at: string | null; error: string | null }
-const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
+const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', cancelled: '취소됨', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
 const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 적재', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
 const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback: '대체 PST', skipped: '건너뜀', failed: '동기화 실패', pst: '대기 PST 읽기', locked: 'Outlook이 사용 중 · 야간에 다시 시도' }
 const BUILD_KIND: Record<string, string> = { initial: '초기 적재', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기', hourly: '1시간 수집', nightly: '야간 동기화', sync: '지금 동기화' }
@@ -229,7 +229,7 @@ function Failures({ build, onChange }: { build: Build; onChange: () => Promise<v
 // 1시간 작업이 하루 24개씩 쌓이므로 가장 최근 빌드와 손볼 것(진행 중·일시정지·실패·실패 항목)만 펼친다.
 const HISTORY_LIMIT = 20
 function expanded(build: Build, index: number) {
-  return index === 0 || build.state !== 'done' || build.steps.some((st) => st.failures > 0)
+  return index === 0 || !['done', 'cancelled'].includes(build.state) || build.steps.some((st) => st.failures > 0)
 }
 
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
@@ -237,6 +237,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const pollingMs = data?.items.some(build => ['queued', 'running'].includes(build.state)) ? 1000 : 5000
+  const [cancelId, setCancelId] = useState<number | null>(null)
   const older = data?.items.filter((build, index) => !expanded(build, index)) ?? []
   useEffect(() => {
     const timer = window.setInterval(() => void refresh(), pollingMs)
@@ -257,19 +258,21 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
     {initial && <p>원본을 모두 가져온 뒤 최신 메일 200통(배치 1개)만 검색까지 준비하고 초기 적재를 마칩니다. 나머지 메일은 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 처리합니다. 해석은 해석 시간대(기본 02:00~07:00)에 진행합니다.</p>}
-    {initial && data && !data.items.some((b) => b.kind === 'initial') && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
+    {initial && data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable)) && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>초기 적재 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
-      {build.waves && <p role="status">배치 {build.waves.current.toLocaleString('ko-KR')} / {build.waves.total.toLocaleString('ko-KR')} · 남은 배치 {build.waves.remaining.toLocaleString('ko-KR')}개{build.state !== 'done' && build.waves.period && ` · ${build.waves.period.from} ~ ${build.waves.period.to} 메일 처리 중`}</p>}
+      {build.waves && <p role="status">배치 {build.waves.current.toLocaleString('ko-KR')} / {build.waves.total.toLocaleString('ko-KR')} · 남은 배치 {build.waves.remaining.toLocaleString('ko-KR')}개{!['done', 'cancelled'].includes(build.state) && build.waves.period && ` · ${build.waves.period.from} ~ ${build.waves.period.to} 메일 처리 중`}</p>}
       {build.gpu_waiting && <p role="status">GPU 메모리 대기(필요 {build.gpu_waiting.required_gb.toFixed(1)} GB · 사용 가능 {build.gpu_waiting.available_gb.toFixed(1)} GB)</p>}
       {build.pause_reason === 'gpu_busy' && <p className="hint" role="status">GPU 메모리 부족으로 일시정지했습니다. 다음 정기 실행이나 재개 버튼으로 같은 배치부터 이어 합니다.</p>}
       {build.pause_reason === 'user_active' && <p className="hint" role="status">사용 중 · 적재 일시중지. 마지막 사용 10분 뒤 자동 재개합니다.</p>}
       <p role="status">Office로 열 문서 {(build.office_pending ?? 0).toLocaleString('ko-KR')}개</p>
-      {build.usable && <p role="status">바로 쓸 수 있음 · 최근 {build.searchable_mails ?? 0}통 검색 가능{build.state !== 'done' ? ` · 나머지 ${build.remaining_mails ?? 0}통 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '적재 실패 · 재개 필요' : '배경에서 적재 중'}` : build.kind === 'initial' && (build.remaining_mails ?? 0) > 0 ? ` · 나머지 ${build.remaining_mails}통은 다음 정기 실행에서 이어서 처리` : ''}</p>}
+      {build.usable && <p role="status">바로 쓸 수 있음 · 최근 {build.searchable_mails ?? 0}통 검색 가능{!['done', 'cancelled'].includes(build.state) ? ` · 나머지 ${build.remaining_mails ?? 0}통 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '적재 실패 · 재개 필요' : '배경에서 적재 중'}` : (build.remaining_mails ?? 0) > 0 ? ` · 나머지 ${build.remaining_mails}통은 다음 정기 실행에서 이어서 처리` : ''}</p>}
       {build.stage_totals && <p className="muted">단계별 누적 처리: {Object.entries(build.stage_totals).map(([kind, count]) => `${STAGE[kind] ?? kind} ${count}건`).join(' · ')}</p>}
       {build.error && <p className="error">{build.error}</p>}
       {build.steps.filter(step => step.result.path).map(step => <p key={step.id} className="muted">{STAGE[step.kind] ?? step.kind} · {RUN_RESULT[step.result.path ?? ''] ?? step.result.path}{step.source_name && ` · ${step.source_name}`}</p>)}
-      {build.pausing && ['queued', 'running'].includes(build.state) && <p className="hint" role="status">처리 중인 메일·파일 한 건을 마치면 멈춥니다. 잠시만 기다려 주세요.</p>}<div className="actions">{['queued', 'running'].includes(build.state) && <button disabled={pending || build.pausing} onClick={() => void act(`/builds/${build.id}/pause`, {})}>{build.pausing ? '일시정지하는 중…' : '일시정지'}</button>}{['paused', 'failed'].includes(build.state) && <button disabled={pending} onClick={() => void act(`/builds/${build.id}/resume`, {})}>{build.state === 'failed' ? '실패 단계부터 다시 시도' : '재개'}</button>}</div>
+      {build.cancelling && <p className="hint" role="status">처리 중인 항목을 마치면(최대 5초) 취소합니다</p>}
+      {build.pausing && ['queued', 'running'].includes(build.state) && <p className="hint" role="status">처리 중인 항목을 마치면(최대 5초) 멈춥니다. 잠시만 기다려 주세요.</p>}<div className="actions">{['queued', 'running'].includes(build.state) && <button disabled={pending || build.pausing || build.cancelling} onClick={() => void act(`/builds/${build.id}/pause`, {})}>{build.pausing ? '일시정지하는 중…' : '일시정지'}</button>}{['paused', 'failed'].includes(build.state) && <button disabled={pending || build.cancelling} onClick={() => void act(`/builds/${build.id}/resume`, {})}>{build.state === 'failed' ? '실패 단계부터 다시 시도' : '재개'}</button>}{build.kind !== 'rebuild_index' && ['queued', 'running', 'paused', 'failed'].includes(build.state) && <button disabled={pending || build.cancelling} onClick={() => setCancelId(build.id)}>{build.cancelling ? '취소하는 중…' : '이번 실행 취소'}</button>}</div>
+      {cancelId === build.id && !build.cancelling && ['queued', 'running', 'paused', 'failed'].includes(build.state) && <div role="group" aria-label="이번 실행 취소 확인"><p>취소할까요? 처리한 메일은 남고 남은 메일은 다음 정기 실행이 이어 처리합니다</p><div className="actions"><button disabled={pending} onClick={() => { setCancelId(null); void act(`/builds/${build.id}/cancel`, {}) }}>취소 확정</button><button disabled={pending} onClick={() => setCancelId(null)}>돌아가기</button></div></div>}
       {build.steps.some((s) => s.failures > 0) && <Failures key={`${build.id}-${build.steps.reduce((n, s) => n + s.failures, 0)}`} build={build} onChange={refresh} />}
     </div>)}
     {older.length > 0 && <details><summary>지난 빌드 {older.length}개</summary><ul className="build-history">{older.slice(0, HISTORY_LIMIT).map((build) => <li key={build.id}>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]} · {build.steps.reduce((n, st) => n + (st.progress_done ?? 0), 0)}건 처리 · 실패 {build.steps.reduce((n, st) => n + st.failures, 0)}</li>)}</ul></details>}

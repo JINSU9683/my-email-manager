@@ -2,13 +2,19 @@
 
 - 연결은 WAL 모드이고 자동 커밋(`isolation_level=None`)으로 열어 트랜잭션을 직접 관리한다.
 - 쓰기는 `Store.batch()` 하나로만 연다: 묶음의 데이터, 진행 위치, 이벤트가 같은 트랜잭션에 들어간다.
+- 같은 프로세스·같은 DB의 쓰기는 공정하게 나눈다(초기 구축 설계 "쓰기 잠금 공정성"): 적재처럼 짧은 트랜잭션을
+  쉬지 않고 이어 여는 `background` 저장소는 다른 쓰기가 기다리는 동안 다음 트랜잭션을 열지 않는다. SQLite의
+  잠금 대기는 잠깐 자고 다시 시도하는 방식이라, 커밋 직후 바로 다시 여는 쪽에 계속 밀리기 때문이다. 다른
+  프로세스(`mailmgr run` 등)와의 순서는 지금처럼 SQLite 잠금 대기에 맡긴다.
 - 마이그레이션은 모듈별 이름공간(namespace)과 버전으로 기록한다. 표는 그 표를 소유한 모듈이 만든다.
 """
 
 from __future__ import annotations
 
+import os
 import sqlite3
-from collections.abc import Iterator, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +27,7 @@ from mailmgr.core.store.blobs import BlobStore
 
 DB_FILE = "mail.db"
 BLOB_DIR = "blobs"
+WRITE_WAIT_S = 5.0  # 쓰기 순서 대기 한도. 연결의 잠금 대기 시간(busy_timeout)과 같다.
 
 
 def now_utc() -> str:
@@ -67,16 +74,44 @@ def savepoint(conn: sqlite3.Connection, name: str = "item") -> Iterator[None]:
     conn.execute(f"RELEASE {name}")
 
 
-class Store:
-    """메일 저장소: 데이터 폴더의 `mail.db`와 원본 파일 보관소."""
+class _WriteGate:
+    """한 DB 파일에 대한 프로세스 안 쓰기 순서."""
 
-    def __init__(self, data_dir: Path, *, config: ConfigStore | None = None) -> None:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.waiting = 0  # 기다리거나 트랜잭션 중인 앞 쓰기(요청 쪽 등) 수
+        self.background = 0  # 열려 있거나 열리는 중인 background 트랜잭션 수
+
+
+_gates: dict[str, _WriteGate] = {}
+_gates_lock = threading.Lock()
+
+
+def _gate(db_path: Path) -> _WriteGate:
+    key = os.path.normcase(str(db_path.resolve()))
+    with _gates_lock:
+        return _gates.setdefault(key, _WriteGate())
+
+
+class Store:
+    """메일 저장소: 데이터 폴더의 `mail.db`와 원본 파일 보관소.
+
+    `background=True`는 적재 스레드처럼 쓰기 트랜잭션을 이어 여는 쪽이다. 같은 프로세스의 다른 저장소가
+    쓰기를 기다리거나 쓰는 동안에는 다음 트랜잭션을 열지 않고 양보한다(최대 `WRITE_WAIT_S`).
+    """
+
+    def __init__(
+        self, data_dir: Path, *, config: ConfigStore | None = None, background: bool = False
+    ) -> None:
         self.config = config or default_config_store()
         self.data_dir = data_dir
         data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = data_dir / DB_FILE
         self.blobs = BlobStore(data_dir / BLOB_DIR)
+        self.background = background
+        self._gate = _gate(self.db_path)
         self._writer: sqlite3.Connection | None = None
+        self._close_callbacks: list[Callable[[], None]] = []
 
     @property
     def writer(self) -> sqlite3.Connection:
@@ -92,15 +127,45 @@ class Store:
 
     @contextmanager
     def batch(self) -> Iterator[sqlite3.Connection]:
-        """쓰기 트랜잭션 하나. 블록이 예외 없이 끝나면 커밋하고, 예외가 나면 모두 되돌린다."""
-        conn = self.writer
-        conn.execute("BEGIN IMMEDIATE")
+        """쓰기 트랜잭션 하나. 블록이 예외 없이 끝나면 커밋하고, 예외가 나면 모두 되돌린다.
+
+        앞 쓰기는 같은 프로세스의 background 트랜잭션이 끝나기를 기다린 뒤 연다. 그 사이 background는
+        새 트랜잭션을 열지 않으므로 잠금이 앞 쓰기로 바로 넘어간다. 기다림이 `WRITE_WAIT_S`를 넘으면
+        SQLite 잠금 대기 시간 초과와 같은 `sqlite3.OperationalError`를 낸다.
+        """
+        gate = self._gate
+        if self.background:
+            with gate.cond:
+                # 앞 쓰기가 끝없이 이어져도 적재가 멈추지 않게 기다림에 한도를 둔다(그 뒤는 SQLite 순서).
+                gate.cond.wait_for(lambda: gate.waiting == 0, timeout=WRITE_WAIT_S)
+                gate.background += 1
+        else:
+            with gate.cond:
+                gate.waiting += 1
+                ready = gate.cond.wait_for(lambda: gate.background == 0, timeout=WRITE_WAIT_S)
+            if not ready:
+                self._leave()
+                raise sqlite3.OperationalError("database is locked")
         try:
-            yield conn
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        conn.execute("COMMIT")
+            conn = self.writer
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            self._leave()
+
+    def _leave(self) -> None:
+        gate = self._gate
+        with gate.cond:
+            if self.background:
+                gate.background -= 1
+            else:
+                gate.waiting -= 1
+            gate.cond.notify_all()
 
     def migrate(self, migrations: Sequence[Migration]) -> list[tuple[str, int]]:
         """core를 먼저, 나머지는 이름공간·버전 순으로 적용하고 적용한 목록을 돌려준다."""
@@ -125,7 +190,14 @@ class Store:
             applied.append((m.namespace, m.version))
         return applied
 
+    def on_close(self, callback: Callable[[], None]) -> None:
+        """이 저장소 수명에 조립한 외부 자원을 연결한다. core는 자원의 구현을 알지 않는다."""
+        self._close_callbacks.append(callback)
+
     def close(self) -> None:
+        callbacks, self._close_callbacks = self._close_callbacks, []
+        for callback in reversed(callbacks):
+            callback()
         if self._writer is not None:
             self._writer.close()
             self._writer = None
