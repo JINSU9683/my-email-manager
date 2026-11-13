@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 
-type Endpoint = { name: string; kind: string; base_url: string; allowed: string[]; has_key: boolean; test_supported: boolean }
+type Endpoint = { name: string; kind: string; base_url: string; has_key: boolean; test_supported: boolean }
 type Stage = { prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
-type ModelItem = { id: number; endpoint: string; model: string; used_by: string[]; company_mail: boolean }
+type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', query_rewrite: '질의 변환', eval_question: '평가 질문' }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
 
@@ -36,7 +36,7 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
   })
   return <section className="card setup-form" aria-label="모델 목록"><h3>모델 목록</h3>
     <p className="muted">쓸 모델을 연결과 함께 추가해 두면 모든 단계에서 골라 쓸 수 있습니다. 단계가 쓰는 모델은 지울 수 없습니다.</p>
-    {items.map(item => <div className="endpoint" key={item.id}><div><strong>{item.endpoint} / {item.model}</strong><p className="muted">{item.company_mail ? '회사 메일 허용' : '회사 메일 차단'} · {item.used_by.length ? `사용: ${item.used_by.map(s => LABELS[s] ?? s).join(', ')}` : '쓰는 단계 없음'}</p></div>
+    {items.map(item => <div className="endpoint" key={item.id}><div><strong>{item.endpoint} / {item.model}</strong><p className="muted">{item.used_by.length ? `사용: ${item.used_by.map(s => LABELS[s] ?? s).join(', ')}` : '쓰는 단계 없음'}</p></div>
       <div className="actions"><button disabled={pending} onClick={() => void test(item)} aria-label={`${item.endpoint} / ${item.model} 연결 시험`}>연결 시험</button><button disabled={pending || item.used_by.length > 0} onClick={() => void remove(item)} aria-label={`${item.endpoint} / ${item.model} 삭제`}>삭제</button></div></div>)}
     <h4>모델 추가</h4>
     <label>추가할 모델의 연결<select value={endpoint} onChange={e => setEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
@@ -57,7 +57,6 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   const [url, setUrl] = useState('')
   const [kind, setKind] = useState('openai')
   const [key, setKey] = useState('')
-  const [company, setCompany] = useState(false)
   const [manual, setManual] = useState('')
   const [target, setTarget] = useState<string | null>(null) // 결과가 저장된 연결의 것이면 그 이름
   const [tested, setTested] = useState(false)
@@ -73,10 +72,10 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     setPending(true); setMessage('')
     try {
       const result = await request<{ api_key: string | null }>(`/llm/endpoints/${encodeURIComponent(item.name)}/key`)
-      setName(item.name); setUrl(item.base_url); setKind(item.kind); setKey(result.api_key ?? ''); setCompany(item.allowed.includes('company_mail')); clearResults()
+      setName(item.name); setUrl(item.base_url); setKind(item.kind); setKey(result.api_key ?? ''); clearResults()
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  const payload = () => ({ name, base_url: url, kind, allowed: company && kind !== 'codex_exec' ? ['public', 'company_mail'] : ['public'], ...(key ? { api_key: key } : {}) })
+  const payload = () => ({ name, base_url: url, kind, ...(key ? { api_key: key } : {}) })
   const testOne = async (model: string, saved: string | null): Promise<TestRow> => {
     try {
       const result = await request<{ ok: boolean; seconds: number; detail: string }>(saved ? `/llm/endpoints/${encodeURIComponent(saved)}/test` : '/llm/endpoints/test', saved ? { model } : { ...payload(), model })
@@ -147,15 +146,15 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   }
   return <section className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
     {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: gemma4:e4b, qwen3-vl:8b-instruct</p>}
-    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url}<p className="muted">{item.allowed.includes('company_mail') ? '회사 메일 허용' : 'public만 허용 · 회사 메일 차단'}</p></div>
+    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url}</div>
       <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
     <h4>연결 추가 / 수정</h4>
     <label>이름<input value={name} onChange={e => { setName(e.target.value); clearResults() }} /></label>
-    <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'codex_exec') setCompany(false) }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="codex_exec">Codex CLI</option></select></label>
+    <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'gemini') setUrl('https://generativelanguage.googleapis.com/v1beta/openai') }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="gemini">Gemini API</option><option value="codex_exec">Codex CLI</option></select></label>
     <label>주소<input value={url} onChange={e => { setUrl(e.target.value); clearResults() }} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : 'https://사내주소/v1 또는 http://127.0.0.1:11434'} /></label>
     <label>API 키<input type="text" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} /></label>
+    {kind === 'gemini' && <p className="muted">Google AI Studio에서 발급한 API 키를 입력하세요.</p>}
     <p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p>
-    <label><input type="checkbox" checked={company} disabled={kind === 'codex_exec'} onChange={e => setCompany(e.target.checked)} />회사 메일 전송 허용(로컬 또는 사내 연결만)</label>
     <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{pending && rows.some(r => r.state === 'waiting') && <button onClick={() => { stop.current = true }}>시험 중지</button>}</div>
     <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 연결 저장을 누르면 시험에 성공한 모델이 모델 목록에 들어갑니다.</p>
     {message && <p role="status">{message}</p>}
@@ -204,7 +203,7 @@ function Stages({ revision }: { revision: number }) {
   return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
     <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
     {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일: <code>{draft.prompt_path}</code></p><p className="muted">편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</p>
-      <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}{ep.allowed.includes('company_mail') ? '' : ' · 회사 메일 차단'}</option>)}</select></label>
+      <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
       <label>단계 모델<select value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}>
         {draft.model && !choices.some(m => m.model === draft.model) && <option value={draft.model}>(목록에 없음) {draft.model}</option>}
         {!draft.model && <option value="">모델을 고르세요</option>}

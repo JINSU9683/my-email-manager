@@ -1,4 +1,4 @@
-"""LLM endpoint·단계 설정과 허용 데이터 등급(docs/product-specs/llm-settings-spec.md)."""
+"""LLM endpoint·단계 설정(docs/product-specs/llm-settings-spec.md)."""
 
 from __future__ import annotations
 
@@ -11,15 +11,16 @@ from mailmgr.core.store.db import Migration
 
 
 class DataClass(StrEnum):
-    """요청에 담긴 데이터의 등급. endpoint마다 받을 수 있는 등급을 정한다."""
+    """기존 내부 호출과 설정 파일 호환용 분류. 호출을 제한하지 않는다."""
 
     PUBLIC = "public"  # 메일 내용이 없는 요청(연결 시험 등)
-    COMPANY_MAIL = "company_mail"  # 회사 메일 내용이 담긴 요청: 로컬 모델·사내 endpoint만
+    COMPANY_MAIL = "company_mail"  # 회사 메일 내용이 담긴 요청
 
 
 class EndpointKind(StrEnum):
     OPENAI = "openai"  # OpenAI 호환(Ollama, llama.cpp server, 사내 게이트웨이)
     ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
+    GEMINI = "gemini"  # Google AI Studio의 OpenAI 호환 API
     CODEX_EXEC = "codex_exec"  # Codex CLI 로그인으로 부르는 경로. base_url 칸에 실행 파일 이름
 
 
@@ -31,7 +32,7 @@ class Endpoint:
     name: str
     kind: EndpointKind
     base_url: str
-    allowed: frozenset[DataClass]
+    allowed: frozenset[DataClass] = frozenset(DataClass)  # 이전 설정 호환용. 호출 제한에는 쓰지 않는다.
     credential_name: str | None = None  # Windows 자격 증명 관리자의 이름. 키 값은 저장하지 않는다
 
 
@@ -196,7 +197,7 @@ def list_endpoints(config: ConfigStore) -> list[Endpoint]:
             row["name"],
             EndpointKind(row["kind"]),
             row["base_url"],
-            frozenset(DataClass(v) for v in row["allowed"]),
+            frozenset(DataClass),
             row.get("credential_name"),
         )
     return sorted(endpoints.values(), key=lambda ep: ep.name)
@@ -212,12 +213,13 @@ def load_endpoint(config: ConfigStore, name: str) -> Endpoint:
 def save_endpoint(config: ConfigStore, ep: Endpoint) -> None:
     row = asdict(ep)
     row["kind"] = str(ep.kind)
-    row["allowed"] = sorted(str(v) for v in ep.allowed)
+    row.pop("allowed")
 
     def update(doc: dict[str, Any]) -> None:
         rows = doc.setdefault("llm", {}).setdefault("endpoints", [])
         for i, existing in enumerate(rows):
             if existing["name"] == ep.name:
+                existing.pop("allowed", None)
                 rows[i].update(row)
                 break
         else:

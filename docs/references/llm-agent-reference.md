@@ -31,6 +31,8 @@ LLM 게이트웨이와 에이전트 모듈이 쓰는 외부 자원이다. 데이
 
 ## 연결과 에이전트
 
+Gemini 연결은 [Google 공식 OpenAI 호환 API](https://ai.google.dev/gemini-api/docs/openai)를 참고한다. 기본 주소는 `https://generativelanguage.googleapis.com/v1beta/openai`이고 Google AI Studio 키로 인증한다. Chat Completions(텍스트·이미지 입력, JSON 출력)과 `/models`를 기존 OpenAI 클라이언트로 호출할 수 있다. `reasoning_effort` 지원 범위는 모델별로 다르다.
+
 | 이름 | 역할 | 링크 |
 |---|---|---|
 | langchain-openai `ChatOpenAI` | OpenAI 호환 endpoint(로컬 Ollama 포함), `base_url` 지정 | [PyPI](https://pypi.org/project/langchain-openai/) |

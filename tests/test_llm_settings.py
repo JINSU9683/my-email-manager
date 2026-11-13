@@ -15,7 +15,6 @@ from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
 from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
-    LlmBlockedError,
     LlmGateway,
     MemoryCredentialStore,
     list_models,
@@ -116,16 +115,59 @@ def test_draft_connection_test_does_not_save_and_redacts_keys(
         try:
             gw = LlmGateway(credentials, tmp_path / "logs", recorder)
             calls = len(recorder.calls)
-            with pytest.raises(LlmBlockedError), store.batch() as conn:
-                gw.invoke(conn, "image_summary", [HumanMessage("회사 자료")], DataClass.COMPANY_MAIL)
-            assert len(recorder.calls) == calls
-            assert "company_mail" in (tmp_path / "logs/llm-blocked.jsonl").read_text()
+            with store.batch() as conn:
+                result = gw.invoke(conn, "image_summary", [HumanMessage("합성 자료")], DataClass.COMPANY_MAIL)
+            assert result.status == "done" and len(recorder.calls) == calls + 1
+            assert not (tmp_path / "logs/llm-blocked.jsonl").exists()
             assert load_stage(default_config_store(), "image_summary").endpoint == "trial"
         finally:
             store.close()
 
 
-def test_codex_draft_is_public_only_and_reports_test_support(tmp_path: Path) -> None:
+def test_gemini_connection_save_discover_and_stage_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mailmgr.app.build.api as api
+
+    credentials = MemoryCredentialStore()
+    recorder = Recorder("pong")
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
+    monkeypatch.setattr(
+        api,
+        "gateway",
+        lambda _: LlmGateway(credentials, tmp_path / "logs", recorder, lambda ep, key: ["gemini-test"]),
+    )
+    draft = dict(
+        name="gemini",
+        kind="gemini",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        allowed=["public"],
+        api_key="synthetic-gemini-key",
+        models=["gemini-test"],
+    )
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        legacy = {**draft, "allowed": ["public", "company_mail"]}
+        assert client.post("/api/llm/endpoints", json=legacy).status_code == 200
+        listing = client.post("/api/llm/endpoints/discover", json=draft)
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["models"] == ["gemini-test"]
+        result = client.post("/api/llm/endpoints/test", json={**draft, "model": "gemini-test"})
+        assert result.status_code == 200 and result.json()["ok"]
+        assert client.post("/api/llm/endpoints", json=draft).status_code == 200
+        assert client.get("/api/llm/endpoints/gemini/key").json()["api_key"] == draft["api_key"]
+        assert (
+            client.put(
+                "/api/llm/stages/image_summary", json={"endpoint": "gemini", "model": "gemini-test"}
+            ).status_code
+            == 200
+        )
+        assert load_stage(default_config_store(), "image_summary").endpoint == "gemini"
+        assert "synthetic-gemini-key" not in default_config_store().path("settings.yaml").read_text(
+            encoding="utf-8"
+        )
+
+
+def test_codex_draft_ignores_legacy_allowed_and_reports_test_support(tmp_path: Path) -> None:
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         draft = {
             "name": "codex",
@@ -133,11 +175,12 @@ def test_codex_draft_is_public_only_and_reports_test_support(tmp_path: Path) -> 
             "base_url": "codex",
             "allowed": ["public", "company_mail"],
         }
-        assert client.post("/api/llm/endpoints", json=draft).status_code == 400
+        assert client.post("/api/llm/endpoints", json=draft).status_code == 200
         draft["allowed"] = ["public"]
         assert client.post("/api/llm/endpoints", json=draft).status_code == 200
         ep = next(ep for ep in client.get("/api/llm/endpoints").json()["items"] if ep["name"] == "codex")
         assert ep["test_supported"] is True
+        assert "allowed" not in ep
 
 
 def test_legacy_prompt_migration_preserves_edits_and_runs_once(tmp_path: Path) -> None:
@@ -256,7 +299,7 @@ def test_model_list_seeds_defaults_adds_and_protects_used_entries(tmp_path: Path
         items = {(m["endpoint"], m["model"]): m for m in client.get("/api/llm/models").json()["items"]}
         assert {("ollama", "gemma4:e4b"), ("ollama", "qwen3-vl:8b-instruct")} <= set(items)
         assert "image_text" in items[("ollama", "qwen3-vl:8b-instruct")]["used_by"]
-        assert items[("ollama", "gemma4:e4b")]["company_mail"] is True
+        assert "company_mail" not in items[("ollama", "gemma4:e4b")]
 
         added = client.post("/api/llm/models", json={"endpoint": "ollama", "model": " tiny-fake "})
         assert added.status_code == 200 and added.json()["model"] == "tiny-fake"

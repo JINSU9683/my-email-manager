@@ -2,12 +2,10 @@
 
 - 기능 모듈은 `invoke(conn, stage, messages, data_class)`만 부른다. 단계 설정(endpoint, 모델, effort,
   시스템 프롬프트)은 게이트웨이가 찾는다.
-- 요청의 데이터 등급이 endpoint의 허용 등급에 없으면 요청을 보내지 않고 차단 기록을 남긴다.
-  차단 기록은 메일 내용 없이 단계·endpoint·등급·시각만 `logs/llm-blocked.jsonl`에 쓴다. 호출한 쪽의
-  트랜잭션이 되돌려져도 기록이 남게 하려는 것이다.
+- API 접근 제한은 실행 환경의 네트워크 정책이 담당한다. 데이터 등급으로 호출을 제한하지 않는다.
 - 모든 시도는 같은 트랜잭션에 실행 기록(`ai_run`)을 남기고 마지막 번호를 돌려준다.
   AI층 결과는 이 번호를 저장한다.
-- 연결은 LangChain `ChatOllama`(로컬 Ollama), `ChatOpenAI`(OpenAI 호환), `ChatAnthropic`(Claude 방식),
+- 연결은 LangChain `ChatOllama`(로컬 Ollama), `ChatOpenAI`(OpenAI 호환·Gemini), `ChatAnthropic`(Claude 방식),
   `ChatCodexExec`(`codex exec`)로 한다.
 """
 
@@ -39,10 +37,6 @@ ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
 
 # 키가 필요 없는 로컬 서버(Ollama 등)에도 클라이언트 라이브러리는 키 문자열을 요구한다.
 NO_KEY = "not-needed"
-
-
-class LlmBlockedError(RuntimeError):
-    """허용 데이터 등급 때문에 요청을 보내지 않았다."""
 
 
 @dataclass(frozen=True)
@@ -186,9 +180,8 @@ def _ollama_supports_thinking(base_url: str, model: str) -> bool:
 
 
 def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> BaseChatModel:
-    if ep.kind == EndpointKind.OPENAI:
-        url = urlparse(ep.base_url)
-        if ep.name == "ollama" and url.hostname in {"127.0.0.1", "localhost", "::1"}:
+    if ep.kind in {EndpointKind.OPENAI, EndpointKind.GEMINI}:
+        if _is_local_ollama(ep):
             from langchain_ollama import ChatOllama
 
             try:
@@ -219,7 +212,10 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "max_retries": st.retries,
         }
         if st.effort:
-            kwargs["reasoning_effort"] = st.effort
+            # 모델 세대별로 지원 값이 달라 Gemini는 공통 low/medium/high로 제한한다.
+            kwargs["reasoning_effort"] = (
+                "high" if ep.kind == EndpointKind.GEMINI and st.effort in {"xhigh", "max"} else st.effort
+            )
         if st.response_format:
             kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
         return ChatOpenAI(**kwargs)
@@ -254,7 +250,6 @@ class LlmGateway:
     ) -> None:
         self.config = config or default_config_store()
         self.credentials = credentials
-        self.blocked_log = log_dir / "llm-blocked.jsonl"
         self.chat_factory = chat_factory
         self.model_lister = model_lister
 
@@ -275,7 +270,6 @@ class LlmGateway:
         st = load_stage(self.config, stage)
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         ep = load_endpoint(self.config, st.endpoint)
-        self._check_allowed(stage, ep, data_class)
         remember_prompt(self.config, st)
         model = self._model(ep, st)
         thinking = getattr(model, "reasoning", None)
@@ -352,7 +346,6 @@ class LlmGateway:
 
         추론 모델은 출력 토큰 일부를 생각에 쓰므로 한도를 넉넉히 둔다.
         """
-        self._check_allowed("connection_test", ep, DataClass.PUBLIC)
         st = StageConfig(
             stage="connection_test", endpoint=ep.name, model=model, effort=effort, max_tokens=2048
         )
@@ -370,7 +363,6 @@ class LlmGateway:
 
     def list_models(self, ep: Endpoint) -> list[str]:
         """연결의 모델 목록(메일 내용 없는 요청). 목록 API가 없으면 NotImplementedError."""
-        self._check_allowed("connection_test", ep, DataClass.PUBLIC)
         if ep.kind == EndpointKind.CODEX_EXEC:
             raise NotImplementedError("모델 목록을 주지 않는 연결입니다")
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
@@ -379,17 +371,6 @@ class LlmGateway:
     def _model(self, ep: Endpoint, st: StageConfig) -> BaseChatModel:
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
         return self.chat_factory(ep, st, api_key)
-
-    def _check_allowed(self, stage: str, ep: Endpoint, data_class: DataClass) -> None:
-        if data_class in ep.allowed and not (
-            ep.kind == EndpointKind.CODEX_EXEC and data_class != DataClass.PUBLIC
-        ):
-            return
-        self.blocked_log.parent.mkdir(parents=True, exist_ok=True)
-        record = {"at": now_utc(), "stage": stage, "endpoint": ep.name, "data_class": str(data_class)}
-        with self.blocked_log.open("a", encoding="utf-8") as fp:
-            fp.write(json.dumps(record, ensure_ascii=False) + "\n")
-        raise LlmBlockedError(f"{ep.name}은(는) {data_class} 데이터를 받을 수 없다(단계: {stage})")
 
 
 def _text_of(reply: BaseMessage) -> str:

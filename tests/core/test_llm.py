@@ -22,7 +22,6 @@ from mailmgr.core.llm import (
     DataClass,
     Endpoint,
     EndpointKind,
-    LlmBlockedError,
     LlmGateway,
     MemoryCredentialStore,
     StageConfig,
@@ -93,7 +92,10 @@ def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
 
 def test_config_round_trip(conn: sqlite3.Connection) -> None:
     assert load_endpoint(default_config_store(), "ollama") == LOCAL
-    assert load_endpoint(default_config_store(), "claude-public") == EXTERNAL
+    assert load_endpoint(default_config_store(), "claude-public") == replace(
+        EXTERNAL, allowed=frozenset(DataClass)
+    )
+    assert "allowed:" not in default_config_store().path("settings.yaml").read_text(encoding="utf-8")
     st = load_stage(default_config_store(), "triage")
     assert (st.endpoint, st.model, st.effort, st.system_prompt) == ("ollama", "qwen3:8b", "low", "분류하라")
     with pytest.raises(KeyError):
@@ -113,9 +115,7 @@ def test_connection_reply_redacts_secret_before_truncation(tmp_path: Path) -> No
     assert ok and "private-key" not in detail
 
 
-def test_codex_company_mail_is_blocked_even_if_configuration_allows_it(
-    conn: sqlite3.Connection, tmp_path: Path
-) -> None:
+def test_codex_company_mail_uses_selected_connection(conn: sqlite3.Connection, tmp_path: Path) -> None:
     save_endpoint(
         default_config_store(),
         replace(LOCAL, name="bad-codex", kind=EndpointKind.CODEX_EXEC, base_url="codex"),
@@ -123,9 +123,8 @@ def test_codex_company_mail_is_blocked_even_if_configuration_allows_it(
     save_stage(default_config_store(), StageConfig("bad", "bad-codex", "fake"))
     recorder = Recorder()
     gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
-    with pytest.raises(LlmBlockedError):
-        gateway.invoke(conn, "bad", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
-    assert recorder.calls == []
+    result = gateway.invoke(conn, "bad", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
+    assert result.status == "done" and len(recorder.calls) == 1
 
 
 def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -321,20 +320,20 @@ def test_default_registration_preserves_edited_execution_policy(tmp_path: Path) 
         store.close()
 
 
-def test_company_mail_to_external_is_blocked_and_logged(conn: sqlite3.Connection, tmp_path: Path) -> None:
+def test_company_mail_to_external_ignores_legacy_allowed(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    # 저장 화면을 거치지 않은 옛 YAML의 빈 허용 목록도 호출에 영향을 주지 않는다.
+    default_config_store().update_yaml(
+        "settings.yaml",
+        lambda doc: next(row for row in doc["llm"]["endpoints"] if row["name"] == "claude-public").update(
+            allowed=[]
+        ),
+    )
     rec = Recorder()
     gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
-    with pytest.raises(LlmBlockedError):
-        gw.invoke(conn, "summary_external", [HumanMessage("기밀 메일 본문")], DataClass.COMPANY_MAIL)
-
-    assert rec.calls == []  # 모델 객체조차 만들지 않는다
-    assert conn.execute("SELECT COUNT(*) FROM ai_run").fetchone()[0] == 0
-    lines = (tmp_path / "logs" / "llm-blocked.jsonl").read_text(encoding="utf-8").splitlines()
-    record = json.loads(lines[0])
-    assert record["stage"] == "summary_external"
-    assert record["endpoint"] == "claude-public"
-    assert record["data_class"] == "company_mail"
-    assert "기밀" not in lines[0]  # 차단 기록에 메일 내용을 남기지 않는다
+    result = gw.invoke(conn, "summary_external", [HumanMessage("합성 메일 본문")], DataClass.COMPANY_MAIL)
+    assert result.status == "done" and len(rec.calls) == 1
+    assert conn.execute("SELECT COUNT(*) FROM ai_run").fetchone()[0] == 1
+    assert not (tmp_path / "logs" / "llm-blocked.jsonl").exists()
 
 
 def test_public_request_to_external_uses_stored_credential(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -374,6 +373,76 @@ def test_connection_paths_use_synthetic_probe_with_fake_provider(tmp_path: Path,
     assert len(rec.calls) == 1
     assert rec.calls[0][0] == endpoint and rec.calls[0][1].model == "synthetic-model"
     assert len(rec.sent) == 1 and rec.sent[0]
+
+
+@pytest.mark.parametrize(
+    "effort,expected", [(None, None), ("low", "low"), ("xhigh", "high"), ("max", "high")]
+)
+def test_gemini_factory_supports_json_images_and_effort(effort: str | None, expected: str | None) -> None:
+    endpoint = Endpoint(
+        "gemini",
+        EndpointKind("gemini"),
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        frozenset({DataClass.PUBLIC}),
+    )
+    model = default_chat_factory(
+        endpoint, StageConfig("s", "gemini", "gemini-test", effort=effort, response_format="json"), "fake-key"
+    )
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": "Describe"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+    )
+    payload = model._get_request_payload([message])  # type: ignore[attr-defined]
+    assert payload["model"] == "gemini-test"
+    assert payload.get("reasoning_effort") == expected
+    assert payload["response_format"] == {"type": "json_object"}
+    assert payload["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png")
+    assert str(model.openai_api_base) == endpoint.base_url  # type: ignore[attr-defined]
+
+
+def test_gemini_company_mail_uses_selected_connection(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    endpoint = replace(LOCAL, name="gemini", kind=EndpointKind("gemini"))
+    save_endpoint(default_config_store(), endpoint)
+    save_stage(default_config_store(), StageConfig("gemini_test", "gemini", "gemini-test"))
+    recorder = Recorder()
+    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
+    result = gateway.invoke(conn, "gemini_test", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
+    assert result.status == "done" and len(recorder.calls) == 1
+
+
+def test_gemini_model_listing_uses_authenticated_openai_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    import openai
+
+    from mailmgr.core.llm.gateway import default_model_lister
+
+    original = openai.OpenAI
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        assert request.headers["authorization"] == "Bearer synthetic-key"
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "gemini-b", "object": "model", "created": 0, "owned_by": "google"},
+                    {"id": "gemini-a", "object": "model", "created": 0, "owned_by": "google"},
+                ],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: original(**kwargs, http_client=http_client))
+        endpoint = Endpoint(
+            "gemini",
+            EndpointKind.GEMINI,
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            frozenset({DataClass.PUBLIC}),
+        )
+        assert default_model_lister(endpoint, "synthetic-key") == ["gemini-a", "gemini-b"]
 
 
 def test_openai_factory_passes_base_url_and_effort() -> None:
@@ -463,7 +532,7 @@ def test_codex_factory_and_kind_round_trip(conn: sqlite3.Connection) -> None:
 
     ep = Endpoint("codex", EndpointKind.CODEX_EXEC, "codex", frozenset({DataClass.PUBLIC}))
     save_endpoint(default_config_store(), ep)
-    assert load_endpoint(default_config_store(), "codex") == ep
+    assert load_endpoint(default_config_store(), "codex") == replace(ep, allowed=frozenset(DataClass))
     model = default_chat_factory(ep, StageConfig("s", "codex", "gpt-5.6-luna", effort="low"), None)
     assert isinstance(model, ChatCodexExec)
     assert (model.executable, model.model, model.effort) == ("codex", "gpt-5.6-luna", "low")

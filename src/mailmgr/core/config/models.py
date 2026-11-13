@@ -41,9 +41,9 @@ class Attachments(ConfigModel):
 class EndpointDocument(ConfigModel):
     # 연결 저장 API(`^[\w-]{1,64}$`)와 같은 규칙. 예전에 저장한 한글 이름도 그대로 옮겨야 한다.
     name: str = Field(min_length=1, max_length=64, pattern=r"^[\w-]+$")
-    kind: Literal["openai", "anthropic", "codex_exec"]
+    kind: Literal["openai", "anthropic", "codex_exec", "gemini"]
     base_url: str = Field(min_length=1)
-    allowed: list[Literal["public", "company_mail"]]
+    allowed: list[Literal["public", "company_mail"]] = Field(default_factory=list)
     credential_name: str | None = None
 
 

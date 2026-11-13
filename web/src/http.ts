@@ -4,7 +4,7 @@ export class HttpError extends Error {
 }
 
 type FieldError = { loc?: unknown[]; msg?: string; type?: string }
-const FIELDS: Record<string, string> = { name: '이름', base_url: '주소', model: '모델', kind: '방식', endpoint: '연결', api_key: 'API 키', allowed: '허용 데이터 등급' }
+const FIELDS: Record<string, string> = { name: '이름', base_url: '주소', model: '모델', kind: '방식', endpoint: '연결', api_key: 'API 키' }
 
 // FastAPI 입력 검사(422)는 칸별 오류 목록을 준다. 거부된 칸과 이유를 그대로 보인다.
 export function errorMessage(status: number, detail: unknown): string {

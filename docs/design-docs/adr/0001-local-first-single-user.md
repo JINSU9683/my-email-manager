@@ -2,11 +2,13 @@
 type: Design
 title: "ADR-0001: 1인용 로컬 우선, 메일 데이터는 PC와 사내망 밖으로 나가지 않는다"
 description: 사용 범위와 LLM 호출 시 데이터 경계에 관한 결정
-status: accepted
+status: superseded
 date: 2026-11-08
 ---
 
 # ADR-0001: 1인용 로컬 우선, 메일 데이터는 PC와 사내망 밖으로 나가지 않는다
+
+LLM 데이터 등급 차단 결정은 2026-11-13 [ADR-0012](0012-network-managed-api-access.md)로 대체되었다. 아래는 당시 결정 기록이며 1인용 로컬 실행 원칙은 유지한다.
 
 회사 메일을 다루는 개인 업무 도구이므로 사용자 한 명이 자기 PC에서 실행하는 형태로 만든다. 메일 원문, 저장소, 인덱스는 그 PC를 떠나지 않는다. LLM 호출은 로컬 모델과 사내 endpoint로만 하고, 공용 외부 API(OpenAI 등)는 provider별로 "보낼 수 있는 데이터 등급"을 설정해 회사 메일이 넘어가지 않게 막는다. 개발은 개인 PC(RTX 3070 Ti 8GB)에서 합성·개인 샘플 메일로 하고, 실제 회사 PST는 회사 PC(RTX A4000 16GB, 기존 Outlook)에서만 다룬다.
 
