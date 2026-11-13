@@ -8,6 +8,7 @@
   uv run python scripts/stress_build.py --pst C:\\사본\\sample.pst --scenarios pause,kill
   uv run python scripts/stress_build.py --synthetic 50000 --scenarios latency --budget 3600
   uv run python scripts/stress_build.py --pst ... --with-interpretation   (해석 시간대를 지금으로 둔다)
+  uv run python scripts/stress_build.py --pst ... --outlook   (사본 PST를 Outlook에 잠시 연결해 COM으로 적재)
 
 합격 기준(docs/product-specs/initial-build-spec.md):
   일시정지·취소 요청 응답 0.5초 이내, 실제 멈춤 5초 이내,
@@ -410,9 +411,60 @@ class Run:
         if self.args.pst:
             copy = self.work / "source.pst"
             shutil.copy2(self.args.pst, copy)
+            if self.args.outlook:
+                folders = self.attach_outlook(copy)
+                self.api.call("POST", "/sources/outlook", {"folders": folders}, timeout=300)
+                return
             items = self.api.call("POST", "/sources/pst", {"paths": [str(copy)]}, timeout=300)["items"]
             if not any("id" in item for item in items):
                 raise RuntimeError("PST를 등록하지 못했다")
+
+    def attach_outlook(self, copy: Path) -> list[dict[str, str]]:
+        """사본 PST만 Outlook에 잠시 연결하고 그 안의 메일 폴더를 돌려준다(사용자 메일함은 읽지 않는다)."""
+        from mailmgr.core.outlook import OutlookSession, com_retry
+
+        self.outlook = OutlookSession.launch()
+        ns = self.outlook.namespace
+        com_retry(lambda: ns.AddStore(str(copy)))
+        self.outlook_pst = str(copy).lower()
+        store = next(s for s in ns.Stores if (s.FilePath or "").lower() == self.outlook_pst)
+        folders: list[dict[str, str]] = []
+
+        def walk(folder: Any) -> None:
+            if int(folder.DefaultItemType) == 0 and int(folder.Items.Count) > 0:
+                folders.append(
+                    {
+                        "entry_id": str(folder.EntryID),
+                        "store_id": str(store.StoreID),
+                        "path": str(folder.FolderPath),
+                    }
+                )
+            for child in folder.Folders:
+                walk(child)
+
+        walk(store.GetRootFolder())
+        if not folders:
+            raise RuntimeError("연결한 사본 PST에 메일 폴더가 없다")
+        self.note(event="outlook_attached", folders=len(folders))
+        return folders
+
+    def detach_outlook(self) -> None:
+        session = self.__dict__.pop("outlook", None)
+        if session is None:
+            return
+        from mailmgr.core.outlook import com_retry
+
+        def remove(ns: Any, root: Any) -> None:
+            com_retry(lambda: ns.RemoveStore(root))
+
+        try:
+            ns: Any = session.namespace
+            for store in ns.Stores:
+                if (store.FilePath or "").lower() == self.outlook_pst:
+                    remove(ns, store.GetRootFolder())
+            store = ns = None  # COM 참조를 놓아야 Outlook이 종료된다
+        finally:
+            session.close()  # 도구가 띄운 Outlook이면 닫는다(ADR-0004)
 
     def start_initial(self) -> int:
         return int(self.api.call("POST", "/builds", {"kind": "initial"})["id"])
@@ -640,6 +692,13 @@ class Run:
 def scenario(args: argparse.Namespace, name: str) -> dict[str, Any]:
     print(f"\n=== {name} ===", flush=True)
     run = Run(args, name)
+    try:
+        return _scenario(args, name, run)
+    finally:
+        run.detach_outlook()  # 서버를 끝낸 뒤 사본 PST 연결을 끊는다
+
+
+def _scenario(args: argparse.Namespace, name: str, run: Run) -> dict[str, Any]:
     outcome: dict[str, str] = {}
     try:
         run.setup()
@@ -821,6 +880,9 @@ def main() -> None:
     )
     parser.add_argument("--budget", type=float, default=3600, help="빌드 하나의 최대 시간(초)")
     parser.add_argument("--with-interpretation", action="store_true")
+    parser.add_argument(
+        "--outlook", action="store_true", help="사본 PST를 Outlook에 잠시 연결해 COM으로 적재한다(--pst 필요)"
+    )
     parser.add_argument("--seed", type=int, default=20261113)
     parser.add_argument("--kills-per-step", type=int, default=3, help="단계마다 강제 종료 최대 횟수")
     parser.add_argument("--keep", action="store_true", help="시험 폴더를 지우지 않는다")
@@ -831,6 +893,8 @@ def main() -> None:
     random.seed(args.seed)
     if args.pst and not args.pst.is_file():
         parser.error("PST 파일이 없습니다")
+    if args.outlook and not args.pst:
+        parser.error("--outlook에는 --pst가 필요합니다")
     path = args.result or Path(tempfile.gettempdir()) / f"mailmgr-stress-{datetime.now():%Y%m%d-%H%M%S}.json"
     results: list[dict[str, Any]] = []
     if args.baseline_json:
