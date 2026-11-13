@@ -35,6 +35,19 @@ class SearchTuning:
 TUNING = SearchTuning()
 MAX_QUERY_LENGTH = 2000
 MAX_VARIANTS = 3
+# 기간일 가능성을 넓게 인정한다. 애매한 표현은 모델 해석을 보존하고,
+# 단서가 전혀 없는 질문에만 모델이 덧붙인 기간을 버린다.
+_PERIOD_EXPRESSION = re.compile(
+    r"\d|지난|이번|다음|최근|요즘|어제|그제|그저께|오늘|내일|올해|작년|재작년|내년"
+    r"|금주|전주|월|주|분기|반기|연말|연초"
+    r"|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+    r"|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?"
+    r"|fri(?:day)?|sat(?:urday)?|sun(?:day)?|today|yesterday|tomorrow|weeks?|months?"
+    r"|years?|quarters?|recent(?:ly)?|last|this|next|since|until|before|after|ago)\b",
+    re.I,
+)
+_LAST_WEEK_EXPRESSION = re.compile(r"지난\s*주|\blast\s+week\b", re.I)
 
 
 def _text(value: object, maximum: int = MAX_QUERY_LENGTH) -> str:
@@ -105,12 +118,14 @@ def parse_rewrite(
     )
     filters = raw.get("filters", raw)
     parsed_filters = parse_filters(filters) if isinstance(filters, Mapping) else Filters()
+    if not _PERIOD_EXPRESSION.search(original):
+        parsed_filters = Filters(people=parsed_filters.people)
     # 모델이 명시한 달력 주와 모순되는 날짜를 돌려주는 경우만 바로잡는다.
     # 여러 기간을 비교하거나 범위를 확장하는 질문은 모델 해석을 보존한다.
     if (
         today is not None
         and isinstance(raw.get("filters"), Mapping)
-        and re.search(r"지난\s*주|\blast\s+week\b", original, re.I)
+        and _LAST_WEEK_EXPRESSION.search(original)
         and not re.search(
             r"이번|다음|지난\s*달|비교|대비|이후|이전|부터|까지|\d+\s*(월|일)|\d{4}[-./]|[월화수목금토일]요일"
             r"|\b(this|next|after|before|since|until|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
@@ -128,14 +143,17 @@ def _last_week(today: date) -> tuple[str, str]:
     return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
 
 
-def rewrite_context(today: date) -> str:
-    last_start, last_end = _last_week(today)
-    return f"오늘 {today.isoformat()}. 지난주는 {last_start}~{last_end}이다."
+def rewrite_context(today: date, original: str) -> str:
+    context = f"오늘 {today.isoformat()}."
+    if _LAST_WEEK_EXPRESSION.search(original):
+        last_start, last_end = _last_week(today)
+        context += f" 지난주는 {last_start}~{last_end}이다."
+    return context
 
 
-def rewrite_prompt(today: date, system_prompt: str) -> str:
+def rewrite_prompt(today: date, system_prompt: str, original: str) -> str:
     """직접 호출하는 도메인 시험과 도구용 기본 지시문."""
-    return f"{rewrite_context(today)} {system_prompt}"
+    return f"{rewrite_context(today, original)} {system_prompt}"
 
 
 def rrf(

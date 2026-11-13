@@ -235,7 +235,7 @@ class SearchRuntime:
                 return llm.invoke(
                     store.writer,
                     QUERY_REWRITE_STAGE,
-                    [HumanMessage(rewrite_context(today)), HumanMessage(question)],
+                    [HumanMessage(rewrite_context(today, question)), HumanMessage(question)],
                     DataClass.COMPANY_MAIL,
                 )
 

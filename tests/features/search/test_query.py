@@ -75,7 +75,13 @@ def test_rewrite_reuse_chip_removal_and_cross_language(store: Store) -> None:
 
     def rewrite(question: str, today: date) -> str:
         calls.append(today)
-        return json.dumps({"query": "예산", "variants": ["budget"], "filters": {"people": ["박지훈"]}})
+        return json.dumps(
+            {
+                "query": "예산",
+                "variants": ["budget"],
+                "filters": {"from": "2026-11-02", "to": "2026-11-08", "people": ["박지훈"]},
+            }
+        )
 
     service = SearchService(fake, rewrite_call=rewrite, today=lambda: date(2026, 11, 9))
     first = service.search(store.writer, "예산 승인", mode="keyword", rerank=False)

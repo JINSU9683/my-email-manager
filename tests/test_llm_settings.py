@@ -261,8 +261,12 @@ def test_saved_connection_error_reports_elapsed_without_exposing_key(
         assert result.json()["detail"] and "secret" not in result.text
 
 
-def test_query_rewrite_uses_database_prompt_and_separate_date(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("question", "last_week"),
+    [("측정", False), ("지난주 측정", True), ("last week measurement", True)],
+)
+def test_query_rewrite_uses_database_prompt_and_question_specific_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str, last_week: bool
 ) -> None:
     import mailmgr.app.search_runtime as runtime_module
 
@@ -283,10 +287,12 @@ def test_query_rewrite_uses_database_prompt_and_separate_date(
         gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
         monkeypatch.setattr(runtime_module, "LlmGateway", lambda *_, **__: gateway)
         runtime = runtime_module.SearchRuntime(Settings(data_dir=tmp_path))
-        assert runtime.rewrite("측정", date(2026, 11, 12))
+        assert runtime.rewrite(question, date(2026, 11, 12))
         assert recorder.sent[0][0].content == "custom query instruction"
         assert "2026-11-12" in recorder.sent[0][1].content
-        assert recorder.sent[0][-1].content == "측정"
+        assert ("2026-11-02~2026-11-08" in recorder.sent[0][1].content) is last_week
+        assert ("지난주" in recorder.sent[0][1].content) is last_week
+        assert recorder.sent[0][-1].content == question
         assert store.writer.execute("SELECT prompt_version FROM ai_run").fetchone()[0] == prompt_version(
             "custom query instruction", None
         )

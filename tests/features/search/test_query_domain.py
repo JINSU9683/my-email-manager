@@ -15,6 +15,7 @@ from mailmgr.features.search.domain.query import (
     preview,
     recall_at_k,
     reciprocal_rank,
+    rewrite_context,
     rewrite_prompt,
     rrf,
 )
@@ -27,7 +28,7 @@ def test_rewrite_validates_each_field_independently() -> None:
             "variants": ["budget", "예산", "비용", "cost", "extra"],
             "filters": {"from": "2026-02-30", "to": "2026-03-01", "people": ["박지훈", 1]},
         },
-        "질문",
+        "3월 질문",
     )
     assert got == Rewrite("예산", ("budget", "비용", "cost"), Filters(None, "2026-03-01", ("박지훈",)))
     assert parse_rewrite("bad json", "원문") == Rewrite("원문")
@@ -38,17 +39,125 @@ def test_rewrite_validates_each_field_independently() -> None:
 
 def test_relative_dates_are_anchored_in_the_prompt() -> None:
     assert "2026-11-09" in rewrite_prompt(
-        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or ""
+        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or "", "예산 검토"
     )
     assert "추측하지" in rewrite_prompt(
-        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or ""
+        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or "", "예산 검토"
     )
     assert "2026-11-02~2026-11-08" in rewrite_prompt(
-        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or ""
+        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or "", "지난주 예산 검토"
     )
     assert "2025-12-29~2026-01-04" in rewrite_prompt(
-        date(2026, 1, 5), default_stages()["query_rewrite"].system_prompt or ""
+        date(2026, 1, 5), default_stages()["query_rewrite"].system_prompt or "", "last week budget"
     )
+    assert "2026-11-02~2026-11-08" not in rewrite_prompt(date(2026, 11, 9), "custom instruction", "예산 검토")
+
+
+@pytest.mark.parametrize(
+    "question", ["예산 검토", "budget review", "게이트 드라이버 회의", "박지훈", "Alice"]
+)
+@pytest.mark.parametrize("nested", [True, False])
+def test_rewrite_discards_unrequested_dates_and_preserves_people(question: str, nested: bool) -> None:
+    fields = {"from": "2026-11-02", "to": "2026-11-08", "people": ["박지훈"]}
+    response = {"filters": fields} if nested else fields
+    assert parse_rewrite(response, question, today=date(2026, 11, 13)).filters == Filters(people=("박지훈",))
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "지난주",
+        "3월",
+        "지난달",
+        "어제",
+        "2026-03",
+        "last week",
+        "March",
+        "지난",
+        "이번",
+        "다음",
+        "최근",
+        "요즘",
+        "그제",
+        "그저께",
+        "오늘",
+        "내일",
+        "올해",
+        "작년",
+        "재작년",
+        "내년",
+        "금주",
+        "전주",
+        "월",
+        "주",
+        "분기",
+        "반기",
+        "연말",
+        "연초",
+        "January",
+        "February",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "today",
+        "yesterday",
+        "tomorrow",
+        "week",
+        "month",
+        "year",
+        "quarter",
+        "recent",
+        "last",
+        "this",
+        "next",
+        "since",
+        "until",
+        "before",
+        "after",
+        "ago",
+        "Q1",
+        "1",
+        "Jan.",
+        "Mon.",
+        "weeks",
+        "recently",
+    ],
+)
+def test_rewrite_preserves_model_dates_when_period_is_possible(expression: str) -> None:
+    response = {"filters": {"from": "2026-03-01", "to": "2026-03-31", "people": ["박지훈"]}}
+    assert parse_rewrite(response, f"{expression} 예산 검토").filters == Filters(
+        "2026-03-01", "2026-03-31", ("박지훈",)
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "last_week"),
+    [
+        ("예산 검토", False),
+        ("3월 회의록", False),
+        ("지난주 예산", True),
+        ("지난 주 예산", True),
+        ("LAST WEEK budget", True),
+    ],
+)
+def test_context_only_explains_last_week_when_requested(question: str, last_week: bool) -> None:
+    context = rewrite_context(date(2026, 11, 13), question)
+    assert "2026-11-13" in context
+    assert ("2026-11-02~2026-11-08" in context) is last_week
+    assert ("지난주" in context) is last_week
 
 
 def test_rrf_weights_and_deduplication() -> None:
