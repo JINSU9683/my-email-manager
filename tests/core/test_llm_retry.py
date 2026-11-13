@@ -93,7 +93,7 @@ class _StatusError(Exception):
 
 
 @pytest.mark.parametrize(
-    "exc", [ConnectionError("down"), TimeoutError(), _StatusError(500), _StatusError(404), _StatusError(429)]
+    "exc", [ConnectionError("down"), TimeoutError(), _StatusError(500), _StatusError(404)]
 )
 def test_connection_errors_stop_the_job_instead_of_failing_items(tmp_path: Path, exc: Exception) -> None:
     """Ollama가 꺼져 있을 때 항목을 failed로 굳히면 다시 고르지 않으므로 작업을 멈춰야 한다."""

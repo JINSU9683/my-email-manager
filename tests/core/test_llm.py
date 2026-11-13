@@ -146,6 +146,8 @@ def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connecti
         "max_tokens": 4096,
         "num_ctx": 8192,
         "thinking": False,
+        "waited_seconds": 0.0,
+        "http_429_count": 0,
     }
     assert (row["input_tokens"], row["output_tokens"]) == (11, 3)
 

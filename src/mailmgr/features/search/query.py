@@ -16,6 +16,7 @@ import sqlite_vec  # type: ignore[import-untyped]
 from mailmgr.core.embedding import Embedding, EmbeddingNotReady
 from mailmgr.core.embedding.readiness import query_readiness_budget
 from mailmgr.core.jobs import GpuLease
+from mailmgr.core.llm import RateLimited
 from mailmgr.features.search.adapters.kiwi import Tokenizer, default_tokenizer
 from mailmgr.features.search.adapters.reranker import Reranker, RerankerUnavailable
 from mailmgr.features.search.domain.query import (
@@ -139,6 +140,8 @@ class SearchService:
                     skipped["rewrite"] = "질의 변환 생략: 유효한 변환 없음"
             except InterruptedError:
                 raise
+            except RateLimited:
+                skipped["rewrite"] = "질의 변환 생략: 요청 한도"
             except TimeoutError:
                 skipped["rewrite"] = "질의 변환 생략: 시간 초과"
             except Exception:

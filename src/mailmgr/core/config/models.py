@@ -45,6 +45,7 @@ class EndpointDocument(ConfigModel):
     base_url: str = Field(min_length=1)
     allowed: list[Literal["public", "company_mail"]] = Field(default_factory=list)
     credential_name: str | None = None
+    rpm: int | None = Field(default=None, ge=1, le=10000)
 
 
 class StageDocument(ConfigModel):

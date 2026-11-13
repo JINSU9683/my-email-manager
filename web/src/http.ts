@@ -4,7 +4,7 @@ export class HttpError extends Error {
 }
 
 type FieldError = { loc?: unknown[]; msg?: string; type?: string }
-const FIELDS: Record<string, string> = { name: '이름', base_url: '주소', model: '모델', kind: '방식', endpoint: '연결', api_key: 'API 키' }
+const FIELDS: Record<string, string> = { name: '이름', base_url: '주소', model: '모델', kind: '방식', endpoint: '연결', api_key: 'API 키', rpm: '분당 요청 수' }
 
 // FastAPI 입력 검사(422)는 칸별 오류 목록을 준다. 거부된 칸과 이유를 그대로 보인다.
 export function errorMessage(status: number, detail: unknown): string {
@@ -13,6 +13,7 @@ export function errorMessage(status: number, detail: unknown): string {
     return (detail as FieldError[]).map(e => {
       const key = String(e.loc?.[e.loc.length - 1] ?? '')
       const field = FIELDS[key] ?? key
+      if (key === 'rpm') return '분당 요청 수: 1~10000 사이의 정수를 입력하거나 비워 두세요'
       if (key === 'name' && e.type === 'string_pattern_mismatch') return '이름: 글자·숫자·_·-만 64자까지 쓸 수 있습니다(공백·점·콜론·슬래시 불가)'
       return field ? `${field}: ${e.msg ?? '형식이 맞지 않습니다'}` : (e.msg ?? '형식이 맞지 않습니다')
     }).join(' / ')

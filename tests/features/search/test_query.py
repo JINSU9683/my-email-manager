@@ -4,7 +4,9 @@ import json
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
 from threading import Event, Thread
+from time import perf_counter
 
 import pytest
 
@@ -108,6 +110,43 @@ def test_timeout_and_failed_rewrite_fall_back(store: Store) -> None:
         assert "시간 초과" in result["skipped"]["rewrite"]
     finally:
         finish.set()
+
+
+def test_rate_limited_runtime_rewrite_skips_immediately_preserving_first_results(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mailmgr.app.search_runtime as runtime_module
+    from core.test_llm_rate_limit import Clock, Factory
+    from mailmgr.app.config import Settings
+    from mailmgr.core.config import default_config_store
+    from mailmgr.core.llm import (
+        LlmGateway,
+        MemoryCredentialStore,
+        load_endpoint,
+        load_stage,
+        save_endpoint,
+        save_stage,
+    )
+
+    fake = populated(store)
+    config = default_config_store()
+    ep = replace(load_endpoint(config, "ollama"), name="fake-api", rpm=1)
+    save_endpoint(config, ep)
+    save_stage(config, replace(load_stage(config, "query_rewrite"), endpoint=ep.name))
+    clock = Clock()
+    factory = Factory(clock)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, rate_limiter=clock.limiter())
+    assert gw.test_endpoint(ep, "fake")[0]
+    monkeypatch.setattr(runtime_module, "LlmGateway", lambda *_, **__: gw)
+    runtime = runtime_module.SearchRuntime(Settings(data_dir=store.data_dir))
+    service = SearchService(fake, rewrite_call=runtime.rewrite)
+    baseline = service.search(store.writer, "예산", mode="keyword", rewrite=False, rerank=False)
+    tick = perf_counter()
+    result = service.search(store.writer, "예산", mode="keyword", rerank=False)
+    assert perf_counter() - tick < 0.5
+    assert result["skipped"]["rewrite"] == "질의 변환 생략: 요청 한도"
+    assert result["mail_ids"] == baseline["mail_ids"] and result["items"] == baseline["items"]
+    assert len(factory.sent) == 1 and clock.sleeps == []
 
 
 def test_stale_live_and_excluded_results_never_leak(store: Store) -> None:

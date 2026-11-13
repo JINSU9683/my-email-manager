@@ -31,6 +31,7 @@ from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_endpoint, load_stage
 from mailmgr.core.llm.credentials import CredentialStore
 from mailmgr.core.llm.prompts import remember_prompt
+from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited, RateLimiter, RateStats, TestStopped
 from mailmgr.core.store.db import now_utc
 
 ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
@@ -209,7 +210,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "api_key": api_key or NO_KEY,
             "max_tokens": st.max_tokens,
             "timeout": st.timeout,
-            "max_retries": st.retries,
+            "max_retries": 0,  # 실제 전송별 예약·429 재시도는 게이트웨이가 맡는다.
         }
         if st.effort:
             # 모델 세대별로 지원 값이 달라 Gemini는 공통 low/medium/high로 제한한다.
@@ -231,7 +232,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
         "api_key": api_key or NO_KEY,
         "max_tokens": st.max_tokens,
         "timeout": st.timeout,
-        "max_retries": st.retries,
+        "max_retries": 0,
     }
     if st.effort:
         kwargs["reasoning_effort"] = st.effort  # 요청의 output_config.effort로 들어간다
@@ -247,11 +248,16 @@ class LlmGateway:
         model_lister: ModelLister = default_model_lister,
         *,
         config: ConfigStore | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.config = config or default_config_store()
         self.credentials = credentials
         self.chat_factory = chat_factory
         self.model_lister = model_lister
+        self.rate_limiter = rate_limiter or PROCESS_RATE_LIMITER
+
+    def _rate_key(self, ep: Endpoint) -> tuple[str, str]:
+        return str(self.config.config_dir.resolve()), ep.name
 
     def invoke(
         self,
@@ -262,14 +268,16 @@ class LlmGateway:
         validate: Callable[[str], object] | None = None,
         retry_instruction: str | None = None,
         fit: Fit | None = None,
+        *,
+        wait_limit: float | None = None,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
         fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
         """
-        return self.prepare(stage, messages, data_class, validate, retry_instruction, fit).run(
-            partial(_insert_run, conn)
-        )
+        return self.prepare(
+            stage, messages, data_class, validate, retry_instruction, fit, wait_limit=wait_limit
+        ).run(partial(_insert_run, conn))
 
     def prepare(
         self,
@@ -279,6 +287,8 @@ class LlmGateway:
         validate: Callable[[str], object] | None = None,
         retry_instruction: str | None = None,
         fit: Fit | None = None,
+        *,
+        wait_limit: float | None = None,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -289,12 +299,37 @@ class LlmGateway:
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         ep = load_endpoint(self.config, st.endpoint)
         remember_prompt(self.config, st)
+
         # 모델 객체는 실제로 부를 때 만든다(밖에서 부르는 호출을 다시 준비해도 연결을 새로 만들지 않는다).
+        def model(remaining: float | None) -> BaseChatModel:
+            timed = (
+                replace(st, timeout=min(st.timeout, max(0.001, remaining))) if remaining is not None else st
+            )
+            return self._model(ep, timed)
+
         return LlmCall(
-            stage, st, ep, partial(self._model, ep, st), messages, validate, retry_instruction, fit
+            stage,
+            st,
+            ep,
+            model,
+            messages,
+            validate,
+            retry_instruction,
+            fit,
+            self.rate_limiter,
+            self._rate_key(ep),
+            wait_limit,
         )
 
-    def test_endpoint(self, ep: Endpoint, model: str, effort: str | None = None) -> tuple[bool, float, str]:
+    def test_endpoint(
+        self,
+        ep: Endpoint,
+        model: str,
+        effort: str | None = None,
+        *,
+        notify: Callable[[float | None], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[bool, float, str]:
         """연결 시험: 메일 내용 없는 짧은 요청을 보내 (성공 여부, 걸린 초, 응답 또는 오류)를 돌려준다.
 
         추론 모델은 출력 토큰 일부를 생각에 쓰므로 한도를 넉넉히 둔다.
@@ -309,17 +344,36 @@ class LlmGateway:
             return text.replace(secret, "[키 제거됨]") if secret else text
 
         try:
-            reply = self._model(ep, st).invoke([HumanMessage("Reply with the single word: pong")])
+            chat = self._model(ep, st)
+            reply = self.rate_limiter.call(
+                self._rate_key(ep),
+                ep.rpm,
+                lambda _: chat.invoke([HumanMessage("Reply with the single word: pong")]),
+                notify=notify,
+                cancelled=cancelled,
+            )
         except Exception as exc:  # 연결 시험은 실패 원인을 화면에 보여 준다
             return False, round(time.perf_counter() - started, 2), redact(f"{type(exc).__name__}: {exc}")
         return True, round(time.perf_counter() - started, 2), redact(_text_of(reply))[:200]
 
-    def list_models(self, ep: Endpoint) -> list[str]:
+    def list_models(
+        self,
+        ep: Endpoint,
+        *,
+        notify: Callable[[float | None], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> list[str]:
         """연결의 모델 목록(메일 내용 없는 요청). 목록 API가 없으면 NotImplementedError."""
         if ep.kind == EndpointKind.CODEX_EXEC:
             raise NotImplementedError("모델 목록을 주지 않는 연결입니다")
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
-        return self.model_lister(ep, api_key)
+        return self.rate_limiter.call(
+            self._rate_key(ep),
+            ep.rpm,
+            lambda _: self.model_lister(ep, api_key),
+            notify=notify,
+            cancelled=cancelled,
+        )
 
     def _model(self, ep: Endpoint, st: StageConfig) -> BaseChatModel:
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
@@ -374,11 +428,14 @@ class LlmCall:
         stage: str,
         st: StageConfig,
         ep: Endpoint,
-        model: Callable[[], BaseChatModel],
+        model: Callable[[float | None], BaseChatModel],
         messages: Sequence[BaseMessage],
         validate: Callable[[str], object] | None,
         retry_instruction: str | None,
         fit: Fit | None,
+        rate_limiter: RateLimiter,
+        rate_key: tuple[str, str],
+        wait_limit: float | None,
     ) -> None:
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
         self.messages, self.validate, self.retry_instruction, self.fit = (
@@ -387,6 +444,7 @@ class LlmCall:
             retry_instruction,
             fit,
         )
+        self.rate_limiter, self.rate_key, self.wait_limit = rate_limiter, rate_key, wait_limit
 
     def run_detached(self) -> DetachedResult:
         """DB 연결 없이 모델을 부른다(보조 스레드에서 불러도 된다). 기록은 save(conn) 때 쓴다."""
@@ -402,7 +460,10 @@ class LlmCall:
             return DetachedResult(rows, None, exc)
 
     def run(self, record: Callable[[RunRow], int]) -> LlmResult:
-        st, ep, model, fit = self.st, self.ep, self.model(), self.fit
+        st, ep, fit = self.st, self.ep, self.fit
+        limiter = self.rate_limiter
+        deadline = limiter.clock() + self.wait_limit if self.wait_limit is not None else None
+        model = self.model(None)
         thinking = getattr(model, "reasoning", None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         limit = input_limit(ep, st) if fit is not None else NO_LIMIT
@@ -412,13 +473,20 @@ class LlmCall:
         for attempt in range(1, attempts + 1):
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
+            stats = RateStats()
             try:
                 attempt_messages = (
                     [*full, HumanMessage(self.retry_instruction)]
                     if attempt > 1 and self.retry_instruction
                     else full
                 )
-                reply = model.invoke(attempt_messages)
+                reply = limiter.call(
+                    self.rate_key,
+                    ep.rpm,
+                    partial(self._send, model, attempt_messages),
+                    deadline=deadline,
+                    stats=stats,
+                )
                 text = _text_of(reply).strip()
                 usage = getattr(reply, "usage_metadata", None) or {}
                 meta = reply.response_metadata
@@ -429,6 +497,8 @@ class LlmCall:
                     raise InvalidResponse("빈 응답")
                 if self.validate is not None:
                     self.validate(text)
+            except (RateLimited, TestStopped):
+                raise
             except Exception as exc:
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
                 if overflow is not None and fit is not None:
@@ -453,6 +523,8 @@ class LlmCall:
                             "max_tokens": st.max_tokens,
                             "num_ctx": st.num_ctx,
                             "thinking": thinking is True,
+                            "waited_seconds": round(stats.waited_seconds, 3),
+                            "http_429_count": stats.http_429_count,
                         },
                         sort_keys=True,
                     ),
@@ -468,3 +540,8 @@ class LlmCall:
             if status == "done" or attempt == attempts:
                 return LlmResult(text, run_id, st.model, ep.name, status, attempt)
         raise AssertionError("도달할 수 없는 재시도 상태")
+
+    def _send(
+        self, model: BaseChatModel, messages: Sequence[BaseMessage], remaining: float | None
+    ) -> BaseMessage:
+        return (self.model(remaining) if remaining is not None else model).invoke(messages)

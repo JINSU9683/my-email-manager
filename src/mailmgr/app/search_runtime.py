@@ -36,7 +36,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.adapters.ollama import unload_all, warm
 from mailmgr.features.search.adapters.kiwi import Tokenizer, default_tokenizer, use_tokenizer
 from mailmgr.features.search.adapters.tokens import CounterFactory, use_model_counter
-from mailmgr.features.search.domain.query import rewrite_context, tuning_summary
+from mailmgr.features.search.domain.query import TUNING, rewrite_context, tuning_summary
 from mailmgr.features.search.evaluation import run_evaluation
 from mailmgr.features.search.query import SearchService
 
@@ -226,10 +226,12 @@ class SearchRuntime:
         return name if isinstance(name, str) and name else None
 
     def rewrite(self, question: str, today: date) -> str:
+        started = monotonic()
         store = Store(self.settings.data_dir)
         try:
             llm = LlmGateway(WindowsCredentialStore(), self.settings.data_dir / "logs", config=self.config)
             stage = load_stage(self.config, QUERY_REWRITE_STAGE)
+            deadline = started + min(stage.timeout, TUNING.rewrite_timeout)
 
             def invoke() -> LlmResult:
                 return llm.invoke(
@@ -237,16 +239,17 @@ class SearchRuntime:
                     QUERY_REWRITE_STAGE,
                     [HumanMessage(rewrite_context(today, question)), HumanMessage(question)],
                     DataClass.COMPANY_MAIL,
+                    wait_limit=max(0.0, deadline - monotonic()),
                 )
 
             if stage.endpoint == "ollama":
-                deadline = monotonic() + 5
+                gpu_deadline = min(deadline, monotonic() + 5)
                 while True:
                     with self.lease.query_use(stage.model) as available:
                         if available:
                             result = invoke()
                             break
-                    if monotonic() >= deadline or self._closing.is_set():
+                    if monotonic() >= gpu_deadline or self._closing.is_set():
                         raise TimeoutError("검색 모델 준비 대기 시간 초과")
                     sleep(0.05)
             else:

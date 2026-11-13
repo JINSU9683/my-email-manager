@@ -1,0 +1,352 @@
+"""가짜 시계·가짜 모델만 쓰는 RPM·429·중단 회귀 시험."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from email.utils import format_datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+
+from mailmgr.app.assembly import open_store
+from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.jobs import STOP_GRACE_SECONDS, JobInterrupted, call_with_stop
+from mailmgr.core.jobs.interrupt import background_work
+from mailmgr.core.jobs.wait import job_wait, rate_waits
+from mailmgr.core.llm import (
+    DataClass,
+    LlmGateway,
+    MemoryCredentialStore,
+    RateLimited,
+    load_endpoint,
+    save_endpoint,
+)
+from mailmgr.core.llm.rate_limit import RateLimiter, RateStats, retry_after
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def limiter(self) -> RateLimiter:
+        return RateLimiter(clock=self.clock, sleep=self.sleep, wall_clock=lambda: 2_000_000_000 + self.now)
+
+
+class TooMany(Exception):
+    status_code = 429
+
+    def __init__(self, after: str | None = None) -> None:
+        super().__init__("must-not-log-mail-or-key")
+        self.response = SimpleNamespace(headers={"Retry-After": after} if after is not None else {})
+
+
+class Factory:
+    def __init__(self, clock: Clock, replies: list[AIMessage | Exception] | None = None) -> None:
+        self.clock = clock
+        self.sent: list[float] = []
+        self.timeouts: list[float] = []
+        self.replies = replies or []
+
+    def __call__(self, ep: Any, st: Any, key: Any) -> BaseChatModel:
+        factory = self
+
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                factory.sent.append(factory.clock.now)
+                factory.timeouts.append(st.timeout)
+                value = factory.replies.pop(0) if factory.replies else AIMessage("ok")
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+        return Model(messages=iter([]))
+
+
+def gateway(tmp_path: Path, clock: Clock, rpm: int | None, factory: Factory) -> LlmGateway:
+    config = default_config_store()
+    save_endpoint(config, replace(load_endpoint(config, "ollama"), rpm=rpm))
+    return LlmGateway(
+        MemoryCredentialStore(), tmp_path / "logs", factory, config=config, rate_limiter=clock.limiter()
+    )
+
+
+def test_five_rpm_twelve_background_requests_all_succeed(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock)
+    gw = gateway(tmp_path, clock, 5, factory)
+    with closing(open_store(tmp_path)) as store:
+        with background_work():
+            results = [
+                gw.invoke(store.writer, "triage", [HumanMessage("synthetic")], DataClass.COMPANY_MAIL)
+                for _ in range(12)
+            ]
+        assert all(result.status == "done" for result in results)
+        assert len(factory.sent) == 12 and factory.sent[-1] == pytest.approx(120)
+        for end in factory.sent:
+            assert sum(end - 60 < stamp <= end for stamp in factory.sent) <= 5
+        assert store.writer.execute("SELECT COUNT(*) FROM ai_run WHERE status!='done'").fetchone()[0] == 0
+        assert store.writer.execute("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
+
+
+def test_unlimited_has_no_wait_and_enabling_counts_recent_sends(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock)
+    gw = gateway(tmp_path, clock, None, factory)
+    with closing(open_store(tmp_path)) as store:
+        for _ in range(12):
+            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        assert clock.sleeps == [] and factory.sent == [0] * 12
+        save_endpoint(gw.config, replace(load_endpoint(gw.config, "ollama"), rpm=5))
+        with pytest.raises(RateLimited):
+            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC, wait_limit=8)
+        assert clock.sleeps == []
+
+
+def test_global_limiter_shares_gateway_objects_models_stages_and_tests(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock)
+    gw = gateway(tmp_path, clock, 2, factory)
+    other = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path,
+        factory,
+        lambda *_: ["fake"],
+        config=gw.config,
+        rate_limiter=gw.rate_limiter,
+    )
+    with closing(open_store(tmp_path)) as store:
+        gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        other.invoke(store.writer, "image_summary", [], DataClass.PUBLIC)
+        assert other.test_endpoint(load_endpoint(gw.config, "ollama"), "different")[0]
+        assert factory.sent == [0, 0, 60]
+        assert other.list_models(load_endpoint(gw.config, "ollama")) == ["fake"]
+        other.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        assert factory.sent[-1] == 120
+    # 다른 설정 폴더와 다른 연결 이름은 서로 한도를 공유하지 않는다.
+    other_config = ConfigStore(tmp_path / "separate")
+    independent = LlmGateway(
+        MemoryCredentialStore(), tmp_path, factory, config=other_config, rate_limiter=gw.rate_limiter
+    )
+    ep = replace(load_endpoint(gw.config, "ollama"), name="other", rpm=1)
+    assert other.test_endpoint(ep, "fake")[0]
+    assert independent.test_endpoint(replace(ep, name="ollama"), "fake")[0]
+    assert clock.now == 120
+
+
+def test_default_gateway_uses_process_shared_limiter(tmp_path: Path) -> None:
+    first = LlmGateway(MemoryCredentialStore(), tmp_path)
+    second = LlmGateway(MemoryCredentialStore(), tmp_path)
+    assert first.rate_limiter is second.rate_limiter
+
+
+def test_interactive_full_window_skips_immediately_and_short_wait_fits_timeout(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock)
+    gw = gateway(tmp_path, clock, 1, factory)
+    with closing(open_store(tmp_path)) as store:
+        gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC)
+        with pytest.raises(RateLimited, match="요청 한도"):
+            gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        assert clock.now == 0 and clock.sleeps == [] and len(factory.sent) == 1
+        clock.now = 59
+        result = gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        assert result.status == "done" and clock.now == 60
+        assert factory.timeouts[-1] == pytest.approx(7)
+
+
+@pytest.mark.parametrize("after,expected", [("3", 3), (None, 60), ("invalid", 60), ("date", 4)])
+def test_429_retry_after_waits_without_attempt_or_item_failure(
+    tmp_path: Path, after: str | None, expected: float
+) -> None:
+    clock = Clock()
+    if after == "date":
+        after = format_datetime(datetime.fromtimestamp(2_000_000_004, UTC), usegmt=True)
+    factory = Factory(clock, [TooMany(after), AIMessage("ok")])
+    gw = gateway(tmp_path, clock, 5, factory)
+    with closing(open_store(tmp_path)) as store:
+        result = gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        assert result.status == "done" and result.attempts == 1
+        assert factory.sent == pytest.approx([0, expected])
+        rows = store.writer.execute("SELECT status,params FROM ai_run").fetchall()
+        assert len(rows) == 1 and rows[0]["status"] == "done"
+        params = json.loads(rows[0]["params"])
+        assert params["http_429_count"] == 1
+        assert params["waited_seconds"] == pytest.approx(expected)
+        assert "must-not-log" not in str(rows[0]["params"])
+        assert store.writer.execute("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
+
+
+def test_interactive_429_only_retries_once_and_respects_budget(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock, [TooMany("1"), TooMany("1"), AIMessage("unexpected")])
+    gw = gateway(tmp_path, clock, 5, factory)
+    with closing(open_store(tmp_path)) as store:
+        with pytest.raises(RateLimited):
+            gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        assert factory.sent == pytest.approx([0, 1])
+        assert store.writer.execute("SELECT COUNT(*) FROM ai_run").fetchone()[0] == 0
+    clock2 = Clock()
+    factory2 = Factory(clock2, [TooMany("9")])
+    gw2 = gateway(tmp_path, clock2, 5, factory2)
+    with closing(open_store(tmp_path)) as store, pytest.raises(RateLimited):
+        gw2.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+    assert clock2.sleeps == [] and factory2.sent == [0]
+
+
+def test_interactive_429_success_within_budget(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock, [TooMany("2"), AIMessage("ok")])
+    gw = gateway(tmp_path, clock, 5, factory)
+    with closing(open_store(tmp_path)) as store:
+        result = gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        assert result.status == "done" and result.attempts == 1
+        assert factory.timeouts[-1] == pytest.approx(6)
+
+
+def test_wait_stop_obeys_grace_without_sending_and_clears_status(tmp_path: Path) -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    key = ("config", "connection")
+    limiter.call(key, 1, lambda _: "ok")
+    with job_wait(tmp_path, 42), background_work(lambda: True):
+
+        def status(seconds: float | None) -> None:
+            if seconds is not None:
+                assert rate_waits(tmp_path)[42] >= 55
+
+        with pytest.raises(JobInterrupted):
+            limiter.call(key, 1, lambda _: pytest.fail("멈춘 요청을 보내면 안 됨"), notify=status)
+        assert STOP_GRACE_SECONDS <= clock.now < 5
+        assert rate_waits(tmp_path) == {}
+    assert rate_waits(tmp_path) == {}
+
+
+def test_stop_withdrawal_continues_waiting() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    key = ("config", "connection")
+    limiter.call(key, 1, lambda _: "first")
+    with background_work(lambda: clock.now < 1):
+        assert limiter.call(key, 1, lambda _: "second") == "second"
+    assert clock.now == 60
+
+
+def test_call_with_stop_propagates_progress_but_never_calls_owner_stop_in_helper(tmp_path: Path) -> None:
+    owner = threading.get_ident()
+    entered, request_stop, finished = threading.Event(), threading.Event(), threading.Event()
+    limiter = RateLimiter()
+    key = ("config", "connection")
+    limiter.call(key, 1, lambda _: "first")
+
+    def stop() -> bool:
+        assert threading.get_ident() == owner
+        return request_stop.is_set()
+
+    def compute() -> str:
+        try:
+            return limiter.call(
+                key,
+                1,
+                lambda _: pytest.fail("중지한 보조 스레드의 전송"),
+                notify=lambda seconds: entered.set() if seconds else None,
+            )
+        finally:
+            finished.set()
+
+    def trigger() -> None:
+        assert entered.wait(1)
+        request_stop.set()
+
+    threading.Thread(target=trigger, daemon=True).start()
+    with job_wait(tmp_path, 1), background_work(stop):
+        tick = time.monotonic()
+        with pytest.raises(JobInterrupted):
+            call_with_stop(compute, stop, grace=0.02, poll=0.01)
+        assert time.monotonic() - tick < 0.5
+        assert finished.wait(0.5)
+    assert rate_waits(tmp_path) == {}
+
+
+def test_atomic_concurrent_reservations() -> None:
+    limiter = RateLimiter(window=0.03)
+    key = ("config", "connection")
+    guard = threading.Lock()
+    sent: list[float] = []
+
+    def call(_: int) -> None:
+        def send(remaining: float | None) -> None:
+            with guard:
+                sent.append(time.monotonic())
+
+        limiter.call(key, 3, send)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(call, range(12)))
+    assert len(sent) == 12
+    # 보낸 시각은 예약 직후 스케줄링 오차가 있으므로 작은 여유만 둔다.
+    assert all(sent[index + 3] - sent[index] >= 0.025 for index in range(9))
+
+
+@pytest.mark.parametrize("raw", ["NaN", "inf", "bad date"])
+def test_invalid_retry_after(raw: str) -> None:
+    assert retry_after(TooMany(raw), 2_000_000_000) is None
+
+
+def test_429_cooldown_is_shared_with_other_callers() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    key = ("config", "connection")
+
+    def blocked(_: float | None) -> str:
+        raise TooMany("12")
+
+    with pytest.raises(RateLimited):
+        limiter.call(key, 5, blocked, deadline=clock.now + 8)
+    assert clock.now == 0
+    with pytest.raises(RateLimited):
+        limiter.call(key, 5, lambda _: "must not send", deadline=clock.now + 8)
+    stats = RateStats()
+    assert limiter.call(key, 5, lambda _: "ok", stats=stats) == "ok"
+    assert stats.waited_seconds == pytest.approx(12)
+
+
+def test_rate_wait_log_contains_only_numbers(caplog: pytest.LogCaptureFixture) -> None:
+    from mailmgr.app.log_formatter import SafeFormatter
+
+    clock = Clock()
+    limiter = clock.limiter()
+    replies = [TooMany("1"), "ok"]
+
+    def send(_: float | None) -> str:
+        value = replies.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    with caplog.at_level("INFO", logger="mailmgr.core.llm.rate_limit"):
+        assert limiter.call(("config", "connection"), 5, send) == "ok"
+    record = next(
+        record for record in caplog.records if getattr(record, "safe_event", None) == "llm_rate_wait"
+    )
+    value = json.loads(SafeFormatter().format(record))
+    assert value["waited_seconds"] == 1 and value["http_429_count"] == 1
+    assert "must-not-log" not in str(value) and "exception" not in value

@@ -29,7 +29,9 @@ from mailmgr.app.config import Settings
 from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import WINDOW_KEY, backlog, load_window
+from mailmgr.app.llm_trials import Trials
 from mailmgr.core.jobs.gpu import GpuUser
+from mailmgr.core.jobs.wait import rate_waits
 from mailmgr.core.llm import (
     DataClass,
     Endpoint,
@@ -108,16 +110,21 @@ class ModelIn(BaseModel):
     for_rebuild: bool = False
 
 
-class EndpointIn(BaseModel):
+class TrialIn(BaseModel):
+    test_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+class EndpointIn(TrialIn):
     name: str = Field(pattern=r"^[\w-]{1,64}$")
     kind: Literal["openai", "anthropic", "codex_exec", "gemini"] = "openai"
     base_url: str = Field(max_length=2000)
     api_key: SecretStr | None = None
+    rpm: int | None = Field(default=None, ge=1, le=10000, strict=True)
     # 연결 시험에 성공한 모델 이름. 저장할 때 모델 목록에 넣는다.
     models: list[str] = Field(default_factory=list, max_length=500)
 
 
-class TestIn(BaseModel):
+class TestIn(TrialIn):
     model: str = Field(default="gemma4:e4b", min_length=1, max_length=200)
 
 
@@ -334,11 +341,13 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
     }
 
 
-def stage_progress(conn: sqlite3.Connection, bid: int | None) -> list[dict[str, Any]]:
+def stage_progress(
+    conn: sqlite3.Connection, bid: int | None, waits: dict[int, int] | None = None
+) -> list[dict[str, Any]]:
     """물결을 일곱 단계로 합치고 전체 이력의 처리 수를 별도로 유지한다."""
     build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
     rows = conn.execute(
-        "SELECT s.kind,s.build_id,j.state,j.progress_done,"
+        "SELECT s.kind,s.build_id,j.id AS job_id,j.state,j.progress_done,"
         " COALESCE(j.finished_at,c.updated_at,j.started_at) AS last_at,"
         " (b.state!='cancelled' AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0"
         " AND (j.error IS NOT NULL OR EXISTS(SELECT 1 FROM job_failure f"
@@ -372,6 +381,16 @@ def stage_progress(conn: sqlite3.Connection, bid: int | None) -> list[dict[str, 
                 "cumulative": sum(r["progress_done"] or 0 for r in members),
                 "last_at": max((r["last_at"] for r in members if r["last_at"]), default=None),
                 "error": "처리 실패 · 최근 오류를 확인하세요" if any(r["error"] for r in current) else None,
+                "rate_wait_seconds": max(
+                    (
+                        (waits or {})[r["job_id"]]
+                        for r in current
+                        if r["job_id"] in (waits or {}) and r["state"] == "running"
+                    ),
+                    default=None,
+                )
+                if state == "running"
+                else None,
             }
         )
     return stages
@@ -407,6 +426,16 @@ def make_router(
     settings: Settings,
 ) -> APIRouter:
     r = APIRouter(prefix="/api", tags=["build"])
+    trials = Trials()
+
+    @r.get("/llm/tests/{test_id}")
+    async def trial_status(test_id: str) -> dict[str, int | bool | None]:
+        return trials.get(test_id).status()
+
+    @r.delete("/llm/tests/{test_id}")
+    async def trial_stop(test_id: str) -> dict[str, str]:
+        trials.get(test_id).stopped.set()
+        return {"status": "ok"}
 
     async def write(action: Callable[[Store], T]) -> T:
         """요청 쪽 연결의 짧은 트랜잭션으로 바로 쓰고 적재 스레드를 깨운다(적재를 기다리지 않는다).
@@ -501,6 +530,7 @@ def make_router(
                     name=ep.name,
                     kind=ep.kind,
                     base_url=ep.base_url,
+                    rpm=ep.rpm,
                     has_key=bool(ep.credential_name),
                     test_supported=True,
                 )
@@ -529,6 +559,7 @@ def make_router(
                 body.base_url.rstrip("/"),
                 frozenset(DataClass),
                 credential,
+                body.rpm,
             ),
         )
         for model in dict.fromkeys(m.strip() for m in body.models):
@@ -556,8 +587,15 @@ def make_router(
         # 저장 전 시험 키는 메모리에만 둔다.
         memory = MemoryCredentialStore()
         memory.set(ep.name, api_key)
-        scoped_gw = LlmGateway(memory, settings.data_dir / "logs", gw.chat_factory, gw.model_lister)
-        return scoped_gw, Endpoint(ep.name, ep.kind, ep.base_url, ep.allowed, ep.name)
+        scoped_gw = LlmGateway(
+            memory,
+            settings.data_dir / "logs",
+            gw.chat_factory,
+            gw.model_lister,
+            config=gw.config,
+            rate_limiter=gw.rate_limiter,
+        )
+        return scoped_gw, Endpoint(ep.name, ep.kind, ep.base_url, ep.allowed, ep.name, ep.rpm)
 
     def redact(gw: LlmGateway, ep: Endpoint, api_key: str | None, ok: bool, detail: str) -> tuple[bool, str]:
         # 응답은 보여 주되 반사된 자격 증명 값은 제거한다.
@@ -569,24 +607,30 @@ def make_router(
                 return False, "자격 증명을 읽지 못했습니다"
         return ok, (detail.replace(secret, "[키 제거됨]") if secret else detail)[:2000]
 
-    async def perform_test(ep: Endpoint, model: str, api_key: str | None = None) -> dict[str, Any]:
+    async def perform_test(
+        ep: Endpoint, model: str, api_key: str | None = None, test_id: str | None = None
+    ) -> dict[str, Any]:
         gw, ep = scoped(ep, api_key)
         started = time.perf_counter()
         try:
-            ok, seconds, detail = await asyncio.to_thread(gw.test_endpoint, ep, model)
+            ok, seconds, detail = await asyncio.to_thread(
+                gw.test_endpoint, ep, model, **trials.callbacks(test_id)
+            )
         except Exception as exc:
             ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
         ok, detail = redact(gw, ep, api_key, ok, detail)
         return {"ok": ok, "seconds": seconds, "detail": detail, "test_supported": True}
 
-    async def perform_discover(ep: Endpoint, api_key: str | None = None) -> dict[str, Any]:
+    async def perform_discover(
+        ep: Endpoint, api_key: str | None = None, test_id: str | None = None
+    ) -> dict[str, Any]:
         """모델 이름 없이 접속을 확인하고 연결이 제공하는 모델 목록을 받는다."""
         gw, ep = scoped(ep, api_key)
         started = time.perf_counter()
         models: list[str] = []
         supported = True
         try:
-            models = await asyncio.to_thread(gw.list_models, ep)
+            models = await asyncio.to_thread(gw.list_models, ep, **trials.callbacks(test_id))
             ok, detail = True, f"연결 성공 · 모델 {len(models)}개"
         except NotImplementedError:
             ok, supported = True, False
@@ -612,6 +656,7 @@ def make_router(
             body.base_url,
             frozenset(DataClass),
             old.credential_name if old else None,
+            body.rpm,
         )
 
     def saved_endpoint(name: str) -> Endpoint:
@@ -623,11 +668,13 @@ def make_router(
     @r.post("/llm/endpoints/discover")
     async def draft_discover(body: EndpointIn) -> dict[str, Any]:
         ep = draft_endpoint(body)
-        return await perform_discover(ep, body.api_key.get_secret_value() if body.api_key else None)
+        return await perform_discover(
+            ep, body.api_key.get_secret_value() if body.api_key else None, body.test_id
+        )
 
     @r.post("/llm/endpoints/{name}/discover")
-    async def endpoint_discover(name: str) -> dict[str, Any]:
-        return await perform_discover(saved_endpoint(name))
+    async def endpoint_discover(name: str, body: TrialIn | None = None) -> dict[str, Any]:
+        return await perform_discover(saved_endpoint(name), test_id=body.test_id if body else None)
 
     @r.delete("/llm/endpoints/{name}")
     async def endpoint_delete(name: str) -> dict[str, str]:
@@ -652,11 +699,13 @@ def make_router(
     async def draft_test(body: DraftTestIn) -> dict[str, Any]:
         # 연결 시험은 설정을 바꾸지 않으므로 적재 중에도 한다.
         ep = draft_endpoint(body)
-        return await perform_test(ep, body.model, body.api_key.get_secret_value() if body.api_key else None)
+        return await perform_test(
+            ep, body.model, body.api_key.get_secret_value() if body.api_key else None, body.test_id
+        )
 
     @r.post("/llm/endpoints/{name}/test")
     async def endpoint_test(name: str, body: TestIn) -> dict[str, Any]:
-        result = await perform_test(saved_endpoint(name), body.model)
+        result = await perform_test(saved_endpoint(name), body.model, test_id=body.test_id)
         # 여러 모델을 차례로 시험하므로 성공만 기록한다(실패한 다른 모델이 지우지 않게).
         if name == "ollama" and result["ok"]:
             set_setting(get_store(), "setup.ollama_tested", True)
@@ -880,7 +929,9 @@ def make_router(
         return {
             "current": items[0] if items else None,
             "items": items,
-            "stages": stage_progress(store.writer, items[0]["id"] if items else None),
+            "stages": stage_progress(
+                store.writer, items[0]["id"] if items else None, rate_waits(store.data_dir)
+            ),
             "recent_errors": recent_build_errors(store.writer),
             "hourly_skipped": get_setting(store, "schedule.hourly_skipped"),
             "activity": get_worker().activity_status(),

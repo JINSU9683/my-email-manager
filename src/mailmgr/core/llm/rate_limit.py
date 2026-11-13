@@ -1,0 +1,173 @@
+"""프로세스 공용 연결별 미끄럼 창. 전송 직전 예약하고 대기는 잠금 밖에서 한다."""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC
+from email.utils import parsedate_to_datetime
+from threading import RLock
+
+from mailmgr.core.jobs.interrupt import STOP_GRACE_SECONDS, JobInterrupted, abandoned_call, job_stop_requested
+from mailmgr.core.jobs.wait import report_rate_wait
+
+WINDOW_SECONDS = 60.0
+POLL_SECONDS = 0.1
+
+
+class RateLimited(RuntimeError):
+    """대화형 시간 예산 안에 요청 자리가 나지 않는다. 입력·서버 오류 내용을 담지 않는다."""
+
+
+class TestStopped(RuntimeError):
+    """연결 시험 대기 중 중지됨."""
+
+
+@dataclass
+class RateStats:
+    waited_seconds: float = 0.0
+    http_429_count: int = 0
+
+
+@dataclass
+class _Window:
+    sent: deque[float] = field(default_factory=deque)
+    blocked_until: float = 0.0
+
+
+def retry_after(exc: Exception, wall_time: float) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or getattr(exc, "headers", {})
+    raw = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except (ValueError, TypeError):
+        try:
+            stamp = parsedate_to_datetime(str(raw))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            seconds = stamp.timestamp() - wall_time
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+class RateLimiter:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        wall_clock: Callable[[], float] = time.time,
+        window: float = WINDOW_SECONDS,
+    ) -> None:
+        self.clock, self.sleep, self.wall_clock, self.window = clock, sleep, wall_clock, window
+        self._guard = RLock()
+        self._windows: dict[tuple[str, str], _Window] = {}
+
+    def _delay(self, state: _Window, rpm: int | None, now: float) -> float:
+        while state.sent and state.sent[0] <= now - self.window:
+            state.sent.popleft()
+        # 한도를 낮춘 직후에는 한 자리만 만료되어도 충분하지 않을 수 있다.
+        slot = state.sent[-rpm] + self.window if rpm and len(state.sent) >= rpm else now
+        return max(0.0, slot - now, state.blocked_until - now)
+
+    def _block(self, key: tuple[str, str], exc: Exception) -> None:
+        delay = retry_after(exc, self.wall_clock())
+        with self._guard:
+            state = self._windows.setdefault(key, _Window())
+            now = self.clock()
+            if delay is None:
+                # 429인데 창에 여유가 있어도 같은 요청을 즉시 반복하지 않는다.
+                delay = max(0.0, state.sent[0] + self.window - now) if state.sent else self.window
+            state.blocked_until = max(state.blocked_until, now + delay)
+
+    def call[T](
+        self,
+        key: tuple[str, str],
+        rpm: int | None,
+        send: Callable[[float | None], T],
+        *,
+        deadline: float | None = None,
+        stats: RateStats | None = None,
+        notify: Callable[[float | None], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> T:
+        stats = stats if stats is not None else RateStats()
+        retries = 0
+        stopping_since: float | None = None
+
+        def stopped() -> bool:
+            nonlocal stopping_since
+            if cancelled is not None and cancelled():
+                raise TestStopped("연결 시험 중지")
+            abandoned = abandoned_call()
+            if abandoned is not None and abandoned.is_set():
+                raise JobInterrupted()
+            stop = job_stop_requested()
+            if stop is not None and stop():
+                stopping_since = self.clock() if stopping_since is None else stopping_since
+                if self.clock() - stopping_since >= STOP_GRACE_SECONDS:
+                    raise JobInterrupted()
+                return True
+            stopping_since = None
+            return False
+
+        def report(seconds: float | None) -> None:
+            report_rate_wait(seconds)
+            if notify is not None:
+                notify(seconds)
+
+        try:
+            while True:
+                while True:
+                    stopping = stopped()
+                    with self._guard:
+                        now = self.clock()
+                        state = self._windows.setdefault(key, _Window())
+                        delay = self._delay(state, rpm, now)
+                        if deadline is not None and (now >= deadline or now + delay >= deadline):
+                            raise RateLimited("요청 한도")
+                        if delay <= 0 and not stopping:
+                            state.sent.append(now)
+                            break
+                    report(delay)
+                    started = self.clock()
+                    self.sleep(min(POLL_SECONDS, delay) if delay > 0 else POLL_SECONDS)
+                    stats.waited_seconds += max(0.0, self.clock() - started)
+                report(None)
+                # 다른 스레드가 기다리는 동안 중지됐으면 전송하지 않는다.
+                if stopped():
+                    continue
+                remaining = max(0.0, deadline - self.clock()) if deadline is not None else None
+                try:
+                    return send(remaining)
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) != 429:
+                        raise
+                    stats.http_429_count += 1
+                    self._block(key, exc)
+                    if deadline is not None and retries >= 1:
+                        raise RateLimited("요청 한도") from None
+                    retries += 1
+        finally:
+            report(None)
+            if stats.waited_seconds > 0 or stats.http_429_count:
+                logging.getLogger(__name__).info(
+                    "",
+                    extra={
+                        "safe_event": "llm_rate_wait",
+                        "waited_seconds": round(stats.waited_seconds, 3),
+                        "http_429_count": stats.http_429_count,
+                    },
+                )
+
+
+# 게이트웨이는 요청마다 새로 만들어도 연결 이름별 이력은 이 객체에서 합친다.
+PROCESS_RATE_LIMITER = RateLimiter()

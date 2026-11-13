@@ -28,6 +28,7 @@ from mailmgr.core.llm.gateway import (
     LlmUnavailable,
     default_chat_factory,
 )
+from mailmgr.core.llm.rate_limit import RateLimited
 
 __all__ = [
     "LLM_MIGRATIONS",
@@ -41,6 +42,7 @@ __all__ = [
     "LlmUnavailable",
     "MemoryCredentialStore",
     "ModelEntry",
+    "RateLimited",
     "StageConfig",
     "WindowsCredentialStore",
     "add_model",

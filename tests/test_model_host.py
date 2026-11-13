@@ -283,6 +283,8 @@ def test_heartbeat_kills_unresponsive_child_and_restarts(tmp_path: Path) -> None
         assert pid is not None
         suspend(pid)
         wait_until(lambda: model.pid is not None and model.pid != pid)
+        # 0.4초 기준은 멈춘 자식에만 쓴다. 새 자식은 시험 전체 부하에서 시작만 0.4초를 넘길 수 있다.
+        model.unresponsive_seconds = 5
         assert model.call("echo", "restarted") == "restarted"
     finally:
         model.close()

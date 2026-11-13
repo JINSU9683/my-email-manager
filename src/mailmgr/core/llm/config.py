@@ -34,6 +34,7 @@ class Endpoint:
     base_url: str
     allowed: frozenset[DataClass] = frozenset(DataClass)  # 이전 설정 호환용. 호출 제한에는 쓰지 않는다.
     credential_name: str | None = None  # Windows 자격 증명 관리자의 이름. 키 값은 저장하지 않는다
+    rpm: int | None = None
 
 
 @dataclass(frozen=True)
@@ -199,6 +200,7 @@ def list_endpoints(config: ConfigStore) -> list[Endpoint]:
             row["base_url"],
             frozenset(DataClass),
             row.get("credential_name"),
+            row.get("rpm"),
         )
     return sorted(endpoints.values(), key=lambda ep: ep.name)
 

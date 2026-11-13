@@ -16,7 +16,18 @@ class SafeFormatter(logging.Formatter):
             "logger": record.name,
             "event": getattr(record, "safe_event", "log"),
         }
-        for name in ("route", "method", "status", "seconds", "job_id", "build_id", "category", "attempt"):
+        for name in (
+            "route",
+            "method",
+            "status",
+            "seconds",
+            "job_id",
+            "build_id",
+            "category",
+            "attempt",
+            "waited_seconds",
+            "http_429_count",
+        ):
             if hasattr(record, name):
                 value[name] = getattr(record, name)
         if record.exc_info and record.exc_info[0]:

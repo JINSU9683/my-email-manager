@@ -4,6 +4,7 @@
 
 ## 문서
 
+- [LLM 게이트웨이의 요청 한도](llm-gateway-design.md) - 연결별 RPM, 중단 가능한 대기, 429 재시도와 대화형 시간 예산
 - [결정 기록 (ADR)](adr/index.md) - 되돌리기 어려운 핵심 결정과 그 이유
 - [기술 스택](tech-stack-design.md) - 영역별 채택 기술, 선택 이유, 교체 가능성
 - [모듈 구조](module-structure-design.md) - 패키지 구조, 공용 핵심의 포트·이벤트(아웃박스), 작업 실행 방식, import 규칙 계약

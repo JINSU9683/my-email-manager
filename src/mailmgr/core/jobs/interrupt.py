@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, cast
@@ -69,9 +69,12 @@ def call_with_stop[T](
     """
     future: Future[T] = Future()
     abandoned = threading.Event()
+    context = copy_context()
 
     def work() -> None:
         token = _abandoned.set(abandoned)
+        # 멈춤 함수는 호출자의 DB 연결을 쓸 수 있다. 보조 스레드는 abandoned 신호만 확인한다.
+        stop_token = _job_stop.set(None)
         if not future.set_running_or_notify_cancel():
             return
         try:
@@ -79,9 +82,10 @@ def call_with_stop[T](
         except BaseException as exc:  # 호출한 스레드에서 다시 낸다
             future.set_exception(exc)
         finally:
+            _job_stop.reset(stop_token)
             _abandoned.reset(token)
 
-    threading.Thread(target=work, name="mailmgr-item", daemon=True).start()
+    threading.Thread(target=context.run, args=(work,), name="mailmgr-item", daemon=True).start()
     since: float | None = None
     while True:
         try:

@@ -71,6 +71,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_role("tab", name="LLM 단계", exact=True).click()
             page.get_by_role("button", name="ollama 수정", exact=True).click()
             key = page.get_by_label("API 키", exact=True)
+            expect(page.get_by_label("분당 요청 수(비우면 제한 없음)", exact=True)).to_have_value("")
             expect(key).to_have_value("synthetic-key")
             assert key.get_attribute("type") == "text"
             # 연결 시험: 모델 없이 접속·모델 목록 확인 → 모델마다 시험.
@@ -108,11 +109,13 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_text("이름: 글자·숫자·_·-만 64자까지", exact=False).wait_for()
             # 사내 연결: 시험 → 저장하면 시험에 성공한 모델이 모델 목록에 들어간다.
             page.get_by_label("이름", exact=True).fill("company")
+            page.get_by_label("분당 요청 수(비우면 제한 없음)", exact=True).fill("10000")
             page.get_by_label("주소", exact=True).fill("https://llm.example.invalid/v1")
             page.get_by_role("button", name="입력한 연결 시험", exact=True).click()
             page.get_by_text("모델 2개 중 2개 시험 성공", exact=False).wait_for()
             page.get_by_role("button", name="연결 저장", exact=True).click()
             page.get_by_text("시험에 성공한 모델 2개를 저장했습니다.", exact=False).wait_for()
+            expect(page.get_by_text("분당 10000회", exact=False)).to_be_visible()
             models = page.get_by_role("region", name="모델 목록")
             expect(models.get_by_text("company / tiny-fake", exact=True)).to_be_visible()
             # 단계: 연결을 고르면 그 연결의 모델만 고를 수 있고, 토큰 값도 저장한다.
@@ -171,6 +174,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_role("heading", name="3. LLM 연결", exact=True).wait_for()
             page.get_by_role("button", name="ollama 수정", exact=True).click()
             expect(page.get_by_label("API 키", exact=True)).to_have_value("synthetic-key")
+            expect(page.get_by_label("분당 요청 수(비우면 제한 없음)", exact=True)).to_be_visible()
             page.screenshot(path=".pytest_cache/d-llm-wizard.png", full_page=True)
             page.route(
                 "**/api/mails/777/images/test",
@@ -250,5 +254,141 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.screenshot(path=".pytest_cache/settings-file-errors.png", full_page=True)
             browser.close()
     finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+
+
+def test_connection_rpm_wait_countdown_stop_and_build_wait_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from playwright.sync_api import expect, sync_playwright
+
+    import mailmgr.app.build.api as api
+    from core.test_llm_rate_limit import Clock, Factory
+    from mailmgr.app import server as server_module
+    from mailmgr.app.build.worker import BuildWorker
+
+    release = threading.Event()
+    clock = Clock()
+    factory = Factory(clock)
+    listing: list[float] = []
+    limiter = clock.limiter()
+
+    def sleep(seconds: float) -> None:
+        if release.wait(0.01):
+            clock.sleep(seconds)
+
+    limiter.sleep = sleep
+
+    def models(*_: object) -> list[str]:
+        listing.append(clock.now)
+        return ["fake-a", "fake-b", "fake-c"]
+
+    monkeypatch.setattr(server_module.SearchRuntime, "start_warmup", lambda _: None)
+    monkeypatch.setattr(BuildWorker, "run_next", lambda *_: False)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, models, rate_limiter=limiter)
+    monkeypatch.setattr(api, "gateway", lambda _: gw)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    data = tmp_path / "data"
+    completed_store = open_store(data)
+    with completed_store.batch() as conn:
+        conn.execute("INSERT INTO setting VALUES('setup.completed_at','\"2026-11-13\"')")
+    completed_store.close()
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_app(Settings(data_dir=data, port=port)),
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            log_level="critical",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    until = time.monotonic() + 15
+    while not server.started and time.monotonic() < until:
+        time.sleep(0.01)
+    assert server.started
+    captures = Path("graphify-out/rpm-i")
+    captures.mkdir(parents=True, exist_ok=True)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1100})
+            page.goto(f"http://127.0.0.1:{port}/#settings")
+            page.get_by_role("tab", name="LLM 단계", exact=True).click()
+            rpm = page.get_by_label("분당 요청 수(비우면 제한 없음)", exact=True)
+            expect(rpm).to_have_value("")
+            page.get_by_label("이름", exact=True).fill("rpm-two")
+            page.get_by_label("주소", exact=True).fill("https://llm.example.invalid/v1")
+            rpm.fill("0")
+            page.get_by_role("button", name="연결 저장", exact=True).click()
+            page.get_by_text(
+                "분당 요청 수: 1~10000 사이의 정수를 입력하거나 비워 두세요", exact=False
+            ).wait_for()
+            rpm.fill("2")
+            page.get_by_role("button", name="연결 저장", exact=True).click()
+            page.get_by_text("연결을 저장했습니다.", exact=False).wait_for()
+            expect(page.get_by_text("분당 2회", exact=False)).to_be_visible()
+            page.get_by_role("button", name="rpm-two 연결 시험", exact=True).click()
+            wait = page.get_by_text("요청 한도 대기", exact=False)
+            expect(wait).to_contain_text("60초", timeout=10000)
+            page.screenshot(path=str(captures / "connection-wait.png"), full_page=True)
+            release.set()
+            page.get_by_text("모델 3개 중 3개 시험 성공", exact=False).wait_for()
+            assert len(factory.sent) == 3
+            stamps = sorted(listing + factory.sent)
+            assert all(sum(end - 60 < stamp <= end for stamp in stamps) <= 2 for end in stamps)
+            # 모델 목록의 개별 연결 시험도 같은 대기 표시와 중지를 제공한다.
+            release.clear()
+            page.get_by_role("button", name="시험에 성공한 모델 3개를 목록에 저장", exact=True).click()
+            page.get_by_role("button", name="rpm-two / fake-a 연결 시험", exact=True).click()
+            expect(wait).to_contain_text("60초", timeout=10000)
+            page.get_by_role("button", name="모델 시험 중지", exact=True).click()
+            expect(wait).to_have_count(0)
+            assert len(factory.sent) == 3
+            # 저장 전 폼의 RPM도 지키며, 대기 중 중지하면 나머지 모델을 보내지 않는다.
+            release.clear()
+            page.get_by_label("이름", exact=True).fill("rpm-stop")
+            page.get_by_role("button", name="입력한 연결 시험", exact=True).click()
+            expect(wait).to_contain_text("60초", timeout=10000)
+            page.get_by_role("button", name="시험 중지", exact=True).click()
+            page.get_by_text("(중지함)", exact=False).wait_for()
+            assert len(factory.sent) == 4
+            expect(page.get_by_text("fake-c", exact=True)).to_be_visible()
+            expect(
+                page.get_by_role("list", name="모델별 시험 결과").locator("li").filter(has_text="fake-c")
+            ).to_contain_text("중지함")
+            page.screenshot(path=str(captures / "connection-stopped.png"), full_page=True)
+            # 서버가 반환한 현재 단계 대기 초가 기존 적재 표에 보인다.
+            page.route(
+                "**/api/builds/current",
+                lambda route: route.fulfill(
+                    json={
+                        "items": [],
+                        "stages": [
+                            {
+                                "kind": "triage.classify",
+                                "state": "running",
+                                "processed": 2,
+                                "cumulative": 2,
+                                "last_at": None,
+                                "error": None,
+                                "rate_wait_seconds": 23,
+                            }
+                        ],
+                        "recent_errors": [],
+                        "hourly_skipped": None,
+                    }
+                ),
+            )
+            page.goto(f"http://127.0.0.1:{port}/#sources")
+            expect(page.get_by_role("table", name="적재 단계 진행")).to_contain_text("요청 한도 대기 23초")
+            page.screenshot(path=str(captures / "build-wait.png"), full_page=True)
+            browser.close()
+    finally:
+        release.set()
         server.should_exit = True
         thread.join(timeout=15)
