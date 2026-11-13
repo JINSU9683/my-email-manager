@@ -19,7 +19,7 @@ src/mailmgr/
     store/                       # 메일 저장소: SQLite 연결·마이그레이션·저장소 함수, 원본 파일 보관소
     events/                      # 이벤트 정의와 발행·구독(아웃박스)
     jobs/                        # 작업 실행기, 진행 위치, 실패 격리, 전역 실행 잠금, GPU 순서
-    llm/                         # LLM 게이트웨이, endpoint 설정, 허용 데이터 등급, 자격 증명
+    llm/                         # LLM 게이트웨이, endpoint 설정, 자격 증명
     embedding/                   # 로컬 임베딩 모델(고정, ADR-0008)
     outlook/                     # Outlook 프로세스 수명 관리(자동 실행·종료 규칙, COM 재시도)
     ports.py                     # 기능 사이에 필요한 포트(Protocol) 정의
@@ -99,7 +99,7 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 ### LLM 게이트웨이 (`core.llm`)
 
 - 기능 모듈은 `llm.invoke(conn, stage, messages, data_class)`만 부른다. 실행 기록이 호출한 쪽 트랜잭션에 함께 들어가도록 연결을 넘긴다. 단계 설정(endpoint, 모델, effort, 시스템 프롬프트)은 게이트웨이가 찾는다.
-- 요청마다 데이터 등급을 함께 넘긴다. 회사 메일 내용이 담기면 `company_mail`, 메일 내용이 없으면(연결 시험 등) `public`이다. endpoint의 허용 등급에 없으면 요청을 보내지 않고 차단 기록을 남긴다. 차단 기록은 메일 내용 없이 단계·endpoint·등급·시각만 `logs/llm-blocked.jsonl`에 쓴다. 호출한 쪽 트랜잭션이 되돌려져도 남아야 하기 때문이다([LLM 설정 명세](../product-specs/llm-settings-spec.md)).
+- 호출은 사용자가 선택한 endpoint로 보내며 회사 메일 여부로 제한하지 않는다. 예전 데이터 등급 인자와 `allowed` 설정은 내부 인터페이스·설정 호환용으로만 유지한다. 대외 API 접근 제한은 실행 환경의 네트워크 정책을 따른다([ADR-0012](adr/0012-network-managed-api-access.md)).
 - 응답과 함께 실행 기록 번호(`ai_run`: 단계, endpoint, 모델, 프롬프트 버전, 시각, 토큰 수)를 돌려준다. AI층 결과는 이 기록을 함께 저장한다.
 - API 키는 Windows 자격 증명 관리자에서 읽는다(대상 이름 `mailmgr:<이름>`). 설정 표에는 자격 증명 이름만 둔다.
 - 연결은 LangChain `ChatOpenAI`·`ChatAnthropic`으로 한다. effort는 두 클라이언트의 `reasoning_effort`로 넘긴다(Claude는 요청의 `output_config.effort`). Claude 방식에는 temperature를 보내지 않는다(최신 모델은 샘플링 인자를 거부한다).

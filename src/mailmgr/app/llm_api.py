@@ -19,7 +19,7 @@ from mailmgr.core.llm import (
     save_stage,
     sync_stage_models,
 )
-from mailmgr.core.llm.config import DataClass, list_endpoints, list_stages
+from mailmgr.core.llm.config import list_stages
 from mailmgr.core.llm.prompts import history as prompt_history
 from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store, now_utc
@@ -100,13 +100,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
 
     @router.get("/models")
     async def models() -> dict[str, Any]:
-        company = {ep.name: DataClass.COMPANY_MAIL in ep.allowed for ep in list_endpoints(get_store().config)}
-        return {
-            "items": [
-                dict(asdict(m), company_mail=company.get(m.endpoint, False))
-                for m in list_models(get_store().config)
-            ]
-        }
+        return {"items": [asdict(m) for m in list_models(get_store().config)]}
 
     @router.post("/models")
     async def model_add(body: ModelIn) -> dict[str, Any]:

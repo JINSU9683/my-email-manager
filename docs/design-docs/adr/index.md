@@ -4,7 +4,8 @@
 
 ## 문서
 
-- [ADR-0001: 1인용 로컬 우선, 데이터 경계](0001-local-first-single-user.md) - 사용 범위와 LLM 호출 시 메일 데이터가 갈 수 있는 곳
+- [ADR-0012: LLM 접근 제한을 네트워크에서 관리](0012-network-managed-api-access.md) - 회사 메일 차단 옵션·검사 제거, ADR-0001의 LLM 데이터 경계 부분 대체
+- [ADR-0001: 1인용 로컬 우선, 데이터 경계](0001-local-first-single-user.md) - LLM 데이터 등급 차단 부분은 ADR-0012로 대체됨, 로컬 실행 원칙 유지
 - [ADR-0002: 4계층 데이터 분리](0002-four-layer-data.md) - 원본·정규화·AI·위키 계층과 사용자 입력의 역할·신뢰 순서
 - [ADR-0003: Outlook 비간섭](0003-outlook-non-interference.md) - (대체됨 → ADR-0004)
 - [ADR-0004: Outlook 접근 원칙과 메일 수집 경로](0004-outlook-access-and-ingestion.md) - COM 증분 읽기 주 경로, PST 직접 읽기 보조 경로, COM 허용 범위

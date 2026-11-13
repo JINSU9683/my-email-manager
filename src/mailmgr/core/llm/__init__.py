@@ -1,4 +1,4 @@
-"""LLM 게이트웨이: 단계별 모델 설정, 허용 데이터 등급 차단, 자격 증명."""
+"""LLM 게이트웨이: 단계별 모델 설정과 자격 증명."""
 
 from mailmgr.core.llm.config import (
     LLM_MIGRATIONS,
@@ -23,7 +23,6 @@ from mailmgr.core.llm.credentials import (
     WindowsCredentialStore,
 )
 from mailmgr.core.llm.gateway import (
-    LlmBlockedError,
     LlmGateway,
     LlmResult,
     LlmUnavailable,
@@ -37,7 +36,6 @@ __all__ = [
     "Endpoint",
     "EndpointKind",
     "EnvCredentialStore",
-    "LlmBlockedError",
     "LlmGateway",
     "LlmResult",
     "LlmUnavailable",

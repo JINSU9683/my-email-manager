@@ -108,9 +108,8 @@ class ModelIn(BaseModel):
 
 class EndpointIn(BaseModel):
     name: str = Field(pattern=r"^[\w-]{1,64}$")
-    kind: Literal["openai", "anthropic", "codex_exec"] = "openai"
+    kind: Literal["openai", "anthropic", "codex_exec", "gemini"] = "openai"
     base_url: str = Field(max_length=2000)
-    allowed: list[DataClass] = Field(default_factory=lambda: [DataClass.PUBLIC])
     api_key: SecretStr | None = None
     # 연결 시험에 성공한 모델 이름. 저장할 때 모델 목록에 넣는다.
     models: list[str] = Field(default_factory=list, max_length=500)
@@ -125,11 +124,7 @@ class DraftTestIn(EndpointIn):
 
 
 def validate_endpoint(body: EndpointIn) -> None:
-    if DataClass.PUBLIC not in body.allowed:
-        raise HTTPException(400, "연결 시험을 위해 public 등급이 필요합니다")
     if body.kind == "codex_exec":
-        if DataClass.COMPANY_MAIL in body.allowed:
-            raise HTTPException(400, "Codex CLI는 public 데이터만 허용합니다")
         if not body.base_url.strip() or any(c in body.base_url for c in "\r\n\x00"):
             raise HTTPException(400, "Codex 실행 파일 경로를 입력하세요")
         if body.name == "ollama":
@@ -482,7 +477,6 @@ def make_router(
                     name=ep.name,
                     kind=ep.kind,
                     base_url=ep.base_url,
-                    allowed=sorted(ep.allowed),
                     has_key=bool(ep.credential_name),
                     test_supported=True,
                 )
@@ -509,7 +503,7 @@ def make_router(
                 body.name,
                 EndpointKind(body.kind),
                 body.base_url.rstrip("/"),
-                frozenset(body.allowed),
+                frozenset(DataClass),
                 credential,
             ),
         )
@@ -592,7 +586,7 @@ def make_router(
             body.name,
             EndpointKind(body.kind),
             body.base_url,
-            frozenset(body.allowed),
+            frozenset(DataClass),
             old.credential_name if old else None,
         )
 
