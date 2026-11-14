@@ -4,6 +4,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from langchain_core.messages import BaseMessage
+
+from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.core.llm.tools import ToolSpec
+
 
 @dataclass(frozen=True)
 class Identity:
@@ -105,3 +110,41 @@ class QaSearchPort(Protocol):
         ready_wait: float = 15.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> SearchOutcome: ...
+
+
+class QaLlm(Protocol):
+    def call(
+        self,
+        stage: str,
+        messages: Sequence[BaseMessage],
+        *,
+        tools: Sequence[ToolSpec] | None = None,
+        validate: Callable[[str], object] | None = None,
+        time_left: float | None = None,
+    ) -> LlmResult: ...
+
+    def input_chars(self, stage: str) -> int: ...
+
+
+@dataclass(frozen=True)
+class Deps:
+    read: QaReadPort
+    search: QaSearchPort
+    llm: QaLlm
+
+
+@dataclass(frozen=True)
+class EvidenceResult:
+    """장부 번호만 반환한다. 원문 전체를 메인 에이전트에 넘기지 않는다."""
+
+    evidence: tuple[int, ...] = ()
+    images: tuple[int, ...] = ()
+    notices: tuple[str, ...] = ()
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class InquiryResult:
+    rows: tuple[MailRow, ...] = ()
+    evidence: tuple[int, ...] = ()
+    notices: tuple[str, ...] = ()

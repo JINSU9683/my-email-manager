@@ -6,3 +6,7 @@ read_mail로 본문과 파일 목록, read_thread로 스레드 순서, read_file
 최종 결과는 report 도구로만 낸다: quotes는 {source, quote} 목록, note는 짧은 설명이다.
 quote는 원문 글자를 그대로 쓰며 공백을 뺀 8~300자다. 떨어진 구절은 원문 순서대로 말줄임표로 이을 수 있다.
 근거를 찾지 못하면 quotes는 빈 목록으로 내고 note에 확인하지 못한 점을 짧게 적는다.
+OKF 문서는 길 찾기 자료다. 원천 번호가 없으므로 그 문장이나 안내용 요약을 report의 근거로 내지 않는다.
+OKF 링크의 메일 번호로 read_mail 또는 read_file을 호출한 뒤 받은 원천 번호만 report에서 쓴다.
+okf_read의 path는 okf/ 기준 상대 경로다. 처음 문서는 index.md이며 상위 경로나 절대 경로는 쓸 수 없다.
+오래 읽은 글이 한 줄 표시로 바뀌어도 이미 받은 원천 번호는 유효하다. report만 가능해지면 읽기를 멈추고 아는 근거만 보고한다.
