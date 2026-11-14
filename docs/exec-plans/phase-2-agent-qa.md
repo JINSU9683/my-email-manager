@@ -398,7 +398,7 @@ def test_ellipsis_pieces_in_order():
 
 **단계**
 
-- [ ] 브라우저 시험 작성·실패 확인 → 에이전트 탭(단계 6개, 한꺼번에 바꾸기, 실행 한도, 상세 기록 상태) → 답변 평가 → 프로필 카드 → 검증 명령 통과 후 커밋
+- [x] 브라우저 시험 작성·실패 확인 → 에이전트 탭(단계 6개, 한꺼번에 바꾸기, 실행 한도, 상세 기록 상태) → 답변 평가 → 프로필 카드 → 검증 명령 통과 후 커밋
 
 **시험**: `test_agent_tab_lists_six_stages_and_llm_tab_hides_them`, `test_tool_mode_select_saves`, `test_bulk_change_updates_all_six`, `test_limits_out_of_range_shows_field_and_reason`, `test_trace_status_is_read_only`, `test_eval_run_shows_progress_and_result`, `test_agent_stage_prompt_edit_reset_history`, `test_profile_card_add_remove_and_detected_read_only`, `test_profile_bad_address_shows_field_and_reason`.
 
@@ -449,3 +449,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T8 병합(`b3ad0c1`, 작업 커밋 `5e43a91`). 워커 전체 pytest 1367 passed·106 skipped. 병합 뒤 조정자가 `tests/test_qa_api.py`·qa·`tests/test_stability.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 서버가 만든 러너는 `app.state.qa_runner`에 있고 T9의 평가 라우터가 같은 러너를 쓴다.
 - 2026-11-14: T9 병합(`af67e2d`, 작업 커밋 `663cb9b`). `server.py` 라우터 충돌을 조정자가 합쳤다. 검토에서 평가 예약 중 문항들이 실행 상태 하나를 함께 써서 한 문항의 시간 초과가 남은 문항을 모두 실패로 만드는 문제를 찾아 조정자가 고쳤다(문항마다 새 실행 상태, `test_timeout_of_one_question_does_not_stop_next_question`). 검색 평가는 이어 묻기 문항(`type=followup`)을 건너뛴다. 이어 묻기 10개는 `pst_sample/2026-11-08_v1.0.0/qa_followups_v1.json`에 두었다(커밋하지 않음). 병합 뒤 전체 pytest 종료 코드 0, ruff, lint-imports, mypy 통과. T11 시작.
 - 2026-11-14: T10 병합(작업 커밋 `7b8115c`). 워커 전체 pytest 1367 passed·126 skipped. 검토에서 화면이 `#cite-번호`만 받아 서버가 만드는 메일 출처 링크(`#cite-번호-순번`)를 버튼으로 그리지 못하는 문제를 찾았다. 워커 터미널이 끝나 있고 다시 시작이 codex 업데이트 안내에 막혀 조정자가 고쳤다(`ad848fe`, `test_each_excerpt_link_highlights_its_own_sentence`). 고친 뒤 질문 탭·검색·뷰어 브라우저 시험과 화면 lint·typecheck·build 통과. `react-markdown`·`remark-gfm` 추가.
+- 2026-11-14: T11 병합(`a24b31e`, 작업 커밋 `81439de`). 워커 전체 pytest 1388 passed·122 skipped, 브라우저 17 passed. 병합 뒤 조정자가 브라우저 시험을 켠 전체 pytest, ruff, lint-imports, mypy, 화면 lint·typecheck·build를 돌렸다. 실패는 `tests/features/search/test_search_api.py::test_rewrite_timeout_does_not_remove_first_results` 1건(2초 기준에 2.05초)이며 P2 이전 커밋 `1e73e0f`에서도 6번 중 1번 실패하는 기존의 시간 민감 시험이다(P2 회귀 아님, 후속 과제). T12 시작.
