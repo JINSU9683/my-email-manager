@@ -65,6 +65,28 @@ def test_sample_96_qa_message_ids_resolve_idempotently(store: Store) -> None:
     assert json.loads(question["answer_mail_ids"]) == [ids["S01-M03"]]
 
 
+def test_sample_import_skips_followup_conversations(store: Store, tmp_path: Path) -> None:
+    if not RELEASE.exists():
+        pytest.skip("샘플 배포본 없음")
+    ground = json.loads(next(RELEASE.glob("ground_truth_*.json")).read_text("utf-8"))
+    for mid, message in enumerate(ground["messages"], 101):
+        store.writer.execute(
+            "INSERT INTO mail(id,internet_message_id,created_at) VALUES(?,?,'2026-01-01')",
+            (mid, message["internet_message_id"]),
+        )
+    followups = tmp_path / "qa_followups_v1.json"
+    followups.write_text(
+        json.dumps([{"id": "followup-1", "type": "followup", "turns": [{"question": "질문"}]}]),
+        encoding="utf-8",
+    )
+    import shutil
+
+    shutil.copyfile(next(RELEASE.glob("qa_*.json")), tmp_path / "qa_sample.json")
+    shutil.copyfile(next(RELEASE.glob("ground_truth_*.json")), tmp_path / "ground_truth_sample.json")
+    assert import_sample_questions(store.writer, tmp_path) == 96
+    assert store.writer.execute("SELECT count(*) FROM search_eval_question").fetchone()[0] == 96
+
+
 def test_missing_sample_evidence_does_not_partially_import(store: Store) -> None:
     if not RELEASE.exists():
         pytest.skip("샘플 배포본 없음")

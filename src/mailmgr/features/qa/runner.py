@@ -1,11 +1,12 @@
 """서버 소유 단일 실행 관리자. 대기 중에는 쓰기 연결의 트랜잭션을 열지 않는다."""
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import Event, RLock, Thread, Timer
+from threading import Event, RLock, Thread, Timer, get_ident
 from time import monotonic
 from typing import Any
 
@@ -72,6 +73,8 @@ class QaRunner:
         self.config = config or default_config_store()
         self.activity, self.lock = activity, RLock()
         self._active: _Execution | None = None
+        self._evaluation_owner: int | None = None
+        self._evaluation_stopped = False
         self._closed = False
         store = self._store()
         try:
@@ -274,9 +277,38 @@ class QaRunner:
             # 내용·예외·도구 인자를 로그에 전달하지 않는다.
             logger.info("qa_turn_finished turn_id=%d seconds=%.3f", tid, monotonic() - execution.started)
 
-    def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
+    @contextmanager
+    def reserve_evaluation(self) -> Iterator[None]:
+        """평가의 문항 사이에도 실행권을 유지한다. 예약 스레드만 run_once를 부른다."""
+        owner = get_ident()
         with self.lock:
             self._available()
+            self._active = _Execution(None)
+            self._evaluation_owner = owner
+            self._evaluation_stopped = False
+        try:
+            yield
+        finally:
+            with self.lock:
+                if self._evaluation_owner == owner:
+                    self._active = None
+                    self._evaluation_owner = None
+
+    def stop_evaluation(self) -> None:
+        with self.lock:
+            if self._evaluation_owner is not None and self._active is not None:
+                self._evaluation_stopped = True
+                self._active.cancel.set()
+
+    def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
+        with self.lock:
+            reserved = self._evaluation_owner == get_ident() and self._active is not None
+            if reserved:
+                if self._evaluation_stopped:
+                    raise InterruptedError("stopped")
+            else:
+                self._available()
+            # 문항마다 새 실행 상태를 쓴다. 한 문항의 시간 초과가 다음 문항을 중지시키지 않는다.
             execution = _Execution(None)
             self._active = execution
         store = self._store()
@@ -285,7 +317,7 @@ class QaRunner:
         finally:
             store.close()
             with self.lock:
-                if self._active is execution:
+                if not reserved and self._active is execution:
                     self._active = None
 
     def status(self, turn_id: int) -> dict[str, Any] | None:

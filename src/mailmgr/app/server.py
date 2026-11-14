@@ -26,6 +26,7 @@ from mailmgr.app.observability import ActivityMiddleware, RecentErrors, log_serv
 from mailmgr.app.profile_api import make_router as profile_router
 from mailmgr.app.qa import build_runner
 from mailmgr.app.qa_api import make_router as qa_router
+from mailmgr.app.qa_eval_api import make_router as qa_eval_router
 from mailmgr.app.quote_failures_api import make_router as quote_failures_router
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
@@ -180,6 +181,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(llm_router(lambda: holder["store"]))
     app.include_router(profile_router(lambda: holder["store"]))
     app.include_router(qa_router(lambda: holder["store"], lambda: app.state.qa_runner))
+    app.include_router(qa_eval_router(lambda: holder["store"], lambda: app.state.qa_runner))
     app.include_router(search_router(lambda: holder["store"], search_runtime))
     app.include_router(viewer_router(lambda: holder["store"], viewer_services))
     app.include_router(mailbox_router(lambda: holder["store"], mailbox_services))

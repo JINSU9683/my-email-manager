@@ -42,6 +42,15 @@ def main(argv: list[str] | None = None) -> None:
     run = sub.add_parser("run", help="정기 수집·야간 처리·지금 동기화")
     run.add_argument("kind", choices=["hourly", "nightly", "sync"])
     run.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    qa = sub.add_parser("qa", help="질문 답변 평가").add_subparsers(dest="qa_cmd", required=True)
+    evaluate = qa.add_parser("eval", help="평가 세트로 답변 품질 측정")
+    evaluate.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    evaluate.add_argument("--qa-file", type=Path, help="QA 문항 JSON 파일(생략하면 검색 평가 세트)")
+    evaluate.add_argument("--followups", type=Path, help="이어 묻기 문항 JSON 파일")
+    evaluate.add_argument("--sample", type=int, help="유형별 균등 표본 수")
+    evaluate.add_argument("--seed", type=int, default=1, help="표본 추출 시드(기본 1)")
+    evaluate.add_argument("--report", type=Path, help="질문·답변을 담는 JSONL 보고서")
+    evaluate.add_argument("--resume", action="store_true", help="보고서에 있는 문항 건너뛰기")
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
@@ -69,7 +78,7 @@ def main(argv: list[str] | None = None) -> None:
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    for command_parser in (parser, serve, run, set_key, del_key, test, notify, restored, subjects):
+    for command_parser in (parser, serve, run, set_key, del_key, test, notify, restored, subjects, evaluate):
         command_parser.add_argument("--config-dir", type=Path, help="설정 폴더")
     # 공통 옵션은 명령 앞뒤와 하위 명령 뒤에서 모두 받는다.
     common = argparse.ArgumentParser(add_help=False)
@@ -78,6 +87,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(remaining)
     if common_args.config_dir:
         os.environ["MAILMGR_CONFIG_DIR"] = str(common_args.config_dir.resolve())
+
+    if args.command == "qa":
+        code = _qa_eval(args)
+        if code:
+            sys.exit(code)
+        return
 
     if args.command in {"debug", "repair"}:
         from mailmgr.app.restored_cli import restored_command
@@ -115,6 +130,84 @@ def main(argv: list[str] | None = None) -> None:
                 dev=args.dev or settings.dev,
             )
         uvicorn.run(create_app(settings), host=BIND_HOST, port=settings.port, log_level="info")
+
+
+def _qa_eval(args: argparse.Namespace) -> int:
+    from contextlib import ExitStack
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.qa import build_runner
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa import evaluation
+    from mailmgr.features.qa import store as persistence
+
+    if args.resume and args.report is None:
+        print("재개하려면 --report 파일을 지정하세요", file=sys.stderr)
+        return 1
+    if args.sample is not None and args.sample < 1:
+        print("평가 표본 수는 1 이상이어야 합니다", file=sys.stderr)
+        return 1
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            conn = store.reader()
+            try:
+                questions = evaluation.load_questions(conn, args.qa_file, args.followups)
+            finally:
+                conn.close()
+            runtime = SearchRuntime(settings)
+            cleanup.callback(runtime.close)
+            runtime.bind_tokenizer()
+            runner = build_runner(settings, runtime, config=store.config)
+            cleanup.callback(runner.close)
+            try:
+                with runner.reserve_evaluation():
+                    result = evaluation.evaluate(
+                        questions,
+                        runner.run_once,
+                        sample=args.sample,
+                        seed=args.seed,
+                        report=args.report,
+                        resume=args.resume,
+                    )
+            except KeyboardInterrupt:
+                runner.stop_evaluation()
+                print("답변 평가를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr)
+                return 130
+            with store.batch() as write:
+                persistence.save_eval(write, result)
+
+            def percentage(value: float | None) -> str:
+                return "해당 없음" if value is None else f"{value:.1%}"
+
+            print(
+                f"평가 {result['questions']}문항 · 출처 정확도 {percentage(result['citation_accuracy'])} · "
+                f"모름 비율 {percentage(result['unknown_rate'])} · 평균 시간 {result['avg_seconds']:.2f}초"
+            )
+            print(
+                f"답변 정확 {percentage(result['answer_accuracy'])} · "
+                f"모름 정확 {percentage(result['unknown_accuracy'])} · "
+                f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
+                f"다시 검색 초과 {result['research_over_two']}건"
+            )
+            print(
+                f"최대 시간 {result['max_seconds']:.2f}초 · "
+                f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
+                f"실패 {result['failed']}문항"
+            )
+            return 1 if result["failed"] else 0
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except Exception:
+        print("답변 평가에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
 
 
 def _llm(args: argparse.Namespace) -> int:

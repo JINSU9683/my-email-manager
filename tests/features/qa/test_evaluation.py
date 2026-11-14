@@ -1,0 +1,280 @@
+import json
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from mailmgr.features.qa import evaluation
+from mailmgr.features.qa import store as persistence
+from mailmgr.features.qa.domain.answer import Answer, Citation
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.graph import RunResult
+from mailmgr.features.qa.runner import Busy, QaRunner
+
+from .conftest import add_mail
+from .fakes import setup, tool
+
+
+def result(text="답 [1](#cite-1)", ids=(1,), outcome="answered", research=0):
+    answer = Answer(text, tuple(Citation(i + 1, "mail", mid) for i, mid in enumerate(ids)), ids, outcome, 0)
+    return RunResult(answer, Ledger(), {}, 2, 4, research)
+
+
+def question(qid="q", kind="body", ids=(1,), must=None):
+    return evaluation.Question(qid, kind, (evaluation.QuestionTurn("합성 질문", ids, must),))
+
+
+def test_citation_accuracy_counts_any_answer_mail():
+    questions = [question(ids=(2, 3)), question("b", ids=(4,)), question("c", ids=())]
+    replies = iter([result(ids=(3, 9)), result(ids=(5,)), result("", (), "unknown")])
+    summary = evaluation.evaluate(questions, lambda q, h: next(replies))
+    assert summary["citation_accuracy"] == 0.5
+    assert summary["avg_calls"] == summary["max_calls"] == 4
+
+
+def test_unknown_rate_and_unresolved_accuracy():
+    replies = iter([result("", (), "unknown"), result(), result()])
+    summary = evaluation.evaluate(
+        [question("a", "unresolved", ()), question("b", "unresolved", ()), question("c")],
+        lambda q, h: next(replies),
+    )
+    assert summary["unknown_rate"] == pytest.approx(1 / 3)
+    assert summary["unknown_accuracy"] == 0.5
+
+
+def test_answer_accuracy_ignores_case_and_spaces():
+    summary = evaluation.evaluate(
+        [question(must=("A B", "다 음"))], lambda q, h: result("ab 다\n음 [1](#cite-1)")
+    )
+    assert summary["answer_accuracy"] == 1
+    summary = evaluation.evaluate([question(must=("ab", "누락"))], lambda q, h: result("ab [1](#cite-1)"))
+    assert summary["answer_accuracy"] == 0
+
+
+def test_mandatory_checks_count_unsourced_units_and_research_over_two():
+    summary = evaluation.evaluate(
+        [question()], lambda q, h: result("누락 문장\n\n답 [1](#cite-1)", research=3)
+    )
+    assert summary["unsourced_units"] == 1
+    assert summary["research_over_two"] == 1
+    # 삭제 추적용 mail_ids에는 최종 답에 없는 메일도 들어 있으므로 채점에 쓰면 안 된다.
+    reply = result(ids=(2,))
+    reply = replace(reply, answer=replace(reply.answer, mail_ids=(1, 2)))
+    assert evaluation.evaluate([question()], lambda q, h: reply)["citation_accuracy"] == 0
+
+
+def test_followup_scores_second_turn_with_first_turn_history():
+    calls = []
+
+    def run(q, history):
+        calls.append((q, list(history)))
+        return result("첫 답 [1](#cite-1)") if not history else result("Second [1](#cite-1)", (2,))
+
+    q = evaluation.Question(
+        "follow",
+        "followup",
+        (
+            evaluation.QuestionTurn("첫 질문", (1,), ("틀린 기대",)),
+            evaluation.QuestionTurn("그 메일은?", (2,), ("second",)),
+        ),
+    )
+    summary = evaluation.evaluate([q], run)
+    assert calls[0][1] == []
+    assert calls[1][1][0]["status"] == "done"
+    assert calls[1][1][0]["citations"][0]["mail_id"] == 1
+    assert summary["answer_accuracy"] == summary["citation_accuracy"] == 1
+    assert summary["avg_calls"] == 8
+
+
+def test_sample_is_stratified_and_seeded():
+    questions = [question(str(i), str(i // 10)) for i in range(40)]
+    sampled = evaluation.sample_questions(questions, 8, 1)
+    assert sampled == evaluation.sample_questions(questions, 8, 1)
+    assert sampled != evaluation.sample_questions(questions, 8, 2)
+    assert {kind: sum(q.type == kind for q in sampled) for kind in "0123"} == dict.fromkeys("0123", 2)
+
+
+def test_resume_skips_reported_questions(tmp_path):
+    report = tmp_path / "result.jsonl"
+    calls = []
+    questions = [question("a"), question("b")]
+    evaluation.evaluate(questions[:1], lambda q, h: result(), report=report)
+    summary = evaluation.evaluate(
+        questions, lambda q, h: (calls.append(q), result())[1], report=report, resume=True
+    )
+    assert len(calls) == 1 and summary["questions"] == 2
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [row["id"] for row in rows] == ["a", "b"]
+    assert rows[0]["turns"][0]["question"] == "합성 질문"
+    assert rows[0]["turns"][0]["citations"][0]["mail_id"] == 1
+
+
+def test_resume_includes_failed_report_rows(tmp_path):
+    report = tmp_path / "failed.jsonl"
+
+    def fail(q, h):
+        raise RuntimeError("저장하면 안 되는 예외 원문")
+
+    evaluation.evaluate([question()], fail, report=report)
+    summary = evaluation.evaluate(
+        [question()], lambda q, h: pytest.fail("이미 보고된 문항"), report=report, resume=True
+    )
+    assert summary["questions"] == 1 and summary["failed"] == 1
+    row = json.loads(report.read_text(encoding="utf-8"))
+    assert row["questions"] == ["합성 질문"]
+    assert "예외 원문" not in str(row)
+
+
+def test_without_qa_file_uses_search_eval_questions(qa_store):
+    add_mail(qa_store.writer, 1)
+    qa_store.writer.execute(
+        "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
+        " VALUES ('q','합성 질문','[1]','body','user')"
+    )
+    questions = evaluation.load_questions(qa_store.writer)
+    assert questions == [question()]
+
+
+def test_load_qa_file_resolves_sample_ids_and_followups(qa_store, tmp_path):
+    add_mail(qa_store.writer, 1)
+    qa_store.writer.execute("UPDATE mail SET internet_message_id='<synthetic@x>' WHERE id=1")
+    (tmp_path / "messages.jsonl").write_text(
+        json.dumps({"id": "M1", "internet_message_id": "<synthetic@x>"}) + "\n", encoding="utf-8"
+    )
+    turn = {"question": "합성 질문", "must_contain": ["답"], "evidence": [{"message_id": "M1"}]}
+    path = tmp_path / "qa.json"
+    path.write_text(json.dumps([{"id": "f", "type": "followup", "turns": [turn, turn]}]), encoding="utf-8")
+    loaded = evaluation.load_qa_file(path, qa_store.writer)
+    assert len(loaded[0].turns) == 2 and loaded[0].turns[0].answer_mail_ids == (1,)
+    path.write_text('[{"id":"bad"}]', encoding="utf-8")
+    with pytest.raises(ValueError, match="평가"):
+        evaluation.load_qa_file(path, qa_store.writer)
+
+
+def test_eval_run_stores_numbers_only(qa_store, caplog):
+    summary = evaluation.evaluate([question()], lambda q, h: result())
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert saved["questions"] == 1
+    assert "합성 질문" not in json.dumps(saved, ensure_ascii=False)
+    assert "답" not in json.dumps(saved, ensure_ascii=False)
+    assert not caplog.text
+
+
+def test_failure_and_stop_do_not_leak_or_write_late_report(tmp_path):
+    def fail(q, h):
+        raise RuntimeError("비밀 질문 원문")
+
+    summary = evaluation.evaluate([question()], fail)
+    assert summary["failed"] == 1 and "비밀" not in str(summary)
+    stopped = threading.Event()
+    report = tmp_path / "report.jsonl"
+
+    def late(q, h):
+        stopped.set()
+        return result()
+
+    summary = evaluation.evaluate([question()], late, stopped=stopped.is_set, report=report)
+    assert summary["questions"] == 0
+    assert not report.read_text(encoding="utf-8")
+
+
+def test_eval_and_turn_are_mutually_exclusive(qa_store):
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+    )
+    try:
+        with runner.reserve_evaluation():
+            assert runner.busy() and runner.running_turn_id is None
+            with pytest.raises(Busy):
+                runner.start(None, "질문")
+            with pytest.raises(Busy):
+                runner.retry(1)
+            errors = []
+
+            def other_thread():
+                try:
+                    runner.run_once("질문", [])
+                except Busy:
+                    errors.append(True)
+
+            thread = threading.Thread(target=other_thread)
+            thread.start()
+            thread.join(2)
+            assert errors == [True]
+            assert runner.run_once("평가", []).answer.outcome == "unknown"
+            assert runner.busy()  # 문항 사이에도 예약 유지
+        assert not runner.busy()
+        assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+    finally:
+        runner.close()
+
+
+def test_running_turn_rejects_eval_reservation(qa_store):
+    entered, release = threading.Event(), threading.Event()
+    deps = setup(
+        tool("submit_answer", answer="", not_found=[]),
+        after_call=lambda: (entered.set(), release.wait(5)),
+    )
+    runner = QaRunner(qa_store.data_dir, lambda _: deps, config=qa_store.config)
+    try:
+        runner.start(None, "합성 질문")
+        assert entered.wait(2)
+        with pytest.raises(Busy), runner.reserve_evaluation():
+            pytest.fail("실행 중에 평가 예약 허용")
+    finally:
+        release.set()
+        runner.close()
+
+
+def test_evaluation_reservation_stop_and_exception_release(qa_store):
+    runner = QaRunner(qa_store.data_dir, lambda _: setup(), config=qa_store.config)
+    try:
+        with pytest.raises(InterruptedError), runner.reserve_evaluation():
+            runner.stop_evaluation()
+            runner.run_once("평가", [])
+        assert not runner.busy()
+        with runner.reserve_evaluation():
+            assert runner.busy()
+        assert not runner.busy()
+    finally:
+        runner.close()
+
+
+def test_followups_file_well_formed():
+    folder = Path(__file__).resolve().parents[3] / "pst_sample" / "2026-11-08_v1.0.0"
+    path = folder / "qa_followups_v1.json"
+    if not path.exists():
+        pytest.skip("로컬 합성 샘플 없음")
+    messages = {
+        json.loads(line)["id"]
+        for line in (folder / "messages.jsonl").read_text(encoding="utf-8").splitlines()
+    }
+    questions = json.loads(path.read_text(encoding="utf-8"))
+    assert len(questions) == 10
+    assert len({q["id"] for q in questions}) == 10
+    for q in questions:
+        assert q["type"] == "followup" and len(q["turns"]) == 2
+        for turn in q["turns"]:
+            assert turn["question"] and turn["must_contain"] and turn["evidence"]
+            assert {e["message_id"] for e in turn["evidence"]} <= messages
+
+
+def test_timeout_of_one_question_does_not_stop_next_question(qa_store):
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+    )
+    try:
+        with runner.reserve_evaluation():
+            assert runner.run_once("첫 문항", []).answer.outcome == "unknown"
+            runner._timeout(runner._active)  # 첫 문항의 마무리 여유가 지난 상황
+            assert runner.run_once("둘째 문항", []).answer.outcome == "unknown"
+            assert runner.busy()
+        assert not runner.busy()
+    finally:
+        runner.close()
