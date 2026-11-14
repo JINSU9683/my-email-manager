@@ -245,3 +245,20 @@ mark { background: #fef08a; color: inherit; }
   .search-group > .actions { padding-left: 16px; padding-right: 16px; }
   .excluded-list { min-width: 600px; }
 }
+/* T11: 에이전트 설정과 사용자 프로필 */
+.agent-settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.agent-settings-grid > *, .agent-settings .setup-form, .profile-card { min-width: 0; }
+.agent-settings code, .profile-card { overflow-wrap: anywhere; }
+.agent-metrics { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px; }
+.agent-metrics dt, .agent-metrics dd { margin: 0; }
+.agent-metrics dd { font-variant-numeric: tabular-nums; text-align: right; }
+.agent-table-scroll { overflow-x: auto; }
+.agent-table-scroll table { width: 100%; border-collapse: collapse; }
+.agent-table-scroll th, .agent-table-scroll td { padding: 8px; text-align: left; white-space: nowrap; border-bottom: 1px solid #ddd; }
+.profile-card fieldset { min-width: 0; border: 1px solid #ddd; border-radius: 8px; padding: 16px; }
+.profile-values { list-style: none; padding: 0; }
+.profile-values li { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.profile-values span { min-width: 0; overflow-wrap: anywhere; }
+.profile-values button { flex-shrink: 0; }
+.profile-detected { display: inline-block; margin-right: 12px; overflow-wrap: anywhere; }
+@media (max-width: 800px) { .agent-settings-grid { grid-template-columns: minmax(0, 1fr); } }

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 
-type Endpoint = { name: string; kind: string; base_url: string; rpm: number | null; has_key: boolean; test_supported: boolean }
+export type Endpoint = { name: string; kind: string; base_url: string; rpm: number | null; has_key: boolean; test_supported: boolean }
 type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
-type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
-const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', query_rewrite: '질의 변환', eval_question: '평가 질문' }
+export type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
+const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약' }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
+const AGENT_ORDER = ['qa_main', 'qa_evidence', 'qa_reader', 'qa_verify', 'qa_inquiry', 'qa_compact']
 
 function useConnectionTrial() {
   const stop = useRef(false)
@@ -198,11 +199,11 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   </section>
 }
 
-function Stages({ revision }: { revision: number }) {
+export function Stages({ revision, group = 'general' }: { revision: number; group?: 'agent' | 'general' }) {
   const [items, setItems] = useState<Stage[]>([])
   const [models, setModels] = useState<ModelItem[]>([])
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
-  const [selected, setSelected] = useState('image_summary')
+  const [selected, setSelected] = useState(group === 'agent' ? 'qa_main' : 'image_summary')
   const [draft, setDraft] = useState<Stage | null>(null)
   const [history, setHistory] = useState<History[] | null>(null)
   const [message, setMessage] = useState('')
@@ -220,13 +221,13 @@ function Stages({ revision }: { revision: number }) {
     if (!draft) return
     setPending(true); setMessage('')
     try {
-      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx }
+      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, tool_mode: draft.tool_mode }
       const result = await request<Stage>(`/llm/stages/${selected}${reset ? '/reset' : ''}`, reset ? {} : body, undefined, reset ? 'POST' : 'PUT')
       setDraft(result); setItems(items.map(s => s.stage === result.stage ? result : s)); setHistory(null)
       setMessage(reset ? '기본 프롬프트로 되돌렸습니다.' : '단계를 저장했습니다.')
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  const showHistory = async () => { try { setHistory((await request<{ items: History[] }>(`/llm/stages/${selected}/history`)).items) } catch (e) { setMessage(errorText(e)) } }
+  const showHistory = async () => { setPending(true); try { setHistory((await request<{ items: History[] }>(`/llm/stages/${selected}/history`)).items) } catch (e) { setMessage(errorText(e)) } finally { setPending(false) } }
   const choices = draft ? models.filter(m => m.endpoint === draft.endpoint) : []
   const pickEndpoint = (endpoint: string) => {
     if (!draft) return
@@ -234,8 +235,8 @@ function Stages({ revision }: { revision: number }) {
     setDraft({ ...draft, endpoint, model: endpoint === draft.endpoint ? draft.model : first?.model ?? '' })
   }
   const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><span className="muted">{hint}</span></label>
-  return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
-    <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.filter(s => s.group !== 'agent').map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
+  return <section className="card setup-form" aria-label={group === 'agent' ? '에이전트 단계 설정' : 'LLM 단계 설정'}><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
+    <label>단계 선택<select disabled={pending} value={selected} onChange={e => { if (e.target.value === selected) return; setSelected(e.target.value); setDraft(null); setHistory(null); setMessage('') }}>{items.filter(s => group === 'agent' ? s.group === 'agent' : s.group !== 'agent').sort((a, b) => group === 'agent' ? AGENT_ORDER.indexOf(a.stage) - AGENT_ORDER.indexOf(b.stage) : 0).map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
     {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일: <code>{draft.prompt_path}</code></p><p className="muted">편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</p>
       <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
       <label>단계 모델<select value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}>
@@ -247,6 +248,7 @@ function Stages({ revision }: { revision: number }) {
       {tokenInput('출력 최대 토큰', 'max_tokens', '한 번 응답의 최대 길이')}
       {tokenInput('문맥 길이(토큰)', 'num_ctx', '입력+출력 한도. 모델이 받는 최대 길이(예: 사내 모델 8192)로 맞추면 입력을 그 안으로 줄여 보냅니다.')}
       <label>추론 수준<select value={draft.effort ?? ''} onChange={e => setDraft({ ...draft, effort: e.target.value || null })}><option value="">기본</option>{['low', 'medium', 'high', 'xhigh', 'max'].map(e => <option key={e}>{e}</option>)}</select></label>
+      {group === 'agent' && <label>도구 호출 방식<select value={draft.tool_mode} onChange={e => setDraft({ ...draft, tool_mode: e.target.value as Stage['tool_mode'] })}><option value="native">표준 도구 호출</option><option value="json">JSON 방식</option></select><span className="muted">표준 도구 호출을 지원하지 않는 모델은 JSON 방식을 고르세요.</span></label>}
       <label>시스템 프롬프트<textarea aria-label="시스템 프롬프트" rows={8} value={draft.system_prompt ?? ''} onChange={e => setDraft({ ...draft, system_prompt: e.target.value })} /></label>
       {selected === 'mail_interpretation' && <label>재시도 프롬프트<textarea aria-label="재시도 프롬프트" rows={4} value={draft.retry_prompt ?? ''} onChange={e => setDraft({ ...draft, retry_prompt: e.target.value })} /></label>}
       <div className="actions"><button disabled={pending || !draft.model.trim()} onClick={() => void act(false)}>단계 저장</button><button disabled={pending} onClick={() => void act(true)}>프롬프트 기본값 되돌리기</button><button disabled={pending} onClick={() => void showHistory()}>변경 이력</button></div>
