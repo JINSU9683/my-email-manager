@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from mailmgr.features.qa.domain.excerpt import find_excerpt
+from mailmgr.features.qa.domain.excerpt import find_excerpt, source_line
 from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 
@@ -66,7 +66,11 @@ class Ledger:
     ) -> int | None:
         """source는 비교·fallback에만 쓴다. 색인 조각 번호를 보관하지 않는다."""
         if not find_excerpt(source, excerpt):
-            return None
+            # 표 기호나 건너뛴 칸 때문에 떨어진 문장은 맞는 원문 줄로 바꿔 등록한다.
+            line = source_line(source, excerpt)
+            if line is None:
+                return None
+            excerpt = line
         number = len(self._evidence) + 1
         self._evidence[number] = Evidence(
             number,

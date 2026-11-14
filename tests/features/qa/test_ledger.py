@@ -42,3 +42,11 @@ def test_location_fallback_images_and_search_history() -> None:
     assert ledger.use_research() and ledger.use_research()
     assert not ledger.use_research()
     assert ledger.research_used == 2
+
+
+def test_add_passage_stores_source_line_when_quote_drops_table_marks() -> None:
+    ledger = Ledger()
+    source = "| 항목 | 내용 |\n|---|---|\n| 문서 번호 | DOC-TEST-2026-0001 |"
+    n = ledger.add_passage(1, source, "문서 번호 DOC-TEST-2026-0001")
+    assert n is not None
+    assert ledger.get(n).text == "| 문서 번호 | DOC-TEST-2026-0001 |"
