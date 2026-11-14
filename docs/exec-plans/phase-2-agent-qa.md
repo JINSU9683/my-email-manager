@@ -347,7 +347,7 @@ def test_ellipsis_pieces_in_order():
 
 **단계**
 
-- [ ] 시험 작성·실패 확인 → 질문 대화·턴 API → 설정 API → 서버 연결과 활동 → 검증 명령 통과 후 커밋
+- [x] 시험 작성·실패 확인 → 질문 대화·턴 API → 설정 API → 서버 연결과 활동 → 검증 명령 통과 후 커밋
 
 **시험**: `test_ask_creates_conversation_and_turn`, `test_ask_while_running_409_with_reason`, `test_question_length_422_with_field`, `test_turn_running_then_done_payload`(출처·근거 문장·조회 조건 모양), `test_stop_within_one_second_and_no_answer_saved`, `test_retry_failed_turn`, `test_delete_conversation`, `test_delete_running_conversation_stops_first`, `test_conversation_list_order_and_running_flag`, `test_gone_mail_marked_in_citation`, `test_limits_roundtrip_and_bounds`, `test_bulk_stage_change_touches_only_six_agent_stages`, `test_trace_status_reflects_env`, `test_turn_trace_404_without_file_and_lines_with_file`, `test_delete_conversation_removes_trace_files`, `test_ask_and_poll_count_as_activity`, `test_host_origin_checks_apply`, `test_startup_marks_interrupted_turns_failed`.
 
@@ -446,3 +446,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T6 질문에 답함. OKF 문서는 길 찾기로만 쓰고 근거로 등록하지 않는다(설계 문서 반영). 끝난 워커 T1~T5의 터미널·worktree·작업 브랜치를 정리했다.
 - 2026-11-14: T6 병합(`56bb7a3`, 작업 커밋 `8d91b48`). 워커 전체 pytest 1295 passed·104 skipped, 로컬 모델(gemma4:e4b) 옵트인 시험 3개 통과. 병합 뒤 조정자가 qa·core 시험, ruff, lint-imports, mypy를 다시 돌려 통과. `langgraph>=1.2,<2` 추가. T7 시작.
 - 2026-11-14: T7 병합(`c4d7a51`, 작업 커밋 `58311c6`·`5d856ef`·`52147a4`). codex 사용 한도로 한 번 멈췄다가 같은 워커로 이어서 끝냈다. 워커 전체 pytest 1342 passed·106 skipped, 로컬 모델(gemma4:e4b) 표준·JSON 방식 전체 실행 2개 통과. 병합 뒤 조정자가 qa·core·`tests/test_qa_llm.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 계획의 시험 이름 일부는 합쳐졌다(`test_errors_map_to_code_without_message`, `test_app_runner_assembly_privacy_and_trace` 등). T8·T9 시작.
+- 2026-11-14: T8 병합(`b3ad0c1`, 작업 커밋 `5e43a91`). 워커 전체 pytest 1367 passed·106 skipped. 병합 뒤 조정자가 `tests/test_qa_api.py`·qa·`tests/test_stability.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 서버가 만든 러너는 `app.state.qa_runner`에 있고 T9의 평가 라우터가 같은 러너를 쓴다.
