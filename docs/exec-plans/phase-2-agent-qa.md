@@ -443,3 +443,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T5 병합(`6a4aeca`, 작업 커밋 `f03e0d7`). 워커 전체 pytest 1132 passed·100 skipped, 병합 뒤 조정자가 뷰어 브라우저 시험과 화면 lint·typecheck·build를 다시 돌렸다. `ViewerContent`를 내보내고 `highlight` 속성과 `#find=`·`fallback=`·`file=` 주소 조각을 쓴다.
 - 2026-11-14: T3 병합(`56f979e`, 작업 커밋 `7f38a14`·`e3b14a4`). 워커 전체 pytest 1184 passed·90 skipped, 병합 뒤 조정자가 qa·ingestion·store·events 시험과 ruff, lint-imports(qa 포함), mypy를 다시 돌려 통과.
 - 2026-11-14: T2 병합(`fbc7cc1`, 작업 커밋 `fca9c18`·`7ca2d16`). 워커 전체 pytest 1165 passed·89 skipped. 물결 1(T1~T5)을 모두 합친 통합 브랜치에서 조정자가 전체 pytest(종료 코드 0), ruff, lint-imports, mypy를 다시 돌려 통과. OKF 심볼릭 링크 탈출 시험은 Windows 링크 생성 권한이 없어 건너뛴다. T6 시작.
+- 2026-11-14: T6 질문에 답함. OKF 문서는 길 찾기로만 쓰고 근거로 등록하지 않는다(설계 문서 반영). 끝난 워커 T1~T5의 터미널·worktree·작업 브랜치를 정리했다.
