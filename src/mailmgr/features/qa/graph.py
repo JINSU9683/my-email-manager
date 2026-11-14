@@ -1,0 +1,368 @@
+"""메인의 제출·한도·검증 경로를 코드로 강제하는 StateGraph."""
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any, TypedDict
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
+
+from mailmgr.core.llm.defaults import package_prompt
+from mailmgr.core.llm.tools import ToolCall
+from mailmgr.features.qa.compact import compact, message_chars, trim_messages
+from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
+from mailmgr.features.qa.domain.context import Turn, history_text
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.ports import Deps, QaLlm
+from mailmgr.features.qa.reader import row_header
+from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, validate_call
+from mailmgr.features.qa.verify import verify
+
+
+@dataclass(frozen=True)
+class RunResult:
+    answer: Answer
+    ledger: Ledger
+    process: dict[str, Any]
+    main_calls: int
+    llm_calls: int
+    research_count: int
+    summary: str = ""
+    summary_upto_seq: int = 0
+
+
+class _State(TypedDict):
+    messages: list[BaseMessage]
+    pending: tuple[ToolCall, ...]
+    draft: Draft | None
+    not_found: tuple[str, ...]
+    rejected: bool
+    final: bool
+    keep: tuple[int, ...]
+    result: RunResult | None
+
+
+class ObservedLlm:
+    """서브 에이전트 호출까지 센다. 내용 기록은 옵트인 콜백에만 전달한다."""
+
+    def __init__(self, llm: QaLlm, trace: Callable[[dict[str, Any]], None]) -> None:
+        self.llm, self.trace, self.calls = llm, trace, 0
+
+    def input_chars(self, stage: str) -> int:
+        return self.llm.input_chars(stage)
+
+    def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
+        self.calls += 1
+        details = dict(
+            kind="model",
+            stage=stage,
+            messages=[m.model_dump() for m in messages],
+            tools=[t.native() for t in kwargs.get("tools") or ()],
+        )
+        try:
+            result = self.llm.call(stage, messages, **kwargs)
+        except Exception:
+            self.trace(dict(**details, status="failed"))
+            raise
+        self.trace(
+            dict(
+                **details,
+                status=result.status,
+                response=result.text,
+                tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
+            )
+        )
+        return result
+
+
+def build_graph(
+    question: str,
+    history: Sequence[Turn] = (),
+    *,
+    deps: Deps,
+    budget: Budget,
+    check_cancel: Callable[[], None],
+    trace: Callable[[dict[str, Any]], None] = lambda _: None,
+    summary: str = "",
+    summary_upto_seq: int = 0,
+) -> Any:
+    ledger = Ledger()
+    observed = ObservedLlm(deps.llm, trace)
+    deps = replace(deps, llm=observed)
+    executor = Executor(deps, ledger, budget, check_cancel)
+    saved_summary, saved_seq = summary, summary_upto_seq
+    base_chars = len(package_prompt("qa_main")) + len(
+        json.dumps([t.native() for t in MAIN_TOOLS], ensure_ascii=False)
+    )
+
+    def guard() -> None:
+        check_cancel()
+        if budget.time_left(final=True) <= 0:
+            raise TimeoutError("timeout")
+
+    def prepare(state: _State) -> dict[str, Any]:
+        nonlocal saved_summary, saved_seq
+        guard()
+        identity = deps.read.identity()
+        now = datetime.now().astimezone()
+        weekday = ("월", "화", "수", "목", "금", "토", "일")[now.weekday()]
+        context = (
+            f"오늘: {now.isoformat()} 요일: {weekday} PC 시간대: {now.tzname()}\n"
+            f"사용자 이름: {identity.names}\n내 주소: {identity.addresses}\n"
+        )
+        previous_turns: list[Turn] = []
+        for turn in history:
+            citations = turn.get("citations", ())
+            if not isinstance(citations, (list, tuple)):
+                citations = ()
+            descriptors = []
+            for citation in citations:
+                if not isinstance(citation, Mapping):
+                    continue
+                descriptor = dict(citation)
+                mid = descriptor.get("mail_id")
+                rows = deps.read.rows([mid]) if type(mid) is int else []
+                if rows:
+                    descriptor["header"] = row_header(rows[0])
+                descriptors.append(descriptor)
+            previous_turns.append({**turn, "citations": descriptors})
+        saved_summary, saved_seq = compact(
+            previous_turns,
+            llm=observed,
+            budget=budget,
+            check_cancel=guard,
+            fixed_chars=base_chars + len(context) + len(question),
+            summary=summary,
+            summary_upto_seq=summary_upto_seq,
+        )
+        previous = history_text(previous_turns, summary=saved_summary, summary_upto_seq=saved_seq)
+        return {"messages": [HumanMessage(context + "이전 대화:\n" + previous + "\n새 질문: " + question)]}
+
+    def response(state: _State, *, final: bool) -> dict[str, Any]:
+        guard()
+        specs = (SUBMIT,) if final else MAIN_TOOLS
+        reserve = len(package_prompt("qa_main")) + len(
+            json.dumps([t.native() for t in specs], ensure_ascii=False)
+        )
+        messages = trim_messages(state["messages"], deps.llm.input_chars("qa_main") - reserve)
+        if final:
+            messages.append(
+                HumanMessage(
+                    "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
+                    "근거가 없으면 빈 답을 제출하세요."
+                )
+            )
+        if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
+            return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
+        try:
+            result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
+        except TimeoutError:
+            guard()
+            if budget.time_left() > 0 or final:
+                raise
+            return {"final": final, "pending": (), "messages": messages}
+        guard()
+        pending = result.tool_calls if result.status == "done" else ()
+        submitted = len(pending) == 1 and pending[0].name == "submit_answer"
+        if submitted:
+            try:
+                validate_call(pending[0])
+                draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
+                if draft.unsourced and not state["rejected"] and not final:
+                    return {
+                        "messages": [
+                            *messages,
+                            HumanMessage(
+                                "출처 없는 사실 단위가 있습니다. 실제 근거 번호를 붙이거나 빼고 "
+                                "submit_answer로 다시 제출하세요."
+                            ),
+                        ],
+                        "pending": (),
+                        "rejected": True,
+                    }
+                trace(dict(kind="tool", name="submit_answer", args=pending[0].args, result="accepted"))
+                return {
+                    "draft": draft,
+                    "not_found": tuple(pending[0].args["not_found"]),
+                    "pending": (),
+                    "final": final,
+                }
+            except (ValueError, TypeError):
+                pass
+        if final:
+            return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
+        if not pending or any(c.name == "submit_answer" for c in pending):
+            return {
+                "messages": [
+                    *messages,
+                    HumanMessage("답은 submit_answer 도구의 단독 호출로만 받습니다. 도구 인자를 확인하세요."),
+                ],
+                "pending": (),
+            }
+        pending = tuple(pending[:3])
+        # 모델이 중복 ID를 보내도 메시지 쌍이 일치하게 로컬 ID를 부여한다.
+        pending = tuple(replace(c, id=f"main-{budget.calls}-{i}") for i, c in enumerate(pending))
+        ai = AIMessage(content="", tool_calls=[dict(name=c.name, args=c.args, id=c.id) for c in pending])
+        return {"messages": [*messages, ai], "pending": pending}
+
+    def agent(state: _State) -> dict[str, Any]:
+        guard()
+        if not budget.take_call():
+            return {"final": True, "pending": ()}
+        return response(state, final=False)
+
+    def tools(state: _State) -> dict[str, Any]:
+        messages = list(state["messages"])
+        for call in state["pending"]:
+            guard()
+            if budget.time_left() <= 0:
+                text = bounded("실행 시간 한도에 도달했습니다")
+            else:
+                try:
+                    text = executor.execute(call)
+                except TimeoutError:
+                    guard()
+                    if budget.time_left() > 0:
+                        raise
+                    text = bounded("실행 시간 한도에 도달했습니다")
+            trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+            messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
+        return {"messages": messages, "pending": ()}
+
+    def finalize(state: _State) -> dict[str, Any]:
+        executor.notices.append("limit_reached")
+        return response(state, final=True)
+
+    def check_evidence(state: _State) -> dict[str, Any]:
+        guard()
+        draft = state["draft"] or parse_draft("", known=ledger.numbers)
+        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard)
+        guard()
+        return {"draft": draft, "keep": kept}
+
+    def compose_answer(state: _State) -> dict[str, Any]:
+        guard()
+        draft = state["draft"]
+        if draft is None:
+            raise RuntimeError("missing_draft")
+        answer = compose(
+            draft,
+            ledger,
+            keep=state["keep"],
+            not_found=state["not_found"],
+            notices=tuple(dict.fromkeys(executor.notices)),
+        )
+        removed = [
+            dict(text=u.text, reason="unsupported")
+            for i, u in enumerate(draft.units)
+            if i not in state["keep"]
+        ]
+        removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
+        process = dict(
+            steps=executor.steps,
+            searched=ledger.searched,
+            research_count=ledger.research_used,
+            removed=removed,
+        )
+        return {
+            "result": RunResult(
+                answer,
+                ledger,
+                process,
+                budget.calls,
+                observed.calls,
+                ledger.research_used,
+                saved_summary,
+                saved_seq,
+            )
+        }
+
+    graph = StateGraph(_State)
+    for name, node in (
+        ("prepare", prepare),
+        ("agent", agent),
+        ("tools", tools),
+        ("finalize", finalize),
+        ("verify", check_evidence),
+        ("compose", compose_answer),
+    ):
+        graph.add_node(name, node)
+    graph.add_edge(START, "prepare")
+    graph.add_edge("prepare", "agent")
+    graph.add_conditional_edges(
+        "agent", lambda s: "verify" if s["draft"] is not None else "finalize" if s["final"] else "tools"
+    )
+    graph.add_edge("tools", "agent")
+    graph.add_edge("finalize", "verify")
+    graph.add_edge("verify", "compose")
+    graph.add_edge("compose", END)
+    return graph.compile()
+
+
+def run(
+    question: str,
+    history: Sequence[Turn] = (),
+    *,
+    deps: Deps,
+    budget: Budget | None = None,
+    check_cancel: Callable[[], None] = lambda: None,
+    progress: Callable[[str], None] = lambda _: None,
+    trace: Callable[[dict[str, Any]], None] = lambda _: None,
+    summary: str = "",
+    summary_upto_seq: int = 0,
+) -> RunResult:
+    if not question.strip() or len(question) > 2000:
+        raise ValueError("invalid_question")
+    budget = budget or Budget()
+    graph = build_graph(
+        question,
+        history,
+        deps=deps,
+        budget=budget,
+        check_cancel=check_cancel,
+        trace=trace,
+        summary=summary,
+        summary_upto_seq=summary_upto_seq,
+    )
+    initial: _State = dict(
+        messages=[], pending=(), draft=None, not_found=(), rejected=False, final=False, keep=(), result=None
+    )
+    result = None
+    progress("prepare")
+    nodes: list[dict[str, object]] = []
+    last_elapsed = budget.elapsed
+    for update in graph.stream(
+        initial, {"recursion_limit": budget.max_calls * 2 + 12}, stream_mode="updates"
+    ):
+        check_cancel()
+        for node, values in update.items():
+            elapsed = budget.elapsed
+            nodes.append(
+                dict(stage=node, elapsed_s=round(elapsed, 3), seconds=round(elapsed - last_elapsed, 3))
+            )
+            last_elapsed = elapsed
+            following = {
+                "prepare": "agent",
+                "tools": "agent",
+                "finalize": "verify",
+                "verify": "compose",
+                "compose": "done",
+            }.get(node, "agent")
+            if node == "agent":
+                following = (
+                    "verify"
+                    if values.get("draft") is not None
+                    else "finalize"
+                    if values.get("final")
+                    else "tools"
+                )
+            progress(following)
+            if values.get("result") is not None:
+                result = values["result"]
+    if not isinstance(result, RunResult):
+        raise RuntimeError("missing_result")
+    result.process["nodes"] = nodes
+    return result
