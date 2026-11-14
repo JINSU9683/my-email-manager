@@ -14,12 +14,13 @@ from threading import RLock
 
 from mailmgr.core.jobs.interrupt import STOP_GRACE_SECONDS, JobInterrupted, abandoned_call, job_stop_requested
 from mailmgr.core.jobs.wait import report_rate_wait
+from mailmgr.core.llm.runs import KeepsRuns
 
 WINDOW_SECONDS = 60.0
 POLL_SECONDS = 0.1
 
 
-class RateLimited(RuntimeError):
+class RateLimited(KeepsRuns, RuntimeError):
     """대화형 시간 예산 안에 요청 자리가 나지 않는다. 입력·서버 오류 내용을 담지 않는다."""
 
 

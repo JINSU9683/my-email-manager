@@ -32,6 +32,21 @@ def _never() -> bool:
     return False
 
 
+def keep_after_rollback(conn: sqlite3.Connection, exc: BaseException) -> None:
+    """되돌린 쓰기 가운데 남겨야 할 기록(예: LLM 실행 기록)을 예외가 들고 있으면 다시 쓴다.
+
+    예외 쪽 `keep_after_rollback(conn)`에 맡겨 작업 실행기는 기록 내용을 모른다. 감싼 예외도 따라간다.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        keep = getattr(current, "keep_after_rollback", None)
+        if callable(keep):
+            keep(conn)
+        current = current.__cause__ or current.__context__
+
+
 FAILED_ITEMS = (
     " FROM job_failure f JOIN job j ON j.id=f.job_id"
     " WHERE j.kind=(SELECT kind FROM job WHERE id=?) AND f.stage=? AND f.resolved=0"
@@ -88,6 +103,7 @@ class BatchContext:
                 "", extra={"safe_event": "job_item_exception", "job_id": self.job_id}
             )
             self.failures += 1
+            keep_after_rollback(self.conn, exc)
             error = "".join(traceback.format_exception_only(exc)).strip()[:2000]
             self.conn.execute(
                 "INSERT INTO job_failure (job_id, stage, item_ref, error, last_at) VALUES (?, ?, ?, ?, ?)"
@@ -253,6 +269,7 @@ class JobRunner:
                 )
                 # 묶음 전체가 실패하면(원천을 열 수 없음 등) 진행 위치는 그대로 두고 작업을 실패로 표시한다.
                 with self.store.batch() as conn:
+                    keep_after_rollback(conn, exc)
                     on_failure = getattr(handler, "on_failure", None)
                     if on_failure is not None:
                         on_failure(BatchContext(conn, job_id, params), exc)

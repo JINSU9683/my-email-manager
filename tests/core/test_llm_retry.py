@@ -13,17 +13,20 @@ from langchain_ollama import ChatOllama
 
 from mailmgr.app.assembly import LOCAL_ENDPOINT, open_store
 from mailmgr.core.config import default_config_store
+from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
 from mailmgr.core.llm import (
     DataClass,
     LlmGateway,
     LlmUnavailable,
     MemoryCredentialStore,
+    RateLimited,
     StageConfig,
     default_chat_factory,
     load_stage,
     save_stage,
 )
 from mailmgr.core.llm.gateway import InvalidResponse, _ollama_supports_thinking
+from mailmgr.core.llm.rate_limit import RateLimiter
 from mailmgr.features.interpretation.domain.rules import parse_mail_reply
 from mailmgr.features.interpretation.service import _validate_vision
 
@@ -107,6 +110,115 @@ def test_connection_errors_stop_the_job_instead_of_failing_items(tmp_path: Path,
     with pytest.raises(LlmUnavailable) as caught:
         gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
     assert "secret" not in str(caught.value)
+    store.close()
+
+
+def _down(exc: Exception) -> GenericFakeChatModel:
+    class Down(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            raise exc
+
+    return Down(messages=iter([]))
+
+
+@pytest.mark.parametrize(
+    ("exc", "error"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (ConnectionError("down"), "ConnectionError"),
+        (_StatusError(503), "_StatusError"),
+    ],
+)
+def test_unavailable_call_is_recorded_before_stopping(tmp_path: Path, exc: Exception, error: str) -> None:
+    """시간 초과·연결 실패도 실제 호출이므로 실행 기록에 남긴다(오류 내용은 형식 이름만)."""
+    sent: list[int] = []
+
+    class Model(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            sent.append(1)
+            if len(sent) == 1:
+                return AIMessage("")  # 첫 시도는 빈 응답으로 재시도한다
+            raise exc
+
+    store = open_store(tmp_path)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
+    with pytest.raises(LlmUnavailable):
+        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+    rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [("failed", "InvalidResponse", 1), ("failed", error, 2)]
+    store.close()
+
+
+def test_interactive_rate_limit_after_429_is_recorded(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    gw = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        lambda ep, st, key: _down(_StatusError(429)),
+        rate_limiter=RateLimiter(),
+    )
+    with pytest.raises(RateLimited):
+        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL, wait_limit=5)
+    row = store.writer.execute("SELECT status, error, params FROM ai_run").fetchone()
+    assert (row["status"], row["error"]) == ("failed", "RateLimited")
+    assert json.loads(row["params"])["http_429_count"] == 1
+    store.close()
+
+
+def test_rate_limit_without_sending_is_not_recorded(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    gw = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        lambda ep, st, key: _down(AssertionError("보내면 안 된다")),
+        rate_limiter=RateLimiter(),
+    )
+    with pytest.raises(RateLimited):
+        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL, wait_limit=0)
+    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 0
+    store.close()
+
+
+@pytest.mark.parametrize("detached", [True, False])
+def test_unavailable_runs_survive_job_rollback(tmp_path: Path, detached: bool) -> None:
+    """작업 묶음이 되돌려져도 실패한 호출 기록은 남는다."""
+    store = open_store(tmp_path)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(TimeoutError()))
+
+    class Handler:
+        kind = "llm"
+
+        def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+            messages = [HumanMessage("data")]
+            if detached:
+                gw.prepare("triage", messages, DataClass.COMPANY_MAIL).run_detached().save(ctx.conn)
+            else:
+                gw.invoke(ctx.conn, "triage", messages, DataClass.COMPANY_MAIL)
+            raise AssertionError("도달하지 않는다")
+
+    runner = JobRunner(store, {"llm": Handler()})
+    assert runner.run(runner.submit("llm")) == JobState.FAILED
+    rows = store.writer.execute("SELECT stage, status, error FROM ai_run").fetchall()
+    assert [tuple(r) for r in rows] == [("triage", "failed", "TimeoutError")]
+    store.close()
+
+
+def test_unavailable_runs_survive_item_isolation(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(TimeoutError()))
+
+    class Handler:
+        kind = "llm"
+
+        def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+            ctx.isolate(
+                "llm", "x", lambda: gw.invoke(ctx.conn, "triage", [HumanMessage("d")], DataClass.COMPANY_MAIL)
+            )
+            return BatchResult(cursor=1, processed=1, done=True)
+
+    runner = JobRunner(store, {"llm": Handler()})
+    assert runner.run(runner.submit("llm")) == JobState.DONE
+    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 1
     store.close()
 
 

@@ -32,6 +32,7 @@ from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConf
 from mailmgr.core.llm.credentials import CredentialStore
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited, RateLimiter, RateStats, TestStopped
+from mailmgr.core.llm.runs import KeepsRuns, RunRow, insert_run
 from mailmgr.core.store.db import now_utc
 
 ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
@@ -58,8 +59,11 @@ class InvalidResponse(ValueError):
         self.refused = refused
 
 
-class LlmUnavailable(RuntimeError):
-    """연결·서버 쪽 오류. 항목을 실패로 굳히지 않고 작업을 멈춰 나중에 다시 돌게 한다."""
+class LlmUnavailable(KeepsRuns, RuntimeError):
+    """연결·서버 쪽 오류. 항목을 실패로 굳히지 않고 작업을 멈춰 나중에 다시 돌게 한다.
+
+    시도 기록은 `runs`에 들고 가며 작업이 되돌려져도 실행기가 다시 남긴다.
+    """
 
 
 _RETRY_LATER_CODES = frozenset({404, 408, 429})  # 모델 없음(설정)·시간 초과·과부하
@@ -277,7 +281,7 @@ class LlmGateway:
         """
         return self.prepare(
             stage, messages, data_class, validate, retry_instruction, fit, wait_limit=wait_limit
-        ).run(partial(_insert_run, conn))
+        ).run(partial(insert_run, conn))
 
     def prepare(
         self,
@@ -386,21 +390,6 @@ def _text_of(reply: BaseMessage) -> str:
     return str(reply.content)
 
 
-RunRow = tuple[Any, ...]
-
-
-def _insert_run(conn: sqlite3.Connection, row: RunRow) -> int:
-    cur = conn.execute(
-        "INSERT INTO ai_run (stage, endpoint, model, prompt_version, params, started_at, finished_at,"
-        " input_tokens, output_tokens, status, error, attempt)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        row,
-    )
-    if cur.lastrowid is None:
-        raise RuntimeError("실행 기록 번호를 받지 못했다")
-    return cur.lastrowid
-
-
 @dataclass
 class DetachedResult:
     """DB 없이 끝낸 호출. save(conn)이 실행 기록을 남기고 바로 부른 것과 같은 결과·예외를 돌려준다."""
@@ -412,7 +401,7 @@ class DetachedResult:
     def save(self, conn: sqlite3.Connection) -> LlmResult:
         last = 0
         for row in self.rows:
-            last = _insert_run(conn, row)
+            last = insert_run(conn, row)
         if self.error is not None:
             raise self.error
         if self.result is None:
@@ -470,10 +459,13 @@ class LlmCall:
         body = list(fit(limit)) if fit is not None else list(self.messages)
         full = [*system, *body]
         attempts = st.retries + 1
+        sent: list[RunRow] = []
         for attempt in range(1, attempts + 1):
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
             stats = RateStats()
+            # 호출을 멈추는 예외. 실제로 보낸 시도면 기록을 남기고, 그때까지의 기록을 들려 보낸다.
+            stop: KeepsRuns | None = None
             try:
                 attempt_messages = (
                     [*full, HumanMessage(self.retry_instruction)]
@@ -497,8 +489,14 @@ class LlmCall:
                     raise InvalidResponse("빈 응답")
                 if self.validate is not None:
                     self.validate(text)
-            except (RateLimited, TestStopped):
+            except TestStopped:
                 raise
+            except RateLimited as exc:
+                if not stats.http_429_count:
+                    # 보내기 전에 자리가 나지 않았다. 호출이 없었으므로 기록하지 않는다.
+                    exc.runs = sent
+                    raise
+                stop, status, error = exc, "failed", "RateLimited"
             except Exception as exc:
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
                 if overflow is not None and fit is not None:
@@ -507,36 +505,40 @@ class LlmCall:
                     body = list(fit(limit))
                     full = [*system, *body]
                 elif not isinstance(exc, InvalidResponse) and _unavailable(exc):
-                    raise LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}") from exc
+                    stop = LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}")
+                    stop.__cause__ = exc
                 status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
                 # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
                 error = type(exc).__name__
-            run_id = record(
-                (
-                    self.stage,
-                    ep.name,
-                    st.model,
-                    st.prompt_version,
-                    json.dumps(
-                        {
-                            "effort": st.effort,
-                            "max_tokens": st.max_tokens,
-                            "num_ctx": st.num_ctx,
-                            "thinking": thinking is True,
-                            "waited_seconds": round(stats.waited_seconds, 3),
-                            "http_429_count": stats.http_429_count,
-                        },
-                        sort_keys=True,
-                    ),
-                    started,
-                    now_utc(),
-                    usage.get("input_tokens"),
-                    usage.get("output_tokens"),
-                    status,
-                    error,
-                    attempt,
-                )
+            row: RunRow = (
+                self.stage,
+                ep.name,
+                st.model,
+                st.prompt_version,
+                json.dumps(
+                    {
+                        "effort": st.effort,
+                        "max_tokens": st.max_tokens,
+                        "num_ctx": st.num_ctx,
+                        "thinking": thinking is True,
+                        "waited_seconds": round(stats.waited_seconds, 3),
+                        "http_429_count": stats.http_429_count,
+                    },
+                    sort_keys=True,
+                ),
+                started,
+                now_utc(),
+                usage.get("input_tokens"),
+                usage.get("output_tokens"),
+                status,
+                error,
+                attempt,
             )
+            run_id = record(row)
+            sent.append(row)
+            if stop is not None:
+                stop.runs = sent
+                raise stop
             if status == "done" or attempt == attempts:
                 return LlmResult(text, run_id, st.model, ep.name, status, attempt)
         raise AssertionError("도달할 수 없는 재시도 상태")

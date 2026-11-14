@@ -203,7 +203,11 @@ def test_interactive_429_only_retries_once_and_respects_budget(tmp_path: Path) -
         with pytest.raises(RateLimited):
             gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
         assert factory.sent == pytest.approx([0, 1])
-        assert store.writer.execute("SELECT COUNT(*) FROM ai_run").fetchone()[0] == 0
+        # 실제로 보낸 시도이므로 한 줄로 남긴다(429 횟수는 params에).
+        rows = store.writer.execute("SELECT status, error, params FROM ai_run").fetchall()
+        assert [(r[0], r[1], json.loads(r[2])["http_429_count"]) for r in rows] == [
+            ("failed", "RateLimited", 2)
+        ]
     clock2 = Clock()
     factory2 = Factory(clock2, [TooMany("9")])
     gw2 = gateway(tmp_path, clock2, 5, factory2)
