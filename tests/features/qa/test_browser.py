@@ -47,7 +47,7 @@ def screen(qa_store, monkeypatch):
         completed=True,
         trace=False,
         asks=0,
-        answer="**납품 일정**은 확정되었습니다. [1](#cite-1)",
+        answer="**납품 일정**은 확정되었습니다. [1](#cite-1-0)",
         citations=(Citation(1, "mail", 1, excerpts=(Excerpt(0, BODY, BODY, "mail", "body", None, None),)),),
         removed=0,
         notices=(),
@@ -203,6 +203,31 @@ def test_citation_click_opens_viewer_and_highlights_sentence(screen):
     assert "/mail/1#find=" in href
 
 
+def test_each_excerpt_link_highlights_its_own_sentence(screen):
+    s = screen
+    first, second = BODY.split(". ")[0], "다른 합성 근거입니다."
+    s.answer = "첫 사실입니다. [1](#cite-1-0)\n\n둘째 사실입니다. [2](#cite-2-1)"
+    s.citations = (
+        Citation(1, "mail", 1, excerpts=(Excerpt(0, first, first, "mail", "body", None, None),)),
+        Citation(
+            2,
+            "mail",
+            2,
+            excerpts=(
+                Excerpt(0, "없는 문장입니다", "없는 문장입니다", "mail", "body", None, None),
+                Excerpt(1, second, second, "mail", "body", None, None),
+            ),
+        ),
+    )
+    submit(s)
+    mark = s.page.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]")
+    s.page.get_by_role("button", name="출처 2 열기").first.click()
+    s.expect(mark.first).to_contain_text("다른 합성 근거")
+    s.page.get_by_role("button", name="출처 1 열기").first.click()
+    s.expect(mark.first).to_be_visible()
+    s.expect(mark.first).not_to_contain_text("다른 합성 근거")
+
+
 def test_reload_while_running_resumes(screen):
     s = screen
     submit(s, finish=False)
@@ -312,7 +337,7 @@ def test_unknown_answer_shows_searched_conditions(screen):
 def test_markdown_table_list_bold_and_zero_external_requests(screen):
     s = screen
     s.answer = (
-        "**굵게** [1](#cite-1)\n\n- 항목\n\n|열|값|\n|---|---|\n|가|나|\n\n"
+        "**굵게** [1](#cite-1-0)\n\n- 항목\n\n|열|값|\n|---|---|\n|가|나|\n\n"
         "[외부](https://external.invalid) ![외부 그림](https://external.invalid/p.png)\n\n"
         "<img src='https://external.invalid/x'><script>alert(1)</script>"
     )

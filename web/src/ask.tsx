@@ -6,7 +6,7 @@ import { ViewerContent } from './viewer.tsx'
 import './ask.css'
 
 type Mail = { mail_id: number; gone: boolean; subject?: string; sender_name?: string | null; sender_address?: string | null; date?: string | null; summary?: string | null; has_attachment?: boolean }
-type Excerpt = { text: string; fallback: string; attachment_id: number | null; blob_hash: string | null }
+type Excerpt = { seq?: number; text: string; fallback: string; attachment_id: number | null; blob_hash: string | null }
 type Citation = { number: number; kind: string; mail: Mail | null; excerpts: Excerpt[]; query: { label?: string; count?: number; conditions?: Record<string, unknown>; mailbox_filter?: Record<string, string | string[] | number | boolean> | null; mails: Mail[] } | null }
 type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; [key: string]: unknown }
 type Process = { nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
@@ -166,8 +166,8 @@ export function AskView() {
   }, [image])
 
   const closeSidebar = () => { setSidebar(false); setDeleting(null); opener.current?.focus() }
-  const select = (turn: Turn, citation: Citation, mail?: Mail, reveal = true) => {
-    setSelection({ turnId: turn.id, number: citation.number, mail: mail ?? mails(citation).find(m => !m.gone) ?? null, excerpt: citation.excerpts[0] })
+  const select = (turn: Turn, citation: Citation, mail?: Mail, reveal = true, seq?: number) => {
+    setSelection({ turnId: turn.id, number: citation.number, mail: mail ?? mails(citation).find(m => !m.gone) ?? null, excerpt: citation.excerpts.find(e => e.seq === seq) ?? citation.excerpts[0] })
     if (reveal) { setMobile('sources'); setMobileViewer(!!(mail ?? mails(citation).find(m => !m.gone)) && !(mail?.gone)) }
     window.setTimeout(() => sourceList.current?.querySelector(`[data-citation="${citation.number}"]`)?.scrollIntoView({ block: 'nearest' }), 0)
   }
@@ -230,7 +230,7 @@ export function AskView() {
         <div className="qa-history">{loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? <p className="muted">메일에 대해 질문해 보세요.</p> : conversation.turns.map((turn, i) => <article className="qa-turn card" key={turn.id}>
           <h4>{turn.question}</h4>
           {turn.status === 'running' ? <div className="qa-progress" role="status"><p>{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn)}초</p><button type="button" onClick={() => void control(turn, 'stop')}>중지</button></div> : turn.status === 'done' ? <>
-            <AnswerMarkdown text={turn.answer_md ?? ''} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} onCitation={number => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
+            <AnswerMarkdown text={turn.answer_md ?? ''} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
             <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.removed_count > 0 && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<pre>{JSON.stringify(turn.process.searched, null, 2)}</pre></div>}</div>
             <button type="button" className="qa-turn-sources" onClick={() => { setSelection(initialSelection(turn)); setMobile('sources'); setMobileViewer(false) }}>이 답변의 출처 {turn.citations.length}개</button>
             <ProcessView turn={turn} />
