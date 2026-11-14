@@ -70,6 +70,72 @@ def test_lead_in_line_kept_only_with_following_units() -> None:
     assert "사람:" in result.answer_md
 
 
+def _two_mail_ledger() -> Ledger:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_meta(20, {})
+    return ledger
+
+
+@pytest.mark.parametrize("tail", [".", "。", ",", ";", ":", "!", "?", ")", "]", '"', "'", "…", ").", '."'])
+def test_punctuation_after_marker_is_not_a_unit(tail: str) -> None:
+    draft = parse_draft(f"A다 [1]{tail} B다 [2]{tail}", known={1, 2})
+    assert [u.text for u in draft.units] == ["A다", "B다"]
+    assert draft.unsourced == ()
+    result = compose(draft, _two_mail_ledger())
+    assert result.removed_count == 0 and result.outcome == "answered"
+
+
+def test_punctuation_after_marker_in_list_item() -> None:
+    draft = parse_draft("- 확정 [1].\n- 담당 [2] .", known={1, 2})
+    assert [u.text for u in draft.units] == ["확정", "담당"] and draft.unsourced == ()
+    assert compose(draft, _two_mail_ledger()).answer_md == "- 확정 [1](#cite-1).\n- 담당 [2](#cite-2)."
+
+
+def test_compose_keeps_sentence_punctuation_and_paragraph() -> None:
+    ledger = _two_mail_ledger()
+    draft = parse_draft("A다 [1]. B다 [2].\n\n다음 문단 [1].", known=ledger.numbers)
+    result = compose(draft, ledger)
+    assert result.answer_md == "A다 [1](#cite-1). B다 [2](#cite-2).\n\n다음 문단 [1](#cite-1)."
+    assert compose(draft, ledger, keep=(1, 2)).answer_md == "B다 [1](#cite-1).\n\n다음 문단 [2](#cite-2)."
+    # 원문 문단 안의 줄바꿈은 그대로 둔다.
+    lines = compose(parse_draft("A다 [1].\nB다 [2].", known=ledger.numbers), ledger).answer_md
+    assert lines == "A다 [1](#cite-1).\nB다 [2](#cite-2)."
+
+
+@pytest.mark.parametrize("lead", ["자료 정보는 다음과 같습니다:", "자료 정보는 다음과 같습니다."])
+def test_lead_in_before_list_after_blank_line_is_kept(lead: str) -> None:
+    ledger = _two_mail_ledger()
+    draft = parse_draft(f"{lead}\n\n- 표본 수: 30 [1]\n- 평균: 3.2 V [2]", known=ledger.numbers)
+    assert draft.unsourced == ()
+    result = compose(draft, ledger)
+    assert lead in result.answer_md and result.removed_count == 0 and result.outcome == "answered"
+    assert lead not in compose(draft, ledger, keep=()).answer_md
+
+
+def test_lead_in_before_table_is_kept() -> None:
+    ledger = _two_mail_ledger()
+    markdown = (
+        "측정 결과는 아래 표와 같습니다.\n\n"
+        "| 항목 | 값 |\n| --- | --- |\n| 표본 | 30 [1] |\n| 평균 | 3.2 [2] |"
+    )
+    draft = parse_draft(markdown, known=ledger.numbers)
+    assert draft.unsourced == ()
+    result = compose(draft, ledger, keep=(1,))
+    assert "측정 결과는" in result.answer_md and "| 평균 | 3.2 [1](#cite-1) |" in result.answer_md
+    assert result.removed_count == 1
+    assert "측정 결과는" not in compose(draft, ledger, keep=()).answer_md
+
+
+def test_lead_in_without_following_list_stays_unsourced() -> None:
+    draft = parse_draft("출처 없는 주장입니다.\n\n확정 [1]", known={1})
+    assert draft.unsourced == ("출처 없는 주장입니다.",)
+    draft = parse_draft("출처 없는 주장입니다.\n이어지는 줄입니다.\n\n- 확정 [1]", known={1})
+    assert draft.unsourced == ("출처 없는 주장입니다.\n이어지는 줄입니다.",)
+    draft = parse_draft("출처 없는 주장\n\n- 확정 [1]", known={1})
+    assert draft.unsourced == ("출처 없는 주장",)
+
+
 def test_code_block_follows_previous_unit() -> None:
     ledger = Ledger()
     ledger.add_meta(10, {})

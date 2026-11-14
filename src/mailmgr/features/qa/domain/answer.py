@@ -14,6 +14,9 @@ _LIST = re.compile(r"^(\s*)(?:[-+*]|\d+[.)])\s+")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
 _SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
+# 출처 표시 바로 뒤의 문장부호·닫는 괄호는 단위가 아니라 앞 단위의 꼬리다.
+_TAIL = re.compile(r"[.,;:!?。、，；：！？…)\]}\"'”’」』》〉]+")
+_TRAILING = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+(" + _TAIL.pattern + r")\s*$")
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,8 @@ class _Piece:
     text: str = ""
     unit: int | None = None
     dependents: tuple[int, ...] = ()
+    paragraph: int | None = None  # 같은 문단의 단위는 join으로 이어 붙인다.
+    join: str = "\n"
 
 
 @dataclass(frozen=True)
@@ -90,21 +95,31 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
     i = 0
     previous: int | None = None
 
-    def add(text: str, line: int, prefix: str = "", suffix: str = "") -> None:
+    def add(
+        text: str,
+        line: int,
+        prefix: str = "",
+        suffix: str = "",
+        paragraph: int | None = None,
+        join: str = "\n",
+    ) -> None:
         nonlocal previous
         evidence = tuple(
             dict.fromkeys(
                 int(n) for marker in _MARKER.finditer(text) for n in marker[1].split(",") if int(n) in numbers
             )
         )
+        tail = _TRAILING.search(text)
+        if tail:
+            text, suffix = text[: tail.start(1)], tail[1] + suffix
         clean = _MARKER.sub("", text).strip()
-        if not clean:
+        if not clean or _TAIL.fullmatch(re.sub(r"\s+", "", clean)):
             return
         if evidence:
             previous = len(units)
             units.append(Unit(clean, evidence, prefix, suffix))
             positions.append(line)
-            pieces.append(_Piece(unit=previous))
+            pieces.append(_Piece(unit=previous, paragraph=paragraph, join=join))
         else:
             previous = None
             unsourced.append(clean)
@@ -158,15 +173,27 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         item = _LIST.match(line)
         next_item = _LIST.match(lines[i + 1]) if i + 1 < len(lines) else None
         parent = item is not None and next_item is not None and len(next_item[1]) > len(item[1])
-        next_table = i + 2 < len(lines) and bool(_SEPARATOR.match(lines[i + 2]))
-        lead = not item and len(stripped) <= 60 and stripped.endswith(":") and not _MARKER.search(line)
-        if parent or (lead and (next_item or next_table)):
-            end = i + 1
+        # 안내 줄: 출처 없는 짧은 한 줄 문단 뒤에 (빈 줄을 건너) 목록이나 표가 오면 그 단위에 종속시킨다.
+        lead = (
+            not item
+            and len(stripped) <= 60
+            and stripped.endswith((":", "：", ".", "。"))
+            and not _MARKER.search(line)
+        )
+        start = i + 1
+        while lead and start < len(lines) and not lines[start].strip():
+            start += 1
+        follows = start < len(lines) and (
+            bool(_LIST.match(lines[start]))
+            or (start + 1 < len(lines) and "|" in lines[start] and bool(_SEPARATOR.match(lines[start + 1])))
+        )
+        if parent or (lead and follows):
+            end = i + 1 if parent else start
             while end < len(lines) and lines[end].strip():
                 child = _LIST.match(lines[end])
                 if parent and child and item and len(child[1]) <= len(item[1]):
                     break
-                if not child and "|" not in lines[end]:
+                if not child and "|" not in lines[end] and (parent or not lines[end][:1].isspace()):
                     break
                 end += 1
             structure(line, i, end)
@@ -205,11 +232,17 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 break
             end += 1
         paragraph = "\n".join(lines[i:end])
-        offset = 0
+        offset, join = 0, "\n"
         for marker in _MARKERS.finditer(paragraph):
-            add(paragraph[offset : marker.end()], i)
-            offset = marker.end()
-        add(paragraph[offset:], i)
+            cut = marker.end()
+            tail = _TAIL.match(paragraph, cut)
+            if tail:
+                cut = tail.end()
+            add(paragraph[offset:cut], i, paragraph=i, join=join)
+            gap = re.match(r"\s*", paragraph[cut:])
+            join = "\n" if gap and "\n" in paragraph[marker.start() : cut + gap.end()] else " "
+            offset = cut
+        add(paragraph[offset:], i, paragraph=i, join=join)
         i = end
     for index, first, last in structures:
         pieces[index] = replace(
@@ -294,12 +327,19 @@ def compose(
         return f"![{match[1]}](/api/mails/{image.mail_id}/images/{image.blob_hash})"
 
     output: list[str] = []
+    last: int | None = None
     for piece in draft._pieces:
         if piece.unit is not None:
             if piece.unit in rendered:
-                output.append(rendered[piece.unit])
-        elif not piece.text or selected.intersection(piece.dependents):
-            output.append(piece.text)
+                if output and piece.paragraph is not None and piece.paragraph == last:
+                    output[-1] += piece.join + rendered[piece.unit]
+                else:
+                    output.append(rendered[piece.unit])
+                last = piece.paragraph
+        else:
+            if not piece.text or selected.intersection(piece.dependents):
+                output.append(piece.text)
+            last = None
     markdown = _IMAGE.sub(image_link, "\n".join(output)).strip()
     missing = tuple(not_found)
     removed = len(draft.unsourced) + len(draft.units) - len(selected)

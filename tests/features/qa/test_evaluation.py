@@ -52,6 +52,16 @@ def test_answer_accuracy_ignores_case_and_spaces():
     assert summary["answer_accuracy"] == 0
 
 
+def test_answer_accuracy_ignores_thousands_separators_and_markdown():
+    answer = "한도는 **15,000원** [1](#cite-1-0), 총액 `800,000`원 __1800000__ [2](#cite-2)."
+    for must in (("15,000원",), ("15000원",), ("800000원",), ("1,800,000",), ("총액800,000원1,800,000",)):
+        summary = evaluation.evaluate([question(must=must)], lambda q, h: result(answer))
+        assert summary["answer_accuracy"] == 1, must
+    for must in (("150,00원",), ("[1]",), ("cite",), ("2026-01-02",)):
+        summary = evaluation.evaluate([question(must=must)], lambda q, h: result(answer))
+        assert summary["answer_accuracy"] == 0, must
+
+
 def test_mandatory_checks_count_unsourced_units_and_research_over_two():
     summary = evaluation.evaluate(
         [question()], lambda q, h: result("누락 문장\n\n답 [1](#cite-1)", research=3)

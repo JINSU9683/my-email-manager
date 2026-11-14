@@ -142,6 +142,10 @@ def sample_questions(questions: Sequence[Question], count: int | None, seed: int
 
 
 def _normalize(text: str) -> str:
+    """출처 링크·강조 표시·숫자 천 단위 쉼표·공백·대소문자 차이만 무시한다."""
+    text = re.sub(r"\[\d+\]\(#cite-[^)]*\)", "", text)
+    text = re.sub(r"\*\*|__|`", "", text)
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
     return re.sub(r"\s+", "", text).casefold()
 
 
