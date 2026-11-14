@@ -52,6 +52,7 @@ class StageConfig:
     thinking: bool | None = None
     response_format: Literal["json"] | None = None
     retry_prompt: str | None = None
+    tool_mode: Literal["native", "json"] = "native"
 
 
 LLM_MIGRATIONS = [

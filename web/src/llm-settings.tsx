@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 
 type Endpoint = { name: string; kind: string; base_url: string; rpm: number | null; has_key: boolean; test_supported: boolean }
-type Stage = { prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
+type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
 type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', query_rewrite: '질의 변환', eval_question: '평가 질문' }
@@ -235,7 +235,7 @@ function Stages({ revision }: { revision: number }) {
   }
   const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><span className="muted">{hint}</span></label>
   return <section className="card setup-form" aria-label="LLM 단계 설정"><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
-    <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
+    <label>단계 선택<select value={selected} onChange={e => { setSelected(e.target.value); setMessage('') }}>{items.filter(s => s.group !== 'agent').map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
     {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일: <code>{draft.prompt_path}</code></p><p className="muted">편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</p>
       <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
       <label>단계 모델<select value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}>

@@ -58,6 +58,7 @@ class StageDocument(ConfigModel):
     retries: int = Field(default=2, ge=0)
     thinking: bool | None = None
     response_format: Literal["json"] | None = None
+    tool_mode: Literal["native", "json"] = "native"
 
     @model_validator(mode="after")
     def token_budget(self) -> "StageDocument":

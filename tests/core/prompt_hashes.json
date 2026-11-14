@@ -6,5 +6,11 @@
   "mail_interpretation.md": "41900fe48e3cad8ea584441f99ae441cab5b72e476ba7a05cba38fdf1f64bcfd",
   "mail_interpretation.retry.md": "b95cabcb617eebd863e2d381a614531b3d1ca0fa139590f42643260792da4f27",
   "query_rewrite.md": "b7d411815a28cfe7791d384e57bc25d01dfa77954fa96ecbf2a95597ffaaf8da",
-  "eval_question.md": "21dddffd32acea8444d0961d5505e41df60a8f77776438d842501e89c60b7a09"
+  "eval_question.md": "21dddffd32acea8444d0961d5505e41df60a8f77776438d842501e89c60b7a09",
+  "qa_compact.md": "a3ad0db29f074946104f8e03e5ab9b716a77819199015ead5d8c17cca1b842f0",
+  "qa_evidence.md": "140feb03c5dd69326b53d926b12ffc01ae01d4cfbec347d6b1e1fdd3628264ce",
+  "qa_inquiry.md": "004a5d5b846a6c08264c896e7f20adf2a048a929611acad9a6a57ea893c493ea",
+  "qa_main.md": "faf4fd918a4b365a7157a4e1922d4e16a6887fc04d8e73a5c03ef8b2ad6e1038",
+  "qa_reader.md": "447625d3fdc94f0d5f6c339657b20eabebedda93bbb8b5bbcea55c82dc39e2ca",
+  "qa_verify.md": "1fcca3eb69c67558026037bbe9c7e1cdc38113f021007c299321d1e59a9fe322"
 }

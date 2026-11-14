@@ -70,4 +70,26 @@ def default_stages() -> dict[str, StageConfig]:
             num_ctx=32768,
         ),
     ]
+    for name, tokens, timeout in (
+        ("qa_main", 2048, 60),
+        ("qa_evidence", 1024, 45),
+        ("qa_reader", 1024, 45),
+        ("qa_verify", 1024, 45),
+        ("qa_inquiry", 512, 30),
+        ("qa_compact", 1024, 45),
+    ):
+        stages.append(
+            StageConfig(
+                name,
+                "ollama",
+                "gemma4:e4b",
+                system_prompt=package_prompt(name),
+                max_tokens=tokens,
+                num_ctx=32768,
+                timeout=timeout,
+                retries=1,
+                thinking=False,
+                response_format="json" if name in {"qa_evidence", "qa_verify", "qa_inquiry"} else None,
+            )
+        )
     return {stage.stage: stage for stage in stages}
