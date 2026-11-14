@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { request } from './http.ts'
 import { FilterChip } from './filter-chip.tsx'
+import { MailListContent } from './mail-list.tsx'
 
 type Filters = { from?: string | null; to?: string | null; people?: string[] }
 type Rewrite = { query: string; variants: string[]; filters: Filters }
@@ -64,14 +65,12 @@ function MailResult({ hit }: { hit: Hit }) {
   const chunk = hit.location?.id
   return <div className="search-hit">
     <a className="search-hit-link" href={`/mail/${hit.mail_id}${chunk ? `?chunk=${chunk}` : ''}`}>
-      <h3>{hit.subject || '(제목 없음)'}</h3>
-      <div className="muted">{hit.sender_name || hit.sender_address || '(보낸 사람 없음)'}
-        {hit.sender_name && hit.sender_address && ` <${hit.sender_address}>`}
-        {hit.date && ` · ${new Date(hit.date).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}`}
-        {hit.record_only && <span className="search-badge">기록 전용</span>}</div>
-      <p className="search-preview"><Highlight text={hit.preview.text} ranges={hit.preview.highlights} /></p>
-      {hit.attachments.length > 0 && <p className="muted">맞은 첨부 · {hit.attachments.join(' · ')}</p>}
-      {hit.location?.stale && <p className="hint">다시 색인 필요</p>}
+      <MailListContent sender={hit.sender_name || hit.sender_address || '(보낸 사람 없음)'}
+        senderTitle={[hit.sender_name, hit.sender_address].filter(Boolean).join(' · ')}
+        subject={hit.subject} date={hit.date} hasAttachments={hit.attachments.length > 0}
+        preview={<Highlight text={hit.preview.text} ranges={hit.preview.highlights} />} previewTitle={hit.preview.text}
+        details={<>{hit.record_only && <span className="search-badge">기록 전용</span>}{hit.attachments.length > 0 && <span>맞은 첨부 · {hit.attachments.join(' · ')}</span>}{hit.location?.stale && <span className="hint">다시 색인 필요</span>}</>}
+      />
     </a>
   </div>
 }
@@ -218,13 +217,13 @@ export function SearchView() {
       <p className="muted">검색어 · {result.rewrite.query} · {result.total}개 결과(스레드별)</p>
       {Object.entries(result.skipped).map(([stage, reason]) => <p className="hint" role={stage === 'vector' ? 'status' : undefined} key={stage}>{reason}</p>)}
       {!result.items.length && !busy && <p role="status">맞는 메일이 없습니다. 검색어를 바꾸거나 기간·사람 필터를 줄여 보세요.</p>}
-      {sorted(result.items, sort).map((hit) => <article className="card search-group" key={hit.mail_id}>
+      <div className="mail-list search-results">{sorted(result.items, sort).map((hit) => <article className="search-group" key={hit.mail_id}>
         <MailResult hit={hit} />
         {!!hit.more_in_thread && <div className="actions"><button aria-expanded={expanded.includes(hit.mail_id)} disabled={busy} onClick={() => setExpanded(expanded.includes(hit.mail_id) ? expanded.filter((id) => id !== hit.mail_id) : [...expanded, hit.mail_id])}>
           {expanded.includes(hit.mail_id) ? '스레드 접기' : `이 스레드에서 ${hit.more_in_thread}통 더`}
         </button></div>}
         {expanded.includes(hit.mail_id) && <div className="thread-matches">{hit.thread_matches?.map((child) => <Fragment key={child.mail_id}><MailResult hit={child} /></Fragment>)}</div>}
-      </article>)}
+      </article>)}</div>
       {result.has_more && <div className="actions"><button disabled={busy} onClick={() => void search(result.filters, result.page + 1)}>더 보기</button></div>}
       <p className="search-timings muted" aria-label="단계별 검색 시간">{Object.entries(result.timings).map(([key, seconds]) => `${STAGES[key] ?? key} ${seconds.toFixed(2)}초`).join(' · ')}</p>
     </>}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
+import { MailListContent } from './mail-list.tsx'
 
 type Person = { kind: string; name: string | null; address: string | null }
 type Attachment = {
@@ -156,9 +157,11 @@ function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: Vie
         {mail.restored && <section className="quoted-by" aria-label="인용한 메일">
           <p className="hint">원본 없음(인용에서 복원) · 아래 메일의 인용에서 읽었습니다. Outlook에서는 이 메일들로 찾아보세요.</p>
           {mail.quoted_by.length ? <ol>{mail.quoted_by.map(q => <li key={q.id}>
-            <a href={`/mail/${q.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(q.id) } : undefined}><strong>{q.subject}</strong></a>
-            <span> · {person(q.sender_name, q.sender_address)} · {date(q.sent_at)}</span>
-            <span className="muted"> · {q.copies.length ? q.copies.map(c => `${c.source ?? '원천 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'}</span>
+            <a href={`/mail/${q.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(q.id) } : undefined}>
+              <MailListContent sender={q.sender_name || q.sender_address || '알 수 없음'} senderTitle={person(q.sender_name, q.sender_address)}
+                subject={q.subject} date={q.sent_at}
+                preview={q.copies.length ? q.copies.map(c => `${c.source ?? '원천 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'} />
+            </a>
           </li>)}</ol> : <p className="muted">이 인용을 담은 메일을 찾을 수 없습니다.</p>}
         </section>}
         {mail.summary && <details className="ai-summary"><summary>AI 요약</summary><p>{mail.summary}</p>{mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 해석 문서</a>}</details>}
@@ -183,7 +186,11 @@ function ViewerContent({ mailId, attachmentId, embedded, onSelect, onBack }: Vie
           </div>}
         </section>}
         <iframe ref={iframe} className="mail-body" title="메일 본문" sandbox={SANDBOX} referrerPolicy="no-referrer" src={`${mail.body_url}${external ? '?external=1' : ''}`} onLoad={() => setLoaded(n => n + 1)} />
-      </section><aside className="card thread-list"><h3>같은 스레드 · {thread.length}통</h3><ol>{thread.map(item => <li key={item.id} className={item.id === mail.id ? 'current' : ''}><a href={`/mail/${item.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(item.id) } : undefined} aria-current={item.id === mail.id ? 'page' : undefined}><span className="date">{date(item.sent_at)}</span><strong>{person(item.sender_name, item.sender_address)}</strong><span>{item.preview || item.subject}</span>{item.has_attachments && <span>📎 첨부 있음</span>}{item.restored && <span>원본 없음(인용에서 복원)</span>}</a></li>)}</ol></aside></div>
+      </section><aside className="card thread-list"><h3>같은 스레드 · {thread.length}통</h3><ol>{thread.map(item => <li key={item.id} className={item.id === mail.id ? 'current' : ''}><a href={`/mail/${item.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(item.id) } : undefined} aria-current={item.id === mail.id ? 'page' : undefined}>
+        <MailListContent sender={item.sender_name || item.sender_address || '알 수 없음'} senderTitle={person(item.sender_name, item.sender_address)}
+          subject={item.subject} date={item.sent_at} preview={item.preview} hasAttachments={item.has_attachments}
+          details={item.restored ? <span>원본 없음(인용에서 복원)</span> : undefined} />
+      </a></li>)}</ol></aside></div>
     </>}
   </Main></div>
 }
