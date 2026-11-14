@@ -1,0 +1,255 @@
+"""메인 에이전트의 읽기 전용 도구. 모델 인자와 결과 크기를 여기서 제한한다."""
+
+import json
+from collections.abc import Callable
+from dataclasses import asdict
+from datetime import date
+from typing import Any
+
+from mailmgr.core.llm.tools import ToolCall, ToolSpec
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.evidence import find_evidence
+from mailmgr.features.qa.inquiry import unreplied
+from mailmgr.features.qa.ports import Deps, EvidenceResult, MailQuery, MailRow
+from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
+
+TOOL_RESULT_CHARS = 3000
+
+
+def _spec(name: str, description: str, properties: dict[str, Any], *required: str) -> ToolSpec:
+    return ToolSpec(
+        name,
+        description,
+        dict(type="object", properties=properties, required=list(required), additionalProperties=False),
+    )
+
+
+_DATE = {"type": "string", "format": "date"}
+_STRING = {"type": "string", "minLength": 1, "maxLength": 2000}
+_MAIL = {"type": "integer", "minimum": 1}
+_QUERY: dict[str, Any] = {
+    "date_from": _DATE,
+    "date_to": _DATE,
+    "sender": _STRING,
+    "participant": _STRING,
+    "folders": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}},
+    "has_attachment": {"type": "boolean"},
+    "state": {"type": "string", "enum": ["indexed", "record_only"]},
+    "to_me": {"type": "string", "enum": ["to", "cc"]},
+}
+SUBMIT = _spec(
+    "submit_answer",
+    "최종 답변. 모든 사실 단위 끝에 [근거 번호]. 단독으로 호출한다",
+    {
+        "answer": {"type": "string", "maxLength": 30000},
+        "not_found": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 40}},
+    },
+    "answer",
+    "not_found",
+)
+MAIN_TOOLS = (
+    _spec(
+        "find_evidence",
+        "내용을 하이브리드 검색해 실제 근거 문장을 찾는다",
+        {
+            "query": _STRING,
+            "variants": {"type": "array", "maxItems": 3, "items": _STRING},
+            "date_from": _DATE,
+            "date_to": _DATE,
+            "people": {"type": "array", "maxItems": 5, "items": _STRING},
+            "in_attachments": {"type": "boolean", "default": True},
+        },
+        "query",
+    ),
+    _spec(
+        "explore",
+        "메일·스레드·첨부 원문 또는 OKF에서 근거를 읽는다",
+        {"task": _STRING, "mail_id": _MAIL},
+        "task",
+    ),
+    _spec("count_mails", "조건에 맞는 메일 수를 센다", _QUERY),
+    _spec(
+        "list_mails",
+        "메일 목록. 요약은 안내용이며 근거가 아니다",
+        {
+            **_QUERY,
+            "order": {"type": "string", "enum": ["newest", "oldest"], "default": "newest"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+        },
+    ),
+    _spec("get_thread", "스레드를 보낸 순서로 조회한다", {"mail_id": _MAIL}, "mail_id"),
+    _spec(
+        "list_unreplied",
+        "나에게 온 미회신 문의를 조회한다",
+        {
+            "days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 30},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 50},
+        },
+    ),
+    SUBMIT,
+)
+
+
+def _validate(value: Any, schema: dict[str, Any]) -> None:
+    kind = schema["type"]
+    expected: Any = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}[kind]
+    if type(value) is not expected:
+        raise ValueError("invalid_argument")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError("invalid_argument")
+    if kind == "string":
+        if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", 10000):
+            raise ValueError("invalid_argument")
+        if schema.get("format") == "date" and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("invalid_argument")
+        if schema.get("pattern") and (not value.isascii() or not value.isdecimal() or int(value) < 1):
+            raise ValueError("invalid_argument")
+    if kind == "integer" and not schema.get("minimum", 0) <= value <= schema.get("maximum", 2**63 - 1):
+        raise ValueError("invalid_argument")
+    if kind == "array":
+        if len(value) > schema.get("maxItems", 100):
+            raise ValueError("invalid_argument")
+        for item in value:
+            _validate(item, schema["items"])
+    if kind == "object":
+        properties = schema["properties"]
+        if set(value) - set(properties) or any(key not in value for key in schema["required"]):
+            raise ValueError("invalid_argument")
+        for key, item in value.items():
+            _validate(item, properties[key])
+
+
+def validate_call(call: ToolCall) -> None:
+    spec = next((s for s in MAIN_TOOLS if s.name == call.name), None)
+    if spec is None:
+        raise ValueError("invalid_tool")
+    _validate(call.args, spec.parameters)
+    if call.args.get("date_from", "") > call.args.get("date_to", "9999-12-31"):
+        raise ValueError("invalid_date_range")
+
+
+def bounded(text: str) -> str:
+    prefix = DATA_BANNER + "\n"
+    return prefix + text[: TOOL_RESULT_CHARS - len(prefix)]
+
+
+class Executor:
+    def __init__(self, deps: Deps, ledger: Ledger, budget: Budget, check_cancel: Callable[[], None]) -> None:
+        self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
+        self.notices: list[str] = []
+        self.steps: list[dict[str, object]] = []
+
+    def _evidence(self, result: EvidenceResult) -> str:
+        self.notices.extend(result.notices)
+        lines = []
+        for n in result.evidence:
+            e = self.ledger.get(n)
+            lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
+        for n in result.images:
+            image = self.ledger.image(n)
+            lines.append(f"이미지 {n}: 메일 {image.mail_id} {image.description}")
+        if not lines:
+            lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
+        lines.append(f"다시 검색 사용: {self.ledger.research_used}")
+        return bounded("\n".join(lines))
+
+    def _rows(self, rows: list[MailRow], query_number: int) -> str:
+        headers = []
+        summaries = []
+        for row in rows:
+            n = self.ledger.add_meta(row.mail_id, row_header(row))
+            headers.append(f"[{n}] " + json.dumps(row_header(row), ensure_ascii=False))
+            summaries.append((row.summary or "")[:300])
+        prefix = f"조회 조건 [{query_number}], {len(rows)}통\n"
+        lines = [h + (f" 요약(안내용): {s}" if s else "") for h, s in zip(headers, summaries, strict=True)]
+        if len(DATA_BANNER) + 1 + len(prefix + "\n".join(lines)) > TOOL_RESULT_CHARS:
+            lines = headers
+        while lines:
+            remainder = f"\n외 {len(rows) - len(lines)}통" if len(lines) < len(rows) else ""
+            text = prefix + "\n".join(lines) + remainder
+            if len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS:
+                return bounded(text)
+            lines.pop()
+        return bounded(prefix + f"외 {len(rows)}통")
+
+    def execute(self, call: ToolCall) -> str:
+        self.check_cancel()
+        started = self.budget.elapsed
+        try:
+            validate_call(call)
+        except (ValueError, TypeError, OverflowError):
+            return bounded("도구 인자가 올바르지 않습니다")
+        args = call.args
+        shared: dict[str, Any] = dict(
+            deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
+        )
+        if call.name == "find_evidence":
+            text = self._evidence(find_evidence(**args, **shared))
+        elif call.name == "explore":
+            text = self._evidence(explore(**args, **shared))
+        elif call.name == "list_unreplied":
+            result = unreplied(**args, **shared)
+            self.notices.extend(result.notices)
+            text = (
+                self._rows(list(result.rows), result.evidence[0])
+                if result.evidence
+                else bounded("내 주소가 없습니다")
+            )
+        elif call.name in {"count_mails", "list_mails", "get_thread"}:
+            query = MailQuery(
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                sender=args.get("sender"),
+                participant=args.get("participant"),
+                folders=tuple(args.get("folders", ())),
+                has_attachment=args.get("has_attachment"),
+                state=args.get("state"),
+                to_me=args.get("to_me"),
+            )
+            conditions = asdict(query) if call.name != "get_thread" else dict(args)
+            self.ledger.record_search(dict(tool=call.name, **conditions))
+            if call.name == "count_mails":
+                count = self.deps.read.count_mails(query)
+                n = self.ledger.add_query(
+                    call.name,
+                    conditions,
+                    count,
+                    mailbox_filter=self.deps.read.mailbox_filter(query),
+                    label="메일 수",
+                )
+                text = bounded(f"조회 조건 [{n}]: {count}통")
+            else:
+                rows = (
+                    self.deps.read.thread_of(args["mail_id"])
+                    if call.name == "get_thread"
+                    else self.deps.read.list_mails(
+                        query,
+                        newest_first=args.get("order", "newest") == "newest",
+                        limit=args.get("limit", 20),
+                    )
+                )
+                n = self.ledger.add_query(
+                    call.name,
+                    conditions,
+                    len(rows),
+                    mail_ids=[r.mail_id for r in rows],
+                    mailbox_filter=self.deps.read.mailbox_filter(query)
+                    if call.name == "list_mails"
+                    else None,
+                    label="메일 목록" if call.name == "list_mails" else "스레드",
+                )
+                text = self._rows(rows, n)
+        else:
+            text = bounded("submit_answer는 단독으로 호출하세요")
+        self.check_cancel()
+        self.steps.append(
+            dict(
+                tool=call.name,
+                conditions=dict(args),
+                seconds=round(self.budget.elapsed - started, 3),
+                evidence_count=len(self.ledger.numbers),
+                research_count=self.ledger.research_used,
+            )
+        )
+        return text

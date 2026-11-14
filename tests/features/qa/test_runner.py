@@ -1,0 +1,214 @@
+import threading
+import time
+
+import pytest
+
+from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
+from mailmgr.core.llm.tools import ToolsUnsupported
+from mailmgr.features.qa import store as qa_store_module
+from mailmgr.features.qa.domain.answer import Answer
+from mailmgr.features.qa.runner import Busy, QaRunner
+from mailmgr.features.qa.verify import VerifyFailed
+
+from .conftest import add_mail
+from .fakes import setup, tool
+
+
+def wait_done(runner, tid):
+    deadline = time.monotonic() + 5
+    while runner.busy() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not runner.busy()
+    return runner.status(tid)
+
+
+def make_runner(store, deps, **kwargs):
+    return QaRunner(store.data_dir, lambda _: deps, config=store.config, **kwargs)
+
+
+def test_start_running_then_done(qa_store):
+    activity = []
+    runner = make_runner(
+        qa_store, setup(tool("submit_answer", answer="", not_found=[])), activity=lambda: activity.append(1)
+    )
+    cid, tid = runner.start(None, "질문")
+    result = wait_done(runner, tid)
+    assert result["status"] == "done" and result["conversation_id"] == cid
+    assert result["outcome"] == "unknown" and result["elapsed_s"] >= 0
+    assert len(activity) >= 5
+    runner.close()
+
+
+def test_second_start_raises_busy_and_progress_visible(qa_store):
+    entered, release = threading.Event(), threading.Event()
+    deps = setup(
+        tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
+    )
+    runner = make_runner(qa_store, deps)
+    _, tid = runner.start(None, "질문")
+    assert entered.wait(2)
+    try:
+        assert runner.status(tid)["stage"] == "agent"
+        with pytest.raises(Busy):
+            runner.start(None, "두번째")
+        with pytest.raises(Busy):
+            runner.run_once("평가", [])
+    finally:
+        release.set()
+        wait_done(runner, tid)
+        runner.close()
+
+
+def test_stop_marks_stopped_and_discards_late_result(qa_store, monkeypatch):
+    from mailmgr.features.qa import trace
+
+    monkeypatch.setenv("MAILMGR_QA_TRACE", "1")
+    entered, release = threading.Event(), threading.Event()
+    deps = setup(
+        tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
+    )
+    runner = make_runner(qa_store, deps)
+    _, tid = runner.start(None, "질문")
+    assert entered.wait(2)
+    started = time.monotonic()
+    runner.stop(tid)
+    assert time.monotonic() - started < 1
+    assert runner.status(tid)["status"] == "stopped"
+    trace.remove(qa_store.data_dir, [tid])
+    release.set()
+    assert wait_done(runner, tid)["answer_md"] is None
+    assert not trace.read(qa_store.data_dir, tid)
+    runner.close()
+
+
+def test_retry_reruns_same_turn(qa_store):
+    deps = setup(ToolsUnsupported("비밀 질문"), tool("submit_answer", answer="", not_found=[]))
+    runner = make_runner(qa_store, deps)
+    cid, tid = runner.start(None, "질문")
+    assert wait_done(runner, tid)["error"] == "tools_unsupported"
+    assert runner.retry(tid) == (cid, tid)
+    assert wait_done(runner, tid)["status"] == "done"
+    assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 1
+    runner.close()
+
+
+def test_interrupted_turns_failed_on_startup(qa_store):
+    _, tid = qa_store_module.create_turn(qa_store.writer, "중단 질문")
+    runner = make_runner(qa_store, setup())
+    assert runner.status(tid)["error"] == "interrupted"
+    runner.close()
+
+
+@pytest.mark.parametrize(
+    "error,code",
+    [
+        (LlmUnavailable("비밀 질문"), "llm_unavailable"),
+        (ToolsUnsupported("비밀 질문"), "tools_unsupported"),
+        (RuntimeError("비밀 답변"), "internal"),
+        (VerifyFailed(), "verify_failed"),
+        (TimeoutError("비밀 답변"), "timeout"),
+    ],
+)
+def test_errors_map_to_code_without_message(qa_store, caplog, error, code):
+    runner = make_runner(qa_store, setup(error))
+    _, tid = runner.start(None, "비밀 질문")
+    result = wait_done(runner, tid)
+    assert result["error"] == code and result["answer_md"] is None
+    assert "비밀" not in caplog.text
+    runner.close()
+
+
+def test_source_gone_fails_turn(qa_store):
+    deps = setup(
+        tool("count_mails"),
+        tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    # 조회 근거 자체는 메일을 요구하지 않는다. 목록 근거의 없어진 메일은 실패한다.
+    deps.llm.responses[0] = tool("list_mails")
+    runner = make_runner(qa_store, deps)
+    _, tid = runner.start(None, "몇 통?")
+    assert wait_done(runner, tid)["error"] == "source_gone"
+    runner.close()
+
+
+def test_run_once_does_not_store_conversation(qa_store):
+    runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
+    assert runner.run_once("평가", []).answer.outcome == "unknown"
+    assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+    runner.close()
+
+
+def test_summary_saved_with_final_answer(qa_store):
+    cid = None
+    for i in range(4):
+        cid, tid = qa_store_module.create_turn(qa_store.writer, f"이전 질문 {i}", conversation_id=cid)
+        qa_store_module.finish_turn(qa_store.writer, tid, Answer("이전 답변 " * 160, (), (), "answered", 0))
+    deps = setup(
+        LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
+        tool("submit_answer", answer="", not_found=[]),
+        tool("submit_answer", answer="", not_found=[]),
+        input_chars=10000,
+    )
+    runner = make_runner(qa_store, deps)
+    _, tid = runner.start(cid, "이어 질문")
+    assert wait_done(runner, tid)["status"] == "done"
+    conversation = qa_store_module.get_conversation(qa_store.writer, cid)
+    assert conversation["summary"] == "메일 42의 이전 대화 요약"
+    assert conversation["summary_upto_seq"] == 3
+    _, tid = runner.start(cid, "다음 질문")
+    assert wait_done(runner, tid)["status"] == "done"
+    assert sum(stage == "qa_compact" for stage, _, _, _ in deps.llm.calls) == 1
+    runner.close()
+
+
+def test_final_answer_checks_current_read_visibility(qa_store):
+    add_mail(qa_store.writer, 1)
+    deps = setup(
+        tool("list_mails"),
+        tool("submit_answer", answer="메일입니다. [2]", not_found=[]),
+        {"units": [{"n": 1, "supported": True}]},
+        after_call=None,
+    )
+
+    def disappear():
+        if len(deps.llm.calls) == 3:
+            deps.read.mails.clear()
+
+    deps.llm.after_call = disappear
+    runner = make_runner(qa_store, deps)
+    _, tid = runner.start(None, "질문")
+    assert wait_done(runner, tid)["error"] == "source_gone"
+    runner.close()
+
+
+def test_grace_watchdog_marks_timeout_without_waiting_for_model(qa_store, monkeypatch):
+    from mailmgr.features.qa import runner as module
+
+    entered, release = threading.Event(), threading.Event()
+
+    class ImmediateTimer:
+        def __init__(self, interval, callback, args):
+            self.callback, self.args = callback, args
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(module, "Timer", ImmediateTimer)
+    deps = setup(
+        tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
+    )
+    runner = make_runner(qa_store, deps)
+    _, tid = runner.start(None, "질문")
+    assert entered.wait(2)
+    try:
+        runner._timeout(runner._active)
+        assert runner.status(tid)["error"] == "timeout"
+        assert runner.status(tid)["answer_md"] is None
+    finally:
+        release.set()
+        wait_done(runner, tid)
+        runner.close()

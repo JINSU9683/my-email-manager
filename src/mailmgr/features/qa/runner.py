@@ -1,0 +1,339 @@
+"""서버 소유 단일 실행 관리자. 대기 중에는 쓰기 연결의 트랜잭션을 열지 않는다."""
+
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from threading import Event, RLock, Thread, Timer
+from time import monotonic
+from typing import Any
+
+from langchain_core.messages import SystemMessage
+
+from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.llm.config import load_stage
+from mailmgr.core.llm.gateway import LlmUnavailable
+from mailmgr.core.llm.rate_limit import RateLimited
+from mailmgr.core.llm.tools import ToolsUnsupported
+from mailmgr.core.store import Store
+from mailmgr.features.qa import store as persistence
+from mailmgr.features.qa import trace
+from mailmgr.features.qa.domain.context import Turn
+from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
+from mailmgr.features.qa.graph import RunResult, run
+from mailmgr.features.qa.ports import Deps
+from mailmgr.features.qa.settings import load_limits
+from mailmgr.features.qa.verify import VerifyFailed
+
+logger = logging.getLogger(__name__)
+
+
+class Busy(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("질문 또는 답변 평가가 실행 중입니다")
+
+
+@dataclass
+class _Execution:
+    turn_id: int | None
+    started: float = field(default_factory=monotonic)
+    cancel: Event = field(default_factory=Event)
+    stage: str = "prepare"
+    thread: Thread | None = None
+
+
+def error_code(exc: Exception) -> str:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ToolsUnsupported):
+        return "tools_unsupported"
+    if isinstance(exc, LlmUnavailable):
+        return "llm_unavailable"
+    if isinstance(exc, RateLimited):
+        return "rate_limited"
+    if isinstance(exc, VerifyFailed):
+        return "verify_failed"
+    return "internal"
+
+
+class QaRunner:
+    """deps_factory는 작업 스레드 자신의 Store에 읽기·검색·LLM을 조립한다."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        deps_factory: Callable[[Store], Deps],
+        *,
+        config: ConfigStore | None = None,
+        activity: Callable[[], None] = lambda: None,
+    ) -> None:
+        self.data_dir, self.deps_factory = data_dir, deps_factory
+        self.config = config or default_config_store()
+        self.activity, self.lock = activity, RLock()
+        self._active: _Execution | None = None
+        self._closed = False
+        store = self._store()
+        try:
+            with store.batch() as conn:
+                persistence.fail_interrupted(conn)
+            self._prune(store)
+        finally:
+            store.close()
+
+    def _store(self) -> Store:
+        return Store(self.data_dir, config=self.config)
+
+    def _prune(self, store: Store) -> None:
+        conn = store.reader()
+        try:
+            trace.prune(self.data_dir, {r[0] for r in conn.execute("SELECT id FROM qa_turn")})
+        finally:
+            conn.close()
+
+    def busy(self) -> bool:
+        with self.lock:
+            return self._active is not None
+
+    @property
+    def running_turn_id(self) -> int | None:
+        with self.lock:
+            return self._active.turn_id if self._active else None
+
+    def _available(self) -> None:
+        if self._closed:
+            raise RuntimeError("runner_closed")
+        if self._active is not None:
+            raise Busy()
+
+    def start(self, conversation_id: int | None, question: str) -> tuple[int, int]:
+        with self.lock:
+            self._available()
+            store = self._store()
+            try:
+                self._prune(store)
+                with store.batch() as conn:
+                    cid, tid = persistence.create_turn(conn, question, conversation_id=conversation_id)
+            finally:
+                store.close()
+            self._launch(tid)
+            return cid, tid
+
+    def retry(self, turn_id: int) -> tuple[int, int]:
+        with self.lock:
+            self._available()
+            store = self._store()
+            try:
+                self._prune(store)
+                with store.batch() as conn:
+                    if not persistence.retry_turn(conn, turn_id):
+                        raise ValueError("invalid_retry")
+                    turn = persistence.get_turn(conn, turn_id)
+                if turn is None:
+                    raise KeyError(turn_id)
+            finally:
+                store.close()
+            self._launch(turn_id)
+            return int(turn["conversation_id"]), turn_id
+
+    def _launch(self, tid: int) -> None:
+        execution = _Execution(tid)
+        self._active = execution
+        execution.thread = Thread(target=self._worker, args=(execution,), name=f"qa-turn-{tid}", daemon=True)
+        execution.thread.start()
+
+    def _check(self, execution: _Execution) -> None:
+        if execution.cancel.is_set():
+            raise InterruptedError("stopped")
+
+    def _progress(self, execution: _Execution, node: str) -> None:
+        self._check(execution)
+        with self.lock:
+            execution.stage = node
+        self.activity()
+
+    def _timeout(self, execution: _Execution) -> None:
+        with self.lock:
+            if self._active is not execution:
+                return
+            execution.cancel.set()
+            if execution.turn_id is None:
+                return
+            store = self._store()
+            try:
+                with store.batch() as conn:
+                    persistence.fail_turn(conn, execution.turn_id, "timeout")
+            finally:
+                store.close()
+
+    def _execute(
+        self,
+        execution: _Execution,
+        store: Store,
+        question: str,
+        history: Sequence[Turn],
+        *,
+        summary: str = "",
+        summary_upto_seq: int = 0,
+    ) -> RunResult:
+        self._check(execution)
+        limits = load_limits(self.config)
+        budget = Budget(limits.max_calls, limits.time_limit_s)
+        timer = Timer(limits.time_limit_s + FINAL_GRACE_S, self._timeout, args=(execution,))
+        timer.daemon = True
+        timer.start()
+        try:
+            self.activity()
+            deps = self.deps_factory(store)
+            writer = trace.Writer(self.data_dir, execution.turn_id) if execution.turn_id is not None else None
+
+            def detail(value: dict[str, Any]) -> None:
+                if writer is None or not trace.enabled() or execution.cancel.is_set():
+                    return
+                if value.get("kind") == "model":
+                    prompt = load_stage(self.config, value["stage"]).system_prompt
+                    if prompt:
+                        value = {
+                            **value,
+                            "messages": [SystemMessage(prompt).model_dump(), *value["messages"]],
+                        }
+                writer.write(value)
+
+            result = run(
+                question,
+                history,
+                deps=deps,
+                budget=budget,
+                check_cancel=lambda: self._check(execution),
+                progress=lambda node: self._progress(execution, node),
+                trace=detail,
+                summary=summary,
+                summary_upto_seq=summary_upto_seq,
+            )
+            self._check(execution)
+            # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
+            if set(result.answer.mail_ids) - {r.mail_id for r in deps.read.rows(result.answer.mail_ids)}:
+                raise SourceGone()
+            return result
+        finally:
+            timer.cancel()
+
+    def _worker(self, execution: _Execution) -> None:
+        tid = execution.turn_id
+        if tid is None:
+            return
+        store = self._store()
+        try:
+            conn = store.reader()
+            try:
+                turn = persistence.get_turn(conn, tid)
+                if turn is None:
+                    return
+                history = persistence.previous_turns(conn, turn["conversation_id"], before_seq=turn["seq"])
+                conversation = persistence.get_conversation(conn, turn["conversation_id"])
+            finally:
+                conn.close()
+            if conversation is None:
+                return
+            result = self._execute(
+                execution,
+                store,
+                turn["question"],
+                history,
+                summary=conversation["summary"],
+                summary_upto_seq=conversation["summary_upto_seq"],
+            )
+            with self.lock:
+                self._check(execution)
+                with store.batch() as conn:
+                    saved = persistence.finish_turn(
+                        conn,
+                        tid,
+                        result.answer,
+                        process=result.process,
+                        main_calls=result.main_calls,
+                        llm_calls=result.llm_calls,
+                        research_count=result.research_count,
+                    )
+                    if saved:
+                        persistence.save_summary(
+                            conn, turn["conversation_id"], result.summary, result.summary_upto_seq
+                        )
+        except InterruptedError:
+            pass
+        except Exception as exc:
+            with store.batch() as conn:
+                persistence.fail_turn(
+                    conn, tid, "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
+                )
+        finally:
+            store.close()
+            with self.lock:
+                if self._active is execution:
+                    self._active = None
+            # 내용·예외·도구 인자를 로그에 전달하지 않는다.
+            logger.info("qa_turn_finished turn_id=%d seconds=%.3f", tid, monotonic() - execution.started)
+
+    def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
+        with self.lock:
+            self._available()
+            execution = _Execution(None)
+            self._active = execution
+        store = self._store()
+        try:
+            return self._execute(execution, store, question, history)
+        finally:
+            store.close()
+            with self.lock:
+                if self._active is execution:
+                    self._active = None
+
+    def status(self, turn_id: int) -> dict[str, Any] | None:
+        self.activity()
+        store = self._store()
+        try:
+            conn = store.reader()
+            try:
+                turn = persistence.get_turn(conn, turn_id)
+            finally:
+                conn.close()
+        finally:
+            store.close()
+        if turn is None:
+            return None
+        with self.lock:
+            current = self._active
+            if current is not None and current.turn_id == turn_id:
+                turn.update(stage=current.stage, elapsed_s=monotonic() - current.started)
+            else:
+                started = datetime.fromisoformat(turn["started_at"])
+                finished = datetime.fromisoformat(turn["finished_at"]) if turn["finished_at"] else started
+                turn.update(stage=turn["status"], elapsed_s=max(0.0, (finished - started).total_seconds()))
+        return turn
+
+    def stop(self, turn_id: int) -> bool:
+        with self.lock:
+            current = self._active
+            if current is not None and current.turn_id == turn_id:
+                current.cancel.set()
+            store = self._store()
+            try:
+                with store.batch() as conn:
+                    return persistence.stop_turn(conn, turn_id)
+            finally:
+                store.close()
+
+    def close(self) -> None:
+        with self.lock:
+            self._closed = True
+            current = self._active
+            if current is not None:
+                current.cancel.set()
+                if current.turn_id is not None:
+                    self.stop(current.turn_id)
+        if current is not None and current.thread is not None:
+            current.thread.join(timeout=1)
+
+
+class SourceGone(RuntimeError):
+    pass
