@@ -78,6 +78,23 @@ class ObservedLlm:
         return result
 
 
+def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
+    """되돌려 보낼 때 번호가 없는 문장과 쓸 수 있는 번호를 알려 준다.
+
+    작은 모델은 "출처 없는 단위가 있다"는 일반 안내만으로는 고치지 못한다.
+    """
+    quoted = "\n".join(f"- {text[:120]}" for text in unsourced[:5])
+    available = ", ".join(f"[{n}]" for n in numbers) or "없음"
+    return (
+        "아래 문장 끝에 근거 번호가 없어 답변에 넣을 수 없습니다.\n"
+        f"{quoted}\n"
+        f"지금까지 받은 근거 번호: {available}\n"
+        "그 문장을 뒷받침하는 근거 번호를 문장 끝에 붙이세요(예: 납품일은 11월 20일입니다 [1]). "
+        "뒷받침하는 근거가 없는 문장은 빼고 not_found에 짧은 이름만 넣으세요. "
+        "submit_answer로 다시 제출하세요."
+    )
+
+
 def build_graph(
     question: str,
     history: Sequence[Turn] = (),
@@ -175,10 +192,7 @@ def build_graph(
                     return {
                         "messages": [
                             *messages,
-                            HumanMessage(
-                                "출처 없는 사실 단위가 있습니다. 실제 근거 번호를 붙이거나 빼고 "
-                                "submit_answer로 다시 제출하세요."
-                            ),
+                            HumanMessage(correction(draft.unsourced, sorted(ledger.numbers))),
                         ],
                         "pending": (),
                         "rejected": True,

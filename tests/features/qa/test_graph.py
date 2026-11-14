@@ -60,6 +60,19 @@ def test_unsourced_units_rejected_once_then_dropped():
     assert "근거 없는 사실" not in result.answer.answer_md
 
 
+def test_correction_names_unsourced_sentence_and_available_numbers():
+    deps = setup(
+        tool("count_mails"),
+        tool("submit_answer", answer="1통입니다.", not_found=[]),
+        tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("몇 통?", deps=deps)
+    sent = str(deps.llm.calls[2][1][-1].content)
+    assert "- 1통입니다." in sent and "[1]" in sent and "submit_answer" in sent
+    assert result.answer.removed_count == 0
+
+
 def test_call_limit_forces_finalize_with_submit_only():
     deps = setup(
         tool("count_mails"),
