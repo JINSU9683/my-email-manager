@@ -1,0 +1,144 @@
+import pytest
+
+from mailmgr.features.qa.domain.answer import compose, parse_draft
+from mailmgr.features.qa.domain.ledger import Ledger
+
+
+def test_paragraph_units_split_at_markers() -> None:
+    draft = parse_draft("A다. B다. [1] C다. [2][3] D다.", known={1, 2, 3})
+    assert [(u.text, u.evidence) for u in draft.units] == [("A다. B다.", (1,)), ("C다.", (2, 3))]
+    assert draft.unsourced == ("D다.",)
+
+
+@pytest.mark.parametrize("marker", ["[3]", "[3][5]", "[3, 5]"])
+def test_marker_forms(marker: str) -> None:
+    draft = parse_draft("사실 " + marker, known={3, 5})
+    assert draft.units[0].text == "사실"
+    assert draft.units[0].evidence == ((3,) if marker == "[3]" else (3, 5))
+
+
+def test_unknown_evidence_number_is_ignored() -> None:
+    draft = parse_draft("사실 [3, 99] 다른 주장 [99]", known={3})
+    assert draft.units[0].evidence == (3,)
+    assert draft.unsourced == ("다른 주장",)
+
+
+def test_list_and_nested_items() -> None:
+    draft = parse_draft("- 일정\n  - 월요일 [1]\n  - 화요일 [2]\n- 금요일 [1]", known={1, 2})
+    assert [u.text for u in draft.units] == ["월요일", "화요일", "금요일"]
+    assert draft.unsourced == ()
+
+
+def test_multiline_list_item_is_one_unit() -> None:
+    draft = parse_draft("- 월요일 납품이고\n  화요일 검수입니다. [1]", known={1})
+    assert len(draft.units) == 1 and draft.unsourced == ()
+    assert draft.units[0].text == "월요일 납품이고\n  화요일 검수입니다."
+
+
+def test_single_column_table() -> None:
+    draft = parse_draft("| 일정 |\n| --- |\n| 월요일 [1] |", known={1})
+    assert len(draft.units) == 1 and draft.unsourced == ()
+    assert draft.units[0].text == "월요일"
+
+
+def test_table_rows_are_units_header_is_not() -> None:
+    draft = parse_draft(
+        "| 일자 | 상태 |\n| --- | --- |\n| 월요일 | 확정 [1] |\n| 화요일 | 예정 [2] |", known={1, 2}
+    )
+    assert len(draft.units) == 2
+    assert draft.unsourced == ()
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_meta(20, {})
+    result = compose(draft, ledger, keep=(1,))
+    assert "| 일자 | 상태 |" in result.answer_md and "화요일" in result.answer_md
+    assert "월요일" not in result.answer_md
+
+
+def test_heading_is_not_a_unit() -> None:
+    draft = parse_draft("## 일정\n\n확정 [1]", known={1})
+    assert len(draft.units) == 1 and draft.unsourced == ()
+
+
+def test_lead_in_line_kept_only_with_following_units() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_meta(20, {})
+    draft = parse_draft("일정:\n- 확정 [1]\n\n사람:\n- 담당 [2]", known=ledger.numbers)
+    result = compose(draft, ledger, keep=(1,))
+    assert "일정:" not in result.answer_md
+    assert "사람:" in result.answer_md
+
+
+def test_code_block_follows_previous_unit() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_meta(20, {})
+    draft = parse_draft("확정 [1]\n```python\nvalue = 1\n```\n\n담당 [2]", known=ledger.numbers)
+    assert "value = 1" in compose(draft, ledger).answer_md
+    assert "value = 1" not in compose(draft, ledger, keep=(1,)).answer_md
+    assert parse_draft("```\norphan\n```", known={1}).units == ()
+
+
+def test_compose_renumbers_by_mail_and_links() -> None:
+    ledger = Ledger()
+    source = "월요일에 납품합니다. 화요일에 검수합니다."
+    ledger.add_passage(10, source, "월요일에 납품합니다.")
+    ledger.add_passage(10, source, "화요일에 검수합니다.")
+    ledger.add_meta(20, {})
+    result = compose(parse_draft("납품 [1]\n\n검수 [2]\n\n담당 [3]", known=ledger.numbers), ledger)
+    assert "[1](#cite-1-0)" in result.answer_md and "[1](#cite-1-1)" in result.answer_md
+    assert "[2](#cite-2)" in result.answer_md
+    assert result.mail_ids == (10, 20)
+    assert [e.text for e in result.citations[0].excerpts] == ["월요일에 납품합니다.", "화요일에 검수합니다."]
+
+
+def test_compose_same_mail_twice_in_unit_single_marker() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_meta(10, {})
+    result = compose(parse_draft("사실 [1][2]", known=ledger.numbers), ledger)
+    assert result.answer_md.count("#cite-") == 1
+
+
+def test_compose_query_citation_has_own_number() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_query("count_mails", {}, 1, mail_ids=(10,))
+    result = compose(parse_draft("메일 [1] 총 1통 [2]", known=ledger.numbers), ledger)
+    assert [c.kind for c in result.citations] == ["mail", "query"]
+    assert result.citations[1].query["count"] == 1
+
+
+def test_compose_images_only_from_cited_mails() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_image(10, "a" * 64, "일정")
+    ledger.add_image(20, "b" * 64, "기타")
+    draft = parse_draft("확정 ![일정](img:1) ![기타](img:2) ![없음](img:99) [1]", known=ledger.numbers)
+    result = compose(draft, ledger)
+    assert "/api/mails/10/images/" + "a" * 64 in result.answer_md
+    assert (
+        "img:" not in result.answer_md and "기타" not in result.answer_md and "없음" not in result.answer_md
+    )
+
+
+def test_compose_drops_removed_units_and_orphan_lead_in() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    ledger.add_meta(20, {})
+    draft = parse_draft("- 일정\n  - 월요일 [1]\n- 담당 [2]", known=ledger.numbers)
+    result = compose(draft, ledger, keep=(1,))
+    assert "일정" not in result.answer_md and "월요일" not in result.answer_md
+    assert result.mail_ids == (10, 20)  # 빠진 단위도 개인정보 삭제 대상이다.
+    assert result.removed_count == 1 and result.outcome == "partial"
+
+
+def test_outcome_answered_partial_unknown() -> None:
+    ledger = Ledger()
+    ledger.add_meta(10, {})
+    draft = parse_draft("확정 [1]", known={1})
+    assert compose(draft, ledger).outcome == "answered"
+    assert compose(draft, ledger, not_found=("가격",)).outcome == "partial"
+    assert compose(draft, ledger, keep=()).outcome == "unknown"
+    assert compose(parse_draft("출처 없음", known={1}), ledger).outcome == "unknown"
