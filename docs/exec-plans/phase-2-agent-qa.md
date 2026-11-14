@@ -99,13 +99,13 @@ cd web && npm run lint && npm run typecheck && npm run build
 
 **단계**
 
-- [ ] 시험 작성 후 실패 확인(`tests/core/test_llm_tools.py`)
-- [ ] `tools.py`: 자료형, JSON 방식의 지시문 만들기·메시지 변환·응답 해석
-- [ ] `gateway.py`: `tools` 인자, 표준 방식(`bind_tools`), 빈 글 규칙, `ToolsUnsupported` 변환, `input_chars`
-- [ ] `config.py`·`models.py`: `tool_mode` 저장·읽기·값 검사
-- [ ] `defaults.py`에 단계 6개, 프롬프트 6개 초판(설계 문서의 "프롬프트가 담아야 하는 것")
-- [ ] 단계 API에 `group`·`tool_mode`, "LLM 단계" 탭에서 에이전트 묶음 숨김
-- [ ] 검증 명령 통과 후 커밋
+- [x] 시험 작성 후 실패 확인(`tests/core/test_llm_tools.py`)
+- [x] `tools.py`: 자료형, JSON 방식의 지시문 만들기·메시지 변환·응답 해석
+- [x] `gateway.py`: `tools` 인자, 표준 방식(`bind_tools`), 빈 글 규칙, `ToolsUnsupported` 변환, `input_chars`
+- [x] `config.py`·`models.py`: `tool_mode` 저장·읽기·값 검사
+- [x] `defaults.py`에 단계 6개, 프롬프트 6개 초판(설계 문서의 "프롬프트가 담아야 하는 것")
+- [x] 단계 API에 `group`·`tool_mode`, "LLM 단계" 탭에서 에이전트 묶음 숨김
+- [x] 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -237,10 +237,10 @@ def test_ellipsis_pieces_in_order():
 
 선행: 없음. 사용자 확인 지점 2. 설계: [화면](../design-docs/agent-qa-design.md#화면).
 
-- [ ] 워커가 Visual Companion(superpowers brainstorming 스킬의 `visual-companion.md`)으로 시안 서버를 띄운다. 시안 파일은 worktree의 `.superpowers/brainstorm/`에 둔다(커밋하지 않음).
-- [ ] 주제 넷마다 2~3안을 만든다: ① 전체 배치와 비율(사이드바·대화·출처), ② 출처 영역의 목록·뷰어 배치(위아래로 나눔 / 목록에서 뷰어로 전환), ③ 답변 안 출처 번호와 "과정 보기"의 모양, ④ 좁은 화면(900px 미만). 색·글꼴·카드 모양은 지금 앱(`web/src`)과 맞춘다.
-- [ ] 사용자가 브라우저에서 보고 워커 채팅에 답한다. 고친 안이 필요하면 되풀이한다.
-- [ ] 고른 안을 설계 문서의 "확정 배치" 절에 적는다: 영역별 너비·비율, 사이드바 접기, 출처 영역 동작, 출처 번호·진행 단계·과정 보기 모양, 좁은 화면 동작. 문서만 커밋한다.
+- [x] 워커가 Visual Companion(superpowers brainstorming 스킬의 `visual-companion.md`)으로 시안 서버를 띄운다. 시안 파일은 worktree의 `.superpowers/brainstorm/`에 둔다(커밋하지 않음).
+- [x] 주제 넷마다 2~3안을 만든다: ① 전체 배치와 비율(사이드바·대화·출처), ② 출처 영역의 목록·뷰어 배치(위아래로 나눔 / 목록에서 뷰어로 전환), ③ 답변 안 출처 번호와 "과정 보기"의 모양, ④ 좁은 화면(900px 미만). 색·글꼴·카드 모양은 지금 앱(`web/src`)과 맞춘다.
+- [x] 사용자가 브라우저에서 보고 워커 채팅에 답한다. 고친 안이 필요하면 되풀이한다.
+- [x] 고른 안을 설계 문서의 "확정 배치" 절에 적는다: 영역별 너비·비율, 사이드바 접기, 출처 영역 동작, 출처 번호·진행 단계·과정 보기 모양, 좁은 화면 동작. 문서만 커밋한다.
 
 **수용 기준**: 네 주제 모두 사용자가 고른 안이 문서에 있고, T10 워커가 그 절만 읽고 배치를 구현할 수 있다.
 
@@ -380,7 +380,7 @@ def test_ellipsis_pieces_in_order():
 
 - [ ] 브라우저 시험 작성·실패 확인(합성 서버와 가짜 모델 대본)
 - [ ] Markdown 렌더러(허용 요소, 출처 번호 버튼, 앱 이미지 주소만)
-- [ ] 사이드바·대화 영역·출처 영역(확정 배치), 폴링과 이어 보기, 중지·다시 시도, 안내 문구, 과정 보기, 상세 기록 표시
+- [ ] 이전 대화 목록(슬라이드 창)·대화 영역·출처 영역(확정 배치), 폴링과 이어 보기, 중지·다시 시도, 안내 문구, 과정 보기, 상세 기록 표시
 - [ ] 출처 번호 → 뷰어 강조(T5), 조회 조건 출처 → 메일함 필터, 좁은 화면
 - [ ] 검증 명령 통과 후 커밋
 
@@ -437,3 +437,6 @@ def test_ellipsis_pieces_in_order():
 작업이 끝날 때마다 조정자가 결과(병합 커밋, 검증 요약, 남은 문제)를 여기에 적는다.
 
 - 2026-11-14: 문서 작성(명세, 설계, ADR-0013, 이 계획). 사용자 승인(확인 지점 1), 워커 시작.
+- 2026-11-14: T1 병합(`41cb078`, 작업 커밋 `06f89ca`). 워커 전체 pytest 1130 passed·90 skipped, 병합 뒤 조정자가 `tests/core`·`tests/test_llm_settings.py`, ruff, lint-imports, mypy, 화면 lint·typecheck를 다시 돌려 통과. 실제 로컬 모델 옵트인 시험은 T12에서 돌린다.
+- 2026-11-14: T4 병합(`8f59fbd`). 사용자가 워커 채팅에서 배치를 정했다(확인 지점 2): 대화 40%·출처 영역 60%, 이전 대화는 기본으로 접힌 슬라이드 창, 출처 목록과 뷰어 1:2, 출처 번호·진행 단계·과정 보기 A안, 좁은 화면 A안. 같은 채팅에서 사용자가 요청한 [공통 3줄 메일 목록](2026-11-14-outlook-mail-lists.md)(`56f7c23`)도 함께 병합했다. T10의 출처 목록은 `web/src/mail-list.tsx`의 `MailListContent`를 쓴다.
+- 2026-11-14: T2 질문에 답함. `MailQuery.has_attachment`는 세 값으로 두고 메일함 API는 바꾸지 않는다. `has_attachment=False`면 `mailbox_filter`가 `None`이다(설계 문서 반영).

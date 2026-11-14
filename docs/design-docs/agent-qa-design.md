@@ -312,7 +312,7 @@ class QaReadPort(Protocol):
     def file_text(self, mail_id: int, blob_hash: str) -> str | None: ...
     def okf_read(self, path: str) -> str | None: ...
     def rows(self, mail_ids: Sequence[int]) -> list[MailRow]: ...
-    def mailbox_filter(self, query: MailQuery) -> dict[str, object]: ...
+    def mailbox_filter(self, query: MailQuery) -> dict[str, object] | None: ...
 
 class QaSearchPort(Protocol):
     def search(
@@ -330,7 +330,7 @@ class QaLlm(Protocol):
 ```
 
 - 읽기 포트는 등재·기록 전용 메일만 돌려준다. `mail_text`·`file_text`는 제외·삭제된 메일, 그 메일의 것이 아닌 파일에 `None`을 준다. `rows`는 대상이 아닌 번호를 빼고 준다.
-- `MailQuery`의 뜻은 메일함 필터와 같다. `mailbox_filter`는 조건을 메일함 화면의 주소 쿼리 이름(`from`, `to`, `sender`, `participant`, `folder`, `has_attachment`, `state`, `recipient`)으로 바꿔 "메일함에서 모두 보기"에 쓴다.
+- `MailQuery`의 뜻은 메일함 필터와 같다. 다만 `has_attachment`는 세 값이다(`None` 조건 없음, `True` 첨부 있음, `False` 첨부 없음). 메일함 화면은 "첨부 없음"을 고를 수 없으므로 `has_attachment=False`인 조건은 `mailbox_filter`가 `None`을 돌려준다("메일함에서 모두 보기"를 보이지 않는다). `mailbox_filter`는 조건을 메일함 화면의 주소 쿼리 이름(`from`, `to`, `sender`, `participant`, `folder`, `has_attachment`, `state`, `recipient`)으로 바꿔 "메일함에서 모두 보기"에 쓴다.
 - `okf_read`의 경로는 `okf/` 기준 상대 경로다. `.md`만 읽고, `..`·절대 경로·`files/` 아래·`okf/` 밖으로 풀리는 경로는 `None`이다.
 - `unreplied_candidates`는 명세의 조건 1~3을 통과한 메일이다. 복원된 메일은 뺀다. 조건 2("나를 향함")는 `domain/unreplied.py`의 순수 함수로 판단한다.
 - `QaSearchPort` 구현은 `SearchPort.search`를 `rewrite=False`, `mode="hybrid"`로 부르고(검색어·변형은 `previous_rewrite`, 기간·사람은 `filters`로 넘긴다) 상위 후보의 조각 글을 붙인다. 결과의 `skipped["vector"]`가 있으면 `keyword_only`다. 이를 위해 `core/ports/search.py`의 `SearchPort.search`에 `attachments: bool = True`와 `ready_wait: float = 2.0`(의미 검색 준비를 기다리는 초)을 더한다. 검색 탭은 기본값 2초를 그대로 쓴다.
@@ -421,7 +421,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 ### 구성 요소
 
 - **탭**: `App.tsx`의 탭 목록에 "질문"을 "검색" 다음에 넣는다(`#ask`, `#ask/{질문 대화 번호}`). 보이는 조건은 검색 탭과 같다.
-- **사이드바**: 새 대화, 제목 목록(실행 중 표시), 삭제(화면 안 확인 단계).
+- **이전 대화 목록**(기본으로 접힌 슬라이드 창, [확정 배치](#확정-배치)): 새 대화, 제목 목록(실행 중 표시), 삭제(화면 안 확인 단계).
 - **대화 영역(왼쪽)**: 턴마다 질문, 진행 단계(실행 중), 답변, 안내(뺀 건수, 확인하지 못한 것, 키워드 검색만 사용, 한도 도달), "과정 보기", 실패 문구와 "다시 시도". 아래에 입력창과 "중지". 상세 기록이 켜져 있으면 "상세 기록 켜짐" 표시.
 - **과정 보기**: 실행 과정(단계, 검색 조건, 다시 검색 횟수, 뺀 내용과 이유)을 펼친다. 그 턴의 상세 기록 파일이 있으면 단계마다 프롬프트·도구 인자·도구 결과를 더 펼칠 수 있다. 상세 기록의 글은 렌더링하지 않고 글자 그대로 보인다.
 - **출처 영역(오른쪽)**: 고른 턴의 출처 목록(검색 탭과 같은 [공통 메일 목록 행](mail-viewer-design.md#공통-메일-목록-행)을 씀)과 메일 뷰어(`ViewerContent`를 `embedded`로). 조회 조건 출처는 조건 설명·결과 수·조회된 메일 목록과 "메일함에서 모두 보기".
