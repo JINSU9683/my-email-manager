@@ -223,6 +223,22 @@ def test_tools_unsupported_raises(runtime, tmp_path, server_error):
     assert "private mail" not in str([tuple(r) for r in runtime.execute("SELECT * FROM ai_run")])
 
 
+def test_missing_thought_signature_is_reported_as_tools_unsupported(runtime, tmp_path):
+    error = httpx.HTTPStatusError(
+        "Error code: 400",
+        request=httpx.Request("POST", "http://local"),
+        response=httpx.Response(
+            400,
+            json={
+                "error": {"message": "Function call is missing a thought_signature in functionCall parts."}
+            },
+        ),
+    )
+    model = FakeModel(messages=iter([]), replies=[error], unsupported=False)
+    with pytest.raises(ToolsUnsupported, match="JSON"):
+        call(gateway(tmp_path, model), runtime)
+
+
 def test_calls_without_tools_behave_as_before(runtime, tmp_path):
     model = FakeModel(messages=iter([]), replies=[AIMessage(content="기존 답변")])
     result = call(gateway(tmp_path, model), runtime, tools=None)

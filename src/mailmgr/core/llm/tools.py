@@ -109,7 +109,13 @@ def unsupported_error(exc: Exception) -> bool:
     code = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
     if code not in {400, 404, 422, 501}:
         return False
-    detail = (str(exc) + " " + str(getattr(response, "text", ""))).lower()
+    detail = (
+        str(exc) + " " + str(getattr(response, "text", "")) + " " + str(getattr(exc, "body", ""))
+    ).lower()
+    # Gemini 3 계열은 표준 방식의 도구 호출 이력에 thought_signature를 요구한다. 이 앱의 표준 방식은
+    # 그 값을 돌려보내지 않으므로 JSON 방식으로 안내한다.
+    if "thought_signature" in detail:
+        return True
     return bool(
         re.search(r"\btools?\b|tool_choice|function[_ ]calling", detail)
         and re.search(r"not support|unsupported|not implemented|does not|doesn't|not available", detail)
