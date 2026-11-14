@@ -42,8 +42,20 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "mail_interpretation",
             "query_rewrite",
             "eval_question",
+            "qa_main",
+            "qa_evidence",
+            "qa_reader",
+            "qa_verify",
+            "qa_inquiry",
+            "qa_compact",
         }
         assert all(row["system_prompt"] for row in stages.values())
+        assert all(
+            row["group"] == ("agent" if name.startswith("qa_") else "general") for name, row in stages.items()
+        )
+        assert stages["qa_main"]["tool_mode"] == "native"
+        assert client.put("/api/llm/stages/qa_main", json={"tool_mode": "json"}).json()["tool_mode"] == "json"
+        assert client.put("/api/llm/stages/qa_main", json={"tool_mode": "bad"}).status_code == 422
         original = stages["image_text"]["system_prompt"]
         edited = client.put(
             "/api/llm/stages/image_text",

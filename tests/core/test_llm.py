@@ -269,6 +269,7 @@ def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, e
         # 당시 스키마의 행을 만든다. 현재 저장 함수는 최신 스키마를 대상으로 한다.
         historical = asdict(old)
         historical.pop("retry_prompt")
+        historical.pop("tool_mode")
         names = ",".join(historical)
         placeholders = ",".join("?" for _ in historical)
         store.writer.execute(

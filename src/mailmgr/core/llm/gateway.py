@@ -33,6 +33,16 @@ from mailmgr.core.llm.credentials import CredentialStore
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited, RateLimiter, RateStats, TestStopped
 from mailmgr.core.llm.runs import KeepsRuns, RunRow, insert_run
+from mailmgr.core.llm.tools import (
+    ToolCall,
+    ToolSpec,
+    ToolsUnsupported,
+    json_messages,
+    json_system,
+    native_calls,
+    parse_json_call,
+    unsupported_error,
+)
 from mailmgr.core.store.db import now_utc
 
 ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
@@ -49,6 +59,7 @@ class LlmResult:
     endpoint: str
     status: str = "done"
     attempts: int = 1
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 class InvalidResponse(ValueError):
@@ -274,13 +285,14 @@ class LlmGateway:
         fit: Fit | None = None,
         *,
         wait_limit: float | None = None,
+        tools: Sequence[ToolSpec] | None = None,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
         fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
         """
         return self.prepare(
-            stage, messages, data_class, validate, retry_instruction, fit, wait_limit=wait_limit
+            stage, messages, data_class, validate, retry_instruction, fit, wait_limit=wait_limit, tools=tools
         ).run(partial(insert_run, conn))
 
     def prepare(
@@ -293,6 +305,7 @@ class LlmGateway:
         fit: Fit | None = None,
         *,
         wait_limit: float | None = None,
+        tools: Sequence[ToolSpec] | None = None,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -300,6 +313,8 @@ class LlmGateway:
         남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
         """
         st = load_stage(self.config, stage)
+        if tools and st.tool_mode == "json":
+            st = replace(st, response_format="json")
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         ep = load_endpoint(self.config, st.endpoint)
         remember_prompt(self.config, st)
@@ -323,7 +338,13 @@ class LlmGateway:
             self.rate_limiter,
             self._rate_key(ep),
             wait_limit,
+            tools,
         )
+
+    def input_chars(self, stage: str) -> int:
+        """시스템·도구 설명까지 포함한 입력 예산. 로컬 연결에도 같은 식을 쓴다."""
+        st = load_stage(self.config, stage)
+        return int((st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS) / TOKENS_PER_CHAR)
 
     def test_endpoint(
         self,
@@ -425,6 +446,7 @@ class LlmCall:
         rate_limiter: RateLimiter,
         rate_key: tuple[str, str],
         wait_limit: float | None,
+        tools: Sequence[ToolSpec] | None = None,
     ) -> None:
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
         self.messages, self.validate, self.retry_instruction, self.fit = (
@@ -434,6 +456,7 @@ class LlmCall:
             fit,
         )
         self.rate_limiter, self.rate_key, self.wait_limit = rate_limiter, rate_key, wait_limit
+        self.tools = tuple(tools or ())
 
     def run_detached(self) -> DetachedResult:
         """DB 연결 없이 모델을 부른다(보조 스레드에서 불러도 된다). 기록은 save(conn) 때 쓴다."""
@@ -455,6 +478,8 @@ class LlmCall:
         model = self.model(None)
         thinking = getattr(model, "reasoning", None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
+        if self.tools and st.tool_mode == "json":
+            system = json_system(st.system_prompt, self.tools)
         limit = input_limit(ep, st) if fit is not None else NO_LIMIT
         body = list(fit(limit)) if fit is not None else list(self.messages)
         full = [*system, *body]
@@ -463,6 +488,8 @@ class LlmCall:
         for attempt in range(1, attempts + 1):
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
+            tool_calls: tuple[ToolCall, ...] = ()
+            tools_error: ToolsUnsupported | None = None
             stats = RateStats()
             # 호출을 멈추는 예외. 실제로 보낸 시도면 기록을 남기고, 그때까지의 기록을 들려 보낸다.
             stop: KeepsRuns | None = None
@@ -485,7 +512,14 @@ class LlmCall:
                 reason = meta.get("done_reason") or meta.get("finish_reason") or meta.get("stop_reason")
                 if reason in {"length", "max_tokens"}:
                     raise InvalidResponse("출력 한도에 도달함")
-                if not text:
+                if self.tools:
+                    try:
+                        tool_calls = parse_json_call(text) if st.tool_mode == "json" else native_calls(reply)
+                        if any(c.name not in {t.name for t in self.tools} for c in tool_calls):
+                            raise ValueError("등록되지 않은 도구")
+                    except ValueError:
+                        raise InvalidResponse("도구 호출 형식 오류") from None
+                if not text and not tool_calls:
                     raise InvalidResponse("빈 응답")
                 if self.validate is not None:
                     self.validate(text)
@@ -498,6 +532,8 @@ class LlmCall:
                     raise
                 stop, status, error = exc, "failed", "RateLimited"
             except Exception as exc:
+                if isinstance(exc, ToolsUnsupported):
+                    tools_error = exc
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
                 if overflow is not None and fit is not None:
                     # 문맥 길이 초과: 서버가 알려 준 길이 비율로 줄여 다음 시도에 쓴다(메일 탓이 아님).
@@ -536,14 +572,28 @@ class LlmCall:
             )
             run_id = record(row)
             sent.append(row)
+            if tools_error is not None:
+                raise tools_error from None
             if stop is not None:
                 stop.runs = sent
                 raise stop
             if status == "done" or attempt == attempts:
-                return LlmResult(text, run_id, st.model, ep.name, status, attempt)
+                return LlmResult(
+                    text, run_id, st.model, ep.name, status, attempt, tool_calls if status == "done" else ()
+                )
         raise AssertionError("도달할 수 없는 재시도 상태")
 
     def _send(
         self, model: BaseChatModel, messages: Sequence[BaseMessage], remaining: float | None
     ) -> BaseMessage:
-        return (self.model(remaining) if remaining is not None else model).invoke(messages)
+        chat = self.model(remaining) if remaining is not None else model
+        if self.tools and self.st.tool_mode == "json":
+            return chat.invoke(json_messages(messages))
+        if self.tools:
+            try:
+                return chat.bind_tools([t.native() for t in self.tools]).invoke(messages)
+            except Exception as exc:
+                if unsupported_error(exc):
+                    raise ToolsUnsupported("도구 호출 방식을 JSON으로 바꾸세요") from None
+                raise
+        return chat.invoke(messages)
