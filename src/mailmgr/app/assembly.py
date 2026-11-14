@@ -50,6 +50,7 @@ from mailmgr.features.interpretation.service import (
     FilesJob,
     MailsJob,
 )
+from mailmgr.features.qa.schema import QA_MIGRATIONS
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
@@ -76,6 +77,7 @@ MIGRATIONS = [
     *INTERPRETATION_MIGRATIONS,
     *APP_MIGRATIONS,
     *SEARCH_MIGRATIONS,
+    *QA_MIGRATIONS,
 ]
 
 LOCAL_ENDPOINT = Endpoint(

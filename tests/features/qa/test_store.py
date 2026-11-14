@@ -1,0 +1,155 @@
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
+from mailmgr.features.qa import store as qa
+from mailmgr.features.qa.domain.answer import Answer, compose, parse_draft
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.schema import QA_MIGRATIONS
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[Store]:
+    store = Store(tmp_path)
+    store.migrate([*CORE_MIGRATIONS, *INGESTION_MIGRATIONS, *QA_MIGRATIONS])
+    for mid in (10, 20, 30):
+        store.writer.execute(
+            "INSERT INTO mail(id,subject,created_at) VALUES(?,?,?)", (mid, "일정", "2026-11-14")
+        )
+    yield store
+    store.close()
+
+
+def answer(*, removed: bool = False) -> Answer:
+    ledger = Ledger()
+    ledger.add_passage(10, "납품은 다음 주 월요일입니다.", "납품은 다음 주 월요일입니다.")
+    ledger.add_meta(20, {})
+    ledger.add_query("list_mails", {"sender": "홍길동"}, 1, mail_ids=(30,))
+    draft = parse_draft("납품 [1]\n\n담당 [2]\n\n목록 [3]", known=ledger.numbers)
+    return compose(draft, ledger, keep=(0, 2) if removed else None)
+
+
+def test_create_finish_roundtrip(db: Store) -> None:
+    conn = db.writer
+    with db.batch():
+        cid, tid = qa.create_turn(conn, "납품 일자는?")
+        assert qa.finish_turn(conn, tid, answer(), process={"steps": []}, main_calls=2, llm_calls=4)
+    turn = qa.get_turn(conn, tid)
+    assert turn is not None and turn["status"] == "done"
+    assert turn["answer_md"] == answer().answer_md
+    assert turn["main_calls"] == 2 and turn["llm_calls"] == 4
+    assert turn["citations"][0]["excerpts"][0]["text"] == "납품은 다음 주 월요일입니다."
+    assert turn["citations"][2]["mail_ids"] == [30]
+    assert qa.get_conversation(conn, cid)["turns"][0] == turn
+    assert qa.list_conversations(conn)[0]["running"] is False
+
+
+@pytest.mark.parametrize("action", ["stop", "fail"])
+def test_finish_only_when_running(db: Store, action: str) -> None:
+    cid, tid = qa.create_turn(db.writer, "질문")
+    if action == "stop":
+        assert qa.stop_turn(db.writer, tid)
+    else:
+        assert qa.fail_turn(db.writer, tid, "timeout")
+    assert not qa.finish_turn(db.writer, tid, answer())
+    assert qa.get_turn(db.writer, tid)["answer_md"] is None
+    assert qa.get_conversation(db.writer, cid)["turns"]
+
+
+def test_delete_conversation_cascades(db: Store) -> None:
+    cid, tid = qa.create_turn(db.writer, "질문")
+    qa.finish_turn(db.writer, tid, answer())
+    assert qa.delete_conversation(db.writer, cid) == [tid]
+    for table in ("qa_turn", "qa_citation", "qa_citation_excerpt", "qa_citation_mail", "qa_turn_mail"):
+        assert db.writer.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0  # noqa: S608
+
+
+def test_fail_interrupted_marks_running_turns(db: Store) -> None:
+    _, tid = qa.create_turn(db.writer, "질문")
+    assert qa.fail_interrupted(db.writer) == 1
+    assert qa.get_turn(db.writer, tid)["error"] == "interrupted"
+    assert qa.fail_interrupted(db.writer) == 0
+
+
+def test_title_is_first_question_prefix(db: Store) -> None:
+    cid, tid = qa.create_turn(db.writer, "가" * 100)
+    assert qa.get_conversation(db.writer, cid)["title"] == "가" * 60
+    qa.stop_turn(db.writer, tid)
+    qa.create_turn(db.writer, "두 번째", conversation_id=cid)
+    assert qa.get_conversation(db.writer, cid)["title"] == "가" * 60
+
+
+def test_turn_mail_includes_removed_unit_mails(db: Store) -> None:
+    _, tid = qa.create_turn(db.writer, "질문")
+    qa.finish_turn(db.writer, tid, answer(removed=True))
+    assert [r[0] for r in db.writer.execute("SELECT mail_id FROM qa_turn_mail ORDER BY mail_id")] == [
+        10,
+        20,
+        30,
+    ]
+
+
+def test_error_stores_code_only(db: Store) -> None:
+    _, tid = qa.create_turn(db.writer, "질문")
+    with pytest.raises(ValueError, match="invalid_error_code"):
+        qa.fail_turn(db.writer, tid, "민감한 메일 내용을 포함한 예외")
+    assert qa.get_turn(db.writer, tid)["error"] is None
+    assert qa.fail_turn(db.writer, tid, "internal")
+    assert qa.get_turn(db.writer, tid)["error"] == "internal"
+
+
+def test_missing_source_fails_without_saving_answer(db: Store) -> None:
+    _, tid = qa.create_turn(db.writer, "질문")
+    db.writer.execute("DELETE FROM mail WHERE id=20")
+    assert not qa.finish_turn(db.writer, tid, answer())
+    turn = qa.get_turn(db.writer, tid)
+    assert turn["status"] == "failed" and turn["error"] == "source_gone"
+    assert turn["answer_md"] is None and turn["citations"] == []
+
+
+def test_retry_only_last_failed_or_stopped_turn_and_clears_old_result(db: Store) -> None:
+    cid, tid = qa.create_turn(db.writer, "질문")
+    assert not qa.retry_turn(db.writer, tid)
+    qa.stop_turn(db.writer, tid)
+    assert qa.retry_turn(db.writer, tid)
+    assert qa.get_turn(db.writer, tid)["seq"] == 1
+    assert qa.finish_turn(db.writer, tid, answer())
+    assert not qa.retry_turn(db.writer, tid)
+    _, latest = qa.create_turn(db.writer, "이어 묻기", conversation_id=cid)
+    qa.fail_turn(db.writer, latest, "timeout")
+    assert not qa.retry_turn(db.writer, tid)
+    assert qa.retry_turn(db.writer, latest)
+    assert qa.get_turn(db.writer, latest)["error"] is None
+    assert [t["id"] for t in qa.previous_turns(db.writer, cid, before_seq=2)] == [tid]
+
+
+def test_summary_roundtrip_and_newest_conversation_first(db: Store) -> None:
+    cid, tid = qa.create_turn(db.writer, "첫 질문")
+    qa.finish_turn(db.writer, tid, answer())
+    qa.save_summary(db.writer, cid, "메일 10의 일정", 1)
+    assert qa.get_conversation(db.writer, cid)["summary_upto_seq"] == 1
+    with pytest.raises(ValueError, match="invalid_summary"):
+        qa.save_summary(db.writer, cid, "가" * 1501, 1)
+    cid2, _ = qa.create_turn(db.writer, "둘째 질문")
+    assert [c["id"] for c in qa.list_conversations(db.writer)] == [cid2, cid]
+
+
+def test_eval_results_are_numbers_only_and_survive_conversation_deletion(db: Store) -> None:
+    eid = qa.save_eval(
+        db.writer,
+        {
+            "questions": 2,
+            "citation_accuracy": 0.5,
+            "unknown_rate": 0.0,
+            "by_type": {"search": {"correct": 1}},
+            "details": [{"id": 1, "ok": True}],
+        },
+    )
+    result = qa.get_eval(db.writer, eid)
+    assert result["questions"] == 2 and result["details"] == [{"id": 1, "ok": True}]
+    assert qa.get_eval(db.writer)["id"] == eid
+    with pytest.raises(ValueError, match="invalid_eval"):
+        qa.save_eval(db.writer, {"questions": 1, "details": [{"question": "민감한 원문"}]})

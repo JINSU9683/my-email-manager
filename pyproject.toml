@@ -105,6 +105,7 @@ modules = [
     "mailmgr.features.interpretation",
     "mailmgr.features.search",
     "mailmgr.features.viewer",
+    "mailmgr.features.qa",
 ]
 
 [[tool.importlinter.contracts]]
@@ -117,6 +118,7 @@ source_modules = [
     "mailmgr.features.interpretation.domain",
     "mailmgr.features.search.domain",
     "mailmgr.features.viewer.domain",
+    "mailmgr.features.qa.domain",
 ]
 forbidden_modules = [
     "fastapi",
