@@ -107,9 +107,9 @@ details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .attachment-preview iframe { width: 100%; height: 600px; border: 1px solid #e5e7eb; }
 .thread-list { position: sticky; top: 16px; }
 .thread-list ol { list-style: none; padding: 0; margin: 0; }
-.thread-list li { padding: 10px 8px; border-bottom: 1px solid #e5e7eb; }
-.thread-list a { display: flex; flex-direction: column; gap: 4px; text-decoration: none; color: inherit; font-size: 0.85rem; overflow-wrap: anywhere; }
-.thread-list .current { background: #e8efff; border-radius: 6px; }
+.thread-list li { padding: 0; border-bottom: 1px solid #dedede; }
+.thread-list a { display: block; text-decoration: none; color: inherit; }
+.thread-list .current { background: #e1e1e1; }
 .ai-summary { margin: 10px 0; border-left: 3px solid #c7d2fe; padding-left: 12px; }
 .hint button { font: inherit; border: 0; color: #245bb2; background: transparent; cursor: pointer; text-decoration: underline; }
 @media (max-width: 1000px) { .viewer-columns { grid-template-columns: 1fr; } .thread-list { position: static; } }
@@ -123,13 +123,13 @@ details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .filter-chip button { border: 0; background: transparent; color: #245bb2; padding: 6px 10px; font: inherit; cursor: pointer; }
 .filter-dates { display: flex; flex-wrap: wrap; gap: 18px; }
 .search-hit-link { display: block; text-decoration: none; color: inherit; overflow-wrap: anywhere; }
-.search-hit-link:hover h3 { color: #245bb2; text-decoration: underline; }
+.search-hit-link:hover { background: #f2f2f2; }
 .search-preview { margin: 8px 0; white-space: pre-wrap; }
 .search-hit p { margin: 8px 0; }
 .search-badge { display: inline-block; margin-left: 10px; background: #fef3c7; color: #92400e; padding: 0 6px; border-radius: 6px; font-size: 0.8rem; }
 .search-timings { font-size: 0.75rem; }
-.thread-matches { margin: 14px 0 0 12px; padding-left: 18px; border-left: 3px solid #c7d2fe; }
-.thread-matches .search-hit { padding: 12px 0; border-top: 1px solid #eef0f4; }
+.thread-matches { margin: 0 0 0 18px; border-left: 2px solid #d1d5db; }
+.thread-matches .search-hit { padding: 0; border-top: 1px solid #dedede; }
 .quality-metrics { display: flex; flex-wrap: wrap; gap: 32px; }
 .quality-metrics strong { display: block; font-size: 1.4rem; color: #245bb2; }
 .search-quality h4 { margin: 0 0 12px; }
@@ -152,19 +152,11 @@ mark { background: #fef08a; color: inherit; }
 .mailbox-quick button { font-size: .8rem; }
 .mailbox-quick [aria-pressed="true"] { background: #dbeafe; color: #174ca0; }
 .mailbox-filters { margin-top: 10px; }
-.mailbox-list { max-height: 58vh; min-height: 120px; overflow-y: auto; border: 1px solid #dbe3ef; border-radius: 10px; background: #fff; margin-top: 12px; }
-.mailbox-list:focus { outline: 2px solid #3b6fe0; outline-offset: 2px; }
-.mailbox-row { display: flex; flex-direction: column; gap: 6px; padding: 16px 14px; cursor: pointer; border-bottom: 1px solid #e5e7eb; }
-.mailbox-row:hover, .mailbox-row[aria-selected="true"] { background: #e8efff; }
-.mailbox-row[aria-selected="true"] { box-shadow: inset 3px 0 #3b6fe0; }
-.mailbox-row-top { display: grid; grid-template-columns: minmax(65px, .8fr) minmax(85px, 1.2fr) auto; gap: 8px; align-items: baseline; font-size: .8rem; }
-.mailbox-row-top strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mailbox-row time { white-space: nowrap; color: #64748b; font-size: .75rem; }
-.mailbox-subject, .mailbox-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mailbox-subject { font-weight: 600; }
-.mailbox-summary, .mailbox-badges { font-size: .8rem; }
-.mailbox-badges { display: flex; flex-wrap: wrap; gap: 8px; }
-.mailbox-badges .search-badge { margin-left: 0; }
+.mailbox-list { max-height: 58vh; min-height: 120px; overflow-y: auto; background: #fff; margin-top: 12px; }
+.mailbox-list:focus-visible { outline: 2px solid #3b6fe0; outline-offset: 2px; }
+.mailbox-row { cursor: pointer; border-bottom: 1px solid #dedede; }
+.mailbox-row:hover { background: #f2f2f2; }
+.mailbox-row[aria-selected="true"] { background: #e1e1e1; }
 .record-only { color: #64748b; background: #f8fafc; }
 .mailbox-child { margin-left: 20px; border-left: 2px solid #c7d2fe; }
 .mailbox-expand { margin: 6px 12px; font-size: .8rem; }
@@ -208,5 +200,48 @@ mark { background: #fef08a; color: inherit; }
 .quote-failures td { overflow-wrap: anywhere; }
 .quote-failures article { border-bottom: 1px solid #d8dce5; padding-bottom: 1rem; }
 @media (max-width: 850px) { .quote-diagnostics-layout { grid-template-columns: minmax(0, 1fr); } }
-.quoted-by ol { margin: 4px 0 0; padding-left: 20px; }
-.quoted-by li { margin: 4px 0; overflow-wrap: anywhere; }
+.quoted-by ol { margin: 4px 0 0; padding: 0; list-style: none; }
+.quoted-by li { border-bottom: 1px solid #dedede; }
+.quoted-by a { display: block; color: inherit; text-decoration: none; }
+
+/* Outlook 목록: 보낸 사람 / 제목과 날짜 / 미리보기를 같은 세 줄로 훑는다. */
+.mail-list { background: #fff; }
+.mail-list-content {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "sender icons" "subject date" "preview preview" "details details";
+  column-gap: 12px; min-width: 0; min-height: 76px; box-sizing: border-box;
+  padding: 10px 28px; color: #20334f; text-align: left;
+}
+.mail-list-sender, .mail-list-subject, .mail-list-preview {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mail-list-sender { grid-area: sender; font-size: 14px; line-height: 20px; font-weight: 400; }
+.mail-list-icons { grid-area: icons; display: flex; justify-content: flex-end; align-items: center; height: 20px; }
+.mail-list-icons svg { width: 14px; height: 18px; }
+.mail-list-content .mail-list-subject { grid-area: subject; margin: 0; font-size: 13px; font-weight: 400; line-height: 18px; }
+.mail-list-date { grid-area: date; justify-self: end; white-space: nowrap; font-size: 12px; line-height: 18px; }
+.mail-list-preview { grid-area: preview; font-size: 12px; line-height: 18px; }
+.mail-list-preview.muted { color: #64748b; }
+.record-only .mail-list-content { color: #64748b; }
+.mail-list-details { grid-area: details; display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; color: #64748b; font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
+.mail-list-details:empty { display: none; }
+.mail-list-details .search-badge { margin: 0; font-size: 11px; }
+.mail-list-details .hint { padding: 0 6px; font-size: 11px; }
+.search-group { border-bottom: 1px solid #dedede; }
+.search-group > .actions { padding: 0 28px 8px; }
+.thread-list .mail-list-content, .quoted-by .mail-list-content { padding: 10px 12px; }
+.thread-list a:hover, .quoted-by a:hover { background: #f2f2f2; }
+.thread-list a[aria-current="page"] { background: #e1e1e1; }
+.mail-list a:focus-visible, .thread-list a:focus-visible, .quoted-by a:focus-visible { outline: 2px solid #3b6fe0; outline-offset: -2px; }
+.mails { padding: 0; list-style: none; }
+.mails li { border-bottom: 1px solid #dedede; }
+.excluded-list { table-layout: fixed; }
+.excluded-list th:first-child, .excluded-list td:first-child { width: 55%; }
+.excluded-list td:first-child { padding: 0; }
+.excluded-list th:last-child { width: 190px; }
+.excluded-list .actions { flex-wrap: wrap; }
+@media (max-width: 1000px) {
+  .mail-list-content { padding-left: 16px; padding-right: 16px; column-gap: 8px; }
+  .search-group > .actions { padding-left: 16px; padding-right: 16px; }
+  .excluded-list { min-width: 600px; }
+}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { FilterChip } from './filter-chip.tsx'
 import { request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
+import { MailListContent } from './mail-list.tsx'
 
 type Person = { name: string | null; address: string | null }
 type Line = {
@@ -15,7 +16,6 @@ type Facets = { folders: { id: number; path: string; mail_count: number }[]; peo
 const FILTERS = ['folder', 'from', 'to', 'sender', 'participant', 'recipient', 'state', 'has_attachment', 'q']
 const LABELS: Record<string, string> = { from: '시작 날짜', to: '끝 날짜', sender: '보낸 사람', participant: '참여자', recipient: '내 수신', state: '등재 상태', has_attachment: '첨부 있음', q: '빠른 거르기' }
 const selectedMail = () => Number(/^#mail\/(\d+)$/.exec(window.location.hash)?.[1]) || null
-const formatDate = (value: string) => value ? new Date(value).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' }) : '시각 없음'
 
 function writeURL(params: URLSearchParams, mid: number | null) {
   const query = params.toString()
@@ -124,11 +124,14 @@ export function MailboxView() {
     finally { if (id === generation.current) setExpanding(null) }
   }
   const choose = (mid: number) => { open(mid); list.current?.focus({ preventScroll: true }) }
-  const rowText = (row: Line) => <>
-    <span className="mailbox-row-top"><strong title={row.participants.map(p => p.name || p.address || '알 수 없음').join(', ')}>{row.participants.map(p => p.name || p.address || '알 수 없음').join(', ')}{row.participant_count > 3 ? ` 외 ${row.participant_count - 3}` : ''}</strong><span className="mailbox-subject">{row.subject} {view === 'thread' && <small>· {row.mail_count}통</small>}</span><time>{formatDate(row.time)}</time></span>
-    <span className={row.summary_fallback ? 'mailbox-summary muted' : 'mailbox-summary'}>{row.summary}</span>
-    <span className="mailbox-badges">{row.has_attachments && <span title="첨부 있음">📎 첨부</span>}{row.record_only && <span>기록 전용</span>}{row.restored && <span>인용에서 복원</span>}{row.not_indexed && <span className="search-badge">색인 전</span>}{result?.show_interpretation_pending && row.interpretation_pending && <span className="search-badge">해석 대기</span>}</span>
-  </>
+  const rowText = (row: Line) => <MailListContent
+    className="mailbox-row-top"
+    sender={`${row.participants.map(p => p.name || p.address || '알 수 없음').join(', ')}${row.participant_count > 3 ? ` 외 ${row.participant_count - 3}` : ''}`}
+    senderTitle={row.participants.map(p => [p.name, p.address].filter(Boolean).join(' · ')).join(', ')}
+    subject={row.subject} date={row.time} preview={row.summary} fallback={row.summary_fallback}
+    hasAttachments={row.has_attachments}
+    details={<>{view === 'thread' && row.mail_count > 1 && <span>{row.mail_count}통</span>}{row.record_only && <span>기록 전용</span>}{row.restored && <span>인용에서 복원</span>}{row.not_indexed && <span className="search-badge">색인 전</span>}{result?.show_interpretation_pending && row.interpretation_pending && <span className="search-badge">해석 대기</span>}</>}
+  />
 
   return <section className={`mailbox-layout${selected ? ' reading' : ''}`}>
     <section className="mailbox-left" aria-label="메일함 탐색">
