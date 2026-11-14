@@ -1,0 +1,307 @@
+"""Markdown의 출처 표시로 사실 단위를 나누고, 검증된 단위와 출처를 조립한다."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+
+from mailmgr.features.qa.domain.ledger import Evidence, Ledger
+
+_MARKER = re.compile(r"(?<!!)\[(\d+(?:\s*,\s*\d+)*)\](?!\()")
+_MARKERS = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+")
+_LIST = re.compile(r"^(\s*)(?:[-+*]|\d+[.)])\s+")
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
+_IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
+_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+@dataclass(frozen=True)
+class Unit:
+    """검증할 사실 글과 출처. code도 같은 단위이므로 검증 시 text와 함께 전달한다."""
+
+    text: str
+    evidence: tuple[int, ...]
+    prefix: str = ""
+    suffix: str = ""
+    code: str = ""
+
+
+@dataclass(frozen=True)
+class _Piece:
+    text: str = ""
+    unit: int | None = None
+    dependents: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class Draft:
+    units: tuple[Unit, ...]
+    unsourced: tuple[str, ...]
+    _pieces: tuple[_Piece, ...] = ()
+
+
+@dataclass(frozen=True)
+class Excerpt:
+    seq: int
+    text: str
+    fallback: str
+    owner_kind: str
+    part: str
+    attachment_id: int | None
+    blob_hash: str | None
+
+
+@dataclass(frozen=True)
+class Citation:
+    number: int
+    kind: str
+    mail_id: int | None = None
+    header: dict[str, object] = field(default_factory=dict)
+    excerpts: tuple[Excerpt, ...] = ()
+    query: dict[str, object] = field(default_factory=dict)
+    mail_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class Answer:
+    answer_md: str
+    citations: tuple[Citation, ...]
+    mail_ids: tuple[int, ...]
+    outcome: str
+    removed_count: int
+    not_found: tuple[str, ...] = ()
+    notices: tuple[str, ...] = ()
+
+
+def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
+    """known은 장부 번호 집합이다. units는 출처 있는 단위, unsourced는 나머지 글이다.
+
+    목록·표 행은 한 단위이고, 문단만 출처 표시 묶음마다 나눈다. 제목·안내·부모 항목은
+    뒤따르는 단위에 종속시켜 조립 때 빈 구조가 남지 않게 한다.
+    """
+    numbers = set(known)
+    units: list[Unit] = []
+    unsourced: list[str] = []
+    pieces: list[_Piece] = []
+    positions: list[int] = []
+    structures: list[tuple[int, int, int]] = []  # piece, first line, exclusive last line
+    lines = markdown.splitlines()
+    i = 0
+    previous: int | None = None
+
+    def add(text: str, line: int, prefix: str = "", suffix: str = "") -> None:
+        nonlocal previous
+        evidence = tuple(
+            dict.fromkeys(
+                int(n) for marker in _MARKER.finditer(text) for n in marker[1].split(",") if int(n) in numbers
+            )
+        )
+        clean = _MARKER.sub("", text).strip()
+        if not clean:
+            return
+        if evidence:
+            previous = len(units)
+            units.append(Unit(clean, evidence, prefix, suffix))
+            positions.append(line)
+            pieces.append(_Piece(unit=previous))
+        else:
+            previous = None
+            unsourced.append(clean)
+
+    def structure(text: str, start: int, end: int) -> None:
+        structures.append((len(pieces), start, end))
+        pieces.append(_Piece(text=text))
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            pieces.append(_Piece(text=""))
+            i += 1
+            continue
+        fence = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence:
+            end = i + 1
+            while end < len(lines) and not re.match(
+                r"^\s*" + re.escape(fence[1][0]) + r"{" + str(len(fence[1])) + r",}\s*$", lines[end]
+            ):
+                end += 1
+            code = "\n".join(lines[i : min(end + 1, len(lines))])
+            if previous is not None:
+                units[previous] = replace(units[previous], code=units[previous].code + "\n" + code)
+            i = end + 1
+            continue
+        if _HEADING.match(line):
+            level = len(stripped.split()[0])
+            end = next(
+                (
+                    j
+                    for j in range(i + 1, len(lines))
+                    if _HEADING.match(lines[j]) and len(lines[j].strip().split()[0]) <= level
+                ),
+                len(lines),
+            )
+            structure(line, i, end)
+            i += 1
+            continue
+        if i + 1 < len(lines) and "|" in line and _SEPARATOR.match(lines[i + 1]):
+            end = i + 2
+            while end < len(lines) and "|" in lines[end] and lines[end].strip():
+                end += 1
+            structure(line + "\n" + lines[i + 1], i, end)
+            for row in range(i + 2, end):
+                content = lines[row].strip()
+                add(content.removeprefix("|").removesuffix("|").strip(), row, "| ", " |")
+            i = end
+            continue
+        item = _LIST.match(line)
+        next_item = _LIST.match(lines[i + 1]) if i + 1 < len(lines) else None
+        parent = item is not None and next_item is not None and len(next_item[1]) > len(item[1])
+        next_table = i + 2 < len(lines) and bool(_SEPARATOR.match(lines[i + 2]))
+        lead = not item and len(stripped) <= 60 and stripped.endswith(":") and not _MARKER.search(line)
+        if parent or (lead and (next_item or next_table)):
+            end = i + 1
+            while end < len(lines) and lines[end].strip():
+                child = _LIST.match(lines[end])
+                if parent and child and item and len(child[1]) <= len(item[1]):
+                    break
+                if not child and "|" not in lines[end]:
+                    break
+                end += 1
+            structure(line, i, end)
+            i += 1
+            continue
+        if item:
+            end = i + 1
+            while (
+                end < len(lines)
+                and lines[end].strip()
+                and not (_LIST.match(lines[end]) or lines[end].lstrip().startswith(("```", "~~~")))
+            ):
+                indent = len(lines[end]) - len(lines[end].lstrip())
+                if indent <= len(item[1]):
+                    break
+                end += 1
+            text = "\n".join([line[item.end() :], *lines[i + 1 : end]])
+            add(text, i, line[: item.end()])
+            i = end
+            continue
+        if _IMAGE.fullmatch(stripped):
+            structure(line, -1, len(lines))
+            i += 1
+            continue
+        end = i + 1
+        while (
+            end < len(lines)
+            and lines[end].strip()
+            and not (
+                _LIST.match(lines[end])
+                or _HEADING.match(lines[end])
+                or lines[end].lstrip().startswith(("```", "~~~"))
+            )
+        ):
+            if end + 1 < len(lines) and _SEPARATOR.match(lines[end + 1]):
+                break
+            end += 1
+        paragraph = "\n".join(lines[i:end])
+        offset = 0
+        for marker in _MARKERS.finditer(paragraph):
+            add(paragraph[offset : marker.end()], i)
+            offset = marker.end()
+        add(paragraph[offset:], i)
+        i = end
+    for index, first, last in structures:
+        pieces[index] = replace(
+            pieces[index], dependents=tuple(n for n, pos in enumerate(positions) if first < pos < last)
+        )
+    return Draft(tuple(units), tuple(unsourced), tuple(pieces))
+
+
+def compose(
+    draft: Draft,
+    ledger: Ledger,
+    *,
+    keep: Iterable[int] | None = None,
+    not_found: Iterable[str] = (),
+    notices: Iterable[str] = (),
+) -> Answer:
+    """keep은 검증을 통과한 units의 0부터 시작하는 첨자다. 생략하면 모든 단위를 쓴다.
+
+    mail_ids에는 삭제 반영을 위해 빠진 단위와 조회 목록의 메일까지 포함한다.
+    """
+    selected = set(range(len(draft.units)) if keep is None else keep)
+    selected.intersection_update(range(len(draft.units)))
+    citations: list[Citation] = []
+    keys: dict[tuple[str, int], int] = {}
+    links: dict[int, tuple[int, str]] = {}
+    all_mails: dict[int, None] = {}
+
+    for unit in draft.units:
+        for number in unit.evidence:
+            evidence = ledger.get(number)
+            if evidence.mail_id is not None:
+                all_mails[evidence.mail_id] = None
+            all_mails.update(dict.fromkeys(evidence.mail_ids))
+
+    def cite(e: Evidence) -> tuple[int, str]:
+        if e.number in links:
+            return links[e.number]
+        key = ("query", e.number) if e.kind == "query" else ("mail", int(e.mail_id or 0))
+        if key not in keys:
+            keys[key] = len(citations)
+            query: dict[str, object] = {}
+            if e.kind == "query":
+                query = {
+                    "tool": e.tool,
+                    "conditions": e.conditions,
+                    "label": e.label,
+                    "count": e.count,
+                    "mailbox_filter": e.mailbox_filter,
+                }
+            citations.append(
+                Citation(len(citations) + 1, key[0], e.mail_id, e.header, query=query, mail_ids=e.mail_ids)
+            )
+        index = keys[key]
+        citation = citations[index]
+        anchor = f"#cite-{citation.number}"
+        if e.kind == "passage":
+            seq = len(citation.excerpts)
+            excerpt = Excerpt(seq, e.text, e.fallback, e.owner_kind, e.part, e.attachment_id, e.blob_hash)
+            citations[index] = replace(citation, excerpts=(*citation.excerpts, excerpt))
+            anchor += f"-{seq}"
+        links[e.number] = (citation.number, anchor)
+        return links[e.number]
+
+    rendered: dict[int, str] = {}
+    for index, unit in enumerate(draft.units):
+        if index not in selected:
+            continue
+        markers: dict[int, str] = {}
+        for n in unit.evidence:
+            number, anchor = cite(ledger.get(n))
+            markers.setdefault(number, f"[{number}]({anchor})")
+        rendered[index] = unit.prefix + unit.text + " " + "".join(markers.values()) + unit.suffix + unit.code
+    cited_mails = {c.mail_id for c in citations if c.kind == "mail"}
+
+    def image_link(match: re.Match[str]) -> str:
+        try:
+            image = ledger.image(int(match[2]))
+        except KeyError:
+            return ""
+        if image.mail_id not in cited_mails:
+            return ""
+        return f"![{match[1]}](/api/mails/{image.mail_id}/images/{image.blob_hash})"
+
+    output: list[str] = []
+    for piece in draft._pieces:
+        if piece.unit is not None:
+            if piece.unit in rendered:
+                output.append(rendered[piece.unit])
+        elif not piece.text or selected.intersection(piece.dependents):
+            output.append(piece.text)
+    markdown = _IMAGE.sub(image_link, "\n".join(output)).strip()
+    missing = tuple(not_found)
+    removed = len(draft.unsourced) + len(draft.units) - len(selected)
+    outcome = "unknown" if not selected else "partial" if removed or missing else "answered"
+    return Answer(markdown, tuple(citations), tuple(all_mails), outcome, removed, missing, tuple(notices))
