@@ -254,10 +254,10 @@ def test_ellipsis_pieces_in_order():
 
 **단계**
 
-- [ ] 브라우저 시험 작성·실패 확인
-- [ ] 글자로 찾는 강조(공백·줄바꿈 무시, 표 칸에 걸친 글), `fallback`, 첨부·이미지 근거일 때 파일 칩 강조와 추출 텍스트 열기
-- [ ] 주소 조각 읽기, 기존 `?chunk=` 유지
-- [ ] 검증 명령 통과 후 커밋
+- [x] 브라우저 시험 작성·실패 확인
+- [x] 글자로 찾는 강조(공백·줄바꿈 무시, 표 칸에 걸친 글), `fallback`, 첨부·이미지 근거일 때 파일 칩 강조와 추출 텍스트 열기
+- [x] 주소 조각 읽기, 기존 `?chunk=` 유지
+- [x] 검증 명령 통과 후 커밋
 
 **시험**: `test_find_fragment_highlights_and_scrolls`, `test_find_ignores_whitespace_and_spans_table_cells`, `test_find_uses_fallback_when_sentence_missing`, `test_find_file_evidence_highlights_chip_and_opens_text`, `test_no_highlight_when_nothing_matches`, `test_chunk_query_still_works`, `test_fragment_text_not_in_server_requests`.
 
@@ -440,3 +440,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T1 병합(`41cb078`, 작업 커밋 `06f89ca`). 워커 전체 pytest 1130 passed·90 skipped, 병합 뒤 조정자가 `tests/core`·`tests/test_llm_settings.py`, ruff, lint-imports, mypy, 화면 lint·typecheck를 다시 돌려 통과. 실제 로컬 모델 옵트인 시험은 T12에서 돌린다.
 - 2026-11-14: T4 병합(`8f59fbd`). 사용자가 워커 채팅에서 배치를 정했다(확인 지점 2): 대화 40%·출처 영역 60%, 이전 대화는 기본으로 접힌 슬라이드 창, 출처 목록과 뷰어 1:2, 출처 번호·진행 단계·과정 보기 A안, 좁은 화면 A안. 같은 채팅에서 사용자가 요청한 [공통 3줄 메일 목록](2026-11-14-outlook-mail-lists.md)(`56f7c23`)도 함께 병합했다. T10의 출처 목록은 `web/src/mail-list.tsx`의 `MailListContent`를 쓴다.
 - 2026-11-14: T2 질문에 답함. `MailQuery.has_attachment`는 세 값으로 두고 메일함 API는 바꾸지 않는다. `has_attachment=False`면 `mailbox_filter`가 `None`이다(설계 문서 반영).
+- 2026-11-14: T5 병합(`6a4aeca`, 작업 커밋 `f03e0d7`). 워커 전체 pytest 1132 passed·100 skipped, 병합 뒤 조정자가 뷰어 브라우저 시험과 화면 lint·typecheck·build를 다시 돌렸다. `ViewerContent`를 내보내고 `highlight` 속성과 `#find=`·`fallback=`·`file=` 주소 조각을 쓴다.
