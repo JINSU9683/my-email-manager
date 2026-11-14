@@ -22,6 +22,9 @@ pst_sample/
 # 브라우저 자동화 도구 산출물
 .playwright-mcp/
 
+# 화면 시안 도구 산출물(Visual Companion)
+.superpowers/
+
 # 도구 캐시
 .mypy_cache/
 .ruff_cache/
