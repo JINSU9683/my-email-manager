@@ -378,11 +378,11 @@ def test_ellipsis_pieces_in_order():
 
 **단계**
 
-- [ ] 브라우저 시험 작성·실패 확인(합성 서버와 가짜 모델 대본)
-- [ ] Markdown 렌더러(허용 요소, 출처 번호 버튼, 앱 이미지 주소만)
-- [ ] 이전 대화 목록(슬라이드 창)·대화 영역·출처 영역(확정 배치), 폴링과 이어 보기, 중지·다시 시도, 안내 문구, 과정 보기, 상세 기록 표시
-- [ ] 출처 번호 → 뷰어 강조(T5), 조회 조건 출처 → 메일함 필터, 좁은 화면
-- [ ] 검증 명령 통과 후 커밋
+- [x] 브라우저 시험 작성·실패 확인(합성 서버와 가짜 모델 대본)
+- [x] Markdown 렌더러(허용 요소, 출처 번호 버튼, 앱 이미지 주소만)
+- [x] 이전 대화 목록(슬라이드 창)·대화 영역·출처 영역(확정 배치), 폴링과 이어 보기, 중지·다시 시도, 안내 문구, 과정 보기, 상세 기록 표시
+- [x] 출처 번호 → 뷰어 강조(T5), 조회 조건 출처 → 메일함 필터, 좁은 화면
+- [x] 검증 명령 통과 후 커밋
 
 **시험**: `test_ask_shows_progress_then_answer_with_citations`, `test_citation_click_opens_viewer_and_highlights_sentence`, `test_query_citation_lists_mails_and_opens_mailbox_filter`, `test_reload_while_running_resumes`, `test_stop_then_retry`, `test_second_question_blocked_while_running`, `test_double_submit_sends_one_question`, `test_followup_and_sidebar_list_delete`, `test_notices_removed_count_not_found_keyword_only_no_identity`, `test_unknown_answer_shows_searched_conditions`, `test_markdown_table_list_bold_and_zero_external_requests`(답변에 외부 이미지·외부 링크·HTML·스크립트를 넣은 대본), `test_answer_image_enlarges_and_opens_mail`, `test_gone_source_card`, `test_trace_badge_when_enabled`, `test_process_view_shows_steps_and_removed_units`, `test_process_view_expands_trace_as_plain_text`, `test_narrow_layout`, `test_tab_hidden_before_first_wave`, `test_hash_routes`, `test_empty_state_without_conversations`.
 
@@ -448,3 +448,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T7 병합(`c4d7a51`, 작업 커밋 `58311c6`·`5d856ef`·`52147a4`). codex 사용 한도로 한 번 멈췄다가 같은 워커로 이어서 끝냈다. 워커 전체 pytest 1342 passed·106 skipped, 로컬 모델(gemma4:e4b) 표준·JSON 방식 전체 실행 2개 통과. 병합 뒤 조정자가 qa·core·`tests/test_qa_llm.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 계획의 시험 이름 일부는 합쳐졌다(`test_errors_map_to_code_without_message`, `test_app_runner_assembly_privacy_and_trace` 등). T8·T9 시작.
 - 2026-11-14: T8 병합(`b3ad0c1`, 작업 커밋 `5e43a91`). 워커 전체 pytest 1367 passed·106 skipped. 병합 뒤 조정자가 `tests/test_qa_api.py`·qa·`tests/test_stability.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 서버가 만든 러너는 `app.state.qa_runner`에 있고 T9의 평가 라우터가 같은 러너를 쓴다.
 - 2026-11-14: T9 병합(`af67e2d`, 작업 커밋 `663cb9b`). `server.py` 라우터 충돌을 조정자가 합쳤다. 검토에서 평가 예약 중 문항들이 실행 상태 하나를 함께 써서 한 문항의 시간 초과가 남은 문항을 모두 실패로 만드는 문제를 찾아 조정자가 고쳤다(문항마다 새 실행 상태, `test_timeout_of_one_question_does_not_stop_next_question`). 검색 평가는 이어 묻기 문항(`type=followup`)을 건너뛴다. 이어 묻기 10개는 `pst_sample/2026-11-08_v1.0.0/qa_followups_v1.json`에 두었다(커밋하지 않음). 병합 뒤 전체 pytest 종료 코드 0, ruff, lint-imports, mypy 통과. T11 시작.
+- 2026-11-14: T10 병합(작업 커밋 `7b8115c`). 워커 전체 pytest 1367 passed·126 skipped. 검토에서 화면이 `#cite-번호`만 받아 서버가 만드는 메일 출처 링크(`#cite-번호-순번`)를 버튼으로 그리지 못하는 문제를 찾았다. 워커 터미널이 끝나 있고 다시 시작이 codex 업데이트 안내에 막혀 조정자가 고쳤다(`ad848fe`, `test_each_excerpt_link_highlights_its_own_sentence`). 고친 뒤 질문 탭·검색·뷰어 브라우저 시험과 화면 lint·typecheck·build 통과. `react-markdown`·`remark-gfm` 추가.
