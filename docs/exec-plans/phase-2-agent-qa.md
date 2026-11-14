@@ -363,8 +363,8 @@ def test_ellipsis_pieces_in_order():
 
 **단계**
 
-- [ ] 시험 작성·실패 확인 → 지표 계산 → 문항 읽기(QA 파일, 검색 평가 세트, 이어 묻기) → CLI(`--sample`, `--report`, `--resume`) → API → 커밋
-- [ ] 이어 묻기 2턴 대화 10개를 샘플 메일로 쓴다. 형식은 `[{"id", "type": "followup", "turns": [{"question", "must_contain", "evidence": [{"message_id"}]}, …]}]`이고, 둘째 질문은 첫 턴을 가리켜야 답할 수 있어야 한다. 조정자가 검수한다.
+- [x] 시험 작성·실패 확인 → 지표 계산 → 문항 읽기(QA 파일, 검색 평가 세트, 이어 묻기) → CLI(`--sample`, `--report`, `--resume`) → API → 커밋
+- [x] 이어 묻기 2턴 대화 10개를 샘플 메일로 쓴다. 형식은 `[{"id", "type": "followup", "turns": [{"question", "must_contain", "evidence": [{"message_id"}]}, …]}]`이고, 둘째 질문은 첫 턴을 가리켜야 답할 수 있어야 한다. 조정자가 검수한다.
 
 **시험**: `test_citation_accuracy_counts_any_answer_mail`, `test_unknown_rate_and_unresolved_accuracy`, `test_answer_accuracy_ignores_case_and_spaces`, `test_mandatory_checks_count_unsourced_units_and_research_over_two`, `test_followup_scores_second_turn_with_first_turn_history`, `test_sample_is_stratified_and_seeded`, `test_resume_skips_reported_questions`, `test_without_qa_file_uses_search_eval_questions`, `test_eval_run_stores_numbers_only`, `test_cli_writes_report_and_prints_summary`, `test_eval_api_start_progress_stop`, `test_eval_and_turn_are_mutually_exclusive`. 샘플이 있을 때만: `test_followups_file_well_formed`(10개, 각 2턴, 메시지 ID가 샘플에 있음).
 
@@ -447,3 +447,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T6 병합(`56bb7a3`, 작업 커밋 `8d91b48`). 워커 전체 pytest 1295 passed·104 skipped, 로컬 모델(gemma4:e4b) 옵트인 시험 3개 통과. 병합 뒤 조정자가 qa·core 시험, ruff, lint-imports, mypy를 다시 돌려 통과. `langgraph>=1.2,<2` 추가. T7 시작.
 - 2026-11-14: T7 병합(`c4d7a51`, 작업 커밋 `58311c6`·`5d856ef`·`52147a4`). codex 사용 한도로 한 번 멈췄다가 같은 워커로 이어서 끝냈다. 워커 전체 pytest 1342 passed·106 skipped, 로컬 모델(gemma4:e4b) 표준·JSON 방식 전체 실행 2개 통과. 병합 뒤 조정자가 qa·core·`tests/test_qa_llm.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 계획의 시험 이름 일부는 합쳐졌다(`test_errors_map_to_code_without_message`, `test_app_runner_assembly_privacy_and_trace` 등). T8·T9 시작.
 - 2026-11-14: T8 병합(`b3ad0c1`, 작업 커밋 `5e43a91`). 워커 전체 pytest 1367 passed·106 skipped. 병합 뒤 조정자가 `tests/test_qa_api.py`·qa·`tests/test_stability.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 서버가 만든 러너는 `app.state.qa_runner`에 있고 T9의 평가 라우터가 같은 러너를 쓴다.
+- 2026-11-14: T9 병합(`af67e2d`, 작업 커밋 `663cb9b`). `server.py` 라우터 충돌을 조정자가 합쳤다. 검토에서 평가 예약 중 문항들이 실행 상태 하나를 함께 써서 한 문항의 시간 초과가 남은 문항을 모두 실패로 만드는 문제를 찾아 조정자가 고쳤다(문항마다 새 실행 상태, `test_timeout_of_one_question_does_not_stop_next_question`). 검색 평가는 이어 묻기 문항(`type=followup`)을 건너뛴다. 이어 묻기 10개는 `pst_sample/2026-11-08_v1.0.0/qa_followups_v1.json`에 두었다(커밋하지 않음). 병합 뒤 전체 pytest 종료 코드 0, ruff, lint-imports, mypy 통과. T11 시작.
