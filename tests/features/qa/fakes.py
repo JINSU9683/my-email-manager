@@ -1,0 +1,165 @@
+"""외부 호출 없이 실제 포트 계약을 따르는 합성 자료와 순차 모델."""
+
+import json
+import os
+from dataclasses import replace
+
+from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.core.llm.tools import ToolCall
+from mailmgr.features.qa.ports import (
+    Candidate,
+    Deps,
+    Identity,
+    MailRow,
+    MailText,
+    SearchOutcome,
+    UnrepliedCandidate,
+)
+
+LOCAL_DISABLED = os.environ.get("MAILMGR_TEST_LLM") != "1"
+
+BODY = "납품은 11월 20일로 확정되었습니다. 검수는 그 다음 주에 진행합니다."
+
+
+def row(mid=1):
+    return MailRow(
+        mid, 1, f"납품 일정 {mid}", "담당자", "other@x", f"2026-11-{mid:02}Z", "indexed", False, "안내용 요약"
+    )
+
+
+def reply(value):
+    if isinstance(value, ToolCall):
+        return LlmResult("", 1, "fake", "fake", tool_calls=(value,))
+    return LlmResult(json.dumps(value, ensure_ascii=False), 1, "fake", "fake")
+
+
+def tool(name, **args):
+    return ToolCall("c1", name, args)
+
+
+class FakeLlm:
+    def __init__(self, *responses, input_chars=20000, after_call=None):
+        self.responses = list(responses)
+        self.calls = []
+        self.limit = input_chars
+        self.after_call = after_call
+
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
+        self.calls.append((stage, list(messages), tools, time_left))
+        assert self.responses, f"예상하지 않은 모델 호출: {stage}"
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        result = response if isinstance(response, LlmResult) else reply(response)
+        if self.after_call:
+            self.after_call()
+        if validate and result.status == "done":
+            validate(result.text)
+        return result
+
+    def input_chars(self, stage):
+        return self.limit
+
+
+class FakeRead:
+    def __init__(self):
+        self.mails = {1: MailText(row(), (("to", "나", "me@x"),), BODY, ())}
+        self.files = {}
+        self.docs = {"index.md": "[메일](mail:1)"}
+        self.owner = Identity(("me@x",), ("나",))
+        self.candidates = []
+        self.candidate_calls = []
+
+    def identity(self):
+        return self.owner
+
+    def count_mails(self, query):
+        return len(self.mails)
+
+    def list_mails(self, query, *, newest_first=True, limit=20):
+        return sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)[
+            :limit
+        ]
+
+    def thread_of(self, mail_id):
+        return [m.row for m in self.mails.values()] if mail_id in self.mails else []
+
+    def unreplied_candidates(self, *, days=30, limit=60):
+        self.candidate_calls.append((days, limit))
+        return sorted(self.candidates, key=lambda c: c.row.date or "", reverse=True)[:limit]
+
+    def mail_text(self, mail_id):
+        return self.mails.get(mail_id)
+
+    def file_text(self, mail_id, blob_hash):
+        mail = self.mails.get(mail_id)
+        if mail and any(f.blob_hash == blob_hash for f in mail.files):
+            return self.files.get((mail_id, blob_hash))
+        return None
+
+    def okf_read(self, path):
+        return self.docs.get(path)
+
+    def rows(self, mail_ids):
+        return [self.mails[mid].row for mid in mail_ids if mid in self.mails]
+
+    def mailbox_filter(self, query):
+        return {}
+
+
+class FakeSearch:
+    def __init__(self, read, outcomes=None):
+        self.calls = []
+        self.outcomes = (
+            list(outcomes)
+            if outcomes is not None
+            else [
+                SearchOutcome((Candidate(read.mails[1].row, "mail", "mail_body", None, None, BODY),), False)
+            ]
+        )
+
+    def search(self, query, **kwargs):
+        self.calls.append((query, kwargs))
+        return self.outcomes.pop(0)
+
+
+def setup(*responses, outcomes=None, **kwargs):
+    read = FakeRead()
+    return Deps(read, FakeSearch(read, outcomes), FakeLlm(*responses, **kwargs))
+
+
+def candidates(read, count):
+    read.candidates = [
+        UnrepliedCandidate(replace(row(n), date=f"2026-11-{n:02}"), BODY) for n in range(1, count + 1)
+    ]
+
+
+class LocalLlm:
+    """옵트인 시험 전용. 임시 설정의 Ollama 게이트웨이만 사용한다."""
+
+    def __init__(self, tmp_path):
+        from mailmgr.core.config import ConfigStore
+        from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+
+        self.gateway = LlmGateway(
+            MemoryCredentialStore(), tmp_path / "logs", config=ConfigStore(tmp_path / "config")
+        )
+
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
+        from mailmgr.core.llm.config import DataClass
+
+        detached = self.gateway.prepare(
+            stage, messages, DataClass.COMPANY_MAIL, validate=validate, wait_limit=time_left, tools=tools
+        ).run_detached()
+        if detached.error:
+            raise detached.error
+        assert detached.result is not None
+        return detached.result
+
+    def input_chars(self, stage):
+        return self.gateway.input_chars(stage)
+
+
+def local_deps(tmp_path):
+    read = FakeRead()
+    return Deps(read, FakeSearch(read), LocalLlm(tmp_path))
