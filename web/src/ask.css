@@ -1,0 +1,74 @@
+.shell:has(.qa-screen) { height: 100dvh; display: flex; flex-direction: column; }
+.shell:has(.qa-screen) > .topbar { flex-shrink: 0; }
+.qa-main { max-width: 1800px; width: 100%; box-sizing: border-box; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.qa-main > h2 { flex-shrink: 0; }
+.qa-screen { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.qa-toolbar { display: flex; gap: 12px; align-items: center; }
+.qa-screen button { font: inherit; cursor: pointer; }
+.qa-screen button:focus-visible, .qa-screen a:focus-visible { outline: 3px solid #3b6fe0; outline-offset: 2px; }
+.qa-toolbar button, .qa-input button, .qa-progress button, .qa-drawer button, .qa-process button, .qa-turn-sources, .qa-back { background: #fff; border: 1px solid #d1d5db; border-radius: 6px; padding: 5px 10px; color: inherit; }
+.qa-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; min-height: 0; flex: 1; }
+.qa-conversation, .qa-source-list, .qa-viewer { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.qa-conversation > h3, .qa-source-list > h3 { margin: 0 0 8px; font-size: 1rem; }
+.qa-history, .qa-source-scroll, .qa-viewer-scroll { overflow-y: auto; min-height: 0; flex: 1; overscroll-behavior: contain; }
+.qa-history { padding: 3px; }
+.qa-turn { padding: 16px; }
+.qa-turn h4 { margin: 0 0 12px; font-size: 1rem; white-space: pre-wrap; }
+.qa-progress { padding: 8px 0; }
+.qa-input { flex-shrink: 0; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px; }
+.qa-input label { font-size: .85rem; }
+.qa-input textarea { display: block; box-sizing: border-box; width: 100%; min-height: 68px; max-height: 25dvh; resize: vertical; border: 1px solid #d1d5db; border-radius: 6px; padding: 8px; font: inherit; }
+.qa-send { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; }
+.qa-send small { color: #6b7280; }
+.qa-input button { background: #3b6fe0; color: #fff; }
+.qa-sources { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; min-height: 0; min-width: 0; }
+.qa-source-scroll { background: #fff; border: 1px solid #e5e7eb; }
+.qa-mail-row { width: 100%; text-align: left; border: 0; border-bottom: 1px solid #e5e7eb; border-radius: 0; background: #fff; padding: 0; display: block; color: inherit; }
+.qa-mail-row.selected, .qa-mail-row:hover { background: #e8e9ed; }
+.qa-mail-row .mail-list-sender, .qa-mail-row .mail-list-subject, .qa-mail-row .mail-list-preview { overflow-wrap: anywhere; }
+.qa-query, .qa-gone { padding: 12px; font-size: .85rem; }
+.qa-query p { margin: 4px 0; }
+.qa-viewer-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-height: 34px; }
+.qa-viewer-toolbar a { font-size: .85rem; color: #3b6fe0; }
+.qa-viewer-scroll { background: #fff; border: 1px solid #e5e7eb; padding: 8px; }
+.qa-viewer-scroll .viewer-embedded { min-width: 0; }
+.qa-viewer-scroll iframe { max-width: 100%; }
+.qa-answer { overflow-wrap: anywhere; }
+.qa-answer p { margin: 8px 0; }
+.qa-answer .qa-cite { display: inline-flex; align-items: center; justify-content: center; vertical-align: baseline; min-width: 26px; min-height: 26px; padding: 0 4px; border: 1px solid #b9cdf9; border-radius: 6px; color: #3b6fe0; background: #e8efff; font-size: .85rem; }
+.qa-answer .qa-cite.selected { color: #fff; background: #3b6fe0; }
+.qa-table, .qa-answer pre { max-width: 100%; overflow-x: auto; }
+.qa-answer table { border-collapse: collapse; }
+.qa-answer th, .qa-answer td { border: 1px solid #d1d5db; padding: 5px 8px; }
+.qa-answer pre { background: #f4f6fa; padding: 8px; }
+.qa-image { display: inline-block; padding: 0; border: 0; background: transparent; max-width: 100%; }
+.qa-image img { max-width: min(100%, 220px); max-height: 160px; object-fit: contain; }
+.qa-notices { font-size: .85rem; color: #6b7280; }
+.qa-notices p { margin: 6px 0; }
+.qa-process { margin-top: 12px; padding-top: 10px; border-top: 1px solid #e5e7eb; font-size: .85rem; }
+.qa-process summary { cursor: pointer; }
+.qa-process pre, .qa-notices pre, .qa-query pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.qa-turn-sources { font-size: .8rem !important; margin-top: 8px; }
+.qa-mobile-tabs, .qa-back { display: none; }
+.qa-drawer { box-sizing: border-box; position: fixed; left: 24px; top: 145px; right: auto; bottom: 24px; width: 320px; max-height: calc(100dvh - 170px); margin: 0; padding: 16px; border: 1px solid #e5e7eb; border-radius: 12px; box-shadow: 8px 8px 30px #0002; overflow-y: auto; }
+.qa-drawer[open] { animation: qa-slide 200ms ease-out; }
+.qa-drawer::backdrop { background: #1f293755; }
+.qa-drawer-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+.qa-drawer-title h3 { margin: 0; }
+.qa-title { border-bottom: 1px solid #e5e7eb; padding: 12px 0; }
+.qa-title-select { text-align: left; width: 100%; overflow-wrap: anywhere; margin-bottom: 6px; }
+.qa-image-dialog { max-width: 90vw; max-height: 85dvh; border: 1px solid #e5e7eb; border-radius: 12px; }
+.qa-image-dialog img { display: block; max-width: 85vw; max-height: 75dvh; object-fit: contain; }
+@keyframes qa-slide { from { transform: translateX(-100%); } to { transform: translateX(0); } }
+@media (prefers-reduced-motion: reduce) { .qa-drawer[open] { animation: none; } }
+@media (max-width: 899px) {
+  .qa-main { padding: 0 12px; }
+  .shell:has(.qa-screen) .topbar { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+  .shell:has(.qa-screen) .topbar nav { overflow-x: auto; min-width: 0; order: 3; flex-basis: 100%; }
+  .qa-mobile-tabs { display: flex; }
+  .qa-layout, .qa-sources { display: flex; flex-direction: column; }
+  .qa-conversation, .qa-sources, .qa-source-list, .qa-viewer { flex: 1; }
+  .qa-mobile-conversation .qa-sources, .qa-mobile-sources .qa-conversation, .qa-mobile-sources:not(.qa-mobile-viewer) .qa-viewer, .qa-mobile-sources.qa-mobile-viewer .qa-source-list { display: none; }
+  .qa-back { display: inline-block; }
+  .qa-drawer { left: 12px; top: 170px; width: 280px; max-width: 85vw; }
+}
