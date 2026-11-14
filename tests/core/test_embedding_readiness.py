@@ -35,3 +35,12 @@ def test_readiness_budget_is_isolated_between_threads(monkeypatch: pytest.Monkey
         assert readiness.query_readiness_remaining() == 0.25
         assert pool.submit(readiness.query_readiness_remaining).result() == 2
     assert readiness.query_readiness_remaining() == 2
+
+
+def test_extended_budget_is_not_capped_at_default_two_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(readiness, "monotonic", lambda: now)
+    with readiness.query_readiness_budget(15):
+        now += 5
+        assert readiness.query_readiness_remaining() == 10
+        assert readiness.query_readiness_remaining(1) == 1

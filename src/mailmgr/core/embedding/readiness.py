@@ -20,10 +20,13 @@ def query_readiness_budget(seconds: float = 2) -> Iterator[None]:
         _deadline.reset(token)
 
 
-def query_readiness_remaining(seconds: float = 2) -> float:
+def query_readiness_remaining(seconds: float | None = None) -> float:
     """문맥 밖의 직접 호출은 기본 예산을 쓰고, 준비된 모델은 0초에도 바로 쓸 수 있다."""
     deadline = _deadline.get()
-    return seconds if deadline is None else max(0, min(seconds, deadline - monotonic()))
+    if deadline is None:
+        return 2.0 if seconds is None else seconds
+    remaining = max(0.0, deadline - monotonic())
+    return remaining if seconds is None else min(seconds, remaining)
 
 
 def query_readiness_active() -> bool:
