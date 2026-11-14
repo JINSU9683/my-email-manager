@@ -14,6 +14,7 @@ import argparse
 import getpass
 import os
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,6 +31,8 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
+
+SEARCH_WARMUP_WAIT_S = 120
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -163,7 +166,14 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 conn.close()
             runtime = SearchRuntime(settings)
             cleanup.callback(runtime.close)
-            runtime.bind_tokenizer()
+            # 서버처럼 검색 모델을 미리 불러 둔다. 그러지 않으면 문항마다 의미 검색 준비를
+            # 기다리다 키워드 검색만으로 답해 측정값이 실제 사용과 달라진다.
+            runtime.start_warmup()
+            deadline = time.monotonic() + SEARCH_WARMUP_WAIT_S
+            while not runtime.embedding.query_ready and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if not runtime.embedding.query_ready:
+                print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
             try:

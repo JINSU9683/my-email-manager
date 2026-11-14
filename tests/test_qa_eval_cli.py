@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -42,8 +43,11 @@ def test_cli_writes_report_and_prints_summary(eval_store, monkeypatch, capsys, t
         def close(self):
             pass
 
-        def bind_tokenizer(self):
-            pass
+        embedding = SimpleNamespace(query_ready=True)
+        warmed = False
+
+        def start_warmup(self):
+            type(self).warmed = True
 
     monkeypatch.setattr(search_runtime, "SearchRuntime", Runtime)
     monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: runner)
@@ -67,6 +71,7 @@ def test_cli_writes_report_and_prints_summary(eval_store, monkeypatch, capsys, t
     output = capsys.readouterr().out
     assert "출처 정확도" in output and "모름 비율" in output and "평균 시간" in output
     assert "독립 합성 질문" not in output
+    assert Runtime.warmed  # 평가 전에 검색 모델을 미리 불러 둔다
     assert json.loads(report.read_text(encoding="utf-8"))["turns"][0]["outcome"] == "unknown"
     assert persistence.get_eval(eval_store.writer)["questions"] == 1
     assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
