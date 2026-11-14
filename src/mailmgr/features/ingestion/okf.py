@@ -115,9 +115,12 @@ def _size(n: int | None) -> str:
     return f"{n}B"
 
 
+_LINK_NOTE = re.compile(r" \(https?://[^\s<>()\"']+\)", re.I)  # 정규화가 붙인 `글자 (주소)`의 주소
+
+
 def _clean_md(text: str) -> str:
     """남은 HTML 태그와 외부 링크 주소를 지운다(메일 Markdown 설계 "보안")."""
-    return clean(text)
+    return clean(_LINK_NOTE.sub("", text))
 
 
 def _clean_md_keep_images(text: str) -> str:

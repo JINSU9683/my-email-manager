@@ -78,3 +78,16 @@ def test_ground_truth_normalization_preserves_letters_and_measurement_symbols() 
     from .ground_truth import plain
 
     assert plain("| SiC MOSFET | ± 1.4% |") == "SiC MOSFET ± 1.4%"
+
+
+def test_link_address_is_kept_as_plain_text() -> None:
+    html = (
+        '<p>자료는 <a href="https://files.example/report/w1">보고서 바로가기</a>에 있습니다.</p>'
+        '<p><a href="https://files.example/a">https://files.example/a</a></p>'
+        '<p><a href="mailto:someone@example.com">담당자</a> <a href="javascript:alert(1)">눌러 보기</a></p>'
+    )
+    md = markdown_of(clean(html), lambda _: None)
+    assert "보고서 바로가기 (https://files.example/report/w1)에 있습니다." in md
+    assert md.count("https://files.example/a") == 1
+    assert "mailto:" not in md and "javascript:" not in md
+    assert "](" not in md

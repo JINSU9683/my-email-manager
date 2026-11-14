@@ -16,7 +16,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     parse_header,
     split_text,
 )
-from mailmgr.features.ingestion.normalize import Normalizer
+from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION, Normalizer
 from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
 from mailmgr.features.triage.service import current_state
 
@@ -87,8 +87,8 @@ def test_missing_to_does_not_prevent_linking_an_existing_original(env: tuple) ->
     ).lastrowid
     conn.execute(
         "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
-        " VALUES (?,'plain','동일 본문',4)",
-        (rid,),
+        " VALUES (?,'plain','동일 본문',?)",
+        (rid, NORMALIZER_VERSION),
     )
     blocks = Normalizer(conn, store.blobs, local_tz=UTC)._resolve_quotes(
         parent,

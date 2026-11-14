@@ -57,7 +57,7 @@ from mailmgr.features.ingestion.domain.threads import (
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
 
-NORMALIZER_VERSION = 4  # 4: 필수 머리글·받는 사람 복원과 고아 정리
+NORMALIZER_VERSION = 5  # 5: 본문 링크 주소를 `글자 (주소)`로 남김
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
