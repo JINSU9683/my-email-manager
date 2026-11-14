@@ -180,7 +180,8 @@ def test_triage_reads_owner_addresses_once_per_run(tmp_path: Path) -> None:
     store.writer.set_trace_callback(queries.append)
     runner = JobRunner(store, {TRIAGE: TriageJob(None, batch_size=2)})
     assert runner.run(runner.submit(TRIAGE)) == JobState.DONE
-    owner_queries = [q for q in queries if "SELECT DISTINCT m.sender_address, f.path" in q]
+    # 자동 감지 표시 이름도 읽으므로 주소 뒤의 열 목록에 결합하지 않는다.
+    owner_queries = [q for q in queries if "SELECT DISTINCT m.sender_address" in q]
     assert len(owner_queries) == 1
     store.close()
 

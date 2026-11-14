@@ -13,6 +13,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.config.profile import load_profile
 from mailmgr.core.events import (
     DECISION_ANSWERED,
     MAIL_NORMALIZED,
@@ -35,7 +36,6 @@ from mailmgr.features.triage.domain.rules import (
     Decision,
     MailFacts,
     is_noreply,
-    is_sent_folder,
     llm_decision,
     llm_prompt,
     parse_llm_reply,
@@ -43,6 +43,7 @@ from mailmgr.features.triage.domain.rules import (
     template_key,
 )
 from mailmgr.features.triage.domain.user_rules import UserRule, first_rule, matches, owner_recipient
+from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.user_rules import load_rules, save_sender_rule
 
 TRIAGE = "triage.classify"
@@ -178,7 +179,7 @@ class Triager:
         self.config = config or default_config_store()
         self.conn = conn
         self.classify = classify
-        self._owners: set[str] | None = None
+        self._detected_owners: set[str] | None = None
         self._templates: dict[tuple[str, str], set[int]] | None = None
         self._user_rules: list[UserRule] | None = None
         # 쓰기 트랜잭션 밖에서 미리 받은 LLM 응답: 메일 번호 → (그때의 메일 정보, 저장 함수)
@@ -186,18 +187,10 @@ class Triager:
 
     # --- 사실 읽기 -------------------------------------------------------------------------
     def owners(self) -> set[str]:
-        """사용자 주소: 보낸 편지함 사본의 보낸 사람 주소."""
-        if self._owners is None:
-            self._owners = {
-                str(r[0]).lower()
-                for r in self.conn.execute(
-                    "SELECT DISTINCT m.sender_address, f.path FROM mail m"
-                    " JOIN mail_copy c ON c.mail_id = m.id JOIN folder f ON f.id = c.folder_id"
-                    " WHERE m.sender_address IS NOT NULL"
-                )
-                if is_sent_folder(r[1])
-            }
-        return self._owners
+        """현재 프로필과 보낸 편지함에서 감지한 사용자 주소."""
+        if self._detected_owners is None:
+            self._detected_owners = set(owner_identity(self.conn, self.config).detected_addresses)
+        return self._detected_owners | set(load_profile(self.config).addresses)
 
     def _from_owner(self, mail: sqlite3.Row) -> bool:
         return (mail["sender_address"] or "").lower() in self.owners()

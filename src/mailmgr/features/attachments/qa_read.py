@@ -1,0 +1,16 @@
+"""질문에 쓰는 규칙 추출 텍스트와 장식 이미지의 읽기 경계."""
+
+import sqlite3
+
+
+def image_info(conn: sqlite3.Connection, digest: str) -> tuple[bool, bool]:
+    """(이미지 등록 여부, 장식 여부)."""
+    row = conn.execute("SELECT is_decorative FROM image WHERE blob_hash=?", (digest,)).fetchone()
+    return row is not None, bool(row[0]) if row else False
+
+
+def extracted_text(conn: sqlite3.Connection, digest: str) -> str:
+    row = conn.execute(
+        "SELECT text_md FROM attachment_text WHERE blob_hash=? AND status='done'", (digest,)
+    ).fetchone()
+    return str(row[0]) if row else ""

@@ -97,7 +97,6 @@ class SearchService:
         self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
         self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
 
-    @query_readiness_budget()
     def search(
         self,
         conn: sqlite3.Connection,
@@ -110,7 +109,36 @@ class SearchService:
         rewrite: bool = True,
         rerank: bool = True,
         attachments: bool = True,
+        ready_wait: float = 2.0,
         check_cancel: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with query_readiness_budget(ready_wait):
+            return self._search(
+                conn,
+                question,
+                filters=filters,
+                previous_rewrite=previous_rewrite,
+                page=page,
+                mode=mode,
+                rewrite=rewrite,
+                rerank=rerank,
+                attachments=attachments,
+                check_cancel=check_cancel,
+            )
+
+    def _search(
+        self,
+        conn: sqlite3.Connection,
+        question: str,
+        *,
+        filters: Mapping[str, object] | None,
+        previous_rewrite: Mapping[str, object] | None,
+        page: int,
+        mode: str,
+        rewrite: bool,
+        rerank: bool,
+        attachments: bool,
+        check_cancel: Callable[[], None] | None,
     ) -> dict[str, Any]:
         check = check_cancel or (lambda: None)
         check()

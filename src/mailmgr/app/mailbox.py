@@ -111,7 +111,9 @@ class MailboxQuery:
             where += " AND m.state=?"
             args.append(filters.state)
         if filters.recipient:
-            owner_sql, owner_args = owner_filter(self.conn, "to" if filters.recipient == "to_me" else "cc")
+            owner_sql, owner_args = owner_filter(
+                self.conn, "to" if filters.recipient == "to_me" else "cc", self.config
+            )
             where += " AND " + owner_sql
             args.extend(owner_args)
         boundary = " WHERE (time,id)<(?,?)" if cursor else ""

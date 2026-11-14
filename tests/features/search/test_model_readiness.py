@@ -22,6 +22,49 @@ from model_host_support import SlowKiwiBackend
 from .conftest import FakeEmbedding, add_attachment, add_mail, indexer, run_index
 
 
+@pytest.mark.parametrize("ready_wait,keyword_only", [(2.0, True), (15.0, False)])
+def test_ready_wait_extends_semantic_wait(
+    store: Store, monkeypatch: pytest.MonkeyPatch, ready_wait: float, keyword_only: bool
+) -> None:
+    from mailmgr.core.embedding import readiness
+
+    with store.batch() as conn:
+        add_mail(conn, 1, body="프로젝트 예산 검토 결과와 일정을 확인하고 의견을 보내 주세요.")
+    run_index(indexer(store, FakeEmbedding())[0])
+    now = [100.0]
+    monkeypatch.setattr(readiness, "monotonic", lambda: now[0])
+
+    class SlowEmbedding(FakeEmbedding):
+        def encode_query(self, text: str) -> list[float]:
+            if readiness.query_readiness_remaining() < 5:
+                raise EmbeddingNotReady()
+            now[0] += 5
+            return super().encode_query(text)
+
+    result = SearchService(SlowEmbedding()).search(
+        store.writer, "예산", rewrite=False, rerank=False, ready_wait=ready_wait
+    )
+    assert bool(result["skipped"].get("vector")) is keyword_only
+    assert result["mail_ids"] == [1]
+
+
+def test_search_tab_wait_unchanged(store: Store) -> None:
+    from mailmgr.core.embedding.readiness import query_readiness_remaining
+
+    with store.batch() as conn:
+        add_mail(conn, 1, body="프로젝트 예산 검토 결과와 일정을 확인하고 의견을 보내 주세요.")
+    run_index(indexer(store, FakeEmbedding())[0])
+    waits = []
+
+    class WarmingEmbedding(FakeEmbedding):
+        def encode_query(self, text: str) -> list[float]:
+            waits.append(query_readiness_remaining())
+            raise EmbeddingNotReady()
+
+    result = SearchService(WarmingEmbedding()).search(store.writer, "예산", rewrite=False)
+    assert result["skipped"]["vector"] and 0 <= waits[0] <= 2
+
+
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("mode", ["hybrid", "vector"])
 def test_slow_kiwi_and_embedding_share_search_readiness_budget(
