@@ -160,6 +160,62 @@ def test_context_only_explains_last_week_when_requested(question: str, last_week
     assert ("지난주" in context) is last_week
 
 
+@pytest.mark.parametrize(
+    ("today", "question", "expected"),
+    [
+        # 주는 월~일. 오늘 2026-06-03(수).
+        (date(2026, 6, 3), "이번 주 B샘플 납품 일정", "2026-06-01~2026-06-07"),
+        (date(2026, 6, 3), "이번주 일정", "2026-06-01~2026-06-07"),
+        (date(2026, 6, 3), "금주 일정", "2026-06-01~2026-06-07"),
+        (date(2026, 6, 3), "this week schedule", "2026-06-01~2026-06-07"),
+        (date(2026, 6, 7), "이번 주 일정", "2026-06-01~2026-06-07"),
+        (date(2026, 6, 3), "다음 주 회의", "2026-06-08~2026-06-14"),
+        (date(2026, 6, 3), "next week meeting", "2026-06-08~2026-06-14"),
+        # 달의 N째 주: 그 달 첫 목요일이 든 주가 첫째 주. 2026-04-01은 수요일.
+        (date(2026, 11, 14), "4월 둘째 주 냉각수 시험", "2026-04-06~2026-04-12"),
+        (date(2026, 11, 14), "4월 첫째주 시험", "2026-03-30~2026-04-05"),
+        (date(2026, 11, 14), "4월 2주차 시험", "2026-04-06~2026-04-12"),
+        (date(2026, 11, 14), "6월 첫째 주 NVH 이슈", "2026-06-01~2026-06-07"),
+        # 2026-05-01은 금요일: 첫 목요일 5/7이 든 주가 첫째 주.
+        (date(2026, 11, 14), "5월 첫째 주 행사", "2026-05-04~2026-05-10"),
+        (date(2026, 11, 14), "4월 마지막 주 보고", "2026-04-27~2026-05-03"),
+        (date(2026, 11, 14), "2025년 4월 둘째 주", "2025-04-07~2025-04-13"),
+    ],
+)
+def test_context_states_computed_week_ranges(today: date, question: str, expected: str) -> None:
+    assert expected in rewrite_context(today, question)
+
+
+def test_week_rule_is_in_the_default_prompt() -> None:
+    prompt = default_stages()["query_rewrite"].system_prompt or ""
+    assert "월요일" in prompt and "일요일" in prompt and "목요일" in prompt
+
+
+@pytest.mark.parametrize(
+    ("today", "question", "expected"),
+    [
+        (date(2026, 6, 3), "이번 주 B샘플 납품 일정", ("2026-06-01", "2026-06-07")),
+        (date(2026, 11, 14), "4월 둘째 주 냉각수 유량별 온도 상승 시험", ("2026-04-06", "2026-04-12")),
+        (date(2026, 6, 3), "다음 주 박지훈 회의", ("2026-06-08", "2026-06-14")),
+    ],
+)
+def test_single_week_question_corrects_contradicting_model_dates(
+    today: date, question: str, expected: tuple[str, str]
+) -> None:
+    response = {"query": "q", "filters": {"from": "2026-04-13", "to": "2026-04-19", "people": ["박지훈"]}}
+    assert parse_rewrite(response, question, today=today).filters == Filters(*expected, ("박지훈",))
+
+
+@pytest.mark.parametrize(
+    "question", ["이번 주와 다음 주 일정 비교", "4월 둘째 주부터 셋째 주까지", "이번 주 월요일 회의"]
+)
+def test_ambiguous_week_questions_keep_model_dates(question: str) -> None:
+    response = {"filters": {"from": "2026-04-13", "to": "2026-04-19"}}
+    assert parse_rewrite(response, question, today=date(2026, 6, 3)).filters == Filters(
+        "2026-04-13", "2026-04-19"
+    )
+
+
 def test_rrf_weights_and_deduplication() -> None:
     result = dict(rrf([([1, 1, 2], 1.0), ([2, 3], 0.7)], SearchTuning(rrf_k=60)))
     assert result[1] == pytest.approx(1 / 61)

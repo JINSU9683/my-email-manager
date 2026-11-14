@@ -47,7 +47,21 @@ _PERIOD_EXPRESSION = re.compile(
     r"|years?|quarters?|recent(?:ly)?|last|this|next|since|until|before|after|ago)\b",
     re.I,
 )
-_LAST_WEEK_EXPRESSION = re.compile(r"지난\s*주|\blast\s+week\b", re.I)
+# 주는 월요일~일요일. 모델마다 "이번 주", "둘째 주"를 다르게 잘라 코드가 계산한 기간을 문맥으로 준다.
+# 지명(전주)·다른 뜻(차주)과 겹치는 말과 "주말"은 넣지 않는다.
+_RELATIVE_WEEK = re.compile(r"(지난|이번|다음)\s*주(?!\s*말)|금주|\b(last|this|next)\s+week\b", re.I)
+_WEEK_OFFSETS = {"지난": -1, "last": -1, "이번": 0, "this": 0, "금주": 0, "다음": 1, "next": 1}
+_WEEK_LABELS = {-1: "지난주", 0: "이번 주", 1: "다음 주"}
+_MONTH_WEEK = re.compile(
+    r"(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(첫|둘|셋|넷|다섯|마지막|[1-5])\s*(?:번)?\s*(?:째)?\s*주(?:\s*차)?(?!\s*말)"
+)
+_ORDINALS = {"첫": 1, "둘": 2, "셋": 3, "넷": 4, "다섯": 5}
+# 계산한 주 하나 말고 다른 기간 단서가 남으면 모델 해석을 보존한다.
+_OTHER_PERIOD = re.compile(
+    r"이번|다음|지난|금주|비교|대비|이후|이전|부터|까지|\d|요일|주말"
+    r"|\b(this|next|last|after|before|since|until|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.I,
+)
 
 
 def _text(value: object, maximum: int = MAX_QUERY_LENGTH) -> str:
@@ -120,34 +134,56 @@ def parse_rewrite(
     parsed_filters = parse_filters(filters) if isinstance(filters, Mapping) else Filters()
     if not _PERIOD_EXPRESSION.search(original):
         parsed_filters = Filters(people=parsed_filters.people)
-    # 모델이 명시한 달력 주와 모순되는 날짜를 돌려주는 경우만 바로잡는다.
-    # 여러 기간을 비교하거나 범위를 확장하는 질문은 모델 해석을 보존한다.
-    if (
-        today is not None
-        and isinstance(raw.get("filters"), Mapping)
-        and _LAST_WEEK_EXPRESSION.search(original)
-        and not re.search(
-            r"이번|다음|지난\s*달|비교|대비|이후|이전|부터|까지|\d+\s*(월|일)|\d{4}[-./]|[월화수목금토일]요일"
-            r"|\b(this|next|after|before|since|until|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
-            original,
-            re.I,
-        )
-    ):
-        start, end = _last_week(today)
-        parsed_filters = Filters(start, end, parsed_filters.people)
+    # 질문이 달력 주 하나만 말하는데 모델이 다른 날짜를 돌려주면 계산한 주로 바로잡는다.
+    # 여러 기간을 비교하거나 범위를 확장·좁히는 질문은 모델 해석을 보존한다.
+    if today is not None and isinstance(raw.get("filters"), Mapping):
+        weeks = {(start, end) for _, start, end in _weeks(today, original)}
+        rest = _MONTH_WEEK.sub(" ", _RELATIVE_WEEK.sub(" ", original))
+        if len(weeks) == 1 and not _OTHER_PERIOD.search(rest):
+            start, end = weeks.pop()
+            parsed_filters = Filters(start, end, parsed_filters.people)
     return Rewrite(query, cleaned[:MAX_VARIANTS], parsed_filters)
 
 
-def _last_week(today: date) -> tuple[str, str]:
-    monday = today - timedelta(days=today.weekday())
-    return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
+def _monday(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def _week(monday: date) -> tuple[str, str]:
+    return monday.isoformat(), (monday + timedelta(days=6)).isoformat()
+
+
+def _month_week(year: int, month: int, nth: int | None) -> date | None:
+    """달의 N째 주 월요일. 그 달 첫 목요일이 든 주가 첫째 주, 마지막 목요일이 든 주가 마지막 주다."""
+    if not 1 <= month <= 12:
+        return None
+    first = date(year, month, 1)
+    if nth is None:
+        last = date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1)
+        return _monday(last - timedelta(days=(last.weekday() - 3) % 7))
+    monday = _monday(first + timedelta(days=(3 - first.weekday()) % 7)) + timedelta(weeks=nth - 1)
+    return monday if (monday + timedelta(days=3)).month == month else None
+
+
+def _weeks(today: date, original: str) -> list[tuple[str, str, str]]:
+    """질문에 나온 달력 주를 (이름, 시작, 끝)으로 계산한다."""
+    found: list[tuple[str, str, str]] = []
+    for m in _RELATIVE_WEEK.finditer(original):
+        offset = _WEEK_OFFSETS[(m.group(1) or m.group(2) or m.group(0)).lower()]
+        found.append((_WEEK_LABELS[offset], *_week(_monday(today) + timedelta(weeks=offset))))
+    for m in _MONTH_WEEK.finditer(original):
+        year, month, raw_nth = int(m.group(1) or today.year), int(m.group(2)), m.group(3)
+        nth = None if raw_nth == "마지막" else _ORDINALS.get(raw_nth) or int(raw_nth)
+        monday = _month_week(year, month, nth)
+        if monday is not None:
+            found.append((re.sub(r"\s+", " ", m.group(0)).strip(), *_week(monday)))
+    return found
 
 
 def rewrite_context(today: date, original: str) -> str:
     context = f"오늘 {today.isoformat()}."
-    if _LAST_WEEK_EXPRESSION.search(original):
-        last_start, last_end = _last_week(today)
-        context += f" 지난주는 {last_start}~{last_end}이다."
+    for label, start, end in dict.fromkeys(_weeks(today, original)):
+        context += f" {label}는 {start}~{end}이다."
     return context
 
 
