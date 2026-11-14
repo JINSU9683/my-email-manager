@@ -152,6 +152,42 @@ def test_load_qa_file_resolves_sample_ids_and_followups(qa_store, tmp_path):
         evaluation.load_qa_file(path, qa_store.writer)
 
 
+def test_load_qa_file_scores_numeric_expected_values(qa_store, tmp_path):
+    add_mail(qa_store.writer, 1)
+    qa_store.writer.execute("UPDATE mail SET internet_message_id='<numeric@x>' WHERE id=1")
+    path = tmp_path / "numeric.json"
+    path.write_text(
+        json.dumps(
+            [
+                dict(
+                    id="numeric",
+                    type="body",
+                    question="합성 수치는?",
+                    must_contain=["측정", 37, 4.25, 0],
+                    evidence=[dict(message_id="<numeric@x>")],
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = evaluation.load_qa_file(path, qa_store.writer)
+    summary = evaluation.evaluate(loaded, lambda q, h: result("측정 37 4.25 0 [1](#cite-1)"))
+    assert summary["answer_accuracy"] == 1
+    summary = evaluation.evaluate(loaded, lambda q, h: result("측정 37 0 [1](#cite-1)"))
+    assert summary["answer_accuracy"] == 0
+
+
+@pytest.mark.parametrize("value", [True, None, [], {}, "", "  "])
+def test_load_qa_file_rejects_non_numeric_non_text_expected_values(qa_store, tmp_path, value):
+    path = tmp_path / "invalid.json"
+    path.write_text(
+        json.dumps([dict(id="invalid", type="unresolved", question="합성 질문", must_contain=[value])]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="평가"):
+        evaluation.load_qa_file(path, qa_store.writer)
+
+
 def test_eval_run_stores_numbers_only(qa_store, caplog):
     summary = evaluation.evaluate([question()], lambda q, h: result())
     persistence.save_eval(qa_store.writer, summary)

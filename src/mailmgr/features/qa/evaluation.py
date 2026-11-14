@@ -71,7 +71,8 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
                 if not isinstance(question, str) or not 1 <= len(question.strip()) <= 2000:
                     raise ValueError
                 if must is not None and (
-                    not isinstance(must, list) or not all(isinstance(s, str) and s.strip() for s in must)
+                    not isinstance(must, list)
+                    or not all(type(s) in (str, int, float) and str(s).strip() for s in must)
                 ):
                     raise ValueError
                 answers = []
@@ -85,7 +86,11 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
                 if not answers and kind != "unresolved":
                     raise ValueError
                 turns.append(
-                    QuestionTurn(question, tuple(dict.fromkeys(answers)), tuple(must) if must else None)
+                    QuestionTurn(
+                        question,
+                        tuple(dict.fromkeys(answers)),
+                        tuple(str(s) for s in must) if must else None,
+                    )
                 )
             questions.append(Question(qid, kind, tuple(turns)))
         return questions
