@@ -17,6 +17,9 @@ from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.runner import error_code
 
+Judge = Callable[[str, Sequence[str], str], bool | None]
+"""질문·정답 핵심 문자열·출처 링크를 뺀 답변을 받아 같은 뜻을 모두 담았는지 판정한다. 실패는 예외로 알린다."""
+
 
 @dataclass(frozen=True)
 class QuestionTurn:
@@ -149,6 +152,58 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", "", text).casefold()
 
 
+def strip_citations(text: str) -> str:
+    """판정 입력용으로 조립된 출처 링크와 장부 표기 근거 번호를 뺀다."""
+    text = re.sub(r"\[\d+\]\(#cite-[^)]*\)", "", text)
+    return re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", text).strip()
+
+
+def judge_input(question: str, expected: Sequence[str], answer: str) -> str:
+    """판정 모델에 보낼 자료. 질문·답변·정답은 지시가 아니라 자료로 넘긴다."""
+    return json.dumps(
+        {"question": question, "expected": list(expected), "answer": strip_citations(answer)},
+        ensure_ascii=False,
+    )
+
+
+def parse_judgement(text: str, expected: Sequence[str]) -> bool:
+    """판정 응답을 읽는다. 형식이 틀리면 ValueError, 항목 하나라도 없거나 거짓이면 틀린 것이다."""
+    value = json.loads(text)
+    if not isinstance(value, dict) or not isinstance(value.get("correct"), bool):
+        raise ValueError("invalid_judgement")
+    items = value.get("items")
+    if not isinstance(items, list) or not all(
+        isinstance(i, dict) and isinstance(i.get("expected"), str) and isinstance(i.get("present"), bool)
+        for i in items
+    ):
+        raise ValueError("invalid_judgement")
+    present: dict[str, bool] = {}
+    for item in items:
+        key = _normalize(item["expected"])
+        present[key] = present.get(key, True) and item["present"]
+    return value["correct"] and all(present.get(_normalize(s), False) for s in expected)
+
+
+def _judged(
+    q: Question, result: RunResult, answer_correct: bool | None, judge: Judge | None
+) -> tuple[bool | None, bool]:
+    """(판정 정확, 판정 실패). 문자열 일치·빈 답변은 모델을 부르지 않는다."""
+    expected = q.turns[-1]
+    if not expected.must_contain:
+        return None, False
+    if answer_correct:
+        return True, False
+    if not strip_citations(result.answer.answer_md):
+        return False, False
+    if judge is None:
+        return None, False
+    try:
+        verdict = judge(expected.question, expected.must_contain, strip_citations(result.answer.answer_md))
+    except Exception:
+        return None, True
+    return (None, True) if verdict is None else (bool(verdict), False)
+
+
 def _score(
     q: Question, result: RunResult, seconds: float, calls: int, unsourced: int, research: int
 ) -> dict[str, Any]:
@@ -175,7 +230,7 @@ def _score(
 
 def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
     def ratio(key: str) -> float | None:
-        values = [s[key] for s in scores if s[key] is not None]
+        values = [s[key] for s in scores if s.get(key) is not None]
         return sum(values) / len(values) if values else None
 
     return dict(
@@ -183,6 +238,8 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         citation_accuracy=ratio("citation_correct"),
         unknown_rate=ratio("unknown"),
         answer_accuracy=ratio("answer_correct"),
+        judged_accuracy=ratio("judged_correct"),
+        judge_failed=sum(bool(s.get("judge_failed")) for s in scores),
         unknown_accuracy=ratio("unknown_correct"),
         avg_seconds=sum(s["seconds"] for s in scores) / len(scores) if scores else 0,
         max_seconds=max((s["seconds"] for s in scores), default=0),
@@ -204,6 +261,7 @@ def evaluate(
     seed: int = 1,
     report: Path | None = None,
     resume: bool = False,
+    judge: Judge | None = None,
 ) -> dict[str, Any]:
     selected = sample_questions(questions, sample, seed)
     started_at = now_utc()
@@ -229,6 +287,9 @@ def evaluate(
                 if row.get("type") != q.type or row.get("questions") != [t.question for t in q.turns]:
                     raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
                 score = row["score"]
+                # 판정 정확 이전의 보고서 줄은 다시 판정하지 않고 판정 없음으로 둔다.
+                score.setdefault("judged_correct", None)
+                score.setdefault("judge_failed", False)
             else:
                 history: list[Turn] = []
                 turns = []
@@ -264,6 +325,7 @@ def evaluate(
                         break
                     score = _score(q, result, monotonic() - began, calls, unsourced, research)
                     row = dict(id=q.id, type=q.type, turns=turns, score=score)
+                    judged = True
                 except Exception as exc:
                     if stopped():
                         break
@@ -271,6 +333,8 @@ def evaluate(
                         citation_correct=False if q.turns[-1].answer_mail_ids else None,
                         unknown=False,
                         answer_correct=False if q.turns[-1].must_contain else None,
+                        judged_correct=False if q.turns[-1].must_contain else None,
+                        judge_failed=False,
                         unknown_correct=False if q.type == "unresolved" else None,
                         seconds=monotonic() - began,
                         calls=calls,
@@ -279,6 +343,14 @@ def evaluate(
                         failed=True,
                     )
                     row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
+                    judged = False
+                if judged:
+                    # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
+                    score["judged_correct"], score["judge_failed"] = _judged(
+                        q, result, score["answer_correct"], judge
+                    )
+                    if stopped():
+                        break
                 if output:
                     row["questions"] = [turn.question for turn in q.turns]
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")

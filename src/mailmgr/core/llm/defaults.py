@@ -69,6 +69,18 @@ def default_stages() -> dict[str, StageConfig]:
             max_tokens=4096,
             num_ctx=32768,
         ),
+        StageConfig(
+            "qa_eval_judge",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("qa_eval_judge"),
+            max_tokens=512,
+            num_ctx=8192,
+            timeout=30,
+            retries=1,
+            thinking=False,
+            response_format="json",
+        ),
     ]
     for name, tokens, timeout in (
         ("qa_main", 2048, 60),

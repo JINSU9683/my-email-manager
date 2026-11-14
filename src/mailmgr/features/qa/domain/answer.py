@@ -176,7 +176,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         # 안내 줄: 출처 없는 짧은 한 줄 문단 뒤에 (빈 줄을 건너) 목록이나 표가 오면 그 단위에 종속시킨다.
         lead = (
             not item
-            and len(stripped) <= 60
+            and len(stripped) <= 120
             and stripped.endswith((":", "：", ".", "。"))
             and not _MARKER.search(line)
         )

@@ -113,6 +113,17 @@ def test_lead_in_before_list_after_blank_line_is_kept(lead: str) -> None:
     assert lead not in compose(draft, ledger, keep=()).answer_md
 
 
+def test_lead_in_length_limit_is_120_chars() -> None:
+    ledger = _two_mail_ledger()
+    kept = "가" * 99 + ":"
+    draft = parse_draft(f"{kept}\n\n- 표본 수: 30 [1]\n- 평균: 3.2 V [2]", known=ledger.numbers)
+    assert len(kept) == 100 and draft.unsourced == ()
+    assert kept in compose(draft, ledger).answer_md
+    long = "나" * 129 + ":"
+    draft = parse_draft(f"{long}\n\n- 표본 수: 30 [1]\n- 평균: 3.2 V [2]", known=ledger.numbers)
+    assert len(long) == 130 and draft.unsourced == (long,)
+
+
 def test_lead_in_before_table_is_kept() -> None:
     ledger = _two_mail_ledger()
     markdown = (

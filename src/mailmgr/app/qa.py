@@ -1,6 +1,9 @@
 """질문 러너의 조립. 기능 모듈은 이곳에서만 서로 연결한다."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from langchain_core.messages import HumanMessage
 
 from mailmgr.app.config import Settings
 from mailmgr.app.qa_llm import QaLlm
@@ -8,8 +11,10 @@ from mailmgr.app.qa_read import QaReader
 from mailmgr.app.qa_search import QaSearch
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import ConfigStore
+from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
 from mailmgr.core.store import Store
+from mailmgr.features.qa import evaluation
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import QaRunner
 
@@ -36,3 +41,31 @@ def build_runner(
         return Deps(read, search, llm)
 
     return QaRunner(settings.data_dir, deps, config=selected_config, activity=activity)
+
+
+JUDGE_STAGE = "qa_eval_judge"
+
+
+def build_judge(data_dir: Path, config: ConfigStore, lease: GpuLease | None = None) -> evaluation.Judge:
+    """답변 평가의 판정 호출. 질문 러너와 같은 경로(분리 호출·짧은 실행 기록 저장·GPU 임대)를 쓴다."""
+    gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=config)
+
+    def judge(question: str, expected: Sequence[str], answer: str) -> bool:
+        def validate(text: str) -> object:
+            return evaluation.parse_judgement(text, expected)
+
+        # 문항마다 짧게 연결해 평가 스레드와 다른 연결을 공유하지 않는다.
+        store = Store(data_dir, config=config)
+        try:
+            result = QaLlm(store, gateway, lease).call(
+                JUDGE_STAGE,
+                [HumanMessage(evaluation.judge_input(question, expected, answer))],
+                validate=validate,
+            )
+        finally:
+            store.close()
+        if result.status != "done":
+            raise RuntimeError("judge_not_done")
+        return evaluation.parse_judgement(result.text, expected)
+
+    return judge

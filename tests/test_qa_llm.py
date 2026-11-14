@@ -193,3 +193,48 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
     finally:
         runner.close()
         store.close()
+
+
+def test_app_judge_uses_gateway_records_run_without_content(tmp_path, monkeypatch, caplog):
+    from mailmgr.app import qa as assembly
+
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    replies = [
+        '{"items":[{"expected":"3 dB","present":true}],"correct":true}',
+        '{"items":[{"expected":"3 dB","present":false}],"correct":true}',
+        "형식 아님",
+        "형식 아님",
+    ]
+    seen = []
+
+    class JudgeChat(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(messages)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(replies.pop(0)))])
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: JudgeChat(),
+        config=store.config,
+    )
+    monkeypatch.setattr(assembly, "LlmGateway", lambda *args, **kwargs: gateway)
+    lease = Lease()
+    judge = assembly.build_judge(store.data_dir, store.config, lease)
+    try:
+        assert judge("비밀질문", ["3 dB"], "감쇠는 3dB") is True
+        assert lease.models == ["gemma4:e4b"]
+        assert "비밀질문" in seen[0][-1].content and "감쇠는 3dB" in seen[0][-1].content
+        assert judge("비밀질문", ["3 dB"], "감쇠는 4dB") is False
+        with pytest.raises(Exception):  # noqa: B017 — 재시도 뒤에도 형식이 틀리면 판정 실패
+            judge("비밀질문", ["3 dB"], "답")
+        rows = [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")]
+        assert {r["stage"] for r in rows} == {"qa_eval_judge"} and len(rows) == 4
+        text = json.dumps(rows, ensure_ascii=False) + caplog.text
+        assert "비밀질문" not in text and "3 dB" not in text and "감쇠" not in text
+    finally:
+        store.close()

@@ -324,3 +324,159 @@ def test_timeout_of_one_question_does_not_stop_next_question(qa_store):
         assert not runner.busy()
     finally:
         runner.close()
+
+
+class FakeJudge:
+    def __init__(self, *verdicts):
+        self.verdicts = list(verdicts)
+        self.calls = []
+
+    def __call__(self, question, expected, answer):
+        self.calls.append((question, tuple(expected), answer))
+        verdict = self.verdicts.pop(0)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+
+def test_judged_accuracy_uses_judge_only_when_string_match_fails():
+    judge = FakeJudge(True, False)
+    questions = [question("a", must=("3 dB",)), question("b", must=("2.2Ω",)), question("c", must=("4%",))]
+    replies = iter(
+        [result("감쇠는 3 dB [1](#cite-1)"), result("저항은 2.2 ohm [1](#cite-1)"), result("5% [1]")]
+    )
+    summary = evaluation.evaluate(questions, lambda q, h: next(replies), judge=judge)
+    # 문자열 일치로 맞은 첫 문항은 부르지 않고, 출처 링크를 뺀 답변을 넘긴다.
+    assert judge.calls == [("합성 질문", ("2.2Ω",), "저항은 2.2 ohm"), ("합성 질문", ("4%",), "5%")]
+    assert [d["judged_correct"] for d in summary["details"]] == [True, True, False]
+    assert summary["judged_accuracy"] == pytest.approx(2 / 3)
+    assert summary["answer_accuracy"] == pytest.approx(1 / 3)
+    assert summary["judge_failed"] == 0
+    assert summary["by_type"]["body"]["judged_accuracy"] == pytest.approx(2 / 3)
+
+
+def test_judge_not_called_for_empty_or_failed_answer():
+    judge = FakeJudge()
+
+    def run(q, h):
+        if q == "실패":
+            raise RuntimeError("실패")
+        return result("", (), "unknown")
+
+    questions = [
+        question("empty", must=("값",)),
+        evaluation.Question("fail", "body", (evaluation.QuestionTurn("실패", (1,), ("값",)),)),
+        question("none", "unresolved", ()),
+    ]
+    summary = evaluation.evaluate(questions, run, judge=judge)
+    assert judge.calls == []
+    assert [d["judged_correct"] for d in summary["details"]] == [False, False, None]
+    assert summary["judged_accuracy"] == 0 and summary["judge_failed"] == 0
+
+
+def test_judge_failure_excluded_from_denominator_and_counted():
+    judge = FakeJudge(RuntimeError("비밀 판정 오류"), True)
+    questions = [question("a", must=("x",)), question("b", must=("y",))]
+    summary = evaluation.evaluate(questions, lambda q, h: result("다른 표기 [1](#cite-1)"), judge=judge)
+    assert [d["judged_correct"] for d in summary["details"]] == [None, True]
+    assert summary["judged_accuracy"] == 1 and summary["judge_failed"] == 1
+    assert summary["by_type"]["body"]["judge_failed"] == 1
+    assert "비밀" not in str(summary)
+
+
+def test_judge_inconsistent_items_means_incorrect():
+    expected = ("3 dB", "2026-05-06")
+    both = [{"expected": "3 dB", "present": True}, {"expected": "2026-05-06", "present": True}]
+    assert evaluation.parse_judgement(json.dumps({"items": both, "correct": True}), expected) is True
+    assert evaluation.parse_judgement(json.dumps({"items": both, "correct": False}), expected) is False
+    one_false = [both[0], {"expected": "2026-05-06", "present": False}]
+    assert evaluation.parse_judgement(json.dumps({"items": one_false, "correct": True}), expected) is False
+    assert evaluation.parse_judgement(json.dumps({"items": both[:1], "correct": True}), expected) is False
+    # 표기만 다른 항목 이름은 같은 항목으로 본다.
+    spaced = [{"expected": "3dB", "present": True}, both[1]]
+    assert evaluation.parse_judgement(json.dumps({"items": spaced, "correct": True}), expected) is True
+    for bad in (
+        "아님",
+        "[]",
+        '{"items":[],"correct":"yes"}',
+        '{"correct":true}',
+        '{"items":[1],"correct":true}',
+    ):
+        with pytest.raises(ValueError):
+            evaluation.parse_judgement(bad, expected)
+
+
+def test_judge_input_removes_citations_and_keeps_data_separate():
+    payload = json.loads(evaluation.judge_input("질문", ["값"], "답 [1](#cite-1-0) 그리고 [2, 3]."))
+    assert payload == {"question": "질문", "expected": ["값"], "answer": "답  그리고 ."}
+
+
+def test_without_judge_judged_is_none():
+    questions = [question("a", must=("x",)), question("b", must=("다른",)), question("c", must=("값",))]
+    replies = iter([result("x [1](#cite-1)"), result("표기 차이 [1](#cite-1)"), result("", (), "unknown")])
+    summary = evaluation.evaluate(questions, lambda q, h: next(replies))
+    assert [d["judged_correct"] for d in summary["details"]] == [True, None, False]
+    assert summary["judged_accuracy"] == 0.5 and summary["judge_failed"] == 0
+
+
+def test_resume_with_old_report_rows_without_judged_field(tmp_path):
+    report = tmp_path / "old.jsonl"
+    evaluation.evaluate([question("a", must=("다른",))], lambda q, h: result(), report=report)
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        row["score"].pop("judged_correct")
+        row["score"].pop("judge_failed")
+    report.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    judge = FakeJudge(True)
+    summary = evaluation.evaluate(
+        [question("a", must=("다른",)), question("b", must=("다른",))],
+        lambda q, h: result("표기 [1](#cite-1)"),
+        report=report,
+        resume=True,
+        judge=judge,
+    )
+    assert len(judge.calls) == 1  # 이전 줄은 다시 판정하지 않는다
+    assert [d["judged_correct"] for d in summary["details"]] == [None, True]
+    assert summary["judged_accuracy"] == 1 and summary["judge_failed"] == 0
+    last = json.loads(report.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["score"]["judged_correct"] is True
+
+
+def test_followup_judges_second_turn():
+    judge = FakeJudge(True)
+
+    def run(q, history):
+        return result("첫 답 [1](#cite-1)") if not history else result("Second 표기 [1](#cite-1)", (2,))
+
+    q = evaluation.Question(
+        "follow",
+        "followup",
+        (
+            evaluation.QuestionTurn("첫 질문", (1,), ("틀린 기대",)),
+            evaluation.QuestionTurn("그 메일은?", (2,), ("둘째 값",)),
+        ),
+    )
+    summary = evaluation.evaluate([q], run, judge=judge)
+    assert judge.calls == [("그 메일은?", ("둘째 값",), "Second 표기")]
+    assert summary["judged_accuracy"] == 1 and summary["answer_accuracy"] == 0
+
+
+def test_eval_run_stores_judged_accuracy_and_failures(qa_store):
+    columns = {r[1] for r in qa_store.writer.execute("PRAGMA table_info(qa_eval_run)")}
+    assert {"judged_accuracy", "judge_failed"} <= columns
+    judge = FakeJudge(RuntimeError("실패"), True)
+    summary = evaluation.evaluate(
+        [question("a", must=("x",)), question("b", must=("y",))],
+        lambda q, h: result("다름 [1](#cite-1)"),
+        judge=judge,
+    )
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert saved["judged_accuracy"] == 1 and saved["judge_failed"] == 1
+    assert "합성 질문" not in json.dumps(saved, ensure_ascii=False)
+    assert evaluation.summarize(saved["details"])["judge_failed"] == 1
+    # 판정 정확 이전에 저장된 details도 다시 집계할 수 있다.
+    old = [
+        {k: v for k, v in d.items() if k not in {"judged_correct", "judge_failed"}} for d in saved["details"]
+    ]
+    assert evaluation.summarize(old)["judged_accuracy"] is None

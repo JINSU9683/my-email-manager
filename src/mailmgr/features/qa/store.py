@@ -316,6 +316,8 @@ def save_eval(conn: sqlite3.Connection, result: Mapping[str, object]) -> int:
         "unknown_accuracy",
         "avg_seconds",
         "avg_calls",
+        "judged_accuracy",
+        "judge_failed",
     )
     if not _numeric(dict((key, result.get(key)) for key in metrics)) or not all(
         _numeric(result.get(key, {} if key == "by_type" else [])) for key in ("by_type", "details")
@@ -323,13 +325,13 @@ def save_eval(conn: sqlite3.Connection, result: Mapping[str, object]) -> int:
         raise ValueError("invalid_eval")
     cur = conn.execute(
         "INSERT INTO qa_eval_run(started_at,finished_at,settings,questions,citation_accuracy,unknown_rate,"
-        "answer_accuracy,unknown_accuracy,avg_seconds,avg_calls,by_type,details)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "answer_accuracy,unknown_accuracy,avg_seconds,avg_calls,judged_accuracy,judge_failed,by_type,details)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             result.get("started_at", now_utc()),
             result.get("finished_at", now_utc()),
             _json(result.get("settings", {})),
-            *(result.get(k, 0 if k == "questions" else None) for k in metrics),
+            *(result.get(k, 0 if k in {"questions", "judge_failed"} else None) for k in metrics),
             _json(result.get("by_type", {})),
             _json(result.get("details", [])),
         ),

@@ -42,6 +42,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "mail_interpretation",
             "query_rewrite",
             "eval_question",
+            "qa_eval_judge",
             "qa_main",
             "qa_evidence",
             "qa_reader",
@@ -50,8 +51,16 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "qa_compact",
         }
         assert all(row["system_prompt"] for row in stages.values())
-        assert all(
-            row["group"] == ("agent" if name.startswith("qa_") else "general") for name, row in stages.items()
+        agent = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact"}
+        assert all(row["group"] == ("agent" if name in agent else "general") for name, row in stages.items())
+        # 답변 판정은 평가용 일반 단계다. 에이전트 묶음은 여섯 단계 그대로다.
+        judge = stages["qa_eval_judge"]
+        assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 6
+        assert (judge["endpoint"], judge["model"], judge["max_tokens"], judge["num_ctx"]) == (
+            "ollama",
+            "gemma4:e4b",
+            512,
+            8192,
         )
         assert stages["qa_main"]["tool_mode"] == "native"
         assert client.put("/api/llm/stages/qa_main", json={"tool_mode": "json"}).json()["tool_mode"] == "json"

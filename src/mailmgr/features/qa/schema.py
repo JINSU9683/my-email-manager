@@ -78,4 +78,13 @@ BEGIN
 END;
 """,
     ),
+    # 판정 정확: 로컬 모델 판정 비율과 판정 호출 실패 건수(숫자만).
+    Migration(
+        "qa",
+        2,
+        """
+ALTER TABLE qa_eval_run ADD COLUMN judged_accuracy REAL;
+ALTER TABLE qa_eval_run ADD COLUMN judge_failed INTEGER NOT NULL DEFAULT 0;
+""",
+    ),
 ]

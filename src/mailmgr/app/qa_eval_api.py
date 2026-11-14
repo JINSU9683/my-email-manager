@@ -31,7 +31,11 @@ class EvaluationInput(BaseModel):
         return self
 
 
-def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunner]) -> APIRouter:
+def make_router(
+    get_store: Callable[[], Store],
+    get_runner: Callable[[], QaRunner],
+    get_judge: Callable[[], evaluation.Judge | None] = lambda: None,
+) -> APIRouter:
     router = APIRouter(prefix="/api/qa/eval")
     guard = RLock()
     cancel = Event()
@@ -91,6 +95,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
                         seed=body.seed,
                         report=body.report,
                         resume=body.resume,
+                        judge=get_judge(),
                     )
                     store = Store(source.data_dir, config=source.config)
                     try:

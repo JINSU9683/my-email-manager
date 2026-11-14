@@ -139,7 +139,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import build_runner
+    from mailmgr.app.qa import build_judge, build_runner
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -185,6 +185,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                         seed=args.seed,
                         report=args.report,
                         resume=args.resume,
+                        judge=build_judge(settings.data_dir, store.config, runtime.lease),
                     )
             except KeyboardInterrupt:
                 runner.stop_evaluation()
@@ -200,7 +201,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 f"평가 {result['questions']}문항 · 출처 정확도 {percentage(result['citation_accuracy'])} · "
                 f"모름 비율 {percentage(result['unknown_rate'])} · 평균 시간 {result['avg_seconds']:.2f}초"
             )
+            judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
             print(
+                f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
                 f"답변 정확 {percentage(result['answer_accuracy'])} · "
                 f"모름 정확 {percentage(result['unknown_accuracy'])} · "
                 f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
