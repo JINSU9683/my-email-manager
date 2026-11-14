@@ -316,13 +316,13 @@ def test_ellipsis_pieces_in_order():
 
 **단계**
 
-- [ ] 시험 작성·실패 확인
-- [ ] 도구 정의와 실행기(결과 글 형식, 표지, 3,000자 상한)
-- [ ] 그래프(`prepare`·`agent`·`tools`·`finalize`·`verify`·`compose`), 교정 메시지, 한도와 마무리
-- [ ] 대화 요약과 실행 중 문맥 줄이기
-- [ ] 러너(스레드, 진행 단계, 중지, 다시 시도, 재시작 처리, 오류 코드, 활동 알림), 상세 기록
-- [ ] `app/qa_llm.py`(분리 호출·실행 기록 저장·GPU 임대), `app/qa.py`
-- [ ] 프롬프트 다듬기, 검증 명령 통과 후 커밋
+- [x] 시험 작성·실패 확인
+- [x] 도구 정의와 실행기(결과 글 형식, 표지, 3,000자 상한)
+- [x] 그래프(`prepare`·`agent`·`tools`·`finalize`·`verify`·`compose`), 교정 메시지, 한도와 마무리
+- [x] 대화 요약과 실행 중 문맥 줄이기
+- [x] 러너(스레드, 진행 단계, 중지, 다시 시도, 재시작 처리, 오류 코드, 활동 알림), 상세 기록
+- [x] `app/qa_llm.py`(분리 호출·실행 기록 저장·GPU 임대), `app/qa.py`
+- [x] 프롬프트 다듬기, 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -445,3 +445,4 @@ def test_ellipsis_pieces_in_order():
 - 2026-11-14: T2 병합(`fbc7cc1`, 작업 커밋 `fca9c18`·`7ca2d16`). 워커 전체 pytest 1165 passed·89 skipped. 물결 1(T1~T5)을 모두 합친 통합 브랜치에서 조정자가 전체 pytest(종료 코드 0), ruff, lint-imports, mypy를 다시 돌려 통과. OKF 심볼릭 링크 탈출 시험은 Windows 링크 생성 권한이 없어 건너뛴다. T6 시작.
 - 2026-11-14: T6 질문에 답함. OKF 문서는 길 찾기로만 쓰고 근거로 등록하지 않는다(설계 문서 반영). 끝난 워커 T1~T5의 터미널·worktree·작업 브랜치를 정리했다.
 - 2026-11-14: T6 병합(`56bb7a3`, 작업 커밋 `8d91b48`). 워커 전체 pytest 1295 passed·104 skipped, 로컬 모델(gemma4:e4b) 옵트인 시험 3개 통과. 병합 뒤 조정자가 qa·core 시험, ruff, lint-imports, mypy를 다시 돌려 통과. `langgraph>=1.2,<2` 추가. T7 시작.
+- 2026-11-14: T7 병합(`c4d7a51`, 작업 커밋 `58311c6`·`5d856ef`·`52147a4`). codex 사용 한도로 한 번 멈췄다가 같은 워커로 이어서 끝냈다. 워커 전체 pytest 1342 passed·106 skipped, 로컬 모델(gemma4:e4b) 표준·JSON 방식 전체 실행 2개 통과. 병합 뒤 조정자가 qa·core·`tests/test_qa_llm.py`, ruff, lint-imports, mypy를 다시 돌려 통과. 계획의 시험 이름 일부는 합쳐졌다(`test_errors_map_to_code_without_message`, `test_app_runner_assembly_privacy_and_trace` 등). T8·T9 시작.
