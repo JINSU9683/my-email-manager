@@ -98,6 +98,7 @@ STAGE_LABELS = {
     "query_rewrite": "질의 변환",
     "eval_question": "평가 질문",
     "qa_eval_judge": "답변 판정",
+    "qa_image": "이미지에 묻기",
     "qa_main": "메인 에이전트",
     "qa_evidence": "근거 찾기",
     "qa_reader": "읽기·탐색",

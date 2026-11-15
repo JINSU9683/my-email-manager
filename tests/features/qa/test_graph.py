@@ -221,3 +221,17 @@ def test_grace_timeout_fails_turn():
     deps = setup(tool("submit_answer", answer="", not_found=[]), after_call=lambda: clock.__setitem__(0, 81))
     with pytest.raises(TimeoutError, match="timeout"):
         run("질문", deps=deps, budget=budget)
+
+
+def test_trace_omits_image_bytes():
+    from langchain_core.messages import HumanMessage
+
+    from mailmgr.features.qa.graph import ObservedLlm
+
+    events = []
+    observed = ObservedLlm(setup(LlmResult("빨간색", 1, "fake", "fake")).llm, events.append)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    observed.call("qa_image", [HumanMessage(content=[{"type": "text", "text": "색은?"}, image])])
+    content = events[0]["messages"][0]["content"]
+    assert content[0] == {"type": "text", "text": "색은?"}
+    assert "base64" not in json.dumps(events, ensure_ascii=False)

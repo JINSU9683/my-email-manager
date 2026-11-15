@@ -158,3 +158,24 @@ def test_verify_input_carries_table_header_and_file_name():
     sent = deps.llm.calls[0][1][-1].content
     assert '"table_header": "| 항목 | 이전 기준 | 새 기준 |"' in sent
     assert '"file": "기준표.xlsx"' in sent
+
+
+def test_verify_input_marks_image_answer_with_question():
+    import json
+    from dataclasses import replace
+
+    from mailmgr.features.qa.ports import FileRef
+
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    mail = deps.read.mails[1]
+    deps.read.mails[1] = replace(mail, files=(FileRef("h1", 3, "그래프.png", "image", True, None),))
+    ledger = Ledger()
+    n = ledger.add_image_answer(1, "h1", "가장 높은 막대는 빨간색이다.", question="가장 높은 막대의 색은?")
+    assert n == 1
+    assert check(deps, "가장 높은 막대는 빨간색입니다. [1]", ledger) == (0,)
+    sent = json.loads(deps.llm.calls[0][1][-1].content.split("\n", 1)[1])
+    evidence = sent["units"][0]["evidence"][0]
+    assert evidence["kind"] == "image_answer"
+    assert evidence["question"] == "가장 높은 막대의 색은?"
+    assert evidence["text"] == "가장 높은 막대는 빨간색이다."
+    assert evidence["file"] == "그래프.png"

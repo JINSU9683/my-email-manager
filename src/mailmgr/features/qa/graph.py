@@ -45,6 +45,19 @@ class _State(TypedDict):
     result: RunResult | None
 
 
+def _without_images(message: dict[str, Any]) -> dict[str, Any]:
+    """상세 기록에 이미지 바이트(base64)를 쓰지 않는다. 이미지 자리만 남긴다."""
+    content = message.get("content")
+    if isinstance(content, list):
+        message["content"] = [
+            {"type": "image_url", "image_url": {"url": "(이미지 생략)"}}
+            if isinstance(part, dict) and part.get("type") == "image_url"
+            else part
+            for part in content
+        ]
+    return message
+
+
 class ObservedLlm:
     """서브 에이전트 호출까지 센다. 내용 기록은 옵트인 콜백에만 전달한다."""
 
@@ -59,7 +72,7 @@ class ObservedLlm:
         details = dict(
             kind="model",
             stage=stage,
-            messages=[m.model_dump() for m in messages],
+            messages=[_without_images(m.model_dump()) for m in messages],
             tools=[t.native() for t in kwargs.get("tools") or ()],
         )
         try:

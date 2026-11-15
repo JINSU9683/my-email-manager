@@ -76,6 +76,30 @@ def test_runs_saved_in_short_transactions_and_local_ollama_uses_gpu_lease(tmp_pa
     store.close()
 
 
+def test_image_message_passes_through_fit_unchanged(tmp_path):
+    """qa_image의 글+이미지 목록 내용은 입력 맞추기에서 글자 수만 세고 그대로 보낸다."""
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    sent = []
+
+    class Seen(Chat):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            sent.append(messages)
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Seen(callback=lambda: None),
+        config=store.config,
+    )
+    url = "data:image/png;base64," + "A" * 200_000  # 문맥 글자 한도보다 큰 이미지 데이터
+    content = [{"type": "text", "text": "색은?"}, {"type": "image_url", "image_url": {"url": url}}]
+    result = QaLlm(store, gateway).call("qa_image", [HumanMessage(content=content)], time_left=5)
+    assert result.text == "완료"
+    assert sent[0][-1].content == content
+    store.close()
+
+
 def test_failed_call_records_commit_before_error_is_raised(tmp_path):
     store = open_store(tmp_path / "data", tmp_path / "config")
 

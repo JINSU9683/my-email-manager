@@ -114,6 +114,42 @@ def test_mail_text_has_new_body_recipients_files(qa_store: Store) -> None:
     assert "그림 안 글자" in (reader(qa_store).file_text(1, "b" * 64) or "")
 
 
+def _png(color: str) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_content_images_body_first_without_decorative_and_png_only_for_target(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1)
+    add_mail(conn, 2, state="excluded")
+    add_file(conn, 1)
+    body, decorative, attached = (qa_store.blobs.put(_png(c)) for c in ("red", "blue", "green"))
+    conn.execute(
+        "INSERT INTO attachment(mail_id,ordinal,filename,mime,blob_hash,method)"
+        " VALUES (1,1,'그림.png','image/png',?,'file')",
+        (attached,),
+    )
+    for seq, digest in ((0, body), (1, decorative)):
+        conn.execute("INSERT INTO body_image VALUES (1,?,?,'cid')", (seq, digest))
+    for digest, flag in ((body, 0), (decorative, 1), (attached, 0)):
+        conn.execute("INSERT INTO image VALUES (?,'ok',4,4,?)", (digest, flag))
+    conn.execute("INSERT INTO body_image VALUES (2,0,?,'cid')", (body,))
+    port = reader(qa_store)
+    assert [f.blob_hash for f in port.content_images(1)] == [body, attached]
+    assert port.content_images(2) == [] and port.content_images(999) == []
+    png = port.image_png(1, attached)
+    assert png is not None and png.startswith(b"\x89PNG")
+    assert port.image_png(1, decorative) is None
+    assert port.image_png(1, "a" * 64) is None  # 이미지가 아닌 첨부
+    assert port.image_png(2, body) is None  # 대상이 아닌 메일
+
+
 def test_file_text_requires_ownership(qa_store: Store) -> None:
     add_mail(qa_store.writer, 1)
     add_mail(qa_store.writer, 2)

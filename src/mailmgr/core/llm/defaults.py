@@ -81,6 +81,17 @@ def default_stages() -> dict[str, StageConfig]:
             thinking=False,
             response_format="json",
         ),
+        StageConfig(
+            "qa_image",
+            "ollama",
+            "qwen3-vl:8b-instruct",
+            system_prompt=package_prompt("qa_image"),
+            max_tokens=256,
+            num_ctx=8192,
+            timeout=60,
+            retries=1,
+            thinking=False,
+        ),
     ]
     for name, tokens, timeout in (
         ("qa_main", 2048, 60),

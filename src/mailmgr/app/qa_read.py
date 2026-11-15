@@ -10,6 +10,8 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Protocol
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.store import BlobStore
+from mailmgr.core.store.db import BLOB_DIR
 from mailmgr.features.attachments.qa_read import extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.qa_read import (
@@ -22,6 +24,7 @@ from mailmgr.features.ingestion.qa_read import (
     recipients,
     replied_after,
 )
+from mailmgr.features.interpretation.adapters.images import to_png
 from mailmgr.features.interpretation.qa_read import file_interpretation, summary
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
@@ -224,6 +227,20 @@ class QaReader:
         if image:
             return "\n".join(part for part in (description, interpreted) if part)
         return extracted_text(self.conn, blob_hash) or interpreted or description
+
+    def content_images(self, mail_id: int) -> list[FileRef]:
+        if not self.rows([mail_id]):
+            return []
+        return [f for f in self._files(mail_id) if f.kind == "image"]
+
+    def image_png(self, mail_id: int, blob_hash: str) -> bytes | None:
+        if not any(f.blob_hash == blob_hash for f in self.content_images(mail_id)):
+            return None
+        try:
+            return to_png(BlobStore(self.data_dir / BLOB_DIR).read(blob_hash))
+        except (OSError, ValueError):
+            # 원본이 없거나 그림으로 열리지 않으면 이 이미지만 확인하지 못한다.
+            return None
 
     def unreplied_candidates(self, *, days: int = 30, limit: int = 60) -> list[UnrepliedCandidate]:
         identity = self.identity()

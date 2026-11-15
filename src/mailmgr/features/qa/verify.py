@@ -45,7 +45,12 @@ def _evidence(evidence: Evidence, deps: Deps, names: dict[int, dict[str, str]]) 
             rows=[row_header(r) for r in deps.read.rows(evidence.mail_ids)],
         )
     result: dict[str, object] = dict(kind=evidence.kind, header=evidence.header)
-    if evidence.kind == "passage":
+    if evidence.kind == "passage" and evidence.part == "image_answer":
+        # 원문이 아니라 이미지 모델의 답이다. 질문과 함께 보내 근거 확인이 그 성격을 알고 판단하게 한다.
+        result.update(kind="image_answer", question=evidence.question, text=evidence.text)
+        if name := _file_name(evidence, deps, names):
+            result["file"] = name
+    elif evidence.kind == "passage":
         result["text"] = evidence.text
         if evidence.table_header:
             result["table_header"] = evidence.table_header

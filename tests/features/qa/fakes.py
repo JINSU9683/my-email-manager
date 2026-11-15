@@ -105,6 +105,16 @@ class FakeRead:
             return self.files.get((mail_id, blob_hash))
         return None
 
+    def content_images(self, mail_id):
+        mail = self.mails.get(mail_id)
+        return [f for f in mail.files if f.kind == "image"] if mail else []
+
+    def image_png(self, mail_id, blob_hash):
+        self.png_calls = [*getattr(self, "png_calls", []), (mail_id, blob_hash)]
+        if any(f.blob_hash == blob_hash for f in self.content_images(mail_id)):
+            return b"\x89PNG" + blob_hash.encode()
+        return None
+
     def okf_read(self, path):
         return self.docs.get(path)
 

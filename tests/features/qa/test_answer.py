@@ -219,3 +219,15 @@ def test_outcome_answered_partial_unknown() -> None:
     assert compose(draft, ledger, not_found=("가격",)).outcome == "partial"
     assert compose(draft, ledger, keep=()).outcome == "unknown"
     assert compose(parse_draft("출처 없음", known={1}), ledger).outcome == "unknown"
+
+
+def test_image_answer_excerpt_keeps_part_and_label() -> None:
+    ledger = Ledger()
+    assert ledger.add_image_answer(1, "h1", "  ", question="색은?") is None
+    n = ledger.add_image_answer(1, "h1", "빨간색이다.", question="색은?", header={"mail_id": 1})
+    image = ledger.add_image(1, "h1", "그래프")
+    answer = compose(parse_draft(f"막대는 빨간색입니다. [{n}]\n\n![그래프](img:{image})", known={n}), ledger)
+    excerpt = answer.citations[0].excerpts[0]
+    assert (excerpt.owner_kind, excerpt.part, excerpt.blob_hash) == ("image", "image_answer", "h1")
+    assert excerpt.text == "빨간색이다." and excerpt.fallback == "이미지 확인: 빨간색이다."
+    assert "/api/mails/1/images/h1" in answer.answer_md

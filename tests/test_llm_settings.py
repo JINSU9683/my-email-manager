@@ -43,6 +43,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "query_rewrite",
             "eval_question",
             "qa_eval_judge",
+            "qa_image",
             "qa_main",
             "qa_evidence",
             "qa_reader",
@@ -60,6 +61,15 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "ollama",
             "gemma4:e4b",
             512,
+            8192,
+        )
+        # 이미지에 묻기는 이미지 모델을 쓰는 일반 단계다. 응답은 글이다.
+        image = stages["qa_image"]
+        assert image["group"] == "general"
+        assert (image["endpoint"], image["model"], image["max_tokens"], image["num_ctx"]) == (
+            "ollama",
+            "qwen3-vl:8b-instruct",
+            256,
             8192,
         )
         assert stages["qa_main"]["tool_mode"] == "native"

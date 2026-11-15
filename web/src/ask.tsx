@@ -6,7 +6,9 @@ import { ViewerContent } from './viewer.tsx'
 import './ask.css'
 
 type Mail = { mail_id: number; gone: boolean; subject?: string; sender_name?: string | null; sender_address?: string | null; date?: string | null; summary?: string | null; has_attachment?: boolean }
-type Excerpt = { seq?: number; text: string; fallback: string; attachment_id: number | null; blob_hash: string | null }
+type Excerpt = { seq?: number; text: string; fallback: string; part?: string; attachment_id: number | null; blob_hash: string | null }
+// 이미지 모델의 답은 원문 글이 아니므로 뷰어 글 강조를 하지 않는다.
+const imageAnswer = (excerpt?: Excerpt) => excerpt?.part === 'image_answer'
 type Citation = { number: number; kind: string; mail: Mail | null; excerpts: Excerpt[]; query: { label?: string; count?: number; conditions?: Record<string, unknown>; mailbox_filter?: Record<string, string | string[] | number | boolean> | null; mails: Mail[] } | null }
 type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; [key: string]: unknown }
 type Process = { nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
@@ -15,7 +17,7 @@ type Conversation = { id: number; title: string; turns: Turn[] }
 type Title = { id: number; title: string; running: boolean }
 type Selection = { turnId: number; number: number; mail: Mail | null; excerpt?: Excerpt }
 const STAGES: Record<string, string> = { prepare: '질문 준비 중', agent: '질문 검토 중', tools: '근거 찾는 중', fallback: '찾은 근거 정리 중', verify: '근거 확인 중', finalize: '답변 정리 중', qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약' }
-const TOOLS: Record<string, string> = { find_evidence: '근거 찾기', explore: '읽기·탐색', search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '첨부 읽기', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회', list_unreplied: '미회신 목록 조회', find_attachment: '첨부 파일로 메일 찾기', get_thread: '스레드 읽기', read_thread: '스레드 읽기', read_wiki: '위키 읽기', research: '다시 검색', submit_answer: '답변 작성' }
+const TOOLS: Record<string, string> = { find_evidence: '근거 찾기', explore: '읽기·탐색', search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '첨부 읽기', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회', list_unreplied: '미회신 목록 조회', find_attachment: '첨부 파일로 메일 찾기', ask_image: '이미지에 묻기', get_thread: '스레드 읽기', read_thread: '스레드 읽기', read_wiki: '위키 읽기', research: '다시 검색', submit_answer: '답변 작성' }
 const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.' }
 const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음' }
@@ -219,7 +221,7 @@ export function AskView() {
   }
   const excerpt = selection?.excerpt
   const selectedMail = selection?.mail && !selection.mail.gone ? selection.mail : null
-  const viewerHref = selectedMail ? `/mail/${selectedMail.mail_id}${excerpt?.attachment_id ? `/attachment/${excerpt.attachment_id}` : ''}#${new URLSearchParams({ find: excerpt?.text ?? '', ...(excerpt?.fallback ? { fallback: excerpt.fallback } : {}), ...(excerpt?.blob_hash ? { file: excerpt.blob_hash } : {}) })}` : ''
+  const viewerHref = selectedMail ? `/mail/${selectedMail.mail_id}${excerpt?.attachment_id ? `/attachment/${excerpt.attachment_id}` : ''}#${new URLSearchParams({ ...(imageAnswer(excerpt) ? {} : { find: excerpt?.text ?? '', ...(excerpt?.fallback ? { fallback: excerpt.fallback } : {}) }), ...(excerpt?.blob_hash ? { file: excerpt.blob_hash } : {}) })}` : ''
 
   return <section className={`qa-screen qa-mobile-${mobile}${mobileViewer ? ' qa-mobile-viewer' : ''}`} aria-label="질문 대화">
     <div className="qa-toolbar"><button type="button" ref={opener} onClick={() => setSidebar(true)}>☰ 이전 대화</button>{traceEnabled && <span className="hint">상세 기록 켜짐</span>}</div>
@@ -244,8 +246,9 @@ export function AskView() {
           {mails(citation).map(mail => mail.gone ? <p className="qa-gone" key={mail.mail_id}>출처 {citation.number}: 더 이상 접근할 수 없는 출처</p> : <button type="button" key={mail.mail_id} className={`qa-mail-row${selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id ? ' selected' : ''}`} aria-label={`출처 ${citation.number}: ${mail.subject || '(제목 없음)'}`} aria-pressed={selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id} onClick={() => select(selectedTurn, citation, mail)}>
             <MailListContent sender={mail.sender_name || mail.sender_address || '(보낸 사람 없음)'} senderTitle={[mail.sender_name, mail.sender_address].filter(Boolean).join(' · ')} subject={mail.subject ?? null} date={mail.date ?? null} preview={`[${citation.number}] ${mail.summary || citation.excerpts[0]?.fallback || ''}`} fallback={!mail.summary} hasAttachments={mail.has_attachment} />
           </button>)}
+          {citation.mail && !citation.mail.gone && citation.excerpts.filter(imageAnswer).map(e => <figure className="qa-image-answer" key={e.seq}><img src={`/api/mails/${citation.mail?.mail_id}/images/${e.blob_hash}`} alt="" /><figcaption>이미지 확인: {e.text}</figcaption></figure>)}
         </div>)}</div></section>
-        <section className="qa-viewer" aria-label="출처 메일"><div className="qa-viewer-toolbar"><button type="button" className="qa-back" onClick={() => setMobileViewer(false)}>← 출처 목록</button>{selectedMail && <a href={viewerHref} target="_blank" rel="noreferrer">새 창에서 열기</a>}</div><div className="qa-viewer-scroll">{selectedMail ? <ViewerContent key={selectedMail.mail_id} mailId={selectedMail.mail_id} embedded highlight={excerpt ? { text: excerpt.text, fallback: excerpt.fallback, attachmentId: excerpt.attachment_id, blobHash: excerpt.blob_hash } : undefined} onSelect={mid => setSelection(current => current && ({ ...current, mail: { mail_id: mid, gone: false }, excerpt: undefined }))} /> : <p className="muted">목록에서 메일을 선택하면 여기에서 읽을 수 있습니다.</p>}</div></section>
+        <section className="qa-viewer" aria-label="출처 메일"><div className="qa-viewer-toolbar"><button type="button" className="qa-back" onClick={() => setMobileViewer(false)}>← 출처 목록</button>{selectedMail && <a href={viewerHref} target="_blank" rel="noreferrer">새 창에서 열기</a>}</div><div className="qa-viewer-scroll">{selectedMail ? <ViewerContent key={selectedMail.mail_id} mailId={selectedMail.mail_id} embedded highlight={excerpt ? (imageAnswer(excerpt) ? { text: '', fallback: '', attachmentId: excerpt.attachment_id, blobHash: excerpt.blob_hash } : { text: excerpt.text, fallback: excerpt.fallback, attachmentId: excerpt.attachment_id, blobHash: excerpt.blob_hash }) : undefined} onSelect={mid => setSelection(current => current && ({ ...current, mail: { mail_id: mid, gone: false }, excerpt: undefined }))} /> : <p className="muted">목록에서 메일을 선택하면 여기에서 읽을 수 있습니다.</p>}</div></section>
       </section>
     </div>
     <dialog className="qa-drawer" ref={drawer} aria-label="이전 대화" onCancel={e => { e.preventDefault(); closeSidebar() }} onClose={() => { setSidebar(false); opener.current?.focus() }} onClick={e => { if (e.target === e.currentTarget) { const rect = e.currentTarget.getBoundingClientRect(); if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) closeSidebar() } }}>

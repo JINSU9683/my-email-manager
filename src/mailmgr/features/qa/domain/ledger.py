@@ -27,6 +27,7 @@ class Evidence:
     mailbox_filter: dict[str, object] | None = None
     label: str = ""
     table_header: str | None = None  # 근거 확인 문맥. 저장하지 않는다.
+    question: str = ""  # 이미지 답의 질문. 근거 확인 문맥이며 저장하지 않는다.
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,41 @@ class Ledger:
             attachment_id,
             blob_hash,
             table_header=table_header(source, excerpt),
+        )
+        return number
+
+    def add_image_answer(
+        self,
+        mail_id: int,
+        blob_hash: str,
+        answer: str,
+        *,
+        question: str,
+        header: Mapping[str, object] | None = None,
+        attachment_id: int | None = None,
+    ) -> int | None:
+        """이미지 모델의 답을 근거 문장으로 등록한다.
+
+        원문 대조를 하지 않는 유일한 경로다. 답 자체가 출처이므로 원문 일치 검사 대신
+        part=image_answer로 표시하고, 근거 확인이 이미지 모델의 답임을 알고 판단하게 한다.
+        빈 답은 등록하지 않는다.
+        """
+        text = answer.strip()
+        if not text:
+            return None
+        number = len(self._evidence) + 1
+        self._evidence[number] = Evidence(
+            number,
+            "passage",
+            mail_id,
+            dict(header or {}),
+            text,
+            ("이미지 확인: " + text)[:200],
+            "image",
+            "image_answer",
+            attachment_id,
+            blob_hash,
+            question=question,
         )
         return number
 
