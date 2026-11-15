@@ -209,3 +209,25 @@ def test_attachment_filter_maps_to_same_mailbox_set(
     assert result.status_code == 200
     assert {r["mail_id"] for r in result.json()["items"]} == expected
     assert {r.mail_id for r in port.list_mails(query)} == expected
+
+
+def test_mails_with_attachment_matches_name_and_same_content(qa_store: Store) -> None:
+    conn = qa_store.writer
+    for mid, day in ((1, "03"), (2, "01"), (3, "02"), (4, "04")):
+        add_mail(conn, mid, date=f"2026-11-{day}T00:00:00Z", state="excluded" if mid == 4 else "indexed")
+    attach = (
+        "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method,is_inline)"
+        " VALUES (?,?,?,?,'file',?)"
+    )
+    conn.execute(attach, (1, 0, "DR 회의록_v1.docx", "a" * 64, 0))
+    conn.execute(attach, (2, 0, "이름바꾼파일.docx", "a" * 64, 0))  # 같은 내용, 다른 이름
+    conn.execute(attach, (3, 0, "dr회의록_V1.DOCX", "b" * 64, 1))  # 본문 이미지는 뺀다
+    conn.execute(attach, (4, 0, "DR 회의록_v1.docx", "a" * 64, 0))  # 대상이 아닌 메일
+    port = reader(qa_store)
+    found = port.mails_with_attachment("dr 회의록_V1")
+    assert [(r.mail_id, names) for r, names in found] == [
+        (2, ("이름바꾼파일.docx",)),
+        (1, ("DR 회의록_v1.docx",)),
+    ]
+    assert [r.mail_id for r, _ in port.mails_with_attachment("회의록", newest_first=True)] == [1, 2]
+    assert port.mails_with_attachment("100%_") == []

@@ -39,6 +39,8 @@ def test_hundred_mail_thread_result_is_capped_with_remainder_count():
         ("count_mails", {"state": "excluded"}),
         ("explore", {"task": "x", "mail_id": True}),
         ("list_mails", {"order": "bad"}),
+        ("find_attachment", {"name": ""}),
+        ("find_attachment", {"name": "x", "order": "bad"}),
         ("find_evidence", {"query": "x", "in_attachments": "no"}),
     ],
 )
@@ -48,3 +50,15 @@ def test_invalid_arguments_never_reach_ports(name, args):
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool(name, **args))
     assert "올바르지" in text
     assert not ledger.numbers and not deps.search.calls
+
+
+def test_find_attachment_registers_query_with_matched_files():
+    deps = setup()
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_attachment", name="보고서"))
+    assert "첨부: 보고서.docx" in text
+    query = ledger.get(1)
+    assert query.kind == "query" and query.tool == "find_attachment"
+    assert query.conditions == {"name": "보고서", "order": "oldest", "matched_files": ["보고서.docx"]}
+    assert query.mail_ids == (1,)
+    assert deps.read.attachment_calls == [("보고서", False, 20)]

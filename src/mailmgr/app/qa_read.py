@@ -13,6 +13,7 @@ from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.features.attachments.qa_read import extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.qa_read import (
+    attachment_matches,
     body,
     files,
     has_auto_marker,
@@ -116,6 +117,13 @@ class QaReader:
             if rows := self._select("m.id=?", (mid,)):
                 result.append(self._row(rows[0]))
         return result
+
+    def mails_with_attachment(
+        self, name: str, *, newest_first: bool = False, limit: int = 20
+    ) -> list[tuple[MailRow, tuple[str, ...]]]:
+        matches = attachment_matches(self.conn, name)
+        rows = sorted(self.rows(list(matches)), key=lambda r: (r.date or "", r.mail_id), reverse=newest_first)
+        return [(r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))]]
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
         initial = self.rows([mail_id])

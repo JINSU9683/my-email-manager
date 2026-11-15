@@ -1,6 +1,8 @@
 """질문 조립에 제공하는 원본층·정규화층의 읽기 함수."""
 
+import re
 import sqlite3
+import unicodedata
 
 from mailmgr.features.ingestion.mailbox import mailbox_body
 
@@ -30,6 +32,28 @@ def recipients(conn: sqlite3.Connection, mid: int) -> tuple[tuple[str, str | Non
             (mid,),
         )
     )
+
+
+def attachment_matches(conn: sqlite3.Connection, name: str) -> dict[int, list[str]]:
+    """{메일 번호: 맞은 첨부 이름}. 본문 이미지는 빼고, 이름이 맞은 첨부와 내용이 같은 첨부도 더한다."""
+    key = "".join(unicodedata.normalize("NFC", name).casefold().split())
+    if not key:
+        return {}
+    pattern = "%" + re.sub(r"([!%_])", r"!\1", key) + "%"
+    rows = conn.execute(
+        "WITH hit AS (SELECT blob_hash FROM attachment WHERE is_inline=0 AND blob_hash IS NOT NULL"
+        " AND REPLACE(LOWER(filename),' ','') LIKE ? ESCAPE '!')"
+        " SELECT mail_id,filename FROM attachment WHERE is_inline=0"
+        " AND (REPLACE(LOWER(filename),' ','') LIKE ? ESCAPE '!' OR blob_hash IN (SELECT blob_hash FROM hit))"
+        " ORDER BY mail_id,ordinal",
+        (pattern, pattern),
+    )
+    result: dict[int, list[str]] = {}
+    for mid, filename in rows:
+        names = result.setdefault(int(mid), [])
+        if filename and filename not in names:
+            names.append(str(filename))
+    return result
 
 
 def files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, int | None, str | None, bool]]:

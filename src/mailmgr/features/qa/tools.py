@@ -80,6 +80,16 @@ MAIN_TOOLS = (
     ),
     _spec("get_thread", "스레드를 보낸 순서로 조회한다", {"mail_id": _MAIL}, "mail_id"),
     _spec(
+        "find_attachment",
+        "파일 이름 일부로 그 파일(같은 내용 포함)이 첨부된 메일을 보낸 순서로 찾는다",
+        {
+            "name": {"type": "string", "minLength": 1, "maxLength": 200},
+            "order": {"type": "string", "enum": ["oldest", "newest"], "default": "oldest"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+        },
+        "name",
+    ),
+    _spec(
         "list_unreplied",
         "나에게 온 미회신 문의를 조회한다",
         {
@@ -154,12 +164,15 @@ class Executor:
         lines.append(f"다시 검색 사용: {self.ledger.research_used}")
         return bounded("\n".join(lines))
 
-    def _rows(self, rows: list[MailRow], query_number: int) -> str:
+    def _rows(
+        self, rows: list[MailRow], query_number: int, files: list[tuple[str, ...]] | None = None
+    ) -> str:
         headers = []
         summaries = []
-        for row in rows:
+        for i, row in enumerate(rows):
             n = self.ledger.add_meta(row.mail_id, row_header(row))
-            headers.append(f"[{n}] " + json.dumps(row_header(row), ensure_ascii=False))
+            attached = f" 첨부: {', '.join(files[i][:5])}" if files and files[i] else ""
+            headers.append(f"[{n}] " + json.dumps(row_header(row), ensure_ascii=False) + attached)
             summaries.append((row.summary or "")[:300])
         prefix = f"조회 조건 [{query_number}], {len(rows)}통\n"
         lines = [h + (f" 요약(안내용): {s}" if s else "") for h, s in zip(headers, summaries, strict=True)]
@@ -196,6 +209,22 @@ class Executor:
                 if result.evidence
                 else bounded("내 주소가 없습니다")
             )
+        elif call.name == "find_attachment":
+            order = args.get("order", "oldest")
+            found = self.deps.read.mails_with_attachment(
+                args["name"], newest_first=order == "newest", limit=args.get("limit", 20)
+            )
+            matched = list(dict.fromkeys(name for _, names in found for name in names))[:20]
+            conditions = dict(name=args["name"], order=order, matched_files=matched)
+            self.ledger.record_search(dict(tool=call.name, **conditions))
+            n = self.ledger.add_query(
+                call.name,
+                conditions,
+                len(found),
+                mail_ids=[row.mail_id for row, _ in found],
+                label="첨부 파일로 찾은 메일",
+            )
+            text = self._rows([row for row, _ in found], n, [names for _, names in found])
         elif call.name in {"count_mails", "list_mails", "get_thread"}:
             query = MailQuery(
                 date_from=args.get("date_from"),

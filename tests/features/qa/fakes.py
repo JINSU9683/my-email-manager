@@ -33,7 +33,7 @@ def reply(value):
     return LlmResult(json.dumps(value, ensure_ascii=False), 1, "fake", "fake")
 
 
-def tool(name, **args):
+def tool(name, /, **args):
     return ToolCall("c1", name, args)
 
 
@@ -80,6 +80,11 @@ class FakeRead:
         return sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)[
             :limit
         ]
+
+    def mails_with_attachment(self, name, *, newest_first=False, limit=20):
+        self.attachment_calls = [*getattr(self, "attachment_calls", []), (name, newest_first, limit)]
+        rows = sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)
+        return [(r, ("보고서.docx",)) for r in rows[:limit]]
 
     def thread_of(self, mail_id):
         return [m.row for m in self.mails.values()] if mail_id in self.mails else []
