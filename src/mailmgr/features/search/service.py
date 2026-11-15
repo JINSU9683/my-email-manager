@@ -29,7 +29,14 @@ from mailmgr.core.store import now_utc
 from mailmgr.features.search.adapters.kiwi import default_tokenizer
 from mailmgr.features.search.adapters.tokens import model_counter
 from mailmgr.features.search.domain import rules
-from mailmgr.features.search.domain.grams import split_gram_fields
+from mailmgr.features.search.domain.filenames import (
+    filename_input_hash,
+    filename_key,
+    filename_vector_text,
+    name_chunks,
+    spaced_name,
+)
+from mailmgr.features.search.domain.grams import gram_field, split_gram_fields
 from mailmgr.features.search.domain.rules import (
     TokenCounter,
     clean_text,
@@ -80,13 +87,42 @@ def indexing_cleanup() -> tuple[str, tuple[Any, ...]]:
 def clear_index(conn: sqlite3.Connection) -> None:
     """검색 소유 표만 비운다. 호출자의 트랜잭션에 참여한다."""
     conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
+    conn.execute("INSERT INTO filename_fts(filename_fts) VALUES ('delete-all')")
     conn.execute("DELETE FROM job_mail_done WHERE stage=?", (INDEX,))
-    for table in ("chunk_vec", "index_chunk", "index_source", "fts_doc", "search_keyword_rebuild"):
+    for table in (
+        "chunk_vec",
+        "index_chunk",
+        "index_source",
+        "fts_doc",
+        "search_keyword_rebuild",
+        "filename_vec",
+        "filename_index",
+    ):
         conn.execute(f"DELETE FROM {table}")  # noqa: S608 - 고정된 검색 표 목록
 
 
 def _has_raw_input_column(conn: sqlite3.Connection) -> bool:
     return any(row[1] == "raw_input_hash" for row in conn.execute("PRAGMA table_info(index_source)"))
+
+
+def _has_filename_index(conn: sqlite3.Connection) -> bool:
+    """검색 마이그레이션 v7 전 저장소는 이름 색인 없이 색인한다."""
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='filename_index'").fetchone() is not None
+
+
+@dataclass(frozen=True)
+class FilenameTarget:
+    key: str
+    name: str
+    text: str
+    input_hash: str
+
+
+def _checked_vector(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in vector))
+    if len(vector) != DIMENSION or not math.isfinite(norm) or abs(norm - 1) > 0.001:
+        raise ValueError("임베딩은 정규화된 1024차원 유한 벡터여야 한다")
+    return vector
 
 
 class StaleChunk(ValueError):
@@ -492,10 +528,12 @@ class IndexJob:
         # 실행 중 원천은 고정된다. 완료·실패·일시정지 뒤에는 목록을 버린다.
         self._plan: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] | None = None
         self._prepared_vectors: list[list[float]] | None = None
+        self._prepared_names: dict[str, list[float]] | None = None
 
     def finish(self) -> None:
         self._plan = None
         self._prepared_vectors = None
+        self._prepared_names = None
         self.lease.release("embedding")
 
     def sources(
@@ -623,6 +661,17 @@ class IndexJob:
             if source is not None and (old is None or not _matches_index(ctx.conn, source, old["input_hash"]))
         ]
         texts = [text for source in writes for text in source.texts]
+        self._prepared_vectors = self._embed(texts)
+        self._prepared_names = None
+        if len(self._plan) <= self.batch_size and _has_filename_index(ctx.conn):
+            # 마지막 묶음이면 실행 끝에 맞출 첨부 이름 벡터도 쓰기 트랜잭션 밖에서 미리 만든다.
+            fresh = self._filename_changes(ctx.conn)[1]
+            vectors = self._embed([target.text for target in fresh])
+            self._prepared_names = {
+                target.input_hash: vector for target, vector in zip(fresh, vectors, strict=True)
+            }
+
+    def _embed(self, texts: list[str], *, check_stop: bool = True) -> list[list[float]]:
         if texts:
             # 가중치는 GPU 자리를 잡기 전에 CPU로 읽어 둔다. 자리를 잡은 뒤 GPU로 옮기기는 1초 안팎이다.
             self._preload(weights=True)
@@ -630,10 +679,101 @@ class IndexJob:
         vectors: list[list[float]] = []
         for at in range(0, len(texts), self.embed_slice):
             # 멈춤 요청이 있으면 이 묶음의 결과를 쓰지 않고 멈춘다. 재개하면 이 묶음부터 다시 한다.
-            if self.lease.stop_requested():
+            if check_stop and self.lease.stop_requested():
                 raise GpuInterrupted()
             vectors.extend(self.embedding.encode_documents(texts[at : at + self.embed_slice]))
-        self._prepared_vectors = vectors
+        return vectors
+
+    def _filename_targets(self, conn: sqlite3.Connection) -> dict[str, FilenameTarget]:
+        """대상 메일(등재·기록 전용)의 본문 밖 첨부 이름. 같은 키는 가장 앞선 메일의 이름을 쓴다."""
+        states: dict[int, bool] = {}
+        names: dict[str, str] = {}
+        for mid, filename in conn.execute(
+            "SELECT a.mail_id,a.filename FROM attachment a JOIN mail_body b ON b.mail_id=a.mail_id"
+            " WHERE a.is_inline=0 ORDER BY a.mail_id,a.ordinal"
+        ):
+            display = " ".join(str(filename or "").split())
+            key = filename_key(display)
+            if not key or key in names:
+                continue
+            if mid not in states:
+                states[mid] = self.mail_state(conn, int(mid)) in ELIGIBLE
+            if states[mid]:
+                names[key] = display
+        count_batch = getattr(self.embedding, "count_tokens_batch", None)
+        if callable(count_batch) and names:
+            # 원격 어댑터면 이름 한 줄의 토큰 수를 한 번에 세어 최근 결과 캐시를 채운다.
+            count_batch([filename_vector_text(name, lambda _text: 0) for name in names.values()])
+        result: dict[str, FilenameTarget] = {}
+        for key, name in names.items():
+            text = filename_vector_text(name, self.embedding.count_tokens)
+            result[key] = FilenameTarget(key, name, text, filename_input_hash(text))
+        return result
+
+    def _filename_changes(
+        self, conn: sqlite3.Connection
+    ) -> tuple[dict[str, FilenameTarget], list[FilenameTarget], dict[str, sqlite3.Row]]:
+        """(대상, 새로 임베딩할 이름, 기존 행). 입력 지문이 같은 이름은 다시 만들지 않는다."""
+        existing = {str(r["name_key"]): r for r in conn.execute("SELECT * FROM filename_index")}
+        if any(row["embed_model"] != self.embedding.model_name for row in existing.values()):
+            raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
+        targets = self._filename_targets(conn)
+        fresh = [
+            target
+            for key, target in targets.items()
+            if key not in existing or existing[key]["input_hash"] != target.input_hash
+        ]
+        return targets, fresh, existing
+
+    def _sync_filenames(self, conn: sqlite3.Connection) -> None:
+        """대상 이름 집합과 filename_index를 맞춘다. 바뀐 것이 있으면 키워드 표를 다시 채운다."""
+        if not _has_filename_index(conn):
+            return
+        targets, fresh, existing = self._filename_changes(conn)
+        removed = [row for key, row in existing.items() if key not in targets]
+        prepared = self._prepared_names or {}
+        self._prepared_names = None
+        if not fresh and not removed:
+            return
+        missing = [target for target in fresh if target.input_hash not in prepared]
+        if missing:
+            # 준비 단계 뒤에 대상이 바뀐 드문 경우만 여기서 만든다(_write의 대체 경로와 같다).
+            vectors = self._embed([target.text for target in missing], check_stop=False)
+            prepared = {**prepared, **{t.input_hash: v for t, v in zip(missing, vectors, strict=True)}}
+        for row in removed:
+            conn.execute("DELETE FROM filename_vec WHERE filename_id=?", (row["id"],))
+            conn.execute("DELETE FROM filename_index WHERE id=?", (row["id"],))
+        for target in fresh:
+            vector = _checked_vector(prepared[target.input_hash])
+            old = existing.get(target.key)
+            if old is not None:
+                fid = int(old["id"])
+                conn.execute(
+                    "UPDATE filename_index SET name=?,input_hash=?,embed_model=?,indexed_at=? WHERE id=?",
+                    (target.name, target.input_hash, self.embedding.model_name, now_utc(), fid),
+                )
+                conn.execute("DELETE FROM filename_vec WHERE filename_id=?", (fid,))
+            else:
+                inserted = conn.execute(
+                    "INSERT INTO filename_index(name_key,name,input_hash,embed_model,indexed_at)"
+                    " VALUES (?,?,?,?,?)",
+                    (target.key, target.name, target.input_hash, self.embedding.model_name, now_utc()),
+                ).lastrowid
+                fid = int(inserted or 0)
+            conn.execute(
+                "INSERT INTO filename_vec(filename_id, embedding) VALUES (?,?)",
+                (fid, sqlite_vec.serialize_float32(vector)),
+            )
+        # 내용 없는(contentless) FTS는 지울 때 원래 값이 필요하다. 이름 수가 작아 통째로 다시 채운다.
+        conn.execute("INSERT INTO filename_fts(filename_fts) VALUES ('delete-all')")
+        tokenizer = default_tokenizer()
+        for fid, name in conn.execute("SELECT id,name FROM filename_index ORDER BY id").fetchall():
+            spaced = spaced_name(name)
+            words = " ".join(dict.fromkeys([*self.tokenize(spaced).split(), *name_chunks(name)]))
+            conn.execute(
+                "INSERT INTO filename_fts(rowid, words, grams) VALUES (?,?,?)",
+                (fid, words, gram_field(tokenizer.analyze(spaced))),
+            )
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)
@@ -667,6 +807,7 @@ class IndexJob:
         self._prepared_vectors = None
         if not rest:
             self._compact_keywords(ctx.conn)
+            self._sync_filenames(ctx.conn)
             ids = (
                 ctx.params["mail_ids"]
                 if "mail_ids" in ctx.params
@@ -924,10 +1065,7 @@ class IndexJob:
                 ),
             )
         for seq, ((start, end), text) in enumerate(zip(source.spans, source.texts, strict=True)):
-            vector = next(vectors)
-            norm = math.sqrt(sum(v * v for v in vector))
-            if len(vector) != DIMENSION or not math.isfinite(norm) or abs(norm - 1) > 0.001:
-                raise ValueError("임베딩은 정규화된 1024차원 유한 벡터여야 한다")
+            vector = _checked_vector(next(vectors))
             chunk = conn.execute(
                 "INSERT INTO index_chunk(owner_kind,owner_key,seq,part,start,end,token_count,embed_model)"
                 " VALUES (?,?,?,?,?,?,?,?)",

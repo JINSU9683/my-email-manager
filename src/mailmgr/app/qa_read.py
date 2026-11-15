@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Protocol
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.features.attachments.qa_read import extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.qa_read import (
     attachment_matches,
+    attachments_named,
     body,
     files,
     has_auto_marker,
@@ -23,7 +24,16 @@ from mailmgr.features.ingestion.qa_read import (
 )
 from mailmgr.features.interpretation.qa_read import file_interpretation, summary
 from mailmgr.features.qa.domain.unreplied import addressed
-from mailmgr.features.qa.ports import FileRef, Identity, MailQuery, MailRow, MailText, UnrepliedCandidate
+from mailmgr.features.qa.ports import (
+    AttachmentMatches,
+    FileRef,
+    Identity,
+    MailQuery,
+    MailRow,
+    MailText,
+    UnrepliedCandidate,
+)
+from mailmgr.features.search.domain.filenames import filename_key
 from mailmgr.features.triage.domain.rules import is_noreply
 from mailmgr.features.triage.mailbox import mailbox_states, owner_filter, owner_identity
 
@@ -35,11 +45,25 @@ def _boundary(value: str | None, *, end: bool = False) -> str | None:
     return datetime.combine(day, time.min).astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+class FilenameLookup(Protocol):
+    """첨부 이름 색인에서 이름 키를 찾는다. 색인이 없거나 비면 빈 목록이다."""
+
+    def keyword(self, name: str) -> list[str]: ...
+    def similar(self, name: str, *, limit: int = 5) -> list[str]: ...
+
+
 class QaReader:
     """요청 스레드가 소유한 연결을 사용한다. 조회 결과는 캐시하지 않는다."""
 
-    def __init__(self, conn: sqlite3.Connection, data_dir: Path, config: ConfigStore | None = None) -> None:
-        self.conn, self.data_dir = conn, data_dir
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        data_dir: Path,
+        config: ConfigStore | None = None,
+        *,
+        filenames: FilenameLookup | None = None,
+    ) -> None:
+        self.conn, self.data_dir, self.filenames = conn, data_dir, filenames
         self.config = config or default_config_store()
         self.cte = (
             "WITH target AS NOT MATERIALIZED (SELECT i.*,s.state FROM ("  # noqa: S608 - 기능별 고정 SQL
@@ -120,10 +144,33 @@ class QaReader:
 
     def mails_with_attachment(
         self, name: str, *, newest_first: bool = False, limit: int = 20
-    ) -> list[tuple[MailRow, tuple[str, ...]]]:
-        matches = attachment_matches(self.conn, name)
-        rows = sorted(self.rows(list(matches)), key=lambda r: (r.date or "", r.mail_id), reverse=newest_first)
-        return [(r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))]]
+    ) -> AttachmentMatches:
+        """① 부분 일치, ② 없으면 이름 색인 키워드, ③ 그래도 없으면 비슷한 이름 5개(의미 검색 준비 때만)."""
+        tiers: list[tuple[str, Callable[[], dict[int, list[str]]]]] = [
+            ("substring", lambda: attachment_matches(self.conn, name))
+        ]
+        if self.filenames is not None:
+            names = self.filenames
+            tiers += [
+                ("keyword", lambda: self._named(names.keyword(name))),
+                ("similar", lambda: self._named(names.similar(name, limit=5))),
+            ]
+        for match, find in tiers:
+            matches = find()
+            rows = sorted(
+                self.rows(list(matches)), key=lambda r: (r.date or "", r.mail_id), reverse=newest_first
+            )
+            if rows:
+                return AttachmentMatches(
+                    tuple((r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))]), match
+                )
+        return AttachmentMatches()
+
+    def _named(self, keys: Sequence[str]) -> dict[int, list[str]]:
+        wanted = set(keys)
+        return (
+            attachments_named(self.conn, lambda filename: filename_key(filename) in wanted) if wanted else {}
+        )
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
         initial = self.rows([mail_id])

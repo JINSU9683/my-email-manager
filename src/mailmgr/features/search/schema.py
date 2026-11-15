@@ -110,4 +110,23 @@ DELETE FROM fts_doc;
 INSERT OR IGNORE INTO search_keyword_rebuild VALUES (1);
 """,
     ),
+    Migration(
+        "search",
+        7,
+        # 첨부 이름만 따로 색인한다. 본문·첨부 조각의 chunk_vec와 나눠 이름 벡터가
+        # 조각 상위 자리를 빼앗지 않게 하고, 이름 찾기가 조각 표를 훑지 않게 한다.
+        # 비어 있게 만들고 다음 색인 실행 끝에서 대상 이름 집합과 맞춘다.
+        """
+CREATE TABLE filename_index (
+ id INTEGER PRIMARY KEY,
+ name_key TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+ input_hash TEXT NOT NULL, embed_model TEXT NOT NULL, indexed_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE filename_fts USING fts5(words, grams, content='', tokenize='unicode61');
+CREATE VIRTUAL TABLE filename_vec USING vec0(
+ filename_id INTEGER PRIMARY KEY,
+ embedding float[1024] distance_metric=cosine
+);
+""",
+    ),
 ]

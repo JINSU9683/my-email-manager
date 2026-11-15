@@ -165,13 +165,21 @@ class Executor:
         return bounded("\n".join(lines))
 
     def _rows(
-        self, rows: list[MailRow], query_number: int, files: list[tuple[str, ...]] | None = None
+        self,
+        rows: list[MailRow],
+        query_number: int,
+        files: list[tuple[str, ...]] | None = None,
+        *,
+        similar: bool = False,
     ) -> str:
         headers = []
         summaries = []
         for i, row in enumerate(rows):
             n = self.ledger.add_meta(row.mail_id, row_header(row))
             attached = f" 첨부: {', '.join(files[i][:5])}" if files and files[i] else ""
+            if similar:
+                # 이름 벡터로 찾은 줄은 모델이 맞는 파일인지 판단하게 표시한다.
+                attached += " (비슷한 이름)"
             headers.append(f"[{n}] " + json.dumps(row_header(row), ensure_ascii=False) + attached)
             summaries.append((row.summary or "")[:300])
         prefix = f"조회 조건 [{query_number}], {len(rows)}통\n"
@@ -211,11 +219,12 @@ class Executor:
             )
         elif call.name == "find_attachment":
             order = args.get("order", "oldest")
-            found = self.deps.read.mails_with_attachment(
+            attached = self.deps.read.mails_with_attachment(
                 args["name"], newest_first=order == "newest", limit=args.get("limit", 20)
             )
+            found = list(attached.mails)
             matched = list(dict.fromkeys(name for _, names in found for name in names))[:20]
-            conditions = dict(name=args["name"], order=order, matched_files=matched)
+            conditions = dict(name=args["name"], order=order, match=attached.match, matched_files=matched)
             self.ledger.record_search(dict(tool=call.name, **conditions))
             n = self.ledger.add_query(
                 call.name,
@@ -224,7 +233,12 @@ class Executor:
                 mail_ids=[row.mail_id for row, _ in found],
                 label="첨부 파일로 찾은 메일",
             )
-            text = self._rows([row for row, _ in found], n, [names for _, names in found])
+            text = self._rows(
+                [row for row, _ in found],
+                n,
+                [names for _, names in found],
+                similar=attached.match == "similar",
+            )
         elif call.name in {"count_mails", "list_mails", "get_thread"}:
             query = MailQuery(
                 date_from=args.get("date_from"),

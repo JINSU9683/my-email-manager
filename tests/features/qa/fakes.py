@@ -7,6 +7,7 @@ from dataclasses import replace
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa.ports import (
+    AttachmentMatches,
     Candidate,
     Deps,
     Identity,
@@ -84,7 +85,9 @@ class FakeRead:
     def mails_with_attachment(self, name, *, newest_first=False, limit=20):
         self.attachment_calls = [*getattr(self, "attachment_calls", []), (name, newest_first, limit)]
         rows = sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)
-        return [(r, ("보고서.docx",)) for r in rows[:limit]]
+        return AttachmentMatches(
+            tuple((r, ("보고서.docx",)) for r in rows[:limit]), getattr(self, "attachment_match", "substring")
+        )
 
     def thread_of(self, mail_id):
         return [m.row for m in self.mails.values()] if mail_id in self.mails else []

@@ -17,6 +17,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.qa import evaluation
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import QaRunner
+from mailmgr.features.search.filenames import FilenameMatcher
 
 
 def build_runner(
@@ -31,8 +32,12 @@ def build_runner(
     def deps(store: Store) -> Deps:
         conn = store.reader()
         store.on_close(conn.close)
-        read = QaReader(conn, settings.data_dir, selected_config)
-        search = QaSearch(conn, runtime.service(conn), read)
+        service = runtime.service(conn)
+        # find_attachment의 ②·③ 단계: 이름 색인 키워드, 질의 임베딩으로 비슷한 이름.
+        # 임베딩이 없는 검색 포트(시험용 대역 등)면 ③은 건너뛴다.
+        filenames = FilenameMatcher(conn, getattr(service, "embedding", None))
+        read = QaReader(conn, settings.data_dir, selected_config, filenames=filenames)
+        search = QaSearch(conn, service, read)
         llm = QaLlm(
             store,
             LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config),

@@ -66,6 +66,17 @@ class UnrepliedCandidate:
 
 
 @dataclass(frozen=True)
+class AttachmentMatches:
+    """첨부 이름으로 찾은 메일과 그 메일에서 맞은 첨부 이름.
+
+    match는 찾은 단계다: substring(부분 일치), keyword(이름 색인 키워드), similar(이름 벡터의 비슷한 이름).
+    """
+
+    mails: tuple[tuple[MailRow, tuple[str, ...]], ...] = ()
+    match: str = "substring"
+
+
+@dataclass(frozen=True)
 class Candidate:
     row: MailRow
     owner_kind: str
@@ -90,7 +101,7 @@ class QaReadPort(Protocol):
     def thread_of(self, mail_id: int) -> list[MailRow]: ...
     def mails_with_attachment(
         self, name: str, *, newest_first: bool = False, limit: int = 20
-    ) -> list[tuple[MailRow, tuple[str, ...]]]: ...
+    ) -> AttachmentMatches: ...
     def unreplied_candidates(self, *, days: int = 30, limit: int = 60) -> list[UnrepliedCandidate]: ...
     def mail_text(self, mail_id: int) -> MailText | None: ...
     def file_text(self, mail_id: int, blob_hash: str) -> str | None: ...

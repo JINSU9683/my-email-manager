@@ -30,6 +30,10 @@ class SearchTuning:
     page_size: int = 20
     preview_chars: int = 150
     rewrite_timeout: float = 8.0
+    # 첨부 이름 목록의 가중치 계수(키워드·벡터 목록 가중치에 곱한다). 0이면 이름 목록을 쓰지 않는다.
+    # 검색 품질 평가 세트에서 0·0.25·0.5·1.0을 비교해 정한다. 이 값 하나만 바꾼다.
+    filename_factor: float = 0.5
+    filename_candidates: int = 20
 
 
 TUNING = SearchTuning()

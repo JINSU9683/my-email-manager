@@ -3,6 +3,7 @@
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Callable
 
 from mailmgr.features.ingestion.mailbox import mailbox_body
 
@@ -50,6 +51,26 @@ def attachment_matches(conn: sqlite3.Connection, name: str) -> dict[int, list[st
     )
     result: dict[int, list[str]] = {}
     for mid, filename in rows:
+        names = result.setdefault(int(mid), [])
+        if filename and filename not in names:
+            names.append(str(filename))
+    return result
+
+
+def attachments_named(conn: sqlite3.Connection, accept: Callable[[str], bool]) -> dict[int, list[str]]:
+    """{메일 번호: 맞은 첨부 이름}. 이름 판정은 호출자가 준다(예: 이름 색인 키가 맞는가).
+
+    attachment_matches와 같이 본문 이미지는 빼고 이름이 맞은 첨부와 내용이 같은 첨부도 더한다.
+    """
+    rows = conn.execute(
+        "SELECT mail_id,filename,blob_hash FROM attachment WHERE is_inline=0 ORDER BY mail_id,ordinal"
+    ).fetchall()
+    hit = {row[2] for row in rows if row[1] and row[2] is not None and accept(str(row[1]))}
+    result: dict[int, list[str]] = {}
+    for mid, filename, digest in rows:
+        named = bool(filename) and accept(str(filename))
+        if not (named or (digest is not None and digest in hit)):
+            continue
         names = result.setdefault(int(mid), [])
         if filename and filename not in names:
             names.append(str(filename))

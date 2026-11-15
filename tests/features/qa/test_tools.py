@@ -59,6 +59,22 @@ def test_find_attachment_registers_query_with_matched_files():
     assert "첨부: 보고서.docx" in text
     query = ledger.get(1)
     assert query.kind == "query" and query.tool == "find_attachment"
-    assert query.conditions == {"name": "보고서", "order": "oldest", "matched_files": ["보고서.docx"]}
+    assert query.conditions == {
+        "name": "보고서",
+        "order": "oldest",
+        "match": "substring",
+        "matched_files": ["보고서.docx"],
+    }
     assert query.mail_ids == (1,)
     assert deps.read.attachment_calls == [("보고서", False, 20)]
+    assert "비슷한 이름" not in text
+
+
+def test_find_attachment_marks_similar_names():
+    """이름 벡터(③)로 찾은 줄에는 "비슷한 이름"을 붙이고 조건에 단계를 남긴다."""
+    deps = setup()
+    deps.read.attachment_match = "similar"
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_attachment", name="보고 자료"))
+    assert "첨부: 보고서.docx (비슷한 이름)" in text
+    assert ledger.get(1).conditions["match"] == "similar"

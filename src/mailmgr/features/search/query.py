@@ -32,6 +32,12 @@ from mailmgr.features.search.domain.query import (
     rrf,
 )
 from mailmgr.features.search.domain.rules import attachment_prefix, clean_text, without_signature
+from mailmgr.features.search.filenames import (
+    attachments_by_name,
+    filename_index_ready,
+    keyword_filenames,
+    nearest_filenames,
+)
 from mailmgr.features.search.service import ChunkTextCache, StaleChunk, _file_raw_input, _files, chunk_text
 
 RewriteCall = Callable[[str, date], str]
@@ -186,6 +192,8 @@ class SearchService:
         semantic_unavailable = False
         keyword_ranks: dict[int, int] = {}
         semantic_ranks: dict[int, int] = {}
+        # 첨부 이름 목록은 "첨부 안에서도 찾기"를 켰고 계수가 0보다 클 때만 더한다.
+        factor = self.tuning.filename_factor if attachments else 0.0
         for index, query in enumerate((transformed.query, *transformed.variants)):
             weight = 1.0 if index == 0 else self.tuning.variant_weight
             if mode != "vector":
@@ -195,17 +203,27 @@ class SearchService:
                 keyword_lists.append(lists[-1])
                 for rank, mid in enumerate(matches, 1):
                     keyword_ranks[mid] = min(keyword_ranks.get(mid, rank), rank)
+                if factor > 0:
+                    lists.append(
+                        (request.filename_keyword(query), weight * self.tuning.keyword_weight * factor)
+                    )
+                    keyword_lists.append(lists[-1])
                 timings["keyword"] += perf_counter() - tick
                 check()
             if mode != "keyword" and not semantic_unavailable:
                 tick = perf_counter()
+                named: list[int] = []
                 try:
                     matches = request.vector(query)
+                    if factor > 0:
+                        named = request.filename_vector(query)
                 except EmbeddingNotReady:
                     semantic_unavailable = True
                     skipped["vector"] = "의미 검색 준비 중이라 키워드 결과만 보였습니다"
                     matches = []
                 lists.append((matches, weight * self.tuning.vector_weight))
+                if factor > 0:
+                    lists.append((named, weight * self.tuning.vector_weight * factor))
                 for rank, mid in enumerate(matches, 1):
                     semantic_ranks[mid] = min(semantic_ranks.get(mid, rank), rank)
                 timings["vector"] += perf_counter() - tick
@@ -214,6 +232,7 @@ class SearchService:
             # 변형 질의 중 준비 상태가 바뀌어도 이 응답 전체는 키워드 결과로 일관되게 낸다.
             semantic_ranks.clear()
             request.chunks.clear()
+            request.similar_names.clear()
             lists = keyword_lists
             if mode == "vector":
                 tick = perf_counter()
@@ -224,6 +243,10 @@ class SearchService:
                     lists.append((matches, weight * self.tuning.keyword_weight))
                     for rank, mid in enumerate(matches, 1):
                         keyword_ranks[mid] = min(keyword_ranks.get(mid, rank), rank)
+                    if factor > 0:
+                        lists.append(
+                            (request.filename_keyword(query), weight * self.tuning.keyword_weight * factor)
+                        )
                 timings["keyword"] += perf_counter() - tick
         tick = perf_counter()
         fused = rrf(lists, self.tuning)[: self.tuning.result_limit]
@@ -341,6 +364,46 @@ class _Request:
         self.locations: dict[int, dict[str, Any] | None] = {}
         self.chunk_texts: dict[int, str] = {}
         self.source_cache = ChunkTextCache()
+        self.query_vectors: dict[str, list[float]] = {}
+        # 메일 → 이름으로 맞은 첨부 이름(키워드, 이름 벡터). 결과 줄의 "맞은 첨부 이름"에 더한다.
+        self.keyword_names: dict[int, list[str]] = {}
+        self.similar_names: dict[int, list[str]] = {}
+        self._name_owners: dict[str, list[tuple[int, str]]] | None = None
+
+    def encode(self, query: str) -> list[float]:
+        """질의 벡터는 조각 찾기와 이름 찾기가 한 번만 만들어 함께 쓴다."""
+        if query not in self.query_vectors:
+            self.query_vectors[query] = self.s.embedding.encode_query(query)
+        return self.query_vectors[query]
+
+    def _filename_mails(self, keys: list[str], hits: dict[int, list[str]]) -> list[int]:
+        """이름 순위를 그 이름의 첨부를 가진 메일 순위로 바꾼다(메일마다 가장 좋은 이름 순위)."""
+        if not keys:
+            return []
+        if self._name_owners is None:
+            self._name_owners = attachments_by_name(self.conn)
+        best: dict[int, int] = {}
+        for rank, key in enumerate(keys):
+            for mid, filename in self._name_owners.get(key, []):
+                if not self.allowed(mid):
+                    continue
+                best.setdefault(mid, rank)
+                names = hits.setdefault(mid, [])
+                if filename not in names:
+                    names.append(filename)
+        return sorted(best, key=lambda mid: (best[mid], mid))[: self.s.tuning.candidates]
+
+    def filename_keyword(self, query: str) -> list[int]:
+        keys = keyword_filenames(
+            self.conn, query, tokenizer=self.s.tokenizer, limit=self.s.tuning.filename_candidates
+        )
+        return self._filename_mails(keys, self.keyword_names)
+
+    def filename_vector(self, query: str) -> list[int]:
+        if not filename_index_ready(self.conn):
+            return []
+        found = nearest_filenames(self.conn, self.encode(query), limit=self.s.tuning.filename_candidates)
+        return self._filename_mails([key for key, _ in found], self.similar_names)
 
     def chunk(self, chunk_id: int) -> str:
         if chunk_id not in self.chunk_texts:
@@ -418,7 +481,7 @@ class _Request:
     def vector(self, query: str) -> list[int]:
         if self.conn.execute("SELECT 1 FROM index_chunk LIMIT 1").fetchone() is None:
             return []
-        vector = sqlite_vec.serialize_float32(self.s.embedding.encode_query(query))
+        vector = sqlite_vec.serialize_float32(self.encode(query))
 
         def find(limit: int) -> tuple[list[int], dict[int, int]]:
             rows = self.conn.execute(
@@ -587,6 +650,10 @@ class _Request:
                 list(dict.fromkeys(name for _, _, name in _files(self.conn, mid))) if self.attachments else []
             )
             self.locations[mid] = None
+        if self.attachments:
+            for name in (*self.keyword_names.get(mid, ()), *self.similar_names.get(mid, ())):
+                if name not in names:
+                    names.append(name)
         return {
             "mail_id": mid,
             "thread_id": row["thread_id"],

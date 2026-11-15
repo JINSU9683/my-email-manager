@@ -8,7 +8,7 @@ import pytest
 from mailmgr.app.qa_read import QaReader
 from mailmgr.core.config.profile import Profile, save_profile
 from mailmgr.core.store import Store
-from mailmgr.features.qa.ports import Identity, MailQuery, QaReadPort
+from mailmgr.features.qa.ports import AttachmentMatches, Identity, MailQuery, QaReadPort
 
 from .conftest import add_file, add_mail
 
@@ -225,9 +225,58 @@ def test_mails_with_attachment_matches_name_and_same_content(qa_store: Store) ->
     conn.execute(attach, (4, 0, "DR 회의록_v1.docx", "a" * 64, 0))  # 대상이 아닌 메일
     port = reader(qa_store)
     found = port.mails_with_attachment("dr 회의록_V1")
-    assert [(r.mail_id, names) for r, names in found] == [
+    assert found.match == "substring"
+    assert [(r.mail_id, names) for r, names in found.mails] == [
         (2, ("이름바꾼파일.docx",)),
         (1, ("DR 회의록_v1.docx",)),
     ]
-    assert [r.mail_id for r, _ in port.mails_with_attachment("회의록", newest_first=True)] == [1, 2]
-    assert port.mails_with_attachment("100%_") == []
+    assert [r.mail_id for r, _ in port.mails_with_attachment("회의록", newest_first=True).mails] == [1, 2]
+    assert port.mails_with_attachment("100%_").mails == ()
+
+
+class FakeFilenames:
+    """이름 색인 대신 정해 둔 키를 돌려준다. ③ 호출 여부를 기록한다."""
+
+    def __init__(self, keyword: list[str], similar: list[str]) -> None:
+        self.keyword_keys, self.similar_keys = keyword, similar
+        self.calls: list[tuple[str, str, int | None]] = []
+
+    def keyword(self, name: str) -> list[str]:
+        self.calls.append(("keyword", name, None))
+        return self.keyword_keys
+
+    def similar(self, name: str, *, limit: int = 5) -> list[str]:
+        self.calls.append(("similar", name, limit))
+        return self.similar_keys
+
+
+def test_mails_with_attachment_falls_back_to_keyword_then_similar_names(qa_store: Store) -> None:
+    """① 부분 일치가 없으면 ② 키워드, 그것도 없으면 ③ 비슷한 이름 5개로 찾고 같은 내용 첨부도 더한다."""
+    conn = qa_store.writer
+    for mid in (1, 2, 3):
+        add_mail(conn, mid, date=f"2026-11-0{mid}T00:00:00Z", state="excluded" if mid == 3 else "indexed")
+    attach = "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method) VALUES (?,0,?,?,'file')"
+    conn.execute(attach, (1, "HPM-1200S  사양서.zip", "a" * 64))
+    conn.execute(attach, (2, "copy.zip", "a" * 64))  # 같은 내용, 다른 이름
+    conn.execute(attach, (3, "hpm-1200s 사양서.zip", "c" * 64))  # 대상이 아닌 메일
+    found = QaReader(
+        conn, qa_store.data_dir, qa_store.config, filenames=FakeFilenames(["hpm-1200s 사양서.zip"], [])
+    ).mails_with_attachment("HPM 사양")
+    assert found.match == "keyword"
+    assert [(r.mail_id, names) for r, names in found.mails] == [
+        (1, ("HPM-1200S  사양서.zip",)),
+        (2, ("copy.zip",)),
+    ]
+    names = FakeFilenames([], ["copy.zip"])
+    similar = QaReader(conn, qa_store.data_dir, qa_store.config, filenames=names).mails_with_attachment(
+        "복사본 압축"
+    )
+    assert similar.match == "similar"
+    assert [r.mail_id for r, _ in similar.mails] == [1, 2]
+    assert names.calls == [("keyword", "복사본 압축", None), ("similar", "복사본 압축", 5)]
+    # ① 부분 일치가 있으면 ②·③을 부르지 않는다.
+    names.calls.clear()
+    first = QaReader(conn, qa_store.data_dir, qa_store.config, filenames=names).mails_with_attachment("copy")
+    assert first.match == "substring" and names.calls == []
+    # 이름 색인이 없으면(①만) 빈 결과다.
+    assert reader(qa_store).mails_with_attachment("복사본 압축") == AttachmentMatches()
