@@ -36,7 +36,8 @@ class Lease:
         self.using = False
 
     @contextmanager
-    def query_use(self, model):
+    def query_use(self, model, *, reclaim=False):
+        assert reclaim  # 질문 실행은 빌드가 없을 때 다른 Ollama 모델을 내릴 수 있다
         self.models.append(model)
         self.using = True
         try:

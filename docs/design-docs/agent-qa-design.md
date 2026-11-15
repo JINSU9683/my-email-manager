@@ -354,7 +354,7 @@ class QaLlm(Protocol):
 - `okf_read`의 경로는 `okf/` 기준 상대 경로다. `.md`만 읽고, `..`·절대 경로·`files/` 아래·`okf/` 밖으로 풀리는 경로는 `None`이다.
 - `unreplied_candidates`는 명세의 조건 1~3을 통과한 메일이다. 복원된 메일은 뺀다. 조건 2("나를 향함")는 `domain/unreplied.py`의 순수 함수로 판단한다.
 - `QaSearchPort` 구현은 `SearchPort.search`를 `rewrite=False`, `mode="hybrid"`로 부르고(검색어·변형은 `previous_rewrite`, 기간·사람은 `filters`로 넘긴다) 상위 후보의 조각 글을 붙인다. 결과의 `skipped["vector"]`가 있으면 `keyword_only`다. 이를 위해 `core/ports/search.py`의 `SearchPort.search`에 `attachments: bool = True`와 `ready_wait: float = 2.0`(의미 검색 준비를 기다리는 초)을 더한다. 검색 탭은 기본값 2초를 그대로 쓴다.
-- `QaLlm` 구현(`app/qa_llm.py`)은 `LlmGateway.prepare(...).run_detached()`로 부르고 실행 기록을 짧은 쓰기 트랜잭션으로 저장한다. 연결이 로컬 Ollama면 검색 탭의 질의 변환과 같은 GPU 임대 규칙을 따른다. `time_left`는 게이트웨이의 `wait_limit`으로 넘긴다.
+- `QaLlm` 구현(`app/qa_llm.py`)은 `LlmGateway.prepare(...).run_detached()`로 부르고 실행 기록을 짧은 쓰기 트랜잭션으로 저장한다. 연결이 로컬 Ollama면 검색 탭의 질의 변환과 같은 GPU 임대 규칙을 따르되, 빌드가 GPU를 쥐고 있지 않으면 다른 Ollama 모델을 내릴 수 있다(질문 모델과 이미지 모델을 오가기 위해, [초기 구축 설계](initial-build-design.md)의 예외). `time_left`는 게이트웨이의 `wait_limit`으로 넘긴다.
 
 ## 사용자 프로필과 내 주소
 

@@ -287,6 +287,24 @@ def test_query_paths_never_unload_ollama_models(tmp_path: Path, store: Store, fa
     assert fake_gpu.unloads == 0
 
 
+def test_question_path_reclaims_other_ollama_model_only_without_build(
+    tmp_path: Path, store: Store, fake_gpu: FakeGpu
+) -> None:
+    monitor = gpu.GpuMonitor(tmp_path, lambda _: "nlpai-lab/KURE-v3")
+    lease = lease_for(monitor)
+    lease.acquire("embedding")
+    fake_gpu.load("qwen3:8b")
+    unloads = fake_gpu.unloads
+    # 빌드가 GPU를 쥐고 있으면 질문 실행도 내리지 않는다.
+    with lease.query_use(GEMMA, reclaim=True) as available:
+        assert available is False
+    assert fake_gpu.unloads == unloads
+    lease.release_background("embedding")
+    with lease.query_use(GEMMA, reclaim=True) as available:
+        assert available is True
+    assert fake_gpu.unloads == unloads + 1 and fake_gpu.ollama.loaded == []
+
+
 def test_other_program_using_gpu_still_waits_without_unloading(
     tmp_path: Path, store: Store, fake_gpu: FakeGpu
 ) -> None:

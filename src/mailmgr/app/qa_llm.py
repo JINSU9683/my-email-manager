@@ -80,7 +80,7 @@ class QaLlm:
         if local and self.lease is not None:
             gpu_deadline = min(deadline or float("inf"), monotonic() + 5)
             while True:
-                with self.lease.query_use(st.model) as available:
+                with self.lease.query_use(st.model, reclaim=True) as available:
                     if available:
                         return invoke()
                 if monotonic() >= gpu_deadline:
