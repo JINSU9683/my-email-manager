@@ -14,6 +14,7 @@ from typing import Any
 
 from mailmgr.core.store import now_utc, savepoint
 from mailmgr.features.qa.domain.answer import Answer
+from mailmgr.features.qa.ports import TokenUsage
 
 ERROR_CODES = frozenset(
     {
@@ -31,6 +32,11 @@ ERROR_CODES = frozenset(
 
 def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _token_values(tokens: TokenUsage | None) -> tuple[int, int, int]:
+    tokens = tokens or TokenUsage()
+    return tokens.input, tokens.cached_input, tokens.output
 
 
 def _touch(conn: sqlite3.Connection, turn_id: int) -> None:
@@ -77,6 +83,7 @@ def finish_turn(
     main_calls: int = 0,
     llm_calls: int = 0,
     research_count: int = 0,
+    tokens: TokenUsage | None = None,
 ) -> bool:
     """running인 턴만 완성한다. 중지·삭제·소실 시 False이며 source_gone은 실패로 바꾼다.
 
@@ -96,8 +103,8 @@ def finish_turn(
             return False
         conn.execute(
             "UPDATE qa_turn SET status='done',outcome=?,answer_md=?,not_found=?,removed_count=?,notices=?,"
-            "process=?,error=NULL,finished_at=?,main_calls=?,llm_calls=?,research_count=?"
-            " WHERE id=? AND status='running'",
+            "process=?,error=NULL,finished_at=?,main_calls=?,llm_calls=?,research_count=?,"
+            "input_tokens=?,cached_input_tokens=?,output_tokens=? WHERE id=? AND status='running'",
             (
                 answer.outcome,
                 answer.answer_md,
@@ -109,6 +116,7 @@ def finish_turn(
                 main_calls,
                 llm_calls,
                 research_count,
+                *_token_values(tokens),
                 turn_id,
             ),
         )
@@ -149,8 +157,13 @@ def finish_turn(
     return True
 
 
-def fail_turn(conn: sqlite3.Connection, turn_id: int, error: str) -> bool:
-    """실패 코드는 허용 목록만 받는다. 이미 끝난 턴의 상태를 덮어쓰지 않는다."""
+def fail_turn(
+    conn: sqlite3.Connection, turn_id: int, error: str, *, tokens: TokenUsage | None = None
+) -> bool:
+    """실패 코드는 허용 목록만 받는다. 이미 끝난 턴의 상태를 덮어쓰지 않는다.
+
+    tokens를 주면 그때까지의 토큰 누적을 함께 저장하고, 없으면 저장된 값을 그대로 둔다.
+    """
     if error not in ERROR_CODES:
         raise ValueError("invalid_error_code")
     with savepoint(conn, "qa_fail"):
@@ -158,20 +171,37 @@ def fail_turn(conn: sqlite3.Connection, turn_id: int, error: str) -> bool:
             "UPDATE qa_turn SET status='failed',error=?,finished_at=? WHERE id=? AND status='running'",
             (error, now_utc(), turn_id),
         )
+        if cur.rowcount and tokens is not None:
+            save_tokens(conn, turn_id, tokens)
         if cur.rowcount:
             _touch(conn, turn_id)
     return cur.rowcount > 0
 
 
-def stop_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
-    """중지 상태를 즉시 저장해 늦게 온 finish_turn을 차단한다."""
+def stop_turn(conn: sqlite3.Connection, turn_id: int, *, tokens: TokenUsage | None = None) -> bool:
+    """중지 상태를 즉시 저장해 늦게 온 finish_turn을 차단한다. tokens는 그때까지의 누적이다."""
     with savepoint(conn, "qa_stop"):
         cur = conn.execute(
             "UPDATE qa_turn SET status='stopped',finished_at=? WHERE id=? AND status='running'",
             (now_utc(), turn_id),
         )
+        if cur.rowcount and tokens is not None:
+            save_tokens(conn, turn_id, tokens)
         if cur.rowcount:
             _touch(conn, turn_id)
+    return cur.rowcount > 0
+
+
+def save_tokens(conn: sqlite3.Connection, turn_id: int, tokens: TokenUsage) -> bool:
+    """끝난 턴의 토큰 누적을 고친다.
+
+    중지·시간 초과 뒤에 끝난 호출까지 맞추려고 실행 스레드가 끝날 때 부른다.
+    """
+    cur = conn.execute(
+        "UPDATE qa_turn SET input_tokens=?,cached_input_tokens=?,output_tokens=?"
+        " WHERE id=? AND status IN ('done','failed','stopped')",
+        (*_token_values(tokens), turn_id),
+    )
     return cur.rowcount > 0
 
 
@@ -180,7 +210,8 @@ def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
     with savepoint(conn, "qa_retry"):
         cur = conn.execute(
             "UPDATE qa_turn SET status='running',outcome=NULL,answer_md=NULL,not_found='[]',removed_count=0,"
-            "notices='[]',process='{}',error=NULL,started_at=?,finished_at=NULL,main_calls=0,llm_calls=0,research_count=0"
+            "notices='[]',process='{}',error=NULL,started_at=?,finished_at=NULL,main_calls=0,llm_calls=0,research_count=0,"
+            "input_tokens=0,cached_input_tokens=0,output_tokens=0"
             " WHERE id=? AND status IN ('failed','stopped') AND seq=(SELECT MAX(t.seq) FROM qa_turn t"
             " WHERE t.conversation_id=qa_turn.conversation_id)",
             (now_utc(), turn_id),
@@ -210,6 +241,9 @@ def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
     result = dict(row)
     for key in ("not_found", "notices", "process"):
         result[key] = json.loads(result[key])
+    result["tokens"] = TokenUsage(
+        result.pop("input_tokens"), result.pop("cached_input_tokens"), result.pop("output_tokens")
+    ).as_dict()
     citations = []
     for row in conn.execute("SELECT * FROM qa_citation WHERE turn_id=? ORDER BY number", (turn_id,)):
         citation = dict(row)

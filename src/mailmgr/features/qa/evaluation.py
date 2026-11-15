@@ -15,7 +15,8 @@ from mailmgr.core.store import now_utc
 from mailmgr.features.qa.domain.answer import parse_draft
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.runner import error_code
+from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.runner import error_code, tokens_of
 
 Judge = Callable[[str, Sequence[str], str], bool | None]
 """질문·정답 핵심 문자열·출처 링크를 뺀 답변을 받아 같은 뜻을 모두 담았는지 판정한다. 실패는 예외로 알린다."""
@@ -204,8 +205,20 @@ def _judged(
     return (None, True) if verdict is None else (bool(verdict), False)
 
 
+def _token_score(tokens: TokenUsage) -> dict[str, int]:
+    return dict(
+        input_tokens=tokens.input, cached_input_tokens=tokens.cached_input, output_tokens=tokens.output
+    )
+
+
 def _score(
-    q: Question, result: RunResult, seconds: float, calls: int, unsourced: int, research: int
+    q: Question,
+    result: RunResult,
+    seconds: float,
+    calls: int,
+    unsourced: int,
+    research: int,
+    tokens: TokenUsage,
 ) -> dict[str, Any]:
     answer = result.answer
     cited = {c.mail_id for c in answer.citations if c.kind == "mail" and c.mail_id is not None}
@@ -225,6 +238,7 @@ def _score(
         unsourced_units=unsourced,
         research_over_two=int(research > 2),
         failed=False,
+        **_token_score(tokens),
     )
 
 
@@ -248,6 +262,10 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         unsourced_units=sum(s["unsourced_units"] for s in scores),
         research_over_two=sum(s["research_over_two"] for s in scores),
         failed=sum(s["failed"] for s in scores),
+        # 토큰 기록 이전의 보고서·저장 결과는 0으로 본다.
+        input_tokens=sum(s.get("input_tokens", 0) for s in scores),
+        cached_input_tokens=sum(s.get("cached_input_tokens", 0) for s in scores),
+        output_tokens=sum(s.get("output_tokens", 0) for s in scores),
     )
 
 
@@ -295,12 +313,18 @@ def evaluate(
                 turns = []
                 began = monotonic()
                 calls = unsourced = research = 0
+                tokens = TokenUsage()
                 try:
                     for index, turn in enumerate(q.turns):
                         if stopped():
                             break
                         turn_started = monotonic()
-                        result = run_once(turn.question, history)
+                        try:
+                            result = run_once(turn.question, history)
+                        except Exception as exc:
+                            tokens += tokens_of(exc)
+                            raise
+                        tokens += result.tokens
                         calls += result.llm_calls
                         research = max(research, result.research_count)
                         # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
@@ -318,12 +342,13 @@ def evaluate(
                             llm_calls=result.llm_calls,
                             research_count=result.research_count,
                             process=result.process,
+                            tokens=result.tokens.as_dict(),
                         )
                         turns.append(payload)
                         history.append(dict(payload, status="done", seq=index + 1))
                     if stopped():
                         break
-                    score = _score(q, result, monotonic() - began, calls, unsourced, research)
+                    score = _score(q, result, monotonic() - began, calls, unsourced, research, tokens)
                     row = dict(id=q.id, type=q.type, turns=turns, score=score)
                     judged = True
                 except Exception as exc:
@@ -341,6 +366,7 @@ def evaluate(
                         unsourced_units=unsourced,
                         research_over_two=int(research > 2),
                         failed=True,
+                        **_token_score(tokens),
                     )
                     row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
                     judged = False

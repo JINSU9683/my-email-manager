@@ -8,6 +8,7 @@ from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.qa import store as qa
 from mailmgr.features.qa.domain.answer import Answer, compose, parse_draft
 from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.ports import TokenUsage
 from mailmgr.features.qa.schema import QA_MIGRATIONS
 
 
@@ -124,6 +125,25 @@ def test_retry_only_last_failed_or_stopped_turn_and_clears_old_result(db: Store)
     assert qa.retry_turn(db.writer, latest)
     assert qa.get_turn(db.writer, latest)["error"] is None
     assert [t["id"] for t in qa.previous_turns(db.writer, cid, before_seq=2)] == [tid]
+
+
+def test_tokens_saved_on_every_ending_and_cleared_on_retry(db: Store) -> None:
+    zero = {"input": 0, "cached_input": 0, "output": 0}
+    _, tid = qa.create_turn(db.writer, "질문")
+    assert qa.get_turn(db.writer, tid)["tokens"] == zero
+    assert qa.stop_turn(db.writer, tid, tokens=TokenUsage(10, 4, 2))
+    assert qa.get_turn(db.writer, tid)["tokens"] == {"input": 10, "cached_input": 4, "output": 2}
+    # 중지 뒤에 끝난 호출까지 실행 스레드가 맞춘다. 실행 중인 턴은 고치지 않는다.
+    assert qa.save_tokens(db.writer, tid, TokenUsage(12, 4, 3))
+    assert qa.get_turn(db.writer, tid)["tokens"] == {"input": 12, "cached_input": 4, "output": 3}
+    assert qa.retry_turn(db.writer, tid)
+    assert qa.get_turn(db.writer, tid)["tokens"] == zero
+    assert not qa.save_tokens(db.writer, tid, TokenUsage(1, 1, 1))
+    assert qa.fail_turn(db.writer, tid, "timeout", tokens=TokenUsage(5, 0, 1))
+    assert qa.get_turn(db.writer, tid)["tokens"] == {"input": 5, "cached_input": 0, "output": 1}
+    assert qa.retry_turn(db.writer, tid)
+    assert qa.finish_turn(db.writer, tid, answer(), tokens=TokenUsage(20, 8, 6))
+    assert qa.get_turn(db.writer, tid)["tokens"] == {"input": 20, "cached_input": 8, "output": 6}
 
 
 def test_summary_roundtrip_and_newest_conversation_first(db: Store) -> None:

@@ -87,4 +87,14 @@ ALTER TABLE qa_eval_run ADD COLUMN judged_accuracy REAL;
 ALTER TABLE qa_eval_run ADD COLUMN judge_failed INTEGER NOT NULL DEFAULT 0;
 """,
     ),
+    # 턴이 쓴 모델 토큰 누적(입력, 그중 캐시 입력, 출력). 외부 API 비용을 보기 위한 숫자만 둔다.
+    Migration(
+        "qa",
+        3,
+        """
+ALTER TABLE qa_turn ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE qa_turn ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE qa_turn ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+""",
+    ),
 ]

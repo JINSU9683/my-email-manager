@@ -3,6 +3,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -14,8 +15,9 @@ from mailmgr.app.config import Settings
 from mailmgr.app.qa import build_runner
 from mailmgr.app.qa_llm import QaLlm
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_stage, save_stage
-from mailmgr.core.llm.gateway import LlmUnavailable
+from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable
 from mailmgr.core.store import Store
+from mailmgr.features.qa.ports import TokenUsage
 
 
 class Chat(BaseChatModel):
@@ -118,6 +120,56 @@ def test_failed_call_records_commit_before_error_is_raised(tmp_path):
     rows = [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")]
     assert len(rows) == 1 and "비밀" not in json.dumps(rows, ensure_ascii=False)
     assert not store.writer.in_transaction
+    store.close()
+
+
+def test_usage_sums_every_saved_attempt_including_failures(tmp_path, monkeypatch):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=lambda: None),
+        config=store.config,
+    )
+
+    def run_row(input_tokens, output_tokens, cached, status):
+        return (
+            "qa_compact",
+            "ollama",
+            "m",
+            "v1",
+            "{}",
+            "t",
+            "t",
+            input_tokens,
+            output_tokens,
+            status,
+            None,
+            1,
+            cached,
+        )
+
+    outcomes = [
+        DetachedResult(
+            [run_row(100, None, 40, "failed"), run_row(200, 7, None, "done")],
+            LlmResult("완료", 0, "m", "ollama"),
+        ),
+        DetachedResult([run_row(50, 3, 0, "failed")], None, LlmUnavailable("연결 실패")),
+    ]
+    monkeypatch.setattr(
+        gateway, "prepare", lambda *a, **k: SimpleNamespace(run_detached=lambda: outcomes.pop(0))
+    )
+    adapter = QaLlm(store, gateway)
+    assert adapter.usage() == TokenUsage()
+    adapter.call("qa_compact", [HumanMessage("질문")])
+    with pytest.raises(LlmUnavailable):
+        adapter.call("qa_compact", [HumanMessage("질문")])
+    # 값이 없는 칸은 0으로 보고, 실패한 시도와 재시도도 모두 더한다.
+    assert adapter.usage() == TokenUsage(350, 40, 10)
+    total = store.writer.execute(
+        "SELECT SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens) FROM ai_run"
+    ).fetchone()
+    assert tuple(total) == (350, 40, 10)
     store.close()
 
 

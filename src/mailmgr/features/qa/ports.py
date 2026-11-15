@@ -134,6 +134,28 @@ class QaSearchPort(Protocol):
     ) -> SearchOutcome: ...
 
 
+@dataclass(frozen=True)
+class TokenUsage:
+    """모델 호출 토큰 누적. cached_input은 input 중 공급자가 캐시에서 읽었다고 알린 부분이다."""
+
+    input: int = 0
+    cached_input: int = 0
+    output: int = 0
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            self.input + other.input, self.cached_input + other.cached_input, self.output + other.output
+        )
+
+    def __sub__(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            self.input - other.input, self.cached_input - other.cached_input, self.output - other.output
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        return {"input": self.input, "cached_input": self.cached_input, "output": self.output}
+
+
 class QaLlm(Protocol):
     def call(
         self,
@@ -146,6 +168,10 @@ class QaLlm(Protocol):
     ) -> LlmResult: ...
 
     def input_chars(self, stage: str) -> int: ...
+
+    def usage(self) -> TokenUsage:
+        """이 객체로 부른 모든 시도(실패·재시도 포함)의 토큰 누적."""
+        ...
 
 
 @dataclass(frozen=True)

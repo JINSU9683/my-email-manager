@@ -214,6 +214,10 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
                 f"실패 {result['failed']}문항"
             )
+            print(
+                f"토큰 입력 {result['input_tokens']:,} · 캐시 입력 {result['cached_input_tokens']:,} · "
+                f"출력 {result['output_tokens']:,}"
+            )
             return 1 if result["failed"] else 0
     except AlreadyRunningError:
         print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)

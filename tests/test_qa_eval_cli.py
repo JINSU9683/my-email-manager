@@ -12,6 +12,7 @@ from mailmgr.app import cli
 from mailmgr.app.assembly import open_store
 from mailmgr.app.qa_eval_api import make_router
 from mailmgr.features.qa import store as persistence
+from mailmgr.features.qa.ports import TokenUsage
 from mailmgr.features.qa.runner import Busy, QaRunner
 
 
@@ -32,7 +33,7 @@ def test_cli_writes_report_and_prints_summary(eval_store, monkeypatch, capsys, t
 
     runner = QaRunner(
         eval_store.data_dir,
-        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        lambda _: setup(tool("submit_answer", answer="", not_found=[]), per_call=TokenUsage(1234, 1000, 56)),
         config=eval_store.config,
     )
 
@@ -75,7 +76,10 @@ def test_cli_writes_report_and_prints_summary(eval_store, monkeypatch, capsys, t
     assert "판정 정확 해당 없음" in output and "판정 실패" not in output
     assert "독립 합성 질문" not in output
     assert Runtime.warmed  # 평가 전에 검색 모델을 미리 불러 둔다
-    assert json.loads(report.read_text(encoding="utf-8"))["turns"][0]["outcome"] == "unknown"
+    assert "토큰 입력 1,234 · 캐시 입력 1,000 · 출력 56" in output
+    reported = json.loads(report.read_text(encoding="utf-8"))
+    assert reported["turns"][0]["outcome"] == "unknown"
+    assert reported["turns"][0]["tokens"] == {"input": 1234, "cached_input": 1000, "output": 56}
     assert persistence.get_eval(eval_store.writer)["questions"] == 1
     assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
 

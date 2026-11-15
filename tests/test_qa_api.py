@@ -25,6 +25,7 @@ from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
+from mailmgr.features.qa.ports import TokenUsage
 
 AGENT_STAGES = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact"}
 
@@ -32,15 +33,20 @@ AGENT_STAGES = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry"
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
-    state = SimpleNamespace(entered=Event(), release=Event(), error=None, activity=[], runners=[])
+    state = SimpleNamespace(
+        entered=Event(), release=Event(), error=None, activity=[], runners=[], used=TokenUsage()
+    )
     monkeypatch.setattr(BuildWorker, "start", lambda self: None)
     monkeypatch.setattr(BuildWorker, "activity", lambda self: state.activity.append(1))
     monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
 
     def run(*args, **kwargs):
         kwargs["progress"]("verify")
+        # 한 노드 안의 서브 에이전트 호출처럼 진행 단계가 바뀌지 않아도 토큰은 늘어난다.
+        state.used += TokenUsage(1200, 500, 30)
         state.entered.set()
         assert state.release.wait(10)
+        state.used += TokenUsage(10, 0, 5)
         if state.error:
             raise state.error
         return RunResult(Answer("근거 없음", (), (), "unknown", 0), Ledger(), {}, 1, 1, 0)
@@ -51,7 +57,10 @@ def api(tmp_path, monkeypatch):
         def deps(store):
             conn = store.reader()
             store.on_close(conn.close)
-            return SimpleNamespace(read=QaReader(conn, store.data_dir, store.config))
+            return SimpleNamespace(
+                read=QaReader(conn, store.data_dir, store.config),
+                llm=SimpleNamespace(usage=lambda: state.used),
+            )
 
         runner = execution.QaRunner(settings.data_dir, deps, config=config, activity=activity)
         state.runners.append(runner)
@@ -157,9 +166,14 @@ def test_turn_running_then_done_payload(api):
         turn = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
         assert turn["status"] == "running" and turn["stage"] == "verify" and turn["elapsed_s"] >= 0
         assert turn["answer_md"] is None and turn["citations"] == []
+        assert turn["tokens"] == {"input": 1200, "cached_input": 500, "output": 30}
         api.release.set()
         wait_idle(app.state.qa_runner)
-        assert client.get(f"/api/qa/turns/{ids['turn_id']}").json()["status"] == "done"
+        done = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
+        assert done["status"] == "done"
+        assert done["tokens"] == {"input": 1210, "cached_input": 500, "output": 35}
+        listed = client.get(f"/api/qa/conversations/{ids['conversation_id']}").json()["turns"][0]
+        assert listed["tokens"] == done["tokens"]
         cid, tid = seed_answer(api)
         turn = client.get(f"/api/qa/turns/{tid}").json()
         mail, query = turn["citations"]
@@ -191,7 +205,10 @@ def test_stop_within_one_second_and_no_answer_saved(api):
         assert turn["status"] == "stopped" and turn["answer_md"] is None
         api.release.set()
         wait_idle(app.state.qa_runner)
-        assert client.get(f"/api/qa/turns/{ids['turn_id']}").json()["answer_md"] is None
+        stopped = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
+        assert stopped["answer_md"] is None
+        # 중지 뒤에 끝난 호출의 토큰까지 끝난 턴에 맞춰 둔다.
+        assert stopped["tokens"] == {"input": 1210, "cached_input": 500, "output": 35}
 
 
 def test_retry_failed_turn(api):
@@ -200,11 +217,17 @@ def test_retry_failed_turn(api):
     with api.connect() as (client, app):
         ids = ask(client)
         wait_idle(app.state.qa_runner)
-        assert client.get(f"/api/qa/turns/{ids['turn_id']}").json()["status"] == "failed"
+        failed = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
+        assert failed["status"] == "failed"
+        # 실패한 턴도 그때까지의 토큰 누적을 남긴다.
+        assert failed["tokens"] == {"input": 1210, "cached_input": 500, "output": 35}
         api.error = None
         assert client.post(f"/api/qa/turns/{ids['turn_id']}/retry").json() == ids
         wait_idle(app.state.qa_runner)
-        assert client.get(f"/api/qa/turns/{ids['turn_id']}").json()["status"] == "done"
+        retried = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
+        # 다시 시도는 0에서 다시 센다(같은 LLM 객체여도 시작 시점 기준값과의 차이).
+        assert retried["status"] == "done"
+        assert retried["tokens"] == {"input": 1210, "cached_input": 500, "output": 35}
         assert client.post(f"/api/qa/turns/{ids['turn_id']}/retry").status_code == 409
 
 

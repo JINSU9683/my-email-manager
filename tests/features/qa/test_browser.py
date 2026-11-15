@@ -25,6 +25,7 @@ from mailmgr.features.qa import runner as execution
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
+from mailmgr.features.qa.ports import TokenUsage
 
 from .conftest import add_mail
 from .fakes import BODY, FakeLlm
@@ -54,6 +55,7 @@ def screen(qa_store, monkeypatch):
         not_found=(),
         outcome="answered",
         error=None,
+        used=TokenUsage(),
     )
     process = dict(
         nodes=[dict(stage="verify", elapsed_s=1, seconds=1)],
@@ -65,6 +67,7 @@ def screen(qa_store, monkeypatch):
 
     def scripted_run(*args, **kwargs):
         kwargs["progress"]("verify")
+        state.used += TokenUsage(12345, 6000, 456)
         assert state.release.wait(15), "시험 대본 해제 시간 초과"
         if state.error:
             raise state.error
@@ -91,7 +94,9 @@ def screen(qa_store, monkeypatch):
         def deps(own):
             conn = own.reader()
             own.on_close(conn.close)
-            return SimpleNamespace(read=QaReader(conn, own.data_dir, own.config))
+            return SimpleNamespace(
+                read=QaReader(conn, own.data_dir, own.config), llm=SimpleNamespace(usage=lambda: state.used)
+            )
 
         runner = execution.QaRunner(store.data_dir, deps, config=store.config)
         holder.update(store=store, runner=runner)
@@ -166,6 +171,8 @@ def submit(s, *, finish=True):
     s.page.get_by_role("textbox", name="질문 입력").fill("납품 일정은?")
     s.page.get_by_role("button", name="보내기", exact=True).click()
     s.expect(s.page.get_by_text("근거 확인 중", exact=False)).to_be_visible()
+    # 한 노드 안에서 늘어난 토큰도 진행 줄에 보인다(천 단위 쉼표, 캐시는 있을 때만).
+    s.expect(s.page.locator(".qa-progress")).to_contain_text("토큰 입력 12,345 (캐시 6,000) · 출력 456")
     if finish:
         s.release.set()
         s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
@@ -175,6 +182,7 @@ def test_ask_shows_progress_then_answer_with_citations(screen, tmp_path):
     s = screen
     submit(s)
     s.expect(s.page.locator(".qa-answer strong")).to_have_text("납품 일정")
+    s.expect(s.page.locator(".qa-tokens")).to_have_text("토큰 입력 12,345 (캐시 6,000) · 출력 456")
     assert s.page.locator(".qa-sources .mail-list-content").count() == 1
     widths = s.page.locator(".qa-layout").evaluate(
         "e => [...e.children].map(x => x.getBoundingClientRect().width)"

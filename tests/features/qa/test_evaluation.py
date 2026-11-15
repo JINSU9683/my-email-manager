@@ -10,7 +10,8 @@ from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa.domain.answer import Answer, Citation
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.runner import Busy, QaRunner
+from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.runner import Busy, QaRunner, tokens_of
 
 from .conftest import add_mail
 from .fakes import setup, tool
@@ -489,3 +490,49 @@ def test_eval_run_stores_judged_accuracy_and_failures(qa_store):
         {k: v for k, v in d.items() if k not in {"judged_correct", "judge_failed"}} for d in saved["details"]
     ]
     assert evaluation.summarize(old)["judged_accuracy"] is None
+
+
+def test_tokens_summed_per_turn_including_failed_question(qa_store, tmp_path):
+    def run_once(text, history):
+        if text == "실패":
+            exc = TimeoutError("timeout")
+            exc.qa_tokens = TokenUsage(7, 0, 1)  # 러너가 실패한 실행에 붙이는 그때까지의 누적
+            raise exc
+        return replace(result(), tokens=TokenUsage(100, 60, 9))
+
+    followup = evaluation.Question(
+        "f",
+        "followup",
+        (evaluation.QuestionTurn("첫 턴", (1,)), evaluation.QuestionTurn("둘째 턴", (1,))),
+    )
+    failing = evaluation.Question("x", "body", (evaluation.QuestionTurn("실패", (1,)),))
+    report = tmp_path / "report.jsonl"
+    summary = evaluation.evaluate([followup, failing], run_once, report=report)
+    assert (summary["input_tokens"], summary["cached_input_tokens"], summary["output_tokens"]) == (
+        207,
+        120,
+        19,
+    )
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [t["tokens"] for t in rows[0]["turns"]] == [{"input": 100, "cached_input": 60, "output": 9}] * 2
+    assert rows[1]["score"]["input_tokens"] == 7
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert evaluation.summarize(saved["details"])["output_tokens"] == 19
+    # 토큰 기록 이전에 저장된 details는 0으로 집계한다.
+    old = [{k: v for k, v in d.items() if not k.endswith("_tokens")} for d in saved["details"]]
+    assert evaluation.summarize(old)["input_tokens"] == 0
+
+
+def test_run_once_attaches_tokens_to_failure(qa_store):
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(RuntimeError("실패"), per_call=TokenUsage(30, 10, 0)),
+        config=qa_store.config,
+    )
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            runner.run_once("질문", [])
+        assert tokens_of(caught.value) == TokenUsage(30, 10, 0)
+    finally:
+        runner.close()

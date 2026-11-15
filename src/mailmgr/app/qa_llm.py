@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from threading import Lock
 from time import monotonic, sleep
 from urllib.parse import urlparse
 
@@ -10,15 +11,32 @@ from langchain_core.messages import BaseMessage
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, LlmResult
 from mailmgr.core.llm.config import load_endpoint, load_stage
-from mailmgr.core.llm.runs import insert_run
+from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
 from mailmgr.core.store import Store
 from mailmgr.features.qa.compact import message_chars, trim_messages
+from mailmgr.features.qa.ports import TokenUsage
 
 
 class QaLlm:
     def __init__(self, store: Store, gateway: LlmGateway, lease: GpuLease | None = None) -> None:
         self.store, self.gateway, self.lease = store, gateway, lease
+        self._usage_lock = Lock()
+        self._usage = TokenUsage()
+
+    def usage(self) -> TokenUsage:
+        with self._usage_lock:
+            return self._usage
+
+    def _count(self, rows: Sequence[RunRow]) -> None:
+        # insert_run 열 순서: input_tokens(7), output_tokens(8), cached_input_tokens(12). 값이 없으면 0.
+        added = TokenUsage(
+            sum(int(r[7] or 0) for r in rows),
+            sum(int(r[12] or 0) for r in rows),
+            sum(int(r[8] or 0) for r in rows),
+        )
+        with self._usage_lock:
+            self._usage = self._usage + added
 
     def input_chars(self, stage: str) -> int:
         return self.gateway.input_chars(stage)
@@ -71,6 +89,8 @@ class QaLlm:
             with self.store.batch() as conn:
                 for row in detached.rows:
                     last = insert_run(conn, row)
+            # 실패한 시도·재시도도 비용이므로 오류를 다시 던지기 전에 센다.
+            self._count(detached.rows)
             if detached.error is not None:
                 raise detached.error
             if detached.result is None:

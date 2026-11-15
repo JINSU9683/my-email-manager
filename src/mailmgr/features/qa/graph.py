@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypedDict
 
@@ -16,7 +16,7 @@ from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draf
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import Deps, QaLlm
+from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
 from mailmgr.features.qa.reader import row_header
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
 from mailmgr.features.qa.verify import verify
@@ -32,6 +32,8 @@ class RunResult:
     research_count: int
     summary: str = ""
     summary_upto_seq: int = 0
+    # 러너가 채운다: 이 실행이 쓴 모델 토큰 누적(실패한 시도 포함).
+    tokens: TokenUsage = field(default_factory=TokenUsage)
 
 
 class _State(TypedDict):
@@ -66,6 +68,9 @@ class ObservedLlm:
 
     def input_chars(self, stage: str) -> int:
         return self.llm.input_chars(stage)
+
+    def usage(self) -> TokenUsage:
+        return self.llm.usage()
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
         self.calls += 1

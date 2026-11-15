@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from threading import Event, RLock, Thread, Timer, get_ident
@@ -23,7 +23,7 @@ from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.graph import RunResult, run
-from mailmgr.features.qa.ports import Deps
+from mailmgr.features.qa.ports import Deps, TokenUsage
 from mailmgr.features.qa.settings import load_limits
 from mailmgr.features.qa.verify import VerifyFailed
 
@@ -42,6 +42,18 @@ class _Execution:
     cancel: Event = field(default_factory=Event)
     stage: str = "prepare"
     thread: Thread | None = None
+    # 이 실행의 LLM 누적을 읽는 함수와 시작 시점 기준값. 같은 LLM 객체를 여러 실행이 써도 차이만 센다.
+    usage: Callable[[], TokenUsage] | None = None
+    baseline: TokenUsage = field(default_factory=TokenUsage)
+
+    def tokens(self) -> TokenUsage:
+        return self.usage() - self.baseline if self.usage is not None else TokenUsage()
+
+
+def tokens_of(exc: BaseException) -> TokenUsage:
+    """run_once가 실패한 실행에 붙여 둔 토큰 누적. 없으면 0이다."""
+    value = getattr(exc, "qa_tokens", None)
+    return value if isinstance(value, TokenUsage) else TokenUsage()
 
 
 def error_code(exc: Exception) -> str:
@@ -165,7 +177,7 @@ class QaRunner:
             store = self._store()
             try:
                 with store.batch() as conn:
-                    persistence.fail_turn(conn, execution.turn_id, "timeout")
+                    persistence.fail_turn(conn, execution.turn_id, "timeout", tokens=execution.tokens())
             finally:
                 store.close()
 
@@ -188,6 +200,8 @@ class QaRunner:
         try:
             self.activity()
             deps = self.deps_factory(store)
+            with self.lock:
+                execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
             writer = trace.Writer(self.data_dir, execution.turn_id) if execution.turn_id is not None else None
 
             def detail(value: dict[str, Any]) -> None:
@@ -217,7 +231,7 @@ class QaRunner:
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
             if set(result.answer.mail_ids) - {r.mail_id for r in deps.read.rows(result.answer.mail_ids)}:
                 raise SourceGone()
-            return result
+            return replace(result, tokens=execution.tokens())
         finally:
             timer.cancel()
 
@@ -257,6 +271,7 @@ class QaRunner:
                         main_calls=result.main_calls,
                         llm_calls=result.llm_calls,
                         research_count=result.research_count,
+                        tokens=result.tokens,
                     )
                     if saved:
                         persistence.save_summary(
@@ -267,9 +282,19 @@ class QaRunner:
         except Exception as exc:
             with store.batch() as conn:
                 persistence.fail_turn(
-                    conn, tid, "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
+                    conn,
+                    tid,
+                    "source_gone" if isinstance(exc, SourceGone) else error_code(exc),
+                    tokens=execution.tokens(),
                 )
         finally:
+            try:
+                if execution.usage is not None:
+                    # 중지·시간 초과 뒤에 끝난 호출의 토큰까지 끝난 턴에 맞춘다.
+                    with store.batch() as conn:
+                        persistence.save_tokens(conn, tid, execution.tokens())
+            except Exception:
+                logger.warning("qa_turn_tokens_not_saved turn_id=%d", tid)
             store.close()
             with self.lock:
                 if self._active is execution:
@@ -314,6 +339,10 @@ class QaRunner:
         store = self._store()
         try:
             return self._execute(execution, store, question, history)
+        except Exception as exc:
+            # 평가가 실패한 문항의 비용도 합칠 수 있게 그때까지의 누적을 붙인다.
+            exc.qa_tokens = execution.tokens()  # type: ignore[attr-defined]
+            raise
         finally:
             store.close()
             with self.lock:
@@ -336,7 +365,11 @@ class QaRunner:
         with self.lock:
             current = self._active
             if current is not None and current.turn_id == turn_id:
-                turn.update(stage=current.stage, elapsed_s=monotonic() - current.started)
+                turn.update(
+                    stage=current.stage,
+                    elapsed_s=monotonic() - current.started,
+                    tokens=current.tokens().as_dict(),
+                )
             else:
                 started = datetime.fromisoformat(turn["started_at"])
                 finished = datetime.fromisoformat(turn["finished_at"]) if turn["finished_at"] else started
@@ -346,12 +379,14 @@ class QaRunner:
     def stop(self, turn_id: int) -> bool:
         with self.lock:
             current = self._active
+            tokens = None
             if current is not None and current.turn_id == turn_id:
                 current.cancel.set()
+                tokens = current.tokens()
             store = self._store()
             try:
                 with store.batch() as conn:
-                    return persistence.stop_turn(conn, turn_id)
+                    return persistence.stop_turn(conn, turn_id, tokens=tokens)
             finally:
                 store.close()
 

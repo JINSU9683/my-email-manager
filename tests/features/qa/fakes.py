@@ -14,6 +14,7 @@ from mailmgr.features.qa.ports import (
     MailRow,
     MailText,
     SearchOutcome,
+    TokenUsage,
     UnrepliedCandidate,
 )
 
@@ -39,15 +40,22 @@ def tool(name, /, **args):
 
 
 class FakeLlm:
-    def __init__(self, *responses, input_chars=20000, after_call=None):
+    def __init__(self, *responses, input_chars=20000, after_call=None, per_call=None):
         self.responses = list(responses)
         self.calls = []
         self.limit = input_chars
         self.after_call = after_call
+        # 실패 응답을 포함해 호출마다 이만큼 토큰을 쓴 것으로 센다.
+        self.per_call = per_call or TokenUsage()
+        self.used = TokenUsage()
+
+    def usage(self):
+        return self.used
 
     def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
         self.calls.append((stage, list(messages), tools, time_left))
         assert self.responses, f"예상하지 않은 모델 호출: {stage}"
+        self.used += self.per_call
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -176,6 +184,9 @@ class LocalLlm:
 
     def input_chars(self, stage):
         return self.gateway.input_chars(stage)
+
+    def usage(self):
+        return TokenUsage()
 
 
 def local_deps(tmp_path):
