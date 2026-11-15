@@ -100,7 +100,7 @@ def estimate_required(
     config: ConfigStore | None = None,
     total_gb: float | None = None,
 ) -> tuple[float, bool] | None:
-    """(필요량, 파일 크기 추정이 GPU 용량 때문에 잘렸는지). 저장값(직접 입력·실측)은 자르지 않는다."""
+    """(필요량, 파일 크기로 추정했는지). 저장값(직접 입력·실측)은 자르지 않는다."""
     for prefix in (REQUIRED_PREFIX, MEASURED_PREFIX):
         saved = _saved(conn, prefix + model)
         if saved is not None:
@@ -117,7 +117,7 @@ def estimate_required(
             ceiling = None if total_gb is None else max(total_gb - 1, 0.0)
             if ceiling is not None and estimate > ceiling:
                 return ceiling, True
-            return estimate, False
+            return estimate, True
     return None
 
 
@@ -197,7 +197,7 @@ class GpuMonitor:
             estimate = estimate_required(conn, name, user, config=self.config, total_gb=total)
             if estimate is None:
                 return None
-            need, capped = estimate
+            need, estimated = estimate
             # Ollama가 보고하는 크기(`size_vram`)는 믿지 않는다. 올라간 모델 이름만 보고, 빈 메모리는
             # nvidia-smi로만 잰다. 다른 Ollama 모델의 몫은 내린 뒤(reclaim) 다시 잰 값으로 확인한다.
             loaded = {
@@ -206,10 +206,11 @@ class GpuMonitor:
             } - {""}
             same = _names(name) if user == "ollama" else set()
             available = memory[0] + memory[1]
-            if capped and total is not None and total - available <= DISPLAY_USAGE_GB:
-                # 자른 추정은 "비어 있는 GPU 전체"를 뜻한다. 다른 프로그램의 몫이 화면 표시 수준이면
-                # 비울 수 없는 몫이므로 지금 낼 수 있는 양에 맞춰 더 기다리지 않는다. 그보다 많이 쓰고
-                # 있으면 자른 값(전체−1GB) 그대로 두어 그 프로그램이 끝나기를 기다린다.
+            if estimated and total is not None and total - available <= DISPLAY_USAGE_GB:
+                # 다른 프로그램의 몫이 화면 표시 수준이면 GPU는 이미 비울 수 있는 만큼 비어 있다. 파일 크기
+                # 추정은 지금 낼 수 있는 양에 맞춰 더 기다리지 않는다(넘치는 부분은 Ollama가 CPU로 나눈다).
+                # 자르지 않은 추정도 같다: 6.9GB 추정+여유 1GB가 빈 8GB GPU의 6.8GB를 넘어 30분 기다렸다.
+                # 그보다 많이 쓰고 있으면 추정 그대로 두어 그 프로그램이 끝나기를 기다린다.
                 need = min(need, max(available - 1 - 1e-6, 0.0))
             return GpuMemory(
                 need, available, model_loaded=bool(loaded & same), reclaimable=bool(loaded - same)
