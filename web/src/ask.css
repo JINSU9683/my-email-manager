@@ -50,6 +50,7 @@
 .qa-notices p { margin: 6px 0; }
 .qa-process { margin-top: 12px; padding-top: 10px; border-top: 1px solid #e5e7eb; font-size: .85rem; }
 .qa-process summary { cursor: pointer; }
+.qa-tokens { margin: 6px 0 0; font-size: .8rem; color: #6b7280; font-variant-numeric: tabular-nums; }
 .qa-process pre, .qa-notices pre, .qa-query pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .qa-turn-sources { font-size: .8rem !important; margin-top: 8px; }
 .qa-mobile-tabs, .qa-back { display: none; }

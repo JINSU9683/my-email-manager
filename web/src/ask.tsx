@@ -12,7 +12,8 @@ const imageAnswer = (excerpt?: Excerpt) => excerpt?.part === 'image_answer'
 type Citation = { number: number; kind: string; mail: Mail | null; excerpts: Excerpt[]; query: { label?: string; count?: number; conditions?: Record<string, unknown>; mailbox_filter?: Record<string, string | string[] | number | boolean> | null; mails: Mail[] } | null }
 type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; [key: string]: unknown }
 type Process = { nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
-type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null }
+type Tokens = { input: number; cached_input: number; output: number }
+type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null; tokens?: Tokens }
 type Conversation = { id: number; title: string; turns: Turn[] }
 type Title = { id: number; title: string; running: boolean }
 type Selection = { turnId: number; number: number; mail: Mail | null; excerpt?: Excerpt }
@@ -24,6 +25,11 @@ const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하�
 const routeId = () => Number(/^#ask\/(\d+)$/.exec(window.location.hash)?.[1]) || null
 const seconds = (turn: Turn) => Math.floor(turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date().toISOString()) - Date.parse(turn.started_at)) / 1000))
 const mails = (citation: Citation) => citation.mail ? [citation.mail] : citation.query?.mails ?? []
+const count = (value: number) => value.toLocaleString('ko-KR')
+// 턴이 지금까지 쓴 모델 토큰 누적. 캐시에서 읽은 입력은 있을 때만 보인다.
+const tokenText = (tokens: Tokens) => `토큰 입력 ${count(tokens.input)}${tokens.cached_input > 0 ? ` (캐시 ${count(tokens.cached_input)})` : ''} · 출력 ${count(tokens.output)}`
+// 끝난 턴은 조용한 한 줄로 남긴다. 모두 0이면(토큰 기록 이전 턴, 모델을 부르기 전에 끝난 턴) 보이지 않는다.
+const TokenLine = ({ tokens }: { tokens?: Tokens }) => tokens && tokens.input + tokens.output > 0 ? <p className="qa-tokens">{tokenText(tokens)}</p> : null
 
 function initialSelection(turn?: Turn): Selection | null {
   if (!turn) return null
@@ -198,7 +204,7 @@ export function AskView() {
         setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === value.id ? value : t) }))
       } else {
         const ids = await request<{ turn_id: number }>(`/qa/turns/${turn.id}/retry`, {})
-        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === turn.id ? { ...t, status: 'running', stage: 'prepare', answer_md: null, citations: [] } : t) }))
+        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === turn.id ? { ...t, status: 'running', stage: 'prepare', answer_md: null, citations: [], tokens: undefined } : t) }))
         setRunningId(ids.turn_id)
       }
       void refreshTitles().catch(() => {})
@@ -231,12 +237,13 @@ export function AskView() {
       <section className="qa-conversation" aria-label="현재 대화"><h3>{conversation?.title ?? '새 대화'}</h3>
         <div className="qa-history">{loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? <p className="muted">메일에 대해 질문해 보세요.</p> : conversation.turns.map((turn, i) => <article className="qa-turn card" key={turn.id}>
           <h4>{turn.question}</h4>
-          {turn.status === 'running' ? <div className="qa-progress" role="status"><p>{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn)}초</p><button type="button" onClick={() => void control(turn, 'stop')}>중지</button></div> : turn.status === 'done' ? <>
+          {turn.status === 'running' ? <div className="qa-progress" role="status"><p>{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn)}초{turn.tokens && ` · ${tokenText(turn.tokens)}`}</p><button type="button" onClick={() => void control(turn, 'stop')}>중지</button></div> : turn.status === 'done' ? <>
             <AnswerMarkdown text={turn.answer_md ?? ''} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
             <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.removed_count > 0 && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<pre>{JSON.stringify(turn.process.searched, null, 2)}</pre></div>}</div>
             <button type="button" className="qa-turn-sources" onClick={() => { setSelection(initialSelection(turn)); setMobile('sources'); setMobileViewer(false) }}>이 답변의 출처 {turn.citations.length}개</button>
             <ProcessView turn={turn} />
-          </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === (conversation?.turns.length ?? 0) - 1 && <button type="button" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</button>}</div>}
+            <TokenLine tokens={turn.tokens} />
+          </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p><TokenLine tokens={turn.tokens} />{i === (conversation?.turns.length ?? 0) - 1 && <button type="button" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</button>}</div>}
         </article>)}</div>
         <form className="qa-input" onSubmit={e => { e.preventDefault(); void submit() }}><label htmlFor="qa-question">질문 입력</label><textarea id="qa-question" value={draft} maxLength={2000} onChange={e => setDraft(e.target.value)} placeholder="메일에 대해 물어보세요" /><div className="qa-send"><small>{busy ? '실행 중에는 다음 질문을 보낼 수 없습니다.' : '질문은 2,000자까지 입력할 수 있습니다.'}</small><button type="submit" disabled={busy || loading || !draft.trim()}>보내기</button></div></form>
       </section>
