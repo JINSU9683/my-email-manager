@@ -18,7 +18,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Deps, QaLlm
 from mailmgr.features.qa.reader import row_header
-from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, validate_call
+from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
 from mailmgr.features.qa.verify import verify
 
 
@@ -196,6 +196,10 @@ def build_graph(
             return {"final": final, "pending": (), "messages": messages}
         guard()
         pending = result.tool_calls if result.status == "done" else ()
+        if result.status == "done" and not pending:
+            # 로컬 모델이 도구 호출을 글로 쓴 경우: 인자 검사를 통과하는 한 개만 호출로 받는다.
+            written = text_call(result.text, (s.name for s in specs))
+            pending = (written,) if written else ()
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
         if submitted:
             try:
@@ -225,7 +229,11 @@ def build_graph(
             return {
                 "messages": [
                     *messages,
-                    HumanMessage("답은 submit_answer 도구의 단독 호출로만 받습니다. 도구 인자를 확인하세요."),
+                    HumanMessage(
+                        "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
+                        "근거가 더 필요하면 find_evidence 같은 도구를 호출하고, "
+                        "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
+                    ),
                 ],
                 "pending": (),
             }

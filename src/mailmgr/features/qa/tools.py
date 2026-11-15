@@ -1,8 +1,10 @@
 """메인 에이전트의 읽기 전용 도구. 모델 인자와 결과 크기를 여기서 제한한다."""
 
+import ast
 import base64
 import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from datetime import date
 from typing import Any
@@ -151,6 +153,60 @@ def validate_call(call: ToolCall) -> None:
     _validate(call.args, spec.parameters)
     if call.args.get("date_from", "") > call.args.get("date_to", "9999-12-31"):
         raise ValueError("invalid_date_range")
+
+
+_TEXT_WRAPPERS = re.compile(r"^(?:```\w*|tool_code)\s*|\s*(?:```|<unused\d+>)\s*$")
+# Gemma 도구 호출 원문(`call:이름{키:<|"|>값<|"|>}`)이 연결에서 해석되지 않고 글로 오는 경우
+_GEMMA_TOKENS = re.compile(r"<\|?tool_call\|?>")
+_GEMMA_CALL = re.compile(r"(?:call:)?(\w+)(\{.*\})", re.DOTALL)
+_GEMMA_STRING = re.compile(r'<\|"\|>(.*?)<\|"\|>', re.DOTALL)
+
+
+def _gemma_call(name: str, body: str, allowed: set[str]) -> ToolCall | None:
+    strings: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        strings.append(match[1])
+        return f"\x00{len(strings) - 1}\x00"
+
+    held = re.sub(r"([{,]\s*)(\w+)\s*:", r'\1"\2":', _GEMMA_STRING.sub(hold, body))
+    restored = re.sub("\x00(\\d+)\x00", lambda m: json.dumps(strings[int(m[1])], ensure_ascii=False), held)
+    try:
+        args = json.loads(restored)
+        if name not in allowed or not isinstance(args, dict):
+            return None
+        call = ToolCall(id="text-0", name=name, args=args)
+        validate_call(call)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return None
+    return call
+
+
+def text_call(text: str, allowed: Iterable[str]) -> ToolCall | None:
+    """글 응답 전체가 `도구이름(인자=값, …)` 하나면 그 도구 호출.
+
+    로컬 모델이 도구 호출을 글로 쓰는 경우를 받는다.
+    """
+    body = _GEMMA_TOKENS.sub("", text).strip()
+    for _ in range(3):
+        body = _TEXT_WRAPPERS.sub("", body).strip()
+    native = _GEMMA_CALL.fullmatch(body)
+    if native:
+        return _gemma_call(native[1], native[2], set(allowed))
+    try:
+        node = ast.parse(body, mode="eval").body
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+            node = node.args[0] if len(node.args) == 1 and not node.keywords else node
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)) or node.args:
+            return None
+        if node.func.id not in set(allowed) or any(k.arg is None for k in node.keywords):
+            return None
+        args = {str(k.arg): ast.literal_eval(k.value) for k in node.keywords}
+        call = ToolCall(id="text-0", name=node.func.id, args=args)
+        validate_call(call)
+    except (SyntaxError, ValueError, TypeError, OverflowError, MemoryError, RecursionError):
+        return None
+    return call
 
 
 def bounded(text: str) -> str:

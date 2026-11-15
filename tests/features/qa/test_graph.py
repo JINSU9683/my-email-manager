@@ -47,6 +47,37 @@ def test_text_only_reply_gets_correction_and_counts():
     assert "submit_answer" in deps.llm.calls[1][1][-1].text
 
 
+def test_tool_call_written_as_text_is_taken_as_call():
+    responses = search_responses()
+    deps = setup(LlmResult('find_evidence(query="납품")', 1, "fake", "fake"), *responses[1:])
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered" and result.main_calls == 2
+    assert deps.search.calls[0][0] == "납품"
+
+
+def test_text_call_accepts_only_one_valid_known_call():
+    from mailmgr.features.qa.tools import MAIN_TOOLS, text_call
+
+    names = [t.name for t in MAIN_TOOLS]
+    wrapped = 'tool_code\nprint(submit_answer(answer="없음", not_found=["명단"]))<unused88>'
+    call = text_call(wrapped, names)
+    assert call is not None and call.name == "submit_answer" and call.args["not_found"] == ["명단"]
+    assert text_call("```\nfind_evidence(query='납품')\n```", names) is not None
+    assert text_call('find_evidence(query="납품")', ["submit_answer"]) is None  # 마무리에는 제출만
+    assert text_call('find_evidence(query="납품") 로 찾겠습니다', names) is None
+    assert text_call("find_evidence('납품')", names) is None  # 위치 인자
+    assert text_call('find_evidence(query="납품", bogus=1)', names) is None  # 인자 검사
+    assert text_call('delete_all(query="x")', names) is None
+    assert text_call("find_evidence(query=__import__('os'))", names) is None
+    # Gemma 도구 호출 원문이 해석되지 않고 글로 온 경우
+    gemma = 'find_evidence{query:<|"|>5월 14일, 명단: 총원<|"|>,variants:[<|"|>총원<|"|>]}<tool_call|>'
+    call = text_call(gemma, names)
+    assert call is not None and call.args == {"query": "5월 14일, 명단: 총원", "variants": ["총원"]}
+    call = text_call('<|tool_call>call:find_evidence{query:<|"|>새빛회 {점검}<|"|>}<tool_call|>', names)
+    assert call is not None and call.args == {"query": "새빛회 {점검}"}
+    assert text_call('find_evidence{query:<|"|>x<|"|>', names) is None
+
+
 def test_unsourced_units_rejected_once_then_dropped():
     deps = setup(
         tool("count_mails"),
