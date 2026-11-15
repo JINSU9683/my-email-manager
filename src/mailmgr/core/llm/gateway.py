@@ -276,6 +276,9 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             kwargs["reasoning_effort"] = st.effort
         if st.response_format:
             kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
+        if st.thinking is False and urlparse(ep.base_url).hostname != "api.openai.com":
+            # NVIDIA·vLLM·SGLang 계열의 대화 템플릿 규약. 기본으로 생각을 켜는 모델(Nemotron 등)을 끈다.
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         return ChatOpenAI(**kwargs)
     if ep.kind == EndpointKind.CODEX_EXEC:
         from mailmgr.core.llm.codex import ChatCodexExec

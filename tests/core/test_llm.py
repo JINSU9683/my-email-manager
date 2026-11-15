@@ -617,6 +617,18 @@ def test_openai_factory_passes_base_url_and_effort() -> None:
     assert str(model.openai_api_base) == "http://127.0.0.1:11434/v1"  # type: ignore[attr-defined]
 
 
+def test_openai_compatible_thinking_off_uses_chat_template_kwargs() -> None:
+    st = StageConfig("qa_main", "nvidia", "nvidia/nemotron-test", thinking=False, max_tokens=512)
+    nvidia = Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1")
+    model = default_chat_factory(nvidia, st, "k")
+    assert model.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}  # type: ignore[attr-defined]
+    # OpenAI 공식 주소는 이 인자를 받지 않는다. 생각 설정이 없으면 보내지 않는다.
+    official = Endpoint("openai", EndpointKind.OPENAI, "https://api.openai.com/v1")
+    assert default_chat_factory(official, st, "k").extra_body is None  # type: ignore[attr-defined]
+    unset = replace(st, thinking=None)
+    assert default_chat_factory(nvidia, unset, "k").extra_body is None  # type: ignore[attr-defined]
+
+
 def test_anthropic_factory_sends_effort_without_temperature() -> None:
     st = StageConfig("s", "claude-public", "claude-opus-5-5", effort="high", max_tokens=1024)
     model = default_chat_factory(EXTERNAL, st, "sk-test")
