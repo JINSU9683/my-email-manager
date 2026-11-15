@@ -14,7 +14,7 @@ LLM을 어디에 연결하고 단계마다 어떤 모델을 쓸지 사용자가 
 ## 요구사항
 
 - 2026-11-13 사용자 결정: 회사 메일 전송 허용·차단 옵션과 provider별 데이터 등급 검사를 제거한다. 사내의 대외 API 접근 제한은 네트워크에서 담당하므로 앱에서는 선택한 연결로 모든 단계 요청을 보낸다. 기존 설정의 `allowed` 값은 호환 목적으로 읽지만 동작에 영향을 주지 않는다.
-- Gemini API(Google AI Studio API 키)를 별도 연결 방식 `gemini`로 지원한다. 기본 주소는 `https://generativelanguage.googleapis.com/v1beta/openai`이며 기존 연결과 동일하게 모델 조회·연결 시험·키 저장·단계별 모델 선택을 제공한다. 호출은 Google의 OpenAI 호환 API를 사용하며 Gemini에서 공통으로 지원하는 effort는 low/medium/high다(xhigh/max는 high로 보낸다).
+- Gemini API(Google AI Studio API 키)를 별도 연결 방식 `gemini`로 지원한다. 기본 주소는 `https://generativelanguage.googleapis.com/v1beta/openai`이며 기존 연결과 동일하게 모델 조회·연결 시험·키 저장·단계별 모델 선택을 제공한다. 모델 조회는 이 주소(Google의 OpenAI 호환 API)로 하고, 대화 호출은 도구 호출의 생각 서명을 보존하려고 Google 공식 API로 한다(2026-11-15, [모듈 구조](../design-docs/module-structure-design.md#llm-게이트웨이-corellm)). Gemini에서 공통으로 지원하는 effort는 low/medium/high다(xhigh/max는 high로 보낸다).
 - OpenAI 호환 방식과 Claude(Anthropic Messages) 방식 endpoint를 모두 지원한다. endpoint를 등록할 때 연결 시험을 한다.
 - API 키 없이 Codex CLI 로그인으로 쓰는 `codex exec` 경로도 지원한다. 다른 연결과 동일하게 선택한 단계에 사용한다.
 - 단계(예: 등재 판정, 이미지 설명, 질의 변환, 요약·위키 갱신, 추출, 답변 생성, 초안 작성)마다 endpoint, 모델, effort, 시스템 프롬프트를 설정 탭에서 바꿀 수 있다.
@@ -28,7 +28,7 @@ LLM을 어디에 연결하고 단계마다 어떤 모델을 쓸지 사용자가 
 - API 키는 이 PC의 설정 화면에서 가리지 않고 보인다(서버는 127.0.0.1에만 열림). 저장 위치는 그대로 Windows 자격 증명 관리자다.
 - 모든 LLM 단계(이미지 해석·이미지 요약 포함)의 프롬프트를 탭에서 보고 고칠 수 있다. 기본값으로 되돌리기와 변경 이력을 두고, 결과마다 쓰인 프롬프트 버전을 남겨 바뀌기 전 결과와 구분한다.
 - 페르소나도 설정 탭에서 관리한다([회신 필요와 초안](reply-draft-spec.md)).
-- **도구 호출 방식(2026-11-14)**: 도구를 쓰는 단계는 단계마다 "도구 호출 방식"을 표준(OpenAI 방식 도구 호출, 기본)과 JSON(모델이 JSON 글로 도구를 고름) 중에서 정한다. Codex CLI처럼 표준 도구 호출이 없는 연결은 JSON 방식으로 쓴다. 표준 방식으로 불렀는데 모델이나 연결이 도구를 받지 못하면 JSON 방식으로 바꾸라는 안내를 보인다.
+- **도구 호출 방식(2026-11-14)**: 도구를 쓰는 단계는 단계마다 "도구 호출 방식"을 표준(OpenAI 방식 도구 호출, 기본)과 JSON(모델이 JSON 글로 도구를 고름) 중에서 정한다. 모든 연결 종류(Gemini 포함)의 기본은 표준이다(2026-11-15 사용자 결정). JSON은 Codex CLI처럼 표준 도구 호출이 없는 연결을 위한 대체 경로다. 표준 방식으로 불렀는데 모델이나 연결이 도구를 받지 못하면 JSON 방식으로 바꾸라는 안내를 보인다.
 - 질문 탭의 에이전트 단계 여섯 개는 "LLM 단계" 탭이 아니라 설정의 "에이전트" 탭에서 관리한다([질문 탭](agent-qa-spec.md#설정)). 연결 등록·연결 시험·모델 목록은 "LLM 단계" 탭에 그대로 둔다.
 - 사용자 이름과 이메일 주소는 설정의 "일반" 탭에서 관리한다([사용자 프로필](user-profile-spec.md)).
 - 모든 연결은 회사 메일 여부와 관계없이 선택한 단계에 사용한다. 대외 API 접근 제한은 실행 환경의 네트워크 정책을 따른다([ADR-0012](../design-docs/adr/0012-network-managed-api-access.md)).

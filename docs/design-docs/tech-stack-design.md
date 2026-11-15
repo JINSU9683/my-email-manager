@@ -23,7 +23,7 @@ last_updated: 2026-11-14
 | 로컬 LLM 실행기 | Ollama(기본), llama.cpp server(대체) | 둘 다 OpenAI 호환 API라 설정만 바꾸면 된다. | 설정 |
 | 로컬 모델 | Apache-2.0 계열 중 실측(Qwen3.5 4B/9B, Gemma 4 E4B, Kanana-1.5-8B, A.X 4.0 Light) | EXAONE·jina는 비상업 라이선스라 제외한다. | 설정 |
 | 에이전트 | LangGraph 1.x의 `StateGraph`를 직접 구성(완성형 에이전트·체크포인터는 쓰지 않음) | 필수 요구 기술이다. 호출 상한·다시 검색 횟수·근거 확인 같은 규칙을 코드로 강제하려고 직접 구성하고, 질문 대화는 qa 소유 표에 둔다([ADR-0013](adr/0013-agent-structure.md)). 사람 승인 단계(`interrupt`)가 필요한 P3 초안에서 체크포인터를 다시 검토한다. | 어려움 |
-| LLM 연결 | LangChain `ChatOllama`(로컬 Ollama, 단계별 문맥 길이) / `ChatOpenAI` / `ChatAnthropic`(base_url 지정), Codex CLI(`codex exec`) | OpenAI 호환과 Claude 방식을 모두 지원한다. `codex exec`는 API 키 대신 Codex 로그인으로 OpenAI 모델을 쓰는 경로다. LiteLLM은 공급망 사고 이력으로 제외한다. | LLM 게이트웨이 안 |
+| LLM 연결 | LangChain `ChatOllama`(로컬 Ollama, 단계별 문맥 길이) / `ChatOpenAI` / `ChatAnthropic`(base_url 지정) / `ChatGoogleGenerativeAI`(Gemini), Codex CLI(`codex exec`) | OpenAI 호환과 Claude 방식을 모두 지원한다. Gemini는 도구 호출의 생각 서명을 보존하려고 공식 클라이언트를 쓴다. `codex exec`는 API 키 대신 Codex 로그인으로 OpenAI 모델을 쓰는 경로다. LiteLLM은 공급망 사고 이력으로 제외한다. | LLM 게이트웨이 안 |
 | 트레이싱 | 자체 기록: 질문 대화와 함께 보관하는 실행 과정, 환경 변수로 켜는 상세 기록(JSON Lines 파일) | Arize Phoenix는 보류한다(2026-11-14). 의존성과 프로세스가 늘고 회사 PC 확인 항목이 생기는 데 비해 지금 필요한 것은 턴별 단계와 프롬프트·도구 인자 확인뿐이다. Langfuse는 Docker가 필요하고 LangSmith는 데이터가 외부로 나간다. | 쉬움 |
 | 스케줄 | Windows 작업 스케줄러(사용자 계정) + 앱 실행 중 APScheduler 3.x | 서비스 등록 없이 앱이 꺼져 있어도 실행된다. APScheduler 4는 알파 상태다. | 쉬움 |
 | 웹 | FastAPI + React + TypeScript, 메일 HTML 정제는 서버의 nh3(ammonia)와 iframe sandbox·CSP, 답변 Markdown은 react-markdown + remark-gfm(HTML 렌더링 없음) | [ADR-0007](adr/0007-local-web-app.md). 답변 렌더링은 허용 요소만 그리고 링크·이미지 주소를 검사한다([질문 탭 설계](agent-qa-design.md#화면)). | 어려움 |
