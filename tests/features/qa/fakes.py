@@ -56,6 +56,20 @@ def signed(*calls):
     return LlmResult("", 1, "fake", "fake", tool_calls=calls, message=message)
 
 
+class Coverage:
+    """답 점검(qa_coverage) 응답. 값은 JSON으로 보낼 객체, 글(LlmResult), 예외 중 하나다."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+def covered(*missing):
+    """빠진 항목 이름을 받아 답 점검 응답을 만든다. 없으면 모두 다룬 것이다."""
+    parts = [dict(part="다룬 항목", covered=True)]
+    parts.extend(dict(part=name, covered=False) for name in missing)
+    return Coverage(dict(parts=parts))
+
+
 class FakeLlm:
     def __init__(self, *responses, input_chars=20000, after_call=None, per_call=None):
         self.responses = list(responses)
@@ -71,9 +85,15 @@ class FakeLlm:
 
     def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
         self.calls.append((stage, list(messages), tools, time_left))
+        if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
+            # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
+            self.responses.insert(0, Coverage({"parts": []}))
         assert self.responses, f"예상하지 않은 모델 호출: {stage}"
         self.used += self.per_call
         response = self.responses.pop(0)
+        if isinstance(response, Coverage):
+            assert stage == "qa_coverage", f"답 점검 응답을 {stage}가 받았다"
+            response = response.value
         if isinstance(response, Exception):
             raise response
         result = response if isinstance(response, LlmResult) else reply(response)

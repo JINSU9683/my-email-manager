@@ -210,6 +210,7 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
                 dict(id="2", name="submit_answer", args=dict(answer="전체 0통입니다. [1]", not_found=[]))
             ],
         ),
+        AIMessage('{"parts":[{"part":"몇 통인가","covered":true}]}'),
         AIMessage('{"units":[{"n":1,"supported":true}]}'),
     ]
 

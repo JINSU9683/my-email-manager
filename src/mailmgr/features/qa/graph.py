@@ -12,6 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.tools import ToolCall, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
+from mailmgr.features.qa.coverage import COVERAGE_MIN_S, coverage_correction, uncovered_parts
 from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -42,6 +43,8 @@ class _State(TypedDict):
     draft: Draft | None
     not_found: tuple[str, ...]
     rejected: bool
+    # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
+    checked: bool
     final: bool
     keep: tuple[int, ...]
     result: RunResult | None
@@ -206,6 +209,7 @@ def build_graph(
             written = text_call(result.text, (s.name for s in specs))
             pending = (written,) if written else ()
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
+        accepted: Draft | None = None
         if submitted:
             try:
                 validate_call(pending[0])
@@ -219,15 +223,51 @@ def build_graph(
                         "pending": (),
                         "rejected": True,
                     }
-                trace(dict(kind="tool", name="submit_answer", args=pending[0].args, result="accepted"))
-                return {
-                    "draft": draft,
-                    "not_found": tuple(pending[0].args["not_found"]),
-                    "pending": (),
-                    "final": final,
-                }
+                accepted = draft
             except (ValueError, TypeError):
                 pass
+        if accepted is not None:
+            args = pending[0].args
+            not_found = tuple(args["not_found"])
+            # 되돌려도 다시 낼 호출·시간이 있을 때만 한 턴에 한 번 점검한다.
+            if (
+                not final
+                and not state["checked"]
+                and not budget.exhausted
+                and budget.time_left() >= COVERAGE_MIN_S
+            ):
+                started = budget.elapsed
+                missing = uncovered_parts(
+                    question, args["answer"], not_found, llm=observed, budget=budget, check_cancel=guard
+                )
+                sent_back = bool(missing)
+                executor.steps.append(
+                    dict(
+                        tool="check_coverage",
+                        uncovered=None if missing is None else len(missing),
+                        sent_back=sent_back,
+                        seconds=round(budget.elapsed - started, 3),
+                    )
+                )
+                trace(
+                    dict(
+                        kind="tool",
+                        name="check_coverage",
+                        args={},
+                        result=json.dumps(missing, ensure_ascii=False),
+                    )
+                )
+                if missing:
+                    return {
+                        "messages": [
+                            *messages,
+                            HumanMessage(coverage_correction(missing, args["answer"], not_found)),
+                        ],
+                        "pending": (),
+                        "checked": True,
+                    }
+            trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
+            return {"draft": accepted, "not_found": not_found, "pending": (), "final": final, "checked": True}
         if final:
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         if not pending or any(c.name == "submit_answer" for c in pending):
@@ -370,7 +410,15 @@ def run(
         summary_upto_seq=summary_upto_seq,
     )
     initial: _State = dict(
-        messages=[], pending=(), draft=None, not_found=(), rejected=False, final=False, keep=(), result=None
+        messages=[],
+        pending=(),
+        draft=None,
+        not_found=(),
+        rejected=False,
+        checked=False,
+        final=False,
+        keep=(),
+        result=None,
     )
     result = None
     progress("prepare")

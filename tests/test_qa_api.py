@@ -27,7 +27,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
 
-AGENT_STAGES = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact"}
+AGENT_STAGES = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact", "qa_coverage"}
 
 
 @pytest.fixture
@@ -290,14 +290,14 @@ def test_limits_roundtrip_and_bounds(api):
         assert client.get("/api/qa/settings").json()["limits"] == dict(max_calls=20, time_limit_s=600)
 
 
-def test_bulk_stage_change_touches_only_six_agent_stages(api):
+def test_bulk_stage_change_touches_only_seven_agent_stages(api):
     with api.connect() as (client, app):
         config = app.state.store.config
         save_stage(config, replace(load_stage(config, "qa_main"), tool_mode="json", max_tokens=4096))
         before = {s.stage: s for s in list_stages(config)}
         response = client.put("/api/qa/settings/stages", json={"endpoint": "ollama", "model": "fake-model"})
         assert response.status_code == 200
-        assert len(response.json()["items"]) == 6
+        assert len(response.json()["items"]) == 7
         after = {s.stage: s for s in list_stages(config)}
         for name, stage in after.items():
             assert stage == (

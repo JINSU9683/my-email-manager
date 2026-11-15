@@ -18,7 +18,15 @@ from mailmgr.features.qa import trace
 from mailmgr.features.qa.runner import Busy, QaRunner
 from mailmgr.features.qa.settings import Limits, load_limits, save_limits
 
-AGENT_STAGES = ("qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact")
+AGENT_STAGES = (
+    "qa_main",
+    "qa_evidence",
+    "qa_reader",
+    "qa_verify",
+    "qa_inquiry",
+    "qa_compact",
+    "qa_coverage",
+)
 Id = Annotated[int, Path(ge=1)]
 
 
@@ -209,7 +217,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             for name in AGENT_STAGES:
                 rows.setdefault(name, {}).update(endpoint=value.endpoint, model=value.model)
 
-        # 한 번의 원자적 설정 저장으로 여섯 단계만 바꾼다. 프롬프트·한도는 보존한다.
+        # 한 번의 원자적 설정 저장으로 일곱 단계만 바꾼다. 프롬프트·한도는 보존한다.
         config.update_yaml("settings.yaml", update)
         return {"items": [asdict(load_stage(config, name)) for name in AGENT_STAGES]}
 

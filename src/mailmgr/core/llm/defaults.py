@@ -101,6 +101,7 @@ def default_stages() -> dict[str, StageConfig]:
         ("qa_verify", 1024, 45),
         ("qa_inquiry", 512, 30),
         ("qa_compact", 1024, 45),
+        ("qa_coverage", 512, 30),
     ):
         stages.append(
             StageConfig(
@@ -113,7 +114,9 @@ def default_stages() -> dict[str, StageConfig]:
                 timeout=timeout,
                 retries=1,
                 thinking=False,
-                response_format="json" if name in {"qa_evidence", "qa_verify", "qa_inquiry"} else None,
+                response_format="json"
+                if name in {"qa_evidence", "qa_verify", "qa_inquiry", "qa_coverage"}
+                else None,
             )
         )
     return {stage.stage: stage for stage in stages}

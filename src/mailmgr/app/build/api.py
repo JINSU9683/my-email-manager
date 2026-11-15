@@ -105,6 +105,7 @@ STAGE_LABELS = {
     "qa_verify": "근거 확인",
     "qa_inquiry": "문의 판정",
     "qa_compact": "대화 요약",
+    "qa_coverage": "답 점검",
 }
 
 

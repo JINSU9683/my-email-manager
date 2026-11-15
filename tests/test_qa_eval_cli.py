@@ -33,7 +33,8 @@ def test_cli_writes_report_and_prints_summary(eval_store, monkeypatch, capsys, t
 
     runner = QaRunner(
         eval_store.data_dir,
-        lambda _: setup(tool("submit_answer", answer="", not_found=[]), per_call=TokenUsage(1234, 1000, 56)),
+        # 메인 호출과 답 점검 호출 두 번의 합이 1,234 · 1,000 · 56이다.
+        lambda _: setup(tool("submit_answer", answer="", not_found=[]), per_call=TokenUsage(617, 500, 28)),
         config=eval_store.config,
     )
 
@@ -251,7 +252,8 @@ def test_eval_api_completes_and_restores_last_result(eval_store):
             assert status["status"] == "done" and status["result"]["unknown_accuracy"] == 1
         with client_for_router() as client:
             result = client.get("/api/qa/eval").json()["result"]
-            assert result["questions"] == 1 and result["max_calls"] == 1
+            # 메인 호출 1회 + 답 점검 1회
+            assert result["questions"] == 1 and result["max_calls"] == 2
     finally:
         runner.close()
 

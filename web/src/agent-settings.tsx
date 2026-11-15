@@ -79,14 +79,14 @@ function BulkStages({ onChanged }: { onChanged: () => void }) {
   }, [])
   const apply = async () => {
     setPending(true); setMessage('')
-    try { await request('/qa/settings/stages', { endpoint, model }, undefined, 'PUT'); onChanged(); setMessage('여섯 단계의 연결과 모델을 바꿨습니다.') }
+    try { await request('/qa/settings/stages', { endpoint, model }, undefined, 'PUT'); onChanged(); setMessage('일곱 단계의 연결과 모델을 바꿨습니다.') }
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  return <section className="card setup-form" aria-label="한꺼번에 바꾸기"><h3>한꺼번에 바꾸기</h3><p>여섯 단계의 연결과 모델을 한 번에 바꿉니다. 다음 질문부터 쓰입니다.</p>
+  return <section className="card setup-form" aria-label="한꺼번에 바꾸기"><h3>한꺼번에 바꾸기</h3><p>일곱 단계의 연결과 모델을 한 번에 바꿉니다. 다음 질문부터 쓰입니다.</p>
     <label>한꺼번에 바꿀 연결<select disabled={pending} value={endpoint} onChange={e => { setEndpoint(e.target.value); setModel(models.find(m => m.endpoint === e.target.value)?.model ?? '') }}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
     <label>한꺼번에 바꿀 모델<select disabled={pending} value={model} onChange={e => setModel(e.target.value)}>{!model && <option value="">모델을 고르세요</option>}{models.filter(m => m.endpoint === endpoint).map(m => <option key={m.id} value={m.model}>{m.model}</option>)}</select></label>
     <p className="muted">연결과 모델은 LLM 단계 탭에서 등록하고 시험할 수 있습니다.</p>
-    <div className="actions"><button disabled={pending || !endpoint || !model} onClick={() => void apply()}>여섯 단계에 적용</button></div>
+    <div className="actions"><button disabled={pending || !endpoint || !model} onClick={() => void apply()}>일곱 단계에 적용</button></div>
     {message && <p role="status">{message}</p>}
   </section>
 }
