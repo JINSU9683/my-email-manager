@@ -54,3 +54,13 @@ def test_source_line_rejects_changed_or_cross_line_text() -> None:
     assert source_line("납품은 11월 20일로 확정되었습니다.", "납품은 11월 21일로 확정되었습니다.") is None
     assert source_line(PLAIN, "한도 안 필요 영수증 20,000원") is None
     assert source_line(PLAIN, "20,000") is None
+
+
+def test_table_header_only_for_body_rows():
+    from mailmgr.features.qa.domain.excerpt import table_header
+
+    source = "안내 문장입니다.\n\n| 항목 | 값 |\n|---|---|\n| 무게 | 12 kg |\n| 길이 | 3 m |\n"
+    assert table_header(source, "| 길이 | 3 m |") == "| 항목 | 값 |"
+    assert table_header(source, "길이 3 m") == "| 항목 | 값 |"
+    assert table_header(source, "| 항목 | 값 |") is None
+    assert table_header(source, "안내 문장입니다.") is None

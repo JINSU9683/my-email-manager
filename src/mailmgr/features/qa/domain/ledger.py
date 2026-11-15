@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from mailmgr.features.qa.domain.excerpt import find_excerpt, source_line
+from mailmgr.features.qa.domain.excerpt import find_excerpt, source_line, table_header
 from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 
@@ -26,6 +26,7 @@ class Evidence:
     mail_ids: tuple[int, ...] = ()
     mailbox_filter: dict[str, object] | None = None
     label: str = ""
+    table_header: str | None = None  # 근거 확인 문맥. 저장하지 않는다.
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class Ledger:
             part,
             attachment_id,
             blob_hash,
+            table_header=table_header(source, excerpt),
         )
         return number
 

@@ -26,7 +26,16 @@ def _parse(text: str) -> dict[str, Any]:
     return value
 
 
-def _evidence(evidence: Evidence, deps: Deps) -> dict[str, object]:
+def _file_name(evidence: Evidence, deps: Deps, names: dict[int, dict[str, str]]) -> str | None:
+    if evidence.owner_kind == "mail" or evidence.mail_id is None or evidence.blob_hash is None:
+        return None
+    if evidence.mail_id not in names:
+        mail = deps.read.mail_text(evidence.mail_id)
+        names[evidence.mail_id] = {f.blob_hash: f.name for f in mail.files if f.name} if mail else {}
+    return names[evidence.mail_id].get(evidence.blob_hash)
+
+
+def _evidence(evidence: Evidence, deps: Deps, names: dict[int, dict[str, str]]) -> dict[str, object]:
     if evidence.kind == "query":
         return dict(
             kind="query",
@@ -38,6 +47,10 @@ def _evidence(evidence: Evidence, deps: Deps) -> dict[str, object]:
     result: dict[str, object] = dict(kind=evidence.kind, header=evidence.header)
     if evidence.kind == "passage":
         result["text"] = evidence.text
+        if evidence.table_header:
+            result["table_header"] = evidence.table_header
+        if name := _file_name(evidence, deps, names):
+            result["file"] = name
     return result
 
 
@@ -51,6 +64,7 @@ def verify(
 ) -> tuple[int, ...]:
     """compose(keep=...)에 넘길 0부터 시작하는 단위 첨자를 반환한다."""
     kept: list[int] = []
+    names: dict[int, dict[str, str]] = {}
     start = 0
     while start < len(draft.units):
         check_cancel()
@@ -64,7 +78,7 @@ def verify(
                         n=start + i + 1,
                         text=u.text,
                         code=u.code,
-                        evidence=[_evidence(ledger.get(n), deps) for n in u.evidence],
+                        evidence=[_evidence(ledger.get(n), deps, names) for n in u.evidence],
                     )
                     for i, u in enumerate(units)
                 ]

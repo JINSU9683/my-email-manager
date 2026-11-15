@@ -57,3 +57,24 @@ def source_line(source: str, excerpt: str) -> str | None:
         if MIN_CHARS <= len(_compact(line)) <= MAX_CHARS and _covered(_MARKS.sub("", _compact(line)), quote):
             return line
     return None
+
+
+_SEPARATOR = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$")
+
+
+def table_header(source: str, excerpt: str) -> str | None:
+    """근거 문장이 Markdown 표의 본문 행이면 그 표의 머리글 행. 아니면 None."""
+    quote = _MARKS.sub("", _compact(re.split(r"…|\.{3}", excerpt)[0]))[:12]
+    if len(quote) < 3:
+        return None
+    lines = [line.strip() for line in unicodedata.normalize("NFC", source).splitlines()]
+    for index, line in enumerate(lines):
+        if not line.startswith("|") or quote not in _MARKS.sub("", _compact(line)):
+            continue
+        top = index
+        while top > 0 and lines[top - 1].startswith("|"):
+            top -= 1
+        if top + 1 < len(lines) and _SEPARATOR.match(lines[top + 1]) and index > top + 1:
+            return lines[top]
+        return None
+    return None

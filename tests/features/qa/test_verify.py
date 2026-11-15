@@ -139,3 +139,22 @@ def test_local_verify_rejects_contradiction(tmp_path):
         )
         == ()
     )
+
+
+def test_verify_input_carries_table_header_and_file_name():
+    from dataclasses import replace
+
+    from mailmgr.features.qa.ports import FileRef
+
+    table = "| 항목 | 이전 기준 | 새 기준 |\n|---|---|---|\n| 점심 한도 | 10,000원 | 20,000원 |"
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    mail = deps.read.mails[1]
+    deps.read.mails[1] = replace(mail, files=(FileRef("h1", 3, "기준표.xlsx", "attachment", True, None),))
+    ledger = Ledger()
+    ledger.add_passage(
+        1, table, "| 점심 한도 | 10,000원 | 20,000원 |", owner_kind="attachment", blob_hash="h1"
+    )
+    check(deps, "새 기준의 점심 한도는 20,000원입니다. [1]", ledger)
+    sent = deps.llm.calls[0][1][-1].content
+    assert '"table_header": "| 항목 | 이전 기준 | 새 기준 |"' in sent
+    assert '"file": "기준표.xlsx"' in sent
