@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-11-14
+last_updated: 2026-11-15
 ---
 
 # 데이터 모델
@@ -143,7 +143,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `llm_stage`·`llm_stage_history` | core.llm | 이전 단계·프롬프트·이력 보존용. 내보내기 뒤 YAML·Markdown·`.history` 사용 |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
 | `qa_conversation` | qa | 질문 대화(제목, 오래된 턴의 요약) |
-| `qa_turn` | qa | 턴: 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정 |
+| `qa_turn` | qa | 턴: 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적 |
 | `qa_citation`·`qa_citation_excerpt`·`qa_citation_mail` | qa | 턴의 출처(메일 또는 조회 조건), 근거 문장, 조회 조건 출처가 보여 줄 메일 |
 | `qa_turn_mail` | qa | 턴의 답변·실행 과정에 내용이 남은 메일(완전 삭제 반영용) |
 | `qa_eval_run` | qa | 답변 평가 결과(숫자만) |

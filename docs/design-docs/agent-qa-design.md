@@ -3,7 +3,7 @@ type: Design
 title: 질문 탭(에이전트)
 description: 메인 ReAct 에이전트와 서브 에이전트, 도구, 답변 형식과 근거 확인, 질문 대화 저장, 실행 관리, API, 화면, 답변 평가
 status: accepted
-last_updated: 2026-11-14
+last_updated: 2026-11-15
 ---
 
 # 질문 탭(에이전트)
@@ -349,6 +349,7 @@ class QaLlm(Protocol):
         validate: Callable[[str], object] | None = None, time_left: float | None = None,
     ) -> LlmResult: ...
     def input_chars(self, stage: str) -> int: ...
+    def usage(self) -> TokenUsage: ...  # 이 객체로 부른 모든 시도의 토큰 누적(input, cached_input, output)
 ```
 
 - 읽기 포트는 등재·기록 전용 메일만 돌려준다. `mail_text`·`file_text`는 제외·삭제된 메일, 그 메일의 것이 아닌 파일에 `None`을 준다. `rows`는 대상이 아닌 번호를 빼고 준다.
@@ -383,7 +384,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 | 표 | 내용 | 주요 열 |
 |---|---|---|
 | `qa_conversation` | 질문 대화 | `title`, `created_at`, `updated_at`, `summary`, `summary_upto_seq` |
-| `qa_turn` | 턴(질문 하나, 답변, 실행 상태) | `conversation_id`, `seq`, `question`, `status`(running·done·failed·stopped), `outcome`(answered·partial·unknown), `answer_md`, `not_found`(JSON), `removed_count`, `notices`(JSON), `process`(JSON), `error`, `started_at`, `finished_at`, `main_calls`, `llm_calls`, `research_count` |
+| `qa_turn` | 턴(질문 하나, 답변, 실행 상태) | `conversation_id`, `seq`, `question`, `status`(running·done·failed·stopped), `outcome`(answered·partial·unknown), `answer_md`, `not_found`(JSON), `removed_count`, `notices`(JSON), `process`(JSON), `error`, `started_at`, `finished_at`, `main_calls`, `llm_calls`, `research_count`, `input_tokens`, `cached_input_tokens`, `output_tokens` |
 | `qa_citation` | 출처(턴 안 번호) | `turn_id`, `number`, `kind`(mail·query), `mail_id`, `query`(JSON: 도구, 조건, 결과 수, 메일함 필터) |
 | `qa_citation_excerpt` | 근거 문장 | `citation_id`, `seq`, `text`, `fallback`, `owner_kind`, `part`, `attachment_id`, `blob_hash` |
 | `qa_citation_mail` | 조회 조건 출처가 보여 줄 메일 | `citation_id`, `seq`, `mail_id` |
@@ -414,6 +415,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 - **다시 시도**: 실패·중지된 마지막 턴을 같은 턴 번호로 다시 실행한다.
 - **사용자 활동**: 러너가 시작과 단계마다 적재 작업자에 활동을 알리고, 질문 실행·상태 조회 요청도 활동으로 센다.
 - **시간**: 모델 호출마다 남은 시간을 넘기지 않게 한다. 마무리 여유까지 지나면 `timeout`으로 실패한다.
+- **토큰 누적**: `app/qa_llm.py`의 `QaLlm.call`이 실행 기록(`ai_run`) 줄을 저장할 때마다 그 줄의 입력·캐시 입력·출력 토큰을 객체 안 합계에 더한다(잠금으로 보호, 값이 없으면 0). 오류를 다시 던지기 전에 더하므로 실패한 시도와 재시도도 들어간다. 메인 에이전트와 서브 에이전트·이미지 묻기가 모두 같은 `QaLlm`을 쓰므로 한 턴의 합이 된다. 러너는 실행을 시작할 때 `usage()` 기준값을 잡아 두고 상태 조회 때마다 현재 값과의 차이를 읽는다. 근거 찾기처럼 한 노드 안에서 여러 번 부르는 호출도 노드 경계를 기다리지 않고 보인다. 턴이 완료·실패·중지·시간 초과로 끝날 때 그때의 누적을 `qa_turn`의 세 열에 저장하고, 다시 시도하면 0으로 되돌린다. 답변 평가의 판정 호출(`qa_eval_judge`)은 별도 `QaLlm`이라 들어가지 않는다.
 - 서버 로그에는 턴 번호, 상태, 걸린 시간, 호출 수만 남긴다.
 
 ## API (`app/qa_api.py`, `app/profile_api.py`)
@@ -424,7 +426,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 | `GET /api/qa/conversations/{id}` | 질문 대화와 턴들(질문, 상태, 결과, 답변, 출처, 안내, 실행 과정) |
 | `DELETE /api/qa/conversations/{id}` | 지우기(실행 중이면 먼저 중지) |
 | `POST /api/qa/ask` | `{conversation_id \| null, question}` → `{conversation_id, turn_id}`. 실행 중이면 409 |
-| `GET /api/qa/turns/{id}` | 실행 중이면 진행 단계와 지난 시간, 끝났으면 턴 전체 |
+| `GET /api/qa/turns/{id}` | 실행 중이면 진행 단계·지난 시간·토큰 누적, 끝났으면 턴 전체. 둘 다 `tokens: {input, cached_input, output}`을 준다 |
 | `POST /api/qa/turns/{id}/stop`, `/retry` | 중지, 다시 시도 |
 | `GET /api/qa/turns/{id}/trace` | 그 턴의 상세 기록 줄들. 파일이 없으면 404 |
 | `GET /api/qa/settings` | 실행 한도, 상세 기록 상태(켜짐 여부, 폴더), 실행 중인 턴 |
@@ -493,7 +495,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 #### 출처 번호, 진행 단계와 과정 보기
 
 - **출처 번호**: 사실 단위 끝에 본문과 같은 줄로 붙이는 작은 사각 버튼이다. 기본 크기는 최소 26×26px, 모서리는 6px이며 옅은 파란 배경과 파란 글씨·테두리를 쓴다. 선택한 번호는 파란 배경·흰 글씨로 표시한다. 키보드 초점 표시와 “출처 1 열기”처럼 동작을 알 수 있는 이름을 제공한다.
-- **진행 단계**: 실행 중인 턴에 흰색 상태 카드를 둔다. 현재 단계명과 경과 시간(예: **근거 확인 중 · 15초**), 필요한 짧은 상태 설명, **중지**를 표시한다. 서버 상태를 1초 간격으로 갱신하며 진행률 퍼센트나 고정된 전체 단계 수를 추정하지 않는다. 근거 확인이 끝난 최종 답변은 한 번에 보인다. 실패·중지 상태와 **다시 시도**는 해당 턴에 표시한다.
+- **진행 단계**: 실행 중인 턴에 흰색 상태 카드를 둔다. 현재 단계명과 경과 시간, 토큰 누적(예: **근거 확인 중 · 15초 · 토큰 입력 12,345 (캐시 6,000) · 출력 456**, 천 단위 쉼표, 캐시는 0보다 클 때만), 필요한 짧은 상태 설명, **중지**를 표시한다. 서버 상태를 1초 간격으로 갱신하며 진행률 퍼센트나 고정된 전체 단계 수를 추정하지 않는다. 근거 확인이 끝난 최종 답변은 한 번에 보인다. 실패·중지 상태와 **다시 시도**는 해당 턴에 표시한다. 끝난 턴에는 같은 형식의 토큰 누적을 흐린 작은 글자로 답변(또는 실패 문구) 아래에 남긴다.
 - **과정 보기**: 완료 답변 아래 구분선 뒤에 `▶ 과정 보기 · N단계 · N초` 한 줄을 기본으로 접어 둔다. 펼치면 아래로 늘어나는 실행 순서 목록에 각 단계의 경과 시간·단계명·조건을 보인다. 검색어·기간, 다시 검색 횟수(최대 2회), 읽은 근거와 뺀 건수도 이 안에서 확인한다. 실제 실행 기록에 있는 단계만 나열하며 시안의 4단계를 고정하지 않는다.
 - **안내와 상세 기록**: 근거를 확인하지 못해 뺀 건수, 확인하지 못한 부분, 키워드 검색만 사용, 한도 도달 안내는 과정을 열지 않아도 답변 아래에서 보인다. 뺀 내용과 이유는 과정 안에서 추가로 펼친다. 상세 기록이 켜져 있으면 질문 화면에 **상세 기록 켜짐**을 표시하고, 기록 파일이 있는 턴은 과정 안에서 단계별 프롬프트·도구 인자·도구 결과를 더 펼친다. 상세 기록은 줄을 감는 일반 글자로만 표시한다.
 
@@ -525,7 +527,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 - CLI: `mailmgr qa eval [--data-dir 폴더] [--qa-file 파일] [--followups 파일] [--sample N --seed S] [--report 파일] [--resume]`.
   - `--qa-file`이 없으면 검색 평가 세트(`search_eval_question`)를 쓴다.
   - `--sample`은 유형별로 고르게 N문항을 뽑는다(모델 비교용).
-  - `--report`는 문항별 결과(질문, 답변, 출처, 판정, 시간, 호출 수)를 JSON Lines로 쓴다. `--resume`은 그 파일에 있는 문항을 건너뛴다.
+  - `--report`는 문항별 결과(질문, 답변, 출처, 판정, 시간, 호출 수, 턴별 `tokens`)를 JSON Lines로 쓴다. `--resume`은 그 파일에 있는 문항을 건너뛴다.
 - 지표(코드가 계산):
   - **출처 정확도**: 답변이 인용한 메일에 정답 메일이 하나 이상 있는 문항의 비율(정답 메일이 있는 문항 대상).
   - **모름 비율**: 결과가 `unknown`인 문항의 비율.
@@ -534,6 +536,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
   - **모름 정확**(근거 메일이 없는 문항): 결과가 `unknown`인 비율. 유형으로 고르지 않는다. 샘플의 `unresolved` 문항은 근거 메일이 있는 "미결" 답이라 대상이 아니다.
   - **필수 검사**: 출처 없는 사실 단위 수, 다시 검색 2회 초과 문항 수.
   - 문항당 시간·모델 호출 수의 평균과 최댓값.
+  - **토큰 합**: 모든 문항·턴의 입력·캐시 입력·출력 토큰 합(실패한 문항의 그때까지 누적 포함, 판정 호출 제외). CLI 요약 끝에 `토큰 입력 N · 캐시 입력 N · 출력 N` 한 줄로 보인다.
 - 이어 묻기 세트는 2턴 대화 10개이며 둘째 턴의 답변 정확·출처 정확도를 낸다.
 
 ## 보안
