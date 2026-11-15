@@ -490,3 +490,4 @@ def test_ellipsis_pieces_in_order():
   필수 검사 0건. 실행 실패 1건은 `llm_unavailable`(Ollama 호출 실패)이다. 기준선 대비 좋아진 문항 23, 나빠진 문항 7(multi_hop 2, docx_fact 2, same_attachment·merged_table·vehicle_context 각 1).
 
   유형별 판정 정확(기준선 → 재측정): web_link 0→5/5, pdf_fact 0→3/3, xlsx_fact 3→6/6, same_attachment 1→3/6, body_fact 5→7/8, table_fact 5→7/7, english 3→4/4, unresolved 3→4/4, html_attachment_fact 2→3/3, image_only 0→0/6, message_file 0→0/2, multi_hop 5→3/17, docx_fact 5→4/8, vehicle_context 1→0/5, 나머지 같음. image_only는 이미지 설명에 색·눈금 같은 세부가 없어 여전히 답하지 못한다(이미지 해석 품질 문제).
+- 2026-11-15: 사용자 결정. image_only 유형은 이미지 해석 모델의 품질 문제로 보고 후속 과제로 미룬다. P2 지표는 이 유형(6문항)을 뺀 90문항으로 정리한다: 판정 정확 기준선 39 (43.3%) → 재측정 55 (61.1%), 출처 정확도 54 (60.0%) → 64 (71.1%).
