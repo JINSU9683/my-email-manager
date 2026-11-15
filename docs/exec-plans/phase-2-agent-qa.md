@@ -491,3 +491,4 @@ def test_ellipsis_pieces_in_order():
 
   유형별 판정 정확(기준선 → 재측정): web_link 0→5/5, pdf_fact 0→3/3, xlsx_fact 3→6/6, same_attachment 1→3/6, body_fact 5→7/8, table_fact 5→7/7, english 3→4/4, unresolved 3→4/4, html_attachment_fact 2→3/3, image_only 0→0/6, message_file 0→0/2, multi_hop 5→3/17, docx_fact 5→4/8, vehicle_context 1→0/5, 나머지 같음. image_only는 이미지 설명에 색·눈금 같은 세부가 없어 여전히 답하지 못한다(이미지 해석 품질 문제).
 - 2026-11-15: 사용자 결정. image_only 유형은 이미지 해석 모델의 품질 문제로 보고 후속 과제로 미룬다. P2 지표는 이 유형(6문항)을 뺀 90문항으로 정리한다: 판정 정확 기준선 39 (43.3%) → 재측정 55 (61.1%), 출처 정확도 54 (60.0%) → 64 (71.1%).
+- 2026-11-15: 사용자 결정. 샘플의 `unresolved` 4문항은 근거 메일이 있는 "미결" 답이므로 "모두 모른다고 답함" 필수 검사에서 빼고 판정 정확으로 채점한다(재측정 4/4). 모름 정확은 유형이 아니라 근거 메일이 없는 문항으로 계산한다. 근거가 정말 없는 문항을 평가 세트에 넣는 일은 후속 과제다.

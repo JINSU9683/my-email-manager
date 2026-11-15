@@ -43,6 +43,15 @@ def test_unknown_rate_and_unresolved_accuracy():
     assert summary["unknown_accuracy"] == 0.5
 
 
+def test_unresolved_with_evidence_is_scored_like_other_types():
+    summary = evaluation.evaluate(
+        [question("a", "unresolved", (1,), must=("미결",))],
+        lambda q, h: result("아직 미결입니다 [1](#cite-1)"),
+    )
+    assert summary["unknown_accuracy"] is None
+    assert summary["answer_accuracy"] == 1
+
+
 def test_answer_accuracy_ignores_case_and_spaces():
     summary = evaluation.evaluate(
         [question(must=("A B", "다 음"))], lambda q, h: result("ab 다\n음 [1](#cite-1)")

@@ -219,7 +219,7 @@ def _score(
         answer_correct=all(_normalize(s) in _normalize(answer.answer_md) for s in expected.must_contain)
         if expected.must_contain
         else None,
-        unknown_correct=answer.outcome == "unknown" if q.type == "unresolved" else None,
+        unknown_correct=answer.outcome == "unknown" if not expected.answer_mail_ids else None,
         seconds=seconds,
         calls=calls,
         unsourced_units=unsourced,
@@ -335,7 +335,7 @@ def evaluate(
                         answer_correct=False if q.turns[-1].must_contain else None,
                         judged_correct=False if q.turns[-1].must_contain else None,
                         judge_failed=False,
-                        unknown_correct=False if q.type == "unresolved" else None,
+                        unknown_correct=False if not q.turns[-1].answer_mail_ids else None,
                         seconds=monotonic() - began,
                         calls=calls,
                         unsourced_units=unsourced,
