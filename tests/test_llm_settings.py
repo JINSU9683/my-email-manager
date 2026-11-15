@@ -61,7 +61,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "ollama",
             "gemma4:e4b",
             512,
-            8192,
+            32768,
         )
         # 이미지에 묻기는 이미지 모델을 쓰는 일반 단계다. 응답은 글이다.
         image = stages["qa_image"]

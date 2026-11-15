@@ -9,12 +9,18 @@ from urllib.parse import urlsplit
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def warm(base_url: str, model: str, timeout: float = 30) -> bool:
-    """프롬프트 없이 로컬 모델만 올리고 명시적인 GPU 양보 전까지 유지한다."""
+def warm(base_url: str, model: str, timeout: float = 30, *, num_ctx: int | None = None) -> bool:
+    """프롬프트 없이 로컬 모델만 올리고 명시적인 GPU 양보 전까지 유지한다.
+
+    num_ctx는 실제 호출과 같게 준다. 다르면 Ollama가 첫 호출에서 모델을 다시 올린다.
+    """
     parts = urlsplit(base_url)
     if parts.scheme not in {"http", "https"} or parts.hostname not in LOCAL_HOSTS:
         return False
-    body = json.dumps({"model": model, "stream": False, "keep_alive": -1}).encode()
+    payload: dict[str, object] = {"model": model, "stream": False, "keep_alive": -1}
+    if num_ctx is not None:
+        payload["options"] = {"num_ctx": num_ctx}
+    body = json.dumps(payload).encode()
     request = urllib.request.Request(  # noqa: S310 - 로컬 주소만 허용
         f"{parts.scheme}://{parts.netloc}/api/generate",
         data=body,

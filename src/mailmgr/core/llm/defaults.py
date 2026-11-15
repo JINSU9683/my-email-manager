@@ -56,6 +56,7 @@ def default_stages() -> dict[str, StageConfig]:
             "gemma4:e4b",
             system_prompt=package_prompt("query_rewrite"),
             max_tokens=256,
+            num_ctx=32768,  # 질문 단계와 같게 해 Ollama 재적재를 막는다
             timeout=8,
             retries=0,
             thinking=False,
@@ -75,7 +76,7 @@ def default_stages() -> dict[str, StageConfig]:
             "gemma4:e4b",
             system_prompt=package_prompt("qa_eval_judge"),
             max_tokens=512,
-            num_ctx=8192,
+            num_ctx=32768,  # 질문 단계와 같게 해 Ollama 재적재를 막는다
             timeout=30,
             retries=1,
             thinking=False,
