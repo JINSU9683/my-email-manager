@@ -43,7 +43,7 @@ last_updated: 2026-11-14
    │   도구 실행
    │      find_evidence ──▶ 근거 찾기: 검색 → 관련도 채점 → (없으면) 다시 검색
    │      explore ────────▶ 읽기·탐색: 메일·스레드·첨부·OKF 문서를 읽는 작은 ReAct
-   │      count_mails · list_mails · get_thread ──▶ 읽기 포트
+   │      count_mails · list_mails · get_thread · find_attachment ──▶ 읽기 포트
    │      list_unreplied ─▶ 후보 조회 → 문의 판정
    │      submit_answer ──▶ 형식 검사
    │      │
@@ -87,8 +87,11 @@ LangGraph `StateGraph`로 직접 구성한다(체크포인터 없음). 노드는
 | `count_mails` | `date_from`, `date_to`, `sender`, `participant`, `folders`, `has_attachment`, `state`(`indexed`·`record_only`), `to_me`(`to`·`cc`) | 조회 조건 근거 번호와 메일 수 |
 | `list_mails` | `count_mails`의 인자, `order`(`newest`·`oldest`), `limit`(기본 20, 최대 50) | 조회 조건 근거 번호, 줄마다 머리글 근거 번호·메일 번호·날짜·보낸 사람·제목·요약(안내용) |
 | `get_thread` | `mail_id` | 그 스레드의 메일을 보낸 순서로, `list_mails`와 같은 줄 형식 |
+| `find_attachment` | `name`(필수, 파일 이름 일부, 1~200자), `order`(`oldest`·`newest`, 기본 `oldest`), `limit`(기본 20, 최대 50) | 조회 조건 근거 번호, `list_mails`와 같은 줄 형식에 줄마다 그 메일의 맞은 첨부 이름(줄마다 최대 5개) |
 | `list_unreplied` | `days`(기본 30, 최대 365), `limit`(기본 50, 최대 50) | 조회 조건 근거 번호와 미회신 메일 줄 |
 | `submit_answer` | `answer`(Markdown, 사실 단위마다 끝에 `[근거 번호]`), `not_found`(메일에서 찾지 못한 것의 이름, 최대 5개·각 40자) | 형식 검사 결과 |
+
+`find_attachment`는 본문에 들어간 이미지(`is_inline`)를 빼고, 대소문자·공백을 무시한 파일 이름 부분 일치로 첨부를 고른 뒤, 고른 첨부와 내용(`blob_hash`)이 같은 첨부도 더한다. 대상 메일(등재·기록 전용)만 돌려주고 기본은 보낸 순서라 첫 줄이 처음 보낸 메일이다. 조회 조건 근거에는 `name`, `order`와 맞은 첨부 이름 목록(`matched_files`, 중복 없이 최대 20개)을 넣어, 근거 확인이 "이 파일이 첨부된 메일"이라는 주장을 확인할 수 있게 한다. 메일함 화면에는 첨부 이름 필터가 없어 "메일함에서 모두 보기"는 없다.
 
 메일 해석 요약은 줄에 "안내용"으로만 보인다. 모델이 만든 글이므로 근거로 등록하지 않으며, 내용을 답하려면 `explore`로 원문을 읽어야 한다.
 
@@ -310,6 +313,7 @@ class QaReadPort(Protocol):
     def count_mails(self, query: MailQuery) -> int: ...
     def list_mails(self, query: MailQuery, *, newest_first: bool = True, limit: int = 20) -> list[MailRow]: ...
     def thread_of(self, mail_id: int) -> list[MailRow]: ...
+    def mails_with_attachment(self, name: str, *, newest_first: bool = False, limit: int = 20) -> list[tuple[MailRow, tuple[str, ...]]]: ...
     def unreplied_candidates(self, *, days: int = 30, limit: int = 60) -> list[UnrepliedCandidate]: ...
     def mail_text(self, mail_id: int) -> MailText | None: ...
     def file_text(self, mail_id: int, blob_hash: str) -> str | None: ...
