@@ -11,6 +11,7 @@ dependencies = [
     "kiwipiepy>=0.24.1,<0.25",
     "langchain-anthropic>=1.0",
     "langchain-core>=1.0",
+    "langchain-google-genai>=3.1.0",
     "langchain-ollama>=1.1.0",
     "langchain-openai>=1.0",
     "langgraph>=1.2,<2",
@@ -139,6 +140,7 @@ forbidden_modules = [
     "langchain_core",
     "langchain_openai",
     "langchain_anthropic",
+    "langchain_google_genai",
     "langchain_ollama",
     "ollama",
 ]

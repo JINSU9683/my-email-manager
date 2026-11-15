@@ -6,11 +6,11 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypedDict
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.core.llm.tools import ToolCall
+from mailmgr.core.llm.tools import ToolCall, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
 from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
 from mailmgr.features.qa.domain.context import Turn, history_text
@@ -242,10 +242,12 @@ def build_graph(
                 ],
                 "pending": (),
             }
+        # 앞에서부터 3개만 실행한다(Gemini는 첫 호출에 생각 서명을 둔다).
         pending = tuple(pending[:3])
         # 모델이 중복 ID를 보내도 메시지 쌍이 일치하게 로컬 ID를 부여한다.
         pending = tuple(replace(c, id=f"main-{budget.calls}-{i}") for i, c in enumerate(pending))
-        ai = AIMessage(content="", tool_calls=[dict(name=c.name, args=c.args, id=c.id) for c in pending])
+        # 표준 호출이면 모델이 돌려준 응답을 복사해 넣는다. 글로 쓴 호출(text_call)만 새로 만든다.
+        ai = history_message(result.message if result.tool_calls else None, pending)
         return {"messages": [*messages, ai], "pending": pending}
 
     def agent(state: _State) -> dict[str, Any]:

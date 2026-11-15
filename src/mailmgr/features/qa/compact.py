@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+from mailmgr.core.llm.tools import without_args
 from mailmgr.features.qa.domain.context import Turn, history_text, plan_compaction
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import QaLlm
@@ -72,9 +73,8 @@ def trim_messages(messages: Sequence[BaseMessage], limit: int) -> list[BaseMessa
                 result[i] = message.model_copy(update={"content": text})
                 size -= len(message.text) - len(text)
         elif isinstance(message, AIMessage):
-            trimmed = message.model_copy(
-                update={"content": "", "tool_calls": [{**c, "args": {}} for c in message.tool_calls]}
-            )
+            # 공급사 값(생각 서명 등)은 남기고 글과 인자만 비운다.
+            trimmed = without_args(message, drop_text=True)
             result[i] = trimmed
             size -= message_chars(message) - message_chars(trimmed)
     return result

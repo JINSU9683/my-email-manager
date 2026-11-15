@@ -5,8 +5,9 @@
 - API 접근 제한은 실행 환경의 네트워크 정책이 담당한다. 데이터 등급으로 호출을 제한하지 않는다.
 - 모든 시도는 같은 트랜잭션에 실행 기록(`ai_run`)을 남기고 마지막 번호를 돌려준다.
   AI층 결과는 이 번호를 저장한다.
-- 연결은 LangChain `ChatOllama`(로컬 Ollama), `ChatOpenAI`(OpenAI 호환·Gemini), `ChatAnthropic`(Claude 방식),
-  `ChatCodexExec`(`codex exec`)로 한다.
+- 연결은 LangChain `ChatOllama`(로컬 Ollama), `ChatOpenAI`(OpenAI 호환), `ChatGoogleGenerativeAI`(Gemini),
+  `ChatAnthropic`(Claude 방식), `ChatCodexExec`(`codex exec`)로 한다. 공급사 차이는 여기(모델 생성)와
+  `tools.history_message`에서만 다룬다.
 """
 
 from __future__ import annotations
@@ -31,7 +32,14 @@ from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_endpoint, load_stage
 from mailmgr.core.llm.credentials import CredentialStore
 from mailmgr.core.llm.prompts import remember_prompt
-from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited, RateLimiter, RateStats, TestStopped
+from mailmgr.core.llm.rate_limit import (
+    PROCESS_RATE_LIMITER,
+    RateLimited,
+    RateLimiter,
+    RateStats,
+    TestStopped,
+    http_status,
+)
 from mailmgr.core.llm.runs import KeepsRuns, RunRow, insert_run
 from mailmgr.core.llm.tools import (
     ToolCall,
@@ -60,6 +68,8 @@ class LlmResult:
     status: str = "done"
     attempts: int = 1
     tool_calls: tuple[ToolCall, ...] = ()
+    # 표준 방식으로 도구 호출을 받은 시도의 공급사 응답 원본. 이력에는 이것을 넣어 생각 서명 등을 지킨다.
+    message: BaseMessage | None = None
 
 
 class InvalidResponse(ValueError):
@@ -174,6 +184,7 @@ def _unavailable(exc: Exception) -> bool:
     if isinstance(exc, (OSError, httpx.TransportError)):
         return True
     code = getattr(exc, "status_code", None)
+    code = code if isinstance(code, int) else http_status(exc)
     if isinstance(code, int) and (code >= 500 or code in _RETRY_LATER_CODES or code < 0):
         return True
     name = type(exc).__name__
@@ -195,8 +206,42 @@ def _ollama_supports_thinking(base_url: str, model: str) -> bool:
         return "thinking" in json.load(response).get("capabilities", [])
 
 
+def _gemini_thinking_level(st: StageConfig) -> str | None:
+    """Gemini 3·4는 추론을 끌 수 없어 '생각 끔'은 모든 모델이 받는 가장 낮은 단계(low)로 보낸다.
+
+    `minimal`은 Pro 모델이 받지 않는다. xhigh/max는 공통 최고 단계인 high로 보낸다.
+    """
+    if st.thinking is False:
+        return "low"
+    if st.effort:
+        return "high" if st.effort in {"xhigh", "max"} else st.effort
+    return None
+
+
+def _gemini_chat(st: StageConfig, api_key: str | None) -> BaseChatModel:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    # 저장한 주소(OpenAI 호환 API)는 모델 목록 조회에만 쓴다. 대화는 공식 API로 보내 생각 서명을 지킨다.
+    kwargs: dict[str, Any] = {
+        "model": st.model,
+        "google_api_key": api_key or NO_KEY,
+        "max_output_tokens": st.max_tokens,
+        "timeout": st.timeout,
+        # Google SDK는 0을 "기본 재시도"로 읽는다. 1이면 한 번만 보낸다(재시도는 게이트웨이가 맡음).
+        "max_retries": 1,
+    }
+    level = _gemini_thinking_level(st)
+    if level:
+        kwargs["reasoning_effort"] = level  # 요청의 thinking_level
+    if st.response_format:
+        kwargs["response_mime_type"] = "application/json"
+    return ChatGoogleGenerativeAI(**kwargs)
+
+
 def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> BaseChatModel:
-    if ep.kind in {EndpointKind.OPENAI, EndpointKind.GEMINI}:
+    if ep.kind == EndpointKind.GEMINI:
+        return _gemini_chat(st, api_key)
+    if ep.kind == EndpointKind.OPENAI:
         if _is_local_ollama(ep):
             from langchain_ollama import ChatOllama
 
@@ -228,10 +273,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "max_retries": 0,  # 실제 전송별 예약·429 재시도는 게이트웨이가 맡는다.
         }
         if st.effort:
-            # 모델 세대별로 지원 값이 달라 Gemini는 공통 low/medium/high로 제한한다.
-            kwargs["reasoning_effort"] = (
-                "high" if ep.kind == EndpointKind.GEMINI and st.effort in {"xhigh", "max"} else st.effort
-            )
+            kwargs["reasoning_effort"] = st.effort
         if st.response_format:
             kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
         return ChatOpenAI(**kwargs)
@@ -489,6 +531,7 @@ class LlmCall:
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
             tool_calls: tuple[ToolCall, ...] = ()
+            original: BaseMessage | None = None
             tools_error: ToolsUnsupported | None = None
             stats = RateStats()
             # 호출을 멈추는 예외. 실제로 보낸 시도면 기록을 남기고, 그때까지의 기록을 들려 보낸다.
@@ -510,11 +553,16 @@ class LlmCall:
                 usage = getattr(reply, "usage_metadata", None) or {}
                 meta = reply.response_metadata
                 reason = meta.get("done_reason") or meta.get("finish_reason") or meta.get("stop_reason")
-                if reason in {"length", "max_tokens"}:
+                # Gemini는 대문자(MAX_TOKENS)로 준다.
+                if str(reason).lower() in {"length", "max_tokens"}:
                     raise InvalidResponse("출력 한도에 도달함")
                 if self.tools:
                     try:
-                        tool_calls = parse_json_call(text) if st.tool_mode == "json" else native_calls(reply)
+                        if st.tool_mode == "json":
+                            tool_calls = parse_json_call(text)
+                        else:
+                            tool_calls = native_calls(reply)
+                            original = reply if tool_calls else None
                         if any(c.name not in {t.name for t in self.tools} for c in tool_calls):
                             raise ValueError("등록되지 않은 도구")
                     except ValueError:
@@ -579,8 +627,16 @@ class LlmCall:
                 stop.runs = sent
                 raise stop
             if status == "done" or attempt == attempts:
+                done = status == "done"
                 return LlmResult(
-                    text, run_id, st.model, ep.name, status, attempt, tool_calls if status == "done" else ()
+                    text,
+                    run_id,
+                    st.model,
+                    ep.name,
+                    status,
+                    attempt,
+                    tool_calls if done else (),
+                    original if done else None,
                 )
         raise AssertionError("도달할 수 없는 재시도 상태")
 

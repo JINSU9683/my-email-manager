@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
@@ -383,31 +383,186 @@ def test_connection_paths_use_synthetic_probe_with_fake_provider(tmp_path: Path,
     assert len(rec.sent) == 1 and rec.sent[0]
 
 
-@pytest.mark.parametrize(
-    "effort,expected", [(None, None), ("low", "low"), ("xhigh", "high"), ("max", "high")]
+GEMINI = Endpoint(
+    "gemini",
+    EndpointKind.GEMINI,
+    "https://generativelanguage.googleapis.com/v1beta/openai",
+    frozenset({DataClass.PUBLIC}),
+    credential_name="gemini",
 )
-def test_gemini_factory_supports_json_images_and_effort(effort: str | None, expected: str | None) -> None:
-    endpoint = Endpoint(
+
+
+@pytest.mark.parametrize(
+    "effort,thinking,expected",
+    [
+        (None, None, None),
+        ("low", None, "low"),
+        ("medium", None, "medium"),
+        ("xhigh", None, "high"),
+        ("max", None, "high"),
+        # Gemini 3·4는 추론을 끌 수 없어 '생각 끔'은 모든 모델이 받는 가장 낮은 단계로 보낸다.
+        (None, False, "low"),
+        ("high", False, "low"),
+    ],
+)
+def test_gemini_factory_uses_official_client_with_mapped_settings(
+    effort: str | None, thinking: bool | None, expected: str | None
+) -> None:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    st = StageConfig(
+        "s",
         "gemini",
-        EndpointKind("gemini"),
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        frozenset({DataClass.PUBLIC}),
+        "gemini-3-flash-preview",
+        effort=effort,
+        thinking=thinking,
+        response_format="json",
+        max_tokens=777,
+        timeout=12,
     )
-    model = default_chat_factory(
-        endpoint, StageConfig("s", "gemini", "gemini-test", effort=effort, response_format="json"), "fake-key"
-    )
+    model = default_chat_factory(GEMINI, st, "fake-key")
+    assert isinstance(model, ChatGoogleGenerativeAI)
+    assert model.google_api_key is not None and model.google_api_key.get_secret_value() == "fake-key"
     message = HumanMessage(
         content=[
             {"type": "text", "text": "Describe"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]
     )
-    payload = model._get_request_payload([message])  # type: ignore[attr-defined]
-    assert payload["model"] == "gemini-test"
-    assert payload.get("reasoning_effort") == expected
-    assert payload["response_format"] == {"type": "json_object"}
-    assert payload["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png")
-    assert str(model.openai_api_base) == endpoint.base_url  # type: ignore[attr-defined]
+    request = model._prepare_request([message])
+    config = request["config"]
+    assert request["model"] == "gemini-3-flash-preview"
+    assert config.max_output_tokens == 777 and config.response_mime_type == "application/json"
+    assert (config.thinking_config.thinking_level.value.lower() if expected else None) == expected
+    assert config.temperature is None  # Gemini 3 이상은 클라이언트 기본값을 쓴다
+    # 클라이언트 재시도는 끈다(1 = 한 번만 보냄). 시간 제한은 밀리초로 들어간다.
+    assert config.http_options.retry_options.attempts == 1 and config.http_options.timeout == 12000
+    assert request["contents"][0].parts[1].inline_data.mime_type == "image/png"
+    # 저장한 OpenAI 호환 주소는 대화 호출에 쓰지 않는다.
+    assert model.base_url is None
+
+
+def test_gemini_tool_call_round_trip_keeps_signature_and_cached_tokens(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """네트워크 없이 Google 응답 변환까지 거쳐 서명이 다음 요청에 돌아가고 캐시 토큰이 남는지 본다."""
+    from google.genai import types
+    from langchain_core.outputs import ChatResult
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain_google_genai.chat_models import _response_to_result
+
+    from mailmgr.core.llm import MemoryCredentialStore
+    from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message
+
+    sent: list[Any] = []
+
+    def fake_generate(self: Any, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:
+        sent.append(self._prepare_request(messages, **kwargs))
+        call = types.FunctionCall(name="count_mails", args={"sender": "kim"}, id="f1")
+        return _response_to_result(
+            types.GenerateContentResponse(
+                candidates=[
+                    types.Candidate(
+                        content=types.Content(
+                            role="model", parts=[types.Part(function_call=call, thought_signature=b"SIG-1")]
+                        ),
+                        finish_reason=types.FinishReason.STOP,
+                    )
+                ],
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=100,
+                    candidates_token_count=5,
+                    cached_content_token_count=60,
+                    total_token_count=105,
+                ),
+            )
+        )
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "_generate", fake_generate)
+    save_endpoint(default_config_store(), GEMINI)
+    save_stage(default_config_store(), StageConfig("gemini_tools", "gemini", "gemini-3-flash-preview"))
+    creds = MemoryCredentialStore()
+    creds.set("gemini", "synthetic-key")
+    gateway = LlmGateway(creds, tmp_path / "logs")
+    spec = ToolSpec(
+        "count_mails", "메일 수", {"type": "object", "properties": {"sender": {"type": "string"}}}
+    )
+    first = gateway.invoke(
+        conn, "gemini_tools", [HumanMessage("몇 통?")], DataClass.COMPANY_MAIL, tools=[spec]
+    )
+    assert [(c.name, c.args) for c in first.tool_calls] == [("count_mails", {"sender": "kim"})]
+    row = conn.execute(
+        "SELECT input_tokens, output_tokens, cached_input_tokens FROM ai_run WHERE id=?", (first.ai_run_id,)
+    ).fetchone()
+    assert tuple(row) == (100, 5, 60)
+    ai = history_message(first.message, [ToolCall("main-1-0", "count_mails", {"sender": "kim"})])
+    gateway.invoke(
+        conn,
+        "gemini_tools",
+        [HumanMessage("몇 통?"), ai, ToolMessage("17통", tool_call_id="main-1-0", name="count_mails")],
+        DataClass.COMPANY_MAIL,
+        tools=[spec],
+    )
+    model_turn = next(c for c in sent[1]["contents"] if c.role == "model")
+    assert [(p.function_call.name, p.thought_signature) for p in model_turn.parts] == [
+        ("count_mails", b"SIG-1")
+    ]
+
+
+def test_cli_gemini_test_uses_default_address(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import argparse
+
+    from mailmgr.app import cli
+
+    seen: list[Endpoint] = []
+
+    def fake_test(self: Any, ep: Endpoint, model: str, effort: str | None = None) -> tuple[bool, float, str]:
+        seen.append(ep)
+        return True, 0.0, "pong"
+
+    monkeypatch.setenv("MAILMGR_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.LlmGateway, "test_endpoint", fake_test)
+    args = argparse.Namespace(
+        llm_cmd="test",
+        kind="gemini",
+        base_url=None,
+        model="gemini-test",
+        credential=None,
+        key_env=None,
+        effort=None,
+    )
+    assert cli._llm(args) == 0
+    assert seen[0].kind == EndpointKind.GEMINI
+    assert seen[0].base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
+def test_gemini_upper_case_max_tokens_is_invalid(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    class Cut(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            return AIMessage("잘린 답", response_metadata={"finish_reason": "MAX_TOKENS"})
+
+    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: Cut(messages=iter([])))
+    result = gateway.invoke(conn, "triage", [HumanMessage("x")], DataClass.COMPANY_MAIL)
+    assert result.status == "failed"
+
+
+def test_http_status_reads_google_error_code_and_cause() -> None:
+    from mailmgr.core.llm.rate_limit import http_status
+
+    class GoogleError(Exception):
+        code = 429
+
+    class Wrapped(Exception):
+        pass
+
+    try:
+        try:
+            raise GoogleError()
+        except GoogleError as exc:
+            raise Wrapped("rate") from exc
+    except Wrapped as wrapped:
+        assert http_status(wrapped) == 429
+    assert http_status(ValueError("x")) is None
 
 
 def test_gemini_company_mail_uses_selected_connection(conn: sqlite3.Connection, tmp_path: Path) -> None:

@@ -2,15 +2,16 @@ import json
 from dataclasses import replace
 
 import pytest
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.features.qa.compact import trim_messages
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.graph import run
 from mailmgr.features.qa.ports import MailText, SearchOutcome
 from mailmgr.features.qa.verify import VerifyFailed
 
-from .fakes import BODY, row, setup, tool
+from .fakes import BODY, SIGNATURES, row, setup, signed, tool
 
 
 def search_responses():
@@ -150,6 +151,37 @@ def test_multiple_tool_calls_run_first_three_and_submit_must_be_alone():
     result = run("질문", deps=deps)
     assert len(result.ledger.numbers) == 3
     assert result.main_calls == 3
+
+
+def test_main_history_keeps_provider_message_with_local_ids_and_first_three():
+    deps = setup(
+        signed(*(tool("count_mails", sender=f"s{i}") for i in range(5))),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    run("질문", deps=deps)
+    history = deps.llm.calls[1][1]
+    (ai,) = [m for m in history if isinstance(m, AIMessage)]
+    ids = [c["id"] for c in ai.tool_calls]
+    assert len(ids) == 3 and all(i.startswith("main-") for i in ids)
+    assert [c["args"] for c in ai.tool_calls] == [{"sender": f"s{i}"} for i in range(3)]
+    # 서명은 새 ID로 옮겨지고 잘린 호출의 서명은 빠진다. 공급사 메타데이터도 그대로다.
+    assert ai.additional_kwargs[SIGNATURES] == {new: f"sig-g{i}" for i, new in enumerate(ids)}
+    assert ai.response_metadata == {"model_provider": "google_genai"}
+    assert [m.tool_call_id for m in history if isinstance(m, ToolMessage)] == ids
+
+
+def test_trimming_keeps_provider_values_of_tool_call_message():
+    original = signed(tool("count_mails", sender="kim" * 200)).message
+    messages = [
+        HumanMessage("질문"),
+        original,
+        ToolMessage("자료 " * 500, tool_call_id="g0", name="count_mails"),
+    ]
+    trimmed = trim_messages(messages, 300)
+    ai = trimmed[1]
+    assert isinstance(ai, AIMessage) and ai.tool_calls[0]["args"] == {} and ai.tool_calls[0]["id"] == "g0"
+    assert ai.additional_kwargs == original.additional_kwargs
+    assert ai.response_metadata == original.response_metadata
 
 
 def test_verify_failure_fails_turn_without_answer():

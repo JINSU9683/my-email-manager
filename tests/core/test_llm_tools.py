@@ -21,7 +21,14 @@ from mailmgr.core.llm import (
     load_stage,
     save_stage,
 )
-from mailmgr.core.llm.tools import ToolCall, ToolSpec, ToolsUnsupported
+from mailmgr.core.llm.tools import (
+    ToolCall,
+    ToolSpec,
+    ToolsUnsupported,
+    history_message,
+    parse_json_call,
+    without_args,
+)
 from mailmgr.core.store import Store
 
 COUNT = ToolSpec(
@@ -92,6 +99,23 @@ def test_native_tool_call_returns_tool_calls_and_allows_empty_text(runtime, tmp_
     assert result.status == "done" and result.text == ""
     assert result.tool_calls == (ToolCall("c1", "count_mails", {"sender": "kim"}),)
     assert model.bound[0]["function"]["parameters"] == COUNT.parameters
+    # 이력에 넣을 원본 응답을 함께 돌려준다(공급사 값 보존).
+    assert result.message is model.replies[0]
+
+
+def test_native_result_keeps_provider_message_and_json_mode_does_not(runtime, tmp_path):
+    signed = AIMessage(
+        content="",
+        tool_calls=[{"name": "count_mails", "args": {}, "id": "g1"}],
+        additional_kwargs={SIGNATURES: {"g1": "c2lnbg=="}},
+    )
+    result = call(gateway(tmp_path, FakeModel(messages=iter([]), replies=[signed])), runtime)
+    assert result.message is not None and result.message.additional_kwargs == signed.additional_kwargs
+    plain = call(gateway(tmp_path, FakeModel(messages=iter([]), replies=[AIMessage(content="글")])), runtime)
+    assert plain.message is None
+    json_mode()
+    reply = AIMessage(content='{"tool":"count_mails","args":{}}')
+    assert call(gateway(tmp_path, FakeModel(messages=iter([]), replies=[reply])), runtime).message is None
 
 
 def test_input_chars_uses_stage_settings_for_any_endpoint(tmp_path):
@@ -181,7 +205,18 @@ def test_json_mode_parses_single_tool_call(runtime, tmp_path):
     assert "count_mails" in model.sent[0][0].content and "보낸 사람" in model.sent[0][0].content
 
 
-@pytest.mark.parametrize("text", ["broken private-answer", "[]", "{}", '{"tool":"count_mails","args":[]}'])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "broken private-answer",
+        "[]",
+        "{}",
+        '{"tool":"count_mails","args":[]}',
+        '{"tool":"count_mails","args":{},"sender":"kim"}',
+        '[{"tool":"count_mails","args":{}}]',
+        'private-answer {"tool": 3}',
+    ],
+)
 def test_json_mode_invalid_reply_retries_then_fails(runtime, tmp_path, text):
     json_mode()
     model = FakeModel(messages=iter([]), replies=[AIMessage(content=text)])
@@ -189,6 +224,28 @@ def test_json_mode_invalid_reply_retries_then_fails(runtime, tmp_path, text):
     assert result.status == "failed" and result.attempts == 2 and result.tool_calls == ()
     rows = str([tuple(r) for r in runtime.execute("SELECT * FROM ai_run")])
     assert "private-answer" not in rows and "private-question" not in rows
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"tool":"count_mails","sender":"kim"}',  # args 감싸기 빠뜨림(2026-11-15 Gemini 수동 시험)
+        '施{"tool":"count_mails","args":{"sender":"kim"}}',  # JSON 앞의 엉뚱한 글자
+        '```json\n{"tool":"count_mails","args":{"sender":"kim"}}\n```',
+    ],
+)
+def test_json_mode_accepts_missing_args_wrapper_and_stray_characters(runtime, tmp_path, text):
+    json_mode()
+    model = FakeModel(messages=iter([]), replies=[AIMessage(content=text)])
+    result = call(gateway(tmp_path, model), runtime)
+    assert result.status == "done" and result.attempts == 1
+    assert [(c.name, c.args) for c in result.tool_calls] == [("count_mails", {"sender": "kim"})]
+
+
+def test_json_leniency_keeps_argument_names_as_written():
+    # 잘못된 인자 이름은 별칭으로 고치지 않는다. 도구 실행 쪽 검사가 거부한다.
+    (only,) = parse_json_call('{"tool":"explore","mailid":172,"task":"읽기"}')
+    assert only.args == {"mailid": 172, "task": "읽기"}
 
 
 def test_json_mode_converts_tool_history(runtime, tmp_path):
@@ -223,7 +280,8 @@ def test_tools_unsupported_raises(runtime, tmp_path, server_error):
     assert "private mail" not in str([tuple(r) for r in runtime.execute("SELECT * FROM ai_run")])
 
 
-def test_missing_thought_signature_is_reported_as_tools_unsupported(runtime, tmp_path):
+def test_missing_thought_signature_is_not_reported_as_tools_unsupported(runtime, tmp_path):
+    """서명 누락은 JSON 방식으로 돌릴 일이 아니라 연결 계층이 원본을 보존해야 하는 문제다."""
     error = httpx.HTTPStatusError(
         "Error code: 400",
         request=httpx.Request("POST", "http://local"),
@@ -235,8 +293,61 @@ def test_missing_thought_signature_is_reported_as_tools_unsupported(runtime, tmp
         ),
     )
     model = FakeModel(messages=iter([]), replies=[error], unsupported=False)
-    with pytest.raises(ToolsUnsupported, match="JSON"):
-        call(gateway(tmp_path, model), runtime)
+    result = call(gateway(tmp_path, model), runtime)
+    assert result.status == "failed" and result.tool_calls == ()
+
+
+SIGNATURES = "__gemini_function_call_thought_signatures__"
+
+
+def test_history_message_copies_original_and_renames_provider_ids():
+    original = AIMessage(
+        content=[
+            {"type": "text", "text": "조회합니다"},
+            {"type": "tool_use", "id": "a", "name": "count_mails", "input": {"sender": "kim"}},
+            {"type": "tool_use", "id": "b", "name": "count_mails", "input": {"sender": "lee"}},
+            {"type": "function_call_signature", "signature": "c2ln", "index": 1},
+        ],
+        tool_calls=[
+            {"name": "count_mails", "args": {"sender": "kim"}, "id": "a"},
+            {"name": "count_mails", "args": {"sender": "lee"}, "id": "b"},
+        ],
+        additional_kwargs={SIGNATURES: {"a": "c2lnbg==", "b": "b3RoZXI="}, "other": {"x": 1}},
+        response_metadata={"model_provider": "google_genai"},
+    )
+    copied = history_message(original, [ToolCall("main-1-0", "count_mails", {"sender": "kim"})])
+    assert copied.tool_calls == [
+        {"name": "count_mails", "args": {"sender": "kim"}, "id": "main-1-0", "type": "tool_call"}
+    ]
+    assert copied.additional_kwargs == {SIGNATURES: {"main-1-0": "c2lnbg=="}, "other": {"x": 1}}
+    assert copied.response_metadata == original.response_metadata
+    assert copied.content == [
+        {"type": "text", "text": "조회합니다"},
+        {"type": "tool_use", "id": "main-1-0", "name": "count_mails", "input": {"sender": "kim"}},
+    ]
+    # 원본은 바꾸지 않는다.
+    assert original.tool_calls[0]["id"] == "a" and SIGNATURES in original.additional_kwargs
+
+
+def test_history_message_rebuilds_without_matching_original():
+    calls = [ToolCall("text-0", "count_mails", {})]
+    for original in (None, AIMessage(content="count_mails()")):
+        rebuilt = history_message(original, calls)
+        assert rebuilt.content == "" and rebuilt.additional_kwargs == {}
+        assert [c["id"] for c in rebuilt.tool_calls] == ["text-0"]
+
+
+def test_without_args_keeps_provider_values():
+    message = AIMessage(
+        content=[{"type": "text", "text": "긴 설명"}, {"type": "thinking", "thinking": "", "signature": "s"}],
+        tool_calls=[{"name": "count_mails", "args": {"sender": "kim"}, "id": "c1"}],
+        additional_kwargs={SIGNATURES: {"c1": "c2lnbg=="}},
+    )
+    trimmed = without_args(message, drop_text=True)
+    assert trimmed.tool_calls[0]["args"] == {} and trimmed.tool_calls[0]["id"] == "c1"
+    assert trimmed.content == [{"type": "thinking", "thinking": "", "signature": "s"}]
+    assert trimmed.additional_kwargs == message.additional_kwargs
+    assert without_args(message).content == message.content
 
 
 def test_calls_without_tools_behave_as_before(runtime, tmp_path):

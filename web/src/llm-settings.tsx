@@ -187,7 +187,7 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     <label>주소<input value={url} onChange={e => { setUrl(e.target.value); clearResults() }} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : 'https://사내주소/v1 또는 http://127.0.0.1:11434'} /></label>
     <label>API 키<input type="text" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} /></label>
     <label>분당 요청 수(비우면 제한 없음)<input type="number" min={1} max={10000} step={1} value={rpm} onChange={e => { setRpm(e.target.value); clearResults() }} /></label>
-    {kind === 'gemini' && <p className="muted">Google AI Studio에서 발급한 API 키를 입력하세요.</p>}
+    {kind === 'gemini' && <p className="muted">Google AI Studio에서 발급한 API 키를 입력하세요. 주소는 모델 목록 조회에만 쓰고, 대화는 Google 공식 API로 보냅니다.</p>}
     <p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p>
     <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{activeTest && <button onClick={() => { setMessage('시험을 중지하는 중…'); void stopTest().catch(e => setMessage(errorText(e))) }}>시험 중지</button>}</div>
     {activeTest && waitSeconds !== null && <p role="status">요청 한도 대기 {waitSeconds}초</p>}

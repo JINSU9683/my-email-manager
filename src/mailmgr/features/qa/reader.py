@@ -9,7 +9,7 @@ from typing import Any, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
-from mailmgr.core.llm.tools import ToolCall, ToolSpec
+from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult, MailRow
@@ -138,9 +138,7 @@ def _fit(messages: Sequence[BaseMessage], limit: int) -> list[BaseMessage]:
         if size <= limit:
             break
         if isinstance(message, AIMessage) and message.tool_calls:
-            trimmed = message.model_copy(
-                update={"tool_calls": [{**c, "args": {}} for c in message.tool_calls]}
-            )
+            trimmed = without_args(message)
             result[index] = trimmed
             size -= _chars(message) - _chars(trimmed)
     if size > limit and latest_tool >= 0:
@@ -295,7 +293,8 @@ def explore(
                 "pending": (),
             }
         pending = tuple(pending[:3])
-        ai = AIMessage(content="", tool_calls=[dict(name=c.name, args=c.args, id=c.id) for c in pending])
+        # 모델이 돌려준 응답 원본을 복사해 이력에 넣는다(생각 서명 등 공급사 값을 지킨다).
+        ai = history_message(result.message, pending)
         return {"messages": [*messages, ai], "calls": calls, "pending": pending}
 
     def tools(state: _State) -> dict[str, Any]:

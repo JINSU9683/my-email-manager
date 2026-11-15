@@ -1,14 +1,14 @@
 from dataclasses import replace
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from mailmgr.features.qa import reader
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import FileRef
 
-from .fakes import BODY, setup, tool
+from .fakes import BODY, SIGNATURES, setup, signed, tool
 
 
 def explore(deps, ledger=None, **kwargs):
@@ -37,6 +37,20 @@ def test_reads_then_reports_verified_quotes():
     ledger = Ledger()
     assert explore(deps, ledger, mail_id=1).evidence == (1,)
     assert ledger.get(1).mail_id == 1 and ledger.get(1).text == BODY
+
+
+def test_reader_history_keeps_provider_message():
+    deps = setup(
+        signed(*(tool("read_thread", mail_id=1) for _ in range(4))),
+        tool("report", quotes=[], note=""),
+    )
+    explore(deps, mail_id=1)
+    history = deps.llm.calls[1][1]
+    (ai,) = [m for m in history if isinstance(m, AIMessage)]
+    assert [c["id"] for c in ai.tool_calls] == ["g0", "g1", "g2"]
+    assert ai.additional_kwargs[SIGNATURES] == {"g0": "sig-g0", "g1": "sig-g1", "g2": "sig-g2"}
+    assert ai.response_metadata == {"model_provider": "google_genai"}
+    assert [m.tool_call_id for m in history if isinstance(m, ToolMessage)] == ["g0", "g1", "g2"]
 
 
 def test_step_cap_forces_report_only_call():

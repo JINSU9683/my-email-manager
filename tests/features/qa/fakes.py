@@ -4,6 +4,8 @@ import json
 import os
 from dataclasses import replace
 
+from langchain_core.messages import AIMessage
+
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa.ports import (
@@ -37,6 +39,21 @@ def reply(value):
 
 def tool(name, /, **args):
     return ToolCall("c1", name, args)
+
+
+SIGNATURES = "__gemini_function_call_thought_signatures__"
+
+
+def signed(*calls):
+    """표준 도구 호출 응답처럼 공급사 원본 메시지(호출 ID별 생각 서명)를 함께 돌려준다."""
+    calls = tuple(replace(c, id=f"g{i}") for i, c in enumerate(calls))
+    message = AIMessage(
+        content="",
+        tool_calls=[dict(name=c.name, args=c.args, id=c.id) for c in calls],
+        additional_kwargs={SIGNATURES: {c.id: f"sig-{c.id}" for c in calls}},
+        response_metadata={"model_provider": "google_genai"},
+    )
+    return LlmResult("", 1, "fake", "fake", tool_calls=calls, message=message)
 
 
 class FakeLlm:

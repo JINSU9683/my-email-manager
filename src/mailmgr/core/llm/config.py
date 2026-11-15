@@ -20,9 +20,12 @@ class DataClass(StrEnum):
 class EndpointKind(StrEnum):
     OPENAI = "openai"  # OpenAI 호환(Ollama, llama.cpp server, 사내 게이트웨이)
     ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
-    GEMINI = "gemini"  # Google AI Studio의 OpenAI 호환 API
+    GEMINI = "gemini"  # Google AI Studio 키. 대화는 공식 API, base_url(OpenAI 호환)은 모델 목록 조회용
     CODEX_EXEC = "codex_exec"  # Codex CLI 로그인으로 부르는 경로. base_url 칸에 실행 파일 이름
 
+
+# Gemini 연결의 기본 주소(모델 목록 조회용 OpenAI 호환 API).
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 

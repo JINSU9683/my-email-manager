@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from threading import RLock
+from typing import Any
 
 from mailmgr.core.jobs.interrupt import STOP_GRACE_SECONDS, JobInterrupted, abandoned_call, job_stop_requested
 from mailmgr.core.jobs.wait import report_rate_wait
@@ -40,9 +41,31 @@ class _Window:
     blocked_until: float = 0.0
 
 
+def _with_cause(exc: BaseException) -> tuple[BaseException, ...]:
+    return (exc, exc.__cause__) if exc.__cause__ is not None else (exc,)
+
+
+def http_status(exc: BaseException) -> int | None:
+    """연결 클라이언트 오류의 HTTP 상태 코드.
+
+    OpenAI·Anthropic·httpx는 `status_code`에, Google GenAI는 `code`에 담는다. LangChain Google 클라이언트는
+    원래 오류를 원인(`__cause__`)으로 감싸므로 원인도 본다.
+    """
+    for item in _with_cause(exc):
+        for name in ("status_code", "code"):
+            code = getattr(item, name, None)
+            if isinstance(code, int) and not isinstance(code, bool) and 100 <= code < 600:
+                return code
+    return None
+
+
 def retry_after(exc: Exception, wall_time: float) -> float | None:
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None) or getattr(exc, "headers", {})
+    headers: Any = {}
+    for item in _with_cause(exc):
+        response = getattr(item, "response", None)
+        headers = getattr(response, "headers", None) or getattr(item, "headers", None) or {}
+        if headers:
+            break
     raw = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
     if raw is None:
         return None
@@ -150,7 +173,7 @@ class RateLimiter:
                 try:
                     return send(remaining)
                 except Exception as exc:
-                    if getattr(exc, "status_code", None) != 429:
+                    if http_status(exc) != 429:
                         raise
                     stats.http_429_count += 1
                     self._block(key, exc)

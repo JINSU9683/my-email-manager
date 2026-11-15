@@ -31,6 +31,7 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
+from mailmgr.core.llm.config import GEMINI_BASE_URL
 
 SEARCH_WARMUP_WAIT_S = 120
 
@@ -64,7 +65,10 @@ def main(argv: list[str] | None = None) -> None:
     del_key.add_argument("name")
     test = llm.add_parser("test", help="연결 시험")
     test.add_argument("--kind", choices=[k.value for k in EndpointKind], required=True)
-    test.add_argument("--base-url", help="endpoint 주소. codex_exec는 실행 파일 이름(기본 codex)")
+    test.add_argument(
+        "--base-url",
+        help="endpoint 주소. codex_exec는 실행 파일 이름(기본 codex), gemini는 생략하면 기본 주소",
+    )
     test.add_argument("--model", required=True)
     key = test.add_mutually_exclusive_group()
     key.add_argument("--credential", help="set-key로 저장한 자격 증명 이름")
@@ -241,6 +245,9 @@ def _llm(args: argparse.Namespace) -> int:
         creds.delete(args.name)
         print(f"삭제함: mailmgr:{args.name}")
         return 0
+    if args.base_url is None and args.kind == EndpointKind.GEMINI:
+        # 대화 호출은 공식 Google API로 가고 이 주소는 모델 목록 조회에만 쓴다.
+        args.base_url = GEMINI_BASE_URL
     if args.base_url is None and args.kind != EndpointKind.CODEX_EXEC:
         print("--base-url이 필요하다", file=sys.stderr)
         return 1
