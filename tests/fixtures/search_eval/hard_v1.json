@@ -1,0 +1,361 @@
+{
+ "version": 1,
+ "dataset": "dummy_emails_for_rag_2026-11-08_v1.0.0",
+ "questions": [
+  {
+   "id": "H01",
+   "type": "month_topic",
+   "question": "4월에 한결파워텍 공장 다녀와서 올린 결과 보고",
+   "evidence": [
+    {
+     "message_id": "D04-M01"
+    },
+    {
+     "message_id": "D04-M02"
+    },
+    {
+     "message_id": "D04-M03"
+    }
+   ],
+   "note": "기간: 4월"
+  },
+  {
+   "id": "H02",
+   "type": "relative_week",
+   "question": "지난주 양면 냉각 모듈 열해석 결과 공유한 메일",
+   "evidence": [
+    {
+     "message_id": "S09-M01"
+    },
+    {
+     "message_id": "S09-M02"
+    },
+    {
+     "message_id": "S09-M03"
+    },
+    {
+     "message_id": "S09-M04"
+    }
+   ],
+   "note": "오늘 4/22 기준 지난주 4/13~4/19",
+   "today": "2026-04-22"
+  },
+  {
+   "id": "H03",
+   "type": "relative_day",
+   "question": "어제 온 단락 보호회로 특허 아이디어 회신",
+   "evidence": [
+    {
+     "message_id": "S10-M03"
+    }
+   ],
+   "note": "오늘 5/13 기준 어제",
+   "today": "2026-05-13"
+  },
+  {
+   "id": "H04",
+   "type": "relative_week",
+   "question": "이번 주 B샘플 차량 장착 일정 협의",
+   "evidence": [
+    {
+     "message_id": "E10-M05"
+    }
+   ],
+   "note": "오늘 6/3(수) 기준 이번 주",
+   "today": "2026-06-03"
+  },
+  {
+   "id": "H05",
+   "type": "person_month_en",
+   "question": "Lukas가 5월에 보낸 기술 세미나 초대",
+   "evidence": [
+    {
+     "message_id": "P07-M01"
+    }
+   ],
+   "note": "한국어 질문·영어 메일·사람·월"
+  },
+  {
+   "id": "H06",
+   "type": "english_to_ko",
+   "question": "Which supplier proposed an alternative DC-link capacitor?",
+   "evidence": [
+    {
+     "message_id": "C09-M01"
+    },
+    {
+     "message_id": "C09-M02"
+    },
+    {
+     "message_id": "C09-M03"
+    },
+    {
+     "message_id": "C09-M04"
+    }
+   ],
+   "note": "영어 질문·한국어 메일"
+  },
+  {
+   "id": "H07",
+   "type": "english_to_ko",
+   "question": "dynamo efficiency map test results from March",
+   "evidence": [
+    {
+     "message_id": "E01-M01"
+    },
+    {
+     "message_id": "E01-M02"
+    },
+    {
+     "message_id": "E01-M03"
+    },
+    {
+     "message_id": "E01-M04"
+    },
+    {
+     "message_id": "E01-M05"
+    },
+    {
+     "message_id": "E01-M06"
+    },
+    {
+     "message_id": "E01-M07"
+    },
+    {
+     "message_id": "E01-M08"
+    }
+   ],
+   "note": "영어 질문·한국어 메일·월"
+  },
+  {
+   "id": "H08",
+   "type": "person_synonym",
+   "question": "홍기태 차장이랑 HPM-1200S 가격 깎은 메일",
+   "evidence": [
+    {
+     "message_id": "P02-M02"
+    },
+    {
+     "message_id": "P02-M05"
+    },
+    {
+     "message_id": "P02-M06"
+    }
+   ],
+   "note": "단가 협상의 다른 말·사람"
+  },
+  {
+   "id": "H09",
+   "type": "fuzzy_period",
+   "question": "3월 말쯤 EMC 사전시험에서 한도 넘었던 건",
+   "evidence": [
+    {
+     "message_id": "E04-M01"
+    },
+    {
+     "message_id": "E04-M02"
+    },
+    {
+     "message_id": "E04-M03"
+    },
+    {
+     "message_id": "E04-M04"
+    },
+    {
+     "message_id": "E04-M05"
+    }
+   ],
+   "note": "3월 말"
+  },
+  {
+   "id": "H10",
+   "type": "week_of_month",
+   "question": "6월 첫째 주 NVH 소음 이슈 진행 상황",
+   "evidence": [
+    {
+     "message_id": "E09-M05"
+    },
+    {
+     "message_id": "E09-M06"
+    }
+   ],
+   "note": "6월 첫째 주"
+  },
+  {
+   "id": "H11",
+   "type": "week_of_month",
+   "question": "4월 둘째 주 냉각수 유량별 온도 상승 시험",
+   "evidence": [
+    {
+     "message_id": "E03-M03"
+    },
+    {
+     "message_id": "E03-M04"
+    }
+   ],
+   "note": "4월 둘째 주(월~일)"
+  },
+  {
+   "id": "H12",
+   "type": "person_topic",
+   "question": "김도윤 책임이 보낸 열충격 시험 단락 고장 긴급 보고",
+   "evidence": [
+    {
+     "message_id": "E02-M01"
+    },
+    {
+     "message_id": "E02-M04"
+    }
+   ],
+   "note": "사람(보낸 사람)"
+  },
+  {
+   "id": "H13",
+   "type": "quarter",
+   "question": "2분기 초에 받은 NW-SC1200 샘플 품질 보고서",
+   "evidence": [
+    {
+     "message_id": "P04-M01"
+    },
+    {
+     "message_id": "P04-M02"
+    },
+    {
+     "message_id": "P04-M03"
+    },
+    {
+     "message_id": "P04-M04"
+    }
+   ],
+   "note": "2분기 초(4월~5월 중순)"
+  },
+  {
+   "id": "H14",
+   "type": "code_distractor",
+   "question": "W16 PE팀 주간 업무 보고",
+   "evidence": [
+    {
+     "message_id": "D06-W16-M01"
+    },
+    {
+     "message_id": "D06-W16-M02"
+    }
+   ],
+   "note": "16주차 B샘플 시험 현황(E11-W16)과 헷갈림"
+  },
+  {
+   "id": "H15",
+   "type": "code_distractor",
+   "question": "16주차 B샘플 시험 현황 공유",
+   "evidence": [
+    {
+     "message_id": "E11-W16-M01"
+    },
+    {
+     "message_id": "E11-W16-M02"
+    }
+   ],
+   "note": "W16 PE팀 주간 보고(D06-W16)와 헷갈림"
+  },
+  {
+   "id": "H16",
+   "type": "person_month_en",
+   "question": "3월에 Lukas한테 게이트 저항 추천 받은 건",
+   "evidence": [
+    {
+     "message_id": "P03-M01"
+    },
+    {
+     "message_id": "P03-M03"
+    },
+    {
+     "message_id": "P03-M05"
+    }
+   ],
+   "note": "영어 메일·사람·월"
+  },
+  {
+   "id": "H17",
+   "type": "event_date_trap",
+   "question": "5월 첫째 주 연차 계획이랑 업무 인계",
+   "evidence": [
+    {
+     "message_id": "D05-M01"
+    },
+    {
+     "message_id": "D05-M02"
+    },
+    {
+     "message_id": "D05-M03"
+    },
+    {
+     "message_id": "D05-M04"
+    }
+   ],
+   "note": "메일은 4월에 보냄. 질문의 날짜는 일정 날짜라 기간 필터를 걸면 놓침"
+  },
+  {
+   "id": "H18",
+   "type": "event_date_trap",
+   "question": "6/10 공용화 TFT 소집 메일",
+   "evidence": [
+    {
+     "message_id": "C02-M01"
+    },
+    {
+     "message_id": "C02-M02"
+    },
+    {
+     "message_id": "C02-M03"
+    },
+    {
+     "message_id": "C02-M04"
+    },
+    {
+     "message_id": "C02-M05"
+    },
+    {
+     "message_id": "C02-M06"
+    },
+    {
+     "message_id": "C02-M07"
+    }
+   ],
+   "note": "메일은 6/8 발송. 6/10은 회의 날짜"
+  },
+  {
+   "id": "H19",
+   "type": "person_topic",
+   "question": "장미경 님이 보낸 보안교육 이수 확인",
+   "evidence": [
+    {
+     "message_id": "D10-M01"
+    }
+   ],
+   "note": "사람(보낸 사람)"
+  },
+  {
+   "id": "H20",
+   "type": "synonym_en_term",
+   "question": "C샘플 SiC 칩 세컨드 소스 검토",
+   "evidence": [
+    {
+     "message_id": "S12-M01"
+    },
+    {
+     "message_id": "S12-M02"
+    },
+    {
+     "message_id": "S12-M03"
+    },
+    {
+     "message_id": "S12-M04"
+    },
+    {
+     "message_id": "S12-M05"
+    }
+   ],
+   "note": "2nd source를 한글로"
+  }
+ ]
+}

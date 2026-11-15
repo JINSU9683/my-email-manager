@@ -184,7 +184,7 @@ def name_only(store: Store) -> FakeEmbedding:
 
 def test_filename_keyword_candidates_join_search_only_with_attachments(store: Store) -> None:
     fake = name_only(store)
-    service = SearchService(fake)
+    service = SearchService(fake, tuning=replace(TUNING, filename_factor=0.5))
 
     def search(service: SearchService, **kwargs: object) -> dict[str, object]:
         return service.search(store.writer, "도면", mode="keyword", rewrite=False, rerank=False, **kwargs)  # type: ignore[arg-type]
@@ -206,9 +206,9 @@ def test_filename_vector_candidates_raise_owner_and_factor_zero_keeps_ranking(st
         service = SearchService(fake, tuning=tuning)  # type: ignore[arg-type]
         return service.search(store.writer, query, mode="vector", rewrite=False, rerank=False, **kwargs)  # type: ignore[arg-type]
 
-    off = search(replace(TUNING, filename_factor=0))
+    off = search()  # 기본 계수 0
     plain = search(attachments=False)
-    on = search()
+    on = search(replace(TUNING, filename_factor=0.5))
     # 계수 0은 이름 목록을 전혀 쓰지 않는다(첨부를 끈 검색과 순위·점수가 같다).
     assert off["mail_ids"] == plain["mail_ids"]
     assert [i["score"] for i in off["items"]] == [i["score"] for i in plain["items"]]  # type: ignore[union-attr]
@@ -227,7 +227,9 @@ def test_filename_lists_follow_semantic_unavailability(store: Store) -> None:
         def encode_query(self, text: str) -> list[float]:
             raise EmbeddingNotReady("준비 중")
 
-    result = SearchService(NotReady()).search(store.writer, "도면", rewrite=False, rerank=False)
+    result = SearchService(NotReady(), tuning=replace(TUNING, filename_factor=0.5)).search(
+        store.writer, "도면", rewrite=False, rerank=False
+    )
     assert result["skipped"]["vector"]  # type: ignore[index]
     assert result["mail_ids"] == [2]
     assert fake.calls  # 색인은 원래 임베딩으로 만들었다
