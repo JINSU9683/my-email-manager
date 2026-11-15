@@ -175,6 +175,9 @@ INSERT OR IGNORE INTO llm_model(endpoint, model, created_at)
     )
 )
 
+# 입력 중 캐시에서 읽은 토큰(OpenAI 호환 `prompt_tokens_details.cached_tokens` 등). 외부 API 비용 추정에 쓴다.
+LLM_MIGRATIONS.append(Migration("core.llm", 7, "ALTER TABLE ai_run ADD COLUMN cached_input_tokens INTEGER;"))
+
 
 @dataclass(frozen=True)
 class ModelEntry:

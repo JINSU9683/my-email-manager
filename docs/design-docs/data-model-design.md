@@ -98,7 +98,7 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 
 | 표 | 소유 | 내용 | 주요 열 |
 |---|---|---|---|
-| `ai_run` | core.llm | 실행 기록 | `stage`, `endpoint`, `model`, `prompt_version`, `params`(effort·max_tokens), `started_at`, `finished_at`, `input_tokens`, `output_tokens` |
+| `ai_run` | core.llm | 실행 기록 | `stage`, `endpoint`, `model`, `prompt_version`, `params`(effort·max_tokens), `started_at`, `finished_at`, `input_tokens`, `output_tokens`, `cached_input_tokens`(입력 중 제공자가 캐시에서 읽었다고 알려 준 토큰, 알려 주지 않으면 비움) |
 | `triage_result` | triage | 규칙·LLM·상속 판정 | `mail_id`, `state`(indexed·record_only·excluded), `decided_by`(rule·llm·thread_inherit·default), `rule_id`, `confidence`, `reason`, `ai_run_id` |
 | `image_text` | interpretation | 이미지 설명(해시 단위, 장식 이미지는 없음) | `blob_hash`, `status`(done·refused·failed), `text_md`(그림 속 글자), `description`(내용), `method`(vlm·ocr), `model`, `ai_run_id`, `attempts` |
 | `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |

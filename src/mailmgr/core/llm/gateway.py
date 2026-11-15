@@ -569,6 +569,7 @@ class LlmCall:
                 status,
                 error,
                 attempt,
+                (usage.get("input_token_details") or {}).get("cache_read"),
             )
             run_id = record(row)
             sent.append(row)

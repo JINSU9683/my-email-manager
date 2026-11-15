@@ -66,7 +66,12 @@ class Recorder:
                 recorder.sent.append(list(input))
                 return AIMessage(
                     recorder.reply,
-                    usage_metadata={"input_tokens": 11, "output_tokens": 3, "total_tokens": 14},
+                    usage_metadata={
+                        "input_tokens": 11,
+                        "output_tokens": 3,
+                        "total_tokens": 14,
+                        "input_token_details": {"cache_read": 8},
+                    },
                 )
 
         return Fake(messages=iter([]))
@@ -149,7 +154,7 @@ def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connecti
         "waited_seconds": 0.0,
         "http_429_count": 0,
     }
-    assert (row["input_tokens"], row["output_tokens"]) == (11, 3)
+    assert (row["input_tokens"], row["output_tokens"], row["cached_input_tokens"]) == (11, 3, 8)
 
 
 def test_stage_change_applies_to_next_call(conn: sqlite3.Connection, tmp_path: Path) -> None:
