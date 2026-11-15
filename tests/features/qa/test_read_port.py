@@ -316,3 +316,78 @@ def test_mails_with_attachment_falls_back_to_keyword_then_similar_names(qa_store
     assert first.match == "substring" and names.calls == []
     # 이름 색인이 없으면(①만) 빈 결과다.
     assert reader(qa_store).mails_with_attachment("복사본 압축") == AttachmentMatches()
+
+
+def _subject(conn, mid: int, subject: str) -> None:
+    conn.execute("UPDATE mail SET subject=? WHERE id=?", (subject, mid))
+
+
+def test_thread_status_members_parents_participants_and_related(qa_store: Store) -> None:
+    conn = qa_store.writer
+    # 이 스레드(1): 1 ← 2 ← 3, 4는 1에 회신, 5는 제외 메일
+    for mid, day in ((1, 9), (2, 10), (3, 11), (4, 12), (5, 13)):
+        add_mail(
+            conn,
+            mid,
+            thread=1,
+            date=f"2026-03-{day:02}T03:00:00Z",
+            state="excluded" if mid == 5 else "indexed",
+        )
+        _subject(conn, mid, "RE: DC-link 커패시터 용량 축소(500→450µF) 리플 검토")
+    for mid, parent in ((2, 1), (3, 2), (4, 1), (5, 4)):
+        conn.execute("UPDATE thread_member SET parent_mail_id=? WHERE mail_id=?", (parent, mid))
+    # 제목 낱말이 겹치는 스레드(2), 같은 대화 키 스레드(3), 같은 첨부 스레드(4), 무관한 스레드(5),
+    # 제외 메일만 있는 스레드(6)
+    add_mail(conn, 10, thread=2, date="2026-04-23T00:00:00Z")
+    add_mail(conn, 11, thread=2, date="2026-05-15T00:00:00Z")
+    _subject(conn, 10, "[구매] DC-link 커패시터 대체 업체 제안 및 사양 비교")
+    _subject(conn, 11, "회신: DC-link 커패시터 대체 업체 제안 및 사양 비교")
+    add_mail(conn, 20, thread=3, date="2026-02-01T00:00:00Z")
+    conn.execute("UPDATE thread SET conversation_key='k1' WHERE id IN (1,3)")
+    add_mail(conn, 30, thread=4, date="2026-01-01T00:00:00Z")
+    add_file(conn, 2, "f" * 64)
+    add_file(conn, 30, "f" * 64)
+    add_mail(conn, 40, thread=5, date="2026-06-01T00:00:00Z")
+    _subject(conn, 40, "주간 회의 검토 요청")
+    add_mail(conn, 50, thread=6, state="excluded")
+    _subject(conn, 50, "DC-link 커패시터 대체 업체")
+    status = reader(qa_store).thread_status(3)
+    assert status is not None
+    assert [m.row.mail_id for m in status.members] == [1, 2, 3, 4]
+    assert [m.parent_mail_id for m in status.members] == [None, 1, 2, 1]
+    assert status.participants == ("보낸 사람", "받는 사람 0")
+    related = [(t.thread_id, t.basis) for t in status.related]
+    # 대화 키·첨부가 제목 낱말보다 앞이고, 같은 묶음은 마지막 메일이 최근인 순서다.
+    assert related == [(3, "conversation"), (4, "attachment"), (2, "subject")]
+    subject_thread = status.related[2]
+    assert (subject_thread.count, subject_thread.last.mail_id) == (2, 11)
+    assert subject_thread.subject.startswith("[구매] DC-link")
+    assert reader(qa_store).thread_status(5) is None
+
+
+def test_grep_mail_body_attachment_and_name_visible_only(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, body="시험 항목: CISPR 25 방사성 방출(RE)\n기타", date="2026-11-01T00:00:00Z")
+    add_mail(conn, 2, body="다른 내용이 여기에 있습니다", date="2026-11-02T00:00:00Z")
+    add_file(conn, 2, "b" * 64)
+    conn.execute("UPDATE attachment SET filename='보고서_RevC_v3.docx' WHERE mail_id=2")
+    conn.execute(
+        "UPDATE attachment_text SET text_md='| 항목 | 값 |\n|---|---|\n| 리플 | 2.55% |' WHERE blob_hash=?",
+        ("b" * 64,),
+    )
+    add_mail(conn, 3, state="excluded", body="CISPR 25 방사성 방출(RE) 제외", date="2026-11-03T00:00:00Z")
+    port = reader(qa_store)
+    hits = port.grep_mail("cispr25 방사성 방출 (re)").hits
+    assert [(h.row.mail_id, h.part, h.line) for h in hits] == [
+        (1, "mail_body", "시험 항목: CISPR 25 방사성 방출(RE)")
+    ]
+    table = port.grep_mail("2.55%")
+    assert [(h.row.mail_id, h.part, h.file_name, h.line) for h in table.hits] == [
+        (2, "attachment_text", "보고서_RevC_v3.docx", "| 리플 | 2.55% |")
+    ]
+    name = port.grep_mail("RevC_v3").hits
+    assert [(h.part, h.line) for h in name] == [("file_name", "첨부 파일 이름: 보고서_RevC_v3.docx")]
+    assert not port.grep_mail("CISPR", mail_ids=[2, 3]).hits
+    assert port.grep_mail("다른 내용", mail_ids=[2]).total == 1
+    # LIKE 무늬 문자는 글자로 찾는다.
+    assert not port.grep_mail("%_").hits

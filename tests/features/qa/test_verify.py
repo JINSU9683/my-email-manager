@@ -179,3 +179,32 @@ def test_verify_input_marks_image_answer_with_question():
     assert evidence["question"] == "가장 높은 막대의 색은?"
     assert evidence["text"] == "가장 높은 막대는 빨간색이다."
     assert evidence["file"] == "그래프.png"
+
+
+def test_verify_input_has_calculation_with_sources():
+    import json
+
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    ledger = Ledger()
+    source = ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header={"mail_id": 1})
+    assert source == 1
+    calc = ledger.add_calculation('date("2026-11-20") + days(7)', "2026-11-27(금)", [source])
+    assert check(deps, "검수는 11월 27일까지입니다. [2]", ledger) == (0,)
+    sent = json.loads(deps.llm.calls[0][1][-1].content.split("\n", 1)[1])
+    (evidence,) = sent["units"][0]["evidence"]
+    assert evidence == {
+        "kind": "calculation",
+        "expression": 'date("2026-11-20") + days(7)',
+        "result": "2026-11-27(금)",
+        "sources": [
+            {
+                "n": 1,
+                "kind": "passage",
+                "header": {"mail_id": 1},
+                "text": "납품은 11월 20일로 확정되었습니다.",
+            }
+        ],
+    }
+    assert ledger.get(calc).kind == "calculation"
+    with pytest.raises(KeyError):
+        ledger.add_calculation("1 + 1", "2", [99])
