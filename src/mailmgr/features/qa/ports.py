@@ -92,6 +92,53 @@ class SearchOutcome:
     keyword_only: bool
 
 
+@dataclass(frozen=True)
+class ThreadMember:
+    row: MailRow
+    parent_mail_id: int | None  # 회신한 메일. 대상 메일이 아니면 None이다.
+
+
+@dataclass(frozen=True)
+class RelatedThread:
+    """관련 스레드. 메일 수·기간·마지막 메일은 대상 메일만으로 센다.
+
+    basis는 이어진 이유다: conversation(같은 대화 키·갈라진 스레드), attachment(같은 첨부),
+    subject(제목 낱말).
+    """
+
+    thread_id: int
+    subject: str
+    first_date: str | None
+    count: int
+    last: MailRow
+    basis: str
+
+
+@dataclass(frozen=True)
+class ThreadStatus:
+    members: tuple[ThreadMember, ...]  # 보낸 순서
+    participants: tuple[str, ...]
+    related: tuple[RelatedThread, ...] = ()
+
+
+@dataclass(frozen=True)
+class GrepHit:
+    row: MailRow
+    owner_kind: str  # mail | attachment | image
+    part: str  # mail_body | attachment_text | image_text | file_name
+    attachment_id: int | None
+    blob_hash: str | None
+    source: str  # 근거 등록의 원천 글(그 본문·파일 글 전체)
+    line: str  # 맞은 원문 줄
+    file_name: str | None = None  # 첨부·이미지에서 맞았으면 그 파일 이름
+
+
+@dataclass(frozen=True)
+class GrepResult:
+    hits: tuple[GrepHit, ...] = ()  # 최신 메일 먼저
+    total: int = 0  # 맞은 줄 수. hits보다 많을 수 있다.
+
+
 class QaReadPort(Protocol):
     def identity(self) -> Identity: ...
     def count_mails(self, query: MailQuery) -> int: ...
@@ -99,6 +146,14 @@ class QaReadPort(Protocol):
         self, query: MailQuery, *, newest_first: bool = True, limit: int = 20
     ) -> list[MailRow]: ...
     def thread_of(self, mail_id: int) -> list[MailRow]: ...
+    def thread_status(self, mail_id: int) -> ThreadStatus | None:
+        """그 메일 스레드의 대상 메일(보낸 순서)과 관련 스레드. 대상 메일이 아니면 None."""
+        ...
+
+    def grep_mail(self, text: str, mail_ids: Sequence[int] | None = None, *, limit: int = 100) -> GrepResult:
+        """대상 메일의 새 본문·첨부 글·첨부 이름에서 글자 그대로 찾은 줄. mail_ids가 없으면 모든 대상 메일."""
+        ...
+
     def mails_with_attachment(
         self, name: str, *, newest_first: bool = False, limit: int = 20
     ) -> AttachmentMatches: ...

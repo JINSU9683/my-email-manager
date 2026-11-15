@@ -148,7 +148,7 @@ def test_summary_saved_with_final_answer(qa_store):
         LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
         tool("submit_answer", answer="", not_found=[]),
         tool("submit_answer", answer="", not_found=[]),
-        input_chars=10000,
+        input_chars=13000,
     )
     runner = make_runner(qa_store, deps)
     _, tid = runner.start(cid, "이어 질문")

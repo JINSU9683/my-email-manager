@@ -13,6 +13,8 @@ from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.reader import row_header
 
+SOURCE_CHARS = 300  # 계산 근거의 입력 근거 글 길이
+
 
 class VerifyFailed(RuntimeError):
     def __init__(self) -> None:
@@ -35,7 +37,29 @@ def _file_name(evidence: Evidence, deps: Deps, names: dict[int, dict[str, str]])
     return names[evidence.mail_id].get(evidence.blob_hash)
 
 
-def _evidence(evidence: Evidence, deps: Deps, names: dict[int, dict[str, str]]) -> dict[str, object]:
+def _short(evidence: Evidence) -> dict[str, object]:
+    """계산 근거의 입력 근거를 짧게 보인다."""
+    result: dict[str, object] = dict(n=evidence.number, kind=evidence.kind)
+    if evidence.kind == "query":
+        result.update(label=evidence.label, count=evidence.count)
+    else:
+        if evidence.header:
+            result["header"] = evidence.header
+        if evidence.text:
+            result["text"] = evidence.text[:SOURCE_CHARS]
+    return result
+
+
+def _evidence(
+    evidence: Evidence, deps: Deps, names: dict[int, dict[str, str]], ledger: Ledger
+) -> dict[str, object]:
+    if evidence.kind == "calculation":
+        return dict(
+            kind="calculation",
+            expression=evidence.conditions.get("expression"),
+            result=evidence.conditions.get("result"),
+            sources=[_short(ledger.get(n)) for n in evidence.sources],
+        )
     if evidence.kind == "query":
         return dict(
             kind="query",
@@ -83,7 +107,7 @@ def verify(
                         n=start + i + 1,
                         text=u.text,
                         code=u.code,
-                        evidence=[_evidence(ledger.get(n), deps, names) for n in u.evidence],
+                        evidence=[_evidence(ledger.get(n), deps, names, ledger) for n in u.evidence],
                     )
                     for i, u in enumerate(units)
                 ]

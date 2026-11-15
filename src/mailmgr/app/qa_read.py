@@ -12,33 +12,51 @@ from typing import Any, Protocol
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
-from mailmgr.features.attachments.qa_read import extracted_text, image_info
+from mailmgr.features.attachments.qa_read import blobs_with_text, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.qa_read import (
     attachment_matches,
+    attachment_names,
     attachments_named,
     body,
+    conversation_threads,
     files,
     has_auto_marker,
+    like_pattern,
     mail_relation,
+    mails_with_blob,
+    mails_with_text,
     recipients,
     replied_after,
+    thread_attachment_blobs,
+    thread_parents,
+    threads_with_blob,
 )
 from mailmgr.features.interpretation.adapters.images import to_png
-from mailmgr.features.interpretation.qa_read import file_interpretation, summary
+from mailmgr.features.interpretation.qa_read import blobs_with_interpretation, file_interpretation, summary
+from mailmgr.features.qa.domain.grep import like_key, matching_lines, squash
+from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
     AttachmentMatches,
     FileRef,
+    GrepHit,
+    GrepResult,
     Identity,
     MailQuery,
     MailRow,
     MailText,
+    RelatedThread,
+    ThreadMember,
+    ThreadStatus,
     UnrepliedCandidate,
 )
 from mailmgr.features.search.domain.filenames import filename_key
 from mailmgr.features.triage.domain.rules import is_noreply
 from mailmgr.features.triage.mailbox import mailbox_states, owner_filter, owner_identity
+
+# 모든 대상 메일에서 찾을 때 파이썬으로 다시 비교하는 최신 메일 수
+GREP_MAILS = 200
 
 
 def _boundary(value: str | None, *, end: bool = False) -> str | None:
@@ -186,6 +204,116 @@ class QaReader:
             self._row(r)
             for r in self._select("m.thread_id=?", (tid,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
         ]
+
+    def thread_status(self, mail_id: int) -> ThreadStatus | None:
+        rows = self.thread_of(mail_id)
+        if not rows:
+            return None
+        tid = rows[0].thread_id
+        parents = thread_parents(self.conn, tid) if tid is not None else {}
+        visible = {r.mail_id for r in rows}
+        members = tuple(
+            ThreadMember(r, parent if (parent := parents.get(r.mail_id)) in visible else None) for r in rows
+        )
+        people: dict[str, None] = {}
+        for r in rows:
+            people[r.sender_name or r.sender_address or ""] = None
+            for _, name, address in recipients(self.conn, r.mail_id):
+                people[name or address or ""] = None
+        people.pop("", None)
+        related = self._related(tid, rows) if tid is not None else ()
+        return ThreadStatus(members, tuple(people), related)
+
+    def _related(self, tid: int, rows: Sequence[MailRow]) -> tuple[RelatedThread, ...]:
+        """대상 메일이 있는 다른 스레드 중 대화 키·첨부·제목 낱말로 이어진 것(최대 5개)."""
+        threads: dict[int, list[sqlite3.Row]] = {}
+        for r in self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT m.id,m.thread_id,m.subject,m.time,COALESCE(m.sent_at,m.time) AS sent FROM target m"
+            " WHERE m.thread_id IS NOT NULL AND m.thread_id!=? ORDER BY sent,m.id",
+            (tid,),
+        ):
+            threads.setdefault(int(r["thread_id"]), []).append(r)
+        conversation = set(conversation_threads(self.conn, tid))
+        attached: set[int] = set()
+        for digest in thread_attachment_blobs(self.conn, tid):
+            if not image_info(self.conn, digest)[1]:
+                attached.update(threads_with_blob(self.conn, digest))
+        own = subject_tokens(rows[0].subject)
+        candidates: list[tuple[str, str | None, int]] = []
+        for other, mails in threads.items():
+            if other in conversation:
+                basis = "conversation"
+            elif other in attached:
+                basis = "attachment"
+            elif subjects_related(own, subject_tokens(mails[0]["subject"] or "")):
+                basis = "subject"
+            else:
+                continue
+            candidates.append((basis, mails[-1]["sent"], other))
+        result = []
+        bases = {other: basis for basis, _, other in candidates}
+        for other in rank_related(candidates):
+            mails = threads[other]
+            last = self.rows([int(mails[-1]["id"])])
+            if last:
+                result.append(
+                    RelatedThread(
+                        other, mails[0]["subject"] or "", mails[0]["sent"], len(mails), last[0], bases[other]
+                    )
+                )
+        return tuple(result)
+
+    def grep_mail(self, text: str, mail_ids: Sequence[int] | None = None, *, limit: int = 100) -> GrepResult:
+        key = squash(text)
+        if not key:
+            return GrepResult()
+        if mail_ids is None:
+            pattern = like_pattern(like_key(text))
+            found = mails_with_text(self.conn, pattern)
+            for digest in blobs_with_text(self.conn, pattern) | blobs_with_interpretation(self.conn, pattern):
+                found |= mails_with_blob(self.conn, digest)
+            targets = sorted(self.rows(sorted(found)), key=lambda r: (r.date or "", r.mail_id), reverse=True)
+        else:
+            targets = sorted(self.rows(mail_ids), key=lambda r: (r.date or "", r.mail_id), reverse=True)
+        hits: list[GrepHit] = []
+        total = 0
+
+        def add(hit: GrepHit) -> None:
+            nonlocal total
+            total += 1
+            if len(hits) < limit:
+                hits.append(hit)
+
+        for row in targets[:GREP_MAILS]:
+            mail = self.mail_text(row.mail_id)
+            if mail is None:
+                continue
+            for line in matching_lines(mail.body, text):
+                add(GrepHit(row, "mail", "mail_body", None, None, mail.body, line))
+            for aid, filename, file_hash in attachment_names(self.conn, row.mail_id):
+                if key in squash(filename):
+                    label = f"첨부 파일 이름: {filename}"
+                    add(GrepHit(row, "attachment", "file_name", aid, file_hash, label, label, filename))
+            for ref in mail.files:
+                content = self.file_text(row.mail_id, ref.blob_hash)
+                if not content:
+                    continue
+                image = ref.kind == "image"
+                for line in matching_lines(content, text):
+                    add(
+                        GrepHit(
+                            row,
+                            "image" if image else "attachment",
+                            "image_text" if image else "attachment_text",
+                            ref.attachment_id,
+                            ref.blob_hash,
+                            content,
+                            line,
+                            ref.name,
+                        )
+                    )
+        return GrepResult(tuple(hits), total)
 
     def _files(self, mid: int) -> tuple[FileRef, ...]:
         result = []

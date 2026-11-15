@@ -255,7 +255,7 @@ def test_in_run_trimming_keeps_evidence_citable():
         tool("count_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        input_chars=6000,
+        input_chars=9000,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)
@@ -267,7 +267,7 @@ def test_in_run_trimming_keeps_evidence_citable():
     assert "이전 도구 결과 생략" in old_result.text
     assert "[2]" in old_result.text
     assert all(
-        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 6000
+        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 9000
         for stage, ms, ts, _ in deps.llm.calls
         if stage == "qa_main"
     )
@@ -407,3 +407,42 @@ def test_coverage_correction_caps_listed_parts():
     assert listed[0] == "- " + "가" * 120 and "항목4" not in sent
     assert "명단" in sent
     assert coverage_steps(result)[0]["uncovered"] == 7
+
+
+def test_thread_status_end_to_end_cites_last_mail():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        tool("submit_answer", answer="마지막 메일은 납품 일정 1입니다. [2]", not_found=[]),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("이 스레드의 마지막 메일은?", deps=deps)
+    assert result.answer.outcome == "answered"
+    assert result.answer.citations[0].mail_id == 1
+    tool_result = next(m for m in deps.llm.calls[1][1] if isinstance(m, ToolMessage))
+    assert "스레드 [1]" in tool_result.text and "마지막 [2]" in tool_result.text
+    assert result.process["steps"][0]["tool"] == "thread_status"
+
+
+def test_plan_is_passed_to_coverage_check():
+    deps = setup(
+        signed(
+            tool(
+                "plan", items=[{"text": "몇 통인가", "done": False}, {"text": "누가 보냈나", "done": False}]
+            ),
+            tool("count_mails"),
+        ),
+        tool("plan", items=[{"text": "몇 통인가", "done": True}, {"text": "누가 보냈나", "done": False}]),
+        tool("submit_answer", answer="1통입니다. [1]", not_found=["보낸 사람"]),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("몇 통이고 누가 보냈나?", deps=deps)
+    assert result.answer.outcome == "partial"
+    checked = next(ms for stage, ms, _, _ in deps.llm.calls if stage == "qa_coverage")[0].text
+    assert json.loads(checked.split("\n", 1)[1])["plan"] == ["몇 통인가", "누가 보냈나"]
+
+
+def test_coverage_input_has_no_plan_without_plan_call():
+    deps = setup(*search_responses())
+    run("납품일?", deps=deps)
+    checked = next(ms for stage, ms, _, _ in deps.llm.calls if stage == "qa_coverage")[0].text
+    assert "plan" not in json.loads(checked.split("\n", 1)[1])

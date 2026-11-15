@@ -6,12 +6,13 @@ import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from langchain_core.messages import HumanMessage
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
+from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.evidence import find_evidence
@@ -20,6 +21,9 @@ from mailmgr.features.qa.ports import Deps, EvidenceResult, MailQuery, MailRow
 from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
 
 TOOL_RESULT_CHARS = 3000
+SUMMARY_CHARS = 100  # 스레드 상태의 안내용 요약 길이
+MAX_PARTICIPANTS = 10
+GREP_LINES = 20
 IMAGE_STAGE = "qa_image"
 MAX_IMAGE_QUESTIONS = 5  # 한 번에 묻는 내용 이미지 수
 IMAGE_ANSWER_CHARS = 400  # 다섯 답이 도구 결과 한도 안에 들어가는 길이
@@ -87,7 +91,54 @@ MAIN_TOOLS = (
             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
         },
     ),
-    _spec("get_thread", "스레드를 보낸 순서로 조회한다", {"mail_id": _MAIL}, "mail_id"),
+    _spec(
+        "thread_status",
+        "그 메일 스레드의 참여자·기간, 보낸 순서의 메일(회신 대상, 마지막 메일)과 관련 스레드를 본다. "
+        "요약은 안내용이다",
+        {"mail_id": _MAIL},
+        "mail_id",
+    ),
+    _spec(
+        "grep_mail",
+        "정확한 글자(파일명·숫자·용어)를 메일 본문·첨부·첨부 이름에서 그대로 찾아 맞은 줄을 근거로 받는다",
+        {
+            "text": {"type": "string", "minLength": 2, "maxLength": 100},
+            "mail_ids": {"type": "array", "maxItems": 20, "items": _MAIL},
+        },
+        "text",
+    ),
+    _spec(
+        "plan",
+        "질문을 하위 질문 목록으로 적고 고친다. 부를 때마다 목록 전체를 바꾼다. 근거가 아니다",
+        {
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "done": {"type": "boolean"},
+                    },
+                    "required": ["text", "done"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "items",
+    ),
+    _spec(
+        "calculate",
+        '숫자·날짜 식을 계산한다. +-*/ // % **, sum·min·max·round·abs, date("YYYY-MM-DD")·days(n)·weeks(n)·'
+        'weekday(d)·next_weekday(d, "목", weeks_ahead=0). sources는 입력 값이 나온 근거 번호',
+        {
+            "expression": {"type": "string", "minLength": 1, "maxLength": 200},
+            "sources": {"type": "array", "maxItems": 10, "items": _MAIL},
+        },
+        "expression",
+        "sources",
+    ),
     _spec(
         "find_attachment",
         "파일 이름 일부로 그 파일(같은 내용 포함)이 첨부된 메일을 보낸 순서로 찾는다",
@@ -134,7 +185,7 @@ def _validate(value: Any, schema: dict[str, Any]) -> None:
     if kind == "integer" and not schema.get("minimum", 0) <= value <= schema.get("maximum", 2**63 - 1):
         raise ValueError("invalid_argument")
     if kind == "array":
-        if len(value) > schema.get("maxItems", 100):
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 100):
             raise ValueError("invalid_argument")
         for item in value:
             _validate(item, schema["items"])
@@ -214,11 +265,154 @@ def bounded(text: str) -> str:
     return prefix + text[: TOOL_RESULT_CHARS - len(prefix)]
 
 
+def _day(value: str | None) -> str:
+    """UTC ISO 시각을 PC 현지 날짜로. 읽을 수 없으면 앞 10자."""
+    if not value:
+        return "?"
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().date().isoformat()
+    except ValueError:
+        return value[:10]
+
+
+def _period(first: str | None, last: str | None) -> str:
+    start, end = _day(first), _day(last)
+    return start if start == end else f"{start}~{end}"
+
+
+def _summary(text: str | None) -> str:
+    return " ".join((text or "").split())[:SUMMARY_CHARS]
+
+
 class Executor:
     def __init__(self, deps: Deps, ledger: Ledger, budget: Budget, check_cancel: Callable[[], None]) -> None:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
+        # 마지막 하위 질문 목록 (항목 글, 다 찾았는가). 답 점검이 참고한다.
+        self.plan: tuple[tuple[str, bool], ...] = ()
+
+    def _fits(self, text: str) -> bool:
+        return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
+
+    def _thread_status(self, mail_id: int) -> str:
+        """① 이 스레드와 ② 관련 스레드. 넘치면 요약 → 가운데 메일 → 뒤쪽 관련 스레드 순으로 뺀다."""
+        self.ledger.record_search(dict(tool="thread_status", mail_id=mail_id))
+        status = self.deps.read.thread_status(mail_id)
+        if status is None or not status.members:
+            return bounded("스레드를 찾을 수 없음")
+        rows = [m.row for m in status.members]
+        q = self.ledger.add_query(
+            "thread_status",
+            {"mail_id": mail_id},
+            len(rows),
+            mail_ids=[r.mail_id for r in rows],
+            label="스레드",
+        )
+        numbers = {r.mail_id: self.ledger.add_meta(r.mail_id, row_header(r)) for r in rows}
+        people = list(status.participants)
+        shown_people = ", ".join(people[:MAX_PARTICIPANTS]) + (
+            f" 외 {len(people) - MAX_PARTICIPANTS}명" if len(people) > MAX_PARTICIPANTS else ""
+        )
+        title = (
+            f"스레드 [{q}]: {rows[0].subject[:300]} | 참여: {shown_people or '없음'}"
+            f" | 기간 {_period(rows[0].date, rows[-1].date)} | {len(rows)}통"
+        )
+        members: list[tuple[str, str]] = []
+        for i, member in enumerate(status.members):
+            row = member.row
+            line = (
+                ("마지막 " if i == len(rows) - 1 else "")
+                + f"[{numbers[row.mail_id]}] "
+                + json.dumps(row_header(row), ensure_ascii=False)
+            )
+            parent = member.parent_mail_id
+            if parent is not None and parent in numbers and (i == 0 or rows[i - 1].mail_id != parent):
+                line += f" (회신 대상 [{numbers[parent]}])"
+            members.append((line, _summary(row.summary)))
+        related: list[tuple[str, str]] = []
+        for thread in status.related:
+            last = thread.last
+            n = self.ledger.add_meta(last.mail_id, row_header(last))
+            sender = last.sender_name or last.sender_address or ""
+            related.append(
+                (
+                    f"- {thread.subject[:200]} | 기간 {_period(thread.first_date, last.date)}"
+                    f" | {thread.count}통"
+                    f" | 마지막 [{n}] {_day(last.date)} {sender[:100]}",
+                    _summary(last.summary),
+                )
+            )
+
+        def render(summaries: bool, keep: list[int], related_count: int) -> str:
+            lines = [title]
+            for position, index in enumerate(keep):
+                if position and index != keep[position - 1] + 1:
+                    lines.append(f"외 {index - keep[position - 1] - 1}통")
+                line, summary = members[index]
+                lines.append(line + (f" 요약(안내용): {summary}" if summaries and summary else ""))
+            lines.append("관련 스레드:" if related else "관련 스레드 없음")
+            for line, summary in related[:related_count]:
+                lines.append(line + (f" 요약(안내용): {summary}" if summaries and summary else ""))
+            return "\n".join(lines)
+
+        everything = list(range(len(members)))
+        ends = everything if len(members) <= 5 else [0, 1, *everything[-3:]]
+        attempts = [(True, everything, len(related)), (False, everything, len(related))]
+        attempts += [(False, ends, count) for count in range(len(related), -1, -1)]
+        for summaries, keep, count in attempts:
+            text = render(summaries, keep, count)
+            if self._fits(text):
+                return bounded(text)
+        return bounded(render(False, ends, 0))
+
+    def _grep(self, text: str, mail_ids: list[int] | None) -> tuple[str, int]:
+        self.ledger.record_search(dict(tool="grep_mail", text=text, mail_ids=mail_ids))
+        found = self.deps.read.grep_mail(text, mail_ids)
+        lines: list[str] = []
+        shown = 0
+        for hit in found.hits[:GREP_LINES]:
+            n = self.ledger.add_passage(
+                hit.row.mail_id,
+                hit.source,
+                hit.line,
+                header=row_header(hit.row),
+                owner_kind=hit.owner_kind,
+                part=hit.part,
+                attachment_id=hit.attachment_id,
+                blob_hash=hit.blob_hash,
+            )
+            if n is None:
+                continue
+            file = f" 파일: {hit.file_name[:200]}" if hit.file_name else ""
+            entry = f"[{n}] {json.dumps(row_header(hit.row), ensure_ascii=False)}{file}\n{hit.line}"
+            if not self._fits("\n".join([*lines, entry, "외 0000건"])):
+                break
+            lines.append(entry)
+            shown += 1
+        if not lines:
+            return bounded(f"'{text}'이 든 줄 없음"), found.total
+        if found.total > shown:
+            lines.append(f"외 {found.total - shown}건")
+        return bounded("\n".join(lines)), found.total
+
+    def _calculate(self, expression: str, sources: list[int]) -> str:
+        unknown = [n for n in sources if n not in self.ledger.numbers]
+        if unknown:
+            return bounded(f"장부에 없는 근거 번호입니다: {unknown}")
+        if not sources and not uses_date(expression):
+            return bounded(
+                "입력 값이 나온 근거 번호를 sources에 넣으세요. "
+                "근거 번호 없이 받는 것은 date(...)에서 시작하는 날짜 계산뿐입니다"
+            )
+        try:
+            result = evaluate(expression)
+        except CalcError as error:
+            return bounded(f"계산하지 않음: {error}")
+        expression = " ".join(expression.split())
+        n = self.ledger.add_calculation(expression, result, sources)
+        cited = ", ".join(f"[{s}]" for s in dict.fromkeys(sources)) or "없음"
+        return bounded(f"[{n}] 계산: {expression} = {result} (입력 근거 {cited})")
 
     def _evidence(self, result: EvidenceResult) -> str:
         self.notices.extend(result.notices)
@@ -325,6 +519,7 @@ class Executor:
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
+        conditions: dict[str, object] = dict(args)
         shared: dict[str, Any] = dict(
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
@@ -364,7 +559,18 @@ class Executor:
             )
         elif call.name == "ask_image":
             text = self._ask_image(args["mail_id"], args["question"])
-        elif call.name in {"count_mails", "list_mails", "get_thread"}:
+        elif call.name == "thread_status":
+            text = self._thread_status(args["mail_id"])
+        elif call.name == "grep_mail":
+            text, matches = self._grep(args["text"], args.get("mail_ids"))
+            conditions = dict(text=args["text"], mail_ids=args.get("mail_ids"), matches=matches)
+        elif call.name == "plan":
+            self.plan = tuple((" ".join(i["text"].split()), i["done"]) for i in args["items"])
+            lines = [f"{n}. {'☑' if done else '☐'} {item}" for n, (item, done) in enumerate(self.plan, 1)]
+            text = bounded("하위 질문 목록(근거 아님)\n" + "\n".join(lines))
+        elif call.name == "calculate":
+            text = self._calculate(args["expression"], args["sources"])
+        elif call.name in {"count_mails", "list_mails"}:
             query = MailQuery(
                 date_from=args.get("date_from"),
                 date_to=args.get("date_to"),
@@ -375,37 +581,31 @@ class Executor:
                 state=args.get("state"),
                 to_me=args.get("to_me"),
             )
-            conditions = asdict(query) if call.name != "get_thread" else dict(args)
-            self.ledger.record_search(dict(tool=call.name, **conditions))
+            query_conditions = asdict(query)
+            self.ledger.record_search(dict(tool=call.name, **query_conditions))
             if call.name == "count_mails":
                 count = self.deps.read.count_mails(query)
                 n = self.ledger.add_query(
                     call.name,
-                    conditions,
+                    query_conditions,
                     count,
                     mailbox_filter=self.deps.read.mailbox_filter(query),
                     label="메일 수",
                 )
                 text = bounded(f"조회 조건 [{n}]: {count}통")
             else:
-                rows = (
-                    self.deps.read.thread_of(args["mail_id"])
-                    if call.name == "get_thread"
-                    else self.deps.read.list_mails(
-                        query,
-                        newest_first=args.get("order", "newest") == "newest",
-                        limit=args.get("limit", 20),
-                    )
+                rows = self.deps.read.list_mails(
+                    query,
+                    newest_first=args.get("order", "newest") == "newest",
+                    limit=args.get("limit", 20),
                 )
                 n = self.ledger.add_query(
                     call.name,
-                    conditions,
+                    query_conditions,
                     len(rows),
                     mail_ids=[r.mail_id for r in rows],
-                    mailbox_filter=self.deps.read.mailbox_filter(query)
-                    if call.name == "list_mails"
-                    else None,
-                    label="메일 목록" if call.name == "list_mails" else "스레드",
+                    mailbox_filter=self.deps.read.mailbox_filter(query),
+                    label="메일 목록",
                 )
                 text = self._rows(rows, n)
         else:
@@ -414,7 +614,7 @@ class Executor:
         self.steps.append(
             dict(
                 tool=call.name,
-                conditions=dict(args),
+                conditions=conditions,
                 seconds=round(self.budget.elapsed - started, 3),
                 evidence_count=len(self.ledger.numbers),
                 research_count=self.ledger.research_used,

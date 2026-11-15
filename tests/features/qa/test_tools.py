@@ -26,7 +26,7 @@ def test_hundred_mail_thread_result_is_capped_with_remainder_count():
     deps = setup()
     deps.read.mails = {i: MailText(replace(row(i), subject="제목" * 200), (), "", ()) for i in range(1, 101)}
     ledger = Ledger()
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("get_thread", mail_id=1))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
     assert len(text) <= TOOL_RESULT_CHARS
     assert "외 " in text and "통" in text
     assert ledger.get(1).count == 100

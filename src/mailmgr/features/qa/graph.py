@@ -238,7 +238,13 @@ def build_graph(
             ):
                 started = budget.elapsed
                 missing = uncovered_parts(
-                    question, args["answer"], not_found, llm=observed, budget=budget, check_cancel=guard
+                    question,
+                    args["answer"],
+                    not_found,
+                    llm=observed,
+                    budget=budget,
+                    check_cancel=guard,
+                    plan=[text for text, _ in executor.plan],
                 )
                 sent_back = bool(missing)
                 executor.steps.append(

@@ -11,7 +11,7 @@ from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 @dataclass(frozen=True)
 class Evidence:
     number: int
-    kind: Literal["passage", "meta", "query"]
+    kind: Literal["passage", "meta", "query", "calculation"]
     mail_id: int | None = None
     header: dict[str, object] = field(default_factory=dict)
     text: str = ""
@@ -28,6 +28,7 @@ class Evidence:
     label: str = ""
     table_header: str | None = None  # 근거 확인 문맥. 저장하지 않는다.
     question: str = ""  # 이미지 답의 질문. 근거 확인 문맥이며 저장하지 않는다.
+    sources: tuple[int, ...] = ()  # 계산 근거의 입력 근거 번호
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,22 @@ class Ledger:
             mail_ids=tuple(mail_ids),
             mailbox_filter=dict(mailbox_filter) if mailbox_filter is not None else None,
             label=label,
+        )
+        return number
+
+    def add_calculation(self, expression: str, result: str, sources: Sequence[int]) -> int:
+        """계산기의 식과 결과를 인용할 수 있는 근거로 등록한다. sources는 이미 장부에 있는 번호다."""
+        if any(n not in self._evidence for n in sources):
+            raise KeyError("unknown_source")
+        number = len(self._evidence) + 1
+        self._evidence[number] = Evidence(
+            number,
+            "calculation",
+            text=f"{expression} = {result}",
+            tool="calculate",
+            conditions={"expression": expression, "result": result},
+            sources=tuple(dict.fromkeys(sources)),
+            label="계산",
         )
         return number
 

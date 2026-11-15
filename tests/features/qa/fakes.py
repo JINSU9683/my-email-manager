@@ -8,14 +8,19 @@ from langchain_core.messages import AIMessage
 
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
+from mailmgr.features.qa.domain.grep import matching_lines
 from mailmgr.features.qa.ports import (
     AttachmentMatches,
     Candidate,
     Deps,
+    GrepHit,
+    GrepResult,
     Identity,
     MailRow,
     MailText,
     SearchOutcome,
+    ThreadMember,
+    ThreadStatus,
     TokenUsage,
     UnrepliedCandidate,
 )
@@ -136,6 +141,38 @@ class FakeRead:
 
     def thread_of(self, mail_id):
         return [m.row for m in self.mails.values()] if mail_id in self.mails else []
+
+    def thread_status(self, mail_id):
+        if mail_id not in self.mails:
+            return None
+        parents = getattr(self, "parents", {})
+        rows = sorted((m.row for m in self.mails.values()), key=lambda r: (r.date or "", r.mail_id))
+        members = tuple(
+            ThreadMember(r, parents.get(r.mail_id) if parents.get(r.mail_id) in self.mails else None)
+            for r in rows
+        )
+        people = tuple(dict.fromkeys(r.sender_name or "" for r in rows))
+        return ThreadStatus(members, people, tuple(getattr(self, "related", ())))
+
+    def grep_mail(self, text, mail_ids=None, *, limit=100):
+        self.grep_calls = [*getattr(self, "grep_calls", []), (text, mail_ids)]
+        ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
+        hits = []
+        for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
+            mail = self.mails[mid]
+            hits += [
+                GrepHit(mail.row, "mail", "mail_body", None, None, mail.body, x)
+                for x in matching_lines(mail.body, text)
+            ]
+            for f in mail.files:
+                content = self.files.get((mid, f.blob_hash)) or ""
+                kind = "image" if f.kind == "image" else "attachment"
+                part = "image_text" if kind == "image" else "attachment_text"
+                hits += [
+                    GrepHit(mail.row, kind, part, f.attachment_id, f.blob_hash, content, x, f.name)
+                    for x in matching_lines(content, text)
+                ]
+        return GrepResult(tuple(hits[:limit]), len(hits))
 
     def unreplied_candidates(self, *, days=30, limit=60):
         self.candidate_calls.append((days, limit))

@@ -270,15 +270,38 @@ def compose(
     links: dict[int, tuple[int, str]] = {}
     all_mails: dict[int, None] = {}
 
+    def collect(number: int) -> None:
+        evidence = ledger.get(number)
+        if evidence.mail_id is not None:
+            all_mails[evidence.mail_id] = None
+        all_mails.update(dict.fromkeys(evidence.mail_ids))
+        for source in evidence.sources:
+            collect(source)
+
     for unit in draft.units:
         for number in unit.evidence:
-            evidence = ledger.get(number)
-            if evidence.mail_id is not None:
-                all_mails[evidence.mail_id] = None
-            all_mails.update(dict.fromkeys(evidence.mail_ids))
+            collect(number)
 
     def cite(e: Evidence) -> tuple[int, str]:
         if e.number in links:
+            return links[e.number]
+        if e.kind == "calculation":
+            # 입력 근거를 먼저 출처로 올리고 그 출처 번호를 계산 출처에 적는다.
+            sources = list(dict.fromkeys(cite(ledger.get(n))[0] for n in e.sources))
+            citations.append(
+                Citation(
+                    len(citations) + 1,
+                    "query",
+                    query={
+                        "tool": "calculate",
+                        "label": e.label,
+                        "expression": e.conditions.get("expression"),
+                        "result": e.conditions.get("result"),
+                        "sources": sources,
+                    },
+                )
+            )
+            links[e.number] = (len(citations), f"#cite-{len(citations)}")
             return links[e.number]
         key = ("query", e.number) if e.kind == "query" else ("mail", int(e.mail_id or 0))
         if key not in keys:
