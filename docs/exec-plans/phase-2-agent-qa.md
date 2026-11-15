@@ -479,3 +479,14 @@ def test_ellipsis_pieces_in_order():
 
   유형별 판정 정확: image_only 0/6, web_link 0/5, pdf_fact 0/3, message_file 0/2, same_attachment 1/6, vehicle_context 1/5, multi_hop 5/17, attachment_version 1/3, merged_table 2/4, noise_distractor 2/4, xlsx_fact 3/6, body_fact 5/8, docx_fact 5/8, html_attachment_fact 2/3, table_fact 5/7, english 3/4, unresolved 3/4, vehicle_code 1/1.
 
+- 2026-11-15: 전부 틀린 4개 유형(16문항)의 원인. image_only 6: 측정 데이터에 이미지 텍스트화·해석이 돌지 않았다(측정 준비 누락). web_link 5: 본문 변환이 외부 링크 주소를 버렸다(기존 설계 결정). pdf_fact·message_file의 일부: 표의 한 행을 옮기며 칸 기호를 빼거나 칸을 건너뛴 근거 문장이 글자 비교에서 떨어졌다. 수정: 떨어진 근거 문장을 맞는 원문 줄로 바꿔 등록(`02e3d93`), 사용자 결정으로 본문 링크 주소를 `글자 (주소)` 평문으로 남김(`1ef3585`, 정규화 판 5). 측정 데이터 사본에 실제 사용처럼 등재 판정·해석을 돌리다 8GB GPU에서 이미지 모델이 30분 기다린 뒤 멈추는 결함을 찾아 고쳤다(`ff59dac`).
+- 2026-11-15: **재측정**(커밋 `ff59dac`, 기준선과 같은 모델·한도·PC, 데이터는 기준선 사본에 정규화 판 5·등재 판정·해석(이미지 26, 첨부 65, 메일 296)을 더한 것).
+
+  | 세트 | 문항 | 판정 정확 | 답변 정확(문자열) | 출처 정확도 | 모름 | 실행 실패 | 평균 / p90 / 최대 초 | 평균 호출 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | 샘플 QA | 96 | 55 (57.3%) | 33 (34.4%) | 65 (67.7%) | 11 | 1 | 21.5 / 32.3 / 54.6 | 13.4 |
+  | 이어 묻기(둘째 턴) | 10 | 4 (40.0%) | 2 | 5 (50.0%) | 1 | 0 | 34.5 / - / 56.8 | 21.8 |
+
+  필수 검사 0건. 실행 실패 1건은 `llm_unavailable`(Ollama 호출 실패)이다. 기준선 대비 좋아진 문항 23, 나빠진 문항 7(multi_hop 2, docx_fact 2, same_attachment·merged_table·vehicle_context 각 1).
+
+  유형별 판정 정확(기준선 → 재측정): web_link 0→5/5, pdf_fact 0→3/3, xlsx_fact 3→6/6, same_attachment 1→3/6, body_fact 5→7/8, table_fact 5→7/7, english 3→4/4, unresolved 3→4/4, html_attachment_fact 2→3/3, image_only 0→0/6, message_file 0→0/2, multi_hop 5→3/17, docx_fact 5→4/8, vehicle_context 1→0/5, 나머지 같음. image_only는 이미지 설명에 색·눈금 같은 세부가 없어 여전히 답하지 못한다(이미지 해석 품질 문제).
