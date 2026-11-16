@@ -423,10 +423,10 @@ def test_ellipsis_pieces_in_order():
 
 선행: 전부. 조정자가 맡는다(개요서 HTML은 워커에 맡길 수 있다). 사용자 확인 지점 4.
 
-- [ ] 실제 코드를 확인하고 `docs/ARCHITECTURE.md`를 고친다(질문 탭의 구조·흐름·구현 상태) → `overview/index.html` 동기화([개요서 작성 규칙](../../overview/OVERVIEW_GUIDE.md))
-- [ ] `docs/CHANGELOG.md` Unreleased, `AGENTS.md`의 프로젝트 개요(200자 이내)와 실행 명령(`mailmgr qa eval`)
+- [x] 실제 코드를 확인하고 `docs/ARCHITECTURE.md`를 고친다(질문 탭의 구조·흐름·구현 상태) → `overview/index.html` 동기화([개요서 작성 규칙](../../overview/OVERVIEW_GUIDE.md))
+- [x] `docs/CHANGELOG.md` Unreleased, `AGENTS.md`의 프로젝트 개요(200자 이내)와 실행 명령(`mailmgr qa eval`)
 - [ ] [회사 PC 필수 확인](2026-11-11-company-pc-check.md)에 P2 항목 추가: 사내 API로 질문 실행(도구 호출 방식, 걸린 시간), 실제 메일 평가 세트로 답변 평가, 미회신 목록, 사용자 프로필
-- [ ] [LLM·에이전트 참고 자료](../references/llm-agent-reference.md)에 도입한 라이브러리(LangGraph, react-markdown) 참고 추가
+- [x] [LLM·에이전트 참고 자료](../references/llm-agent-reference.md)에 도입한 라이브러리(LangGraph) 참고 추가. react-markdown·remark-gfm은 웹 라이브러리라 [웹앱과 실행 환경](../references/app-runtime-reference.md)에 둔다
 - [ ] 전체 검증 명령, 옵트인 로컬 모델 시험, `graphify update .`
 - [ ] `git diff master...p2-agent-qa`에서 시크릿과 샘플 내용 유출 확인
 - [ ] 사용자 브라우저 확인(개발 PC, 샘플 사본): 질문·이어 묻기·출처 강조·구조화 조회·미회신 목록·설정
