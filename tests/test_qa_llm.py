@@ -1,0 +1,318 @@
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+
+from mailmgr.app.assembly import open_store
+from mailmgr.app.config import Settings
+from mailmgr.app.qa import build_runner
+from mailmgr.app.qa_llm import QaLlm
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_stage, save_stage
+from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable
+from mailmgr.core.store import Store
+from mailmgr.features.qa.ports import TokenUsage
+
+
+class Chat(BaseChatModel):
+    callback: object
+
+    @property
+    def _llm_type(self):
+        return "fake"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.callback()
+        return ChatResult(generations=[ChatGeneration(message=AIMessage("완료"))])
+
+
+class Lease:
+    def __init__(self):
+        self.models = []
+        self.using = False
+
+    @contextmanager
+    def query_use(self, model, *, reclaim=False):
+        assert reclaim  # 질문 실행은 빌드가 없을 때 다른 Ollama 모델을 내릴 수 있다
+        self.models.append(model)
+        self.using = True
+        try:
+            yield True
+        finally:
+            self.using = False
+
+
+def test_runs_saved_in_short_transactions_and_local_ollama_uses_gpu_lease(tmp_path):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    lease = Lease()
+
+    def during_call():
+        assert lease.using
+        assert not store.writer.in_transaction
+        other = Store(store.data_dir, config=store.config)
+        try:
+            with other.batch() as conn:
+                conn.execute("INSERT INTO setting(key,value) VALUES('qa_test','1')")
+        finally:
+            other.close()
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=during_call),
+        config=store.config,
+    )
+    adapter = QaLlm(store, gateway, lease)
+    result = adapter.call("qa_compact", [HumanMessage("비밀 질문")], time_left=5)
+    assert result.text == "완료" and result.ai_run_id > 0
+    assert lease.models == ["gemma4:e4b"]
+    records = [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")]
+    assert len(records) == 1
+    assert "비밀 질문" not in json.dumps(records, ensure_ascii=False)
+    assert "완료" not in json.dumps(records, ensure_ascii=False)
+    store.close()
+
+
+def test_image_message_passes_through_fit_unchanged(tmp_path):
+    """qa_image의 글+이미지 목록 내용은 입력 맞추기에서 글자 수만 세고 그대로 보낸다."""
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    sent = []
+
+    class Seen(Chat):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            sent.append(messages)
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Seen(callback=lambda: None),
+        config=store.config,
+    )
+    url = "data:image/png;base64," + "A" * 200_000  # 문맥 글자 한도보다 큰 이미지 데이터
+    content = [{"type": "text", "text": "색은?"}, {"type": "image_url", "image_url": {"url": url}}]
+    result = QaLlm(store, gateway).call("qa_image", [HumanMessage(content=content)], time_left=5)
+    assert result.text == "완료"
+    assert sent[0][-1].content == content
+    store.close()
+
+
+def test_failed_call_records_commit_before_error_is_raised(tmp_path):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+
+    def fail():
+        raise ConnectionError("비밀 메일 내용")
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=fail),
+        config=store.config,
+    )
+    with pytest.raises(LlmUnavailable):
+        QaLlm(store, gateway, Lease()).call("qa_compact", [HumanMessage("질문")])
+    rows = [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")]
+    assert len(rows) == 1 and "비밀" not in json.dumps(rows, ensure_ascii=False)
+    assert not store.writer.in_transaction
+    store.close()
+
+
+def test_usage_sums_every_saved_attempt_including_failures(tmp_path, monkeypatch):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=lambda: None),
+        config=store.config,
+    )
+
+    def run_row(input_tokens, output_tokens, cached, status):
+        return (
+            "qa_compact",
+            "ollama",
+            "m",
+            "v1",
+            "{}",
+            "t",
+            "t",
+            input_tokens,
+            output_tokens,
+            status,
+            None,
+            1,
+            cached,
+        )
+
+    outcomes = [
+        DetachedResult(
+            [run_row(100, None, 40, "failed"), run_row(200, 7, None, "done")],
+            LlmResult("완료", 0, "m", "ollama"),
+        ),
+        DetachedResult([run_row(50, 3, 0, "failed")], None, LlmUnavailable("연결 실패")),
+    ]
+    monkeypatch.setattr(
+        gateway, "prepare", lambda *a, **k: SimpleNamespace(run_detached=lambda: outcomes.pop(0))
+    )
+    adapter = QaLlm(store, gateway)
+    assert adapter.usage() == TokenUsage()
+    adapter.call("qa_compact", [HumanMessage("질문")])
+    with pytest.raises(LlmUnavailable):
+        adapter.call("qa_compact", [HumanMessage("질문")])
+    # 값이 없는 칸은 0으로 보고, 실패한 시도와 재시도도 모두 더한다.
+    assert adapter.usage() == TokenUsage(350, 40, 10)
+    total = store.writer.execute(
+        "SELECT SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens) FROM ai_run"
+    ).fetchone()
+    assert tuple(total) == (350, 40, 10)
+    store.close()
+
+
+def test_time_left_becomes_wait_limit(tmp_path, monkeypatch):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=lambda: None),
+        config=store.config,
+    )
+    save_stage(store.config, replace(load_stage(store.config, "qa_compact"), endpoint="ollama"))
+    seen = []
+    original = gateway.prepare
+
+    def prepare(*args, **kwargs):
+        seen.append(kwargs["wait_limit"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "prepare", prepare)
+    QaLlm(store, gateway, Lease()).call("qa_compact", [HumanMessage("질문")], time_left=3)
+    assert 0 < seen[0] <= 3
+    store.close()
+
+
+@pytest.mark.parametrize("trace_on", [False, True])
+def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, trace_on):
+    from mailmgr.app import qa as assembly
+    from mailmgr.features.qa import trace
+
+    monkeypatch.setenv("MAILMGR_QA_TRACE", "1" if trace_on else "0")
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    replies = [
+        AIMessage("", tool_calls=[dict(id="1", name="count_mails", args={})]),
+        AIMessage(
+            "",
+            tool_calls=[
+                dict(id="2", name="submit_answer", args=dict(answer="전체 0통입니다. [1]", not_found=[]))
+            ],
+        ),
+        AIMessage('{"parts":[{"part":"몇 통인가","covered":true}]}'),
+        AIMessage('{"units":[{"n":1,"supported":true}]}'),
+    ]
+
+    class AgentChat(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[ChatGeneration(message=replies.pop(0))])
+
+    class Runtime:
+        config = store.config
+        lease = Lease()
+
+        def service(self, conn):
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.execute("DELETE FROM setting WHERE 0")
+            return object()
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: AgentChat(),
+        config=store.config,
+    )
+    monkeypatch.setattr(assembly, "LlmGateway", lambda *args, **kwargs: gateway)
+    activity = []
+    runner = build_runner(
+        Settings(data_dir=store.data_dir, config_dir=store.config.config_dir),
+        Runtime(),
+        activity=lambda: activity.append(1),
+    )
+    try:
+        _, tid = runner.start(None, "비밀질문 몇 통인가요?")
+        deadline = time.monotonic() + 5
+        while runner.busy() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        result = runner.status(tid)
+        assert result["status"] == "done"
+        assert "전체 0통" in result["answer_md"]
+        assert len(activity) >= 5
+        records = json.dumps(
+            [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")], ensure_ascii=False
+        )
+        assert "비밀질문" not in records + caplog.text and "전체 0통" not in records + caplog.text
+        lines = trace.read(store.data_dir, tid)
+        if trace_on:
+            assert "비밀질문" in "".join(lines)
+            models = [json.loads(line) for line in lines if json.loads(line).get("kind") == "model"]
+            assert models and models[0]["messages"][0]["type"] == "system"
+            assert models[0]["tools"]
+        else:
+            assert not lines
+    finally:
+        runner.close()
+        store.close()
+
+
+def test_app_judge_uses_gateway_records_run_without_content(tmp_path, monkeypatch, caplog):
+    from mailmgr.app import qa as assembly
+
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    replies = [
+        '{"items":[{"expected":"3 dB","present":true}],"correct":true}',
+        '{"items":[{"expected":"3 dB","present":false}],"correct":true}',
+        "형식 아님",
+        "형식 아님",
+    ]
+    seen = []
+
+    class JudgeChat(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(messages)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(replies.pop(0)))])
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: JudgeChat(),
+        config=store.config,
+    )
+    monkeypatch.setattr(assembly, "LlmGateway", lambda *args, **kwargs: gateway)
+    lease = Lease()
+    judge = assembly.build_judge(store.data_dir, store.config, lease)
+    try:
+        assert judge("비밀질문", ["3 dB"], "감쇠는 3dB") is True
+        assert lease.models == ["gemma4:e4b"]
+        assert "비밀질문" in seen[0][-1].content and "감쇠는 3dB" in seen[0][-1].content
+        assert judge("비밀질문", ["3 dB"], "감쇠는 4dB") is False
+        with pytest.raises(Exception):  # noqa: B017 — 재시도 뒤에도 형식이 틀리면 판정 실패
+            judge("비밀질문", ["3 dB"], "답")
+        rows = [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")]
+        assert {r["stage"] for r in rows} == {"qa_eval_judge"} and len(rows) == 4
+        text = json.dumps(rows, ensure_ascii=False) + caplog.text
+        assert "비밀질문" not in text and "3 dB" not in text and "감쇠" not in text
+    finally:
+        store.close()

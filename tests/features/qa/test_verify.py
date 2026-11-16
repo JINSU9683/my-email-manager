@@ -1,0 +1,210 @@
+import pytest
+
+from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
+from mailmgr.features.qa import verify
+from mailmgr.features.qa.domain.answer import compose, parse_draft
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.limits import Budget
+
+from .fakes import BODY, LOCAL_DISABLED, local_deps, setup
+
+
+def check(deps, text, ledger):
+    return verify.verify(
+        parse_draft(text, known=ledger.numbers),
+        deps=deps,
+        ledger=ledger,
+        budget=Budget(),
+        check_cancel=lambda: None,
+    )
+
+
+def test_supported_kept_unsupported_removed():
+    ledger = Ledger()
+    ledger.add_passage(1, BODY, BODY)
+    text = "납품일은 20일입니다. [1] 납품일은 21일입니다. [1]"
+    keep = check(setup({"units": [{"n": 1, "supported": True}, {"n": 2, "supported": False}]}), text, ledger)
+    answer = compose(parse_draft(text, known=ledger.numbers), ledger, keep=keep)
+    assert keep == (0,) and "21일" not in answer.answer_md and answer.removed_count == 1
+
+
+def test_unit_missing_in_reply_is_unsupported():
+    ledger = Ledger()
+    ledger.add_meta(1, {"subject": "제목"})
+    assert check(setup({"units": []}), "제목 [1]", ledger) == ()
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("총 17통 [1]", (0,)),
+        ("총 117통 [1]", ()),
+        ("총 7통 [1]", ()),
+        ("조회 결과는 17, 모두 확인했습니다. [1]", (0,)),
+        ("조회 결과 17.5통 [1]", ()),
+    ],
+)
+def test_count_claim_must_contain_result_number(text, expected):
+    ledger = Ledger()
+    ledger.add_query("count_mails", {}, 17)
+    assert check(setup({"units": [{"n": 1, "supported": True}]}), text, ledger) == expected
+
+
+def test_batches_of_twelve():
+    ledger = Ledger()
+    ledger.add_meta(1, {"subject": "제목"})
+    deps = setup(
+        {"units": [{"n": n, "supported": True} for n in range(1, 13)]},
+        {"units": [{"n": 13, "supported": True}]},
+    )
+    assert check(deps, "\n".join(f"- 항목 {n} [1]" for n in range(13)), ledger) == tuple(range(13))
+    assert len(deps.llm.calls) == 2 and all(c[0] == "qa_verify" for c in deps.llm.calls)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        LlmUnavailable("private error"),
+        LlmResult("깨진 JSON", 1, "fake", "fake"),
+        LlmResult("", 1, "fake", "fake", status="failed"),
+    ],
+)
+def test_call_failure_raises_verify_failed(response):
+    ledger = Ledger()
+    ledger.add_meta(1, {})
+    with pytest.raises(verify.VerifyFailed, match=r"^verify_failed$"):
+        check(setup(response), "내용 [1]", ledger)
+
+
+def test_meta_evidence_text_excludes_summary():
+    ledger = Ledger()
+    ledger.add_meta(1, {"subject": "제목", "summary": "가짜요약비밀"})
+    deps = setup({"units": []})
+    check(deps, "내용 [1]", ledger)
+    assert "가짜요약비밀" not in str(deps.llm.calls)
+
+
+def test_large_units_split_to_fit_context_without_dropping_evidence():
+    ledger = Ledger()
+    for n in range(3):
+        ledger.add_passage(n + 1, "원" * 300, "원" * 300)
+    deps = setup(*[{"units": [{"n": n, "supported": True} for n in range(1, 14)]}] * 13, input_chars=4000)
+    text = "\n".join("- 주장 [1][2][3]" for _ in range(13))
+    assert check(deps, text, ledger) == tuple(range(13))
+    assert all(len(c[1][0].text) + 500 <= 4000 for c in deps.llm.calls)
+
+
+def test_single_oversized_unit_fails_without_unverified_answer():
+    ledger = Ledger()
+    ledger.add_meta(1, {"subject": "원" * 5000})
+    deps = setup({"units": [{"n": 1, "supported": True}]}, input_chars=1000)
+    with pytest.raises(verify.VerifyFailed):
+        check(deps, "주장 [1]", ledger)
+    assert deps.llm.calls == []
+
+
+def test_verification_uses_grace_and_cancellation_propagates():
+    ledger = Ledger()
+    ledger.add_meta(1, {})
+    now = [0.0]
+    budget = Budget(time_limit_s=1, clock=lambda: now[0])
+    now[0] = 2
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    assert verify.verify(
+        parse_draft("주장 [1]", known={1}), deps=deps, ledger=ledger, budget=budget, check_cancel=lambda: None
+    ) == (0,)
+    assert deps.llm.calls[0][3] == 59
+    with pytest.raises(InterruptedError):
+        verify.verify(
+            parse_draft("주장 [1]", known={1}),
+            deps=deps,
+            ledger=ledger,
+            budget=budget,
+            check_cancel=lambda: (_ for _ in ()).throw(InterruptedError()),
+        )
+
+
+@pytest.mark.skipif(LOCAL_DISABLED, reason="로컬 LLM 옵트인")
+def test_local_verify_rejects_contradiction(tmp_path):
+    ledger = Ledger()
+    ledger.add_passage(1, BODY, BODY)
+    draft = parse_draft("납품은 11월 21일로 확정되었습니다. [1]", known={1})
+    assert (
+        verify.verify(
+            draft,
+            deps=local_deps(tmp_path),
+            ledger=ledger,
+            budget=Budget(time_limit_s=180),
+            check_cancel=lambda: None,
+        )
+        == ()
+    )
+
+
+def test_verify_input_carries_table_header_and_file_name():
+    from dataclasses import replace
+
+    from mailmgr.features.qa.ports import FileRef
+
+    table = "| 항목 | 이전 기준 | 새 기준 |\n|---|---|---|\n| 점심 한도 | 10,000원 | 20,000원 |"
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    mail = deps.read.mails[1]
+    deps.read.mails[1] = replace(mail, files=(FileRef("h1", 3, "기준표.xlsx", "attachment", True, None),))
+    ledger = Ledger()
+    ledger.add_passage(
+        1, table, "| 점심 한도 | 10,000원 | 20,000원 |", owner_kind="attachment", blob_hash="h1"
+    )
+    check(deps, "새 기준의 점심 한도는 20,000원입니다. [1]", ledger)
+    sent = deps.llm.calls[0][1][-1].content
+    assert '"table_header": "| 항목 | 이전 기준 | 새 기준 |"' in sent
+    assert '"file": "기준표.xlsx"' in sent
+
+
+def test_verify_input_marks_image_answer_with_question():
+    import json
+    from dataclasses import replace
+
+    from mailmgr.features.qa.ports import FileRef
+
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    mail = deps.read.mails[1]
+    deps.read.mails[1] = replace(mail, files=(FileRef("h1", 3, "그래프.png", "image", True, None),))
+    ledger = Ledger()
+    n = ledger.add_image_answer(1, "h1", "가장 높은 막대는 빨간색이다.", question="가장 높은 막대의 색은?")
+    assert n == 1
+    assert check(deps, "가장 높은 막대는 빨간색입니다. [1]", ledger) == (0,)
+    sent = json.loads(deps.llm.calls[0][1][-1].content.split("\n", 1)[1])
+    evidence = sent["units"][0]["evidence"][0]
+    assert evidence["kind"] == "image_answer"
+    assert evidence["question"] == "가장 높은 막대의 색은?"
+    assert evidence["text"] == "가장 높은 막대는 빨간색이다."
+    assert evidence["file"] == "그래프.png"
+
+
+def test_verify_input_has_calculation_with_sources():
+    import json
+
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    ledger = Ledger()
+    source = ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header={"mail_id": 1})
+    assert source == 1
+    calc = ledger.add_calculation('date("2026-11-20") + days(7)', "2026-11-27(금)", [source])
+    assert check(deps, "검수는 11월 27일까지입니다. [2]", ledger) == (0,)
+    sent = json.loads(deps.llm.calls[0][1][-1].content.split("\n", 1)[1])
+    (evidence,) = sent["units"][0]["evidence"]
+    assert evidence == {
+        "kind": "calculation",
+        "expression": 'date("2026-11-20") + days(7)',
+        "result": "2026-11-27(금)",
+        "sources": [
+            {
+                "n": 1,
+                "kind": "passage",
+                "header": {"mail_id": 1},
+                "text": "납품은 11월 20일로 확정되었습니다.",
+            }
+        ],
+    }
+    assert ledger.get(calc).kind == "calculation"
+    with pytest.raises(KeyError):
+        ledger.add_calculation("1 + 1", "2", [99])

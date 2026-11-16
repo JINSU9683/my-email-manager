@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
+import shutil
 import socket
 import struct
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import unquote, urlencode
 
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from mailmgr.app.viewer_settings import save_viewer_settings
@@ -233,6 +237,265 @@ def test_default_https_images_load_without_click_and_http_stays_blocked(
         )
         assert page.evaluate("window.pwned === undefined")
         browser.close()
+
+
+@pytest.fixture(scope="module")
+def viewer_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """실제 뷰어를 속성으로 여는 작은 브라우저 진입점만 임시로 빌드한다."""
+    output = tmp_path_factory.mktemp("viewer-harness")
+    web = WEB_DIST.parent
+    node = shutil.which("node")
+    assert node, "브라우저 시험용 뷰어 빌드에 Node.js가 필요합니다"
+    entry = (
+        "import React from 'react'; import {createRoot} from 'react-dom/client';"
+        f"import {{ViewerContent}} from {json.dumps((web / 'src/viewer.tsx').as_posix())};"
+        f"import {json.dumps((web / 'src/index.css').as_posix())};"
+        "const root = createRoot(document.getElementById('root'));"
+        "window.renderViewer = props => root.render(React.createElement(ViewerContent, props));"
+    )
+    script = (
+        "import {build} from 'vite';"
+        "await build({configFile:false, define:{'process.env.NODE_ENV':'\"production\"'},"
+        "plugins:[{name:'viewer-harness',"
+        "resolveId(id){if(id==='viewer-harness') return id},"
+        f"load(id){{if(id==='viewer-harness') return {json.dumps(entry)}}}}}],"
+        f"build:{{outDir:{json.dumps(output.as_posix())},"
+        "rollupOptions:{input:'viewer-harness',output:{entryFileNames:'viewer-harness.js',"
+        "assetFileNames:'viewer-harness[extname]'}}}});"
+    )
+    result = subprocess.run(
+        [node, "--input-type=module", "-"],
+        input=script,
+        encoding="utf-8",
+        cwd=web,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return output
+
+
+@pytest.fixture
+def find_server(env: tuple, viewer_harness: Path) -> Iterator[tuple[str, int]]:
+    store, cap, scan, folder = env
+    files = [
+        AttachmentBag(
+            {PR_ATTACH_LONG_FILENAME: u(name), PR_ATTACH_MIME_TAG: u(mime)},
+            blob_hash=store.blobs.put(content),
+            size=len(content),
+        )
+        for name, mime, content in (
+            ("evidence.txt", "text/plain", b"synthetic file"),
+            ("evidence.png", "image/png", PIXEL),
+        )
+    ]
+    mid = put(
+        cap,
+        scan,
+        folder,
+        synthetic(
+            '<p>메일 시작</p><p style="margin-top:1800px">근거 <b>문장</b>입니다.</p>'
+            "<table><tr><td>표의 첫째\n 칸</td><td>둘째 칸입니다.</td></tr></table>"
+            '<p>대체 위치입니다.</p><p style="margin-bottom:1200px">마지막</p>',
+            attachments=files,
+        ),
+    )
+    documents = store.data_dir / "okf/mails/2026-03"
+    documents.mkdir(parents=True)
+    for ordinal in (1, 2):
+        (documents / f"m-{mid:06d}.a{ordinal}.md").write_text("파일 근거 문장입니다.", encoding="utf-8")
+
+    def configure(app: FastAPI) -> None:
+        app.mount("/viewer-harness", StaticFiles(directory=viewer_harness))
+
+        @app.get("/viewer-props")
+        def props_page() -> HTMLResponse:
+            return HTMLResponse(
+                '<div id="root"></div><link rel="stylesheet" href="/viewer-harness/viewer-harness.css">'
+                '<script type="module" src="/viewer-harness/viewer-harness.js"></script>'
+            )
+
+    with serve_viewer(
+        store,
+        evidence={
+            "text": "대체 위치입니다.",
+            "part": "mail_body",
+            "attachment_id": None,
+            "blob_hash": None,
+        },
+        configure=configure,
+    ) as origin:
+        yield origin, mid
+
+
+@pytest.fixture
+def find_page() -> Iterator:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        yield page
+        browser.close()
+
+
+def evidence_text(page: object) -> str:
+    return (
+        page.frame_locator('iframe[title="메일 본문"]')
+        .locator("mark[data-evidence]")
+        .evaluate_all("marks => marks.map(mark => mark.textContent).join('')")
+    )
+
+
+def test_find_fragment_highlights_and_scrolls(find_server: tuple[str, int], find_page: object) -> None:
+    origin, mid = find_server
+    page = find_page
+    page.goto(f"{origin}/mail/{mid}#" + urlencode({"find": "근거 문장입니다."}))
+    page.wait_for_function("""() => {
+        const frame = document.querySelector('iframe[title="메일 본문"]');
+        const mark = frame?.contentDocument?.querySelector('mark[data-evidence]');
+        if (!mark) return false;
+        const top = frame.getBoundingClientRect().top + mark.getBoundingClientRect().top;
+        return top >= 0 && top < innerHeight;
+    }""")
+    assert re.sub(r"\s", "", evidence_text(page)) == "근거문장입니다."
+    assert page.evaluate("scrollY") > 1000
+    # 같은 메일에서 다른 출처를 골라도 이전 강조는 남지 않는다.
+    page.evaluate("location.hash = 'find=' + encodeURIComponent('대체 위치입니다.')")
+    page.wait_for_function("""() => document.querySelector('iframe[title="메일 본문"]')
+        ?.contentDocument?.querySelector('mark[data-evidence]')?.textContent === '대체 위치입니다.'""")
+    assert evidence_text(page) == "대체 위치입니다."
+    page.evaluate("location.hash = ''")
+    page.wait_for_function("""() => !document.querySelector('iframe[title="메일 본문"]')
+        ?.contentDocument?.querySelector('mark[data-evidence]')""")
+
+
+def test_find_ignores_whitespace_and_spans_table_cells(
+    find_server: tuple[str, int], find_page: object
+) -> None:
+    origin, mid = find_server
+    page = find_page
+    page.goto(f"{origin}/mail/{mid}#" + urlencode({"find": "표의첫째칸 둘째\n칸입니다."}))
+    marks = page.frame_locator('iframe[title="메일 본문"]').locator("td mark[data-evidence]")
+    pytest.importorskip("playwright.sync_api").expect(marks).to_have_count(2)
+    assert re.sub(r"\s", "", evidence_text(page)) == "표의첫째칸둘째칸입니다."
+
+
+def test_find_uses_fallback_when_sentence_missing(find_server: tuple[str, int], find_page: object) -> None:
+    origin, mid = find_server
+    page = find_page
+    page.goto(
+        f"{origin}/mail/{mid}#" + urlencode({"find": "원본에는 없는 문장", "fallback": "대체 위치입니다."})
+    )
+    marks = page.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]")
+    pytest.importorskip("playwright.sync_api").expect(marks).to_have_text("대체 위치입니다.")
+
+
+def test_find_short_sentence_takes_priority_over_fallback(
+    find_server: tuple[str, int], find_page: object
+) -> None:
+    origin, mid = find_server
+    page = find_page
+    page.goto(f"{origin}/mail/{mid}#" + urlencode({"find": "문장", "fallback": "대체 위치입니다."}))
+    marks = page.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]")
+    pytest.importorskip("playwright.sync_api").expect(marks).to_have_text("문장")
+
+
+@pytest.mark.parametrize("filename", ["evidence.txt", "evidence.png"])
+def test_find_file_evidence_highlights_chip_and_opens_text(
+    find_server: tuple[str, int], find_page: object, filename: str
+) -> None:
+    origin, mid = find_server
+    page = find_page
+    files = page.request.get(f"{origin}/api/mails/{mid}").json()["attachments"]
+    file = next(item for item in files if item["filename"] == filename)
+    page.goto(
+        f"{origin}/mail/{mid}#" + urlencode({"find": "파일 근거 문장입니다.", "file": file["blob_hash"]})
+    )
+    sync_api = pytest.importorskip("playwright.sync_api")
+    chip = page.locator(f'.evidence-file[data-attachment="{file["id"]}"]')
+    sync_api.expect(chip).to_be_visible()
+    text = page.frame_locator('iframe[title="첨부 추출 텍스트"]')
+    sync_api.expect(text.locator("body")).to_contain_text("파일 근거 문장입니다.")
+    assert evidence_text(page) == ""
+    page.get_by_role("button", name="닫기", exact=True).click()
+    sync_api.expect(page.locator('iframe[title="첨부 추출 텍스트"]')).to_have_count(0)
+
+
+def test_no_highlight_when_nothing_matches(find_server: tuple[str, int], find_page: object) -> None:
+    origin, mid = find_server
+    page = find_page
+    page.goto(
+        f"{origin}/mail/{mid}#" + urlencode({"find": "없는 근거입니다.", "fallback": "없는 대체 글입니다."}),
+        wait_until="networkidle",
+    )
+    assert evidence_text(page) == ""
+    assert page.locator("[role=alert]").count() == 0
+
+
+def test_chunk_query_still_works(find_server: tuple[str, int], find_page: object) -> None:
+    origin, mid = find_server
+    page = find_page
+    page.goto(f"{origin}/mail/{mid}?chunk=1")
+    marks = page.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]")
+    pytest.importorskip("playwright.sync_api").expect(marks).to_have_text("대체 위치입니다.")
+
+
+def test_fragment_text_not_in_server_requests(find_server: tuple[str, int], find_page: object) -> None:
+    origin, mid = find_server
+    page = find_page
+    requests = []
+    page.on("request", lambda request: requests.append(unquote(request.url)))
+    page.goto(
+        f"{origin}/mail/{mid}#" + urlencode({"find": "근거 문장입니다.", "fallback": "대체 위치입니다."}),
+        wait_until="networkidle",
+    )
+    assert requests
+    assert all("find=" not in url and "fallback=" not in url for url in requests)
+    assert all("근거" not in url and "대체" not in url for url in requests)
+
+
+def test_embedded_highlight_updates_and_standalone_link_preserves_evidence(
+    find_server: tuple[str, int], find_page: object
+) -> None:
+    origin, mid = find_server
+    page = find_page
+    # 메일함의 주소 조각은 속성으로 받은 강조와 섞지 않는다.
+    page.goto(origin + "/viewer-props#find=없는문장")
+    page.wait_for_function("typeof window.renderViewer === 'function'")
+    props = {"mailId": mid, "embedded": True, "highlight": {"text": "근거 문장입니다."}}
+    page.evaluate("props => renderViewer(props)", props)
+    marks = page.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]")
+    pytest.importorskip("playwright.sync_api").expect(marks).to_have_count(3)
+    assert re.sub(r"\s", "", evidence_text(page)) == "근거문장입니다."
+    props["highlight"] = {"text": "없는 문장", "fallback": "대체 위치입니다."}
+    page.evaluate("props => renderViewer(props)", props)
+    pytest.importorskip("playwright.sync_api").expect(marks).to_have_text("대체 위치입니다.")
+    with page.expect_popup() as opened:
+        page.get_by_role("link", name="따로 열기").click()
+    popup = opened.value
+    fallback = popup.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]")
+    pytest.importorskip("playwright.sync_api").expect(fallback).to_have_text("대체 위치입니다.")
+    popup.close()
+    # 사용자가 다른 파일을 미리 보는 중에 출처를 바꿔도 새 근거 파일이 열린다.
+    page.get_by_role("button", name="evidence.png 미리보기").click()
+    pytest.importorskip("playwright.sync_api").expect(page.locator(".attachment-preview img")).to_be_visible()
+    files = page.request.get(f"{origin}/api/mails/{mid}").json()["attachments"]
+    file = next(item for item in files if item["filename"] == "evidence.txt")
+    props["highlight"] = {"text": "파일 근거", "attachmentId": file["id"], "blobHash": None}
+    page.evaluate("props => renderViewer(props)", props)
+    text = page.frame_locator('iframe[title="첨부 추출 텍스트"]')
+    pytest.importorskip("playwright.sync_api").expect(text.locator("body")).to_contain_text(
+        "파일 근거 문장입니다."
+    )
+    assert page.locator(".evidence-file").get_attribute("data-attachment") == str(file["id"])
+    assert evidence_text(page) == ""
+    assert "file=" + file["blob_hash"] in page.get_by_role("link", name="따로 열기").get_attribute("href")
+    del props["highlight"]
+    page.evaluate("props => renderViewer(props)", props)
+    pytest.importorskip("playwright.sync_api").expect(page.locator(".evidence-file")).to_have_count(0)
+    pytest.importorskip("playwright.sync_api").expect(
+        page.locator('iframe[title="첨부 추출 텍스트"]')
+    ).to_have_count(0)
 
 
 def test_restored_cid_images_render_in_browser_and_parent(env: tuple) -> None:

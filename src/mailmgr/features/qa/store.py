@@ -1,0 +1,388 @@
+"""qa 표의 저장·조회. 쓰기 함수는 호출자의 짧은 Store.batch() 안에서 쓴다.
+
+모델 호출과 파일 읽기는 이 모듈에서 하지 않는다. 쓰기 중 여러 문장은 savepoint로 묶으므로
+자동 커밋 연결에서도 원자적이며, 바깥 트랜잭션이 있으면 그 트랜잭션과 함께 커밋된다.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Mapping
+from typing import Any
+
+from mailmgr.core.store import now_utc, savepoint
+from mailmgr.features.qa.domain.answer import Answer
+from mailmgr.features.qa.ports import TokenUsage
+
+ERROR_CODES = frozenset(
+    {
+        "llm_unavailable",
+        "rate_limited",
+        "tools_unsupported",
+        "verify_failed",
+        "timeout",
+        "source_gone",
+        "interrupted",
+        "internal",
+    }
+)
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _token_values(tokens: TokenUsage | None) -> tuple[int, int, int]:
+    tokens = tokens or TokenUsage()
+    return tokens.input, tokens.cached_input, tokens.output
+
+
+def _touch(conn: sqlite3.Connection, turn_id: int) -> None:
+    conn.execute(
+        "UPDATE qa_conversation SET updated_at=? WHERE id=(SELECT conversation_id FROM qa_turn WHERE id=?)",
+        (now_utc(), turn_id),
+    )
+
+
+def create_turn(
+    conn: sqlite3.Connection, question: str, *, conversation_id: int | None = None
+) -> tuple[int, int]:
+    """새 대화 또는 기존 대화에 running 턴을 만들고 (대화 번호, 턴 번호)를 반환한다."""
+    if not question.strip() or len(question) > 2000:
+        raise ValueError("invalid_question")
+    with savepoint(conn, "qa_create"):
+        stamp = now_utc()
+        if conversation_id is None:
+            cur = conn.execute(
+                "INSERT INTO qa_conversation(title,created_at,updated_at) VALUES(?,?,?)",
+                (question[:60], stamp, stamp),
+            )
+            conversation_id = int(cur.lastrowid or 0)
+        elif conn.execute("SELECT 1 FROM qa_conversation WHERE id=?", (conversation_id,)).fetchone() is None:
+            raise KeyError(conversation_id)
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM qa_turn WHERE conversation_id=?", (conversation_id,)
+        ).fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO qa_turn(conversation_id,seq,question,status,started_at) VALUES(?,?,?,'running',?)",
+            (conversation_id, seq, question, stamp),
+        )
+        tid = int(cur.lastrowid or 0)
+        _touch(conn, tid)
+    return conversation_id, tid
+
+
+def finish_turn(
+    conn: sqlite3.Connection,
+    turn_id: int,
+    answer: Answer,
+    *,
+    process: Mapping[str, object] | None = None,
+    main_calls: int = 0,
+    llm_calls: int = 0,
+    research_count: int = 0,
+    tokens: TokenUsage | None = None,
+) -> bool:
+    """running인 턴만 완성한다. 중지·삭제·소실 시 False이며 source_gone은 실패로 바꾼다.
+
+    process에는 단계·조건·빠진 단위와 이유만 전달한다. 메일 원문이나 예외 문구를 넣지 않는다.
+    """
+    with savepoint(conn, "qa_finish"):
+        row = conn.execute("SELECT status FROM qa_turn WHERE id=?", (turn_id,)).fetchone()
+        if row is None or row[0] != "running":
+            return False
+        mail_ids = set(answer.mail_ids)
+        for citation in answer.citations:
+            if citation.mail_id is not None:
+                mail_ids.add(citation.mail_id)
+            mail_ids.update(citation.mail_ids)
+        if any(conn.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is None for mid in mail_ids):
+            fail_turn(conn, turn_id, "source_gone")
+            return False
+        conn.execute(
+            "UPDATE qa_turn SET status='done',outcome=?,answer_md=?,not_found=?,removed_count=?,notices=?,"
+            "process=?,error=NULL,finished_at=?,main_calls=?,llm_calls=?,research_count=?,"
+            "input_tokens=?,cached_input_tokens=?,output_tokens=? WHERE id=? AND status='running'",
+            (
+                answer.outcome,
+                answer.answer_md,
+                _json(answer.not_found),
+                answer.removed_count,
+                _json(answer.notices),
+                _json(process or {}),
+                now_utc(),
+                main_calls,
+                llm_calls,
+                research_count,
+                *_token_values(tokens),
+                turn_id,
+            ),
+        )
+        for citation in answer.citations:
+            cur = conn.execute(
+                "INSERT INTO qa_citation(turn_id,number,kind,mail_id,query) VALUES(?,?,?,?,?)",
+                (
+                    turn_id,
+                    citation.number,
+                    citation.kind,
+                    citation.mail_id,
+                    _json(citation.query) if citation.kind == "query" else None,
+                ),
+            )
+            cid = int(cur.lastrowid or 0)
+            for excerpt in citation.excerpts:
+                conn.execute(
+                    "INSERT INTO qa_citation_excerpt VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        cid,
+                        excerpt.seq,
+                        excerpt.text,
+                        excerpt.fallback,
+                        excerpt.owner_kind,
+                        excerpt.part,
+                        excerpt.attachment_id,
+                        excerpt.blob_hash,
+                    ),
+                )
+            conn.executemany(
+                "INSERT INTO qa_citation_mail VALUES(?,?,?)",
+                [(cid, seq, mid) for seq, mid in enumerate(citation.mail_ids)],
+            )
+        conn.executemany(
+            "INSERT OR IGNORE INTO qa_turn_mail VALUES(?,?)", [(turn_id, mid) for mid in mail_ids]
+        )
+        _touch(conn, turn_id)
+    return True
+
+
+def fail_turn(
+    conn: sqlite3.Connection, turn_id: int, error: str, *, tokens: TokenUsage | None = None
+) -> bool:
+    """실패 코드는 허용 목록만 받는다. 이미 끝난 턴의 상태를 덮어쓰지 않는다.
+
+    tokens를 주면 그때까지의 토큰 누적을 함께 저장하고, 없으면 저장된 값을 그대로 둔다.
+    """
+    if error not in ERROR_CODES:
+        raise ValueError("invalid_error_code")
+    with savepoint(conn, "qa_fail"):
+        cur = conn.execute(
+            "UPDATE qa_turn SET status='failed',error=?,finished_at=? WHERE id=? AND status='running'",
+            (error, now_utc(), turn_id),
+        )
+        if cur.rowcount and tokens is not None:
+            save_tokens(conn, turn_id, tokens)
+        if cur.rowcount:
+            _touch(conn, turn_id)
+    return cur.rowcount > 0
+
+
+def stop_turn(conn: sqlite3.Connection, turn_id: int, *, tokens: TokenUsage | None = None) -> bool:
+    """중지 상태를 즉시 저장해 늦게 온 finish_turn을 차단한다. tokens는 그때까지의 누적이다."""
+    with savepoint(conn, "qa_stop"):
+        cur = conn.execute(
+            "UPDATE qa_turn SET status='stopped',finished_at=? WHERE id=? AND status='running'",
+            (now_utc(), turn_id),
+        )
+        if cur.rowcount and tokens is not None:
+            save_tokens(conn, turn_id, tokens)
+        if cur.rowcount:
+            _touch(conn, turn_id)
+    return cur.rowcount > 0
+
+
+def save_tokens(conn: sqlite3.Connection, turn_id: int, tokens: TokenUsage) -> bool:
+    """끝난 턴의 토큰 누적을 고친다.
+
+    중지·시간 초과 뒤에 끝난 호출까지 맞추려고 실행 스레드가 끝날 때 부른다.
+    """
+    cur = conn.execute(
+        "UPDATE qa_turn SET input_tokens=?,cached_input_tokens=?,output_tokens=?"
+        " WHERE id=? AND status IN ('done','failed','stopped')",
+        (*_token_values(tokens), turn_id),
+    )
+    return cur.rowcount > 0
+
+
+def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
+    """실패·중지된 마지막 턴을 같은 번호로 되돌린다. 완료 턴은 다시 쓰지 않는다."""
+    with savepoint(conn, "qa_retry"):
+        cur = conn.execute(
+            "UPDATE qa_turn SET status='running',outcome=NULL,answer_md=NULL,not_found='[]',removed_count=0,"
+            "notices='[]',process='{}',error=NULL,started_at=?,finished_at=NULL,main_calls=0,llm_calls=0,research_count=0,"
+            "input_tokens=0,cached_input_tokens=0,output_tokens=0"
+            " WHERE id=? AND status IN ('failed','stopped') AND seq=(SELECT MAX(t.seq) FROM qa_turn t"
+            " WHERE t.conversation_id=qa_turn.conversation_id)",
+            (now_utc(), turn_id),
+        )
+        if not cur.rowcount:
+            return False
+        conn.execute("DELETE FROM qa_citation WHERE turn_id=?", (turn_id,))
+        conn.execute("DELETE FROM qa_turn_mail WHERE turn_id=?", (turn_id,))
+        _touch(conn, turn_id)
+    return True
+
+
+def fail_interrupted(conn: sqlite3.Connection) -> int:
+    """서버 시작 시 남아 있는 running 턴을 interrupted로 바꾸고 개수를 반환한다."""
+    with savepoint(conn, "qa_interrupted"):
+        rows = conn.execute("SELECT id FROM qa_turn WHERE status='running'").fetchall()
+        for row in rows:
+            fail_turn(conn, row[0], "interrupted")
+    return len(rows)
+
+
+def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
+    """턴과 출처·근거 문장·조회 메일 번호를 읽는다. 메일 카드 보강은 조립 계층이 맡는다."""
+    row = conn.execute("SELECT * FROM qa_turn WHERE id=?", (turn_id,)).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    for key in ("not_found", "notices", "process"):
+        result[key] = json.loads(result[key])
+    result["tokens"] = TokenUsage(
+        result.pop("input_tokens"), result.pop("cached_input_tokens"), result.pop("output_tokens")
+    ).as_dict()
+    citations = []
+    for row in conn.execute("SELECT * FROM qa_citation WHERE turn_id=? ORDER BY number", (turn_id,)):
+        citation = dict(row)
+        citation["query"] = json.loads(citation["query"]) if citation["query"] else None
+        citation["excerpts"] = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT seq,text,fallback,owner_kind,part,attachment_id,blob_hash FROM qa_citation_excerpt"
+                " WHERE citation_id=? ORDER BY seq",
+                (row["id"],),
+            )
+        ]
+        citation["mail_ids"] = [
+            r[0]
+            for r in conn.execute(
+                "SELECT mail_id FROM qa_citation_mail WHERE citation_id=? ORDER BY seq", (row["id"],)
+            )
+        ]
+        citations.append(citation)
+    result["citations"] = citations
+    return result
+
+
+def get_conversation(conn: sqlite3.Connection, conversation_id: int) -> dict[str, Any] | None:
+    """대화와 순서대로 정렬한 전체 턴을 반환한다. 없는 번호는 None이다."""
+    row = conn.execute("SELECT * FROM qa_conversation WHERE id=?", (conversation_id,)).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    result["turns"] = [
+        get_turn(conn, r[0])
+        for r in conn.execute(
+            "SELECT id FROM qa_turn WHERE conversation_id=? ORDER BY seq", (conversation_id,)
+        )
+    ]
+    return result
+
+
+def list_conversations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """최근 변경된 대화부터 제목·시각·실행 중 여부만 반환한다."""
+    rows = conn.execute(
+        "SELECT c.id,c.title,c.created_at,c.updated_at,EXISTS(SELECT 1 FROM qa_turn t"
+        " WHERE t.conversation_id=c.id AND t.status='running') AS running"
+        " FROM qa_conversation c ORDER BY c.updated_at DESC,c.id DESC"
+    )
+    return [{**dict(row), "running": bool(row["running"])} for row in rows]
+
+
+def delete_conversation(conn: sqlite3.Connection, conversation_id: int) -> list[int]:
+    """연쇄 삭제한 턴 번호를 반환한다. 호출자가 이 번호들의 상세 기록 파일을 지운다."""
+    with savepoint(conn, "qa_delete"):
+        ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT id FROM qa_turn WHERE conversation_id=? ORDER BY seq", (conversation_id,)
+            )
+        ]
+        conn.execute("DELETE FROM qa_conversation WHERE id=?", (conversation_id,))
+    return ids
+
+
+def previous_turns(
+    conn: sqlite3.Connection, conversation_id: int, *, before_seq: int
+) -> list[dict[str, Any]]:
+    """문맥용 완료 턴을 before_seq 직전까지 시간 순서로 읽는다."""
+    ids = conn.execute(
+        "SELECT id FROM qa_turn WHERE conversation_id=? AND seq<? AND status='done' ORDER BY seq",
+        (conversation_id, before_seq),
+    )
+    return [turn for row in ids if (turn := get_turn(conn, row[0])) is not None]
+
+
+def save_summary(conn: sqlite3.Connection, conversation_id: int, summary: str, upto_seq: int) -> None:
+    """1,500자 이내 요약과 요약에 들어간 마지막 순번을 함께 갱신한다."""
+    if len(summary) > 1500 or upto_seq < 0:
+        raise ValueError("invalid_summary")
+    conn.execute(
+        "UPDATE qa_conversation SET summary=?,summary_upto_seq=?,updated_at=? WHERE id=?",
+        (summary, upto_seq, now_utc(), conversation_id),
+    )
+
+
+def _numeric(value: object) -> bool:
+    if value is None or isinstance(value, (int, bool)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _numeric(v) for k, v in value.items())
+    return isinstance(value, list) and all(_numeric(v) for v in value)
+
+
+def save_eval(conn: sqlite3.Connection, result: Mapping[str, object]) -> int:
+    """집계 숫자·by_type·details를 저장한다. 문항 식별자는 숫자, 성공 여부는 bool로 준다.
+
+    settings는 모델·연결·한도 설정만, started_at·finished_at은 ISO 시각만 전달한다.
+    질문·답·메일 원문·예외를 details나 by_type 값에 넣으면 거부한다.
+    """
+    metrics = (
+        "questions",
+        "citation_accuracy",
+        "unknown_rate",
+        "answer_accuracy",
+        "unknown_accuracy",
+        "avg_seconds",
+        "avg_calls",
+        "judged_accuracy",
+        "judge_failed",
+    )
+    if not _numeric(dict((key, result.get(key)) for key in metrics)) or not all(
+        _numeric(result.get(key, {} if key == "by_type" else [])) for key in ("by_type", "details")
+    ):
+        raise ValueError("invalid_eval")
+    cur = conn.execute(
+        "INSERT INTO qa_eval_run(started_at,finished_at,settings,questions,citation_accuracy,unknown_rate,"
+        "answer_accuracy,unknown_accuracy,avg_seconds,avg_calls,judged_accuracy,judge_failed,by_type,details)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            result.get("started_at", now_utc()),
+            result.get("finished_at", now_utc()),
+            _json(result.get("settings", {})),
+            *(result.get(k, 0 if k in {"questions", "judge_failed"} else None) for k in metrics),
+            _json(result.get("by_type", {})),
+            _json(result.get("details", [])),
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def get_eval(conn: sqlite3.Connection, run_id: int | None = None) -> dict[str, Any] | None:
+    """지정한 번호의 평가 결과를 반환한다. 번호를 생략하면 최신 결과를 읽는다."""
+    row = (
+        conn.execute("SELECT * FROM qa_eval_run WHERE id=?", (run_id,)).fetchone()
+        if run_id is not None
+        else conn.execute("SELECT * FROM qa_eval_run ORDER BY id DESC LIMIT 1").fetchone()
+    )
+    if row is None:
+        return None
+    result = dict(row)
+    for key in ("settings", "by_type", "details"):
+        result[key] = json.loads(result[key])
+    return result

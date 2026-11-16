@@ -56,6 +56,7 @@ def default_stages() -> dict[str, StageConfig]:
             "gemma4:e4b",
             system_prompt=package_prompt("query_rewrite"),
             max_tokens=256,
+            num_ctx=32768,  # 질문 단계와 같게 해 Ollama 재적재를 막는다
             timeout=8,
             retries=0,
             thinking=False,
@@ -69,5 +70,53 @@ def default_stages() -> dict[str, StageConfig]:
             max_tokens=4096,
             num_ctx=32768,
         ),
+        StageConfig(
+            "qa_eval_judge",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("qa_eval_judge"),
+            max_tokens=512,
+            num_ctx=32768,  # 질문 단계와 같게 해 Ollama 재적재를 막는다
+            timeout=30,
+            retries=1,
+            thinking=False,
+            response_format="json",
+        ),
+        StageConfig(
+            "qa_image",
+            "ollama",
+            "qwen3-vl:8b-instruct",
+            system_prompt=package_prompt("qa_image"),
+            max_tokens=256,
+            num_ctx=8192,
+            timeout=60,
+            retries=1,
+            thinking=False,
+        ),
     ]
+    for name, tokens, timeout in (
+        ("qa_main", 2048, 60),
+        ("qa_evidence", 1024, 45),
+        ("qa_reader", 1024, 45),
+        ("qa_verify", 1024, 45),
+        ("qa_inquiry", 512, 30),
+        ("qa_compact", 1024, 45),
+        ("qa_coverage", 512, 30),
+    ):
+        stages.append(
+            StageConfig(
+                name,
+                "ollama",
+                "gemma4:e4b",
+                system_prompt=package_prompt(name),
+                max_tokens=tokens,
+                num_ctx=32768,
+                timeout=timeout,
+                retries=1,
+                thinking=False,
+                response_format="json"
+                if name in {"qa_evidence", "qa_verify", "qa_inquiry", "qa_coverage"}
+                else None,
+            )
+        )
     return {stage.stage: stage for stage in stages}

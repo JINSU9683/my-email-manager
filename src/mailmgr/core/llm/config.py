@@ -20,9 +20,12 @@ class DataClass(StrEnum):
 class EndpointKind(StrEnum):
     OPENAI = "openai"  # OpenAI 호환(Ollama, llama.cpp server, 사내 게이트웨이)
     ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
-    GEMINI = "gemini"  # Google AI Studio의 OpenAI 호환 API
+    GEMINI = "gemini"  # Google AI Studio 키. 대화는 공식 API, base_url(OpenAI 호환)은 모델 목록 조회용
     CODEX_EXEC = "codex_exec"  # Codex CLI 로그인으로 부르는 경로. base_url 칸에 실행 파일 이름
 
+
+# Gemini 연결의 기본 주소(모델 목록 조회용 OpenAI 호환 API).
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -52,6 +55,7 @@ class StageConfig:
     thinking: bool | None = None
     response_format: Literal["json"] | None = None
     retry_prompt: str | None = None
+    tool_mode: Literal["native", "json"] = "native"
 
 
 LLM_MIGRATIONS = [
@@ -173,6 +177,9 @@ INSERT OR IGNORE INTO llm_model(endpoint, model, created_at)
 """,
     )
 )
+
+# 입력 중 캐시에서 읽은 토큰(OpenAI 호환 `prompt_tokens_details.cached_tokens` 등). 외부 API 비용 추정에 쓴다.
+LLM_MIGRATIONS.append(Migration("core.llm", 7, "ALTER TABLE ai_run ADD COLUMN cached_input_tokens INTEGER;"))
 
 
 @dataclass(frozen=True)

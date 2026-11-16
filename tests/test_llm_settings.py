@@ -42,8 +42,48 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "mail_interpretation",
             "query_rewrite",
             "eval_question",
+            "qa_eval_judge",
+            "qa_image",
+            "qa_main",
+            "qa_evidence",
+            "qa_reader",
+            "qa_verify",
+            "qa_inquiry",
+            "qa_compact",
+            "qa_coverage",
         }
         assert all(row["system_prompt"] for row in stages.values())
+        agent = {
+            "qa_main",
+            "qa_evidence",
+            "qa_reader",
+            "qa_verify",
+            "qa_inquiry",
+            "qa_compact",
+            "qa_coverage",
+        }
+        assert all(row["group"] == ("agent" if name in agent else "general") for name, row in stages.items())
+        # 답변 판정은 평가용 일반 단계다. 에이전트 묶음은 일곱 단계 그대로다.
+        judge = stages["qa_eval_judge"]
+        assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 7
+        assert (judge["endpoint"], judge["model"], judge["max_tokens"], judge["num_ctx"]) == (
+            "ollama",
+            "gemma4:e4b",
+            512,
+            32768,
+        )
+        # 이미지에 묻기는 이미지 모델을 쓰는 일반 단계다. 응답은 글이다.
+        image = stages["qa_image"]
+        assert image["group"] == "general"
+        assert (image["endpoint"], image["model"], image["max_tokens"], image["num_ctx"]) == (
+            "ollama",
+            "qwen3-vl:8b-instruct",
+            256,
+            8192,
+        )
+        assert stages["qa_main"]["tool_mode"] == "native"
+        assert client.put("/api/llm/stages/qa_main", json={"tool_mode": "json"}).json()["tool_mode"] == "json"
+        assert client.put("/api/llm/stages/qa_main", json={"tool_mode": "bad"}).status_code == 422
         original = stages["image_text"]["system_prompt"]
         edited = client.put(
             "/api/llm/stages/image_text",

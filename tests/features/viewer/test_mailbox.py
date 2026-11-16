@@ -159,6 +159,19 @@ def test_empty_and_settings(mailbox: tuple) -> None:
     assert page(client)["items"][0]["interpretation_pending"]
 
 
+def test_mailbox_to_me_chip_uses_profile_address(mailbox: tuple) -> None:
+    from mailmgr.core.config.profile import Profile, save_profile
+
+    store, client = mailbox
+    add_mail(store, 1)
+    store.writer.execute(
+        "INSERT INTO recipient(mail_id,seq,kind,name,address) VALUES (1,0,'to','나','alias@x')"
+    )
+    assert not page(client, view="mail", recipient="to_me")["items"]
+    save_profile(store.config, Profile(("나",), ("alias@x",)))
+    assert [r["mail_id"] for r in page(client, view="mail", recipient="to_me")["items"]] == [1]
+
+
 def test_index_hash_interpretation_completion_and_staleness(mailbox: tuple) -> None:
     store, client = mailbox
     add_mail(store, 1)

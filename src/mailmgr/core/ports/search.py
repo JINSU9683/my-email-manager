@@ -17,5 +17,7 @@ class SearchPort(Protocol):
         mode: str = "hybrid",
         rewrite: bool = True,
         rerank: bool = True,
+        attachments: bool = True,
+        ready_wait: float = 2.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, Any]: ...

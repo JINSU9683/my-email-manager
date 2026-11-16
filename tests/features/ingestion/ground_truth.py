@@ -15,6 +15,7 @@ from .conftest import GROUND_TRUTH
 
 def plain(s: str) -> str:
     s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r" \(https?://[^\s()]+\)", "", s)  # 정답은 보이는 글자만 가진다. 링크 주소 표기는 뺀다.
     s = re.sub(r"\[cid:[^\]]*\]|이미지", "", s)
     # '-'는 끝에 둔다. '\\-•'로 쓰면 역슬래시부터 •까지의 문자 범위가 되어 영문도 지워진다.
     return re.sub(r"[\s*_#>|`\\•·-]+", " ", s).strip()

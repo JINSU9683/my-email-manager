@@ -69,6 +69,13 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page = browser.new_page(viewport={"width": 1440, "height": 1100})
             page.goto(f"http://127.0.0.1:{port}/#settings")
             page.get_by_role("tab", name="LLM 단계", exact=True).click()
+            stages = page.request.get(f"http://127.0.0.1:{port}/api/llm/stages").json()["items"]
+            agents = [s for s in stages if s["group"] == "agent"]
+            assert len(agents) == 6 and all(s["tool_mode"] == "native" for s in agents)
+            options = page.get_by_label("단계 선택").locator("option")
+            assert not any(
+                value.startswith("qa_") for value in options.evaluate_all("els => els.map(e => e.value)")
+            )
             page.get_by_role("button", name="ollama 수정", exact=True).click()
             key = page.get_by_label("API 키", exact=True)
             expect(page.get_by_label("분당 요청 수(비우면 제한 없음)", exact=True)).to_have_value("")

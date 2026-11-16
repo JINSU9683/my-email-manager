@@ -112,6 +112,9 @@ def test_ollama_warm_uses_local_prompt_free_keep_alive() -> None:
         assert json.loads(sent.data) == {"model": "local-model", "stream": False, "keep_alive": -1}
         assert not warm("https://outside.test", "model")
         assert request.call_count == 1
+        # 실제 호출과 같은 문맥 길이로 올려야 첫 호출에서 다시 올리지 않는다.
+        assert warm("http://localhost:11434/v1", "local-model", num_ctx=32768)
+        assert json.loads(request.call_args.args[0].data)["options"] == {"num_ctx": 32768}
 
 
 def test_failed_unload_does_not_transfer_lease() -> None:

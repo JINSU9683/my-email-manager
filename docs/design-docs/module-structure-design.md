@@ -3,7 +3,7 @@ type: Design
 title: 모듈 구조
 description: 패키지 구조, 공용 핵심의 포트·이벤트, 작업 실행 방식, import 규칙 계약
 status: accepted
-last_updated: 2026-11-08
+last_updated: 2026-11-14
 ---
 
 # 모듈 구조
@@ -22,14 +22,16 @@ src/mailmgr/
     llm/                         # LLM 게이트웨이, endpoint 설정, 자격 증명
     embedding/                   # 로컬 임베딩 모델(고정, ADR-0008)
     outlook/                     # Outlook 프로세스 수명 관리(자동 실행·종료 규칙, COM 재시도)
-    ports.py                     # 기능 사이에 필요한 포트(Protocol) 정의
+    ports/                       # 기능 사이에 필요한 포트(Protocol) 정의
   features/
     ingestion/                   # 수집·정규화(메일별 Markdown 포함)
     triage/                      # 등재 판정, 판단 요청, 제외함
     attachments/                 # 첨부 텍스트 추출·이미지 크기와 장식 판별(정규화층)
     interpretation/              # 이미지·첨부 설명, 본문과의 관계, 메일 요약, 메일 해석 문서(AI층)
     search/                      # P0: 색인(키워드·벡터) 생성, P1: 검색
-    viewer/, qa/, knowledge/, work/   # P1 이후
+    viewer/                      # P1: 메일 뷰어, 메일함 목록
+    qa/                          # P2: 질문 탭 에이전트, 질문 대화, 답변 평가
+    knowledge/, work/            # P3 이후
   app/                           # 조립 지점: 설정 읽기, 의존성 연결, FastAPI 앱, CLI
 web/                             # React + TypeScript (Vite)
 poc/                             # PoC 스크립트(제품 코드가 import하지 않는다)
@@ -76,6 +78,8 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 | `decision.answered` 판단 응답 | 선별(판단함) | 선별, 이후 P3·P4 기능 |
 | `mail.purged` 완전 삭제 | 저장소 | 모든 모듈(자기 표 정리) |
 
+qa(질문 탭)는 `mail.purged`를 구독 커서로 받지 않고 아웃박스 표에 건 트리거로 자기 표를 정리한다. 적재 작업 묶음에 qa 단계가 없고, 메일 삭제와 같은 트랜잭션에서 질문 대화를 지워야 하기 때문이다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)).
+
 메모리 이벤트 버스를 쓰지 않는 이유: 수집 묶음이 커밋된 직후 프로세스가 죽으면 메모리 이벤트는 사라지고, 그 메일은 영영 판정·색인되지 않는다. 아웃박스는 같은 트랜잭션에 남으므로 재시작 뒤 이어서 처리된다. 구독 처리는 같은 이벤트를 두 번 받아도 결과가 같게(멱등) 만든다.
 
 ### 작업 실행기 (`core.jobs`)
@@ -102,7 +106,10 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 - 호출은 사용자가 선택한 endpoint로 보내며 회사 메일 여부로 제한하지 않는다. 예전 데이터 등급 인자와 `allowed` 설정은 내부 인터페이스·설정 호환용으로만 유지한다. 대외 API 접근 제한은 실행 환경의 네트워크 정책을 따른다([ADR-0012](adr/0012-network-managed-api-access.md)).
 - 응답과 함께 실행 기록 번호(`ai_run`: 단계, endpoint, 모델, 프롬프트 버전, 시각, 토큰 수)를 돌려준다. AI층 결과는 이 기록을 함께 저장한다.
 - API 키는 Windows 자격 증명 관리자에서 읽는다(대상 이름 `mailmgr:<이름>`). 설정 표에는 자격 증명 이름만 둔다.
-- 연결은 LangChain `ChatOpenAI`·`ChatAnthropic`으로 한다. effort는 두 클라이언트의 `reasoning_effort`로 넘긴다(Claude는 요청의 `output_config.effort`). Claude 방식에는 temperature를 보내지 않는다(최신 모델은 샘플링 인자를 거부한다).
+- 연결은 LangChain `ChatOpenAI`·`ChatAnthropic`·`ChatGoogleGenerativeAI`(연결 종류 `gemini`)로 한다. effort는 두 클라이언트의 `reasoning_effort`로 넘긴다(Claude는 요청의 `output_config.effort`). Claude 방식에는 temperature를 보내지 않는다(최신 모델은 샘플링 인자를 거부한다). 공급사 차이는 이 모델 생성과 도구 호출 메시지 복사에서만 다룬다([질문 탭 설계](agent-qa-design.md#도구-호출-인터페이스-corellm)).
+- OpenAI 호환 연결(로컬 Ollama 제외)에서 단계의 생각이 끔(`thinking=false`)이면 요청 본문에 `chat_template_kwargs: {"enable_thinking": false}`를 넣는다. 단, OpenAI 공식 주소(`api.openai.com`)는 이 인자를 받지 않으므로 넣지 않는다. 근거: NVIDIA API의 Nemotron 3.5 Super VL은 기본으로 생각을 켜고 `reasoning_effort`로 꺼지지 않아, 출력 한도(1,024토큰)를 생각에 다 써 후보 판정이 매번 실패했다(2026-11-15 수동 시험 74회). 이 인자는 NVIDIA·vLLM·SGLang 계열 서버의 대화 템플릿 규약이며, 넣으면 같은 질의의 출력이 138토큰에서 16토큰으로 줄었다.
+- `gemini`는 Gemini 3·4의 생각 서명을 보존하려고 Google 공식 클라이언트(`langchain-google-genai`)로 부른다(2026-11-15). 클라이언트 자체 재시도는 끄고(게이트웨이가 맡음), 출력 최대 토큰·시간 제한·키(자격 증명 관리자)·JSON 응답(`response_mime_type`)을 넘긴다. effort low/medium/high는 `thinking_level`로 넘기고 xhigh/max는 high로 보낸다. Gemini 3·4는 추론을 끌 수 없어 생각 끔(`thinking=False`)은 모든 모델이 받는 가장 낮은 단계 `low`로 보낸다(`minimal`은 Pro 모델이 받지 않는다). temperature는 보내지 않는다(클라이언트가 Gemini 3 이상에 기본값을 쓰게 둔다). 저장한 주소(`…/v1beta/openai`)는 대화 호출에 쓰지 않고 모델 목록 조회(OpenAI 호환 `/models`)에만 쓴다. 그래서 설정 화면·API는 주소를 그대로 받고, `mailmgr llm test --kind gemini`는 주소를 생략하면 기본 주소를 쓴다. 이 클라이언트는 캐시 입력 토큰(`cached_content_token_count`)을 `input_token_details.cache_read`로 주므로 다른 연결과 같이 `ai_run`에 남는다. 서버 오류는 상태 코드를 `code` 속성이나 원인 예외에 담으므로 게이트웨이가 함께 읽어 429·5xx를 다른 연결과 같이 다룬다.
+- 도구를 쓰는 단계(질문 탭 에이전트)는 `invoke`·`prepare`에 도구 목록을 넘기고 응답의 도구 호출을 돌려받는다. 단계 설정의 도구 호출 방식(표준·JSON)에 따라 게이트웨이가 요청과 응답을 바꾸므로 호출하는 쪽 코드는 같다([질문 탭 설계](agent-qa-design.md#도구-호출-인터페이스-corellm)).
 - `codex exec` 경로는 LangChain 채팅 모델 어댑터(`ChatCodexExec`)로 감싸 같은 `invoke`로 부른다. 메시지를 한 프롬프트로 합쳐 표준 입력으로 넘기고, 마지막 응답 파일(`-o`)을 읽는다. effort는 `model_reasoning_effort`로 넘긴다(`max`는 `xhigh`로). endpoint의 주소 칸에는 실행 파일 이름(기본 `codex`)을 둔다.
 
 ### 임베딩 (`core.embedding`)
@@ -146,9 +153,11 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 
 | 포트 | 구현 모듈 | 사용 모듈 |
 |---|---|---|
-| `SearchPort` 검색 | search | qa, knowledge, work |
-| `MailReadPort` 메일·스레드 읽기 모델 | ingestion | viewer, qa |
+| `SearchPort` 검색 | search | qa(조립 계층의 `QaSearchPort` 구현을 거쳐), knowledge, work |
+| `MailReadPort` 메일·스레드 읽기 모델 | ingestion | viewer |
 | `DraftPort` 초안 저장 | work | qa(초안 제안 시) |
+
+여러 기능의 읽기를 한꺼번에 써야 하는 기능은 필요한 읽기만 모은 자기 포트를 기능 안에 정의하고, 조립 계층이 각 기능의 읽기 함수를 연결해 구현을 넘긴다. 메일함의 `MailboxQueryPort`(viewer)와 질문 탭의 `QaReadPort`·`QaSearchPort`·`QaLlm`(`features/qa/ports.py`)이 이 방식이다. 공용 포트는 `core/ports/` 아래 파일로 둔다.
 
 ## import 규칙 계약
 

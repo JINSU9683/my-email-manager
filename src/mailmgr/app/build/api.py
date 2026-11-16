@@ -97,6 +97,15 @@ STAGE_LABELS = {
     "mail_interpretation": "메일 해석",
     "query_rewrite": "질의 변환",
     "eval_question": "평가 질문",
+    "qa_eval_judge": "답변 판정",
+    "qa_image": "이미지에 묻기",
+    "qa_main": "메인 에이전트",
+    "qa_evidence": "근거 찾기",
+    "qa_reader": "읽기·탐색",
+    "qa_verify": "근거 확인",
+    "qa_inquiry": "문의 판정",
+    "qa_compact": "대화 요약",
+    "qa_coverage": "답 점검",
 }
 
 

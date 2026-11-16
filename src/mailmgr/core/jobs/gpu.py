@@ -91,8 +91,11 @@ class GpuLease:
                 self.release(user)
 
     @contextmanager
-    def query_use(self, model: str) -> Iterator[bool]:
-        """적재가 양보한 뒤에만 질의 모델을 사용한다. 추론 동안 소유권을 보호한다."""
+    def query_use(self, model: str, *, reclaim: bool = False) -> Iterator[bool]:
+        """적재가 양보한 뒤에만 질의 모델을 사용한다. 추론 동안 소유권을 보호한다.
+
+        reclaim이면 빌드가 쥐고 있지 않을 때 다른 Ollama 모델을 한 번 내리고 다시 잰다(질문 실행 전용).
+        """
         acquired = self.lock.acquire(blocking=False)
         if not acquired:
             yield False
@@ -101,14 +104,16 @@ class GpuLease:
             if self.owner is not None and not self._foreground:
                 yield False
                 return
-            available = self._acquire("ollama", model, wait=False)
+            available = self._acquire("ollama", model, wait=False, reclaim=reclaim)
             if available:
                 self._foreground = True
             yield available
         finally:
             self.lock.release()
 
-    def _acquire(self, user: GpuUser, model: str | None = None, *, wait: bool = True) -> bool:
+    def _acquire(
+        self, user: GpuUser, model: str | None = None, *, wait: bool = True, reclaim: bool = False
+    ) -> bool:
         if user not in self._unloaders:
             raise ValueError(f"알 수 없는 GPU 사용자: {user}")
         if self.owner == user and self._model == model:
@@ -124,6 +129,11 @@ class GpuLease:
                 if memory is None or memory.enough:
                     break
                 if not wait:
+                    if reclaim and memory.reclaimable and self._reclaim is not None and not reclaimed:
+                        # 질문 실행의 예외: 빌드가 쥐지 않은 GPU에서 질문·이미지 모델을 바꿔 올린다.
+                        reclaimed = True
+                        self._reclaim()
+                        continue
                     # 질의 경로는 모델을 내려 적재·다른 질의를 방해하지 않는다.
                     return False
                 if memory.reclaimable and self._reclaim is not None and not reclaimed:

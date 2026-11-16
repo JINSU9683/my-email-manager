@@ -221,7 +221,9 @@ def test_search_warmup_is_background_local_and_reports_components(
             release.set()
 
     monkeypatch.setattr(search_runtime, "ModelHost", FakeHost)
-    monkeypatch.setattr(search_runtime, "warm", lambda url, model: calls.append((url, model)) or True)
+    monkeypatch.setattr(
+        search_runtime, "warm", lambda url, model, *, num_ctx: calls.append((url, model, num_ctx)) or True
+    )
     monkeypatch.setattr(search_runtime.SearchRuntime, "_unload_ollama", lambda self: None)
     monkeypatch.setattr(search_runtime.GpuMonitor, "check", lambda *_: None)
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
@@ -241,6 +243,7 @@ def test_search_warmup_is_background_local_and_reports_components(
             "model_process": "ready",
         }
         assert calls[0] == "embedding" and calls[1][0] == "http://127.0.0.1:11434"
+        assert calls[1][2] == 32768  # 질의 변환 단계와 같은 문맥 길이로 올린다
 
 
 def test_application_handlers_use_one_item_transactions(tmp_path: Path) -> None:

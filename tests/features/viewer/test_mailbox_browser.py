@@ -79,6 +79,14 @@ def test_mailbox_layout_keys_url_empty_and_security(env: tuple, tmp_path: Path) 
         sync_api.expect(
             listing.get_by_role("option").first.locator(".mailbox-row-top .mailbox-subject")
         ).to_be_visible()
+        first_row = listing.get_by_role("option").first
+        sender_box = first_row.get_by_text("둘째", exact=True).bounding_box()
+        subject_box = first_row.locator(".mailbox-subject").bounding_box()
+        preview_box = first_row.get_by_text("둘째 메일 본문", exact=True).bounding_box()
+        assert sender_box["y"] < subject_box["y"] < preview_box["y"], "세 줄을 세로로 훑을 수 있어야 한다"
+        date_box = first_row.locator("time").bounding_box()
+        assert subject_box["x"] + subject_box["width"] <= date_box["x"]
+        assert first_row.locator("time").inner_text().count("-") == 2
         sync_api.expect(page.get_by_text("해석 대기", exact=True)).to_have_count(0)
         listing.focus()
         listing.press("ArrowDown")
@@ -202,7 +210,7 @@ def test_mailbox_infinite_scroll_and_expanded_thread(env: tuple) -> None:
             "href", "/mail/105"
         )
         sync_api.expect(page.locator(".thread-list").get_by_text("원본 없음(인용에서 복원)")).to_have_count(2)
-        sync_api.expect(page.locator(".thread-list").get_by_text("📎 첨부 있음", exact=True)).to_have_count(1)
+        sync_api.expect(page.locator(".thread-list").get_by_role("img", name="첨부 있음")).to_have_count(1)
         listing.evaluate("element => element.scrollTop = element.scrollHeight")
         sync_api.expect(listing.get_by_role("option")).to_have_count(55)
         browser.close()

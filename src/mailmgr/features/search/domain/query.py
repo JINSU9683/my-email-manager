@@ -30,6 +30,12 @@ class SearchTuning:
     page_size: int = 20
     preview_chars: int = 150
     rewrite_timeout: float = 8.0
+    # 첨부 이름 목록의 가중치 계수(키워드·벡터 목록 가중치에 곱한다). 0이면 이름 목록을 쓰지 않는다.
+    # 검색 품질 평가 세트에서 0·0.25·0.5·1.0을 비교해 정한다. 이 값 하나만 바꾼다.
+    # 샘플 96문항(질의 변환·리랭커 없이)에서 0·0.25·0.5·1.0의 MRR이 0.840·0.729·0.681·0.591로
+    # 이름 목록을 더할수록 떨어졌다(2026-11-15). 이름 색인은 find_attachment에만 쓴다.
+    filename_factor: float = 0.0
+    filename_candidates: int = 20
 
 
 TUNING = SearchTuning()

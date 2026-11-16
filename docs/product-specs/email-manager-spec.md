@@ -3,7 +3,7 @@ type: Specification
 title: 이메일 매니저 개요 명세
 description: 제품 목적, 사용자·운영 환경, 단계별 범위와 기능별 명세 지도
 status: accepted
-last_updated: 2026-11-12
+last_updated: 2026-11-14
 ---
 
 # 이메일 매니저 개요 명세
@@ -36,7 +36,7 @@ Outlook 메일을 읽어 와 RAG와 LLM 위키로 질문에 답하고, 스레드
 |---|---|
 | P0 수집 기반 | [초기 구축과 PST 추가](initial-build-spec.md), [메일 수집과 정규화](ingestion-spec.md), [등재 판정](triage-spec.md), [판단 요청](decision-request-spec.md), [첨부와 이미지 텍스트화](attachment-spec.md), [LLM 연결과 단계별 설정](llm-settings-spec.md)(기본 연결) |
 | P1 검색 | [검색](search-spec.md), [메일 뷰어](mail-viewer-spec.md) |
-| P2 에이전트 질의응답 | [질문 탭(에이전트)](agent-qa-spec.md), [LLM 연결과 단계별 설정](llm-settings-spec.md)(설정 탭) |
+| P2 에이전트 질의응답 | [질문 탭(에이전트)](agent-qa-spec.md), [사용자 프로필](user-profile-spec.md), [LLM 연결과 단계별 설정](llm-settings-spec.md)(설정 탭) |
 | P3 업무 보조 | [LLM 위키와 스레드 요약](wiki-spec.md), [토픽과 토픽 다이제스트](topic-spec.md), [회신 필요와 초안](reply-draft-spec.md), [액션 아이템](action-item-spec.md) |
 | P4 지식층 | [장기 메모리와 시간·상태](memory-spec.md), [인물과 연관 관계](people-relations-spec.md) |
 

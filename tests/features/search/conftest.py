@@ -47,6 +47,10 @@ class FakeEmbedding:
     def unload(self) -> None:
         self.unloads += 1
 
+    def chunk_texts(self) -> list[str]:
+        """첨부 이름 색인 입력을 뺀 메일·파일 조각 임베딩 입력."""
+        return [text for call in self.calls for text in call if not text.startswith("첨부 파일 이름: ")]
+
 
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[Store]:

@@ -89,6 +89,9 @@ def _header_of(tag: Tag) -> QuoteHeader:
     return parse_header("\n".join(ln for ln in lines if ln))
 
 
+_WEB_URL = re.compile(r"https?://[^\s<>()\"']+", re.I)
+
+
 class _Converter(TableConverter):
     def __init__(self, image_ref: Callable[[str], str | None], **options: Any) -> None:
         super().__init__(**options)
@@ -100,7 +103,15 @@ class _Converter(TableConverter):
         return f"![이미지](img:{ref})" if ref else ""
 
     def convert_a(self, el: Tag, text: str, parent_tags: set[str]) -> str:
-        return text  # 외부 링크는 글자만 남긴다(메일 Markdown 설계 "보안")
+        """`글자 (주소)` 평문으로 남긴다. Markdown 링크는 만들지 않는다(수집과 정규화 설계 2절)."""
+        href = el.get("href")
+        url = href.strip() if isinstance(href, str) else ""
+        if not _WEB_URL.fullmatch(url):
+            return text
+        label = text.strip()
+        if not label or label.rstrip("/") == url.rstrip("/"):
+            return text.replace(label, url) if label else url
+        return f"{text} ({url})"
 
 
 def markdown_of(node: Tag | BeautifulSoup, image_ref: Callable[[str], str | None]) -> str:

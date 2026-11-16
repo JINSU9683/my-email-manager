@@ -1,0 +1,538 @@
+import json
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from mailmgr.features.qa import evaluation
+from mailmgr.features.qa import store as persistence
+from mailmgr.features.qa.domain.answer import Answer, Citation
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.graph import RunResult
+from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.runner import Busy, QaRunner, tokens_of
+
+from .conftest import add_mail
+from .fakes import setup, tool
+
+
+def result(text="답 [1](#cite-1)", ids=(1,), outcome="answered", research=0):
+    answer = Answer(text, tuple(Citation(i + 1, "mail", mid) for i, mid in enumerate(ids)), ids, outcome, 0)
+    return RunResult(answer, Ledger(), {}, 2, 4, research)
+
+
+def question(qid="q", kind="body", ids=(1,), must=None):
+    return evaluation.Question(qid, kind, (evaluation.QuestionTurn("합성 질문", ids, must),))
+
+
+def test_citation_accuracy_counts_any_answer_mail():
+    questions = [question(ids=(2, 3)), question("b", ids=(4,)), question("c", ids=())]
+    replies = iter([result(ids=(3, 9)), result(ids=(5,)), result("", (), "unknown")])
+    summary = evaluation.evaluate(questions, lambda q, h: next(replies))
+    assert summary["citation_accuracy"] == 0.5
+    assert summary["avg_calls"] == summary["max_calls"] == 4
+
+
+def test_unknown_rate_and_unresolved_accuracy():
+    replies = iter([result("", (), "unknown"), result(), result()])
+    summary = evaluation.evaluate(
+        [question("a", "unresolved", ()), question("b", "unresolved", ()), question("c")],
+        lambda q, h: next(replies),
+    )
+    assert summary["unknown_rate"] == pytest.approx(1 / 3)
+    assert summary["unknown_accuracy"] == 0.5
+
+
+def test_unresolved_with_evidence_is_scored_like_other_types():
+    summary = evaluation.evaluate(
+        [question("a", "unresolved", (1,), must=("미결",))],
+        lambda q, h: result("아직 미결입니다 [1](#cite-1)"),
+    )
+    assert summary["unknown_accuracy"] is None
+    assert summary["answer_accuracy"] == 1
+
+
+def test_answer_accuracy_ignores_case_and_spaces():
+    summary = evaluation.evaluate(
+        [question(must=("A B", "다 음"))], lambda q, h: result("ab 다\n음 [1](#cite-1)")
+    )
+    assert summary["answer_accuracy"] == 1
+    summary = evaluation.evaluate([question(must=("ab", "누락"))], lambda q, h: result("ab [1](#cite-1)"))
+    assert summary["answer_accuracy"] == 0
+
+
+def test_answer_accuracy_ignores_thousands_separators_and_markdown():
+    answer = "한도는 **15,000원** [1](#cite-1-0), 총액 `800,000`원 __1800000__ [2](#cite-2)."
+    for must in (("15,000원",), ("15000원",), ("800000원",), ("1,800,000",), ("총액800,000원1,800,000",)):
+        summary = evaluation.evaluate([question(must=must)], lambda q, h: result(answer))
+        assert summary["answer_accuracy"] == 1, must
+    for must in (("150,00원",), ("[1]",), ("cite",), ("2026-01-02",)):
+        summary = evaluation.evaluate([question(must=must)], lambda q, h: result(answer))
+        assert summary["answer_accuracy"] == 0, must
+
+
+def test_mandatory_checks_count_unsourced_units_and_research_over_two():
+    summary = evaluation.evaluate(
+        [question()], lambda q, h: result("누락 문장\n\n답 [1](#cite-1)", research=3)
+    )
+    assert summary["unsourced_units"] == 1
+    assert summary["research_over_two"] == 1
+    # 삭제 추적용 mail_ids에는 최종 답에 없는 메일도 들어 있으므로 채점에 쓰면 안 된다.
+    reply = result(ids=(2,))
+    reply = replace(reply, answer=replace(reply.answer, mail_ids=(1, 2)))
+    assert evaluation.evaluate([question()], lambda q, h: reply)["citation_accuracy"] == 0
+
+
+def test_followup_scores_second_turn_with_first_turn_history():
+    calls = []
+
+    def run(q, history):
+        calls.append((q, list(history)))
+        return result("첫 답 [1](#cite-1)") if not history else result("Second [1](#cite-1)", (2,))
+
+    q = evaluation.Question(
+        "follow",
+        "followup",
+        (
+            evaluation.QuestionTurn("첫 질문", (1,), ("틀린 기대",)),
+            evaluation.QuestionTurn("그 메일은?", (2,), ("second",)),
+        ),
+    )
+    summary = evaluation.evaluate([q], run)
+    assert calls[0][1] == []
+    assert calls[1][1][0]["status"] == "done"
+    assert calls[1][1][0]["citations"][0]["mail_id"] == 1
+    assert summary["answer_accuracy"] == summary["citation_accuracy"] == 1
+    assert summary["avg_calls"] == 8
+
+
+def test_sample_is_stratified_and_seeded():
+    questions = [question(str(i), str(i // 10)) for i in range(40)]
+    sampled = evaluation.sample_questions(questions, 8, 1)
+    assert sampled == evaluation.sample_questions(questions, 8, 1)
+    assert sampled != evaluation.sample_questions(questions, 8, 2)
+    assert {kind: sum(q.type == kind for q in sampled) for kind in "0123"} == dict.fromkeys("0123", 2)
+
+
+def test_resume_skips_reported_questions(tmp_path):
+    report = tmp_path / "result.jsonl"
+    calls = []
+    questions = [question("a"), question("b")]
+    evaluation.evaluate(questions[:1], lambda q, h: result(), report=report)
+    summary = evaluation.evaluate(
+        questions, lambda q, h: (calls.append(q), result())[1], report=report, resume=True
+    )
+    assert len(calls) == 1 and summary["questions"] == 2
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [row["id"] for row in rows] == ["a", "b"]
+    assert rows[0]["turns"][0]["question"] == "합성 질문"
+    assert rows[0]["turns"][0]["citations"][0]["mail_id"] == 1
+
+
+def test_resume_includes_failed_report_rows(tmp_path):
+    report = tmp_path / "failed.jsonl"
+
+    def fail(q, h):
+        raise RuntimeError("저장하면 안 되는 예외 원문")
+
+    evaluation.evaluate([question()], fail, report=report)
+    summary = evaluation.evaluate(
+        [question()], lambda q, h: pytest.fail("이미 보고된 문항"), report=report, resume=True
+    )
+    assert summary["questions"] == 1 and summary["failed"] == 1
+    row = json.loads(report.read_text(encoding="utf-8"))
+    assert row["questions"] == ["합성 질문"]
+    assert "예외 원문" not in str(row)
+
+
+def test_without_qa_file_uses_search_eval_questions(qa_store):
+    add_mail(qa_store.writer, 1)
+    qa_store.writer.execute(
+        "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
+        " VALUES ('q','합성 질문','[1]','body','user')"
+    )
+    questions = evaluation.load_questions(qa_store.writer)
+    assert questions == [question()]
+
+
+def test_load_qa_file_resolves_sample_ids_and_followups(qa_store, tmp_path):
+    add_mail(qa_store.writer, 1)
+    qa_store.writer.execute("UPDATE mail SET internet_message_id='<synthetic@x>' WHERE id=1")
+    (tmp_path / "messages.jsonl").write_text(
+        json.dumps({"id": "M1", "internet_message_id": "<synthetic@x>"}) + "\n", encoding="utf-8"
+    )
+    turn = {"question": "합성 질문", "must_contain": ["답"], "evidence": [{"message_id": "M1"}]}
+    path = tmp_path / "qa.json"
+    path.write_text(json.dumps([{"id": "f", "type": "followup", "turns": [turn, turn]}]), encoding="utf-8")
+    loaded = evaluation.load_qa_file(path, qa_store.writer)
+    assert len(loaded[0].turns) == 2 and loaded[0].turns[0].answer_mail_ids == (1,)
+    path.write_text('[{"id":"bad"}]', encoding="utf-8")
+    with pytest.raises(ValueError, match="평가"):
+        evaluation.load_qa_file(path, qa_store.writer)
+
+
+def test_load_qa_file_scores_numeric_expected_values(qa_store, tmp_path):
+    add_mail(qa_store.writer, 1)
+    qa_store.writer.execute("UPDATE mail SET internet_message_id='<numeric@x>' WHERE id=1")
+    path = tmp_path / "numeric.json"
+    path.write_text(
+        json.dumps(
+            [
+                dict(
+                    id="numeric",
+                    type="body",
+                    question="합성 수치는?",
+                    must_contain=["측정", 37, 4.25, 0],
+                    evidence=[dict(message_id="<numeric@x>")],
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = evaluation.load_qa_file(path, qa_store.writer)
+    summary = evaluation.evaluate(loaded, lambda q, h: result("측정 37 4.25 0 [1](#cite-1)"))
+    assert summary["answer_accuracy"] == 1
+    summary = evaluation.evaluate(loaded, lambda q, h: result("측정 37 0 [1](#cite-1)"))
+    assert summary["answer_accuracy"] == 0
+
+
+@pytest.mark.parametrize("value", [True, None, [], {}, "", "  "])
+def test_load_qa_file_rejects_non_numeric_non_text_expected_values(qa_store, tmp_path, value):
+    path = tmp_path / "invalid.json"
+    path.write_text(
+        json.dumps([dict(id="invalid", type="unresolved", question="합성 질문", must_contain=[value])]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="평가"):
+        evaluation.load_qa_file(path, qa_store.writer)
+
+
+def test_eval_run_stores_numbers_only(qa_store, caplog):
+    summary = evaluation.evaluate([question()], lambda q, h: result())
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert saved["questions"] == 1
+    assert "합성 질문" not in json.dumps(saved, ensure_ascii=False)
+    assert "답" not in json.dumps(saved, ensure_ascii=False)
+    assert not caplog.text
+
+
+def test_failure_and_stop_do_not_leak_or_write_late_report(tmp_path):
+    def fail(q, h):
+        raise RuntimeError("비밀 질문 원문")
+
+    summary = evaluation.evaluate([question()], fail)
+    assert summary["failed"] == 1 and "비밀" not in str(summary)
+    stopped = threading.Event()
+    report = tmp_path / "report.jsonl"
+
+    def late(q, h):
+        stopped.set()
+        return result()
+
+    summary = evaluation.evaluate([question()], late, stopped=stopped.is_set, report=report)
+    assert summary["questions"] == 0
+    assert not report.read_text(encoding="utf-8")
+
+
+def test_eval_and_turn_are_mutually_exclusive(qa_store):
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+    )
+    try:
+        with runner.reserve_evaluation():
+            assert runner.busy() and runner.running_turn_id is None
+            with pytest.raises(Busy):
+                runner.start(None, "질문")
+            with pytest.raises(Busy):
+                runner.retry(1)
+            errors = []
+
+            def other_thread():
+                try:
+                    runner.run_once("질문", [])
+                except Busy:
+                    errors.append(True)
+
+            thread = threading.Thread(target=other_thread)
+            thread.start()
+            thread.join(2)
+            assert errors == [True]
+            assert runner.run_once("평가", []).answer.outcome == "unknown"
+            assert runner.busy()  # 문항 사이에도 예약 유지
+        assert not runner.busy()
+        assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+    finally:
+        runner.close()
+
+
+def test_running_turn_rejects_eval_reservation(qa_store):
+    entered, release = threading.Event(), threading.Event()
+    deps = setup(
+        tool("submit_answer", answer="", not_found=[]),
+        after_call=lambda: (entered.set(), release.wait(5)),
+    )
+    runner = QaRunner(qa_store.data_dir, lambda _: deps, config=qa_store.config)
+    try:
+        runner.start(None, "합성 질문")
+        assert entered.wait(2)
+        with pytest.raises(Busy), runner.reserve_evaluation():
+            pytest.fail("실행 중에 평가 예약 허용")
+    finally:
+        release.set()
+        runner.close()
+
+
+def test_evaluation_reservation_stop_and_exception_release(qa_store):
+    runner = QaRunner(qa_store.data_dir, lambda _: setup(), config=qa_store.config)
+    try:
+        with pytest.raises(InterruptedError), runner.reserve_evaluation():
+            runner.stop_evaluation()
+            runner.run_once("평가", [])
+        assert not runner.busy()
+        with runner.reserve_evaluation():
+            assert runner.busy()
+        assert not runner.busy()
+    finally:
+        runner.close()
+
+
+def test_followups_file_well_formed():
+    folder = Path(__file__).resolve().parents[3] / "pst_sample" / "2026-11-08_v1.0.0"
+    path = folder / "qa_followups_v1.json"
+    if not path.exists():
+        pytest.skip("로컬 합성 샘플 없음")
+    messages = {
+        json.loads(line)["id"]
+        for line in (folder / "messages.jsonl").read_text(encoding="utf-8").splitlines()
+    }
+    questions = json.loads(path.read_text(encoding="utf-8"))
+    assert len(questions) == 10
+    assert len({q["id"] for q in questions}) == 10
+    for q in questions:
+        assert q["type"] == "followup" and len(q["turns"]) == 2
+        for turn in q["turns"]:
+            assert turn["question"] and turn["must_contain"] and turn["evidence"]
+            assert {e["message_id"] for e in turn["evidence"]} <= messages
+
+
+def test_timeout_of_one_question_does_not_stop_next_question(qa_store):
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+    )
+    try:
+        with runner.reserve_evaluation():
+            assert runner.run_once("첫 문항", []).answer.outcome == "unknown"
+            runner._timeout(runner._active)  # 첫 문항의 마무리 여유가 지난 상황
+            assert runner.run_once("둘째 문항", []).answer.outcome == "unknown"
+            assert runner.busy()
+        assert not runner.busy()
+    finally:
+        runner.close()
+
+
+class FakeJudge:
+    def __init__(self, *verdicts):
+        self.verdicts = list(verdicts)
+        self.calls = []
+
+    def __call__(self, question, expected, answer):
+        self.calls.append((question, tuple(expected), answer))
+        verdict = self.verdicts.pop(0)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+
+def test_judged_accuracy_uses_judge_only_when_string_match_fails():
+    judge = FakeJudge(True, False)
+    questions = [question("a", must=("3 dB",)), question("b", must=("2.2Ω",)), question("c", must=("4%",))]
+    replies = iter(
+        [result("감쇠는 3 dB [1](#cite-1)"), result("저항은 2.2 ohm [1](#cite-1)"), result("5% [1]")]
+    )
+    summary = evaluation.evaluate(questions, lambda q, h: next(replies), judge=judge)
+    # 문자열 일치로 맞은 첫 문항은 부르지 않고, 출처 링크를 뺀 답변을 넘긴다.
+    assert judge.calls == [("합성 질문", ("2.2Ω",), "저항은 2.2 ohm"), ("합성 질문", ("4%",), "5%")]
+    assert [d["judged_correct"] for d in summary["details"]] == [True, True, False]
+    assert summary["judged_accuracy"] == pytest.approx(2 / 3)
+    assert summary["answer_accuracy"] == pytest.approx(1 / 3)
+    assert summary["judge_failed"] == 0
+    assert summary["by_type"]["body"]["judged_accuracy"] == pytest.approx(2 / 3)
+
+
+def test_judge_not_called_for_empty_or_failed_answer():
+    judge = FakeJudge()
+
+    def run(q, h):
+        if q == "실패":
+            raise RuntimeError("실패")
+        return result("", (), "unknown")
+
+    questions = [
+        question("empty", must=("값",)),
+        evaluation.Question("fail", "body", (evaluation.QuestionTurn("실패", (1,), ("값",)),)),
+        question("none", "unresolved", ()),
+    ]
+    summary = evaluation.evaluate(questions, run, judge=judge)
+    assert judge.calls == []
+    assert [d["judged_correct"] for d in summary["details"]] == [False, False, None]
+    assert summary["judged_accuracy"] == 0 and summary["judge_failed"] == 0
+
+
+def test_judge_failure_excluded_from_denominator_and_counted():
+    judge = FakeJudge(RuntimeError("비밀 판정 오류"), True)
+    questions = [question("a", must=("x",)), question("b", must=("y",))]
+    summary = evaluation.evaluate(questions, lambda q, h: result("다른 표기 [1](#cite-1)"), judge=judge)
+    assert [d["judged_correct"] for d in summary["details"]] == [None, True]
+    assert summary["judged_accuracy"] == 1 and summary["judge_failed"] == 1
+    assert summary["by_type"]["body"]["judge_failed"] == 1
+    assert "비밀" not in str(summary)
+
+
+def test_judge_inconsistent_items_means_incorrect():
+    expected = ("3 dB", "2026-05-06")
+    both = [{"expected": "3 dB", "present": True}, {"expected": "2026-05-06", "present": True}]
+    assert evaluation.parse_judgement(json.dumps({"items": both, "correct": True}), expected) is True
+    assert evaluation.parse_judgement(json.dumps({"items": both, "correct": False}), expected) is False
+    one_false = [both[0], {"expected": "2026-05-06", "present": False}]
+    assert evaluation.parse_judgement(json.dumps({"items": one_false, "correct": True}), expected) is False
+    assert evaluation.parse_judgement(json.dumps({"items": both[:1], "correct": True}), expected) is False
+    # 표기만 다른 항목 이름은 같은 항목으로 본다.
+    spaced = [{"expected": "3dB", "present": True}, both[1]]
+    assert evaluation.parse_judgement(json.dumps({"items": spaced, "correct": True}), expected) is True
+    for bad in (
+        "아님",
+        "[]",
+        '{"items":[],"correct":"yes"}',
+        '{"correct":true}',
+        '{"items":[1],"correct":true}',
+    ):
+        with pytest.raises(ValueError):
+            evaluation.parse_judgement(bad, expected)
+
+
+def test_judge_input_removes_citations_and_keeps_data_separate():
+    payload = json.loads(evaluation.judge_input("질문", ["값"], "답 [1](#cite-1-0) 그리고 [2, 3]."))
+    assert payload == {"question": "질문", "expected": ["값"], "answer": "답  그리고 ."}
+
+
+def test_without_judge_judged_is_none():
+    questions = [question("a", must=("x",)), question("b", must=("다른",)), question("c", must=("값",))]
+    replies = iter([result("x [1](#cite-1)"), result("표기 차이 [1](#cite-1)"), result("", (), "unknown")])
+    summary = evaluation.evaluate(questions, lambda q, h: next(replies))
+    assert [d["judged_correct"] for d in summary["details"]] == [True, None, False]
+    assert summary["judged_accuracy"] == 0.5 and summary["judge_failed"] == 0
+
+
+def test_resume_with_old_report_rows_without_judged_field(tmp_path):
+    report = tmp_path / "old.jsonl"
+    evaluation.evaluate([question("a", must=("다른",))], lambda q, h: result(), report=report)
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        row["score"].pop("judged_correct")
+        row["score"].pop("judge_failed")
+    report.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    judge = FakeJudge(True)
+    summary = evaluation.evaluate(
+        [question("a", must=("다른",)), question("b", must=("다른",))],
+        lambda q, h: result("표기 [1](#cite-1)"),
+        report=report,
+        resume=True,
+        judge=judge,
+    )
+    assert len(judge.calls) == 1  # 이전 줄은 다시 판정하지 않는다
+    assert [d["judged_correct"] for d in summary["details"]] == [None, True]
+    assert summary["judged_accuracy"] == 1 and summary["judge_failed"] == 0
+    last = json.loads(report.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["score"]["judged_correct"] is True
+
+
+def test_followup_judges_second_turn():
+    judge = FakeJudge(True)
+
+    def run(q, history):
+        return result("첫 답 [1](#cite-1)") if not history else result("Second 표기 [1](#cite-1)", (2,))
+
+    q = evaluation.Question(
+        "follow",
+        "followup",
+        (
+            evaluation.QuestionTurn("첫 질문", (1,), ("틀린 기대",)),
+            evaluation.QuestionTurn("그 메일은?", (2,), ("둘째 값",)),
+        ),
+    )
+    summary = evaluation.evaluate([q], run, judge=judge)
+    assert judge.calls == [("그 메일은?", ("둘째 값",), "Second 표기")]
+    assert summary["judged_accuracy"] == 1 and summary["answer_accuracy"] == 0
+
+
+def test_eval_run_stores_judged_accuracy_and_failures(qa_store):
+    columns = {r[1] for r in qa_store.writer.execute("PRAGMA table_info(qa_eval_run)")}
+    assert {"judged_accuracy", "judge_failed"} <= columns
+    judge = FakeJudge(RuntimeError("실패"), True)
+    summary = evaluation.evaluate(
+        [question("a", must=("x",)), question("b", must=("y",))],
+        lambda q, h: result("다름 [1](#cite-1)"),
+        judge=judge,
+    )
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert saved["judged_accuracy"] == 1 and saved["judge_failed"] == 1
+    assert "합성 질문" not in json.dumps(saved, ensure_ascii=False)
+    assert evaluation.summarize(saved["details"])["judge_failed"] == 1
+    # 판정 정확 이전에 저장된 details도 다시 집계할 수 있다.
+    old = [
+        {k: v for k, v in d.items() if k not in {"judged_correct", "judge_failed"}} for d in saved["details"]
+    ]
+    assert evaluation.summarize(old)["judged_accuracy"] is None
+
+
+def test_tokens_summed_per_turn_including_failed_question(qa_store, tmp_path):
+    def run_once(text, history):
+        if text == "실패":
+            exc = TimeoutError("timeout")
+            exc.qa_tokens = TokenUsage(7, 0, 1)  # 러너가 실패한 실행에 붙이는 그때까지의 누적
+            raise exc
+        return replace(result(), tokens=TokenUsage(100, 60, 9))
+
+    followup = evaluation.Question(
+        "f",
+        "followup",
+        (evaluation.QuestionTurn("첫 턴", (1,)), evaluation.QuestionTurn("둘째 턴", (1,))),
+    )
+    failing = evaluation.Question("x", "body", (evaluation.QuestionTurn("실패", (1,)),))
+    report = tmp_path / "report.jsonl"
+    summary = evaluation.evaluate([followup, failing], run_once, report=report)
+    assert (summary["input_tokens"], summary["cached_input_tokens"], summary["output_tokens"]) == (
+        207,
+        120,
+        19,
+    )
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [t["tokens"] for t in rows[0]["turns"]] == [{"input": 100, "cached_input": 60, "output": 9}] * 2
+    assert rows[1]["score"]["input_tokens"] == 7
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert evaluation.summarize(saved["details"])["output_tokens"] == 19
+    # 토큰 기록 이전에 저장된 details는 0으로 집계한다.
+    old = [{k: v for k, v in d.items() if not k.endswith("_tokens")} for d in saved["details"]]
+    assert evaluation.summarize(old)["input_tokens"] == 0
+
+
+def test_run_once_attaches_tokens_to_failure(qa_store):
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(RuntimeError("실패"), per_call=TokenUsage(30, 10, 0)),
+        config=qa_store.config,
+    )
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            runner.run_once("질문", [])
+        assert tokens_of(caught.value) == TokenUsage(30, 10, 0)
+    finally:
+        runner.close()

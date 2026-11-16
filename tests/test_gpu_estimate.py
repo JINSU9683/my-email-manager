@@ -100,6 +100,19 @@ def test_capped_estimate_does_not_wait_when_others_only_use_display_memory(
     assert lease.owner == "ollama"
 
 
+def test_near_capacity_estimate_does_not_wait_on_empty_gpu(
+    tmp_path: Path, store: Store, ollama: FakeOllama, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 파일 추정 6.9GB는 자르는 기준(7GB) 아래지만 여유 1GB를 더하면 빈 8GB GPU(6.84GB)를 넘는다.
+    ollama.tags = [{"name": "vision", "size": int(6.9 / 1.2 * GB)}]
+    monkeypatch.setattr(gpu, "gpu_memory", lambda: (6.84, 0.0))
+    memory = gpu.GpuMonitor(tmp_path, lambda _: "vision").check("ollama", "vision")
+    assert memory is not None and memory.enough
+    monkeypatch.setattr(gpu, "gpu_memory", lambda: (4.0, 0.0))
+    busy = gpu.GpuMonitor(tmp_path, lambda _: "vision").check("ollama", "vision")
+    assert busy is not None and not busy.enough  # 다른 프로그램이 GPU를 쓰면 기다린다.
+
+
 def test_capped_estimate_waits_and_ends_gpu_busy_when_another_program_uses_gpu(
     tmp_path: Path, store: Store, ollama: FakeOllama, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -272,6 +285,24 @@ def test_query_paths_never_unload_ollama_models(tmp_path: Path, store: Store, fa
     with lease.query_use(GEMMA) as available:
         assert available is True
     assert fake_gpu.unloads == 0
+
+
+def test_question_path_reclaims_other_ollama_model_only_without_build(
+    tmp_path: Path, store: Store, fake_gpu: FakeGpu
+) -> None:
+    monitor = gpu.GpuMonitor(tmp_path, lambda _: "nlpai-lab/KURE-v3")
+    lease = lease_for(monitor)
+    lease.acquire("embedding")
+    fake_gpu.load("qwen3:8b")
+    unloads = fake_gpu.unloads
+    # 빌드가 GPU를 쥐고 있으면 질문 실행도 내리지 않는다.
+    with lease.query_use(GEMMA, reclaim=True) as available:
+        assert available is False
+    assert fake_gpu.unloads == unloads
+    lease.release_background("embedding")
+    with lease.query_use(GEMMA, reclaim=True) as available:
+        assert available is True
+    assert fake_gpu.unloads == unloads + 1 and fake_gpu.ollama.loaded == []
 
 
 def test_other_program_using_gpu_still_waits_without_unloading(

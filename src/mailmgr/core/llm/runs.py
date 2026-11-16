@@ -11,8 +11,8 @@ RunRow = tuple[Any, ...]
 def insert_run(conn: sqlite3.Connection, row: RunRow) -> int:
     cur = conn.execute(
         "INSERT INTO ai_run (stage, endpoint, model, prompt_version, params, started_at, finished_at,"
-        " input_tokens, output_tokens, status, error, attempt)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " input_tokens, output_tokens, status, error, attempt, cached_input_tokens)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         row,
     )
     if cur.lastrowid is None:

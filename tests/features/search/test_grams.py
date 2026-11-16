@@ -168,7 +168,13 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
             table: [tuple(r) for r in store.writer.execute(f"SELECT * FROM {table}")]  # noqa: S608
             for table in ("index_source", "index_chunk", "chunk_vec")
         }
-        assert store.migrate(MIGRATIONS) == [("search", 3), ("search", 4), ("search", 5), ("search", 6)]
+        assert store.migrate(MIGRATIONS) == [
+            ("search", 3),
+            ("search", 4),
+            ("search", 5),
+            ("search", 6),
+            ("search", 7),
+        ]
         assert matches(store, 'grams : "절연 연저 저항"') == []
         fake.calls.clear()
         runner, job = indexer(store, fake)
@@ -183,12 +189,12 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
             assert runner.run(jid) == JobState.FAILED
             assert store.writer.execute("SELECT 1 FROM search_keyword_rebuild").fetchone() is not None
             assert store.writer.execute("SELECT count(*) FROM fts_doc").fetchone()[0] == 0
-            assert fake.calls == []
+            assert fake.chunk_texts() == []
             job.tokenize = tokenize
             assert runner.run(jid) == JobState.DONE
         else:
             run_index(runner)
-        assert fake.calls == []
+        assert fake.chunk_texts() == []
         assert matches(store, 'grams : "절연 연저 저항"') == [1]
         assert store.writer.execute("SELECT 1 FROM search_keyword_rebuild").fetchone() is None
         for table, rows in before.items():
@@ -197,7 +203,7 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
                 actual = [row[:6] for row in actual]
             assert actual == rows
         run_index(runner)
-        assert fake.calls == []
+        assert fake.chunk_texts() == []
         assert store.writer.execute("SELECT count(*) FROM fts_doc").fetchone()[0] == 1
     finally:
         store.close()

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { MailListContent } from './mail-list.tsx'
 
 // 판단함·제외함 화면(docs/design-docs/triage-design.md)
 
@@ -102,7 +103,8 @@ function DecisionCard({ item, onDone }: { item: Decision; onDone: () => void }) 
       <ul className="mails">
         {item.mails.map((m) => (
           <li key={m.id}>
-            <span className="date">{localDate(m.sent_at)}</span> {m.subject || '(제목 없음)'}{m.rule_name && <span className="muted"> · 규칙: {m.rule_name}</span>}
+            <MailListContent sender={item.sender} subject={m.subject} date={m.sent_at}
+              preview={m.reason || ''} details={m.rule_name ? <span>규칙: {m.rule_name}</span> : undefined} />
           </li>
         ))}
         {item.mail_count > item.mails.length && <li className="muted">외 {item.mail_count - item.mails.length}통</li>}
@@ -187,12 +189,10 @@ export function ExcludedView() {
       {data.items.length === 0 ? (
         <p>제외한 메일이 없습니다.</p>
       ) : (
-        <table className="list">
+        <div className="table-scroll"><table className="list excluded-list">
           <thead>
             <tr>
-              <th>날짜</th>
-              <th>보낸 사람</th>
-              <th>제목</th>
+              <th>메일</th>
               <th>제외한 이유</th>
               <th />
             </tr>
@@ -200,9 +200,9 @@ export function ExcludedView() {
           <tbody>
             {data.items.map((m) => (
               <tr key={m.id}>
-                <td className="date">{localDate(m.sent_at)}</td>
-                <td>{m.sender_name || m.sender_address}</td>
-                <td>{m.subject || '(제목 없음)'}</td>
+                <td><MailListContent sender={m.sender_name || m.sender_address || '(보낸 사람 없음)'}
+                  senderTitle={[m.sender_name, m.sender_address].filter(Boolean).join(' · ')}
+                  subject={m.subject} date={m.sent_at} preview={m.reason || (m.rule_name ? `규칙: ${m.rule_name}` : SOURCE_LABEL[m.source ?? ''] ?? '등재 규칙')} /></td>
                 <td title={m.reason ?? ''}>
                   {m.recent && <span className="new">새로</span>}
                   {m.rule_name ? `규칙: ${m.rule_name}` : SOURCE_LABEL[m.source ?? ''] ?? '등재 규칙'}
@@ -219,7 +219,7 @@ export function ExcludedView() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
     </section>
   )

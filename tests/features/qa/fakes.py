@@ -1,0 +1,268 @@
+"""외부 호출 없이 실제 포트 계약을 따르는 합성 자료와 순차 모델."""
+
+import json
+import os
+from dataclasses import replace
+
+from langchain_core.messages import AIMessage
+
+from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.core.llm.tools import ToolCall
+from mailmgr.features.qa.domain.grep import matching_lines
+from mailmgr.features.qa.ports import (
+    AttachmentMatches,
+    Candidate,
+    Deps,
+    GrepHit,
+    GrepResult,
+    Identity,
+    MailRow,
+    MailText,
+    SearchOutcome,
+    ThreadMember,
+    ThreadStatus,
+    TokenUsage,
+    UnrepliedCandidate,
+)
+
+LOCAL_DISABLED = os.environ.get("MAILMGR_TEST_LLM") != "1"
+
+BODY = "납품은 11월 20일로 확정되었습니다. 검수는 그 다음 주에 진행합니다."
+
+
+def row(mid=1):
+    return MailRow(
+        mid, 1, f"납품 일정 {mid}", "담당자", "other@x", f"2026-11-{mid:02}Z", "indexed", False, "안내용 요약"
+    )
+
+
+def reply(value):
+    if isinstance(value, ToolCall):
+        return LlmResult("", 1, "fake", "fake", tool_calls=(value,))
+    return LlmResult(json.dumps(value, ensure_ascii=False), 1, "fake", "fake")
+
+
+def tool(name, /, **args):
+    return ToolCall("c1", name, args)
+
+
+SIGNATURES = "__gemini_function_call_thought_signatures__"
+
+
+def signed(*calls):
+    """표준 도구 호출 응답처럼 공급사 원본 메시지(호출 ID별 생각 서명)를 함께 돌려준다."""
+    calls = tuple(replace(c, id=f"g{i}") for i, c in enumerate(calls))
+    message = AIMessage(
+        content="",
+        tool_calls=[dict(name=c.name, args=c.args, id=c.id) for c in calls],
+        additional_kwargs={SIGNATURES: {c.id: f"sig-{c.id}" for c in calls}},
+        response_metadata={"model_provider": "google_genai"},
+    )
+    return LlmResult("", 1, "fake", "fake", tool_calls=calls, message=message)
+
+
+class Coverage:
+    """답 점검(qa_coverage) 응답. 값은 JSON으로 보낼 객체, 글(LlmResult), 예외 중 하나다."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+def covered(*missing):
+    """빠진 항목 이름을 받아 답 점검 응답을 만든다. 없으면 모두 다룬 것이다."""
+    parts = [dict(part="다룬 항목", covered=True)]
+    parts.extend(dict(part=name, covered=False) for name in missing)
+    return Coverage(dict(parts=parts))
+
+
+class FakeLlm:
+    def __init__(self, *responses, input_chars=20000, after_call=None, per_call=None):
+        self.responses = list(responses)
+        self.calls = []
+        self.limit = input_chars
+        self.after_call = after_call
+        # 실패 응답을 포함해 호출마다 이만큼 토큰을 쓴 것으로 센다.
+        self.per_call = per_call or TokenUsage()
+        self.used = TokenUsage()
+
+    def usage(self):
+        return self.used
+
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
+        self.calls.append((stage, list(messages), tools, time_left))
+        if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
+            # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
+            self.responses.insert(0, Coverage({"parts": []}))
+        assert self.responses, f"예상하지 않은 모델 호출: {stage}"
+        self.used += self.per_call
+        response = self.responses.pop(0)
+        if isinstance(response, Coverage):
+            assert stage == "qa_coverage", f"답 점검 응답을 {stage}가 받았다"
+            response = response.value
+        if isinstance(response, Exception):
+            raise response
+        result = response if isinstance(response, LlmResult) else reply(response)
+        if self.after_call:
+            self.after_call()
+        if validate and result.status == "done":
+            validate(result.text)
+        return result
+
+    def input_chars(self, stage):
+        return self.limit
+
+
+class FakeRead:
+    def __init__(self):
+        self.mails = {1: MailText(row(), (("to", "나", "me@x"),), BODY, ())}
+        self.files = {}
+        self.docs = {"index.md": "[메일](mail:1)"}
+        self.owner = Identity(("me@x",), ("나",))
+        self.candidates = []
+        self.candidate_calls = []
+
+    def identity(self):
+        return self.owner
+
+    def count_mails(self, query):
+        return len(self.mails)
+
+    def list_mails(self, query, *, newest_first=True, limit=20):
+        return sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)[
+            :limit
+        ]
+
+    def mails_with_attachment(self, name, *, newest_first=False, limit=20):
+        self.attachment_calls = [*getattr(self, "attachment_calls", []), (name, newest_first, limit)]
+        rows = sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)
+        return AttachmentMatches(
+            tuple((r, ("보고서.docx",)) for r in rows[:limit]), getattr(self, "attachment_match", "substring")
+        )
+
+    def thread_of(self, mail_id):
+        return [m.row for m in self.mails.values()] if mail_id in self.mails else []
+
+    def thread_status(self, mail_id):
+        if mail_id not in self.mails:
+            return None
+        parents = getattr(self, "parents", {})
+        rows = sorted((m.row for m in self.mails.values()), key=lambda r: (r.date or "", r.mail_id))
+        members = tuple(
+            ThreadMember(r, parents.get(r.mail_id) if parents.get(r.mail_id) in self.mails else None)
+            for r in rows
+        )
+        people = tuple(dict.fromkeys(r.sender_name or "" for r in rows))
+        return ThreadStatus(members, people, tuple(getattr(self, "related", ())))
+
+    def grep_mail(self, text, mail_ids=None, *, limit=100):
+        self.grep_calls = [*getattr(self, "grep_calls", []), (text, mail_ids)]
+        ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
+        hits = []
+        for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
+            mail = self.mails[mid]
+            hits += [
+                GrepHit(mail.row, "mail", "mail_body", None, None, mail.body, x)
+                for x in matching_lines(mail.body, text)
+            ]
+            for f in mail.files:
+                content = self.files.get((mid, f.blob_hash)) or ""
+                kind = "image" if f.kind == "image" else "attachment"
+                part = "image_text" if kind == "image" else "attachment_text"
+                hits += [
+                    GrepHit(mail.row, kind, part, f.attachment_id, f.blob_hash, content, x, f.name)
+                    for x in matching_lines(content, text)
+                ]
+        return GrepResult(tuple(hits[:limit]), len(hits))
+
+    def unreplied_candidates(self, *, days=30, limit=60):
+        self.candidate_calls.append((days, limit))
+        return sorted(self.candidates, key=lambda c: c.row.date or "", reverse=True)[:limit]
+
+    def mail_text(self, mail_id):
+        return self.mails.get(mail_id)
+
+    def file_text(self, mail_id, blob_hash):
+        mail = self.mails.get(mail_id)
+        if mail and any(f.blob_hash == blob_hash for f in mail.files):
+            return self.files.get((mail_id, blob_hash))
+        return None
+
+    def content_images(self, mail_id):
+        mail = self.mails.get(mail_id)
+        return [f for f in mail.files if f.kind == "image"] if mail else []
+
+    def image_png(self, mail_id, blob_hash):
+        self.png_calls = [*getattr(self, "png_calls", []), (mail_id, blob_hash)]
+        if any(f.blob_hash == blob_hash for f in self.content_images(mail_id)):
+            return b"\x89PNG" + blob_hash.encode()
+        return None
+
+    def okf_read(self, path):
+        return self.docs.get(path)
+
+    def rows(self, mail_ids):
+        return [self.mails[mid].row for mid in mail_ids if mid in self.mails]
+
+    def mailbox_filter(self, query):
+        return {}
+
+
+class FakeSearch:
+    def __init__(self, read, outcomes=None):
+        self.calls = []
+        self.outcomes = (
+            list(outcomes)
+            if outcomes is not None
+            else [
+                SearchOutcome((Candidate(read.mails[1].row, "mail", "mail_body", None, None, BODY),), False)
+            ]
+        )
+
+    def search(self, query, **kwargs):
+        self.calls.append((query, kwargs))
+        return self.outcomes.pop(0)
+
+
+def setup(*responses, outcomes=None, **kwargs):
+    read = FakeRead()
+    return Deps(read, FakeSearch(read, outcomes), FakeLlm(*responses, **kwargs))
+
+
+def candidates(read, count):
+    read.candidates = [
+        UnrepliedCandidate(replace(row(n), date=f"2026-11-{n:02}"), BODY) for n in range(1, count + 1)
+    ]
+
+
+class LocalLlm:
+    """옵트인 시험 전용. 임시 설정의 Ollama 게이트웨이만 사용한다."""
+
+    def __init__(self, tmp_path):
+        from mailmgr.core.config import ConfigStore
+        from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+
+        self.gateway = LlmGateway(
+            MemoryCredentialStore(), tmp_path / "logs", config=ConfigStore(tmp_path / "config")
+        )
+
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
+        from mailmgr.core.llm.config import DataClass
+
+        detached = self.gateway.prepare(
+            stage, messages, DataClass.COMPANY_MAIL, validate=validate, wait_limit=time_left, tools=tools
+        ).run_detached()
+        if detached.error:
+            raise detached.error
+        assert detached.result is not None
+        return detached.result
+
+    def input_chars(self, stage):
+        return self.gateway.input_chars(stage)
+
+    def usage(self):
+        return TokenUsage()
+
+
+def local_deps(tmp_path):
+    read = FakeRead()
+    return Deps(read, FakeSearch(read), LocalLlm(tmp_path))

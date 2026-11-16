@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 
 class ConfigModel(BaseModel):
@@ -58,6 +58,7 @@ class StageDocument(ConfigModel):
     retries: int = Field(default=2, ge=0)
     thinking: bool | None = None
     response_format: Literal["json"] | None = None
+    tool_mode: Literal["native", "json"] = "native"
 
     @model_validator(mode="after")
     def token_budget(self) -> "StageDocument":
@@ -81,6 +82,25 @@ class LlmDocument(ConfigModel):
     )
 
 
+class ProfileDocument(ConfigModel):
+    names: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(
+        default_factory=list, max_length=10
+    )
+    addresses: list[Annotated[str, Field(min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+$")]] = (
+        Field(default_factory=list, max_length=20)
+    )
+
+    @field_validator("addresses")
+    @classmethod
+    def normalized_addresses(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(address.lower() for address in value))
+
+
+class QaDocument(ConfigModel):
+    max_calls: int = Field(default=8, ge=2, le=20)
+    time_limit_s: int = Field(default=90, ge=20, le=600)
+
+
 class SettingsDocument(ConfigModel):
     version: Literal[1] = 1
     viewer: Viewer = Field(default_factory=Viewer)
@@ -88,3 +108,5 @@ class SettingsDocument(ConfigModel):
     attachments: Attachments = Field(default_factory=Attachments)
     interpretation: Interpretation = Field(default_factory=Interpretation)
     llm: LlmDocument = Field(default_factory=LlmDocument)
+    profile: ProfileDocument = Field(default_factory=ProfileDocument)
+    qa: QaDocument = Field(default_factory=QaDocument)

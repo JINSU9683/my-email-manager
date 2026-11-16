@@ -168,6 +168,9 @@ def import_sample_questions(conn: sqlite3.Connection, release: Path) -> int:
     questions: list[tuple[str, str, str, str]] = []
     for path in qa_files:
         for qa in json.loads(path.read_text(encoding="utf-8")):
+            # 이어 묻기 세트는 T9 전용 형식이라 검색 평가 문항으로 가져오지 않는다.
+            if qa.get("type") == "followup":
+                continue
             answers: list[int] = []
             for evidence in qa["evidence"]:
                 message_id = message_ids.get(evidence["message_id"])
@@ -179,6 +182,8 @@ def import_sample_questions(conn: sqlite3.Connection, release: Path) -> int:
             if not answers:
                 raise ValueError(f"평가 정답이 비었습니다: {qa['id']}")
             questions.append((qa["id"], qa["question"], json.dumps(answers), qa["type"]))
+    if not questions:
+        raise ValueError("샘플 QA와 ground truth가 필요합니다")
     conn.executemany(
         "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source) VALUES (?,?,?,?,'sample')"
         " ON CONFLICT(id) DO UPDATE SET question=excluded.question,"

@@ -34,6 +34,7 @@ class StageIn(BaseModel):
     # 토큰 값: 출력 최대 토큰과 문맥 길이(입력+출력 한도, 모델이 받는 최대 길이에 맞춘다).
     max_tokens: int | None = Field(default=None, ge=16, le=262144)
     num_ctx: int | None = Field(default=None, ge=512, le=2_000_000)
+    tool_mode: Literal["native", "json"] = "native"
 
 
 class ModelIn(BaseModel):
@@ -54,6 +55,10 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         default = default_stages().get(st.stage)
         return dict(
             asdict(st),
+            group="agent"
+            if st.stage
+            in {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact", "qa_coverage"}
+            else "general",
             prompt_path=str(get_store().config.path(f"prompts/{st.stage}.md")),
             is_default=bool(
                 default and st.prompt_version == prompt_version(default.system_prompt, default.retry_prompt)

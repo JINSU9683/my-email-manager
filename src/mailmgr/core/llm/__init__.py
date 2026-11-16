@@ -29,6 +29,7 @@ from mailmgr.core.llm.gateway import (
     default_chat_factory,
 )
 from mailmgr.core.llm.rate_limit import RateLimited
+from mailmgr.core.llm.tools import ToolCall, ToolSpec, ToolsUnsupported
 
 __all__ = [
     "LLM_MIGRATIONS",
@@ -44,6 +45,9 @@ __all__ = [
     "ModelEntry",
     "RateLimited",
     "StageConfig",
+    "ToolCall",
+    "ToolSpec",
+    "ToolsUnsupported",
     "WindowsCredentialStore",
     "add_model",
     "default_chat_factory",

@@ -180,7 +180,11 @@ class SearchRuntime:
                             while not self._closing.is_set():
                                 with self.lease.query_use(stage.model) as available:
                                     if available:
-                                        state = "ready" if warm(endpoint.base_url, stage.model) else "failed"
+                                        state = (
+                                            "ready"
+                                            if warm(endpoint.base_url, stage.model, num_ctx=stage.num_ctx)
+                                            else "failed"
+                                        )
                                         break
                                 self._closing.wait(0.1)
                     with self._warmup_guard:

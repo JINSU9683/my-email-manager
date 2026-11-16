@@ -212,13 +212,14 @@ def test_old_fingerprint_and_changed_policy_reindex_without_migration(
     fake = FakeEmbedding()
     runner, _ = indexer(store, fake)
     run_index(runner)
+    first = len(fake.calls)  # 메일·첨부 조각과 첨부 이름 한 번씩
     with store.batch() as c:
         c.execute("UPDATE index_source SET input_hash='legacy-fingerprint'")
     run_index(runner)
-    assert len(fake.calls) == 2
+    assert len(fake.calls) == first + 1
     monkeypatch.setattr(rules, "ATTACHMENT_TOKENS", 1500)
     run_index(runner)
-    assert len(fake.calls) == 3
+    assert len(fake.calls) == first + 2
     assert matches(store, "later") == []
     assert (
         store.writer.execute("SELECT count(*) FROM index_chunk WHERE owner_kind='attachment'").fetchone()[0]
