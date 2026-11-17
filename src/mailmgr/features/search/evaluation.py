@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,7 +14,13 @@ from langchain_core.messages import HumanMessage
 from mailmgr.core.llm import DataClass, LlmGateway
 from mailmgr.core.ports.search import SearchPort
 from mailmgr.core.store import now_utc
-from mailmgr.features.search.domain.query import metrics, tuning_summary
+from mailmgr.features.search.domain.query import (
+    all_recall_at_k,
+    coverage_at_k,
+    metrics,
+    recall_at_k,
+    tuning_summary,
+)
 
 EVAL_QUESTION_STAGE = "eval_question"
 
@@ -202,29 +208,49 @@ def run_evaluation(
     rerank: bool = False,
     settings: Mapping[str, object] | None = None,
     source: str | None = None,
+    questions: Sequence[tuple[str, str, str, Sequence[int]]] | None = None,
 ) -> dict[str, Any]:
     if mode not in {"keyword", "vector", "hybrid"}:
         raise ValueError("평가 모드를 확인하세요")
     if source not in {None, "sample", "user"}:
         raise ValueError("평가 세트를 확인하세요")
-    questions = conn.execute(
-        "SELECT * FROM search_eval_question WHERE enabled=1 AND (? IS NULL OR source=?) ORDER BY id",
-        (source, source),
-    ).fetchall()
+    if questions is None:
+        questions = [
+            (str(row["id"]), row["type"], row["question"], json.loads(row["answer_mail_ids"]))
+            for row in conn.execute(
+                "SELECT * FROM search_eval_question WHERE enabled=1 AND (? IS NULL OR source=?) ORDER BY id",
+                (source, source),
+            )
+        ]
     if not questions:
         raise ValueError("평가 세트가 비었습니다")
     started = now_utc()
-    rows: list[tuple[str, list[int], list[int]]] = []
+    rows: list[tuple[str, Sequence[int], Sequence[int]]] = []
+    spans: list[int] = []
+    per_question: dict[str, dict[str, object]] = {}
+    members = dict(conn.execute("SELECT mail_id,thread_id FROM thread_member"))
     times: dict[str, float] = {}
     skipped: dict[str, int] = {}
-    for question in questions:
-        result = search.search(conn, question["question"], mode=mode, rewrite=rewrite, rerank=rerank)
-        rows.append((question["type"], result["mail_ids"], json.loads(question["answer_mail_ids"])))
+    for qid, kind, question, answers in questions:
+        result = search.search(conn, question, mode=mode, rewrite=rewrite, rerank=rerank)
+        ranking = result["mail_ids"]
+        rows.append((kind, ranking, answers))
+        # 정규화 전의 단독 메일도 서로 같은 스레드로 세지 않는다.
+        span = len({("thread", members[mid]) if mid in members else ("mail", mid) for mid in answers})
+        spans.append(span)
+        per_question[str(qid)] = {
+            "type": kind,
+            "hit": bool(recall_at_k(ranking, answers)),
+            "all": bool(all_recall_at_k(ranking, answers)),
+            "coverage": coverage_at_k(ranking, answers),
+            "threads": span,
+        }
         for key, value in result["timings"].items():
             times[key] = times.get(key, 0.0) + float(value)
         for stage in result["skipped"]:
             skipped[stage] = skipped.get(stage, 0) + 1
-    measured = metrics(rows)
+    measured = metrics(rows, spans=spans)
+    extra = {key: measured[key] for key in ("all_recall_at_10", "coverage_at_10", "multi", "cross_thread")}
     count = len(rows)
     summary = {
         "mode": mode,
@@ -238,8 +264,8 @@ def run_evaluation(
     timings["count"] = count
     timings["skipped"] = skipped
     row_id = conn.execute(
-        "INSERT INTO search_eval_run(started_at,settings,recall_at_10,mrr,by_type,timings)"
-        " VALUES (?,?,?,?,?,?)",
+        "INSERT INTO search_eval_run(started_at,settings,recall_at_10,mrr,by_type,timings,extra)"
+        " VALUES (?,?,?,?,?,?,?)",
         (
             started,
             json.dumps(summary, ensure_ascii=False),
@@ -247,6 +273,7 @@ def run_evaluation(
             measured["mrr"],
             json.dumps(measured["by_type"], ensure_ascii=False),
             json.dumps(timings),
+            json.dumps(extra),
         ),
     ).lastrowid
     return {
@@ -254,6 +281,8 @@ def run_evaluation(
         "started_at": started,
         "settings": summary,
         **measured,
+        "extra": extra,
+        "per_question": per_question,
         "timings": timings,
         "citation_accuracy": None,
     }
@@ -269,6 +298,8 @@ def recent_results(conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, 
             "mrr": r["mrr"],
             "by_type": json.loads(r["by_type"]),
             "timings": json.loads(r["timings"]),
+            "extra": json.loads(r["extra"]),
+            **json.loads(r["extra"]),
             "citation_accuracy": None,
         }
         for r in conn.execute(

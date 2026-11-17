@@ -246,22 +246,43 @@ def reciprocal_rank(ranking: Sequence[int], answers: Sequence[int]) -> float:
     return next((1.0 / rank for rank, mid in enumerate(ranking, 1) if mid in expected), 0.0)
 
 
-def metrics(rows: Sequence[tuple[str, Sequence[int], Sequence[int]]]) -> dict[str, object]:
+def all_recall_at_k(ranking: Sequence[int], answers: Sequence[int], k: int = 10) -> float:
+    expected = set(answers)
+    return float(bool(expected) and expected.issubset(ranking[:k]))
+
+
+def coverage_at_k(ranking: Sequence[int], answers: Sequence[int], k: int = 10) -> float:
+    expected = set(answers)
+    return len(expected.intersection(ranking[:k])) / len(expected) if expected else 0.0
+
+
+def metrics(
+    rows: Sequence[tuple[str, Sequence[int], Sequence[int]]], *, spans: Sequence[int] | None = None
+) -> dict[str, object]:
+    if spans is not None and len(spans) != len(rows):
+        raise ValueError("문항과 스레드 수의 개수가 다릅니다")
+
     def aggregate(values: Sequence[tuple[str, Sequence[int], Sequence[int]]]) -> dict[str, float | int]:
         count = len(values)
         return {
             "count": count,
             "recall_at_10": sum(recall_at_k(r, a) for _, r, a in values) / count if count else 0.0,
             "mrr": sum(reciprocal_rank(r, a) for _, r, a in values) / count if count else 0.0,
+            "all_recall_at_10": sum(all_recall_at_k(r, a) for _, r, a in values) / count if count else 0.0,
+            "coverage_at_10": sum(coverage_at_k(r, a) for _, r, a in values) / count if count else 0.0,
         }
 
-    return {
+    result: dict[str, object] = {
         **aggregate(rows),
         "by_type": {
             kind: aggregate([row for row in rows if row[0] == kind])
             for kind in sorted({row[0] for row in rows})
         },
+        "multi": aggregate([row for row in rows if len(set(row[2])) >= 2]),
     }
+    if spans is not None:
+        result["cross_thread"] = aggregate([row for row, span in zip(rows, spans, strict=True) if span >= 2])
+    return result
 
 
 def tuning_summary(tuning: SearchTuning = TUNING) -> dict[str, object]:

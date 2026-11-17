@@ -104,7 +104,13 @@ def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
         job._write_keywords = v3_keywords  # type: ignore[method-assign]
         run_index(runner)
         calls = len(fake.calls)
-        assert store.migrate(MIGRATIONS) == [("search", 4), ("search", 5), ("search", 6), ("search", 7)]
+        assert store.migrate(MIGRATIONS) == [
+            ("search", 4),
+            ("search", 5),
+            ("search", 6),
+            ("search", 7),
+            ("search", 8),
+        ]
         job._write_keywords = write_keywords  # type: ignore[method-assign]
         run_index(runner)
         assert len(fake.calls) == calls
