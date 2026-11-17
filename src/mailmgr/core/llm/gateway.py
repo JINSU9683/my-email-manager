@@ -90,8 +90,8 @@ class LlmUnavailable(KeepsRuns, RuntimeError):
 _RETRY_LATER_CODES = frozenset({404, 408, 429})  # 모델 없음(설정)·시간 초과·과부하
 
 
-# 사내·외부 모델의 토크나이저는 모른다. 한국어는 글자당 약 1.4~1.5토큰(회사 PC 실측 12,000자 → 17,483)이라
-# 보수적으로 1.5로 어림한다. 로컬 Ollama는 num_ctx를 넘는 입력을 스스로 잘라 이 계산을 쓰지 않는다.
+# 모델의 토크나이저는 모른다. 한국어는 글자당 약 1.4~1.5토큰(회사 PC 실측 12,000자 → 17,483)이라
+# 보수적으로 1.5로 어림한다. 로컬 Ollama도 알리지 않고 잘리는 입력이 없도록 같은 예산을 쓴다.
 TOKENS_PER_CHAR = 1.5
 CONTEXT_MARGIN_TOKENS = 256
 MIN_INPUT_CHARS = 500
@@ -145,9 +145,7 @@ def _is_local_ollama(ep: Endpoint) -> bool:
 
 
 def input_limit(ep: Endpoint, st: StageConfig) -> int:
-    """변하는 내용에 쓸 수 있는 글자 수. 로컬 Ollama는 단계 자체 상한만 쓴다."""
-    if _is_local_ollama(ep):
-        return NO_LIMIT
+    """연결 종류에 관계없이 변하는 내용에 쓸 수 있는 글자 수."""
     system = len(st.system_prompt or "") + len(st.retry_prompt or "")
     tokens = st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS - system * TOKENS_PER_CHAR
     return max(MIN_INPUT_CHARS, int(tokens / TOKENS_PER_CHAR))

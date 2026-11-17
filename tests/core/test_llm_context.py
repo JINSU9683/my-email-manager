@@ -1,4 +1,4 @@
-"""사내·외부 API의 문맥 길이 초과 방지(회사 PC: "(17483>8192)" 호출 실패)."""
+"""로컬·사내·외부 연결의 문맥 길이 초과 방지."""
 
 from __future__ import annotations
 
@@ -139,12 +139,13 @@ def test_overflow_reply_shrinks_by_reported_ratio_and_retries(
     assert statuses == ["failed", "done"]
 
 
-def test_local_ollama_keeps_stage_caps(conn: sqlite3.Connection, tmp_path: Path) -> None:
+def test_local_call_without_fit_unchanged(conn: sqlite3.Connection, tmp_path: Path) -> None:
     model = Limited(max_tokens=10**9)
     gw = LlmGateway(MemoryCredentialStore(), tmp_path, model)
     document = "가" * 20000
-    gw.invoke(conn, "describe_local", [HumanMessage(document)], DataClass.COMPANY_MAIL, fit=_fit(document))
-    assert model.sent == [12000]  # Ollama는 num_ctx를 넘는 앞부분을 스스로 자르므로 예전 상한 그대로
+    result = gw.invoke(conn, "describe_local", [HumanMessage(document)], DataClass.COMPANY_MAIL)
+    assert result.status == "done" and result.attempts == 1
+    assert model.sent == [20000]
 
 
 def test_without_fit_messages_are_sent_unchanged(conn: sqlite3.Connection, tmp_path: Path) -> None:
