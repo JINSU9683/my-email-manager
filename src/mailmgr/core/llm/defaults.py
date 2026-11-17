@@ -33,6 +33,7 @@ def default_stages() -> dict[str, StageConfig]:
             "gemma4:e4b",
             system_prompt=package_prompt("image_summary"),
             max_tokens=256,
+            num_ctx=16384,
             thinking=False,
         ),
         StageConfig(
@@ -50,6 +51,18 @@ def default_stages() -> dict[str, StageConfig]:
             system_prompt=package_prompt("mail_interpretation"),
             retry_prompt=package_prompt("mail_interpretation.retry"),
             max_tokens=2048,
+            num_ctx=16384,
+        ),
+        StageConfig(
+            "thread_card",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("thread_card"),
+            retry_prompt=package_prompt("thread_card.retry"),
+            max_tokens=3072,
+            num_ctx=16384,
+            thinking=False,
+            response_format="json",
         ),
         StageConfig(
             "query_rewrite",
