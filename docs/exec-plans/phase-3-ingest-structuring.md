@@ -425,11 +425,11 @@ def test_split_name(name, stem, label, group):
 
 **단계**
 
-- [ ] 시험 작성 후 실패 확인
-- [ ] 포트 자료형과 `QaReader`(파일 묶기, `file_versions`)
-- [ ] 도구 출력과 조회 조건 근거, 넘칠 때 순서
-- [ ] `read_file`의 판 안내
-- [ ] 검증 명령 통과 후 커밋
+- [x] 시험 작성 후 실패 확인
+- [x] 포트 자료형과 `QaReader`(파일 묶기, `file_versions`)
+- [x] 도구 출력과 조회 조건 근거, 넘칠 때 순서
+- [x] `read_file`의 판 안내
+- [x] 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -985,3 +985,6 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-17: **T8 일부(T6과 무관한 측정).**
   - 회신 문맥 줄(`data-rc` = `data-base` 사본, 110문항, 질의 변환·리랭커 끔, 색인 다시 만들기 99초): Recall@10 0.991 → 0.991, MRR 0.818 → 0.830, `all_recall_at_10` 0.918 → 0.927, `coverage_at_10` 0.960 → 0.961. 근거를 모두 찾은 문항이 3개 늘고(EXT-RC-06, QA-B10-14, QA-C04-01) 2개 줄어(QA-B10-02, QA-B10-05) 순증 1문항이다. `reply_context`는 `all_recall` 0.8 → 0.9(1문항), MRR 0.833 → 0.825. 여러 스레드 23문항의 `all_recall`은 0.783 → 0.739. 채택 기준(`all_recall_at_10` 또는 `reply_context` 검색이 2문항 이상 개선)에 못 미친다.
   - 긴 입력(`data-base`, 로컬 연결은 입력을 자르지 않는다): 첨부 설명 65건 중 문맥 8,192 예산(3,824자)을 넘는 것이 3건(최대 7,536자), 16,384 예산(9,286자)은 0건. 메일 해석 296건은 8,192 예산(3,605자) 안(최대 3,006자). 해석 단계는 기본 문맥 8,192를 쓰므로 그 3건은 Ollama가 알리지 않고 자른 입력으로 설명됐다.
+- 2026-11-17: 커밋하지 않고 두었던 질문 에이전트 429 재시도를 사용자 결정으로 커밋했다(`be34ccd`). 새벽 기준 모델 측정이 이 코드로 돈다.
+- 2026-11-17: **T6 병합**(작업 `242bcf9`). 기존 시험은 `test_find_attachment_registers_query_with_matched_files`의 기대에 `conditions.files`만 더했다. 통합 브랜치 전체 pytest·ruff·lint-imports·mypy 통과.
+- 2026-11-17: **해석 중단 버그 수정 병합**(작업 `163ecd8`, 사용자 결정 "지금 고치기"). T4 구축 중 Ollama의 `token repeat limit` 500을 연결 오류로 보아 해석 작업 전체가 멈췄다. 설계(`attachments-design.md`, `llm-gateway-design.md`)에 입력 탓 서버 오류는 항목 실패라는 예외를 먼저 적고, 게이트웨이의 `input_aborted`로 그 5xx를 연결 오류에서 뺐다. 단계 재시도 뒤 항목만 `failed`로 남고 다음 실행에서 다시 고르지 않는다.
