@@ -1,0 +1,383 @@
+"""합성 스레드와 실제 게이트웨이(가짜 모델)로 카드의 저장 경계를 확인한다."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+
+from mailmgr.app.assembly import open_store
+from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
+from mailmgr.core.llm import LlmGateway, LlmUnavailable, MemoryCredentialStore
+from mailmgr.features.interpretation import thread_cards as tc
+
+
+class Env:
+    def __init__(self, root: Path) -> None:
+        self.store = open_store(root)
+        self.c = self.store.writer
+        self.states: dict[int, str] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.response: str | None = None
+        self.error: Exception | None = None
+        self.gateway = LlmGateway(MemoryCredentialStore(), root / "logs", self.models)
+
+    def state(self, conn: Any, mid: int) -> str:
+        return self.states.get(mid, "indexed")
+
+    def add(
+        self,
+        mid: int,
+        tid: int = 1,
+        *,
+        body: str = "납기는 10월 15일로 확정합니다. " * 8,
+        restored: bool = False,
+        parent: int | None = None,
+    ) -> None:
+        self.c.execute("INSERT OR IGNORE INTO thread(id,title) VALUES (?, '합성 검토 일정')", (tid,))
+        self.c.execute(
+            "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+            " VALUES (?,'합성 검토 일정',?,'이하늘','sky@example.test',?,'2026-01-01')",
+            (mid, f"2026-01-{mid:02d}T09:00:00+09:00", int(restored)),
+        )
+        self.c.execute(
+            "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+            " VALUES (?,'plain',?,1)",
+            (mid, body),
+        )
+        self.c.execute("INSERT INTO thread_member VALUES (?,?,?,'root',0)", (mid, tid, parent))
+        self.c.execute(
+            "INSERT INTO recipient(mail_id,seq,kind,name,address)"
+            " VALUES (?,0,'to','박가람','river@example.test')",
+            (mid,),
+        )
+
+    def file(self, mid: int, *, image: bool = False, quoted: bool = False, ready: bool = True) -> str:
+        h = self.store.blobs.put(f"file-{mid}-{image}-{quoted}".encode())
+        ordinal = self.c.execute("SELECT COUNT(*) FROM attachment WHERE mail_id=?", (mid,)).fetchone()[0]
+        self.c.execute(
+            "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method,is_inline)"
+            " VALUES (?,?,?,?,'file',?)",
+            (mid, ordinal, "검토자료_v1.docx", h, int(image)),
+        )
+        if image:
+            self.c.execute("INSERT INTO image VALUES (?,'ok',300,300,0)", (h,))
+            self.c.execute("INSERT INTO body_image VALUES (?,?,?,'cid')", (mid, ordinal, h))
+            if not quoted:
+                self.c.execute(
+                    "UPDATE mail_body SET new_body_md=new_body_md || ? WHERE mail_id=?",
+                    (f"![그림](img:{h})", mid),
+                )
+            if ready:
+                self.c.execute(
+                    "INSERT INTO image_text(blob_hash,status,description,created_at)"
+                    " VALUES (?,'done','긴 이미지 설명','2026-01-01')",
+                    (h,),
+                )
+                self.c.execute(
+                    "INSERT INTO image_summary(blob_hash,status,summary,created_at)"
+                    " VALUES (?,'done','그림 한 줄','2026-01-01')",
+                    (h,),
+                )
+        else:
+            self.c.execute(
+                "INSERT INTO attachment_text(blob_hash,status,text_md,extractor,"
+                "extractor_version,created_at) VALUES (?,'done','자료','test',1,'2026-01-01')",
+                (h,),
+            )
+            if ready:
+                self.c.execute(
+                    "INSERT INTO attachment_interpretation(blob_hash,status,description,created_at)"
+                    " VALUES (?,'done','첨부 설명','2026-01-01')",
+                    (h,),
+                )
+        return h
+
+    def models(self, ep: Any, st: Any, key: Any) -> Any:
+        if self.error:
+            raise self.error
+        owner = self
+
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                assert not owner.c.in_transaction  # 모델·GPU 대기는 쓰기 트랜잭션 밖이다.
+                text = str(input[-1].content)
+                owner.calls.append((st.stage, text))
+                if owner.error:
+                    raise owner.error
+                if st.stage == tc.THREAD_STAGE:
+                    numbers = [int(n) for n in re.findall(r"(?m)^\[(\d+)\]", text)]
+                    response = {
+                        "summary": "검토 일정이 확정되었다.",
+                        "state": "resolved",
+                        "mails": [{"n": n, "line": f"메일 {n} 일정 확인", "role": "report"} for n in numbers],
+                        "decisions": [
+                            {"n": 1, "text": "납기 확정", "quote": "납기는 10월 15일로 확정합니다."}
+                        ],
+                    }
+                    return AIMessage(owner.response if owner.response is not None else json.dumps(response))
+                if st.stage == "attachment_description":
+                    return AIMessage("첨부 설명")
+                data = json.loads(text)
+                return AIMessage(
+                    json.dumps(
+                        {
+                            "summary": "기존 메일 요약",
+                            "relations": [{"id": f["id"], "relation": "기존 관계"} for f in data["files"]],
+                        }
+                    )
+                )
+
+        return Model(messages=iter([]))
+
+    def make(self, tid: int = 1, *, gateway: bool = True) -> JobState:
+        maker = tc.CardMaker(self.gateway if gateway else None)
+        owner = self
+
+        class Job:
+            kind = "test.card"
+
+            def run_batch(self, ctx: BatchContext, cursor: Any) -> BatchResult:
+                with maker.outside.attempt():
+                    value = maker.outside.remember(
+                        "input", lambda: tc.thread_input(ctx.conn, tid, owner.state, ())
+                    )
+                    assert value is not None
+                    maker.process_item(ctx, value)
+                    return BatchResult(None, 1, True)
+
+        runner = JobRunner(self.store, {Job.kind: Job()})
+        return runner.run(runner.submit(Job.kind))
+
+    def card(self, tid: int = 1) -> Any:
+        return self.c.execute("SELECT * FROM thread_card WHERE thread_id=?", (tid,)).fetchone()
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Iterator[Env]:
+    value = Env(tmp_path)
+    try:
+        yield value
+    finally:
+        value.store.close()
+
+
+def test_card_created_for_thread_with_indexed_mail_and_event_published(env: Env) -> None:
+    env.add(1)
+    assert env.make() == JobState.DONE
+    assert env.card()["status"] == "done" and env.card()["method"] == "llm"
+    payload = env.c.execute("SELECT payload FROM event WHERE type='thread.interpreted'").fetchone()[0]
+    assert json.loads(payload) == {"thread_id": 1}
+
+
+def test_members_are_indexed_mails_including_restored_in_sent_order(env: Env) -> None:
+    for mid in (3, 1, 2, 4):
+        env.add(mid, restored=mid == 1, parent=1 if mid == 2 else None)
+    env.states.update({3: "record_only", 4: "excluded"})
+    value = tc.thread_input(env.c, 1, env.state, ["sky@example.test"])
+    assert value is not None
+    assert [(m.n, m.mail_id, m.restored, m.mine, m.parent_n) for m in value.members] == [
+        (1, 1, True, True, None),
+        (2, 2, False, True, 1),
+    ]
+    assert "이하늘" in value.people[0] and "박가람" in str(value.people)
+    assert "(목)" in value.members[0].when
+
+
+def test_input_uses_image_summary_and_attachment_description_and_skips_quoted_only_images(env: Env) -> None:
+    env.add(1)
+    env.file(1, image=True)
+    env.file(1, image=True, quoted=True, ready=False)
+    env.file(1)
+    value = tc.thread_input(env.c, 1, env.state, ())
+    assert value is not None
+    assert [desc for _, desc in value.members[0].files] == ["그림 한 줄", "첨부 설명"]
+    assert "img:" not in value.members[0].body
+    env.c.execute("DELETE FROM image_summary")
+    value = tc.thread_input(env.c, 1, env.state, ())
+    assert value and value.members[0].files[0][1] == "긴 이미지 설명"
+
+
+def test_version_label_is_in_input_and_not_in_fingerprint(env: Env) -> None:
+    env.add(1)
+    h = env.file(1)
+    before = tc.thread_input(env.c, 1, env.state, ())
+    env.c.execute("INSERT INTO doc_family VALUES (1,'검토자료','docx','검토자료')")
+    env.c.execute("INSERT INTO doc_version VALUES (?,1,'v1',1,1,'2026-01-01',0)", (h,))
+    env.c.execute("INSERT INTO doc_version VALUES ('new',1,'v2',2,2,'2026-01-02',1)")
+    after = tc.thread_input(env.c, 1, env.state, ())
+    assert before and after and before.input_hash == after.input_hash
+    assert after.members[0].files[0][0].endswith("(판 1/2)")
+
+
+def test_rule_card_makes_no_llm_call(env: Env) -> None:
+    env.add(1, body="확인했습니다.")
+    assert env.make() == JobState.DONE
+    assert env.card()["method"] == "rule" and env.calls == []
+
+
+def test_no_gateway_makes_only_rule_cards(env: Env) -> None:
+    env.add(1, body="확인했습니다.")
+    assert env.make(gateway=False) == JobState.DONE
+    assert env.card()["method"] == "rule"
+    env.add(2)
+    assert env.make(gateway=False) == JobState.DONE
+    assert env.card()["mail_count"] == 1 and env.card()["failed_hash"] is None
+
+
+def test_same_input_is_not_regenerated_and_model_or_prompt_change_does_not_regenerate(env: Env) -> None:
+    env.add(1)
+    env.make()
+    assert tc.pending_threads(env.c, env.state, ()) == []
+    env.c.execute("UPDATE thread_card SET model='different model'")
+    assert tc.pending_threads(env.c, env.state, ()) == []
+
+
+def test_new_reply_regenerates_card_and_keeps_old_lines_and_roles(env: Env) -> None:
+    env.add(1)
+    env.make()
+    env.c.execute("UPDATE thread_card_mail SET line='고정 한 줄',role='request'")
+    env.add(2, parent=1)
+    assert tc.pending_threads(env.c, env.state, ()) == [1]
+    env.make()
+    row = env.c.execute("SELECT line,role FROM thread_card_mail WHERE mail_id=1").fetchone()
+    assert tuple(row) == ("고정 한 줄", "request")
+    assert env.card()["mail_count"] == 2
+
+
+def test_member_state_change_or_changed_body_regenerates_and_changed_body_gets_new_line(env: Env) -> None:
+    env.add(1)
+    env.add(2)
+    env.make()
+    env.c.execute("UPDATE thread_card_mail SET line='옛 한 줄'")
+    env.states[2] = "record_only"
+    assert tc.pending_threads(env.c, env.state, ()) == [1]
+    env.c.execute("UPDATE mail_body SET new_body_md=new_body_md || '변경' WHERE mail_id=1")
+    env.make()
+    rows = env.c.execute("SELECT mail_id,line FROM thread_card_mail").fetchall()
+    assert [tuple(r) for r in rows] == [(1, "메일 1 일정 확인")]
+
+
+def test_failed_regeneration_keeps_old_card_and_is_not_reselected(env: Env) -> None:
+    env.add(1)
+    env.make()
+    old = dict(env.card())
+    env.add(2)
+    env.response = "broken json"
+    assert env.make() == JobState.DONE
+    assert env.card()["summary"] == old["summary"] and env.card()["input_hash"] == old["input_hash"]
+    assert env.card()["failed_hash"] and tc.pending_threads(env.c, env.state, ()) == []
+    assert (
+        env.c.execute("SELECT stage,item_ref FROM job_failure WHERE resolved=0").fetchone()["stage"]
+        == tc.CARDS
+    )
+
+
+def test_first_failure_is_stored_failed_and_listed_with_thread_title(env: Env) -> None:
+    env.add(1)
+    env.response = "broken json"
+    env.make()
+    assert env.card()["status"] == "failed" and env.card()["failed_hash"]
+    assert tc.pending_threads(env.c, env.state, ()) == []
+
+
+def test_llm_unavailable_stops_without_marking_failed(env: Env) -> None:
+    env.add(1)
+    env.error = LlmUnavailable("합성 오류")
+    assert env.make() == JobState.FAILED
+    assert env.card() is None
+    assert env.c.execute("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
+
+
+def test_stored_items_all_have_quote_found_in_member_body(env: Env) -> None:
+    from mailmgr.core.markdown.excerpt import find_excerpt
+
+    env.add(1)
+    env.response = json.dumps(
+        {
+            "summary": "일정",
+            "mails": [{"n": 1, "line": "일정 확인"}],
+            "decisions": [
+                {"n": 1, "text": "확정", "quote": "납기는 10월 15일로 확정합니다."},
+                {"n": 1, "text": "거짓", "quote": "원문에는 전혀 없는 문장입니다."},
+            ],
+        }
+    )
+    env.make()
+    rows = env.c.execute(
+        "SELECT i.quote,b.new_body_md FROM thread_card_item i JOIN mail_body b ON b.mail_id=i.mail_id"
+    ).fetchall()
+    assert len(rows) == 1 and all(find_excerpt(r[1], r[0]) for r in rows)
+    assert env.card()["dropped"] == 1
+
+
+def test_truncated_and_dropped_are_stored(env: Env) -> None:
+    env.add(1, body="납기는 10월 15일로 확정합니다. " * 3000)
+    env.response = json.dumps(
+        {
+            "summary": "일정",
+            "mails": [{"n": 1, "line": "일정 확인"}],
+            "decisions": [{"n": 1, "text": "거짓", "quote": "존재하지 않는 합성 문장입니다."}],
+        }
+    )
+    env.make()
+    assert env.card()["truncated"] == 1 and env.card()["dropped"] == 1
+
+
+def test_ai_run_failures_and_logs_hold_no_mail_or_card_text(env: Env) -> None:
+    private_text = "합성메일비밀문장"
+    env.add(1, body=private_text * 50)
+    env.response = "깨진응답비밀문장"
+    env.make()
+    for table in ("ai_run", "job_failure", "job"):
+        text = str([tuple(r) for r in env.c.execute(f"SELECT * FROM {table}")])  # noqa: S608 - 고정 표
+        assert private_text not in text and env.response not in text
+    for path in (env.store.data_dir / "logs").rglob("*"):
+        if path.is_file():
+            assert private_text not in path.read_text("utf-8") and env.response not in path.read_text("utf-8")
+
+
+def test_stale_mails_counts_members_newer_than_card(env: Env) -> None:
+    env.add(1)
+    env.make()
+    env.add(2, restored=True)
+    env.add(3)
+    env.states[3] = "record_only"
+    assert tc.stale_mails(env.c, 1, env.state) == 1
+
+
+def test_remote_limit_shrinks_input_through_fit_and_truncated_reflects_sent_input(env: Env) -> None:
+    from dataclasses import replace
+
+    from mailmgr.core.llm import load_stage, save_stage
+
+    env.add(1, body="납기는 10월 15일로 확정합니다. " * 120)
+    lengths = []
+
+    class Overflow(Exception):
+        status_code = 400
+
+    def models(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                lengths.append(len(str(input[-1].content)))
+                if len(lengths) == 1:
+                    raise Overflow("context_length_exceeded")
+                return AIMessage('{"summary":"일정","mails":[{"n":1,"line":"일정 확인"}]}')
+
+        return Model(messages=iter([]))
+
+    save_stage(
+        env.gateway.config,
+        replace(load_stage(env.gateway.config, tc.THREAD_STAGE), system_prompt="형식", retry_prompt="재시도"),
+    )
+    env.gateway.chat_factory = models
+    env.make()
+    assert len(lengths) == 2 and lengths[1] < lengths[0]
+    assert env.card()["status"] == "done" and env.card()["truncated"] == 1
