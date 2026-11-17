@@ -146,3 +146,66 @@ def test_version_text_registered_as_query_evidence_and_citable(name):
     assert item["kind"] == "query" and item["conditions"]["files"][1]["is_latest"] is True
     assert {r["mail_id"] for r in item["rows"]} == {1, 3}
     assert keep == (0,) and "검토_v3.pdf" in compose(draft, ledger, keep=keep).answer_md
+
+
+def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
+    deps = versioned({"candidates": [{"n": i, "relevant": True, "quotes": [BODY]} for i in range(1, 9)]})
+    candidate = Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY)
+    deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="검토"))
+    queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
+    assert len(queries) == 1
+    assert text.count("조회 조건 [") == 1 and BODY in text
+    sent = json.loads(deps.llm.calls[0][1][0].text.split("\n", 1)[1])
+    assert [c["n"] for c in sent["candidates"]] == list(range(1, 9))
+    assert {c["header"]["version_evidence"] for c in sent["candidates"]} == {queries[0].number}
+
+
+@pytest.mark.parametrize("name", ["read_mail", "read_file", "find_evidence"])
+def test_hidden_latest_version_never_leaks_through_version_notes(name):
+    responses = (
+        [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
+        if name == "find_evidence"
+        else [
+            tool(name, mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("report", quotes=[], note=""),
+        ]
+    )
+    deps = versioned(*responses)
+    # 실제 읽기 포트는 처음 실린 메일이 대상이 아닌 최신판을 제외한다.
+    deps.read.versions["h1"] = deps.read.versions["h1"][:2]
+    deps.read.mails.pop(3)
+    if name == "find_evidence":
+        deps.search.outcomes = [
+            SearchOutcome((Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY),), False)
+        ]
+    ledger = Ledger()
+    call = tool(name, query="검토") if name == "find_evidence" else tool("explore", task="판 확인", mail_id=1)
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
+    assert "판 1/3" in text
+    assert "검토_v3.pdf" not in text + str(deps.llm.calls)
+    queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
+    assert queries[0].conditions["files"][0]["is_latest"] is False
+    assert len(queries[0].conditions["files"]) == 1
+
+
+def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
+    deps = versioned({"candidates": []}, input_chars=4000)
+    long_name = "검토\n" * 2000 + ".pdf"
+    deps.read.mails[1] = replace(
+        deps.read.mails[1], files=(replace(deps.read.mails[1].files[0], name=long_name),)
+    )
+    deps.read.versions["h1"] = tuple(replace(v, name=long_name) for v in deps.read.versions["h1"])
+    candidate = Candidate(row(), "attachment", "attachment_text", 7, "h1", '"\\\n' * 10000)
+    deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
+    ledger = Ledger()
+    ledger.research_used = 2
+    Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="검토"))
+    message = deps.llm.calls[0][1][0].text
+    assert len(message) + 700 <= 4000
+    sent = json.loads(message.split("\n", 1)[1])
+    assert len(sent["candidates"]) == 8
+    assert all(
+        len(c["header"]["file"]) <= 100 and "\n" not in c["header"]["file"] for c in sent["candidates"]
+    )

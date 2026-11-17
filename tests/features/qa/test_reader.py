@@ -122,7 +122,7 @@ def test_read_file_preserves_location_and_registers_images():
     )
 
 
-def test_read_file_notes_non_latest_version_and_latest_has_no_note():
+def test_read_file_notes_version_for_latest_and_non_latest():
     from mailmgr.features.qa.ports import FileVersion
 
     from .fakes import row
@@ -140,7 +140,7 @@ def test_read_file_notes_non_latest_version_and_latest_has_no_note():
         if i == 1:
             assert '"version_note": "이 파일은 판 1/3이다. 최신판은 설계_v3.pdf' in text
         else:
-            assert "version_note" not in text
+            assert '"version_note": "이 파일은 판 3/3, 최신판이다."' in text
 
 
 def test_large_tool_arguments_never_overflow_next_model_call():

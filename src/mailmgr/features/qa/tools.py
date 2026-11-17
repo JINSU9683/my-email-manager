@@ -17,8 +17,9 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
-from mailmgr.features.qa.ports import AttachmentMatches, Deps, EvidenceResult, FileVersion, MailQuery, MailRow
+from mailmgr.features.qa.ports import AttachmentMatches, Deps, EvidenceResult, MailQuery, MailRow
 from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
+from mailmgr.features.qa.versions import version_text as _version
 
 TOOL_RESULT_CHARS = 3000
 SUMMARY_CHARS = 100  # 스레드 상태의 안내용 요약 길이
@@ -285,12 +286,6 @@ def _summary(text: str | None) -> str:
     return " ".join((text or "").split())[:SUMMARY_CHARS]
 
 
-def _version(version: FileVersion | None) -> str:
-    if version is None:
-        return ""
-    return f" 판 {version.ordinal}/{version.total}" + (" 최신판" if version.is_latest else "")
-
-
 class Executor:
     def __init__(self, deps: Deps, ledger: Ledger, budget: Budget, check_cancel: Callable[[], None]) -> None:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
@@ -426,6 +421,16 @@ class Executor:
         lines = []
         for n in result.evidence:
             e = self.ledger.get(n)
+            if e.kind == "query":
+                lines.append(f"조회 조건 [{n}]: {e.label}")
+                files = e.conditions.get("files", [])
+                for file in files if isinstance(files, list) else []:
+                    lines.append(
+                        f"첨부: {file['name']} 판 {file['ordinal']}/{file['total']}"
+                        + (" 최신판" if file["is_latest"] else "")
+                        + f" 처음 메일 {file['first_mail_id']}"
+                    )
+                continue
             lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
         for n in result.images:
             image = self.ledger.image(n)
