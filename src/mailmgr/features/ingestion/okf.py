@@ -28,6 +28,7 @@ from mailmgr.core.events import (
     MAIL_NORMALIZED,
     MAIL_PURGED,
     MAIL_TRIAGED,
+    THREAD_INTERPRETED,
     advance,
     cursor_of,
     fetch,
@@ -162,12 +163,14 @@ class OkfWriter:
         interpretation_exists: InterpretationExists = no_interpretation,
         *,
         cache_paths: bool = False,
+        thread_card_exists: InterpretationExists = no_interpretation,
     ) -> None:
         self.conn = conn
         self.root = root
         self.triage_state = triage_state
         self.blob_text = blob_text
         self.interpretation_exists = interpretation_exists
+        self.thread_card_exists = thread_card_exists
         self.blobs = BlobStore(root.parent / "blobs")
         self._mail_paths: dict[int, set[Path]] | None = None
         self._quoting: dict[int, set[int]] | None = None
@@ -518,6 +521,8 @@ class OkfWriter:
             *lines,
             "",
         ]
+        if self.thread_card_exists(self.conn, thread_id):
+            out += [f"[스레드 카드](../ai/threads/t-{thread_id:06d}.md)", ""]
         if t["derived_from_thread_id"] and self._thread_ref(t["derived_from_thread_id"]):
             out += [
                 f"원래 스레드: [t-{t['derived_from_thread_id']:06d}](t-{t['derived_from_thread_id']:06d}.md)",
@@ -805,7 +810,15 @@ class OkfRenderJob:
 
     kind = OKF_RENDER
     TYPES = frozenset(
-        {MAIL_NORMALIZED, MAIL_TRIAGED, MAIL_INTERPRETED, ATTACHMENT_TEXT_READY, COPY_CHANGED, MAIL_PURGED}
+        {
+            MAIL_NORMALIZED,
+            MAIL_TRIAGED,
+            MAIL_INTERPRETED,
+            THREAD_INTERPRETED,
+            ATTACHMENT_TEXT_READY,
+            COPY_CHANGED,
+            MAIL_PURGED,
+        }
     )
 
     def __init__(
@@ -815,12 +828,14 @@ class OkfRenderJob:
         blob_text: BlobLookup = no_blob_text,
         batch_size: int = 200,
         interpretation_exists: InterpretationExists = no_interpretation,
+        thread_card_exists: InterpretationExists = no_interpretation,
     ) -> None:
         self.root = okf_root
         self.triage_state = triage_state
         self.blob_text = blob_text
         self.batch_size = batch_size
         self.interpretation_exists = interpretation_exists
+        self.thread_card_exists = thread_card_exists
         self._writer: OkfWriter | None = None
         self._start_event = 0
         self._version: str | None = None
@@ -859,8 +874,16 @@ class OkfRenderJob:
                 self.blob_text,
                 self.interpretation_exists,
                 cache_paths=True,
+                thread_card_exists=self.thread_card_exists,
             )
         writer = self._writer
+        if not scoped:
+            for event in page.events:
+                if event.type == THREAD_INTERPRETED:
+                    tid = int(event.payload["thread_id"])
+                    if ctx.conn.execute("SELECT 1 FROM thread WHERE id=?", (tid,)).fetchone():
+                        writer._rendered_threads.pop(tid, None)
+                        writer.render_thread(tid)
         # 작업을 시작한 뒤 생긴 이벤트(작업 중 화면에서 바꾼 판정 등)는 이미 렌더한 메일이라도 다시 렌더한다.
         # 그 전 이벤트의 변경은 첫 렌더 때 이미 DB에 있었으므로 같은 작업 안에서 다시 렌더하지 않는다.
         late = [

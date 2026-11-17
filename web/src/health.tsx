@@ -14,6 +14,7 @@ const STAGE: Record<string, string> = {
   'attachments.office': 'Office 추출', 'interpretation.recent': '최근 해석',
   'attachments.lineage': '문서 계보',
   'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석',
+  'interpretation.thread_cards': '스레드 카드',
   'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인',
   'ingestion.pst_capture': 'PST 적재', 'app.pending_pst': '대기 PST 읽기', 'app.outlook_sync': 'Outlook 동기화',
   'ingestion.com_capture': 'Outlook 전체 읽기',

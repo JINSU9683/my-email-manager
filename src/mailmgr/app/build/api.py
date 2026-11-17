@@ -51,6 +51,7 @@ from mailmgr.features.ingestion.sources import unregister_source
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT
 from mailmgr.features.interpretation.service import FILES, MAILS
+from mailmgr.features.interpretation.thread_cards import CARDS
 
 T = TypeVar("T")
 
@@ -370,8 +371,8 @@ def stage_progress(
     for kind in PIPELINE:
         kinds = {kind}
         if kind == RECENT:
-            # 실패 재시도는 기존 파일·메일 해석 핸들러로 나누어 실행한다.
-            kinds.update((FILES, MAILS))
+            # 실패 재시도는 파일·스레드 카드·메일 해석 핸들러로 나누어 실행한다.
+            kinds.update((FILES, CARDS, MAILS))
         members = [r for r in rows if r["kind"] in kinds]
         current = [r for r in members if r["build_id"] == bid]
         states = [r["state"] for r in current]
@@ -1010,6 +1011,9 @@ def make_router(
             if ref.startswith("mail:") and ref[5:].isdigit():
                 got = store.writer.execute("SELECT subject FROM mail WHERE id=?", (int(ref[5:]),)).fetchone()
                 title = got[0] if got else None
+            elif ref.startswith("thread:") and ref[7:].isdigit():
+                got = store.writer.execute("SELECT title FROM thread WHERE id=?", (int(ref[7:]),)).fetchone()
+                title = got[0] if got else "제목 없는 스레드"
             elif ref.startswith("pst:"):
                 parts = ref.split(":")
                 src = store.writer.execute(
@@ -1050,8 +1054,8 @@ def make_router(
                 params = json.loads(step["params"])
                 params.update(retry_failed=True, retry_job_id=step["job_id"])
                 if step["kind"] == RECENT:
-                    # 합친 단계도 실패 재시도는 기존 두 핸들러로 처리하며 시간대를 무시한다.
-                    steps.extend((kind, params) for kind in (FILES, MAILS))
+                    # 합친 단계의 실패 재시도는 파일 → 카드 → 메일 순서이며 시간대를 무시한다.
+                    steps.extend((kind, params) for kind in (FILES, CARDS, MAILS))
                 else:
                     steps.append((step["kind"], params))
         if not steps:
