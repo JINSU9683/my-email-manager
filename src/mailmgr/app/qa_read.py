@@ -488,10 +488,14 @@ class QaReader:
             return None
         if relative.suffix != ".md" or "files" in relative.parts:
             return None
+        if tuple(p.casefold() for p in relative.parts[:2]) == ("ai", "threads"):
+            return None
         root = (self.data_dir / "okf").resolve()
         try:
             candidate = (root / relative).resolve()
             if not candidate.is_relative_to(root) or "files" in candidate.relative_to(root).parts:
+                return None
+            if tuple(p.casefold() for p in candidate.relative_to(root).parts[:2]) == ("ai", "threads"):
                 return None
             if (match := re.fullmatch(r"m-(\d+)(?:\.a\d+)?\.md", candidate.name)) and not self.rows(
                 [int(match[1])]

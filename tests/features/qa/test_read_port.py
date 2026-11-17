@@ -17,6 +17,18 @@ def reader(store: Store) -> QaReader:
     return QaReader(store.writer, store.data_dir, store.config)
 
 
+def test_okf_read_refuses_thread_card_documents(qa_store: Store) -> None:
+    root = qa_store.data_dir / "okf"
+    (root / "ai/threads").mkdir(parents=True)
+    (root / "ai/threads/t-000001.md").write_text("합성 카드 안내", encoding="utf-8")
+    (root / "ai/index.md").write_text("목록", encoding="utf-8")
+    port = reader(qa_store)
+    assert port.okf_read("ai/threads/t-000001.md") is None
+    assert port.okf_read("ai\\threads\\t-000001.md") is None
+    assert port.okf_read("ai/threads/index.md") is None
+    assert port.okf_read("ai/index.md") == "목록"
+
+
 @pytest.mark.parametrize(
     "query,expected",
     [

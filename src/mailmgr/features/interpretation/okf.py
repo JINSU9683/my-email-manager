@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
 from mailmgr.core.markdown.documents import clean, expose, label, write
 from mailmgr.core.store import BlobStore
 from mailmgr.features.interpretation.service import ELIGIBLE, MailState, mail_files
+from mailmgr.features.interpretation.thread_cards import stale_mails
 
 
 def _q(value: object) -> str:
@@ -140,6 +142,7 @@ class InterpretationWriter:
         write(self.root / rel, "\n".join(lines))
 
     def indexes(self) -> None:
+        ThreadCardWriter(self.conn, self.root, self.state).indexes()
         groups: dict[str, list[tuple[int, str, str, str]]] = {}
         for r in self.conn.execute(
             "SELECT m.id, m.subject, m.sent_at, i.summary FROM mail m"
@@ -184,8 +187,156 @@ class InterpretationWriter:
                     "",
                     "# 메일 해석 목록",
                     "",
+                    "- [스레드 카드](threads/index.md)",
                     *[f"- [{month}](mails/{month}/index.md)" for month in sorted(groups, reverse=True)],
                     "",
                 ]
             ),
         )
+
+
+class ThreadCardWriter:
+    """카드 표를 문서로 내보낸다. ai/index.md는 InterpretationWriter만 쓴다."""
+
+    def __init__(self, conn: sqlite3.Connection, root: Path, state: MailState) -> None:
+        self.conn, self.root, self.state = conn, root, state
+
+    @staticmethod
+    def relative(thread_id: int) -> str:
+        return f"ai/threads/t-{thread_id:06d}.md"
+
+    def _active(self, thread_id: int) -> bool:
+        return bool(
+            self.conn.execute(
+                "SELECT 1 FROM thread_card WHERE thread_id=? AND status='done'", (thread_id,)
+            ).fetchone()
+        ) and any(
+            self.state(self.conn, int(r[0])) == "indexed"
+            for r in self.conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (thread_id,))
+        )
+
+    def exists(self, thread_id: int) -> bool:
+        return self._active(thread_id) and (self.root / self.relative(thread_id)).is_file()
+
+    def prune(self) -> list[int]:
+        removed = []
+        for path in sorted(self.root.glob("ai/threads/t-*.md")):
+            match = re.fullmatch(r"t-(\d+)", path.stem)
+            if match and not self._active(int(match[1])):
+                path.unlink()
+                removed.append(int(match[1]))
+        return removed
+
+    def _mail_link(self, mid: int | None) -> str:
+        if mid is None:
+            return ""
+        row = self.conn.execute(
+            "SELECT COALESCE(sent_at,received_at,created_at) FROM mail WHERE id=?", (mid,)
+        ).fetchone()
+        return f"[m-{mid:06d}](../../mails/{row[0][:7]}/m-{mid:06d}.md)" if row else ""
+
+    def render(self, thread_id: int) -> None:
+        if not self._active(thread_id):
+            return
+        row = self.conn.execute(
+            "SELECT c.*,t.title FROM thread_card c JOIN thread t ON t.id=c.thread_id WHERE thread_id=?",
+            (thread_id,),
+        ).fetchone()
+        title = label(clean(row["title"] or "(제목 없음)"))
+
+        def text(value: object) -> str:
+            return label(clean(str(value)))
+
+        states = {"open": "미결", "resolved": "종결", "unknown": "불명"}
+        lines = [
+            "---",
+            "type: ThreadCard",
+            "layer: ai",
+            f"title: {_q(title)}",
+            f"description: {_q(text(row['summary']))}",
+            f"thread_id: {thread_id}",
+            f"thread: {_q(f'../../threads/t-{thread_id:06d}.md')}",
+            f"method: {row['method']}",
+            f"models: {_q([row['model']] if row['model'] else [])}",
+            f"format_version: {row['format']}",
+            f"truncated: {'true' if row['truncated'] else 'false'}",
+            f"dropped: {row['dropped']}",
+            "---",
+            "",
+            f"# {title}",
+            "",
+            text(row["summary"]),
+            "",
+            f"진행 상태: {states[row['state']]}",
+            "",
+        ]
+        if row["state_quote"]:
+            lines += [f"- 근거: {text(row['state_quote'])} · {self._mail_link(row['state_mail_id'])}", ""]
+        stale = stale_mails(self.conn, thread_id, self.state)
+        if stale:
+            lines += [f"카드 이후 새 메일 {stale}통", ""]
+        lines += ["## 메일별 한 줄", "", "| 메일 | 한 줄 | 역할 |", "|---|---|---|"]
+        lines += [
+            f"| {self._mail_link(int(r['mail_id']))} | {text(r['line'])} | {text(r['role'])} |"
+            for r in self.conn.execute(
+                "SELECT cm.* FROM thread_card_mail cm LEFT JOIN mail m ON m.id=cm.mail_id"
+                " WHERE cm.thread_id=? ORDER BY COALESCE(m.sent_at,m.received_at,m.created_at),cm.mail_id",
+                (thread_id,),
+            )
+        ]
+        lines += [""]
+        for kind, heading in (
+            ("decision", "결정"),
+            ("change", "변경"),
+            ("result", "결과"),
+            ("action", "액션 아이템"),
+        ):
+            items = self.conn.execute(
+                "SELECT * FROM thread_card_item WHERE thread_id=? AND kind=? ORDER BY seq", (thread_id, kind)
+            ).fetchall()
+            if not items:
+                continue
+            lines += [f"## {heading}", ""]
+            for item in items:
+                lines += [
+                    f"- {text(item['text'])} · {self._mail_link(item['mail_id'])}",
+                    f"  - 근거: {text(item['quote'])}",
+                ]
+                if kind == "action":
+                    lines += [
+                        f"  - 담당: {text(item['owner']) or '불명'}, 기한: {text(item['due']) or '불명'},"
+                        f" 상태: {text(item['item_state'])}"
+                    ]
+                    if item["state_quote"]:
+                        lines += [
+                            f"  - 상태 근거: {text(item['state_quote'])}"
+                            f" · {self._mail_link(item['state_mail_id'])}"
+                        ]
+            lines += [""]
+        write(self.root / self.relative(thread_id), "\n".join(lines))
+
+    def indexes(self) -> None:
+        rows = [
+            r
+            for r in self.conn.execute(
+                "SELECT c.thread_id,t.title,c.summary FROM thread_card c JOIN thread t ON t.id=c.thread_id"
+                " WHERE c.status='done' ORDER BY c.thread_id"
+            )
+            if self.exists(int(r[0]))
+        ]
+        lines = [
+            "---",
+            "type: Index",
+            'title: "스레드 카드 목록"',
+            f"description: {_q(f'스레드 카드 {len(rows)}개')}",
+            "---",
+            "",
+            "# 스레드 카드 목록",
+            "",
+        ]
+        lines += [
+            f"- [t-{r['thread_id']:06d} {label(clean(r['title'] or '(제목 없음)'))}]"
+            f"(t-{r['thread_id']:06d}.md) · {label(clean(r['summary']))}"
+            for r in rows
+        ]
+        write(self.root / "ai/threads/index.md", "\n".join([*lines, ""]))

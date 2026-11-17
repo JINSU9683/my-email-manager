@@ -415,6 +415,9 @@ class ThreadCardsJob:
             return self._run_batch(ctx, cursor)
 
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        from mailmgr.features.interpretation.okf import InterpretationWriter, ThreadCardWriter
+
+        writer = ThreadCardWriter(ctx.conn, self.root, self.mail_state)
         seen = list(cursor or [])
         retry = bool(ctx.params.get("retry_failed"))
         if self._pending is None:
@@ -444,6 +447,7 @@ class ThreadCardsJob:
                     ctx.conn.execute("DELETE FROM thread_card WHERE thread_id=? AND status='failed'", (tid,))
                     ctx.conn.execute("UPDATE thread_card SET failed_hash=NULL WHERE thread_id=?", (tid,))
                 self.maker.process_item(ctx, value)
+                writer.render(tid)
         except NeedsPreparation:
             preparing = True
             raise
@@ -451,4 +455,14 @@ class ThreadCardsJob:
             if not preparing and items and self.release and self.maker.gateway:
                 self.release(ctx.conn, THREAD_STAGE)
         self._pending = self._pending[len(items) :]
+        if not self._pending:
+            for tid in writer.prune():
+                publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+            for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done'"):
+                tid = int(row[0])
+                if not writer.exists(tid):
+                    writer.render(tid)
+                    if writer.exists(tid):
+                        publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+            InterpretationWriter(ctx.conn, self.root, self.mail_state).indexes()
         return BatchResult([*seen, *items], len(items), not self._pending, remaining=len(self._pending))

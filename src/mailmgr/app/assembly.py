@@ -43,6 +43,7 @@ from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.read import MailReader
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.interpretation.adapters.ollama import unload, unload_all
+from mailmgr.features.interpretation.okf import ThreadCardWriter
 from mailmgr.features.interpretation.recent import RECENT, RecentJob
 from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
 from mailmgr.features.interpretation.service import (
@@ -186,6 +187,11 @@ def interpretation_exists(conn: sqlite3.Connection, mid: int) -> bool:
     return (data_dir / f"okf/ai/mails/{row['date'][:7]}/m-{mid:06d}.md").is_file()
 
 
+def thread_card_exists(conn: sqlite3.Connection, thread_id: int) -> bool:
+    data_dir = Path(conn.execute("PRAGMA database_list").fetchone()["file"]).parent
+    return ThreadCardWriter(conn, data_dir / "okf", current_state).exists(thread_id)
+
+
 def release_model(conn: sqlite3.Connection, stage: str, config: ConfigStore | None = None) -> None:
     """단계의 모델이 로컬 Ollama에 있으면 GPU에서 내린다(`keep_alive: 0`)."""
     st = load_stage(config or default_config_store(), stage)
@@ -324,6 +330,7 @@ def handlers(
             triage_state=current_state,
             blob_text=okf_blob_text,
             interpretation_exists=interpretation_exists,
+            thread_card_exists=thread_card_exists,
             batch_size=1,
         ),
         INDEX: IndexJob(embedding, current_state, pin_embedding, lease, batch_size=1),

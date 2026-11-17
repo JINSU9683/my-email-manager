@@ -18,7 +18,7 @@ from mailmgr.core.store import BlobStore
 from mailmgr.features.interpretation.domain.rules import summary_rule
 from mailmgr.features.interpretation.domain.thread_card import rule_card
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
-from mailmgr.features.interpretation.okf import InterpretationWriter
+from mailmgr.features.interpretation.okf import InterpretationWriter, ThreadCardWriter
 from mailmgr.features.interpretation.service import (
     ELIGIBLE,
     MAIL_STAGE,
@@ -279,6 +279,7 @@ class RecentJob:
                             break
                         attempted_card = True
                         self.cards.process_item(ctx, card_value)
+                        ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state).render(work.key)
                         card_count += 1
                         next_work[index] = replace(next_work[index], check_card=False)
                         if self.batch_size == 1:
@@ -341,5 +342,14 @@ class RecentJob:
                 for m in ctx.conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (tid,))
             ):
                 ctx.conn.execute("DELETE FROM thread_card WHERE thread_id=?", (tid,))
+                publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+        cards = ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state)
+        for tid in cards.prune():
+            publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done'"):
+            tid = int(row[0])
+            missing = not cards.exists(tid)
+            cards.render(tid)
+            if missing and cards.exists(tid):
                 publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
         writer.indexes()
