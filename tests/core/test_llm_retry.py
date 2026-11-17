@@ -10,6 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_ollama import ChatOllama
+from ollama import ResponseError
 
 from mailmgr.app.assembly import LOCAL_ENDPOINT, open_store
 from mailmgr.core.config import default_config_store
@@ -119,6 +120,60 @@ def _down(exc: Exception) -> GenericFakeChatModel:
             raise exc
 
     return Down(messages=iter([]))
+
+
+@pytest.mark.parametrize("retries", [0, 2, 4])
+def test_token_repeat_limit_500_is_item_failure_not_unavailable(tmp_path: Path, retries: int) -> None:
+    detail = "prediction aborted, token repeat limit reached: secret mail"
+    exc = ResponseError(detail, status_code=500)
+    store = open_store(tmp_path)
+    try:
+        config = default_config_store()
+        save_stage(config, replace(load_stage(config, "triage"), retries=retries))
+        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(exc))
+        result = gw.invoke(store.writer, "triage", [HumanMessage("secret mail")], DataClass.COMPANY_MAIL)
+        assert (result.status, result.attempts, result.text) == ("failed", retries + 1, "")
+        rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("failed", "ResponseError", attempt) for attempt in range(1, retries + 2)
+        ]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("code", [500, 502, 503])
+def test_other_500_still_unavailable(tmp_path: Path, code: int) -> None:
+    store = open_store(tmp_path)
+    try:
+        gw = LlmGateway(
+            MemoryCredentialStore(),
+            tmp_path / "logs",
+            lambda ep, st, key: _down(ResponseError("internal server error: secret", status_code=code)),
+        )
+        with pytest.raises(LlmUnavailable):
+            gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+        rows = store.writer.execute("SELECT status, error, attempt FROM ai_run").fetchall()
+        assert [tuple(row) for row in rows] == [("failed", "ResponseError", 1)]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("prediction aborted, token repeat limit reached", True),
+        ("Prediction Aborted, TOKEN REPEAT LIMIT Reached (status code: 500)", True),
+        ("ToKeN RePeAt LiMiT", True),
+        ("internal server error", False),
+        ("rate limit reached", False),
+        ("maximum context length exceeded", False),
+        ("", False),
+    ],
+)
+def test_input_aborted_matches_case_insensitive(message: str, expected: bool) -> None:
+    from mailmgr.core.llm.gateway import input_aborted
+
+    assert input_aborted(message) is expected
 
 
 @pytest.mark.parametrize(

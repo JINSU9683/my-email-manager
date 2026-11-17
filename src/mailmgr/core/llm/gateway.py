@@ -112,6 +112,7 @@ _OVERFLOW_WORDS = re.compile(
     r"|too many tokens|prompt is too long",
     re.I,
 )
+_INPUT_ABORTED_WORDS = ("token repeat limit",)
 
 
 def context_overflow(detail: str) -> tuple[int, int] | None:
@@ -122,6 +123,12 @@ def context_overflow(detail: str) -> tuple[int, int] | None:
             a, b = int(m.group(1)), int(m.group(2))
             return (b, a) if limit_first else (a, b)
     return (0, 0) if _OVERFLOW_WORDS.search(detail) else None
+
+
+def input_aborted(message: str) -> bool:
+    """서버가 입력 탓에 생성을 끊었다고 알리는 오류인가. 문구는 기록하지 않고 분류에만 쓴다."""
+    detail = message.casefold()
+    return any(word in detail for word in _INPUT_ABORTED_WORDS)
 
 
 def _is_local_ollama(ep: Endpoint) -> bool:
@@ -185,6 +192,8 @@ def _unavailable(exc: Exception) -> bool:
         return True
     code = getattr(exc, "status_code", None)
     code = code if isinstance(code, int) else http_status(exc)
+    if isinstance(code, int) and 500 <= code < 600 and input_aborted(str(exc)):
+        return False
     if isinstance(code, int) and (code >= 500 or code in _RETRY_LATER_CODES or code < 0):
         return True
     name = type(exc).__name__
