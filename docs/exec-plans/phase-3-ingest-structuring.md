@@ -766,9 +766,9 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **단계**
 
-- [ ] 채점 함수 시험 작성 후 실패 확인 → 구현
-- [ ] 옵트인 측정 시험과 형식 검사
-- [ ] 검증 명령 통과 후 커밋
+- [x] 채점 함수 시험 작성 후 실패 확인 → 구현
+- [x] 옵트인 측정 시험과 형식 검사
+- [x] 검증 명령 통과 후 커밋
 
 **시험**: `test_match_items_requires_same_mail_and_noun_overlap`, `test_precision_recall_with_empty_sides`, `test_state_confusion_counts`, `test_answer_coverage_separates_citable_and_guidance_text`, `test_load_gold_rejects_unknown_role_or_state`. 샘플이 있을 때만: `test_gold_files_well_formed`(정답 카드 30개, 진행 상태 93개, 계보의 해시가 정답 문서 목록에 있음, 새 유형 문항이 유형별 10개).
 
@@ -1032,3 +1032,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-17: **T9 병합**(A `330f267`, B `dc96e51`, C `db74dd0`). 허용 범위 확장: `web/src/llm-settings.tsx`의 단계 이름표 한 항목(화면 단계 이름은 서버의 `STAGE_LABELS`와 따로 정한다). 옛 기본값 저장 행 승격은 `core.llm` 마이그레이션 9와 `load_stage`(`image_summary`·`mail_interpretation`). `assemble`의 축소 순서: 가운데 메일 200자 → 첫 메일 1,000자 → 오래된 가운데 메일 생략. 워커 환경에 web 도구가 없어 조정자가 web lint·typecheck·build와 전체 pytest·ruff·lint-imports·mypy를 통합 브랜치에서 돌려 통과를 확인했다.
 - 2026-11-17: **T10 작업 전 문서**: `SECURITY.md`(카드 삭제, 저장된 프롬프트 주입, 스레드 단위 전송), `data-model-design.md`(카드 표 셋, 완전 삭제 때 카드 삭제), `attachments-design.md`(스레드 단위 고르기, 파일 → 카드 → 메일 순서, 다시 시도 순서), `module-structure-design.md`(`thread.interpreted`), `mail-markdown-design.md`(스레드 카드 문서와 스레드 문서의 링크), `initial-build-design.md`(실패 재시도에 스레드 카드), `agent-qa-design.md`(`okf_read`가 카드 문서를 거절).
 - 2026-11-18: **T10 병합**(작업 7개 커밋, 마지막 `17c4bd5`). codex 사용 한도로 한 번 멈췄다가(00:06~00:40) 같은 워커로 이어 했다. 해석 마이그레이션 4(카드 표 셋, `event` 표 `AFTER INSERT` 삭제 트리거 `interpretation_purge_thread_card`). `RecentJob` 커서 `after_thread=[시각, 스레드 번호]`, 끝난 스레드까지만 전진. 기존 해석 시험은 고치지 않았고 `test_interpretation_window_api.py`의 재시도 시험을 계획 이름으로 바꿔 파일·카드·메일 세 단계를 보게 했다. `service.py`(메일 해석·첨부 설명)를 바꾸지 않아 새벽 생각 모드 측정에 영향이 없으므로 새벽 전에 병합했다. 통합 브랜치에서 전체 pytest·ruff·lint-imports·mypy·web 통과, 옵트인 로컬 모델 시험 2개(`MAILMGR_TEST_LLM=1`, `gemma4:e4b`) 통과.
+- 2026-11-18: **T11 병합**(작업 `db34c9c`). 명사 Jaccard는 검색 `KiwiTokenizer`의 NNG·NNP 표면형 집합으로 재고, 근거 메일이 같고 0.3 이상인 쌍의 최대 일대일 맞춤으로 센다. 옵트인 환경 변수: `MAILMGR_CARD_EVAL`(데이터 폴더), `MAILMGR_CARD_EVAL_SAMPLE`(배포본 폴더), `MAILMGR_CARD_EVAL_QA`, `MAILMGR_CARD_EVAL_ADJUST`(`{"version":1,"decision":{스레드코드:맞은 수},"change":{…}}`), `MAILMGR_CARD_EVAL_RESULT`. 조정자가 샘플로 `test_gold_files_well_formed`를 돌려 실패를 찾았다: 정답 카드 30개 중 24개에 `note`가 없는데 워커 명세에 필수처럼 적었다. `card_scoring.load_gold`에서 `note`를 선택으로 고쳐 통과(정답 카드 30, 진행 상태 93, 계보 해시가 배포본 첨부 목록에 있음, 새 유형 10·10).

@@ -52,7 +52,8 @@ def load_gold(path: Path) -> Gold:
             if not _text(thread) or thread in seen or card["state"] != states.get(thread):
                 raise ValueError
             seen.add(thread)
-            if type(card["hard"]) is not bool or not isinstance(card["note"], str):
+            # note는 일부 카드에만 있다(배포본 30개 중 6개). 없으면 빈 메모로 본다.
+            if type(card["hard"]) is not bool or not isinstance(card.get("note", ""), str):
                 raise ValueError
             roles = card["roles"]
             if not isinstance(roles, dict) or not roles:
