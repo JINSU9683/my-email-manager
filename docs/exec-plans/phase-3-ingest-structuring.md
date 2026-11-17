@@ -177,11 +177,11 @@ T8·T12의 사용자 결정으로 생기는 작은 작업도 같은 규칙을 �
 
 **단계**
 
-- [ ] 시험 작성 후 실패 확인
-- [ ] `aggregate`와 `outcomes`
-- [ ] `load_questions`의 여러 파일, 호출하는 곳 두 군데 수정
-- [ ] CLI `--repeat`, 실행별 보고서와 집계 파일, 재개, 출력
-- [ ] 검증 명령 통과 후 커밋
+- [x] 시험 작성 후 실패 확인
+- [x] `aggregate`와 `outcomes`
+- [x] `load_questions`의 여러 파일, 호출하는 곳 두 군데 수정
+- [x] CLI `--repeat`, 실행별 보고서와 집계 파일, 재개, 출력
+- [x] 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -227,12 +227,12 @@ def test_aggregate_reports_mean_min_max_and_per_question_counts():
 
 **단계**
 
-- [ ] 시험 작성 후 실패 확인
-- [ ] 지표 함수와 `metrics`
-- [ ] 마이그레이션, `run_evaluation`·`recent_results`
-- [ ] CLI `search eval`
-- [ ] 규모 시험(옵트인)
-- [ ] 검증 명령 통과 후 커밋
+- [x] 시험 작성 후 실패 확인
+- [x] 지표 함수와 `metrics`
+- [x] 마이그레이션, `run_evaluation`·`recent_results`
+- [x] CLI `search eval`
+- [x] 규모 시험(옵트인, 작성만. 실제 실행은 T4)
+- [x] 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -260,17 +260,17 @@ def test_all_recall_and_coverage():
 
 선행: 없음. 조정자가 만들고 사용자가 검토한다(확인 지점 2). 모두 샘플 배포본 폴더에 두고 커밋하지 않는다.
 
-- [ ] `subset_hard32.json`: 설계 문서에 적힌 32개 번호를 샘플 QA에서 뽑는다(같은 형식).
-- [ ] `ext_qa_v1.json`: 새 유형 20문항. 샘플 QA와 같은 형식(`id`, `type`, `question`, `answer`, `must_contain`, `evidence[].message_id`)이다. 번호는 `EXT-RC-01`~`10`(`reply_context`), `EXT-TS-01`~`10`(`thread_state`)이다.
+- [x] `subset_hard32.json`: 설계 문서에 적힌 32개 번호를 샘플 QA에서 뽑는다(같은 형식).
+- [x] `ext_qa_v1.json`: 새 유형 20문항. 샘플 QA와 같은 형식(`id`, `type`, `question`, `answer`, `must_contain`, `evidence[].message_id`)이다. 번호는 `EXT-RC-01`~`10`(`reply_context`), `EXT-TS-01`~`10`(`thread_state`)이다.
   - `reply_context`: 새 본문만으로는 답할 수 없고 회신 대상 메일을 알아야 답이 되는 회신에서 고른다. 근거에 회신과 회신 대상 메일을 모두 적는다.
   - `thread_state`: 미결 스레드 3개를 포함한다. 건이 끝났는지, 남은 요청이 무엇인지를 묻는다.
   - `must_contain`은 원문에 있는 낱말로 적는다.
-- [ ] `thread_cards_gold_v1.json`: `{"version": 1, "cards": [...], "states": {...}}`.
+- [x] `thread_cards_gold_v1.json`: `{"version": 1, "cards": [...], "states": {...}}`.
   - `cards`(30개): `thread`(정답 자료의 스레드 번호), `state`(`open`·`resolved`), `roles`(`{메시지 번호: 역할}`), `decisions`·`changes`(`[{"text", "message_id"}]`), `action_items`(`[{"text", "owner", "due", "message_id", "state"}]`), `hard`(조정자가 판단이 어려웠던 카드 표시).
   - 고르는 법: 미결 3개 전부, 5통 이상 스레드 10개, 고정 문항 중 한 스레드 안에서 잇는 문항의 스레드, 나머지는 무작위(시드 1).
   - `states`: 정답 자료의 93개 스레드 전부의 진행 상태(`{스레드 번호: "open" | "resolved"}`).
   - 결과 항목(`results`)의 정답은 만들지 않는다(설계).
-- [ ] `lineage_gold_v1.json`: `{"version": 1, "families": [{"name", "versions": [sha256, ...]}]}`. 정답 문서 목록(67개)에서 판이 2개 이상인 묶음만, 오래된 판부터 적는다.
+- [x] `lineage_gold_v1.json`: `{"version": 1, "families": [{"name", "versions": [sha256, ...]}]}`. 정답 문서 목록(67개)에서 판이 2개 이상인 묶음만, 오래된 판부터 적는다.
 - [ ] 사용자 검토: 문항 20개 전부, 정답 카드는 미결 3개와 `hard` 표시 카드를 먼저 보고 나머지는 표본으로 본다. 검토 뒤 고정한다.
 
 **수용 기준**: 문항 파일 둘은 `load_qa_file`로 읽힌다(T4의 실행이 확인한다). 계보 정답은 T5의 샘플 시험이, 정답 카드는 T11의 형식 검사 시험(`test_gold_files_well_formed`)이 읽는다.
@@ -926,3 +926,6 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
   - 설계 문서에 되돌려 적은 것: 스레드 계층 색인은 이벤트 구독이 아니라 색인 실행마다 카드 표와 맞춘다(색인 작업의 완료 기록이 메일 단위다). 질문 에이전트의 문서 읽기는 스레드 카드 문서를 거절한다. 삭제 뒤 문서 파일은 다음 해석 실행에서 정리한다. 등재 메일이 모두 없어진 스레드의 카드는 지운다.
 - 2026-11-16: 사용자 결정. 최종 시스템의 평가 기준 모델을 `nvidia/nemotron-3.5-super-vl`(회사 PC의 사내 API와 같은 모델)로 바꿨다. 개발 중 측정과 단계 통과 판정은 로컬 `gemma4:e4b`로 계속 한다. 기준 모델은 T4의 기준선과 T18의 최종 판정에서만 수동으로 돌린다. 채점은 로컬로 고정한다. 측정 규칙, T4, T18, 설계 문서의 "제약"·"단계 0"·"단계 3"·"검증 기준"을 고쳤다.
 - 2026-11-17: 사용자 지시로 구현 시작(워커: codex `gpt-6.1-sol`, effort high). 물결 1의 작업 전 문서(T1, T2)를 고쳤다: `agent-qa-spec.md`·`agent-qa-design.md`(반복 실행, 여러 문항 파일, 집계), `search-spec.md`·`search-design.md`(근거를 모두 찾는 지표, `search eval`), `data-model-design.md`(`search_eval_run.extra`). T1·T2 워커를 시작했다.
+- 2026-11-17: T3 초안을 샘플 배포본 폴더에 만들었다(커밋하지 않음). `subset_hard32.json` 32문항. `lineage_gold_v1.json` 6묶음 13판(판 표시 v1~v3로 이어진 문서만. 주차만 다른 시험 현황 W12~W18은 다른 문서로 봤다). `thread_cards_gold_v1.json` 카드 30개(미결 3, 5통 이상 무작위 10, 고정 문항 중 한 스레드 안에서 잇는 문항의 스레드 C04·C06·P02, 나머지는 2통 이상·소음 아닌 스레드에서 시드 1)와 진행 상태 93개. 판단이 어려운 카드 6개에 `hard`와 메모를 달았다(S02는 액션 아이템이 7개라 모델 출력 한도 4개를 넘는다). `ext_qa_v1.json` 20문항: 회신 문항은 근거 첫 메일이 회신이고 둘째가 그 회신 대상이며, 회신 새 본문만으로는 `must_contain`이 다 나오지 않음을 스크립트로 확인했다. 모든 `must_contain`이 근거 메일 새 본문에 글자 그대로 있다. 사용자 검토 대기(확인 지점 2).
+- 2026-11-17: T1 병합(`682e4ab`, 작업 커밋 `2598fcf`, codex). 워커 검증: 관련 시험 82 통과·1 건너뜀, 전체 1606 통과·144 건너뜀, ruff·format·lint-imports·mypy 통과. 조정자가 병합 뒤 관련 시험을 다시 돌려 통과를 확인했다. 검토에서 본 작은 점: `--repeat`와 `--resume`을 함께 쓰면 이미 끝난 실행도 `qa_eval_run`에 행을 한 번 더 남긴다(모델은 다시 부르지 않는다). 측정 집계는 `R.repeat.json`을 쓰므로 그대로 두었다.
+- 2026-11-17: T2 병합(`1a63fe3`, 작업 커밋 `eb71955`, codex). 워커가 기존 시험 두 파일(`test_grams.py`, `test_index.py`)의 마이그레이션 기대 목록에 검색 8을 더하는 것을 물어 와 그 최소 수정만 허용했다. T1·T2를 합친 통합 브랜치에서 조정자가 전체 검증을 다시 돌렸다: pytest 1662 통과·104 건너뜀, ruff·format·lint-imports(3계약 유지)·mypy 통과. 작업 트리에 커밋하지 않은 429 재시도 변경(사용자가 보류)이 있는 상태로 돌렸다. 규모 시험은 환경 변수 없이 건너뜀만 확인했고 실제 실행은 T4에서 한다. 물결 1의 워커 작업(T1, T2)이 끝났다.
