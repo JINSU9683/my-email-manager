@@ -18,6 +18,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
@@ -253,7 +254,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import build_judge, build_runner
+    from mailmgr.app.qa import build_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -283,7 +284,19 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 conn.close()
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
-            cleanup.callback(runtime.close)
+            runtime_closed = False
+
+            def close_runtime() -> None:
+                nonlocal runtime_closed
+                if not runtime_closed:
+                    runtime_closed = True
+                    runtime.close()
+
+            def before_judge() -> None:
+                close_runtime()
+                release_qa_models(store)
+
+            cleanup.callback(close_runtime)
             # 서버처럼 검색 모델을 미리 불러 둔다. 그러지 않으면 문항마다 의미 검색 준비를
             # 기다리다 키워드 검색만으로 답해 측정값이 실제 사용과 달라진다.
             runtime.start_warmup()
@@ -296,58 +309,83 @@ def _qa_eval(args: argparse.Namespace) -> int:
             cleanup.callback(runner.close)
             results = []
             judge = build_judge(settings.data_dir, store.config, runtime.lease)
+            batches: list[evaluation.AnswerBatch] = []
+
+            def save_result(result: dict[str, Any], index: int) -> None:
+                result.setdefault("settings", {}).update(
+                    sample=args.sample, seed=args.seed, repeat={"index": index, "of": args.repeat}
+                )
+                with store.batch() as write:
+                    persistence.save_eval(write, result)
+                results.append(result)
+
+                def percentage(value: float | None) -> str:
+                    return "해당 없음" if value is None else f"{value:.1%}"
+
+                print(
+                    f"평가 {result['questions']}문항 · "
+                    f"출처 정확도 {percentage(result['citation_accuracy'])} · "
+                    f"모름 비율 {percentage(result['unknown_rate'])} · "
+                    f"평균 시간 {result['avg_seconds']:.2f}초"
+                )
+                judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
+                print(
+                    f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
+                    f"답변 정확 {percentage(result['answer_accuracy'])} · "
+                    f"모름 정확 {percentage(result['unknown_accuracy'])} · "
+                    f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
+                    f"다시 검색 초과 {result['research_over_two']}건"
+                )
+                print(
+                    f"최대 시간 {result['max_seconds']:.2f}초 · "
+                    f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
+                    f"실패 {result['failed']}문항"
+                )
+                print(
+                    f"토큰 입력 {result['input_tokens']:,} · "
+                    f"캐시 입력 {result['cached_input_tokens']:,} · "
+                    f"출력 {result['output_tokens']:,}"
+                )
+
             try:
                 with runner.reserve_evaluation():
-                    for index in range(1, args.repeat + 1):
-                        report = args.report
-                        if report is not None and args.repeat > 1:
-                            report = report.with_name(f"{report.stem}.r{index}{report.suffix}")
+                    if args.repeat == 1:
                         result = evaluation.evaluate(
                             questions,
                             runner.run_once,
                             seed=args.seed,
-                            report=report,
+                            report=args.report,
                             resume=args.resume,
                             judge=judge,
+                            before_judge=before_judge,
                         )
-                        result.setdefault("settings", {}).update(
-                            sample=args.sample, seed=args.seed, repeat={"index": index, "of": args.repeat}
-                        )
-                        with store.batch() as write:
-                            persistence.save_eval(write, result)
-                        results.append(result)
-
-                        def percentage(value: float | None) -> str:
-                            return "해당 없음" if value is None else f"{value:.1%}"
-
-                        print(
-                            f"평가 {result['questions']}문항 · "
-                            f"출처 정확도 {percentage(result['citation_accuracy'])} · "
-                            f"모름 비율 {percentage(result['unknown_rate'])} · "
-                            f"평균 시간 {result['avg_seconds']:.2f}초"
-                        )
-                        judge_failed = (
-                            f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
-                        )
-                        print(
-                            f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
-                            f"답변 정확 {percentage(result['answer_accuracy'])} · "
-                            f"모름 정확 {percentage(result['unknown_accuracy'])} · "
-                            f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
-                            f"다시 검색 초과 {result['research_over_two']}건"
-                        )
-                        print(
-                            f"최대 시간 {result['max_seconds']:.2f}초 · "
-                            f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
-                            f"실패 {result['failed']}문항"
-                        )
-                        print(
-                            f"토큰 입력 {result['input_tokens']:,} · "
-                            f"캐시 입력 {result['cached_input_tokens']:,} · "
-                            f"출력 {result['output_tokens']:,}"
-                        )
+                        save_result(result, 1)
+                    else:
+                        for index in range(1, args.repeat + 1):
+                            report = args.report
+                            if report is not None:
+                                report = report.with_name(f"{report.stem}.r{index}{report.suffix}")
+                            batches.append(
+                                evaluation.answer_all(
+                                    questions,
+                                    runner.run_once,
+                                    seed=args.seed,
+                                    report=report,
+                                    resume=args.resume,
+                                )
+                            )
+                        before_judge()
+                        for index, batch in enumerate(batches, 1):
+                            evaluation.judge_pending_rows(batch, judge)
+                            save_result(evaluation.finish(batch), index)
             except KeyboardInterrupt:
                 runner.stop_evaluation()
+                # 채점이 필요 없는 완료 실행은 이전처럼 중지 후에도 저장한다.
+                for index, batch in enumerate(batches, 1):
+                    if index > len(results) and not any(
+                        row["score"].get("judge_pending") for row in batch.rows.values()
+                    ):
+                        save_result(evaluation.finish(batch), index)
                 print("답변 평가를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr)
                 return 130
             if args.repeat > 1:
