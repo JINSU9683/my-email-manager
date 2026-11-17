@@ -133,6 +133,7 @@ T13과 T14는 `features/search/service.py`를 함께 고친다(T13은 관계 문
 
 | 작업 | 문서 |
 |---|---|
+| T1b | `agent-qa-design.md`(답변과 채점을 나눠 돈다) |
 | T1, T2 | `agent-qa-spec.md`·`agent-qa-design.md`(평가 반복 실행, 여러 문항 파일), `search-spec.md`·`search-design.md`(새 지표, `search eval`), `data-model-design.md`(`search_eval_run.extra`) |
 | T5 | `data-model-design.md`(계보 표), `attachments-design.md`(문서 계보 작업), `initial-build-design.md`·`schedule-design.md`(적재 순서에 문서 계보 단계. 명세의 단계 나열도 그때 확인해 맞춘다) |
 | T6 | `agent-qa-spec.md`·`agent-qa-design.md`(`find_attachment` 출력과 판 표시) |
@@ -204,6 +205,43 @@ def test_aggregate_reports_mean_min_max_and_per_question_counts():
 - `test_repeat_one_behaves_as_before`
 
 **수용 기준**: `--repeat` 없이 부르는 기존 시험이 그대로 통과한다. 집계 파일에는 문항 번호와 숫자만 있다.
+
+**검증**: `uv run pytest tests/features/qa/test_evaluation.py tests/test_qa_eval_cli.py tests/test_qa_api.py`와 전체 검증 명령.
+
+## T1b. 답변 평가: 답변과 채점 나누기
+
+선행: T1. T4 도중 생긴 작업이다(2026-11-17 사용자 결정). 설계: [질문 탭 설계](../design-docs/agent-qa-design.md)의 "답변 평가"의 "답변과 채점을 나눠 돈다".
+
+**파일**: 고침 `src/mailmgr/features/qa/evaluation.py`, `src/mailmgr/app/cli.py`(`qa eval`), `src/mailmgr/app/qa_eval_api.py`, `src/mailmgr/app/qa.py`(필요할 때만), `tests/features/qa/test_evaluation.py`, `tests/test_qa_eval_cli.py`, `tests/test_qa_api.py`.
+
+**내놓는 것**
+
+- `evaluation`을 세 단계로 나눈다: 답변(`answer_all`: 보고서 줄을 만들고 모델 채점이 필요한 줄은 `score.judge_pending = True`, `judged_correct = None`), 채점(`judge_pending_rows`: 대기 줄만 채점하고 보고서를 임시 파일로 다시 쓴 뒤 바꿔치기), 마무리(`finish`: 지금 `evaluate`의 반환값과 같은 모양, `outcomes` 포함). 이름은 워커가 정해도 되지만 아래 시험이 이 세 단계를 각각 부를 수 있어야 한다.
+- `evaluate(...)`는 세 단계를 차례로 부르고, 답변 단계 뒤에 `before_judge: Callable[[], None]`(기본 아무것도 안 함)을 부른다. 반환값·저장 모양은 그대로다.
+- CLI `qa eval`: N번의 답변 단계를 모두 마친 뒤 `before_judge`를 한 번 부르고 N번 분량을 채점한다. 그다음 실행마다 `qa_eval_run` 저장, 요약 출력, `--repeat` 2 이상이면 집계. `before_judge`는 검색 런타임을 닫고(임베딩 해제) 로컬 Ollama의 `qa_*` 단계 모델을 내린다(`release_model`). 채점 모델과 이름이 같아도 내린다.
+- 설정 화면 API도 `before_judge`로 같은 순서를 쓴다. 다만 서버의 검색 런타임은 닫지 않는다(서버가 계속 쓴다). 로컬 Ollama의 `qa_*` 단계 모델만 내린다.
+- 중지(Ctrl+C, 화면의 중지)는 어느 단계에서든 끝난 줄을 남긴다. 재개는 답이 있는 줄을 다시 답하지 않고, 대기 줄만 채점한다.
+- 기존 보고서(`judge_pending` 키가 없는 줄)는 지금처럼 읽는다.
+
+**단계**
+
+- [ ] 시험 작성 후 실패 확인
+- [ ] 세 단계 분리와 `before_judge`
+- [ ] CLI(반복 포함)와 설정 화면 API
+- [ ] 검증 명령 통과 후 커밋
+
+**시험**
+
+- `test_answer_phase_marks_pending_and_calls_no_judge`: 답변 단계에서 채점 함수 호출 0회, 문자열 일치·빈 답·실패 문항은 바로 정해진다
+- `test_before_judge_runs_once_between_answer_and_judge_phases`: 호출 순서가 답변 → `before_judge` → 채점
+- `test_repeat_answers_all_runs_before_any_judging`: `--repeat 3`에서 모든 실행의 답변이 첫 채점보다 먼저다. `before_judge`는 한 번
+- `test_judge_phase_rewrites_report_with_judgements`: 보고서 줄의 `judged_correct`가 채워지고 `judge_pending`이 사라진다
+- `test_resume_after_stop_in_judge_phase_does_not_answer_again`: 답변 호출 0회, 남은 대기 줄만 채점
+- `test_old_report_without_pending_key_still_resumes`
+- `test_api_evaluation_releases_qa_models_but_keeps_search_runtime`
+- `test_cli_before_judge_closes_runtime_and_unloads_qa_models`(가짜로 확인)
+
+**수용 기준**: 기존 평가 시험이 그대로 통과한다(반환값·저장 모양 불변). 같은 가짜 입력에서 나뉜 실행과 지금 실행의 지표가 같다.
 
 **검증**: `uv run pytest tests/features/qa/test_evaluation.py tests/test_qa_eval_cli.py tests/test_qa_api.py`와 전체 검증 명령.
 
@@ -929,3 +967,5 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-17: T3 초안을 샘플 배포본 폴더에 만들었다(커밋하지 않음). `subset_hard32.json` 32문항. `lineage_gold_v1.json` 6묶음 13판(판 표시 v1~v3로 이어진 문서만. 주차만 다른 시험 현황 W12~W18은 다른 문서로 봤다). `thread_cards_gold_v1.json` 카드 30개(미결 3, 5통 이상 무작위 10, 고정 문항 중 한 스레드 안에서 잇는 문항의 스레드 C04·C06·P02, 나머지는 2통 이상·소음 아닌 스레드에서 시드 1)와 진행 상태 93개. 판단이 어려운 카드 6개에 `hard`와 메모를 달았다(S02는 액션 아이템이 7개라 모델 출력 한도 4개를 넘는다). `ext_qa_v1.json` 20문항: 회신 문항은 근거 첫 메일이 회신이고 둘째가 그 회신 대상이며, 회신 새 본문만으로는 `must_contain`이 다 나오지 않음을 스크립트로 확인했다. 모든 `must_contain`이 근거 메일 새 본문에 글자 그대로 있다. 사용자 검토 대기(확인 지점 2).
 - 2026-11-17: T1 병합(`682e4ab`, 작업 커밋 `2598fcf`, codex). 워커 검증: 관련 시험 82 통과·1 건너뜀, 전체 1606 통과·144 건너뜀, ruff·format·lint-imports·mypy 통과. 조정자가 병합 뒤 관련 시험을 다시 돌려 통과를 확인했다. 검토에서 본 작은 점: `--repeat`와 `--resume`을 함께 쓰면 이미 끝난 실행도 `qa_eval_run`에 행을 한 번 더 남긴다(모델은 다시 부르지 않는다). 측정 집계는 `R.repeat.json`을 쓰므로 그대로 두었다.
 - 2026-11-17: T2 병합(`1a63fe3`, 작업 커밋 `eb71955`, codex). 워커가 기존 시험 두 파일(`test_grams.py`, `test_index.py`)의 마이그레이션 기대 목록에 검색 8을 더하는 것을 물어 와 그 최소 수정만 허용했다. T1·T2를 합친 통합 브랜치에서 조정자가 전체 검증을 다시 돌렸다: pytest 1662 통과·104 건너뜀, ruff·format·lint-imports(3계약 유지)·mypy 통과. 작업 트리에 커밋하지 않은 429 재시도 변경(사용자가 보류)이 있는 상태로 돌렸다. 규모 시험은 환경 변수 없이 건너뜀만 확인했고 실제 실행은 T4에서 한다. 물결 1의 워커 작업(T1, T2)이 끝났다.
+- 2026-11-17: 사용자 결정. 정답 카드 S02의 액션 아이템 7개(DR 회의록의 번호 매긴 항목 전부)를 그대로 둔다. 카드 모델은 종류마다 4개까지 내므로 이 카드의 액션 아이템 재현율은 최대 4/7이다. T12에서 액션 아이템 재현율을 적을 때 이 상한을 함께 적는다.
+- 2026-11-17: T4 진행. `data-base` 구축 완료(메일 302, 첨부 텍스트 59). 해석 단계 첫 시도가 Ollama 응답 중단(`token repeat limit reached`)을 연결 실패(`LlmUnavailable`)로 받아 작업 전체가 멈췄고, 다시 시작해 끝냈다(누적 4,264초). 검색 기준선 96문항 Recall@10 0.990, MRR 0.822, `all_recall_at_10` 0.938(근거 2통 이상 32문항 0.812, 여러 스레드 23문항 0.783). 110문항 Recall@10 0.991, MRR 0.818, `all_recall_at_10` 0.918. 답변 평가 3회는 시작 직후 메모리 부족으로 Claude Code가 백그라운드 작업을 끊었다(기록 0문항). 사용자 결정으로 답변과 채점을 나누는 T1b를 먼저 하고 다시 잰다.
