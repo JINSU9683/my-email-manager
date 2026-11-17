@@ -59,6 +59,7 @@ class StageConfig:
     response_format: Literal["json"] | None = None
     retry_prompt: str | None = None
     tool_mode: Literal["native", "json"] = "native"
+    retry_thinking: bool = False
 
 
 # v8 승격 비교용 역사적 스냅샷. 이후 패키지 프롬프트·기본값이 바뀌어도 비교 조건을 바꾸지 않는다.
@@ -257,7 +258,7 @@ def _interpretation_v9_sql() -> str:
     for stage in _INTERPRETATION_V8.values():
         conditions = []
         for key, value in asdict(stage).items():
-            if key == "tool_mode":  # 옛 DB에는 이 열이 없었다.
+            if key in {"tool_mode", "retry_thinking"}:  # 옛 DB에는 이 열이 없었다.
                 continue
             if value is None:
                 condition = f"{key} IS NULL"
@@ -377,12 +378,8 @@ def _upgrade_attachment_description_v8(config: ConfigStore, value: StageConfig) 
 
 def _upgrade_default_num_ctx(config: ConfigStore, value: StageConfig, snapshot: StageConfig) -> StageConfig:
     from mailmgr.core.llm.defaults import default_stages
-    from mailmgr.core.llm.prompts import prompt_version
 
-    old = replace(
-        snapshot,
-        prompt_version=prompt_version(snapshot.system_prompt, snapshot.retry_prompt),
-    )
+    old = _upgrade_snapshot(config, snapshot)
     if value != old or config.errors():
         return value
 
@@ -410,6 +407,25 @@ def _upgrade_default_num_ctx(config: ConfigStore, value: StageConfig, snapshot: 
         start = end - len(node.value)
         config._atomic_write("settings.yaml", text[:start] + "16384" + text[end:])
         return replace(current, num_ctx=16384)
+
+
+def _upgrade_snapshot(config: ConfigStore, snapshot: StageConfig) -> StageConfig:
+    """별도 프롬프트가 없으면 현재 패키지를 상속한다. 패키지 갱신은 사용자 편집이 아니다."""
+    from mailmgr.core.llm.defaults import default_stages
+    from mailmgr.core.llm.prompts import prompt_version
+
+    default = default_stages()[snapshot.stage]
+    prompts = {}
+    for key, suffix in (("system_prompt", ""), ("retry_prompt", ".retry")):
+        prompts[key] = getattr(
+            snapshot if config.path(f"prompts/{snapshot.stage}{suffix}.md").exists() else default, key
+        )
+    return replace(
+        snapshot,
+        **prompts,
+        prompt_version=prompt_version(prompts["system_prompt"], prompts["retry_prompt"]),
+        retry_thinking=default.retry_thinking,
+    )
 
 
 def save_stage(config: ConfigStore, st: StageConfig) -> None:

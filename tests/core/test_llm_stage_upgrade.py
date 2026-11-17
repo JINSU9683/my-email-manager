@@ -8,8 +8,15 @@ import pytest
 
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.llm import LLM_MIGRATIONS, load_stage
+from mailmgr.core.llm.config import _INTERPRETATION_V8
 from mailmgr.core.llm.defaults import default_stages
 from mailmgr.core.store import Store
+
+# YAML 승격 시험도 실행 중 기본값이 아닌, 승격 전 기본값으로 행을 만든다.
+YAML_NUM_CTX_DEFAULTS = {
+    name: replace(stage, num_ctx=16384, retry_thinking=name == "mail_interpretation")
+    for name, stage in _INTERPRETATION_V8.items()
+}
 
 
 def old_row() -> dict[str, Any]:
@@ -127,6 +134,7 @@ def test_legacy_stage_upgrade_before_yaml_export(
         c.execute("INSERT INTO llm_endpoint VALUES('ollama','openai','http://127.0.0.1:11434','[]',NULL)")
         data = asdict(replace(default_stages()["attachment_description"], **{"num_ctx": 8192, **custom}))
         data.pop("tool_mode")  # 옛 DB에는 도구 방식 열이 없었다.
+        data.pop("retry_thinking")
         columns = ",".join(data)
         placeholders = ",".join("?" for _ in data)
         c.execute(f"INSERT INTO llm_stage({columns}) VALUES({placeholders})", tuple(data.values()))
@@ -174,7 +182,9 @@ CUSTOMIZATIONS = [
 @pytest.mark.parametrize("custom", CUSTOMIZATIONS)
 def test_saved_stage_num_ctx_is_kept(tmp_path: Path, name: str, custom: dict[str, Any]) -> None:
     config = ConfigStore(tmp_path)
-    old = replace(default_stages()[name], num_ctx=8192, **{k: v for k, v in custom.items() if k != "num_ctx"})
+    old = replace(
+        YAML_NUM_CTX_DEFAULTS[name], num_ctx=8192, **{k: v for k, v in custom.items() if k != "num_ctx"}
+    )
     old = replace(old, num_ctx=custom.get("num_ctx", 8192))
     row = asdict(old)
     for key, suffix in (("system_prompt", ""), ("retry_prompt", ".retry")):
@@ -213,9 +223,10 @@ def test_stored_default_rows_of_interpretation_stages_upgraded_to_16384(
                 "INSERT INTO llm_endpoint VALUES(?, 'openai', 'http://127.0.0.1:11434', '[]', NULL)",
                 (endpoint,),
             )
-        old = replace(default_stages()[name], num_ctx=8192)
+        old = _INTERPRETATION_V8[name]
         row = asdict(replace(old, **custom))
         row.pop("tool_mode")
+        row.pop("retry_thinking")
         c.execute(
             f"INSERT INTO llm_stage({','.join(row)}) VALUES({','.join('?' for _ in row)})",
             tuple(row.values()),
@@ -242,3 +253,16 @@ def test_interpretation_upgrade_changes_only_yaml_number(tmp_path: Path, name: s
     config.path("settings.yaml").write_bytes(before)
     assert load_stage(config, name).num_ctx == 16384
     assert config.path("settings.yaml").read_bytes() == before.replace(b"num_ctx: 8192", b"num_ctx: 16384")
+
+
+def test_package_prompt_change_does_not_block_old_default_num_ctx_upgrade(tmp_path: Path) -> None:
+    config = ConfigStore(tmp_path)
+    old = _INTERPRETATION_V8["mail_interpretation"]
+    assert old.system_prompt != default_stages()["mail_interpretation"].system_prompt
+    row = asdict(old)
+    for key in ("stage", "system_prompt", "retry_prompt", "prompt_version", "retry_thinking"):
+        row.pop(key)
+    config.set("llm.stages.mail_interpretation", row)
+    stage = load_stage(config, "mail_interpretation")
+    assert stage.num_ctx == 16384
+    assert stage.system_prompt == default_stages()["mail_interpretation"].system_prompt

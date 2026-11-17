@@ -394,9 +394,11 @@ class LlmGateway:
         remember_prompt(self.config, st)
 
         # 모델 객체는 실제로 부를 때 만든다(밖에서 부르는 호출을 다시 준비해도 연결을 새로 만들지 않는다).
-        def model(remaining: float | None) -> BaseChatModel:
+        def model(config: StageConfig, remaining: float | None) -> BaseChatModel:
             timed = (
-                replace(st, timeout=min(st.timeout, max(0.001, remaining))) if remaining is not None else st
+                replace(config, timeout=min(config.timeout, max(0.001, remaining)))
+                if remaining is not None
+                else config
             )
             return self._model(ep, timed)
 
@@ -513,7 +515,7 @@ class LlmCall:
         stage: str,
         st: StageConfig,
         ep: Endpoint,
-        model: Callable[[float | None], BaseChatModel],
+        model: Callable[[StageConfig, float | None], BaseChatModel],
         messages: Sequence[BaseMessage],
         validate: Callable[[str], object] | None,
         retry_instruction: str | None,
@@ -555,8 +557,7 @@ class LlmCall:
         limiter = self.rate_limiter
         deadline = limiter.clock() + self.wait_limit if self.wait_limit is not None else None
         base_server = limiter.server_delay() if self.server_wait else 0.0
-        model = self.model(None)
-        thinking = getattr(model, "reasoning", None)
+        model = self.model(st, None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         if self.tools and st.tool_mode == "json":
             system = json_system(st.system_prompt, self.tools)
@@ -567,11 +568,18 @@ class LlmCall:
         sent: list[RunRow] = []
         attempt, resend = 1, 0
         clipped = False
+        format_retry = False
+        actual, chat = st, model
+        sends = 0
 
         def send(messages: Sequence[BaseMessage], remaining: float | None) -> BaseMessage:
-            nonlocal clipped
+            nonlocal clipped, actual, chat, sends
             clipped = remaining is not None and remaining < st.timeout
-            return self._send(model, messages, remaining)
+            # 연결·429 재전송은 원래 설정. 형식 검증 직후의 첫 전송에만 생각 모드를 올린다.
+            actual = self._retry_stage(model) if format_retry and resend == 0 and sends == 0 else st
+            chat = self.model(actual, remaining) if remaining is not None or actual != st else model
+            sends += 1
+            return self._send(chat, messages)
 
         while attempt <= attempts:
             started, text, status, error = now_utc(), "", "done", None
@@ -583,6 +591,8 @@ class LlmCall:
             # 호출을 멈추는 예외. 실제로 보낸 시도면 기록을 남기고, 그때까지의 기록을 들려 보낸다.
             stop: KeepsRuns | None = None
             clipped = False
+            sends = 0
+            invalid = False
 
             try:
                 attempt_messages = (
@@ -604,6 +614,7 @@ class LlmCall:
                     stats=stats,
                     server_wait=self.server_wait,
                 )
+                invalid = True  # 여기부터의 실패는 모델 전송이 아닌 응답 형식·단계 검증이다.
                 text = _text_of(reply).strip()
                 usage = getattr(reply, "usage_metadata", None) or {}
                 meta = reply.response_metadata
@@ -658,9 +669,9 @@ class LlmCall:
                 json.dumps(
                     {
                         "effort": st.effort,
-                        "max_tokens": st.max_tokens,
+                        "max_tokens": actual.max_tokens,
                         "num_ctx": st.num_ctx,
-                        "thinking": thinking is True,
+                        "thinking": getattr(chat, "reasoning", None) is True,
                         "waited_seconds": round(stats.waited_seconds, 3),
                         "http_429_count": stats.http_429_count,
                         "resend": resend,
@@ -710,12 +721,23 @@ class LlmCall:
                 )
             attempt += 1
             resend = 0
+            format_retry = invalid
         raise AssertionError("도달할 수 없는 재시도 상태")
 
-    def _send(
-        self, model: BaseChatModel, messages: Sequence[BaseMessage], remaining: float | None
-    ) -> BaseMessage:
-        chat = self.model(remaining) if remaining is not None else model
+    def _retry_stage(self, model: BaseChatModel) -> StageConfig:
+        from langchain_ollama import ChatOllama
+
+        st = self.st
+        # 임의의 호환 API에는 기능 조회 규약이 없다. 명시적으로 확인할 수 있는 모델만 바꾼다.
+        if st.retry_thinking and st.thinking is False and isinstance(model, ChatOllama):
+            try:
+                if _is_local_ollama(self.ep) and _ollama_supports_thinking(self.ep.base_url, st.model):
+                    return replace(st, thinking=True, max_tokens=max(st.max_tokens, 2048))
+            except (OSError, ValueError):
+                pass
+        return st
+
+    def _send(self, chat: BaseChatModel, messages: Sequence[BaseMessage]) -> BaseMessage:
         if self.tools and self.st.tool_mode == "json":
             return chat.invoke(json_messages(messages))
         if self.tools:
