@@ -31,6 +31,7 @@ from mailmgr.core.llm import (
 )
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.attachments.adapters.office_com import ComOfficeReader, installed
+from mailmgr.features.attachments.lineage import LINEAGE, LineageJob
 from mailmgr.features.attachments.office import OFFICE, OFFICE_SETTING, OfficeJob
 from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
 from mailmgr.features.attachments.service import (
@@ -269,6 +270,7 @@ def handlers(
             config=store.config,
         ),
         EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1),
+        LINEAGE: LineageJob(current_state),
         OFFICE: OfficeJob(
             store.blobs,
             current_state,

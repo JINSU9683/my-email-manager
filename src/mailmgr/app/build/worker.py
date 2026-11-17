@@ -38,6 +38,7 @@ PIPELINE = (
     "triage.classify",
     "attachments.extract",
     "attachments.office",
+    "attachments.lineage",
     "interpretation.recent",
     "ingestion.okf_render",
     "search.index",
