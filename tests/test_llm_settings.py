@@ -40,6 +40,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "image_summary",
             "attachment_description",
             "mail_interpretation",
+            "thread_card",
             "query_rewrite",
             "eval_question",
             "qa_eval_judge",
@@ -53,6 +54,9 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "qa_coverage",
         }
         assert all(row["system_prompt"] for row in stages.values())
+        from mailmgr.app.build.api import STAGE_LABELS
+
+        assert STAGE_LABELS["thread_card"] == "스레드 카드"
         agent = {
             "qa_main",
             "qa_evidence",

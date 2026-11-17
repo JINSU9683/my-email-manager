@@ -2,7 +2,7 @@ import unicodedata
 
 import pytest
 
-from mailmgr.features.qa.domain.excerpt import find_excerpt, source_line
+from mailmgr.core.markdown.excerpt import find_excerpt, source_line
 
 
 def test_ellipsis_pieces_in_order() -> None:
@@ -57,7 +57,7 @@ def test_source_line_rejects_changed_or_cross_line_text() -> None:
 
 
 def test_table_header_only_for_body_rows():
-    from mailmgr.features.qa.domain.excerpt import table_header
+    from mailmgr.core.markdown.excerpt import table_header
 
     source = "안내 문장입니다.\n\n| 항목 | 값 |\n|---|---|\n| 무게 | 12 kg |\n| 길이 | 3 m |\n"
     assert table_header(source, "| 길이 | 3 m |") == "| 항목 | 값 |"
