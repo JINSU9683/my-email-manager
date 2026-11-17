@@ -3,6 +3,17 @@
 import sqlite3
 
 
+def doc_versions(conn: sqlite3.Connection, digest: str) -> list[sqlite3.Row]:
+    """해시가 속한 계보의 모든 판. 계보 밖의 파일은 빈 목록이다."""
+    return list(
+        conn.execute(
+            "SELECT blob_hash,label,ordinal,first_mail_id,first_sent_at,is_latest FROM doc_version"
+            " WHERE family_id=(SELECT family_id FROM doc_version WHERE blob_hash=?) ORDER BY ordinal",
+            (digest,),
+        )
+    )
+
+
 def image_info(conn: sqlite3.Connection, digest: str) -> tuple[bool, bool]:
     """(이미지 등록 여부, 장식 여부)."""
     row = conn.execute("SELECT is_decorative FROM image WHERE blob_hash=?", (digest,)).fetchone()
