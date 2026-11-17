@@ -47,6 +47,18 @@ def main(argv: list[str] | None = None) -> None:
     run = sub.add_parser("run", help="정기 수집·야간 처리·지금 동기화")
     run.add_argument("kind", choices=["hourly", "nightly", "sync"])
     run.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    search = sub.add_parser("search", help="검색 품질 평가").add_subparsers(dest="search_cmd", required=True)
+    search_eval = search.add_parser("eval", help="평가 세트로 검색 지표 측정")
+    search_eval.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    search_eval.add_argument("--import-sample", type=Path, help="검색 평가 세트를 가져올 샘플 배포본")
+    search_eval.add_argument(
+        "--qa-file", type=Path, action="append", help="QA 문항 JSON 파일(여러 번 지정 가능)"
+    )
+    search_eval.add_argument("--mode", choices=["hybrid", "keyword", "vector"], default="hybrid")
+    search_eval.add_argument("--rewrite", action="store_true", help="질의 변환 사용")
+    search_eval.add_argument("--rerank", action="store_true", help="리랭커 사용")
+    search_eval.add_argument("--json", type=Path, help="숫자와 문항별 결과를 저장할 JSON 파일")
+    search_eval.add_argument("--config-dir", type=Path, help="설정 폴더")
     qa = sub.add_parser("qa", help="질문 답변 평가").add_subparsers(dest="qa_cmd", required=True)
     evaluate = qa.add_parser("eval", help="평가 세트로 답변 품질 측정")
     evaluate.add_argument("--data-dir", type=Path, help="데이터 폴더")
@@ -99,6 +111,12 @@ def main(argv: list[str] | None = None) -> None:
     if common_args.config_dir:
         os.environ["MAILMGR_CONFIG_DIR"] = str(common_args.config_dir.resolve())
 
+    if args.command == "search":
+        code = _search_eval(args)
+        if code:
+            sys.exit(code)
+        return
+
     if args.command == "qa":
         code = _qa_eval(args)
         if code:
@@ -141,6 +159,94 @@ def main(argv: list[str] | None = None) -> None:
                 dev=args.dev or settings.dev,
             )
         uvicorn.run(create_app(settings), host=BIND_HOST, port=settings.port, log_level="info")
+
+
+def _search_eval(args: argparse.Namespace) -> int:
+    import json
+    from contextlib import ExitStack
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa.evaluation import load_qa_file
+    from mailmgr.features.search.evaluation import import_sample_questions, run_evaluation
+
+    if args.import_sample is not None and args.qa_file:
+        print("--import-sample과 --qa-file은 함께 쓸 수 없습니다", file=sys.stderr)
+        return 1
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            questions = None
+            if args.import_sample:
+                with store.batch() as conn:
+                    import_sample_questions(conn, args.import_sample)
+            elif args.qa_file:
+                questions = [
+                    (q.id, q.type, q.turns[0].question, q.turns[0].answer_mail_ids)
+                    for path in args.qa_file
+                    for q in load_qa_file(path, store.writer)
+                    if q.type != "followup"
+                ]
+                if not questions or len({q[0] for q in questions}) != len(questions):
+                    raise ValueError("평가 문항이 비었거나 번호가 중복됩니다")
+            runtime = SearchRuntime(settings)
+            cleanup.callback(runtime.close)
+            runtime.start_warmup()
+            deadline = time.monotonic() + SEARCH_WARMUP_WAIT_S
+            while not runtime.embedding.query_ready and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if args.mode != "keyword" and not runtime.embedding.query_ready:
+                print("의미 검색 모델이 준비되지 않아 평가를 중지했습니다", file=sys.stderr)
+                return 1
+            with store.batch() as conn:
+                result = run_evaluation(
+                    conn,
+                    runtime.service(conn),
+                    mode=args.mode,
+                    rewrite=args.rewrite,
+                    rerank=args.rerank,
+                    questions=questions,
+                )
+            # 설정 요약·시각·임의 문자열을 내보내지 않고 지표와 문항 번호만 고른다.
+            numbers = {
+                key: result[key]
+                for key in (
+                    "count",
+                    "recall_at_10",
+                    "mrr",
+                    "all_recall_at_10",
+                    "coverage_at_10",
+                    "by_type",
+                    "multi",
+                    "cross_thread",
+                    "timings",
+                )
+            }
+            if args.json:
+                args.json.parent.mkdir(parents=True, exist_ok=True)
+                args.json.write_text(
+                    json.dumps(
+                        {**numbers, "per_question": result["per_question"]}, ensure_ascii=False, indent=2
+                    ),
+                    encoding="utf-8",
+                )
+            print(json.dumps(numbers, ensure_ascii=False))
+            return 0
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("검색 평가를 중지했습니다", file=sys.stderr)
+        return 130
+    except Exception:
+        print("검색 평가에 실패했습니다. 문항·결과 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
 
 
 def _qa_eval(args: argparse.Namespace) -> int:

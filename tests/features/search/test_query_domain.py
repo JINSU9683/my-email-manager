@@ -257,10 +257,59 @@ def test_metrics_use_hit_recall_and_mail_rank_before_folding() -> None:
     result = metrics([("body", [1, 2], [2]), ("english", [1], [3])])
     assert result["recall_at_10"] == 0.5 and result["mrr"] == 0.25
     assert result["by_type"] == {
-        "body": {"count": 1, "recall_at_10": 1.0, "mrr": 0.5},
-        "english": {"count": 1, "recall_at_10": 0.0, "mrr": 0.0},
+        "body": {"count": 1, "recall_at_10": 1.0, "mrr": 0.5, "all_recall_at_10": 1.0, "coverage_at_10": 1.0},
+        "english": {
+            "count": 1,
+            "recall_at_10": 0.0,
+            "mrr": 0.0,
+            "all_recall_at_10": 0.0,
+            "coverage_at_10": 0.0,
+        },
     }
     assert metrics([])["mrr"] == 0
+
+
+def test_all_recall_and_coverage() -> None:
+    from mailmgr.features.search.domain import query
+
+    assert query.all_recall_at_k([5, 9, 7], [9, 7]) == 1.0
+    assert query.all_recall_at_k([5, 9], [9, 7]) == 0.0
+    assert query.coverage_at_k([5, 9], [9, 7]) == 0.5
+    assert recall_at_k([5, 9], [9, 7]) == 1.0
+    assert query.coverage_at_k([9, 9], [9, 9, 7]) == 0.5
+    assert query.all_recall_at_k([9], []) == 0.0
+    assert query.coverage_at_k([9], []) == 0.0
+    assert query.all_recall_at_k([5, 9, 7], [9, 7], k=2) == 0.0
+    assert query.coverage_at_k([5, 9, 7], [9, 7], k=2) == 0.5
+
+
+def test_metrics_reports_multi_and_cross_thread_subsets() -> None:
+    rows = [("body", [1], [1]), ("body", [2], [2, 3]), ("english", [4, 5], [4, 5])]
+    result = metrics(rows, spans=[1, 1, 2])
+    assert result["recall_at_10"] == 1.0 and result["mrr"] == 1.0
+    assert result["all_recall_at_10"] == pytest.approx(2 / 3)
+    assert result["coverage_at_10"] == pytest.approx(5 / 6)
+    assert result["by_type"]["body"]["all_recall_at_10"] == 0.5
+    assert result["by_type"]["body"]["coverage_at_10"] == 0.75
+    assert result["multi"] == {
+        "count": 2,
+        "recall_at_10": 1.0,
+        "mrr": 1.0,
+        "all_recall_at_10": 0.5,
+        "coverage_at_10": 0.75,
+    }
+    assert result["cross_thread"] == {
+        "count": 1,
+        "recall_at_10": 1.0,
+        "mrr": 1.0,
+        "all_recall_at_10": 1.0,
+        "coverage_at_10": 1.0,
+    }
+    assert "cross_thread" not in metrics(rows)
+    assert metrics([], spans=[])["cross_thread"]["count"] == 0
+    assert metrics([("body", [1], [1, 1])])["multi"]["count"] == 0
+    with pytest.raises(ValueError):
+        metrics(rows, spans=[1])
 
 
 def test_preview_offsets_are_plain_text_positions() -> None:

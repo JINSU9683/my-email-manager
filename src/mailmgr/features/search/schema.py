@@ -129,4 +129,9 @@ CREATE VIRTUAL TABLE filename_vec USING vec0(
 );
 """,
     ),
+    Migration(
+        "search",
+        8,
+        "ALTER TABLE search_eval_run ADD COLUMN extra TEXT NOT NULL DEFAULT '{}';",
+    ),
 ]
