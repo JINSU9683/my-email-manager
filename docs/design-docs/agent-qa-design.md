@@ -16,7 +16,7 @@ last_updated: 2026-11-17
 |---|---|
 | `core/llm/tools.py`, `gateway.py`, `config.py` | 도구 호출 인터페이스(`ToolSpec`·`ToolCall`), 표준·JSON 방식, 단계의 `tool_mode`, 문맥 예산 |
 | `core/config/profile.py` | 사용자 프로필 읽기·쓰기(`settings.yaml`의 `profile`) |
-| `features/qa/domain/` | 순수 규칙: 답변 단위 나누기(`answer.py`), 근거 문장 글자 비교(`excerpt.py`), 근거 장부(`ledger.py`), 한도와 다시 검색 순서(`limits.py`), 문맥 예산과 요약 대상(`context.py`), 미회신 규칙(`unreplied.py`), 관련 스레드 제목 비교(`threads.py`), 글자 찾기 비교(`grep.py`), 계산기(`calc.py`) |
+| `features/qa/domain/` | 순수 규칙: 답변 단위 나누기(`answer.py`), 근거 장부(`ledger.py`), 한도와 다시 검색 순서(`limits.py`), 문맥 예산과 요약 대상(`context.py`), 미회신 규칙(`unreplied.py`), 관련 스레드 제목 비교(`threads.py`), 글자 찾기 비교(`grep.py`), 계산기(`calc.py`) |
 | `features/qa/ports.py` | qa가 밖에서 받는 포트(읽기·검색·LLM 호출)와 자료형 |
 | `features/qa/schema.py`, `store.py` | qa 소유 표, 저장·조회, 완전 삭제 반영 |
 | `features/qa/settings.py` | 실행 한도 읽기·쓰기(`settings.yaml`의 `qa`) |
@@ -170,7 +170,9 @@ Claude Code의 TodoWrite에서 가져왔다. 여러 항목을 묻는 질문에�
 - 이미지도 장부에 `(메일 번호, 파일 해시, 한 줄 설명)`으로 등록하고 번호를 매긴다.
 - 장부는 다시 검색 사용 횟수와 찾아본 조건(검색어, 기간, 사람)도 기록한다. 실행 과정과 "찾아본 조건" 안내가 이것을 쓴다.
 
-### 근거 문장 글자 비교 (`domain/excerpt.py`)
+### 근거 문장 글자 비교 (`core/markdown/excerpt.py`)
+
+스레드 카드(해석)도 같은 비교로 근거 문장을 확인하므로 2026-11-17 P3에서 공용 핵심으로 옮겼다. 질문 탭의 근거 장부와 글자 찾기가 이것을 쓴다.
 
 - 두 글에서 공백·줄바꿈을 모두 지우고 유니코드 NFC로 맞춘 뒤 근거 문장이 근거 글의 부분 문자열인지 본다.
 - 말줄임표(`…`, `...`)로 나뉜 근거 문장은 조각들이 순서대로 모두 있으면 유효하다.

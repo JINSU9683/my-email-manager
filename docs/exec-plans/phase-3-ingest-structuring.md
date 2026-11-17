@@ -592,7 +592,7 @@ def sanitize(text: str, limit: int) -> str: ...
 **C. 단계와 프롬프트**: 만듦 `src/mailmgr/prompts/thread_card.md`, `thread_card.retry.md`, `poc/prompts/thread_card.basic.md`(기본 카드 필드만 넣은 판. T12의 비교용). 고침 `src/mailmgr/core/llm/defaults.py`, `src/mailmgr/app/build/api.py`(`STAGE_LABELS`에 "스레드 카드"), `tests/core/prompt_hashes.json`, 단계 목록을 고정한 시험(`tests/test_llm_settings.py`. 단계 수를 세는 다른 시험이 있으면 함께 고친다), `tests/test_llm_settings_browser.py`(새 단계가 화면에 보이는지).
 
 - `thread_card`: `ollama`, `gemma4:e4b`, `max_tokens=3072`, `num_ctx=16384`, `thinking=False`, `response_format="json"`, 재시도 프롬프트.
-- `image_summary`·`attachment_description`·`mail_interpretation`의 기본 `num_ctx`를 16384로 맞춘다. 설정 폴더에 저장된 단계 값은 그대로다(저장된 행이 기본값을 덮는다). 그래서 단계를 저장한 적이 있는 PC는 문맥 길이가 어긋날 수 있고, 어긋나면 Ollama가 단계가 바뀔 때마다 모델을 다시 올린다. 회사 PC 확인 항목에 넣는다(T19).
+- `image_summary`·`mail_interpretation`의 기본 `num_ctx`를 16384로 맞춘다(`attachment_description`은 입력 예산 작업에서 이미 16384). 설정 파일에 저장된 행이 옛 기본값과 모든 항목에서 같으면 새 기본값으로 올린다. `core/llm/config.py`의 첨부 설명 승격(`_upgrade_attachment_description_v8`, `core.llm` 마이그레이션 8)과 같은 방식을 두 단계로 넓힌다(DB 마이그레이션 9, YAML은 `load_stage`). 사용자가 바꾼 행은 그대로이고, 그런 PC는 문맥 길이가 어긋날 수 있어 회사 PC 확인 항목에 넣는다(T19).
 - 프롬프트는 설계의 출력 형식(JSON 예시)과 "프롬프트 작성 규칙"을 따른다. 예시 스레드는 지어낸 것으로 쓰고 샘플의 낱말을 넣지 않는다.
 
 **단계**
@@ -633,7 +633,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - `test_rule_card_is_none_for_long_body_or_files_or_two_members`
 - `test_keep_lines_freezes_existing_lines_and_takes_new_ones`
 - `test_fingerprint_changes_with_body_files_or_format_only`
-- `test_default_thread_card_stage_and_aligned_num_ctx`, `test_saved_stage_num_ctx_is_kept`
+- `test_default_thread_card_stage_and_aligned_num_ctx`, `test_saved_stage_num_ctx_is_kept`, `test_stored_default_rows_of_interpretation_stages_upgraded_to_16384`
 - `test_llm_tab_lists_thread_card_stage`(브라우저)
 
 **수용 기준**: A 뒤에 qa 시험이 그대로 통과하고 `lint-imports`가 통과한다. B의 함수는 입출력 없이 돈다.
@@ -1028,3 +1028,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-17: **입력 예산·첨부 설명 16,384 작업 검토 완료, 병합은 새벽 측정 뒤**(브랜치 `p3-input-budget`, 작업 `c5cd635`). 로컬 연결도 `input_limit` 예산을 쓴다. 기본값 그대로인 단계 행만 16,384로 올린다(DB `core.llm` 마이그레이션 8, YAML은 `load_stage`에서 해당 숫자만 원자적으로 바꿈). 새벽 생각 모드 측정은 작업 트리 코드로 돌기 때문에, 지금 병합하면 끈 쪽만 우리 쪽 자르기(출력 768토큰 기준 예산)가 적용돼 켠 쪽(`data-base`, Ollama 자르기)과 입력이 달라진다. 비교를 생각 모드 하나로 좁히려고 측정이 끝난 뒤 병합한다.
 - 2026-11-17: **T6b 병합과 재측정(여전히 미달).** 작업 `cc109c6`(허용 범위 확장: `features/qa/evidence.py`, 새 모듈 `features/qa/versions.py`, `test_reader.py`의 T6 시험 하나를 최신판 안내 요구에 맞춤). 판 글이 `read_mail` 첨부 목록, `read_file`(최신판 포함), `find_evidence`의 첨부 후보 머리(이전에는 파일 이름도 없었다)에 붙고 조회 조건 근거로 등록된다. `data-lin` 9문항 3회: 판정 정확 4.67(4~5), `attachment_version` 2.00/3(T6 뒤 1.33), `same_attachment` 2.67/6(T6 뒤 3.67). 기준선 5.00, T6 뒤 5.00과 차이가 흔들림 안이다. QA-B10-13은 3회 모두 모름(T6 뒤 1/3 맞음), QA-S08-01은 3/3 → 1/3, QA-E02-02는 2/3 → 3/3. 판 정보가 있어도 4B 로컬 모델이 그것으로 답을 고치지 못하는 것이 남은 원인이다.
 - 2026-11-17: **계보 9문항 기준 모델 1회(사용자 지시).** 현재 코드(T5·T6·T6b), `data-lin`, `config-base-ref`(nemotron, 채점 로컬): 판정 정확 8/9, 실패 1(QA-E04-02, 첫 호출이 시간 초과로 90초 한도에 닿음. 429 0회). P2 기준 모델 실행(`t12/nemotron-90`, P2 코드·`data-v3`)의 같은 9문항도 8/9였고, 틀린 문항만 다르다(P2는 QA-B10-13을 틀림, 이번에는 맞힘). 기준 모델에서는 이 9문항이 이미 거의 다 맞아 계보의 효과를 가르기 어렵다. 같은 데이터·기준선 코드 비교는 새벽 기준 모델 기준선에서 같은 9문항을 뽑아 한다.
+- 2026-11-17: **확인 지점 3 사용자 결정: 문서 계보는 로컬 모델 기준 미달로 기록하고 단계 2a로 넘어간다.** 계보·판 표시 기능은 그대로 둔다(정답과 일치하고 근거가 붙는다). 다른 유형에 나쁜 영향이 없는지는 T12의 110문항 3회로 함께 본다. 입력 예산 작업(`c5cd635`)은 T9과 같은 기본값 파일을 고치므로 새벽 측정 전에 병합했다. 생각 모드 측정 설정(`config-nothink`)은 문맥 8,192를 따로 적어 두어 바뀌지 않는다(긴 첨부 몇 건만 입력이 달라질 수 있어 따로 본다). T9 작업 전 문서: `llm-settings-spec.md`(단계 예에 스레드 카드), `attachments-design.md`·`ingest-structuring-design.md`(해석 단계 문맥 16,384와 옛 기본값 저장 행 승격), `module-structure-design.md`(`core/markdown/excerpt`), `agent-qa-design.md`(근거 문장 비교 위치). T10 문서는 T10 시작 전에 고친다.

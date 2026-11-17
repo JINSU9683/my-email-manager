@@ -3,7 +3,7 @@ type: Design
 title: 모듈 구조
 description: 패키지 구조, 공용 핵심의 포트·이벤트, 작업 실행 방식, import 규칙 계약
 status: accepted
-last_updated: 2026-11-14
+last_updated: 2026-11-17
 ---
 
 # 모듈 구조
@@ -22,6 +22,7 @@ src/mailmgr/
     llm/                         # LLM 게이트웨이, endpoint 설정, 자격 증명
     embedding/                   # 로컬 임베딩 모델(고정, ADR-0008)
     outlook/                     # Outlook 프로세스 수명 관리(자동 실행·종료 규칙, COM 재시도)
+    markdown/                    # Markdown 공용 순수 함수(평문 변환, 근거 문장 글자 비교 excerpt — 질문 탭과 스레드 카드가 함께 쓴다)
     ports/                       # 기능 사이에 필요한 포트(Protocol) 정의
   features/
     ingestion/                   # 수집·정규화(메일별 Markdown 포함)
