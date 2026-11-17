@@ -3,7 +3,7 @@ type: Design
 title: 질문 탭(에이전트)
 description: 메인 ReAct 에이전트와 서브 에이전트, 도구, 답변 형식과 근거 확인, 질문 대화 저장, 실행 관리, API, 화면, 답변 평가
 status: accepted
-last_updated: 2026-11-15
+last_updated: 2026-11-17
 ---
 
 # 질문 탭(에이전트)
@@ -637,10 +637,12 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 ## 답변 평가 (`evaluation.py`)
 
 - 문항마다 러너의 실행 함수를 저장 없이 부른다(질문 대화를 만들지 않는다). 설정 화면과 CLI가 같은 함수를 쓴다.
-- CLI: `mailmgr qa eval [--data-dir 폴더] [--qa-file 파일] [--followups 파일] [--sample N --seed S] [--report 파일] [--resume]`.
-  - `--qa-file`이 없으면 검색 평가 세트(`search_eval_question`)를 쓴다.
-  - `--sample`은 유형별로 고르게 N문항을 뽑는다(모델 비교용).
+- CLI: `mailmgr qa eval [--data-dir 폴더] [--qa-file 파일 ...] [--followups 파일] [--sample N --seed S] [--repeat N] [--report 파일] [--resume]`.
+  - `--qa-file`이 없으면 검색 평가 세트(`search_eval_question`)를 쓴다. 여러 번 주면 문항을 합친다(`load_questions(conn, qa_files, followups)`). 파일 사이에 문항 번호가 겹치면 거부한다.
+  - `--sample`은 유형별로 고르게 N문항을 뽑는다(모델 비교용). `--repeat`과 함께 주면 한 번만 뽑아 모든 실행에 쓴다.
   - `--report`는 문항별 결과(질문, 답변, 출처, 판정, 시간, 호출 수, 턴별 `tokens`)를 JSON Lines로 쓴다. `--resume`은 그 파일에 있는 문항을 건너뛴다.
+  - `--repeat N`(기본 1, P3 단계 0): 같은 문항을 N번 돌린다. 로컬 모델의 답이 실행마다 흔들려(같은 설정에서 판정 정확 52~55) 한 번의 차이로는 비교할 수 없어서 3회 평균으로 비교한다. N이 2 이상이고 `--report R.jsonl`을 주면 실행마다 `R.r1.jsonl`…`R.rN.jsonl`, 집계는 `R.repeat.json`에 쓴다. `--resume`은 실행 파일마다 적용해 다 끝난 실행은 모델을 부르지 않는다. 실행마다 `qa_eval_run`에 한 행을 남기고 `settings.repeat = {"index": i, "of": N}`을 적는다. 화면에는 실행마다 요약 줄을, 끝에 N회 평균(최소, 최대)과 유형별 평균을 낸다. 중지(종료 코드 130)해도 끝난 실행의 보고서는 남는다.
+- **실행별 결과와 집계**: `evaluate`의 결과에 `outcomes`(`{문항 번호: {"type", "judged", "answer", "cited", "unknown", "failed"}}`)를 더한다. 저장(`save_eval`)하지 않는다. `aggregate(results)`는 실행별 결과를 모아 `runs`, `questions`, 판정 정확·답변 정확·출처 정확·모름·실패 문항 수의 `{"mean", "min", "max"}`(값이 `None`인 문항은 세지 않음), 판정 실패·출처 없는 사실 단위·다시 검색 2회 초과의 모든 실행 합(한 건도 놓치면 안 되는 값이라 평균 내지 않음), 평균 시간과 질문당 입력 토큰의 실행 평균, 유형별 판정 정확, 문항별 맞은 횟수(`per_question`)를 낸다. 집계 파일에는 문항 번호와 숫자만 둔다.
 - 지표(코드가 계산):
   - **출처 정확도**: 답변이 인용한 메일에 정답 메일이 하나 이상 있는 문항의 비율(정답 메일이 있는 문항 대상).
   - **모름 비율**: 결과가 `unknown`인 문항의 비율.

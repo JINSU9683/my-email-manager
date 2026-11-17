@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-11-15
+last_updated: 2026-11-17
 ---
 
 # 데이터 모델
@@ -135,7 +135,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
 | `setting` | app | 실행 상태와 기존 보조 설정(키·JSON). 임베딩 모델·차원, 구축·스케줄·GPU 상태, 검색 리랭커. 화면·Office·해석 시간대의 옛 키는 보존만 함 |
 | `search_eval_question` | search | 검색 평가 세트 문항 | `id`, `question`, `answer_mail_ids`(JSON), `type`, `source`(sample·user), `enabled` |
-| `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON) |
+| `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON), `extra`(JSON, 기본 `'{}'`: `all_recall_at_10`·`coverage_at_10`과 `multi`·`cross_thread` 집계. 검색 마이그레이션 8) |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | 이전 연결 설정 보존용. 내보내기 뒤 `settings.yaml` 사용 |

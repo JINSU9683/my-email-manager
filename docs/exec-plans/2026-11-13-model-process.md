@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 로컬 모델을 별도 모델 프로세스로
 description: 임베딩·토큰 세기·Kiwi·리랭커를 서버 밖 모델 프로세스로 옮겨 모델 불러오기 순간의 응답 지연을 없앤다
-status: in-progress
+status: completed
 ---
 
 # 로컬 모델을 별도 모델 프로세스로

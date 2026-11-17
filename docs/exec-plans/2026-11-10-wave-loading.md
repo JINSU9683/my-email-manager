@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 최신순 물결 적재 구현과 검증
 description: 작업 B의 구현 범위, 샘플 사본 비교, 첫 검색 준비 시간과 전체 검증 결과
-status: complete
+status: completed
 ---
 
 # 최신순 물결 적재 구현과 검증
