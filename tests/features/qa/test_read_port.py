@@ -270,6 +270,104 @@ def test_mails_with_attachment_matches_name_and_same_content(qa_store: Store) ->
     assert port.mails_with_attachment("100%_").mails == ()
 
 
+def test_find_attachment_groups_by_hash_and_separates_same_name_different_content(qa_store):
+    conn = qa_store.writer
+    for mid, digest in ((1, "a"), (2, "a"), (3, "b")):
+        add_mail(conn, mid, date=f"2026-11-0{mid}T00:00:00Z")
+        add_file(conn, mid, digest * 64)
+    # 같은 메일에 같은 해시가 두 번 붙어도 메일 수는 한 번만 센다.
+    conn.execute(
+        "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method) VALUES (1,1,'문서.pdf',?,'file')",
+        ("a" * 64,),
+    )
+    found = reader(qa_store).mails_with_attachment("문서")
+    assert [(f.blob_hash, f.name, [r.mail_id for r in f.mails]) for f in found.files] == [
+        ("a" * 64, "문서.pdf", [1, 2]),
+        ("b" * 64, "문서.pdf", [3]),
+    ]
+    assert found.files[0].first.mail_id == 1
+
+
+@pytest.mark.parametrize("match", ["substring", "keyword", "similar"])
+def test_find_attachment_reposts_do_not_pull_in_unmatched_hash_with_same_alias(qa_store, match):
+    conn = qa_store.writer
+    for mid in (1, 2, 3):
+        add_mail(conn, mid, date=f"2026-11-0{mid}T00:00:00Z")
+    for mid, ordinal, name, digest in (
+        (1, 0, "설계.pdf", "a"),
+        (2, 0, "사본.pdf", "a"),
+        (2, 1, "사본.pdf", "b"),
+        (3, 0, None, "a"),
+        (3, 1, "무관.pdf", "c"),
+    ):
+        conn.execute(
+            "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method) VALUES (?,?,?,?,'file')",
+            (mid, ordinal, name, digest * 64),
+        )
+    names = FakeFilenames(["설계.pdf"] if match == "keyword" else [], ["설계.pdf"])
+    port = (
+        reader(qa_store)
+        if match == "substring"
+        else QaReader(conn, qa_store.data_dir, qa_store.config, filenames=names)
+    )
+    query = "설계" if match == "substring" else "찾을파일"
+    found = port.mails_with_attachment(query)
+    assert found.match == match
+    assert [(f.blob_hash, [r.mail_id for r in f.mails]) for f in found.files] == [("a" * 64, [1, 2, 3])]
+    newest = port.mails_with_attachment(query, newest_first=True, limit=1)
+    assert newest.files[0].name == "설계.pdf" and newest.files[0].first.mail_id == 1
+
+
+def test_first_mail_ignores_excluded_mails(qa_store):
+    conn = qa_store.writer
+    for mid, state in ((1, "excluded"), (2, "record_only"), (3, "indexed")):
+        add_mail(conn, mid, state=state, date=f"2026-11-0{mid}T00:00:00Z")
+        add_file(conn, mid)
+    # 보낸 시각 기준으로 고른다. 받은 시각은 더 늦어도 최초 메일이다.
+    conn.execute("UPDATE mail SET received_at='2026-11-30T00:00:00Z' WHERE id=2")
+    found = reader(qa_store).mails_with_attachment("문서", newest_first=True, limit=1)
+    assert len(found.mails) == 1 and found.files[0].first.mail_id == 2
+    assert [r.mail_id for r in found.files[0].mails] == [2]
+
+
+def _lineage(conn):
+    conn.execute("INSERT INTO doc_family(id,stem,ext_group,name) VALUES (1,'설계','pdf','설계')")
+    for mid in (1, 2, 3):
+        add_mail(conn, mid, date=f"2026-11-0{mid}T00:00:00Z")
+        add_file(conn, mid, str(mid) * 64)
+        conn.execute("UPDATE attachment SET filename=? WHERE mail_id=?", (f"설계_v{mid}.pdf", mid))
+        conn.execute(
+            "INSERT INTO doc_version(blob_hash,family_id,label,ordinal,first_mail_id,first_sent_at,is_latest)"
+            " VALUES (?,1,?,?,?, ?,?)",
+            (str(mid) * 64, f"v{mid}", mid, mid, f"2026-11-0{mid}T00:00:00Z", int(mid == 3)),
+        )
+
+
+def test_file_versions_hides_version_whose_first_mail_is_excluded(qa_store):
+    conn = qa_store.writer
+    _lineage(conn)
+    add_mail(conn, 4, date="2026-11-04T00:00:00Z")
+    add_file(conn, 4, "2" * 64)  # 나중 대상 메일에 실려도 최초 메일이 제외된 판은 숨긴다.
+    conn.execute("UPDATE triage_override SET state='excluded' WHERE mail_id=2")
+    versions = reader(qa_store).file_versions("1" * 64)
+    assert [(v.ordinal, v.total, v.is_latest, v.first.mail_id, v.name) for v in versions] == [
+        (1, 3, False, 1, "설계_v1.pdf"),
+        (3, 3, True, 3, "설계_v3.pdf"),
+    ]
+    assert reader(qa_store).file_versions("not-in-family") == ()
+    found = reader(qa_store).mails_with_attachment("설계_v1")
+    assert found.files[0].version == versions[0] and found.files[0].others == (versions[1],)
+
+
+def test_find_attachment_order_is_not_changed_by_latest_version(qa_store):
+    _lineage(qa_store.writer)
+    port = reader(qa_store)
+    assert [f.version.ordinal for f in port.mails_with_attachment("설계").files] == [1, 2, 3]
+    newest = port.mails_with_attachment("설계", newest_first=True, limit=2)
+    assert [f.version.ordinal for f in newest.files] == [3, 2]
+    assert [r.mail_id for r, _ in newest.mails] == [3, 2]
+
+
 class FakeFilenames:
     """이름 색인 대신 정해 둔 키를 돌려준다. ③ 호출 여부를 기록한다."""
 

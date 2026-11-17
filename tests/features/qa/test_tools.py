@@ -65,6 +65,17 @@ def test_find_attachment_registers_query_with_matched_files():
         "order": "oldest",
         "match": "substring",
         "matched_files": ["보고서.docx"],
+        "files": [
+            {
+                "blob_hash": "report",
+                "name": "보고서.docx",
+                "ordinal": None,
+                "total": None,
+                "is_latest": None,
+                "first_mail_id": 1,
+                "mail_count": 1,
+            }
+        ],
     }
     assert query.mail_ids == (1,)
     assert deps.read.attachment_calls == [("보고서", False, 20)]
@@ -79,6 +90,134 @@ def test_find_attachment_marks_similar_names():
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_attachment", name="보고 자료"))
     assert "첨부: 보고서.docx (비슷한 이름)" in text
     assert ledger.get(1).conditions["match"] == "similar"
+
+
+def _attachment_result(files, *, match="substring"):
+    from mailmgr.features.qa.ports import AttachmentMatches
+
+    deps = setup()
+    mails = {r.mail_id: r for f in files for r in f.mails}
+    deps.read.mails_with_attachment = lambda *args, **kwargs: AttachmentMatches(
+        tuple((r, tuple(f.name for f in files if r in f.mails)) for r in mails.values()),
+        match,
+        tuple(files),
+    )
+    return deps
+
+
+def _versioned_file(total=3):
+    from mailmgr.features.qa.ports import AttachmentFile, FileVersion
+
+    versions = tuple(
+        FileVersion(f"h{i}", f"설계_v{i}.pdf", i, total, i == total, row(i)) for i in range(1, total + 1)
+    )
+    return AttachmentFile("h1", "설계_v1.pdf", row(1), (row(1), row(2)), versions[0], versions[1:])
+
+
+def _find_files(files, *, match="substring"):
+    ledger = Ledger()
+    text = Executor(_attachment_result(files, match=match), ledger, Budget(), lambda: None).execute(
+        tool("find_attachment", name="설계")
+    )
+    return text, ledger
+
+
+def test_find_attachment_shows_version_latest_and_at_most_five_other_versions():
+    file = _versioned_file(8)
+    text, _ = _find_files([file])
+    assert "판 1/8" in text and text.count("다른 판:") == 5
+    latest = replace(
+        file, blob_hash="h8", name="설계_v8.pdf", version=file.others[-1], others=(file.version,)
+    )
+    text, _ = _find_files([latest])
+    assert "판 8/8 최신판" in text and "다른 판: 설계_v1.pdf 판 1/8" in text
+
+
+def test_find_attachment_without_family_has_no_version_text():
+    file = replace(_versioned_file(), version=None, others=())
+    text, _ = _find_files([file])
+    assert "첨부: 설계_v1.pdf" in text and "처음 [" in text and "다시 실림 [" in text
+    assert "판 " not in text and "최신판" not in text and "다른 판:" not in text
+
+
+def test_find_attachment_query_evidence_carries_files_and_versions():
+    file = _versioned_file()
+    _, ledger = _find_files([file])
+    query = ledger.get(1)
+    assert query.mail_ids == (1, 2) and query.count == 2
+    assert query.conditions["files"] == [
+        dict(
+            blob_hash="h1",
+            name="설계_v1.pdf",
+            ordinal=1,
+            total=3,
+            is_latest=False,
+            first_mail_id=1,
+            mail_count=2,
+        )
+    ]
+    many = [replace(file, blob_hash=f"hash{i}") for i in range(30)]
+    _, ledger = _find_files(many)
+    assert len(ledger.get(1).conditions["files"]) == 20
+
+
+def test_find_attachment_overflow_drops_other_versions_first():
+    file = replace(_versioned_file(6), name="가" * 150)
+    others = tuple(replace(v, name="나" * 700) for v in file.others)
+    file = replace(file, others=others, mails=tuple(row(i) for i in range(1, 10)))
+    text, _ = _find_files([file])
+    assert len(text) <= TOOL_RESULT_CHARS and "외 " in text
+    assert text.count("다른 판:") < 5
+    assert "다시 실림 [3], [4], [5], [6], [7], [8], [9], [10]" in text
+    # 다른 판을 모두 뺀 다음에도 넘치면 재첨부 번호, 마지막으로 뒤쪽 파일을 뺀다.
+    huge = replace(file, name="다" * 2400, others=(), mails=tuple(row(i) for i in range(1, 201)))
+    text, _ = _find_files([huge])
+    assert len(text) <= TOOL_RESULT_CHARS and "첨부: " + "다" * 100 in text and "외 " in text
+    tail = replace(file, blob_hash="tail", name="라" * 1000, others=(), mails=(row(201),))
+    text, _ = _find_files([huge, tail])
+    assert "다" * 100 in text and "라" * 100 not in text and "외 " in text
+
+
+def test_first_mail_outside_limit_is_registered_and_cited_by_number(qa_store):
+    from mailmgr.app.qa_read import QaReader
+
+    from .conftest import add_file, add_mail
+
+    conn = qa_store.writer
+    for mid in (1, 2):
+        add_mail(conn, mid, date=f"2026-11-0{mid}T00:00:00Z")
+        add_file(conn, mid)
+    deps = replace(setup(), read=QaReader(conn, qa_store.data_dir, qa_store.config))
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("find_attachment", name="문서", order="newest", limit=1)
+    )
+    assert ledger.get(1).mail_ids == (2,) and ledger.get(1).count == 1
+    first = next(ledger.get(n) for n in ledger.numbers if ledger.get(n).mail_id == 1)
+    assert first.kind == "meta" and f"처음 [{first.number}]" in text
+    assert "메일 1" in text and "2026-11-01" in text and "보낸 사람" in text
+    assert "다시 실림 [" in text
+
+
+def test_first_mail_metadata_keeps_sent_date_when_already_registered_as_repost():
+    from mailmgr.features.qa.ports import AttachmentFile
+
+    received = replace(row(2), date="2026-11-30")
+    first = replace(row(2), date="2026-11-02")
+    text, ledger = _find_files(
+        [
+            AttachmentFile("a", "설계.pdf", row(1), (row(1), received)),
+            AttachmentFile("b", "예산.pdf", first, (received,)),
+        ]
+    )
+    line = next(line for line in text.splitlines() if "첨부: 예산.pdf" in line)
+    number = int(line.split("처음 [")[1].split("]")[0])
+    assert ledger.get(number).header["date"] == "2026-11-02"
+
+
+def test_similar_name_match_still_marked():
+    text, ledger = _find_files([_versioned_file()], match="similar")
+    assert "(비슷한 이름)" in text and ledger.get(1).conditions["match"] == "similar"
 
 
 def _with_images(deps, count, *, attachment=True):

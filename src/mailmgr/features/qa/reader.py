@@ -77,7 +77,7 @@ READER_TOOLS = (
     _spec("read_thread", "스레드의 메일 순서를 읽는다. 요약은 안내용이다", _MAIL, ["mail_id"]),
     _spec(
         "read_file",
-        "첨부 텍스트나 이미지 해석을 6000자씩 읽는다",
+        "첨부 텍스트나 이미지 해석을 6000자씩 읽는다. 최신이 아닌 판에는 판 안내를 함께 보인다",
         {**_MAIL, **_OFFSET, "blob_hash": {"type": "string"}},
         ["mail_id", "blob_hash"],
     ),
@@ -230,6 +230,17 @@ def explore(
                     text[offset : offset + PAGE_CHARS],
                 )
             )
+            versions = deps.read.file_versions(digest)
+            version = next((v for v in versions if v.blob_hash == digest), None)
+            latest = next((v for v in versions if v.is_latest), None)
+            if version is not None and not version.is_latest:
+                latest_note = (
+                    f"최신판은 {latest.name} "
+                    f"(판 {latest.ordinal}/{latest.total}, 메일 {latest.first.mail_id})이다."
+                    if latest is not None
+                    else "최신판은 현재 조회 대상에서 확인할 수 없다."
+                )
+                body["version_note"] = f"이 파일은 판 {version.ordinal}/{version.total}이다. {latest_note}"
             return dict(
                 **body,
                 header=header,

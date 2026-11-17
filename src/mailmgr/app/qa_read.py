@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any, Protocol
@@ -12,9 +13,11 @@ from typing import Any, Protocol
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
-from mailmgr.features.attachments.qa_read import blobs_with_text, extracted_text, image_info
+from mailmgr.features.attachments.qa_read import blobs_with_text, doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.qa_read import (
+    attachment_hashes,
+    attachment_hashes_matching,
     attachment_matches,
     attachment_names,
     attachments_named,
@@ -38,8 +41,10 @@ from mailmgr.features.qa.domain.grep import like_key, matching_lines, squash
 from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
+    AttachmentFile,
     AttachmentMatches,
     FileRef,
+    FileVersion,
     GrepHit,
     GrepResult,
     Identity,
@@ -167,8 +172,11 @@ class QaReader:
         self, name: str, *, newest_first: bool = False, limit: int = 20
     ) -> AttachmentMatches:
         """① 부분 일치, ② 없으면 이름 색인 키워드, ③ 그래도 없으면 비슷한 이름 5개(의미 검색 준비 때만)."""
-        tiers: list[tuple[str, Callable[[], dict[int, list[str]]]]] = [
-            ("substring", lambda: attachment_matches(self.conn, name))
+        tiers: list[tuple[str, Callable[[], tuple[dict[int, list[str]], dict[str, str]]]]] = [
+            (
+                "substring",
+                lambda: (attachment_matches(self.conn, name), attachment_hashes_matching(self.conn, name)),
+            )
         ]
         if self.filenames is not None:
             names = self.filenames
@@ -177,21 +185,97 @@ class QaReader:
                 ("similar", lambda: self._named(names.similar(name, limit=5))),
             ]
         for match, find in tiers:
-            matches = find()
+            matches, hashes = find()
             rows = sorted(
                 self.rows(list(matches)), key=lambda r: (r.date or "", r.mail_id), reverse=newest_first
             )
             if rows:
-                return AttachmentMatches(
-                    tuple((r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))]), match
-                )
+                found = tuple((r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))])
+                return AttachmentMatches(found, match, self._attachment_files(found, hashes))
         return AttachmentMatches()
 
-    def _named(self, keys: Sequence[str]) -> dict[int, list[str]]:
+    def _first_file_mail(self, digest: str) -> MailRow | None:
+        candidates = []
+        for mid in mails_with_blob(self.conn, digest):
+            if not any(h == digest for h, _ in attachment_hashes(self.conn, mid)):
+                continue
+            candidates.extend(self._select("m.id=?", (mid,)))
+        if not candidates:
+            return None
+        first = min(candidates, key=lambda r: (r["sent_at"] or r["time"] or "", r["id"]))
+        return replace(self._row(first), date=first["sent_at"] or first["time"])
+
+    def file_versions(self, blob_hash: str) -> tuple[FileVersion, ...]:
+        versions = doc_versions(self.conn, blob_hash)
+        result = []
+        for version in versions:
+            first = self.rows([int(version["first_mail_id"])])
+            if not first:
+                continue
+            name = next(
+                (
+                    name
+                    for digest, name in attachment_hashes(self.conn, first[0].mail_id)
+                    if digest == version["blob_hash"]
+                ),
+                "",
+            )
+            result.append(
+                FileVersion(
+                    version["blob_hash"],
+                    name,
+                    int(version["ordinal"]),
+                    len(versions),
+                    bool(version["is_latest"]),
+                    replace(first[0], date=version["first_sent_at"]),
+                )
+            )
+        return tuple(result)
+
+    def _attachment_files(
+        self, found: tuple[tuple[MailRow, tuple[str, ...]], ...], hashes: dict[str, str]
+    ) -> tuple[AttachmentFile, ...]:
+        # 이름이 맞은 해시는 이름을 바꾸거나 이름 없이 다시 첨부한 메일에서도 묶는다.
+        grouped: dict[str, list[MailRow]] = {}
+        names: dict[str, str] = {}
+        for row, _ in found:
+            for digest, name in attachment_hashes(self.conn, row.mail_id):
+                if digest in hashes:
+                    mails = grouped.setdefault(digest, [])
+                    if row not in mails:
+                        mails.append(row)
+                    names.setdefault(digest, name)
+        result = []
+        for digest, mails in grouped.items():
+            first = self._first_file_mail(digest)
+            if first is None:
+                continue
+            versions = self.file_versions(digest)
+            version = next((v for v in versions if v.blob_hash == digest), None)
+            result.append(
+                AttachmentFile(
+                    digest,
+                    names[digest] or hashes[digest],
+                    first,
+                    tuple(mails),
+                    version,
+                    tuple(v for v in versions if v.blob_hash != digest),
+                )
+            )
+        return tuple(result)
+
+    def _named(self, keys: Sequence[str]) -> tuple[dict[int, list[str]], dict[str, str]]:
         wanted = set(keys)
-        return (
+        matches = (
             attachments_named(self.conn, lambda filename: filename_key(filename) in wanted) if wanted else {}
         )
+        hashes = {
+            digest: name
+            for mid in matches
+            for digest, name in attachment_hashes(self.conn, mid)
+            if filename_key(name) in wanted
+        }
+        return matches, hashes
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
         initial = self.rows([mail_id])

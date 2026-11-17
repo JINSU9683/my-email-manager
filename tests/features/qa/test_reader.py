@@ -122,6 +122,27 @@ def test_read_file_preserves_location_and_registers_images():
     )
 
 
+def test_read_file_notes_non_latest_version_and_latest_has_no_note():
+    from mailmgr.features.qa.ports import FileVersion
+
+    from .fakes import row
+
+    versions = tuple(FileVersion(f"h{i}", f"설계_v{i}.pdf", i, 3, i == 3, row(i)) for i in (1, 2, 3))
+    for i in (1, 3):
+        deps = setup(tool("read_file", mail_id=1, blob_hash=f"h{i}"), tool("report", quotes=[], note=""))
+        deps.read.mails[1] = replace(
+            deps.read.mails[1], files=(FileRef(f"h{i}", i, versions[i - 1].name, "attachment", True, None),)
+        )
+        deps.read.files[(1, f"h{i}")] = BODY
+        deps.read.versions = {f"h{i}": versions}
+        explore(deps, mail_id=1)
+        text = next(m.text for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage))
+        if i == 1:
+            assert '"version_note": "이 파일은 판 1/3이다. 최신판은 설계_v3.pdf' in text
+        else:
+            assert "version_note" not in text
+
+
 def test_large_tool_arguments_never_overflow_next_model_call():
     import json
 
