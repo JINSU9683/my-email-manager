@@ -76,3 +76,48 @@ CREATE TABLE image_summary (
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        "interpretation",
+        4,
+        """
+CREATE TABLE thread_card (
+ thread_id INTEGER PRIMARY KEY REFERENCES thread(id) ON DELETE CASCADE,
+ status TEXT NOT NULL CHECK(status IN ('done','failed')),
+ method TEXT NOT NULL CHECK(method IN ('llm','rule')),
+ summary TEXT NOT NULL DEFAULT '' CHECK(length(summary)<=200),
+ state TEXT NOT NULL DEFAULT 'unknown' CHECK(state IN ('open','resolved','unknown')),
+ state_mail_id INTEGER, state_quote TEXT NOT NULL DEFAULT '',
+ input_hash TEXT NOT NULL, failed_hash TEXT,
+ format INTEGER NOT NULL DEFAULT 1, mail_count INTEGER NOT NULL DEFAULT 0,
+ truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+ dropped INTEGER NOT NULL DEFAULT 0, model TEXT,
+ ai_run_id INTEGER REFERENCES ai_run(id), created_at TEXT NOT NULL
+);
+CREATE TABLE thread_card_mail (
+ thread_id INTEGER NOT NULL REFERENCES thread_card(thread_id) ON DELETE CASCADE,
+ mail_id INTEGER NOT NULL, line TEXT NOT NULL CHECK(length(line)<=100),
+ role TEXT NOT NULL, body_hash TEXT NOT NULL,
+ PRIMARY KEY(thread_id,mail_id)
+);
+CREATE INDEX thread_card_mail_mail ON thread_card_mail(mail_id);
+CREATE TABLE thread_card_item (
+ thread_id INTEGER NOT NULL REFERENCES thread_card(thread_id) ON DELETE CASCADE,
+ seq INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('decision','change','result','action')),
+ text TEXT NOT NULL CHECK(length(text)<=120), owner TEXT NOT NULL DEFAULT '',
+ due TEXT NOT NULL DEFAULT '', mail_id INTEGER NOT NULL, quote TEXT NOT NULL,
+ item_state TEXT NOT NULL DEFAULT '', state_mail_id INTEGER,
+ state_quote TEXT NOT NULL DEFAULT '', PRIMARY KEY(thread_id,seq)
+);
+-- 메일 행이 이미 지워져도 카드의 구성원 기록으로 찾아 같은 트랜잭션에서 지운다.
+CREATE TRIGGER interpretation_purge_thread_card AFTER INSERT ON event
+WHEN NEW.type='mail.purged'
+BEGIN
+ DELETE FROM thread_card WHERE thread_id IN (
+  SELECT thread_id FROM thread_card_mail WHERE mail_id=json_extract(NEW.payload,'$.mail_id')
+ );
+END;
+""",
+    )
+)
