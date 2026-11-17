@@ -449,6 +449,36 @@ def test_split_name(name, stem, label, group):
 
 **검증**: `uv run pytest tests/features/qa`와 전체 검증 명령.
 
+## T6b. 판 정보가 닿는 곳 넓히기
+
+선행: T6, T8 문서 계보 측정(미달). 설계: [문서 계보](../design-docs/ingest-structuring-design.md#문서-계보)의 "판 정보가 닿는 곳 넓히기". 사용자 결정 2026-11-17(B안).
+
+**파일**: 고침 `src/mailmgr/features/qa/reader.py`, `src/mailmgr/features/qa/tools.py`, 필요하면 `src/mailmgr/features/qa/ports.py`·`src/mailmgr/app/qa_read.py`, `tests/features/qa/`의 해당 시험. `qa_main` 프롬프트는 고치지 않는다.
+
+**내놓는 것**
+
+- `read_mail`의 `files` 항목에 판 글(계보가 있을 때만): 판 `n/m`, 최신 여부, 최신이 아니면 최신판 이름과 처음 실린 메일 번호.
+- `read_file`: 최신판에도 판 글("이 파일은 판 3/3, 최신판이다"). 최신이 아닌 판의 기존 안내는 그대로.
+- 검색 결과(`find_evidence`·`explore` 등)에서 첨부 조각 후보를 보일 때 파일 이름 옆에 판 글.
+- 판 글은 조회 조건 근거로 등록해 번호를 준다(`find_attachment`의 `conditions.files`와 같은 항목). 근거 확인이 "최신판은 …" 주장을 확인할 수 있어야 한다.
+- 순위·찾는 방법·도구 결과 한도 규칙은 그대로.
+
+**시험**
+
+- `test_read_mail_files_carry_version_and_latest`
+- `test_read_mail_file_without_family_has_no_version`
+- `test_read_file_latest_version_has_note`
+- `test_search_candidate_attachment_header_shows_version`
+- `test_version_text_registered_as_query_evidence_and_citable`
+
+**단계**
+
+- [ ] 시험 작성 후 실패 확인
+- [ ] 구현과 검증 명령 통과 후 커밋
+- [ ] 조정자: 계보 9문항 3회 다시 재기(`data-lin`), 결과 기록
+
+**수용 기준**: 계보 9문항 3회 평균 7문항 이상(T8 기준과 같다). 미달이면 원인을 적고 보고한다.
+
 ## T7. 단계 1 측정 도구
 
 선행: T4. 설계: [회신 문맥 줄](../design-docs/ingest-structuring-design.md#회신-문맥-줄), [생각 모드 측정](../design-docs/ingest-structuring-design.md#생각-모드-측정).
