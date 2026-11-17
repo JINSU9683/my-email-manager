@@ -3,7 +3,7 @@ type: Design
 title: 첨부와 메일 해석
 description: 정규화층의 첨부 텍스트 추출·장식 이미지 판별과, AI층의 이미지 설명·첨부 설명·본문과의 관계·메일 요약(메일 해석 문서)
 status: accepted
-last_updated: 2026-11-10
+last_updated: 2026-11-17
 ---
 
 # 첨부와 메일 해석
@@ -36,6 +36,7 @@ last_updated: 2026-11-10
 |---|---|---|---|---|
 | `attachments.extract` | attachments | CPU | `mail.triaged` | 첨부 텍스트(규칙), 이미지 크기·장식 여부 → `attachment.text_ready` |
 | `attachments.office` | attachments | Office COM | `needs_office` 및 실패 재시도 | 읽기 전용 텍스트 → `attachment.text_ready` |
+| `attachments.lineage` | attachments | CPU | 실행마다 전체(물결·정기 실행에서 `attachments.office` 다음) | 문서 계보 표 `doc_family`·`doc_version`(규칙, 모델 없음) |
 | `interpretation.files` | interpretation | GPU | 표에서 처리 전 해시를 찾음 | 이미지 설명, 스캔 PDF 글자, 첨부 설명(해시 단위) |
 | `interpretation.mails` | interpretation | GPU | 표에서 처리 전·입력이 바뀐 메일을 찾음 | 본문과의 관계, 메일 요약, 메일 해석 문서 → `mail.interpreted` |
 
@@ -75,6 +76,16 @@ last_updated: 2026-11-10
 - 샘플 실측(6단계, 왼쪽 위 칸만 채우던 때): 정답에 텍스트 층이 있는 문서 57개의 추출 텍스트가 정답 문서 텍스트와 평균 0.992(최저 0.948, `.eml`) 맞았다(표 기호·공백을 지우고 비교). 텍스트 층 없는 PDF 2개는 스캔본으로 판별된다.
 - `.msg`·`.eml` 안의 첨부 중 이미지·스캔 PDF는 텍스트로 바꾸지 않고 "텍스트 층 없음(스캔본·이미지)"이라고 적는다. 수집 모듈의 메일 파서를 쓰지 않는 이유: 기능 모듈끼리 import하지 않으며, 첨부 안의 메일을 메일 행으로 만들면 같은 Message-ID의 복사본이 스레드·인용 매칭에 섞인다.
 - **docling을 미룬 이유**: docling은 torch를 필수로 끌어와 PyPI CPU판 torch가 깔린다(임베딩 단계의 GPU판 고정과 충돌, PoC-4). 복잡한 PDF 레이아웃에서 부족하면 추출기 포트 뒤에서 docling으로 바꾼다.
+
+## 문서 계보 (정규화층)
+
+같은 문서의 여러 판을 규칙으로 묶고 순서를 매긴다. 규칙(뿌리 이름, 판 표시, 묶는 조건, 순서)은 [적재 단계 구조화](ingest-structuring-design.md#문서-계보)가 기준이다.
+
+- **작업**: `attachments.lineage`(`LineageJob`). 한 묶음에서 대상 전체를 다시 계산해 바뀐 행만 고치고 끝난다. 메일별 완료 기록을 쓰지 않으므로 물결의 미완료 조건에는 들지 않는다. 모델을 쓰지 않는다.
+- **대상**: 등재·기록 전용 메일의 일반 첨부(본문 이미지·이미지 첨부·이름 없는 첨부 제외). 처음 실린 메일·시각·보낸 사람도 대상 메일 안에서 구한다. 스레드는 `thread_member.thread_id`로 가른다.
+- **읽는 범위**: 첨부 텍스트(`attachment_text.text_md`)는 뿌리 이름과 확장자 묶음이 같은 해시가 2개 이상인 후보만 읽는다. 첨부 3만 개에서도 5초 안에 끝나야 한다.
+- **저장**: 판이 2개 이상인 계보만 저장한다. 판이 1개로 줄면 계보를 지운다. 계보 표에는 모델이 만든 글을 넣지 않는다.
+- **읽기**: `attachments/qa_read.py`의 `doc_versions(conn, digest)`가 그 해시가 속한 계보의 모든 판을 순서대로 준다(질문 탭 `find_attachment`가 쓴다).
 
 ## 장식 이미지 (정규화층)
 
