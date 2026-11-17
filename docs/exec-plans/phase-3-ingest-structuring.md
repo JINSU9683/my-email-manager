@@ -988,3 +988,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-17: 커밋하지 않고 두었던 질문 에이전트 429 재시도를 사용자 결정으로 커밋했다(`be34ccd`). 새벽 기준 모델 측정이 이 코드로 돈다.
 - 2026-11-17: **T6 병합**(작업 `242bcf9`). 기존 시험은 `test_find_attachment_registers_query_with_matched_files`의 기대에 `conditions.files`만 더했다. 통합 브랜치 전체 pytest·ruff·lint-imports·mypy 통과.
 - 2026-11-17: **해석 중단 버그 수정 병합**(작업 `163ecd8`, 사용자 결정 "지금 고치기"). T4 구축 중 Ollama의 `token repeat limit` 500을 연결 오류로 보아 해석 작업 전체가 멈췄다. 설계(`attachments-design.md`, `llm-gateway-design.md`)에 입력 탓 서버 오류는 항목 실패라는 예외를 먼저 적고, 게이트웨이의 `input_aborted`로 그 5xx를 연결 오류에서 뺐다. 단계 재시도 뒤 항목만 `failed`로 남고 다음 실행에서 다시 고르지 않는다.
+- 2026-11-17: **T8 부분 결정(사용자).** 회신 문맥 줄은 채택하지 않는다(`poc/` 측정 순증 1문항, 여러 스레드 문항 1문항 감소). 긴 입력은 둘 다 한다: 첨부 설명 단계 기본 문맥을 16,384로 올리고, 로컬 연결에도 입력 예산을 적용해 자른다(`attachments-design.md`·`llm-settings-spec.md`를 먼저 고쳤다). 이미 해석한 파일은 다시 해석하지 않는다.
