@@ -37,6 +37,10 @@ SDK 내부 재시도는 끄고 게이트웨이가 각 실제 전송을 센다. `
 
 남은 예산으로 줄인 모델 timeout이 다 되어 난 시간 초과는 연결 실패가 아니라 예산 소진이다. 다시 보내지 않고 `LlmUnavailable`의 하위 형식 `BudgetExhausted`를 내며, 질문 실행은 이를 `timeout`으로 기록한다(받는 쪽이 `LlmUnavailable`로 잡던 동작은 그대로). 이유: 2026-11-18 기준 모델(nemotron) 110문항에서 6문항이 `llm_unavailable`로 끝났는데, 4문항은 질문 실행 90초 한도에 걸려 줄어든 timeout이 끝난 것이었고 2문항(시간 초과 1, 서버 오류 1)만 실제 외부 API 실패였다. 한 번의 일시 실패로 문항 전체가 실패하지 않게 하고, 시간 한도와 연결 실패를 구별한다.
 
+## 형식 실패 재시도의 생각 모드
+
+단계 설정 `retry_thinking`(기본 끔, 기본 단계 중 `mail_interpretation`·`attachment_description`만 켬)이 켜져 있고 단계의 `thinking`이 꺼져 있으면, 응답 검증 재시도(`retries`로 세는 시도: 빈 응답, 출력 한도 도달, 도구·JSON 형식 오류, 단계 검증 실패)는 생각 모드를 켜고 출력 한도를 `max(max_tokens, 2048)`로 올려 보낸다. 첫 시도와 연결 실패 재전송·429 재전송은 원래 설정 그대로다. `ai_run.params`의 `thinking`·`max_tokens`는 그 시도에 실제로 쓴 값을 남긴다. 생각 모드를 지원하지 않는 모델·연결이면 원래 설정으로 다시 보낸다. 등재 판정·이미지 요약처럼 출력 한도가 작은 단계는 기본으로 켜지 않는다.
+
 ## 멈춘 호출의 실행 기록
 
 실제로 보낸 시도는 결과와 관계없이 `ai_run`에 한 줄씩 남긴다. 연결 실패·시간 초과·5xx로 `LlmUnavailable`을 낼 때(응답 본문이 입력 탓 중단을 알리는 5xx, 예: Ollama의 "token repeat limit"은 제외하고 그 시도의 실패로 본다)와 429 뒤 대화형 예산이 끝나 `RateLimited`를 낼 때도 그 시도를 `failed`, 오류는 형식 이름(`TimeoutError`, `RateLimited` 등)만으로 기록하고 예외를 낸다. 보내기 전에 자리가 나지 않은 `RateLimited`와 연결 시험 중지는 호출이 없었으므로 남기지 않는다.
