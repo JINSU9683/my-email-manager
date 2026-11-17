@@ -14,6 +14,14 @@ from .conftest import add_mail
 from .fakes import setup, tool
 
 
+def test_error_code_maps_budget_exhausted_to_timeout():
+    from mailmgr.core.llm import gateway
+    from mailmgr.features.qa.runner import error_code
+
+    budget_error = getattr(gateway, "BudgetExhausted", LlmUnavailable)("한도")
+    assert error_code(budget_error) == "timeout"
+
+
 def wait_done(runner, tid):
     deadline = time.monotonic() + 5
     while runner.busy() and time.monotonic() < deadline:

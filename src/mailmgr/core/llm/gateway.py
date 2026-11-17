@@ -87,6 +87,14 @@ class LlmUnavailable(KeepsRuns, RuntimeError):
     """
 
 
+class BudgetExhausted(LlmUnavailable):
+    """남은 실행 예산으로 줄인 모델 timeout이 끝났다."""
+
+
+TRANSIENT_DELAYS = (5.0, 15.0)
+MIN_RETRY_SECONDS = 5.0
+
+
 _RETRY_LATER_CODES = frozenset({404, 408, 429})  # 모델 없음(설정)·시간 초과·과부하
 
 
@@ -196,6 +204,10 @@ def _unavailable(exc: Exception) -> bool:
         return True
     name = type(exc).__name__
     return "Connection" in name or "Timeout" in name
+
+
+def _timeout(exc: Exception) -> bool:
+    return isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "Timeout" in type(exc).__name__
 
 
 @lru_cache(maxsize=128)
@@ -553,7 +565,15 @@ class LlmCall:
         full = [*system, *body]
         attempts = st.retries + 1
         sent: list[RunRow] = []
-        for attempt in range(1, attempts + 1):
+        attempt, resend = 1, 0
+        clipped = False
+
+        def send(messages: Sequence[BaseMessage], remaining: float | None) -> BaseMessage:
+            nonlocal clipped
+            clipped = remaining is not None and remaining < st.timeout
+            return self._send(model, messages, remaining)
+
+        while attempt <= attempts:
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
             tool_calls: tuple[ToolCall, ...] = ()
@@ -562,6 +582,8 @@ class LlmCall:
             stats = RateStats()
             # 호출을 멈추는 예외. 실제로 보낸 시도면 기록을 남기고, 그때까지의 기록을 들려 보낸다.
             stop: KeepsRuns | None = None
+            clipped = False
+
             try:
                 attempt_messages = (
                     [*full, HumanMessage(self.retry_instruction)]
@@ -577,7 +599,7 @@ class LlmCall:
                 reply = limiter.call(
                     self.rate_key,
                     ep.rpm,
-                    partial(self._send, model, attempt_messages),
+                    partial(send, attempt_messages),
                     deadline=shifted,
                     stats=stats,
                     server_wait=self.server_wait,
@@ -622,7 +644,8 @@ class LlmCall:
                     body = list(fit(limit))
                     full = [*system, *body]
                 elif not isinstance(exc, InvalidResponse) and _unavailable(exc):
-                    stop = LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}")
+                    failure = BudgetExhausted if clipped and _timeout(exc) else LlmUnavailable
+                    stop = failure(f"{ep.name} 연결 실패: {type(exc).__name__}")
                     stop.__cause__ = exc
                 status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
                 # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
@@ -640,6 +663,7 @@ class LlmCall:
                         "thinking": thinking is True,
                         "waited_seconds": round(stats.waited_seconds, 3),
                         "http_429_count": stats.http_429_count,
+                        "resend": resend,
                     },
                     sort_keys=True,
                 ),
@@ -658,6 +682,19 @@ class LlmCall:
                 raise tools_error from None
             if stop is not None:
                 stop.runs = sent
+                if isinstance(stop, LlmUnavailable) and not isinstance(stop, BudgetExhausted):
+                    # 429로 미룬 마감까지 반영하며, 최소 호출 시간까지 확보될 때만 다시 보낸다.
+                    shifted = (
+                        deadline + limiter.server_delay() - base_server
+                        if deadline is not None and self.server_wait
+                        else deadline
+                    )
+                    if resend < len(TRANSIENT_DELAYS):
+                        delay = TRANSIENT_DELAYS[resend]
+                        if shifted is None or limiter.clock() + delay + MIN_RETRY_SECONDS <= shifted:
+                            limiter.wait(delay)
+                            resend += 1
+                            continue
                 raise stop
             if status == "done" or attempt == attempts:
                 done = status == "done"
@@ -671,6 +708,8 @@ class LlmCall:
                     tool_calls if done else (),
                     original if done else None,
                 )
+            attempt += 1
+            resend = 0
         raise AssertionError("도달할 수 없는 재시도 상태")
 
     def _send(

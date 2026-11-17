@@ -31,6 +31,13 @@ from mailmgr.core.llm.rate_limit import RateLimiter
 from mailmgr.features.interpretation.domain.rules import parse_mail_reply
 from mailmgr.features.interpretation.service import _validate_vision
 
+from .test_llm_rate_limit import Clock
+
+
+@pytest.fixture(autouse=True)
+def fake_retry_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mailmgr.core.llm.gateway.PROCESS_RATE_LIMITER", Clock().limiter())
+
 
 @pytest.mark.parametrize(
     "bad",
@@ -153,7 +160,7 @@ def test_other_500_still_unavailable(tmp_path: Path, code: int) -> None:
         with pytest.raises(LlmUnavailable):
             gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
         rows = store.writer.execute("SELECT status, error, attempt FROM ai_run").fetchall()
-        assert [tuple(row) for row in rows] == [("failed", "ResponseError", 1)]
+        assert [tuple(row) for row in rows] == [("failed", "ResponseError", 1)] * 3
     finally:
         store.close()
 
@@ -200,7 +207,7 @@ def test_unavailable_call_is_recorded_before_stopping(tmp_path: Path, exc: Excep
     with pytest.raises(LlmUnavailable):
         gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
     rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
-    assert [tuple(r) for r in rows] == [("failed", "InvalidResponse", 1), ("failed", error, 2)]
+    assert [tuple(r) for r in rows] == [("failed", "InvalidResponse", 1), *[("failed", error, 2)] * 3]
     store.close()
 
 
@@ -254,7 +261,7 @@ def test_unavailable_runs_survive_job_rollback(tmp_path: Path, detached: bool) -
     runner = JobRunner(store, {"llm": Handler()})
     assert runner.run(runner.submit("llm")) == JobState.FAILED
     rows = store.writer.execute("SELECT stage, status, error FROM ai_run").fetchall()
-    assert [tuple(r) for r in rows] == [("triage", "failed", "TimeoutError")]
+    assert [tuple(r) for r in rows] == [("triage", "failed", "TimeoutError")] * 3
     store.close()
 
 
@@ -273,7 +280,7 @@ def test_unavailable_runs_survive_item_isolation(tmp_path: Path) -> None:
 
     runner = JobRunner(store, {"llm": Handler()})
     assert runner.run(runner.submit("llm")) == JobState.DONE
-    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 1
+    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 3
     store.close()
 
 

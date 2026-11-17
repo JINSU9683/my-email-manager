@@ -38,6 +38,29 @@ class RateStats:
     http_429_count: int = 0
 
 
+class _StopCheck:
+    """요청 자리와 재전송 대기에 같은 멈춤 유예 규칙을 적용한다."""
+
+    def __init__(self, clock: Callable[[], float], cancelled: Callable[[], bool] | None = None) -> None:
+        self.clock, self.cancelled = clock, cancelled
+        self.since: float | None = None
+
+    def __call__(self) -> bool:
+        if self.cancelled is not None and self.cancelled():
+            raise TestStopped("연결 시험 중지")
+        abandoned = abandoned_call()
+        if abandoned is not None and abandoned.is_set():
+            raise JobInterrupted()
+        stop = job_stop_requested()
+        if stop is not None and stop():
+            self.since = self.clock() if self.since is None else self.since
+            if self.clock() - self.since >= STOP_GRACE_SECONDS:
+                raise JobInterrupted()
+            return True
+        self.since = None
+        return False
+
+
 @dataclass
 class _Window:
     sent: deque[float] = field(default_factory=deque)
@@ -99,6 +122,17 @@ class RateLimiter:
         self._windows: dict[tuple[str, str], _Window] = {}
         # 서버 429 때문에 기다린 구간(겹치지 않게 합친 [시작, 끝]). 질문 실행 시간에서 뺀다.
         self._server_spans: list[tuple[float, float]] = []
+
+    def wait(self, seconds: float) -> None:
+        """일시 실패 대기. 실제·가짜 시계 모두 같은 방식으로 재고 중단을 확인한다."""
+        end = self.clock() + seconds
+        stopped = _StopCheck(self.clock)
+        while True:
+            stopping = stopped()
+            remaining = end - self.clock()
+            if remaining <= 0 and not stopping:
+                return
+            self.sleep(min(POLL_SECONDS, remaining) if remaining > 0 else POLL_SECONDS)
 
     def _window_delay(self, state: _Window, rpm: int | None, now: float) -> float:
         while state.sent and state.sent[0] <= now - self.window:
@@ -165,23 +199,7 @@ class RateLimiter:
             return deadline + (self.server_delay() - base_server) if server_wait else deadline
 
         retries = 0
-        stopping_since: float | None = None
-
-        def stopped() -> bool:
-            nonlocal stopping_since
-            if cancelled is not None and cancelled():
-                raise TestStopped("연결 시험 중지")
-            abandoned = abandoned_call()
-            if abandoned is not None and abandoned.is_set():
-                raise JobInterrupted()
-            stop = job_stop_requested()
-            if stop is not None and stop():
-                stopping_since = self.clock() if stopping_since is None else stopping_since
-                if self.clock() - stopping_since >= STOP_GRACE_SECONDS:
-                    raise JobInterrupted()
-                return True
-            stopping_since = None
-            return False
+        stopped = _StopCheck(self.clock, cancelled)
 
         def report(seconds: float | None) -> None:
             report_rate_wait(seconds)
