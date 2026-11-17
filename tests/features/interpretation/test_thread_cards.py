@@ -381,3 +381,160 @@ def test_remote_limit_shrinks_input_through_fit_and_truncated_reflects_sent_inpu
     env.make()
     assert len(lengths) == 2 and lengths[1] < lengths[0]
     assert env.card()["status"] == "done" and env.card()["truncated"] == 1
+
+
+def recent_runner(env: Env, *, batch_size: int = 50, gateway: bool = True, **kwargs: Any) -> JobRunner:
+    from datetime import datetime
+
+    from mailmgr.features.interpretation.recent import RECENT, RecentJob
+
+    return JobRunner(
+        env.store,
+        {
+            RECENT: RecentJob(
+                env.store.blobs,
+                env.store.data_dir / "okf",
+                env.state,
+                env.gateway if gateway else None,
+                owners=lambda c: ["sky@example.test"],
+                batch_size=batch_size,
+                clock=kwargs.pop("clock", lambda: datetime(2026, 1, 1, 3)),
+                **kwargs,
+            )
+        },
+    )
+
+
+def test_recent_order_is_files_then_card_then_mail_stage(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.file(1, ready=False)
+    runner = recent_runner(env)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert [s for s, _ in env.calls] == ["attachment_description", tc.THREAD_STAGE, "mail_interpretation"]
+    assert env.c.execute("SELECT summary FROM mail_interpretation").fetchone()[0] == "기존 메일 요약"
+    assert env.c.execute("SELECT relation FROM file_relation").fetchone()[0] == "기존 관계"
+
+
+def test_recent_selects_threads_by_latest_mail_and_never_splits_a_thread(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    for mid, tid in [(1, 1), (5, 1), (3, 2), (4, 2), (2, 3)]:
+        env.add(mid, tid)
+    runner = recent_runner(env, batch_size=2)
+    jid = runner.submit(RECENT)
+    assert runner.run(jid, max_batches=1) == JobState.RUNNING
+    assert [r[0] for r in env.c.execute("SELECT mail_id FROM mail_interpretation ORDER BY mail_id")] == [1, 5]
+    assert [r[0] for r in env.c.execute("SELECT thread_id FROM thread_card")] == [1]
+    cursor = json.loads(
+        env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
+    )
+    assert cursor["after_thread"][1] == 1 and cursor["processed_mails"] == 2
+    assert runner.run(jid) == JobState.DONE
+
+
+def test_batch_size_one_commits_file_card_and_each_mail_separately(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.add(2)
+    env.file(1, ready=False)
+    runner = recent_runner(env, batch_size=1)
+    jid = runner.submit(RECENT)
+    for stage, cards, mails in [
+        ("attachment_description", 0, 0),
+        (tc.THREAD_STAGE, 1, 0),
+        ("mail_interpretation", 1, 1),
+        ("mail_interpretation", 1, 2),
+    ]:
+        runner.run(jid, max_batches=1)
+        assert env.calls[-1][0] == stage
+        assert env.c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == cards
+        assert env.c.execute("SELECT COUNT(*) FROM mail_interpretation").fetchone()[0] == mails
+    assert len(env.calls) == 4
+    assert runner.run(jid) == JobState.DONE
+
+
+def test_thread_of_record_only_mails_gets_no_card_but_mail_stage_runs(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.states[1] = "record_only"
+    runner = recent_runner(env)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert env.card() is None and env.calls == []
+    assert env.c.execute("SELECT summary_method FROM mail_interpretation").fetchone()[0] == "record_only"
+
+
+def test_window_end_stops_before_next_card_and_resume_makes_no_duplicate_call(env: Env) -> None:
+    from datetime import datetime
+
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.add(2, 2)
+    inside = True
+    original = env.models
+
+    def models(ep: Any, st: Any, key: Any) -> Any:
+        nonlocal inside
+        if st.stage == tc.THREAD_STAGE:
+            inside = False
+        return original(ep, st, key)
+
+    env.gateway.chat_factory = models
+    runner = recent_runner(env, clock=lambda: datetime(2026, 1, 1, 3 if inside else 7))
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert len(env.calls) == 1 and env.c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == 1
+    inside = True
+    env.gateway.chat_factory = original
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert len([s for s, _ in env.calls if s == tc.THREAD_STAGE]) == 2
+
+
+def test_old_cursor_key_is_ignored_after_upgrade(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    runner = recent_runner(env)
+    jid = runner.submit(RECENT)
+    env.c.execute(
+        "INSERT INTO job_checkpoint(job_id,cursor,updated_at) VALUES (?,?,'2026-01-01')",
+        (jid, json.dumps({"after": ["1900-01-01", 0]})),
+    )
+    assert runner.run(jid) == JobState.DONE
+    assert env.card() is not None
+
+
+def test_remaining_and_backlog_count_mails_of_threads_with_pending_card(env: Env) -> None:
+    from mailmgr.app.interpretation import backlog
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.add(2)
+    runner = recent_runner(env)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    env.c.execute("DELETE FROM thread_card")
+    for mid in (1, 2):
+        env.c.execute("INSERT INTO triage_override VALUES (?,'indexed','2026-01-01')", (mid,))
+    assert backlog(env.c)["remaining_mails"] == 2
+    jid = runner.submit(RECENT)
+    assert runner.run(jid) == JobState.DONE
+    cursor = json.loads(
+        env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
+    )
+    assert cursor["processed_mails"] == 2 and cursor["remaining_mails"] == 0
+
+
+def test_recent_without_gateway_counts_only_finished_threads(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    runner = recent_runner(env, gateway=False)
+    jid = runner.submit(RECENT)
+    assert runner.run(jid) == JobState.DONE
+    cursor = json.loads(
+        env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
+    )
+    assert cursor["processed_mails"] == 0 and cursor["remaining_mails"] == 1

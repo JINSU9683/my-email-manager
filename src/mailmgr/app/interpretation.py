@@ -7,7 +7,8 @@ from typing import Any
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
-from mailmgr.features.interpretation.recent import pending_mails
+from mailmgr.features.interpretation.recent import pending_work
+from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.service import current_state
 
 WINDOW_KEY = "interpretation.window"
@@ -18,7 +19,8 @@ def load_window(config: ConfigStore) -> InterpretationWindow:
 
 
 def backlog(conn: sqlite3.Connection, config: ConfigStore | None = None) -> dict[str, Any]:
-    remaining = len(pending_mails(conn, current_state))
+    owners = owner_identity(conn, config).addresses
+    remaining = sum(len(work.mail_ids) for work in pending_work(conn, current_state, owners))
     speed = None
     # 0통 처리하고 미룬 실행은 이전의 실제 측정값을 지우지 않는다.
     for row in conn.execute(

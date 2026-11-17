@@ -55,6 +55,7 @@ from mailmgr.features.qa.schema import QA_MIGRATIONS
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
+from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.schema import TRIAGE_MIGRATIONS
 from mailmgr.features.triage.service import (
     LLM_STAGE,
@@ -306,6 +307,7 @@ def handlers(
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,
+            owners=lambda conn: owner_identity(conn, store.config).addresses,
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",

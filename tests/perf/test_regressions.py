@@ -20,6 +20,50 @@ from .synthetic import INBOX, SyntheticMailbox
 from .test_scale import FakeEmbedding
 
 
+def test_recent_does_not_reassemble_finished_threads_per_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from mailmgr.features.interpretation import recent, thread_cards
+
+    store = open_store(tmp_path)
+    try:
+        with store.batch() as conn:
+            for mid in range(1, 41):
+                conn.execute("INSERT INTO mail(id,created_at) VALUES (?,'2026-01-01')", (mid,))
+                conn.execute(
+                    "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                    " VALUES (?,'plain','확인했습니다.',1)",
+                    (mid,),
+                )
+                conn.execute("INSERT INTO thread(id) VALUES (?)", (mid,))
+                conn.execute("INSERT INTO thread_member VALUES (?, ?, NULL,'root',0)", (mid, mid))
+        visits = []
+        original = thread_cards.thread_input
+
+        def observe(conn, tid, state, owners):
+            visits.append(tid)
+            return original(conn, tid, state, owners)
+
+        monkeypatch.setattr(thread_cards, "thread_input", observe)
+        monkeypatch.setattr(recent, "thread_input", observe)
+        job = recent.RecentJob(
+            store.blobs,
+            tmp_path / "okf",
+            lambda *_: "indexed",
+            None,
+            batch_size=1,
+            clock=lambda: datetime(2026, 1, 1, 3),
+        )
+        runner = JobRunner(store, {recent.RECENT: job})
+        assert runner.run(runner.submit(recent.RECENT)) == JobState.DONE
+        assert len(visits) <= 40 * 3
+        assert store.writer.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == 40
+    finally:
+        store.close()
+
+
 def test_synthetic_messages_are_deterministic_and_incremental_filter_is_bounded() -> None:
     first, second = SyntheticMailbox(50000), SyntheticMailbox(50000)
     for number in (0, 1, 2, 3, 4, 123, 49999):
