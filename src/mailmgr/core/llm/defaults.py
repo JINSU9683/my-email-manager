@@ -41,6 +41,7 @@ def default_stages() -> dict[str, StageConfig]:
             "gemma4:e4b",
             system_prompt=package_prompt("attachment_description"),
             max_tokens=2048,
+            num_ctx=16384,
         ),
         StageConfig(
             "mail_interpretation",
