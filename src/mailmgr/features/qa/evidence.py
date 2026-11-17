@@ -11,6 +11,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
 from mailmgr.features.qa.ports import Deps, EvidenceResult
 from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images, row_header
+from mailmgr.features.qa.versions import attachment_header
 
 
 def _grade(text: str) -> dict[str, Any]:
@@ -46,11 +47,12 @@ def find_evidence(
 ) -> EvidenceResult:
     tried: list[str] = []
     notices: list[str] = []
+    version_numbers: list[int] = []
     variants, people = tuple(variants[:3]), tuple(people[:5])
     while True:
         check_cancel()
         if budget.time_left() <= 0:
-            return EvidenceResult(notices=tuple(notices))
+            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
         conditions = dict(
             query=query,
             variants=variants,
@@ -75,12 +77,15 @@ def find_evidence(
         if outcome.keyword_only and "keyword_only" not in notices:
             notices.append("keyword_only")
         if budget.time_left() <= 0:
-            return EvidenceResult(notices=tuple(notices))
+            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
         # 각 후보의 원문 몫을 나눠 긴 메일 8개도 단계 문맥에 들어가게 한다.
         limit = deps.llm.input_chars("qa_evidence")
         query_text = query[: max(0, limit // 5)]
         candidates = list(outcome.candidates[:8])
-        headers = [row_header(c.row) for c in candidates]
+        headers = [
+            attachment_header(c, row_header(c.row), deps.read, ledger, version_numbers, tool="find_evidence")
+            for c in candidates
+        ]
         overhead = len(json.dumps(headers, ensure_ascii=False)) + len(query_text) + 1000
         share = max(0, (limit - overhead) // max(1, len(candidates)))
         candidates = [replace(c, text=c.text[:share]) for c in candidates]
@@ -95,7 +100,7 @@ def find_evidence(
             if len(message) + 700 <= limit:
                 break
             if not any(c.text for c in candidates):
-                return EvidenceResult(notices=tuple(notices))
+                return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
             candidates = [replace(c, text=c.text[: len(c.text) // 2]) for c in candidates]
         try:
             result = deps.llm.call(
@@ -106,10 +111,10 @@ def find_evidence(
             )
             check_cancel()
             if result.status != "done":
-                return EvidenceResult(notices=tuple(notices))
+                return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
             grade = _grade(result.text)
         except (ValueError, TypeError):
-            return EvidenceResult(notices=tuple(notices))
+            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
         numbers: list[int] = []
         mails: list[int] = []
         seen: set[int] = set()
@@ -133,7 +138,7 @@ def find_evidence(
                     candidate.row.mail_id,
                     candidate.text,
                     quote,
-                    header=row_header(candidate.row),
+                    header=headers[n - 1],
                     owner_kind=candidate.owner_kind,
                     part=candidate.part,
                     attachment_id=candidate.attachment_id,
@@ -144,7 +149,7 @@ def find_evidence(
                     mails.append(candidate.row.mail_id)
         if numbers:
             images = register_images(deps, ledger, mails, check_cancel)
-            return EvidenceResult(tuple(numbers), images, tuple(notices))
+            return EvidenceResult(tuple([*version_numbers, *numbers]), images, tuple(notices))
         new_query = grade.get("new_query")
         if not isinstance(new_query, str) or new_query.strip() == query.strip():
             new_query = None
@@ -152,7 +157,7 @@ def find_evidence(
             ledger.research_used, tried, new_query=new_query, has_filters=bool(date_from or date_to or people)
         )
         if strategy is None or budget.time_left() <= 0 or not ledger.use_research():
-            return EvidenceResult(notices=tuple(notices))
+            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
         tried.append(strategy)
         if strategy == "rewrite":
             query, variants = str(new_query).strip(), ()
@@ -160,4 +165,8 @@ def find_evidence(
             date_from, date_to, people = None, None, ()
         else:
             found = explore(query, deps=deps, ledger=ledger, budget=budget, check_cancel=check_cancel)
-            return replace(found, notices=tuple(dict.fromkeys((*notices, *found.notices))))
+            return replace(
+                found,
+                evidence=tuple([*version_numbers, *found.evidence]),
+                notices=tuple(dict.fromkeys((*notices, *found.notices))),
+            )
