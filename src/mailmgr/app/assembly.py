@@ -51,6 +51,7 @@ from mailmgr.features.interpretation.service import (
     FilesJob,
     MailsJob,
 )
+from mailmgr.features.interpretation.thread_cards import CARDS, ThreadCardsJob
 from mailmgr.features.qa.schema import QA_MIGRATIONS
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
@@ -296,6 +297,15 @@ def handlers(
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,
+        ),
+        CARDS: ThreadCardsJob(
+            settings.data_dir / "okf",
+            current_state,
+            llm,
+            release_checked,
+            owners=lambda conn: owner_identity(conn, store.config).addresses,
+            acquire=acquire_ollama,
+            acquire_model=acquire_ollama,
         ),
         RECENT: RecentJob(
             store.blobs,

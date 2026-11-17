@@ -538,3 +538,41 @@ def test_recent_without_gateway_counts_only_finished_threads(env: Env) -> None:
         env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
     )
     assert cursor["processed_mails"] == 0 and cursor["remaining_mails"] == 1
+
+
+def test_thread_cards_retry_retries_only_failed_cards_and_resolves_failures(env: Env) -> None:
+    env.add(1)
+    env.response = "broken json"
+    env.make()
+    env.add(2, 2, body="확인했습니다.")
+    env.make(2)
+    env.response = None
+    before = dict(env.card(2))
+    job = tc.ThreadCardsJob(env.store.data_dir / "okf", env.state, env.gateway)
+    runner = JobRunner(env.store, {tc.CARDS: job})
+    count = len(env.calls)
+    failed_job = env.c.execute("SELECT job_id FROM job_failure WHERE resolved=0").fetchone()[0]
+    assert (
+        runner.run(runner.submit(tc.CARDS, {"retry_failed": True, "retry_job_id": failed_job}))
+        == JobState.DONE
+    )
+    assert env.card()["status"] == "done" and env.card()["failed_hash"] is None
+    assert dict(env.card(2)) == before and len(env.calls) == count + 1
+    assert env.c.execute("SELECT COUNT(*) FROM job_failure WHERE resolved=0").fetchone()[0] == 0
+    count = len(env.calls)
+    assert runner.run(runner.submit(tc.CARDS, {"retry_failed": True})) == JobState.DONE
+    assert len(env.calls) == count
+
+
+def test_thread_cards_failed_retry_terminates_and_unavailable_preserves_retry_marker(env: Env) -> None:
+    env.add(1)
+    env.response = "broken json"
+    env.make()
+    runner = JobRunner(
+        env.store, {tc.CARDS: tc.ThreadCardsJob(env.store.data_dir / "okf", env.state, env.gateway)}
+    )
+    assert runner.run(runner.submit(tc.CARDS, {"retry_failed": True})) == JobState.DONE
+    assert len(env.calls) == 6
+    env.error = LlmUnavailable("합성 연결 실패")
+    assert runner.run(runner.submit(tc.CARDS, {"retry_failed": True})) == JobState.FAILED
+    assert env.card()["failed_hash"] and env.card()["status"] == "failed"

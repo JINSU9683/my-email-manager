@@ -9,12 +9,13 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import THREAD_INTERPRETED, publish
-from mailmgr.core.jobs import BatchContext, OutsideWork
+from mailmgr.core.jobs import BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import LlmGateway, LlmUnavailable, load_stage
 from mailmgr.core.store import now_utc
 from mailmgr.features.interpretation.domain.thread_card import (
@@ -30,7 +31,7 @@ from mailmgr.features.interpretation.domain.thread_card import (
     rule_card,
     wrap,
 )
-from mailmgr.features.interpretation.service import MailState, _OutsideCalls, mail_files
+from mailmgr.features.interpretation.service import MailState, Release, _OutsideCalls, mail_files
 
 THREAD_STAGE = "thread_card"
 CARDS = "interpretation.thread_cards"
@@ -380,3 +381,74 @@ class CardMaker(_OutsideCalls):
                 for seq, item in enumerate(card.items, 1)
             ],
         )
+
+
+class ThreadCardsJob:
+    """실패 재시도는 시간대를 따르지 않으며, 이번 실행에서 각 카드를 한 번만 시도한다."""
+
+    kind = CARDS
+
+    def __init__(
+        self,
+        root: Path,
+        mail_state: MailState,
+        gateway: LlmGateway | None,
+        release: Release | None = None,
+        *,
+        owners: Owners = no_owners,
+        batch_size: int = 1,
+        acquire: Callable[[], None] | None = None,
+        acquire_model: Callable[[str], None] | None = None,
+    ) -> None:
+        self.root, self.mail_state, self.owners = root, mail_state, owners
+        self.maker = CardMaker(gateway, acquire=acquire, acquire_model=acquire_model)
+        self.outside = self.maker.outside
+        self.release, self.batch_size = release, batch_size
+        self._pending: list[int] | None = None
+
+    def finish(self) -> None:
+        self._pending = None
+        self.outside.clear()
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        with self.outside.attempt():
+            return self._run_batch(ctx, cursor)
+
+    def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        seen = list(cursor or [])
+        retry = bool(ctx.params.get("retry_failed"))
+        if self._pending is None:
+            candidates = (
+                [
+                    int(r[0])
+                    for r in ctx.conn.execute(
+                        "SELECT thread_id FROM thread_card WHERE status='failed' OR failed_hash IS NOT NULL"
+                        " ORDER BY thread_id"
+                    )
+                ]
+                if retry
+                else pending_threads(ctx.conn, self.mail_state, self.owners(ctx.conn))
+            )
+            self._pending = [tid for tid in candidates if tid not in seen]
+        items = self._pending[: self.batch_size]
+        preparing = False
+        try:
+            for tid in items:
+                value = self.outside.remember(
+                    ("card_input", tid),
+                    partial(thread_input, ctx.conn, tid, self.mail_state, self.owners(ctx.conn)),
+                )
+                if value is None or (self.maker.gateway is None and rule_card(value.members) is None):
+                    continue
+                if retry:
+                    ctx.conn.execute("DELETE FROM thread_card WHERE thread_id=? AND status='failed'", (tid,))
+                    ctx.conn.execute("UPDATE thread_card SET failed_hash=NULL WHERE thread_id=?", (tid,))
+                self.maker.process_item(ctx, value)
+        except NeedsPreparation:
+            preparing = True
+            raise
+        finally:
+            if not preparing and items and self.release and self.maker.gateway:
+                self.release(ctx.conn, THREAD_STAGE)
+        self._pending = self._pending[len(items) :]
+        return BatchResult([*seen, *items], len(items), not self._pending, remaining=len(self._pending))

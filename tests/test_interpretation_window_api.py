@@ -163,7 +163,7 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
         store.close()
 
 
-def test_recent_failures_retry_through_old_handlers_outside_window(
+def test_retry_build_runs_files_then_cards_then_mails_outside_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from features.interpretation.test_recent import Clock, Models, add_mail
@@ -172,12 +172,15 @@ def test_recent_failures_retry_through_old_handlers_outside_window(
     from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
     from mailmgr.features.interpretation.recent import RECENT, RecentJob
     from mailmgr.features.interpretation.service import FILES, MAILS, FilesJob, MailsJob
+    from mailmgr.features.interpretation.thread_cards import CARDS, ThreadCardsJob
 
     store = open_store(tmp_path)
     add_mail(store, 1, "2026-11-09", file=True)
     store.writer.execute(
         "INSERT INTO triage_override(mail_id,state,created_at) VALUES (1,'indexed','2026-11-09')"
     )
+    store.writer.execute("INSERT INTO thread(id,title) VALUES (1,'합성 검토 제목')")
+    store.writer.execute("INSERT INTO thread_member VALUES (1,1,NULL,'root',0)")
 
     def broken(*_: Any) -> Any:
         raise RuntimeError("시험 항목 실패")
@@ -187,9 +190,9 @@ def test_recent_failures_retry_through_old_handlers_outside_window(
     runner = JobRunner(store, {RECENT: job})
     jid = runner.submit(RECENT)
     assert runner.run(jid) == JobState.DONE
-    assert store.writer.execute("SELECT COUNT(*) FROM job_failure WHERE resolved=0").fetchone()[0] == 2
+    assert store.writer.execute("SELECT COUNT(*) FROM job_failure WHERE resolved=0").fetchone()[0] == 3
     assert runner.run(runner.submit(RECENT)) == JobState.DONE
-    assert store.writer.execute("SELECT COUNT(*) FROM job_failure WHERE resolved=0").fetchone()[0] == 2
+    assert store.writer.execute("SELECT COUNT(*) FROM job_failure WHERE resolved=0").fetchone()[0] == 3
     bid = enqueue(store, "nightly", steps=[(RECENT, {})])
     with store.batch() as c:
         c.execute("UPDATE build SET state='done' WHERE id=?", (bid,))
@@ -199,18 +202,34 @@ def test_recent_failures_retry_through_old_handlers_outside_window(
             (json.dumps({"start": "00:00", "end": "00:01"}),),
         )
     store.close()
-    fake = Models(Clock())
+
+    class CardModels(Models):
+        def __call__(self, ep: Any, st: Any, key: Any) -> Any:
+            if st.stage == "thread_card":
+                from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+                from langchain_core.messages import AIMessage
+
+                self.calls.append((st.stage, 1))
+                return GenericFakeChatModel(
+                    messages=iter([AIMessage('{"summary":"합성 일정","mails":[{"n":1,"line":"일정 확인"}]}')])
+                )
+            return super().__call__(ep, st, key)
+
+    fake = CardModels(Clock())
 
     def factory(store: Any, settings: Settings) -> Any:
         good = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", fake)
         return {
             FILES: FilesJob(store.blobs, lambda *_: "indexed", good),
+            CARDS: ThreadCardsJob(tmp_path / "okf", lambda *_: "indexed", good),
             MAILS: MailsJob(tmp_path / "okf", lambda *_: "indexed", good),
         }
 
     monkeypatch.setattr(server, "BuildWorker", lambda settings: BuildWorker(settings, factory=factory))
     settings = Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web")
     with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        failures = client.get(f"/api/builds/{bid}/failures").json()["items"]
+        assert next(f["label"] for f in failures if f["item_ref"] == "thread:1") == "합성 검토 제목"
         retry = client.post(f"/api/builds/{bid}/retry", json={})
         assert retry.status_code == 200
         retry_id = retry.json()["id"]
@@ -222,6 +241,10 @@ def test_recent_failures_retry_through_old_handlers_outside_window(
                 break
             time.sleep(0.01)
         assert target["state"] == "done"
-        assert [s["kind"] for s in target["steps"]] == [FILES, MAILS]
+        assert [s["kind"] for s in target["steps"]] == [FILES, CARDS, MAILS]
         assert client.get(f"/api/builds/{bid}/failures").json()["items"] == []
-    assert len(fake.calls) == 2
+    assert [stage for stage, _ in fake.calls] == [
+        "attachment_description",
+        "thread_card",
+        "mail_interpretation",
+    ]
