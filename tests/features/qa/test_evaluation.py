@@ -26,6 +26,94 @@ def question(qid="q", kind="body", ids=(1,), must=None):
     return evaluation.Question(qid, kind, (evaluation.QuestionTurn("합성 질문", ids, must),))
 
 
+def test_aggregate_reports_mean_min_max_and_per_question_counts():
+    questions = [question("Q1", must=("답",)), question("Q2", "other", must=("답",))]
+    runs = []
+    for correct in [(True, False), (True, True), (False, False)]:
+        selected = [replace(q, turns=(replace(q.turns[0], must_contain=("정확",)),)) for q in questions]
+        replies = iter(
+            result("정확 [1](#cite-1)" if ok else "누락 [2](#cite-2)", ids=(1,) if ok else (2,))
+            for ok in correct
+        )
+        runs.append(
+            evaluation.evaluate(selected, lambda q, h, replies=replies: next(replies), judge=lambda *a: False)
+        )
+    got = evaluation.aggregate(runs)
+    assert got["runs"] == 3 and got["questions"] == 2
+    for key in ("judged_correct", "answer_correct", "citation_correct"):
+        assert got[key] == {"mean": 1.0, "min": 0, "max": 2}
+    assert got["per_question"] == {
+        "Q1": {"type": "body", "judged": 2, "answer": 2, "cited": 2},
+        "Q2": {"type": "other", "judged": 1, "answer": 1, "cited": 1},
+    }
+    assert got["by_type"]["body"] == {"count": 1, "judged_correct": {"mean": 2 / 3, "min": 0, "max": 1}}
+    assert got["unknown"] == got["failed"] == {"mean": 0.0, "min": 0, "max": 0}
+    assert evaluation.aggregate([])["runs"] == 0
+
+
+def test_aggregate_sums_mandatory_checks_and_averages_run_metrics():
+    runs = [
+        dict(
+            questions=1,
+            judge_failed=1,
+            unsourced_units=2,
+            research_over_two=1,
+            avg_seconds=2.0,
+            input_tokens=10,
+            outcomes={
+                "Q": dict(type="body", judged=None, answer=False, cited=None, unknown=False, failed=True)
+            },
+        ),
+        dict(
+            questions=1,
+            judge_failed=2,
+            unsourced_units=3,
+            research_over_two=1,
+            avg_seconds=6.0,
+            input_tokens=30,
+            outcomes={
+                "Q": dict(type="body", judged=True, answer=True, cited=True, unknown=True, failed=False)
+            },
+        ),
+    ]
+    got = evaluation.aggregate(runs)
+    assert got["judge_failed"] == 3
+    assert got["unsourced_units"] == 5 and got["research_over_two"] == 2
+    assert got["avg_seconds"] == 4.0 and got["input_tokens_per_question"] == 20.0
+    for key in ("judged_correct", "answer_correct", "citation_correct", "unknown", "failed"):
+        assert got[key] == {"mean": 0.5, "min": 0, "max": 1}
+
+
+def test_multiple_qa_files_are_merged_and_duplicate_ids_rejected(qa_store, tmp_path):
+    files = [tmp_path / name for name in ("one.json", "two.json")]
+    for i, path in enumerate(files):
+        path.write_text(
+            json.dumps([dict(id=f"Q{i}", type="unresolved", question="합성 질문")]), encoding="utf-8"
+        )
+    assert [q.id for q in evaluation.load_questions(qa_store.writer, files)] == ["Q0", "Q1"]
+    with pytest.raises(ValueError, match="중복"):
+        evaluation.load_questions(qa_store.writer, [files[0], files[0]])
+    with pytest.raises(ValueError, match="중복"):
+        evaluation.load_questions(qa_store.writer, files, files[0])
+
+
+def test_outcomes_are_not_stored_in_eval_run(qa_store):
+    summary = evaluation.evaluate([question("private-id", must=("답",))], lambda q, h: result())
+    assert summary["outcomes"] == {
+        "private-id": {
+            "type": "body",
+            "judged": True,
+            "answer": True,
+            "cited": True,
+            "unknown": False,
+            "failed": False,
+        }
+    }
+    persistence.save_eval(qa_store.writer, summary)
+    saved = persistence.get_eval(qa_store.writer)
+    assert "outcomes" not in saved and "private-id" not in json.dumps(saved)
+
+
 def test_citation_accuracy_counts_any_answer_mail():
     questions = [question(ids=(2, 3)), question("b", ids=(4,)), question("c", ids=())]
     replies = iter([result(ids=(3, 9)), result(ids=(5,)), result("", (), "unknown")])

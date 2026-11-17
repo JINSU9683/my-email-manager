@@ -66,7 +66,9 @@ def make_router(
         source = get_store()
         conn = source.reader()
         try:
-            questions = evaluation.load_questions(conn, body.qa_file, body.followups)
+            questions = evaluation.load_questions(
+                conn, (body.qa_file,) if body.qa_file else (), body.followups
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         finally:

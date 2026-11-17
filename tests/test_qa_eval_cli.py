@@ -17,6 +17,176 @@ from mailmgr.features.qa.runner import Busy, QaRunner
 
 
 @pytest.fixture
+def repeat_cli(eval_store, monkeypatch):
+    from mailmgr.app import qa, search_runtime
+
+    class Runtime:
+        lease = None
+        embedding = SimpleNamespace(query_ready=True)
+
+        def __init__(self, settings):
+            pass
+
+        def start_warmup(self):
+            pass
+
+        def close(self):
+            pass
+
+    runner = QaRunner(
+        eval_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[]), per_call=TokenUsage(10, 0, 2)),
+        config=eval_store.config,
+    )
+    calls = []
+    original = runner.run_once
+
+    def run_once(question, history):
+        calls.append(question)
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", run_once)
+    monkeypatch.setattr(search_runtime, "SearchRuntime", Runtime)
+    monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: runner)
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: None)
+
+    def invoke(*args):
+        cli.main(
+            [
+                "qa",
+                "eval",
+                "--data-dir",
+                str(eval_store.data_dir),
+                "--config-dir",
+                str(eval_store.config.config_dir),
+                *map(str, args),
+            ]
+        )
+
+    yield invoke, calls, runner
+    runner.close()
+
+
+def test_repeat_writes_one_report_per_run_and_aggregate_file(repeat_cli, tmp_path, capsys):
+    invoke, calls, _ = repeat_cli
+    invoke("--repeat", 3, "--report", tmp_path / "R.jsonl")
+    assert len(calls) == 3
+    assert not (tmp_path / "R.jsonl").exists()
+    for i in range(1, 4):
+        assert json.loads((tmp_path / f"R.r{i}.jsonl").read_text(encoding="utf-8"))["id"] == "q"
+    aggregate = json.loads((tmp_path / "R.repeat.json").read_text(encoding="utf-8"))
+    assert aggregate["runs"] == 3 and aggregate["unknown"]["mean"] == 1
+    assert aggregate["input_tokens_per_question"] == 20
+    assert aggregate["per_question"]["q"]["judged"] == 0
+    assert "독립 합성 질문" not in json.dumps(aggregate, ensure_ascii=False)
+    output = capsys.readouterr().out
+    assert output.count("평가 1문항") == 3
+    assert "3회 평균" in output and "최소" in output and "최대" in output
+    assert "unresolved" in output
+
+
+def test_repeat_resume_skips_finished_runs_and_continues_partial_run(repeat_cli, eval_store, tmp_path):
+    from mailmgr.features.qa import evaluation
+
+    invoke, calls, runner = repeat_cli
+    eval_store.writer.execute(
+        "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
+        " VALUES ('q2','둘째 합성 질문','[]','unresolved','user')"
+    )
+    questions = evaluation.load_questions(eval_store.writer)
+    evaluation.evaluate(questions, runner.run_once, report=tmp_path / "R.r1.jsonl")
+    evaluation.evaluate(questions[:1], runner.run_once, report=tmp_path / "R.r2.jsonl")
+    calls.clear()
+    invoke("--repeat", 2, "--report", tmp_path / "R.jsonl", "--resume")
+    assert calls == ["둘째 합성 질문"]
+    assert len((tmp_path / "R.r1.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert len((tmp_path / "R.r2.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert json.loads((tmp_path / "R.repeat.json").read_text(encoding="utf-8"))["questions"] == 2
+
+
+def test_repeat_saves_one_eval_row_per_run_with_repeat_index(repeat_cli, eval_store):
+    invoke, _, _ = repeat_cli
+    invoke("--repeat", 3)
+    rows = eval_store.writer.execute("SELECT settings FROM qa_eval_run ORDER BY id").fetchall()
+    assert [json.loads(row[0])["repeat"] for row in rows] == [
+        {"index": 1, "of": 3},
+        {"index": 2, "of": 3},
+        {"index": 3, "of": 3},
+    ]
+
+
+def test_cli_merges_multiple_qa_files(repeat_cli, tmp_path):
+    invoke, calls, _ = repeat_cli
+    files = [tmp_path / name for name in ("one.json", "two.json")]
+    for i, path in enumerate(files):
+        path.write_text(
+            json.dumps([dict(id=f"Q{i}", type="unresolved", question=f"새 합성 질문 {i}")]), encoding="utf-8"
+        )
+    invoke("--qa-file", files[0], "--qa-file", files[1], "--repeat", 2)
+    assert calls == ["새 합성 질문 0", "새 합성 질문 1"] * 2
+
+
+def test_repeat_uses_same_sample_for_every_run(repeat_cli, eval_store, tmp_path, monkeypatch):
+    from mailmgr.features.qa import evaluation
+
+    invoke, calls, _ = repeat_cli
+    for i in range(6):
+        eval_store.writer.execute(
+            "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source) VALUES (?,?,?,?,?)",
+            (f"q{i}", f"합성 질문 {i}", "[]", "unresolved", "user"),
+        )
+    original = evaluation.sample_questions
+    samples = []
+
+    def sample(questions, count, seed):
+        if count is not None:
+            samples.append(count)
+        return original(questions, count, seed)
+
+    monkeypatch.setattr(evaluation, "sample_questions", sample)
+    invoke("--repeat", 3, "--sample", 3, "--report", tmp_path / "R.jsonl")
+    assert samples == [3]
+    assert len(calls) == 9 and calls[:3] == calls[3:6] == calls[6:]
+
+
+def test_stop_during_repeat_keeps_finished_run_reports(repeat_cli, eval_store, tmp_path, monkeypatch):
+    invoke, _, runner = repeat_cli
+    original = runner.run_once
+    count = 0
+
+    def interrupted(question, history):
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise KeyboardInterrupt
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", interrupted)
+    with pytest.raises(SystemExit) as error:
+        invoke("--repeat", 3, "--report", tmp_path / "R.jsonl")
+    assert error.value.code == 130
+    assert json.loads((tmp_path / "R.r1.jsonl").read_text(encoding="utf-8"))["id"] == "q"
+    assert not (tmp_path / "R.r3.jsonl").exists()
+    assert eval_store.writer.execute("SELECT count(*) FROM qa_eval_run").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_repeat_one_behaves_as_before(repeat_cli, eval_store, tmp_path, explicit):
+    invoke, calls, _ = repeat_cli
+    invoke("--report", tmp_path / "R.jsonl", *(["--repeat", "1"] if explicit else []))
+    assert len(calls) == 1 and (tmp_path / "R.jsonl").exists()
+    assert not (tmp_path / "R.repeat.json").exists()
+    assert eval_store.writer.execute("SELECT count(*) FROM qa_eval_run").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("repeat", [0, -1])
+def test_repeat_rejects_non_positive_count(eval_store, repeat):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["qa", "eval", "--data-dir", str(eval_store.data_dir), "--repeat", str(repeat)])
+    assert error.value.code != 0
+
+
+@pytest.fixture
 def eval_store(tmp_path):
     store = open_store(tmp_path / "data", tmp_path / "config")
     with store.batch() as conn:
