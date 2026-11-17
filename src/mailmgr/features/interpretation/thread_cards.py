@@ -55,6 +55,17 @@ def body_hash(source: str) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
+def _members_exist(conn: sqlite3.Connection, value: ThreadInput) -> bool:
+    current = {
+        int(row[0])
+        for row in conn.execute(
+            "SELECT tm.mail_id FROM thread_member tm JOIN mail m ON m.id=tm.mail_id WHERE tm.thread_id=?",
+            (value.thread_id,),
+        )
+    }
+    return all(member.mail_id in current for member in value.members)
+
+
 def _person(name: str | None, address: str | None) -> str:
     return f"{name} <{address}>" if name and address else name or address or ""
 
@@ -188,7 +199,16 @@ def pending_threads(conn: sqlite3.Connection, state: MailState, owners: Collecti
     result = []
     for row in conn.execute("SELECT id FROM thread ORDER BY id"):
         value = thread_input(conn, int(row[0]), state, owners)
-        if value is not None and is_pending(conn, value):
+        if value is None:
+            # 파일 해석 전에도 스레드를 골라야 복원 구성원의 파일까지 먼저 처리할 수 있다.
+            if any(
+                state(conn, int(member[0])) == "indexed"
+                for member in conn.execute(
+                    "SELECT mail_id FROM thread_member WHERE thread_id=?", (int(row[0]),)
+                )
+            ):
+                result.append(int(row[0]))
+        elif is_pending(conn, value):
             result.append(value.thread_id)
     return result
 
@@ -256,6 +276,9 @@ class CardMaker(_OutsideCalls):
                     self._failed(ctx, value, model, run_id)
                     return
                 card = build_card(check_reply(result.text, len(value.members)), value.members, value.people)
+            # 모델 호출 동안 삭제·대체된 구성원의 글을 다시 저장하지 않는다.
+            if not _members_exist(ctx.conn, value):
+                return
             self._save(ctx.conn, value, card, method, model, run_id, sent["truncated"])
             publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": value.thread_id})
             ctx.resolve(CARDS, f"thread:{value.thread_id}")
@@ -268,6 +291,8 @@ class CardMaker(_OutsideCalls):
     def _failed(
         ctx: BatchContext, value: ThreadInput, model: str | None = None, run_id: int | None = None
     ) -> None:
+        if not _members_exist(ctx.conn, value):
+            return
         ctx.conn.execute(
             "INSERT INTO thread_card(thread_id,status,method,input_hash,failed_hash,format,mail_count,"
             "model,ai_run_id,created_at) VALUES (?,'failed','llm',?,?,?,?,?,?,?)"

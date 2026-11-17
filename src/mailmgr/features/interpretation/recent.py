@@ -51,6 +51,7 @@ class ThreadWork:
     mail_ids: tuple[int, ...]
     pending_mails: tuple[int, ...]
     check_card: bool
+    blocked: bool = False
 
 
 def pending_work(
@@ -208,13 +209,12 @@ class RecentJob:
         writer = InterpretationWriter(ctx.conn, self.mails.root, self.mails.mail_state)
         attempted_mail = attempted_card = preparing = False
         completed: set[int] = set()
-        skipped: set[int] = set()
 
         def result(*, partial: bool = False) -> BatchResult:
             nonlocal processed, after
             if not partial and not deferred:
                 completed.update(w.key for w in selected)
-            processed = sum(len(w.mail_ids) for w in selected if w.key in completed and w.key not in skipped)
+            processed = sum(len(w.mail_ids) for w in next_work if w.key in completed and not w.blocked)
             for work in selected:
                 if work.key not in completed:
                     break
@@ -245,6 +245,18 @@ class RecentJob:
         try:
             if not deferred:
                 mids = [mid for work in selected for mid in work.mail_ids]
+                # 복원 구성원은 남은 메일 수에는 세지 않지만 카드에 넣을 파일 설명은 필요하다.
+                mids += [
+                    int(row[0])
+                    for work in selected
+                    if work.key > 0
+                    for row in ctx.conn.execute(
+                        "SELECT m.id FROM thread_member tm JOIN mail m ON m.id=tm.mail_id"
+                        " WHERE tm.thread_id=? AND m.is_restored=1",
+                        (work.key,),
+                    )
+                    if self.mails.mail_state(ctx.conn, int(row[0])) == "indexed"
+                ]
                 while items := self.files.pending(ctx.conn, 2**31 - 1, mids):
                     for kind, blob_hash in items:
                         if not self._open(("file", kind, blob_hash)):
@@ -271,8 +283,7 @@ class RecentJob:
                             next_work[index] = replace(next_work[index], check_card=False)
                             continue
                         if self.cards.gateway is None and rule_card(card_value.members) is None:
-                            skipped.add(work.key)
-                            next_work[index] = replace(next_work[index], check_card=False)
+                            next_work[index] = replace(next_work[index], check_card=False, blocked=True)
                             continue
                         if not self._open(("card", work.key)):
                             deferred = True
@@ -291,11 +302,11 @@ class RecentJob:
                         for position, mid in enumerate(work.pending_mails):
                             value = self.outside.remember(("input", mid), partial(self._input, ctx.conn, mid))
                             if value is None:
-                                skipped.add(work.key)
+                                next_work[index] = replace(next_work[index], blocked=True)
                                 continue
                             method, _ = summary_rule(value.body, value.state)
                             if self.mails.gateway is None and (method == "llm" or value.files):
-                                skipped.add(work.key)
+                                next_work[index] = replace(next_work[index], blocked=True)
                                 continue
                             if not self._open(("mail", mid)):
                                 deferred = True

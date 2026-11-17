@@ -541,6 +541,70 @@ def test_recent_without_gateway_counts_only_finished_threads(env: Env) -> None:
     assert cursor["processed_mails"] == 0 and cursor["remaining_mails"] == 1
 
 
+def test_recent_without_gateway_does_not_count_short_mails_before_pending_card_finishes(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1, body="자료를 보내 주세요.")
+    env.add(2, body="확인했습니다.")
+    runner = recent_runner(env, batch_size=1, gateway=False)
+    jid = runner.submit(RECENT)
+    assert runner.run(jid) == JobState.DONE
+    cursor = json.loads(
+        env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
+    )
+    assert cursor["processed_mails"] == 0 and cursor["remaining_mails"] == 2
+    assert env.c.execute("SELECT COUNT(*) FROM mail_interpretation").fetchone()[0] == 2
+
+
+def test_recent_interprets_restored_member_files_before_card(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.add(2, restored=True)
+    env.file(2, ready=False)
+    runner = recent_runner(env, batch_size=1)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert env.card()["mail_count"] == 2
+    assert [s for s, _ in env.calls] == ["attachment_description", tc.THREAD_STAGE, "mail_interpretation"]
+
+
+@pytest.mark.parametrize("invalid_response", [False, True])
+def test_member_purged_during_model_call_is_not_written_back(env: Env, invalid_response: bool) -> None:
+    import sqlite3
+
+    from mailmgr.core.events import MAIL_PURGED, publish
+
+    env.add(1)
+
+    def models(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                conn = sqlite3.connect(env.store.data_dir / "mail.db", isolation_level=None)
+                try:
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("DELETE FROM recipient WHERE mail_id=1")
+                    conn.execute("DELETE FROM thread_member WHERE mail_id=1")
+                    conn.execute("DELETE FROM mail_body WHERE mail_id=1")
+                    conn.execute("DELETE FROM mail WHERE id=1")
+                    publish(conn, MAIL_PURGED, {"mail_id": 1})
+                    conn.commit()
+                finally:
+                    conn.close()
+                return AIMessage(
+                    "broken json"
+                    if invalid_response
+                    else '{"summary":"지워진 메일의 내용","mails":[{"n":1,"line":"옛 한 줄"}]}'
+                )
+
+        return Model(messages=iter([]))
+
+    env.gateway.chat_factory = models
+    assert env.make() == JobState.DONE
+    assert env.card() is None
+    assert env.c.execute("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
+
+
 def test_thread_cards_retry_retries_only_failed_cards_and_resolves_failures(env: Env) -> None:
     env.add(1)
     env.response = "broken json"
