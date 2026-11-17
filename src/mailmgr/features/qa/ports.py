@@ -66,6 +66,26 @@ class UnrepliedCandidate:
 
 
 @dataclass(frozen=True)
+class FileVersion:
+    blob_hash: str
+    name: str
+    ordinal: int
+    total: int
+    is_latest: bool
+    first: MailRow
+
+
+@dataclass(frozen=True)
+class AttachmentFile:
+    blob_hash: str
+    name: str
+    first: MailRow
+    mails: tuple[MailRow, ...]
+    version: FileVersion | None = None
+    others: tuple[FileVersion, ...] = ()
+
+
+@dataclass(frozen=True)
 class AttachmentMatches:
     """첨부 이름으로 찾은 메일과 그 메일에서 맞은 첨부 이름.
 
@@ -74,6 +94,7 @@ class AttachmentMatches:
 
     mails: tuple[tuple[MailRow, tuple[str, ...]], ...] = ()
     match: str = "substring"
+    files: tuple[AttachmentFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,6 +178,10 @@ class QaReadPort(Protocol):
     def mails_with_attachment(
         self, name: str, *, newest_first: bool = False, limit: int = 20
     ) -> AttachmentMatches: ...
+    def file_versions(self, blob_hash: str) -> tuple[FileVersion, ...]:
+        """계보의 판 순서. 처음 실린 메일이 지금 대상이 아닌 판은 뺀다."""
+        ...
+
     def unreplied_candidates(self, *, days: int = 30, limit: int = 60) -> list[UnrepliedCandidate]: ...
     def mail_text(self, mail_id: int) -> MailText | None: ...
     def file_text(self, mail_id: int, blob_hash: str) -> str | None: ...

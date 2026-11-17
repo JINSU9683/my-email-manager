@@ -17,7 +17,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
-from mailmgr.features.qa.ports import Deps, EvidenceResult, MailQuery, MailRow
+from mailmgr.features.qa.ports import AttachmentMatches, Deps, EvidenceResult, FileVersion, MailQuery, MailRow
 from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
 
 TOOL_RESULT_CHARS = 3000
@@ -141,7 +141,8 @@ MAIN_TOOLS = (
     ),
     _spec(
         "find_attachment",
-        "파일 이름 일부로 그 파일(같은 내용 포함)이 첨부된 메일을 보낸 순서로 찾는다",
+        "파일 이름 일부로 그 파일(같은 내용 포함)이 첨부된 메일을 보낸 순서로 찾는다. "
+        "같은 파일끼리 묶고 판을 함께 보인다",
         {
             "name": {"type": "string", "minLength": 1, "maxLength": 200},
             "order": {"type": "string", "enum": ["oldest", "newest"], "default": "oldest"},
@@ -282,6 +283,12 @@ def _period(first: str | None, last: str | None) -> str:
 
 def _summary(text: str | None) -> str:
     return " ".join((text or "").split())[:SUMMARY_CHARS]
+
+
+def _version(version: FileVersion | None) -> str:
+    if version is None:
+        return ""
+    return f" 판 {version.ordinal}/{version.total}" + (" 최신판" if version.is_latest else "")
 
 
 class Executor:
@@ -458,6 +465,52 @@ class Executor:
             lines.pop()
         return bounded(prefix + f"외 {len(rows)}통")
 
+    def _attachment_rows(self, attached: AttachmentMatches, query_number: int) -> str:
+        """파일 순서는 지키고 다른 판 → 재첨부 번호 → 뒤쪽 파일 순으로 줄인다."""
+        numbers: dict[tuple[int, str | None], int] = {}
+
+        def number(row: MailRow) -> int:
+            # 최초 실림은 발신일, 기존 목록은 수신일을 쓰므로 같은 메일도 날짜가 다를 수 있다.
+            key = (row.mail_id, row.date)
+            if key not in numbers:
+                numbers[key] = self.ledger.add_meta(row.mail_id, row_header(row))
+            return numbers[key]
+
+        def first(row: MailRow) -> str:
+            sender = row.sender_name or row.sender_address or "?"
+            return f"[{number(row)}] (메일 {row.mail_id}·{_day(row.date)}·{sender})"
+
+        headers: list[str] = []
+        repeats: list[list[str]] = []
+        others: list[list[str]] = []
+        omitted = 0
+        for file in attached.files:
+            similar = " (비슷한 이름)" if attached.match == "similar" else ""
+            headers.append(f"첨부: {file.name}{_version(file.version)}{similar} 처음 {first(file.first)}")
+            repeats.append([f"[{number(r)}]" for r in file.mails if r.mail_id != file.first.mail_id])
+            others.append([f"다른 판: {v.name}{_version(v)} 처음 {first(v.first)}" for v in file.others[:5]])
+            omitted += max(0, len(file.others) - 5)
+
+        def render() -> str:
+            blocks = []
+            for head, again, versions in zip(headers, repeats, others, strict=True):
+                blocks.append(head + (" 다시 실림 " + ", ".join(again) if again else ""))
+                blocks.extend(versions)
+            remainder = f"\n외 {omitted}개" if omitted else ""
+            return f"조회 조건 [{query_number}], {len(attached.mails)}통\n" + "\n".join(blocks) + remainder
+
+        for optional in (others, repeats):
+            for lines in reversed(optional):
+                while lines and not self._fits(render()):
+                    lines.pop()
+                    omitted += 1
+        while headers and not self._fits(render()):
+            headers.pop()
+            repeats.pop()
+            others.pop()
+            omitted += 1
+        return bounded(render())
+
     def _ask_image(self, mail_id: int, question: str) -> str:
         """내용 이미지마다 한 번 묻는다. 한 이미지의 실패는 그 이미지만 '확인하지 못함'으로 둔다."""
         self.ledger.record_search(dict(tool="ask_image", mail_id=mail_id, question=question))
@@ -542,7 +595,24 @@ class Executor:
             )
             found = list(attached.mails)
             matched = list(dict.fromkeys(name for _, names in found for name in names))[:20]
-            conditions = dict(name=args["name"], order=order, match=attached.match, matched_files=matched)
+            conditions = dict(
+                name=args["name"],
+                order=order,
+                match=attached.match,
+                matched_files=matched,
+                files=[
+                    dict(
+                        blob_hash=f.blob_hash,
+                        name=f.name,
+                        ordinal=f.version.ordinal if f.version else None,
+                        total=f.version.total if f.version else None,
+                        is_latest=f.version.is_latest if f.version else None,
+                        first_mail_id=f.first.mail_id,
+                        mail_count=len(f.mails),
+                    )
+                    for f in attached.files[:20]
+                ],
+            )
             self.ledger.record_search(dict(tool=call.name, **conditions))
             n = self.ledger.add_query(
                 call.name,
@@ -551,12 +621,7 @@ class Executor:
                 mail_ids=[row.mail_id for row, _ in found],
                 label="첨부 파일로 찾은 메일",
             )
-            text = self._rows(
-                [row for row, _ in found],
-                n,
-                [names for _, names in found],
-                similar=attached.match == "similar",
-            )
+            text = self._attachment_rows(attached, n)
         elif call.name == "ask_image":
             text = self._ask_image(args["mail_id"], args["question"])
         elif call.name == "thread_status":

@@ -10,6 +10,7 @@ from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa.domain.grep import matching_lines
 from mailmgr.features.qa.ports import (
+    AttachmentFile,
     AttachmentMatches,
     Candidate,
     Deps,
@@ -120,6 +121,7 @@ class FakeRead:
         self.owner = Identity(("me@x",), ("나",))
         self.candidates = []
         self.candidate_calls = []
+        self.versions = {}
 
     def identity(self):
         return self.owner
@@ -136,8 +138,19 @@ class FakeRead:
         self.attachment_calls = [*getattr(self, "attachment_calls", []), (name, newest_first, limit)]
         rows = sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)
         return AttachmentMatches(
-            tuple((r, ("보고서.docx",)) for r in rows[:limit]), getattr(self, "attachment_match", "substring")
+            tuple((r, ("보고서.docx",)) for r in rows[:limit]),
+            getattr(self, "attachment_match", "substring"),
+            (
+                AttachmentFile(
+                    "report", "보고서.docx", min(rows, key=lambda r: r.date or ""), tuple(rows[:limit])
+                ),
+            )
+            if rows[:limit]
+            else (),
         )
+
+    def file_versions(self, blob_hash):
+        return self.versions.get(blob_hash, ())
 
     def thread_of(self, mail_id):
         return [m.row for m in self.mails.values()] if mail_id in self.mails else []
