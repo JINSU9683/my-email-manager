@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import sys
 import time
@@ -49,10 +50,13 @@ def main(argv: list[str] | None = None) -> None:
     qa = sub.add_parser("qa", help="질문 답변 평가").add_subparsers(dest="qa_cmd", required=True)
     evaluate = qa.add_parser("eval", help="평가 세트로 답변 품질 측정")
     evaluate.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    evaluate.add_argument("--qa-file", type=Path, help="QA 문항 JSON 파일(생략하면 검색 평가 세트)")
+    evaluate.add_argument(
+        "--qa-file", type=Path, action="append", default=[], help="QA 문항 JSON 파일(생략하면 검색 평가 세트)"
+    )
     evaluate.add_argument("--followups", type=Path, help="이어 묻기 문항 JSON 파일")
     evaluate.add_argument("--sample", type=int, help="유형별 균등 표본 수")
     evaluate.add_argument("--seed", type=int, default=1, help="표본 추출 시드(기본 1)")
+    evaluate.add_argument("--repeat", type=int, default=1, help="같은 문항 반복 횟수(기본 1)")
     evaluate.add_argument("--report", type=Path, help="질문·답변을 담는 JSONL 보고서")
     evaluate.add_argument("--resume", action="store_true", help="보고서에 있는 문항 건너뛰기")
 
@@ -155,6 +159,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
     if args.sample is not None and args.sample < 1:
         print("평가 표본 수는 1 이상이어야 합니다", file=sys.stderr)
         return 1
+    if args.repeat < 1:
+        print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
+        return 1
     settings = Settings.from_env()
     if args.data_dir:
         settings = replace(settings, data_dir=args.data_dir.resolve())
@@ -168,6 +175,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 questions = evaluation.load_questions(conn, args.qa_file, args.followups)
             finally:
                 conn.close()
+            questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
             cleanup.callback(runtime.close)
             # 서버처럼 검색 모델을 미리 불러 둔다. 그러지 않으면 문항마다 의미 검색 준비를
@@ -180,49 +188,87 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
+            results = []
+            judge = build_judge(settings.data_dir, store.config, runtime.lease)
             try:
                 with runner.reserve_evaluation():
-                    result = evaluation.evaluate(
-                        questions,
-                        runner.run_once,
-                        sample=args.sample,
-                        seed=args.seed,
-                        report=args.report,
-                        resume=args.resume,
-                        judge=build_judge(settings.data_dir, store.config, runtime.lease),
-                    )
+                    for index in range(1, args.repeat + 1):
+                        report = args.report
+                        if report is not None and args.repeat > 1:
+                            report = report.with_name(f"{report.stem}.r{index}{report.suffix}")
+                        result = evaluation.evaluate(
+                            questions,
+                            runner.run_once,
+                            seed=args.seed,
+                            report=report,
+                            resume=args.resume,
+                            judge=judge,
+                        )
+                        result.setdefault("settings", {}).update(
+                            sample=args.sample, seed=args.seed, repeat={"index": index, "of": args.repeat}
+                        )
+                        with store.batch() as write:
+                            persistence.save_eval(write, result)
+                        results.append(result)
+
+                        def percentage(value: float | None) -> str:
+                            return "해당 없음" if value is None else f"{value:.1%}"
+
+                        print(
+                            f"평가 {result['questions']}문항 · "
+                            f"출처 정확도 {percentage(result['citation_accuracy'])} · "
+                            f"모름 비율 {percentage(result['unknown_rate'])} · "
+                            f"평균 시간 {result['avg_seconds']:.2f}초"
+                        )
+                        judge_failed = (
+                            f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
+                        )
+                        print(
+                            f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
+                            f"답변 정확 {percentage(result['answer_accuracy'])} · "
+                            f"모름 정확 {percentage(result['unknown_accuracy'])} · "
+                            f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
+                            f"다시 검색 초과 {result['research_over_two']}건"
+                        )
+                        print(
+                            f"최대 시간 {result['max_seconds']:.2f}초 · "
+                            f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
+                            f"실패 {result['failed']}문항"
+                        )
+                        print(
+                            f"토큰 입력 {result['input_tokens']:,} · "
+                            f"캐시 입력 {result['cached_input_tokens']:,} · "
+                            f"출력 {result['output_tokens']:,}"
+                        )
             except KeyboardInterrupt:
                 runner.stop_evaluation()
                 print("답변 평가를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr)
                 return 130
-            with store.batch() as write:
-                persistence.save_eval(write, result)
-
-            def percentage(value: float | None) -> str:
-                return "해당 없음" if value is None else f"{value:.1%}"
-
-            print(
-                f"평가 {result['questions']}문항 · 출처 정확도 {percentage(result['citation_accuracy'])} · "
-                f"모름 비율 {percentage(result['unknown_rate'])} · 평균 시간 {result['avg_seconds']:.2f}초"
-            )
-            judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
-            print(
-                f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
-                f"답변 정확 {percentage(result['answer_accuracy'])} · "
-                f"모름 정확 {percentage(result['unknown_accuracy'])} · "
-                f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
-                f"다시 검색 초과 {result['research_over_two']}건"
-            )
-            print(
-                f"최대 시간 {result['max_seconds']:.2f}초 · "
-                f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
-                f"실패 {result['failed']}문항"
-            )
-            print(
-                f"토큰 입력 {result['input_tokens']:,} · 캐시 입력 {result['cached_input_tokens']:,} · "
-                f"출력 {result['output_tokens']:,}"
-            )
-            return 1 if result["failed"] else 0
+            if args.repeat > 1:
+                combined = evaluation.aggregate(results)
+                if args.report is not None:
+                    args.report.with_name(f"{args.report.stem}.repeat.json").write_text(
+                        json.dumps(combined, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    )
+                for key, label in (
+                    ("judged_correct", "판정 정확"),
+                    ("answer_correct", "답변 정확"),
+                    ("citation_correct", "출처 정확"),
+                    ("unknown", "모름"),
+                    ("failed", "실패"),
+                ):
+                    value = combined[key]
+                    print(
+                        f"{args.repeat}회 평균 {label} {value['mean']:.2f}문항 "
+                        f"(최소 {value['min']}, 최대 {value['max']})"
+                    )
+                for kind, group in combined["by_type"].items():
+                    value = group["judged_correct"]
+                    print(
+                        f"유형 {kind} · 판정 정확 평균 {value['mean']:.2f}/{group['count']}문항 "
+                        f"(최소 {value['min']}, 최대 {value['max']})"
+                    )
+            return 1 if any(result["failed"] for result in results) else 0
     except AlreadyRunningError:
         print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
         return 1

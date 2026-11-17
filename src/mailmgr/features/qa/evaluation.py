@@ -5,7 +5,7 @@ import random
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
@@ -103,11 +103,11 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
 
 
 def load_questions(
-    conn: sqlite3.Connection, qa_file: Path | None = None, followups: Path | None = None
+    conn: sqlite3.Connection, qa_files: Sequence[Path] = (), followups: Path | None = None
 ) -> list[Question]:
     questions = (
-        load_qa_file(qa_file, conn)
-        if qa_file
+        [q for path in qa_files for q in load_qa_file(path, conn)]
+        if qa_files
         else [
             Question(
                 str(r["id"]),
@@ -269,6 +269,60 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """반복 실행의 숫자를 모은다. 판정 없는 문항은 정답 수에 넣지 않는다."""
+
+    def stats(values: Sequence[int]) -> dict[str, float | int]:
+        return {
+            "mean": sum(values) / len(values) if values else 0.0,
+            "min": min(values, default=0),
+            "max": max(values, default=0),
+        }
+
+    outcomes = [r["outcomes"] for r in results]
+    per_question: dict[str, dict[str, Any]] = {}
+    for run in outcomes:
+        for qid, score in run.items():
+            counts = per_question.setdefault(qid, dict(type=score["type"], judged=0, answer=0, cited=0))
+            for key in ("judged", "answer", "cited"):
+                counts[key] += int(score[key] is True)
+    by_type = {}
+    for kind in sorted({q["type"] for q in per_question.values()}):
+        by_type[kind] = dict(
+            count=sum(q["type"] == kind for q in per_question.values()),
+            judged_correct=stats(
+                [sum(s["type"] == kind and s["judged"] is True for s in run.values()) for run in outcomes]
+            ),
+        )
+    counts = {
+        metric: stats([sum(s[key] is True for s in run.values()) for run in outcomes])
+        for metric, key in (
+            ("judged_correct", "judged"),
+            ("answer_correct", "answer"),
+            ("citation_correct", "cited"),
+            ("unknown", "unknown"),
+            ("failed", "failed"),
+        )
+    }
+    return dict(
+        runs=len(results),
+        questions=len(per_question),
+        **counts,
+        **{
+            key: sum(r[key] for r in results)
+            for key in ("judge_failed", "unsourced_units", "research_over_two")
+        },
+        avg_seconds=sum(r["avg_seconds"] for r in results) / len(results) if results else 0.0,
+        input_tokens_per_question=(
+            sum(r["input_tokens"] / r["questions"] if r["questions"] else 0.0 for r in results) / len(results)
+            if results
+            else 0.0
+        ),
+        by_type=by_type,
+        per_question=per_question,
+    )
+
+
 def evaluate(
     questions: Sequence[Question],
     run_once: Callable[[str, Sequence[Turn]], RunResult],
@@ -294,6 +348,7 @@ def evaluate(
         except (OSError, ValueError, KeyError, TypeError):
             raise ValueError("평가 보고서 형식을 확인하세요") from None
     scores: list[dict[str, Any]] = []
+    outcomes: dict[str, dict[str, Any]] = {}
     by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
     output = report.open("a" if resume else "w", encoding="utf-8") if report else None
     try:
@@ -382,6 +437,14 @@ def evaluate(
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")
                     output.flush()
             scores.append(score)
+            outcomes[q.id] = dict(
+                type=q.type,
+                judged=score["judged_correct"],
+                answer=score["answer_correct"],
+                cited=score["citation_correct"],
+                unknown=score["unknown"],
+                failed=score["failed"],
+            )
             by_type[q.type].append(score)
             progress(dict(done=len(scores), total=len(selected)))
     finally:
@@ -394,4 +457,5 @@ def evaluate(
         **summarize(scores),
         by_type={kind: summarize(values) for kind, values in by_type.items()},
         details=[dict(index=i, **score) for i, score in enumerate(scores)],
+        outcomes=outcomes,
     )
