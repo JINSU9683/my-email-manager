@@ -597,9 +597,9 @@ def sanitize(text: str, limit: int) -> str: ...
 
 **단계**
 
-- [ ] A: 옮기고 qa 시험 통과 확인, 커밋
-- [ ] B: 시험 작성 후 실패 확인 → 조립 → 응답 검사와 카드 만들기 → 규칙 카드·한 줄 고정·지문, 커밋
-- [ ] C: 단계 시험 작성 후 실패 확인 → 기본값과 프롬프트, 커밋
+- [x] A: 옮기고 qa 시험 통과 확인, 커밋
+- [x] B: 시험 작성 후 실패 확인 → 조립 → 응답 검사와 카드 만들기 → 규칙 카드·한 줄 고정·지문, 커밋
+- [x] C: 단계 시험 작성 후 실패 확인 → 기본값과 프롬프트, 커밋
 
 **시험**
 
@@ -1029,3 +1029,5 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-17: **T6b 병합과 재측정(여전히 미달).** 작업 `cc109c6`(허용 범위 확장: `features/qa/evidence.py`, 새 모듈 `features/qa/versions.py`, `test_reader.py`의 T6 시험 하나를 최신판 안내 요구에 맞춤). 판 글이 `read_mail` 첨부 목록, `read_file`(최신판 포함), `find_evidence`의 첨부 후보 머리(이전에는 파일 이름도 없었다)에 붙고 조회 조건 근거로 등록된다. `data-lin` 9문항 3회: 판정 정확 4.67(4~5), `attachment_version` 2.00/3(T6 뒤 1.33), `same_attachment` 2.67/6(T6 뒤 3.67). 기준선 5.00, T6 뒤 5.00과 차이가 흔들림 안이다. QA-B10-13은 3회 모두 모름(T6 뒤 1/3 맞음), QA-S08-01은 3/3 → 1/3, QA-E02-02는 2/3 → 3/3. 판 정보가 있어도 4B 로컬 모델이 그것으로 답을 고치지 못하는 것이 남은 원인이다.
 - 2026-11-17: **계보 9문항 기준 모델 1회(사용자 지시).** 현재 코드(T5·T6·T6b), `data-lin`, `config-base-ref`(nemotron, 채점 로컬): 판정 정확 8/9, 실패 1(QA-E04-02, 첫 호출이 시간 초과로 90초 한도에 닿음. 429 0회). P2 기준 모델 실행(`t12/nemotron-90`, P2 코드·`data-v3`)의 같은 9문항도 8/9였고, 틀린 문항만 다르다(P2는 QA-B10-13을 틀림, 이번에는 맞힘). 기준 모델에서는 이 9문항이 이미 거의 다 맞아 계보의 효과를 가르기 어렵다. 같은 데이터·기준선 코드 비교는 새벽 기준 모델 기준선에서 같은 9문항을 뽑아 한다.
 - 2026-11-17: **확인 지점 3 사용자 결정: 문서 계보는 로컬 모델 기준 미달로 기록하고 단계 2a로 넘어간다.** 계보·판 표시 기능은 그대로 둔다(정답과 일치하고 근거가 붙는다). 다른 유형에 나쁜 영향이 없는지는 T12의 110문항 3회로 함께 본다. 입력 예산 작업(`c5cd635`)은 T9과 같은 기본값 파일을 고치므로 새벽 측정 전에 병합했다. 생각 모드 측정 설정(`config-nothink`)은 문맥 8,192를 따로 적어 두어 바뀌지 않는다(긴 첨부 몇 건만 입력이 달라질 수 있어 따로 본다). T9 작업 전 문서: `llm-settings-spec.md`(단계 예에 스레드 카드), `attachments-design.md`·`ingest-structuring-design.md`(해석 단계 문맥 16,384와 옛 기본값 저장 행 승격), `module-structure-design.md`(`core/markdown/excerpt`), `agent-qa-design.md`(근거 문장 비교 위치). T10 문서는 T10 시작 전에 고친다.
+- 2026-11-17: **T9 병합**(A `330f267`, B `dc96e51`, C `db74dd0`). 허용 범위 확장: `web/src/llm-settings.tsx`의 단계 이름표 한 항목(화면 단계 이름은 서버의 `STAGE_LABELS`와 따로 정한다). 옛 기본값 저장 행 승격은 `core.llm` 마이그레이션 9와 `load_stage`(`image_summary`·`mail_interpretation`). `assemble`의 축소 순서: 가운데 메일 200자 → 첫 메일 1,000자 → 오래된 가운데 메일 생략. 워커 환경에 web 도구가 없어 조정자가 web lint·typecheck·build와 전체 pytest·ruff·lint-imports·mypy를 통합 브랜치에서 돌려 통과를 확인했다.
+- 2026-11-17: **T10 작업 전 문서**: `SECURITY.md`(카드 삭제, 저장된 프롬프트 주입, 스레드 단위 전송), `data-model-design.md`(카드 표 셋, 완전 삭제 때 카드 삭제), `attachments-design.md`(스레드 단위 고르기, 파일 → 카드 → 메일 순서, 다시 시도 순서), `module-structure-design.md`(`thread.interpreted`), `mail-markdown-design.md`(스레드 카드 문서와 스레드 문서의 링크), `initial-build-design.md`(실패 재시도에 스레드 카드), `agent-qa-design.md`(`okf_read`가 카드 문서를 거절).

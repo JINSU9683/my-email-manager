@@ -75,6 +75,7 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 | `mail.triaged` 등재 상태가 정해지거나 바뀜(등재·기록 전용·제외) | 선별 | 첨부 처리, 색인, 메일 Markdown |
 | `attachment.text_ready` 첨부 텍스트·이미지 정보 준비됨 | 첨부 처리 | 메일 Markdown, 메일 해석, 색인 |
 | `mail.interpreted` 메일 해석 문서가 만들어지거나 바뀜 | 메일 해석 | 메일 Markdown(링크), 색인 |
+| `thread.interpreted` 스레드 카드가 만들어지거나 바뀌거나 지워짐(payload `thread_id`만, `mail_id` 없음 — 메일별 판 기록 트리거가 메일 작업을 다시 깨우지 않게) | 메일 해석 | 메일 Markdown(스레드 문서의 카드 링크) |
 | `copy.changed` 사본 위치·상태 변화(이동, 메일함에서 삭제, PST 등록 해제) | 수집 | 메일 Markdown |
 | `decision.answered` 판단 응답 | 선별(판단함) | 선별, 이후 P3·P4 기능 |
 | `mail.purged` 완전 삭제 | 저장소 | 모든 모듈(자기 표 정리) |

@@ -86,6 +86,7 @@ last_updated: 2026-11-17
 - "다시 시도"는 그 단계의 작업을 매개변수 `retry_failed=true`로 새로 큐에 넣는 빌드(`retry`)다. 이 매개변수를 받은 핸들러는 자기 실패 항목만 다시 고른다.
   - PST 적재: `job_failure.item_ref`에 기록된 메시지 위치만 다시 읽는다.
   - 이미지·첨부 해석, 메일 해석: 자기 표에서 `failed`(·`refused`)인 항목을 다시 고른다.
+  - 스레드 카드(P3, `interpretation.thread_cards`): 실패한 카드(`status='failed'` 또는 `failed_hash`가 있는 카드)만 표시를 지우고 다시 만든다. 해석 단계의 다시 시도는 파일 → 스레드 카드 → 메일 순서로 묶고, 실패 항목 `thread:{번호}`는 스레드 제목으로 보인다. 해석 시간대를 따르지 않는다.
   - 그 밖의 단계: 처리 대상을 표에서 다시 고르므로 그냥 다시 돈다.
 - 다시 성공한 항목의 `job_failure`는 `resolved = 1`이 된다.
 

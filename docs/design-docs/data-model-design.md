@@ -106,6 +106,9 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |
 | `scan_reading` | interpretation | 스캔 PDF를 비전 모델로 읽은 중간 결과(해시 단위). 해석 시간대가 끝나 첨부 설명 전에 멈춰도 다음 날 쪽을 다시 읽지 않게 한다 | `blob_hash`, `status`(done·refused·failed), `scan_text`, `model`, `ai_run_id`, `attempts` |
 | `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
+| `thread_card` | interpretation | 스레드 카드(P3, 해석 마이그레이션 4) | `thread_id` PK → `thread` ON DELETE CASCADE, `status`(done·failed), `method`(llm·rule), `summary`, `state`(open·resolved·unknown), `state_mail_id`, `state_quote`, `input_hash`, `failed_hash`(다시 만들기에 실패한 입력의 지문), `format`, `mail_count`, `truncated`, `dropped`, `model`, `ai_run_id`, `created_at` |
+| `thread_card_mail` | interpretation | 카드의 메일별 한 줄 | `thread_id` → `thread_card` ON DELETE CASCADE, `mail_id`(메일 참조 없음: 삭제 이벤트 때 스레드를 찾으려고), `line`, `role`, `body_hash` |
+| `thread_card_item` | interpretation | 결정·변경·결과·액션 아이템 후보 | `thread_id` → `thread_card` ON DELETE CASCADE, `seq`, `kind`, `text`, `owner`, `due`, `mail_id`, `quote`(새 본문에서 확인된 근거 문장), `item_state`, `state_mail_id`, `state_quote` |
 | `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
 | `index_chunk` | search | 색인 단위(글 원문 없음, 위치만) | `owner_kind`, `owner_key`, `seq`, `part`(원천 칸), `start`, `end`(정리된 원천 글 안 위치), `token_count`, `embed_model` |
@@ -180,7 +183,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 ## 삭제와 정리
 
 - **제외**: 표에서 지우지 않는다. 등재 상태만 바뀌고, 색인과 메일 Markdown이 이벤트를 받아 정리한다.
-- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)). 그 메일을 출처로 쓴 질문 대화도 지운다. `mail.purged`가 아웃박스 표에 기록될 때 qa의 트리거가 같은 트랜잭션에서 처리하며, 복원된 메일이 실제 메일로 대체된 경우(`restored_replaced`)에는 지우지 않고 출처를 대체 메일로 바꾼다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)). 이 트리거는 `event` 표에 걸려 있으므로 `event` 표를 다시 만드는 마이그레이션은 트리거도 다시 만들어야 한다.
+- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)). 그 메일을 출처로 쓴 질문 대화도 지운다. 그 메일이 구성원인 스레드의 카드도 `mail.purged` 이벤트 기록과 같은 트랜잭션에서 지운다(`event` 표의 `AFTER INSERT` 트리거, 복원된 메일이 실제 메일로 대체될 때도 같다). `mail.purged`가 아웃박스 표에 기록될 때 qa의 트리거가 같은 트랜잭션에서 처리하며, 복원된 메일이 실제 메일로 대체된 경우(`restored_replaced`)에는 지우지 않고 출처를 대체 메일로 바꾼다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)). 이 트리거는 `event` 표에 걸려 있으므로 `event` 표를 다시 만드는 마이그레이션은 트리거도 다시 만들어야 한다.
 - **정리 작업**: 어떤 행도 가리키지 않는 원본 파일과 오래된 이벤트를 주 1회 지운다.
 
 ## 대안과 선택 이유
