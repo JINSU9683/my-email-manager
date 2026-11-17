@@ -508,3 +508,4 @@ def test_ellipsis_pieces_in_order():
   | gemma4:e4b(로컬 기준선, 참고) | 90 | 52~55 | - | 63~64 | - | 1 | 약 21 / 32.8~38.3 / - | 약 13 |
 
   필수 검사 0건. 실패 10문항은 모두 API 쪽이다: `llm_unavailable` 8(그중 7문항은 90초 한도에서 끝남), `rate_limited` 2(12초). 유형은 multi_hop 3, vehicle_context 3, message_file 2, noise_distractor 1, same_attachment 1. 실패를 뺀 80문항의 판정 정확은 66 (82.5%)이다. 산출물은 `pst_sample/reports/t12/nemotron-90.*`(커밋하지 않음).
+- 2026-11-17: **기준 모델 실패 문항 재측정.** 시간 한도를 120초로 올려 실패 10문항을 다시 돌렸다. 1문항(QA-S11-02)은 30.5초에 정답, 나머지 9문항은 NVIDIA 429로 바로 실패했다(분당 3~8건에도 429). 그래서 질문 에이전트가 429를 받으면 1분(또는 `Retry-After`) 뒤 최대 5번 다시 보내고 서버 대기는 실행 시간에서 빼도록 바꿨다([LLM 게이트웨이 설계](../design-docs/llm-gateway-design.md)). 다시 돌린 9문항은 429 43번을 기다려 8문항이 답했고(서버 대기 포함 142~599초), QA-P05-01은 `qa_reader`의 서버 오류(`OpenAIAPIError`)로 `llm_unavailable`이었다. 합친 90문항(120초 기준): 판정 정확 72 (80.0%), 답변 정확 57 (63.3%), 출처 정확도 84 (93.3%), 모름 0, 실패 1, 필수 검사 0건. 산출물 `nemotron-retry10.*`, `nemotron-retry9b.*`(커밋하지 않음).

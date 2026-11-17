@@ -15,7 +15,7 @@ from langchain_core.messages import SystemMessage
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
 from mailmgr.core.llm.gateway import LlmUnavailable
-from mailmgr.core.llm.rate_limit import RateLimited
+from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.core.store import Store
 from mailmgr.features.qa import store as persistence
@@ -193,10 +193,29 @@ class QaRunner:
     ) -> RunResult:
         self._check(execution)
         limits = load_limits(self.config)
-        budget = Budget(limits.max_calls, limits.time_limit_s)
-        timer = Timer(limits.time_limit_s + FINAL_GRACE_S, self._timeout, args=(execution,))
-        timer.daemon = True
-        timer.start()
+        budget = Budget(limits.max_calls, limits.time_limit_s, clock=_budget_clock)
+        timers: list[Timer] = []
+        finished = Event()
+
+        def arm() -> None:
+            # 서버 429로 기다린 시간은 예산에서 빠지므로 남은 시간을 다시 재서 타이머를 다시 건다.
+            if finished.is_set():
+                return
+            left = budget.time_left(final=True)
+            if left <= 0:
+                self._timeout(execution)
+                return
+            timer = Timer(left, arm, args=())
+            timer.daemon = True
+            with self.lock:
+                if finished.is_set() or execution.cancel.is_set():
+                    return
+                timers[:] = [timer]
+            timer.start()
+
+        timers.append(Timer(limits.time_limit_s + FINAL_GRACE_S, arm, args=()))
+        timers[0].daemon = True
+        timers[0].start()
         try:
             self.activity()
             deps = self.deps_factory(store)
@@ -233,7 +252,10 @@ class QaRunner:
                 raise SourceGone()
             return replace(result, tokens=execution.tokens())
         finally:
-            timer.cancel()
+            with self.lock:
+                finished.set()
+                for timer in timers:
+                    timer.cancel()
 
     def _worker(self, execution: _Execution) -> None:
         tid = execution.turn_id
@@ -400,6 +422,11 @@ class QaRunner:
                     self.stop(current.turn_id)
         if current is not None and current.thread is not None:
             current.thread.join(timeout=1)
+
+
+def _budget_clock() -> float:
+    """질문 실행 시간 시계. 서버 429로 기다린 시간은 우리 응답 시간에 넣지 않는다."""
+    return monotonic() - PROCESS_RATE_LIMITER.server_delay()
 
 
 class SourceGone(RuntimeError):

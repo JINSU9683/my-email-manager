@@ -226,6 +226,63 @@ def test_interactive_429_success_within_budget(tmp_path: Path) -> None:
         assert factory.timeouts[-1] == pytest.approx(6)
 
 
+def test_server_wait_retries_after_a_minute_and_excludes_it_from_deadline() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    replies: list[Exception | str] = [TooMany(), TooMany(), "ok"]
+    remaining: list[float | None] = []
+
+    def send(left: float | None) -> str:
+        remaining.append(left)
+        clock.now += 2  # 서버가 429를 주기까지 걸린 시간도 서버 대기다
+        value = replies.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    assert limiter.call(("config", "c"), 30, send, deadline=clock.now + 8, server_wait=True) == "ok"
+    # 429마다 (응답 2초 + 60초)를 막고, 마감은 그만큼 미뤄 매번 8초가 그대로 남는다.
+    assert remaining == pytest.approx([8, 8, 8])
+    assert limiter.server_delay() == pytest.approx(124)
+
+
+def test_server_wait_gives_up_after_five_retries() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    sent: list[float] = []
+
+    def blocked(_: float | None) -> str:
+        sent.append(clock.now)
+        raise TooMany("3")
+
+    with pytest.raises(RateLimited):
+        limiter.call(("config", "c"), None, blocked, deadline=clock.now + 8, server_wait=True)
+    assert sent == pytest.approx([0, 3, 6, 9, 12, 15])
+
+
+def test_server_wait_does_not_excuse_own_rpm_window() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    key = ("config", "c")
+    limiter.call(key, 1, lambda _: "first")
+    with pytest.raises(RateLimited):
+        limiter.call(key, 1, lambda _: "must not send", deadline=clock.now + 8, server_wait=True)
+    assert limiter.server_delay() == 0
+
+
+def test_gateway_server_wait_keeps_model_timeout_budget(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock, [TooMany(), AIMessage("ok")])
+    gw = gateway(tmp_path, clock, 5, factory)
+    with closing(open_store(tmp_path)) as store:
+        result = gw.invoke(
+            store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8, server_wait=True
+        )
+        assert result.status == "done"
+        assert factory.sent == pytest.approx([0, 60])
+        assert factory.timeouts[-1] == pytest.approx(8)
+
+
 def test_wait_stop_obeys_grace_without_sending_and_clears_status(tmp_path: Path) -> None:
     clock = Clock()
     limiter = clock.limiter()

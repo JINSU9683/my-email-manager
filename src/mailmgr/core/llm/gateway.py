@@ -331,13 +331,22 @@ class LlmGateway:
         *,
         wait_limit: float | None = None,
         tools: Sequence[ToolSpec] | None = None,
+        server_wait: bool = False,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
         fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
         """
         return self.prepare(
-            stage, messages, data_class, validate, retry_instruction, fit, wait_limit=wait_limit, tools=tools
+            stage,
+            messages,
+            data_class,
+            validate,
+            retry_instruction,
+            fit,
+            wait_limit=wait_limit,
+            tools=tools,
+            server_wait=server_wait,
         ).run(partial(insert_run, conn))
 
     def prepare(
@@ -351,6 +360,7 @@ class LlmGateway:
         *,
         wait_limit: float | None = None,
         tools: Sequence[ToolSpec] | None = None,
+        server_wait: bool = False,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -384,6 +394,7 @@ class LlmGateway:
             self._rate_key(ep),
             wait_limit,
             tools,
+            server_wait=server_wait,
         )
 
     def input_chars(self, stage: str) -> int:
@@ -492,8 +503,12 @@ class LlmCall:
         rate_key: tuple[str, str],
         wait_limit: float | None,
         tools: Sequence[ToolSpec] | None = None,
+        *,
+        server_wait: bool = False,
     ) -> None:
+        """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
+        self.server_wait = server_wait
         self.messages, self.validate, self.retry_instruction, self.fit = (
             messages,
             validate,
@@ -520,6 +535,7 @@ class LlmCall:
         st, ep, fit = self.st, self.ep, self.fit
         limiter = self.rate_limiter
         deadline = limiter.clock() + self.wait_limit if self.wait_limit is not None else None
+        base_server = limiter.server_delay() if self.server_wait else 0.0
         model = self.model(None)
         thinking = getattr(model, "reasoning", None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
@@ -545,12 +561,19 @@ class LlmCall:
                     if attempt > 1 and self.retry_instruction
                     else full
                 )
+                # 앞 시도에서 서버 429로 기다린 시간만큼 마감을 미룬다.
+                shifted = (
+                    deadline + limiter.server_delay() - base_server
+                    if deadline is not None and self.server_wait
+                    else deadline
+                )
                 reply = limiter.call(
                     self.rate_key,
                     ep.rpm,
                     partial(self._send, model, attempt_messages),
-                    deadline=deadline,
+                    deadline=shifted,
                     stats=stats,
+                    server_wait=self.server_wait,
                 )
                 text = _text_of(reply).strip()
                 usage = getattr(reply, "usage_metadata", None) or {}
