@@ -16,6 +16,63 @@ from mailmgr.features.qa.ports import TokenUsage
 from mailmgr.features.qa.runner import Busy, QaRunner
 
 
+@pytest.fixture(autouse=True)
+def fake_model_release(monkeypatch):
+    from mailmgr.app import assembly
+
+    monkeypatch.setattr(assembly, "release_model", lambda *a, **kw: None)
+
+
+def test_repeat_answers_all_runs_before_any_judging(repeat_cli, tmp_path, monkeypatch):
+    from mailmgr.app import qa
+    from mailmgr.features.qa.domain.answer import Answer
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.graph import RunResult
+
+    invoke, _, runner = repeat_cli
+    events = []
+
+    def answer(*args):
+        events.append("answer")
+        return RunResult(Answer("다른 표기", (), (), "answered", 0), Ledger(), {}, 1, 1, 0)
+
+    def judge(*args):
+        events.append("judge")
+        return True
+
+    monkeypatch.setattr(runner, "run_once", answer)
+    monkeypatch.setattr(qa, "build_judge", lambda *a: judge)
+    monkeypatch.setattr(qa, "release_qa_models", lambda *a: events.append("release"), raising=False)
+    path = tmp_path / "questions.json"
+    path.write_text(
+        json.dumps([dict(id="a", type="unresolved", question="합성 질문", must_contain=["정답"])]),
+        encoding="utf-8",
+    )
+    invoke("--repeat", 3, "--qa-file", path)
+    assert events == ["answer", "answer", "answer", "release", "judge", "judge", "judge"]
+
+
+def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monkeypatch):
+    from mailmgr.app import assembly, search_runtime
+    from mailmgr.core.llm.config import list_stages
+
+    invoke, _, runner = repeat_cli
+    events = []
+    original = runner.run_once
+    monkeypatch.setattr(runner, "run_once", lambda *a: (events.append("answer"), original(*a))[1])
+    monkeypatch.setattr(search_runtime.SearchRuntime, "close", lambda self: events.append("close"))
+    monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: events.append(stage))
+    invoke()
+    stages = {
+        s.stage
+        for s in list_stages(runner.config)
+        if s.stage.startswith("qa_") and s.stage != "qa_eval_judge"
+    }
+    assert events[0:2] == ["answer", "close"]
+    assert set(events[2:]) == stages
+    assert events.count("close") == 1
+
+
 @pytest.fixture
 def repeat_cli(eval_store, monkeypatch):
     from mailmgr.app import qa, search_runtime

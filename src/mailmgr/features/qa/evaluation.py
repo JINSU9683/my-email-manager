@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic
 from typing import Any
 
@@ -186,7 +187,7 @@ def parse_judgement(text: str, expected: Sequence[str]) -> bool:
 
 
 def _judged(
-    q: Question, result: RunResult, answer_correct: bool | None, judge: Judge | None
+    q: Question, answer: str, answer_correct: bool | None, judge: Judge | None
 ) -> tuple[bool | None, bool]:
     """(판정 정확, 판정 실패). 문자열 일치·빈 답변은 모델을 부르지 않는다."""
     expected = q.turns[-1]
@@ -194,12 +195,12 @@ def _judged(
         return None, False
     if answer_correct:
         return True, False
-    if not strip_citations(result.answer.answer_md):
+    if not strip_citations(answer):
         return False, False
     if judge is None:
         return None, False
     try:
-        verdict = judge(expected.question, expected.must_contain, strip_citations(result.answer.answer_md))
+        verdict = judge(expected.question, expected.must_contain, strip_citations(answer))
     except Exception:
         return None, True
     return (None, True) if verdict is None else (bool(verdict), False)
@@ -323,7 +324,18 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     )
 
 
-def evaluate(
+@dataclass
+class AnswerBatch:
+    """답변과 채점 사이의 상태. 원문은 메모리와 명시적 보고서에만 둔다."""
+
+    questions: list[Question]
+    rows: dict[str, dict[str, Any]]
+    started_at: str
+    settings: dict[str, Any]
+    report: Path | None
+
+
+def answer_all(
     questions: Sequence[Question],
     run_once: Callable[[str, Sequence[Turn]], RunResult],
     progress: Callable[[dict[str, int]], None] = lambda _: None,
@@ -333,8 +345,7 @@ def evaluate(
     seed: int = 1,
     report: Path | None = None,
     resume: bool = False,
-    judge: Judge | None = None,
-) -> dict[str, Any]:
+) -> AnswerBatch:
     selected = sample_questions(questions, sample, seed)
     started_at = now_utc()
     rows: dict[str, dict[str, Any]] = {}
@@ -347,9 +358,7 @@ def evaluate(
                 rows[row["id"]] = row
         except (OSError, ValueError, KeyError, TypeError):
             raise ValueError("평가 보고서 형식을 확인하세요") from None
-    scores: list[dict[str, Any]] = []
-    outcomes: dict[str, dict[str, Any]] = {}
-    by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    done = 0
     output = report.open("a" if resume else "w", encoding="utf-8") if report else None
     try:
         for q in selected:
@@ -428,34 +437,110 @@ def evaluate(
                 if judged:
                     # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
                     score["judged_correct"], score["judge_failed"] = _judged(
-                        q, result, score["answer_correct"], judge
+                        q, result.answer.answer_md, score["answer_correct"], None
                     )
-                    if stopped():
-                        break
+                    if (
+                        q.turns[-1].must_contain
+                        and score["judged_correct"] is None
+                        and strip_citations(result.answer.answer_md)
+                    ):
+                        score["judge_pending"] = True
+                rows[q.id] = row
                 if output:
                     row["questions"] = [turn.question for turn in q.turns]
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")
                     output.flush()
-            scores.append(score)
-            outcomes[q.id] = dict(
-                type=q.type,
-                judged=score["judged_correct"],
-                answer=score["answer_correct"],
-                cited=score["citation_correct"],
-                unknown=score["unknown"],
-                failed=score["failed"],
-            )
-            by_type[q.type].append(score)
-            progress(dict(done=len(scores), total=len(selected)))
+            done += 1
+            progress(dict(done=done, total=len(selected)))
     finally:
         if output:
             output.close()
+    return AnswerBatch(selected, rows, started_at, {"sample": sample, "seed": seed}, report)
+
+
+def _rewrite_report(batch: AnswerBatch) -> None:
+    """같은 폴더의 임시 파일을 닫은 뒤 교체해 중단돼도 이전 보고서를 보존한다."""
+    if batch.report is None:
+        return
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=batch.report.parent, delete=False) as output:
+            temporary = Path(output.name)
+            for row in batch.rows.values():
+                output.write(json.dumps(row, ensure_ascii=False) + "\n")
+        temporary.replace(batch.report)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def judge_pending_rows(
+    batch: AnswerBatch,
+    judge: Judge | None = None,
+    stopped: Callable[[], bool] = lambda: False,
+) -> None:
+    """답변을 다시 실행하지 않고 대기 줄만 채점한다. 완료한 줄마다 안전하게 저장한다."""
+    for q in batch.questions:
+        if stopped():
+            break
+        row = batch.rows.get(q.id)
+        if row is None or not row["score"].get("judge_pending"):
+            continue
+        score = row["score"]
+        score["judged_correct"], score["judge_failed"] = _judged(
+            q, row["turns"][-1]["answer_md"], score["answer_correct"], judge
+        )
+        score.pop("judge_pending")
+        _rewrite_report(batch)
+
+
+def finish(batch: AnswerBatch) -> dict[str, Any]:
+    """기존 평가 결과와 저장 계약을 유지해 숫자와 문항별 결과를 계산한다."""
+    scores = []
+    outcomes = {}
+    by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for q in batch.questions:
+        if q.id not in batch.rows:
+            continue
+        score = {k: v for k, v in batch.rows[q.id]["score"].items() if k != "judge_pending"}
+        scores.append(score)
+        outcomes[q.id] = dict(
+            type=q.type,
+            judged=score["judged_correct"],
+            answer=score["answer_correct"],
+            cited=score["citation_correct"],
+            unknown=score["unknown"],
+            failed=score["failed"],
+        )
+        by_type[q.type].append(score)
     return dict(
-        started_at=started_at,
+        started_at=batch.started_at,
         finished_at=now_utc(),
-        settings={"sample": sample, "seed": seed},
+        settings=dict(batch.settings),
         **summarize(scores),
         by_type={kind: summarize(values) for kind, values in by_type.items()},
         details=[dict(index=i, **score) for i, score in enumerate(scores)],
         outcomes=outcomes,
     )
+
+
+def evaluate(
+    questions: Sequence[Question],
+    run_once: Callable[[str, Sequence[Turn]], RunResult],
+    progress: Callable[[dict[str, int]], None] = lambda _: None,
+    stopped: Callable[[], bool] = lambda: False,
+    *,
+    sample: int | None = None,
+    seed: int = 1,
+    report: Path | None = None,
+    resume: bool = False,
+    judge: Judge | None = None,
+    before_judge: Callable[[], None] = lambda: None,
+) -> dict[str, Any]:
+    batch = answer_all(
+        questions, run_once, progress, stopped, sample=sample, seed=seed, report=report, resume=resume
+    )
+    if not stopped():
+        before_judge()
+        judge_pending_rows(batch, judge, stopped)
+    return finish(batch)

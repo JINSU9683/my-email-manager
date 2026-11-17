@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
+from mailmgr.app.qa import release_qa_models
 from mailmgr.core.store import Store
 from mailmgr.features.qa import evaluation
 from mailmgr.features.qa import store as persistence
@@ -83,6 +84,14 @@ def make_router(
                     state.update(value)
 
         def worker() -> None:
+            def before_judge() -> None:
+                # 서버의 검색 런타임은 계속 사용한다. 평가 스레드 전용 DB 연결로 해제한다.
+                store = Store(source.data_dir, config=source.config)
+                try:
+                    release_qa_models(store)
+                finally:
+                    store.close()
+
             try:
                 with runner.reserve_evaluation():
                     with guard:
@@ -98,6 +107,7 @@ def make_router(
                         report=body.report,
                         resume=body.resume,
                         judge=get_judge(),
+                        before_judge=before_judge,
                     )
                     store = Store(source.data_dir, config=source.config)
                     try:

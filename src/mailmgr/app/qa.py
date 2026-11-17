@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from langchain_core.messages import HumanMessage
 
@@ -13,6 +14,7 @@ from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
+from mailmgr.core.llm.config import EndpointKind, list_stages, load_endpoint
 from mailmgr.core.store import Store
 from mailmgr.features.qa import evaluation
 from mailmgr.features.qa.ports import Deps
@@ -49,6 +51,22 @@ def build_runner(
 
 
 JUDGE_STAGE = "qa_eval_judge"
+
+
+def release_qa_models(store: Store) -> None:
+    """답변 문맥을 내린다. 채점과 모델 이름이 같아도 답변 문맥은 해제해야 한다."""
+    from mailmgr.app.assembly import release_model
+
+    for stage in list_stages(store.config):
+        if not stage.stage.startswith("qa_") or stage.stage == JUDGE_STAGE:
+            continue
+        endpoint = load_endpoint(store.config, stage.endpoint)
+        if (
+            endpoint.name == "ollama"
+            and endpoint.kind == EndpointKind.OPENAI
+            and urlsplit(endpoint.base_url).hostname in {"127.0.0.1", "localhost", "::1"}
+        ):
+            release_model(store.writer, stage.stage, store.config)
 
 
 def build_judge(data_dir: Path, config: ConfigStore, lease: GpuLease | None = None) -> evaluation.Judge:

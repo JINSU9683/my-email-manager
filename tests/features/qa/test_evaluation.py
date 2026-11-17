@@ -26,6 +26,104 @@ def question(qid="q", kind="body", ids=(1,), must=None):
     return evaluation.Question(qid, kind, (evaluation.QuestionTurn("합성 질문", ids, must),))
 
 
+def test_answer_phase_marks_pending_and_calls_no_judge(tmp_path):
+    questions = [question(str(i), must=("정답",)) for i in range(4)] + [question("none")]
+    replies = iter([result("다른 표기 [1]"), result("정답 [1]"), result(""), RuntimeError("실패"), result()])
+
+    def run(q, h):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    batch = evaluation.answer_all(questions, run, report=tmp_path / "answers.jsonl")
+    scores = [row["score"] for row in batch.rows.values()]
+    assert [s["judged_correct"] for s in scores] == [None, True, False, False, None]
+    assert [s.get("judge_pending", False) for s in scores] == [True, False, False, False, False]
+    assert len((tmp_path / "answers.jsonl").read_text(encoding="utf-8").splitlines()) == 5
+
+
+def test_before_judge_runs_once_between_answer_and_judge_phases():
+    events = []
+
+    def run(q, h):
+        events.append("answer")
+        return result("다른 표기 [1]")
+
+    def judge(*args):
+        events.append("judge")
+        return True
+
+    got = evaluation.evaluate(
+        [question("a", must=("정답",)), question("b", must=("정답",))],
+        run,
+        judge=judge,
+        before_judge=lambda: events.append("release"),
+    )
+    assert events == ["answer", "answer", "release", "judge", "judge"]
+    assert got["judged_accuracy"] == 1 and got["answer_accuracy"] == 0
+
+
+def test_judge_phase_rewrites_report_with_judgements(tmp_path):
+    report = tmp_path / "answers.jsonl"
+    batch = evaluation.answer_all(
+        [question(must=("정답",))], lambda q, h: result("다른 표기 [1]"), report=report
+    )
+    assert json.loads(report.read_text(encoding="utf-8"))["score"]["judge_pending"] is True
+    judge = FakeJudge(True)
+    evaluation.judge_pending_rows(batch, judge)
+    row = json.loads(report.read_text(encoding="utf-8"))
+    assert row["score"]["judged_correct"] is True
+    assert "judge_pending" not in row["score"]
+    got = evaluation.finish(batch)
+    assert got["outcomes"]["q"]["judged"] is True
+    assert got["details"][0]["answer_correct"] is False
+
+
+def test_resume_after_stop_in_judge_phase_does_not_answer_again(tmp_path):
+    report = tmp_path / "answers.jsonl"
+    questions = [question(qid, must=("정답",)) for qid in ("a", "b", "c")]
+    batch = evaluation.answer_all(questions, lambda q, h: result("다른 표기 [1]"), report=report)
+    calls = []
+
+    def interrupted(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return True
+
+    with pytest.raises(KeyboardInterrupt):
+        evaluation.judge_pending_rows(batch, interrupted)
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [r["score"].get("judge_pending", False) for r in rows] == [False, True, True]
+    judge = FakeJudge(False, True)
+    got = evaluation.evaluate(
+        questions,
+        lambda *a: pytest.fail("완료한 답변을 다시 실행함"),
+        report=report,
+        resume=True,
+        judge=judge,
+    )
+    assert len(judge.calls) == 2
+    assert [d["judged_correct"] for d in got["details"]] == [True, False, True]
+
+
+def test_old_report_without_pending_key_still_resumes(tmp_path):
+    report = tmp_path / "old.jsonl"
+    questions = [question(must=("정답",))]
+    evaluation.evaluate(questions, lambda q, h: result(), judge=lambda *a: True, report=report)
+    row = json.loads(report.read_text(encoding="utf-8"))
+    assert "judge_pending" not in row["score"]
+    got = evaluation.evaluate(
+        questions,
+        lambda *a: pytest.fail("이전 답변을 다시 실행함"),
+        judge=lambda *a: pytest.fail("이전 판정을 다시 실행함"),
+        report=report,
+        resume=True,
+    )
+    assert got["judged_accuracy"] == 1
+
+
 def test_aggregate_reports_mean_min_max_and_per_question_counts():
     questions = [question("Q1", must=("답",)), question("Q2", "other", must=("답",))]
     runs = []
