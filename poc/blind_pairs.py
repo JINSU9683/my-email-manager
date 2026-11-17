@@ -1,6 +1,6 @@
 """요약·첨부 설명의 눈가림 짝 비교. 원문은 명시한 산출물 파일에만 쓴다.
 
-dump --data-dir D --kind summary|description --out A.jsonl
+dump --data-dir D --kind summary|description|card_line --out A.jsonl
 make --a A.jsonl --b B.jsonl --n 30 --seed 1 --out pairs
 tally --sheet pairs/sheet.md --key pairs/key.json
 
@@ -37,6 +37,13 @@ def dump(data_dir: Path, kind: str, out: Path) -> int:
                 "mi.summary FROM mail_interpretation mi JOIN mail m ON m.id=mi.mail_id"
                 " JOIN mail_body b ON b.mail_id=mi.mail_id"
                 " WHERE mi.status='done' AND trim(mi.summary)<>'' ORDER BY mi.mail_id"
+            )
+        elif kind == "card_line":
+            rows = conn.execute(
+                "SELECT CAST(cm.mail_id AS TEXT),COALESCE(m.subject,'') || char(10) || b.new_body_md,"
+                "cm.line FROM thread_card_mail cm JOIN thread_card c ON c.thread_id=cm.thread_id"
+                " JOIN mail m ON m.id=cm.mail_id JOIN mail_body b ON b.mail_id=cm.mail_id"
+                " WHERE c.status='done' AND trim(cm.line)<>'' ORDER BY cm.mail_id"
             )
         elif kind == "description":
             rows = conn.execute(
@@ -194,7 +201,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     dumping = commands.add_parser("dump")
     dumping.add_argument("--data-dir", required=True, type=Path)
-    dumping.add_argument("--kind", choices=("summary", "description"), required=True)
+    dumping.add_argument("--kind", choices=("summary", "description", "card_line"), required=True)
     dumping.add_argument("--out", required=True, type=Path)
     making = commands.add_parser("make")
     making.add_argument("--a", required=True, type=Path)
