@@ -71,21 +71,21 @@ def load_summary_spec(raw: dict[str, Any], resolve_mail: Callable[[str], int]) -
         text(scope["code"])
     points = raw["points"]
     forbidden = raw["forbidden"]
-    if not isinstance(points, list) or not 4 <= len(points) <= 8:
+    if not isinstance(points, list) or not points:
         raise ValueError
-    if not isinstance(forbidden, list) or len(forbidden) > 4:
+    if not isinstance(forbidden, list):
         raise ValueError
 
     parsed_points = []
     for point in points:
         keywords = point["keywords"]
         required = point["required"]
-        if not isinstance(required, bool) or not _text_list(keywords) or not 1 <= len(keywords) <= 4:
+        if not isinstance(required, bool) or not _text_list(keywords) or not keywords:
             raise ValueError
         parsed_points.append(
             SummaryPoint(text(point["text"]), required, tuple(keywords), evidence(point["evidence"]))
         )
-    if not 4 <= sum(p.required for p in parsed_points) <= 6:
+    if not any(point.required for point in parsed_points):
         raise ValueError
 
     parsed_forbidden = []

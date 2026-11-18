@@ -51,7 +51,8 @@ def summary_file(qa_store, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "defect", ["points", "required", "keywords", "evidence", "location", "forbidden", "scope"]
+    "defect",
+    ["points", "required", "keywords", "empty_evidence", "evidence", "location", "forbidden", "scope"],
 )
 def test_summary_rejects_malformed_file(summary_file, defect):
     raw, load = summary_file
@@ -62,6 +63,8 @@ def test_summary_rejects_malformed_file(summary_file, defect):
             point["required"] = False
     elif defect == "keywords":
         raw["points"][0]["keywords"] = []
+    elif defect == "empty_evidence":
+        raw["points"][0]["evidence"] = []
     elif defect == "evidence":
         raw["points"][0]["evidence"][0]["message_id"] = "missing"
     elif defect == "location":
@@ -72,6 +75,29 @@ def test_summary_rejects_malformed_file(summary_file, defect):
         raw.update(type="vehicle_digest", scope={"vehicle": "차종", "code": "X", "aliases": "잘못된 형식"})
     with pytest.raises(ValueError, match="평가 문항 파일과 근거 메일을 확인하세요"):
         load()
+
+
+@pytest.mark.parametrize("points, required, keywords, forbidden", [(1, 1, 1, 0), (9, 7, 5, 5)])
+def test_summary_accepts_counts_allowed_by_design(summary_file, points, required, keywords, forbidden):
+    raw, load = summary_file
+    evidence = raw["points"][0]["evidence"]
+    raw["points"] = [
+        dict(
+            text=f"요점 {i}",
+            required=i < required,
+            keywords=[f"키워드 {i}-{j}" for j in range(keywords)],
+            evidence=evidence,
+        )
+        for i in range(points)
+    ]
+    raw["forbidden"] = [dict(text=f"옛 값 {i}", kind="old_value") for i in range(forbidden)]
+
+    spec = load().summary
+    assert spec is not None
+    assert len(spec.points) == points
+    assert sum(point.required for point in spec.points) == required
+    assert all(len(point.keywords) == keywords for point in spec.points)
+    assert len(spec.forbidden) == forbidden
 
 
 def test_summary_splits_units_and_resolves_mail_and_query_citations(summary_file):
