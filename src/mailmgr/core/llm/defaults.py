@@ -54,6 +54,8 @@ def default_stages() -> dict[str, StageConfig]:
             max_tokens=2048,
             num_ctx=16384,
             retry_thinking=True,
+            thinking=False,
+            response_format="json",
         ),
         StageConfig(
             "thread_card",

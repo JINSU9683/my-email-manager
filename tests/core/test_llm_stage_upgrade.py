@@ -197,7 +197,12 @@ def test_saved_stage_num_ctx_is_kept(tmp_path: Path, name: str, custom: dict[str
     stage = load_stage(config, name)
     expected_ctx = custom.get("num_ctx", 8192) if custom else 16384
     assert stage.num_ctx == expected_ctx
-    assert path.read_bytes() == (before if custom else before.replace(b"num_ctx: 8192", b"num_ctx: 16384"))
+    expected = before if custom else before.replace(b"num_ctx: 8192", b"num_ctx: 16384")
+    if not custom and name == "mail_interpretation":
+        expected = expected.replace(b"thinking:\n", b"thinking: false\n").replace(
+            b"response_format:\n", b'response_format: "json"\n'
+        )
+    assert path.read_bytes() == expected
     assert load_stage(ConfigStore(tmp_path), name) == stage
 
 
