@@ -1,5 +1,7 @@
 """저장 카드 측정. 모델 호출 없음. 결과 JSON의 모든 잎은 숫자다.
 
+결과 JSON의 excluded는 입력 밖 정답 수다(decision, change, action, roles).
+
 MAILMGR_CARD_EVAL: mail.db가 있는 데이터 폴더(없으면 측정 건너뜀).
 MAILMGR_CARD_EVAL_SAMPLE: 배포본 폴더(기본 pst_sample/2026-11-08_v1.0.0).
 MAILMGR_CARD_EVAL_QA: 문항 JSON 경로. 여러 파일은 JSON 문자열 배열로 준다.
@@ -51,7 +53,7 @@ def _measure(data: Path, sample: Path):
     if any(out == p.resolve() or (out.exists() and p.exists() and out.samefile(p)) for p in inputs):
         raise ValueError
     with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
-        conn.execute("BEGIN")  # 카드 표 셋과 실행 시간은 같은 읽기 스냅샷에서 가져온다.
+        conn.execute("BEGIN")  # 스레드 구성원·카드·실행 시간을 같은 읽기 스냅샷에서 가져온다.
         mapping, threads = sample_mapping(sample / "messages.jsonl", conn)
         questions = load_questions(paths, conn)
         result = evaluate_cards(conn, gold, mapping, threads, questions, adjustments)

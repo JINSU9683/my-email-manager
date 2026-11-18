@@ -33,13 +33,100 @@ def gold_payload():
     }
 
 
-def test_match_items_requires_same_mail_and_noun_overlap():
-    assert scoring.match_items([item()], [item(message_id=2)]) == (0, 1, 1)
+@pytest.fixture
+def card_db(tmp_path):
+    from mailmgr.app.assembly import open_store
+
+    store = open_store(tmp_path / "data")
+    try:
+        yield store.writer
+    finally:
+        store.close()
+
+
+def test_match_items_ignores_mail_but_requires_same_card_and_kind(card_db):
+    assert scoring.match_items([item()], [item(message_id=2)]) == (1, 1, 1)
     assert scoring.match_items([item()], [item("기차 운행")]) == (0, 1, 1)
     assert scoring.match_items([item()], [item("예산을 승인했습니다")]) == (1, 1, 1)
     # 같은 정답 하나를 중복 출력 두 개에 맞추면 안 된다.
     assert scoring.match_items([item()], [item(), item()]) == (1, 1, 2)
     assert scoring.match_items([item("합니다")], [item("합니다")]) == (0, 1, 1)
+
+    card_db.executescript("""
+        INSERT INTO thread(id) VALUES (1),(2);
+        INSERT INTO mail(id,created_at) VALUES (11,'2025-01-01'),(21,'2025-01-01');
+        INSERT INTO thread_member VALUES (11,1,NULL,'root',0),(21,2,NULL,'root',0);
+        INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)
+        VALUES (1,'done','llm','a','2025-01-01'),(2,'done','llm','b','2025-01-01');
+        INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote)
+        VALUES (1,0,'change','예산 승인',11,'합성 근거'),(2,0,'decision','예산 승인',21,'합성 근거');
+    """)
+    payload = gold_payload()
+    gold = scoring.Gold(tuple(payload["cards"]), payload["states"])
+    got = scoring.evaluate_cards(card_db, gold, {"invented-mail": 11}, {"invented-thread": 1}, [])
+    assert got["decision"] == {"precision": 0, "recall": 0, "adjusted": 0}
+
+
+def test_items_outside_card_input_are_excluded_and_counted(card_db):
+    card_db.executescript("""
+        INSERT INTO thread(id) VALUES (1),(2),(3),(4);
+        INSERT INTO mail(id,created_at) VALUES
+            (11,'2025-01-01'),(12,'2025-01-01'),(21,'2025-01-01'),
+            (31,'2025-01-01'),(41,'2025-01-01'),(42,'2025-01-01');
+        INSERT INTO thread_member VALUES
+            (11,1,NULL,'root',0),(12,1,11,'in_reply_to',1),(21,2,NULL,'root',0),
+            (31,3,NULL,'root',0),(41,4,NULL,'root',0);
+        INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)
+        VALUES (1,'done','llm','a','2025-01-01'),(2,'failed','llm','b','2025-01-01');
+        INSERT INTO thread_card_mail VALUES (1,11,'','request','a'),(1,41,'','request','b');
+        INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote,item_state)
+        VALUES (1,0,'decision','물품 구매',11,'합성 근거',''),
+               (1,1,'change','창고 이전',11,'합성 근거',''),
+               (1,2,'action','의자 조립',11,'합성 근거','done'),
+               (1,3,'action','화분 교체',11,'합성 근거','open');
+    """)
+    cards = []
+    for thread, inside, outside in (
+        ("done", "reply", "split"),
+        ("failed", "failed-root", "split"),
+        ("missing", "missing-root", "unthreaded"),
+    ):
+        cards.append(
+            {
+                "thread": thread,
+                "roles": {inside: "request", outside: "request"},
+                "decisions": [item("물품 구매", inside), item("전구 선택", outside)],
+                "changes": [item("창고 이전", inside), item("회의 날짜", outside)],
+                "action_items": [
+                    item("의자 조립", inside, state="done", owner="", due=""),
+                    item("화분 교체", outside, state="done", owner="", due=""),
+                ],
+            }
+        )
+    cards[0]["roles"]["starter"] = "request"
+    gold = scoring.Gold(tuple(cards), {"done": "resolved", "failed": "open", "missing": "resolved"})
+    mapping = {
+        "starter": 11,
+        "reply": 12,
+        "failed-root": 21,
+        "missing-root": 31,
+        "split": 41,
+        "unthreaded": 42,
+    }
+    got = scoring.evaluate_cards(card_db, gold, mapping, {"done": 1, "failed": 2, "missing": 3}, [])
+
+    assert got["decision"] == {"precision": 1, "recall": 1 / 3, "adjusted": 0}
+    assert got["change"] == {"precision": 1, "recall": 1 / 3, "adjusted": 0}
+    assert got["action"] == {"precision": 0.5, "recall": 1 / 3, "state_agreement": 1}
+    assert got["role_accuracy"] == 0.25
+    assert got["excluded"] == {"decision": 3, "change": 3, "action": 3, "roles": 3}
+    assert got["state"] == {
+        "open_as_open": 0,
+        "open_total": 1,
+        "resolved_as_open": 0,
+        "resolved_total": 2,
+        "unknown": 3,
+    }
 
 
 def test_match_items_uses_maximum_one_to_one_matching():
@@ -213,6 +300,8 @@ def test_evaluation_counts_missing_cards_and_adjustments(tmp_path, monkeypatch):
     conn = store.writer
     conn.executescript("""
         INSERT INTO thread(id,title) VALUES (1,'합성'),(2,'합성'),(3,'합성');
+        INSERT INTO mail(id,internet_message_id,created_at) VALUES (11,'<invented>','2025-01-01');
+        INSERT INTO thread_member VALUES (11,1,NULL,'root',0);
         INSERT INTO thread_card(thread_id,status,method,summary,state,input_hash,created_at,dropped,truncated)
         VALUES (1,'done','llm','요약단서','open','a','2025-01-01',1,1),
                (2,'failed','llm','','unknown','b','2025-01-01',0,0),
@@ -271,8 +360,6 @@ def test_evaluation_counts_missing_cards_and_adjustments(tmp_path, monkeypatch):
     # 실제 파일을 읽는 옵트인 경로도 합성 DB/정답만으로 확인한다.
     from .test_card_quality import _measure
 
-    conn.execute("INSERT INTO mail(id,internet_message_id,created_at) VALUES (11,'<invented>','2025-01-01')")
-    conn.execute("INSERT INTO thread_member VALUES (11,1,NULL,'root',0)")
     conn.commit()
     sample = tmp_path / "sample"
     sample.mkdir()
@@ -310,6 +397,7 @@ def test_evaluation_counts_missing_cards_and_adjustments(tmp_path, monkeypatch):
     before = (tmp_path / "data" / "mail.db").read_bytes()
     measured = _measure(tmp_path / "data", sample)
     assert json.loads(report.read_text(encoding="utf-8")) == measured
+    assert measured["excluded"] == {"decision": 0, "change": 0, "action": 0, "roles": 0}
     assert measured["card_answer_coverage"]["with_guidance"] == 1
     assert (tmp_path / "data" / "mail.db").read_bytes() == before
     monkeypatch.setenv("MAILMGR_CARD_EVAL_RESULT", str(qa))
