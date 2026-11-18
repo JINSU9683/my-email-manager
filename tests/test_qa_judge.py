@@ -24,14 +24,17 @@ def store(tmp_path):
     store.close()
 
 
-def test_default_judge_stages_use_cli_connections(store):
-    judge = load_stage(store.config, "qa_eval_judge")
+def test_default_judge_stages_local_and_external(store):
+    # 평소 채점(로컬)은 그대로다.
+    local = load_stage(store.config, "qa_eval_judge")
+    assert (local.endpoint, local.model, local.effort, local.timeout) == ("ollama", "gemma4:e4b", None, 30)
+    judge = load_stage(store.config, "qa_eval_judge_external")
     assert (judge.endpoint, judge.model, judge.effort, judge.timeout) == ("codex", "gpt-6-luna", "low", 120)
     backup = load_stage(store.config, "qa_eval_judge_backup")
     assert (backup.endpoint, backup.model, backup.timeout) == ("claude-code", "claude-haiku-5-5", 120)
-    assert backup.system_prompt == judge.system_prompt == package_prompt("qa_eval_judge")
-    assert backup.max_tokens == judge.max_tokens == 512
-    assert backup.response_format == judge.response_format == "json"
+    assert backup.system_prompt == judge.system_prompt == local.system_prompt == package_prompt("qa_eval_judge")
+    assert backup.max_tokens == judge.max_tokens == local.max_tokens == 512
+    assert backup.response_format == judge.response_format == local.response_format == "json"
     endpoints = {ep.name: ep for ep in list_endpoints(store.config)}
     assert (endpoints["codex"].kind, endpoints["codex"].base_url) == (EndpointKind.CODEX_EXEC, "codex")
     assert (endpoints["claude-code"].kind, endpoints["claude-code"].base_url) == (
@@ -39,17 +42,17 @@ def test_default_judge_stages_use_cli_connections(store):
         "claude",
     )
     models = {(m.endpoint, m.model): m.used_by for m in list_models(store.config)}
-    assert models[("codex", "gpt-6-luna")] == ("qa_eval_judge",)
+    assert models[("codex", "gpt-6-luna")] == ("qa_eval_judge_external",)
     assert models[("claude-code", "claude-haiku-5-5")] == ("qa_eval_judge_backup",)
 
 
 def test_user_edited_judge_stage_is_kept(store):
-    edited = load_stage(store.config, "qa_eval_judge")
+    edited = load_stage(store.config, "qa_eval_judge_external")
     from dataclasses import replace
 
-    save_stage(store.config, replace(edited, endpoint="ollama", model="gemma4:e4b", effort=None, timeout=30))
-    judge = load_stage(store.config, "qa_eval_judge")
-    assert (judge.endpoint, judge.model, judge.effort, judge.timeout) == ("ollama", "gemma4:e4b", None, 30)
+    save_stage(store.config, replace(edited, model="gpt-6", effort="high", timeout=60))
+    judge = load_stage(store.config, "qa_eval_judge_external")
+    assert (judge.endpoint, judge.model, judge.effort, judge.timeout) == ("codex", "gpt-6", "high", 60)
 
 
 def test_backup_stage_label_and_general_group(tmp_path):
@@ -59,11 +62,12 @@ def test_backup_stage_label_and_general_group(tmp_path):
     from mailmgr.app.config import Settings
     from mailmgr.app.server import create_app
 
+    assert STAGE_LABELS["qa_eval_judge_external"] == "답변 판정(외부)"
     assert STAGE_LABELS["qa_eval_judge_backup"] == "답변 판정(대체)"
     app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         stages = {row["stage"]: row for row in client.get("/api/llm/stages").json()["items"]}
-        assert stages["qa_eval_judge_backup"]["group"] == "general"
+        assert stages["qa_eval_judge_backup"]["group"] == stages["qa_eval_judge_external"]["group"] == "general"
         assert stages["qa_eval_judge_backup"]["endpoint"] == "claude-code"
         endpoint = {"name": "claude-y", "kind": "claude_cli", "base_url": "claude"}
         assert client.post("/api/llm/endpoints", json=endpoint).status_code == 200
@@ -121,20 +125,31 @@ def gateway_for(store, tmp_path, reply_by_stage, monkeypatch, seen=None):
 YES = '{"items":[{"expected":"3 dB","present":true}],"correct":true}'
 
 
-def test_build_judge_returns_primary_and_backup_stages(store, tmp_path, monkeypatch):
+def test_build_judge_local_uses_local_stage_and_loads_model(store, tmp_path, monkeypatch):
+    from mailmgr.app import qa
+
+    gateway_for(store, tmp_path, {"qa_eval_judge": YES}, monkeypatch)
+    lease = Lease()
+    judges = qa.build_judge(store.data_dir, store.config, lease)
+    assert judges.mode == "local" and judges.backup is None
+    assert judges.primary("합성 질문", ["3 dB"], "3dB") is True
+    assert lease.models == ["gemma4:e4b"]  # 로컬 채점은 지금처럼 채점 모델을 올린다(GPU 임대)
+
+
+def test_build_judge_external_returns_primary_and_backup_stages(store, tmp_path, monkeypatch):
     from mailmgr.app import qa
 
     seen = []
     gateway_for(
         store,
         tmp_path,
-        {"qa_eval_judge": RuntimeError("usage limit"), "qa_eval_judge_backup": YES},
+        {"qa_eval_judge_external": RuntimeError("usage limit"), "qa_eval_judge_backup": YES},
         monkeypatch,
         seen,
     )
     lease = Lease()
-    judges = qa.build_judge(store.data_dir, store.config, lease)
-    assert isinstance(judges, evaluation.Judges)
+    judges = qa.build_judge(store.data_dir, store.config, lease, mode="external")
+    assert isinstance(judges, evaluation.Judges) and judges.mode == "external"
     with pytest.raises(Exception):  # noqa: B017 — 기본 채점 실패는 예외로 알린다
         judges.primary("합성 질문", ["3 dB"], "3dB")
     assert judges.backup is not None and judges.backup("합성 질문", ["3 dB"], "3dB") is True
@@ -142,10 +157,10 @@ def test_build_judge_returns_primary_and_backup_stages(store, tmp_path, monkeypa
     assert lease.models == []
     rows = store.writer.execute("SELECT stage,endpoint,model FROM ai_run ORDER BY id").fetchall()
     assert {tuple(r) for r in rows} == {
-        ("qa_eval_judge", "codex", "gpt-6-luna"),
+        ("qa_eval_judge_external", "codex", "gpt-6-luna"),
         ("qa_eval_judge_backup", "claude-code", "claude-haiku-5-5"),
     }
-    assert seen.count("qa_eval_judge") == 2  # 재시도 1번 포함
+    assert seen.count("qa_eval_judge_external") == 2  # 재시도 1번 포함
 
 
 def test_local_judge_calls_run_one_at_a_time(store, tmp_path, monkeypatch):
@@ -153,7 +168,8 @@ def test_local_judge_calls_run_one_at_a_time(store, tmp_path, monkeypatch):
 
     from mailmgr.app import qa
 
-    stage = load_stage(store.config, "qa_eval_judge")
+    # 외부 채점 단계를 로컬 Ollama로 바꿔도 동시 채점끼리 GPU 임대를 다투지 않게 하나씩 보낸다.
+    stage = load_stage(store.config, "qa_eval_judge_external")
     save_stage(store.config, replace(stage, endpoint="ollama", model="gemma4:e4b", effort=None))
     lock = threading.Lock()
     running = peak = 0
@@ -168,9 +184,9 @@ def test_local_judge_calls_run_one_at_a_time(store, tmp_path, monkeypatch):
             running -= 1
         return YES
 
-    gateway_for(store, tmp_path, {"qa_eval_judge": slow}, monkeypatch)
+    gateway_for(store, tmp_path, {"qa_eval_judge_external": slow}, monkeypatch)
     lease = Lease()
-    judges = qa.build_judge(store.data_dir, store.config, lease)
+    judges = qa.build_judge(store.data_dir, store.config, lease, mode="external")
     threads = [threading.Thread(target=judges.primary, args=("q", ["3 dB"], "3dB")) for _ in range(4)]
     for t in threads:
         t.start()
@@ -179,19 +195,20 @@ def test_local_judge_calls_run_one_at_a_time(store, tmp_path, monkeypatch):
     assert peak == 1 and lease.models == ["gemma4:e4b"] * 4
 
 
-def test_release_skips_both_judge_stages(store, monkeypatch):
+def test_release_skips_all_judge_stages(store, monkeypatch):
     from dataclasses import replace
 
     from mailmgr.app import assembly, qa
 
-    for name in ("qa_eval_judge", "qa_eval_judge_backup"):
+    names = {"qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"}
+    for name in names:
         save_stage(
             store.config, replace(load_stage(store.config, name), endpoint="ollama", model="gemma4:e4b")
         )
     released = []
     monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: released.append(stage))
     qa.release_qa_models(store)
-    assert released and not {"qa_eval_judge", "qa_eval_judge_backup"} & set(released)
+    assert released and not names & set(released)
 
 
 def rejudge_rows():
@@ -246,7 +263,12 @@ def test_cli_rejudge_writes_new_files_prints_summary_and_saves_nothing(store, tm
     def backup(question, expected, answer):
         return False
 
-    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: evaluation.Judges(primary, backup))
+    modes = []
+    monkeypatch.setattr(
+        qa,
+        "build_judge",
+        lambda *a, **kw: modes.append(kw.get("mode")) or evaluation.Judges(primary, backup, kw["mode"]),
+    )
     monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: pytest.fail("답변을 다시 받음"))
     # 성공(종료 코드 0)이면 SystemExit 없이 돌아온다.
     cli.main(
@@ -261,19 +283,23 @@ def test_cli_rejudge_writes_new_files_prints_summary_and_saves_nothing(store, tm
             str(reports[0]),
             "--rejudge",
             str(reports[1]),
+            "--judge",
+            "external",
         ]
     )
+    assert modes == ["external"]
     assert [p.read_bytes() for p in reports] == originals
     first = [
-        json.loads(x) for x in (tmp_path / "one.rejudged.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(x) for x in (tmp_path / "one.rejudged-external.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     second = [
-        json.loads(x) for x in (tmp_path / "two.rejudged.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(x) for x in (tmp_path / "two.rejudged-external.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert [r["score"]["judged_correct"] for r in first] == [True, False]
     assert [r["score"]["judge_by"] for r in second] == ["backup", "backup"]
     out = capsys.readouterr().out
-    assert "one.rejudged.jsonl" in out and "판정 정확" in out and "대체 채점 2문항" in out
+    assert "one.rejudged-external.jsonl" in out and "판정 정확" in out and "대체 채점 2문항" in out
+    assert "채점 external" in out
     assert "2회 평균 판정 정확 0.50문항 (최소 0, 최대 1)" in out
     conn = store.reader()
     try:
@@ -289,3 +315,22 @@ def test_cli_rejudge_rejects_answer_options(store, tmp_path, capsys):
         cli.main(["qa", "eval", "--data-dir", str(store.data_dir), "--rejudge", str(path), "--repeat", "2"])
     assert done.value.code == 1
     assert "--rejudge" in capsys.readouterr().err
+
+
+def test_cli_rejudge_defaults_to_local_judge(store, tmp_path, monkeypatch, capsys):
+    from mailmgr.app import qa
+
+    path = tmp_path / "base.jsonl"
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rejudge_rows()), encoding="utf-8")
+    modes = []
+    monkeypatch.setattr(
+        qa,
+        "build_judge",
+        lambda *a, **kw: modes.append(kw.get("mode")) or evaluation.Judges(lambda *x: True),
+    )
+    cli.main(["qa", "eval", "--data-dir", str(store.data_dir), "--rejudge", str(path)])
+    assert modes == ["local"]
+    out_file = tmp_path / "base.rejudged-local.jsonl"
+    rows = [json.loads(x) for x in out_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["score"]["judge_by"] for r in rows] == ["local", "local"]
+    assert "채점 local" in capsys.readouterr().out

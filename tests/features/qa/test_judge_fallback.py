@@ -49,18 +49,19 @@ def test_primary_failure_falls_back_for_that_question_only(tmp_path):
     batch = answered(questions, tmp_path)
     primary = Judge({"질문 b": RuntimeError("limit")})
     backup = Judge(default=False)
-    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup), concurrency=1)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup, "external"), concurrency=1)
     assert primary.calls == ["질문 a", "질문 b", "질문 c"]
     assert backup.calls == ["질문 b"]
     scores = {qid: row["score"] for qid, row in batch.rows.items()}
-    assert [scores[q]["judge_by"] for q in "abc"] == ["primary", "backup", "primary"]
+    assert [scores[q]["judge_by"] for q in "abc"] == ["external", "backup", "external"]
     assert [scores[q]["judged_correct"] for q in "abc"] == [True, False, True]
     rows = [
         json.loads(line) for line in (tmp_path / "answers.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert [r["score"]["judge_by"] for r in rows] == ["primary", "backup", "primary"]
+    assert [r["score"]["judge_by"] for r in rows] == ["external", "backup", "external"]
     got = evaluation.finish(batch)
     assert got["judge_backup"] == 1 and got["judge_failed"] == 0
+    assert got["settings"]["judge"] == "external"
 
 
 def test_two_consecutive_primary_failures_switch_rest_to_backup():
@@ -68,11 +69,11 @@ def test_two_consecutive_primary_failures_switch_rest_to_backup():
     batch = answered(questions)
     primary = Judge({"질문 b": RuntimeError("limit"), "질문 c": RuntimeError("limit")})
     backup = Judge()
-    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup), concurrency=1)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup, "external"), concurrency=1)
     assert primary.calls == ["질문 a", "질문 b", "질문 c"]
     assert backup.calls == ["질문 b", "질문 c", "질문 d", "질문 e"]
     assert [batch.rows[q]["score"]["judge_by"] for q in "abcde"] == [
-        "primary",
+        "external",
         "backup",
         "backup",
         "backup",
@@ -85,7 +86,7 @@ def test_primary_success_resets_consecutive_failures():
     batch = answered([question(q) for q in "abcd"])
     primary = Judge({"질문 a": RuntimeError("x"), "질문 c": RuntimeError("x")})
     backup = Judge()
-    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup), concurrency=1)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup, "external"), concurrency=1)
     assert primary.calls == ["질문 a", "질문 b", "질문 c", "질문 d"]
     assert backup.calls == ["질문 a", "질문 c"]
 
@@ -95,7 +96,7 @@ def test_both_judges_failing_leaves_no_verdict():
     primary = Judge({"질문 a": RuntimeError("x")})
     # 판정 없음(None)도 실패로 본다.
     backup = Judge({"질문 a": None})
-    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup), concurrency=1)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup, "external"), concurrency=1)
     score = batch.rows["a"]["score"]
     assert score["judged_correct"] is None and score["judge_failed"] is True
     assert "judge_by" not in score
@@ -109,6 +110,34 @@ def test_plain_judge_without_backup_keeps_calling_it():
     evaluation.judge_pending_rows(batch, judge, concurrency=1)
     assert len(judge.calls) == 4
     assert all(row["score"]["judge_failed"] for row in batch.rows.values())
+
+
+def slow_judge(peaks):
+    lock = threading.Lock()
+    state = dict(running=0)
+
+    def judge(question, expected, answer):
+        with lock:
+            state["running"] += 1
+            peaks.append(state["running"])
+        time.sleep(0.05)
+        with lock:
+            state["running"] -= 1
+        return True
+
+    return judge
+
+
+@pytest.mark.parametrize("judge", ["plain", "local"])
+def test_local_judging_is_sequential_and_marked_local(judge):
+    """평소 채점(로컬)은 지금처럼 차례로 채점한다. 대체 규칙이 없다."""
+    batch = answered([question(str(i)) for i in range(6)])
+    peaks = []
+    slow = slow_judge(peaks)
+    evaluation.judge_pending_rows(batch, slow if judge == "plain" else evaluation.Judges(slow))
+    assert max(peaks) == 1
+    assert {row["score"]["judge_by"] for row in batch.rows.values()} == {"local"}
+    assert evaluation.finish(batch)["settings"]["judge"] == "local"
 
 
 def test_judging_runs_at_most_four_at_once():
@@ -126,7 +155,7 @@ def test_judging_runs_at_most_four_at_once():
             running -= 1
         return True
 
-    evaluation.judge_pending_rows(batch, evaluation.Judges(slow))
+    evaluation.judge_pending_rows(batch, evaluation.Judges(slow, mode="external"))
     assert evaluation.JUDGE_CONCURRENCY == 4
     assert 1 < peak <= 4
     assert all(row["score"]["judged_correct"] is True for row in batch.rows.values())
@@ -137,7 +166,7 @@ def test_finished_details_store_only_numbers(tmp_path):
 
     batch = answered([question("a"), question("b")])
     evaluation.judge_pending_rows(
-        batch, evaluation.Judges(Judge({"질문 a": RuntimeError("x")}), Judge()), concurrency=1
+        batch, evaluation.Judges(Judge({"질문 a": RuntimeError("x")}), Judge(), "external"), concurrency=1
     )
     got = evaluation.finish(batch)
     assert all("judge_by" not in d for d in got["details"])
@@ -157,7 +186,7 @@ def test_aggregate_sums_backup_judging():
     for primary_fails in ("a", "ab"):
         batch = answered([question("a"), question("b")])
         primary = Judge({f"질문 {q}": RuntimeError("x") for q in primary_fails})
-        evaluation.judge_pending_rows(batch, evaluation.Judges(primary, Judge()), concurrency=1)
+        evaluation.judge_pending_rows(batch, evaluation.Judges(primary, Judge(), "external"), concurrency=1)
         runs.append(evaluation.finish(batch))
     assert evaluation.aggregate(runs)["judge_backup"] == 3
 
@@ -205,30 +234,35 @@ def report_row(qid, answer, *, answer_correct=False, judged=False, failed=False,
 def test_rejudge_calls_only_model_judged_lines_and_keeps_original(tmp_path):
     report = tmp_path / "base.jsonl"
     rows = [
-        report_row("target", "다른 표기 [1](#cite-1)", judged=False, by="primary"),
+        report_row("target", "다른 표기 [1](#cite-1)", judged=False, by="local"),
         report_row("matched", "정답 [1](#cite-1)", answer_correct=True, judged=True),
         report_row("empty", "[1](#cite-1)", judged=False),
         report_row("failed", "", failed=True),
         report_row("nomust", "아무 답", must=None),
         report_row("pending", "다른 표기"),
+        # 실행 실패 줄은 turns가 빈 목록이다. failed 표시가 없어도 대상에서 빼고 판정을 그대로 둔다.
+        report_row("noturns", "", judged=False),
     ]
-    rows[-1]["score"].update(judged_correct=None, judge_pending=True)
+    rows[-2]["score"].update(judged_correct=None, judge_pending=True)
+    rows[-1]["turns"] = []
     write_report(report, rows)
     original = report.read_bytes()
     judge = Judge()
-    out, got = evaluation.rejudge_report(report, evaluation.Judges(judge))
+    out, got = evaluation.rejudge_report(report, evaluation.Judges(judge, Judge(), "external"))
     assert sorted(judge.calls) == ["질문 pending", "질문 target"]
     assert judge.calls and all("[1]" not in c for c in judge.calls)
     assert report.read_bytes() == original
-    assert out == tmp_path / "base.rejudged.jsonl"
+    assert out == tmp_path / "base.rejudged-external.jsonl"
     new = {r["id"]: r for r in map(json.loads, out.read_text(encoding="utf-8").splitlines())}
     assert list(new) == [r["id"] for r in rows]
     assert new["target"]["score"]["judged_correct"] is True
-    assert new["target"]["score"]["judge_by"] == "primary"
+    assert new["target"]["score"]["judge_by"] == "external"
     assert "judge_pending" not in new["pending"]["score"]
     assert new["matched"]["score"] == rows[1]["score"]
     assert new["failed"]["score"] == rows[3]["score"]
-    assert got["questions"] == 6 and got["judged_accuracy"] == pytest.approx(3 / 5)
+    assert new["noturns"]["score"] == rows[-1]["score"] and new["noturns"]["turns"] == []
+    assert got["questions"] == 7 and got["judged_accuracy"] == pytest.approx(3 / 6)
+    assert got["settings"]["judge"] == "external"
 
 
 def test_rejudge_reads_missing_expected_strings_from_question_file(tmp_path):
@@ -243,7 +277,7 @@ def test_rejudge_reads_missing_expected_strings_from_question_file(tmp_path):
         return False
 
     out, got = evaluation.rejudge_report(report, evaluation.Judges(judge), [question("q1", must=("3 dB",))])
-    assert seen == [("3 dB",)]
+    assert seen == [("3 dB",)] and out.name == "old.rejudged-local.jsonl"
     assert json.loads(out.read_text(encoding="utf-8"))["score"]["judged_correct"] is False
     assert got["judged_accuracy"] == 0
 
