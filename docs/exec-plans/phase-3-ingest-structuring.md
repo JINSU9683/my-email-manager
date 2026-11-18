@@ -757,7 +757,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **내놓는 것**
 
-- `card_scoring.load_gold(path) -> Gold`(형식 검사 포함), `match_items(gold, got) -> tuple[int, int, int]`(맞은 수, 정답 수, 낸 수. 근거 메일이 같고 문장의 명사 Jaccard가 0.3 이상이면 맞음), `state_confusion(gold, got) -> dict[str, int]`, `answer_coverage(questions, cards, *, kinds=KINDS) -> dict[str, float]`(`card_answer_coverage`: 인용할 수 있는 글만 본 값과 안내용 글까지 본 값. `kinds`로 항목 종류를 골라, 결과 항목을 넣었을 때와 뺐을 때를 따로 낸다).
+- `card_scoring.load_gold(path) -> Gold`(형식 검사 포함), `match_items(gold, got) -> tuple[int, int, int]`(맞은 수, 정답 수, 낸 수. 근거 메일이 같고 문장의 명사 Jaccard가 0.3 이상이면 맞음. 2026-11-18 T12b에서 같은 카드·같은 종류·Jaccard 0.3으로 바꿈), `state_confusion(gold, got) -> dict[str, int]`, `answer_coverage(questions, cards, *, kinds=KINDS) -> dict[str, float]`(`card_answer_coverage`: 인용할 수 있는 글만 본 값과 안내용 글까지 본 값. `kinds`로 항목 종류를 골라, 결과 항목을 넣었을 때와 뺐을 때를 따로 낸다).
 - `test_card_quality.py`(옵트인: `MAILMGR_CARD_EVAL=<데이터 폴더>`, 샘플 폴더 필요, 선택 `MAILMGR_CARD_EVAL_ADJUST=<눈 보정 파일>`): 저장된 카드를 정답과 비교해 숫자만 `MAILMGR_CARD_EVAL_RESULT`에 쓴다.
   - `cards`(`llm`, `rule`, `failed`, `truncated`), `format_fail_rate`, `quote_pass_rate`, `decision`·`change`(`precision`, `recall`, `adjusted`), `state`(`open_as_open`, `open_total`, `resolved_as_open`, `resolved_total`, `unknown`), `role_accuracy`, `action`(`precision`, `recall`, `state_agreement`), `card_answer_coverage`(`citable`, `citable_without_results`, `with_guidance`, `questions`), `seconds`(단계별 `ai_run` 시간 합과 호출 수).
   - 문항은 `MAILMGR_CARD_EVAL_QA`로 준 문항 파일(기본은 샘플의 90문항과 새 유형 20문항)을 쓴다. 근거 메일이 모두 카드 구성원인 문항만 센다.
@@ -787,6 +787,22 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - [ ] 설계의 "2a 통과 기준" 표와 대조해 진행 기록에 적는다. 확장 필드마다 남길지 뺄지를 적는다.
 - [ ] 사용자에게 보고한다. 기본 카드가 미달이면 2b로 가지 않는다. 프롬프트를 고쳐 다시 재거나 단계 모델을 바꿔 재고 결과를 보인다.
 - [ ] 결정을 반영한다: 빼기로 한 확장 필드는 프롬프트와 설계 문서에서 뺀다(작은 워커 작업).
+
+## T12b. 채점 규칙 변경(T12 사용자 결정)
+
+선행: T12의 사용자 결정(2026-11-18). 설계: [2a 통과 기준](../design-docs/ingest-structuring-design.md#2a-통과-기준). 워커가 맡는다.
+
+**파일**: 고침 `tests/features/interpretation/card_scoring.py`, `tests/features/interpretation/test_card_scoring.py`, `tests/features/interpretation/test_card_quality.py`(결과 키 추가).
+
+**내놓는 것**
+
+- `matched_pairs`: 근거 메일을 맞춤 조건에서 뺀다. 같은 카드 안의 같은 종류 항목끼리 명사 Jaccard 0.3 이상이면 맞음(최대 일대일 맞춤은 그대로).
+- `evaluate_cards`: 근거 메일이 그 카드의 입력(저장소 스레드 `thread_member`의 메일)에 없는 정답 항목은 분모에서 빼고, 결과에 `excluded`(`decision`·`change`·`action`별 뺀 수)를 숫자로 낸다. 역할 정확도도 입력에 없는 메일은 뺀다.
+- 눈 보정 파일 형식과 그 밖의 결과 키는 그대로다.
+
+**시험**: `test_match_items_ignores_mail_but_requires_same_card_and_kind`, `test_items_outside_card_input_are_excluded_and_counted`, 기존 `test_match_items_requires_same_mail_and_noun_overlap`은 새 규칙으로 바꾼다.
+
+**검증**: `uv run pytest tests/features/interpretation`과 전체 검증 명령.
 
 ## T13. 2b: 메일 요약을 카드 한 줄로, 관계 문장 규칙
 
@@ -1067,3 +1083,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
   | 호출 시간 합 | 2,001초(147호출, 형식 실패 44) | 259초 | |
 
   큰 모델도 결정·진행 상태에서 같은 수준으로 미달한다. nemotron이 미결로 본 정답 종결 12개의 근거는 대부분 스레드 안의 실제 요청 문장(회신·확인 요청)이거나 보낸 사람의 약속이다. 정답의 종결 판단이 스레드 밖 맥락(다른 스레드의 회신, 현황 메일)을 쓰는지, 정답 정의와 프롬프트 정의가 어긋나는지 확인이 필요하다.
+- 2026-11-18: **T12 정답·정의 검토와 사용자 결정**. 조정자가 정답 종결·모델 미결 25개를 원문과 대조: 정답 맞음 14(자동 알림 문장, 보낸 사람의 약속, 뒤에서 답이 온 요청을 근거로 잡음), 모델 맞음 6(주간 보고·현황 스레드의 마지막 지시·요청에 스레드 안 답이 없음), 애매 5. 정답 스레드 93개 중 8개는 저장소에서 둘 이상의 스레드로 나뉘어 정답 결정 5·변경 1·액션 6개가 카드 입력 밖이다. nemotron 결정을 눈으로 보면 약 15~16/39(정밀도 약 0.33)이고, 어긋남은 근거 메일 차이(결정 메일과 확인 메일)와 결정 범위 차이다. 사용자 결정: (1) 진행 상태는 스레드 안 기준(답이 다른 스레드에 있어도 스레드 안에 답이 없는 요청이 남으면 미결), (2) 카드 입력 밖의 정답 항목은 분모에서 뺌, (3) 항목 맞춤은 근거 메일과 무관하게 같은 카드·같은 종류, 회의록 결정 사항의 마감·일정도 결정. 설계 반영([2a 통과 기준](../design-docs/ingest-structuring-design.md#2a-통과-기준), 출력 형식의 진행 상태 정의). 정답 수정(배포본 폴더, 원본 `.orig` 보존): 진행 상태 10개 종결→미결(E11-W12·W14·W18, D06-W14, S11, E02, S02, E04, C05, N01-04; 그중 정답 카드 6개), S02 결정 1개 추가(차량 반입 마감, 이 카드 결정 재현율 최대 4/5). 미결 13·종결 80.
