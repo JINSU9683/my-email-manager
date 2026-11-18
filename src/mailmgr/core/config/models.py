@@ -57,6 +57,7 @@ class StageDocument(ConfigModel):
     timeout: float = Field(default=600, gt=0)
     retries: int = Field(default=2, ge=0)
     thinking: bool | None = None
+    retry_thinking: bool = False
     response_format: Literal["json"] | None = None
     tool_mode: Literal["native", "json"] = "native"
 

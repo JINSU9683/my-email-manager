@@ -14,7 +14,7 @@ from langchain_core.messages import SystemMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
-from mailmgr.core.llm.gateway import LlmUnavailable
+from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.core.store import Store
@@ -57,7 +57,7 @@ def tokens_of(exc: BaseException) -> TokenUsage:
 
 
 def error_code(exc: Exception) -> str:
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, (TimeoutError, BudgetExhausted)):
         return "timeout"
     if isinstance(exc, ToolsUnsupported):
         return "tools_unsupported"

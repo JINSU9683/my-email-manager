@@ -10,6 +10,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
+from core.test_llm_rate_limit import Clock
 from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.qa import build_runner
@@ -114,11 +115,12 @@ def test_failed_call_records_commit_before_error_is_raised(tmp_path):
         tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=fail),
         config=store.config,
+        rate_limiter=Clock().limiter(),
     )
     with pytest.raises(LlmUnavailable):
         QaLlm(store, gateway, Lease()).call("qa_compact", [HumanMessage("질문")])
     rows = [dict(r) for r in store.writer.execute("SELECT * FROM ai_run")]
-    assert len(rows) == 1 and "비밀" not in json.dumps(rows, ensure_ascii=False)
+    assert len(rows) == 3 and "비밀" not in json.dumps(rows, ensure_ascii=False)
     assert not store.writer.in_transaction
     store.close()
 

@@ -150,6 +150,7 @@ def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connecti
         "effort": "low",
         "max_tokens": 4096,
         "num_ctx": 8192,
+        "resend": 0,
         "thinking": False,
         "waited_seconds": 0.0,
         "http_429_count": 0,
@@ -275,6 +276,7 @@ def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, e
         historical = asdict(old)
         historical.pop("retry_prompt")
         historical.pop("tool_mode")
+        historical.pop("retry_thinking")
         names = ",".join(historical)
         placeholders = ",".join("?" for _ in historical)
         store.writer.execute(

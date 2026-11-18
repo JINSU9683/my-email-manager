@@ -43,6 +43,7 @@ def default_stages() -> dict[str, StageConfig]:
             system_prompt=package_prompt("attachment_description"),
             max_tokens=2048,
             num_ctx=16384,
+            retry_thinking=True,
         ),
         StageConfig(
             "mail_interpretation",
@@ -52,6 +53,9 @@ def default_stages() -> dict[str, StageConfig]:
             retry_prompt=package_prompt("mail_interpretation.retry"),
             max_tokens=2048,
             num_ctx=16384,
+            retry_thinking=True,
+            thinking=False,
+            response_format="json",
         ),
         StageConfig(
             "thread_card",

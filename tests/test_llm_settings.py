@@ -28,6 +28,19 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.service import gateway_vision
 
 
+def test_settings_roundtrip_retry_thinking(tmp_path: Path) -> None:
+    app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        stages = {s["stage"]: s for s in client.get("/api/llm/stages").json()["items"]}
+        assert stages["mail_interpretation"].get("retry_thinking") is True
+        for enabled in (False, True):
+            response = client.put("/api/llm/stages/mail_interpretation", json={"retry_thinking": enabled})
+            assert response.status_code == 200 and response.json()["retry_thinking"] is enabled
+            config = default_config_store()
+            assert config.get("llm.stages.mail_interpretation.retry_thinking") is enabled
+            assert load_stage(config, "mail_interpretation").retry_thinking is enabled
+
+
 def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
     app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
