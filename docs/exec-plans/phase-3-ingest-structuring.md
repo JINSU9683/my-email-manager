@@ -138,7 +138,7 @@ T13과 T14는 `features/search/service.py`를 함께 고친다(T13은 관계 문
 | T5 | `data-model-design.md`(계보 표), `attachments-design.md`(문서 계보 작업), `initial-build-design.md`·`schedule-design.md`(적재 순서에 문서 계보 단계. 명세의 단계 나열도 그때 확인해 맞춘다) |
 | T6 | `agent-qa-spec.md`·`agent-qa-design.md`(`find_attachment` 출력과 판 표시) |
 | T9, T10 | `SECURITY.md`(설계의 보안 표), `llm-settings-spec.md`(단계 목록), `data-model-design.md`(카드 표, 완전 삭제 때 카드 삭제), `attachments-design.md`(해석 순서, 고르는 단위, 문맥 길이 맞춤), `module-structure-design.md`(`thread.interpreted`, `core/markdown/excerpt`), `mail-markdown-design.md`(스레드 카드 문서, 스레드 문서의 카드 링크), `initial-build-design.md`(실패 재시도에 스레드 카드), `agent-qa-design.md`(근거 문장 함수의 위치, 문서 읽기가 카드 문서를 거절) |
-| T13 | `attachments-design.md`(메일 요약의 출처, 관계 문장 규칙), `data-model-design.md`(`summary_method`, `file_relation.method`) |
+| T13 | `attachments-design.md`(관계 문장 규칙), `data-model-design.md`(`file_relation.method`) |
 | T14 | `search-spec.md`(상위 계층 색인이 스레드 카드 색인임), `search-index-design.md`·`search-design.md`(스레드 계층 색인, 스레드 후보, 지표), `data-model-design.md`(스레드 계층 색인 표, 색인 다시 만들기 대상) |
 | T17 | T16의 상세 설계(`agent-qa-design.md`, `agent-qa-spec.md`) |
 
@@ -804,65 +804,41 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **검증**: `uv run pytest tests/features/interpretation`과 전체 검증 명령.
 
-## T13. 2b: 메일 요약을 카드 한 줄로, 관계 문장 규칙
+## T13. 2b: 관계 문장 규칙
 
-선행: T12 통과. 설계: [2b: 카드 반영](../design-docs/ingest-structuring-design.md#2b-카드-반영)의 메일 요약과 관계 문장.
+선행: T12(2026-11-18 사용자 결정: 메일 요약은 그대로, 카드는 더하기만). 설계: [2b: 카드 반영](../design-docs/ingest-structuring-design.md#2b-카드-반영)의 관계 문장.
 
-**파일**: 고침 `src/mailmgr/features/interpretation/schema.py`(해석 마이그레이션 5), `service.py`(`MailsJob._interpret`), `domain/rules.py`, `thread_cards.py`, `recent.py`, `okf.py`, `src/mailmgr/prompts/mail_interpretation.md`·`mail_interpretation.retry.md`, `tests/core/prompt_hashes.json`, `src/mailmgr/features/search/service.py`(관계 문장을 읽는 SQL 두 곳), `tests/features/interpretation/test_interpretation.py`·`test_recent.py`·`test_migration.py`·`test_thread_cards.py`, `tests/features/search/test_index.py`.
+**파일**: 고침 `src/mailmgr/features/interpretation/schema.py`(해석 마이그레이션 5), `service.py`(`MailsJob._interpret`), `domain/rules.py`, `src/mailmgr/features/search/service.py`(관계 문장을 읽는 SQL 두 곳), `tests/features/interpretation/test_interpretation.py`·`test_migration.py`, `tests/features/search/test_index.py`.
 
 **내놓는 것**
 
-- 마이그레이션 5:
-  - `mail_interpretation.summary_method`에 `thread`를 허용한다. CHECK 제약이라 표를 다시 만들어 행을 옮긴다(기존 행 유지).
-  - `file_relation`에 `method TEXT NOT NULL DEFAULT 'llm'`(`llm`·`rule`)을 더한다.
-  - 삭제 트리거를 바꾼다. 카드를 지우기 전에 그 스레드 구성원의 `thread` 요약을 빈 글로 바꾼다.
-- `rules.summary_rule`은 `llm` 대신 `thread`를 낸다(원본이 있는 등재 메일, 본문 100자 초과). 100자 이하 본문(`body`)과 기록 전용(`record_only`)의 규칙 요약은 그대로다.
-- `rules.QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"`, `rules.parse_relations_reply(reply: str, ids: set[str]) -> dict[str, str]`(응답은 `{"relations": [{"id", "relation"}]}`. 누락·중복·모르는 번호는 지금처럼 재시도 사유다).
+- 마이그레이션 5: `file_relation`에 `method TEXT NOT NULL DEFAULT 'llm'`(`llm`·`rule`)을 더한다. 기존 행은 `llm`이다.
+- `rules.QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"`.
 - 메일 단계(`MailsJob._interpret`):
-  - `thread` 메일의 요약은 `thread_card_mail.line`이다. 카드가 없거나 실패했거나 그 메일의 줄이 없으면 빈 요약으로 두고 상태는 `done`이다.
-  - 모델은 새 본문에 놓인 이미지나 일반 첨부가 있는 메일에만 부르고 관계 문장만 묻는다. `mail_interpretation` 프롬프트와 재시도 프롬프트를 관계 전용으로 고친다("프롬프트 작성 규칙").
-  - 관계 호출이 끝내 실패하면 상태는 `failed`다(실패 기록과 재시도는 지금과 같다). 요약은 카드 한 줄을 그대로 두고 `(해석 실패)` 글을 요약에 쓰지 않는다.
-  - 인용 부분에만 있는 이미지는 입력에서 빼고 규칙 문장을 `method='rule'`로 적는다. 판별은 지금 `mail_files`가 붙이는 위치 글("인용 부분의 이미지")을 상수로 뽑아 한 곳에서 한다.
+  - 인용 부분에만 있는 이미지는 모델 입력의 파일 목록에서 빼고 규칙 문장을 `method='rule'`로 적는다. 판별은 지금 `mail_files`가 붙이는 위치 글("인용 부분의 이미지")을 상수로 뽑아 한 곳에서 한다.
+  - 요약과 나머지 파일의 관계 문장은 지금처럼 모델이 만든다. 프롬프트는 바꾸지 않는다.
   - `FileRef`와 `mail_input`의 지문은 바꾸지 않는다. 지문에 `FileRef` 전체가 들어가므로 필드를 더하면 모든 메일이 다시 해석된다.
-- 올린 뒤에도 기존 메일은 다시 해석하지 않는다. 기존 `file_relation` 행(인용 이미지에 대한 모델 문장 포함)은 그 메일이 다시 해석될 때 새 규칙을 따른다. 측정(T15)은 처음부터 구축한 사본으로 한다.
-- `thread_cards.sync_summaries(conn, thread_ids: Sequence[int] | None = None) -> list[int]`(바뀐 메일 번호): `done` 카드의 구성원 해석 행 가운데 `summary_method`가 `llm`·`thread`이고 요약이 한 줄과 다른 것을 한 줄로 맞추고 방법을 `thread`로 바꾼다.
-  - 카드를 저장할 때(`CardMaker`) 그 스레드에 부르고, 해석 실행이 끝날 때 전체에 한 번 부른다. 뒤의 호출은 2a에서 만든 카드가 있는 저장소에 2b를 올렸을 때 요약을 한 번 맞추는 길이다.
-  - 값이 바뀐 메일만 해석 문서를 다시 쓰고 `mail.interpreted`를 발행한다. 한 줄 고정 덕분에 새 회신이 와도 기존 구성원의 요약은 바뀌지 않는다.
-- 삭제 트리거가 요약을 비운 메일: 해석 실행이 끝날 때(모델 호출 없음. 시간대 밖에서도 돈다) 요약이 빈 `thread` 메일의 해석 문서를 다시 써서 옛 한 줄을 지운다. 문서가 실제로 바뀐 메일에만 `mail.interpreted`를 발행한다(색인 머리말에서도 빠진다). 카드가 다시 만들어지면 새 한 줄이 들어간다.
-- 검색 색인의 머리말은 `method='llm'`인 관계 문장만 쓴다. 복원된 메일의 한 줄은 머리말에 쓰지 않는다(읽는 경로를 바꾸지 않는다).
+- 올린 뒤에도 기존 메일은 다시 해석하지 않는다. 기존 `file_relation` 행은 그 메일이 다시 해석될 때 새 규칙을 따른다. 측정(T15)은 처음부터 구축한 사본으로 한다.
+- 검색 색인의 머리말은 `method='llm'`인 관계 문장만 쓴다.
 
 **단계**
 
 - [ ] 시험 작성 후 실패 확인
 - [ ] 마이그레이션
-- [ ] 메일 단계(요약 출처, 관계만 묻는 호출, 규칙 관계 문장)와 프롬프트
-- [ ] 카드 저장 때 한 줄 옮겨 적기, 삭제 때 비우기와 문서 다시 쓰기
+- [ ] 메일 단계의 규칙 관계 문장
 - [ ] 검색 머리말에서 규칙 관계 문장 빼기
 - [ ] 검증 명령 통과 후 커밋
 
 **시험**
 
-- `test_long_indexed_mail_summary_is_card_line_with_method_thread`
-- `test_short_body_and_record_only_summaries_unchanged`
-- `test_missing_or_failed_card_leaves_empty_summary_and_retry_fills_it`
-- `test_existing_llm_summary_replaced_once_when_card_first_created`
-- `test_cards_made_before_2b_get_summaries_synced_at_first_run_and_only_once`
-- `test_card_save_rewrites_interpretation_document_of_changed_mails_only`
-- `test_upgrade_does_not_reinterpret_existing_mails`: 메일 입력 지문이 그대로다
-- `test_new_reply_publishes_event_only_for_new_mail`: 기존 구성원의 조각은 다시 임베딩되지 않는다(가짜 임베딩의 호출 수로 확인)
-- `test_quoted_only_image_gets_rule_relation_without_llm_call`
+- `test_quoted_only_image_gets_rule_relation_without_model_input`
 - `test_mail_with_quoted_image_and_attachment_asks_only_about_attachment`
-- `test_mail_without_new_body_files_makes_no_llm_call`
-- `test_relations_only_reply_is_validated_and_summary_key_ignored`
-- `test_failed_relation_call_keeps_card_line_as_summary`
+- `test_summary_still_made_by_model_and_unchanged_for_mail_without_new_body_files`
 - `test_rule_relation_is_not_in_index_header`
-- `test_restored_mail_has_card_line_but_no_interpretation_document`
-- `test_purge_clears_thread_summaries_of_remaining_members`
-- `test_blanked_summary_document_is_rewritten_at_next_run_without_llm_and_event_only_when_changed`
-- `test_migration_keeps_existing_rows_and_allows_thread_method`
-- 옵트인: `test_local_model_relations_only_prompt`
+- `test_upgrade_does_not_reinterpret_existing_mails`: 메일 입력 지문이 그대로다
+- `test_migration_keeps_existing_rows_and_defaults_method_llm`
 
-**수용 기준**: 검색·뷰어·질문 탭이 메일 요약을 읽는 경로(`mail_interpretation.summary`)는 바뀌지 않는다.
+**수용 기준**: 메일 요약을 읽는 경로(`mail_interpretation.summary`)와 그 값은 바뀌지 않는다.
 
 **검증**: `uv run pytest tests/features/interpretation tests/features/search tests/features/viewer tests/features/qa`와 전체 검증 명령.
 
@@ -874,7 +850,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **내놓는 것**
 
-- `threads.THREAD_TOKENS = 500`, `threads.thread_vector_text(title: str, summary: str, items: Sequence[str], count: TokenCounter) -> str`(제목, 요약, 항목 문장을 한 줄에 하나씩. 넘으면 뒤 항목부터 자른다), `threads.thread_input_hash(text: str) -> str`.
+- `threads.THREAD_TOKENS = 500`, `threads.thread_vector_text(title: str, summary: str, lines: Sequence[str], count: TokenCounter) -> str`(제목, 카드 요약, 메일별 한 줄을 보낸 순서로 한 줄에 하나씩. 넘으면 오래된 메일의 줄부터 자른다. 항목은 실험 몫이라 넣지 않는다), `threads.thread_input_hash(text: str) -> str`.
 - 표(검색 마이그레이션 9): `thread_index(thread_id PRIMARY KEY, input_hash, embed_model, indexed_at)`, `thread_vec`(vec0, `thread_id`, 1024차원 cosine). 글은 저장하지 않는다.
 - 색인: `search.index` 실행 끝에서 대상(카드가 `done`이고 `llm`인 스레드)과 맞춘다(첨부 이름 색인의 `_sync_filenames`와 같은 방식. 임베딩은 `prepare_batch`에서 미리 한다). 지문이 같은 스레드는 다시 임베딩하지 않는다. 규칙 카드와 실패 카드는 넣지 않는다. 키워드 색인에는 넣지 않는다. `clear_index`가 두 표도 비운다.
   - 색인 실행은 야간 빌드에서 해석 다음에 돌므로 그날 만든 카드가 같은 빌드에서 색인된다. 실패 재시도로 만든 카드는 다음 색인 실행에서 들어간다.
@@ -893,7 +869,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **시험**
 
-- `test_thread_vector_text_order_and_cut_from_last_items_at_500_tokens`
+- `test_thread_vector_text_order_and_cut_from_oldest_lines_at_500_tokens`
 - `test_sync_embeds_only_changed_cards_and_removes_gone_ones`
 - `test_rule_and_failed_cards_are_not_indexed`
 - `test_search_returns_thread_candidates_without_changing_mail_ranking`
@@ -1088,3 +1064,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-18: **T12 프롬프트 v3 측정**(측정 설정 폴더 덮어쓰기, 1회): v2에 미결 기준(돌려받을 답·결과물, 주간 보고·공지의 요청 포함)과 당부·자동 알림 제외, 결정에 마감·일정 포함을 더함. 전부 v3: 미결 13/13, 종결 오판 9/80, 결정 0.52/0.31, 변경 0.36/0.28, 액션 0.41/0.29/0.53, 역할 0.58, 근거 통과 0.62, 답의 재료 0.267/0.199/0.438, 824초(104호출, 형식 실패 2, 최종 실패 0). 기본 v3: 미결 11/13, 종결 오판 10/80, 결정 0.33/0.39, 근거 통과 0.62, 757초. 지금까지 가장 낫지만 기본 카드(결정·진행 상태·근거 통과)는 여전히 미달.
 - 2026-11-18: **사용자 결정: 카드 역할 나눠 진행**. 요약·메일별 한 줄(안내 몫)은 눈가림 30쌍으로 2b 관문을 판단하고, 항목·진행 상태·역할(실험 몫)은 저장과 카드 문서에만 두고 2b·질문 탭·화면에 쓰지 않으며 단계 3 전에 다시 잰다. 스레드 계층 색인의 벡터 텍스트는 제목·요약·메일별 한 줄로 바꾼다(설계 반영). 패키지 프롬프트는 전부 v3를 3회 잰 뒤 채택한다(계획의 프롬프트 규칙). 눈가림: 카드 한 줄(전부 v3 1회차, data-base 사본) 대 메일 요약(새 기본값으로 다시 만든 data-card-full), 시드 1, 30쌍, codex gpt-6.2-sol 워커가 판정, 열쇠는 조정자만.
 - 2026-11-18: **메일별 한 줄 눈가림 결과**: 메일 요약이 낫다 19·같다 4·**카드 한 줄이 낫다 7**(같거나 낫다 11/30 = 37%, 기준 80%). 판정 이유의 사실 오류는 양쪽 4건씩. 한 줄이 진 이유는 여러 주제를 담은 보고·소식지에서 주요 항목이 통째로 빠짐, 확정·예정·보류 조건과 범위 누락, 수치·기준일 누락. 이긴 경우는 품번·변경 전후 날짜·사이클 같은 식별자를 남긴 짝. 안내 몫도 2b 관문(메일 요약을 카드 한 줄로 바꿈)을 통과하지 못했다.
+- 2026-11-18: **사용자 결정: 메일 요약 유지, 카드는 더하기만**. 메일 요약을 카드 한 줄로 바꾸지 않는다. 2b는 관계 문장 규칙(T13, 범위 축소)과 스레드 계층 색인(T14, 벡터 텍스트는 제목·카드 요약·메일별 한 줄)이다. 시간은 메일 해석 1,792초 + 카드 824초 = 2,616초(기준선 2,771초 안). 설계·T13·T14 반영. 카드 프롬프트는 전부 v3를 3회 측정 뒤 패키지에 넣는다.
