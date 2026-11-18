@@ -22,6 +22,7 @@ from mailmgr.features.search.domain.grams import NOUN_POS
 
 Row = Mapping[str, Any]
 ITEM_KEYS = {"decision": "decisions", "change": "changes", "result": "results", "action": "action_items"}
+NON_BODY_LOCATIONS = ("image", "attachment")
 STAGES = ("thread_card", "mail_interpretation", "attachment_description", "image_text", "image_summary")
 
 
@@ -39,7 +40,7 @@ def load_gold(path: Path) -> Gold:
     """배포본 형식을 검사한다. 30/93 같은 표본 크기는 샘플 시험에서 확인한다."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-        if type(payload["version"]) is not int or payload["version"] != 1:
+        if type(payload["version"]) is not int or payload["version"] not in (1, 2):
             raise ValueError
         cards, states = payload["cards"], payload["states"]
         if not isinstance(cards, list) or not isinstance(states, dict):
@@ -66,6 +67,8 @@ def load_gold(path: Path) -> Gold:
                     raise ValueError
                 for row in rows:
                     if not _text(row["text"]) or row["message_id"] not in roles:
+                        raise ValueError
+                    if row.get("location", "new_body") not in ("new_body", *NON_BODY_LOCATIONS):
                         raise ValueError
                     if kind == "action" and (
                         row["state"] not in ("open", "done", "unknown")
@@ -270,6 +273,7 @@ def evaluate_cards(
             raise ValueError("adjustment_invalid")
     totals = {kind: [0, 0, 0] for kind in ("decision", "change", "action")}
     excluded = dict.fromkeys((*totals, "roles"), 0)
+    excluded_location = dict.fromkeys(totals, 0)
     adjusted = {"decision": 0, "change": 0}
     role_right = role_total = action_right = action_total = 0
     for expected in gold.cards:
@@ -290,9 +294,14 @@ def evaluate_cards(
             role_right += roles.get(mail_id) == role
             role_total += 1
         for kind in totals:
-            expected_items = expected[ITEM_KEYS[kind]]
-            gold_items = [row for row in expected_items if mapping.get(row["message_id"]) in members]
-            excluded[kind] += len(expected_items) - len(gold_items)
+            gold_items = []
+            for row in expected[ITEM_KEYS[kind]]:
+                if mapping.get(row["message_id"]) not in members:
+                    excluded[kind] += 1
+                elif row.get("location") in NON_BODY_LOCATIONS:
+                    excluded_location[kind] += 1
+                else:
+                    gold_items.append(row)
             got_items = [row for row in card["items"] if row["kind"] == kind]
             pairs = matched_pairs(gold_items, got_items)
             matched = len(pairs)
@@ -340,6 +349,7 @@ def evaluate_cards(
         ),
         "role_accuracy": _ratio(role_right, role_total),
         "excluded": excluded,
+        "excluded_location": excluded_location,
         "card_answer_coverage": coverage | {"citable_without_results": without["citable"]},
         "seconds": seconds,
     }
