@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 from mailmgr.core.markdown.text import plain_text
 
+QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"
+
 _REFUSAL = re.compile(r"이미지가?\s*(없|보이지|제공되지)|볼 수 없|cannot see|no image|unable to view", re.I)
 
 

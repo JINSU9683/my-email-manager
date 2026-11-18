@@ -22,6 +22,7 @@ from mailmgr.core.llm.gateway import NO_LIMIT, InvalidResponse
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.interpretation.adapters.images import scan_pages, to_png
 from mailmgr.features.interpretation.domain.rules import (
+    QUOTED_IMAGE_RELATION,
     VisionRefused,
     description_prompt,
     parse_mail_reply,
@@ -37,6 +38,7 @@ DESCRIPTION_STAGE = "attachment_description"
 MAIL_STAGE = "mail_interpretation"
 MAIL_BODY_CHARS = 6000  # 메일 해석에 넣는 본문 최대 글자 수
 MIN_BODY_CHARS = 300  # 문맥이 아주 짧아도 본문 앞부분은 넣는다
+QUOTED_IMAGE_CONTEXT = "인용 부분의 이미지"
 ELIGIBLE = frozenset({"indexed", "record_only"})
 MailState = Callable[[sqlite3.Connection, int], str | None]
 Release = Callable[[sqlite3.Connection, str], None]
@@ -121,6 +123,10 @@ class FileRef:
     text_document: str | None = None
 
 
+def _is_quoted_image(ref: FileRef) -> bool:
+    return ref.kind == "image" and ref.context == QUOTED_IMAGE_CONTEXT
+
+
 def listed_attachments(conn: sqlite3.Connection, mid: int) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT * FROM attachment a WHERE a.mail_id = ? AND a.is_inline = 0 AND NOT EXISTS"
@@ -146,7 +152,7 @@ def mail_files(conn: sqlite3.Connection, mid: int, body: str) -> list[FileRef]:
         ).fetchone()
         marker = f"img:{r['blob_hash']}"
         pos = body.find(marker)
-        context = body[max(0, pos - 150) : pos + len(marker) + 150] if pos >= 0 else "인용 부분의 이미지"
+        context = body[max(0, pos - 150) : pos + len(marker) + 150] if pos >= 0 else QUOTED_IMAGE_CONTEXT
         n = len(result) + 1
         result.append(
             FileRef(
@@ -741,9 +747,15 @@ class MailsJob(_OutsideCalls):
 
     def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:
         method, summary = summary_rule(value.body, value.state)
+        # 파일과 읽기 결과를 그대로 지문에 남기고, 모델에 보낼 목록만 줄인다.
+        model_files = [
+            (ref, reading)
+            for ref, reading in zip(value.files, value.readings, strict=True)
+            if not _is_quoted_image(ref)
+        ]
         relations: dict[str, str] = {}
         status, model, run_id = "done", None, None
-        if self.gateway and (method == "llm" or value.files):
+        if self.gateway and (method == "llm" or model_files):
             acquire = partial(self.acquire_model, MAIL_STAGE) if self.acquire_model else self.acquire
             if acquire:
                 # GPU 자리 대기는 트랜잭션 밖(작업 스레드)에서 한다.
@@ -759,10 +771,10 @@ class MailsJob(_OutsideCalls):
                         "content": reading.get("description", ""),
                         "status": reading["status"],
                     }
-                    for ref, reading in zip(value.files, value.readings, strict=True)
+                    for ref, reading in model_files
                 ],
             }
-            ids = {ref.id for ref in value.files}
+            ids = {ref.id for ref, _ in model_files}
 
             def mail_input(limit: int) -> list[BaseMessage]:
                 # 제목·첨부 설명을 먼저 두고 본문은 남는 길이만큼(최대 6,000자) 넣는다.
@@ -797,10 +809,14 @@ class MailsJob(_OutsideCalls):
         )
         conn.execute("DELETE FROM file_relation WHERE mail_id = ?", (value.mid,))
         for ref in value.files:
+            if _is_quoted_image(ref):
+                relation, relation_status, relation_method = QUOTED_IMAGE_RELATION, "done", "rule"
+            else:
+                relation, relation_status, relation_method = relations.get(ref.id, ""), status, "llm"
             conn.execute(
-                "INSERT INTO file_relation (mail_id, blob_hash, kind, seq, relation, status)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (value.mid, ref.blob_hash, ref.kind, ref.seq, relations.get(ref.id, ""), status),
+                "INSERT INTO file_relation (mail_id, blob_hash, kind, seq, relation, status, method)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (value.mid, ref.blob_hash, ref.kind, ref.seq, relation, relation_status, relation_method),
             )
 
 
