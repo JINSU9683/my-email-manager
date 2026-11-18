@@ -256,6 +256,22 @@ def coverage_at_k(ranking: Sequence[int], answers: Sequence[int], k: int = 10) -
     return len(expected.intersection(ranking[:k])) / len(expected) if expected else 0.0
 
 
+def thread_candidate_metrics(
+    rows: Sequence[tuple[Sequence[int], Sequence[int]]], spans: Sequence[int]
+) -> dict[str, float]:
+    cross_thread = [
+        all_recall_at_k(ranking, answers, 5) if len(answers) == span else 0.0
+        for (ranking, answers), span in zip(rows, spans, strict=True)
+        if span >= 2
+    ]
+    return {
+        "thread_hit_at_3": sum(recall_at_k(ranking, answers, 3) for ranking, answers in rows) / len(rows)
+        if rows
+        else 0.0,
+        "thread_all_at_5": sum(cross_thread) / len(cross_thread) if cross_thread else 0.0,
+    }
+
+
 def metrics(
     rows: Sequence[tuple[str, Sequence[int], Sequence[int]]], *, spans: Sequence[int] | None = None
 ) -> dict[str, object]:

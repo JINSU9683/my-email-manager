@@ -8,6 +8,7 @@ import math
 import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from itertools import batched
 from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
@@ -22,7 +23,7 @@ from mailmgr.core.events import (
     mark_done,
     unfinished,
 )
-from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease, call_with_stop
+from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease, NeedsPreparation, call_with_stop
 from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import now_utc
@@ -48,6 +49,7 @@ from mailmgr.features.search.domain.rules import (
     vector_text,
     without_signature,
 )
+from mailmgr.features.search.domain.threads import thread_input_hash, thread_vector_text
 
 INDEX = "search.index"
 ELIGIBLE = frozenset({"indexed", "record_only"})
@@ -99,6 +101,9 @@ def clear_index(conn: sqlite3.Connection) -> None:
         "filename_index",
     ):
         conn.execute(f"DELETE FROM {table}")  # noqa: S608 - 고정된 검색 표 목록
+    if _has_thread_index(conn):
+        conn.execute("DELETE FROM thread_vec")
+        conn.execute("DELETE FROM thread_index")
 
 
 def _has_raw_input_column(conn: sqlite3.Connection) -> bool:
@@ -108,6 +113,35 @@ def _has_raw_input_column(conn: sqlite3.Connection) -> bool:
 def _has_filename_index(conn: sqlite3.Connection) -> bool:
     """검색 마이그레이션 v7 전 저장소는 이름 색인 없이 색인한다."""
     return conn.execute("SELECT 1 FROM sqlite_master WHERE name='filename_index'").fetchone() is not None
+
+
+def _has_thread_index(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='thread_index'").fetchone() is not None
+
+
+def _thread_inputs(conn: sqlite3.Connection) -> dict[int, list[str]]:
+    inputs = {
+        int(tid): [title or "", summary]
+        for tid, title, summary in conn.execute(
+            "SELECT c.thread_id,t.title,c.summary FROM thread_card c JOIN thread t ON t.id=c.thread_id"
+            " WHERE c.status='done' AND c.method='llm' ORDER BY c.thread_id"
+        )
+    }
+    for tid, line in conn.execute(
+        "SELECT cm.thread_id,cm.line FROM thread_card_mail cm"
+        " JOIN thread_card c ON c.thread_id=cm.thread_id JOIN mail m ON m.id=cm.mail_id"
+        " WHERE c.status='done' AND c.method='llm'"
+        " ORDER BY cm.thread_id,COALESCE(m.sent_at,m.received_at,m.created_at),m.id"
+    ):
+        inputs[int(tid)].append(line)
+    return inputs
+
+
+@dataclass(frozen=True)
+class _PreparedThreads:
+    inputs: dict[int, list[str]]
+    existing: dict[int, str]
+    fresh: dict[int, tuple[str, list[float]]]
 
 
 @dataclass(frozen=True)
@@ -529,11 +563,13 @@ class IndexJob:
         self._plan: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] | None = None
         self._prepared_vectors: list[list[float]] | None = None
         self._prepared_names: dict[str, list[float]] | None = None
+        self._prepared_threads: _PreparedThreads | None = None
 
     def finish(self) -> None:
         self._plan = None
         self._prepared_vectors = None
         self._prepared_names = None
+        self._prepared_threads = None
         self.lease.release("embedding")
 
     def sources(
@@ -655,21 +691,25 @@ class IndexJob:
                 if "mail_ids" in ctx.params
                 else self._changes(ctx.conn)
             )
-        writes = [
-            source
-            for _, source, old in self._plan[: self.batch_size]
-            if source is not None and (old is None or not _matches_index(ctx.conn, source, old["input_hash"]))
-        ]
-        texts = [text for source in writes for text in source.texts]
-        self._prepared_vectors = self._embed(texts)
-        self._prepared_names = None
-        if len(self._plan) <= self.batch_size and _has_filename_index(ctx.conn):
+        if self._prepared_vectors is None:
+            writes = [
+                source
+                for _, source, old in self._plan[: self.batch_size]
+                if source is not None
+                and (old is None or not _matches_index(ctx.conn, source, old["input_hash"]))
+            ]
+            self._prepared_vectors = self._embed([text for source in writes for text in source.texts])
+        if len(self._plan) > self.batch_size:
+            return
+        if self._prepared_names is None and _has_filename_index(ctx.conn):
             # 마지막 묶음이면 실행 끝에 맞출 첨부 이름 벡터도 쓰기 트랜잭션 밖에서 미리 만든다.
             fresh = self._filename_changes(ctx.conn)[1]
             vectors = self._embed([target.text for target in fresh])
             self._prepared_names = {
                 target.input_hash: vector for target, vector in zip(fresh, vectors, strict=True)
             }
+        if _has_thread_index(ctx.conn):
+            self._prepared_threads = self._prepare_threads(ctx.conn)
 
     def _embed(self, texts: list[str], *, check_stop: bool = True) -> list[list[float]]:
         if texts:
@@ -775,6 +815,73 @@ class IndexJob:
                 (fid, words, gram_field(tokenizer.analyze(spaced))),
             )
 
+    def _thread_hashes(self, conn: sqlite3.Connection) -> dict[int, str]:
+        hashes: dict[int, str] = {}
+        for tid, fingerprint, model in conn.execute(
+            "SELECT thread_id,input_hash,embed_model FROM thread_index"
+        ):
+            if model != self.embedding.model_name:
+                raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
+            hashes[int(tid)] = fingerprint
+        return hashes
+
+    def _prepare_threads(self, conn: sqlite3.Connection) -> _PreparedThreads:
+        existing = self._thread_hashes(conn)
+        inputs = _thread_inputs(conn)
+        count = self.embedding.count_tokens
+        previous = self._prepared_threads.fresh if self._prepared_threads is not None else {}
+        fresh: dict[int, tuple[str, list[float]]] = {}
+        pending: list[tuple[int, str, str]] = []
+        count_batch = getattr(self.embedding, "count_tokens_batch", None)
+        for batch in batched(inputs.items(), self.batch_size):
+            if callable(count_batch):
+                # 모델 호스트에서는 자르기 전 입력의 토큰 수를 묶어서 센다.
+                count_batch(
+                    [
+                        thread_vector_text(title, summary, lines, lambda _text: 0)
+                        for _, (title, summary, *lines) in batch
+                    ]
+                )
+            for tid, (title, summary, *lines) in batch:
+                text = thread_vector_text(title, summary, lines, count)
+                fingerprint = thread_input_hash(text)
+                if existing.get(tid) == fingerprint:
+                    continue
+                prepared = previous.get(tid)
+                if prepared is not None and prepared[0] == fingerprint:
+                    fresh[tid] = prepared
+                else:
+                    pending.append((tid, text, fingerprint))
+        vectors = self._embed([text for _, text, _ in pending])
+        fresh.update(
+            (tid, (fingerprint, vector))
+            for (tid, _, fingerprint), vector in zip(pending, vectors, strict=True)
+        )
+        return _PreparedThreads(inputs, existing, fresh)
+
+    def _sync_threads(self, conn: sqlite3.Connection) -> None:
+        prepared = self._prepared_threads
+        if prepared is None:
+            return
+        if prepared.inputs != _thread_inputs(conn) or prepared.existing != self._thread_hashes(conn):
+            # 읽기와 쓰기 사이에 카드가 바뀌면 새 상태를 읽고 트랜잭션 밖에서 다시 준비한다.
+            raise NeedsPreparation(lambda _stop_requested: None)
+        removed = prepared.existing.keys() - prepared.inputs.keys()
+        conn.executemany("DELETE FROM thread_vec WHERE thread_id=?", ((tid,) for tid in removed))
+        conn.executemany("DELETE FROM thread_index WHERE thread_id=?", ((tid,) for tid in removed))
+        for tid, (fingerprint, vector) in prepared.fresh.items():
+            conn.execute(
+                "INSERT INTO thread_index(thread_id,input_hash,embed_model,indexed_at) VALUES (?,?,?,?)"
+                " ON CONFLICT(thread_id) DO UPDATE SET input_hash=excluded.input_hash,"
+                " embed_model=excluded.embed_model,indexed_at=excluded.indexed_at",
+                (tid, fingerprint, self.embedding.model_name, now_utc()),
+            )
+            conn.execute("DELETE FROM thread_vec WHERE thread_id=?", (tid,))
+            conn.execute(
+                "INSERT INTO thread_vec(thread_id,embedding) VALUES (?,?)",
+                (tid, sqlite_vec.serialize_float32(_checked_vector(vector))),
+            )
+
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         self.pin_model(ctx.conn, self.embedding.model_name, self.embedding.dimension)
         if self._prepared_vectors is None:
@@ -782,6 +889,8 @@ class IndexJob:
         if self._plan is None:
             raise RuntimeError("색인 실행 목록을 준비하지 못했습니다")
         selected, rest = self._plan[: self.batch_size], self._plan[self.batch_size :]
+        if not rest:
+            self._sync_threads(ctx.conn)
         writes: list[Source] = []
         for owner, source, old in selected:
             if source is not None and old is not None and _matches_index(ctx.conn, source, old["input_hash"]):

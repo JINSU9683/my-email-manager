@@ -19,6 +19,7 @@ from mailmgr.features.search.domain.query import (
     coverage_at_k,
     metrics,
     recall_at_k,
+    thread_candidate_metrics,
     tuning_summary,
 )
 
@@ -226,6 +227,7 @@ def run_evaluation(
         raise ValueError("평가 세트가 비었습니다")
     started = now_utc()
     rows: list[tuple[str, Sequence[int], Sequence[int]]] = []
+    thread_rows: list[tuple[Sequence[int], Sequence[int]]] = []
     spans: list[int] = []
     per_question: dict[str, dict[str, object]] = {}
     members = dict(conn.execute("SELECT mail_id,thread_id FROM thread_member"))
@@ -238,6 +240,12 @@ def run_evaluation(
         # 정규화 전의 단독 메일도 서로 같은 스레드로 세지 않는다.
         span = len({("thread", members[mid]) if mid in members else ("mail", mid) for mid in answers})
         spans.append(span)
+        thread_rows.append(
+            (
+                [row["thread_id"] for row in result.get("threads", [])],
+                sorted({members[mid] for mid in answers if mid in members}),
+            )
+        )
         per_question[str(qid)] = {
             "type": kind,
             "hit": bool(recall_at_k(ranking, answers)),
@@ -251,6 +259,7 @@ def run_evaluation(
             skipped[stage] = skipped.get(stage, 0) + 1
     measured = metrics(rows, spans=spans)
     extra = {key: measured[key] for key in ("all_recall_at_10", "coverage_at_10", "multi", "cross_thread")}
+    extra.update(thread_candidate_metrics(thread_rows, spans))
     count = len(rows)
     summary = {
         "mode": mode,
