@@ -439,6 +439,98 @@ def test_cli_invalid_resume_is_safe(eval_store, capsys):
     assert "Traceback" not in capsys.readouterr().err
 
 
+def test_summary_cli_rejudge_requires_qa_file_and_prints_summary(eval_store, tmp_path, monkeypatch, capsys):
+    from features.qa.conftest import add_mail
+    from mailmgr.app import qa
+    from mailmgr.features.qa import evaluation, summary_scoring
+
+    with eval_store.batch() as conn:
+        add_mail(conn, 10)
+        conn.execute("UPDATE mail SET internet_message_id='<m@x>' WHERE id=10")
+    evidence = [dict(message_id="m1", location="body")]
+    (tmp_path / "messages.jsonl").write_text('{"id":"m1","internet_message_id":"<m@x>"}\n', encoding="utf-8")
+    qa_file = tmp_path / "qa.json"
+    qa_file.write_text(
+        json.dumps(
+            [
+                dict(
+                    id="s",
+                    type="thread_summary",
+                    question="합성 질문",
+                    answer="합성 모범 답",
+                    must_contain=["키워드"],
+                    evidence=evidence,
+                    forbidden=[],
+                    points=[
+                        dict(text=f"요점 {i}", required=True, keywords=[f"값 {i}"], evidence=evidence)
+                        for i in range(1, 6)
+                    ],
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    path = tmp_path / "base.jsonl"
+    row = dict(
+        id="s",
+        type="thread_summary",
+        questions=["합성 질문"],
+        turns=[dict(question="합성 질문", answer_md="값 1 값 2 값 3 동의어 [1](#cite-1)")],
+        summary_units=[dict(n=1, text="값 1 값 2 값 3 동의어", mail_ids=[10])],
+        score=dict(
+            citation_correct=None,
+            unknown=False,
+            answer_correct=None,
+            judged_correct=None,
+            unknown_correct=None,
+            seconds=1.0,
+            calls=2,
+            unsourced_units=0,
+            research_over_two=0,
+            failed=False,
+        ),
+    )
+    path.write_text(json.dumps(row), encoding="utf-8")
+    original = path.read_bytes()
+
+    def judge(request):
+        return summary_scoring.parse_summary_judgement(
+            '{"points":[{"n":4,"covered":true,"line":1},{"n":5,"covered":false,"line":null}],"forbidden":[]}',
+            request,
+        )
+
+    monkeypatch.setattr(
+        qa, "build_judge", lambda *a, **kw: evaluation.Judges(lambda *_: False, summary_primary=judge)
+    )
+    monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: pytest.fail("답변을 다시 받음"))
+    args = [
+        "qa",
+        "eval",
+        "--data-dir",
+        str(eval_store.data_dir),
+        "--config-dir",
+        str(eval_store.config.config_dir),
+        "--rejudge",
+        str(path),
+    ]
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    assert error.value.code == 1
+    destination = tmp_path / "base.rejudged-local.jsonl"
+    assert not destination.exists()
+
+    cli.main([*args, "--qa-file", str(qa_file)])
+    assert path.read_bytes() == original
+    scored = json.loads(destination.read_text(encoding="utf-8"))
+    assert scored["score"]["summary_passed"] is True
+    assert scored["score"]["summary_citation_accuracy"] == 1.0
+    assert (
+        "요약·정리 합격 1/1문항 · 필수 요점 포함률 80.0% · 틀린 요점 0개 · 요점 출처 일치 100.0%"
+        in capsys.readouterr().out
+    )
+    assert persistence.get_eval(eval_store.writer) is None
+
+
 @pytest.mark.timing
 def test_eval_api_start_progress_stop(eval_store):
     entered, release = threading.Event(), threading.Event()
