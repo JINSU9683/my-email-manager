@@ -100,6 +100,7 @@ STAGE_LABELS = {
     "query_rewrite": "질의 변환",
     "eval_question": "평가 질문",
     "qa_eval_judge": "답변 판정",
+    "qa_eval_judge_backup": "답변 판정(대체)",
     "qa_image": "이미지에 묻기",
     "qa_main": "메인 에이전트",
     "qa_evidence": "근거 찾기",
@@ -127,7 +128,7 @@ class TrialIn(BaseModel):
 
 class EndpointIn(TrialIn):
     name: str = Field(pattern=r"^[\w-]{1,64}$")
-    kind: Literal["openai", "anthropic", "codex_exec", "gemini"] = "openai"
+    kind: Literal["openai", "anthropic", "codex_exec", "claude_cli", "gemini"] = "openai"
     base_url: str = Field(max_length=2000)
     api_key: SecretStr | None = None
     rpm: int | None = Field(default=None, ge=1, le=10000, strict=True)
@@ -144,9 +145,10 @@ class DraftTestIn(EndpointIn):
 
 
 def validate_endpoint(body: EndpointIn) -> None:
-    if body.kind == "codex_exec":
+    if body.kind in {"codex_exec", "claude_cli"}:
         if not body.base_url.strip() or any(c in body.base_url for c in "\r\n\x00"):
-            raise HTTPException(400, "Codex 실행 파일 경로를 입력하세요")
+            program = "Codex" if body.kind == "codex_exec" else "Claude Code"
+            raise HTTPException(400, f"{program} 실행 파일 경로를 입력하세요")
         if body.name == "ollama":
             raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
         return

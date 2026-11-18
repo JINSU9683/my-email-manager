@@ -66,7 +66,7 @@ def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monke
     stages = {
         s.stage
         for s in list_stages(runner.config)
-        if s.stage.startswith("qa_") and s.stage != "qa_eval_judge"
+        if s.stage.startswith("qa_") and s.stage not in {"qa_eval_judge", "qa_eval_judge_backup"}
     }
     assert events[0:2] == ["answer", "close"]
     assert set(events[2:]) == stages

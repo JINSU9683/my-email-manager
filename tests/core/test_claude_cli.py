@@ -48,7 +48,7 @@ def fake_claude(monkeypatch, tmp_path):
 
     def run(cmd, **kwargs):
         cwd = Path(kwargs["cwd"])
-        calls.append(dict(cmd=cmd, cwd=cwd, listing=sorted(os.listdir(cwd)), **kwargs))
+        calls.append(dict(kwargs, cmd=cmd, cwd=cwd, listing=sorted(p.name for p in cwd.iterdir())))
         returncode, stdout, stderr = outputs.pop(0) if outputs else (0, json.dumps(OK), "")
         if isinstance(returncode, BaseException):
             raise returncode

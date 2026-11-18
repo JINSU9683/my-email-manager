@@ -303,8 +303,11 @@ def test_app_judge_uses_gateway_records_run_without_content(tmp_path, monkeypatc
         config=store.config,
     )
     monkeypatch.setattr(assembly, "LlmGateway", lambda *args, **kwargs: gateway)
+    # 채점을 로컬 Ollama로 바꾼 경우: 질의 GPU 임대를 거친다(기본 채점 단계는 Codex CLI).
+    stage = load_stage(store.config, "qa_eval_judge")
+    save_stage(store.config, replace(stage, endpoint="ollama", model="gemma4:e4b", effort=None))
     lease = Lease()
-    judge = assembly.build_judge(store.data_dir, store.config, lease)
+    judge = assembly.build_judge(store.data_dir, store.config, lease).primary
     try:
         assert judge("비밀질문", ["3 dB"], "감쇠는 3dB") is True
         assert lease.models == ["gemma4:e4b"]

@@ -33,7 +33,7 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
-from mailmgr.core.llm.config import GEMINI_BASE_URL
+from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL
 
 SEARCH_WARMUP_WAIT_S = 120
 
@@ -72,6 +72,13 @@ def main(argv: list[str] | None = None) -> None:
     evaluate.add_argument("--repeat", type=int, default=1, help="같은 문항 반복 횟수(기본 1)")
     evaluate.add_argument("--report", type=Path, help="질문·답변을 담는 JSONL 보고서")
     evaluate.add_argument("--resume", action="store_true", help="보고서에 있는 문항 건너뛰기")
+    evaluate.add_argument(
+        "--rejudge",
+        type=Path,
+        action="append",
+        default=[],
+        help="답을 다시 받지 않고 지금 채점으로 다시 채점할 보고서(여러 번 지정 가능, 결과 *.rejudged.jsonl)",
+    )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
@@ -84,7 +91,7 @@ def main(argv: list[str] | None = None) -> None:
     test.add_argument("--kind", choices=[k.value for k in EndpointKind], required=True)
     test.add_argument(
         "--base-url",
-        help="endpoint 주소. codex_exec는 실행 파일 이름(기본 codex), gemini는 생략하면 기본 주소",
+        help="endpoint 주소. codex_exec·claude_cli는 실행 파일 이름(기본 codex·claude), gemini는 생략 가능",
     )
     test.add_argument("--model", required=True)
     key = test.add_mutually_exclusive_group()
@@ -250,8 +257,109 @@ def _search_eval(args: argparse.Namespace) -> int:
         return 1
 
 
+def _print_summary(result: dict[str, Any]) -> None:
+    def percentage(value: float | None) -> str:
+        return "해당 없음" if value is None else f"{value:.1%}"
+
+    print(
+        f"평가 {result['questions']}문항 · "
+        f"출처 정확도 {percentage(result['citation_accuracy'])} · "
+        f"모름 비율 {percentage(result['unknown_rate'])} · "
+        f"평균 시간 {result['avg_seconds']:.2f}초"
+    )
+    judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
+    print(
+        f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
+        f"대체 채점 {result.get('judge_backup', 0)}문항 · "
+        f"답변 정확 {percentage(result['answer_accuracy'])} · "
+        f"모름 정확 {percentage(result['unknown_accuracy'])} · "
+        f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
+        f"다시 검색 초과 {result['research_over_two']}건"
+    )
+    print(
+        f"최대 시간 {result['max_seconds']:.2f}초 · "
+        f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
+        f"실패 {result['failed']}문항"
+    )
+    print(
+        f"토큰 입력 {result['input_tokens']:,} · "
+        f"캐시 입력 {result['cached_input_tokens']:,} · "
+        f"출력 {result['output_tokens']:,}"
+    )
+
+
+def _print_aggregate(combined: dict[str, Any]) -> None:
+    runs = combined["runs"]
+    for key, label in (
+        ("judged_correct", "판정 정확"),
+        ("answer_correct", "답변 정확"),
+        ("citation_correct", "출처 정확"),
+        ("unknown", "모름"),
+        ("failed", "실패"),
+    ):
+        value = combined[key]
+        print(f"{runs}회 평균 {label} {value['mean']:.2f}문항 (최소 {value['min']}, 최대 {value['max']})")
+    for kind, group in combined["by_type"].items():
+        value = group["judged_correct"]
+        print(
+            f"유형 {kind} · 판정 정확 평균 {value['mean']:.2f}/{group['count']}문항 "
+            f"(최소 {value['min']}, 최대 {value['max']})"
+        )
+
+
+def _qa_rejudge(args: argparse.Namespace) -> int:
+    """답을 다시 받지 않고 보고서만 지금 채점 단계로 다시 채점한다. 저장하지 않는다."""
+    from contextlib import ExitStack
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.qa import build_judge
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa import evaluation
+
+    if args.resume or args.report or args.sample is not None or args.repeat != 1:
+        print("--rejudge는 --qa-file·--followups와만 함께 쓸 수 있습니다", file=sys.stderr)
+        return 1
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            questions: list[evaluation.Question] = []
+            if args.qa_file or args.followups:
+                conn = store.reader()
+                try:
+                    questions = evaluation.load_questions(conn, args.qa_file, args.followups)
+                finally:
+                    conn.close()
+            judge = build_judge(settings.data_dir, store.config)
+            results = []
+            for report in args.rejudge:
+                out, result = evaluation.rejudge_report(report, judge, questions)
+                results.append(result)
+                print(f"다시 채점: {out}")
+                _print_summary(result)
+            if len(results) > 1:
+                _print_aggregate(evaluation.aggregate(results))
+            return 0
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("다시 채점을 중지했습니다. 끝난 줄은 *.rejudged.jsonl에 남아 있습니다", file=sys.stderr)
+        return 130
+    except Exception:
+        print("다시 채점에 실패했습니다. 보고서·문항 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
+
+
 def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
+
+    if args.rejudge:
+        return _qa_rejudge(args)
 
     from mailmgr.app.assembly import open_store
     from mailmgr.app.qa import build_judge, build_runner, release_qa_models
@@ -318,34 +426,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 with store.batch() as write:
                     persistence.save_eval(write, result)
                 results.append(result)
-
-                def percentage(value: float | None) -> str:
-                    return "해당 없음" if value is None else f"{value:.1%}"
-
-                print(
-                    f"평가 {result['questions']}문항 · "
-                    f"출처 정확도 {percentage(result['citation_accuracy'])} · "
-                    f"모름 비율 {percentage(result['unknown_rate'])} · "
-                    f"평균 시간 {result['avg_seconds']:.2f}초"
-                )
-                judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
-                print(
-                    f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
-                    f"답변 정확 {percentage(result['answer_accuracy'])} · "
-                    f"모름 정확 {percentage(result['unknown_accuracy'])} · "
-                    f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
-                    f"다시 검색 초과 {result['research_over_two']}건"
-                )
-                print(
-                    f"최대 시간 {result['max_seconds']:.2f}초 · "
-                    f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
-                    f"실패 {result['failed']}문항"
-                )
-                print(
-                    f"토큰 입력 {result['input_tokens']:,} · "
-                    f"캐시 입력 {result['cached_input_tokens']:,} · "
-                    f"출력 {result['output_tokens']:,}"
-                )
+                _print_summary(result)
 
             try:
                 with runner.reserve_evaluation():
@@ -394,24 +475,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                     args.report.with_name(f"{args.report.stem}.repeat.json").write_text(
                         json.dumps(combined, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                     )
-                for key, label in (
-                    ("judged_correct", "판정 정확"),
-                    ("answer_correct", "답변 정확"),
-                    ("citation_correct", "출처 정확"),
-                    ("unknown", "모름"),
-                    ("failed", "실패"),
-                ):
-                    value = combined[key]
-                    print(
-                        f"{args.repeat}회 평균 {label} {value['mean']:.2f}문항 "
-                        f"(최소 {value['min']}, 최대 {value['max']})"
-                    )
-                for kind, group in combined["by_type"].items():
-                    value = group["judged_correct"]
-                    print(
-                        f"유형 {kind} · 판정 정확 평균 {value['mean']:.2f}/{group['count']}문항 "
-                        f"(최소 {value['min']}, 최대 {value['max']})"
-                    )
+                _print_aggregate(combined)
             return 1 if any(result["failed"] for result in results) else 0
     except AlreadyRunningError:
         print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
@@ -438,7 +502,7 @@ def _llm(args: argparse.Namespace) -> int:
     if args.base_url is None and args.kind == EndpointKind.GEMINI:
         # 대화 호출은 공식 Google API로 가고 이 주소는 모델 목록 조회에만 쓴다.
         args.base_url = GEMINI_BASE_URL
-    if args.base_url is None and args.kind != EndpointKind.CODEX_EXEC:
+    if args.base_url is None and args.kind not in CLI_KINDS:
         print("--base-url이 필요하다", file=sys.stderr)
         return 1
     cred_name = args.credential
@@ -453,7 +517,7 @@ def _llm(args: argparse.Namespace) -> int:
     ep = Endpoint(
         name=cred_name or "test",
         kind=EndpointKind(args.kind),
-        base_url=args.base_url or "codex",
+        base_url=args.base_url or ("claude" if args.kind == EndpointKind.CLAUDE_CLI else "codex"),
         allowed=frozenset({DataClass.PUBLIC}),
         credential_name=cred_name,
     )

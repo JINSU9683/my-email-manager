@@ -185,7 +185,9 @@ def test_release_skips_both_judge_stages(store, monkeypatch):
     from mailmgr.app import assembly, qa
 
     for name in ("qa_eval_judge", "qa_eval_judge_backup"):
-        save_stage(store.config, replace(load_stage(store.config, name), endpoint="ollama", model="gemma4:e4b"))
+        save_stage(
+            store.config, replace(load_stage(store.config, name), endpoint="ollama", model="gemma4:e4b")
+        )
     released = []
     monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: released.append(stage))
     qa.release_qa_models(store)
@@ -262,8 +264,12 @@ def test_cli_rejudge_writes_new_files_prints_summary_and_saves_nothing(store, tm
         ]
     )
     assert [p.read_bytes() for p in reports] == originals
-    first = [json.loads(x) for x in (tmp_path / "one.rejudged.jsonl").read_text(encoding="utf-8").splitlines()]
-    second = [json.loads(x) for x in (tmp_path / "two.rejudged.jsonl").read_text(encoding="utf-8").splitlines()]
+    first = [
+        json.loads(x) for x in (tmp_path / "one.rejudged.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    second = [
+        json.loads(x) for x in (tmp_path / "two.rejudged.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     assert [r["score"]["judged_correct"] for r in first] == [True, False]
     assert [r["score"]["judge_by"] for r in second] == ["backup", "backup"]
     out = capsys.readouterr().out

@@ -55,7 +55,9 @@ def test_primary_failure_falls_back_for_that_question_only(tmp_path):
     scores = {qid: row["score"] for qid, row in batch.rows.items()}
     assert [scores[q]["judge_by"] for q in "abc"] == ["primary", "backup", "primary"]
     assert [scores[q]["judged_correct"] for q in "abc"] == [True, False, True]
-    rows = [json.loads(line) for line in (tmp_path / "answers.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows = [
+        json.loads(line) for line in (tmp_path / "answers.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     assert [r["score"]["judge_by"] for r in rows] == ["primary", "backup", "primary"]
     got = evaluation.finish(batch)
     assert got["judge_backup"] == 1 and got["judge_failed"] == 0

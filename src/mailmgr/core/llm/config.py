@@ -26,7 +26,11 @@ class EndpointKind(StrEnum):
     ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
     GEMINI = "gemini"  # Google AI Studio 키. 대화는 공식 API, base_url(OpenAI 호환)은 모델 목록 조회용
     CODEX_EXEC = "codex_exec"  # Codex CLI 로그인으로 부르는 경로. base_url 칸에 실행 파일 이름
+    CLAUDE_CLI = "claude_cli"  # Claude Code 로그인으로 부르는 `claude -p` 경로. base_url 칸에 실행 파일 이름
 
+
+# 로그인한 CLI를 실행하는 연결 종류. base_url 칸에 실행 파일 이름, 모델 목록이 없어 모델 이름은 직접 넣는다.
+CLI_KINDS = frozenset({EndpointKind.CODEX_EXEC, EndpointKind.CLAUDE_CLI})
 
 # Gemini 연결의 기본 주소(모델 목록 조회용 OpenAI 호환 API).
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -318,7 +322,10 @@ LOCAL_ENDPOINT = Endpoint(
 
 
 def list_endpoints(config: ConfigStore) -> list[Endpoint]:
-    endpoints = {"ollama": LOCAL_ENDPOINT}
+    from mailmgr.core.llm.defaults import default_endpoints
+
+    # 기본 연결은 설정 파일에 같은 이름의 연결이 있으면 그것으로 바뀐다.
+    endpoints = {"ollama": LOCAL_ENDPOINT, **{ep.name: ep for ep in default_endpoints()}}
     for row in config.get("llm.endpoints", []):
         endpoints[row["name"]] = Endpoint(
             row["name"],
@@ -543,7 +550,9 @@ def list_models(config: ConfigStore) -> list[ModelEntry]:
     rows = config.get("llm.models", [])
     pairs = {(r["endpoint"], r["model"]): r for r in rows}
     next_id = max((r["id"] for r in rows), default=0) + 1
-    for pair in sorted(used):
+    # 아직 저장하지 않은 단계 모델의 임시 ID는 sync_stage_models가 저장할 순서(단계 순서)로 매긴다.
+    # 정렬 순서로 매기면 저장 뒤 ID가 바뀌어 화면이 다른 항목을 지울 수 있다.
+    for pair in used:
         if pair not in pairs:
             pairs[pair] = dict(id=next_id, endpoint=pair[0], model=pair[1])
             next_id += 1

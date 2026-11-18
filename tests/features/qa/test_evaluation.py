@@ -17,6 +17,12 @@ from .conftest import add_mail
 from .fakes import setup, tool
 
 
+@pytest.fixture(autouse=True)
+def judge_one_at_a_time(monkeypatch):
+    """이 파일의 가짜 채점은 부른 순서대로 판정을 돌려준다. 동시 채점은 test_judge_fallback.py가 본다."""
+    monkeypatch.setattr(evaluation, "JUDGE_CONCURRENCY", 1)
+
+
 def result(text="답 [1](#cite-1)", ids=(1,), outcome="answered", research=0):
     answer = Answer(text, tuple(Citation(i + 1, "mail", mid) for i, mid in enumerate(ids)), ids, outcome, 0)
     return RunResult(answer, Ledger(), {}, 2, 4, research)
