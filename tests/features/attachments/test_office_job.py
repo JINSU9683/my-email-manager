@@ -200,6 +200,7 @@ def test_office_done_emits_event_and_deletes_original(tmp_path: Path) -> None:
     store.close()
 
 
+@pytest.mark.slow
 def test_failure_is_sanitized_isolated_and_retryable(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     add_attachment(store)

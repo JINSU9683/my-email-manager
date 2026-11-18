@@ -52,7 +52,9 @@ from mailmgr.features.search.service import (
 RewriteCall = Callable[[str, date], str]
 
 
-def _bounded(call: Callable[[], str], seconds: float, check_cancel: Callable[[], None]) -> str:
+def _bounded(
+    call: Callable[[], str], seconds: float, check_cancel: Callable[[], None], clock: Callable[[], float]
+) -> str:
     # 호출자는 자기 연결을 연다. 요청 연결을 시간 초과 뒤의 스레드에 넘기지 않는다.
     future: Future[str] = Future()
 
@@ -63,10 +65,10 @@ def _bounded(call: Callable[[], str], seconds: float, check_cancel: Callable[[],
             future.set_exception(exc)
 
     Thread(target=run, name="mailmgr-query-rewrite", daemon=True).start()
-    deadline = perf_counter() + seconds
+    deadline = clock() + seconds
     while True:
         check_cancel()
-        remaining = deadline - perf_counter()
+        remaining = deadline - clock()
         if remaining <= 0:
             raise TimeoutError()
         try:
@@ -119,10 +121,12 @@ class SearchService:
         tokenizer: Tokenizer | None = None,
         tuning: SearchTuning = TUNING,
         today: Callable[[], date] = date.today,
+        rewrite_clock: Callable[[], float] = perf_counter,
     ) -> None:
         self.embedding, self.rewrite_call, self.reranker = embedding, rewrite_call, reranker
         self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
         self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
+        self._rewrite_clock = rewrite_clock
 
     def search(
         self,
@@ -189,7 +193,12 @@ class SearchService:
         elif rewrite and self.rewrite_call is not None:
             try:
                 today = self.today()
-                raw = _bounded(lambda: self.rewrite_call(question, today), self.tuning.rewrite_timeout, check)  # type: ignore[misc]
+                raw = _bounded(
+                    lambda: self.rewrite_call(question, today),  # type: ignore[misc]
+                    self.tuning.rewrite_timeout,
+                    check,
+                    self._rewrite_clock,
+                )
                 transformed = parse_rewrite(raw, question, today=today)
                 if transformed == Rewrite(question):
                     skipped["rewrite"] = "질의 변환 생략: 유효한 변환 없음"

@@ -47,6 +47,7 @@ def snapshot(store: Store) -> list[tuple[object, ...]]:
     ]
 
 
+@pytest.mark.timing
 def test_pause_request_stops_within_one_embedding_slice_and_resume_matches_uninterrupted_run(
     store: Store, tmp_path: Path
 ) -> None:
@@ -136,6 +137,7 @@ class SlowLoadingEmbedding(FakeEmbedding):
 STOP_LIMIT_SECONDS = 1.0
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("phase", ["tokenizer", "weights"])
 def test_pause_during_model_loading_stops_quickly_and_resume_reuses_loaded_model(
     store: Store, phase: str

@@ -173,6 +173,7 @@ def test_legacy_export_keeps_korean_endpoint_name(tmp_path: Path) -> None:
     db.close()
 
 
+@pytest.mark.timing
 def test_settings_saves_ignore_mail_write_transaction(tmp_path: Path) -> None:
     from time import monotonic
 

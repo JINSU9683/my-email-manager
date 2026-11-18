@@ -46,6 +46,7 @@ dev = [
     "import-linter>=2.1",
     "mypy>=1.13",
     "pytest>=8.3",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.8",
     "types-pywin32>=308",
 ]
@@ -82,7 +83,11 @@ packages = ["mailmgr"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = '-q --strict-markers -n auto -m "not slow and not timing"'
+markers = [
+    "slow: 직렬 실측에서 3초를 넘겼거나 같은 고비용 준비를 쓰는 시험",
+    "timing: 벽시계 응답 시간과 처리 시간을 검증하는 시험",
+]
 
 [tool.importlinter]
 root_package = "mailmgr"

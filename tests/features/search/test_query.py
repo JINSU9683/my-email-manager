@@ -4,6 +4,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date
+from itertools import count
 from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter
@@ -186,7 +187,12 @@ def test_timeout_and_failed_rewrite_fall_back(store: Store) -> None:
         finish.wait(1)
         return "{}"
 
-    service = SearchService(fake, rewrite_call=blocked, tuning=replace(TUNING, rewrite_timeout=0.01))
+    service = SearchService(
+        fake,
+        rewrite_call=blocked,
+        tuning=replace(TUNING, rewrite_timeout=0.01),
+        rewrite_clock=count(step=0.01).__next__,
+    )
     try:
         result = service.search(store.writer, "예산", mode="keyword", rerank=False)
         assert set(result["mail_ids"]) == {1, 2}
@@ -195,6 +201,7 @@ def test_timeout_and_failed_rewrite_fall_back(store: Store) -> None:
         finish.set()
 
 
+@pytest.mark.timing
 def test_rate_limited_runtime_rewrite_skips_immediately_preserving_first_results(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

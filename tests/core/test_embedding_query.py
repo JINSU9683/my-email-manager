@@ -87,6 +87,7 @@ def test_model_switch_clears_cpu_copy_and_tokenizer(monkeypatch: pytest.MonkeyPa
     assert model.model_name == "different" and model._cpu_model is None and model._tokenizer is None
 
 
+@pytest.mark.timing
 def test_query_uses_warm_cpu_copy_during_background_inference() -> None:
     model = LocalEmbedding()
     model._cpu_model = FakeModel()  # type: ignore[assignment]

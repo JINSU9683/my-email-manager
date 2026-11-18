@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from mailmgr.app.assembly import MIGRATIONS
@@ -265,6 +266,7 @@ def test_reapply_checkpoint_survives_job_restart(store: Store) -> None:
     ]
 
 
+@pytest.mark.slow
 def test_sample_rule_counts_and_state_equivalence(sample_store: Store) -> None:
     """가짜 분류기를 동일하게 써서 규칙 도입 전후의 호출·상태를 비교한다."""
     from time import perf_counter

@@ -8,6 +8,7 @@ import pytest
 from mailmgr.features.search.adapters.reranker import LocalReranker, RerankerUnavailable
 
 
+@pytest.mark.slow
 def test_qwen_yes_no_scoring_uses_chat_suffix_and_last_token(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
@@ -37,6 +38,7 @@ def test_qwen_yes_no_scoring_uses_chat_suffix_and_last_token(monkeypatch: pytest
     assert "<think>\n\n</think>" in prompts[-1]
 
 
+@pytest.mark.slow
 def test_uncached_reranker_does_not_download(monkeypatch: pytest.MonkeyPatch) -> None:
     import huggingface_hub
 

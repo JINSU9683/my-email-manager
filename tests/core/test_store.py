@@ -104,6 +104,7 @@ def _busy_loader(tmp_path: Path, stop: threading.Event, batches: list[int], hold
         s.close()
 
 
+@pytest.mark.timing
 def test_request_write_is_not_starved_by_back_to_back_background_batches(
     store: Store, tmp_path: Path
 ) -> None:
@@ -169,6 +170,7 @@ def test_background_waits_for_request_write_then_continues(store: Store, tmp_pat
     assert order == ["request", "loader"]
 
 
+@pytest.mark.timing
 def test_request_write_gives_up_like_sqlite_when_background_holds_too_long(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

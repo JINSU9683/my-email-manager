@@ -433,6 +433,7 @@ def test_old_wave_promotes_recent_mail_only_after_human_reply(
     store.close()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "embedding",
     [

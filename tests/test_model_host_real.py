@@ -16,6 +16,7 @@ from mailmgr.app.model_host import ModelHost, RemoteEmbedding, RemoteTokenizer
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_EMBED") != "1", reason="선택 실제 모델 시험")
 
 
+@pytest.mark.timing
 def test_real_gpu_unload_collects_cycles_without_restart(tmp_path: Path) -> None:
     import torch
 

@@ -67,6 +67,7 @@ def test_second_start_raises_busy_and_progress_visible(qa_store):
         runner.close()
 
 
+@pytest.mark.timing
 def test_stop_marks_stopped_and_discards_late_result(qa_store, monkeypatch):
     from mailmgr.features.qa import trace
 

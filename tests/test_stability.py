@@ -20,6 +20,7 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import Store
 
 
+@pytest.mark.timing
 def test_activity_pause_resume_and_manual_pause(tmp_path: Path) -> None:
     now = [100.0]
     store = open_store(tmp_path)
@@ -78,6 +79,7 @@ def test_activity_paths_exclude_polling(tmp_path: Path, monkeypatch: pytest.Monk
         assert client.post("/api/builds/resume-now").status_code == 200
 
 
+@pytest.mark.timing
 def test_mailbox_and_viewer_remain_responsive_during_build(tmp_path: Path) -> None:
     entered = threading.Event()
     release = threading.Event()
@@ -115,6 +117,7 @@ def test_mailbox_and_viewer_remain_responsive_during_build(tmp_path: Path) -> No
             release.set()
 
 
+@pytest.mark.timing
 def test_reader_is_not_blocked_by_uncommitted_writer(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     with store.batch() as writer:
@@ -136,15 +139,20 @@ def test_reader_is_not_blocked_by_uncommitted_writer(tmp_path: Path) -> None:
     store.close()
 
 
-def test_server_log_records_slow_requests_and_safe_exceptions(tmp_path: Path) -> None:
+def test_server_log_records_slow_requests_and_safe_exceptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mailmgr.app import observability
+
+    now = 0.0
+    monkeypatch.setattr(observability, "perf_counter", lambda: now)
     settings = Settings(data_dir=tmp_path, web_dist=tmp_path / "none")
     app = create_app(settings)
 
     @app.get("/slow/{private}")
     async def slow(private: str) -> dict[str, bool]:
-        import asyncio
-
-        await asyncio.sleep(1.05)
+        nonlocal now
+        now += 1.05
         return {"ok": True}
 
     @app.get("/broken")
@@ -161,6 +169,7 @@ def test_server_log_records_slow_requests_and_safe_exceptions(tmp_path: Path) ->
     assert "private-mail" not in output and "api-key-secret" not in output
 
 
+@pytest.mark.timing
 def test_slow_viewer_parsing_does_not_block_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from mailmgr.features.ingestion.read import MailReader
 

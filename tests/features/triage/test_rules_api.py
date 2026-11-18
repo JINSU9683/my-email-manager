@@ -87,6 +87,7 @@ def test_toast_escapes_text_and_uses_powershell() -> None:
     assert seen[0][0] == "powershell.exe" and "-EncodedCommand" in seen[0]
 
 
+@pytest.mark.slow
 def test_decision_and_exclusion_api(sample_store: Store, tmp_path: Path) -> None:
     _triage(sample_store, FakeLlm({NEWSLETTER: ("excluded", 0.3)}))
     data = sample_store.data_dir
