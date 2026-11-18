@@ -26,7 +26,7 @@ status: active
 - **명령.**
   - 빠른 시험(기본, 고칠 때마다·워커 작업 중): `uv run pytest`. 병렬(`-n auto`)로 돌고 `slow`·`timing`을 뺀다.
   - 병합 전 전체: 빠른 시험 + `uv run pytest -m "slow and not timing"` + `uv run pytest -m timing -n 0`(직렬).
-  - 한 파일·한 시험을 표시와 상관없이 돌릴 때: `uv run pytest -m "" 경로`(뒤에 준 `-m`이 기본값을 덮는다).
+  - 한 파일·한 시험을 표시와 상관없이 돌릴 때: `uv run pytest -m "slow or not slow" 경로`(뒤에 준 `-m`이 기본값을 덮는다). `-m ""`는 Windows PowerShell 5.1이 빈 인자를 버려 실패하므로 쓰지 않는다.
   - 옵트인 시험은 지금처럼 환경 변수로만 돈다.
   - 병렬 시작 비용(작업 프로세스마다 모듈 적재)이 한 파일 실행을 크게 늦추면(약 5초 넘게) `-n auto`를 기본 `addopts`에 두지 않고 빠른 시험 명령에만 붙인다. W1이 실측해 정한다.
 - **병렬 실행은 `pytest-xdist`(dev 의존성, `uv.lock` 고정)로 한다.** 시험끼리 같은 파일·폴더·포트·전역 상태를 쓰면 고친다. 병렬로 흔들리는 시험을 `-n 0`으로 돌리는 표시로 숨기지 않는다. 고칠 수 없으면 이유를 진행 기록에 적는다.
