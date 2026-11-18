@@ -89,15 +89,15 @@ def _nouns(text: str) -> set[str]:
 
 
 def matched_pairs(gold: Sequence[Row], got: Sequence[Row]) -> list[tuple[int, int]]:
-    """같은 근거 메일 + NNG/NNP 집합 Jaccard >= 0.3의 최대 일대일 맞춤."""
+    """한 카드의 한 종류 항목을 NNG/NNP 집합 Jaccard >= 0.3으로 최대 일대일 맞춤한다."""
     left, right = [_nouns(r["text"]) for r in gold], [_nouns(r["text"]) for r in got]
     edges: list[list[int]] = []
-    for i, row in enumerate(gold):
+    for gold_nouns in left:
         candidates = []
-        for j, other in enumerate(got):
-            union = left[i] | right[j]
-            overlap = len(left[i] & right[j]) / len(union) if union else 0.0
-            if row["message_id"] == other["message_id"] and overlap >= 0.3:
+        for j, got_nouns in enumerate(right):
+            union = gold_nouns | got_nouns
+            overlap = len(gold_nouns & got_nouns) / len(union) if union else 0.0
+            if overlap >= 0.3:
                 candidates.append((j, overlap))
         edges.append([j for j, _ in sorted(candidates, key=lambda pair: -pair[1])])
     matches: dict[int, int] = {}
@@ -255,7 +255,7 @@ def evaluate_cards(
     questions: Sequence[Row],
     adjustments: Row | None = None,
 ) -> dict[str, Any]:
-    """모든 정답을 분모에 남긴다. 누락·실패 카드는 빈 출력/불명으로 채점한다."""
+    """저장소 스레드 입력 안의 정답을 센다. 누락·실패 카드는 빈 출력/불명으로 채점한다."""
     if not gold.states.keys() <= threads.keys():
         raise ValueError("mapping_incomplete")
     cards = stored_cards(conn)
@@ -269,18 +269,30 @@ def evaluate_cards(
         if not isinstance(values, dict) or set(values) - gold_threads:
             raise ValueError("adjustment_invalid")
     totals = {kind: [0, 0, 0] for kind in ("decision", "change", "action")}
+    excluded = dict.fromkeys((*totals, "roles"), 0)
     adjusted = {"decision": 0, "change": 0}
     role_right = role_total = action_right = action_total = 0
     for expected in gold.cards:
-        card = done.get(threads[expected["thread"]], {"mails": [], "items": []})
+        thread_id = threads[expected["thread"]]
+        members = {
+            mail_id
+            for (mail_id,) in conn.execute(
+                "SELECT mail_id FROM thread_member WHERE thread_id=?", (thread_id,)
+            )
+        }
+        card = done.get(thread_id, {"mails": [], "items": []})
         roles = {row["mail_id"]: row["role"] for row in card["mails"]}
         for mid, role in expected["roles"].items():
-            role_right += roles.get(mapping[mid]) == role
+            mail_id = mapping.get(mid)
+            if mail_id not in members:
+                excluded["roles"] += 1
+                continue
+            role_right += roles.get(mail_id) == role
             role_total += 1
         for kind in totals:
-            gold_items = [
-                row | {"message_id": mapping[row["message_id"]]} for row in expected[ITEM_KEYS[kind]]
-            ]
+            expected_items = expected[ITEM_KEYS[kind]]
+            gold_items = [row for row in expected_items if mapping.get(row["message_id"]) in members]
+            excluded[kind] += len(expected_items) - len(gold_items)
             got_items = [row for row in card["items"] if row["kind"] == kind]
             pairs = matched_pairs(gold_items, got_items)
             matched = len(pairs)
@@ -327,6 +339,7 @@ def evaluate_cards(
             gold.states, {key: done[tid]["state"] for key, tid in threads.items() if tid in done}
         ),
         "role_accuracy": _ratio(role_right, role_total),
+        "excluded": excluded,
         "card_answer_coverage": coverage | {"citable_without_results": without["citable"]},
         "seconds": seconds,
     }
