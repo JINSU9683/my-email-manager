@@ -121,3 +121,13 @@ END;
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=5,
+        sql="""
+ALTER TABLE file_relation ADD COLUMN method TEXT NOT NULL DEFAULT 'llm' CHECK (method IN ('llm', 'rule'));
+""",
+    )
+)

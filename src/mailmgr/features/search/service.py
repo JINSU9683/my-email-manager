@@ -309,7 +309,7 @@ def _mail_raw_hash(
     relations = [
         str(r[0])
         for r in conn.execute(
-            "SELECT relation FROM file_relation WHERE mail_id=? AND status='done'"
+            "SELECT relation FROM file_relation WHERE mail_id=? AND status='done' AND method='llm'"
             " ORDER BY CASE kind WHEN 'image' THEN 0 ELSE 1 END, seq",
             (mid,),
         )
@@ -375,7 +375,7 @@ def _mail_source(
     relations = [
         str(r[0])
         for r in conn.execute(
-            "SELECT relation FROM file_relation WHERE mail_id=? AND status='done'"
+            "SELECT relation FROM file_relation WHERE mail_id=? AND status='done' AND method='llm'"
             " ORDER BY CASE kind WHEN 'image' THEN 0 ELSE 1 END, seq",
             (mid,),
         )

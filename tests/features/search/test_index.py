@@ -203,7 +203,8 @@ def test_body_summary_relation_and_attachment_changes_rebuild(store: Store) -> N
             " VALUES (1,'done','예산 검토 요약','body','hash')"
         )
         c.execute(
-            "INSERT INTO file_relation VALUES (1,?,'attachment',1,'검토를 뒷받침하는 문서','done')",
+            "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status)"
+            " VALUES (1,?,'attachment',1,'검토를 뒷받침하는 문서','done')",
             ("a" * 64,),
         )
     run_index(runner)
@@ -224,6 +225,32 @@ def test_body_summary_relation_and_attachment_changes_rebuild(store: Store) -> N
     before = len(fake.calls)
     run_index(runner)
     assert len(fake.calls) == before + 1
+
+
+def test_rule_relation_is_not_in_index_header(store: Store) -> None:
+    with store.batch() as c:
+        add_mail(c, 1)
+        c.execute(
+            "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status,method)"
+            " VALUES (1,?,'attachment',1,'측정 결과의 세부 수치','done','llm'),"
+            " (1,?,'image',0,'인용 부분에 다시 실린 이미지','done','rule')",
+            ("a" * 64, "b" * 64),
+        )
+    fake = FakeEmbedding()
+    runner, _ = indexer(store, fake)
+    run_index(runner)
+    assert len(fake.chunk_texts()) == 1
+    assert "측정 결과의 세부 수치" in fake.chunk_texts()[0]
+    assert "인용 부분에 다시 실린 이미지" not in fake.chunk_texts()[0]
+    old_hash = c.execute("SELECT raw_input_hash FROM index_source WHERE owner_kind='mail'").fetchone()[0]
+
+    with store.batch() as c:
+        c.execute("DELETE FROM file_relation WHERE method='rule'")
+    run_index(runner)
+    assert len(fake.chunk_texts()) == 1
+    assert (
+        c.execute("SELECT raw_input_hash FROM index_source WHERE owner_kind='mail'").fetchone()[0] == old_hash
+    )
 
 
 def test_model_and_dimension_fixed_atomically(store: Store) -> None:

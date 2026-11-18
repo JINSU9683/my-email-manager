@@ -5,6 +5,27 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.okf import InterpretationWriter
 
 
+def test_migration_keeps_existing_rows_and_defaults_method_llm(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    try:
+        store.migrate([m for m in MIGRATIONS if m.namespace != "interpretation" or m.version <= 4])
+        with store.batch() as c:
+            c.execute("INSERT INTO mail(id,created_at) VALUES (1,'2026-01-01')")
+            c.execute(
+                "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status)"
+                " VALUES (1,?,'attachment',1,'정기 점검에 필요한 세부 수치','done')",
+                ("b" * 64,),
+            )
+        assert store.migrate(MIGRATIONS) == [("interpretation", 5)]
+        assert tuple(
+            c.execute(
+                "SELECT mail_id,blob_hash,kind,seq,relation,status,method FROM file_relation"
+            ).fetchone()
+        ) == (1, "b" * 64, "attachment", 1, "정기 점검에 필요한 세부 수치", "done", "llm")
+    finally:
+        store.close()
+
+
 def test_thread_event_has_no_mail_id_and_does_not_reindex_mails(tmp_path: Path) -> None:
     from mailmgr.core import events
 
