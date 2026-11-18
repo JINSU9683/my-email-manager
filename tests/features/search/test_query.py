@@ -10,6 +10,7 @@ from time import perf_counter
 
 import pytest
 
+from mailmgr.core.embedding import EmbeddingNotReady
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.store import Store
 from mailmgr.features.search.domain.query import TUNING
@@ -110,7 +111,7 @@ def test_thread_candidates_respect_filters_and_excluded_mails(store: Store) -> N
     assert len(service.search(store.writer, "프로젝트", mode="vector")["threads"]) == 5
 
 
-def test_keyword_only_search_has_no_thread_candidates(store: Store) -> None:
+def test_keyword_only_search_has_no_thread_candidates(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = populated(store)
     with store.batch() as conn:
         add_card(conn, 10, (1,))
@@ -121,6 +122,15 @@ def test_keyword_only_search_has_no_thread_candidates(store: Store) -> None:
     result = service.search(store.writer, "가나다라마바합성", mode="keyword")
     assert result["mail_ids"] == result["threads"] == []
     assert fake.calls == []
+
+    def unavailable(_query: str) -> list[float]:
+        raise EmbeddingNotReady()
+
+    monkeypatch.setattr(fake, "encode_query", unavailable)
+    fallback = service.search(store.writer, "예산", mode="hybrid", rewrite=False)
+    assert fallback["threads"] == []
+    assert fallback["mail_ids"] == [1, 2]
+    assert "vector" in fallback["skipped"]
 
 
 def test_filters_people_dates_and_unknown_chips(store: Store) -> None:

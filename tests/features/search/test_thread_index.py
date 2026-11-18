@@ -30,7 +30,8 @@ def add_card(
             "INSERT INTO thread_member(mail_id,thread_id,link_basis) VALUES (?,?,'root')", (mid, tid)
         )
         conn.execute(
-            "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash) VALUES (?,?,?,'reply','hash')",
+            "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+            " VALUES (?,?,?,'reply','hash')",
             (tid, mid, f"합성 메일 {mid} 기록"),
         )
 
@@ -51,7 +52,9 @@ def test_thread_vector_text_order_and_cut_from_oldest_lines_at_500_tokens() -> N
     assert count(thread_vector_text("말 " * 510, "요약", [], count)) <= 500
 
 
-def test_sync_embeds_only_changed_cards_and_removes_gone_ones(store: Store) -> None:
+def test_sync_embeds_only_changed_cards_and_removes_gone_ones(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with store.batch() as conn:
         for mid in (1, 2, 3, 4):
             add_mail(conn, mid)
@@ -65,7 +68,7 @@ def test_sync_embeds_only_changed_cards_and_removes_gone_ones(store: Store) -> N
             " VALUES (10,1,'decision','색인에서 뺄 결정',1,'지어낸 근거')"
         )
     fake = FakeEmbedding()
-    runner, _ = indexer(store, fake, batch_size=2)
+    runner, job = indexer(store, fake, batch_size=2)
     run_index(runner)
     original = "합성 검토 10\n시험 승인 요약\n합성 메일 2 기록\n합성 메일 1 기록"
     assert any(original in call for call in fake.calls)
@@ -93,6 +96,22 @@ def test_sync_embeds_only_changed_cards_and_removes_gone_ones(store: Store) -> N
     assert rows[0][:3] == (10, hashlib.sha256(changed.encode()).hexdigest(), fake.model_name)
     assert rows[1] == unchanged
     assert store.writer.execute("SELECT embedding FROM thread_vec WHERE thread_id=30").fetchone()[0] == vector
+
+    fake.calls.clear()
+    store.writer.execute("UPDATE thread_card SET summary='새 시험 승인' WHERE thread_id=10")
+    prepare = job.prepare_batch
+
+    def prepare_then_update(ctx: BatchContext, cursor: object) -> None:
+        prepare(ctx, cursor)
+        store.writer.execute("UPDATE thread_card SET summary='다른 시험 승인' WHERE thread_id=30")
+        monkeypatch.setattr(job, "prepare_batch", prepare)
+
+    monkeypatch.setattr(job, "prepare_batch", prepare_then_update)
+    run_index(runner)
+    assert fake.calls == [
+        [changed.replace("시험 승인 요약", "새 시험 승인")],
+        ["합성 검토 30\n다른 시험 승인\n합성 메일 4 기록"],
+    ]
 
 
 def test_rule_and_failed_cards_are_not_indexed(store: Store) -> None:

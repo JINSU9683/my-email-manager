@@ -175,6 +175,7 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
             ("search", 6),
             ("search", 7),
             ("search", 8),
+            ("search", 9),
         ]
         assert matches(store, 'grams : "절연 연저 저항"') == []
         fake.calls.clear()

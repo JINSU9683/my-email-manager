@@ -134,4 +134,18 @@ CREATE VIRTUAL TABLE filename_vec USING vec0(
         8,
         "ALTER TABLE search_eval_run ADD COLUMN extra TEXT NOT NULL DEFAULT '{}';",
     ),
+    Migration(
+        "search",
+        9,
+        """
+CREATE TABLE thread_index (
+ thread_id INTEGER PRIMARY KEY,
+ input_hash TEXT NOT NULL, embed_model TEXT NOT NULL, indexed_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE thread_vec USING vec0(
+ thread_id INTEGER PRIMARY KEY,
+ embedding float[1024] distance_metric=cosine
+);
+""",
+    ),
 ]
