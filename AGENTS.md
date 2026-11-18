@@ -39,7 +39,7 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 - 답변 평가: `uv run mailmgr qa eval [--data-dir 폴더] [--qa-file 문항.json] [--followups 이어묻기.json] [--sample N --seed 1] [--report 보고서.jsonl --resume]` (문항 파일을 생략하면 검색 평가 세트를 쓴다)
 - 설정 폴더: 기본 `%APPDATA%\MailManager\config`, `MAILMGR_CONFIG_DIR` 또는 공통 `--config-dir`(`serve`·`run`·`llm`·`notify`·`debug`·`repair`)로 변경한다.
 - 화면 개발: `uv run mailmgr serve --dev`와 `cd web && npm run dev`를 함께 띄우고 http://127.0.0.1:5173
-- 테스트: `uv run pytest` (실제 Outlook 시험은 사본 PST만 붙이며 `MAILMGR_TEST_OUTLOOK=1`, 로컬 LLM 시험(등재 판정·이미지 텍스트화·첨부 요약)은 `MAILMGR_TEST_LLM=1`, 실제 임베딩 모델 시험은 `MAILMGR_TEST_EMBED=1`, 실제 작업 스케줄러 시험(시험 전용 이름)은 `MAILMGR_TEST_SCHEDULER=1`일 때만 돈다)
+- 테스트: 고칠 때마다 `uv run pytest`(병렬, `slow`·`timing` 제외). 병합 전에는 더해서 `uv run pytest -m "slow and not timing"`과 `uv run pytest -m timing -n 0`(직렬). 한 파일을 표시와 상관없이 돌릴 때는 `uv run pytest -m "" 경로` ([시험 단계](docs/exec-plans/2026-11-18-test-tiers.md)). 옵트인: 실제 Outlook 시험은 사본 PST만 붙이며 `MAILMGR_TEST_OUTLOOK=1`, 로컬 LLM 시험(등재 판정·이미지 텍스트화·첨부 요약)은 `MAILMGR_TEST_LLM=1`, 실제 임베딩 모델 시험은 `MAILMGR_TEST_EMBED=1`, 실제 작업 스케줄러 시험(시험 전용 이름)은 `MAILMGR_TEST_SCHEDULER=1`일 때만 돈다)
 - lint: `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `cd web && npm run lint`
 - type-check: `uv run mypy`, `cd web && npm run typecheck`
 - 화면 빌드: `cd web && npm run build`

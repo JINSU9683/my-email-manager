@@ -120,15 +120,22 @@ def test_connection_reply_redacts_secret_before_truncation(tmp_path: Path) -> No
     assert ok and "private-key" not in detail
 
 
-def test_codex_company_mail_uses_selected_connection(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    save_endpoint(
-        default_config_store(),
-        replace(LOCAL, name="bad-codex", kind=EndpointKind.CODEX_EXEC, base_url="codex"),
-    )
-    save_stage(default_config_store(), StageConfig("bad", "bad-codex", "fake"))
+@pytest.mark.parametrize(
+    ("kind", "base_url"),
+    [(EndpointKind.CODEX_EXEC, "codex"), (EndpointKind.GEMINI, None)],
+    ids=["codex", "gemini"],
+)
+def test_company_mail_uses_selected_connection(
+    conn: sqlite3.Connection, tmp_path: Path, kind: EndpointKind, base_url: str | None
+) -> None:
+    endpoint = replace(LOCAL, name=f"selected-{kind.value}", kind=kind)
+    if base_url is not None:
+        endpoint = replace(endpoint, base_url=base_url)
+    save_endpoint(default_config_store(), endpoint)
+    save_stage(default_config_store(), StageConfig("selected", endpoint.name, "fake"))
     recorder = Recorder()
     gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
-    result = gateway.invoke(conn, "bad", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
+    result = gateway.invoke(conn, "selected", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
     assert result.status == "done" and len(recorder.calls) == 1
 
 
@@ -565,16 +572,6 @@ def test_http_status_reads_google_error_code_and_cause() -> None:
     except Wrapped as wrapped:
         assert http_status(wrapped) == 429
     assert http_status(ValueError("x")) is None
-
-
-def test_gemini_company_mail_uses_selected_connection(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    endpoint = replace(LOCAL, name="gemini", kind=EndpointKind("gemini"))
-    save_endpoint(default_config_store(), endpoint)
-    save_stage(default_config_store(), StageConfig("gemini_test", "gemini", "gemini-test"))
-    recorder = Recorder()
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
-    result = gateway.invoke(conn, "gemini_test", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
-    assert result.status == "done" and len(recorder.calls) == 1
 
 
 def test_gemini_model_listing_uses_authenticated_openai_api(monkeypatch: pytest.MonkeyPatch) -> None:
