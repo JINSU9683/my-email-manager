@@ -844,7 +844,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 ## T14. 2b: 스레드 계층 색인과 스레드 후보
 
-선행: T12 통과. 설계: [2b: 카드 반영](../design-docs/ingest-structuring-design.md#2b-카드-반영)의 스레드 계층 색인.
+선행: T12(2026-11-18 사용자 결정: 카드는 더하기만, 안내 몫만 색인). 설계: [2b: 카드 반영](../design-docs/ingest-structuring-design.md#2b-카드-반영)의 스레드 계층 색인, [검색 색인 생성](../design-docs/search-index-design.md#스레드-계층-색인-p3-2b).
 
 **파일**: 만듦 `src/mailmgr/features/search/domain/threads.py`, `tests/features/search/test_thread_index.py`. 고침 `src/mailmgr/features/search/schema.py`(검색 마이그레이션 9), `service.py`, `query.py`, `evaluation.py`, `domain/query.py`, `tests/features/search/test_evaluation.py`·`test_query.py`.
 
@@ -1066,3 +1066,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-18: **메일별 한 줄 눈가림 결과**: 메일 요약이 낫다 19·같다 4·**카드 한 줄이 낫다 7**(같거나 낫다 11/30 = 37%, 기준 80%). 판정 이유의 사실 오류는 양쪽 4건씩. 한 줄이 진 이유는 여러 주제를 담은 보고·소식지에서 주요 항목이 통째로 빠짐, 확정·예정·보류 조건과 범위 누락, 수치·기준일 누락. 이긴 경우는 품번·변경 전후 날짜·사이클 같은 식별자를 남긴 짝. 안내 몫도 2b 관문(메일 요약을 카드 한 줄로 바꿈)을 통과하지 못했다.
 - 2026-11-18: **사용자 결정: 메일 요약 유지, 카드는 더하기만**. 메일 요약을 카드 한 줄로 바꾸지 않는다. 2b는 관계 문장 규칙(T13, 범위 축소)과 스레드 계층 색인(T14, 벡터 텍스트는 제목·카드 요약·메일별 한 줄)이다. 시간은 메일 해석 1,792초 + 카드 824초 = 2,616초(기준선 2,771초 안). 설계·T13·T14 반영. 카드 프롬프트는 전부 v3를 3회 측정 뒤 패키지에 넣는다.
 - 2026-11-18: **카드 프롬프트 v3 채택**(패키지 `thread_card.md`, 비교용 `poc/prompts/thread_card.basic.md`도 기본 v3로). 전부 v3 3회(data-base 사본, 102개, 최종 실패 0): 미결 13·11·13/13, 종결 오판 9·10·12/80, 결정 0.52/0.31·0.39/0.19·0.31/0.14, 변경 0.36/0.28·0.25/0.17·0.42/0.28, 액션 0.41/0.29·0.55/0.31·0.47/0.24, 근거 통과 0.62·0.62·0.56, 답의 재료(인용 가능) 0.267·0.274·0.269, 카드 호출 824·809·830초. 옛 프롬프트(v1, 새 규칙 재채점): 종결 오판 25/80, 결정 0/0, 근거 통과 0.54. 실험 몫(항목·상태)은 기준 미달 그대로이며 단계 3 전에 다시 잰다. 검증: 전체 pytest·ruff·format·lint-imports·mypy 통과, 옵트인 로컬 카드 시험 3개 통과(`MAILMGR_TEST_LLM=1`), `prompt_hashes.json` 갱신.
+- 2026-11-18: **T13·T14 작업 전 문서**: `attachments-design.md`(인용 이미지의 규칙 관계 문장), `data-model-design.md`(`file_relation.method`, `thread_index`·`thread_vec`, 색인 비우기 대상), `search-index-design.md`(스레드 계층 색인 절, 규칙 관계 문장은 머리말 제외), `search-design.md`(스레드 후보와 지표), `search-spec.md`(상위 계층의 스레드 요약이 카드 색인).

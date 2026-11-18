@@ -109,16 +109,18 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `thread_card` | interpretation | 스레드 카드(P3, 해석 마이그레이션 4) | `thread_id` PK → `thread` ON DELETE CASCADE, `status`(done·failed), `method`(llm·rule), `summary`, `state`(open·resolved·unknown), `state_mail_id`, `state_quote`, `input_hash`, `failed_hash`(다시 만들기에 실패한 입력의 지문), `format`, `mail_count`, `truncated`, `dropped`, `model`, `ai_run_id`, `created_at` |
 | `thread_card_mail` | interpretation | 카드의 메일별 한 줄 | `thread_id` → `thread_card` ON DELETE CASCADE, `mail_id`(메일 참조 없음: 삭제 이벤트 때 스레드를 찾으려고), `line`, `role`, `body_hash` |
 | `thread_card_item` | interpretation | 결정·변경·결과·액션 아이템 후보 | `thread_id` → `thread_card` ON DELETE CASCADE, `seq`, `kind`, `text`, `owner`, `due`, `mail_id`, `quote`(새 본문에서 확인된 근거 문장), `item_state`, `state_mail_id`, `state_quote` |
-| `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
+| `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed), `method`(llm·rule. 규칙은 인용 부분에만 있는 이미지, P3 해석 마이그레이션 5) |
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
 | `index_chunk` | search | 색인 단위(글 원문 없음, 위치만) | `owner_kind`, `owner_key`, `seq`, `part`(원천 칸), `start`, `end`(정리된 원천 글 안 위치), `token_count`, `embed_model` |
+| `thread_index` | search | 스레드 계층 색인 대상(P3 2b, 검색 마이그레이션 9) | `thread_id` PK, `input_hash`(벡터 텍스트의 SHA-256), `embed_model`, `indexed_at`. 글은 저장하지 않는다 |
+| `thread_vec` | search | 스레드 계층 벡터(sqlite-vec `vec0`) | `thread_id`, `embedding float[1024] cosine` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰, 원문 저장 안 함 `content=''`) | `rowid = fts_doc.docid`, `subject`, `body`, `attachments`, `grams`(제목·본문의 3글자 이상 한글 명사의 2글자 조각), `file_grams`(첨부에만 있는 명사의 조각) |
 | `search_keyword_rebuild` | search | 키워드 색인만 다시 채우라는 예약(행 하나). 다음 색인 실행 끝에 비운다 | `id = 1` |
 | `fts_doc` | search | 키워드 행과 메일 연결 | `docid`, `mail_id`, `live` |
 
 - 판정이 바뀌어도 이전 행을 지우지 않고 새 행을 더한다. 메일의 현재 상태는 아래 "현재 등재 상태" 뷰가 고른다.
-- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_source`, `index_chunk`, `chunk_vec`, `mail_fts`, `fts_doc`, `search_keyword_rebuild`만 비운다. 색인 표에는 글 원문을 두지 않는다(정본은 정규화층·AI층 표). 만드는 절차는 [검색 색인 생성](search-index-design.md)이다.
+- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_source`, `index_chunk`, `chunk_vec`, `mail_fts`, `fts_doc`, `search_keyword_rebuild`와 첨부 이름 색인 표, 스레드 계층 색인 표(`thread_index`, `thread_vec`)만 비운다. 색인 표에는 글 원문을 두지 않는다(정본은 정규화층·AI층 표). 만드는 절차는 [검색 색인 생성](search-index-design.md)이다.
 - 이미지 텍스트에는 모델이 끝까지 거부하거나("이미지가 없다") 빈 결과를 낸 경우를 `status`로 남긴다(PoC-6). 시도 횟수는 `attempts`.
 - AI층 표는 interpretation 모듈 것이다. 6단계에서 attachments가 갖던 `image_text`(크기·장식 포함)·`attachment_summary`는 계층 분리 마이그레이션에서 정규화층 `image`와 AI층 표로 나뉜다([ADR-0009](adr/0009-layered-mail-documents.md)).
 
