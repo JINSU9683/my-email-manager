@@ -17,6 +17,9 @@ from ..markdown_tables import tables
 from .conftest import GROUND_TRUTH
 from .ground_truth import check_ground_truth
 
+# 모든 시험이 공통 준비에서 합성 PST 전체를 적재한다.
+pytestmark = pytest.mark.slow
+
 
 def _q(store: Store, sql: str) -> int:
     return int(store.writer.execute(sql).fetchone()[0])

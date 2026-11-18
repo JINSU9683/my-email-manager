@@ -232,6 +232,7 @@ def test_turn_running_then_done_payload(api):
         assert client.get(f"/api/qa/conversations/{cid}").json()["turns"][0]["citations"] == turn["citations"]
 
 
+@pytest.mark.timing
 def test_stop_within_one_second_and_no_answer_saved(api):
     with api.connect() as (client, app):
         ids = ask(client)

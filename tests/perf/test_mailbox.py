@@ -12,6 +12,7 @@ from features.viewer.test_mailbox import add_mail, mailbox, page  # noqa: F401
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_SCALE") != "1", reason="대용량 측정 옵트인")
 
 
+@pytest.mark.timing
 def test_mailbox_50000(mailbox: tuple, tmp_path: Path) -> None:  # noqa: F811 - pytest 공유 fixture
     store, client = mailbox
     with store.batch() as conn:

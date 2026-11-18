@@ -162,6 +162,7 @@ def test_nameless_attachment_is_skipped() -> None:
     assert families([fact("a", ".pdf"), fact("b", ".pdf")]) == []
 
 
+@pytest.mark.timing
 def test_families_handles_30000_files_within_5_seconds() -> None:
     # 낱말이 겹쳐도 이름이 다른 29998개는 비교 후보가 아니다.
     files = [fact(str(i), f"별개{i}.docx", words="같은 낱말") for i in range(29998)]

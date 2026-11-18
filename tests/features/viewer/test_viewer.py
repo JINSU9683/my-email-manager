@@ -436,6 +436,7 @@ def test_direct_viewer_url_serves_built_spa(tmp_path: Path) -> None:
     assert client.get("/api/mails/no-such-id").status_code == 422
 
 
+@pytest.mark.slow
 def test_sample_copy_all_original_mails_render(tmp_path: Path) -> None:
     if not SAMPLE_PST.is_file():
         pytest.skip("샘플 배포본 없음")
@@ -463,6 +464,7 @@ def test_sample_copy_all_original_mails_render(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.timing
 def test_sample_copy_mailbox_and_viewer_under_active_build(tmp_path: Path) -> None:
     import threading
     import time

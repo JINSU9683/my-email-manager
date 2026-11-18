@@ -48,23 +48,26 @@ def test_ready_wait_extends_semantic_wait(
     assert result["mail_ids"] == [1]
 
 
-def test_search_tab_wait_unchanged(store: Store) -> None:
-    from mailmgr.core.embedding.readiness import query_readiness_remaining
+def test_search_tab_wait_unchanged(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mailmgr.core.embedding import readiness
 
     with store.batch() as conn:
         add_mail(conn, 1, body="프로젝트 예산 검토 결과와 일정을 확인하고 의견을 보내 주세요.")
     run_index(indexer(store, FakeEmbedding())[0])
+    monkeypatch.setattr(readiness, "monotonic", lambda: 100.0)
     waits = []
 
     class WarmingEmbedding(FakeEmbedding):
         def encode_query(self, text: str) -> list[float]:
-            waits.append(query_readiness_remaining())
+            waits.append(readiness.query_readiness_remaining())
             raise EmbeddingNotReady()
 
     result = SearchService(WarmingEmbedding()).search(store.writer, "예산", rewrite=False)
-    assert result["skipped"]["vector"] and 0 <= waits[0] <= 2
+    assert result["skipped"]["vector"] and waits == [2.0]
 
 
+@pytest.mark.slow
+@pytest.mark.timing
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("mode", ["hybrid", "vector"])
 def test_slow_kiwi_and_embedding_share_search_readiness_budget(

@@ -42,6 +42,7 @@ def test_concurrent_request_pairing(host: ModelHost) -> None:
     assert results == list(range(120))
 
 
+@pytest.mark.timing
 def test_dialogue_overtakes_two_second_ingest(host: ModelHost) -> None:
     _, slow = host.submit("sleep", 2, "ingest-result", lane="ingest")
     time.sleep(0.05)
@@ -74,6 +75,7 @@ def test_cancel_queued_ingest_does_not_execute_it(host: ModelHost) -> None:
     assert host.call("calls").count("echo") == 2  # fixture와 barrier만, 취소한 echo 없음
 
 
+@pytest.mark.timing
 def test_direct_job_call_checks_stop_without_an_outer_helper_thread(
     host: ModelHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -150,6 +152,8 @@ def test_process_loss_rolls_back_job_batch_without_counting_failure(host: ModelH
         store.close()
 
 
+@pytest.mark.slow
+@pytest.mark.timing
 def test_query_not_ready_is_bounded_and_lost_is_not_ready(tmp_path: Path) -> None:
     model = ModelHost(tmp_path, factory=FakeBackend, options={"warmup_delay": 4})
     try:
@@ -274,6 +278,7 @@ def suspend(pid: int) -> None:
         os.kill(pid, signal.SIGSTOP)
 
 
+@pytest.mark.timing
 def test_heartbeat_kills_unresponsive_child_and_restarts(tmp_path: Path) -> None:
     model = ModelHost(tmp_path, factory=FakeBackend, heartbeat_interval=0.1, unresponsive_seconds=5)
     try:
@@ -290,6 +295,7 @@ def test_heartbeat_kills_unresponsive_child_and_restarts(tmp_path: Path) -> None
         model.close()
 
 
+@pytest.mark.timing
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 작업 개체")
 def test_parent_force_exit_kills_child(tmp_path: Path) -> None:
     import win32api
@@ -315,6 +321,7 @@ def test_parent_force_exit_kills_child(tmp_path: Path) -> None:
             child.Close()
 
 
+@pytest.mark.slow
 def test_create_app_search_and_index_do_not_import_model_libraries(tmp_path: Path) -> None:
     result = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("model_host_support.py")), "server", str(tmp_path)],

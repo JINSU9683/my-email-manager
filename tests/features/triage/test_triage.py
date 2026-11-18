@@ -61,6 +61,7 @@ def _gt() -> dict[str, dict[str, object]]:
     }
 
 
+@pytest.mark.slow
 def test_rules_inheritance_and_llm_on_sample(sample_store: Store) -> None:
     llm = FakeLlm()
     _triage(sample_store, llm)
@@ -97,6 +98,7 @@ def test_rules_inheritance_and_llm_on_sample(sample_store: Store) -> None:
             assert all(state[str(m["internet_message_id"]).lower()] == "indexed" for m in msgs)
 
 
+@pytest.mark.slow
 def test_retriage_is_idempotent_and_calls_llm_once(sample_store: Store) -> None:
     _triage(sample_store, FakeLlm())
     results = _q(sample_store, "SELECT COUNT(*) FROM triage_result")[0][0]
@@ -108,6 +110,7 @@ def test_retriage_is_idempotent_and_calls_llm_once(sample_store: Store) -> None:
     assert _q(sample_store, "SELECT COUNT(*) FROM triage_result")[0][0] == results
 
 
+@pytest.mark.slow
 def test_sender_rule_decides_without_llm(sample_store: Store) -> None:
     from mailmgr.features.triage.user_rules import save_sender_rule
 
@@ -124,6 +127,7 @@ def test_sender_rule_decides_without_llm(sample_store: Store) -> None:
     assert states and all(r[0] == "excluded" for r in states)
 
 
+@pytest.mark.slow
 def test_daily_limit_and_expiry(sample_store: Store) -> None:
     _triage(sample_store, FakeLlm())
     # 보낸 사람 15명의 판단 요청을 만든다(기본값 기록 전용)
@@ -164,6 +168,7 @@ def test_daily_limit_and_expiry(sample_store: Store) -> None:
     assert mails and all(r[0] == "record_only" for r in mails)
 
 
+@pytest.mark.slow
 def test_unsure_exclusion_asks_and_answer_with_rule_survives_rebuild(sample_store: Store) -> None:
     _triage(sample_store, FakeLlm({NEWSLETTER: ("excluded", 0.3)}))  # 확신이 낮은 제외 후보는 묻는다
     req_rows = _q(sample_store, "SELECT * FROM decision_request")
@@ -201,6 +206,7 @@ def test_unsure_exclusion_asks_and_answer_with_rule_survives_rebuild(sample_stor
     assert all(current_state(sample_store.writer, i) == "excluded" for i in [*news, some])
 
 
+@pytest.mark.slow
 def test_exclusion_box_restore_rebuilds_markdown(sample_store: Store, tmp_path: Path) -> None:
     _triage(sample_store, FakeLlm())
     okf = tmp_path / "okf"
@@ -227,6 +233,7 @@ def test_exclusion_box_restore_rebuilds_markdown(sample_store: Store, tmp_path: 
     assert "triage: indexed" in next(okf.rglob(name)).read_text("utf-8")
 
 
+@pytest.mark.slow
 def test_llm_failure_defaults_to_indexed_and_retries(sample_store: Store) -> None:
     broken = FakeLlm(fail=True)
     runner = JobRunner(sample_store, {TRIAGE: TriageJob(broken)})
@@ -244,6 +251,7 @@ def test_llm_failure_defaults_to_indexed_and_retries(sample_store: Store) -> Non
     assert len(ok.calls) == failed
 
 
+@pytest.mark.slow
 def test_morning_notice_reports_auto_exclusions_once(sample_store: Store, tmp_path: Path) -> None:
     from mailmgr.app.assembly import notify_decisions
     from mailmgr.app.config import Settings

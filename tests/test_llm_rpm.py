@@ -116,6 +116,7 @@ def test_model_discovery_and_three_model_trials_obey_two_rpm(
         assert all(ep["name"] != "trial" for ep in client.get("/api/llm/endpoints").json()["items"])
 
 
+@pytest.mark.timing
 def test_trial_wait_status_and_stop_prevent_pending_or_later_send(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -153,6 +154,8 @@ def test_trial_wait_status_and_stop_prevent_pending_or_later_send(
     assert client.get("/api/llm/tests/stop-trial").json() == {"wait_seconds": None, "stopped": True}
 
 
+@pytest.mark.slow
+@pytest.mark.timing
 def test_background_build_wait_progress_pause_response_and_actual_stop(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path)
     config = default_config_store()

@@ -22,6 +22,7 @@ from mailmgr.features.ingestion.normalize import NormalizeJob
 from mailmgr.features.triage.service import TriageJob, set_override
 
 
+@pytest.mark.slow
 def test_triaged_thousand_first_two_hundred_are_searchable_then_resume_fixed_batch(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path)
     with closing(open_store(tmp_path)) as store:

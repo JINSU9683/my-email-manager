@@ -112,6 +112,7 @@ def test_lineage_finishes_in_one_batch_with_zero_remaining(tmp_path: Path) -> No
         assert (row["progress_done"], row["progress_total"]) == (0, 0)
 
 
+@pytest.mark.slow
 def test_recent_remaining_excludes_deferred_mails(tmp_path: Path) -> None:
     from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 

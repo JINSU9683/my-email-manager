@@ -311,6 +311,7 @@ def test_stop_withdrawal_continues_waiting() -> None:
     assert clock.now == 60
 
 
+@pytest.mark.timing
 def test_call_with_stop_propagates_progress_but_never_calls_owner_stop_in_helper(tmp_path: Path) -> None:
     owner = threading.get_ident()
     entered, request_stop, finished = threading.Event(), threading.Event(), threading.Event()
@@ -348,22 +349,48 @@ def test_call_with_stop_propagates_progress_but_never_calls_owner_stop_in_helper
 
 
 def test_atomic_concurrent_reservations() -> None:
-    limiter = RateLimiter(window=0.03)
+    workers = 12
+    window = 0.03
+    now = 0.0
+    waiting = 0
     key = ("config", "connection")
-    guard = threading.Lock()
+    phase = threading.Condition()
     sent: list[float] = []
 
-    def call(_: int) -> None:
+    def sleep(_: float) -> None:
+        nonlocal waiting
+        with phase:
+            tick = now
+            waiting += 1
+            phase.notify_all()
+            assert phase.wait_for(lambda: now != tick, timeout=5)
+
+    limiter = RateLimiter(window=window, clock=lambda: now, sleep=sleep)
+
+    def call() -> None:
         def send(remaining: float | None) -> None:
-            with guard:
-                sent.append(time.monotonic())
+            with phase:
+                sent.append(now)
+                phase.notify_all()
 
         limiter.call(key, 3, send)
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(call, range(12)))
+    def all_waiting_or_sent() -> bool:
+        return len(sent) + waiting == workers
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        calls = [pool.submit(call) for _ in range(workers)]
+        for wave in range(1, 5):
+            with phase:
+                # 보냈거나 대기에 들어간 호출을 모두 확인한 뒤 다음 창으로 간다.
+                assert phase.wait_for(all_waiting_or_sent, timeout=5)
+                assert len(sent) == 3 * wave
+                waiting = 0
+                now = wave * window
+                phase.notify_all()
+        for pending in calls:
+            pending.result()
     assert len(sent) == 12
-    # 보낸 시각은 예약 직후 스케줄링 오차가 있으므로 작은 여유만 둔다.
     assert all(sent[index + 3] - sent[index] >= 0.025 for index in range(9))
 
 

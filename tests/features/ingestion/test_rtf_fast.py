@@ -88,6 +88,7 @@ def test_body_uses_fast_path_with_same_html() -> None:
     assert body.html == _rtfde(rtf)
 
 
+@pytest.mark.timing
 def test_long_reply_chain_splits_in_linear_time() -> None:
     # 회신이 150번 이어진 긴 메일. 인용 표시마다 문서 전체를 복사하면 수십 초 걸렸다.
     block = (

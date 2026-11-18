@@ -421,6 +421,7 @@ def test_cli_invalid_resume_is_safe(eval_store, capsys):
     assert "Traceback" not in capsys.readouterr().err
 
 
+@pytest.mark.timing
 def test_eval_api_start_progress_stop(eval_store):
     entered, release = threading.Event(), threading.Event()
     deps = setup(

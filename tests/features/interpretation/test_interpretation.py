@@ -333,6 +333,7 @@ def _bytes(root: Path) -> dict[str, bytes]:
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+@pytest.mark.slow
 def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store: Store) -> None:
     fake = FakeModels()
     runner, root = pipeline(extracted_store, fake)
@@ -436,6 +437,7 @@ def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store:
             ), path
 
 
+@pytest.mark.slow
 def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> None:
     fake = FakeModels(vision="no image")
     with extracted_store.batch():
@@ -455,6 +457,7 @@ def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> Non
     assert job.pending(conn, 100)
 
 
+@pytest.mark.slow
 def test_failed_mail_is_not_selected_again(extracted_store: Store) -> None:
     fake = FakeModels(mail='{"summary":"' + "x" * 101 + '","relations":[]}')
     runner, _ = pipeline(extracted_store, fake)
@@ -467,6 +470,7 @@ def test_failed_mail_is_not_selected_again(extracted_store: Store) -> None:
     assert retry(conn, mail_ids=failed) == len(failed)
 
 
+@pytest.mark.slow
 def test_excluded_mail_not_processed(extracted_store: Store) -> None:
     fake = FakeModels()
     with extracted_store.batch():
@@ -481,6 +485,7 @@ def test_excluded_mail_not_processed(extracted_store: Store) -> None:
     assert not fake.calls
 
 
+@pytest.mark.slow
 def test_signature_and_input_change(extracted_store: Store) -> None:
     runner, root = pipeline(extracted_store, FakeModels())
     conn = extracted_store.writer

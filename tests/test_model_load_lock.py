@@ -85,6 +85,7 @@ def _second_loads(tmp_path: Path) -> dict[str, Callable[[], object]]:
     }
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("second", ["embedding_tokenizer", "search_preview_counter", "reranker"])
 def test_tokenizer_load_waits_while_another_thread_builds_the_model(
     recorder: Recorder, tmp_path: Path, second: str
