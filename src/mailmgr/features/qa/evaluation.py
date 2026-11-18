@@ -24,21 +24,28 @@ from mailmgr.features.qa.runner import error_code, tokens_of
 Judge = Callable[[str, Sequence[str], str], bool | None]
 """질문·정답 핵심 문자열·출처 링크를 뺀 답변을 받아 같은 뜻을 모두 담았는지 판정한다. 실패는 예외로 알린다."""
 
-JudgeBy = Literal["primary", "backup"]
+JudgeMode = Literal["local", "external"]
+JudgeBy = Literal["local", "external", "backup"]
 
 JUDGE_CONCURRENCY = 4
-"""채점 단계에서 동시에 부르는 채점 수. CLI 호출은 한 번에 수 초가 걸린다."""
+"""외부 채점에서 동시에 부르는 채점 수. CLI 호출은 한 번에 6~8초가 걸린다. 평소(로컬) 채점은 차례로 한다."""
 
 JUDGE_SWITCH_AFTER = 2
-"""기본 채점이 잇달아 이만큼 실패하면 남은 문항은 처음부터 대체 채점으로 부른다."""
+"""외부 기본 채점이 잇달아 이만큼 실패하면 남은 문항은 처음부터 대체 채점으로 부른다."""
 
 
 @dataclass(frozen=True)
 class Judges:
-    """기본 채점과 대체 채점. 기본이 실패한 문항만 대체로 다시 부른다."""
+    """채점 방식과 그 채점. 평소(`local`)는 기본 하나를 차례로, 외부(`external`)는 기본이 실패한 문항만
+    대체로 다시 부르고 `JUDGE_CONCURRENCY`개까지 동시에 부른다."""
 
     primary: Judge
     backup: Judge | None = None
+    mode: JudgeMode = "local"
+
+    @property
+    def concurrency(self) -> int:
+        return JUDGE_CONCURRENCY if self.mode == "external" else 1
 
 
 class _Fallback:
@@ -51,7 +58,7 @@ class _Fallback:
         self.switched = False
 
     def __call__(self, question: str, expected: Sequence[str], answer: str) -> tuple[bool, JudgeBy]:
-        backup = self.judges.backup
+        backup = self.judges.backup if self.judges.mode == "external" else None
         with self.lock:
             use_primary = backup is None or not self.switched
         if use_primary:
@@ -68,7 +75,7 @@ class _Fallback:
             else:
                 with self.lock:
                     self.failures = 0
-                return bool(verdict), "primary"
+                return bool(verdict), self.judges.mode
         if backup is None:  # 기본만 있으면 위에서 예외를 다시 던진다
             raise RuntimeError("judge_failed")
         verdict = backup(question, expected, answer)
@@ -77,10 +84,10 @@ class _Fallback:
         return bool(verdict), "backup"
 
 
-def _fallback(judge: "Judge | Judges | None") -> _Fallback | None:
-    if judge is None:
-        return None
-    return _Fallback(judge if isinstance(judge, Judges) else Judges(judge))
+def _judges(judge: Judge | Judges | None) -> Judges | None:
+    if judge is None or isinstance(judge, Judges):
+        return judge
+    return Judges(judge)
 
 
 @dataclass(frozen=True)
@@ -552,14 +559,16 @@ def judge_pending_rows(
 ) -> None:
     """답변을 다시 실행하지 않고 대기 줄만 채점한다. 완료한 줄마다 안전하게 저장한다.
 
-    대기 문항을 `JUDGE_CONCURRENCY`개까지 동시에 부른다. 기본 채점이 실패한 문항은 대체 채점으로
-    다시 부르고, 기본이 잇달아 실패하면 남은 문항은 대체로만 부른다(`_Fallback`).
+    평소(로컬) 채점은 차례로 부른다. 외부 채점은 대기 문항을 `JUDGE_CONCURRENCY`개까지 동시에 부르고,
+    기본이 실패한 문항은 대체로 다시 부르며 기본이 잇달아 실패하면 남은 문항은 대체로만 부른다(`_Fallback`).
     """
-    run = _fallback(judge)
+    judges = _judges(judge)
+    run = _Fallback(judges) if judges else None
+    batch.settings["judge"] = judges.mode if judges else "local"
     pending = iter(
         [q for q in batch.questions if q.id in batch.rows and batch.rows[q.id]["score"].get("judge_pending")]
     )
-    limit = max(1, concurrency or JUDGE_CONCURRENCY)
+    limit = max(1, concurrency or (judges.concurrency if judges else 1))
 
     def work(q: Question) -> tuple[bool | None, bool, JudgeBy | None] | None:
         if stopped():
@@ -683,8 +692,8 @@ def _read_report(path: Path) -> Iterator[dict[str, Any]]:
             yield row
 
 
-def rejudge_path(report: Path) -> Path:
-    return report.with_name(f"{report.stem}.rejudged{report.suffix}")
+def rejudge_path(report: Path, mode: JudgeMode) -> Path:
+    return report.with_name(f"{report.stem}.rejudged-{mode}{report.suffix}")
 
 
 def rejudge_report(
@@ -696,8 +705,12 @@ def rejudge_report(
     """답을 다시 받지 않고 보고서의 모델 판정 대상 줄만 지금 채점으로 다시 채점한다.
 
     문자열 일치로 맞은 문항, 빈 답, 실행 실패, 정답 핵심 문자열이 없는 문항은 그대로 둔다.
-    결과는 `보고서.rejudged.jsonl`에 쓰고 원본은 바꾸지 않는다. 저장(`qa_eval_run`)하지 않는다.
+    실행 실패 줄(`turns`가 빈 목록)도 그대로 둔다.
+    결과는 `보고서.rejudged-<local|external>.jsonl`에 쓰고 원본은 바꾸지 않는다.
+    저장(`qa_eval_run`)하지 않는다.
     """
+    judges = _judges(judge)
+    mode: JudgeMode = judges.mode if judges else "local"
     try:
         rows = list(_read_report(report))
     except (OSError, ValueError, KeyError, TypeError):
@@ -719,7 +732,8 @@ def rejudge_report(
         ):
             score.update(judged_correct=None, judge_failed=False, judge_pending=True)
             score.pop("judge_by", None)
-    batch = AnswerBatch(selected, {row["id"]: row for row in rows}, now_utc(), {}, rejudge_path(report))
+    out = rejudge_path(report, mode)
+    batch = AnswerBatch(selected, {row["id"]: row for row in rows}, now_utc(), {}, out)
     _rewrite_report(batch)
-    judge_pending_rows(batch, judge, stopped)
-    return rejudge_path(report), finish(batch)
+    judge_pending_rows(batch, judges, stopped)
+    return out, finish(batch)

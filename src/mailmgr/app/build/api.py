@@ -100,6 +100,7 @@ STAGE_LABELS = {
     "query_rewrite": "질의 변환",
     "eval_question": "평가 질문",
     "qa_eval_judge": "답변 판정",
+    "qa_eval_judge_external": "답변 판정(외부)",
     "qa_eval_judge_backup": "답변 판정(대체)",
     "qa_image": "이미지에 묻기",
     "qa_main": "메인 에이전트",

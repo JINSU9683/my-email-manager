@@ -17,8 +17,8 @@ def default_endpoints() -> tuple[Endpoint, ...]:
     )
 
 
-def _judge_stage(stage: str, endpoint: str, model: str, effort: str | None) -> StageConfig:
-    """답변 판정. 기본·대체 채점이 같은 패키지 프롬프트와 응답 형식을 쓴다."""
+def _external_judge_stage(stage: str, endpoint: str, model: str, effort: str | None) -> StageConfig:
+    """외부 채점(`--judge external`)의 기본·대체. 평소 채점과 같은 패키지 프롬프트와 응답 형식을 쓴다."""
     return StageConfig(
         stage,
         endpoint,
@@ -113,9 +113,21 @@ def default_stages() -> dict[str, StageConfig]:
             max_tokens=4096,
             num_ctx=32768,
         ),
-        # 채점은 Codex CLI, 막히면 Claude Code CLI(2026-11-18 사용자 결정).
-        _judge_stage("qa_eval_judge", "codex", "gpt-6-luna", "low"),
-        _judge_stage("qa_eval_judge_backup", "claude-code", "claude-haiku-5-5", None),
+        StageConfig(
+            "qa_eval_judge",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("qa_eval_judge"),
+            max_tokens=512,
+            num_ctx=32768,  # 질문 단계와 같게 해 Ollama 재적재를 막는다
+            timeout=30,
+            retries=1,
+            thinking=False,
+            response_format="json",
+        ),
+        # 외부 채점은 Codex CLI, 막히면 Claude Code CLI(2026-11-18 사용자 결정, 중요한 측정만).
+        _external_judge_stage("qa_eval_judge_external", "codex", "gpt-6-luna", "low"),
+        _external_judge_stage("qa_eval_judge_backup", "claude-code", "claude-haiku-5-5", None),
         StageConfig(
             "qa_image",
             "ollama",

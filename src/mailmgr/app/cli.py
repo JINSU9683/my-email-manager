@@ -73,6 +73,12 @@ def main(argv: list[str] | None = None) -> None:
     evaluate.add_argument("--report", type=Path, help="질문·답변을 담는 JSONL 보고서")
     evaluate.add_argument("--resume", action="store_true", help="보고서에 있는 문항 건너뛰기")
     evaluate.add_argument(
+        "--judge",
+        choices=["local", "external"],
+        default="local",
+        help="채점 방식: local(평소, qa_eval_judge) 또는 external(중요한 측정, Codex CLI·대체 Claude Code)",
+    )
+    evaluate.add_argument(
         "--rejudge",
         type=Path,
         action="append",
@@ -270,6 +276,7 @@ def _print_summary(result: dict[str, Any]) -> None:
     judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
     print(
         f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
+        f"채점 {result.get('settings', {}).get('judge', 'local')} · "
         f"대체 채점 {result.get('judge_backup', 0)}문항 · "
         f"답변 정확 {percentage(result['answer_accuracy'])} · "
         f"모름 정확 {percentage(result['unknown_accuracy'])} · "
@@ -334,7 +341,7 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
                     questions = evaluation.load_questions(conn, args.qa_file, args.followups)
                 finally:
                     conn.close()
-            judge = build_judge(settings.data_dir, store.config)
+            judge = build_judge(settings.data_dir, store.config, mode=args.judge)
             results = []
             for report in args.rejudge:
                 out, result = evaluation.rejudge_report(report, judge, questions)
@@ -416,12 +423,15 @@ def _qa_eval(args: argparse.Namespace) -> int:
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
             results = []
-            judge = build_judge(settings.data_dir, store.config, runtime.lease)
+            judge = build_judge(settings.data_dir, store.config, runtime.lease, mode=args.judge)
             batches: list[evaluation.AnswerBatch] = []
 
             def save_result(result: dict[str, Any], index: int) -> None:
                 result.setdefault("settings", {}).update(
-                    sample=args.sample, seed=args.seed, repeat={"index": index, "of": args.repeat}
+                    sample=args.sample,
+                    seed=args.seed,
+                    repeat={"index": index, "of": args.repeat},
+                    judge=args.judge,
                 )
                 with store.batch() as write:
                     persistence.save_eval(write, result)

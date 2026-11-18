@@ -52,8 +52,9 @@ def build_runner(
 
 
 JUDGE_STAGE = "qa_eval_judge"
+JUDGE_EXTERNAL_STAGE = "qa_eval_judge_external"
 JUDGE_BACKUP_STAGE = "qa_eval_judge_backup"
-JUDGE_STAGES = frozenset({JUDGE_STAGE, JUDGE_BACKUP_STAGE})
+JUDGE_STAGES = frozenset({JUDGE_STAGE, JUDGE_EXTERNAL_STAGE, JUDGE_BACKUP_STAGE})
 
 
 def _local_ollama(config: ConfigStore, stage: str) -> bool:
@@ -76,10 +77,18 @@ def release_qa_models(store: Store) -> None:
             release_model(store.writer, stage.stage, store.config)
 
 
-def build_judge(data_dir: Path, config: ConfigStore, lease: GpuLease | None = None) -> evaluation.Judges:
-    """답변 평가의 기본·대체 판정 호출. 질문 러너와 같은 경로(분리 호출·짧은 실행 기록 저장·GPU 임대)를 쓴다.
+def build_judge(
+    data_dir: Path,
+    config: ConfigStore,
+    lease: GpuLease | None = None,
+    *,
+    mode: evaluation.JudgeMode = "local",
+) -> evaluation.Judges:
+    """답변 평가의 판정 호출. 질문 러너와 같은 경로(분리 호출·짧은 실행 기록 저장·GPU 임대)를 쓴다.
 
-    채점 단계가 로컬 Ollama가 아니면 GPU 임대를 하지 않는다(채점 모델을 올리지 않음).
+    평소(`local`)는 `qa_eval_judge` 하나, 외부(`external`)는 `qa_eval_judge_external`과 대체
+    `qa_eval_judge_backup`이다. 채점 단계가 로컬 Ollama가 아니면 GPU 임대를 하지 않는다
+    (채점 모델을 올리지 않음).
     """
     gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=config)
     # 동시 채점에서 로컬 Ollama 채점은 하나씩 보낸다. Ollama는 어차피 차례로 처리하고,
@@ -114,4 +123,8 @@ def build_judge(data_dir: Path, config: ConfigStore, lease: GpuLease | None = No
 
         return judge
 
-    return evaluation.Judges(stage_judge(JUDGE_STAGE), stage_judge(JUDGE_BACKUP_STAGE))
+    if mode == "external":
+        return evaluation.Judges(
+            stage_judge(JUDGE_EXTERNAL_STAGE), stage_judge(JUDGE_BACKUP_STAGE), "external"
+        )
+    return evaluation.Judges(stage_judge(JUDGE_STAGE))

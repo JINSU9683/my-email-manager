@@ -32,7 +32,9 @@ def test_default_judge_stages_local_and_external(store):
     assert (judge.endpoint, judge.model, judge.effort, judge.timeout) == ("codex", "gpt-6-luna", "low", 120)
     backup = load_stage(store.config, "qa_eval_judge_backup")
     assert (backup.endpoint, backup.model, backup.timeout) == ("claude-code", "claude-haiku-5-5", 120)
-    assert backup.system_prompt == judge.system_prompt == local.system_prompt == package_prompt("qa_eval_judge")
+    assert (
+        backup.system_prompt == judge.system_prompt == local.system_prompt == package_prompt("qa_eval_judge")
+    )
     assert backup.max_tokens == judge.max_tokens == local.max_tokens == 512
     assert backup.response_format == judge.response_format == local.response_format == "json"
     endpoints = {ep.name: ep for ep in list_endpoints(store.config)}
@@ -67,7 +69,9 @@ def test_backup_stage_label_and_general_group(tmp_path):
     app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         stages = {row["stage"]: row for row in client.get("/api/llm/stages").json()["items"]}
-        assert stages["qa_eval_judge_backup"]["group"] == stages["qa_eval_judge_external"]["group"] == "general"
+        assert (
+            stages["qa_eval_judge_backup"]["group"] == stages["qa_eval_judge_external"]["group"] == "general"
+        )
         assert stages["qa_eval_judge_backup"]["endpoint"] == "claude-code"
         endpoint = {"name": "claude-y", "kind": "claude_cli", "base_url": "claude"}
         assert client.post("/api/llm/endpoints", json=endpoint).status_code == 200
@@ -290,10 +294,12 @@ def test_cli_rejudge_writes_new_files_prints_summary_and_saves_nothing(store, tm
     assert modes == ["external"]
     assert [p.read_bytes() for p in reports] == originals
     first = [
-        json.loads(x) for x in (tmp_path / "one.rejudged-external.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(x)
+        for x in (tmp_path / "one.rejudged-external.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     second = [
-        json.loads(x) for x in (tmp_path / "two.rejudged-external.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(x)
+        for x in (tmp_path / "two.rejudged-external.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert [r["score"]["judged_correct"] for r in first] == [True, False]
     assert [r["score"]["judge_by"] for r in second] == ["backup", "backup"]
@@ -321,7 +327,9 @@ def test_cli_rejudge_defaults_to_local_judge(store, tmp_path, monkeypatch, capsy
     from mailmgr.app import qa
 
     path = tmp_path / "base.jsonl"
-    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rejudge_rows()), encoding="utf-8")
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rejudge_rows()), encoding="utf-8"
+    )
     modes = []
     monkeypatch.setattr(
         qa,

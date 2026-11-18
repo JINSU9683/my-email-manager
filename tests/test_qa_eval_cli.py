@@ -41,7 +41,7 @@ def test_repeat_answers_all_runs_before_any_judging(repeat_cli, tmp_path, monkey
         return True
 
     monkeypatch.setattr(runner, "run_once", answer)
-    monkeypatch.setattr(qa, "build_judge", lambda *a: judge)
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: judge)
     monkeypatch.setattr(qa, "release_qa_models", lambda *a: events.append("release"), raising=False)
     path = tmp_path / "questions.json"
     path.write_text(
