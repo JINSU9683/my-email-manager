@@ -182,6 +182,40 @@ def test_run_evaluation_stores_extra_and_recent_results_returns_it(store: Store)
     assert "합성전용예산" not in json.dumps(dict(row), ensure_ascii=False)
 
 
+def test_thread_metrics_hit_at_3_and_all_at_5(store: Store) -> None:
+    evaluation_mails(store)
+    candidates = {
+        "단일 적중": [10],
+        "4위": [30, 40, 50, 20],
+        "여러 개 적중": [20, 30, 40, 50, 10],
+        "여러 개 중 하나": [20, 30, 40, 50, 60],
+    }
+
+    class RankedSearch(SearchService):
+        def search(self, conn: sqlite3.Connection, question: str, **kwargs: object) -> dict[str, object]:
+            return {
+                "mail_ids": [],
+                "threads": [{"thread_id": tid, "score": 0.5} for tid in candidates[question]],
+                "timings": {},
+                "skipped": {},
+            }
+
+    result = run_evaluation(
+        store.writer,
+        RankedSearch(FakeEmbedding()),
+        questions=[
+            ("a", "body", "단일 적중", [1, 2]),
+            ("b", "body", "4위", [3]),
+            ("c", "body", "여러 개 적중", [1, 2, 3]),
+            ("d", "body", "여러 개 중 하나", [1, 3]),
+        ],
+    )
+    assert result["recall_at_10"] == 0.0
+    assert result["extra"]["thread_hit_at_3"] == 0.75
+    assert result["extra"]["thread_all_at_5"] == 0.5
+    assert recent_results(store.writer)[0]["extra"] == result["extra"]
+
+
 def test_run_evaluation_with_given_questions_does_not_touch_question_table(store: Store) -> None:
     search = evaluation_mails(store)
     store.writer.execute("INSERT INTO search_eval_question VALUES('old','없는용어','[1]','body','user',1)")
