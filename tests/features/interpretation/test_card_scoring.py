@@ -129,6 +129,91 @@ def test_items_outside_card_input_are_excluded_and_counted(card_db):
     }
 
 
+def test_image_located_items_are_excluded_from_recall_and_counted(card_db):
+    card_db.executescript("""
+        INSERT INTO thread(id) VALUES (1);
+        INSERT INTO mail(id,created_at) VALUES (11,'2025-01-01');
+        INSERT INTO thread_member VALUES (11,1,NULL,'root',0);
+        INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)
+        VALUES (1,'done','llm','a','2025-01-01');
+        INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote,item_state)
+        VALUES (1,0,'decision','예산 승인',11,'합성 근거',''),
+               (1,1,'change','마감 연기',11,'합성 근거',''),
+               (1,2,'action','의자 조립',11,'합성 근거','done'),
+               (1,3,'action','화분 교체',11,'합성 근거','open');
+    """)
+    payload = gold_payload()
+    card = payload["cards"][0]
+    mid = "invented-mail"
+    card["decisions"].extend(
+        [item("전구 선택", mid, location="image"), item("가격 조정", "outside", location="new_body")]
+    )
+    card["changes"] = [item("마감 연기", mid, location="attachment")]
+    card["action_items"] = [
+        item("의자 조립", mid, location="new_body", state="done", owner="", due=""),
+        item("화분 교체", mid, location="image", state="done", owner="", due=""),
+    ]
+    gold = scoring.Gold(tuple(payload["cards"]), payload["states"])
+    got = scoring.evaluate_cards(card_db, gold, {mid: 11}, {"invented-thread": 1}, [])
+
+    assert got["excluded"] == {"decision": 1, "change": 0, "action": 0, "roles": 0}
+    assert got["excluded_location"] == {"decision": 1, "change": 1, "action": 1}
+    assert got["decision"] == {"precision": 1, "recall": 1, "adjusted": 0}
+    assert got["change"] == {"precision": 0, "recall": 0, "adjusted": 0}
+    assert got["action"] == {"precision": 0.5, "recall": 1, "state_agreement": 1}
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_load_gold_accepts_v2_location_and_rejects_unknown_location(tmp_path, version):
+    path = tmp_path / "gold.json"
+    payload = gold_payload()
+    payload["version"] = version
+    card = payload["cards"][0]
+    mid = "invented-mail"
+    card["decisions"].append(item("전구 선택", mid, location="image"))
+    card["changes"] = [item("마감 연기", mid, location="attachment")]
+    card["action_items"] = [item("의자 조립", mid, location="new_body", state="done", owner="", due="")]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert scoring.load_gold(path).cards == (card,)
+
+    for rows in (card["decisions"], card["changes"], card["action_items"]):
+        row = rows[-1]
+        location = row["location"]
+        for invalid in ("quote", None):
+            row["location"] = invalid
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with pytest.raises(ValueError, match=r"^gold_invalid$"):
+                scoring.load_gold(path)
+        row["location"] = location
+
+
+def test_card_quality_reads_gold_file_from_env(card_db, tmp_path, monkeypatch):
+    from .test_card_quality import _measure, _numeric
+
+    sample = tmp_path / "sample"
+    sample.mkdir()
+    gold = sample / "selected_gold.json"
+    gold.write_text(json.dumps({"version": 2, "cards": [], "states": {}}), encoding="utf-8")
+    (sample / "messages.jsonl").touch()
+    report = tmp_path / "numbers.json"
+    monkeypatch.setenv("MAILMGR_CARD_EVAL_GOLD", gold.name)
+    monkeypatch.setenv("MAILMGR_CARD_EVAL_QA", "[]")
+    monkeypatch.setenv("MAILMGR_CARD_EVAL_RESULT", str(report))
+    monkeypatch.delenv("MAILMGR_CARD_EVAL_ADJUST", raising=False)
+
+    data = tmp_path / "data"
+    measured = _measure(data, sample)
+    assert measured["excluded_location"] == {"decision": 0, "change": 0, "action": 0}
+    assert _numeric(measured)
+    assert json.loads(report.read_text(encoding="utf-8")) == measured
+
+    before = gold.read_bytes()
+    monkeypatch.setenv("MAILMGR_CARD_EVAL_RESULT", str(gold))
+    with pytest.raises(ValueError):
+        _measure(data, sample)
+    assert gold.read_bytes() == before
+
+
 def test_match_items_uses_maximum_one_to_one_matching():
     # 첫 정답을 첫 출력에 탐욕적으로 연결하면 두 번째 정답을 놓친다.
     gold = [item("예산 승인 일정"), item("예산")]
@@ -192,7 +277,7 @@ def test_answer_coverage_separates_citable_and_guidance_text():
 
 @pytest.mark.parametrize(
     "field,value",
-    [("role", "invalid"), ("state", "unknown"), ("action_state", "resolved"), ("version", 2), ("hard", 1)],
+    [("role", "invalid"), ("state", "unknown"), ("action_state", "resolved"), ("version", 3), ("hard", 1)],
 )
 def test_load_gold_rejects_unknown_role_or_state(tmp_path, field, value):
     payload = gold_payload()
@@ -394,6 +479,7 @@ def test_evaluation_counts_missing_cards_and_adjustments(tmp_path, monkeypatch):
     monkeypatch.setenv("MAILMGR_CARD_EVAL_QA", str(qa))
     monkeypatch.setenv("MAILMGR_CARD_EVAL_RESULT", str(report))
     monkeypatch.delenv("MAILMGR_CARD_EVAL_ADJUST", raising=False)
+    monkeypatch.delenv("MAILMGR_CARD_EVAL_GOLD", raising=False)
     before = (tmp_path / "data" / "mail.db").read_bytes()
     measured = _measure(tmp_path / "data", sample)
     assert json.loads(report.read_text(encoding="utf-8")) == measured

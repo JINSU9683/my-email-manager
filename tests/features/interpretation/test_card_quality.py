@@ -1,9 +1,11 @@
 """저장 카드 측정. 모델 호출 없음. 결과 JSON의 모든 잎은 숫자다.
 
 결과 JSON의 excluded는 입력 밖 정답 수다(decision, change, action, roles).
+excluded_location은 입력 안에서 이미지·첨부에만 근거가 있는 정답 수다(decision, change, action).
 
 MAILMGR_CARD_EVAL: mail.db가 있는 데이터 폴더(없으면 측정 건너뜀).
 MAILMGR_CARD_EVAL_SAMPLE: 배포본 폴더(기본 pst_sample/2026-11-08_v1.0.0).
+MAILMGR_CARD_EVAL_GOLD: 배포본 폴더 안의 정답 파일 이름(기본 thread_cards_gold_v1.json).
 MAILMGR_CARD_EVAL_QA: 문항 JSON 경로. 여러 파일은 JSON 문자열 배열로 준다.
 MAILMGR_CARD_EVAL_ADJUST: card_scoring 모듈에 정의한 눈 보정 JSON 경로.
 MAILMGR_CARD_EVAL_RESULT: 숫자 보고서 경로(기본 데이터 폴더/card_eval_result.json).
@@ -21,6 +23,8 @@ import pytest
 
 from .card_scoring import evaluate_cards, load_gold, load_questions, sample_mapping
 
+DEFAULT_GOLD = "thread_cards_gold_v1.json"
+
 
 def _sample() -> Path:
     return Path(os.environ.get("MAILMGR_CARD_EVAL_SAMPLE", "pst_sample/2026-11-08_v1.0.0"))
@@ -33,7 +37,11 @@ def _numeric(value):
 
 
 def _measure(data: Path, sample: Path):
-    gold = load_gold(sample / "thread_cards_gold_v1.json")
+    gold_name = os.environ.get("MAILMGR_CARD_EVAL_GOLD", DEFAULT_GOLD)
+    if Path(gold_name).name != gold_name:
+        raise ValueError
+    gold_path = sample / gold_name
+    gold = load_gold(gold_path)
     raw = os.environ.get("MAILMGR_CARD_EVAL_QA")
     paths = (
         [Path(p) for p in json.loads(raw)]
@@ -47,7 +55,7 @@ def _measure(data: Path, sample: Path):
     db = (data / "mail.db").resolve()
     out = Path(os.environ.get("MAILMGR_CARD_EVAL_RESULT", str(data / "card_eval_result.json"))).resolve()
     # 평가 대상이나 입력 자료를 보고서로 덮어쓰지 않는다.
-    inputs = [db, sample / "messages.jsonl", sample / "thread_cards_gold_v1.json", *paths]
+    inputs = [db, sample / "messages.jsonl", gold_path, *paths]
     if adjust:
         inputs.append(Path(adjust))
     if any(out == p.resolve() or (out.exists() and p.exists() and out.samefile(p)) for p in inputs):
@@ -79,7 +87,7 @@ def test_card_quality():
 
 
 def _gold_files_well_formed(sample: Path) -> bool:
-    gold = load_gold(sample / "thread_cards_gold_v1.json")
+    gold = load_gold(sample / DEFAULT_GOLD)
     if len(gold.cards) != 30 or len(gold.states) != 93:
         raise ValueError
     messages = [
@@ -92,14 +100,19 @@ def _gold_files_well_formed(sample: Path) -> bool:
     if not gold.states.keys() <= threads:
         raise ValueError
     membership = {m["id"]: m["thread_id"] for m in messages}
-    if any(any(membership.get(mid) != card["thread"] for mid in card["roles"]) for card in gold.cards):
+    v2_path = sample / "thread_cards_gold_v2.json"
+    cards = gold.cards + load_gold(v2_path).cards if v2_path.exists() else gold.cards
+    if any(membership.get(mid) != card["thread"] for card in cards for mid in card["roles"]):
         raise ValueError
     questions = json.loads((sample / "ext_qa_v1.json").read_text(encoding="utf-8-sig"))
     if Counter(q["type"] for q in questions) != {"reply_context": 10, "thread_state": 10}:
         raise ValueError
     if any(e["message_id"] not in ids for q in questions for e in q["evidence"]):
         raise ValueError
-    lineage = json.loads((sample / "lineage_gold_v1.json").read_text(encoding="utf-8-sig"))
+    lineage_path = sample / "lineage_gold_v1.json"
+    if not lineage_path.exists():
+        return False
+    lineage = json.loads(lineage_path.read_text(encoding="utf-8-sig"))
     if lineage["version"] != 1 or not isinstance(lineage["families"], list):
         raise ValueError
 
@@ -123,7 +136,7 @@ def _gold_files_well_formed(sample: Path) -> bool:
             raise ValueError
         if not {v.casefold() for v in versions} <= documents:
             raise ValueError
-    return True
+    return (sample / "subset_no_image.json").exists()
 
 
 def test_gold_files_well_formed():
