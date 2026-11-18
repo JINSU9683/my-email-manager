@@ -901,6 +901,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 선행: T15. 조정자가 맡는다. 사용자 확인 지점 5.
 
+- [ ] 카드 실험 몫(항목·진행 상태)을 다시 잰다. [샘플 v1.1.0](2026-11-18-sample-v1-1.md) 1차 묶음이 준비됐으면 확인 세트로 함께 잰다.
 - [ ] T12·T15의 수치(카드 품질, `card_answer_coverage`, 스레드 후보 지표)로 [질문 탭 설계](../design-docs/agent-qa-design.md)에 상세 설계를 쓴다.
   - `thread_status`의 출력 형식과 넘칠 때 빼는 순서, 카드 항목의 근거 등록
   - 근거 찾기가 스레드 후보를 쓰는 방법, 관련 스레드에 "카드 내용이 가까운 스레드"를 더할지
