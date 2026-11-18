@@ -823,11 +823,11 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **단계**
 
-- [ ] 시험 작성 후 실패 확인
-- [ ] 마이그레이션
-- [ ] 메일 단계의 규칙 관계 문장
-- [ ] 검색 머리말에서 규칙 관계 문장 빼기
-- [ ] 검증 명령 통과 후 커밋
+- [x] 시험 작성 후 실패 확인
+- [x] 마이그레이션
+- [x] 메일 단계의 규칙 관계 문장
+- [x] 검색 머리말에서 규칙 관계 문장 빼기
+- [x] 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -861,11 +861,11 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 **단계**
 
-- [ ] 시험 작성 후 실패 확인
-- [ ] 벡터 텍스트 규칙, 마이그레이션
-- [ ] 색인 맞추기와 `clear_index`
-- [ ] 검색의 스레드 후보, 평가 지표
-- [ ] 검증 명령 통과 후 커밋
+- [x] 시험 작성 후 실패 확인
+- [x] 벡터 텍스트 규칙, 마이그레이션
+- [x] 색인 맞추기와 `clear_index`
+- [x] 검색의 스레드 후보, 평가 지표
+- [x] 검증 명령 통과 후 커밋
 
 **시험**
 
@@ -1067,3 +1067,5 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 - 2026-11-18: **사용자 결정: 메일 요약 유지, 카드는 더하기만**. 메일 요약을 카드 한 줄로 바꾸지 않는다. 2b는 관계 문장 규칙(T13, 범위 축소)과 스레드 계층 색인(T14, 벡터 텍스트는 제목·카드 요약·메일별 한 줄)이다. 시간은 메일 해석 1,792초 + 카드 824초 = 2,616초(기준선 2,771초 안). 설계·T13·T14 반영. 카드 프롬프트는 전부 v3를 3회 측정 뒤 패키지에 넣는다.
 - 2026-11-18: **카드 프롬프트 v3 채택**(패키지 `thread_card.md`, 비교용 `poc/prompts/thread_card.basic.md`도 기본 v3로). 전부 v3 3회(data-base 사본, 102개, 최종 실패 0): 미결 13·11·13/13, 종결 오판 9·10·12/80, 결정 0.52/0.31·0.39/0.19·0.31/0.14, 변경 0.36/0.28·0.25/0.17·0.42/0.28, 액션 0.41/0.29·0.55/0.31·0.47/0.24, 근거 통과 0.62·0.62·0.56, 답의 재료(인용 가능) 0.267·0.274·0.269, 카드 호출 824·809·830초. 옛 프롬프트(v1, 새 규칙 재채점): 종결 오판 25/80, 결정 0/0, 근거 통과 0.54. 실험 몫(항목·상태)은 기준 미달 그대로이며 단계 3 전에 다시 잰다. 검증: 전체 pytest·ruff·format·lint-imports·mypy 통과, 옵트인 로컬 카드 시험 3개 통과(`MAILMGR_TEST_LLM=1`), `prompt_hashes.json` 갱신.
 - 2026-11-18: **T13·T14 작업 전 문서**: `attachments-design.md`(인용 이미지의 규칙 관계 문장), `data-model-design.md`(`file_relation.method`, `thread_index`·`thread_vec`, 색인 비우기 대상), `search-index-design.md`(스레드 계층 색인 절, 규칙 관계 문장은 머리말 제외), `search-design.md`(스레드 후보와 지표), `search-spec.md`(상위 계층의 스레드 요약이 카드 색인).
+- 2026-11-18: **T13 병합**(워커 gpt-6.2-sol, `p3-t13-relations`). 해석 마이그레이션 5(`file_relation.method`), `QUOTED_IMAGE_CONTEXT`·`_is_quoted_image`로 인용 이미지 판별, 모델 입력에서 빼고 `QUOTED_IMAGE_RELATION`을 `rule`로 저장, 검색 머리말 SQL 두 곳은 `method='llm'`만. 지문 불변은 업그레이드 전후 SHA-256 대조 시험으로 확인.
+- 2026-11-18: **T14 병합**(워커 gpt-6.2-sol, `p3-t14-thread-index`, T13과 충돌 없음). 검색 마이그레이션 9(`thread_index`·`thread_vec`), 마지막 묶음 준비 때 카드 벡터를 트랜잭션 밖에서 만들고 쓰기 때 카드가 바뀌었으면 다시 준비, 스레드 후보 최대 5개(필터·대상 메일 반영, 키워드만 검색은 없음), 평가 `extra.thread_hit_at_3`·`thread_all_at_5`. 목록 밖 `test_grams.py`·`test_index.py`는 기대 버전 9 한 줄씩(승인). 합친 뒤 검증: 전체 pytest·ruff·format·lint-imports·mypy·web lint·typecheck·build 통과. 미검증: 실제 임베딩 옵트인 시험, 샘플 측정(T15).
