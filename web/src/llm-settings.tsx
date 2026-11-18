@@ -5,7 +5,7 @@ export type Endpoint = { name: string; kind: string; base_url: string; rpm: numb
 type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
 export type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
-const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', thread_card: '스레드 카드', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
+const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', thread_card: '스레드 카드', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_eval_judge_external: '답변 판정(외부)', qa_eval_judge_backup: '답변 판정(대체)', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
 const AGENT_ORDER = ['qa_main', 'qa_evidence', 'qa_reader', 'qa_verify', 'qa_inquiry', 'qa_compact', 'qa_coverage']
 
@@ -179,12 +179,12 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   }
   return <section className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
     {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: gemma4:e4b, qwen3-vl:8b-instruct</p>}
-    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
+    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
       <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
     <h4>연결 추가 / 수정</h4>
     <label>이름<input value={name} onChange={e => { setName(e.target.value); clearResults() }} /></label>
-    <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'gemini') setUrl('https://generativelanguage.googleapis.com/v1beta/openai') }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="gemini">Gemini API</option><option value="codex_exec">Codex CLI</option></select></label>
-    <label>주소<input value={url} onChange={e => { setUrl(e.target.value); clearResults() }} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : 'https://사내주소/v1 또는 http://127.0.0.1:11434'} /></label>
+    <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'gemini') setUrl('https://generativelanguage.googleapis.com/v1beta/openai') }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="gemini">Gemini API</option><option value="codex_exec">Codex CLI</option><option value="claude_cli">Claude Code CLI</option></select></label>
+    <label>주소<input value={url} onChange={e => { setUrl(e.target.value); clearResults() }} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : kind === 'claude_cli' ? 'claude 또는 claude.exe 경로' : 'https://사내주소/v1 또는 http://127.0.0.1:11434'} /></label>
     <label>API 키<input type="text" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} /></label>
     <label>분당 요청 수(비우면 제한 없음)<input type="number" min={1} max={10000} step={1} value={rpm} onChange={e => { setRpm(e.target.value); clearResults() }} /></label>
     {kind === 'gemini' && <p className="muted">Google AI Studio에서 발급한 API 키를 입력하세요. 주소는 모델 목록 조회에만 쓰고, 대화는 Google 공식 API로 보냅니다.</p>}

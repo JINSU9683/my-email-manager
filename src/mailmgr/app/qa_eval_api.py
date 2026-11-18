@@ -35,7 +35,7 @@ class EvaluationInput(BaseModel):
 def make_router(
     get_store: Callable[[], Store],
     get_runner: Callable[[], QaRunner],
-    get_judge: Callable[[], evaluation.Judge | None] = lambda: None,
+    get_judge: Callable[[], evaluation.Judge | evaluation.Judges | None] = lambda: None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/qa/eval")
     guard = RLock()

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 from langchain_core.messages import HumanMessage
@@ -13,8 +14,8 @@ from mailmgr.app.qa_search import QaSearch
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.jobs.gpu import GpuLease
-from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
-from mailmgr.core.llm.config import EndpointKind, list_stages, load_endpoint
+from mailmgr.core.llm import LlmGateway, LlmResult, WindowsCredentialStore
+from mailmgr.core.llm.config import EndpointKind, list_stages, load_endpoint, load_stage
 from mailmgr.core.store import Store
 from mailmgr.features.qa import evaluation
 from mailmgr.features.qa.ports import Deps
@@ -51,6 +52,18 @@ def build_runner(
 
 
 JUDGE_STAGE = "qa_eval_judge"
+JUDGE_EXTERNAL_STAGE = "qa_eval_judge_external"
+JUDGE_BACKUP_STAGE = "qa_eval_judge_backup"
+JUDGE_STAGES = frozenset({JUDGE_STAGE, JUDGE_EXTERNAL_STAGE, JUDGE_BACKUP_STAGE})
+
+
+def _local_ollama(config: ConfigStore, stage: str) -> bool:
+    endpoint = load_endpoint(config, load_stage(config, stage).endpoint)
+    return (
+        endpoint.name == "ollama"
+        and endpoint.kind == EndpointKind.OPENAI
+        and urlsplit(endpoint.base_url).hostname in {"127.0.0.1", "localhost", "::1"}
+    )
 
 
 def release_qa_models(store: Store) -> None:
@@ -58,37 +71,60 @@ def release_qa_models(store: Store) -> None:
     from mailmgr.app.assembly import release_model
 
     for stage in list_stages(store.config):
-        if not stage.stage.startswith("qa_") or stage.stage == JUDGE_STAGE:
+        if not stage.stage.startswith("qa_") or stage.stage in JUDGE_STAGES:
             continue
-        endpoint = load_endpoint(store.config, stage.endpoint)
-        if (
-            endpoint.name == "ollama"
-            and endpoint.kind == EndpointKind.OPENAI
-            and urlsplit(endpoint.base_url).hostname in {"127.0.0.1", "localhost", "::1"}
-        ):
+        if _local_ollama(store.config, stage.stage):
             release_model(store.writer, stage.stage, store.config)
 
 
-def build_judge(data_dir: Path, config: ConfigStore, lease: GpuLease | None = None) -> evaluation.Judge:
-    """답변 평가의 판정 호출. 질문 러너와 같은 경로(분리 호출·짧은 실행 기록 저장·GPU 임대)를 쓴다."""
+def build_judge(
+    data_dir: Path,
+    config: ConfigStore,
+    lease: GpuLease | None = None,
+    *,
+    mode: evaluation.JudgeMode = "local",
+) -> evaluation.Judges:
+    """답변 평가의 판정 호출. 질문 러너와 같은 경로(분리 호출·짧은 실행 기록 저장·GPU 임대)를 쓴다.
+
+    평소(`local`)는 `qa_eval_judge` 하나, 외부(`external`)는 `qa_eval_judge_external`과 대체
+    `qa_eval_judge_backup`이다. 채점 단계가 로컬 Ollama가 아니면 GPU 임대를 하지 않는다
+    (채점 모델을 올리지 않음).
+    """
     gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=config)
+    # 동시 채점에서 로컬 Ollama 채점은 하나씩 보낸다. Ollama는 어차피 차례로 처리하고,
+    # 서로 GPU 임대를 기다리다(5초) 판정 실패로 끝나지 않게 한다.
+    local_turn = Lock()
 
-    def judge(question: str, expected: Sequence[str], answer: str) -> bool:
-        def validate(text: str) -> object:
-            return evaluation.parse_judgement(text, expected)
+    def stage_judge(stage: str) -> evaluation.Judge:
+        def judge(question: str, expected: Sequence[str], answer: str) -> bool:
+            def validate(text: str) -> object:
+                return evaluation.parse_judgement(text, expected)
 
-        # 문항마다 짧게 연결해 평가 스레드와 다른 연결을 공유하지 않는다.
-        store = Store(data_dir, config=config)
-        try:
-            result = QaLlm(store, gateway, lease).call(
-                JUDGE_STAGE,
-                [HumanMessage(evaluation.judge_input(question, expected, answer))],
-                validate=validate,
-            )
-        finally:
-            store.close()
-        if result.status != "done":
-            raise RuntimeError("judge_not_done")
-        return evaluation.parse_judgement(result.text, expected)
+            def call() -> LlmResult:
+                # 문항마다 짧게 연결해 평가 스레드와 다른 연결을 공유하지 않는다.
+                store = Store(data_dir, config=config)
+                try:
+                    return QaLlm(store, gateway, lease).call(
+                        stage,
+                        [HumanMessage(evaluation.judge_input(question, expected, answer))],
+                        validate=validate,
+                    )
+                finally:
+                    store.close()
 
-    return judge
+            if _local_ollama(config, stage):
+                with local_turn:
+                    result = call()
+            else:
+                result = call()
+            if result.status != "done":
+                raise RuntimeError("judge_not_done")
+            return evaluation.parse_judgement(result.text, expected)
+
+        return judge
+
+    if mode == "external":
+        return evaluation.Judges(
+            stage_judge(JUDGE_EXTERNAL_STAGE), stage_judge(JUDGE_BACKUP_STAGE), "external"
+        )
+    return evaluation.Judges(stage_judge(JUDGE_STAGE))

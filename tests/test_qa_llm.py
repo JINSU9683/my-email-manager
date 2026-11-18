@@ -304,7 +304,7 @@ def test_app_judge_uses_gateway_records_run_without_content(tmp_path, monkeypatc
     )
     monkeypatch.setattr(assembly, "LlmGateway", lambda *args, **kwargs: gateway)
     lease = Lease()
-    judge = assembly.build_judge(store.data_dir, store.config, lease)
+    judge = assembly.build_judge(store.data_dir, store.config, lease).primary
     try:
         assert judge("비밀질문", ["3 dB"], "감쇠는 3dB") is True
         assert lease.models == ["gemma4:e4b"]

@@ -6,7 +6,8 @@
 - 모든 시도는 같은 트랜잭션에 실행 기록(`ai_run`)을 남기고 마지막 번호를 돌려준다.
   AI층 결과는 이 번호를 저장한다.
 - 연결은 LangChain `ChatOllama`(로컬 Ollama), `ChatOpenAI`(OpenAI 호환), `ChatGoogleGenerativeAI`(Gemini),
-  `ChatAnthropic`(Claude 방식), `ChatCodexExec`(`codex exec`)로 한다. 공급사 차이는 여기(모델 생성)와
+  `ChatAnthropic`(Claude 방식), `ChatCodexExec`(`codex exec`), `ChatClaudeCli`(`claude -p`)로 한다.
+  공급사 차이는 여기(모델 생성)와
   `tools.history_message`에서만 다룬다.
 """
 
@@ -29,7 +30,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
-from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_endpoint, load_stage
+from mailmgr.core.llm.config import (
+    CLI_KINDS,
+    DataClass,
+    Endpoint,
+    EndpointKind,
+    StageConfig,
+    load_endpoint,
+    load_stage,
+)
 from mailmgr.core.llm.credentials import CredentialStore
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.rate_limit import (
@@ -302,7 +311,11 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
     if ep.kind == EndpointKind.CODEX_EXEC:
         from mailmgr.core.llm.codex import ChatCodexExec
 
-        return ChatCodexExec(executable=ep.base_url, model=st.model, effort=st.effort)
+        return ChatCodexExec(executable=ep.base_url, model=st.model, effort=st.effort, timeout=st.timeout)
+    if ep.kind == EndpointKind.CLAUDE_CLI:
+        from mailmgr.core.llm.claude_cli import ChatClaudeCli
+
+        return ChatClaudeCli(executable=ep.base_url, model=st.model, effort=st.effort, timeout=st.timeout)
     from langchain_anthropic import ChatAnthropic
 
     kwargs = {
@@ -466,7 +479,7 @@ class LlmGateway:
         cancelled: Callable[[], bool] | None = None,
     ) -> list[str]:
         """연결의 모델 목록(메일 내용 없는 요청). 목록 API가 없으면 NotImplementedError."""
-        if ep.kind == EndpointKind.CODEX_EXEC:
+        if ep.kind in CLI_KINDS:
             raise NotImplementedError("모델 목록을 주지 않는 연결입니다")
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
         return self.rate_limiter.call(

@@ -57,6 +57,8 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "query_rewrite",
             "eval_question",
             "qa_eval_judge",
+            "qa_eval_judge_external",
+            "qa_eval_judge_backup",
             "qa_image",
             "qa_main",
             "qa_evidence",
@@ -80,7 +82,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "qa_coverage",
         }
         assert all(row["group"] == ("agent" if name in agent else "general") for name, row in stages.items())
-        # 답변 판정은 평가용 일반 단계다. 에이전트 묶음은 일곱 단계 그대로다.
+        # 답변 판정(기본·대체)은 평가용 일반 단계다. 에이전트 묶음은 일곱 단계 그대로다.
         judge = stages["qa_eval_judge"]
         assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 7
         assert (judge["endpoint"], judge["model"], judge["max_tokens"], judge["num_ctx"]) == (
@@ -89,6 +91,10 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             512,
             32768,
         )
+        external, backup = stages["qa_eval_judge_external"], stages["qa_eval_judge_backup"]
+        assert external["group"] == backup["group"] == "general"
+        assert (external["endpoint"], external["model"]) == ("codex", "gpt-6-luna")
+        assert (backup["endpoint"], backup["model"]) == ("claude-code", "claude-haiku-5-5")
         # 이미지에 묻기는 이미지 모델을 쓰는 일반 단계다. 응답은 글이다.
         image = stages["qa_image"]
         assert image["group"] == "general"

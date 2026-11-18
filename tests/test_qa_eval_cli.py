@@ -41,7 +41,7 @@ def test_repeat_answers_all_runs_before_any_judging(repeat_cli, tmp_path, monkey
         return True
 
     monkeypatch.setattr(runner, "run_once", answer)
-    monkeypatch.setattr(qa, "build_judge", lambda *a: judge)
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: judge)
     monkeypatch.setattr(qa, "release_qa_models", lambda *a: events.append("release"), raising=False)
     path = tmp_path / "questions.json"
     path.write_text(
@@ -66,7 +66,8 @@ def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monke
     stages = {
         s.stage
         for s in list_stages(runner.config)
-        if s.stage.startswith("qa_") and s.stage != "qa_eval_judge"
+        if s.stage.startswith("qa_")
+        and s.stage not in {"qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"}
     }
     assert events[0:2] == ["answer", "close"]
     assert set(events[2:]) == stages
@@ -234,6 +235,23 @@ def test_repeat_one_behaves_as_before(repeat_cli, eval_store, tmp_path, explicit
     assert len(calls) == 1 and (tmp_path / "R.jsonl").exists()
     assert not (tmp_path / "R.repeat.json").exists()
     assert eval_store.writer.execute("SELECT count(*) FROM qa_eval_run").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("args, mode", [((), "local"), (("--judge", "external"), "external")])
+def test_cli_judge_mode_is_chosen_and_saved(repeat_cli, eval_store, monkeypatch, capsys, args, mode):
+    from mailmgr.app import qa
+
+    invoke, _, _ = repeat_cli
+    seen = []
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: seen.append(kw.get("mode")))
+    invoke(*args)
+    assert seen == [mode]
+    conn = eval_store.reader()
+    try:
+        assert persistence.get_eval(conn)["settings"]["judge"] == mode
+    finally:
+        conn.close()
+    assert f"채점 {mode}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("repeat", [0, -1])

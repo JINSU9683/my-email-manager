@@ -5,12 +5,14 @@ import random
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 from mailmgr.core.store import now_utc
 from mailmgr.features.qa.domain.answer import parse_draft
@@ -21,6 +23,71 @@ from mailmgr.features.qa.runner import error_code, tokens_of
 
 Judge = Callable[[str, Sequence[str], str], bool | None]
 """질문·정답 핵심 문자열·출처 링크를 뺀 답변을 받아 같은 뜻을 모두 담았는지 판정한다. 실패는 예외로 알린다."""
+
+JudgeMode = Literal["local", "external"]
+JudgeBy = Literal["local", "external", "backup"]
+
+JUDGE_CONCURRENCY = 4
+"""외부 채점에서 동시에 부르는 채점 수. CLI 호출은 한 번에 6~8초가 걸린다. 평소(로컬) 채점은 차례로 한다."""
+
+JUDGE_SWITCH_AFTER = 2
+"""외부 기본 채점이 잇달아 이만큼 실패하면 남은 문항은 처음부터 대체 채점으로 부른다."""
+
+
+@dataclass(frozen=True)
+class Judges:
+    """채점 방식과 그 채점. 평소(`local`)는 기본 하나를 차례로, 외부(`external`)는 기본이 실패한 문항만
+    대체로 다시 부르고 `JUDGE_CONCURRENCY`개까지 동시에 부른다."""
+
+    primary: Judge
+    backup: Judge | None = None
+    mode: JudgeMode = "local"
+
+    @property
+    def concurrency(self) -> int:
+        return JUDGE_CONCURRENCY if self.mode == "external" else 1
+
+
+class _Fallback:
+    """한 채점 단계 동안의 대체 규칙. 여러 스레드가 함께 부른다."""
+
+    def __init__(self, judges: Judges) -> None:
+        self.judges = judges
+        self.lock = Lock()
+        self.failures = 0
+        self.switched = False
+
+    def __call__(self, question: str, expected: Sequence[str], answer: str) -> tuple[bool, JudgeBy]:
+        backup = self.judges.backup if self.judges.mode == "external" else None
+        with self.lock:
+            use_primary = backup is None or not self.switched
+        if use_primary:
+            try:
+                verdict = self.judges.primary(question, expected, answer)
+                if verdict is None:
+                    raise ValueError("judge_no_verdict")
+            except Exception:
+                if backup is None:
+                    raise
+                with self.lock:
+                    self.failures += 1
+                    self.switched = self.switched or self.failures >= JUDGE_SWITCH_AFTER
+            else:
+                with self.lock:
+                    self.failures = 0
+                return bool(verdict), self.judges.mode
+        if backup is None:  # 기본만 있으면 위에서 예외를 다시 던진다
+            raise RuntimeError("judge_failed")
+        verdict = backup(question, expected, answer)
+        if verdict is None:
+            raise ValueError("judge_no_verdict")
+        return bool(verdict), "backup"
+
+
+def _judges(judge: Judge | Judges | None) -> Judges | None:
+    if judge is None or isinstance(judge, Judges):
+        return judge
+    return Judges(judge)
 
 
 @dataclass(frozen=True)
@@ -170,7 +237,9 @@ def judge_input(question: str, expected: Sequence[str], answer: str) -> str:
 
 def parse_judgement(text: str, expected: Sequence[str]) -> bool:
     """판정 응답을 읽는다. 형식이 틀리면 ValueError, 항목 하나라도 없거나 거짓이면 틀린 것이다."""
-    value = json.loads(text)
+    # CLI 모델은 "JSON 하나만"이라고 해도 코드 블록으로 감싸기도 한다. 감싼 것만 벗긴다.
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n?\s*```\s*", text, re.DOTALL)
+    value = json.loads(fenced.group(1) if fenced else text)
     if not isinstance(value, dict) or not isinstance(value.get("correct"), bool):
         raise ValueError("invalid_judgement")
     items = value.get("items")
@@ -187,23 +256,26 @@ def parse_judgement(text: str, expected: Sequence[str]) -> bool:
 
 
 def _judged(
-    q: Question, answer: str, answer_correct: bool | None, judge: Judge | None
-) -> tuple[bool | None, bool]:
-    """(판정 정확, 판정 실패). 문자열 일치·빈 답변은 모델을 부르지 않는다."""
+    q: Question,
+    answer: str,
+    answer_correct: bool | None,
+    judge: Callable[[str, Sequence[str], str], tuple[bool, JudgeBy]] | None,
+) -> tuple[bool | None, bool, JudgeBy | None]:
+    """(판정 정확, 판정 실패, 판정한 채점). 문자열 일치·빈 답변은 모델을 부르지 않는다."""
     expected = q.turns[-1]
     if not expected.must_contain:
-        return None, False
+        return None, False, None
     if answer_correct:
-        return True, False
+        return True, False, None
     if not strip_citations(answer):
-        return False, False
+        return False, False, None
     if judge is None:
-        return None, False
+        return None, False, None
     try:
-        verdict = judge(expected.question, expected.must_contain, strip_citations(answer))
+        verdict, by = judge(expected.question, expected.must_contain, strip_citations(answer))
     except Exception:
-        return None, True
-    return (None, True) if verdict is None else (bool(verdict), False)
+        return None, True, None
+    return verdict, False, by
 
 
 def _token_score(tokens: TokenUsage) -> dict[str, int]:
@@ -255,6 +327,7 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         answer_accuracy=ratio("answer_correct"),
         judged_accuracy=ratio("judged_correct"),
         judge_failed=sum(bool(s.get("judge_failed")) for s in scores),
+        judge_backup=sum(bool(s.get("judge_backup")) for s in scores),
         unknown_accuracy=ratio("unknown_correct"),
         avg_seconds=sum(s["seconds"] for s in scores) / len(scores) if scores else 0,
         max_seconds=max((s["seconds"] for s in scores), default=0),
@@ -310,8 +383,8 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         questions=len(per_question),
         **counts,
         **{
-            key: sum(r[key] for r in results)
-            for key in ("judge_failed", "unsourced_units", "research_over_two")
+            key: sum(r.get(key, 0) for r in results)
+            for key in ("judge_failed", "judge_backup", "unsourced_units", "research_over_two")
         },
         avg_seconds=sum(r["avg_seconds"] for r in results) / len(results) if results else 0.0,
         input_tokens_per_question=(
@@ -436,7 +509,7 @@ def answer_all(
                     judged = False
                 if judged:
                     # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
-                    score["judged_correct"], score["judge_failed"] = _judged(
+                    score["judged_correct"], score["judge_failed"], _ = _judged(
                         q, result.answer.answer_md, score["answer_correct"], None
                     )
                     if (
@@ -448,6 +521,9 @@ def answer_all(
                 rows[q.id] = row
                 if output:
                     row["questions"] = [turn.question for turn in q.turns]
+                    # 다시 채점(`rejudge_report`)이 문항 파일 없이 정답 핵심 문자열을 읽는다.
+                    if q.turns[-1].must_contain:
+                        row["must_contain"] = list(q.turns[-1].must_contain)
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")
                     output.flush()
             done += 1
@@ -476,22 +552,61 @@ def _rewrite_report(batch: AnswerBatch) -> None:
 
 def judge_pending_rows(
     batch: AnswerBatch,
-    judge: Judge | None = None,
+    judge: Judge | Judges | None = None,
     stopped: Callable[[], bool] = lambda: False,
+    *,
+    concurrency: int | None = None,
 ) -> None:
-    """답변을 다시 실행하지 않고 대기 줄만 채점한다. 완료한 줄마다 안전하게 저장한다."""
-    for q in batch.questions:
+    """답변을 다시 실행하지 않고 대기 줄만 채점한다. 완료한 줄마다 안전하게 저장한다.
+
+    평소(로컬) 채점은 차례로 부른다. 외부 채점은 대기 문항을 `JUDGE_CONCURRENCY`개까지 동시에 부르고,
+    기본이 실패한 문항은 대체로 다시 부르며 기본이 잇달아 실패하면 남은 문항은 대체로만 부른다(`_Fallback`).
+    """
+    judges = _judges(judge)
+    run = _Fallback(judges) if judges else None
+    batch.settings["judge"] = judges.mode if judges else "local"
+    pending = iter(
+        [q for q in batch.questions if q.id in batch.rows and batch.rows[q.id]["score"].get("judge_pending")]
+    )
+    limit = max(1, concurrency or (judges.concurrency if judges else 1))
+
+    def work(q: Question) -> tuple[bool | None, bool, JudgeBy | None] | None:
         if stopped():
-            break
-        row = batch.rows.get(q.id)
-        if row is None or not row["score"].get("judge_pending"):
-            continue
-        score = row["score"]
-        score["judged_correct"], score["judge_failed"] = _judged(
-            q, row["turns"][-1]["answer_md"], score["answer_correct"], judge
-        )
-        score.pop("judge_pending")
-        _rewrite_report(batch)
+            return None  # 중지 뒤에 시작한 문항은 대기로 남긴다(재개 때 채점).
+        row = batch.rows[q.id]
+        return _judged(q, row["turns"][-1]["answer_md"], row["score"]["answer_correct"], run)
+
+    pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="qa-judge")
+    running: dict[Future[tuple[bool | None, bool, JudgeBy | None] | None], Question] = {}
+
+    def fill() -> None:
+        while len(running) < limit and not stopped():
+            q = next(pending, None)
+            if q is None:
+                return
+            running[pool.submit(work, q)] = q
+
+    try:
+        fill()
+        while running:
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                q = running.pop(future)
+                outcome = future.result()  # 채점 중 중단(KeyboardInterrupt 등)은 그대로 올린다.
+                if outcome is None:
+                    continue
+                score = batch.rows[q.id]["score"]
+                score["judged_correct"], score["judge_failed"], by = outcome
+                if by is None:
+                    score.pop("judge_by", None)
+                else:
+                    score["judge_by"] = by
+                score.pop("judge_pending")
+                # 파일 전체를 다시 쓰므로 결과 반영과 저장은 이 스레드에서만 한다.
+                _rewrite_report(batch)
+            fill()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def finish(batch: AnswerBatch) -> dict[str, Any]:
@@ -502,7 +617,10 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
     for q in batch.questions:
         if q.id not in batch.rows:
             continue
-        score = {k: v for k, v in batch.rows[q.id]["score"].items() if k != "judge_pending"}
+        raw = batch.rows[q.id]["score"]
+        # 저장(details)은 숫자·참거짓만 받으므로 채점 이름 대신 대체 채점 여부를 둔다.
+        score = {k: v for k, v in raw.items() if k not in {"judge_pending", "judge_by"}}
+        score["judge_backup"] = raw.get("judge_by") == "backup"
         scores.append(score)
         outcomes[q.id] = dict(
             type=q.type,
@@ -534,7 +652,7 @@ def evaluate(
     seed: int = 1,
     report: Path | None = None,
     resume: bool = False,
-    judge: Judge | None = None,
+    judge: Judge | Judges | None = None,
     before_judge: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     batch = answer_all(
@@ -544,3 +662,78 @@ def evaluate(
         before_judge()
         judge_pending_rows(batch, judge, stopped)
     return finish(batch)
+
+
+def _report_question(row: Mapping[str, Any], known: Mapping[str, Question]) -> Question | None:
+    """보고서 줄의 마지막 턴 질문과 정답 핵심 문자열. 줄에 없으면 문항 파일에서 읽는다."""
+    turns = row.get("turns") or []
+    question = turns[-1].get("question") if turns else None
+    if question is None and row.get("questions"):
+        question = row["questions"][-1]
+    must = row.get("must_contain")
+    if not must and row["id"] in known:
+        must = known[row["id"]].turns[-1].must_contain
+    if not isinstance(question, str):
+        return None
+    return Question(
+        row["id"],
+        row["type"],
+        (QuestionTurn(question, (), tuple(str(s) for s in must) if must else None),),
+    )
+
+
+def _read_report(path: Path) -> Iterator[dict[str, Any]]:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("score"), dict):
+                raise ValueError
+            row["id"], row["type"]
+            yield row
+
+
+def rejudge_path(report: Path, mode: JudgeMode) -> Path:
+    return report.with_name(f"{report.stem}.rejudged-{mode}{report.suffix}")
+
+
+def rejudge_report(
+    report: Path,
+    judge: Judge | Judges | None,
+    questions: Sequence[Question] = (),
+    stopped: Callable[[], bool] = lambda: False,
+) -> tuple[Path, dict[str, Any]]:
+    """답을 다시 받지 않고 보고서의 모델 판정 대상 줄만 지금 채점으로 다시 채점한다.
+
+    문자열 일치로 맞은 문항, 빈 답, 실행 실패, 정답 핵심 문자열이 없는 문항은 그대로 둔다.
+    실행 실패 줄(`turns`가 빈 목록)도 그대로 둔다.
+    결과는 `보고서.rejudged-<local|external>.jsonl`에 쓰고 원본은 바꾸지 않는다.
+    저장(`qa_eval_run`)하지 않는다.
+    """
+    judges = _judges(judge)
+    mode: JudgeMode = judges.mode if judges else "local"
+    try:
+        rows = list(_read_report(report))
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError("평가 보고서 형식을 확인하세요") from None
+    if len({row["id"] for row in rows}) != len(rows):
+        raise ValueError("평가 보고서의 문항 번호가 중복됩니다")
+    known = {q.id: q for q in questions}
+    selected: list[Question] = []
+    for row in rows:
+        q = _report_question(row, known) or Question(row["id"], row["type"], (QuestionTurn(""),))
+        selected.append(q)
+        score = row["score"]
+        answer = row["turns"][-1].get("answer_md", "") if row.get("turns") else ""
+        if (
+            q.turns[-1].must_contain
+            and not score.get("failed")
+            and not score.get("answer_correct")
+            and strip_citations(answer)
+        ):
+            score.update(judged_correct=None, judge_failed=False, judge_pending=True)
+            score.pop("judge_by", None)
+    out = rejudge_path(report, mode)
+    batch = AnswerBatch(selected, {row["id"]: row for row in rows}, now_utc(), {}, out)
+    _rewrite_report(batch)
+    judge_pending_rows(batch, judges, stopped)
+    return out, finish(batch)
