@@ -263,26 +263,38 @@ def _search_eval(args: argparse.Namespace) -> int:
         return 1
 
 
-def _print_summary(result: dict[str, Any]) -> None:
-    def percentage(value: float | None) -> str:
-        return "해당 없음" if value is None else f"{value:.1%}"
+def _percentage(value: float | None) -> str:
+    return "해당 없음" if value is None else f"{value:.1%}"
 
+
+def _print_summary(result: dict[str, Any]) -> None:
     print(
         f"평가 {result['questions']}문항 · "
-        f"출처 정확도 {percentage(result['citation_accuracy'])} · "
-        f"모름 비율 {percentage(result['unknown_rate'])} · "
+        f"출처 정확도 {_percentage(result['citation_accuracy'])} · "
+        f"모름 비율 {_percentage(result['unknown_rate'])} · "
         f"평균 시간 {result['avg_seconds']:.2f}초"
     )
     judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
     print(
-        f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
+        f"판정 정확 {_percentage(result['judged_accuracy'])}{judge_failed} · "
         f"채점 {result.get('settings', {}).get('judge', 'local')} · "
         f"대체 채점 {result.get('judge_backup', 0)}문항 · "
-        f"답변 정확 {percentage(result['answer_accuracy'])} · "
-        f"모름 정확 {percentage(result['unknown_accuracy'])} · "
+        f"답변 정확 {_percentage(result['answer_accuracy'])} · "
+        f"모름 정확 {_percentage(result['unknown_accuracy'])} · "
         f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
         f"다시 검색 초과 {result['research_over_two']}건"
     )
+    if result.get("summary_questions"):
+        print(
+            f"요약·정리 합격 {result['summary_passed']}/{result['summary_scored']}문항 · "
+            f"필수 요점 포함률 {_percentage(result['summary_required_coverage'])} · "
+            f"틀린 요점 {result['summary_wrong_points']}개 · "
+            f"요점 출처 일치 {_percentage(result['summary_citation_accuracy'])} · "
+            f"선택 요점 포함률 {_percentage(result['summary_optional_coverage'])}"
+        )
+        for kind, group in result["by_type"].items():
+            if group.get("summary_questions"):
+                print(f"유형 {kind} · 합격 {group['summary_passed']}/{group['summary_scored']}문항")
     print(
         f"최대 시간 {result['max_seconds']:.2f}초 · "
         f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
@@ -306,12 +318,33 @@ def _print_aggregate(combined: dict[str, Any]) -> None:
     ):
         value = combined[key]
         print(f"{runs}회 평균 {label} {value['mean']:.2f}문항 (최소 {value['min']}, 최대 {value['max']})")
-    for kind, group in combined["by_type"].items():
-        value = group["judged_correct"]
+    if "summary_passed" in combined:
+        passed = combined["summary_passed"]
         print(
-            f"유형 {kind} · 판정 정확 평균 {value['mean']:.2f}/{group['count']}문항 "
-            f"(최소 {value['min']}, 최대 {value['max']})"
+            f"{runs}회 평균 요약·정리 합격 {passed['mean']:.2f}문항 "
+            f"(최소 {passed['min']}, 최대 {passed['max']}) · "
+            f"틀린 요점 합 {combined['summary_wrong_points']}개"
         )
+        for key, label in (
+            ("summary_required_coverage", "필수 요점 포함률"),
+            ("summary_optional_coverage", "선택 요점 포함률"),
+            ("summary_citation_accuracy", "요점 출처 일치"),
+        ):
+            values = combined[key]
+            description = (
+                f"{values['mean']:.1%} (최소 {values['min']:.1%}, 최대 {values['max']:.1%})"
+                if values
+                else "해당 없음"
+            )
+            print(f"{runs}회 평균 {label} {description}")
+    for kind, group in combined["by_type"].items():
+        if "summary_passed" in group:
+            value = group["summary_passed"]
+            label = f"합격 평균 {value['mean']:.2f}문항"
+        else:
+            value = group["judged_correct"]
+            label = f"판정 정확 평균 {value['mean']:.2f}/{group['count']}문항"
+        print(f"유형 {kind} · {label} (최소 {value['min']}, 최대 {value['max']})")
 
 
 def _qa_rejudge(args: argparse.Namespace) -> int:

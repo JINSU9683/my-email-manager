@@ -14,7 +14,7 @@ from mailmgr.app.assembly import open_store
 from mailmgr.core.llm import EndpointKind, LlmGateway, MemoryCredentialStore
 from mailmgr.core.llm.config import list_endpoints, list_models, load_stage, save_stage
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.features.qa import evaluation
+from mailmgr.features.qa import evaluation, summary_scoring
 
 
 @pytest.fixture
@@ -342,3 +342,78 @@ def test_cli_rejudge_defaults_to_local_judge(store, tmp_path, monkeypatch, capsy
     rows = [json.loads(x) for x in out_file.read_text(encoding="utf-8").splitlines()]
     assert [r["score"]["judge_by"] for r in rows] == ["local", "local"]
     assert "채점 local" in capsys.readouterr().out
+
+
+def test_summary_external_judge_shares_fallback_with_fact_judge(store, tmp_path, monkeypatch):
+    from mailmgr.app import qa
+
+    question = evaluation.Question(
+        "s",
+        "thread_summary",
+        (evaluation.QuestionTurn("요약", (10,)),),
+        summary_scoring.SummarySpec(
+            tuple(summary_scoring.SummaryPoint(f"요점 {i}", True, (f"값 {i}",), (10,)) for i in range(1, 6)),
+            (summary_scoring.ForbiddenPoint("옛 값", "old_value"),),
+        ),
+    )
+    row = rejudge_rows()[0]
+    row.update(
+        id="s",
+        type="thread_summary",
+        questions=["요약"],
+        turns=[dict(question="요약", answer_md="값 1 값 2 값 3 값 4 다른 표현 [1](#cite-1)")],
+        summary_units=[dict(n=1, text="값 1 값 2 값 3 값 4 다른 표현", mail_ids=[10])],
+    )
+    path = tmp_path / "mixed.jsonl"
+    path.write_text(
+        "\n".join(json.dumps(r) for r in [rejudge_rows()[0], row, rejudge_rows()[1]]), encoding="utf-8"
+    )
+    messages_seen = []
+    stages_seen = []
+
+    class Chat(BaseChatModel):
+        stage: str
+
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            messages_seen.append((self.stage, [m.content for m in messages]))
+            if self.stage == "qa_eval_judge_external":
+                payload = json.loads(messages[1].content)
+                reply = '{"points":[],"forbidden":[]}' if "points" in payload else '{"wrong":true}'
+            elif "points" in json.loads(messages[1].content):
+                reply = '{"points":[{"n":5,"covered":true,"line":1}],"forbidden":[{"n":1,"asserted":false}]}'
+            else:
+                reply = YES
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(reply))])
+
+    def factory(endpoint, stage, key):
+        stages_seen.append((stage.stage, stage.max_tokens))
+        return Chat(stage=stage.stage)
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(), tmp_path / "logs", chat_factory=factory, config=store.config
+    )
+    monkeypatch.setattr(qa, "LlmGateway", lambda *args, **kwargs: gateway)
+    monkeypatch.setattr(evaluation, "JUDGE_CONCURRENCY", 1)
+    lease = Lease()
+    judges = qa.build_judge(store.data_dir, store.config, lease, mode="external")
+    out, scored = evaluation.rejudge_report(path, judges, [question])
+    assert scored["summary_passed"] == 1 and scored["judge_backup"] == 3 and scored["judge_failed"] == 0
+    rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert rows[1]["score"]["judge_by"] == "backup"
+    assert [stage for stage, _ in messages_seen].count("qa_eval_judge_external") == 4
+    assert {tokens for _, tokens in stages_seen} == {512, 1024}
+    prompt, payload = next(
+        m[:2] for stage, m in messages_seen if stage.endswith("backup") and "points" in json.loads(m[1])
+    )
+    assert prompt == package_prompt("qa_eval_summary_judge")
+    assert json.loads(payload) == {
+        "question": "요약",
+        "points": [{"n": 5, "text": "요점 5"}],
+        "forbidden": [{"n": 1, "text": "옛 값", "kind": "old_value"}],
+        "units": [{"n": 1, "text": "값 1 값 2 값 3 값 4 다른 표현"}],
+    }
+    assert lease.models == []
