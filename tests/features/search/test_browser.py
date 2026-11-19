@@ -27,10 +27,11 @@ from mailmgr.app.security import LocalOnlyMiddleware
 from mailmgr.app.viewer_api import make_router as viewer_router
 from mailmgr.core.llm import LlmGateway, LlmResult
 from mailmgr.core.store import Store
+from mailmgr.features.ingestion.domain.props import PR_BODY, PT_UNICODE, MessageBag, Prop
 from mailmgr.features.search.domain.query import TUNING
 from mailmgr.features.search.query import SearchService, _Request
 
-from .conftest import FakeEmbedding, add_mail, indexer, run_index
+from .conftest import BODY, FakeEmbedding, add_mail, indexer, run_index
 
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 WEB_DIST = Path(__file__).resolve().parents[3] / "web/dist"
@@ -498,8 +499,14 @@ def test_search_chips_threads_pagination_and_viewer(
     with store.batch() as conn:
         for mid in (1, 2, 3):
             add_mail(conn, mid, state="record_only" if mid == 2 else "indexed")
+        raw = MessageBag(props={PR_BODY: Prop(PT_UNICODE, BODY.encode("utf-16-le"))}).to_bytes()
+        raw_id = conn.execute(
+            "INSERT INTO raw_object(blob_hash,format,size,captured_at) VALUES (?,'pst_props',?,'2026-01-10')",
+            (store.blobs.put(raw), len(raw)),
+        ).lastrowid
         conn.execute(
-            "UPDATE mail SET sender_name='검수자',sender_address='review@example.test',is_restored=1"
+            "UPDATE mail SET sender_name='검수자',sender_address='review@example.test',canonical_raw_id=?",
+            (raw_id,),
         )
         conn.execute("UPDATE mail SET received_at='2026-01-10T10:00:00Z' WHERE id IN (1,2)")
         conn.execute("UPDATE mail SET received_at='2026-02-10T10:00:00Z' WHERE id=3")

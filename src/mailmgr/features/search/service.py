@@ -50,6 +50,7 @@ from mailmgr.features.search.domain.rules import (
     without_signature,
 )
 from mailmgr.features.search.domain.threads import thread_input_hash, thread_vector_text
+from mailmgr.features.search.quotes import QUOTE_LABEL, QuoteBlock, quote_blocks, quote_text
 
 INDEX = "search.index"
 ELIGIBLE = frozenset({"indexed", "record_only"})
@@ -72,7 +73,8 @@ def _raw_hash(*parts: Any) -> str:
 def indexing_pending() -> tuple[str, tuple[Any, ...]]:
     predicate, args = unfinished(INDEX, INDEX_TYPES, _raw_hash("pipeline"))
     return (
-        "(" + predicate + ") OR (EXISTS (SELECT 1 FROM mail_body b WHERE b.mail_id=m.id)"  # noqa: S608
+        "(" + predicate + ") OR (m.is_restored=0 AND EXISTS"  # noqa: S608
+        " (SELECT 1 FROM mail_body b WHERE b.mail_id=m.id)"
         " AND NOT EXISTS (SELECT 1 FROM index_source i WHERE i.owner_kind='mail'"
         " AND i.owner_key=CAST(m.id AS TEXT)))",
         args,
@@ -164,15 +166,19 @@ class StaleChunk(ValueError):
 
 
 @dataclass(frozen=True)
+class Chunk:
+    part: str
+    start: int
+    end: int
+    text: str
+
+
+@dataclass(frozen=True)
 class Source:
     kind: str
     key: str
     state: str
-    part: str
-    content: str
-    prefix: str
-    suffix: str
-    spans: list[tuple[int, int]]
+    chunks: list[Chunk]
     keywords: tuple[str, str, str] | None = None
     grams: str = ""
     raw_input_hash: str = ""
@@ -180,7 +186,7 @@ class Source:
 
     @property
     def texts(self) -> list[str]:
-        return [vector_text(self.prefix, self.content[start:end], self.suffix) for start, end in self.spans]
+        return [chunk.text for chunk in self.chunks]
 
     @property
     def fingerprint(self) -> str:
@@ -319,19 +325,63 @@ def _source(
     grams: str = "",
     raw_input_hash: str = "",
     file_grams: str = "",
+    quotes: tuple[QuoteBlock, ...] = (),
 ) -> Source:
     prefix, suffix = context_lines(clean_text(title), clean_text(summary), relations, count)
     spans = [] if short else index_spans(part, content, count)
-    return Source(
-        kind, key, state, part, content, prefix, suffix, spans, keywords, grams, raw_input_hash, file_grams
+    chunks = [
+        Chunk(part, start, end, vector_text(prefix, content[start:end], suffix)) for start, end in spans
+    ]
+    offset = 0
+    for quote in quotes:
+        header = vector_text(QUOTE_LABEL, quote.header)
+        # 제목·요약이 300토큰을 채워도 인용 표지와 머리글을 위한 자리를 남긴다.
+        quote_prefix, _ = context_lines(prefix, header, [], count, limit=400)
+        start_of_body = offset + (len(quote.header) + 1 if quote.header else 0)
+        chunks.extend(
+            Chunk(
+                "quote",
+                start_of_body + start,
+                start_of_body + end,
+                vector_text(quote_prefix, quote.body[start:end]),
+            )
+            for start, end in index_spans("quote", quote.body, count)
+        )
+        offset += len(quote.text) + 2  # 정본 인용 글에서 블록 사이의 빈 줄
+    return Source(kind, key, state, chunks, keywords, grams, raw_input_hash, file_grams)
+
+
+def _mail_input_hash(
+    mid: int,
+    row: sqlite3.Row,
+    relations: list[str],
+    files: list[tuple[str, str, str, str, str, str]],
+    quotes: tuple[QuoteBlock, ...],
+) -> str:
+    # 인용이 없는 메일의 기존 요약값은 유지한다.
+    return _raw_hash(
+        "mail",
+        mid,
+        "",
+        row["subject"],
+        row["new_body_md"],
+        row["signature_md"],
+        row["title"],
+        row["summary"],
+        relations,
+        files,
+        *(("quote", quotes) if quotes else ()),
     )
 
 
 def _mail_raw_hash(
-    conn: sqlite3.Connection, mid: int, names: FileNames, model_name: str
-) -> tuple[str, list[tuple[str, str, str, str, str, str]]] | None:
+    conn: sqlite3.Connection,
+    mid: int,
+    names: FileNames,
+    quotes: tuple[QuoteBlock, ...] | None = None,
+) -> tuple[str | None, list[tuple[str, str, str, str, str, str]]] | None:
     row = conn.execute(
-        "SELECT m.subject, b.new_body_md, b.signature_md, t.title, mi.summary"
+        "SELECT m.subject, m.is_restored, b.new_body_md, b.signature_md, t.title, mi.summary"
         " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
         " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
         " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done' WHERE m.id=?",
@@ -339,7 +389,11 @@ def _mail_raw_hash(
     ).fetchone()
     if row is None:
         return None
-    refs = _files(conn, mid)
+    file_inputs = [_file_raw_input(conn, kind, key, name, names) for kind, key, name in _files(conn, mid)]
+    if row["is_restored"]:
+        return None, file_inputs
+    if quotes is None:
+        quotes = tuple(quote_blocks(conn, mid).get(mid, ()))
     relations = [
         str(r[0])
         for r in conn.execute(
@@ -348,22 +402,7 @@ def _mail_raw_hash(
             (mid,),
         )
     ]
-    file_inputs = [_file_raw_input(conn, kind, key, name, names) for kind, key, name in refs]
-    return (
-        _raw_hash(
-            "mail",
-            mid,
-            model_name,
-            row["subject"],
-            row["new_body_md"],
-            row["signature_md"],
-            row["title"],
-            row["summary"],
-            relations,
-            file_inputs,
-        ),
-        file_inputs,
-    )
+    return _mail_input_hash(mid, row, relations, file_inputs, quotes), file_inputs
 
 
 def _mail_source(
@@ -373,9 +412,10 @@ def _mail_source(
     count: TokenCounter,
     cache: FileCache,
     names: FileNames | None = None,
+    quotes: tuple[QuoteBlock, ...] | None = None,
 ) -> tuple[Source | None, list[FileInput]]:
     row = conn.execute(
-        "SELECT m.subject, b.new_body_md, b.signature_md, t.title, mi.summary"
+        "SELECT m.subject, m.is_restored, b.new_body_md, b.signature_md, t.title, mi.summary"
         " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
         " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
         " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done' WHERE m.id=?",
@@ -393,18 +433,25 @@ def _mail_source(
         if (kind, key) not in cache:
             cache[(kind, key)] = _file_input(conn, kind, key, name, count, names)
         value = cache[(kind, key)]
-        raw_file_inputs.append((value.kind, value.key, value.name, value.description, value.text, value.part))
         files.append(value)
+        if row["is_restored"]:
+            continue
+        raw_file_inputs.append((value.kind, value.key, value.name, value.description, value.text, value.part))
         file_tokens.extend(tokenizer.analyze(name))
         file_tokens.extend(value.keyword_tokens)
         # 이름은 추출 실패 첨부에도 남긴다. 원래 철자와 Kiwi 단어를 함께 검색한다.
         keyword_files.append(
             " ".join(dict.fromkeys([name, *default_tokenizer()(name).split(), *value.keywords.split()]))
         )
+    if row["is_restored"]:
+        return None, files
+    if quotes is None:
+        quotes = tuple(quote_blocks(conn, mid).get(mid, ()))
     body = without_signature(row["new_body_md"], row["signature_md"])
     plain = plain_text(body)
+    keyword_body = plain_text(body + "\n\n" + quote_text(quotes)) if quotes else plain
     grams, file_grams = split_gram_fields(
-        [*tokenizer.analyze(row["subject"] or ""), *tokenizer.analyze(plain)], file_tokens
+        [*tokenizer.analyze(row["subject"] or ""), *tokenizer.analyze(keyword_body)], file_tokens
     )
     relations = [
         str(r[0])
@@ -424,22 +471,12 @@ def _mail_source(
         row["summary"] or "",
         relations,
         count,
-        (row["subject"] or "", plain, " ".join(keyword_files)),
+        (row["subject"] or "", keyword_body, " ".join(keyword_files)),
         short=is_short_reply(plain, bool(refs)),
         grams=grams,
         file_grams=file_grams,
-        raw_input_hash=_raw_hash(
-            "mail",
-            mid,
-            "",
-            row["subject"],
-            row["new_body_md"],
-            row["signature_md"],
-            row["title"],
-            row["summary"],
-            relations,
-            raw_file_inputs,
-        ),
+        raw_input_hash=_mail_input_hash(mid, row, relations, raw_file_inputs, quotes),
+        quotes=quotes,
     ), files
 
 
@@ -470,7 +507,7 @@ def _matches_index(conn: sqlite3.Connection, source: Source, fingerprint: str) -
         (source.kind, source.key),
     )
     return [tuple(r) for r in positions] == [
-        (seq, source.part, start, end) for seq, (start, end) in enumerate(source.spans)
+        (seq, chunk.part, chunk.start, chunk.end) for seq, chunk in enumerate(source.chunks)
     ]
 
 
@@ -504,6 +541,7 @@ def chunk_text(
         raise KeyError(chunk_id)
     count = count_tokens if count_tokens is not None else model_counter(row["embed_model"])
     kind, key = row["owner_kind"], row["owner_key"]
+    seq = int(row["seq"])
     cache_key = (kind, key, row["input_hash"])
     if cache is not None:
         revision = (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
@@ -512,10 +550,7 @@ def chunk_text(
             cache.files.clear()
             cache.revision = revision
         if cache_key in cache.sources:
-            cached_source = cache.sources[cache_key]
-            return vector_text(
-                cached_source.prefix, cached_source.content[row["start"] : row["end"]], cached_source.suffix
-            )
+            return cache.sources[cache_key].chunks[seq].text
     source: Source | None = None
     if kind == "mail":
         source, _ = _mail_source(conn, int(key), "", count, cache.files if cache is not None else {})
@@ -537,7 +572,7 @@ def chunk_text(
         raise StaleChunk("원천이 바뀌었습니다. 다시 색인이 필요합니다")
     if cache is not None:
         cache.sources[cache_key] = source
-    return vector_text(source.prefix, source.content[row["start"] : row["end"]], source.suffix)
+    return source.chunks[seq].text
 
 
 class IndexJob:
@@ -577,11 +612,15 @@ class IndexJob:
         conn: sqlite3.Connection,
         mail_ids: set[int] | None = None,
         file_keys: set[tuple[str, str]] | None = None,
+        *,
+        quotes_by_mail: dict[int, list[QuoteBlock]] | None = None,
     ) -> dict[tuple[str, str], Source]:
         result: dict[tuple[str, str], Source] = {}
         files: dict[tuple[str, str], tuple[FileInput, str]] = {}
         cache: FileCache = {}
         names = _file_names(conn)
+        if quotes_by_mail is None:
+            quotes_by_mail = quote_blocks(conn)
         query = "SELECT mail_id FROM mail_body"
         args: tuple[Any, ...] = ()
         if mail_ids is not None and file_keys is None:
@@ -605,11 +644,20 @@ class IndexJob:
             selected.append((mid, str(state)))
         for index, (mid, state) in enumerate(selected):
             if index % 64 == 0:
-                self._prime_source_inputs(conn, [item[0] for item in selected[index : index + 64]])
-            source, values = _mail_source(conn, mid, state, self.embedding.count_tokens, cache, names)
-            if source is None:
-                continue
-            result[("mail", str(mid))] = source
+                self._prime_source_inputs(
+                    conn, [item[0] for item in selected[index : index + 64]], quotes_by_mail
+                )
+            source, values = _mail_source(
+                conn,
+                mid,
+                state,
+                self.embedding.count_tokens,
+                cache,
+                names,
+                tuple(quotes_by_mail.get(mid, ())),
+            )
+            if source is not None:
+                result[("mail", str(mid))] = source
             for value in values:
                 if (value.kind == "image" and value.description) or (
                     value.kind == "attachment" and value.text.strip()
@@ -624,7 +672,9 @@ class IndexJob:
             result[owner] = _file_source(value, state, self.embedding.count_tokens)
         return result
 
-    def _prime_source_inputs(self, conn: sqlite3.Connection, ids: list[int]) -> None:
+    def _prime_source_inputs(
+        self, conn: sqlite3.Connection, ids: list[int], quotes_by_mail: dict[int, list[QuoteBlock]]
+    ) -> None:
         """원격 어댑터가 있으면 실행 목록의 공통 입력을 묶어 보내 최근 결과 캐시를 채운다."""
         count_batch = getattr(self.embedding, "count_tokens_batch", None)
         analyze_batch = getattr(default_tokenizer(), "analyze_batch", None)
@@ -634,16 +684,19 @@ class IndexJob:
         counts: list[str] = []
         marks = ",".join("?" for _ in ids)
         rows = conn.execute(
-            "SELECT m.subject,b.new_body_md,b.signature_md,t.title,mi.summary FROM mail m"  # noqa: S608
+            "SELECT m.id,m.subject,b.new_body_md,b.signature_md,t.title,mi.summary FROM mail m"  # noqa: S608
             " JOIN mail_body b ON b.mail_id=m.id"
             " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
             " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done'"
-            f" WHERE m.id IN ({marks}) ORDER BY m.id",
+            f" WHERE m.is_restored=0 AND m.id IN ({marks}) ORDER BY m.id",
             ids,
         )
         for row in rows:
             body = source_text("mail_body", row["new_body_md"], signature=row["signature_md"])
-            plain = plain_text(without_signature(row["new_body_md"], row["signature_md"]))
+            quotes = quotes_by_mail.get(row["id"], ())
+            plain = plain_text(
+                without_signature(row["new_body_md"], row["signature_md"]) + "\n\n" + quote_text(quotes)
+            )
             words.extend((row["subject"] or "", plain))
             prefix = "\n".join(
                 text.strip()
@@ -653,7 +706,7 @@ class IndexJob:
                 )
                 if text.strip()
             )
-            counts.extend((body, prefix))
+            counts.extend((body, prefix, *(quote.body for quote in quotes)))
         if callable(analyze_batch):
             analyze_batch(list(dict.fromkeys(text for text in words if len(text) <= 20000)))
         if callable(count_batch):
@@ -930,9 +983,11 @@ class IndexJob:
     def _scoped_changes(
         self, conn: sqlite3.Connection, ids: set[int]
     ) -> list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]]:
+        quotes_by_mail = quote_blocks(conn)
+        ids = ids | self._changed_quote_mails(conn, ids, quotes_by_mail)
         if not ids:
             return []
-        sources = self.sources(conn, ids)
+        sources = self.sources(conn, ids, quotes_by_mail=quotes_by_mail)
         for owner, file_source in list(sources.items()):
             if owner[0] != "mail" and file_source.state != "indexed":
                 users = conn.execute(
@@ -977,6 +1032,32 @@ class IndexJob:
             ) or (_has_raw_input_column(conn) and old["raw_input_hash"] != source.raw_input_hash):
                 changes.append((owner, source, old))
         return changes
+
+    def _changed_quote_mails(
+        self, conn: sqlite3.Connection, ids: set[int], quotes_by_mail: dict[int, list[QuoteBlock]]
+    ) -> set[int]:
+        """묶음 밖으로 인용의 주인이 바뀌는 경우와 옛 복원 메일 행도 함께 처리한다."""
+        raw_column = _has_raw_input_column(conn)
+        hashes = "s.raw_input_hash" if raw_column else "NULL"
+        existing = {
+            int(key): raw_hash
+            for key, raw_hash in conn.execute(
+                f"SELECT s.owner_key,{hashes} FROM index_source s"  # noqa: S608 - 열 식 두 가지 중 하나
+                " WHERE s.owner_kind='mail' AND s.owner_key IN ("
+                " SELECT owner_key FROM index_chunk WHERE owner_kind='mail' AND part='quote'"
+                " UNION SELECT CAST(id AS TEXT) FROM mail WHERE is_restored=1)"
+            )
+        }
+        candidates = (existing.keys() | quotes_by_mail.keys()) - ids
+        if not candidates:
+            return set()
+        names = _file_names(conn)
+        changed = set()
+        for mid in candidates:
+            raw = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())))
+            if raw is None or raw[0] is None or existing.get(mid) != raw[0]:
+                changed.add(mid)
+        return changed
 
     def _changes(
         self, conn: sqlite3.Connection
@@ -1049,6 +1130,7 @@ class IndexJob:
         self, conn: sqlite3.Connection, previous: dict[tuple[str, str], sqlite3.Row]
     ) -> dict[tuple[str, str], tuple[str, str]] | None:
         names = _file_names(conn)
+        quotes_by_mail = quote_blocks(conn)
         result: dict[tuple[str, str], tuple[str, str]] = {}
         file_states: dict[tuple[str, str], tuple[str, str]] = {}
         for row in conn.execute("SELECT mail_id FROM mail_body ORDER BY mail_id"):
@@ -1057,10 +1139,11 @@ class IndexJob:
             if state not in ELIGIBLE:
                 continue
             key = str(mid)
-            raw_input = _mail_raw_hash(conn, mid, names, "")
+            raw_input = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())))
             if raw_input is None:
                 return None
-            result[("mail", key)] = (raw_input[0], str(state))
+            if raw_input[0] is not None:
+                result[("mail", key)] = (raw_input[0], str(state))
             for raw_file in raw_input[1]:
                 kind, file_key, _name, description, content, _part = raw_file
                 owner = (kind, file_key)
@@ -1127,8 +1210,11 @@ class IndexJob:
         conn.execute("DELETE FROM fts_doc")
         cache: FileCache = {}
         names = _file_names(conn)
+        quotes_by_mail = quote_blocks(conn)
         for mid in mids:
-            source, _ = _mail_source(conn, mid, "", self.embedding.count_tokens, cache, names)
+            source, _ = _mail_source(
+                conn, mid, "", self.embedding.count_tokens, cache, names, tuple(quotes_by_mail.get(mid, ()))
+            )
             if source is not None and source.keywords is not None:
                 self._write_keywords(conn, mid, source.keywords, source.grams, source.file_grams)
         conn.execute("DELETE FROM search_keyword_rebuild")
@@ -1173,7 +1259,7 @@ class IndexJob:
                     now_utc(),
                 ),
             )
-        for seq, ((start, end), text) in enumerate(zip(source.spans, source.texts, strict=True)):
+        for seq, piece in enumerate(source.chunks):
             vector = _checked_vector(next(vectors))
             chunk = conn.execute(
                 "INSERT INTO index_chunk(owner_kind,owner_key,seq,part,start,end,token_count,embed_model)"
@@ -1182,10 +1268,10 @@ class IndexJob:
                     source.kind,
                     source.key,
                     seq,
-                    source.part,
-                    start,
-                    end,
-                    self.embedding.count_tokens(text),
+                    piece.part,
+                    piece.start,
+                    piece.end,
+                    self.embedding.count_tokens(piece.text),
                     self.embedding.model_name,
                 ),
             )

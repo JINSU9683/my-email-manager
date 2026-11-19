@@ -194,9 +194,12 @@ def test_orphan_cleanup_preserves_shared_then_removes_all_owned_data(env: tuple)
         "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,status) VALUES (?,'hash','image',0,'done')",
         (rid,),
     )
+    # 복원 메일도 직접 색인하던 검색 v9의 행을 남긴다.
+    conn.execute("UPDATE mail SET is_restored=0 WHERE id=?", (rid,))
     conn.commit()
     search_runner, _ = indexer(store, FakeEmbedding())
     run_index(search_runner)
+    conn.execute("UPDATE mail SET is_restored=1 WHERE id=?", (rid,))
     okf_root = store.data_dir / "okf"
     okf_runner = JobRunner(store, {OKF_RENDER: OkfRenderJob(okf_root, triage_state=current_state)})
     assert okf_runner.run(okf_runner.submit(OKF_RENDER)) == JobState.DONE
