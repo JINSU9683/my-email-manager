@@ -791,7 +791,8 @@ class LlmCall:
                 schema = cli_tool_schema(self.tools)
                 messages = json_messages(messages)
             # JSON 응답 단계에는 스키마를 주지 않는다. 속성 없는 객체 스키마를 Codex는 거부하고(400
-            # invalid_json_schema) Claude는 빈 객체 {}를 돌려준다(2026-11-20 실측). 프롬프트와 단계 검증에 맡긴다.
+            # invalid_json_schema) Claude는 빈 객체 {}를 돌려준다(2026-11-20 실측).
+            # 프롬프트와 단계 검증에 맡긴다.
             return chat.invoke(messages, output_schema=schema, cancelled=self.cancelled)
         if self.tools and self.st.tool_mode == "json":
             return chat.invoke(json_messages(messages))
