@@ -98,7 +98,7 @@ def test_unsourced_units_rejected_once_then_dropped():
         tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
-    result = run("몇 통?", deps=deps)
+    result = run("몇 통?", deps=deps, budget=Budget(max_calls=3))
     # 숫자 없는 집계 주장은 모델이 허용해도 코드가 제거한다.
     assert result.answer.outcome == "unknown" and result.answer.removed_count == 2
     assert "근거 없는 사실" not in result.answer.answer_md
@@ -203,6 +203,259 @@ def test_verify_failure_fails_turn_without_answer():
     responses[-1] = RuntimeError("비밀 답변")
     with pytest.raises(VerifyFailed):
         run("질문", deps=setup(*responses))
+
+
+_FIRST_ANSWER = "납품 일정입니다. [1,2]\n\n날짜는 20일입니다. [1]"
+
+
+def submit(answer, *not_found):
+    return tool("submit_answer", answer=answer, not_found=list(not_found))
+
+
+def verdicts(*supported):
+    return {"units": [dict(n=n, supported=ok) for n, ok in enumerate(supported, start=1)]}
+
+
+def verification_steps(result):
+    steps = [step for step in result.process["steps"] if step["tool"] == "check_evidence"]
+    for step in steps:
+        assert set(step) == {"tool", "removed", "sent_back", "seconds"} and step["seconds"] >= 0
+    return [(step["removed"], step["sent_back"]) for step in steps]
+
+
+def test_verify_sends_back_and_recovers_with_only_changed_units_checked():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        submit("납품   일정입니다. [2,1]\n\n날짜는 20일입니다. [2]"),
+        {"units": [dict(n=2, supported=True)]},
+    )
+    progress = []
+    result = run("납품과 날짜는?", deps=deps, progress=progress.append)
+
+    assert result.answer.outcome == "answered" and "날짜는 20일" in result.answer.answer_md
+    assert result.answer.removed_count == 0 and result.process["removed"] == []
+    assert result.main_calls == 3 and result.llm_calls == 6
+    assert progress[-5:] == ["verify", "agent", "verify", "compose", "done"]
+    assert stages(deps) == ["qa_main", "qa_main", "qa_coverage", "qa_verify", "qa_main", "qa_verify"]
+    sent = deps.llm.calls[4][1][-1]
+    assert isinstance(sent, HumanMessage)
+    assert "인용한 근거가 이 문장을 받치지 않습니다" in sent.text
+    assert "날짜는 20일입니다." in sent.text and "[1]" in sent.text
+    assert "납품 일정입니다." in sent.text and "[2]" in sent.text and _FIRST_ANSWER in sent.text
+    assert all(word in sent.text for word in ("①", "②", "③", "find_evidence", "not_found", "submit_answer"))
+    repeated = json.loads(deps.llm.calls[-1][1][0].text.split("\n", 1)[1])["units"]
+    assert [(unit["n"], unit["text"]) for unit in repeated] == [(2, "날짜는 20일입니다.")]
+    assert verification_steps(result) == [(1, True), (0, False)]
+
+
+def test_same_tool_conditions_are_blocked_after_evidence_correction_before_resubmission():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        tool("thread_status", mail_id=1, view="overview"),
+        submit("납품 일정입니다. [1,2]\n\n날짜는 20일입니다. [2]"),
+        {"units": [dict(n=2, supported=True)]},
+    )
+    result = run("납품과 날짜는?", deps=deps)
+
+    main_inputs = [messages for stage, messages, _, _ in deps.llm.calls if stage == "qa_main"]
+    correction = main_inputs[2][-1]
+    assert isinstance(correction, HumanMessage)
+    assert "인용한 근거가 이 문장을 받치지 않습니다" in correction.text
+    repeated = main_inputs[3][-1]
+    assert isinstance(repeated, ToolMessage)
+    assert "이미 본 결과입니다. 앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeated.text
+    assert result.ledger.numbers == {1, 2}
+    steps = result.process["steps"]
+    assert [step["tool"] for step in steps if step["tool"] != "check_coverage"] == [
+        "thread_status",
+        "check_evidence",
+        "thread_status",
+        "check_evidence",
+    ]
+    assert [step.get("repeated", False) for step in steps if step["tool"] == "thread_status"] == [False, True]
+    assert verification_steps(result) == [(1, True), (0, False)]
+    assert result.answer.outcome == "answered" and "날짜는 20일" in result.answer.answer_md
+
+
+def test_verify_second_round_removes_unsupported_without_another_send_back():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        submit(_FIRST_ANSWER),
+        verdicts(False, False),
+    )
+    result = run("납품과 날짜는?", deps=deps)
+    assert result.answer.outcome == "partial" and "날짜는" not in result.answer.answer_md
+    assert result.answer.removed_count == 1 and result.main_calls == 3
+    assert result.process["removed"] == [
+        dict(text="날짜는 20일입니다.", reason="unsupported", cited=[1], round=2)
+    ]
+    assert verification_steps(result) == [(1, True), (1, False)]
+
+
+def test_verify_keeps_first_when_retry_passes_fewer_units():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER, "첫 미확인"),
+        verdicts(True, False),
+        submit("납품 일정입니다. [2]", "두 번째 미확인"),
+        verdicts(False),
+    )
+    result = run("납품과 날짜는?", deps=deps)
+    assert "납품 일정입니다." in result.answer.answer_md and result.answer.not_found == ("첫 미확인",)
+    assert result.process["removed"] == [
+        dict(text="날짜는 20일입니다.", reason="unsupported", cited=[1], round=1)
+    ]
+    assert verification_steps(result) == [(1, True), (1, False)]
+
+
+@pytest.mark.parametrize(
+    "final_reply",
+    [
+        LlmResult("글만", 1, "fake", "fake"),
+        tool("submit_answer", answer=42),
+        TimeoutError("마무리 호출 시간 초과"),
+    ],
+)
+def test_verify_keeps_first_without_valid_retry_at_limit(final_reply):
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER, "첫 미확인"),
+        verdicts(True, False),
+        LlmResult("글만", 1, "fake", "fake"),
+        final_reply,
+    )
+    result = run("납품과 날짜는?", deps=deps, budget=Budget(max_calls=3))
+    assert [spec.name for spec in deps.llm.calls[-1][2]] == ["submit_answer"]
+    assert "납품 일정입니다." in result.answer.answer_md and result.answer.not_found == ("첫 미확인",)
+    assert "limit_reached" in result.answer.notices
+    assert result.process["removed"][0]["round"] == 1
+    assert verification_steps(result) == [(1, True)]
+
+
+def test_verify_uses_valid_finalization_after_retry():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        LlmResult("글만", 1, "fake", "fake"),
+        submit("납품 일정입니다. [1,2]", "날짜"),
+    )
+    result = run("납품과 날짜는?", deps=deps, budget=Budget(max_calls=3))
+    assert result.answer.outcome == "partial" and result.answer.not_found == ("날짜",)
+    assert result.answer.removed_count == 0 and stages(deps).count("qa_verify") == 1
+    assert verification_steps(result) == [(1, True), (0, False)]
+
+
+@pytest.mark.parametrize("max_calls, remaining, uses_final", [(1, 90, True), (2, 90, False), (8, 29, False)])
+def test_verify_skips_send_back_at_final_call_call_limit_or_short_time(max_calls, remaining, uses_final):
+    now = [0.0]
+
+    def after_call():
+        if deps.llm.calls[-1][0] == "qa_verify":
+            now[0] = 90 - remaining
+
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        after_call=after_call,
+    )
+    result = run("납품과 날짜는?", deps=deps, budget=Budget(max_calls=max_calls, clock=lambda: now[0]))
+    assert ([spec.name for spec in deps.llm.calls[1][2]] == ["submit_answer"]) is uses_final
+    assert result.answer.outcome == "partial" and "날짜는" not in result.answer.answer_md
+    assert result.process["removed"][0]["round"] == 1
+    assert verification_steps(result) == [(1, False)]
+
+
+def test_verify_correction_caps_rejected_units_and_keeps_entire_original():
+    original = "\n".join(["- 확인된 일정 [1]", *(f"- {'가' * 130}{i} [1,2]" for i in range(6))])
+    deps = setup(
+        tool("thread_status", mail_id=1), submit(original), verdicts(True), submit("확인된 일정 [1]")
+    )
+    result = run("일정은?", deps=deps)
+    sent = deps.llm.calls[-1][1][-1].text
+    correction_body, previous_answer = sent.split("이전에 제출한 답:\n", 1)
+    assert previous_answer.startswith(original)
+    rejected = [line for line in correction_body.splitlines() if line.startswith("- 가")]
+    assert len(rejected) == 5
+    assert all(
+        "가" * 120 in line and "가" * 121 not in line and "[1]" in line and "[2]" in line for line in rejected
+    )
+    assert result.answer.removed_count == 0 and verification_steps(result) == [(6, True), (0, False)]
+
+
+def test_verify_follows_rule_four_and_coverage_and_rechecks_retry_format():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit("출처 없는 문장"),
+        submit(_FIRST_ANSWER),
+        covered("다른 날짜"),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        tool("submit_answer", answer=42),
+        submit("납품 일정입니다. [1,2]\n\n출처가 여전히 없는 문장"),
+    )
+    result = run("납품과 날짜는?", deps=deps)
+    corrections = [ms[-1].text for stage, ms, _, _ in deps.llm.calls if stage == "qa_main"][2:]
+    assert "근거 번호가 없어" in corrections[0]
+    assert "아래 항목에 답하지 않았습니다" in corrections[1]
+    assert "이 문장을 받치지 않습니다" in corrections[2]
+    assert "도구 인자를 확인하세요" in corrections[3]
+    assert stages(deps).count("qa_coverage") == stages(deps).count("qa_verify") == 1
+    assert "출처가 여전히" not in result.answer.answer_md
+    assert result.process["removed"] == [
+        dict(text="출처가 여전히 없는 문장", reason="unsourced", cited=[], round=2)
+    ]
+
+
+def test_verify_retry_applies_rule_four_when_it_has_not_rejected_yet():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        submit("출처 없는 문장"),
+        submit("일정 [2]"),
+        verdicts(True),
+    )
+    result = run("납품과 날짜는?", deps=deps)
+    assert "근거 번호가 없어" in deps.llm.calls[-2][1][-1].text
+    assert result.answer.outcome == "answered" and result.main_calls == 4
+    assert stages(deps).count("qa_coverage") == 1
+    assert verification_steps(result) == [(1, True), (0, False)]
+
+
+@pytest.mark.parametrize("fail_at", ["qa_verify", "stop", "timeout"])
+def test_verify_retry_propagates_verification_failure_stop_and_overall_timeout(fail_at):
+    now = [0.0]
+    stopped = [False]
+
+    def after_call():
+        if len(deps.llm.calls) == 6:
+            stopped[0] = fail_at == "stop"
+            now[0] = 151 if fail_at == "timeout" else 0
+
+    def check_cancel():
+        if stopped[0]:
+            raise InterruptedError("stopped")
+
+    failure = RuntimeError("합성 확인 실패") if fail_at == "qa_verify" else verdicts(True)
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(_FIRST_ANSWER),
+        verdicts(True, False),
+        submit("다른 단위 [2]"),
+        failure,
+        after_call=after_call,
+    )
+    expected = {"qa_verify": VerifyFailed, "stop": InterruptedError, "timeout": TimeoutError}[fail_at]
+    with pytest.raises(expected):
+        run("납품과 날짜는?", deps=deps, budget=Budget(clock=lambda: now[0]), check_cancel=check_cancel)
 
 
 def test_unknown_outcome_lists_searched_conditions():
