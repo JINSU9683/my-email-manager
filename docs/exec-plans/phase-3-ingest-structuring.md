@@ -1009,7 +1009,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 ## T19. 문서 동기화, 전체 검증, 브라우저 확인, 회사 전달
 
-선행: T17·T17b·T17c(T18 생략). 조정자가 맡는다(개요서 HTML은 워커에 맡길 수 있다). 사용자 확인 지점 6. 끝나면 **P3 개선 단계** 계획을 새로 만든다(현재 상태를 기준선으로 측정하고 개선 후보를 도출, 사용자 결정 2026-11-19).
+선행: T17·T17b·T17c(T18 생략). 조정자가 맡는다(개요서 HTML은 워커에 맡길 수 있다). 사용자 확인 지점 6. 끝나면 **P3 개선 단계** 계획([P3 개선 단계 실행 계획](phase-3b-improvement.md))을 새로 만든다(현재 상태를 기준선으로 측정하고 개선 후보를 도출, 사용자 결정 2026-11-19).
 
 - [x] 실제 코드를 확인하고 `docs/ARCHITECTURE.md`를 고친다(문서 계보, 스레드 카드, 스레드 계층 색인, 해석 순서, 구현 상태) → `overview/index.html` 동기화([개요서 작성 규칙](../../overview/OVERVIEW_GUIDE.md)). (`83335d4`·`5d8fc5e`, 개요서 `3868d02`)
 - [x] `docs/CHANGELOG.md` Unreleased, `AGENTS.md`의 프로젝트 개요(200자 이내) 재검토와 실행 명령(`mailmgr search eval`, `qa eval --repeat`). (`8898a0a`)

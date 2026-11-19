@@ -366,7 +366,7 @@ flowchart TB
 | 업무 보조(회신 필요, 초안, 액션 아이템) | 계획 | P3 |
 | 지식·위키(장기 메모리, 인물·관계, 개체 카드) | 계획 | P4 |
 
-진행 상황은 [P0](exec-plans/phase-0-ingestion.md)·[P1](exec-plans/phase-1-search.md)·[P2](exec-plans/phase-2-agent-qa.md)·[P3](exec-plans/phase-3-ingest-structuring.md) 실행 계획에서 관리한다.
+진행 상황은 [P0](exec-plans/phase-0-ingestion.md)·[P1](exec-plans/phase-1-search.md)·[P2](exec-plans/phase-2-agent-qa.md)·[P3](exec-plans/phase-3-ingest-structuring.md)·[P3 개선](exec-plans/phase-3b-improvement.md) 실행 계획에서 관리한다.
 
 ## 6. 주요 설계 이유
 
