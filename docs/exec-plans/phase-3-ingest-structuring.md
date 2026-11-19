@@ -1021,7 +1021,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
   - 계보 수와 표본 10개가 맞는지
   - 사내 모델로 `thread_card` 단계를 돌린 결과
   - 적재 화면의 실패 항목에 스레드 카드가 스레드 제목으로 보이고, 다시 시도로 풀리는지
-- [ ] 전체 검증 명령, 옵트인 로컬 모델 시험, `graphify update .`.
+- [x] 전체 검증 명령, 옵트인 로컬 모델 시험, `graphify update .`. (2026-11-19: 빠른 2,030·느린 44·시간 47, ruff·format·lint-imports·mypy, 화면 lint·typecheck·build 통과. 옵트인 LLM·임베딩 654개 중 2개 실패 → master에서도 같은 이유로 실패하던 낡은 시험(단계 문맥 검사, 첨부 이름 색인 글)이라 시험만 고침 `5e80b6c`, 다시 7개 통과. 실제 Outlook·스케줄러 옵트인은 돌리지 않음)
 - [x] `git diff master...p3-ingest-structuring`에서 시크릿과 샘플 내용 유출을 확인한다. (2026-11-19: 198파일·147커밋, `pst_sample/`·보고서·데이터 파일 0, 키 형식 0, 메일 주소는 `example.test`·`.invalid`뿐)
 - [ ] 사용자 브라우저 확인(개발 PC, 샘플 사본): 적재 화면의 "문서 계보" 단계, LLM 단계 탭의 "스레드 카드", 질문 탭에서 판을 묻는 질문과 스레드 상태를 묻는 질문. 스레드 카드 문서는 데이터 폴더의 `okf/ai/threads/`에서 파일로 열어 본다.
 - [ ] 사용자 승인 뒤 `master` 병합, 회사 전달 묶음 만들기(저장소 밖 전달 스크립트 `make-transfer.ps1`: 번들, 화면 빌드, README). README 템플릿(`mailmgr-transfer/README-template.txt`)에 설치·갱신·실행 명령과 함께 P3 확인 항목, 해석 단계의 문맥 길이를 맞추는 방법, 올린 뒤 첫 야간 실행이 평소보다 오래 걸린다는 안내를 넣는다.
