@@ -525,8 +525,8 @@ def test_summary_cli_rejudge_requires_qa_file_and_prints_summary(eval_store, tmp
     assert scored["score"]["summary_passed"] is True
     assert scored["score"]["summary_citation_accuracy"] == 1.0
     assert (
-        "요약·정리 합격 1/1문항 · 필수 요점 포함률 80.0% · 틀린 요점 0개 · 요점 출처 일치 100.0%"
-        in capsys.readouterr().out
+        "요약·정리 합격 1/1문항 · 요점 포함률 80.0% · 필수 요점 포함률 80.0% · 틀린 요점 0개"
+        " · 요점 출처 일치 100.0%" in capsys.readouterr().out
     )
     assert persistence.get_eval(eval_store.writer) is None
 

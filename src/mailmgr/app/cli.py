@@ -287,6 +287,7 @@ def _print_summary(result: dict[str, Any]) -> None:
     if result.get("summary_questions"):
         print(
             f"요약·정리 합격 {result['summary_passed']}/{result['summary_scored']}문항 · "
+            f"요점 포함률 {_percentage(result['summary_coverage'])} · "
             f"필수 요점 포함률 {_percentage(result['summary_required_coverage'])} · "
             f"틀린 요점 {result['summary_wrong_points']}개 · "
             f"요점 출처 일치 {_percentage(result['summary_citation_accuracy'])} · "
@@ -326,6 +327,7 @@ def _print_aggregate(combined: dict[str, Any]) -> None:
             f"틀린 요점 합 {combined['summary_wrong_points']}개"
         )
         for key, label in (
+            ("summary_coverage", "요점 포함률"),
             ("summary_required_coverage", "필수 요점 포함률"),
             ("summary_optional_coverage", "선택 요점 포함률"),
             ("summary_citation_accuracy", "요점 출처 일치"),

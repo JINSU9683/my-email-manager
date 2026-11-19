@@ -198,9 +198,9 @@ def test_summary_pass_boundary_and_matching_line_citations(summary_file, other, 
     answer = "값 1 [1](#cite-1)\n값 2 [1](#cite-1)\n값 3 [1](#cite-1)\n바뀐 표현 [2](#cite-2)"
 
     def judge(request):
+        hit = not other
         points = [
-            dict(n=n, covered=n == 4 and not other, line=4 if n == 4 and not other else None)
-            for n in (4, 5, 6)
+            dict(n=n, covered=n in (4, 5) and hit, line=4 if n in (4, 5) and hit else None) for n in (4, 5, 6)
         ]
         payload = dict(points=points, forbidden=[dict(n=1, asserted=asserted)])
         return summary_scoring.parse_summary_judgement(f"```json\n{json.dumps(payload)}\n```", request)
@@ -210,10 +210,59 @@ def test_summary_pass_boundary_and_matching_line_citations(summary_file, other, 
         lambda *_: result(answer, ids=(10, 20)),
         judge=evaluation.Judges(lambda *_: True, summary_primary=judge),
     )
+    # 요점 6개(필수 5 + 선택 1). 다룸: 키워드 1~3, 판정 4·5(other면 없음).
     assert evaluated["summary_passed"] == int(passed)
-    assert evaluated["summary_required_coverage"] == (0.6 if other else 0.8)
+    assert evaluated["summary_coverage"] == (3 / 6 if other else 5 / 6)
+    assert evaluated["summary_required_coverage"] == (0.6 if other else 1.0)
     assert evaluated["summary_wrong_points"] == asserted
-    assert evaluated["summary_citation_accuracy"] == (2 / 3 if other else 3 / 4)
+    assert evaluated["summary_citation_accuracy"] == (2 / 3 if other else 3 / 5)
+
+
+def test_summary_uses_its_own_external_mode_and_fallback_under_local_fact_judging(summary_file):
+    _, load = summary_file
+    answer = "값 1 [1](#cite-1)\n값 2 [1](#cite-1)\n값 3 [1](#cite-1)\n바뀐 표현 [1](#cite-1)"
+    batch = evaluation.answer_all([load()], lambda *_: result(answer, ids=(10,)))
+
+    def broken(request):
+        raise RuntimeError("usage limit")
+
+    def backup(request):
+        return summary_scoring.SummaryJudgement({n: 4 for n in request.points}, {})
+
+    judges = evaluation.Judges(
+        lambda *_: pytest.fail("사실 문항 판정이 아님"),
+        summary_primary=broken,
+        summary_backup=backup,
+        summary_mode="external",
+    )
+    evaluation.judge_pending_rows(batch, judges)
+    row = batch.rows["summary"]
+    assert row["score"]["judge_by"] == "backup" and row["score"]["summary_passed"] is True
+
+
+@pytest.mark.parametrize(
+    "required_hit, optional_hit, wrong, passed",
+    [
+        (2, 6, 0, True),  # 전체 8/10, 필수 2/3
+        (1, 7, 0, False),  # 전체 8/10이지만 필수 1/3 < 0.5 과락
+        (3, 4, 0, False),  # 전체 7/10 < 0.75
+        (3, 5, 0, True),  # 전체 0.8, 필수 1.0
+        (3, 7, 1, False),  # 틀린 요점 1개
+    ],
+)
+def test_summary_pass_needs_75_percent_points_50_percent_required_and_no_wrong(
+    required_hit, optional_hit, wrong, passed
+):
+    points = tuple(summary_scoring.SummaryPoint(f"필수 {i}", True, ("k",), (1,)) for i in range(3)) + tuple(
+        summary_scoring.SummaryPoint(f"선택 {i}", False, ("k",), (1,)) for i in range(7)
+    )
+    spec = summary_scoring.SummarySpec(points, (summary_scoring.ForbiddenPoint("옛 값", "old_value"),))
+    units = (summary_scoring.SummaryUnit(1, "단위", (1,)),)
+    covered = list(range(1, required_hit + 1)) + list(range(4, 4 + optional_hit))
+    lines = {n: (1 if n in covered else None) for n in range(1, 11)}
+    metrics = summary_scoring.summary_metrics(spec, units, lines, {1: bool(wrong)})
+    assert metrics["summary_passed"] is passed
+    assert metrics["summary_coverage"] == (required_hit + optional_hit) / 10
 
 
 def test_summary_excludes_normal_accuracy_and_saves_numeric_metrics(summary_file, qa_store):

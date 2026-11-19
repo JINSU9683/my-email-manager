@@ -99,7 +99,8 @@ def build_judge(
     """답변 평가의 판정 호출. 질문 러너와 같은 경로(분리 호출·짧은 실행 기록 저장·GPU 임대)를 쓴다.
 
     평소(`local`)는 `qa_eval_judge` 하나, 외부(`external`)는 `qa_eval_judge_external`과 대체
-    `qa_eval_judge_backup`이다. 채점 단계가 로컬 Ollama가 아니면 GPU 임대를 하지 않는다
+    `qa_eval_judge_backup`이다. 요약·정리 문항은 두 방식 모두 외부와 대체로 채점한다.
+    채점 단계가 로컬 Ollama가 아니면 GPU 임대를 하지 않는다
     (채점 모델을 올리지 않음).
     """
     gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=config)
@@ -195,5 +196,11 @@ def build_judge(
         fact, summary = stage_judges(JUDGE_EXTERNAL_STAGE)
         backup_fact, backup_summary = stage_judges(JUDGE_BACKUP_STAGE)
         return evaluation.Judges(fact, backup_fact, "external", summary, backup_summary)
-    fact, summary = stage_judges(JUDGE_STAGE)
-    return evaluation.Judges(fact, summary_primary=summary)
+    # 요약 문항은 평소에도 외부 채점이다(로컬 gemma는 요약 판정이 거의 일괄 참이었다, 2026-11-19).
+    # 호출은 요약 문항이 있을 때만 일어난다.
+    fact, _ = stage_judges(JUDGE_STAGE)
+    _, summary = stage_judges(JUDGE_EXTERNAL_STAGE)
+    _, backup_summary = stage_judges(JUDGE_BACKUP_STAGE)
+    return evaluation.Judges(
+        fact, summary_primary=summary, summary_backup=backup_summary, summary_mode="external"
+    )

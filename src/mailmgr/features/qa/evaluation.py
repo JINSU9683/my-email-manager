@@ -59,6 +59,9 @@ class Judges:
     mode: JudgeMode = "local"
     summary_primary: SummaryJudge | None = None
     summary_backup: SummaryJudge | None = None
+    summary_mode: JudgeMode | None = None
+    """요약 문항 채점 방식. 없으면 `mode`를 따른다.
+    요약은 평소에도 외부 채점이다(설계 "요약·정리 문항 채점")."""
 
     @property
     def concurrency(self) -> int:
@@ -79,18 +82,23 @@ class _Fallback:
         return self._run(
             partial(self.judges.primary, question, expected, answer),
             partial(backup, question, expected, answer) if backup is not None else None,
+            self.judges.mode,
         )
 
     def summary(self, request: SummaryRequest) -> tuple[SummaryJudgement, JudgeBy]:
         primary, backup = self.judges.summary_primary, self.judges.summary_backup
         if primary is None:
             raise ValueError("summary_judge_unavailable")
-        return self._run(partial(primary, request), partial(backup, request) if backup is not None else None)
+        return self._run(
+            partial(primary, request),
+            partial(backup, request) if backup is not None else None,
+            self.judges.summary_mode or self.judges.mode,
+        )
 
     def _run[T](
-        self, primary: Callable[[], T | None], backup: Callable[[], T | None] | None
+        self, primary: Callable[[], T | None], backup: Callable[[], T | None] | None, mode: JudgeMode
     ) -> tuple[T, JudgeBy]:
-        if self.judges.mode != "external":
+        if mode != "external":
             backup = None
         with self.lock:
             use_primary = backup is None or not self.switched
@@ -108,7 +116,7 @@ class _Fallback:
             else:
                 with self.lock:
                     self.failures = 0
-                return verdict, self.judges.mode
+                return verdict, mode
         if backup is None:  # 기본만 있으면 위에서 예외를 다시 던진다
             raise RuntimeError("judge_failed")
         verdict = backup()
@@ -427,6 +435,7 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         summary_questions=sum("summary_passed" in s for s in scores),
         summary_scored=sum(s.get("summary_passed") is not None for s in scores),
         summary_passed=sum(s.get("summary_passed") is True for s in scores),
+        summary_coverage=ratio("summary_coverage"),
         summary_required_coverage=ratio("summary_required_coverage"),
         summary_optional_coverage=ratio("summary_optional_coverage"),
         summary_wrong_points=sum(s.get("summary_wrong_points") or 0 for s in scores),
@@ -484,7 +493,12 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             summary_passed=stats([r["summary_passed"] for r in summary_runs]),
             summary_wrong_points=sum(r["summary_wrong_points"] for r in summary_runs),
         )
-        for key in ("summary_required_coverage", "summary_optional_coverage", "summary_citation_accuracy"):
+        for key in (
+            "summary_coverage",
+            "summary_required_coverage",
+            "summary_optional_coverage",
+            "summary_citation_accuracy",
+        ):
             values = [r[key] for r in summary_runs if r[key] is not None]
             summary_totals[key] = stats(values) if values else None
     else:

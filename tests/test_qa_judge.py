@@ -140,6 +140,35 @@ def test_build_judge_local_uses_local_stage_and_loads_model(store, tmp_path, mon
     assert lease.models == ["gemma4:e4b"]  # 로컬 채점은 지금처럼 채점 모델을 올린다(GPU 임대)
 
 
+def test_build_judge_local_sends_summary_questions_to_external_stages(store, tmp_path, monkeypatch):
+    from mailmgr.app import qa
+    from mailmgr.features.qa import summary_scoring
+
+    reply = '{"points":[{"n":1,"covered":true,"line":1}],"forbidden":[]}'
+    seen = []
+    gateway_for(
+        store,
+        tmp_path,
+        {"qa_eval_judge_external": RuntimeError("usage limit"), "qa_eval_judge_backup": reply},
+        monkeypatch,
+        seen,
+    )
+    judges = qa.build_judge(store.data_dir, store.config, Lease())
+    assert judges.mode == "local" and judges.summary_mode == "external"
+    request = summary_scoring.SummaryRequest(
+        "요약",
+        {1: summary_scoring.SummaryPoint("요점", True, ("값",), (1,))},
+        (),
+        (summary_scoring.SummaryUnit(1, "단위", (1,)),),
+    )
+    with pytest.raises(Exception):  # noqa: B017 — 기본(외부) 실패는 예외로 알린다
+        judges.summary_primary(request)
+    assert judges.summary_backup is not None
+    assert judges.summary_backup(request).points == {1: 1}
+    stages = [r[0] for r in store.writer.execute("SELECT stage FROM ai_run ORDER BY id")]
+    assert "qa_eval_judge" not in stages and {"qa_eval_judge_external", "qa_eval_judge_backup"} <= set(stages)
+
+
 def test_build_judge_external_returns_primary_and_backup_stages(store, tmp_path, monkeypatch):
     from mailmgr.app import qa
 

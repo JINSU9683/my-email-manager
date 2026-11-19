@@ -10,6 +10,9 @@ from mailmgr.features.qa.domain.answer import Citation
 from mailmgr.features.qa.evaluation_text import CITATION_LINK, judge_json, normalize, strip_citations
 
 SUMMARY_TYPES = frozenset({"thread_summary", "vehicle_digest"})
+# 합격: 전체 요점 75% 이상, 필수 요점 50% 미만은 과락, 틀린 요점 0개(2026-11-19 사용자 결정).
+PASS_COVERAGE = 0.75
+PASS_REQUIRED_COVERAGE = 0.5
 _LOCATIONS = frozenset({"body", "table", "image", "attachment"})
 _FORBIDDEN_KINDS = frozenset({"old_value", "reversed", "other_vehicle", "out_of_scope"})
 _LINK = r"\[\d+\]\(#cite-(\d+)(?:-\d+)?\)"
@@ -233,10 +236,14 @@ def summary_metrics(
             cited += bool(sources[line].intersection(point.mail_ids))
     covered = required_covered + optional_covered
     wrong = sum(asserted.values())
-    coverage = required_covered / required
+    coverage = covered / len(spec.points)
+    required_coverage = required_covered / required
     return dict(
-        summary_passed=coverage >= 0.8 and wrong == 0,
-        summary_required_coverage=coverage,
+        summary_passed=coverage >= PASS_COVERAGE
+        and required_coverage >= PASS_REQUIRED_COVERAGE
+        and wrong == 0,
+        summary_coverage=coverage,
+        summary_required_coverage=required_coverage,
         summary_optional_coverage=optional_covered / optional if optional else None,
         summary_wrong_points=wrong,
         summary_covered_points=covered,
