@@ -61,6 +61,25 @@ def test_batches_of_twelve():
     assert len(deps.llm.calls) == 2 and all(c[0] == "qa_verify" for c in deps.llm.calls)
 
 
+def test_cached_prose_does_not_allow_changed_code_without_verification():
+    ledger = Ledger()
+    ledger.add_meta(1, {"subject": "합성 예시"})
+    original = parse_draft("설정 값 [1]\n```\nx = 1\n```", known=ledger.numbers)
+    retry = parse_draft("설정 값 [1]\n```\nx = 2\n```", known=ledger.numbers)
+    deps = setup({"units": [{"n": 1, "supported": False}]})
+
+    kept = verify.verify(
+        retry,
+        deps=deps,
+        ledger=ledger,
+        budget=Budget(),
+        check_cancel=lambda: None,
+        cached_supported=frozenset(verify.verification_key(unit) for unit in original.units),
+    )
+    assert kept == ()
+    assert len(deps.llm.calls) == 1 and "x = 2" in deps.llm.calls[0][1][0].text
+
+
 @pytest.mark.parametrize(
     "response",
     [
