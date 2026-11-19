@@ -144,7 +144,13 @@ def test_aggregate_reports_mean_min_max_and_per_question_counts():
         "Q1": {"type": "body", "judged": 2, "answer": 2, "cited": 2},
         "Q2": {"type": "other", "judged": 1, "answer": 1, "cited": 1},
     }
-    assert got["by_type"]["body"] == {"count": 1, "judged_correct": {"mean": 2 / 3, "min": 0, "max": 1}}
+    assert got["by_type"]["body"] == {
+        "count": 1,
+        "judged_questions": 1,
+        "judged_correct": {"mean": 2 / 3, "min": 0, "max": 1},
+        "unknown_questions": 0,
+        "unknown_correct": {"mean": 0.0, "min": 0, "max": 0},
+    }
     assert got["unknown"] == got["failed"] == {"mean": 0.0, "min": 0, "max": 0}
     assert evaluation.aggregate([])["runs"] == 0
 
@@ -204,6 +210,7 @@ def test_outcomes_are_not_stored_in_eval_run(qa_store):
             "answer": True,
             "cited": True,
             "unknown": False,
+            "unknown_correct": None,
             "failed": False,
         }
     }
