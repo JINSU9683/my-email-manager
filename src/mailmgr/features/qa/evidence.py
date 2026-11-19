@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
-from mailmgr.features.qa.ports import Deps, EvidenceResult
+from mailmgr.features.qa.ports import Deps, EvidenceResult, RelatedThread
 from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images, row_header
 from mailmgr.features.qa.versions import attachment_header
 
@@ -32,6 +32,25 @@ def _grade(text: str) -> dict[str, Any]:
     return value
 
 
+def _other_threads(
+    threads: Sequence[RelatedThread], relevant: set[int], deps: Deps
+) -> tuple[RelatedThread, ...]:
+    if not threads:
+        return ()
+    visible = {row.mail_id: row for row in deps.read.rows([thread.last.mail_id for thread in threads])}
+    remaining = []
+    seen = set(relevant)
+    for thread in threads:
+        last = visible.get(thread.last.mail_id)
+        if last is None or last.thread_id != thread.thread_id or thread.thread_id in seen:
+            continue
+        remaining.append(replace(thread, last=last))
+        seen.add(thread.thread_id)
+        if len(remaining) == 3:
+            break
+    return tuple(remaining)
+
+
 def find_evidence(
     query: str,
     *,
@@ -48,11 +67,18 @@ def find_evidence(
     tried: list[str] = []
     notices: list[str] = []
     version_numbers: list[int] = []
+    threads: tuple[RelatedThread, ...] = ()
     variants, people = tuple(variants[:3]), tuple(people[:5])
+
+    def finish() -> EvidenceResult:
+        return EvidenceResult(
+            tuple(version_numbers), notices=tuple(notices), threads=_other_threads(threads, set(), deps)
+        )
+
     while True:
         check_cancel()
         if budget.time_left() <= 0:
-            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+            return finish()
         conditions = dict(
             query=query,
             variants=variants,
@@ -74,10 +100,11 @@ def find_evidence(
             check_cancel=check_cancel,
         )
         check_cancel()
+        threads = outcome.threads
         if outcome.keyword_only and "keyword_only" not in notices:
             notices.append("keyword_only")
         if budget.time_left() <= 0:
-            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+            return finish()
         # 각 후보의 원문 몫을 나눠 긴 메일 8개도 단계 문맥에 들어가게 한다.
         limit = deps.llm.input_chars("qa_evidence")
         query_text = query[: max(0, limit // 5)]
@@ -100,7 +127,7 @@ def find_evidence(
             if len(message) + 700 <= limit:
                 break
             if not any(c.text for c in candidates):
-                return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+                return finish()
             candidates = [replace(c, text=c.text[: len(c.text) // 2]) for c in candidates]
         try:
             result = deps.llm.call(
@@ -111,12 +138,13 @@ def find_evidence(
             )
             check_cancel()
             if result.status != "done":
-                return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+                return finish()
             grade = _grade(result.text)
         except (ValueError, TypeError):
-            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+            return finish()
         numbers: list[int] = []
         mails: list[int] = []
+        relevant_threads: set[int] = set()
         seen: set[int] = set()
         for item in grade["candidates"]:
             check_cancel()
@@ -129,7 +157,8 @@ def find_evidence(
             if item.get("relevant") is not True or not isinstance(item.get("quotes"), list):
                 continue
             candidate = candidates[n - 1]
-            if not deps.read.rows([candidate.row.mail_id]):
+            current = deps.read.rows([candidate.row.mail_id])
+            if not current:
                 continue
             for quote in item["quotes"][:3]:
                 if not isinstance(quote, str):
@@ -147,9 +176,16 @@ def find_evidence(
                 if number is not None:
                     numbers.append(number)
                     mails.append(candidate.row.mail_id)
+                    if current[0].thread_id is not None:
+                        relevant_threads.add(current[0].thread_id)
         if numbers:
             images = register_images(deps, ledger, mails, check_cancel)
-            return EvidenceResult(tuple([*version_numbers, *numbers]), images, tuple(notices))
+            return EvidenceResult(
+                tuple([*version_numbers, *numbers]),
+                images,
+                tuple(notices),
+                threads=_other_threads(threads, relevant_threads, deps),
+            )
         new_query = grade.get("new_query")
         if not isinstance(new_query, str) or new_query.strip() == query.strip():
             new_query = None
@@ -157,7 +193,7 @@ def find_evidence(
             ledger.research_used, tried, new_query=new_query, has_filters=bool(date_from or date_to or people)
         )
         if strategy is None or budget.time_left() <= 0 or not ledger.use_research():
-            return EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+            return finish()
         tried.append(strategy)
         if strategy == "rewrite":
             query, variants = str(new_query).strip(), ()
@@ -169,4 +205,5 @@ def find_evidence(
                 found,
                 evidence=tuple([*version_numbers, *found.evidence]),
                 notices=tuple(dict.fromkeys((*notices, *found.notices))),
+                threads=_other_threads(threads, set(), deps),
             )

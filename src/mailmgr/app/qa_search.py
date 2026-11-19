@@ -4,14 +4,16 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from mailmgr.app.qa_read import QaReader
 from mailmgr.core.ports.search import SearchPort
-from mailmgr.features.qa.ports import Candidate, QaReadPort, SearchOutcome
+from mailmgr.features.qa.ports import Candidate, RelatedThread, SearchOutcome
 from mailmgr.features.search.domain.rules import clean_text
+from mailmgr.features.search.query import nearest_thread_ids
 from mailmgr.features.search.quotes import quote_blocks, quote_text
 
 
 class QaSearch:
-    def __init__(self, conn: sqlite3.Connection, search: SearchPort, read: QaReadPort) -> None:
+    def __init__(self, conn: sqlite3.Connection, search: SearchPort, read: QaReader) -> None:
         self.conn, self.service, self.read = conn, search, read
 
     def search(
@@ -40,6 +42,12 @@ class QaSearch:
             ready_wait=ready_wait,
             check_cancel=check_cancel,
         )
+        threads = []
+        for hit in result.get("threads", ())[:5]:
+            check()
+            if (thread := self.read.thread_candidate(int(hit["thread_id"]))) is not None:
+                threads.append(thread)
+        keyword_only = bool(result.get("skipped", {}).get("vector"))
         candidates = []
         seen = set()
         for item in result["items"]:
@@ -53,10 +61,17 @@ class QaSearch:
                     candidates.append(candidate)
                     seen.add(mid)
                 if len(candidates) >= max(0, limit):
-                    return SearchOutcome(
-                        tuple(candidates[: max(0, limit)]), bool(result.get("skipped", {}).get("vector"))
-                    )
-        return SearchOutcome(tuple(candidates), bool(result.get("skipped", {}).get("vector")))
+                    return SearchOutcome(tuple(candidates[: max(0, limit)]), keyword_only, tuple(threads))
+        return SearchOutcome(tuple(candidates), keyword_only, tuple(threads))
+
+    def similar_threads(
+        self, thread_id: int, *, exclude: Sequence[int], limit: int
+    ) -> tuple[RelatedThread, ...]:
+        return tuple(
+            thread
+            for tid in nearest_thread_ids(self.conn, thread_id, exclude=exclude, limit=limit)
+            if (thread := self.read.thread_candidate(tid)) is not None
+        )
 
     def _candidate(self, mid: int, hit: dict[str, Any]) -> Candidate | None:
         mail = self.read.mail_text(mid)
@@ -71,7 +86,7 @@ class QaSearch:
         if kind == "mail" and part == "quote":
             text = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
         elif kind == "mail":
-            text = clean_text(mail.body)
+            text = clean_text(mail.body if mail.new_body is None else mail.new_body)
         else:
             digest = str(location.get("owner_key", ""))
             ref = next((f for f in mail.files if f.blob_hash == digest), None)
