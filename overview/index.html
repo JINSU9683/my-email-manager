@@ -23,14 +23,14 @@
       <a href="#flow" class="tab">동작 흐름</a>
       <a href="#agent" class="tab">에이전트 그래프</a>
       <a href="#status" class="tab">구현 상태</a>
-      <a href="#p3" class="tab">P3 계획</a>
+      <a href="#p3" class="tab">P3 적재 단계 구조화</a>
     </nav>
   </header>
 
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="notice"><span class="badge badge-done">P0·P1·P2 구현 완료</span> <span class="badge badge-planned">P3 첫 묶음 구현 중</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. <b>P0</b>은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인, 초기 구축 마법사, 작업 스케줄러 정기 실행을 만들었습니다. <b>P1</b>은 검색 탭과 메일 뷰어·메일함(2단 읽기 창)을 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤습니다. <b>P2</b>는 출처 달린 답변을 주는 <b>질문 탭</b>(메인 ReAct 에이전트 + 서브 에이전트, 이어 묻기, 답변 평가)과 사용자 프로필을 만들고 샘플 기준선을 쟀습니다. <b>P3</b>는 적재 때 스레드·문서 단위 지식(문서 계보, 스레드 카드)을 미리 만드는 일부터 시작합니다. 회사 PC 평가가 남았습니다.</p>
+      <p class="notice"><span class="badge badge-done">P0·P1·P2 구현 완료</span> <span class="badge badge-done">P3 첫 묶음 구현 완료</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. <b>P0</b>은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인, 초기 구축 마법사, 작업 스케줄러 정기 실행을 만들었습니다. <b>P1</b>은 검색 탭과 메일 뷰어·메일함(2단 읽기 창)을 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤습니다. <b>P2</b>는 출처 달린 답변을 주는 <b>질문 탭</b>(메인 ReAct 에이전트 + 서브 에이전트, 이어 묻기, 답변 평가)과 사용자 프로필을 만들고 샘플 기준선을 쟀습니다. <b>P3</b> 첫 묶음은 적재 때 문서 계보와 스레드 카드를 만들고, 색인과 질문 도구에 반영합니다. 회사 PC 평가가 남았습니다.</p>
       <p class="notice">서버는 읽기 요청을 별도 스레드에서 처리하며 적재는 한 항목씩 커밋합니다. 검색·메일함·메일 열기를 사용하면 적재와 GPU를 양보하고, 마지막 사용 10분 뒤 자동 재개합니다. 검색은 원 질문 결과를 먼저 보인 뒤 별도 변환 결과와 필터 칩으로 보강합니다. 임베딩·Kiwi·리랭커는 서버가 띄우는 별도 모델 프로세스에서 돌아 모델을 불러오는 동안에도 화면 요청이 멈추지 않습니다(준비 전 검색은 키워드 결과만 먼저). 모델 예열 상태는 헬스 API로 제공하며 서버 로그는 민감한 값 없이 매일 회전해 14일 보관합니다.</p>
       <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
       <ul class="chips">
@@ -111,7 +111,7 @@
             <text x="576" y="122" text-anchor="middle">첨부 · 메일 해석</text>
             <text class="svg-sub" x="576" y="139" text-anchor="middle">추출 → 설명·요약</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 원 질문의 키워드·의미 결과를 먼저 보이고, 별도 질의 변환(필터·한영 변형 질의)과 관계 확장 결과로 보강합니다(리랭커는 보강에서만 켜는 선택, 기본 끔). 서버 시작 때 질의 모델을 예열하고 로컬 Ollama를 유지하며, 결과는 스레드별로 접어 보여 줍니다. &quot;첨부 안에서도 찾기&quot;를 끄면 제목·본문 글에서만 찾습니다. 샘플 96문항 Recall@10 0.98, 평균 응답 변환 포함 2.3초. P0에서는 색인만 만듭니다: 본문 청크마다 스레드 제목·메일 요약·관계 문장을 붙인 KURE-v3 벡터, 파일 해시마다 한 번 만드는 첨부·이미지 벡터, Kiwi 키워드 색인(붙여 쓴 복합명사는 2글자 조각도 함께).">
+          <g class="svg-module" tabindex="0" role="button" data-title="검색 (P1)" data-desc="검색 탭에서 메일을 빠르게 찾습니다. 원 질문의 키워드·의미 결과를 먼저 보이고, 별도 질의 변환(필터·한영 변형 질의)과 관계 확장 결과로 보강합니다(리랭커는 보강에서만 켜는 선택, 기본 끔). 서버 시작 때 질의 모델을 예열하고 로컬 Ollama를 유지하며, 결과는 스레드별로 접어 보여 줍니다. &quot;첨부 안에서도 찾기&quot;를 끄면 제목·본문 글에서만 찾습니다. 샘플 96문항 Recall@10 0.98, 평균 응답 변환 포함 2.3초. P0에서는 색인만 만듭니다: 본문 청크마다 스레드 제목·메일 요약·관계 문장을 붙인 KURE-v3 벡터, 파일 해시마다 한 번 만드는 첨부·이미지 벡터, Kiwi 키워드 색인(붙여 쓴 복합명사는 2글자 조각도 함께). P3는 스레드 카드를 따로 색인하고, 원본이 없는 인용은 이를 실은 실제 메일의 인용 조각으로 색인합니다.">
             <rect x="656" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="792" y="105" text-anchor="end">P1</text>
             <text x="728" y="122" text-anchor="middle">검색</text>
@@ -131,7 +131,7 @@
             <text x="424" y="190" text-anchor="middle">메일 뷰어</text>
             <text class="svg-sub" x="424" y="207" text-anchor="middle">Outlook 같은 렌더링</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="질의응답 에이전트 (P2 구현)" data-desc="질문 탭에서 출처가 달린 답변을 만듭니다. LangGraph로 직접 짠 메인 ReAct 에이전트가 도구 12개(근거 찾기, 읽기·탐색, 메일 수 세기·목록, 스레드 상태, 글자 찾기, 첨부 찾기, 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 답 제출) 중에서 고르고, 원문은 서브 에이전트가 읽어 근거 번호와 근거 문장만 돌려줍니다. 다시 검색 최대 2회, 메인 호출 8회·90초 한도, 출처 없는 문장 거부, 근거 확인은 코드가 강제합니다. 이어 묻기, 중지·다시 시도, 답변 평가(mailmgr qa eval)를 지원합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="질의응답 에이전트 (P2 구현)" data-desc="질문 탭에서 출처가 달린 답변을 만듭니다. LangGraph로 직접 짠 메인 ReAct 에이전트가 도구 12개(근거 찾기, 읽기·탐색, 메일 수 세기·목록, 스레드 상태, 글자 찾기, 첨부 찾기, 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 답 제출) 중에서 고르고, 원문은 서브 에이전트가 읽어 근거 번호와 근거 문장만 돌려줍니다. 다시 검색 최대 2회, 메인 호출 8회·90초 한도, 출처 없는 문장 거부, 근거 확인은 코드가 강제합니다. 이어 묻기, 중지·다시 시도, 답변 평가(mailmgr qa eval)를 지원합니다. P3부터 스레드 상태 도구가 카드 요약과 원문으로 확인한 근거를 보입니다. 요약·정리 문항은 외부에서 요점 단위로 채점합니다.">
             <rect x="504" y="160" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="640" y="173" text-anchor="end">P2</text>
             <text x="576" y="190" text-anchor="middle">질의응답 에이전트</text>
@@ -153,7 +153,7 @@
               <rect class="layer-wiki" x="212" y="328" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="346" text-anchor="middle">위키층</text>
             </g>
-            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약과 메일 해석 문서, 스레드 카드(P3 계획). LLM이 메일·스레드·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
+            <g class="svg-module" tabindex="0" role="button" data-title="AI층" data-desc="등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약과 메일 해석 문서, 스레드 카드(P3 구현). LLM이 메일·스레드·첨부 단위로 만들며 항목별로 다시 만들 수 있습니다.">
               <rect class="layer-ai" x="212" y="358" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="376" text-anchor="middle">AI층</text>
             </g>
@@ -201,7 +201,7 @@
           </g>
         </svg>
       </div>
-      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계입니다. P0~P2 모듈은 구현을 마치고 회사 PC 평가를 앞두고 있으며, P3(적재 단계 구조화 → 위키·업무 보조)와 P4는 아직 구현 전입니다.</p>
+      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. P0~P4는 구현 단계입니다. P0~P2와 P3 첫 묶음(적재 단계 구조화)을 구현했고 회사 PC 확인이 남았습니다. P3의 위키·업무 보조와 P4는 계획 단계입니다.</p>
       <div id="detail" class="detail" hidden></div>
     </section>
 
@@ -211,7 +211,7 @@
       <div class="layer-board">
         <ol class="layer-stack">
           <li class="layer-item layer-wiki"><strong>위키층</strong><span>스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지</span><em>LLM이 여러 메일을 종합 · 재구축 가능</em></li>
-          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약·메일 해석 문서, 스레드 카드(P3 계획)</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
+          <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약·메일 해석 문서, 스레드 카드(P3 구현)</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
           <li class="layer-item layer-norm"><strong>정규화층</strong><span>스레드, 새 본문과 인용 블록, 서명, 메일 Markdown, 첨부 텍스트 문서</span><em>규칙으로 계산 · 규칙 재실행으로 재생성</em></li>
           <li class="layer-item layer-raw"><strong>원본층</strong><span>메일함에서 가져온 그대로(MAPI 속성, 원본 본문, 첨부 파일)</span><em>다시 만들 수 없음 · 앱이 절대 수정하지 않음</em></li>
         </ol>
@@ -233,11 +233,11 @@
         <article class="module-card"><header><strong>선별</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답, 사용자 등재 규칙<br><b>처리</b> 조건 AND·예외 OR, 켜진 첫 규칙에서 멈춤. 직접 지정·판단 응답 우선<br><b>출력</b> 등재 상태, 판단 요청, 상태가 바뀐 메일의 "메일 등재됨" 이벤트</p></article>
         <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
         <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 메일 100자 요약, 메일 해석 문서<br>이미지는 해석 뒤 별도 단계로 100자 이내 한 줄 요약을 만듭니다(기본 gemma4:e4b). 원문을 보존하고 뷰어 카드·검색에 반영하며 기존 이미지도 다음 해석 시간대에 채웁니다.</p></article>
-        <article class="module-card"><header><strong>검색</strong><span class="badge badge-done">P0 색인 · P1 검색 구현</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만</p></article>
+        <article class="module-card"><header><strong>검색</strong><span class="badge badge-done">P0 색인 · P1 검색 구현</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만<br><b>P3 색인</b> 스레드 계층 색인은 카드 제목·요약·메일별 한 줄을 메일 조각과 따로 저장. 원본 메일함에 없는 인용은 이를 실은 실제 메일의 인용 조각으로 색인</p></article>
         <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-done">P1 구현</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> 메일함 목록과 2단 읽기 창, Outlook과 같은 화면, 출처 위치 강조<br><b>메일함</b> 스레드/메일 보기, 폴더·기간·사람·내 수신·상태·첨부 필터, 50줄 무한 스크롤. 요약 대체와 색인 전·해석 대기 표시, 첨부·인용 복원 표시. 합성 5만 통 성능 기준 충족<br><b>이미지</b> https 기본 표시, 설정에서 외부 이미지 차단(클릭 해제), http 항상 차단. 복원 메일 이미지는 인용을 담은 부모 메일에서 읽음<br><b>복원 메일 출처</b> 인용을 담은 메일을 Outlook 위치(원천/폴더)와 함께 보이고 눌러서 엶</p></article>
-        <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-done">P2 구현</span></header><p><b>입력</b> 질문, 이전 턴(이어 묻기)<br><b>출력</b> 출처 번호가 달린 Markdown 답변, 근거가 없으면 "모름"과 찾아본 조건<br><b>구조</b> 메인 ReAct 에이전트는 원문을 읽지 않고 도구만 고름. 근거 찾기·읽기·탐색·근거 확인·문의 판정 서브 에이전트와 답 점검이 원문을 다룸(ADR-0013)<br><b>도구</b> 근거 찾기, 읽기·탐색, 메일 수·목록, 스레드 상태(회신 대상·관련 스레드), 글자 찾기, 첨부 찾기(첨부 이름 색인), 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 답 제출<br><b>근거 장부</b> 모델에게 준 근거에 번호를 매기고 그 번호로만 인용. 근거 문장은 원문 글자와 비교, 요약은 안내용<br><b>강제 규칙</b> 다시 검색 2회, 메인 8회·90초, 출처 없는 문장·빠진 항목은 한 번 되돌림, 근거 확인 생략 불가<br><b>평가</b> 샘플 이미지 제외 90문항 판정 정확 43% → 약 60%, 출처 정확도 약 70%, 필수 검사 0건, 문항당 약 21초(로컬 gemma4:e4b)</p></article>
+        <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-done">P2 구현</span></header><p><b>입력</b> 질문, 이전 턴(이어 묻기)<br><b>출력</b> 출처 번호가 달린 Markdown 답변, 근거가 없으면 "모름"과 찾아본 조건<br><b>구조</b> 메인 ReAct 에이전트는 원문을 읽지 않고 도구만 고름. 근거 찾기·읽기·탐색·근거 확인·문의 판정 서브 에이전트와 답 점검이 원문을 다룸(ADR-0013)<br><b>도구</b> 근거 찾기, 읽기·탐색, 메일 수·목록, 스레드 상태(회신 대상·관련 스레드), 글자 찾기, 첨부 찾기(첨부 이름 색인), 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 답 제출<br><b>P3 스레드 상태</b> <code>thread_status</code>가 카드 요약·메일별 역할·한 줄(안내용), 원문과 다시 대조한 항목 근거 문장, 내용이 비슷한 스레드 2개를 표시. 카드의 진행 상태는 숨김<br><b>근거 장부</b> 모델에게 준 근거에 번호를 매기고 그 번호로만 인용. 근거 문장은 원문 글자와 비교, 요약은 안내용<br><b>강제 규칙</b> 다시 검색 2회, 메인 8회·90초, 출처 없는 문장·빠진 항목은 한 번 되돌림, 근거 확인 생략 불가<br><b>평가</b> 샘플 이미지 제외 90문항 판정 정확 43% → 약 60%, 출처 정확도 약 70%, 필수 검사 0건, 문항당 약 21초(로컬 gemma4:e4b)<br><b>요약·정리 문항</b> 항상 외부에서 요점 단위로 채점. 전체 요점 75% 이상, 필수 요점 50% 이상, 틀린 요점 0개면 합격</p></article>
         <article class="module-card"><header><strong>사용자 프로필</strong><span class="badge badge-done">P2 구현</span></header><p><b>입력</b> 이름, 내 주소(설정 → 일반의 프로필 카드)<br><b>출력</b> 자동 감지 주소와 합친 "나" 정의 → 메일함 "내 수신", 미회신 판정, 에이전트 첫 메시지</p></article>
-        <article class="module-card"><header><strong>적재 단계 구조화</strong><span class="badge badge-planned">P3 첫 묶음</span></header><p><b>입력</b> 스레드, 새 본문, 첨부 텍스트·설명<br><b>출력</b> 문서 계보(규칙, 정규화층), 스레드 카드(요약·진행 상태·메일별 한 줄·근거 확인된 결정/변경/결과/액션 아이템, AI층), 스레드 계층 색인<br>자세한 내용은 아래 <a href="#p3">P3 계획</a></p></article>
+        <article class="module-card"><header><strong>적재 단계 구조화</strong><span class="badge badge-done">P3 첫 묶음 구현</span></header><p><b>입력</b> 등재 메일이 있는 스레드와 새 본문, 첨부 이름·텍스트·설명, 원본 메일함에 없는 인용<br><b>출력</b> 문서 계보(규칙, 정규화층), 스레드 카드(요약·진행 상태·메일별 역할과 한 줄·근거를 확인한 항목, AI층), 스레드 계층 색인과 인용 조각 색인<br><b>질문 탭</b> 스레드 상태 도구는 카드의 일부 내용을 표시하며 진행 상태는 숨김. <a href="#p3">P3 적재 단계 구조화</a>에서 단계별 결과 확인</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> 스레드 카드, AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
         <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-done">P0~P2 구현</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축, 설정(일반·LLM 단계·에이전트). 토픽·초안함·할 일은 P3 이후<br><b>질문 탭</b> 대화 40%·출처 영역 60%, 접힌 이전 대화 창, 출처 목록:뷰어 1:2, 출처 번호를 누르면 근거 문장 강조, 진행 단계·누적 토큰·중지·다시 시도·과정 보기, 900px 미만 한 화면씩<br><b>공통 메일 목록</b> Outlook처럼 보낸 사람 / 제목·날짜 / 미리보기 3줄 행을 메일함·검색·판단함·제외함이 함께 씀<br><b>P0</b> 초기 구축 마법사(최신순 물결 적재·첫 200통 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간, 일시정지·재개·실패 재시도·이번 실행 취소(화면 안 확인·취소 대기 안내·취소됨 표시·검색 준비 전 취소하면 다시 시작)), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
@@ -271,7 +271,7 @@
           <ol class="steps">
             <li>Outlook이 꺼져 있으면 대기 중인 PST부터 읽기</li>
             <li>필요하면 Outlook을 창 없이 자동 실행해 COM 증분 읽기, 폴더별 목록 비교로 이동·삭제 반영</li>
-            <li>이미지 해석 → 100자 한 줄 요약(원문 유지·뷰어 카드·검색 반영), 첨부 설명 → 메일 요약과 본문과의 관계로 해석 문서 작성</li>
+            <li>파일 해석 → 스레드 카드 → 메일 해석(요약·관계). 파일 해석에서 이미지 한 줄 요약(100자 이내)과 첨부 설명을 만들고, 메일 해석 결과는 해석 문서로 씀</li>
             <li>스레드 요약, 토픽 다이제스트, 위키 갱신</li>
             <li>회신 필요 판단, 초안함에 초안 생성</li>
             <li>앱이 띄운 Outlook은 사용자가 창을 열지 않았다면 닫기</li>
@@ -407,7 +407,7 @@
             <text x="590" y="265">ask_image → 이미지 모델</text>
             <text class="svg-sub" x="590" y="283">내용 이미지 ≤ 5개 · qa_image</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="읽기 포트 도구 (모델 호출 없음)" data-desc="count_mails·list_mails(조회 조건 근거와 메일 수·목록), thread_status(스레드 메일 순서·회신 대상·관련 스레드 최대 5개), grep_mail(정규식 없이 정확한 글자 찾기), find_attachment(이름 일치 → 이름 키워드 → 비슷한 이름). app/qa_read.py가 다른 기능 모듈의 읽기 함수를 조립해 넘깁니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="읽기 포트 도구 (모델 호출 없음)" data-desc="count_mails·list_mails(조회 조건 근거와 메일 수·목록), thread_status(스레드 메일 순서·회신 대상·관련 스레드 최대 5개), grep_mail(정규식 없이 정확한 글자 찾기), find_attachment(이름 일치 → 이름 키워드 → 비슷한 이름). P3의 thread_status는 카드 요약·메일별 역할·한 줄을 안내용으로 보이고, 원문과 다시 대조한 항목 근거 문장과 내용이 비슷한 스레드 2개를 함께 표시합니다. 카드의 진행 상태는 숨깁니다. app/qa_read.py가 다른 기능 모듈의 읽기 함수를 조립해 넘깁니다.">
             <rect x="576" y="302" width="388" height="48" rx="10"/>
             <text x="590" y="323">count · list · thread_status · grep · find_attachment</text>
             <text class="svg-sub" x="590" y="341">읽기 포트 · 모델 호출 없음</text>
@@ -447,7 +447,7 @@
           <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-done">구현</span></td><td>P0 8·9단계 초기 구축 마법사(일정 등록 포함)·메일 원천·색인 다시 만들기, 헬스 배지·적재 진행 표·이번 실행 취소, 판단함·제외함·등재 규칙·파싱 실패·설정 탭, 메일함·검색·질문 탭. 토픽·초안함·할 일 화면은 P3 이후</td></tr>
           <tr><td>검색(질의 변환·하이브리드 검색·리랭커), 메일 뷰어</td><td><span class="badge badge-done">구현</span></td><td>P1: 검색 백엔드·탭·평가·품질 조정, 메일 뷰어. 샘플 수용 기준 시험·Outlook 20통 비교 통과. 메일함 목록·2단 읽기 창·필터·커서와 5만 통 성능 검증 완료. 회사 PC 평가 남음</td></tr>
           <tr><td>질의응답 에이전트(질문 탭), 사용자 프로필, 답변 평가</td><td><span class="badge badge-done">구현</span></td><td>P2: 메인·서브 에이전트, 도구 12개, 근거 장부·근거 확인, 이어 묻기, 답변 평가, 첨부 이름 색인, 공통 3줄 메일 목록. 샘플 기준선 측정 완료. 회사 PC 평가 남음</td></tr>
-          <tr><td>적재 단계 구조화(측정 기반, 문서 계보, 스레드 카드, 스레드 계층 색인, 카드 우선 질의)</td><td><span class="badge badge-planned">구현 중</span></td><td>P3 첫 묶음: 측정 기반·로컬 기준선 완료, 문서 계보 표(적재 단계 "문서 계보")와 질문 탭 첨부 찾기의 같은 파일 묶기·판 표시 구현. 단계 1 판정·스레드 카드 이후는 남음</td></tr>
+          <tr><td>적재 단계 구조화(측정 기반, 문서 계보, 스레드 카드, 스레드 계층 색인, 카드 우선 질의, 인용 조각 색인)</td><td><span class="badge badge-done">구현</span></td><td>P3 첫 묶음은 전부 구현. 단계 3 판정은 생략하고 P3 개선 단계에서 다시 잼(2026-11-19). 문서 동기화·브라우저 확인·회사 전달(T19)과 회사 PC 확인 남음</td></tr>
           <tr><td>지식·위키(스레드 요약, 토픽)</td><td><span class="badge badge-planned">계획</span></td><td>P3(스레드 카드 위에서)</td></tr>
           <tr><td>업무 보조(회신 필요, 초안, 액션 아이템)</td><td><span class="badge badge-planned">계획</span></td><td>P3</td></tr>
           <tr><td>지식·위키(장기 메모리, 인물·관계, 개체 카드)</td><td><span class="badge badge-planned">계획</span></td><td>P4</td></tr>
@@ -456,41 +456,40 @@
     </section>
 
     <section id="p3" class="card span-2">
-      <h2>P3 계획: 적재 단계 구조화 <span class="badge badge-planned">설계 승인 · 구현 전</span></h2>
-      <p class="notice"><b>왜:</b> P2 평가에서 계속 틀린 32문항 중 24문항은 메일 한 통을 못 찾아서가 아니라 <b>여러 메일·문서를 이어야 해서</b> 틀렸습니다. 지금 메일 요약은 메일 한 통만 보고 만들기 때문에(샘플 302통 중 200통이 회신, 본문 글자의 65%가 인용) 질문할 때마다 에이전트가 메일을 여러 통 읽어 다시 조립해야 하고, 4B급 로컬 모델은 이 조립에서 틀립니다.</p>
-      <p><b>방향:</b> 4계층·SQLite·모듈 구조·임베딩 모델은 그대로 두고, 적재 때 미리 만들어 두는 <b>지식의 단위</b>를 메일 한 통에서 <b>스레드·문서</b>로 올립니다. 스레드 카드 하나를 위키·액션 아이템·메모리가 함께 쓰는 공통 원천으로 삼습니다(ADR-0014). 단계마다 고정 평가 세트로 3회 평균을 재서 통과해야 다음으로 갑니다.</p>
+      <h2>P3 적재 단계 구조화 <span class="badge badge-done">구현 완료</span></h2>
+      <p class="notice">P2 평가에서 계속 틀린 32문항 중 24문항은 <b>여러 메일·문서를 이어야</b> 답할 수 있었습니다. 메일 한 통을 요약한 것만으로는 회신의 뜻을 알기 어려워 에이전트가 질문마다 여러 통을 읽어야 했고, 4B급 로컬 모델은 이를 종합하는 과정에서 틀렸습니다.</p>
+      <p>적재할 때 <b>스레드와 문서 단위</b>로 정보를 미리 정리합니다. 스레드 카드는 앞으로 위키·액션 아이템·메모리가 함께 쓸 공통 원천입니다(ADR-0014).</p>
       <div class="flow-grid">
         <article class="flow-card">
           <h3>단계 0 <small>측정 기반</small></h3>
           <ol class="steps">
-            <li>계속 틀린 고정 32문항 반복 실행</li>
-            <li>근거 메일을 모두 찾았는지 보는 검색 지표</li>
-            <li>새 유형 문항(회신 문맥, 스레드 상태)과 정답 카드</li>
-            <li>기준선 측정 → 순서 재확인</li>
+            <li>계속 틀린 고정 32문항을 반복 실행해 기준선을 측정</li>
+            <li>근거 메일을 모두 찾았는지 보는 검색 지표 추가</li>
+            <li>회신 문맥·스레드 상태를 묻는 새 문항과 정답 카드 마련</li>
           </ol>
         </article>
         <article class="flow-card">
           <h3>단계 1 <small>규칙 기반 구조 · 모델 없음</small></h3>
           <ol class="steps">
-            <li><b>문서 계보</b>: 같은 문서의 판(v1, v2…)을 이어 정규화층에 저장</li>
-            <li><code>find_attachment</code>가 같은 파일을 묶고 판 번호를 표시</li>
-            <li>회신 조각 머리말에 앞 메일 문맥 줄(측정 뒤 채택)</li>
-            <li>해석 단계 생각 모드 측정(현재 호출당 약 9초)</li>
+            <li>같은 문서의 판(v1, v2 등)을 이은 <b>문서 계보</b>를 정규화층에 저장</li>
+            <li>첨부 찾기(<code>find_attachment</code>)에서 같은 파일을 묶고 판을 표시</li>
+            <li>계보는 정답과 일치. 관련 9문항의 로컬 모델 성적은 기준 미달로 기록하고 계보 기능은 유지</li>
+            <li>회신 조각에 앞 메일 문맥을 넣는 안은 정답이 1문항 늘어 미채택</li>
           </ol>
         </article>
         <article class="flow-card">
           <h3>단계 2a <small>스레드 카드 · AI층</small></h3>
           <ol class="steps">
-            <li>야간 해석 순서: 파일 해석 → <b>스레드 카드</b> → 관계 문장</li>
-            <li>카드: 요약(200자), 진행 상태(미결·종결·불명), 메일별 한 줄·역할, 결정·변경·결과·액션 아이템</li>
-            <li>항목은 근거 문장이 메일 새 본문에서 <b>글자 그대로 찾아질 때만</b> 저장. 항목·진행 상태는 실험 몫(저장·카드 문서만, 단계 3 전에 다시 측정)</li>
-            <li>바뀐 스레드만 다시 만들고, 이미 만든 메일별 한 줄은 고정(재임베딩 방지)</li>
+            <li>야간에는 파일 해석 → <b>스레드 카드</b> → 메일 해석(요약·관계) 순서로 처리</li>
+            <li>등재 메일이 있는 스레드마다 요약, 진행 상태(미결·종결·불명), 메일별 한 줄과 역할, 결정·변경·결과·액션 아이템을 기록</li>
+            <li>항목은 근거 문장이 메일 새 본문에서 <b>글자 그대로 찾아질 때만</b> 저장. 항목과 진행 상태는 품질 기준에 못 미쳐 실험용으로 다룸</li>
+            <li>입력이 바뀐 스레드의 카드만 다시 만들고, 이미 만든 메일별 한 줄은 유지</li>
           </ol>
         </article>
         <article class="flow-card">
           <h3>단계 2b <small>카드 반영</small></h3>
           <ol class="steps">
-            <li>메일 요약은 그대로 유지(카드 한 줄이 눈가림 비교에서 못함, 2026-11-18)</li>
+            <li>카드의 메일별 한 줄이 눈가림 비교에서 기존 요약보다 못해 메일 요약을 유지</li>
             <li>인용 부분에만 있는 이미지의 관계 문장은 규칙으로</li>
             <li>카드(제목·요약·메일별 한 줄)를 메일 조각과 따로 둔 <b>스레드 계층 색인</b>과 스레드 후보</li>
           </ol>
@@ -498,24 +497,23 @@
         <article class="flow-card">
           <h3>단계 3 <small>카드 우선 질의</small></h3>
           <ol class="steps">
-            <li><code>thread_status</code>가 카드 요약과 근거 확인된 항목을 먼저 보임</li>
-            <li>스레드를 넘는 질문에 스레드 후보를 카드와 함께 보임</li>
-            <li>요약·한 줄은 안내용, 답의 근거는 원문 문장만</li>
-            <li>낡은 카드는 "카드 이후 새 메일 N통" 표시</li>
+            <li>스레드 상태 도구(<code>thread_status</code>)가 카드 요약·메일별 역할·한 줄을 안내용으로 표시. 항목 근거 문장은 원문과 다시 대조</li>
+            <li>내용이 비슷한 스레드 2개를 표시. 카드의 진행 상태는 질문 탭에서 숨김</li>
+            <li>원본 메일함에 없는 인용은 인용을 실은 실제 메일의 <b>인용 조각</b>으로 색인</li>
+            <li>근거 찾기의 스레드 후보와 요약·정리 질문의 칸 형식 프롬프트는 측정에서 개선 없이 토큰만 늘어 미채택</li>
           </ol>
         </article>
         <article class="flow-card">
-          <h3>통과 기준·지켜야 할 것</h3>
+          <h3>평가와 다음 단계</h3>
           <ol class="steps">
-            <li>고정 32문항 중 8문항 이상, 전체 90문항 5문항 이상 개선</li>
-            <li>어떤 유형도 평균 한 문항 넘게 하락 금지, 질문당 입력 토큰 증가 금지</li>
-            <li>메일 한 통 검색(Recall@10 0.979) 유지, 야간 해석 시간 증가 금지</li>
-            <li>정규화층에 모델 글 금지, 샘플 맞춤 규칙 금지</li>
-            <li>개발 중 비교는 로컬 gemma4:e4b, 최종 판정은 평가 기준 모델 nemotron-3.5-super-vl(사내 API와 같은 모델)</li>
+            <li>개발 중에는 로컬 <code>gemma4:e4b</code>의 3회 평균을 기준선과 비교</li>
+            <li>개발 세트에서 단계 3의 판정 정확도는 기준선과 비슷했고, 사실 문항의 토큰은 늘었음. 요약·정리 문항은 모델 크기와 호출 한도에 민감</li>
+            <li>단계 3 최종 판정(T18)은 2026-11-19 결정으로 생략</li>
+            <li><b>P3 개선 단계</b>에서 마무리한 상태를 새 기준선으로 측정해 개선 후보를 찾고, 숨김 평가 세트는 개선 단계 끝에 한 번만 사용</li>
           </ol>
         </article>
       </div>
-      <p class="hint">이후 단계(이 묶음 밖): 개체 카드(차량·과제·인물), 여러 스레드에 걸친 건 타임라인, 위키 스레드 페이지, 액션 아이템 목록, 장기 메모리. 원본: <code>docs/design-docs/ingest-structuring-design.md</code>, <code>docs/exec-plans/phase-3-ingest-structuring.md</code></p>
+      <p class="hint">이후 단계에는 개체 카드(차량·과제·인물), 여러 스레드에 걸친 건의 타임라인, 위키 스레드 페이지, 액션 아이템 목록, 장기 메모리가 포함됩니다.</p>
     </section>
   </main>
 
