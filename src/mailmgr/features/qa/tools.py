@@ -564,19 +564,6 @@ class Executor:
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         lines.append(f"다시 검색 사용: {self.ledger.research_used}")
-        if result.threads:
-            heading = "다른 스레드 후보:"
-            for i, thread in enumerate(result.threads):
-                self.check_cancel()
-                n = len(self.ledger.numbers) + 1
-                line = f"{_thread_heading(thread, n)} (메일 번호 {thread.last.mail_id})" + _card_guidance(
-                    thread.card_summary
-                )
-                extra = [heading, line] if i == 0 else [line]
-                if not self._fits("\n".join([*lines, *extra])):
-                    break
-                self.ledger.add_meta(thread.last.mail_id, row_header(thread.last))
-                lines.extend(extra)
         return bounded("\n".join(lines))
 
     def _rows(

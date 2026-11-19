@@ -631,7 +631,7 @@ def test_search_adapter_uses_indexed_thread_vectors_and_target_metadata(qa_store
 
     class Search:
         def search(self, *args, **kwargs):
-            return {"items": [], "threads": [{"thread_id": tid, "score": 1.0} for tid in (2, 3, 4)]}
+            return {"items": []}
 
     conn = qa_store.writer
     for mid, tid, state in (
@@ -660,13 +660,12 @@ def test_search_adapter_uses_indexed_thread_vectors_and_target_metadata(qa_store
     conn.execute("UPDATE thread_card SET status='failed' WHERE thread_id=7")
     adapter = QaSearch(conn, Search(), reader(qa_store))
 
-    assert [thread.thread_id for thread in adapter.similar_threads(1, exclude=(), limit=2)] == [3, 4]
-    assert [thread.thread_id for thread in adapter.similar_threads(1, exclude=(3,), limit=2)] == [4]
-    threads = adapter.search("납품").threads
+    threads = adapter.similar_threads(1, exclude=(), limit=2)
     assert [(t.thread_id, t.count, t.last.mail_id, t.card_summary) for t in threads] == [
         (3, 1, 3, "합성 카드 요약"),
         (4, 1, 4, "합성 카드 요약"),
     ]
+    assert [thread.thread_id for thread in adapter.similar_threads(1, exclude=(3,), limit=2)] == [4]
 
     conn.execute("UPDATE thread_card SET method='rule' WHERE thread_id=1")
     assert adapter.similar_threads(1, exclude=(), limit=2) == ()
