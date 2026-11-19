@@ -122,6 +122,7 @@ class FakeRead:
         self.candidates = []
         self.candidate_calls = []
         self.versions = {}
+        self.cards = {}
 
     def identity(self):
         return self.owner
@@ -153,19 +154,27 @@ class FakeRead:
         return self.versions.get(blob_hash, ())
 
     def thread_of(self, mail_id):
-        return [m.row for m in self.mails.values()] if mail_id in self.mails else []
+        if mail_id not in self.mails:
+            return []
+        tid = self.mails[mail_id].row.thread_id
+        return [m.row for m in self.mails.values() if m.row.thread_id == tid]
+
+    def thread_card(self, thread_id):
+        return self.cards.get(thread_id)
 
     def thread_status(self, mail_id):
         if mail_id not in self.mails:
             return None
         parents = getattr(self, "parents", {})
-        rows = sorted((m.row for m in self.mails.values()), key=lambda r: (r.date or "", r.mail_id))
+        rows = sorted(self.thread_of(mail_id), key=lambda r: (r.date or "", r.mail_id))
         members = tuple(
             ThreadMember(r, parents.get(r.mail_id) if parents.get(r.mail_id) in self.mails else None)
             for r in rows
         )
         people = tuple(dict.fromkeys(r.sender_name or "" for r in rows))
-        return ThreadStatus(members, people, tuple(getattr(self, "related", ())))
+        return ThreadStatus(
+            members, people, tuple(getattr(self, "related", ())), self.thread_card(rows[0].thread_id)
+        )
 
     def grep_mail(self, text, mail_ids=None, *, limit=100):
         self.grep_calls = [*getattr(self, "grep_calls", []), (text, mail_ids)]
@@ -222,7 +231,9 @@ class FakeRead:
 
 class FakeSearch:
     def __init__(self, read, outcomes=None):
+        self.read = read
         self.calls = []
+        self.neighbors = ()
         self.outcomes = (
             list(outcomes)
             if outcomes is not None
@@ -234,6 +245,15 @@ class FakeSearch:
     def search(self, query, **kwargs):
         self.calls.append((query, kwargs))
         return self.outcomes.pop(0)
+
+    def similar_threads(self, thread_id, *, exclude, limit):
+        return tuple(
+            thread
+            for thread in self.neighbors
+            if thread.thread_id != thread_id
+            and thread.thread_id not in exclude
+            and thread.last.mail_id in self.read.mails
+        )[:limit]
 
 
 def setup(*responses, outcomes=None, **kwargs):

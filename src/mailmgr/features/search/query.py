@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, TimeoutError
 from contextlib import suppress
 from datetime import date
@@ -102,6 +102,30 @@ _THREAD_VECTOR_SQL = (
     + _THREAD_MEMBERS
     + " AND (? IS NULL OR c.thread_id IN (SELECT value FROM json_each(?)))) ORDER BY v.distance"
 )
+
+
+def nearest_thread_ids(
+    conn: sqlite3.Connection, thread_id: int, *, exclude: Sequence[int], limit: int
+) -> tuple[int, ...]:
+    """이미 색인된 카드 벡터로 같은 모델의 이웃을 찾는다."""
+    if limit <= 0 or not _has_thread_index(conn):
+        return ()
+    seed = conn.execute(
+        "SELECT i.embed_model,v.embedding FROM thread_index i JOIN thread_vec v USING(thread_id)"
+        " JOIN thread_card c ON c.thread_id=i.thread_id"
+        " WHERE i.thread_id=? AND c.status='done' AND c.method='llm'",
+        (thread_id,),
+    ).fetchone()
+    if seed is None:
+        return ()
+    rows = conn.execute(
+        "SELECT v.thread_id,v.distance FROM thread_vec v WHERE v.embedding MATCH ? AND k=?"  # noqa: S608
+        " AND v.thread_id IN (SELECT c.thread_id"
+        + _THREAD_MEMBERS
+        + " AND c.thread_id NOT IN (SELECT value FROM json_each(?))) ORDER BY v.distance",
+        (seed[1], limit, seed[0], json.dumps([thread_id, *exclude])),
+    )
+    return tuple(tid for tid, _ in sorted(rows, key=lambda row: (row[1], row[0])))
 
 
 def keyword_expression(tokenizer: Tokenizer, query: str, *, attachments: bool = True) -> str:

@@ -1,14 +1,17 @@
+import json
 from dataclasses import replace
 
 import pytest
 
 from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.features.qa import ports, tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import FileRef, MailText
+from mailmgr.features.qa.ports import FileRef, MailText, RelatedThread
+from mailmgr.features.qa.reader import row_header
 from mailmgr.features.qa.tools import DATA_BANNER, TOOL_RESULT_CHARS, Executor
 
-from .fakes import row, setup, tool
+from .fakes import BODY, row, setup, tool
 
 
 def test_tool_results_have_banner_and_cap():
@@ -31,6 +34,190 @@ def test_hundred_mail_thread_result_is_capped_with_remainder_count():
     assert "외 " in text and "통" in text
     assert ledger.get(1).count == 100
     assert len(ledger.get(1).mail_ids) == 100
+
+
+def _thread_result(deps):
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    return text, ledger
+
+
+def _card_item(mail_id=1, **changes):
+    return replace(
+        ports.CardItem(
+            "action", "납품 안내문 준비", mail_id, "납품은 11월 20일로 확정되었습니다.", "민수", "금요일"
+        ),
+        **changes,
+    )
+
+
+def test_thread_status_shows_card_summary_as_guidance_and_lines_with_roles():
+    deps = setup()
+    deps.read.mails[2] = MailText(row(2), (), BODY, ())
+    deps.read.cards = {1: ports.ThreadCard("납품 협의", ((1, "검수 일정 요청", "request"),), (), 0)}
+    text, ledger = _thread_result(deps)
+
+    assert "카드 요약(안내용): 납품 협의" in text
+    assert " · 요청 · 한 줄(안내용): 검수 일정 요청" in text
+    assert "요약(안내용): 안내용 요약" in text.split("마지막 [3]", 1)[1]
+    assert all(ledger.get(n).kind != "passage" for n in ledger.numbers)
+
+
+def test_card_items_are_registered_as_passages_after_reverification():
+    deps = setup()
+    deps.read.mails[1] = replace(deps.read.mails[1], body="| 납품 확정 | 11월 20일 |")
+    good = _card_item(quote="납품 확정 11월 20일")
+    bad = _card_item(text="틀린 날짜 안내", quote="납품은 11월 21일로 확정되었습니다.")
+    deps.read.cards = {1: ports.ThreadCard("일정 확인", (), (good, bad), 0)}
+    text, ledger = _thread_result(deps)
+
+    assert '항목:\n[3] 요청(안내용): 납품 안내문 준비 — 원문: "| 납품 확정 | 11월 20일 |"' in text
+    assert "틀린 날짜 안내" not in text and "11월 21일" not in text
+    assert ledger.numbers == {1, 2, 3}
+    assert (ledger.get(3).kind, ledger.get(3).text) == ("passage", "| 납품 확정 | 11월 20일 |")
+
+
+def test_summary_lines_and_item_text_cannot_be_cited():
+    deps = setup()
+    deps.read.cards = {
+        1: ports.ThreadCard("스레드 요약 문구", ((1, "메일 한 줄 문구", "report"),), (_card_item(),), 0)
+    }
+    text, ledger = _thread_result(deps)
+    assert "보고 · 한 줄(안내용): 메일 한 줄 문구" in text
+    evidence = [ledger.get(n) for n in ledger.numbers]
+    assert [entry.text for entry in evidence if entry.kind == "passage"] == [_card_item().quote]
+    assert all(
+        guidance in text and all(guidance not in repr(entry) for entry in evidence)
+        for guidance in (
+            "스레드 요약 문구",
+            "메일 한 줄 문구",
+            "납품 안내문 준비",
+            "담당 민수, 기한 금요일, 안내용",
+        )
+    )
+
+
+def test_stale_card_shows_new_mail_count():
+    deps = setup()
+    deps.read.cards = {1: ports.ThreadCard("납품 협의", (), (), 2)}
+    text, _ = _thread_result(deps)
+    assert "카드 요약(안내용): 납품 협의 · 카드 이후 새 메일 2통 — 원문으로 확인" in text
+
+
+@pytest.mark.parametrize("related_count", [1, 5])
+def test_similar_threads_are_labelled_and_never_duplicate_related_threads(related_count):
+    deps = setup()
+    deps.read.cards = {1: ports.ThreadCard("납품 협의", (), (), 0)}
+    related_ids = tuple(range(2, 2 + related_count))
+    excluded, first, second, extra = range(2 + related_count, 6 + related_count)
+    related = tuple(
+        RelatedThread(mid, f"기존 관련 스레드 {mid}", None, 1, row(mid), "subject") for mid in related_ids
+    )
+    neighbors = tuple(
+        replace(
+            related[0],
+            thread_id=mid,
+            subject=f"비슷한 후보 {mid}",
+            last=row(mid),
+            card_summary=f"카드 안내 {mid}",
+        )
+        for mid in (*related_ids, excluded, first, second, extra)
+    )
+    deps.read.related = related
+    deps.read.mails.update(
+        {
+            mid: MailText(replace(row(mid), thread_id=mid), (), BODY, ())
+            for mid in (*related_ids, first, second, extra)
+        }
+    )
+    deps.search.neighbors = neighbors
+    text, ledger = _thread_result(deps)
+
+    lines = text.split("관련 스레드:\n", 1)[1].splitlines()
+    assert len(lines) == related_count + 2
+    assert all(
+        f"기존 관련 스레드 {mid}" in line
+        for mid, line in zip(related_ids, lines[:related_count], strict=True)
+    )
+    assert f"비슷한 후보 {first}" in lines[-2]
+    assert f"비슷한 후보 {second}" in lines[-1]
+    assert text.count("내용이 비슷함(다른 건일 수 있음)") == 2
+    assert f"(메일 번호 {first}) · 내용이 비슷함" in text
+    assert f"카드 요약(안내용): 카드 안내 {first}" in text
+    assert all(f"비슷한 후보 {mid} |" not in text for mid in (*related_ids, excluded, extra))
+    assert {ledger.get(n).mail_id for n in ledger.numbers if ledger.get(n).kind == "meta"} == {
+        1,
+        *related_ids,
+        first,
+        second,
+    }
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3, 4, 5])
+def test_overflow_keeps_items_before_middle_mails(monkeypatch, stage):
+    deps = setup()
+    deps.read.mails = {
+        mid: MailText(replace(row(mid), summary="메일 안내 " * 20), (), BODY, ()) for mid in range(1, 10)
+    }
+    deps.read.parents = {9: 5}
+    deps.read.cards = {
+        1: ports.ThreadCard(
+            "카드 요약 유지",
+            ((1, "카드의 메일별 안내 " * 10, "answer"),),
+            (_card_item(3, text="오래된 항목"), _card_item(9, text="최근 항목")),
+            0,
+        )
+    }
+    related = RelatedThread(10, "기존 관련 스레드", None, 1, row(10), "subject")
+    deps.read.related = (related,)
+    deps.read.mails[11] = MailText(replace(row(11), thread_id=11), (), BODY, ())
+    deps.search.neighbors = (
+        replace(related, thread_id=11, subject="내용 이웃", last=row(11), card_summary="이웃 안내"),
+    )
+
+    full, _ = _thread_result(deps)
+    limit = len(full) - 1
+    for step in range(1, stage):
+        monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", limit)
+        previous, _ = _thread_result(deps)
+        if step == 4:
+            # 마지막 항목까지 덜어낸 결과도 넘쳐야 기존 관련 스레드를 뺀다.
+            previous = "\n".join(line for line in previous.splitlines() if "최근 항목" not in line)
+        limit = len(previous) - 1
+    monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", limit)
+    text, ledger = _thread_result(deps)
+
+    assert len(text) <= limit
+    assert "카드 요약 유지" in text and "한 줄(안내용)" not in text and "메일 안내" not in text
+    assert ("내용 이웃" in text) == (stage == 1)
+    assert ('"mail_id": 5' in text) == (stage < 3)
+    assert ("회신 대상" in text) == (stage < 3)
+    assert ("오래된 항목" in text) == (stage < 4)
+    assert ("최근 항목" in text) == (stage < 5)
+    assert ("항목 외 " in text) == (stage >= 4)
+    assert ("기존 관련 스레드" in text) == (stage < 5)
+    assert ledger.get(1).mail_ids == tuple(range(1, 10))
+    assert all(f"[{n}]" in text for n in ledger.numbers)
+    visible_mails = set(range(1, 10)) if stage < 3 else {1, 2, 7, 8, 9}
+    if stage < 5:
+        visible_mails.add(10)
+    if stage == 1:
+        visible_mails.add(11)
+    assert {e.mail_id for n in ledger.numbers if (e := ledger.get(n)).kind == "meta"} == visible_mails
+    assert {e.mail_id for n in ledger.numbers if (e := ledger.get(n)).kind == "passage"} == (
+        {3, 9} if stage < 4 else {9} if stage == 4 else set()
+    )
+
+
+def test_thread_without_card_shows_current_output():
+    text, ledger = _thread_result(setup())
+    assert text.splitlines() == [
+        DATA_BANNER,
+        "스레드 [1]: 납품 일정 1 | 참여: 담당자 | 기간 2026-11-01 | 1통",
+        f"마지막 [2] {json.dumps(row_header(row()), ensure_ascii=False)} 요약(안내용): 안내용 요약",
+        "관련 스레드 없음",
+    ]
+    assert ledger.numbers == {1, 2}
 
 
 @pytest.mark.parametrize(

@@ -1,12 +1,15 @@
+from dataclasses import replace
+
 import pytest
 
 from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
 from mailmgr.features.qa import evidence
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import FileRef, SearchOutcome
+from mailmgr.features.qa.ports import FileRef, MailText, RelatedThread, SearchOutcome
+from mailmgr.features.qa.tools import Executor
 
-from .fakes import BODY, LOCAL_DISABLED, local_deps, setup, tool
+from .fakes import BODY, LOCAL_DISABLED, local_deps, row, setup, tool
 
 GOOD = {
     "candidates": [{"n": 1, "relevant": True, "quotes": ["납품은 11월 20일로 확정되었습니다."]}],
@@ -35,6 +38,44 @@ def test_relevant_candidates_become_evidence():
     assert query == "납품일?" and args["limit"] == 8 and args["ready_wait"] == 15
     assert args["variants"] == ("납기",)
     assert [c[0] for c in deps.llm.calls] == ["qa_evidence"]
+
+
+def _with_thread_candidates(deps, visible, order):
+    mails = {mid: replace(row(mid), thread_id=mid) for mid in order}
+    deps.read.mails.update({mid: MailText(mails[mid], (), BODY, ()) for mid in visible})
+    deps.search.outcomes[0] = replace(
+        deps.search.outcomes[0],
+        threads=tuple(
+            RelatedThread(mid, f"스레드 후보 {mid}", None, 1, mails[mid], "similar", f"카드 안내 {mid}")
+            for mid in order
+        ),
+    )
+
+
+def test_find_evidence_appends_other_thread_candidates_without_model_calls():
+    deps, ledger = setup(GOOD), Ledger()
+    _with_thread_candidates(deps, (12, 13, 14, 15, 16), (12, 13, 14, 15, 16))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="납품일?"))
+
+    evidence_text, thread_text = text.split("\n다른 스레드 후보:\n")
+    assert "납품은 11월 20일로 확정되었습니다." in evidence_text
+    assert "다시 검색 사용: 0" in evidence_text
+    assert "스레드 후보 12 | 기간 " in thread_text and "1통 | 마지막 [2] (메일 번호 12)" in thread_text
+    assert "카드 요약(안내용): 카드 안내 12" in thread_text
+    assert [ledger.get(n).mail_id for n in (2, 3, 4)] == [12, 13, 14]
+    assert all(ledger.get(n).kind == "meta" and not ledger.get(n).text for n in (2, 3, 4))
+    assert "스레드 후보 15" not in thread_text and "스레드 후보 16" not in thread_text
+    assert [c[0] for c in deps.llm.calls] == ["qa_evidence"]
+    assert len(deps.search.calls) == 1
+
+
+def test_thread_candidates_skip_threads_of_relevant_candidates_and_non_target_mails():
+    deps, ledger = setup(GOOD), Ledger()
+    _with_thread_candidates(deps, (1, 3), (1, 2, 3))
+    result = find(deps, ledger)
+
+    assert [thread.thread_id for thread in result.threads] == [3]
+    assert ledger.get(1).kind == "passage"
 
 
 def test_quote_not_in_passage_dropped_and_candidate_irrelevant():

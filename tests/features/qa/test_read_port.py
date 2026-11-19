@@ -1,5 +1,6 @@
 """정형 조회와 원문 읽기의 대상·필터·파일 경계."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, time
 from pathlib import Path
 
@@ -155,6 +156,8 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
     assert (hit.row.mail_id, hit.part, hit.source, hit.line) == (1, "quote", source, QUOTE)
     mail = read.mail_text(1)
     assert mail is not None and mail.body == f"전달합니다.\n\n{LABEL}\n{source}"
+    body_candidate = search._candidate(1, {})
+    assert body_candidate is not None and body_candidate.text == "전달합니다."
 
     deps = replace(
         setup({"candidates": [{"n": 1, "relevant": True, "quotes": [QUOTE]}]}),
@@ -186,6 +189,30 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
     ledger = Ledger()
     (number,) = explore(deps, ledger, mail_id=1).evidence
     assert ledger.get(number).text == QUOTE
+
+
+def test_quote_only_text_does_not_verify_a_card_item(qa_store: Store) -> None:
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.tools import Executor
+
+    from ..search.test_quote_chunks import QUOTE, add_quote
+    from .fakes import setup, tool
+
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=1, body="일정 초안을 전달합니다.")
+    add_quote(conn, 1)
+    _insert_card(conn, 1, (1,))
+    conn.execute("UPDATE thread_card_item SET quote=? WHERE thread_id=1", (QUOTE,))
+    read = reader(qa_store)
+    mail = read.mail_text(1)
+    assert mail is not None and QUOTE in mail.body
+
+    deps = replace(setup(), read=read)
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    assert "항목 글 1" not in text
+    assert all(ledger.get(n).kind != "passage" for n in ledger.numbers)
 
 
 def _png(color: str) -> bytes:
@@ -535,6 +562,119 @@ def test_thread_status_members_parents_participants_and_related(qa_store: Store)
     assert (subject_thread.count, subject_thread.last.mail_id) == (2, 11)
     assert subject_thread.subject.startswith("[구매] DC-link")
     assert reader(qa_store).thread_status(5) is None
+
+
+def _insert_card(conn, tid, mail_ids):
+    conn.execute(
+        "INSERT INTO thread_card(thread_id,status,method,summary,state,"
+        "state_mail_id,state_quote,input_hash,created_at)"
+        " VALUES (?,'done','llm','합성 카드 요약','open',?,'진행 상태 근거 비공개','hash','now')",
+        (tid, mail_ids[0]),
+    )
+    for seq, mid in enumerate(mail_ids):
+        conn.execute(
+            "INSERT INTO thread_card_mail VALUES (?,?,?,'request','hash')", (tid, mid, f"안내 글 {mid}")
+        )
+        conn.execute(
+            "INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote,"
+            "item_state,state_mail_id,state_quote)"
+            " VALUES (?,?,'action',?,?,?,'done',?,'완료 근거 비공개')",
+            (tid, seq, f"항목 글 {mid}", mid, f"합성 메일 본문 {mid}입니다.", mid),
+        )
+
+
+def test_card_state_and_item_completion_are_never_shown(qa_store: Store) -> None:
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.tools import Executor
+
+    from .fakes import setup, tool
+
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=1, body="합성 메일 본문 1입니다.")
+    _insert_card(conn, 1, (1,))
+    port = reader(qa_store)
+    card = port.thread_card(1)
+    assert card is not None
+    assert not hasattr(card, "state") and not hasattr(card.items[0], "state")
+    assert not hasattr(card.items[0], "item_state")
+
+    deps = replace(setup(), read=port)
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    assert "요청(안내용): 항목 글 1" in text
+    assert all(value not in text for value in ("미결", "종결", "완료", "비공개", "open", "done"))
+
+
+def test_items_of_excluded_or_purged_members_are_never_shown(qa_store: Store) -> None:
+    conn = qa_store.writer
+    for mid, state in ((1, "indexed"), (2, "excluded"), (3, "indexed"), (4, "indexed")):
+        add_mail(conn, mid, thread=1, state=state, body=f"합성 메일 본문 {mid}입니다.")
+    _insert_card(conn, 1, (1, 2, 3))
+    for table in ("recipient", "thread_member", "mail_body", "triage_override", "mail"):
+        conn.execute(f"DELETE FROM {table} WHERE {'id' if table == 'mail' else 'mail_id'}=3")  # noqa: S608
+    port = reader(qa_store)
+    status = port.thread_status(1)
+    assert status is not None and status.card is not None
+    assert status.card == port.thread_card(1)
+    assert status.card.lines == ((1, "안내 글 1", "request"),)
+    assert [item.mail_id for item in status.card.items] == [1]
+    assert status.card.stale == 1
+
+    conn.execute("UPDATE thread_card SET status='failed' WHERE thread_id=1")
+    assert port.thread_card(1) is None
+
+
+def test_search_adapter_uses_indexed_thread_vectors_and_target_metadata(qa_store: Store) -> None:
+    from sqlite_vec import serialize_float32
+
+    from mailmgr.app.qa_search import QaSearch
+
+    class Search:
+        def search(self, *args, **kwargs):
+            return {"items": [], "threads": [{"thread_id": tid, "score": 1.0} for tid in (2, 3, 4)]}
+
+    conn = qa_store.writer
+    for mid, tid, state in (
+        (1, 1, "indexed"),
+        (2, 2, "excluded"),
+        (3, 3, "indexed"),
+        (4, 4, "record_only"),
+        (5, 3, "excluded"),
+        (6, 6, "indexed"),
+        (7, 7, "indexed"),
+    ):
+        add_mail(conn, mid, thread=tid, state=state, date=f"2026-11-{mid:02}T12:00:00Z")
+    for tid, model, component in (
+        (1, "fake", (1.0, 0.0)),
+        (2, "fake", (1.0, 0.1)),
+        (3, "fake", (1.0, 0.2)),
+        (4, "fake", (1.0, 0.3)),
+        (6, "different", (1.0, 0.1)),
+        (7, "fake", (1.0, 0.1)),
+    ):
+        _insert_card(conn, tid, (tid, 5) if tid == 3 else (tid,))
+        conn.execute("INSERT INTO thread_index VALUES (?,'hash',?,'now')", (tid, model))
+        conn.execute(
+            "INSERT INTO thread_vec VALUES (?,?)", (tid, serialize_float32([*component, *([0.0] * 1022)]))
+        )
+    conn.execute("UPDATE thread_card SET status='failed' WHERE thread_id=7")
+    adapter = QaSearch(conn, Search(), reader(qa_store))
+
+    assert [thread.thread_id for thread in adapter.similar_threads(1, exclude=(), limit=2)] == [3, 4]
+    assert [thread.thread_id for thread in adapter.similar_threads(1, exclude=(3,), limit=2)] == [4]
+    threads = adapter.search("납품").threads
+    assert [(t.thread_id, t.count, t.last.mail_id, t.card_summary) for t in threads] == [
+        (3, 1, 3, "합성 카드 요약"),
+        (4, 1, 4, "합성 카드 요약"),
+    ]
+
+    conn.execute("UPDATE thread_card SET method='rule' WHERE thread_id=1")
+    assert adapter.similar_threads(1, exclude=(), limit=2) == ()
+
+    conn.execute("DROP TABLE thread_vec")
+    conn.execute("DROP TABLE thread_index")
+    assert adapter.similar_threads(1, exclude=(), limit=2) == ()
+    assert QaReader(conn, qa_store.data_dir, qa_store.config).thread_card(1) is not None
 
 
 def test_grep_mail_body_attachment_and_name_visible_only(qa_store: Store) -> None:

@@ -36,13 +36,20 @@ from mailmgr.features.ingestion.qa_read import (
     threads_with_blob,
 )
 from mailmgr.features.interpretation.adapters.images import to_png
-from mailmgr.features.interpretation.qa_read import blobs_with_interpretation, file_interpretation, summary
+from mailmgr.features.interpretation.qa_read import (
+    blobs_with_interpretation,
+    file_interpretation,
+    summary,
+    thread_card,
+    thread_card_summary,
+)
 from mailmgr.features.qa.domain.grep import like_key, matching_lines, squash
 from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
     AttachmentFile,
     AttachmentMatches,
+    CardItem,
     FileRef,
     FileVersion,
     GrepHit,
@@ -52,6 +59,7 @@ from mailmgr.features.qa.ports import (
     MailRow,
     MailText,
     RelatedThread,
+    ThreadCard,
     ThreadMember,
     ThreadStatus,
     UnrepliedCandidate,
@@ -285,10 +293,54 @@ class QaReader:
         tid = initial[0].thread_id
         if tid is None:
             return initial
+        return self._thread_rows(tid)
+
+    def _thread_rows(self, thread_id: int) -> list[MailRow]:
         return [
             self._row(r)
-            for r in self._select("m.thread_id=?", (tid,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
+            for r in self._select("m.thread_id=?", (thread_id,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
         ]
+
+    def thread_card(self, thread_id: int) -> ThreadCard | None:
+        return self._thread_card(thread_id, self._thread_rows(thread_id))
+
+    def _thread_card(self, thread_id: int, rows: Sequence[MailRow]) -> ThreadCard | None:
+        value = thread_card(self.conn, thread_id) if rows else None
+        if value is None:
+            return None
+        visible = {row.mail_id for row in rows}
+        by_mail = {line[0]: line for line in value.lines}
+        return ThreadCard(
+            value.summary,
+            tuple(by_mail[row.mail_id] for row in rows if row.mail_id in by_mail),
+            tuple(CardItem(*item) for item in value.items if item[2] in visible),
+            sum(row.state == "indexed" and row.mail_id not in by_mail for row in rows),
+        )
+
+    def thread_candidate(self, thread_id: int) -> RelatedThread | None:
+        card_summary = thread_card_summary(self.conn, thread_id)
+        if card_summary is None:
+            return None
+        row = self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT m.*,t.title,COUNT(*) OVER () AS mail_count,"
+            " FIRST_VALUE(m.time) OVER (ORDER BY COALESCE(m.sent_at,m.time),m.id) AS first_date"
+            " FROM target m JOIN thread t ON t.id=m.thread_id WHERE m.thread_id=?"
+            " ORDER BY COALESCE(m.sent_at,m.time) DESC,m.id DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        last = self._row(row)
+        return RelatedThread(
+            thread_id,
+            row["title"] or last.subject,
+            row["first_date"],
+            row["mail_count"],
+            last,
+            "similar",
+            card_summary,
+        )
 
     def thread_status(self, mail_id: int) -> ThreadStatus | None:
         rows = self.thread_of(mail_id)
@@ -307,7 +359,8 @@ class QaReader:
                 people[name or address or ""] = None
         people.pop("", None)
         related = self._related(tid, rows) if tid is not None else ()
-        return ThreadStatus(members, tuple(people), related)
+        card = self._thread_card(tid, rows) if tid is not None else None
+        return ThreadStatus(members, tuple(people), related, card)
 
     def _related(self, tid: int, rows: Sequence[MailRow]) -> tuple[RelatedThread, ...]:
         """대상 메일이 있는 다른 스레드 중 대화 키·첨부·제목 낱말로 이어진 것(최대 5개)."""
@@ -429,9 +482,16 @@ class QaReader:
             return None
         new_body = body(self.conn, mail_id)
         quotes = quote_text(quote_blocks(self.conn, mail_id).get(mail_id, ()))
+        text = new_body
         if quotes:
-            new_body = "\n\n".join(filter(None, (new_body.rstrip(), f"{QUOTE_LABEL}\n{quotes}")))
-        return MailText(rows[0], recipients(self.conn, mail_id), new_body, self._files(mail_id))
+            text = "\n\n".join(filter(None, (new_body.rstrip(), f"{QUOTE_LABEL}\n{quotes}")))
+        return MailText(
+            rows[0],
+            recipients(self.conn, mail_id),
+            text,
+            self._files(mail_id),
+            new_body=new_body if quotes else None,
+        )
 
     def file_text(self, mail_id: int, blob_hash: str) -> str | None:
         if not self.rows([mail_id]):
