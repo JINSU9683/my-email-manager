@@ -8,6 +8,7 @@ export type ModelItem = { id: number; endpoint: string; model: string; used_by: 
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', thread_card: '스레드 카드', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_eval_judge_external: '답변 판정(외부)', qa_eval_judge_backup: '답변 판정(대체)', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
 const AGENT_ORDER = ['qa_main', 'qa_evidence', 'qa_reader', 'qa_verify', 'qa_inquiry', 'qa_compact', 'qa_coverage']
+const isCliKind = (kind: string | undefined) => kind === 'codex_exec' || kind === 'claude_cli'
 
 function useConnectionTrial() {
   const stop = useRef(false)
@@ -199,7 +200,9 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   </section>
 }
 
-export function Stages({ revision, group = 'general' }: { revision: number; group?: 'agent' | 'general' }) {
+export function Stages({ revision, group = 'general', onCliUseChanged }: {
+  revision: number; group?: 'agent' | 'general'; onCliUseChanged?: (usesCli: boolean) => void
+}) {
   const [items, setItems] = useState<Stage[]>([])
   const [models, setModels] = useState<ModelItem[]>([])
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
@@ -217,11 +220,15 @@ export function Stages({ revision, group = 'general' }: { revision: number; grou
       .catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }
   }, [revision])
+  const cliNames = new Set(endpoints.filter(ep => isCliKind(ep.kind)).map(ep => ep.name))
+  const usesCli = items.some(s => (s.group === 'agent' || s.stage === 'qa_image') && cliNames.has(s.endpoint))
+  useEffect(() => { onCliUseChanged?.(usesCli) }, [onCliUseChanged, usesCli])
   const act = async (reset: boolean) => {
     if (!draft) return
     setPending(true); setMessage('')
     try {
-      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, tool_mode: draft.tool_mode }
+      const toolMode = cli ? items.find(s => s.stage === selected)?.tool_mode ?? draft.tool_mode : draft.tool_mode
+      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, tool_mode: toolMode }
       const result = await request<Stage>(`/llm/stages/${selected}${reset ? '/reset' : ''}`, reset ? {} : body, undefined, reset ? 'POST' : 'PUT')
       setDraft(result); setItems(items.map(s => s.stage === result.stage ? result : s)); setHistory(null)
       setMessage(reset ? '기본 프롬프트로 되돌렸습니다.' : '단계를 저장했습니다.')
@@ -229,6 +236,7 @@ export function Stages({ revision, group = 'general' }: { revision: number; grou
   }
   const showHistory = async () => { setPending(true); try { setHistory((await request<{ items: History[] }>(`/llm/stages/${selected}/history`)).items) } catch (e) { setMessage(errorText(e)) } finally { setPending(false) } }
   const choices = draft ? models.filter(m => m.endpoint === draft.endpoint) : []
+  const cli = draft != null && cliNames.has(draft.endpoint)
   const pickEndpoint = (endpoint: string) => {
     if (!draft) return
     const first = models.find(m => m.endpoint === endpoint)
@@ -248,7 +256,11 @@ export function Stages({ revision, group = 'general' }: { revision: number; grou
       {tokenInput('출력 최대 토큰', 'max_tokens', '한 번 응답의 최대 길이')}
       {tokenInput('문맥 길이(토큰)', 'num_ctx', '입력+출력 한도. 모델이 받는 최대 길이(예: 사내 모델 8192)로 맞추면 입력을 그 안으로 줄여 보냅니다.')}
       <label>추론 수준<select value={draft.effort ?? ''} onChange={e => setDraft({ ...draft, effort: e.target.value || null })}><option value="">기본</option>{['low', 'medium', 'high', 'xhigh', 'max'].map(e => <option key={e}>{e}</option>)}</select></label>
-      {group === 'agent' && <label>도구 호출 방식<select value={draft.tool_mode} onChange={e => setDraft({ ...draft, tool_mode: e.target.value as Stage['tool_mode'] })}><option value="native">표준 도구 호출</option><option value="json">JSON 방식</option></select><span className="muted">표준 도구 호출을 지원하지 않는 모델은 JSON 방식을 고르세요.</span></label>}
+      {group === 'agent' && <label>도구 호출 방식
+        {cli
+          ? <select disabled value="cli"><option value="cli">CLI 구조화 출력(자동)</option></select>
+          : <><select value={draft.tool_mode} onChange={e => setDraft({ ...draft, tool_mode: e.target.value as Stage['tool_mode'] })}><option value="native">표준 도구 호출</option><option value="json">JSON 방식</option></select><span className="muted">표준 도구 호출을 지원하지 않는 모델은 JSON 방식을 고르세요.</span></>}
+      </label>}
       <label>시스템 프롬프트<textarea aria-label="시스템 프롬프트" rows={8} value={draft.system_prompt ?? ''} onChange={e => setDraft({ ...draft, system_prompt: e.target.value })} /></label>
       {selected === 'mail_interpretation' && <label>재시도 프롬프트<textarea aria-label="재시도 프롬프트" rows={4} value={draft.retry_prompt ?? ''} onChange={e => setDraft({ ...draft, retry_prompt: e.target.value })} /></label>}
       <div className="actions"><button disabled={pending || !draft.model.trim()} onClick={() => void act(false)}>단계 저장</button><button disabled={pending} onClick={() => void act(true)}>프롬프트 기본값 되돌리기</button><button disabled={pending} onClick={() => void showHistory()}>변경 이력</button></div>

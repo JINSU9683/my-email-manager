@@ -49,12 +49,20 @@ class ToolsUnsupported(RuntimeError):
     """모델·연결이 표준 도구 호출을 지원하지 않는다."""
 
 
-def json_instruction(tools: Sequence[ToolSpec]) -> str:
+def json_instruction(tools: Sequence[ToolSpec], *, cli: bool = False) -> str:
     descriptions = [dict(name=t.name, description=t.description, parameters=t.parameters) for t in tools]
+    shape = (
+        '형식은 {"calls":[{"tool":"이름","args":"{…}"}]}이다. '
+        "호출은 한 번에 1~3개, args는 JSON 객체를 글로 인코딩한 값이다."
+        if cli
+        else '{"tool":"이름","args":{…}} JSON 하나로만 답한다.'
+    )
     return (
         "사용할 수 있는 도구 목록:\n"
         + json.dumps(descriptions, ensure_ascii=False)
-        + '\n{"tool":"이름","args":{…}} JSON 하나로만 답한다. 다른 글이나 코드 울타리는 쓰지 않는다.'
+        + "\n"
+        + shape
+        + " 다른 글이나 코드 울타리는 쓰지 않는다."
     )
 
 
@@ -80,8 +88,43 @@ def json_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
     return result
 
 
-def json_system(prompt: str | None, tools: Sequence[ToolSpec]) -> list[BaseMessage]:
-    return [SystemMessage(content=((prompt + "\n\n") if prompt else "") + json_instruction(tools))]
+def json_system(prompt: str | None, tools: Sequence[ToolSpec], *, cli: bool = False) -> list[BaseMessage]:
+    return [SystemMessage(content=((prompt + "\n\n") if prompt else "") + json_instruction(tools, cli=cli))]
+
+
+def cli_tool_schema(tools: Sequence[ToolSpec]) -> dict[str, Any]:
+    # 다양한 선택 인자·기본값을 CLI 구조화 스키마에서 공통으로 표현할 수 있도록
+    # 문자열로 전달한다. 구체적인 인자는 프롬프트로 안내하고 실행 시 검증한다.
+    call = dict(
+        type="object",
+        additionalProperties=False,
+        required=["tool", "args"],
+        properties={"tool": {"type": "string", "enum": [t.name for t in tools]}, "args": {"type": "string"}},
+    )
+    return dict(
+        type="object",
+        additionalProperties=False,
+        required=["calls"],
+        properties={"calls": {"type": "array", "minItems": 1, "maxItems": 3, "items": call}},
+    )
+
+
+def parse_cli_calls(text: str) -> tuple[ToolCall, ...]:
+    value = json.loads(text)
+    calls = value.get("calls") if isinstance(value, dict) and set(value) == {"calls"} else None
+    if not isinstance(calls, list) or not 1 <= len(calls) <= 3:
+        raise ValueError("도구 호출 목록 형식 오류")
+    result = []
+    for call in calls:
+        if not isinstance(call, dict) or set(call) != {"tool", "args"} or not isinstance(call["tool"], str):
+            raise ValueError("도구 호출 형식 오류")
+        args = call["args"]
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            raise ValueError("도구 인자 형식 오류")
+        result.append(ToolCall("json_" + uuid4().hex, call["tool"], args))
+    return tuple(result)
 
 
 def parse_json_call(text: str) -> tuple[ToolCall, ...]:

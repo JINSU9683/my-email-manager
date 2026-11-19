@@ -10,12 +10,13 @@ from langchain_core.messages import BaseMessage
 
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, LlmResult
-from mailmgr.core.llm.config import load_endpoint, load_stage
+from mailmgr.core.llm.config import CLI_KINDS, load_endpoint, load_stage
 from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
 from mailmgr.core.store import Store
 from mailmgr.features.qa.compact import message_chars, trim_messages
 from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.runner import question_cancelled
 
 
 class QaLlm:
@@ -68,7 +69,7 @@ class QaLlm:
             def fit(limit: int) -> Sequence[BaseMessage]:
                 reserve = len(st.system_prompt or "")
                 if tools:
-                    reserve += len(json_instruction(tools))
+                    reserve += len(json_instruction(tools, cli=ep.kind in CLI_KINDS))
                 available = min(limit, self.gateway.input_chars(stage)) - reserve
                 fitted = trim_messages(messages, available)
                 if sum(message_chars(m) for m in fitted) > available:
@@ -83,6 +84,7 @@ class QaLlm:
                 validate=validate,
                 wait_limit=remaining,
                 fit=fit,
+                cancelled=question_cancelled.get(),
                 # 서버 429는 기다려 다시 보내고 그 시간은 질문 실행 시간에서 뺀다.
                 server_wait=True,
             ).run_detached()

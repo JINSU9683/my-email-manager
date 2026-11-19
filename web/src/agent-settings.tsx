@@ -96,6 +96,7 @@ export function AgentSettings() {
   const [calls, setCalls] = useState('8')
   const [seconds, setSeconds] = useState('90')
   const [revision, setRevision] = useState(0)
+  const [usesCli, setUsesCli] = useState(false)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
   useEffect(() => {
@@ -112,8 +113,9 @@ export function AgentSettings() {
     <section className="card setup-form" aria-label="실행 한도"><h3>실행 한도</h3>
       <label>메인 에이전트 호출 상한<input type="number" min={2} max={20} step={1} disabled={!settings || pending} value={calls} onChange={e => setCalls(e.target.value)} /><span className="muted">2~20회, 기본 8회</span></label>
       <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><span className="muted">20~600초, 기본 90초</span></label>
+      {usesCli && <p className="muted">CLI 연결은 호출마다 프로그램을 띄워 느립니다. 시간 한도를 넉넉히 두세요</p>}
       <div className="actions"><button disabled={!settings || pending} onClick={() => void saveLimits()}>실행 한도 저장</button></div>{message && <p role="status">{message}</p>}
     </section>
     <section className="card setup-form" aria-label="상세 기록"><h3>상세 기록</h3>{settings && <><p>상세 기록 {settings.trace.enabled ? '켜짐' : '꺼짐'}</p><p>기록 폴더: <code>{settings.trace.directory}</code></p></>}<p className="muted">서버를 실행할 때 환경 변수 <code>MAILMGR_QA_TRACE=1</code>로만 켤 수 있습니다. 기록에는 질문·응답·메일 내용이 포함될 수 있으며 7일 뒤 자동 삭제됩니다.</p></section>
-  </div><Stages key={revision} revision={revision} group="agent" /></div><AnswerEvaluation /></div>
+  </div><Stages key={revision} revision={revision} group="agent" onCliUseChanged={setUsesCli} /></div><AnswerEvaluation /></div>
 }
