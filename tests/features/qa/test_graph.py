@@ -140,7 +140,7 @@ def test_finalize_without_valid_submit_is_unknown():
 
 
 def test_multiple_tool_calls_run_first_three_and_submit_must_be_alone():
-    calls = tuple(tool("count_mails") for _ in range(5))
+    calls = tuple(tool("count_mails", sender=f"sender{i}@x") for i in range(5))
     deps = setup(
         LlmResult("", 1, "fake", "fake", tool_calls=calls),
         LlmResult(
@@ -416,6 +416,93 @@ def test_thread_status_end_to_end_cites_last_mail():
     tool_result = next(m for m in deps.llm.calls[1][1] if isinstance(m, ToolMessage))
     assert "스레드 [1]" in tool_result.text and "마지막 [2]" in tool_result.text
     assert result.process["steps"][0]["tool"] == "thread_status"
+
+
+def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
+    deps = setup(
+        signed(
+            tool("find_attachment", name="  CAFE\u0301\tStraße  "),
+            tool("count_mails"),
+            tool("find_attachment", limit=20, order="oldest", name="café strasse"),
+        ),
+        tool("find_attachment", name="다른 파일"),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("첨부가 있는 메일은?", deps=deps)
+
+    assert deps.read.attachment_calls == [("  CAFE\u0301\tStraße  ", False, 20), ("다른 파일", False, 20)]
+    repeat = deps.llm.calls[1][1][-1].text
+    assert "이미 본 결과입니다. 앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeat
+    assert result.ledger.numbers == {1, 2, 3, 4, 5}
+    assert result.process["steps"][2] == {
+        "tool": "find_attachment",
+        "conditions": {"name": "café strasse", "order": "oldest", "limit": 20},
+        "repeated": True,
+        "seconds": 0,
+    }
+    assert result.main_calls == 3
+
+
+def test_repeated_tool_without_evidence_and_ordered_list_conditions():
+    deps = setup(
+        signed(
+            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
+            tool("grep_mail", text="없는 줄", mail_ids=[2, 1]),
+            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
+        ),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("없는 줄?", deps=deps)
+
+    assert deps.read.grep_calls == [("없는 줄", [1, 2]), ("없는 줄", [2, 1])]
+    assert "이미 본 결과입니다. 새로 등록된 근거가 없었습니다" in deps.llm.calls[1][1][-1].text
+    assert result.ledger.numbers == set()
+
+
+def test_repeated_tool_lists_at_most_thirty_evidence_numbers():
+    deps = setup(
+        signed(tool("list_mails", limit=50), tool("list_mails", limit=50)),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    deps.read.mails = {i: MailText(row(i), (), BODY, ()) for i in range(1, 36)}
+    result = run("메일 목록?", deps=deps)
+
+    repeat = deps.llm.calls[1][1][-1].text
+    assert "[30] 외 6개" in repeat and "[31]" not in repeat
+    assert len(result.ledger.numbers) == 36
+
+
+def test_tools_from_previous_turn_are_executed_again():
+    history = [{"seq": 1, "question": "메일 수?", "answer": "1통입니다.", "citations": []}]
+    deps = setup(
+        tool("count_mails"),
+        tool("submit_answer", answer="", not_found=[]),
+        tool("count_mails"),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+
+    run("메일 수?", deps=deps)
+    result = run("다시 세어 줘", history, deps=deps)
+
+    assert result.ledger.get(1).tool == "count_mails"
+    assert "이미 본 결과" not in deps.llm.calls[4][1][-1].text
+
+
+def test_identical_plan_and_resubmitted_answer_are_accepted():
+    plan = tool("plan", items=[{"text": "메일 수", "done": True}])
+    answer = tool("submit_answer", answer="1통입니다. [1]", not_found=[])
+    deps = setup(
+        signed(plan, plan, tool("count_mails")),
+        answer,
+        covered("받은 날짜"),
+        answer,
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("메일 수?", deps=deps)
+
+    assert [s["tool"] for s in result.process["steps"][:3]] == ["plan", "plan", "count_mails"]
+    assert all(not s.get("repeated") for s in result.process["steps"])
+    assert result.answer.outcome == "answered"
 
 
 def test_plan_is_passed_to_coverage_check():

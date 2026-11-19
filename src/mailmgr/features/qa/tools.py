@@ -4,6 +4,7 @@ import ast
 import base64
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
@@ -67,7 +68,7 @@ _QUERY: dict[str, Any] = {
     "date_to": _DATE,
     "sender": _STRING,
     "participant": _STRING,
-    "folders": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}},
+    "folders": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "default": []},
     "has_attachment": {"type": "boolean"},
     "state": {"type": "string", "enum": ["indexed", "record_only"]},
     "to_me": {"type": "string", "enum": ["to", "cc"]},
@@ -88,10 +89,10 @@ MAIN_TOOLS = (
         "내용을 하이브리드 검색해 실제 근거 문장을 찾는다",
         {
             "query": _STRING,
-            "variants": {"type": "array", "maxItems": 3, "items": _STRING},
+            "variants": {"type": "array", "maxItems": 3, "items": _STRING, "default": []},
             "date_from": _DATE,
             "date_to": _DATE,
-            "people": {"type": "array", "maxItems": 5, "items": _STRING},
+            "people": {"type": "array", "maxItems": 5, "items": _STRING, "default": []},
             "in_attachments": {"type": "boolean", "default": True},
         },
         "query",
@@ -219,13 +220,33 @@ def _validate(value: Any, schema: dict[str, Any]) -> None:
             _validate(item, properties[key])
 
 
-def validate_call(call: ToolCall) -> None:
+def validate_call(call: ToolCall) -> ToolSpec:
     spec = next((s for s in MAIN_TOOLS if s.name == call.name), None)
     if spec is None:
         raise ValueError("invalid_tool")
     _validate(call.args, spec.parameters)
     if call.args.get("date_from", "") > call.args.get("date_to", "9999-12-31"):
         raise ValueError("invalid_date_range")
+    return spec
+
+
+def _normalize_condition(value: Any) -> Any:
+    if isinstance(value, str):
+        return " ".join(unicodedata.normalize("NFC", value).split()).casefold()
+    if isinstance(value, list):
+        return [_normalize_condition(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_condition(item) for key, item in value.items()}
+    return value
+
+
+def _repeat_result(numbers: range) -> str:
+    if not numbers:
+        return bounded("이미 본 결과입니다. 새로 등록된 근거가 없었습니다")
+    shown = ", ".join(f"[{number}]" for number in numbers[:30])
+    if len(numbers) > 30:
+        shown += f" 외 {len(numbers) - 30}개"
+    return bounded(f"이미 본 결과입니다. 앞 결과의 근거 번호 {shown}를 쓰세요")
 
 
 _TEXT_WRAPPERS = re.compile(r"^(?:```\w*|tool_code)\s*|\s*(?:```|<unused\d+>)\s*$")
@@ -330,6 +351,8 @@ class Executor:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
+        # 메인 그래프가 턴마다 새 실행기를 만든다.
+        self._previous_calls: dict[tuple[str, str], range] = {}
         # 마지막 하위 질문 목록 (항목 글, 다 찾았는가). 답 점검이 참고한다.
         self.plan: tuple[tuple[str, bool], ...] = ()
 
@@ -699,11 +722,25 @@ class Executor:
         self.check_cancel()
         started = self.budget.elapsed
         try:
-            validate_call(call)
+            spec = validate_call(call)
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
         conditions: dict[str, object] = dict(args)
+        key = None
+        if call.name not in {"plan", "submit_answer"}:
+            defaults = {
+                name: prop["default"]
+                for name, prop in spec.parameters["properties"].items()
+                if "default" in prop
+            }
+            normalized = _normalize_condition(defaults | args)
+            key = (call.name, json.dumps(normalized, ensure_ascii=False, sort_keys=True))
+            previous = self._previous_calls.get(key)
+            if previous is not None:
+                self.steps.append(dict(tool=call.name, conditions=normalized, repeated=True, seconds=0))
+                return _repeat_result(previous)
+        first_number = len(self.ledger.numbers) + 1
         shared: dict[str, Any] = dict(
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
@@ -807,12 +844,15 @@ class Executor:
         else:
             text = bounded("submit_answer는 단독으로 호출하세요")
         self.check_cancel()
+        evidence_count = len(self.ledger.numbers)
+        if key is not None:
+            self._previous_calls[key] = range(first_number, evidence_count + 1)
         self.steps.append(
             dict(
                 tool=call.name,
                 conditions=conditions,
                 seconds=round(self.budget.elapsed - started, 3),
-                evidence_count=len(self.ledger.numbers),
+                evidence_count=evidence_count,
                 research_count=self.ledger.research_used,
             )
         )
