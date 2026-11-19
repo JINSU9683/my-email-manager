@@ -19,6 +19,7 @@ from mailmgr.app.assembly import open_store, viewer_services
 from mailmgr.app.build.api import make_router as build_router
 from mailmgr.app.build.models import ModelDownloads
 from mailmgr.app.build.worker import BuildWorker
+from mailmgr.app.cards import card_services
 from mailmgr.app.config import Settings
 from mailmgr.app.llm_api import make_router as llm_router
 from mailmgr.app.mailbox import mailbox_services
@@ -31,7 +32,7 @@ from mailmgr.app.quote_failures_api import make_router as quote_failures_router
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
-from mailmgr.app.viewer_api import mailbox_router, viewer_settings_router
+from mailmgr.app.viewer_api import cards_router, mailbox_router, viewer_settings_router
 from mailmgr.app.viewer_api import make_router as viewer_router
 from mailmgr.core.config import ConfigBrokenError
 from mailmgr.core.jobs import RunLock
@@ -191,6 +192,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(search_router(lambda: holder["store"], search_runtime))
     app.include_router(viewer_router(lambda: holder["store"], viewer_services))
     app.include_router(mailbox_router(lambda: holder["store"], mailbox_services))
+    app.include_router(cards_router(lambda: holder["store"], card_services))
     app.include_router(viewer_settings_router(lambda: holder["store"]))
 
     @app.exception_handler(RequestValidationError)

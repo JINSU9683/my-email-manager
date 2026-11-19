@@ -13,7 +13,7 @@ from mailmgr.features.ingestion.mailbox import (
     mailbox_body,
     mailbox_facets,
     mailbox_filter,
-    mailbox_people,
+    mailbox_participants,
     mailbox_relation,
 )
 from mailmgr.features.interpretation.mailbox import mailbox_summary
@@ -39,17 +39,21 @@ def save_mailbox_settings(config: ConfigStore, value: bool) -> dict[str, bool]:
     return mailbox_settings(config)
 
 
+def mailbox_target() -> str:
+    return (
+        "SELECT i.*,s.state FROM ("  # noqa: S608 - 기능이 제공하는 고정 SQL, 값은 모두 바인딩
+        + mailbox_relation()
+        + ") i JOIN ("
+        + mailbox_states()
+        + ") s ON s.mail_id=i.id"
+    )
+
+
 class MailboxQuery:
     def __init__(self, conn: sqlite3.Connection, config: ConfigStore | None = None) -> None:
         self.config = config or default_config_store()
         self.conn = conn
-        self.target = (
-            "SELECT i.*,s.state FROM ("  # noqa: S608 - 기능이 제공하는 고정 SQL, 값은 모두 바인딩
-            + mailbox_relation()
-            + ") i JOIN ("
-            + mailbox_states()
-            + ") s ON s.mail_id=i.id"
-        )
+        self.target = mailbox_target()
         self.cte = "WITH target AS NOT MATERIALIZED (" + self.target + ") "
         self.index = MailboxIndexReader(conn)
 
@@ -60,21 +64,7 @@ class MailboxQuery:
         ordered = sorted(rows, key=lambda r: (r["time"], r["id"]), reverse=True)
         recent = next((r for r in ordered if not r["is_restored"]), ordered[0]) if grouped else ordered[0]
         mid = int(recent["id"])
-        people: list[dict[str, str | None]] = []
-        seen: set[str] = set()
-
-        def person(name: str | None, address: str | None) -> None:
-            key = (address or name or "").lower()
-            if key and key not in seen:
-                seen.add(key)
-                people.append({"name": name, "address": address})
-
-        person(recent["sender_name"], recent["sender_address"])
-        if grouped:
-            for row in ordered:
-                person(row["sender_name"], row["sender_address"])
-                for recipient in mailbox_people(self.conn, row["id"]):
-                    person(recipient["name"], recipient["address"])
+        people = mailbox_participants(self.conn, recent, ordered if grouped else ())
         summary, pending = mailbox_summary(self.conn, mid, recent["state"], bool(recent["is_restored"]))
         body, signature = mailbox_body(self.conn, mid)
         if signature.strip() and body.rstrip().endswith(signature.strip()):
