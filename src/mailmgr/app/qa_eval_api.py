@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
+from mailmgr.app.qa import release_qa_models
 from mailmgr.core.store import Store
 from mailmgr.features.qa import evaluation
 from mailmgr.features.qa import store as persistence
@@ -34,7 +35,7 @@ class EvaluationInput(BaseModel):
 def make_router(
     get_store: Callable[[], Store],
     get_runner: Callable[[], QaRunner],
-    get_judge: Callable[[], evaluation.Judge | None] = lambda: None,
+    get_judge: Callable[[], evaluation.Judge | evaluation.Judges | None] = lambda: None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/qa/eval")
     guard = RLock()
@@ -66,7 +67,9 @@ def make_router(
         source = get_store()
         conn = source.reader()
         try:
-            questions = evaluation.load_questions(conn, body.qa_file, body.followups)
+            questions = evaluation.load_questions(
+                conn, (body.qa_file,) if body.qa_file else (), body.followups
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         finally:
@@ -81,6 +84,14 @@ def make_router(
                     state.update(value)
 
         def worker() -> None:
+            def before_judge() -> None:
+                # 서버의 검색 런타임은 계속 사용한다. 평가 스레드 전용 DB 연결로 해제한다.
+                store = Store(source.data_dir, config=source.config)
+                try:
+                    release_qa_models(store)
+                finally:
+                    store.close()
+
             try:
                 with runner.reserve_evaluation():
                     with guard:
@@ -96,6 +107,7 @@ def make_router(
                         report=body.report,
                         resume=body.resume,
                         judge=get_judge(),
+                        before_judge=before_judge,
                     )
                     store = Store(source.data_dir, config=source.config)
                     try:

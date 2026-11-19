@@ -21,6 +21,46 @@ from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_endpoint, s
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 
 
+def test_llm_tab_lists_thread_card_stage(tmp_path: Path) -> None:
+    from playwright.sync_api import expect, sync_playwright
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_app(Settings(data_dir=tmp_path / "data", port=port)),
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            log_level="critical",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    until = time.monotonic() + 15
+    while not server.started and time.monotonic() < until:
+        time.sleep(0.01)
+    assert server.started
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/#settings")
+                page.get_by_role("tab", name="LLM 단계", exact=True).click()
+                select = page.get_by_label("단계 선택")
+                expect(select.locator('option[value="thread_card"]')).to_have_text("스레드 카드")
+                select.select_option("thread_card")
+                expect(page.get_by_text("프롬프트 파일:", exact=False)).to_contain_text("thread_card.md")
+                expect(page.get_by_label("시스템 프롬프트", exact=True)).not_to_have_value("")
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+
+
 def test_llm_settings_draft_prompt_history_and_shared_wizard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

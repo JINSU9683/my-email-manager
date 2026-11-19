@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any, Protocol
@@ -12,9 +13,11 @@ from typing import Any, Protocol
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
-from mailmgr.features.attachments.qa_read import blobs_with_text, extracted_text, image_info
+from mailmgr.features.attachments.qa_read import blobs_with_text, doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.qa_read import (
+    attachment_hashes,
+    attachment_hashes_matching,
     attachment_matches,
     attachment_names,
     attachments_named,
@@ -33,13 +36,22 @@ from mailmgr.features.ingestion.qa_read import (
     threads_with_blob,
 )
 from mailmgr.features.interpretation.adapters.images import to_png
-from mailmgr.features.interpretation.qa_read import blobs_with_interpretation, file_interpretation, summary
+from mailmgr.features.interpretation.qa_read import (
+    blobs_with_interpretation,
+    file_interpretation,
+    summary,
+    thread_card,
+    thread_card_summary,
+)
 from mailmgr.features.qa.domain.grep import like_key, matching_lines, squash
 from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
+    AttachmentFile,
     AttachmentMatches,
+    CardItem,
     FileRef,
+    FileVersion,
     GrepHit,
     GrepResult,
     Identity,
@@ -47,11 +59,13 @@ from mailmgr.features.qa.ports import (
     MailRow,
     MailText,
     RelatedThread,
+    ThreadCard,
     ThreadMember,
     ThreadStatus,
     UnrepliedCandidate,
 )
 from mailmgr.features.search.domain.filenames import filename_key
+from mailmgr.features.search.quotes import QUOTE_LABEL, quote_blocks, quote_text
 from mailmgr.features.triage.domain.rules import is_noreply
 from mailmgr.features.triage.mailbox import mailbox_states, owner_filter, owner_identity
 
@@ -167,8 +181,11 @@ class QaReader:
         self, name: str, *, newest_first: bool = False, limit: int = 20
     ) -> AttachmentMatches:
         """① 부분 일치, ② 없으면 이름 색인 키워드, ③ 그래도 없으면 비슷한 이름 5개(의미 검색 준비 때만)."""
-        tiers: list[tuple[str, Callable[[], dict[int, list[str]]]]] = [
-            ("substring", lambda: attachment_matches(self.conn, name))
+        tiers: list[tuple[str, Callable[[], tuple[dict[int, list[str]], dict[str, str]]]]] = [
+            (
+                "substring",
+                lambda: (attachment_matches(self.conn, name), attachment_hashes_matching(self.conn, name)),
+            )
         ]
         if self.filenames is not None:
             names = self.filenames
@@ -177,21 +194,97 @@ class QaReader:
                 ("similar", lambda: self._named(names.similar(name, limit=5))),
             ]
         for match, find in tiers:
-            matches = find()
+            matches, hashes = find()
             rows = sorted(
                 self.rows(list(matches)), key=lambda r: (r.date or "", r.mail_id), reverse=newest_first
             )
             if rows:
-                return AttachmentMatches(
-                    tuple((r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))]), match
-                )
+                found = tuple((r, tuple(matches[r.mail_id])) for r in rows[: max(0, min(limit, 50))])
+                return AttachmentMatches(found, match, self._attachment_files(found, hashes))
         return AttachmentMatches()
 
-    def _named(self, keys: Sequence[str]) -> dict[int, list[str]]:
+    def _first_file_mail(self, digest: str) -> MailRow | None:
+        candidates = []
+        for mid in mails_with_blob(self.conn, digest):
+            if not any(h == digest for h, _ in attachment_hashes(self.conn, mid)):
+                continue
+            candidates.extend(self._select("m.id=?", (mid,)))
+        if not candidates:
+            return None
+        first = min(candidates, key=lambda r: (r["sent_at"] or r["time"] or "", r["id"]))
+        return replace(self._row(first), date=first["sent_at"] or first["time"])
+
+    def file_versions(self, blob_hash: str) -> tuple[FileVersion, ...]:
+        versions = doc_versions(self.conn, blob_hash)
+        result = []
+        for version in versions:
+            first = self.rows([int(version["first_mail_id"])])
+            if not first:
+                continue
+            name = next(
+                (
+                    name
+                    for digest, name in attachment_hashes(self.conn, first[0].mail_id)
+                    if digest == version["blob_hash"]
+                ),
+                "",
+            )
+            result.append(
+                FileVersion(
+                    version["blob_hash"],
+                    name,
+                    int(version["ordinal"]),
+                    len(versions),
+                    bool(version["is_latest"]),
+                    replace(first[0], date=version["first_sent_at"]),
+                )
+            )
+        return tuple(result)
+
+    def _attachment_files(
+        self, found: tuple[tuple[MailRow, tuple[str, ...]], ...], hashes: dict[str, str]
+    ) -> tuple[AttachmentFile, ...]:
+        # 이름이 맞은 해시는 이름을 바꾸거나 이름 없이 다시 첨부한 메일에서도 묶는다.
+        grouped: dict[str, list[MailRow]] = {}
+        names: dict[str, str] = {}
+        for row, _ in found:
+            for digest, name in attachment_hashes(self.conn, row.mail_id):
+                if digest in hashes:
+                    mails = grouped.setdefault(digest, [])
+                    if row not in mails:
+                        mails.append(row)
+                    names.setdefault(digest, name)
+        result = []
+        for digest, mails in grouped.items():
+            first = self._first_file_mail(digest)
+            if first is None:
+                continue
+            versions = self.file_versions(digest)
+            version = next((v for v in versions if v.blob_hash == digest), None)
+            result.append(
+                AttachmentFile(
+                    digest,
+                    names[digest] or hashes[digest],
+                    first,
+                    tuple(mails),
+                    version,
+                    tuple(v for v in versions if v.blob_hash != digest),
+                )
+            )
+        return tuple(result)
+
+    def _named(self, keys: Sequence[str]) -> tuple[dict[int, list[str]], dict[str, str]]:
         wanted = set(keys)
-        return (
+        matches = (
             attachments_named(self.conn, lambda filename: filename_key(filename) in wanted) if wanted else {}
         )
+        hashes = {
+            digest: name
+            for mid in matches
+            for digest, name in attachment_hashes(self.conn, mid)
+            if filename_key(name) in wanted
+        }
+        return matches, hashes
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
         initial = self.rows([mail_id])
@@ -200,10 +293,54 @@ class QaReader:
         tid = initial[0].thread_id
         if tid is None:
             return initial
+        return self._thread_rows(tid)
+
+    def _thread_rows(self, thread_id: int) -> list[MailRow]:
         return [
             self._row(r)
-            for r in self._select("m.thread_id=?", (tid,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
+            for r in self._select("m.thread_id=?", (thread_id,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
         ]
+
+    def thread_card(self, thread_id: int) -> ThreadCard | None:
+        return self._thread_card(thread_id, self._thread_rows(thread_id))
+
+    def _thread_card(self, thread_id: int, rows: Sequence[MailRow]) -> ThreadCard | None:
+        value = thread_card(self.conn, thread_id) if rows else None
+        if value is None:
+            return None
+        visible = {row.mail_id for row in rows}
+        by_mail = {line[0]: line for line in value.lines}
+        return ThreadCard(
+            value.summary,
+            tuple(by_mail[row.mail_id] for row in rows if row.mail_id in by_mail),
+            tuple(CardItem(*item) for item in value.items if item[2] in visible),
+            sum(row.state == "indexed" and row.mail_id not in by_mail for row in rows),
+        )
+
+    def thread_candidate(self, thread_id: int) -> RelatedThread | None:
+        card_summary = thread_card_summary(self.conn, thread_id)
+        if card_summary is None:
+            return None
+        row = self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT m.*,t.title,COUNT(*) OVER () AS mail_count,"
+            " FIRST_VALUE(m.time) OVER (ORDER BY COALESCE(m.sent_at,m.time),m.id) AS first_date"
+            " FROM target m JOIN thread t ON t.id=m.thread_id WHERE m.thread_id=?"
+            " ORDER BY COALESCE(m.sent_at,m.time) DESC,m.id DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        last = self._row(row)
+        return RelatedThread(
+            thread_id,
+            row["title"] or last.subject,
+            row["first_date"],
+            row["mail_count"],
+            last,
+            "similar",
+            card_summary,
+        )
 
     def thread_status(self, mail_id: int) -> ThreadStatus | None:
         rows = self.thread_of(mail_id)
@@ -222,7 +359,8 @@ class QaReader:
                 people[name or address or ""] = None
         people.pop("", None)
         related = self._related(tid, rows) if tid is not None else ()
-        return ThreadStatus(members, tuple(people), related)
+        card = self._thread_card(tid, rows) if tid is not None else None
+        return ThreadStatus(members, tuple(people), related, card)
 
     def _related(self, tid: int, rows: Sequence[MailRow]) -> tuple[RelatedThread, ...]:
         """대상 메일이 있는 다른 스레드 중 대화 키·첨부·제목 낱말로 이어진 것(최대 5개)."""
@@ -268,9 +406,11 @@ class QaReader:
         key = squash(text)
         if not key:
             return GrepResult()
+        quotes_by_mail = quote_blocks(self.conn)
         if mail_ids is None:
             pattern = like_pattern(like_key(text))
             found = mails_with_text(self.conn, pattern)
+            found.update(mid for mid, blocks in quotes_by_mail.items() if key in squash(quote_text(blocks)))
             for digest in blobs_with_text(self.conn, pattern) | blobs_with_interpretation(self.conn, pattern):
                 found |= mails_with_blob(self.conn, digest)
             targets = sorted(self.rows(sorted(found)), key=lambda r: (r.date or "", r.mail_id), reverse=True)
@@ -286,16 +426,16 @@ class QaReader:
                 hits.append(hit)
 
         for row in targets[:GREP_MAILS]:
-            mail = self.mail_text(row.mail_id)
-            if mail is None:
-                continue
-            for line in matching_lines(mail.body, text):
-                add(GrepHit(row, "mail", "mail_body", None, None, mail.body, line))
+            new_body = body(self.conn, row.mail_id)
+            quotes = quote_text(quotes_by_mail.get(row.mail_id, ()))
+            for part, source in (("mail_body", new_body), ("quote", quotes)):
+                for line in matching_lines(source, text):
+                    add(GrepHit(row, "mail", part, None, None, source, line))
             for aid, filename, file_hash in attachment_names(self.conn, row.mail_id):
                 if key in squash(filename):
                     label = f"첨부 파일 이름: {filename}"
                     add(GrepHit(row, "attachment", "file_name", aid, file_hash, label, label, filename))
-            for ref in mail.files:
+            for ref in self._files(row.mail_id):
                 content = self.file_text(row.mail_id, ref.blob_hash)
                 if not content:
                     continue
@@ -340,8 +480,17 @@ class QaReader:
         rows = self.rows([mail_id])
         if not rows:
             return None
+        new_body = body(self.conn, mail_id)
+        quotes = quote_text(quote_blocks(self.conn, mail_id).get(mail_id, ()))
+        text = new_body
+        if quotes:
+            text = "\n\n".join(filter(None, (new_body.rstrip(), f"{QUOTE_LABEL}\n{quotes}")))
         return MailText(
-            rows[0], recipients(self.conn, mail_id), body(self.conn, mail_id), self._files(mail_id)
+            rows[0],
+            recipients(self.conn, mail_id),
+            text,
+            self._files(mail_id),
+            new_body=new_body if quotes else None,
         )
 
     def file_text(self, mail_id: int, blob_hash: str) -> str | None:
@@ -404,10 +553,14 @@ class QaReader:
             return None
         if relative.suffix != ".md" or "files" in relative.parts:
             return None
+        if tuple(p.casefold() for p in relative.parts[:2]) == ("ai", "threads"):
+            return None
         root = (self.data_dir / "okf").resolve()
         try:
             candidate = (root / relative).resolve()
             if not candidate.is_relative_to(root) or "files" in candidate.relative_to(root).parts:
+                return None
+            if tuple(p.casefold() for p in candidate.relative_to(root).parts[:2]) == ("ai", "threads"):
                 return None
             if (match := re.fullmatch(r"m-(\d+)(?:\.a\d+)?\.md", candidate.name)) and not self.rows(
                 [int(match[1])]

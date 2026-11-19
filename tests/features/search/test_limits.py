@@ -146,6 +146,7 @@ def test_mail_overlap_has_no_body_or_keyword_cap(store: Store) -> None:
     assert matches(store, "mailtailmarker") == [1]
 
 
+@pytest.mark.slow
 def test_file_keywords_keep_names_descriptions_parts_and_numeric_units(store: Store) -> None:
     from mailmgr.features.search.adapters.kiwi import KiwiTokenizer
 

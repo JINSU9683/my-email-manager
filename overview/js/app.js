@@ -23,9 +23,13 @@
 
   // SVG 모듈 블록(<g class="svg-module" data-title="..." data-desc="...">)을 클릭하거나
   // 키보드(Enter·Space)로 고르면 상세 패널을 표시한다. 블록이 겹쳐 있으면 가장 안쪽 블록을 고른다.
-  var detail = document.getElementById("detail");
-  var diagram = document.getElementById("system-diagram");
-  if (diagram && detail) {
+  // 다이어그램마다 data-detail 속성에 적은 id의 상세 패널을 쓴다.
+  document.querySelectorAll("svg[data-detail]").forEach(function (diagram) {
+    var detail = document.getElementById(diagram.getAttribute("data-detail"));
+    if (detail) bind(diagram, detail);
+  });
+
+  function bind(diagram, detail) {
     var select = function (mod) {
       diagram.querySelectorAll(".svg-module.selected").forEach(function (m) {
         m.classList.remove("selected");

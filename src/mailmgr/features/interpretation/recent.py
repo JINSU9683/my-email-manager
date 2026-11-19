@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from mailmgr.core.events import MAIL_INTERPRETED, publish
+from mailmgr.core.events import MAIL_INTERPRETED, THREAD_INTERPRETED, publish
 from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import LlmGateway
 from mailmgr.core.store import BlobStore
 from mailmgr.features.interpretation.domain.rules import summary_rule
+from mailmgr.features.interpretation.domain.thread_card import rule_card
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
-from mailmgr.features.interpretation.okf import InterpretationWriter
+from mailmgr.features.interpretation.okf import InterpretationWriter, ThreadCardWriter
 from mailmgr.features.interpretation.service import (
     ELIGIBLE,
     MAIL_STAGE,
@@ -28,8 +30,61 @@ from mailmgr.features.interpretation.service import (
     mail_files,
     mail_input,
 )
+from mailmgr.features.interpretation.thread_cards import (
+    THREAD_STAGE,
+    CardMaker,
+    Owners,
+    is_pending,
+    no_owners,
+    pending_threads,
+    thread_input,
+)
 
 RECENT = "interpretation.recent"
+
+
+@dataclass(frozen=True)
+class ThreadWork:
+    # 아직 스레드가 없는 메일은 음수 키로 한 통씩 처리한다(정규화 전·복구 경로).
+    key: int
+    stamp: str
+    mail_ids: tuple[int, ...]
+    pending_mails: tuple[int, ...]
+    check_card: bool
+    blocked: bool = False
+
+
+def pending_work(
+    conn: sqlite3.Connection, state: MailState, owners: Collection[str] = ()
+) -> list[ThreadWork]:
+    pending = set(pending_mails(conn, state))
+    cards = set(pending_threads(conn, state, owners))
+    groups: dict[int, list[int]] = {}
+    stamps: dict[int, str] = {}
+    for row in conn.execute(
+        "SELECT m.id,tm.thread_id,COALESCE(m.received_at,m.sent_at,'') AS stamp FROM mail m"
+        " LEFT JOIN thread_member tm ON tm.mail_id=m.id WHERE m.is_restored=0"
+        " ORDER BY COALESCE(m.received_at,m.sent_at,'') DESC,m.id DESC"
+    ):
+        mid = int(row["id"])
+        if state(conn, mid) not in ELIGIBLE:
+            continue
+        key = int(row["thread_id"]) if row["thread_id"] is not None else -mid
+        groups.setdefault(key, []).append(mid)
+        stamps.setdefault(key, row["stamp"])
+    # 복원 메일만 있는 스레드도 카드를 만들 수 있다. 표시할 대상 메일 수는 0이다.
+    for tid in cards:
+        groups.setdefault(tid, [])
+        stamps.setdefault(tid, "")
+    return sorted(
+        [
+            ThreadWork(key, stamps[key], tuple(mids), tuple(m for m in mids if m in pending), key > 0)
+            for key, mids in groups.items()
+            if key in cards or any(m in pending for m in mids)
+        ],
+        key=lambda work: (work.stamp, abs(work.key)),
+        reverse=True,
+    )
 
 
 def pending_mails(
@@ -87,6 +142,7 @@ class RecentJob:
         acquire_model: Callable[[str], None] | None = None,
         batch_size: int = 50,
         stop_grace: float = STOP_GRACE_SECONDS,
+        owners: Owners = no_owners,
     ) -> None:
         # 파일·메일 해석의 LLM 호출·GPU 자리 대기는 쓰기 트랜잭션 밖에서 한다(OutsideWork).
         self.outside = OutsideWork(stop_grace)
@@ -109,7 +165,9 @@ class RecentJob:
             outside=self.outside,
         )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
-        self._pending: list[int] | None = None
+        self.cards = CardMaker(gateway, outside=self.outside, acquire=acquire, acquire_model=acquire_model)
+        self.owners = owners
+        self._pending: list[ThreadWork] | None = None
         self.batch_size = batch_size
 
     def finish(self) -> None:
@@ -131,19 +189,74 @@ class RecentJob:
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         started = self.timer()
         previous = cursor or {}
-        processed, file_count = 0, 0
+        processed = file_count = card_count = 0
         deferred = not self._open("start")
-        after = previous.get("after")
+        after = previous.get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
         if self._pending is None:
-            self._pending = pending_mails(ctx.conn, self.mails.mail_state, after=after)
+            all_work = pending_work(ctx.conn, self.mails.mail_state, self.owners(ctx.conn))
+            self._pending = [
+                w for w in all_work if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
+            ]
         pending = self._pending
-        baseline = previous.get("remaining_mails", len(pending))
+        selected: list[ThreadWork] = []
+        size = 0
+        for work in pending:
+            if selected and size >= self.batch_size:
+                break
+            selected.append(work)
+            size += len(work.mail_ids)
+        next_work = list(selected)
         writer = InterpretationWriter(ctx.conn, self.mails.root, self.mails.mail_state)
-        attempted_mail = preparing = False
+        attempted_mail = attempted_card = preparing = False
+        completed: set[int] = set()
+
+        def result(*, partial: bool = False) -> BatchResult:
+            nonlocal processed, after
+            if not partial and not deferred:
+                completed.update(w.key for w in selected)
+            processed = sum(len(w.mail_ids) for w in next_work if w.key in completed and not w.blocked)
+            for work in selected:
+                if work.key not in completed:
+                    break
+                after = (work.stamp, work.key)
+            self._pending = [w for w in next_work if w.key not in completed] + pending[len(selected) :]
+            done = deferred or (not partial and not self._pending)
+            remaining = sum(len(w.mail_ids) for w in self._pending)
+            if done:
+                remaining = sum(
+                    len(w.mail_ids)
+                    for w in pending_work(ctx.conn, self.mails.mail_state, self.owners(ctx.conn))
+                )
+                self._maintenance(ctx, writer)
+            value = {
+                "processed_mails": previous.get("processed_mails", 0) + processed,
+                "processed_files": previous.get("processed_files", 0) + file_count,
+                "processed_cards": previous.get("processed_cards", 0) + card_count,
+                "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
+                + self.timer()
+                - started
+                + self.outside.seconds,
+                "remaining_mails": remaining,
+                "deferred": deferred,
+                "after_thread": after,
+            }
+            return BatchResult(value, processed, done, remaining=remaining)
+
         try:
             if not deferred:
-                mids = pending[: self.batch_size]
-                # 이미지가 끝나야 이미지 첨부 설명도 고를 수 있다. 같은 모델의 일을 모은다.
+                mids = [mid for work in selected for mid in work.mail_ids]
+                # 복원 구성원은 남은 메일 수에는 세지 않지만 카드에 넣을 파일 설명은 필요하다.
+                mids += [
+                    int(row[0])
+                    for work in selected
+                    if work.key > 0
+                    for row in ctx.conn.execute(
+                        "SELECT m.id FROM thread_member tm JOIN mail m ON m.id=tm.mail_id"
+                        " WHERE tm.thread_id=? AND m.is_restored=1",
+                        (work.key,),
+                    )
+                    if self.mails.mail_state(ctx.conn, int(row[0])) == "indexed"
+                ]
                 while items := self.files.pending(ctx.conn, 2**31 - 1, mids):
                     for kind, blob_hash in items:
                         if not self._open(("file", kind, blob_hash)):
@@ -152,83 +265,102 @@ class RecentJob:
                         self.files.process_item(ctx, kind, blob_hash)
                         file_count += 1
                         if self.batch_size == 1:
-                            # 한 메일의 여러 파일도 각각 커밋해 중지·GPU 양보 경계를 만든다.
-                            return BatchResult(
-                                {
-                                    **previous,
-                                    "processed_files": previous.get("processed_files", 0) + 1,
-                                    "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
-                                    + self.timer()
-                                    - started
-                                    + self.outside.seconds,
-                                },
-                                0,
-                                False,
-                                remaining=baseline,
-                            )
+                            return result(partial=True)
                     if deferred:
                         break
                 self.files._switch(ctx.conn, None)
                 if not deferred:
-                    for mid in mids:
-                        # 밖에서 모델을 부른 뒤 다시 도는 시도는 앞 메일의 입력을 다시 조립하지 않는다.
-                        value = self.outside.remember(
-                            ("input", mid),
-                            partial(self._input, ctx.conn, mid),
+                    for index, work in enumerate(selected):
+                        if not work.check_card or work.key < 0:
+                            continue
+                        card_value = self.outside.remember(
+                            ("card_input", work.key),
+                            partial(
+                                thread_input, ctx.conn, work.key, self.mails.mail_state, self.owners(ctx.conn)
+                            ),
                         )
-                        if value is None:
+                        if card_value is None or not is_pending(ctx.conn, card_value):
+                            next_work[index] = replace(next_work[index], check_card=False)
                             continue
-                        method, _ = summary_rule(value.body, value.state)
-                        if self.mails.gateway is None and (method == "llm" or value.files):
+                        if self.cards.gateway is None and rule_card(card_value.members) is None:
+                            next_work[index] = replace(next_work[index], check_card=False, blocked=True)
                             continue
-                        if not self._open(("mail", mid)):
+                        if not self._open(("card", work.key)):
                             deferred = True
                             break
-                        attempted_mail = True
-                        self.mails.process_item(ctx, value)
-                        writer.render(mid)
-                        publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
-                        processed += 1
+                        attempted_card = True
+                        self.cards.process_item(ctx, card_value)
+                        ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state).render(work.key)
+                        card_count += 1
+                        next_work[index] = replace(next_work[index], check_card=False)
+                        if self.batch_size == 1:
+                            if not work.pending_mails:
+                                completed.add(work.key)
+                            return result(partial=True)
+                if not deferred:
+                    for index, work in enumerate(selected):
+                        for position, mid in enumerate(work.pending_mails):
+                            value = self.outside.remember(("input", mid), partial(self._input, ctx.conn, mid))
+                            if value is None:
+                                next_work[index] = replace(next_work[index], blocked=True)
+                                continue
+                            method, _ = summary_rule(value.body, value.state)
+                            if self.mails.gateway is None and (method == "llm" or value.files):
+                                next_work[index] = replace(next_work[index], blocked=True)
+                                continue
+                            if not self._open(("mail", mid)):
+                                deferred = True
+                                break
+                            attempted_mail = True
+                            self.mails.process_item(ctx, value)
+                            writer.render(mid)
+                            publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
+                            next_work[index] = replace(
+                                next_work[index], pending_mails=work.pending_mails[position + 1 :]
+                            )
+                            if self.batch_size == 1:
+                                if position + 1 == len(work.pending_mails):
+                                    completed.add(work.key)
+                                return result(partial=True)
+                        if deferred:
+                            break
+                        completed.add(work.key)
         except NeedsPreparation:
-            # 밖에서 모델을 부른 뒤 같은 묶음을 다시 돈다. 그 사이 모델을 내리지 않는다.
             preparing = True
             raise
         finally:
             if not preparing:
                 self.files._switch(ctx.conn, None)
-                if self.mails.release and self.mails.gateway and attempted_mail:
-                    self.mails.release(ctx.conn, MAIL_STAGE)
-        done = deferred or len(pending) < self.batch_size
-        # 입력 지문은 SQL COUNT로 비교할 수 없다. 이미 고른 최근순 실행 목록의 길이를
-        # 재사용한다. 멈췄다 재개하면 커서 뒤를 새로 골라 바뀐 메일도 반영한다.
-        self._pending = pending[self.batch_size :]
-        # 각 묶음마다 앞선 메일을 다시 비교하지 않는다. 종료 때 실제 잔여량을 한 번 확인한다.
-        remaining = len(pending_mails(ctx.conn, self.mails.mail_state)) if done else baseline - processed
-        if pending:
-            last = ctx.conn.execute(
-                "SELECT COALESCE(received_at,sent_at,'') FROM mail WHERE id=?",
-                (pending[: self.batch_size][-1],),
-            ).fetchone()
-            after = (last[0], pending[: self.batch_size][-1])
-        if done:
-            writer.prune()
-            # 출력 뒤 DB 커밋 전 중단되었거나 문서가 지워져도 모델 재실행 없이 복구한다.
-            for row in ctx.conn.execute("SELECT mail_id FROM mail_interpretation"):
-                mid = int(row[0])
-                if self.mails.mail_state(ctx.conn, mid) in ELIGIBLE and not writer.exists(mid):
-                    writer.render(mid)
-                    publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
-            writer.indexes()
-        result = {
-            "processed_mails": previous.get("processed_mails", 0) + processed,
-            "processed_files": previous.get("processed_files", 0) + file_count,
-            # 트랜잭션 밖에서 모델을 부른 시간도 함께 센다.
-            "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
-            + self.timer()
-            - started
-            + self.outside.seconds,
-            "remaining_mails": remaining,
-            "deferred": deferred,
-            "after": after,
-        }
-        return BatchResult(result, processed, done, remaining=0 if done else len(self._pending))
+                if self.mails.release and self.mails.gateway:
+                    if attempted_mail:
+                        self.mails.release(ctx.conn, MAIL_STAGE)
+                    if attempted_card:
+                        self.mails.release(ctx.conn, THREAD_STAGE)
+        return result()
+
+    def _maintenance(self, ctx: BatchContext, writer: InterpretationWriter) -> None:
+        writer.prune()
+        for row in ctx.conn.execute("SELECT mail_id FROM mail_interpretation"):
+            mid = int(row[0])
+            if self.mails.mail_state(ctx.conn, mid) in ELIGIBLE and not writer.exists(mid):
+                writer.render(mid)
+                publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
+        # 구성원이 모두 등재 대상에서 빠진 카드는 모델 호출 없이 폐기한다.
+        for row in ctx.conn.execute("SELECT thread_id FROM thread_card").fetchall():
+            tid = int(row[0])
+            if not any(
+                self.mails.mail_state(ctx.conn, int(m[0])) == "indexed"
+                for m in ctx.conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (tid,))
+            ):
+                ctx.conn.execute("DELETE FROM thread_card WHERE thread_id=?", (tid,))
+                publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+        cards = ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state)
+        for tid in cards.prune():
+            publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done'"):
+            tid = int(row[0])
+            missing = not cards.exists(tid)
+            cards.render(tid)
+            if missing and cards.exists(tid):
+                publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
+        writer.indexes()

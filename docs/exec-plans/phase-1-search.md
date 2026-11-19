@@ -2,8 +2,8 @@
 type: Execution Plan
 title: "P1 검색 실행 계획"
 description: 검색 흐름(질의 변환·하이브리드 검색·리랭커·스레드 접기), 검색 탭, 메일 뷰어, 검색 품질 평가를 만드는 P1 단계의 체크리스트
-status: in-progress
-last_updated: 2026-11-09
+status: completed
+last_updated: 2026-11-16
 ---
 
 # P1 검색 실행 계획

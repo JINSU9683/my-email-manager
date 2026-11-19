@@ -21,6 +21,7 @@ MAIL_CAPTURED = "mail.captured"
 MAIL_NORMALIZED = "mail.normalized"
 MAIL_TRIAGED = "mail.triaged"
 MAIL_INTERPRETED = "mail.interpreted"
+THREAD_INTERPRETED = "thread.interpreted"
 ATTACHMENT_TEXT_READY = "attachment.text_ready"
 COPY_CHANGED = "copy.changed"
 DECISION_ANSWERED = "decision.answered"
@@ -32,6 +33,7 @@ ALL_TYPES = frozenset(
         MAIL_NORMALIZED,
         MAIL_TRIAGED,
         MAIL_INTERPRETED,
+        THREAD_INTERPRETED,
         ATTACHMENT_TEXT_READY,
         COPY_CHANGED,
         DECISION_ANSWERED,

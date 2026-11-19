@@ -88,6 +88,44 @@ def wait_idle(runner):
     assert not runner.busy()
 
 
+def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeypatch):
+    from mailmgr.app import assembly
+    from mailmgr.features.qa import evaluation
+
+    events = []
+    original = evaluation.evaluate
+
+    def evaluate(*args, **kwargs):
+        events.append("evaluate")
+        assert "before_judge" in kwargs
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "evaluate", evaluate)
+    monkeypatch.setattr(server, "build_judge", lambda *a: None)
+    monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: events.append(stage))
+    with api.connect() as (client, _app):
+        monkeypatch.setattr(SearchRuntime, "close", lambda self: pytest.fail("서버 검색 런타임을 닫음"))
+        source = open_store(api.settings.data_dir, api.settings.config_dir)
+        try:
+            with source.batch() as conn:
+                conn.execute(
+                    "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
+                    " VALUES ('q','합성 평가 질문','[]','unresolved','user')"
+                )
+        finally:
+            source.close()
+        api.release.set()
+        assert client.post("/api/qa/eval", json={}).status_code == 200
+        deadline = time.monotonic() + 3
+        status = client.get("/api/qa/eval").json()
+        while status["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.005)
+            status = client.get("/api/qa/eval").json()
+        assert status["status"] == "done"
+        assert events[0] == "evaluate" and set(events[1:]) == AGENT_STAGES | {"qa_image"}
+        monkeypatch.undo()
+
+
 def ask(client, **changes):
     response = client.post("/api/qa/ask", json={"question": "질문", **changes})
     assert response.status_code == 200, response.text
@@ -194,6 +232,7 @@ def test_turn_running_then_done_payload(api):
         assert client.get(f"/api/qa/conversations/{cid}").json()["turns"][0]["citations"] == turn["citations"]
 
 
+@pytest.mark.timing
 def test_stop_within_one_second_and_no_answer_saved(api):
     with api.connect() as (client, app):
         ids = ask(client)

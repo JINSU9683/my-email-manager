@@ -80,6 +80,7 @@ def make_document(path: Path, kind: str, *, password: bool = False) -> None:
                 time.sleep(0.1)
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("kind,ext", [("word", "doc"), ("excel", "xls"), ("powerpoint", "ppt")])
 def test_legacy_office_roundtrip_has_no_new_process(tmp_path: Path, kind: str, ext: str) -> None:
     if not installed()[kind]:
@@ -94,6 +95,7 @@ def test_legacy_office_roundtrip_has_no_new_process(tmp_path: Path, kind: str, e
     assert process_ids(kind) == before
 
 
+@pytest.mark.timing
 def test_password_docx_returns_protected_without_dialog(tmp_path: Path) -> None:
     path = tmp_path / "protected.docx"
     before = process_ids("word")

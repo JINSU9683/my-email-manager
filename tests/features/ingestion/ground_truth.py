@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -21,12 +22,12 @@ def plain(s: str) -> str:
     return re.sub(r"[\s*_#>|`\\•·-]+", " ", s).strip()
 
 
-def check_ground_truth(store: Store) -> None:
+def check_ground_truth(store: Store, ground_truth: Path = GROUND_TRUTH) -> None:
     """메일별 부모·인용 유무·첨부(파일명·해시)·새 본문을 ground truth와 맞춘다. 스레드는 대화 키로 본다."""
-    if not GROUND_TRUTH.exists():
+    if not ground_truth.exists():
         pytest.skip("ground truth 없음")
     gt = {
-        m["internet_message_id"].lower(): m for m in json.loads(GROUND_TRUTH.read_text("utf-8"))["messages"]
+        m["internet_message_id"].lower(): m for m in json.loads(ground_truth.read_text("utf-8"))["messages"]
     }
     q = store.writer.execute
     ours = {
@@ -56,12 +57,20 @@ def check_ground_truth(store: Store) -> None:
         )
         assert files == sorted((a["filename"], a["sha256"]) for a in m["attachments"]), m["id"]
         body = q("SELECT new_body_md FROM mail_body WHERE mail_id = ?", (mid,)).fetchone()[0]
-        want = plain(m["new_text"] + "\n" + (m["signature_text"] or ""))
+        want = plain("\n".join([m["new_text"], *m.get("new_text_in_quote", []), m["signature_text"] or ""]))
         ratio = difflib.SequenceMatcher(None, want, plain(body), autojunk=False).ratio()
         assert ratio >= 0.95, (m["id"], ratio)
     # ground truth의 스레드 하나는 대화 키 하나다(파생 스레드는 같은 대화 키를 쓴다)
     assert all(len(keys) == 1 for keys in conv.values())
-    assert (
-        q("SELECT COUNT(*) FROM body_block WHERE kind = 'quote' AND quoted_mail_id IS NULL").fetchone()[0]
-        == 0
-    )
+    expected_unlinked = {
+        ours[key]
+        for key, msg in gt.items()
+        if any(quote["message_id"] is None for quote in msg.get("quotes", []))
+    }
+    unlinked = {
+        mail_id
+        for (mail_id,) in q(
+            "SELECT DISTINCT mail_id FROM body_block WHERE kind = 'quote' AND quoted_mail_id IS NULL"
+        )
+    }
+    assert unlinked <= expected_unlinked

@@ -10,6 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_ollama import ChatOllama
+from ollama import ResponseError
 
 from mailmgr.app.assembly import LOCAL_ENDPOINT, open_store
 from mailmgr.core.config import default_config_store
@@ -29,6 +30,13 @@ from mailmgr.core.llm.gateway import InvalidResponse, _ollama_supports_thinking
 from mailmgr.core.llm.rate_limit import RateLimiter
 from mailmgr.features.interpretation.domain.rules import parse_mail_reply
 from mailmgr.features.interpretation.service import _validate_vision
+
+from .test_llm_rate_limit import Clock
+
+
+@pytest.fixture(autouse=True)
+def fake_retry_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mailmgr.core.llm.gateway.PROCESS_RATE_LIMITER", Clock().limiter())
 
 
 @pytest.mark.parametrize(
@@ -121,6 +129,60 @@ def _down(exc: Exception) -> GenericFakeChatModel:
     return Down(messages=iter([]))
 
 
+@pytest.mark.parametrize("retries", [0, 2, 4])
+def test_token_repeat_limit_500_is_item_failure_not_unavailable(tmp_path: Path, retries: int) -> None:
+    detail = "prediction aborted, token repeat limit reached: secret mail"
+    exc = ResponseError(detail, status_code=500)
+    store = open_store(tmp_path)
+    try:
+        config = default_config_store()
+        save_stage(config, replace(load_stage(config, "triage"), retries=retries))
+        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(exc))
+        result = gw.invoke(store.writer, "triage", [HumanMessage("secret mail")], DataClass.COMPANY_MAIL)
+        assert (result.status, result.attempts, result.text) == ("failed", retries + 1, "")
+        rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("failed", "ResponseError", attempt) for attempt in range(1, retries + 2)
+        ]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("code", [500, 502, 503])
+def test_other_500_still_unavailable(tmp_path: Path, code: int) -> None:
+    store = open_store(tmp_path)
+    try:
+        gw = LlmGateway(
+            MemoryCredentialStore(),
+            tmp_path / "logs",
+            lambda ep, st, key: _down(ResponseError("internal server error: secret", status_code=code)),
+        )
+        with pytest.raises(LlmUnavailable):
+            gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+        rows = store.writer.execute("SELECT status, error, attempt FROM ai_run").fetchall()
+        assert [tuple(row) for row in rows] == [("failed", "ResponseError", 1)] * 3
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("prediction aborted, token repeat limit reached", True),
+        ("Prediction Aborted, TOKEN REPEAT LIMIT Reached (status code: 500)", True),
+        ("ToKeN RePeAt LiMiT", True),
+        ("internal server error", False),
+        ("rate limit reached", False),
+        ("maximum context length exceeded", False),
+        ("", False),
+    ],
+)
+def test_input_aborted_matches_case_insensitive(message: str, expected: bool) -> None:
+    from mailmgr.core.llm.gateway import input_aborted
+
+    assert input_aborted(message) is expected
+
+
 @pytest.mark.parametrize(
     ("exc", "error"),
     [
@@ -145,7 +207,7 @@ def test_unavailable_call_is_recorded_before_stopping(tmp_path: Path, exc: Excep
     with pytest.raises(LlmUnavailable):
         gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
     rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
-    assert [tuple(r) for r in rows] == [("failed", "InvalidResponse", 1), ("failed", error, 2)]
+    assert [tuple(r) for r in rows] == [("failed", "InvalidResponse", 1), *[("failed", error, 2)] * 3]
     store.close()
 
 
@@ -199,7 +261,7 @@ def test_unavailable_runs_survive_job_rollback(tmp_path: Path, detached: bool) -
     runner = JobRunner(store, {"llm": Handler()})
     assert runner.run(runner.submit("llm")) == JobState.FAILED
     rows = store.writer.execute("SELECT stage, status, error FROM ai_run").fetchall()
-    assert [tuple(r) for r in rows] == [("triage", "failed", "TimeoutError")]
+    assert [tuple(r) for r in rows] == [("triage", "failed", "TimeoutError")] * 3
     store.close()
 
 
@@ -218,7 +280,7 @@ def test_unavailable_runs_survive_item_isolation(tmp_path: Path) -> None:
 
     runner = JobRunner(store, {"llm": Handler()})
     assert runner.run(runner.submit("llm")) == JobState.DONE
-    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 1
+    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 3
     store.close()
 
 

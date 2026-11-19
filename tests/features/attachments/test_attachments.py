@@ -82,6 +82,7 @@ def _q(store: Store, sql: str, args: tuple[object, ...] = ()) -> list[sqlite3.Ro
     return store.writer.execute(sql, args).fetchall()
 
 
+@pytest.mark.slow
 def test_document_text_matches_ground_truth(extracted_store: Store) -> None:
     gt = _gt()
     attached = {r[0] for r in _q(extracted_store, "SELECT DISTINCT blob_hash FROM attachment")}
@@ -113,6 +114,7 @@ def test_merge_comparison_checks_filled_values_and_preserves_ordinary_duplicates
         _top_left_text(text.replace("| H | H |", "| H |  |"), document)
 
 
+@pytest.mark.slow
 def test_decorative_images_match_ground_truth_roles(extracted_store: Store) -> None:
     roles: dict[str, set[str]] = {}
     for m in _gt()["messages"]:
@@ -127,6 +129,7 @@ def test_decorative_images_match_ground_truth_roles(extracted_store: Store) -> N
     assert sum(1 for r in roles.values() if r == {"signature_logo"}) == 6
 
 
+@pytest.mark.slow
 def test_excluded_mail_attachments_are_not_processed(extracted_store: Store) -> None:
     ex = Extractor(extracted_store.writer, extracted_store.blobs, lambda c, m: "excluded")
     assert ex.process_mail(1) == 0

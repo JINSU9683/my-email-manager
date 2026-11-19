@@ -83,6 +83,7 @@ def test_retry_reads_only_failed_positions(
     assert _count(store, "SELECT COUNT(*) FROM job_failure WHERE resolved=0") == 0
 
 
+@pytest.mark.slow
 def test_source_api_duplicate_and_unregister_keep_mail_and_index(
     store: Store,
     sample_pst: Path,

@@ -27,7 +27,9 @@ BUILD_KIND.rules = '등재 규칙 적용'
 STAGE['app.pending_pst'] = '대기 PST 읽기'
 STAGE['app.outlook_sync'] = 'Outlook 동기화'
 STAGE['interpretation.recent'] = '최근 메일부터 해석'
+STAGE['interpretation.thread_cards'] = '스레드 카드'
 STAGE['attachments.office'] = 'Office 보안 문서 텍스트 추출'
+STAGE['attachments.lineage'] = '문서 계보'
 
 function useRemote<T>(url: string) {
   const [data, setData] = useState<T | null>(null)

@@ -2,13 +2,15 @@
 type: Execution Plan
 title: "P0 수집 기반 실행 계획"
 description: 메일 수집·정규화·등재 판정·첨부 텍스트화·초기 구축 UI를 만드는 P0 단계의 체크리스트
-status: planned
-last_updated: 2026-11-08
+status: completed
+last_updated: 2026-11-16
 ---
 
 # P0 수집 기반 실행 계획
 
 P0 범위는 [개요 명세](../product-specs/email-manager-spec.md)의 P0 행에 있는 기능별 명세다. 위험한 미확인 사항을 먼저 PoC로 확인하고, 설계 문서를 확정한 뒤(docs-first) 구현한다. 개발은 개인 PC에서 합성·개인 샘플 메일로 하고, 회사 PC 시험은 마지막 단계에서 한다.
+
+> **상태(2026-11-16)**: 개발 PC에서 할 작업은 모두 끝났다. 남은 체크박스 중 회사 PC 항목은 [회사 PC 설치 시험](2026-11-09-company-pc-install-test.md)과 [회사 PC 필수 확인](2026-11-11-company-pc-check.md)에서, 판단 응답의 장기 메모리 반영은 P4에서 다룬다.
 
 ## 0. 준비와 PoC
 

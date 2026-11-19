@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from mailmgr.features.qa.domain.excerpt import find_excerpt, source_line, table_header
+from mailmgr.core.markdown.excerpt import find_excerpt, source_line, table_header
 from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 

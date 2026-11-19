@@ -16,6 +16,7 @@ from mailmgr.core.events import MAIL_CAPTURED, advance, publish
 from mailmgr.core.jobs import BatchContext, BatchResult, GpuLease, JobRunner
 from mailmgr.core.store import Store
 from mailmgr.features.attachments.adapters.office_com import ComOfficeReader
+from mailmgr.features.attachments.lineage import LineageJob
 from mailmgr.features.attachments.office import OfficeJob
 from mailmgr.features.attachments.service import ExtractJob
 from mailmgr.features.ingestion.domain.props import PR_BODY, PR_TRANSPORT_HEADERS, MessageBag, Prop
@@ -74,6 +75,7 @@ def factory(store: Store, settings: Settings) -> dict:
         "attachments.office": OfficeJob(
             store.blobs, current_state, ComOfficeReader(), settings.data_dir, lambda _: False
         ),
+        "attachments.lineage": LineageJob(current_state),
         "ingestion.okf_render": OkfRenderJob(settings.data_dir / "okf", current_state),
         "search.index": IndexJob(
             fake, current_state, pin_embedding, GpuLease({"embedding": fake.unload}), tokenize=lambda x: x
@@ -431,6 +433,7 @@ def test_old_wave_promotes_recent_mail_only_after_human_reply(
     store.close()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "embedding",
     [

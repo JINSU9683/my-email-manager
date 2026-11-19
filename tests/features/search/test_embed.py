@@ -92,7 +92,9 @@ def test_real_kure_attachment_limit_and_mail_overlap_match_embedded_text(store: 
         jid = runner.submit(INDEX)
         assert runner.run(jid) == JobState.DONE, runner._load(jid)["error"]
         rows = store.writer.execute("SELECT * FROM index_chunk ORDER BY id").fetchall()
-        assert [chunk_text(store.writer, r["id"]) for r in rows] == model.texts
+        # 첨부 파일 이름 전용 색인의 벡터 글은 index_chunk가 아니라 따로 저장된다.
+        chunk_texts = [t for t in model.texts if not t.startswith("첨부 파일 이름:")]
+        assert [chunk_text(store.writer, r["id"]) for r in rows] == chunk_texts
         assert model._model is None
         mails = [r for r in rows if r["owner_kind"] == "mail"]
         files = [r for r in rows if r["owner_kind"] == "attachment"]

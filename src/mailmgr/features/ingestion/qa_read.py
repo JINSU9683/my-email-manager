@@ -211,3 +211,31 @@ def attachment_names(conn: sqlite3.Connection, mid: int) -> list[tuple[int, str,
             (mid,),
         )
     ]
+
+
+def attachment_hashes(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str]]:
+    """일반 첨부의 (해시, 이름). 이름 없는 재첨부도 같은 파일로 묶을 수 있다."""
+    return [
+        (str(r[0]), str(r[1] or ""))
+        for r in conn.execute(
+            "SELECT blob_hash,filename FROM attachment WHERE mail_id=? AND is_inline=0"
+            " AND blob_hash IS NOT NULL ORDER BY ordinal",
+            (mid,),
+        )
+    ]
+
+
+def attachment_hashes_matching(conn: sqlite3.Connection, name: str) -> dict[str, str]:
+    """부분 일치 단계에서 직접 맞은 해시와 이름. 재첨부의 별칭으로 다른 해시를 고르지 않는다."""
+    key = "".join(unicodedata.normalize("NFC", name).casefold().split())
+    if not key:
+        return {}
+    pattern = "%" + re.sub(r"([!%_])", r"!\1", key) + "%"
+    return {
+        str(r[0]): str(r[1])
+        for r in conn.execute(
+            "SELECT blob_hash,filename FROM attachment WHERE is_inline=0 AND blob_hash IS NOT NULL"
+            " AND REPLACE(LOWER(filename),' ','') LIKE ? ESCAPE '!' ORDER BY mail_id,ordinal",
+            (pattern,),
+        )
+    }

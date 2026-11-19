@@ -35,6 +35,7 @@ class StageIn(BaseModel):
     max_tokens: int | None = Field(default=None, ge=16, le=262144)
     num_ctx: int | None = Field(default=None, ge=512, le=2_000_000)
     tool_mode: Literal["native", "json"] = "native"
+    retry_thinking: bool = False
 
 
 class ModelIn(BaseModel):

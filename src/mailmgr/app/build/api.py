@@ -51,6 +51,7 @@ from mailmgr.features.ingestion.sources import unregister_source
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT
 from mailmgr.features.interpretation.service import FILES, MAILS
+from mailmgr.features.interpretation.thread_cards import CARDS
 
 T = TypeVar("T")
 
@@ -95,9 +96,12 @@ STAGE_LABELS = {
     "image_summary": "이미지 요약",
     "attachment_description": "첨부 설명",
     "mail_interpretation": "메일 해석",
+    "thread_card": "스레드 카드",
     "query_rewrite": "질의 변환",
     "eval_question": "평가 질문",
     "qa_eval_judge": "답변 판정",
+    "qa_eval_judge_external": "답변 판정(외부)",
+    "qa_eval_judge_backup": "답변 판정(대체)",
     "qa_image": "이미지에 묻기",
     "qa_main": "메인 에이전트",
     "qa_evidence": "근거 찾기",
@@ -125,7 +129,7 @@ class TrialIn(BaseModel):
 
 class EndpointIn(TrialIn):
     name: str = Field(pattern=r"^[\w-]{1,64}$")
-    kind: Literal["openai", "anthropic", "codex_exec", "gemini"] = "openai"
+    kind: Literal["openai", "anthropic", "codex_exec", "claude_cli", "gemini"] = "openai"
     base_url: str = Field(max_length=2000)
     api_key: SecretStr | None = None
     rpm: int | None = Field(default=None, ge=1, le=10000, strict=True)
@@ -142,9 +146,10 @@ class DraftTestIn(EndpointIn):
 
 
 def validate_endpoint(body: EndpointIn) -> None:
-    if body.kind == "codex_exec":
+    if body.kind in {"codex_exec", "claude_cli"}:
         if not body.base_url.strip() or any(c in body.base_url for c in "\r\n\x00"):
-            raise HTTPException(400, "Codex 실행 파일 경로를 입력하세요")
+            program = "Codex" if body.kind == "codex_exec" else "Claude Code"
+            raise HTTPException(400, f"{program} 실행 파일 경로를 입력하세요")
         if body.name == "ollama":
             raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
         return
@@ -369,8 +374,8 @@ def stage_progress(
     for kind in PIPELINE:
         kinds = {kind}
         if kind == RECENT:
-            # 실패 재시도는 기존 파일·메일 해석 핸들러로 나누어 실행한다.
-            kinds.update((FILES, MAILS))
+            # 실패 재시도는 파일·스레드 카드·메일 해석 핸들러로 나누어 실행한다.
+            kinds.update((FILES, CARDS, MAILS))
         members = [r for r in rows if r["kind"] in kinds]
         current = [r for r in members if r["build_id"] == bid]
         states = [r["state"] for r in current]
@@ -1009,6 +1014,9 @@ def make_router(
             if ref.startswith("mail:") and ref[5:].isdigit():
                 got = store.writer.execute("SELECT subject FROM mail WHERE id=?", (int(ref[5:]),)).fetchone()
                 title = got[0] if got else None
+            elif ref.startswith("thread:") and ref[7:].isdigit():
+                got = store.writer.execute("SELECT title FROM thread WHERE id=?", (int(ref[7:]),)).fetchone()
+                title = got[0] if got else "제목 없는 스레드"
             elif ref.startswith("pst:"):
                 parts = ref.split(":")
                 src = store.writer.execute(
@@ -1049,8 +1057,8 @@ def make_router(
                 params = json.loads(step["params"])
                 params.update(retry_failed=True, retry_job_id=step["job_id"])
                 if step["kind"] == RECENT:
-                    # 합친 단계도 실패 재시도는 기존 두 핸들러로 처리하며 시간대를 무시한다.
-                    steps.extend((kind, params) for kind in (FILES, MAILS))
+                    # 합친 단계의 실패 재시도는 파일 → 카드 → 메일 순서이며 시간대를 무시한다.
+                    steps.extend((kind, params) for kind in (FILES, CARDS, MAILS))
                 else:
                     steps.append((step["kind"], params))
         if not steps:

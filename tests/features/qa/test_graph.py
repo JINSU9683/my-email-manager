@@ -117,6 +117,8 @@ def test_call_limit_forces_finalize_with_submit_only():
     assert result.main_calls == 1
     assert [t.name for t in deps.llm.calls[1][2]] == ["submit_answer"]
     assert "limit_reached" in result.answer.notices
+    # 마무리 호출의 제출은 점검하지 않는다.
+    assert "qa_coverage" not in stages(deps) and not coverage_steps(result)
 
 
 def test_time_limit_forces_finalize():
@@ -360,15 +362,8 @@ def test_coverage_failure_accepts_draft(failure):
     assert step["uncovered"] is None and step["sent_back"] is False
 
 
-def test_coverage_skipped_on_finalize_and_last_call():
-    # 마무리 호출의 제출은 점검하지 않는다.
-    deps = setup(
-        tool("count_mails"),
-        tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
-        {"units": [{"n": 1, "supported": True}]},
-    )
-    result = run("몇 통?", deps=deps, budget=Budget(max_calls=1))
-    assert "qa_coverage" not in stages(deps) and not coverage_steps(result)
+def test_coverage_skipped_on_last_call():
+    # 마무리 호출의 경우는 test_call_limit_forces_finalize_with_submit_only가 본다.
     # 마지막 메인 호출의 제출도 되돌려도 다시 낼 호출이 없으므로 점검하지 않는다.
     deps = setup(
         tool("count_mails"),

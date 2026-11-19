@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-11-15
+last_updated: 2026-11-17
 ---
 
 # 데이터 모델
@@ -85,6 +85,8 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `signature_md`(새 본문 끝에서 서명으로 본 부분, 새 본문에도 그대로 있음), `normalizer_version` |
 | `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
+| `doc_family` | attachments | 문서 계보(같은 문서의 판 묶음, 규칙. 첨부 마이그레이션 4) | `id`, `stem`(뿌리 이름), `ext_group`(doc·xls·ppt 또는 확장자), `name`(최신판 파일 이름) |
+| `doc_version` | attachments | 계보의 판 하나(해시 단위) | `blob_hash` PK, `family_id` → `doc_family` ON DELETE CASCADE, `label`(떼어 낸 판 표시), `ordinal`(1부터), `first_mail_id`, `first_sent_at`(대상 메일 안에서 가장 이른 메일), `is_latest` |
 | `attachment_text` | 첨부 문서에서 규칙으로 뽑은 텍스트(해시 단위) | `blob_hash`, `status`(done·empty·unsupported·failed·no_text_layer·needs_office·protected), `detected_type`(바이트 판별 유형), `text_md`, `extractor`(python-docx·openpyxl·python-pptx·office-word/excel/powerpoint·pypdfium2·html·text·email·olefile), `extractor_version` |
 | `image` | 이미지 크기와 장식 여부(해시 단위) | `blob_hash`, `status`(ok·unsupported), `width`, `height`, `is_decorative` |
 | `subject_hint` | 제목만 같은 스레드 후보(합치지 않음) | `thread_id`, `candidate_thread_id`, `score` |
@@ -104,16 +106,21 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `attachment_interpretation` | interpretation | 첨부 설명(해시 단위) | `blob_hash`, `status`(done·refused·failed), `description`(내용 서너 문장), `scan_text`(스캔 PDF를 모델로 읽은 글자), `model`, `ai_run_id`, `attempts` |
 | `scan_reading` | interpretation | 스캔 PDF를 비전 모델로 읽은 중간 결과(해시 단위). 해석 시간대가 끝나 첨부 설명 전에 멈춰도 다음 날 쪽을 다시 읽지 않게 한다 | `blob_hash`, `status`(done·refused·failed), `scan_text`, `model`, `ai_run_id`, `attempts` |
 | `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
-| `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed) |
+| `thread_card` | interpretation | 스레드 카드(P3, 해석 마이그레이션 4) | `thread_id` PK → `thread` ON DELETE CASCADE, `status`(done·failed), `method`(llm·rule), `summary`, `state`(open·resolved·unknown), `state_mail_id`, `state_quote`, `input_hash`, `failed_hash`(다시 만들기에 실패한 입력의 지문), `format`, `mail_count`, `truncated`, `dropped`, `model`, `ai_run_id`, `created_at` |
+| `thread_card_mail` | interpretation | 카드의 메일별 한 줄 | `thread_id` → `thread_card` ON DELETE CASCADE, `mail_id`(메일 참조 없음: 삭제 이벤트 때 스레드를 찾으려고), `line`, `role`, `body_hash` |
+| `thread_card_item` | interpretation | 결정·변경·결과·액션 아이템 후보 | `thread_id` → `thread_card` ON DELETE CASCADE, `seq`, `kind`, `text`, `owner`, `due`, `mail_id`, `quote`(새 본문에서 확인된 근거 문장), `item_state`, `state_mail_id`, `state_quote` |
+| `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed), `method`(llm·rule. 규칙은 인용 부분에만 있는 이미지, P3 해석 마이그레이션 5) |
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
 | `index_chunk` | search | 색인 단위(글 원문 없음, 위치만) | `owner_kind`, `owner_key`, `seq`, `part`(원천 칸), `start`, `end`(정리된 원천 글 안 위치), `token_count`, `embed_model` |
+| `thread_index` | search | 스레드 계층 색인 대상(P3 2b, 검색 마이그레이션 9) | `thread_id` PK, `input_hash`(벡터 텍스트의 SHA-256), `embed_model`, `indexed_at`. 글은 저장하지 않는다 |
+| `thread_vec` | search | 스레드 계층 벡터(sqlite-vec `vec0`) | `thread_id`, `embedding float[1024] cosine` |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰, 원문 저장 안 함 `content=''`) | `rowid = fts_doc.docid`, `subject`, `body`, `attachments`, `grams`(제목·본문의 3글자 이상 한글 명사의 2글자 조각), `file_grams`(첨부에만 있는 명사의 조각) |
 | `search_keyword_rebuild` | search | 키워드 색인만 다시 채우라는 예약(행 하나). 다음 색인 실행 끝에 비운다 | `id = 1` |
 | `fts_doc` | search | 키워드 행과 메일 연결 | `docid`, `mail_id`, `live` |
 
 - 판정이 바뀌어도 이전 행을 지우지 않고 새 행을 더한다. 메일의 현재 상태는 아래 "현재 등재 상태" 뷰가 고른다.
-- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_source`, `index_chunk`, `chunk_vec`, `mail_fts`, `fts_doc`, `search_keyword_rebuild`만 비운다. 색인 표에는 글 원문을 두지 않는다(정본은 정규화층·AI층 표). 만드는 절차는 [검색 색인 생성](search-index-design.md)이다.
+- 벡터와 키워드 색인도 이 계층의 산출물로 본다(모델로 만들고 다시 만들 수 있다). "검색 색인 처음부터 다시 만들기"는 `index_source`, `index_chunk`, `chunk_vec`, `mail_fts`, `fts_doc`, `search_keyword_rebuild`와 첨부 이름 색인 표, 스레드 계층 색인 표(`thread_index`, `thread_vec`)만 비운다. 색인 표에는 글 원문을 두지 않는다(정본은 정규화층·AI층 표). 만드는 절차는 [검색 색인 생성](search-index-design.md)이다.
 - 이미지 텍스트에는 모델이 끝까지 거부하거나("이미지가 없다") 빈 결과를 낸 경우를 `status`로 남긴다(PoC-6). 시도 횟수는 `attempts`.
 - AI층 표는 interpretation 모듈 것이다. 6단계에서 attachments가 갖던 `image_text`(크기·장식 포함)·`attachment_summary`는 계층 분리 마이그레이션에서 정규화층 `image`와 AI층 표로 나뉜다([ADR-0009](adr/0009-layered-mail-documents.md)).
 
@@ -135,7 +142,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
 | `setting` | app | 실행 상태와 기존 보조 설정(키·JSON). 임베딩 모델·차원, 구축·스케줄·GPU 상태, 검색 리랭커. 화면·Office·해석 시간대의 옛 키는 보존만 함 |
 | `search_eval_question` | search | 검색 평가 세트 문항 | `id`, `question`, `answer_mail_ids`(JSON), `type`, `source`(sample·user), `enabled` |
-| `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON) |
+| `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON), `extra`(JSON, 기본 `'{}'`: `all_recall_at_10`·`coverage_at_10`과 `multi`·`cross_thread` 집계. 검색 마이그레이션 8) |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | 이전 연결 설정 보존용. 내보내기 뒤 `settings.yaml` 사용 |
@@ -178,7 +185,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 ## 삭제와 정리
 
 - **제외**: 표에서 지우지 않는다. 등재 상태만 바뀌고, 색인과 메일 Markdown이 이벤트를 받아 정리한다.
-- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)). 그 메일을 출처로 쓴 질문 대화도 지운다. `mail.purged`가 아웃박스 표에 기록될 때 qa의 트리거가 같은 트랜잭션에서 처리하며, 복원된 메일이 실제 메일로 대체된 경우(`restored_replaced`)에는 지우지 않고 출처를 대체 메일로 바꾼다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)). 이 트리거는 `event` 표에 걸려 있으므로 `event` 표를 다시 만드는 마이그레이션은 트리거도 다시 만들어야 한다.
+- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)). 그 메일을 출처로 쓴 질문 대화도 지운다. 그 메일이 구성원인 스레드의 카드도 `mail.purged` 이벤트 기록과 같은 트랜잭션에서 지운다(`event` 표의 `AFTER INSERT` 트리거, 복원된 메일이 실제 메일로 대체될 때도 같다). `mail.purged`가 아웃박스 표에 기록될 때 qa의 트리거가 같은 트랜잭션에서 처리하며, 복원된 메일이 실제 메일로 대체된 경우(`restored_replaced`)에는 지우지 않고 출처를 대체 메일로 바꾼다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)). 이 트리거는 `event` 표에 걸려 있으므로 `event` 표를 다시 만드는 마이그레이션은 트리거도 다시 만들어야 한다.
 - **정리 작업**: 어떤 행도 가리키지 않는 원본 파일과 오래된 이벤트를 주 1회 지운다.
 
 ## 대안과 선택 이유

@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import replace
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,7 @@ def test_index_embedding_does_not_hold_writer_lock(store: Store) -> None:
     )
 
 
+@pytest.mark.timing
 def test_first_results_do_not_wait_for_rewrite(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -55,6 +57,8 @@ def test_first_results_do_not_wait_for_rewrite(
     run_index(indexer(store, fake)[0])
     service = SearchService(fake, rewrite_call=rewrite)
     monkeypatch.setattr(SearchRuntime, "service", lambda self, conn: service)
+    # 준비된 시험 서비스의 첫 응답을 잰다.
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
     app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         started = time.monotonic()
@@ -68,6 +72,7 @@ def test_first_results_do_not_wait_for_rewrite(
         assert enriched.json()["filters"]["people"] == ["홍길동"]
 
 
+@pytest.mark.timing
 def test_rewrite_timeout_does_not_remove_first_results(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -81,8 +86,14 @@ def test_rewrite_timeout_does_not_remove_first_results(
         add_mail(conn, 1)
     fake = FakeEmbedding()
     run_index(indexer(store, fake)[0])
-    service = SearchService(fake, rewrite_call=rewrite, tuning=replace(TUNING, rewrite_timeout=0.02))
+    service = SearchService(
+        fake,
+        rewrite_call=rewrite,
+        tuning=replace(TUNING, rewrite_timeout=0.02),
+        rewrite_clock=count(step=0.02).__next__,
+    )
     monkeypatch.setattr(SearchRuntime, "service", lambda self, conn: service)
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
     with TestClient(
         create_app(Settings(data_dir=store.data_dir)), base_url="http://127.0.0.1:8765"
     ) as client:

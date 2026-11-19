@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from mailmgr.app.assembly import interpretation_exists, okf_blob_text
+from mailmgr.app.assembly import MIGRATIONS, interpretation_exists, okf_blob_text
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 from mailmgr.core.markdown.documents import clean, extension
@@ -20,6 +21,7 @@ from mailmgr.features.interpretation.service import (
     DESCRIPTION_STAGE,
     FILES,
     IMAGE_SUMMARY_STAGE,
+    MAIL_STAGE,
     MAILS,
     VISION_STAGE,
     FilesJob,
@@ -33,12 +35,15 @@ from mailmgr.features.triage.service import current_state, set_override
 SUMMARY = "모델 요약: 측정 결과를 공유하고 검토를 요청한다."
 DESCRIPTION = "모델 첨부 설명: 측정 결과와 기준값을 담은 문서다."
 VISION = "글자 10kHz\n설명: 모델 그림 설명: 측정 화면이다."
+QUOTED_HASH = "a" * 64
+QUOTED_RELATION = "인용 부분에 다시 실린 이미지"
 
 
 class FakeModels:
     def __init__(self, vision: str = VISION, mail: str | None = None) -> None:
         self.vision, self.mail = vision, mail
         self.calls: list[str] = []
+        self.mail_inputs: list[dict[str, Any]] = []
 
     def __call__(self, ep: Any, st: Any, key: Any) -> GenericFakeChatModel:
         owner = self
@@ -52,9 +57,10 @@ class FakeModels:
                     return AIMessage(DESCRIPTION)
                 if st.stage == IMAGE_SUMMARY_STAGE:
                     return AIMessage("측정 화면의 주파수는 10kHz다.")
+                value = json.loads(input[-1].content)
+                owner.mail_inputs.append(value)
                 if owner.mail is not None:
                     return AIMessage(owner.mail)
-                value = json.loads(input[-1].content)
                 return AIMessage(
                     json.dumps(
                         {
@@ -89,6 +95,160 @@ def pipeline(store: Store, fake: FakeModels) -> tuple[JobRunner, Path]:
     for kind in (OKF_RENDER, FILES, MAILS, OKF_RENDER):
         assert runner.run(runner.submit(kind)) == JobState.DONE
     return runner, root
+
+
+@pytest.fixture
+def relation_store(tmp_path: Path) -> Iterator[Store]:
+    store = Store(tmp_path)
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def _add_mail_with_quoted_image(store: Store, body: str) -> None:
+    with store.batch() as c:
+        c.execute("INSERT INTO mail(id,subject,created_at) VALUES (1,'측정 검토','2026-01-01')")
+        c.execute(
+            "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+            " VALUES (1,'plain',?,2)",
+            (body,),
+        )
+        c.executemany(
+            "INSERT INTO body_block(mail_id,seq,kind,text_md) VALUES (1,?,?,?)",
+            [(0, "new", body), (1, "quote", f"![이전 측정 화면](img:{QUOTED_HASH})")],
+        )
+        c.execute("INSERT INTO body_image VALUES (1,0,?,'cid')", (QUOTED_HASH,))
+        c.execute("INSERT INTO image VALUES (?,'ok',800,600,0)", (QUOTED_HASH,))
+        c.execute(
+            "INSERT INTO image_text(blob_hash,status,description,created_at)"
+            " VALUES (?,'done','이전 측정 화면','2026-01-01')",
+            (QUOTED_HASH,),
+        )
+
+
+def _mail_runner(store: Store, fake: FakeModels, state: str = "indexed") -> JobRunner:
+    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+    job = MailsJob(store.data_dir / "okf", lambda _c, _mid: state, gateway)
+    return JobRunner(store, {MAILS: job})
+
+
+@pytest.mark.parametrize("state", ["indexed", "record_only"])
+def test_quoted_only_image_gets_rule_relation_without_model_input(relation_store: Store, state: str) -> None:
+    store = relation_store
+    store.migrate(MIGRATIONS)
+    body = "이번 측정 결과를 확인했습니다."
+    _add_mail_with_quoted_image(store, body)
+    fake = FakeModels()
+    runner = _mail_runner(store, fake, state)
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert fake.calls == []
+    c = store.writer
+    assert tuple(c.execute("SELECT summary,summary_method FROM mail_interpretation").fetchone()) == (
+        body,
+        "body" if state == "indexed" else "record_only",
+    )
+    assert tuple(c.execute("SELECT blob_hash,relation,status,method FROM file_relation").fetchone()) == (
+        QUOTED_HASH,
+        QUOTED_RELATION,
+        "done",
+        "rule",
+    )
+
+
+def test_mail_with_quoted_image_and_attachment_asks_only_about_attachment(relation_store: Store) -> None:
+    store = relation_store
+    store.migrate(MIGRATIONS)
+    _add_mail_with_quoted_image(store, "측정표를 첨부합니다.")
+    with store.batch() as c:
+        key = "b" * 64
+        c.execute(
+            "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method)"
+            " VALUES (1,1,'측정표.txt',?,'file')",
+            (key,),
+        )
+        c.execute(
+            "INSERT INTO attachment_text(blob_hash,status,text_md,extractor,extractor_version,created_at)"
+            " VALUES (?,'done','측정값 14V','text',1,'2026-01-01')",
+            (key,),
+        )
+        c.execute(
+            "INSERT INTO attachment_interpretation(blob_hash,status,description,created_at)"
+            " VALUES (?,'done','측정값 기록','2026-01-01')",
+            (key,),
+        )
+    fake = FakeModels()
+    runner = _mail_runner(store, fake)
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert fake.calls == [MAIL_STAGE]
+    assert [ref["id"] for ref in fake.mail_inputs[0]["files"]] == ["att1"]
+    assert [tuple(r) for r in c.execute("SELECT kind,relation,method FROM file_relation ORDER BY kind")] == [
+        ("attachment", "본문의 측정 결과를 뒷받침하는 자료다.", "llm"),
+        ("image", QUOTED_RELATION, "rule"),
+    ]
+
+
+def test_summary_still_made_by_model_and_unchanged_for_mail_without_new_body_files(
+    relation_store: Store,
+) -> None:
+    store = relation_store
+    store.migrate(MIGRATIONS)
+    body = "새 장비의 전압을 다시 측정했습니다. 검토 기한은 2월 4일입니다. " * 4
+    _add_mail_with_quoted_image(store, body)
+    fake = FakeModels()
+    runner = _mail_runner(store, fake)
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert fake.calls == [MAIL_STAGE]
+    assert fake.mail_inputs == [{"title": "측정 검토", "body": body.strip(), "files": []}]
+    c = store.writer
+    assert tuple(c.execute("SELECT summary,summary_method FROM mail_interpretation").fetchone()) == (
+        SUMMARY,
+        "llm",
+    )
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert fake.calls == [MAIL_STAGE]
+
+
+def test_upgrade_does_not_reinterpret_existing_mails(relation_store: Store) -> None:
+    store = relation_store
+    store.migrate([m for m in MIGRATIONS if m.namespace != "interpretation" or m.version <= 4])
+    body = "측정 결과를 확인했습니다."
+    _add_mail_with_quoted_image(store, body)
+    # T13 전 마이그레이션 4 저장소에서 이 합성 입력으로 계산한 값이다.
+    previous_hash = "cba16232d7577afbc13134842c23b5025b6378fb3b5d750ada8152128ec32a53"
+    with store.batch() as c:
+        c.execute(
+            "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+            " VALUES (1,'done',?,'body',?)",
+            (body, previous_hash),
+        )
+        c.execute(
+            "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status)"
+            " VALUES (1,?,'image',0,'기존 모델 관계 문장','done')",
+            (QUOTED_HASH,),
+        )
+    assert store.migrate(MIGRATIONS) == [("interpretation", 5)]
+    value = mail_input(c, 1, "indexed")
+    assert value is not None and value.input_hash == previous_hash
+    fake = FakeModels()
+    runner = _mail_runner(store, fake)
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert fake.calls == []
+    assert tuple(
+        c.execute("SELECT summary,summary_method,input_hash FROM mail_interpretation").fetchone()
+    ) == (body, "body", previous_hash)
+    assert tuple(c.execute("SELECT relation,method FROM file_relation").fetchone()) == (
+        "기존 모델 관계 문장",
+        "llm",
+    )
+    with store.batch() as c:
+        c.execute("UPDATE mail_body SET new_body_md='갱신된 측정 결과' WHERE mail_id=1")
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert fake.calls == []
+    assert tuple(c.execute("SELECT relation,method FROM file_relation").fetchone()) == (
+        QUOTED_RELATION,
+        "rule",
+    )
 
 
 @pytest.mark.parametrize(
@@ -173,6 +333,7 @@ def _bytes(root: Path) -> dict[str, bytes]:
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+@pytest.mark.slow
 def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store: Store) -> None:
     fake = FakeModels()
     runner, root = pipeline(extracted_store, fake)
@@ -276,6 +437,7 @@ def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store:
             ), path
 
 
+@pytest.mark.slow
 def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> None:
     fake = FakeModels(vision="no image")
     with extracted_store.batch():
@@ -295,6 +457,7 @@ def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> Non
     assert job.pending(conn, 100)
 
 
+@pytest.mark.slow
 def test_failed_mail_is_not_selected_again(extracted_store: Store) -> None:
     fake = FakeModels(mail='{"summary":"' + "x" * 101 + '","relations":[]}')
     runner, _ = pipeline(extracted_store, fake)
@@ -307,6 +470,7 @@ def test_failed_mail_is_not_selected_again(extracted_store: Store) -> None:
     assert retry(conn, mail_ids=failed) == len(failed)
 
 
+@pytest.mark.slow
 def test_excluded_mail_not_processed(extracted_store: Store) -> None:
     fake = FakeModels()
     with extracted_store.batch():
@@ -321,6 +485,7 @@ def test_excluded_mail_not_processed(extracted_store: Store) -> None:
     assert not fake.calls
 
 
+@pytest.mark.slow
 def test_signature_and_input_change(extracted_store: Store) -> None:
     runner, root = pipeline(extracted_store, FakeModels())
     conn = extracted_store.writer

@@ -95,7 +95,7 @@ def test_stage_rows_combine_waves_keep_counts_after_finish(tmp_path: Path) -> No
             conn.execute("UPDATE build SET state='done' WHERE id=?", (previous,))
             conn.execute("UPDATE build SET state='running' WHERE id=?", (bid,))
         rows = stage_progress(store.writer, bid)
-        assert len(rows) == 7
+        assert len(rows) == 8
         row = next(r for r in rows if r["kind"] == "search.index")
         assert (row["processed"], row["cumulative"], row["state"]) == (9, 12, "done")
         with store.batch() as conn:

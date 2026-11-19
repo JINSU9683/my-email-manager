@@ -3,7 +3,7 @@ type: Design
 title: 모듈 구조
 description: 패키지 구조, 공용 핵심의 포트·이벤트, 작업 실행 방식, import 규칙 계약
 status: accepted
-last_updated: 2026-11-14
+last_updated: 2026-11-17
 ---
 
 # 모듈 구조
@@ -22,6 +22,7 @@ src/mailmgr/
     llm/                         # LLM 게이트웨이, endpoint 설정, 자격 증명
     embedding/                   # 로컬 임베딩 모델(고정, ADR-0008)
     outlook/                     # Outlook 프로세스 수명 관리(자동 실행·종료 규칙, COM 재시도)
+    markdown/                    # Markdown 공용 순수 함수(평문 변환, 근거 문장 글자 비교 excerpt — 질문 탭과 스레드 카드가 함께 쓴다)
     ports/                       # 기능 사이에 필요한 포트(Protocol) 정의
   features/
     ingestion/                   # 수집·정규화(메일별 Markdown 포함)
@@ -74,6 +75,7 @@ SQLite 파일 하나와 원본 파일 폴더를 관리한다. 표 구조는 [데
 | `mail.triaged` 등재 상태가 정해지거나 바뀜(등재·기록 전용·제외) | 선별 | 첨부 처리, 색인, 메일 Markdown |
 | `attachment.text_ready` 첨부 텍스트·이미지 정보 준비됨 | 첨부 처리 | 메일 Markdown, 메일 해석, 색인 |
 | `mail.interpreted` 메일 해석 문서가 만들어지거나 바뀜 | 메일 해석 | 메일 Markdown(링크), 색인 |
+| `thread.interpreted` 스레드 카드가 만들어지거나 바뀌거나 지워짐(payload `thread_id`만, `mail_id` 없음 — 메일별 판 기록 트리거가 메일 작업을 다시 깨우지 않게) | 메일 해석 | 메일 Markdown(스레드 문서의 카드 링크) |
 | `copy.changed` 사본 위치·상태 변화(이동, 메일함에서 삭제, PST 등록 해제) | 수집 | 메일 Markdown |
 | `decision.answered` 판단 응답 | 선별(판단함) | 선별, 이후 P3·P4 기능 |
 | `mail.purged` 완전 삭제 | 저장소 | 모든 모듈(자기 표 정리) |
@@ -111,6 +113,7 @@ qa(질문 탭)는 `mail.purged`를 구독 커서로 받지 않고 아웃박스 �
 - `gemini`는 Gemini 3·4의 생각 서명을 보존하려고 Google 공식 클라이언트(`langchain-google-genai`)로 부른다(2026-11-15). 클라이언트 자체 재시도는 끄고(게이트웨이가 맡음), 출력 최대 토큰·시간 제한·키(자격 증명 관리자)·JSON 응답(`response_mime_type`)을 넘긴다. effort low/medium/high는 `thinking_level`로 넘기고 xhigh/max는 high로 보낸다. Gemini 3·4는 추론을 끌 수 없어 생각 끔(`thinking=False`)은 모든 모델이 받는 가장 낮은 단계 `low`로 보낸다(`minimal`은 Pro 모델이 받지 않는다). temperature는 보내지 않는다(클라이언트가 Gemini 3 이상에 기본값을 쓰게 둔다). 저장한 주소(`…/v1beta/openai`)는 대화 호출에 쓰지 않고 모델 목록 조회(OpenAI 호환 `/models`)에만 쓴다. 그래서 설정 화면·API는 주소를 그대로 받고, `mailmgr llm test --kind gemini`는 주소를 생략하면 기본 주소를 쓴다. 이 클라이언트는 캐시 입력 토큰(`cached_content_token_count`)을 `input_token_details.cache_read`로 주므로 다른 연결과 같이 `ai_run`에 남는다. 서버 오류는 상태 코드를 `code` 속성이나 원인 예외에 담으므로 게이트웨이가 함께 읽어 429·5xx를 다른 연결과 같이 다룬다.
 - 도구를 쓰는 단계(질문 탭 에이전트)는 `invoke`·`prepare`에 도구 목록을 넘기고 응답의 도구 호출을 돌려받는다. 단계 설정의 도구 호출 방식(표준·JSON)에 따라 게이트웨이가 요청과 응답을 바꾸므로 호출하는 쪽 코드는 같다([질문 탭 설계](agent-qa-design.md#도구-호출-인터페이스-corellm)).
 - `codex exec` 경로는 LangChain 채팅 모델 어댑터(`ChatCodexExec`)로 감싸 같은 `invoke`로 부른다. 메시지를 한 프롬프트로 합쳐 표준 입력으로 넘기고, 마지막 응답 파일(`-o`)을 읽는다. effort는 `model_reasoning_effort`로 넘긴다(`max`는 `xhigh`로). endpoint의 주소 칸에는 실행 파일 이름(기본 `codex`)을 둔다.
+- `claude -p` 경로(연결 종류 `claude_cli`, 2026-11-18)는 같은 방식의 어댑터(`ChatClaudeCli`)로 감싼다. API 키 대신 Claude Code 로그인으로 부른다. 시스템 메시지는 `--system-prompt`로, 나머지 메시지는 한 프롬프트로 합쳐 표준 입력으로 넘기고, `--output-format json`의 `result`를 답으로, `usage`를 토큰으로 읽는다. 기본 시스템 프롬프트(작업 폴더의 CLAUDE.md, 메모리, 도구 안내)를 쓰지 않도록 `--system-prompt`를 늘 주고 빈 임시 폴더에서 실행한다. 근거: 프로젝트 폴더에서 기본 프롬프트로 부르면 "OK" 한 마디에 입력 37만 토큰·0.37달러가 들었고, 빈 폴더와 짧은 시스템 프롬프트로는 2천여 토큰·0.0005달러·5초였다(2026-11-18 수동 시험). endpoint의 주소 칸에는 실행 파일 이름(기본 `claude`)을 둔다. 시스템 프롬프트를 명령줄 인자로 넘기므로 cmd.exe를 거치는 `.cmd`·`.bat`은 거부하고 실행 파일(`claude.exe`)만 받는다. 설정 원천은 `--setting-sources ""`(빈 목록)로 비우고, Claude Code 안에서 띄웠을 때 중첩 세션이 되지 않게 `CLAUDECODE`·`CLAUDE_CODE_ENTRYPOINT` 환경 변수를 뺀다. 입력 토큰은 일반·캐시 생성·캐시 읽기의 합이다. 모델 목록을 주지 않으므로 모델 이름을 직접 넣는다. 2026-11-18 실제 채점 47회에서 호출당 입력 약 1,200·출력 약 260토큰이었다.
 
 ### 임베딩 (`core.embedding`)
 

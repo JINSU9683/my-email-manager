@@ -83,6 +83,8 @@ class QaLlm:
                 validate=validate,
                 wait_limit=remaining,
                 fit=fit,
+                # 서버 429는 기다려 다시 보내고 그 시간은 질문 실행 시간에서 뺀다.
+                server_wait=True,
             ).run_detached()
             # save()는 오류를 다시 던져 batch를 롤백할 수 있으므로 기록을 먼저 확정한다.
             last = 0

@@ -22,6 +22,7 @@ from mailmgr.features.ingestion.normalize import NormalizeJob
 from mailmgr.features.triage.service import TriageJob, set_override
 
 
+@pytest.mark.slow
 def test_triaged_thousand_first_two_hundred_are_searchable_then_resume_fixed_batch(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path)
     with closing(open_store(tmp_path)) as store:
@@ -211,3 +212,41 @@ def test_upgrade_preserves_capture_and_state_and_cancels_old_pipeline(tmp_path: 
             store.writer.execute("SELECT COUNT(*) FROM build_step WHERE build_id=?", (bid,)).fetchone()[0]
             == 7
         )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_new_waves_use_current_pipeline_including_lineage(tmp_path: Path, legacy: bool) -> None:
+    from mailmgr.app.build.worker import WAVE_PIPELINE
+
+    with closing(open_store(tmp_path)) as store:
+        for mid in (1, 2):
+            add_raw(store, mid)
+        bid = enqueue(store, "pst_add")
+        conn = store.writer
+        first = [
+            r[0]
+            for r in conn.execute(
+                "SELECT kind FROM build_step WHERE build_id=? AND json_extract(params,'$.wave')=1"
+                " ORDER BY seq",
+                (bid,),
+            )
+        ]
+        assert first == list(WAVE_PIPELINE)
+        assert first.index("attachments.lineage") == first.index("attachments.office") + 1
+        if legacy:
+            # 마이그레이션 6이 만든 진행 중 빌드에는 이 단계가 아직 없다.
+            with store.batch() as writer:
+                writer.execute(
+                    "DELETE FROM build_step WHERE build_id=? AND kind='attachments.lineage'", (bid,)
+                )
+        assert BuildWorker._next_wave(store, bid)
+        second = [
+            r[0]
+            for r in conn.execute(
+                "SELECT kind FROM build_step WHERE build_id=? AND json_extract(params,'$.wave')=2"
+                " ORDER BY seq",
+                (bid,),
+            )
+        ]
+        assert second == list(WAVE_PIPELINE)
+        assert second.index("attachments.lineage") == second.index("attachments.office") + 1

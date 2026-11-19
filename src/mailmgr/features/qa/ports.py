@@ -57,12 +57,33 @@ class MailText:
     recipients: tuple[tuple[str, str | None, str | None], ...]
     body: str
     files: tuple[FileRef, ...]
+    new_body: str | None = None  # 인용을 붙였을 때의 새 본문. None이면 body가 새 본문이다.
 
 
 @dataclass(frozen=True)
 class UnrepliedCandidate:
     row: MailRow
     body: str
+
+
+@dataclass(frozen=True)
+class FileVersion:
+    blob_hash: str
+    name: str
+    ordinal: int
+    total: int
+    is_latest: bool
+    first: MailRow
+
+
+@dataclass(frozen=True)
+class AttachmentFile:
+    blob_hash: str
+    name: str
+    first: MailRow
+    mails: tuple[MailRow, ...]
+    version: FileVersion | None = None
+    others: tuple[FileVersion, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,6 +95,7 @@ class AttachmentMatches:
 
     mails: tuple[tuple[MailRow, tuple[str, ...]], ...] = ()
     match: str = "substring"
+    files: tuple[AttachmentFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -87,12 +109,6 @@ class Candidate:
 
 
 @dataclass(frozen=True)
-class SearchOutcome:
-    candidates: tuple[Candidate, ...]
-    keyword_only: bool
-
-
-@dataclass(frozen=True)
 class ThreadMember:
     row: MailRow
     parent_mail_id: int | None  # 회신한 메일. 대상 메일이 아니면 None이다.
@@ -103,7 +119,7 @@ class RelatedThread:
     """관련 스레드. 메일 수·기간·마지막 메일은 대상 메일만으로 센다.
 
     basis는 이어진 이유다: conversation(같은 대화 키·갈라진 스레드), attachment(같은 첨부),
-    subject(제목 낱말).
+    subject(제목 낱말), similar(카드 벡터).
     """
 
     thread_id: int
@@ -112,6 +128,31 @@ class RelatedThread:
     count: int
     last: MailRow
     basis: str
+    card_summary: str | None = None
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    candidates: tuple[Candidate, ...]
+    keyword_only: bool
+
+
+@dataclass(frozen=True)
+class CardItem:
+    kind: str
+    text: str
+    mail_id: int
+    quote: str
+    owner: str
+    due: str
+
+
+@dataclass(frozen=True)
+class ThreadCard:
+    summary: str
+    lines: tuple[tuple[int, str, str], ...]
+    items: tuple[CardItem, ...]
+    stale: int
 
 
 @dataclass(frozen=True)
@@ -119,6 +160,7 @@ class ThreadStatus:
     members: tuple[ThreadMember, ...]  # 보낸 순서
     participants: tuple[str, ...]
     related: tuple[RelatedThread, ...] = ()
+    card: ThreadCard | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +188,7 @@ class QaReadPort(Protocol):
         self, query: MailQuery, *, newest_first: bool = True, limit: int = 20
     ) -> list[MailRow]: ...
     def thread_of(self, mail_id: int) -> list[MailRow]: ...
+    def thread_card(self, thread_id: int) -> ThreadCard | None: ...
     def thread_status(self, mail_id: int) -> ThreadStatus | None:
         """그 메일 스레드의 대상 메일(보낸 순서)과 관련 스레드. 대상 메일이 아니면 None."""
         ...
@@ -157,6 +200,10 @@ class QaReadPort(Protocol):
     def mails_with_attachment(
         self, name: str, *, newest_first: bool = False, limit: int = 20
     ) -> AttachmentMatches: ...
+    def file_versions(self, blob_hash: str) -> tuple[FileVersion, ...]:
+        """계보의 판 순서. 처음 실린 메일이 지금 대상이 아닌 판은 뺀다."""
+        ...
+
     def unreplied_candidates(self, *, days: int = 30, limit: int = 60) -> list[UnrepliedCandidate]: ...
     def mail_text(self, mail_id: int) -> MailText | None: ...
     def file_text(self, mail_id: int, blob_hash: str) -> str | None: ...
@@ -187,6 +234,10 @@ class QaSearchPort(Protocol):
         ready_wait: float = 15.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> SearchOutcome: ...
+
+    def similar_threads(
+        self, thread_id: int, *, exclude: Sequence[int], limit: int
+    ) -> tuple[RelatedThread, ...]: ...
 
 
 @dataclass(frozen=True)

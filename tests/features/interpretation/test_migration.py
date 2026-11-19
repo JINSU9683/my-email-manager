@@ -5,6 +5,85 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.okf import InterpretationWriter
 
 
+def test_migration_keeps_existing_rows_and_defaults_method_llm(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    try:
+        store.migrate([m for m in MIGRATIONS if m.namespace != "interpretation" or m.version <= 4])
+        with store.batch() as c:
+            c.execute("INSERT INTO mail(id,created_at) VALUES (1,'2026-01-01')")
+            c.execute(
+                "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status)"
+                " VALUES (1,?,'attachment',1,'정기 점검에 필요한 세부 수치','done')",
+                ("b" * 64,),
+            )
+        assert store.migrate(MIGRATIONS) == [("interpretation", 5)]
+        assert tuple(
+            c.execute(
+                "SELECT mail_id,blob_hash,kind,seq,relation,status,method FROM file_relation"
+            ).fetchone()
+        ) == (1, "b" * 64, "attachment", 1, "정기 점검에 필요한 세부 수치", "done", "llm")
+    finally:
+        store.close()
+
+
+def test_thread_event_has_no_mail_id_and_does_not_reindex_mails(tmp_path: Path) -> None:
+    from mailmgr.core import events
+
+    store = Store(tmp_path)
+    store.migrate(MIGRATIONS)
+    try:
+        assert getattr(events, "THREAD_INTERPRETED", None) == "thread.interpreted"
+        with store.batch() as c:
+            events.publish(c, events.THREAD_INTERPRETED, {"thread_id": 7})
+        assert store.writer.execute("SELECT COUNT(*) FROM event_mail_revision").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_purged_member_deletes_card_in_same_transaction(tmp_path: Path) -> None:
+    from mailmgr.core.events import MAIL_PURGED, publish
+
+    store = Store(tmp_path)
+    store.migrate(MIGRATIONS)
+    c = store.writer
+    try:
+        c.execute("INSERT INTO thread(id,title) VALUES (1,'합성 스레드')")
+        c.execute(
+            "INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)"
+            " VALUES (1,'done','rule','input','2026-01-01')"
+        )
+        c.execute("INSERT INTO thread_card_mail VALUES (1,99,'한 줄','other','hash')")
+        c.execute("BEGIN")
+        publish(c, MAIL_PURGED, {"mail_id": 99})
+        assert c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM thread_card_mail").fetchone()[0] == 0
+        c.rollback()
+        assert c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == 1
+        c.execute("DELETE FROM thread WHERE id=1")
+        assert c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_restored_mail_replaced_by_real_mail_deletes_card(tmp_path: Path) -> None:
+    from mailmgr.core.events import MAIL_PURGED, publish
+
+    store = Store(tmp_path)
+    store.migrate(MIGRATIONS)
+    try:
+        with store.batch() as c:
+            c.execute("INSERT INTO thread(id) VALUES (1)")
+            c.execute(
+                "INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)"
+                " VALUES (1,'done','rule','input','2026-01-01')"
+            )
+            c.execute("INSERT INTO thread_card_mail VALUES (1,99,'복원 메일 줄','other','hash')")
+            publish(c, MAIL_PURGED, {"mail_id": 99, "reason": "restored_replaced", "replacement_id": 100})
+            assert not c.execute("SELECT 1 FROM thread_card").fetchone()
+    finally:
+        store.close()
+
+
 def test_legacy_layers_migrate_without_model_text_in_normalized_tables(tmp_path: Path) -> None:
     store = Store(tmp_path)
     old = [

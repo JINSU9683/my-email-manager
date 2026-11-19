@@ -169,6 +169,7 @@ def test_recent_received_then_sent_then_id_and_changed_input(tmp_path: Path) -> 
         store.close()
 
 
+@pytest.mark.slow
 def test_batches_files_before_mails_without_touching_next_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -297,6 +298,7 @@ def test_unavailable_is_job_failure_without_item_failure(tmp_path: Path) -> None
         store.close()
 
 
+@pytest.mark.slow
 def test_recent_does_not_revisit_completed_inputs_per_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

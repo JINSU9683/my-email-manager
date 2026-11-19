@@ -18,6 +18,7 @@ from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
 from mailmgr.core.jobs import GpuLease, JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store
+from mailmgr.features.attachments.lineage import LineageJob
 from mailmgr.features.attachments.office import OfficeJob
 from mailmgr.features.attachments.service import ExtractJob, Extractor
 from mailmgr.features.ingestion.normalize import NormalizeJob
@@ -101,6 +102,17 @@ def test_office_remaining_uses_hash_cursor(tmp_path: Path) -> None:
         assert progress(store, handler) == [2, 1, 0, 0]
 
 
+def test_lineage_finishes_in_one_batch_with_zero_remaining(tmp_path: Path) -> None:
+    with closing(open_store(tmp_path)) as store:
+        handler = LineageJob(current_state)
+        runner = JobRunner(store, {handler.kind: handler})
+        jid = runner.submit(handler.kind)
+        assert runner.run(jid, max_batches=1) == JobState.DONE
+        row = runner._load(jid)
+        assert (row["progress_done"], row["progress_total"]) == (0, 0)
+
+
+@pytest.mark.slow
 def test_recent_remaining_excludes_deferred_mails(tmp_path: Path) -> None:
     from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 

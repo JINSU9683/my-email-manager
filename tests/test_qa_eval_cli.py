@@ -16,6 +16,251 @@ from mailmgr.features.qa.ports import TokenUsage
 from mailmgr.features.qa.runner import Busy, QaRunner
 
 
+@pytest.fixture(autouse=True)
+def fake_model_release(monkeypatch):
+    from mailmgr.app import assembly
+
+    monkeypatch.setattr(assembly, "release_model", lambda *a, **kw: None)
+
+
+def test_repeat_answers_all_runs_before_any_judging(repeat_cli, tmp_path, monkeypatch):
+    from mailmgr.app import qa
+    from mailmgr.features.qa.domain.answer import Answer
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.graph import RunResult
+
+    invoke, _, runner = repeat_cli
+    events = []
+
+    def answer(*args):
+        events.append("answer")
+        return RunResult(Answer("다른 표기", (), (), "answered", 0), Ledger(), {}, 1, 1, 0)
+
+    def judge(*args):
+        events.append("judge")
+        return True
+
+    monkeypatch.setattr(runner, "run_once", answer)
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: judge)
+    monkeypatch.setattr(qa, "release_qa_models", lambda *a: events.append("release"), raising=False)
+    path = tmp_path / "questions.json"
+    path.write_text(
+        json.dumps([dict(id="a", type="unresolved", question="합성 질문", must_contain=["정답"])]),
+        encoding="utf-8",
+    )
+    invoke("--repeat", 3, "--qa-file", path)
+    assert events == ["answer", "answer", "answer", "release", "judge", "judge", "judge"]
+
+
+def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monkeypatch):
+    from mailmgr.app import assembly, search_runtime
+    from mailmgr.core.llm.config import list_stages
+
+    invoke, _, runner = repeat_cli
+    events = []
+    original = runner.run_once
+    monkeypatch.setattr(runner, "run_once", lambda *a: (events.append("answer"), original(*a))[1])
+    monkeypatch.setattr(search_runtime.SearchRuntime, "close", lambda self: events.append("close"))
+    monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: events.append(stage))
+    invoke()
+    stages = {
+        s.stage
+        for s in list_stages(runner.config)
+        if s.stage.startswith("qa_")
+        and s.stage not in {"qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"}
+    }
+    assert events[0:2] == ["answer", "close"]
+    assert set(events[2:]) == stages
+    assert events.count("close") == 1
+
+
+@pytest.fixture
+def repeat_cli(eval_store, monkeypatch):
+    from mailmgr.app import qa, search_runtime
+
+    class Runtime:
+        lease = None
+        embedding = SimpleNamespace(query_ready=True)
+
+        def __init__(self, settings):
+            pass
+
+        def start_warmup(self):
+            pass
+
+        def close(self):
+            pass
+
+    runner = QaRunner(
+        eval_store.data_dir,
+        lambda _: setup(tool("submit_answer", answer="", not_found=[]), per_call=TokenUsage(10, 0, 2)),
+        config=eval_store.config,
+    )
+    calls = []
+    original = runner.run_once
+
+    def run_once(question, history):
+        calls.append(question)
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", run_once)
+    monkeypatch.setattr(search_runtime, "SearchRuntime", Runtime)
+    monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: runner)
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: None)
+
+    def invoke(*args):
+        cli.main(
+            [
+                "qa",
+                "eval",
+                "--data-dir",
+                str(eval_store.data_dir),
+                "--config-dir",
+                str(eval_store.config.config_dir),
+                *map(str, args),
+            ]
+        )
+
+    yield invoke, calls, runner
+    runner.close()
+
+
+def test_repeat_writes_one_report_per_run_and_aggregate_file(repeat_cli, tmp_path, capsys):
+    invoke, calls, _ = repeat_cli
+    invoke("--repeat", 3, "--report", tmp_path / "R.jsonl")
+    assert len(calls) == 3
+    assert not (tmp_path / "R.jsonl").exists()
+    for i in range(1, 4):
+        assert json.loads((tmp_path / f"R.r{i}.jsonl").read_text(encoding="utf-8"))["id"] == "q"
+    aggregate = json.loads((tmp_path / "R.repeat.json").read_text(encoding="utf-8"))
+    assert aggregate["runs"] == 3 and aggregate["unknown"]["mean"] == 1
+    assert aggregate["input_tokens_per_question"] == 20
+    assert aggregate["per_question"]["q"]["judged"] == 0
+    assert "독립 합성 질문" not in json.dumps(aggregate, ensure_ascii=False)
+    output = capsys.readouterr().out
+    assert output.count("평가 1문항") == 3
+    assert "3회 평균" in output and "최소" in output and "최대" in output
+    assert "unresolved" in output
+
+
+def test_repeat_resume_skips_finished_runs_and_continues_partial_run(repeat_cli, eval_store, tmp_path):
+    from mailmgr.features.qa import evaluation
+
+    invoke, calls, runner = repeat_cli
+    eval_store.writer.execute(
+        "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
+        " VALUES ('q2','둘째 합성 질문','[]','unresolved','user')"
+    )
+    questions = evaluation.load_questions(eval_store.writer)
+    evaluation.evaluate(questions, runner.run_once, report=tmp_path / "R.r1.jsonl")
+    evaluation.evaluate(questions[:1], runner.run_once, report=tmp_path / "R.r2.jsonl")
+    calls.clear()
+    invoke("--repeat", 2, "--report", tmp_path / "R.jsonl", "--resume")
+    assert calls == ["둘째 합성 질문"]
+    assert len((tmp_path / "R.r1.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert len((tmp_path / "R.r2.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert json.loads((tmp_path / "R.repeat.json").read_text(encoding="utf-8"))["questions"] == 2
+
+
+def test_repeat_saves_one_eval_row_per_run_with_repeat_index(repeat_cli, eval_store):
+    invoke, _, _ = repeat_cli
+    invoke("--repeat", 3)
+    rows = eval_store.writer.execute("SELECT settings FROM qa_eval_run ORDER BY id").fetchall()
+    assert [json.loads(row[0])["repeat"] for row in rows] == [
+        {"index": 1, "of": 3},
+        {"index": 2, "of": 3},
+        {"index": 3, "of": 3},
+    ]
+
+
+def test_cli_merges_multiple_qa_files(repeat_cli, tmp_path):
+    invoke, calls, _ = repeat_cli
+    files = [tmp_path / name for name in ("one.json", "two.json")]
+    for i, path in enumerate(files):
+        path.write_text(
+            json.dumps([dict(id=f"Q{i}", type="unresolved", question=f"새 합성 질문 {i}")]), encoding="utf-8"
+        )
+    invoke("--qa-file", files[0], "--qa-file", files[1], "--repeat", 2)
+    assert calls == ["새 합성 질문 0", "새 합성 질문 1"] * 2
+
+
+def test_repeat_uses_same_sample_for_every_run(repeat_cli, eval_store, tmp_path, monkeypatch):
+    from mailmgr.features.qa import evaluation
+
+    invoke, calls, _ = repeat_cli
+    for i in range(6):
+        eval_store.writer.execute(
+            "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source) VALUES (?,?,?,?,?)",
+            (f"q{i}", f"합성 질문 {i}", "[]", "unresolved", "user"),
+        )
+    original = evaluation.sample_questions
+    samples = []
+
+    def sample(questions, count, seed):
+        if count is not None:
+            samples.append(count)
+        return original(questions, count, seed)
+
+    monkeypatch.setattr(evaluation, "sample_questions", sample)
+    invoke("--repeat", 3, "--sample", 3, "--report", tmp_path / "R.jsonl")
+    assert samples == [3]
+    assert len(calls) == 9 and calls[:3] == calls[3:6] == calls[6:]
+
+
+def test_stop_during_repeat_keeps_finished_run_reports(repeat_cli, eval_store, tmp_path, monkeypatch):
+    invoke, _, runner = repeat_cli
+    original = runner.run_once
+    count = 0
+
+    def interrupted(question, history):
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise KeyboardInterrupt
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", interrupted)
+    with pytest.raises(SystemExit) as error:
+        invoke("--repeat", 3, "--report", tmp_path / "R.jsonl")
+    assert error.value.code == 130
+    assert json.loads((tmp_path / "R.r1.jsonl").read_text(encoding="utf-8"))["id"] == "q"
+    assert not (tmp_path / "R.r3.jsonl").exists()
+    assert eval_store.writer.execute("SELECT count(*) FROM qa_eval_run").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_repeat_one_behaves_as_before(repeat_cli, eval_store, tmp_path, explicit):
+    invoke, calls, _ = repeat_cli
+    invoke("--report", tmp_path / "R.jsonl", *(["--repeat", "1"] if explicit else []))
+    assert len(calls) == 1 and (tmp_path / "R.jsonl").exists()
+    assert not (tmp_path / "R.repeat.json").exists()
+    assert eval_store.writer.execute("SELECT count(*) FROM qa_eval_run").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("args, mode", [((), "local"), (("--judge", "external"), "external")])
+def test_cli_judge_mode_is_chosen_and_saved(repeat_cli, eval_store, monkeypatch, capsys, args, mode):
+    from mailmgr.app import qa
+
+    invoke, _, _ = repeat_cli
+    seen = []
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: seen.append(kw.get("mode")))
+    invoke(*args)
+    assert seen == [mode]
+    conn = eval_store.reader()
+    try:
+        assert persistence.get_eval(conn)["settings"]["judge"] == mode
+    finally:
+        conn.close()
+    assert f"채점 {mode}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("repeat", [0, -1])
+def test_repeat_rejects_non_positive_count(eval_store, repeat):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["qa", "eval", "--data-dir", str(eval_store.data_dir), "--repeat", str(repeat)])
+    assert error.value.code != 0
+
+
 @pytest.fixture
 def eval_store(tmp_path):
     store = open_store(tmp_path / "data", tmp_path / "config")
@@ -194,6 +439,99 @@ def test_cli_invalid_resume_is_safe(eval_store, capsys):
     assert "Traceback" not in capsys.readouterr().err
 
 
+def test_summary_cli_rejudge_requires_qa_file_and_prints_summary(eval_store, tmp_path, monkeypatch, capsys):
+    from features.qa.conftest import add_mail
+    from mailmgr.app import qa
+    from mailmgr.features.qa import evaluation, summary_scoring
+
+    with eval_store.batch() as conn:
+        add_mail(conn, 10)
+        conn.execute("UPDATE mail SET internet_message_id='<m@x>' WHERE id=10")
+    evidence = [dict(message_id="m1", location="body")]
+    (tmp_path / "messages.jsonl").write_text('{"id":"m1","internet_message_id":"<m@x>"}\n', encoding="utf-8")
+    qa_file = tmp_path / "qa.json"
+    qa_file.write_text(
+        json.dumps(
+            [
+                dict(
+                    id="s",
+                    type="thread_summary",
+                    question="합성 질문",
+                    answer="합성 모범 답",
+                    must_contain=["키워드"],
+                    evidence=evidence,
+                    forbidden=[],
+                    points=[
+                        dict(text=f"요점 {i}", required=True, keywords=[f"값 {i}"], evidence=evidence)
+                        for i in range(1, 6)
+                    ],
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    path = tmp_path / "base.jsonl"
+    row = dict(
+        id="s",
+        type="thread_summary",
+        questions=["합성 질문"],
+        turns=[dict(question="합성 질문", answer_md="값 1 값 2 값 3 동의어 [1](#cite-1)")],
+        summary_units=[dict(n=1, text="값 1 값 2 값 3 동의어", mail_ids=[10])],
+        score=dict(
+            citation_correct=None,
+            unknown=False,
+            answer_correct=None,
+            judged_correct=None,
+            unknown_correct=None,
+            seconds=1.0,
+            calls=2,
+            unsourced_units=0,
+            research_over_two=0,
+            failed=False,
+        ),
+    )
+    path.write_text(json.dumps(row), encoding="utf-8")
+    original = path.read_bytes()
+
+    def judge(request):
+        return summary_scoring.parse_summary_judgement(
+            '{"points":[{"n":4,"covered":true,"line":1},{"n":5,"covered":false,"line":null}],"forbidden":[]}',
+            request,
+        )
+
+    monkeypatch.setattr(
+        qa, "build_judge", lambda *a, **kw: evaluation.Judges(lambda *_: False, summary_primary=judge)
+    )
+    monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: pytest.fail("답변을 다시 받음"))
+    args = [
+        "qa",
+        "eval",
+        "--data-dir",
+        str(eval_store.data_dir),
+        "--config-dir",
+        str(eval_store.config.config_dir),
+        "--rejudge",
+        str(path),
+    ]
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    assert error.value.code == 1
+    destination = tmp_path / "base.rejudged-local.jsonl"
+    assert not destination.exists()
+
+    cli.main([*args, "--qa-file", str(qa_file)])
+    assert path.read_bytes() == original
+    scored = json.loads(destination.read_text(encoding="utf-8"))
+    assert scored["score"]["summary_passed"] is True
+    assert scored["score"]["summary_citation_accuracy"] == 1.0
+    assert (
+        "요약·정리 합격 1/1문항 · 요점 포함률 80.0% · 필수 요점 포함률 80.0% · 틀린 요점 0개"
+        " · 요점 출처 일치 100.0%" in capsys.readouterr().out
+    )
+    assert persistence.get_eval(eval_store.writer) is None
+
+
+@pytest.mark.timing
 def test_eval_api_start_progress_stop(eval_store):
     entered, release = threading.Event(), threading.Event()
     deps = setup(

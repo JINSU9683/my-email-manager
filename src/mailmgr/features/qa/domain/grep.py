@@ -2,7 +2,7 @@
 
 import unicodedata
 
-from mailmgr.features.qa.domain.excerpt import MAX_CHARS, MIN_CHARS
+from mailmgr.core.markdown.excerpt import MAX_CHARS, MIN_CHARS
 
 LINE_CHARS = 300
 

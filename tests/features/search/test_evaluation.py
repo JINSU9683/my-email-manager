@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -137,3 +138,114 @@ def test_changed_configuration_is_evaluated_once_and_user_stage_survives(
         )
     assert runtime.evaluate_if_changed(store)
     assert store.writer.execute("SELECT count(*) FROM search_eval_run").fetchone()[0] == 2
+
+
+def evaluation_mails(store: Store) -> SearchService:
+    with store.batch() as conn:
+        for mid in (1, 2, 3):
+            add_mail(conn, mid, body="합성전용예산 검토 결과와 검토 의견을 길게 공유합니다.")
+        conn.execute("INSERT INTO thread(id) VALUES(10),(20)")
+        conn.execute(
+            "INSERT INTO thread_member(mail_id,thread_id,link_basis)"
+            " VALUES(1,10,'root'),(2,10,'root'),(3,20,'root')"
+        )
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    return SearchService(fake)
+
+
+def test_run_evaluation_stores_extra_and_recent_results_returns_it(store: Store) -> None:
+    search = evaluation_mails(store)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO search_eval_question VALUES('a','합성전용예산','[1,2]','body','user',1)")
+        conn.execute("INSERT INTO search_eval_question VALUES('b','없는용어','[2,3]','body','user',1)")
+    result = run_evaluation(store.writer, search, mode="keyword")
+    assert result["recall_at_10"] == 0.5
+    assert result["all_recall_at_10"] == result["coverage_at_10"] == 0.5
+    assert result["per_question"] == {
+        "a": {"type": "body", "hit": True, "all": True, "coverage": 1.0, "threads": 1},
+        "b": {"type": "body", "hit": False, "all": False, "coverage": 0.0, "threads": 2},
+    }
+    row = store.writer.execute("SELECT * FROM search_eval_run").fetchone()
+    extra = json.loads(row["extra"])
+    assert extra["all_recall_at_10"] == 0.5
+    assert extra["coverage_at_10"] == 0.5
+    assert extra["multi"]["count"] == 2
+    assert extra["cross_thread"]["count"] == 1
+    assert extra["cross_thread"]["all_recall_at_10"] == 0.0
+    latest = recent_results(store.writer)[0]
+    assert latest["extra"] == result["extra"] == extra
+    assert latest["by_type"] == result["by_type"]
+    assert latest["all_recall_at_10"] == result["all_recall_at_10"]
+    assert "per_question" not in latest
+    assert "per_question" not in extra
+    assert "합성전용예산" not in json.dumps(dict(row), ensure_ascii=False)
+
+
+def test_thread_metrics_hit_at_3_and_all_at_5(store: Store) -> None:
+    evaluation_mails(store)
+    candidates = {
+        "단일 적중": [10],
+        "4위": [30, 40, 50, 20],
+        "여러 개 적중": [20, 30, 40, 50, 10],
+        "여러 개 중 하나": [20, 30, 40, 50, 60],
+    }
+
+    class RankedSearch(SearchService):
+        def search(self, conn: sqlite3.Connection, question: str, **kwargs: object) -> dict[str, object]:
+            return {
+                "mail_ids": [],
+                "threads": [{"thread_id": tid, "score": 0.5} for tid in candidates[question]],
+                "timings": {},
+                "skipped": {},
+            }
+
+    result = run_evaluation(
+        store.writer,
+        RankedSearch(FakeEmbedding()),
+        questions=[
+            ("a", "body", "단일 적중", [1, 2]),
+            ("b", "body", "4위", [3]),
+            ("c", "body", "여러 개 적중", [1, 2, 3]),
+            ("d", "body", "여러 개 중 하나", [1, 3]),
+        ],
+    )
+    assert result["recall_at_10"] == 0.0
+    assert result["extra"]["thread_hit_at_3"] == 0.75
+    assert result["extra"]["thread_all_at_5"] == 0.5
+    assert recent_results(store.writer)[0]["extra"] == result["extra"]
+
+
+def test_run_evaluation_with_given_questions_does_not_touch_question_table(store: Store) -> None:
+    search = evaluation_mails(store)
+    store.writer.execute("INSERT INTO search_eval_question VALUES('old','없는용어','[1]','body','user',1)")
+    before = [tuple(row) for row in store.writer.execute("SELECT * FROM search_eval_question")]
+    result = run_evaluation(
+        store.writer,
+        search,
+        mode="keyword",
+        questions=[("external", "reply_context", "합성전용예산", [1, 3])],
+    )
+    assert result["count"] == 1 and result["recall_at_10"] == 1.0
+    assert result["per_question"]["external"]["threads"] == 2
+    assert [tuple(row) for row in store.writer.execute("SELECT * FROM search_eval_question")] == before
+    with pytest.raises(ValueError, match="비었"):
+        run_evaluation(store.writer, search, questions=[])
+
+
+def test_migration_adds_extra_with_default_for_old_rows(tmp_path: Path) -> None:
+    from mailmgr.app.assembly import MIGRATIONS
+
+    old = [m for m in MIGRATIONS if m.namespace != "search" or m.version <= 7]
+    store = Store(tmp_path / "old-data")
+    try:
+        store.migrate(old)
+        store.writer.execute("INSERT INTO search_eval_run VALUES(1,'2026-01-01','{}',0.5,0.25,'{}','{}')")
+        store.migrate(MIGRATIONS)
+        assert dict(store.writer.execute("SELECT * FROM search_eval_run").fetchone())["extra"] == "{}"
+        assert recent_results(store.writer)[0]["recall_at_10"] == 0.5
+        assert recent_results(store.writer)[0]["extra"] == {}
+        with pytest.raises(sqlite3.IntegrityError):
+            store.writer.execute("UPDATE search_eval_run SET extra=NULL")
+    finally:
+        store.close()

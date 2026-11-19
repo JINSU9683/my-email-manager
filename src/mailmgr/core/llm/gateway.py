@@ -6,7 +6,8 @@
 - 모든 시도는 같은 트랜잭션에 실행 기록(`ai_run`)을 남기고 마지막 번호를 돌려준다.
   AI층 결과는 이 번호를 저장한다.
 - 연결은 LangChain `ChatOllama`(로컬 Ollama), `ChatOpenAI`(OpenAI 호환), `ChatGoogleGenerativeAI`(Gemini),
-  `ChatAnthropic`(Claude 방식), `ChatCodexExec`(`codex exec`)로 한다. 공급사 차이는 여기(모델 생성)와
+  `ChatAnthropic`(Claude 방식), `ChatCodexExec`(`codex exec`), `ChatClaudeCli`(`claude -p`)로 한다.
+  공급사 차이는 여기(모델 생성)와
   `tools.history_message`에서만 다룬다.
 """
 
@@ -29,7 +30,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
-from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_endpoint, load_stage
+from mailmgr.core.llm.config import (
+    CLI_KINDS,
+    DataClass,
+    Endpoint,
+    EndpointKind,
+    StageConfig,
+    load_endpoint,
+    load_stage,
+)
 from mailmgr.core.llm.credentials import CredentialStore
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.rate_limit import (
@@ -87,11 +96,19 @@ class LlmUnavailable(KeepsRuns, RuntimeError):
     """
 
 
+class BudgetExhausted(LlmUnavailable):
+    """남은 실행 예산으로 줄인 모델 timeout이 끝났다."""
+
+
+TRANSIENT_DELAYS = (5.0, 15.0)
+MIN_RETRY_SECONDS = 5.0
+
+
 _RETRY_LATER_CODES = frozenset({404, 408, 429})  # 모델 없음(설정)·시간 초과·과부하
 
 
-# 사내·외부 모델의 토크나이저는 모른다. 한국어는 글자당 약 1.4~1.5토큰(회사 PC 실측 12,000자 → 17,483)이라
-# 보수적으로 1.5로 어림한다. 로컬 Ollama는 num_ctx를 넘는 입력을 스스로 잘라 이 계산을 쓰지 않는다.
+# 모델의 토크나이저는 모른다. 한국어는 글자당 약 1.4~1.5토큰(회사 PC 실측 12,000자 → 17,483)이라
+# 보수적으로 1.5로 어림한다. 로컬 Ollama도 알리지 않고 잘리는 입력이 없도록 같은 예산을 쓴다.
 TOKENS_PER_CHAR = 1.5
 CONTEXT_MARGIN_TOKENS = 256
 MIN_INPUT_CHARS = 500
@@ -112,6 +129,7 @@ _OVERFLOW_WORDS = re.compile(
     r"|too many tokens|prompt is too long",
     re.I,
 )
+_INPUT_ABORTED_WORDS = ("token repeat limit",)
 
 
 def context_overflow(detail: str) -> tuple[int, int] | None:
@@ -122,6 +140,12 @@ def context_overflow(detail: str) -> tuple[int, int] | None:
             a, b = int(m.group(1)), int(m.group(2))
             return (b, a) if limit_first else (a, b)
     return (0, 0) if _OVERFLOW_WORDS.search(detail) else None
+
+
+def input_aborted(message: str) -> bool:
+    """서버가 입력 탓에 생성을 끊었다고 알리는 오류인가. 문구는 기록하지 않고 분류에만 쓴다."""
+    detail = message.casefold()
+    return any(word in detail for word in _INPUT_ABORTED_WORDS)
 
 
 def _is_local_ollama(ep: Endpoint) -> bool:
@@ -138,9 +162,7 @@ def _is_local_ollama(ep: Endpoint) -> bool:
 
 
 def input_limit(ep: Endpoint, st: StageConfig) -> int:
-    """변하는 내용에 쓸 수 있는 글자 수. 로컬 Ollama는 단계 자체 상한만 쓴다."""
-    if _is_local_ollama(ep):
-        return NO_LIMIT
+    """연결 종류에 관계없이 변하는 내용에 쓸 수 있는 글자 수."""
     system = len(st.system_prompt or "") + len(st.retry_prompt or "")
     tokens = st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS - system * TOKENS_PER_CHAR
     return max(MIN_INPUT_CHARS, int(tokens / TOKENS_PER_CHAR))
@@ -185,10 +207,16 @@ def _unavailable(exc: Exception) -> bool:
         return True
     code = getattr(exc, "status_code", None)
     code = code if isinstance(code, int) else http_status(exc)
+    if isinstance(code, int) and 500 <= code < 600 and input_aborted(str(exc)):
+        return False
     if isinstance(code, int) and (code >= 500 or code in _RETRY_LATER_CODES or code < 0):
         return True
     name = type(exc).__name__
     return "Connection" in name or "Timeout" in name
+
+
+def _timeout(exc: Exception) -> bool:
+    return isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "Timeout" in type(exc).__name__
 
 
 @lru_cache(maxsize=128)
@@ -283,7 +311,11 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
     if ep.kind == EndpointKind.CODEX_EXEC:
         from mailmgr.core.llm.codex import ChatCodexExec
 
-        return ChatCodexExec(executable=ep.base_url, model=st.model, effort=st.effort)
+        return ChatCodexExec(executable=ep.base_url, model=st.model, effort=st.effort, timeout=st.timeout)
+    if ep.kind == EndpointKind.CLAUDE_CLI:
+        from mailmgr.core.llm.claude_cli import ChatClaudeCli
+
+        return ChatClaudeCli(executable=ep.base_url, model=st.model, effort=st.effort, timeout=st.timeout)
     from langchain_anthropic import ChatAnthropic
 
     kwargs = {
@@ -331,13 +363,22 @@ class LlmGateway:
         *,
         wait_limit: float | None = None,
         tools: Sequence[ToolSpec] | None = None,
+        server_wait: bool = False,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
         fit이 있으면 입력을 문맥 길이에 맞춰 줄이고, 길이 초과로 거부되면 더 줄여 다시 보낸다.
         """
         return self.prepare(
-            stage, messages, data_class, validate, retry_instruction, fit, wait_limit=wait_limit, tools=tools
+            stage,
+            messages,
+            data_class,
+            validate,
+            retry_instruction,
+            fit,
+            wait_limit=wait_limit,
+            tools=tools,
+            server_wait=server_wait,
         ).run(partial(insert_run, conn))
 
     def prepare(
@@ -351,6 +392,7 @@ class LlmGateway:
         *,
         wait_limit: float | None = None,
         tools: Sequence[ToolSpec] | None = None,
+        server_wait: bool = False,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -365,9 +407,11 @@ class LlmGateway:
         remember_prompt(self.config, st)
 
         # 모델 객체는 실제로 부를 때 만든다(밖에서 부르는 호출을 다시 준비해도 연결을 새로 만들지 않는다).
-        def model(remaining: float | None) -> BaseChatModel:
+        def model(config: StageConfig, remaining: float | None) -> BaseChatModel:
             timed = (
-                replace(st, timeout=min(st.timeout, max(0.001, remaining))) if remaining is not None else st
+                replace(config, timeout=min(config.timeout, max(0.001, remaining)))
+                if remaining is not None
+                else config
             )
             return self._model(ep, timed)
 
@@ -384,6 +428,7 @@ class LlmGateway:
             self._rate_key(ep),
             wait_limit,
             tools,
+            server_wait=server_wait,
         )
 
     def input_chars(self, stage: str) -> int:
@@ -434,7 +479,7 @@ class LlmGateway:
         cancelled: Callable[[], bool] | None = None,
     ) -> list[str]:
         """연결의 모델 목록(메일 내용 없는 요청). 목록 API가 없으면 NotImplementedError."""
-        if ep.kind == EndpointKind.CODEX_EXEC:
+        if ep.kind in CLI_KINDS:
             raise NotImplementedError("모델 목록을 주지 않는 연결입니다")
         api_key = self.credentials.get(ep.credential_name) if ep.credential_name else None
         return self.rate_limiter.call(
@@ -483,7 +528,7 @@ class LlmCall:
         stage: str,
         st: StageConfig,
         ep: Endpoint,
-        model: Callable[[float | None], BaseChatModel],
+        model: Callable[[StageConfig, float | None], BaseChatModel],
         messages: Sequence[BaseMessage],
         validate: Callable[[str], object] | None,
         retry_instruction: str | None,
@@ -492,8 +537,12 @@ class LlmCall:
         rate_key: tuple[str, str],
         wait_limit: float | None,
         tools: Sequence[ToolSpec] | None = None,
+        *,
+        server_wait: bool = False,
     ) -> None:
+        """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
+        self.server_wait = server_wait
         self.messages, self.validate, self.retry_instruction, self.fit = (
             messages,
             validate,
@@ -520,8 +569,8 @@ class LlmCall:
         st, ep, fit = self.st, self.ep, self.fit
         limiter = self.rate_limiter
         deadline = limiter.clock() + self.wait_limit if self.wait_limit is not None else None
-        model = self.model(None)
-        thinking = getattr(model, "reasoning", None)
+        base_server = limiter.server_delay() if self.server_wait else 0.0
+        model = self.model(st, None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         if self.tools and st.tool_mode == "json":
             system = json_system(st.system_prompt, self.tools)
@@ -530,7 +579,22 @@ class LlmCall:
         full = [*system, *body]
         attempts = st.retries + 1
         sent: list[RunRow] = []
-        for attempt in range(1, attempts + 1):
+        attempt, resend = 1, 0
+        clipped = False
+        format_retry = False
+        actual, chat = st, model
+        sends = 0
+
+        def send(messages: Sequence[BaseMessage], remaining: float | None) -> BaseMessage:
+            nonlocal clipped, actual, chat, sends
+            clipped = remaining is not None and remaining < st.timeout
+            # 연결·429 재전송은 원래 설정. 형식 검증 직후의 첫 전송에만 생각 모드를 올린다.
+            actual = self._retry_stage(model) if format_retry and resend == 0 and sends == 0 else st
+            chat = self.model(actual, remaining) if remaining is not None or actual != st else model
+            sends += 1
+            return self._send(chat, messages)
+
+        while attempt <= attempts:
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
             tool_calls: tuple[ToolCall, ...] = ()
@@ -539,19 +603,31 @@ class LlmCall:
             stats = RateStats()
             # 호출을 멈추는 예외. 실제로 보낸 시도면 기록을 남기고, 그때까지의 기록을 들려 보낸다.
             stop: KeepsRuns | None = None
+            clipped = False
+            sends = 0
+            invalid = False
+
             try:
                 attempt_messages = (
                     [*full, HumanMessage(self.retry_instruction)]
                     if attempt > 1 and self.retry_instruction
                     else full
                 )
+                # 앞 시도에서 서버 429로 기다린 시간만큼 마감을 미룬다.
+                shifted = (
+                    deadline + limiter.server_delay() - base_server
+                    if deadline is not None and self.server_wait
+                    else deadline
+                )
                 reply = limiter.call(
                     self.rate_key,
                     ep.rpm,
-                    partial(self._send, model, attempt_messages),
-                    deadline=deadline,
+                    partial(send, attempt_messages),
+                    deadline=shifted,
                     stats=stats,
+                    server_wait=self.server_wait,
                 )
+                invalid = True  # 여기부터의 실패는 모델 전송이 아닌 응답 형식·단계 검증이다.
                 text = _text_of(reply).strip()
                 usage = getattr(reply, "usage_metadata", None) or {}
                 meta = reply.response_metadata
@@ -592,7 +668,8 @@ class LlmCall:
                     body = list(fit(limit))
                     full = [*system, *body]
                 elif not isinstance(exc, InvalidResponse) and _unavailable(exc):
-                    stop = LlmUnavailable(f"{ep.name} 연결 실패: {type(exc).__name__}")
+                    failure = BudgetExhausted if clipped and _timeout(exc) else LlmUnavailable
+                    stop = failure(f"{ep.name} 연결 실패: {type(exc).__name__}")
                     stop.__cause__ = exc
                 status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
                 # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
@@ -605,11 +682,12 @@ class LlmCall:
                 json.dumps(
                     {
                         "effort": st.effort,
-                        "max_tokens": st.max_tokens,
+                        "max_tokens": actual.max_tokens,
                         "num_ctx": st.num_ctx,
-                        "thinking": thinking is True,
+                        "thinking": getattr(chat, "reasoning", None) is True,
                         "waited_seconds": round(stats.waited_seconds, 3),
                         "http_429_count": stats.http_429_count,
+                        "resend": resend,
                     },
                     sort_keys=True,
                 ),
@@ -628,6 +706,19 @@ class LlmCall:
                 raise tools_error from None
             if stop is not None:
                 stop.runs = sent
+                if isinstance(stop, LlmUnavailable) and not isinstance(stop, BudgetExhausted):
+                    # 429로 미룬 마감까지 반영하며, 최소 호출 시간까지 확보될 때만 다시 보낸다.
+                    shifted = (
+                        deadline + limiter.server_delay() - base_server
+                        if deadline is not None and self.server_wait
+                        else deadline
+                    )
+                    if resend < len(TRANSIENT_DELAYS):
+                        delay = TRANSIENT_DELAYS[resend]
+                        if shifted is None or limiter.clock() + delay + MIN_RETRY_SECONDS <= shifted:
+                            limiter.wait(delay)
+                            resend += 1
+                            continue
                 raise stop
             if status == "done" or attempt == attempts:
                 done = status == "done"
@@ -641,12 +732,25 @@ class LlmCall:
                     tool_calls if done else (),
                     original if done else None,
                 )
+            attempt += 1
+            resend = 0
+            format_retry = invalid
         raise AssertionError("도달할 수 없는 재시도 상태")
 
-    def _send(
-        self, model: BaseChatModel, messages: Sequence[BaseMessage], remaining: float | None
-    ) -> BaseMessage:
-        chat = self.model(remaining) if remaining is not None else model
+    def _retry_stage(self, model: BaseChatModel) -> StageConfig:
+        from langchain_ollama import ChatOllama
+
+        st = self.st
+        # 임의의 호환 API에는 기능 조회 규약이 없다. 명시적으로 확인할 수 있는 모델만 바꾼다.
+        if st.retry_thinking and st.thinking is False and isinstance(model, ChatOllama):
+            try:
+                if _is_local_ollama(self.ep) and _ollama_supports_thinking(self.ep.base_url, st.model):
+                    return replace(st, thinking=True, max_tokens=max(st.max_tokens, 2048))
+            except (OSError, ValueError):
+                pass
+        return st
+
+    def _send(self, chat: BaseChatModel, messages: Sequence[BaseMessage]) -> BaseMessage:
         if self.tools and self.st.tool_mode == "json":
             return chat.invoke(json_messages(messages))
         if self.tools:

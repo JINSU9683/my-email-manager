@@ -168,7 +168,7 @@ def test_local_smallest_generative_model_image_summary(tmp_path: Path) -> None:
                 replace(
                     stage,
                     model="deepseek-r1:7b",
-                    num_ctx=2048,
+                    num_ctx=4096,  # 출력 최대 토큰은 문맥 길이보다 작아야 한다(단계 검사)
                     max_tokens=2048,
                     timeout=120,
                     retries=0,

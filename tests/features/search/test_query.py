@@ -4,12 +4,14 @@ import json
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date
+from itertools import count
 from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter
 
 import pytest
 
+from mailmgr.core.embedding import EmbeddingNotReady
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.store import Store
 from mailmgr.features.search.domain.query import TUNING
@@ -17,6 +19,7 @@ from mailmgr.features.search.query import SearchService
 from mailmgr.features.triage.service import set_override
 
 from .conftest import FakeEmbedding, add_attachment, add_mail, indexer, run_index
+from .test_thread_index import add_card
 
 
 class FakeReranker:
@@ -48,6 +51,87 @@ def populated(store: Store) -> FakeEmbedding:
     fake = FakeEmbedding()
     run_index(indexer(store, fake)[0])
     return fake
+
+
+def test_search_returns_thread_candidates_without_changing_mail_ranking(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        for mid in (1, 2, 3):
+            add_card(conn, 10 * mid, (mid,), method="rule")
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    question = "합성 검토 20\n시험 승인 요약\n합성 메일 2 기록"
+    before = service.search(store.writer, question, rewrite=False, rerank=False)
+    store.writer.execute("UPDATE thread_card SET method='llm'")
+    run_index(indexer(store, fake)[0])
+    fake.calls.clear()
+    after = service.search(store.writer, question, rewrite=False, rerank=False)
+    assert before["mail_ids"] == after["mail_ids"]
+    assert before["items"] == after["items"]
+    assert before["threads"] == []
+    assert {row["thread_id"] for row in after["threads"]} == {10, 20, 30}
+    assert after["threads"][0] == {"thread_id": 20, "score": pytest.approx(1.0)}
+    assert fake.calls == [[question]]
+
+
+def test_deleted_card_is_not_returned_before_next_index_run(store: Store) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        add_card(conn, 10, (1,))
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    assert service.search(store.writer, "프로젝트", mode="vector")["threads"][0]["thread_id"] == 10
+    store.writer.execute("DELETE FROM thread_card WHERE thread_id=10")
+    assert store.writer.execute("SELECT count(*) FROM thread_vec").fetchone()[0] == 1
+    assert service.search(store.writer, "프로젝트", mode="vector")["threads"] == []
+
+
+def test_thread_candidates_respect_filters_and_excluded_mails(store: Store) -> None:
+    with store.batch() as conn:
+        for mid in range(1, 12):
+            add_mail(conn, mid, "record_only" if mid == 1 else "indexed")
+            add_card(conn, mid, (mid,))
+        conn.execute("UPDATE mail SET received_at='2026-02-05',sender_address='team@test'")
+        conn.execute("UPDATE mail SET sender_address='other@test' WHERE id=2")
+        conn.execute("UPDATE mail SET received_at='2026-01-05' WHERE id=3")
+        conn.execute("UPDATE mail SET received_at=NULL WHERE id=4")
+        conn.execute("UPDATE mail SET sender_address='other@test' WHERE id=6")
+        conn.execute("INSERT INTO recipient(mail_id,seq,kind,address) VALUES(6,1,'to','team@test')")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    for mid in range(7, 12):
+        set_override(store.writer, mid, "excluded")
+    service = SearchService(fake)
+    result = service.search(
+        store.writer,
+        "프로젝트",
+        filters={"from": "2026-02-01", "to": "2026-02-28", "people": ["team@test"]},
+        mode="vector",
+    )
+    assert {row["thread_id"] for row in result["threads"]} == {1, 5, 6}
+    assert len(service.search(store.writer, "프로젝트", mode="vector")["threads"]) == 5
+
+
+def test_keyword_only_search_has_no_thread_candidates(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = populated(store)
+    with store.batch() as conn:
+        add_card(conn, 10, (1,))
+        conn.execute("UPDATE thread_card SET summary='가나다라마바합성' WHERE thread_id=10")
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    fake.calls.clear()
+    result = service.search(store.writer, "가나다라마바합성", mode="keyword")
+    assert result["mail_ids"] == result["threads"] == []
+    assert fake.calls == []
+
+    def unavailable(_query: str) -> list[float]:
+        raise EmbeddingNotReady()
+
+    monkeypatch.setattr(fake, "encode_query", unavailable)
+    fallback = service.search(store.writer, "예산", mode="hybrid", rewrite=False)
+    assert fallback["threads"] == []
+    assert fallback["mail_ids"] == [1, 2]
+    assert "vector" in fallback["skipped"]
 
 
 def test_filters_people_dates_and_unknown_chips(store: Store) -> None:
@@ -103,7 +187,12 @@ def test_timeout_and_failed_rewrite_fall_back(store: Store) -> None:
         finish.wait(1)
         return "{}"
 
-    service = SearchService(fake, rewrite_call=blocked, tuning=replace(TUNING, rewrite_timeout=0.01))
+    service = SearchService(
+        fake,
+        rewrite_call=blocked,
+        tuning=replace(TUNING, rewrite_timeout=0.01),
+        rewrite_clock=count(step=0.01).__next__,
+    )
     try:
         result = service.search(store.writer, "예산", mode="keyword", rerank=False)
         assert set(result["mail_ids"]) == {1, 2}
@@ -112,6 +201,7 @@ def test_timeout_and_failed_rewrite_fall_back(store: Store) -> None:
         finish.set()
 
 
+@pytest.mark.timing
 def test_rate_limited_runtime_rewrite_skips_immediately_preserving_first_results(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

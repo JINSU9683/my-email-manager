@@ -1,13 +1,13 @@
 ---
 type: Reference
 title: LLM 실행·연결과 에이전트
-description: 로컬 LLM 실행기, 로컬 모델 라이선스, LangChain 연결, LangGraph, 트레이싱
-last_verified: 2026-11-08
+description: 로컬 LLM 실행기, 로컬 모델 라이선스, LangChain 연결, LangGraph(질문 탭 사용 방식), 트레이싱
+last_verified: 2026-11-16
 ---
 
 # LLM 실행·연결과 에이전트
 
-LLM 게이트웨이와 에이전트 모듈이 쓰는 외부 자원이다. 데이터 경계는 [ADR-0001](../design-docs/adr/0001-local-first-single-user.md)을 따른다. 버전·날짜는 2026-11-08 조사 기준이다.
+LLM 게이트웨이와 에이전트 모듈이 쓰는 외부 자원이다. 데이터 경계는 [ADR-0001](../design-docs/adr/0001-local-first-single-user.md)을 따른다. 버전·날짜는 2026-11-08 조사 기준이며, LangGraph 항목은 P2 도입 뒤 2026-11-16에 고쳤다.
 
 ## 로컬 실행기
 
@@ -38,9 +38,19 @@ Gemini 연결은 [Google 공식 OpenAI 호환 API](https://ai.google.dev/gemini-
 | langchain-openai `ChatOpenAI` | OpenAI 호환 endpoint(로컬 Ollama 포함), `base_url` 지정 | [PyPI](https://pypi.org/project/langchain-openai/) |
 | langchain-anthropic `ChatAnthropic` | Claude 방식 endpoint, `base_url` 지정 | [PyPI](https://pypi.org/project/langchain-anthropic/) |
 | langchain-google-genai `ChatGoogleGenerativeAI` (>=3.1.0, 2026-11-15 잠금 4.4.3) | Gemini 연결의 대화 호출, 생각 서명 보존 | [PyPI](https://pypi.org/project/langchain-google-genai/) |
-| LangGraph 1.x | 에이전트 그래프, `interrupt()`로 사람 승인 단계 | [PyPI](https://pypi.org/project/langgraph/), [v1 릴리스](https://docs.langchain.com/oss/python/releases/langgraph-v1), [interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
-| langgraph-checkpoint-sqlite | 에이전트 상태 저장 | [PyPI](https://pypi.org/project/langgraph-checkpoint-sqlite/) |
-| Arize Phoenix | 로컬 트레이싱(pip 설치) | [PyPI](https://pypi.org/project/arize-phoenix/), [자체 호스팅](https://arize.com/docs/phoenix/self-hosting) |
+| LangGraph 1.x (`>=1.2,<2`, 2026-11-16 잠금 1.2.22) | 질문 탭 메인 에이전트와 읽기·탐색 서브 에이전트의 `StateGraph`. P2에서 도입 | [PyPI](https://pypi.org/project/langgraph/), [v1 릴리스](https://docs.langchain.com/oss/python/releases/langgraph-v1), [Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api), [streaming](https://docs.langchain.com/oss/python/langgraph/streaming), [interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
+| langgraph-checkpoint-sqlite | 에이전트 상태 저장. **쓰지 않음**(P3 회신 초안의 사람 승인 단계에서 다시 검토) | [PyPI](https://pypi.org/project/langgraph-checkpoint-sqlite/) |
+| Arize Phoenix | 로컬 트레이싱. **쓰지 않음**(질문 실행 상세 기록은 자체 JSONL) | [PyPI](https://pypi.org/project/arize-phoenix/), [자체 호스팅](https://arize.com/docs/phoenix/self-hosting) |
+
+### P2에서 LangGraph를 쓰는 방식
+
+[ADR-0013](../design-docs/adr/0013-agent-structure.md)과 [질문 탭 설계](../design-docs/agent-qa-design.md)가 정한 방식이다.
+
+- `StateGraph`를 직접 구성한다(`features/qa/graph.py`: `prepare` → `agent` ⇄ `tools` → `finalize` → `verify` → `compose`). `create_agent`·`deepagents` 같은 완성형 에이전트는 호출 상한·다시 검색 횟수·제출 검사·근거 확인을 끼울 자리가 좁고 판올림에 동작이 흔들려 쓰지 않는다.
+- 러너는 `graph.stream(..., stream_mode="updates")`로 노드가 끝날 때마다 진행 단계를 갱신하고 중지 요청을 확인한다. `recursion_limit`은 메인 호출 한도에서 계산한다.
+- 체크포인터를 쓰지 않는다. 그래프 상태에는 도구가 읽은 메일 원문이 들어가고 저장 형식이 라이브러리 내부 것이라 완전 삭제·대화 지우기를 통제할 수 없다. 질문 대화는 qa 소유 표에 질문·답변·출처만 둔다.
+- 도구 호출은 LangGraph가 아니라 LLM 게이트웨이가 맡는다. 표준 방식은 LangChain 채팅 모델의 `bind_tools`이고, 도구 호출을 받지 못하는 서버는 시스템 메시지에 도구 설명을 넣고 JSON 한 개로 받는 방식을 쓴다(`core/llm/tools.py`).
+- 상세 기록은 `MAILMGR_QA_TRACE=1`일 때만 턴마다 JSONL로 남기고 7일 뒤 지운다.
 
 - endpoint를 등록할 때 시험 호출로 지원 파라미터(effort·reasoning, JSON 출력 등)를 확인한다. 단계 설정의 effort는 provider별 파라미터로 바꿔 전달한다.
 - 조사 시점에 LangChain의 Agent Inbox, agent-chat-ui, executive-ai-assistant는 보관(archived) 상태다. 사람 승인 UI는 자체 웹앱에 만든다.

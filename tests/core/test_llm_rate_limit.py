@@ -226,6 +226,63 @@ def test_interactive_429_success_within_budget(tmp_path: Path) -> None:
         assert factory.timeouts[-1] == pytest.approx(6)
 
 
+def test_server_wait_retries_after_a_minute_and_excludes_it_from_deadline() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    replies: list[Exception | str] = [TooMany(), TooMany(), "ok"]
+    remaining: list[float | None] = []
+
+    def send(left: float | None) -> str:
+        remaining.append(left)
+        clock.now += 2  # 서버가 429를 주기까지 걸린 시간도 서버 대기다
+        value = replies.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    assert limiter.call(("config", "c"), 30, send, deadline=clock.now + 8, server_wait=True) == "ok"
+    # 429마다 (응답 2초 + 60초)를 막고, 마감은 그만큼 미뤄 매번 8초가 그대로 남는다.
+    assert remaining == pytest.approx([8, 8, 8])
+    assert limiter.server_delay() == pytest.approx(124)
+
+
+def test_server_wait_gives_up_after_five_retries() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    sent: list[float] = []
+
+    def blocked(_: float | None) -> str:
+        sent.append(clock.now)
+        raise TooMany("3")
+
+    with pytest.raises(RateLimited):
+        limiter.call(("config", "c"), None, blocked, deadline=clock.now + 8, server_wait=True)
+    assert sent == pytest.approx([0, 3, 6, 9, 12, 15])
+
+
+def test_server_wait_does_not_excuse_own_rpm_window() -> None:
+    clock = Clock()
+    limiter = clock.limiter()
+    key = ("config", "c")
+    limiter.call(key, 1, lambda _: "first")
+    with pytest.raises(RateLimited):
+        limiter.call(key, 1, lambda _: "must not send", deadline=clock.now + 8, server_wait=True)
+    assert limiter.server_delay() == 0
+
+
+def test_gateway_server_wait_keeps_model_timeout_budget(tmp_path: Path) -> None:
+    clock = Clock()
+    factory = Factory(clock, [TooMany(), AIMessage("ok")])
+    gw = gateway(tmp_path, clock, 5, factory)
+    with closing(open_store(tmp_path)) as store:
+        result = gw.invoke(
+            store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8, server_wait=True
+        )
+        assert result.status == "done"
+        assert factory.sent == pytest.approx([0, 60])
+        assert factory.timeouts[-1] == pytest.approx(8)
+
+
 def test_wait_stop_obeys_grace_without_sending_and_clears_status(tmp_path: Path) -> None:
     clock = Clock()
     limiter = clock.limiter()
@@ -254,6 +311,7 @@ def test_stop_withdrawal_continues_waiting() -> None:
     assert clock.now == 60
 
 
+@pytest.mark.timing
 def test_call_with_stop_propagates_progress_but_never_calls_owner_stop_in_helper(tmp_path: Path) -> None:
     owner = threading.get_ident()
     entered, request_stop, finished = threading.Event(), threading.Event(), threading.Event()
@@ -291,22 +349,48 @@ def test_call_with_stop_propagates_progress_but_never_calls_owner_stop_in_helper
 
 
 def test_atomic_concurrent_reservations() -> None:
-    limiter = RateLimiter(window=0.03)
+    workers = 12
+    window = 0.03
+    now = 0.0
+    waiting = 0
     key = ("config", "connection")
-    guard = threading.Lock()
+    phase = threading.Condition()
     sent: list[float] = []
 
-    def call(_: int) -> None:
+    def sleep(_: float) -> None:
+        nonlocal waiting
+        with phase:
+            tick = now
+            waiting += 1
+            phase.notify_all()
+            assert phase.wait_for(lambda: now != tick, timeout=5)
+
+    limiter = RateLimiter(window=window, clock=lambda: now, sleep=sleep)
+
+    def call() -> None:
         def send(remaining: float | None) -> None:
-            with guard:
-                sent.append(time.monotonic())
+            with phase:
+                sent.append(now)
+                phase.notify_all()
 
         limiter.call(key, 3, send)
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(call, range(12)))
+    def all_waiting_or_sent() -> bool:
+        return len(sent) + waiting == workers
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        calls = [pool.submit(call) for _ in range(workers)]
+        for wave in range(1, 5):
+            with phase:
+                # 보냈거나 대기에 들어간 호출을 모두 확인한 뒤 다음 창으로 간다.
+                assert phase.wait_for(all_waiting_or_sent, timeout=5)
+                assert len(sent) == 3 * wave
+                waiting = 0
+                now = wave * window
+                phase.notify_all()
+        for pending in calls:
+            pending.result()
     assert len(sent) == 12
-    # 보낸 시각은 예약 직후 스케줄링 오차가 있으므로 작은 여유만 둔다.
     assert all(sent[index + 3] - sent[index] >= 0.025 for index in range(9))
 
 

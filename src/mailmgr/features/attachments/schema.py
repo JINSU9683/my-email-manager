@@ -104,4 +104,26 @@ DROP TABLE previous_attachment_text;
 CREATE INDEX attachment_text_status ON attachment_text(status);
 """,
     ),
+    Migration(
+        namespace="attachments",
+        version=4,
+        sql="""
+CREATE TABLE doc_family (
+ id INTEGER PRIMARY KEY,
+ stem TEXT NOT NULL,
+ ext_group TEXT NOT NULL,
+ name TEXT NOT NULL
+);
+CREATE TABLE doc_version (
+ blob_hash TEXT PRIMARY KEY,
+ family_id INTEGER NOT NULL REFERENCES doc_family(id) ON DELETE CASCADE,
+ label TEXT NOT NULL,
+ ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+ first_mail_id INTEGER NOT NULL,
+ first_sent_at TEXT NOT NULL,
+ is_latest INTEGER NOT NULL CHECK (is_latest IN (0, 1))
+);
+CREATE INDEX doc_version_family ON doc_version(family_id, ordinal);
+""",
+    ),
 ]

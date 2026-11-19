@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.timing
 def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
     from mailmgr.core.outlook import OutlookSession, com_retry, outlook_running
     from mailmgr.features.ingestion.adapters.outlook_com import ComFolder, OutlookMailbox

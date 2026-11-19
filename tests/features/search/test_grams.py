@@ -50,6 +50,7 @@ def test_real_query_analysis_and_safe_phrase(query: str) -> None:
     assert KiwiTokenizer().gram_phrases(query) == ['{grams file_grams} : "절연 연저 저항"']
 
 
+@pytest.mark.slow
 def test_multiple_query_words_keep_separate_phrases_and_quote_safely() -> None:
     assert KiwiTokenizer().gram_phrases("절연저항 측정값") == [
         '{grams file_grams} : "절연 연저 저항"',
@@ -73,6 +74,7 @@ def test_multiple_query_words_keep_separate_phrases_and_quote_safely() -> None:
         conn.close()
 
 
+@pytest.mark.slow
 def test_body_compound_phrase_matches_embedded_term_but_not_accidental_grams(store: Store) -> None:
     with store.batch() as conn:
         add_mail(conn, 1, body="배전반절연저항 측정값")
@@ -174,6 +176,9 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
             ("search", 5),
             ("search", 6),
             ("search", 7),
+            ("search", 8),
+            ("search", 9),
+            ("search", 10),
         ]
         assert matches(store, 'grams : "절연 연저 저항"') == []
         fake.calls.clear()

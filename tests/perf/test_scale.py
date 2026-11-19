@@ -134,6 +134,7 @@ class Measurements:
             print(json.dumps(row, ensure_ascii=False), flush=True)
 
 
+@pytest.mark.timing
 def test_synthetic_scale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     count = int(os.environ.get("MAILMGR_SCALE_COUNT", "50000"))
     assert count > 0

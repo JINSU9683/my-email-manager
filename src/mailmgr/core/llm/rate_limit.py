@@ -19,6 +19,9 @@ from mailmgr.core.llm.runs import KeepsRuns
 
 WINDOW_SECONDS = 60.0
 POLL_SECONDS = 0.1
+# 서버 429를 기다리는 대화형 호출(질문 에이전트)의 재전송 상한과 Retry-After가 없을 때의 대기.
+SERVER_WAIT_RETRIES = 5
+SERVER_WAIT_SECONDS = 60.0
 
 
 class RateLimited(KeepsRuns, RuntimeError):
@@ -33,6 +36,29 @@ class TestStopped(RuntimeError):
 class RateStats:
     waited_seconds: float = 0.0
     http_429_count: int = 0
+
+
+class _StopCheck:
+    """요청 자리와 재전송 대기에 같은 멈춤 유예 규칙을 적용한다."""
+
+    def __init__(self, clock: Callable[[], float], cancelled: Callable[[], bool] | None = None) -> None:
+        self.clock, self.cancelled = clock, cancelled
+        self.since: float | None = None
+
+    def __call__(self) -> bool:
+        if self.cancelled is not None and self.cancelled():
+            raise TestStopped("연결 시험 중지")
+        abandoned = abandoned_call()
+        if abandoned is not None and abandoned.is_set():
+            raise JobInterrupted()
+        stop = job_stop_requested()
+        if stop is not None and stop():
+            self.since = self.clock() if self.since is None else self.since
+            if self.clock() - self.since >= STOP_GRACE_SECONDS:
+                raise JobInterrupted()
+            return True
+        self.since = None
+        return False
 
 
 @dataclass
@@ -94,23 +120,61 @@ class RateLimiter:
         self.clock, self.sleep, self.wall_clock, self.window = clock, sleep, wall_clock, window
         self._guard = RLock()
         self._windows: dict[tuple[str, str], _Window] = {}
+        # 서버 429 때문에 기다린 구간(겹치지 않게 합친 [시작, 끝]). 질문 실행 시간에서 뺀다.
+        self._server_spans: list[tuple[float, float]] = []
 
-    def _delay(self, state: _Window, rpm: int | None, now: float) -> float:
+    def wait(self, seconds: float) -> None:
+        """일시 실패 대기. 실제·가짜 시계 모두 같은 방식으로 재고 중단을 확인한다."""
+        end = self.clock() + seconds
+        stopped = _StopCheck(self.clock)
+        while True:
+            stopping = stopped()
+            remaining = end - self.clock()
+            if remaining <= 0 and not stopping:
+                return
+            self.sleep(min(POLL_SECONDS, remaining) if remaining > 0 else POLL_SECONDS)
+
+    def _window_delay(self, state: _Window, rpm: int | None, now: float) -> float:
         while state.sent and state.sent[0] <= now - self.window:
             state.sent.popleft()
         # 한도를 낮춘 직후에는 한 자리만 만료되어도 충분하지 않을 수 있다.
         slot = state.sent[-rpm] + self.window if rpm and len(state.sent) >= rpm else now
-        return max(0.0, slot - now, state.blocked_until - now)
+        return max(0.0, slot - now)
 
-    def _block(self, key: tuple[str, str], exc: Exception) -> None:
+    def _delay(self, state: _Window, rpm: int | None, now: float) -> float:
+        return max(self._window_delay(state, rpm, now), state.blocked_until - now)
+
+    def server_delay(self) -> float:
+        """지금까지 서버 429로 기다린 누적 초(진행 중인 구간은 지금까지만)."""
+        with self._guard:
+            now = self.clock()
+            return sum(max(0.0, min(end, now) - start) for start, end in self._server_spans if start < now)
+
+    def _add_server_span(self, start: float, end: float) -> None:
+        spans = [*self._server_spans, (start, end)]
+        spans.sort()
+        merged: list[tuple[float, float]] = []
+        for s, e in spans:
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        self._server_spans = merged
+
+    def _block(self, key: tuple[str, str], exc: Exception, *, sent_at: float | None = None) -> None:
         delay = retry_after(exc, self.wall_clock())
         with self._guard:
             state = self._windows.setdefault(key, _Window())
             now = self.clock()
             if delay is None:
-                # 429인데 창에 여유가 있어도 같은 요청을 즉시 반복하지 않는다.
-                delay = max(0.0, state.sent[0] + self.window - now) if state.sent else self.window
+                if sent_at is not None:
+                    delay = SERVER_WAIT_SECONDS
+                else:
+                    # 429인데 창에 여유가 있어도 같은 요청을 즉시 반복하지 않는다.
+                    delay = max(0.0, state.sent[0] + self.window - now) if state.sent else self.window
             state.blocked_until = max(state.blocked_until, now + delay)
+            if sent_at is not None:
+                self._add_server_span(sent_at, now + delay)
 
     def call[T](
         self,
@@ -122,26 +186,20 @@ class RateLimiter:
         stats: RateStats | None = None,
         notify: Callable[[float | None], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
+        server_wait: bool = False,
     ) -> T:
+        """server_wait이면 서버 429를 기다려 다시 보내고(최대 SERVER_WAIT_RETRIES번),
+        그동안 늘어난 서버 대기만큼 deadline을 뒤로 미룬다."""
         stats = stats if stats is not None else RateStats()
-        retries = 0
-        stopping_since: float | None = None
+        base_server = self.server_delay() if server_wait and deadline is not None else 0.0
 
-        def stopped() -> bool:
-            nonlocal stopping_since
-            if cancelled is not None and cancelled():
-                raise TestStopped("연결 시험 중지")
-            abandoned = abandoned_call()
-            if abandoned is not None and abandoned.is_set():
-                raise JobInterrupted()
-            stop = job_stop_requested()
-            if stop is not None and stop():
-                stopping_since = self.clock() if stopping_since is None else stopping_since
-                if self.clock() - stopping_since >= STOP_GRACE_SECONDS:
-                    raise JobInterrupted()
-                return True
-            stopping_since = None
-            return False
+        def limit() -> float | None:
+            if deadline is None:
+                return None
+            return deadline + (self.server_delay() - base_server) if server_wait else deadline
+
+        retries = 0
+        stopped = _StopCheck(self.clock, cancelled)
 
         def report(seconds: float | None) -> None:
             report_rate_wait(seconds)
@@ -156,7 +214,10 @@ class RateLimiter:
                         now = self.clock()
                         state = self._windows.setdefault(key, _Window())
                         delay = self._delay(state, rpm, now)
-                        if deadline is not None and (now >= deadline or now + delay >= deadline):
+                        end = limit()
+                        # 서버 대기는 마감을 미루므로 우리 창의 대기만 마감과 비교한다.
+                        own = self._window_delay(state, rpm, now) if server_wait else delay
+                        if end is not None and (now >= end or now + own >= end):
                             raise RateLimited("요청 한도")
                         if delay <= 0 and not stopping:
                             state.sent.append(now)
@@ -169,15 +230,18 @@ class RateLimiter:
                 # 다른 스레드가 기다리는 동안 중지됐으면 전송하지 않는다.
                 if stopped():
                     continue
-                remaining = max(0.0, deadline - self.clock()) if deadline is not None else None
+                end = limit()
+                remaining = max(0.0, end - self.clock()) if end is not None else None
+                sent_at = self.clock()
                 try:
                     return send(remaining)
                 except Exception as exc:
                     if http_status(exc) != 429:
                         raise
                     stats.http_429_count += 1
-                    self._block(key, exc)
-                    if deadline is not None and retries >= 1:
+                    waiting = server_wait and deadline is not None
+                    self._block(key, exc, sent_at=sent_at if waiting else None)
+                    if deadline is not None and retries >= (SERVER_WAIT_RETRIES if waiting else 1):
                         raise RateLimited("요청 한도") from None
                     retries += 1
         finally:

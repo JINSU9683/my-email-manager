@@ -48,6 +48,7 @@ def test_results_include_independent_ranks(store: Store) -> None:
     assert isinstance(hit["score"], float)
 
 
+@pytest.mark.timing
 def test_cancel_during_rewrite_returns_without_waiting(store: Store) -> None:
     started, release = threading.Event(), threading.Event()
 

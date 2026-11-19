@@ -3,7 +3,7 @@ type: Design
 title: 메일 Markdown
 description: 메일마다 만드는 OKF 문서(정규화층 메일 Markdown·첨부 텍스트 문서, AI층 메일 해석 문서)의 형식, 원본 파일 폴더, 탐색용 index.md 구조
 status: accepted
-last_updated: 2026-11-10
+last_updated: 2026-11-17
 ---
 
 # 메일 Markdown
@@ -16,6 +16,7 @@ last_updated: 2026-11-10
 | 첨부 텍스트 문서 `m-000123.a1.md` | 정규화층 | `AttachmentText` | `normalized` | ingestion |
 | 스레드 문서 `t-000045.md` | 정규화층 | `Thread` | `normalized` | ingestion |
 | 메일 해석 문서 `ai/mails/…/m-000123.md` | AI층 | `MailInterpretation` | `ai` | interpretation |
+| 스레드 카드 문서 `ai/threads/t-000045.md`(P3) | AI층 | `ThreadCard` | `ai` | interpretation |
 
 ## 대상
 
@@ -44,7 +45,10 @@ okf/
     2026-11.md                 # 그 달에 마지막 활동이 있는 스레드 목록
     t-000045.md                # 스레드 한 개의 메일 순서와 가지
   ai/
-    index.md                   # 메일 해석 문서 월별 목록으로 가는 링크
+    index.md                   # 메일 해석 문서 월별 목록과 스레드 카드 목록으로 가는 링크(한 작성기가 쓴다)
+    threads/
+      index.md                 # 스레드 카드 문서 목록(P3)
+      t-000045.md              # 스레드 카드 문서: 요약, 진행 상태와 근거, 메일별 한 줄 표, 항목과 근거 문장, 근거 메일 링크
     mails/
       2026-11/
         index.md               # 그 달의 메일 해석 문서 목록(요약 포함)
@@ -140,6 +144,15 @@ format_version: 2
 
 - 첨부 안의 제목(`#`)은 세 단계 낮춰 `#`(문서 제목) 아래에 오게 한다.
 - 같은 첨부가 여러 메일에 있으면 메일마다 문서가 생긴다(내용은 같다). 메일에서 따라 들어간 문서가 그 메일로 돌아오게 하려는 것이다.
+
+## 스레드 카드 문서 (AI층, P3)
+
+interpretation 모듈이 `okf/ai/threads/t-{번호:06d}.md`에 쓴다. 내용 규칙은 [적재 단계 구조화](ingest-structuring-design.md#문서와-이벤트)에 있다.
+
+- 담는 것: 요약, 진행 상태와 그 근거 문장(근거 메일 링크), 메일별 한 줄과 역할 표(메일 문서 링크), 결정·변경·결과·액션 아이템과 근거 문장. 카드 이후 새 메일이 있으면 그 수.
+- 정규화층 스레드 문서(`threads/t-*.md`)에는 카드 문서 링크 한 줄만 단다. 카드 글은 정규화층 문서에 넣지 않는다. 스레드 문서는 `thread.interpreted`를 구독해 링크를 맞춘다.
+- 카드가 지워졌거나 구성원이 모두 대상에서 빠진 스레드의 문서는 다음 해석 실행 끝의 정리(`prune`)에서 지운다. 문서가 없는 카드는 모델 호출 없이 다시 쓴다. 같은 입력이면 같은 문서와 같은 목록이 나온다.
+- 질문 에이전트의 문서 읽기(`okf_read`)는 이 폴더를 읽지 않는다.
 
 ## 메일 해석 문서 형식 (AI층)
 

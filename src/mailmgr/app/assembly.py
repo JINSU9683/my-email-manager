@@ -31,6 +31,7 @@ from mailmgr.core.llm import (
 )
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.attachments.adapters.office_com import ComOfficeReader, installed
+from mailmgr.features.attachments.lineage import LINEAGE, LineageJob
 from mailmgr.features.attachments.office import OFFICE, OFFICE_SETTING, OfficeJob
 from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
 from mailmgr.features.attachments.service import (
@@ -42,6 +43,7 @@ from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.read import MailReader
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 from mailmgr.features.interpretation.adapters.ollama import unload, unload_all
+from mailmgr.features.interpretation.okf import ThreadCardWriter
 from mailmgr.features.interpretation.recent import RECENT, RecentJob
 from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
 from mailmgr.features.interpretation.service import (
@@ -50,10 +52,12 @@ from mailmgr.features.interpretation.service import (
     FilesJob,
     MailsJob,
 )
+from mailmgr.features.interpretation.thread_cards import CARDS, ThreadCardsJob
 from mailmgr.features.qa.schema import QA_MIGRATIONS
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
+from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.schema import TRIAGE_MIGRATIONS
 from mailmgr.features.triage.service import (
     LLM_STAGE,
@@ -183,6 +187,11 @@ def interpretation_exists(conn: sqlite3.Connection, mid: int) -> bool:
     return (data_dir / f"okf/ai/mails/{row['date'][:7]}/m-{mid:06d}.md").is_file()
 
 
+def thread_card_exists(conn: sqlite3.Connection, thread_id: int) -> bool:
+    data_dir = Path(conn.execute("PRAGMA database_list").fetchone()["file"]).parent
+    return ThreadCardWriter(conn, data_dir / "okf", current_state).exists(thread_id)
+
+
 def release_model(conn: sqlite3.Connection, stage: str, config: ConfigStore | None = None) -> None:
     """단계의 모델이 로컬 Ollama에 있으면 GPU에서 내린다(`keep_alive: 0`)."""
     st = load_stage(config or default_config_store(), stage)
@@ -269,6 +278,7 @@ def handlers(
             config=store.config,
         ),
         EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1),
+        LINEAGE: LineageJob(current_state),
         OFFICE: OfficeJob(
             store.blobs,
             current_state,
@@ -294,6 +304,15 @@ def handlers(
             acquire_model=acquire_ollama,
             batch_size=1,
         ),
+        CARDS: ThreadCardsJob(
+            settings.data_dir / "okf",
+            current_state,
+            llm,
+            release_checked,
+            owners=lambda conn: owner_identity(conn, store.config).addresses,
+            acquire=acquire_ollama,
+            acquire_model=acquire_ollama,
+        ),
         RECENT: RecentJob(
             store.blobs,
             settings.data_dir / "okf",
@@ -304,12 +323,14 @@ def handlers(
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,
+            owners=lambda conn: owner_identity(conn, store.config).addresses,
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",
             triage_state=current_state,
             blob_text=okf_blob_text,
             interpretation_exists=interpretation_exists,
+            thread_card_exists=thread_card_exists,
             batch_size=1,
         ),
         INDEX: IndexJob(embedding, current_state, pin_embedding, lease, batch_size=1),

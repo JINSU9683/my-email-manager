@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
@@ -31,7 +33,7 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
-from mailmgr.core.llm.config import GEMINI_BASE_URL
+from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL
 
 SEARCH_WARMUP_WAIT_S = 120
 
@@ -46,15 +48,43 @@ def main(argv: list[str] | None = None) -> None:
     run = sub.add_parser("run", help="정기 수집·야간 처리·지금 동기화")
     run.add_argument("kind", choices=["hourly", "nightly", "sync"])
     run.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    search = sub.add_parser("search", help="검색 품질 평가").add_subparsers(dest="search_cmd", required=True)
+    search_eval = search.add_parser("eval", help="평가 세트로 검색 지표 측정")
+    search_eval.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    search_eval.add_argument("--import-sample", type=Path, help="검색 평가 세트를 가져올 샘플 배포본")
+    search_eval.add_argument(
+        "--qa-file", type=Path, action="append", help="QA 문항 JSON 파일(여러 번 지정 가능)"
+    )
+    search_eval.add_argument("--mode", choices=["hybrid", "keyword", "vector"], default="hybrid")
+    search_eval.add_argument("--rewrite", action="store_true", help="질의 변환 사용")
+    search_eval.add_argument("--rerank", action="store_true", help="리랭커 사용")
+    search_eval.add_argument("--json", type=Path, help="숫자와 문항별 결과를 저장할 JSON 파일")
+    search_eval.add_argument("--config-dir", type=Path, help="설정 폴더")
     qa = sub.add_parser("qa", help="질문 답변 평가").add_subparsers(dest="qa_cmd", required=True)
     evaluate = qa.add_parser("eval", help="평가 세트로 답변 품질 측정")
     evaluate.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    evaluate.add_argument("--qa-file", type=Path, help="QA 문항 JSON 파일(생략하면 검색 평가 세트)")
+    evaluate.add_argument(
+        "--qa-file", type=Path, action="append", default=[], help="QA 문항 JSON 파일(생략하면 검색 평가 세트)"
+    )
     evaluate.add_argument("--followups", type=Path, help="이어 묻기 문항 JSON 파일")
     evaluate.add_argument("--sample", type=int, help="유형별 균등 표본 수")
     evaluate.add_argument("--seed", type=int, default=1, help="표본 추출 시드(기본 1)")
+    evaluate.add_argument("--repeat", type=int, default=1, help="같은 문항 반복 횟수(기본 1)")
     evaluate.add_argument("--report", type=Path, help="질문·답변을 담는 JSONL 보고서")
     evaluate.add_argument("--resume", action="store_true", help="보고서에 있는 문항 건너뛰기")
+    evaluate.add_argument(
+        "--judge",
+        choices=["local", "external"],
+        default="local",
+        help="채점 방식: local(평소, qa_eval_judge) 또는 external(중요한 측정, Codex CLI·대체 Claude Code)",
+    )
+    evaluate.add_argument(
+        "--rejudge",
+        type=Path,
+        action="append",
+        default=[],
+        help="답을 다시 받지 않고 지금 채점으로 다시 채점할 보고서(여러 번 지정 가능, 결과 *.rejudged.jsonl)",
+    )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
@@ -67,7 +97,7 @@ def main(argv: list[str] | None = None) -> None:
     test.add_argument("--kind", choices=[k.value for k in EndpointKind], required=True)
     test.add_argument(
         "--base-url",
-        help="endpoint 주소. codex_exec는 실행 파일 이름(기본 codex), gemini는 생략하면 기본 주소",
+        help="endpoint 주소. codex_exec·claude_cli는 실행 파일 이름(기본 codex·claude), gemini는 생략 가능",
     )
     test.add_argument("--model", required=True)
     key = test.add_mutually_exclusive_group()
@@ -94,6 +124,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(remaining)
     if common_args.config_dir:
         os.environ["MAILMGR_CONFIG_DIR"] = str(common_args.config_dir.resolve())
+
+    if args.command == "search":
+        code = _search_eval(args)
+        if code:
+            sys.exit(code)
+        return
 
     if args.command == "qa":
         code = _qa_eval(args)
@@ -139,11 +175,236 @@ def main(argv: list[str] | None = None) -> None:
         uvicorn.run(create_app(settings), host=BIND_HOST, port=settings.port, log_level="info")
 
 
-def _qa_eval(args: argparse.Namespace) -> int:
+def _search_eval(args: argparse.Namespace) -> int:
+    import json
     from contextlib import ExitStack
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import build_judge, build_runner
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa.evaluation import load_qa_file
+    from mailmgr.features.search.evaluation import import_sample_questions, run_evaluation
+
+    if args.import_sample is not None and args.qa_file:
+        print("--import-sample과 --qa-file은 함께 쓸 수 없습니다", file=sys.stderr)
+        return 1
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            questions = None
+            if args.import_sample:
+                with store.batch() as conn:
+                    import_sample_questions(conn, args.import_sample)
+            elif args.qa_file:
+                questions = [
+                    (q.id, q.type, q.turns[0].question, q.turns[0].answer_mail_ids)
+                    for path in args.qa_file
+                    for q in load_qa_file(path, store.writer)
+                    if q.type != "followup"
+                ]
+                if not questions or len({q[0] for q in questions}) != len(questions):
+                    raise ValueError("평가 문항이 비었거나 번호가 중복됩니다")
+            runtime = SearchRuntime(settings)
+            cleanup.callback(runtime.close)
+            runtime.start_warmup()
+            deadline = time.monotonic() + SEARCH_WARMUP_WAIT_S
+            while not runtime.embedding.query_ready and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if args.mode != "keyword" and not runtime.embedding.query_ready:
+                print("의미 검색 모델이 준비되지 않아 평가를 중지했습니다", file=sys.stderr)
+                return 1
+            with store.batch() as conn:
+                result = run_evaluation(
+                    conn,
+                    runtime.service(conn),
+                    mode=args.mode,
+                    rewrite=args.rewrite,
+                    rerank=args.rerank,
+                    questions=questions,
+                )
+            # 설정 요약·시각·임의 문자열을 내보내지 않고 지표와 문항 번호만 고른다.
+            numbers = {
+                key: result[key]
+                for key in (
+                    "count",
+                    "recall_at_10",
+                    "mrr",
+                    "all_recall_at_10",
+                    "coverage_at_10",
+                    "by_type",
+                    "multi",
+                    "cross_thread",
+                    "timings",
+                )
+            }
+            if args.json:
+                args.json.parent.mkdir(parents=True, exist_ok=True)
+                args.json.write_text(
+                    json.dumps(
+                        {**numbers, "per_question": result["per_question"]}, ensure_ascii=False, indent=2
+                    ),
+                    encoding="utf-8",
+                )
+            print(json.dumps(numbers, ensure_ascii=False))
+            return 0
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("검색 평가를 중지했습니다", file=sys.stderr)
+        return 130
+    except Exception:
+        print("검색 평가에 실패했습니다. 문항·결과 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
+
+
+def _percentage(value: float | None) -> str:
+    return "해당 없음" if value is None else f"{value:.1%}"
+
+
+def _print_summary(result: dict[str, Any]) -> None:
+    print(
+        f"평가 {result['questions']}문항 · "
+        f"출처 정확도 {_percentage(result['citation_accuracy'])} · "
+        f"모름 비율 {_percentage(result['unknown_rate'])} · "
+        f"평균 시간 {result['avg_seconds']:.2f}초"
+    )
+    judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
+    print(
+        f"판정 정확 {_percentage(result['judged_accuracy'])}{judge_failed} · "
+        f"채점 {result.get('settings', {}).get('judge', 'local')} · "
+        f"대체 채점 {result.get('judge_backup', 0)}문항 · "
+        f"답변 정확 {_percentage(result['answer_accuracy'])} · "
+        f"모름 정확 {_percentage(result['unknown_accuracy'])} · "
+        f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
+        f"다시 검색 초과 {result['research_over_two']}건"
+    )
+    if result.get("summary_questions"):
+        print(
+            f"요약·정리 합격 {result['summary_passed']}/{result['summary_scored']}문항 · "
+            f"요점 포함률 {_percentage(result['summary_coverage'])} · "
+            f"필수 요점 포함률 {_percentage(result['summary_required_coverage'])} · "
+            f"틀린 요점 {result['summary_wrong_points']}개 · "
+            f"요점 출처 일치 {_percentage(result['summary_citation_accuracy'])} · "
+            f"선택 요점 포함률 {_percentage(result['summary_optional_coverage'])}"
+        )
+        for kind, group in result["by_type"].items():
+            if group.get("summary_questions"):
+                print(f"유형 {kind} · 합격 {group['summary_passed']}/{group['summary_scored']}문항")
+    print(
+        f"최대 시간 {result['max_seconds']:.2f}초 · "
+        f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
+        f"실패 {result['failed']}문항"
+    )
+    print(
+        f"토큰 입력 {result['input_tokens']:,} · "
+        f"캐시 입력 {result['cached_input_tokens']:,} · "
+        f"출력 {result['output_tokens']:,}"
+    )
+
+
+def _print_aggregate(combined: dict[str, Any]) -> None:
+    runs = combined["runs"]
+    for key, label in (
+        ("judged_correct", "판정 정확"),
+        ("answer_correct", "답변 정확"),
+        ("citation_correct", "출처 정확"),
+        ("unknown", "모름"),
+        ("failed", "실패"),
+    ):
+        value = combined[key]
+        print(f"{runs}회 평균 {label} {value['mean']:.2f}문항 (최소 {value['min']}, 최대 {value['max']})")
+    if "summary_passed" in combined:
+        passed = combined["summary_passed"]
+        print(
+            f"{runs}회 평균 요약·정리 합격 {passed['mean']:.2f}문항 "
+            f"(최소 {passed['min']}, 최대 {passed['max']}) · "
+            f"틀린 요점 합 {combined['summary_wrong_points']}개"
+        )
+        for key, label in (
+            ("summary_coverage", "요점 포함률"),
+            ("summary_required_coverage", "필수 요점 포함률"),
+            ("summary_optional_coverage", "선택 요점 포함률"),
+            ("summary_citation_accuracy", "요점 출처 일치"),
+        ):
+            values = combined[key]
+            description = (
+                f"{values['mean']:.1%} (최소 {values['min']:.1%}, 최대 {values['max']:.1%})"
+                if values
+                else "해당 없음"
+            )
+            print(f"{runs}회 평균 {label} {description}")
+    for kind, group in combined["by_type"].items():
+        if "summary_passed" in group:
+            value = group["summary_passed"]
+            label = f"합격 평균 {value['mean']:.2f}문항"
+        else:
+            value = group["judged_correct"]
+            label = f"판정 정확 평균 {value['mean']:.2f}/{group['count']}문항"
+        print(f"유형 {kind} · {label} (최소 {value['min']}, 최대 {value['max']})")
+
+
+def _qa_rejudge(args: argparse.Namespace) -> int:
+    """답을 다시 받지 않고 보고서만 지금 채점 단계로 다시 채점한다. 저장하지 않는다."""
+    from contextlib import ExitStack
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.qa import build_judge
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa import evaluation
+
+    if args.resume or args.report or args.sample is not None or args.repeat != 1:
+        print("--rejudge는 --qa-file·--followups와만 함께 쓸 수 있습니다", file=sys.stderr)
+        return 1
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            questions: list[evaluation.Question] = []
+            if args.qa_file or args.followups:
+                conn = store.reader()
+                try:
+                    questions = evaluation.load_questions(conn, args.qa_file, args.followups)
+                finally:
+                    conn.close()
+            judge = build_judge(settings.data_dir, store.config, mode=args.judge)
+            results = []
+            for report in args.rejudge:
+                out, result = evaluation.rejudge_report(report, judge, questions)
+                results.append(result)
+                print(f"다시 채점: {out}")
+                _print_summary(result)
+            if len(results) > 1:
+                _print_aggregate(evaluation.aggregate(results))
+            return 0
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("다시 채점을 중지했습니다. 끝난 줄은 *.rejudged.jsonl에 남아 있습니다", file=sys.stderr)
+        return 130
+    except Exception:
+        print("다시 채점에 실패했습니다. 보고서·문항 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
+
+
+def _qa_eval(args: argparse.Namespace) -> int:
+    from contextlib import ExitStack
+
+    if args.rejudge:
+        return _qa_rejudge(args)
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.qa import build_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -154,6 +415,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
         return 1
     if args.sample is not None and args.sample < 1:
         print("평가 표본 수는 1 이상이어야 합니다", file=sys.stderr)
+        return 1
+    if args.repeat < 1:
+        print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
         return 1
     settings = Settings.from_env()
     if args.data_dir:
@@ -168,8 +432,21 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 questions = evaluation.load_questions(conn, args.qa_file, args.followups)
             finally:
                 conn.close()
+            questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
-            cleanup.callback(runtime.close)
+            runtime_closed = False
+
+            def close_runtime() -> None:
+                nonlocal runtime_closed
+                if not runtime_closed:
+                    runtime_closed = True
+                    runtime.close()
+
+            def before_judge() -> None:
+                close_runtime()
+                release_qa_models(store)
+
+            cleanup.callback(close_runtime)
             # 서버처럼 검색 모델을 미리 불러 둔다. 그러지 않으면 문항마다 의미 검색 준비를
             # 기다리다 키워드 검색만으로 답해 측정값이 실제 사용과 달라진다.
             runtime.start_warmup()
@@ -180,49 +457,71 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
+            results = []
+            judge = build_judge(settings.data_dir, store.config, runtime.lease, mode=args.judge)
+            batches: list[evaluation.AnswerBatch] = []
+
+            def save_result(result: dict[str, Any], index: int) -> None:
+                result.setdefault("settings", {}).update(
+                    sample=args.sample,
+                    seed=args.seed,
+                    repeat={"index": index, "of": args.repeat},
+                    judge=args.judge,
+                )
+                with store.batch() as write:
+                    persistence.save_eval(write, result)
+                results.append(result)
+                _print_summary(result)
+
             try:
                 with runner.reserve_evaluation():
-                    result = evaluation.evaluate(
-                        questions,
-                        runner.run_once,
-                        sample=args.sample,
-                        seed=args.seed,
-                        report=args.report,
-                        resume=args.resume,
-                        judge=build_judge(settings.data_dir, store.config, runtime.lease),
-                    )
+                    if args.repeat == 1:
+                        result = evaluation.evaluate(
+                            questions,
+                            runner.run_once,
+                            seed=args.seed,
+                            report=args.report,
+                            resume=args.resume,
+                            judge=judge,
+                            before_judge=before_judge,
+                        )
+                        save_result(result, 1)
+                    else:
+                        for index in range(1, args.repeat + 1):
+                            report = args.report
+                            if report is not None:
+                                report = report.with_name(f"{report.stem}.r{index}{report.suffix}")
+                            batches.append(
+                                evaluation.answer_all(
+                                    questions,
+                                    runner.run_once,
+                                    seed=args.seed,
+                                    report=report,
+                                    resume=args.resume,
+                                )
+                            )
+                        before_judge()
+                        for index, batch in enumerate(batches, 1):
+                            evaluation.judge_pending_rows(batch, judge)
+                            save_result(evaluation.finish(batch), index)
             except KeyboardInterrupt:
                 runner.stop_evaluation()
+                # 채점이 필요 없는 완료 실행은 이전처럼 중지 후에도 저장한다.
+                for index, batch in enumerate(batches, 1):
+                    if index > len(results) and not any(
+                        row["score"].get("judge_pending") for row in batch.rows.values()
+                    ):
+                        save_result(evaluation.finish(batch), index)
                 print("답변 평가를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr)
                 return 130
-            with store.batch() as write:
-                persistence.save_eval(write, result)
-
-            def percentage(value: float | None) -> str:
-                return "해당 없음" if value is None else f"{value:.1%}"
-
-            print(
-                f"평가 {result['questions']}문항 · 출처 정확도 {percentage(result['citation_accuracy'])} · "
-                f"모름 비율 {percentage(result['unknown_rate'])} · 평균 시간 {result['avg_seconds']:.2f}초"
-            )
-            judge_failed = f" (판정 실패 {result['judge_failed']}건)" if result["judge_failed"] else ""
-            print(
-                f"판정 정확 {percentage(result['judged_accuracy'])}{judge_failed} · "
-                f"답변 정확 {percentage(result['answer_accuracy'])} · "
-                f"모름 정확 {percentage(result['unknown_accuracy'])} · "
-                f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
-                f"다시 검색 초과 {result['research_over_two']}건"
-            )
-            print(
-                f"최대 시간 {result['max_seconds']:.2f}초 · "
-                f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
-                f"실패 {result['failed']}문항"
-            )
-            print(
-                f"토큰 입력 {result['input_tokens']:,} · 캐시 입력 {result['cached_input_tokens']:,} · "
-                f"출력 {result['output_tokens']:,}"
-            )
-            return 1 if result["failed"] else 0
+            if args.repeat > 1:
+                combined = evaluation.aggregate(results)
+                if args.report is not None:
+                    args.report.with_name(f"{args.report.stem}.repeat.json").write_text(
+                        json.dumps(combined, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    )
+                _print_aggregate(combined)
+            return 1 if any(result["failed"] for result in results) else 0
     except AlreadyRunningError:
         print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
         return 1
@@ -248,7 +547,7 @@ def _llm(args: argparse.Namespace) -> int:
     if args.base_url is None and args.kind == EndpointKind.GEMINI:
         # 대화 호출은 공식 Google API로 가고 이 주소는 모델 목록 조회에만 쓴다.
         args.base_url = GEMINI_BASE_URL
-    if args.base_url is None and args.kind != EndpointKind.CODEX_EXEC:
+    if args.base_url is None and args.kind not in CLI_KINDS:
         print("--base-url이 필요하다", file=sys.stderr)
         return 1
     cred_name = args.credential
@@ -263,7 +562,7 @@ def _llm(args: argparse.Namespace) -> int:
     ep = Endpoint(
         name=cred_name or "test",
         kind=EndpointKind(args.kind),
-        base_url=args.base_url or "codex",
+        base_url=args.base_url or ("claude" if args.kind == EndpointKind.CLAUDE_CLI else "codex"),
         allowed=frozenset({DataClass.PUBLIC}),
         credential_name=cred_name,
     )

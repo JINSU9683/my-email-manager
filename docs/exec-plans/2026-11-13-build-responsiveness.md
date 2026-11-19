@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 적재 중 멈춤·요청 응답 시간 개선
 description: 스트레스 시험에서 나온 응답 불능·느린 멈춤·재시작 실패·GPU 추정 문제 수정
-status: in-progress
+status: completed
 ---
 
 # 적재 중 멈춤·요청 응답 시간 개선

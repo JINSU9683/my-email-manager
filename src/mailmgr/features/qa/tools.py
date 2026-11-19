@@ -5,23 +5,44 @@ import base64
 import json
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from typing import Any
 
 from langchain_core.messages import HumanMessage
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
+from mailmgr.core.markdown.excerpt import find_excerpt, source_line
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
-from mailmgr.features.qa.ports import Deps, EvidenceResult, MailQuery, MailRow
+from mailmgr.features.qa.ports import (
+    AttachmentMatches,
+    CardItem,
+    Deps,
+    EvidenceResult,
+    MailQuery,
+    MailRow,
+    RelatedThread,
+    ThreadStatus,
+)
 from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
+from mailmgr.features.qa.versions import version_text as _version
 
 TOOL_RESULT_CHARS = 3000
 SUMMARY_CHARS = 100  # 스레드 상태의 안내용 요약 길이
+CARD_ROLES = {
+    "request": "요청",
+    "answer": "답",
+    "decision": "결정",
+    "report": "보고",
+    "ack": "확인",
+    "notice": "알림",
+    "forward": "전달",
+}
+CARD_ITEM_LABELS = {"decision": "결정", "change": "변경", "result": "결과", "action": "요청"}
 MAX_PARTICIPANTS = 10
 GREP_LINES = 20
 IMAGE_STAGE = "qa_image"
@@ -141,7 +162,8 @@ MAIN_TOOLS = (
     ),
     _spec(
         "find_attachment",
-        "파일 이름 일부로 그 파일(같은 내용 포함)이 첨부된 메일을 보낸 순서로 찾는다",
+        "파일 이름 일부로 그 파일(같은 내용 포함)이 첨부된 메일을 보낸 순서로 찾는다. "
+        "같은 파일끼리 묶고 판을 함께 보인다",
         {
             "name": {"type": "string", "minLength": 1, "maxLength": 200},
             "order": {"type": "string", "enum": ["oldest", "newest"], "default": "oldest"},
@@ -284,6 +306,25 @@ def _summary(text: str | None) -> str:
     return " ".join((text or "").split())[:SUMMARY_CHARS]
 
 
+def _thread_heading(thread: RelatedThread, number: int) -> str:
+    return (
+        f"- {thread.subject[:200]} | 기간 {_period(thread.first_date, thread.last.date)}"
+        f" | {thread.count}통 | 마지막 [{number}]"
+    )
+
+
+def _card_guidance(summary: str | None) -> str:
+    return f" 카드 요약(안내용): {text}" if (text := _summary(summary)) else ""
+
+
+@dataclass(frozen=True)
+class _VerifiedCardItem:
+    row: MailRow
+    body: str
+    quote: str
+    display: str
+
+
 class Executor:
     def __init__(self, deps: Deps, ledger: Ledger, budget: Budget, check_cancel: Callable[[], None]) -> None:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
@@ -295,8 +336,36 @@ class Executor:
     def _fits(self, text: str) -> bool:
         return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
 
+    def _card_items(self, status: ThreadStatus) -> list[_VerifiedCardItem]:
+        if status.card is None:
+            return []
+        by_mail: dict[int, list[CardItem]] = {}
+        for item in status.card.items:
+            by_mail.setdefault(item.mail_id, []).append(item)
+        verified = []
+        for member in status.members:  # 오래된 메일의 항목부터 덜어낼 수 있게 모은다.
+            items = by_mail.get(member.row.mail_id)
+            if not items:
+                continue
+            self.check_cancel()
+            mail = self.deps.read.mail_text(member.row.mail_id)
+            if mail is None:
+                continue
+            body = mail.body if mail.new_body is None else mail.new_body
+            for item in items:
+                label = CARD_ITEM_LABELS.get(item.kind)
+                quote = item.quote if find_excerpt(body, item.quote) else source_line(body, item.quote)
+                if not label or quote is None:
+                    continue
+                details = [f"담당 {_summary(item.owner)}"] if item.owner else []
+                if item.due:
+                    details.append(f"기한 {_summary(item.due)}")
+                guidance = f" ({', '.join([*details, '안내용'])})" if details else ""
+                display = f'{label}(안내용): {" ".join(item.text.split())[:120]} — 원문: "{quote}"{guidance}'
+                verified.append(_VerifiedCardItem(mail.row, body, quote, display))
+        return verified
+
     def _thread_status(self, mail_id: int) -> str:
-        """① 이 스레드와 ② 관련 스레드. 넘치면 요약 → 가운데 메일 → 뒤쪽 관련 스레드 순으로 뺀다."""
         self.ledger.record_search(dict(tool="thread_status", mail_id=mail_id))
         status = self.deps.read.thread_status(mail_id)
         if status is None or not status.members:
@@ -309,7 +378,6 @@ class Executor:
             mail_ids=[r.mail_id for r in rows],
             label="스레드",
         )
-        numbers = {r.mail_id: self.ledger.add_meta(r.mail_id, row_header(r)) for r in rows}
         people = list(status.participants)
         shown_people = ", ".join(people[:MAX_PARTICIPANTS]) + (
             f" 외 {len(people) - MAX_PARTICIPANTS}명" if len(people) > MAX_PARTICIPANTS else ""
@@ -318,53 +386,113 @@ class Executor:
             f"스레드 [{q}]: {rows[0].subject[:300]} | 참여: {shown_people or '없음'}"
             f" | 기간 {_period(rows[0].date, rows[-1].date)} | {len(rows)}통"
         )
-        members: list[tuple[str, str]] = []
-        for i, member in enumerate(status.members):
-            row = member.row
-            line = (
-                ("마지막 " if i == len(rows) - 1 else "")
-                + f"[{numbers[row.mail_id]}] "
-                + json.dumps(row_header(row), ensure_ascii=False)
-            )
-            parent = member.parent_mail_id
-            if parent is not None and parent in numbers and (i == 0 or rows[i - 1].mail_id != parent):
-                line += f" (회신 대상 [{numbers[parent]}])"
-            members.append((line, _summary(row.summary)))
-        related: list[tuple[str, str]] = []
-        for thread in status.related:
-            last = thread.last
-            n = self.ledger.add_meta(last.mail_id, row_header(last))
-            sender = last.sender_name or last.sender_address or ""
-            related.append(
-                (
-                    f"- {thread.subject[:200]} | 기간 {_period(thread.first_date, last.date)}"
-                    f" | {thread.count}통"
-                    f" | 마지막 [{n}] {_day(last.date)} {sender[:100]}",
-                    _summary(last.summary),
+        card = status.card
+        card_line = ""
+        guidance = {}
+        if card is not None:
+            card_line = f"카드 요약(안내용): {' '.join(card.summary.split())[:200]}"
+            if card.stale:
+                card_line += f" · 카드 이후 새 메일 {card.stale}통 — 원문으로 확인"
+            guidance = {mid: (line, role) for mid, line, role in card.lines if line.strip()}
+        items = self._card_items(status)
+        related = list(status.related)
+        related_count = len(related)
+        tid = rows[0].thread_id
+        if card is not None and tid is not None:
+            related.extend(
+                self.deps.search.similar_threads(
+                    tid,
+                    exclude=tuple(t.thread_id for t in related),
+                    limit=2,
                 )
             )
 
-        def render(summaries: bool, keep: list[int], related_count: int) -> str:
+        summaries = True
+        keep = list(range(len(rows)))
+        keep_related = len(related)
+        omit_items = 0
+        start = q + 1
+
+        def render() -> str:
             lines = [title]
+            if card_line:
+                lines.append(card_line)
+            numbers = {rows[index].mail_id: n for n, index in enumerate(keep, start)}
             for position, index in enumerate(keep):
                 if position and index != keep[position - 1] + 1:
                     lines.append(f"외 {index - keep[position - 1] - 1}통")
-                line, summary = members[index]
-                lines.append(line + (f" 요약(안내용): {summary}" if summaries and summary else ""))
+                member = status.members[index]
+                row = member.row
+                line = (
+                    ("마지막 " if index == len(rows) - 1 else "")
+                    + f"[{numbers[row.mail_id]}] "
+                    + json.dumps(row_header(row), ensure_ascii=False)
+                )
+                parent = member.parent_mail_id
+                if (
+                    parent is not None
+                    and parent in numbers
+                    and (index == 0 or rows[index - 1].mail_id != parent)
+                ):
+                    line += f" (회신 대상 [{numbers[parent]}])"
+                if summaries and row.mail_id in guidance:
+                    brief, role = guidance[row.mail_id]
+                    role_label = f" · {CARD_ROLES[role]}" if role in CARD_ROLES else ""
+                    line += f"{role_label} · 한 줄(안내용): {_summary(brief)}"
+                elif summaries and (summary := _summary(row.summary)):
+                    line += f" 요약(안내용): {summary}"
+                lines.append(line)
+            if items:
+                lines.append("항목:")
+                lines.extend(
+                    f"[{n}] {item.display}" for n, item in enumerate(items[omit_items:], start + len(keep))
+                )
+                if omit_items:
+                    lines.append(f"항목 외 {omit_items}개")
             lines.append("관련 스레드:" if related else "관련 스레드 없음")
-            for line, summary in related[:related_count]:
-                lines.append(line + (f" 요약(안내용): {summary}" if summaries and summary else ""))
+            for i, thread in enumerate(related[:keep_related]):
+                n = start + len(keep) + len(items) - omit_items + i
+                last = thread.last
+                sender = last.sender_name or last.sender_address or ""
+                line = f"{_thread_heading(thread, n)} {_day(last.date)} {sender[:100]}"
+                if summaries and (summary := _summary(last.summary)):
+                    line += f" 요약(안내용): {summary}"
+                if card is not None:
+                    line += f" (메일 번호 {last.mail_id})"
+                if i >= related_count:
+                    line += " · 내용이 비슷함(다른 건일 수 있음)" + _card_guidance(thread.card_summary)
+                lines.append(line)
             return "\n".join(lines)
 
-        everything = list(range(len(members)))
-        ends = everything if len(members) <= 5 else [0, 1, *everything[-3:]]
-        attempts = [(True, everything, len(related)), (False, everything, len(related))]
-        attempts += [(False, ends, count) for count in range(len(related), -1, -1)]
-        for summaries, keep, count in attempts:
-            text = render(summaries, keep, count)
-            if self._fits(text):
-                return bounded(text)
-        return bounded(render(False, ends, 0))
+        # 근거 번호는 남길 줄부터 정한 뒤 화면과 장부에 같은 순서로 붙인다.
+        text = render()
+        if not self._fits(text):
+            summaries = False
+            text = render()
+        if keep_related > related_count and not self._fits(text):
+            keep_related = related_count
+            text = render()
+        if len(rows) > 5 and not self._fits(text):
+            keep = [0, 1, *keep[-3:]]
+            text = render()
+        while omit_items < len(items) and not self._fits(text):
+            omit_items += 1
+            text = render()
+        while keep_related and not self._fits(text):
+            keep_related -= 1
+            text = render()
+        # 비정상적으로 긴 머리글도 줄 전체가 들어갈 때만 장부에 올린다.
+        while keep and not self._fits(text):
+            keep.pop(0)
+            text = render()
+        for index in keep:
+            row = rows[index]
+            self.ledger.add_meta(row.mail_id, row_header(row))
+        for item in items[omit_items:]:
+            self.ledger.add_passage(item.row.mail_id, item.body, item.quote, header=row_header(item.row))
+        for thread in related[:keep_related]:
+            self.ledger.add_meta(thread.last.mail_id, row_header(thread.last))
+        return bounded(text)
 
     def _grep(self, text: str, mail_ids: list[int] | None) -> tuple[str, int]:
         self.ledger.record_search(dict(tool="grep_mail", text=text, mail_ids=mail_ids))
@@ -419,6 +547,16 @@ class Executor:
         lines = []
         for n in result.evidence:
             e = self.ledger.get(n)
+            if e.kind == "query":
+                lines.append(f"조회 조건 [{n}]: {e.label}")
+                files = e.conditions.get("files", [])
+                for file in files if isinstance(files, list) else []:
+                    lines.append(
+                        f"첨부: {file['name']} 판 {file['ordinal']}/{file['total']}"
+                        + (" 최신판" if file["is_latest"] else "")
+                        + f" 처음 메일 {file['first_mail_id']}"
+                    )
+                continue
             lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
         for n in result.images:
             image = self.ledger.image(n)
@@ -457,6 +595,52 @@ class Executor:
                 return bounded(text)
             lines.pop()
         return bounded(prefix + f"외 {len(rows)}통")
+
+    def _attachment_rows(self, attached: AttachmentMatches, query_number: int) -> str:
+        """파일 순서는 지키고 다른 판 → 재첨부 번호 → 뒤쪽 파일 순으로 줄인다."""
+        numbers: dict[tuple[int, str | None], int] = {}
+
+        def number(row: MailRow) -> int:
+            # 최초 실림은 발신일, 기존 목록은 수신일을 쓰므로 같은 메일도 날짜가 다를 수 있다.
+            key = (row.mail_id, row.date)
+            if key not in numbers:
+                numbers[key] = self.ledger.add_meta(row.mail_id, row_header(row))
+            return numbers[key]
+
+        def first(row: MailRow) -> str:
+            sender = row.sender_name or row.sender_address or "?"
+            return f"[{number(row)}] (메일 {row.mail_id}·{_day(row.date)}·{sender})"
+
+        headers: list[str] = []
+        repeats: list[list[str]] = []
+        others: list[list[str]] = []
+        omitted = 0
+        for file in attached.files:
+            similar = " (비슷한 이름)" if attached.match == "similar" else ""
+            headers.append(f"첨부: {file.name}{_version(file.version)}{similar} 처음 {first(file.first)}")
+            repeats.append([f"[{number(r)}]" for r in file.mails if r.mail_id != file.first.mail_id])
+            others.append([f"다른 판: {v.name}{_version(v)} 처음 {first(v.first)}" for v in file.others[:5]])
+            omitted += max(0, len(file.others) - 5)
+
+        def render() -> str:
+            blocks = []
+            for head, again, versions in zip(headers, repeats, others, strict=True):
+                blocks.append(head + (" 다시 실림 " + ", ".join(again) if again else ""))
+                blocks.extend(versions)
+            remainder = f"\n외 {omitted}개" if omitted else ""
+            return f"조회 조건 [{query_number}], {len(attached.mails)}통\n" + "\n".join(blocks) + remainder
+
+        for optional in (others, repeats):
+            for lines in reversed(optional):
+                while lines and not self._fits(render()):
+                    lines.pop()
+                    omitted += 1
+        while headers and not self._fits(render()):
+            headers.pop()
+            repeats.pop()
+            others.pop()
+            omitted += 1
+        return bounded(render())
 
     def _ask_image(self, mail_id: int, question: str) -> str:
         """내용 이미지마다 한 번 묻는다. 한 이미지의 실패는 그 이미지만 '확인하지 못함'으로 둔다."""
@@ -542,7 +726,24 @@ class Executor:
             )
             found = list(attached.mails)
             matched = list(dict.fromkeys(name for _, names in found for name in names))[:20]
-            conditions = dict(name=args["name"], order=order, match=attached.match, matched_files=matched)
+            conditions = dict(
+                name=args["name"],
+                order=order,
+                match=attached.match,
+                matched_files=matched,
+                files=[
+                    dict(
+                        blob_hash=f.blob_hash,
+                        name=f.name,
+                        ordinal=f.version.ordinal if f.version else None,
+                        total=f.version.total if f.version else None,
+                        is_latest=f.version.is_latest if f.version else None,
+                        first_mail_id=f.first.mail_id,
+                        mail_count=len(f.mails),
+                    )
+                    for f in attached.files[:20]
+                ],
+            )
             self.ledger.record_search(dict(tool=call.name, **conditions))
             n = self.ledger.add_query(
                 call.name,
@@ -551,12 +752,7 @@ class Executor:
                 mail_ids=[row.mail_id for row, _ in found],
                 label="첨부 파일로 찾은 메일",
             )
-            text = self._rows(
-                [row for row, _ in found],
-                n,
-                [names for _, names in found],
-                similar=attached.match == "similar",
-            )
+            text = self._attachment_rows(attached, n)
         elif call.name == "ask_image":
             text = self._ask_image(args["mail_id"], args["question"])
         elif call.name == "thread_status":

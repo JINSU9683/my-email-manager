@@ -39,7 +39,7 @@ def hits(store: Store, text: str) -> list[int]:
 
 @pytest.mark.parametrize(
     "query",
-    ["측정값", "절연저항"],
+    ["측정값", pytest.param("절연저항", marks=pytest.mark.slow)],
 )
 def test_image_text_keyword_query_returns_each_owning_mail(store: Store, query: str) -> None:
     """첨부 수용 기준: 스크린샷 속 텍스트로 검색하면 이미지를 포함한 메일이 검색된다."""
@@ -70,6 +70,7 @@ def test_image_text_keyword_query_returns_each_owning_mail(store: Store, query: 
         ] == [1, 2]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("source_kind", "missing_status"),
     [("pst", "removed_from_mailbox"), ("outlook", "outside_offline_window")],
@@ -117,6 +118,7 @@ def test_removed_mailbox_copy_and_unregistered_pst_remain_searchable(
     assert store.writer.execute("SELECT status FROM source").fetchone()[0] == "unregistered"
 
 
+@pytest.mark.slow
 def test_quoted_text_is_indexed_only_for_original_mail(store: Store) -> None:
     """수집 수용 기준: 새 본문만 색인하고 여러 회신의 동일 인용을 중복 색인하지 않는다."""
     sender, recipient = ("발신", "sender@example.test"), ("수신", "recipient@example.test")

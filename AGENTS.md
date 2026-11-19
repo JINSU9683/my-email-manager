@@ -6,7 +6,7 @@
 ## 프로젝트 개요
 
 <!-- 실제 확인된 목적·핵심 기능·주요 기술을 200자 이내로 요약 -->
-Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RAG와 LLM 위키로 검색·질의응답·스레드/토픽 요약·회신 초안을 제공하는 1인용 이메일 매니저. Python·LangGraph·SQLite·로컬/사내 LLM 기반이며 P0(수집·선별·첨부 해석·색인·정기 실행)를 구현했다.
+Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RAG와 LLM 위키로 검색·질의응답·스레드/토픽 요약·회신 초안을 제공하는 1인용 이메일 매니저. Python·LangGraph·SQLite·로컬/사내 LLM 기반. P0~P3 첫 묶음(수집·색인·검색·뷰어·질문 에이전트·문서 계보·스레드 카드)을 구현했고 다음은 P3 개선 단계다.
 
 ## 문서 맵
 
@@ -36,9 +36,11 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 - 설치: `uv sync`(Python 3.12, `uv.lock` 해시 고정), `cd web && npm ci`(`package-lock.json` 고정)
 - 실행: `uv run mailmgr serve [--config-dir 폴더]` → http://127.0.0.1:8765 (빌드한 화면 포함)
 - 정기 실행: `uv run mailmgr run hourly|nightly|sync [--data-dir 폴더]` (서버가 떠 있으면 요청만 하고 끝난다)
+- 답변 평가: `uv run mailmgr qa eval [--data-dir 폴더] [--qa-file 문항.json] [--followups 이어묻기.json] [--sample N --seed 1] [--repeat 3] [--judge local|external] [--report 보고서.jsonl --resume] [--rejudge 보고서.jsonl]` (문항 파일은 여러 번 줄 수 있고, 생략하면 검색 평가 세트를 쓴다. 요약·정리 문항은 늘 외부 채점)
+- 검색 평가: `uv run mailmgr search eval [--data-dir 폴더] [--qa-file 문항.json] [--json 결과.json]`
 - 설정 폴더: 기본 `%APPDATA%\MailManager\config`, `MAILMGR_CONFIG_DIR` 또는 공통 `--config-dir`(`serve`·`run`·`llm`·`notify`·`debug`·`repair`)로 변경한다.
 - 화면 개발: `uv run mailmgr serve --dev`와 `cd web && npm run dev`를 함께 띄우고 http://127.0.0.1:5173
-- 테스트: `uv run pytest` (실제 Outlook 시험은 사본 PST만 붙이며 `MAILMGR_TEST_OUTLOOK=1`, 로컬 LLM 시험(등재 판정·이미지 텍스트화·첨부 요약)은 `MAILMGR_TEST_LLM=1`, 실제 임베딩 모델 시험은 `MAILMGR_TEST_EMBED=1`, 실제 작업 스케줄러 시험(시험 전용 이름)은 `MAILMGR_TEST_SCHEDULER=1`일 때만 돈다)
+- 테스트: 고칠 때마다 `uv run pytest`(병렬, `slow`·`timing` 제외). 병합 전에는 더해서 `uv run pytest -m "slow and not timing"`과 `uv run pytest -m timing -n 0`(직렬). 한 파일을 표시와 상관없이 돌릴 때는 `uv run pytest -m "slow or not slow" 경로` ([시험 단계](docs/exec-plans/2026-11-18-test-tiers.md)). 옵트인: 실제 Outlook 시험은 사본 PST만 붙이며 `MAILMGR_TEST_OUTLOOK=1`, 로컬 LLM 시험(등재 판정·이미지 텍스트화·첨부 요약)은 `MAILMGR_TEST_LLM=1`, 실제 임베딩 모델 시험은 `MAILMGR_TEST_EMBED=1`, 실제 작업 스케줄러 시험(시험 전용 이름)은 `MAILMGR_TEST_SCHEDULER=1`일 때만 돈다)
 - lint: `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `cd web && npm run lint`
 - type-check: `uv run mypy`, `cd web && npm run typecheck`
 - 화면 빌드: `cd web && npm run build`

@@ -2,7 +2,7 @@
 type: Execution Plan
 title: Gemini API 연결과 전송 설정 정리
 description: Gemini 연결 추가와 회사 메일 차단 옵션 제거 및 검증
-status: complete
+status: completed
 ---
 
 # Gemini API 연결과 전송 설정 정리

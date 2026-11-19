@@ -135,6 +135,7 @@ def app_client(
         client.__exit__(None, None, None)
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("action", ["pause", "cancel"])
 def test_slow_triage_item_is_dropped_within_grace_and_resume_matches_baseline(
     tmp_path: Path,
@@ -192,6 +193,8 @@ def test_slow_triage_item_is_dropped_within_grace_and_resume_matches_baseline(
         store.close()
 
 
+@pytest.mark.slow
+@pytest.mark.timing
 def test_default_grace_stops_slow_item_within_spec(
     tmp_path: Path, app_client: Callable[[BuildWorker], TestClient]
 ) -> None:
@@ -218,6 +221,7 @@ def test_default_grace_stops_slow_item_within_spec(
         store.close()
 
 
+@pytest.mark.timing
 def test_pause_request_withdrawn_by_resume_keeps_running(
     tmp_path: Path, app_client: Callable[[BuildWorker], TestClient], baseline: list[tuple[Any, ...]]
 ) -> None:
@@ -295,6 +299,7 @@ class GpuWaitJob:
         return BatchResult(None, 1, True)
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("blocker", ["gpu", "slow_item"])
 def test_control_requests_answer_while_worker_waits(
     tmp_path: Path, app_client: Callable[[BuildWorker], TestClient], blocker: str
@@ -348,6 +353,7 @@ def test_control_requests_answer_while_worker_waits(
         store.close()
 
 
+@pytest.mark.timing
 def test_attachment_extract_checks_stop_per_file_and_drops_slow_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -504,6 +510,7 @@ def interpretation_results(store: Store) -> list[Any]:
     ]
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("action", ["pause", "cancel"])
 def test_slow_interpretation_item_stops_within_grace_and_requests_answer(
     tmp_path: Path, app_client: Callable[[BuildWorker], TestClient], action: str
@@ -571,6 +578,7 @@ def test_slow_interpretation_item_stops_within_grace_and_requests_answer(
         store.close()
 
 
+@pytest.mark.timing
 def test_interpretation_gpu_wait_is_outside_transaction_and_requests_answer(
     tmp_path: Path, app_client: Callable[[BuildWorker], TestClient]
 ) -> None:
@@ -630,6 +638,7 @@ class BusyWriterJob:
         return BatchResult(None, 1, False)
 
 
+@pytest.mark.timing
 def test_request_writes_are_not_starved_by_back_to_back_loader_transactions(
     tmp_path: Path, app_client: Callable[[BuildWorker], TestClient]
 ) -> None:

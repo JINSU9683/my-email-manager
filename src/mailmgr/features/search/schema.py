@@ -129,4 +129,48 @@ CREATE VIRTUAL TABLE filename_vec USING vec0(
 );
 """,
     ),
+    Migration(
+        "search",
+        8,
+        "ALTER TABLE search_eval_run ADD COLUMN extra TEXT NOT NULL DEFAULT '{}';",
+    ),
+    Migration(
+        "search",
+        9,
+        """
+CREATE TABLE thread_index (
+ thread_id INTEGER PRIMARY KEY,
+ input_hash TEXT NOT NULL, embed_model TEXT NOT NULL, indexed_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE thread_vec USING vec0(
+ thread_id INTEGER PRIMARY KEY,
+ embedding float[1024] distance_metric=cosine
+);
+""",
+    ),
+    Migration(
+        "search",
+        10,
+        # 청크 번호와 벡터를 보존하면서 원천 칸에 인용을 허용한다.
+        """
+ALTER TABLE index_chunk RENAME TO index_chunk_v9;
+CREATE TABLE index_chunk (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ owner_kind TEXT NOT NULL, owner_key TEXT NOT NULL, seq INTEGER NOT NULL,
+ part TEXT NOT NULL CHECK (part IN ('mail_body','quote','attachment_text','scan_text','image_text')),
+ start INTEGER NOT NULL CHECK (start >= 0), end INTEGER NOT NULL CHECK (end > start),
+ token_count INTEGER NOT NULL, embed_model TEXT NOT NULL,
+ UNIQUE (owner_kind, owner_key, seq),
+ FOREIGN KEY (owner_kind, owner_key) REFERENCES index_source(owner_kind, owner_key) ON DELETE CASCADE
+);
+INSERT INTO index_chunk(id,owner_kind,owner_key,seq,part,start,end,token_count,embed_model)
+ SELECT id,owner_kind,owner_key,seq,part,start,end,token_count,embed_model FROM index_chunk_v9;
+UPDATE sqlite_sequence
+ SET seq=MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='index_chunk_v9'),0))
+ WHERE name='index_chunk';
+DROP TABLE index_chunk_v9;
+CREATE INDEX search_quote_owner ON index_chunk(owner_key) WHERE owner_kind='mail' AND part='quote';
+CREATE INDEX search_body_block_quoted ON body_block(quoted_mail_id) WHERE kind='quote';
+""",
+    ),
 ]

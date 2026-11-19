@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, TimeoutError
+from contextlib import suppress
 from datetime import date
 from threading import Thread
 from time import perf_counter
@@ -38,12 +40,22 @@ from mailmgr.features.search.filenames import (
     keyword_filenames,
     nearest_filenames,
 )
-from mailmgr.features.search.service import ChunkTextCache, StaleChunk, _file_raw_input, _files, chunk_text
+from mailmgr.features.search.quotes import quote_blocks, quote_text
+from mailmgr.features.search.service import (
+    ChunkTextCache,
+    StaleChunk,
+    _file_raw_input,
+    _files,
+    _has_thread_index,
+    chunk_text,
+)
 
 RewriteCall = Callable[[str, date], str]
 
 
-def _bounded(call: Callable[[], str], seconds: float, check_cancel: Callable[[], None]) -> str:
+def _bounded(
+    call: Callable[[], str], seconds: float, check_cancel: Callable[[], None], clock: Callable[[], float]
+) -> str:
     # 호출자는 자기 연결을 연다. 요청 연결을 시간 초과 뒤의 스레드에 넘기지 않는다.
     future: Future[str] = Future()
 
@@ -54,10 +66,10 @@ def _bounded(call: Callable[[], str], seconds: float, check_cancel: Callable[[],
             future.set_exception(exc)
 
     Thread(target=run, name="mailmgr-query-rewrite", daemon=True).start()
-    deadline = perf_counter() + seconds
+    deadline = clock() + seconds
     while True:
         check_cancel()
-        remaining = deadline - perf_counter()
+        remaining = deadline - clock()
         if remaining <= 0:
             raise TimeoutError()
         try:
@@ -78,6 +90,42 @@ VECTOR_SQL = {
 }
 WORD_COLUMNS = {True: "{subject body attachments}", False: "{subject body}"}
 GRAM_COLUMNS = {True: ("grams", "file_grams"), False: ("grams",)}
+THREAD_CANDIDATES = 5
+_THREAD_MEMBERS = (
+    " FROM thread_card c JOIN thread_index i ON i.thread_id=c.thread_id AND i.embed_model=?"
+    " JOIN thread_member tm ON tm.thread_id=c.thread_id JOIN mail_status s ON s.mail_id=tm.mail_id"
+    " WHERE c.status='done' AND c.method='llm' AND s.state IN ('indexed','record_only')"
+)
+_THREAD_VECTOR_SQL = (
+    "SELECT v.thread_id,v.distance FROM thread_vec v WHERE v.embedding MATCH ? AND k=?"  # noqa: S608
+    " AND v.thread_id IN (SELECT c.thread_id"
+    + _THREAD_MEMBERS
+    + " AND (? IS NULL OR c.thread_id IN (SELECT value FROM json_each(?)))) ORDER BY v.distance"
+)
+
+
+def nearest_thread_ids(
+    conn: sqlite3.Connection, thread_id: int, *, exclude: Sequence[int], limit: int
+) -> tuple[int, ...]:
+    """이미 색인된 카드 벡터로 같은 모델의 이웃을 찾는다."""
+    if limit <= 0 or not _has_thread_index(conn):
+        return ()
+    seed = conn.execute(
+        "SELECT i.embed_model,v.embedding FROM thread_index i JOIN thread_vec v USING(thread_id)"
+        " JOIN thread_card c ON c.thread_id=i.thread_id"
+        " WHERE i.thread_id=? AND c.status='done' AND c.method='llm'",
+        (thread_id,),
+    ).fetchone()
+    if seed is None:
+        return ()
+    rows = conn.execute(
+        "SELECT v.thread_id,v.distance FROM thread_vec v WHERE v.embedding MATCH ? AND k=?"  # noqa: S608
+        " AND v.thread_id IN (SELECT c.thread_id"
+        + _THREAD_MEMBERS
+        + " AND c.thread_id NOT IN (SELECT value FROM json_each(?))) ORDER BY v.distance",
+        (seed[1], limit, seed[0], json.dumps([thread_id, *exclude])),
+    )
+    return tuple(tid for tid, _ in sorted(rows, key=lambda row: (row[1], row[0])))
 
 
 def keyword_expression(tokenizer: Tokenizer, query: str, *, attachments: bool = True) -> str:
@@ -98,10 +146,12 @@ class SearchService:
         tokenizer: Tokenizer | None = None,
         tuning: SearchTuning = TUNING,
         today: Callable[[], date] = date.today,
+        rewrite_clock: Callable[[], float] = perf_counter,
     ) -> None:
         self.embedding, self.rewrite_call, self.reranker = embedding, rewrite_call, reranker
         self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
         self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
+        self._rewrite_clock = rewrite_clock
 
     def search(
         self,
@@ -168,7 +218,12 @@ class SearchService:
         elif rewrite and self.rewrite_call is not None:
             try:
                 today = self.today()
-                raw = _bounded(lambda: self.rewrite_call(question, today), self.tuning.rewrite_timeout, check)  # type: ignore[misc]
+                raw = _bounded(
+                    lambda: self.rewrite_call(question, today),  # type: ignore[misc]
+                    self.tuning.rewrite_timeout,
+                    check,
+                    self._rewrite_clock,
+                )
                 transformed = parse_rewrite(raw, question, today=today)
                 if transformed == Rewrite(question):
                     skipped["rewrite"] = "질의 변환 생략: 유효한 변환 없음"
@@ -248,6 +303,14 @@ class SearchService:
                             (request.filename_keyword(query), weight * self.tuning.keyword_weight * factor)
                         )
                 timings["keyword"] += perf_counter() - tick
+        thread_candidates: list[dict[str, int | float]] = []
+        if mode != "keyword" and not semantic_unavailable:
+            tick = perf_counter()
+            # 메일 조각이 없어 질의 벡터를 처음 요청한 경우에도 기존 메일 결과는 유지한다.
+            with suppress(EmbeddingNotReady):
+                thread_candidates = request.thread_candidates(transformed.query, check)
+            timings["vector"] += perf_counter() - tick
+            check()
         tick = perf_counter()
         fused = rrf(lists, self.tuning)[: self.tuning.result_limit]
         scores = dict(fused)
@@ -321,6 +384,7 @@ class SearchService:
             "has_more": offset + self.tuning.page_size < len(folded),
             "total": len(folded),
             "mail_ids": unranked,
+            "threads": thread_candidates,
             "rewrite": transformed.payload(),
             "filters": effective.payload(),
             "people": resolved,
@@ -371,7 +435,7 @@ class _Request:
         self._name_owners: dict[str, list[tuple[int, str]]] | None = None
 
     def encode(self, query: str) -> list[float]:
-        """질의 벡터는 조각 찾기와 이름 찾기가 한 번만 만들어 함께 쓴다."""
+        """조각·첨부 이름·스레드 찾기는 질의 벡터를 함께 쓴다."""
         if query not in self.query_vectors:
             self.query_vectors[query] = self.s.embedding.encode_query(query)
         return self.query_vectors[query]
@@ -405,6 +469,33 @@ class _Request:
         found = nearest_filenames(self.conn, self.encode(query), limit=self.s.tuning.filename_candidates)
         return self._filename_mails([key for key, _ in found], self.similar_names)
 
+    def thread_candidates(self, query: str, check_cancel: Callable[[], None]) -> list[dict[str, int | float]]:
+        if (
+            not _has_thread_index(self.conn)
+            or self.conn.execute("SELECT 1 FROM thread_index LIMIT 1").fetchone() is None
+        ):
+            return []
+        model = self.s.embedding.model_name
+        eligible_json = None
+        if self.filters.from_date or self.filters.to_date or self.addresses:
+            eligible: set[int] = set()
+            for tid, mid in self.conn.execute("SELECT c.thread_id,tm.mail_id" + _THREAD_MEMBERS, (model,)):
+                check_cancel()
+                if tid not in eligible and self.allowed(mid):
+                    eligible.add(tid)
+            if not eligible:
+                return []
+            eligible_json = json.dumps(list(eligible))
+        vector = sqlite_vec.serialize_float32(self.encode(query))
+        # KNN의 k는 현재 카드와 필터를 통과한 스레드 안에서 센다.
+        rows = self.conn.execute(
+            _THREAD_VECTOR_SQL, (vector, THREAD_CANDIDATES, model, eligible_json, eligible_json)
+        )
+        return [
+            {"thread_id": tid, "score": 1.0 - distance}
+            for tid, distance in sorted(rows, key=lambda row: (row[1], row[0]))
+        ]
+
     def chunk(self, chunk_id: int) -> str:
         if chunk_id not in self.chunk_texts:
             self.chunk_texts[chunk_id] = chunk_text(
@@ -424,7 +515,7 @@ class _Request:
 
     def allowed(self, mid: int) -> bool:
         row = self.row(mid)
-        if row is None or row["state"] not in {"indexed", "record_only"}:
+        if row is None or row["is_restored"] or row["state"] not in {"indexed", "record_only"}:
             return False
         stamp = (row["received_at"] or row["sent_at"] or "")[:10]
         if (self.filters.from_date or self.filters.to_date) and not stamp:
@@ -555,17 +646,22 @@ class _Request:
         if mid in self.texts:
             return self.texts[mid]
         chunk_id = self.chunks[mid][1] if mid in self.chunks else None
-        if chunk_id is None:
-            # 키워드만 맞은 메일은 본문·파일 중 질의 단어를 가장 많이 가진 조각을 고른다.
+        if chunk_id is None or self.fields.get(mid):
+            # 키워드만 맞았거나 벡터보다 인용의 낱말이 더 잘 맞으면 그 조각을 보여 준다.
             candidates = self.conn.execute(
-                "SELECT id FROM index_chunk WHERE (owner_kind='mail' AND owner_key=?)"
-                " OR (owner_kind IN ('attachment','image') AND owner_key IN"
+                "SELECT id FROM index_chunk WHERE (owner_kind='mail' AND owner_key=?"
+                " AND (? IS NULL OR part='quote'))"
+                " OR (? IS NULL AND owner_kind IN ('attachment','image') AND owner_key IN"
                 " (SELECT blob_hash FROM attachment WHERE mail_id=? UNION"
                 " SELECT blob_hash FROM body_image WHERE mail_id=?)) ORDER BY id",
-                (str(mid), mid, mid),
+                (str(mid), chunk_id, chunk_id, mid, mid),
             ).fetchall()
             best = -1
             terms = self.s.tokenizer(query).casefold().split()
+            if chunk_id is not None and candidates:
+                with suppress(StaleChunk, KeyError):
+                    selected = self.chunk(chunk_id).casefold()
+                    best = sum(term in selected for term in terms)
             for candidate in candidates:
                 try:
                     text = self.chunk(candidate[0])
@@ -642,14 +738,26 @@ class _Request:
         try:
             text = self.text(mid, query)
             names = self.attachment_names(mid, query)
+            location = self.locations.get(mid)
+            if location and location.get("part") == "quote":
+                source = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
+                text = source[location["start"] : location["end"]]
         except EmbeddingNotReady:
             # 키워드 첫 결과가 청크 재구성의 모델 토크나이저를 다시 기다리지 않게 한다.
             # 위치 검증을 근사 토큰 수로 대신하지 않고 현재 본문의 미리보기를 먼저 낸다.
             text = clean_text(without_signature(row["new_body_md"] or "", row["signature_md"] or ""))
+            quoted = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
+            terms = self.s.tokenizer(query).casefold().split()
+            location = None
+            if sum(term in quoted.casefold() for term in terms) > sum(
+                term in text.casefold() for term in terms
+            ):
+                text = quoted
+                location = {"owner_kind": "mail", "part": "quote"}
             names = (
                 list(dict.fromkeys(name for _, _, name in _files(self.conn, mid))) if self.attachments else []
             )
-            self.locations[mid] = None
+            self.locations[mid] = location
         if self.attachments:
             for name in (*self.keyword_names.get(mid, ()), *self.similar_names.get(mid, ())):
                 if name not in names:

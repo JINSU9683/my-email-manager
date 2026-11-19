@@ -1,11 +1,20 @@
+from dataclasses import replace
+
 import pytest
 
+from mailmgr.app.qa_read import QaReader
+from mailmgr.app.qa_search import QaSearch
 from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
+from mailmgr.core.store import Store
 from mailmgr.features.qa import evidence
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import FileRef, SearchOutcome
+from mailmgr.features.qa.tools import Executor
+from mailmgr.features.search.query import SearchService
 
+from ..search.conftest import FakeEmbedding, add_mail, indexer, run_index
+from ..search.test_thread_index import add_card
 from .fakes import BODY, LOCAL_DISABLED, local_deps, setup, tool
 
 GOOD = {
@@ -35,6 +44,26 @@ def test_relevant_candidates_become_evidence():
     assert query == "납품일?" and args["limit"] == 8 and args["ready_wait"] == 15
     assert args["variants"] == ("납기",)
     assert [c[0] for c in deps.llm.calls] == ["qa_evidence"]
+
+
+def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
+    with qa_store.batch() as conn:
+        add_mail(conn, 1, body=BODY)
+        add_mail(conn, 2, "record_only", body="별도 건의 검수 결과입니다.")
+        add_card(conn, 20, (2,))
+    embedding = FakeEmbedding()
+    run_index(indexer(qa_store, embedding)[0])
+    read = QaReader(qa_store.writer, qa_store.data_dir, qa_store.config)
+    search = QaSearch(qa_store.writer, SearchService(embedding), read)
+    deps = replace(setup(GOOD), read=read, search=search)
+    ledger = Ledger()
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="납품"))
+
+    assert "납품은 11월 20일로 확정되었습니다." in text
+    assert "다른 스레드 후보:" not in text
+    assert ledger.numbers == {1}
+    assert ledger.get(1).kind == "passage"
 
 
 def test_quote_not_in_passage_dropped_and_candidate_irrelevant():
@@ -80,8 +109,6 @@ def test_keyword_only_flag_propagates():
 
 
 def test_images_of_relevant_mails_max_three():
-    from dataclasses import replace
-
     deps = setup(GOOD)
     deps.read.mails[1] = replace(
         deps.read.mails[1],
@@ -138,8 +165,6 @@ def test_malformed_candidate_does_not_spend_research():
 
 
 def test_long_passages_fit_grader_context():
-    from dataclasses import replace
-
     original = setup().search.outcomes[0].candidates[0]
     outcome = SearchOutcome(tuple(replace(original, text=BODY * 1000) for _ in range(8)), False)
     deps = setup({"candidates": []}, outcomes=[outcome], input_chars=4000)
@@ -150,8 +175,6 @@ def test_long_passages_fit_grader_context():
 
 
 def test_json_escaping_is_included_in_context_budget():
-    from dataclasses import replace
-
     original = setup().search.outcomes[0].candidates[0]
     outcome = SearchOutcome(tuple(replace(original, text='"\\\n' * 10000) for _ in range(8)), False)
     deps = setup({"candidates": []}, outcomes=[outcome], input_chars=4000)
