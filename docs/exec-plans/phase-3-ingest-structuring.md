@@ -84,7 +84,8 @@ cd web && npm run lint && npm run typecheck && npm run build
 - **반복**: 답변 평가는 `--repeat 3`으로 돌리고 3회 평균 문항 수로 비교한다. 110문항을 한 번에 돌린다. "전체 90문항"의 값은 유형별 결과에서 새 유형 둘을 뺀 합이고, 고정 32문항은 문항별 결과에서 센다. 따로 돌리지 않는다.
 - **지표**: 답변 평가의 비교 지표는 판정 정확 문항 수다(P2에서 합격선으로 정한 지표). 답변 정확(문자열), 출처 정확도, 필수 검사(출처 없는 사실 단위, 다시 검색 2회 초과), 질문당 입력 토큰을 함께 적는다.
 - **기준**: 모든 비교의 기준은 T4의 기준선이다. 설계 문서의 수치(Recall@10 0.979, MRR 0.805 등)는 출발값이며 T4에서 다시 재어 진행 기록에 적는다.
-- **프롬프트를 바꾼 뒤**: 그 단계의 고정 세트로 3회 재서 비교한다(`thread_card`는 정답 카드, `qa_main`은 고정 32문항이 든 90문항). 재지 않은 프롬프트 변경은 병합하지 않는다.
+- **프롬프트를 바꾼 뒤**: 그 단계의 고정 세트로 3회 재서 비교한다(`thread_card`는 정답 카드, `qa_main`은 2026-11-19부터 v1.1.0 개발 세트 48문항(`data-v11` 사본, 사실 44 + 요약 4). 그 전에는 고정 32문항이 든 90문항). 재지 않은 프롬프트 변경은 병합하지 않는다.
+- **단계 판정**(2026-11-19 사용자 결정): v1.0.0 110문항 3회(설계의 통과 기준)와 v1.1.0 검증 세트 1회를 함께 본다. 숨김 세트는 P3 끝에 한 번만 돌리고 결과로 고치지 않는다.
 - **표준 명령**(`<배포본>`은 `pst_sample/2026-11-08_v1.0.0`, `<자리>`는 `pst_sample/reports/p3`):
 
   ```
@@ -122,7 +123,7 @@ cd web && npm run lint && npm run typecheck && npm run build
 | 4 | 2a | T9 → T10 → T11(워커) | T4. T9는 물결 3과 나란히 시작할 수 있다. T10은 T5(계보 표)가 병합된 뒤 시작한다 | |
 | 5 | 2a | T12(조정자) | T10, T11 | 확인 지점 4 |
 | 6 | 2b | T13, T14(워커) → T15(조정자) | T12 통과 | |
-| 7 | 3 | T16(조정자) → T17(워커) → T18(조정자) | T15 | 확인 지점 5 |
+| 7 | 3 | T16(조정자) → T17·T17b(워커) → T17p(조정자) → T18(조정자) | T15 | 확인 지점 5 |
 | 8 | - | T19 | 전부 | 확인 지점 6 |
 
 T13과 T14는 `features/search/service.py`를 함께 고친다(T13은 관계 문장을 읽는 SQL 두 곳). 병합 때 조정자가 합친다.
@@ -911,57 +912,85 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 선행: T15. 조정자가 맡는다. 사용자 확인 지점 5.
 
-- [ ] 카드 실험 몫(항목·진행 상태)을 다시 잰다. [샘플 v1.1.0](2026-11-18-sample-v1-1.md) 1차 묶음이 준비됐으면 확인 세트로 함께 잰다.
-- [ ] T12·T15의 수치(카드 품질, `card_answer_coverage`, 스레드 후보 지표)로 [질문 탭 설계](../design-docs/agent-qa-design.md)에 상세 설계를 쓴다.
-  - `thread_status`의 출력 형식과 넘칠 때 빼는 순서, 카드 항목의 근거 등록
-  - 근거 찾기가 스레드 후보를 쓰는 방법, 관련 스레드에 "카드 내용이 가까운 스레드"를 더할지
-  - `qa_main` 프롬프트에 더할 문장(바꾸면 측정 규칙대로 3회 잰다)
-  - 읽기 서브 에이전트의 문서 읽기(`okf_read`)에 카드 문서를 열지. 기본은 닫아 둔다(T10)
-- [ ] 진행 상태 표시 안(근거 문장이 확인된 경우에만 그 문장과 함께 안내용으로 보임)을 수치와 함께 사용자에게 올린다. 결정을 [질문 탭 명세](../product-specs/agent-qa-spec.md)에 반영한다.
-- [ ] 이 계획의 T17에서 "T16에서 정한다"로 남긴 곳을 채운다.
+- [x] 카드 실험 몫(항목·진행 상태)을 다시 잰다. [샘플 v1.1.0](2026-11-18-sample-v1-1.md) 확인 세트로 함께 쟀다(진행 기록 2026-11-19).
+- [x] T12·T15의 수치(카드 품질, `card_answer_coverage`, 스레드 후보 지표)로 [질문 탭 설계](../design-docs/agent-qa-design.md)에 상세 설계를 쓴다.
+  - `thread_status`의 출력 형식과 넘칠 때 빼는 순서, 카드 항목의 근거 등록 → [스레드 상태](../design-docs/agent-qa-design.md#스레드-상태-thread_status)
+  - 근거 찾기가 스레드 후보를 쓰는 방법(결과 끝 `다른 스레드 후보` 3개), 관련 스레드에 "내용이 비슷한 스레드" 2개를 더함
+  - `qa_main` 프롬프트에 더할 문장: [요약·정리 질문](../design-docs/agent-qa-design.md#요약정리-질문-p3-단계-3-2026-11-19-확인-지점-5)의 도구 순서와 칸 형식(측정 규칙대로 3회 잰다)
+  - 읽기 서브 에이전트의 문서 읽기(`okf_read`)는 카드 문서를 계속 닫아 둔다(T10 그대로. 카드 내용은 `thread_status`로만 들어간다)
+- [x] 진행 상태 표시 안을 수치와 함께 사용자에게 올렸다. **결정(2026-11-19): 보이지 않음**, 요청 항목의 원문 근거만. [질문 탭 명세](../product-specs/agent-qa-spec.md) 반영.
+- [x] 이 계획의 T17에서 "T16에서 정한다"로 남긴 곳을 채운다. 확인 세트에서 드러난 인용만 있는 전달의 검색 실패는 T17b로 더했다(사용자 결정 "이번에 고침").
+- [x] 측정 규칙 변경(사용자 결정 2026-11-19, 아래 "측정 규칙"에 반영): 프롬프트 조정의 3회 측정은 v1.1.0 개발 세트, 단계 판정(T18)은 v1.0.0 110문항 3회와 v1.1.0 검증 세트 1회를 함께 본다.
 
 ## T17. 단계 3: 카드 우선 질의
 
 선행: T16. 설계: [단계 3](../design-docs/ingest-structuring-design.md#단계-3-카드-우선-질의)과 T16의 상세 설계.
 
-**파일**(T16에서 더해질 수 있다): 고침 `src/mailmgr/features/interpretation/qa_read.py`, `src/mailmgr/features/qa/ports.py`, `src/mailmgr/features/qa/tools.py`, `src/mailmgr/app/qa_read.py`, `tests/features/qa/fakes.py`, `tests/features/qa/test_tools.py`, `tests/features/qa/test_read_port.py`. 프롬프트를 고치기로 하면 `src/mailmgr/prompts/qa_main.md`와 `tests/core/prompt_hashes.json`. 스레드 후보를 쓰기로 하면 `src/mailmgr/features/qa/evidence.py`와 검색 포트(`QaSearchPort`).
+워커가 코드(카드 표시·스레드 후보·내용이 비슷한 스레드)를 맡고, 프롬프트(`qa_main.md`의 요약·정리 질문 문장)는 같은 워커가 쓰되 병합 전 조정자가 3회 잰다(T17p).
 
-**내놓는 것**(지금 고정하는 연결 지점)
+**파일**: 고침 `src/mailmgr/features/interpretation/qa_read.py`, `src/mailmgr/features/qa/ports.py`, `src/mailmgr/features/qa/tools.py`(`thread_status` 출력·크기·장부), `src/mailmgr/features/qa/evidence.py`(스레드 후보 묶음), 검색 포트(`QaSearchPort`와 `app/` 어댑터: 스레드 후보와 스레드 벡터 이웃), `src/mailmgr/app/qa_read.py`, `src/mailmgr/prompts/qa_main.md`, `tests/core/prompt_hashes.json`, `tests/features/qa/fakes.py`, `tests/features/qa/test_tools.py`, `tests/features/qa/test_evidence.py`, `tests/features/qa/test_read_port.py`.
 
-- `features/interpretation/qa_read.py`의 `thread_card(conn, thread_id)`와 `ports.ThreadCard`(`summary`, `state`, `state_mail_id`, `state_quote`, `lines: tuple[tuple[int, str, str], ...]`(메일 번호, 한 줄, 역할), `items: tuple[CardItem, ...]`, `stale: int`), `ports.CardItem`(`kind`, `text`, `mail_id`, `quote`, `owner`, `due`, `state`).
-- `QaReadPort.thread_card(thread_id: int) -> ThreadCard | None`, `ThreadStatus.card: ThreadCard | None = None`. 실패한 카드(`status='failed'`)는 `None`이다. 지금 대상이 아닌 구성원의 한 줄과 항목은 읽는 쪽(`app/qa_read.py`)에서 뺀다.
-- 요약과 한 줄은 안내용이다. 항목은 근거 장부에 근거 문장(`add_passage`)으로 등록하며, 등록할 때 원문과 다시 비교한다.
-- T16에서 정한다: `thread_status` 출력의 줄 형식, 넘칠 때 빼는 순서의 세부, 진행 상태를 보일지, 스레드 후보를 근거 찾기에 쓰는 방법, 프롬프트 문장.
+**내놓는 것**(설계: [스레드 상태](../design-docs/agent-qa-design.md#스레드-상태-thread_status), [근거 찾기](../design-docs/agent-qa-design.md#근거-찾기-evidencepy-고정-흐름) 6번, [요약·정리 질문](../design-docs/agent-qa-design.md#요약정리-질문-p3-단계-3-2026-11-19-확인-지점-5))
+
+- `features/interpretation/qa_read.py`의 `thread_card(conn, thread_id)`와 `ports.ThreadCard`(`summary`, `lines: tuple[tuple[int, str, str], ...]`(메일 번호, 한 줄, 역할), `items: tuple[CardItem, ...]`, `stale: int`), `ports.CardItem`(`kind`, `text`, `mail_id`, `quote`, `owner`, `due`). **진행 상태 칸은 포트에 두지 않는다**(확인 지점 5: 보이지 않음).
+- `QaReadPort.thread_card(thread_id: int) -> ThreadCard | None`, `ThreadStatus.card: ThreadCard | None = None`. 실패 카드는 `None`. 지금 대상이 아닌 구성원의 한 줄과 항목은 읽는 쪽(`app/qa_read.py`)에서 뺀다.
+- `thread_status`: 카드 요약 줄(안내용, 낡은 카드 표시), 메일 줄의 역할·한 줄(안내용), `항목:` 묶음(항목 글은 안내용, 원문 근거 문장만 다시 대조해 `passage`로 등록·인용), 관련 스레드 (d) 내용이 비슷한 스레드 2개(`내용이 비슷함(다른 건일 수 있음)`), 설계의 넘칠 때 순서 ①~⑤.
+- `find_evidence`: 결과 끝 `다른 스레드 후보:` 최대 3개(관련 후보의 스레드 제외, 마지막 메일 `meta` 등록, 카드 요약 안내용). 모델 호출을 더하지 않는다.
+- `qa_main.md`: 요약·정리 질문의 도구 순서와 칸 형식 문장.
 
 **단계**
 
 - [ ] 시험 작성 후 실패 확인
 - [ ] 읽기 함수와 포트 자료형, 가짜 포트
-- [ ] `thread_status` 출력과 근거 등록, 넘칠 때 순서
-- [ ] T16에서 정한 나머지(스레드 후보, 프롬프트)
+- [ ] `thread_status` 출력과 근거 등록, 넘칠 때 순서, 내용이 비슷한 스레드
+- [ ] `find_evidence`의 스레드 후보
+- [ ] `qa_main.md` 문장(커밋을 따로 나눈다. T17p 측정 뒤 병합)
 - [ ] 검증 명령 통과 후 커밋
 
 **정해진 시험**
 
 - `test_thread_status_shows_card_summary_as_guidance_and_lines_with_roles`
-- `test_card_items_are_registered_as_passages_after_reverification`: 원문과 맞지 않으면 등록하지 않는다
-- `test_summary_and_lines_cannot_be_cited`
+- `test_card_items_are_registered_as_passages_after_reverification`: 원문과 맞지 않으면 등록하지 않고 보이지도 않는다
+- `test_summary_lines_and_item_text_cannot_be_cited`: 인용할 수 있는 것은 원문 근거 문장뿐
+- `test_card_state_and_item_completion_are_never_shown`(확인 지점 5)
 - `test_stale_card_shows_new_mail_count`
-- `test_other_thread_items_are_labelled_with_their_thread`
-- `test_overflow_keeps_items_before_middle_mails`
+- `test_similar_threads_are_labelled_and_never_duplicate_related_threads`
+- `test_overflow_keeps_items_before_middle_mails`(①~⑤ 순서, 장부에는 남은 줄만)
 - `test_thread_without_card_shows_current_output`
 - `test_items_of_excluded_or_purged_members_are_never_shown`
-- `test_state_is_shown_only_as_decided`: 확인 지점 5의 결정에 맞춘다
+- `test_find_evidence_appends_other_thread_candidates_without_model_calls`
+- `test_thread_candidates_skip_threads_of_relevant_candidates_and_non_target_mails`
 
-**수용 기준**: 필수 검사(출처 없는 사실 단위 0건, 다시 검색 2회 초과 0건)가 그대로 0건이다. 카드가 없는 저장소(2a 이전에 구축한 사본)에서 `thread_status`의 출력이 지금과 같다.
+**수용 기준**: 필수 검사(출처 없는 사실 단위 0건, 다시 검색 2회 초과 0건)가 그대로 0건이다. 카드가 없는 저장소와 스레드 계층 색인이 없는 저장소에서 `thread_status`·`find_evidence`의 출력이 지금과 같다.
 
-**검증**: `uv run pytest tests/features/qa tests/features/interpretation`과 전체 검증 명령.
+**검증**: `uv run pytest tests/features/qa tests/features/interpretation tests/features/search`와 전체 검증 명령.
+
+## T17p. 단계 3 프롬프트 측정
+
+선행: T17. 조정자가 맡는다. 측정 규칙의 "프롬프트를 바꾼 뒤"(2026-11-19 변경: v1.1.0 개발 세트).
+
+- [ ] T17 코드(프롬프트 제외)를 병합한 통합 브랜치로 `data-v11` 사본에서 개발 세트 48문항(사실 44 + 요약 4) 3회를 잰다(코드 몫의 기준).
+- [ ] 프롬프트 커밋을 더한 코드로 같은 3회를 잰다. 요약 문항은 외부 채점(설계대로 자동), 사실 문항은 로컬 채점. 판정 정확 평균이 두 문항 넘게 떨어지지 않고 요약 합격·요점 포함률이 오르면 병합한다. 개발 세트는 방향만 보므로 통과 판정은 T18에서 한다.
+
+## T17b. 인용 조각 색인
+
+선행: T16(사용자 결정 2026-11-19 "이번에 고침"). 설계: [인용 조각](../design-docs/search-index-design.md#인용-조각-p3-단계-3-2026-11-19), [검색 명세](../product-specs/search-spec.md)의 색인 단위. 워커가 맡는다. T17과 파일이 겹치지 않게 검색·읽기 쪽만 고친다(겹치면 T17 뒤에 시작).
+
+**파일**: 고침 `src/mailmgr/features/search/` 색인 입력(메일 조각 만들기, 대상 고르기, 입력 지문, 색인 버전), 미리보기·결과 줄(`part=quote`), 질문 탭 읽기(`features/ingestion/qa_read.py`·`app/qa_read.py`의 메일 글에 인용 부분), 근거 장부의 원천 글 찾기. 시험 `tests/features/search/`, `tests/features/qa/test_read_port.py`.
+
+**시험**: `test_unlinked_quote_is_indexed_as_part_of_quoting_mail`, `test_restored_mail_content_is_indexed_once_under_earliest_real_mail`, `test_restored_mail_is_not_indexed_and_old_rows_are_removed`, `test_quotes_with_original_in_mailbox_stay_out_of_index`, `test_quote_chunk_passage_resolves_to_quote_text`(근거 장부·글자 찾기·읽기의 같은 글), `test_index_version_reindexes_only_affected_mails`.
+
+**측정**(조정자): `data-v11` 사본에 색인만 다시(`search.index`) 돌려 검색 199문항을 잰다. `quote_only_forward`가 6/7 이상이고, 다른 문항의 Recall@10이 한 문항 넘게 떨어지지 않으며, v1.0.0 `data-2b` 사본의 110문항 검색 지표도 한 문항 넘게 떨어지지 않아야 한다. 다시 색인한 메일 수와 시간을 적는다.
+
+**검증**: `uv run pytest tests/features/search tests/features/qa`와 전체 검증 명령.
 
 ## T18. 단계 3 측정
 
 선행: T17. 조정자가 맡는다.
 
-- [ ] 답변 평가 110문항 3회(`data-2b`를 그대로 쓴다. 단계 3은 질문 쪽만 바꾼다). 설계의 단계 3 통과 기준과 대조한다: 고정 32문항 8문항 이상(그중 문서 계보 6문항 중 4, 한 스레드 안 6문항 중 3), 전체 90문항이 기준선보다 5문항 이상 높음, 새 유형은 각각 3문항 이상 높거나 8/10 이상, 어떤 유형도 평균 한 문항 넘게 떨어지지 않음, 질문당 입력 토큰이 늘지 않음.
+- [ ] 저장소: `data-2b`와 `data-v11`의 사본에 T17b 색인 규칙으로 색인만 다시 돌린다(카드·해석은 그대로).
+- [ ] v1.1.0 검증 세트 1회(사실 155 + 요약 13, 요약은 외부 채점)를 T16 확인 세트 측정(`qa-v11`, 같은 문항)과 비교한다. 판정 정확이 두 문항 넘게 떨어지지 않고 요약 합격이 오르는지 본다(2026-11-19 측정 규칙 변경).
+- [ ] 답변 평가 110문항 3회(`data-2b` 사본. 단계 3은 질문 쪽과 색인만 바꾼다). 설계의 단계 3 통과 기준과 대조한다: 고정 32문항 8문항 이상(그중 문서 계보 6문항 중 4, 한 스레드 안 6문항 중 3), 전체 90문항이 기준선보다 5문항 이상 높음, 새 유형은 각각 3문항 이상 높거나 8/10 이상, 어떤 유형도 평균 한 문항 넘게 떨어지지 않음, 질문당 입력 토큰이 늘지 않음.
 - [ ] 필수 검사 0건을 확인한다.
 - [ ] 최종 판정(기준 모델, 수동): 샘플 사본을 처음부터 구축하되 `thread_card` 단계와 질문 일곱 단계를 `nvidia/nemotron-3.5-super-vl`로 둔다(`data-final-ref`, `config-final-ref`). 다른 해석 단계는 로컬 기본값 그대로다. 정답 카드로 2a 통과 기준을 한 번 확인하고(T11 도구), 110문항을 3회 재어 T4의 기준 모델 기준선과 설계의 상대 기준(전체 90문항, 새 유형, 유형별, 질문당 입력 토큰)으로 비교한다. 필수 검사 0건을 확인한다. 카드 생성 호출 수와 시간, 형식 실패 수를 함께 적는다.
 - [ ] 진행 기록에 로컬과 기준 모델 결과를 나란히 표로 적고 사용자에게 보고한다. 미달 항목은 원인과 함께 올린다.
@@ -1117,3 +1146,4 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
   - **요약·정리 17문항(개발 4 + 검증 13) 첫 측정**: 답변 평균 32.2초, 호출 평균 20.8회, 출처 없는 사실 단위 0, 실패 0. 로컬 `gemma4:e4b` 판정이 17문항 중 13문항에서 형식 실패였다. 원인: 다룬 요점만 적고 나머지 요점·금지 항목을 빼며, 줄 번호가 단위 수를 넘기도 한다(예: 단위 4개에 7번). 읽기 규칙을 고쳤다(빠진 요점은 다루지 않음, 빠진 금지 항목은 단정하지 않음, 범위 밖 줄은 그 요점만 다루지 않음. 보내지 않은 번호·중복·칸 형식 오류만 실패, [설계](../design-docs/agent-qa-design.md#요약정리-문항-채점-p3-2026-11-19)). 같은 보고서를 다시 채점(`--rejudge`, 로컬): 판정 실패 2, **합격 3/15**(스레드 요약 2/9, 차종 정리 1/6), 필수 요점 포함률 56.0%, 틀린 요점 7개, 요점 출처 일치 59.0%, 선택 요점 16.7%. 판정 모델과 사람 채점의 일치율(기준 90%)은 아직 재지 않았으므로 이 숫자는 참고값이다. 답이 한두 줄로 짧은 문항이 있다(QA-V11-H1-08은 사실 단위 1개).
   - **요약 판정 모델 비교**(사용자 결정: 사람 채점 대신 luna와 비교). 같은 보고서를 `--rejudge --judge external`로 33초(17문항, 대체 0, 판정 실패 0): 합격 1/17, 필수 요점 포함률 32.4%, 틀린 요점 0, 요점 출처 일치 80.8%. gemma(판정 성공 15문항)와 판정이 같은 비율: 모델 판정 요점 40/63(63%, 키워드로 정한 14개 제외), 금지 항목 17/24(71%), 합쳐 66% — 기준 90%에 크게 못 미친다. 갈린 23요점 중 20개는 gemma만 다뤘다고 봤고, 금지 7개는 모두 gemma만 단정했다고 봤다. 조정자가 원문 대조로 확인한 QA-V11-H2-04(요점 4·금지 4)와 QA-V11-H1-06(모델 판정 요점 3)은 11개 모두 luna가 맞다. gemma는 한 문항에서 모든 요점을 다뤘다고 하면서 옛 값·다른 차종 금지 항목도 모두 단정했다고 해(서로 모순) 거의 일괄로 참을 낸다. 결론: 요약 문항 채점에 로컬 gemma는 쓸 수 없다.
 - 2026-11-19: **사용자 결정: 요약 채점은 외부, 합격 기준 변경.** (1) "요약은 외부 api": 요약·정리 문항은 채점 방식과 상관없이 외부 채점(`gpt-6-luna`, 대체 `claude-haiku-5-5`)으로 판정한다. 사실 문항의 평소 채점은 로컬 그대로. (2) "전체를 75%로 하되 필수쪽은 50% 미만은 과락", 틀린 요점 0개는 유지: 합격 = 전체 요점 포함률 0.75 이상 + 필수 요점 포함률 0.5 이상 + 틀린 요점 0. 집계에 전체 요점 포함률(`summary_coverage`)을 더했다. 설계([요약·정리 문항 채점](../design-docs/agent-qa-design.md#요약정리-문항-채점-p3-2026-11-19))와 샘플 명세 요지 반영, 시험(합격 경계 5가지, 로컬 평가에서 요약만 외부·대체로 가는지) 추가. 검증: 빠른 2,007·느린 44·시간 47 통과, ruff·format·mypy·lint-imports 통과. 같은 17문항 보고서를 새 규칙으로 다시 채점(기본 `--judge local`, 요약 17문항 모두 `external`): **합격 1/17**(스레드 요약 1/10, 차종 정리 0/7), 요점 포함률 27.2%, 필수 29.1%, 틀린 요점 0, 요점 출처 일치 82.6%. 앞선 luna 채점(필수 32.4%)과 3점 차이는 같은 답을 다시 채점한 판정 흔들림이다.
+- 2026-11-19: **T16 상세 설계 확정(확인 지점 5, 사용자 결정 넷 모두 권장안).** (1) 카드 진행 상태는 질문 탭에 보이지 않고 요청 항목의 원문 근거 문장만 보인다. (2) 요약·정리 질문의 칸 형식과 도구 순서를 `qa_main.md`에 가르친다. (3) 인용만 있는 전달의 검색 실패를 이번에 고친다(T17b 인용 조각 색인). (4) 프롬프트 조정의 3회 측정은 v1.1.0 개발 세트, 단계 판정은 v1.0.0 110문항 3회 + v1.1.0 검증 세트 1회. 반영: [질문 탭 명세](../product-specs/agent-qa-spec.md)(스레드 상태·요약 답 형식), [검색 명세](../product-specs/search-spec.md)(색인 단위), [질문 탭 설계](../design-docs/agent-qa-design.md)(스레드 상태의 카드·내용이 비슷한 스레드·넘칠 때 순서, 근거 찾기의 스레드 후보, 요약·정리 질문), [검색 색인 설계](../design-docs/search-index-design.md#인용-조각-p3-단계-3-2026-11-19), [적재 단계 구조화 설계](../design-docs/ingest-structuring-design.md#단계-3-카드-우선-질의), 이 계획의 T16·T17·T17p·T17b·T18과 측정 규칙. `okf_read`의 카드 문서는 계속 닫아 둔다.
