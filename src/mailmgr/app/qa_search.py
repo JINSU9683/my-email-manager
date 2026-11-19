@@ -42,11 +42,6 @@ class QaSearch:
             ready_wait=ready_wait,
             check_cancel=check_cancel,
         )
-        threads = []
-        for hit in result.get("threads", ())[:5]:
-            check()
-            if (thread := self.read.thread_candidate(int(hit["thread_id"]))) is not None:
-                threads.append(thread)
         keyword_only = bool(result.get("skipped", {}).get("vector"))
         candidates = []
         seen = set()
@@ -61,8 +56,8 @@ class QaSearch:
                     candidates.append(candidate)
                     seen.add(mid)
                 if len(candidates) >= max(0, limit):
-                    return SearchOutcome(tuple(candidates[: max(0, limit)]), keyword_only, tuple(threads))
-        return SearchOutcome(tuple(candidates), keyword_only, tuple(threads))
+                    return SearchOutcome(tuple(candidates[: max(0, limit)]), keyword_only)
+        return SearchOutcome(tuple(candidates), keyword_only)
 
     def similar_threads(
         self, thread_id: int, *, exclude: Sequence[int], limit: int

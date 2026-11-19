@@ -135,7 +135,6 @@ class RelatedThread:
 class SearchOutcome:
     candidates: tuple[Candidate, ...]
     keyword_only: bool
-    threads: tuple[RelatedThread, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -296,7 +295,6 @@ class EvidenceResult:
     images: tuple[int, ...] = ()
     notices: tuple[str, ...] = ()
     note: str = ""
-    threads: tuple[RelatedThread, ...] = ()
 
 
 @dataclass(frozen=True)
