@@ -209,7 +209,7 @@ def test_cli_json_image_transport_and_cleanup(fake_cli, tmp_path, kind, mode):
             else:
                 assert result.status == "failed" and "private" not in result.text
         (call,) = records(root)
-        assert call["schema"] == {"type": "object"}
+        assert call["schema"] is None  # 속성 없는 객체 스키마는 Codex가 거부하고 Claude는 {}를 준다
         args = call["args"]
         assert call["listing"] == [] and not Path(call["work"]).parent.exists()
         assert len(call["image_files"]) == 1 and not Path(call["image_files"][0]).exists()
@@ -433,7 +433,7 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
         runner.close()
 
 
-def test_external_fact_evaluation_uses_cli_json_object(fake_cli, tmp_path):
+def test_external_fact_evaluation_uses_cli_without_object_schema(fake_cli, tmp_path):
     from mailmgr.app.qa import build_judge
 
     reply = {"items": [{"expected": "11월 20일", "present": True}], "correct": True}
@@ -445,7 +445,7 @@ def test_external_fact_evaluation_uses_cli_json_object(fake_cli, tmp_path):
         assert judges.backup is not None and judges.backup("납품일은?", ["11월 20일"], "11월 20일입니다")
         primary, backup = records(root)
         assert primary["args"][0] == "exec" and backup["args"][0] == "-p"
-        assert primary["schema"] == backup["schema"] == {"type": "object"}
+        assert primary["schema"] is None and backup["schema"] is None
     finally:
         store.close()
 
