@@ -40,6 +40,7 @@ from mailmgr.features.search.filenames import (
     keyword_filenames,
     nearest_filenames,
 )
+from mailmgr.features.search.quotes import quote_blocks, quote_text
 from mailmgr.features.search.service import (
     ChunkTextCache,
     StaleChunk,
@@ -490,7 +491,7 @@ class _Request:
 
     def allowed(self, mid: int) -> bool:
         row = self.row(mid)
-        if row is None or row["state"] not in {"indexed", "record_only"}:
+        if row is None or row["is_restored"] or row["state"] not in {"indexed", "record_only"}:
             return False
         stamp = (row["received_at"] or row["sent_at"] or "")[:10]
         if (self.filters.from_date or self.filters.to_date) and not stamp:
@@ -621,17 +622,22 @@ class _Request:
         if mid in self.texts:
             return self.texts[mid]
         chunk_id = self.chunks[mid][1] if mid in self.chunks else None
-        if chunk_id is None:
-            # 키워드만 맞은 메일은 본문·파일 중 질의 단어를 가장 많이 가진 조각을 고른다.
+        if chunk_id is None or self.fields.get(mid):
+            # 키워드만 맞았거나 벡터보다 인용의 낱말이 더 잘 맞으면 그 조각을 보여 준다.
             candidates = self.conn.execute(
-                "SELECT id FROM index_chunk WHERE (owner_kind='mail' AND owner_key=?)"
-                " OR (owner_kind IN ('attachment','image') AND owner_key IN"
+                "SELECT id FROM index_chunk WHERE (owner_kind='mail' AND owner_key=?"
+                " AND (? IS NULL OR part='quote'))"
+                " OR (? IS NULL AND owner_kind IN ('attachment','image') AND owner_key IN"
                 " (SELECT blob_hash FROM attachment WHERE mail_id=? UNION"
                 " SELECT blob_hash FROM body_image WHERE mail_id=?)) ORDER BY id",
-                (str(mid), mid, mid),
+                (str(mid), chunk_id, chunk_id, mid, mid),
             ).fetchall()
             best = -1
             terms = self.s.tokenizer(query).casefold().split()
+            if chunk_id is not None and candidates:
+                with suppress(StaleChunk, KeyError):
+                    selected = self.chunk(chunk_id).casefold()
+                    best = sum(term in selected for term in terms)
             for candidate in candidates:
                 try:
                     text = self.chunk(candidate[0])
@@ -708,14 +714,26 @@ class _Request:
         try:
             text = self.text(mid, query)
             names = self.attachment_names(mid, query)
+            location = self.locations.get(mid)
+            if location and location.get("part") == "quote":
+                source = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
+                text = source[location["start"] : location["end"]]
         except EmbeddingNotReady:
             # 키워드 첫 결과가 청크 재구성의 모델 토크나이저를 다시 기다리지 않게 한다.
             # 위치 검증을 근사 토큰 수로 대신하지 않고 현재 본문의 미리보기를 먼저 낸다.
             text = clean_text(without_signature(row["new_body_md"] or "", row["signature_md"] or ""))
+            quoted = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
+            terms = self.s.tokenizer(query).casefold().split()
+            location = None
+            if sum(term in quoted.casefold() for term in terms) > sum(
+                term in text.casefold() for term in terms
+            ):
+                text = quoted
+                location = {"owner_kind": "mail", "part": "quote"}
             names = (
                 list(dict.fromkeys(name for _, _, name in _files(self.conn, mid))) if self.attachments else []
             )
-            self.locations[mid] = None
+            self.locations[mid] = location
         if self.attachments:
             for name in (*self.keyword_names.get(mid, ()), *self.similar_names.get(mid, ())):
                 if name not in names:

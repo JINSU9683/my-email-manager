@@ -7,6 +7,7 @@ from typing import Any
 from mailmgr.core.ports.search import SearchPort
 from mailmgr.features.qa.ports import Candidate, QaReadPort, SearchOutcome
 from mailmgr.features.search.domain.rules import clean_text
+from mailmgr.features.search.quotes import quote_blocks, quote_text
 
 
 class QaSearch:
@@ -67,7 +68,9 @@ class QaSearch:
         kind = location.get("owner_kind", "mail")
         part = location.get("part", "mail_body")
         digest, aid = None, None
-        if kind == "mail":
+        if kind == "mail" and part == "quote":
+            text = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
+        elif kind == "mail":
             text = clean_text(mail.body)
         else:
             digest = str(location.get("owner_key", ""))

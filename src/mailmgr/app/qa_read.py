@@ -57,6 +57,7 @@ from mailmgr.features.qa.ports import (
     UnrepliedCandidate,
 )
 from mailmgr.features.search.domain.filenames import filename_key
+from mailmgr.features.search.quotes import QUOTE_LABEL, quote_blocks, quote_text
 from mailmgr.features.triage.domain.rules import is_noreply
 from mailmgr.features.triage.mailbox import mailbox_states, owner_filter, owner_identity
 
@@ -352,9 +353,11 @@ class QaReader:
         key = squash(text)
         if not key:
             return GrepResult()
+        quotes_by_mail = quote_blocks(self.conn)
         if mail_ids is None:
             pattern = like_pattern(like_key(text))
             found = mails_with_text(self.conn, pattern)
+            found.update(mid for mid, blocks in quotes_by_mail.items() if key in squash(quote_text(blocks)))
             for digest in blobs_with_text(self.conn, pattern) | blobs_with_interpretation(self.conn, pattern):
                 found |= mails_with_blob(self.conn, digest)
             targets = sorted(self.rows(sorted(found)), key=lambda r: (r.date or "", r.mail_id), reverse=True)
@@ -370,16 +373,16 @@ class QaReader:
                 hits.append(hit)
 
         for row in targets[:GREP_MAILS]:
-            mail = self.mail_text(row.mail_id)
-            if mail is None:
-                continue
-            for line in matching_lines(mail.body, text):
-                add(GrepHit(row, "mail", "mail_body", None, None, mail.body, line))
+            new_body = body(self.conn, row.mail_id)
+            quotes = quote_text(quotes_by_mail.get(row.mail_id, ()))
+            for part, source in (("mail_body", new_body), ("quote", quotes)):
+                for line in matching_lines(source, text):
+                    add(GrepHit(row, "mail", part, None, None, source, line))
             for aid, filename, file_hash in attachment_names(self.conn, row.mail_id):
                 if key in squash(filename):
                     label = f"첨부 파일 이름: {filename}"
                     add(GrepHit(row, "attachment", "file_name", aid, file_hash, label, label, filename))
-            for ref in mail.files:
+            for ref in self._files(row.mail_id):
                 content = self.file_text(row.mail_id, ref.blob_hash)
                 if not content:
                     continue
@@ -424,9 +427,11 @@ class QaReader:
         rows = self.rows([mail_id])
         if not rows:
             return None
-        return MailText(
-            rows[0], recipients(self.conn, mail_id), body(self.conn, mail_id), self._files(mail_id)
-        )
+        new_body = body(self.conn, mail_id)
+        quotes = quote_text(quote_blocks(self.conn, mail_id).get(mail_id, ()))
+        if quotes:
+            new_body = "\n\n".join(filter(None, (new_body.rstrip(), f"{QUOTE_LABEL}\n{quotes}")))
+        return MailText(rows[0], recipients(self.conn, mail_id), new_body, self._files(mail_id))
 
     def file_text(self, mail_id: int, blob_hash: str) -> str | None:
         if not self.rows([mail_id]):

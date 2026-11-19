@@ -190,7 +190,7 @@ def index_spans(part: str, text: str, count: TokenCounter) -> list[tuple[int, in
             spans.append((start, len(text[:end].rstrip())))
             start = end
         return spans
-    return split_chunks(text, count, overlap=MAIL_OVERLAP_TOKENS if part == "mail_body" else 0)
+    return split_chunks(text, count, overlap=MAIL_OVERLAP_TOKENS if part in {"mail_body", "quote"} else 0)
 
 
 def context_lines(

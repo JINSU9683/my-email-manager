@@ -126,6 +126,68 @@ def test_mail_text_has_new_body_recipients_files(qa_store: Store) -> None:
     assert "그림 안 글자" in (reader(qa_store).file_text(1, "b" * 64) or "")
 
 
+def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
+    from dataclasses import replace
+
+    from mailmgr.app.qa_search import QaSearch
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.evidence import find_evidence
+    from mailmgr.features.search.query import SearchService
+
+    from ..search.conftest import FakeEmbedding, indexer, run_index
+    from ..search.test_quote_chunks import HEADER, LABEL, QUOTE, add_quote
+    from .fakes import setup, tool
+    from .test_reader import explore
+    from .test_verify import check
+
+    conn = qa_store.writer
+    add_mail(conn, 1, body="전달합니다.")
+    earlier = "기존 일정 초안을 전달합니다."
+    add_quote(conn, 1, text=earlier, header="")
+    add_quote(conn, 1, seq=2)
+    fake = FakeEmbedding()
+    run_index(indexer(qa_store, fake)[0])
+    read = reader(qa_store)
+    search = QaSearch(conn, SearchService(fake), read)
+    (hit,) = read.grep_mail("극저온센서").hits
+    source = f"{earlier}\n\n{HEADER}\n{QUOTE}"
+    assert (hit.row.mail_id, hit.part, hit.source, hit.line) == (1, "quote", source, QUOTE)
+    mail = read.mail_text(1)
+    assert mail is not None and mail.body == f"전달합니다.\n\n{LABEL}\n{source}"
+
+    deps = replace(
+        setup({"candidates": [{"n": 1, "relevant": True, "quotes": [QUOTE]}]}),
+        search=search,
+        read=read,
+    )
+    ledger, budget = Ledger(), Budget()
+    found = find_evidence("극저온센서", deps=deps, ledger=ledger, budget=budget, check_cancel=lambda: None)
+    (number,) = found.evidence
+    passage = ledger.get(number)
+    assert (passage.kind, passage.mail_id, passage.owner_kind, passage.part, passage.text) == (
+        "passage",
+        1,
+        "mail",
+        "quote",
+        QUOTE,
+    )
+    verifying = replace(setup({"units": [{"n": 1, "supported": True}]}), read=read)
+    assert check(verifying, "납품일은 11월 20일입니다. [1]", ledger) == (0,)
+    assert QUOTE in str(verifying.llm.calls[0][1][0].text)
+
+    deps = replace(
+        setup(
+            tool("read_mail", mail_id=1),
+            tool("report", quotes=[{"source": 1, "quote": QUOTE}], note=""),
+        ),
+        read=read,
+    )
+    ledger = Ledger()
+    (number,) = explore(deps, ledger, mail_id=1).evidence
+    assert ledger.get(number).text == QUOTE
+
+
 def _png(color: str) -> bytes:
     import io
 
