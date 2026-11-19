@@ -149,7 +149,8 @@ def build_graph(
         weekday = ("월", "화", "수", "목", "금", "토", "일")[now.weekday()]
         context = (
             f"오늘: {now.isoformat()} 요일: {weekday} PC 시간대: {now.tzname()}\n"
-            f"사용자 이름: {identity.names}\n내 주소: {identity.addresses}\n"
+            f"사용자 이름: {identity.names} · 내 주소: {identity.addresses} "
+            "(질문이 본인을 가리킬 때만 조건으로 쓴다)\n"
         )
         previous_turns: list[Turn] = []
         for turn in history:

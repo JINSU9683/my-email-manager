@@ -50,6 +50,16 @@ def test_text_only_reply_gets_correction_and_counts():
     assert "submit_answer" in deps.llm.calls[1][1][-1].text
 
 
+def test_first_message_limits_using_identity_to_questions_about_the_user():
+    deps = setup(tool("submit_answer", answer="", not_found=[]))
+    run("납품 일정은?", deps=deps)
+
+    first = deps.llm.calls[0][1][0]
+    line = next(line for line in first.text.splitlines() if line.startswith("사용자 이름:"))
+    assert "나" in line and "내 주소:" in line and "me@x" in line
+    assert line.endswith("(질문이 본인을 가리킬 때만 조건으로 쓴다)")
+
+
 def test_tool_call_written_as_text_is_taken_as_call():
     responses = search_responses()
     deps = setup(LlmResult('find_evidence(query="납품")', 1, "fake", "fake"), *responses[1:])
