@@ -424,12 +424,21 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
     covered = sum(s.get("summary_covered_points") or 0 for s in scores)
     cited = sum(s.get("summary_cited_points") or 0 for s in scores)
+    judged = [
+        s
+        for s in scores
+        if "summary_passed" not in s
+        and s.get("answer_correct") is not None
+        and s.get("unknown_correct") is None
+    ]
     return dict(
         questions=len(scores),
         citation_accuracy=ratio("citation_correct"),
         unknown_rate=ratio("unknown"),
         answer_accuracy=ratio("answer_correct"),
         judged_accuracy=ratio("judged_correct"),
+        judged_questions=len(judged),
+        judged_correct=sum(s.get("judged_correct") is True for s in judged),
         judge_failed=sum(bool(s.get("judge_failed")) for s in scores),
         judge_backup=sum(bool(s.get("judge_backup")) for s in scores),
         summary_questions=sum("summary_passed" in s for s in scores),
@@ -441,6 +450,8 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         summary_wrong_points=sum(s.get("summary_wrong_points") or 0 for s in scores),
         summary_citation_accuracy=cited / covered if covered else None,
         unknown_accuracy=ratio("unknown_correct"),
+        unknown_questions=sum(s.get("unknown_correct") is not None for s in scores),
+        unknown_correct=sum(s.get("unknown_correct") is True for s in scores),
         avg_seconds=sum(s["seconds"] for s in scores) / len(scores) if scores else 0,
         max_seconds=max((s["seconds"] for s in scores), default=0),
         avg_calls=sum(s["calls"] for s in scores) / len(scores) if scores else 0,
@@ -479,14 +490,34 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     by_type = {}
     for kind in sorted({q["type"] for q in per_question.values()}):
         summary = kind in SUMMARY_TYPES
-        key = "summary_passed" if summary else "judged"
-        metric = "summary_passed" if summary else "judged_correct"
+        groups = [{qid: s for qid, s in run.items() if s["type"] == kind} for run in outcomes]
+        unknown_ids = {
+            qid for group in groups for qid, s in group.items() if s.get("unknown_correct") is not None
+        }
+        judged_ids = (
+            set()
+            if summary
+            else {qid for group in groups for qid, s in group.items() if s["answer"] is not None}
+        ) - unknown_ids
         by_type[kind] = {
             "count": sum(q["type"] == kind for q in per_question.values()),
-            metric: stats(
-                [sum(s["type"] == kind and s.get(key) is True for s in run.values()) for run in outcomes]
+            "judged_questions": len(judged_ids),
+            "unknown_questions": len(unknown_ids),
+            "unknown_correct": stats(
+                [sum(s.get("unknown_correct") is True for s in group.values()) for group in groups]
             ),
         }
+        if summary:
+            by_type[kind]["summary_passed"] = stats(
+                [sum(s.get("summary_passed") is True for s in group.values()) for group in groups]
+            )
+        else:
+            by_type[kind]["judged_correct"] = stats(
+                [
+                    sum(qid in judged_ids and s["judged"] is True for qid, s in group.items())
+                    for group in groups
+                ]
+            )
     if any(kind in SUMMARY_TYPES for kind in by_type):
         summary_runs = [r for r in results if r.get("summary_questions")]
         summary_totals = dict(
@@ -782,6 +813,7 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
             answer=score["answer_correct"],
             cited=score["citation_correct"],
             unknown=score["unknown"],
+            unknown_correct=score.get("unknown_correct"),
             failed=score["failed"],
         )
         if q.summary is not None:
@@ -894,6 +926,9 @@ def rejudge_report(
         selected.append(q)
         score = row["score"]
         answer = row["turns"][-1].get("answer_md", "") if row.get("turns") else ""
+        if "judged_correct" not in score:
+            # 초기 보고서의 문자열 일치 정답도 모델 판정과 같은 정답으로 센다.
+            score["judged_correct"] = True if score.get("answer_correct") is True else None
         if (
             q.turns[-1].must_contain
             and not score.get("failed")

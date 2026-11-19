@@ -293,9 +293,14 @@ def _print_summary(result: dict[str, Any]) -> None:
             f"요점 출처 일치 {_percentage(result['summary_citation_accuracy'])} · "
             f"선택 요점 포함률 {_percentage(result['summary_optional_coverage'])}"
         )
-        for kind, group in result["by_type"].items():
-            if group.get("summary_questions"):
-                print(f"유형 {kind} · 합격 {group['summary_passed']}/{group['summary_scored']}문항")
+    for kind, group in result["by_type"].items():
+        if group.get("summary_questions"):
+            label = f"합격 {group['summary_passed']}/{group['summary_scored']}문항"
+        else:
+            label = f"판정 정확 {group['judged_correct']}/{group['judged_questions']}문항"
+        if group["unknown_questions"]:
+            label += f" · 모름 정확 {group['unknown_correct']}/{group['unknown_questions']}문항"
+        print(f"유형 {kind} · {label}")
     print(
         f"최대 시간 {result['max_seconds']:.2f}초 · "
         f"평균/최대 모델 호출 {result['avg_calls']:.2f}/{result['max_calls']}회 · "
@@ -345,8 +350,13 @@ def _print_aggregate(combined: dict[str, Any]) -> None:
             label = f"합격 평균 {value['mean']:.2f}문항"
         else:
             value = group["judged_correct"]
-            label = f"판정 정확 평균 {value['mean']:.2f}/{group['count']}문항"
-        print(f"유형 {kind} · {label} (최소 {value['min']}, 최대 {value['max']})")
+            label = f"판정 정확 평균 {value['mean']:.2f}/{group['judged_questions']}문항"
+        label += f" (최소 {value['min']}, 최대 {value['max']})"
+        if group["unknown_questions"]:
+            label += (
+                f" · 모름 정확 평균 {group['unknown_correct']['mean']:.2f}/{group['unknown_questions']}문항"
+            )
+        print(f"유형 {kind} · {label}")
 
 
 def _qa_rejudge(args: argparse.Namespace) -> int:
