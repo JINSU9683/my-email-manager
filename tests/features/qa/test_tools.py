@@ -104,33 +104,53 @@ def test_stale_card_shows_new_mail_count():
     assert "카드 요약(안내용): 납품 협의 · 카드 이후 새 메일 2통 — 원문으로 확인" in text
 
 
-def test_similar_threads_are_labelled_and_never_duplicate_related_threads():
+@pytest.mark.parametrize("related_count", [1, 5])
+def test_similar_threads_are_labelled_and_never_duplicate_related_threads(related_count):
     deps = setup()
     deps.read.cards = {1: ports.ThreadCard("납품 협의", (), (), 0)}
-    related = RelatedThread(2, "기존 관련 스레드", None, 1, row(2), "subject")
+    related_ids = tuple(range(2, 2 + related_count))
+    excluded, first, second, extra = range(2 + related_count, 6 + related_count)
+    related = tuple(
+        RelatedThread(mid, f"기존 관련 스레드 {mid}", None, 1, row(mid), "subject") for mid in related_ids
+    )
     neighbors = tuple(
         replace(
-            related,
+            related[0],
             thread_id=mid,
             subject=f"비슷한 후보 {mid}",
             last=row(mid),
             card_summary=f"카드 안내 {mid}",
         )
-        for mid in range(2, 7)
+        for mid in (*related_ids, excluded, first, second, extra)
     )
-    deps.read.related = (related,)
+    deps.read.related = related
     deps.read.mails.update(
-        {mid: MailText(replace(row(mid), thread_id=mid), (), BODY, ()) for mid in (2, 4, 5, 6)}
+        {
+            mid: MailText(replace(row(mid), thread_id=mid), (), BODY, ())
+            for mid in (*related_ids, first, second, extra)
+        }
     )
     deps.search.neighbors = neighbors
     text, ledger = _thread_result(deps)
 
+    lines = text.split("관련 스레드:\n", 1)[1].splitlines()
+    assert len(lines) == related_count + 2
+    assert all(
+        f"기존 관련 스레드 {mid}" in line
+        for mid, line in zip(related_ids, lines[:related_count], strict=True)
+    )
+    assert f"비슷한 후보 {first}" in lines[-2]
+    assert f"비슷한 후보 {second}" in lines[-1]
     assert text.count("내용이 비슷함(다른 건일 수 있음)") == 2
-    assert text.index("기존 관련 스레드") < text.index("비슷한 후보 4") < text.index("비슷한 후보 5")
-    assert "(메일 번호 4) · 내용이 비슷함" in text
-    assert "카드 요약(안내용): 카드 안내 4" in text
-    assert all(f"비슷한 후보 {mid}" not in text for mid in (2, 3, 6))
-    assert {ledger.get(n).mail_id for n in ledger.numbers if ledger.get(n).kind == "meta"} == {1, 2, 4, 5}
+    assert f"(메일 번호 {first}) · 내용이 비슷함" in text
+    assert f"카드 요약(안내용): 카드 안내 {first}" in text
+    assert all(f"비슷한 후보 {mid} |" not in text for mid in (*related_ids, excluded, extra))
+    assert {ledger.get(n).mail_id for n in ledger.numbers if ledger.get(n).kind == "meta"} == {
+        1,
+        *related_ids,
+        first,
+        second,
+    }
 
 
 @pytest.mark.parametrize("stage", [1, 2, 3, 4, 5])

@@ -16,7 +16,6 @@ from mailmgr.core.markdown.excerpt import find_excerpt, source_line
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.domain.threads import MAX_RELATED
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.ports import (
@@ -399,12 +398,12 @@ class Executor:
         related = list(status.related)
         related_count = len(related)
         tid = rows[0].thread_id
-        if card is not None and tid is not None and related_count < MAX_RELATED:
+        if card is not None and tid is not None:
             related.extend(
                 self.deps.search.similar_threads(
                     tid,
                     exclude=tuple(t.thread_id for t in related),
-                    limit=min(2, MAX_RELATED - related_count),
+                    limit=2,
                 )
             )
 
