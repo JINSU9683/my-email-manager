@@ -382,7 +382,9 @@ def test_summary_external_judge_shares_fallback_with_fact_judge(store, tmp_path,
             messages_seen.append((self.stage, [m.content for m in messages]))
             if self.stage == "qa_eval_judge_external":
                 payload = json.loads(messages[1].content)
-                reply = '{"points":[],"forbidden":[]}' if "points" in payload else '{"wrong":true}'
+                # 보내지 않은 요점 번호는 판정 실패다(빠진 요점은 실패가 아니다).
+                bad = '{"points":[{"n":9,"covered":true,"line":1}],"forbidden":[]}'
+                reply = bad if "points" in payload else '{"wrong":true}'
             elif "points" in json.loads(messages[1].content):
                 reply = '{"points":[{"n":5,"covered":true,"line":1}],"forbidden":[{"n":1,"asserted":false}]}'
             else:

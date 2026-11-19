@@ -178,8 +178,7 @@ def parse_summary_judgement(text: str, request: SummaryRequest) -> SummaryJudgem
             if n not in expected or n in indexed:
                 raise ValueError("invalid_summary_judgement")
             indexed[n] = item
-        if indexed.keys() != expected:
-            raise ValueError("invalid_summary_judgement")
+        # 작은 채점 모델은 다룬 요점만 적는 일이 잦다. 빠진 항목은 "아님"으로 읽는다.
         return indexed
 
     value = judge_json(text)
@@ -187,16 +186,24 @@ def parse_summary_judgement(text: str, request: SummaryRequest) -> SummaryJudgem
     forbidden = items("forbidden", set(range(1, len(request.forbidden) + 1)), {"n", "asserted"})
     lines = {unit.n for unit in request.units}
     for item in points.values():
-        covered, line = item["covered"], item["line"]
-        if not isinstance(covered, bool) or (
-            (type(line) is not int or line not in lines) if covered else line is not None
+        if not isinstance(item["covered"], bool) or (
+            item["line"] is not None and type(item["line"]) is not int
         ):
             raise ValueError("invalid_summary_judgement")
     if not all(isinstance(item["asserted"], bool) for item in forbidden.values()):
         raise ValueError("invalid_summary_judgement")
+
+    def line(n: int) -> int | None:
+        item = points.get(n)
+        # 범위 밖 줄을 단 요점은 어느 단위가 다뤘는지 알 수 없으므로 다루지 않은 것으로 본다.
+        return item["line"] if item and item["covered"] and item["line"] in lines else None
+
     return SummaryJudgement(
-        {n: item["line"] for n, item in points.items()},
-        {n: item["asserted"] for n, item in forbidden.items()},
+        {n: line(n) for n in request.points},
+        {
+            n: bool(forbidden[n]["asserted"]) if n in forbidden else False
+            for n in range(1, len(request.forbidden) + 1)
+        },
     )
 
 

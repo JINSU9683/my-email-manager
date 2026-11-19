@@ -126,13 +126,61 @@ def test_summary_keyword_only_never_enters_judge_queue(summary_file):
     evaluation.judge_pending_rows(batch, lambda *_: pytest.fail("판정 대상이 아님"))
 
 
-@pytest.mark.parametrize("bad", [[], [{"n": 5, "covered": True, "line": 2}]])
-def test_summary_rejects_missing_point_or_out_of_range_line(summary_file, bad):
+def _request(points: int = 3, forbidden: int = 2, units: int = 4) -> summary_scoring.SummaryRequest:
+    point = summary_scoring.SummaryPoint("요점", True, ("요점",), (1,))
+    return summary_scoring.SummaryRequest(
+        "질문",
+        {n: point for n in range(1, points + 1)},
+        tuple(summary_scoring.ForbiddenPoint("옛 값", "old_value") for _ in range(forbidden)),
+        tuple(summary_scoring.SummaryUnit(n, f"단위 {n}", (1,)) for n in range(1, units + 1)),
+    )
+
+
+def test_summary_judgement_reads_missing_items_as_not_covered_or_not_asserted():
+    # 작은 채점 모델은 다룬 요점만 적는다(2026-11-19 gemma4 첫 측정). 빠진 항목은 "아님"이다.
+    text = json.dumps(
+        {"points": [{"n": 2, "covered": True, "line": 3}], "forbidden": [{"n": 2, "asserted": True}]}
+    )
+    judgement = summary_scoring.parse_summary_judgement(text, _request())
+    assert judgement.points == {1: None, 2: 3, 3: None}
+    assert judgement.forbidden == {1: False, 2: True}
+
+
+def test_summary_judgement_out_of_range_line_counts_as_not_covered():
+    text = json.dumps(
+        {
+            "points": [{"n": 1, "covered": True, "line": 7}, {"n": 2, "covered": True, "line": 4}],
+            "forbidden": [],
+        }
+    )
+    assert summary_scoring.parse_summary_judgement(text, _request()).points == {1: None, 2: 4, 3: None}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"points": [{"n": 5, "covered": True, "line": 2}], "forbidden": []},
+        {
+            "points": [{"n": 1, "covered": True, "line": 2}, {"n": 1, "covered": False, "line": None}],
+            "forbidden": [],
+        },
+        {"points": [{"n": 1, "covered": "yes", "line": 2}], "forbidden": []},
+        {"points": [], "forbidden": [{"n": 3, "asserted": False}]},
+        {"points": []},
+    ],
+)
+def test_summary_judgement_rejects_unsent_duplicate_or_malformed_items(payload):
+    with pytest.raises(ValueError):
+        summary_scoring.parse_summary_judgement(json.dumps(payload), _request())
+
+
+def test_summary_unsent_point_number_is_a_judge_failure(summary_file):
     raw, load = summary_file
     raw["points"].pop()
     batch = evaluation.answer_all([load()], lambda *_: result("값 1 · 값 2 · 값 3 · 값 4"))
 
     def judge(request):
+        bad = [{"n": 99, "covered": True, "line": 1}]
         return summary_scoring.parse_summary_judgement(json.dumps(dict(points=bad, forbidden=[])), request)
 
     evaluation.judge_pending_rows(batch, evaluation.Judges(lambda *_: True, summary_primary=judge))
