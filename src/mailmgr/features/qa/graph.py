@@ -12,21 +12,15 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.tools import ToolCall, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
-from mailmgr.features.qa.coverage import (
-    COVERAGE_MIN_S,
-    MAX_LISTED,
-    PART_CHARS,
-    coverage_correction,
-    uncovered_parts,
-)
-from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, parse_draft
+from mailmgr.features.qa.coverage import COVERAGE_MIN_S, coverage_correction, uncovered_parts
+from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
 from mailmgr.features.qa.reader import row_header
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
-from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
+from mailmgr.features.qa.verify import verify
 
 
 @dataclass(frozen=True)
@@ -43,36 +37,16 @@ class RunResult:
     tokens: TokenUsage = field(default_factory=TokenUsage)
 
 
-@dataclass(frozen=True)
-class _Submission:
-    draft: Draft
-    markdown: str | None  # None은 마무리에서도 유효한 제출을 받지 못한 경우다.
-    not_found: tuple[str, ...] = ()
-
-
-_MISSING_SUBMISSION = _Submission(Draft((), ()), None)
-
-
-@dataclass(frozen=True)
-class _Verified:
-    submission: _Submission
-    keep: tuple[int, ...]
-    unsupported: tuple[Unit, ...]
-    round: int
-
-
 class _State(TypedDict):
     messages: list[BaseMessage]
     pending: tuple[ToolCall, ...]
-    submission: _Submission | None
+    draft: Draft | None
+    not_found: tuple[str, ...]
     rejected: bool
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
     final: bool
-    verify_sent_back: bool
-    first_verified: _Verified | None
-    verify_cache: frozenset[VerificationKey]
-    verified: _Verified | None
+    keep: tuple[int, ...]
     result: RunResult | None
 
 
@@ -140,37 +114,6 @@ def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
         "뒷받침하는 근거가 없는 문장은 빼고 not_found에 짧은 이름만 넣으세요. "
         "submit_answer로 다시 제출하세요."
     )
-
-
-def _evidence_correction(checked: _Verified, numbers: Sequence[int]) -> str:
-    listed = "\n".join(
-        f"- {unit.text[:PART_CHARS]} ({', '.join(f'[{n}]' for n in unit.evidence)})"
-        for unit in checked.unsupported[:MAX_LISTED]
-    )
-    submission = checked.submission
-    supported = "\n".join(f"- {submission.draft.units[i].text}" for i in checked.keep) or "없음"
-    available = ", ".join(f"[{n}]" for n in numbers) or "없음"
-    missing = ", ".join(submission.not_found) or "없음"
-    return (
-        "인용한 근거가 이 문장을 받치지 않습니다.\n"
-        f"{listed}\n"
-        "받치지 않는 단위마다 ① 뒷받침하는 다른 근거 번호로 고치거나, "
-        "② find_evidence·explore 등으로 근거를 다시 찾아 번호를 붙이세요. "
-        "③ 찾을 수 없으면 그 단위를 빼고 not_found에 짧은 이름으로 넣으세요.\n"
-        f"지금까지 받은 근거 번호: {available}\n"
-        f"아래 단위는 근거가 뒷받침합니다. 그대로 넣으세요.\n{supported}\n"
-        "고친 답은 submit_answer로 다시 제출하세요.\n"
-        f"이전에 제출한 답:\n{submission.markdown}\n"
-        f"이전 not_found: {missing}"
-    )
-
-
-def _after_agent(state: Mapping[str, Any]) -> str:
-    return "verify" if state.get("submission") is not None else "finalize" if state.get("final") else "tools"
-
-
-def _after_verify(state: Mapping[str, Any]) -> str:
-    return "compose" if state.get("verified") is not None else "agent"
 
 
 def build_graph(
@@ -252,13 +195,11 @@ def build_graph(
                 )
             )
         if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
-            return {"final": True, "pending": (), "submission": _MISSING_SUBMISSION}
+            return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         try:
             result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
         except TimeoutError:
             guard()
-            if final and state["first_verified"] is not None:
-                return {"final": True, "pending": (), "submission": _MISSING_SUBMISSION}
             if budget.time_left() > 0 or final:
                 raise
             return {"final": final, "pending": (), "messages": messages}
@@ -333,15 +274,9 @@ def build_graph(
                         "checked": True,
                     }
             trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
-            return {
-                "submission": _Submission(accepted, args["answer"], not_found),
-                "messages": messages,
-                "pending": (),
-                "final": final,
-                "checked": True,
-            }
+            return {"draft": accepted, "not_found": not_found, "pending": (), "final": final, "checked": True}
         if final:
-            return {"final": True, "pending": (), "submission": _MISSING_SUBMISSION}
+            return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         if not pending or any(c.name == "submit_answer" for c in pending):
             return {
                 "messages": [
@@ -392,76 +327,29 @@ def build_graph(
 
     def check_evidence(state: _State) -> dict[str, Any]:
         guard()
-        submission = state["submission"]
-        if submission is None:
-            raise RuntimeError("missing_submission")
-        first = state["first_verified"]
-        if first is not None and submission.markdown is None:
-            return {"verified": first}
-
-        started = budget.elapsed
-        draft = submission.draft
-        kept = verify(
-            draft,
-            deps=deps,
-            ledger=ledger,
-            budget=budget,
-            check_cancel=guard,
-            cached_supported=state["verify_cache"],
-        )
+        draft = state["draft"] or parse_draft("", known=ledger.numbers)
+        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard)
         guard()
-        supported = set(kept)
-        unsupported = tuple(unit for i, unit in enumerate(draft.units) if i not in supported)
-        checked = _Verified(submission, kept, unsupported, 2 if state["verify_sent_back"] else 1)
-        sent_back = (
-            bool(unsupported)
-            and not state["verify_sent_back"]
-            and not state["final"]
-            and not budget.exhausted
-            and budget.time_left() >= COVERAGE_MIN_S
-        )
-        executor.steps.append(
-            dict(
-                tool="check_evidence",
-                removed=len(unsupported),
-                sent_back=sent_back,
-                seconds=round(budget.elapsed - started, 3),
-            )
-        )
-        if sent_back:
-            return {
-                "messages": [
-                    *state["messages"],
-                    HumanMessage(_evidence_correction(checked, sorted(ledger.numbers))),
-                ],
-                "submission": None,
-                "verify_sent_back": True,
-                "first_verified": checked,
-                "verify_cache": frozenset(verification_key(draft.units[i]) for i in kept),
-            }
-        return {"verified": first if first is not None and len(kept) < len(first.keep) else checked}
+        return {"draft": draft, "keep": kept}
 
     def compose_answer(state: _State) -> dict[str, Any]:
         guard()
-        checked = state["verified"]
-        if checked is None:
-            raise RuntimeError("missing_verification")
-        submission = checked.submission
+        draft = state["draft"]
+        if draft is None:
+            raise RuntimeError("missing_draft")
         answer = compose(
-            submission.draft,
+            draft,
             ledger,
-            keep=checked.keep,
-            not_found=submission.not_found,
+            keep=state["keep"],
+            not_found=state["not_found"],
             notices=tuple(dict.fromkeys(executor.notices)),
         )
         removed = [
-            dict(text=u.text, reason="unsupported", cited=list(u.evidence), round=checked.round)
-            for u in checked.unsupported
+            dict(text=u.text, reason="unsupported")
+            for i, u in enumerate(draft.units)
+            if i not in state["keep"]
         ]
-        removed.extend(
-            dict(text=t, reason="unsourced", cited=[], round=checked.round)
-            for t in submission.draft.unsourced
-        )
+        removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
         process = dict(
             steps=executor.steps,
             searched=ledger.searched,
@@ -493,10 +381,12 @@ def build_graph(
         graph.add_node(name, node)
     graph.add_edge(START, "prepare")
     graph.add_edge("prepare", "agent")
-    graph.add_conditional_edges("agent", _after_agent, ["verify", "finalize", "tools"])
+    graph.add_conditional_edges(
+        "agent", lambda s: "verify" if s["draft"] is not None else "finalize" if s["final"] else "tools"
+    )
     graph.add_edge("tools", "agent")
     graph.add_edge("finalize", "verify")
-    graph.add_conditional_edges("verify", _after_verify, ["agent", "compose"])
+    graph.add_edge("verify", "compose")
     graph.add_edge("compose", END)
     return graph.compile()
 
@@ -529,14 +419,12 @@ def run(
     initial: _State = dict(
         messages=[],
         pending=(),
-        submission=None,
+        draft=None,
+        not_found=(),
         rejected=False,
         checked=False,
         final=False,
-        verify_sent_back=False,
-        first_verified=None,
-        verify_cache=frozenset(),
-        verified=None,
+        keep=(),
         result=None,
     )
     result = None
@@ -557,12 +445,17 @@ def run(
                 "prepare": "agent",
                 "tools": "agent",
                 "finalize": "verify",
+                "verify": "compose",
                 "compose": "done",
             }.get(node, "agent")
             if node == "agent":
-                following = _after_agent(values)
-            elif node == "verify":
-                following = _after_verify(values)
+                following = (
+                    "verify"
+                    if values.get("draft") is not None
+                    else "finalize"
+                    if values.get("final")
+                    else "tools"
+                )
             progress(following)
             if values.get("result") is not None:
                 result = values["result"]
