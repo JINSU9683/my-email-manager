@@ -418,6 +418,28 @@ def test_thread_status_end_to_end_cites_last_mail():
     assert result.process["steps"][0]["tool"] == "thread_status"
 
 
+def test_thread_status_view_is_part_of_the_repeat_conditions():
+    deps = setup(
+        signed(
+            tool("thread_status", mail_id=1),
+            tool("thread_status", mail_id=1, view="mails"),
+            tool("thread_status", mail_id=1, view="overview"),
+        ),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("이 스레드의 흐름은?", deps=deps)
+
+    overview, mails, repeated = [m.text for m in deps.llm.calls[1][1] if isinstance(m, ToolMessage)]
+    assert "항목: 카드 없음" in overview and "view=mails" in overview
+    assert "마지막 [4]" in mails and "view=mails" not in mails
+    assert "앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeated
+    assert result.ledger.numbers == {1, 2, 3, 4}
+    assert [result.ledger.get(n).conditions for n in (1, 3)] == [
+        {"mail_id": 1, "view": "overview"},
+        {"mail_id": 1, "view": "mails"},
+    ]
+
+
 def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
     deps = setup(
         signed(
