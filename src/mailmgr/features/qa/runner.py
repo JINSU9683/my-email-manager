@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from mailmgr.features.qa.settings import load_limits
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
+question_cancelled: ContextVar[Callable[[], bool] | None] = ContextVar("question_cancelled", default=None)
 
 
 class Busy(RuntimeError):
@@ -216,6 +218,7 @@ class QaRunner:
         timers.append(Timer(limits.time_limit_s + FINAL_GRACE_S, arm, args=()))
         timers[0].daemon = True
         timers[0].start()
+        cancel_token = question_cancelled.set(execution.cancel.is_set)
         try:
             self.activity()
             deps = self.deps_factory(store)
@@ -252,6 +255,7 @@ class QaRunner:
                 raise SourceGone()
             return replace(result, tokens=execution.tokens())
         finally:
+            question_cancelled.reset(cancel_token)
             with self.lock:
                 finished.set()
                 for timer in timers:

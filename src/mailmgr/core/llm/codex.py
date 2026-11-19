@@ -8,9 +8,9 @@ Codex는 명령을 실행할 수 있는 에이전트이므로 다음과 같이 �
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -20,7 +20,10 @@ from typing import Any
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatResult
+
+from mailmgr.core.llm.cli_process import CliImages, json_objects, run_cli
 
 # Codex의 model_reasoning_effort 값. `max`는 받지 않으므로 가장 높은 값으로 바꾼다.
 _EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
@@ -30,20 +33,20 @@ _EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "
 _SAFE_ARG = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
 
-def resolve_executable(name: str) -> str:
+def resolve_executable(name: str) -> tuple[str, ...]:
     """실행 파일 경로를 찾는다. Windows에서는 확장자 없는 npm 셸 스크립트를 건너뛴다."""
     if sys.platform == "win32" and not Path(name).suffix:
         for ext in (".exe", ".cmd", ".bat"):
             found = shutil.which(name + ext)
             if found:
-                return found
+                return (found,)
     found = shutil.which(name)
     if found is None:
         raise FileNotFoundError(f"실행 파일을 찾지 못했다: {name}")
-    return found
+    return (found,)
 
 
-def render_prompt(messages: Sequence[BaseMessage]) -> str:
+def render_prompt(messages: Sequence[BaseMessage], images: CliImages | None = None) -> str:
     """대화 메시지를 한 프롬프트로 합친다. 역할을 태그로 구분한다."""
     parts: list[str] = []
     for m in messages:
@@ -55,15 +58,23 @@ def render_prompt(messages: Sequence[BaseMessage]) -> str:
             role = "assistant"
         else:
             role = m.type
-        parts.append(f"<{role}>\n{m.text}\n</{role}>")
+        text = images.text(m) if images is not None else m.text
+        parts.append(f"<{role}>\n{text}\n</{role}>")
     parts.append("Answer the last user message directly. Do not run commands or read files.")
     return "\n\n".join(parts)
 
 
 def build_command(
-    executable: str, model: str, effort: str | None, workdir: Path, out_file: Path
+    executable: str,
+    model: str,
+    effort: str | None,
+    workdir: Path,
+    out_file: Path,
+    *,
+    schema_file: Path | None = None,
+    images: Sequence[Path] = (),
 ) -> list[str]:
-    if not _SAFE_ARG.match(model):
+    if not _SAFE_ARG.fullmatch(model):
         raise ValueError(f"허용하지 않는 모델 이름 형식: {model!r}")
     cmd = [
         executable,
@@ -80,13 +91,34 @@ def build_command(
         "--ignore-rules",
         "--color",
         "never",
-        "--output-last-message",
-        str(out_file),
+        "--json",
     ]
     if effort:
         cmd += ["--config", f'model_reasoning_effort="{_EFFORT[effort]}"']
+    if schema_file is not None:
+        cmd += ["--output-schema", str(schema_file)]
+    for image in images:
+        cmd += ["-i", str(image)]
+    cmd += ["--output-last-message", str(out_file)]
     cmd.append("-")  # 프롬프트는 표준 입력으로 넘긴다(명령줄 길이 제한, 프로세스 목록 노출 방지)
     return cmd
+
+
+def _usage(stdout: str) -> UsageMetadata | None:
+    for event in json_objects(stdout):
+        usage = event.get("usage")
+        if event.get("type") != "turn.completed" or not isinstance(usage, dict):
+            continue
+        input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
+        if type(input_tokens) is int and type(output_tokens) is int:
+            cache = usage.get("cached_input_tokens")
+            return UsageMetadata(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+                input_token_details=InputTokenDetails(cache_read=cache) if type(cache) is int else {},
+            )
+    return None
 
 
 class ChatCodexExec(BaseChatModel):
@@ -106,23 +138,34 @@ class ChatCodexExec(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        exe = resolve_executable(self.executable)
+        exe, *prefix = resolve_executable(self.executable)
         with tempfile.TemporaryDirectory(prefix="mailmgr-codex-") as tmp:
-            workdir = Path(tmp) / "work"
+            root = Path(tmp)
+            workdir = root / "work"
             workdir.mkdir()
-            out_file = Path(tmp) / "last.txt"
-            proc = subprocess.run(  # noqa: S603  # 인자는 목록으로 넘기고 셸을 쓰지 않는다
-                build_command(exe, self.model, self.effort, workdir, out_file),
-                input=render_prompt(messages),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout,
-                check=False,
+            images = CliImages(root)
+            prompt = render_prompt(messages, images)
+            out_file = root / "last.txt"
+            schema_file = None
+            if (schema := kwargs.get("output_schema")) is not None:
+                schema_file = root / "schema.json"
+                schema_file.write_text(json.dumps(schema), encoding="utf-8")
+            cmd = build_command(
+                exe,
+                self.model,
+                self.effort,
+                workdir,
+                out_file,
+                schema_file=schema_file,
+                images=[path for _, path in images.files],
+            )
+            cmd[1:1] = prefix
+            proc = run_cli(
+                cmd, input=prompt, cwd=workdir, timeout=self.timeout, cancelled=kwargs.get("cancelled")
             )
             if proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout).strip()[-500:]
-                raise RuntimeError(f"codex exec 실패(종료 코드 {proc.returncode}): {tail}")
+                raise RuntimeError(f"codex exec 실패(종료 코드 {proc.returncode})")
             text = out_file.read_text(encoding="utf-8").strip() if out_file.exists() else ""
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(text))])
+        return ChatResult(
+            generations=[ChatGeneration(message=AIMessage(text, usage_metadata=_usage(proc.stdout)))]
+        )

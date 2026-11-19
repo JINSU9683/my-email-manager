@@ -54,9 +54,11 @@ from mailmgr.core.llm.tools import (
     ToolCall,
     ToolSpec,
     ToolsUnsupported,
+    cli_tool_schema,
     json_messages,
     json_system,
     native_calls,
+    parse_cli_calls,
     parse_json_call,
     unsupported_error,
 )
@@ -215,7 +217,7 @@ def _unavailable(exc: Exception) -> bool:
     return "Connection" in name or "Timeout" in name
 
 
-def _timeout(exc: Exception) -> bool:
+def _timeout(exc: BaseException | None) -> bool:
     return isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "Timeout" in type(exc).__name__
 
 
@@ -364,6 +366,7 @@ class LlmGateway:
         wait_limit: float | None = None,
         tools: Sequence[ToolSpec] | None = None,
         server_wait: bool = False,
+        cancelled: Callable[[], bool] | None = None,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
@@ -379,6 +382,7 @@ class LlmGateway:
             wait_limit=wait_limit,
             tools=tools,
             server_wait=server_wait,
+            cancelled=cancelled,
         ).run(partial(insert_run, conn))
 
     def prepare(
@@ -393,6 +397,7 @@ class LlmGateway:
         wait_limit: float | None = None,
         tools: Sequence[ToolSpec] | None = None,
         server_wait: bool = False,
+        cancelled: Callable[[], bool] | None = None,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -400,10 +405,10 @@ class LlmGateway:
         남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
         """
         st = load_stage(self.config, stage)
-        if tools and st.tool_mode == "json":
+        ep = load_endpoint(self.config, st.endpoint)
+        if tools and ep.kind not in CLI_KINDS and st.tool_mode == "json":
             st = replace(st, response_format="json")
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
-        ep = load_endpoint(self.config, st.endpoint)
         remember_prompt(self.config, st)
 
         # 모델 객체는 실제로 부를 때 만든다(밖에서 부르는 호출을 다시 준비해도 연결을 새로 만들지 않는다).
@@ -429,6 +434,7 @@ class LlmGateway:
             wait_limit,
             tools,
             server_wait=server_wait,
+            cancelled=cancelled,
         )
 
     def input_chars(self, stage: str) -> int:
@@ -460,10 +466,17 @@ class LlmGateway:
 
         try:
             chat = self._model(ep, st)
+
+            def ping(_: float | None) -> BaseMessage:
+                messages = [HumanMessage("Reply with the single word: pong")]
+                if ep.kind in CLI_KINDS:
+                    return chat.invoke(messages, cancelled=cancelled)
+                return chat.invoke(messages)
+
             reply = self.rate_limiter.call(
                 self._rate_key(ep),
                 ep.rpm,
-                lambda _: chat.invoke([HumanMessage("Reply with the single word: pong")]),
+                ping,
                 notify=notify,
                 cancelled=cancelled,
             )
@@ -539,6 +552,7 @@ class LlmCall:
         tools: Sequence[ToolSpec] | None = None,
         *,
         server_wait: bool = False,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -551,6 +565,8 @@ class LlmCall:
         )
         self.rate_limiter, self.rate_key, self.wait_limit = rate_limiter, rate_key, wait_limit
         self.tools = tuple(tools or ())
+        self.cli = ep.kind in CLI_KINDS
+        self.cancelled = cancelled if self.cli else None
 
     def run_detached(self) -> DetachedResult:
         """DB 연결 없이 모델을 부른다(보조 스레드에서 불러도 된다). 기록은 save(conn) 때 쓴다."""
@@ -572,8 +588,8 @@ class LlmCall:
         base_server = limiter.server_delay() if self.server_wait else 0.0
         model = self.model(st, None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
-        if self.tools and st.tool_mode == "json":
-            system = json_system(st.system_prompt, self.tools)
+        if self.tools and (self.cli or st.tool_mode == "json"):
+            system = json_system(st.system_prompt, self.tools, cli=self.cli)
         limit = input_limit(ep, st) if fit is not None else NO_LIMIT
         body = list(fit(limit)) if fit is not None else list(self.messages)
         full = [*system, *body]
@@ -605,7 +621,7 @@ class LlmCall:
             stop: KeepsRuns | None = None
             clipped = False
             sends = 0
-            invalid = False
+            invalid = interrupted = False
 
             try:
                 attempt_messages = (
@@ -626,6 +642,7 @@ class LlmCall:
                     deadline=shifted,
                     stats=stats,
                     server_wait=self.server_wait,
+                    cancelled=self.cancelled,
                 )
                 invalid = True  # 여기부터의 실패는 모델 전송이 아닌 응답 형식·단계 검증이다.
                 text = _text_of(reply).strip()
@@ -637,7 +654,9 @@ class LlmCall:
                     raise InvalidResponse("출력 한도에 도달함")
                 if self.tools:
                     try:
-                        if st.tool_mode == "json":
+                        if self.cli:
+                            tool_calls = parse_cli_calls(text)
+                        elif st.tool_mode == "json":
                             tool_calls = parse_json_call(text)
                         else:
                             tool_calls = native_calls(reply)
@@ -648,10 +667,20 @@ class LlmCall:
                         raise InvalidResponse("도구 호출 형식 오류") from None
                 if not text and not tool_calls:
                     raise InvalidResponse("빈 응답")
+                if self.cli and not self.tools and st.response_format == "json":
+                    try:
+                        if not isinstance(json.loads(text), dict):
+                            raise ValueError
+                    except ValueError:
+                        raise InvalidResponse("JSON 객체 형식 오류") from None
                 if self.validate is not None:
                     self.validate(text)
             except TestStopped:
-                raise
+                if not self.cli:
+                    raise
+                if not sends:
+                    raise InterruptedError("stopped") from None
+                interrupted, status, error = True, "failed", "TestStopped"
             except RateLimited as exc:
                 if not stats.http_429_count:
                     # 보내기 전에 자리가 나지 않았다. 호출이 없었으므로 기록하지 않는다.
@@ -702,6 +731,8 @@ class LlmCall:
             )
             run_id = record(row)
             sent.append(row)
+            if interrupted:
+                raise InterruptedError("stopped")
             if tools_error is not None:
                 raise tools_error from None
             if stop is not None:
@@ -713,10 +744,13 @@ class LlmCall:
                         if deadline is not None and self.server_wait
                         else deadline
                     )
-                    if resend < len(TRANSIENT_DELAYS):
+                    if resend < len(TRANSIENT_DELAYS) and not (self.cli and _timeout(stop.__cause__)):
                         delay = TRANSIENT_DELAYS[resend]
                         if shifted is None or limiter.clock() + delay + MIN_RETRY_SECONDS <= shifted:
-                            limiter.wait(delay)
+                            try:
+                                limiter.wait(delay, cancelled=self.cancelled)
+                            except TestStopped:
+                                raise InterruptedError("stopped") from None
                             resend += 1
                             continue
                 raise stop
@@ -751,6 +785,14 @@ class LlmCall:
         return st
 
     def _send(self, chat: BaseChatModel, messages: Sequence[BaseMessage]) -> BaseMessage:
+        if self.cli:
+            schema = None
+            if self.tools:
+                schema = cli_tool_schema(self.tools)
+                messages = json_messages(messages)
+            elif self.st.response_format == "json":
+                schema = {"type": "object"}
+            return chat.invoke(messages, output_schema=schema, cancelled=self.cancelled)
         if self.tools and self.st.tool_mode == "json":
             return chat.invoke(json_messages(messages))
         if self.tools:

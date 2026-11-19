@@ -123,10 +123,10 @@ class RateLimiter:
         # 서버 429 때문에 기다린 구간(겹치지 않게 합친 [시작, 끝]). 질문 실행 시간에서 뺀다.
         self._server_spans: list[tuple[float, float]] = []
 
-    def wait(self, seconds: float) -> None:
+    def wait(self, seconds: float, *, cancelled: Callable[[], bool] | None = None) -> None:
         """일시 실패 대기. 실제·가짜 시계 모두 같은 방식으로 재고 중단을 확인한다."""
         end = self.clock() + seconds
-        stopped = _StopCheck(self.clock)
+        stopped = _StopCheck(self.clock, cancelled)
         while True:
             stopping = stopped()
             remaining = end - self.clock()
