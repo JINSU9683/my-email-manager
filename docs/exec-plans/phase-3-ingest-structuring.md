@@ -1011,9 +1011,9 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
 
 선행: T17·T17b·T17c(T18 생략). 조정자가 맡는다(개요서 HTML은 워커에 맡길 수 있다). 사용자 확인 지점 6. 끝나면 **P3 개선 단계** 계획을 새로 만든다(현재 상태를 기준선으로 측정하고 개선 후보를 도출, 사용자 결정 2026-11-19).
 
-- [ ] 실제 코드를 확인하고 `docs/ARCHITECTURE.md`를 고친다(문서 계보, 스레드 카드, 스레드 계층 색인, 해석 순서, 구현 상태) → `overview/index.html` 동기화([개요서 작성 규칙](../../overview/OVERVIEW_GUIDE.md)).
-- [ ] `docs/CHANGELOG.md` Unreleased, `AGENTS.md`의 프로젝트 개요(200자 이내) 재검토와 실행 명령(`mailmgr search eval`, `qa eval --repeat`).
-- [ ] [회사 PC 필수 확인](2026-11-11-company-pc-check.md)에 P3 항목을 더한다.
+- [x] 실제 코드를 확인하고 `docs/ARCHITECTURE.md`를 고친다(문서 계보, 스레드 카드, 스레드 계층 색인, 해석 순서, 구현 상태) → `overview/index.html` 동기화([개요서 작성 규칙](../../overview/OVERVIEW_GUIDE.md)). (`83335d4`·`5d8fc5e`, 개요서 `3868d02`)
+- [x] `docs/CHANGELOG.md` Unreleased, `AGENTS.md`의 프로젝트 개요(200자 이내) 재검토와 실행 명령(`mailmgr search eval`, `qa eval --repeat`). (`8898a0a`)
+- [x] [회사 PC 필수 확인](2026-11-11-company-pc-check.md)에 P3 항목을 더한다. (G절 20~27번)
   - 실제 메일에서 카드 생성 시간, 형식 실패율, 근거 문장 확인 통과율, `truncated` 비율(숫자만)
   - 최근 스레드 20개의 카드를 사용자가 보고 맞은 수(진행 상태, 한 줄)
   - 올린 뒤 첫 야간 실행의 카드 생성과 다시 임베딩에 걸린 시간, 스레드 번호가 바뀌어 다시 만들어진 카드 수
@@ -1022,7 +1022,7 @@ def test_item_without_verbatim_quote_is_dropped_and_counted():
   - 사내 모델로 `thread_card` 단계를 돌린 결과
   - 적재 화면의 실패 항목에 스레드 카드가 스레드 제목으로 보이고, 다시 시도로 풀리는지
 - [ ] 전체 검증 명령, 옵트인 로컬 모델 시험, `graphify update .`.
-- [ ] `git diff master...p3-ingest-structuring`에서 시크릿과 샘플 내용 유출을 확인한다.
+- [x] `git diff master...p3-ingest-structuring`에서 시크릿과 샘플 내용 유출을 확인한다. (2026-11-19: 198파일·147커밋, `pst_sample/`·보고서·데이터 파일 0, 키 형식 0, 메일 주소는 `example.test`·`.invalid`뿐)
 - [ ] 사용자 브라우저 확인(개발 PC, 샘플 사본): 적재 화면의 "문서 계보" 단계, LLM 단계 탭의 "스레드 카드", 질문 탭에서 판을 묻는 질문과 스레드 상태를 묻는 질문. 스레드 카드 문서는 데이터 폴더의 `okf/ai/threads/`에서 파일로 열어 본다.
 - [ ] 사용자 승인 뒤 `master` 병합, 회사 전달 묶음 만들기(저장소 밖 전달 스크립트 `make-transfer.ps1`: 번들, 화면 빌드, README). README 템플릿(`mailmgr-transfer/README-template.txt`)에 설치·갱신·실행 명령과 함께 P3 확인 항목, 해석 단계의 문맥 길이를 맞추는 방법, 올린 뒤 첫 야간 실행이 평소보다 오래 걸린다는 안내를 넣는다.
 - [ ] 이 계획의 `status`를 `completed`로 바꾸고 남은 문제를 진행 기록에 적는다.
