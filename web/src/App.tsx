@@ -6,18 +6,19 @@ import { MailViewer } from './viewer.tsx'
 import { SearchView } from './search.tsx'
 import { RulesView } from './rules.tsx'
 import { MailboxView } from './mailbox.tsx'
+import { CardsView } from './cards.tsx'
 import { HealthBadge } from './health.tsx'
 import { QuoteFailuresView } from './quote-failures.tsx'
 
 const AskView = lazy(() => import('./ask.tsx').then(module => ({ default: module.AskView })))
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
-const TABS = ['메일함', '검색', '질문', '판단함', '제외함', '등재 규칙', '파싱 실패', '초기 구축', '설정'] as const
+const TABS = ['메일함', '스레드 카드', '검색', '질문', '판단함', '제외함', '등재 규칙', '파싱 실패', '초기 구축', '설정'] as const
 type Tab = (typeof TABS)[number]
 // 아침 알림은 #decisions로 연다
-const HASH: Record<string, Tab> = { '#mail': '메일함', '#sources': '초기 구축', '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙', '#quote-failures': '파싱 실패' }
-const HASH_OF: Partial<Record<Tab, string>> = { 메일함: '#mail', '초기 구축': '#sources', 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules', '파싱 실패': '#quote-failures' }
-const hashTab = () => /^#ask(?:\/\d+)?$/.test(window.location.hash) ? '질문' : HASH[window.location.hash.replace(/^#mail\/\d+$/, '#mail')] ?? null
+const HASH: Record<string, Tab> = { '#mail': '메일함', '#cards': '스레드 카드', '#sources': '초기 구축', '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙', '#quote-failures': '파싱 실패' }
+const HASH_OF: Partial<Record<Tab, string>> = { 메일함: '#mail', '스레드 카드': '#cards', '초기 구축': '#sources', 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules', '파싱 실패': '#quote-failures' }
+const hashTab = () => /^#ask(?:\/\d+)?$/.test(window.location.hash) ? '질문' : HASH[window.location.hash.replace(/^(#mail|#cards)\/\d+$/, '$1')] ?? null
 
 export default function App() {
   const route = /^\/mail\/(\d+)(?:\/attachment\/(\d+))?\/?$/.exec(window.location.pathname)
@@ -30,11 +31,20 @@ function HomeApp() {
   const [error, setError] = useState(false)
   const [chosenTab, setTab] = useState<Tab | null>(hashTab)
   const askHash = useRef('#ask')
+  const cardsLocation = useRef('#cards')
+  const otherSearch = useRef('')
   const tab = chosenTab ?? (setup?.completed ? '메일함' : '초기 구축')
+  const rememberCards = () => { cardsLocation.current = window.location.search + window.location.hash }
   const choose = (name: Tab) => {
     if (/^#ask(?:\/\d+)?$/.test(window.location.hash)) askHash.current = window.location.hash
+    if (tab === '스레드 카드') rememberCards()
+    else if (name === '스레드 카드') otherSearch.current = window.location.search
+    const search = tab === '스레드 카드' ? otherSearch.current : window.location.search
+    const location = name === '스레드 카드'
+      ? cardsLocation.current
+      : search + (name === '질문' ? askHash.current : HASH_OF[name] ?? '')
     setTab(name)
-    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${name === '질문' ? askHash.current : HASH_OF[name] ?? ''}`)
+    window.history.replaceState(null, '', window.location.pathname + location)
     // 마법사는 탭을 나가면 사라지고 돌아올 때 setup으로 단계를 정한다. 처음 받은 값은 그사이
     // 진행(연결 시험·적재 시작·첫 물결)을 모르므로 돌아올 때마다 서버 단계를 다시 받는다.
     if (name === '초기 구축' && setup && !setup.completed) {
@@ -43,12 +53,21 @@ function HomeApp() {
       request<Setup>('/setup').then(setSetup).catch(() => { setSetup(previous); setError(true) })
     }
   }
+  const openCardMail = (mid: number) => {
+    rememberCards()
+    window.history.pushState(null, '', `${window.location.pathname}${otherSearch.current}#mail/${mid}`)
+    setTab('메일함')
+  }
 
   useEffect(() => {
     const sync = () => setTab(hashTab())
     window.addEventListener('hashchange', sync)
+    window.addEventListener('popstate', sync)
     void request<Setup>('/setup').then(setSetup).catch(() => setError(true))
-    return () => window.removeEventListener('hashchange', sync)
+    return () => {
+      window.removeEventListener('hashchange', sync)
+      window.removeEventListener('popstate', sync)
+    }
   }, [])
 
   return (
@@ -56,7 +75,7 @@ function HomeApp() {
       <header className="topbar">
         <h1>이메일 매니저</h1>
         <nav>
-          {TABS.filter((name) => !['메일함', '검색', '질문', '파싱 실패'].includes(name) || setup?.completed).map((name) => (
+          {TABS.filter((name) => !['메일함', '스레드 카드', '검색', '질문', '파싱 실패'].includes(name) || setup?.completed).map((name) => (
             <button
               key={name}
               type="button"
@@ -69,11 +88,13 @@ function HomeApp() {
         </nav>
         <HealthBadge onNavigate={(target) => { choose('설정'); window.setTimeout(() => document.getElementById(target ?? 'build-progress')?.scrollIntoView({ behavior: 'smooth' }), 0) }} />
       </header>
-      <main className={tab === '메일함' ? 'mailbox-main' : tab === '질문' ? 'qa-main' : undefined}>
+      <main className={tab === '메일함' || tab === '스레드 카드' ? 'mailbox-main' : tab === '질문' ? 'qa-main' : undefined}>
         {error && <p className="error" role="alert">초기 구축 상태를 읽지 못했습니다. 서버 연결을 확인하고 새로고침하세요.</p>}
         <h2>{tab === '초기 구축' && setup?.completed ? '메일 원천' : tab}</h2>
         {tab === '질문' ? setup?.completed ? <Suspense fallback={<p>질문 화면을 읽고 있습니다.</p>}><AskView /></Suspense> : <p className="muted">초기 구축을 마치면 질문할 수 있습니다.</p> : tab === '메일함' ? setup?.completed ? <MailboxView /> : <p className="muted">초기 구축을 마치면 메일함을 볼 수 있습니다.</p> : tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
+        ) : tab === '스레드 카드' ? (
+          setup?.completed ? <CardsView onOpenMail={openCardMail} /> : <p className="muted">초기 구축을 마치면 스레드 카드를 볼 수 있습니다.</p>
         ) : tab === '제외함' ? (
           <ExcludedView />
         ) : tab === '등재 규칙' ? <RulesView /> : tab === '파싱 실패' ? setup?.completed ? <QuoteFailuresView /> : <p className="muted">초기 구축을 마치면 파싱 실패를 볼 수 있습니다.</p> : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
