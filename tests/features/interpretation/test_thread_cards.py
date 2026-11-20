@@ -19,6 +19,8 @@ from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, LlmUnavailable, MemoryCredentialStore
 from mailmgr.features.interpretation import thread_cards as tc
 
+DETAIL_STAGE = "thread_card_detail"
+
 
 class Env:
     def __init__(self, root: Path) -> None:
@@ -27,6 +29,7 @@ class Env:
         self.states: dict[int, str] = {}
         self.calls: list[tuple[str, str]] = []
         self.response: str | None = None
+        self.detail_response = "시험 조건을 검토했고 일정이 확정되었습니다."
         self.error: Exception | None = None
         self.gateway = LlmGateway(MemoryCredentialStore(), root / "logs", self.models)
 
@@ -113,6 +116,8 @@ class Env:
                 owner.calls.append((st.stage, text))
                 if owner.error:
                     raise owner.error
+                if st.stage == DETAIL_STAGE:
+                    return AIMessage(owner.detail_response)
                 if st.stage == tc.THREAD_STAGE:
                     numbers = [int(n) for n in re.findall(r"(?m)^\[(\d+)\]", text)]
                     response = {
@@ -218,9 +223,15 @@ def test_version_label_is_in_input_and_not_in_fingerprint(env: Env) -> None:
     assert after.members[0].files[0][0].endswith("(판 1/2)")
 
 
-def test_format_two_regenerates_card_and_keeps_old_line_and_role(env: Env) -> None:
+def test_format_one_card_gains_detail_without_regenerating(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
     body = "검토 일정 조정을 논의합니다. " * 10
     env.add(1, body=body)
+    runner = recent_runner(env, batch_size=1)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    env.calls.clear()
+    env.c.execute("DELETE FROM thread_card WHERE thread_id=1")
     old_payload = json.dumps([1, [(1, body, [])]], ensure_ascii=False, separators=(",", ":"))
     old_hash = hashlib.sha256(old_payload.encode()).hexdigest()
     env.c.execute(
@@ -231,55 +242,102 @@ def test_format_two_regenerates_card_and_keeps_old_line_and_role(env: Env) -> No
     env.c.execute(
         "INSERT INTO thread_card_mail VALUES (1,1,'고정된 한 줄','request',?)", (tc.body_hash(body),)
     )
-    env.response = json.dumps(
-        {
-            "summary": "판 2 요약",
-            "detail": "일정 조정을 논의했습니다. " + "가" * 600,
-            "mails": [{"n": 1, "line": "새 한 줄", "role": "decision"}],
-        }
-    )
-
-    assert tc.pending_threads(env.c, env.state, ()) == [1]
-    assert env.make() == JobState.DONE
+    env.detail_response = "<p>일정 조정을 논의했습니다.</p> " + "가" * 600
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
     card = env.card()
-    assert (card["format"], card["summary"], card["detail"]) == (2, "판 2 요약", "일정 조정을 논의했습니다.")
-    assert card["input_hash"] != old_hash
+    assert (card["format"], card["summary"], card["detail"]) == (1, "판 1 요약", "일정 조정을 논의했습니다.")
+    assert card["input_hash"] == card["detail_hash"] == old_hash
     assert tuple(env.c.execute("SELECT line,role FROM thread_card_mail").fetchone()) == (
         "고정된 한 줄",
         "request",
     )
-    assert [stage for stage, _ in env.calls] == [tc.THREAD_STAGE]
+    assert [stage for stage, _ in env.calls] == [DETAIL_STAGE]
     params = json.loads(
-        env.c.execute("SELECT params FROM ai_run WHERE id=?", (card["ai_run_id"],)).fetchone()[0]
+        env.c.execute("SELECT params FROM ai_run WHERE stage=? ORDER BY id DESC", (DETAIL_STAGE,)).fetchone()[
+            0
+        ]
     )
     assert params["detail_clipped"] == 1
     assert tc.pending_threads(env.c, env.state, ()) == []
+    env.calls.clear()
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert env.calls == []
 
 
-@pytest.mark.parametrize("detail_fields", [{}, {"detail": ""}])
-def test_empty_or_missing_detail_is_saved_and_counted(env: Env, detail_fields: dict[str, str]) -> None:
+@pytest.mark.parametrize("response", ["", "<p></p> ![그림](img:x)"])
+def test_empty_detail_retries_then_marks_hash_without_touching_card(env: Env, response: str) -> None:
     from mailmgr.features.interpretation.recent import RECENT
 
     env.add(1)
-    env.response = json.dumps(
-        {"summary": "일정 검토", "mails": [{"n": 1, "line": "일정 공유"}], **detail_fields}
-    )
+    env.detail_response = response
     runner = recent_runner(env, batch_size=1)
     jid = runner.submit(RECENT)
     assert runner.run(jid) == JobState.DONE
     assert (env.card()["status"], env.card()["detail"]) == ("done", "")
+    assert env.card()["detail_hash"] == env.card()["input_hash"]
     assert [stage for stage, _ in env.calls].count(tc.THREAD_STAGE) == 1
+    assert [stage for stage, _ in env.calls].count(DETAIL_STAGE) == 3
     result = json.loads(
         env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
     )
     assert result["empty_card_details"] == 1
+    assert result["processed_card_details"] == 1
+    env.calls.clear()
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    assert env.calls == []
+
+
+def test_card_regeneration_clears_detail_until_new_detail_batch(env: Env) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    runner = recent_runner(env, batch_size=1)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    original_hash = env.card()["detail_hash"]
+    assert original_hash and env.card()["detail"]
+    env.add(2, parent=1)
+    jid = runner.submit(RECENT)
+    assert runner.run(jid, max_batches=1) == JobState.RUNNING
+    assert (env.card()["detail"], env.card()["detail_hash"]) == ("", "")
+    assert env.card()["input_hash"] != original_hash
+    env.detail_response = "회신을 받아 새 일정을 확정했습니다."
+    assert runner.run(jid) == JobState.DONE
+    assert env.card()["detail"] == env.detail_response
+    assert env.card()["detail_hash"] == env.card()["input_hash"]
+
+
+def test_detail_is_not_saved_for_replaced_card(env: Env) -> None:
+    import sqlite3
+
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    assert env.make() == JobState.DONE
+    original = env.models
+
+    def models(ep: Any, st: Any, key: Any) -> Any:
+        if st.stage == DETAIL_STAGE:
+            with sqlite3.connect(env.store.data_dir / "mail.db") as other:
+                other.execute(
+                    "UPDATE thread_card SET input_hash='다른 입력 지문',summary='새 카드' WHERE thread_id=1"
+                )
+        return original(ep, st, key)
+
+    env.gateway.chat_factory = models
+    runner = recent_runner(env, batch_size=1)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
+    card = env.card()
+    assert (card["summary"], card["detail"], card["detail_hash"]) == ("새 카드", "", "")
 
 
 def test_rule_card_makes_no_llm_call(env: Env) -> None:
     env.add(1, body="확인했습니다.")
-    assert env.make() == JobState.DONE
+    from mailmgr.features.interpretation.recent import RECENT
+
+    runner = recent_runner(env)
+    assert runner.run(runner.submit(RECENT)) == JobState.DONE
     assert (env.card()["method"], env.card()["detail"]) == ("rule", "")
-    assert env.calls == []
+    assert env.card()["detail_hash"] == "" and env.calls == []
 
 
 def test_no_gateway_makes_only_rule_cards(env: Env) -> None:
@@ -474,7 +532,12 @@ def test_recent_order_is_files_then_card_then_mail_stage(env: Env) -> None:
     env.file(1, ready=False)
     runner = recent_runner(env)
     assert runner.run(runner.submit(RECENT)) == JobState.DONE
-    assert [s for s, _ in env.calls] == ["attachment_description", tc.THREAD_STAGE, "mail_interpretation"]
+    assert [s for s, _ in env.calls] == [
+        "attachment_description",
+        tc.THREAD_STAGE,
+        DETAIL_STAGE,
+        "mail_interpretation",
+    ]
     assert env.c.execute("SELECT summary FROM mail_interpretation").fetchone()[0] == "기존 메일 요약"
     assert env.c.execute("SELECT relation FROM file_relation").fetchone()[0] == "기존 관계"
 
@@ -507,6 +570,7 @@ def test_batch_size_one_commits_file_card_and_each_mail_separately(env: Env) -> 
     for stage, cards, mails in [
         ("attachment_description", 0, 0),
         (tc.THREAD_STAGE, 1, 0),
+        (DETAIL_STAGE, 1, 0),
         ("mail_interpretation", 1, 1),
         ("mail_interpretation", 1, 2),
     ]:
@@ -514,7 +578,7 @@ def test_batch_size_one_commits_file_card_and_each_mail_separately(env: Env) -> 
         assert env.calls[-1][0] == stage
         assert env.c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == cards
         assert env.c.execute("SELECT COUNT(*) FROM mail_interpretation").fetchone()[0] == mails
-    assert len(env.calls) == 4
+    assert len(env.calls) == 5
     assert runner.run(jid) == JobState.DONE
 
 
@@ -626,7 +690,12 @@ def test_recent_interprets_restored_member_files_before_card(env: Env) -> None:
     runner = recent_runner(env, batch_size=1)
     assert runner.run(runner.submit(RECENT)) == JobState.DONE
     assert env.card()["mail_count"] == 2
-    assert [s for s, _ in env.calls] == ["attachment_description", tc.THREAD_STAGE, "mail_interpretation"]
+    assert [s for s, _ in env.calls] == [
+        "attachment_description",
+        tc.THREAD_STAGE,
+        DETAIL_STAGE,
+        "mail_interpretation",
+    ]
 
 
 @pytest.mark.parametrize("invalid_response", [False, True])

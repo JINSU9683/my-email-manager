@@ -50,8 +50,11 @@ def test_open_store_adds_detail_to_existing_card_table(tmp_path: Path) -> None:
         assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='thread_card'").fetchone()[0] == (
             rootpage
         )
-        assert tuple(conn.execute("SELECT summary,detail,input_hash,format FROM thread_card").fetchone()) == (
+        assert tuple(
+            conn.execute("SELECT summary,detail,detail_hash,input_hash,format FROM thread_card").fetchone()
+        ) == (
             "기존 요약",
+            "",
             "",
             "판 1 지문",
             1,

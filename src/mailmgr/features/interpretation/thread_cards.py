@@ -16,17 +16,20 @@ from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import THREAD_INTERPRETED, publish
 from mailmgr.core.jobs import BatchContext, BatchResult, NeedsPreparation, OutsideWork
-from mailmgr.core.llm import LlmGateway, LlmUnavailable, load_stage
+from mailmgr.core.llm import LlmGateway, LlmResult, LlmUnavailable, load_stage
 from mailmgr.core.llm.runs import record_run_counts
 from mailmgr.core.store import now_utc
 from mailmgr.features.interpretation.domain.thread_card import (
+    DETAIL_REMINDER,
     FORMAT,
+    REMINDER,
     Card,
     Line,
     Member,
     assemble,
     build_card,
     check_reply,
+    detail_reply,
     fingerprint,
     keep_lines,
     rule_card,
@@ -35,6 +38,7 @@ from mailmgr.features.interpretation.domain.thread_card import (
 from mailmgr.features.interpretation.service import MailState, Release, _OutsideCalls, mail_files
 
 THREAD_STAGE = "thread_card"
+DETAIL_STAGE = "thread_card_detail"
 CARDS = "interpretation.thread_cards"
 Owners = Callable[[sqlite3.Connection], Collection[str]]
 
@@ -196,7 +200,28 @@ def is_pending(conn: sqlite3.Connection, value: ThreadInput) -> bool:
     return old is None or value.input_hash not in (old["input_hash"], old["failed_hash"])
 
 
-def pending_threads(conn: sqlite3.Connection, state: MailState, owners: Collection[str]) -> list[int]:
+def pending_detail_hash(conn: sqlite3.Connection, thread_id: int) -> str | None:
+    row = conn.execute(
+        "SELECT input_hash FROM thread_card WHERE thread_id=? AND method='llm' AND status='done'"
+        " AND detail_hash<>input_hash",
+        (thread_id,),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
+def pending_threads(
+    conn: sqlite3.Connection, state: MailState, owners: Collection[str], *, include_details: bool = False
+) -> list[int]:
+    details = (
+        dict(
+            conn.execute(
+                "SELECT thread_id,input_hash FROM thread_card"
+                " WHERE method='llm' AND status='done' AND detail_hash<>input_hash"
+            )
+        )
+        if include_details
+        else {}
+    )
     result = []
     for row in conn.execute("SELECT id FROM thread ORDER BY id"):
         value = thread_input(conn, int(row[0]), state, owners)
@@ -209,7 +234,7 @@ def pending_threads(conn: sqlite3.Connection, state: MailState, owners: Collecti
                 )
             ):
                 result.append(int(row[0]))
-        elif is_pending(conn, value):
+        elif is_pending(conn, value) or details.get(value.thread_id) == value.input_hash:
             result.append(value.thread_id)
     return result
 
@@ -238,60 +263,98 @@ class CardMaker(_OutsideCalls):
         self.outside = outside or OutsideWork()
         self.acquire, self.acquire_model = acquire, acquire_model
 
-    def process_item(self, ctx: BatchContext, value: ThreadInput) -> int | None:
-        """저장한 카드의 상세 길이를 돌려준다."""
+    def _generate(
+        self,
+        conn: sqlite3.Connection,
+        stage_name: str,
+        value: ThreadInput,
+        reminder: str,
+        validate: Callable[[str], object],
+        sent: dict[str, bool] | None = None,
+    ) -> LlmResult:
+        if self.gateway is None:
+            raise RuntimeError("LLM 연결이 없다")
+        acquire = partial(self.acquire_model, stage_name) if self.acquire_model else self.acquire
+        if acquire:
+            self.outside.get(("acquire", stage_name), acquire, thread=False)
+        stage = load_stage(self.gateway.config, stage_name)
+        budget = (
+            self.gateway.input_chars(stage_name)
+            - len(stage.system_prompt or "")
+            - len(stage.retry_prompt or "")
+        )
+
+        def messages(limit: int, *, record: bool = True) -> list[BaseMessage]:
+            material, truncated = assemble(
+                value.title, value.people, value.members, max(0, min(budget, limit) - len(wrap("", reminder)))
+            )
+            if record and sent is not None:
+                sent["truncated"] = truncated
+            return [HumanMessage(wrap(material, reminder))]
+
+        return self._invoke(conn, stage_name, messages(budget, record=False), validate=validate, fit=messages)
+
+    def process_item(self, ctx: BatchContext, value: ThreadInput) -> None:
         try:
             card = rule_card(value.members)
             method, model, run_id = "rule", None, None
             sent = self.outside.remember(("card_sent", value.thread_id), lambda: {"truncated": False})
             if card is None:
                 if self.gateway is None:
-                    return None
+                    return
                 method = "llm"
-                acquire = partial(self.acquire_model, THREAD_STAGE) if self.acquire_model else self.acquire
-                if acquire:
-                    self.outside.get(("acquire", THREAD_STAGE), acquire, thread=False)
-                stage = load_stage(self.gateway.config, THREAD_STAGE)
-                budget = (
-                    self.gateway.input_chars(THREAD_STAGE)
-                    - len(stage.system_prompt or "")
-                    - len(stage.retry_prompt or "")
-                )
-
-                def messages(limit: int, *, record: bool = True) -> list[BaseMessage]:
-                    material, truncated = assemble(
-                        value.title, value.people, value.members, max(0, min(budget, limit) - len(wrap("")))
-                    )
-                    if record:
-                        sent["truncated"] = truncated
-                    return [HumanMessage(wrap(material))]
-
-                result = self._invoke(
+                result = self._generate(
                     ctx.conn,
                     THREAD_STAGE,
-                    messages(budget, record=False),
-                    validate=lambda text: check_reply(text, len(value.members)),
-                    fit=messages,
+                    value,
+                    REMINDER,
+                    lambda text: check_reply(text, len(value.members)),
+                    sent,
                 )
                 model, run_id = result.model, result.ai_run_id
                 if result.status != "done":
                     self._failed(ctx, value, model, run_id)
-                    return None
+                    return
                 card = build_card(check_reply(result.text, len(value.members)), value.members, value.people)
             # 모델 호출 동안 삭제·대체된 구성원의 글을 다시 저장하지 않는다.
             if not _members_exist(ctx.conn, value):
-                return None
+                return
             self._save(ctx.conn, value, card, method, model, run_id, sent["truncated"])
-            if run_id is not None and card.detail_clipped:
-                record_run_counts(ctx.conn, run_id, detail_clipped=1)
             publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": value.thread_id})
             ctx.resolve(CARDS, f"thread:{value.thread_id}")
-            return len(card.detail)
         except LlmUnavailable:
             raise
         except Exception:
             self._failed(ctx, value)
+
+    def process_detail(self, ctx: BatchContext, value: ThreadInput) -> int | None:
+        """현재 카드에 상세를 저장하고 글자 수를 돌려준다."""
+        if self.gateway is None:
             return None
+        try:
+            result = self._generate(ctx.conn, DETAIL_STAGE, value, DETAIL_REMINDER, detail_reply)
+        except LlmUnavailable:
+            raise
+        except Exception:
+            result = None  # 카드와 같은 방식으로 항목 실패를 내용 없는 코드로 기록한다.
+        detail, clipped = detail_reply(result.text) if result and result.status == "done" else ("", False)
+        if not _members_exist(ctx.conn, value):
+            return None
+        saved = ctx.conn.execute(
+            "UPDATE thread_card SET detail=?,detail_hash=? WHERE thread_id=?"
+            " AND method='llm' AND status='done' AND input_hash=? AND detail_hash<>input_hash",
+            (detail, value.input_hash, value.thread_id, value.input_hash),
+        )
+        if not saved.rowcount:
+            return None
+        if clipped and result is not None:
+            record_run_counts(ctx.conn, result.ai_run_id, detail_clipped=1)
+        item = f"thread:{value.thread_id}"
+        if detail:
+            ctx.resolve(DETAIL_STAGE, item)
+        else:
+            ctx.record_failure(DETAIL_STAGE, item, "스레드 카드 상세 해석 실패")
+        return len(detail)
 
     @staticmethod
     def _failed(
@@ -351,11 +414,11 @@ class CardMaker(_OutsideCalls):
         }
         card = replace(card, lines=keep_lines(card.lines, frozen))
         conn.execute(
-            "INSERT INTO thread_card(thread_id,status,method,summary,detail,state,state_mail_id,state_quote,"
+            "INSERT INTO thread_card(thread_id,status,method,summary,state,state_mail_id,state_quote,"
             "input_hash,"
             "failed_hash,format,mail_count,truncated,dropped,model,ai_run_id,created_at)"
-            " VALUES (?,'done',?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET"
-            " status='done',method=excluded.method,summary=excluded.summary,detail=excluded.detail,"
+            " VALUES (?,'done',?,?,?,?,?,?,NULL,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET"
+            " status='done',method=excluded.method,summary=excluded.summary,detail='',detail_hash='',"
             " state=excluded.state,"
             " state_mail_id=excluded.state_mail_id,state_quote=excluded.state_quote,"
             " input_hash=excluded.input_hash,failed_hash=NULL,format=excluded.format,"
@@ -365,7 +428,6 @@ class CardMaker(_OutsideCalls):
                 value.thread_id,
                 method,
                 card.summary,
-                card.detail,
                 card.state,
                 numbers.get(card.state_n) if card.state_n is not None else None,
                 card.state_quote,

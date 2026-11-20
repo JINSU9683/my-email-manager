@@ -161,6 +161,18 @@ def test_default_thread_card_stage_and_aligned_num_ctx(tmp_path: Path) -> None:
     )
 
 
+def test_default_thread_card_detail_stage(tmp_path: Path) -> None:
+    stage = load_stage(ConfigStore(tmp_path), "thread_card_detail")
+    assert (stage.endpoint, stage.model, stage.max_tokens, stage.num_ctx) == (
+        "ollama",
+        "gemma4:e4b",
+        1024,
+        16384,
+    )
+    assert stage.system_prompt and stage.retries == 2
+    assert stage.thinking is False and stage.response_format is None
+
+
 CUSTOMIZATIONS = [
     {},
     {"endpoint": "company"},

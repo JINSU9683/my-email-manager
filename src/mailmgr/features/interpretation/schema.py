@@ -138,6 +138,7 @@ INTERPRETATION_MIGRATIONS.append(
         version=6,
         sql="""
 ALTER TABLE thread_card ADD COLUMN detail TEXT NOT NULL DEFAULT '' CHECK(length(detail)<=600);
+ALTER TABLE thread_card ADD COLUMN detail_hash TEXT NOT NULL DEFAULT '';
 """,
     )
 )

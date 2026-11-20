@@ -12,7 +12,7 @@ from typing import Any, TypeGuard
 
 from mailmgr.core.markdown.excerpt import find_excerpt
 
-FORMAT = 2
+FORMAT = 1
 SUMMARY_CHARS, LINE_CHARS, TEXT_CHARS = 200, 100, 120
 DETAIL_CHARS = 600
 SENTENCE_END = re.compile(r"""[.!?。！？]+["'”’」』)\]]*(?=\s|[가-힣]|$)""")
@@ -22,9 +22,9 @@ BODY_CHARS, FILE_CHARS, MAX_FILES, MAX_PEOPLE = 3000, 200, 5, 10
 ROLES = ("request", "answer", "report", "decision", "notice", "forward", "ack", "other")
 KINDS = ("decision", "change", "result", "action")
 REMINDER = (
-    "JSON 객체 하나만 답한다. summary는 200자, detail은 600자, mails의 line은 100자 이내다. "
-    "모든 메일 번호의 줄을 쓴다."
+    "JSON 객체 하나만 답한다. summary는 200자, mails의 line은 100자 이내이며 모든 메일 번호의 줄을 쓴다."
 )
+DETAIL_REMINDER = "자료에서 확인한 내용을 한국어 600자 이내의 문장으로만 답한다."
 
 
 @dataclass(frozen=True)
@@ -71,15 +71,13 @@ class Card:
     lines: tuple[Line, ...]
     items: tuple[Item, ...]
     dropped: int
-    detail: str = ""
-    detail_clipped: bool = False
 
 
 def _plain_text(text: str) -> str:
     text = re.sub(r"!\[[^\]]*\]\([^\n]*?\)", "", text)
     text = re.sub(r"\[([^\]]*)\]\([^\n]*?\)", r"\1", text)
     text = re.sub(r"<[^>]*>", "", text)
-    text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in {"Cc", "Cf", "Cs"})
+    text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in {"Cc", "Cf"})
     return " ".join(text.split())
 
 
@@ -88,8 +86,10 @@ def sanitize(text: str, limit: int) -> str:
     return _plain_text(text)[: max(0, limit)]
 
 
-def _detail(value: Any) -> tuple[str, bool]:
-    text = _plain_text(_str(value))
+def detail_reply(reply: str) -> tuple[str, bool]:
+    text = _plain_text(re.sub(r"[\ud800-\udfff]", "", reply))
+    if not text:
+        raise ValueError("card_detail_empty")
     if len(text) <= DETAIL_CHARS:
         return text, False
     # 한도 바로 다음 글자까지 살펴 소수점처럼 이어지는 기호를 문장 끝으로 보지 않는다.
@@ -98,8 +98,8 @@ def _detail(value: Any) -> tuple[str, bool]:
     return text[:boundary], True
 
 
-def wrap(material: str) -> str:
-    return f"<자료>\n{material}\n</자료>\n{REMINDER}"
+def wrap(material: str, reminder: str = REMINDER) -> str:
+    return f"<자료>\n{material}\n</자료>\n{reminder}"
 
 
 def assemble(title: str, people: Sequence[str], members: Sequence[Member], budget: int) -> tuple[str, bool]:
@@ -276,7 +276,6 @@ def build_card(data: Mapping[str, Any], members: Sequence[Member], people: Seque
                     sn, sq = None, ""
             items.append(Item(kind, text, n, quote, owner, due, item_state, sn, sq))
             count += 1
-    detail, detail_clipped = _detail(data.get("detail"))
     return Card(
         sanitize(_str(data.get("summary")), SUMMARY_CHARS),
         state,
@@ -285,8 +284,6 @@ def build_card(data: Mapping[str, Any], members: Sequence[Member], people: Seque
         tuple(lines),
         tuple(items),
         dropped,
-        detail,
-        detail_clipped,
     )
 
 

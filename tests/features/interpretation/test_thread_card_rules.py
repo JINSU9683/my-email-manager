@@ -84,16 +84,16 @@ def test_check_reply_raises_only_for_retry_reasons():
         ("확인했습니다! 결정했습니다.” " + "가" * 600, "확인했습니다! 결정했습니다.”", True),
         ("가" * 599 + ". " + "나" * 10, "가" * 599 + ".", True),
         ("\x00<b>확인</b>\u200b\n [보고서](https://example.test) ![그림](img:x)", "확인 보고서", False),
-        ("\t\n<b></b>", "", False),
         ("\ud800정리했습니다.", "정리했습니다.", False),
-        (None, "", False),
     ],
 )
 def test_detail_is_cleaned_and_clipped_without_retry(detail, expected, clipped):
-    data = check_reply(json.dumps(reply(detail=detail)), 1)
-    card = build_card(data, [member()], [])
-    assert card.detail == expected
-    assert card.detail_clipped is clipped
+    assert rules.detail_reply(detail) == (expected, clipped)
+
+
+def test_card_json_detail_does_not_enter_card_output():
+    data = check_reply(json.dumps(reply(detail="카드 응답에 실린 상세")), 1)
+    assert build_card(data, [member()], []) == build_card(reply(), [member()], [])
 
 
 def test_open_state_without_verified_basis_becomes_unknown():

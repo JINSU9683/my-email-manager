@@ -94,6 +94,15 @@ def default_stages() -> dict[str, StageConfig]:
             response_format="json",
         ),
         StageConfig(
+            "thread_card_detail",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("thread_card_detail"),
+            max_tokens=1024,
+            num_ctx=16384,
+            thinking=False,
+        ),
+        StageConfig(
             "query_rewrite",
             "ollama",
             "gemma4:e4b",
