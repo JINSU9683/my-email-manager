@@ -32,6 +32,8 @@ def thread_deps(count=4):
     [
         ("thread_status", {}),
         ("thread_status", {"mail_id": 0}),
+        ("thread_status", {"mail_id": 1, "view": "all"}),
+        ("thread_status", {"mail_id": 1, "view": 1}),
         ("grep_mail", {"text": "x"}),
         ("grep_mail", {"text": "x" * 101}),
         ("grep_mail", {"text": "납품", "mail_ids": list(range(1, 22))}),
@@ -54,7 +56,7 @@ def test_invalid_arguments_are_rejected(name, args):
     assert not getattr(deps.read, "grep_calls", [])
 
 
-def test_thread_status_lists_members_reply_target_last_and_related():
+def test_thread_status_mails_lists_members_reply_target_and_last():
     deps = thread_deps(4)
     # 4번은 바로 앞(3번)이 아닌 1번에 회신했다. 2번은 바로 앞 1번에 회신했다.
     deps.read.parents = {2: 1, 3: 2, 4: 1}
@@ -64,7 +66,7 @@ def test_thread_status_lists_members_reply_target_last_and_related():
         )
     ]
     ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("thread_status", mail_id=2))
+    text = executor(deps, ledger).execute(tool("thread_status", mail_id=2, view="mails"))
     assert text.startswith(DATA_BANNER + "\n")
     lines = text.splitlines()
     assert lines[1].startswith("스레드 [1]: 납품 일정 1 | 참여: 사람1, 사람2, 사람3, 사람4 | 기간 ")
@@ -72,11 +74,7 @@ def test_thread_status_lists_members_reply_target_last_and_related():
     assert lines[2].startswith("[2] ") and "요약(안내용): 요약 1" in lines[2]
     assert "회신 대상" not in lines[3]  # 바로 앞 메일에 회신
     assert lines[5].startswith("마지막 [5] ") and "(회신 대상 [2])" in lines[5]
-    assert lines[6] == "관련 스레드:"
-    assert (
-        lines[7].startswith("- DC-link 커패시터 대체 업체 제안 | 기간 ") and "| 6통 | 마지막 [6] " in lines[7]
-    )
-    assert lines[7].endswith("요약(안내용): 미결")
+    assert len(lines) == 6
     query = ledger.get(1)
     assert (query.kind, query.tool, query.label, query.mail_ids) == (
         "query",
@@ -84,8 +82,11 @@ def test_thread_status_lists_members_reply_target_last_and_related():
         "스레드",
         (1, 2, 3, 4),
     )
-    assert [ledger.get(n).kind for n in range(2, 7)] == ["meta"] * 5
-    assert ledger.get(6).mail_id == 9 and "summary" not in ledger.get(6).header
+    assert query.conditions == {"mail_id": 2, "view": "mails"}
+    assert [(ledger.get(n).kind, ledger.get(n).mail_id) for n in range(2, 6)] == [
+        ("meta", i) for i in range(1, 5)
+    ]
+    assert ledger.numbers == {1, 2, 3, 4, 5}
 
 
 def test_thread_status_unknown_mail():
@@ -101,7 +102,7 @@ def test_thread_status_drops_summaries_then_middle_mails():
         i: replace(m, row=replace(m.row, subject="긴 제목 " * 10, summary="요약 " * 50))
         for i, m in deps.read.mails.items()
     }
-    text = executor(deps).execute(tool("thread_status", mail_id=1))
+    text = executor(deps).execute(tool("thread_status", mail_id=1, view="mails"))
     assert len(text) <= TOOL_RESULT_CHARS
     assert "요약(안내용)" not in text
     assert "외 25통" in text
@@ -109,9 +110,22 @@ def test_thread_status_drops_summaries_then_middle_mails():
     assert "마지막 [" in text
 
 
-def test_thread_status_keeps_summaries_when_small():
-    text = executor(thread_deps(2)).execute(tool("thread_status", mail_id=1))
-    assert "요약(안내용): 요약 2" in text and "관련 스레드 없음" in text
+def test_thread_status_without_card_uses_default_overview_and_has_no_items():
+    deps = thread_deps(2)
+    ledger = Ledger()
+    run_tool = executor(deps, ledger)
+    text = run_tool.execute(tool("thread_status", mail_id=1))
+    assert "요약(안내용): 요약 2" in text and "요약 1" not in text
+    assert "항목: 카드 없음" in text and "메일 2통 — 메일 줄은 view=mails" in text
+    assert "관련 스레드 없음" in text
+    assert ledger.get(1).conditions == {"mail_id": 1, "view": "overview"}
+    assert ledger.get(2).mail_id == 2
+    assert ledger.numbers == {1, 2}
+
+    items = run_tool.execute(tool("thread_status", mail_id=1, view="items"))
+    assert items.splitlines()[-1] == "항목 없음"
+    assert ledger.get(3).conditions == {"mail_id": 1, "view": "items"}
+    assert ledger.numbers == {1, 2, 3}
 
 
 def test_grep_registers_citable_lines_newest_first_with_file_name():

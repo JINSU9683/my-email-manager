@@ -140,7 +140,7 @@ def test_finalize_without_valid_submit_is_unknown():
 
 
 def test_multiple_tool_calls_run_first_three_and_submit_must_be_alone():
-    calls = tuple(tool("count_mails") for _ in range(5))
+    calls = tuple(tool("count_mails", sender=f"sender{i}@x") for i in range(5))
     deps = setup(
         LlmResult("", 1, "fake", "fake", tool_calls=calls),
         LlmResult(
@@ -193,6 +193,28 @@ def test_verify_failure_fails_turn_without_answer():
     responses[-1] = RuntimeError("비밀 답변")
     with pytest.raises(VerifyFailed):
         run("질문", deps=setup(*responses))
+
+
+def test_same_tool_conditions_are_blocked_after_coverage_send_back():
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        tool("submit_answer", answer="납품 일정입니다. [1,2]", not_found=[]),
+        covered("날짜"),
+        tool("thread_status", mail_id=1, view="overview"),
+        tool("submit_answer", answer="납품 일정입니다. [1,2]", not_found=["날짜"]),
+        {"units": [dict(n=1, supported=True)]},
+    )
+    result = run("납품과 날짜는?", deps=deps)
+
+    main_inputs = [messages for stage, messages, _, _ in deps.llm.calls if stage == "qa_main"]
+    assert isinstance(main_inputs[2][-1], HumanMessage)
+    repeated = main_inputs[3][-1]
+    assert isinstance(repeated, ToolMessage)
+    assert "이미 본 결과입니다. 앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeated.text
+    assert result.ledger.numbers == {1, 2}
+    steps = [step for step in result.process["steps"] if step["tool"] == "thread_status"]
+    assert [step.get("repeated", False) for step in steps] == [False, True]
+    assert result.answer.outcome == "partial" and result.answer.not_found == ("날짜",)
 
 
 def test_unknown_outcome_lists_searched_conditions():
@@ -416,6 +438,115 @@ def test_thread_status_end_to_end_cites_last_mail():
     tool_result = next(m for m in deps.llm.calls[1][1] if isinstance(m, ToolMessage))
     assert "스레드 [1]" in tool_result.text and "마지막 [2]" in tool_result.text
     assert result.process["steps"][0]["tool"] == "thread_status"
+
+
+def test_thread_status_view_is_part_of_the_repeat_conditions():
+    deps = setup(
+        signed(
+            tool("thread_status", mail_id=1),
+            tool("thread_status", mail_id=1, view="mails"),
+            tool("thread_status", mail_id=1, view="overview"),
+        ),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("이 스레드의 흐름은?", deps=deps)
+
+    overview, mails, repeated = [m.text for m in deps.llm.calls[1][1] if isinstance(m, ToolMessage)]
+    assert "항목: 카드 없음" in overview and "view=mails" in overview
+    assert "마지막 [4]" in mails and "view=mails" not in mails
+    assert "앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeated
+    assert result.ledger.numbers == {1, 2, 3, 4}
+    assert [result.ledger.get(n).conditions for n in (1, 3)] == [
+        {"mail_id": 1, "view": "overview"},
+        {"mail_id": 1, "view": "mails"},
+    ]
+
+
+def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
+    deps = setup(
+        signed(
+            tool("find_attachment", name="  CAFE\u0301\tStraße  "),
+            tool("count_mails"),
+            tool("find_attachment", limit=20, order="oldest", name="café strasse"),
+        ),
+        tool("find_attachment", name="다른 파일"),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("첨부가 있는 메일은?", deps=deps)
+
+    assert deps.read.attachment_calls == [("  CAFE\u0301\tStraße  ", False, 20), ("다른 파일", False, 20)]
+    repeat = deps.llm.calls[1][1][-1].text
+    assert "이미 본 결과입니다. 앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeat
+    assert result.ledger.numbers == {1, 2, 3, 4, 5}
+    assert result.process["steps"][2] == {
+        "tool": "find_attachment",
+        "conditions": {"name": "café strasse", "order": "oldest", "limit": 20},
+        "repeated": True,
+        "seconds": 0,
+    }
+    assert result.main_calls == 3
+
+
+def test_repeated_tool_without_evidence_and_ordered_list_conditions():
+    deps = setup(
+        signed(
+            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
+            tool("grep_mail", text="없는 줄", mail_ids=[2, 1]),
+            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
+        ),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("없는 줄?", deps=deps)
+
+    assert deps.read.grep_calls == [("없는 줄", [1, 2]), ("없는 줄", [2, 1])]
+    assert "이미 본 결과입니다. 새로 등록된 근거가 없었습니다" in deps.llm.calls[1][1][-1].text
+    assert result.ledger.numbers == set()
+
+
+def test_repeated_tool_lists_at_most_thirty_evidence_numbers():
+    deps = setup(
+        signed(tool("list_mails", limit=50), tool("list_mails", limit=50)),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    deps.read.mails = {i: MailText(row(i), (), BODY, ()) for i in range(1, 36)}
+    result = run("메일 목록?", deps=deps)
+
+    repeat = deps.llm.calls[1][1][-1].text
+    assert "[30] 외 6개" in repeat and "[31]" not in repeat
+    assert len(result.ledger.numbers) == 36
+
+
+def test_tools_from_previous_turn_are_executed_again():
+    history = [{"seq": 1, "question": "메일 수?", "answer": "1통입니다.", "citations": []}]
+    deps = setup(
+        tool("count_mails"),
+        tool("submit_answer", answer="", not_found=[]),
+        tool("count_mails"),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+
+    run("메일 수?", deps=deps)
+    result = run("다시 세어 줘", history, deps=deps)
+
+    assert result.ledger.get(1).tool == "count_mails"
+    assert "이미 본 결과" not in deps.llm.calls[4][1][-1].text
+
+
+def test_identical_plan_and_resubmitted_answer_are_accepted():
+    plan = tool("plan", items=[{"text": "메일 수", "done": True}])
+    answer = tool("submit_answer", answer="1통입니다. [1]", not_found=[])
+    deps = setup(
+        signed(plan, plan, tool("count_mails")),
+        answer,
+        covered("받은 날짜"),
+        answer,
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("메일 수?", deps=deps)
+
+    assert [s["tool"] for s in result.process["steps"][:3]] == ["plan", "plan", "count_mails"]
+    assert all(not s.get("repeated") for s in result.process["steps"])
+    assert result.answer.outcome == "answered"
 
 
 def test_plan_is_passed_to_coverage_check():
