@@ -744,7 +744,7 @@ class Executor:
             lines.append(f"[{n}] {name}: {answer} (이미지 {image})")
         return bounded("\n".join(lines))
 
-    def execute(self, call: ToolCall) -> str:
+    def execute(self, call: ToolCall, *, forced: bool = False) -> str:
         self.check_cancel()
         started = self.budget.elapsed
         try:
@@ -882,6 +882,7 @@ class Executor:
                 seconds=round(self.budget.elapsed - started, 3),
                 evidence_count=evidence_count,
                 research_count=self.ledger.research_used,
+                **({"forced": True} if forced else {}),
             )
         )
         return text

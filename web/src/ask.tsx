@@ -12,7 +12,7 @@ const imageAnswer = (excerpt?: Excerpt) => excerpt?.part === 'image_answer'
 // 원문 글자가 아닌 근거(이미지 모델의 답, 첨부 이름)는 뷰어에서 글을 찾아 강조하지 않는다.
 const noFind = (excerpt?: Excerpt) => imageAnswer(excerpt) || excerpt?.part === 'file_name'
 type Citation = { number: number; kind: string; mail: Mail | null; excerpts: Excerpt[]; query: { tool?: string; expression?: string; result?: string; sources?: number[]; label?: string; count?: number; conditions?: Record<string, unknown>; mailbox_filter?: Record<string, string | string[] | number | boolean> | null; mails: Mail[] } | null }
-type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; [key: string]: unknown }
+type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; forced?: boolean; [key: string]: unknown }
 type Process = { nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
 type Tokens = { input: number; cached_input: number; output: number }
 type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null; tokens?: Tokens }
@@ -55,7 +55,10 @@ function ProcessView({ turn }: { turn: Turn }) {
   }
   return <details className="qa-process"><summary>과정 보기 · {nodes.length}단계 · {seconds(turn)}초</summary>
     <ol>{nodes.map((step, i) => <li key={i}>{STAGES[step.stage ?? ''] ?? '실행 단계'} · {Math.floor(step.elapsed_s ?? 0)}초</li>)}</ol>
-    {(turn.process.steps ?? []).map((step, i) => <div key={i}><p>{TOOLS[step.tool ?? ''] ?? '도구 실행'} · {Math.round((step.seconds ?? 0) * 10) / 10}초{typeof step.evidence_count === 'number' && ` · 읽은 근거 ${step.evidence_count}개`}</p>{step.conditions != null && <pre>{JSON.stringify(step.conditions, null, 2)}</pre>}</div>)}
+    {(turn.process.steps ?? []).map((step, i) => <div key={i}>
+      <p>{TOOLS[step.tool ?? ''] ?? '도구 실행'}{step.tool === 'find_evidence' && step.forced && ' · 자동'} · {Math.round((step.seconds ?? 0) * 10) / 10}초{typeof step.evidence_count === 'number' && ` · 읽은 근거 ${step.evidence_count}개`}</p>
+      {step.conditions != null && <pre>{JSON.stringify(step.conditions, null, 2)}</pre>}
+    </div>)}
     <p>다시 검색 {turn.process.research_count ?? turn.research_count}회</p>
     {!!turn.process.searched?.length && <div>찾아본 조건<pre>{JSON.stringify(turn.process.searched, null, 2)}</pre></div>}
     {!!turn.process.removed?.length && <details><summary>뺀 내용과 이유</summary>{turn.process.removed.map((item, i) => <p key={i}>{item.text} · {REASONS[item.reason] ?? '근거를 확인하지 못함'}</p>)}</details>}

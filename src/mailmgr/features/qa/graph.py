@@ -12,7 +12,12 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.tools import ToolCall, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
-from mailmgr.features.qa.coverage import COVERAGE_MIN_S, coverage_correction, uncovered_parts
+from mailmgr.features.qa.coverage import (
+    COVERAGE_MIN_S,
+    coverage_correction,
+    previous_submission,
+    uncovered_parts,
+)
 from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -21,6 +26,15 @@ from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
 from mailmgr.features.qa.reader import row_header
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
 from mailmgr.features.qa.verify import verify
+
+EVIDENCE_TOOLS = frozenset(
+    spec.name for spec in MAIN_TOOLS if spec.name not in {"plan", "calculate", "submit_answer"}
+)
+FORCED_SEARCH_NOTICE = (
+    "근거를 찾지 않고 답을 냈습니다. 아래는 질문 글로 찾은 근거입니다. "
+    "근거를 읽고 답에 근거 번호를 붙여 submit_answer로 다시 내세요. "
+    "더 필요하면 도구를 부르세요. 정말 메일에 없으면 다시 모른다고 내도 됩니다."
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +59,7 @@ class _State(TypedDict):
     rejected: bool
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
+    forced_search_attempted: bool
     final: bool
     keep: tuple[int, ...]
     result: RunResult | None
@@ -141,6 +156,24 @@ def build_graph(
         if budget.time_left(final=True) <= 0:
             raise TimeoutError("timeout")
 
+    def can_send_back(final: bool) -> bool:
+        return not final and not budget.exhausted and budget.time_left() >= COVERAGE_MIN_S
+
+    def force_search() -> str | None:
+        call = ToolCall("forced-search", "find_evidence", {"query": question[:2000]})
+        event = dict(kind="tool", name=call.name, args=call.args, forced=True)
+        try:
+            text = executor.execute(call, forced=True)
+        except InterruptedError:
+            raise
+        except Exception:
+            guard()
+            trace(dict(**event, status="failed"))
+            return None
+        guard()
+        trace(dict(**event, result=text))
+        return text
+
     def prepare(state: _State) -> dict[str, Any]:
         nonlocal saved_summary, saved_seq
         guard()
@@ -229,13 +262,28 @@ def build_graph(
         if accepted is not None:
             args = pending[0].args
             not_found = tuple(args["not_found"])
-            # 되돌려도 다시 낼 호출·시간이 있을 때만 한 턴에 한 번 점검한다.
+            forced_search_attempted = state["forced_search_attempted"]
             if (
-                not final
-                and not state["checked"]
-                and not budget.exhausted
-                and budget.time_left() >= COVERAGE_MIN_S
+                not forced_search_attempted
+                and can_send_back(final)
+                and not any(
+                    step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") for step in executor.steps
+                )
             ):
+                forced_search_attempted = True
+                evidence = force_search()
+                if evidence is not None:
+                    previous = previous_submission(args["answer"], not_found)
+                    return {
+                        "messages": [
+                            *messages,
+                            HumanMessage(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}"),
+                        ],
+                        "pending": (),
+                        "forced_search_attempted": True,
+                    }
+            # 자동 검색이 실패한 경우에도 다시 낼 호출·시간을 확인한 뒤 점검한다.
+            if not state["checked"] and can_send_back(final):
                 started = budget.elapsed
                 missing = uncovered_parts(
                     question,
@@ -271,9 +319,17 @@ def build_graph(
                         ],
                         "pending": (),
                         "checked": True,
+                        "forced_search_attempted": forced_search_attempted,
                     }
             trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
-            return {"draft": accepted, "not_found": not_found, "pending": (), "final": final, "checked": True}
+            return {
+                "draft": accepted,
+                "not_found": not_found,
+                "pending": (),
+                "final": final,
+                "checked": True,
+                "forced_search_attempted": forced_search_attempted,
+            }
         if final:
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         if not pending or any(c.name == "submit_answer" for c in pending):
@@ -422,6 +478,7 @@ def run(
         not_found=(),
         rejected=False,
         checked=False,
+        forced_search_attempted=False,
         final=False,
         keep=(),
         result=None,
