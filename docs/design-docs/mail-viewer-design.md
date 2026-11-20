@@ -102,7 +102,7 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 - **커서**: 메일함과 같은 (최근 시각, 스레드 번호) 불투명 커서, 50줄씩. 오프셋은 쓰지 않는다.
 - **상세**: 메일 줄은 지금 대상인 구성원만, 보낸 시각 순서. 카드에 한 줄이 없는 대상 메일(카드 뒤에 온 메일)도 머리글만으로 넣고 "카드 이후"로 표시한다. 그 수가 "카드 이후 새 메일 N통"이다. 항목은 `seq` 순서이며 근거 메일이 대상이 아니면 뺀다. 상태 근거 메일이 대상이 아니면 근거 문장을 보이지 않는다.
 - **목록 줄 JSON**: `thread_id`, `subject`, `last_at`, `mail_count`, `status`(`done`·`failed`), `state`, `summary`, `counts`(`decision`·`change`·`result`·`action`).
-- **상세 JSON**: 목록 줄 필드 + `detail`(빈 글이면 화면이 칸을 숨긴다, 형식 판 2), `participants`, `first_at`, `method`, `model`, `created_at`, `truncated`, `new_mails`, `state_mail_id`, `state_quote`, `mails[]`(`mail_id`, `sent_at`, `sender`, `role`, `line`, `after_card`), `items[]`(`kind`, `text`, `owner`, `due`, `item_state`, `mail_id`, `quote`).
+- **상세 JSON**: 목록 줄 필드 + `detail`(빈 글이면 화면이 칸을 숨긴다, 상세 단계 `thread_card_detail`), `participants`, `first_at`, `method`, `model`, `created_at`, `truncated`, `new_mails`, `state_mail_id`, `state_quote`, `mails[]`(`mail_id`, `sent_at`, `sender`, `role`, `line`, `after_card`), `items[]`(`kind`, `text`, `owner`, `due`, `item_state`, `mail_id`, `quote`).
 
 ### 화면
 

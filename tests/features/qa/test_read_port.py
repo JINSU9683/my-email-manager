@@ -211,7 +211,9 @@ def test_quote_only_text_does_not_verify_a_card_item(qa_store: Store) -> None:
 
     deps = replace(setup(), read=read)
     ledger = Ledger()
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("thread_status", mail_id=1, view="items")
+    )
     assert "항목 글 1" not in text
     assert all(ledger.get(n).kind != "passage" for n in ledger.numbers)
 
@@ -601,7 +603,9 @@ def test_card_state_and_item_completion_are_never_shown(qa_store: Store) -> None
     assert not hasattr(card.items[0], "item_state")
 
     deps = replace(setup(), read=port)
-    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(
+        tool("thread_status", mail_id=1, view="items")
+    )
     assert "요청(안내용): 항목 글 1" in text
     assert all(value not in text for value in ("미결", "종결", "완료", "비공개", "open", "done"))
 
