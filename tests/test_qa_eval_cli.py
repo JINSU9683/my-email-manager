@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from features.qa.fakes import setup, tool
+from features.qa.fakes import BODY, setup, tool
 from mailmgr.app import cli
 from mailmgr.app.assembly import open_store
 from mailmgr.app.qa_eval_api import make_router
@@ -629,9 +629,10 @@ def test_eval_api_start_progress_stop(eval_store):
 
 
 def test_eval_api_completes_and_restores_last_result(eval_store):
+    unknown = tool("submit_answer", answer="", not_found=[])
     runner = QaRunner(
         eval_store.data_dir,
-        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        lambda _: setup(unknown, {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}, unknown),
         config=eval_store.config,
     )
 
@@ -652,8 +653,8 @@ def test_eval_api_completes_and_restores_last_result(eval_store):
             assert status["status"] == "done" and status["result"]["unknown_accuracy"] == 1
         with client_for_router() as client:
             result = client.get("/api/qa/eval").json()["result"]
-            # 메인 호출 1회 + 답 점검 1회
-            assert result["questions"] == 1 and result["max_calls"] == 2
+            # 메인 호출 2회 + 자동 근거 찾기 1회 + 답 점검 1회
+            assert result["questions"] == 1 and result["max_calls"] == 4
     finally:
         runner.close()
 

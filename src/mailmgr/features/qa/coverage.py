@@ -68,16 +68,19 @@ def uncovered_parts(
     ]
 
 
+def previous_submission(answer: str, not_found: Sequence[str]) -> str:
+    missing = ", ".join(not_found) or "없음"
+    return f"이전에 제출한 답:\n{answer}\n이전 not_found: {missing}"
+
+
 def coverage_correction(parts: Sequence[str], answer: str, not_found: Sequence[str]) -> str:
     """되돌릴 때 빠진 항목과 이전 답을 함께 준다. 되돌린 제출은 이력에 남지 않기 때문이다."""
     listed = "\n".join(f"- {part[:PART_CHARS]}" for part in parts[:MAX_LISTED])
-    missing = ", ".join(not_found) or "없음"
     return (
         "제출한 답이 질문의 아래 항목에 답하지 않았습니다.\n"
         f"{listed}\n"
         "항목마다 도구로 근거를 찾아 답에 넣고 문장 끝에 근거 번호를 붙이세요. "
         "찾을 수 없는 항목은 not_found에 짧은 이름으로 넣으세요. "
         "이미 쓴 답은 그대로 두고 빠진 항목만 더해 submit_answer로 다시 제출하세요.\n"
-        f"이전에 제출한 답:\n{answer}\n"
-        f"이전 not_found: {missing}"
+        + previous_submission(answer, not_found)
     )

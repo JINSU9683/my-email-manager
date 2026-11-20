@@ -155,7 +155,9 @@ def test_summary_saved_with_final_answer(qa_store):
         qa_store_module.finish_turn(qa_store.writer, tid, Answer("이전 답변 " * 160, (), (), "answered", 0))
     deps = setup(
         LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
+        tool("count_mails"),
         tool("submit_answer", answer="", not_found=[]),
+        tool("count_mails"),
         tool("submit_answer", answer="", not_found=[]),
         input_chars=13000,
     )
