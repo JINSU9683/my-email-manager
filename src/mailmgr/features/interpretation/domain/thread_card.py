@@ -12,8 +12,10 @@ from typing import Any, TypeGuard
 
 from mailmgr.core.markdown.excerpt import find_excerpt
 
-FORMAT = 1
+FORMAT = 2
 SUMMARY_CHARS, LINE_CHARS, TEXT_CHARS = 200, 100, 120
+DETAIL_CHARS = 600
+SENTENCE_END = re.compile(r"""[.!?。！？]+["'”’」』)\]]*(?=\s|[가-힣]|$)""")
 QUOTE_MIN, QUOTE_MAX = 8, 200
 MAX_ITEMS = 4
 BODY_CHARS, FILE_CHARS, MAX_FILES, MAX_PEOPLE = 3000, 200, 5, 10
@@ -68,15 +70,31 @@ class Card:
     lines: tuple[Line, ...]
     items: tuple[Item, ...]
     dropped: int
+    detail: str = ""
+    detail_clipped: bool = False
+
+
+def _plain_text(text: str) -> str:
+    text = re.sub(r"!\[[^\]]*\]\([^\n]*?\)", "", text)
+    text = re.sub(r"\[([^\]]*)\]\([^\n]*?\)", r"\1", text)
+    text = re.sub(r"<[^>]*>", "", text)
+    text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in {"Cc", "Cf", "Cs"})
+    return " ".join(text.split())
 
 
 def sanitize(text: str, limit: int) -> str:
     """실행 가능한 표기와 제어 문자를 없애고 저장할 평문 길이를 제한한다."""
-    text = re.sub(r"!\[[^\]]*\]\([^\n]*?\)", "", text)
-    text = re.sub(r"\[([^\]]*)\]\([^\n]*?\)", r"\1", text)
-    text = re.sub(r"<[^>]*>", "", text)
-    text = "".join(c if c.isspace() else "" if unicodedata.category(c) in {"Cc", "Cf"} else c for c in text)
-    return " ".join(text.split())[: max(0, limit)]
+    return _plain_text(text)[: max(0, limit)]
+
+
+def _detail(value: Any) -> tuple[str, bool]:
+    text = _plain_text(_str(value))
+    if len(text) <= DETAIL_CHARS:
+        return text, False
+    # 한도 바로 다음 글자까지 살펴 소수점처럼 이어지는 기호를 문장 끝으로 보지 않는다.
+    ends = (match.end() for match in SENTENCE_END.finditer(text, 0, DETAIL_CHARS + 1))
+    boundary = max((end for end in ends if end <= DETAIL_CHARS), default=DETAIL_CHARS)
+    return text[:boundary], True
 
 
 def wrap(material: str) -> str:
@@ -257,6 +275,7 @@ def build_card(data: Mapping[str, Any], members: Sequence[Member], people: Seque
                     sn, sq = None, ""
             items.append(Item(kind, text, n, quote, owner, due, item_state, sn, sq))
             count += 1
+    detail, detail_clipped = _detail(data.get("detail"))
     return Card(
         sanitize(_str(data.get("summary")), SUMMARY_CHARS),
         state,
@@ -265,6 +284,8 @@ def build_card(data: Mapping[str, Any], members: Sequence[Member], people: Seque
         tuple(lines),
         tuple(items),
         dropped,
+        detail,
+        detail_clipped,
     )
 
 

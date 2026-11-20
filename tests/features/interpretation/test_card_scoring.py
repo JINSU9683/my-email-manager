@@ -204,6 +204,7 @@ def test_card_quality_reads_gold_file_from_env(card_db, tmp_path, monkeypatch):
     data = tmp_path / "data"
     measured = _measure(data, sample)
     assert measured["excluded_location"] == {"decision": 0, "change": 0, "action": 0}
+    assert measured["detail"] == {"empty": 0, "average_chars": 0, "clipped": 0}
     assert _numeric(measured)
     assert json.loads(report.read_text(encoding="utf-8")) == measured
 
@@ -212,6 +213,21 @@ def test_card_quality_reads_gold_file_from_env(card_db, tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         _measure(data, sample)
     assert gold.read_bytes() == before
+
+
+def test_detail_metrics_count_actual_clipping_including_sentence_boundary(card_db):
+    card_db.executescript("""
+        INSERT INTO thread(id) VALUES (1),(2),(3),(4);
+        INSERT INTO ai_run(id,stage,endpoint,model,prompt_version,params,started_at,finished_at)
+        VALUES (1,'thread_card','fake','fake','1','{"detail_clipped":1}','2026-01-01','2026-01-01');
+        INSERT INTO thread_card(thread_id,status,method,detail,input_hash,ai_run_id,created_at)
+        VALUES (1,'done','llm','확인함.', 'a',1,'2026-01-01'),
+               (2,'done','llm','', 'b',NULL,'2026-01-01'),
+               (3,'done','llm',printf('%600s','x'), 'c',NULL,'2026-01-01'),
+               (4,'failed','llm','', 'd',NULL,'2026-01-01');
+    """)
+    got = scoring.evaluate_cards(card_db, scoring.Gold((), {}), {}, {}, [])
+    assert got["detail"] == {"empty": 1, "average_chars": 604 / 3, "clipped": 1}
 
 
 def test_match_items_uses_maximum_one_to_one_matching():

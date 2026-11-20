@@ -2,6 +2,8 @@
 
 결과 JSON의 excluded는 입력 밖 정답 수다(decision, change, action, roles).
 excluded_location은 입력 안에서 이미지·첨부에만 근거가 있는 정답 수다(decision, change, action).
+detail은 저장된 완료 카드의 빈 상세 수(empty), 평균 글자 수(average_chars),
+600자 제한으로 잘린 수(clipped)다. 상세가 빈 규칙·옛 카드도 평균에 포함한다.
 
 MAILMGR_CARD_EVAL: mail.db가 있는 데이터 폴더(없으면 측정 건너뜀).
 MAILMGR_CARD_EVAL_SAMPLE: 배포본 폴더(기본 pst_sample/2026-11-08_v1.0.0).

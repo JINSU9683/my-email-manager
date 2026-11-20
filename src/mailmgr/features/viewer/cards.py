@@ -66,6 +66,7 @@ class CardItem:
 @dataclass(frozen=True)
 class CardDetail:
     line: CardLine
+    detail: str
     participants: tuple[dict[str, str | None], ...]
     first_at: str
     method: str

@@ -189,7 +189,7 @@ class RecentJob:
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         started = self.timer()
         previous = cursor or {}
-        processed = file_count = card_count = 0
+        processed = file_count = card_count = empty_detail_count = 0
         deferred = not self._open("start")
         after = previous.get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
         if self._pending is None:
@@ -232,6 +232,7 @@ class RecentJob:
                 "processed_mails": previous.get("processed_mails", 0) + processed,
                 "processed_files": previous.get("processed_files", 0) + file_count,
                 "processed_cards": previous.get("processed_cards", 0) + card_count,
+                "empty_card_details": previous.get("empty_card_details", 0) + empty_detail_count,
                 "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
                 + self.timer()
                 - started
@@ -289,7 +290,8 @@ class RecentJob:
                             deferred = True
                             break
                         attempted_card = True
-                        self.cards.process_item(ctx, card_value)
+                        detail_length = self.cards.process_item(ctx, card_value)
+                        empty_detail_count += detail_length == 0
                         ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state).render(work.key)
                         card_count += 1
                         next_work[index] = replace(next_work[index], check_card=False)

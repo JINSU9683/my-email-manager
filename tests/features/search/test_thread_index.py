@@ -63,19 +63,32 @@ def test_sync_embeds_only_changed_cards_and_removes_gone_ones(
         add_card(conn, 10, (1, 2))
         add_card(conn, 20, (3,))
         add_card(conn, 30, (4,))
+        conn.execute("UPDATE thread_card SET detail='색인에서 뺄 상세' WHERE thread_id=10")
         conn.execute(
             "INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote)"
             " VALUES (10,1,'decision','색인에서 뺄 결정',1,'지어낸 근거')"
         )
     fake = FakeEmbedding()
     runner, job = indexer(store, fake, batch_size=2)
-    run_index(runner)
+
+    def authorize(action, table, column, database, source):
+        if (action, table, column) == (sqlite3.SQLITE_READ, "thread_card", "detail"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    store.writer.set_authorizer(authorize)
+    try:
+        run_index(runner)
+    finally:
+        store.writer.set_authorizer(None)
     original = "합성 검토 10\n시험 승인 요약\n합성 메일 2 기록\n합성 메일 1 기록"
     assert any(original in call for call in fake.calls)
+    assert all("색인에서 뺄 상세" not in text for call in fake.calls for text in call)
     unchanged = tuple(store.writer.execute("SELECT * FROM thread_index WHERE thread_id=30").fetchone())
     vector = store.writer.execute("SELECT embedding FROM thread_vec WHERE thread_id=30").fetchone()[0]
 
     fake.calls.clear()
+    store.writer.execute("UPDATE thread_card SET detail='수정한 상세' WHERE thread_id=10")
     run_index(runner)
     assert fake.calls == []
 

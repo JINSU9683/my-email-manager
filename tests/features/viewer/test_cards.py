@@ -86,6 +86,23 @@ def card_page(client: TestClient, params: object = None) -> dict:
     return response.json()
 
 
+def test_detail_is_only_in_card_detail_response(cards: tuple[Store, TestClient]) -> None:
+    store, client = cards
+    for tid in (1, 2):
+        add_mail(store, tid, thread=tid)
+        add_card(store, tid, summary="목록 요약")
+    detail = "합성 시험의 배경과 진행 경과"
+    store.writer.execute("UPDATE thread_card SET detail=? WHERE thread_id=1", (detail,))
+
+    response = client.get("/api/cards/1")
+    assert response.status_code == 200
+    assert response.json()["summary"] == "목록 요약"
+    assert response.json()["detail"] == detail
+    assert client.get("/api/cards/2").json()["detail"] == ""
+    assert all("detail" not in row for row in card_page(client)["items"])
+    assert card_page(client, {"q": detail})["items"] == []
+
+
 def test_cards_router_is_mounted_in_local_server() -> None:
     settings = Settings()
     # 수명주기를 시작하지 않고 실제 서버의 등록 경로와 입력 검사를 확인한다.
@@ -135,6 +152,7 @@ def test_targets_hide_excluded_and_purged_content_and_count_new_mail(cards: tupl
     detail = response.json()
     assert detail == {
         **card_page(client)["items"][0],
+        "detail": "",
         "participants": [
             {"name": "사람 4", "address": "a@example.test"},
             {"name": "받는 사람", "address": "recipient@example.test"},

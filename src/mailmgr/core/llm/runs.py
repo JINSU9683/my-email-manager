@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Any
 
@@ -18,6 +19,11 @@ def insert_run(conn: sqlite3.Connection, row: RunRow) -> int:
     if cur.lastrowid is None:
         raise RuntimeError("실행 기록 번호를 받지 못했다")
     return cur.lastrowid
+
+
+def record_run_counts(conn: sqlite3.Connection, run_id: int, **counts: int) -> None:
+    """저장 결과의 수치만 모델 실행 기록에 더한다."""
+    conn.execute("UPDATE ai_run SET params=json_patch(params,?) WHERE id=?", (json.dumps(counts), run_id))
 
 
 class KeepsRuns(Exception):

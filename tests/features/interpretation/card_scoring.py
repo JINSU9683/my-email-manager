@@ -327,6 +327,11 @@ def evaluate_cards(
     }
     items = sum(len(card["items"]) for card in done.values())
     dropped = sum(card["dropped"] for card in done.values())
+    detail_lengths = [len(card.get("detail", "")) for card in done.values()]
+    detail_clipped = conn.execute(
+        "SELECT COUNT(*) FROM thread_card c JOIN ai_run a ON a.id=c.ai_run_id"
+        " WHERE c.status='done' AND json_extract(a.params,'$.detail_clipped')=1"
+    ).fetchone()[0]
     coverage = answer_coverage(questions, list(done.values()))
     without = answer_coverage(questions, list(done.values()), kinds=tuple(k for k in KINDS if k != "result"))
     seconds = {stage: {"seconds": 0.0, "calls": 0} for stage in STAGES}
@@ -342,6 +347,11 @@ def evaluate_cards(
             )
     result = {
         "cards": counts,
+        "detail": {
+            "empty": detail_lengths.count(0),
+            "average_chars": _ratio(sum(detail_lengths), len(detail_lengths)),
+            "clipped": detail_clipped,
+        },
         "format_fail_rate": _ratio(counts["failed"], counts["llm"]),
         "quote_pass_rate": _ratio(items, items + dropped),
         "state": state_confusion(

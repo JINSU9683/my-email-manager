@@ -17,6 +17,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 from mailmgr.core.events import THREAD_INTERPRETED, publish
 from mailmgr.core.jobs import BatchContext, BatchResult, NeedsPreparation, OutsideWork
 from mailmgr.core.llm import LlmGateway, LlmUnavailable, load_stage
+from mailmgr.core.llm.runs import record_run_counts
 from mailmgr.core.store import now_utc
 from mailmgr.features.interpretation.domain.thread_card import (
     FORMAT,
@@ -237,14 +238,15 @@ class CardMaker(_OutsideCalls):
         self.outside = outside or OutsideWork()
         self.acquire, self.acquire_model = acquire, acquire_model
 
-    def process_item(self, ctx: BatchContext, value: ThreadInput) -> None:
+    def process_item(self, ctx: BatchContext, value: ThreadInput) -> int | None:
+        """저장한 카드의 상세 길이를 돌려준다."""
         try:
             card = rule_card(value.members)
             method, model, run_id = "rule", None, None
             sent = self.outside.remember(("card_sent", value.thread_id), lambda: {"truncated": False})
             if card is None:
                 if self.gateway is None:
-                    return
+                    return None
                 method = "llm"
                 acquire = partial(self.acquire_model, THREAD_STAGE) if self.acquire_model else self.acquire
                 if acquire:
@@ -274,18 +276,22 @@ class CardMaker(_OutsideCalls):
                 model, run_id = result.model, result.ai_run_id
                 if result.status != "done":
                     self._failed(ctx, value, model, run_id)
-                    return
+                    return None
                 card = build_card(check_reply(result.text, len(value.members)), value.members, value.people)
             # 모델 호출 동안 삭제·대체된 구성원의 글을 다시 저장하지 않는다.
             if not _members_exist(ctx.conn, value):
-                return
+                return None
             self._save(ctx.conn, value, card, method, model, run_id, sent["truncated"])
+            if run_id is not None and card.detail_clipped:
+                record_run_counts(ctx.conn, run_id, detail_clipped=1)
             publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": value.thread_id})
             ctx.resolve(CARDS, f"thread:{value.thread_id}")
+            return len(card.detail)
         except LlmUnavailable:
             raise
         except Exception:
             self._failed(ctx, value)
+            return None
 
     @staticmethod
     def _failed(
@@ -345,11 +351,12 @@ class CardMaker(_OutsideCalls):
         }
         card = replace(card, lines=keep_lines(card.lines, frozen))
         conn.execute(
-            "INSERT INTO thread_card(thread_id,status,method,summary,state,state_mail_id,state_quote,"
+            "INSERT INTO thread_card(thread_id,status,method,summary,detail,state,state_mail_id,state_quote,"
             "input_hash,"
             "failed_hash,format,mail_count,truncated,dropped,model,ai_run_id,created_at)"
-            " VALUES (?,'done',?,?,?,?,?,?,NULL,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET"
-            " status='done',method=excluded.method,summary=excluded.summary,state=excluded.state,"
+            " VALUES (?,'done',?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET"
+            " status='done',method=excluded.method,summary=excluded.summary,detail=excluded.detail,"
+            " state=excluded.state,"
             " state_mail_id=excluded.state_mail_id,state_quote=excluded.state_quote,"
             " input_hash=excluded.input_hash,failed_hash=NULL,format=excluded.format,"
             " mail_count=excluded.mail_count,truncated=excluded.truncated,dropped=excluded.dropped,"
@@ -358,6 +365,7 @@ class CardMaker(_OutsideCalls):
                 value.thread_id,
                 method,
                 card.summary,
+                card.detail,
                 card.state,
                 numbers.get(card.state_n) if card.state_n is not None else None,
                 card.state_quote,

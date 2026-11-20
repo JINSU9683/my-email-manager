@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -217,10 +218,68 @@ def test_version_label_is_in_input_and_not_in_fingerprint(env: Env) -> None:
     assert after.members[0].files[0][0].endswith("(판 1/2)")
 
 
+def test_format_two_regenerates_card_and_keeps_old_line_and_role(env: Env) -> None:
+    body = "검토 일정 조정을 논의합니다. " * 10
+    env.add(1, body=body)
+    old_payload = json.dumps([1, [(1, body, [])]], ensure_ascii=False, separators=(",", ":"))
+    old_hash = hashlib.sha256(old_payload.encode()).hexdigest()
+    env.c.execute(
+        "INSERT INTO thread_card(thread_id,status,method,summary,input_hash,format,mail_count,created_at)"
+        " VALUES (1,'done','llm','판 1 요약',?,1,1,'2026-01-01')",
+        (old_hash,),
+    )
+    env.c.execute(
+        "INSERT INTO thread_card_mail VALUES (1,1,'고정된 한 줄','request',?)", (tc.body_hash(body),)
+    )
+    env.response = json.dumps(
+        {
+            "summary": "판 2 요약",
+            "detail": "일정 조정을 논의했습니다. " + "가" * 600,
+            "mails": [{"n": 1, "line": "새 한 줄", "role": "decision"}],
+        }
+    )
+
+    assert tc.pending_threads(env.c, env.state, ()) == [1]
+    assert env.make() == JobState.DONE
+    card = env.card()
+    assert (card["format"], card["summary"], card["detail"]) == (2, "판 2 요약", "일정 조정을 논의했습니다.")
+    assert card["input_hash"] != old_hash
+    assert tuple(env.c.execute("SELECT line,role FROM thread_card_mail").fetchone()) == (
+        "고정된 한 줄",
+        "request",
+    )
+    assert [stage for stage, _ in env.calls] == [tc.THREAD_STAGE]
+    params = json.loads(
+        env.c.execute("SELECT params FROM ai_run WHERE id=?", (card["ai_run_id"],)).fetchone()[0]
+    )
+    assert params["detail_clipped"] == 1
+    assert tc.pending_threads(env.c, env.state, ()) == []
+
+
+@pytest.mark.parametrize("detail_fields", [{}, {"detail": ""}])
+def test_empty_or_missing_detail_is_saved_and_counted(env: Env, detail_fields: dict[str, str]) -> None:
+    from mailmgr.features.interpretation.recent import RECENT
+
+    env.add(1)
+    env.response = json.dumps(
+        {"summary": "일정 검토", "mails": [{"n": 1, "line": "일정 공유"}], **detail_fields}
+    )
+    runner = recent_runner(env, batch_size=1)
+    jid = runner.submit(RECENT)
+    assert runner.run(jid) == JobState.DONE
+    assert (env.card()["status"], env.card()["detail"]) == ("done", "")
+    assert [stage for stage, _ in env.calls].count(tc.THREAD_STAGE) == 1
+    result = json.loads(
+        env.c.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
+    )
+    assert result["empty_card_details"] == 1
+
+
 def test_rule_card_makes_no_llm_call(env: Env) -> None:
     env.add(1, body="확인했습니다.")
     assert env.make() == JobState.DONE
-    assert env.card()["method"] == "rule" and env.calls == []
+    assert (env.card()["method"], env.card()["detail"]) == ("rule", "")
+    assert env.calls == []
 
 
 def test_no_gateway_makes_only_rule_cards(env: Env) -> None:
@@ -268,11 +327,13 @@ def test_member_state_change_or_changed_body_regenerates_and_changed_body_gets_n
 def test_failed_regeneration_keeps_old_card_and_is_not_reselected(env: Env) -> None:
     env.add(1)
     env.make()
+    env.c.execute("UPDATE thread_card SET detail='저장한 상세' WHERE thread_id=1")
     old = dict(env.card())
     env.add(2)
     env.response = "broken json"
     assert env.make() == JobState.DONE
     assert env.card()["summary"] == old["summary"] and env.card()["input_hash"] == old["input_hash"]
+    assert env.card()["detail"] == old["detail"]
     assert env.card()["failed_hash"] and tc.pending_threads(env.c, env.state, ()) == []
     assert (
         env.c.execute("SELECT stage,item_ref FROM job_failure WHERE resolved=0").fetchone()["stage"]
