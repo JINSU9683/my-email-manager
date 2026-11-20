@@ -22,7 +22,8 @@ BODY_CHARS, FILE_CHARS, MAX_FILES, MAX_PEOPLE = 3000, 200, 5, 10
 ROLES = ("request", "answer", "report", "decision", "notice", "forward", "ack", "other")
 KINDS = ("decision", "change", "result", "action")
 REMINDER = (
-    "JSON 객체 하나만 답한다. summary는 200자, mails의 line은 100자 이내이며 모든 메일 번호의 줄을 쓴다."
+    "JSON 객체 하나만 답한다. summary는 200자, detail은 600자, mails의 line은 100자 이내다. "
+    "모든 메일 번호의 줄을 쓴다."
 )
 
 
