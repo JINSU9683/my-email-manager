@@ -23,7 +23,14 @@ from mailmgr.features.search.domain.grams import NOUN_POS
 Row = Mapping[str, Any]
 ITEM_KEYS = {"decision": "decisions", "change": "changes", "result": "results", "action": "action_items"}
 NON_BODY_LOCATIONS = ("image", "attachment")
-STAGES = ("thread_card", "mail_interpretation", "attachment_description", "image_text", "image_summary")
+STAGES = (
+    "thread_card",
+    "thread_card_detail",
+    "mail_interpretation",
+    "attachment_description",
+    "image_text",
+    "image_summary",
+)
 
 
 @dataclass(frozen=True)
@@ -327,6 +334,11 @@ def evaluate_cards(
     }
     items = sum(len(card["items"]) for card in done.values())
     dropped = sum(card["dropped"] for card in done.values())
+    detail_lengths = [len(card.get("detail", "")) for card in done.values()]
+    detail_clipped = conn.execute(
+        "SELECT COUNT(*) FROM ai_run WHERE stage='thread_card_detail'"
+        " AND json_extract(params,'$.detail_clipped')=1"
+    ).fetchone()[0]
     coverage = answer_coverage(questions, list(done.values()))
     without = answer_coverage(questions, list(done.values()), kinds=tuple(k for k in KINDS if k != "result"))
     seconds = {stage: {"seconds": 0.0, "calls": 0} for stage in STAGES}
@@ -342,6 +354,17 @@ def evaluate_cards(
             )
     result = {
         "cards": counts,
+        "detail": {
+            "empty": detail_lengths.count(0),
+            "average_chars": _ratio(sum(detail_lengths), len(detail_lengths)),
+            "clipped": detail_clipped,
+            "failed": sum(
+                card["method"] == "llm"
+                and not card.get("detail")
+                and card.get("detail_hash") == card["input_hash"]
+                for card in done.values()
+            ),
+        },
         "format_fail_rate": _ratio(counts["failed"], counts["llm"]),
         "quote_pass_rate": _ratio(items, items + dropped),
         "state": state_confusion(

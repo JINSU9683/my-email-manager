@@ -113,6 +113,7 @@ class CardQuery:
                 card["summary"],
                 CardCounts(**count),
             ),
+            card["detail"],
             tuple(mailbox_participants(self.conn, representative, newest)),
             min((row["sent_at"] or row["time"] for row in rows if row["sent_at"] or row["time"]), default=""),
             card["method"],

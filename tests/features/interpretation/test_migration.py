@@ -1,6 +1,9 @@
+import sqlite3
 from pathlib import Path
 
-from mailmgr.app.assembly import MIGRATIONS
+import pytest
+
+from mailmgr.app.assembly import MIGRATIONS, open_store
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.okf import InterpretationWriter
 
@@ -16,12 +19,52 @@ def test_migration_keeps_existing_rows_and_defaults_method_llm(tmp_path: Path) -
                 " VALUES (1,?,'attachment',1,'정기 점검에 필요한 세부 수치','done')",
                 ("b" * 64,),
             )
-        assert store.migrate(MIGRATIONS) == [("interpretation", 5)]
+        assert store.migrate(
+            [m for m in MIGRATIONS if m.namespace != "interpretation" or m.version <= 5]
+        ) == [("interpretation", 5)]
         assert tuple(
             c.execute(
                 "SELECT mail_id,blob_hash,kind,seq,relation,status,method FROM file_relation"
             ).fetchone()
         ) == (1, "b" * 64, "attachment", 1, "정기 점검에 필요한 세부 수치", "done", "llm")
+    finally:
+        store.close()
+
+
+def test_open_store_adds_detail_to_existing_card_table(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.migrate([m for m in MIGRATIONS if m.namespace != "interpretation" or m.version <= 5])
+    conn = store.writer
+    conn.execute("INSERT INTO thread(id) VALUES (1)")
+    conn.execute(
+        "INSERT INTO thread_card(thread_id,status,method,summary,input_hash,created_at)"
+        " VALUES (1,'done','llm','기존 요약','판 1 지문','2026-01-01')"
+    )
+    conn.execute("INSERT INTO thread_card_mail VALUES (1,10,'기존 한 줄','report','hash')")
+    rootpage = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='thread_card'").fetchone()[0]
+    store.close()
+
+    store = open_store(tmp_path)
+    try:
+        conn = store.writer
+        assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='thread_card'").fetchone()[0] == (
+            rootpage
+        )
+        assert tuple(
+            conn.execute("SELECT summary,detail,detail_hash,input_hash,format FROM thread_card").fetchone()
+        ) == (
+            "기존 요약",
+            "",
+            "",
+            "판 1 지문",
+            1,
+        )
+        assert conn.execute("SELECT line FROM thread_card_mail").fetchone()[0] == "기존 한 줄"
+        conn.execute("UPDATE thread_card SET detail=?", ("가" * 600,))
+        for invalid in ("가" * 601, None):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute("UPDATE thread_card SET detail=?", (invalid,))
+        assert not store.migrate(MIGRATIONS)
     finally:
         store.close()
 

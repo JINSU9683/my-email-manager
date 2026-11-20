@@ -19,7 +19,7 @@ type CardMail = {
 }
 type Item = { kind: Kind; text: string; owner: string; due: string; item_state: string; mail_id: number; quote: string }
 type CardDetail = CardLine & {
-  participants: Person[]; first_at: string; method: 'llm' | 'rule'; model: string | null
+  detail: string; participants: Person[]; first_at: string; method: 'llm' | 'rule'; model: string | null
   created_at: string; truncated: boolean; new_mails: number; state_mail_id: number | null
   state_quote: string; mails: CardMail[]; items: Item[]
 }
@@ -82,6 +82,11 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
         {card.truncated && <p className="hint">일부 메일만 보고 만든 카드</p>}
       </header>
       {card.summary && <section><h4>요약</h4><p>{card.summary}</p></section>}
+      {card.detail && <section>
+        <h4>상세</h4>
+        <p className="cards-judgment">AI 판단</p>
+        <p>{card.detail}</p>
+      </section>}
       <section>
         <h4>진행 상태</h4>
         <p><StateBadge state={card.state} /> <span className="cards-judgment">AI 판단</span></p>

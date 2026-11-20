@@ -1,4 +1,4 @@
-"""최근 메일 50통마다 파일 → 메일을 해석하고 시간대 경계에서 정상 종료한다."""
+"""최근 스레드 묶음의 파일·카드·상세·메일을 해석한다."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +31,14 @@ from mailmgr.features.interpretation.service import (
     mail_input,
 )
 from mailmgr.features.interpretation.thread_cards import (
+    DETAIL_STAGE,
     THREAD_STAGE,
     CardMaker,
     Owners,
+    ThreadInput,
     is_pending,
     no_owners,
+    pending_detail_hash,
     pending_threads,
     thread_input,
 )
@@ -58,7 +61,7 @@ def pending_work(
     conn: sqlite3.Connection, state: MailState, owners: Collection[str] = ()
 ) -> list[ThreadWork]:
     pending = set(pending_mails(conn, state))
-    cards = set(pending_threads(conn, state, owners))
+    cards = set(pending_threads(conn, state, owners, include_details=True))
     groups: dict[int, list[int]] = {}
     stamps: dict[int, str] = {}
     for row in conn.execute(
@@ -189,7 +192,7 @@ class RecentJob:
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         started = self.timer()
         previous = cursor or {}
-        processed = file_count = card_count = 0
+        processed = file_count = card_count = detail_count = empty_detail_count = 0
         deferred = not self._open("start")
         after = previous.get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
         if self._pending is None:
@@ -207,8 +210,15 @@ class RecentJob:
             size += len(work.mail_ids)
         next_work = list(selected)
         writer = InterpretationWriter(ctx.conn, self.mails.root, self.mails.mail_state)
-        attempted_mail = attempted_card = preparing = False
+        attempted_mail = attempted_card = attempted_detail = preparing = False
         completed: set[int] = set()
+
+        @cache
+        def card_input(tid: int) -> ThreadInput | None:
+            return self.outside.remember(
+                ("card_input", tid),
+                partial(thread_input, ctx.conn, tid, self.mails.mail_state, self.owners(ctx.conn)),
+            )
 
         def result(*, partial: bool = False) -> BatchResult:
             nonlocal processed, after
@@ -232,6 +242,8 @@ class RecentJob:
                 "processed_mails": previous.get("processed_mails", 0) + processed,
                 "processed_files": previous.get("processed_files", 0) + file_count,
                 "processed_cards": previous.get("processed_cards", 0) + card_count,
+                "processed_card_details": previous.get("processed_card_details", 0) + detail_count,
+                "empty_card_details": previous.get("empty_card_details", 0) + empty_detail_count,
                 "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
                 + self.timer()
                 - started
@@ -273,12 +285,7 @@ class RecentJob:
                     for index, work in enumerate(selected):
                         if not work.check_card or work.key < 0:
                             continue
-                        card_value = self.outside.remember(
-                            ("card_input", work.key),
-                            partial(
-                                thread_input, ctx.conn, work.key, self.mails.mail_state, self.owners(ctx.conn)
-                            ),
-                        )
+                        card_value = card_input(work.key)
                         if card_value is None or not is_pending(ctx.conn, card_value):
                             next_work[index] = replace(next_work[index], check_card=False)
                             continue
@@ -294,11 +301,40 @@ class RecentJob:
                         card_count += 1
                         next_work[index] = replace(next_work[index], check_card=False)
                         if self.batch_size == 1:
+                            if (
+                                not work.pending_mails
+                                and pending_detail_hash(ctx.conn, work.key) != card_value.input_hash
+                            ):
+                                completed.add(work.key)
+                            return result(partial=True)
+                if not deferred:
+                    for index, work in enumerate(next_work):
+                        if work.key < 0 or work.blocked:
+                            continue
+                        input_hash = pending_detail_hash(ctx.conn, work.key)
+                        if input_hash is None:
+                            continue
+                        card_value = card_input(work.key)
+                        # 새 카드가 실패해 남은 옛 카드에는 지금 입력으로 상세를 만들지 않는다.
+                        if card_value is None or card_value.input_hash != input_hash:
+                            continue
+                        if self.cards.gateway is None:
+                            next_work[index] = replace(work, blocked=True)
+                            continue
+                        if not self._open(("card_detail", work.key)):
+                            deferred = True
+                            break
+                        attempted_detail = True
+                        detail_length = self.cards.process_detail(ctx, card_value)
+                        if detail_length is not None:
+                            detail_count += 1
+                            empty_detail_count += detail_length == 0
+                        if self.batch_size == 1:
                             if not work.pending_mails:
                                 completed.add(work.key)
                             return result(partial=True)
                 if not deferred:
-                    for index, work in enumerate(selected):
+                    for index, work in enumerate(next_work):
                         for position, mid in enumerate(work.pending_mails):
                             value = self.outside.remember(("input", mid), partial(self._input, ctx.conn, mid))
                             if value is None:
@@ -334,6 +370,8 @@ class RecentJob:
                 if self.mails.release and self.mails.gateway:
                     if attempted_mail:
                         self.mails.release(ctx.conn, MAIL_STAGE)
+                    if attempted_detail:
+                        self.mails.release(ctx.conn, DETAIL_STAGE)
                     if attempted_card:
                         self.mails.release(ctx.conn, THREAD_STAGE)
         return result()

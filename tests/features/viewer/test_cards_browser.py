@@ -38,6 +38,8 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
     store.writer.execute("UPDATE thread SET title='첫 합성 카드' WHERE id=?", (tid,))
     store.writer.execute("UPDATE mail SET received_at='2026-11-30T00:00:00Z' WHERE id=?", (mid,))
     add_card(store, tid, summary="합성 요약", members=(mid,), basis=mid, truncated=True)
+    detail = "합성 시험의 배경과 진행 경과"
+    store.writer.execute("UPDATE thread_card SET detail=? WHERE thread_id=?", (detail, tid))
     add_item(store, tid, 1, mid, quote=quote)
     for offset in range(1, 54):
         add_mail(store, mid + offset, thread=tid + offset, sender="synthetic@example.test")
@@ -104,7 +106,12 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         listing.press("ArrowDown")
         sync_api.expect(page.get_by_text("AI가 만든 카드입니다. 원문과 다를 수 있습니다")).to_be_visible()
         sync_api.expect(page.get_by_text("일부 메일만 보고 만든 카드")).to_be_visible()
-        sync_api.expect(page.get_by_text("AI 판단", exact=True)).to_have_count(2)
+        reading = page.locator(".cards-detail")
+        sync_api.expect(reading.get_by_role("heading", name="상세", exact=True)).to_be_visible()
+        sync_api.expect(reading.get_by_text(detail, exact=True)).to_be_visible()
+        assert reading.locator("section > h4").all_text_contents()[:3] == ["요약", "상세", "진행 상태"]
+        sync_api.expect(reading.get_by_text("AI 판단", exact=True)).to_have_count(3)
+        sync_api.expect(listing.get_by_text(detail, exact=True)).to_have_count(0)
         assert page.url.endswith(f"#cards/{tid}")
         assert (
             listing.bounding_box()["x"]
@@ -113,6 +120,8 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
 
         listing.press("ArrowDown")
         sync_api.expect(options.nth(1)).to_have_attribute("aria-selected", "true")
+        sync_api.expect(reading.get_by_text("추가 카드", exact=True)).to_be_visible()
+        sync_api.expect(reading.get_by_role("heading", name="상세", exact=True)).to_have_count(0)
         listing.press("ArrowUp")
         sync_api.expect(options.first).to_have_attribute("aria-selected", "true")
         with page.expect_popup() as opened:
