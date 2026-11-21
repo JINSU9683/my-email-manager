@@ -1,0 +1,251 @@
+/* Source: tailwindcss@4.3.5/preflight.css (MIT), from the locked npm distribution.
+ * html/:host inheritance moves to .qa-root; body margin reset is covered by *.
+ * Backdrops, file buttons, placeholders and other pseudo-elements include the root
+ * and its descendants individually. The portal host is a descendant of .qa-root.
+ */
+@layer base {
+:where(.qa-root, .qa-root *),
+:where(.qa-root, .qa-root *)::after,
+:where(.qa-root, .qa-root *)::before,
+:where(.qa-root, .qa-root *)::backdrop,
+:where(.qa-root, .qa-root *)::file-selector-button {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0 solid;
+}
+
+.qa-root {
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+  tab-size: 4;
+  font-family: --theme(
+    --default-font-family,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Roboto,
+    'Helvetica Neue',
+    'Noto Sans',
+    Arial,
+    sans-serif,
+    'Apple Color Emoji',
+    'Segoe UI Emoji',
+    'Segoe UI Symbol',
+    'Noto Color Emoji'
+  );
+  font-feature-settings: --theme(--default-font-feature-settings, normal);
+  font-variation-settings: --theme(--default-font-variation-settings, normal);
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where(.qa-root) hr {
+  height: 0;
+  color: inherit;
+  border-top-width: 1px;
+}
+
+:where(.qa-root) abbr:where([title]) {
+  -webkit-text-decoration: underline dotted;
+  text-decoration: underline dotted;
+}
+
+:where(.qa-root) h1,
+:where(.qa-root) h2,
+:where(.qa-root) h3,
+:where(.qa-root) h4,
+:where(.qa-root) h5,
+:where(.qa-root) h6 {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+:where(.qa-root) a {
+  color: inherit;
+  -webkit-text-decoration: inherit;
+  text-decoration: inherit;
+}
+
+:where(.qa-root) b,
+:where(.qa-root) strong {
+  font-weight: bolder;
+}
+
+:where(.qa-root) code,
+:where(.qa-root) kbd,
+:where(.qa-root) samp,
+:where(.qa-root) pre {
+  font-family: --theme(
+    --default-mono-font-family,
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    'Liberation Mono',
+    'Courier New',
+    monospace
+  );
+  font-feature-settings: --theme(--default-mono-font-feature-settings, normal);
+  font-variation-settings: --theme(--default-mono-font-variation-settings, normal);
+  font-size: 1em;
+}
+
+:where(.qa-root) small {
+  font-size: 80%;
+}
+
+:where(.qa-root) sub,
+:where(.qa-root) sup {
+  font-size: 75%;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+:where(.qa-root) sub {
+  bottom: -0.25em;
+}
+
+:where(.qa-root) sup {
+  top: -0.5em;
+}
+
+:where(.qa-root) table {
+  text-indent: 0;
+  border-color: inherit;
+  border-collapse: collapse;
+}
+
+:where(.qa-root) :-moz-focusring:where(:not(iframe)) {
+  outline: auto;
+}
+
+:where(.qa-root) progress {
+  vertical-align: baseline;
+}
+
+:where(.qa-root) summary {
+  display: list-item;
+}
+
+:where(.qa-root) ol,
+:where(.qa-root) ul,
+:where(.qa-root) menu {
+  list-style: none;
+}
+
+:where(.qa-root) img,
+:where(.qa-root) svg,
+:where(.qa-root) video,
+:where(.qa-root) canvas,
+:where(.qa-root) audio,
+:where(.qa-root) iframe,
+:where(.qa-root) embed,
+:where(.qa-root) object {
+  display: block;
+  vertical-align: middle;
+}
+
+:where(.qa-root) img,
+:where(.qa-root) video {
+  max-width: 100%;
+  height: auto;
+}
+
+:where(.qa-root) button,
+:where(.qa-root) input,
+:where(.qa-root) select,
+:where(.qa-root) optgroup,
+:where(.qa-root) textarea,
+:where(.qa-root, .qa-root *)::file-selector-button {
+  font: inherit;
+  font-feature-settings: inherit;
+  font-variation-settings: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  border-radius: 0;
+  background-color: transparent;
+  opacity: 1;
+}
+
+:where(.qa-root) :where(select:is([multiple], [size])) optgroup {
+  font-weight: bolder;
+}
+
+:where(.qa-root) :where(select:is([multiple], [size])) optgroup option {
+  padding-inline-start: 20px;
+}
+
+:where(.qa-root, .qa-root *)::file-selector-button {
+  margin-inline-end: 4px;
+}
+
+:where(.qa-root, .qa-root *)::placeholder {
+  opacity: 1;
+}
+
+@supports (not (-webkit-appearance: -apple-pay-button))  or
+  (contain-intrinsic-size: 1px) {
+:where(.qa-root, .qa-root *)::placeholder {
+    color: color-mix(in oklab, currentcolor 50%, transparent);
+  }
+
+}
+:where(.qa-root) textarea {
+  resize: vertical;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-search-decoration {
+  -webkit-appearance: none;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-date-and-time-value {
+  min-height: 1lh;
+  text-align: inherit;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit {
+  display: inline-flex;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-fields-wrapper {
+  padding: 0;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-year-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-month-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-day-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-hour-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-minute-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-second-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-millisecond-field,
+:where(.qa-root, .qa-root *)::-webkit-datetime-edit-meridiem-field {
+  padding-block: 0;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-calendar-picker-indicator {
+  line-height: 1;
+}
+
+:where(.qa-root) :-moz-ui-invalid {
+  box-shadow: none;
+}
+
+:where(.qa-root) button,
+:where(.qa-root) input:where([type='button'], [type='reset'], [type='submit']),
+:where(.qa-root, .qa-root *)::file-selector-button {
+  appearance: button;
+}
+
+:where(.qa-root, .qa-root *)::-webkit-inner-spin-button,
+:where(.qa-root, .qa-root *)::-webkit-outer-spin-button {
+  height: auto;
+}
+
+:where(.qa-root) [hidden]:where(:not([hidden='until-found'])) {
+  display: none !important;
+}
+
+}

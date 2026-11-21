@@ -1,3 +1,4 @@
+@layer legacy {
 :root {
   font-family: 'Pretendard', 'Malgun Gothic', system-ui, sans-serif;
   color: #1f2937;
@@ -285,3 +286,5 @@ mark { background: #fef08a; color: inherit; }
 .profile-values button { flex-shrink: 0; }
 .profile-detected { display: inline-block; margin-right: 12px; overflow-wrap: anywhere; }
 @media (max-width: 800px) { .agent-settings-grid { grid-template-columns: minmax(0, 1fr); } }
+
+}

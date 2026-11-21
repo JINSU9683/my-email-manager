@@ -4,6 +4,8 @@ import { MailListContent } from './mail-list.tsx'
 import { AnswerMarkdown } from './markdown.tsx'
 import { ViewerContent } from './viewer.tsx'
 import './ask.css'
+import { QaRoot } from './components/qa-root'
+import { ThemeToggle } from './components/theme-toggle'
 
 type Mail = { mail_id: number; gone: boolean; subject?: string; sender_name?: string | null; sender_address?: string | null; date?: string | null; summary?: string | null; has_attachment?: boolean }
 type Excerpt = { seq?: number; text: string; fallback: string; part?: string; attachment_id: number | null; blob_hash: string | null }
@@ -67,6 +69,10 @@ function ProcessView({ turn }: { turn: Turn }) {
 }
 
 export function AskView() {
+  return <QaRoot><AskContent /></QaRoot>
+}
+
+function AskContent() {
   const [id, setId] = useState(routeId)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [titles, setTitles] = useState<Title[]>([])
@@ -235,7 +241,7 @@ export function AskView() {
   const viewerHref = selectedMail ? `/mail/${selectedMail.mail_id}${excerpt?.attachment_id ? `/attachment/${excerpt.attachment_id}` : ''}#${new URLSearchParams({ ...(noFind(excerpt) ? {} : { find: excerpt?.text ?? '', ...(excerpt?.fallback ? { fallback: excerpt.fallback } : {}) }), ...(excerpt?.blob_hash ? { file: excerpt.blob_hash } : {}) })}` : ''
 
   return <section className={`qa-screen qa-mobile-${mobile}${mobileViewer ? ' qa-mobile-viewer' : ''}`} aria-label="질문 대화">
-    <div className="qa-toolbar"><button type="button" ref={opener} onClick={() => setSidebar(true)}>☰ 이전 대화</button>{traceEnabled && <span className="hint">상세 기록 켜짐</span>}</div>
+    <div className="qa-toolbar"><button type="button" ref={opener} onClick={() => setSidebar(true)}>☰ 이전 대화</button>{traceEnabled && <span className="hint">상세 기록 켜짐</span>}<ThemeToggle /></div>
     <div className="qa-mobile-tabs"><button type="button" className={mobile === 'conversation' ? 'tab active' : 'tab'} onClick={() => setMobile('conversation')}>대화</button><button type="button" className={mobile === 'sources' ? 'tab active' : 'tab'} onClick={() => { setMobile('sources'); setMobileViewer(false) }}>출처 {selectedTurn?.citations.length ?? 0}</button></div>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="qa-layout">
