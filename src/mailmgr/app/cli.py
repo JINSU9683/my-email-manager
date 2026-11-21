@@ -16,7 +16,9 @@ import json
 import os
 import sys
 import time
+from collections.abc import Collection
 from dataclasses import replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -89,7 +91,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     evaluate.add_argument(
         "--endpoints",
-        help="동시에 평가할 연결 이름(쉼표로 구분, 예: nvidia,nvidia2). 첫 연결을 쓰는 단계만 바꾼다",
+        help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
     )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
@@ -425,6 +427,29 @@ def _local_qa_endpoint(endpoint: Endpoint) -> bool:
     )
 
 
+class _QaEndpointSelectionError(ValueError):
+    pass
+
+
+def _expand_qa_endpoints(value: str, names: Collection[str]) -> tuple[str, ...]:
+    items = [item.strip() for item in value.split(",")]
+    if not any(items):
+        raise _QaEndpointSelectionError("평가 연결을 하나 이상 지정하세요")
+    ordered_names = sorted(names)
+    counts: dict[str, int] = {}
+    for item in items:
+        pattern, suffix, count = item.partition(":")
+        if suffix and count not in {"1", "2", "3", "4"}:
+            raise _QaEndpointSelectionError("연결의 칸 수는 1~4여야 합니다")
+        matches = [name for name in ordered_names if fnmatchcase(name, pattern)]
+        if not matches:
+            raise _QaEndpointSelectionError("등록되지 않은 연결 이름 또는 일치하는 연결이 없는 패턴입니다")
+        for name in matches:
+            # 겹친 항목은 첫 항목에서 정해진 순서와 칸 수를 유지한다.
+            counts.setdefault(name, int(count) if suffix else 1)
+    return tuple(name for name, count in counts.items() for _ in range(count))
+
+
 def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
@@ -462,19 +487,14 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 conn.close()
             endpoints: tuple[str, ...] = ()
             if args.endpoints is not None:
-                endpoints = tuple(name.strip() for name in args.endpoints.split(","))
                 known = {ep.name: ep for ep in list_endpoints(store.config)}
-                if len(endpoints) < 2:
-                    print("동시에 평가하려면 연결 이름 두 개 이상을 지정하세요", file=sys.stderr)
-                    return 1
-                if len(set(endpoints)) != len(endpoints):
-                    print("동시에 평가할 연결 이름이 중복되었습니다", file=sys.stderr)
-                    return 1
-                if not set(endpoints) <= known.keys():
-                    print("등록되지 않은 연결 이름이 있습니다", file=sys.stderr)
+                try:
+                    endpoints = _expand_qa_endpoints(args.endpoints, known.keys())
+                except _QaEndpointSelectionError as exc:
+                    print(exc, file=sys.stderr)
                     return 1
                 if any(_local_qa_endpoint(known[name]) for name in endpoints):
-                    print("동시에 평가할 연결에 로컬 연결을 포함할 수 없습니다", file=sys.stderr)
+                    print("평가 연결에 로컬 연결을 포함할 수 없습니다", file=sys.stderr)
                     return 1
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
