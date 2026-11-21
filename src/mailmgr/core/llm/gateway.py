@@ -304,6 +304,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "model": st.model,
             "base_url": ep.base_url,
             "api_key": api_key or NO_KEY,
+            # Custom OpenAI-compatible endpoints otherwise omit the usage request.
+            "stream_usage": True,
             "max_tokens": st.max_tokens,
             "timeout": st.timeout,
             "max_retries": 0,  # 실제 전송별 예약·429 재시도는 게이트웨이가 맡는다.

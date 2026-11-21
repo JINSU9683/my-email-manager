@@ -102,7 +102,7 @@ def stream_call(model, *, endpoint=None, deltas=None, json_mode=False, retries=0
 
 
 @pytest.mark.parametrize("kind", [EndpointKind.OPENAI, EndpointKind.ANTHROPIC])
-def test_real_provider_sse_transport(monkeypatch, kind):
+def test_real_provider_sse_transport(monkeypatch, tmp_path, kind):
     import httpx
 
     from mailmgr.core.llm.gateway import default_chat_factory
@@ -241,8 +241,17 @@ def test_real_provider_sse_transport(monkeypatch, kind):
         payload = json.loads(request.content)
         requests.append(payload)
         if payload.get("stream"):
+            response_wire = wire
+            if kind == EndpointKind.OPENAI and not payload.get("stream_options", {}).get("include_usage"):
+                response_wire = (
+                    "".join("data: " + json.dumps(e) + "\n\n" for e in events if "usage" not in e)
+                    + "data: [DONE]\n\n"
+                )
             return module.Response(
-                200, headers={"content-type": "text/event-stream"}, content=wire.encode(), request=request
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=response_wire.encode(),
+                request=request,
             )
         return module.Response(200, json=reply, request=request)
 
@@ -260,6 +269,8 @@ def test_real_provider_sse_transport(monkeypatch, kind):
     model = default_chat_factory(ep, StageConfig(stage="qa_main", endpoint="fake", model="fake"), "fake-key")
     result = stream_call(model, endpoint=ep, deltas=deltas).run(lambda row: records.append(row) or 1)
     assert requests[0]["stream"] is True
+    if kind == EndpointKind.OPENAI:
+        assert requests[0].get("stream_options", {}).get("include_usage") is True
     assert len([d for d in deltas if d]) == 3
     assert "".join(deltas) == result.tool_calls[0].args["answer"] == answer
     assert records[0][7:9] == (12, 7)
@@ -268,6 +279,24 @@ def test_real_provider_sse_transport(monkeypatch, kind):
     assert plain.tool_calls == result.tool_calls and plain.status == result.status
     assert plain_records[0][7:9] == records[0][7:9]
     assert not requests[-1].get("stream")
+    assert "stream_options" not in requests[-1]
+
+    from mailmgr.core.llm import LLM_MIGRATIONS
+    from mailmgr.core.llm.runs import insert_run
+    from mailmgr.core.store import Store
+
+    store = Store(tmp_path / "usage")
+    try:
+        store.migrate(LLM_MIGRATIONS)
+        with store.batch() as conn:
+            insert_run(conn, records[0])
+            insert_run(conn, plain_records[0])
+        rows = store.writer.execute(
+            "SELECT input_tokens,cached_input_tokens,output_tokens FROM ai_run ORDER BY id"
+        ).fetchall()
+        assert tuple(rows[0]) == tuple(rows[1]) == (12, None, 7)
+    finally:
+        store.close()
 
 
 def test_no_callback_keeps_invoke_path():
@@ -340,7 +369,8 @@ def test_json_content_stream_uses_answer_extractor():
     assert deltas == ["one", "\ntwo"] and result.tool_calls[0].args["answer"] == "one\ntwo"
 
 
-def test_http_streaming_unsupported_records_both_sends(monkeypatch):
+@pytest.mark.parametrize("rejection", ["stream not supported", "stream_options is unsupported"])
+def test_http_streaming_unsupported_records_both_sends(monkeypatch, rejection):
     import httpx2
 
     from mailmgr.core.llm.gateway import default_chat_factory
@@ -351,9 +381,11 @@ def test_http_streaming_unsupported_records_both_sends(monkeypatch):
         payload = json.loads(request.content)
         requests.append(payload)
         if payload.get("stream"):
+            if "stream_options" in rejection:
+                assert payload.get("stream_options", {}).get("include_usage") is True
             return httpx2.Response(
                 400,
-                json={"error": {"message": "stream not supported", "type": "invalid_request_error"}},
+                json={"error": {"message": rejection, "type": "invalid_request_error"}},
                 request=request,
             )
         return httpx2.Response(
