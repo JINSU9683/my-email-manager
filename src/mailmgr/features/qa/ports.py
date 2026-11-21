@@ -1,6 +1,6 @@
 """질문 기능이 쓰는 읽기 전용 경계. 기능 간 조립은 app이 맡는다."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -176,6 +176,27 @@ class GrepHit:
 
 
 @dataclass(frozen=True)
+class GrepTarget:
+    """메인 grep이 찾는 글 하나(본문, 첨부 이름, 첨부·이미지 글)."""
+
+    row: MailRow
+    owner_kind: str  # mail | attachment | image
+    part: str  # mail_body | attachment_text | image_text | file_name
+    attachment_id: int | None
+    blob_hash: str | None
+    text: str
+    file_name: str | None = None
+
+
+@dataclass(frozen=True)
+class SqlResult:
+    columns: tuple[str, ...] = ()
+    rows: tuple[tuple[object, ...], ...] = ()  # 보일 행(limit까지)
+    total: int = 0  # 전체 행 수
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class GrepResult:
     hits: tuple[GrepHit, ...] = ()  # 최신 메일 먼저
     total: int = 0  # 맞은 줄 수. hits보다 많을 수 있다.
@@ -195,6 +216,19 @@ class QaReadPort(Protocol):
 
     def grep_mail(self, text: str, mail_ids: Sequence[int] | None = None, *, limit: int = 100) -> GrepResult:
         """대상 메일의 새 본문·첨부 글·첨부 이름에서 글자 그대로 찾은 줄. mail_ids가 없으면 모든 대상 메일."""
+        ...
+
+    def grep_targets(
+        self, query: MailQuery, mail_ids: Sequence[int] | None = None, scope: str = "all"
+    ) -> Iterator[GrepTarget]:
+        """메인 grep이 찾을 글. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
+
+        mail_ids가 있으면 그 대상 메일만 보고 query는 쓰지 않는다. scope는 body·attachments·all.
+        """
+        ...
+
+    def sql_search(self, sql: str, *, limit: int = 50) -> SqlResult:
+        """질문용 뷰(mails·recipients·attachments)에만 읽기 전용 SELECT 하나를 실행한다."""
         ...
 
     def mails_with_attachment(

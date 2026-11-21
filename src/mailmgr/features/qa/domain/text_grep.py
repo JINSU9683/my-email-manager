@@ -4,7 +4,9 @@
 """
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import regex
 
@@ -155,3 +157,33 @@ def grep_text(text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_
         else:
             blocks.append(Block(j + 1, lo, hi, (j + 1,) if j in matched else ()))
     return GrepResult(total, tuple(blocks))
+
+
+def options_from_args(args: Mapping[str, Any]) -> GrepOptions:
+    """도구 인자(grep 옵션 이름)를 GrepOptions로. 잘못된 줄 수는 ValueError, 식 길이는 GrepError."""
+
+    def flag(key: str) -> bool:
+        return args.get(key) is True
+
+    def lines(key: str, default: int) -> int:
+        value = args.get(key, default)
+        if type(value) is not int or value < 0:
+            raise ValueError("invalid_argument")
+        return value
+
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 500:
+        raise GrepError("찾을 식은 1~500자입니다")
+    context = lines("context", 0)
+    return GrepOptions(
+        pattern,
+        fixed_strings=flag("fixed_strings"),
+        ignore_case=flag("ignore_case"),
+        word=flag("word"),
+        invert=flag("invert"),
+        before=lines("before", context),
+        after=lines("after", context),
+        max_count=lines("max_count", 20) or 1,
+        count=flag("count"),
+        only_matching=flag("only_matching"),
+    )
