@@ -173,8 +173,21 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         medium = priority.get_by_role("button", name=related_title, exact=True)
         small = priority.get_by_role("button", name=f"대화 {tid + 53}", exact=True)
         sync_api.expect(medium).to_have_attribute("aria-expanded", "true")
-        heights = [card.bounding_box()["height"] for card in (large, medium, small)]
-        assert heights[0] > heights[1] > heights[2]
+        bands = priority.locator(".cards-priority-band")
+        sync_api.expect(bands.first).to_be_visible()
+        assert bands.evaluate_all("""bands => bands.every(band => {
+            const rect = band.getBoundingClientRect();
+            const gap = parseFloat(getComputedStyle(band).gap);
+            const covered = [...band.children].reduce((total, tile) => {
+                const {width, height} = tile.getBoundingClientRect();
+                return total + (width + gap) * (height + gap);
+            }, 0);
+            const expected = (rect.width + gap) * (rect.height + gap);
+            return Math.abs(covered - expected) / expected < 0.001;
+        })""")
+        bounds = [card.bounding_box() for card in (large, medium, small)]
+        areas = [rect["width"] * rect["height"] for rect in bounds]
+        assert areas[0] > areas[1] > areas[2]
         page.evaluate("document.documentElement.style.fontSize = '32px'")
         small_subject = small.get_by_text(f"대화 {tid + 53}", exact=True)
         assert small_subject.bounding_box()["height"] >= 30
@@ -186,7 +199,8 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         old_star.click()
         sync_api.expect(old_star).to_have_attribute("aria-pressed", "true")
         sync_api.expect(tiles.nth(3)).to_have_attribute("aria-label", f"대화 {tid + 53}")
-        assert small.bounding_box()["height"] == large.bounding_box()["height"]
+        enlarged = small.bounding_box()
+        assert enlarged["width"] * enlarged["height"] > areas[2]
         old_star.click()
         sync_api.expect(old_star).to_have_attribute("aria-pressed", "false")
 
@@ -195,6 +209,7 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         today_feed = feed.get_by_role("region", name="오늘", exact=True)
         today_card = today_feed.get_by_role("button", name="첫 합성 카드", exact=True)
         sync_api.expect(today_card.get_by_text("합성 요약", exact=True)).to_be_visible()
+        assert today_card.bounding_box()["height"] >= 250
         yesterday_feed = feed.get_by_role("region", name="어제", exact=True)
         sync_api.expect(yesterday_feed).to_contain_text("미분류 합성 카드")
         assert today_feed.bounding_box()["y"] < yesterday_feed.bounding_box()["y"]

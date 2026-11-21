@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
 import { History, Inbox, ListFilter, Mail, Search, SearchX, Star, StickyNote, X } from 'lucide-react'
 import { QaRoot } from './components/qa-root.tsx'
 import { Button } from './components/ui/button.tsx'
@@ -17,6 +17,8 @@ const STATES = { open: '미결', resolved: '종결', unknown: '모름' } as cons
 const ROLES: Record<string, string> = { request: '요청', answer: '답', decision: '결정', report: '보고', ack: '확인', notice: '알림' }
 const KINDS = { decision: '결정', change: '변경', result: '결과', action: '요청' } as const
 const COMPLETION: Record<string, string> = { open: '미완료', done: '완료', unknown: '모름' }
+const PRIORITY_WEIGHTS = { large: 2.2, medium: 1.55, small: 1 }
+const PRIORITY_BAND_SIZE = 3
 type State = keyof typeof STATES
 type Kind = keyof typeof KINDS
 type Person = { name: string | null; address: string | null }
@@ -131,6 +133,26 @@ function prioritySize(row: CardLine, weekStart: number, tomorrow: number) {
   if (row.favorite) return 'large'
   const stamp = row.last_at ? new Date(row.last_at).getTime() : NaN
   return row.state === 'open' || (stamp >= weekStart && stamp < tomorrow) ? 'medium' : 'small'
+}
+
+function priorityBands(rows: CardLine[], weekStart: number, tomorrow: number) {
+  const tracks = (weights: number[]) =>
+    weights.map(weight => `minmax(var(--priority-tile-min, 0px), ${weight}fr)`).join(' ')
+  return Array.from({ length: Math.ceil(rows.length / PRIORITY_BAND_SIZE) }, (_, index) => {
+    const start = index * PRIORITY_BAND_SIZE
+    const tiles = rows.slice(start, start + PRIORITY_BAND_SIZE)
+    const weights = tiles.map(row => PRIORITY_WEIGHTS[prioritySize(row, weekStart, tomorrow)])
+    const maxWeight = Math.max(...weights)
+    const uniqueLargest = weights.indexOf(maxWeight) === weights.lastIndexOf(maxWeight)
+    const featured = tiles.length === PRIORITY_BAND_SIZE && uniqueLargest ? weights.indexOf(maxWeight) : -1
+    const stackWeight = Math.max(...weights.filter((_, position) => position !== featured))
+    const stacked = featured === 0 ? [maxWeight, stackWeight] : [stackWeight, maxWeight]
+    const style = {
+      '--priority-tracks': tracks(weights),
+      '--priority-stack-tracks': tracks(stacked),
+    } as CSSProperties
+    return { tiles, featured: featured < 0 ? undefined : featured + 1, style }
+  })
 }
 
 function CardsEmpty({ filtered, onReset }: { filtered: boolean; onReset: () => void }) {
@@ -429,6 +451,7 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
   const feedGroups = view === 'feed' ? groupFeedCards(items, boardDay) : []
   const weekStart = localMidnight(new Date(boardDay), -6)
   const tomorrow = localMidnight(new Date(boardDay), 1)
+  const packedBands = view === 'priority' ? priorityBands(items, weekStart, tomorrow) : []
   const groupTitle = sort === 'recent' ? '최근 변경' : '미결 우선'
   const GroupIcon = sort === 'recent' ? History : ListFilter
   const cardTile = (row: CardLine) => {
@@ -517,7 +540,13 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
         {view === 'graph' && <CardsGraph threads={items} selected={selected} renderNode={cardTile} />}
         {view === 'priority' && <div className="cards-priority-layout">
           <p className="cards-view-explanation">즐겨찾기는 크게, 미결이거나 최근 7일 내 메일이 온 카드는 중간 크기로 표시합니다.</p>
-          <div className="cards-priority-grid">{items.map(cardTile)}</div>
+          <div className="cards-priority-grid">
+            {packedBands.map(({ tiles, featured, style }) =>
+              <div key={tiles[0].thread_id} className="cards-priority-band" data-featured={featured} style={style}>
+                {tiles.map(cardTile)}
+              </div>
+            )}
+          </div>
         </div>}
         {view === 'feed' && <div className="cards-feed">
           {feedGroups.map(({ key, label, rows }) => <section aria-label={label} className="cards-feed-day" key={key}>
