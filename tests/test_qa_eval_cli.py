@@ -96,6 +96,38 @@ def eval_endpoints(repeat_cli):
     save_stage(runner.config, replace(load_stage(runner.config, "qa_main"), endpoint="first"))
 
 
+@pytest.mark.parametrize("selection", ["sec?nd", "second,sec?nd,second"])
+def test_single_expanded_endpoint_runs_on_caller_and_swaps_only_answer_stages(
+    repeat_cli, eval_endpoints, tmp_path, monkeypatch, selection
+):
+    from mailmgr.core.llm.config import load_stage, save_stage
+
+    invoke, _, runner = repeat_cli
+    caller = threading.current_thread()
+    original = runner.run_once
+    for stage in ("qa_compact", "query_rewrite", "qa_eval_judge"):
+        save_stage(runner.config, replace(load_stage(runner.config, stage), endpoint="first"))
+    seen = []
+
+    def run_once(question, history):
+        stages = ("qa_main", "qa_compact", "query_rewrite", "qa_eval_judge", "qa_image")
+        seen.append((threading.current_thread(), [load_stage(runner.config, s).endpoint for s in stages]))
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", run_once)
+    report = tmp_path / "R.jsonl"
+    invoke("--endpoints", selection, "--report", report)
+    assert seen == [(caller, ["second", "second", "first", "first", "ollama"])]
+    assert json.loads(report.read_text(encoding="utf-8"))["endpoint"] == "second"
+    assert load_stage(runner.config, "qa_main").endpoint == "first"
+
+
+def test_endpoint_patterns_expand_in_name_order_and_keep_first_lane_count():
+    assert cli._expand_qa_endpoints(
+        " outside , nvidia*:2, nvidia2:4, outside", ("nvidia3", "nvidia2", "outside", "nvidia")
+    ) == ("outside", "nvidia", "nvidia", "nvidia2", "nvidia2", "nvidia3", "nvidia3")
+
+
 def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
     repeat_cli, eval_endpoints, tmp_path, monkeypatch
 ):
@@ -173,8 +205,15 @@ def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
     assert list(summaries[1]["outcomes"]) == ["q0", "q1", "q2", "q3"]
 
 
+@pytest.mark.parametrize(
+    ("selection", "expected_tokens"),
+    [
+        ("second,first", [("first", 20), ("second", 40)]),
+        ("second:2", [("second", 40), ("second", 40)]),
+    ],
+)
 def test_endpoints_repeat_runs_each_question_once_with_real_runner(
-    repeat_cli, eval_endpoints, tmp_path, eval_store, monkeypatch
+    repeat_cli, eval_endpoints, tmp_path, eval_store, monkeypatch, selection, expected_tokens
 ):
     from mailmgr.core.llm.config import load_stage
     from mailmgr.features.qa import evaluation
@@ -208,7 +247,7 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
     monkeypatch.setattr(runner, "deps_factory", deps)
     with eval_store.batch() as conn:
         conn.execute("CREATE TABLE eval_test_write(endpoint TEXT NOT NULL)")
-    invoke("--endpoints", "first,second", "--repeat", 2, "--report", tmp_path / "R.jsonl")
+    invoke("--endpoints", selection, "--repeat", 2, "--report", tmp_path / "R.jsonl")
     assert sorted(calls) == ["a", "a", "b", "b"]
     for index in (1, 2):
         rows = [
@@ -216,16 +255,16 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
             for line in (tmp_path / f"R.r{index}.jsonl").read_text(encoding="utf-8").splitlines()
         ]
         assert {row["id"] for row in rows} == {"a", "b"}
-        assert {row["endpoint"]: row["turns"][0]["tokens"]["input"] for row in rows} == {
-            "first": 20,
-            "second": 40,
-        }
+        assert (
+            sorted((row["endpoint"], row["turns"][0]["tokens"]["input"]) for row in rows) == expected_tokens
+        )
     assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 8
     assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("selection", ["first,second", "first:2"])
 def test_endpoints_interrupt_cancels_running_turns_without_starting_more(
-    repeat_cli, eval_endpoints, tmp_path, monkeypatch
+    repeat_cli, eval_endpoints, tmp_path, monkeypatch, selection
 ):
     from concurrent.futures import wait
 
@@ -265,7 +304,7 @@ def test_endpoints_interrupt_cancels_running_turns_without_starting_more(
     monkeypatch.setattr(evaluation, "wait", interrupt)
     report = tmp_path / "R.jsonl"
     with pytest.raises(SystemExit) as error:
-        invoke("--endpoints", "first,second", "--repeat", 2, "--report", report)
+        invoke("--endpoints", selection, "--repeat", 2, "--report", report)
     assert error.value.code == 130
     assert sorted(calls) == ["a", "b"]
     assert cancelled == [True, True]
@@ -276,11 +315,18 @@ def test_endpoints_interrupt_cancels_running_turns_without_starting_more(
 @pytest.mark.parametrize(
     "value, message",
     [
-        ("first", "두 개 이상"),
+        ("", "연결을 하나 이상"),
+        (" , ", "연결을 하나 이상"),
         ("first,missing", "등록되지 않은 연결"),
-        ("first,second,first", "중복"),
+        ("first,missing*", "등록되지 않은 연결"),
+        ("first:0", "1~4"),
+        ("first:5", "1~4"),
+        ("first:-1", "1~4"),
+        ("first:", "1~4"),
+        ("first:2.0", "1~4"),
+        ("first:*", "1~4"),
         ("first,ollama", "로컬 연결"),
-        ("first,loopback", "로컬 연결"),
+        ("loop*:2", "로컬 연결"),
     ],
 )
 def test_endpoints_rejects_invalid_connections(repeat_cli, eval_endpoints, capsys, value, message):
@@ -289,6 +335,18 @@ def test_endpoints_rejects_invalid_connections(repeat_cli, eval_endpoints, capsy
         invoke("--endpoints", value)
     assert error.value.code == 1
     assert message in capsys.readouterr().err
+    assert not calls
+
+
+def test_endpoints_rejects_multiple_remote_answer_stage_connections(repeat_cli, eval_endpoints, capsys):
+    from mailmgr.core.llm.config import load_stage, save_stage
+
+    invoke, calls, runner = repeat_cli
+    save_stage(runner.config, replace(load_stage(runner.config, "qa_image"), endpoint="second"))
+    with pytest.raises(SystemExit) as error:
+        invoke("--endpoints", "first,second")
+    assert error.value.code == 1
+    assert "질문 단계" in capsys.readouterr().err
     assert not calls
 
 
