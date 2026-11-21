@@ -74,6 +74,54 @@ def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monke
     assert events.count("close") == 1
 
 
+def test_rotate_endpoints_alternates_per_question(repeat_cli, tmp_path, monkeypatch):
+    from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, load_stage, save_endpoint
+
+    invoke, _, runner = repeat_cli
+    base = load_stage(runner.config, "qa_main").endpoint
+    save_endpoint(runner.config, Endpoint("second", EndpointKind.OPENAI, "http://fake", frozenset(DataClass)))
+    seen = []
+    original = runner.run_once
+
+    def run_once(question, history):
+        seen.append(load_stage(runner.config, "qa_main").endpoint)
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", run_once)
+    path = tmp_path / "questions.json"
+    path.write_text(
+        json.dumps(
+            [
+                dict(id=f"q{i}", type="unresolved", question=f"합성 질문 {i}", must_contain=["정답"])
+                for i in range(3)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    invoke("--qa-file", path, "--rotate-endpoints", f"{base},second")
+    assert seen == [base, "second", base]
+    assert load_stage(runner.config, "qa_main").endpoint == base
+
+
+@pytest.mark.parametrize("value", ["ollama", "ollama,없는-연결"])
+def test_rotate_endpoints_rejects_single_or_unknown_name(eval_store, capsys, value):
+    with pytest.raises(SystemExit) as error:
+        cli.main(
+            [
+                "qa",
+                "eval",
+                "--data-dir",
+                str(eval_store.data_dir),
+                "--config-dir",
+                str(eval_store.config.config_dir),
+                "--rotate-endpoints",
+                value,
+            ]
+        )
+    assert error.value.code == 1
+    assert "번갈아 쓸 연결" in capsys.readouterr().err
+
+
 @pytest.fixture
 def repeat_cli(eval_store, monkeypatch):
     from mailmgr.app import qa, search_runtime

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from typing import Any, Literal
@@ -370,6 +373,20 @@ def list_stages(config: ConfigStore) -> list[StageConfig]:
     return [load_stage(config, name) for name in sorted(names)]
 
 
+# 평가 실행에서만 쓰는 연결 바꾸기(답변 평가 `--rotate-endpoints`). 같은 모델을 키가 다른 연결로 번갈아 불러
+# 연결별 요청 한도를 나눈다. 설정 파일은 바꾸지 않으므로 서버·설정 화면에는 영향이 없다.
+_endpoint_swap: ContextVar[Mapping[str, str] | None] = ContextVar("endpoint_swap", default=None)
+
+
+@contextmanager
+def swapped_endpoints(mapping: Mapping[str, str]) -> Iterator[None]:
+    token = _endpoint_swap.set(dict(mapping))
+    try:
+        yield
+    finally:
+        _endpoint_swap.reset(token)
+
+
 def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     from mailmgr.core.llm.defaults import default_stages
 
@@ -388,6 +405,9 @@ def load_stage(config: ConfigStore, stage: str) -> StageConfig:
             value = _upgrade_default_num_ctx(config, value, replace(_MAIL_INTERPRETATION_V10, num_ctx=8192))
         for snapshot in (_MAIL_INTERPRETATION_V9, _MAIL_INTERPRETATION_V10):
             value = _upgrade_fields(config, value, snapshot, {"thinking": False, "response_format": "json"})
+    swap = _endpoint_swap.get()
+    if swap and value.endpoint in swap:
+        value = replace(value, endpoint=swap[value.endpoint])
     return value
 
 

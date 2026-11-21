@@ -1,5 +1,6 @@
 """답변 평가. 내용은 명시적 보고서에만 쓰고 집계·진행·저장은 숫자로 제한한다."""
 
+import itertools
 import json
 import random
 import re
@@ -15,6 +16,7 @@ from threading import Lock
 from time import monotonic
 from typing import Any, Literal
 
+from mailmgr.core.llm.config import swapped_endpoints
 from mailmgr.core.store import now_utc
 from mailmgr.features.qa.domain.answer import Citation, parse_draft
 from mailmgr.features.qa.domain.context import Turn
@@ -828,6 +830,20 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
         details=[dict(index=i, **score) for i, score in enumerate(scores)],
         outcomes=outcomes,
     )
+
+
+def rotate_endpoints(
+    run_once: Callable[..., RunResult], endpoints: Sequence[str]
+) -> Callable[..., RunResult]:
+    """질문(턴)마다 첫 연결을 쓰는 단계를 endpoints 차례로 돌린다(연결별 요청 한도 나누기)."""
+    turns = itertools.count()
+
+    def run(question: str, history: Sequence[Turn] = ()) -> RunResult:
+        target = endpoints[next(turns) % len(endpoints)]
+        with swapped_endpoints({} if target == endpoints[0] else {endpoints[0]: target}):
+            return run_once(question, history)
+
+    return run
 
 
 def evaluate(

@@ -85,6 +85,10 @@ def main(argv: list[str] | None = None) -> None:
         default=[],
         help="답을 다시 받지 않고 지금 채점으로 다시 채점할 보고서(여러 번 지정 가능, 결과 *.rejudged.jsonl)",
     )
+    evaluate.add_argument(
+        "--rotate-endpoints",
+        help="질문마다 번갈아 쓸 연결 이름(쉼표로 구분, 예: nvidia,nvidia2). 첫 연결을 쓰는 단계만 바꾼다",
+    )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
@@ -442,6 +446,16 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 questions = evaluation.load_questions(conn, args.qa_file, args.followups)
             finally:
                 conn.close()
+            rotation: tuple[str, ...] = ()
+            if args.rotate_endpoints is not None:
+                from mailmgr.core.llm.config import list_endpoints
+
+                names = (n.strip() for n in args.rotate_endpoints.split(","))
+                rotation = tuple(dict.fromkeys(n for n in names if n))
+                known = {ep.name for ep in list_endpoints(store.config)}
+                if len(rotation) < 2 or not set(rotation) <= known:
+                    print("번갈아 쓸 연결은 등록된 연결 이름 두 개 이상이어야 합니다", file=sys.stderr)
+                    return 1
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
             runtime_closed = False
@@ -467,6 +481,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
+            run_once = evaluation.rotate_endpoints(runner.run_once, rotation) if rotation else runner.run_once
             results = []
             judge = build_judge(settings.data_dir, store.config, runtime.lease, mode=args.judge)
             batches: list[evaluation.AnswerBatch] = []
@@ -488,7 +503,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                     if args.repeat == 1:
                         result = evaluation.evaluate(
                             questions,
-                            runner.run_once,
+                            run_once,
                             seed=args.seed,
                             report=args.report,
                             resume=args.resume,
@@ -504,7 +519,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                             batches.append(
                                 evaluation.answer_all(
                                     questions,
-                                    runner.run_once,
+                                    run_once,
                                     seed=args.seed,
                                     report=report,
                                     resume=args.resume,

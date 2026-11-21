@@ -643,6 +643,7 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 - 문항마다 러너의 실행 함수를 저장 없이 부른다(질문 대화를 만들지 않는다). 설정 화면과 CLI가 같은 함수를 쓴다.
 - CLI: `mailmgr qa eval [--data-dir 폴더] [--qa-file 파일 ...] [--followups 파일] [--sample N --seed S] [--repeat N] [--report 파일] [--resume]`, 외부 채점은 `--judge external`, 다시 채점은 `mailmgr qa eval --rejudge 보고서.jsonl ...`(아래 "채점 모델").
   - `--qa-file`이 없으면 검색 평가 세트(`search_eval_question`)를 쓴다. 여러 번 주면 문항을 합친다(`load_questions(conn, qa_files, followups)`). 파일 사이에 문항 번호가 겹치면 거부한다.
+  - `--rotate-endpoints A,B[,C…]`(2026-11-21, P3 개선 2차): 질문(턴)마다 연결 A를 쓰는 단계를 A → B → … 차례로 번갈아 다른 연결로 돌린다. 같은 모델을 키가 다른 연결 둘(예: `nvidia`·`nvidia2`)로 등록해 두고, 연결마다 따로 세는 분당 요청 한도(RPM)를 나눠 평가 시간을 줄이려는 것이다. 한 턴 안의 모든 단계 호출은 같은 연결로 간다. 바꾸는 방법은 평가 실행 안에서만 쓰는 문맥 변수(`core.llm.config.swapped_endpoints`)라 설정 파일·서버·설정 화면에는 영향이 없다. 이름이 둘 미만이거나 등록되지 않은 연결이면 거부한다. 실행 기록(`ai_run`)의 연결 이름으로 어느 키를 썼는지 남는다.
   - `--sample`은 유형별로 고르게 N문항을 뽑는다(모델 비교용). `--repeat`과 함께 주면 한 번만 뽑아 모든 실행에 쓴다.
   - `--report`는 문항별 결과(질문, 답변, 출처, 판정, 시간, 호출 수, 턴별 `tokens`)를 JSON Lines로 쓴다. `--resume`은 그 파일에 있는 문항을 건너뛴다.
   - `--repeat N`(기본 1, P3 단계 0): 같은 문항을 N번 돌린다. 로컬 모델의 답이 실행마다 흔들려(같은 설정에서 판정 정확 52~55) 한 번의 차이로는 비교할 수 없어서 3회 평균으로 비교한다. N이 2 이상이고 `--report R.jsonl`을 주면 실행마다 `R.r1.jsonl`…`R.rN.jsonl`, 집계는 `R.repeat.json`에 쓴다. `--resume`은 실행 파일마다 적용해 다 끝난 실행은 모델을 부르지 않는다. 실행마다 `qa_eval_run`에 한 행을 남기고 `settings.repeat = {"index": i, "of": N}`을 적는다. 화면에는 실행마다 요약 줄을, 끝에 N회 평균(최소, 최대)과 유형별 평균을 낸다. 중지(종료 코드 130)해도 끝난 실행의 보고서는 남는다.
