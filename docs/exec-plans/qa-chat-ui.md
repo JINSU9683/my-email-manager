@@ -99,13 +99,14 @@ last_updated: 2026-11-21
 
 ### U7. 검증, 브라우저 확인, 병합, 전달 (조정자)
 
-- [ ] 전체 검증: pytest 기본·slow·timing, ruff·format·lint-imports·mypy, web lint·typecheck·build, 옵트인 로컬 모델 시험.
-- [ ] 문서 동기화: `ARCHITECTURE.md`, `overview/`, `CHANGELOG.md`, 회사 PC 확인 항목(브라우저 버전 Edge 111 이상, PWA 설치, 질문 탭 SSE).
-- [ ] `graphify update .`, 유출 검사.
+- [x] 전체 검증: pytest 기본·slow·timing, ruff·format·lint-imports·mypy, web lint·typecheck·build, 옵트인 로컬 모델 시험.
+- [x] 문서 동기화: `ARCHITECTURE.md`, `overview/`, `CHANGELOG.md`, 회사 PC 확인 항목(브라우저 버전 Edge 111 이상, PWA 설치, 질문 탭 SSE).
+- [x] `graphify update .`, 유출 검사.
 - [ ] **확인 지점 2**: 사용자가 브라우저로 확인하고 승인한다. 승인 뒤 `master`에 병합(push 없음), 회사 전달 묶음과 README 갱신(PWA 설치 방법).
 
 ## 진행 기록
 
+- **2026-11-21 U7**(조정자). 사용자 요청으로 입력창에 메인 에이전트 모델 고르기를 더했다(`1a36832`, 설계·명세 먼저). 문서 동기화: `ARCHITECTURE.md`(웹 UI·질의응답 에이전트 실행 사건·질문 탭 흐름·구현 상태 표), 개요서(웹 UI 카드·질문 탭 흐름·저장 · 화면 노드·상태 표·상단 배지), `CHANGELOG.md`, 회사 PC 확인 I. 32~35(Edge 111+·글꼴 외부 요청 0·SSE/폴링·사내 모델 스트리밍과 토큰·PWA 설치). 검증: pytest 기본·slow·timing, ruff·format·lint-imports(3 kept)·mypy(216 파일), web lint·typecheck·build, 브라우저 시험 전체, 옵트인 `MAILMGR_TEST_LLM=1` Ollama 스트리밍 시험 통과. `graphify update .`. 유출 검사: `master` 대비 81파일에 시크릿·샘플·회사 주소 없음, 바깥 주소는 lock 레지스트리·라이선스 출처·시험용 가짜 주소뿐이고 빌드 결과물에 CDN 없음. 사용자가 확인용 서버(샘플 사본 `data-v11-browse`)로 화면을 보고 U7 진행을 승인했다.
 - **2026-11-21 U5·U6 병합**(`20533da`, 워커 C 작업 `2b66c66`, codex). prompt-kit 원본 커밋 `5a94966`에서 9개 컴포넌트 복사, 사이드바(`qa-sidebar.tsx`), 과정 영역(`qa-process.tsx`), 채팅 열·출처 패널·입력창(`ask.tsx`), SSE와 폴링 대신, manifest와 아이콘(서버 MIME은 이미 `application/manifest+json`). 워커가 되돌림 건수 표시를 물어 와 조정자가 `draft` 사건에 `unsourced_count`·`missing`을 더했다(`5590639`). 조정자 검토 수정: 모델 대기 줄을 부른 단계 이름으로, 초안 번호를 턴 안 순서로, 도구 이름 줄의 "실행 중" 중복 제거. 검증(조정자, 병합 뒤): 기본·slow·timing pytest, ruff·format·lint-imports·mypy, web lint·typecheck·build, 브라우저 시험 전체 통과. 샘플 사본(`data-v11-browse`)에서 실제 로컬 모델 질문 1개로 SSE 실시간 표시(단계·도구 줄·초안·근거 확인 결과)와 끝난 턴 다시 그리기를 확인했다.
 - **2026-11-21 U2·U3 병합**(`04fdc45`, 워커 A 작업 `c55ac30`·`e10eb30`, codex). 사건 버퍼(`features/qa/events.py`), 그래프·러너의 사건 내기(관찰만, 그래프 결과 불변), 끝날 때 `process.events` 저장과 넘침 규칙, SSE(`/turns/{id}/events`, 동시 4개), 폴링 `?after=`, 이름 바꾸기 API, 게이트웨이 `on_delta`(OpenAI 호환·Claude API 스트리밍, `submit_answer`의 `answer` 점진 해석, 스트리밍 거부 시 일반 전송으로). 워커가 찾은 설계 빈틈(되돌린 초안의 출처 메일을 지워도 대화가 남음)은 턴이 읽은 근거 메일 전체를 `qa_turn_mail`에 저장하고 경합 시 `source_gone`으로 글을 비우게 해 메웠다(설계·SECURITY 갱신 `85e60c4`). 조정자 검토에서 사용자 지정 주소의 OpenAI 호환 연결이 스트리밍 때 사용량을 요청하지 않아 토큰이 0이 되는 결함을 찾아 고치게 했다(`stream_usage=True`, 가짜 서버는 요청할 때만 사용량을 보냄). 검증(조정자, 병합 뒤): 기본 pytest, slow, ruff·format·lint-imports·mypy, 브라우저 시험 모두 통과. 워커: 옵트인 Ollama 스트리밍 시험 1개 통과(도구 호출 한 번에 도착).
 - **2026-11-21 U4 병합**(`54a9e59`, 워커 B 작업 `d35588c`~`b0563a5`, codex). Tailwind 4.3.5·`radix-ui` 1.8.1·react-resizable-panels 4.24.1 등을 lock에 고정, shadcn Radix판 13개 부품(원본 커밋 `45bbf9b`), 기존 CSS를 `legacy` 층으로, preflight 사본은 `.qa-root` 아래로, Neutral 토큰은 원본과 라이트 32·다크 31개 대조. 글꼴은 배포 파일 그대로(Pretendard v1.3.9 2,057,688B, JetBrains Mono v2.304 92,164B, SHA-256은 워커 보고서). `AskView`를 `QaRoot`로 감싸고 테마 전환을 임시로 붙였다. 기존 화면 스크린샷 차이는 검색·설정·초기 구축 0, 메일함 21·뷰어 28픽셀(채널 차 1/255, 둥근 테두리 반올림). 빌드 gzip은 글꼴 빼고 172,590 → 221,735B. 검증(워커): 기본 pytest 2091 통과, 브라우저 68 통과·2 건너뜀, web·ruff·mypy·lint-imports 통과. 조정자가 병합 뒤 web lint·typecheck·build, 기본 pytest, 브라우저 시험을 다시 돌려 통과(픽셀 비교 시험은 기준 이미지가 없어 건너뜀). **선행 결함**: 개발 환경에 playwright가 없어 브라우저 시험이 그동안 건너뛰어졌고, 그사이 생긴 결함 셋(질문 탭 900px에서 상단 막대 넘침, 에이전트 단계 수 6→7, 탭 전환 대기 경쟁)과 낡은 단언 둘을 따로 커밋해 고쳤다. 앞으로 병합 전 검증에 `MAILMGR_TEST_BROWSER=1 uv run --with playwright pytest -k browser`를 넣는다.
