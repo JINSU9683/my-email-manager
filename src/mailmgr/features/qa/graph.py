@@ -81,8 +81,15 @@ def _without_images(message: dict[str, Any]) -> dict[str, Any]:
 class ObservedLlm:
     """서브 에이전트 호출까지 센다. 내용 기록은 옵트인 콜백에만 전달한다."""
 
-    def __init__(self, llm: QaLlm, trace: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(
+        self,
+        llm: QaLlm,
+        trace: Callable[[dict[str, Any]], None],
+        event: Callable[[dict[str, Any]], None] | None = None,
+        progress: Callable[[str], None] = lambda _: None,
+    ) -> None:
         self.llm, self.trace, self.calls = llm, trace, 0
+        self.event, self.progress, self.main_calls = event, progress, 0
 
     def input_chars(self, stage: str) -> int:
         return self.llm.input_chars(stage)
@@ -92,6 +99,28 @@ class ObservedLlm:
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
         self.calls += 1
+        call = self.calls
+        event = self.event
+        if stage == "qa_main":
+            self.main_calls += 1
+        attempt = self.main_calls
+        if event is not None:
+            if stage == "qa_compact":
+                self.progress("compact")
+            event(dict(type="model_start", stage=stage, call=call))
+            if stage == "qa_main":
+
+                def delta(text: str) -> None:
+                    event(
+                        dict(
+                            type="draft_delta",
+                            attempt=attempt,
+                            text=text,
+                            **({"reset": True} if text == "" else {}),
+                        )
+                    )
+
+                kwargs["on_delta"] = delta
         details = dict(
             kind="model",
             stage=stage,
@@ -102,6 +131,9 @@ class ObservedLlm:
             result = self.llm.call(stage, messages, **kwargs)
         except Exception:
             self.trace(dict(**details, status="failed"))
+            if self.event is not None:
+                self.event(dict(type="model_end", stage=stage, call=call, status="failed"))
+                self.event(dict(type="tokens", **self.usage().as_dict()))
             raise
         self.trace(
             dict(
@@ -111,6 +143,11 @@ class ObservedLlm:
                 tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
             )
         )
+        if self.event is not None:
+            self.event(dict(type="model_end", stage=stage, call=call, status=result.status))
+            self.event(dict(type="tokens", **self.usage().as_dict()))
+        if event is not None and stage == "qa_compact":
+            self.progress("prepare")
         return result
 
 
@@ -139,11 +176,16 @@ def build_graph(
     budget: Budget,
     check_cancel: Callable[[], None],
     trace: Callable[[dict[str, Any]], None] = lambda _: None,
+    node_progress: Callable[[str], None] = lambda _: None,
+    event: Callable[[dict[str, Any]], None] | None = None,
+    observe_ledger: Callable[[Ledger], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
 ) -> Any:
     ledger = Ledger()
-    observed = ObservedLlm(deps.llm, trace)
+    observe_ledger(ledger)
+    observed = ObservedLlm(deps.llm, trace, event, node_progress)
+    emit = event or (lambda _: None)
     deps = replace(deps, llm=observed)
     executor = Executor(deps, ledger, budget, check_cancel)
     saved_summary, saved_seq = summary, summary_upto_seq
@@ -159,18 +201,41 @@ def build_graph(
     def can_send_back(final: bool) -> bool:
         return not final and not budget.exhausted and budget.time_left() >= COVERAGE_MIN_S
 
+    def tool_start(call: ToolCall, forced: bool = False) -> None:
+        emit(dict(type="tool_start", id=call.id, name=call.name, args=call.args, forced=forced))
+
+    def tool_end(call: ToolCall, start: float, offset: int, status: str = "done") -> None:
+        steps = executor.steps[offset:]
+        step = steps[-1] if steps else {}
+        summary = {k: v for k, v in step.items() if type(v) in (int, float) and k != "seconds"}
+        emit(
+            dict(
+                type="tool_end",
+                id=call.id,
+                status=status,
+                seconds=round(budget.elapsed - start, 3),
+                repeated=bool(step.get("repeated")),
+                summary=summary,
+            )
+        )
+
     def force_search() -> str | None:
         call = ToolCall("forced-search", "find_evidence", {"query": question[:2000]})
         event = dict(kind="tool", name=call.name, args=call.args, forced=True)
+        start, offset = budget.elapsed, len(executor.steps)
+        tool_start(call, True)
         try:
             text = executor.execute(call, forced=True)
         except InterruptedError:
+            tool_end(call, start, offset, "failed")
             raise
         except Exception:
             guard()
+            tool_end(call, start, offset, "failed")
             trace(dict(**event, status="failed"))
             return None
         guard()
+        tool_end(call, start, offset)
         trace(dict(**event, result=text))
         return text
 
@@ -214,6 +279,15 @@ def build_graph(
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
         guard()
+        attempt = observed.main_calls + 1
+
+        def draft_event(text: str, outcome: str) -> None:
+            emit(
+                dict(
+                    type="draft", attempt=attempt, text=text if isinstance(text, str) else "", outcome=outcome
+                )
+            )
+
         specs = (SUBMIT,) if final else MAIN_TOOLS
         reserve = len(package_prompt("qa_main")) + len(
             json.dumps([t.native() for t in specs], ensure_ascii=False)
@@ -227,6 +301,7 @@ def build_graph(
                 )
             )
         if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
+            draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         try:
             result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
@@ -248,6 +323,7 @@ def build_graph(
                 validate_call(pending[0])
                 draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
                 if draft.unsourced and not state["rejected"] and not final:
+                    draft_event(pending[0].args["answer"], "unsourced")
                     return {
                         "messages": [
                             *messages,
@@ -273,6 +349,7 @@ def build_graph(
                 forced_search_attempted = True
                 evidence = force_search()
                 if evidence is not None:
+                    draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
                     return {
                         "messages": [
@@ -312,6 +389,7 @@ def build_graph(
                     )
                 )
                 if missing:
+                    draft_event(args["answer"], "coverage")
                     return {
                         "messages": [
                             *messages,
@@ -321,6 +399,7 @@ def build_graph(
                         "checked": True,
                         "forced_search_attempted": forced_search_attempted,
                     }
+            draft_event(args["answer"], "final" if final else "accepted")
             trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
             return {
                 "draft": accepted,
@@ -331,8 +410,10 @@ def build_graph(
                 "forced_search_attempted": forced_search_attempted,
             }
         if final:
+            draft_event(result.text, "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         if not pending or any(c.name == "submit_answer" for c in pending):
+            draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
             return {
                 "messages": [
                     *messages,
@@ -362,16 +443,23 @@ def build_graph(
         messages = list(state["messages"])
         for call in state["pending"]:
             guard()
-            if budget.time_left() <= 0:
-                text = bounded("실행 시간 한도에 도달했습니다")
-            else:
-                try:
-                    text = executor.execute(call)
-                except TimeoutError:
-                    guard()
-                    if budget.time_left() > 0:
-                        raise
+            start, offset = budget.elapsed, len(executor.steps)
+            tool_start(call)
+            status = "failed"
+            try:
+                if budget.time_left() <= 0:
                     text = bounded("실행 시간 한도에 도달했습니다")
+                else:
+                    try:
+                        text = executor.execute(call)
+                    except TimeoutError:
+                        guard()
+                        if budget.time_left() > 0:
+                            raise
+                        text = bounded("실행 시간 한도에 도달했습니다")
+                status = "done"
+            finally:
+                tool_end(call, start, offset, status)
             trace(dict(kind="tool", name=call.name, args=call.args, result=text))
             messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
         return {"messages": messages, "pending": ()}
@@ -385,6 +473,11 @@ def build_graph(
         draft = state["draft"] or parse_draft("", known=ledger.numbers)
         kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard)
         guard()
+        removed = [
+            dict(text=u.text, reason="unsupported") for i, u in enumerate(draft.units) if i not in kept
+        ]
+        removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
+        emit(dict(type="verify", kept=len(kept), removed=removed))
         return {"draft": draft, "keep": kept}
 
     def compose_answer(state: _State) -> dict[str, Any]:
@@ -455,6 +548,8 @@ def run(
     check_cancel: Callable[[], None] = lambda: None,
     progress: Callable[[str], None] = lambda _: None,
     trace: Callable[[dict[str, Any]], None] = lambda _: None,
+    event: Callable[[dict[str, Any]], None] | None = None,
+    observe_ledger: Callable[[Ledger], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
 ) -> RunResult:
@@ -468,6 +563,9 @@ def run(
         budget=budget,
         check_cancel=check_cancel,
         trace=trace,
+        node_progress=progress,
+        event=event,
+        observe_ledger=observe_ledger,
         summary=summary,
         summary_upto_seq=summary_upto_seq,
     )

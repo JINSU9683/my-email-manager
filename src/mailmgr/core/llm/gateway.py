@@ -22,12 +22,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages.utils import message_chunk_to_message
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import (
@@ -50,6 +51,7 @@ from mailmgr.core.llm.rate_limit import (
     http_status,
 )
 from mailmgr.core.llm.runs import KeepsRuns, RunRow, insert_run
+from mailmgr.core.llm.streaming import AnswerDelta
 from mailmgr.core.llm.tools import (
     ToolCall,
     ToolSpec,
@@ -89,6 +91,10 @@ class InvalidResponse(ValueError):
     def __init__(self, message: str, *, refused: bool = False) -> None:
         super().__init__(message)
         self.refused = refused
+
+
+class _StreamingUnsupported(RuntimeError):
+    """Retry once through the ordinary recorded send path."""
 
 
 class LlmUnavailable(KeepsRuns, RuntimeError):
@@ -367,6 +373,7 @@ class LlmGateway:
         tools: Sequence[ToolSpec] | None = None,
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
@@ -383,6 +390,7 @@ class LlmGateway:
             tools=tools,
             server_wait=server_wait,
             cancelled=cancelled,
+            on_delta=on_delta,
         ).run(partial(insert_run, conn))
 
     def prepare(
@@ -398,6 +406,7 @@ class LlmGateway:
         tools: Sequence[ToolSpec] | None = None,
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -435,6 +444,7 @@ class LlmGateway:
             tools,
             server_wait=server_wait,
             cancelled=cancelled,
+            on_delta=on_delta,
         )
 
     def input_chars(self, stage: str) -> int:
@@ -553,6 +563,7 @@ class LlmCall:
         *,
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -567,6 +578,9 @@ class LlmCall:
         self.tools = tuple(tools or ())
         self.cli = ep.kind in CLI_KINDS
         self.cancelled = cancelled if self.cli else None
+        self.on_delta = on_delta
+        self._stream_sends = 0
+        self._stream_disabled = False
 
     def run_detached(self) -> DetachedResult:
         """DB 연결 없이 모델을 부른다(보조 스레드에서 불러도 된다). 기록은 save(conn) 때 쓴다."""
@@ -621,7 +635,7 @@ class LlmCall:
             stop: KeepsRuns | None = None
             clipped = False
             sends = 0
-            invalid = interrupted = False
+            invalid = interrupted = streaming_fallback = False
 
             try:
                 attempt_messages = (
@@ -688,6 +702,7 @@ class LlmCall:
                     raise
                 stop, status, error = exc, "failed", "RateLimited"
             except Exception as exc:
+                streaming_fallback = isinstance(exc, _StreamingUnsupported)
                 if isinstance(exc, ToolsUnsupported):
                     tools_error = exc
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
@@ -731,6 +746,8 @@ class LlmCall:
             )
             run_id = record(row)
             sent.append(row)
+            if streaming_fallback:
+                continue
             if interrupted:
                 raise InterruptedError("stopped")
             if tools_error is not None:
@@ -795,12 +812,81 @@ class LlmCall:
             # 프롬프트와 단계 검증에 맡긴다.
             return chat.invoke(messages, output_schema=schema, cancelled=self.cancelled)
         if self.tools and self.st.tool_mode == "json":
-            return chat.invoke(json_messages(messages))
+            return self._invoke(chat, json_messages(messages), wrapped=True)
         if self.tools:
             try:
-                return chat.bind_tools([t.native() for t in self.tools]).invoke(messages)
+                return self._invoke(chat.bind_tools([t.native() for t in self.tools]), messages)
             except Exception as exc:
                 if unsupported_error(exc):
                     raise ToolsUnsupported("도구 호출 방식을 JSON으로 바꾸세요") from None
                 raise
-        return chat.invoke(messages)
+        return self._invoke(chat, messages)
+
+    def _invoke(self, chat: Any, messages: Sequence[BaseMessage], *, wrapped: bool = False) -> BaseMessage:
+        callback = self.on_delta
+        if (
+            callback is None
+            or self._stream_disabled
+            or self.ep.kind not in {EndpointKind.OPENAI, EndpointKind.ANTHROPIC}
+            or (_is_local_ollama(self.ep) and not wrapped)
+        ):
+            return cast(BaseMessage, chat.invoke(messages))
+        if self._stream_sends:
+            # Empty delta is an out-of-band reset; answer characters are never empty.
+            callback("")
+        self._stream_sends += 1
+        parser = AnswerDelta(wrapped=True)
+        tools: dict[int, dict[str, Any]] = {}
+        total: AIMessageChunk | None = None
+        try:
+            for chunk in chat.stream(messages):
+                if not isinstance(chunk, AIMessageChunk):
+                    # BaseChatModel's non-streaming fallback yields a complete message.
+                    if isinstance(chunk, AIMessage):
+                        for call in chunk.tool_calls:
+                            if call["name"] == "submit_answer" and isinstance(
+                                call["args"].get("answer"), str
+                            ):
+                                callback(call["args"]["answer"])
+                        return chunk
+                    continue
+                total = chunk if total is None else total + chunk
+                text = chunk.text
+                if text:
+                    delta = parser.feed(text) if wrapped else text
+                    if delta:
+                        callback(delta)
+                if not wrapped:
+                    for part in chunk.tool_call_chunks:
+                        state = tools.setdefault(part["index"] or 0, dict(name="", args="", parser=None))
+                        state["name"] += part.get("name") or ""
+                        state["args"] += part.get("args") or ""
+                        if state["name"] == "submit_answer":
+                            if state["parser"] is None:
+                                state["parser"] = AnswerDelta()
+                                delta = cast(AnswerDelta, state["parser"]).feed(state["args"])
+                            else:
+                                delta = cast(AnswerDelta, state["parser"]).feed(part.get("args") or "")
+                            if delta:
+                                callback(delta)
+        except Exception as exc:
+            code = http_status(exc)
+            if isinstance(exc, NotImplementedError) or (
+                code in {400, 422, 501} and "stream" in str(exc).lower()
+            ):
+                if total is not None:
+                    callback("")
+                self._stream_disabled = True
+                raise _StreamingUnsupported() from None
+            raise
+        if total is None:
+            raise InvalidResponse("empty_stream")
+        # LangChain's partial JSON parser repairs unfinished strings. A severed stream
+        # must take the normal validation retry path instead of accepting that repair.
+        for state in tools.values():
+            if state["args"].strip():
+                try:
+                    json.loads(state["args"])
+                except ValueError:
+                    raise InvalidResponse("incomplete_tool_stream") from None
+        return message_chunk_to_message(total)
