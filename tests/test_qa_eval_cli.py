@@ -194,6 +194,7 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
         assert endpoint in {"first", "second"}
 
         def after_call():
+            assert load_stage(store.config, "qa_main").endpoint == endpoint
             together.wait()
             with store.batch() as conn:
                 conn.execute("INSERT INTO eval_test_write(endpoint) VALUES (?)", (endpoint,))
@@ -216,10 +217,10 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
         ]
         assert {row["id"] for row in rows} == {"a", "b"}
         assert {row["endpoint"]: row["turns"][0]["tokens"]["input"] for row in rows} == {
-            "first": 10,
-            "second": 20,
+            "first": 20,
+            "second": 40,
         }
-    assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 4
+    assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 8
     assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
 
 

@@ -92,6 +92,7 @@ class QaRunner:
         self.activity, self.lock = activity, RLock()
         self._active: _Execution | None = None
         self._evaluation_owner: int | None = None
+        self._parallel_executions: dict[int, _Execution] | None = None
         self._evaluation_stopped = False
         self._closed = False
         store = self._store()
@@ -177,7 +178,10 @@ class QaRunner:
 
     def _timeout(self, execution: _Execution) -> None:
         with self.lock:
-            if self._active is not execution:
+            if self._active is not execution and (
+                self._parallel_executions is None
+                or not any(current is execution for current in self._parallel_executions.values())
+            ):
                 return
             execution.cancel.set()
             if execution.turn_id is None:
@@ -354,19 +358,24 @@ class QaRunner:
             logger.info("qa_turn_finished turn_id=%d seconds=%.3f", tid, monotonic() - execution.started)
 
     @contextmanager
-    def reserve_evaluation(self) -> Iterator[None]:
-        """평가의 문항 사이에도 실행권을 유지한다. 예약 스레드만 run_once를 부른다."""
+    def reserve_evaluation(self, *, parallel: bool = False) -> Iterator[None]:
+        """평가가 실행권을 유지한다. CLI 병렬 평가에서만 작업 스레드의 run_once를 허용한다."""
         owner = get_ident()
         with self.lock:
             self._available()
             self._active = _Execution(None)
             self._evaluation_owner = owner
+            self._parallel_executions = {} if parallel else None
             self._evaluation_stopped = False
         try:
             yield
         finally:
             with self.lock:
                 if self._evaluation_owner == owner:
+                    if self._parallel_executions is not None:
+                        for execution in self._parallel_executions.values():
+                            execution.cancel.set()
+                        self._parallel_executions = None
                     self._active = None
                     self._evaluation_owner = None
 
@@ -375,10 +384,15 @@ class QaRunner:
             if self._evaluation_owner is not None and self._active is not None:
                 self._evaluation_stopped = True
                 self._active.cancel.set()
+                if self._parallel_executions is not None:
+                    for execution in self._parallel_executions.values():
+                        execution.cancel.set()
 
     def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
+        owner = get_ident()
         with self.lock:
-            reserved = self._evaluation_owner == get_ident() and self._active is not None
+            parallel = self._parallel_executions
+            reserved = parallel is not None or self._evaluation_owner == owner
             if reserved:
                 if self._evaluation_stopped:
                     raise InterruptedError("stopped")
@@ -386,18 +400,27 @@ class QaRunner:
                 self._available()
             # 문항마다 새 실행 상태를 쓴다. 한 문항의 시간 초과가 다음 문항을 중지시키지 않는다.
             execution = _Execution(None)
-            self._active = execution
-        store = self._store()
+            if parallel is not None:
+                if owner in parallel:
+                    raise Busy()
+                parallel[owner] = execution
+            else:
+                self._active = execution
         try:
-            return self._execute(execution, store, question, history)
+            store = self._store()
+            try:
+                return self._execute(execution, store, question, history)
+            finally:
+                store.close()
         except Exception as exc:
             # 평가가 실패한 문항의 비용도 합칠 수 있게 그때까지의 누적을 붙인다.
             exc.qa_tokens = execution.tokens()  # type: ignore[attr-defined]
             raise
         finally:
-            store.close()
             with self.lock:
-                if not reserved and self._active is execution:
+                if parallel is not None:
+                    parallel.pop(owner)
+                elif not reserved and self._active is execution:
                     self._active = None
 
     def _save_events(
@@ -481,6 +504,7 @@ class QaRunner:
     def close(self) -> None:
         with self.lock:
             self._closed = True
+            self.stop_evaluation()
             current = self._active
             if current is not None:
                 current.cancel.set()

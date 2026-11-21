@@ -1,6 +1,5 @@
 """답변 평가. 내용은 명시적 보고서에만 쓰고 집계·진행·저장은 숫자로 제한한다."""
 
-import itertools
 import json
 import random
 import re
@@ -8,11 +7,12 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Any, Literal
 
@@ -587,6 +587,8 @@ def answer_all(
     seed: int = 1,
     report: Path | None = None,
     resume: bool = False,
+    endpoints: Sequence[str] = (),
+    cancel_running: Callable[[], None] = lambda: None,
 ) -> AnswerBatch:
     selected = sample_questions(questions, sample, seed)
     started_at = now_utc()
@@ -602,109 +604,85 @@ def answer_all(
             raise ValueError("평가 보고서 형식을 확인하세요") from None
     done = 0
     restored_summary = False
-    output = report.open("a" if resume else "w", encoding="utf-8") if report else None
-    try:
-        for q in selected:
-            if stopped():
-                break
-            if q.id in rows:
-                row = rows[q.id]
+    pending = iter(selected)
+    cancelled = Event()
+    guard = Lock()
+
+    def stopping() -> bool:
+        return cancelled.is_set() or stopped()
+
+    def work(endpoint: str | None = None) -> None:
+        try:
+            # ContextVar는 작업 스레드 안에서 설정한다. 문항의 모든 턴은 같은 칸에서 실행한다.
+            mapping = {endpoints[0]: endpoint} if endpoint is not None and endpoint != endpoints[0] else {}
+            with swapped_endpoints(mapping) if endpoint is not None else nullcontext():
+                drain(endpoint)
+        except BaseException:
+            cancelled.set()
+            raise
+
+    def drain(endpoint: str | None) -> None:
+        nonlocal done, restored_summary
+        while True:
+            with guard:
+                if stopping():
+                    return
+                q = next(pending, None)
+                if q is None:
+                    return
+                restored = rows.get(q.id)
+            if restored is not None:
+                row = restored
                 if row.get("type") != q.type or row.get("questions") != [t.question for t in q.turns]:
                     raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
                 score = row["score"]
                 # 판정 정확 이전의 보고서 줄은 다시 판정하지 않고 판정 없음으로 둔다.
                 score.setdefault("judged_correct", None)
                 score.setdefault("judge_failed", False)
-                if q.summary is not None and "summary_units" not in row:
+                upgraded = q.summary is not None and "summary_units" not in row
+                if upgraded and q.summary is not None:
                     _score_summary(q, q.summary, row, _report_units(row), defer=True)
-                    restored_summary = True
             else:
-                history: list[Turn] = []
-                turns = []
-                began = monotonic()
-                calls = unsourced = research = 0
-                tokens = TokenUsage()
+                answer = _answer_question(q, run_once, stopping)
+                if answer is None:
+                    return
+                row = answer
+                if endpoint is not None:
+                    row["endpoint"] = endpoint
+                upgraded = False
+            with guard:
+                if stopping():
+                    return
+                restored_summary |= upgraded
+                if restored is None:
+                    rows[q.id] = row
+                    if output:
+                        row["questions"] = [turn.question for turn in q.turns]
+                        # 다시 채점이 문항 파일 없이 정답 핵심 문자열을 읽는다.
+                        if q.turns[-1].must_contain:
+                            row["must_contain"] = list(q.turns[-1].must_contain)
+                        output.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        output.flush()
+                done += 1
+                progress(dict(done=done, total=len(selected)))
+
+    output = report.open("a" if resume else "w", encoding="utf-8") if report else None
+    try:
+        if endpoints:
+            with ThreadPoolExecutor(max_workers=len(endpoints), thread_name_prefix="qa-answer") as pool:
                 try:
-                    for index, turn in enumerate(q.turns):
-                        if stopped():
-                            break
-                        turn_started = monotonic()
-                        try:
-                            result = run_once(turn.question, history)
-                        except Exception as exc:
-                            tokens += tokens_of(exc)
-                            raise
-                        tokens += result.tokens
-                        calls += result.llm_calls
-                        research = max(research, result.research_count)
-                        # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
-                        answer_md = result.answer.answer_md
-                        if q.summary is not None:
-                            answer_md = "\n".join(content_lines(answer_md))
-                        markdown = re.sub(r"\[(\d+)\]\(#cite-\d+(?:-\d+)?\)", r"[\1]", answer_md)
-                        unsourced += len(
-                            parse_draft(markdown, known=[c.number for c in result.answer.citations]).unsourced
-                        )
-                        payload = dict(
-                            question=turn.question,
-                            **asdict(result.answer),
-                            seconds=monotonic() - turn_started,
-                            main_calls=result.main_calls,
-                            llm_calls=result.llm_calls,
-                            research_count=result.research_count,
-                            process=result.process,
-                            tokens=result.tokens.as_dict(),
-                        )
-                        turns.append(payload)
-                        history.append(dict(payload, status="done", seq=index + 1))
-                    if stopped():
-                        break
-                    score = _score(q, result, monotonic() - began, calls, unsourced, research, tokens)
-                    row = dict(id=q.id, type=q.type, turns=turns, score=score)
-                    judged = True
-                except Exception as exc:
-                    if stopped():
-                        break
-                    score = dict(
-                        citation_correct=False if q.turns[-1].answer_mail_ids else None,
-                        unknown=False,
-                        answer_correct=False if q.turns[-1].must_contain else None,
-                        judged_correct=False if q.turns[-1].must_contain else None,
-                        judge_failed=False,
-                        unknown_correct=False if not q.turns[-1].answer_mail_ids else None,
-                        seconds=monotonic() - began,
-                        calls=calls,
-                        unsourced_units=unsourced,
-                        research_over_two=int(research > 2),
-                        failed=True,
-                        **_token_score(tokens),
-                    )
-                    row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
-                    judged = False
-                if q.summary is not None:
-                    units = split_units(result.answer.answer_md, result.answer.citations) if judged else []
-                    _score_summary(q, q.summary, row, units, defer=True)
-                elif judged:
-                    # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
-                    score["judged_correct"], score["judge_failed"], _ = _judged(
-                        q, result.answer.answer_md, score["answer_correct"], None
-                    )
-                    if (
-                        q.turns[-1].must_contain
-                        and score["judged_correct"] is None
-                        and strip_citations(result.answer.answer_md)
-                    ):
-                        score["judge_pending"] = True
-                rows[q.id] = row
-                if output:
-                    row["questions"] = [turn.question for turn in q.turns]
-                    # 다시 채점(`rejudge_report`)이 문항 파일 없이 정답 핵심 문자열을 읽는다.
-                    if q.turns[-1].must_contain:
-                        row["must_contain"] = list(q.turns[-1].must_contain)
-                    output.write(json.dumps(row, ensure_ascii=False) + "\n")
-                    output.flush()
-            done += 1
-            progress(dict(done=done, total=len(selected)))
+                    running = {pool.submit(work, endpoint) for endpoint in endpoints}
+                    while running:
+                        # Windows에서도 대기 중 Ctrl+C를 주 스레드에서 처리한다.
+                        completed, running = wait(running, timeout=0.1, return_when=FIRST_COMPLETED)
+                        for future in completed:
+                            future.result()
+                except BaseException:
+                    cancelled.set()
+                    cancel_running()
+                    raise
+        else:
+            work()
     finally:
         if output:
             output.close()
@@ -712,6 +690,90 @@ def answer_all(
     if restored_summary:
         _rewrite_report(batch)
     return batch
+
+
+def _answer_question(
+    q: Question,
+    run_once: Callable[[str, Sequence[Turn]], RunResult],
+    stopped: Callable[[], bool],
+) -> dict[str, Any] | None:
+    history: list[Turn] = []
+    turns = []
+    began = monotonic()
+    calls = unsourced = research = 0
+    tokens = TokenUsage()
+    try:
+        for index, turn in enumerate(q.turns):
+            if stopped():
+                return None
+            turn_started = monotonic()
+            try:
+                result = run_once(turn.question, history)
+            except Exception as exc:
+                tokens += tokens_of(exc)
+                raise
+            tokens += result.tokens
+            calls += result.llm_calls
+            research = max(research, result.research_count)
+            # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
+            answer_md = result.answer.answer_md
+            if q.summary is not None:
+                answer_md = "\n".join(content_lines(answer_md))
+            markdown = re.sub(r"\[(\d+)\]\(#cite-\d+(?:-\d+)?\)", r"[\1]", answer_md)
+            unsourced += len(
+                parse_draft(markdown, known=[c.number for c in result.answer.citations]).unsourced
+            )
+            payload = dict(
+                question=turn.question,
+                **asdict(result.answer),
+                seconds=monotonic() - turn_started,
+                main_calls=result.main_calls,
+                llm_calls=result.llm_calls,
+                research_count=result.research_count,
+                process=result.process,
+                tokens=result.tokens.as_dict(),
+            )
+            turns.append(payload)
+            history.append(dict(payload, status="done", seq=index + 1))
+        if stopped():
+            return None
+        score = _score(q, result, monotonic() - began, calls, unsourced, research, tokens)
+        row = dict(id=q.id, type=q.type, turns=turns, score=score)
+        judged = True
+    except Exception as exc:
+        if stopped():
+            return None
+        score = dict(
+            citation_correct=False if q.turns[-1].answer_mail_ids else None,
+            unknown=False,
+            answer_correct=False if q.turns[-1].must_contain else None,
+            judged_correct=False if q.turns[-1].must_contain else None,
+            judge_failed=False,
+            unknown_correct=False if not q.turns[-1].answer_mail_ids else None,
+            seconds=monotonic() - began,
+            calls=calls,
+            unsourced_units=unsourced,
+            research_over_two=int(research > 2),
+            failed=True,
+            **_token_score(tokens),
+        )
+        row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
+        judged = False
+    if q.summary is not None:
+        units = split_units(result.answer.answer_md, result.answer.citations) if judged else []
+        _score_summary(q, q.summary, row, units, defer=True)
+    elif judged:
+        # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
+        score["judged_correct"], score["judge_failed"], _ = _judged(
+            q, result.answer.answer_md, score["answer_correct"], None
+        )
+        if (
+            q.turns[-1].must_contain
+            and score["judged_correct"] is None
+            and strip_citations(result.answer.answer_md)
+        ):
+            score["judge_pending"] = True
+    return row
 
 
 def _rewrite_report(batch: AnswerBatch) -> None:
@@ -832,20 +894,6 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
     )
 
 
-def rotate_endpoints(
-    run_once: Callable[..., RunResult], endpoints: Sequence[str]
-) -> Callable[..., RunResult]:
-    """질문(턴)마다 첫 연결을 쓰는 단계를 endpoints 차례로 돌린다(연결별 요청 한도 나누기)."""
-    turns = itertools.count()
-
-    def run(question: str, history: Sequence[Turn] = ()) -> RunResult:
-        target = endpoints[next(turns) % len(endpoints)]
-        with swapped_endpoints({} if target == endpoints[0] else {endpoints[0]: target}):
-            return run_once(question, history)
-
-    return run
-
-
 def evaluate(
     questions: Sequence[Question],
     run_once: Callable[[str, Sequence[Turn]], RunResult],
@@ -858,9 +906,20 @@ def evaluate(
     resume: bool = False,
     judge: Judge | Judges | None = None,
     before_judge: Callable[[], None] = lambda: None,
+    endpoints: Sequence[str] = (),
+    cancel_running: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     batch = answer_all(
-        questions, run_once, progress, stopped, sample=sample, seed=seed, report=report, resume=resume
+        questions,
+        run_once,
+        progress,
+        stopped,
+        sample=sample,
+        seed=seed,
+        report=report,
+        resume=resume,
+        endpoints=endpoints,
+        cancel_running=cancel_running,
     )
     if not stopped():
         before_judge()
