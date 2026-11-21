@@ -112,7 +112,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_role("tab", name="LLM 단계", exact=True).click()
             stages = page.request.get(f"http://127.0.0.1:{port}/api/llm/stages").json()["items"]
             agents = [s for s in stages if s["group"] == "agent"]
-            assert len(agents) == 6 and all(s["tool_mode"] == "native" for s in agents)
+            assert len(agents) == 7 and all(s["tool_mode"] == "native" for s in agents)
             options = page.get_by_label("단계 선택").locator("option")
             assert not any(
                 value.startswith("qa_") for value in options.evaluate_all("els => els.map(e => e.value)")
