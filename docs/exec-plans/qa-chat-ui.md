@@ -66,17 +66,17 @@ last_updated: 2026-11-21
 
 ### U2. 백엔드: 실행 사건과 SSE (워커)
 
-- [ ] 러너가 턴마다 사건 목록(메모리)을 두고, 노드 진행·모델 호출·도구 시작·끝·초안·되돌림·근거 확인·토큰·끝 사건을 낸다. 도구 결과 원문은 넣지 않는다.
-- [ ] 턴이 끝날 때 `process.events`로 저장한다(500개, 초안 200,000자 한도, `truncated`). 다시 시도하면 비운다.
-- [ ] `GET /api/qa/turns/{id}/events?after=`(SSE, 15초 유지 줄, `end`에서 닫기, 동시 4개·넘치면 429), `GET /api/qa/turns/{id}?after=`에 `events`.
-- [ ] `PATCH /api/qa/conversations/{id}`(이름 바꾸기, 1~100자, `updated_at` 유지).
-- [ ] 시험: 사건 순서와 내용(가짜 모델로 되돌림 ①②③·근거 확인 뺌·한도 마무리 경로), 저장·다시 열기, SSE 이어받기(`after`, `Last-Event-ID`), 연결 수 제한, 중지·서버 재시작 중 사건, 이름 바꾸기 검사. 기존 질문 탭 시험 전부 통과(그래프 결과 불변).
+- [x] 러너가 턴마다 사건 목록(메모리)을 두고, 노드 진행·모델 호출·도구 시작·끝·초안·되돌림·근거 확인·토큰·끝 사건을 낸다. 도구 결과 원문은 넣지 않는다.
+- [x] 턴이 끝날 때 `process.events`로 저장한다(500개, 초안 200,000자 한도, `truncated`). 다시 시도하면 비운다.
+- [x] `GET /api/qa/turns/{id}/events?after=`(SSE, 15초 유지 줄, `end`에서 닫기, 동시 4개·넘치면 429), `GET /api/qa/turns/{id}?after=`에 `events`.
+- [x] `PATCH /api/qa/conversations/{id}`(이름 바꾸기, 1~100자, `updated_at` 유지).
+- [x] 시험: 사건 순서와 내용(가짜 모델로 되돌림 ①②③·근거 확인 뺌·한도 마무리 경로), 저장·다시 열기, SSE 이어받기(`after`, `Last-Event-ID`), 연결 수 제한, 중지·서버 재시작 중 사건, 이름 바꾸기 검사. 기존 질문 탭 시험 전부 통과(그래프 결과 불변).
 
 ### U3. 게이트웨이 스트리밍 (워커)
 
-- [ ] 게이트웨이 `call`에 `on_delta`를 더한다. OpenAI 호환·Claude API는 스트리밍으로 도구 인자 조각을 모으고, `submit_answer`의 `answer` 글을 받는 도중에 해석해 넘긴다. JSON 도구 방식은 응답 글에서 같은 방법으로 꺼낸다. Ollama 표준 도구 호출과 CLI 연결은 스트리밍하지 않는다(한 번에).
-- [ ] 재시도 때 `reset` 표시, 토큰·실행 기록·RPM은 지금과 같게 센다.
-- [ ] 시험: 가짜 OpenAI 호환·Claude 서버로 조각 도착과 이어 붙인 글 = 최종 `answer`, 이스케이프(`\n`, `\"`, `\uXXXX`)가 조각 경계에 걸린 경우, 중간 끊김·재시도, 스트리밍을 받지 않는 서버. 옵트인 로컬 시험(`MAILMGR_TEST_LLM=1`)으로 Ollama 한 번에 도착.
+- [x] 게이트웨이 `call`에 `on_delta`를 더한다. OpenAI 호환·Claude API는 스트리밍으로 도구 인자 조각을 모으고, `submit_answer`의 `answer` 글을 받는 도중에 해석해 넘긴다. JSON 도구 방식은 응답 글에서 같은 방법으로 꺼낸다. Ollama 표준 도구 호출과 CLI 연결은 스트리밍하지 않는다(한 번에).
+- [x] 재시도 때 `reset` 표시, 토큰·실행 기록·RPM은 지금과 같게 센다.
+- [x] 시험: 가짜 OpenAI 호환·Claude 서버로 조각 도착과 이어 붙인 글 = 최종 `answer`, 이스케이프(`\n`, `\"`, `\uXXXX`)가 조각 경계에 걸린 경우, 중간 끊김·재시도, 스트리밍을 받지 않는 서버. 옵트인 로컬 시험(`MAILMGR_TEST_LLM=1`)으로 Ollama 한 번에 도착.
 
 ### U4. 디자인 기반 (워커)
 
@@ -106,6 +106,7 @@ last_updated: 2026-11-21
 
 ## 진행 기록
 
+- **2026-11-21 U2·U3 병합**(`04fdc45`, 워커 A 작업 `c55ac30`·`e10eb30`, codex). 사건 버퍼(`features/qa/events.py`), 그래프·러너의 사건 내기(관찰만, 그래프 결과 불변), 끝날 때 `process.events` 저장과 넘침 규칙, SSE(`/turns/{id}/events`, 동시 4개), 폴링 `?after=`, 이름 바꾸기 API, 게이트웨이 `on_delta`(OpenAI 호환·Claude API 스트리밍, `submit_answer`의 `answer` 점진 해석, 스트리밍 거부 시 일반 전송으로). 워커가 찾은 설계 빈틈(되돌린 초안의 출처 메일을 지워도 대화가 남음)은 턴이 읽은 근거 메일 전체를 `qa_turn_mail`에 저장하고 경합 시 `source_gone`으로 글을 비우게 해 메웠다(설계·SECURITY 갱신 `85e60c4`). 조정자 검토에서 사용자 지정 주소의 OpenAI 호환 연결이 스트리밍 때 사용량을 요청하지 않아 토큰이 0이 되는 결함을 찾아 고치게 했다(`stream_usage=True`, 가짜 서버는 요청할 때만 사용량을 보냄). 검증(조정자, 병합 뒤): 기본 pytest, slow, ruff·format·lint-imports·mypy, 브라우저 시험 모두 통과. 워커: 옵트인 Ollama 스트리밍 시험 1개 통과(도구 호출 한 번에 도착).
 - **2026-11-21 U4 병합**(`54a9e59`, 워커 B 작업 `d35588c`~`b0563a5`, codex). Tailwind 4.3.5·`radix-ui` 1.8.1·react-resizable-panels 4.24.1 등을 lock에 고정, shadcn Radix판 13개 부품(원본 커밋 `45bbf9b`), 기존 CSS를 `legacy` 층으로, preflight 사본은 `.qa-root` 아래로, Neutral 토큰은 원본과 라이트 32·다크 31개 대조. 글꼴은 배포 파일 그대로(Pretendard v1.3.9 2,057,688B, JetBrains Mono v2.304 92,164B, SHA-256은 워커 보고서). `AskView`를 `QaRoot`로 감싸고 테마 전환을 임시로 붙였다. 기존 화면 스크린샷 차이는 검색·설정·초기 구축 0, 메일함 21·뷰어 28픽셀(채널 차 1/255, 둥근 테두리 반올림). 빌드 gzip은 글꼴 빼고 172,590 → 221,735B. 검증(워커): 기본 pytest 2091 통과, 브라우저 68 통과·2 건너뜀, web·ruff·mypy·lint-imports 통과. 조정자가 병합 뒤 web lint·typecheck·build, 기본 pytest, 브라우저 시험을 다시 돌려 통과(픽셀 비교 시험은 기준 이미지가 없어 건너뜀). **선행 결함**: 개발 환경에 playwright가 없어 브라우저 시험이 그동안 건너뛰어졌고, 그사이 생긴 결함 셋(질문 탭 900px에서 상단 막대 넘침, 에이전트 단계 수 6→7, 탭 전환 대기 경쟁)과 낡은 단언 둘을 따로 커밋해 고쳤다. 앞으로 병합 전 검증에 `MAILMGR_TEST_BROWSER=1 uv run --with playwright pytest -k browser`를 넣는다.
 - **2026-11-21 에셋 선택(확인 지점 1)**: U0 보고서(`.superpowers/qa-chat-ui-assets/report.md`, 커밋하지 않음)와 6화면 비교(`preview.html`, 외부 요청 0건을 조정자가 브라우저로 확인)를 보고 사용자가 모두 추천대로 골랐다: 테마 shadcn Neutral(MIT), 본문 Pretendard Variable 전체(OFL, 약 1.96MiB), 코드 JetBrains Mono Regular(OFL, 약 90KiB), 아이콘 lucide-react(ISC), 보완 부품 shadcn Sidebar(sidebar-07 행 메뉴)·Resizable + react-resizable-panels 4.x·HoverCard(MIT). JSON 키별 접기 뷰어는 보류. SUIT는 한글 2,668자뿐이라, Caffeine은 다크 테두리가 약하고 Apache-2.0이라 뺐다.
 - **2026-11-21 설계**: 사용자와의 문답으로 결정을 정했다(설계 문서 "결정 요약"). 로컬 Ollama(`0.40.15`, `gemma4:e4b`)에 `stream: true`와 도구 하나로 요청해 보니 `submit_answer` 호출이 생성이 끝난 6.65초에 한 조각으로 왔다. 그래서 기본 연결에서는 초안이 시도마다 한 번에 나타나고, 글자 단위 초안은 OpenAI 호환·Claude API 연결에서만 된다(설계 문서 "게이트웨이 스트리밍").
