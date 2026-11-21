@@ -1,4 +1,4 @@
-"""스레드 상태·글자 찾기·할 일 목록·계산 도구(2026-11-15)의 실행기 수준 시험."""
+"""스레드 상태·글자 찾기·하위 질문 목록·계산 도구(2026-11-15)의 실행기 수준 시험."""
 
 import json
 from dataclasses import replace
@@ -38,14 +38,11 @@ def thread_deps(count=4):
         ("grep_mail", {"text": "x" * 101}),
         ("grep_mail", {"text": "납품", "mail_ids": list(range(1, 22))}),
         ("grep_mail", {"text": "납품", "mail_ids": ["1"]}),
-        ("todo_write", {"items": []}),
-        ("todo_write", {"items": [{"text": "a", "status": "pending"}] * 9}),
-        ("todo_write", {"items": [{"text": "a"}]}),
-        ("todo_write", {"items": [{"text": "a", "status": "doing"}]}),
-        ("todo_write", {"items": [{"text": "a" * 121, "status": "pending"}]}),
-        ("todo_write", {"items": [{"text": "a", "status": "pending", "extra": 1}]}),
-        ("todo_write", {"items": [{"text": "a", "status": "done", "evidence": list(range(1, 10))}]}),
-        ("todo_write", {"items": [{"text": "a", "done": True}]}),
+        ("plan", {"items": []}),
+        ("plan", {"items": [{"text": "a", "done": False}] * 9}),
+        ("plan", {"items": [{"text": "a"}]}),
+        ("plan", {"items": [{"text": "a" * 121, "done": False}]}),
+        ("plan", {"items": [{"text": "a", "done": False, "extra": 1}]}),
         ("calculate", {"expression": "1+1"}),
         ("calculate", {"expression": "x" * 201, "sources": []}),
         ("calculate", {"expression": "1+1", "sources": [0]}),
@@ -180,43 +177,14 @@ def test_grep_caps_lines_and_reports_remainder():
     assert shown <= 20 and f"외 {60 - shown}건" in text
 
 
-def test_todo_write_echoes_and_replaces_without_evidence():
+def test_plan_echoes_and_replaces_without_evidence():
     deps = setup()
     ledger = Ledger()
     run = executor(deps, ledger)
-    run.execute(
-        tool(
-            "todo_write",
-            items=[{"text": "납품일", "status": "pending"}, {"text": "검수일", "status": "pending"}],
-        )
-    )
-    text = run.execute(tool("todo_write", items=[{"text": "납품일", "status": "not_found"}]))
-    assert "1. ✗ 납품일" in text and "검수일" not in text
-    assert [(t.text, t.status) for t in run.todo] == [("납품일", "not_found")] and not ledger.numbers
-
-
-def test_todo_done_needs_known_evidence_numbers():
-    deps = setup()
-    ledger = Ledger()
-    assert ledger.add_passage(1, "납품은 11월 20일입니다.", "납품은 11월 20일입니다.", header={}) == 1
-    run = executor(deps, ledger)
-    text = run.execute(
-        tool(
-            "todo_write",
-            items=[
-                {"text": "납품일", "status": "done", "evidence": [1, 7]},
-                {"text": "검수일", "status": "done", "evidence": [7]},
-                {"text": "담당자", "status": "done"},
-                {"text": "장소", "status": "pending", "evidence": [1]},
-            ],
-        )
-    )
-    lines = text.splitlines()[2:]  # 자료 표지, 목록 제목 다음부터 항목
-    assert lines[0] == "1. ☑ 납품일 [1]"
-    assert lines[1] == "2. ☐ 검수일 (근거 번호 없음)" and lines[2] == "3. ☐ 담당자 (근거 번호 없음)"
-    assert lines[3] == "4. ☐ 장소"
-    assert [t.text for t in run.unfinished_todo()] == ["검수일", "담당자", "장소"]
-    assert run.todo[0].evidence == (1,) and run.todo[3].evidence == ()
+    run.execute(tool("plan", items=[{"text": "납품일", "done": False}, {"text": "검수일", "done": False}]))
+    text = run.execute(tool("plan", items=[{"text": "납품일", "done": True}]))
+    assert "1. ☑ 납품일" in text and "검수일" not in text
+    assert run.plan == (("납품일", True),) and not ledger.numbers
 
 
 def test_calculate_registers_citable_calculation_with_sources():

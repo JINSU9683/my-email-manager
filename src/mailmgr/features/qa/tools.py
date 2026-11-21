@@ -136,9 +136,8 @@ MAIN_TOOLS = (
         "text",
     ),
     _spec(
-        "todo_write",
-        "질문이 묻는 항목을 할 일 목록으로 적고 고친다. 부를 때마다 목록 전체를 바꾼다. "
-        "찾은 항목은 done과 근거 번호, 찾을 수 없는 항목은 not_found. 근거가 아니다",
+        "plan",
+        "질문을 하위 질문 목록으로 적고 고친다. 부를 때마다 목록 전체를 바꾼다. 근거가 아니다",
         {
             "items": {
                 "type": "array",
@@ -148,10 +147,9 @@ MAIN_TOOLS = (
                     "type": "object",
                     "properties": {
                         "text": {"type": "string", "minLength": 1, "maxLength": 120},
-                        "status": {"type": "string", "enum": ["pending", "done", "not_found"]},
-                        "evidence": {"type": "array", "maxItems": 8, "items": _MAIL},
+                        "done": {"type": "boolean"},
                     },
-                    "required": ["text", "status"],
+                    "required": ["text", "done"],
                     "additionalProperties": False,
                 },
             }
@@ -371,19 +369,6 @@ def _thread_mail_heading(row: MailRow, number: int, *, last: bool) -> str:
 
 
 @dataclass(frozen=True)
-class TodoItem:
-    """할 일 목록 항목. evidence는 장부에 있는 번호만 남긴다(done일 때만)."""
-
-    text: str
-    status: str
-    evidence: tuple[int, ...] = ()
-
-    @property
-    def finished(self) -> bool:
-        return self.status == "not_found" or (self.status == "done" and bool(self.evidence))
-
-
-@dataclass(frozen=True)
 class _VerifiedCardItem:
     row: MailRow
     body: str
@@ -410,35 +395,8 @@ class Executor:
         self.search_summary: str | None = None
         # 메인 그래프가 턴마다 새 실행기를 만든다.
         self._previous_calls: dict[tuple[str, str], Sequence[int]] = {}
-        # 마지막 할 일 목록. 답 점검이 참고하고 제출 때 끝나지 않은 항목을 확인한다(규칙 12).
-        self.todo: tuple[TodoItem, ...] = ()
-
-    def unfinished_todo(self) -> list[TodoItem]:
-        return [item for item in self.todo if not item.finished]
-
-    def _todo_write(self, items: list[dict[str, Any]]) -> str:
-        known = self.ledger.numbers
-        self.todo = tuple(
-            TodoItem(
-                " ".join(item["text"].split()),
-                item["status"],
-                tuple(dict.fromkeys(n for n in item.get("evidence") or () if n in known))
-                if item["status"] == "done"
-                else (),
-            )
-            for item in items
-        )
-        lines = []
-        for n, item in enumerate(self.todo, 1):
-            if item.status == "not_found":
-                lines.append(f"{n}. ✗ {item.text}")
-            elif item.finished:
-                lines.append(f"{n}. ☑ {item.text} " + "".join(f"[{e}]" for e in item.evidence))
-            elif item.status == "done":
-                lines.append(f"{n}. ☐ {item.text} (근거 번호 없음)")
-            else:
-                lines.append(f"{n}. ☐ {item.text}")
-        return bounded("할 일 목록(근거 아님)\n" + "\n".join(lines))
+        # 마지막 하위 질문 목록 (항목 글, 다 찾았는가). 답 점검이 참고한다.
+        self.plan: tuple[tuple[str, bool], ...] = ()
 
     def _fits(self, text: str) -> bool:
         return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
@@ -872,7 +830,7 @@ class Executor:
         mode_record = {"mode": self.evidence_mode} if call.name == "find_evidence" else {}
         conditions: dict[str, object] = dict(args)
         key = None
-        if call.name not in {"todo_write", "submit_answer"}:
+        if call.name not in {"plan", "submit_answer"}:
             defaults = {
                 name: prop["default"]
                 for name, prop in spec.parameters["properties"].items()
@@ -960,8 +918,10 @@ class Executor:
         elif call.name == "grep_mail":
             text, matches = self._grep(args["text"], args.get("mail_ids"))
             conditions = dict(text=args["text"], mail_ids=args.get("mail_ids"), matches=matches)
-        elif call.name == "todo_write":
-            text = self._todo_write(args["items"])
+        elif call.name == "plan":
+            self.plan = tuple((" ".join(i["text"].split()), i["done"]) for i in args["items"])
+            lines = [f"{n}. {'☑' if done else '☐'} {item}" for n, (item, done) in enumerate(self.plan, 1)]
+            text = bounded("하위 질문 목록(근거 아님)\n" + "\n".join(lines))
         elif call.name == "calculate":
             text = self._calculate(args["expression"], args["sources"])
         elif call.name in {"count_mails", "list_mails"}:
