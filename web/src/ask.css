@@ -1,3 +1,4 @@
+@layer legacy {
 .shell:has(.qa-screen) { height: 100dvh; display: flex; flex-direction: column; }
 .shell:has(.qa-screen) > .topbar { flex-shrink: 0; }
 .qa-main { max-width: 1800px; width: 100%; box-sizing: border-box; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -75,4 +76,9 @@
   .qa-mobile-conversation .qa-sources, .qa-mobile-sources .qa-conversation, .qa-mobile-sources:not(.qa-mobile-viewer) .qa-viewer, .qa-mobile-sources.qa-mobile-viewer .qa-source-list { display: none; }
   .qa-back { display: inline-block; }
   .qa-drawer { left: 12px; top: 170px; width: 280px; max-width: 85vw; }
+}
+
+/* 질문 탭에서만 상단 탭의 최소 너비가 상태 표시를 화면 밖으로 밀지 않게 한다. */
+.shell:has(.qa-root) .topbar nav { min-width: 0; overflow-x: auto; }
+
 }
