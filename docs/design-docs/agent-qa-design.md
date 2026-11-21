@@ -104,7 +104,7 @@ LangGraph `StateGraph`로 직접 구성한다(체크포인터 없음). 노드는
 |---|---|---|
 | `find_evidence` | `query`(필수), `variants`(최대 3), `date_from`, `date_to`(PC 현지 날짜 `YYYY-MM-DD`), `people`(최대 5), `in_attachments`(기본 true) | 관련 후보마다 근거 번호·머리글(메일 번호, 날짜, 보낸 사람, 제목)·근거 문장·이미지 번호와 한 줄 설명. 없으면 찾아본 조건과 다시 검색 사용 횟수 |
 | `explore` | `task`(필수, 무엇을 찾는지), `mail_id`(그 메일·스레드·첨부에서 찾음. 없으면 `okf/index.md`에서 시작) | `find_evidence`와 같은 형식 |
-| `count_mails` | `date_from`, `date_to`, `sender`, `participant`, `folders`, `has_attachment`, `state`(`indexed`·`record_only`), `to_me`(`to`·`cc`) | 조회 조건 근거 번호와 메일 수 |
+| `count_mails` | `date_from`, `date_to`, `sender`, `participant`, `folders`, `has_attachment`, `state`(`indexed`·`record_only`), `to_me`(`to`·`cc`), `subject`(제목에 든 글자 1~100자, 대소문자 무시. P3 개선 2차 후보 11, 2026-11-22: 제목 꼬리표 `[NR4]`처럼 제목으로 세거나 고르는 질문용. 이 조건이 있으면 메일함 링크는 만들지 않는다(메일함 검색은 제목·보낸 사람을 함께 찾아 수가 다를 수 있음)) | 조회 조건 근거 번호와 메일 수 |
 | `list_mails` | `count_mails`의 인자, `order`(`newest`·`oldest`), `limit`(기본 20, 최대 50) | 조회 조건 근거 번호, 줄마다 머리글 근거 번호·메일 번호·날짜·보낸 사람·제목·요약(안내용) |
 | `thread_status` | `mail_id`(필수), `view`(`overview`·`mails`·`items`, 기본 `overview`) | 조회 조건 근거 번호와 보기별 출력. `overview`: 첫 줄·카드 요약·마지막 메일 줄·항목 개수·관련 스레드의 제목과 근거 번호. `mails`: 보낸 순서의 메일 줄 전체. `items`: 카드 항목 묶음 전체. [아래](#스레드-상태-thread_status) |
 | `grep_mail` | `text`(필수, 2~100자), `mail_ids`(정수 최대 20개) | 맞은 줄마다 근거 번호·머리글·파일 이름·줄(300자까지), 최대 20줄과 "외 N건". [아래](#글자-찾기-grep_mail) |
