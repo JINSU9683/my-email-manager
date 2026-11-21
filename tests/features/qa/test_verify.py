@@ -126,6 +126,16 @@ def test_chunk_verification_shares_text_and_splits_on_budget():
     assert [unit["evidence"] for unit in payload["units"]] == [[{"chunk": 1}], [{"chunk": 1}]]
 
 
+def test_chunks_fit_the_budget_after_a_long_configured_verification_prompt():
+    ledger = Ledger()
+    ledger.add_chunk(1, "a" * 1700, header={})
+    ledger.add_chunk(2, "b" * 1700, header={})
+    deps = setup({"units": [{"n": 1, "supported": True}]}, {"units": [{"n": 2, "supported": True}]})
+    deps.llm.input_chars = lambda stage, *, body_only=False: 3200 if body_only else 4500
+    assert check(deps, "First [1]\nSecond [2]", ledger) == (0, 1)
+    assert all(len(call[1][0].text) <= 3200 for call in deps.llm.calls)
+
+
 def test_verification_uses_grace_and_cancellation_propagates():
     ledger = Ledger()
     ledger.add_meta(1, {})

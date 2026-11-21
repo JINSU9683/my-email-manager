@@ -109,8 +109,8 @@ class FakeLlm:
             validate(result.text)
         return result
 
-    def input_chars(self, stage):
-        return self.limit
+    def input_chars(self, stage, *, body_only=False):
+        return self.limit - 500 if body_only else self.limit
 
 
 class FakeRead:
@@ -289,8 +289,13 @@ class LocalLlm:
         assert detached.result is not None
         return detached.result
 
-    def input_chars(self, stage):
-        return self.gateway.input_chars(stage)
+    def input_chars(self, stage, *, body_only=False):
+        from mailmgr.core.llm.config import load_stage
+
+        limit = self.gateway.input_chars(stage)
+        if body_only:
+            return limit - len(load_stage(self.gateway.config, stage).system_prompt or "")
+        return limit
 
     def usage(self):
         return TokenUsage()

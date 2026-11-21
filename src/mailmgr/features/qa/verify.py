@@ -133,6 +133,16 @@ def verify(
         elif decision:
             kept.append(i)
     names: dict[int, dict[str, str]] = {}
+    has_chunks = any(ledger.get(n).kind == "chunk" for _, unit in unchecked for n in unit.evidence)
+    limit = (
+        (
+            deps.llm.input_chars("qa_verify", body_only=True)
+            if has_chunks
+            else deps.llm.input_chars("qa_verify") - 500
+        )
+        if unchecked
+        else 0
+    )
     start = 0
     while start < len(unchecked):
         check_cancel()
@@ -141,7 +151,7 @@ def verify(
         units = unchecked[start : start + 12]
         while True:
             message = _batch_message(units, deps, names, ledger)
-            if len(message) + 500 <= deps.llm.input_chars("qa_verify"):
+            if len(message) <= limit:
                 break
             if len(units) <= 1:
                 raise VerifyFailed()

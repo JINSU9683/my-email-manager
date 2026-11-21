@@ -109,8 +109,8 @@ class ObservedLlm:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
 
-    def input_chars(self, stage: str) -> int:
-        return self.llm.input_chars(stage)
+    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
+        return self.llm.input_chars(stage, body_only=True) if body_only else self.llm.input_chars(stage)
 
     def usage(self) -> TokenUsage:
         return self.llm.usage()

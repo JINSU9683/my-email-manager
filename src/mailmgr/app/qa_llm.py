@@ -11,7 +11,7 @@ from langchain_core.messages import BaseMessage, SystemMessage
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, LlmResult
 from mailmgr.core.llm.config import CLI_KINDS, load_endpoint, load_stage
-from mailmgr.core.llm.gateway import BudgetExhausted
+from mailmgr.core.llm.gateway import BudgetExhausted, input_limit
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
@@ -41,8 +41,13 @@ class QaLlm:
         with self._usage_lock:
             self._usage = self._usage + added
 
-    def input_chars(self, stage: str) -> int:
-        return self.gateway.input_chars(stage)
+    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
+        total = self.gateway.input_chars(stage)
+        if not body_only:
+            return total
+        st = load_stage(self.gateway.config, stage)
+        ep = load_endpoint(self.gateway.config, st.endpoint)
+        return min(total, input_limit(ep, st)) - len(st.system_prompt or "")
 
     def call(
         self,
