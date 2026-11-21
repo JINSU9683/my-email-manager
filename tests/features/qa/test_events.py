@@ -41,6 +41,9 @@ def test_final_and_unsourced_events():
         budget=Budget(max_calls=2),
     )
     assert [e["outcome"] for e in events if e["type"] == "draft"] == ["unsourced", "final"]
+    unsourced = next(e for e in events if e["type"] == "draft" and e["outcome"] == "unsourced")
+    assert unsourced["unsourced_count"] == 1
+    assert "missing" not in unsourced
 
 
 def test_buffer_bounds_and_end():
@@ -77,6 +80,10 @@ def test_forced_search_coverage_repeated_and_verify_removed_events():
     )
     run("date?", deps=deps, event=events.append)
     assert [e["outcome"] for e in events if e["type"] == "draft"] == ["forced_search", "coverage", "accepted"]
+    drafts = {e["outcome"]: e for e in events if e["type"] == "draft"}
+    assert drafts["coverage"]["missing"] == ["missing"]
+    assert "unsourced_count" not in drafts["forced_search"]
+    assert "missing" not in drafts["accepted"]
     assert next(e for e in events if e["type"] == "tool_start")["forced"]
     assert any(e["repeated"] for e in events if e["type"] == "tool_end")
     assert next(e for e in events if e["type"] == "verify")["removed"][0]["reason"] == "unsupported"

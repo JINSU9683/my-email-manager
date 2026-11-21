@@ -117,7 +117,7 @@ last_updated: 2026-11-21
 | `tool_start` | `{id, name, args, forced}`. `args`는 도구 인자(검색어·조건·메일 번호, 지금 `process.steps`의 `conditions`에 남는 것과 같은 수준) | `graph.tools`, `force_search` |
 | `tool_end` | `{id, status, seconds, repeated, summary}`. `summary`는 숫자만(근거 수, 메일 수, 다시 검색 수, 빠진 항목 수) | 같은 곳, `Executor.steps`와 같은 값 |
 | `draft_delta` | `{attempt, text}`: 초안 글 조각 | 게이트웨이 스트리밍([아래](#게이트웨이-스트리밍)) |
-| `draft` | `{attempt, text, outcome}`: 초안 전체. `outcome`은 `accepted`·`unsourced`·`forced_search`·`coverage`·`invalid`·`final` | `graph.response` |
+| `draft` | `{attempt, text, outcome}`: 초안 전체. `outcome`은 `accepted`·`unsourced`·`forced_search`·`coverage`·`invalid`·`final`. 되돌림 상세: `unsourced`면 `unsourced_count`(출처 번호 없는 문장 수), `coverage`면 `missing`(빠진 항목 이름 목록, 질문에서 나온 글) | `graph.response` |
 | `verify` | `{kept, removed: [{text, reason}]}` | `check_evidence` 뒤 |
 | `tokens` | `{input, cached_input, output}` | 모델 호출이 끝날 때 |
 | `end` | `{status, error?}` | 턴이 끝날 때 |

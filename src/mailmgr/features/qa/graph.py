@@ -281,10 +281,15 @@ def build_graph(
         guard()
         attempt = observed.main_calls + 1
 
-        def draft_event(text: str, outcome: str) -> None:
+        def draft_event(text: str, outcome: str, **detail: Any) -> None:
+            # detail은 되돌림 사유의 숫자·항목만 담는다(unsourced_count, missing).
             emit(
                 dict(
-                    type="draft", attempt=attempt, text=text if isinstance(text, str) else "", outcome=outcome
+                    type="draft",
+                    attempt=attempt,
+                    text=text if isinstance(text, str) else "",
+                    outcome=outcome,
+                    **detail,
                 )
             )
 
@@ -323,7 +328,7 @@ def build_graph(
                 validate_call(pending[0])
                 draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
                 if draft.unsourced and not state["rejected"] and not final:
-                    draft_event(pending[0].args["answer"], "unsourced")
+                    draft_event(pending[0].args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
                     return {
                         "messages": [
                             *messages,
@@ -389,7 +394,7 @@ def build_graph(
                     )
                 )
                 if missing:
-                    draft_event(args["answer"], "coverage")
+                    draft_event(args["answer"], "coverage", missing=list(missing))
                     return {
                         "messages": [
                             *messages,
