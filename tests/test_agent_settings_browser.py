@@ -106,9 +106,9 @@ def test_agent_tab_lists_seven_stages_and_llm_tab_hides_them(screen):
     page.get_by_role("region", name="LLM 단계 설정", exact=True).get_by_label(
         "시스템 프롬프트", exact=True
     ).wait_for()
-    assert not any(
-        s.startswith("qa_")
-        for s in page.get_by_label("단계 선택").locator("option").evaluate_all("els => els.map(e => e.value)")
+    # qa_image·qa_eval_judge는 일반 단계다. 에이전트 일곱 단계만 분리한다.
+    assert set(AGENTS).isdisjoint(
+        page.get_by_label("단계 선택").locator("option").evaluate_all("els => els.map(e => e.value)")
     )
 
 
