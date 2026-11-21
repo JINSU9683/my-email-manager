@@ -71,11 +71,11 @@ def test_searches_after_unknown_and_checks_resubmission():
     assert "제출한 답이 질문의 아래 항목에 답하지 않았습니다." in deps.llm.calls[4][1][-1].text
 
 
-def test_plan_and_calculate_do_not_count_as_search():
+def test_todo_and_calculate_do_not_count_as_search():
     submitted = tool("submit_answer", answer="21일은 토요일입니다. [1]", not_found=["납품일"])
     deps = setup(
         signed(
-            tool("plan", items=[{"text": "납품일", "done": False}]),
+            tool("todo_write", items=[{"text": "납품일", "status": "not_found"}]),
             tool("calculate", expression='date("2026-11-20") + days(1)', sources=[]),
         ),
         submitted,
@@ -86,9 +86,10 @@ def test_plan_and_calculate_do_not_count_as_search():
     result = graph.run(QUESTION, deps=deps)
 
     assert [step["tool"] for step in result.process["steps"]] == [
-        "plan",
+        "todo_write",
         "calculate",
         "find_evidence",
+        "check_todo",  # 항목이 not_found라 끝난 목록: 되돌리지 않고 기록만
         "check_coverage",
     ]
     assert len(forced_steps(result)) == 1
@@ -206,6 +207,7 @@ def test_graph_truncates_forced_query_to_2000_chars():
         not_found=(),
         rejected=False,
         checked=False,
+        todo_checked=False,
         forced_search_attempted=False,
         final=False,
         keep=(),

@@ -27,11 +27,11 @@ def test_steps_record_new_evidence_range_and_process_records_cited_numbers():
 
 def test_step_without_new_evidence_records_empty_range():
     deps = setup(
-        tool("plan", items=[{"text": "납품일", "done": False}]),
+        tool("todo_write", items=[{"text": "납품일", "status": "not_found"}]),
         tool("submit_answer", answer="", not_found=["납품일"]),
     )
 
     result = graph.run("납품일은?", deps=deps, budget=Budget())
 
-    (step,) = [s for s in result.process["steps"] if s["tool"] == "plan"]
+    (step,) = [s for s in result.process["steps"] if s["tool"] == "todo_write"]
     assert step["numbers"] == []

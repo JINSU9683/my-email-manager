@@ -532,8 +532,8 @@ def test_tools_from_previous_turn_are_executed_again():
     assert "이미 본 결과" not in deps.llm.calls[4][1][-1].text
 
 
-def test_identical_plan_and_resubmitted_answer_are_accepted():
-    plan = tool("plan", items=[{"text": "메일 수", "done": True}])
+def test_identical_todo_and_resubmitted_answer_are_accepted():
+    plan = tool("todo_write", items=[{"text": "메일 수", "status": "not_found"}])
     answer = tool("submit_answer", answer="1통입니다. [1]", not_found=[])
     deps = setup(
         signed(plan, plan, tool("count_mails")),
@@ -544,34 +544,44 @@ def test_identical_plan_and_resubmitted_answer_are_accepted():
     )
     result = run("메일 수?", deps=deps)
 
-    assert [s["tool"] for s in result.process["steps"][:3]] == ["plan", "plan", "count_mails"]
+    assert [s["tool"] for s in result.process["steps"][:3]] == ["todo_write", "todo_write", "count_mails"]
     assert all(not s.get("repeated") for s in result.process["steps"])
     assert result.answer.outcome == "answered"
 
 
-def test_plan_is_passed_to_coverage_check():
+def test_todo_is_passed_to_coverage_check():
     deps = setup(
         signed(
             tool(
-                "plan", items=[{"text": "몇 통인가", "done": False}, {"text": "누가 보냈나", "done": False}]
+                "todo_write",
+                items=[
+                    {"text": "몇 통인가", "status": "pending"},
+                    {"text": "누가 보냈나", "status": "pending"},
+                ],
             ),
             tool("count_mails"),
         ),
-        tool("plan", items=[{"text": "몇 통인가", "done": True}, {"text": "누가 보냈나", "done": False}]),
+        tool(
+            "todo_write",
+            items=[
+                {"text": "몇 통인가", "status": "done", "evidence": [1]},
+                {"text": "누가 보냈나", "status": "not_found"},
+            ],
+        ),
         tool("submit_answer", answer="1통입니다. [1]", not_found=["보낸 사람"]),
         {"units": [{"n": 1, "supported": True}]},
     )
     result = run("몇 통이고 누가 보냈나?", deps=deps)
     assert result.answer.outcome == "partial"
     checked = next(ms for stage, ms, _, _ in deps.llm.calls if stage == "qa_coverage")[0].text
-    assert json.loads(checked.split("\n", 1)[1])["plan"] == ["몇 통인가", "누가 보냈나"]
+    assert json.loads(checked.split("\n", 1)[1])["todo"] == ["몇 통인가", "누가 보냈나"]
 
 
-def test_coverage_input_has_no_plan_without_plan_call():
+def test_coverage_input_has_no_todo_without_todo_call():
     deps = setup(*search_responses())
     run("납품일?", deps=deps)
     checked = next(ms for stage, ms, _, _ in deps.llm.calls if stage == "qa_coverage")[0].text
-    assert "plan" not in json.loads(checked.split("\n", 1)[1])
+    assert "todo" not in json.loads(checked.split("\n", 1)[1])
 
 
 def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
@@ -660,3 +670,76 @@ def test_grader_exposes_the_original_main_tools_only():
     assert deps.llm.calls[0][2] == MAIN_TOOLS
     assert isinstance(deps.llm.calls[0][1][0], HumanMessage)
     assert all(spec.name != "recall" for spec in MAIN_TOOLS)
+
+
+def todo(*items):
+    return tool(
+        "todo_write", items=[dict(text=t, status=s, **({"evidence": e} if e else {})) for t, s, e in items]
+    )
+
+
+def test_unfinished_todo_sends_answer_back_once():
+    deps = setup(
+        signed(
+            todo(("납품일", "pending", None), ("검수일", "pending", None)),
+            tool("find_evidence", query="납품"),
+        ),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        todo(("납품일", "done", [1]), ("검수일", "not_found", None)),
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=["검수일"]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    events = []
+    result = run("납품일과 검수일은?", deps=deps, event=events.append)
+    assert result.answer.outcome == "partial"
+    back = [
+        m.text
+        for _, ms, _, _ in deps.llm.calls
+        for m in ms
+        if isinstance(m, HumanMessage) and "할 일 목록에" in m.text
+    ]
+    assert back and "1. 납품일" in back[0] and "2. 검수일" in back[0]
+    assert "이전에 제출한 답:" in back[0]
+    checks = [s for s in result.process["steps"] if s["tool"] == "check_todo"]
+    assert checks == [{"tool": "check_todo", "pending": 2, "sent_back": True, "seconds": 0}]
+    todo_events = [e for e in events if e.get("type") == "draft" and e.get("outcome") == "todo"]
+    assert len(todo_events) == 1 and todo_events[0]["missing"] == ["납품일", "검수일"]
+
+
+def test_finished_todo_is_not_sent_back():
+    responses = search_responses()
+    deps = setup(
+        signed(todo(("납품일", "pending", None)), responses[0]),
+        responses[1],
+        todo(("납품일", "done", [1])),
+        *responses[2:],
+    )
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered"
+    assert [s for s in result.process["steps"] if s["tool"] == "check_todo"] == [
+        {"tool": "check_todo", "pending": 0, "sent_back": False, "seconds": 0}
+    ]
+
+
+def test_no_todo_means_no_todo_check():
+    deps = setup(*search_responses())
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered"
+    assert all(s["tool"] != "check_todo" for s in result.process["steps"])
+
+
+def test_unfinished_todo_is_sent_back_only_once():
+    deps = setup(
+        signed(todo(("납품일", "pending", None)), tool("find_evidence", query="납품")),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered"
+    checks = [s for s in result.process["steps"] if s["tool"] == "check_todo"]
+    assert [c["sent_back"] for c in checks] == [True]

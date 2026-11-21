@@ -8,8 +8,8 @@ export type QaEvent = { seq: number; t: number; type: string; node?: string; sta
 type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; forced?: boolean; [key: string]: unknown }
 export type QaProcess = { events?: QaEvent[]; truncated?: boolean; nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
 const STAGES: Record<string, string> = { prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
-const TOOLS: Record<string, string> = { find_evidence: '근거 찾기', explore: '읽기·탐색', search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '첨부 읽기', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회', list_unreplied: '미회신 목록 조회', find_attachment: '첨부 파일로 메일 찾기', ask_image: '이미지에 묻기', get_thread: '스레드 읽기', thread_status: '스레드 상태 보기', grep_mail: '글자 찾기', plan: '하위 질문 목록', calculate: '계산', read_thread: '스레드 읽기', read_wiki: '위키 읽기', research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검' }
-const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', invalid: '형식 오류 · 도구 호출 교정' }
+const TOOLS: Record<string, string> = { find_evidence: '근거 찾기', explore: '읽기·탐색', search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '첨부 읽기', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회', list_unreplied: '미회신 목록 조회', find_attachment: '첨부 파일로 메일 찾기', ask_image: '이미지에 묻기', get_thread: '스레드 읽기', thread_status: '스레드 상태 보기', grep_mail: '글자 찾기', todo_write: '할 일 목록', check_todo: '할 일 확인', calculate: '계산', read_thread: '스레드 읽기', read_wiki: '위키 읽기', research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검' }
+const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', todo: '할 일 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
 // 모델 대기 줄의 이름. 서브 에이전트 호출도 model_start를 내므로 단계별로 부른다.
 const MODELS: Record<string, string> = { qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_image: '이미지 모델' }
 const SUMMARY: Record<string, string> = { evidence_count: '근거', mail_count: '메일', research_count: '다시 검색', missing_count: '빠진 항목', count: '결과' }
@@ -68,6 +68,8 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
           ? <span>근거를 찾지 않아 자동 검색</span>
           : event.outcome === 'coverage' && Array.isArray(event.missing)
             ? <details><summary>빠진 항목 {event.missing.length}개</summary>{event.missing.map((item, i) => <p key={i}>{item}</p>)}</details>
+            : event.outcome === 'todo' && Array.isArray(event.missing)
+              ? <span>할 일 목록에 남은 항목 {event.missing.length}개</span>
             : event.outcome === 'coverage'
               ? <span>빠진 항목</span>
               : event.outcome === 'verify'
@@ -75,7 +77,7 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
                 : event.outcome === 'invalid'
                   ? <span>형식 오류(도구 호출 교정)</span>
                   : <span>{REASONS[event.outcome] ?? event.outcome}</span>
-      rows.push({ key: -event.seq, content: <details><summary>되돌림 · {detail}</summary>{event.outcome === 'coverage' && Array.isArray(event.missing) ? event.missing.map((item, i) => <p key={i}>{item}</p>) : detail}</details> })
+      rows.push({ key: -event.seq, content: <details><summary>되돌림 · {detail}</summary>{['coverage', 'todo'].includes(event.outcome) && Array.isArray(event.missing) ? event.missing.map((item, i) => <p key={i}>{item}</p>) : detail}</details> })
     }
     if (event.type === 'verify') rows.push({ key: event.seq, content: <div><p>근거 확인 결과 · 남긴 단위 {event.kept ?? 0}개</p>{!!event.removed?.length && <details><summary>뺀 문장 {event.removed.length}개</summary>{event.removed.map((r, i) => <p className="whitespace-pre-wrap" key={i}>{r.text} · {REASONS[r.reason] ?? r.reason}</p>)}</details>}</div> })
   }

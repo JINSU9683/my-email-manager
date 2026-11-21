@@ -18,6 +18,7 @@ from mailmgr.features.qa.coverage import (
     PART_CHARS,
     coverage_correction,
     previous_submission,
+    todo_correction,
     uncovered_parts,
 )
 from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, kept_markdown, parse_draft
@@ -31,7 +32,7 @@ from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, tex
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
 EVIDENCE_TOOLS = frozenset(
-    spec.name for spec in MAIN_TOOLS if spec.name not in {"plan", "calculate", "submit_answer"}
+    spec.name for spec in MAIN_TOOLS if spec.name not in {"todo_write", "calculate", "submit_answer"}
 )
 FORCED_SEARCH_NOTICE = (
     "근거를 찾지 않고 답을 냈습니다. 아래는 질문 글로 찾은 근거입니다. "
@@ -76,6 +77,8 @@ class _State(TypedDict):
     rejected: bool
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
+    # 이번 턴에 할 일 목록 확인(규칙 12)으로 되돌렸는지. 한 턴에 한 번이다.
+    todo_checked: bool
     forced_search_attempted: bool
     final: bool
     retry_from: _Verified | None
@@ -299,7 +302,7 @@ def build_graph(
             llm=observed,
             budget=budget,
             check_cancel=guard,
-            plan=[text for text, _ in executor.plan],
+            todo=[item.text for item in executor.todo],
         )
         sent_back = bool(missing) and (not after_verify or can_send_back(False))
         executor.steps.append(
@@ -465,6 +468,25 @@ def build_graph(
                         "pending": (),
                         "forced_search_attempted": True,
                     }
+            # 규칙 12: 메인이 쓴 할 일 목록에 끝나지 않은 항목이 남았으면 한 번 되돌린다(답 점검 전).
+            todo_checked = state["todo_checked"]
+            if executor.todo and retry_from is None and not todo_checked and can_send_back(final):
+                todo_checked = True
+                unfinished = [(n, item.text) for n, item in enumerate(executor.todo, 1) if not item.finished]
+                executor.steps.append(
+                    dict(tool="check_todo", pending=len(unfinished), sent_back=bool(unfinished), seconds=0)
+                )
+                if unfinished:
+                    draft_event(args["answer"], "todo", missing=[text for _, text in unfinished])
+                    return {
+                        "messages": [
+                            *messages,
+                            HumanMessage(todo_correction(unfinished, args["answer"], not_found)),
+                        ],
+                        "pending": (),
+                        "todo_checked": True,
+                        "forced_search_attempted": forced_search_attempted,
+                    }
             # 자동 검색이 실패한 경우에도 다시 낼 호출·시간을 확인한 뒤 점검한다.
             if retry_from is None and not state["checked"] and can_send_back(final):
                 missing = check_coverage(args["answer"], not_found)
@@ -477,6 +499,7 @@ def build_graph(
                         ],
                         "pending": (),
                         "checked": True,
+                        "todo_checked": todo_checked,
                         "forced_search_attempted": forced_search_attempted,
                     }
             draft_event(args["answer"], "final" if final else "accepted")
@@ -489,6 +512,7 @@ def build_graph(
                 "pending": (),
                 "final": final,
                 "checked": True,
+                "todo_checked": todo_checked,
                 "forced_search_attempted": forced_search_attempted,
             }
         if final:
@@ -717,6 +741,7 @@ def run(
         not_found=(),
         rejected=False,
         checked=False,
+        todo_checked=False,
         forced_search_attempted=False,
         final=False,
         retry_from=None,
