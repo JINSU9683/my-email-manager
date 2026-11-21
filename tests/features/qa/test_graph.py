@@ -88,7 +88,7 @@ def test_unsourced_units_rejected_once_then_dropped():
         tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
-    result = run("몇 통?", deps=deps)
+    result = run("몇 통?", deps=deps, budget=Budget(max_calls=3))
     # 숫자 없는 집계 주장은 모델이 허용해도 코드가 제거한다.
     assert result.answer.outcome == "unknown" and result.answer.removed_count == 2
     assert "근거 없는 사실" not in result.answer.answer_md
