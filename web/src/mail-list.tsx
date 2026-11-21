@@ -13,10 +13,13 @@ type Props = {
   className?: string
 }
 
-export function MailDate({ date, className }: { date: string | null; className?: string }) {
+export function MailDate({ date, className, showTime = false }: { date: string | null; className?: string; showTime?: boolean }) {
   const stamp = date ? new Date(date) : null
   const valid = stamp !== null && Number.isFinite(stamp.getTime())
-  const label = valid ? `${stamp.getFullYear()}-${String(stamp.getMonth() + 1).padStart(2, '0')}-${String(stamp.getDate()).padStart(2, '0')}` : '날짜 없음'
+  const day = valid ? `${stamp.getFullYear()}-${String(stamp.getMonth() + 1).padStart(2, '0')}-${String(stamp.getDate()).padStart(2, '0')}` : '날짜 없음'
+  const label = valid && showTime
+    ? `${day} ${stamp.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false })}`
+    : day
   return <time className={className} dateTime={valid ? date ?? undefined : undefined} title={valid ? stamp.toLocaleString('ko-KR') : '날짜 없음'}>{label}</time>
 }
 

@@ -50,6 +50,7 @@ class CardQuery:
             q=filters.q,
             states=filters.states,
             failed=filters.failed,
+            favorites_first=filters.sort != CardSort.TIMELINE,
             open_first=filters.sort == CardSort.OPEN,
             after=(cursor.priority, cursor.time, cursor.id) if cursor else None,
             limit=limit + 1,

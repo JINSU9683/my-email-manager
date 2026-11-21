@@ -37,6 +37,7 @@ class CardState(StrEnum):
 class CardSort(StrEnum):
     RECENT = "recent"
     OPEN = "open"
+    TIMELINE = "timeline"
 
 
 @dataclass(frozen=True)
