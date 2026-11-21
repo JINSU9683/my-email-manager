@@ -1,6 +1,7 @@
 """합성 카드 탭과 실제 뷰어의 브라우저 계약."""
 
 import os
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -36,14 +37,21 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
     store.writer.execute("INSERT INTO triage_override VALUES (?,'indexed','now')", (mid,))
     tid = store.writer.execute("SELECT thread_id FROM thread_member WHERE mail_id=?", (mid,)).fetchone()[0]
     store.writer.execute("UPDATE thread SET title='첫 합성 카드' WHERE id=?", (tid,))
-    store.writer.execute("UPDATE mail SET received_at='2026-11-30T00:00:00Z' WHERE id=?", (mid,))
+    store.writer.execute("UPDATE mail SET received_at='2026-11-21T23:30:00Z' WHERE id=?", (mid,))
     add_card(store, tid, summary="합성 요약", members=(mid,), basis=mid, truncated=True)
     detail = "합성 시험의 배경과 진행 경과"
     store.writer.execute("UPDATE thread_card SET detail=? WHERE thread_id=?", (detail, tid))
     add_item(store, tid, 1, mid, quote=quote)
+    recent = {1: "2026-11-21T09:00:00Z", 2: "2026-11-16T09:00:00Z"}
     for offset in range(1, 54):
-        add_mail(store, mid + offset, thread=tid + offset, sender="synthetic@example.test")
-        add_card(store, tid + offset, summary="추가 카드")
+        add_mail(
+            store,
+            mid + offset,
+            thread=tid + offset,
+            sender="synthetic@example.test",
+            date=recent.get(offset, "2026-11-15T09:00:00Z"),
+        )
+        add_card(store, tid + offset, summary="추가 카드", state="open" if offset < 4 else "resolved")
     store.writer.execute(
         "UPDATE thread_card SET status='failed',state='unknown' WHERE thread_id=?", (tid + 1,)
     )
@@ -67,7 +75,7 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
     sync_api = pytest.importorskip("playwright.sync_api")
     with serve_viewer(store, configure=configure) as origin, sync_api.sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        context = browser.new_context(viewport={"width": 1440, "height": 1000}, timezone_id="Asia/Seoul")
         external: list[str] = []
 
         def network(route: object) -> None:
@@ -79,6 +87,7 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
 
         context.route("**/*", network)
         page = context.new_page()
+        page.clock.install(time=datetime(2026, 11, 22, 14, tzinfo=UTC))
 
         def blank_setup(route: object) -> None:
             route.fulfill(json={"completed": False, "sources": []})
@@ -99,15 +108,36 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         board = page.get_by_role("region", name="스레드 카드 보드")
         first_card = board.get_by_role("button", name="첫 합성 카드", exact=True)
         sync_api.expect(first_card).to_be_visible()
+        sync_api.expect(page.get_by_role("heading", name="스레드 카드", exact=True)).to_have_count(1)
+        recent_threads = board.get_by_role("region", name="최근 변경", exact=True)
+        sync_api.expect(recent_threads.get_by_role("region", name="오늘")).to_contain_text("첫 합성 카드")
+        sync_api.expect(recent_threads.get_by_role("region", name="어제")).to_contain_text("카드 실패")
+        within_week = recent_threads.get_by_role("region", name="지난 7일")
+        sync_api.expect(within_week).to_contain_text(f"대화 {tid + 2}")
+        prior = recent_threads.get_by_role("region", name="그 이전")
+        sync_api.expect(prior.get_by_role("button", name=f"대화 {tid + 53}", exact=True)).to_be_visible()
+        sync_api.expect(first_card.get_by_text("메일 1통")).to_be_visible()
+        sync_api.expect(first_card).to_have_accessible_description("미결 합성 요약 메일 1통 2026-11-22")
+        page.get_by_role("button", name="50줄 더 보기", exact=True).click()
+        sync_api.expect(prior.get_by_role("button", name=f"대화 {tid + 3}", exact=True)).to_be_visible()
+        sync_api.expect(prior).to_have_count(1)
         toolbar = page.locator(".cards-workspace .mailbox-toolbar")
         toolbar_color = toolbar.evaluate("element => getComputedStyle(element).backgroundColor")
         assert toolbar_color != "rgb(255, 255, 255)"
         board.get_by_role("button", name="첫 합성 카드 즐겨찾기", exact=True).click()
         favorites = board.get_by_role("region", name="즐겨찾기")
         sync_api.expect(favorites.get_by_role("button", name="첫 합성 카드", exact=True)).to_be_visible()
+        sync_api.expect(recent_threads.get_by_role("region", name="오늘")).to_have_count(0)
         page.reload()
         sync_api.expect(favorites.get_by_role("button", name="첫 합성 카드", exact=True)).to_be_visible()
         page.get_by_label("정렬", exact=True).select_option("open")
+        prioritized = board.get_by_role("region", name="미결 우선", exact=True)
+        open_threads = prioritized.get_by_role("region", name="미결 스레드", exact=True)
+        other_threads = prioritized.get_by_role("region", name="그 외 스레드", exact=True)
+        open_card = open_threads.get_by_role("button", name=f"대화 {tid + 2}", exact=True)
+        sync_api.expect(open_card).to_be_visible()
+        sync_api.expect(other_threads).to_contain_text("카드 실패")
+        assert open_threads.bounding_box()["y"] < other_threads.bounding_box()["y"]
         first_card.press("Enter")
         sync_api.expect(page.locator(".cards-detail").get_by_text(detail, exact=True)).to_be_visible()
         sync_api.expect(page.get_by_role("button", name="상세 닫기", exact=True)).to_be_focused()
@@ -131,7 +161,14 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
             "previous => document.querySelector('.cards-board-scroll').scrollTop === previous",
             arg=previous_scroll,
         )
-        page.set_viewport_size({"width": 680, "height": 850})
+        page.set_viewport_size({"width": 390, "height": 850})
+        page.get_by_role("button", name="테마 선택", exact=True).click()
+        page.get_by_role("menuitemradio", name="라이트", exact=True).click()
+        assert board.evaluate("element => element.scrollWidth <= element.clientWidth")
+        navigation = page.get_by_role("navigation")
+        assert navigation.bounding_box()["height"] < 65
+        search = page.get_by_role("textbox", name="빠른 거르기")
+        assert search.evaluate("element => parseFloat(getComputedStyle(element).paddingLeft)") >= 32
         first_card.click()
         drawer = page.get_by_role("dialog", name="스레드 카드 상세")
         sync_api.expect(drawer.get_by_text(detail, exact=True)).to_be_visible()
@@ -222,8 +259,12 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         page.get_by_role("button", name="카드 실패만", exact=True).click()
         sync_api.expect(options.get_by_text("카드 실패", exact=True)).to_be_visible()
         page.get_by_role("button", name="보드", exact=True).click()
-        sync_api.expect(board.get_by_text("카드 실패", exact=True)).to_be_visible()
+        yesterday = recent_threads.get_by_role("region", name="어제", exact=True)
+        sync_api.expect(yesterday.get_by_text("카드 실패", exact=True)).to_be_visible()
         sync_api.expect(board.get_by_text("모름", exact=True)).to_be_visible()
+        page.clock.fast_forward(60 * 60 * 1000)
+        sync_api.expect(within_week.get_by_text("카드 실패", exact=True)).to_be_visible()
+        sync_api.expect(yesterday).to_have_count(0)
 
         store.writer.execute("DELETE FROM thread_card")
         page.reload()
