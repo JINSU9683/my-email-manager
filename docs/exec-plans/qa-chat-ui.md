@@ -80,9 +80,9 @@ last_updated: 2026-11-21
 
 ### U4. 디자인 기반 (워커)
 
-- [ ] `tailwindcss` v4, `@tailwindcss/vite`, shadcn(`components.json`, `@/` 별칭, `cn`), 필요한 기본 부품, `lucide-react`, `use-stick-to-bottom`, U0에서 고른 글꼴 파일.
-- [ ] CSS 층 순서(`legacy` 맨 아래), 범위를 좁힌 preflight 사본(`.qa-root`), 토큰(`:root`·`.dark`), `@custom-variant dark`, 포털 대상 지정.
-- [ ] 시험: 기존 화면 브라우저 시험 통과, 빌드·lint·typecheck, 외부 요청 0건.
+- [x] `tailwindcss` v4, `@tailwindcss/vite`, shadcn(`components.json`, `@/` 별칭, `cn`), 필요한 기본 부품, `lucide-react`, `use-stick-to-bottom`, U0에서 고른 글꼴 파일.
+- [x] CSS 층 순서(`legacy` 맨 아래), 범위를 좁힌 preflight 사본(`.qa-root`), 토큰(`:root`·`.dark`), `@custom-variant dark`, 포털 대상 지정.
+- [x] 시험: 기존 화면 브라우저 시험 통과, 빌드·lint·typecheck, 외부 요청 0건.
 
 ### U5. 질문 탭 화면 (워커)
 
@@ -106,5 +106,6 @@ last_updated: 2026-11-21
 
 ## 진행 기록
 
+- **2026-11-21 U4 병합**(`54a9e59`, 워커 B 작업 `d35588c`~`b0563a5`, codex). Tailwind 4.3.5·`radix-ui` 1.8.1·react-resizable-panels 4.24.1 등을 lock에 고정, shadcn Radix판 13개 부품(원본 커밋 `45bbf9b`), 기존 CSS를 `legacy` 층으로, preflight 사본은 `.qa-root` 아래로, Neutral 토큰은 원본과 라이트 32·다크 31개 대조. 글꼴은 배포 파일 그대로(Pretendard v1.3.9 2,057,688B, JetBrains Mono v2.304 92,164B, SHA-256은 워커 보고서). `AskView`를 `QaRoot`로 감싸고 테마 전환을 임시로 붙였다. 기존 화면 스크린샷 차이는 검색·설정·초기 구축 0, 메일함 21·뷰어 28픽셀(채널 차 1/255, 둥근 테두리 반올림). 빌드 gzip은 글꼴 빼고 172,590 → 221,735B. 검증(워커): 기본 pytest 2091 통과, 브라우저 68 통과·2 건너뜀, web·ruff·mypy·lint-imports 통과. 조정자가 병합 뒤 web lint·typecheck·build, 기본 pytest, 브라우저 시험을 다시 돌려 통과(픽셀 비교 시험은 기준 이미지가 없어 건너뜀). **선행 결함**: 개발 환경에 playwright가 없어 브라우저 시험이 그동안 건너뛰어졌고, 그사이 생긴 결함 셋(질문 탭 900px에서 상단 막대 넘침, 에이전트 단계 수 6→7, 탭 전환 대기 경쟁)과 낡은 단언 둘을 따로 커밋해 고쳤다. 앞으로 병합 전 검증에 `MAILMGR_TEST_BROWSER=1 uv run --with playwright pytest -k browser`를 넣는다.
 - **2026-11-21 에셋 선택(확인 지점 1)**: U0 보고서(`.superpowers/qa-chat-ui-assets/report.md`, 커밋하지 않음)와 6화면 비교(`preview.html`, 외부 요청 0건을 조정자가 브라우저로 확인)를 보고 사용자가 모두 추천대로 골랐다: 테마 shadcn Neutral(MIT), 본문 Pretendard Variable 전체(OFL, 약 1.96MiB), 코드 JetBrains Mono Regular(OFL, 약 90KiB), 아이콘 lucide-react(ISC), 보완 부품 shadcn Sidebar(sidebar-07 행 메뉴)·Resizable + react-resizable-panels 4.x·HoverCard(MIT). JSON 키별 접기 뷰어는 보류. SUIT는 한글 2,668자뿐이라, Caffeine은 다크 테두리가 약하고 Apache-2.0이라 뺐다.
 - **2026-11-21 설계**: 사용자와의 문답으로 결정을 정했다(설계 문서 "결정 요약"). 로컬 Ollama(`0.40.15`, `gemma4:e4b`)에 `stream: true`와 도구 하나로 요청해 보니 `submit_answer` 호출이 생성이 끝난 6.65초에 한 조각으로 왔다. 그래서 기본 연결에서는 초안이 시도마다 한 번에 나타나고, 글자 단위 초안은 OpenAI 호환·Claude API 연결에서만 된다(설계 문서 "게이트웨이 스트리밍").
