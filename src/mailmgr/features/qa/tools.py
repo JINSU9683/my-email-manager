@@ -6,7 +6,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from typing import Any
@@ -52,6 +52,7 @@ IMAGE_STAGE = "qa_image"
 MAX_IMAGE_QUESTIONS = 5  # 한 번에 묻는 내용 이미지 수
 IMAGE_ANSWER_CHARS = 400  # 다섯 답이 도구 결과 한도 안에 들어가는 길이
 NOT_IN_IMAGE = "이 이미지에 없음"
+NO_NEW_CHUNKS = "새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요"
 
 
 def _spec(name: str, description: str, properties: dict[str, Any], *required: str) -> ToolSpec:
@@ -255,7 +256,7 @@ def _normalize_condition(value: Any) -> Any:
     return value
 
 
-def _repeat_result(numbers: range) -> str:
+def _repeat_result(numbers: Sequence[int]) -> str:
     if not numbers:
         return bounded("이미 본 결과입니다. 새로 등록된 근거가 없었습니다")
     shown = ", ".join(f"[{number}]" for number in numbers[:30])
@@ -393,7 +394,7 @@ class Executor:
         self.specs = DIRECT_TOOLS if evidence_mode == "direct" else MAIN_TOOLS
         self.search_summary: str | None = None
         # 메인 그래프가 턴마다 새 실행기를 만든다.
-        self._previous_calls: dict[tuple[str, str], range] = {}
+        self._previous_calls: dict[tuple[str, str], Sequence[int]] = {}
         # 마지막 하위 질문 목록 (항목 글, 다 찾았는가). 답 점검이 참고한다.
         self.plan: tuple[tuple[str, bool], ...] = ()
 
@@ -613,10 +614,17 @@ class Executor:
         cited = ", ".join(f"[{s}]" for s in dict.fromkeys(sources)) or "없음"
         return bounded(f"[{n}] 계산: {expression} = {result} (입력 근거 {cited})")
 
-    def _evidence_lines(self, numbers: Iterable[int]) -> list[str]:
+    def _chunk_title(self, number: int) -> str:
+        subject = self.ledger.get(number).header.get("subject") or "(제목 없음)"
+        return " ".join(str(subject).split())
+
+    def _evidence_lines(self, numbers: Iterable[int], *, chunks_before: int = 0) -> list[str]:
         lines = []
         for n in numbers:
             e = self.ledger.get(n)
+            if e.kind == "chunk" and n < chunks_before:
+                lines.append(f"[{n}] 앞에서 본 조각: {self._chunk_title(n)}")
+                continue
             if e.kind == "query":
                 lines.append(f"조회 조건 [{n}]: {e.label}")
                 files = e.conditions.get("files", [])
@@ -630,27 +638,33 @@ class Executor:
             lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
         return lines
 
-    def _evidence(self, result: EvidenceResult, *, full: bool = False) -> str:
+    def _evidence(self, result: EvidenceResult, *, first_new_chunk: int | None = None) -> str:
         self.notices.extend(result.notices)
-        lines = self._evidence_lines(result.evidence)
+        lines = self._evidence_lines(result.evidence, chunks_before=first_new_chunk or 0)
         for n in result.images:
             image = self.ledger.image(n)
             lines.append(f"이미지 {n}: 메일 {image.mail_id} {image.description}")
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         lines.append(f"다시 검색 사용: {self.ledger.research_used}")
+        if first_new_chunk is not None:
+            if not any(n >= first_new_chunk and self.ledger.get(n).kind == "chunk" for n in result.evidence):
+                lines.append(NO_NEW_CHUNKS)
+            return DATA_BANNER + "\n" + "\n".join(lines)
         text = "\n".join(lines)
-        return f"{DATA_BANNER}\n{text}" if full else bounded(text)
+        return bounded(text)
 
-    def _search_summary(self, numbers: tuple[int, ...]) -> str | None:
-        chunks = [self.ledger.get(n) for n in numbers if self.ledger.get(n).kind == "chunk"]
-        if not chunks:
+    def _search_summary(self, numbers: tuple[int, ...], first_number: int) -> str | None:
+        chunks = [n for n in numbers if self.ledger.get(n).kind == "chunk"]
+        if not any(n >= first_number for n in chunks):
             return None
-        titles = list(
-            dict.fromkeys(" ".join(str(e.header.get("subject") or "(제목 없음)").split()) for e in chunks)
+        titles = dict.fromkeys(self._chunk_title(n) for n in chunks)
+        first, last = min(numbers), max(numbers)
+        ids = (
+            f"{first}~{last}"
+            if first < last and len(numbers) == last - first + 1
+            else ", ".join(str(n) for n in sorted(numbers))
         )
-        first, last = numbers[0], numbers[-1]
-        ids = str(first) if first == last else f"{first}~{last}"
         return f"[근거 {ids}: {' · '.join(titles)}] 조각 글 생략, recall로 다시 볼 수 있음"
 
     def _recall(self, numbers: list[int]) -> str:
@@ -812,6 +826,7 @@ class Executor:
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
+        direct_search = call.name == "find_evidence" and self.evidence_mode == "direct"
         mode_record = {"mode": self.evidence_mode} if call.name == "find_evidence" else {}
         conditions: dict[str, object] = dict(args)
         key = None
@@ -826,18 +841,28 @@ class Executor:
             previous = self._previous_calls.get(key)
             if previous is not None:
                 self.steps.append(
-                    dict(tool=call.name, conditions=normalized, repeated=True, seconds=0, **mode_record)
+                    dict(
+                        tool=call.name,
+                        conditions=normalized,
+                        repeated=True,
+                        seconds=0,
+                        **mode_record,
+                        **({"numbers": []} if direct_search else {}),
+                    )
                 )
-                return _repeat_result(previous)
+                text = _repeat_result(previous)
+                return f"{text}\n{NO_NEW_CHUNKS}" if direct_search else text
         first_number = len(self.ledger.numbers) + 1
+        search_numbers: tuple[int, ...] | None = None
         shared: dict[str, Any] = dict(
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
         if call.name == "find_evidence":
             searched = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
-            text = self._evidence(searched, full=self.evidence_mode == "direct")
-            if self.evidence_mode == "direct":
-                self.search_summary = self._search_summary(searched.evidence)
+            text = self._evidence(searched, first_new_chunk=first_number if direct_search else None)
+            if direct_search:
+                search_numbers = searched.evidence
+                self.search_summary = self._search_summary(search_numbers, first_number)
         elif call.name == "recall":
             text = self._recall(args["numbers"])
         elif call.name == "explore":
@@ -942,7 +967,9 @@ class Executor:
         self.check_cancel()
         evidence_count = len(self.ledger.numbers)
         if key is not None:
-            self._previous_calls[key] = range(first_number, evidence_count + 1)
+            self._previous_calls[key] = (
+                search_numbers if search_numbers is not None else range(first_number, evidence_count + 1)
+            )
         self.steps.append(
             dict(
                 tool=call.name,

@@ -64,7 +64,9 @@ def _register_chunks(
         )
         mails.append(mail_id)
     return EvidenceResult(
-        tuple([*versions, *numbers]), register_images(deps, ledger, mails, check_cancel), tuple(notices)
+        tuple(dict.fromkeys([*versions, *numbers])),
+        register_images(deps, ledger, mails, check_cancel),
+        tuple(notices),
     )
 
 

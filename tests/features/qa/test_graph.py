@@ -582,7 +582,10 @@ def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
         tool("find_evidence", query="third"),
         tool("recall", numbers=[1]),
         tool("submit_answer", answer="", not_found=["other"]),
-        outcomes=[outcome] * 3,
+        outcomes=[
+            replace(outcome, candidates=(replace(outcome.candidates[0], text=f"{BODY} {n}"),))
+            for n in range(3)
+        ],
     )
     result = run("When?", deps=deps, evidence_mode="direct")
     assert result.main_calls == 5 and result.research_count == 0
@@ -603,12 +606,50 @@ def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
         )
         assert isinstance(call[1][0], SystemMessage)
         assert "recall" in call[1][0].text
+    prompt = calls[0][1][0].text
+    assert "먼저 질문의 답이 있는지 읽는다" in prompt
+    assert "같은 뜻이면 그 조각이 근거다" in prompt
+    assert "답이 있으면 더 찾지 말고 submit_answer" in prompt
+    assert "같은 뜻의 검색어로 다시 찾지 않는다" in prompt
     before_recall = [message.text for message in calls[3][1] if isinstance(message, ToolMessage)]
     assert before_recall[0].endswith("[근거 1: 납품 일정 1] 조각 글 생략, recall로 다시 볼 수 있음")
     assert BODY not in before_recall[0]
     assert all(BODY in text for text in before_recall[1:])
     assert BODY in calls[4][1][-1].text
     assert "qa_evidence" not in [call[0] for call in deps.llm.calls]
+
+
+def test_direct_reuses_chunk_numbers_across_mixed_and_redundant_searches():
+    outcome = setup().search.outcomes[0]
+    first = replace(outcome.candidates[0], text="The warehouse opens at 6 AM.")
+    second = replace(first, text="Inventory checks happen every Thursday.")
+    deps = setup(
+        tool("find_evidence", query="warehouse"),
+        tool("find_evidence", query="schedule"),
+        tool("find_evidence", query="hours"),
+        tool("recall", numbers=[1]),
+        tool("submit_answer", answer="It opens at 6 AM. [1]", not_found=[]),
+        {"units": [{"n": 1, "supported": True}]},
+        outcomes=[
+            replace(outcome, candidates=(first,)),
+            replace(outcome, candidates=(second, first)),
+            replace(outcome, candidates=(first, second)),
+        ],
+    )
+
+    result = run("When does the warehouse open?", deps=deps, evidence_mode="direct")
+
+    steps = result.process["steps"]
+    assert [step["numbers"] for step in steps[:4]] == [[1, 1], [2, 2], [], []]
+    assert [entry["n"] for entry in result.process["ledger"]] == [1, 2]
+    assert result.answer.outcome == "answered"
+    messages = [call[1][-1].text for call in deps.llm.calls if call[0] == "qa_main"]
+    assert "[1] 앞에서 본 조각: 납품 일정 1" in messages[2]
+    assert first.text not in messages[2] and second.text in messages[2]
+    assert "[2] 앞에서 본 조각: 납품 일정 1" in messages[3]
+    assert first.text not in messages[3] and second.text not in messages[3]
+    assert messages[3].endswith("새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요")
+    assert first.text in messages[4]
 
 
 def test_grader_exposes_the_original_main_tools_only():
