@@ -50,7 +50,7 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
       const args = event.args ?? {}
       const core = Object.entries(args).filter(([, v]) => typeof v === 'string' || typeof v === 'number').map(([k, v]) => `${k}: ${String(v)}`).join(' · ')
       const summary = Object.entries(end?.summary ?? {}).map(([k, n]) => `${SUMMARY[k] ?? k} ${n}${k.includes('research') ? '회' : k.includes('mail') ? '통' : '개'}`).join(' · ')
-      rows.push({ key: event.seq, content: <Tool toolPart={{ type: `${TOOLS[event.name ?? ''] ?? event.name}${event.forced ? ' · 자동' : ''}${end?.repeated ? ' · 같은 조건 재호출' : ''}${core ? ` · ${core}` : ''}${end ? ` · ${summary} · ${(end.seconds ?? 0).toFixed(1)}초` : ' · 실행 중'}`, state: !end ? 'input-streaming' : end.status === 'ok' || end.status === 'done' ? 'output-available' : 'output-error', input: args }} /> })
+      rows.push({ key: event.seq, content: <Tool toolPart={{ type: `${TOOLS[event.name ?? ''] ?? event.name}${event.forced ? ' · 자동' : ''}${end?.repeated ? ' · 같은 조건 재호출' : ''}${core ? ` · ${core}` : ''}${end ? ` · ${summary} · ${(end.seconds ?? 0).toFixed(1)}초` : ''}`, state: !end ? 'input-streaming' : end.status === 'ok' || end.status === 'done' ? 'output-available' : 'output-error', input: args }} /> })
     }
     if ((event.type === 'draft' || event.type === 'draft_delta') && !attempts.has(event.attempt ?? 1)) {
       const attempt = event.attempt ?? 1
@@ -58,7 +58,8 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
       const full = events.find(e => e.type === 'draft' && e.attempt === attempt)
       let text = ''
       for (const delta of events.filter(e => e.type === 'draft_delta' && e.attempt === attempt)) text = delta.reset ? delta.text ?? '' : text + (delta.text ?? '')
-      rows.push({ key: event.seq, content: <Draft attempt={attempt} text={full?.text ?? text} /> })
+      // 번호는 메인 호출 번호가 아니라 이 턴에서 몇 번째 초안인지다.
+      rows.push({ key: event.seq, content: <Draft attempt={attempts.size} text={full?.text ?? text} /> })
     }
     if (event.type === 'draft' && event.outcome && !['accepted', 'final'].includes(event.outcome)) {
       const detail = event.outcome === 'unsourced' && typeof event.unsourced_count === 'number'

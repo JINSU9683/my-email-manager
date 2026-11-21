@@ -688,6 +688,22 @@ def test_409_notice_keeps_question(screen):
     s.expect(field).to_have_value("경합 질문")
 
 
+def test_draft_numbered_by_order_and_running_tool_label_once(screen):
+    s = screen
+    submit(s, finish=False)
+    s.event(dict(type="tool_start", id="t1", name="count_mails", args={}, forced=False))
+    row = s.page.locator(".qa-process").get_by_text("메일 개수 조회", exact=False).first
+    s.expect(row).to_be_visible()
+    # 상태 글은 도구 배지(와 회전 아이콘의 화면 읽기 이름)에만 있고, 이름 줄에는 겹쳐 쓰지 않는다.
+    s.expect(row).not_to_contain_text("실행 중")
+    s.event(dict(type="tool_end", id="t1", status="done", seconds=0.1, repeated=False, summary={"count": 2}))
+    # 첫 메인 호출이 도구를 불렀으므로 첫 초안은 메인 호출 2번째에서 나온다.
+    s.event(dict(type="draft", attempt=2, text="합성 초안", outcome="unsourced", unsourced_count=1))
+    s.expect(s.page.locator(".qa-process")).to_contain_text("근거 확인 전 초안 1")
+    s.expect(s.page.locator(".qa-process")).not_to_contain_text("근거 확인 전 초안 2")
+    s.release.set()
+
+
 def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s = screen
     submit(s, finish=False)
