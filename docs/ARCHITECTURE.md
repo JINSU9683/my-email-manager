@@ -15,7 +15,7 @@ Last Updated: 2026-11-16
 > [문서 관리 정책](documentation-policy.md)
 > [시각적 개요서](../overview/index.html)
 
-> **현재 상태: P0·P1·P2 구현 완료, P3 첫 묶음(적재 단계 구조화: 문서 계보, 스레드 카드, 스레드 계층 색인, 카드 우선 질의, 인용 조각 색인) 구현 완료, 마무리(T19) 중. 다음은 P3 개선 단계.** 지금 있는 코드는 패키지 구조(`src/mailmgr`), 127.0.0.1 전용 웹 서버(Host·Origin 검사), React 화면(`web/`), 모듈 경계 검사 설정, 공용 핵심(`core/store`, `core/jobs`, `core/events`, `core/llm`, `core/outlook`, `core/embedding`, `core/markdown`, `core/config`), 기능 모듈 일곱 개(`features/ingestion`, `triage`, `attachments`, `interpretation`, `search`의 색인·검색, `viewer`, `qa`), 조립 계층(`app/`: 초기 구축 빌드, 정기 실행, 작업 스케줄러 등록, 검색·뷰어·질문·프로필 API)이다. P1은 검색과 메일 뷰어를 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤다. P2는 질문 탭(메인 ReAct 에이전트와 서브 에이전트, 출처 달린 답변, 이어 묻기, 답변 평가)과 사용자 프로필을 만들었고 샘플 기준선을 쟀다. 회사 PC 평가가 남았다. 구현이 진행되면 실제 코드를 기준으로 이 문서를 고친다.
+> **현재 상태: P0·P1·P2 구현 완료, P3 첫 묶음(적재 단계 구조화: 문서 계보, 스레드 카드, 스레드 계층 색인, 카드 우선 질의, 인용 조각 색인) 구현 완료(2026-11-19 병합). P3 개선 단계(스레드 카드 탭·카드 상세, CLI 연결로 질문 탭 전체, 질문 에이전트 규칙 10·11, 평가 분모) 완료(2026-11-21 병합). 회사 PC 확인이 남았다.** 지금 있는 코드는 패키지 구조(`src/mailmgr`), 127.0.0.1 전용 웹 서버(Host·Origin 검사), React 화면(`web/`), 모듈 경계 검사 설정, 공용 핵심(`core/store`, `core/jobs`, `core/events`, `core/llm`, `core/outlook`, `core/embedding`, `core/markdown`, `core/config`), 기능 모듈 일곱 개(`features/ingestion`, `triage`, `attachments`, `interpretation`, `search`의 색인·검색, `viewer`, `qa`), 조립 계층(`app/`: 초기 구축 빌드, 정기 실행, 작업 스케줄러 등록, 검색·뷰어·질문·프로필 API)이다. P1은 검색과 메일 뷰어를 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤다. P2는 질문 탭(메인 ReAct 에이전트와 서브 에이전트, 출처 달린 답변, 이어 묻기, 답변 평가)과 사용자 프로필을 만들었고 샘플 기준선을 쟀다. 회사 PC 평가가 남았다. 구현이 진행되면 실제 코드를 기준으로 이 문서를 고친다.
 
 ## 1. 프로젝트 소개
 
