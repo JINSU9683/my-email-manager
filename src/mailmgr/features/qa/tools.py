@@ -194,6 +194,13 @@ MAIN_TOOLS = (
     ),
     SUBMIT,
 )
+RECALL = _spec(
+    "recall",
+    "근거 번호로 장부에서 원문을 다시 본다",
+    {"numbers": {"type": "array", "minItems": 1, "maxItems": 8, "items": _MAIL}},
+    "numbers",
+)
+DIRECT_TOOLS = (*MAIN_TOOLS[:-1], RECALL, SUBMIT)
 
 
 def _validate(value: Any, schema: dict[str, Any]) -> None:
@@ -225,8 +232,8 @@ def _validate(value: Any, schema: dict[str, Any]) -> None:
             _validate(item, properties[key])
 
 
-def validate_call(call: ToolCall) -> ToolSpec:
-    spec = next((s for s in MAIN_TOOLS if s.name == call.name), None)
+def validate_call(call: ToolCall, specs: Iterable[ToolSpec] = MAIN_TOOLS) -> ToolSpec:
+    spec = next((s for s in specs if s.name == call.name), None)
     if spec is None:
         raise ValueError("invalid_tool")
     _validate(call.args, spec.parameters)
@@ -275,7 +282,7 @@ def _gemma_call(name: str, body: str, allowed: set[str]) -> ToolCall | None:
         if name not in allowed or not isinstance(args, dict):
             return None
         call = ToolCall(id="text-0", name=name, args=args)
-        validate_call(call)
+        validate_call(call, DIRECT_TOOLS)
     except (ValueError, TypeError, OverflowError, RecursionError):
         return None
     return call
@@ -302,7 +309,7 @@ def text_call(text: str, allowed: Iterable[str]) -> ToolCall | None:
             return None
         args = {str(k.arg): ast.literal_eval(k.value) for k in node.keywords}
         call = ToolCall(id="text-0", name=node.func.id, args=args)
-        validate_call(call)
+        validate_call(call, DIRECT_TOOLS)
     except (SyntaxError, ValueError, TypeError, OverflowError, MemoryError, RecursionError):
         return None
     return call
@@ -380,6 +387,8 @@ class Executor:
         self.evidence_mode = evidence_mode
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
+        self.specs = DIRECT_TOOLS if evidence_mode == "direct" else MAIN_TOOLS
+        self.search_summary: str | None = None
         # 메인 그래프가 턴마다 새 실행기를 만든다.
         self._previous_calls: dict[tuple[str, str], range] = {}
         # 마지막 하위 질문 목록 (항목 글, 다 찾았는가). 답 점검이 참고한다.
@@ -601,10 +610,9 @@ class Executor:
         cited = ", ".join(f"[{s}]" for s in dict.fromkeys(sources)) or "없음"
         return bounded(f"[{n}] 계산: {expression} = {result} (입력 근거 {cited})")
 
-    def _evidence(self, result: EvidenceResult, *, full: bool = False) -> str:
-        self.notices.extend(result.notices)
+    def _evidence_lines(self, numbers: Iterable[int]) -> list[str]:
         lines = []
-        for n in result.evidence:
+        for n in numbers:
             e = self.ledger.get(n)
             if e.kind == "query":
                 lines.append(f"조회 조건 [{n}]: {e.label}")
@@ -617,6 +625,11 @@ class Executor:
                     )
                 continue
             lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
+        return lines
+
+    def _evidence(self, result: EvidenceResult, *, full: bool = False) -> str:
+        self.notices.extend(result.notices)
+        lines = self._evidence_lines(result.evidence)
         for n in result.images:
             image = self.ledger.image(n)
             lines.append(f"이미지 {n}: 메일 {image.mail_id} {image.description}")
@@ -625,6 +638,38 @@ class Executor:
         lines.append(f"다시 검색 사용: {self.ledger.research_used}")
         text = "\n".join(lines)
         return f"{DATA_BANNER}\n{text}" if full else bounded(text)
+
+    def _search_summary(self, numbers: tuple[int, ...]) -> str | None:
+        chunks = [self.ledger.get(n) for n in numbers if self.ledger.get(n).kind == "chunk"]
+        if not chunks:
+            return None
+        titles = list(
+            dict.fromkeys(" ".join(str(e.header.get("subject") or "(제목 없음)").split()) for e in chunks)
+        )
+        first, last = numbers[0], numbers[-1]
+        ids = str(first) if first == last else f"{first}~{last}"
+        return f"[근거 {ids}: {' · '.join(titles)}] 조각 글 생략, recall로 다시 볼 수 있음"
+
+    def _recall(self, numbers: list[int]) -> str:
+        known = self.ledger.numbers
+        lines = []
+        for n in dict.fromkeys(numbers):
+            if n not in known:
+                lines.append(f"[{n}] 등록된 근거가 없습니다")
+                continue
+            entry = self.ledger.get(n)
+            if entry.kind == "query":
+                lines.append(f"[{n}] {entry.label}: {entry.count}건")
+                lines.append(json.dumps(entry.conditions, ensure_ascii=False))
+                lines.extend(
+                    json.dumps(row_header(row), ensure_ascii=False)
+                    for row in self.deps.read.rows(entry.mail_ids)
+                )
+            elif entry.kind == "calculation":
+                lines.append(f"[{n}] 계산: {entry.conditions['expression']} = {entry.conditions['result']}")
+            else:
+                lines.extend(self._evidence_lines((n,)))
+        return DATA_BANNER + "\n" + "\n".join(lines)
 
     def _rows(
         self,
@@ -757,9 +802,10 @@ class Executor:
 
     def execute(self, call: ToolCall, *, forced: bool = False) -> str:
         self.check_cancel()
+        self.search_summary = None
         started = self.budget.elapsed
         try:
-            spec = validate_call(call)
+            spec = validate_call(call, self.specs)
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
@@ -787,6 +833,10 @@ class Executor:
         if call.name == "find_evidence":
             result = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
             text = self._evidence(result, full=self.evidence_mode == "direct")
+            if self.evidence_mode == "direct":
+                self.search_summary = self._search_summary(result.evidence)
+        elif call.name == "recall":
+            text = self._recall(args["numbers"])
         elif call.name == "explore":
             text = self._evidence(explore(**args, **shared))
         elif call.name == "list_unreplied":

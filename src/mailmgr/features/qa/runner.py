@@ -257,6 +257,7 @@ class QaRunner:
                 observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
                 summary=summary,
                 summary_upto_seq=summary_upto_seq,
+                evidence_mode=limits.evidence_mode,
             )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
