@@ -215,6 +215,7 @@ def test_evaluation_stop_interrupts_http_429_retry_only_in_parallel(tmp_path, pa
 def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(tmp_path, monkeypatch):
     clock = Clock()
     limiter = clock.limiter()
+    monkeypatch.setattr("mailmgr.app.qa_llm.monotonic", clock.clock)
     monkeypatch.setattr(runner_module, "monotonic", clock.clock)
     monkeypatch.setattr(runner_module, "PROCESS_RATE_LIMITER", limiter)
     a_sent, b_waiting, resume = threading.Event(), threading.Event(), threading.Event()
