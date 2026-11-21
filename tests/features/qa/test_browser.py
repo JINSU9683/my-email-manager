@@ -700,6 +700,10 @@ def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s.expect(s.page.locator(".qa-draft")).to_contain_text("새 조각")
     s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
+    s.event(dict(type="model_start", stage="qa_evidence", call=2))
+    s.expect(s.page.get_by_text("근거 찾기 생각 중", exact=False)).to_be_visible()
+    s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
+    s.event(dict(type="model_end", stage="qa_evidence", call=2, status="ok"))
     s.release.set()
     s.expect(s.page.locator(".qa-answer")).to_be_visible()
 
