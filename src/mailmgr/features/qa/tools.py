@@ -881,6 +881,8 @@ class Executor:
                 conditions=conditions,
                 seconds=round(self.budget.elapsed - started, 3),
                 evidence_count=evidence_count,
+                # 이 호출이 새로 등록한 근거 번호 범위(진단용, 답에 쓰지 않음). 없으면 빈 목록.
+                numbers=[first_number, evidence_count] if first_number <= evidence_count else [],
                 research_count=self.ledger.research_used,
                 **({"forced": True} if forced else {}),
             )

@@ -498,7 +498,7 @@ def build_graph(
             notices=tuple(dict.fromkeys(executor.notices)),
         )
         removed = [
-            dict(text=u.text, reason="unsupported")
+            dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
             for i, u in enumerate(draft.units)
             if i not in state["keep"]
         ]
@@ -508,6 +508,8 @@ def build_graph(
             searched=ledger.searched,
             research_count=ledger.research_used,
             removed=removed,
+            # 확정 답이 인용한 근거 번호(진단용: 어느 도구 결과가 답으로 이어졌는지 센다).
+            cited=sorted({n for i, u in enumerate(draft.units) if i in state["keep"] for n in u.evidence}),
         )
         return {
             "result": RunResult(
