@@ -6,11 +6,11 @@ import { MailViewer } from './viewer.tsx'
 import { SearchView } from './search.tsx'
 import { RulesView } from './rules.tsx'
 import { MailboxView } from './mailbox.tsx'
-import { CardsView } from './cards.tsx'
 import { HealthBadge } from './health.tsx'
 import { QuoteFailuresView } from './quote-failures.tsx'
 
 const AskView = lazy(() => import('./ask.tsx').then(module => ({ default: module.AskView })))
+const CardsView = lazy(() => import('./cards.tsx').then(module => ({ default: module.CardsView })))
 
 // 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
 const TABS = ['메일함', '스레드 카드', '검색', '질문', '판단함', '제외함', '등재 규칙', '파싱 실패', '초기 구축', '설정'] as const
@@ -94,7 +94,7 @@ function HomeApp() {
         {tab === '질문' ? setup?.completed ? <Suspense fallback={<p>질문 화면을 읽고 있습니다.</p>}><AskView /></Suspense> : <p className="muted">초기 구축을 마치면 질문할 수 있습니다.</p> : tab === '메일함' ? setup?.completed ? <MailboxView /> : <p className="muted">초기 구축을 마치면 메일함을 볼 수 있습니다.</p> : tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '스레드 카드' ? (
-          setup?.completed ? <CardsView onOpenMail={openCardMail} /> : <p className="muted">초기 구축을 마치면 스레드 카드를 볼 수 있습니다.</p>
+          setup?.completed ? <Suspense fallback={<p>스레드 카드 화면을 읽고 있습니다.</p>}><CardsView onOpenMail={openCardMail} /></Suspense> : <p className="muted">초기 구축을 마치면 스레드 카드를 볼 수 있습니다.</p>
         ) : tab === '제외함' ? (
           <ExcludedView />
         ) : tab === '등재 규칙' ? <RulesView /> : tab === '파싱 실패' ? setup?.completed ? <QuoteFailuresView /> : <p className="muted">초기 구축을 마치면 파싱 실패를 볼 수 있습니다.</p> : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}

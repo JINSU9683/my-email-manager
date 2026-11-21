@@ -1,4 +1,4 @@
-"""사용자 설정 표는 조립 계층에서만 쓴다."""
+"""조립 계층이 소유하는 사용자 입력과 운영 상태 표."""
 
 from mailmgr.core.store import Migration
 
@@ -181,5 +181,14 @@ ALTER TABLE build_new RENAME TO build;
 ALTER TABLE build_step_new RENAME TO build_step;
 CREATE INDEX build_queue ON build(state,id);
 """,
+    )
+)
+
+APP_MIGRATIONS.append(
+    Migration(
+        "app",
+        8,
+        "CREATE TABLE thread_card_favorite ("
+        "thread_id INTEGER PRIMARY KEY REFERENCES thread(id) ON DELETE CASCADE);",
     )
 )
