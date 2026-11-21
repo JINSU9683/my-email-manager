@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -376,12 +376,14 @@ def list_stages(config: ConfigStore) -> list[StageConfig]:
 
 
 # 답변 평가의 실행 칸에서만 연결을 바꾼다(`--endpoints`). 설정 파일은 그대로 둔다.
-_endpoint_swap: ContextVar[Mapping[str, str] | None] = ContextVar("endpoint_swap", default=None)
+_endpoint_swap: ContextVar[tuple[Mapping[str, str], frozenset[str] | None] | None] = ContextVar(
+    "endpoint_swap", default=None
+)
 
 
 @contextmanager
-def swapped_endpoints(mapping: Mapping[str, str]) -> Iterator[None]:
-    token = _endpoint_swap.set(dict(mapping))
+def swapped_endpoints(mapping: Mapping[str, str], *, stages: Collection[str] | None = None) -> Iterator[None]:
+    token = _endpoint_swap.set((dict(mapping), frozenset(stages) if stages is not None else None))
     try:
         yield
     finally:
@@ -407,8 +409,10 @@ def load_stage(config: ConfigStore, stage: str) -> StageConfig:
         for snapshot in (_MAIL_INTERPRETATION_V9, _MAIL_INTERPRETATION_V10):
             value = _upgrade_fields(config, value, snapshot, {"thinking": False, "response_format": "json"})
     swap = _endpoint_swap.get()
-    if swap and value.endpoint in swap:
-        value = replace(value, endpoint=swap[value.endpoint])
+    if swap is not None:
+        mapping, stages = swap
+        if (stages is None or stage in stages) and value.endpoint in mapping:
+            value = replace(value, endpoint=mapping[value.endpoint])
     return value
 
 

@@ -36,7 +36,7 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
-from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints
+from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints, list_stages
 from mailmgr.core.llm.gateway import _is_local_ollama
 
 SEARCH_WARMUP_WAIT_S = 120
@@ -457,7 +457,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
         return _qa_rejudge(args)
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import build_judge, build_runner, release_qa_models
+    from mailmgr.app.qa import JUDGE_STAGES, build_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -480,12 +480,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
             cleanup.enter_context(RunLock(settings.data_dir))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
-            conn = store.reader()
-            try:
-                questions = evaluation.load_questions(conn, args.qa_file, args.followups)
-            finally:
-                conn.close()
-            endpoints: tuple[str, ...] = ()
+            lanes = None
             if args.endpoints is not None:
                 known = {ep.name: ep for ep in list_endpoints(store.config)}
                 try:
@@ -496,6 +491,30 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 if any(_local_qa_endpoint(known[name]) for name in endpoints):
                     print("평가 연결에 로컬 연결을 포함할 수 없습니다", file=sys.stderr)
                     return 1
+                remote_stages = {
+                    stage.stage: stage.endpoint
+                    for stage in list_stages(store.config)
+                    if stage.stage.startswith("qa_")
+                    and stage.stage not in JUDGE_STAGES
+                    and not _local_qa_endpoint(known[stage.endpoint])
+                }
+                sources = set(remote_stages.values())
+                if not sources:
+                    print(
+                        "질문 단계가 원격 연결을 쓰지 않습니다. "
+                        "동시 실행은 질문 단계(qa_*)를 원격 연결로 설정한 뒤 쓰세요.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if len(sources) > 1:
+                    print("질문 단계가 서로 다른 원격 연결을 사용합니다. 하나로 설정하세요", file=sys.stderr)
+                    return 1
+                lanes = evaluation.AnswerLanes(endpoints, sources.pop(), frozenset(remote_stages))
+            conn = store.reader()
+            try:
+                questions = evaluation.load_questions(conn, args.qa_file, args.followups)
+            finally:
+                conn.close()
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
             runtime_closed = False
@@ -538,7 +557,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 _print_summary(result)
 
             try:
-                with runner.reserve_evaluation(parallel=bool(endpoints)):
+                with runner.reserve_evaluation(parallel=lanes is not None and len(lanes.endpoints) > 1):
                     if args.repeat == 1:
                         result = evaluation.evaluate(
                             questions,
@@ -548,7 +567,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                             resume=args.resume,
                             judge=judge,
                             before_judge=before_judge,
-                            endpoints=endpoints,
+                            lanes=lanes,
                             cancel_running=runner.stop_evaluation,
                         )
                         save_result(result, 1)
@@ -564,7 +583,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                                     seed=args.seed,
                                     report=report,
                                     resume=args.resume,
-                                    endpoints=endpoints,
+                                    lanes=lanes,
                                     cancel_running=runner.stop_evaluation,
                                 )
                             )

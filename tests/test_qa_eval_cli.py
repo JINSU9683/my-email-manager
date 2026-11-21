@@ -350,6 +350,20 @@ def test_endpoints_rejects_multiple_remote_answer_stage_connections(repeat_cli, 
     assert not calls
 
 
+def test_endpoints_rejects_when_answer_stages_have_no_remote_connection(repeat_cli, eval_endpoints, capsys):
+    from mailmgr.core.llm.config import load_stage, save_stage
+
+    invoke, calls, runner = repeat_cli
+    save_stage(runner.config, replace(load_stage(runner.config, "qa_main"), endpoint="ollama"))
+    with pytest.raises(SystemExit) as error:
+        invoke("--endpoints", "second")
+    assert error.value.code == 1
+    assert capsys.readouterr().err.strip() == (
+        "질문 단계가 원격 연결을 쓰지 않습니다. 동시 실행은 질문 단계(qa_*)를 원격 연결로 설정한 뒤 쓰세요."
+    )
+    assert not calls
+
+
 @pytest.fixture
 def repeat_cli(eval_store, monkeypatch):
     from mailmgr.app import qa, search_runtime
