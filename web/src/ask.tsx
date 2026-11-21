@@ -12,6 +12,7 @@ import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from './componen
 import { ChatContainerRoot, ChatContainerContent } from './components/prompt-kit/chat-container'
 import { ScrollButton } from './components/prompt-kit/scroll-button'
 import { PromptInput, PromptInputTextarea, PromptInputActions } from './components/prompt-kit/prompt-input'
+import { MainModelPicker } from './qa-model-picker'
 import { Message, MessageContent } from './components/prompt-kit/message'
 import { Button } from './components/ui/button'
 import { ConversationSidebar } from './qa-sidebar'
@@ -287,7 +288,7 @@ function AskContent() {
             </ChatContainerContent><ScrollButton aria-label="아래로" className="qa-scroll-bottom" /></ChatContainerRoot>
             <div className="qa-input"><label htmlFor="qa-question" className="sr-only">질문 입력</label><PromptInput value={draft} onValueChange={setDraft} onSubmit={() => void submit()} maxHeight={192} isLoading={busy}>
               <PromptInputTextarea id="qa-question" maxLength={2000} placeholder="메일에 대해 물어보세요" />
-              <PromptInputActions className="justify-between px-2 pb-1"><small className="text-muted-foreground tabular-nums">남은 글자 {2000 - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small>{busy ? <Button aria-label="중지" disabled={!running} onClick={() => running && void control(running, 'stop')}>중지</Button> : <Button aria-label="보내기" disabled={loading || !draft.trim()} onClick={() => void submit()}>보내기</Button>}</PromptInputActions>
+              <PromptInputActions className="justify-between gap-2 px-2 pb-1"><div className="flex min-w-0 items-center gap-2"><MainModelPicker disabled={busy} onError={setError} /><small className="text-muted-foreground tabular-nums">남은 글자 {2000 - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small></div>{busy ? <Button aria-label="중지" disabled={!running} onClick={() => running && void control(running, 'stop')}>중지</Button> : <Button aria-label="보내기" disabled={loading || !draft.trim()} onClick={() => void submit()}>보내기</Button>}</PromptInputActions>
             </PromptInput></div>
           </section></ResizablePanel>
           {sourcesOpen && !isMobile && <><ResizableHandle withHandle aria-label="출처 패널 너비 조절" /><ResizablePanel id="sources" defaultSize="45%" minSize="25%">{sourcePanel}</ResizablePanel></>}

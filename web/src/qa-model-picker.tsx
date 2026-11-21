@@ -1,0 +1,56 @@
+import { useEffect, useState } from 'react'
+import { Check, ChevronDown, Cpu } from 'lucide-react'
+import { request } from './http'
+import type { ModelItem } from './llm-settings.tsx'
+import { usePortalContainer } from './components/qa-root'
+import { Button } from './components/ui/button'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from './components/ui/dropdown-menu'
+
+type MainStage = { stage: string; endpoint: string; model: string }
+
+// 입력창에서 메인 에이전트(qa_main)의 연결·모델만 바꾼다. 설정 → 에이전트의 단계 저장과 같은 API다.
+export function MainModelPicker({ disabled, onError }: { disabled: boolean; onError: (message: string) => void }) {
+  const portalContainer = usePortalContainer()
+  const [current, setCurrent] = useState<MainStage | null>(null)
+  const [models, setModels] = useState<ModelItem[]>([])
+  const [saving, setSaving] = useState(false)
+  // 읽기 실패는 질문을 막지 않으므로 경고 대신 고르기만 끈다(단추 이름으로 알린다).
+  useEffect(() => {
+    let cancelled = false
+    void Promise.all([request<{ items: MainStage[] }>('/llm/stages'), request<{ items: ModelItem[] }>('/llm/models')])
+      .then(([stages, list]) => { if (!cancelled) { setCurrent(stages.items.find(s => s.stage === 'qa_main') ?? null); setModels(list.items) } })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
+  const pick = async (item: ModelItem) => {
+    if (current && item.endpoint === current.endpoint && item.model === current.model) return
+    setSaving(true)
+    try {
+      const saved = await request<MainStage>('/llm/stages/qa_main', { endpoint: item.endpoint, model: item.model }, undefined, 'PUT')
+      setCurrent(saved)
+    } catch (e) { onError(e instanceof Error ? e.message : '메인 에이전트 모델을 바꾸지 못했습니다.') } finally { setSaving(false) }
+  }
+  const endpoints = [...new Set(models.map(m => m.endpoint))]
+  const label = current ? `${current.model} · ${current.endpoint}` : '메인 에이전트 모델'
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <Button variant="ghost" size="sm" className="max-w-[60%] text-muted-foreground" disabled={disabled || saving || !current} aria-label={`메인 에이전트 모델: ${label}`} title={disabled ? '실행 중에는 바꿀 수 없습니다' : '다음 질문부터 적용됩니다'}>
+        <Cpu /><span className="truncate">{label}</span><ChevronDown />
+      </Button>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent portalContainer={portalContainer} align="start" className="max-h-80 overflow-y-auto">
+      <DropdownMenuLabel>메인 에이전트 모델 · 다음 질문부터</DropdownMenuLabel>
+      {!models.length && <p className="px-2 py-1.5 text-sm text-muted-foreground">설정 → LLM 연결에서 모델을 추가하세요</p>}
+      {endpoints.map((endpoint, i) => <DropdownMenuGroup key={endpoint}>
+        {i > 0 && <DropdownMenuSeparator />}
+        <DropdownMenuLabel className="text-xs text-muted-foreground">{endpoint}</DropdownMenuLabel>
+        {models.filter(m => m.endpoint === endpoint).map(m => {
+          const selected = current?.endpoint === m.endpoint && current.model === m.model
+          return <DropdownMenuItem key={m.id} onSelect={() => void pick(m)} aria-checked={selected} role="menuitemradio">
+            <Check className={selected ? '' : 'invisible'} /><span className="truncate">{m.model}</span>
+          </DropdownMenuItem>
+        })}
+      </DropdownMenuGroup>)}
+    </DropdownMenuContent>
+  </DropdownMenu>
+}

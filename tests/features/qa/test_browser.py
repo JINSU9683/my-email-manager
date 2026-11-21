@@ -688,6 +688,49 @@ def test_409_notice_keeps_question(screen):
     s.expect(field).to_have_value("경합 질문")
 
 
+def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen):
+    s = screen
+    saved = []
+    stage = {"stage": "qa_main", "endpoint": "ollama", "model": "gemma4:e4b"}
+
+    def stages(route):
+        if route.request.method == "PUT":
+            body = route.request.post_data_json
+            saved.append(body)
+            stage.update(body)
+            return route.fulfill(json=stage)
+        return route.fulfill(
+            json={"items": [stage, {"stage": "qa_verify", "endpoint": "ollama", "model": "gemma4:e4b"}]}
+        )
+
+    s.page.route("**/api/llm/stages", stages)
+    s.page.route("**/api/llm/stages/qa_main", stages)
+    s.page.route(
+        "**/api/llm/models",
+        lambda r: r.fulfill(
+            json={
+                "items": [
+                    {"id": 1, "endpoint": "ollama", "model": "gemma4:e4b", "used_by": []},
+                    {"id": 2, "endpoint": "사내", "model": "합성-모델-1", "used_by": []},
+                ]
+            }
+        ),
+    )
+    s.page.goto(s.origin + "/#ask")
+    picker = s.page.get_by_role("button", name="메인 에이전트 모델: gemma4:e4b · ollama")
+    s.expect(picker).to_be_enabled()
+    picker.click()
+    menu = s.page.locator(".qa-root [role=menu]")
+    s.expect(menu).to_contain_text("사내")
+    s.page.get_by_role("menuitemradio", name="합성-모델-1").click()
+    s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_visible()
+    assert saved == [{"endpoint": "사내", "model": "합성-모델-1"}]
+    submit(s, finish=False)
+    s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_disabled()
+    s.release.set()
+    s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_enabled()
+
+
 def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s = screen
     submit(s, finish=False)
