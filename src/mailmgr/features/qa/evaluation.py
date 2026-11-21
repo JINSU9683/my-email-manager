@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Literal
 
 from mailmgr.core.llm.config import swapped_endpoints
@@ -48,6 +48,33 @@ JUDGE_CONCURRENCY = 4
 """외부 채점에서 동시에 부르는 채점 수. CLI 호출은 한 번에 6~8초가 걸린다. 평소(로컬) 채점은 차례로 한다."""
 
 JUDGE_SWITCH_AFTER = 2
+# 더 넘길 곳이 없는 채점 호출의 다시 시도 간격(초). 다른 프로세스가 GPU를 잠시 쓰는 동안의 실패를 넘긴다.
+JUDGE_RETRY_DELAYS = (10.0, 30.0)
+
+
+def _retry_wait(seconds: float, stopped: Callable[[], bool]) -> None:
+    """채점 다시 시도 전 대기. 중지 요청을 0.5초마다 확인한다."""
+    deadline = monotonic() + seconds
+    while not stopped() and (left := deadline - monotonic()) > 0:
+        sleep(min(0.5, left))
+
+
+def _with_retries[T](call: Callable[[], T | None], stopped: Callable[[], bool]) -> T:
+    for delay in (*JUDGE_RETRY_DELAYS, None):
+        try:
+            verdict = call()
+            if verdict is None:
+                raise ValueError("judge_no_verdict")
+            return verdict
+        except Exception:
+            if delay is None or stopped():
+                raise
+            _retry_wait(delay, stopped)
+            if stopped():
+                raise
+    raise AssertionError("unreachable")
+
+
 """외부 기본 채점이 잇달아 이만큼 실패하면 남은 문항은 처음부터 대체 채점으로 부른다."""
 
 
@@ -73,8 +100,9 @@ class Judges:
 class _Fallback:
     """한 채점 단계 동안의 대체 규칙. 여러 스레드가 함께 부른다."""
 
-    def __init__(self, judges: Judges) -> None:
+    def __init__(self, judges: Judges, stopped: Callable[[], bool] = lambda: False) -> None:
         self.judges = judges
+        self.stopped = stopped
         self.lock = Lock()
         self.failures = 0
         self.switched = False
@@ -106,7 +134,8 @@ class _Fallback:
             use_primary = backup is None or not self.switched
         if use_primary:
             try:
-                verdict = primary()
+                # 대체가 없으면(평소 로컬 채점) 다시 시도한다. 대체가 있으면 대체가 곧 다시 시도다.
+                verdict = _with_retries(primary, self.stopped) if backup is None else primary()
                 if verdict is None:
                     raise ValueError("judge_no_verdict")
             except Exception:
@@ -121,10 +150,7 @@ class _Fallback:
                 return verdict, mode
         if backup is None:  # 기본만 있으면 위에서 예외를 다시 던진다
             raise RuntimeError("judge_failed")
-        verdict = backup()
-        if verdict is None:
-            raise ValueError("judge_no_verdict")
-        return verdict, "backup"
+        return _with_retries(backup, self.stopped), "backup"
 
 
 def _judges(judge: Judge | Judges | None) -> Judges | None:
@@ -818,7 +844,7 @@ def judge_pending_rows(
     기본이 실패한 문항은 대체로 다시 부르며 기본이 잇달아 실패하면 남은 문항은 대체로만 부른다(`_Fallback`).
     """
     judges = _judges(judge)
-    run = _Fallback(judges) if judges else None
+    run = _Fallback(judges, stopped) if judges else None
     batch.settings["judge"] = judges.mode if judges else "local"
     pending = iter(
         [q for q in batch.questions if q.id in batch.rows and batch.rows[q.id]["score"].get("judge_pending")]

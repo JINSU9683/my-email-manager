@@ -108,7 +108,8 @@ def test_plain_judge_without_backup_keeps_calling_it():
     batch = answered([question(q) for q in "abcd"])
     judge = Judge(default=RuntimeError("x"))
     evaluation.judge_pending_rows(batch, judge, concurrency=1)
-    assert len(judge.calls) == 4
+    # 문항마다 처음 + 다시 시도 두 번.
+    assert judge.calls == [f"질문 {q}" for q in "abcd" for _ in range(3)]
     assert all(row["score"]["judge_failed"] for row in batch.rows.values())
 
 
@@ -293,3 +294,55 @@ def test_new_report_lines_keep_expected_strings(tmp_path):
     report = tmp_path / "answers.jsonl"
     evaluation.answer_all([question("a", must=("3 dB",))], lambda q, h: result(), report=report)
     assert json.loads(report.read_text(encoding="utf-8"))["must_contain"] == ["3 dB"]
+
+
+class Flaky:
+    """처음 몇 번은 실패하고 그다음 판정을 내는 가짜 채점."""
+
+    def __init__(self, failures, verdict=True):
+        self.failures, self.verdict, self.calls = failures, verdict, 0
+
+    def __call__(self, question, expected, answer):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError("gpu_busy")
+        return self.verdict
+
+
+def test_local_judge_retries_after_failure_and_uses_later_verdict(no_judge_retry_wait):
+    batch = answered([question("a")])
+    judge = Flaky(failures=2)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(judge), concurrency=1)
+    score = batch.rows["a"]["score"]
+    assert judge.calls == 3 and no_judge_retry_wait == [10.0, 30.0]
+    assert score["judged_correct"] is True and score["judge_failed"] is False
+
+
+def test_local_judge_fails_after_retries_are_exhausted(no_judge_retry_wait):
+    batch = answered([question("a")])
+    judge = Flaky(failures=5)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(judge), concurrency=1)
+    assert judge.calls == 3 and no_judge_retry_wait == [10.0, 30.0]
+    assert batch.rows["a"]["score"]["judge_failed"] is True
+
+
+def test_external_backup_is_retried_but_primary_falls_back_at_once(no_judge_retry_wait):
+    batch = answered([question("a")])
+    primary = Judge({"질문 a": RuntimeError("limit")})
+    backup = Flaky(failures=1)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(primary, backup, "external"), concurrency=1)
+    assert primary.calls == ["질문 a"] and backup.calls == 2 and no_judge_retry_wait == [10.0]
+    assert batch.rows["a"]["score"]["judge_by"] == "backup"
+
+
+def test_judge_retry_stops_waiting_when_stop_requested(monkeypatch):
+    batch = answered([question("a")])
+    judge = Flaky(failures=5)
+    stop = {"now": False}
+
+    def wait(seconds, stopped):
+        stop["now"] = True  # 기다리는 동안 중지 요청이 들어옴
+
+    monkeypatch.setattr(evaluation, "_retry_wait", wait)
+    evaluation.judge_pending_rows(batch, evaluation.Judges(judge), lambda: stop["now"], concurrency=1)
+    assert judge.calls == 1
