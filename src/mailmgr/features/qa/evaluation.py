@@ -577,6 +577,15 @@ class AnswerBatch:
     report: Path | None
 
 
+@dataclass(frozen=True)
+class AnswerLanes:
+    """연결 이름은 실제 실행 칸 수만큼 반복한다."""
+
+    endpoints: tuple[str, ...]
+    source: str
+    stages: frozenset[str]
+
+
 def answer_all(
     questions: Sequence[Question],
     run_once: Callable[[str, Sequence[Turn]], RunResult],
@@ -587,7 +596,7 @@ def answer_all(
     seed: int = 1,
     report: Path | None = None,
     resume: bool = False,
-    endpoints: Sequence[str] = (),
+    lanes: AnswerLanes | None = None,
     cancel_running: Callable[[], None] = lambda: None,
 ) -> AnswerBatch:
     selected = sample_questions(questions, sample, seed)
@@ -605,6 +614,7 @@ def answer_all(
     done = 0
     restored_summary = False
     pending = iter(selected)
+    endpoints = lanes.endpoints if lanes is not None else ()
     cancelled = Event()
     guard = Lock()
 
@@ -614,8 +624,11 @@ def answer_all(
     def work(endpoint: str | None = None) -> None:
         try:
             # ContextVar는 작업 스레드 안에서 설정한다. 문항의 모든 턴은 같은 칸에서 실행한다.
-            mapping = {endpoints[0]: endpoint} if endpoint is not None and endpoint != endpoints[0] else {}
-            with swapped_endpoints(mapping) if endpoint is not None else nullcontext():
+            with (
+                swapped_endpoints({lanes.source: endpoint}, stages=lanes.stages)
+                if lanes is not None and endpoint is not None and endpoint != lanes.source
+                else nullcontext()
+            ):
                 drain(endpoint)
         except BaseException:
             cancelled.set()
@@ -668,7 +681,7 @@ def answer_all(
 
     output = report.open("a" if resume else "w", encoding="utf-8") if report else None
     try:
-        if endpoints:
+        if len(endpoints) > 1:
             with ThreadPoolExecutor(max_workers=len(endpoints), thread_name_prefix="qa-answer") as pool:
                 try:
                     running = {pool.submit(work, endpoint) for endpoint in endpoints}
@@ -682,7 +695,7 @@ def answer_all(
                     cancel_running()
                     raise
         else:
-            work()
+            work(endpoints[0] if endpoints else None)
     finally:
         if output:
             output.close()
@@ -906,7 +919,7 @@ def evaluate(
     resume: bool = False,
     judge: Judge | Judges | None = None,
     before_judge: Callable[[], None] = lambda: None,
-    endpoints: Sequence[str] = (),
+    lanes: AnswerLanes | None = None,
     cancel_running: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     batch = answer_all(
@@ -918,7 +931,7 @@ def evaluate(
         seed=seed,
         report=report,
         resume=resume,
-        endpoints=endpoints,
+        lanes=lanes,
         cancel_running=cancel_running,
     )
     if not stopped():
