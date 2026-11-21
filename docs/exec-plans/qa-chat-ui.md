@@ -86,16 +86,16 @@ last_updated: 2026-11-21
 
 ### U5. 질문 탭 화면 (워커)
 
-- [ ] prompt-kit 컴포넌트를 복사하고 고지를 단다.
-- [ ] 사이드바(날짜 묶음, 실행 중, 이름 바꾸기·삭제, 접기, 테마 전환, 상세 기록 표시), 채팅 열(질문 말풍선, 과정 영역, 확정 답변, 안내·토큰 줄, 복사, 출처 N개), 입력창(자동 높이, Enter·Shift+Enter·한글 조합, 보내기↔중지), 자동 스크롤과 "아래로", 출처 패널(목록·뷰어, 끌어서 너비, Escape), 좁은 화면 서랍.
-- [ ] 과정 영역: 사건으로 줄 그리기, 8줄 넘는 초안 접기, 지난 턴 접기, 옛 턴은 `process.nodes`·`steps`로 대신, 상세 기록이 켜졌을 때만 결과 원문.
-- [ ] SSE 연결과 폴링 대신(끊김 → 1초 폴링, 10초마다 SSE 재시도), 새로 고침·탭 이동 뒤 이어 보기.
-- [ ] 시험: 질문 탭 브라우저 시험을 새 화면에 맞게 다시 쓰고, 설계의 검증 기준을 시험으로 옮긴다.
+- [x] prompt-kit 컴포넌트를 복사하고 고지를 단다.
+- [x] 사이드바(날짜 묶음, 실행 중, 이름 바꾸기·삭제, 접기, 테마 전환, 상세 기록 표시), 채팅 열(질문 말풍선, 과정 영역, 확정 답변, 안내·토큰 줄, 복사, 출처 N개), 입력창(자동 높이, Enter·Shift+Enter·한글 조합, 보내기↔중지), 자동 스크롤과 "아래로", 출처 패널(목록·뷰어, 끌어서 너비, Escape), 좁은 화면 서랍.
+- [x] 과정 영역: 사건으로 줄 그리기, 8줄 넘는 초안 접기, 지난 턴 접기, 옛 턴은 `process.nodes`·`steps`로 대신, 상세 기록이 켜졌을 때만 결과 원문.
+- [x] SSE 연결과 폴링 대신(끊김 → 1초 폴링, 10초마다 SSE 재시도), 새로 고침·탭 이동 뒤 이어 보기.
+- [x] 시험: 질문 탭 브라우저 시험을 새 화면에 맞게 다시 쓰고, 설계의 검증 기준을 시험으로 옮긴다.
 
 ### U6. PWA (워커)
 
-- [ ] `manifest.webmanifest`, 아이콘 192·512(마스크 가능), `index.html` 연결, 정적 응답의 MIME 확인.
-- [ ] 시험: manifest 응답과 형식, Edge 설치 가능 조건(조정자가 브라우저로 확인).
+- [x] `manifest.webmanifest`, 아이콘 192·512(마스크 가능), `index.html` 연결, 정적 응답의 MIME 확인.
+- [x] 시험: manifest 응답과 형식, Edge 설치 가능 조건(조정자가 브라우저로 확인).
 
 ### U7. 검증, 브라우저 확인, 병합, 전달 (조정자)
 
@@ -106,6 +106,7 @@ last_updated: 2026-11-21
 
 ## 진행 기록
 
+- **2026-11-21 U5·U6 병합**(`20533da`, 워커 C 작업 `2b66c66`, codex). prompt-kit 원본 커밋 `5a94966`에서 9개 컴포넌트 복사, 사이드바(`qa-sidebar.tsx`), 과정 영역(`qa-process.tsx`), 채팅 열·출처 패널·입력창(`ask.tsx`), SSE와 폴링 대신, manifest와 아이콘(서버 MIME은 이미 `application/manifest+json`). 워커가 되돌림 건수 표시를 물어 와 조정자가 `draft` 사건에 `unsourced_count`·`missing`을 더했다(`5590639`). 조정자 검토 수정: 모델 대기 줄을 부른 단계 이름으로, 초안 번호를 턴 안 순서로, 도구 이름 줄의 "실행 중" 중복 제거. 검증(조정자, 병합 뒤): 기본·slow·timing pytest, ruff·format·lint-imports·mypy, web lint·typecheck·build, 브라우저 시험 전체 통과. 샘플 사본(`data-v11-browse`)에서 실제 로컬 모델 질문 1개로 SSE 실시간 표시(단계·도구 줄·초안·근거 확인 결과)와 끝난 턴 다시 그리기를 확인했다.
 - **2026-11-21 U2·U3 병합**(`04fdc45`, 워커 A 작업 `c55ac30`·`e10eb30`, codex). 사건 버퍼(`features/qa/events.py`), 그래프·러너의 사건 내기(관찰만, 그래프 결과 불변), 끝날 때 `process.events` 저장과 넘침 규칙, SSE(`/turns/{id}/events`, 동시 4개), 폴링 `?after=`, 이름 바꾸기 API, 게이트웨이 `on_delta`(OpenAI 호환·Claude API 스트리밍, `submit_answer`의 `answer` 점진 해석, 스트리밍 거부 시 일반 전송으로). 워커가 찾은 설계 빈틈(되돌린 초안의 출처 메일을 지워도 대화가 남음)은 턴이 읽은 근거 메일 전체를 `qa_turn_mail`에 저장하고 경합 시 `source_gone`으로 글을 비우게 해 메웠다(설계·SECURITY 갱신 `85e60c4`). 조정자 검토에서 사용자 지정 주소의 OpenAI 호환 연결이 스트리밍 때 사용량을 요청하지 않아 토큰이 0이 되는 결함을 찾아 고치게 했다(`stream_usage=True`, 가짜 서버는 요청할 때만 사용량을 보냄). 검증(조정자, 병합 뒤): 기본 pytest, slow, ruff·format·lint-imports·mypy, 브라우저 시험 모두 통과. 워커: 옵트인 Ollama 스트리밍 시험 1개 통과(도구 호출 한 번에 도착).
 - **2026-11-21 U4 병합**(`54a9e59`, 워커 B 작업 `d35588c`~`b0563a5`, codex). Tailwind 4.3.5·`radix-ui` 1.8.1·react-resizable-panels 4.24.1 등을 lock에 고정, shadcn Radix판 13개 부품(원본 커밋 `45bbf9b`), 기존 CSS를 `legacy` 층으로, preflight 사본은 `.qa-root` 아래로, Neutral 토큰은 원본과 라이트 32·다크 31개 대조. 글꼴은 배포 파일 그대로(Pretendard v1.3.9 2,057,688B, JetBrains Mono v2.304 92,164B, SHA-256은 워커 보고서). `AskView`를 `QaRoot`로 감싸고 테마 전환을 임시로 붙였다. 기존 화면 스크린샷 차이는 검색·설정·초기 구축 0, 메일함 21·뷰어 28픽셀(채널 차 1/255, 둥근 테두리 반올림). 빌드 gzip은 글꼴 빼고 172,590 → 221,735B. 검증(워커): 기본 pytest 2091 통과, 브라우저 68 통과·2 건너뜀, web·ruff·mypy·lint-imports 통과. 조정자가 병합 뒤 web lint·typecheck·build, 기본 pytest, 브라우저 시험을 다시 돌려 통과(픽셀 비교 시험은 기준 이미지가 없어 건너뜀). **선행 결함**: 개발 환경에 playwright가 없어 브라우저 시험이 그동안 건너뛰어졌고, 그사이 생긴 결함 셋(질문 탭 900px에서 상단 막대 넘침, 에이전트 단계 수 6→7, 탭 전환 대기 경쟁)과 낡은 단언 둘을 따로 커밋해 고쳤다. 앞으로 병합 전 검증에 `MAILMGR_TEST_BROWSER=1 uv run --with playwright pytest -k browser`를 넣는다.
 - **2026-11-21 에셋 선택(확인 지점 1)**: U0 보고서(`.superpowers/qa-chat-ui-assets/report.md`, 커밋하지 않음)와 6화면 비교(`preview.html`, 외부 요청 0건을 조정자가 브라우저로 확인)를 보고 사용자가 모두 추천대로 골랐다: 테마 shadcn Neutral(MIT), 본문 Pretendard Variable 전체(OFL, 약 1.96MiB), 코드 JetBrains Mono Regular(OFL, 약 90KiB), 아이콘 lucide-react(ISC), 보완 부품 shadcn Sidebar(sidebar-07 행 메뉴)·Resizable + react-resizable-panels 4.x·HoverCard(MIT). JSON 키별 접기 뷰어는 보류. SUIT는 한글 2,668자뿐이라, Caffeine은 다크 테두리가 약하고 Apache-2.0이라 뺐다.
