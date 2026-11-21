@@ -271,6 +271,7 @@ class QaLlm(Protocol):
         tools: Sequence[ToolSpec] | None = None,
         validate: Callable[[str], object] | None = None,
         time_left: float | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> LlmResult: ...
 
     def input_chars(self, stage: str) -> int: ...

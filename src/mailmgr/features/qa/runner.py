@@ -22,7 +22,9 @@ from mailmgr.core.store import Store
 from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.context import Turn
+from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
+from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import RunResult, run
 from mailmgr.features.qa.ports import Deps, TokenUsage
 from mailmgr.features.qa.settings import load_limits
@@ -44,6 +46,8 @@ class _Execution:
     cancel: Event = field(default_factory=Event)
     stage: str = "prepare"
     thread: Thread | None = None
+    events: EventBuffer = field(default_factory=EventBuffer)
+    ledger: Ledger | None = None
     # 이 실행의 LLM 누적을 읽는 함수와 시작 시점 기준값. 같은 LLM 객체를 여러 실행이 써도 차이만 센다.
     usage: Callable[[], TokenUsage] | None = None
     baseline: TokenUsage = field(default_factory=TokenUsage)
@@ -167,6 +171,8 @@ class QaRunner:
         self._check(execution)
         with self.lock:
             execution.stage = node
+            if node != "done":
+                execution.events.emit(dict(type="stage", node=node))
         self.activity()
 
     def _timeout(self, execution: _Execution) -> None:
@@ -180,6 +186,7 @@ class QaRunner:
             try:
                 with store.batch() as conn:
                     persistence.fail_turn(conn, execution.turn_id, "timeout", tokens=execution.tokens())
+                    self._save_events(conn, execution, "failed", "timeout")
             finally:
                 store.close()
 
@@ -246,6 +253,8 @@ class QaRunner:
                 check_cancel=lambda: self._check(execution),
                 progress=lambda node: self._progress(execution, node),
                 trace=detail,
+                event=execution.events.emit,
+                observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
                 summary=summary,
                 summary_upto_seq=summary_upto_seq,
             )
@@ -289,20 +298,26 @@ class QaRunner:
             with self.lock:
                 self._check(execution)
                 with store.batch() as conn:
-                    saved = persistence.finish_turn(
-                        conn,
-                        tid,
-                        result.answer,
-                        process=result.process,
-                        main_calls=result.main_calls,
-                        llm_calls=result.llm_calls,
-                        research_count=result.research_count,
-                        tokens=result.tokens,
-                    )
-                    if saved:
-                        persistence.save_summary(
-                            conn, turn["conversation_id"], result.summary, result.summary_upto_seq
+                    sources = execution.ledger.mail_ids if execution.ledger is not None else ()
+                    if not persistence.save_observed_sources(conn, tid, sources):
+                        persistence.fail_turn(conn, tid, "source_gone", tokens=execution.tokens())
+                        self._save_events(conn, execution, "failed", "source_gone")
+                    else:
+                        saved = persistence.finish_turn(
+                            conn,
+                            tid,
+                            result.answer,
+                            process={**result.process, **execution.events.snapshot()},
+                            main_calls=result.main_calls,
+                            llm_calls=result.llm_calls,
+                            research_count=result.research_count,
+                            tokens=result.tokens,
                         )
+                        if saved:
+                            persistence.save_summary(
+                                conn, turn["conversation_id"], result.summary, result.summary_upto_seq
+                            )
+                            self._save_events(conn, execution, "done", process=result.process)
         except InterruptedError:
             pass
         except Exception as exc:
@@ -313,8 +328,18 @@ class QaRunner:
                     "source_gone" if isinstance(exc, SourceGone) else error_code(exc),
                     tokens=execution.tokens(),
                 )
+                self._save_events(
+                    conn,
+                    execution,
+                    "failed",
+                    "source_gone" if isinstance(exc, SourceGone) else error_code(exc),
+                )
         finally:
             try:
+                with self.lock, store.batch() as conn:
+                    turn = persistence.get_turn(conn, tid)
+                    if turn is not None and turn["status"] != "running" and not execution.events.finished:
+                        self._save_events(conn, execution, turn["status"], turn.get("error"))
                 if execution.usage is not None:
                     # 중지·시간 초과 뒤에 끝난 호출의 토큰까지 끝난 턴에 맞춘다.
                     with store.batch() as conn:
@@ -375,6 +400,35 @@ class QaRunner:
                 if not reserved and self._active is execution:
                     self._active = None
 
+    def _save_events(
+        self,
+        conn: Any,
+        execution: _Execution,
+        status: str,
+        error: str | None = None,
+        *,
+        process: dict[str, Any] | None = None,
+    ) -> None:
+        missing_sources = False
+        if execution.turn_id is not None:
+            sources = execution.ledger.mail_ids if execution.ledger is not None else ()
+            if not persistence.save_observed_sources(conn, execution.turn_id, sources):
+                missing_sources = True
+                status, error = "failed", "source_gone"
+                persistence.invalidate_source(conn, execution.turn_id)
+                execution.events.redact()
+                if process is not None:
+                    process = {**process, "removed": []}
+        execution.events.end(status, error)
+        if execution.turn_id is not None:
+            if process is None:
+                turn = persistence.get_turn(conn, execution.turn_id)
+                process = turn["process"] if turn else {}
+            if missing_sources:
+                process = {**process, "removed": []}
+                execution.events.redact()
+            persistence.save_process(conn, execution.turn_id, {**process, **execution.events.snapshot()})
+
     def status(self, turn_id: int) -> dict[str, Any] | None:
         self.activity()
         store = self._store()
@@ -395,11 +449,16 @@ class QaRunner:
                     stage=current.stage,
                     elapsed_s=monotonic() - current.started,
                     tokens=current.tokens().as_dict(),
+                    **current.events.snapshot(),
                 )
             else:
                 started = datetime.fromisoformat(turn["started_at"])
                 finished = datetime.fromisoformat(turn["finished_at"]) if turn["finished_at"] else started
                 turn.update(stage=turn["status"], elapsed_s=max(0.0, (finished - started).total_seconds()))
+        if "events" not in turn:
+            turn.update(
+                events=turn["process"].get("events", []), truncated=turn["process"].get("truncated", False)
+            )
         return turn
 
     def stop(self, turn_id: int) -> bool:
@@ -412,7 +471,10 @@ class QaRunner:
             store = self._store()
             try:
                 with store.batch() as conn:
-                    return persistence.stop_turn(conn, turn_id, tokens=tokens)
+                    stopped = persistence.stop_turn(conn, turn_id, tokens=tokens)
+                    if stopped and current is not None and current.turn_id == turn_id:
+                        self._save_events(conn, current, "stopped")
+                    return stopped
             finally:
                 store.close()
 

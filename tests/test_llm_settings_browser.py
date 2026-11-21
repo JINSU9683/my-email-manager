@@ -112,10 +112,10 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_role("tab", name="LLM 단계", exact=True).click()
             stages = page.request.get(f"http://127.0.0.1:{port}/api/llm/stages").json()["items"]
             agents = [s for s in stages if s["group"] == "agent"]
-            assert len(agents) == 6 and all(s["tool_mode"] == "native" for s in agents)
+            assert len(agents) == 7 and all(s["tool_mode"] == "native" for s in agents)
             options = page.get_by_label("단계 선택").locator("option")
-            assert not any(
-                value.startswith("qa_") for value in options.evaluate_all("els => els.map(e => e.value)")
+            assert {s["stage"] for s in agents}.isdisjoint(
+                options.evaluate_all("els => els.map(e => e.value)")
             )
             page.get_by_role("button", name="ollama 수정", exact=True).click()
             key = page.get_by_label("API 키", exact=True)
@@ -128,10 +128,8 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_text("모델 2개 중 2개 시험 성공", exact=False).wait_for()
             results = page.get_by_role("list", name="모델별 시험 결과")
             expect(results.get_by_text("tiny-fake", exact=True)).to_be_visible()
-            assert (
-                page.request.get(f"http://127.0.0.1:{port}/api/llm/endpoints").json()["items"][0]["base_url"]
-                == "http://127.0.0.1:11434"
-            )
+            endpoints = page.request.get(f"http://127.0.0.1:{port}/api/llm/endpoints").json()["items"]
+            assert next(e for e in endpoints if e["name"] == "ollama")["base_url"] == "http://127.0.0.1:11434"
             page.get_by_label("단계 선택").select_option("image_summary")
             expect(page.get_by_text("프롬프트 파일:", exact=False)).to_contain_text("image_summary.md")
             expect(
