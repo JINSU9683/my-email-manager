@@ -124,7 +124,11 @@ def test_qa_theme_portal_fonts_and_network(design_screen):
     page.add_init_script("""{
       const original = window.matchMedia.bind(window);
       window.themeMediaCalls = 0;
-      window.matchMedia = query => { window.themeMediaCalls++; return original(query) };
+      // The chat sidebar also observes viewport width; count only theme subscriptions.
+      window.matchMedia = query => {
+        if (query.includes('prefers-color-scheme')) window.themeMediaCalls++;
+        return original(query);
+      };
     }""")
     page.emulate_media(color_scheme="light")
     page.goto(origin + "/#ask")
