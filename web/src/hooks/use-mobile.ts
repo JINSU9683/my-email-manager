@@ -2,7 +2,8 @@
 // Commit: 45bbf9ba23c9c0f63d38887947e5fb06f59c7da3 (MIT).
 import * as React from "react"
 
-const MOBILE_BREAKPOINT = 768
+// QA drawers follow the accepted 900px breakpoint.
+const MOBILE_BREAKPOINT = 900
 
 export function useIsMobile() {
   const [isMobile, setIsMobile] = React.useState<boolean | undefined>(undefined)

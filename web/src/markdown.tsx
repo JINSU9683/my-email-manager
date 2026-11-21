@@ -1,3 +1,4 @@
+import { Source } from './components/prompt-kit/source'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -8,20 +9,24 @@ const mailImage = (url: string) => /^\/api\/mails\/(\d+)\/images\/[a-f0-9]{64}$/
 
 type Props = {
   text: string
+  citationPreview?: (number: number, seq?: number) => { title: string; sender: string; description: string }
   selected?: number
   imageMailIds: number[]
   onCitation: (number: number, seq?: number) => void
   onImage: (url: string, alt: string, mailId: number) => void
 }
 
-export function AnswerMarkdown({ text, selected, imageMailIds, onCitation, onImage }: Props) {
+export function AnswerMarkdown({ text, selected, citationPreview, imageMailIds, onCitation, onImage }: Props) {
   const allowedImage = (url: string) => { const match = mailImage(url); return !!match && imageMailIds.includes(Number(match[1])) }
   return <div className="qa-answer"><Markdown remarkPlugins={[remarkGfm]} allowedElements={ELEMENTS} unwrapDisallowed skipHtml
     urlTransform={url => CITE.test(url) || allowedImage(url) ? url : ''}
     components={{
       a: ({ href, children }) => {
         const match = CITE.exec(href ?? '')
-        return match ? <button type="button" className={`qa-cite${selected === Number(match[1]) ? ' selected' : ''}`} aria-label={`출처 ${match[1]} 열기`} aria-pressed={selected === Number(match[1])} onClick={() => onCitation(Number(match[1]), match[2] === undefined ? undefined : Number(match[2]))}>{children}</button> : <>{children}</>
+        if (!match) return <>{children}</>
+        const number = Number(match[1]), seq = match[2] === undefined ? undefined : Number(match[2])
+        const preview = citationPreview?.(number, seq) ?? { title: `출처 ${number}`, sender: '', description: '' }
+        return <Source number={number} {...preview} selected={selected === number} onClick={() => onCitation(number, seq)}>{children}</Source>
       },
       img: ({ src, alt }) => {
         const match = typeof src === 'string' && allowedImage(src) ? mailImage(src) : null
