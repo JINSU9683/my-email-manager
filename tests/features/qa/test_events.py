@@ -78,7 +78,8 @@ def test_forced_search_coverage_repeated_and_verify_removed_events():
         tool("submit_answer", answer="합성 사실입니다. [1]", not_found=["missing"]),
         {"units": [{"n": 1, "supported": False}]},
     )
-    run("date?", deps=deps, event=events.append)
+    # 마지막 메인 호출에서 제출해 기존 관문과 근거 확인 사건을 함께 확인한다.
+    run("date?", deps=deps, event=events.append, budget=Budget(max_calls=5))
     assert [e["outcome"] for e in events if e["type"] == "draft"] == ["forced_search", "coverage", "accepted"]
     drafts = {e["outcome"]: e for e in events if e["type"] == "draft"}
     assert drafts["coverage"]["missing"] == ["missing"]

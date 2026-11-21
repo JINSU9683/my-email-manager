@@ -14,18 +14,20 @@ from mailmgr.core.llm.tools import ToolCall, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
 from mailmgr.features.qa.coverage import (
     COVERAGE_MIN_S,
+    MAX_LISTED,
+    PART_CHARS,
     coverage_correction,
     previous_submission,
     uncovered_parts,
 )
-from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
+from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, kept_markdown, parse_draft
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
 from mailmgr.features.qa.reader import row_header
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
-from mailmgr.features.qa.verify import verify
+from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
 EVIDENCE_TOOLS = frozenset(
     spec.name for spec in MAIN_TOOLS if spec.name not in {"plan", "calculate", "submit_answer"}
@@ -34,6 +36,11 @@ FORCED_SEARCH_NOTICE = (
     "근거를 찾지 않고 답을 냈습니다. 아래는 질문 글로 찾은 근거입니다. "
     "근거를 읽고 답에 근거 번호를 붙여 submit_answer로 다시 내세요. "
     "더 필요하면 도구를 부르세요. 정말 메일에 없으면 다시 모른다고 내도 됩니다."
+)
+VERIFY_REASON = "인용한 근거만으로 이 문장 전체가 받쳐지지 않았습니다"
+VERIFY_GUIDANCE = (
+    "문장마다 그 내용이 실린 근거 번호를 모두 붙이세요(같은 메일의 다른 근거 번호도 됩니다). "
+    "근거가 모자라면 더 찾고, 찾을 수 없는 부분은 빼거나 not_found에 넣어 submit_answer로 다시 내세요."
 )
 
 
@@ -51,17 +58,27 @@ class RunResult:
     tokens: TokenUsage = field(default_factory=TokenUsage)
 
 
+@dataclass(frozen=True)
+class _Verified:
+    draft: Draft
+    keep: tuple[int, ...]
+    not_found: tuple[str, ...]
+    numbers: frozenset[int]
+
+
 class _State(TypedDict):
     messages: list[BaseMessage]
     pending: tuple[ToolCall, ...]
     draft: Draft | None
+    draft_text: str
     not_found: tuple[str, ...]
     rejected: bool
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
     forced_search_attempted: bool
     final: bool
-    keep: tuple[int, ...]
+    retry_from: _Verified | None
+    verified: _Verified | None
     result: RunResult | None
 
 
@@ -168,6 +185,33 @@ def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
     )
 
 
+def _evidence_correction(
+    removed: Sequence[Unit], missing: Sequence[str], answer: str, not_found: Sequence[str]
+) -> str:
+    lines = ["근거 확인에서 아래 단위를 뺐습니다."]
+    for unit in removed:
+        numbers = ", ".join(f"[{n}]" for n in unit.evidence)
+        lines.append(f"- {unit.text[:PART_CHARS]} ({numbers}): {VERIFY_REASON}")
+    if missing:
+        lines.append("질문에서 빠진 항목:")
+        lines.extend(f"- {part[:PART_CHARS]}" for part in missing[:MAX_LISTED])
+    lines.append(previous_submission(answer or "없음", not_found))
+    lines.append(VERIFY_GUIDANCE)
+    return "\n".join(lines)
+
+
+def _after_agent(state: Mapping[str, Any]) -> str:
+    if state.get("verified") is not None:
+        return "compose"
+    if state.get("draft") is not None:
+        return "verify"
+    return "finalize" if state.get("final") else "tools"
+
+
+def _after_verify(state: Mapping[str, Any]) -> str:
+    return "compose" if state.get("verified") is not None else "agent"
+
+
 def build_graph(
     question: str,
     history: Sequence[Turn] = (),
@@ -239,6 +283,31 @@ def build_graph(
         trace(dict(**event, result=text))
         return text
 
+    def check_coverage(answer: str, not_found: tuple[str, ...], *, after_verify: bool = False) -> list[str]:
+        started = budget.elapsed
+        missing = uncovered_parts(
+            question,
+            answer,
+            not_found,
+            llm=observed,
+            budget=budget,
+            check_cancel=guard,
+            plan=[text for text, _ in executor.plan],
+        )
+        sent_back = bool(missing) and (not after_verify or can_send_back(False))
+        executor.steps.append(
+            dict(
+                tool="check_coverage",
+                uncovered=None if missing is None else len(missing),
+                sent_back=sent_back,
+                seconds=round(budget.elapsed - started, 3),
+            )
+        )
+        trace(
+            dict(kind="tool", name="check_coverage", args={}, result=json.dumps(missing, ensure_ascii=False))
+        )
+        return missing if sent_back and missing else []
+
     def prepare(state: _State) -> dict[str, Any]:
         nonlocal saved_summary, saved_seq
         guard()
@@ -279,6 +348,7 @@ def build_graph(
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
         guard()
+        retry_from = state.get("retry_from")
         attempt = observed.main_calls + 1
 
         def draft_event(text: str, outcome: str, **detail: Any) -> None:
@@ -306,15 +376,23 @@ def build_graph(
                 )
             )
         if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
+            if retry_from is not None:
+                return {"verified": retry_from}
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         try:
             result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
-        except TimeoutError:
-            guard()
-            if budget.time_left() > 0 or final:
-                raise
-            return {"final": final, "pending": (), "messages": messages}
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if retry_from is not None:
+                guard()
+                return {"verified": retry_from}
+            if isinstance(exc, TimeoutError):
+                guard()
+                if budget.time_left() <= 0 and not final:
+                    return {"final": final, "pending": (), "messages": messages}
+            raise
         guard()
         pending = result.tool_calls if result.status == "done" else ()
         if result.status == "done" and not pending:
@@ -327,7 +405,7 @@ def build_graph(
             try:
                 validate_call(pending[0])
                 draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
-                if draft.unsourced and not state["rejected"] and not final:
+                if draft.unsourced and not state["rejected"] and not final and retry_from is None:
                     draft_event(pending[0].args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
                     return {
                         "messages": [
@@ -345,7 +423,8 @@ def build_graph(
             not_found = tuple(args["not_found"])
             forced_search_attempted = state["forced_search_attempted"]
             if (
-                not forced_search_attempted
+                retry_from is None
+                and not forced_search_attempted
                 and can_send_back(final)
                 and not any(
                     step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") for step in executor.steps
@@ -365,34 +444,8 @@ def build_graph(
                         "forced_search_attempted": True,
                     }
             # 자동 검색이 실패한 경우에도 다시 낼 호출·시간을 확인한 뒤 점검한다.
-            if not state["checked"] and can_send_back(final):
-                started = budget.elapsed
-                missing = uncovered_parts(
-                    question,
-                    args["answer"],
-                    not_found,
-                    llm=observed,
-                    budget=budget,
-                    check_cancel=guard,
-                    plan=[text for text, _ in executor.plan],
-                )
-                sent_back = bool(missing)
-                executor.steps.append(
-                    dict(
-                        tool="check_coverage",
-                        uncovered=None if missing is None else len(missing),
-                        sent_back=sent_back,
-                        seconds=round(budget.elapsed - started, 3),
-                    )
-                )
-                trace(
-                    dict(
-                        kind="tool",
-                        name="check_coverage",
-                        args={},
-                        result=json.dumps(missing, ensure_ascii=False),
-                    )
-                )
+            if retry_from is None and not state["checked"] and can_send_back(final):
+                missing = check_coverage(args["answer"], not_found)
                 if missing:
                     draft_event(args["answer"], "coverage", missing=list(missing))
                     return {
@@ -408,7 +461,9 @@ def build_graph(
             trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
             return {
                 "draft": accepted,
+                "draft_text": args["answer"],
                 "not_found": not_found,
+                "messages": messages,
                 "pending": (),
                 "final": final,
                 "checked": True,
@@ -419,6 +474,8 @@ def build_graph(
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
+            if retry_from is not None:
+                return {"verified": retry_from}
             return {
                 "messages": [
                     *messages,
@@ -441,6 +498,8 @@ def build_graph(
     def agent(state: _State) -> dict[str, Any]:
         guard()
         if not budget.take_call():
+            if (first := state.get("retry_from")) is not None:
+                return {"verified": first}
             return {"final": True, "pending": ()}
         return response(state, final=False)
 
@@ -475,32 +534,74 @@ def build_graph(
 
     def check_evidence(state: _State) -> dict[str, Any]:
         guard()
+        started = budget.elapsed
         draft = state["draft"] or parse_draft("", known=ledger.numbers)
-        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard)
+        first = state.get("retry_from")
+        prior: dict[VerificationKey, bool] | None = None
+        if first is not None:
+            prior = {}
+            kept_before = set(first.keep)
+            for i, unit in enumerate(first.draft.units):
+                key = verification_key(unit)
+                prior[key] = prior.get(key, True) and i in kept_before
+        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard, prior=prior)
         guard()
-        removed = [
-            dict(text=u.text, reason="unsupported") for i, u in enumerate(draft.units) if i not in kept
-        ]
+        current = _Verified(draft, kept, state["not_found"], ledger.numbers)
+        kept_indices = set(kept)
+        unsupported = [u for i, u in enumerate(draft.units) if i not in kept_indices]
+        removed = [dict(text=u.text, reason="unsupported") for u in unsupported]
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
+        seconds = round(budget.elapsed - started, 3)
         emit(dict(type="verify", kept=len(kept), removed=removed))
-        return {"draft": draft, "keep": kept}
+        missing: list[str] = []
+        answer = ""
+        sent_back = False
+        if unsupported and first is None and can_send_back(state["final"]):
+            if kept:
+                answer = kept_markdown(draft, kept)
+                missing = check_coverage(answer, current.not_found, after_verify=True)
+                guard()
+            sent_back = not kept or bool(missing)
+        if unsupported or first is not None:
+            executor.steps.append(
+                dict(tool="check_evidence", removed=len(unsupported), sent_back=sent_back, seconds=seconds)
+            )
+        if sent_back:
+            emit(
+                dict(
+                    type="draft",
+                    attempt=observed.main_calls,
+                    text=state["draft_text"],
+                    outcome="verify",
+                    removed_count=len(unsupported),
+                )
+            )
+            correction = _evidence_correction(unsupported, missing, answer, current.not_found)
+            return {
+                "draft": None,
+                "messages": [*state["messages"], HumanMessage(correction)],
+                "retry_from": current,
+            }
+        return {"verified": first if first is not None and len(kept) < len(first.keep) else current}
 
     def compose_answer(state: _State) -> dict[str, Any]:
         guard()
-        draft = state["draft"]
-        if draft is None:
-            raise RuntimeError("missing_draft")
+        verified = state["verified"]
+        if verified is None:
+            raise RuntimeError("missing_verification")
+        draft = verified.draft
+        kept = set(verified.keep)
         answer = compose(
             draft,
             ledger,
-            keep=state["keep"],
-            not_found=state["not_found"],
+            keep=kept,
+            not_found=verified.not_found,
             notices=tuple(dict.fromkeys(executor.notices)),
         )
         removed = [
             dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
             for i, u in enumerate(draft.units)
-            if i not in state["keep"]
+            if i not in kept
         ]
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
         process = dict(
@@ -509,10 +610,10 @@ def build_graph(
             research_count=ledger.research_used,
             removed=removed,
             # 확정 답이 인용한 근거 번호(진단용: 어느 도구 결과가 답으로 이어졌는지 센다).
-            cited=sorted({n for i, u in enumerate(draft.units) if i in state["keep"] for n in u.evidence}),
+            cited=sorted({n for i, u in enumerate(draft.units) if i in kept for n in u.evidence}),
             # 근거 번호마다 종류와 메일 번호만(글은 넣지 않음). 정답 메일이 메인에 갔는지 센다.
             ledger=[
-                dict(n=n, kind=(e := ledger.get(n)).kind, mail=e.mail_id) for n in sorted(ledger.numbers)
+                dict(n=n, kind=(e := ledger.get(n)).kind, mail=e.mail_id) for n in sorted(verified.numbers)
             ],
         )
         return {
@@ -540,12 +641,10 @@ def build_graph(
         graph.add_node(name, node)
     graph.add_edge(START, "prepare")
     graph.add_edge("prepare", "agent")
-    graph.add_conditional_edges(
-        "agent", lambda s: "verify" if s["draft"] is not None else "finalize" if s["final"] else "tools"
-    )
+    graph.add_conditional_edges("agent", _after_agent, ["verify", "finalize", "tools", "compose"])
     graph.add_edge("tools", "agent")
     graph.add_edge("finalize", "verify")
-    graph.add_edge("verify", "compose")
+    graph.add_conditional_edges("verify", _after_verify, ["agent", "compose"])
     graph.add_edge("compose", END)
     return graph.compile()
 
@@ -584,12 +683,14 @@ def run(
         messages=[],
         pending=(),
         draft=None,
+        draft_text="",
         not_found=(),
         rejected=False,
         checked=False,
         forced_search_attempted=False,
         final=False,
-        keep=(),
+        retry_from=None,
+        verified=None,
         result=None,
     )
     result = None
@@ -610,17 +711,12 @@ def run(
                 "prepare": "agent",
                 "tools": "agent",
                 "finalize": "verify",
-                "verify": "compose",
                 "compose": "done",
             }.get(node, "agent")
             if node == "agent":
-                following = (
-                    "verify"
-                    if values.get("draft") is not None
-                    else "finalize"
-                    if values.get("final")
-                    else "tools"
-                )
+                following = _after_agent(values)
+            elif node == "verify":
+                following = _after_verify(values)
             progress(following)
             if values.get("result") is not None:
                 result = values["result"]

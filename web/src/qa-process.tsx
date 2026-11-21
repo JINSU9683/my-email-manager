@@ -4,7 +4,7 @@ import { Steps, StepsContent, StepsItem, StepsTrigger } from './components/promp
 import { TextShimmer } from './components/prompt-kit/text-shimmer'
 import { Tool } from './components/prompt-kit/tool'
 
-export type QaEvent = { seq: number; t: number; type: string; node?: string; stage?: string; call?: number; status?: string; id?: string; name?: string; args?: Record<string, unknown>; forced?: boolean; seconds?: number; repeated?: boolean; summary?: Record<string, number>; attempt?: number; text?: string; reset?: boolean; outcome?: string; unsourced_count?: number; missing?: string[]; kept?: number; removed?: { text: string; reason: string }[]; input?: number; cached_input?: number; output?: number }
+export type QaEvent = { seq: number; t: number; type: string; node?: string; stage?: string; call?: number; status?: string; id?: string; name?: string; args?: Record<string, unknown>; forced?: boolean; seconds?: number; repeated?: boolean; summary?: Record<string, number>; attempt?: number; text?: string; reset?: boolean; outcome?: string; unsourced_count?: number; missing?: string[]; removed_count?: number; kept?: number; removed?: { text: string; reason: string }[]; input?: number; cached_input?: number; output?: number }
 type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; forced?: boolean; [key: string]: unknown }
 export type QaProcess = { events?: QaEvent[]; truncated?: boolean; nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
 const STAGES: Record<string, string> = { prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
@@ -70,9 +70,11 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
             ? <details><summary>빠진 항목 {event.missing.length}개</summary>{event.missing.map((item, i) => <p key={i}>{item}</p>)}</details>
             : event.outcome === 'coverage'
               ? <span>빠진 항목</span>
-              : event.outcome === 'invalid'
-                ? <span>형식 오류(도구 호출 교정)</span>
-                : <span>{REASONS[event.outcome] ?? event.outcome}</span>
+              : event.outcome === 'verify'
+                ? <span>근거 확인 뒤 다시 쓰기{typeof event.removed_count === 'number' && ` · 뺀 단위 ${event.removed_count}개`}</span>
+                : event.outcome === 'invalid'
+                  ? <span>형식 오류(도구 호출 교정)</span>
+                  : <span>{REASONS[event.outcome] ?? event.outcome}</span>
       rows.push({ key: -event.seq, content: <details><summary>되돌림 · {detail}</summary>{event.outcome === 'coverage' && Array.isArray(event.missing) ? event.missing.map((item, i) => <p key={i}>{item}</p>) : detail}</details> })
     }
     if (event.type === 'verify') rows.push({ key: event.seq, content: <div><p>근거 확인 결과 · 남긴 단위 {event.kept ?? 0}개</p>{!!event.removed?.length && <details><summary>뺀 문장 {event.removed.length}개</summary>{event.removed.map((r, i) => <p className="whitespace-pre-wrap" key={i}>{r.text} · {REASONS[r.reason] ?? r.reason}</p>)}</details>}</div> })

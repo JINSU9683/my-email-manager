@@ -251,6 +251,38 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
     return Draft(tuple(units), tuple(unsourced), tuple(pieces))
 
 
+def _render_unit(unit: Unit, markers: str) -> str:
+    return unit.prefix + unit.text + " " + markers + unit.suffix + unit.code
+
+
+def _render(draft: Draft, rendered: dict[int, str]) -> str:
+    output: list[str] = []
+    last: int | None = None
+    for piece in draft._pieces:
+        if piece.unit is not None:
+            if piece.unit in rendered:
+                line = rendered[piece.unit]
+                if output and piece.paragraph is not None and piece.paragraph == last:
+                    output[-1] += piece.join + line
+                else:
+                    output.append(line)
+                last = piece.paragraph
+        else:
+            if not piece.text or not rendered.keys().isdisjoint(piece.dependents):
+                output.append(piece.text)
+            last = None
+    return "\n".join(output)
+
+
+def kept_markdown(draft: Draft, keep: Iterable[int]) -> str:
+    """메인에 돌려줄 답에는 장부의 근거 번호를 그대로 붙인다."""
+    rendered: dict[int, str] = {}
+    for i in keep:
+        unit = draft.units[i]
+        rendered[i] = _render_unit(unit, "".join(f"[{n}]" for n in unit.evidence))
+    return _render(draft, rendered).strip()
+
+
 def compose(
     draft: Draft,
     ledger: Ledger,
@@ -337,7 +369,7 @@ def compose(
         for n in unit.evidence:
             number, anchor = cite(ledger.get(n))
             markers.setdefault(number, f"[{number}]({anchor})")
-        rendered[index] = unit.prefix + unit.text + " " + "".join(markers.values()) + unit.suffix + unit.code
+        rendered[index] = _render_unit(unit, "".join(markers.values()))
     cited_mails = {c.mail_id for c in citations if c.kind == "mail"}
 
     def image_link(match: re.Match[str]) -> str:
@@ -349,21 +381,7 @@ def compose(
             return ""
         return f"![{match[1]}](/api/mails/{image.mail_id}/images/{image.blob_hash})"
 
-    output: list[str] = []
-    last: int | None = None
-    for piece in draft._pieces:
-        if piece.unit is not None:
-            if piece.unit in rendered:
-                if output and piece.paragraph is not None and piece.paragraph == last:
-                    output[-1] += piece.join + rendered[piece.unit]
-                else:
-                    output.append(rendered[piece.unit])
-                last = piece.paragraph
-        else:
-            if not piece.text or selected.intersection(piece.dependents):
-                output.append(piece.text)
-            last = None
-    markdown = _IMAGE.sub(image_link, "\n".join(output)).strip()
+    markdown = _IMAGE.sub(image_link, _render(draft, rendered)).strip()
     missing = tuple(not_found)
     removed = len(draft.unsourced) + len(draft.units) - len(selected)
     outcome = "unknown" if not selected else "partial" if removed or missing else "answered"
