@@ -231,3 +231,30 @@ def test_image_answer_excerpt_keeps_part_and_label() -> None:
     assert (excerpt.owner_kind, excerpt.part, excerpt.blob_hash) == ("image", "image_answer", "h1")
     assert excerpt.text == "빨간색이다." and excerpt.fallback == "이미지 확인: 빨간색이다."
     assert "/api/mails/1/images/h1" in answer.answer_md
+
+
+def test_chunk_citations_use_preview_and_keep_attachment_location():
+    ledger = Ledger()
+    ledger.add_chunk(1, "a" * 2400, header={"subject": "Schedule"})
+    ledger.add_chunk(
+        2,
+        "b" * 2400,
+        header={"subject": "Attachment"},
+        owner_kind="attachment",
+        part="attachment_text",
+        attachment_id=8,
+        blob_hash="c" * 64,
+    )
+    draft = parse_draft("Schedule [1]\n\nApproval [2]", known=ledger.numbers)
+    answer = compose(draft, ledger, keep=[0, 1])
+    assert [citation.kind for citation in answer.citations] == ["mail", "mail"]
+    body, attached = (citation.excerpts[0] for citation in answer.citations)
+    assert body.text == "a" * 300 + "…"
+    assert attached.text == "b" * 300 + "…"
+    assert (attached.owner_kind, attached.part, attached.attachment_id, attached.blob_hash) == (
+        "attachment",
+        "attachment_text",
+        8,
+        "c" * 64,
+    )
+    assert "[2](#cite-2-0)" in answer.answer_md

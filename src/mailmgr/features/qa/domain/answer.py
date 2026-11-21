@@ -353,9 +353,10 @@ def compose(
         index = keys[key]
         citation = citations[index]
         anchor = f"#cite-{citation.number}"
-        if e.kind == "passage":
+        if e.kind in {"passage", "chunk"}:
             seq = len(citation.excerpts)
-            excerpt = Excerpt(seq, e.text, e.fallback, e.owner_kind, e.part, e.attachment_id, e.blob_hash)
+            text = e.text[:300] + "…" if e.kind == "chunk" else e.text
+            excerpt = Excerpt(seq, text, e.fallback, e.owner_kind, e.part, e.attachment_id, e.blob_hash)
             citations[index] = replace(citation, excerpts=(*citation.excerpts, excerpt))
             anchor += f"-{seq}"
         links[e.number] = (citation.number, anchor)
