@@ -11,6 +11,7 @@ from langchain_core.messages import BaseMessage
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, LlmResult
 from mailmgr.core.llm.config import CLI_KINDS, load_endpoint, load_stage
+from mailmgr.core.llm.gateway import BudgetExhausted
 from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
 from mailmgr.core.store import Store
@@ -97,6 +98,9 @@ class QaLlm:
                     last = insert_run(conn, row)
             # 실패한 시도·재시도도 비용이므로 오류를 다시 던지기 전에 센다.
             self._count(detached.rows)
+            if isinstance(detached.error, BudgetExhausted):
+                # 질문 시간으로 줄인 호출이 끝남: 그래프가 TimeoutError로 받아 지금까지의 근거로 마무리한다.
+                raise TimeoutError("timeout") from detached.error
             if detached.error is not None:
                 raise detached.error
             if detached.result is None:

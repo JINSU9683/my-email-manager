@@ -125,6 +125,45 @@ def test_failed_call_records_commit_before_error_is_raised(tmp_path):
     store.close()
 
 
+def test_call_cut_by_turn_time_left_raises_timeout_for_finalize(tmp_path):
+    """남은 질문 시간으로 줄인 호출이 시간 초과로 끝나면 그래프가 마무리로 가도록 TimeoutError를 낸다."""
+    store = open_store(tmp_path / "data", tmp_path / "config")
+
+    def slow():
+        raise TimeoutError("read timeout")
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=slow),
+        config=store.config,
+        rate_limiter=Clock().limiter(),
+    )
+    with pytest.raises(TimeoutError) as error:
+        QaLlm(store, gateway, Lease()).call("qa_compact", [HumanMessage("질문")], time_left=5)
+    assert not isinstance(error.value, LlmUnavailable)
+    assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] >= 1
+    store.close()
+
+
+def test_connection_timeout_without_turn_limit_stays_unavailable(tmp_path):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+
+    def slow():
+        raise TimeoutError("read timeout")
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Chat(callback=slow),
+        config=store.config,
+        rate_limiter=Clock().limiter(),
+    )
+    with pytest.raises(LlmUnavailable):
+        QaLlm(store, gateway, Lease()).call("qa_compact", [HumanMessage("질문")])
+    store.close()
+
+
 def test_usage_sums_every_saved_attempt_including_failures(tmp_path, monkeypatch):
     store = open_store(tmp_path / "data", tmp_path / "config")
     gateway = LlmGateway(

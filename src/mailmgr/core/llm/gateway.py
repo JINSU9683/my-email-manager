@@ -266,6 +266,8 @@ def _gemini_chat(st: StageConfig, api_key: str | None) -> BaseChatModel:
         # Google SDK는 0을 "기본 재시도"로 읽는다. 1이면 한 번만 보낸다(재시도는 게이트웨이가 맡음).
         "max_retries": 1,
     }
+    if st.temperature is not None:
+        kwargs["temperature"] = st.temperature
     level = _gemini_thinking_level(st)
     if level:
         kwargs["reasoning_effort"] = level  # 요청의 thinking_level
@@ -296,6 +298,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 reasoning=thinking if st.thinking is not None else (True if thinking else None),
                 format=st.response_format or "",
                 keep_alive=-1 if st.stage == "query_rewrite" else None,
+                temperature=st.temperature,
                 client_kwargs={"timeout": st.timeout},
             )
         from langchain_openai import ChatOpenAI
@@ -310,6 +313,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "timeout": st.timeout,
             "max_retries": 0,  # 실제 전송별 예약·429 재시도는 게이트웨이가 맡는다.
         }
+        if st.temperature is not None:
+            kwargs["temperature"] = st.temperature
         if st.effort:
             kwargs["reasoning_effort"] = st.effort
         if st.response_format:
@@ -336,6 +341,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
         "timeout": st.timeout,
         "max_retries": 0,
     }
+    if st.temperature is not None:
+        kwargs["temperature"] = st.temperature
     if st.effort:
         kwargs["reasoning_effort"] = st.effort  # 요청의 output_config.effort로 들어간다
     return ChatAnthropic(**kwargs)

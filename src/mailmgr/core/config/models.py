@@ -60,6 +60,7 @@ class StageDocument(ConfigModel):
     retry_thinking: bool = False
     response_format: Literal["json"] | None = None
     tool_mode: Literal["native", "json"] = "native"
+    temperature: float | None = Field(default=None, ge=0, le=2)
 
     @model_validator(mode="after")
     def token_budget(self) -> "StageDocument":

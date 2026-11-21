@@ -68,6 +68,8 @@ class StageConfig:
     retry_prompt: str | None = None
     tool_mode: Literal["native", "json"] = "native"
     retry_thinking: bool = False
+    # 비우면 모델 기본값. CLI 연결에는 보내지 않는다(질문 탭 서브 에이전트·판정 단계 기본 0).
+    temperature: float | None = None
 
 
 # v8 승격 비교용 역사적 스냅샷. 이후 패키지 프롬프트·기본값이 바뀌어도 비교 조건을 바꾸지 않는다.
@@ -285,7 +287,7 @@ def _interpretation_v9_sql() -> str:
     for stage in _INTERPRETATION_V8.values():
         conditions = []
         for key, value in asdict(stage).items():
-            if key in {"tool_mode", "retry_thinking"}:  # 옛 DB에는 이 열이 없었다.
+            if key in {"tool_mode", "retry_thinking", "temperature"}:  # 옛 DB에는 이 열이 없었다.
                 continue
             if value is None:
                 condition = f"{key} IS NULL"

@@ -58,6 +58,8 @@ def test_step_cap_forces_report_only_call():
     explore(deps, mail_id=1)
     assert len(deps.llm.calls) == 7
     assert [t.name for t in deps.llm.calls[-1][2]] == ["report"]
+    # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부된다. 마지막 호출에 report 안내를 넣는다.
+    assert "report" in deps.llm.calls[-1][1][-1].text
 
 
 def test_paging_and_trim_keep_sources_for_comparison():

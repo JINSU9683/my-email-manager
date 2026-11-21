@@ -284,6 +284,7 @@ def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, e
         historical.pop("retry_prompt")
         historical.pop("tool_mode")
         historical.pop("retry_thinking")
+        historical.pop("temperature")
         names = ",".join(historical)
         placeholders = ",".join("?" for _ in historical)
         store.writer.execute(
