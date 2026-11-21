@@ -15,7 +15,7 @@ from langchain_core.messages import SystemMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
-from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable, cancellable_http_retries
+from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable, parallel_evaluation_calls
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.core.store import Store
@@ -203,10 +203,16 @@ class QaRunner:
         *,
         summary: str = "",
         summary_upto_seq: int = 0,
+        server_wait_thread: Thread | None = None,
     ) -> RunResult:
         self._check(execution)
         limits = load_limits(self.config)
-        budget = Budget(limits.max_calls, limits.time_limit_s, clock=_budget_clock)
+
+        def budget_clock() -> float:
+            # 타이머도 질문 스레드가 기록한 429 대기를 읽어야 한다.
+            return monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=server_wait_thread)
+
+        budget = Budget(limits.max_calls, limits.time_limit_s, clock=budget_clock)
         timers: list[Timer] = []
         finished = Event()
 
@@ -409,8 +415,8 @@ class QaRunner:
         try:
             store = self._store()
             try:
-                with cancellable_http_retries() if parallel is not None else nullcontext():
-                    return self._execute(execution, store, question, history)
+                with parallel_evaluation_calls() if parallel is not None else nullcontext() as owner_thread:
+                    return self._execute(execution, store, question, history, server_wait_thread=owner_thread)
             finally:
                 store.close()
         except Exception as exc:
@@ -513,11 +519,6 @@ class QaRunner:
                     self.stop(current.turn_id)
         if current is not None and current.thread is not None:
             current.thread.join(timeout=1)
-
-
-def _budget_clock() -> float:
-    """질문 실행 시간 시계. 서버 429로 기다린 시간은 우리 응답 시간에 넣지 않는다."""
-    return monotonic() - PROCESS_RATE_LIMITER.server_delay()
 
 
 class SourceGone(RuntimeError):
