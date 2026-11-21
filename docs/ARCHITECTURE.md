@@ -230,29 +230,37 @@ P3에서 색인 단위가 둘 늘었다. **스레드 계층 색인**(`thread_ind
 - 관련 모듈: 검색 포트, 기능별 읽기 함수(`app/qa_read.py`가 조립), 메일 뷰어(근거 문장 강조), LLM 게이트웨이
 - 구현 상태: 구현(P2, `features/qa`, `app/qa*.py`, `web/src/ask.tsx`·`agent-settings.tsx`·`profile.tsx`). 샘플 302통·로컬 `gemma4:e4b`·8GB GPU 기준, 이미지 전용 유형을 뺀 90문항에서 판정 정확 39 (43.3%) → 조정 뒤 54~55 (약 60%), 출처 정확도 약 70%, 필수 검사 0건, 문항당 평균 약 21초다. 이미지 전용 문항과 여러 스레드를 잇는 질문은 후속 과제다([질문 탭 설계](design-docs/agent-qa-design.md), [P2 실행 계획](exec-plans/phase-2-agent-qa.md)). P3 개선 단계(샘플 v1.1.0 검증 세트 사실 155문항, 로컬 3회) 뒤 판정 정확은 기준선 80.7 → 86.7(외부 채점 82.0 → 89.3), 질문당 입력 토큰은 같은 수준이다. 같은 코드에서 질문 단계만 기준 모델(`nvidia/nemotron-3.5-super-vl`)로 두면 120이라, 남은 틀림의 큰 몫은 작은 메인 모델이 받은 근거를 답에 옮기지 못하는 데 있다. 요약·정리 문항(13문항)은 합격 0~2로 오르지 않았다([P3 개선 실행 계획](exec-plans/phase-3b-improvement.md)).
 
-메인 에이전트 그래프(`features/qa/graph.py`)의 노드와 도구가 부르는 서브 에이전트다. `agent` 노드는 제출이 받아들여지면 `verify`로, 호출·시간 한도에 닿으면 `finalize`로, 그 밖에는 `tools`로 간다. 러너는 노드가 끝날 때마다 진행 단계를 갱신하고 중지 요청을 확인한다.
+메인 에이전트 그래프(`features/qa/graph.py`)의 노드와 도구가 부르는 서브 에이전트다. `agent` 노드는 제출이 받아들여지면 `verify`로, 호출·시간 한도에 닿으면 `finalize`로, 그 밖에는 `tools`로 간다. `submit_answer` 단독 호출은 `tools`로 가지 않고 `agent` 노드 안의 제출 관문이 처리한다. 관문은 ① 출처 없는 사실 단위 → ② 근거를 찾는 도구를 한 번도 실행하지 않음(규칙 11, 자동 `find_evidence`) → ③ 빠진 항목(답 점검 `qa_coverage`) 순서로 보고, 걸리면 교정 메시지를 붙여 각각 한 번 되돌린다. 되돌린 메시지는 빈 `tools`를 거쳐 다시 `agent`로 온다. `tools`는 한 턴 안에서 같은 조건으로 다시 부른 도구를 실행하지 않고 앞 결과의 근거 번호만 돌려준다(규칙 10). 러너는 노드가 끝날 때마다 진행 단계를 갱신하고 중지 요청을 확인한다.
 
 ```mermaid
 flowchart TB
   START([질문]) --> PREP[prepare<br/>이전 턴 불러오기 · 길면 요약 qa_compact]
-  PREP --> AGENT[agent<br/>메인 ReAct qa_main · 도구 선택]
-  AGENT -- 도구 호출 --> TOOLS[tools<br/>최대 3개 실행 · 결과 3,000자]
+  PREP --> AGENT[agent<br/>메인 ReAct qa_main · 도구 선택 · 8회 · 90초]
+  AGENT -- 도구 호출 --> TOOLS[tools<br/>최대 3개 실행 · 결과 3,000자<br/>같은 조건 재호출은 앞 번호만 · 규칙 10]
   TOOLS --> AGENT
+  AGENT -- submit_answer 단독 --> GATE
+  subgraph GATE[제출 관문 · agent 노드 안 · 각 1회]
+    G1[① 출처 없는 사실 단위<br/>문장과 쓸 수 있는 번호를 알려 되돌림]
+    G2[② 근거 도구 실행 0회<br/>질문 글로 find_evidence 자동 1회 · 규칙 11]
+    G3[③ 빠진 항목<br/>답 점검 qa_coverage]
+    G1 --> G2 --> G3
+  end
+  GATE -- 되돌림 --> AGENT
+  GATE -- 받음 --> VERIFY
   AGENT -- 한도 초과 --> FIN[finalize<br/>submit_answer만 받는 호출 1회]
-  AGENT -- 제출 받음 --> VERIFY
   FIN --> VERIFY[verify<br/>근거 확인 qa_verify · 생략 불가]
   VERIFY --> COMPOSE[compose<br/>출처 번호 · 이미지 · 안내 조립]
   COMPOSE --> SAVE([저장 · 화면])
   subgraph SUB[도구가 부르는 서브 에이전트와 읽기 포트]
     EV[find_evidence → 근거 찾기<br/>검색 → 관련도 채점 qa_evidence → 다시 검색 ≤2]
-    EX[explore → 읽기·탐색<br/>작은 ReAct StateGraph qa_reader]
+    EX[explore → 읽기·탐색<br/>작은 ReAct StateGraph qa_reader: agent ⇄ tools]
     INQ[list_unreplied → 문의 판정 qa_inquiry]
     IMG[ask_image → 이미지 모델 qa_image]
     RD[count · list · thread_status · grep_mail · find_attachment<br/>읽기 포트, 모델 호출 없음]
     PL[plan · calculate<br/>모델·포트 호출 없음]
-    SUBMIT[submit_answer → 형식 검사 · 출처 없는 단위 되돌림<br/>근거 찾기 없었으면 자동 find_evidence 1회 · 답 점검 qa_coverage 1회]
   end
   TOOLS -.-> SUB
+  G2 -.-> EV
   SUB -. 근거 번호 · 근거 문장 .-> LEDGER[(근거 장부)]
   LEDGER -.-> VERIFY
 ```
