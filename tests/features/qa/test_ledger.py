@@ -22,6 +22,22 @@ def test_add_passage_rejects_text_not_in_source() -> None:
     assert ledger.add_meta(1, {}) == 1
 
 
+def test_chunks_with_equal_text_and_location_reuse_number() -> None:
+    ledger = Ledger()
+    text = "A" * 2400 + "B"
+    location = dict(owner_kind="attachment", part="attachment_text", attachment_id=3, blob_hash="hash")
+    assert ledger.add_chunk(1, text, header={"subject": "Original"}, **location) == 1
+    assert ledger.add_chunk(1, text, header={"subject": "New title"}, **location) == 1
+    assert ledger.add_chunk(2, text, header={}, **location) == 2
+    assert ledger.add_chunk(1, text + "C", header={}, **location) == 3
+    for n, (field, value) in enumerate(
+        (("owner_kind", "image"), ("part", "quote"), ("attachment_id", 4), ("blob_hash", "other")),
+        4,
+    ):
+        assert ledger.add_chunk(1, text, header={}, **{**location, field: value}) == n
+    assert ledger.get(1).text == text[:2400]
+
+
 def test_meta_never_registers_model_summary_as_evidence() -> None:
     ledger = Ledger()
     number = ledger.add_meta(1, {"subject": "일정", "summary": "모델이 만든 안내 문구"})
