@@ -279,7 +279,8 @@ def test_in_run_trimming_keeps_evidence_citable():
         tool("count_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        input_chars=9000,
+        # 메인 도구 설명(grep·sql_search 포함 약 7,600자)을 빼고도 결과 둘을 줄여 담을 만큼.
+        input_chars=10700,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)
@@ -291,7 +292,7 @@ def test_in_run_trimming_keeps_evidence_citable():
     assert "이전 도구 결과 생략" in old_result.text
     assert "[2]" in old_result.text
     assert all(
-        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 9000
+        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 10700
         for stage, ms, ts, _ in deps.llm.calls
         if stage == "qa_main"
     )
@@ -490,15 +491,15 @@ def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
 def test_repeated_tool_without_evidence_and_ordered_list_conditions():
     deps = setup(
         signed(
-            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
-            tool("grep_mail", text="없는 줄", mail_ids=[2, 1]),
-            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
+            tool("grep", pattern="없는 줄", mail_ids=[1, 2]),
+            tool("grep", pattern="없는 줄", mail_ids=[2, 1]),
+            tool("grep", pattern="없는 줄", mail_ids=[1, 2]),
         ),
         tool("submit_answer", answer="", not_found=[]),
     )
     result = run("없는 줄?", deps=deps)
 
-    assert deps.read.grep_calls == [("없는 줄", [1, 2]), ("없는 줄", [2, 1])]
+    assert [c[1] for c in deps.read.grep_target_calls] == [[1, 2], [2, 1]]
     assert "이미 본 결과입니다. 새로 등록된 근거가 없었습니다" in deps.llm.calls[1][1][-1].text
     assert result.ledger.numbers == set()
 

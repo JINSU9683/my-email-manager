@@ -16,10 +16,12 @@ from mailmgr.features.qa.ports import (
     Deps,
     GrepHit,
     GrepResult,
+    GrepTarget,
     Identity,
     MailRow,
     MailText,
     SearchOutcome,
+    SqlResult,
     ThreadMember,
     ThreadStatus,
     TokenUsage,
@@ -195,6 +197,36 @@ class FakeRead:
                     for x in matching_lines(content, text)
                 ]
         return GrepResult(tuple(hits[:limit]), len(hits))
+
+    def grep_targets(self, query, mail_ids=None, scope="all"):
+        self.grep_target_calls = [*getattr(self, "grep_target_calls", []), (query, mail_ids, scope)]
+        ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
+        for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
+            mail = self.mails[mid]
+            if scope in {"body", "all"}:
+                yield GrepTarget(mail.row, "mail", "mail_body", None, None, mail.body)
+            if scope not in {"attachments", "all"}:
+                continue
+            for f in mail.files:
+                if f.kind == "attachment" and f.name:
+                    yield GrepTarget(
+                        mail.row,
+                        "attachment",
+                        "file_name",
+                        f.attachment_id,
+                        f.blob_hash,
+                        f"첨부 파일 이름: {f.name}",
+                        f.name,
+                    )
+                content = self.files.get((mid, f.blob_hash))
+                if content:
+                    kind = "image" if f.kind == "image" else "attachment"
+                    part = "image_text" if kind == "image" else "attachment_text"
+                    yield GrepTarget(mail.row, kind, part, f.attachment_id, f.blob_hash, content, f.name)
+
+    def sql_search(self, sql, *, limit=50):
+        self.sql_calls = [*getattr(self, "sql_calls", []), sql]
+        return getattr(self, "sql_result", SqlResult(("mail_id", "subject"), ((1, "납품"),), 1))
 
     def unreplied_candidates(self, *, days=30, limit=60):
         self.candidate_calls.append((days, limit))

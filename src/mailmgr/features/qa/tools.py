@@ -4,6 +4,7 @@ import ast
 import base64
 import json
 import re
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
@@ -14,10 +15,11 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
-from mailmgr.core.markdown.excerpt import find_excerpt, source_line
+from mailmgr.core.markdown.excerpt import MAX_CHARS, MIN_CHARS, find_excerpt, source_line
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.domain.text_grep import GrepError, GrepResult, grep_text, options_from_args
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.ports import (
@@ -25,6 +27,7 @@ from mailmgr.features.qa.ports import (
     CardItem,
     Deps,
     EvidenceResult,
+    GrepTarget,
     MailQuery,
     MailRow,
     RelatedThread,
@@ -48,6 +51,24 @@ CARD_ROLES = {
 CARD_ITEM_LABELS = {"decision": "결정", "change": "변경", "result": "결과", "action": "요청"}
 MAX_PARTICIPANTS = 10
 GREP_LINES = 20
+# 메인 grep(후보 12): 정규식은 사전 거르기가 없어 최신 메일부터 이 시간만 찾는다. 덩어리 글 표시 상한.
+GREP_SECONDS = 3.0
+GREP_BLOCK_CHARS = 600
+GREP_QUERY_ROWS = 100
+GREP_FLAGS = (
+    "fixed_strings",
+    "ignore_case",
+    "word",
+    "invert",
+    "before",
+    "after",
+    "context",
+    "max_count",
+    "count",
+    "only_matching",
+    "files_with_matches",
+)
+SQL_ROWS = 50
 IMAGE_STAGE = "qa_image"
 MAX_IMAGE_QUESTIONS = 5  # 한 번에 묻는 내용 이미지 수
 IMAGE_ANSWER_CHARS = 400  # 다섯 답이 도구 결과 한도 안에 들어가는 길이
@@ -127,13 +148,39 @@ MAIN_TOOLS = (
         "mail_id",
     ),
     _spec(
-        "grep_mail",
-        "정확한 글자(파일명·숫자·용어)를 메일 본문·첨부·첨부 이름에서 그대로 찾아 맞은 줄을 근거로 받는다",
+        "grep",
+        "grep처럼 대상 메일 전체의 본문·첨부 글·첨부 이름을 줄 단위로 찾는다. "
+        "pattern은 정규식이며 맞은 줄은 근거 번호를 받는다. "
+        "옵션: fixed_strings(-F) ignore_case(-i) word(-w) invert(-v) before·after·context(-B·-A·-C) "
+        "max_count(-m) count(-c) only_matching(-o) files_with_matches(-l). -c·-o·-l 결과는 조회 근거 하나다. "
+        "좁히기: date_from·date_to·sender·folders·mail_ids·in(body·attachments·all)",
         {
-            "text": {"type": "string", "minLength": 2, "maxLength": 100},
+            "pattern": {"type": "string", "minLength": 1, "maxLength": 500},
+            **{name: {"type": "boolean"} for name in ("fixed_strings", "ignore_case", "word", "invert")},
+            **{
+                name: {"type": "integer", "minimum": 0, "maximum": 10}
+                for name in ("before", "after", "context")
+            },
+            "max_count": {"type": "integer", "minimum": 1, "maximum": 50},
+            **{name: {"type": "boolean"} for name in ("count", "only_matching", "files_with_matches")},
+            "date_from": _DATE,
+            "date_to": _DATE,
+            "sender": _STRING,
+            "folders": _QUERY["folders"],
             "mail_ids": {"type": "array", "maxItems": 20, "items": _MAIL},
+            "in": {"type": "string", "enum": ["body", "attachments", "all"]},
         },
-        "text",
+        "pattern",
+    ),
+    _spec(
+        "sql_search",
+        "질문용 표를 읽기 전용 SELECT 하나로 조회해 세거나 묶어 세거나 나열한다. "
+        "표: mails(mail_id, thread_id, date 현지 시각 'YYYY-MM-DD HH:MM:SS', sender_name, sender_address, "
+        "subject, folder, has_attachment 0·1, state), recipients(mail_id, kind to·cc, name, address), "
+        "attachments(mail_id, name, ext, size, "
+        "is_inline 0·1). 본문은 없다. 결과 50행까지 보이며 결과 전체가 조회 근거 하나다",
+        {"sql": {"type": "string", "minLength": 1, "maxLength": 2000}},
+        "sql",
     ),
     _spec(
         "plan",
@@ -319,6 +366,22 @@ def text_call(text: str, allowed: Iterable[str]) -> ToolCall | None:
     except (SyntaxError, ValueError, TypeError, OverflowError, MemoryError, RecursionError):
         return None
     return call
+
+
+def _grep_excerpt(text: str, lo: int, hi: int, pattern: Any) -> str:
+    """맞은 줄 하나를 근거 문장 길이(8~300자)에 맞춘 원문 구간."""
+    if hi - lo > MAX_CHARS:
+        match = pattern.search(text, lo, hi)
+        center = match.start() if match else lo
+        lo = max(lo, min(center - MAX_CHARS // 2, hi - MAX_CHARS))
+        hi = lo + MAX_CHARS
+    while len("".join(text[lo:hi].split())) < MIN_CHARS and hi < len(text):
+        nxt = text.find("\n", hi + 1)
+        hi = len(text) if nxt < 0 else nxt
+        if hi - lo > MAX_CHARS:
+            hi = lo + MAX_CHARS
+            break
+    return text[lo:hi].strip()
 
 
 def bounded(text: str) -> str:
@@ -568,35 +631,176 @@ class Executor:
             self.ledger.add_passage(item.row.mail_id, item.body, item.quote, header=row_header(item.row))
         return bounded(text)
 
-    def _grep(self, text: str, mail_ids: list[int] | None) -> tuple[str, int]:
-        self.ledger.record_search(dict(tool="grep_mail", text=text, mail_ids=mail_ids))
-        found = self.deps.read.grep_mail(text, mail_ids)
-        lines: list[str] = []
-        shown = 0
-        for hit in found.hits[:GREP_LINES]:
-            n = self.ledger.add_passage(
-                hit.row.mail_id,
-                hit.source,
-                hit.line,
-                header=row_header(hit.row),
-                owner_kind=hit.owner_kind,
-                part=hit.part,
-                attachment_id=hit.attachment_id,
-                blob_hash=hit.blob_hash,
-            )
-            if n is None:
-                continue
-            file = f" 파일: {hit.file_name[:200]}" if hit.file_name else ""
-            entry = f"[{n}] {json.dumps(row_header(hit.row), ensure_ascii=False)}{file}\n{hit.line}"
-            if not self._fits("\n".join([*lines, entry, "외 0000건"])):
+    def _grep_all(self, args: dict[str, Any]) -> tuple[str, dict[str, object]]:
+        """메인 grep(후보 12). 맞은 줄은 줄마다 근거, -c·-o·-l은 조회 근거 하나."""
+        flags: dict[str, object] = {k: args[k] for k in GREP_FLAGS if k in args}
+        filters: dict[str, object] = {
+            k: args[k] for k in ("date_from", "date_to", "sender", "folders", "mail_ids", "in") if k in args
+        }
+        conditions: dict[str, object] = dict(pattern=args["pattern"], **flags, **filters)
+        try:
+            options = options_from_args(args)
+            options.compile()
+        except GrepError as error:
+            return bounded(str(error)), {**conditions, "matches": 0}
+        self.ledger.record_search(dict(tool="grep", **conditions))
+        query = MailQuery(
+            date_from=args.get("date_from"),
+            date_to=args.get("date_to"),
+            sender=args.get("sender"),
+            folders=tuple(args.get("folders", ())),
+        )
+        deadline = time.monotonic() + GREP_SECONDS
+        seen: set[int] = set()
+        stopped: int | None = None
+        found: list[tuple[GrepTarget, GrepResult]] = []
+        for target in self.deps.read.grep_targets(query, args.get("mail_ids"), args.get("in", "all")):
+            self.check_cancel()
+            if time.monotonic() > deadline:
+                stopped = len(seen)
                 break
-            lines.append(entry)
-            shown += 1
-        if not lines:
-            return bounded(f"'{text}'이 든 줄 없음"), found.total
-        if found.total > shown:
-            lines.append(f"외 {found.total - shown}건")
-        return bounded("\n".join(lines)), found.total
+            seen.add(target.row.mail_id)
+            try:
+                result = grep_text(target.text, options)
+            except GrepError as error:
+                return bounded(str(error)), {**conditions, "matches": 0}
+            if result.total:
+                found.append((target, result))
+        total = sum(r.total for _, r in found)
+        conditions["matches"] = total
+        note = f"\n최신 {stopped}통까지만 찾았다. 날짜·보낸 사람으로 좁혀라" if stopped is not None else ""
+        if not total:
+            return bounded(f"'{options.pattern}'에 맞는 줄 없음{note}"), conditions
+        if options.count or options.only_matching or args.get("files_with_matches") is True:
+            return self._grep_query(options.pattern, conditions, found, args) + note, conditions
+        return self._grep_lines(found, total, options, note), conditions
+
+    def _grep_query(
+        self,
+        pattern: str,
+        conditions: dict[str, object],
+        found: list[tuple[GrepTarget, GrepResult]],
+        args: dict[str, Any],
+    ) -> str:
+        rows: dict[int, MailRow] = {}
+        per_mail: Counter[int] = Counter()
+        matches: list[dict[str, object]] = []
+        for target, result in found:
+            rows.setdefault(target.row.mail_id, target.row)
+            per_mail[target.row.mail_id] += result.total
+            matches.extend(dict(mail_id=target.row.mail_id, text=value) for _, value in result.only)
+        results: list[dict[str, object]]
+        if args.get("only_matching") is True and not args.get("count"):
+            results = matches[:GREP_QUERY_ROWS]
+            label, count = f"글자 찾기 '{pattern}' 맞은 글 {len(matches)}개", len(matches)
+            lines = [f"메일 {m['mail_id']}: {m['text']}" for m in results]
+        else:
+            results = [{"mail_id": mid, "lines": n} for mid, n in list(per_mail.items())[:GREP_QUERY_ROWS]]
+            if args.get("count") is True:
+                label, count = (
+                    f"글자 찾기 '{pattern}' 맞은 줄 {sum(per_mail.values())}개, 메일 {len(per_mail)}통",
+                    sum(per_mail.values()),
+                )
+            else:
+                label, count = f"글자 찾기 '{pattern}' 맞은 메일 {len(per_mail)}통", len(per_mail)
+            lines = [
+                f"메일 {mid} {(rows[mid].date or '')[:10]} {rows[mid].sender_name or ''} "
+                f"{rows[mid].subject[:80]} ({n}줄)"
+                for mid, n in per_mail.items()
+            ]
+        n = self.ledger.add_query(
+            "grep", {**conditions, "results": results}, count, mail_ids=list(rows)[:50], label=label
+        )
+        shown: list[str] = [f"조회 조건 [{n}]: {label}"]
+        for index, line in enumerate(lines):
+            if not self._fits("\n".join([*shown, line, "외 0000건"])):
+                shown.append(f"외 {len(lines) - index}건")
+                break
+            shown.append(line)
+        return bounded("\n".join(shown))
+
+    def _grep_lines(
+        self, found: list[tuple[GrepTarget, GrepResult]], total: int, options: Any, note: str
+    ) -> str:
+        pattern = options.compile()
+        entries: list[str] = []
+        cited = 0
+        for target, result in found:
+            for block in result.blocks:
+                numbers: list[int] = []
+                offset = block.lo
+                for line_no, piece in enumerate(target.text[block.lo : block.hi].split("\n"), block.line):
+                    lo, hi = offset, offset + len(piece)
+                    offset = hi + 1
+                    if line_no not in block.matched_lines or cited + len(numbers) >= GREP_LINES:
+                        continue
+                    excerpt = _grep_excerpt(target.text, lo, hi, pattern)
+                    n = self.ledger.add_passage(
+                        target.row.mail_id,
+                        target.text,
+                        excerpt,
+                        header=row_header(target.row),
+                        owner_kind=target.owner_kind,
+                        part=target.part,
+                        attachment_id=target.attachment_id,
+                        blob_hash=target.blob_hash,
+                    )
+                    if n is not None:
+                        numbers.append(n)
+                if not numbers:
+                    continue
+                file = f" 파일: {target.file_name[:200]}" if target.file_name else ""
+                body = target.text[block.lo : block.hi]
+                if len(body) > GREP_BLOCK_CHARS:
+                    body = body[:GREP_BLOCK_CHARS] + "…"
+                label = ",".join(str(n) for n in numbers)
+                head = json.dumps(row_header(target.row), ensure_ascii=False)
+                entry = f"[{label}] {head}{file} 줄 {block.line}\n{body}"
+                if not self._fits("\n".join([*entries, entry, f"외 0000건{note}"])):
+                    break
+                entries.append(entry)
+                cited += len(numbers)
+        if not entries:
+            return bounded(
+                f"'{options.pattern}'에 맞는 줄을 근거로 등록하지 못했다(줄이 너무 짧거나 길다){note}"
+            )
+        if total > cited:
+            entries.append(f"외 {total - cited}건")
+        return bounded("\n".join(entries) + note)
+
+    def _sql_search(self, sql: str) -> tuple[str, dict[str, object]]:
+        self.ledger.record_search(dict(tool="sql_search", sql=sql))
+        result = self.deps.read.sql_search(sql, limit=SQL_ROWS)
+        if result.error is not None:
+            return bounded(result.error), dict(sql=sql, rows=0)
+        columns = list(result.columns)
+        rows = [list(r) for r in result.rows]
+        mail_ids: list[int] = []
+        if "mail_id" in columns:
+            index = columns.index("mail_id")
+            for row in rows:
+                value = row[index]
+                if isinstance(value, int) and value not in mail_ids:
+                    mail_ids.append(value)
+        label = f"질의 결과 {result.total}행"
+        n = self.ledger.add_query(
+            "sql_search",
+            dict(sql=sql, columns=columns, rows=rows),
+            result.total,
+            mail_ids=mail_ids,
+            label=label,
+        )
+        lines = [f"조회 조건 [{n}]: {label}", " | ".join(columns)]
+        for index, row in enumerate(rows):
+            line = " | ".join("" if v is None else str(v) for v in row)
+            if not self._fits("\n".join([*lines, line, "외 0000행"])):
+                lines.append(f"외 {result.total - index}행")
+                break
+            lines.append(line)
+        else:
+            if result.total > len(rows):
+                lines.append(f"외 {result.total - len(rows)}행")
+        return bounded("\n".join(lines)), dict(sql=sql, rows=result.total)
 
     def _calculate(self, expression: str, sources: list[int]) -> str:
         unknown = [n for n in sources if n not in self.ledger.numbers]
@@ -917,9 +1121,10 @@ class Executor:
             view = args.get("view", "overview")
             conditions = {"mail_id": args["mail_id"], "view": view}
             text = self._thread_status(args["mail_id"], view)
-        elif call.name == "grep_mail":
-            text, matches = self._grep(args["text"], args.get("mail_ids"))
-            conditions = dict(text=args["text"], mail_ids=args.get("mail_ids"), matches=matches)
+        elif call.name == "grep":
+            text, conditions = self._grep_all(args)
+        elif call.name == "sql_search":
+            text, conditions = self._sql_search(args["sql"])
         elif call.name == "plan":
             self.plan = tuple((" ".join(i["text"].split()), i["done"]) for i in args["items"])
             lines = [f"{n}. {'☑' if done else '☐'} {item}" for n, (item, done) in enumerate(self.plan, 1)]

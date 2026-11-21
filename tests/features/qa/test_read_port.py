@@ -739,3 +739,52 @@ def test_grep_mail_body_attachment_and_name_visible_only(qa_store: Store) -> Non
     assert port.grep_mail("다른 내용", mail_ids=[2]).total == 1
     # LIKE 무늬 문자는 글자로 찾는다.
     assert not port.grep_mail("%_").hits
+
+
+def test_grep_targets_cover_body_files_and_names_of_visible_mail_only(qa_store: Store) -> None:
+    from mailmgr.features.qa.ports import MailQuery as Query
+
+    conn = qa_store.writer
+    add_mail(conn, 1, body="본문 하나", date="2026-11-01T00:00:00Z")
+    add_mail(conn, 2, body="본문 둘", date="2026-11-02T00:00:00Z")
+    add_file(conn, 2, "b" * 64)
+    conn.execute("UPDATE attachment SET filename='보고서_RevC_v3.docx' WHERE mail_id=2")
+    add_mail(conn, 3, state="excluded", body="제외 본문", date="2026-11-03T00:00:00Z")
+    port = reader(qa_store)
+    targets = [(t.row.mail_id, t.part) for t in port.grep_targets(Query())]
+    assert targets[0] == (2, "mail_body") and (2, "file_name") in targets and (1, "mail_body") in targets
+    assert all(mid != 3 for mid, _ in targets)
+    assert [t.part for t in port.grep_targets(Query(), [1, 3], "body")] == ["mail_body"]
+    assert all(t.row.mail_id == 2 for t in port.grep_targets(Query(), [2], "attachments"))
+
+
+def test_sql_search_reads_question_tables_only(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, sender="alice@x", cc=("bob@x",))
+    add_mail(conn, 2, sender="alice@x")
+    add_mail(conn, 3, state="excluded", sender="alice@x")
+    add_file(conn, 1, "c" * 64)
+    conn.commit()
+    port = reader(qa_store)
+    ok = port.sql_search("select sender_address, count(*) from mails group by 1")
+    assert ok.error is None and ok.rows == (("alice@x", 2),)
+    assert port.sql_search("select count(*) from recipients where kind='cc'").rows == ((1,),)
+    assert port.sql_search("select count(*) from attachments").rows == ((1,),)
+    limited = port.sql_search("select mail_id from mails", limit=1)
+    assert limited.total == 2 and len(limited.rows) == 1
+    for sql in [
+        "select * from mail",
+        "select count(*) from main.mail",
+        "with t as (select * from mail) select * from t",
+        "select * from sqlite_master",
+        "pragma table_info(mail)",
+        "delete from mails",
+    ]:
+        assert port.sql_search(sql).error is not None, sql
+    assert port.sql_search("select 1; select 2").error is not None
+    assert "초를 넘었" in (
+        port.sql_search(
+            "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c"
+        ).error
+        or ""
+    )

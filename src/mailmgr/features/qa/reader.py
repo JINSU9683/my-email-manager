@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.domain.text_grep import GrepError, GrepOptions, grep_text, line_at, line_start
+from mailmgr.features.qa.domain.text_grep import GrepError, grep_text, line_at, line_start, options_from_args
 from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult, MailRow
 from mailmgr.features.qa.versions import file_header, register_version
 
@@ -128,34 +128,6 @@ READER_TOOLS = (
 )
 
 
-def grep_options(args: dict[str, Any]) -> GrepOptions:
-    def flag(key: str) -> bool:
-        return args.get(key) is True
-
-    def lines(key: str, default: int) -> int:
-        value = args.get(key, default)
-        if type(value) is not int or value < 0:
-            raise ValueError("invalid_argument")
-        return value
-
-    pattern = args.get("pattern")
-    if not isinstance(pattern, str) or not pattern or len(pattern) > 500:
-        raise GrepError("찾을 식은 1~500자입니다")
-    context = lines("context", 0)
-    return GrepOptions(
-        pattern,
-        fixed_strings=flag("fixed_strings"),
-        ignore_case=flag("ignore_case"),
-        word=flag("word"),
-        invert=flag("invert"),
-        before=lines("before", context),
-        after=lines("after", context),
-        max_count=lines("max_count", 20) or 1,
-        count=flag("count"),
-        only_matching=flag("only_matching"),
-    )
-
-
 class _State(TypedDict):
     messages: list[BaseMessage]
     calls: int
@@ -251,7 +223,7 @@ def explore(
 
     def run_grep(args: dict[str, Any], mail: Any, header: dict[str, object]) -> dict[str, object]:
         try:
-            options = grep_options(args)
+            options = options_from_args(args)
             options.compile()
         except GrepError as exc:
             return {"error": str(exc)}
