@@ -52,6 +52,9 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
             date=recent.get(offset, "2026-11-15T09:00:00Z"),
         )
         add_card(store, tid + offset, summary="추가 카드", state="open" if offset < 4 else "resolved")
+    related_title = "후속 합성 카드"
+    store.writer.execute("UPDATE thread SET title=? WHERE id=?", (related_title, tid + 2))
+    store.writer.execute("UPDATE thread SET title='미분류 합성 카드' WHERE id=?", (tid + 1,))
     store.writer.execute(
         "UPDATE thread_card SET status='failed',state='unknown' WHERE thread_id=?", (tid + 1,)
     )
@@ -108,12 +111,22 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         board = page.get_by_role("region", name="스레드 카드 보드")
         first_card = board.get_by_role("button", name="첫 합성 카드", exact=True)
         sync_api.expect(first_card).to_be_visible()
+        view_menu = page.get_by_role("navigation", name="스레드 카드 보기")
+        sync_api.expect(view_menu).to_be_visible()
+        theme = page.get_by_role("button", name="테마 선택", exact=True)
+        theme_position = theme.bounding_box()
+        page.get_by_role("button", name="질문", exact=True).click()
+        sync_api.expect(page.get_by_role("region", name="질문 대화")).to_be_visible()
+        qa_position = theme.bounding_box()
+        assert abs(theme_position["x"] - qa_position["x"]) <= 2
+        assert abs(theme_position["y"] - qa_position["y"]) <= 2
+        tab.click()
         sync_api.expect(page.get_by_role("heading", name="스레드 카드", exact=True)).to_have_count(1)
         recent_threads = board.get_by_role("region", name="최근 변경", exact=True)
         sync_api.expect(recent_threads.get_by_role("region", name="오늘")).to_contain_text("첫 합성 카드")
         sync_api.expect(recent_threads.get_by_role("region", name="어제")).to_contain_text("카드 실패")
         within_week = recent_threads.get_by_role("region", name="지난 7일")
-        sync_api.expect(within_week).to_contain_text(f"대화 {tid + 2}")
+        sync_api.expect(within_week).to_contain_text(related_title)
         prior = recent_threads.get_by_role("region", name="그 이전")
         sync_api.expect(prior.get_by_role("button", name=f"대화 {tid + 53}", exact=True)).to_be_visible()
         sync_api.expect(first_card.get_by_text("메일 1통")).to_be_visible()
@@ -134,13 +147,35 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         prioritized = board.get_by_role("region", name="미결 우선", exact=True)
         open_threads = prioritized.get_by_role("region", name="미결 스레드", exact=True)
         other_threads = prioritized.get_by_role("region", name="그 외 스레드", exact=True)
-        open_card = open_threads.get_by_role("button", name=f"대화 {tid + 2}", exact=True)
+        open_card = open_threads.get_by_role("button", name=related_title, exact=True)
         sync_api.expect(open_card).to_be_visible()
         sync_api.expect(other_threads).to_contain_text("카드 실패")
         assert open_threads.bounding_box()["y"] < other_threads.bounding_box()["y"]
         first_card.press("Enter")
         sync_api.expect(page.locator(".cards-detail").get_by_text(detail, exact=True)).to_be_visible()
         sync_api.expect(page.get_by_role("button", name="상세 닫기", exact=True)).to_be_focused()
+        view_menu.get_by_role("button", name="그래프", exact=True).click()
+        graph = page.get_by_role("region", name="스레드 연결 그래프")
+        connected = graph.get_by_role("region", name="연결된 스레드")
+        sync_api.expect(connected.locator(".cards-graph-links polyline")).to_have_count(2)
+        relations = connected.get_by_role("list", name="스레드 연결 관계")
+        first_relation = relations.get_by_role("listitem").first
+        sync_api.expect(first_relation).to_have_text(f"첫 합성 카드 ↔ {related_title}")
+        graph_favorite = connected.get_by_role("button", name="첫 합성 카드", exact=True)
+        sync_api.expect(graph_favorite).to_have_attribute("aria-expanded", "true")
+        connected.get_by_role("button", name=related_title, exact=True).click()
+        sync_api.expect(page.locator(".cards-detail").get_by_text(related_title, exact=True)).to_be_visible()
+        assert page.url.endswith(f"#cards/{tid + 2}")
+        assert parse_qs(urlsplit(page.url).query) == {"sort": ["open"], "view": ["graph"]}
+        view_menu.get_by_role("button", name="중요도", exact=True).click()
+        priority = page.get_by_role("region", name="스레드 중요도")
+        large = priority.get_by_role("button", name="첫 합성 카드", exact=True)
+        medium = priority.get_by_role("button", name=related_title, exact=True)
+        small = priority.get_by_role("button", name=f"대화 {tid + 53}", exact=True)
+        sync_api.expect(medium).to_have_attribute("aria-expanded", "true")
+        heights = [card.bounding_box()["height"] for card in (large, medium, small)]
+        assert heights[0] > heights[1] > heights[2]
+        large.click()
         page.get_by_role("button", name="목록", exact=True).click()
         sync_api.expect(
             page.get_by_role("grid", name="스레드 카드 목록").get_by_role("row").first
@@ -162,8 +197,15 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
             arg=previous_scroll,
         )
         page.set_viewport_size({"width": 390, "height": 850})
+        menu_trigger = page.get_by_role("button", name="스레드 카드 보기 열기", exact=True)
+        menu_trigger.click()
+        view_drawer = page.get_by_role("dialog", name="스레드 카드 보기")
+        sync_api.expect(view_drawer.get_by_role("button", name="그래프", exact=True)).to_be_visible()
         page.get_by_role("button", name="테마 선택", exact=True).click()
         page.get_by_role("menuitemradio", name="라이트", exact=True).click()
+        view_drawer.get_by_role("button", name="보기 메뉴 닫기", exact=True).click()
+        sync_api.expect(view_drawer).not_to_be_visible()
+        sync_api.expect(menu_trigger).to_be_focused()
         assert board.evaluate("element => element.scrollWidth <= element.clientWidth")
         navigation = page.get_by_role("navigation")
         assert navigation.bounding_box()["height"] < 65
@@ -258,7 +300,9 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         page.get_by_role("button", name="거르기 지우기", exact=True).click()
         page.get_by_role("button", name="카드 실패만", exact=True).click()
         sync_api.expect(options.get_by_text("카드 실패", exact=True)).to_be_visible()
-        page.get_by_role("button", name="보드", exact=True).click()
+        menu_trigger.click()
+        view_drawer.get_by_role("button", name="보드", exact=True).click()
+        sync_api.expect(menu_trigger).to_be_focused()
         yesterday = recent_threads.get_by_role("region", name="어제", exact=True)
         sync_api.expect(yesterday.get_by_text("카드 실패", exact=True)).to_be_visible()
         sync_api.expect(board.get_by_text("모름", exact=True)).to_be_visible()
