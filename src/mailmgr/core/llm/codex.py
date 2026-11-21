@@ -95,6 +95,32 @@ def build_command(
     ]
     if effort:
         cmd += ["--config", f'model_reasoning_effort="{_EFFORT[effort]}"']
+    cmd += [
+        "--config",
+        'instructions="Answer the supplied messages directly. Do not use tools."',
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "view_image",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "apps",
+        "--disable",
+        "image_generation",
+        "--disable",
+        "sleep_tool",
+        "--config",
+        "web_search=disabled",
+        "--config",
+        "project_doc_max_bytes=0",
+        "--config",
+        "skills.include_instructions=false",
+        "--config",
+        "include_collaboration_mode_instructions=false",
+        "--config",
+        "include_apps_instructions=false",
+    ]
     if schema_file is not None:
         cmd += ["--output-schema", str(schema_file)]
     for image in images:
