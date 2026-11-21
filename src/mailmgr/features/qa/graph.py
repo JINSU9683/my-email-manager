@@ -510,6 +510,10 @@ def build_graph(
             removed=removed,
             # 확정 답이 인용한 근거 번호(진단용: 어느 도구 결과가 답으로 이어졌는지 센다).
             cited=sorted({n for i, u in enumerate(draft.units) if i in state["keep"] for n in u.evidence}),
+            # 근거 번호마다 종류와 메일 번호만(글은 넣지 않음). 정답 메일이 메인에 갔는지 센다.
+            ledger=[
+                dict(n=n, kind=(e := ledger.get(n)).kind, mail=e.mail_id) for n in sorted(ledger.numbers)
+            ],
         )
         return {
             "result": RunResult(

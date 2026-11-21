@@ -20,6 +20,7 @@ def test_steps_record_new_evidence_range_and_process_records_cited_numbers():
     (step,) = [s for s in result.process["steps"] if s["tool"] == "find_evidence"]
     assert step["numbers"] == [1, 1]
     assert result.process["cited"] == [1]
+    assert result.process["ledger"] == [{"n": 1, "kind": "passage", "mail": 1}]
     (removed,) = result.process["removed"]
     assert removed["reason"] == "unsupported" and removed["evidence"] == [1]
 
