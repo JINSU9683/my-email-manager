@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from mailmgr.core.store import now_utc, savepoint
 from mailmgr.features.qa.domain.answer import Answer
+from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.ports import TokenUsage
 
 ERROR_CODES = frozenset(
@@ -229,6 +230,9 @@ def fail_interrupted(conn: sqlite3.Connection) -> int:
     with savepoint(conn, "qa_interrupted"):
         rows = conn.execute("SELECT id FROM qa_turn WHERE status='running'").fetchall()
         for row in rows:
+            turn = get_turn(conn, row[0])
+            process = turn["process"] if turn else {}
+            save_process(conn, row[0], EventBuffer.interrupted(process))
             fail_turn(conn, row[0], "interrupted")
     return len(rows)
 
@@ -386,3 +390,35 @@ def get_eval(conn: sqlite3.Connection, run_id: int | None = None) -> dict[str, A
     for key in ("settings", "by_type", "details"):
         result[key] = json.loads(result[key])
     return result
+
+
+def save_process(conn: sqlite3.Connection, turn_id: int, process: Mapping[str, object]) -> None:
+    conn.execute("UPDATE qa_turn SET process=? WHERE id=?", (_json(process), turn_id))
+
+
+def rename_conversation(conn: sqlite3.Connection, conversation_id: int, title: str) -> bool:
+    title = title.strip()
+    if not 1 <= len(title) <= 100:
+        raise ValueError("invalid_title")
+    return (
+        conn.execute("UPDATE qa_conversation SET title=? WHERE id=?", (title, conversation_id)).rowcount > 0
+    )
+
+
+def save_observed_sources(conn: sqlite3.Connection, turn_id: int, mail_ids: Iterable[int]) -> bool:
+    """Link every ledger source in the same transaction as the terminal process."""
+    if conn.execute("SELECT 1 FROM qa_turn WHERE id=?", (turn_id,)).fetchone() is None:
+        return True
+    ids = tuple(mail_ids)
+    conn.executemany("INSERT OR IGNORE INTO qa_turn_mail VALUES(?,?)", [(turn_id, mid) for mid in ids])
+    return all(conn.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None for mid in ids)
+
+
+def invalidate_source(conn: sqlite3.Connection, turn_id: int) -> None:
+    """A purge racing any terminal write overrides stopped/failed as well as done."""
+    conn.execute(
+        "UPDATE qa_turn SET status='failed',error='source_gone',outcome=NULL,answer_md=NULL,"
+        "not_found='[]',notices='[]',removed_count=0,finished_at=? WHERE id=?",
+        (now_utc(), turn_id),
+    )
+    conn.execute("DELETE FROM qa_citation WHERE turn_id=?", (turn_id,))

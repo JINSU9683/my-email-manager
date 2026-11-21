@@ -16,6 +16,7 @@ from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.qa_read import QaReader
 from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.core.events import MAIL_PURGED, publish
 from mailmgr.core.llm import load_stage, save_stage
 from mailmgr.core.llm.config import list_stages
 from mailmgr.core.store import Store
@@ -34,13 +35,30 @@ AGENT_STAGES = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry"
 def api(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
     state = SimpleNamespace(
-        entered=Event(), release=Event(), error=None, activity=[], runners=[], used=TokenUsage()
+        entered=Event(),
+        release=Event(),
+        error=None,
+        activity=[],
+        runners=[],
+        used=TokenUsage(),
+        ledger_ids=[],
+        draft_text=None,
     )
     monkeypatch.setattr(BuildWorker, "start", lambda self: None)
     monkeypatch.setattr(BuildWorker, "activity", lambda self: state.activity.append(1))
     monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
 
     def run(*args, **kwargs):
+        ledger = Ledger()
+        for mid in state.ledger_ids:
+            ledger.add_meta(mid, {})
+        kwargs["observe_ledger"](ledger)
+        if state.draft_text:
+            kwargs["event"](dict(type="draft_delta", attempt=1, text=state.draft_text))
+            kwargs["event"](dict(type="draft", attempt=1, text=state.draft_text, outcome="coverage"))
+            kwargs["event"](
+                dict(type="verify", kept=0, removed=[dict(text=state.draft_text, reason="unsupported")])
+            )
         kwargs["progress"]("verify")
         # 한 노드 안의 서브 에이전트 호출처럼 진행 단계가 바뀌지 않아도 토큰은 늘어난다.
         state.used += TokenUsage(1200, 500, 30)
@@ -411,6 +429,8 @@ def test_startup_marks_interrupted_turns_failed_and_closes_runner(api):
     with api.connect() as (client, app):
         turn = client.get(f"/api/qa/turns/{tid}").json()
         assert turn["status"] == "failed" and turn["error"] == "interrupted"
+        assert turn["events"][-1]["error"] == "interrupted"
+        assert turn["process"]["events"] == turn["events"]
         ids = ask(client)
         assert api.entered.wait(2)
         api.release.set()
@@ -425,3 +445,185 @@ def test_startup_marks_interrupted_turns_failed_and_closes_runner(api):
 def test_unknown_or_invalid_id(api, path):
     with api.connect() as (client, _):
         assert client.get("/api/qa/" + path).status_code == (404 if path.endswith("999") else 422)
+
+
+def test_rename_and_events_poll_sse(api):
+    with api.connect() as (client, app):
+        ids = ask(client)
+        assert api.entered.wait(2)
+        cid, tid = ids["conversation_id"], ids["turn_id"]
+        before = client.get(f"/api/qa/conversations/{cid}").json()["updated_at"]
+        renamed = client.patch(f"/api/qa/conversations/{cid}", json={"title": "  새 이름  "})
+        assert renamed.status_code == 200
+        value = client.get(f"/api/qa/conversations/{cid}").json()
+        assert value["title"] == "새 이름" and value["updated_at"] == before
+        for title in (" ", "x" * 101):
+            response = client.patch(f"/api/qa/conversations/{cid}", json={"title": title})
+            assert response.status_code == 422
+            assert response.json()["detail"][0]["loc"][-1] == "title"
+        assert client.patch("/api/qa/conversations/999999", json={"title": "이름"}).status_code == 404
+        first = client.get(f"/api/qa/turns/{tid}").json()["events"]
+        assert first and first[0]["type"] == "stage"
+        assert not client.get(f"/api/qa/turns/{tid}?after={first[-1]['seq']}").json()["events"]
+        api.release.set()
+        wait_idle(app.state.qa_runner)
+        done = client.get(f"/api/qa/turns/{tid}").json()
+        assert done["events"][-1]["type"] == "end"
+        assert done["process"]["events"] == done["events"]
+        response = client.get(f"/api/qa/turns/{tid}/events", headers={"Last-Event-ID": str(first[-1]["seq"])})
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert '"type":"end"' in response.text
+        assert f"id: {first[0]['seq']}\n" not in response.text
+        assert client.get(f"/api/qa/turns/{tid}/events?after={done['events'][-1]['seq']}").text == ""
+
+
+@pytest.mark.parametrize("ending", ["stop", "timeout", "failure"])
+def test_terminal_events_saved_and_retry_clears(api, ending):
+    with api.connect() as (client, app):
+        ids = ask(client)
+        assert api.entered.wait(2)
+        tid = ids["turn_id"]
+        runner = app.state.qa_runner
+        if ending == "stop":
+            client.post(f"/api/qa/turns/{tid}/stop")
+        elif ending == "timeout":
+            runner._timeout(runner._active)
+        else:
+            api.error = RuntimeError("private_details")
+            api.release.set()
+            wait_idle(runner)
+        turn = client.get(f"/api/qa/turns/{tid}").json()
+        assert turn["events"][-1]["type"] == "end"
+        assert turn["events"][-1]["status"] == turn["status"]
+        assert turn["process"]["events"] == turn["events"]
+        assert "private_details" not in json.dumps(turn)
+        old_end = turn["events"][-1]["seq"]
+        api.release.set()
+        wait_idle(runner)
+        api.release.clear()
+        api.entered.clear()
+        api.error = None
+        assert client.post(f"/api/qa/turns/{tid}/retry").status_code == 200
+        assert api.entered.wait(2)
+        current = client.get(f"/api/qa/turns/{tid}").json()
+        assert current["events"][0]["seq"] == 1
+        assert all(e["type"] != "end" for e in current["events"])
+        assert current["process"] == {} and current["events"][-1]["seq"] < old_end
+        api.release.set()
+        wait_idle(runner)
+
+
+def test_sse_host_origin_and_missing_and_after(api):
+    with api.connect() as (client, app):
+        ids = ask(client)
+        tid = ids["turn_id"]
+        assert client.get(f"/api/qa/turns/{tid}/events", headers={"Host": "evil.example"}).status_code in (
+            400,
+            403,
+        )
+        assert client.get(
+            f"/api/qa/turns/{tid}/events", headers={"Origin": "http://evil.example"}
+        ).status_code in (400, 403)
+        assert client.get("/api/qa/turns/999999/events").status_code == 404
+        assert client.get(f"/api/qa/turns/{tid}/events?after=-1").status_code == 422
+        api.release.set()
+        wait_idle(app.state.qa_runner)
+        events = client.get(f"/api/qa/turns/{tid}").json()["events"]
+        response = client.get(f"/api/qa/turns/{tid}/events?after=0", headers={"Last-Event-ID": "99999"})
+        assert [
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        ] == events
+
+
+@pytest.mark.parametrize("ending", ["done", "stopped", "failed", "timeout"])
+def test_all_ledger_sources_are_tracked_on_every_ending(api, ending):
+    with api.connect() as (client, app):
+        source = open_store(api.settings.data_dir, api.settings.config_dir)
+        try:
+            with source.batch() as conn:
+                conn.execute("INSERT INTO mail(id,subject,created_at) VALUES(10,'synthetic','2026-11-21')")
+            api.ledger_ids, api.draft_text = [10], "synthetic_private"
+            ids = ask(client)
+            assert api.entered.wait(2)
+            if ending == "stopped":
+                client.post(f"/api/qa/turns/{ids['turn_id']}/stop")
+            elif ending == "timeout":
+                app.state.qa_runner._timeout(app.state.qa_runner._active)
+            else:
+                if ending == "failed":
+                    api.error = RuntimeError("synthetic")
+                api.release.set()
+                wait_idle(app.state.qa_runner)
+            with source.reader() as conn:
+                assert [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT mail_id FROM qa_turn_mail WHERE turn_id=?", (ids["turn_id"],)
+                    )
+                ] == [10]
+            with source.batch() as conn:
+                publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "user"})
+            assert client.get(f"/api/qa/conversations/{ids['conversation_id']}").status_code == 404
+        finally:
+            api.release.set()
+            wait_idle(app.state.qa_runner)
+            source.close()
+
+
+@pytest.mark.parametrize("ending", ["done", "stopped", "failed", "timeout"])
+def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
+    with api.connect() as (client, app):
+        source = open_store(api.settings.data_dir, api.settings.config_dir)
+        try:
+            with source.batch() as conn:
+                conn.execute("INSERT INTO mail(id,subject,created_at) VALUES(10,'synthetic','2026-11-21')")
+            api.ledger_ids, api.draft_text = [10], "synthetic_private"
+            ids = ask(client)
+            assert api.entered.wait(2)
+            with source.batch() as conn:
+                conn.execute("DELETE FROM mail WHERE id=10")
+            if ending == "stopped":
+                client.post(f"/api/qa/turns/{ids['turn_id']}/stop")
+            elif ending == "timeout":
+                app.state.qa_runner._timeout(app.state.qa_runner._active)
+            else:
+                if ending == "failed":
+                    api.error = RuntimeError("synthetic")
+                api.release.set()
+                wait_idle(app.state.qa_runner)
+            turn = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
+            assert turn["status"] == "failed" and turn["error"] == "source_gone"
+            assert turn["answer_md"] is None
+            assert "synthetic_private" not in json.dumps(turn)
+            assert turn["events"][-1]["error"] == "source_gone"
+        finally:
+            api.release.set()
+            wait_idle(app.state.qa_runner)
+            source.close()
+
+
+def test_observed_draft_source_replacement_uses_existing_purge_trigger(api):
+    with api.connect() as (client, app):
+        source = open_store(api.settings.data_dir, api.settings.config_dir)
+        try:
+            with source.batch() as conn:
+                for mid in (10, 20):
+                    conn.execute(
+                        "INSERT INTO mail(id,subject,created_at) VALUES(?,'synthetic','2026-11-21')", (mid,)
+                    )
+            api.ledger_ids, api.draft_text = [10], "synthetic_private"
+            ids = ask(client)
+            assert api.entered.wait(2)
+            api.release.set()
+            wait_idle(app.state.qa_runner)
+            with source.batch() as conn:
+                publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "restored_replaced", "by": 20})
+            assert client.get(f"/api/qa/conversations/{ids['conversation_id']}").status_code == 200
+            with source.reader() as conn:
+                assert [r[0] for r in conn.execute("SELECT mail_id FROM qa_turn_mail")] == [20]
+            with source.batch() as conn:
+                publish(conn, MAIL_PURGED, {"mail_id": 20, "reason": "user"})
+            assert client.get(f"/api/qa/conversations/{ids['conversation_id']}").status_code == 404
+        finally:
+            source.close()

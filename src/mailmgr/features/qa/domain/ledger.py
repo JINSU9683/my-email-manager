@@ -52,6 +52,17 @@ class Ledger:
     def numbers(self) -> frozenset[int]:
         return frozenset(self._evidence)
 
+    @property
+    def mail_ids(self) -> frozenset[int]:
+        """All registered sources, including drafts that will never be accepted."""
+        evidence = tuple(self._evidence.values())
+        images = tuple(self._images.values())
+        return frozenset(
+            [e.mail_id for e in evidence if e.mail_id is not None]
+            + [mid for e in evidence for mid in e.mail_ids]
+            + [image.mail_id for image in images]
+        )
+
     def get(self, number: int) -> Evidence:
         return self._evidence[number]
 

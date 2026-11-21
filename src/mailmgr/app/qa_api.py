@@ -1,13 +1,19 @@
 """서버 소유 질문 러너와 보관된 질문 대화를 연결한다."""
 
+import asyncio
+import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import closing
 from dataclasses import asdict
+from threading import Lock
+from time import monotonic
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse
 
 from mailmgr.app.qa_read import QaReader
 from mailmgr.core.config.models import QaDocument
@@ -41,6 +47,16 @@ class AskIn(BaseModel):
         if not value.strip():
             raise ValueError("질문을 입력하세요")
         return value
+
+
+class TitleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str = Field(min_length=1, max_length=100)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def trim(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
 
 
 class StagesIn(BaseModel):
@@ -95,6 +111,7 @@ def _describe_turn(store: Store, conn: sqlite3.Connection, turn: dict[str, Any])
 
 def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunner]) -> APIRouter:
     router = APIRouter(prefix="/api/qa")
+    connections, connection_lock = 0, Lock()
 
     def read_turn(tid: int) -> dict[str, Any]:
         turn = get_runner().status(tid)
@@ -118,6 +135,18 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
                 raise _missing()
             value["turns"] = [_describe_turn(store, conn, turn) for turn in value["turns"]]
         return value
+
+    @router.patch("/conversations/{conversation_id}")
+    def rename(conversation_id: Id, value: TitleIn) -> dict[str, str]:
+        store = get_store()
+        own = Store(store.data_dir, config=store.config)
+        try:
+            with own.batch() as conn:
+                if not persistence.rename_conversation(conn, conversation_id, value.title):
+                    raise _missing()
+        finally:
+            own.close()
+        return {"status": "ok"}
 
     @router.delete("/conversations/{conversation_id}")
     def delete(conversation_id: Id) -> dict[str, str]:
@@ -152,8 +181,71 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         return {"conversation_id": cid, "turn_id": tid}
 
     @router.get("/turns/{turn_id}")
-    def turn(turn_id: Id) -> dict[str, Any]:
-        return read_turn(turn_id)
+    def turn(turn_id: Id, after: Annotated[int, Query(ge=0)] = 0) -> dict[str, Any]:
+        result = read_turn(turn_id)
+        result["events"] = [e for e in result["events"] if e["seq"] > after]
+        return result
+
+    @router.get("/turns/{turn_id}/events")
+    def events(
+        turn_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
+    ) -> StreamingResponse:
+        nonlocal connections
+        runner = get_runner()
+        if runner.status(turn_id) is None:
+            raise _missing()
+        if after is None:
+            try:
+                after = max(0, int(request.headers.get("Last-Event-ID", "0")))
+            except ValueError:
+                raise HTTPException(
+                    422,
+                    [{"loc": ["header", "Last-Event-ID"], "msg": "invalid_sequence", "type": "value_error"}],
+                ) from None
+        with connection_lock:
+            if connections >= 4:
+                raise HTTPException(429, "event_connections_limit")
+            connections += 1
+
+        released = False
+
+        def release() -> None:
+            nonlocal connections, released
+            with connection_lock:
+                if not released:
+                    connections -= 1
+                    released = True
+
+        async def stream() -> AsyncIterator[str]:
+            cursor, heartbeat = after, monotonic()
+            try:
+                while not await request.is_disconnected():
+                    turn = runner.status(turn_id)
+                    if turn is None:
+                        return
+                    for value in turn["events"]:
+                        if value["seq"] <= cursor:
+                            continue
+                        cursor = value["seq"]
+                        data = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                        yield f"id: {cursor}\ndata: {data}\n\n"
+                        if value["type"] == "end":
+                            return
+                    if turn["status"] != "running":
+                        return
+                    if monotonic() - heartbeat >= 15:
+                        yield ": keep-alive\n\n"
+                        heartbeat = monotonic()
+                    await asyncio.sleep(0.1)
+            finally:
+                release()
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            background=BackgroundTask(release),
+        )
 
     @router.post("/turns/{turn_id}/stop")
     def stop(turn_id: Id) -> dict[str, Any]:

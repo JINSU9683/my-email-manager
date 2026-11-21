@@ -89,7 +89,7 @@ class FakeLlm:
     def usage(self):
         return self.used
 
-    def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None):
         self.calls.append((stage, list(messages), tools, time_left))
         if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
             # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
@@ -278,7 +278,7 @@ class LocalLlm:
             MemoryCredentialStore(), tmp_path / "logs", config=ConfigStore(tmp_path / "config")
         )
 
-    def call(self, stage, messages, *, tools=None, validate=None, time_left=None):
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None):
         from mailmgr.core.llm.config import DataClass
 
         detached = self.gateway.prepare(
