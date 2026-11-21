@@ -238,10 +238,14 @@ class QaRunner:
                     return
                 if value.get("kind") == "model":
                     prompt = load_stage(self.config, value["stage"]).system_prompt
+                    messages = value["messages"]
+                    if value["stage"] == "qa_main" and messages and messages[0]["type"] == "system":
+                        prompt = "\n\n".join(filter(None, (prompt, messages[0]["content"])))
+                        messages = messages[1:]
                     if prompt:
                         value = {
                             **value,
-                            "messages": [SystemMessage(prompt).model_dump(), *value["messages"]],
+                            "messages": [SystemMessage(prompt).model_dump(), *messages],
                         }
                 writer.write(value)
 

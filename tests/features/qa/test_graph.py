@@ -596,7 +596,13 @@ def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
     assert [entry["kind"] for entry in result.process["ledger"]] == ["chunk"] * 3
     calls = [call for call in deps.llm.calls if call[0] == "qa_main"]
     for call in calls:
-        assert "recall" in [spec.name for spec in call[2]]
+        specs = {spec.name: spec for spec in call[2]}
+        assert "recall" in specs
+        assert specs["find_evidence"].description == (
+            "검색 후보 원문을 돌려준다. 질문과 관련된 후보만 골라 그 번호로 인용한다"
+        )
+        assert isinstance(call[1][0], SystemMessage)
+        assert "recall" in call[1][0].text
     before_recall = [message.text for message in calls[3][1] if isinstance(message, ToolMessage)]
     assert before_recall[0].endswith("[근거 1: 납품 일정 1] 조각 글 생략, recall로 다시 볼 수 있음")
     assert BODY not in before_recall[0]
@@ -611,4 +617,5 @@ def test_grader_exposes_the_original_main_tools_only():
     deps = setup(tool("submit_answer", answer="", not_found=[]))
     run("When?", deps=deps, budget=Budget(max_calls=1))
     assert deps.llm.calls[0][2] == MAIN_TOOLS
+    assert isinstance(deps.llm.calls[0][1][0], HumanMessage)
     assert all(spec.name != "recall" for spec in MAIN_TOOLS)

@@ -7,7 +7,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from typing import Any
 
@@ -200,7 +200,10 @@ RECALL = _spec(
     {"numbers": {"type": "array", "minItems": 1, "maxItems": 8, "items": _MAIL}},
     "numbers",
 )
-DIRECT_TOOLS = (*MAIN_TOOLS[:-1], RECALL, SUBMIT)
+DIRECT_SEARCH = replace(
+    MAIN_TOOLS[0], description="검색 후보 원문을 돌려준다. 질문과 관련된 후보만 골라 그 번호로 인용한다"
+)
+DIRECT_TOOLS = (DIRECT_SEARCH, *MAIN_TOOLS[1:-1], RECALL, SUBMIT)
 
 
 def _validate(value: Any, schema: dict[str, Any]) -> None:

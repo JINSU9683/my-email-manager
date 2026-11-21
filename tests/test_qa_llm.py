@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from core.test_llm_rate_limit import Clock
@@ -102,6 +102,33 @@ def test_image_message_passes_through_fit_unchanged(tmp_path):
     assert result.text == "완료"
     assert sent[0][-1].content == content
     store.close()
+
+
+def test_main_system_addendum_appends_to_configured_prompt(tmp_path):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    sent = []
+
+    class Seen(Chat):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            sent.extend(messages)
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda *args: Seen(callback=lambda: None),
+        config=store.config,
+    )
+    try:
+        stage = load_stage(store.config, "qa_main")
+        save_stage(store.config, replace(stage, system_prompt="Configured base"))
+        QaLlm(store, gateway).call(
+            "qa_main", [SystemMessage("Direct instructions"), HumanMessage("Question")], time_left=5
+        )
+        assert [message.type for message in sent] == ["system", "human"]
+        assert sent[0].text == "Configured base\n\nDirect instructions"
+    finally:
+        store.close()
 
 
 def test_failed_call_records_commit_before_error_is_raised(tmp_path):

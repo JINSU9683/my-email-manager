@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
@@ -240,9 +240,9 @@ def build_graph(
     )
     search_summaries: dict[int, str | None] = {}
     saved_summary, saved_seq = summary, summary_upto_seq
-    base_chars = len(package_prompt("qa_main")) + len(
-        json.dumps([t.native() for t in executor.specs], ensure_ascii=False)
-    )
+    addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
+    prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
+    base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
 
     def guard() -> None:
         check_cancel()
@@ -371,9 +371,7 @@ def build_graph(
             )
 
         specs = (SUBMIT,) if final else executor.specs
-        reserve = len(package_prompt("qa_main")) + len(
-            json.dumps([t.native() for t in specs], ensure_ascii=False)
-        )
+        reserve = prompt_chars + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
         context = list(state["messages"])
         for index in list(search_summaries)[:-2]:
             if short := search_summaries[index]:
@@ -398,7 +396,8 @@ def build_graph(
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         try:
-            result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
+            sent = [SystemMessage(addendum), *messages] if addendum else messages
+            result = deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
         except InterruptedError:
             raise
         except Exception as exc:
