@@ -6,7 +6,6 @@ from typing import Any, Literal
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.config.models import QaDocument
 
-
 EvidenceMode = Literal["grader", "direct"]
 
 

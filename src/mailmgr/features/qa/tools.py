@@ -834,10 +834,10 @@ class Executor:
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
         if call.name == "find_evidence":
-            result = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
-            text = self._evidence(result, full=self.evidence_mode == "direct")
+            searched = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
+            text = self._evidence(searched, full=self.evidence_mode == "direct")
             if self.evidence_mode == "direct":
-                self.search_summary = self._search_summary(result.evidence)
+                self.search_summary = self._search_summary(searched.evidence)
         elif call.name == "recall":
             text = self._recall(args["numbers"])
         elif call.name == "explore":
