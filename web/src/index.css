@@ -227,6 +227,29 @@ mark { background: #fef08a; color: inherit; }
 .mail-list-details:empty { display: none; }
 .mail-list-details .search-badge { margin: 0; font-size: 11px; }
 .mail-list-details .hint { padding: 0 6px; font-size: 11px; }
+.mail-list-content.cards-list-content {
+  grid-template-areas: "subject date" "details details" "preview preview";
+  align-content: center; row-gap: 3px;
+}
+.cards-list-content .mail-list-details { margin: 0; align-items: baseline; }
+.cards-state { display: inline-block; border-radius: 4px; background: #eef2f6; color: #475569; padding: 0 6px; }
+.cards-state-open { background: #fef3c7; color: #854d0e; }
+.cards-state-resolved { background: #dcfce7; color: #166534; }
+.cards-failed { background: #fee2e2; color: #991b1b; }
+.cards-detail { min-width: 0; overflow-wrap: anywhere; }
+.cards-detail header p { margin: .3rem 0; }
+.cards-detail section { border-top: 1px solid #e5e7eb; margin-top: 16px; padding-top: 12px; }
+.cards-detail h4 { margin: 0 0 .5rem; }
+.cards-ai-notice { margin: 0 0 16px; padding: 8px 12px; background: #fef3c7; color: #713f12; }
+.cards-judgment { font-size: .8rem; color: #475569; }
+.cards-mails, .cards-items { list-style: none; padding: 0; margin: 0; }
+.cards-mails > li + li, .cards-items > li + li { border-top: 1px solid #e5e7eb; }
+.cards-mail-link { display: grid; gap: 4px; padding: 8px 0; }
+.cards-mail-heading, .cards-item-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.cards-mail-heading, .cards-item-meta { font-size: .85rem; color: #475569; }
+.cards-items li { padding: 8px 0; }
+.cards-items p { margin: 0 0 4px; }
+.cards-evidence { display: inline-block; margin-top: 4px; }
 .search-group { border-bottom: 1px solid #dedede; }
 .search-group > .actions { padding: 0 28px 8px; }
 .thread-list .mail-list-content, .quoted-by .mail-list-content { padding: 10px 12px; }

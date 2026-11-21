@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -23,6 +22,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatResult
 
+from mailmgr.core.llm.cli_process import CliImages, json_objects, run_cli
 from mailmgr.core.llm.codex import _SAFE_ARG, resolve_executable
 
 # 시스템 메시지가 없을 때 쓰는 짧은 시스템 프롬프트. 기본 프롬프트(37만 토큰)를 쓰지 않게 늘 준다.
@@ -35,8 +35,16 @@ _EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 _PARENT_SESSION_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
 
 
-def build_command(executable: str, model: str, effort: str | None, system_prompt: str) -> list[str]:
-    if not _SAFE_ARG.match(model):
+def build_command(
+    executable: str,
+    model: str,
+    effort: str | None,
+    system_prompt: str,
+    *,
+    schema: dict[str, Any] | None = None,
+    stream: bool = False,
+) -> list[str]:
+    if not _SAFE_ARG.fullmatch(model):
         raise ValueError(f"허용하지 않는 모델 이름 형식: {model!r}")
     if effort is not None and effort not in _EFFORTS:
         raise ValueError(f"허용하지 않는 effort: {effort!r}")
@@ -51,7 +59,7 @@ def build_command(executable: str, model: str, effort: str | None, system_prompt
         "--model",
         model,
         "--output-format",
-        "json",
+        "stream-json" if stream else "json",
         "--system-prompt",
         system_prompt,
         "--tools",
@@ -64,18 +72,22 @@ def build_command(executable: str, model: str, effort: str | None, system_prompt
     ]
     if effort:
         cmd += ["--effort", effort]
+    if schema is not None:
+        cmd += ["--json-schema", json.dumps(schema, separators=(",", ":"))]
+    if stream:
+        cmd += ["--input-format", "stream-json", "--verbose"]
     return cmd
 
 
-def render_prompt(messages: Sequence[BaseMessage]) -> str:
+def render_prompt(messages: Sequence[BaseMessage], images: CliImages) -> str:
     """시스템 메시지를 뺀 대화를 한 프롬프트로 합친다. 사용자 메시지 하나면 그 글만 보낸다."""
     rest = [m for m in messages if not isinstance(m, SystemMessage)]
     if len(rest) == 1 and isinstance(rest[0], HumanMessage):
-        return rest[0].text
+        return images.text(rest[0])
     parts = []
     for m in rest:
         role = "user" if isinstance(m, HumanMessage) else "assistant" if isinstance(m, AIMessage) else m.type
-        parts.append(f"<{role}>\n{m.text}\n</{role}>")
+        parts.append(f"<{role}>\n{images.text(m)}\n</{role}>")
     parts.append("Answer the last user message directly.")
     return "\n\n".join(parts)
 
@@ -87,8 +99,10 @@ def _usage(payload: dict[str, Any]) -> UsageMetadata | None:
 
     def count(key: str) -> int:
         value = raw.get(key)
-        return value if isinstance(value, int) and value >= 0 else 0
+        return value if type(value) is int and value >= 0 else 0
 
+    if not any(type(raw.get(k)) is int for k in ("input_tokens", "output_tokens")):
+        return None
     cache_read = count("cache_read_input_tokens")
     # langchain-anthropic과 같은 규약: 입력은 캐시 읽기·쓰기를 포함한 전체, 캐시 읽기는 따로 둔다.
     total_input = count("input_tokens") + count("cache_creation_input_tokens") + cache_read
@@ -97,28 +111,20 @@ def _usage(payload: dict[str, Any]) -> UsageMetadata | None:
         input_tokens=total_input,
         output_tokens=output,
         total_tokens=total_input + output,
-        input_token_details=InputTokenDetails(cache_read=cache_read),
+        input_token_details=(
+            InputTokenDetails(cache_read=cache_read) if "cache_read_input_tokens" in raw else {}
+        ),
     )
 
 
-def parse_output(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
-    """`--output-format json`의 결과 한 개를 읽는다. 오류 결과·종료 코드 오류는 예외다."""
-    payload: Any = None
-    text = (stdout or "").strip()
-    for candidate in (text, text.splitlines()[-1] if text else ""):
-        try:
-            payload = json.loads(candidate)
-            break
-        except ValueError:
-            continue
+def parse_output(returncode: int, stdout: str) -> dict[str, Any]:
+    try:
+        payload: Any = json.loads(stdout)
+    except ValueError:
+        # stream-json에서는 마지막 결과 이벤트만 읽는다.
+        payload = next((e for e in reversed(list(json_objects(stdout))) if e.get("type") == "result"), None)
     if returncode != 0 or not isinstance(payload, dict) or payload.get("is_error"):
-        detail = ""
-        if isinstance(payload, dict):
-            detail = str(payload.get("result") or payload.get("subtype") or "")
-        detail = (detail or (stderr or stdout or "")).strip()[-500:]
-        raise RuntimeError(f"claude -p 실패(종료 코드 {returncode}): {detail}")
-    if not isinstance(payload.get("result"), str):
-        raise RuntimeError("claude -p 응답에 result가 없다")
+        raise RuntimeError(f"claude -p 실패(종료 코드 {returncode})")
     return payload
 
 
@@ -140,26 +146,41 @@ class ChatClaudeCli(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         system = "\n\n".join(m.text for m in messages if isinstance(m, SystemMessage)).strip()
-        cmd = build_command(
-            resolve_executable(self.executable), self.model, self.effort, system or DEFAULT_SYSTEM_PROMPT
-        )
+        exe, *prefix = resolve_executable(self.executable)
         env = {k: v for k, v in os.environ.items() if k not in _PARENT_SESSION_ENV}
-        with tempfile.TemporaryDirectory(prefix="mailmgr-claude-") as workdir:
-            proc = subprocess.run(  # noqa: S603  # 인자는 목록으로 넘기고 셸을 쓰지 않는다
+        schema = kwargs.get("output_schema")
+        with tempfile.TemporaryDirectory(prefix="mailmgr-claude-") as tmp:
+            root = Path(tmp)
+            workdir = root / "work"
+            workdir.mkdir()
+            images = CliImages(root)
+            prompt = render_prompt(messages, images)
+            stream = bool(images.files)
+            cmd = build_command(
+                exe,
+                self.model,
+                self.effort,
+                system or DEFAULT_SYSTEM_PROMPT,
+                schema=schema,
+                stream=stream,
+            )
+            cmd[1:1] = prefix
+            proc = run_cli(
                 cmd,
-                input=render_prompt(messages),  # 명령줄 길이 제한, 프로세스 목록 노출 방지
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                input=images.stream_input(prompt) if stream else prompt,
                 timeout=self.timeout,
-                check=False,
                 cwd=workdir,
                 env=env,
+                cancelled=kwargs.get("cancelled"),
             )
-        payload = parse_output(proc.returncode, proc.stdout, proc.stderr)
+        payload = parse_output(proc.returncode, proc.stdout)
+        structured, result = payload.get("structured_output"), payload.get("result")
+        if schema is not None and structured is not None:
+            result = json.dumps(structured, ensure_ascii=False)
+        if not isinstance(result, str):
+            if schema is None:
+                raise RuntimeError("claude -p 응답에 result가 없다")
+            result = ""  # 스키마 응답 누락은 게이트웨이가 형식 오류로 재시도한다.
         metadata = {"stop_reason": payload["stop_reason"]} if payload.get("stop_reason") else {}
-        message = AIMessage(
-            payload["result"].strip(), usage_metadata=_usage(payload), response_metadata=metadata
-        )
+        message = AIMessage(result.strip(), usage_metadata=_usage(payload), response_metadata=metadata)
         return ChatResult(generations=[ChatGeneration(message=message)])

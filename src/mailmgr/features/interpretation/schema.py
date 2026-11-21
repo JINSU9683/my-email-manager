@@ -131,3 +131,14 @@ ALTER TABLE file_relation ADD COLUMN method TEXT NOT NULL DEFAULT 'llm' CHECK (m
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=6,
+        sql="""
+ALTER TABLE thread_card ADD COLUMN detail TEXT NOT NULL DEFAULT '' CHECK(length(detail)<=600);
+ALTER TABLE thread_card ADD COLUMN detail_hash TEXT NOT NULL DEFAULT '';
+""",
+    )
+)

@@ -1,0 +1,169 @@
+"""합성 카드 탭과 실제 뷰어의 브라우저 계약."""
+
+import os
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fastapi import FastAPI
+
+from mailmgr.app.viewer_settings import save_viewer_settings
+from mailmgr.features.ingestion.normalize import Normalizer
+
+from ..ingestion.synth import put
+from .test_browser import serve_viewer
+from .test_cards import add_card, add_item
+from .test_mailbox import add_mail
+from .test_viewer import env as env
+from .test_viewer import synthetic
+
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인"),
+]
+
+
+def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> None:
+    store, cap, scan, folder = env
+    save_viewer_settings(store.config, True)
+    quote = "이 문장을 근거로 삼습니다."
+    mid = put(
+        cap,
+        scan,
+        folder,
+        synthetic(f'<p>{quote}</p><img src="https://track.test/pixel">'),
+    )
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    store.writer.execute("INSERT INTO triage_override VALUES (?,'indexed','now')", (mid,))
+    tid = store.writer.execute("SELECT thread_id FROM thread_member WHERE mail_id=?", (mid,)).fetchone()[0]
+    store.writer.execute("UPDATE thread SET title='첫 합성 카드' WHERE id=?", (tid,))
+    store.writer.execute("UPDATE mail SET received_at='2026-11-30T00:00:00Z' WHERE id=?", (mid,))
+    add_card(store, tid, summary="합성 요약", members=(mid,), basis=mid, truncated=True)
+    detail = "합성 시험의 배경과 진행 경과"
+    store.writer.execute("UPDATE thread_card SET detail=? WHERE thread_id=?", (detail, tid))
+    add_item(store, tid, 1, mid, quote=quote)
+    for offset in range(1, 54):
+        add_mail(store, mid + offset, thread=tid + offset, sender="synthetic@example.test")
+        add_card(store, tid + offset, summary="추가 카드")
+    store.writer.execute(
+        "UPDATE thread_card SET status='failed',state='unknown' WHERE thread_id=?", (tid + 1,)
+    )
+
+    def configure(app: FastAPI) -> None:
+        from mailmgr.app.cards import card_services
+        from mailmgr.app.mailbox import mailbox_services
+        from mailmgr.app.viewer_api import cards_router, mailbox_router
+
+        app.include_router(cards_router(lambda: store, card_services))
+        app.include_router(mailbox_router(lambda: store, mailbox_services))
+
+        @app.get("/api/setup")
+        async def setup() -> dict:
+            return {"completed": True}
+
+        @app.get("/api/health")
+        async def health() -> dict:
+            return {"status": "ok", "version": "test"}
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with serve_viewer(store, configure=configure) as origin, sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        external: list[str] = []
+
+        def network(route: object) -> None:
+            if route.request.url.startswith(origin + "/"):
+                route.continue_()
+            else:
+                external.append(route.request.url)
+                route.abort()
+
+        context.route("**/*", network)
+        page = context.new_page()
+
+        def blank_setup(route: object) -> None:
+            route.fulfill(json={"completed": False, "sources": []})
+
+        page.route("**/api/setup", blank_setup)
+        page.goto(origin + "/#cards")
+        tab = page.get_by_role("button", name="스레드 카드", exact=True)
+        sync_api.expect(page.get_by_text("초기 구축을 마치면 스레드 카드를 볼 수 있습니다.")).to_be_visible()
+        sync_api.expect(tab).to_have_count(0)
+        page.unroute("**/api/setup", blank_setup)
+        page.goto(origin + "/")
+        page.reload()
+        sync_api.expect(tab).to_be_visible()
+        visible_tabs = page.locator("nav .tab").all_text_contents()
+        assert visible_tabs.index("스레드 카드") == visible_tabs.index("메일함") + 1
+        tab.click()
+        assert page.url.endswith("#cards")
+        listing = page.get_by_role("listbox", name="스레드 카드 목록")
+        options = listing.get_by_role("option")
+        sync_api.expect(options).to_have_count(50)
+        options.last.scroll_into_view_if_needed()
+        listing.evaluate("element => element.scrollTop = element.scrollHeight")
+        sync_api.expect(options).to_have_count(54)
+        listing.evaluate("element => element.scrollTop = 0")
+        listing.press("ArrowDown")
+        sync_api.expect(page.get_by_text("AI가 만든 카드입니다. 원문과 다를 수 있습니다")).to_be_visible()
+        sync_api.expect(page.get_by_text("일부 메일만 보고 만든 카드")).to_be_visible()
+        reading = page.locator(".cards-detail")
+        sync_api.expect(reading.get_by_role("heading", name="상세", exact=True)).to_be_visible()
+        sync_api.expect(reading.get_by_text(detail, exact=True)).to_be_visible()
+        assert reading.locator("section > h4").all_text_contents()[:3] == ["요약", "상세", "진행 상태"]
+        sync_api.expect(reading.get_by_text("AI 판단", exact=True)).to_have_count(3)
+        sync_api.expect(listing.get_by_text(detail, exact=True)).to_have_count(0)
+        assert page.url.endswith(f"#cards/{tid}")
+        assert (
+            listing.bounding_box()["x"]
+            < page.get_by_role("region", name="스레드 카드 상세").bounding_box()["x"]
+        )
+
+        listing.press("ArrowDown")
+        sync_api.expect(options.nth(1)).to_have_attribute("aria-selected", "true")
+        sync_api.expect(reading.get_by_text("추가 카드", exact=True)).to_be_visible()
+        sync_api.expect(reading.get_by_role("heading", name="상세", exact=True)).to_have_count(0)
+        listing.press("ArrowUp")
+        sync_api.expect(options.first).to_have_attribute("aria-selected", "true")
+        with page.expect_popup() as opened:
+            page.get_by_role("link", name=quote, exact=True).click()
+        viewer = opened.value
+        body = viewer.frame_locator('iframe[title="메일 본문"]')
+        sync_api.expect(body.locator("mark[data-evidence]")).to_have_text(quote)
+        assert parse_qs(urlsplit(viewer.url).fragment) == {"find": [quote]}
+        viewer.wait_for_load_state("networkidle")
+        viewer.close()
+
+        page.get_by_role("button", name="미결", exact=True).click()
+        page.get_by_label("빠른 거르기", exact=True).fill("합성 요약")
+        sync_api.expect(options).to_have_count(1)
+        assert parse_qs(urlsplit(page.url).query) == {"state": ["open"], "q": ["합성 요약"]}
+        page.reload()
+        sync_api.expect(page.get_by_label("빠른 거르기", exact=True)).to_have_value("합성 요약")
+        sync_api.expect(options.first).to_have_attribute("aria-selected", "true")
+        page.set_viewport_size({"width": 899, "height": 1000})
+        sync_api.expect(listing).not_to_be_visible()
+        page.get_by_role("button", name="목록으로", exact=True).click()
+        sync_api.expect(listing).to_be_visible()
+        options.first.click()
+        sync_api.expect(listing).not_to_be_visible()
+        page.get_by_role("link", name=f"메일 {mid} 한 줄", exact=False).click()
+        assert page.url.endswith(f"#mail/{mid}")
+        sync_api.expect(page.get_by_role("button", name="메일함", exact=True)).to_have_class("tab active")
+        sync_api.expect(page.locator('iframe[title="메일 본문"]')).to_be_visible()
+        tab.click()
+        page.get_by_role("button", name="목록으로", exact=True).click()
+        sync_api.expect(page.get_by_label("빠른 거르기", exact=True)).to_have_value("합성 요약")
+        page.get_by_role("button", name="카드 실패만", exact=True).click()
+        sync_api.expect(page.get_by_text("조건에 맞는 카드 없음", exact=True)).to_be_visible()
+        page.get_by_role("button", name="거르기 지우기", exact=True).click()
+        page.get_by_role("button", name="카드 실패만", exact=True).click()
+        sync_api.expect(options.get_by_text("카드 실패", exact=True)).to_be_visible()
+
+        store.writer.execute("DELETE FROM thread_card")
+        page.reload()
+        sync_api.expect(
+            page.get_by_text("아직 만든 스레드 카드가 없습니다(메일 해석 시간대에 만들어집니다)", exact=True)
+        ).to_be_visible()
+        page.wait_for_load_state("networkidle")
+        assert external == []
+        browser.close()

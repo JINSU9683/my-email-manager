@@ -1,5 +1,6 @@
 """정형 조회와 원문 읽기의 대상·필터·파일 경계."""
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, time
 from pathlib import Path
@@ -210,7 +211,9 @@ def test_quote_only_text_does_not_verify_a_card_item(qa_store: Store) -> None:
 
     deps = replace(setup(), read=read)
     ledger = Ledger()
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("thread_status", mail_id=1, view="items")
+    )
     assert "항목 글 1" not in text
     assert all(ledger.get(n).kind != "passage" for n in ledger.numbers)
 
@@ -600,9 +603,43 @@ def test_card_state_and_item_completion_are_never_shown(qa_store: Store) -> None
     assert not hasattr(card.items[0], "item_state")
 
     deps = replace(setup(), read=port)
-    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(
+        tool("thread_status", mail_id=1, view="items")
+    )
     assert "요청(안내용): 항목 글 1" in text
     assert all(value not in text for value in ("미결", "종결", "완료", "비공개", "open", "done"))
+
+
+def test_thread_card_and_status_do_not_read_viewer_detail(qa_store: Store) -> None:
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.tools import Executor
+
+    from .fakes import setup, tool
+
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=1, body="합성 메일 본문 1입니다.")
+    _insert_card(conn, 1, (1,))
+    detail = "카드 탭 전용 상세 문장"
+    conn.execute("UPDATE thread_card SET detail=? WHERE thread_id=1", (detail,))
+
+    def authorize(action, table, column, database, source):
+        if (action, table, column) == (sqlite3.SQLITE_READ, "thread_card", "detail"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(authorize)
+    try:
+        port = reader(qa_store)
+        card = port.thread_card(1)
+        assert card is not None and card.summary == "합성 카드 요약" and not hasattr(card, "detail")
+        status = port.thread_status(1)
+        assert status is not None and status.card == card
+        deps = replace(setup(), read=port)
+        text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+        assert "합성 카드 요약" in text and detail not in text
+    finally:
+        conn.set_authorizer(None)
 
 
 def test_items_of_excluded_or_purged_members_are_never_shown(qa_store: Store) -> None:

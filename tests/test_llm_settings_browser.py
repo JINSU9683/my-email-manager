@@ -51,6 +51,7 @@ def test_llm_tab_lists_thread_card_stage(tmp_path: Path) -> None:
                 page.get_by_role("tab", name="LLM 단계", exact=True).click()
                 select = page.get_by_label("단계 선택")
                 expect(select.locator('option[value="thread_card"]')).to_have_text("스레드 카드")
+                expect(select.locator('option[value="thread_card_detail"]')).to_have_text("스레드 카드 상세")
                 select.select_option("thread_card")
                 expect(page.get_by_text("프롬프트 파일:", exact=False)).to_contain_text("thread_card.md")
                 expect(page.get_by_label("시스템 프롬프트", exact=True)).not_to_have_value("")

@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from features.qa.fakes import setup, tool
+from features.qa.fakes import BODY, setup, tool
 from mailmgr.app import cli
 from mailmgr.app.assembly import open_store
 from mailmgr.app.qa_eval_api import make_router
@@ -141,6 +141,68 @@ def test_repeat_writes_one_report_per_run_and_aggregate_file(repeat_cli, tmp_pat
     assert output.count("평가 1문항") == 3
     assert "3회 평균" in output and "최소" in output and "최대" in output
     assert "unresolved" in output
+
+
+def test_repeat_reports_judged_and_unknown_denominators_by_type(repeat_cli, tmp_path, monkeypatch, capsys):
+    from features.qa.test_evaluation import question, result
+    from mailmgr.features.qa import evaluation
+
+    invoke, _, runner = repeat_cli
+    questions = [
+        question("fact", "unresolved", must=("합성 정답",)),
+        question("unscored", "unresolved"),
+        question("unknown", "unresolved", ids=()),
+        question("unknown_miss", "unresolved", ids=()),
+        question("body", "body", must=("합성 정답",)),
+    ]
+    monkeypatch.setattr(evaluation, "load_questions", lambda *a: questions)
+    replies = iter(
+        [result("합성 정답"), result(), result("", (), "unknown"), result(), result("합성 정답")] * 2
+    )
+    monkeypatch.setattr(runner, "run_once", lambda *a: next(replies))
+    invoke("--repeat", 2, "--report", tmp_path / "R.jsonl")
+
+    output = capsys.readouterr().out
+    assert output.count("유형 unresolved · 판정 정확 1/1문항 · 모름 정확 1/2문항") == 2
+    assert (
+        "유형 unresolved · 판정 정확 평균 1.00/1문항 (최소 1, 최대 1) · 모름 정확 평균 1.00/2문항" in output
+    )
+    assert all("모름 정확" not in line for line in output.splitlines() if line.startswith("유형 body"))
+    aggregate = json.loads((tmp_path / "R.repeat.json").read_text(encoding="utf-8"))
+    assert aggregate["by_type"]["unresolved"] == {
+        "count": 4,
+        "judged_questions": 1,
+        "judged_correct": {"mean": 1.0, "min": 1, "max": 1},
+        "unknown_questions": 2,
+        "unknown_correct": {"mean": 1.0, "min": 1, "max": 1},
+    }
+
+
+def test_rejudge_prints_same_type_metrics_for_old_reports(repeat_cli, tmp_path, capsys):
+    from features.qa.test_evaluation import question, result
+    from mailmgr.features.qa import evaluation
+
+    invoke, calls, _ = repeat_cli
+    questions = [
+        question("fact", "unresolved", must=("합성 정답",)),
+        question("unknown", "unresolved", ids=()),
+    ]
+    reports = [tmp_path / f"old-{i}.jsonl" for i in range(2)]
+    for report in reports:
+        replies = iter([result("합성 정답"), result("", (), "unknown")])
+        evaluation.evaluate(questions, lambda *a, replies=replies: next(replies), report=report)
+        rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+        for row in rows:
+            row.pop("must_contain", None)
+            row["score"].pop("judged_correct")
+        report.write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+
+    invoke("--rejudge", reports[0], "--rejudge", reports[1])
+
+    assert not calls
+    output = capsys.readouterr().out
+    assert output.count("유형 unresolved · 판정 정확 1/1문항 · 모름 정확 1/1문항") == 2
+    assert "판정 정확 평균 1.00/1문항 (최소 1, 최대 1) · 모름 정확 평균 1.00/1문항" in output
 
 
 def test_repeat_resume_skips_finished_runs_and_continues_partial_run(repeat_cli, eval_store, tmp_path):
@@ -567,9 +629,10 @@ def test_eval_api_start_progress_stop(eval_store):
 
 
 def test_eval_api_completes_and_restores_last_result(eval_store):
+    unknown = tool("submit_answer", answer="", not_found=[])
     runner = QaRunner(
         eval_store.data_dir,
-        lambda _: setup(tool("submit_answer", answer="", not_found=[])),
+        lambda _: setup(unknown, {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}, unknown),
         config=eval_store.config,
     )
 
@@ -590,8 +653,8 @@ def test_eval_api_completes_and_restores_last_result(eval_store):
             assert status["status"] == "done" and status["result"]["unknown_accuracy"] == 1
         with client_for_router() as client:
             result = client.get("/api/qa/eval").json()["result"]
-            # 메인 호출 1회 + 답 점검 1회
-            assert result["questions"] == 1 and result["max_calls"] == 2
+            # 메인 호출 2회 + 자동 근거 찾기 1회 + 답 점검 1회
+            assert result["questions"] == 1 and result["max_calls"] == 4
     finally:
         runner.close()
 

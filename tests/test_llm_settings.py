@@ -54,6 +54,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "attachment_description",
             "mail_interpretation",
             "thread_card",
+            "thread_card_detail",
             "query_rewrite",
             "eval_question",
             "qa_eval_judge",
@@ -72,6 +73,10 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
         from mailmgr.app.build.api import STAGE_LABELS
 
         assert STAGE_LABELS["thread_card"] == "스레드 카드"
+        assert STAGE_LABELS["thread_card_detail"] == "스레드 카드 상세"
+        detail_stage = stages["thread_card_detail"]
+        assert detail_stage["max_tokens"] == 1024 and detail_stage["response_format"] is None
+        assert detail_stage["prompt_path"].endswith("thread_card_detail.md")
         agent = {
             "qa_main",
             "qa_evidence",

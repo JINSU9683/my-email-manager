@@ -1,9 +1,9 @@
 ---
 type: Design
 title: 메일 뷰어
-description: 메일함 목록(2단 화면, 스레드 접기, 필터, 커서 불러오기)과 원본 본문(HTML·RTF·텍스트)을 Outlook과 같은 모양으로 보여 주는 방법, 본문 이미지·첨부 미리보기, 외부 이미지 표시 설정과 스크립트 격리, 근거 위치 강조
+description: 메일함 목록(2단 화면, 스레드 접기, 필터, 커서 불러오기)과 원본 본문(HTML·RTF·텍스트)을 Outlook과 같은 모양으로 보여 주는 방법, 본문 이미지·첨부 미리보기, 외부 이미지 표시 설정과 스크립트 격리, 근거 위치 강조, 스레드 카드 탭
 status: accepted
-last_updated: 2026-11-14
+last_updated: 2026-11-20
 ---
 
 # 메일 뷰어
@@ -79,6 +79,43 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 - 성능(`tests/perf`, 합성 5만 통): 첫 쪽·필터 변경 1초, 다음 쪽 0.5초(수용 기준).
 - 화면(Playwright): 2단·1단 전환, ↑/↓·Enter, 주소 유지, 빈 상태 두 가지, 목록에서 연 뷰어도 외부 요청 0건.
 
+## 스레드 카드 탭
+
+[스레드 카드 탭 명세](../product-specs/mail-viewer-spec.md#스레드-카드-탭)를 구현한다(2026-11-20). 카드 표(`thread_card`·`thread_card_mail`·`thread_card_item`)는 interpretation 기능이 가지며, 만드는 방법은 [적재 단계 구조화 설계](ingest-structuring-design.md)에 있다. 이 탭은 읽기만 한다.
+
+### 모듈
+
+메일함과 같은 모양이다. 기능끼리 import하지 않는다(`lint-imports`).
+
+| 위치 | 하는 일 |
+|---|---|
+| `features.viewer.cards` | 목록 줄·상세·거르기·커서 정의와 `CardQueryPort` |
+| `features.interpretation` 읽기 함수(`card_read.py`) | 카드 목록 후보(상태·실패·요약 글자 거르기, 항목 종류별 수)와 상세(요약, 상태와 근거, 메일 한 줄·역할, 항목 전체, 방식·모델·만든 시각·`mail_count`·`truncated`)를 읽는다. 질문용 `qa_read.thread_card`(상태를 읽지 않음)와 따로 둔다 |
+| `app/cards.py` | 포트 구현. interpretation 읽기 함수와 메일함이 쓰는 ingestion·triage 읽기 함수(대상 메일, 스레드 제목·참여자·최근 시각, 메일 머리글)를 잇는다 |
+| `app/viewer_api.py` 또는 새 라우터 | `GET /api/cards`(목록), `GET /api/cards/{thread_id}`(상세). 기존 Host·Origin 검사 |
+| `web/src/cards.tsx` | 탭 화면. 목록 줄은 `mail-list.tsx`의 행 모양을 따르고, 거르기 칩은 `filter-chip.tsx`를 쓴다 |
+
+### 질의
+
+- **대상 스레드**: `thread_card` 행이 있고 대상 메일(메일함과 같은 기준: 등재·기록 전용, 정규화된 본문)이 하나 이상인 스레드. 최근 시각·메일 수는 메일함 스레드 보기와 같은 기준(대상 메일만, 받은 시각 우선)으로 질의에서 집계한다.
+- **거르기**: `q`(제목·카드 요약 부분 일치), `state=open|resolved|unknown`(반복 가능), `failed=1`(실패 카드만). 사용자 값은 모두 SQL 매개변수로 바인딩한다.
+- **커서**: 메일함과 같은 (최근 시각, 스레드 번호) 불투명 커서, 50줄씩. 오프셋은 쓰지 않는다.
+- **상세**: 메일 줄은 지금 대상인 구성원만, 보낸 시각 순서. 카드에 한 줄이 없는 대상 메일(카드 뒤에 온 메일)도 머리글만으로 넣고 "카드 이후"로 표시한다. 그 수가 "카드 이후 새 메일 N통"이다. 항목은 `seq` 순서이며 근거 메일이 대상이 아니면 뺀다. 상태 근거 메일이 대상이 아니면 근거 문장을 보이지 않는다.
+- **목록 줄 JSON**: `thread_id`, `subject`, `last_at`, `mail_count`, `status`(`done`·`failed`), `state`, `summary`, `counts`(`decision`·`change`·`result`·`action`).
+- **상세 JSON**: 목록 줄 필드 + `detail`(빈 글이면 화면이 칸을 숨긴다, 상세 단계 `thread_card_detail`), `participants`, `first_at`, `method`, `model`, `created_at`, `truncated`, `new_mails`, `state_mail_id`, `state_quote`, `mails[]`(`mail_id`, `sent_at`, `sender`, `role`, `line`, `after_card`), `items[]`(`kind`, `text`, `owner`, `due`, `item_state`, `mail_id`, `quote`).
+
+### 화면
+
+- 2단·1단 전환, ↑/↓ 이동, 주소(`#cards/{스레드 번호}` + 거르기 쿼리) 유지는 메일함과 같다.
+- 메일 줄을 누르면 그 메일을 뷰어로 연다(`#mail/{번호}`). 근거 문장을 누르면 질문 탭의 출처 열기와 같은 방법(`/mail/{번호}#…` 근거 매개변수)으로 열어 근거 문장을 강조한다.
+- 진행 상태·완료 여부에는 "AI 판단" 표시를 붙이고, 상세 맨 위에 "AI가 만든 카드입니다. 원문과 다를 수 있습니다"를 늘 보인다.
+
+### 시험
+
+- 질의: 대상 거르기(제외 메일만인 스레드 숨김, 제외 메일의 한 줄·항목·상태 근거 숨김), 실패 카드 표시, 거르기 조합, 커서 경계(같은 시각 여러 줄), 카드 이후 메일 수, 카드 표가 없는 옛 DB에서 빈 목록.
+- API: 잘못된 커서·상태 값 400, 없는 스레드 404.
+- 성능(`tests/perf`, 합성 5만 통·2만 5천 카드): 첫 쪽·거르기 1초, 다음 쪽 0.5초.
+- 화면(Playwright): 탭 이동과 주소 유지, 2단·1단, 근거 문장을 눌러 뷰어 강조, 빈 상태 두 가지, 외부 요청 0건.
 ## 본문 만들기
 
 1. **원본 고르기**: `MailReadPort`가 원본 개체에서 HTML 본문(`PR_HTML`) → RTF에서 꺼낸 HTML(캡슐화된 HTML) → 순수 RTF → 텍스트 순서로 첫 번째 있는 것을 준다. 정규화가 쓰는 `body.py`와 같은 추출을 쓴다. 복원된 메일(원본 없음)은 정규화한 새 본문 Markdown을 HTML로 바꿔 보이고 "원본 없음(인용에서 복원)"을 표시한다. 머리글 아래에 "인용한 메일" 목록을 둔다. `MailView.quoted_by`는 `body_block.quoted_mail_id`가 이 메일인 복원 아닌 메일(보낸 시각 순)이며, 각 항목은 id·제목·보낸 사람·보낸 시각과 사본 위치(`mail_copy`의 원천·폴더·상태)를 담는다. 메일함 읽기 창에서는 누르면 그 메일로 바뀌고, 따로 연 뷰어에서는 `/mail/{id}`로 이동한다.

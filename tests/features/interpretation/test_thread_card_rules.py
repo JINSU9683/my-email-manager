@@ -73,6 +73,29 @@ def test_check_reply_raises_only_for_retry_reasons():
         check_reply(json.dumps(reply() | {"mails": [dict(n=99, line="가짜")]}), 1)
 
 
+@pytest.mark.parametrize(
+    ("detail", "expected", "clipped"),
+    [
+        ("가" * 600, "가" * 600, False),
+        ("가" * 601, "가" * 600, True),
+        ("확인했습니다. 대상은 2.5mm " + "가" * 600, "확인했습니다.", True),
+        ("확인했습니다." + "가" * 600, "확인했습니다.", True),
+        ("확인했습니다。다음은 " + "가" * 600, "확인했습니다。", True),
+        ("확인했습니다! 결정했습니다.” " + "가" * 600, "확인했습니다! 결정했습니다.”", True),
+        ("가" * 599 + ". " + "나" * 10, "가" * 599 + ".", True),
+        ("\x00<b>확인</b>\u200b\n [보고서](https://example.test) ![그림](img:x)", "확인 보고서", False),
+        ("\ud800정리했습니다.", "정리했습니다.", False),
+    ],
+)
+def test_detail_is_cleaned_and_clipped_without_retry(detail, expected, clipped):
+    assert rules.detail_reply(detail) == (expected, clipped)
+
+
+def test_card_json_detail_does_not_enter_card_output():
+    data = check_reply(json.dumps(reply(detail="카드 응답에 실린 상세")), 1)
+    assert build_card(data, [member()], []) == build_card(reply(), [member()], [])
+
+
 def test_open_state_without_verified_basis_becomes_unknown():
     data = reply() | {"state": "open", "state_basis": dict(n=1, quote="없는 근거 문장입니다")}
     assert build_card(data, [member()], []).state == "unknown"
@@ -240,7 +263,7 @@ def test_fingerprint_changes_with_body_files_or_format_only(monkeypatch):
     assert original != fingerprint([(1, "다른 본문", rows[0][2])])
     assert original != fingerprint([(1, "본문", [{"hash": "b"}])])
     assert original != fingerprint([(2, "본문", rows[0][2])])
-    monkeypatch.setattr(rules, "FORMAT", 2)
+    monkeypatch.setattr(rules, "FORMAT", rules.FORMAT + 1)
     assert original != fingerprint(rows)
 
 

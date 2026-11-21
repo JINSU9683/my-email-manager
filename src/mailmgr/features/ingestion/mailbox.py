@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 
 def mailbox_relation() -> str:
     return (
-        "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.is_restored,tm.thread_id,"
+        "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.sent_at,m.is_restored,tm.thread_id,"
         "COALESCE(m.received_at,m.sent_at,'') AS time,"
         "EXISTS(SELECT 1 FROM attachment a WHERE a.mail_id=m.id AND a.is_inline=0) AS has_attachments"
         " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
         " LEFT JOIN thread_member tm ON tm.mail_id=m.id"
         " WHERE b.body_source!='none' AND length(trim(b.new_body_md))>0"
     )
+
+
+def mailbox_threads() -> str:
+    return "SELECT id,COALESCE(NULLIF(title,''),'(제목 없음)') AS subject FROM thread"
 
 
 def mailbox_filter(
@@ -81,6 +86,24 @@ def mailbox_people(conn: sqlite3.Connection, mid: int) -> list[dict[str, str | N
             "SELECT name,address FROM recipient WHERE mail_id=? AND kind IN ('to','cc') ORDER BY seq", (mid,)
         )
     ]
+
+
+def mailbox_participants(
+    conn: sqlite3.Connection, recent: sqlite3.Row, ordered: Iterable[sqlite3.Row] = ()
+) -> list[dict[str, str | None]]:
+    people: dict[str, dict[str, str | None]] = {}
+
+    def person(name: str | None, address: str | None) -> None:
+        key = (address or name or "").lower()
+        if key and key not in people:
+            people[key] = {"name": name, "address": address}
+
+    person(recent["sender_name"], recent["sender_address"])
+    for row in ordered:
+        person(row["sender_name"], row["sender_address"])
+        for recipient in mailbox_people(conn, row["id"]):
+            person(recipient["name"], recipient["address"])
+    return list(people.values())
 
 
 def mailbox_facets(conn: sqlite3.Connection, target: str, prefix: str) -> dict[str, Any]:

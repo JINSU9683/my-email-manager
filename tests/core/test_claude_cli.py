@@ -54,9 +54,9 @@ def fake_claude(monkeypatch, tmp_path):
             raise returncode
         return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
-    monkeypatch.setattr(claude_cli.subprocess, "run", run)
+    monkeypatch.setattr(claude_cli, "run_cli", run)
     exe = tmp_path / "bin" / "claude.exe"
-    monkeypatch.setattr(claude_cli, "resolve_executable", lambda name: str(exe))
+    monkeypatch.setattr(claude_cli, "resolve_executable", lambda name: (str(exe),))
     return SimpleNamespace(calls=calls, outputs=outputs, exe=str(exe))
 
 

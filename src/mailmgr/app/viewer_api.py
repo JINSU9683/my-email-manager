@@ -18,6 +18,7 @@ from mailmgr.app.mailbox import mailbox_settings, save_mailbox_settings
 from mailmgr.app.viewer_settings import save_viewer_settings, viewer_settings
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
+from mailmgr.features.viewer.cards import CardCursor, CardFilter, CardQueryPort, CardState
 from mailmgr.features.viewer.mailbox import MailboxCursor, MailboxFilter, MailboxQueryPort
 from mailmgr.features.viewer.service import Viewer
 
@@ -28,6 +29,7 @@ CSP = (
 HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 ViewerFactory = Callable[[Store], tuple[Viewer, Callable[[int, int], dict[str, Any]], Callable[[], None]]]
 MailboxFactory = Callable[[Store], tuple[MailboxQueryPort, Callable[[], None]]]
+CardFactory = Callable[[Store], tuple[CardQueryPort, Callable[[], None]]]
 
 
 class MailboxSettings(BaseModel):
@@ -140,6 +142,60 @@ def mailbox_router(get_store: Callable[[], Store], factory: MailboxFactory) -> A
     @router.post("/settings/mailbox")
     def save_settings(value: MailboxSettings) -> dict[str, bool]:
         return save_mailbox_settings(get_store().config, value.show_interpretation_pending)
+
+    return router
+
+
+def cards_router(get_store: Callable[[], Store], factory: CardFactory) -> APIRouter:
+    router = APIRouter(prefix="/api/cards")
+
+    @contextmanager
+    def session() -> Iterator[CardQueryPort]:
+        source = get_store()
+        store = Store(source.data_dir, config=source.config)
+        try:
+            query, close = factory(store)
+            try:
+                yield query
+            finally:
+                close()
+        finally:
+            store.close()
+
+    @router.get("")
+    def cards(
+        q: str = Query("", max_length=200),
+        state: Annotated[list[str] | None, Query()] = None,
+        failed: str = "0",
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            states = tuple(dict.fromkeys(CardState(value) for value in state or ()))
+        except ValueError:
+            raise HTTPException(400, "스레드 카드 상태가 올바르지 않습니다") from None
+        try:
+            if cursor is not None and len(cursor) > 300:
+                raise ValueError
+            after = CardCursor.decode(cursor) if cursor is not None else None
+            if after is not None and not 0 < after.id < 2**63:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "스레드 카드 커서가 올바르지 않습니다") from None
+        if failed not in ("0", "1"):
+            raise HTTPException(400, "카드 실패 조건이 올바르지 않습니다")
+        with session() as query:
+            return asdict(query.page(CardFilter(q, states, failed == "1"), after))
+
+    @router.get("/{thread_id}")
+    def detail(thread_id: int) -> dict[str, Any]:
+        if not 0 < thread_id < 2**63:
+            raise HTTPException(404, "스레드 카드를 찾을 수 없습니다")
+        with session() as query:
+            card = query.detail(thread_id)
+        if card is None:
+            raise HTTPException(404, "스레드 카드를 찾을 수 없습니다")
+        result = asdict(card)
+        return {**result.pop("line"), **result}
 
     return router
 

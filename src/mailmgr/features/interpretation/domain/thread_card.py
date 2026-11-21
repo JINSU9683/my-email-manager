@@ -14,6 +14,8 @@ from mailmgr.core.markdown.excerpt import find_excerpt
 
 FORMAT = 1
 SUMMARY_CHARS, LINE_CHARS, TEXT_CHARS = 200, 100, 120
+DETAIL_CHARS = 600
+SENTENCE_END = re.compile(r"""[.!?。！？]+["'”’」』)\]]*(?=\s|[가-힣]|$)""")
 QUOTE_MIN, QUOTE_MAX = 8, 200
 MAX_ITEMS = 4
 BODY_CHARS, FILE_CHARS, MAX_FILES, MAX_PEOPLE = 3000, 200, 5, 10
@@ -22,6 +24,7 @@ KINDS = ("decision", "change", "result", "action")
 REMINDER = (
     "JSON 객체 하나만 답한다. summary는 200자, mails의 line은 100자 이내이며 모든 메일 번호의 줄을 쓴다."
 )
+DETAIL_REMINDER = "자료에서 확인한 내용을 한국어 600자 이내의 문장으로만 답한다."
 
 
 @dataclass(frozen=True)
@@ -70,17 +73,33 @@ class Card:
     dropped: int
 
 
-def sanitize(text: str, limit: int) -> str:
-    """실행 가능한 표기와 제어 문자를 없애고 저장할 평문 길이를 제한한다."""
+def _plain_text(text: str) -> str:
     text = re.sub(r"!\[[^\]]*\]\([^\n]*?\)", "", text)
     text = re.sub(r"\[([^\]]*)\]\([^\n]*?\)", r"\1", text)
     text = re.sub(r"<[^>]*>", "", text)
-    text = "".join(c if c.isspace() else "" if unicodedata.category(c) in {"Cc", "Cf"} else c for c in text)
-    return " ".join(text.split())[: max(0, limit)]
+    text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in {"Cc", "Cf"})
+    return " ".join(text.split())
 
 
-def wrap(material: str) -> str:
-    return f"<자료>\n{material}\n</자료>\n{REMINDER}"
+def sanitize(text: str, limit: int) -> str:
+    """실행 가능한 표기와 제어 문자를 없애고 저장할 평문 길이를 제한한다."""
+    return _plain_text(text)[: max(0, limit)]
+
+
+def detail_reply(reply: str) -> tuple[str, bool]:
+    text = _plain_text(re.sub(r"[\ud800-\udfff]", "", reply))
+    if not text:
+        raise ValueError("card_detail_empty")
+    if len(text) <= DETAIL_CHARS:
+        return text, False
+    # 한도 바로 다음 글자까지 살펴 소수점처럼 이어지는 기호를 문장 끝으로 보지 않는다.
+    ends = (match.end() for match in SENTENCE_END.finditer(text, 0, DETAIL_CHARS + 1))
+    boundary = max((end for end in ends if end <= DETAIL_CHARS), default=DETAIL_CHARS)
+    return text[:boundary], True
+
+
+def wrap(material: str, reminder: str = REMINDER) -> str:
+    return f"<자료>\n{material}\n</자료>\n{reminder}"
 
 
 def assemble(title: str, people: Sequence[str], members: Sequence[Member], budget: int) -> tuple[str, bool]:
