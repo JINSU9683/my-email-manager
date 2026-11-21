@@ -192,16 +192,3 @@ def test_expired_budget_does_not_start_okf_navigation():
         reader.explore("읽기", deps=deps, ledger=Ledger(), budget=budget, check_cancel=lambda: None).evidence
         == ()
     )
-
-
-def test_reader_first_message_carries_user_question():
-    deps = setup(tool("report", quotes=[], note=""))
-    explore(deps, mail_id=1, user_question="이번 납품은 언제로 확정됐어?")
-    first = deps.llm.calls[0][1][0].text
-    assert first.startswith("사용자 질문: 이번 납품은 언제로 확정됐어?\n요청: 납품일을 찾아 주세요")
-
-
-def test_reader_without_user_question_starts_with_request():
-    deps = setup(tool("report", quotes=[], note=""))
-    explore(deps, mail_id=1)
-    assert deps.llm.calls[0][1][0].text.startswith("요청: 납품일을 찾아 주세요")

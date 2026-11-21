@@ -171,7 +171,6 @@ def explore(
     budget: Budget,
     check_cancel: Callable[[], None],
     mail_id: int | None = None,
-    user_question: str = "",
 ) -> EvidenceResult:
     sources: dict[int, Candidate] = {}
     headers: dict[int, dict[str, object]] = {}
@@ -357,13 +356,9 @@ def explore(
         return EvidenceResult()
     messages: list[BaseMessage] = [
         HumanMessage(
-            # 이번 턴 사용자 질문(후보 8)을 요청 앞에 둔다. 없으면 요청부터.
-            (f"사용자 질문: {user_question[:2000]}\n" if user_question else "")
-            + (
-                f"요청: {task}\n시작 메일: {mail_id}"
-                if mail_id is not None
-                else f"요청: {task}\nOKF index.md에서 시작하세요"
-            )
+            f"요청: {task}\n시작 메일: {mail_id}"
+            if mail_id is not None
+            else f"요청: {task}\nOKF index.md에서 시작하세요"
         )
     ]
     if mail_id is None:

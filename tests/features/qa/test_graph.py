@@ -660,21 +660,3 @@ def test_grader_exposes_the_original_main_tools_only():
     assert deps.llm.calls[0][2] == MAIN_TOOLS
     assert isinstance(deps.llm.calls[0][1][0], HumanMessage)
     assert all(spec.name != "recall" for spec in MAIN_TOOLS)
-
-
-def test_sub_agents_get_turn_question():
-    deps = setup(
-        tool("find_evidence", query="납품"),
-        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
-        tool("explore", task="납품 메일 읽기", mail_id=1),
-        tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
-        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
-        covered(),
-        {"units": [{"n": 1, "supported": True}]},
-    )
-    run("이번 납품일 언제야?", deps=deps)
-    grader = next(c for c in deps.llm.calls if c[0] == "qa_evidence")
-    payload = json.loads(grader[1][-1].text.split("\n", 1)[1])
-    assert payload["user_question"] == "이번 납품일 언제야?" and payload["question"] == "납품"
-    reader_call = next(c for c in deps.llm.calls if c[0] == "qa_reader")
-    assert reader_call[1][0].text.startswith("사용자 질문: 이번 납품일 언제야?\n요청: 납품 메일 읽기")

@@ -386,11 +386,8 @@ class Executor:
         check_cancel: Callable[[], None],
         *,
         evidence_mode: EvidenceMode = "grader",
-        question: str = "",
     ) -> None:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
-        # 이번 턴 사용자 질문. 근거 찾기·읽기 서브 에이전트에 함께 넘긴다(후보 8).
-        self.question = question
         self.evidence_mode = evidence_mode
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
@@ -861,9 +858,7 @@ class Executor:
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
         if call.name == "find_evidence":
-            searched = find_evidence(
-                **args, **shared, evidence_mode=self.evidence_mode, user_question=self.question
-            )
+            searched = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
             text = self._evidence(searched, first_new_chunk=first_number if direct_search else None)
             if direct_search:
                 search_numbers = searched.evidence
@@ -871,7 +866,7 @@ class Executor:
         elif call.name == "recall":
             text = self._recall(args["numbers"])
         elif call.name == "explore":
-            text = self._evidence(explore(**args, **shared, user_question=self.question))
+            text = self._evidence(explore(**args, **shared))
         elif call.name == "list_unreplied":
             result = unreplied(**args, **shared)
             self.notices.extend(result.notices)
