@@ -1,6 +1,8 @@
 import json
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,15 +12,28 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from core.test_llm_rate_limit import Clock
+from core.test_llm_rate_limit import Clock, TooMany
+from features.qa.fakes import setup
 from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.qa import build_runner
 from mailmgr.app.qa_llm import QaLlm
-from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_stage, save_stage
+from mailmgr.core.llm import (
+    LlmGateway,
+    MemoryCredentialStore,
+    load_endpoint,
+    load_stage,
+    save_endpoint,
+    save_stage,
+)
 from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable
 from mailmgr.core.store import Store
+from mailmgr.features.qa import runner as runner_module
+from mailmgr.features.qa.domain.answer import Answer
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.runner import QaRunner
 
 
 class Chat(BaseChatModel):
@@ -144,6 +159,132 @@ def test_call_cut_by_turn_time_left_raises_timeout_for_finalize(tmp_path):
     assert not isinstance(error.value, LlmUnavailable)
     assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] >= 1
     store.close()
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_evaluation_stop_interrupts_http_429_retry_only_in_parallel(tmp_path, parallel):
+    clock = Clock()
+    sent = []
+
+    class RetryChat(Chat):
+        def invoke(self, *_args, **_kwargs):
+            sent.append(clock.now)
+            if len(sent) == 1:
+                raise TooMany("2")
+            return AIMessage('{"tool":"submit_answer","answer":"","not_found":[]}')
+
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    config = store.config
+    endpoint = replace(
+        load_endpoint(config, "ollama"), name="remote", base_url="https://remote.invalid", rpm=None
+    )
+    save_endpoint(config, endpoint)
+    save_stage(
+        config,
+        replace(load_stage(config, "qa_main"), endpoint=endpoint.name, num_ctx=65536, tool_mode="json"),
+    )
+
+    def stop_after_entering_429_wait(seconds):
+        runner.stop_evaluation()
+        clock.sleep(seconds)
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        lambda *_: RetryChat(callback=lambda: None),
+        config=config,
+        rate_limiter=clock.limiter(),
+    )
+    gateway.rate_limiter.sleep = stop_after_entering_429_wait
+    runner = QaRunner(
+        store.data_dir, lambda turn_store: replace(setup(), llm=QaLlm(turn_store, gateway)), config=config
+    )
+    try:
+        with runner.reserve_evaluation(parallel=parallel), pytest.raises(InterruptedError):
+            runner.run_once("합성 질문")
+        assert sent == pytest.approx([0] if parallel else [0, 2])
+        assert bool(clock.sleeps)
+        run = store.writer.execute("SELECT status,error,params FROM ai_run").fetchone()
+        assert tuple(run)[:2] == (("failed", "TestStopped") if parallel else ("done", None))
+        assert json.loads(run["params"])["http_429_count"] == 1
+    finally:
+        runner.close()
+        store.close()
+
+
+def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(tmp_path, monkeypatch):
+    clock = Clock()
+    limiter = clock.limiter()
+    monkeypatch.setattr("mailmgr.app.qa_llm.monotonic", clock.clock)
+    monkeypatch.setattr(runner_module, "monotonic", clock.clock)
+    monkeypatch.setattr(runner_module, "PROCESS_RATE_LIMITER", limiter)
+    a_sent, b_waiting, resume = threading.Event(), threading.Event(), threading.Event()
+    attempts = {"a": [], "b": []}
+    budgets = {}
+
+    def wait_for_retry(seconds):
+        if b_waiting.is_set():
+            clock.sleep(seconds)
+        else:
+            clock.now = 6
+            b_waiting.set()
+            assert resume.wait(5)
+
+    limiter.sleep = wait_for_retry
+
+    def fake_http(endpoint, stage, _key):
+        def send():
+            call_timeouts = attempts[endpoint.name]
+            call_timeouts.append(stage.timeout)
+            if len(call_timeouts) == 1:
+                if endpoint.name == "a":
+                    a_sent.set()
+                    assert resume.wait(5)
+                    raise ConnectionError()
+                raise TooMany("6")
+
+        return Chat(callback=send)
+
+    def run_probe(question, history, *, deps, budget, **_):
+        budgets[question] = budget
+        deps.llm.call(stages[question], [HumanMessage("합성 질문")], time_left=14)
+        return RunResult(Answer("", (), (), "unknown", 0), Ledger(), {}, 1, 1, 0)
+
+    monkeypatch.setattr(runner_module, "run", run_probe)
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    config = store.config
+    stages = {"a": "qa_compact", "b": "qa_coverage"}
+    for name, stage in stages.items():
+        endpoint = replace(load_endpoint(config, "ollama"), name=name, base_url=f"https://{name}.invalid")
+        save_endpoint(config, endpoint)
+        save_stage(config, replace(load_stage(config, stage), endpoint=name, timeout=30))
+    gateway = LlmGateway(
+        MemoryCredentialStore(), tmp_path / "logs", fake_http, config=config, rate_limiter=limiter
+    )
+    runner = QaRunner(
+        store.data_dir, lambda turn_store: replace(setup(), llm=QaLlm(turn_store, gateway)), config=config
+    )
+    try:
+        with runner.reserve_evaluation(parallel=True), ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                lane_a = pool.submit(runner.run_once, "a")
+                assert a_sent.wait(5)
+                lane_b = pool.submit(runner.run_once, "b")
+                assert b_waiting.wait(5)
+                # 타이머 스레드처럼 질문을 실행한 스레드 밖에서 읽어도 같은 시간 예산이다.
+                elapsed = [budgets[name].elapsed for name in ("a", "b")]
+            finally:
+                resume.set()
+            error_a = lane_a.exception(timeout=5)
+            assert lane_b.result(timeout=5).answer.outcome == "unknown"
+        assert elapsed == pytest.approx([6, 0])
+        # A는 8초만 남아 5초 대기와 최소 호출 5초를 확보할 수 없다. B는 14초 예산을 유지한다.
+        assert isinstance(error_a, LlmUnavailable)
+        assert attempts["a"] == pytest.approx([14])
+        assert attempts["b"] == pytest.approx([14, 14])
+    finally:
+        runner.close()
+        store.close()
 
 
 def test_connection_timeout_without_turn_limit_stays_unavailable(tmp_path):

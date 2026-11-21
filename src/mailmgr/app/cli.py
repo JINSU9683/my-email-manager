@@ -19,6 +19,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import uvicorn
 
@@ -33,7 +34,8 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
-from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL
+from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints
+from mailmgr.core.llm.gateway import _is_local_ollama
 
 SEARCH_WARMUP_WAIT_S = 120
 
@@ -86,8 +88,8 @@ def main(argv: list[str] | None = None) -> None:
         help="답을 다시 받지 않고 지금 채점으로 다시 채점할 보고서(여러 번 지정 가능, 결과 *.rejudged.jsonl)",
     )
     evaluate.add_argument(
-        "--rotate-endpoints",
-        help="질문마다 번갈아 쓸 연결 이름(쉼표로 구분, 예: nvidia,nvidia2). 첫 연결을 쓰는 단계만 바꾼다",
+        "--endpoints",
+        help="동시에 평가할 연결 이름(쉼표로 구분, 예: nvidia,nvidia2). 첫 연결을 쓰는 단계만 바꾼다",
     )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
@@ -411,6 +413,18 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
         return 1
 
 
+def _local_qa_endpoint(endpoint: Endpoint) -> bool:
+    if _is_local_ollama(endpoint):
+        return True
+    # QaLlm은 다른 이름을 쓰는 연결도 로컬 Ollama 주소면 GPU 임대 대상으로 본다.
+    parsed = urlparse(endpoint.base_url)
+    return (
+        endpoint.kind == EndpointKind.OPENAI
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.port == 11434
+    )
+
+
 def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
@@ -446,15 +460,21 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 questions = evaluation.load_questions(conn, args.qa_file, args.followups)
             finally:
                 conn.close()
-            rotation: tuple[str, ...] = ()
-            if args.rotate_endpoints is not None:
-                from mailmgr.core.llm.config import list_endpoints
-
-                names = (n.strip() for n in args.rotate_endpoints.split(","))
-                rotation = tuple(dict.fromkeys(n for n in names if n))
-                known = {ep.name for ep in list_endpoints(store.config)}
-                if len(rotation) < 2 or not set(rotation) <= known:
-                    print("번갈아 쓸 연결은 등록된 연결 이름 두 개 이상이어야 합니다", file=sys.stderr)
+            endpoints: tuple[str, ...] = ()
+            if args.endpoints is not None:
+                endpoints = tuple(name.strip() for name in args.endpoints.split(","))
+                known = {ep.name: ep for ep in list_endpoints(store.config)}
+                if len(endpoints) < 2:
+                    print("동시에 평가하려면 연결 이름 두 개 이상을 지정하세요", file=sys.stderr)
+                    return 1
+                if len(set(endpoints)) != len(endpoints):
+                    print("동시에 평가할 연결 이름이 중복되었습니다", file=sys.stderr)
+                    return 1
+                if not set(endpoints) <= known.keys():
+                    print("등록되지 않은 연결 이름이 있습니다", file=sys.stderr)
+                    return 1
+                if any(_local_qa_endpoint(known[name]) for name in endpoints):
+                    print("동시에 평가할 연결에 로컬 연결을 포함할 수 없습니다", file=sys.stderr)
                     return 1
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
             runtime = SearchRuntime(settings)
@@ -481,7 +501,6 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
-            run_once = evaluation.rotate_endpoints(runner.run_once, rotation) if rotation else runner.run_once
             results = []
             judge = build_judge(settings.data_dir, store.config, runtime.lease, mode=args.judge)
             batches: list[evaluation.AnswerBatch] = []
@@ -499,16 +518,18 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 _print_summary(result)
 
             try:
-                with runner.reserve_evaluation():
+                with runner.reserve_evaluation(parallel=bool(endpoints)):
                     if args.repeat == 1:
                         result = evaluation.evaluate(
                             questions,
-                            run_once,
+                            runner.run_once,
                             seed=args.seed,
                             report=args.report,
                             resume=args.resume,
                             judge=judge,
                             before_judge=before_judge,
+                            endpoints=endpoints,
+                            cancel_running=runner.stop_evaluation,
                         )
                         save_result(result, 1)
                     else:
@@ -519,10 +540,12 @@ def _qa_eval(args: argparse.Namespace) -> int:
                             batches.append(
                                 evaluation.answer_all(
                                     questions,
-                                    run_once,
+                                    runner.run_once,
                                     seed=args.seed,
                                     report=report,
                                     resume=args.resume,
+                                    endpoints=endpoints,
+                                    cancel_running=runner.stop_evaluation,
                                 )
                             )
                         before_judge()

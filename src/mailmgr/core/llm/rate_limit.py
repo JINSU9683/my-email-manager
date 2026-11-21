@@ -10,8 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC
 from email.utils import parsedate_to_datetime
-from threading import RLock
+from threading import RLock, Thread, current_thread
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from mailmgr.core.jobs.interrupt import STOP_GRACE_SECONDS, JobInterrupted, abandoned_call, job_stop_requested
 from mailmgr.core.jobs.wait import report_rate_wait
@@ -122,6 +123,8 @@ class RateLimiter:
         self._windows: dict[tuple[str, str], _Window] = {}
         # 서버 429 때문에 기다린 구간(겹치지 않게 합친 [시작, 끝]). 질문 실행 시간에서 뺀다.
         self._server_spans: list[tuple[float, float]] = []
+        # 끝난 평가 스레드의 기록은 스레드 객체와 함께 해제한다.
+        self._thread_server_spans: WeakKeyDictionary[Thread, list[tuple[float, float]]] = WeakKeyDictionary()
 
     def wait(self, seconds: float, *, cancelled: Callable[[], bool] | None = None) -> None:
         """일시 실패 대기. 실제·가짜 시계 모두 같은 방식으로 재고 중단을 확인한다."""
@@ -144,24 +147,33 @@ class RateLimiter:
     def _delay(self, state: _Window, rpm: int | None, now: float) -> float:
         return max(self._window_delay(state, rpm, now), state.blocked_until - now)
 
-    def server_delay(self) -> float:
-        """지금까지 서버 429로 기다린 누적 초(진행 중인 구간은 지금까지만)."""
+    def server_delay(self, *, thread: Thread | None = None) -> float:
+        """서버 429 대기 누적 초. 스레드를 지정하면 그 스레드의 대기만 합산한다."""
         with self._guard:
             now = self.clock()
-            return sum(max(0.0, min(end, now) - start) for start, end in self._server_spans if start < now)
+            spans = self._server_spans if thread is None else self._thread_server_spans.get(thread, [])
+            return sum(max(0.0, min(end, now) - start) for start, end in spans if start < now)
 
-    def _add_server_span(self, start: float, end: float) -> None:
-        spans = [*self._server_spans, (start, end)]
-        spans.sort()
+    @staticmethod
+    def _merge_server_span(
+        spans: list[tuple[float, float]], start: float, end: float
+    ) -> list[tuple[float, float]]:
         merged: list[tuple[float, float]] = []
-        for s, e in spans:
+        for s, e in sorted([*spans, (start, end)]):
             if merged and s <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], e))
             else:
                 merged.append((s, e))
-        self._server_spans = merged
+        return merged
 
-    def _block(self, key: tuple[str, str], exc: Exception, *, sent_at: float | None = None) -> None:
+    def _block(
+        self,
+        key: tuple[str, str],
+        exc: Exception,
+        *,
+        sent_at: float | None = None,
+        server_wait_thread: Thread | None = None,
+    ) -> None:
         delay = retry_after(exc, self.wall_clock())
         with self._guard:
             state = self._windows.setdefault(key, _Window())
@@ -174,7 +186,12 @@ class RateLimiter:
                     delay = max(0.0, state.sent[0] + self.window - now) if state.sent else self.window
             state.blocked_until = max(state.blocked_until, now + delay)
             if sent_at is not None:
-                self._add_server_span(sent_at, now + delay)
+                end = now + delay
+                owner = server_wait_thread or current_thread()
+                self._server_spans = self._merge_server_span(self._server_spans, sent_at, end)
+                self._thread_server_spans[owner] = self._merge_server_span(
+                    self._thread_server_spans.get(owner, []), sent_at, end
+                )
 
     def call[T](
         self,
@@ -187,16 +204,19 @@ class RateLimiter:
         notify: Callable[[float | None], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         server_wait: bool = False,
+        server_wait_thread: Thread | None = None,
     ) -> T:
         """server_wait이면 서버 429를 기다려 다시 보내고(최대 SERVER_WAIT_RETRIES번),
         그동안 늘어난 서버 대기만큼 deadline을 뒤로 미룬다."""
         stats = stats if stats is not None else RateStats()
-        base_server = self.server_delay() if server_wait and deadline is not None else 0.0
+        base_server = (
+            self.server_delay(thread=server_wait_thread) if server_wait and deadline is not None else 0.0
+        )
 
         def limit() -> float | None:
-            if deadline is None:
-                return None
-            return deadline + (self.server_delay() - base_server) if server_wait else deadline
+            if deadline is None or not server_wait:
+                return deadline
+            return deadline + (self.server_delay(thread=server_wait_thread) - base_server)
 
         retries = 0
         stopped = _StopCheck(self.clock, cancelled)
@@ -240,7 +260,9 @@ class RateLimiter:
                         raise
                     stats.http_429_count += 1
                     waiting = server_wait and deadline is not None
-                    self._block(key, exc, sent_at=sent_at if waiting else None)
+                    self._block(
+                        key, exc, sent_at=sent_at if waiting else None, server_wait_thread=server_wait_thread
+                    )
                     if deadline is not None and retries >= (SERVER_WAIT_RETRIES if waiting else 1):
                         raise RateLimited("요청 한도") from None
                     retries += 1

@@ -375,8 +375,7 @@ def list_stages(config: ConfigStore) -> list[StageConfig]:
     return [load_stage(config, name) for name in sorted(names)]
 
 
-# 평가 실행에서만 쓰는 연결 바꾸기(답변 평가 `--rotate-endpoints`). 같은 모델을 키가 다른 연결로 번갈아 불러
-# 연결별 요청 한도를 나눈다. 설정 파일은 바꾸지 않으므로 서버·설정 화면에는 영향이 없다.
+# 답변 평가의 실행 칸에서만 연결을 바꾼다(`--endpoints`). 설정 파일은 그대로 둔다.
 _endpoint_swap: ContextVar[Mapping[str, str] | None] = ContextVar("endpoint_swap", default=None)
 
 
