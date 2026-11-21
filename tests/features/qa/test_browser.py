@@ -245,6 +245,18 @@ def test_agent_evidence_mode_persists_after_reload(screen):
     s.expect(mode).to_have_value("direct")
 
 
+def test_chunk_preview_visible_in_source_panel(screen):
+    s = screen
+    preview = "합성 근거 " * 50
+    preview = preview[:300] + "…"
+    s.citations = (
+        Citation(1, "mail", 1, excerpts=(Excerpt(0, preview, preview[:200], "mail", "body", None, None),)),
+    )
+    submit(s)
+    open_source(s)
+    s.expect(s.page.locator(".qa-viewer").get_by_text(preview, exact=True)).to_be_visible()
+
+
 def test_chat_layout_source_resize_and_escape(screen):
     s = screen
     submit(s)
