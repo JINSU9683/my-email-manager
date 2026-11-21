@@ -219,7 +219,7 @@ P3에서 색인 단위가 둘 늘었다. **스레드 계층 색인**(`thread_ind
 #### 질의응답 에이전트
 - 역할: 질문 탭에서 출처 메일이 달린 답변을 만든다.
 - 입력: 사용자 질문
-- 처리: LangGraph `StateGraph`로 직접 구성한 **메인 ReAct 에이전트**(`qa_main`)가 도구를 고르고, 원문을 읽는 일은 **서브 에이전트**(근거 찾기, 읽기·탐색, 근거 확인, 문의 판정)와 답 점검이 맡는다([ADR-0013](design-docs/adr/0013-agent-structure.md)). 메인은 메일 원문을 직접 읽지 않고 근거 번호·머리글·근거 문장만 받아 문맥을 작게 유지한다. 도구는 `semantic_search`(검색 → 관련도 채점 → 필요하면 다시 검색), `explore`(메일·스레드·첨부·OKF 문서 읽기), `count_mails`·`list_mails`(구조화 조회), `thread_status`(스레드 메일 순서·회신 대상·관련 스레드, P3부터 스레드 카드의 요약·메일별 역할·한 줄(안내용)과 원문과 다시 대조한 항목 근거 문장, 내용이 비슷한 스레드 2개. 카드의 진행 상태는 보이지 않는다. P3 개선부터 인자 `view`로 `overview`(기본)·`mails`·`items` 보기를 나눈다), `grep_mail`(정확한 글자 찾기), `find_attachment`(첨부 이름 일치 → 이름 키워드 → 비슷한 이름), `ask_image`(내용 이미지에 이미지 모델로 질문), `list_unreplied`(미회신 후보 → 문의 판정), `plan`(하위 질문 목록), `calculate`(허용된 식만 받는 계산기), `submit_answer`다.
+- 처리: LangGraph `StateGraph`로 직접 구성한 **메인 ReAct 에이전트**(`qa_main`)가 도구를 고르고, 원문을 읽는 일은 **서브 에이전트**(근거 찾기, 읽기·탐색, 근거 확인, 문의 판정)와 답 점검이 맡는다([ADR-0013](design-docs/adr/0013-agent-structure.md)). 메인은 메일 원문을 직접 읽지 않고 근거 번호·머리글·근거 문장만 받아 문맥을 작게 유지한다. 도구는 `semantic_search`(검색 → 관련도 채점 → 필요하면 다시 검색), `explore`(메일·스레드·첨부·OKF 문서 읽기), `count_mails`·`list_mails`(구조화 조회), `thread_status`(스레드 메일 순서·회신 대상·관련 스레드, P3부터 스레드 카드의 요약·메일별 역할·한 줄(안내용)과 원문과 다시 대조한 항목 근거 문장, 내용이 비슷한 스레드 2개. 카드의 진행 상태는 보이지 않는다. P3 개선부터 인자 `view`로 `overview`(기본)·`mails`·`items` 보기를 나눈다), `grep`(대상 메일 전체의 본문·첨부 글·첨부 이름을 정규식과 grep 옵션으로 줄 단위로 찾기, 결과에 보인 맞은 줄만 8줄까지 근거, `-c`·`-o`·`-l`은 조회 근거 하나), `sql_search`(질문용 표 `mails`·`recipients`·`attachments`에 읽기 전용 SELECT 하나, 본문은 없고 임시 표 읽기만 허용, 1초에 끊음, 결과는 조회 근거 하나), `find_attachment`(첨부 이름 일치 → 이름 키워드 → 비슷한 이름), `ask_image`(내용 이미지에 이미지 모델로 질문), `list_unreplied`(미회신 후보 → 문의 판정), `plan`(하위 질문 목록), `calculate`(허용된 식만 받는 계산기), `submit_answer`다.
 - 코드가 강제하는 규칙: 다시 검색은 관련 후보가 없을 때만 한 턴에 2회까지(검색어 재작성 → 필터 완화 → OKF 탐색), 메인 호출 8회·실행 90초 한도, 답은 `submit_answer`로만, 출처 없는 사실 단위는 한 번 되돌린 뒤 뺌, 묻는 항목이 빠진 답은 한 번 되돌림(답 점검), 근거 문장은 원문 글자와 비교(공백·말줄임 허용), 근거 확인은 생략 불가, 도구는 읽기 전용이며 등재·기록 전용 메일만 본다. 의미 검색 준비는 15초까지 기다리고 안 되면 키워드만으로 진행해 알린다. P3 개선에서 둘을 더했다: 한 턴 안에서 같은 조건으로 다시 부른 도구는 실행하지 않고 앞 결과의 근거 번호만 돌려준다(규칙 10), 근거를 찾는 도구를 한 번도 실행하지 않고 낸 답은 코드가 질문 글로 `semantic_search`를 한 번 실행해 그 결과와 함께 되돌린다(규칙 11, 실행 과정에 "자동"으로 표시). 규칙 전체는 [질문 탭 설계](design-docs/agent-qa-design.md)에 있다.
 - 근거 장부: 한 턴에 모델에게 준 근거(메일 글 `passage`, 머리글 `meta`, 조회 조건 `query`, 이미지 답, 계산)를 1부터 번호로 등록하고, 답변은 그 번호로만 인용한다. 조립 단계가 메일별로 번호를 다시 매기고 출처 링크·이미지·안내를 붙인다. 메일 해석 요약은 안내용이며 근거가 되지 못한다.
 - 실행 사건(2026-11-21): 러너가 턴마다 메모리 사건 목록(단계, 모델 호출 시작·끝, 도구 시작·끝, 초안 조각·초안과 되돌림 사유, 근거 확인 결과, 토큰, 끝)을 두고 `GET /api/qa/turns/{id}/events`(SSE, 동시 4개)로 보낸다. 막히면 화면은 `?after=` 폴링으로 대신한다. 도구 결과 원문은 사건에 넣지 않고, 끝날 때 `process.events`로 저장한다. 게이트웨이는 메인 단계에서 OpenAI 호환·Claude API 연결이면 `submit_answer`의 답 글을 받는 도중에 흘린다(로컬 Ollama·CLI 연결은 한 번에). 턴이 근거로 읽은 메일은 모두 `qa_turn_mail`에 저장해 완전 삭제 때 대화가 함께 지워진다.
@@ -257,7 +257,7 @@ flowchart TB
     EX[explore → 읽기·탐색<br/>작은 ReAct StateGraph qa_reader: agent ⇄ tools<br/>read_thread · read_file · grep · okf_read · report]
     INQ[list_unreplied → 문의 판정 qa_inquiry]
     IMG[ask_image → 이미지 모델 qa_image]
-    RD[count · list · thread_status · grep_mail · find_attachment<br/>읽기 포트, 모델 호출 없음]
+    RD[count · list · thread_status · grep · sql_search · find_attachment<br/>읽기 포트, 모델 호출 없음]
     PL[plan · calculate<br/>모델·포트 호출 없음]
   end
   TOOLS -.-> SUB
