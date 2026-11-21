@@ -244,6 +244,7 @@ def test_server_wait_retries_after_a_minute_and_excludes_it_from_deadline() -> N
     # 429마다 (응답 2초 + 60초)를 막고, 마감은 그만큼 미뤄 매번 8초가 그대로 남는다.
     assert remaining == pytest.approx([8, 8, 8])
     assert limiter.server_delay() == pytest.approx(124)
+    assert limiter.server_delay(thread=threading.current_thread()) == pytest.approx(124)
 
 
 def test_server_wait_gives_up_after_five_retries() -> None:
