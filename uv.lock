@@ -1014,6 +1014,7 @@ dependencies = [
     { name = "python-docx" },
     { name = "python-pptx" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
+    { name = "regex" },
     { name = "rtfde" },
     { name = "ruamel-yaml" },
     { name = "sentence-transformers" },
@@ -1033,6 +1034,7 @@ dev = [
     { name = "pytest-xdist" },
     { name = "ruff" },
     { name = "types-pywin32" },
+    { name = "types-regex" },
 ]
 
 [package.metadata]
@@ -1060,6 +1062,7 @@ requires-dist = [
     { name = "python-docx", specifier = ">=1.2.0" },
     { name = "python-pptx", specifier = ">=1.0.2" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=308" },
+    { name = "regex", specifier = ">=2026.11.7" },
     { name = "rtfde", specifier = ">=0.1" },
     { name = "ruamel-yaml", specifier = ">=0.19.1" },
     { name = "sentence-transformers", specifier = ">=6,<7" },
@@ -1079,6 +1082,7 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "ruff", specifier = ">=0.8" },
     { name = "types-pywin32", specifier = ">=308" },
+    { name = "types-regex", specifier = ">=2026.11.19.20261119" },
 ]
 
 [[package]]
@@ -2238,6 +2242,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/91/41/61c0dd54dba24b80a8f6326a38cd9c80fd250225a027f88fe6931929f9d5/types_pywin32-312.0.0.20261104.tar.gz", hash = "sha256:2944bdb1ce11397eb78c4a0ff031d18c9871730aed111b1cc1c872e6c854eccc", size = 358795, upload-time = "2026-11-04T08:14:13.826Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/25/e1/3ca417219f3be15e8c9111c4dd6f3ea9335e6722ab5a53f7c5ab46674e46/types_pywin32-312.0.0.20261104-py3-none-any.whl", hash = "sha256:1652e70149c9febdaaab1d0224354d6be51cab2e2963ba5e0f34c758a17e5a5a", size = 419941, upload-time = "2026-11-04T08:14:12.493Z" },
+]
+
+[[package]]
+name = "types-regex"
+version = "2026.11.19.20261119"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/37/d4/e3586873a6b36be46d231593021edb769ec3341c6a0e234b8ddb02120e56/types_regex-2026.11.19.20261119.tar.gz", hash = "sha256:e26dacbf9f9ca46281ecccc85ab42947cd6c7900d9092435972e80b37c8511d3", size = 14466, upload-time = "2026-11-19T09:36:09.846Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c9/3d/4319315751ce54a6ef58e95b3135e6d94b89799e9d5bc0851f70e315d670/types_regex-2026.11.19.20261119-py3-none-any.whl", hash = "sha256:bf0ed475d94ed594bfc228378c9ca6b17437f90a03438dc6ddb96652dbb19fe1", size = 11221, upload-time = "2026-11-19T09:36:08.913Z" },
 ]
 
 [[package]]

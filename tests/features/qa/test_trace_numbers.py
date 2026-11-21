@@ -8,7 +8,7 @@ from .fakes import BODY, covered, setup, tool
 
 def test_steps_record_new_evidence_range_and_process_records_cited_numbers():
     deps = setup(
-        tool("find_evidence", query="납품일"),
+        tool("semantic_search", query="납품일"),
         {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]\n\n검수는 21일입니다. [1]", not_found=[]),
         covered(),
@@ -17,7 +17,7 @@ def test_steps_record_new_evidence_range_and_process_records_cited_numbers():
 
     result = graph.run("납품일은?", deps=deps, budget=Budget())
 
-    (step,) = [s for s in result.process["steps"] if s["tool"] == "find_evidence"]
+    (step,) = [s for s in result.process["steps"] if s["tool"] == "semantic_search"]
     assert step["numbers"] == [1, 1]
     assert result.process["cited"] == [1]
     assert result.process["ledger"] == [{"n": 1, "kind": "passage", "mail": 1}]

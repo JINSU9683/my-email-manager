@@ -49,7 +49,7 @@ def _register_chunks(
         if not deps.read.rows([mail_id]):
             continue
         header = attachment_header(
-            candidate, row_header(candidate.row), deps.read, ledger, versions, tool="find_evidence"
+            candidate, row_header(candidate.row), deps.read, ledger, versions, tool="semantic_search"
         )
         numbers.append(
             ledger.add_chunk(
@@ -137,7 +137,9 @@ def find_evidence(
         query_text = query[: max(0, limit // 5)]
         candidates = list(outcome.candidates[:8])
         headers = [
-            attachment_header(c, row_header(c.row), deps.read, ledger, version_numbers, tool="find_evidence")
+            attachment_header(
+                c, row_header(c.row), deps.read, ledger, version_numbers, tool="semantic_search"
+            )
             for c in candidates
         ]
         overhead = len(json.dumps(headers, ensure_ascii=False)) + len(query_text) + 1000

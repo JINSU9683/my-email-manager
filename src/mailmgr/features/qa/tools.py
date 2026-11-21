@@ -88,7 +88,7 @@ SUBMIT = _spec(
 )
 MAIN_TOOLS = (
     _spec(
-        "find_evidence",
+        "semantic_search",
         "내용을 하이브리드 검색해 실제 근거 문장을 찾는다",
         {
             "query": _STRING,
@@ -828,8 +828,8 @@ class Executor:
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
-        direct_search = call.name == "find_evidence" and self.evidence_mode == "direct"
-        mode_record = {"mode": self.evidence_mode} if call.name == "find_evidence" else {}
+        direct_search = call.name == "semantic_search" and self.evidence_mode == "direct"
+        mode_record = {"mode": self.evidence_mode} if call.name == "semantic_search" else {}
         conditions: dict[str, object] = dict(args)
         key = None
         if call.name not in {"plan", "submit_answer"}:
@@ -859,7 +859,7 @@ class Executor:
         shared: dict[str, Any] = dict(
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
-        if call.name == "find_evidence":
+        if call.name == "semantic_search":
             searched = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
             text = self._evidence(searched, first_new_chunk=first_number if direct_search else None)
             if direct_search:
