@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -15,7 +15,7 @@ from langchain_core.messages import SystemMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
-from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable
+from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable, cancellable_http_retries
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.core.store import Store
@@ -409,7 +409,8 @@ class QaRunner:
         try:
             store = self._store()
             try:
-                return self._execute(execution, store, question, history)
+                with cancellable_http_retries() if parallel is not None else nullcontext():
+                    return self._execute(execution, store, question, history)
             finally:
                 store.close()
         except Exception as exc:

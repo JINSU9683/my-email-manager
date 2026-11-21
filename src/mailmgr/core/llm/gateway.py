@@ -18,7 +18,9 @@ import re
 import sqlite3
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from pathlib import Path
@@ -70,6 +72,17 @@ ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
 
 # 키가 필요 없는 로컬 서버(Ollama 등)에도 클라이언트 라이브러리는 키 문자열을 요구한다.
 NO_KEY = "not-needed"
+_cancel_http_retries: ContextVar[bool] = ContextVar("cancel_http_retries", default=False)
+
+
+@contextmanager
+def cancellable_http_retries() -> Iterator[None]:
+    """현재 실행의 HTTP 재전송과 대기에서 준비할 때 받은 중지 신호를 확인한다."""
+    token = _cancel_http_retries.set(True)
+    try:
+        yield
+    finally:
+        _cancel_http_retries.reset(token)
 
 
 @dataclass(frozen=True)
@@ -586,7 +599,7 @@ class LlmCall:
         self.rate_limiter, self.rate_key, self.wait_limit = rate_limiter, rate_key, wait_limit
         self.tools = tuple(tools or ())
         self.cli = ep.kind in CLI_KINDS
-        self.cancelled = cancelled if self.cli else None
+        self.cancelled = cancelled if self.cli or _cancel_http_retries.get() else None
         self.on_delta = on_delta
         self._stream_sends = 0
         self._stream_disabled = False
@@ -699,7 +712,7 @@ class LlmCall:
                 if self.validate is not None:
                     self.validate(text)
             except TestStopped:
-                if not self.cli:
+                if not self.cli and self.cancelled is None:
                     raise
                 if not sends:
                     raise InterruptedError("stopped") from None
