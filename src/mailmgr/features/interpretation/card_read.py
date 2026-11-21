@@ -20,12 +20,13 @@ def card_candidates(
     q: str,
     states: tuple[str, ...],
     failed: bool,
+    favorites_first: bool,
     open_first: bool,
     after: tuple[int, str, int] | None,
     limit: int,
 ) -> list[sqlite3.Row]:
     filters = []
-    args: list[str | int] = [open_first]
+    args: list[str | int] = [favorites_first, open_first]
     if q:
         filters.append("(instr(lower(t.subject),lower(?))>0 OR instr(lower(c.summary),lower(?))>0)")
         args.extend((q, q))
@@ -42,7 +43,7 @@ def card_candidates(
         "WITH target AS NOT MATERIALIZED (" + target + ") "  # noqa: S608 - 조립 계층의 내부 SQL만 연결
         "SELECT c.thread_id,t.subject,c.status,c.state,c.summary,"
         " (f.thread_id IS NOT NULL) AS favorite,"
-        " 2*(f.thread_id IS NOT NULL)+(? AND c.state='open') AS priority,"
+        " 2*(? AND f.thread_id IS NOT NULL)+(? AND c.state='open') AS priority,"
         " MAX(m.time) AS last_at,COUNT(*) AS mail_count"
         " FROM target m JOIN thread_card c ON c.thread_id=m.thread_id"
         " JOIN (" + threads + ") t ON t.id=c.thread_id"

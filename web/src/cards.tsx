@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
-import { LayoutGrid, List, Star, X } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
+import { History, Inbox, ListFilter, Mail, Search, SearchX, Star, StickyNote, X } from 'lucide-react'
 import { QaRoot } from './components/qa-root.tsx'
-import { ThemeToggle } from './components/theme-toggle.tsx'
 import { Button } from './components/ui/button.tsx'
 import { Input } from './components/ui/input.tsx'
 import { Sheet, SheetContent, SheetTitle } from './components/ui/sheet.tsx'
+import { SidebarProvider, SidebarTrigger } from './components/ui/sidebar.tsx'
+import { CardsGraph } from './cards-graph.tsx'
+import { CardsSidebar } from './cards-sidebar.tsx'
 import { FilterChip } from './filter-chip.tsx'
 import { useIsMobile } from './hooks/use-mobile.ts'
 import { request } from './http.ts'
@@ -15,6 +17,8 @@ const STATES = { open: '미결', resolved: '종결', unknown: '모름' } as cons
 const ROLES: Record<string, string> = { request: '요청', answer: '답', decision: '결정', report: '보고', ack: '확인', notice: '알림' }
 const KINDS = { decision: '결정', change: '변경', result: '결과', action: '요청' } as const
 const COMPLETION: Record<string, string> = { open: '미완료', done: '완료', unknown: '모름' }
+const PRIORITY_WEIGHTS = { large: 2.2, medium: 1.55, small: 1 }
+const PRIORITY_BAND_SIZE = 3
 type State = keyof typeof STATES
 type Kind = keyof typeof KINDS
 type Person = { name: string | null; address: string | null }
@@ -34,6 +38,7 @@ type CardDetail = CardLine & {
 type Page = { items: CardLine[]; next_cursor: string | null; has_cards: boolean }
 type ListResult = { query: string; page?: Page; error?: string }
 type FavoriteRefresh = { query: string; count: number; focusId: string | null }
+type CardGroup = { key: string; label: string; rows: CardLine[] }
 
 const selectedThread = () => Number(/^#cards\/(\d+)$/.exec(window.location.hash)?.[1]) || null
 const readFilters = () => new URLSearchParams(
@@ -42,8 +47,14 @@ const readFilters = () => new URLSearchParams(
 
 function cardQuery(params: URLSearchParams) {
   const query = new URLSearchParams(params)
+  if (isTimelineView(query.get('view'))) query.set('sort', 'timeline')
+  else if (query.get('sort') === 'timeline') query.delete('sort')
   query.delete('view')
   return query.toString()
+}
+
+function isTimelineView(view: string | null) {
+  return view === 'priority' || view === 'feed'
 }
 
 function fetchCardPage(query: string, signal: AbortSignal, cursor?: string) {
@@ -65,6 +76,94 @@ function CardFilterChip({ active, label, toggle }: { active: boolean; label: str
 
 function StateBadge({ state }: { state: State }) {
   return <span className={`cards-state cards-state-${state}`}>{STATES[state]}</span>
+}
+
+function localMidnight(date: Date, offset = 0) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset).getTime()
+}
+
+function groupBoardCards(rows: CardLine[], sort: 'recent' | 'open', today: number) {
+  const date = new Date(today)
+  const tomorrow = localMidnight(date, 1)
+  const yesterday = localMidnight(date, -1)
+  const weekStart = localMidnight(date, -6)
+  return groupCards(rows, row => {
+    if (sort === 'open') return row.state === 'open' ? '미결 스레드' : '그 외 스레드'
+    const stamp = row.last_at ? new Date(row.last_at).getTime() : NaN
+    if (!Number.isFinite(stamp)) return '날짜 없음'
+    if (stamp >= tomorrow) return '오늘 이후'
+    if (stamp >= today) return '오늘'
+    if (stamp >= yesterday) return '어제'
+    return stamp >= weekStart ? '지난 7일' : '그 이전'
+  })
+}
+
+function groupFeedCards(rows: CardLine[], today: number) {
+  const yesterday = localMidnight(new Date(today), -1)
+  return groupCards(rows, row => String(localMidnight(new Date(row.last_at || NaN))), key => {
+    const day = Number(key)
+    if (!Number.isFinite(day)) return '날짜 없음'
+    if (day === today) return '오늘'
+    if (day === yesterday) return '어제'
+    return new Date(day).toLocaleDateString('ko-KR', { dateStyle: 'long' })
+  })
+}
+
+function groupCards(rows: CardLine[], keyFor: (row: CardLine) => string, labelFor = (key: string) => key) {
+  const groups: CardGroup[] = []
+  const keyOccurrences = new Map<string, number>()
+  let previousKey: string | undefined
+  for (const row of rows) {
+    const key = keyFor(row)
+    const previous = groups.at(-1)
+    // Join adjacent cards without changing the order across fetched pages.
+    if (previous && previousKey === key) {
+      previous.rows.push(row)
+    } else {
+      const occurrence = (keyOccurrences.get(key) ?? 0) + 1
+      keyOccurrences.set(key, occurrence)
+      groups.push({ key: `${key}-${occurrence}`, label: labelFor(key), rows: [row] })
+      previousKey = key
+    }
+  }
+  return groups
+}
+
+function prioritySize(row: CardLine, weekStart: number, tomorrow: number) {
+  if (row.favorite) return 'large'
+  const stamp = row.last_at ? new Date(row.last_at).getTime() : NaN
+  return row.state === 'open' || (stamp >= weekStart && stamp < tomorrow) ? 'medium' : 'small'
+}
+
+function priorityBands(rows: CardLine[], weekStart: number, tomorrow: number) {
+  const tracks = (weights: number[]) =>
+    weights.map(weight => `minmax(var(--priority-tile-min, 0px), ${weight}fr)`).join(' ')
+  return Array.from({ length: Math.ceil(rows.length / PRIORITY_BAND_SIZE) }, (_, index) => {
+    const start = index * PRIORITY_BAND_SIZE
+    const tiles = rows.slice(start, start + PRIORITY_BAND_SIZE)
+    const weights = tiles.map(row => PRIORITY_WEIGHTS[prioritySize(row, weekStart, tomorrow)])
+    const maxWeight = Math.max(...weights)
+    const uniqueLargest = weights.indexOf(maxWeight) === weights.lastIndexOf(maxWeight)
+    const featured = tiles.length === PRIORITY_BAND_SIZE && uniqueLargest ? weights.indexOf(maxWeight) : -1
+    const stackWeight = Math.max(...weights.filter((_, position) => position !== featured))
+    const stacked = featured === 0 ? [maxWeight, stackWeight] : [stackWeight, maxWeight]
+    const style = {
+      '--priority-tracks': tracks(weights),
+      '--priority-stack-tracks': tracks(stacked),
+    } as CSSProperties
+    return { tiles, featured: featured < 0 ? undefined : featured + 1, style }
+  })
+}
+
+function CardsEmpty({ filtered, onReset }: { filtered: boolean; onReset: () => void }) {
+  const Icon = filtered ? SearchX : Inbox
+  return <div className="cards-empty">
+    <div className="cards-empty-icon"><Icon aria-hidden="true" /></div>
+    {filtered ? <>
+      <p>조건에 맞는 카드 없음</p>
+      <Button type="button" variant="outline" size="sm" onClick={onReset}>거르기 지우기</Button>
+    </> : <p>아직 만든 스레드 카드가 없습니다(메일 해석 시간대에 만들어집니다)</p>}
+  </div>
 }
 
 function EvidenceLink({ mid, quote }: { mid: number; quote: string }) {
@@ -167,21 +266,45 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
   const [favoriteError, setFavoriteError] = useState('')
   const [savingFavorite, setSavingFavorite] = useState(false)
   const [retry, setRetry] = useState(0)
+  const [boardDay, setBoardDay] = useState(() => localMidnight(new Date()))
   const list = useRef<HTMLDivElement>(null)
   const sentinel = useRef<HTMLDivElement>(null)
   const panelClose = useRef<HTMLButtonElement>(null)
+  const viewTrigger = useRef<HTMLButtonElement>(null)
   const nextRequest = useRef<AbortController | null>(null)
   const favoriteRefresh = useRef<FavoriteRefresh | null>(null)
   const restoreList = useRef<{ top: number; focusId: string | null } | null>(null)
   const isMobile = useIsMobile()
-  const board = params.get('view') !== 'list'
+  const viewParam = params.get('view')
+  const timeline = isTimelineView(viewParam)
+  const view = viewParam === 'list' || viewParam === 'graph' || timeline ? viewParam : 'board'
+  const board = view === 'board'
+  const panelView = view !== 'list'
   const sort = params.get('sort') === 'open' ? 'open' : 'recent'
+  const useDateGroups = timeline || (board && sort === 'recent')
   const query = cardQuery(params)
   const current = result?.query === query ? result : null
   const page = current?.page
   const items = page?.items ?? []
   const states = params.getAll('state')
   const failed = params.get('failed') === '1'
+
+  useEffect(() => {
+    if (!useDateGroups) return
+    let timer: number | undefined
+    const refreshDay = () => {
+      const now = new Date()
+      setBoardDay(localMidnight(now))
+      window.clearTimeout(timer)
+      timer = window.setTimeout(refreshDay, localMidnight(now, 1) - now.getTime())
+    }
+    refreshDay()
+    window.addEventListener('focus', refreshDay)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', refreshDay)
+    }
+  }, [useDateGroups])
 
   useEffect(() => {
     const sync = () => { setParams(readFilters()); setSelected(selectedThread()) }
@@ -265,7 +388,7 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
     }, { root: list.current, rootMargin: '96px' })
     observer.observe(sentinel.current)
     return () => observer.disconnect()
-  }, [board, loadNext, moreError, page?.next_cursor])
+  }, [view, loadNext, moreError, page?.next_cursor])
 
   const select = (id: number | null) => { setSelected(id); writeURL(params, id) }
   const apply = (next: URLSearchParams) => {
@@ -314,60 +437,90 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
   const closeDetail = () => {
     select(null)
     window.requestAnimationFrame(() => {
-      const previous = board ? list.current?.querySelector<HTMLButtonElement>(`#card-row-${selected}`) : null
+      const previous = panelView ? list.current?.querySelector<HTMLButtonElement>(`#card-row-${selected}`) : null
       const target = previous ?? list.current
       target?.focus({ preventScroll: true })
     })
   }
   const reading = selected ? <CardReading key={selected} selected={selected} onOpenMail={onOpenMail}
-    onBack={board ? undefined : closeDetail} /> : null
+    onBack={panelView ? undefined : closeDetail} /> : null
   const closeButton = <Button type="button" variant="ghost" size="icon" ref={panelClose} aria-label="상세 닫기" onClick={closeDetail}><X /></Button>
   const favoriteItems = items.filter(row => row.favorite)
-  const otherItems = items.filter(row => !row.favorite)
-  const boardCard = (row: CardLine) => <article className="cards-note" key={row.thread_id} data-favorite={row.favorite}>
-    <button className="cards-note-main" type="button" id={`card-row-${row.thread_id}`} aria-label={row.subject}
-      aria-expanded={row.thread_id === selected}
-      aria-controls={row.thread_id === selected ? 'cards-details-panel' : undefined}
-      onClick={event => {
-        select(row.thread_id)
-        if (event.detail === 0 && !isMobile) window.requestAnimationFrame(() => panelClose.current?.focus())
-      }}>
-      <span className="cards-note-heading">{row.subject}</span>
-      {row.summary && <span className="cards-note-summary">{row.summary}</span>}
-      <span className="cards-note-meta">
-        <span className="cards-note-states">
+  const normalItems = items.filter(row => !row.favorite)
+  const groups = board ? groupBoardCards(normalItems, sort, boardDay) : []
+  const feedGroups = view === 'feed' ? groupFeedCards(items, boardDay) : []
+  const weekStart = localMidnight(new Date(boardDay), -6)
+  const tomorrow = localMidnight(new Date(boardDay), 1)
+  const packedBands = view === 'priority' ? priorityBands(items, weekStart, tomorrow) : []
+  const groupTitle = sort === 'recent' ? '최근 변경' : '미결 우선'
+  const GroupIcon = sort === 'recent' ? History : ListFilter
+  const cardTile = (row: CardLine) => {
+    const id = `card-row-${row.thread_id}`
+    const description = `${id}-state${row.summary ? ` ${id}-summary` : ''} ${id}-meta`
+    const size = view === 'priority' ? prioritySize(row, weekStart, tomorrow) : undefined
+    return <article className="cards-note" key={row.thread_id} data-favorite={row.favorite} data-state={row.state}
+      data-size={size}>
+      <button className="cards-note-main" type="button" id={id} aria-label={row.subject} aria-describedby={description}
+        aria-expanded={row.thread_id === selected}
+        aria-controls={row.thread_id === selected ? 'cards-details-panel' : undefined}
+        onClick={event => {
+          select(row.thread_id)
+          if (event.detail === 0 && !isMobile) window.requestAnimationFrame(() => panelClose.current?.focus())
+        }}>
+        <span className="cards-note-states" id={`${id}-state`}>
           <StateBadge state={row.state} />
           {row.status === 'failed' && <span className="cards-state cards-failed">카드 실패</span>}
         </span>
-        <MailDate date={row.last_at} />
-      </span>
-    </button>
-    <FavoriteButton row={row} disabled={savingFavorite} onToggle={toggleFavorite} />
-  </article>
+        <span className="cards-note-heading" title={row.subject}>{row.subject}</span>
+        {row.summary && <span className="cards-note-summary" id={`${id}-summary`}>{row.summary}</span>}
+        <span className="cards-note-meta" id={`${id}-meta`}>
+          <span><Mail aria-hidden="true" />메일 {row.mail_count}통</span>
+          <MailDate date={row.last_at} showTime={view === 'feed'} />
+        </span>
+      </button>
+      <FavoriteButton row={row} disabled={savingFavorite} onToggle={toggleFavorite} />
+    </article>
+  }
 
-  return <div className="cards-workspace">
-    <div className="cards-controls">
-      <div role="group" aria-label="보기 전환" className="cards-view-switch">
-        <Button type="button" variant={board ? 'secondary' : 'ghost'} size="sm" aria-pressed={board} onClick={() => changeParam('view', '')}><LayoutGrid />보드</Button>
-        <Button type="button" variant={board ? 'ghost' : 'secondary'} size="sm" aria-pressed={!board} onClick={() => changeParam('view', 'list')}><List />목록</Button>
-      </div>
-      <label className="cards-sort">정렬
+  const favoriteSection = favoriteItems.length > 0 && <section aria-label="즐겨찾기" className="cards-favorite-section">
+    <h3><Star aria-hidden="true" />즐겨찾기</h3>
+    <div className="cards-grid">{favoriteItems.map(cardTile)}</div>
+  </section>
+  const panelNames = { board: '스레드 카드 보드', graph: '스레드 연결 그래프', priority: '스레드 중요도', feed: '스레드 피드' }
+  const panelName = panelView ? panelNames[view] : undefined
+
+  return <div className="cards-screen">
+    <SidebarProvider className="cards-sidebar-provider min-h-0">
+    <CardsSidebar view={view} onSelect={next => changeParam('view', next === 'board' ? '' : next)}
+      onMobileCloseAutoFocus={event => {
+        event.preventDefault()
+        const target = selected && panelView ? panelClose.current : viewTrigger.current
+        target?.focus({ preventScroll: true })
+      }} />
+    <div className="cards-workspace">
+    <header className="cards-controls">
+      <SidebarTrigger ref={viewTrigger} className="min-[900px]:hidden" aria-label="스레드 카드 보기 열기" />
+      <h2 className="cards-title"><StickyNote aria-hidden="true" />스레드 카드</h2>
+      {timeline ? <span className="cards-timeline-order"><History aria-hidden="true" />최근 메일 순</span> :
+      <label className="cards-sort"><span>정렬</span>
         <select aria-label="정렬" value={sort} onChange={event => changeParam('sort', event.target.value === 'open' ? 'open' : '')}>
           <option value="recent">최근 메일 순</option>
           <option value="open">미결 우선</option>
         </select>
-      </label>
-      <ThemeToggle />
-    </div>
-    <section className={board ? 'cards-board-layout' : `mailbox-layout${selected ? ' reading' : ''}`}
-      data-detail-open={board && !!selected && !isMobile}
+      </label>}
+    </header>
+    <section className={panelView ? 'cards-board-layout' : `mailbox-layout${selected ? ' reading' : ''}`}
+      data-detail-open={panelView && !!selected && !isMobile}
       onKeyDown={event => {
-        if (board && selected && !isMobile && event.key === 'Escape') closeDetail()
+        if (panelView && selected && !isMobile && event.key === 'Escape') closeDetail()
       }}>
     <section className="mailbox-left" aria-label="스레드 카드 거르기와 목록">
       <div className="mailbox-toolbar">
-        <label><span>빠른 거르기</span><Input aria-label="빠른 거르기" value={params.get('q') ?? ''} maxLength={200}
-          onChange={event => changeParam('q', event.target.value)} /></label>
+        <label className="cards-search">
+          <Search aria-hidden="true" />
+          <Input className="pl-9" aria-label="빠른 거르기" placeholder="제목·요약 검색" value={params.get('q') ?? ''} maxLength={200}
+            onChange={event => changeParam('q', event.target.value)} />
+        </label>
         <div className="actions mailbox-quick" role="group" aria-label="카드 상태 거르기">
           {(Object.keys(STATES) as State[]).map(state => <CardFilterChip key={state} active={states.includes(state)} label={STATES[state]} toggle={() => toggleState(state)} />)}
           <CardFilterChip active={failed} label="카드 실패만" toggle={() => {
@@ -381,17 +534,33 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
       {favoriteError && <p role="alert" className="error">{favoriteError}</p>}
       {!current && <p role="status" className="muted">카드 목록을 읽고 있습니다.</p>}
       {current?.error && <p role="alert" className="error">{current.error} <button type="button" onClick={() => setRetry(i => i + 1)}>다시 시도</button></p>}
-      {page && items.length === 0 && (page.has_cards
-        ? <p className="muted"><span>조건에 맞는 카드 없음</span> · <button type="button" onClick={resetFilters}>거르기 지우기</button></p>
-        : <p className="muted">아직 만든 스레드 카드가 없습니다(메일 해석 시간대에 만들어집니다)</p>)}
-      {board ? <div className="cards-board-scroll" ref={list} role="region" aria-label="스레드 카드 보드" tabIndex={-1}>
-        {favoriteItems.length > 0 && <section aria-label="즐겨찾기" className="cards-favorite-section">
-          <h3><Star aria-hidden="true" />즐겨찾기</h3>
-          <div className="cards-grid">{favoriteItems.map(boardCard)}</div>
-        </section>}
-        {otherItems.length > 0 && <section aria-label="일반 카드">
-          {favoriteItems.length > 0 && <h3>일반 카드</h3>}
-          <div className="cards-grid">{otherItems.map(boardCard)}</div>
+      {page && items.length === 0 && <CardsEmpty filtered={page.has_cards} onReset={resetFilters} />}
+      {panelView ? <div key={view} className="cards-board-scroll" data-view={view}
+        ref={list} role="region" aria-label={panelName} tabIndex={-1}>
+        {view === 'graph' && <CardsGraph threads={items} selected={selected} renderNode={cardTile} />}
+        {view === 'priority' && <div className="cards-priority-layout">
+          <p className="cards-view-explanation">즐겨찾기는 크게, 미결이거나 최근 7일 내 메일이 온 카드는 중간 크기로 표시합니다.</p>
+          <div className="cards-priority-grid">
+            {packedBands.map(({ tiles, featured, style }) =>
+              <div key={tiles[0].thread_id} className="cards-priority-band" data-featured={featured} style={style}>
+                {tiles.map(cardTile)}
+              </div>
+            )}
+          </div>
+        </div>}
+        {view === 'feed' && <div className="cards-feed">
+          {feedGroups.map(({ key, label, rows }) => <section aria-label={label} className="cards-feed-day" key={key}>
+            <h3>{label}</h3>
+            <div className="cards-feed-items">{rows.map(cardTile)}</div>
+          </section>)}
+        </div>}
+        {board && favoriteSection}
+        {groups.length > 0 && <section aria-label={groupTitle} className="cards-general-section">
+          <h3><GroupIcon aria-hidden="true" />{groupTitle}</h3>
+          {groups.map(({ key, label, rows }) => <section aria-label={label} className="cards-group" key={key}>
+            <h4>{label}</h4>
+            <div className="cards-grid">{rows.map(cardTile)}</div>
+          </section>)}
         </section>}
         <div ref={sentinel} className="mailbox-sentinel" />
       </div> : <div className="mailbox-list cards-list" ref={list} role="grid" aria-label="스레드 카드 목록" tabIndex={0}
@@ -426,21 +595,22 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
       {moreError && <p role="alert" className="error">{moreError}</p>}
       {page?.next_cursor && <button type="button" onClick={() => void loadNext()}>50줄 더 보기</button>}
     </section>
-    {board ? (
+    {panelView ? (
       isMobile ? <Sheet open={!!selected} onOpenChange={open => { if (!open) closeDetail() }}>
         <SheetContent id="cards-details-panel" className="w-full gap-0 sm:max-w-none" showCloseButton={false} aria-describedby={undefined}
           onCloseAutoFocus={event => event.preventDefault()}>
-          <SheetTitle className="sr-only">스레드 카드 상세</SheetTitle>
-          <div className="cards-panel-bar">{closeButton}</div>
+          <div className="cards-panel-bar"><SheetTitle>스레드 카드 상세</SheetTitle>{closeButton}</div>
           <div className="cards-panel-body">{reading}</div>
         </SheetContent>
       </Sheet> : selected && <section className="cards-panel" id="cards-details-panel" aria-label="스레드 카드 상세">
-        <div className="cards-panel-bar">{closeButton}</div>
+        <div className="cards-panel-bar"><h3>스레드 카드 상세</h3>{closeButton}</div>
         <div className="cards-panel-body">{reading}</div>
       </section>
     ) : <section className="mailbox-reading" aria-label="스레드 카드 상세">
       {reading ?? <p className="muted mailbox-placeholder">목록에서 스레드 카드를 선택하세요.</p>}
     </section>}
     </section>
+    </div>
+    </SidebarProvider>
   </div>
 }
