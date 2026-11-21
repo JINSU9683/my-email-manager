@@ -274,7 +274,7 @@ def build_graph(
         )
 
     def force_search() -> str | None:
-        call = ToolCall("forced-search", "find_evidence", {"query": question[:2000]})
+        call = ToolCall("forced-search", "semantic_search", {"query": question[:2000]})
         event = dict(kind="tool", name=call.name, args=call.args, forced=True)
         start, offset = budget.elapsed, len(executor.steps)
         tool_start(call, True)
@@ -539,7 +539,7 @@ def build_graph(
                     *messages,
                     HumanMessage(
                         "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
-                        "근거가 더 필요하면 find_evidence 같은 도구를 호출하고, "
+                        "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
                         "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
                     ),
                 ],
@@ -585,7 +585,7 @@ def build_graph(
             finally:
                 tool_end(call, start, offset, status)
             trace(dict(kind="tool", name=call.name, args=call.args, result=text))
-            if evidence_mode == "direct" and call.name == "find_evidence":
+            if evidence_mode == "direct" and call.name == "semantic_search":
                 search_summaries[len(messages)] = (
                     f"{DATA_BANNER}\n{search_summary}" if search_summary else None
                 )

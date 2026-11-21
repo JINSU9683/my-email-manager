@@ -79,6 +79,22 @@ def _lines(text: str) -> list[tuple[int, int]]:
     return result
 
 
+def line_start(text: str, line: int) -> int | None:
+    """줄 번호(1부터)의 시작 글자 위치. 없는 줄이면 None."""
+    lines = _lines(text)
+    return lines[line - 1][0] if 1 <= line <= len(lines) else None
+
+
+def line_at(text: str, offset: int) -> int:
+    """글자 위치가 든 줄 번호(1부터)."""
+    line = 1
+    for n, (lo, _) in enumerate(_lines(text), 1):
+        if lo > offset:
+            break
+        line = n
+    return line
+
+
 def grep_text(text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_S) -> GrepResult:
     pattern = options.compile()
     deadline = time.monotonic() + timeout

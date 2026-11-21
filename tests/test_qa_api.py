@@ -211,7 +211,7 @@ def seed_answer(api):
             0,
         )
         assert persistence.finish_turn(
-            conn, tid, answer, process={"steps": [{"tool": "find_evidence", "forced": True}]}
+            conn, tid, answer, process={"steps": [{"tool": "semantic_search", "forced": True}]}
         )
     store.close()
     return cid, tid
@@ -234,7 +234,7 @@ def test_turn_running_then_done_payload(api):
         assert listed["tokens"] == done["tokens"]
         cid, tid = seed_answer(api)
         turn = client.get(f"/api/qa/turns/{tid}").json()
-        assert turn["process"]["steps"] == [{"tool": "find_evidence", "forced": True}]
+        assert turn["process"]["steps"] == [{"tool": "semantic_search", "forced": True}]
         mail, query = turn["citations"]
         assert set(mail) == {"number", "kind", "mail", "excerpts", "query"}
         assert mail["mail"]["mail_id"] == 1 and not mail["mail"]["gone"]

@@ -372,7 +372,7 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
     def explore():
         return [
             response("explore", task="납품일을 확인", mail_id=1),
-            response("read_mail", mail_id=1),
+            response("read_file", mail_id=1),
             response("report", quotes=[{"source": 1, "quote": BODY}], note="확인"),
         ]
 
@@ -389,7 +389,7 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
             {
                 "calls": [
                     called("ask_image", mail_id=1, question="색은?"),
-                    called("find_evidence", query="납품"),
+                    called("semantic_search", query="납품"),
                     called("list_unreplied"),
                 ]
             },

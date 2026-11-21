@@ -58,7 +58,7 @@ def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
     deps = replace(setup(GOOD), read=read, search=search)
     ledger = Ledger()
 
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="납품"))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="납품"))
 
     assert "납품은 11월 20일로 확정되었습니다." in text
     assert "다른 스레드 후보:" not in text
@@ -208,7 +208,7 @@ def test_direct_returns_all_eight_chunks_and_images_without_grading():
     )
     ledger = Ledger()
     executor = Executor(deps, ledger, Budget(), lambda: None, evidence_mode="direct")
-    result = executor.execute(tool("find_evidence", query="schedule"))
+    result = executor.execute(tool("semantic_search", query="schedule"))
     for n, candidate in enumerate(candidates[:8], 1):
         entry = ledger.get(n)
         assert entry.kind == "chunk"
