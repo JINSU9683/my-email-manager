@@ -50,7 +50,10 @@ CARD_ROLES = {
 }
 CARD_ITEM_LABELS = {"decision": "결정", "change": "변경", "result": "결과", "action": "요청"}
 MAX_PARTICIPANTS = 10
-GREP_LINES = 20
+# 메인 grep 한 번에 근거로 올리는 맞은 줄 수. 넓은 정규식이 장부를 불려 요약이 떨어졌다(j12v, 평균 29개).
+GREP_LINES = 8
+GREP_REST_MAILS = 10
+GREP_REST_CHARS = 200
 # 메인 grep(후보 12): 정규식은 사전 거르기가 없어 최신 메일부터 이 시간만 찾는다. 덩어리 글 표시 상한.
 GREP_SECONDS = 3.0
 GREP_BLOCK_CHARS = 600
@@ -722,23 +725,41 @@ class Executor:
     def _grep_lines(
         self, found: list[tuple[GrepTarget, GrepResult]], total: int, options: Any, note: str
     ) -> str:
+        """맞은 줄은 보인 줄만 근거로, 한 번에 GREP_LINES줄까지. 나머지 메일은 근거 없이 목록만."""
         pattern = options.compile()
         entries: list[str] = []
         cited = 0
+        shown: set[int] = set()
+        reserve = "x" * GREP_REST_CHARS
+        full = False
         for target, result in found:
             for block in result.blocks:
-                numbers: list[int] = []
+                spans: list[tuple[int, int]] = []
                 offset = block.lo
                 for line_no, piece in enumerate(target.text[block.lo : block.hi].split("\n"), block.line):
                     lo, hi = offset, offset + len(piece)
                     offset = hi + 1
-                    if line_no not in block.matched_lines or cited + len(numbers) >= GREP_LINES:
-                        continue
-                    excerpt = _grep_excerpt(target.text, lo, hi, pattern)
+                    if line_no in block.matched_lines and cited + len(spans) < GREP_LINES:
+                        spans.append((lo, hi))
+                if not spans:
+                    full = cited >= GREP_LINES
+                    break
+                file = f" 파일: {target.file_name[:200]}" if target.file_name else ""
+                body = target.text[block.lo : block.hi]
+                if len(body) > GREP_BLOCK_CHARS:
+                    body = body[:GREP_BLOCK_CHARS] + "…"
+                header = json.dumps(row_header(target.row), ensure_ascii=False)
+                head = f"{header}{file} 줄 {block.line}\n{body}"
+                guess = ",".join("0000" for _ in spans)
+                if not self._fits("\n".join([*entries, f"[{guess}] {head}", f"외 0000건{note}", reserve])):
+                    full = True
+                    break
+                numbers: list[int] = []
+                for lo, hi in spans:
                     n = self.ledger.add_passage(
                         target.row.mail_id,
                         target.text,
-                        excerpt,
+                        _grep_excerpt(target.text, lo, hi, pattern),
                         header=row_header(target.row),
                         owner_kind=target.owner_kind,
                         part=target.part,
@@ -749,23 +770,27 @@ class Executor:
                         numbers.append(n)
                 if not numbers:
                     continue
-                file = f" 파일: {target.file_name[:200]}" if target.file_name else ""
-                body = target.text[block.lo : block.hi]
-                if len(body) > GREP_BLOCK_CHARS:
-                    body = body[:GREP_BLOCK_CHARS] + "…"
-                label = ",".join(str(n) for n in numbers)
-                head = json.dumps(row_header(target.row), ensure_ascii=False)
-                entry = f"[{label}] {head}{file} 줄 {block.line}\n{body}"
-                if not self._fits("\n".join([*entries, entry, f"외 0000건{note}"])):
-                    break
-                entries.append(entry)
+                entries.append(f"[{','.join(str(n) for n in numbers)}] {head}")
                 cited += len(numbers)
+                shown.add(target.row.mail_id)
+            if full:
+                break
         if not entries:
             return bounded(
                 f"'{options.pattern}'에 맞는 줄을 근거로 등록하지 못했다(줄이 너무 짧거나 길다){note}"
             )
         if total > cited:
             entries.append(f"외 {total - cited}건")
+        rest: dict[int, int] = {}
+        for target, result in found:
+            if target.row.mail_id not in shown:
+                rest[target.row.mail_id] = rest.get(target.row.mail_id, 0) + result.total
+        if rest:
+            listed = ", ".join(f"{mid}({n}줄)" for mid, n in list(rest.items())[:GREP_REST_MAILS])
+            more = f" 외 {len(rest) - GREP_REST_MAILS}통" if len(rest) > GREP_REST_MAILS else ""
+            entries.append(
+                f"그 밖에 맞은 메일(근거 아님, mail_ids로 좁히거나 explore로 읽는다): 메일 {listed}{more}"
+            )
         return bounded("\n".join(entries) + note)
 
     def _sql_search(self, sql: str) -> tuple[str, dict[str, object]]:

@@ -186,7 +186,26 @@ def test_grep_caps_lines_and_reports_remainder():
     text = executor(deps, ledger).execute(tool("grep", pattern="부품 번호"))
     assert len(text) <= TOOL_RESULT_CHARS
     shown = len(ledger.numbers)
-    assert shown <= 20 and f"외 {60 - shown}건" in text
+    assert shown == 8 and f"외 {60 - shown}건" in text
+    assert _labels(text) == sorted(ledger.numbers)
+    rest = text.split("그 밖에 맞은 메일", 1)[1]
+    assert rest.count("(3줄)") == 10 and "외 7통" in rest
+
+
+def _labels(text):
+    import re
+
+    return [int(n) for label in re.findall(r"^\[([\d,]+)\]", text, re.M) for n in label.split(",")]
+
+
+def test_grep_registers_only_lines_it_shows():
+    deps = setup()
+    deps.read.mails = {i: MailText(row(i), (), f"부품 번호 {i} " + "가" * 280, ()) for i in range(1, 21)}
+    ledger = Ledger()
+    text = executor(deps, ledger).execute(tool("grep", pattern="부품 번호"))
+    assert len(text) <= TOOL_RESULT_CHARS
+    assert ledger.numbers and _labels(text) == sorted(ledger.numbers)
+    assert "그 밖에 맞은 메일" in text
 
 
 def test_plan_echoes_and_replaces_without_evidence():
