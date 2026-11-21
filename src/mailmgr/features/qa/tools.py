@@ -31,6 +31,7 @@ from mailmgr.features.qa.ports import (
     ThreadStatus,
 )
 from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
+from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.versions import version_text as _version
 
 TOOL_RESULT_CHARS = 3000
@@ -366,8 +367,17 @@ class _VerifiedCardItem:
 
 
 class Executor:
-    def __init__(self, deps: Deps, ledger: Ledger, budget: Budget, check_cancel: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        deps: Deps,
+        ledger: Ledger,
+        budget: Budget,
+        check_cancel: Callable[[], None],
+        *,
+        evidence_mode: EvidenceMode = "grader",
+    ) -> None:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
+        self.evidence_mode = evidence_mode
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
         # 메인 그래프가 턴마다 새 실행기를 만든다.
@@ -591,7 +601,7 @@ class Executor:
         cited = ", ".join(f"[{s}]" for s in dict.fromkeys(sources)) or "없음"
         return bounded(f"[{n}] 계산: {expression} = {result} (입력 근거 {cited})")
 
-    def _evidence(self, result: EvidenceResult) -> str:
+    def _evidence(self, result: EvidenceResult, *, full: bool = False) -> str:
         self.notices.extend(result.notices)
         lines = []
         for n in result.evidence:
@@ -613,7 +623,8 @@ class Executor:
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         lines.append(f"다시 검색 사용: {self.ledger.research_used}")
-        return bounded("\n".join(lines))
+        text = "\n".join(lines)
+        return f"{DATA_BANNER}\n{text}" if full else bounded(text)
 
     def _rows(
         self,
@@ -752,6 +763,7 @@ class Executor:
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
+        mode_record = {"mode": self.evidence_mode} if call.name == "find_evidence" else {}
         conditions: dict[str, object] = dict(args)
         key = None
         if call.name not in {"plan", "submit_answer"}:
@@ -764,14 +776,17 @@ class Executor:
             key = (call.name, json.dumps(normalized, ensure_ascii=False, sort_keys=True))
             previous = self._previous_calls.get(key)
             if previous is not None:
-                self.steps.append(dict(tool=call.name, conditions=normalized, repeated=True, seconds=0))
+                self.steps.append(
+                    dict(tool=call.name, conditions=normalized, repeated=True, seconds=0, **mode_record)
+                )
                 return _repeat_result(previous)
         first_number = len(self.ledger.numbers) + 1
         shared: dict[str, Any] = dict(
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
         if call.name == "find_evidence":
-            text = self._evidence(find_evidence(**args, **shared))
+            result = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
+            text = self._evidence(result, full=self.evidence_mode == "direct")
         elif call.name == "explore":
             text = self._evidence(explore(**args, **shared))
         elif call.name == "list_unreplied":
@@ -884,6 +899,7 @@ class Executor:
                 # 이 호출이 새로 등록한 근거 번호 범위(진단용, 답에 쓰지 않음). 없으면 빈 목록.
                 numbers=[first_number, evidence_count] if first_number <= evidence_count else [],
                 research_count=self.ledger.research_used,
+                **mode_record,
                 **({"forced": True} if forced else {}),
             )
         )
