@@ -45,8 +45,14 @@ const readFilters = () => new URLSearchParams(
 
 function cardQuery(params: URLSearchParams) {
   const query = new URLSearchParams(params)
+  if (isTimelineView(query.get('view'))) query.set('sort', 'timeline')
+  else if (query.get('sort') === 'timeline') query.delete('sort')
   query.delete('view')
   return query.toString()
+}
+
+function isTimelineView(view: string | null) {
+  return view === 'priority' || view === 'feed'
 }
 
 function fetchCardPage(query: string, signal: AbortSignal, cursor?: string) {
@@ -79,7 +85,7 @@ function groupBoardCards(rows: CardLine[], sort: 'recent' | 'open', today: numbe
   const tomorrow = localMidnight(date, 1)
   const yesterday = localMidnight(date, -1)
   const weekStart = localMidnight(date, -6)
-  const labelFor = (row: CardLine) => {
+  return groupCards(rows, row => {
     if (sort === 'open') return row.state === 'open' ? '미결 스레드' : '그 외 스레드'
     const stamp = row.last_at ? new Date(row.last_at).getTime() : NaN
     if (!Number.isFinite(stamp)) return '날짜 없음'
@@ -87,36 +93,44 @@ function groupBoardCards(rows: CardLine[], sort: 'recent' | 'open', today: numbe
     if (stamp >= today) return '오늘'
     if (stamp >= yesterday) return '어제'
     return stamp >= weekStart ? '지난 7일' : '그 이전'
-  }
+  })
+}
+
+function groupFeedCards(rows: CardLine[], today: number) {
+  const yesterday = localMidnight(new Date(today), -1)
+  return groupCards(rows, row => String(localMidnight(new Date(row.last_at || NaN))), key => {
+    const day = Number(key)
+    if (!Number.isFinite(day)) return '날짜 없음'
+    if (day === today) return '오늘'
+    if (day === yesterday) return '어제'
+    return new Date(day).toLocaleDateString('ko-KR', { dateStyle: 'long' })
+  })
+}
+
+function groupCards(rows: CardLine[], keyFor: (row: CardLine) => string, labelFor = (key: string) => key) {
   const groups: CardGroup[] = []
-  const labelOccurrences = new Map<string, number>()
+  const keyOccurrences = new Map<string, number>()
+  let previousKey: string | undefined
   for (const row of rows) {
-    const label = labelFor(row)
+    const key = keyFor(row)
     const previous = groups.at(-1)
     // Join adjacent cards without changing the order across fetched pages.
-    if (previous?.label === label) {
+    if (previous && previousKey === key) {
       previous.rows.push(row)
     } else {
-      const occurrence = (labelOccurrences.get(label) ?? 0) + 1
-      labelOccurrences.set(label, occurrence)
-      groups.push({ key: `${label}-${occurrence}`, label, rows: [row] })
+      const occurrence = (keyOccurrences.get(key) ?? 0) + 1
+      keyOccurrences.set(key, occurrence)
+      groups.push({ key: `${key}-${occurrence}`, label: labelFor(key), rows: [row] })
+      previousKey = key
     }
   }
   return groups
 }
 
-function groupPriorities(rows: CardLine[], today: number) {
-  const day = new Date(today)
-  const weekStart = localMidnight(day, -6)
-  const tomorrow = localMidnight(day, 1)
-  const attention: CardLine[] = []
-  const other: CardLine[] = []
-  for (const row of rows) {
-    const stamp = row.last_at ? new Date(row.last_at).getTime() : NaN
-    if (row.state === 'open' || (stamp >= weekStart && stamp < tomorrow)) attention.push(row)
-    else other.push(row)
-  }
-  return { attention, other }
+function prioritySize(row: CardLine, weekStart: number, tomorrow: number) {
+  if (row.favorite) return 'large'
+  const stamp = row.last_at ? new Date(row.last_at).getTime() : NaN
+  return row.state === 'open' || (stamp >= weekStart && stamp < tomorrow) ? 'medium' : 'small'
 }
 
 function CardsEmpty({ filtered, onReset }: { filtered: boolean; onReset: () => void }) {
@@ -240,11 +254,12 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
   const restoreList = useRef<{ top: number; focusId: string | null } | null>(null)
   const isMobile = useIsMobile()
   const viewParam = params.get('view')
-  const view = viewParam === 'list' || viewParam === 'graph' || viewParam === 'priority' ? viewParam : 'board'
+  const timeline = isTimelineView(viewParam)
+  const view = viewParam === 'list' || viewParam === 'graph' || timeline ? viewParam : 'board'
   const board = view === 'board'
   const panelView = view !== 'list'
   const sort = params.get('sort') === 'open' ? 'open' : 'recent'
-  const useDateGroups = view === 'priority' || (board && sort === 'recent')
+  const useDateGroups = timeline || (board && sort === 'recent')
   const query = cardQuery(params)
   const current = result?.query === query ? result : null
   const page = current?.page
@@ -411,13 +426,17 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
   const favoriteItems = items.filter(row => row.favorite)
   const normalItems = items.filter(row => !row.favorite)
   const groups = board ? groupBoardCards(normalItems, sort, boardDay) : []
-  const priorities = view === 'priority' ? groupPriorities(normalItems, boardDay) : null
+  const feedGroups = view === 'feed' ? groupFeedCards(items, boardDay) : []
+  const weekStart = localMidnight(new Date(boardDay), -6)
+  const tomorrow = localMidnight(new Date(boardDay), 1)
   const groupTitle = sort === 'recent' ? '최근 변경' : '미결 우선'
   const GroupIcon = sort === 'recent' ? History : ListFilter
   const cardTile = (row: CardLine) => {
     const id = `card-row-${row.thread_id}`
     const description = `${id}-state${row.summary ? ` ${id}-summary` : ''} ${id}-meta`
-    return <article className="cards-note" key={row.thread_id} data-favorite={row.favorite} data-state={row.state}>
+    const size = view === 'priority' ? prioritySize(row, weekStart, tomorrow) : undefined
+    return <article className="cards-note" key={row.thread_id} data-favorite={row.favorite} data-state={row.state}
+      data-size={size}>
       <button className="cards-note-main" type="button" id={id} aria-label={row.subject} aria-describedby={description}
         aria-expanded={row.thread_id === selected}
         aria-controls={row.thread_id === selected ? 'cards-details-panel' : undefined}
@@ -433,7 +452,7 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
         {row.summary && <span className="cards-note-summary" id={`${id}-summary`}>{row.summary}</span>}
         <span className="cards-note-meta" id={`${id}-meta`}>
           <span><Mail aria-hidden="true" />메일 {row.mail_count}통</span>
-          <MailDate date={row.last_at} />
+          <MailDate date={row.last_at} showTime={view === 'feed'} />
         </span>
       </button>
       <FavoriteButton row={row} disabled={savingFavorite} onToggle={toggleFavorite} />
@@ -444,7 +463,8 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
     <h3><Star aria-hidden="true" />즐겨찾기</h3>
     <div className="cards-grid">{favoriteItems.map(cardTile)}</div>
   </section>
-  const panelName = board ? '스레드 카드 보드' : view === 'graph' ? '스레드 연결 그래프' : '스레드 중요도'
+  const panelNames = { board: '스레드 카드 보드', graph: '스레드 연결 그래프', priority: '스레드 중요도', feed: '스레드 피드' }
+  const panelName = panelView ? panelNames[view] : undefined
 
   return <div className="cards-screen">
     <SidebarProvider className="cards-sidebar-provider min-h-0">
@@ -458,12 +478,13 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
     <header className="cards-controls">
       <SidebarTrigger ref={viewTrigger} className="min-[900px]:hidden" aria-label="스레드 카드 보기 열기" />
       <h2 className="cards-title"><StickyNote aria-hidden="true" />스레드 카드</h2>
+      {timeline ? <span className="cards-timeline-order"><History aria-hidden="true" />최근 메일 순</span> :
       <label className="cards-sort"><span>정렬</span>
         <select aria-label="정렬" value={sort} onChange={event => changeParam('sort', event.target.value === 'open' ? 'open' : '')}>
           <option value="recent">최근 메일 순</option>
           <option value="open">미결 우선</option>
         </select>
-      </label>
+      </label>}
     </header>
     <section className={panelView ? 'cards-board-layout' : `mailbox-layout${selected ? ' reading' : ''}`}
       data-detail-open={panelView && !!selected && !isMobile}
@@ -494,18 +515,16 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
       {panelView ? <div key={view} className="cards-board-scroll" data-view={view}
         ref={list} role="region" aria-label={panelName} tabIndex={-1}>
         {view === 'graph' && <CardsGraph threads={items} selected={selected} renderNode={cardTile} />}
-        {priorities && <>
-          <p className="cards-view-explanation">즐겨찾기, 미결·최근 7일, 그 외 순으로 카드가 작아집니다.</p>
-          {favoriteSection}
-          {priorities.attention.length > 0 && <section aria-label="미결·최근 7일" className="cards-priority-section cards-priority-attention">
-            <h3>미결·최근 7일</h3>
-            <div className="cards-grid">{priorities.attention.map(cardTile)}</div>
-          </section>}
-          {priorities.other.length > 0 && <section aria-label="그 외 스레드" className="cards-priority-section cards-priority-other">
-            <h3>그 외 스레드</h3>
-            <div className="cards-grid">{priorities.other.map(cardTile)}</div>
-          </section>}
-        </>}
+        {view === 'priority' && <div className="cards-priority-layout">
+          <p className="cards-view-explanation">즐겨찾기는 크게, 미결이거나 최근 7일 내 메일이 온 카드는 중간 크기로 표시합니다.</p>
+          <div className="cards-priority-grid">{items.map(cardTile)}</div>
+        </div>}
+        {view === 'feed' && <div className="cards-feed">
+          {feedGroups.map(({ key, label, rows }) => <section aria-label={label} className="cards-feed-day" key={key}>
+            <h3>{label}</h3>
+            <div className="cards-feed-items">{rows.map(cardTile)}</div>
+          </section>)}
+        </div>}
         {board && favoriteSection}
         {groups.length > 0 && <section aria-label={groupTitle} className="cards-general-section">
           <h3><GroupIcon aria-hidden="true" />{groupTitle}</h3>

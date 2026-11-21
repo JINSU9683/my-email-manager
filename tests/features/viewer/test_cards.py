@@ -256,6 +256,23 @@ def test_pages_use_thread_id_as_tie_breaker(cards: tuple) -> None:
     assert last["next_cursor"] is None
 
 
+def test_timeline_paging_keeps_old_favorites_at_their_mail_dates(cards: tuple[Store, TestClient]) -> None:
+    store, client = cards
+    for tid in range(1, 55):
+        add_mail(store, tid, thread=tid, date=f"2026-11-11T12:{tid // 2:02d}:00Z")
+        add_card(store, tid, state="open" if tid % 2 else "resolved")
+    for tid in (1, 20, 51):
+        assert client.put(f"/api/cards/{tid}/favorite", json={"favorite": True}).status_code == 200
+
+    first = card_page(client, {"sort": "timeline"})
+    second = card_page(client, {"sort": "timeline", "cursor": first["next_cursor"]})
+    rows = [*first["items"], *second["items"]]
+    assert len(first["items"]) == 50
+    assert [row["thread_id"] for row in rows] == list(range(54, 0, -1))
+    assert [row["thread_id"] for row in rows if row["favorite"]] == [51, 20, 1]
+    assert second["next_cursor"] is None
+
+
 def test_favorites_and_open_sort_apply_before_paging(cards: tuple[Store, TestClient]) -> None:
     store, client = cards
     for tid in range(1, 55):

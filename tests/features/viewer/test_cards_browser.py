@@ -175,7 +175,35 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         sync_api.expect(medium).to_have_attribute("aria-expanded", "true")
         heights = [card.bounding_box()["height"] for card in (large, medium, small)]
         assert heights[0] > heights[1] > heights[2]
-        large.click()
+        page.evaluate("document.documentElement.style.fontSize = '32px'")
+        small_subject = small.get_by_text(f"대화 {tid + 53}", exact=True)
+        assert small_subject.bounding_box()["height"] >= 30
+        page.evaluate("document.documentElement.style.removeProperty('font-size')")
+        tiles = priority.locator(".cards-note-main")
+        sync_api.expect(tiles.nth(1)).to_have_attribute("aria-label", "미분류 합성 카드")
+        sync_api.expect(tiles.nth(2)).to_have_attribute("aria-label", related_title)
+        old_star = priority.get_by_role("button", name=f"대화 {tid + 53} 즐겨찾기", exact=True)
+        old_star.click()
+        sync_api.expect(old_star).to_have_attribute("aria-pressed", "true")
+        sync_api.expect(tiles.nth(3)).to_have_attribute("aria-label", f"대화 {tid + 53}")
+        assert small.bounding_box()["height"] == large.bounding_box()["height"]
+        old_star.click()
+        sync_api.expect(old_star).to_have_attribute("aria-pressed", "false")
+
+        view_menu.get_by_role("button", name="피드", exact=True).click()
+        feed = page.get_by_role("region", name="스레드 피드")
+        today_feed = feed.get_by_role("region", name="오늘", exact=True)
+        today_card = today_feed.get_by_role("button", name="첫 합성 카드", exact=True)
+        sync_api.expect(today_card.get_by_text("합성 요약", exact=True)).to_be_visible()
+        yesterday_feed = feed.get_by_role("region", name="어제", exact=True)
+        sync_api.expect(yesterday_feed).to_contain_text("미분류 합성 카드")
+        assert today_feed.bounding_box()["y"] < yesterday_feed.bounding_box()["y"]
+        older_feed = feed.get_by_role("region", name="2026년 11월 15일", exact=True)
+        page.get_by_role("button", name="50줄 더 보기", exact=True).click()
+        sync_api.expect(older_feed.get_by_role("button", name=f"대화 {tid + 3}", exact=True)).to_be_visible()
+        sync_api.expect(older_feed).to_have_count(1)
+        today_card.click()
+        sync_api.expect(page.locator(".cards-detail").get_by_text(detail, exact=True)).to_be_visible()
         page.get_by_role("button", name="목록", exact=True).click()
         sync_api.expect(
             page.get_by_role("grid", name="스레드 카드 목록").get_by_role("row").first
@@ -306,7 +334,17 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         yesterday = recent_threads.get_by_role("region", name="어제", exact=True)
         sync_api.expect(yesterday.get_by_text("카드 실패", exact=True)).to_be_visible()
         sync_api.expect(board.get_by_text("모름", exact=True)).to_be_visible()
+        menu_trigger.click()
+        view_drawer.get_by_role("button", name="피드", exact=True).click()
+        failed_feed_card = feed.get_by_role("button", name="미분류 합성 카드", exact=True)
+        sync_api.expect(yesterday_feed.get_by_text("카드 실패", exact=True)).to_be_visible()
+        failed_feed_card.focus()
         page.clock.fast_forward(60 * 60 * 1000)
+        due_feed = feed.get_by_role("region", name="2026년 11월 21일", exact=True)
+        sync_api.expect(due_feed.get_by_text("카드 실패", exact=True)).to_be_visible()
+        sync_api.expect(failed_feed_card).to_be_focused()
+        menu_trigger.click()
+        view_drawer.get_by_role("button", name="보드", exact=True).click()
         sync_api.expect(within_week.get_by_text("카드 실패", exact=True)).to_be_visible()
         sync_api.expect(yesterday).to_have_count(0)
 

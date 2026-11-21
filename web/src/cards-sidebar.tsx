@@ -1,4 +1,4 @@
-import { LayoutGrid, LayoutTemplate, List, Network, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { LayoutGrid, LayoutTemplate, List, ListChecks, Network, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import type { ComponentProps } from 'react'
 import { ThemeToggle } from './components/theme-toggle'
 import { Button } from './components/ui/button'
@@ -12,6 +12,7 @@ const VIEWS = [
   { value: 'list', label: '목록', icon: List },
   { value: 'graph', label: '그래프', icon: Network },
   { value: 'priority', label: '중요도', icon: LayoutTemplate },
+  { value: 'feed', label: '피드', icon: ListChecks },
 ] as const
 
 export type CardsMode = typeof VIEWS[number]['value']
