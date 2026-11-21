@@ -743,3 +743,36 @@ def test_unfinished_todo_is_sent_back_only_once():
     assert result.answer.outcome == "answered"
     checks = [s for s in result.process["steps"] if s["tool"] == "check_todo"]
     assert [c["sent_back"] for c in checks] == [True]
+
+
+def test_todo_write_with_submit_in_same_response_updates_list_first():
+    deps = setup(
+        signed(todo(("납품일", "pending", None)), tool("find_evidence", query="납품")),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        signed(
+            todo(("납품일", "done", [1])),
+            tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        ),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered" and result.main_calls == 2
+    tools_run = [s["tool"] for s in result.process["steps"]]
+    assert tools_run[:4] == ["todo_write", "find_evidence", "todo_write", "check_todo"]
+    assert next(s for s in result.process["steps"] if s["tool"] == "check_todo")["sent_back"] is False
+
+
+def test_submit_with_other_tool_is_still_rejected():
+    deps = setup(
+        signed(tool("find_evidence", query="납품"), tool("submit_answer", answer="답 [1]", not_found=[])),
+        tool("find_evidence", query="납품"),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+    # 검색과 함께 낸 제출은 지금처럼 형식 교정으로 돌려보내고 도구도 실행하지 않는다.
+    assert result.answer.outcome == "answered" and result.main_calls == 3
+    assert [s["tool"] for s in result.process["steps"]].count("find_evidence") == 1

@@ -418,6 +418,22 @@ def build_graph(
             # 로컬 모델이 도구 호출을 글로 쓴 경우: 인자 검사를 통과하는 한 개만 호출로 받는다.
             written = text_call(result.text, (s.name for s in specs))
             pending = (written,) if written else ()
+        names = [c.name for c in pending]
+        if (
+            len(names) > 1
+            and names.count("submit_answer") == 1
+            and set(names) == {"todo_write", "submit_answer"}
+        ):
+            # 규칙 3의 예외(후보 9): 같은 응답의 todo_write를 먼저 실행해 목록을 고친 뒤 제출로 받는다.
+            # 답 직전 목록 고치기가 따로 메인 호출 한 번이 되지 않게 한다.
+            for call in pending:
+                if call.name == "todo_write":
+                    start, offset = budget.elapsed, len(executor.steps)
+                    tool_start(call)
+                    text = executor.execute(call)
+                    tool_end(call, start, offset)
+                    trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+            pending = tuple(c for c in pending if c.name == "submit_answer")
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
         accepted: Draft | None = None
         if submitted:
