@@ -12,6 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.domain.text_grep import GrepError, GrepOptions, grep_text
 from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult, MailRow
 from mailmgr.features.qa.versions import file_header, register_version
 
@@ -22,6 +23,9 @@ REPORT_ONLY = (
     "다른 도구는 쓸 수 없습니다."
 )
 PAGE_CHARS = 6000
+# grep 결과 상한: 덩어리 글 합(읽기 한 쪽과 같은 양)과 덩어리 수.
+GREP_CHARS = 6000
+GREP_BLOCKS = 30
 
 
 def row_header(row: MailRow) -> dict[str, object]:
@@ -60,6 +64,7 @@ def _spec(name: str, description: str, properties: dict[str, Any], required: lis
 
 _MAIL = {"mail_id": {"type": "integer", "minimum": 1}}
 _OFFSET = {"offset": {"type": "integer", "minimum": 0, "default": 0}}
+_LINES = {"type": "integer", "minimum": 0, "maximum": 10}
 REPORT = _spec(
     "report",
     "실제로 읽은 원문에서 근거 문장을 보고한다",
@@ -86,9 +91,61 @@ READER_TOOLS = (
         {**_MAIL, **_OFFSET, "blob_hash": {"type": "string"}},
         ["mail_id", "blob_hash"],
     ),
+    _spec(
+        "grep",
+        "grep처럼 줄 단위로 찾는다. 대상: 본문(기본), blob_hash 파일, all(본문과 모든 파일). "
+        "pattern은 정규식. 옵션: fixed_strings(-F) ignore_case(-i) word(-w) invert(-v) "
+        "before·after·context(-B·-A·-C) "
+        "max_count(-m) count(-c) only_matching(-o). 덩어리 글은 원천 번호로 report에 인용할 수 있다",
+        {
+            **_MAIL,
+            "pattern": {"type": "string", "minLength": 1, "maxLength": 500},
+            "blob_hash": {"type": "string"},
+            "all": {"type": "boolean"},
+            "fixed_strings": {"type": "boolean"},
+            "ignore_case": {"type": "boolean"},
+            "word": {"type": "boolean"},
+            "invert": {"type": "boolean"},
+            "before": _LINES,
+            "after": _LINES,
+            "context": _LINES,
+            "max_count": {"type": "integer", "minimum": 1, "maximum": 50},
+            "count": {"type": "boolean"},
+            "only_matching": {"type": "boolean"},
+        },
+        ["mail_id", "pattern"],
+    ),
     _spec("okf_read", "OKF 문서의 링크에서 원문 메일을 찾는다", {"path": {"type": "string"}}, ["path"]),
     REPORT,
 )
+
+
+def grep_options(args: dict[str, Any]) -> GrepOptions:
+    def flag(key: str) -> bool:
+        return args.get(key) is True
+
+    def lines(key: str, default: int) -> int:
+        value = args.get(key, default)
+        if type(value) is not int or value < 0:
+            raise ValueError("invalid_argument")
+        return value
+
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 500:
+        raise GrepError("찾을 식은 1~500자입니다")
+    context = lines("context", 0)
+    return GrepOptions(
+        pattern,
+        fixed_strings=flag("fixed_strings"),
+        ignore_case=flag("ignore_case"),
+        word=flag("word"),
+        invert=flag("invert"),
+        before=lines("before", context),
+        after=lines("after", context),
+        max_count=lines("max_count", 20) or 1,
+        count=flag("count"),
+        only_matching=flag("only_matching"),
+    )
 
 
 class _State(TypedDict):
@@ -184,6 +241,94 @@ def explore(
         headers[n] = header if header is not None else row_header(candidate.row)
         return dict(source=n, text=candidate.text)
 
+    def run_grep(args: dict[str, Any], mail: Any, header: dict[str, object]) -> dict[str, object]:
+        try:
+            options = grep_options(args)
+            options.compile()
+        except GrepError as exc:
+            return {"error": str(exc)}
+        digest = args.get("blob_hash")
+        refs = list(mail.files) if args.get("all") is True else []
+        if isinstance(digest, str) and not refs:
+            refs = [f for f in mail.files if f.blob_hash == digest]
+            if not refs:
+                return {"error": "파일을 읽을 수 없습니다"}
+        targets: list[tuple[Any, str]] = []
+        if not refs or args.get("all") is True:
+            targets.append((None, mail.body))
+        for ref in refs:
+            text = deps.read.file_text(mail.row.mail_id, ref.blob_hash)
+            if text is not None:
+                targets.append((ref, text))
+            elif digest == ref.blob_hash and args.get("all") is not True:
+                return {"error": "파일을 읽을 수 없습니다"}
+        budget = dict(chars=GREP_CHARS, blocks=GREP_BLOCKS)
+        results: list[dict[str, object]] = []
+        truncated = False
+        for ref, text in targets:
+            try:
+                found = grep_text(text, options)
+            except GrepError as exc:
+                return {"error": str(exc)}
+            item: dict[str, object] = (
+                dict(target="본문") if ref is None else dict(target=ref.name or "이미지")
+            )
+            own = header
+            kind, part, attachment_id = "mail", "mail_body", None
+            if ref is not None:
+                item["blob_hash"] = ref.blob_hash
+                kind, attachment_id = ref.kind, ref.attachment_id
+                part = "image_text" if ref.kind == "image" else "attachment_text"
+                version = register_version(deps.read, ledger, ref.blob_hash, tool="grep")
+                own = dict(header)
+                if ref.kind == "attachment":
+                    own.update(file_header(ref.name, version))
+                if version is not None:
+                    if version.number not in numbers:
+                        numbers.append(version.number)
+                    item.update(version_note=version.note(), version_evidence=version.number)
+            item["total"] = found.total
+            if options.count:
+                results.append(item)
+                continue
+            if options.only_matching:
+                item["matches"] = [dict(line=line, text=value) for line, value in found.only]
+                results.append(item)
+                continue
+            blocks = []
+            for block in found.blocks:
+                room = budget["chars"]
+                if budget["blocks"] <= 0 or room <= 0:
+                    truncated = True
+                    break
+                hi = min(block.hi, block.lo + room)
+                truncated = truncated or hi < block.hi
+                budget["chars"] -= hi - block.lo
+                budget["blocks"] -= 1
+                candidate = Candidate(
+                    mail.row, kind, part, attachment_id, ref and ref.blob_hash, text[block.lo : hi]
+                )
+                blocks.append(
+                    dict(
+                        **source(candidate, own),
+                        line=block.line,
+                        offset=block.lo,
+                        matched_lines=list(block.matched_lines),
+                    )
+                )
+            item["blocks"] = blocks
+            results.append(item)
+        note = (
+            "맞은 줄이 없습니다"
+            if not any(r["total"] for r in results)
+            else (
+                "결과가 길어 잘렸습니다. 식을 좁히거나 max_count를 줄이세요"
+                if truncated
+                else "더 읽으려면 read_mail·read_file의 offset으로 이어 읽는다"
+            )
+        )
+        return dict(header=header, results=results, note=note)
+
     def execute(call: ToolCall) -> dict[str, object]:
         args = call.args
         if call.name == "okf_read":
@@ -209,6 +354,8 @@ def explore(
         if mail is None:
             return {"error": "메일을 읽을 수 없습니다"}
         header = row_header(mail.row)
+        if call.name == "grep":
+            return run_grep(args, mail, header)
         if call.name == "read_mail":
             page = mail.body[offset : offset + PAGE_CHARS]
             body = source(Candidate(mail.row, "mail", "mail_body", None, None, page))

@@ -67,13 +67,14 @@ def test_paging_and_trim_keep_sources_for_comparison():
         tool("read_mail", mail_id=1, offset=0),
         tool("read_mail", mail_id=1, offset=6000),
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
-        input_chars=3500,
+        # 읽기 도구 설명(약 2,600자, grep 포함)을 빼고도 두 쪽을 줄여 담을 만큼.
+        input_chars=4500,
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "가" * 6000 + "마지막 페이지")
     ledger = Ledger()
     assert explore(deps, ledger, mail_id=1).evidence == (1,)
     messages = deps.llm.calls[-1][1]
-    assert sum(len(m.text) for m in messages) < 3500
+    assert sum(len(m.text) for m in messages) < 4500
     assert "마지막 페이지" in str(messages)
 
 
@@ -192,3 +193,102 @@ def test_expired_budget_does_not_start_okf_navigation():
         reader.explore("읽기", deps=deps, ledger=Ledger(), budget=budget, check_cancel=lambda: None).evidence
         == ()
     )
+
+
+def _results(deps):
+    import json
+
+    from langchain_core.messages import ToolMessage
+
+    return [json.loads(m.text.split("\n", 1)[1]) for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage)]
+
+
+LONG = "\n".join(
+    ["머리말"] * 400 + ["펄스 지속 시간은 180 ms로 설정했다.", "주파수는 20 kHz."] + ["꼬리말"] * 400
+)
+
+
+def test_grep_returns_quotable_blocks_with_lines_and_offsets():
+    deps = setup(
+        tool("grep", mail_id=1, pattern=r"\d+\s?ms", after=1),
+        tool("report", quotes=[{"source": 1, "quote": "펄스 지속 시간은 180 ms로 설정했다."}], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body=LONG)
+    ledger = Ledger()
+    result = explore(deps, ledger, mail_id=1)
+    (found,) = _results(deps)
+    (body,) = found["results"]
+    assert body["target"] == "본문" and body["total"] == 1
+    (block,) = body["blocks"]
+    assert block["source"] == 1 and block["line"] == 401 and block["matched_lines"] == [401]
+    assert LONG[block["offset"] :].startswith(block["text"])
+    assert block["text"] == "펄스 지속 시간은 180 ms로 설정했다.\n주파수는 20 kHz."
+    assert result.evidence == (1,) and ledger.get(1).part == "mail_body"
+
+
+def test_grep_count_only_matching_and_no_match():
+    deps = setup(
+        tool("grep", mail_id=1, pattern="머리말", count=True),
+        tool("grep", mail_id=1, pattern=r"\d+ kHz", only_matching=True),
+        tool("grep", mail_id=1, pattern="없는 말"),
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body=LONG)
+    explore(deps, mail_id=1)
+    counted, only, missing = _results(deps)
+    assert counted["results"][0]["total"] == 400 and "blocks" not in counted["results"][0]
+    assert only["results"][0]["matches"] == [{"line": 402, "text": "20 kHz"}]
+    assert missing["results"][0]["total"] == 0 and missing["note"] == "맞은 줄이 없습니다"
+
+
+def test_grep_caps_output_and_says_truncated():
+    deps = setup(
+        tool("grep", mail_id=1, pattern="말", max_count=50, context=10), tool("report", quotes=[], note="")
+    )
+    deps.read.mails[1] = replace(
+        deps.read.mails[1], body="\n".join(f"{n}번 말 " + "가" * 500 for n in range(200))
+    )
+    explore(deps, mail_id=1)
+    (found,) = _results(deps)
+    blocks = found["results"][0]["blocks"]
+    assert sum(len(b["text"]) for b in blocks) <= 6000 and "잘렸습니다" in found["note"]
+
+
+def test_grep_in_file_and_all_targets():
+    deps = setup(
+        tool("grep", mail_id=1, pattern="검수", blob_hash="hash"),
+        tool("grep", mail_id=1, pattern="검수", all=True),
+        tool("report", quotes=[{"source": 1, "quote": "검수는 그 다음 주에 진행합니다."}], note=""),
+    )
+    deps.read.mails[1] = replace(
+        deps.read.mails[1], files=(FileRef("hash", 7, "일정.docx", "attachment", True, None),)
+    )
+    deps.read.files[(1, "hash")] = BODY
+    ledger = Ledger()
+    result = explore(deps, ledger, mail_id=1)
+    one, both = _results(deps)
+    assert [r["target"] for r in one["results"]] == ["일정.docx"]
+    assert [r["target"] for r in both["results"]] == ["본문", "일정.docx"]
+    assert result.evidence == (1,)
+    entry = ledger.get(1)
+    assert (entry.owner_kind, entry.part, entry.blob_hash, entry.attachment_id) == (
+        "attachment",
+        "attachment_text",
+        "hash",
+        7,
+    )
+
+
+@pytest.mark.parametrize(
+    "args,message",
+    [
+        ({"mail_id": 1, "pattern": "("}, "정규식 오류"),
+        ({"mail_id": 1, "pattern": "검수", "blob_hash": "foreign"}, "파일을 읽을 수 없습니다"),
+        ({"mail_id": 1, "pattern": ""}, "1~500자"),
+    ],
+)
+def test_grep_reports_bad_pattern_and_foreign_files(args, message):
+    deps = setup(tool("grep", **args), tool("report", quotes=[], note=""))
+    explore(deps, mail_id=1)
+    (found,) = _results(deps)
+    assert message in found["error"]
