@@ -541,7 +541,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
             results = []
-            judge = build_judge(settings.data_dir, store.config, runtime.lease, mode=args.judge)
+            # 채점 단계는 `--rejudge`처럼 GPU 임대 없이 채점한다. 채점 전에 런타임을 닫고 답변 모델을 내리므로
+            # 다툴 사용자가 없고, 임대의 메모리 검사는 다른 프로그램의 사용량 때문에 채점을 막을 수 있다.
+            judge = build_judge(settings.data_dir, store.config, mode=args.judge)
             batches: list[evaluation.AnswerBatch] = []
 
             def save_result(result: dict[str, Any], index: int) -> None:

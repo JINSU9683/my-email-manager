@@ -745,7 +745,8 @@ def test_cli_passes_judge_and_prints_judged_accuracy(eval_store, monkeypatch, ca
         ]
     )
     output = capsys.readouterr().out
-    assert seen == [judge] and built[0][2] is Runtime.lease
+    # 채점은 `--rejudge`처럼 GPU 임대 없이 만든다(데이터 폴더·설정만).
+    assert seen == [judge] and len(built[0]) == 2
     assert "판정 정확 50.0% (판정 실패 2건)" in output and "답변 정확" in output
     saved = persistence.get_eval(eval_store.writer)
     assert saved["judged_accuracy"] == 0.5 and saved["judge_failed"] == 2
