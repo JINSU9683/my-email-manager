@@ -234,9 +234,9 @@ def build_graph(
     emit = event or (lambda _: None)
     deps = replace(deps, llm=observed)
     executor = (
-        Executor(deps, ledger, budget, check_cancel, evidence_mode="direct")
+        Executor(deps, ledger, budget, check_cancel, evidence_mode="direct", question=question)
         if evidence_mode == "direct"
-        else Executor(deps, ledger, budget, check_cancel)
+        else Executor(deps, ledger, budget, check_cancel, question=question)
     )
     search_summaries: dict[int, str | None] = {}
     saved_summary, saved_seq = summary, summary_upto_seq

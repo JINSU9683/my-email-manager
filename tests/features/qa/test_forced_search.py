@@ -107,8 +107,8 @@ def test_executed_search_even_without_evidence_suppresses_forced_search():
 
 def test_blocked_call_does_not_count_as_search(monkeypatch):
     class SeededExecutor(Executor):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             # 이번 턴의 첫 단계부터 중복 차단만 있는 경우를 만든다.
             self._previous_calls[("thread_status", '{"mail_id": 999, "view": "overview"}')] = range(1, 1)
 

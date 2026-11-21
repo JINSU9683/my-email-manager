@@ -83,6 +83,7 @@ def find_evidence(
     people: Sequence[str] = (),
     in_attachments: bool = True,
     evidence_mode: EvidenceMode = "grader",
+    user_question: str = "",
 ) -> EvidenceResult:
     tried: list[str] = []
     notices: list[str] = []
@@ -130,21 +131,31 @@ def find_evidence(
                 tried.append("relax")
                 date_from, date_to, people = None, None, ()
                 continue
-            found = explore(query, deps=deps, ledger=ledger, budget=budget, check_cancel=check_cancel)
+            found = explore(
+                query,
+                deps=deps,
+                ledger=ledger,
+                budget=budget,
+                check_cancel=check_cancel,
+                user_question=user_question,
+            )
             return replace(found, notices=tuple(dict.fromkeys((*notices, *found.notices))))
         # 각 후보의 원문 몫을 나눠 긴 메일 8개도 단계 문맥에 들어가게 한다.
         limit = deps.llm.input_chars("qa_evidence")
         query_text = query[: max(0, limit // 5)]
+        # 이번 턴 사용자 질문(후보 8): 근거 문장을 질문의 답에 맞춰 고르게 함께 준다.
+        user_text = user_question[: max(0, limit // 5)]
         candidates = list(outcome.candidates[:8])
         headers = [
             attachment_header(c, row_header(c.row), deps.read, ledger, version_numbers, tool="find_evidence")
             for c in candidates
         ]
-        overhead = len(json.dumps(headers, ensure_ascii=False)) + len(query_text) + 1000
+        overhead = len(json.dumps(headers, ensure_ascii=False)) + len(query_text) + len(user_text) + 1000
         share = max(0, (limit - overhead) // max(1, len(candidates)))
         candidates = [replace(c, text=c.text[:share]) for c in candidates]
         while True:
             payload = {
+                **({"user_question": user_text} if user_text else {}),
                 "question": query_text,
                 "candidates": [
                     dict(n=n, header=headers[n - 1], text=c.text) for n, c in enumerate(candidates, 1)
@@ -222,7 +233,14 @@ def find_evidence(
         elif strategy == "relax":
             date_from, date_to, people = None, None, ()
         else:
-            found = explore(query, deps=deps, ledger=ledger, budget=budget, check_cancel=check_cancel)
+            found = explore(
+                query,
+                deps=deps,
+                ledger=ledger,
+                budget=budget,
+                check_cancel=check_cancel,
+                user_question=user_question,
+            )
             return replace(
                 found,
                 evidence=tuple([*version_numbers, *found.evidence]),

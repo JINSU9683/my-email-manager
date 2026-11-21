@@ -237,3 +237,25 @@ def test_direct_without_filters_falls_back_to_okf_once():
     assert find(deps, ledger, evidence_mode="direct").evidence == ()
     assert len(deps.search.calls) == 1 and ledger.research_used == 1
     assert [call[0] for call in deps.llm.calls] == ["qa_reader"]
+
+
+def _evidence_payload(deps):
+    import json
+
+    (call,) = [c for c in deps.llm.calls if c[0] == "qa_evidence"]
+    text = call[1][-1].text
+    return json.loads(text[text.index("{") :])
+
+
+def test_grader_gets_user_question_beside_search_query():
+    deps = setup(GOOD)
+    find(deps, user_question="이번 납품은 언제로 확정됐어?")
+    payload = _evidence_payload(deps)
+    assert payload["question"] == "납품일?"
+    assert payload["user_question"] == "이번 납품은 언제로 확정됐어?"
+
+
+def test_grader_without_user_question_keeps_old_payload():
+    deps = setup(GOOD)
+    find(deps)
+    assert "user_question" not in _evidence_payload(deps)
