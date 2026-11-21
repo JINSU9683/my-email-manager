@@ -137,7 +137,9 @@ MAIN_TOOLS = (
     ),
     _spec(
         "plan",
-        "질문을 하위 질문 목록으로 적고 고친다. 부를 때마다 목록 전체를 바꾼다. 근거가 아니다",
+        "질문이 묻는 항목을 하위 질문 목록으로 적고, 찾았거나 not_found로 보낼 항목은 done으로 고친다. "
+        "부를 때마다 목록 전체를 다시 쓴다. 목록은 작업 메모라 근거 번호가 없으며 답에 인용하거나 "
+        "사실로 옮겨 쓰지 않는다. done이 아닌 항목이 남은 채 답을 내면 한 번 되돌아온다",
         {
             "items": {
                 "type": "array",
@@ -921,7 +923,7 @@ class Executor:
         elif call.name == "plan":
             self.plan = tuple((" ".join(i["text"].split()), i["done"]) for i in args["items"])
             lines = [f"{n}. {'☑' if done else '☐'} {item}" for n, (item, done) in enumerate(self.plan, 1)]
-            text = bounded("하위 질문 목록(근거 아님)\n" + "\n".join(lines))
+            text = bounded("하위 질문 목록(작업 메모, 인용하지 않음)\n" + "\n".join(lines))
         elif call.name == "calculate":
             text = self._calculate(args["expression"], args["sources"])
         elif call.name in {"count_mails", "list_mails"}:
