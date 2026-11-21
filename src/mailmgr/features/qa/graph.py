@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
@@ -25,7 +25,8 @@ from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
-from mailmgr.features.qa.reader import row_header
+from mailmgr.features.qa.reader import DATA_BANNER, row_header
+from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
@@ -108,8 +109,8 @@ class ObservedLlm:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
 
-    def input_chars(self, stage: str) -> int:
-        return self.llm.input_chars(stage)
+    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
+        return self.llm.input_chars(stage, body_only=True) if body_only else self.llm.input_chars(stage)
 
     def usage(self) -> TokenUsage:
         return self.llm.usage()
@@ -225,17 +226,23 @@ def build_graph(
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
+    evidence_mode: EvidenceMode = "grader",
 ) -> Any:
     ledger = Ledger()
     observe_ledger(ledger)
     observed = ObservedLlm(deps.llm, trace, event, node_progress)
     emit = event or (lambda _: None)
     deps = replace(deps, llm=observed)
-    executor = Executor(deps, ledger, budget, check_cancel)
-    saved_summary, saved_seq = summary, summary_upto_seq
-    base_chars = len(package_prompt("qa_main")) + len(
-        json.dumps([t.native() for t in MAIN_TOOLS], ensure_ascii=False)
+    executor = (
+        Executor(deps, ledger, budget, check_cancel, evidence_mode="direct")
+        if evidence_mode == "direct"
+        else Executor(deps, ledger, budget, check_cancel)
     )
+    search_summaries: dict[int, str | None] = {}
+    saved_summary, saved_seq = summary, summary_upto_seq
+    addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
+    prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
+    base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
 
     def guard() -> None:
         check_cancel()
@@ -363,11 +370,19 @@ def build_graph(
                 )
             )
 
-        specs = (SUBMIT,) if final else MAIN_TOOLS
-        reserve = len(package_prompt("qa_main")) + len(
-            json.dumps([t.native() for t in specs], ensure_ascii=False)
-        )
-        messages = trim_messages(state["messages"], deps.llm.input_chars("qa_main") - reserve)
+        specs = (SUBMIT,) if final else executor.specs
+        reserve = prompt_chars + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
+        context = list(state["messages"])
+        for index in list(search_summaries)[:-2]:
+            if short := search_summaries[index]:
+                context[index] = context[index].model_copy(update={"content": short})
+        available = deps.llm.input_chars("qa_main") - reserve
+        messages = trim_messages(context, available)
+        if sum(message_chars(m) for m in messages) > available:
+            for index, short in search_summaries.items():
+                if short and isinstance(messages[index], HumanMessage):
+                    context[index] = context[index].model_copy(update={"content": short})
+            messages = trim_messages(context, available)
         if final:
             messages.append(
                 HumanMessage(
@@ -381,7 +396,8 @@ def build_graph(
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         try:
-            result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
+            sent = [SystemMessage(addendum), *messages] if addendum else messages
+            result = deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
         except InterruptedError:
             raise
         except Exception as exc:
@@ -435,6 +451,12 @@ def build_graph(
                 if evidence is not None:
                     draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
+                    if evidence_mode == "direct":
+                        search_summaries[len(messages)] = (
+                            f"{FORCED_SEARCH_NOTICE}\n{DATA_BANNER}\n{executor.search_summary}\n{previous}"
+                            if executor.search_summary is not None
+                            else None
+                        )
                     return {
                         "messages": [
                             *messages,
@@ -508,6 +530,7 @@ def build_graph(
         for call in state["pending"]:
             guard()
             start, offset = budget.elapsed, len(executor.steps)
+            search_summary = None
             tool_start(call)
             status = "failed"
             try:
@@ -516,6 +539,7 @@ def build_graph(
                 else:
                     try:
                         text = executor.execute(call)
+                        search_summary = executor.search_summary
                     except TimeoutError:
                         guard()
                         if budget.time_left() > 0:
@@ -525,6 +549,10 @@ def build_graph(
             finally:
                 tool_end(call, start, offset, status)
             trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+            if evidence_mode == "direct" and call.name == "find_evidence":
+                search_summaries[len(messages)] = (
+                    f"{DATA_BANNER}\n{search_summary}" if search_summary else None
+                )
             messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
         return {"messages": messages, "pending": ()}
 
@@ -662,6 +690,7 @@ def run(
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
+    evidence_mode: EvidenceMode = "grader",
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -678,6 +707,7 @@ def run(
         observe_ledger=observe_ledger,
         summary=summary,
         summary_upto_seq=summary_upto_seq,
+        evidence_mode=evidence_mode,
     )
     initial: _State = dict(
         messages=[],

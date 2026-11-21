@@ -231,6 +231,32 @@ def open_source(s, number=1):
     s.expect(s.page.locator(".qa-viewer")).to_be_visible()
 
 
+def test_agent_evidence_mode_persists_after_reload(screen):
+    s = screen
+    s.page.goto(s.origin + "/#settings")
+    s.page.get_by_role("tab", name="에이전트", exact=True).click()
+    mode = s.page.get_by_role("combobox", name="근거 방식", exact=True)
+    s.expect(mode).to_have_value("grader")
+    mode.select_option("direct")
+    s.page.get_by_role("button", name="실행 한도 저장", exact=True).click()
+    s.expect(s.page.get_by_text("실행 한도를 저장했습니다.", exact=True)).to_be_visible()
+    s.page.reload()
+    s.page.get_by_role("tab", name="에이전트", exact=True).click()
+    s.expect(mode).to_have_value("direct")
+
+
+def test_chunk_preview_visible_in_source_panel(screen):
+    s = screen
+    preview = "합성 근거 " * 50
+    preview = preview[:300] + "…"
+    s.citations = (
+        Citation(1, "mail", 1, excerpts=(Excerpt(0, preview, preview[:200], "mail", "body", None, None),)),
+    )
+    submit(s)
+    open_source(s)
+    s.expect(s.page.locator(".qa-viewer").get_by_text(preview, exact=True)).to_be_visible()
+
+
 def test_chat_layout_source_resize_and_escape(screen):
     s = screen
     submit(s)

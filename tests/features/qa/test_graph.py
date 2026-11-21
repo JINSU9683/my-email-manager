@@ -572,3 +572,50 @@ def test_coverage_input_has_no_plan_without_plan_call():
     run("납품일?", deps=deps)
     checked = next(ms for stage, ms, _, _ in deps.llm.calls if stage == "qa_coverage")[0].text
     assert "plan" not in json.loads(checked.split("\n", 1)[1])
+
+
+def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
+    outcome = setup().search.outcomes[0]
+    deps = setup(
+        tool("find_evidence", query="first"),
+        tool("find_evidence", query="second"),
+        tool("find_evidence", query="third"),
+        tool("recall", numbers=[1]),
+        tool("submit_answer", answer="", not_found=["other"]),
+        outcomes=[outcome] * 3,
+    )
+    result = run("When?", deps=deps, evidence_mode="direct")
+    assert result.main_calls == 5 and result.research_count == 0
+    assert [step["tool"] for step in result.process["steps"][:4]] == [
+        "find_evidence",
+        "find_evidence",
+        "find_evidence",
+        "recall",
+    ]
+    assert result.process["steps"][3]["numbers"] == []
+    assert [entry["kind"] for entry in result.process["ledger"]] == ["chunk"] * 3
+    calls = [call for call in deps.llm.calls if call[0] == "qa_main"]
+    for call in calls:
+        specs = {spec.name: spec for spec in call[2]}
+        assert "recall" in specs
+        assert specs["find_evidence"].description == (
+            "검색 후보 원문을 돌려준다. 질문과 관련된 후보만 골라 그 번호로 인용한다"
+        )
+        assert isinstance(call[1][0], SystemMessage)
+        assert "recall" in call[1][0].text
+    before_recall = [message.text for message in calls[3][1] if isinstance(message, ToolMessage)]
+    assert before_recall[0].endswith("[근거 1: 납품 일정 1] 조각 글 생략, recall로 다시 볼 수 있음")
+    assert BODY not in before_recall[0]
+    assert all(BODY in text for text in before_recall[1:])
+    assert BODY in calls[4][1][-1].text
+    assert "qa_evidence" not in [call[0] for call in deps.llm.calls]
+
+
+def test_grader_exposes_the_original_main_tools_only():
+    from mailmgr.features.qa.tools import MAIN_TOOLS
+
+    deps = setup(tool("submit_answer", answer="", not_found=[]))
+    run("When?", deps=deps, budget=Budget(max_calls=1))
+    assert deps.llm.calls[0][2] == MAIN_TOOLS
+    assert isinstance(deps.llm.calls[0][1][0], HumanMessage)
+    assert all(spec.name != "recall" for spec in MAIN_TOOLS)

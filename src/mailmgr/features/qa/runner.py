@@ -248,10 +248,14 @@ class QaRunner:
                     return
                 if value.get("kind") == "model":
                     prompt = load_stage(self.config, value["stage"]).system_prompt
+                    messages = value["messages"]
+                    if value["stage"] == "qa_main" and messages and messages[0]["type"] == "system":
+                        prompt = "\n\n".join(filter(None, (prompt, messages[0]["content"])))
+                        messages = messages[1:]
                     if prompt:
                         value = {
                             **value,
-                            "messages": [SystemMessage(prompt).model_dump(), *value["messages"]],
+                            "messages": [SystemMessage(prompt).model_dump(), *messages],
                         }
                 writer.write(value)
 
@@ -267,6 +271,7 @@ class QaRunner:
                 observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
                 summary=summary,
                 summary_upto_seq=summary_upto_seq,
+                evidence_mode=limits.evidence_mode,
             )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.

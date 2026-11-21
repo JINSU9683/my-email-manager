@@ -11,7 +11,7 @@ from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 @dataclass(frozen=True)
 class Evidence:
     number: int
-    kind: Literal["passage", "meta", "query", "calculation"]
+    kind: Literal["passage", "chunk", "meta", "query", "calculation"]
     mail_id: int | None = None
     header: dict[str, object] = field(default_factory=dict)
     text: str = ""
@@ -65,6 +65,32 @@ class Ledger:
 
     def get(self, number: int) -> Evidence:
         return self._evidence[number]
+
+    def add_chunk(
+        self,
+        mail_id: int,
+        text: str,
+        *,
+        header: Mapping[str, object],
+        owner_kind: str = "mail",
+        part: str = "mail_body",
+        attachment_id: int | None = None,
+        blob_hash: str | None = None,
+    ) -> int:
+        number = len(self._evidence) + 1
+        self._evidence[number] = Evidence(
+            number,
+            "chunk",
+            mail_id,
+            dict(header),
+            text[:2400],
+            text[:200],
+            owner_kind,
+            part,
+            attachment_id,
+            blob_hash,
+        )
+        return number
 
     def add_passage(
         self,

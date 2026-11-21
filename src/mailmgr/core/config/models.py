@@ -101,6 +101,7 @@ class ProfileDocument(ConfigModel):
 class QaDocument(ConfigModel):
     max_calls: int = Field(default=8, ge=2, le=20)
     time_limit_s: int = Field(default=90, ge=20, le=600)
+    evidence_mode: Literal["grader", "direct"] = "grader"
 
 
 class SettingsDocument(ConfigModel):

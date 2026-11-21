@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 import { Stages, type Endpoint, type ModelItem } from './llm-settings.tsx'
 
-type Settings = { limits: { max_calls: number; time_limit_s: number }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
+type EvidenceMode = 'grader' | 'direct'
+type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
 type Metrics = { questions: number; citation_accuracy: number | null; unknown_rate: number | null; answer_accuracy: number | null; judged_accuracy?: number | null; judge_failed?: number; judge_backup?: number; unknown_accuracy: number | null; avg_seconds: number; max_seconds: number; avg_calls: number; max_calls: number; unsourced_units: number; research_over_two: number; failed: number }
 type Result = Metrics & { started_at: string; finished_at: string; by_type: Record<string, Metrics> }
 type Evaluation = { status: 'idle' | 'starting' | 'running' | 'done' | 'stopped' | 'failed'; done: number; total: number; result: Result | null; error: string | null }
@@ -95,24 +96,31 @@ export function AgentSettings() {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [calls, setCalls] = useState('8')
   const [seconds, setSeconds] = useState('90')
+  const [evidenceMode, setEvidenceMode] = useState<EvidenceMode>('grader')
   const [revision, setRevision] = useState(0)
   const [usesCli, setUsesCli] = useState(false)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
   useEffect(() => {
     let cancelled = false
-    void request<Settings>('/qa/settings').then(value => { if (!cancelled) { setSettings(value); setCalls(String(value.limits.max_calls)); setSeconds(String(value.limits.time_limit_s)) } }).catch(e => { if (!cancelled) setMessage(errorText(e)) })
+    void request<Settings>('/qa/settings').then(value => { if (!cancelled) { setSettings(value); setCalls(String(value.limits.max_calls)); setSeconds(String(value.limits.time_limit_s)); setEvidenceMode(value.limits.evidence_mode) } }).catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }
   }, [])
   const saveLimits = async () => {
     setPending(true); setMessage('')
-    try { setSettings(await request<Settings>('/qa/settings/limits', { max_calls: calls.trim() ? Number(calls) : null, time_limit_s: seconds.trim() ? Number(seconds) : null }, undefined, 'PUT')); setMessage('실행 한도를 저장했습니다.') }
+    try { setSettings(await request<Settings>('/qa/settings/limits', { max_calls: calls.trim() ? Number(calls) : null, time_limit_s: seconds.trim() ? Number(seconds) : null, evidence_mode: evidenceMode }, undefined, 'PUT')); setMessage('실행 한도를 저장했습니다.') }
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   return <div className="agent-settings"><h2>에이전트</h2><div className="agent-settings-grid"><div className="llm-settings-column"><BulkStages onChanged={() => setRevision(r => r + 1)} />
     <section className="card setup-form" aria-label="실행 한도"><h3>실행 한도</h3>
       <label>메인 에이전트 호출 상한<input type="number" min={2} max={20} step={1} disabled={!settings || pending} value={calls} onChange={e => setCalls(e.target.value)} /><span className="muted">2~20회, 기본 8회</span></label>
       <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><span className="muted">20~600초, 기본 90초</span></label>
+      <label>근거 방식
+        <select disabled={!settings || pending} value={evidenceMode} onChange={e => setEvidenceMode(e.target.value === 'direct' ? 'direct' : 'grader')}>
+          <option value="grader">근거 찾기 서브 에이전트</option>
+          <option value="direct">메인이 직접</option>
+        </select>
+      </label>
       {usesCli && <p className="muted">CLI 연결은 호출마다 프로그램을 띄워 느립니다. 시간 한도를 넉넉히 두세요</p>}
       <div className="actions"><button disabled={!settings || pending} onClick={() => void saveLimits()}>실행 한도 저장</button></div>{message && <p role="status">{message}</p>}
     </section>

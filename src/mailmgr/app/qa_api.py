@@ -291,7 +291,11 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
     @router.put("/settings/limits")
     def limits(value: QaDocument) -> dict[str, Any]:
-        save_limits(get_store().config, Limits(value.max_calls, value.time_limit_s))
+        save_limits(
+            get_store().config,
+            Limits(value.max_calls, value.time_limit_s, value.evidence_mode),
+            preserve_mode="evidence_mode" not in value.model_fields_set,
+        )
         return settings()
 
     @router.put("/settings/stages")
