@@ -15,15 +15,17 @@ def card_candidates(
     conn: sqlite3.Connection,
     target: str,
     threads: str,
+    favorites: str,
     *,
     q: str,
     states: tuple[str, ...],
     failed: bool,
-    after: tuple[str, int] | None,
+    open_first: bool,
+    after: tuple[int, str, int] | None,
     limit: int,
 ) -> list[sqlite3.Row]:
     filters = []
-    args: list[str | int] = []
+    args: list[str | int] = [open_first]
     if q:
         filters.append("(instr(lower(t.subject),lower(?))>0 OR instr(lower(c.summary),lower(?))>0)")
         args.extend((q, q))
@@ -33,21 +35,24 @@ def card_candidates(
     if failed:
         filters.append("c.status='failed'")
     where = " WHERE " + " AND ".join(filters) if filters else ""
-    boundary = " HAVING (MAX(m.time),c.thread_id)<(?,?)" if after is not None else ""
+    boundary = " HAVING (priority,MAX(m.time),c.thread_id)<(?,?,?)" if after is not None else ""
     if after is not None:
         args.extend(after)
     return conn.execute(
         "WITH target AS NOT MATERIALIZED (" + target + ") "  # noqa: S608 - 조립 계층의 내부 SQL만 연결
         "SELECT c.thread_id,t.subject,c.status,c.state,c.summary,"
+        " (f.thread_id IS NOT NULL) AS favorite,"
+        " 2*(f.thread_id IS NOT NULL)+(? AND c.state='open') AS priority,"
         " MAX(m.time) AS last_at,COUNT(*) AS mail_count"
         " FROM target m JOIN thread_card c ON c.thread_id=m.thread_id"
-        " JOIN ("
-        + threads
-        + ") t ON t.id=c.thread_id"
+        " JOIN (" + threads + ") t ON t.id=c.thread_id"
+        " LEFT JOIN ("
+        + favorites
+        + ") f ON f.thread_id=c.thread_id"
         + where
         + " GROUP BY c.thread_id"
         + boundary
-        + " ORDER BY last_at DESC,c.thread_id DESC LIMIT ?",
+        + " ORDER BY priority DESC,last_at DESC,c.thread_id DESC LIMIT ?",
         (*args, limit),
     ).fetchall()
 

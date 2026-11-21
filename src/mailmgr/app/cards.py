@@ -26,8 +26,11 @@ from mailmgr.features.viewer.cards import (
     CardMail,
     CardPage,
     CardQueryPort,
+    CardSort,
     CardState,
 )
+
+FAVORITES = "SELECT thread_id FROM thread_card_favorite"
 
 
 class CardQuery:
@@ -43,10 +46,12 @@ class CardQuery:
             self.conn,
             self.target,
             self.threads,
+            FAVORITES,
             q=filters.q,
             states=filters.states,
             failed=filters.failed,
-            after=(cursor.time, cursor.id) if cursor else None,
+            open_first=filters.sort == CardSort.OPEN,
+            after=(cursor.priority, cursor.time, cursor.id) if cursor else None,
             limit=limit + 1,
         )
         items = tuple(
@@ -59,11 +64,14 @@ class CardQuery:
                 CardState(row["state"]),
                 row["summary"],
                 CardCounts(**card_item_counts(self.conn, self.target, row["thread_id"])),
+                bool(row["favorite"]),
             )
             for row in rows[:limit]
         )
         next_cursor = (
-            CardCursor(items[-1].last_at, items[-1].thread_id).encode() if len(rows) > limit else None
+            CardCursor(items[-1].last_at, items[-1].thread_id, rows[limit - 1]["priority"]).encode()
+            if len(rows) > limit
+            else None
         )
         return CardPage(items, next_cursor, bool(items) or has_target_cards(self.conn, self.target))
 
@@ -112,6 +120,7 @@ class CardQuery:
                 CardState(card["state"]),
                 card["summary"],
                 CardCounts(**count),
+                self.conn.execute(FAVORITES + " WHERE thread_id=?", (thread_id,)).fetchone() is not None,
             ),
             card["detail"],
             tuple(mailbox_participants(self.conn, representative, newest)),
@@ -133,3 +142,25 @@ def card_services(store: Store) -> tuple[CardQueryPort, Callable[[], None]]:
     # 목록·항목 수·상세를 물결 적재 중에도 같은 시점의 스냅숏에서 읽는다.
     conn.execute("BEGIN")
     return CardQuery(conn), conn.close
+
+
+def set_card_favorite(source: Store, thread_id: int, favorite: bool) -> bool:
+    store = Store(source.data_dir, config=source.config)
+    try:
+        with store.batch() as conn:
+            if (
+                not has_card_tables(conn)
+                or not conn.execute(
+                    "SELECT 1 FROM thread_card c JOIN (" + mailbox_target() + ") m"  # noqa: S608
+                    " ON m.thread_id=c.thread_id WHERE c.thread_id=? LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+            ):
+                return False
+            if favorite:
+                conn.execute("INSERT OR IGNORE INTO thread_card_favorite VALUES (?)", (thread_id,))
+            else:
+                conn.execute("DELETE FROM thread_card_favorite WHERE thread_id=?", (thread_id,))
+        return True
+    finally:
+        store.close()
