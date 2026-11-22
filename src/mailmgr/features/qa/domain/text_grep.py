@@ -3,6 +3,7 @@
 결과 덩어리는 원문의 붙은 구간(글자 위치 `lo:hi`)이라 그대로 인용할 수 있다.
 """
 
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -25,6 +26,70 @@ ONLY_MATCHING_CHARS = 200
 
 class GrepError(ValueError):
     """사용자(모델)에게 그대로 돌려줄 수 있는 오류."""
+
+
+_BRE_OPERATORS = "|(){}+?"
+_POSIX_BRACKET_ITEM = re.compile(r"\[:[^:\]]+:\]|\[\.[^.\]]+\.\]|\[=[^=\]]+=\]")
+
+
+def _bracket_end(pattern: str, start: int) -> int:
+    index = start + 1
+    if pattern[index : index + 1] == "^":
+        index += 1
+    if pattern[index : index + 1] == "]":
+        index += 1
+    while index < len(pattern):
+        if pattern[index] == "]":
+            return index + 1
+        item = _POSIX_BRACKET_ITEM.match(pattern, index)
+        index = item.end() if item else index + 1
+    return len(pattern)
+
+
+def basic_grep_pattern(pattern: str) -> str:
+    """GNU BRE 표기를 공용 정규식 엔진의 표기로 옮긴다."""
+    result: list[str] = []
+    index = 0
+    at_start = True
+    after_caret = False
+    while index < len(pattern):
+        char = pattern[index]
+        anchored_caret = False
+        next_start = False
+        if char == "[":
+            end = _bracket_end(pattern, index)
+            # GNU grep의 대괄호 식 안에서 역슬래시는 글자 그대로다.
+            result.append(pattern[index:end].replace("\\", r"\\"))
+            index = end
+        elif char == "\\" and index + 1 < len(pattern):
+            escaped = pattern[index + 1]
+            if escaped in _BRE_OPERATORS:
+                result.append(escaped)
+                next_start = escaped in "(|"
+            elif escaped == "<":
+                result.append(r"(?<!\w)(?=\w)")
+            elif escaped == ">":
+                result.append(r"(?<=\w)(?!\w)")
+            elif escaped in "bBwWsS123456789":
+                result.append("\\" + escaped)
+            else:
+                result.append(re.escape(escaped))
+            index += 2
+        else:
+            anchored_caret = char == "^" and at_start
+            anchored_dollar = char == "$" and (
+                index + 1 == len(pattern) or pattern[index + 1 : index + 3] in (r"\)", r"\|")
+            )
+            literal = (
+                char in _BRE_OPERATORS
+                or (char == "^" and not anchored_caret)
+                or (char == "$" and not anchored_dollar)
+                or (char == "*" and (at_start or after_caret))
+            )
+            result.append(re.escape(char) if literal else char)
+            index += 1
+        at_start, after_caret = next_start, anchored_caret
+    return "".join(result)
 
 
 @dataclass(frozen=True)

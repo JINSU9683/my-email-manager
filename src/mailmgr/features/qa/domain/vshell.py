@@ -16,10 +16,11 @@ from mailmgr.features.qa.domain.text_grep import (
     GREP_TIMEOUT_S,
     GrepError,
     GrepOptions,
+    basic_grep_pattern,
     grep_text,
 )
 
-SUPPORTED = "ls·find·grep·cat·head·tail·sed -n·wc·sort·uniq 및 파이프"
+SUPPORTED = "ls·find·grep·egrep·cat·head·tail·sed -n·wc·sort·uniq·echo·true·false와 |·;·&&·||"
 COMMAND_CHARS = 10_000
 _REGEX_SYNTAX = re.compile(
     r"\\(?:[pPN]\{[^}]*\}|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|\w)"
@@ -28,6 +29,8 @@ _REGEX_SYNTAX = re.compile(
 _WORD = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EXPANSION = re.compile(r"\$[({a-zA-Z0-9_?!#@*$-]")
 _SED = re.compile(r"([1-9][0-9]{0,8})(?:,([1-9][0-9]{0,8}))?p")
+_STDERR = re.compile(r"2(?:>[ \t]*/dev/null|>&[ \t]*1)(?=$|[\t ;&|<>])")
+_GREP = {"grep", "egrep"}
 
 
 class ShellError(ValueError):
@@ -66,12 +69,20 @@ class Command:
     name: str
     options: tuple[tuple[str, str], ...]
     args: tuple[str, ...]
+    error: str | None = None
 
     def values(self, flag: str) -> tuple[str, ...]:
         return tuple(value for key, value in self.options if key == flag)
 
     def has(self, flag: str) -> bool:
         return any(key == flag for key, _ in self.options)
+
+
+@dataclass(frozen=True)
+class Pipeline:
+    connector: str
+    commands: tuple[Command, ...]
+    words: tuple[tuple[str, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -85,7 +96,7 @@ class Search:
     maximum: int | None
 
     def render(self) -> str:
-        flags = "".join(flag for flag in "rinlcowFv" if flag in self.flags)
+        flags = "".join(flag for flag in "rinlcowFEPv" if flag in self.flags)
         parts = ["grep", *([f"-{flags}"] if flags else [])]
         for opt, value in (("-B", self.before), ("-A", self.after), ("-m", self.maximum)):
             if value is not None and (value or opt == "-m"):
@@ -112,7 +123,9 @@ class Search:
         if "F" not in self.flags:
             text = _REGEX_SYNTAX.sub(" ", text)
         word = max(_WORD.findall(text), key=len, default="")
-        return replace(self, patterns=(word,), flags=self.flags | {"F"}) if word and word != text else None
+        if not word or word == text:
+            return None
+        return replace(self, patterns=(word,), flags=(self.flags - {"E", "P"}) | {"F"})
 
 
 @dataclass(frozen=True)
@@ -128,6 +141,8 @@ class Output:
     lines: Sequence[Line]
     scan: Scan | None
     suggestion: str | None
+    status: int
+    errors: tuple[str, ...]
 
 
 def virtual_path(path: str) -> str:
@@ -180,47 +195,60 @@ def path_matcher(pattern: str, *, insensitive: bool = False) -> Callable[[str], 
     return match
 
 
-def _segments(text: str) -> list[list[str]]:
-    # 파이프와 금지 문자를 따옴표 밖에서만 판별한 뒤 shlex로 인자를 해석한다.
+def _segments(text: str) -> list[tuple[tuple[str, ...], str]]:
     result = []
+    fragments: list[str] = []
     quote = ""
-    escaped = False
-    start = 0
-    for pos, char in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
+    word = False
+    start = index = 0
+
+    def words(end: int) -> tuple[str, ...]:
+        return tuple(shlex.split(" ".join([*fragments, text[start:end]])))
+
+    while index < len(text):
+        char = text[index]
         if char == "\\" and quote != "'":
-            escaped = True
+            index += 2
+            word = True
             continue
         if char == quote:
             quote = ""
-            continue
-        if not quote and char in "'\"":
+        elif not quote and char in "'\"":
             quote = char
-            continue
-        if quote != "'" and (char == "\x60" or _EXPANSION.match(text, pos)):
+        elif quote != "'" and (char == "\x60" or _EXPANSION.match(text, index)):
             raise ShellError("명령 치환과 환경 변수는 쓸 수 없습니다")
-        if not quote and char in "&;<>()":
-            raise ShellError("파이프 외 셸 연산자는 쓸 수 없습니다")
-        if not quote and char == "|":
-            result.append(shlex.split(text[start:pos]))
-            start = pos + 1
-    return [*result, shlex.split(text[start:])]
+        elif not quote:
+            if char == "2" and not word and (redirect := _STDERR.match(text, index)):
+                fragments.append(text[start:index])
+                start = index = redirect.end()
+                continue
+            pair = text[index : index + 2]
+            if pair in {"&&", "||"} or char in "|;":
+                operator = pair if pair in {"&&", "||"} else char
+                part = words(index)
+                if not part:
+                    raise ShellError("연산자 앞에 명령이 필요합니다")
+                result.append((part, operator))
+                fragments.clear()
+                start = index = index + len(operator)
+                word = False
+                continue
+            if char in "&<>()":
+                raise ShellError("허용된 연결과 오류 출력 리다이렉션만 쓸 수 있습니다")
+        word = bool(quote) or not char.isspace()
+        index += 1
+    last = words(len(text))
+    if last:
+        return [*result, (last, "")]
+    if result and result[-1][1] == ";":
+        return result
+    raise ShellError("명령이 필요합니다")
 
 
-def parse(text: object) -> tuple[Command, ...]:
-    if not isinstance(text, str) or not 1 <= len(text) <= COMMAND_CHARS:
-        raise ShellError(f"command에 1~{COMMAND_CHARS}자 명령을 문자열로 넣으세요")
-    if any(char in text for char in "\r\n\0"):
-        raise ShellError("command는 한 줄이어야 합니다")
-    try:
-        segments = _segments(text)
-    except ShellError:
-        raise
-    except ValueError:
-        raise ShellError("따옴표 또는 이스케이프를 확인하세요") from None
-    commands = []
+def _command(words: tuple[str, ...]) -> Command:
+    name, *args = words
+    if name in {"find", "echo", "true", "false"}:
+        return Command(name, (), tuple(args))
     simple = {
         "ls": "l",
         "cat": "",
@@ -231,38 +259,39 @@ def parse(text: object) -> tuple[Command, ...]:
         "sort": "",
         "uniq": "c",
     }
-    for words in segments:
-        if not words:
-            raise ShellError("파이프 양쪽에 명령이 필요합니다")
-        name, *args = words
-        if name == "find":
-            commands.append(_parse_find(args))
-            continue
-        if name not in simple and name != "grep":
-            raise ShellError("지원하지 않는 명령입니다")
-        try:
-            flags = "rRinlcowFEvm:A:B:C:e:"
-            opts, values = getopt.gnu_getopt(
-                args, flags if name == "grep" else simple[name], ["include="] if name == "grep" else []
-            )
-        except getopt.GetoptError:
-            raise ShellError(f"{name}의 옵션을 확인하세요") from None
-        command = Command(name, tuple(opts), tuple(values))
-        commands.append(command)
-    return tuple(commands)
+    if name not in simple and name not in _GREP:
+        return Command(name, (), (), "지원하지 않는 명령입니다")
+    grep = name in _GREP
+    try:
+        opts, values = getopt.gnu_getopt(
+            args, "rRinlcowFEPvm:A:B:C:e:" if grep else simple[name], ["include="] if grep else []
+        )
+    except getopt.GetoptError:
+        return Command(name, (), (), f"{name}의 옵션을 확인하세요")
+    return Command(name, tuple(opts), tuple(values))
 
 
-def _parse_find(args: list[str]) -> Command:
-    roots = args[:1] if args and not args[0].startswith("-") else []
-    rest = args[len(roots) :]
-    opts: list[tuple[str, str]] = []
-    if len(rest) % 2:
-        raise ShellError("find 조건에는 값이 필요합니다")
-    for flag, value in zip(rest[::2], rest[1::2], strict=True):
-        if flag not in {"-name", "-iname", "-path", "-type"} or (flag == "-type" and value not in {"f", "d"}):
-            raise ShellError("find는 -name·-iname·-path·-type f 또는 d를 받습니다")
-        opts.append((flag, value))
-    return Command("find", tuple(opts), tuple(map(virtual_path, roots or ["."])))
+def parse(text: object) -> tuple[Pipeline, ...]:
+    if not isinstance(text, str) or not 1 <= len(text) <= COMMAND_CHARS:
+        raise ShellError(f"command에 1~{COMMAND_CHARS}자 명령을 문자열로 넣으세요")
+    if any(char in text for char in "\r\n\0"):
+        raise ShellError("command는 한 줄이어야 합니다")
+    try:
+        segments = _segments(text)
+    except ShellError:
+        raise
+    except ValueError:
+        raise ShellError("따옴표 또는 이스케이프를 확인하세요") from None
+    pipelines = []
+    stages: list[tuple[str, ...]] = []
+    connector = ";"
+    for words, following in segments:
+        stages.append(words)
+        if following != "|":
+            pipelines.append(Pipeline(connector, tuple(map(_command, stages)), tuple(stages)))
+            stages.clear()
+            connector = following
+    return tuple(pipelines)
 
 
 def _integer(value: str, flag: str) -> int:
@@ -277,6 +306,8 @@ def _search(command: Command) -> Search:
         raise ShellError("grep에 1~500자 패턴을 넣으세요. 예 grep -ri '일정'")
     paths = tuple(dict.fromkeys(map(virtual_path, command.args if command.has("-e") else command.args[1:])))
     flags: set[str] = set()
+    if command.name == "egrep":
+        flags.add("E")
     before = after = 0
     maximum = None
     for option, value in command.options:
@@ -289,8 +320,10 @@ def _search(command: Command) -> Search:
                 after = lines
         elif flag == "m":
             maximum = _integer(value, option)
-        elif flag in "rRinlcowFv":
+        elif flag in "rRinlcowFEPv":
             flags.add(flag.lower() if flag == "R" else flag)
+    if len(flags & {"F", "E", "P"}) > 1:
+        raise ShellError("grep은 -F·-E·-P 중 하나만 받습니다")
     return Search(
         patterns,
         paths,
@@ -302,16 +335,27 @@ def _search(command: Command) -> Search:
     )
 
 
-def signature(commands: tuple[Command, ...]) -> tuple[Command | Search, ...]:
-    result: list[Command | Search] = []
-    for index, command in enumerate(commands):
-        if command.name == "grep":
-            search = _search(command)
+type ProgramKey = tuple[tuple[str, tuple[Command | Search, ...]], ...]
+
+
+def signature(program: tuple[Pipeline, ...]) -> ProgramKey | None:
+    result = []
+    for pipeline in program:
+        stages: list[Command | Search] = []
+        for index, command in enumerate(pipeline.commands):
+            if command.error:
+                return None
+            if command.name not in _GREP:
+                stages.append(command)
+                continue
+            try:
+                search = _search(command)
+            except ShellError:
+                return None
             if index == 0 and search.paths == (".",):
                 search = replace(search, paths=())
-            result.append(replace(search, flags=search.flags - {"r"}))
-        else:
-            result.append(command)
+            stages.append(replace(search, flags=search.flags - {"r"}))
+        result.append((pipeline.connector, tuple(stages)))
     return tuple(result)
 
 
@@ -327,14 +371,82 @@ def _name_filter(flag: str, pattern: str) -> Callable[[Entry], bool]:
     return lambda entry: matches(PurePosixPath(entry.path).name) or bool(entry.title and matches(entry.title))
 
 
+def _find_expression(args: tuple[str, ...]) -> tuple[tuple[str, ...], Callable[[Entry], bool]]:
+    roots = args[:1] if args and not args[0].startswith("-") and args[0] not in {"!", "(", ")"} else ()
+    tokens = args[len(roots) :]
+    if not tokens:
+        return roots, lambda _: True
+
+    aliases = {"-or": "-o", "-not": "!"}
+    precedence = {"(": 0, "-o": 1, "-a": 2, "!": 3}
+    operators: list[str] = []
+    expression: list[str | Callable[[Entry], bool]] = []
+    expect_operand = True
+    index = 0
+
+    def binary(operator: str) -> None:
+        while operators and precedence[operators[-1]] >= precedence[operator]:
+            expression.append(operators.pop())
+        operators.append(operator)
+
+    while index < len(tokens):
+        part = aliases.get(tokens[index], tokens[index])
+        index += 1
+        if part in {"-a", "-o", ")"}:
+            if expect_operand:
+                raise ShellError("find 연산자에 조건이 필요합니다")
+            if part == ")":
+                while operators and operators[-1] != "(":
+                    expression.append(operators.pop())
+                if not operators:
+                    raise ShellError("find 괄호가 맞지 않습니다")
+                operators.pop()
+            else:
+                binary(part)
+                expect_operand = True
+            continue
+        if not expect_operand:
+            binary("-a")
+        if part in {"!", "("}:
+            operators.append(part)
+            expect_operand = True
+            continue
+        if part not in {"-name", "-iname", "-path", "-type"} or index == len(tokens):
+            raise ShellError("find는 -name·-iname·-path·-type 조건과 -a·-o·!·괄호를 받습니다")
+        value = tokens[index]
+        index += 1
+        if part == "-type" and value not in {"f", "d"}:
+            raise ShellError("find의 -type은 f 또는 d여야 합니다")
+        expression.append(_name_filter(part, value))
+        expect_operand = False
+    if expect_operand or "(" in operators:
+        raise ShellError("find 조건 또는 괄호가 닫히지 않았습니다")
+    expression.extend(reversed(operators))
+
+    def accepts(entry: Entry) -> bool:
+        stack: list[bool] = []
+        for part in expression:
+            if callable(part):
+                stack.append(part(entry))
+            elif part == "!":
+                stack[-1] = not stack[-1]
+            else:
+                right = stack.pop()
+                left = stack.pop()
+                stack.append(left and right if part == "-a" else left or right)
+        return stack[0]
+
+    return roots, accepts
+
+
 def _listing(command: Command, tree: Tree, check: Callable[[], None]) -> list[Line]:
     find = command.name == "find"
-    accepts = [_name_filter(key, value) for key, value in command.options] if find else []
-    roots = tuple(map(virtual_path, command.args)) or (".",)
+    paths, accepts = _find_expression(command.args) if find else (command.args, lambda _: True)
+    roots = tuple(map(virtual_path, paths)) or (".",)
     entries = tree.entries(roots, recursive=find, check=check)
     result = []
     for entry in entries:
-        if all(test(entry) for test in accepts):
+        if accepts(entry):
             path = entry.path + "/" if entry.directory and entry.path != "." else entry.path
             title = (
                 "  " + " ".join(entry.title.split())[:300]
@@ -442,11 +554,12 @@ def _grep(
     check: Callable[[], None],
 ) -> tuple[list[Line], Scan]:
     flags = search.flags
-    pattern, *others = search.patterns
     fixed = "F" in flags
-    if others:
-        patterns = [re.escape(value) if fixed else value for value in search.patterns]
-        pattern = "|".join(f"(?:{value})" for value in patterns)
+    patterns = search.patterns if flags & {"F", "E", "P"} else tuple(map(basic_grep_pattern, search.patterns))
+    pattern = patterns[0]
+    if len(patterns) > 1:
+        alternatives = [re.escape(value) if fixed else value for value in patterns]
+        pattern = "(?|" + "|".join(f"(?:{value})" for value in alternatives) + ")"
         fixed = False
     options = GrepOptions(
         pattern,
@@ -524,27 +637,72 @@ def _grep(
     return out, Scan(hits, scope, candidate, partial)
 
 
-def run(
-    commands: tuple[Command, ...], tree: Tree, time_left: Callable[[], float], check: Callable[[], None]
+def _run_pipeline(
+    pipeline: Pipeline, tree: Tree, time_left: Callable[[], float], check: Callable[[], None]
 ) -> Output:
     lines: Sequence[Line] | None = None
     scan = None
     scan_index = 0
-    for index, command in enumerate(commands):
+    status = 0
+    errors = []
+    for index, command in enumerate(pipeline.commands):
         check()
-        if command.name in {"ls", "find"}:
-            lines = _listing(command, tree, check)
-        elif command.name == "grep":
-            lines, scan = _grep(_search(command), lines, tree, time_left, check)
-            scan_index = index
-        else:
-            lines = _filter(command, lines, tree, check)
+        name = command.name
+        status = 0
+        try:
+            if command.error:
+                raise ShellError(command.error)
+            if name in {"ls", "find"}:
+                lines = _listing(command, tree, check)
+            elif name in _GREP:
+                lines, scan = _grep(_search(command), lines, tree, time_left, check)
+                scan_index = index
+                status = 0 if scan.hits else 1
+            elif name == "echo":
+                lines = [Line(" ".join(command.args))]
+            elif name in {"true", "false"}:
+                lines = []
+                status = int(name == "false")
+            else:
+                lines = _filter(command, lines, tree, check)
+        except (ShellError, GrepError) as exc:
+            lines = []
+            status = 2
+            errors.append(str(exc))
     suggestion = None
     if scan and scan.candidate:
-        stages = [
-            shlex.join([cmd.name, *(arg for opt in cmd.options for arg in opt if arg), *cmd.args])
-            for cmd in commands
-        ]
+        stages = [shlex.join(words) for words in pipeline.words]
         stages[scan_index] = scan.candidate.render()
         suggestion = " | ".join(stages)
-    return Output(lines or [], scan, suggestion)
+    return Output(lines or [], scan, suggestion, status, tuple(errors))
+
+
+def run(
+    program: tuple[Pipeline, ...], tree: Tree, time_left: Callable[[], float], check: Callable[[], None]
+) -> Output:
+    if len(program) == 1:
+        return _run_pipeline(program[0], tree, time_left, check)
+    lines: list[Line] = []
+    errors: list[str] = []
+    scans: list[tuple[int, Scan, str | None]] = []
+    status = 0
+    for index, pipeline in enumerate(program):
+        if (pipeline.connector == "&&" and status) or (pipeline.connector == "||" and not status):
+            continue
+        output = _run_pipeline(pipeline, tree, time_left, check)
+        lines.extend(output.lines)
+        errors.extend(output.errors)
+        status = output.status
+        if output.scan is not None:
+            scans.append((index, output.scan, output.suggestion))
+    if not scans:
+        return Output(lines, None, None, status, tuple(errors))
+    index, scan, suggestion = next((item for item in scans if item[1].partial), scans[-1])
+    scan = replace(scan, hits=sum(item.hits for _, item, _ in scans))
+    if suggestion and (scan.partial or not scan.hits):
+        parts = [" | ".join(shlex.join(words) for words in pipeline.words) for pipeline in program]
+        parts[index] = suggestion
+        suggestion = parts[0] + "".join(
+            f" {pipeline.connector} {part}" for pipeline, part in zip(program[1:], parts[1:], strict=True)
+        )
+    return Output(lines, scan, suggestion, status, tuple(errors))

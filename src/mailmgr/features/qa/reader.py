@@ -10,13 +10,11 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.domain.text_grep import GrepError
 from mailmgr.features.qa.domain.vshell import (
     COMMAND_CHARS,
     SUPPORTED,
-    Command,
     Line,
-    Search,
+    ProgramKey,
     ShellError,
     parse,
     run,
@@ -167,7 +165,7 @@ def explore(
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
     trace: dict[str, Any] = {"calls": 0, "end": "", "capped": False, "tools": [], "reported": []}
     source_tool: dict[int, str] = {}
-    empty_greps: dict[tuple[Command | Search, ...], dict[str, Any]] = {}
+    empty_greps: dict[ProgramKey, dict[str, Any]] = {}
 
     def version(digest: str) -> str | None:
         entry = register_version(deps.read, ledger, digest, tool="sh")
@@ -231,21 +229,23 @@ def explore(
         try:
             if call.name != "sh" or call.args.keys() - {"command"}:
                 raise ShellError("sh에 command만 넣으세요")
-            commands = parse(call.args.get("command"))
-            names = [command.name for command in commands]
-            key = signature(commands)
-            if key in empty_greps:
+            program = parse(call.args.get("command"))
+            names = [command.name for pipeline in program for command in pipeline.commands]
+            key = signature(program)
+            if key is not None and key in empty_greps:
                 previous = empty_greps[key]
                 note = previous["note"].replace("맞은 줄이 없습니다", "같은 명령으로 이미 0줄이었습니다", 1)
                 return dict(previous, repeated=True, note=note)
             tree.opened_files.clear()
-            output = run(commands, tree, budget.time_left, check_cancel)
-        except (ShellError, GrepError) as exc:
-            return {"error": f"{exc}. 지원: {SUPPORTED}", "commands": names}
+            output = run(program, tree, budget.time_left, check_cancel)
+        except ShellError as exc:
+            return {"error": f"{exc}. 지원: {SUPPORTED}", "commands": names, "status": 2}
 
         first = len(sources)
         text, shown = render(output.lines)
-        payload: dict[str, Any] = dict(output=text, total=len(output.lines), commands=names)
+        payload: dict[str, Any] = dict(
+            output=text, total=len(output.lines), commands=names, status=output.status
+        )
         versions = []
         room = PAGE_CHARS - len(text)
         for digest in tree.opened_files:
@@ -275,9 +275,23 @@ def explore(
         truncated = shown < len(output.lines) or len(text) == PAGE_CHARS
         if truncated:
             notes.append(f"결과 {len(output.lines)}줄 중 {shown}줄. head·sed -n·경로로 좁히세요")
+        if output.errors:
+            error = output.errors[-1]
+            if output.status == 2:
+                payload["error"] = f"{error}. 지원: {SUPPORTED}"
+                payload.pop("total")
+            else:
+                notes.append(f"앞선 명령 오류: {error}")
         if notes:
             payload["note"] = " ".join(notes)
-        if scan is not None and not scan.hits and not scan.partial and len(sources) == first:
+        if (
+            key is not None
+            and scan is not None
+            and not scan.hits
+            and not scan.partial
+            and not output.errors
+            and len(sources) == first
+        ):
             empty_greps[key] = payload
         return payload
 

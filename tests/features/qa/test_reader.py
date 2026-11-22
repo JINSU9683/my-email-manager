@@ -211,7 +211,7 @@ def _results(deps):
 
 def test_shell_grep_pipeline_reports_original_passage():
     deps = setup(
-        sh("cat mails/2000-01/m-000001.md | grep -n '11월 20일|다음 주' | head -n 1"),
+        sh(r"cat mails/2000-01/m-000001.md | grep -n '11월 20일\|다음 주' | head -n 1"),
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
     )
     ledger = Ledger()
@@ -260,9 +260,11 @@ def test_shell_finds_names_threads_and_virtual_attachments():
         "cat $(ls)",
         'cat "$(ls)"',
         "cat \x60ls\x60",
-        "cat index.md; ls",
-        "ls && ls",
-        "ls || ls",
+        "cat index.md 1>/dev/null",
+        "cat index.md 2>out",
+        "cat index.md 2>&2",
+        "cat index.md |& head",
+        "cat index.md &",
         "cat $HOME",
         "cat ../mail.db",
         "cat C:/mail.db",
@@ -444,12 +446,90 @@ def test_shell_starts_with_mail_headers_or_search_hint(ids):
 
 def test_shell_trace_marks_tool_errors_and_the_report_only_call():
     deps = setup(
-        sh("grep '('"),
+        sh("grep -E '('"),
         *[sh("ls") for _ in range(reader.READER_STEPS - 1)],
         tool("report", quotes=[], note=""),
     )
     trace = explore(deps).trace
     assert trace["end"] == "report_after_cap" and trace["capped"]
-    assert trace["tools"][0]["args"] == {"command": "grep '('", "commands": ["grep"]}
+    assert trace["tools"][0]["args"] == {"command": "grep -E '('", "commands": ["grep"]}
     assert trace["tools"][0]["error"]
     assert all(t["tool"] == "sh" for t in trace["tools"])
+
+
+@pytest.mark.parametrize(
+    ("command", "hits"),
+    [
+        (r"echo BBB | grep 'AAA\|B\{3\}'", 1),
+        (r"echo AAA | grep 'A\+'", 1),
+        (r"echo AB | grep 'AB\?C\?' ", 1),
+        (r"echo abab | grep '^\(ab\)\{2\}$'", 1),
+        ("echo BBB | grep 'AAA|BBB'", 0),
+        ("echo '()*{}|+?' | grep '()[*]{}|+?'", 1),
+        (r"echo '|' | grep '^[[:alpha:]|()+?{}]$'", 1),
+        (r"echo ']' | grep '^[]|]$'", 1),
+        (r"echo '\' | grep '^[\]$'", 1),
+        (r"echo 'A\|B' | grep '^A\\|B$'", 1),
+        (r"echo 'A\|B' | grep -F 'A\|B'", 1),
+        (r"echo BBB | grep -F 'AAA\|BBB'", 0),
+        ("echo BBB | grep -E 'AAA|BBB'", 1),
+        (r"echo BBB | egrep 'AAA|BBB'", 1),
+        (r"echo 123 | grep -P '\d{3}'", 1),
+        (r"echo aa | grep -e '\(x\)\1' -e '\(a\)\1'", 1),
+        (r"echo 'a^b$c' | grep 'a^b$c'", 1),
+        (r"echo '*a' | grep '^*a$'", 1),
+    ],
+)
+def test_shell_grep_regex_modes(command, hits):
+    deps = setup(sh(command), tool("report", quotes=[], note=""))
+    explore(deps)
+    (payload,) = _results(deps)
+    assert payload["total"] == hits and payload["status"] == (0 if hits else 1)
+
+
+def test_shell_find_boolean_operators_use_gnu_precedence():
+    deps = setup(
+        sh(r"find . \( -iname '*납품*' -or -name index.md \) -a ! -type d"),
+        sh(r"find . -name index.md -o -iname '*납품*' -a -not -type f"),
+        sh(r"find . \( -type f -a ! \) || echo fallback"),
+        tool("report", quotes=[], note=""),
+    )
+    explore(deps)
+    grouped, precedence, invalid = _results(deps)
+    assert "index.md" in grouped["output"] and "m-000001.md" in grouped["output"]
+    assert "threads/t-000001/  납품 일정 1" not in grouped["output"].splitlines()
+    assert precedence["output"].splitlines() == ["index.md", "threads/t-000001/  납품 일정 1"]
+    assert invalid["output"] == "fallback" and invalid["status"] == 0
+
+
+def test_shell_runs_lists_in_order_and_traces_skipped_commands():
+    deps = setup(
+        sh("false && echo skipped || echo first; true || echo skipped; echo last;"),
+        sh("grep '없는검색어' 2>/dev/null || echo fallback"),
+        sh("cat mails/2026-11/m-999999.md 2>&1 || echo missing; echo 'a; b || c && d | e > f'"),
+        sh("echo before; grep -E '[' && echo skipped"),
+        sh("false | true && echo pipe-last"),
+        tool("report", quotes=[], note=""),
+    )
+    trace = explore(deps).trace
+    ordered, no_hits, missing, invalid, last = _results(deps)
+    assert ordered["output"] == "first\nlast" and ordered["status"] == 0
+    assert no_hits["output"] == "fallback" and no_hits["status"] == 0
+    assert missing["output"] == "missing\na; b || c && d | e > f" and missing["status"] == 0
+    assert invalid["output"] == "before" and invalid["status"] == 2 and invalid["error"]
+    assert last["output"] == "pipe-last" and last["status"] == 0
+    assert trace["tools"][0]["args"]["commands"] == ["false", "echo", "echo", "true", "echo", "echo"]
+    assert trace["tools"][2]["args"]["commands"] == ["cat", "echo", "echo"]
+
+
+def test_shell_limits_concatenated_results_and_keeps_sources():
+    path = "mails/2026-11/m-000001.md"
+    deps = setup(
+        sh(f"echo 시작; grep '검수' {path}; cat {path}"),
+        tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "뒤" * 8000)
+    result = explore(deps)
+    (payload,) = _results(deps)
+    assert payload["output"].startswith("시작\n[원천 1]")
+    assert len(payload["output"]) == 6000 and result.evidence == (1,)
