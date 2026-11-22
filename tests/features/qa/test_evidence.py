@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -58,7 +59,9 @@ def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
     deps = replace(setup(GOOD), read=read, search=search)
     ledger = Ledger()
 
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="납품"))
+    executor = Executor(deps, ledger, Budget(), lambda: None)
+    text = executor.execute(tool("semantic_search", query="납품"))
+    assert "history" not in executor.steps[0]
 
     assert "납품은 11월 20일로 확정되었습니다." in text
     assert "다른 스레드 후보:" not in text
@@ -238,3 +241,181 @@ def test_direct_without_filters_falls_back_to_okf_once():
     assert find(deps, ledger, evidence_mode="direct").evidence == ()
     assert len(deps.search.calls) == 1 and ledger.research_used == 1
     assert [call[0] for call in deps.llm.calls] == ["qa_reader"]
+
+
+@pytest.mark.parametrize("mode", ["grader", "direct"])
+def test_history_off_is_equivalent_to_legacy_evidence_and_side_effects(mode):
+    plain_deps, traced_deps = setup(GOOD), setup(GOOD)
+    plain_ledger, traced_ledger = Ledger(), Ledger()
+    original = find(plain_deps, plain_ledger, evidence_mode=mode)
+    traced = find(traced_deps, traced_ledger, evidence_mode=mode, history=True)
+    assert original.history is None and traced.history
+    assert replace(traced, history=None) == original
+    assert traced_ledger.searched == plain_ledger.searched
+    assert [traced_ledger.get(n) for n in traced.evidence] == [plain_ledger.get(n) for n in original.evidence]
+    assert traced_ledger.research_used == plain_ledger.research_used
+
+    def conditions(calls):
+        return [(query, {k: v for k, v in args.items() if k != "check_cancel"}) for query, args in calls]
+
+    assert conditions(traced_deps.search.calls) == conditions(plain_deps.search.calls)
+    assert [(stage, [m.text for m in messages]) for stage, messages, *_ in traced_deps.llm.calls] == [
+        (stage, [m.text for m in messages]) for stage, messages, *_ in plain_deps.llm.calls
+    ]
+    if mode == "direct":
+        assert traced.history[0]["candidates"][0]["sent_chars"] == 0
+        assert traced.history[1]["register"] == dict(
+            n=1, mail_id=1, relevant=True, quote=None, registered=1, reason=None
+        )
+
+
+def test_evidence_history_records_candidate_trimming_quotes_and_search_strategies():
+    from features.qa.fakes import row
+    from mailmgr.features.qa.ports import Candidate
+
+    first = Candidate(row(1), "attachment", "attachment_text", 2, "synthetic-hash", BODY * 200)
+    rest = tuple(Candidate(row(n), "mail", "mail_body", None, None, BODY) for n in range(2, 10))
+    bad_quote = "원문에 없는 합성 인용"
+    grade = {
+        "candidates": [
+            {"n": 1, "relevant": True, "quotes": [bad_quote]},
+            {"n": 2, "relevant": False, "quotes": []},
+        ],
+        "new_query": "납품 일정",
+    }
+    deps = setup(grade, EMPTY, GOOD, outcomes=[SearchOutcome((first, *rest), False)] * 3, input_chars=4700)
+    result = find(deps, date_to="2026-11-20", history=True)
+    history = result.history
+    assert [next(iter(event)) for event in history] == [
+        "search",
+        "grade",
+        "register",
+        "register",
+        "strategy",
+        "search",
+        "grade",
+        "strategy",
+        "search",
+        "grade",
+        "register",
+        "end",
+    ]
+    first_round, second_round, third_round = [event for event in history if "search" in event]
+    assert [r["search"] for r in (first_round, second_round, third_round)] == [1, 2, 3]
+    assert [r["conditions"]["query"] for r in (first_round, second_round, third_round)] == [
+        "납품일?",
+        "납품 일정",
+        "납품 일정",
+    ]
+    assert first_round["conditions"]["date_to"] == second_round["conditions"]["date_to"] == "2026-11-20"
+    assert third_round["conditions"]["date_to"] is None
+    assert [c["rank"] for c in first_round["candidates"]] == list(range(1, 9))
+    candidate = first_round["candidates"][0]
+    model_input = deps.llm.calls[0][1][0].text
+    prompt_candidate = json.loads(model_input.split("\n", 1)[1])["candidates"][0]
+    assert candidate == dict(
+        rank=1,
+        mail_id=1,
+        owner_kind="attachment",
+        part="attachment_text",
+        attachment_id=2,
+        blob_hash="synthetic-hash",
+        text_chars=len(first.text),
+        sent_chars=len(prompt_candidate["text"]),
+        text=prompt_candidate["text"],
+        header=prompt_candidate["header"],
+    )
+    assert 0 < candidate["sent_chars"] < candidate["text_chars"]
+    assert history[1] == dict(
+        grade=1,
+        input=model_input,
+        input_chars=len(model_input),
+        status="done",
+        output=json.dumps(grade, ensure_ascii=False),
+        error=None,
+        tokens=dict(input=0, cached_input=0, output=0),
+        candidates=[dict(n=1, relevant=True, quote_count=1), dict(n=2, relevant=False, quote_count=0)],
+        new_query="납품 일정",
+    )
+    assert history[2]["register"] == dict(
+        n=1,
+        mail_id=1,
+        relevant=True,
+        quote=bad_quote,
+        registered=None,
+        reason="quote_mismatch",
+    )
+    assert history[3]["register"] == dict(
+        n=2,
+        mail_id=2,
+        relevant=False,
+        quote=None,
+        registered=None,
+        reason="irrelevant",
+    )
+    assert [event for event in history if "strategy" in event] == [
+        dict(strategy="rewrite", new_query="납품 일정"),
+        dict(strategy="relax", new_query="납품 일정"),
+    ]
+    assert history[-2]["register"]["registered"] in result.evidence
+    assert history[-1] == {"end": "found"}
+
+
+def test_history_records_invalid_grader_output_and_cost():
+    from mailmgr.features.qa.ports import TokenUsage
+
+    deps = setup(LlmResult("합성 형식 오류", 1, "fake", "fake"), per_call=TokenUsage(8, 2, 3))
+    result = find(deps, history=True)
+    assert result.history[1]["output"] == "합성 형식 오류"
+    assert result.history[1]["status"] == "failed"
+    assert result.history[1]["error"] == "invalid_grade"
+    assert result.history[1]["tokens"] == dict(input=8, cached_input=2, output=3)
+    assert result.history[-1] == {"end": "invalid_grade"}
+
+
+@pytest.mark.parametrize("mode", ["grader", "direct"])
+@pytest.mark.parametrize("allow", [False, True])
+def test_evidence_history_marks_or_runs_reader_fallback(mode, allow):
+    replies = ([{"candidates": []}] if mode == "grader" else []) + [tool("report", quotes=[], note="")]
+    deps = setup(*replies, outcomes=[SearchOutcome((), False)])
+    result = find(deps, evidence_mode=mode, history=True, explore_fallback=allow)
+    assert result.history[-3]["strategy"] == "explore"
+    assert result.history[-1] == {"end": "explore" if allow else "would_explore"}
+    if allow:
+        assert result.history[-2]["explore"][-1] == {"end": "report"}
+    else:
+        assert result.history[-2] == {"would_explore": True}
+    assert [call[0] for call in deps.llm.calls] == (
+        (["qa_evidence"] if mode == "grader" else []) + (["qa_reader"] if allow else [])
+    )
+
+
+def test_history_records_attachment_versions_and_images_when_they_are_registered():
+    from mailmgr.features.qa.ports import Candidate, FileVersion
+
+    deps = setup(GOOD)
+    candidate = Candidate(deps.read.mails[1].row, "attachment", "attachment_text", 9, "file-hash", BODY)
+    deps.search.outcomes = [SearchOutcome((candidate,), keyword_only=True)]
+    deps.read.mails[1] = replace(
+        deps.read.mails[1],
+        files=(
+            FileRef("file-hash", 9, "합성 첨부.docx", "document", False, None),
+            FileRef("image-hash", 10, "합성 그림.png", "image", True, "합성 그림 설명"),
+        ),
+    )
+    deps.read.versions["file-hash"] = (FileVersion("file-hash", "합성 첨부.docx", 2, 2, True, candidate.row),)
+    result = find(deps, history=True)
+    assert [next(iter(event)) for event in result.history] == [
+        "search",
+        "versions",
+        "grade",
+        "register",
+        "images",
+        "end",
+    ]
+    assert result.history[0]["keyword_only"] is True
+    (version,) = result.history[1]["versions"]
+    assert version["number"] == result.evidence[0]
+    assert version["conditions"]["files"][0]["ordinal"] == 2
+    (image,) = result.history[-2]["images"]
+    assert image["number"] == result.images[0] and image["description"] == "합성 그림 설명"
