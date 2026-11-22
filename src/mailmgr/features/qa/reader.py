@@ -1,8 +1,10 @@
 """읽기 전용 작은 ReAct. 벤치마크는 원문 포함 동작 이력을 요청할 수 있다."""
 
+import base64
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -104,7 +106,111 @@ SH = _spec(
     {"command": {"type": "string", "minLength": 1, "maxLength": COMMAND_CHARS}},
     ["command"],
 )
-READER_TOOLS = (SH, REPORT)
+_IMAGE_QUESTION_CHARS = 300
+_IMAGE_COUNT = 5
+_IMAGE_ANSWER_CHARS = 400
+_ASK_IMAGE_LIMIT = 2
+_NOT_IN_IMAGE = "이 이미지에 없음"
+_IMAGE_LINE = re.compile(r"이미지[ \t]+([1-5])[ \t]*[:：][ \t]*(\S.*)")
+ASK_IMAGE = _spec(
+    "ask_image",
+    "그 메일의 내용 이미지마다 이미지 모델에 같은 질문을 한다. 질문은 메일 문맥 없이 이미지 내용만",
+    {
+        "mail_id": {"type": "integer", "minimum": 1},
+        "question": {"type": "string", "minLength": 1, "maxLength": _IMAGE_QUESTION_CHARS},
+    },
+    ["mail_id", "question"],
+)
+READER_TOOLS = (SH, ASK_IMAGE, REPORT)
+
+
+@dataclass(frozen=True)
+class ImageAnswers:
+    text: str
+    evidence: tuple[int, ...] = ()
+    images: tuple[int, ...] = ()
+    questions: int = 0
+
+
+def _numbered_image_answers(text: str, count: int) -> dict[int, str]:
+    answers: dict[int, str] = {}
+    for line in text.splitlines():
+        if match := _IMAGE_LINE.fullmatch(line.strip()):
+            n = int(match[1])
+            if n <= count:
+                # 번호가 두 번 나오면 어느 답이 그 이미지 것인지 확정할 수 없다.
+                answers[n] = "" if n in answers else " ".join(match[2].split())[:_IMAGE_ANSWER_CHARS]
+    return answers
+
+
+def ask_image(
+    mail_id: int,
+    question: str,
+    deps: Deps,
+    ledger: Ledger,
+    budget: Budget,
+    check_cancel: Callable[[], None],
+) -> ImageAnswers:
+    ledger.record_search(dict(tool="ask_image", mail_id=mail_id, question=question))
+    refs = deps.read.content_images(mail_id)[:_IMAGE_COUNT]
+    if not refs:
+        return ImageAnswers("내용 이미지 없음")
+    content: list[str | dict[str, Any]] = [{"type": "text", "text": question}]
+    sent: dict[int, int] = {}
+    for index, ref in enumerate(refs):
+        check_cancel()
+        try:
+            png = deps.read.image_png(mail_id, ref.blob_hash)
+        except InterruptedError:
+            raise
+        except Exception:
+            png = None
+        if png is not None:
+            number = len(sent) + 1
+            sent[index] = number
+            url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+            content.append({"type": "text", "text": f"이미지 {number}"})
+            content.append({"type": "image_url", "image_url": {"url": url}})
+
+    answers: dict[int, str] = {}
+    if sent:
+        check_cancel()
+        try:
+            result = deps.llm.call("qa_image", [HumanMessage(content=content)], time_left=budget.time_left())
+            if result.status == "done":
+                answers = _numbered_image_answers(result.text, len(sent))
+        except InterruptedError:
+            raise
+        except Exception:
+            answers = {}
+
+    header: dict[str, object] | None = None
+    lines: list[str] = []
+    evidence: list[int] = []
+    images: list[int] = []
+    for index, ref in enumerate(refs):
+        check_cancel()
+        name = (ref.name or "본문 이미지")[:100]
+        answer = answers.get(sent.get(index, 0))
+        if not answer:
+            lines.append(f"{name}: 확인하지 못함")
+            continue
+        if answer.lstrip("'\"‘“").startswith(_NOT_IN_IMAGE):
+            lines.append(f"{name}: {_NOT_IN_IMAGE}")
+            continue
+        if header is None:
+            rows = deps.read.rows([mail_id])
+            header = row_header(rows[0]) if rows else {"mail_id": mail_id}
+        n = ledger.add_image_answer(
+            mail_id, ref.blob_hash, answer, question=question, header=header, attachment_id=ref.attachment_id
+        )
+        if n is None:
+            continue
+        evidence.append(n)
+        image = ledger.add_image(mail_id, ref.blob_hash, (ref.description or name)[:300])
+        images.append(image)
+        lines.append(f"[{n}] {name}: {answer} (이미지 {image})")
+    return ImageAnswers("\n".join(lines), tuple(evidence), tuple(images), len(sent))
 
 
 class _State(TypedDict):
@@ -197,6 +303,9 @@ def explore(
     accepted: dict[int, dict[str, int]] = {}
     numbers: list[int] = []
     quoted_mails: list[int] = []
+    image_numbers: list[int] = []
+    image_calls = 0
+    image_results: dict[tuple[int, str], str] = {}
     note = ""
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
     trace: dict[str, Any] = dict(
@@ -262,7 +371,34 @@ def explore(
             index = end
         return "".join(result), shown
 
+    def execute_image(call: ToolCall) -> dict[str, Any]:
+        nonlocal image_calls
+        mail_id, question = call.args.get("mail_id"), call.args.get("question")
+        if (
+            call.args.keys() != {"mail_id", "question"}
+            or type(mail_id) is not int
+            or not 1 <= mail_id < 2**63
+            or not isinstance(question, str)
+            or not 1 <= len(question) <= _IMAGE_QUESTION_CHARS
+        ):
+            return dict(error="ask_image의 메일 번호와 질문을 확인하세요", image_questions=0)
+        if image_calls >= _ASK_IMAGE_LIMIT:
+            message = f"ask_image는 탐색당 {_ASK_IMAGE_LIMIT}번까지 쓸 수 있습니다"
+            return dict(error=message, image_questions=0)
+        image_calls += 1
+        key = mail_id, " ".join(question.split())
+        if key in image_results:
+            return dict(output=image_results[key], image_questions=0, repeated=True)
+        result = ask_image(mail_id, question, deps, ledger, budget, check_cancel)
+        image_results[key] = result.text
+        numbers.extend(result.evidence)
+        image_numbers.extend(result.images)
+        trace["reported"].extend(dict(n=n, tool="ask_image", method="image_answer") for n in result.evidence)
+        return dict(output=result.text, image_questions=result.questions, evidence=result.evidence)
+
     def execute(call: ToolCall) -> dict[str, Any]:
+        if call.name == "ask_image":
+            return execute_image(call)
         names: list[str] = []
         try:
             if call.name != "sh" or call.args.keys() - {"command"}:
@@ -516,6 +652,7 @@ def explore(
                         "sources": made,
                         "error": entry["error"],
                         "hits": entry.get("hits"),
+                        **({"image_questions": entry["image_questions"]} if call.name == "ask_image" else {}),
                     }
                 )
         return {"messages": messages, "pending": ()}
@@ -556,7 +693,7 @@ def explore(
         events.append({"end": trace["end"]})
     return EvidenceResult(
         tuple(numbers),
-        register_images(deps, ledger, quoted_mails, check_cancel),
+        (*image_numbers, *register_images(deps, ledger, quoted_mails, check_cancel)),
         note=note,
         trace=trace,
         history=events,
@@ -565,9 +702,17 @@ def explore(
 
 def _trace_call(call: ToolCall, payload: Mapping[str, object], made: list[int]) -> dict[str, object]:
     args: dict[str, object] = {"commands": payload.get("commands", [])}
-    if isinstance(command := call.args.get("command"), str):
+    if call.name == "ask_image":
+        args = {}
+        if type(mail_id := call.args.get("mail_id")) is int:
+            args["mail_id"] = mail_id
+        if isinstance(question := call.args.get("question"), str):
+            args["question"] = question[:_IMAGE_QUESTION_CHARS]
+    elif isinstance(command := call.args.get("command"), str):
         args["command"] = command[:COMMAND_CHARS]
     entry: dict[str, object] = {"tool": call.name, "args": args, "sources": made, "error": "error" in payload}
+    if call.name == "ask_image":
+        entry["image_questions"] = payload["image_questions"]
     total = payload.get("total")
     if type(total) is int:
         entry["hits"] = total

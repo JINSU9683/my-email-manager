@@ -106,7 +106,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
         assert (image["endpoint"], image["model"], image["max_tokens"], image["num_ctx"]) == (
             "ollama",
             "qwen3-vl:8b-instruct",
-            256,
+            1024,
             8192,
         )
         assert stages["qa_main"]["tool_mode"] == "native"

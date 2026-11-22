@@ -582,7 +582,7 @@ def test_shell_starts_with_mail_headers_or_search_hint(ids):
     deps.read.mails[2] = MailText(row(2), (), BODY, ())
     explore(deps, mail_ids=ids)
     _, messages, specs, _ = deps.llm.calls[0]
-    assert [spec.name for spec in specs] == ["sh", "report"]
+    assert [spec.name for spec in specs] == ["sh", "ask_image", "report"]
     text = messages[0].text
     assert deps.read.okf_read_calls == []
     if ids:
@@ -783,3 +783,97 @@ def test_report_retry_suggests_same_mail_body_and_preserves_evidence_if_retry_fa
     feedback = next(m for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage) and m.name == "report")
     assert "본문은 원천 2" in json.loads(feedback.text)["rejected"][0]["reason"]
     assert {"retry_end": "failed"} in result.history
+
+
+def test_mail_header_lists_the_paths_used_to_read_attachments():
+    deps = setup(
+        sh("cat mails/2026-11/m-000001.md"),
+        sh("cat mails/2026-11/m-000001.a1.md mails/2026-11/m-000001.i1.md"),
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(
+        deps.read.mails[1],
+        files=(
+            FileRef("pdf", 7, "보고서.xlsx", "attachment", True, None),
+            FileRef("img", 8, "image001.png", "image", True, None),
+            FileRef("empty", 9, "image002.png", "image", False, None),
+        ),
+    )
+    deps.read.files.update({(1, "pdf"): "첨부 글", (1, "img"): "이미지 글"})
+    explore(deps)
+    mail, files = _results(deps)
+    assert "보고서.xlsx → mails/2026-11/m-000001.a1.md" in mail["output"]
+    assert "image001.png → mails/2026-11/m-000001.i1.md" in mail["output"]
+    assert "image002.png → mails/2026-11/m-000001.i2.md" in mail["output"]
+    assert "첨부 글" in files["output"] and "이미지 글" in files["output"]
+
+
+def test_reader_ask_image_registers_answers_without_report():
+    import base64
+
+    from mailmgr.features.qa.tools import MAIN_TOOLS
+
+    question = "그래프의 선은 무슨 색인가요?"
+    call = tool("ask_image", mail_id=1, question=question)
+    deps = setup(
+        call,
+        LlmResult("이미지 1: 선은 파란색입니다.\n이미지 2: ‘이 이미지에 없음’", 1, "fake", "fake"),
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(
+        deps.read.mails[1],
+        files=(
+            FileRef("hash1", 7, "그림 1", "image", False, None),
+            FileRef("hash2", 8, "그림 2", "image", True, None),
+            FileRef("pdf", 9, "보고서.pdf", "attachment", True, None),
+        ),
+    )
+    ledger = Ledger()
+    result = explore(deps, ledger, history=True)
+    assert next(t for t in deps.llm.calls[0][2] if t.name == "ask_image") is next(
+        t for t in MAIN_TOOLS if t.name == "ask_image"
+    )
+    questions = [messages[0].content for stage, messages, _, _ in deps.llm.calls if stage == "qa_image"]
+    (content,) = questions
+    assert len(content) == 5 and content[0] == {"type": "text", "text": question}
+    for index, digest in enumerate(("hash1", "hash2"), 1):
+        assert content[2 * index - 1] == {"type": "text", "text": f"이미지 {index}"}
+        url = content[2 * index]["image_url"]["url"]
+        assert base64.b64decode(url.split(",")[1]) == b"\x89PNG" + digest.encode()
+    assert result.evidence == (1,) and result.images == (1,)
+    entry = ledger.get(1)
+    assert (entry.part, entry.mail_id, entry.attachment_id, entry.blob_hash, entry.question) == (
+        "image_answer",
+        1,
+        7,
+        "hash1",
+        question,
+    )
+    assert entry.text == "선은 파란색입니다."
+    assert result.trace["reported"] == [{"n": 1, "tool": "ask_image", "method": "image_answer"}]
+    trace = result.trace["tools"][0]
+    assert trace["args"] == call.args and trace["image_questions"] == 2
+    event = next(e for e in result.history if e.get("tool") == "ask_image")
+    assert event["args"] == call.args and event["image_questions"] == 2
+    assert "[1] 그림 1: 선은 파란색입니다." in event["output"]
+    assert "그림 2: 이 이미지에 없음" in event["output"]
+
+
+def test_reader_ask_image_reuses_results_within_two_call_limit():
+    call = tool("ask_image", mail_id=1, question="선의 색은?")
+    deps = setup(
+        call,
+        LlmResult("이미지 1: 파란색입니다.", 1, "fake", "fake"),
+        call,
+        tool("ask_image", mail_id=1, question="축의 단위는?"),
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], files=(FileRef("hash", 7, "그림", "image", True, None),))
+    result = explore(deps, history=True)
+    assert result.evidence == (1,) and result.images == (1,)
+    first, repeat, capped = result.trace["tools"]
+    assert first["image_questions"] == 1
+    assert repeat["repeated"] and repeat["image_questions"] == 0
+    assert capped["error"] and capped["image_questions"] == 0
+    events = [e for e in result.history if e.get("tool") == "ask_image"]
+    assert "[1]" in events[1]["output"] and "2번" in events[2]["output"]

@@ -53,6 +53,7 @@ class MailShellTree:
         self._existing_assets: dict[int, list[str]] = defaultdict(list)
         self._assets: dict[int, tuple[Entry, ...]] = {}
         self._asset_refs: dict[str, tuple[int, FileRef]] = {}
+        self._attachments: dict[int, list[str]] = {}
 
     def _catalog(self, check: Callable[[], None]) -> None:
         if self._docs:
@@ -110,13 +111,12 @@ class MailShellTree:
                 existing[owner[1]].append(path)
         used = set(self._existing_assets[mid])
         result = []
+        attachments = []
         counts = {"a": 0, "i": 0}
         for ref in mail.files:
             check()
             kind = "i" if ref.kind == "image" else "a"
             counts[kind] += 1
-            if not ref.has_text:
-                continue
             if kind == "a" and existing[ref.blob_hash]:
                 paths = existing.pop(ref.blob_hash)
             else:
@@ -125,10 +125,12 @@ class MailShellTree:
                     counts[kind] += 1
                     path = f"{host}.{kind}{counts[kind]}.md"
                 paths = [path]
+            attachments.append(f"{_line(ref.name, 120) or '(이름 없음)'} → {paths[0]}")
             for path in paths:
                 used.add(path)
                 result.append(Entry(path, ref.name or "", mail_id=mid))
                 self._asset_refs[path] = (mid, ref)
+        self._attachments[mid] = attachments
         self._assets[mid] = tuple(result)
         return self._assets[mid]
 
@@ -244,7 +246,8 @@ class MailShellTree:
         recipients = ", ".join(_person(name, addr) for _, name, addr in mail.recipients)
         thread = thread_path(row.thread_id)
         folder = thread.removesuffix(".md") + "/" if thread else ""
-        files = ", ".join(_line(ref.name, 120) for ref in mail.files)
+        self._files(row.mail_id, lambda: None)
+        files = ", ".join(self._attachments.get(row.mail_id, ()))
         return [
             f"제목: {_line(row.subject)}",
             f"보낸 사람: {_line(sender)}",

@@ -1,7 +1,6 @@
 """메인 에이전트의 읽기 전용 도구. 모델 인자와 결과 크기를 여기서 제한한다."""
 
 import ast
-import base64
 import json
 import re
 import time
@@ -11,8 +10,6 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, replace
 from datetime import date
 from typing import Any
-
-from langchain_core.messages import HumanMessage
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
 from mailmgr.core.markdown.excerpt import MAX_CHARS, MIN_CHARS
@@ -38,7 +35,7 @@ from mailmgr.features.qa.ports import (
     RelatedThread,
     ThreadStatus,
 )
-from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
+from mailmgr.features.qa.reader import ASK_IMAGE, DATA_BANNER, ask_image, explore, row_header
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
@@ -71,10 +68,6 @@ GREP_FLAGS = (
     "files_with_matches",
 )
 SQL_ROWS = 50
-IMAGE_STAGE = "qa_image"
-MAX_IMAGE_QUESTIONS = 5  # 한 번에 묻는 내용 이미지 수
-IMAGE_ANSWER_CHARS = 400  # 다섯 답이 도구 결과 한도 안에 들어가는 길이
-NOT_IN_IMAGE = "이 이미지에 없음"
 NO_NEW_CHUNKS = "새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요"
 
 
@@ -230,13 +223,7 @@ MAIN_TOOLS = (
         },
         "name",
     ),
-    _spec(
-        "ask_image",
-        "그 메일의 내용 이미지마다 이미지 모델에 같은 질문을 한다. 질문은 메일 문맥 없이 이미지 내용만",
-        {"mail_id": _MAIL, "question": {"type": "string", "minLength": 1, "maxLength": 300}},
-        "mail_id",
-        "question",
-    ),
+    ASK_IMAGE,
     _spec(
         "list_unreplied",
         "나에게 온 미회신 문의를 조회한다",
@@ -927,59 +914,6 @@ class Executor:
             omitted += 1
         return bounded(render())
 
-    def _ask_image(self, mail_id: int, question: str) -> str:
-        """내용 이미지마다 한 번 묻는다. 한 이미지의 실패는 그 이미지만 '확인하지 못함'으로 둔다."""
-        self.ledger.record_search(dict(tool="ask_image", mail_id=mail_id, question=question))
-        images = self.deps.read.content_images(mail_id)[:MAX_IMAGE_QUESTIONS]
-        if not images:
-            return bounded("내용 이미지 없음")
-        header: dict[str, object] | None = None
-        lines: list[str] = []
-        for ref in images:
-            self.check_cancel()
-            name = (ref.name or "본문 이미지")[:100]
-            try:
-                png = self.deps.read.image_png(mail_id, ref.blob_hash)
-                if png is None:
-                    raise ValueError("image_unavailable")
-                url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
-                content: list[str | dict[str, Any]] = [
-                    {"type": "text", "text": question},
-                    {"type": "image_url", "image_url": {"url": url}},
-                ]
-                result = self.deps.llm.call(
-                    IMAGE_STAGE, [HumanMessage(content=content)], time_left=self.budget.time_left()
-                )
-                if result.status != "done":
-                    raise ValueError("image_failed")
-                answer = " ".join(result.text.split())[:IMAGE_ANSWER_CHARS]
-            except InterruptedError:
-                raise
-            except Exception:  # 모델·변환 실패는 이 이미지에만 남긴다.
-                lines.append(f"{name}: 확인하지 못함")
-                continue
-            self.check_cancel()
-            if not answer or answer.lstrip("'\"‘“").startswith(NOT_IN_IMAGE):
-                lines.append(f"{name}: {NOT_IN_IMAGE}")
-                continue
-            if header is None:
-                rows = self.deps.read.rows([mail_id])
-                header = row_header(rows[0]) if rows else {"mail_id": mail_id}
-            n = self.ledger.add_image_answer(
-                mail_id,
-                ref.blob_hash,
-                answer,
-                question=question,
-                header=header,
-                attachment_id=ref.attachment_id,
-            )
-            if n is None:
-                lines.append(f"{name}: {NOT_IN_IMAGE}")
-                continue
-            image = self.ledger.add_image(mail_id, ref.blob_hash, (ref.description or name)[:300])
-            lines.append(f"[{n}] {name}: {answer} (이미지 {image})")
-        return bounded("\n".join(lines))
-
     def execute(self, call: ToolCall, *, forced: bool = False) -> str:
         self.check_cancel()
         self.search_summary = None
@@ -1077,7 +1011,10 @@ class Executor:
             )
             text = self._attachment_rows(attached, n)
         elif call.name == "ask_image":
-            text = self._ask_image(args["mail_id"], args["question"])
+            answer = ask_image(
+                args["mail_id"], args["question"], self.deps, self.ledger, self.budget, self.check_cancel
+            )
+            text = bounded(answer.text)
         elif call.name == "thread_status":
             view = args.get("view", "overview")
             conditions = {"mail_id": args["mail_id"], "view": view}

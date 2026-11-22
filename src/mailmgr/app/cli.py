@@ -739,6 +739,8 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
                 ("questions", "문항"),
                 ("tool_errors", "도구 오류"),
                 ("zero_hits", "0줄 도구 호출"),
+                ("ask_image_calls", "ask_image 호출"),
+                ("image_questions", "이미지 질문"),
                 ("capped", "상한 도달"),
                 ("rejected_quotes", "인용 거부"),
                 ("report_retries", "다시 보고"),

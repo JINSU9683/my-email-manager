@@ -393,7 +393,7 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
                     called("list_unreplied"),
                 ]
             },
-            "파란색입니다",
+            "이미지 1: 파란색입니다",
             {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
             {"mails": [{"n": 1, "inquiry": True}]},
             *submit(),

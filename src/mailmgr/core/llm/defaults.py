@@ -142,7 +142,7 @@ def default_stages() -> dict[str, StageConfig]:
             "ollama",
             "qwen3-vl:8b-instruct",
             system_prompt=package_prompt("qa_image"),
-            max_tokens=256,
+            max_tokens=1024,
             num_ctx=8192,
             timeout=60,
             retries=1,

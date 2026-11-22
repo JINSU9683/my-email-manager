@@ -479,14 +479,14 @@ def _answer(text, status="done"):
 
 
 def test_ask_image_registers_answers_and_skips_not_in_image():
-    deps = setup(_answer("가장 높은 막대는 빨간색이다."), _answer("'이 이미지에 없음'."), _answer(""))
+    deps = setup(_answer("이미지 1: 가장 높은 막대는 빨간색이다.\n이미지 2: '이 이미지에 없음'."))
     _with_images(deps, 3)
     ledger = Ledger()
     executor = Executor(deps, ledger, Budget(), lambda: None)
     text = executor.execute(tool("ask_image", mail_id=1, question="가장 높은 막대의 색은?"))
     assert text.startswith(DATA_BANNER + "\n") and len(text) <= TOOL_RESULT_CHARS
     assert "[1] 그림1.png: 가장 높은 막대는 빨간색이다." in text
-    assert "그림2.png: 이 이미지에 없음" in text and "그림3.png: 이 이미지에 없음" in text
+    assert "그림2.png: 이 이미지에 없음" in text and "그림3.png: 확인하지 못함" in text
     assert ledger.numbers == {1}
     evidence = ledger.get(1)
     assert (evidence.kind, evidence.owner_kind, evidence.part) == ("passage", "image", "image_answer")
@@ -496,37 +496,55 @@ def test_ask_image_registers_answers_and_skips_not_in_image():
     image = ledger.image(1)
     assert (image.mail_id, image.blob_hash) == (1, "h1")
     # 문서 첨부는 묻지 않는다. 메시지는 질문 글과 PNG 데이터 URL이다.
-    assert [stage for stage, *_ in deps.llm.calls] == ["qa_image"] * 3
+    assert [stage for stage, *_ in deps.llm.calls] == ["qa_image"]
     content = deps.llm.calls[0][1][0].content
     assert content[0] == {"type": "text", "text": "가장 높은 막대의 색은?"}
-    assert content[1]["type"] == "image_url"
-    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert [part["text"] for part in content[1::2]] == ["이미지 1", "이미지 2", "이미지 3"]
+    assert all(part["image_url"]["url"].startswith("data:image/png;base64,") for part in content[2::2])
     assert executor.steps[-1]["tool"] == "ask_image"
     assert executor.steps[-1]["conditions"] == {"mail_id": 1, "question": "가장 높은 막대의 색은?"}
 
 
 def test_ask_image_asks_at_most_five_images():
-    deps = setup(*(_answer(f"답 {i}") for i in range(5)))
+    deps = setup(_answer("\n".join(f"이미지 {i}: 답 {i}" for i in range(1, 6))))
     _with_images(deps, 7, attachment=False)
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
         tool("ask_image", mail_id=1, question="색은?")
     )
-    assert len(deps.llm.calls) == 5
+    assert len(deps.llm.calls) == 1
     assert [h for _, h in deps.read.png_calls] == ["h1", "h2", "h3", "h4", "h5"]
     assert "그림6.png" not in text and len(ledger.numbers) == 5
 
 
-def test_ask_image_failure_is_isolated_per_image():
-    deps = setup(RuntimeError("boom"), _answer("x", status="failed"), _answer("눈금은 5 단위다."))
+@pytest.mark.parametrize("failure", [RuntimeError("boom"), _answer("x", status="failed")])
+def test_ask_image_call_failure_marks_all_images(failure):
+    deps = setup(failure)
     _with_images(deps, 3)
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
         tool("ask_image", mail_id=1, question="눈금은?")
     )
     assert "그림1.png: 확인하지 못함" in text and "그림2.png: 확인하지 못함" in text
-    assert "[1] 그림3.png: 눈금은 5 단위다." in text
-    assert ledger.numbers == {1} and ledger.get(1).blob_hash == "h3"
+    assert "그림3.png: 확인하지 못함" in text
+    assert len(deps.llm.calls) == 1 and not ledger.numbers
+
+
+def test_ask_image_skips_broken_image_and_keeps_evidence_on_correct_file(monkeypatch):
+    deps = setup(_answer("이미지 1: 눈금은 5 단위다.\n이미지 2 - 형식 오류"))
+    _with_images(deps, 3)
+    read = deps.read.image_png
+    monkeypatch.setattr(
+        deps.read, "image_png", lambda mid, digest: None if digest == "h1" else read(mid, digest)
+    )
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("ask_image", mail_id=1, question="눈금은?")
+    )
+    assert "그림1.png: 확인하지 못함" in text and "그림3.png: 확인하지 못함" in text
+    assert "[1] 그림2.png: 눈금은 5 단위다." in text
+    assert ledger.numbers == {1} and ledger.get(1).blob_hash == "h2"
+    assert len(deps.llm.calls[0][1][0].content) == 5
 
 
 def test_ask_image_cancellation_is_not_swallowed():
@@ -572,6 +590,6 @@ def test_qa_image_stage_defaults():
 
     stage = default_stages()["qa_image"]
     assert (stage.endpoint, stage.model) == ("ollama", "qwen3-vl:8b-instruct")
-    assert (stage.max_tokens, stage.timeout, stage.num_ctx, stage.retries) == (256, 60, 8192, 1)
+    assert (stage.max_tokens, stage.timeout, stage.num_ctx, stage.retries) == (1024, 60, 8192, 1)
     assert stage.thinking is False and stage.response_format is None
     assert "이 이미지에 없음" in (stage.system_prompt or "")

@@ -271,3 +271,30 @@ def test_reader_steps_override_is_scoped_and_validated():
         assert original == reader_bench.reader.READER_STEPS
     with pytest.raises(ValueError), reader_bench.reader_steps(0):
         pass
+
+
+def test_benchmark_counts_image_tool_calls_and_questions(tmp_path):
+    from mailmgr.core.llm.gateway import LlmResult
+    from mailmgr.features.qa.ports import FileRef
+
+    q = question(kind="image_only")
+    deps = setup(
+        tool("ask_image", mail_id=1, question="금액은?"),
+        LlmResult("이미지 1: 금액은 350원입니다.\n이미지 2: 이 이미지에 없음", 1, "fake", "fake"),
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(
+        deps.read.mails[1],
+        files=tuple(FileRef(f"hash{i}", i, f"그림 {i}", "image", True, None) for i in (1, 2)),
+    )
+
+    def run(task):
+        return task(deps, Budget(), lambda: None)
+
+    batch = answer([q], run, tmp_path / "report.jsonl")
+    row = batch.rows[q.id]
+    assert row["reported_evidence"] == [1] and row["reported_mail_ids"] == [1]
+    assert row["llm_calls"] == 3
+    result = reader_bench.finish(batch)
+    for group in (result, result["by_type"]["image_only"]):
+        assert group["ask_image_calls"] == 1 and group["image_questions"] == 2
