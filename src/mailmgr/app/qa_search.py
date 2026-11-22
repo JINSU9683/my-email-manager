@@ -6,7 +6,14 @@ from typing import Any
 
 from mailmgr.app.qa_read import QaReader
 from mailmgr.core.ports.search import SearchPort
-from mailmgr.features.qa.ports import Candidate, RelatedThread, SearchOutcome
+from mailmgr.features.qa.ports import (
+    Candidate,
+    ChunkLocation,
+    MailText,
+    Passage,
+    RelatedThread,
+    SearchOutcome,
+)
 from mailmgr.features.search.domain.rules import clean_text
 from mailmgr.features.search.query import nearest_thread_ids
 from mailmgr.features.search.quotes import quote_blocks, quote_text
@@ -26,6 +33,7 @@ class QaSearch:
         people: Sequence[str] = (),
         in_attachments: bool = True,
         limit: int = 8,
+        evidence_chunks: int = 1,
         ready_wait: float = 15.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> SearchOutcome:
@@ -39,6 +47,7 @@ class QaSearch:
             mode="hybrid",
             rewrite=False,
             attachments=in_attachments,
+            evidence_chunks=evidence_chunks,
             ready_wait=ready_wait,
             check_cancel=check_cancel,
         )
@@ -72,12 +81,31 @@ class QaSearch:
         mail = self.read.mail_text(mid)
         if mail is None:
             return None
-        location = hit.get("location") or {}
+        matched = self._passage(mail, hit.get("location") or {})
+        if matched is None:
+            return None
+        other_chunks = tuple(
+            part for loc in hit.get("other_chunks", ()) if (part := self._passage(mail, loc)) is not None
+        )
+        return Candidate(
+            matched.row,
+            matched.owner_kind,
+            matched.part,
+            matched.attachment_id,
+            matched.blob_hash,
+            matched.text,
+            matched.file_name,
+            matched.location,
+            other_chunks=other_chunks,
+        )
+
+    def _passage(self, mail: MailText, location: dict[str, Any]) -> Passage | None:
+        mid = mail.row.mail_id
         if location.get("stale"):
             return None
         kind = location.get("owner_kind", "mail")
         part = location.get("part", "mail_body")
-        digest, aid = None, None
+        digest, aid, name = None, None, None
         if kind == "mail" and part == "quote":
             text = quote_text(quote_blocks(self.conn, mid).get(mid, ()))
         elif kind == "mail":
@@ -87,14 +115,17 @@ class QaSearch:
             ref = next((f for f in mail.files if f.blob_hash == digest), None)
             if ref is None:
                 return None
-            aid = ref.attachment_id
+            aid, name = ref.attachment_id, ref.name
             value = self.read.file_text(mid, digest)
             if not value:
                 return None
             text = clean_text(value)
-        start, end = location.get("start"), location.get("end")
+        start, end, chunk_id = location.get("start"), location.get("end"), location.get("id")
+        span = None
         if isinstance(start, int) and isinstance(end, int):
             text = text[start:end]
+            if isinstance(chunk_id, int):
+                span = ChunkLocation(chunk_id, start, end)
         if not text:
             return None
-        return Candidate(mail.row, kind, part, aid, digest, text)
+        return Passage(mail.row, kind, part, aid, digest, text, name, span, location.get("distance_rank"))

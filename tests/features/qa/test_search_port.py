@@ -116,3 +116,64 @@ def test_real_search_with_fake_model_reads_passages_and_rechecks_exclusion(qa_st
     assert all("예산" in c.text and c.part == "mail_body" for c in result.candidates)
     conn.execute("UPDATE triage_override SET state='excluded' WHERE mail_id=2")
     assert [c.row.mail_id for c in port.search("예산").candidates] == [1]
+
+
+def test_grader_chunks_match_first_then_cosine_distance_or_source_order(qa_store: Store) -> None:
+    import sqlite_vec
+
+    from mailmgr.core.embedding import EmbeddingNotReady
+    from mailmgr.features.search.query import SearchService
+
+    from ..search.conftest import FakeEmbedding, indexer, run_index
+
+    class Embedding(FakeEmbedding):
+        down = False
+
+        def encode_query(self, text: str) -> list[float]:
+            if self.down:
+                raise EmbeddingNotReady()
+            return [1.0, 0.0] + [0.0] * 1022
+
+    conn = qa_store.writer
+    add_mail(conn, 1)
+    for ordinal, key in enumerate(("a" * 64, "b" * 64)):
+        conn.execute(
+            "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method) VALUES (1,?,?,?,'file')",
+            (ordinal, f"file{ordinal}.pdf", key),
+        )
+        conn.execute(
+            "INSERT INTO attachment_text(blob_hash,status,text_md,extractor,extractor_version,created_at)"
+            " VALUES (?,'done',?,'text',1,'now')",
+            (key, "문서 전체 텍스트" if ordinal == 0 else "두 번째 첨부 내용"),
+        )
+    conn.execute("INSERT INTO body_image VALUES (1,0,?,'cid')", ("c" * 64,))
+    conn.execute(
+        "INSERT INTO image_text(blob_hash,status,text_md,description,created_at)"
+        " VALUES (?,'done','그림 속 합성 글자','그림 설명','now')",
+        ("c" * 64,),
+    )
+    fake = Embedding()
+    run_index(indexer(qa_store, fake)[0])
+    strength = {"a": 1.0, "c": 0.8, "1": 0.6, "b": 0.1}
+    for chunk_id, owner in conn.execute("SELECT id,owner_key FROM index_chunk"):
+        x = strength[owner[0]]
+        vector = sqlite_vec.serialize_float32([x, (1 - x * x) ** 0.5] + [0.0] * 1022)
+        conn.execute("UPDATE chunk_vec SET embedding=? WHERE chunk_id=?", (vector, chunk_id))
+
+    port = QaSearch(conn, SearchService(fake), QaReader(conn, qa_store.data_dir, qa_store.config))
+    (hit,) = port.search("문서", evidence_chunks=3).candidates
+    assert hit.text == "문서 전체 텍스트"
+    assert [c.part for c in hit.other_chunks] == ["image_text", "mail_body"]
+    assert hit.other_chunks[0].text == "그림 설명\n그림 속 합성 글자"
+    assert [c.distance_rank for c in hit.other_chunks] == [1, 2]
+
+    fake.down = True
+    result = port.search("문서", evidence_chunks=3)
+    assert result.keyword_only
+    (hit,) = result.candidates
+    assert hit.text == "문서 전체 텍스트"
+    assert [c.part for c in hit.other_chunks] == ["mail_body", "attachment_text"]
+    assert [c.distance_rank for c in hit.other_chunks] == [None, None]
+    (body_only,) = port.search("본문", evidence_chunks=3, in_attachments=False).candidates
+    assert body_only.part == "mail_body"
+    assert body_only.other_chunks == ()

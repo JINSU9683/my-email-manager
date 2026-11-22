@@ -165,6 +165,7 @@ class SearchService:
         rewrite: bool = True,
         rerank: bool = True,
         attachments: bool = True,
+        evidence_chunks: int = 1,
         ready_wait: float = 2.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
@@ -179,6 +180,7 @@ class SearchService:
                 rewrite=rewrite,
                 rerank=rerank,
                 attachments=attachments,
+                evidence_chunks=evidence_chunks,
                 check_cancel=check_cancel,
             )
 
@@ -194,6 +196,7 @@ class SearchService:
         rewrite: bool,
         rerank: bool,
         attachments: bool,
+        evidence_chunks: int,
         check_cancel: Callable[[], None] | None,
     ) -> dict[str, Any]:
         check = check_cancel or (lambda: None)
@@ -358,6 +361,12 @@ class SearchService:
             ]
         )
         offset = (page - 1) * self.tuning.page_size
+        query_vector = (
+            request.query_vectors.get(transformed.query)
+            if evidence_chunks > 1 and not semantic_unavailable
+            else None
+        )
+        vector = sqlite_vec.serialize_float32(query_vector) if query_vector is not None else None
         page_items = []
         for group in folded[offset : offset + self.tuning.page_size]:
             mid = int(str(group["mail_id"]))
@@ -366,6 +375,8 @@ class SearchService:
                 hit = request.item(mid, scores.get(mid, 0.0), transformed.query)
                 hit["keyword_rank"] = keyword_ranks.get(mid)
                 hit["semantic_rank"] = semantic_ranks.get(mid)
+                if evidence_chunks > 1:
+                    hit["other_chunks"] = request.other_chunks(mid, vector, evidence_chunks - 1, check)
                 return hit
 
             item = present(mid)
@@ -690,6 +701,57 @@ class _Request:
             )
         self.texts[mid], self.locations[mid] = text, location
         return text
+
+    def other_chunks(
+        self, mid: int, vector: bytes | None, limit: int, check_cancel: Callable[[], None]
+    ) -> list[dict[str, Any]]:
+        """같은 메일의 색인 조각만 주 질의 벡터로 정렬한다."""
+        location = self.locations.get(mid) or {}
+        rows = self.conn.execute(
+            "SELECT c.id,c.owner_kind,c.owner_key,c.part,c.start,c.end,"
+            " CASE WHEN :vector IS NOT NULL AND c.embed_model=:model AND v.embedding IS NOT NULL"
+            " THEN vec_distance_cosine(v.embedding,:vector) END AS distance"
+            " FROM index_chunk c LEFT JOIN chunk_vec v ON v.chunk_id=c.id"
+            " WHERE c.id!=:matched AND ((c.owner_kind='mail' AND c.owner_key=:owner)"
+            " OR (:attachments AND c.owner_kind IN ('attachment','image') AND c.owner_key IN"
+            " (SELECT blob_hash FROM attachment WHERE mail_id=:mid UNION"
+            " SELECT blob_hash FROM body_image WHERE mail_id=:mid)))"
+            " ORDER BY distance IS NULL,distance,CASE c.owner_kind WHEN 'mail' THEN 0"
+            " WHEN 'attachment' THEN 1 ELSE 2 END,c.part,c.id",
+            dict(
+                vector=vector,
+                model=self.s.embedding.model_name,
+                matched=location.get("id", -1),
+                owner=str(mid),
+                mid=mid,
+                attachments=self.attachments,
+            ),
+        )
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            check_cancel()
+            if (
+                "id" not in location
+                and row["owner_kind"] == "mail"
+                and row["start"] == 0
+                and row["part"] == location.get("part", "mail_body")
+            ):
+                # 위치 없는 맞은 조각은 원천 처음부터 보내므로 첫 구간을 반복하지 않는다.
+                continue
+            try:
+                self.chunk(row["id"])
+            except EmbeddingNotReady:
+                # 키워드 때는 토크나이저 준비를 기다리지 않고 어댑터에서 현재 원문을 자른다.
+                pass
+            except (StaleChunk, KeyError):
+                continue
+            chunk = dict(row)
+            distance = chunk.pop("distance")
+            chunk["distance_rank"] = len(result) + 1 if distance is not None else None
+            result.append(chunk)
+            if len(result) == limit:
+                break
+        return result
 
     def attachment_names(self, mid: int, query: str) -> list[str]:
         terms = self.s.tokenizer(query).casefold().split()

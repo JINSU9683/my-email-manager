@@ -68,7 +68,7 @@ def test_uses_first_recorded_semantic_search_and_defaults_when_missing(tmp_path)
             ),
         ),
     ):
-        deps = setup({"candidates": []})
+        deps = setup({"quotes": []})
         result = evidence_bench.find_question(
             question(qid).turns[0], deps, Budget(), lambda: None, replay=conditions.get(qid)
         )
@@ -101,7 +101,7 @@ def test_condition_values_are_left_as_recorded_when_searched_is_missing(tmp_path
         encoding="utf-8",
     )
     replay = evidence_bench.load_conditions([report])["a"]
-    deps = setup({"candidates": []})
+    deps = setup({"quotes": []})
     evidence_bench.find_question(question().turns[0], deps, Budget(), lambda: None, replay=replay)
     query, kwargs = deps.search.calls[0]
     assert query == first["query"]
@@ -114,22 +114,22 @@ def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
     candidates = tuple(Candidate(row(i), "mail", "mail_body", None, None, BODY) for i in (2, 1, 1))
     unrelated = SearchOutcome(candidates[:1], False)
     ranked = SearchOutcome(candidates, False)
-    match = dict(n=2, relevant=True, quotes=["납품은 11월 20일로 확정되었습니다."])
-    rejected = dict(n=2, relevant=True, quotes=["합성 거부 인용"])
+    match = dict(source=2, quote="납품은 11월 20일로 확정되었습니다.")
+    rejected = dict(source=2, quote="합성 거부 인용")
     partial = {"verdict": "partial", "reason": "합성 판정"}
     sufficient = {"verdict": "sufficient", "reason": "합성 판정"}
     fixtures = iter(
         [
-            setup({"candidates": []}, outcomes=[unrelated]),
-            setup({"candidates": [dict(n=2, relevant=False, quotes=[])]}, outcomes=[ranked]),
-            setup({"candidates": [rejected]}, outcomes=[ranked]),
+            setup({"quotes": []}, outcomes=[unrelated]),
+            setup({"quotes": []}, outcomes=[ranked]),
+            setup({"quotes": [rejected]}, outcomes=[ranked]),
             setup(
-                dict(candidates=[], new_query="합성 고친 질의"),
-                {"candidates": [match]},
+                dict(quotes=[], new_query="합성 고친 질의"),
+                {"quotes": [match]},
                 outcomes=[unrelated, ranked],
                 per_call=TokenUsage(42, 3, 7),
             ),
-            setup({"candidates": [match]}, outcomes=[ranked]),
+            setup({"quotes": [match]}, outcomes=[ranked]),
         ]
     )
     questions = [question(str(i), kind="other" if i == 4 else "body") for i in range(5)]
@@ -213,7 +213,7 @@ def test_resume_rejects_changed_search_conditions_or_explore_mode(tmp_path):
     questions = [question()]
     kwargs = dict(repeat=1, report=report)
     evidence_bench.answer_all(
-        questions, lambda task: task(setup({"candidates": []}), Budget(), lambda: None), **kwargs
+        questions, lambda task: task(setup({"quotes": []}), Budget(), lambda: None), **kwargs
     )
     with pytest.raises(ValueError, match="현재 실행"):
         evidence_bench.answer_all(questions, lambda _: {}, with_explore=True, resume=True, **kwargs)
@@ -242,7 +242,7 @@ def test_optional_reader_fallback_supplies_final_evidence_and_stays_in_nested_hi
     from features.qa.fakes import tool
 
     deps = setup(
-        {"candidates": []},
+        {"quotes": []},
         tool("sh", command="cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[dict(source=2, quote=BODY)], note=""),
         outcomes=[SearchOutcome((), False)],
@@ -264,7 +264,7 @@ def test_malformed_grade_is_a_stage_not_a_run_failure(tmp_path):
     report = tmp_path / "bench.jsonl"
     ranked = SearchOutcome((Candidate(row(1), "mail", "mail_body", None, None, BODY),), False)
     deps = setup(
-        LlmResult('{"candidates": [{"n": 1, "relevant": true, "quotes": ["잘린', 1, "fake", "fake"),
+        LlmResult('{"quotes": [{"source": 1, "quote": "잘린', 1, "fake", "fake"),
         outcomes=[ranked],
     )
 
@@ -280,3 +280,53 @@ def test_malformed_grade_is_a_stage_not_a_run_failure(tmp_path):
     assert saved["failure_stage"] == "grade_invalid"
     assert next(e for e in saved["history"] if "grade" in e)["error"] == "invalid_grade"
     assert evidence_bench.finish(batch)["grade_invalid"] == 1
+
+
+def test_answer_chunk_sent_and_gold_candidate_kept_by_any_source():
+    from mailmgr.features.qa.ports import Passage
+
+    gold = Candidate(row(1), "mail", "mail_body", None, None, "문서에 자세한 내용을 적었습니다.")
+    answer = Passage(row(1), "image", "image_text", None, "image", BODY)
+    non_gold = Candidate(row(2), "mail", "mail_body", None, None, BODY)
+
+    def run(candidate, quotes):
+        deps = setup({"quotes": quotes}, outcomes=[SearchOutcome((candidate, non_gold), False)])
+        return evidence_bench.find_question(question().turns[0], deps, Budget(), lambda: None)
+
+    missing = run(gold, [{"source": 2, "quote": BODY}])
+    assert missing["gold_sent_candidates"] == 1 and missing["gold_sent_chunks"] == 1
+    assert missing["gold_relevant"] == 0 and missing["gold_answer_sent"] is False
+    missing["verdict"] = "none"
+    evidence_bench._classify(missing)
+    assert missing["failure_stage"] == "answer_not_sent"
+
+    kept = run(
+        Candidate(gold.row, gold.owner_kind, gold.part, None, None, gold.text, other_chunks=(answer,)),
+        [{"source": 2, "quote": BODY}, {"source": 2, "quote": BODY}],
+    )
+    assert kept["gold_sent_chunks"] == 2
+    assert kept["gold_relevant"] == 1 and kept["gold_answer_sent"] is True
+
+
+def test_rejudge_reads_pre_report_grader_history(tmp_path):
+    path = tmp_path / "legacy.jsonl"
+    batch = evidence_bench.answer_all(
+        [question()],
+        lambda task: task(setup({"quotes": [{"source": 1, "quote": BODY}]}), Budget(), lambda: None),
+        repeat=1,
+        report=path,
+    )
+    row_data = batch.rows["a"]
+    for key in ("gold_sent_candidates", "gold_sent_chunks", "gold_answer_sent"):
+        row_data.pop(key)
+    row_data["history"] = [
+        dict(search=1, candidates=[dict(rank=1, mail_id=1, text=BODY, sent_chars=len(BODY))]),
+        dict(register=dict(n=1, relevant=True, registered=1, reason=None)),
+        dict(end="found"),
+    ]
+    path.write_text(json.dumps(row_data, ensure_ascii=False) + "\n", encoding="utf-8")
+    out, metrics = evidence_bench.rejudge_report(
+        path, reader_bench.ReaderJudges(lambda *_: reader_bench.ReaderJudgement("sufficient", "합성 판정"))
+    )
+    assert report_rows(out)[0]["history"] == row_data["history"]
+    assert metrics["gold_kept_rate"] == 1 and metrics["gold_answer_sent_rate"] is None

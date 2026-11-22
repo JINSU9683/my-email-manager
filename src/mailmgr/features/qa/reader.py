@@ -25,6 +25,7 @@ from mailmgr.features.qa.domain.vshell import (
     signature,
 )
 from mailmgr.features.qa.ports import AttachmentMatches, Candidate, Deps, EvidenceResult, MailRow
+from mailmgr.features.qa.report import SOURCE_LABELS, register_passage, source_prefix
 from mailmgr.features.qa.shell_tree import MailShellTree
 from mailmgr.features.qa.thread_view import day
 from mailmgr.features.qa.versions import file_header, register_version, version_text
@@ -39,13 +40,6 @@ REPORT_ONLY = (
 )
 PAGE_CHARS = 6000
 _REPORT_QUOTE_LIMIT = 24
-_SOURCE_LABELS = {
-    "mail_header": "머리글",
-    "mail_body": "본문",
-    "quote": "인용부",
-    "attachment_text": "첨부 글",
-    "image_text": "이미지 글",
-}
 _GREP_REPORT = (
     "원천 번호가 있는 덩어리에 답과 대상이 보이면 바로 report하세요. 문맥은 head·sed -n으로 확인하세요."
 )
@@ -457,7 +451,7 @@ def explore(
             n = len(sources) + 1
             prefix = location if first.numbered and first.path else ""
             if original is not None:
-                prefix = f"[원천 {n}] ({_SOURCE_LABELS[original.part]}) {location}"
+                prefix = source_prefix(n, original.part, location)
             room = PAGE_CHARS - size - len(separator) - len(prefix)
             if room < 0 or (text and room == 0):
                 break
@@ -624,20 +618,11 @@ def explore(
             matched = matched_excerpt(original.text, quote)
             if matched is not None and (known := previous.get(compact_excerpt(matched))) is not None:
                 return dict(entry, registered=known, duplicate=True)
-        n = ledger.add_passage(
-            original.row.mail_id,
-            original.text,
-            quote,
-            header=headers[source],
-            owner_kind=original.owner_kind,
-            part=original.part,
-            attachment_id=original.attachment_id,
-            blob_hash=original.blob_hash,
-        )
+        n = register_passage(ledger, original, quote, headers[source])
         if n is None:
             reason = f"원천 {source}에 그 글이 없습니다."
             if not retry and (alternate := _alternate_quote_source(sources, source, quote, check_cancel)):
-                label = _SOURCE_LABELS[sources[alternate].part]
+                label = SOURCE_LABELS[sources[alternate].part]
                 reason += f" 같은 메일에서 그 글이 있는 {label}은 원천 {alternate}입니다."
             return dict(entry, reason=reason)
         accepted.setdefault(source, {}).setdefault(compact_excerpt(ledger.get(n).text), n)

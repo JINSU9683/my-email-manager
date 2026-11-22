@@ -933,7 +933,7 @@ def test_eval_api_completes_and_restores_last_result(eval_store):
     unknown = tool("submit_answer", answer="", not_found=[])
     runner = QaRunner(
         eval_store.data_dir,
-        lambda _: setup(unknown, {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}, unknown),
+        lambda _: setup(unknown, {"quotes": [{"source": 1, "quote": BODY}]}, unknown),
         config=eval_store.config,
     )
 

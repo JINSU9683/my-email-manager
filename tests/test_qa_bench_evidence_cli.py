@@ -15,7 +15,7 @@ def test_bench_evidence_repeats_and_rejudges_without_exposing_report_text(tmp_pa
     monkeypatch.setenv("MAILMGR_CONFIG_DIR", str(config))
     store = open_store(data, config)
     events = []
-    grade = dict(candidates=[dict(n=1, relevant=True, quotes=[BODY])])
+    grade = dict(quotes=[dict(source=1, quote=BODY)])
 
     def deps_factory(_):
         events.append("find")

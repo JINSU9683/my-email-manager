@@ -775,6 +775,7 @@ def _print_evidence_bench(result: dict[str, Any]) -> None:
         ("sufficient_or_partial_rate", "충분 또는 일부"),
         ("first_round_hit_rate", "첫 검색에 정답 메일"),
         ("any_round_hit_rate", "전체 검색에 정답 메일"),
+        ("gold_answer_sent_rate", "보낸 정답 메일 조각에 핵심 문자열 포함"),
         ("gold_kept_rate", "정답 후보 유지"),
         ("overlap_rate", "최종 근거에 정답 메일"),
         ("retry_rate", "다시 검색"),
@@ -784,6 +785,8 @@ def _print_evidence_bench(result: dict[str, Any]) -> None:
     counts = (
         ("questions", "문항"),
         ("gold_candidates", "정답 후보"),
+        ("gold_sent_candidates", "조각을 보낸 정답 후보"),
+        ("gold_sent_chunks", "보낸 정답 후보 조각"),
         ("gold_relevant", "유지한 정답 후보"),
         ("gold_registered", "정답 근거 등록"),
         ("rejected_quotes", "인용 거부"),
@@ -802,6 +805,7 @@ def _print_evidence_bench(result: dict[str, Any]) -> None:
     failure_counts = (
         ("grade_invalid", "채점 형식 실패"),
         ("search_miss", "검색이 못 가져옴"),
+        ("answer_not_sent", "보낸 정답 후보 조각에 핵심 문자열이 빠짐"),
         ("grader_dropped", "채점이 버림"),
         ("quote_rejected", "인용 거부"),
         ("insufficient", "남겼지만 답에 모자람"),

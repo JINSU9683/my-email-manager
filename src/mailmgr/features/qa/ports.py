@@ -100,13 +100,28 @@ class AttachmentMatches:
 
 
 @dataclass(frozen=True)
-class Candidate:
+class ChunkLocation:
+    chunk_id: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Passage:
     row: MailRow
     owner_kind: str
     part: str
     attachment_id: int | None
     blob_hash: str | None
     text: str
+    file_name: str | None = None
+    location: ChunkLocation | None = None
+    distance_rank: int | None = None
+
+
+@dataclass(frozen=True)
+class Candidate(Passage):
+    other_chunks: tuple[Passage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -283,6 +298,7 @@ class QaSearchPort(Protocol):
         people: Sequence[str] = (),
         in_attachments: bool = True,
         limit: int = 8,
+        evidence_chunks: int = 1,
         ready_wait: float = 15.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> SearchOutcome: ...

@@ -9,12 +9,20 @@ from typing import Any, TypedDict
 from mailmgr.features.qa import evaluation, reader_bench
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.evaluation_text import normalize
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.graph import ObservedLlm
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import error_code
 
-FAILURE_STAGES = ("grade_invalid", "search_miss", "grader_dropped", "quote_rejected", "insufficient")
+FAILURE_STAGES = (
+    "grade_invalid",
+    "search_miss",
+    "answer_not_sent",
+    "grader_dropped",
+    "quote_rejected",
+    "insufficient",
+)
 
 
 class SearchConditions(TypedDict):
@@ -97,12 +105,18 @@ def _search_for(turn: evaluation.QuestionTurn, replay: ReplayedConditions | None
     return replay if replay is not None else ReplayedConditions("default", _conditions(turn.question, {}))
 
 
-def _stage_counts(history: Sequence[Mapping[str, Any]], gold: set[int]) -> dict[str, Any]:
+def _stage_counts(
+    history: Sequence[Mapping[str, Any]], gold: set[int], must_contain: Sequence[str] = ()
+) -> dict[str, Any]:
     gold_ranks: set[int] = set()
     retained: set[int] = set()
     first_round_hit = False
     first_gold_rank = None
     rounds = gold_candidates = gold_relevant = rejected_quotes = gold_rejected = 0
+    gold_sent_candidates = gold_sent_chunks = 0
+    found_terms: set[str] = set()
+    terms = {term for text in must_contain if (term := normalize(text))}
+    graded = False
     registered: set[int] = set()
     strategies: list[str] = []
     for event in history:
@@ -111,13 +125,27 @@ def _stage_counts(history: Sequence[Mapping[str, Any]], gold: set[int]) -> dict[
             gold_ranks = {c["rank"] for c in event["candidates"] if c["mail_id"] in gold}
             retained.clear()
             gold_candidates += len(gold_ranks)
+            for candidate in event["candidates"]:
+                if candidate["rank"] not in gold_ranks:
+                    continue
+                sent = [
+                    chunk["text"] for chunk in candidate.get("chunks", [candidate]) if chunk.get("sent_chars")
+                ]
+                gold_sent_candidates += bool(sent)
+                gold_sent_chunks += len(sent)
+                for text in sent:
+                    normalized = normalize(text)
+                    found_terms.update(term for term in terms - found_terms if term in normalized)
             if gold_ranks and first_gold_rank is None:
                 first_gold_rank = min(gold_ranks)
                 first_round_hit = rounds == 1
+        if "grade" in event:
+            graded = True
         if "register" in event:
             item = event["register"]
             rank = item["n"]
-            if rank in gold_ranks and item["relevant"] and rank not in retained:
+            quoted = item.get("relevant", item.get("source") is not None)
+            if rank in gold_ranks and quoted and rank not in retained:
                 retained.add(rank)
                 gold_relevant += 1
             if item["reason"] == "quote_mismatch":
@@ -133,6 +161,9 @@ def _stage_counts(history: Sequence[Mapping[str, Any]], gold: set[int]) -> dict[
         any_round_hit=first_gold_rank is not None,
         first_gold_rank=first_gold_rank,
         gold_candidates=gold_candidates,
+        gold_sent_candidates=gold_sent_candidates,
+        gold_sent_chunks=gold_sent_chunks,
+        gold_answer_sent=terms <= found_terms if terms and graded and gold_candidates else None,
         gold_relevant=gold_relevant,
         gold_registered=len(registered),
         rejected_quotes=rejected_quotes,
@@ -151,6 +182,8 @@ def _classify(row: dict[str, Any]) -> None:
             stage = "grade_invalid"
         elif not row["any_round_hit"]:
             stage = "search_miss"
+        elif row.get("gold_answer_sent") is False:
+            stage = "answer_not_sent"
         elif not row["gold_relevant"]:
             stage = "grader_dropped"
         elif not row["gold_registered"] and row["gold_rejected_quotes"]:
@@ -221,7 +254,7 @@ def find_question(
         row.update(
             verdict="failed", failed=True, error=error_code(exc), history=getattr(exc, "evidence_history", [])
         )
-    row.update(_stage_counts(row["history"], set(turn.answer_mail_ids)))
+    row.update(_stage_counts(row["history"], set(turn.answer_mail_ids), turn.must_contain or ()))
     _classify(row)
     return dict(row, llm_calls=observed.calls, tokens=(observed.usage() - baseline).as_dict())
 
@@ -281,6 +314,7 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     gold_candidates = sum(r["gold_candidates"] for r in known)
     gold_ranks = [r["first_gold_rank"] for r in known if r["first_gold_rank"] is not None]
     searched = [r for r in rows if r["search_rounds"]]
+    answer_sent = [r["gold_answer_sent"] for r in known if r.get("gold_answer_sent") is not None]
     quality = reader_bench.quality_rates(rows)
     quality["overlap_rate"] = sum(r["overlap"] for r in completed) / len(completed) if completed else None
     return dict(
@@ -289,6 +323,9 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         any_round_hit_rate=sum(r["any_round_hit"] for r in known) / len(known) if known else None,
         avg_first_gold_rank=sum(gold_ranks) / len(gold_ranks) if gold_ranks else None,
         gold_candidates=gold_candidates,
+        gold_sent_candidates=sum(r.get("gold_sent_candidates", 0) for r in known),
+        gold_sent_chunks=sum(r.get("gold_sent_chunks", 0) for r in known),
+        gold_answer_sent_rate=sum(answer_sent) / len(answer_sent) if answer_sent else None,
         gold_relevant=sum(r["gold_relevant"] for r in known),
         gold_kept_rate=sum(r["gold_relevant"] for r in known) / gold_candidates if gold_candidates else None,
         gold_registered=sum(r["gold_registered"] for r in known),

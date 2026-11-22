@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from mailmgr.features.qa.domain.ledger import Ledger
-from mailmgr.features.qa.ports import Candidate, FileVersion, QaReadPort
+from mailmgr.features.qa.ports import FileVersion, Passage, QaReadPort
 
 
 def version_text(version: FileVersion | None) -> str:
@@ -24,10 +24,7 @@ class VersionNote:
     latest_first: int | None
 
     def short(self) -> str:
-        text = version_text(self.version)
-        if not self.version.is_latest:
-            text += f"; 최신판은 {_name(self.latest.name)}" if self.latest else "; 최신판 조회 불가"
-        return text
+        return _short_version(self.version, self.latest)
 
     def note(self) -> str:
         v = self.version
@@ -43,12 +40,25 @@ class VersionNote:
         return f"이 파일은 판 {v.ordinal}/{v.total}이다. {detail}"
 
 
-def register_version(read: QaReadPort, ledger: Ledger, digest: str, *, tool: str) -> VersionNote | None:
+def _short_version(version: FileVersion, latest: FileVersion | None) -> str:
+    text = version_text(version)
+    if not version.is_latest:
+        text += f"; 최신판은 {_name(latest.name)}" if latest else "; 최신판 조회 불가"
+    return text
+
+
+def _version_pair(read: QaReadPort, digest: str) -> tuple[FileVersion | None, FileVersion | None]:
     versions = read.file_versions(digest)
-    version = next((v for v in versions if v.blob_hash == digest), None)
+    return (
+        next((v for v in versions if v.blob_hash == digest), None),
+        next((v for v in versions if v.is_latest), None),
+    )
+
+
+def register_version(read: QaReadPort, ledger: Ledger, digest: str, *, tool: str) -> VersionNote | None:
+    version, latest = _version_pair(read, digest)
     if version is None:
         return None
-    latest = next((v for v in versions if v.is_latest), None)
     shown = [version] + ([latest] if latest is not None and latest != version else [])
     # 이 조회가 센 메일은 각 판의 처음 실린 메일이다. 전체 재첨부 수를 추정하지 않는다.
     first_ids = list(dict.fromkeys(v.first.mail_id for v in shown))
@@ -104,8 +114,23 @@ def file_header(name: str | None, note: VersionNote | None) -> dict[str, object]
     return result
 
 
+def _attachment_name(candidate: Passage, read: QaReadPort) -> str | None:
+    if candidate.file_name:
+        return candidate.file_name
+    mail = read.mail_text(candidate.row.mail_id)
+    return next((f.name for f in mail.files if f.blob_hash == candidate.blob_hash), None) if mail else None
+
+
+def attachment_preview(candidate: Passage, read: QaReadPort) -> str:
+    name = str(file_header(_attachment_name(candidate, read), None)["file"])
+    if candidate.blob_hash is None:
+        return name
+    version, latest = _version_pair(read, candidate.blob_hash)
+    return name + _short_version(version, latest) if version is not None else name
+
+
 def attachment_header(
-    candidate: Candidate,
+    candidate: Passage,
     header: dict[str, object],
     read: QaReadPort,
     ledger: Ledger,

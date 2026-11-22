@@ -19,10 +19,10 @@ from ..search.test_thread_index import add_card
 from .fakes import BODY, LOCAL_DISABLED, local_deps, setup, tool
 
 GOOD = {
-    "candidates": [{"n": 1, "relevant": True, "quotes": ["납품은 11월 20일로 확정되었습니다."]}],
+    "quotes": [{"source": 1, "quote": "납품은 11월 20일로 확정되었습니다."}],
     "new_query": "",
 }
-EMPTY = {"candidates": [], "new_query": "납품 일정"}
+EMPTY = {"quotes": [], "new_query": "납품 일정"}
 
 
 def find(deps, ledger=None, **kwargs):
@@ -43,7 +43,7 @@ def test_relevant_candidates_become_evidence():
     assert ledger.research_used == 0
     query, args = deps.search.calls[0]
     assert query == "납품일?" and args["limit"] == 8 and args["ready_wait"] == 15
-    assert args["variants"] == ("납기",)
+    assert args["variants"] == ("납기",) and args["evidence_chunks"] == 3
     assert [c[0] for c in deps.llm.calls] == ["qa_evidence"]
 
 
@@ -70,7 +70,7 @@ def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
 
 
 def test_quote_not_in_passage_dropped_and_candidate_irrelevant():
-    bad = {"candidates": [{"n": 1, "relevant": True, "quotes": ["납품은 11월 21일로 확정되었습니다."]}]}
+    bad = {"quotes": [{"source": 1, "quote": "납품은 11월 21일로 확정되었습니다."}]}
     deps, ledger = setup(bad), Ledger()
     ledger.research_used = 2
     assert find(deps, ledger).evidence == () and ledger.numbers == frozenset()
@@ -127,8 +127,8 @@ def test_images_of_relevant_mails_max_three():
 @pytest.mark.parametrize(
     "response",
     [
-        LlmResult("깨짐", 1, "fake", "fake"),
-        {"candidates": "잘못됨"},
+        LlmResult('{"quotes":[{"source":1,"quote":"잘린', 1, "fake", "fake"),
+        {"quotes": "잘못됨"},
         LlmResult("", 1, "fake", "fake", status="failed"),
     ],
 )
@@ -162,7 +162,7 @@ def test_cancel_between_steps():
 
 
 def test_malformed_candidate_does_not_spend_research():
-    deps = setup({"candidates": [{"n": 1, "relevant": "true", "quotes": []}], "new_query": "다른 검색"})
+    deps = setup({"quotes": [{"source": True, "quote": "잘못된 원천 번호"}], "new_query": "다른 검색"})
     ledger = Ledger()
     assert find(deps, ledger).evidence == ()
     assert ledger.research_used == 0
@@ -171,7 +171,7 @@ def test_malformed_candidate_does_not_spend_research():
 def test_long_passages_fit_grader_context():
     original = setup().search.outcomes[0].candidates[0]
     outcome = SearchOutcome(tuple(replace(original, text=BODY * 1000) for _ in range(8)), False)
-    deps = setup({"candidates": []}, outcomes=[outcome], input_chars=4000)
+    deps = setup({"quotes": []}, outcomes=[outcome], input_chars=4000)
     ledger = Ledger()
     ledger.research_used = 2
     find(deps, ledger)
@@ -181,7 +181,7 @@ def test_long_passages_fit_grader_context():
 def test_json_escaping_is_included_in_context_budget():
     original = setup().search.outcomes[0].candidates[0]
     outcome = SearchOutcome(tuple(replace(original, text='"\\\n' * 10000) for _ in range(8)), False)
-    deps = setup({"candidates": []}, outcomes=[outcome], input_chars=4000)
+    deps = setup({"quotes": []}, outcomes=[outcome], input_chars=4000)
     ledger = Ledger()
     ledger.research_used = 2
     find(deps, ledger)
@@ -224,6 +224,7 @@ def test_direct_returns_all_eight_chunks_and_images_without_grading():
     assert executor.steps[0]["mode"] == "direct"
     assert not deps.llm.calls
     assert len(deps.search.calls) == 1 and ledger.research_used == 0
+    assert deps.search.calls[0][1]["evidence_chunks"] == 1
 
 
 def test_direct_relaxes_filters_at_most_once():
@@ -276,20 +277,13 @@ def test_evidence_history_records_candidate_trimming_quotes_and_search_strategie
     first = Candidate(row(1), "attachment", "attachment_text", 2, "synthetic-hash", BODY * 200)
     rest = tuple(Candidate(row(n), "mail", "mail_body", None, None, BODY) for n in range(2, 10))
     bad_quote = "원문에 없는 합성 인용"
-    grade = {
-        "candidates": [
-            {"n": 1, "relevant": True, "quotes": [bad_quote]},
-            {"n": 2, "relevant": False, "quotes": []},
-        ],
-        "new_query": "납품 일정",
-    }
+    grade = {"quotes": [{"source": 1, "quote": bad_quote}], "new_query": "납품 일정"}
     deps = setup(grade, EMPTY, GOOD, outcomes=[SearchOutcome((first, *rest), False)] * 3, input_chars=4700)
     result = find(deps, date_to="2026-11-20", history=True)
     history = result.history
     assert [next(iter(event)) for event in history] == [
         "search",
         "grade",
-        "register",
         "register",
         "strategy",
         "search",
@@ -310,22 +304,13 @@ def test_evidence_history_records_candidate_trimming_quotes_and_search_strategie
     assert first_round["conditions"]["date_to"] == second_round["conditions"]["date_to"] == "2026-11-20"
     assert third_round["conditions"]["date_to"] is None
     assert [c["rank"] for c in first_round["candidates"]] == list(range(1, 9))
-    candidate = first_round["candidates"][0]
+    (chunk,) = first_round["candidates"][0]["chunks"]
     model_input = deps.llm.calls[0][1][0].text
-    prompt_candidate = json.loads(model_input.split("\n", 1)[1])["candidates"][0]
-    assert candidate == dict(
-        rank=1,
-        mail_id=1,
-        owner_kind="attachment",
-        part="attachment_text",
-        attachment_id=2,
-        blob_hash="synthetic-hash",
-        text_chars=len(first.text),
-        sent_chars=len(prompt_candidate["text"]),
-        text=prompt_candidate["text"],
-        header=prompt_candidate["header"],
-    )
-    assert 0 < candidate["sent_chars"] < candidate["text_chars"]
+    prompt_source = json.loads(model_input.split("\n", 1)[1])["candidates"][0]["sources"][0]
+    assert prompt_source.endswith(chunk["text"])
+    assert chunk["source"] == 1 and chunk["selected_by"] == "match"
+    assert chunk["part"] == "attachment_text" and chunk["attachment_id"] == 2
+    assert 0 < chunk["sent_chars"] < chunk["text_chars"] == len(first.text)
     assert history[1] == dict(
         grade=1,
         input=model_input,
@@ -334,24 +319,16 @@ def test_evidence_history_records_candidate_trimming_quotes_and_search_strategie
         output=json.dumps(grade, ensure_ascii=False),
         error=None,
         tokens=dict(input=0, cached_input=0, output=0),
-        candidates=[dict(n=1, relevant=True, quote_count=1), dict(n=2, relevant=False, quote_count=0)],
+        note="",
         new_query="납품 일정",
     )
     assert history[2]["register"] == dict(
+        source=1,
         n=1,
         mail_id=1,
-        relevant=True,
         quote=bad_quote,
         registered=None,
         reason="quote_mismatch",
-    )
-    assert history[3]["register"] == dict(
-        n=2,
-        mail_id=2,
-        relevant=False,
-        quote=None,
-        registered=None,
-        reason="irrelevant",
     )
     assert [event for event in history if "strategy" in event] == [
         dict(strategy="rewrite", new_query="납품 일정"),
@@ -376,7 +353,7 @@ def test_history_records_invalid_grader_output_and_cost():
 @pytest.mark.parametrize("mode", ["grader", "direct"])
 @pytest.mark.parametrize("allow", [False, True])
 def test_evidence_history_marks_or_runs_reader_fallback(mode, allow):
-    replies = ([{"candidates": []}] if mode == "grader" else []) + [tool("report", quotes=[], note="")]
+    replies = ([{"quotes": []}] if mode == "grader" else []) + [tool("report", quotes=[], note="")]
     deps = setup(*replies, outcomes=[SearchOutcome((), False)])
     result = find(deps, evidence_mode=mode, history=True, explore_fallback=allow)
     assert result.history[-3]["strategy"] == "explore"
@@ -407,21 +384,21 @@ def test_history_records_attachment_versions_and_images_when_they_are_registered
     result = find(deps, history=True)
     assert [next(iter(event)) for event in result.history] == [
         "search",
-        "versions",
         "grade",
+        "versions",
         "register",
         "images",
         "end",
     ]
     assert result.history[0]["keyword_only"] is True
-    (version,) = result.history[1]["versions"]
+    (version,) = result.history[2]["versions"]
     assert version["number"] == result.evidence[0]
     assert version["conditions"]["files"][0]["ordinal"] == 2
     (image,) = result.history[-2]["images"]
     assert image["number"] == result.images[0] and image["description"] == "합성 그림 설명"
 
 
-def test_up_to_five_quotes_per_candidate_are_registered():
+def test_up_to_five_quotes_per_source_are_registered():
     quotes = [
         "납품은 11월 20일로",
         "11월 20일로 확정",
@@ -430,10 +407,102 @@ def test_up_to_five_quotes_per_candidate_are_registered():
         "확정되었습니다. 검수는",
         "납품은 11월 20일로 확정되었습니다.",
     ]
-    deps, ledger = (
-        setup({"candidates": [{"n": 1, "relevant": True, "quotes": quotes}], "new_query": ""}),
-        Ledger(),
+    from mailmgr.features.qa.ports import Passage
+
+    hit = setup().search.outcomes[0].candidates[0]
+    other = Passage(hit.row, "mail", "quote", None, None, BODY)
+    report = [{"source": source, "quote": quote} for source in (1, 2) for quote in quotes]
+    deps = setup({"quotes": report}, outcomes=[SearchOutcome((replace(hit, other_chunks=(other,)),), False)])
+    ledger = Ledger()
+    result = find(deps, ledger, history=True)
+    assert [ledger.get(n).text for n in result.evidence] == quotes[:5] * 2
+    assert [ledger.get(n).part for n in result.evidence] == ["mail_body"] * 5 + ["quote"] * 5
+    assert [
+        r["source"] for e in result.history if (r := e.get("register")) and r["reason"] == "quote_limit"
+    ] == [1, 2]
+
+
+def test_grader_reports_numbered_sources_with_verbatim_table_and_source_rejections():
+    from mailmgr.features.qa.ports import Passage
+
+    hit = setup().search.outcomes[0].candidates[0]
+    table = "| 항목 | 상태 |\n| --- | --- |\n| 납품일 | 확정 |"
+    image_text = "그림에 명시된 승인 번호는 사십이입니다."
+    hit = replace(
+        hit,
+        other_chunks=(
+            Passage(hit.row, "attachment", "scan_text", 3, "pdf", table, file_name="표.pdf"),
+            Passage(hit.row, "image", "image_text", 4, "image", image_text, file_name="결재.png"),
+            Passage(hit.row, "mail", "quote", None, None, "한도를 넘은 조각입니다."),
+        ),
     )
-    result = find(deps, ledger)
-    assert evidence.MAX_QUOTES == 5
-    assert [ledger.get(n).text for n in result.evidence] == quotes[:5]
+    deps = setup(
+        {
+            "quotes": [
+                {"source": 1, "quote": image_text},
+                {"source": 2, "quote": "| 납품일 | 확정 |"},
+                {"source": 3, "quote": image_text},
+                {"source": 4, "quote": "한도를 넘은 조각입니다."},
+            ],
+            "note": "채점 기록에만 남길 메모",
+        },
+        outcomes=[SearchOutcome((hit,), False)],
+    )
+    ledger = Ledger()
+    result = find(deps, ledger, history=True)
+    assert result.note == ""
+    assert [ledger.get(n).part for n in result.evidence] == ["scan_text", "image_text"]
+    assert ledger.get(result.evidence[0]).table_header == "| 항목 | 상태 |"
+    assert ledger.get(result.evidence[1]).header["file"] == "결재.png"
+    message = deps.llm.calls[0][1][0].text
+    sources = json.loads(message.split("\n", 1)[1])["candidates"][0]["sources"]
+    assert sources == [
+        f"[원천 1] (본문) 메일 1: {BODY}",
+        f"[원천 2] (첨부 글) 메일 1 · 표.pdf: {table}",
+        f"[원천 3] (이미지 글) 메일 1 · 결재.png: {image_text}",
+    ]
+    assert result.history[1]["note"] == "채점 기록에만 남길 메모"
+    assert [(r["source"], r["reason"]) for e in result.history if (r := e.get("register"))] == [
+        (1, "quote_mismatch"),
+        (2, None),
+        (3, None),
+        (4, "unknown_source"),
+    ]
+
+
+def test_grader_splits_escaped_input_budget_per_chunk():
+    from mailmgr.features.qa.ports import Passage
+
+    original = setup().search.outcomes[0].candidates[0]
+    text = '"\\\n' * 10000
+    hit = replace(
+        original,
+        text=text,
+        other_chunks=(Passage(original.row, "mail", "quote", None, None, text),) * 2,
+    )
+    deps = setup({"quotes": []}, outcomes=[SearchOutcome((hit,) * 8, False)], input_chars=5000)
+    ledger = Ledger()
+    ledger.research_used = 2
+    result = find(deps, ledger, history=True)
+    sent = [s["sent_chars"] for c in result.history[0]["candidates"] for s in c["chunks"]]
+    assert len(sent) == 24 and 0 < min(sent) == max(sent) < len(text)
+    assert len(deps.llm.calls[0][1][0].text) + 700 <= 5000
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ({"quotes": []}, LlmResult('{"quotes":[{"source":1,"quote":"잘린', 1, "fake", "fake")),
+)
+def test_unquoted_attachment_adds_no_version_evidence(reply):
+    from mailmgr.features.qa.ports import Candidate, FileVersion
+
+    deps, ledger = setup(reply), Ledger()
+    ledger.research_used = 2
+    mail = deps.read.mails[1]
+    candidate = Candidate(mail.row, "attachment", "attachment_text", 9, "file-hash", BODY)
+    deps.search.outcomes = [SearchOutcome((candidate,), False)]
+    deps.read.mails[1] = replace(mail, files=(FileRef("file-hash", 9, "합성.pdf", "document", True, None),))
+    deps.read.versions["file-hash"] = (FileVersion("file-hash", "합성.pdf", 1, 1, True, mail.row),)
+
+    assert find(deps, ledger).evidence == ()
+    assert ledger.numbers == frozenset()
