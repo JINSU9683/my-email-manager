@@ -14,7 +14,7 @@ from mailmgr.features.qa.graph import ObservedLlm
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import error_code
 
-FAILURE_STAGES = ("search_miss", "grader_dropped", "quote_rejected", "insufficient")
+FAILURE_STAGES = ("grade_invalid", "search_miss", "grader_dropped", "quote_rejected", "insufficient")
 
 
 class SearchConditions(TypedDict):
@@ -145,7 +145,11 @@ def _stage_counts(history: Sequence[Mapping[str, Any]], gold: set[int]) -> dict[
 def _classify(row: dict[str, Any]) -> None:
     stage = None
     if row["verdict"] in ("partial", "none"):
-        if not row["any_round_hit"]:
+        if any(e.get("grade") is not None and e.get("error") == "invalid_grade" for e in row["history"]):
+            # 채점 모델이 잘린·깨진 JSON을 내 근거가 0개가 된 것.
+            # 다시 돌려도 같은 결과라 실행 실패로 세지 않는다.
+            stage = "grade_invalid"
+        elif not row["any_round_hit"]:
             stage = "search_miss"
         elif not row["gold_relevant"]:
             stage = "grader_dropped"
@@ -210,7 +214,7 @@ def find_question(
             turn,
             ledger,
             evidence,
-            failed=end in ("time", "too_long", "grader_failed", "invalid_grade")
+            failed=end in ("time", "too_long", "grader_failed")
             or trace.get("end") in ("failed", "time", "too_long"),
         )
     except Exception as exc:

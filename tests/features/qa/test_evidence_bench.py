@@ -256,3 +256,27 @@ def test_optional_reader_fallback_supplies_final_evidence_and_stays_in_nested_hi
     assert json.loads(result["judge_input"])["evidence"]
     assert result["history"][-2]["explore"][-1] == {"end": "report"}
     assert result["history"][-1] == {"end": "explore"}
+
+
+def test_malformed_grade_is_a_stage_not_a_run_failure(tmp_path):
+    from mailmgr.core.llm import LlmResult
+
+    report = tmp_path / "bench.jsonl"
+    ranked = SearchOutcome((Candidate(row(1), "mail", "mail_body", None, None, BODY),), False)
+    deps = setup(
+        LlmResult('{"candidates": [{"n": 1, "relevant": true, "quotes": ["잘린', 1, "fake", "fake"),
+        outcomes=[ranked],
+    )
+
+    batch = evidence_bench.answer_all(
+        [question()], lambda task: task(deps, Budget(), lambda: None), repeat=1, report=report
+    )
+    evidence_bench.judge_pending_rows(
+        batch, reader_bench.ReaderJudges(lambda payload, known: pytest.fail("판정 호출"))
+    )
+    saved = report_rows(report)[0]
+    assert saved["failed"] is False
+    assert saved["verdict"] == "none"
+    assert saved["failure_stage"] == "grade_invalid"
+    assert next(e for e in saved["history"] if "grade" in e)["error"] == "invalid_grade"
+    assert evidence_bench.finish(batch)["grade_invalid"] == 1

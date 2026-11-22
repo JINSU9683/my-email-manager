@@ -800,6 +800,7 @@ def _print_evidence_bench(result: dict[str, Any]) -> None:
         ("avg_seconds", "평균 시간(초)"),
     )
     failure_counts = (
+        ("grade_invalid", "채점 형식 실패"),
         ("search_miss", "검색이 못 가져옴"),
         ("grader_dropped", "채점이 버림"),
         ("quote_rejected", "인용 거부"),
