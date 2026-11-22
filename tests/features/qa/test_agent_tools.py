@@ -343,10 +343,11 @@ def test_sql_search_registers_rows_as_one_query_evidence():
 
 def test_explore_step_keeps_reader_trace():
     deps = setup(
-        tool("read", mail_id=1),
+        tool("sh", command="cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
     )
     step = executor(deps)
     step.execute(tool("explore", task="납품일", mail_ids=[1]))
     reader = step.steps[-1]["reader"]
-    assert reader["end"] == "report" and reader["tools"][0]["tool"] == "read"
+    assert reader["end"] == "report" and reader["tools"][0]["tool"] == "sh"
+    assert reader["tools"][0]["args"]["commands"] == ["cat"]

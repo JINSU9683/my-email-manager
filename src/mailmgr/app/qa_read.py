@@ -856,11 +856,13 @@ class QaReader:
             return None
         return mid, item["blob_hash"]
 
-    def okf_names(self) -> tuple[OkfName, ...]:
+    def okf_names(self, *, include_virtual: bool = False) -> tuple[OkfName, ...]:
         visible = self.conn.execute(
-            self.cte + "SELECT id,thread_id,COALESCE(sent_at,time,created_at) AS date FROM target"  # noqa: S608
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT id,thread_id,subject,COALESCE(sent_at,time,created_at) AS date FROM target"
         )
-        dated = {row["id"]: (row["date"], row["thread_id"]) for row in visible}
+        rows = visible.fetchall()
+        dated = {row["id"]: (row["date"], row["thread_id"]) for row in rows}
         latest: dict[int, tuple[str, int]] = {}
         for mid, (date_value, tid) in dated.items():
             if tid is not None:
@@ -914,6 +916,25 @@ class QaReader:
                             del headers[file]
                 if not headers:
                     del _OKF_HEADERS[self._okf_root]
+        if include_virtual:
+            mail_ids = {name.mail_id for name in names if name.type == "mail"}
+            names.extend(
+                OkfName(
+                    mail_document_path(row["id"], row["date"]),
+                    "mail",
+                    row["subject"] or "",
+                    row["date"],
+                    row["id"],
+                    thread_path(row["thread_id"]),
+                )
+                for row in rows
+                if row["id"] not in mail_ids
+            )
+            for pattern in ("index.md", "mails/*/index.md", "threads/index.md", "threads/[0-9]*.md"):
+                for candidate in self._okf_root.glob(pattern):
+                    relative = candidate.relative_to(self._okf_root).as_posix()
+                    if self._okf_file(relative) is not None:
+                        names.append(OkfName(relative, "navigation", "", None))
         return tuple(names)
 
     def okf_read(self, path: str) -> str | None:

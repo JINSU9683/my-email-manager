@@ -295,7 +295,7 @@ def test_invalid_arguments_never_reach_ports(name, args):
 def test_explore_accepts_no_start_mail(args):
     deps = setup(tool("report", quotes=[], note=""))
     Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("explore", task="찾기", **args))
-    assert "이름 찾기(glob)" in deps.llm.calls[0][1][0].text
+    assert "sh의 find나 grep" in deps.llm.calls[0][1][0].text
 
 
 def test_find_attachment_registers_query_with_matched_files():

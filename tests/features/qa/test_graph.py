@@ -254,7 +254,7 @@ def test_count_question_cites_query_with_mailbox_filter():
 def test_followup_reads_previous_source_mail():
     deps = setup(
         tool("explore", task="앞 메일 내용", mail_ids=[1]),
-        tool("read", mail_id=1),
+        tool("sh", command="cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
         tool("submit_answer", answer="납품 일정입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},

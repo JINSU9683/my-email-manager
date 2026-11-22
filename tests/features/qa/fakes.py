@@ -126,6 +126,8 @@ class FakeRead:
         self.owner = Identity(("me@x",), ("나",))
         self.candidates = []
         self.candidate_calls = []
+        self.grep_target_calls = []
+        self.okf_read_calls = []
         self.versions = {}
         self.cards = {}
 
@@ -202,7 +204,7 @@ class FakeRead:
         return GrepResult(tuple(hits[:limit]), len(hits))
 
     def grep_targets(self, query, mail_ids=None, scope="all", *, okf_path_matches=None, thread_id=None):
-        self.grep_target_calls = [*getattr(self, "grep_target_calls", []), (query, mail_ids, scope)]
+        self.grep_target_calls.append((query, mail_ids, scope))
         ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
         for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
             mail = self.mails[mid]
@@ -272,12 +274,13 @@ class FakeRead:
         return None
 
     def okf_read(self, path):
+        self.okf_read_calls.append(path)
         return self.docs.get(path)
 
-    def okf_names(self):
+    def okf_names(self, *, include_virtual=False):
         if hasattr(self, "names"):
             return self.names
-        return [
+        names = [
             OkfName(
                 self.okf_mail_path(m.row.mail_id),
                 "mail",
@@ -288,6 +291,11 @@ class FakeRead:
             )
             for m in self.mails.values()
         ]
+        if include_virtual:
+            names.extend(
+                OkfName(path, "navigation", "", None) for path in self.docs if mail_document(path) is None
+            )
+        return names
 
     def okf_mail_path(self, mail_id, blob_hash=None):
         mail = self.mails.get(mail_id)

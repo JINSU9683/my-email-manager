@@ -327,7 +327,7 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
 
     deps = replace(
         setup(
-            tool("read", mail_id=1),
+            tool("sh", command="cat mails/2026-11/m-000001.md"),
             tool("report", quotes=[{"source": 2, "quote": QUOTE}], note=""),
         ),
         read=read,

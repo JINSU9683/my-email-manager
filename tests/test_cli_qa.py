@@ -372,7 +372,7 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
     def explore():
         return [
             response("explore", task="납품일을 확인", mail_ids=[1]),
-            response("read", mail_id=1),
+            response("sh", command="cat mails/2026-11/m-000001.md"),
             response("report", quotes=[{"source": 1, "quote": BODY}], note="확인"),
         ]
 

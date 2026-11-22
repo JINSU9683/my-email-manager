@@ -1,0 +1,268 @@
+"""읽기 포트로 구성한 OKF 가상 폴더. 가상 파일은 디스크에 만들지 않는다."""
+
+import re
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Sequence
+from functools import lru_cache
+from pathlib import PurePosixPath
+
+from mailmgr.features.qa.domain.okf import OkfName, okf_link, safe_okf_path, thread_path
+from mailmgr.features.qa.domain.vshell import Entry, Line, ShellError, path_matcher
+from mailmgr.features.qa.ports import Candidate, FileRef, MailRow, MailText, QaReadPort
+
+_MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*)?\.md", re.ASCII)
+_MONTH = re.compile(r"\d{4}-\d{2}", re.ASCII)
+_LINK = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def _okf_links(path: str, text: str) -> str:
+    def fix(match: re.Match[str]) -> str:
+        ref, sep, fragment = match[1].partition("#")
+        if not ref or ":" in ref:
+            return match[0]
+        joined = okf_link(path, ref)
+        return f"]({joined}{sep}{fragment})" if safe_okf_path(joined) else match[0]
+
+    return _LINK.sub(fix, text)
+
+
+def _line(text: str | None, limit: int = 300) -> str:
+    return " ".join((text or "").split())[:limit]
+
+
+def _person(name: str | None, address: str | None) -> str:
+    return f"{name} <{address}>" if name and address else name or address or ""
+
+
+def _under(path: str, root: str, *, recursive: bool) -> bool:
+    if root == ".":
+        return path != "." and (recursive or "/" not in path)
+    prefix = root + "/"
+    return path.startswith(prefix) and (recursive or "/" not in path[len(prefix) :])
+
+
+class MailShellTree:
+    def __init__(self, read: QaReadPort) -> None:
+        self.port = read
+        self.opened_files: dict[str, None] = {}
+        self._mail = lru_cache(maxsize=8)(read.mail_text)
+        self._docs: dict[str, Entry] = {}
+        self._mails: dict[int, Entry] = {}
+        self._rows: dict[int, MailRow] = {}
+        self._existing_assets: dict[int, list[str]] = defaultdict(list)
+        self._assets: dict[int, tuple[Entry, ...]] = {}
+        self._asset_refs: dict[str, tuple[int, FileRef]] = {}
+
+    def _catalog(self, check: Callable[[], None]) -> None:
+        if self._docs:
+            return
+        docs: dict[str, Entry] = {}
+        mails: dict[int, Entry] = {}
+        groups: dict[str, list[OkfName]] = defaultdict(list)
+        assets: dict[int, list[str]] = defaultdict(list)
+        names = sorted(
+            self.port.okf_names(include_virtual=True),
+            key=lambda doc: (doc.date or "", doc.mail_id or 0),
+            reverse=True,
+        )
+        for doc in names:
+            check()
+            if not safe_okf_path(doc.path):
+                continue
+            mid = doc.mail_id
+            entry = Entry(doc.path, doc.title, mail_id=mid if doc.type in {"mail", "attachment"} else None)
+            if doc.type == "attachment" and mid is not None:
+                assets[mid].append(doc.path)
+                continue
+            docs[doc.path] = entry
+            if doc.type == "mail" and mid is not None:
+                mails[mid] = entry
+                if doc.thread_path and safe_okf_path(doc.thread_path):
+                    groups[doc.thread_path].append(doc)
+        for path, members in groups.items():
+            check()
+            folder = path.removesuffix(".md")
+            docs[folder] = Entry(folder, docs[path].title if path in docs else members[-1].title, True)
+            for number, doc in enumerate(reversed(members), 1):
+                name = PurePosixPath(doc.path).name
+                alias = f"{folder}/{number:02d}-{name}"
+                docs[alias] = Entry(alias, doc.title, mail_id=doc.mail_id, target=doc.path)
+        for path in tuple(docs):
+            for parent in PurePosixPath(path).parents:
+                docs.setdefault(str(parent), Entry(str(parent), directory=True))
+        for path in (".", "mails", "threads"):
+            docs.setdefault(path, Entry(path, directory=True))
+        self._docs, self._mails, self._existing_assets = docs, mails, assets
+
+    def _files(self, mid: int, check: Callable[[], None]) -> tuple[Entry, ...]:
+        if mid in self._assets:
+            return self._assets[mid]
+        check()
+        mail = self._mail(mid)
+        if mail is None:
+            return ()
+        host = self._mails[mid].path[:-3]
+        existing: dict[str, list[str]] = defaultdict(list)
+        for path in self._existing_assets[mid]:
+            check()
+            if (owner := self.port.okf_source(path)) and owner[0] == mid and owner[1]:
+                existing[owner[1]].append(path)
+        used = set(self._existing_assets[mid])
+        result = []
+        counts = {"a": 0, "i": 0}
+        for ref in mail.files:
+            check()
+            kind = "i" if ref.kind == "image" else "a"
+            counts[kind] += 1
+            if not ref.has_text:
+                continue
+            if kind == "a" and existing[ref.blob_hash]:
+                paths = existing.pop(ref.blob_hash)
+            else:
+                path = f"{host}.{kind}{counts[kind]}.md"
+                while path in used:
+                    counts[kind] += 1
+                    path = f"{host}.{kind}{counts[kind]}.md"
+                paths = [path]
+            for path in paths:
+                used.add(path)
+                result.append(Entry(path, ref.name or "", mail_id=mid))
+                self._asset_refs[path] = (mid, ref)
+        self._assets[mid] = tuple(result)
+        return self._assets[mid]
+
+    def _exact(self, path: str, check: Callable[[], None]) -> Entry | None:
+        if path in self._docs:
+            return self._docs[path]
+        relative = PurePosixPath(path)
+        parts = relative.parts
+        if len(parts) != 3 or parts[0] != "mails" or _MONTH.fullmatch(parts[1]) is None:
+            return None
+        match = _MAIL_FILE.fullmatch(relative.name)
+        if not match or len(match[1].lstrip("0")) > 19:
+            return None
+        mid = int(match[1].lstrip("0") or "0")
+        if mid not in self._mails:
+            return None
+        mail = self._mails[mid]
+        if match[2] is None:
+            return mail
+        name = f"{PurePosixPath(mail.path).stem}{match[2]}.md"
+        return next(
+            (entry for entry in self._files(mid, check) if PurePosixPath(entry.path).name == name), None
+        )
+
+    def entries(
+        self, roots: Sequence[str], *, recursive: bool | None, check: Callable[[], None]
+    ) -> Iterator[Entry]:
+        self._catalog(check)
+        yielded: set[str] = set()
+        for root in roots:
+            check()
+            for entry in self._walk(root, recursive, check):
+                if entry.path not in yielded:
+                    yielded.add(entry.path)
+                    yield entry
+
+    def _walk(self, root: str, recursive: bool | None, check: Callable[[], None]) -> Iterator[Entry]:
+        wildcard = any(char in root for char in "*?")
+        exact = None if wildcard else self._exact(root, check)
+        if exact is None and not wildcard:
+            raise ShellError("해당 경로가 없습니다. ls 또는 find로 찾아보세요")
+        if exact is not None and (not exact.directory or recursive is None):
+            yield exact
+            return
+        match = path_matcher(root) if wildcard else lambda path: path == root
+        folders = {entry.path for entry in self._docs.values() if entry.directory and match(entry.path)}
+
+        def selected(path: str, *, directory: bool = False) -> bool:
+            if match(path):
+                return not directory or recursive is not False
+            return recursive is not None and any(
+                _under(path, folder, recursive=recursive) for folder in folders
+            )
+
+        fixed = root[: min((root.index(ch) for ch in "*?" if ch in root), default=len(root))]
+        for entry in self._docs.values():
+            check()
+            if selected(entry.path, directory=entry.directory):
+                yield entry
+            mid = entry.mail_id
+            if mid is None or self._mails.get(mid) != entry:
+                continue
+            could_match_asset = wildcard and (
+                entry.path.startswith(fixed) or fixed.startswith(entry.path[:-3])
+            )
+            if not could_match_asset and not selected(entry.path):
+                continue
+            for asset in self._files(mid, check):
+                if selected(asset.path):
+                    yield asset
+
+    def read(self, entry: Entry, *, describe: bool) -> list[Line]:
+        if entry.mail_id is None:
+            text = self.port.okf_read(entry.path)
+            return [
+                Line(line, entry.path, n)
+                for n, line in enumerate(_okf_links(entry.path, text or "").splitlines(), 1)
+            ]
+        mid = entry.mail_id
+        mail = self._mail(mid)
+        if mail is None:
+            return []
+        self._rows[mid] = mail.row
+        asset = self._asset_refs.get(entry.path)
+        if asset is not None:
+            _, ref = asset
+            text = self.port.file_text(mid, ref.blob_hash) or ""
+            if describe and ref.kind == "attachment":
+                self.opened_files[ref.blob_hash] = None
+            return [
+                Line(line, entry.path, n, entry.path, mail_id=mid)
+                for n, line in enumerate(text.splitlines(), 1)
+            ]
+        path = entry.target or entry.path
+        if describe:
+            for ref in mail.files:
+                if ref.kind == "attachment":
+                    self.opened_files[ref.blob_hash] = None
+        header = self._header(mail)
+        lines = [Line(line, entry.path, n, mail_id=mid) for n, line in enumerate(header, 1)]
+        quoted_at = len(mail.new_body.rstrip().splitlines()) if mail.new_body is not None else None
+        for index, line in enumerate(mail.body.splitlines()):
+            origin = f"{path}#quote" if quoted_at is not None and index >= quoted_at else path
+            lines.append(Line(line, entry.path, len(header) + index + 1, origin, mail_id=mid))
+        return lines
+
+    def _header(self, mail: MailText) -> list[str]:
+        row = mail.row
+        sender = _person(row.sender_name, row.sender_address)
+        recipients = ", ".join(_person(name, addr) for _, name, addr in mail.recipients)
+        thread = thread_path(row.thread_id)
+        folder = thread.removesuffix(".md") + "/" if thread else ""
+        files = ", ".join(_line(ref.name, 120) for ref in mail.files)
+        return [
+            f"제목: {_line(row.subject)}",
+            f"보낸 사람: {_line(sender)}",
+            f"받는 사람: {_line(recipients)}",
+            f"날짜: {_line(row.date)}",
+            f"스레드: {thread or ''} {folder}".rstrip(),
+            f"첨부: {files}",
+            "",
+        ]
+
+    def passage(self, origin: str, text: str) -> tuple[Candidate, str | None]:
+        path, _, part = origin.partition("#")
+        asset = self._asset_refs.get(path)
+        if asset is not None:
+            mid, ref = asset
+            kind = "image_text" if ref.kind == "image" else "attachment_text"
+            return Candidate(
+                self._rows[mid], ref.kind, kind, ref.attachment_id, ref.blob_hash, text
+            ), ref.name
+        mail_id = self._docs[path].mail_id
+        if mail_id is None:
+            raise ValueError("메일 원천에 메일 번호가 없습니다")
+        return Candidate(
+            self._rows[mail_id], "mail", "quote" if part else "mail_body", None, None, text
+        ), None

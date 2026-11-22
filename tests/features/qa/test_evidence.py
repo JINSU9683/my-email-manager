@@ -93,7 +93,7 @@ def test_without_filters_rewrites_then_starts_direct_exploration():
     assert result.evidence == () and ledger.research_used == 2
     assert [c[0] for c in deps.llm.calls] == ["qa_evidence", "qa_evidence", "qa_reader"]
     (message,) = deps.llm.calls[-1][1]
-    assert "이름 찾기(glob)나 글자 찾기(grep)로 시작하세요" in message.text
+    assert "sh의 find나 grep으로 시작하세요" in message.text
 
 
 def test_research_budget_shared_across_calls():

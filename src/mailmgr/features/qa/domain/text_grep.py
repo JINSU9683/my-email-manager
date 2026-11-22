@@ -100,11 +100,13 @@ def line_at(text: str, offset: int) -> int:
     return line
 
 
-def grep_text(text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_S) -> GrepResult:
+def grep_text(
+    text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_S, clamp_output: bool = True
+) -> GrepResult:
     pattern = options.compile()
     deadline = time.monotonic() + timeout
     lines = _lines(text)
-    max_count = max(1, min(options.max_count, MAX_COUNT))
+    max_count = max(1, min(options.max_count, MAX_COUNT) if clamp_output else options.max_count)
     hits: list[int] = []  # 보일 맞은 줄(0부터)
     spans: dict[int, tuple[int, int]] = {}  # 긴 줄에서 맞은 구간
     only: list[tuple[int, str]] = []
@@ -127,15 +129,20 @@ def grep_text(text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_
                 spans[i] = (lo + found[0].start(), lo + found[-1].end())
                 if options.only_matching:
                     only.extend((i + 1, m.group()[:ONLY_MATCHING_CHARS]) for m in found if m.group())
+            if not clamp_output and len(hits) >= max_count:
+                break
     except TimeoutError as exc:
         raise GrepError("정규식이 너무 오래 걸립니다. 더 단순한 식을 쓰세요") from exc
     if options.count or options.only_matching:
         return GrepResult(total, only=tuple(only))
-    before = max(0, min(options.before, MAX_CONTEXT_LINES))
-    after = max(0, min(options.after, MAX_CONTEXT_LINES))
+    context_limit = MAX_CONTEXT_LINES if clamp_output else len(lines)
+    before = max(0, min(options.before, context_limit))
+    after = max(0, min(options.after, context_limit))
     ranges: dict[int, tuple[int, int]] = {}
     for i in hits:
         for j in range(max(0, i - before), min(len(lines), i + after + 1)):
+            if not clamp_output and j % 128 == 0 and time.monotonic() >= deadline:
+                raise GrepError("문맥을 묶는 데 시간 한도를 넘었습니다") from TimeoutError()
             lo, hi = lines[j]
             if hi - lo > LONG_LINE:
                 if j == i:
@@ -149,20 +156,21 @@ def grep_text(text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_
             ranges[j] = (min(lo, old[0]), max(hi, old[1])) if old else (lo, hi)
     blocks: list[Block] = []
     matched = set(hits)
+    start = end = first = -1
+    matched_lines: list[int] = []
+    previous = -2
     for j in sorted(ranges):
         lo, hi = ranges[j]
-        last = blocks[-1] if blocks else None
         # 앞 덩어리와 줄바꿈만 사이에 두고 붙으면 합친다.
-        if last is not None and j - 1 in ranges and ranges[j - 1][1] == lines[j - 1][1] and lo == lines[j][0]:
-            blocks[-1] = Block(
-                last.line,
-                last.lo,
-                hi,
-                (*last.matched_lines, j + 1) if j in matched else last.matched_lines,
-                last.line_offset,
-            )
-        else:
-            blocks.append(Block(j + 1, lo, hi, (j + 1,) if j in matched else (), lines[j][0]))
+        if j != previous + 1 or end != lines[previous][1] or lo != lines[j][0]:
+            if first >= 0:
+                blocks.append(Block(first + 1, start, end, tuple(matched_lines), lines[first][0]))
+            first, start, matched_lines = j, lo, []
+        if j in matched:
+            matched_lines.append(j + 1)
+        end, previous = hi, j
+    if first >= 0:
+        blocks.append(Block(first + 1, start, end, tuple(matched_lines), lines[first][0]))
     return GrepResult(total, tuple(blocks))
 
 
