@@ -8,14 +8,14 @@ import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime
+from dataclasses import asdict, replace
+from datetime import date
 from typing import Any
 
 from langchain_core.messages import HumanMessage
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
-from mailmgr.core.markdown.excerpt import MAX_CHARS, MIN_CHARS, find_excerpt, source_line
+from mailmgr.core.markdown.excerpt import MAX_CHARS, MIN_CHARS
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
@@ -24,7 +24,6 @@ from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.ports import (
     AttachmentMatches,
-    CardItem,
     Deps,
     EvidenceResult,
     GrepTarget,
@@ -35,21 +34,17 @@ from mailmgr.features.qa.ports import (
 )
 from mailmgr.features.qa.reader import DATA_BANNER, explore, row_header
 from mailmgr.features.qa.settings import EvidenceMode
+from mailmgr.features.qa.thread_view import (
+    CARD_ITEM_LABELS,
+    MAX_PARTICIPANTS,
+    card_items,
+    day,
+    mail_guidance,
+    period,
+)
 from mailmgr.features.qa.versions import version_text as _version
 
 TOOL_RESULT_CHARS = 3000
-SUMMARY_CHARS = 100  # 스레드 상태의 안내용 요약 길이
-CARD_ROLES = {
-    "request": "요청",
-    "answer": "답",
-    "decision": "결정",
-    "report": "보고",
-    "ack": "확인",
-    "notice": "알림",
-    "forward": "전달",
-}
-CARD_ITEM_LABELS = {"decision": "결정", "change": "변경", "result": "결과", "action": "요청"}
-MAX_PARTICIPANTS = 10
 # 메인 grep 한 번에 근거로 올리는 맞은 줄 수. 넓은 정규식이 장부를 불려 요약이 떨어졌다(j12v, 평균 29개).
 GREP_LINES = 8
 GREP_REST_MAILS = 10
@@ -393,57 +388,15 @@ def bounded(text: str) -> str:
     return prefix + text[: TOOL_RESULT_CHARS - len(prefix)]
 
 
-def _day(value: str | None) -> str:
-    """UTC ISO 시각을 PC 현지 날짜로. 읽을 수 없으면 앞 10자."""
-    if not value:
-        return "?"
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().date().isoformat()
-    except ValueError:
-        return value[:10]
-
-
-def _period(first: str | None, last: str | None) -> str:
-    start, end = _day(first), _day(last)
-    return start if start == end else f"{start}~{end}"
-
-
-def _summary(text: str | None) -> str:
-    return " ".join((text or "").split())[:SUMMARY_CHARS]
-
-
 def _thread_heading(thread: RelatedThread, number: int) -> str:
     return (
-        f"- {thread.subject[:200]} | 기간 {_period(thread.first_date, thread.last.date)}"
+        f"- {thread.subject[:200]} | 기간 {period(thread.first_date, thread.last.date)}"
         f" | {thread.count}통 | 마지막 [{number}]"
     )
 
 
-def _mail_guidance(status: ThreadStatus) -> dict[int, str]:
-    guidance = {
-        member.row.mail_id: f" 요약(안내용): {summary}"
-        for member in status.members
-        if (summary := _summary(member.row.summary))
-    }
-    if status.card is not None:
-        for mail_id, line, role in status.card.lines:
-            if brief := _summary(line):
-                role_label = f" · {CARD_ROLES[role]}" if role in CARD_ROLES else ""
-                guidance[mail_id] = f"{role_label} · 한 줄(안내용): {brief}"
-    return guidance
-
-
 def _thread_mail_heading(row: MailRow, number: int, *, last: bool) -> str:
     return ("마지막 " if last else "") + f"[{number}] " + json.dumps(row_header(row), ensure_ascii=False)
-
-
-@dataclass(frozen=True)
-class _VerifiedCardItem:
-    row: MailRow
-    body: str
-    quote: str
-    display: str
-    kind: str
 
 
 class Executor:
@@ -470,35 +423,6 @@ class Executor:
     def _fits(self, text: str) -> bool:
         return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
 
-    def _card_items(self, status: ThreadStatus) -> list[_VerifiedCardItem]:
-        if status.card is None:
-            return []
-        by_mail: dict[int, list[CardItem]] = {}
-        for item in status.card.items:
-            by_mail.setdefault(item.mail_id, []).append(item)
-        verified = []
-        for member in status.members:  # 오래된 메일의 항목부터 덜어낼 수 있게 모은다.
-            items = by_mail.get(member.row.mail_id)
-            if not items:
-                continue
-            self.check_cancel()
-            mail = self.deps.read.mail_text(member.row.mail_id)
-            if mail is None:
-                continue
-            body = mail.body if mail.new_body is None else mail.new_body
-            for item in items:
-                label = CARD_ITEM_LABELS.get(item.kind)
-                quote = item.quote if find_excerpt(body, item.quote) else source_line(body, item.quote)
-                if not label or quote is None:
-                    continue
-                details = [f"담당 {_summary(item.owner)}"] if item.owner else []
-                if item.due:
-                    details.append(f"기한 {_summary(item.due)}")
-                guidance = f" ({', '.join([*details, '안내용'])})" if details else ""
-                display = f'{label}(안내용): {" ".join(item.text.split())[:120]} — 원문: "{quote}"{guidance}'
-                verified.append(_VerifiedCardItem(mail.row, body, quote, display, item.kind))
-        return verified
-
     def _thread_status(self, mail_id: int, view: str) -> str:
         conditions = {"mail_id": mail_id, "view": view}
         self.ledger.record_search(dict(tool="thread_status", **conditions))
@@ -519,7 +443,7 @@ class Executor:
             shown_people += f" 외 {len(people) - MAX_PARTICIPANTS}명"
         title = (
             f"스레드 [{q}]: {rows[0].subject[:300]} | 참여: {shown_people or '없음'}"
-            f" | 기간 {_period(rows[0].date, rows[-1].date)} | {len(rows)}통"
+            f" | 기간 {period(rows[0].date, rows[-1].date)} | {len(rows)}통"
         )
         if view == "mails":
             return self._thread_mails(status, title, q + 1)
@@ -537,10 +461,10 @@ class Executor:
             if card.stale:
                 card_line += f" · 카드 이후 새 메일 {card.stale}통 — 원문으로 확인"
             lines.append(card_line)
-            counts = Counter(item.kind for item in self._card_items(status))
+            counts = Counter(item.kind for item in card_items(self.deps, status, self.check_cancel))
             count_line = " · ".join(f"{label} {counts[kind]}" for kind, label in CARD_ITEM_LABELS.items())
             item_counts = f"항목: {count_line} — 근거 문장은 view=items"
-        guidance = _mail_guidance(status).get(last.mail_id, "")
+        guidance = mail_guidance(status).get(last.mail_id, "")
         last_line = _thread_mail_heading(last, start, last=True) + guidance
         if self._fits("\n".join([*lines, last_line])):
             lines.append(last_line)
@@ -572,7 +496,7 @@ class Executor:
 
     def _thread_mails(self, status: ThreadStatus, title: str, start: int) -> str:
         rows = [m.row for m in status.members]
-        guidance = _mail_guidance(status)
+        guidance = mail_guidance(status)
 
         def render(keep: list[int], *, summaries: bool) -> str:
             lines = [title]
@@ -615,7 +539,7 @@ class Executor:
         return bounded(text)
 
     def _thread_items(self, status: ThreadStatus, title: str, start: int) -> str:
-        items = self._card_items(status)
+        items = card_items(self.deps, status, self.check_cancel)
         if not items:
             return bounded(f"{title}\n항목 없음")
 
@@ -963,7 +887,7 @@ class Executor:
 
         def first(row: MailRow) -> str:
             sender = row.sender_name or row.sender_address or "?"
-            return f"[{number(row)}] (메일 {row.mail_id}·{_day(row.date)}·{sender})"
+            return f"[{number(row)}] (메일 {row.mail_id}·{day(row.date)}·{sender})"
 
         headers: list[str] = []
         repeats: list[list[str]] = []
