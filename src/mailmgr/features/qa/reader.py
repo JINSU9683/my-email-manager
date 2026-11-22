@@ -1,4 +1,4 @@
-"""읽기 전용 작은 ReAct. 원문은 호출 중 메모리에만 유지한다."""
+"""읽기 전용 작은 ReAct. 벤치마크는 원문 포함 동작 이력을 요청할 수 있다."""
 
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -110,10 +110,13 @@ def _chars(message: BaseMessage) -> int:
     )
 
 
-def _fit(messages: Sequence[BaseMessage], limit: int) -> list[BaseMessage]:
+def _fit(
+    messages: Sequence[BaseMessage], limit: int, events: list[dict[str, Any]] | None = None
+) -> list[BaseMessage]:
     """오래 읽은 원문부터 한 줄로 바꾼다. 원천 사전은 손대지 않는다."""
     result = list(messages)
     size = sum(_chars(m) for m in result)
+    before = size
     latest_tool = max((i for i, m in enumerate(result) if isinstance(m, ToolMessage)), default=-1)
     for index, message in enumerate(result):
         if size <= limit:
@@ -145,6 +148,11 @@ def _fit(messages: Sequence[BaseMessage], limit: int) -> list[BaseMessage]:
                 keep = max(0, len(message.text) - (size - limit))
                 result[index] = message.model_copy(update={"content": message.text[:keep]})
                 size -= len(message.text) - keep
+    if events is not None and size < before:
+        folded = sum(
+            old is not new and _chars(old) > _chars(new) for old, new in zip(messages, result, strict=True)
+        )
+        events.append({"fold": folded, "before": before, "after": size})
     return result
 
 
@@ -156,6 +164,7 @@ def explore(
     budget: Budget,
     check_cancel: Callable[[], None],
     mail_ids: Sequence[int] | None = None,
+    history: bool = False,
 ) -> EvidenceResult:
     sources: dict[int, Candidate] = {}
     headers: dict[int, dict[str, object]] = {}
@@ -164,6 +173,7 @@ def explore(
     note = ""
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
     trace: dict[str, Any] = {"calls": 0, "end": "", "capped": False, "tools": [], "reported": []}
+    events: list[dict[str, Any]] | None = [] if history else None
     source_tool: dict[int, str] = {}
     empty_greps: dict[ProgramKey, dict[str, Any]] = {}
 
@@ -295,6 +305,31 @@ def explore(
             empty_greps[key] = payload
         return payload
 
+    def register_quote(source: object, quote: object) -> tuple[int | None, str | None]:
+        if type(source) is not int or not isinstance(quote, str):
+            return None, "invalid_quote"
+        original = sources.get(source)
+        if original is None:
+            return None, "unknown_source"
+        if not deps.read.rows([original.row.mail_id]):
+            return None, "missing_mail"
+        n = ledger.add_passage(
+            original.row.mail_id,
+            original.text,
+            quote,
+            header=headers[source],
+            owner_kind=original.owner_kind,
+            part=original.part,
+            attachment_id=original.attachment_id,
+            blob_hash=original.blob_hash,
+        )
+        if n is None:
+            return None, "quote_not_found"
+        numbers.append(n)
+        quoted_mails.append(original.row.mail_id)
+        trace["reported"].append({"n": n, "source": source, "tool": source_tool.get(source)})
+        return n, None
+
     def agent(state: _State) -> dict[str, Any]:
         check_cancel()
         if budget.time_left() <= 0:
@@ -302,12 +337,14 @@ def explore(
             return {"done": True, "pending": ()}
         last = state["calls"] >= READER_STEPS
         trace["capped"] = trace["capped"] or last
+        if last and events is not None:
+            events.append({"report_only": True})
         tools = (REPORT,) if last else READER_TOOLS
         tool_chars = sum(len(json.dumps(t.native(), ensure_ascii=False)) for t in tools)
         limit = max(
             0, deps.llm.input_chars("qa_reader") - tool_chars - 900 - (len(REPORT_ONLY) if last else 0)
         )
-        messages = _fit(state["messages"], limit)
+        messages = _fit(state["messages"], limit, events)
         if last:
             # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부되고 읽은 것이 모두 버려진다.
             messages = [*messages, HumanMessage(REPORT_ONLY)]
@@ -318,43 +355,36 @@ def explore(
         check_cancel()
         calls = state["calls"] + 1
         trace["calls"] = calls
+        pending = result.tool_calls
+        if events is not None:
+            event: dict[str, Any] = {
+                "call": calls,
+                "tool_calls": [{"name": c.name, "args": c.args} for c in pending],
+            }
+            if result.text:
+                event["text"] = result.text
+            events.append(event)
         if result.status != "done":
             trace["end"] = "failed"
             return {"calls": calls, "done": True, "pending": ()}
-        pending = result.tool_calls
         if len(pending) == 1 and pending[0].name == "report":
             nonlocal note
             args = pending[0].args
             quotes = args.get("quotes", [])
-            note = str(args.get("note", ""))[:300]
+            report_note = str(args.get("note", ""))
+            note = report_note[:300]
+            reported: list[dict[str, Any]] = []
             if isinstance(quotes, list):
-                for item in quotes[:24]:
-                    check_cancel()
-                    if (
-                        not isinstance(item, dict)
-                        or type(item.get("source")) is not int
-                        or not isinstance(item.get("quote"), str)
-                    ):
-                        continue
-                    original = sources.get(item["source"])
-                    if original is None or not deps.read.rows([original.row.mail_id]):
-                        continue
-                    n = ledger.add_passage(
-                        original.row.mail_id,
-                        original.text,
-                        item["quote"],
-                        header=headers[item["source"]],
-                        owner_kind=original.owner_kind,
-                        part=original.part,
-                        attachment_id=original.attachment_id,
-                        blob_hash=original.blob_hash,
-                    )
-                    if n is not None:
-                        numbers.append(n)
-                        quoted_mails.append(original.row.mail_id)
-                        trace["reported"].append(
-                            {"n": n, "source": item["source"], "tool": source_tool.get(item["source"])}
-                        )
+                for index, item in enumerate(quotes if events is not None else quotes[:24]):
+                    if index < 24:
+                        check_cancel()
+                    source = item.get("source") if isinstance(item, dict) else None
+                    quote = item.get("quote") if isinstance(item, dict) else None
+                    n, reason = register_quote(source, quote) if index < 24 else (None, "quote_limit")
+                    if events is not None:
+                        reported.append({"source": source, "quote": quote, "registered": n, "reason": reason})
+            if events is not None:
+                events.append({"report": reported, "note": report_note})
             trace["end"] = "report_after_cap" if last else "report"
             return {"calls": calls, "done": True, "pending": ()}
         if calls > READER_STEPS:
@@ -380,16 +410,24 @@ def explore(
                 return {"done": True, "pending": (), "messages": messages}
             first = len(sources) + 1
             payload = execute(call)
-            trace["tools"].append(_trace_call(call, payload, list(range(first, len(sources) + 1))))
+            made = list(range(first, len(sources) + 1))
+            entry = _trace_call(call, payload, made)
+            trace["tools"].append(entry)
             payload = {key: value for key, value in payload.items() if key != "commands"}
             check_cancel()
-            messages.append(
-                ToolMessage(
-                    DATA_BANNER + "\n" + json.dumps(payload, ensure_ascii=False),
-                    tool_call_id=call.id,
-                    name=call.name,
+            output = DATA_BANNER + "\n" + json.dumps(payload, ensure_ascii=False)
+            messages.append(ToolMessage(output, tool_call_id=call.id, name=call.name))
+            if events is not None:
+                events.append(
+                    {
+                        "tool": call.name,
+                        "args": call.args,
+                        "output": output,
+                        "sources": made,
+                        "error": entry["error"],
+                        "hits": entry.get("hits"),
+                    }
                 )
-            )
         return {"messages": messages, "pending": ()}
 
     graph = StateGraph(_State)
@@ -400,7 +438,10 @@ def explore(
     graph.add_conditional_edges("tools", lambda s: END if s["done"] else "agent")
     check_cancel()
     if budget.time_left() <= 0:
-        return EvidenceResult(trace={**trace, "end": "time"})
+        trace["end"] = "time"
+        if events is not None:
+            events.append({"end": "time"})
+        return EvidenceResult(trace=trace, history=events)
     starts = []
     for row in deps.read.rows(mail_ids or ()):
         check_cancel()
@@ -421,8 +462,14 @@ def explore(
         {"recursion_limit": 2 * (READER_STEPS + 1) + 3},
     )
     check_cancel()
+    if events is not None:
+        events.append({"end": trace["end"]})
     return EvidenceResult(
-        tuple(numbers), register_images(deps, ledger, quoted_mails, check_cancel), note=note, trace=trace
+        tuple(numbers),
+        register_images(deps, ledger, quoted_mails, check_cancel),
+        note=note,
+        trace=trace,
+        history=events,
     )
 
 

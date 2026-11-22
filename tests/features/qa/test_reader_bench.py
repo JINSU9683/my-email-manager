@@ -6,7 +6,8 @@ from inspect import signature
 import pytest
 from langchain_core.messages import HumanMessage
 
-from features.qa.fakes import FakeLlm, FakeSearch, row, setup
+from features.qa.fakes import BODY, FakeLlm, FakeSearch, row, setup, tool
+from mailmgr.app.cli import _print_reader_bench
 from mailmgr.features.qa import evaluation, reader_bench
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Candidate, EvidenceResult, SearchOutcome, TokenUsage
@@ -123,6 +124,30 @@ def judge(batch, *responses):
 
 def rows(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_history_survives_report_judging_and_stays_out_of_screen_summary(tmp_path, capsys):
+    path = tmp_path / "R.jsonl"
+    marker = "보고서 전용 합성 이력"
+
+    def run(collect):
+        deps = setup(
+            tool("sh", command=f"echo '{marker}'; cat mails/2026-11/m-000001.md"),
+            tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
+        )
+        return collect(deps, Budget(), lambda: None)
+
+    batch = answer([question()], run, path)
+    (pending,) = rows(path)
+    judge(batch, {"verdict": "sufficient", "reason": "합성 채점"})
+    (reported,) = rows(path)
+    assert reported["verdict"] == "sufficient" and reported["history"] == pending["history"]
+    assert reported["history"][1]["tool"] == "sh" and marker in reported["history"][1]["output"]
+    assert reported["history"][-1] == {"end": "report"}
+    assert "history" not in reported["trace"]
+    _print_reader_bench(reader_bench.finish(batch))
+    screen = capsys.readouterr()
+    assert marker not in screen.out + screen.err
 
 
 def test_without_reported_evidence_the_judge_is_skipped(reader, tmp_path):

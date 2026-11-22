@@ -350,6 +350,8 @@ class EvidenceResult:
     note: str = ""
     # 읽기·탐색 서브 에이전트 진단 기록(호출 수·끝난 이유·도구 호출·보고 근거). 메일 글은 넣지 않는다.
     trace: Mapping[str, Any] | None = None
+    # 읽기·탐색 벤치마크만 요청하는 원문 포함 동작 이력.
+    history: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

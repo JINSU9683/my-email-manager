@@ -113,6 +113,7 @@ def _explore_with_starts(
         budget=budget,
         check_cancel=check_cancel,
         mail_ids=list(mail_ids),
+        history=True,
     )
 
 
@@ -138,6 +139,7 @@ def _empty_row(turn: evaluation.QuestionTurn) -> dict[str, Any]:
         reason="",
         judge_by=None,
         trace={},
+        history=[],
         note="",
         llm_calls=0,
         tokens=dict(input=0, cached_input=0, output=0),
@@ -173,6 +175,7 @@ def read_question(
             check_cancel=check_cancel,
         )
         trace = dict(evidence.trace or {})
+        row["history"] = evidence.history or []
         row.update(trace=trace, note=evidence.note, reported_evidence=list(evidence.evidence))
         entries = [ledger.get(n) for n in evidence.evidence]
         mail_ids = list(
