@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -6,9 +7,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from mailmgr.features.qa import reader
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import FileRef
+from mailmgr.features.qa.ports import FileRef, MailText
 
-from .fakes import BODY, SIGNATURES, setup, signed, tool
+from .fakes import BODY, SIGNATURES, row, setup, signed, tool
 
 
 def explore(deps, ledger=None, **kwargs):
@@ -357,3 +358,51 @@ def test_trace_marks_report_after_cap_and_errors():
     assert trace is not None
     assert (trace["end"], trace["capped"]) == ("report_after_cap", True)
     assert trace["tools"][0]["error"] is True
+
+
+def _payloads(deps):
+    """마지막 모델 호출에 들어간 도구 결과(JSON)들."""
+    return [json.loads(m.text.split("\n", 1)[1]) for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage)]
+
+
+def test_okf_links_become_okf_root_paths():
+    deps = setup(tool("okf_read", path="threads/2026-08.md"), tool("report", quotes=[], note=""))
+    deps.read.docs["threads/2026-08.md"] = (
+        "[가](t-000165.md) [나](../mails/m-1.md) [다](https://x.example/a.md) "
+        "[라](#top) [마](../../up.md) [바](mail:1) [사](./2026-08/t-1.md#a)"
+    )
+    explore(deps)
+    nav = _payloads(deps)[-1]["navigation"]
+    assert "[가](threads/t-000165.md)" in nav and "[나](mails/m-1.md)" in nav
+    assert "[사](threads/2026-08/t-1.md#a)" in nav
+    assert "[다](https://x.example/a.md)" in nav and "[라](#top)" in nav
+    assert "[마](../../up.md)" in nav and "[바](mail:1)" in nav
+
+
+def test_read_thread_shows_body_openings_as_citable_sources():
+    second = "둘째 메일 본문 첫 문장입니다. " + "나" * 3000
+    deps = setup(
+        tool("read_thread", mail_id=1),
+        tool("report", quotes=[{"source": 2, "quote": "둘째 메일 본문 첫 문장입니다."}], note=""),
+    )
+    deps.read.mails[2] = MailText(row(2), (), second, ())
+    ledger = Ledger()
+    result = explore(deps, ledger, mail_id=1)
+    (payload,) = _payloads(deps)
+    first, other = payload["mails"]
+    assert (first["mail_id"], first["source"], first["opening"], first["next_offset"]) == (1, 1, BODY, None)
+    assert (other["mail_id"], other["source"], other["next_offset"]) == (2, 2, 1500)
+    assert other["opening"] == second[:1500] and other["summary_note"] == "안내용"
+    assert result.evidence and ledger.get(result.evidence[0]).mail_id == 2
+
+
+def test_read_thread_openings_share_one_page_budget():
+    deps = setup(tool("read_thread", mail_id=1), tool("report", quotes=[], note=""))
+    for mid in range(2, 26):
+        deps.read.mails[mid] = MailText(row(mid), (), "가" * 400, ())
+    explore(deps, mail_id=1)
+    (payload,) = _payloads(deps)
+    with_opening = [m for m in payload["mails"] if "opening" in m]
+    assert len(payload["mails"]) == 25 and sum(len(m["opening"]) for m in with_opening) <= reader.PAGE_CHARS
+    assert all("source" not in m for m in payload["mails"] if "opening" not in m)
+    assert all(len(m["opening"]) >= 300 or m["next_offset"] is None for m in with_opening)

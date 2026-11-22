@@ -1,6 +1,8 @@
 """읽기 전용 작은 ReAct. 원문은 호출 중 메모리에만 유지한다."""
 
 import json
+import posixpath
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import PurePosixPath, PureWindowsPath
@@ -23,6 +25,10 @@ REPORT_ONLY = (
     "다른 도구는 쓸 수 없습니다."
 )
 PAGE_CHARS = 6000
+# read_thread 본문 앞부분(T1): 합은 읽기 한 쪽과 같고 메일당 이 범위. 예산이 바닥나면 머리글만.
+THREAD_OPENING_MIN = 300
+THREAD_OPENING_MAX = 1500
+_LINK = re.compile(r"\]\(([^)\s]+)\)")
 # grep 결과 상한: 덩어리 글 합(읽기 한 쪽과 같은 양)과 덩어리 수.
 GREP_CHARS = 6000
 GREP_BLOCKS = 30
@@ -83,7 +89,14 @@ REPORT = _spec(
     ["quotes", "note"],
 )
 READER_TOOLS = (
-    _spec("read_thread", "스레드의 메일 순서를 읽는다. 요약은 안내용이다", _MAIL, ["mail_id"]),
+    _spec(
+        "read_thread",
+        "스레드의 메일 순서와 메일마다 본문 앞부분(opening, 합 6000자)을 읽는다. "
+        "opening은 원천 번호로 report에 인용할 수 있고, 잘린 메일은 read_file의 offset=next_offset으로 "
+        "이어 읽는다. 요약은 안내용이다",
+        _MAIL,
+        ["mail_id"],
+    ),
     _spec(
         "read_file",
         "메일 본문(blob_hash가 없으면, 파일 목록 포함)이나 첨부·이미지 해석 글을 6000자씩 읽는다. "
@@ -329,17 +342,39 @@ def explore(
                 return {"error": "문서를 읽을 수 없습니다"}
             text = deps.read.okf_read(path)
             return (
-                {"navigation": text, "note": "길 찾기 자료. 메일 원문을 읽어야 근거로 쓸 수 있다"}
+                {
+                    "navigation": _okf_links(path, text),
+                    "note": "길 찾기 자료. 메일 원문을 읽어야 근거로 쓸 수 있다",
+                }
                 if text is not None
                 else {"error": "문서를 읽을 수 없습니다"}
             )
         mid = _integer(args, "mail_id")
         if call.name == "read_thread":
+            rows = deps.read.thread_of(mid)
+            per = min(THREAD_OPENING_MAX, max(THREAD_OPENING_MIN, PAGE_CHARS // max(1, len(rows))))
+            room = PAGE_CHARS
+            items: list[dict[str, object]] = []
+            for r in rows:
+                item: dict[str, object] = dict(
+                    **row_header(r), summary=(r.summary or "")[:200], summary_note="안내용"
+                )
+                take = min(per, room)
+                member = deps.read.mail_text(r.mail_id) if take >= THREAD_OPENING_MIN else None
+                if member is not None and member.body:
+                    opening = member.body[:take]
+                    made = source(Candidate(r, "mail", "mail_body", None, None, opening))
+                    room -= len(opening)
+                    item.update(
+                        source=made["source"],
+                        opening=opening,
+                        next_offset=len(opening) if len(member.body) > len(opening) else None,
+                    )
+                items.append(item)
             return {
-                "mails": [
-                    dict(**row_header(r), summary=(r.summary or "")[:200], summary_note="안내용")
-                    for r in deps.read.thread_of(mid)
-                ]
+                "mails": items,
+                "note": "opening은 본문 앞부분이다. 원천 번호로 report에 인용할 수 있고 "
+                "이어 읽으려면 read_file의 offset=next_offset",
             }
         mail = deps.read.mail_text(mid)
         if mail is None:
@@ -534,6 +569,26 @@ def explore(
     return EvidenceResult(
         tuple(numbers), register_images(deps, ledger, mail_ids, check_cancel), note=note, trace=trace
     )
+
+
+def _okf_links(path: str, text: str) -> str:
+    """문서 안 상대 링크를 okf/ 기준 전체 경로로 바꾼다(모델이 상대 경로를 잘못 잇는 일을 막는다).
+
+    외부 주소·메일 링크(`:` 포함)·앵커만 있는 링크·okf/ 밖으로 풀리는 링크는 그대로 둔다.
+    """
+    base = posixpath.dirname(path)
+
+    def fix(match: re.Match[str]) -> str:
+        target = match.group(1)
+        ref, sep, fragment = target.partition("#")
+        if not ref or ":" in ref:
+            return match.group(0)
+        joined = posixpath.normpath(posixpath.join(base, ref))
+        if joined.startswith("..") or joined.startswith("/"):
+            return match.group(0)
+        return f"]({joined}{sep}{fragment})"
+
+    return _LINK.sub(fix, text)
 
 
 def _trace_call(call: ToolCall, payload: Mapping[str, object], made: list[int]) -> dict[str, object]:
