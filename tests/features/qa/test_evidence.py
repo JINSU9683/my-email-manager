@@ -419,3 +419,21 @@ def test_history_records_attachment_versions_and_images_when_they_are_registered
     assert version["conditions"]["files"][0]["ordinal"] == 2
     (image,) = result.history[-2]["images"]
     assert image["number"] == result.images[0] and image["description"] == "합성 그림 설명"
+
+
+def test_up_to_five_quotes_per_candidate_are_registered():
+    quotes = [
+        "납품은 11월 20일로",
+        "11월 20일로 확정",
+        "검수는 그 다음 주에",
+        "그 다음 주에 진행합니다",
+        "확정되었습니다. 검수는",
+        "납품은 11월 20일로 확정되었습니다.",
+    ]
+    deps, ledger = (
+        setup({"candidates": [{"n": 1, "relevant": True, "quotes": quotes}], "new_query": ""}),
+        Ledger(),
+    )
+    result = find(deps, ledger)
+    assert evidence.MAX_QUOTES == 5
+    assert [ledger.get(n).text for n in result.evidence] == quotes[:5]

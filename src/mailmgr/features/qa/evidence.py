@@ -15,6 +15,8 @@ from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images, ro
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.versions import attachment_header
 
+MAX_QUOTES = 5  # 후보당 근거 문장 수(E1: 3 → 5)
+
 
 def _grade(text: str) -> dict[str, Any]:
     value = json.loads(text)
@@ -219,7 +221,7 @@ def _register_quotes(
                     _registration(n, mail_id, quote=q, reason="mail_unavailable") for q in quotes or [None]
                 )
             continue
-        for quote in quotes[:3]:
+        for quote in quotes[:MAX_QUOTES]:
             number = ledger.add_passage(
                 mail_id,
                 candidate.text,
