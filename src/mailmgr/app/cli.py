@@ -20,7 +20,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import uvicorn
@@ -38,6 +38,11 @@ from mailmgr.core.llm import (
 )
 from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints, list_stages
 from mailmgr.core.llm.gateway import _is_local_ollama
+
+if TYPE_CHECKING:
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.config import ConfigStore
+    from mailmgr.features.qa.evaluation import AnswerLanes
 
 SEARCH_WARMUP_WAIT_S = 120
 
@@ -93,6 +98,21 @@ def main(argv: list[str] | None = None) -> None:
         "--endpoints",
         help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
     )
+    bench_reader = qa.add_parser("bench-reader", help="읽기·탐색이 보고한 근거의 품질 측정")
+    bench_reader.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    bench_reader.add_argument(
+        "--qa-file", type=Path, action="append", required=True, help="QA 문항 JSON 파일"
+    )
+    bench_reader.add_argument("--select", type=Path, help="한 줄에 문항 번호 하나를 적은 목록")
+    bench_reader.add_argument("--mode", choices=["bare", "hint"], required=True, help="시작 메일 제공 방식")
+    bench_reader.add_argument("--repeat", type=int, default=1, help="같은 문항 반복 횟수(기본 1)")
+    bench_reader.add_argument("--report", type=Path, required=True, help="문항별 결과를 담는 JSONL 보고서")
+    bench_reader.add_argument("--resume", action="store_true", help="보고서에서 이어서 실행")
+    bench_reader.add_argument("--judge", choices=["local", "external"], default="local", help="채점 방식")
+    bench_reader.add_argument(
+        "--endpoints",
+        help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
+    )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
@@ -123,7 +143,19 @@ def main(argv: list[str] | None = None) -> None:
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    for command_parser in (parser, serve, run, set_key, del_key, test, notify, restored, subjects, evaluate):
+    for command_parser in (
+        parser,
+        serve,
+        run,
+        set_key,
+        del_key,
+        test,
+        notify,
+        restored,
+        subjects,
+        evaluate,
+        bench_reader,
+    ):
         command_parser.add_argument("--config-dir", type=Path, help="설정 폴더")
     # 공통 옵션은 명령 앞뒤와 하위 명령 뒤에서 모두 받는다.
     common = argparse.ArgumentParser(add_help=False)
@@ -140,7 +172,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "qa":
-        code = _qa_eval(args)
+        code = _qa_bench_reader(args) if args.qa_cmd == "bench-reader" else _qa_eval(args)
         if code:
             sys.exit(code)
         return
@@ -450,6 +482,54 @@ def _expand_qa_endpoints(value: str, names: Collection[str]) -> tuple[str, ...]:
     return tuple(name for name, count in counts.items() for _ in range(count))
 
 
+def _qa_answer_lanes(value: str | None, config: ConfigStore) -> AnswerLanes | None:
+    from mailmgr.app.qa import JUDGE_STAGES
+    from mailmgr.features.qa.evaluation import AnswerLanes
+
+    if value is None:
+        return None
+    known = {ep.name: ep for ep in list_endpoints(config)}
+    endpoints = _expand_qa_endpoints(value, known.keys())
+    if any(_local_qa_endpoint(known[name]) for name in endpoints):
+        raise _QaEndpointSelectionError("평가 연결에 로컬 연결을 포함할 수 없습니다")
+    remote_stages = {
+        stage.stage: stage.endpoint
+        for stage in list_stages(config)
+        if stage.stage.startswith("qa_")
+        and stage.stage not in JUDGE_STAGES
+        and not _local_qa_endpoint(known[stage.endpoint])
+    }
+    sources = set(remote_stages.values())
+    if not sources:
+        raise _QaEndpointSelectionError(
+            "질문 단계가 원격 연결을 쓰지 않습니다. "
+            "동시 실행은 질문 단계(qa_*)를 원격 연결로 설정한 뒤 쓰세요."
+        )
+    if len(sources) > 1:
+        raise _QaEndpointSelectionError("질문 단계가 서로 다른 원격 연결을 사용합니다. 하나로 설정하세요")
+    return AnswerLanes(endpoints, sources.pop(), frozenset(remote_stages))
+
+
+def _warmup_qa_search(runtime: SearchRuntime) -> None:
+    # 서버처럼 검색 모델을 미리 불러 문항마다 의미 검색 준비를 기다리지 않는다.
+    runtime.start_warmup()
+    deadline = time.monotonic() + SEARCH_WARMUP_WAIT_S
+    while not runtime.embedding.query_ready and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if not runtime.embedding.query_ready:
+        print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
+
+
+def _qa_repeat_report(report: Path, index: int) -> Path:
+    return report.with_name(f"{report.stem}.r{index}{report.suffix}")
+
+
+def _write_qa_repeat_summary(report: Path, result: dict[str, Any]) -> None:
+    report.with_name(f"{report.stem}.repeat.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
@@ -457,7 +537,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
         return _qa_rejudge(args)
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import JUDGE_STAGES, build_judge, build_runner, release_qa_models
+    from mailmgr.app.qa import build_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -480,36 +560,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
             cleanup.enter_context(RunLock(settings.data_dir))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
-            lanes = None
-            if args.endpoints is not None:
-                known = {ep.name: ep for ep in list_endpoints(store.config)}
-                try:
-                    endpoints = _expand_qa_endpoints(args.endpoints, known.keys())
-                except _QaEndpointSelectionError as exc:
-                    print(exc, file=sys.stderr)
-                    return 1
-                if any(_local_qa_endpoint(known[name]) for name in endpoints):
-                    print("평가 연결에 로컬 연결을 포함할 수 없습니다", file=sys.stderr)
-                    return 1
-                remote_stages = {
-                    stage.stage: stage.endpoint
-                    for stage in list_stages(store.config)
-                    if stage.stage.startswith("qa_")
-                    and stage.stage not in JUDGE_STAGES
-                    and not _local_qa_endpoint(known[stage.endpoint])
-                }
-                sources = set(remote_stages.values())
-                if not sources:
-                    print(
-                        "질문 단계가 원격 연결을 쓰지 않습니다. "
-                        "동시 실행은 질문 단계(qa_*)를 원격 연결로 설정한 뒤 쓰세요.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if len(sources) > 1:
-                    print("질문 단계가 서로 다른 원격 연결을 사용합니다. 하나로 설정하세요", file=sys.stderr)
-                    return 1
-                lanes = evaluation.AnswerLanes(endpoints, sources.pop(), frozenset(remote_stages))
+            lanes = _qa_answer_lanes(args.endpoints, store.config)
             conn = store.reader()
             try:
                 questions = evaluation.load_questions(conn, args.qa_file, args.followups)
@@ -530,14 +581,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 release_qa_models(store)
 
             cleanup.callback(close_runtime)
-            # 서버처럼 검색 모델을 미리 불러 둔다. 그러지 않으면 문항마다 의미 검색 준비를
-            # 기다리다 키워드 검색만으로 답해 측정값이 실제 사용과 달라진다.
-            runtime.start_warmup()
-            deadline = time.monotonic() + SEARCH_WARMUP_WAIT_S
-            while not runtime.embedding.query_ready and time.monotonic() < deadline:
-                time.sleep(0.5)
-            if not runtime.embedding.query_ready:
-                print("의미 검색 모델이 준비되지 않아 키워드 검색만으로 평가합니다", file=sys.stderr)
+            _warmup_qa_search(runtime)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
             results = []
@@ -577,7 +621,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                         for index in range(1, args.repeat + 1):
                             report = args.report
                             if report is not None:
-                                report = report.with_name(f"{report.stem}.r{index}{report.suffix}")
+                                report = _qa_repeat_report(report, index)
                             batches.append(
                                 evaluation.answer_all(
                                     questions,
@@ -606,16 +650,155 @@ def _qa_eval(args: argparse.Namespace) -> int:
             if args.repeat > 1:
                 combined = evaluation.aggregate(results)
                 if args.report is not None:
-                    args.report.with_name(f"{args.report.stem}.repeat.json").write_text(
-                        json.dumps(combined, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-                    )
+                    _write_qa_repeat_summary(args.report, combined)
                 _print_aggregate(combined)
             return 1 if any(result["failed"] for result in results) else 0
     except AlreadyRunningError:
         print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
         return 1
+    except _QaEndpointSelectionError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except Exception:
         print("답변 평가에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
+
+
+def _print_reader_bench(result: dict[str, Any]) -> None:
+    def format_metric(value: Any, fmt: str) -> str:
+        if value is None:
+            return "해당 없음"
+        if isinstance(value, dict):
+            return f"{value['mean']:{fmt}} (최소 {value['min']:{fmt}}, 최대 {value['max']:{fmt}})"
+        return f"{value:{fmt}}"
+
+    print(
+        " · ".join(
+            f"{label} {format_metric(result[key], '.1%')}"
+            for key, label in (
+                ("sufficient_rate", "근거 충분"),
+                ("sufficient_or_partial_rate", "충분 또는 일부"),
+                ("overlap_rate", "정답 근거 메일 찾음"),
+                ("clean_rate", "정답 근거 없는 문항의 정확한 보고"),
+            )
+        )
+    )
+    print(
+        " · ".join(
+            f"{label} {format_metric(result[key], '.2f')}"
+            for key, label in (
+                ("avg_calls", "평균 모델 호출"),
+                ("avg_input_tokens", "평균 입력 토큰"),
+                ("avg_seconds", "평균 시간(초)"),
+                ("avg_note_chars", "평균 메모 길이(자)"),
+            )
+        )
+    )
+    print(
+        " · ".join(
+            f"{label} {format_metric(result[key], '.2f' if 'runs' in result else 'd')}"
+            for key, label in (
+                ("questions", "문항"),
+                ("tool_errors", "도구 오류"),
+                ("zero_hits", "0줄 도구 호출"),
+                ("capped", "상한 도달"),
+                ("failed", "실행 실패"),
+                ("judge_failed", "판정 실패"),
+            )
+        )
+    )
+    for kind, group in result["by_type"].items():
+        print(f"유형 {kind} · 근거 충분 {format_metric(group['sufficient_rate'], '.1%')}")
+
+
+def _qa_bench_reader(args: argparse.Namespace) -> int:
+    from contextlib import ExitStack
+    from functools import partial
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.qa import build_reader_judge, build_runner, release_qa_models
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa import reader_bench
+
+    if args.repeat < 1:
+        print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
+        return 1
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            lanes = _qa_answer_lanes(args.endpoints, store.config)
+            conn = store.reader()
+            try:
+                questions = reader_bench.load_questions(conn, args.qa_file, args.select)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            finally:
+                conn.close()
+            runtime = SearchRuntime(settings)
+            runtime_cleanup = cleanup.enter_context(ExitStack())
+            runtime_cleanup.callback(runtime.close)
+            if args.mode == "hint":
+                _warmup_qa_search(runtime)
+            runner = build_runner(settings, runtime, config=store.config)
+            cleanup.callback(runner.close)
+            judge = build_reader_judge(settings.data_dir, store.config, mode=args.judge)
+            results = []
+            try:
+                with runner.reserve_evaluation(parallel=lanes is not None and len(lanes.endpoints) > 1):
+                    answer = partial(
+                        reader_bench.answer_all,
+                        questions,
+                        runner.run_with_deps,
+                        mode=args.mode,
+                        resume=args.resume,
+                        lanes=lanes,
+                        cancel_running=runner.stop_evaluation,
+                    )
+                    batches = [
+                        answer(
+                            repeat=index,
+                            report=_qa_repeat_report(args.report, index) if args.repeat > 1 else args.report,
+                        )
+                        for index in range(1, args.repeat + 1)
+                    ]
+                    runtime_cleanup.close()
+                    release_qa_models(store)
+                    for index, batch in enumerate(batches, 1):
+                        reader_bench.judge_pending_rows(batch, judge)
+                        result = reader_bench.finish(batch)
+                        results.append(result)
+                        if args.repeat > 1:
+                            print(f"{index}/{args.repeat}회")
+                        _print_reader_bench(result)
+            except KeyboardInterrupt:
+                runner.stop_evaluation()
+                raise
+            if args.repeat > 1:
+                combined = reader_bench.aggregate(results)
+                _write_qa_repeat_summary(args.report, combined)
+                print(f"{args.repeat}회 평균")
+                _print_reader_bench(combined)
+            return 1 if any(result["failed"] for result in results) else 0
+    except KeyboardInterrupt:
+        print(
+            "읽기·탐색 벤치마크를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr
+        )
+        return 130
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except _QaEndpointSelectionError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except Exception:
+        print("읽기·탐색 벤치마크에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
         return 1
 
 
