@@ -126,8 +126,9 @@ MAIN_TOOLS = (
     ),
     _spec(
         "explore",
-        "메일·스레드·첨부 원문 또는 OKF에서 근거를 읽는다",
-        {"task": _STRING, "mail_id": _MAIL},
+        "메일·스레드·첨부 원문 또는 OKF에서 근거를 읽는다. "
+        "mail_ids는 시작 메일 1~5통이며, 여러 메일을 읽어야 하면 한 번에 함께 넣는다",
+        {"task": _STRING, "mail_ids": {"type": "array", "items": _MAIL, "minItems": 1, "maxItems": 5}},
         "task",
     ),
     _spec("count_mails", "조건에 맞는 메일 수를 센다", _QUERY),

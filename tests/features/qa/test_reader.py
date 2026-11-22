@@ -13,6 +13,8 @@ from .fakes import BODY, SIGNATURES, row, setup, signed, tool
 
 
 def explore(deps, ledger=None, **kwargs):
+    if "mail_id" in kwargs:
+        kwargs["mail_ids"] = [kwargs.pop("mail_id")]
     return reader.explore(
         "납품일을 찾아 주세요",
         deps=deps,
@@ -55,9 +57,10 @@ def test_reader_history_keeps_provider_message():
 
 
 def test_step_cap_forces_report_only_call():
-    deps = setup(*[tool("read_thread", mail_id=1) for _ in range(6)], tool("report", quotes=[], note=""))
+    steps = reader.READER_STEPS
+    deps = setup(*[tool("read_thread", mail_id=1) for _ in range(steps)], tool("report", quotes=[], note=""))
     explore(deps, mail_id=1)
-    assert len(deps.llm.calls) == 7
+    assert steps == 10 and len(deps.llm.calls) == steps + 1
     assert [t.name for t in deps.llm.calls[-1][2]] == ["report"]
     # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부된다. 마지막 호출에 report 안내를 넣는다.
     assert "report" in deps.llm.calls[-1][1][-1].text
@@ -171,12 +174,14 @@ def test_cancel_during_read_and_expired_budget_never_register_evidence():
             raise InterruptedError
 
     with pytest.raises(InterruptedError):
-        reader.explore("읽기", deps=deps, ledger=ledger, budget=Budget(), check_cancel=check, mail_id=1)
+        reader.explore("읽기", deps=deps, ledger=ledger, budget=Budget(), check_cancel=check, mail_ids=[1])
     assert not ledger.numbers
     now = [0.0]
     budget = Budget(clock=lambda: now[0])
     now[0] = 91
-    reader.explore("읽기", deps=setup(), ledger=ledger, budget=budget, check_cancel=lambda: None, mail_id=1)
+    reader.explore(
+        "읽기", deps=setup(), ledger=ledger, budget=budget, check_cancel=lambda: None, mail_ids=[1]
+    )
     assert not ledger.numbers
 
 
@@ -341,17 +346,18 @@ def test_trace_records_tools_sources_and_reported_tool():
 
 
 def test_trace_marks_cap_when_report_only_call_does_not_report():
-    deps = setup(*[tool("read_thread", mail_id=1) for _ in range(7)])
+    steps = reader.READER_STEPS
+    deps = setup(*[tool("read_thread", mail_id=1) for _ in range(steps + 1)])
     trace = explore(deps, mail_id=1).trace
     assert trace is not None
-    assert (trace["calls"], trace["end"], trace["capped"]) == (7, "cap", True)
-    assert [t["tool"] for t in trace["tools"]] == ["read_thread"] * 6 and trace["reported"] == []
+    assert (trace["calls"], trace["end"], trace["capped"]) == (steps + 1, "cap", True)
+    assert [t["tool"] for t in trace["tools"]] == ["read_thread"] * steps and trace["reported"] == []
 
 
 def test_trace_marks_report_after_cap_and_errors():
     deps = setup(
         tool("read_file", mail_id=99),
-        *[tool("read_thread", mail_id=1) for _ in range(5)],
+        *[tool("read_thread", mail_id=1) for _ in range(reader.READER_STEPS - 1)],
         tool("report", quotes=[], note=""),
     )
     trace = explore(deps, mail_id=1).trace
@@ -406,3 +412,12 @@ def test_read_thread_openings_share_one_page_budget():
     assert len(payload["mails"]) == 25 and sum(len(m["opening"]) for m in with_opening) <= reader.PAGE_CHARS
     assert all("source" not in m for m in payload["mails"] if "opening" not in m)
     assert all(len(m["opening"]) >= 300 or m["next_offset"] is None for m in with_opening)
+
+
+def test_start_message_lists_every_start_mail():
+    deps = setup(tool("report", quotes=[], note=""))
+    deps.read.mails[2] = MailText(row(2), (), BODY, ())
+    reader.explore(
+        "납품일", deps=deps, ledger=Ledger(), budget=Budget(), check_cancel=lambda: None, mail_ids=[1, 2]
+    )
+    assert "시작 메일: 1, 2" in deps.llm.calls[0][1][0].text

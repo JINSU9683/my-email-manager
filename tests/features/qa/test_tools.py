@@ -274,7 +274,10 @@ def test_thread_without_card_shows_compact_overview():
     [
         ("count_mails", {"date_from": "bad"}),
         ("count_mails", {"state": "excluded"}),
-        ("explore", {"task": "x", "mail_id": True}),
+        ("explore", {"task": "x", "mail_id": 1}),
+        ("explore", {"task": "x", "mail_ids": [True]}),
+        ("explore", {"task": "x", "mail_ids": []}),
+        ("explore", {"task": "x", "mail_ids": [1, 2, 3, 4, 5, 6]}),
         ("list_mails", {"order": "bad"}),
         ("find_attachment", {"name": ""}),
         ("find_attachment", {"name": "x", "order": "bad"}),

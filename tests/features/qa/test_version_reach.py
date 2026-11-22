@@ -30,7 +30,12 @@ def versioned(*responses, digest="h1", family=True, **kwargs):
 
 def read_payload(deps, ledger=None):
     result = explore(
-        "판 확인", deps=deps, ledger=ledger or Ledger(), budget=Budget(), check_cancel=lambda: None, mail_id=1
+        "판 확인",
+        deps=deps,
+        ledger=ledger or Ledger(),
+        budget=Budget(),
+        check_cancel=lambda: None,
+        mail_ids=[1],
     )
     payload = next(m for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage))
     return json.loads(payload.text.split("\n", 1)[1]), result
@@ -114,7 +119,9 @@ def test_version_text_registered_as_query_evidence_and_citable(name):
         ]
     ledger = Ledger()
     call = (
-        tool(name, query="검토") if name == "semantic_search" else tool("explore", task="판 확인", mail_id=1)
+        tool(name, query="검토")
+        if name == "semantic_search"
+        else tool("explore", task="판 확인", mail_ids=[1])
     )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
@@ -184,7 +191,9 @@ def test_hidden_latest_version_never_leaks_through_version_notes(name):
         ]
     ledger = Ledger()
     call = (
-        tool(name, query="검토") if name == "semantic_search" else tool("explore", task="판 확인", mail_id=1)
+        tool(name, query="검토")
+        if name == "semantic_search"
+        else tool("explore", task="판 확인", mail_ids=[1])
     )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     assert "판 1/3" in text

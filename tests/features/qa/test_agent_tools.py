@@ -347,6 +347,6 @@ def test_explore_step_keeps_reader_trace():
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
     )
     step = executor(deps)
-    step.execute(tool("explore", task="납품일", mail_id=1))
+    step.execute(tool("explore", task="납품일", mail_ids=[1]))
     reader = step.steps[-1]["reader"]
     assert reader["end"] == "report" and reader["tools"][0]["tool"] == "read_file"
