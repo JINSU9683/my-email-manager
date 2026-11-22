@@ -103,7 +103,7 @@ LangGraph `StateGraph`로 직접 구성한다(체크포인터 없음). 노드는
 | 도구 | 인자 | 결과 |
 |---|---|---|
 | `find_evidence` | `query`(필수), `variants`(최대 3), `date_from`, `date_to`(PC 현지 날짜 `YYYY-MM-DD`), `people`(최대 5), `in_attachments`(기본 true) | 관련 후보마다 근거 번호·머리글(메일 번호, 날짜, 보낸 사람, 제목)·근거 문장·이미지 번호와 한 줄 설명. 없으면 찾아본 조건과 다시 검색 사용 횟수 |
-| `explore` | `task`(필수, 무엇을 찾는지), `mail_id`(그 메일·스레드·첨부에서 찾음. 없으면 `okf/index.md`에서 시작) | `find_evidence`와 같은 형식 |
+| `explore` | `task`(필수, 무엇을 찾는지), `mail_ids`(시작 메일 1~5통. 그 메일들과 스레드·첨부에서 찾음. 없으면 `okf/index.md`에서 시작. P3 개선 3차 T1 전에는 `mail_id` 하나였다: T0 개발 세트에서 `explore` 64회가 모두 메일 하나만 받았고, 한 문항에서 2~6회 부른 문항이 20개였다) | `find_evidence`와 같은 형식 |
 | `count_mails` | `date_from`, `date_to`, `sender`, `participant`, `folders`, `has_attachment`, `state`(`indexed`·`record_only`), `to_me`(`to`·`cc`), `subject`(제목에 든 글자 1~100자, 대소문자 무시. P3 개선 2차 후보 11, 2026-11-22: 제목 꼬리표 `[NR4]`처럼 제목으로 세거나 고르는 질문용. 이 조건이 있으면 메일함 링크는 만들지 않는다(메일함 검색은 제목·보낸 사람을 함께 찾아 수가 다를 수 있음)) | 조회 조건 근거 번호와 메일 수 |
 | `list_mails` | `count_mails`의 인자, `order`(`newest`·`oldest`), `limit`(기본 20, 최대 50) | 조회 조건 근거 번호, 줄마다 머리글 근거 번호·메일 번호·날짜·보낸 사람·제목·요약(안내용) |
 | `thread_status` | `mail_id`(필수), `view`(`overview`·`mails`·`items`, 기본 `overview`) | 조회 조건 근거 번호와 보기별 출력. `overview`: 첫 줄·카드 요약·마지막 메일 줄·항목 개수·관련 스레드의 제목과 근거 번호. `mails`: 보낸 순서의 메일 줄 전체. `items`: 카드 항목 묶음 전체. [아래](#스레드-상태-thread_status) |
@@ -283,7 +283,7 @@ Claude Code의 TodoWrite에서 가져왔다. 여러 항목을 묻는 질문에�
 
 ### 읽기·탐색 (`reader.py`, 작은 ReAct)
 
-`qa_reader` 단계로 도는 `StateGraph`다. 모델 호출은 6회(`READER_STEPS`)까지다.
+`qa_reader` 단계로 도는 `StateGraph`다. 모델 호출은 10회(`READER_STEPS`)까지이고, 그 뒤 `report`만 받는 호출이 한 번 더 있다(P3 개선 3차 T1에서 6 → 10, 2026-11-22 사용자 지시: 시작 메일을 여러 통 받으면 읽을 것이 늘어난다. 질문 시간 90초는 메인과 함께 쓴다).
 
 첫 메시지는 `요청: …`(메인이 준 요청)과 시작 메일 또는 OKF 시작 안내다. 후보 8에서 앞에 `사용자 질문: …` 줄을 더해 봤으나 개발 세트 채택 기준 미달로 되돌렸다(근거 찾기 절의 후보 8 기록).
 
