@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from mailmgr.features.qa import reader
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import FileRef, MailText
+from mailmgr.features.qa.ports import CardItem, FileRef, MailText, RelatedThread, ThreadCard
 
 from .fakes import BODY, SIGNATURES, row, setup, signed, tool
 
@@ -398,7 +398,7 @@ def test_read_thread_shows_body_openings_as_citable_sources():
     first, other = payload["mails"]
     assert (first["mail_id"], first["source"], first["opening"], first["next_offset"]) == (1, 1, BODY, None)
     assert (other["mail_id"], other["source"], other["next_offset"]) == (2, 2, 1500)
-    assert other["opening"] == second[:1500] and other["summary_note"] == "안내용"
+    assert other["opening"] == second[:1500] and "요약(안내용)" in other["guide"]
     assert result.evidence and ledger.get(result.evidence[0]).mail_id == 2
 
 
@@ -421,3 +421,43 @@ def test_start_message_lists_every_start_mail():
         "납품일", deps=deps, ledger=Ledger(), budget=Budget(), check_cancel=lambda: None, mail_ids=[1, 2]
     )
     assert "시작 메일: 1, 2" in deps.llm.calls[0][1][0].text
+
+
+def test_read_thread_combines_card_items_mail_openings_and_related():
+    new = "둘째 메일 새 본문입니다. 도면은 다음 주에 보냅니다."
+    deps = setup(
+        tool("read_thread", mail_id=1),
+        tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
+    )
+    deps.read.mails[2] = MailText(
+        row(2), (), new + "\n\n-----원본 메시지-----\n" + "이전 " * 300, (), new_body=new
+    )
+    deps.read.cards = {
+        1: ThreadCard(
+            "납품 일정을 정한 스레드",
+            ((1, "납품일 확정", "decision"),),
+            (CardItem("decision", "납품 11/20 확정", 1, BODY, "", ""),),
+            0,
+        )
+    }
+    deps.read.related = (RelatedThread(9, "납품 후속", "2026-11-25Z", 1, row(5), "subject"),)
+    ledger = Ledger()
+    result = explore(deps, ledger, mail_id=1)
+    (payload,) = _payloads(deps)
+    assert payload["thread"]["mails"] == 2 and payload["card_summary"].startswith("납품 일정을 정한 스레드")
+    (item,) = payload["items"]
+    assert (item["source"], item["mail_id"]) == (1, 1) and "원문" in item["item"]
+    first, second = payload["mails"]
+    assert "한 줄(안내용): 납품일 확정" in first["guide"]
+    # 앞부분은 인용을 뺀 새 본문에서만 자른다.
+    assert second["opening"] == new and second["next_offset"] is None
+    (related,) = payload["related"]
+    assert (related["subject"], related["last_mail_id"]) == ("납품 후속", 5)
+    assert result.evidence and ledger.get(result.evidence[0]).mail_id == 1
+
+
+def test_read_thread_without_card_says_so():
+    deps = setup(tool("read_thread", mail_id=1), tool("report", quotes=[], note=""))
+    explore(deps, mail_id=1)
+    (payload,) = _payloads(deps)
+    assert "card_summary" not in payload and payload["items"] == [] and payload["related"] == []
