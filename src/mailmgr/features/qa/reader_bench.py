@@ -85,16 +85,14 @@ def _explore_with_starts(
     budget: Budget,
     check_cancel: Callable[[], None],
 ) -> EvidenceResult:
-    """시작 메일 목록을 이 판의 읽기·탐색 인터페이스로 넘긴다."""
-    if len(mail_ids) > 1:
-        task += "\n시작 메일 후보: " + ", ".join(f"메일 {mid}" for mid in mail_ids[1:])
+    """시작 메일 목록을 이 판의 읽기·탐색 인터페이스로 넘긴다(이 판은 여러 통을 그대로 받는다)."""
     return reader.explore(
         task,
         deps=deps,
         ledger=ledger,
         budget=budget,
         check_cancel=check_cancel,
-        mail_id=mail_ids[0] if mail_ids else None,
+        mail_ids=list(mail_ids),
     )
 
 
