@@ -42,6 +42,16 @@ last_updated: 2026-11-22
 - [ ] **T2b 카드 형식**(브랜치 `p3c-t2b`): `read_thread`를 메인과 같은 `thread_status(mail_id, view)`로.
 - [ ] 측정: T1 측정이 끝난 뒤 개발 세트 T2a·T2b, 검증 세트 T2a·T2b 순서. 비교 기준은 T1과 T0: 판정 정확, 요약 요점, 읽기·탐색 모델 호출(`stage_calls.qa_reader`), `read_thread` 뒤 `read_file` 횟수, 읽기 보고 근거의 인용 비율, 사실 입력 토큰.
 
+## T3. 직접 탐색(DCI)(2026-11-22 사용자 지시)
+
+설계: `agent-qa-design.md` 읽기·탐색 절 "직접 탐색(DCI, P3 개선 3차 T3)". 브랜치 `p3c-dci`(T2a `e56fcf7`에서 시작), 구현은 codex 워커.
+
+- [ ] 용어집: 읽기·탐색, 직접 탐색, 이름 찾기.
+- [ ] 이름 목록 포트(OKF 문서 머리 `title`·종류·날짜·메일 번호·스레드, 막힌 경로·제외 메일 빼기, 수정 시각 캐시).
+- [ ] 도구 `glob`·`grep`(메인 엔진 재사용)·`read`·`report`로 바꾸기, 첫 메시지, 프롬프트 `qa_reader.md`, 메인 `explore`의 `mail_ids` 선택 인자.
+- [ ] 시험(가짜 모델), lint·type·import 규칙.
+- [ ] 측정: T2 묶음이 끝난 뒤 개발 세트 → 검증 세트(`config-nemo-t1`). 진단 스크립트(`t0_analyze.py`)의 도구 이름 갱신.
+
 ## 진행 기록
 
 - 2026-11-22: 계획 작성. 2차는 `master`에 병합(`a3873dd`).
