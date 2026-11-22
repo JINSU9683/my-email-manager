@@ -97,35 +97,16 @@ class Judges:
         return JUDGE_CONCURRENCY if self.mode == "external" else 1
 
 
-class _Fallback:
+class JudgeFallback:
     """한 채점 단계 동안의 대체 규칙. 여러 스레드가 함께 부른다."""
 
-    def __init__(self, judges: Judges, stopped: Callable[[], bool] = lambda: False) -> None:
-        self.judges = judges
+    def __init__(self, stopped: Callable[[], bool]) -> None:
         self.stopped = stopped
         self.lock = Lock()
         self.failures = 0
         self.switched = False
 
-    def fact(self, question: str, expected: Sequence[str], answer: str) -> tuple[bool, JudgeBy]:
-        backup = self.judges.backup
-        return self._run(
-            partial(self.judges.primary, question, expected, answer),
-            partial(backup, question, expected, answer) if backup is not None else None,
-            self.judges.mode,
-        )
-
-    def summary(self, request: SummaryRequest) -> tuple[SummaryJudgement, JudgeBy]:
-        primary, backup = self.judges.summary_primary, self.judges.summary_backup
-        if primary is None:
-            raise ValueError("summary_judge_unavailable")
-        return self._run(
-            partial(primary, request),
-            partial(backup, request) if backup is not None else None,
-            self.judges.summary_mode or self.judges.mode,
-        )
-
-    def _run[T](
+    def run[T](
         self, primary: Callable[[], T | None], backup: Callable[[], T | None] | None, mode: JudgeMode
     ) -> tuple[T, JudgeBy]:
         if mode != "external":
@@ -153,6 +134,30 @@ class _Fallback:
         return _with_retries(backup, self.stopped), "backup"
 
 
+class _Fallback(JudgeFallback):
+    def __init__(self, judges: Judges, stopped: Callable[[], bool] = lambda: False) -> None:
+        super().__init__(stopped)
+        self.judges = judges
+
+    def fact(self, question: str, expected: Sequence[str], answer: str) -> tuple[bool, JudgeBy]:
+        backup = self.judges.backup
+        return self.run(
+            partial(self.judges.primary, question, expected, answer),
+            partial(backup, question, expected, answer) if backup is not None else None,
+            self.judges.mode,
+        )
+
+    def summary(self, request: SummaryRequest) -> tuple[SummaryJudgement, JudgeBy]:
+        primary, backup = self.judges.summary_primary, self.judges.summary_backup
+        if primary is None:
+            raise ValueError("summary_judge_unavailable")
+        return self.run(
+            partial(primary, request),
+            partial(backup, request) if backup is not None else None,
+            self.judges.summary_mode or self.judges.mode,
+        )
+
+
 def _judges(judge: Judge | Judges | None) -> Judges | None:
     if judge is None or isinstance(judge, Judges):
         return judge
@@ -164,6 +169,7 @@ class QuestionTurn:
     question: str
     answer_mail_ids: tuple[int, ...] = ()
     must_contain: tuple[str, ...] | None = None
+    answer: object = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +236,7 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
                         question,
                         tuple(dict.fromkeys(answers)),
                         tuple(str(s) for s in must) if must and summary is None else None,
+                        raw.get("answer"),
                     )
                 )
             questions.append(Question(qid, kind, tuple(turns), summary))
@@ -626,6 +633,55 @@ def answer_all(
     cancel_running: Callable[[], None] = lambda: None,
 ) -> AnswerBatch:
     selected = sample_questions(questions, sample, seed)
+
+    def restore(q: Question, row: dict[str, Any]) -> bool:
+        if row.get("type") != q.type or row.get("questions") != [t.question for t in q.turns]:
+            raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
+        score = row["score"]
+        # 판정 정확 이전의 보고서 줄은 다시 판정하지 않고 판정 없음으로 둔다.
+        score.setdefault("judged_correct", None)
+        score.setdefault("judge_failed", False)
+        if q.summary is not None and "summary_units" not in row:
+            _score_summary(q, q.summary, row, _report_units(row), defer=True)
+            return True
+        return False
+
+    def prepare_report(q: Question, row: dict[str, Any]) -> None:
+        row["questions"] = [turn.question for turn in q.turns]
+        # 다시 채점이 문항 파일 없이 정답 핵심 문자열을 읽는다.
+        if q.turns[-1].must_contain:
+            row["must_contain"] = list(q.turns[-1].must_contain)
+
+    return collect_answers(
+        selected,
+        lambda q, stopping: _answer_question(q, run_once, stopping),
+        restore,
+        progress,
+        stopped,
+        prepare_report=prepare_report,
+        settings={"sample": sample, "seed": seed},
+        report=report,
+        resume=resume,
+        lanes=lanes,
+        cancel_running=cancel_running,
+    )
+
+
+def collect_answers(
+    selected: list[Question],
+    answer: Callable[[Question, Callable[[], bool]], dict[str, Any] | None],
+    restore: Callable[[Question, dict[str, Any]], bool],
+    progress: Callable[[dict[str, int]], None] = lambda _: None,
+    stopped: Callable[[], bool] = lambda: False,
+    *,
+    prepare_report: Callable[[Question, dict[str, Any]], None] = lambda _q, _row: None,
+    settings: dict[str, Any],
+    report: Path | None,
+    resume: bool,
+    lanes: AnswerLanes | None,
+    cancel_running: Callable[[], None],
+) -> AnswerBatch:
+    """문항을 공용 대기열에서 실행하고 기존 줄을 검증하거나 새 줄을 이어 쓴다."""
     started_at = now_utc()
     rows: dict[str, dict[str, Any]] = {}
     if resume and report is None:
@@ -638,7 +694,7 @@ def answer_all(
         except (OSError, ValueError, KeyError, TypeError):
             raise ValueError("평가 보고서 형식을 확인하세요") from None
     done = 0
-    restored_summary = False
+    report_upgraded = False
     pending = iter(selected)
     endpoints = lanes.endpoints if lanes is not None else ()
     cancelled = Event()
@@ -661,7 +717,7 @@ def answer_all(
             raise
 
     def drain(endpoint: str | None) -> None:
-        nonlocal done, restored_summary
+        nonlocal done, report_upgraded
         while True:
             with guard:
                 if stopping():
@@ -672,34 +728,23 @@ def answer_all(
                 restored = rows.get(q.id)
             if restored is not None:
                 row = restored
-                if row.get("type") != q.type or row.get("questions") != [t.question for t in q.turns]:
-                    raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
-                score = row["score"]
-                # 판정 정확 이전의 보고서 줄은 다시 판정하지 않고 판정 없음으로 둔다.
-                score.setdefault("judged_correct", None)
-                score.setdefault("judge_failed", False)
-                upgraded = q.summary is not None and "summary_units" not in row
-                if upgraded and q.summary is not None:
-                    _score_summary(q, q.summary, row, _report_units(row), defer=True)
+                upgraded = restore(q, row)
             else:
-                answer = _answer_question(q, run_once, stopping)
-                if answer is None:
+                result = answer(q, stopping)
+                if result is None:
                     return
-                row = answer
+                row = result
                 if endpoint is not None:
                     row["endpoint"] = endpoint
                 upgraded = False
             with guard:
                 if stopping():
                     return
-                restored_summary |= upgraded
+                report_upgraded |= upgraded
                 if restored is None:
                     rows[q.id] = row
                     if output:
-                        row["questions"] = [turn.question for turn in q.turns]
-                        # 다시 채점이 문항 파일 없이 정답 핵심 문자열을 읽는다.
-                        if q.turns[-1].must_contain:
-                            row["must_contain"] = list(q.turns[-1].must_contain)
+                        prepare_report(q, row)
                         output.write(json.dumps(row, ensure_ascii=False) + "\n")
                         output.flush()
                 done += 1
@@ -725,8 +770,8 @@ def answer_all(
     finally:
         if output:
             output.close()
-    batch = AnswerBatch(selected, rows, started_at, {"sample": sample, "seed": seed}, report)
-    if restored_summary:
+    batch = AnswerBatch(selected, rows, started_at, settings, report)
+    if report_upgraded:
         _rewrite_report(batch)
     return batch
 
@@ -846,15 +891,9 @@ def judge_pending_rows(
     judges = _judges(judge)
     run = _Fallback(judges, stopped) if judges else None
     batch.settings["judge"] = judges.mode if judges else "local"
-    pending = iter(
-        [q for q in batch.questions if q.id in batch.rows and batch.rows[q.id]["score"].get("judge_pending")]
-    )
     limit = max(1, concurrency or (judges.concurrency if judges else 1))
 
-    def work(q: Question) -> dict[str, Any] | None:
-        if stopped():
-            return None  # 중지 뒤에 시작한 문항은 대기로 남긴다(재개 때 채점).
-        original = batch.rows[q.id]
+    def score_row(q: Question, original: dict[str, Any]) -> dict[str, Any]:
         score = dict(original["score"])
         row = {**original, "score": score}
         if q.summary is not None:
@@ -870,11 +909,29 @@ def judge_pending_rows(
             score.pop("judge_pending")
         return row
 
-    pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="qa-judge")
+    judge_rows(batch, lambda row: bool(row["score"].get("judge_pending")), score_row, stopped, limit)
+
+
+def judge_rows(
+    batch: AnswerBatch,
+    needs_judge: Callable[[dict[str, Any]], bool],
+    score_row: Callable[[Question, dict[str, Any]], dict[str, Any]],
+    stopped: Callable[[], bool],
+    concurrency: int,
+) -> None:
+    """대기 문항을 순서대로 배정하고 완료한 줄마다 보고서를 교체한다."""
+    pending = iter([q for q in batch.questions if q.id in batch.rows and needs_judge(batch.rows[q.id])])
+
+    def work(q: Question) -> dict[str, Any] | None:
+        if stopped():
+            return None  # 중지 뒤에 시작한 문항은 대기로 남긴다(재개 때 채점).
+        return score_row(q, batch.rows[q.id])
+
+    pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="qa-judge")
     running: dict[Future[dict[str, Any] | None], Question] = {}
 
     def fill() -> None:
-        while len(running) < limit and not stopped():
+        while len(running) < concurrency and not stopped():
             q = next(pending, None)
             if q is None:
                 return

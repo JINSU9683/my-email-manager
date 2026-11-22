@@ -387,6 +387,32 @@ def _grep_excerpt(text: str, lo: int, hi: int, pattern: Any) -> str:
     return text[lo:hi].strip()
 
 
+def _chunk_title(ledger: Ledger, number: int) -> str:
+    subject = ledger.get(number).header.get("subject") or "(제목 없음)"
+    return " ".join(str(subject).split())
+
+
+def evidence_lines(ledger: Ledger, numbers: Iterable[int], *, chunks_before: int = 0) -> list[str]:
+    lines = []
+    for n in numbers:
+        e = ledger.get(n)
+        if e.kind == "chunk" and n < chunks_before:
+            lines.append(f"[{n}] 앞에서 본 조각: {_chunk_title(ledger, n)}")
+            continue
+        if e.kind == "query":
+            lines.append(f"조회 조건 [{n}]: {e.label}")
+            files = e.conditions.get("files", [])
+            for file in files if isinstance(files, list) else []:
+                lines.append(
+                    f"첨부: {file['name']} 판 {file['ordinal']}/{file['total']}"
+                    + (" 최신판" if file["is_latest"] else "")
+                    + f" 처음 메일 {file['first_mail_id']}"
+                )
+            continue
+        lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
+    return lines
+
+
 def bounded(text: str) -> str:
     prefix = DATA_BANNER + "\n"
     return prefix + text[: TOOL_RESULT_CHARS - len(prefix)]
@@ -774,33 +800,9 @@ class Executor:
         cited = ", ".join(f"[{s}]" for s in dict.fromkeys(sources)) or "없음"
         return bounded(f"[{n}] 계산: {expression} = {result} (입력 근거 {cited})")
 
-    def _chunk_title(self, number: int) -> str:
-        subject = self.ledger.get(number).header.get("subject") or "(제목 없음)"
-        return " ".join(str(subject).split())
-
-    def _evidence_lines(self, numbers: Iterable[int], *, chunks_before: int = 0) -> list[str]:
-        lines = []
-        for n in numbers:
-            e = self.ledger.get(n)
-            if e.kind == "chunk" and n < chunks_before:
-                lines.append(f"[{n}] 앞에서 본 조각: {self._chunk_title(n)}")
-                continue
-            if e.kind == "query":
-                lines.append(f"조회 조건 [{n}]: {e.label}")
-                files = e.conditions.get("files", [])
-                for file in files if isinstance(files, list) else []:
-                    lines.append(
-                        f"첨부: {file['name']} 판 {file['ordinal']}/{file['total']}"
-                        + (" 최신판" if file["is_latest"] else "")
-                        + f" 처음 메일 {file['first_mail_id']}"
-                    )
-                continue
-            lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
-        return lines
-
     def _evidence(self, result: EvidenceResult, *, first_new_chunk: int | None = None) -> str:
         self.notices.extend(result.notices)
-        lines = self._evidence_lines(result.evidence, chunks_before=first_new_chunk or 0)
+        lines = evidence_lines(self.ledger, result.evidence, chunks_before=first_new_chunk or 0)
         for n in result.images:
             image = self.ledger.image(n)
             lines.append(f"이미지 {n}: 메일 {image.mail_id} {image.description}")
@@ -818,7 +820,7 @@ class Executor:
         chunks = [n for n in numbers if self.ledger.get(n).kind == "chunk"]
         if not any(n >= first_number for n in chunks):
             return None
-        titles = dict.fromkeys(self._chunk_title(n) for n in chunks)
+        titles = dict.fromkeys(_chunk_title(self.ledger, n) for n in chunks)
         first, last = min(numbers), max(numbers)
         ids = (
             f"{first}~{last}"
@@ -845,7 +847,7 @@ class Executor:
             elif entry.kind == "calculation":
                 lines.append(f"[{n}] 계산: {entry.conditions['expression']} = {entry.conditions['result']}")
             else:
-                lines.extend(self._evidence_lines((n,)))
+                lines.extend(evidence_lines(self.ledger, (n,)))
         return DATA_BANNER + "\n" + "\n".join(lines)
 
     def _rows(
