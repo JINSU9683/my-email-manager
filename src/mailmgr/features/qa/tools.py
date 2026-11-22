@@ -791,13 +791,19 @@ class Executor:
             lines.append(f"이미지 {n}: 메일 {image.mail_id} {image.description}")
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
-        lines.append(f"다시 검색 사용: {self.ledger.research_used}")
-        if first_new_chunk is not None:
-            if not any(n >= first_new_chunk and self.ledger.get(n).kind == "chunk" for n in result.evidence):
-                lines.append(NO_NEW_CHUNKS)
-            return DATA_BANNER + "\n" + "\n".join(lines)
         text = "\n".join(lines)
-        return bounded(text)
+        footer = f"\n다시 검색 사용: {self.ledger.research_used}"
+        note = " ".join(result.note.split())[:300].rstrip()
+        if note:
+            footer = f"\n읽기·탐색 메모(근거 아님, 인용하지 않음): {note}" + footer
+        if first_new_chunk is None:
+            if note:
+                room = TOOL_RESULT_CHARS - len(DATA_BANNER) - 1 - len(footer)
+                text = text[:room]
+            return bounded(text + footer)
+        if not any(n >= first_new_chunk and self.ledger.get(n).kind == "chunk" for n in result.evidence):
+            footer += "\n" + NO_NEW_CHUNKS
+        return DATA_BANNER + "\n" + text + footer
 
     def _search_summary(self, numbers: tuple[int, ...], first_number: int) -> str | None:
         chunks = [n for n in numbers if self.ledger.get(n).kind == "chunk"]

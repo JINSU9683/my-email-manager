@@ -298,6 +298,65 @@ def test_explore_accepts_no_start_mail(args):
     assert "sh의 find나 grep" in deps.llm.calls[0][1][0].text
 
 
+def test_explore_returns_cleaned_note_after_evidence():
+    deps = setup(
+        tool("sh", command="grep '검수' mails/2026-11/m-000001.md"),
+        tool("report", quotes=[{"source": 1, "quote": BODY}], note="  본문만\n\t 확인했습니다.  "),
+    )
+    ledger = Ledger()
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert ledger.numbers == {1}
+    evidence = "\n".join(tools.evidence_lines(ledger, (1,)))
+    assert text == (
+        f"{DATA_BANNER}\n{evidence}\n"
+        "읽기·탐색 메모(근거 아님, 인용하지 않음): 본문만 확인했습니다.\n"
+        "다시 검색 사용: 0"
+    )
+
+
+def test_explore_returns_note_after_empty_evidence_and_search_conditions():
+    deps = setup(tool("report", quotes=[], note="다른 달은 확인하지 못했습니다."))
+    ledger = Ledger()
+    ledger.record_search({"tool": "find_attachment", "name": "합성 파일"})
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert not ledger.numbers
+    assert text == (
+        f"{DATA_BANNER}\n"
+        '근거 없음. 찾아본 조건: [{"tool": "find_attachment", "name": "합성 파일"}]\n'
+        "읽기·탐색 메모(근거 아님, 인용하지 않음): 다른 달은 확인하지 못했습니다.\n"
+        "다시 검색 사용: 0"
+    )
+
+
+@pytest.mark.parametrize("note", ["", " \n\t "])
+def test_explore_without_note_keeps_output(note):
+    deps = setup(tool("report", quotes=[], note=note))
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert text == f"{DATA_BANNER}\n근거 없음. 찾아본 조건: []\n다시 검색 사용: 0"
+
+
+def test_explore_keeps_entire_note_when_evidence_fills_output():
+    note = "메" * 299 + "끝"
+    deps = setup(
+        tool("find_attachment", name="보고서"),
+        tool("report", quotes=[], note=note + "한도 밖"),
+    )
+    deps.read.mails = {i: MailText(replace(row(i), subject="제" * 300), (), "", ()) for i in range(1, 13)}
+    ledger = Ledger()
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert len(ledger.numbers) == 13
+    assert len(text) == TOOL_RESULT_CHARS
+    assert text.startswith(f"{DATA_BANNER}\n조회 조건 [1]")
+    assert text.endswith(f"\n읽기·탐색 메모(근거 아님, 인용하지 않음): {note}\n다시 검색 사용: 0")
+
+
 def test_find_attachment_registers_query_with_matched_files():
     deps = setup()
     ledger = Ledger()
