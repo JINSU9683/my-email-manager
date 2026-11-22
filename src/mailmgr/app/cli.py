@@ -726,6 +726,8 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
                 ("tool_errors", "도구 오류"),
                 ("zero_hits", "0줄 도구 호출"),
                 ("capped", "상한 도달"),
+                ("rejected_quotes", "인용 거부"),
+                ("report_retries", "다시 보고"),
                 ("failed", "실행 실패"),
                 ("judge_failed", "판정 실패"),
             )

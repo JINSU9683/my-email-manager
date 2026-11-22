@@ -2,12 +2,14 @@
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
+from mailmgr.core.markdown.excerpt import compact_excerpt, matched_excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.vshell import (
@@ -32,6 +34,14 @@ REPORT_ONLY = (
     "다른 도구는 쓸 수 없습니다."
 )
 PAGE_CHARS = 6000
+_REPORT_QUOTE_LIMIT = 24
+_SOURCE_LABELS = {
+    "mail_header": "머리글",
+    "mail_body": "본문",
+    "quote": "인용부",
+    "attachment_text": "첨부 글",
+    "image_text": "이미지 글",
+}
 _GREP_REPORT = (
     "원천 번호가 있는 덩어리에 답과 대상이 보이면 바로 report하세요. 문맥은 head·sed -n으로 확인하세요."
 )
@@ -77,7 +87,7 @@ REPORT = _spec(
     {
         "quotes": {
             "type": "array",
-            "maxItems": 24,
+            "maxItems": _REPORT_QUOTE_LIMIT,
             "items": {
                 "type": "object",
                 "properties": {"source": {"type": "integer"}, "quote": {"type": "string"}},
@@ -102,6 +112,7 @@ class _State(TypedDict):
     calls: int
     pending: tuple[ToolCall, ...]
     done: bool
+    retry: bool
 
 
 def _chars(message: BaseMessage) -> int:
@@ -156,6 +167,20 @@ def _fit(
     return result
 
 
+def _alternate_quote_source(
+    sources: dict[int, Candidate], source: int, quote: str, check_cancel: Callable[[], None]
+) -> int | None:
+    mail_id = sources[source].row.mail_id
+    for number in reversed(sources):
+        check_cancel()
+        candidate = sources[number]
+        if number == source or candidate.row.mail_id != mail_id:
+            continue
+        if matched_excerpt(candidate.text, quote) is not None:
+            return number
+    return None
+
+
 def explore(
     task: str,
     *,
@@ -168,13 +193,16 @@ def explore(
 ) -> EvidenceResult:
     sources: dict[int, Candidate] = {}
     headers: dict[int, dict[str, object]] = {}
+    source_lines: dict[int, str] = {}
+    accepted: dict[int, dict[str, int]] = {}
     numbers: list[int] = []
     quoted_mails: list[int] = []
     note = ""
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
-    trace: dict[str, Any] = {"calls": 0, "end": "", "capped": False, "tools": [], "reported": []}
+    trace: dict[str, Any] = dict(
+        calls=0, end="", capped=False, tools=[], reported=[], rejected_quotes=0, report_retries=0
+    )
     events: list[dict[str, Any]] | None = [] if history else None
-    source_tool: dict[int, str] = {}
     empty_greps: dict[ProgramKey, dict[str, Any]] = {}
 
     def version(digest: str) -> str | None:
@@ -204,30 +232,30 @@ def explore(
             text = "\n".join(line.text for line in lines[index:end])
             separator = "\n" if result else ""
             location = f"{first.path}:{first.number}: "
-            has_source = first.source is not None and bool(text.strip())
-            prefix = (
-                f"[원천 {len(sources) + 1}] {location}"
-                if has_source
-                else location
-                if first.numbered and first.path
-                else ""
+            original, filename = (
+                tree.passage(first.source, text)
+                if first.source is not None and text.strip()
+                else (None, None)
             )
+            n = len(sources) + 1
+            prefix = location if first.numbered and first.path else ""
+            if original is not None:
+                prefix = f"[원천 {n}] ({_SOURCE_LABELS[original.part]}) {location}"
             room = PAGE_CHARS - size - len(separator) - len(prefix)
             if room < 0 or (text and room == 0):
                 break
             visible = text[:room]
-            if has_source and first.source is not None and visible.strip():
-                original, filename = tree.passage(first.source, visible)
-                n = len(sources) + 1
-                sources[n] = original
+            if original is not None:
+                if not visible.strip():
+                    # 잘린 덩어리에 근거 글자가 남지 않으면 원천 번호도 내보내지 않는다.
+                    break
+                sources[n] = replace(original, text=visible)
                 header = row_header(original.row)
                 if filename is not None:
                     header.update(file_header(filename, None))
                 headers[n] = header
-                source_tool[n] = "sh"
-            elif has_source:
-                # 잘린 덩어리에 근거 글자가 남지 않으면 원천 번호도 내보내지 않는다.
-                break
+                last = first.number + len(visible.splitlines()) - 1
+                source_lines[n] = str(first.number) if first.number == last else f"{first.number}-{last}"
             result.append(separator + prefix + visible)
             size += len(result[-1])
             shown += visible.count("\n") + 1
@@ -305,14 +333,21 @@ def explore(
             empty_greps[key] = payload
         return payload
 
-    def register_quote(source: object, quote: object) -> tuple[int | None, str | None]:
+    def register_quote(item: object, *, retry: bool) -> dict[str, Any]:
+        source = item.get("source") if isinstance(item, dict) else None
+        quote = item.get("quote") if isinstance(item, dict) else None
+        entry = dict(source=source, quote=quote, registered=None, reason=None)
         if type(source) is not int or not isinstance(quote, str):
-            return None, "invalid_quote"
+            return dict(entry, reason="원천 번호와 인용할 글을 넣으세요.")
         original = sources.get(source)
         if original is None:
-            return None, "unknown_source"
+            return dict(entry, reason=f"원천 {source}를 읽은 적이 없습니다.")
         if not deps.read.rows([original.row.mail_id]):
-            return None, "missing_mail"
+            return dict(entry, reason=f"원천 {source}의 메일을 읽을 수 없습니다.")
+        if retry and (previous := accepted.get(source)):
+            matched = matched_excerpt(original.text, quote)
+            if matched is not None and (known := previous.get(compact_excerpt(matched))) is not None:
+                return dict(entry, registered=known, duplicate=True)
         n = ledger.add_passage(
             original.row.mail_id,
             original.text,
@@ -324,22 +359,85 @@ def explore(
             blob_hash=original.blob_hash,
         )
         if n is None:
-            return None, "quote_not_found"
+            reason = f"원천 {source}에 그 글이 없습니다."
+            if not retry and (alternate := _alternate_quote_source(sources, source, quote, check_cancel)):
+                label = _SOURCE_LABELS[sources[alternate].part]
+                reason += f" 같은 메일에서 그 글이 있는 {label}은 원천 {alternate}입니다."
+            return dict(entry, reason=reason)
+        accepted.setdefault(source, {}).setdefault(compact_excerpt(ledger.get(n).text), n)
         numbers.append(n)
         quoted_mails.append(original.row.mail_id)
-        trace["reported"].append({"n": n, "source": source, "tool": source_tool.get(source)})
-        return n, None
+        trace["reported"].append({"n": n, "source": source, "tool": "sh", "method": "quote"})
+        return dict(entry, registered=n)
+
+    def record_report(call: ToolCall, *, retry: bool) -> dict[str, Any] | None:
+        nonlocal note
+        report_note = str(call.args.get("note", ""))
+        if report_note or not retry:
+            note = report_note[:300]
+        quotes = call.args.get("quotes", [])
+        reported: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = []
+        items = quotes if isinstance(quotes, list) else []
+        for index, item in enumerate(items[:_REPORT_QUOTE_LIMIT], 1):
+            check_cancel()
+            entry = register_quote(item, retry=retry)
+            reported.append(entry)
+            if entry["reason"] is not None:
+                rejected.append(dict(index=index, reason=entry["reason"]))
+        excess = len(items) - len(reported)
+        trace["rejected_quotes"] += len(rejected) + excess
+        if excess:
+            reason = f"한 번에 인용 {_REPORT_QUOTE_LIMIT}개까지만 받습니다."
+            rejected.append(dict(index=_REPORT_QUOTE_LIMIT + 1, count=excess, reason=reason))
+            if events is not None:
+                reported.extend(
+                    dict(
+                        source=item.get("source") if isinstance(item, dict) else None,
+                        quote=item.get("quote") if isinstance(item, dict) else None,
+                        registered=None,
+                        reason=reason,
+                    )
+                    for item in items[_REPORT_QUOTE_LIMIT:]
+                )
+        if events is not None:
+            events.append({"report": reported, "note": report_note})
+        if retry or not rejected:
+            return None
+        return dict(
+            registered=[
+                dict(
+                    index=index,
+                    source=entry["source"],
+                    line_range=source_lines[entry["source"]],
+                    n=entry["registered"],
+                )
+                for index, entry in enumerate(reported, 1)
+                if entry["registered"] is not None
+            ],
+            rejected=rejected,
+            note="등록된 항목은 유지됩니다. 거부된 인용을 고쳐 report로 한 번 더 내세요.",
+        )
 
     def agent(state: _State) -> dict[str, Any]:
         check_cancel()
+        retry = state["retry"]
+
+        def stop(reason: str, **updates: object) -> dict[str, Any]:
+            if retry:
+                if events is not None:
+                    events.append({"retry_end": reason})
+            else:
+                trace["end"] = reason
+            return {"done": True, "pending": (), **updates}
+
         if budget.time_left() <= 0:
-            trace["end"] = "time"
-            return {"done": True, "pending": ()}
-        last = state["calls"] >= READER_STEPS
+            return stop("time")
+        last = not retry and state["calls"] >= READER_STEPS
         trace["capped"] = trace["capped"] or last
         if last and events is not None:
             events.append({"report_only": True})
-        tools = (REPORT,) if last else READER_TOOLS
+        tools = (REPORT,) if last or retry else READER_TOOLS
         tool_chars = sum(len(json.dumps(t.native(), ensure_ascii=False)) for t in tools)
         limit = max(
             0, deps.llm.input_chars("qa_reader") - tool_chars - 900 - (len(REPORT_ONLY) if last else 0)
@@ -349,8 +447,11 @@ def explore(
             # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부되고 읽은 것이 모두 버려진다.
             messages = [*messages, HumanMessage(REPORT_ONLY)]
         if sum(_chars(m) for m in messages) > limit:
-            trace["end"] = "too_long"
-            return {"done": True, "pending": ()}
+            return stop("too_long")
+        if retry:
+            trace["report_retries"] += 1
+            if events is not None:
+                events.append({"report_retry": True})
         result = deps.llm.call("qa_reader", messages, tools=tools, time_left=budget.time_left())
         check_cancel()
         calls = state["calls"] + 1
@@ -365,31 +466,20 @@ def explore(
                 event["text"] = result.text
             events.append(event)
         if result.status != "done":
-            trace["end"] = "failed"
-            return {"calls": calls, "done": True, "pending": ()}
+            return stop("failed", calls=calls)
         if len(pending) == 1 and pending[0].name == "report":
-            nonlocal note
-            args = pending[0].args
-            quotes = args.get("quotes", [])
-            report_note = str(args.get("note", ""))
-            note = report_note[:300]
-            reported: list[dict[str, Any]] = []
-            if isinstance(quotes, list):
-                for index, item in enumerate(quotes if events is not None else quotes[:24]):
-                    if index < 24:
-                        check_cancel()
-                    source = item.get("source") if isinstance(item, dict) else None
-                    quote = item.get("quote") if isinstance(item, dict) else None
-                    n, reason = register_quote(source, quote) if index < 24 else (None, "quote_limit")
-                    if events is not None:
-                        reported.append({"source": source, "quote": quote, "registered": n, "reason": reason})
-            if events is not None:
-                events.append({"report": reported, "note": report_note})
-            trace["end"] = "report_after_cap" if last else "report"
+            feedback = record_report(pending[0], retry=retry)
+            if not retry:
+                trace["end"] = "report_after_cap" if last else "report"
+            if feedback is not None:
+                ai = history_message(result.message, pending)
+                response = ToolMessage(
+                    json.dumps(feedback, ensure_ascii=False), tool_call_id=pending[0].id, name="report"
+                )
+                return {"messages": [*messages, ai, response], "calls": calls, "pending": (), "retry": True}
             return {"calls": calls, "done": True, "pending": ()}
-        if calls > READER_STEPS:
-            trace["end"] = "cap"
-            return {"calls": calls, "done": True, "pending": ()}
+        if retry or last:
+            return stop("invalid_retry" if retry else "cap", calls=calls)
         if not pending:
             return {
                 "messages": [*messages, HumanMessage("읽기 도구 또는 report 도구로만 답하세요")],
@@ -458,8 +548,8 @@ def explore(
     )
     messages: list[BaseMessage] = [HumanMessage(f"요청: {task}\n{hint}")]
     graph.compile().invoke(
-        {"messages": messages, "calls": 0, "pending": (), "done": False},
-        {"recursion_limit": 2 * (READER_STEPS + 1) + 3},
+        {"messages": messages, "calls": 0, "pending": (), "done": False, "retry": False},
+        {"recursion_limit": 2 * (READER_STEPS + 2) + 3},
     )
     check_cancel()
     if events is not None:

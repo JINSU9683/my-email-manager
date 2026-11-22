@@ -76,6 +76,8 @@ def _evidence(
             result["file"] = name
     elif evidence.kind in {"passage", "chunk"}:
         result["text"] = evidence.text
+        if evidence.part == "mail_header":
+            result["part"] = evidence.part
         if evidence.table_header:
             result["table_header"] = evidence.table_header
         if name := _file_name(evidence, deps, names):

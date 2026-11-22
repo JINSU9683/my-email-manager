@@ -133,7 +133,12 @@ def test_history_survives_report_judging_and_stays_out_of_screen_summary(tmp_pat
     def run(collect):
         deps = setup(
             tool("sh", command=f"echo '{marker}'; cat mails/2026-11/m-000001.md"),
-            tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
+            tool(
+                "report",
+                quotes=[{"source": 1, "quote": BODY}, {"source": 2, "quote": "원문에 없는 합성 인용"}],
+                note="",
+            ),
+            tool("report", quotes=[{"source": 2, "quote": BODY}], note=""),
         )
         return collect(deps, Budget(), lambda: None)
 
@@ -145,8 +150,13 @@ def test_history_survives_report_judging_and_stays_out_of_screen_summary(tmp_pat
     assert reported["history"][1]["tool"] == "sh" and marker in reported["history"][1]["output"]
     assert reported["history"][-1] == {"end": "report"}
     assert "history" not in reported["trace"]
-    _print_reader_bench(reader_bench.finish(batch))
+    result = reader_bench.finish(batch)
+    assert result["rejected_quotes"] == result["by_type"]["body"]["rejected_quotes"] == 2
+    assert result["report_retries"] == result["by_type"]["body"]["report_retries"] == 1
+    assert reader_bench.aggregate([result, result])["report_retries"] == {"mean": 1, "min": 1, "max": 1}
+    _print_reader_bench(result)
     screen = capsys.readouterr()
+    assert "인용 거부 2" in screen.out and "다시 보고 1" in screen.out
     assert marker not in screen.out + screen.err
 
 

@@ -12,6 +12,7 @@ from mailmgr.features.qa.ports import Candidate, FileRef, MailRow, MailText, QaR
 
 _MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*)?\.md", re.ASCII)
 _MONTH = re.compile(r"\d{4}-\d{2}", re.ASCII)
+_HEADER_FIELDS = 4  # 제목·보낸 사람·받는 사람·날짜만 인용할 수 있다.
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
@@ -227,7 +228,10 @@ class MailShellTree:
                 if ref.kind == "attachment":
                     self.opened_files[ref.blob_hash] = None
         header = self._header(mail)
-        lines = [Line(line, entry.path, n, mail_id=mid) for n, line in enumerate(header, 1)]
+        lines = [
+            Line(line, entry.path, n, f"{path}#header" if n <= _HEADER_FIELDS else None, mail_id=mid)
+            for n, line in enumerate(header, 1)
+        ]
         quoted_at = len(mail.new_body.rstrip().splitlines()) if mail.new_body is not None else None
         for index, line in enumerate(mail.body.splitlines()):
             origin = f"{path}#quote" if quoted_at is not None and index >= quoted_at else path
@@ -263,6 +267,5 @@ class MailShellTree:
         mail_id = self._docs[path].mail_id
         if mail_id is None:
             raise ValueError("메일 원천에 메일 번호가 없습니다")
-        return Candidate(
-            self._rows[mail_id], "mail", "quote" if part else "mail_body", None, None, text
-        ), None
+        mail_part = {"header": "mail_header", "quote": "quote"}.get(part, "mail_body")
+        return Candidate(self._rows[mail_id], "mail", mail_part, None, None, text), None

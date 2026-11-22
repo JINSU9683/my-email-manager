@@ -313,6 +313,13 @@ def rejudge_report(report: Path, judges: ReaderJudges) -> tuple[Path, dict[str, 
     return out, finish(batch)
 
 
+def _rejected_quotes(row: Mapping[str, Any]) -> int:
+    if "rejected_quotes" in row["trace"]:
+        return int(row["trace"]["rejected_quotes"])
+    # 첫 T3c 기준선은 이력에만 인용 거부를 기록했다.
+    return sum(bool(item["reason"]) for event in row.get("history", ()) for item in event.get("report", ()))
+
+
 def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     known = [r for r in rows if r["verdict"] in ("sufficient", "partial", "none")]
     unknown = [r for r in rows if r["verdict"] in ("clean", "misleading")]
@@ -332,6 +339,8 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         tool_errors=sum(bool(t.get("error")) for t in tools),
         zero_hits=sum(t.get("hits") == 0 for t in tools),
         capped=sum(bool(r["trace"].get("capped")) for r in rows),
+        rejected_quotes=sum(_rejected_quotes(r) for r in rows),
+        report_retries=sum(r["trace"].get("report_retries", 0) for r in rows),
         failed=sum(r["failed"] for r in rows),
         judge_failed=sum(r["verdict"] == "judge_failed" for r in rows),
         avg_note_chars=sum(len(r["note"]) for r in rows) / len(rows) if rows else 0.0,

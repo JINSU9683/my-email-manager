@@ -409,7 +409,8 @@ def evidence_lines(ledger: Ledger, numbers: Iterable[int], *, chunks_before: int
                     + f" 처음 메일 {file['first_mail_id']}"
                 )
             continue
-        lines.append(f"[{n}] {json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
+        label = "(머리글) " if e.part == "mail_header" else ""
+        lines.append(f"[{n}] {label}{json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
     return lines
 
 
