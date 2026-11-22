@@ -12,6 +12,8 @@ import regex
 
 # 대상 하나를 찾는 데 쓰는 시간(초). 넘으면 GrepError.
 GREP_TIMEOUT_S = 0.5
+# 전체 자료를 보는 글자 찾기는 최신 메일부터 이 시간만 쓴다.
+GREP_SECONDS = 3.0
 # 한 줄이 이보다 길면 맞은 자리 앞뒤 LONG_CONTEXT자만 보인다(표·한 줄 본문).
 LONG_LINE = 600
 LONG_CONTEXT = 300

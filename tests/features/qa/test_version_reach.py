@@ -42,18 +42,18 @@ def read_payload(deps, ledger=None):
 
 
 def test_read_mail_files_carry_version_and_latest():
-    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""))
+    deps = versioned(tool("read", mail_id=1), tool("report", quotes=[], note=""))
     payload, _ = read_payload(deps)
     note = payload["files"][0]["version_note"]
     assert "판 1/3" in note and "최신판은 검토_v3.pdf" in note
     assert "처음 [" in note and "메일 3" in note
-    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""), digest="h3")
+    deps = versioned(tool("read", mail_id=1), tool("report", quotes=[], note=""), digest="h3")
     payload, _ = read_payload(deps)
     assert "판 3/3" in payload["files"][0]["version_note"] and "최신판" in payload["files"][0]["version_note"]
 
 
 def test_read_mail_file_without_family_has_no_version():
-    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""), family=False)
+    deps = versioned(tool("read", mail_id=1), tool("report", quotes=[], note=""), family=False)
     ledger = Ledger()
     payload, result = read_payload(deps, ledger)
     assert payload["files"][0] == dict(
@@ -67,10 +67,8 @@ def test_read_mail_file_without_family_has_no_version():
     assert not ledger.numbers and result.evidence == ()
 
 
-def test_read_file_latest_version_has_note():
-    deps = versioned(
-        tool("read_file", mail_id=1, blob_hash="h3"), tool("report", quotes=[], note=""), digest="h3"
-    )
+def test_read_latest_version_has_note():
+    deps = versioned(tool("read", mail_id=1, blob_hash="h3"), tool("report", quotes=[], note=""), digest="h3")
     payload, result = read_payload(deps)
     assert payload["version_note"] == "이 파일은 판 3/3, 최신판이다."
     assert payload["version_evidence"] in result.evidence
@@ -102,13 +100,13 @@ def test_search_candidate_attachment_header_shows_version(digest, family):
     assert deps.search.calls[0][1]["limit"] == 8
 
 
-@pytest.mark.parametrize("name", ["body", "read_file", "semantic_search"])
+@pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_version_text_registered_as_query_evidence_and_citable(name):
     responses = (
         [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
         if name == "semantic_search"
         else [
-            tool("read_file", mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("read", mail_id=1, **({"blob_hash": "h1"} if name == "read" else {})),
             tool("report", quotes=[], note=""),
         ]
     )
@@ -171,13 +169,13 @@ def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
     assert {c["header"]["version_evidence"] for c in sent["candidates"]} == {queries[0].number}
 
 
-@pytest.mark.parametrize("name", ["body", "read_file", "semantic_search"])
+@pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_hidden_latest_version_never_leaks_through_version_notes(name):
     responses = (
         [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
         if name == "semantic_search"
         else [
-            tool("read_file", mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("read", mail_id=1, **({"blob_hash": "h1"} if name == "read" else {})),
             tool("report", quotes=[], note=""),
         ]
     )

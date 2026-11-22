@@ -8,6 +8,7 @@ from langchain_core.messages import BaseMessage
 
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolSpec
+from mailmgr.features.qa.domain.okf import OkfName
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,7 @@ class GrepTarget:
     blob_hash: str | None
     text: str
     file_name: str | None = None
+    okf_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -219,11 +221,17 @@ class QaReadPort(Protocol):
         ...
 
     def grep_targets(
-        self, query: MailQuery, mail_ids: Sequence[int] | None = None, scope: str = "all"
+        self,
+        query: MailQuery,
+        mail_ids: Sequence[int] | None = None,
+        scope: str = "all",
+        *,
+        okf_path_matches: Callable[[str], bool] | None = None,
     ) -> Iterator[GrepTarget]:
-        """메인 grep이 찾을 글. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
+        """글자 찾기 대상. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
 
-        mail_ids가 있으면 그 대상 메일만 보고 query는 쓰지 않는다. scope는 body·attachments·all.
+        메인은 mail_ids가 있으면 query를 쓰지 않는다. 직접 탐색은 OKF 주소와 모든 좁히기 조건을 적용한다.
+        scope는 body·attachments·all.
         """
         ...
 
@@ -250,6 +258,12 @@ class QaReadPort(Protocol):
         ...
 
     def okf_read(self, path: str) -> str | None: ...
+    def okf_names(self) -> Sequence[OkfName]: ...
+    def okf_source(self, path: str) -> tuple[int, str | None] | None:
+        """메일 또는 첨부 글 문서가 가리키는 메일 번호와 첨부 해시."""
+        ...
+
+    def okf_mail_path(self, mail_id: int) -> str | None: ...
     def rows(self, mail_ids: Sequence[int]) -> list[MailRow]: ...
     def mailbox_filter(self, query: MailQuery) -> dict[str, object] | None: ...
 

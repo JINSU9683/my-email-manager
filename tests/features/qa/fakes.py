@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa.domain.grep import matching_lines
+from mailmgr.features.qa.domain.okf import OkfName, thread_path
 from mailmgr.features.qa.ports import (
     AttachmentFile,
     AttachmentMatches,
@@ -198,16 +199,28 @@ class FakeRead:
                 ]
         return GrepResult(tuple(hits[:limit]), len(hits))
 
-    def grep_targets(self, query, mail_ids=None, scope="all"):
+    def grep_targets(self, query, mail_ids=None, scope="all", *, okf_path_matches=None):
         self.grep_target_calls = [*getattr(self, "grep_target_calls", []), (query, mail_ids, scope)]
         ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
         for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
             mail = self.mails[mid]
-            if scope in {"body", "all"}:
-                yield GrepTarget(mail.row, "mail", "mail_body", None, None, mail.body)
+            date = (mail.row.date or "")[:10]
+            if okf_path_matches and (
+                not (query.date_from or "") <= date <= (query.date_to or "9999-12-31")
+                or (
+                    query.sender and query.sender.casefold() not in (mail.row.sender_address or "").casefold()
+                )
+            ):
+                continue
+            path = self.okf_mail_path(mid) if okf_path_matches else None
+            if scope in {"body", "all"} and (not okf_path_matches or okf_path_matches(path)):
+                yield GrepTarget(mail.row, "mail", "mail_body", None, None, mail.body, okf_path=path)
             if scope not in {"attachments", "all"}:
                 continue
-            for f in mail.files:
+            for n, f in enumerate(mail.files, 1):
+                file_path = f"{path[:-3]}.a{n}.md" if path and f.kind == "attachment" and f.has_text else path
+                if okf_path_matches and not okf_path_matches(file_path):
+                    continue
                 if f.kind == "attachment" and f.name:
                     yield GrepTarget(
                         mail.row,
@@ -217,12 +230,15 @@ class FakeRead:
                         f.blob_hash,
                         f"첨부 파일 이름: {f.name}",
                         f.name,
+                        file_path,
                     )
                 content = self.files.get((mid, f.blob_hash))
                 if content:
                     kind = "image" if f.kind == "image" else "attachment"
                     part = "image_text" if kind == "image" else "attachment_text"
-                    yield GrepTarget(mail.row, kind, part, f.attachment_id, f.blob_hash, content, f.name)
+                    yield GrepTarget(
+                        mail.row, kind, part, f.attachment_id, f.blob_hash, content, f.name, file_path
+                    )
 
     def sql_search(self, sql, *, limit=50):
         self.sql_calls = [*getattr(self, "sql_calls", []), sql]
@@ -253,6 +269,37 @@ class FakeRead:
 
     def okf_read(self, path):
         return self.docs.get(path)
+
+    def okf_names(self):
+        if hasattr(self, "names"):
+            return self.names
+        return [
+            OkfName(
+                self.okf_mail_path(m.row.mail_id),
+                "mail",
+                m.row.subject,
+                m.row.date,
+                m.row.mail_id,
+                thread_path(m.row.thread_id),
+            )
+            for m in self.mails.values()
+        ]
+
+    def okf_mail_path(self, mail_id):
+        mail = self.mails.get(mail_id)
+        return f"mails/{(mail.row.date or '2026-11')[:7]}/m-{mail_id:06d}.md" if mail else None
+
+    def okf_source(self, path):
+        if path not in self.docs:
+            return None
+        for mid, mail in self.mails.items():
+            mail_path = self.okf_mail_path(mid)
+            if path == mail_path:
+                return mid, None
+            for n, ref in enumerate(mail.files, 1):
+                if path == f"{mail_path[:-3]}.a{n}.md":
+                    return mid, ref.blob_hash
+        return None
 
     def rows(self, mail_ids):
         return [self.mails[mid].row for mid in mail_ids if mid in self.mails]

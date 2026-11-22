@@ -3,6 +3,7 @@
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, time
+from os import utime
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,7 @@ def reader(store: Store) -> QaReader:
     return QaReader(store.writer, store.data_dir, store.config)
 
 
-def test_okf_read_refuses_thread_card_documents(qa_store: Store) -> None:
+def test_okf_read_refuses_ai_documents(qa_store: Store) -> None:
     root = qa_store.data_dir / "okf"
     (root / "ai/threads").mkdir(parents=True)
     (root / "ai/threads/t-000001.md").write_text("합성 카드 안내", encoding="utf-8")
@@ -28,7 +29,98 @@ def test_okf_read_refuses_thread_card_documents(qa_store: Store) -> None:
     assert port.okf_read("ai/threads/t-000001.md") is None
     assert port.okf_read("ai\\threads\\t-000001.md") is None
     assert port.okf_read("ai/threads/index.md") is None
-    assert port.okf_read("ai/index.md") == "목록"
+    assert port.okf_read("ai/index.md") is None
+
+
+def _write_okf(store: Store, path: str, frontmatter: str) -> Path:
+    file = store.data_dir / "okf" / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(f"---\n{frontmatter}\n---\n합성 문서", encoding="utf-8")
+    return file
+
+
+def test_okf_names_refresh_metadata_and_recheck_visibility(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, date="2026-11-10T00:00:00Z", thread=1)
+    add_mail(conn, 2, state="excluded", date="2026-11-12T00:00:00Z", thread=1)
+    mail = "mails/2026-11/m-000001.md"
+    header = (
+        'type: Mail\ntitle: "[요청] 도면"\nmail_id: 1\nsent_at: "2026-11-10T00:00:00Z"\n'
+        "thread: ../../threads/t-000001.md"
+    )
+    stored = _write_okf(qa_store, mail, header)
+    attachment = "mails/2026-11/m-000001.a1.md"
+    _write_okf(qa_store, attachment, "type: AttachmentText\ntitle: 도면.pdf\nmail: m-000001.md")
+    thread = "threads/t-000001.md"
+    _write_okf(qa_store, thread, "type: Thread\ntitle: 도면 논의\nthread_id: 1")
+    _write_okf(qa_store, "mails/2026-11/m-000002.md", "type: Mail\ntitle: 제외\nmail_id: 2")
+    _write_okf(
+        qa_store,
+        "mails/2026-11/m-000002.a1.md",
+        "type: AttachmentText\ntitle: 제외 첨부\nmail: m-000002.md",
+    )
+    _write_okf(qa_store, "ai/threads/t-000001.md", "type: Thread\ntitle: 카드\nthread_id: 1")
+    _write_okf(qa_store, "files/excluded.md", "type: Mail\ntitle: 원본 파일\nmail_id: 1")
+    port = reader(qa_store)
+    names = {d.path: d for d in port.okf_names()}
+    assert set(names) == {mail, attachment, thread}
+    assert (names[mail].title, names[mail].thread_path) == ("[요청] 도면", thread)
+    assert (names[attachment].mail_id, names[attachment].date) == (1, "2026-11-10T00:00:00Z")
+    assert names[thread].date == "2026-11-10T00:00:00Z"
+    assert port.okf_read("mails/2026-11/m-000002.a1.md") is None
+
+    mtime = stored.stat().st_mtime_ns
+    _write_okf(qa_store, mail, header.replace("도면", "일정"))
+    utime(stored, ns=(mtime, mtime + 2_000_000_000))
+    assert next(d for d in port.okf_names() if d.path == mail).title == "[요청] 일정"
+    conn.execute("UPDATE triage_override SET state='excluded' WHERE mail_id=1")
+    assert not port.okf_names()
+    assert port.okf_read(thread) is None
+
+
+def test_dci_resolves_attachment_document_and_filters_grep_targets(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, sender="alpha@x", date="2026-11-10T00:00:00Z")
+    add_mail(conn, 2, sender="beta@x", date="2026-11-12T00:00:00Z")
+    conn.execute(
+        "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,is_inline,method)"
+        " VALUES (1,1,'본문.png',?,1,'file')",
+        ("b" * 64,),
+    )
+    add_file(conn, 1)
+    conn.execute("UPDATE attachment SET ordinal=2 WHERE mail_id=1 AND filename='문서.pdf'")
+    mail = "mails/2026-11/m-000001.md"
+    attachment = "mails/2026-11/m-000001.a1.md"
+    _write_okf(qa_store, mail, "type: Mail\ntitle: 자료\nmail_id: 1")
+    _write_okf(qa_store, attachment, "type: AttachmentText\ntitle: 문서.pdf\nmail: m-000001.md")
+    port = reader(qa_store)
+    assert port.okf_source(mail) == (1, None)
+    assert port.okf_source(attachment) == (1, "a" * 64)
+    assert port.okf_source("mails/2026-11/m-000001.a2.md") is None
+    query = MailQuery(sender="alpha", date_to="2026-11-11")
+    targets = list(port.grep_targets(query, [1, 2], okf_path_matches=lambda _: True))
+    assert [(t.part, t.okf_path) for t in targets] == [
+        ("mail_body", mail),
+        ("file_name", attachment),
+        ("attachment_text", attachment),
+    ]
+
+
+def test_dci_narrows_paths_before_reading_db_text(qa_store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, date="2026-10-01T00:00:00Z")
+    add_mail(conn, 2, date="2026-11-01T00:00:00Z")
+    port = reader(qa_store)
+    read = port.mail_text
+    called = []
+
+    def mail_text(mid: int):
+        called.append(mid)
+        return read(mid)
+
+    monkeypatch.setattr(port, "mail_text", mail_text)
+    targets = list(port.grep_targets(MailQuery(), okf_path_matches=lambda p: p.startswith("mails/2026-10/")))
+    assert called == [1] and [t.row.mail_id for t in targets] == [1]
 
 
 @pytest.mark.parametrize(
@@ -182,8 +274,8 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
 
     deps = replace(
         setup(
-            tool("read_file", mail_id=1),
-            tool("report", quotes=[{"source": 1, "quote": QUOTE}], note=""),
+            tool("read", mail_id=1),
+            tool("report", quotes=[{"source": 2, "quote": QUOTE}], note=""),
         ),
         read=read,
     )
@@ -278,11 +370,13 @@ def test_okf_read_markdown_and_symlink_escape(qa_store: Store, tmp_path: Path) -
     assert reader(qa_store).okf_read("missing.md") is None
     outside = tmp_path / "outside.md"
     outside.write_text("밖", encoding="utf-8")
+    escape = root / "mails/2026-11/escape.md"
+    escape.parent.mkdir(parents=True)
     try:
-        (root / "escape.md").symlink_to(outside)
+        escape.symlink_to(outside)
     except OSError:
         pytest.skip("심볼릭 링크 생성 권한 없음")
-    assert reader(qa_store).okf_read("escape.md") is None
+    assert reader(qa_store).okf_read("mails/2026-11/escape.md") is None
 
 
 def test_okf_read_rejects_existing_forbidden_files(qa_store: Store, tmp_path: Path) -> None:

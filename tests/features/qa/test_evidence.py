@@ -84,7 +84,7 @@ def test_no_relevant_rewrites_then_relaxes_filters():
     assert deps.search.calls[2][1]["people"] == ()
 
 
-def test_without_filters_rewrites_then_explores_okf():
+def test_without_filters_rewrites_then_starts_direct_exploration():
     deps = setup(
         EMPTY, EMPTY, tool("report", quotes=[], note="없음"), outcomes=[SearchOutcome((), False)] * 2
     )
@@ -92,7 +92,8 @@ def test_without_filters_rewrites_then_explores_okf():
     result = find(deps, ledger)
     assert result.evidence == () and ledger.research_used == 2
     assert [c[0] for c in deps.llm.calls] == ["qa_evidence", "qa_evidence", "qa_reader"]
-    assert "메일" in str(deps.llm.calls[-1][1])
+    (message,) = deps.llm.calls[-1][1]
+    assert "이름 찾기(glob)나 글자 찾기(grep)로 시작하세요" in message.text
 
 
 def test_research_budget_shared_across_calls():

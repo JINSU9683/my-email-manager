@@ -19,7 +19,13 @@ from mailmgr.core.markdown.excerpt import MAX_CHARS, MIN_CHARS
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.domain.text_grep import GrepError, GrepResult, grep_text, options_from_args
+from mailmgr.features.qa.domain.text_grep import (
+    GREP_SECONDS,
+    GrepError,
+    GrepResult,
+    grep_text,
+    options_from_args,
+)
 from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.ports import (
@@ -49,8 +55,6 @@ TOOL_RESULT_CHARS = 3000
 GREP_LINES = 8
 GREP_REST_MAILS = 10
 GREP_REST_CHARS = 200
-# 메인 grep(후보 12): 정규식은 사전 거르기가 없어 최신 메일부터 이 시간만 찾는다. 덩어리 글 표시 상한.
-GREP_SECONDS = 3.0
 GREP_BLOCK_CHARS = 600
 GREP_QUERY_ROWS = 100
 GREP_FLAGS = (
@@ -121,9 +125,9 @@ MAIN_TOOLS = (
     ),
     _spec(
         "explore",
-        "메일·스레드·첨부 원문 또는 OKF에서 근거를 읽는다. "
-        "mail_ids는 시작 메일 1~5통이며, 여러 메일을 읽어야 하면 한 번에 함께 넣는다",
-        {"task": _STRING, "mail_ids": {"type": "array", "items": _MAIL, "minItems": 1, "maxItems": 5}},
+        "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. "
+        "mail_ids(0~5통)는 출발점 힌트이며 찾는 범위는 전체 자료다",
+        {"task": _STRING, "mail_ids": {"type": "array", "items": _MAIL, "maxItems": 5}},
         "task",
     ),
     _spec("count_mails", "조건에 맞는 메일 수를 센다", _QUERY),

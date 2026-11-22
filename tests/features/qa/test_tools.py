@@ -276,7 +276,6 @@ def test_thread_without_card_shows_compact_overview():
         ("count_mails", {"state": "excluded"}),
         ("explore", {"task": "x", "mail_id": 1}),
         ("explore", {"task": "x", "mail_ids": [True]}),
-        ("explore", {"task": "x", "mail_ids": []}),
         ("explore", {"task": "x", "mail_ids": [1, 2, 3, 4, 5, 6]}),
         ("list_mails", {"order": "bad"}),
         ("find_attachment", {"name": ""}),
@@ -290,6 +289,13 @@ def test_invalid_arguments_never_reach_ports(name, args):
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool(name, **args))
     assert "올바르지" in text
     assert not ledger.numbers and not deps.search.calls
+
+
+@pytest.mark.parametrize("args", [{}, {"mail_ids": []}])
+def test_explore_accepts_no_start_mail(args):
+    deps = setup(tool("report", quotes=[], note=""))
+    Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("explore", task="찾기", **args))
+    assert "이름 찾기(glob)" in deps.llm.calls[0][1][0].text
 
 
 def test_find_attachment_registers_query_with_matched_files():

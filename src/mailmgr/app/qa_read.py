@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time as clock
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
 from mailmgr.features.attachments.qa_read import blobs_with_text, doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
+from mailmgr.features.ingestion.okf import listed_attachments, mail_document_path
 from mailmgr.features.ingestion.qa_read import (
     attachment_hashes,
     attachment_hashes_matching,
@@ -45,6 +51,14 @@ from mailmgr.features.interpretation.qa_read import (
     thread_card_summary,
 )
 from mailmgr.features.qa.domain.grep import like_key, matching_lines, squash
+from mailmgr.features.qa.domain.okf import (
+    MAIL_DOCUMENT,
+    THREAD_DOCUMENT,
+    OkfName,
+    okf_link,
+    safe_okf_path,
+    thread_path,
+)
 from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
@@ -126,7 +140,7 @@ def _sql_value(value: object) -> object:
 
 
 class QaReader:
-    """요청 스레드가 소유한 연결을 사용한다. 조회 결과는 캐시하지 않는다."""
+    """요청 스레드가 소유한 연결을 쓰고, 파일이 그대로면 OKF 문서 머리를 다시 읽지 않는다."""
 
     def __init__(
         self,
@@ -138,6 +152,8 @@ class QaReader:
     ) -> None:
         self.conn, self.data_dir, self.filenames = conn, data_dir, filenames
         self.config = config or default_config_store()
+        self._okf_root = (data_dir / "okf").resolve()
+        self._okf_headers: dict[Path, tuple[int, int, dict[str, Any]]] = {}
         self.cte = (
             "WITH target AS NOT MATERIALIZED (SELECT i.*,s.state FROM ("  # noqa: S608 - 기능별 고정 SQL
             + mail_relation()
@@ -441,23 +457,49 @@ class QaReader:
         return tuple(result)
 
     def grep_targets(
-        self, query: MailQuery, mail_ids: Sequence[int] | None = None, scope: str = "all"
+        self,
+        query: MailQuery,
+        mail_ids: Sequence[int] | None = None,
+        scope: str = "all",
+        *,
+        okf_path_matches: Callable[[str], bool] | None = None,
     ) -> Iterator[GrepTarget]:
-        if mail_ids is not None:
-            rows = self.rows(mail_ids)
-            rows.sort(key=lambda r: (r.date or "", r.mail_id), reverse=True)
+        targets: Iterator[tuple[int, str | None]]
+        if mail_ids is not None and okf_path_matches is None:
+            rows = sorted(self.rows(mail_ids), key=lambda r: (r.date or "", r.mail_id), reverse=True)
+            targets = ((r.mail_id, None) for r in rows)
         else:
             where, args = self._where(query)
-            rows = [self._row(r) for r in self._select(where, args, " ORDER BY m.time DESC,m.id DESC")]
-        for row in rows:
-            mail = self.mail_text(row.mail_id)
+            if mail_ids is not None:
+                where += " AND m.id IN (SELECT value FROM json_each(?))"
+                args.append(json.dumps(list(mail_ids)))
+            selected = self._select(where, args, " ORDER BY m.time DESC,m.id DESC")
+            targets = ((r["id"], self._mail_document_path(r) if okf_path_matches else None) for r in selected)
+        want_body = scope in {"body", "all"}
+        want_files = scope in {"attachments", "all"}
+        for mid, mail_path in targets:
+            keep_mail = okf_path_matches is None or (mail_path is not None and okf_path_matches(mail_path))
+            paths: dict[int, str] = {}
+            if not keep_mail:
+                if want_files and mail_path:
+                    paths = self._attachment_paths(mid, mail_path, okf_path_matches)
+                if not paths:
+                    continue
+            mail = self.mail_text(mid)
             if mail is None:
                 continue
-            if scope in {"body", "all"}:
-                yield GrepTarget(row, "mail", "mail_body", None, None, mail.body)
-            if scope not in {"attachments", "all"}:
+            row = mail.row
+            if want_body and keep_mail:
+                yield GrepTarget(row, "mail", "mail_body", None, None, mail.body, okf_path=mail_path)
+            if not want_files:
                 continue
+            if keep_mail and mail_path and mail.files:
+                paths = self._attachment_paths(mid, mail_path)
             for ref in mail.files:
+                file_path = paths.get(ref.attachment_id) if ref.attachment_id is not None else None
+                path = file_path or mail_path
+                if okf_path_matches and (path is None or not okf_path_matches(path)):
+                    continue
                 if ref.kind == "attachment" and ref.name:
                     yield GrepTarget(
                         row,
@@ -467,6 +509,7 @@ class QaReader:
                         ref.blob_hash,
                         f"첨부 파일 이름: {ref.name}",
                         ref.name,
+                        path,
                     )
                 text = self.file_text(row.mail_id, ref.blob_hash)
                 if text:
@@ -479,6 +522,7 @@ class QaReader:
                         ref.blob_hash,
                         text,
                         ref.name,
+                        path,
                     )
 
     def sql_search(self, sql: str, *, limit: int = 50) -> SqlResult:
@@ -687,27 +731,170 @@ class QaReader:
                 break
         return result
 
-    def okf_read(self, path: str) -> str | None:
-        relative = Path(path.replace("\\", "/"))
-        if relative.is_absolute() or PureWindowsPath(path).drive or ".." in relative.parts:
+    @staticmethod
+    def _mail_document_path(row: sqlite3.Row) -> str:
+        return mail_document_path(row["id"], row["sent_at"] or row["time"] or row["created_at"])
+
+    def okf_mail_path(self, mail_id: int) -> str | None:
+        rows = self._select("m.id=?", (mail_id,))
+        return self._mail_document_path(rows[0]) if rows else None
+
+    def _okf_file(self, path: str) -> Path | None:
+        relative = safe_okf_path(path)
+        if relative is None:
             return None
-        if relative.suffix != ".md" or "files" in relative.parts:
-            return None
-        if tuple(p.casefold() for p in relative.parts[:2]) == ("ai", "threads"):
-            return None
-        root = (self.data_dir / "okf").resolve()
         try:
-            candidate = (root / relative).resolve()
-            if not candidate.is_relative_to(root) or "files" in candidate.relative_to(root).parts:
-                return None
-            if tuple(p.casefold() for p in candidate.relative_to(root).parts[:2]) == ("ai", "threads"):
-                return None
-            if (match := re.fullmatch(r"m-(\d+)(?:\.a\d+)?\.md", candidate.name)) and not self.rows(
-                [int(match[1])]
-            ):
-                return None
-            return candidate.read_text(encoding="utf-8")
-        except (OSError, ValueError, UnicodeError):
+            candidate = (self._okf_root / relative).resolve(strict=True)
+            actual = candidate.relative_to(self._okf_root).as_posix()
+            if safe_okf_path(actual) and actual.casefold() == relative.casefold() and candidate.is_file():
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    def _okf_header(self, file: Path) -> dict[str, Any]:
+        try:
+            stat = file.stat()
+            cached = self._okf_headers.get(file)
+            if cached is not None and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+                return cached[2]
+            with file.open(encoding="utf-8") as stream:
+                starts = stream.readline().rstrip() == "---"
+                header = []
+                if starts:
+                    for line in stream:
+                        if line.rstrip() == "---":
+                            break
+                        header.append(line)
+                    else:
+                        header.clear()
+            parsed = YAML(typ="safe").load("".join(header)) if header else None
+        except (OSError, UnicodeError, YAMLError, ValueError):
+            return {}
+        result = parsed if isinstance(parsed, dict) else {}
+        self._okf_headers[file] = (stat.st_mtime_ns, stat.st_size, result)
+        return result
+
+    @staticmethod
+    def _okf_owner(path: str, info: dict[str, Any]) -> int | None:
+        match = MAIL_DOCUMENT.fullmatch(PurePosixPath(path).name)
+        if match is None:
+            return None
+        if match[2] is None:
+            owner = info.get("mail_id")
+            return owner if type(owner) is int and 1 <= owner < 2**63 and owner == int(match[1]) else None
+        owner_link = info.get("mail")
+        if not isinstance(owner_link, str):
+            return None
+        owner_path = safe_okf_path(okf_link(path, owner_link))
+        if owner_path is None or not owner_path.startswith("mails/"):
+            return None
+        parent = MAIL_DOCUMENT.fullmatch(PurePosixPath(owner_path).name)
+        mid = int(parent[1]) if parent and parent[2] is None else 0
+        return mid if 1 <= mid < 2**63 else None
+
+    def _attachment_paths(
+        self, mid: int, mail_path: str, matches: Callable[[str], bool] | None = None
+    ) -> dict[int, str]:
+        paths = {}
+        for number, attachment in enumerate(listed_attachments(self.conn, mid), 1):
+            path = f"{mail_path[:-3]}.a{number}.md"
+            if (matches is None or matches(path)) and self._okf_file(path) is not None:
+                paths[attachment["id"]] = path
+        return paths
+
+    def okf_source(self, path: str) -> tuple[int, str | None] | None:
+        file = self._okf_file(path)
+        if file is None or not (match := MAIL_DOCUMENT.fullmatch(file.name)):
+            return None
+        relative = file.relative_to(self._okf_root).as_posix()
+        if not relative.startswith("mails/"):
+            return None
+        info = self._okf_header(file)
+        mid = self._okf_owner(relative, info)
+        if mid is None or not self._select("m.id=?", (mid,)):
+            return None
+        if match[2] is None:
+            return mid, None
+        attachments = listed_attachments(self.conn, mid)
+        file_link = info.get("file")
+        if isinstance(file_link, str):
+            stored = PurePosixPath(file_link).stem
+            if re.fullmatch(r"[a-f0-9]{64}", stored):
+                return (mid, stored) if any(a["blob_hash"] == stored for a in attachments) else None
+        number = int(match[2])
+        if number > len(attachments):
+            return None
+        item = attachments[number - 1]
+        if not item["blob_hash"] or label(item["filename"] or "(unnamed)") != info.get("title"):
+            return None
+        return mid, item["blob_hash"]
+
+    def okf_names(self) -> tuple[OkfName, ...]:
+        visible = self.conn.execute(
+            self.cte + "SELECT id,thread_id,COALESCE(sent_at,time,created_at) AS date FROM target"  # noqa: S608
+        )
+        dated = {row["id"]: (row["date"], row["thread_id"]) for row in visible}
+        latest: dict[int, str] = {}
+        for date_value, tid in dated.values():
+            if tid is not None:
+                latest[tid] = max(latest.get(tid, ""), date_value)
+        names: list[OkfName] = []
+        paths: set[Path] = set()
+        for candidate in (*self._okf_root.glob("mails/*/*.md"), *self._okf_root.glob("threads/*.md")):
+            relative = candidate.relative_to(self._okf_root).as_posix()
+            if (file := self._okf_file(relative)) is None:
+                continue
+            paths.add(file)
+            info = self._okf_header(file)
+            title = info.get("title")
+            kind = info.get("type")
+            if not isinstance(title, str):
+                continue
+            date_hint = info.get("sent_at")
+            if isinstance(date_hint, date):
+                date_hint = date_hint.isoformat()
+            if not isinstance(date_hint, str):
+                date_hint = None
+            if kind == "Thread" and relative.startswith("threads/"):
+                tid = info.get("thread_id")
+                if type(tid) is int and tid in latest:
+                    names.append(OkfName(relative, "thread", title, date_hint or latest[tid]))
+            elif kind in ("Mail", "AttachmentText") and relative.startswith("mails/"):
+                mid = self._okf_owner(relative, info)
+                if mid not in dated:
+                    continue
+                date_value, tid = dated[mid]
+                link = info.get("thread")
+                thread = safe_okf_path(okf_link(relative, link)) if isinstance(link, str) else None
+                names.append(
+                    OkfName(
+                        relative,
+                        "mail" if kind == "Mail" else "attachment",
+                        title,
+                        date_hint or date_value,
+                        mid,
+                        thread or thread_path(tid),
+                    )
+                )
+        self._okf_headers = {p: value for p, value in self._okf_headers.items() if p in paths}
+        return tuple(names)
+
+    def okf_read(self, path: str) -> str | None:
+        file = self._okf_file(path)
+        if file is None:
+            return None
+        try:
+            if MAIL_DOCUMENT.fullmatch(file.name):
+                mid = self._okf_owner(file.relative_to(self._okf_root).as_posix(), self._okf_header(file))
+                if mid is None or not self._select("m.id=?", (mid,)):
+                    return None
+            if match := THREAD_DOCUMENT.fullmatch(file.name):
+                tid = int(match[1])
+                if not 1 <= tid < 2**63 or not self._select("m.thread_id=?", (tid,), " LIMIT 1"):
+                    return None
+            return file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
             return None
 
     def mailbox_filter(self, query: MailQuery) -> dict[str, object] | None:
