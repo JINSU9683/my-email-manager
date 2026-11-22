@@ -3,7 +3,8 @@
 import json
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
@@ -32,6 +33,24 @@ class ReaderJudgement:
 
 
 ReaderJudge = Callable[[str, bool], ReaderJudgement | None]
+
+READER_STEPS_RANGE = range(1, 51)
+
+
+@contextmanager
+def reader_steps(steps: int | None) -> Iterator[None]:
+    """측정 동안만 읽기·탐색 호출 상한을 바꾼다(판 사이 상한을 맞춰 도구 차이만 보려고)."""
+    if steps is None:
+        yield
+        return
+    if steps not in READER_STEPS_RANGE:
+        raise ValueError("읽기·탐색 호출 상한은 1~50이어야 합니다")
+    previous = reader.READER_STEPS
+    reader.READER_STEPS = steps
+    try:
+        yield
+    finally:
+        reader.READER_STEPS = previous
 
 
 @dataclass(frozen=True)
@@ -109,6 +128,7 @@ def _empty_row(turn: evaluation.QuestionTurn) -> dict[str, Any]:
     return dict(
         answer_mail_ids=list(turn.answer_mail_ids),
         start_mail_ids=[],
+        reader_steps=reader.READER_STEPS,
         reported_evidence=[],
         reported_mail_ids=[],
         overlap_count=0,

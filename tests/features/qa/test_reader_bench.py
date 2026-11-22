@@ -220,3 +220,15 @@ def test_repeats_aggregate_per_run_rates_and_types(reader, tmp_path):
     assert result["by_type"]["body"]["sufficient_rate"] == {"mean": 0.5, "min": 0.0, "max": 1.0}
     assert result["by_type"]["same_attachment"]["sufficient_rate"]["max"] == 0
     assert result["tool_errors"]["mean"] == result["zero_hits"]["mean"] == result["capped"]["mean"] == 2
+
+
+def test_reader_steps_override_is_scoped_and_validated():
+    original = reader_bench.reader.READER_STEPS
+    with reader_bench.reader_steps(20):
+        assert reader_bench.reader.READER_STEPS == 20
+        assert reader_bench._empty_row(question().turns[0])["reader_steps"] == 20
+    assert original == reader_bench.reader.READER_STEPS
+    with reader_bench.reader_steps(None):
+        assert original == reader_bench.reader.READER_STEPS
+    with pytest.raises(ValueError), reader_bench.reader_steps(0):
+        pass

@@ -110,6 +110,11 @@ def main(argv: list[str] | None = None) -> None:
     bench_reader.add_argument("--resume", action="store_true", help="보고서에서 이어서 실행")
     bench_reader.add_argument("--judge", choices=["local", "external"], default="local", help="채점 방식")
     bench_reader.add_argument(
+        "--reader-steps",
+        type=int,
+        help="읽기·탐색 호출 상한(1~50, 기본은 그 판의 값). 판 사이 상한을 맞출 때",
+    )
+    bench_reader.add_argument(
         "--endpoints",
         help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
     )
@@ -724,12 +729,16 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
     if args.repeat < 1:
         print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
         return 1
+    if args.reader_steps is not None and args.reader_steps not in reader_bench.READER_STEPS_RANGE:
+        print("읽기·탐색 호출 상한은 1~50이어야 합니다", file=sys.stderr)
+        return 1
     settings = Settings.from_env()
     if args.data_dir:
         settings = replace(settings, data_dir=args.data_dir.resolve())
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(RunLock(settings.data_dir))
+            cleanup.enter_context(reader_bench.reader_steps(args.reader_steps))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
             lanes = _qa_answer_lanes(args.endpoints, store.config)
