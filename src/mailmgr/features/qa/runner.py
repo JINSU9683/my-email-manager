@@ -400,6 +400,35 @@ class QaRunner:
                         execution.cancel.set()
 
     def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
+        return self._run_once(
+            lambda execution, store, thread: self._execute(
+                execution, store, question, history, server_wait_thread=thread
+            )
+        )
+
+    def run_with_deps[T](self, task: Callable[[Deps, Budget, Callable[[], None]], T]) -> T:
+        """메인 그래프 없이 실행하는 평가 문항에도 실행권과 질문 시간 예산을 준다."""
+
+        def execute(execution: _Execution, store: Store, thread: Thread | None) -> T:
+            self._check(execution)
+            limits = load_limits(self.config)
+            budget = Budget(
+                limits.max_calls,
+                limits.time_limit_s,
+                clock=lambda: monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=thread),
+            )
+            token = question_cancelled.set(execution.cancel.is_set)
+            try:
+                self.activity()
+                deps = self.deps_factory(store)
+                execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
+                return task(deps, budget, lambda: self._check(execution))
+            finally:
+                question_cancelled.reset(token)
+
+        return self._run_once(execute)
+
+    def _run_once[T](self, execute: Callable[[_Execution, Store, Thread | None], T]) -> T:
         owner = get_ident()
         with self.lock:
             parallel = self._parallel_executions
@@ -421,7 +450,7 @@ class QaRunner:
             store = self._store()
             try:
                 with parallel_evaluation_calls() if parallel is not None else nullcontext() as owner_thread:
-                    return self._execute(execution, store, question, history, server_wait_thread=owner_thread)
+                    return execute(execution, store, owner_thread)
             finally:
                 store.close()
         except Exception as exc:

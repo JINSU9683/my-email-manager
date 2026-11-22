@@ -3,6 +3,9 @@
 import json
 import threading
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -11,8 +14,8 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from mailmgr.app import cli
 from mailmgr.app.assembly import open_store
-from mailmgr.core.llm import EndpointKind, LlmGateway, MemoryCredentialStore
-from mailmgr.core.llm.config import list_endpoints, list_models, load_stage, save_stage
+from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore
+from mailmgr.core.llm.config import list_endpoints, list_models, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.features.qa import evaluation, summary_scoring
 
@@ -196,19 +199,26 @@ def test_build_judge_external_returns_primary_and_backup_stages(store, tmp_path,
     assert seen.count("qa_eval_judge_external") == 2  # 재시도 1번 포함
 
 
-def test_local_judge_calls_run_one_at_a_time(store, tmp_path, monkeypatch):
-    from dataclasses import replace
-
+@pytest.mark.parametrize("local_endpoint", ["ollama", "ollama-alias"])
+def test_local_judge_calls_run_one_at_a_time(store, judge_gateway, local_endpoint):
     from mailmgr.app import qa
 
     # 외부 채점 단계를 로컬 Ollama로 바꿔도 동시 채점끼리 GPU 임대를 다투지 않게 하나씩 보낸다.
+    if local_endpoint == "ollama-alias":
+        save_endpoint(
+            store.config,
+            Endpoint(local_endpoint, EndpointKind.OPENAI, "http://127.0.0.1:11434", frozenset(DataClass)),
+        )
     stage = load_stage(store.config, "qa_eval_judge_external")
-    save_stage(store.config, replace(stage, endpoint="ollama", model="gemma4:e4b", effort=None))
+    save_stage(store.config, replace(stage, endpoint=local_endpoint, model="gemma4:e4b", effort=None))
+    backup = load_stage(store.config, "qa_eval_judge_backup")
+    save_stage(store.config, replace(backup, endpoint="first"))
     lock = threading.Lock()
     running = peak = 0
 
-    def slow():
+    def slow(endpoint, stage, payload):
         nonlocal running, peak
+        assert endpoint == local_endpoint
         with lock:
             running += 1
             peak = max(peak, running)
@@ -217,14 +227,13 @@ def test_local_judge_calls_run_one_at_a_time(store, tmp_path, monkeypatch):
             running -= 1
         return YES
 
-    gateway_for(store, tmp_path, {"qa_eval_judge_external": slow}, monkeypatch)
+    judge_gateway(slow)
     lease = Lease()
-    judges = qa.build_judge(store.data_dir, store.config, lease, mode="external")
-    threads = [threading.Thread(target=judges.primary, args=("q", ["3 dB"], "3dB")) for _ in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    judges = qa.build_judge(
+        store.data_dir, store.config, lease, mode="external", endpoints=("first", "second")
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(lambda _: judges.primary("q", ["3 dB"], "3dB"), range(4))) == [True] * 4
     assert peak == 1 and lease.models == ["gemma4:e4b"] * 4
 
 
@@ -271,6 +280,139 @@ def rejudge_rows():
         )
 
     return [row("a", "3dB [1](#cite-1)", False), row("b", "4dB", False)]
+
+
+@pytest.fixture
+def judge_gateway(store, tmp_path, monkeypatch):
+    from mailmgr.app import qa
+
+    for name in ("first", "second", "third"):
+        save_endpoint(
+            store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid", frozenset(DataClass))
+        )
+
+    def use(reply):
+        class Chat(BaseChatModel):
+            endpoint: str
+            stage: str
+
+            @property
+            def _llm_type(self):
+                return "fake"
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                response = reply(self.endpoint, self.stage, json.loads(messages[-1].content))
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(response))])
+
+        gateway = LlmGateway(
+            MemoryCredentialStore(),
+            tmp_path / "logs",
+            chat_factory=lambda ep, st, key: Chat(endpoint=ep.name, stage=st.stage),
+            config=store.config,
+        )
+        monkeypatch.setattr(qa, "LlmGateway", lambda *a, **kw: gateway)
+
+    return use
+
+
+def write_judge_report(path, count):
+    rows = [dict(rejudge_rows()[0], id=str(index)) for index in range(count)]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def test_rejudge_uses_three_simultaneous_judge_lanes(store, tmp_path, judge_gateway):
+    stage = load_stage(store.config, "qa_eval_judge")
+    save_stage(store.config, replace(stage, endpoint="first"))
+    report = write_judge_report(tmp_path / "base.jsonl", 6)
+    originals = report.read_bytes()
+    lock = threading.Lock()
+    ready = threading.Event()
+    running = Counter()
+    seen = Counter()
+    peak = 0
+
+    def reply(endpoint, stage, payload):
+        nonlocal peak
+        with lock:
+            running[endpoint] += 1
+            seen[endpoint] += 1
+            peak = max(peak, running.total())
+            if len(+running) == 3:
+                ready.set()
+        try:
+            ready.wait(3)
+            return YES
+        finally:
+            with lock:
+                running[endpoint] -= 1
+
+    judge_gateway(reply)
+    cli.main(
+        [
+            "qa",
+            "eval",
+            "--data-dir",
+            str(store.data_dir),
+            "--config-dir",
+            str(store.config.config_dir),
+            "--rejudge",
+            str(report),
+            "--endpoints",
+            "first,sec?nd,third",
+        ]
+    )
+    rows = [
+        json.loads(line)["score"]
+        for line in (tmp_path / "base.rejudged-local.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert peak == 3
+    assert set(seen) == {"first", "second", "third"}
+    assert Counter(row["judge_endpoint"] for row in rows) == seen
+    assert {row["judge_by"] for row in rows} == {"local"}
+    assert report.read_bytes() == originals
+
+
+def test_judge_retry_can_use_another_lane(store, tmp_path, judge_gateway, monkeypatch):
+    from mailmgr.app import qa
+
+    stage = load_stage(store.config, "qa_eval_judge")
+    save_stage(store.config, replace(stage, endpoint="first"))
+    report = write_judge_report(tmp_path / "base.jsonl", 1)
+    seen = []
+
+    def reply(endpoint, stage, payload):
+        seen.append(endpoint)
+        return '{"invalid":true}' if endpoint == "first" else YES
+
+    judge_gateway(reply)
+    monkeypatch.setattr(evaluation, "JUDGE_RETRY_DELAYS", (0.0,))
+    judge = qa.build_judge(store.data_dir, store.config, endpoints=("first", "second", "third"))
+    output, _ = evaluation.rejudge_report(report, judge)
+    score = json.loads(output.read_text(encoding="utf-8"))["score"]
+    assert seen[0] == "first" and seen[-1] == "second"
+    assert score["judged_correct"] is True
+    assert (score["judge_by"], score["judge_endpoint"]) == ("local", "second")
+
+
+@pytest.mark.parametrize("endpoints", [(), ("first", "second", "third")])
+def test_unmatched_external_stage_keeps_four_workers(store, tmp_path, judge_gateway, endpoints):
+    from mailmgr.app import qa
+
+    report = write_judge_report(tmp_path / "base.jsonl", 4)
+    barrier = threading.Barrier(4, timeout=5)
+
+    def reply(endpoint, stage, payload):
+        assert endpoint == "codex"
+        barrier.wait()
+        return YES
+
+    judge_gateway(reply)
+    judge = qa.build_judge(store.data_dir, store.config, mode="external", endpoints=endpoints)
+    output, scored = evaluation.rejudge_report(report, judge)
+    assert scored["judged_correct"] == 4
+    rows = [json.loads(line)["score"] for line in output.read_text(encoding="utf-8").splitlines()]
+    assert all(score["judge_by"] == "external" and "judge_endpoint" not in score for score in rows)
 
 
 def test_cli_rejudge_writes_new_files_prints_summary_and_saves_nothing(store, tmp_path, monkeypatch, capsys):
@@ -373,7 +515,10 @@ def test_cli_rejudge_defaults_to_local_judge(store, tmp_path, monkeypatch, capsy
     assert "채점 local" in capsys.readouterr().out
 
 
-def test_summary_external_judge_shares_fallback_with_fact_judge(store, tmp_path, monkeypatch):
+@pytest.mark.parametrize("endpoints", [(), ("first", "second")])
+def test_summary_external_judge_shares_fallback_with_fact_judge(
+    store, tmp_path, monkeypatch, judge_gateway, endpoints
+):
     from mailmgr.app import qa
 
     question = evaluation.Question(
@@ -399,16 +544,20 @@ def test_summary_external_judge_shares_fallback_with_fact_judge(store, tmp_path,
     )
     messages_seen = []
     stages_seen = []
+    if endpoints:
+        for name, endpoint in (("qa_eval_judge_external", "first"), ("qa_eval_judge_backup", "second")):
+            save_stage(store.config, replace(load_stage(store.config, name), endpoint=endpoint))
 
     class Chat(BaseChatModel):
         stage: str
+        endpoint: str
 
         @property
         def _llm_type(self):
             return "fake"
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            messages_seen.append((self.stage, [m.content for m in messages]))
+            messages_seen.append((self.stage, self.endpoint, [m.content for m in messages]))
             if self.stage == "qa_eval_judge_external":
                 payload = json.loads(messages[1].content)
                 # 보내지 않은 요점 번호는 판정 실패다(빠진 요점은 실패가 아니다).
@@ -421,8 +570,8 @@ def test_summary_external_judge_shares_fallback_with_fact_judge(store, tmp_path,
             return ChatResult(generations=[ChatGeneration(message=AIMessage(reply))])
 
     def factory(endpoint, stage, key):
-        stages_seen.append((stage.stage, stage.max_tokens))
-        return Chat(stage=stage.stage)
+        stages_seen.append((stage.stage, stage.max_tokens, endpoint.name))
+        return Chat(stage=stage.stage, endpoint=endpoint.name)
 
     gateway = LlmGateway(
         MemoryCredentialStore(), tmp_path / "logs", chat_factory=factory, config=store.config
@@ -430,15 +579,23 @@ def test_summary_external_judge_shares_fallback_with_fact_judge(store, tmp_path,
     monkeypatch.setattr(qa, "LlmGateway", lambda *args, **kwargs: gateway)
     monkeypatch.setattr(evaluation, "JUDGE_CONCURRENCY", 1)
     lease = Lease()
-    judges = qa.build_judge(store.data_dir, store.config, lease, mode="external")
+    kwargs = {"endpoints": endpoints} if endpoints else {}
+    judges = qa.build_judge(store.data_dir, store.config, lease, mode="external", **kwargs)
     out, scored = evaluation.rejudge_report(path, judges, [question])
     assert scored["summary_passed"] == 1 and scored["judge_backup"] == 3 and scored["judge_failed"] == 0
     rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert rows[1]["score"]["judge_by"] == "backup"
-    assert [stage for stage, _ in messages_seen].count("qa_eval_judge_external") == 4
-    assert {tokens for _, tokens in stages_seen} == {512, 1024}
+    if endpoints:
+        assert rows[1]["score"]["judge_endpoint"] == next(
+            endpoint
+            for stage, endpoint, messages in messages_seen
+            if stage.endswith("backup") and "points" in json.loads(messages[1])
+        )
+    else:
+        assert [stage for stage, _, _ in messages_seen].count("qa_eval_judge_external") == 4
+    assert {tokens for _, tokens, _ in stages_seen} == {512, 1024}
     prompt, payload = next(
-        m[:2] for stage, m in messages_seen if stage.endswith("backup") and "points" in json.loads(m[1])
+        m[:2] for stage, _, m in messages_seen if stage.endswith("backup") and "points" in json.loads(m[1])
     )
     assert prompt == package_prompt("qa_eval_summary_judge")
     assert json.loads(payload) == {

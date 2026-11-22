@@ -1,13 +1,14 @@
 """질문 기능이 쓰는 읽기 전용 경계. 기능 간 조립은 app이 맡는다."""
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from langchain_core.messages import BaseMessage
 
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolSpec
+from mailmgr.features.qa.domain.okf import OkfName
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,7 @@ class GrepTarget:
     blob_hash: str | None
     text: str
     file_name: str | None = None
+    okf_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -219,11 +221,18 @@ class QaReadPort(Protocol):
         ...
 
     def grep_targets(
-        self, query: MailQuery, mail_ids: Sequence[int] | None = None, scope: str = "all"
+        self,
+        query: MailQuery,
+        mail_ids: Sequence[int] | None = None,
+        scope: str = "all",
+        *,
+        okf_path_matches: Callable[[str], bool] | None = None,
+        thread_id: int | None = None,
     ) -> Iterator[GrepTarget]:
-        """메인 grep이 찾을 글. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
+        """글자 찾기 대상. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
 
-        mail_ids가 있으면 그 대상 메일만 보고 query는 쓰지 않는다. scope는 body·attachments·all.
+        메인은 mail_ids가 있으면 query를 쓰지 않는다. 직접 탐색은 OKF 주소와 모든 좁히기 조건을 적용한다.
+        scope는 body·attachments·all. thread_id가 있으면 나머지 조건과 함께 적용한다.
         """
         ...
 
@@ -250,6 +259,15 @@ class QaReadPort(Protocol):
         ...
 
     def okf_read(self, path: str) -> str | None: ...
+    def okf_names(self, *, include_virtual: bool = False) -> Sequence[OkfName]: ...
+    def okf_source(self, path: str) -> tuple[int, str | None] | None:
+        """메일 또는 첨부 글 문서가 가리키는 메일 번호와 첨부 해시."""
+        ...
+
+    def okf_mail_path(self, mail_id: int, blob_hash: str | None = None) -> str | None:
+        """대상 메일의 경로. 첨부 글 문서가 있으면 그 경로를 우선한다."""
+        ...
+
     def rows(self, mail_ids: Sequence[int]) -> list[MailRow]: ...
     def mailbox_filter(self, query: MailQuery) -> dict[str, object] | None: ...
 
@@ -330,6 +348,10 @@ class EvidenceResult:
     images: tuple[int, ...] = ()
     notices: tuple[str, ...] = ()
     note: str = ""
+    # 읽기·탐색 서브 에이전트 진단 기록(호출 수·끝난 이유·도구 호출·보고 근거). 메일 글은 넣지 않는다.
+    trace: Mapping[str, Any] | None = None
+    # 읽기·탐색 벤치마크만 요청하는 원문 포함 동작 이력.
+    history: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

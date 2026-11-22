@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from mailmgr.core.markdown.excerpt import find_excerpt, source_line, table_header
+from mailmgr.core.markdown.excerpt import matched_excerpt, table_header
 from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 
@@ -111,25 +111,22 @@ class Ledger:
         blob_hash: str | None = None,
     ) -> int | None:
         """source는 비교·fallback에만 쓴다. 색인 조각 번호를 보관하지 않는다."""
-        if not find_excerpt(source, excerpt):
-            # 표 기호나 건너뛴 칸 때문에 떨어진 문장은 맞는 원문 줄로 바꿔 등록한다.
-            line = source_line(source, excerpt)
-            if line is None:
-                return None
-            excerpt = line
+        matched = matched_excerpt(source, excerpt)
+        if matched is None:
+            return None
         number = len(self._evidence) + 1
         self._evidence[number] = Evidence(
             number,
             "passage",
             mail_id,
             dict(header or {}),
-            excerpt,
+            matched,
             source[:200],
             owner_kind,
             part,
             attachment_id,
             blob_hash,
-            table_header=table_header(source, excerpt),
+            table_header=table_header(source, matched),
         )
         return number
 

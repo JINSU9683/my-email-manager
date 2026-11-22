@@ -371,9 +371,9 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
 
     def explore():
         return [
-            response("explore", task="납품일을 확인", mail_id=1),
-            response("read_file", mail_id=1),
-            response("report", quotes=[{"source": 1, "quote": BODY}], note="확인"),
+            response("explore", task="납품일을 확인", mail_ids=[1]),
+            response("sh", command="cat mails/2026-11/m-000001.md"),
+            response("report", quotes=[{"source": 2, "quote": BODY}], note="확인"),
         ]
 
     def submit():
@@ -393,7 +393,7 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
                     called("list_unreplied"),
                 ]
             },
-            "파란색입니다",
+            "이미지 1: 파란색입니다",
             {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
             {"mails": [{"n": 1, "inquiry": True}]},
             *submit(),

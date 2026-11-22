@@ -12,7 +12,7 @@ EvidenceMode = Literal["grader", "direct"]
 @dataclass(frozen=True)
 class Limits:
     max_calls: int = 8
-    time_limit_s: int = 90
+    time_limit_s: int = 180
     evidence_mode: EvidenceMode = "grader"
 
 

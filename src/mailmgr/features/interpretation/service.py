@@ -69,6 +69,27 @@ def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) ->
     )
 
 
+def save_image_reading(conn: sqlite3.Connection, h: str, result: LlmResult) -> None:
+    reading = parse_vision_reply(result.text) if result.status == "done" else None
+    conn.execute(
+        "INSERT INTO image_text (blob_hash, status, text_md, description, model, ai_run_id, attempts,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(blob_hash) DO UPDATE SET"
+        " status=excluded.status, text_md=excluded.text_md, description=excluded.description,"
+        " method='vlm', model=excluded.model, ai_run_id=excluded.ai_run_id, attempts=excluded.attempts,"
+        " created_at=excluded.created_at WHERE excluded.status='done'",
+        (
+            h,
+            result.status,
+            reading.text_md if reading else "",
+            reading.description if reading else "",
+            result.model,
+            result.ai_run_id,
+            result.attempts,
+            now_utc(),
+        ),
+    )
+
+
 def _digest(messages: Sequence[BaseMessage]) -> str:
     payload = json.dumps([m.content for m in messages], ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
@@ -315,6 +336,20 @@ class FilesJob(_OutsideCalls):
             return self._run_batch(ctx, cursor)
 
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if "image_summary_hashes" in ctx.params:
+            start = int(cursor or 0)
+            hashes = ctx.params["image_summary_hashes"]
+            for digest in hashes[start : start + self.batch_size]:
+                exists = ctx.conn.execute(
+                    "SELECT 1 FROM image_summary WHERE blob_hash=?", (digest,)
+                ).fetchone()
+                if exists is None:
+                    self.process_item(ctx, "image_summary", digest)
+            end = min(len(hashes), start + self.batch_size)
+            if end == len(hashes):
+                self._switch(ctx.conn, None)
+            return BatchResult(end, end - start, end == len(hashes), remaining=len(hashes) - end)
+
         seen = list(cursor or []) if ctx.params.get("retry_failed") else []
         if ctx.params.get("retry_failed"):
             eligible = eligible_hashes(ctx.conn, self.mail_state)
@@ -392,21 +427,7 @@ class FilesJob(_OutsideCalls):
         self._switch(conn, VISION_STAGE)
         png = self.outside.get(("png", h), lambda: to_png(self.blobs.read(h)))
         result = self._vision(conn, png)
-        reading = parse_vision_reply(result.text) if result.status == "done" else None
-        conn.execute(
-            "INSERT INTO image_text (blob_hash, status, text_md, description, model, ai_run_id, attempts,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                h,
-                result.status,
-                reading.text_md if reading else "",
-                reading.description if reading else "",
-                result.model,
-                result.ai_run_id,
-                result.attempts,
-                now_utc(),
-            ),
-        )
+        save_image_reading(conn, h, result)
 
     def _attachment(self, conn: sqlite3.Connection, h: str) -> None:
         if self.gateway is None:

@@ -339,3 +339,15 @@ def test_sql_search_registers_rows_as_one_query_evidence():
     ledger = Ledger()
     assert "뷰만" in executor(deps, ledger).execute(tool("sql_search", sql="select * from mail"))
     assert not ledger.numbers
+
+
+def test_explore_step_keeps_reader_trace():
+    deps = setup(
+        tool("sh", command="cat mails/2026-11/m-000001.md"),
+        tool("report", quotes=[{"source": 2, "quote": BODY}], note=""),
+    )
+    step = executor(deps)
+    step.execute(tool("explore", task="납품일", mail_ids=[1]))
+    reader = step.steps[-1]["reader"]
+    assert reader["end"] == "report" and reader["tools"][0]["tool"] == "sh"
+    assert reader["tools"][0]["args"]["commands"] == ["cat"]

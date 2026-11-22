@@ -139,7 +139,9 @@ def test_verification_retry_respects_call_and_time_budget(condition):
         after_call=lambda: clock.__setitem__(0, 61) if condition == "time" else None,
     )
     max_calls = {"final": 1, "calls": 2, "time": 8}[condition]
-    result = run(QUESTION, deps=deps, budget=Budget(max_calls=max_calls, clock=lambda: clock[0]))
+    result = run(
+        QUESTION, deps=deps, budget=Budget(max_calls=max_calls, time_limit_s=90, clock=lambda: clock[0])
+    )
 
     assert stages(deps) == ["qa_main", "qa_main", "qa_verify"]
     assert ("limit_reached" in result.answer.notices) == (condition == "final")
@@ -214,4 +216,4 @@ def test_retry_still_respects_turn_timeout_and_cancellation(interrupted):
         after_call=after_call,
     )
     with pytest.raises(InterruptedError if interrupted else TimeoutError):
-        run(QUESTION, deps=deps, budget=Budget(clock=lambda: clock[0]), check_cancel=cancel)
+        run(QUESTION, deps=deps, budget=Budget(time_limit_s=90, clock=lambda: clock[0]), check_cancel=cancel)

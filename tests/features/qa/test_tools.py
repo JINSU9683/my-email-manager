@@ -274,7 +274,9 @@ def test_thread_without_card_shows_compact_overview():
     [
         ("count_mails", {"date_from": "bad"}),
         ("count_mails", {"state": "excluded"}),
-        ("explore", {"task": "x", "mail_id": True}),
+        ("explore", {"task": "x", "mail_id": 1}),
+        ("explore", {"task": "x", "mail_ids": [True]}),
+        ("explore", {"task": "x", "mail_ids": [1, 2, 3, 4, 5, 6]}),
         ("list_mails", {"order": "bad"}),
         ("find_attachment", {"name": ""}),
         ("find_attachment", {"name": "x", "order": "bad"}),
@@ -287,6 +289,72 @@ def test_invalid_arguments_never_reach_ports(name, args):
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool(name, **args))
     assert "올바르지" in text
     assert not ledger.numbers and not deps.search.calls
+
+
+@pytest.mark.parametrize("args", [{}, {"mail_ids": []}])
+def test_explore_accepts_no_start_mail(args):
+    deps = setup(tool("report", quotes=[], note=""))
+    Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("explore", task="찾기", **args))
+    assert "sh의 find나 grep" in deps.llm.calls[0][1][0].text
+
+
+def test_explore_returns_cleaned_note_after_evidence():
+    deps = setup(
+        tool("sh", command="grep '검수' mails/2026-11/m-000001.md"),
+        tool("report", quotes=[{"source": 1, "quote": BODY}], note="  본문만\n\t 확인했습니다.  "),
+    )
+    ledger = Ledger()
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert ledger.numbers == {1}
+    evidence = "\n".join(tools.evidence_lines(ledger, (1,)))
+    assert text == (
+        f"{DATA_BANNER}\n{evidence}\n"
+        "읽기·탐색 메모(근거 아님, 인용하지 않음): 본문만 확인했습니다.\n"
+        "다시 검색 사용: 0"
+    )
+
+
+def test_explore_returns_note_after_empty_evidence_and_search_conditions():
+    deps = setup(tool("report", quotes=[], note="다른 달은 확인하지 못했습니다."))
+    ledger = Ledger()
+    ledger.record_search({"tool": "find_attachment", "name": "합성 파일"})
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert not ledger.numbers
+    assert text == (
+        f"{DATA_BANNER}\n"
+        '근거 없음. 찾아본 조건: [{"tool": "find_attachment", "name": "합성 파일"}]\n'
+        "읽기·탐색 메모(근거 아님, 인용하지 않음): 다른 달은 확인하지 못했습니다.\n"
+        "다시 검색 사용: 0"
+    )
+
+
+@pytest.mark.parametrize("note", ["", " \n\t "])
+def test_explore_without_note_keeps_output(note):
+    deps = setup(tool("report", quotes=[], note=note))
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert text == f"{DATA_BANNER}\n근거 없음. 찾아본 조건: []\n다시 검색 사용: 0"
+
+
+def test_explore_keeps_entire_note_when_evidence_fills_output():
+    note = "메" * 299 + "끝"
+    deps = setup(
+        tool("find_attachment", name="보고서"),
+        tool("report", quotes=[], note=note + "한도 밖"),
+    )
+    deps.read.mails = {i: MailText(replace(row(i), subject="제" * 300), (), "", ()) for i in range(1, 13)}
+    ledger = Ledger()
+
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+
+    assert len(ledger.numbers) == 13
+    assert len(text) == TOOL_RESULT_CHARS
+    assert text.startswith(f"{DATA_BANNER}\n조회 조건 [1]")
+    assert text.endswith(f"\n읽기·탐색 메모(근거 아님, 인용하지 않음): {note}\n다시 검색 사용: 0")
 
 
 def test_find_attachment_registers_query_with_matched_files():
@@ -470,14 +538,14 @@ def _answer(text, status="done"):
 
 
 def test_ask_image_registers_answers_and_skips_not_in_image():
-    deps = setup(_answer("가장 높은 막대는 빨간색이다."), _answer("'이 이미지에 없음'."), _answer(""))
+    deps = setup(_answer("이미지 1: 가장 높은 막대는 빨간색이다.\n이미지 2: '이 이미지에 없음'."))
     _with_images(deps, 3)
     ledger = Ledger()
     executor = Executor(deps, ledger, Budget(), lambda: None)
     text = executor.execute(tool("ask_image", mail_id=1, question="가장 높은 막대의 색은?"))
     assert text.startswith(DATA_BANNER + "\n") and len(text) <= TOOL_RESULT_CHARS
     assert "[1] 그림1.png: 가장 높은 막대는 빨간색이다." in text
-    assert "그림2.png: 이 이미지에 없음" in text and "그림3.png: 이 이미지에 없음" in text
+    assert "그림2.png: 이 이미지에 없음" in text and "그림3.png: 확인하지 못함" in text
     assert ledger.numbers == {1}
     evidence = ledger.get(1)
     assert (evidence.kind, evidence.owner_kind, evidence.part) == ("passage", "image", "image_answer")
@@ -487,37 +555,55 @@ def test_ask_image_registers_answers_and_skips_not_in_image():
     image = ledger.image(1)
     assert (image.mail_id, image.blob_hash) == (1, "h1")
     # 문서 첨부는 묻지 않는다. 메시지는 질문 글과 PNG 데이터 URL이다.
-    assert [stage for stage, *_ in deps.llm.calls] == ["qa_image"] * 3
+    assert [stage for stage, *_ in deps.llm.calls] == ["qa_image"]
     content = deps.llm.calls[0][1][0].content
     assert content[0] == {"type": "text", "text": "가장 높은 막대의 색은?"}
-    assert content[1]["type"] == "image_url"
-    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert [part["text"] for part in content[1::2]] == ["이미지 1", "이미지 2", "이미지 3"]
+    assert all(part["image_url"]["url"].startswith("data:image/png;base64,") for part in content[2::2])
     assert executor.steps[-1]["tool"] == "ask_image"
     assert executor.steps[-1]["conditions"] == {"mail_id": 1, "question": "가장 높은 막대의 색은?"}
 
 
 def test_ask_image_asks_at_most_five_images():
-    deps = setup(*(_answer(f"답 {i}") for i in range(5)))
+    deps = setup(_answer("\n".join(f"이미지 {i}: 답 {i}" for i in range(1, 6))))
     _with_images(deps, 7, attachment=False)
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
         tool("ask_image", mail_id=1, question="색은?")
     )
-    assert len(deps.llm.calls) == 5
+    assert len(deps.llm.calls) == 1
     assert [h for _, h in deps.read.png_calls] == ["h1", "h2", "h3", "h4", "h5"]
     assert "그림6.png" not in text and len(ledger.numbers) == 5
 
 
-def test_ask_image_failure_is_isolated_per_image():
-    deps = setup(RuntimeError("boom"), _answer("x", status="failed"), _answer("눈금은 5 단위다."))
+@pytest.mark.parametrize("failure", [RuntimeError("boom"), _answer("x", status="failed")])
+def test_ask_image_call_failure_marks_all_images(failure):
+    deps = setup(failure)
     _with_images(deps, 3)
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
         tool("ask_image", mail_id=1, question="눈금은?")
     )
     assert "그림1.png: 확인하지 못함" in text and "그림2.png: 확인하지 못함" in text
-    assert "[1] 그림3.png: 눈금은 5 단위다." in text
-    assert ledger.numbers == {1} and ledger.get(1).blob_hash == "h3"
+    assert "그림3.png: 확인하지 못함" in text
+    assert len(deps.llm.calls) == 1 and not ledger.numbers
+
+
+def test_ask_image_skips_broken_image_and_keeps_evidence_on_correct_file(monkeypatch):
+    deps = setup(_answer("이미지 1: 눈금은 5 단위다.\n이미지 2 - 형식 오류"))
+    _with_images(deps, 3)
+    read = deps.read.image_png
+    monkeypatch.setattr(
+        deps.read, "image_png", lambda mid, digest: None if digest == "h1" else read(mid, digest)
+    )
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("ask_image", mail_id=1, question="눈금은?")
+    )
+    assert "그림1.png: 확인하지 못함" in text and "그림3.png: 확인하지 못함" in text
+    assert "[1] 그림2.png: 눈금은 5 단위다." in text
+    assert ledger.numbers == {1} and ledger.get(1).blob_hash == "h2"
+    assert len(deps.llm.calls[0][1][0].content) == 5
 
 
 def test_ask_image_cancellation_is_not_swallowed():
@@ -563,6 +649,6 @@ def test_qa_image_stage_defaults():
 
     stage = default_stages()["qa_image"]
     assert (stage.endpoint, stage.model) == ("ollama", "qwen3-vl:8b-instruct")
-    assert (stage.max_tokens, stage.timeout, stage.num_ctx, stage.retries) == (256, 60, 8192, 1)
+    assert (stage.max_tokens, stage.timeout, stage.num_ctx, stage.retries) == (1024, 60, 8192, 1)
     assert stage.thinking is False and stage.response_format is None
     assert "이 이미지에 없음" in (stage.system_prompt or "")

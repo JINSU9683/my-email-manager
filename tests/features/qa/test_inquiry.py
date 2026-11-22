@@ -37,7 +37,7 @@ def test_time_budget_returns_partial_notice():
     now = [0.0]
     deps = setup({"mails": [{"n": 1, "inquiry": True}]}, after_call=lambda: now.__setitem__(0, 95))
     candidates(deps.read, 11)
-    result = run(deps, Budget(clock=lambda: now[0]))
+    result = run(deps, Budget(time_limit_s=90, clock=lambda: now[0]))
     assert [r.mail_id for r in result.rows] == [11]
     assert result.notices == ("inquiry_partial",)
 

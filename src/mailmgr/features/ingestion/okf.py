@@ -98,7 +98,27 @@ def _local(iso: str | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
 
 def _month(row: sqlite3.Row) -> str:
     iso = row["sent_at"] or row["received_at"] or row["created_at"]
+    return _utc_month(iso)
+
+
+def _utc_month(iso: str) -> str:
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(UTC).strftime("%Y-%m")
+
+
+def mail_document_path(mail_id: int, iso: str) -> str:
+    return f"mails/{_utc_month(iso)}/m-{mail_id:06d}.md"
+
+
+def listed_attachments(conn: sqlite3.Connection, mail_id: int) -> list[sqlite3.Row]:
+    """메일 문서에 적는 첨부와 순서. 첨부 글 문서의 aN은 이 목록의 1부터 센다."""
+    return conn.execute(
+        "SELECT a.id,a.filename,a.mime,a.size,a.blob_hash FROM attachment a"
+        " WHERE a.mail_id=? AND a.is_inline=0 AND (a.content_id IS NULL OR a.content_id='' OR NOT EXISTS ("
+        " SELECT 1 FROM body_image bi JOIN attachment other ON other.blob_hash=bi.blob_hash"
+        " WHERE bi.mail_id=a.mail_id AND other.mail_id=a.mail_id AND other.content_id=a.content_id"
+        ")) ORDER BY a.ordinal",
+        (mail_id,),
+    ).fetchall()
 
 
 def _person(name: str | None, addr: str | None) -> str:
@@ -204,7 +224,7 @@ class OkfWriter:
         row = self._mail(mail_id)
         if row is None or self.state(mail_id) not in ELIGIBLE:
             return None
-        return f"mails/{_month(row)}/m-{mail_id:06d}.md"
+        return mail_document_path(mail_id, row["sent_at"] or row["received_at"] or row["created_at"])
 
     def state(self, mail_id: int) -> str | None:
         return self.triage_state(self.conn, mail_id)
@@ -247,15 +267,8 @@ class OkfWriter:
         ).fetchall()
         to = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "to"]
         cc = [_person(r["name"], r["address"]) for r in rcpts if r["kind"] == "cc"]
-        atts = self.conn.execute(
-            "SELECT filename, mime, size, content_id, is_inline, method, blob_hash FROM attachment"
-            " WHERE mail_id = ? ORDER BY ordinal",
-            (mail_id,),
-        ).fetchall()
         body_cids = self._body_image_hashes(mail_id)
-        listed = [
-            a for a in atts if not a["is_inline"] and not (a["content_id"] and self._cid_in_body(mail_id, a))
-        ]
+        listed = listed_attachments(self.conn, mail_id)
         member = self.conn.execute("SELECT * FROM thread_member WHERE mail_id = ?", (mail_id,)).fetchone()
         parent_rel = (
             self._link_from(here, member["parent_mail_id"]) if member and member["parent_mail_id"] else None
@@ -427,14 +440,6 @@ class OkfWriter:
         return {
             r[0] for r in self.conn.execute("SELECT blob_hash FROM body_image WHERE mail_id = ?", (mail_id,))
         }
-
-    def _cid_in_body(self, mail_id: int, att: sqlite3.Row) -> bool:
-        row = self.conn.execute(
-            "SELECT 1 FROM body_image bi JOIN attachment a ON a.blob_hash = bi.blob_hash"
-            " WHERE bi.mail_id = ? AND a.mail_id = ? AND a.content_id = ? LIMIT 1",
-            (mail_id, mail_id, att["content_id"]),
-        ).fetchone()
-        return row is not None
 
     def _normalizer_version(self, mail_id: int) -> int:
         row = self.conn.execute(

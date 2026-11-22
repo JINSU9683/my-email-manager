@@ -730,3 +730,90 @@ def test_run_once_attaches_tokens_to_failure(qa_store):
         assert tokens_of(caught.value) == TokenUsage(30, 10, 0)
     finally:
         runner.close()
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_lane_speed_blocks_slow_endpoint_only_near_the_end():
+    clock = _Clock()
+    speed = evaluation.LaneSpeed(clock)
+    for endpoint in ("a", "b", "c", "d"):
+        speed.start(endpoint)
+    clock.now = 60
+    speed.record("a", 30)
+    speed.record("b", 28)
+    speed.record("c", 3)
+    # d는 아직 끝낸 문항이 없어 판단하지 않는다.
+    assert speed.slow("c", 79, 100) is None
+    assert speed.slow("c", 80, 100) == (3.0, 28.0)
+    assert speed.slow("a", 80, 100) is None
+    assert speed.slow("d", 90, 100) is None
+
+
+def test_lane_speed_needs_two_measured_endpoints():
+    clock = _Clock()
+    speed = evaluation.LaneSpeed(clock)
+    speed.start("a")
+    speed.start("b")
+    clock.now = 60
+    speed.record("a", 1)
+    assert speed.slow("a", 9, 10) is None
+
+
+def test_lane_speed_boundary_is_half_of_median():
+    clock = _Clock()
+    speed = evaluation.LaneSpeed(clock)
+    for endpoint in ("a", "b", "c"):
+        speed.start(endpoint)
+    clock.now = 60
+    speed.record("a", 20)
+    speed.record("b", 20)
+    speed.record("c", 10)
+    assert speed.slow("c", 8, 10) == (10.0, 20.0)
+    speed.record("c", 1)
+    assert speed.slow("c", 8, 10) is None
+
+
+def test_row_calls_reads_bench_and_eval_rows():
+    assert evaluation.row_calls({"llm_calls": 7}) == 7
+    assert evaluation.row_calls({"turns": [{"llm_calls": 3}, {"llm_calls": 2}]}) == 5
+    assert evaluation.row_calls({}) == 0
+
+
+def test_slow_lane_stops_taking_questions_and_others_finish(monkeypatch, capsys):
+    import time
+
+    class Blocking(evaluation.LaneSpeed):
+        def slow(self, endpoint, done, total):
+            return (1.0, 10.0) if endpoint == "slow" and done >= 0.8 * total else None
+
+    monkeypatch.setattr(evaluation, "LaneSpeed", Blocking)
+    questions = [question(f"q{i}") for i in range(20)]
+
+    def answer(q, _stopping):
+        time.sleep(0.005)
+        return {"id": q.id, "llm_calls": 1}
+
+    lanes = evaluation.AnswerLanes(("fast", "slow", "fast2"), "fast", frozenset())
+    batch = evaluation.collect_answers(
+        questions,
+        answer,
+        lambda _q, _row: False,
+        settings={},
+        report=None,
+        resume=False,
+        lanes=lanes,
+        cancel_running=lambda: None,
+    )
+    assert sorted(batch.rows) == sorted(q.id for q in questions)
+    # 막힌 뒤 느린 칸은 새 문항을 받지 않으므로, 끝난 순서로 마지막 20% 안에 느린 칸이 시작한 문항은 없다
+    # (막히기 전에 가져간 문항 하나는 그 뒤에 끝날 수 있어 하나까지 허용한다).
+    order = list(batch.rows.values())
+    assert sum(1 for row in order[17:] if row.get("endpoint") == "slow") <= 1
+    assert capsys.readouterr().err.count("느린 연결 slow") <= 1

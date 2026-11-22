@@ -30,45 +30,49 @@ def versioned(*responses, digest="h1", family=True, **kwargs):
 
 def read_payload(deps, ledger=None):
     result = explore(
-        "판 확인", deps=deps, ledger=ledger or Ledger(), budget=Budget(), check_cancel=lambda: None, mail_id=1
+        "판 확인",
+        deps=deps,
+        ledger=ledger or Ledger(),
+        budget=Budget(),
+        check_cancel=lambda: None,
+        mail_ids=[1],
     )
     payload = next(m for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage))
     return json.loads(payload.text.split("\n", 1)[1]), result
 
 
 def test_read_mail_files_carry_version_and_latest():
-    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""))
+    deps = versioned(tool("sh", command="cat mails/2026-11/m-000001.md"), tool("report", quotes=[], note=""))
     payload, _ = read_payload(deps)
-    note = payload["files"][0]["version_note"]
+    (note,) = payload["versions"]
     assert "판 1/3" in note and "최신판은 검토_v3.pdf" in note
     assert "처음 [" in note and "메일 3" in note
-    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""), digest="h3")
+    deps = versioned(
+        tool("sh", command="cat mails/2026-11/m-000001.md"), tool("report", quotes=[], note=""), digest="h3"
+    )
     payload, _ = read_payload(deps)
-    assert "판 3/3" in payload["files"][0]["version_note"] and "최신판" in payload["files"][0]["version_note"]
+    assert "판 3/3" in payload["versions"][0] and "최신판" in payload["versions"][0]
 
 
 def test_read_mail_file_without_family_has_no_version():
-    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""), family=False)
+    deps = versioned(
+        tool("sh", command="cat mails/2026-11/m-000001.md"), tool("report", quotes=[], note=""), family=False
+    )
     ledger = Ledger()
     payload, result = read_payload(deps, ledger)
-    assert payload["files"][0] == dict(
-        blob_hash="h1",
-        attachment_id=7,
-        name="검토_v1.pdf",
-        kind="attachment",
-        has_text=True,
-        description=None,
-    )
+    assert "검토_v1.pdf" in payload["output"] and "versions" not in payload
     assert not ledger.numbers and result.evidence == ()
 
 
-def test_read_file_latest_version_has_note():
+def test_read_latest_version_has_note():
     deps = versioned(
-        tool("read_file", mail_id=1, blob_hash="h3"), tool("report", quotes=[], note=""), digest="h3"
+        tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
+        tool("report", quotes=[], note=""),
+        digest="h3",
     )
     payload, result = read_payload(deps)
-    assert payload["version_note"] == "이 파일은 판 3/3, 최신판이다."
-    assert payload["version_evidence"] in result.evidence
+    assert payload["versions"] == ["이 파일은 판 3/3, 최신판이다."]
+    assert result.evidence == (1,)
 
 
 @pytest.mark.parametrize("digest,family", [("h1", True), ("h3", True), ("h1", False)])
@@ -97,13 +101,13 @@ def test_search_candidate_attachment_header_shows_version(digest, family):
     assert deps.search.calls[0][1]["limit"] == 8
 
 
-@pytest.mark.parametrize("name", ["body", "read_file", "semantic_search"])
+@pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_version_text_registered_as_query_evidence_and_citable(name):
     responses = (
         [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
         if name == "semantic_search"
         else [
-            tool("read_file", mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
             tool("report", quotes=[], note=""),
         ]
     )
@@ -114,7 +118,9 @@ def test_version_text_registered_as_query_evidence_and_citable(name):
         ]
     ledger = Ledger()
     call = (
-        tool(name, query="검토") if name == "semantic_search" else tool("explore", task="판 확인", mail_id=1)
+        tool(name, query="검토")
+        if name == "semantic_search"
+        else tool("explore", task="판 확인", mail_ids=[1])
     )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
@@ -164,13 +170,13 @@ def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
     assert {c["header"]["version_evidence"] for c in sent["candidates"]} == {queries[0].number}
 
 
-@pytest.mark.parametrize("name", ["body", "read_file", "semantic_search"])
+@pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_hidden_latest_version_never_leaks_through_version_notes(name):
     responses = (
         [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
         if name == "semantic_search"
         else [
-            tool("read_file", mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
             tool("report", quotes=[], note=""),
         ]
     )
@@ -184,7 +190,9 @@ def test_hidden_latest_version_never_leaks_through_version_notes(name):
         ]
     ledger = Ledger()
     call = (
-        tool(name, query="검토") if name == "semantic_search" else tool("explore", task="판 확인", mail_id=1)
+        tool(name, query="검토")
+        if name == "semantic_search"
+        else tool("explore", task="판 확인", mail_ids=[1])
     )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     assert "판 1/3" in text
