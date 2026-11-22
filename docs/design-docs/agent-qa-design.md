@@ -873,7 +873,12 @@ qa가 소유하는 사용자 입력 표다(마이그레이션 이름공간 `qa`)
 - **CLI**: `mailmgr qa bench-evidence [--data-dir 폴더] [--config-dir 폴더] --qa-file 문항.json [...] [--select 목록.txt] [--conditions-from 질문평가보고서.jsonl ...] [--with-explore] [--repeat N] --report 보고서.jsonl [--resume] [--judge local|external] [--endpoints "nvidia*"]`, 다시 채점은 `--rejudge 보고서.jsonl`. 문항 읽기·`--select`·`--repeat`·`--report`·`--resume`·`--endpoints`·`--judge`·`--rejudge`·채점 칸 분산은 읽기·탐색 벤치마크와 같은 규칙과 코드를 쓴다(요약·정리 문항 제외, 첫 턴만).
 - **검색 조건**: 기본은 질문 글을 `query`로, 변형·날짜·사람 없이, 첨부 포함으로 부른다. `--conditions-from`을 주면 그 `qa eval` 보고서에서 같은 문항 첫 턴의 **첫 `semantic_search` 조건**(`query`·`variants`·`date_from`·`date_to`·`people`·`in_attachments`)을 그대로 쓴다(실제 메인이 만든 검색어를 재현). 보고서에 그 문항의 호출이 없으면 기본 조건으로 두고 줄에 `conditions_source`를 남긴다.
 - **범위**: `find_evidence`를 그 코드 판 그대로 돌린다(검색 → 채점 → 글자 비교 → 다시 검색[새 검색어, 조건 풀기]). 마지막 단계인 읽기·탐색 넘기기는 기본으로 하지 않고 `would_explore`로 기록만 한다(근거 찾기만 재기 위해). `--with-explore`면 실제로 넘긴다. 문항마다 새 장부·새 예산.
-- **동작 이력**(`find_evidence(..., history=True)`, 꺼짐이면 지금과 완전히 같다): 검색 회차마다 조건, 후보 8개(순위·메일 번호·소유 종류·부분·첨부 여부·글 길이·채점에 보낸 글 길이), 채점 모델 응답(후보별 `relevant`·`quotes`)과 근거 등록 결과(근거 번호 또는 거부), `new_query`, 다음 전략(`rewrite`·`relax`·`explore`)과 끝난 이유. 보고서에만 쓰고 화면·로그·`ai_run`에는 쓰지 않는다.
+- **동작 이력**(`find_evidence(..., history=True)`, 꺼짐이면 지금과 완전히 같다. 2026-11-23 사용자 결정 "읽기·탐색 때와 동일하게 로그를 자세히"): 읽기·탐색 이력과 같은 수준으로, 길이 제한 없이 순서대로 남긴다.
+  - 검색 회차마다 `{"search": n, "conditions": {...}, "keyword_only", "candidates": [{"rank","mail_id","owner_kind","part","attachment_id","blob_hash","text_chars","sent_chars","header","text": 채점에 보낸 원문 그대로}]}`.
+  - 채점 호출마다 `{"grade": n, "input": 채점 모델에 보낸 메시지 글 그대로, "input_chars", "status", "output": 모델 응답 글 그대로, "error"(형식 오류·실패 이유), "tokens"}`.
+  - 근거 등록마다 `{"register": {"n": 후보 번호, "mail_id", "relevant", "quote": 인용 글 그대로, "registered": 근거 번호 또는 null, "reason": 거부 이유}}`. 관련 없음으로 둔 후보도 `relevant=false`로 남긴다.
+  - 판 안내·이미지 등록 `{"versions": [...]}`, `{"images": [...]}`, 다음 전략 `{"strategy": "rewrite|relax|explore", "new_query"}`, 넘기기 `{"would_explore": true}` 또는 `--with-explore`면 읽기·탐색 이력 전체를 `{"explore": [...]}`로 품는다. 끝 `{"end": 이유}`.
+  - 보고서에만 쓰고 화면·로그·`ai_run`에는 쓰지 않는다.
 - **채점(LLM)**: 읽기·탐색 벤치마크와 같은 채점 프롬프트와 판정(`sufficient`·`partial`·`none`, 정답 근거 없는 문항 `clean`·`misleading`)을 쓴다. 등록된 근거를 메인이 보는 모양 그대로 준다.
 - **기계로 세는 단계 지표(글자 비교 없음)**: ① 검색 재현: 첫 회차 후보 8개(그리고 모든 회차 합) 안에 정답 근거 메일이 있는지, 첫 정답 후보의 순위 ② 채점 유지: 정답 메일 후보 중 `relevant=true`로 남긴 비율 ③ 등록: 정답 메일에서 등록된 근거 수, 글자 비교로 거부된 인용 수 ④ 최종: 등록 근거 메일과 정답 메일의 겹침 ⑤ 다시 검색 비율·전략, 읽기·탐색으로 넘길 뻔한 비율 ⑥ 호출·입력 토큰·시간.
 - **집계**(실행별, `--repeat`이면 평균·최소·최대): 주 지표 `sufficient` 비율, 위 단계 지표, 유형별 표. 실패 줄을 "검색이 못 가져옴 / 채점이 버림 / 인용 거부 / 남겼지만 답에 모자람"으로 자동 분류한 수.
