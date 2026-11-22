@@ -147,6 +147,9 @@ def main(argv: list[str] | None = None) -> None:
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    images = repair.add_parser("reinterpret-images", help="기존 이미지 해석·요약·색인·OKF 문서 다시 만들기")
+    images.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    images.add_argument("--endpoints", help="이미지 해석 연결 이름 또는 패턴, 선택적으로 :칸 수(1~4)")
     for command_parser in (
         parser,
         serve,
@@ -157,6 +160,7 @@ def main(argv: list[str] | None = None) -> None:
         notify,
         restored,
         subjects,
+        images,
         evaluate,
         bench_reader,
     ):
@@ -190,6 +194,16 @@ def main(argv: list[str] | None = None) -> None:
                 bench_reader.error(f"탐색하려면 {', '.join(missing)} 옵션을 지정하세요")
         code = _qa_bench_reader(args) if args.qa_cmd == "bench-reader" else _qa_eval(args)
         if code:
+            sys.exit(code)
+        return
+
+    if args.command == "repair" and args.repair_cmd == "reinterpret-images":
+        from mailmgr.app.image_repair_cli import reinterpret_images_command
+
+        settings = Settings.from_env()
+        if args.data_dir:
+            settings = replace(settings, data_dir=args.data_dir.resolve())
+        if code := reinterpret_images_command(settings, args.endpoints):
             sys.exit(code)
         return
 
