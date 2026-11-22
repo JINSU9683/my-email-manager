@@ -1,6 +1,7 @@
 """정형 조회와 원문 읽기의 대상·필터·파일 경계."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, time
 from os import utime
@@ -39,6 +40,37 @@ def _write_okf(store: Store, path: str, frontmatter: str) -> Path:
     return file
 
 
+def test_okf_names_reuses_headers_between_requests(qa_store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    add_mail(qa_store.writer, 1)
+    path = "mails/2026-11/m-000001.md"
+    header = "type: Mail\ntitle: 초안\nmail_id: 1"
+    file = _write_okf(qa_store, path, header)
+    read_calls: list[Path] = []
+    original_open = Path.open
+
+    def track_open(target, mode="r", *args, **kwargs):
+        if target == file and mode == "r":
+            read_calls.append(target)
+        return original_open(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    with closing(qa_store.reader()) as conn:
+        first = QaReader(conn, qa_store.data_dir, qa_store.config).okf_names()
+    with closing(qa_store.reader()) as conn:
+        second = QaReader(conn, qa_store.data_dir, qa_store.config).okf_names()
+
+    assert len(first) == 1 and first[0].title == "초안"
+    assert first == second and read_calls == [file]
+
+    # 수정 시각이 같아도 파일 크기가 바뀌면 새 머리를 읽는다.
+    mtime = file.stat().st_mtime_ns
+    _write_okf(qa_store, path, header.replace("초안", "고친 초안"))
+    utime(file, ns=(mtime, mtime))
+    with closing(qa_store.reader()) as conn:
+        updated = QaReader(conn, qa_store.data_dir, qa_store.config).okf_names()
+    assert updated[0].title == "고친 초안" and read_calls == [file, file]
+
+
 def test_okf_names_refresh_metadata_and_recheck_visibility(qa_store: Store) -> None:
     conn = qa_store.writer
     add_mail(conn, 1, date="2026-11-10T00:00:00Z", thread=1)
@@ -72,9 +104,9 @@ def test_okf_names_refresh_metadata_and_recheck_visibility(qa_store: Store) -> N
     mtime = stored.stat().st_mtime_ns
     _write_okf(qa_store, mail, header.replace("도면", "일정"))
     utime(stored, ns=(mtime, mtime + 2_000_000_000))
-    assert next(d for d in port.okf_names() if d.path == mail).title == "[요청] 일정"
+    assert next(d for d in reader(qa_store).okf_names() if d.path == mail).title == "[요청] 일정"
     conn.execute("UPDATE triage_override SET state='excluded' WHERE mail_id=1")
-    assert not port.okf_names()
+    assert not reader(qa_store).okf_names()
     assert port.okf_read(thread) is None
 
 

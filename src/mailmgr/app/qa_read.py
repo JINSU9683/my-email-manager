@@ -6,10 +6,12 @@ import json
 import re
 import sqlite3
 import time as clock
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Any, Protocol
 
 from ruamel.yaml import YAML
@@ -89,6 +91,10 @@ from mailmgr.features.triage.mailbox import mailbox_states, owner_filter, owner_
 # 모든 대상 메일에서 찾을 때 파이썬으로 다시 비교하는 최신 메일 수
 GREP_MAILS = 200
 
+# 읽기 연결은 요청마다 새로 열지만 문서 머리는 프로세스에서 공유한다.
+_OKF_HEADERS: dict[Path, dict[Path, tuple[int, int, Mapping[str, Any]]]] = {}
+_OKF_HEADERS_LOCK = Lock()
+
 
 def _boundary(value: str | None, *, end: bool = False) -> str | None:
     if value is None:
@@ -140,7 +146,7 @@ def _sql_value(value: object) -> object:
 
 
 class QaReader:
-    """요청 스레드가 소유한 연결을 쓰고, 파일이 그대로면 OKF 문서 머리를 다시 읽지 않는다."""
+    """요청 스레드가 소유한 연결을 쓰고, OKF 문서 머리는 요청 사이에서 공유한다."""
 
     def __init__(
         self,
@@ -153,7 +159,6 @@ class QaReader:
         self.conn, self.data_dir, self.filenames = conn, data_dir, filenames
         self.config = config or default_config_store()
         self._okf_root = (data_dir / "okf").resolve()
-        self._okf_headers: dict[Path, tuple[int, int, dict[str, Any]]] = {}
         self.cte = (
             "WITH target AS NOT MATERIALIZED (SELECT i.*,s.state FROM ("  # noqa: S608 - 기능별 고정 SQL
             + mail_relation()
@@ -752,31 +757,34 @@ class QaReader:
             pass
         return None
 
-    def _okf_header(self, file: Path) -> dict[str, Any]:
-        try:
-            stat = file.stat()
-            cached = self._okf_headers.get(file)
-            if cached is not None and cached[:2] == (stat.st_mtime_ns, stat.st_size):
-                return cached[2]
-            with file.open(encoding="utf-8") as stream:
-                starts = stream.readline().rstrip() == "---"
-                header = []
-                if starts:
-                    for line in stream:
-                        if line.rstrip() == "---":
-                            break
-                        header.append(line)
-                    else:
-                        header.clear()
-            parsed = YAML(typ="safe").load("".join(header)) if header else None
-        except (OSError, UnicodeError, YAMLError, ValueError):
-            return {}
-        result = parsed if isinstance(parsed, dict) else {}
-        self._okf_headers[file] = (stat.st_mtime_ns, stat.st_size, result)
-        return result
+    def _okf_header(self, file: Path) -> Mapping[str, Any]:
+        # 같은 파일의 캐시 확인과 갱신을 묶어, 동시 요청에서도 파싱은 한 번만 한다.
+        with _OKF_HEADERS_LOCK:
+            headers = _OKF_HEADERS.setdefault(self._okf_root, {})
+            try:
+                stat = file.stat()
+                cached = headers.get(file)
+                if cached is not None and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+                    return cached[2]
+                with file.open(encoding="utf-8") as stream:
+                    starts = stream.readline().rstrip() == "---"
+                    header = []
+                    if starts:
+                        for line in stream:
+                            if line.rstrip() == "---":
+                                break
+                            header.append(line)
+                        else:
+                            header.clear()
+                parsed = YAML(typ="safe").load("".join(header)) if header else None
+            except (OSError, UnicodeError, YAMLError, ValueError):
+                return {}
+            result = parsed if isinstance(parsed, dict) else {}
+            headers[file] = (stat.st_mtime_ns, stat.st_size, result)
+            return result
 
     @staticmethod
-    def _okf_owner(path: str, info: dict[str, Any]) -> int | None:
+    def _okf_owner(path: str, info: Mapping[str, Any]) -> int | None:
         match = MAIL_DOCUMENT.fullmatch(PurePosixPath(path).name)
         if match is None:
             return None
@@ -877,7 +885,16 @@ class QaReader:
                         thread or thread_path(tid),
                     )
                 )
-        self._okf_headers = {p: value for p, value in self._okf_headers.items() if p in paths}
+        with _OKF_HEADERS_LOCK:
+            headers = _OKF_HEADERS.get(self._okf_root)
+            if headers is not None:
+                for file in headers.keys() - paths:
+                    # 다른 요청이 이 목록을 도는 중에 추가한 파일은 남긴다.
+                    with suppress(OSError):
+                        if not file.is_file():
+                            del headers[file]
+                if not headers:
+                    del _OKF_HEADERS[self._okf_root]
         return tuple(names)
 
     def okf_read(self, path: str) -> str | None:
