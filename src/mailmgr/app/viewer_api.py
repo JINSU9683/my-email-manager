@@ -1,4 +1,4 @@
-"""메일 뷰어의 읽기 전용 API. Host·Origin 검사는 앱 공통 미들웨어를 거친다."""
+"""메일 뷰어 API. Host·Origin 검사는 앱 공통 미들웨어를 거친다."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool
 
+from mailmgr.app.cards import set_card_favorite
 from mailmgr.app.mailbox import mailbox_settings, save_mailbox_settings
 from mailmgr.app.viewer_settings import save_viewer_settings, viewer_settings
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
-from mailmgr.features.viewer.cards import CardCursor, CardFilter, CardQueryPort, CardState
+from mailmgr.features.viewer.cards import CardCursor, CardFilter, CardQueryPort, CardSort, CardState
 from mailmgr.features.viewer.mailbox import MailboxCursor, MailboxFilter, MailboxQueryPort
 from mailmgr.features.viewer.service import Viewer
 
@@ -35,6 +36,11 @@ CardFactory = Callable[[Store], tuple[CardQueryPort, Callable[[], None]]]
 class MailboxSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     show_interpretation_pending: StrictBool
+
+
+class CardFavorite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    favorite: StrictBool
 
 
 class ViewerSettings(BaseModel):
@@ -168,6 +174,7 @@ def cards_router(get_store: Callable[[], Store], factory: CardFactory) -> APIRou
         state: Annotated[list[str] | None, Query()] = None,
         failed: str = "0",
         cursor: str | None = None,
+        sort: str = CardSort.RECENT,
     ) -> dict[str, Any]:
         try:
             states = tuple(dict.fromkeys(CardState(value) for value in state or ()))
@@ -183,8 +190,12 @@ def cards_router(get_store: Callable[[], Store], factory: CardFactory) -> APIRou
             raise HTTPException(400, "스레드 카드 커서가 올바르지 않습니다") from None
         if failed not in ("0", "1"):
             raise HTTPException(400, "카드 실패 조건이 올바르지 않습니다")
+        try:
+            order = CardSort(sort)
+        except ValueError:
+            raise HTTPException(400, "스레드 카드 정렬이 올바르지 않습니다") from None
         with session() as query:
-            return asdict(query.page(CardFilter(q, states, failed == "1"), after))
+            return asdict(query.page(CardFilter(q, states, failed == "1", order), after))
 
     @router.get("/{thread_id}")
     def detail(thread_id: int) -> dict[str, Any]:
@@ -196,6 +207,12 @@ def cards_router(get_store: Callable[[], Store], factory: CardFactory) -> APIRou
             raise HTTPException(404, "스레드 카드를 찾을 수 없습니다")
         result = asdict(card)
         return {**result.pop("line"), **result}
+
+    @router.put("/{thread_id}/favorite")
+    def favorite(thread_id: int, value: CardFavorite) -> dict[str, bool]:
+        if not 0 < thread_id < 2**63 or not set_card_favorite(get_store(), thread_id, value.favorite):
+            raise HTTPException(404, "스레드 카드를 찾을 수 없습니다")
+        return {"favorite": value.favorite}
 
     return router
 

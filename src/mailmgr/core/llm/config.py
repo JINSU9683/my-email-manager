@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from typing import Any, Literal
@@ -65,6 +68,8 @@ class StageConfig:
     retry_prompt: str | None = None
     tool_mode: Literal["native", "json"] = "native"
     retry_thinking: bool = False
+    # 비우면 모델 기본값. CLI 연결에는 보내지 않는다(질문 탭 서브 에이전트·판정 단계 기본 0).
+    temperature: float | None = None
 
 
 # v8 승격 비교용 역사적 스냅샷. 이후 패키지 프롬프트·기본값이 바뀌어도 비교 조건을 바꾸지 않는다.
@@ -282,7 +287,7 @@ def _interpretation_v9_sql() -> str:
     for stage in _INTERPRETATION_V8.values():
         conditions = []
         for key, value in asdict(stage).items():
-            if key in {"tool_mode", "retry_thinking"}:  # 옛 DB에는 이 열이 없었다.
+            if key in {"tool_mode", "retry_thinking", "temperature"}:  # 옛 DB에는 이 열이 없었다.
                 continue
             if value is None:
                 condition = f"{key} IS NULL"
@@ -370,6 +375,21 @@ def list_stages(config: ConfigStore) -> list[StageConfig]:
     return [load_stage(config, name) for name in sorted(names)]
 
 
+# 답변 평가의 실행 칸에서만 연결을 바꾼다(`--endpoints`). 설정 파일은 그대로 둔다.
+_endpoint_swap: ContextVar[tuple[Mapping[str, str], frozenset[str] | None] | None] = ContextVar(
+    "endpoint_swap", default=None
+)
+
+
+@contextmanager
+def swapped_endpoints(mapping: Mapping[str, str], *, stages: Collection[str] | None = None) -> Iterator[None]:
+    token = _endpoint_swap.set((dict(mapping), frozenset(stages) if stages is not None else None))
+    try:
+        yield
+    finally:
+        _endpoint_swap.reset(token)
+
+
 def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     from mailmgr.core.llm.defaults import default_stages
 
@@ -388,6 +408,11 @@ def load_stage(config: ConfigStore, stage: str) -> StageConfig:
             value = _upgrade_default_num_ctx(config, value, replace(_MAIL_INTERPRETATION_V10, num_ctx=8192))
         for snapshot in (_MAIL_INTERPRETATION_V9, _MAIL_INTERPRETATION_V10):
             value = _upgrade_fields(config, value, snapshot, {"thinking": False, "response_format": "json"})
+    swap = _endpoint_swap.get()
+    if swap is not None:
+        mapping, stages = swap
+        if (stages is None or stage in stages) and value.endpoint in mapping:
+            value = replace(value, endpoint=mapping[value.endpoint])
     return value
 
 

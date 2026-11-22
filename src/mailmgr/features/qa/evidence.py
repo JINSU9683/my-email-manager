@@ -9,8 +9,9 @@ from langchain_core.messages import HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
-from mailmgr.features.qa.ports import Deps, EvidenceResult
+from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult
 from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images, row_header
+from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.versions import attachment_header
 
 
@@ -32,6 +33,43 @@ def _grade(text: str) -> dict[str, Any]:
     return value
 
 
+def _register_chunks(
+    candidates: Sequence[Candidate],
+    deps: Deps,
+    ledger: Ledger,
+    check_cancel: Callable[[], None],
+    notices: list[str],
+) -> EvidenceResult:
+    versions: list[int] = []
+    numbers: list[int] = []
+    mails: list[int] = []
+    for candidate in candidates:
+        check_cancel()
+        mail_id = candidate.row.mail_id
+        if not deps.read.rows([mail_id]):
+            continue
+        header = attachment_header(
+            candidate, row_header(candidate.row), deps.read, ledger, versions, tool="semantic_search"
+        )
+        numbers.append(
+            ledger.add_chunk(
+                mail_id,
+                candidate.text,
+                header=header,
+                owner_kind=candidate.owner_kind,
+                part=candidate.part,
+                attachment_id=candidate.attachment_id,
+                blob_hash=candidate.blob_hash,
+            )
+        )
+        mails.append(mail_id)
+    return EvidenceResult(
+        tuple(dict.fromkeys([*versions, *numbers])),
+        register_images(deps, ledger, mails, check_cancel),
+        tuple(notices),
+    )
+
+
 def find_evidence(
     query: str,
     *,
@@ -44,6 +82,7 @@ def find_evidence(
     date_to: str | None = None,
     people: Sequence[str] = (),
     in_attachments: bool = True,
+    evidence_mode: EvidenceMode = "grader",
 ) -> EvidenceResult:
     tried: list[str] = []
     notices: list[str] = []
@@ -82,12 +121,25 @@ def find_evidence(
             notices.append("keyword_only")
         if budget.time_left() <= 0:
             return finish()
+        if evidence_mode == "direct":
+            if outcome.candidates:
+                return _register_chunks(outcome.candidates[:8], deps, ledger, check_cancel, notices)
+            if tried or not ledger.use_research():
+                return finish()
+            if date_from or date_to or people:
+                tried.append("relax")
+                date_from, date_to, people = None, None, ()
+                continue
+            found = explore(query, deps=deps, ledger=ledger, budget=budget, check_cancel=check_cancel)
+            return replace(found, notices=tuple(dict.fromkeys((*notices, *found.notices))))
         # 각 후보의 원문 몫을 나눠 긴 메일 8개도 단계 문맥에 들어가게 한다.
         limit = deps.llm.input_chars("qa_evidence")
         query_text = query[: max(0, limit // 5)]
         candidates = list(outcome.candidates[:8])
         headers = [
-            attachment_header(c, row_header(c.row), deps.read, ledger, version_numbers, tool="find_evidence")
+            attachment_header(
+                c, row_header(c.row), deps.read, ledger, version_numbers, tool="semantic_search"
+            )
             for c in candidates
         ]
         overhead = len(json.dumps(headers, ensure_ascii=False)) + len(query_text) + 1000

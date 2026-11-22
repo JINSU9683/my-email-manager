@@ -37,18 +37,18 @@ def read_payload(deps, ledger=None):
 
 
 def test_read_mail_files_carry_version_and_latest():
-    deps = versioned(tool("read_mail", mail_id=1), tool("report", quotes=[], note=""))
+    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""))
     payload, _ = read_payload(deps)
     note = payload["files"][0]["version_note"]
     assert "판 1/3" in note and "최신판은 검토_v3.pdf" in note
     assert "처음 [" in note and "메일 3" in note
-    deps = versioned(tool("read_mail", mail_id=1), tool("report", quotes=[], note=""), digest="h3")
+    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""), digest="h3")
     payload, _ = read_payload(deps)
     assert "판 3/3" in payload["files"][0]["version_note"] and "최신판" in payload["files"][0]["version_note"]
 
 
 def test_read_mail_file_without_family_has_no_version():
-    deps = versioned(tool("read_mail", mail_id=1), tool("report", quotes=[], note=""), family=False)
+    deps = versioned(tool("read_file", mail_id=1), tool("report", quotes=[], note=""), family=False)
     ledger = Ledger()
     payload, result = read_payload(deps, ledger)
     assert payload["files"][0] == dict(
@@ -80,7 +80,7 @@ def test_search_candidate_attachment_header_shows_version(digest, family):
         SearchOutcome((Candidate(row(), "attachment", "attachment_text", 7, digest, BODY),), False)
     ]
     ledger = Ledger()
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="검토"))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     sent = json.loads(deps.llm.calls[0][1][0].text.split("\n", 1)[1])
     header = sent["candidates"][0]["header"]
     assert f"검토_v{digest[-1]}.pdf" in header["file"]
@@ -97,23 +97,25 @@ def test_search_candidate_attachment_header_shows_version(digest, family):
     assert deps.search.calls[0][1]["limit"] == 8
 
 
-@pytest.mark.parametrize("name", ["read_mail", "read_file", "find_evidence"])
+@pytest.mark.parametrize("name", ["body", "read_file", "semantic_search"])
 def test_version_text_registered_as_query_evidence_and_citable(name):
     responses = (
         [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
-        if name == "find_evidence"
+        if name == "semantic_search"
         else [
-            tool(name, mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("read_file", mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
             tool("report", quotes=[], note=""),
         ]
     )
     deps = versioned(*responses, {"units": [{"n": 1, "supported": True}]})
-    if name == "find_evidence":
+    if name == "semantic_search":
         deps.search.outcomes = [
             SearchOutcome((Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY),), False)
         ]
     ledger = Ledger()
-    call = tool(name, query="검토") if name == "find_evidence" else tool("explore", task="판 확인", mail_id=1)
+    call = (
+        tool(name, query="검토") if name == "semantic_search" else tool("explore", task="판 확인", mail_id=1)
+    )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
     assert len(queries) == 1
@@ -153,7 +155,7 @@ def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
     candidate = Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY)
     deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
     ledger = Ledger()
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="검토"))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
     assert len(queries) == 1
     assert text.count("조회 조건 [") == 1 and BODY in text
@@ -162,13 +164,13 @@ def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
     assert {c["header"]["version_evidence"] for c in sent["candidates"]} == {queries[0].number}
 
 
-@pytest.mark.parametrize("name", ["read_mail", "read_file", "find_evidence"])
+@pytest.mark.parametrize("name", ["body", "read_file", "semantic_search"])
 def test_hidden_latest_version_never_leaks_through_version_notes(name):
     responses = (
         [{"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}]
-        if name == "find_evidence"
+        if name == "semantic_search"
         else [
-            tool(name, mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
+            tool("read_file", mail_id=1, **({"blob_hash": "h1"} if name == "read_file" else {})),
             tool("report", quotes=[], note=""),
         ]
     )
@@ -176,12 +178,14 @@ def test_hidden_latest_version_never_leaks_through_version_notes(name):
     # 실제 읽기 포트는 처음 실린 메일이 대상이 아닌 최신판을 제외한다.
     deps.read.versions["h1"] = deps.read.versions["h1"][:2]
     deps.read.mails.pop(3)
-    if name == "find_evidence":
+    if name == "semantic_search":
         deps.search.outcomes = [
             SearchOutcome((Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY),), False)
         ]
     ledger = Ledger()
-    call = tool(name, query="검토") if name == "find_evidence" else tool("explore", task="판 확인", mail_id=1)
+    call = (
+        tool(name, query="검토") if name == "semantic_search" else tool("explore", task="판 확인", mail_id=1)
+    )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     assert "판 1/3" in text
     assert "검토_v3.pdf" not in text + str(deps.llm.calls)
@@ -201,7 +205,7 @@ def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
     deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
     ledger = Ledger()
     ledger.research_used = 2
-    Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="검토"))
+    Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     message = deps.llm.calls[0][1][0].text
     assert len(message) + 700 <= 4000
     sent = json.loads(message.split("\n", 1)[1])

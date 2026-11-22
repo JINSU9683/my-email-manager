@@ -135,6 +135,7 @@ def test_legacy_stage_upgrade_before_yaml_export(
         data = asdict(replace(default_stages()["attachment_description"], **{"num_ctx": 8192, **custom}))
         data.pop("tool_mode")  # 옛 DB에는 도구 방식 열이 없었다.
         data.pop("retry_thinking")
+        data.pop("temperature")
         columns = ",".join(data)
         placeholders = ",".join("?" for _ in data)
         c.execute(f"INSERT INTO llm_stage({columns}) VALUES({placeholders})", tuple(data.values()))
@@ -244,6 +245,7 @@ def test_stored_default_rows_of_interpretation_stages_upgraded_to_16384(
         row = asdict(replace(old, **custom))
         row.pop("tool_mode")
         row.pop("retry_thinking")
+        row.pop("temperature")  # 옛 DB에는 없는 열
         c.execute(
             f"INSERT INTO llm_stage({','.join(row)}) VALUES({','.join('?' for _ in row)})",
             tuple(row.values()),

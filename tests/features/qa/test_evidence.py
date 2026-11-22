@@ -58,7 +58,7 @@ def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
     deps = replace(setup(GOOD), read=read, search=search)
     ledger = Ledger()
 
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_evidence", query="납품"))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="납품"))
 
     assert "납품은 11월 20일로 확정되었습니다." in text
     assert "다른 스레드 후보:" not in text
@@ -196,3 +196,44 @@ def test_local_grader_marks_obvious_passage(tmp_path):
         check_cancel=lambda: None,
     )
     assert result.evidence and "11월20일" in ledger.get(result.evidence[0]).text.replace(" ", "")
+
+
+def test_direct_returns_all_eight_chunks_and_images_without_grading():
+    original = setup().search.outcomes[0].candidates[0]
+    candidates = tuple(replace(original, text=f"chunk {n}\n" + "x" * 2500) for n in range(9))
+    deps = setup(outcomes=[SearchOutcome(candidates, False)])
+    deps.read.mails[1] = replace(
+        deps.read.mails[1],
+        files=tuple(FileRef(str(n), None, None, "image", True, f"image {n}") for n in range(5)),
+    )
+    ledger = Ledger()
+    executor = Executor(deps, ledger, Budget(), lambda: None, evidence_mode="direct")
+    result = executor.execute(tool("semantic_search", query="schedule"))
+    for n, candidate in enumerate(candidates[:8], 1):
+        entry = ledger.get(n)
+        assert entry.kind == "chunk"
+        assert entry.text == candidate.text[:2400]
+        assert entry.part == "mail_body" and entry.owner_kind == "mail"
+        assert f"[{n}] " in result and entry.text in result
+    assert "chunk 8" not in result
+    assert "image 2" in result and "image 3" not in result
+    assert executor.steps[0]["mode"] == "direct"
+    assert not deps.llm.calls
+    assert len(deps.search.calls) == 1 and ledger.research_used == 0
+
+
+def test_direct_relaxes_filters_at_most_once():
+    empty = SearchOutcome((), False)
+    deps = setup(outcomes=[empty, empty])
+    ledger = Ledger()
+    assert find(deps, ledger, people=["Kim"], evidence_mode="direct").evidence == ()
+    assert [args["people"] for _, args in deps.search.calls] == [("Kim",), ()]
+    assert deps.llm.calls == [] and ledger.research_used == 1
+
+
+def test_direct_without_filters_falls_back_to_okf_once():
+    deps = setup(tool("report", quotes=[], note="missing"), outcomes=[SearchOutcome((), False)])
+    ledger = Ledger()
+    assert find(deps, ledger, evidence_mode="direct").evidence == ()
+    assert len(deps.search.calls) == 1 and ledger.research_used == 1
+    assert [call[0] for call in deps.llm.calls] == ["qa_reader"]

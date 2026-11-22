@@ -211,7 +211,7 @@ def seed_answer(api):
             0,
         )
         assert persistence.finish_turn(
-            conn, tid, answer, process={"steps": [{"tool": "find_evidence", "forced": True}]}
+            conn, tid, answer, process={"steps": [{"tool": "semantic_search", "forced": True}]}
         )
     store.close()
     return cid, tid
@@ -234,7 +234,7 @@ def test_turn_running_then_done_payload(api):
         assert listed["tokens"] == done["tokens"]
         cid, tid = seed_answer(api)
         turn = client.get(f"/api/qa/turns/{tid}").json()
-        assert turn["process"]["steps"] == [{"tool": "find_evidence", "forced": True}]
+        assert turn["process"]["steps"] == [{"tool": "semantic_search", "forced": True}]
         mail, query = turn["citations"]
         assert set(mail) == {"number", "kind", "mail", "excerpts", "query"}
         assert mail["mail"]["mail_id"] == 1 and not mail["mail"]["gone"]
@@ -333,10 +333,12 @@ def test_gone_mail_marked_in_citation(api, action):
 
 def test_limits_roundtrip_and_bounds(api):
     with api.connect() as (client, _):
-        assert client.get("/api/qa/settings").json()["limits"] == dict(max_calls=8, time_limit_s=90)
+        assert client.get("/api/qa/settings").json()["limits"] == dict(
+            max_calls=8, time_limit_s=90, evidence_mode="grader"
+        )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
-            assert client.get("/api/qa/settings").json()["limits"] == limits
+            assert client.get("/api/qa/settings").json()["limits"] == {**limits, "evidence_mode": "grader"}
         for field, value in (
             ("max_calls", 1),
             ("max_calls", 21),
@@ -347,7 +349,9 @@ def test_limits_roundtrip_and_bounds(api):
                 "/api/qa/settings/limits", json={"max_calls": 8, "time_limit_s": 90, field: value}
             )
             assert response.status_code == 422 and response.json()["detail"][0]["loc"][-1] == field
-        assert client.get("/api/qa/settings").json()["limits"] == dict(max_calls=20, time_limit_s=600)
+        assert client.get("/api/qa/settings").json()["limits"] == dict(
+            max_calls=20, time_limit_s=600, evidence_mode="grader"
+        )
 
 
 def test_bulk_stage_change_touches_only_seven_agent_stages(api):
@@ -627,3 +631,17 @@ def test_observed_draft_source_replacement_uses_existing_purge_trigger(api):
             assert client.get(f"/api/qa/conversations/{ids['conversation_id']}").status_code == 404
         finally:
             source.close()
+
+
+def test_evidence_mode_roundtrip_and_preserve_when_omitted(api):
+    with api.connect() as (client, _):
+        path = "/api/qa/settings/limits"
+        limits = dict(max_calls=8, time_limit_s=90)
+        saved = client.put(path, json={**limits, "evidence_mode": "direct"})
+        assert saved.status_code == 200
+        assert saved.json()["limits"]["evidence_mode"] == "direct"
+        assert client.put(path, json={**limits, "max_calls": 9}).json()["limits"]["evidence_mode"] == "direct"
+        assert client.put(path, json={**limits, "evidence_mode": "invalid"}).status_code == 422
+        assert client.get("/api/qa/settings").json()["limits"] == dict(
+            max_calls=9, time_limit_s=90, evidence_mode="direct"
+        )

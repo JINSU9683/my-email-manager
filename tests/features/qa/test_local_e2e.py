@@ -22,7 +22,7 @@ def test_local_model_answers_synthetic_question_with_correct_citation(tmp_path, 
     llm = QaLlm(store, LlmGateway(MemoryCredentialStore(), tmp_path / "logs", config=store.config))
     try:
         result = run(
-            "납품일은 언제인가요? find_evidence로 납품 일정을 찾고 답하세요.",
+            "납품일은 언제인가요? semantic_search로 납품 일정을 찾고 답하세요.",
             deps=Deps(read, FakeSearch(read), llm),
             budget=Budget(time_limit_s=90),
         )

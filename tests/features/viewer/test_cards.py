@@ -145,6 +145,7 @@ def test_targets_hide_excluded_and_purged_content_and_count_new_mail(cards: tupl
             "state": "open",
             "summary": "카드 요약",
             "counts": {"decision": 1, "change": 0, "result": 0, "action": 1},
+            "favorite": False,
         }
     ]
     response = client.get("/api/cards/1")
@@ -255,6 +256,59 @@ def test_pages_use_thread_id_as_tie_breaker(cards: tuple) -> None:
     assert last["next_cursor"] is None
 
 
+def test_timeline_paging_keeps_old_favorites_at_their_mail_dates(cards: tuple[Store, TestClient]) -> None:
+    store, client = cards
+    for tid in range(1, 55):
+        add_mail(store, tid, thread=tid, date=f"2026-11-11T12:{tid // 2:02d}:00Z")
+        add_card(store, tid, state="open" if tid % 2 else "resolved")
+    for tid in (1, 20, 51):
+        assert client.put(f"/api/cards/{tid}/favorite", json={"favorite": True}).status_code == 200
+
+    first = card_page(client, {"sort": "timeline"})
+    second = card_page(client, {"sort": "timeline", "cursor": first["next_cursor"]})
+    rows = [*first["items"], *second["items"]]
+    assert len(first["items"]) == 50
+    assert [row["thread_id"] for row in rows] == list(range(54, 0, -1))
+    assert [row["thread_id"] for row in rows if row["favorite"]] == [51, 20, 1]
+    assert second["next_cursor"] is None
+
+
+def test_favorites_and_open_sort_apply_before_paging(cards: tuple[Store, TestClient]) -> None:
+    store, client = cards
+    for tid in range(1, 55):
+        add_mail(store, tid, thread=tid, date=f"2026-11-11T12:{tid:02d}:00Z")
+        add_card(store, tid, state="open" if tid % 2 else "resolved")
+
+    for _ in range(2):
+        response = client.put("/api/cards/2/favorite", json={"favorite": True})
+        assert response.status_code == 200
+        assert response.json() == {"favorite": True}
+    default = card_page(client)["items"]
+    assert [row["thread_id"] for row in default[:3]] == [2, 54, 53]
+    assert default[0]["favorite"] is True
+
+    first = card_page(client, {"sort": "open"})
+    second = card_page(client, {"sort": "open", "cursor": first["next_cursor"]})
+    ids = [row["thread_id"] for page in (first, second) for row in page["items"]]
+    assert ids == [2, *range(53, 0, -2), *range(54, 2, -2)]
+    assert all(not row["favorite"] for row in card_page(client, {"state": "open"})["items"])
+
+    store.writer.execute("DELETE FROM thread_card WHERE thread_id=2")
+    add_card(store, 2, state="resolved")
+    assert client.get("/api/cards/2").json()["favorite"] is True
+
+    assert client.put("/api/cards/2/favorite", json={"favorite": False}).json() == {"favorite": False}
+    assert card_page(client)["items"][0]["thread_id"] == 54
+    assert client.put("/api/cards/99/favorite", json={"favorite": True}).status_code == 404
+    assert client.put("/api/cards/2/favorite", json={"favorite": "false"}).status_code == 422
+    assert (
+        client.put(
+            "/api/cards/2/favorite", json={"favorite": True}, headers={"Origin": "https://remote.test"}
+        ).status_code
+        == 403
+    )
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -262,6 +316,7 @@ def test_pages_use_thread_id_as_tie_breaker(cards: tuple) -> None:
         {"cursor": ""},
         {"cursor": "WzEsICIiLCA5MjIzMzcyMDM2ODU0Nzc1ODA4XQ"},  # [1, "", 2**63]
         {"state": ["open", "bad"]},
+        {"sort": "bad"},
     ],
 )
 def test_invalid_card_query_is_bad_request(cards: tuple, params: dict) -> None:

@@ -172,6 +172,8 @@ def default_stages() -> dict[str, StageConfig]:
                 response_format="json"
                 if name in {"qa_evidence", "qa_verify", "qa_inquiry", "qa_coverage"}
                 else None,
+                # 서브 에이전트·판정은 같은 입력에 같은 판단을 내도록 0(P3 개선 2차). 메인은 모델 기본값.
+                temperature=None if name == "qa_main" else 0.0,
             )
         )
     return {stage.stage: stage for stage in stages}

@@ -578,7 +578,8 @@ def test_judge_not_called_for_empty_or_failed_answer():
 
 
 def test_judge_failure_excluded_from_denominator_and_counted():
-    judge = FakeJudge(RuntimeError("비밀 판정 오류"), True)
+    # 처음과 다시 시도 두 번이 모두 실패해야 채점 실패다.
+    judge = FakeJudge(*(RuntimeError("비밀 판정 오류") for _ in range(3)), True)
     questions = [question("a", must=("x",)), question("b", must=("y",))]
     summary = evaluation.evaluate(questions, lambda q, h: result("다른 표기 [1](#cite-1)"), judge=judge)
     assert [d["judged_correct"] for d in summary["details"]] == [None, True]

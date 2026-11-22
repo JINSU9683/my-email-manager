@@ -16,7 +16,7 @@ from .fakes import BODY, SIGNATURES, Coverage, covered, row, setup, signed, tool
 
 def search_responses():
     return [
-        tool("find_evidence", query="납품"),
+        tool("semantic_search", query="납품"),
         {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
         covered(),
@@ -52,7 +52,7 @@ def test_text_only_reply_gets_correction_and_counts():
 
 def test_tool_call_written_as_text_is_taken_as_call():
     responses = search_responses()
-    deps = setup(LlmResult('find_evidence(query="납품")', 1, "fake", "fake"), *responses[1:])
+    deps = setup(LlmResult('semantic_search(query="납품")', 1, "fake", "fake"), *responses[1:])
     result = run("납품일?", deps=deps)
     assert result.answer.outcome == "answered" and result.main_calls == 2
     assert deps.search.calls[0][0] == "납품"
@@ -65,20 +65,20 @@ def test_text_call_accepts_only_one_valid_known_call():
     wrapped = 'tool_code\nprint(submit_answer(answer="없음", not_found=["명단"]))<unused88>'
     call = text_call(wrapped, names)
     assert call is not None and call.name == "submit_answer" and call.args["not_found"] == ["명단"]
-    assert text_call("```\nfind_evidence(query='납품')\n```", names) is not None
-    assert text_call('find_evidence(query="납품")', ["submit_answer"]) is None  # 마무리에는 제출만
-    assert text_call('find_evidence(query="납품") 로 찾겠습니다', names) is None
-    assert text_call("find_evidence('납품')", names) is None  # 위치 인자
-    assert text_call('find_evidence(query="납품", bogus=1)', names) is None  # 인자 검사
+    assert text_call("```\nsemantic_search(query='납품')\n```", names) is not None
+    assert text_call('semantic_search(query="납품")', ["submit_answer"]) is None  # 마무리에는 제출만
+    assert text_call('semantic_search(query="납품") 로 찾겠습니다', names) is None
+    assert text_call("semantic_search('납품')", names) is None  # 위치 인자
+    assert text_call('semantic_search(query="납품", bogus=1)', names) is None  # 인자 검사
     assert text_call('delete_all(query="x")', names) is None
-    assert text_call("find_evidence(query=__import__('os'))", names) is None
+    assert text_call("semantic_search(query=__import__('os'))", names) is None
     # Gemma 도구 호출 원문이 해석되지 않고 글로 온 경우
-    gemma = 'find_evidence{query:<|"|>5월 14일, 명단: 총원<|"|>,variants:[<|"|>총원<|"|>]}<tool_call|>'
+    gemma = 'semantic_search{query:<|"|>5월 14일, 명단: 총원<|"|>,variants:[<|"|>총원<|"|>]}<tool_call|>'
     call = text_call(gemma, names)
     assert call is not None and call.args == {"query": "5월 14일, 명단: 총원", "variants": ["총원"]}
-    call = text_call('<|tool_call>call:find_evidence{query:<|"|>새빛회 {점검}<|"|>}<tool_call|>', names)
+    call = text_call('<|tool_call>call:semantic_search{query:<|"|>새빛회 {점검}<|"|>}<tool_call|>', names)
     assert call is not None and call.args == {"query": "새빛회 {점검}"}
-    assert text_call('find_evidence{query:<|"|>x<|"|>', names) is None
+    assert text_call('semantic_search{query:<|"|>x<|"|>', names) is None
 
 
 def test_unsourced_units_rejected_once_then_dropped():
@@ -88,7 +88,7 @@ def test_unsourced_units_rejected_once_then_dropped():
         tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
-    result = run("몇 통?", deps=deps)
+    result = run("몇 통?", deps=deps, budget=Budget(max_calls=3))
     # 숫자 없는 집계 주장은 모델이 허용해도 코드가 제거한다.
     assert result.answer.outcome == "unknown" and result.answer.removed_count == 2
     assert "근거 없는 사실" not in result.answer.answer_md
@@ -219,7 +219,7 @@ def test_same_tool_conditions_are_blocked_after_coverage_send_back():
 
 def test_unknown_outcome_lists_searched_conditions():
     deps = setup(
-        tool("find_evidence", query="없는 일정"),
+        tool("semantic_search", query="없는 일정"),
         {"candidates": []},
         tool("report", quotes=[], note=""),
         tool("submit_answer", answer="", not_found=["일정"]),
@@ -252,7 +252,7 @@ def test_count_question_cites_query_with_mailbox_filter():
 def test_followup_reads_previous_source_mail():
     deps = setup(
         tool("explore", task="앞 메일 내용", mail_id=1),
-        tool("read_mail", mail_id=1),
+        tool("read_file", mail_id=1),
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
         tool("submit_answer", answer="납품 일정입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
@@ -279,7 +279,8 @@ def test_in_run_trimming_keeps_evidence_citable():
         tool("count_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        input_chars=9000,
+        # 메인 도구 설명(grep·sql_search 포함 약 7,600자)을 빼고도 결과 둘을 줄여 담을 만큼.
+        input_chars=10700,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)
@@ -291,7 +292,7 @@ def test_in_run_trimming_keeps_evidence_citable():
     assert "이전 도구 결과 생략" in old_result.text
     assert "[2]" in old_result.text
     assert all(
-        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 9000
+        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 10700
         for stage, ms, ts, _ in deps.llm.calls
         if stage == "qa_main"
     )
@@ -490,15 +491,15 @@ def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
 def test_repeated_tool_without_evidence_and_ordered_list_conditions():
     deps = setup(
         signed(
-            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
-            tool("grep_mail", text="없는 줄", mail_ids=[2, 1]),
-            tool("grep_mail", text="없는 줄", mail_ids=[1, 2]),
+            tool("grep", pattern="없는 줄", mail_ids=[1, 2]),
+            tool("grep", pattern="없는 줄", mail_ids=[2, 1]),
+            tool("grep", pattern="없는 줄", mail_ids=[1, 2]),
         ),
         tool("submit_answer", answer="", not_found=[]),
     )
     result = run("없는 줄?", deps=deps)
 
-    assert deps.read.grep_calls == [("없는 줄", [1, 2]), ("없는 줄", [2, 1])]
+    assert [c[1] for c in deps.read.grep_target_calls] == [[1, 2], [2, 1]]
     assert "이미 본 결과입니다. 새로 등록된 근거가 없었습니다" in deps.llm.calls[1][1][-1].text
     assert result.ledger.numbers == set()
 
@@ -557,7 +558,7 @@ def test_plan_is_passed_to_coverage_check():
             ),
             tool("count_mails"),
         ),
-        tool("plan", items=[{"text": "몇 통인가", "done": True}, {"text": "누가 보냈나", "done": False}]),
+        tool("plan", items=[{"text": "몇 통인가", "done": True}, {"text": "누가 보냈나", "done": True}]),
         tool("submit_answer", answer="1통입니다. [1]", not_found=["보낸 사람"]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -572,3 +573,174 @@ def test_coverage_input_has_no_plan_without_plan_call():
     run("납품일?", deps=deps)
     checked = next(ms for stage, ms, _, _ in deps.llm.calls if stage == "qa_coverage")[0].text
     assert "plan" not in json.loads(checked.split("\n", 1)[1])
+
+
+def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
+    outcome = setup().search.outcomes[0]
+    deps = setup(
+        tool("semantic_search", query="first"),
+        tool("semantic_search", query="second"),
+        tool("semantic_search", query="third"),
+        tool("recall", numbers=[1]),
+        tool("submit_answer", answer="", not_found=["other"]),
+        outcomes=[
+            replace(outcome, candidates=(replace(outcome.candidates[0], text=f"{BODY} {n}"),))
+            for n in range(3)
+        ],
+    )
+    result = run("When?", deps=deps, evidence_mode="direct")
+    assert result.main_calls == 5 and result.research_count == 0
+    assert [step["tool"] for step in result.process["steps"][:4]] == [
+        "semantic_search",
+        "semantic_search",
+        "semantic_search",
+        "recall",
+    ]
+    assert result.process["steps"][3]["numbers"] == []
+    assert [entry["kind"] for entry in result.process["ledger"]] == ["chunk"] * 3
+    calls = [call for call in deps.llm.calls if call[0] == "qa_main"]
+    for call in calls:
+        specs = {spec.name: spec for spec in call[2]}
+        assert "recall" in specs
+        assert specs["semantic_search"].description == (
+            "검색 후보 원문을 돌려준다. 질문과 관련된 후보만 골라 그 번호로 인용한다"
+        )
+        assert isinstance(call[1][0], SystemMessage)
+        assert "recall" in call[1][0].text
+    prompt = calls[0][1][0].text
+    assert "먼저 질문의 답이 있는지 읽는다" in prompt
+    assert "같은 뜻이면 그 조각이 근거다" in prompt
+    assert "답이 있으면 더 찾지 말고 submit_answer" in prompt
+    assert "같은 뜻의 검색어로 다시 찾지 않는다" in prompt
+    before_recall = [message.text for message in calls[3][1] if isinstance(message, ToolMessage)]
+    assert before_recall[0].endswith("[근거 1: 납품 일정 1] 조각 글 생략, recall로 다시 볼 수 있음")
+    assert BODY not in before_recall[0]
+    assert all(BODY in text for text in before_recall[1:])
+    assert BODY in calls[4][1][-1].text
+    assert "qa_evidence" not in [call[0] for call in deps.llm.calls]
+
+
+def test_direct_reuses_chunk_numbers_across_mixed_and_redundant_searches():
+    outcome = setup().search.outcomes[0]
+    first = replace(outcome.candidates[0], text="The warehouse opens at 6 AM.")
+    second = replace(first, text="Inventory checks happen every Thursday.")
+    deps = setup(
+        tool("semantic_search", query="warehouse"),
+        tool("semantic_search", query="schedule"),
+        tool("semantic_search", query="hours"),
+        tool("recall", numbers=[1]),
+        tool("submit_answer", answer="It opens at 6 AM. [1]", not_found=[]),
+        {"units": [{"n": 1, "supported": True}]},
+        outcomes=[
+            replace(outcome, candidates=(first,)),
+            replace(outcome, candidates=(second, first)),
+            replace(outcome, candidates=(first, second)),
+        ],
+    )
+
+    result = run("When does the warehouse open?", deps=deps, evidence_mode="direct")
+
+    steps = result.process["steps"]
+    assert [step["numbers"] for step in steps[:4]] == [[1, 1], [2, 2], [], []]
+    assert [entry["n"] for entry in result.process["ledger"]] == [1, 2]
+    assert result.answer.outcome == "answered"
+    messages = [call[1][-1].text for call in deps.llm.calls if call[0] == "qa_main"]
+    assert "[1] 앞에서 본 조각: 납품 일정 1" in messages[2]
+    assert first.text not in messages[2] and second.text in messages[2]
+    assert "[2] 앞에서 본 조각: 납품 일정 1" in messages[3]
+    assert first.text not in messages[3] and second.text not in messages[3]
+    assert messages[3].endswith("새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요")
+    assert first.text in messages[4]
+
+
+def test_grader_exposes_the_original_main_tools_only():
+    from mailmgr.features.qa.tools import MAIN_TOOLS
+
+    deps = setup(tool("submit_answer", answer="", not_found=[]))
+    run("When?", deps=deps, budget=Budget(max_calls=1))
+    assert deps.llm.calls[0][2] == MAIN_TOOLS
+    assert isinstance(deps.llm.calls[0][1][0], HumanMessage)
+    assert all(spec.name != "recall" for spec in MAIN_TOOLS)
+
+
+def plan_call(*items):
+    return tool("plan", items=[{"text": t, "done": d} for t, d in items])
+
+
+def test_unfinished_plan_sends_answer_back_once():
+    deps = setup(
+        signed(plan_call(("납품일", False), ("검수일", False)), tool("semantic_search", query="납품")),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        plan_call(("납품일", True), ("검수일", True)),
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=["검수일"]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    events = []
+    result = run("납품일과 검수일은?", deps=deps, event=events.append)
+    assert result.answer.outcome == "partial"
+    back = [
+        m.text
+        for _, ms, _, _ in deps.llm.calls
+        for m in ms
+        if isinstance(m, HumanMessage) and "하위 질문 목록에" in m.text
+    ]
+    assert back and "1. 납품일" in back[0] and "2. 검수일" in back[0] and "이전에 제출한 답:" in back[0]
+    checks = [s for s in result.process["steps"] if s["tool"] == "check_plan"]
+    assert checks == [{"tool": "check_plan", "pending": 2, "sent_back": True, "seconds": 0}]
+    plan_events = [e for e in events if e.get("type") == "draft" and e.get("outcome") == "plan"]
+    assert len(plan_events) == 1 and plan_events[0]["missing"] == ["납품일", "검수일"]
+
+
+def test_no_plan_before_answer_means_no_plan_check():
+    deps = setup(*search_responses())
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered"
+    assert all(s["tool"] != "check_plan" for s in result.process["steps"])
+
+
+def test_unfinished_plan_is_sent_back_only_once():
+    deps = setup(
+        signed(plan_call(("납품일", False)), tool("semantic_search", query="납품")),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered"
+    assert [c["sent_back"] for c in result.process["steps"] if c["tool"] == "check_plan"] == [True]
+
+
+def test_plan_with_submit_in_same_response_updates_list_first():
+    deps = setup(
+        signed(plan_call(("납품일", False)), tool("semantic_search", query="납품")),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        signed(
+            plan_call(("납품일", True)),
+            tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        ),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered" and result.main_calls == 2
+    tools_run = [s["tool"] for s in result.process["steps"]]
+    assert tools_run[:4] == ["plan", "semantic_search", "plan", "check_plan"]
+    assert next(s for s in result.process["steps"] if s["tool"] == "check_plan")["sent_back"] is False
+
+
+def test_submit_with_search_in_same_response_is_still_rejected():
+    deps = setup(
+        signed(tool("semantic_search", query="납품"), tool("submit_answer", answer="답 [1]", not_found=[])),
+        tool("semantic_search", query="납품"),
+        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+    assert result.answer.outcome == "answered" and result.main_calls == 3
+    assert [s["tool"] for s in result.process["steps"]].count("semantic_search") == 1

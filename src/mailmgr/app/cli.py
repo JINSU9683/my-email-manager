@@ -16,9 +16,12 @@ import json
 import os
 import sys
 import time
+from collections.abc import Collection
 from dataclasses import replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import uvicorn
 
@@ -33,7 +36,8 @@ from mailmgr.core.llm import (
     LlmGateway,
     WindowsCredentialStore,
 )
-from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL
+from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints, list_stages
+from mailmgr.core.llm.gateway import _is_local_ollama
 
 SEARCH_WARMUP_WAIT_S = 120
 
@@ -84,6 +88,10 @@ def main(argv: list[str] | None = None) -> None:
         action="append",
         default=[],
         help="답을 다시 받지 않고 지금 채점으로 다시 채점할 보고서(여러 번 지정 가능, 결과 *.rejudged.jsonl)",
+    )
+    evaluate.add_argument(
+        "--endpoints",
+        help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
     )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
@@ -407,6 +415,41 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
         return 1
 
 
+def _local_qa_endpoint(endpoint: Endpoint) -> bool:
+    if _is_local_ollama(endpoint):
+        return True
+    # QaLlm은 다른 이름을 쓰는 연결도 로컬 Ollama 주소면 GPU 임대 대상으로 본다.
+    parsed = urlparse(endpoint.base_url)
+    return (
+        endpoint.kind == EndpointKind.OPENAI
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.port == 11434
+    )
+
+
+class _QaEndpointSelectionError(ValueError):
+    pass
+
+
+def _expand_qa_endpoints(value: str, names: Collection[str]) -> tuple[str, ...]:
+    items = [item.strip() for item in value.split(",")]
+    if not any(items):
+        raise _QaEndpointSelectionError("평가 연결을 하나 이상 지정하세요")
+    ordered_names = sorted(names)
+    counts: dict[str, int] = {}
+    for item in items:
+        pattern, suffix, count = item.partition(":")
+        if suffix and count not in {"1", "2", "3", "4"}:
+            raise _QaEndpointSelectionError("연결의 칸 수는 1~4여야 합니다")
+        matches = [name for name in ordered_names if fnmatchcase(name, pattern)]
+        if not matches:
+            raise _QaEndpointSelectionError("등록되지 않은 연결 이름 또는 일치하는 연결이 없는 패턴입니다")
+        for name in matches:
+            # 겹친 항목은 첫 항목에서 정해진 순서와 칸 수를 유지한다.
+            counts.setdefault(name, int(count) if suffix else 1)
+    return tuple(name for name, count in counts.items() for _ in range(count))
+
+
 def _qa_eval(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
@@ -414,7 +457,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
         return _qa_rejudge(args)
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import build_judge, build_runner, release_qa_models
+    from mailmgr.app.qa import JUDGE_STAGES, build_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -437,6 +480,36 @@ def _qa_eval(args: argparse.Namespace) -> int:
             cleanup.enter_context(RunLock(settings.data_dir))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
+            lanes = None
+            if args.endpoints is not None:
+                known = {ep.name: ep for ep in list_endpoints(store.config)}
+                try:
+                    endpoints = _expand_qa_endpoints(args.endpoints, known.keys())
+                except _QaEndpointSelectionError as exc:
+                    print(exc, file=sys.stderr)
+                    return 1
+                if any(_local_qa_endpoint(known[name]) for name in endpoints):
+                    print("평가 연결에 로컬 연결을 포함할 수 없습니다", file=sys.stderr)
+                    return 1
+                remote_stages = {
+                    stage.stage: stage.endpoint
+                    for stage in list_stages(store.config)
+                    if stage.stage.startswith("qa_")
+                    and stage.stage not in JUDGE_STAGES
+                    and not _local_qa_endpoint(known[stage.endpoint])
+                }
+                sources = set(remote_stages.values())
+                if not sources:
+                    print(
+                        "질문 단계가 원격 연결을 쓰지 않습니다. "
+                        "동시 실행은 질문 단계(qa_*)를 원격 연결로 설정한 뒤 쓰세요.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if len(sources) > 1:
+                    print("질문 단계가 서로 다른 원격 연결을 사용합니다. 하나로 설정하세요", file=sys.stderr)
+                    return 1
+                lanes = evaluation.AnswerLanes(endpoints, sources.pop(), frozenset(remote_stages))
             conn = store.reader()
             try:
                 questions = evaluation.load_questions(conn, args.qa_file, args.followups)
@@ -468,7 +541,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
             results = []
-            judge = build_judge(settings.data_dir, store.config, runtime.lease, mode=args.judge)
+            # 채점 단계는 `--rejudge`처럼 GPU 임대 없이 채점한다. 채점 전에 런타임을 닫고 답변 모델을 내리므로
+            # 다툴 사용자가 없고, 임대의 메모리 검사는 다른 프로그램의 사용량 때문에 채점을 막을 수 있다.
+            judge = build_judge(settings.data_dir, store.config, mode=args.judge)
             batches: list[evaluation.AnswerBatch] = []
 
             def save_result(result: dict[str, Any], index: int) -> None:
@@ -484,7 +559,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                 _print_summary(result)
 
             try:
-                with runner.reserve_evaluation():
+                with runner.reserve_evaluation(parallel=lanes is not None and len(lanes.endpoints) > 1):
                     if args.repeat == 1:
                         result = evaluation.evaluate(
                             questions,
@@ -494,6 +569,8 @@ def _qa_eval(args: argparse.Namespace) -> int:
                             resume=args.resume,
                             judge=judge,
                             before_judge=before_judge,
+                            lanes=lanes,
+                            cancel_running=runner.stop_evaluation,
                         )
                         save_result(result, 1)
                     else:
@@ -508,6 +585,8 @@ def _qa_eval(args: argparse.Namespace) -> int:
                                     seed=args.seed,
                                     report=report,
                                     resume=args.resume,
+                                    lanes=lanes,
+                                    cancel_running=runner.stop_evaluation,
                                 )
                             )
                         before_judge()

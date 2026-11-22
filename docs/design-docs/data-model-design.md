@@ -135,6 +135,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | 표 | 소유 | 내용 |
 |---|---|---|
 | `triage_override` | triage | 사용자가 직접 정한 등재 상태(제외함에서 되돌리기, 직접 제외) |
+| `thread_card_favorite` | app | 사용자가 스레드 카드 탭에서 즐겨찾기한 스레드 번호. 스레드가 삭제되면 함께 정리 |
 | `user_rule` | triage | 이전 판 보존용. 첫 실행 내보내기 뒤 읽기·쓰기를 중단하고 `rules.yaml`을 사용 |
 | `sender_rule` | triage | 과거 발신자 규칙 보존용. 마이그레이션에서 `user_rule`로 옮긴 뒤 읽고 쓰지 않음 |
 | `decision_request` | triage | 판단 요청(묶는 기준인 보낸 사람 주소, 질문, 기본값, 상태 open·answered·expired, 처음 보여 준 시각, 만료 시각) |

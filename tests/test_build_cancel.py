@@ -149,7 +149,7 @@ def test_cancel_migration_preserves_rows_and_foreign_keys(tmp_path: Path) -> Non
             " VALUES (9,3,0,'test','{}',7,'{}')"
         )
     before = tuple(store.writer.execute("SELECT * FROM build_step").fetchone())
-    store.migrate(APP_MIGRATIONS)
+    store.migrate(APP_MIGRATIONS[:7])
     assert tuple(store.writer.execute("SELECT * FROM build_step").fetchone()) == before
     with store.batch() as conn:
         conn.execute("UPDATE build SET state='cancelled' WHERE id=3")

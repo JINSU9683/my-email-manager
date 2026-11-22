@@ -7,14 +7,16 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
-from time import monotonic
+from threading import Event, Lock
+from time import monotonic, sleep
 from typing import Any, Literal
 
+from mailmgr.core.llm.config import swapped_endpoints
 from mailmgr.core.store import now_utc
 from mailmgr.features.qa.domain.answer import Citation, parse_draft
 from mailmgr.features.qa.domain.context import Turn
@@ -46,6 +48,33 @@ JUDGE_CONCURRENCY = 4
 """외부 채점에서 동시에 부르는 채점 수. CLI 호출은 한 번에 6~8초가 걸린다. 평소(로컬) 채점은 차례로 한다."""
 
 JUDGE_SWITCH_AFTER = 2
+# 더 넘길 곳이 없는 채점 호출의 다시 시도 간격(초). 다른 프로세스가 GPU를 잠시 쓰는 동안의 실패를 넘긴다.
+JUDGE_RETRY_DELAYS = (10.0, 30.0)
+
+
+def _retry_wait(seconds: float, stopped: Callable[[], bool]) -> None:
+    """채점 다시 시도 전 대기. 중지 요청을 0.5초마다 확인한다."""
+    deadline = monotonic() + seconds
+    while not stopped() and (left := deadline - monotonic()) > 0:
+        sleep(min(0.5, left))
+
+
+def _with_retries[T](call: Callable[[], T | None], stopped: Callable[[], bool]) -> T:
+    for delay in (*JUDGE_RETRY_DELAYS, None):
+        try:
+            verdict = call()
+            if verdict is None:
+                raise ValueError("judge_no_verdict")
+            return verdict
+        except Exception:
+            if delay is None or stopped():
+                raise
+            _retry_wait(delay, stopped)
+            if stopped():
+                raise
+    raise AssertionError("unreachable")
+
+
 """외부 기본 채점이 잇달아 이만큼 실패하면 남은 문항은 처음부터 대체 채점으로 부른다."""
 
 
@@ -71,8 +100,9 @@ class Judges:
 class _Fallback:
     """한 채점 단계 동안의 대체 규칙. 여러 스레드가 함께 부른다."""
 
-    def __init__(self, judges: Judges) -> None:
+    def __init__(self, judges: Judges, stopped: Callable[[], bool] = lambda: False) -> None:
         self.judges = judges
+        self.stopped = stopped
         self.lock = Lock()
         self.failures = 0
         self.switched = False
@@ -104,7 +134,8 @@ class _Fallback:
             use_primary = backup is None or not self.switched
         if use_primary:
             try:
-                verdict = primary()
+                # 대체가 없으면(평소 로컬 채점) 다시 시도한다. 대체가 있으면 대체가 곧 다시 시도다.
+                verdict = _with_retries(primary, self.stopped) if backup is None else primary()
                 if verdict is None:
                     raise ValueError("judge_no_verdict")
             except Exception:
@@ -119,10 +150,7 @@ class _Fallback:
                 return verdict, mode
         if backup is None:  # 기본만 있으면 위에서 예외를 다시 던진다
             raise RuntimeError("judge_failed")
-        verdict = backup()
-        if verdict is None:
-            raise ValueError("judge_no_verdict")
-        return verdict, "backup"
+        return _with_retries(backup, self.stopped), "backup"
 
 
 def _judges(judge: Judge | Judges | None) -> Judges | None:
@@ -575,6 +603,15 @@ class AnswerBatch:
     report: Path | None
 
 
+@dataclass(frozen=True)
+class AnswerLanes:
+    """연결 이름은 실제 실행 칸 수만큼 반복한다."""
+
+    endpoints: tuple[str, ...]
+    source: str
+    stages: frozenset[str]
+
+
 def answer_all(
     questions: Sequence[Question],
     run_once: Callable[[str, Sequence[Turn]], RunResult],
@@ -585,6 +622,8 @@ def answer_all(
     seed: int = 1,
     report: Path | None = None,
     resume: bool = False,
+    lanes: AnswerLanes | None = None,
+    cancel_running: Callable[[], None] = lambda: None,
 ) -> AnswerBatch:
     selected = sample_questions(questions, sample, seed)
     started_at = now_utc()
@@ -600,109 +639,89 @@ def answer_all(
             raise ValueError("평가 보고서 형식을 확인하세요") from None
     done = 0
     restored_summary = False
-    output = report.open("a" if resume else "w", encoding="utf-8") if report else None
-    try:
-        for q in selected:
-            if stopped():
-                break
-            if q.id in rows:
-                row = rows[q.id]
+    pending = iter(selected)
+    endpoints = lanes.endpoints if lanes is not None else ()
+    cancelled = Event()
+    guard = Lock()
+
+    def stopping() -> bool:
+        return cancelled.is_set() or stopped()
+
+    def work(endpoint: str | None = None) -> None:
+        try:
+            # ContextVar는 작업 스레드 안에서 설정한다. 문항의 모든 턴은 같은 칸에서 실행한다.
+            with (
+                swapped_endpoints({lanes.source: endpoint}, stages=lanes.stages)
+                if lanes is not None and endpoint is not None and endpoint != lanes.source
+                else nullcontext()
+            ):
+                drain(endpoint)
+        except BaseException:
+            cancelled.set()
+            raise
+
+    def drain(endpoint: str | None) -> None:
+        nonlocal done, restored_summary
+        while True:
+            with guard:
+                if stopping():
+                    return
+                q = next(pending, None)
+                if q is None:
+                    return
+                restored = rows.get(q.id)
+            if restored is not None:
+                row = restored
                 if row.get("type") != q.type or row.get("questions") != [t.question for t in q.turns]:
                     raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
                 score = row["score"]
                 # 판정 정확 이전의 보고서 줄은 다시 판정하지 않고 판정 없음으로 둔다.
                 score.setdefault("judged_correct", None)
                 score.setdefault("judge_failed", False)
-                if q.summary is not None and "summary_units" not in row:
+                upgraded = q.summary is not None and "summary_units" not in row
+                if upgraded and q.summary is not None:
                     _score_summary(q, q.summary, row, _report_units(row), defer=True)
-                    restored_summary = True
             else:
-                history: list[Turn] = []
-                turns = []
-                began = monotonic()
-                calls = unsourced = research = 0
-                tokens = TokenUsage()
+                answer = _answer_question(q, run_once, stopping)
+                if answer is None:
+                    return
+                row = answer
+                if endpoint is not None:
+                    row["endpoint"] = endpoint
+                upgraded = False
+            with guard:
+                if stopping():
+                    return
+                restored_summary |= upgraded
+                if restored is None:
+                    rows[q.id] = row
+                    if output:
+                        row["questions"] = [turn.question for turn in q.turns]
+                        # 다시 채점이 문항 파일 없이 정답 핵심 문자열을 읽는다.
+                        if q.turns[-1].must_contain:
+                            row["must_contain"] = list(q.turns[-1].must_contain)
+                        output.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        output.flush()
+                done += 1
+                progress(dict(done=done, total=len(selected)))
+
+    output = report.open("a" if resume else "w", encoding="utf-8") if report else None
+    try:
+        if len(endpoints) > 1:
+            with ThreadPoolExecutor(max_workers=len(endpoints), thread_name_prefix="qa-answer") as pool:
                 try:
-                    for index, turn in enumerate(q.turns):
-                        if stopped():
-                            break
-                        turn_started = monotonic()
-                        try:
-                            result = run_once(turn.question, history)
-                        except Exception as exc:
-                            tokens += tokens_of(exc)
-                            raise
-                        tokens += result.tokens
-                        calls += result.llm_calls
-                        research = max(research, result.research_count)
-                        # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
-                        answer_md = result.answer.answer_md
-                        if q.summary is not None:
-                            answer_md = "\n".join(content_lines(answer_md))
-                        markdown = re.sub(r"\[(\d+)\]\(#cite-\d+(?:-\d+)?\)", r"[\1]", answer_md)
-                        unsourced += len(
-                            parse_draft(markdown, known=[c.number for c in result.answer.citations]).unsourced
-                        )
-                        payload = dict(
-                            question=turn.question,
-                            **asdict(result.answer),
-                            seconds=monotonic() - turn_started,
-                            main_calls=result.main_calls,
-                            llm_calls=result.llm_calls,
-                            research_count=result.research_count,
-                            process=result.process,
-                            tokens=result.tokens.as_dict(),
-                        )
-                        turns.append(payload)
-                        history.append(dict(payload, status="done", seq=index + 1))
-                    if stopped():
-                        break
-                    score = _score(q, result, monotonic() - began, calls, unsourced, research, tokens)
-                    row = dict(id=q.id, type=q.type, turns=turns, score=score)
-                    judged = True
-                except Exception as exc:
-                    if stopped():
-                        break
-                    score = dict(
-                        citation_correct=False if q.turns[-1].answer_mail_ids else None,
-                        unknown=False,
-                        answer_correct=False if q.turns[-1].must_contain else None,
-                        judged_correct=False if q.turns[-1].must_contain else None,
-                        judge_failed=False,
-                        unknown_correct=False if not q.turns[-1].answer_mail_ids else None,
-                        seconds=monotonic() - began,
-                        calls=calls,
-                        unsourced_units=unsourced,
-                        research_over_two=int(research > 2),
-                        failed=True,
-                        **_token_score(tokens),
-                    )
-                    row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
-                    judged = False
-                if q.summary is not None:
-                    units = split_units(result.answer.answer_md, result.answer.citations) if judged else []
-                    _score_summary(q, q.summary, row, units, defer=True)
-                elif judged:
-                    # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
-                    score["judged_correct"], score["judge_failed"], _ = _judged(
-                        q, result.answer.answer_md, score["answer_correct"], None
-                    )
-                    if (
-                        q.turns[-1].must_contain
-                        and score["judged_correct"] is None
-                        and strip_citations(result.answer.answer_md)
-                    ):
-                        score["judge_pending"] = True
-                rows[q.id] = row
-                if output:
-                    row["questions"] = [turn.question for turn in q.turns]
-                    # 다시 채점(`rejudge_report`)이 문항 파일 없이 정답 핵심 문자열을 읽는다.
-                    if q.turns[-1].must_contain:
-                        row["must_contain"] = list(q.turns[-1].must_contain)
-                    output.write(json.dumps(row, ensure_ascii=False) + "\n")
-                    output.flush()
-            done += 1
-            progress(dict(done=done, total=len(selected)))
+                    running = {pool.submit(work, endpoint) for endpoint in endpoints}
+                    while running:
+                        # Windows에서도 대기 중 Ctrl+C를 주 스레드에서 처리한다.
+                        completed, running = wait(running, timeout=0.1, return_when=FIRST_COMPLETED)
+                        for future in completed:
+                            future.result()
+                except BaseException:
+                    cancelled.set()
+                    cancel_running()
+                    raise
+        else:
+            work(endpoints[0] if endpoints else None)
     finally:
         if output:
             output.close()
@@ -710,6 +729,90 @@ def answer_all(
     if restored_summary:
         _rewrite_report(batch)
     return batch
+
+
+def _answer_question(
+    q: Question,
+    run_once: Callable[[str, Sequence[Turn]], RunResult],
+    stopped: Callable[[], bool],
+) -> dict[str, Any] | None:
+    history: list[Turn] = []
+    turns = []
+    began = monotonic()
+    calls = unsourced = research = 0
+    tokens = TokenUsage()
+    try:
+        for index, turn in enumerate(q.turns):
+            if stopped():
+                return None
+            turn_started = monotonic()
+            try:
+                result = run_once(turn.question, history)
+            except Exception as exc:
+                tokens += tokens_of(exc)
+                raise
+            tokens += result.tokens
+            calls += result.llm_calls
+            research = max(research, result.research_count)
+            # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
+            answer_md = result.answer.answer_md
+            if q.summary is not None:
+                answer_md = "\n".join(content_lines(answer_md))
+            markdown = re.sub(r"\[(\d+)\]\(#cite-\d+(?:-\d+)?\)", r"[\1]", answer_md)
+            unsourced += len(
+                parse_draft(markdown, known=[c.number for c in result.answer.citations]).unsourced
+            )
+            payload = dict(
+                question=turn.question,
+                **asdict(result.answer),
+                seconds=monotonic() - turn_started,
+                main_calls=result.main_calls,
+                llm_calls=result.llm_calls,
+                research_count=result.research_count,
+                process=result.process,
+                tokens=result.tokens.as_dict(),
+            )
+            turns.append(payload)
+            history.append(dict(payload, status="done", seq=index + 1))
+        if stopped():
+            return None
+        score = _score(q, result, monotonic() - began, calls, unsourced, research, tokens)
+        row = dict(id=q.id, type=q.type, turns=turns, score=score)
+        judged = True
+    except Exception as exc:
+        if stopped():
+            return None
+        score = dict(
+            citation_correct=False if q.turns[-1].answer_mail_ids else None,
+            unknown=False,
+            answer_correct=False if q.turns[-1].must_contain else None,
+            judged_correct=False if q.turns[-1].must_contain else None,
+            judge_failed=False,
+            unknown_correct=False if not q.turns[-1].answer_mail_ids else None,
+            seconds=monotonic() - began,
+            calls=calls,
+            unsourced_units=unsourced,
+            research_over_two=int(research > 2),
+            failed=True,
+            **_token_score(tokens),
+        )
+        row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
+        judged = False
+    if q.summary is not None:
+        units = split_units(result.answer.answer_md, result.answer.citations) if judged else []
+        _score_summary(q, q.summary, row, units, defer=True)
+    elif judged:
+        # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
+        score["judged_correct"], score["judge_failed"], _ = _judged(
+            q, result.answer.answer_md, score["answer_correct"], None
+        )
+        if (
+            q.turns[-1].must_contain
+            and score["judged_correct"] is None
+            and strip_citations(result.answer.answer_md)
+        ):
+            score["judge_pending"] = True
+    return row
 
 
 def _rewrite_report(batch: AnswerBatch) -> None:
@@ -741,7 +844,7 @@ def judge_pending_rows(
     기본이 실패한 문항은 대체로 다시 부르며 기본이 잇달아 실패하면 남은 문항은 대체로만 부른다(`_Fallback`).
     """
     judges = _judges(judge)
-    run = _Fallback(judges) if judges else None
+    run = _Fallback(judges, stopped) if judges else None
     batch.settings["judge"] = judges.mode if judges else "local"
     pending = iter(
         [q for q in batch.questions if q.id in batch.rows and batch.rows[q.id]["score"].get("judge_pending")]
@@ -842,9 +945,20 @@ def evaluate(
     resume: bool = False,
     judge: Judge | Judges | None = None,
     before_judge: Callable[[], None] = lambda: None,
+    lanes: AnswerLanes | None = None,
+    cancel_running: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     batch = answer_all(
-        questions, run_once, progress, stopped, sample=sample, seed=seed, report=report, resume=resume
+        questions,
+        run_once,
+        progress,
+        stopped,
+        sample=sample,
+        seed=seed,
+        report=report,
+        resume=resume,
+        lanes=lanes,
+        cancel_running=cancel_running,
     )
     if not stopped():
         before_judge()

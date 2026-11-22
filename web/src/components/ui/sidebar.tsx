@@ -141,6 +141,9 @@ function Sidebar({
   side = "left",
   variant = "sidebar",
   collapsible = "offcanvas",
+  dialogTitle = "이전 대화",
+  dialogDescription = "날짜별 대화 목록",
+  onMobileCloseAutoFocus,
   className,
   children,
   ...props
@@ -148,6 +151,9 @@ function Sidebar({
   side?: "left" | "right"
   variant?: "sidebar" | "floating" | "inset"
   collapsible?: "offcanvas" | "icon" | "none"
+  dialogTitle?: string
+  dialogDescription?: string
+  onMobileCloseAutoFocus?: React.ComponentProps<typeof SheetContent>["onCloseAutoFocus"]
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
 
@@ -173,6 +179,7 @@ function Sidebar({
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
+          onCloseAutoFocus={onMobileCloseAutoFocus}
           className="w-(--sidebar-width) bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden"
           style={
             {
@@ -182,8 +189,8 @@ function Sidebar({
           side={side}
         >
           <SheetHeader className="sr-only">
-            <SheetTitle>이전 대화</SheetTitle>
-            <SheetDescription>날짜별 대화 목록</SheetDescription>
+            <SheetTitle>{dialogTitle}</SheetTitle>
+            <SheetDescription>{dialogDescription}</SheetDescription>
           </SheetHeader>
           <div className="flex h-full w-full flex-col">{children}</div>
         </SheetContent>

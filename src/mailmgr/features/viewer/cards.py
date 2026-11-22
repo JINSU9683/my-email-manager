@@ -1,12 +1,31 @@
 """스레드 카드 탭의 읽기 계약."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
 from mailmgr.features.viewer.mailbox import MailboxCursor
 
-CardCursor = MailboxCursor
+
+@dataclass(frozen=True)
+class CardCursor:
+    time: str
+    id: int
+    priority: int
+
+    def encode(self) -> str:
+        cursor = MailboxCursor(self.time, self.id).encode()
+        return f"{self.priority}.{cursor}" if self.priority else cursor
+
+    @classmethod
+    def decode(cls, value: str) -> CardCursor:
+        rank, separator, position = value.partition(".")
+        if separator and rank not in ("1", "2", "3"):
+            raise ValueError("스레드 카드 정렬 순서가 올바르지 않습니다")
+        cursor = MailboxCursor.decode(position if separator else value)
+        return cls(cursor.time, cursor.id, int(rank) if separator else 0)
 
 
 class CardState(StrEnum):
@@ -15,11 +34,18 @@ class CardState(StrEnum):
     UNKNOWN = "unknown"
 
 
+class CardSort(StrEnum):
+    RECENT = "recent"
+    OPEN = "open"
+    TIMELINE = "timeline"
+
+
 @dataclass(frozen=True)
 class CardFilter:
     q: str = ""
     states: tuple[CardState, ...] = ()
     failed: bool = False
+    sort: CardSort = CardSort.RECENT
 
 
 @dataclass(frozen=True)
@@ -40,6 +66,7 @@ class CardLine:
     state: CardState
     summary: str
     counts: CardCounts
+    favorite: bool = False
 
 
 @dataclass(frozen=True)

@@ -18,10 +18,13 @@ import re
 import sqlite3
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from pathlib import Path
+from threading import Thread, current_thread
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -70,6 +73,18 @@ ChatFactory = Callable[[Endpoint, StageConfig, str | None], BaseChatModel]
 
 # 키가 필요 없는 로컬 서버(Ollama 등)에도 클라이언트 라이브러리는 키 문자열을 요구한다.
 NO_KEY = "not-needed"
+_evaluation_thread: ContextVar[Thread | None] = ContextVar("evaluation_thread", default=None)
+
+
+@contextmanager
+def parallel_evaluation_calls() -> Iterator[Thread]:
+    """병렬 평가 칸의 HTTP 중지 신호와 서버 대기 시간을 해당 스레드에 연결한다."""
+    owner = current_thread()
+    token = _evaluation_thread.set(owner)
+    try:
+        yield owner
+    finally:
+        _evaluation_thread.reset(token)
 
 
 @dataclass(frozen=True)
@@ -266,6 +281,8 @@ def _gemini_chat(st: StageConfig, api_key: str | None) -> BaseChatModel:
         # Google SDK는 0을 "기본 재시도"로 읽는다. 1이면 한 번만 보낸다(재시도는 게이트웨이가 맡음).
         "max_retries": 1,
     }
+    if st.temperature is not None:
+        kwargs["temperature"] = st.temperature
     level = _gemini_thinking_level(st)
     if level:
         kwargs["reasoning_effort"] = level  # 요청의 thinking_level
@@ -296,6 +313,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 reasoning=thinking if st.thinking is not None else (True if thinking else None),
                 format=st.response_format or "",
                 keep_alive=-1 if st.stage == "query_rewrite" else None,
+                temperature=st.temperature,
                 client_kwargs={"timeout": st.timeout},
             )
         from langchain_openai import ChatOpenAI
@@ -310,6 +328,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             "timeout": st.timeout,
             "max_retries": 0,  # 실제 전송별 예약·429 재시도는 게이트웨이가 맡는다.
         }
+        if st.temperature is not None:
+            kwargs["temperature"] = st.temperature
         if st.effort:
             kwargs["reasoning_effort"] = st.effort
         if st.response_format:
@@ -336,6 +356,8 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
         "timeout": st.timeout,
         "max_retries": 0,
     }
+    if st.temperature is not None:
+        kwargs["temperature"] = st.temperature
     if st.effort:
         kwargs["reasoning_effort"] = st.effort  # 요청의 output_config.effort로 들어간다
     return ChatAnthropic(**kwargs)
@@ -579,7 +601,8 @@ class LlmCall:
         self.rate_limiter, self.rate_key, self.wait_limit = rate_limiter, rate_key, wait_limit
         self.tools = tuple(tools or ())
         self.cli = ep.kind in CLI_KINDS
-        self.cancelled = cancelled if self.cli else None
+        self.server_wait_thread = _evaluation_thread.get()
+        self.cancelled = cancelled if self.cli or self.server_wait_thread is not None else None
         self.on_delta = on_delta
         self._stream_sends = 0
         self._stream_disabled = False
@@ -601,7 +624,13 @@ class LlmCall:
         st, ep, fit = self.st, self.ep, self.fit
         limiter = self.rate_limiter
         deadline = limiter.clock() + self.wait_limit if self.wait_limit is not None else None
-        base_server = limiter.server_delay() if self.server_wait else 0.0
+        base_server = limiter.server_delay(thread=self.server_wait_thread) if self.server_wait else 0.0
+
+        def shifted_deadline() -> float | None:
+            if deadline is None or not self.server_wait:
+                return deadline
+            return deadline + limiter.server_delay(thread=self.server_wait_thread) - base_server
+
         model = self.model(st, None)
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         if self.tools and (self.cli or st.tool_mode == "json"):
@@ -646,18 +675,14 @@ class LlmCall:
                     else full
                 )
                 # 앞 시도에서 서버 429로 기다린 시간만큼 마감을 미룬다.
-                shifted = (
-                    deadline + limiter.server_delay() - base_server
-                    if deadline is not None and self.server_wait
-                    else deadline
-                )
                 reply = limiter.call(
                     self.rate_key,
                     ep.rpm,
                     partial(send, attempt_messages),
-                    deadline=shifted,
+                    deadline=shifted_deadline(),
                     stats=stats,
                     server_wait=self.server_wait,
+                    server_wait_thread=self.server_wait_thread,
                     cancelled=self.cancelled,
                 )
                 invalid = True  # 여기부터의 실패는 모델 전송이 아닌 응답 형식·단계 검증이다.
@@ -692,7 +717,7 @@ class LlmCall:
                 if self.validate is not None:
                     self.validate(text)
             except TestStopped:
-                if not self.cli:
+                if not self.cli and self.cancelled is None:
                     raise
                 if not sends:
                     raise InterruptedError("stopped") from None
@@ -758,11 +783,7 @@ class LlmCall:
                 stop.runs = sent
                 if isinstance(stop, LlmUnavailable) and not isinstance(stop, BudgetExhausted):
                     # 429로 미룬 마감까지 반영하며, 최소 호출 시간까지 확보될 때만 다시 보낸다.
-                    shifted = (
-                        deadline + limiter.server_delay() - base_server
-                        if deadline is not None and self.server_wait
-                        else deadline
-                    )
+                    shifted = shifted_deadline()
                     if resend < len(TRANSIENT_DELAYS) and not (self.cli and _timeout(stop.__cause__)):
                         delay = TRANSIENT_DELAYS[resend]
                         if shifted is None or limiter.clock() + delay + MIN_RETRY_SECONDS <= shifted:

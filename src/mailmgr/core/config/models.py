@@ -60,6 +60,7 @@ class StageDocument(ConfigModel):
     retry_thinking: bool = False
     response_format: Literal["json"] | None = None
     tool_mode: Literal["native", "json"] = "native"
+    temperature: float | None = Field(default=None, ge=0, le=2)
 
     @model_validator(mode="after")
     def token_budget(self) -> "StageDocument":
@@ -100,6 +101,7 @@ class ProfileDocument(ConfigModel):
 class QaDocument(ConfigModel):
     max_calls: int = Field(default=8, ge=2, le=20)
     time_limit_s: int = Field(default=90, ge=20, le=600)
+    evidence_mode: Literal["grader", "direct"] = "grader"
 
 
 class SettingsDocument(ConfigModel):

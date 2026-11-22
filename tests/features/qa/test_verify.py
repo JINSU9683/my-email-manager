@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
@@ -103,6 +105,37 @@ def test_single_oversized_unit_fails_without_unverified_answer():
     assert deps.llm.calls == []
 
 
+def test_chunk_verification_shares_text_and_splits_on_budget():
+    ledger = Ledger()
+    first = "a" * 2400
+    second = "b" * 2400
+    ledger.add_chunk(1, first, header={"subject": "Schedule"})
+    ledger.add_chunk(2, second, header={"subject": "Approval"})
+    deps = setup(
+        {"units": [{"n": 1, "supported": True}, {"n": 2, "supported": True}]},
+        {"units": [{"n": 3, "supported": True}]},
+        input_chars=4000,
+    )
+    assert check(deps, "First [1]\nSecond [1]\nThird [2]", ledger) == (0, 1, 2)
+    messages = [call[1][0].text for call in deps.llm.calls]
+    assert len(messages) == 2
+    assert messages[0].count(first) == 1 and messages[1].count(second) == 1
+    assert all(len(message) + 500 <= 4000 for message in messages)
+    payload = json.loads(messages[0].rsplit("\n", 1)[1])
+    assert payload["chunks"] == [{"n": 1, "kind": "chunk", "header": {"subject": "Schedule"}, "text": first}]
+    assert [unit["evidence"] for unit in payload["units"]] == [[{"chunk": 1}], [{"chunk": 1}]]
+
+
+def test_chunks_fit_the_budget_after_a_long_configured_verification_prompt():
+    ledger = Ledger()
+    ledger.add_chunk(1, "a" * 1700, header={})
+    ledger.add_chunk(2, "b" * 1700, header={})
+    deps = setup({"units": [{"n": 1, "supported": True}]}, {"units": [{"n": 2, "supported": True}]})
+    deps.llm.input_chars = lambda stage, *, body_only=False: 3200 if body_only else 4500
+    assert check(deps, "First [1]\nSecond [2]", ledger) == (0, 1)
+    assert all(len(call[1][0].text) <= 3200 for call in deps.llm.calls)
+
+
 def test_verification_uses_grace_and_cancellation_propagates():
     ledger = Ledger()
     ledger.add_meta(1, {})
@@ -161,7 +194,6 @@ def test_verify_input_carries_table_header_and_file_name():
 
 
 def test_verify_input_marks_image_answer_with_question():
-    import json
     from dataclasses import replace
 
     from mailmgr.features.qa.ports import FileRef
@@ -182,8 +214,6 @@ def test_verify_input_marks_image_answer_with_question():
 
 
 def test_verify_input_has_calculation_with_sources():
-    import json
-
     deps = setup({"units": [{"n": 1, "supported": True}]})
     ledger = Ledger()
     source = ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header={"mail_id": 1})

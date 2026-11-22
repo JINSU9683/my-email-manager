@@ -278,7 +278,7 @@ def test_thread_without_card_shows_compact_overview():
         ("list_mails", {"order": "bad"}),
         ("find_attachment", {"name": ""}),
         ("find_attachment", {"name": "x", "order": "bad"}),
-        ("find_evidence", {"query": "x", "in_attachments": "no"}),
+        ("semantic_search", {"query": "x", "in_attachments": "no"}),
     ],
 )
 def test_invalid_arguments_never_reach_ports(name, args):

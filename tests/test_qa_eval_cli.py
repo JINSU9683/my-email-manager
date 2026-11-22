@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +73,295 @@ def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monke
     assert events[0:2] == ["answer", "close"]
     assert set(events[2:]) == stages
     assert events.count("close") == 1
+
+
+@pytest.fixture
+def eval_endpoints(repeat_cli):
+    from mailmgr.core.llm.config import (
+        DataClass,
+        Endpoint,
+        EndpointKind,
+        load_stage,
+        save_endpoint,
+        save_stage,
+    )
+
+    _, _, runner = repeat_cli
+    for name, url in (
+        ("first", "http://first.invalid"),
+        ("second", "http://second.invalid"),
+        ("loopback", "http://[::1]:11434"),
+    ):
+        save_endpoint(runner.config, Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass)))
+    save_stage(runner.config, replace(load_stage(runner.config, "qa_main"), endpoint="first"))
+
+
+@pytest.mark.parametrize("selection", ["sec?nd", "second,sec?nd,second"])
+def test_single_expanded_endpoint_runs_on_caller_and_swaps_only_answer_stages(
+    repeat_cli, eval_endpoints, tmp_path, monkeypatch, selection
+):
+    from mailmgr.core.llm.config import load_stage, save_stage
+
+    invoke, _, runner = repeat_cli
+    caller = threading.current_thread()
+    original = runner.run_once
+    for stage in ("qa_compact", "query_rewrite", "qa_eval_judge"):
+        save_stage(runner.config, replace(load_stage(runner.config, stage), endpoint="first"))
+    seen = []
+
+    def run_once(question, history):
+        stages = ("qa_main", "qa_compact", "query_rewrite", "qa_eval_judge", "qa_image")
+        seen.append((threading.current_thread(), [load_stage(runner.config, s).endpoint for s in stages]))
+        return original(question, history)
+
+    monkeypatch.setattr(runner, "run_once", run_once)
+    report = tmp_path / "R.jsonl"
+    invoke("--endpoints", selection, "--report", report)
+    assert seen == [(caller, ["second", "second", "first", "first", "ollama"])]
+    assert json.loads(report.read_text(encoding="utf-8"))["endpoint"] == "second"
+    assert load_stage(runner.config, "qa_main").endpoint == "first"
+
+
+def test_endpoint_patterns_expand_in_name_order_and_keep_first_lane_count():
+    assert cli._expand_qa_endpoints(
+        " outside , nvidia*:2, nvidia2:4, outside", ("nvidia3", "nvidia2", "outside", "nvidia")
+    ) == ("outside", "nvidia", "nvidia", "nvidia2", "nvidia2", "nvidia3", "nvidia3")
+
+
+def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
+    repeat_cli, eval_endpoints, tmp_path, monkeypatch
+):
+    from mailmgr.app import qa
+    from mailmgr.core.llm.config import load_stage
+    from mailmgr.features.qa import evaluation
+    from mailmgr.features.qa.domain.answer import Answer
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.graph import RunResult
+
+    invoke, _, runner = repeat_cli
+    slow_started, fast_finished = threading.Event(), threading.Event()
+    seen = []
+    judged = []
+    summaries = []
+    questions = [
+        evaluation.Question(
+            f"q{i}",
+            "followup",
+            (evaluation.QuestionTurn(f"{i}-a", ()), evaluation.QuestionTurn(f"{i}-b", (), ("정답",))),
+        )
+        for i in range(4)
+    ]
+    monkeypatch.setattr(evaluation, "load_questions", lambda *a: questions)
+
+    def run_once(question, history):
+        endpoint = load_stage(runner.config, "qa_main").endpoint
+        seen.append((endpoint, question, tuple(t["question"] for t in history)))
+        if question == "0-a":
+            slow_started.set()
+            assert fast_finished.wait(5)
+        elif question == "1-a":
+            assert slow_started.wait(5)
+        elif question == "3-a":
+            fast_finished.set()
+        return RunResult(Answer("다른 표기", (), (), "answered", 0), Ledger(), {}, 1, 1, 0)
+
+    def judge(question, *_):
+        assert len(seen) == 8
+        judged.append(question)
+        return True
+
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: judge)
+    monkeypatch.setattr(cli, "_print_summary", summaries.append)
+    monkeypatch.setattr(runner, "run_once", run_once)
+    report = tmp_path / "R.jsonl"
+    invoke("--endpoints", "first,second", "--report", report)
+    slow = next(endpoint for endpoint, question, _ in seen if question == "0-a")
+    fast = "second" if slow == "first" else "first"
+    assert sorted(seen) == sorted(
+        [
+            (slow if i == 0 else fast, f"{i}-{turn}", (f"{i}-a",) if turn == "b" else ())
+            for i in range(4)
+            for turn in ("a", "b")
+        ]
+    )
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [row["id"] for row in rows[:2]] == ["q1", "q2"]
+    assert {row["id"]: row["endpoint"] for row in rows} == {
+        "q0": slow,
+        **dict.fromkeys(("q1", "q2", "q3"), fast),
+    }
+    assert judged == ["0-b", "1-b", "2-b", "3-b"]
+    assert list(summaries[0]["outcomes"]) == ["q0", "q1", "q2", "q3"]
+    assert load_stage(runner.config, "qa_main").endpoint == "first"
+
+    report.write_text(json.dumps(rows[0], ensure_ascii=False) + "\n", encoding="utf-8")
+    seen.clear()
+    resumed_runner = QaRunner(runner.data_dir, runner.deps_factory, config=runner.config)
+    monkeypatch.setattr(qa, "build_runner", lambda *a, **kw: resumed_runner)
+    monkeypatch.setattr(resumed_runner, "run_once", run_once)
+    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: lambda *_: True)
+    invoke("--endpoints", "first,second", "--report", report, "--resume")
+    assert sorted(question for _, question, _ in seen) == ["0-a", "0-b", "2-a", "2-b", "3-a", "3-b"]
+    assert list(summaries[1]["outcomes"]) == ["q0", "q1", "q2", "q3"]
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected_tokens"),
+    [
+        ("second,first", [("first", 20), ("second", 40)]),
+        ("second:2", [("second", 40), ("second", 40)]),
+    ],
+)
+def test_endpoints_repeat_runs_each_question_once_with_real_runner(
+    repeat_cli, eval_endpoints, tmp_path, eval_store, monkeypatch, selection, expected_tokens
+):
+    from mailmgr.core.llm.config import load_stage
+    from mailmgr.features.qa import evaluation
+
+    invoke, calls, runner = repeat_cli
+    together = threading.Barrier(2, timeout=5)
+    monkeypatch.setattr(
+        evaluation,
+        "load_questions",
+        lambda *a: [
+            evaluation.Question(name, "unresolved", (evaluation.QuestionTurn(name, ()),)) for name in "ab"
+        ],
+    )
+
+    def deps(store):
+        endpoint = load_stage(store.config, "qa_main").endpoint
+        assert endpoint in {"first", "second"}
+
+        def after_call():
+            assert load_stage(store.config, "qa_main").endpoint == endpoint
+            together.wait()
+            with store.batch() as conn:
+                conn.execute("INSERT INTO eval_test_write(endpoint) VALUES (?)", (endpoint,))
+
+        return setup(
+            tool("submit_answer", answer="", not_found=[]),
+            per_call=TokenUsage(10 if endpoint == "first" else 20, 0, 2),
+            after_call=after_call,
+        )
+
+    monkeypatch.setattr(runner, "deps_factory", deps)
+    with eval_store.batch() as conn:
+        conn.execute("CREATE TABLE eval_test_write(endpoint TEXT NOT NULL)")
+    invoke("--endpoints", selection, "--repeat", 2, "--report", tmp_path / "R.jsonl")
+    assert sorted(calls) == ["a", "a", "b", "b"]
+    for index in (1, 2):
+        rows = [
+            json.loads(line)
+            for line in (tmp_path / f"R.r{index}.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert {row["id"] for row in rows} == {"a", "b"}
+        assert (
+            sorted((row["endpoint"], row["turns"][0]["tokens"]["input"]) for row in rows) == expected_tokens
+        )
+    assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 8
+    assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("selection", ["first,second", "first:2"])
+def test_endpoints_interrupt_cancels_running_turns_without_starting_more(
+    repeat_cli, eval_endpoints, tmp_path, monkeypatch, selection
+):
+    from concurrent.futures import wait
+
+    from mailmgr.features.qa import evaluation
+    from mailmgr.features.qa.runner import question_cancelled
+
+    invoke, calls, runner = repeat_cli
+    started = threading.Barrier(3, timeout=5)
+    cancelled = []
+    monkeypatch.setattr(
+        evaluation,
+        "load_questions",
+        lambda *a: [
+            evaluation.Question(name, "unresolved", (evaluation.QuestionTurn(name, ()),)) for name in "abcd"
+        ],
+    )
+
+    def after_call():
+        stopped = question_cancelled.get()
+        assert stopped is not None
+        started.wait()
+        deadline = time.monotonic() + 5
+        while not stopped() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancelled.append(stopped())
+
+    def interrupt(*args, **kwargs):
+        started.wait()
+        monkeypatch.setattr(evaluation, "wait", wait)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        runner,
+        "deps_factory",
+        lambda _: setup(tool("submit_answer", answer="", not_found=[]), after_call=after_call),
+    )
+    monkeypatch.setattr(evaluation, "wait", interrupt)
+    report = tmp_path / "R.jsonl"
+    with pytest.raises(SystemExit) as error:
+        invoke("--endpoints", selection, "--repeat", 2, "--report", report)
+    assert error.value.code == 130
+    assert sorted(calls) == ["a", "b"]
+    assert cancelled == [True, True]
+    assert (tmp_path / "R.r1.jsonl").read_text(encoding="utf-8") == ""
+    assert not (tmp_path / "R.r2.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("", "연결을 하나 이상"),
+        (" , ", "연결을 하나 이상"),
+        ("first,missing", "등록되지 않은 연결"),
+        ("first,missing*", "등록되지 않은 연결"),
+        ("first:0", "1~4"),
+        ("first:5", "1~4"),
+        ("first:-1", "1~4"),
+        ("first:", "1~4"),
+        ("first:2.0", "1~4"),
+        ("first:*", "1~4"),
+        ("first,ollama", "로컬 연결"),
+        ("loop*:2", "로컬 연결"),
+    ],
+)
+def test_endpoints_rejects_invalid_connections(repeat_cli, eval_endpoints, capsys, value, message):
+    invoke, calls, _ = repeat_cli
+    with pytest.raises(SystemExit) as error:
+        invoke("--endpoints", value)
+    assert error.value.code == 1
+    assert message in capsys.readouterr().err
+    assert not calls
+
+
+def test_endpoints_rejects_multiple_remote_answer_stage_connections(repeat_cli, eval_endpoints, capsys):
+    from mailmgr.core.llm.config import load_stage, save_stage
+
+    invoke, calls, runner = repeat_cli
+    save_stage(runner.config, replace(load_stage(runner.config, "qa_image"), endpoint="second"))
+    with pytest.raises(SystemExit) as error:
+        invoke("--endpoints", "first,second")
+    assert error.value.code == 1
+    assert "질문 단계" in capsys.readouterr().err
+    assert not calls
+
+
+def test_endpoints_rejects_when_answer_stages_have_no_remote_connection(repeat_cli, eval_endpoints, capsys):
+    from mailmgr.core.llm.config import load_stage, save_stage
+
+    invoke, calls, runner = repeat_cli
+    save_stage(runner.config, replace(load_stage(runner.config, "qa_main"), endpoint="ollama"))
+    with pytest.raises(SystemExit) as error:
+        invoke("--endpoints", "second")
+    assert error.value.code == 1
+    assert capsys.readouterr().err.strip() == (
+        "질문 단계가 원격 연결을 쓰지 않습니다. 동시 실행은 질문 단계(qa_*)를 원격 연결로 설정한 뒤 쓰세요."
+    )
+    assert not calls
 
 
 @pytest.fixture
@@ -455,7 +745,8 @@ def test_cli_passes_judge_and_prints_judged_accuracy(eval_store, monkeypatch, ca
         ]
     )
     output = capsys.readouterr().out
-    assert seen == [judge] and built[0][2] is Runtime.lease
+    # 채점은 `--rejudge`처럼 GPU 임대 없이 만든다(데이터 폴더·설정만).
+    assert seen == [judge] and len(built[0]) == 2
     assert "판정 정확 50.0% (판정 실패 2건)" in output and "답변 정확" in output
     saved = persistence.get_eval(eval_store.writer)
     assert saved["judged_accuracy"] == 0.5 and saved["judge_failed"] == 2

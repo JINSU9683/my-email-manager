@@ -73,6 +73,16 @@ def previous_submission(answer: str, not_found: Sequence[str]) -> str:
     return f"이전에 제출한 답:\n{answer}\n이전 not_found: {missing}"
 
 
+def plan_correction(items: Sequence[tuple[int, str]], answer: str, not_found: Sequence[str]) -> str:
+    """하위 질문 목록에 끝나지 않은 항목이 남은 제출을 되돌릴 때(규칙 12). items는 (목록 번호, 항목 글)."""
+    listed = " / ".join(f"{n}. {text[:PART_CHARS]}" for n, text in items)
+    return (
+        f"하위 질문 목록에 끝나지 않은 항목이 있습니다: {listed}\n"
+        "항목을 찾아 답에 근거 번호와 함께 쓰거나, 찾을 수 없으면 submit_answer의 not_found에 넣고, "
+        "plan에서 done으로 고친 뒤 다시 내세요.\n" + previous_submission(answer, not_found)
+    )
+
+
 def coverage_correction(parts: Sequence[str], answer: str, not_found: Sequence[str]) -> str:
     """되돌릴 때 빠진 항목과 이전 답을 함께 준다. 되돌린 제출은 이력에 남지 않기 때문이다."""
     listed = "\n".join(f"- {part[:PART_CHARS]}" for part in parts[:MAX_LISTED])

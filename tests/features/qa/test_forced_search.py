@@ -61,9 +61,9 @@ def test_searches_after_unknown_and_checks_resubmission():
         key: conditions[key] for key in ("variants", "date_from", "date_to", "people", "in_attachments")
     } == {"variants": (), "date_from": None, "date_to": None, "people": (), "in_attachments": True}
     (step,) = forced_steps(result)
-    assert step["tool"] == "find_evidence" and step["conditions"] == {"query": QUESTION}
+    assert step["tool"] == "semantic_search" and step["conditions"] == {"query": QUESTION}
     assert step["evidence_count"] == 1
-    (event,) = [e for e in events if e.get("name") == "find_evidence"]
+    (event,) = [e for e in events if e.get("name") == "semantic_search"]
     correction = deps.llm.calls[2][1][-1]
     assert isinstance(correction, HumanMessage)
     assert event["args"] == {"query": QUESTION} and BODY in event["result"]
@@ -75,7 +75,7 @@ def test_plan_and_calculate_do_not_count_as_search():
     submitted = tool("submit_answer", answer="21일은 토요일입니다. [1]", not_found=["납품일"])
     deps = setup(
         signed(
-            tool("plan", items=[{"text": "납품일", "done": False}]),
+            tool("plan", items=[{"text": "납품일", "done": True}]),
             tool("calculate", expression='date("2026-11-20") + days(1)', sources=[]),
         ),
         submitted,
@@ -88,7 +88,8 @@ def test_plan_and_calculate_do_not_count_as_search():
     assert [step["tool"] for step in result.process["steps"]] == [
         "plan",
         "calculate",
-        "find_evidence",
+        "semantic_search",
+        "check_plan",  # 목록이 끝나 있어 되돌리지 않고 기록만
         "check_coverage",
     ]
     assert len(forced_steps(result)) == 1
@@ -124,7 +125,7 @@ def test_main_cannot_repeat_forced_search_conditions():
     deps = setup(
         unknown(),
         grade(),
-        tool("find_evidence", query="납품일은 언제인가요?", variants=[], people=[], in_attachments=True),
+        tool("semantic_search", query="납품일은 언제인가요?", variants=[], people=[], in_attachments=True),
         unknown(),
         covered(),
     )
@@ -206,6 +207,7 @@ def test_graph_truncates_forced_query_to_2000_chars():
         not_found=(),
         rejected=False,
         checked=False,
+        plan_checked=False,
         forced_search_attempted=False,
         final=False,
         keep=(),

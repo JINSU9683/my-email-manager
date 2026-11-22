@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
@@ -14,18 +14,22 @@ from mailmgr.core.llm.tools import ToolCall, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
 from mailmgr.features.qa.coverage import (
     COVERAGE_MIN_S,
+    MAX_LISTED,
+    PART_CHARS,
     coverage_correction,
+    plan_correction,
     previous_submission,
     uncovered_parts,
 )
-from mailmgr.features.qa.domain.answer import Answer, Draft, compose, parse_draft
+from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, kept_markdown, parse_draft
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
-from mailmgr.features.qa.reader import row_header
+from mailmgr.features.qa.reader import DATA_BANNER, row_header
+from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
-from mailmgr.features.qa.verify import verify
+from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
 EVIDENCE_TOOLS = frozenset(
     spec.name for spec in MAIN_TOOLS if spec.name not in {"plan", "calculate", "submit_answer"}
@@ -34,6 +38,11 @@ FORCED_SEARCH_NOTICE = (
     "근거를 찾지 않고 답을 냈습니다. 아래는 질문 글로 찾은 근거입니다. "
     "근거를 읽고 답에 근거 번호를 붙여 submit_answer로 다시 내세요. "
     "더 필요하면 도구를 부르세요. 정말 메일에 없으면 다시 모른다고 내도 됩니다."
+)
+VERIFY_REASON = "인용한 근거만으로 이 문장 전체가 받쳐지지 않았습니다"
+VERIFY_GUIDANCE = (
+    "문장마다 그 내용이 실린 근거 번호를 모두 붙이세요(같은 메일의 다른 근거 번호도 됩니다). "
+    "근거가 모자라면 더 찾고, 찾을 수 없는 부분은 빼거나 not_found에 넣어 submit_answer로 다시 내세요."
 )
 
 
@@ -51,17 +60,29 @@ class RunResult:
     tokens: TokenUsage = field(default_factory=TokenUsage)
 
 
+@dataclass(frozen=True)
+class _Verified:
+    draft: Draft
+    keep: tuple[int, ...]
+    not_found: tuple[str, ...]
+    numbers: frozenset[int]
+
+
 class _State(TypedDict):
     messages: list[BaseMessage]
     pending: tuple[ToolCall, ...]
     draft: Draft | None
+    draft_text: str
     not_found: tuple[str, ...]
     rejected: bool
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
+    # 이번 질문에서 하위 질문 목록 확인(규칙 12)을 했는지. 한 번이다.
+    plan_checked: bool
     forced_search_attempted: bool
     final: bool
-    keep: tuple[int, ...]
+    retry_from: _Verified | None
+    verified: _Verified | None
     result: RunResult | None
 
 
@@ -91,8 +112,8 @@ class ObservedLlm:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
 
-    def input_chars(self, stage: str) -> int:
-        return self.llm.input_chars(stage)
+    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
+        return self.llm.input_chars(stage, body_only=True) if body_only else self.llm.input_chars(stage)
 
     def usage(self) -> TokenUsage:
         return self.llm.usage()
@@ -168,6 +189,33 @@ def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
     )
 
 
+def _evidence_correction(
+    removed: Sequence[Unit], missing: Sequence[str], answer: str, not_found: Sequence[str]
+) -> str:
+    lines = ["근거 확인에서 아래 단위를 뺐습니다."]
+    for unit in removed:
+        numbers = ", ".join(f"[{n}]" for n in unit.evidence)
+        lines.append(f"- {unit.text[:PART_CHARS]} ({numbers}): {VERIFY_REASON}")
+    if missing:
+        lines.append("질문에서 빠진 항목:")
+        lines.extend(f"- {part[:PART_CHARS]}" for part in missing[:MAX_LISTED])
+    lines.append(previous_submission(answer or "없음", not_found))
+    lines.append(VERIFY_GUIDANCE)
+    return "\n".join(lines)
+
+
+def _after_agent(state: Mapping[str, Any]) -> str:
+    if state.get("verified") is not None:
+        return "compose"
+    if state.get("draft") is not None:
+        return "verify"
+    return "finalize" if state.get("final") else "tools"
+
+
+def _after_verify(state: Mapping[str, Any]) -> str:
+    return "compose" if state.get("verified") is not None else "agent"
+
+
 def build_graph(
     question: str,
     history: Sequence[Turn] = (),
@@ -181,17 +229,23 @@ def build_graph(
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
+    evidence_mode: EvidenceMode = "grader",
 ) -> Any:
     ledger = Ledger()
     observe_ledger(ledger)
     observed = ObservedLlm(deps.llm, trace, event, node_progress)
     emit = event or (lambda _: None)
     deps = replace(deps, llm=observed)
-    executor = Executor(deps, ledger, budget, check_cancel)
-    saved_summary, saved_seq = summary, summary_upto_seq
-    base_chars = len(package_prompt("qa_main")) + len(
-        json.dumps([t.native() for t in MAIN_TOOLS], ensure_ascii=False)
+    executor = (
+        Executor(deps, ledger, budget, check_cancel, evidence_mode="direct")
+        if evidence_mode == "direct"
+        else Executor(deps, ledger, budget, check_cancel)
     )
+    search_summaries: dict[int, str | None] = {}
+    saved_summary, saved_seq = summary, summary_upto_seq
+    addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
+    prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
+    base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
 
     def guard() -> None:
         check_cancel()
@@ -220,7 +274,7 @@ def build_graph(
         )
 
     def force_search() -> str | None:
-        call = ToolCall("forced-search", "find_evidence", {"query": question[:2000]})
+        call = ToolCall("forced-search", "semantic_search", {"query": question[:2000]})
         event = dict(kind="tool", name=call.name, args=call.args, forced=True)
         start, offset = budget.elapsed, len(executor.steps)
         tool_start(call, True)
@@ -238,6 +292,31 @@ def build_graph(
         tool_end(call, start, offset)
         trace(dict(**event, result=text))
         return text
+
+    def check_coverage(answer: str, not_found: tuple[str, ...], *, after_verify: bool = False) -> list[str]:
+        started = budget.elapsed
+        missing = uncovered_parts(
+            question,
+            answer,
+            not_found,
+            llm=observed,
+            budget=budget,
+            check_cancel=guard,
+            plan=[text for text, _ in executor.plan],
+        )
+        sent_back = bool(missing) and (not after_verify or can_send_back(False))
+        executor.steps.append(
+            dict(
+                tool="check_coverage",
+                uncovered=None if missing is None else len(missing),
+                sent_back=sent_back,
+                seconds=round(budget.elapsed - started, 3),
+            )
+        )
+        trace(
+            dict(kind="tool", name="check_coverage", args={}, result=json.dumps(missing, ensure_ascii=False))
+        )
+        return missing if sent_back and missing else []
 
     def prepare(state: _State) -> dict[str, Any]:
         nonlocal saved_summary, saved_seq
@@ -279,6 +358,7 @@ def build_graph(
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
         guard()
+        retry_from = state.get("retry_from")
         attempt = observed.main_calls + 1
 
         def draft_event(text: str, outcome: str, **detail: Any) -> None:
@@ -293,11 +373,19 @@ def build_graph(
                 )
             )
 
-        specs = (SUBMIT,) if final else MAIN_TOOLS
-        reserve = len(package_prompt("qa_main")) + len(
-            json.dumps([t.native() for t in specs], ensure_ascii=False)
-        )
-        messages = trim_messages(state["messages"], deps.llm.input_chars("qa_main") - reserve)
+        specs = (SUBMIT,) if final else executor.specs
+        reserve = prompt_chars + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
+        context = list(state["messages"])
+        for index in list(search_summaries)[:-2]:
+            if short := search_summaries[index]:
+                context[index] = context[index].model_copy(update={"content": short})
+        available = deps.llm.input_chars("qa_main") - reserve
+        messages = trim_messages(context, available)
+        if sum(message_chars(m) for m in messages) > available:
+            for index, short in search_summaries.items():
+                if short and isinstance(messages[index], HumanMessage):
+                    context[index] = context[index].model_copy(update={"content": short})
+            messages = trim_messages(context, available)
         if final:
             messages.append(
                 HumanMessage(
@@ -306,28 +394,49 @@ def build_graph(
                 )
             )
         if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
+            if retry_from is not None:
+                return {"verified": retry_from}
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         try:
-            result = deps.llm.call("qa_main", messages, tools=specs, time_left=budget.time_left(final=final))
-        except TimeoutError:
-            guard()
-            if budget.time_left() > 0 or final:
-                raise
-            return {"final": final, "pending": (), "messages": messages}
+            sent = [SystemMessage(addendum), *messages] if addendum else messages
+            result = deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if retry_from is not None:
+                guard()
+                return {"verified": retry_from}
+            if isinstance(exc, TimeoutError):
+                guard()
+                if budget.time_left() <= 0 and not final:
+                    return {"final": final, "pending": (), "messages": messages}
+            raise
         guard()
         pending = result.tool_calls if result.status == "done" else ()
         if result.status == "done" and not pending:
             # 로컬 모델이 도구 호출을 글로 쓴 경우: 인자 검사를 통과하는 한 개만 호출로 받는다.
             written = text_call(result.text, (s.name for s in specs))
             pending = (written,) if written else ()
+        names = [c.name for c in pending]
+        if len(names) > 1 and names.count("submit_answer") == 1 and set(names) == {"plan", "submit_answer"}:
+            # 규칙 3의 예외(후보 9b): 같은 응답의 plan을 먼저 실행해 목록을 고친 뒤 제출로 받는다.
+            # 답 직전 목록 고치기가 따로 메인 호출 한 번이 되지 않게 한다.
+            for call in pending:
+                if call.name == "plan":
+                    start, offset = budget.elapsed, len(executor.steps)
+                    tool_start(call)
+                    text = executor.execute(call)
+                    tool_end(call, start, offset)
+                    trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+            pending = tuple(c for c in pending if c.name == "submit_answer")
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
         accepted: Draft | None = None
         if submitted:
             try:
                 validate_call(pending[0])
                 draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
-                if draft.unsourced and not state["rejected"] and not final:
+                if draft.unsourced and not state["rejected"] and not final and retry_from is None:
                     draft_event(pending[0].args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
                     return {
                         "messages": [
@@ -345,7 +454,8 @@ def build_graph(
             not_found = tuple(args["not_found"])
             forced_search_attempted = state["forced_search_attempted"]
             if (
-                not forced_search_attempted
+                retry_from is None
+                and not forced_search_attempted
                 and can_send_back(final)
                 and not any(
                     step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") for step in executor.steps
@@ -356,6 +466,12 @@ def build_graph(
                 if evidence is not None:
                     draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
+                    if evidence_mode == "direct":
+                        search_summaries[len(messages)] = (
+                            f"{FORCED_SEARCH_NOTICE}\n{DATA_BANNER}\n{executor.search_summary}\n{previous}"
+                            if executor.search_summary is not None
+                            else None
+                        )
                     return {
                         "messages": [
                             *messages,
@@ -364,35 +480,28 @@ def build_graph(
                         "pending": (),
                         "forced_search_attempted": True,
                     }
-            # 자동 검색이 실패한 경우에도 다시 낼 호출·시간을 확인한 뒤 점검한다.
-            if not state["checked"] and can_send_back(final):
-                started = budget.elapsed
-                missing = uncovered_parts(
-                    question,
-                    args["answer"],
-                    not_found,
-                    llm=observed,
-                    budget=budget,
-                    check_cancel=guard,
-                    plan=[text for text, _ in executor.plan],
-                )
-                sent_back = bool(missing)
+            # 규칙 12: 답 전에 plan을 불렀으면 끝나지 않은 항목이 남은 제출을 한 번 되돌린다(답 점검 전).
+            plan_checked = state["plan_checked"]
+            if executor.plan and retry_from is None and not plan_checked and can_send_back(final):
+                plan_checked = True
+                unfinished = [(n, text) for n, (text, done) in enumerate(executor.plan, 1) if not done]
                 executor.steps.append(
-                    dict(
-                        tool="check_coverage",
-                        uncovered=None if missing is None else len(missing),
-                        sent_back=sent_back,
-                        seconds=round(budget.elapsed - started, 3),
-                    )
+                    dict(tool="check_plan", pending=len(unfinished), sent_back=bool(unfinished), seconds=0)
                 )
-                trace(
-                    dict(
-                        kind="tool",
-                        name="check_coverage",
-                        args={},
-                        result=json.dumps(missing, ensure_ascii=False),
-                    )
-                )
+                if unfinished:
+                    draft_event(args["answer"], "plan", missing=[text for _, text in unfinished])
+                    return {
+                        "messages": [
+                            *messages,
+                            HumanMessage(plan_correction(unfinished, args["answer"], not_found)),
+                        ],
+                        "pending": (),
+                        "plan_checked": True,
+                        "forced_search_attempted": forced_search_attempted,
+                    }
+            # 자동 검색이 실패한 경우에도 다시 낼 호출·시간을 확인한 뒤 점검한다.
+            if retry_from is None and not state["checked"] and can_send_back(final):
+                missing = check_coverage(args["answer"], not_found)
                 if missing:
                     draft_event(args["answer"], "coverage", missing=list(missing))
                     return {
@@ -402,16 +511,20 @@ def build_graph(
                         ],
                         "pending": (),
                         "checked": True,
+                        "plan_checked": plan_checked,
                         "forced_search_attempted": forced_search_attempted,
                     }
             draft_event(args["answer"], "final" if final else "accepted")
             trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
             return {
                 "draft": accepted,
+                "draft_text": args["answer"],
                 "not_found": not_found,
+                "messages": messages,
                 "pending": (),
                 "final": final,
                 "checked": True,
+                "plan_checked": plan_checked,
                 "forced_search_attempted": forced_search_attempted,
             }
         if final:
@@ -419,12 +532,14 @@ def build_graph(
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
+            if retry_from is not None:
+                return {"verified": retry_from}
             return {
                 "messages": [
                     *messages,
                     HumanMessage(
                         "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
-                        "근거가 더 필요하면 find_evidence 같은 도구를 호출하고, "
+                        "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
                         "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
                     ),
                 ],
@@ -441,6 +556,8 @@ def build_graph(
     def agent(state: _State) -> dict[str, Any]:
         guard()
         if not budget.take_call():
+            if (first := state.get("retry_from")) is not None:
+                return {"verified": first}
             return {"final": True, "pending": ()}
         return response(state, final=False)
 
@@ -449,6 +566,7 @@ def build_graph(
         for call in state["pending"]:
             guard()
             start, offset = budget.elapsed, len(executor.steps)
+            search_summary = None
             tool_start(call)
             status = "failed"
             try:
@@ -457,6 +575,7 @@ def build_graph(
                 else:
                     try:
                         text = executor.execute(call)
+                        search_summary = executor.search_summary
                     except TimeoutError:
                         guard()
                         if budget.time_left() > 0:
@@ -466,6 +585,10 @@ def build_graph(
             finally:
                 tool_end(call, start, offset, status)
             trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+            if evidence_mode == "direct" and call.name == "semantic_search":
+                search_summaries[len(messages)] = (
+                    f"{DATA_BANNER}\n{search_summary}" if search_summary else None
+                )
             messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
         return {"messages": messages, "pending": ()}
 
@@ -475,32 +598,74 @@ def build_graph(
 
     def check_evidence(state: _State) -> dict[str, Any]:
         guard()
+        started = budget.elapsed
         draft = state["draft"] or parse_draft("", known=ledger.numbers)
-        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard)
+        first = state.get("retry_from")
+        prior: dict[VerificationKey, bool] | None = None
+        if first is not None:
+            prior = {}
+            kept_before = set(first.keep)
+            for i, unit in enumerate(first.draft.units):
+                key = verification_key(unit)
+                prior[key] = prior.get(key, True) and i in kept_before
+        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard, prior=prior)
         guard()
-        removed = [
-            dict(text=u.text, reason="unsupported") for i, u in enumerate(draft.units) if i not in kept
-        ]
+        current = _Verified(draft, kept, state["not_found"], ledger.numbers)
+        kept_indices = set(kept)
+        unsupported = [u for i, u in enumerate(draft.units) if i not in kept_indices]
+        removed = [dict(text=u.text, reason="unsupported") for u in unsupported]
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
+        seconds = round(budget.elapsed - started, 3)
         emit(dict(type="verify", kept=len(kept), removed=removed))
-        return {"draft": draft, "keep": kept}
+        missing: list[str] = []
+        answer = ""
+        sent_back = False
+        if unsupported and first is None and can_send_back(state["final"]):
+            if kept:
+                answer = kept_markdown(draft, kept)
+                missing = check_coverage(answer, current.not_found, after_verify=True)
+                guard()
+            sent_back = not kept or bool(missing)
+        if unsupported or first is not None:
+            executor.steps.append(
+                dict(tool="check_evidence", removed=len(unsupported), sent_back=sent_back, seconds=seconds)
+            )
+        if sent_back:
+            emit(
+                dict(
+                    type="draft",
+                    attempt=observed.main_calls,
+                    text=state["draft_text"],
+                    outcome="verify",
+                    removed_count=len(unsupported),
+                )
+            )
+            correction = _evidence_correction(unsupported, missing, answer, current.not_found)
+            return {
+                "draft": None,
+                "messages": [*state["messages"], HumanMessage(correction)],
+                "retry_from": current,
+            }
+        return {"verified": first if first is not None and len(kept) < len(first.keep) else current}
 
     def compose_answer(state: _State) -> dict[str, Any]:
         guard()
-        draft = state["draft"]
-        if draft is None:
-            raise RuntimeError("missing_draft")
+        verified = state["verified"]
+        if verified is None:
+            raise RuntimeError("missing_verification")
+        draft = verified.draft
+        kept = set(verified.keep)
         answer = compose(
             draft,
             ledger,
-            keep=state["keep"],
-            not_found=state["not_found"],
+            keep=kept,
+            not_found=verified.not_found,
             notices=tuple(dict.fromkeys(executor.notices)),
         )
         removed = [
-            dict(text=u.text, reason="unsupported")
+            dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
             for i, u in enumerate(draft.units)
-            if i not in state["keep"]
+            if i not in kept
         ]
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
         process = dict(
@@ -508,6 +673,12 @@ def build_graph(
             searched=ledger.searched,
             research_count=ledger.research_used,
             removed=removed,
+            # 확정 답이 인용한 근거 번호(진단용: 어느 도구 결과가 답으로 이어졌는지 센다).
+            cited=sorted({n for i, u in enumerate(draft.units) if i in kept for n in u.evidence}),
+            # 근거 번호마다 종류와 메일 번호만(글은 넣지 않음). 정답 메일이 메인에 갔는지 센다.
+            ledger=[
+                dict(n=n, kind=(e := ledger.get(n)).kind, mail=e.mail_id) for n in sorted(verified.numbers)
+            ],
         )
         return {
             "result": RunResult(
@@ -534,12 +705,10 @@ def build_graph(
         graph.add_node(name, node)
     graph.add_edge(START, "prepare")
     graph.add_edge("prepare", "agent")
-    graph.add_conditional_edges(
-        "agent", lambda s: "verify" if s["draft"] is not None else "finalize" if s["final"] else "tools"
-    )
+    graph.add_conditional_edges("agent", _after_agent, ["verify", "finalize", "tools", "compose"])
     graph.add_edge("tools", "agent")
     graph.add_edge("finalize", "verify")
-    graph.add_edge("verify", "compose")
+    graph.add_conditional_edges("verify", _after_verify, ["agent", "compose"])
     graph.add_edge("compose", END)
     return graph.compile()
 
@@ -557,6 +726,7 @@ def run(
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
+    evidence_mode: EvidenceMode = "grader",
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -573,17 +743,21 @@ def run(
         observe_ledger=observe_ledger,
         summary=summary,
         summary_upto_seq=summary_upto_seq,
+        evidence_mode=evidence_mode,
     )
     initial: _State = dict(
         messages=[],
         pending=(),
         draft=None,
+        draft_text="",
         not_found=(),
         rejected=False,
         checked=False,
+        plan_checked=False,
         forced_search_attempted=False,
         final=False,
-        keep=(),
+        retry_from=None,
+        verified=None,
         result=None,
     )
     result = None
@@ -604,17 +778,12 @@ def run(
                 "prepare": "agent",
                 "tools": "agent",
                 "finalize": "verify",
-                "verify": "compose",
                 "compose": "done",
             }.get(node, "agent")
             if node == "agent":
-                following = (
-                    "verify"
-                    if values.get("draft") is not None
-                    else "finalize"
-                    if values.get("final")
-                    else "tools"
-                )
+                following = _after_agent(values)
+            elif node == "verify":
+                following = _after_verify(values)
             progress(following)
             if values.get("result") is not None:
                 result = values["result"]
