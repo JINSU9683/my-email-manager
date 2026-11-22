@@ -336,7 +336,7 @@ def test_trace_records_tools_sources_and_reported_tool():
     grep, read = trace["tools"]
     assert grep["tool"] == "grep" and grep["args"] == {"mail_id": 1, "pattern": "납품"} and grep["hits"] >= 1
     assert read["tool"] == "read_file" and read["sources"] == [2] and not read["error"]
-    assert trace["reported"] == [{"n": result.evidence[0], "tool": "read_file"}]
+    assert trace["reported"] == [{"n": result.evidence[0], "source": 2, "tool": "read_file"}]
 
 
 def test_trace_marks_cap_when_report_only_call_does_not_report():

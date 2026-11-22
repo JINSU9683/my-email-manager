@@ -465,7 +465,9 @@ def explore(
                     if n is not None:
                         numbers.append(n)
                         mail_ids.append(original.row.mail_id)
-                        trace["reported"].append({"n": n, "tool": source_tool.get(item["source"])})
+                        trace["reported"].append(
+                            {"n": n, "source": item["source"], "tool": source_tool.get(item["source"])}
+                        )
             trace["end"] = "report_after_cap" if last else "report"
             return {"calls": calls, "done": True, "pending": ()}
         if calls > READER_STEPS:
