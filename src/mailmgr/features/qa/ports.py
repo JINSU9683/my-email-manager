@@ -1,8 +1,8 @@
 """질문 기능이 쓰는 읽기 전용 경계. 기능 간 조립은 app이 맡는다."""
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from langchain_core.messages import BaseMessage
 
@@ -330,6 +330,8 @@ class EvidenceResult:
     images: tuple[int, ...] = ()
     notices: tuple[str, ...] = ()
     note: str = ""
+    # 읽기·탐색 서브 에이전트 진단 기록(호출 수·끝난 이유·도구 호출·보고 근거). 메일 글은 넣지 않는다.
+    trace: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)

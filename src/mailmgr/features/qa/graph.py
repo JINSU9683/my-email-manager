@@ -111,6 +111,7 @@ class ObservedLlm:
     ) -> None:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
+        self.stage_calls: dict[str, int] = {}
 
     def input_chars(self, stage: str, *, body_only: bool = False) -> int:
         return self.llm.input_chars(stage, body_only=True) if body_only else self.llm.input_chars(stage)
@@ -120,6 +121,7 @@ class ObservedLlm:
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
         self.calls += 1
+        self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
         call = self.calls
         event = self.event
         if stage == "qa_main":
@@ -679,6 +681,8 @@ def build_graph(
             ledger=[
                 dict(n=n, kind=(e := ledger.get(n)).kind, mail=e.mail_id) for n in sorted(verified.numbers)
             ],
+            # 단계별 모델 호출 수(진단용: 서브 에이전트가 호출을 얼마나 쓰는지).
+            stage_calls=dict(observed.stage_calls),
         )
         return {
             "result": RunResult(

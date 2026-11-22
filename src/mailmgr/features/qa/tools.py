@@ -1059,6 +1059,7 @@ class Executor:
         args = call.args
         direct_search = call.name == "semantic_search" and self.evidence_mode == "direct"
         mode_record = {"mode": self.evidence_mode} if call.name == "semantic_search" else {}
+        extra_record: dict[str, object] = {}
         conditions: dict[str, object] = dict(args)
         key = None
         if call.name not in {"plan", "submit_answer"}:
@@ -1097,7 +1098,10 @@ class Executor:
         elif call.name == "recall":
             text = self._recall(args["numbers"])
         elif call.name == "explore":
-            text = self._evidence(explore(**args, **shared))
+            explored = explore(**args, **shared)
+            if explored.trace is not None:
+                extra_record["reader"] = dict(explored.trace)
+            text = self._evidence(explored)
         elif call.name == "list_unreplied":
             result = unreplied(**args, **shared)
             self.notices.extend(result.notices)
@@ -1212,6 +1216,7 @@ class Executor:
                 numbers=[first_number, evidence_count] if first_number <= evidence_count else [],
                 research_count=self.ledger.research_used,
                 **mode_record,
+                **extra_record,
                 **({"forced": True} if forced else {}),
             )
         )

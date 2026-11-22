@@ -1,7 +1,7 @@
 """읽기 전용 작은 ReAct. 원문은 호출 중 메모리에만 유지한다."""
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, TypedDict
@@ -214,10 +214,15 @@ def explore(
     numbers: list[int] = []
     mail_ids: list[int] = []
     note = ""
+    # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
+    trace: dict[str, Any] = {"calls": 0, "end": "", "capped": False, "tools": [], "reported": []}
+    source_tool: dict[int, str] = {}
+    current = {"tool": "okf_read"}
 
     def source(candidate: Candidate, header: dict[str, object] | None = None) -> dict[str, object]:
         n = len(sources) + 1
         sources[n] = candidate
+        source_tool[n] = current["tool"]
         headers[n] = header if header is not None else row_header(candidate.row)
         return dict(source=n, text=candidate.text)
 
@@ -406,8 +411,10 @@ def explore(
     def agent(state: _State) -> dict[str, Any]:
         check_cancel()
         if budget.time_left() <= 0:
+            trace["end"] = "time"
             return {"done": True, "pending": ()}
         last = state["calls"] >= READER_STEPS
+        trace["capped"] = trace["capped"] or last
         tools = (REPORT,) if last else READER_TOOLS
         tool_chars = sum(len(json.dumps(t.native(), ensure_ascii=False)) for t in tools)
         limit = max(
@@ -418,11 +425,14 @@ def explore(
             # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부되고 읽은 것이 모두 버려진다.
             messages = [*messages, HumanMessage(REPORT_ONLY)]
         if sum(_chars(m) for m in messages) > limit:
+            trace["end"] = "too_long"
             return {"done": True, "pending": ()}
         result = deps.llm.call("qa_reader", messages, tools=tools, time_left=budget.time_left())
         check_cancel()
         calls = state["calls"] + 1
+        trace["calls"] = calls
         if result.status != "done":
+            trace["end"] = "failed"
             return {"calls": calls, "done": True, "pending": ()}
         pending = result.tool_calls
         if len(pending) == 1 and pending[0].name == "report":
@@ -455,8 +465,11 @@ def explore(
                     if n is not None:
                         numbers.append(n)
                         mail_ids.append(original.row.mail_id)
+                        trace["reported"].append({"n": n, "tool": source_tool.get(item["source"])})
+            trace["end"] = "report_after_cap" if last else "report"
             return {"calls": calls, "done": True, "pending": ()}
         if calls > READER_STEPS:
+            trace["end"] = "cap"
             return {"calls": calls, "done": True, "pending": ()}
         if not pending:
             return {
@@ -474,11 +487,14 @@ def explore(
         for call in state["pending"]:
             check_cancel()
             if budget.time_left() <= 0:
+                trace["end"] = "time"
                 return {"done": True, "pending": (), "messages": messages}
+            current["tool"], first = call.name, len(sources) + 1
             try:
                 payload = execute(call)
             except (ValueError, TypeError):
                 payload = {"error": "읽기 인자가 올바르지 않습니다"}
+            trace["tools"].append(_trace_call(call, payload, list(range(first, len(sources) + 1))))
             check_cancel()
             messages.append(
                 ToolMessage(
@@ -497,7 +513,7 @@ def explore(
     graph.add_conditional_edges("tools", lambda s: END if s["done"] else "agent")
     check_cancel()
     if budget.time_left() <= 0:
-        return EvidenceResult()
+        return EvidenceResult(trace={**trace, "end": "time"})
     messages: list[BaseMessage] = [
         HumanMessage(
             f"요청: {task}\n시작 메일: {mail_id}"
@@ -513,4 +529,23 @@ def explore(
         {"recursion_limit": 2 * (READER_STEPS + 1) + 3},
     )
     check_cancel()
-    return EvidenceResult(tuple(numbers), register_images(deps, ledger, mail_ids, check_cancel), note=note)
+    return EvidenceResult(
+        tuple(numbers), register_images(deps, ledger, mail_ids, check_cancel), note=note, trace=trace
+    )
+
+
+def _trace_call(call: ToolCall, payload: Mapping[str, object], made: list[int]) -> dict[str, object]:
+    """읽기 도구 호출 하나의 진단 기록. 인자는 대상만(글 없음), 결과는 줄 수·오류·만든 원문 번호."""
+    args: dict[str, object] = {}
+    for key, value in call.args.items():
+        if key == "blob_hash" and isinstance(value, str):
+            args[key] = value[:8]
+        elif isinstance(value, str):
+            args[key] = value[:80]
+        elif isinstance(value, bool | int):
+            args[key] = value
+    entry: dict[str, object] = {"tool": call.name, "args": args, "sources": made, "error": "error" in payload}
+    results = payload.get("results")
+    if isinstance(results, list):
+        entry["hits"] = sum(int(r.get("total", 0)) for r in results if isinstance(r, dict))
+    return entry

@@ -229,6 +229,8 @@ def test_unknown_outcome_lists_searched_conditions():
     assert result.answer.outcome == "unknown"
     assert result.process["searched"][0]["query"] == "없는 일정"
     assert result.research_count <= 2
+    stage_calls = result.process["stage_calls"]
+    assert stage_calls["qa_main"] >= 2 and sum(stage_calls.values()) == result.llm_calls
 
 
 def test_keyword_only_notice():
