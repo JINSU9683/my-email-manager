@@ -385,11 +385,15 @@ def explore(
                 opening = new_body[:take]
                 made = source(Candidate(r, "mail", "mail_body", None, None, opening))
                 room -= len(opening)
+                cut = len(new_body) > len(opening)
                 entry.update(
                     source=made["source"],
                     opening=opening,
-                    next_offset=len(opening) if len(new_body) > len(opening) else None,
+                    opening_state="잘림" if cut else "전체",
+                    next_offset=len(opening) if cut else None,
                 )
+            else:
+                entry["opening_state"] = "생략(예산)" if take < THREAD_OPENING_MIN else "본문 없음"
             mails.append(entry)
         payload["mails"] = mails
         related = status.related
@@ -410,6 +414,7 @@ def explore(
         payload["note"] = (
             "카드 요약·항목 글·메일 안내는 안내용이다. "
             "원천 번호가 있는 항목 원문과 opening만 report에 인용한다. "
+            "opening_state: 전체·잘림(next_offset부터 이어 읽음)·생략(예산)(read_file로 읽음). "
             "잘린 메일은 read_file의 offset=next_offset, 관련 스레드는 그 메일 번호로 read_thread"
         )
         return payload

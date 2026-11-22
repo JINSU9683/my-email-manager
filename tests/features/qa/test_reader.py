@@ -399,6 +399,7 @@ def test_read_thread_shows_body_openings_as_citable_sources():
     assert (first["mail_id"], first["source"], first["opening"], first["next_offset"]) == (1, 1, BODY, None)
     assert (other["mail_id"], other["source"], other["next_offset"]) == (2, 2, 1500)
     assert other["opening"] == second[:1500] and "요약(안내용)" in other["guide"]
+    assert (first["opening_state"], other["opening_state"]) == ("전체", "잘림")
     assert result.evidence and ledger.get(result.evidence[0]).mail_id == 2
 
 
@@ -411,6 +412,7 @@ def test_read_thread_openings_share_one_page_budget():
     with_opening = [m for m in payload["mails"] if "opening" in m]
     assert len(payload["mails"]) == 25 and sum(len(m["opening"]) for m in with_opening) <= reader.PAGE_CHARS
     assert all("source" not in m for m in payload["mails"] if "opening" not in m)
+    assert {m["opening_state"] for m in payload["mails"] if "opening" not in m} == {"생략(예산)"}
     assert all(len(m["opening"]) >= 300 or m["next_offset"] is None for m in with_opening)
 
 
@@ -450,7 +452,7 @@ def test_read_thread_combines_card_items_mail_openings_and_related():
     first, second = payload["mails"]
     assert "한 줄(안내용): 납품일 확정" in first["guide"]
     # 앞부분은 인용을 뺀 새 본문에서만 자른다.
-    assert second["opening"] == new and second["next_offset"] is None
+    assert second["opening"] == new and second["next_offset"] is None and second["opening_state"] == "전체"
     (related,) = payload["related"]
     assert (related["subject"], related["last_mail_id"]) == ("납품 후속", 5)
     assert result.evidence and ledger.get(result.evidence[0]).mail_id == 1
