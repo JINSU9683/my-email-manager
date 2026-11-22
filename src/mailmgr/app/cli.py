@@ -98,15 +98,16 @@ def main(argv: list[str] | None = None) -> None:
     )
     bench_reader = qa.add_parser("bench-reader", help="읽기·탐색이 보고한 근거의 품질 측정")
     bench_reader.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    bench_reader.add_argument(
-        "--qa-file", type=Path, action="append", required=True, help="QA 문항 JSON 파일"
-    )
+    bench_reader.add_argument("--qa-file", type=Path, action="append", help="QA 문항 JSON 파일(탐색 시 필수)")
     bench_reader.add_argument("--select", type=Path, help="한 줄에 문항 번호 하나를 적은 목록")
-    bench_reader.add_argument("--mode", choices=["bare", "hint"], required=True, help="시작 메일 제공 방식")
-    bench_reader.add_argument("--repeat", type=int, default=1, help="같은 문항 반복 횟수(기본 1)")
-    bench_reader.add_argument("--report", type=Path, required=True, help="문항별 결과를 담는 JSONL 보고서")
+    bench_reader.add_argument("--mode", choices=["bare", "hint"], help="시작 메일 제공 방식(탐색 시 필수)")
+    bench_reader.add_argument("--repeat", type=int, help="같은 문항 반복 횟수(기본 1)")
+    bench_reader.add_argument("--report", type=Path, help="문항별 결과를 담는 JSONL 보고서(탐색 시 필수)")
     bench_reader.add_argument("--resume", action="store_true", help="보고서에서 이어서 실행")
     bench_reader.add_argument("--judge", choices=["local", "external"], default="local", help="채점 방식")
+    bench_reader.add_argument(
+        "--rejudge", type=Path, action="append", help="탐색 없이 다시 채점할 JSONL 보고서(여러 번 지정 가능)"
+    )
     bench_reader.add_argument(
         "--reader-steps",
         type=int,
@@ -175,6 +176,18 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "qa":
+        if args.qa_cmd == "bench-reader" and not args.rejudge:
+            missing = [
+                option
+                for option, value in (
+                    ("--qa-file", args.qa_file),
+                    ("--mode", args.mode),
+                    ("--report", args.report),
+                )
+                if value is None
+            ]
+            if missing:
+                bench_reader.error(f"탐색하려면 {', '.join(missing)} 옵션을 지정하세요")
         code = _qa_bench_reader(args) if args.qa_cmd == "bench-reader" else _qa_eval(args)
         if code:
             sys.exit(code)
@@ -534,7 +547,7 @@ def _qa_repeat_report(report: Path, index: int) -> Path:
 
 
 def _write_qa_repeat_summary(report: Path, result: dict[str, Any]) -> None:
-    report.with_name(f"{report.stem}.repeat.json").write_text(
+    report.with_suffix(".repeat.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
@@ -722,6 +735,37 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
         print(f"유형 {kind} · 근거 충분 {format_metric(group['sufficient_rate'], '.1%')}")
 
 
+def _qa_rejudge_reader(args: argparse.Namespace, data_dir: Path, config: ConfigStore) -> int:
+    from mailmgr.app.qa import build_reader_judge
+    from mailmgr.features.qa import evaluation, reader_bench
+
+    originals = {report.resolve() for report in args.rejudge}
+    outputs = [evaluation.rejudge_path(report, args.judge) for report in args.rejudge]
+    destinations = {out.resolve() for out in outputs}
+    if len(outputs) > 1:
+        destinations.add(outputs[0].with_suffix(".repeat.json").resolve())
+    if originals & destinations:
+        print("다시 채점할 원본 보고서와 결과 파일의 경로가 겹칩니다", file=sys.stderr)
+        return 1
+
+    endpoints: tuple[str, ...] = ()
+    if args.endpoints is not None:
+        endpoints = _qa_selected_endpoints(args.endpoints, {ep.name: ep for ep in list_endpoints(config)})
+    judge = build_reader_judge(data_dir, config, mode=args.judge, endpoints=endpoints)
+    results = []
+    for report in args.rejudge:
+        out, result = reader_bench.rejudge_report(report, judge)
+        results.append(result)
+        print(f"다시 채점: {out}")
+        _print_reader_bench(result)
+    if len(results) > 1:
+        combined = reader_bench.aggregate(results)
+        _write_qa_repeat_summary(outputs[0], combined)
+        print(f"{len(results)}회 평균")
+        _print_reader_bench(combined)
+    return 0
+
+
 def _qa_bench_reader(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
     from functools import partial
@@ -732,7 +776,23 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import reader_bench
 
-    if args.repeat < 1:
+    if args.rejudge and (
+        args.qa_file
+        or args.select
+        or args.mode
+        or args.repeat is not None
+        or args.resume
+        or args.report
+        or args.reader_steps is not None
+    ):
+        print(
+            "--rejudge에는 --qa-file·--select·--mode·--repeat·--resume·--report·--reader-steps를 "
+            "쓸 수 없습니다",
+            file=sys.stderr,
+        )
+        return 1
+    repeat = args.repeat if args.repeat is not None else 1
+    if repeat < 1:
         print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
         return 1
     if args.reader_steps is not None and args.reader_steps not in reader_bench.READER_STEPS_RANGE:
@@ -744,9 +804,11 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(RunLock(settings.data_dir))
-            cleanup.enter_context(reader_bench.reader_steps(args.reader_steps))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
+            if args.rejudge:
+                return _qa_rejudge_reader(args, settings.data_dir, store.config)
+            cleanup.enter_context(reader_bench.reader_steps(args.reader_steps))
             lanes = _qa_answer_lanes(args.endpoints, store.config)
             conn = store.reader()
             try:
@@ -781,9 +843,9 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
                     batches = [
                         answer(
                             repeat=index,
-                            report=_qa_repeat_report(args.report, index) if args.repeat > 1 else args.report,
+                            report=_qa_repeat_report(args.report, index) if repeat > 1 else args.report,
                         )
-                        for index in range(1, args.repeat + 1)
+                        for index in range(1, repeat + 1)
                     ]
                     runtime_cleanup.close()
                     release_qa_models(store)
@@ -791,22 +853,26 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
                         reader_bench.judge_pending_rows(batch, judge)
                         result = reader_bench.finish(batch)
                         results.append(result)
-                        if args.repeat > 1:
-                            print(f"{index}/{args.repeat}회")
+                        if repeat > 1:
+                            print(f"{index}/{repeat}회")
                         _print_reader_bench(result)
             except KeyboardInterrupt:
                 runner.stop_evaluation()
                 raise
-            if args.repeat > 1:
+            if repeat > 1:
                 combined = reader_bench.aggregate(results)
                 _write_qa_repeat_summary(args.report, combined)
-                print(f"{args.repeat}회 평균")
+                print(f"{repeat}회 평균")
                 _print_reader_bench(combined)
             return 1 if any(result["failed"] for result in results) else 0
     except KeyboardInterrupt:
-        print(
-            "읽기·탐색 벤치마크를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr
-        )
+        if args.rejudge:
+            print("다시 채점을 중지했습니다. 끝난 줄은 다시 채점한 보고서에 남아 있습니다", file=sys.stderr)
+        else:
+            print(
+                "읽기·탐색 벤치마크를 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다",
+                file=sys.stderr,
+            )
         return 130
     except AlreadyRunningError:
         print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
@@ -815,7 +881,10 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
         print(exc, file=sys.stderr)
         return 1
     except Exception:
-        print("읽기·탐색 벤치마크에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
+        if args.rejudge:
+            print("다시 채점에 실패했습니다. 보고서 파일과 설정을 확인하세요", file=sys.stderr)
+        else:
+            print("읽기·탐색 벤치마크에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
         return 1
 
 

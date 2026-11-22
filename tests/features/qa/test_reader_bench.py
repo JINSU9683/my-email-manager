@@ -179,15 +179,16 @@ def test_overlap_counts_distinct_reported_mails(reader, tmp_path):
     assert result["overlap"] is True
 
 
-def test_judge_failure_is_excluded_from_denominators_and_removes_payload(reader, tmp_path, monkeypatch):
+def test_judge_failure_is_excluded_from_denominators_and_keeps_payload(reader, tmp_path, monkeypatch):
     monkeypatch.setattr(evaluation, "JUDGE_RETRY_DELAYS", (0, 0))
     report = tmp_path / "R.jsonl"
     batch = answer([question(), question("b")], reader(1), report)
+    pending = [r["judge_input"] for r in rows(report)]
     invalid = {"verdict": "clean", "reason": "해당 없음"}
     used = judge(batch, invalid, invalid, invalid, {"verdict": "sufficient", "reason": "충분"})
     assert len(used) == 4
     assert [r["verdict"] for r in rows(report)] == ["judge_failed", "sufficient"]
-    assert EXCERPT not in report.read_text(encoding="utf-8")
+    assert [r["judge_input"] for r in rows(report)] == pending
     result = reader_bench.finish(batch)
     assert result["judge_failed"] == 1
     assert result["sufficient_rate"] == 1
@@ -219,7 +220,10 @@ def test_resume_judges_pending_line_without_rerunning_reader(reader, tmp_path):
     assert report_row["note"] == "합성 메모"
     assert report_row["llm_calls"] == 1
     assert report_row["tokens"] == {"input": 42, "cached_input": 3, "output": 7}
-    assert "judge_input" not in report_row and EXCERPT not in report.read_text(encoding="utf-8")
+    assert json.loads(report_row["judge_input"]) == seen[0]
+    assert judge(answer(questions, unexpected, report, resume=True)) == []
+    del report_row["judge_input"]  # 보존을 시작하기 전에 판정한 보고서도 재개할 수 있다.
+    report.write_text(json.dumps(report_row, ensure_ascii=False) + "\n", encoding="utf-8")
     assert judge(answer(questions, unexpected, report, resume=True)) == []
 
 

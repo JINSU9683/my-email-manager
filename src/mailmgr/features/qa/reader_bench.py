@@ -12,6 +12,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
 
+from mailmgr.core.store import now_utc
 from mailmgr.features.qa import evaluation, reader
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
@@ -220,7 +221,7 @@ def answer_all(
             q.turns[0].answer_mail_ids
         ):
             raise ValueError("평가 보고서의 문항 또는 방식이 현재 실행과 다릅니다")
-        if (row["verdict"] is None) != isinstance(row.get("judge_input"), str):
+        if row["verdict"] is None and not isinstance(row.get("judge_input"), str):
             raise ValueError("평가 보고서의 채점 대기 줄 형식을 확인하세요")
         return False
 
@@ -260,11 +261,10 @@ def judge_pending_rows(
     backup = judges.backup
     batch.settings["judge"] = judges.mode
 
-    def score(q: evaluation.Question, original: dict[str, Any]) -> dict[str, Any]:
+    def score(_q: evaluation.Question, original: dict[str, Any]) -> dict[str, Any]:
         row = dict(original)
-        payload = row.pop("judge_input")
         row.pop("judge_endpoint", None)
-        args = payload, bool(q.turns[0].answer_mail_ids)
+        args = row["judge_input"], bool(row["answer_mail_ids"])
         try:
             result, attribution = fallback.run(
                 partial(judges.primary, *args),
@@ -280,11 +280,37 @@ def judge_pending_rows(
 
     evaluation.judge_rows(
         batch,
-        lambda row: "judge_input" in row,
+        lambda row: row["verdict"] is None and "judge_input" in row,
         score,
         stopped,
         evaluation.judge_concurrency(judges.mode, judges.lane_count),
     )
+
+
+def rejudge_report(report: Path, judges: ReaderJudges) -> tuple[Path, dict[str, Any]]:
+    """보고서에 남긴 입력을 다시 채점하고 새 보고서와 지표를 돌려준다."""
+    rows: dict[str, dict[str, Any]] = {}
+    questions = []
+    for line in report.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        qid = row["id"]
+        if qid in rows:
+            raise ValueError("평가 보고서의 문항 번호가 중복됩니다")
+        if "judge_input" in row:
+            if not isinstance(row["judge_input"], str):
+                raise ValueError("평가 보고서의 채점 입력 형식을 확인하세요")
+            row.update(verdict=None, reason="", judge_by=None)
+            row.pop("judge_endpoint", None)
+        rows[qid] = row
+        questions.append(evaluation.Question(qid, row["type"], ()))
+
+    out = evaluation.rejudge_path(report, judges.mode)
+    batch = evaluation.AnswerBatch(questions, rows, now_utc(), {}, out)
+    evaluation.rewrite_report(batch)
+    judge_pending_rows(batch, judges)
+    return out, finish(batch)
 
 
 def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:

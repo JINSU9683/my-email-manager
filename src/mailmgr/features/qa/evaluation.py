@@ -875,7 +875,7 @@ def collect_answers(
             output.close()
     batch = AnswerBatch(selected, rows, started_at, settings, report)
     if report_upgraded:
-        _rewrite_report(batch)
+        rewrite_report(batch)
     return batch
 
 
@@ -963,7 +963,7 @@ def _answer_question(
     return row
 
 
-def _rewrite_report(batch: AnswerBatch) -> None:
+def rewrite_report(batch: AnswerBatch) -> None:
     """같은 폴더의 임시 파일을 닫은 뒤 교체해 중단돼도 이전 보고서를 보존한다."""
     if batch.report is None:
         return
@@ -1051,7 +1051,7 @@ def judge_rows(
                     continue
                 # 파일 전체를 다시 쓰므로 결과 반영과 저장은 이 스레드에서만 한다.
                 batch.rows[q.id] = row
-                _rewrite_report(batch)
+                rewrite_report(batch)
             fill()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -1214,6 +1214,6 @@ def rejudge_report(
             score.pop("judge_endpoint", None)
     out = rejudge_path(report, mode)
     batch = AnswerBatch(selected, {row["id"]: row for row in rows}, now_utc(), {}, out)
-    _rewrite_report(batch)
+    rewrite_report(batch)
     judge_pending_rows(batch, judges, stopped)
     return out, finish(batch)
