@@ -32,7 +32,7 @@ class ReaderJudgement:
     reason: str
 
 
-ReaderJudge = Callable[[str, bool], ReaderJudgement | None]
+ReaderJudge = Callable[[str, bool], evaluation.JudgeValue[ReaderJudgement]]
 
 READER_STEPS_RANGE = range(1, 51)
 
@@ -58,6 +58,7 @@ class ReaderJudges:
     primary: ReaderJudge
     backup: ReaderJudge | None = None
     mode: evaluation.JudgeMode = "local"
+    lane_count: int = 0
 
 
 def parse_judgement(text: str, has_answer: bool) -> ReaderJudgement:
@@ -259,9 +260,10 @@ def judge_pending_rows(
     def score(q: evaluation.Question, original: dict[str, Any]) -> dict[str, Any]:
         row = dict(original)
         payload = row.pop("judge_input")
+        row.pop("judge_endpoint", None)
         args = payload, bool(q.turns[0].answer_mail_ids)
         try:
-            result, by = fallback.run(
+            result, attribution = fallback.run(
                 partial(judges.primary, *args),
                 partial(backup, *args) if backup is not None else None,
                 judges.mode,
@@ -269,7 +271,8 @@ def judge_pending_rows(
         except Exception:
             row["verdict"] = "judge_failed"
         else:
-            row.update(verdict=result.verdict, reason=result.reason, judge_by=by)
+            row.update(verdict=result.verdict, reason=result.reason)
+            attribution.record(row)
         return row
 
     evaluation.judge_rows(
@@ -277,7 +280,7 @@ def judge_pending_rows(
         lambda row: "judge_input" in row,
         score,
         stopped,
-        evaluation.JUDGE_CONCURRENCY if judges.mode == "external" else 1,
+        evaluation.judge_concurrency(judges.mode, judges.lane_count),
     )
 
 

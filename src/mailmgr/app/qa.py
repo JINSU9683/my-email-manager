@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from queue import Queue
 from threading import Lock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
@@ -17,8 +18,16 @@ from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, WindowsCredentialStore
-from mailmgr.core.llm.config import EndpointKind, list_stages, load_endpoint, load_stage
+from mailmgr.core.llm.config import (
+    Endpoint,
+    EndpointKind,
+    list_stages,
+    load_endpoint,
+    load_stage,
+    swapped_endpoints,
+)
 from mailmgr.core.llm.defaults import package_prompt
+from mailmgr.core.llm.gateway import _is_local_ollama
 from mailmgr.core.llm.prompts import prompt_version, remember_prompt
 from mailmgr.core.llm.runs import insert_run
 from mailmgr.core.store import Store
@@ -27,7 +36,6 @@ from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import QaRunner
 from mailmgr.features.qa.summary_scoring import (
-    SummaryJudge,
     SummaryJudgement,
     SummaryRequest,
     parse_summary_judgement,
@@ -69,12 +77,15 @@ JUDGE_BACKUP_STAGE = "qa_eval_judge_backup"
 JUDGE_STAGES = frozenset({JUDGE_STAGE, JUDGE_EXTERNAL_STAGE, JUDGE_BACKUP_STAGE})
 
 
-def _local_ollama(config: ConfigStore, stage: str) -> bool:
-    endpoint = load_endpoint(config, load_stage(config, stage).endpoint)
+def is_local_qa_endpoint(endpoint: Endpoint) -> bool:
+    if _is_local_ollama(endpoint):
+        return True
+    # QaLlm은 다른 이름을 쓰는 연결도 로컬 Ollama 주소면 GPU 임대 대상으로 본다.
+    parsed = urlsplit(endpoint.base_url)
     return (
-        endpoint.name == "ollama"
-        and endpoint.kind == EndpointKind.OPENAI
-        and urlsplit(endpoint.base_url).hostname in {"127.0.0.1", "localhost", "::1"}
+        endpoint.kind == EndpointKind.OPENAI
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.port == 11434
     )
 
 
@@ -85,18 +96,31 @@ def release_qa_models(store: Store) -> None:
     for stage in list_stages(store.config):
         if not stage.stage.startswith("qa_") or stage.stage in JUDGE_STAGES:
             continue
-        if _local_ollama(store.config, stage.stage):
+        if _is_local_ollama(load_endpoint(store.config, stage.endpoint)):
             release_model(store.writer, stage.stage, store.config)
 
 
 class _JudgeCaller:
     """채점 호출을 분리 실행하고 실행 기록을 저장한다."""
 
-    def __init__(self, data_dir: Path, config: ConfigStore, lease: GpuLease | None) -> None:
+    def __init__(
+        self, data_dir: Path, config: ConfigStore, lease: GpuLease | None, endpoints: tuple[str, ...]
+    ) -> None:
         self.data_dir, self.config, self.lease = data_dir, config, lease
         self.gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=config)
         # 동시 채점에서 로컬 Ollama 호출은 차례로 보내 GPU 임대 대기 실패를 줄인다.
         self.local_turn = Lock()
+        self.lane_sources: dict[str, str] = {}
+        if endpoints:
+            for stage in sorted(JUDGE_STAGES):
+                source = load_stage(config, stage).endpoint
+                if source in endpoints and not is_local_qa_endpoint(load_endpoint(config, source)):
+                    self.lane_sources[stage] = source
+        self.lane_count = len(endpoints) if self.lane_sources else 0
+        self.available_lanes: Queue[str] = Queue()
+        if self.lane_count:
+            for endpoint in endpoints:
+                self.available_lanes.put(endpoint)
 
     def _call_with_prompt(
         self,
@@ -153,8 +177,11 @@ class _JudgeCaller:
 
     def parse[T](
         self, stage: str, payload: str, validate: Callable[[str], T], *, prompt_name: str | None = None
-    ) -> T:
-        local = _local_ollama(self.config, stage)
+    ) -> T | evaluation.LaneJudgement[T]:
+        source = self.lane_sources.get(stage)
+        local = source is None and is_local_qa_endpoint(
+            load_endpoint(self.config, load_stage(self.config, stage).endpoint)
+        )
         message = HumanMessage(payload)
 
         def call() -> LlmResult:
@@ -170,11 +197,20 @@ class _JudgeCaller:
         if local:
             with self.local_turn:
                 result = call()
+        elif source is not None:
+            # 대체 채점과 재시도도 여기서 칸을 새로 빌린다.
+            endpoint = self.available_lanes.get()
+            try:
+                with swapped_endpoints({source: endpoint}, stages=self.lane_sources.keys()):
+                    result = call()
+            finally:
+                self.available_lanes.put(endpoint)
         else:
             result = call()
         if result.status != "done":
             raise RuntimeError("judge_not_done")
-        return validate(result.text)
+        verdict = validate(result.text)
+        return evaluation.LaneJudgement(verdict, result.endpoint) if source is not None else verdict
 
 
 def build_judge(
@@ -183,19 +219,20 @@ def build_judge(
     lease: GpuLease | None = None,
     *,
     mode: evaluation.JudgeMode = "local",
+    endpoints: tuple[str, ...] = (),
 ) -> evaluation.Judges:
     """일반 답변과 요약·정리 문항의 채점 단계를 고른다."""
-    caller = _JudgeCaller(data_dir, config, lease)
+    caller = _JudgeCaller(data_dir, config, lease, endpoints)
 
-    def stage_judges(stage: str) -> tuple[evaluation.Judge, SummaryJudge]:
-        def fact(question: str, expected: Sequence[str], answer: str) -> bool:
+    def stage_judges(stage: str) -> tuple[evaluation.Judge, evaluation.SummaryJudge]:
+        def fact(question: str, expected: Sequence[str], answer: str) -> evaluation.JudgeValue[bool]:
             return caller.parse(
                 stage,
                 evaluation.judge_input(question, expected, answer),
                 lambda text: evaluation.parse_judgement(text, expected),
             )
 
-        def summary(request: SummaryRequest) -> SummaryJudgement:
+        def summary(request: SummaryRequest) -> evaluation.JudgeValue[SummaryJudgement]:
             return caller.parse(
                 stage,
                 request.prompt_input(),
@@ -208,24 +245,34 @@ def build_judge(
     if mode == "external":
         fact, summary = stage_judges(JUDGE_EXTERNAL_STAGE)
         backup_fact, backup_summary = stage_judges(JUDGE_BACKUP_STAGE)
-        return evaluation.Judges(fact, backup_fact, "external", summary, backup_summary)
+        return evaluation.Judges(
+            fact, backup_fact, "external", summary, backup_summary, lane_count=caller.lane_count
+        )
     # 요약 문항은 평소에도 외부 채점이다(로컬 gemma는 요약 판정이 거의 일괄 참이었다, 2026-11-19).
     # 호출은 요약 문항이 있을 때만 일어난다.
     fact, _ = stage_judges(JUDGE_STAGE)
     _, summary = stage_judges(JUDGE_EXTERNAL_STAGE)
     _, backup_summary = stage_judges(JUDGE_BACKUP_STAGE)
     return evaluation.Judges(
-        fact, summary_primary=summary, summary_backup=backup_summary, summary_mode="external"
+        fact,
+        summary_primary=summary,
+        summary_backup=backup_summary,
+        summary_mode="external",
+        lane_count=caller.lane_count,
     )
 
 
 def build_reader_judge(
-    data_dir: Path, config: ConfigStore, *, mode: evaluation.JudgeMode = "local"
+    data_dir: Path,
+    config: ConfigStore,
+    *,
+    mode: evaluation.JudgeMode = "local",
+    endpoints: tuple[str, ...] = (),
 ) -> reader_bench.ReaderJudges:
-    caller = _JudgeCaller(data_dir, config, None)
+    caller = _JudgeCaller(data_dir, config, None, endpoints)
 
     def stage_judge(stage: str) -> reader_bench.ReaderJudge:
-        def judge(payload: str, has_answer: bool) -> reader_bench.ReaderJudgement:
+        def judge(payload: str, has_answer: bool) -> evaluation.JudgeValue[reader_bench.ReaderJudgement]:
             return caller.parse(
                 stage,
                 payload,
@@ -237,6 +284,6 @@ def build_reader_judge(
 
     if mode == "external":
         return reader_bench.ReaderJudges(
-            stage_judge(JUDGE_EXTERNAL_STAGE), stage_judge(JUDGE_BACKUP_STAGE), mode
+            stage_judge(JUDGE_EXTERNAL_STAGE), stage_judge(JUDGE_BACKUP_STAGE), mode, caller.lane_count
         )
-    return reader_bench.ReaderJudges(stage_judge(JUDGE_STAGE))
+    return reader_bench.ReaderJudges(stage_judge(JUDGE_STAGE), lane_count=caller.lane_count)

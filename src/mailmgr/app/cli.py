@@ -21,7 +21,6 @@ from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
 import uvicorn
 
@@ -37,7 +36,6 @@ from mailmgr.core.llm import (
     WindowsCredentialStore,
 )
 from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints, list_stages
-from mailmgr.core.llm.gateway import _is_local_ollama
 
 if TYPE_CHECKING:
     from mailmgr.app.search_runtime import SearchRuntime
@@ -414,7 +412,10 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
     from mailmgr.features.qa import evaluation
 
     if args.resume or args.report or args.sample is not None or args.repeat != 1:
-        print("--rejudge는 --qa-file·--followups와만 함께 쓸 수 있습니다", file=sys.stderr)
+        print(
+            "--rejudge와 함께 쓸 때는 --resume·--report·--sample을 빼고 --repeat를 1로 두세요",
+            file=sys.stderr,
+        )
         return 1
     settings = Settings.from_env()
     if args.data_dir:
@@ -431,7 +432,12 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
                     questions = evaluation.load_questions(conn, args.qa_file, args.followups)
                 finally:
                     conn.close()
-            judge = build_judge(settings.data_dir, store.config, mode=args.judge)
+            endpoints: tuple[str, ...] = ()
+            if args.endpoints is not None:
+                endpoints = _qa_selected_endpoints(
+                    args.endpoints, {ep.name: ep for ep in list_endpoints(store.config)}
+                )
+            judge = build_judge(settings.data_dir, store.config, mode=args.judge, endpoints=endpoints)
             results = []
             for report in args.rejudge:
                 out, result = evaluation.rejudge_report(report, judge, questions)
@@ -447,21 +453,12 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("다시 채점을 중지했습니다. 끝난 줄은 *.rejudged.jsonl에 남아 있습니다", file=sys.stderr)
         return 130
+    except _QaEndpointSelectionError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except Exception:
         print("다시 채점에 실패했습니다. 보고서·문항 파일과 설정을 확인하세요", file=sys.stderr)
         return 1
-
-
-def _local_qa_endpoint(endpoint: Endpoint) -> bool:
-    if _is_local_ollama(endpoint):
-        return True
-    # QaLlm은 다른 이름을 쓰는 연결도 로컬 Ollama 주소면 GPU 임대 대상으로 본다.
-    parsed = urlparse(endpoint.base_url)
-    return (
-        endpoint.kind == EndpointKind.OPENAI
-        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-        and parsed.port == 11434
-    )
 
 
 class _QaEndpointSelectionError(ValueError):
@@ -487,22 +484,29 @@ def _expand_qa_endpoints(value: str, names: Collection[str]) -> tuple[str, ...]:
     return tuple(name for name, count in counts.items() for _ in range(count))
 
 
+def _qa_selected_endpoints(value: str, known: dict[str, Endpoint]) -> tuple[str, ...]:
+    from mailmgr.app.qa import is_local_qa_endpoint
+
+    endpoints = _expand_qa_endpoints(value, known.keys())
+    if any(is_local_qa_endpoint(known[name]) for name in endpoints):
+        raise _QaEndpointSelectionError("평가 연결에 로컬 연결을 포함할 수 없습니다")
+    return endpoints
+
+
 def _qa_answer_lanes(value: str | None, config: ConfigStore) -> AnswerLanes | None:
-    from mailmgr.app.qa import JUDGE_STAGES
+    from mailmgr.app.qa import JUDGE_STAGES, is_local_qa_endpoint
     from mailmgr.features.qa.evaluation import AnswerLanes
 
     if value is None:
         return None
     known = {ep.name: ep for ep in list_endpoints(config)}
-    endpoints = _expand_qa_endpoints(value, known.keys())
-    if any(_local_qa_endpoint(known[name]) for name in endpoints):
-        raise _QaEndpointSelectionError("평가 연결에 로컬 연결을 포함할 수 없습니다")
+    endpoints = _qa_selected_endpoints(value, known)
     remote_stages = {
         stage.stage: stage.endpoint
         for stage in list_stages(config)
         if stage.stage.startswith("qa_")
         and stage.stage not in JUDGE_STAGES
-        and not _local_qa_endpoint(known[stage.endpoint])
+        and not is_local_qa_endpoint(known[stage.endpoint])
     }
     sources = set(remote_stages.values())
     if not sources:
@@ -592,7 +596,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
             results = []
             # 채점 단계는 `--rejudge`처럼 GPU 임대 없이 채점한다. 채점 전에 런타임을 닫고 답변 모델을 내리므로
             # 다툴 사용자가 없고, 임대의 메모리 검사는 다른 프로그램의 사용량 때문에 채점을 막을 수 있다.
-            judge = build_judge(settings.data_dir, store.config, mode=args.judge)
+            judge = build_judge(
+                settings.data_dir, store.config, mode=args.judge, endpoints=lanes.endpoints if lanes else ()
+            )
             batches: list[evaluation.AnswerBatch] = []
 
             def save_result(result: dict[str, Any], index: int) -> None:
@@ -757,7 +763,9 @@ def _qa_bench_reader(args: argparse.Namespace) -> int:
                 _warmup_qa_search(runtime)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
-            judge = build_reader_judge(settings.data_dir, store.config, mode=args.judge)
+            judge = build_reader_judge(
+                settings.data_dir, store.config, mode=args.judge, endpoints=lanes.endpoints if lanes else ()
+            )
             results = []
             try:
                 with runner.reserve_evaluation(parallel=lanes is not None and len(lanes.endpoints) > 1):

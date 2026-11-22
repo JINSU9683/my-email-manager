@@ -36,7 +36,7 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 - 설치: `uv sync`(Python 3.12, `uv.lock` 해시 고정), `cd web && npm ci`(`package-lock.json` 고정)
 - 실행: `uv run mailmgr serve [--config-dir 폴더]` → http://127.0.0.1:8765 (빌드한 화면 포함)
 - 정기 실행: `uv run mailmgr run hourly|nightly|sync [--data-dir 폴더]` (서버가 떠 있으면 요청만 하고 끝난다)
-- 답변 평가: `uv run mailmgr qa eval [--data-dir 폴더] [--qa-file 문항.json] [--followups 이어묻기.json] [--sample N --seed 1] [--repeat 3] [--judge local|external] [--report 보고서.jsonl --resume] [--rejudge 보고서.jsonl] [--endpoints "nvidia*"]` (문항 파일은 여러 번 줄 수 있고, 생략하면 검색 평가 세트를 쓴다. 요약·정리 문항은 늘 외부 채점)
+- 답변 평가: `uv run mailmgr qa eval [--data-dir 폴더] [--qa-file 문항.json] [--followups 이어묻기.json] [--sample N --seed 1] [--repeat 3] [--judge local|external] [--report 보고서.jsonl --resume] [--rejudge 보고서.jsonl] [--endpoints "nvidia*"]` (문항 파일은 여러 번 줄 수 있고, 생략하면 검색 평가 세트를 쓴다. 요약·정리 문항은 늘 외부 채점. `--rejudge`에도 `--endpoints`를 함께 줄 수 있다)
 - 검색 평가: `uv run mailmgr search eval [--data-dir 폴더] [--qa-file 문항.json] [--json 결과.json]`
 - 읽기·탐색 벤치마크: `uv run mailmgr qa bench-reader [--data-dir 폴더] [--config-dir 폴더] --qa-file 문항.json [--select 목록.txt] --mode bare|hint [--repeat N] --report 보고서.jsonl [--resume] [--judge local|external] [--endpoints "nvidia*"]` (문항 파일은 여러 번 지정할 수 있다)
 - 설정 폴더: 기본 `%APPDATA%\MailManager\config`, `MAILMGR_CONFIG_DIR` 또는 공통 `--config-dir`(`serve`·`run`·`llm`·`notify`·`debug`·`repair`)로 변경한다.

@@ -24,8 +24,9 @@ def fake_model_release(monkeypatch):
     monkeypatch.setattr(assembly, "release_model", lambda *a, **kw: None)
 
 
-def test_repeat_answers_all_runs_before_any_judging(repeat_cli, tmp_path, monkeypatch):
+def test_repeat_answers_all_runs_before_any_judging(repeat_cli, eval_endpoints, tmp_path, monkeypatch):
     from mailmgr.app import qa
+    from mailmgr.features.qa import evaluation
     from mailmgr.features.qa.domain.answer import Answer
     from mailmgr.features.qa.domain.ledger import Ledger
     from mailmgr.features.qa.graph import RunResult
@@ -39,18 +40,27 @@ def test_repeat_answers_all_runs_before_any_judging(repeat_cli, tmp_path, monkey
 
     def judge(*args):
         events.append("judge")
-        return True
+        return evaluation.LaneJudgement(True, "second")
 
     monkeypatch.setattr(runner, "run_once", answer)
-    monkeypatch.setattr(qa, "build_judge", lambda *a, **kw: judge)
+
+    def build_judge(*args, **kwargs):
+        assert kwargs["endpoints"] == ("first", "second", "second")
+        return judge
+
+    monkeypatch.setattr(qa, "build_judge", build_judge)
     monkeypatch.setattr(qa, "release_qa_models", lambda *a: events.append("release"), raising=False)
     path = tmp_path / "questions.json"
     path.write_text(
         json.dumps([dict(id="a", type="unresolved", question="합성 질문", must_contain=["정답"])]),
         encoding="utf-8",
     )
-    invoke("--repeat", 3, "--qa-file", path)
+    report = tmp_path / "eval.jsonl"
+    invoke("--repeat", 3, "--qa-file", path, "--endpoints", "first,second:2", "--report", report)
     assert events == ["answer", "answer", "answer", "release", "judge", "judge", "judge"]
+    for index in range(1, 4):
+        row = json.loads(report.with_suffix(f".r{index}.jsonl").read_text(encoding="utf-8"))
+        assert (row["score"]["judge_by"], row["score"]["judge_endpoint"]) == ("local", "second")
 
 
 def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monkeypatch):
