@@ -1,0 +1,258 @@
+import json
+
+import pytest
+from langchain_core.messages import HumanMessage
+
+from features.qa.fakes import BODY, FakeLlm, row, setup
+from mailmgr.app import cli
+from mailmgr.features.qa import evaluation, evidence_bench, reader_bench
+from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.ports import Candidate, SearchOutcome, TokenUsage
+
+
+def question(qid="a", *, kind="body", mails=(1,)):
+    return evaluation.Question(
+        qid, kind, (evaluation.QuestionTurn("합성 질문", mails, ("11월 20일",), "합성 정답 설명"),)
+    )
+
+
+def report_rows(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_uses_first_recorded_semantic_search_and_defaults_when_missing(tmp_path):
+    report = tmp_path / "eval.jsonl"
+    replay = dict(
+        query="검색어",
+        variants=["변형"],
+        date_from="2026-01-01",
+        date_to="2026-01-02",
+        people=["합성 인물"],
+        in_attachments=False,
+    )
+    process = dict(
+        steps=[
+            dict(tool="plan", conditions={}),
+            dict(tool="grep", conditions={"text": "합성"}),
+            dict(tool="semantic_search", conditions=dict(query="검색어", variants=["변형"])),
+            dict(tool="semantic_search", conditions=dict(query="두 번째")),
+        ],
+        searched=[
+            dict(tool="grep", text="합성"),
+            replay,
+            dict(query="내부 재검색"),
+            dict(query="두 번째"),
+        ],
+    )
+    report.write_text(
+        json.dumps(dict(id="a", turns=[dict(process=process), dict(process={})])) + "\n", encoding="utf-8"
+    )
+    other = tmp_path / "eval2.jsonl"
+    other.write_text(
+        json.dumps(dict(id="b", turns=[dict(process={}), dict(process=process)]))
+        + "\n"
+        + json.dumps(dict(id="c", turns=[dict(process=process)]))
+        + "\n",
+        encoding="utf-8",
+    )
+    conditions = evidence_bench.load_conditions([report, other])
+    assert set(conditions) == {"a", "c"}
+    assert conditions["c"].source == str(other)
+
+    for qid, expected in (
+        ("a", replay),
+        (
+            "b",
+            dict(
+                query="합성 질문", variants=[], date_from=None, date_to=None, people=[], in_attachments=True
+            ),
+        ),
+    ):
+        deps = setup({"candidates": []})
+        result = evidence_bench.find_question(
+            question(qid).turns[0], deps, Budget(), lambda: None, replay=conditions.get(qid)
+        )
+        query, kwargs = deps.search.calls[0]
+        actual = dict(query=query, **{name: kwargs[name] for name in expected if name != "query"})
+        assert json.loads(json.dumps(actual)) == expected
+        assert result["conditions_source"] == (str(report) if qid == "a" else "default")
+
+
+def test_condition_values_are_left_as_recorded_when_searched_is_missing(tmp_path):
+    report = tmp_path / "eval.jsonl"
+    first = dict(query="합성 첫 검색어", variants=["변형"], in_attachments=False, people=["합성 인물"])
+    report.write_text(
+        json.dumps(
+            dict(
+                id="a",
+                turns=[
+                    dict(
+                        process=dict(
+                            steps=[
+                                dict(tool="semantic_search", conditions=first),
+                                dict(tool="semantic_search", conditions={}),
+                            ]
+                        )
+                    )
+                ],
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    replay = evidence_bench.load_conditions([report])["a"]
+    deps = setup({"candidates": []})
+    evidence_bench.find_question(question().turns[0], deps, Budget(), lambda: None, replay=replay)
+    query, kwargs = deps.search.calls[0]
+    assert query == first["query"]
+    assert kwargs["in_attachments"] is False
+    assert kwargs["people"] == ("합성 인물",)
+
+
+def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
+    report = tmp_path / "bench.jsonl"
+    candidates = tuple(Candidate(row(i), "mail", "mail_body", None, None, BODY) for i in (2, 1, 1))
+    unrelated = SearchOutcome(candidates[:1], False)
+    ranked = SearchOutcome(candidates, False)
+    match = dict(n=2, relevant=True, quotes=["납품은 11월 20일로 확정되었습니다."])
+    rejected = dict(n=2, relevant=True, quotes=["합성 거부 인용"])
+    partial = {"verdict": "partial", "reason": "합성 판정"}
+    sufficient = {"verdict": "sufficient", "reason": "합성 판정"}
+    fixtures = iter(
+        [
+            setup({"candidates": []}, outcomes=[unrelated]),
+            setup({"candidates": [dict(n=2, relevant=False, quotes=[])]}, outcomes=[ranked]),
+            setup({"candidates": [rejected]}, outcomes=[ranked]),
+            setup(
+                dict(candidates=[], new_query="합성 고친 질의"),
+                {"candidates": [match]},
+                outcomes=[unrelated, ranked],
+                per_call=TokenUsage(42, 3, 7),
+            ),
+            setup({"candidates": [match]}, outcomes=[ranked]),
+        ]
+    )
+    questions = [question(str(i), kind="other" if i == 4 else "body") for i in range(5)]
+
+    def run(task):
+        return task(next(fixtures), Budget(), lambda: None)
+
+    batch = evidence_bench.answer_all(questions, run, repeat=1, report=report)
+
+    def unexpected(*args):
+        pytest.fail("저장된 문항의 근거 찾기를 다시 실행했습니다")
+
+    batch = evidence_bench.answer_all(questions, unexpected, repeat=1, report=report, resume=True)
+    model = FakeLlm(partial, sufficient)
+
+    def judge(payload, known):
+        return reader_bench.parse_judgement(model.call("qa_eval_judge", [HumanMessage(payload)]).text, known)
+
+    evidence_bench.judge_pending_rows(batch, reader_bench.ReaderJudges(judge))
+    saved = report_rows(report)
+    assert [r["failure_stage"] for r in saved] == [
+        "search_miss",
+        "grader_dropped",
+        "quote_rejected",
+        "insufficient",
+        None,
+    ]
+    rerun = saved[3]
+    assert rerun["first_round_hit"] is False and rerun["any_round_hit"] is True
+    assert rerun["first_gold_rank"] == 2
+    assert rerun["gold_candidates"] == 2 and rerun["gold_relevant"] == 1
+    assert rerun["gold_registered"] == rerun["overlap_count"] == 1
+    assert rerun["strategies"] == ["rewrite"] and rerun["would_explore"] is False
+    assert rerun["llm_calls"] == 2 and rerun["tokens"]["input"] == 84
+    assert saved[2]["rejected_quotes"] == 1 and saved[2]["would_explore"] is True
+    assert saved[2]["history"][2]["register"]["quote"] == "합성 거부 인용"
+    assert BODY.split(".")[0] in json.loads(rerun["judge_input"])["evidence"]
+    metrics = evidence_bench.finish(batch)
+    for key, expected in dict(
+        sufficient_rate=0.2,
+        first_round_hit_rate=0.6,
+        any_round_hit_rate=0.8,
+        avg_first_gold_rank=2,
+        gold_kept_rate=0.375,
+        gold_registered=2,
+        rejected_quotes=1,
+        overlap_rate=0.4,
+        retry_rate=0.2,
+        rewrites=1,
+        would_explore_rate=0.6,
+        search_miss=1,
+        grader_dropped=1,
+        quote_rejected=1,
+        insufficient=1,
+    ).items():
+        assert metrics[key] == pytest.approx(expected), key
+    assert metrics["by_type"]["other"]["sufficient_rate"] == 1
+    cli._print_evidence_bench(metrics)
+    assert not any(marker in capsys.readouterr().out for marker in ("합성 거부 인용", "합성 정답 설명", BODY))
+
+    model.responses.extend([sufficient, partial])
+    out, rescored = evidence_bench.rejudge_report(report, reader_bench.ReaderJudges(judge))
+    assert out != report and report_rows(report) == saved
+    new = report_rows(out)
+    assert [r["failure_stage"] for r in new] == [
+        "search_miss",
+        "grader_dropped",
+        "quote_rejected",
+        None,
+        "insufficient",
+    ]
+    assert [r["history"] for r in new] == [r["history"] for r in saved]
+    assert [r.get("judge_input") for r in new] == [r.get("judge_input") for r in saved]
+    aggregate = reader_bench.aggregate([metrics, rescored])
+    assert aggregate["sufficient_rate"] == dict(mean=0.2, min=0.2, max=0.2)
+    assert aggregate["by_type"]["other"]["sufficient_rate"] == dict(mean=0.5, min=0.0, max=1.0)
+
+
+def test_resume_rejects_changed_search_conditions_or_explore_mode(tmp_path):
+    report = tmp_path / "bench.jsonl"
+    questions = [question()]
+    kwargs = dict(repeat=1, report=report)
+    evidence_bench.answer_all(
+        questions, lambda task: task(setup({"candidates": []}), Budget(), lambda: None), **kwargs
+    )
+    with pytest.raises(ValueError, match="현재 실행"):
+        evidence_bench.answer_all(questions, lambda _: {}, with_explore=True, resume=True, **kwargs)
+
+    replay = evidence_bench.ReplayedConditions(
+        "eval.jsonl",
+        dict(query="바뀐 검색어", variants=[], date_from=None, date_to=None, people=[], in_attachments=True),
+    )
+    with pytest.raises(ValueError, match="현재 실행"):
+        evidence_bench.answer_all(questions, lambda _: {}, replayed={"a": replay}, resume=True, **kwargs)
+
+
+def test_benchmark_preserves_events_and_cost_for_a_failed_provider_call():
+    deps = setup(RuntimeError("화면에 표시하면 안 되는 합성 오류"), per_call=TokenUsage(42, 3, 7))
+    result = evidence_bench.find_question(question().turns[0], deps, Budget(), lambda: None)
+    assert result["verdict"] == "failed" and "judge_input" not in result
+    search, grade, end = result["history"]
+    assert search["search"] == 1
+    assert grade["status"] == "failed" and grade["error"] == "RuntimeError"
+    assert grade["tokens"] == result["tokens"] == dict(input=42, cached_input=3, output=7)
+    assert end == dict(end="failed", error="RuntimeError")
+    assert "화면에 표시하면 안 되는 합성 오류" not in json.dumps(result, ensure_ascii=False)
+
+
+def test_optional_reader_fallback_supplies_final_evidence_and_stays_in_nested_history():
+    from features.qa.fakes import tool
+
+    deps = setup(
+        {"candidates": []},
+        tool("sh", command="cat mails/2026-11/m-000001.md"),
+        tool("report", quotes=[dict(source=2, quote=BODY)], note=""),
+        outcomes=[SearchOutcome((), False)],
+    )
+    result = evidence_bench.find_question(
+        question().turns[0], deps, Budget(), lambda: None, with_explore=True
+    )
+    assert result["would_explore"] and result["strategies"] == ["explore"]
+    assert not result["any_round_hit"] and result["gold_registered"] == 0
+    assert result["reported_mail_ids"] == [1] and result["overlap"]
+    assert json.loads(result["judge_input"])["evidence"]
+    assert result["history"][-2]["explore"][-1] == {"end": "report"}
+    assert result["history"][-1] == {"end": "explore"}

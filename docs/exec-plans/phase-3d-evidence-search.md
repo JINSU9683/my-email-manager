@@ -18,6 +18,6 @@ last_updated: 2026-11-23
 
 설계는 [`agent-qa-design.md`](../design-docs/agent-qa-design.md)의 "근거 찾기 벤치마크".
 
-- [ ] `find_evidence` 동작 이력(`history=True`), `qa bench-evidence`(조건 재현 `--conditions-from`, 읽기·탐색 넘기기 기록만/`--with-explore`, 단계 지표·실패 분류·집계, `--rejudge`), 시험.
+- [x] `find_evidence` 동작 이력(`history=True`), `qa bench-evidence`(조건 재현 `--conditions-from`, 읽기·탐색 넘기기 기록만/`--with-explore`, 단계 지표·실패 분류·집계, `--rejudge`), 시험.
 - [ ] 기준선: 103문항 × 3회, 조건은 메인 질문 흐름 비교 보고서(`qa-dev-dci-img`·`qa-test-dci-img`)에서 재현.
 - [ ] 실패 진단과 개선 후보를 사용자와 고른다.
