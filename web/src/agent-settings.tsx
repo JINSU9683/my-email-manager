@@ -114,7 +114,7 @@ export function AgentSettings() {
   return <div className="agent-settings"><h2>에이전트</h2><div className="agent-settings-grid"><div className="llm-settings-column"><BulkStages onChanged={() => setRevision(r => r + 1)} />
     <section className="card setup-form" aria-label="실행 한도"><h3>실행 한도</h3>
       <label>메인 에이전트 호출 상한<input type="number" min={2} max={20} step={1} disabled={!settings || pending} value={calls} onChange={e => setCalls(e.target.value)} /><span className="muted">2~20회, 기본 8회</span></label>
-      <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><span className="muted">20~600초, 기본 90초</span></label>
+      <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><span className="muted">20~600초, 기본 180초</span></label>
       <label>근거 방식
         <select disabled={!settings || pending} value={evidenceMode} onChange={e => setEvidenceMode(e.target.value === 'direct' ? 'direct' : 'grader')}>
           <option value="grader">근거 찾기 서브 에이전트</option>
