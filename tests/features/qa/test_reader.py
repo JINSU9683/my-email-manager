@@ -410,7 +410,8 @@ def test_read_thread_openings_share_one_page_budget():
     explore(deps, mail_id=1)
     (payload,) = _payloads(deps)
     with_opening = [m for m in payload["mails"] if "opening" in m]
-    assert len(payload["mails"]) == 25 and sum(len(m["opening"]) for m in with_opening) <= reader.PAGE_CHARS
+    assert reader.THREAD_CHARS == 4000
+    assert len(payload["mails"]) == 25 and sum(len(m["opening"]) for m in with_opening) <= reader.THREAD_CHARS
     assert all("source" not in m for m in payload["mails"] if "opening" not in m)
     assert {m["opening_state"] for m in payload["mails"] if "opening" not in m} == {"생략(예산)"}
     assert all(len(m["opening"]) >= 300 or m["next_offset"] is None for m in with_opening)
@@ -463,3 +464,26 @@ def test_read_thread_without_card_says_so():
     explore(deps, mail_id=1)
     (payload,) = _payloads(deps)
     assert "card_summary" not in payload and payload["items"] == [] and payload["related"] == []
+
+
+def test_read_thread_again_returns_short_reminder_without_new_sources():
+    second = "둘째 메일 본문 첫 문장입니다. " + "나" * 3000
+    deps = setup(
+        tool("read_thread", mail_id=1),
+        tool("read_thread", mail_id=2),
+        tool("report", quotes=[{"source": 2, "quote": "둘째 메일 본문 첫 문장입니다."}], note=""),
+    )
+    deps.read.mails[2] = MailText(row(2), (), second, ())
+    ledger = Ledger()
+    result = explore(deps, ledger, mail_id=1)
+    first, again = _payloads(deps)
+    assert "다시 부르지" in first["note"] and "관련 스레드는" not in first["note"]
+    assert "already_read" in again and all("opening" not in m for m in again["mails"])
+    assert [(m["mail_id"], m["source"], m["opening_state"]) for m in again["mails"]] == [
+        (1, 1, "전체"),
+        (2, 2, "잘림"),
+    ]
+    assert again["mails"][1]["next_offset"] == 1500
+    (call1, call2) = result.trace["tools"]
+    assert (call1["sources"], call2["sources"]) == ([1, 2], [])
+    assert result.evidence and ledger.get(result.evidence[0]).mail_id == 2

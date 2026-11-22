@@ -30,6 +30,8 @@ PAGE_CHARS = 6000
 # read_thread 본문 앞부분(T1): 합은 읽기 한 쪽과 같고 메일당 이 범위. 예산이 바닥나면 머리글만.
 THREAD_OPENING_MIN = 300
 THREAD_OPENING_MAX = 1500
+# T2a: read_thread 본문 앞부분 합. 3개씩 불러도 문맥(32k 토큰)이 두 턴 만에 차지 않게 읽기 한 쪽보다 작게.
+THREAD_CHARS = 4000
 # T2a: read_thread에 싣는 카드 항목 수(최근 것부터).
 THREAD_ITEMS = 12
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
@@ -235,6 +237,8 @@ def explore(
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
     trace: dict[str, Any] = {"calls": 0, "end": "", "capped": False, "tools": [], "reported": []}
     source_tool: dict[int, str] = {}
+    # T2a: 이번 탐색에서 읽은 스레드(메일 번호 묶음) → 다시 부를 때 알릴 원천 번호.
+    read_threads: dict[tuple[int, ...], dict[str, object]] = {}
     current = {"tool": "okf_read"}
 
     def source(candidate: Candidate, header: dict[str, object] | None = None) -> dict[str, object]:
@@ -345,6 +349,15 @@ def explore(
         if status is None or not status.members:
             return {"error": "스레드를 찾을 수 없습니다"}
         rows = [m.row for m in status.members]
+        key = tuple(r.mail_id for r in rows)
+        if key in read_threads:
+            # 문맥이 차 앞 결과가 접히면 같은 스레드를 돌아가며 다시 읽었다. 본문 없이 번호만 다시 알린다.
+            return dict(
+                already_read="이 스레드는 이번 탐색에서 이미 읽었다. 아래 원천 번호는 계속 유효하다. "
+                "다시 부르지 말고 잘린 메일은 read_file(offset=next_offset), 충분하면 report",
+                thread=dict(subject=rows[0].subject[:300], mails=len(rows)),
+                **read_threads[key],
+            )
         payload: dict[str, object] = {
             "thread": dict(
                 subject=rows[0].subject[:300],
@@ -360,7 +373,7 @@ def explore(
                 summary += f" · 카드 이후 새 메일 {card.stale}통 — 원문으로 확인"
             payload["card_summary"] = summary
         items = card_items(deps, status, check_cancel)[-THREAD_ITEMS:]
-        payload["items"] = [
+        item_rows: list[dict[str, Any]] = [
             dict(
                 source=source(Candidate(it.row, "mail", "mail_body", None, None, it.body))["source"],
                 mail_id=it.row.mail_id,
@@ -368,9 +381,10 @@ def explore(
             )
             for it in items
         ]
+        payload["items"] = item_rows
         guidance = mail_guidance(status)
-        per = min(THREAD_OPENING_MAX, max(THREAD_OPENING_MIN, PAGE_CHARS // max(1, len(rows))))
-        room = PAGE_CHARS
+        per = min(THREAD_OPENING_MAX, max(THREAD_OPENING_MIN, THREAD_CHARS // max(1, len(rows))))
+        room = THREAD_CHARS
         mails: list[dict[str, object]] = []
         for index, member in enumerate(status.members):
             r = member.row
@@ -396,6 +410,13 @@ def explore(
                 entry["opening_state"] = "생략(예산)" if take < THREAD_OPENING_MIN else "본문 없음"
             mails.append(entry)
         payload["mails"] = mails
+        read_threads[key] = dict(
+            mails=[
+                {k: m[k] for k in ("mail_id", "source", "opening_state", "next_offset") if k in m}
+                for m in mails
+            ],
+            items=[{"source": it["source"], "mail_id": it["mail_id"]} for it in item_rows],
+        )
         related = status.related
         similar: tuple[RelatedThread, ...] = ()
         tid = rows[-1].thread_id
@@ -415,7 +436,7 @@ def explore(
             "카드 요약·항목 글·메일 안내는 안내용이다. "
             "원천 번호가 있는 항목 원문과 opening만 report에 인용한다. "
             "opening_state: 전체·잘림(next_offset부터 이어 읽음)·생략(예산)(read_file로 읽음). "
-            "잘린 메일은 read_file의 offset=next_offset, 관련 스레드는 그 메일 번호로 read_thread"
+            "같은 스레드는 다시 부르지 않는다"
         )
         return payload
 
