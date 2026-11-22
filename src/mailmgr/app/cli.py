@@ -738,9 +738,10 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
             for key, label in (
                 ("questions", "문항"),
                 ("tool_errors", "도구 오류"),
-                ("zero_hits", "0줄 도구 호출"),
+                ("zero_hits", "결과 없는 도구 호출"),
                 ("ask_image_calls", "ask_image 호출"),
                 ("image_questions", "이미지 질문"),
+                ("find_attachment_calls", "find_attachment 호출"),
                 ("capped", "상한 도달"),
                 ("rejected_quotes", "인용 거부"),
                 ("report_retries", "다시 보고"),

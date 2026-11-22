@@ -298,3 +298,24 @@ def test_benchmark_counts_image_tool_calls_and_questions(tmp_path):
     result = reader_bench.finish(batch)
     for group in (result, result["by_type"]["image_only"]):
         assert group["ask_image_calls"] == 1 and group["image_questions"] == 2
+
+
+def test_benchmark_collects_attachment_evidence_and_counts_calls(tmp_path, capsys):
+    q = question(kind="same_attachment")
+    call = tool("find_attachment", name="보고서")
+    deps = setup(call, call, tool("report", quotes=[], note=""))
+
+    def run(task):
+        return task(deps, Budget(), lambda: None)
+
+    batch = answer([q], run, tmp_path / "report.jsonl")
+    row = batch.rows[q.id]
+    assert row["reported_evidence"] == [1, 2] and row["reported_mail_ids"] == [1]
+    assert row["history"] and row["judge_input"]
+    assert deps.read.attachment_calls == [("보고서", False, 20)]
+    assert row["trace"]["tools"][1]["repeated"]
+    result = reader_bench.finish(batch)
+    for group in (result, result["by_type"]["same_attachment"]):
+        assert group["find_attachment_calls"] == 2
+    _print_reader_bench(result)
+    assert "find_attachment 호출 2" in capsys.readouterr().out

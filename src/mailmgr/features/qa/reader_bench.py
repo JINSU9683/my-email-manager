@@ -340,6 +340,7 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         zero_hits=sum(t.get("hits") == 0 for t in tools),
         ask_image_calls=sum(t.get("tool") == "ask_image" for t in tools),
         image_questions=sum(t.get("image_questions", 0) for t in tools),
+        find_attachment_calls=sum(t.get("tool") == "find_attachment" for t in tools),
         capped=sum(bool(r["trace"].get("capped")) for r in rows),
         rejected_quotes=sum(_rejected_quotes(r) for r in rows),
         report_retries=sum(r["trace"].get("report_retries", 0) for r in rows),

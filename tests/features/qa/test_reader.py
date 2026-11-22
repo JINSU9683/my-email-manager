@@ -10,8 +10,8 @@ from mailmgr.features.qa.domain import vshell
 from mailmgr.features.qa.domain.answer import Draft, Unit
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import FileRef, MailText
-from mailmgr.features.qa.tools import evidence_lines
+from mailmgr.features.qa.ports import AttachmentFile, AttachmentMatches, FileRef, FileVersion, MailText
+from mailmgr.features.qa.tools import MAIN_TOOLS, Executor, evidence_lines
 
 from .fakes import BODY, SIGNATURES, row, setup, signed, tool
 
@@ -582,7 +582,7 @@ def test_shell_starts_with_mail_headers_or_search_hint(ids):
     deps.read.mails[2] = MailText(row(2), (), BODY, ())
     explore(deps, mail_ids=ids)
     _, messages, specs, _ = deps.llm.calls[0]
-    assert [spec.name for spec in specs] == ["sh", "ask_image", "report"]
+    assert [spec.name for spec in specs] == ["sh", "ask_image", "find_attachment", "report"]
     text = messages[0].text
     assert deps.read.okf_read_calls == []
     if ids:
@@ -811,8 +811,6 @@ def test_mail_header_lists_the_paths_used_to_read_attachments():
 def test_reader_ask_image_registers_answers_without_report():
     import base64
 
-    from mailmgr.features.qa.tools import MAIN_TOOLS
-
     question = "그래프의 선은 무슨 색인가요?"
     call = tool("ask_image", mail_id=1, question=question)
     deps = setup(
@@ -877,3 +875,97 @@ def test_reader_ask_image_reuses_results_within_two_call_limit():
     assert capped["error"] and capped["image_questions"] == 0
     events = [e for e in result.history if e.get("tool") == "ask_image"]
     assert "[1]" in events[1]["output"] and "2번" in events[2]["output"]
+
+
+def test_reader_find_attachment_shares_main_output_and_evidence(monkeypatch):
+    call = tool("find_attachment", name="설계", order="newest", limit=2)
+    deps = setup(call, tool("report", quotes=[], note=""))
+    v1 = FileVersion("v1", "설계_v1.pdf", 1, 2, False, row(1))
+    v2 = FileVersion("v2", "설계_v2.pdf", 2, 2, True, row(4))
+    newest = row(3)
+    matched = AttachmentMatches(
+        ((newest, (v1.name,)), (row(2), (v1.name,))),
+        "substring",
+        (AttachmentFile(v1.blob_hash, v1.name, v1.first, (newest, row(2)), v1, (v2,)),),
+    )
+    calls = []
+
+    def search(name, *, newest_first, limit):
+        calls.append((name, newest_first, limit))
+        return matched
+
+    monkeypatch.setattr(deps.read, "mails_with_attachment", search)
+    main_ledger = Ledger()
+    main_text = Executor(deps, main_ledger, Budget(), lambda: None).execute(call)
+    assert main_text == (
+        reader.DATA_BANNER + "\n"
+        "조회 조건 [1], 2통\n"
+        "첨부: 설계_v1.pdf 판 1/2 처음 [2] (메일 1·2026-11-01·담당자) 다시 실림 [3], [4]\n"
+        "다른 판: 설계_v2.pdf 판 2/2 최신판 처음 [5] (메일 4·2026-11-04·담당자)"
+    )
+
+    ledger = Ledger()
+    result = explore(deps, ledger, history=True)
+    assert next(t for t in deps.llm.calls[0][2] if t.name == call.name) is next(
+        t for t in MAIN_TOOLS if t.name == call.name
+    )
+    assert calls == [("설계", True, 2)] * 2
+    assert result.evidence == (1, 2, 3, 4, 5) and not result.images
+    assert ledger.numbers == main_ledger.numbers == frozenset(result.evidence)
+    assert ledger.searched == main_ledger.searched
+    assert [ledger.get(n) for n in result.evidence] == [main_ledger.get(n) for n in result.evidence]
+    assert ledger.get(1).kind == "query" and ledger.get(1).mail_ids == (3, 2)
+    assert [ledger.get(n).mail_id for n in result.evidence[1:]] == [1, 3, 2, 4]
+    assert all(ledger.get(n).kind == "meta" and len(ledger.get(n).header) == 5 for n in result.evidence[1:])
+    assert result.trace["reported"] == [
+        dict(n=n, tool=call.name, method=ledger.get(n).kind) for n in result.evidence
+    ]
+    (entry,) = result.trace["tools"]
+    assert entry["args"] == call.args and entry["hits"] == 2 and not entry["error"]
+    event = next(e for e in result.history if e.get("tool") == call.name)
+    assert event["args"] == call.args and event["hits"] == 2 and not event["error"]
+    (response,) = [m for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage) and m.name == call.name]
+    assert event["output"] == response.text
+    payload = json.loads(response.text.split("\n", 1)[1])
+    assert reader.DATA_BANNER + "\n" + payload["output"] == main_text
+
+
+def test_reader_find_attachment_empty_results_and_fourth_call_limit():
+    calls = [tool("find_attachment", name=f"없는 파일 {i}") for i in range(1, 5)]
+    deps = setup(*calls, tool("report", quotes=[], note=""))
+    deps.read.mails.clear()
+    ledger = Ledger()
+
+    result = explore(deps, ledger, history=True)
+
+    assert deps.read.attachment_calls == [(c.args["name"], False, 20) for c in calls[:3]]
+    assert result.evidence == (1, 2, 3)
+    assert all(ledger.get(n).kind == "query" and ledger.get(n).count == 0 for n in result.evidence)
+    assert [t.get("hits") for t in result.trace["tools"]] == [0, 0, 0, None]
+    assert [t["error"] for t in result.trace["tools"]] == [False, False, False, True]
+    events = [e for e in result.history if e.get("tool") == "find_attachment"]
+    assert all("0통" in e["output"] for e in events[:3])
+    assert "탐색당 3번" in events[3]["output"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"name": ""},
+        {"name": "가" * 201},
+        {"name": "파일", "limit": True},
+        {"name": "파일", "limit": 51},
+        {"name": "파일", "order": "bad"},
+        {"name": "파일", "other": 3},
+    ],
+)
+def test_reader_find_attachment_rejects_invalid_args_without_search(args):
+    call = tool("find_attachment", **args)
+    deps = setup(call, tool("report", quotes=[], note=""))
+
+    result = explore(deps)
+
+    assert not result.evidence and not hasattr(deps.read, "attachment_calls")
+    (entry,) = result.trace["tools"]
+    assert entry["tool"] == call.name and entry["error"]
