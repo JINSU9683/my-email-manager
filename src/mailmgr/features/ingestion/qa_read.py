@@ -10,7 +10,7 @@ from mailmgr.features.ingestion.mailbox import mailbox_body
 
 def mail_relation() -> str:
     return (
-        "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.sent_at,m.is_restored,"
+        "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.sent_at,m.created_at,m.is_restored,"
         "COALESCE(m.received_at,m.sent_at) AS time,tm.thread_id,"
         "EXISTS(SELECT 1 FROM attachment a WHERE a.mail_id=m.id AND a.is_inline=0) AS has_attachments"
         " FROM mail m LEFT JOIN thread_member tm ON tm.mail_id=m.id"
