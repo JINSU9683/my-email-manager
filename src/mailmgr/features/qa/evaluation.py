@@ -4,6 +4,7 @@ import json
 import random
 import re
 import sqlite3
+import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -11,6 +12,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
+from statistics import median
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock
 from time import monotonic, sleep
@@ -619,6 +621,56 @@ class AnswerLanes:
     stages: frozenset[str]
 
 
+SLOW_LANE_PROGRESS = 0.8
+SLOW_LANE_RATIO = 0.5
+
+
+def row_calls(row: Mapping[str, Any]) -> int:
+    """보고서 줄의 모델 호출 수(벤치마크는 줄에, 답변 평가는 턴마다 있다)."""
+    calls = row.get("llm_calls")
+    if isinstance(calls, int):
+        return calls
+    return sum(
+        int(turn.get("llm_calls") or 0) for turn in row.get("turns") or () if isinstance(turn, Mapping)
+    )
+
+
+class LaneSpeed:
+    """연결별 분당 호출 수를 재고, 막바지(끝난 문항 80% 이상)에 느린 연결이 새 문항을 받지 않게 한다."""
+
+    def __init__(self, clock: Callable[[], float] = monotonic) -> None:
+        self.clock = clock
+        self.started: dict[str, float] = {}
+        self.calls: dict[str, int] = defaultdict(int)
+        self.finished: dict[str, int] = defaultdict(int)
+        self.blocked: set[str] = set()
+
+    def start(self, endpoint: str) -> None:
+        self.started.setdefault(endpoint, self.clock())
+
+    def record(self, endpoint: str, calls: int) -> None:
+        self.calls[endpoint] += calls
+        self.finished[endpoint] += 1
+
+    def rates(self) -> dict[str, float]:
+        now = self.clock()
+        return {
+            endpoint: self.calls[endpoint] / max((now - started) / 60, 1e-9)
+            for endpoint, started in self.started.items()
+            if self.finished[endpoint]
+        }
+
+    def slow(self, endpoint: str, done: int, total: int) -> tuple[float, float] | None:
+        """막을 연결이면 (그 연결의 분당 호출, 중위 분당 호출)을 돌려준다."""
+        if total <= 0 or done < SLOW_LANE_PROGRESS * total or len(self.started) < 2:
+            return None
+        rates = self.rates()
+        if endpoint not in rates or len(rates) < 2:
+            return None
+        middle = median(rates.values())
+        return (rates[endpoint], middle) if rates[endpoint] <= SLOW_LANE_RATIO * middle else None
+
+
 def answer_all(
     questions: Sequence[Question],
     run_once: Callable[[str, Sequence[Turn]], RunResult],
@@ -699,6 +751,7 @@ def collect_answers(
     endpoints = lanes.endpoints if lanes is not None else ()
     cancelled = Event()
     guard = Lock()
+    speed = LaneSpeed()
 
     def stopping() -> bool:
         return cancelled.is_set() or stopped()
@@ -722,6 +775,18 @@ def collect_answers(
             with guard:
                 if stopping():
                     return
+                if endpoint is not None and len(set(endpoints)) > 1:
+                    slow = speed.slow(endpoint, done, len(selected))
+                    if slow is not None:
+                        if endpoint not in speed.blocked:
+                            speed.blocked.add(endpoint)
+                            print(
+                                f"느린 연결 {endpoint}(분당 {slow[0]:.1f}회, 중위 {slow[1]:.1f}회)은 "
+                                "남은 문항을 받지 않습니다",
+                                file=sys.stderr,
+                            )
+                        return
+                    speed.start(endpoint)
                 q = next(pending, None)
                 if q is None:
                     return
@@ -742,6 +807,8 @@ def collect_answers(
                     return
                 report_upgraded |= upgraded
                 if restored is None:
+                    if endpoint is not None:
+                        speed.record(endpoint, row_calls(row))
                     rows[q.id] = row
                     if output:
                         prepare_report(q, row)
