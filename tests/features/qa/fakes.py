@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa.domain.grep import matching_lines
-from mailmgr.features.qa.domain.okf import OkfName, thread_path
+from mailmgr.features.qa.domain.okf import OkfName, mail_document, safe_okf_path, thread_path
 from mailmgr.features.qa.ports import (
     AttachmentFile,
     AttachmentMatches,
@@ -100,6 +100,8 @@ class FakeLlm:
         assert self.responses, f"예상하지 않은 모델 호출: {stage}"
         self.used += self.per_call
         response = self.responses.pop(0)
+        if callable(response):
+            response = response(messages)
         if isinstance(response, Coverage):
             assert stage == "qa_coverage", f"답 점검 응답을 {stage}가 받았다"
             response = response.value
@@ -199,13 +201,15 @@ class FakeRead:
                 ]
         return GrepResult(tuple(hits[:limit]), len(hits))
 
-    def grep_targets(self, query, mail_ids=None, scope="all", *, okf_path_matches=None):
+    def grep_targets(self, query, mail_ids=None, scope="all", *, okf_path_matches=None, thread_id=None):
         self.grep_target_calls = [*getattr(self, "grep_target_calls", []), (query, mail_ids, scope)]
         ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
         for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
             mail = self.mails[mid]
+            if thread_id is not None and mail.row.thread_id != thread_id:
+                continue
             date = (mail.row.date or "")[:10]
-            if okf_path_matches and (
+            if (okf_path_matches or thread_id is not None) and (
                 not (query.date_from or "") <= date <= (query.date_to or "9999-12-31")
                 or (
                     query.sender and query.sender.casefold() not in (mail.row.sender_address or "").casefold()
@@ -285,20 +289,30 @@ class FakeRead:
             for m in self.mails.values()
         ]
 
-    def okf_mail_path(self, mail_id):
+    def okf_mail_path(self, mail_id, blob_hash=None):
         mail = self.mails.get(mail_id)
-        return f"mails/{(mail.row.date or '2026-11')[:7]}/m-{mail_id:06d}.md" if mail else None
+        if mail is None:
+            return None
+        path = f"mails/{(mail.row.date or '2026-11')[:7]}/m-{mail_id:06d}.md"
+        if blob_hash is not None:
+            for n, ref in enumerate(mail.files, 1):
+                if ref.blob_hash == blob_hash and ref.kind == "attachment" and ref.has_text:
+                    return f"{path[:-3]}.a{n}.md"
+        return path
 
     def okf_source(self, path):
-        if path not in self.docs:
+        safe = safe_okf_path(path)
+        document = mail_document(safe) if safe is not None else None
+        if document is None:
             return None
-        for mid, mail in self.mails.items():
-            mail_path = self.okf_mail_path(mid)
-            if path == mail_path:
-                return mid, None
-            for n, ref in enumerate(mail.files, 1):
-                if path == f"{mail_path[:-3]}.a{n}.md":
-                    return mid, ref.blob_hash
+        mid, number = document
+        canonical = self.okf_mail_path(mid)
+        if canonical is None:
+            return None
+        if number is None:
+            return mid, None
+        if f"{canonical[:-3]}.a{number}.md" in self.docs and number <= len(self.mails[mid].files):
+            return mid, self.mails[mid].files[number - 1].blob_hash
         return None
 
     def rows(self, mail_ids):

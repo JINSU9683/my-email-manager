@@ -57,6 +57,7 @@ from mailmgr.features.qa.domain.okf import (
     MAIL_DOCUMENT,
     THREAD_DOCUMENT,
     OkfName,
+    mail_document,
     okf_link,
     safe_okf_path,
     thread_path,
@@ -468,13 +469,17 @@ class QaReader:
         scope: str = "all",
         *,
         okf_path_matches: Callable[[str], bool] | None = None,
+        thread_id: int | None = None,
     ) -> Iterator[GrepTarget]:
         targets: Iterator[tuple[int, str | None]]
-        if mail_ids is not None and okf_path_matches is None:
+        if mail_ids is not None and okf_path_matches is None and thread_id is None:
             rows = sorted(self.rows(mail_ids), key=lambda r: (r.date or "", r.mail_id), reverse=True)
             targets = ((r.mail_id, None) for r in rows)
         else:
             where, args = self._where(query)
+            if thread_id is not None:
+                where += " AND m.thread_id=?"
+                args.append(thread_id)
             if mail_ids is not None:
                 where += " AND m.id IN (SELECT value FROM json_each(?))"
                 args.append(json.dumps(list(mail_ids)))
@@ -740,9 +745,18 @@ class QaReader:
     def _mail_document_path(row: sqlite3.Row) -> str:
         return mail_document_path(row["id"], row["sent_at"] or row["time"] or row["created_at"])
 
-    def okf_mail_path(self, mail_id: int) -> str | None:
+    def okf_mail_path(self, mail_id: int, blob_hash: str | None = None) -> str | None:
         rows = self._select("m.id=?", (mail_id,))
-        return self._mail_document_path(rows[0]) if rows else None
+        if not rows:
+            return None
+        path = self._mail_document_path(rows[0])
+        if blob_hash is not None:
+            for number, item in enumerate(listed_attachments(self.conn, mail_id), 1):
+                if item["blob_hash"] == blob_hash:
+                    file = f"{path[:-3]}.a{number}.md"
+                    if self._okf_file(file) is not None:
+                        return file
+        return path
 
     def _okf_file(self, path: str) -> Path | None:
         relative = safe_okf_path(path)
@@ -812,25 +826,29 @@ class QaReader:
         return paths
 
     def okf_source(self, path: str) -> tuple[int, str | None] | None:
-        file = self._okf_file(path)
-        if file is None or not (match := MAIL_DOCUMENT.fullmatch(file.name)):
+        safe = safe_okf_path(path)
+        document = mail_document(safe) if safe is not None else None
+        if document is None:
             return None
-        relative = file.relative_to(self._okf_root).as_posix()
-        if not relative.startswith("mails/"):
+        mid, number = document
+        canonical = self.okf_mail_path(mid)
+        if canonical is None:
+            return None
+        if number is None:
+            return mid, None
+        relative = f"{canonical[:-3]}.a{number}.md"
+        file = self._okf_file(relative)
+        if file is None:
             return None
         info = self._okf_header(file)
-        mid = self._okf_owner(relative, info)
-        if mid is None or not self._select("m.id=?", (mid,)):
+        if self._okf_owner(relative, info) != mid:
             return None
-        if match[2] is None:
-            return mid, None
         attachments = listed_attachments(self.conn, mid)
         file_link = info.get("file")
         if isinstance(file_link, str):
             stored = PurePosixPath(file_link).stem
             if re.fullmatch(r"[a-f0-9]{64}", stored):
                 return (mid, stored) if any(a["blob_hash"] == stored for a in attachments) else None
-        number = int(match[2])
         if number > len(attachments):
             return None
         item = attachments[number - 1]
@@ -843,10 +861,10 @@ class QaReader:
             self.cte + "SELECT id,thread_id,COALESCE(sent_at,time,created_at) AS date FROM target"  # noqa: S608
         )
         dated = {row["id"]: (row["date"], row["thread_id"]) for row in visible}
-        latest: dict[int, str] = {}
-        for date_value, tid in dated.values():
+        latest: dict[int, tuple[str, int]] = {}
+        for mid, (date_value, tid) in dated.items():
             if tid is not None:
-                latest[tid] = max(latest.get(tid, ""), date_value)
+                latest[tid] = max(latest.get(tid, ("", 0)), (date_value, mid))
         names: list[OkfName] = []
         paths: set[Path] = set()
         for candidate in (*self._okf_root.glob("mails/*/*.md"), *self._okf_root.glob("threads/*.md")):
@@ -867,7 +885,8 @@ class QaReader:
             if kind == "Thread" and relative.startswith("threads/"):
                 tid = info.get("thread_id")
                 if type(tid) is int and tid in latest:
-                    names.append(OkfName(relative, "thread", title, date_hint or latest[tid]))
+                    date_value, mid = latest[tid]
+                    names.append(OkfName(relative, "thread", title, date_hint or date_value, mid))
             elif kind in ("Mail", "AttachmentText") and relative.startswith("mails/"):
                 mid = self._okf_owner(relative, info)
                 if mid not in dated:

@@ -99,6 +99,7 @@ def test_okf_names_refresh_metadata_and_recheck_visibility(qa_store: Store) -> N
     assert (names[mail].title, names[mail].thread_path) == ("[요청] 도면", thread)
     assert (names[attachment].mail_id, names[attachment].date) == (1, "2026-11-10T00:00:00Z")
     assert names[thread].date == "2026-11-10T00:00:00Z"
+    assert names[thread].mail_id == 1
     assert port.okf_read("mails/2026-11/m-000002.a1.md") is None
 
     mtime = stored.stat().st_mtime_ns
@@ -128,6 +129,9 @@ def test_dci_resolves_attachment_document_and_filters_grep_targets(qa_store: Sto
     port = reader(qa_store)
     assert port.okf_source(mail) == (1, None)
     assert port.okf_source(attachment) == (1, "a" * 64)
+    assert port.okf_source(mail.replace("2026-11", "2026-10")) == (1, None)
+    assert port.okf_source(attachment.replace("2026-11", "2026-10")) == (1, "a" * 64)
+    assert port.okf_source("mails/2026-01/m-000002.md") == (2, None)
     assert port.okf_source("mails/2026-11/m-000001.a2.md") is None
     query = MailQuery(sender="alpha", date_to="2026-11-11")
     targets = list(port.grep_targets(query, [1, 2], okf_path_matches=lambda _: True))
@@ -136,6 +140,23 @@ def test_dci_resolves_attachment_document_and_filters_grep_targets(qa_store: Sto
         ("file_name", attachment),
         ("attachment_text", attachment),
     ]
+    conn.execute("UPDATE triage_override SET state='excluded' WHERE mail_id=1")
+    assert port.okf_source(mail.replace("2026-11", "2026-10")) is None
+    assert port.okf_source(attachment.replace("2026-11", "2026-10")) is None
+    assert port.okf_source("mails/../mails/2026-11/m-000002.md") is None
+
+
+def test_dci_thread_grep_preserves_visibility_and_mail_filters(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=1, sender="alpha@x")
+    add_mail(conn, 2, thread=1, sender="beta@x")
+    add_mail(conn, 3, thread=2, sender="alpha@x")
+    add_mail(conn, 4, thread=1, sender="alpha@x", state="excluded")
+    port = reader(qa_store)
+    targets = port.grep_targets(
+        MailQuery(sender="alpha"), [1, 2, 3, 4], thread_id=1, okf_path_matches=lambda _: True
+    )
+    assert [target.row.mail_id for target in targets] == [1]
 
 
 def test_dci_narrows_paths_before_reading_db_text(qa_store: Store, monkeypatch: pytest.MonkeyPatch) -> None:

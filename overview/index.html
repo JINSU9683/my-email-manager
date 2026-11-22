@@ -414,7 +414,7 @@
             <text x="590" y="91">semantic_search → 근거 찾기</text>
             <text class="svg-sub" x="590" y="109">검색 → 관련도 채점 → 다시 검색 ≤ 2회</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="explore → 읽기·탐색 (qa_reader)" data-desc="메일·스레드·첨부·OKF 문서를 직접 읽는 작은 ReAct 에이전트입니다(별도 StateGraph: agent ⇄ tools, features/qa/reader.py). read_file로 메일·첨부를 줄이나 글자 위치부터 이어 읽고, grep으로 정규식과 grep 옵션(-i·-w·-v·-A·-B·-C 등)을 써서 메일·파일·스레드 전체에서 줄을 찾습니다. 호출 상한이 있고, 끝에 확인된 근거 문장만 보고합니다. 제외된 메일이나 다른 메일의 파일, 폴더 밖 경로는 읽지 못합니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="explore → 읽기·탐색 (qa_reader)" data-desc="glob으로 이름과 OKF 경로를 찾고 grep으로 메일·첨부 글의 줄을 찾습니다. 결과에 붙은 인자로 read를 호출합니다. 메일 번호와 첨부 해시는 DB 원문을 이어 읽을 때 쓰고, OKF 경로는 스레드·목록 문서를 열 때 씁니다. 호출 상한이 있으며, 마지막에 report로 확인한 근거 문장을 넘깁니다.">
             <rect x="576" y="128" width="388" height="48" rx="10"/>
             <text x="590" y="149">explore → 읽기·탐색</text>
             <text class="svg-sub" x="590" y="167">작은 ReAct StateGraph(agent ⇄ tools) · qa_reader</text>

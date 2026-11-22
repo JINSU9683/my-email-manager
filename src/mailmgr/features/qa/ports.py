@@ -227,11 +227,12 @@ class QaReadPort(Protocol):
         scope: str = "all",
         *,
         okf_path_matches: Callable[[str], bool] | None = None,
+        thread_id: int | None = None,
     ) -> Iterator[GrepTarget]:
         """글자 찾기 대상. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
 
         메인은 mail_ids가 있으면 query를 쓰지 않는다. 직접 탐색은 OKF 주소와 모든 좁히기 조건을 적용한다.
-        scope는 body·attachments·all.
+        scope는 body·attachments·all. thread_id가 있으면 나머지 조건과 함께 적용한다.
         """
         ...
 
@@ -263,7 +264,10 @@ class QaReadPort(Protocol):
         """메일 또는 첨부 글 문서가 가리키는 메일 번호와 첨부 해시."""
         ...
 
-    def okf_mail_path(self, mail_id: int) -> str | None: ...
+    def okf_mail_path(self, mail_id: int, blob_hash: str | None = None) -> str | None:
+        """대상 메일의 경로. 첨부 글 문서가 있으면 그 경로를 우선한다."""
+        ...
+
     def rows(self, mail_ids: Sequence[int]) -> list[MailRow]: ...
     def mailbox_filter(self, query: MailQuery) -> dict[str, object] | None: ...
 

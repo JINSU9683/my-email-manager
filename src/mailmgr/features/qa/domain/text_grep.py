@@ -61,6 +61,7 @@ class Block:
     lo: int
     hi: int
     matched_lines: tuple[int, ...]
+    line_offset: int
 
 
 @dataclass(frozen=True)
@@ -154,10 +155,14 @@ def grep_text(text: str, options: GrepOptions, *, timeout: float = GREP_TIMEOUT_
         # 앞 덩어리와 줄바꿈만 사이에 두고 붙으면 합친다.
         if last is not None and j - 1 in ranges and ranges[j - 1][1] == lines[j - 1][1] and lo == lines[j][0]:
             blocks[-1] = Block(
-                last.line, last.lo, hi, (*last.matched_lines, j + 1) if j in matched else last.matched_lines
+                last.line,
+                last.lo,
+                hi,
+                (*last.matched_lines, j + 1) if j in matched else last.matched_lines,
+                last.line_offset,
             )
         else:
-            blocks.append(Block(j + 1, lo, hi, (j + 1,) if j in matched else ()))
+            blocks.append(Block(j + 1, lo, hi, (j + 1,) if j in matched else (), lines[j][0]))
     return GrepResult(total, tuple(blocks))
 
 

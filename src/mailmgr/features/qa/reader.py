@@ -17,9 +17,11 @@ from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.okf import (
-    MAIL_DOCUMENT,
+    THREAD_DOCUMENT,
     find_names,
     glob_matcher,
+    is_path_pattern,
+    mail_document,
     okf_link,
     safe_okf_path,
     thread_path,
@@ -86,7 +88,6 @@ def _spec(name: str, description: str, properties: dict[str, Any], required: lis
 
 
 _MAIL = {"mail_id": {"type": "integer", "minimum": 1}}
-_OFFSET = {"offset": {"type": "integer", "minimum": 0, "default": 0}}
 _LINES = {"type": "integer", "minimum": 0, "maximum": 10}
 REPORT = _spec(
     "report",
@@ -110,8 +111,7 @@ _PATTERN = {"type": "string", "minLength": 1, "maxLength": 500}
 READER_TOOLS = (
     _spec(
         "glob",
-        "OKF 문서 이름(메일 제목·첨부 이름·스레드 제목)을 찾는다. 대소문자를 무시하며 전체가 맞아야 한다. "
-        "*·?만 와일드카드다. path는 OKF 경로 패턴, type은 mail·attachment·thread·all이다",
+        "메일·스레드 제목, 첨부 이름, OKF 경로를 찾는다. *·?로 전체를 맞춘다. path·type으로 좁힌다",
         {
             "pattern": _PATTERN,
             "path": _PATH,
@@ -122,10 +122,10 @@ READER_TOOLS = (
     _spec(
         "grep",
         "전체 메일의 본문·인용·첨부 글·이미지 해석·첨부 이름을 정규식으로 찾는다. "
-        "좁히기: in(body·attachments·all)·date_from·date_to·sender·mail_ids·path(OKF 경로 패턴). "
+        "좁히기: in·date_from·date_to·sender·mail_ids·path(경로·폴더·스레드). "
         "옵션: fixed_strings(-F) ignore_case(-i) word(-w) invert(-v) before·after·context(-B·-A·-C) "
         "max_count(-m) count(-c) only_matching(-o) files_with_matches(-l). "
-        "원천 번호가 있는 덩어리만 report로 인용한다",
+        "덩어리의 read 인자로 이어 읽는다",
         {
             "pattern": _PATTERN,
             "path": _PATH,
@@ -155,12 +155,11 @@ READER_TOOLS = (
     ),
     _spec(
         "read",
-        "OKF path 또는 mail_id로 읽는다. 메일 번호로 첨부·이미지 글을 볼 때는 blob_hash를 넣는다. "
-        "원문은 6000자씩 읽으며 start_line 또는 offset으로 이어 읽는다. 스레드·목록은 길 찾기 자료다",
+        "메일·첨부 글은 mail_id(+blob_hash), 스레드·목록은 path로 읽는다. read·next_read 인자를 그대로 쓴다",
         {
             "path": _PATH,
             **_MAIL,
-            **_OFFSET,
+            "offset": {"type": "integer", "minimum": 0},
             "start_line": {"type": "integer", "minimum": 1},
             "blob_hash": {"type": "string"},
         },
@@ -177,18 +176,42 @@ class _State(TypedDict):
     done: bool
 
 
-def _integer(args: dict[str, Any], key: str, default: int | None = None) -> int:
+class _ArgumentError(ValueError):
+    """도구 인자 오류의 원인을 모델에 알려준다."""
+
+
+_EXAMPLES = {
+    "glob": 'glob({"pattern": "*일정*"})',
+    "grep": 'grep({"pattern": "일정", "fixed_strings": true})',
+    "read": 'read({"mail_id": 1})',
+    "report": 'report({"quotes": [], "note": ""})',
+}
+
+
+def _tool_error(tool: str, reason: str, example: str | None = None) -> dict[str, object]:
+    return {"error": f"{reason}. 예 {example or _EXAMPLES[tool]}"}
+
+
+def _integer(args: Mapping[str, Any], key: str, default: int | None = None) -> int:
     value = args.get(key, default)
-    if type(value) is not int or not (1 if key == "mail_id" else 0) <= value < 2**63:
-        raise ValueError("invalid_argument")
+    minimum = 0 if key == "offset" else 1
+    if type(value) is not int or not minimum <= value < 2**63:
+        raise _ArgumentError(f"{key}는 {minimum} 이상의 정수여야 합니다")
     return value
 
 
 def _path_pattern(args: Mapping[str, Any]) -> str:
     path = args.get("path", "*")
     if not isinstance(path, str) or not 1 <= len(path) <= 1000:
-        raise ValueError("invalid_argument")
+        raise _ArgumentError("path는 1~1000자의 OKF 경로여야 합니다")
     return path.replace("\\", "/")
+
+
+def _mail_read_args(mail_id: int, blob_hash: str | None) -> dict[str, str | int]:
+    args: dict[str, str | int] = {"mail_id": mail_id}
+    if blob_hash is not None:
+        args["blob_hash"] = blob_hash
+    return args
 
 
 def _chars(message: BaseMessage) -> int:
@@ -253,6 +276,7 @@ def explore(
     trace: dict[str, Any] = {"calls": 0, "end": "", "capped": False, "tools": [], "reported": []}
     source_tool: dict[int, str] = {}
     current_tool = ""
+    last_next_read: object | None = None
 
     def source(candidate: Candidate, header: dict[str, object] | None = None) -> dict[str, object]:
         n = len(sources) + 1
@@ -264,45 +288,76 @@ def explore(
     def run_glob(args: dict[str, Any]) -> dict[str, object]:
         pattern = args.get("pattern")
         if not isinstance(pattern, str) or not 1 <= len(pattern) <= 500:
-            return {"error": "이름 패턴은 1~500자입니다"}
+            raise _ArgumentError("pattern은 1~500자의 이름 또는 경로 패턴이어야 합니다")
         path, kind = _path_pattern(args), args.get("type", "all")
         if kind not in ("mail", "attachment", "thread", "all"):
-            raise ValueError("invalid_argument")
+            raise _ArgumentError("type은 mail·attachment·thread·all 중 하나여야 합니다")
         total, results = find_names(deps.read.okf_names(), pattern, path=path, kind=kind)
+        for item in results:
+            check_cancel()
+            if item["type"] == "thread":
+                item["read"] = {"path": item["path"]}
+            else:
+                owner = deps.read.okf_source(item["path"]) if item["type"] == "attachment" else None
+                item["read"] = _mail_read_args(item["mail_id"], owner[1] if owner else None)
         payload: dict[str, object] = dict(total=total, results=results)
         if not total:
-            payload["note"] = "맞는 이름이 없습니다. 찾는 글 앞뒤에 *를 붙여 보세요"
+            payload["note"] = (
+                "맞는 경로가 없습니다. 경로 패턴을 확인하세요"
+                if is_path_pattern(pattern)
+                else "맞는 이름이 없습니다. 앞뒤에 *를 붙여 보세요. 본문 낱말은 grep으로 찾으세요"
+            )
         return payload
 
     def run_grep(args: dict[str, Any]) -> dict[str, object]:
-        path_matches = glob_matcher(_path_pattern(args))
+        path_pattern = _path_pattern(args)
+        relative = PurePosixPath(path_pattern)
+        is_thread = len(relative.parts) == 2 and relative.parts[0].casefold() == "threads"
+        thread_match = THREAD_DOCUMENT.fullmatch(relative.name) if is_thread else None
+        tid = None
+        if thread_match:
+            tid = int(thread_match[1])
+            if not 1 <= tid < 2**63:
+                raise _ArgumentError("path의 스레드 번호가 범위를 벗어났습니다")
+            path_pattern = "*"
+        elif not any(char in path_pattern for char in "*?") and not path_pattern.casefold().endswith(".md"):
+            path_pattern = path_pattern.rstrip("/") + "/*"
+        path_matches = glob_matcher(path_pattern)
         scope = args.get("in", "all")
         ids = args.get("mail_ids")
-        if scope not in ("body", "attachments", "all") or (
-            ids is not None
-            and (
-                not isinstance(ids, list)
-                or len(ids) > 20
-                or any(type(mid) is not int or not 1 <= mid < 2**63 for mid in ids)
-            )
+        if scope not in ("body", "attachments", "all"):
+            raise _ArgumentError("in은 body·attachments·all 중 하나여야 합니다")
+        if ids is not None and (
+            not isinstance(ids, list)
+            or len(ids) > 20
+            or any(type(mid) is not int or not 1 <= mid < 2**63 for mid in ids)
         ):
-            raise ValueError("invalid_argument")
+            raise _ArgumentError("mail_ids는 양의 정수 메일 번호를 최대 20개 담는 목록이어야 합니다")
         query = MailQuery(
             date_from=args.get("date_from"), date_to=args.get("date_to"), sender=args.get("sender")
         )
-        for day in (query.date_from, query.date_to):
-            if day is not None and date.fromisoformat(day).isoformat() != day:
-                raise ValueError("invalid_argument")
+        for key, day in (("date_from", query.date_from), ("date_to", query.date_to)):
+            if day is not None:
+                try:
+                    if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+                        raise ValueError
+                except ValueError:
+                    raise _ArgumentError(f"{key}는 YYYY-MM-DD 형식의 날짜여야 합니다") from None
+        if query.date_to == date.max.isoformat():
+            raise _ArgumentError("date_to는 9999-12-31보다 앞선 날짜여야 합니다")
         if query.sender is not None and (not isinstance(query.sender, str) or len(query.sender) > 2000):
-            raise ValueError("invalid_argument")
+            raise _ArgumentError("sender는 2,000자 이하의 보낸 사람 이름 또는 주소여야 합니다")
         if (query.date_from or "") > (query.date_to or "9999-12-31"):
-            raise ValueError("invalid_argument")
+            raise _ArgumentError("date_from은 date_to보다 앞서거나 같아야 합니다")
+        for key in ("before", "after", "context", "max_count"):
+            if key in args and (type(args[key]) is not int or args[key] < 0):
+                raise _ArgumentError(f"{key}는 0 이상의 정수여야 합니다")
         only_files = args.get("files_with_matches") is True
         try:
             options = options_from_args(args)
             options.compile()
         except GrepError as exc:
-            return {"error": str(exc)}
+            return _tool_error("grep", str(exc))
         if only_files:
             options = replace(options, count=True, only_matching=False)
         deadline = time.monotonic() + min(GREP_SECONDS, budget.time_left())
@@ -322,7 +377,7 @@ def explore(
             return safe_okf_path(path) is not None and path_matches(path)
 
         try:
-            for target in deps.read.grep_targets(query, ids, scope, okf_path_matches=accepts):
+            for target in deps.read.grep_targets(query, ids, scope, okf_path_matches=accepts, thread_id=tid):
                 remaining = check_time()
                 path = target.okf_path
                 if path is None:
@@ -335,7 +390,7 @@ def explore(
             stopped = True
         except GrepError as exc:
             if time.monotonic() < deadline:
-                return {"error": str(exc)}
+                return _tool_error("grep", str(exc))
             stopped = True
 
         results: list[dict[str, object]] = []
@@ -364,6 +419,8 @@ def explore(
             )
             if target.blob_hash is not None:
                 item["blob_hash"] = target.blob_hash
+            is_name = target.part == "file_name"
+            read_args = _mail_read_args(target.row.mail_id, None if is_name else target.blob_hash)
             if options.count:
                 remaining_blocks -= 1
             elif options.only_matching:
@@ -376,7 +433,14 @@ def explore(
                     truncated |= len(value) < len(text)
                     remaining_chars -= len(value)
                     remaining_blocks -= 1
-                    matches.append(dict(line=line, text=value))
+                    matches.append(
+                        dict(
+                            mail_id=target.row.mail_id,
+                            line=line,
+                            text=value,
+                            read=read_args if is_name else dict(read_args, start_line=line),
+                        )
+                    )
                 item["matches"] = matches
                 if not matches:
                     continue
@@ -396,7 +460,7 @@ def explore(
                     remaining_blocks -= 1
                     passage = (
                         {"text": text}
-                        if target.part == "file_name"
+                        if is_name
                         else source(
                             Candidate(
                                 target.row,
@@ -409,13 +473,19 @@ def explore(
                             header,
                         )
                     )
+                    position = {"start_line": block.line}
+                    if block.lo != block.line_offset:
+                        # 긴 줄에서 잘라 낸 구간은 그 위치부터 열어야 같은 글이 보인다.
+                        position = {"offset": block.lo}
                     blocks.append(
                         dict(
                             **passage,
                             path=path,
+                            mail_id=target.row.mail_id,
                             line=block.line,
                             offset=block.lo,
                             matched_lines=list(block.matched_lines),
+                            read=read_args if is_name else dict(read_args, **position),
                         )
                     )
                 item["blocks"] = blocks
@@ -427,7 +497,7 @@ def explore(
         elif truncated:
             note = f"맞은 문서 {len(per_path)}개 중 {len(shown_paths)}개를 표시했습니다. path·날짜로 좁히세요"
         else:
-            note = "더 읽으려면 read의 start_line이나 offset으로 이어 읽으세요"
+            note = "덩어리의 read 인자로 주변을 읽으세요"
         if stopped:
             note += f" 최신 {len(seen)}통까지만 찾았습니다. path·날짜·보낸 사람으로 좁히세요"
         return dict(total=sum(per_path.values()), results=results, note=note)
@@ -436,78 +506,111 @@ def explore(
         index = okf_link(path, "index.md")
         if index != path and safe_okf_path(index) and deps.read.okf_read(index) is not None:
             note = f"같은 폴더의 {index}를 읽어 보세요"
+            example = f"read({json.dumps({'path': index}, ensure_ascii=False)})"
         else:
             note = "glob으로 맞는 제목을 찾아 보세요"
-        return {"error": "문서를 읽을 수 없습니다", "note": note}
+            example = _EXAMPLES["glob"]
+        return {**_tool_error("read", "path에 해당하는 문서를 읽을 수 없습니다", example), "note": note}
 
     def run_read(args: dict[str, Any]) -> dict[str, object]:
-        if "path" in args:
+        nonlocal last_next_read
+        if "mail_id" not in args and "path" not in args:
+            error = _tool_error("read", "path나 mail_id가 필요합니다")
+            if last_next_read is not None:
+                error["next_read"] = last_next_read
+            return error
+        digest = args.get("blob_hash")
+        if digest is not None and (not isinstance(digest, str) or not digest):
+            raise _ArgumentError("blob_hash는 메일의 첨부 목록에 나온 해시 문자열이어야 합니다")
+        requested_path = None
+        if "mail_id" in args:
+            mid = _integer(args, "mail_id")
+        else:
             value = args["path"]
-            if not isinstance(value, str) or "mail_id" in args or "blob_hash" in args:
-                raise ValueError("invalid_argument")
-            path = safe_okf_path(value)
-            if path is None:
-                return {"error": "문서를 읽을 수 없습니다", "note": "glob으로 맞는 제목을 찾아 보세요"}
-            if path.casefold().startswith("mails/") and MAIL_DOCUMENT.fullmatch(PurePosixPath(path).name):
-                owner = deps.read.okf_source(path)
-                if owner is None:
-                    return missing_path(path)
-                mid, digest = owner
-            else:
-                navigation = deps.read.okf_read(path)
+            requested_path = safe_okf_path(value) if isinstance(value, str) else None
+            if requested_path is None:
+                return _tool_error(
+                    "read", "원본 층의 OKF Markdown path만 읽을 수 있습니다", 'read({"path": "index.md"})'
+                )
+            document = mail_document(requested_path)
+            if document is None:
+                if digest is not None:
+                    raise _ArgumentError("blob_hash에는 mail_id나 메일 문서 path가 필요합니다")
+                navigation = deps.read.okf_read(requested_path)
                 if navigation is None:
-                    return missing_path(path)
+                    return missing_path(requested_path)
+                last_next_read = None
                 return dict(
-                    navigation=_okf_links(path, navigation),
+                    navigation=_okf_links(requested_path, navigation),
                     note="길 찾기 자료. 메일 또는 첨부 글을 읽어 원문 근거를 찾으세요",
                 )
-        else:
-            mid, digest = _integer(args, "mail_id"), args.get("blob_hash")
+            mid, number = document
+            if number is not None and digest is None:
+                owner = deps.read.okf_source(requested_path)
+                if owner is None:
+                    return missing_path(requested_path)
+                mid, digest = owner
 
         mail = deps.read.mail_text(mid)
         if mail is None:
-            return {"error": "메일을 읽을 수 없습니다", "note": "glob으로 맞는 제목을 찾아 보세요"}
+            if requested_path is not None:
+                return missing_path(requested_path)
+            return {
+                **_tool_error("read", "mail_id에 해당하는 메일을 읽을 수 없습니다", _EXAMPLES["glob"]),
+                "note": "glob으로 맞는 제목을 찾아 보세요",
+            }
         header = row_header(mail.row)
         thread = thread_path(mail.row.thread_id)
         ref = None
         if digest is None:
             text = mail.body
         else:
-            ref = (
-                next((f for f in mail.files if f.blob_hash == digest), None)
-                if isinstance(digest, str)
-                else None
-            )
-            file_text = deps.read.file_text(mid, digest) if ref and isinstance(digest, str) else None
+            ref = next((f for f in mail.files if f.blob_hash == digest), None)
+            file_text = deps.read.file_text(mid, digest) if ref else None
             if ref is None or file_text is None:
-                return {"error": "파일을 읽을 수 없습니다"}
+                reason = (
+                    "이 메일에 해당 blob_hash가 없어 파일을 읽을 수 없습니다"
+                    if ref is None
+                    else "첨부에 읽을 수 있는 글이 없습니다"
+                )
+                return _tool_error("read", reason, f'read({{"mail_id": {mid}}})로 첨부 목록 확인')
             text = file_text
-        if "start_line" in args and "offset" in args:
-            return {"error": "start_line과 offset 중 하나만 쓴다"}
-        offset = _integer(args, "offset", 0)
+        read_args = _mail_read_args(mid, digest)
         if "start_line" in args:
             begin = line_start(text, _integer(args, "start_line"))
             if begin is None:
-                return {"error": "그런 줄이 없습니다"}
+                return _tool_error(
+                    "read", "start_line에 해당하는 줄이 없습니다", f"read({json.dumps(read_args)})"
+                )
             offset = begin
+        else:
+            offset = _integer(args, "offset", 0)
+        path = deps.read.okf_mail_path(mid, digest)
 
         def page(start: int, end: int, candidate: Candidate) -> dict[str, object]:
             stop = min(start + PAGE_CHARS, end)
             more = stop < end
-            return dict(
+            page_result = dict(
                 **source(replace(candidate, text=text[start:stop]), header),
+                mail_id=mid,
                 line=line_at(text, start),
                 next_offset=stop if more else None,
                 next_line=line_at(text, stop) if more else None,
             )
+            if more:
+                page_result["next_read"] = dict(read_args, offset=stop)
+            return page_result
 
         if ref is None:
             candidate = Candidate(mail.row, "mail", "mail_body", None, None, "")
             new_end = len(mail.new_body.rstrip()) if mail.new_body is not None else len(text)
             in_body = offset < new_end
             result = page(offset, new_end if in_body else len(text), candidate)
+            last_next_read = result.get("next_read")
             if in_body and offset == 0 and mail.new_body is not None:
-                result["quote"] = page(new_end + 2, len(text), candidate)
+                quote = page(new_end + 2, len(text), candidate)
+                result["quote"] = quote
+                last_next_read = last_next_read or quote.get("next_read")
             files = []
             for file_ref in mail.files:
                 file = asdict(file_ref)
@@ -517,7 +620,14 @@ def explore(
                     if version.number not in numbers:
                         numbers.append(version.number)
                 files.append(file)
-            return dict(**result, header=header, thread_path=thread, recipients=mail.recipients, files=files)
+            return dict(
+                **result,
+                path=path,
+                header=header,
+                thread_path=thread,
+                recipients=mail.recipients,
+                files=files,
+            )
 
         candidate = Candidate(
             mail.row,
@@ -531,23 +641,24 @@ def explore(
         if ref.kind == "attachment":
             header.update(file_header(ref.name, version))
         result = page(offset, len(text), candidate)
+        last_next_read = result.get("next_read")
         if version is not None:
             if version.number not in numbers:
                 numbers.append(version.number)
             result.update(version_note=version.note(), version_evidence=version.number)
-        return dict(**result, header=header, thread_path=thread)
+        return dict(**result, path=path, header=header, thread_path=thread)
 
     def execute(call: ToolCall) -> dict[str, object]:
         spec = next((spec for spec in READER_TOOLS if spec.name == call.name), None)
-        if spec is not None and call.args.keys() - spec.parameters["properties"].keys():
-            raise ValueError("invalid_argument")
+        if spec is not None and (unknown := call.args.keys() - spec.parameters["properties"].keys()):
+            raise _ArgumentError(f"지원하지 않는 인자입니다 ({', '.join(sorted(unknown))[:80]})")
         if call.name == "glob":
             return run_glob(call.args)
         if call.name == "grep":
             return run_grep(call.args)
         if call.name == "read":
             return run_read(call.args)
-        return {"error": "사용할 수 없는 읽기 도구입니다"}
+        return _tool_error("read", "읽기·탐색에서 쓸 수 있는 도구는 glob·grep·read·report입니다")
 
     def agent(state: _State) -> dict[str, Any]:
         check_cancel()
@@ -636,8 +747,8 @@ def explore(
             current_tool, first = call.name, len(sources) + 1
             try:
                 payload = execute(call)
-            except (ValueError, TypeError, OverflowError):
-                payload = {"error": "읽기 인자가 올바르지 않습니다"}
+            except _ArgumentError as exc:
+                payload = _tool_error(call.name, str(exc))
             trace["tools"].append(_trace_call(call, payload, list(range(first, len(sources) + 1))))
             check_cancel()
             messages.append(
@@ -664,7 +775,9 @@ def explore(
         path = deps.read.okf_mail_path(row.mail_id)
         if path is not None:
             sender = row.sender_name or row.sender_address or ""
-            starts.append(f"{path} · {row.subject[:300]} · {row.date or ''} · {sender[:254]}")
+            starts.append(
+                f"{path} · {row.subject[:300]} · {row.date or ''} · {sender[:254]} · mail_id={row.mail_id}"
+            )
     hint = (
         "\n".join(["시작 메일 (" + DATA_BANNER + ")", *starts])
         if starts

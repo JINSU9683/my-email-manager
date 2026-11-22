@@ -221,6 +221,7 @@ def test_grep_returns_quotable_blocks_with_lines_and_offsets():
     assert body["target"] == "본문" and body["total"] == 1
     (block,) = body["blocks"]
     assert block["path"] == "mails/2026-11/m-000002.md"
+    assert block["mail_id"] == 2 and block["read"] == {"mail_id": 2, "start_line": 401}
     assert block["source"] == 1 and block["line"] == 401 and block["matched_lines"] == [401]
     assert LONG[block["offset"] :].startswith(block["text"])
     assert block["text"] == "펄스 지속 시간은 180 ms로 설정했다.\n주파수는 20 kHz."
@@ -238,7 +239,9 @@ def test_grep_count_only_matching_and_no_match():
     explore(deps, mail_id=1)
     counted, only, missing = _results(deps)
     assert counted["results"][0]["total"] == 400 and "blocks" not in counted["results"][0]
-    assert only["results"][0]["matches"] == [{"line": 402, "text": "20 kHz"}]
+    assert only["results"][0]["matches"] == [
+        {"mail_id": 1, "line": 402, "text": "20 kHz", "read": {"mail_id": 1, "start_line": 402}}
+    ]
     assert missing["results"] == [] and missing["note"] == "맞은 줄이 없습니다"
 
 
@@ -278,6 +281,63 @@ def test_grep_in_file_and_all_targets():
         "hash",
         7,
     )
+
+
+@pytest.mark.parametrize("kind", ["attachment", "image"])
+def test_grep_read_args_open_the_same_file_lines(kind):
+    def follow_grep(messages):
+        payload = json.loads(messages[-1].text.split("\n", 1)[1])
+        (result,) = payload["results"]
+        (block,) = result["blocks"]
+        assert block["mail_id"] == 1
+        assert block["read"] == {"mail_id": 1, "blob_hash": "h", "start_line": 400}
+        return tool("read", **block["read"])
+
+    deps = setup(
+        tool("grep", pattern="180 ms", before=1, fixed_strings=True),
+        follow_grep,
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], files=(FileRef("h", 7, "자료", kind, True, None),))
+    deps.read.files[(1, "h")] = LONG
+    explore(deps)
+    found, page = _results(deps)
+    assert page["line"] == 400
+    assert page["text"].startswith(found["results"][0]["blocks"][0]["text"])
+
+
+def test_grep_read_args_reach_match_deep_inside_a_long_line():
+    def follow_grep(messages):
+        payload = json.loads(messages[-1].text.split("\n", 1)[1])
+        return tool("read", **payload["results"][0]["blocks"][0]["read"])
+
+    deps = setup(
+        tool("grep", pattern="180 ms", fixed_strings=True),
+        follow_grep,
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body="머리말\n" + "가" * 6500 + "180 ms")
+    explore(deps)
+    found, page = _results(deps)
+    (block,) = found["results"][0]["blocks"]
+    assert page["line"] == block["line"] == 2
+    assert page["text"].startswith(block["text"]) and "180 ms" in page["text"]
+
+
+def test_grep_limits_thread_and_literal_folder_to_matching_mails():
+    deps = setup(
+        tool("grep", pattern="검수", path="threads/t-000001.md"),
+        tool("grep", pattern="검수", path="threads/t-000001.md", mail_ids=[2, 3]),
+        tool("grep", pattern="검수", path="mails/2026-11"),
+        tool("report", quotes=[], note=""),
+    )
+    deps.read.mails[2] = MailText(replace(row(2), date="2026-10-02Z"), (), BODY, ())
+    deps.read.mails[3] = MailText(replace(row(3), thread_id=2), (), BODY, ())
+    explore(deps)
+    thread, intersection, folder = _results(deps)
+    assert [r["mail_id"] for r in thread["results"]] == [1, 2]
+    assert [r["mail_id"] for r in intersection["results"]] == [2]
+    assert [r["mail_id"] for r in folder["results"]] == [3, 1]
 
 
 def test_grep_caps_blocks_across_documents():
@@ -329,9 +389,10 @@ def test_read_reads_body_by_line_or_offset():
     deps = setup(
         tool("read", mail_id=1, start_line=402),
         tool("read", mail_id=1, offset=6),
-        tool("read", mail_id=1, start_line=1, offset=0),
+        tool("read", mail_id=1, start_line=402, offset=0),
         tool("read", mail_id=1, start_line=9999),
         tool("report", quotes=[], note=""),
+        input_chars=35000,
     )
     body = LONG * 3  # 두 쪽이 넘는 본문
     deps.read.mails[1] = replace(deps.read.mails[1], body=body)
@@ -341,7 +402,9 @@ def test_read_reads_body_by_line_or_offset():
     assert by_line["files"] == [] and by_line["next_offset"] == body.index("주파수는") + 6000
     assert by_offset["text"].startswith(body[6:20]) and by_offset["line"] == 2
     assert by_offset["next_offset"] == 6006 and by_offset["next_line"] == body[:6006].count(chr(10)) + 1
-    assert "하나만" in both["error"] and "없습니다" in missing["error"]
+    assert both["text"] == by_line["text"]
+    assert "없습니다" in missing["error"] and '{"mail_id": 1}' in missing["error"]
+    assert "default" not in deps.llm.calls[0][2][2].parameters["properties"]["offset"]
 
 
 def test_read_pages_new_body_and_quotes_on_shared_grep_coordinates():
@@ -361,6 +424,40 @@ def test_read_pages_new_body_and_quotes_on_shared_grep_coordinates():
     assert first["quote"]["text"] == by_line["text"] == quoted[:6000]
     assert first["quote"]["next_offset"] == by_line["next_offset"] == len(new_body) + 6002
     assert first["quote"]["line"] == by_line["line"] == 3
+    assert first["next_read"] == {"mail_id": 1, "offset": 6000}
+    assert (
+        first["quote"]["next_read"] == by_line["next_read"] == {"mail_id": 1, "offset": len(new_body) + 6002}
+    )
+
+
+def test_read_offset_past_the_end_returns_empty_page():
+    deps = setup(tool("read", mail_id=1, offset=len(BODY) + 1), tool("report", quotes=[], note=""))
+    explore(deps)
+    (page,) = _results(deps)
+    assert page["text"] == "" and "next_read" not in page
+
+
+def test_empty_read_only_suggests_latest_continuation():
+    deps = setup(
+        tool("read"),
+        tool("read", mail_id=1, blob_hash="h"),
+        tool("read"),
+        tool("read", mail_id=1, blob_hash="h", offset=6000),
+        tool("read"),
+        tool("report", quotes=[], note=""),
+        input_chars=35000,
+    )
+    deps.read.mails[1] = replace(
+        deps.read.mails[1], files=(FileRef("h", 7, "일정.docx", "attachment", True, None),)
+    )
+    deps.read.files[(1, "h")] = "가" * 6000 + "마지막 쪽"
+    trace = explore(deps).trace["tools"]
+    before, first, suggested, last, exhausted = _results(deps)
+    assert "path나 mail_id가 필요합니다" in before["error"]
+    assert "next_read" not in before and "next_read" not in exhausted
+    assert suggested["next_read"] == first["next_read"] == {"mail_id": 1, "blob_hash": "h", "offset": 6000}
+    assert last["text"] == "마지막 쪽"
+    assert all(trace[i]["error"] and not trace[i]["sources"] for i in (0, 2, 4))
 
 
 def test_trace_records_tools_sources_and_reported_tool():
@@ -447,7 +544,9 @@ def test_glob_groups_recent_matches_and_filters_path_and_type():
     assert grouped["total"] == 3 and not result.evidence
     latest, group = grouped["results"]
     assert latest["mail_id"] == 3
+    assert latest["read"] == {"mail_id": 3}
     assert group["path"] == thread and group["matched_mails"] == 2
+    assert group["read"] == {"path": thread}
     assert group["last_mail_path"] == "mails/2026-10/m-000002.md"
     assert narrowed["results"][0]["type"] == "attachment"
     assert result.trace["tools"][0]["tool"] == "glob" and result.trace["tools"][0]["hits"] == 3
@@ -457,7 +556,7 @@ def test_glob_no_results_and_newest_fifty():
     deps = setup(tool("glob", pattern="배선"), tool("report", quotes=[], note=""))
     explore(deps)
     (empty,) = _results(deps)
-    assert empty["total"] == 0 and "*" in empty["note"]
+    assert empty["total"] == 0 and "*" in empty["note"] and "본문 낱말은 grep" in empty["note"]
     ordered = [
         OkfName(f"mails/2026-11/m-{mid:06}.md", "mail", "배선", "2026-11-01", mid) for mid in range(1, 53)
     ]
@@ -469,9 +568,10 @@ def test_read_mail_and_attachment_paths_use_db_text():
     path = "mails/2026-11/m-000001.md"
     attachment = "mails/2026-11/m-000001.a1.md"
     deps = setup(
-        tool("read", path=path),
-        tool("read", path=attachment),
-        tool("read", mail_id=1),
+        tool("read", path=path.replace("2026-11", "2026-01")),
+        tool("read", path=attachment.replace("2026-11", "2026-01")),
+        tool("read", path="threads/t-000001.md", mail_id=1),
+        tool("read", path=path.replace("2026-11", "2026-01"), blob_hash="h"),
         tool("report", quotes=[{"source": 2, "quote": "첨부 본문을 확인했습니다."}], note=""),
     )
     deps.read.docs.update({path: "Markdown 본문", attachment: "Markdown 첨부"})
@@ -481,10 +581,56 @@ def test_read_mail_and_attachment_paths_use_db_text():
     deps.read.files[(1, "h")] = "첨부 본문을 확인했습니다."
     ledger = Ledger()
     result = explore(deps, ledger)
-    by_path, file, by_id = _results(deps)
+    by_path, file, by_id, by_hash = _results(deps)
     assert by_path["text"] == by_id["text"] == BODY
+    assert by_path["path"] == by_id["path"] == path
     assert by_path["thread_path"] == "threads/t-000001.md"
     assert file["text"] == "첨부 본문을 확인했습니다." and ledger.get(result.evidence[0]).attachment_id == 7
+    assert by_hash["text"] == file["text"] and by_hash["path"] == file["path"] == attachment
+
+
+@pytest.mark.parametrize("pattern", ["m-000001*", "mails/2026-11/*.a?.md", "*.a1.md"])
+def test_glob_path_patterns_offer_attachment_read(pattern):
+    path = "mails/2026-11/m-000001.a1.md"
+    deps = setup(tool("glob", pattern=pattern), tool("report", quotes=[], note=""))
+    deps.read.names = [OkfName(path, "attachment", "일정.docx", "2026-11-01", 1)]
+    deps.read.docs[path] = "첨부 문서"
+    deps.read.mails[1] = replace(
+        deps.read.mails[1], files=(FileRef("h", 7, "일정.docx", "attachment", True, None),)
+    )
+    explore(deps)
+    (result,) = _results(deps)[0]["results"]
+    assert result["path"] == path and result["mail_id"] == 1
+    assert result["read"] == {"mail_id": 1, "blob_hash": "h"}
+
+
+def test_glob_accepts_thread_filename_pattern():
+    path = "threads/t-000001.md"
+    deps = setup(tool("glob", pattern="t-0000*"), tool("report", quotes=[], note=""))
+    deps.read.names = [OkfName(path, "thread", "일정 논의", "2026-11-01")]
+    explore(deps)
+    (result,) = _results(deps)[0]["results"]
+    assert result["read"] == {"path": path} and "mail_id" in result
+
+
+@pytest.mark.parametrize(
+    "name,args,field",
+    [
+        ("read", {"mail_id": "1"}, "mail_id"),
+        ("read", {"mail_id": 1, "blob_hash": 9}, "blob_hash"),
+        ("read", {"path": "index.md", "blob_hash": "h"}, "blob_hash"),
+        ("read", {"mail_id": 1, "start_line": 0}, "start_line"),
+        ("glob", {"pattern": "*", "type": "image"}, "type"),
+        ("grep", {"pattern": "검수", "date_from": "2026-13-01"}, "date_from"),
+        ("grep", {"pattern": "검수", "folder": "mails"}, "folder"),
+    ],
+)
+def test_tool_errors_identify_argument_and_show_example(name, args, field):
+    deps = setup(tool(name, **args), tool("report", quotes=[], note=""))
+    trace = explore(deps).trace["tools"]
+    (result,) = _results(deps)
+    assert field in result["error"] and f"{name}(" in result["error"]
+    assert trace == [{"tool": name, "args": args, "sources": [], "error": True}]
 
 
 def test_missing_path_and_mail_offer_navigation():

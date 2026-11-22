@@ -12,6 +12,7 @@ from typing import Any
 
 MAIL_DOCUMENT = re.compile(r"m-(\d+)(?:\.a([1-9]\d*))?\.md", re.ASCII)
 THREAD_DOCUMENT = re.compile(r"t-(\d+)\.md", re.ASCII)
+_PATH_PATTERN = re.compile(r"/|[mt]-[0-9]|\.md", re.IGNORECASE)
 
 
 def safe_okf_path(path: str) -> str | None:
@@ -35,6 +36,22 @@ def safe_okf_path(path: str) -> str | None:
 
 def thread_path(thread_id: int | None) -> str | None:
     return f"threads/t-{thread_id:06d}.md" if thread_id is not None else None
+
+
+def mail_document(path: str) -> tuple[int, int | None] | None:
+    """검증한 OKF 경로의 파일 이름에서 메일 번호와 첨부 순서를 읽는다."""
+    relative = PurePosixPath(path)
+    if not relative.parts or relative.parts[0].casefold() != "mails":
+        return None
+    match = MAIL_DOCUMENT.fullmatch(relative.name)
+    if match is None:
+        return None
+    mid = int(match[1])
+    return (mid, int(match[2]) if match[2] else None) if 1 <= mid < 2**63 else None
+
+
+def is_path_pattern(pattern: str) -> bool:
+    return _PATH_PATTERN.search(pattern.replace("\\", "/")) is not None
 
 
 def okf_link(path: str, target: str) -> str:
@@ -64,14 +81,23 @@ class OkfName:
 def find_names(
     names: Iterable[OkfName], pattern: str, *, path: str = "*", kind: str = "all"
 ) -> tuple[int, list[dict[str, Any]]]:
-    title_matches = glob_matcher(pattern)
+    by_path = is_path_pattern(pattern)
+    if by_path:
+        pattern = pattern.replace("\\", "/")
+    matches = glob_matcher(pattern)
     path_matches = glob_matcher(path.replace("\\", "/"))
     documents = {doc.path: doc for doc in names if safe_okf_path(doc.path)}
+
+    def value(doc: OkfName) -> str:
+        if not by_path:
+            return doc.title
+        return doc.path if "/" in pattern else PurePosixPath(doc.path).name
+
     matched = sorted(
         (
             doc
             for doc in documents.values()
-            if (kind == "all" or doc.type == kind) and path_matches(doc.path) and title_matches(doc.title)
+            if (kind == "all" or doc.type == kind) and path_matches(doc.path) and matches(value(doc))
         ),
         key=lambda doc: (doc.date or "", doc.mail_id or 0, doc.path),
         reverse=True,
