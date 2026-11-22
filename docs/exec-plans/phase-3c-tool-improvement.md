@@ -46,10 +46,10 @@ last_updated: 2026-11-22
 
 설계: `agent-qa-design.md` 읽기·탐색 절 "직접 탐색(DCI, P3 개선 3차 T3)". 브랜치 `p3c-dci`(T2a `e56fcf7`에서 시작), 구현은 codex 워커.
 
-- [ ] 용어집: 읽기·탐색, 직접 탐색, 이름 찾기.
-- [ ] 이름 목록 포트(OKF 문서 머리 `title`·종류·날짜·메일 번호·스레드, 막힌 경로·제외 메일 빼기, 수정 시각 캐시).
-- [ ] 도구 `glob`·`grep`(메인 엔진 재사용)·`read`·`report`로 바꾸기, 첫 메시지, 프롬프트 `qa_reader.md`, 메인 `explore`의 `mail_ids` 선택 인자.
-- [ ] 시험(가짜 모델), lint·type·import 규칙.
+- [x] 용어집: 읽기·탐색, 직접 탐색, 이름 찾기.
+- [x] 이름 목록 포트(OKF 문서 머리 `title`·종류·날짜·메일 번호·스레드, 막힌 경로·제외 메일 빼기, 수정 시각 캐시).
+- [x] 도구 `glob`·`grep`(메인 엔진 재사용)·`read`·`report`로 바꾸기, 첫 메시지, 프롬프트 `qa_reader.md`, 메인 `explore`의 `mail_ids` 선택 인자.
+- [x] 시험(가짜 모델), lint·type·import 규칙.
 - [ ] 측정: T2 묶음이 끝난 뒤 개발 세트 → 검증 세트(`config-nemo-t1`). 진단 스크립트(`t0_analyze.py`)의 도구 이름 갱신.
 
 ## 진행 기록
