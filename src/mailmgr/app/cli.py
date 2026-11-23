@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 SEARCH_WARMUP_WAIT_S = 120
 _MAX_ENDPOINT_LANES = 16
 _ENDPOINT_LANE_COUNTS = frozenset(str(count) for count in range(1, _MAX_ENDPOINT_LANES + 1))
+_BENCH_ALIASES = {"bench-reader": "bench-explore", "bench-evidence": "bench-semantic-search"}
 _QA_ENDPOINTS_HELP = (
     f'평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~{_MAX_ENDPOINT_LANES} 지정(예: "nvidia:9")'
 )
@@ -101,13 +102,15 @@ def main(argv: list[str] | None = None) -> None:
         "--endpoints",
         help=_QA_ENDPOINTS_HELP,
     )
-    bench_reader = qa.add_parser("bench-reader", help="읽기·탐색이 보고한 근거의 품질 측정")
-    bench_evidence = qa.add_parser("bench-evidence", help="근거 찾기의 검색·채점·등록 단계 측정")
-    for bench in (bench_reader, bench_evidence):
+    bench_explore = qa.add_parser("bench-explore", help="읽기·탐색이 보고한 근거의 품질 측정")
+    bench_semantic_search = qa.add_parser(
+        "bench-semantic-search", help="근거 찾기의 검색·채점·등록 단계 측정"
+    )
+    for bench in (bench_explore, bench_semantic_search):
         bench.add_argument("--data-dir", type=Path, help="데이터 폴더")
         bench.add_argument("--qa-file", type=Path, action="append", help="QA 문항 JSON 파일(탐색 시 필수)")
         bench.add_argument("--select", type=Path, help="한 줄에 문항 번호 하나를 적은 목록")
-        if bench is bench_reader:
+        if bench is bench_explore:
             bench.add_argument("--mode", choices=["bare", "hint"], help="시작 메일 제공 방식(탐색 시 필수)")
         else:
             bench.add_argument(
@@ -127,9 +130,10 @@ def main(argv: list[str] | None = None) -> None:
             action="append",
             help="탐색 없이 다시 채점할 JSONL 보고서(여러 번 지정 가능)",
         )
-        if bench is bench_reader:
+        if bench is bench_explore:
             bench.add_argument(
                 "--reader-steps",
+                dest="explore_steps",
                 type=int,
                 help="읽기·탐색 호출 상한(1~50, 기본은 그 판의 값). 판 사이 상한을 맞출 때",
             )
@@ -184,14 +188,18 @@ def main(argv: list[str] | None = None) -> None:
         subjects,
         images,
         evaluate,
-        bench_reader,
-        bench_evidence,
+        bench_explore,
+        bench_semantic_search,
     ):
         command_parser.add_argument("--config-dir", type=Path, help="설정 폴더")
     # 공통 옵션은 명령 앞뒤와 하위 명령 뒤에서 모두 받는다.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config-dir", type=Path, help="설정 폴더")
     common_args, remaining = common.parse_known_args(sys.argv[1:] if argv is None else argv)
+    legacy_bench = None
+    if len(remaining) >= 2 and remaining[0] == "qa" and remaining[1] in _BENCH_ALIASES:
+        legacy_bench = remaining[1]
+        remaining[1] = _BENCH_ALIASES[legacy_bench]
     args = parser.parse_args(remaining)
     if common_args.config_dir:
         os.environ["MAILMGR_CONFIG_DIR"] = str(common_args.config_dir.resolve())
@@ -203,16 +211,18 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "qa":
-        benches = {"bench-reader": bench_reader, "bench-evidence": bench_evidence}
+        benches = {"bench-explore": bench_explore, "bench-semantic-search": bench_semantic_search}
         bench_parser = benches.get(args.qa_cmd)
         if bench_parser is not None and not args.rejudge:
             required = [("--qa-file", args.qa_file)]
-            if args.qa_cmd == "bench-reader":
+            if args.qa_cmd == "bench-explore":
                 required.append(("--mode", args.mode))
             required.append(("--report", args.report))
             missing = [option for option, value in required if value is None]
             if missing:
                 bench_parser.error(f"탐색하려면 {', '.join(missing)} 옵션을 지정하세요")
+        if legacy_bench is not None:
+            print(f"mailmgr qa {legacy_bench} 대신 mailmgr qa {args.qa_cmd}를 쓰세요.", file=sys.stderr)
         code = _qa_bench(args) if bench_parser is not None else _qa_eval(args)
         if code:
             sys.exit(code)
@@ -731,7 +741,7 @@ def _format_bench_metric(value: Any, fmt: str) -> str:
     return f"{value:{fmt}}"
 
 
-def _print_reader_bench(result: dict[str, Any]) -> None:
+def _print_explore_bench(result: dict[str, Any]) -> None:
     print(
         " · ".join(
             f"{label} {_format_bench_metric(result[key], '.1%')}"
@@ -782,7 +792,7 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
         print(f"유형 {kind} · 근거 충분 {_format_bench_metric(group['sufficient_rate'], '.1%')}")
 
 
-def _print_evidence_bench(result: dict[str, Any]) -> None:
+def _print_semantic_search_bench(result: dict[str, Any]) -> None:
     rates = (
         ("sufficient_rate", "근거 충분"),
         ("sufficient_or_partial_rate", "충분 또는 일부"),
@@ -852,8 +862,8 @@ def _qa_rejudge_bench(
     rejudge: Callable[..., tuple[Path, dict[str, Any]]],
     print_summary: Callable[[dict[str, Any]], None],
 ) -> int:
-    from mailmgr.app.qa import build_reader_judge
-    from mailmgr.features.qa import evaluation, reader_bench
+    from mailmgr.app.qa import build_bench_judge
+    from mailmgr.features.qa import evaluation, explore_bench
 
     originals = {report.resolve() for report in args.rejudge}
     outputs = [evaluation.rejudge_path(report, args.judge) for report in args.rejudge]
@@ -867,7 +877,7 @@ def _qa_rejudge_bench(
     endpoints: tuple[str, ...] = ()
     if args.endpoints is not None:
         endpoints = _qa_selected_endpoints(args.endpoints, {ep.name: ep for ep in list_endpoints(config)})
-    judge = build_reader_judge(data_dir, config, mode=args.judge, endpoints=endpoints)
+    judge = build_bench_judge(data_dir, config, mode=args.judge, endpoints=endpoints)
     results = []
     for report in args.rejudge:
         out, result = rejudge(report, judge)
@@ -875,7 +885,7 @@ def _qa_rejudge_bench(
         print(f"다시 채점: {out}")
         print_summary(result)
     if len(results) > 1:
-        combined = reader_bench.aggregate(results)
+        combined = explore_bench.aggregate(results)
         _write_qa_repeat_summary(outputs[0], combined)
         print(f"{len(results)}회 평균")
         print_summary(combined)
@@ -887,25 +897,25 @@ def _qa_bench(args: argparse.Namespace) -> int:
     from functools import partial
 
     from mailmgr.app.assembly import open_store
-    from mailmgr.app.qa import build_reader_judge, build_runner, release_qa_models
+    from mailmgr.app.qa import build_bench_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
-    from mailmgr.features.qa import evidence_bench, reader_bench
+    from mailmgr.features.qa import explore_bench, semantic_search_bench
 
-    is_evidence = args.qa_cmd == "bench-evidence"
-    label = "근거 찾기" if is_evidence else "읽기·탐색"
-    benchmark = evidence_bench if is_evidence else reader_bench
-    print_summary = _print_evidence_bench if is_evidence else _print_reader_bench
+    is_semantic_search = args.qa_cmd == "bench-semantic-search"
+    label = "근거 찾기" if is_semantic_search else "읽기·탐색"
+    benchmark = semantic_search_bench if is_semantic_search else explore_bench
+    print_summary = _print_semantic_search_bench if is_semantic_search else _print_explore_bench
     forbidden = [("--qa-file", args.qa_file), ("--select", args.select)]
-    if is_evidence:
+    if is_semantic_search:
         forbidden.extend((("--conditions-from", args.conditions_from), ("--with-explore", args.with_explore)))
     else:
         forbidden.append(("--mode", args.mode))
     forbidden.extend(
         (("--repeat", args.repeat is not None), ("--resume", args.resume), ("--report", args.report))
     )
-    if not is_evidence:
-        forbidden.append(("--reader-steps", args.reader_steps is not None))
+    if not is_semantic_search:
+        forbidden.append(("--reader-steps", args.explore_steps is not None))
     if args.rejudge and any(value for _, value in forbidden):
         flags = "·".join(option for option, _ in forbidden)
         print(f"--rejudge에는 {flags}를 쓸 수 없습니다", file=sys.stderr)
@@ -914,8 +924,8 @@ def _qa_bench(args: argparse.Namespace) -> int:
     if repeat < 1:
         print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
         return 1
-    reader_steps = None if is_evidence else args.reader_steps
-    if reader_steps is not None and reader_steps not in reader_bench.READER_STEPS_RANGE:
+    explore_steps = None if is_semantic_search else args.explore_steps
+    if explore_steps is not None and explore_steps not in explore_bench.EXPLORE_STEPS_RANGE:
         print("읽기·탐색 호출 상한은 1~50이어야 합니다", file=sys.stderr)
         return 1
     settings = Settings.from_env()
@@ -930,11 +940,11 @@ def _qa_bench(args: argparse.Namespace) -> int:
                 return _qa_rejudge_bench(
                     args, settings.data_dir, store.config, benchmark.rejudge_report, print_summary
                 )
-            cleanup.enter_context(reader_bench.reader_steps(reader_steps))
+            cleanup.enter_context(explore_bench.explore_steps(explore_steps))
             lanes = _qa_answer_lanes(args.endpoints, store.config)
             conn = store.reader()
             try:
-                questions = reader_bench.load_questions(conn, args.qa_file, args.select, label=label)
+                questions = explore_bench.load_questions(conn, args.qa_file, args.select, label=label)
             except ValueError as exc:
                 print(exc, file=sys.stderr)
                 return 1
@@ -945,7 +955,7 @@ def _qa_bench(args: argparse.Namespace) -> int:
                 for index in range(1, repeat + 1)
             ]
             replayed = {}
-            if is_evidence and args.conditions_from:
+            if is_semantic_search and args.conditions_from:
                 sources = {path.resolve() for path in args.conditions_from}
                 destinations = {path.resolve() for path in reports}
                 if repeat > 1:
@@ -954,27 +964,31 @@ def _qa_bench(args: argparse.Namespace) -> int:
                     print("검색 조건 원본 보고서와 결과 파일의 경로가 겹칩니다", file=sys.stderr)
                     return 1
                 try:
-                    replayed = evidence_bench.load_conditions(args.conditions_from)
+                    replayed = semantic_search_bench.load_conditions(args.conditions_from)
                 except ValueError as exc:
                     print(exc, file=sys.stderr)
                     return 1
             runtime = SearchRuntime(settings)
             runtime_cleanup = cleanup.enter_context(ExitStack())
             runtime_cleanup.callback(runtime.close)
-            if is_evidence or args.mode == "hint":
+            if is_semantic_search or args.mode == "hint":
                 _warmup_qa_search(runtime)
             runner = build_runner(settings, runtime, config=store.config)
             cleanup.callback(runner.close)
-            judge = build_reader_judge(
+            judge = build_bench_judge(
                 settings.data_dir, store.config, mode=args.judge, endpoints=lanes.endpoints if lanes else ()
             )
             results = []
             try:
                 with runner.reserve_evaluation(parallel=lanes is not None and len(lanes.endpoints) > 1):
                     answer = (
-                        partial(evidence_bench.answer_all, replayed=replayed, with_explore=args.with_explore)
-                        if is_evidence
-                        else partial(reader_bench.answer_all, mode=args.mode)
+                        partial(
+                            semantic_search_bench.answer_all,
+                            replayed=replayed,
+                            with_explore=args.with_explore,
+                        )
+                        if is_semantic_search
+                        else partial(explore_bench.answer_all, mode=args.mode)
                     )
                     batches = [
                         answer(
@@ -1001,7 +1015,7 @@ def _qa_bench(args: argparse.Namespace) -> int:
                 runner.stop_evaluation()
                 raise
             if repeat > 1:
-                combined = reader_bench.aggregate(results)
+                combined = explore_bench.aggregate(results)
                 _write_qa_repeat_summary(args.report, combined)
                 print(f"{repeat}회 평균")
                 print_summary(combined)

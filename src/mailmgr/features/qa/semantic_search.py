@@ -10,8 +10,8 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
+from mailmgr.features.qa.explore import DATA_BANNER, explore, register_images
 from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult, Passage, QaLlm
-from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images
 from mailmgr.features.qa.report import (
     QuoteRegistration,
     ReportQuotes,
@@ -100,7 +100,7 @@ def _grade_candidates(
     status, output, error = "failed", "", None
     try:
         result = llm.call(
-            "qa_evidence",
+            "qa_semantic_search",
             messages,
             validate=validate if event is not None else _grade,
             time_left=budget.time_left(),
@@ -384,7 +384,7 @@ def _grade_round(
     events: list[dict[str, Any]] | None,
     round_number: int,
 ) -> tuple[dict[str, Any] | None, str, list[int], list[int]]:
-    limit = deps.llm.input_chars("qa_evidence", body_only=True)
+    limit = deps.llm.input_chars("qa_semantic_search", body_only=True)
     grader_input = _grader_input(query, candidates, deps, limit, check_cancel)
     fitted = grader_input.fit(limit - _GRADER_MARGIN, check_cancel, records)
     if fitted is None:
@@ -472,11 +472,11 @@ def _preserve_failed_history(events: list[dict[str, Any]]) -> Iterator[None]:
         yield
     except Exception as exc:
         events.append(dict(end="failed", error=type(exc).__name__))
-        exc.evidence_history = events  # type: ignore[attr-defined]
+        exc.semantic_search_history = events  # type: ignore[attr-defined]
         raise
 
 
-def find_evidence(
+def semantic_search(
     query: str,
     *,
     deps: Deps,

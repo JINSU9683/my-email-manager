@@ -817,3 +817,20 @@ def test_slow_lane_stops_taking_questions_and_others_finish(monkeypatch, capsys)
     order = list(batch.rows.values())
     assert sum(1 for row in order[17:] if row.get("endpoint") == "slow") <= 1
     assert capsys.readouterr().err.count("느린 연결 slow") <= 1
+
+
+def test_resume_and_rejudge_keep_legacy_explore_trace(tmp_path):
+    report = tmp_path / "legacy.jsonl"
+    questions = [question()]
+    process = {"steps": [{"tool": "explore", "reader": {"model_calls": 3}}]}
+    run = replace(result(), process=process)
+    evaluation.answer_all(questions, lambda *a: run, report=report)
+    original = report.read_bytes()
+
+    batch = evaluation.answer_all(questions, lambda *a: pytest.fail("rerun"), report=report, resume=True)
+    expected = [{"tool": "explore", "explore": {"model_calls": 3}}]
+    assert batch.rows["q"]["turns"][0]["process"]["steps"] == expected
+    out, stats = evaluation.rejudge_report(report, None)
+    assert stats["questions"] == evaluation.finish(batch)["questions"] == 1
+    assert json.loads(out.read_bytes())["turns"][0]["process"]["steps"] == expected
+    assert report.read_bytes() == original

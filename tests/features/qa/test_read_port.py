@@ -279,13 +279,13 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
     from mailmgr.app.qa_search import QaSearch
     from mailmgr.features.qa.domain.ledger import Ledger
     from mailmgr.features.qa.domain.limits import Budget
-    from mailmgr.features.qa.evidence import find_evidence
+    from mailmgr.features.qa.semantic_search import semantic_search
     from mailmgr.features.search.query import SearchService
 
     from ..search.conftest import FakeEmbedding, indexer, run_index
     from ..search.test_quote_chunks import HEADER, LABEL, QUOTE, add_quote
     from .fakes import setup, tool
-    from .test_reader import explore
+    from .test_explore import explore
     from .test_verify import check
 
     conn = qa_store.writer
@@ -311,7 +311,7 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
         read=read,
     )
     ledger, budget = Ledger(), Budget()
-    found = find_evidence("극저온센서", deps=deps, ledger=ledger, budget=budget, check_cancel=lambda: None)
+    found = semantic_search("극저온센서", deps=deps, ledger=ledger, budget=budget, check_cancel=lambda: None)
     (number,) = found.evidence
     passage = ledger.get(number)
     assert (passage.kind, passage.mail_id, passage.owner_kind, passage.part, passage.text) == (

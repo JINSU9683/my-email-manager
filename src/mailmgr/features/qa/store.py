@@ -14,7 +14,7 @@ from typing import Any
 
 from mailmgr.core.store import now_utc, savepoint
 from mailmgr.features.qa.domain.answer import Answer
-from mailmgr.features.qa.events import EventBuffer
+from mailmgr.features.qa.events import EventBuffer, upgrade_explore_trace
 from mailmgr.features.qa.ports import TokenUsage
 
 ERROR_CODES = frozenset(
@@ -245,6 +245,7 @@ def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
     result = dict(row)
     for key in ("not_found", "notices", "process"):
         result[key] = json.loads(result[key])
+    upgrade_explore_trace(result["process"])
     result["tokens"] = TokenUsage(
         result.pop("input_tokens"), result.pop("cached_input_tokens"), result.pop("output_tokens")
     ).as_dict()

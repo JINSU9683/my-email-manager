@@ -82,7 +82,7 @@ class QuoteRegistration:
     detail: str | None = None
     duplicate: bool = False
 
-    def reader_event(self) -> dict[str, Any]:
+    def explore_event(self) -> dict[str, Any]:
         event = dict(source=self.source, quote=self.quote, registered=self.registered, reason=self.detail)
         if self.duplicate:
             event["duplicate"] = True

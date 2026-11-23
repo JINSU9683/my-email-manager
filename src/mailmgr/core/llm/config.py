@@ -309,6 +309,27 @@ def _interpretation_v9_sql() -> str:
 
 LLM_MIGRATIONS.append(Migration("core.llm", 9, _interpretation_v9_sql()))
 
+_RENAMED_STAGES = {"qa_reader": "qa_explore", "qa_evidence": "qa_semantic_search"}
+LLM_MIGRATIONS.append(
+    Migration(
+        "core.llm",
+        10,
+        "PRAGMA defer_foreign_keys = ON;\n"
+        + "\n".join(
+            f"""
+UPDATE ai_run SET stage = '{new}' WHERE stage = '{old}';
+UPDATE OR IGNORE llm_stage SET stage = '{new}' WHERE stage = '{old}';
+UPDATE llm_stage_history
+ SET stage = '{new}', before_config = json_replace(before_config, '$.stage', '{new}'),
+     after_config = json_replace(after_config, '$.stage', '{new}')
+ WHERE stage = '{old}';
+DELETE FROM llm_stage WHERE stage = '{old}';
+"""  # noqa: S608 - 고정된 단계 이름만 사용한다.
+            for old, new in _RENAMED_STAGES.items()
+        ),
+    )
+)
+
 
 @dataclass(frozen=True)
 class ModelEntry:
@@ -368,10 +389,59 @@ def save_endpoint(config: ConfigStore, ep: Endpoint) -> None:
     config.update_yaml("settings.yaml", update)
 
 
+def _move_stage_prompts(config: ConfigStore, old: str, new: str) -> None:
+    def move(source: str, target: str) -> None:
+        old_path, new_path = config.path(source), config.path(target)
+        if new_path.exists():
+            old_path.unlink(missing_ok=True)
+        elif old_path.exists():
+            new_path.parent.mkdir(parents=True, exist_ok=True)
+            old_path.replace(new_path)
+
+    for suffix in (".md", ".retry.md"):
+        move(f"prompts/{old}{suffix}", f"prompts/{new}{suffix}")
+    directory = config.path(f".history/{old}")
+    for path in directory.glob("*.md"):
+        move(f".history/{old}/{path.name}", f".history/{new}/{path.name}")
+
+
+def _stage_rows(config: ConfigStore, stage: str | None = None) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = config.get("llm.stages", {})
+    for old, new in _RENAMED_STAGES.items():
+        if stage is not None and stage not in (old, new):
+            continue
+        if old in rows and not config.errors():
+
+            def rename(doc: dict[str, Any], old: str = old, new: str = new) -> None:
+                stages = doc.get("llm", {}).get("stages", {})
+                if old in stages:
+                    stages.setdefault(new, stages.pop(old))
+                _move_stage_prompts(config, old, new)
+
+            config.update_yaml("settings.yaml", rename)
+            rows = config.get("llm.stages", {})
+        elif (
+            any(
+                config.path(name).exists()
+                for name in (
+                    f"prompts/{old}.md",
+                    f"prompts/{old}.retry.md",
+                )
+            )
+            or next(config.path(f".history/{old}").glob("*.md"), None) is not None
+        ):
+            with config.locked():
+                _move_stage_prompts(config, old, new)
+        # 읽기 오류로 직전 설정을 돌려받은 경우에도 디스크의 YAML은 보존한다.
+        if old in rows:
+            rows.setdefault(new, rows.pop(old))
+    return rows
+
+
 def list_stages(config: ConfigStore) -> list[StageConfig]:
     from mailmgr.core.llm.defaults import default_stages
 
-    names = default_stages().keys() | config.get("llm.stages", {}).keys()
+    names = default_stages().keys() | _stage_rows(config).keys()
     return [load_stage(config, name) for name in sorted(names)]
 
 
@@ -394,10 +464,13 @@ def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     from mailmgr.core.llm.defaults import default_stages
 
     default = default_stages().get(stage)
-    row = config.get("llm.stages", {}).get(stage)
-    if default is None and row is None:
+    row = _stage_rows(config, stage).get(stage)
+    if default is not None:
+        value = replace(default, **(row or {}))
+    elif row is not None:
+        value = StageConfig(stage=stage, **row)
+    else:
         raise KeyError(f"설정되지 않은 단계: {stage}")
-    value = replace(default, **row) if default and row else default or StageConfig(stage=stage, **row)
     value = _resolve_prompt(config, value)
     if row and stage == "attachment_description" and value.num_ctx == 8192:
         value = _upgrade_attachment_description_v8(config, value)

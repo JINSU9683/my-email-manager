@@ -20,7 +20,15 @@ from mailmgr.features.triage.mailbox import OwnerIdentity
 
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 
-AGENTS = ["qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact", "qa_coverage"]
+AGENTS = [
+    "qa_main",
+    "qa_semantic_search",
+    "qa_explore",
+    "qa_verify",
+    "qa_inquiry",
+    "qa_compact",
+    "qa_coverage",
+]
 
 
 @pytest.fixture

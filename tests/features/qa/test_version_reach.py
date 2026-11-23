@@ -7,8 +7,8 @@ from langchain_core.messages import ToolMessage
 from mailmgr.features.qa.domain.answer import compose, parse_draft
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.explore import explore
 from mailmgr.features.qa.ports import Candidate, FileRef, FileVersion, MailText, SearchOutcome
-from mailmgr.features.qa.reader import explore
 from mailmgr.features.qa.tools import TOOL_RESULT_CHARS, Executor
 from mailmgr.features.qa.verify import verify
 
@@ -209,7 +209,7 @@ def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
     ledger.research_used = 2
     Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     message = deps.llm.calls[0][1][0].text
-    assert len(message) + 700 <= deps.llm.input_chars("qa_evidence", body_only=True)
+    assert len(message) + 700 <= deps.llm.input_chars("qa_semantic_search", body_only=True)
     sources = message.splitlines()[2:]
     assert len(sources) == 8
     first_fields = sources[0].split("·첨부: ", 1)[1].split(": ", 1)[0]

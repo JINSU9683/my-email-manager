@@ -368,8 +368,8 @@ def test_stage_tool_mode_roundtrip_and_rejects_unknown_value():
     "name,tokens,timeout",
     [
         ("main", 2048, 60),
-        ("evidence", 4096, 45),
-        ("reader", 1024, 45),
+        ("semantic_search", 4096, 45),
+        ("explore", 1024, 45),
         ("verify", 1024, 45),
         ("inquiry", 512, 30),
         ("compact", 1024, 45),

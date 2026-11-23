@@ -25,8 +25,8 @@ from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, kept
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
-from mailmgr.features.qa.reader import DATA_BANNER, row_header
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify

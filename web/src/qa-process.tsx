@@ -11,7 +11,10 @@ const STAGES: Record<string, string> = { prepare: '질문 준비 중', compact: 
 const TOOLS: Record<string, string> = { semantic_search: '근거 찾기', find_evidence: '근거 찾기', explore: '읽기·탐색', search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '메일·첨부 읽기', grep: '글자 찾기', sql_search: '질의 조회', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회', list_unreplied: '미회신 목록 조회', find_attachment: '첨부 파일로 메일 찾기', ask_image: '이미지에 묻기', get_thread: '스레드 읽기', thread_status: '스레드 상태 보기', grep_mail: '글자 찾기', plan: '하위 질문 목록', check_plan: '하위 질문 확인', calculate: '계산', read_thread: '스레드 읽기', read_wiki: '위키 읽기', research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
 // 모델 대기 줄의 이름. 서브 에이전트 호출도 model_start를 내므로 단계별로 부른다.
-const MODELS: Record<string, string> = { qa_main: '메인 에이전트', qa_evidence: '근거 찾기', qa_reader: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_image: '이미지 모델' }
+const MODELS: Record<string, string> = { qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_image: '이미지 모델' }
+// Stored events may predate the stage rename.
+MODELS.qa_reader = MODELS.qa_explore
+MODELS.qa_evidence = MODELS.qa_semantic_search
 const SUMMARY: Record<string, string> = { evidence_count: '근거', mail_count: '메일', research_count: '다시 검색', missing_count: '빠진 항목', count: '결과' }
 
 function Draft({ attempt, text }: { attempt: number; text: string }) {

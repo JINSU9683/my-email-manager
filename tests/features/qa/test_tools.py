@@ -8,8 +8,8 @@ from mailmgr.core.llm.tools import json_instruction, parse_cli_calls, parse_json
 from mailmgr.features.qa import ports, tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.explore import row_header
 from mailmgr.features.qa.ports import FileRef, MailText, RelatedThread
-from mailmgr.features.qa.reader import row_header
 from mailmgr.features.qa.tools import DATA_BANNER, MAIN_TOOLS, TOOL_RESULT_CHARS, Executor, validate_call
 
 from .fakes import BODY, row, setup, tool
@@ -656,3 +656,17 @@ def test_qa_image_stage_defaults():
     assert (stage.max_tokens, stage.timeout, stage.num_ctx, stage.retries) == (1024, 60, 8192, 1)
     assert stage.thinking is False and stage.response_format is None
     assert "이 이미지에 없음" in (stage.system_prompt or "")
+
+
+def test_main_tool_schema_matches_before_subagent_rename():
+    from hashlib import sha256
+
+    # ? ?? ??? ?? ??? ?? ???????? ???? ???.
+    hashes = []
+    for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
+        snapshot = json.dumps([spec.native() for spec in specs], sort_keys=True)
+        hashes.append(sha256(snapshot.encode()).hexdigest())
+    assert hashes == [
+        "3f142f1c7e1b2228e8aa4814d7c0bdad6bc41df9b306304dbb825c79d9850b1e",
+        "e9605069fd55d8956ab924c2989bb0bd3ba2a06df2893f7973c1003a82b79fcf",
+    ]

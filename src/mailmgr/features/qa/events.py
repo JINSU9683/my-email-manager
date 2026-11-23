@@ -6,6 +6,13 @@ from time import monotonic
 from typing import Any
 
 
+def upgrade_explore_trace(process: dict[str, Any]) -> None:
+    """저장된 턴과 평가 보고서의 탐색 기록을 현재 키로 읽는다."""
+    for step in process.get("steps") or ():
+        if isinstance(step, dict) and step.get("tool") == "explore" and "reader" in step:
+            step.setdefault("explore", step.pop("reader"))
+
+
 class EventBuffer:
     def __init__(self, *, clock: Callable[[], float] = monotonic) -> None:
         self.clock, self.started = clock, clock()

@@ -28,8 +28,10 @@ def remember_prompt(config: ConfigStore, stage: StageConfig, at: str | None = No
 
 
 def history(config: ConfigStore, stage: str) -> list[dict[str, Any]]:
+    from mailmgr.core.llm.config import _stage_rows
     from mailmgr.core.llm.defaults import default_stages
 
+    _stage_rows(config, stage)
     default = default_stages().get(stage)
     default_version = prompt_version(default.system_prompt, default.retry_prompt) if default else None
     directory = config.path(f".history/{stage}")

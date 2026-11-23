@@ -23,7 +23,16 @@ from mailmgr.features.qa.domain.text_grep import (
     grep_text,
     options_from_args,
 )
-from mailmgr.features.qa.evidence import find_evidence
+from mailmgr.features.qa.explore import (
+    ASK_IMAGE,
+    DATA_BANNER,
+    FIND_ATTACHMENT,
+    TOOL_RESULT_CHARS,
+    ask_image,
+    explore,
+    find_attachment,
+    row_header,
+)
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.ports import (
     Deps,
@@ -34,16 +43,7 @@ from mailmgr.features.qa.ports import (
     RelatedThread,
     ThreadStatus,
 )
-from mailmgr.features.qa.reader import (
-    ASK_IMAGE,
-    DATA_BANNER,
-    FIND_ATTACHMENT,
-    TOOL_RESULT_CHARS,
-    ask_image,
-    explore,
-    find_attachment,
-    row_header,
-)
+from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
@@ -911,7 +911,7 @@ class Executor:
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
         if call.name == "semantic_search":
-            searched = find_evidence(**args, **shared, evidence_mode=self.evidence_mode)
+            searched = semantic_search(**args, **shared, evidence_mode=self.evidence_mode)
             text = self._evidence(searched, first_new_chunk=first_number if direct_search else None)
             if direct_search:
                 search_numbers = searched.evidence
@@ -921,7 +921,7 @@ class Executor:
         elif call.name == "explore":
             explored = explore(**args, **shared)
             if explored.trace is not None:
-                extra_record["reader"] = dict(explored.trace)
+                extra_record["explore"] = dict(explored.trace)
             text = self._evidence(explored)
         elif call.name == "list_unreplied":
             result = unreplied(**args, **shared)

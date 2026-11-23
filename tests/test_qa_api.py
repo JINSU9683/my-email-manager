@@ -28,7 +28,15 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
 
-AGENT_STAGES = {"qa_main", "qa_evidence", "qa_reader", "qa_verify", "qa_inquiry", "qa_compact", "qa_coverage"}
+AGENT_STAGES = {
+    "qa_main",
+    "qa_semantic_search",
+    "qa_explore",
+    "qa_verify",
+    "qa_inquiry",
+    "qa_compact",
+    "qa_coverage",
+}
 
 
 @pytest.fixture
@@ -184,7 +192,7 @@ def test_question_length_422_with_field(api, question):
         assert client.get("/api/qa/conversations").json() == {"items": []}
 
 
-def seed_answer(api):
+def seed_answer(api, process=None):
     store = open_store(api.settings.data_dir, api.settings.config_dir)
     with store.batch() as conn:
         conn.execute("INSERT INTO mail(id,subject,is_restored,created_at) VALUES(1,'합성 제목',1,'now')")
@@ -211,7 +219,7 @@ def seed_answer(api):
             0,
         )
         assert persistence.finish_turn(
-            conn, tid, answer, process={"steps": [{"tool": "semantic_search", "forced": True}]}
+            conn, tid, answer, process=process or {"steps": [{"tool": "semantic_search", "forced": True}]}
         )
     store.close()
     return cid, tid
@@ -645,3 +653,10 @@ def test_evidence_mode_roundtrip_and_preserve_when_omitted(api):
         assert client.get("/api/qa/settings").json()["limits"] == dict(
             max_calls=9, time_limit_s=90, evidence_mode="direct"
         )
+
+
+def test_turn_api_reads_legacy_explore_trace(api):
+    with api.connect() as (client, _app):
+        _, tid = seed_answer(api, process={"steps": [{"tool": "explore", "reader": {"model_calls": 2}}]})
+        turn = client.get(f"/api/qa/turns/{tid}").json()
+        assert turn["process"]["steps"] == [{"tool": "explore", "explore": {"model_calls": 2}}]
