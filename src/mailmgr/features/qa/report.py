@@ -90,7 +90,7 @@ class QuoteRegistration:
 
 
 class ReportQuotes:
-    """같은 원천을 다시 보고할 때 처음 등록한 인용을 재사용한다."""
+    """후속 보고에서도 처음 등록한 인용을 재사용한다."""
 
     def __init__(
         self,
@@ -98,11 +98,14 @@ class ReportQuotes:
         read: QaReadPort,
         ledger: Ledger,
         check_cancel: Callable[[], None],
+        *,
+        deduplicate: bool = False,
     ) -> None:
         self.sources = sources
         self.read = read
         self.ledger = ledger
         self.check_cancel = check_cancel
+        self.deduplicate = deduplicate
         self.accepted: dict[int, dict[str, int]] = {}
         self.counts: Counter[int] = Counter()
 
@@ -124,13 +127,14 @@ class ReportQuotes:
         retry: bool,
         source_limit: int | None = None,
     ) -> Iterator[QuoteRegistration]:
+        # 근거 찾기는 첫 보고의 시도 수를, 탐색은 여러 호출에서 새로 등록한 수를 제한한다.
         attempted: Counter[int] = Counter()
         for item in items:
             self.check_cancel()
             source = item.get("source") if isinstance(item, dict) else None
             quote = item.get("quote") if isinstance(item, dict) else None
             over_limit = False
-            if source_limit is not None and type(source) is int and not retry:
+            if source_limit is not None and type(source) is int and not (retry or self.deduplicate):
                 attempted[source] += 1
                 over_limit = attempted[source] > source_limit
             yield self._register(
@@ -165,7 +169,7 @@ class ReportQuotes:
             return replace(
                 entry, reason="mail_unavailable", detail=f"원천 {source}의 메일을 읽을 수 없습니다."
             )
-        if retry and (previous := self.accepted.get(source)):
+        if (retry or self.deduplicate) and (previous := self.accepted.get(source)):
             matched = matched_excerpt(original.text, quote)
             if matched is not None and (known := previous.get(compact_excerpt(matched))) is not None:
                 return replace(entry, registered=known, duplicate=True)
@@ -213,6 +217,6 @@ def report_feedback(
     if excess:
         reason = f"한 번에 인용 {len(entries)}개까지만 받습니다."
         rejected.append(dict(index=len(entries) + 1, count=excess, reason=reason))
-    if not rejected:
-        return None
-    return dict(registered=registered, rejected=rejected, note=f"등록된 항목은 유지됩니다. {instruction}")
+    if rejected:
+        return dict(registered=registered, rejected=rejected, note=f"등록된 항목은 유지됩니다. {instruction}")
+    return None

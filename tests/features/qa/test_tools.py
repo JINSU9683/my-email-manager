@@ -300,18 +300,22 @@ def test_explore_accepts_no_start_mail(args):
 
 def test_explore_returns_cleaned_note_after_evidence():
     deps = setup(
-        tool("sh", command="grep '검수' mails/2026-11/m-000001.md"),
-        tool("report", quotes=[{"source": 1, "quote": BODY}], note="  본문만\n\t 확인했습니다.  "),
+        tool("sh", command="cat mails/2026-11/m-000001.md"),
+        tool(
+            "report",
+            quotes=[{"source": 2, "quote": BODY}, {"source": 1, "quote": "받는 사람: 나 <me@x>"}],
+            note="  머리글과 본문을\n\t 확인했습니다.  ",
+        ),
     )
     ledger = Ledger()
 
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
 
-    assert ledger.numbers == {1}
-    evidence = "\n".join(tools.evidence_lines(ledger, (1,)))
+    assert ledger.numbers == {1, 2}
+    evidence = "\n".join(tools.evidence_lines(ledger, (1, 2)))
     assert text == (
         f"{DATA_BANNER}\n{evidence}\n"
-        "읽기·탐색 메모(근거 아님, 인용하지 않음): 본문만 확인했습니다.\n"
+        "읽기·탐색 메모(근거 아님, 인용하지 않음): 머리글과 본문을 확인했습니다.\n"
         "다시 검색 사용: 0"
     )
 

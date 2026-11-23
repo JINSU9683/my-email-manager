@@ -740,6 +740,7 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
                 ("sufficient_or_partial_rate", "충분 또는 일부"),
                 ("overlap_rate", "정답 근거 메일 찾음"),
                 ("clean_rate", "정답 근거 없는 문항의 정확한 보고"),
+                ("cache_hit_rate", "캐시 적중률"),
             )
         )
     )
@@ -764,6 +765,11 @@ def _print_reader_bench(result: dict[str, Any]) -> None:
                 ("ask_image_calls", "ask_image 호출"),
                 ("image_questions", "이미지 질문"),
                 ("find_attachment_calls", "find_attachment 호출"),
+                ("interim_reports", "중간 보고 호출"),
+                ("interim_registered_quotes", "중간 보고 등록 인용"),
+                ("report_registered_quotes", "최종 보고 등록 인용"),
+                ("rebuild_count", "대화 정리"),
+                ("fold_count", "최후 접기"),
                 ("capped", "상한 도달"),
                 ("rejected_quotes", "인용 거부"),
                 ("report_retries", "다시 보고"),
