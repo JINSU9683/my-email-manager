@@ -619,7 +619,7 @@ def test_direct_turn_compacts_old_search_and_recalls_full_chunk():
     assert BODY not in before_recall[0]
     assert all(BODY in text for text in before_recall[1:])
     assert BODY in calls[4][1][-1].text
-    assert "qa_evidence" not in [call[0] for call in deps.llm.calls]
+    assert "qa_semantic_search" not in [call[0] for call in deps.llm.calls]
 
 
 def test_direct_reuses_chunk_numbers_across_mixed_and_redundant_searches():

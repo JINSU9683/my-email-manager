@@ -48,7 +48,7 @@ def test_searches_after_unknown_and_checks_resubmission():
     assert result.llm_calls == 6
     assert [stage for stage, *_ in deps.llm.calls] == [
         "qa_main",
-        "qa_evidence",
+        "qa_semantic_search",
         "qa_main",
         "qa_coverage",
         "qa_main",
@@ -157,7 +157,12 @@ def test_failed_search_falls_through_to_coverage_once(failure):
     result = graph.run(QUESTION, deps=deps)
 
     assert len(deps.search.calls) == 1 and result.main_calls == 2
-    assert [stage for stage, *_ in deps.llm.calls] == ["qa_main", "qa_evidence", "qa_coverage", "qa_main"]
+    assert [stage for stage, *_ in deps.llm.calls] == [
+        "qa_main",
+        "qa_semantic_search",
+        "qa_coverage",
+        "qa_main",
+    ]
     assert "제출한 답이 질문의 아래 항목에 답하지 않았습니다." in deps.llm.calls[-1][1][-1].text
 
 
@@ -173,7 +178,7 @@ def test_forced_search_propagates_turn_timeout():
     deps = setup(unknown(), grade(), covered())
 
     def expire_on_evidence():
-        if deps.llm.calls[-1][0] == "qa_evidence":
+        if deps.llm.calls[-1][0] == "qa_semantic_search":
             clock[0] = budget.time_limit_s + FINAL_GRACE_S
 
     deps.llm.after_call = expire_on_evidence

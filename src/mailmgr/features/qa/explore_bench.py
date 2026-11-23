@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Any, Literal
 
 from mailmgr.core.store import now_utc
-from mailmgr.features.qa import evaluation, reader
+from mailmgr.features.qa import evaluation, explore
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.evaluation_text import judge_json
@@ -28,45 +28,45 @@ BenchTask = Callable[[Deps, Budget, Callable[[], None]], dict[str, Any]]
 
 
 @dataclass(frozen=True)
-class ReaderJudgement:
+class BenchJudgement:
     verdict: str
     reason: str
 
 
-ReaderJudge = Callable[[str, bool], evaluation.JudgeValue[ReaderJudgement]]
+BenchJudge = Callable[[str, bool], evaluation.JudgeValue[BenchJudgement]]
 
-READER_STEPS_RANGE = range(1, 51)
+EXPLORE_STEPS_RANGE = range(1, 51)
 
 
 @contextmanager
-def reader_steps(steps: int | None) -> Iterator[None]:
+def explore_steps(steps: int | None) -> Iterator[None]:
     """측정 동안만 읽기·탐색 호출 상한을 바꾼다(판 사이 상한을 맞춰 도구 차이만 보려고)."""
     if steps is None:
         yield
         return
-    if steps not in READER_STEPS_RANGE:
+    if steps not in EXPLORE_STEPS_RANGE:
         raise ValueError("읽기·탐색 호출 상한은 1~50이어야 합니다")
-    previous = reader.READER_STEPS
-    reader.READER_STEPS = steps
+    previous = explore.EXPLORE_STEPS
+    explore.EXPLORE_STEPS = steps
     try:
         yield
     finally:
-        reader.READER_STEPS = previous
+        explore.EXPLORE_STEPS = previous
 
 
 @dataclass(frozen=True)
-class ReaderJudges:
-    primary: ReaderJudge
-    backup: ReaderJudge | None = None
+class BenchJudges:
+    primary: BenchJudge
+    backup: BenchJudge | None = None
     mode: evaluation.JudgeMode = "local"
     lane_count: int = 0
 
 
-def parse_judgement(text: str, has_answer: bool) -> ReaderJudgement:
+def parse_judgement(text: str, has_answer: bool) -> BenchJudgement:
     value = judge_json(text)
     allowed = ("sufficient", "partial", "none") if has_answer else ("clean", "misleading")
     if not isinstance(value, dict):
-        raise ValueError("invalid_reader_judgement")
+        raise ValueError("invalid_bench_judgement")
     verdict, reason = value.get("verdict"), value.get("reason")
     if (
         not isinstance(verdict, str)
@@ -74,8 +74,8 @@ def parse_judgement(text: str, has_answer: bool) -> ReaderJudgement:
         or not isinstance(reason, str)
         or not 1 <= len(reason.strip()) <= 100
     ):
-        raise ValueError("invalid_reader_judgement")
-    return ReaderJudgement(verdict, reason.strip())
+        raise ValueError("invalid_bench_judgement")
+    return BenchJudgement(verdict, reason.strip())
 
 
 def load_questions(
@@ -107,7 +107,7 @@ def _explore_with_starts(
     check_cancel: Callable[[], None],
 ) -> EvidenceResult:
     """시작 메일 목록을 이 판의 읽기·탐색 인터페이스로 넘긴다(이 판은 여러 통을 그대로 받는다)."""
-    return reader.explore(
+    return explore.explore(
         task,
         deps=deps,
         ledger=ledger,
@@ -131,7 +131,7 @@ def _empty_row(turn: evaluation.QuestionTurn) -> dict[str, Any]:
     return dict(
         answer_mail_ids=list(turn.answer_mail_ids),
         start_mail_ids=[],
-        reader_steps=reader.READER_STEPS,
+        explore_steps=explore.EXPLORE_STEPS,
         reported_evidence=[],
         reported_mail_ids=[],
         overlap_count=0,
@@ -149,7 +149,7 @@ def _empty_row(turn: evaluation.QuestionTurn) -> dict[str, Any]:
     )
 
 
-def read_question(
+def explore_question(
     turn: evaluation.QuestionTurn,
     mode: Mode,
     deps: Deps,
@@ -236,7 +236,7 @@ def answer_all(
     return collect_benchmark_answers(
         questions,
         run_with_deps,
-        lambda q, deps, budget, check: read_question(q.turns[0], mode, deps, budget, check),
+        lambda q, deps, budget, check: explore_question(q.turns[0], mode, deps, budget, check),
         lambda q: _empty_row(q.turns[0]),
         lambda q: settings,
         settings=settings,
@@ -247,10 +247,17 @@ def answer_all(
     )
 
 
+def _upgrade_report_row(row: dict[str, Any]) -> None:
+    if "reader_steps" in row:
+        row.setdefault("explore_steps", row.pop("reader_steps"))
+    if row.get("benchmark") == "evidence":
+        row["benchmark"] = "semantic_search"
+
+
 def collect_benchmark_answers(
     questions: Sequence[evaluation.Question],
     run_with_deps: Callable[[BenchTask], dict[str, Any]],
-    read_question: Callable[[evaluation.Question, Deps, Budget, Callable[[], None]], dict[str, Any]],
+    explore_question: Callable[[evaluation.Question, Deps, Budget, Callable[[], None]], dict[str, Any]],
     empty_row: Callable[[evaluation.Question], dict[str, Any]],
     identity_fields: Callable[[evaluation.Question], dict[str, Any]],
     *,
@@ -264,6 +271,7 @@ def collect_benchmark_answers(
         return dict(id=q.id, type=q.type, **identity_fields(q), question_hash=_question_hash(q.turns[0]))
 
     def restore(q: evaluation.Question, row: dict[str, Any]) -> bool:
+        _upgrade_report_row(row)
         if any(row.get(k) != v for k, v in identity(q).items()) or row.get("answer_mail_ids") != list(
             q.turns[0].answer_mail_ids
         ):
@@ -279,7 +287,7 @@ def collect_benchmark_answers(
                     raise InterruptedError("stopped")
                 check_cancel()
 
-            return read_question(q, deps, budget, check)
+            return explore_question(q, deps, budget, check)
 
         started = monotonic()
         try:
@@ -303,7 +311,7 @@ def collect_benchmark_answers(
 
 def judge_pending_rows(
     batch: evaluation.AnswerBatch,
-    judges: ReaderJudges,
+    judges: BenchJudges,
     stopped: Callable[[], bool] = lambda: False,
     *,
     after_score: Callable[[dict[str, Any]], None] | None = None,
@@ -342,7 +350,7 @@ def judge_pending_rows(
 
 def rejudge_report(
     report: Path,
-    judges: ReaderJudges,
+    judges: BenchJudges,
     *,
     metrics: Callable[[Sequence[dict[str, Any]]], dict[str, Any]] | None = None,
     after_score: Callable[[dict[str, Any]], None] | None = None,
@@ -355,6 +363,7 @@ def rejudge_report(
         if not line.strip():
             continue
         row = json.loads(line)
+        _upgrade_report_row(row)
         if validate is not None:
             validate(row)
         qid = row["id"]

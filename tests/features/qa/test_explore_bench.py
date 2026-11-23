@@ -7,8 +7,8 @@ import pytest
 from langchain_core.messages import HumanMessage
 
 from features.qa.fakes import BODY, FakeLlm, FakeSearch, row, setup, tool
-from mailmgr.app.cli import _print_reader_bench
-from mailmgr.features.qa import evaluation, reader_bench
+from mailmgr.app.cli import _print_explore_bench
+from mailmgr.features.qa import evaluation, explore_bench
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import Candidate, EvidenceResult, SearchOutcome, TokenUsage
 
@@ -36,7 +36,7 @@ def load_fixture(tmp_path, select):
     selection.write_text(select, encoding="utf-8")
     with sqlite3.connect(":memory:") as conn:
         conn.execute("CREATE TABLE mail (id, internet_message_id, is_restored)")
-        return reader_bench.load_questions(conn, [path], selection)
+        return explore_bench.load_questions(conn, [path], selection)
 
 
 def test_select_ignores_blank_and_comment_lines(tmp_path):
@@ -51,7 +51,7 @@ def test_select_rejects_number_missing_from_qa_files(tmp_path):
 def test_summary_types_are_always_excluded(monkeypatch):
     questions = [question(kind="thread_summary"), question("b", kind="vehicle_digest"), question("c")]
     monkeypatch.setattr(evaluation, "load_questions", lambda *args: questions)
-    assert [q.id for q in reader_bench.load_questions(None, [], None)] == ["c"]
+    assert [q.id for q in explore_bench.load_questions(None, [], None)] == ["c"]
 
 
 @pytest.mark.parametrize(
@@ -67,7 +67,7 @@ def test_starts_from_distinct_ranked_mail_ids(monkeypatch, mode, task, first_mai
     search = FakeSearch(deps.read, [SearchOutcome(candidates, False)])
     deps = replace(deps, search=search)
     budget = Budget(time_limit_s=46)
-    multiple_starts = "mail_ids" in signature(reader_bench.reader.explore).parameters
+    multiple_starts = "mail_ids" in signature(explore_bench.explore.explore).parameters
 
     def explore(actual, *, mail_id=None, mail_ids=(), **kwargs):
         if multiple_starts:
@@ -77,17 +77,17 @@ def test_starts_from_distinct_ranked_mail_ids(monkeypatch, mode, task, first_mai
         assert kwargs["budget"] is budget
         return EvidenceResult()
 
-    monkeypatch.setattr(reader_bench.reader, "explore", explore)
-    result = reader_bench.read_question(question().turns[0], mode, deps, budget, lambda: None)
+    monkeypatch.setattr(explore_bench.explore, "explore", explore)
+    result = explore_bench.explore_question(question().turns[0], mode, deps, budget, lambda: None)
     assert result["start_mail_ids"] == starts
     assert [query for query, _ in search.calls] == (["질문 a"] if mode == "hint" else [])
 
 
 @pytest.fixture
-def reader(monkeypatch):
+def fake_explore(monkeypatch):
     def install(*mail_ids, fail=False):
         def explore(task, *, deps, ledger, **kwargs):
-            deps.llm.call("qa_reader", [HumanMessage(task)])
+            deps.llm.call("qa_explore", [HumanMessage(task)])
             if fail:
                 raise RuntimeError("실패한 공급자 응답")
             entries = tuple(
@@ -97,7 +97,7 @@ def reader(monkeypatch):
             trace = dict(calls=1, end="report_after_cap", capped=True, tools=[{}, {"hits": 0, "error": True}])
             return EvidenceResult(entries, note="합성 메모", trace=trace)
 
-        monkeypatch.setattr(reader_bench.reader, "explore", explore)
+        monkeypatch.setattr(explore_bench.explore, "explore", explore)
 
         def run(collect):
             return collect(setup({}, per_call=TokenUsage(42, 3, 7)), Budget(), lambda: None)
@@ -108,7 +108,7 @@ def reader(monkeypatch):
 
 
 def answer(questions, run, report, **kwargs):
-    return reader_bench.answer_all(questions, run, mode="bare", repeat=1, report=report, **kwargs)
+    return explore_bench.answer_all(questions, run, mode="bare", repeat=1, report=report, **kwargs)
 
 
 def judge(batch, *responses):
@@ -116,9 +116,9 @@ def judge(batch, *responses):
 
     def classify(payload, has_answer):
         result = model.call("qa_eval_judge", [HumanMessage(payload)])
-        return reader_bench.parse_judgement(result.text, has_answer)
+        return explore_bench.parse_judgement(result.text, has_answer)
 
-    reader_bench.judge_pending_rows(batch, reader_bench.ReaderJudges(classify))
+    explore_bench.judge_pending_rows(batch, explore_bench.BenchJudges(classify))
     return [json.loads(messages[0].text) for _, messages, _, _ in model.calls]
 
 
@@ -150,37 +150,37 @@ def test_history_survives_report_judging_and_stays_out_of_screen_summary(tmp_pat
     assert reported["history"][1]["tool"] == "sh" and marker in reported["history"][1]["output"]
     assert reported["history"][-1] == {"end": "report"}
     assert "history" not in reported["trace"]
-    result = reader_bench.finish(batch)
+    result = explore_bench.finish(batch)
     assert result["rejected_quotes"] == result["by_type"]["body"]["rejected_quotes"] == 2
     assert result["report_retries"] == result["by_type"]["body"]["report_retries"] == 1
-    assert reader_bench.aggregate([result, result])["report_retries"] == {"mean": 1, "min": 1, "max": 1}
-    _print_reader_bench(result)
+    assert explore_bench.aggregate([result, result])["report_retries"] == {"mean": 1, "min": 1, "max": 1}
+    _print_explore_bench(result)
     screen = capsys.readouterr()
     assert "인용 거부 2" in screen.out and "다시 보고 1" in screen.out
     assert marker not in screen.out + screen.err
 
 
-def test_without_reported_evidence_the_judge_is_skipped(reader, tmp_path):
+def test_without_reported_evidence_the_judge_is_skipped(fake_explore, tmp_path):
     report = tmp_path / "R.jsonl"
-    batch = answer([question(), question("b", mails=())], reader(), report)
+    batch = answer([question(), question("b", mails=())], fake_explore(), report)
     assert judge(batch) == []
     assert [r["verdict"] for r in rows(report)] == ["none", "clean"]
     assert not any("judge_input" in r for r in rows(report))
 
 
 @pytest.mark.parametrize("verdict", ["clean", "misleading"])
-def test_unresolved_question_uses_its_own_verdicts(reader, tmp_path, verdict):
+def test_unresolved_question_uses_its_own_verdicts(fake_explore, tmp_path, verdict):
     report = tmp_path / "R.jsonl"
-    batch = answer([question(kind="unresolved", mails=())], reader(4), report)
+    batch = answer([question(kind="unresolved", mails=())], fake_explore(4), report)
     judge(batch, {"verdict": verdict, "reason": "합성 판정"})
     assert rows(report)[0]["verdict"] == verdict
     with pytest.raises(ValueError):
-        reader_bench.parse_judgement('{"verdict":"sufficient","reason":"합성 이유"}', False)
+        explore_bench.parse_judgement('{"verdict":"sufficient","reason":"합성 이유"}', False)
 
 
-def test_overlap_counts_distinct_reported_mails(reader, tmp_path):
+def test_overlap_counts_distinct_reported_mails(fake_explore, tmp_path):
     report = tmp_path / "R.jsonl"
-    batch = answer([question()], reader(5, 5, 8), report)
+    batch = answer([question()], fake_explore(5, 5, 8), report)
     judge(batch, {"verdict": "partial", "reason": "합성 판정"})
     result = rows(report)[0]
     assert result["reported_evidence"] == [1, 2, 3]
@@ -189,26 +189,26 @@ def test_overlap_counts_distinct_reported_mails(reader, tmp_path):
     assert result["overlap"] is True
 
 
-def test_judge_failure_is_excluded_from_denominators_and_keeps_payload(reader, tmp_path, monkeypatch):
+def test_judge_failure_is_excluded_from_denominators_and_keeps_payload(fake_explore, tmp_path, monkeypatch):
     monkeypatch.setattr(evaluation, "JUDGE_RETRY_DELAYS", (0, 0))
     report = tmp_path / "R.jsonl"
-    batch = answer([question(), question("b")], reader(1), report)
+    batch = answer([question(), question("b")], fake_explore(1), report)
     pending = [r["judge_input"] for r in rows(report)]
     invalid = {"verdict": "clean", "reason": "해당 없음"}
     used = judge(batch, invalid, invalid, invalid, {"verdict": "sufficient", "reason": "충분"})
     assert len(used) == 4
     assert [r["verdict"] for r in rows(report)] == ["judge_failed", "sufficient"]
     assert [r["judge_input"] for r in rows(report)] == pending
-    result = reader_bench.finish(batch)
+    result = explore_bench.finish(batch)
     assert result["judge_failed"] == 1
     assert result["sufficient_rate"] == 1
     assert result["by_type"]["body"]["sufficient_rate"] == 1
 
 
-def test_resume_judges_pending_line_without_rerunning_reader(reader, tmp_path):
+def test_resume_judges_pending_line_without_rerunning_explore(fake_explore, tmp_path):
     report = tmp_path / "R.jsonl"
     questions = [question()]
-    answer(questions, reader(1), report)
+    answer(questions, fake_explore(1), report)
     assert EXCERPT in rows(report)[0]["judge_input"]
 
     def unexpected(*args):
@@ -237,9 +237,9 @@ def test_resume_judges_pending_line_without_rerunning_reader(reader, tmp_path):
     assert judge(answer(questions, unexpected, report, resume=True)) == []
 
 
-def test_reader_failure_keeps_token_and_call_costs(reader, tmp_path):
+def test_explore_failure_keeps_token_and_call_costs(fake_explore, tmp_path):
     report = tmp_path / "R.jsonl"
-    batch = answer([question()], reader(fail=True), report)
+    batch = answer([question()], fake_explore(fail=True), report)
     assert judge(batch) == []
     result = rows(report)[0]
     assert result["verdict"] == "failed" and result["failed"]
@@ -247,12 +247,12 @@ def test_reader_failure_keeps_token_and_call_costs(reader, tmp_path):
     assert "실패한 공급자 응답" not in report.read_text(encoding="utf-8")
 
 
-def test_repeats_aggregate_per_run_rates_and_types(reader, tmp_path):
+def test_repeats_aggregate_per_run_rates_and_types(fake_explore, tmp_path):
     questions = [question(), question("b", kind="same_attachment")]
-    first = answer(questions, reader(1), tmp_path / "first.jsonl")
+    first = answer(questions, fake_explore(1), tmp_path / "first.jsonl")
     judge(first, {"verdict": "sufficient", "reason": "A"}, {"verdict": "partial", "reason": "B"})
-    second = answer(questions, reader(), tmp_path / "second.jsonl")
-    result = reader_bench.aggregate([reader_bench.finish(first), reader_bench.finish(second)])
+    second = answer(questions, fake_explore(), tmp_path / "second.jsonl")
+    result = explore_bench.aggregate([explore_bench.finish(first), explore_bench.finish(second)])
     assert result["sufficient_rate"] == {"mean": 0.25, "min": 0.0, "max": 0.5}
     assert result["sufficient_or_partial_rate"]["mean"] == 0.5
     assert result["overlap_rate"]["mean"] == 0.5
@@ -261,15 +261,15 @@ def test_repeats_aggregate_per_run_rates_and_types(reader, tmp_path):
     assert result["tool_errors"]["mean"] == result["zero_hits"]["mean"] == result["capped"]["mean"] == 2
 
 
-def test_reader_steps_override_is_scoped_and_validated():
-    original = reader_bench.reader.READER_STEPS
-    with reader_bench.reader_steps(20):
-        assert reader_bench.reader.READER_STEPS == 20
-        assert reader_bench._empty_row(question().turns[0])["reader_steps"] == 20
-    assert original == reader_bench.reader.READER_STEPS
-    with reader_bench.reader_steps(None):
-        assert original == reader_bench.reader.READER_STEPS
-    with pytest.raises(ValueError), reader_bench.reader_steps(0):
+def test_explore_steps_override_is_scoped_and_validated():
+    original = explore_bench.explore.EXPLORE_STEPS
+    with explore_bench.explore_steps(20):
+        assert explore_bench.explore.EXPLORE_STEPS == 20
+        assert explore_bench._empty_row(question().turns[0])["explore_steps"] == 20
+    assert original == explore_bench.explore.EXPLORE_STEPS
+    with explore_bench.explore_steps(None):
+        assert original == explore_bench.explore.EXPLORE_STEPS
+    with pytest.raises(ValueError), explore_bench.explore_steps(0):
         pass
 
 
@@ -295,7 +295,7 @@ def test_benchmark_counts_image_tool_calls_and_questions(tmp_path):
     row = batch.rows[q.id]
     assert row["reported_evidence"] == [1] and row["reported_mail_ids"] == [1]
     assert row["llm_calls"] == 3
-    result = reader_bench.finish(batch)
+    result = explore_bench.finish(batch)
     for group in (result, result["by_type"]["image_only"]):
         assert group["ask_image_calls"] == 1 and group["image_questions"] == 2
 
@@ -314,10 +314,10 @@ def test_benchmark_collects_attachment_evidence_and_counts_calls(tmp_path, capsy
     assert row["history"] and row["judge_input"]
     assert deps.read.attachment_calls == [("보고서", False, 20)]
     assert row["trace"]["tools"][1]["repeated"]
-    result = reader_bench.finish(batch)
+    result = explore_bench.finish(batch)
     for group in (result, result["by_type"]["same_attachment"]):
         assert group["find_attachment_calls"] == 2
-    _print_reader_bench(result)
+    _print_explore_bench(result)
     assert "find_attachment 호출 2" in capsys.readouterr().out
 
 
@@ -325,14 +325,14 @@ def test_benchmark_records_interim_and_final_reports_after_rebuilding(tmp_path, 
     q = question()
     path = "mails/2026-11/m-000001.md"
     header = f"제목: {row().subject}"
-    from .test_reader import _reader_limit
+    from .test_explore import _explore_limit
 
     deps = setup(
         tool("sh", command=f"cat {path}"),
         tool("report", quotes=[{"source": 2, "quote": BODY}], note="합성 중간"),
         tool("sh", command="cat " + "가" * 20000),
         tool("report", quotes=[{"source": 1, "quote": header}], note=""),
-        input_chars=_reader_limit(1200),
+        input_chars=_explore_limit(1200),
         per_call=TokenUsage(250, 100, 50),
     )
     original = deps.read.mails[1]
@@ -351,13 +351,13 @@ def test_benchmark_records_interim_and_final_reports_after_rebuilding(tmp_path, 
     ]
     assert saved["tokens"] == {"input": 1000, "cached_input": 400, "output": 200}
     assert sum(e["tokens"]["cached_input"] for e in saved["history"] if "call" in e) == 400
-    result = reader_bench.finish(batch)
+    result = explore_bench.finish(batch)
     for group in (result, result["by_type"]["body"]):
         assert group["interim_reports"] == group["interim_registered_quotes"] == 1
         assert group["report_registered_quotes"] == 1
         assert group["rebuild_count"] == 2 and group["fold_count"] == folds
         assert group["cache_hit_rate"] == 0.4
-    _print_reader_bench(result)
+    _print_explore_bench(result)
     output = capsys.readouterr().out
     assert all(
         label in output
@@ -390,8 +390,24 @@ def test_benchmark_cache_hit_rate_is_weighted_by_input_tokens():
             ],
         ),
     ]
-    result = reader_bench._metrics(rows)
+    result = explore_bench._metrics(rows)
     assert result["cache_hit_rate"] == 0.45
     assert result["fold_count"] == result["report_registered_quotes"] == 1
     assert result["interim_reports"] == result["interim_registered_quotes"] == result["rebuild_count"] == 0
-    assert reader_bench._metrics([])["cache_hit_rate"] is None
+    assert explore_bench._metrics([])["cache_hit_rate"] is None
+
+
+def test_explore_bench_resumes_and_rejudges_legacy_step_limit(fake_explore, tmp_path):
+    report = tmp_path / "old.jsonl"
+    questions = [question()]
+    answer(questions, fake_explore(), report)
+    row = rows(report)[0]
+    row["reader_steps"] = row.pop("explore_steps")
+    report.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    batch = answer(questions, lambda _: pytest.fail("rerun"), report, resume=True)
+    assert batch.rows["a"]["explore_steps"] == row["reader_steps"]
+    out, metrics = explore_bench.rejudge_report(
+        report, explore_bench.BenchJudges(lambda *_: pytest.fail("judge"))
+    )
+    assert metrics["questions"] == 1 and rows(out)[0]["explore_steps"] == row["reader_steps"]
+    assert "reader_steps" in rows(report)[0]

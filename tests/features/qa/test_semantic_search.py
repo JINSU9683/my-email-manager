@@ -7,7 +7,7 @@ from mailmgr.app.qa_read import QaReader
 from mailmgr.app.qa_search import QaSearch
 from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
 from mailmgr.core.store import Store
-from mailmgr.features.qa import evidence
+from mailmgr.features.qa import semantic_search
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.ports import FileRef, SearchOutcome
@@ -26,7 +26,7 @@ EMPTY = {"quotes": [], "new_query": "납품 일정"}
 
 
 def find(deps, ledger=None, **kwargs):
-    return evidence.find_evidence(
+    return semantic_search.semantic_search(
         "납품일?",
         deps=deps,
         ledger=ledger if ledger is not None else Ledger(),
@@ -44,7 +44,7 @@ def test_relevant_candidates_become_evidence():
     query, args = deps.search.calls[0]
     assert query == "납품일?" and args["limit"] == 8 and args["ready_wait"] == 15
     assert args["variants"] == ("납기",) and args["evidence_chunks"] == 3
-    assert [c[0] for c in deps.llm.calls] == ["qa_evidence"]
+    assert [c[0] for c in deps.llm.calls] == ["qa_semantic_search"]
 
 
 def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
@@ -94,7 +94,7 @@ def test_without_filters_rewrites_then_starts_direct_exploration():
     ledger = Ledger()
     result = find(deps, ledger)
     assert result.evidence == () and ledger.research_used == 2
-    assert [c[0] for c in deps.llm.calls] == ["qa_evidence", "qa_evidence", "qa_reader"]
+    assert [c[0] for c in deps.llm.calls] == ["qa_semantic_search", "qa_semantic_search", "qa_explore"]
     (message,) = deps.llm.calls[-1][1]
     assert "sh의 find나 grep으로 시작하세요" in message.text
 
@@ -157,7 +157,7 @@ def test_cancel_between_steps():
 
     deps.llm.after_call = cancel
     with pytest.raises(InterruptedError):
-        evidence.find_evidence(BODY, deps=deps, ledger=ledger, budget=Budget(), check_cancel=check)
+        semantic_search.semantic_search(BODY, deps=deps, ledger=ledger, budget=Budget(), check_cancel=check)
     assert ledger.numbers == frozenset()
 
 
@@ -186,7 +186,7 @@ def test_multiline_input_fits_context_as_one_line_per_source():
     ledger.research_used = 2
     find(deps, ledger)
     message = deps.llm.calls[0][1][0].text
-    assert len(message) + 700 <= deps.llm.input_chars("qa_evidence", body_only=True)
+    assert len(message) + 700 <= deps.llm.input_chars("qa_semantic_search", body_only=True)
     assert len(message.splitlines()) == 10
 
 
@@ -194,7 +194,7 @@ def test_multiline_input_fits_context_as_one_line_per_source():
 def test_local_grader_marks_obvious_passage(tmp_path):
     deps, ledger = local_deps(tmp_path), Ledger()
     ledger.research_used = 2
-    result = evidence.find_evidence(
+    result = semantic_search.semantic_search(
         "납품은 언제로 확정되었나요?",
         deps=deps,
         ledger=ledger,
@@ -243,7 +243,7 @@ def test_direct_without_filters_falls_back_to_okf_once():
     ledger = Ledger()
     assert find(deps, ledger, evidence_mode="direct").evidence == ()
     assert len(deps.search.calls) == 1 and ledger.research_used == 1
-    assert [call[0] for call in deps.llm.calls] == ["qa_reader"]
+    assert [call[0] for call in deps.llm.calls] == ["qa_explore"]
 
 
 @pytest.mark.parametrize("mode", ["grader", "direct"])
@@ -272,7 +272,7 @@ def test_history_off_is_equivalent_to_legacy_evidence_and_side_effects(mode):
         )
 
 
-def test_evidence_history_records_candidate_trimming_quotes_and_search_strategies():
+def test_semantic_search_history_records_candidate_trimming_quotes_and_search_strategies():
     from features.qa.fakes import row
     from mailmgr.features.qa.ports import Candidate
 
@@ -362,7 +362,7 @@ def test_history_records_invalid_grader_output_and_cost():
 
 @pytest.mark.parametrize("mode", ["grader", "direct"])
 @pytest.mark.parametrize("allow", [False, True])
-def test_evidence_history_marks_or_runs_reader_fallback(mode, allow):
+def test_semantic_search_history_marks_or_runs_reader_fallback(mode, allow):
     replies = ([{"quotes": []}] if mode == "grader" else []) + [tool("report", quotes=[], note="")]
     deps = setup(*replies, outcomes=[SearchOutcome((), False)])
     result = find(deps, evidence_mode=mode, history=True, explore_fallback=allow)
@@ -373,7 +373,7 @@ def test_evidence_history_marks_or_runs_reader_fallback(mode, allow):
     else:
         assert result.history[-2] == {"would_explore": True}
     assert [call[0] for call in deps.llm.calls] == (
-        (["qa_evidence"] if mode == "grader" else []) + (["qa_reader"] if allow else [])
+        (["qa_semantic_search"] if mode == "grader" else []) + (["qa_explore"] if allow else [])
     )
 
 
@@ -474,7 +474,7 @@ def test_grader_reports_numbered_sources_with_verbatim_table_and_source_rejectio
     assert ledger.get(result.evidence[1]).header["file"] == "결재.png"
     message = deps.llm.calls[0][1][0].text
     banner, question, *sources = message.splitlines()
-    assert banner == evidence.DATA_BANNER
+    assert banner == semantic_search.DATA_BANNER
     assert question == "질문: 납품일?"
     assert '"n"' not in message and '"candidates"' not in message
     heading = "메일 1·2026-11-01·담당자 <other@x>·납품 일정 1"
@@ -513,7 +513,7 @@ def test_grader_splits_input_budget_per_chunk():
     sent = [s["sent_chars"] for c in result.history[0]["candidates"] for s in c["chunks"]]
     assert len(sent) == 24 and 0 < min(sent) == max(sent) < len(text)
     message = deps.llm.calls[0][1][0].text
-    assert len(message) + 700 <= deps.llm.input_chars("qa_evidence", body_only=True)
+    assert len(message) + 700 <= deps.llm.input_chars("qa_semantic_search", body_only=True)
     assert [line.split("]", 1)[0] for line in message.splitlines()[2:]] == [
         f"[원천 {number}" for number in range(1, 25)
     ]
@@ -601,7 +601,7 @@ def test_grader_retries_report_with_same_mail_hint_and_keeps_first_evidence():
 
     assert [ledger.get(n).text for n in result.evidence] == [BODY, header]
     assert ledger.numbers == {1, 2} and result.note == "첫 메모"
-    assert [call[0] for call in deps.llm.calls] == ["qa_evidence", "qa_evidence"]
+    assert [call[0] for call in deps.llm.calls] == ["qa_semantic_search", "qa_semantic_search"]
     first_messages, retry_messages = [call[1] for call in deps.llm.calls]
     assert retry_messages[0] == first_messages[0]
     assert retry_messages[1].type == "ai" and json.loads(retry_messages[1].text) == first
@@ -659,7 +659,9 @@ def test_grader_retry_fits_context_and_keeps_report_and_feedback():
 
     assert result.evidence == (1,)
     retry_messages = deps.llm.calls[1][1]
-    assert sum(len(m.text) for m in retry_messages) <= deps.llm.input_chars("qa_evidence", body_only=True)
+    assert sum(len(m.text) for m in retry_messages) <= deps.llm.input_chars(
+        "qa_semantic_search", body_only=True
+    )
     assert json.loads(retry_messages[1].text) == first
     assert json.loads(retry_messages[-1].text)["rejected"]
     assert retry_messages[0].text.splitlines()[2].startswith("[원천 1] (본문)")
@@ -686,10 +688,10 @@ def test_quotes_beyond_forty_in_one_response_are_dropped_without_retry():
         deps.read.mails[n] = replace(deps.read.mails[1], row=row(n))
     ledger = Ledger()
     result = find(deps, ledger, history=True)
-    assert len(result.evidence) == evidence.MAX_RESPONSE_QUOTES == 40
+    assert len(result.evidence) == semantic_search.MAX_RESPONSE_QUOTES == 40
     assert len([e for e in result.history if "register" in e]) == 40
     assert [e["quotes_over_limit"] for e in result.history if "quotes_over_limit" in e] == [8]
-    assert [stage for stage, *_ in deps.llm.calls] == ["qa_evidence"]
+    assert [stage for stage, *_ in deps.llm.calls] == ["qa_semantic_search"]
 
 
 def test_grader_cut_at_output_limit_is_recorded_as_output_limit():

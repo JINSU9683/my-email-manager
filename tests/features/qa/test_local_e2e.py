@@ -16,7 +16,7 @@ from .fakes import LOCAL_DISABLED, FakeRead, FakeSearch
 @pytest.mark.parametrize("mode", ["native", "json"])
 def test_local_model_answers_synthetic_question_with_correct_citation(tmp_path, mode):
     store = open_store(tmp_path / "data", tmp_path / "config")
-    for stage in ("qa_main", "qa_reader"):
+    for stage in ("qa_main", "qa_explore"):
         save_stage(store.config, replace(load_stage(store.config, stage), tool_mode=mode))
     read = FakeRead()
     llm = QaLlm(store, LlmGateway(MemoryCredentialStore(), tmp_path / "logs", config=store.config))

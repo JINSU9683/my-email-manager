@@ -11,12 +11,13 @@ from mailmgr.app.assembly import open_store
 from mailmgr.core.llm import DataClass, LlmResult
 from mailmgr.core.llm.config import Endpoint, EndpointKind, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.features.qa import evaluation, reader
+from mailmgr.features.qa import evaluation
+from mailmgr.features.qa import explore as explore_agent
 from mailmgr.features.qa.ports import EvidenceResult
 from mailmgr.features.qa.runner import QaRunner
 
 
-def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp_path, monkeypatch, capsys):
+def test_bench_explore_runs_all_repeats_before_judging_and_does_not_save_eval(tmp_path, monkeypatch, capsys):
     data, config = tmp_path / "data", tmp_path / "config"
     store = open_store(data, config)
     runner = QaRunner(data, lambda _: setup(), config=store.config)
@@ -24,7 +25,7 @@ def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp
         save_endpoint(
             store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid", frozenset(DataClass))
         )
-    save_stage(store.config, replace(load_stage(store.config, "qa_reader"), endpoint="first"))
+    save_stage(store.config, replace(load_stage(store.config, "qa_explore"), endpoint="first"))
     save_stage(store.config, replace(load_stage(store.config, "qa_eval_judge"), endpoint="second"))
     store.close()
     events = []
@@ -35,7 +36,7 @@ def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp
     )
 
     def explore(task, *, ledger, **kwargs):
-        assert load_stage(runner.config, "qa_reader").endpoint == "second"
+        assert load_stage(runner.config, "qa_explore").endpoint == "second"
         events.append("read")
         number = ledger.add_chunk(4, "합성 근거", header={})
         return EvidenceResult((number,), note="화면에 나오지 않는 합성 메모")
@@ -46,7 +47,7 @@ def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp
 
         def prepare(self, stage, messages, *args, **kwargs):
             assert "합성 근거" in messages[0].content
-            assert load_stage(runner.config, "qa_reader").endpoint == "first"
+            assert load_stage(runner.config, "qa_explore").endpoint == "first"
             configured = load_stage(runner.config, stage)
 
             def run_detached():
@@ -56,7 +57,7 @@ def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp
 
             return SimpleNamespace(st=configured, run_detached=run_detached)
 
-    monkeypatch.setattr(reader, "explore", explore)
+    monkeypatch.setattr(explore_agent, "explore", explore)
     monkeypatch.setattr(qa, "LlmGateway", Gateway)
     monkeypatch.setenv("MAILMGR_CONFIG_DIR", str(config))
     questions = tmp_path / "qa.json"
@@ -65,7 +66,7 @@ def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp
     cli.main(
         [
             "qa",
-            "bench-reader",
+            "bench-explore",
             "--data-dir",
             str(data),
             "--qa-file",
@@ -103,7 +104,7 @@ def test_bench_reader_runs_all_repeats_before_judging_and_does_not_save_eval(tmp
     ("mode", "stages"),
     [("local", ["qa_eval_judge"]), ("external", ["qa_eval_judge_external", "qa_eval_judge_backup"])],
 )
-def test_reader_judge_uses_configured_stages_with_packaged_prompt(tmp_path, monkeypatch, mode, stages):
+def test_explore_judge_uses_configured_stages_with_packaged_prompt(tmp_path, monkeypatch, mode, stages):
     data = tmp_path / "data"
     store = open_store(data, tmp_path / "config")
     config = store.config
@@ -129,7 +130,7 @@ def test_reader_judge_uses_configured_stages_with_packaged_prompt(tmp_path, monk
             return prepared
 
     monkeypatch.setattr(qa, "LlmGateway", Gateway)
-    judges = qa.build_reader_judge(data, config, mode=mode)
+    judges = qa.build_bench_judge(data, config, mode=mode)
     assert judges.primary("합성 채점 입력", False).verdict == "clean"
     if mode == "external":
         assert judges.backup("합성 채점 입력", False).verdict == "clean"
@@ -175,7 +176,7 @@ def _report_row(qid, verdict, *, has_input=False, known=True):
 @pytest.mark.parametrize(
     ("mode", "stage"), [("local", "qa_eval_judge"), ("external", "qa_eval_judge_external")]
 )
-def test_bench_reader_rejudge_keeps_originals_and_distributes_judge_calls(
+def test_bench_explore_rejudge_keeps_originals_and_distributes_judge_calls(
     tmp_path, monkeypatch, capsys, mode, stage
 ):
     data, config = tmp_path / "data", tmp_path / "config"
@@ -234,7 +235,7 @@ def test_bench_reader_rejudge_keeps_originals_and_distributes_judge_calls(
     cli.main(
         [
             "qa",
-            "bench-reader",
+            "bench-explore",
             "--data-dir",
             str(data),
             "--rejudge",
@@ -280,17 +281,17 @@ def test_bench_reader_rejudge_keeps_originals_and_distributes_judge_calls(
         ["--reader-steps", "10"],
     ],
 )
-def test_bench_reader_rejudge_rejects_reader_options(option, capsys):
+def test_bench_explore_rejudge_rejects_reader_options(option, capsys):
     with pytest.raises(SystemExit) as error:
-        cli.main(["qa", "bench-reader", "--rejudge", "report.jsonl", *option])
+        cli.main(["qa", "bench-explore", "--rejudge", "report.jsonl", *option])
     assert error.value.code == 1
     message = capsys.readouterr().err.splitlines()
     assert len(message) == 1 and "--rejudge" in message[0] and option[0] in message[0]
 
 
-def test_bench_reader_rejudge_rejects_an_output_that_is_also_an_input(tmp_path, monkeypatch, capsys):
+def test_bench_explore_rejudge_rejects_an_output_that_is_also_an_input(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("MAILMGR_CONFIG_DIR", str(tmp_path / "config"))
-    monkeypatch.setattr(qa, "build_reader_judge", lambda *a, **kw: pytest.fail("채점기를 만들었습니다"))
+    monkeypatch.setattr(qa, "build_bench_judge", lambda *a, **kw: pytest.fail("채점기를 만들었습니다"))
     originals = [tmp_path / name for name in ("base.jsonl", "base.rejudged-local.jsonl")]
     for path in originals:
         path.write_text("\n", encoding="utf-8")
@@ -298,7 +299,7 @@ def test_bench_reader_rejudge_rejects_an_output_that_is_also_an_input(tmp_path, 
         cli.main(
             [
                 "qa",
-                "bench-reader",
+                "bench-explore",
                 "--data-dir",
                 str(tmp_path / "data"),
                 "--rejudge",
@@ -310,3 +311,22 @@ def test_bench_reader_rejudge_rejects_an_output_that_is_also_an_input(tmp_path, 
     assert error.value.code == 1
     assert "원본 보고서와 결과 파일의 경로가 겹칩니다" in capsys.readouterr().err
     assert [path.read_text(encoding="utf-8") for path in originals] == ["\n", "\n"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [("bench-reader", "bench-explore"), ("bench-evidence", "bench-semantic-search")],
+)
+def test_legacy_bench_alias_dispatches_and_stays_hidden(monkeypatch, capsys, old, new):
+    commands = []
+    monkeypatch.setattr(cli, "_qa_bench", lambda args: commands.append(vars(args)) or 0)
+    cli.main(["qa", new, "--rejudge", "report.jsonl"])
+    assert capsys.readouterr().err == ""
+    cli.main(["qa", old, "--rejudge", "report.jsonl"])
+    assert commands[0] == commands[1]
+    warning = capsys.readouterr().err.splitlines()
+    assert len(warning) == 1 and f"mailmgr qa {new}" in warning[0]
+    with pytest.raises(SystemExit, match="0"):
+        cli.main(["qa", "--help"])
+    help_text = capsys.readouterr().out
+    assert new in help_text and old not in help_text

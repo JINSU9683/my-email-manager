@@ -23,6 +23,7 @@ from mailmgr.core.store import now_utc
 from mailmgr.features.qa.domain.answer import Citation, parse_draft
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.evaluation_text import judge_json, normalize, strip_citations
+from mailmgr.features.qa.events import upgrade_explore_trace
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
 from mailmgr.features.qa.runner import error_code, tokens_of
@@ -723,6 +724,7 @@ def answer_all(
     selected = sample_questions(questions, sample, seed)
 
     def restore(q: Question, row: dict[str, Any]) -> bool:
+        _upgrade_report_processes(row)
         if row.get("type") != q.type or row.get("questions") != [t.question for t in q.turns]:
             raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
         score = row["score"]
@@ -1144,6 +1146,12 @@ def _report_question(row: Mapping[str, Any], known: Mapping[str, Question]) -> Q
     )
 
 
+def _upgrade_report_processes(row: Mapping[str, Any]) -> None:
+    for turn in row.get("turns") or ():
+        if isinstance(turn, dict) and isinstance(process := turn.get("process"), dict):
+            upgrade_explore_trace(process)
+
+
 def _read_report(path: Path) -> Iterator[dict[str, Any]]:
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
@@ -1151,6 +1159,7 @@ def _read_report(path: Path) -> Iterator[dict[str, Any]]:
             if not isinstance(row, dict) or not isinstance(row.get("score"), dict):
                 raise ValueError
             row["id"], row["type"]
+            _upgrade_report_processes(row)
             yield row
 
 

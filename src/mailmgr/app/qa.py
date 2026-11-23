@@ -31,7 +31,7 @@ from mailmgr.core.llm.gateway import _is_local_ollama
 from mailmgr.core.llm.prompts import prompt_version, remember_prompt
 from mailmgr.core.llm.runs import insert_run
 from mailmgr.core.store import Store
-from mailmgr.features.qa import evaluation, reader_bench
+from mailmgr.features.qa import evaluation, explore_bench
 from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import QaRunner
@@ -262,28 +262,28 @@ def build_judge(
     )
 
 
-def build_reader_judge(
+def build_bench_judge(
     data_dir: Path,
     config: ConfigStore,
     *,
     mode: evaluation.JudgeMode = "local",
     endpoints: tuple[str, ...] = (),
-) -> reader_bench.ReaderJudges:
+) -> explore_bench.BenchJudges:
     caller = _JudgeCaller(data_dir, config, None, endpoints)
 
-    def stage_judge(stage: str) -> reader_bench.ReaderJudge:
-        def judge(payload: str, has_answer: bool) -> evaluation.JudgeValue[reader_bench.ReaderJudgement]:
+    def stage_judge(stage: str) -> explore_bench.BenchJudge:
+        def judge(payload: str, has_answer: bool) -> evaluation.JudgeValue[explore_bench.BenchJudgement]:
             return caller.parse(
                 stage,
                 payload,
-                lambda text: reader_bench.parse_judgement(text, has_answer),
+                lambda text: explore_bench.parse_judgement(text, has_answer),
                 prompt_name="qa_eval_reader_judge",
             )
 
         return judge
 
     if mode == "external":
-        return reader_bench.ReaderJudges(
+        return explore_bench.BenchJudges(
             stage_judge(JUDGE_EXTERNAL_STAGE), stage_judge(JUDGE_BACKUP_STAGE), mode, caller.lane_count
         )
-    return reader_bench.ReaderJudges(stage_judge(JUDGE_STAGE), lane_count=caller.lane_count)
+    return explore_bench.BenchJudges(stage_judge(JUDGE_STAGE), lane_count=caller.lane_count)

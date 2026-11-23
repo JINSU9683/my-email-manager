@@ -10,8 +10,8 @@ from langchain_core.messages import HumanMessage
 from mailmgr.features.qa.domain.answer import Draft, Unit
 from mailmgr.features.qa.domain.ledger import Evidence, Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.explore import row_header
 from mailmgr.features.qa.ports import Deps
-from mailmgr.features.qa.reader import row_header
 
 SOURCE_CHARS = 300  # 계산 근거의 입력 근거 글 길이
 

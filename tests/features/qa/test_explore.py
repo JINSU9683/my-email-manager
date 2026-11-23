@@ -5,7 +5,8 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from mailmgr.core.llm.gateway import LlmResult
-from mailmgr.features.qa import reader, verify
+from mailmgr.features.qa import explore as explore_agent
+from mailmgr.features.qa import verify
 from mailmgr.features.qa.domain import vshell
 from mailmgr.features.qa.domain.answer import Draft, Unit
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -26,7 +27,7 @@ from .fakes import BODY, SIGNATURES, row, setup, signed, tool
 def explore(deps, ledger=None, **kwargs):
     if "mail_id" in kwargs:
         kwargs["mail_ids"] = [kwargs.pop("mail_id")]
-    return reader.explore(
+    return explore_agent.explore(
         "납품일을 찾아 주세요",
         deps=deps,
         ledger=ledger if ledger is not None else Ledger(),
@@ -80,7 +81,7 @@ def test_benchmark_history_is_opt_in():
 
 
 def test_benchmark_history_records_actions_in_order(monkeypatch):
-    monkeypatch.setattr(reader, "READER_STEPS", 4)
+    monkeypatch.setattr(explore_agent, "EXPLORE_STEPS", 4)
     path = "mails/2026-11/m-000001.md"
     read = sh(f"cat {path}")
     miss = sh(f"grep '없는검색어' {path}")
@@ -169,7 +170,7 @@ def test_benchmark_history_records_failure_and_timeout():
     now = [0.0]
     budget = Budget(clock=lambda: now[0])
     now[0] = 181
-    timed_out = reader.explore(
+    timed_out = explore_agent.explore(
         "읽기", deps=setup(), ledger=Ledger(), budget=budget, check_cancel=lambda: None, history=True
     )
     assert timed_out.history == [{"end": "time"}]
@@ -193,7 +194,7 @@ def test_reads_then_reports_verified_quotes():
     assert ledger.get(1).mail_id == 1 and ledger.get(1).text == BODY
 
 
-def test_reader_history_keeps_provider_message():
+def test_explore_history_keeps_provider_message():
     deps = setup(
         signed(*(sh("cat mails/2026-11/m-000001.md") for _ in range(4))),
         tool("report", quotes=[], note=""),
@@ -208,7 +209,7 @@ def test_reader_history_keeps_provider_message():
 
 
 def test_step_cap_forces_report_only_call():
-    steps = reader.READER_STEPS
+    steps = explore_agent.EXPLORE_STEPS
     deps = setup(
         *[sh("cat mails/2026-11/m-000001.md") for _ in range(steps)], tool("report", quotes=[], note="")
     )
@@ -329,12 +330,14 @@ def test_cancel_during_read_and_expired_budget_never_register_evidence():
             raise InterruptedError
 
     with pytest.raises(InterruptedError):
-        reader.explore("읽기", deps=deps, ledger=ledger, budget=Budget(), check_cancel=check, mail_ids=[1])
+        explore_agent.explore(
+            "읽기", deps=deps, ledger=ledger, budget=Budget(), check_cancel=check, mail_ids=[1]
+        )
     assert not ledger.numbers
     now = [0.0]
     budget = Budget(clock=lambda: now[0])
     now[0] = 181
-    reader.explore(
+    explore_agent.explore(
         "읽기", deps=setup(), ledger=ledger, budget=budget, check_cancel=lambda: None, mail_ids=[1]
     )
     assert not ledger.numbers
@@ -351,7 +354,9 @@ def test_expired_budget_does_not_start_okf_navigation():
 
     deps.read.okf_read = forbidden
     assert (
-        reader.explore("읽기", deps=deps, ledger=Ledger(), budget=budget, check_cancel=lambda: None).evidence
+        explore_agent.explore(
+            "읽기", deps=deps, ledger=Ledger(), budget=budget, check_cancel=lambda: None
+        ).evidence
         == ()
     )
 
@@ -602,7 +607,7 @@ def test_shell_starts_with_mail_headers_or_search_hint(ids):
 def test_shell_trace_marks_tool_errors_and_the_report_only_call():
     deps = setup(
         sh("grep -E '('"),
-        *[sh("ls") for _ in range(reader.READER_STEPS - 1)],
+        *[sh("ls") for _ in range(explore_agent.EXPLORE_STEPS - 1)],
         tool("report", quotes=[], note=""),
     )
     trace = explore(deps).trace
@@ -723,7 +728,7 @@ def test_mail_header_and_body_are_separate_evidence():
 
 @pytest.mark.parametrize("at_cap", [False, True])
 def test_report_retry_explains_rejections_and_keeps_first_evidence(monkeypatch, at_cap):
-    monkeypatch.setattr(reader, "READER_STEPS", 1 if at_cap else 3)
+    monkeypatch.setattr(explore_agent, "EXPLORE_STEPS", 1 if at_cap else 3)
     header = "받는 사람: 나 <me@x>"
     foreign = "별도 메일에만 있는 확인 내용"
     kept = {"source": 2, "quote": BODY}
@@ -815,7 +820,7 @@ def test_mail_header_lists_the_paths_used_to_read_attachments():
     assert "첨부 글" in files["output"] and "이미지 글" in files["output"]
 
 
-def test_reader_ask_image_registers_answers_without_report():
+def test_explore_ask_image_registers_answers_without_report():
     import base64
 
     question = "그래프의 선은 무슨 색인가요?"
@@ -864,7 +869,7 @@ def test_reader_ask_image_registers_answers_without_report():
     assert "그림 2: 이 이미지에 없음" in event["output"]
 
 
-def test_reader_ask_image_reuses_results_within_two_call_limit():
+def test_explore_ask_image_reuses_results_within_two_call_limit():
     call = tool("ask_image", mail_id=1, question="선의 색은?")
     deps = setup(
         call,
@@ -884,7 +889,7 @@ def test_reader_ask_image_reuses_results_within_two_call_limit():
     assert "[1]" in events[1]["output"] and "2번" in events[2]["output"]
 
 
-def test_reader_find_attachment_shares_main_output_and_evidence(monkeypatch):
+def test_explore_find_attachment_shares_main_output_and_evidence(monkeypatch):
     call = tool("find_attachment", name="설계", order="newest", limit=2)
     deps = setup(call, tool("report", quotes=[], note=""))
     v1 = FileVersion("v1", "설계_v1.pdf", 1, 2, False, row(1))
@@ -905,7 +910,7 @@ def test_reader_find_attachment_shares_main_output_and_evidence(monkeypatch):
     main_ledger = Ledger()
     main_text = Executor(deps, main_ledger, Budget(), lambda: None).execute(call)
     assert main_text == (
-        reader.DATA_BANNER + "\n"
+        explore_agent.DATA_BANNER + "\n"
         "조회 조건 [1], 2통\n"
         "첨부: 설계_v1.pdf 판 1/2 처음 [2] (메일 1·2026-11-01·담당자) 다시 실림 [3], [4]\n"
         "다른 판: 설계_v2.pdf 판 2/2 최신판 처음 [5] (메일 4·2026-11-04·담당자)"
@@ -934,10 +939,10 @@ def test_reader_find_attachment_shares_main_output_and_evidence(monkeypatch):
     (response,) = [m for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage) and m.name == call.name]
     assert event["output"] == response.text
     payload = json.loads(response.text.split("\n", 1)[1])
-    assert reader.DATA_BANNER + "\n" + payload["output"] == main_text
+    assert explore_agent.DATA_BANNER + "\n" + payload["output"] == main_text
 
 
-def test_reader_find_attachment_empty_results_and_fourth_call_limit():
+def test_explore_find_attachment_empty_results_and_fourth_call_limit():
     calls = [tool("find_attachment", name=f"없는 파일 {i}") for i in range(1, 5)]
     deps = setup(*calls, tool("report", quotes=[], note=""))
     deps.read.mails.clear()
@@ -967,7 +972,7 @@ def test_reader_find_attachment_empty_results_and_fourth_call_limit():
         {"name": "파일", "other": 3},
     ],
 )
-def test_reader_find_attachment_rejects_invalid_args_without_search(args):
+def test_explore_find_attachment_rejects_invalid_args_without_search(args):
     call = tool("find_attachment", **args)
     deps = setup(call, tool("report", quotes=[], note=""))
 
@@ -978,9 +983,9 @@ def test_reader_find_attachment_rejects_invalid_args_without_search(args):
     assert entry["tool"] == call.name and entry["error"]
 
 
-def _reader_limit(limit):
+def _explore_limit(limit):
     # FakeLlm subtracts 500 characters of system prompt for its body-only limit.
-    return limit + reader._tool_reserve(reader.READER_TOOLS) + reader.FIT_MARGIN + 500
+    return limit + explore_agent._tool_reserve(explore_agent.EXPLORE_TOOLS) + explore_agent.FIT_MARGIN + 500
 
 
 def _strict_gateway(deps):
@@ -1019,7 +1024,7 @@ def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
         sh("pwd"),
         sh("pwd"),
         tool("report", quotes=[keep], note="최종 메모"),
-        input_chars=_reader_limit(1600),
+        input_chars=_explore_limit(1600),
         per_call=TokenUsage(300, 110, 40),
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 1550)
@@ -1043,15 +1048,15 @@ def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
         "중간 보고다. 오래된 결과를 접기 전에 답에 필요한 인용을 report로 남겨라. "
         "탐색은 이어진다. 남길 것이 없으면 quotes를 비운다."
     )
-    assert sum(reader._chars(m) for m in small[1]) <= 0.7 * 1600
-    assert sum(reader._chars(m) for m in interim[1][:-1]) > 0.7 * 1600
+    assert sum(explore_agent._chars(m) for m in small[1]) <= 0.7 * 1600
+    assert sum(explore_agent._chars(m) for m in interim[1][:-1]) > 0.7 * 1600
     view = next(e["interim_view"] for e in result.history if "interim_view" in e)
-    assert view["before"] == view["after"] == sum(reader._chars(m) for m in interim[1])
+    assert view["before"] == view["after"] == sum(explore_agent._chars(m) for m in interim[1])
     assert view["batches"] == 2
     initial, summary, call, response = rebuilt[1]
     assert initial == first[1][0] and isinstance(summary, HumanMessage)
     assert BODY in summary.text and "[1]" in summary.text and path in summary.text
-    assert "원천 번호는 계속 유효하다" in summary.text and reader.DATA_BANNER in summary.text
+    assert "원천 번호는 계속 유효하다" in summary.text and explore_agent.DATA_BANNER in summary.text
     assert isinstance(call, AIMessage) and call.additional_kwargs[SIGNATURES] == {"g0": "sig-g0"}
     assert isinstance(response, ToolMessage) and response.name == "report" and response.tool_call_id == "g0"
     assert response.text == (
@@ -1070,11 +1075,11 @@ def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
         dict(bad, registered=None, reason="원천 99를 읽은 적이 없습니다."),
     ]
     rebuild = next(e["rebuild"] for e in result.history if "rebuild" in e)
-    assert rebuild["before"] > rebuild["after"] == sum(reader._chars(m) for m in rebuilt[1])
+    assert rebuild["before"] > rebuild["after"] == sum(explore_agent._chars(m) for m in rebuilt[1])
 
 
 def test_interim_and_final_reports_share_limits_but_not_the_step_cap(monkeypatch):
-    monkeypatch.setattr(reader, "READER_STEPS", 2)
+    monkeypatch.setattr(explore_agent, "EXPLORE_STEPS", 2)
     parts = [f"합성 납품 기록 번호 {i:02d}번입니다." for i in range(7)]
     items = [{"source": 2, "quote": part} for part in parts]
     duplicate = {**items[0], "quote": parts[0].replace(" ", "")}
@@ -1084,7 +1089,7 @@ def test_interim_and_final_reports_share_limits_but_not_the_step_cap(monkeypatch
         sh("pwd"),
         tool("report", quotes=[duplicate, items[4], items[5]], note="첫 최종 보고"),
         tool("report", quotes=[duplicate, items[6]], note=""),
-        input_chars=_reader_limit(1800),
+        input_chars=_explore_limit(1800),
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body="\n".join(parts) + "\n" + "가" * 1450)
     ledger = Ledger()
@@ -1097,7 +1102,7 @@ def test_interim_and_final_reports_share_limits_but_not_the_step_cap(monkeypatch
     assert result.trace["interim_registered_quotes"] == 4
     assert result.trace["report_registered_quotes"] == 1 and result.trace["report_retries"] == 1
     assert result.trace["rejected_quotes"] == 2
-    assert deps.llm.calls[3][1][-1].text == reader.REPORT_ONLY
+    assert deps.llm.calls[3][1][-1].text == explore_agent.REPORT_ONLY
     assert [[spec.name for spec in call[2]] for call in deps.llm.calls[3:]] == [["report"], ["report"]]
     event = next(e["interim_report"] for e in result.history if "interim_report" in e)
     assert event[1]["registered"] == 1 and event[1]["duplicate"]
@@ -1107,12 +1112,12 @@ def test_interim_and_final_reports_share_limits_but_not_the_step_cap(monkeypatch
 
 
 def test_interim_report_before_cap_report_keeps_both_calls_distinct(monkeypatch):
-    monkeypatch.setattr(reader, "READER_STEPS", 1)
+    monkeypatch.setattr(explore_agent, "EXPLORE_STEPS", 1)
     deps = setup(
         sh("cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[{"source": 2, "quote": BODY}], note="중간 메모"),
         tool("report", quotes=[], note="최종 메모"),
-        input_chars=_reader_limit(1600),
+        input_chars=_explore_limit(1600),
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 2100)
     _strict_gateway(deps)
@@ -1123,7 +1128,10 @@ def test_interim_report_before_cap_report_keeps_both_calls_distinct(monkeypatch)
     assert result.trace["end"] == "report_after_cap" and result.trace["calls"] == 3
     assert result.trace["interim_reports"] == result.trace["rebuild_count"] == 1
     assert [[spec.name for spec in call[2]] for call in deps.llm.calls[1:]] == [["report"], ["report"]]
-    assert [call[1][-1].text for call in deps.llm.calls[1:]] == [reader.INTERIM_REPORT, reader.REPORT_ONLY]
+    assert [call[1][-1].text for call in deps.llm.calls[1:]] == [
+        explore_agent.INTERIM_REPORT,
+        explore_agent.REPORT_ONLY,
+    ]
 
 
 def test_interim_rebuild_preserves_final_report_retry_feedback():
@@ -1132,7 +1140,7 @@ def test_interim_rebuild_preserves_final_report_retry_feedback():
         tool("report", quotes=[{"source": 99, "quote": BODY}], note="가" * 1700),
         tool("report", quotes=[], note="중간 메모"),
         tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
-        input_chars=_reader_limit(1600),
+        input_chars=_explore_limit(1600),
     )
     _strict_gateway(deps)
 
@@ -1150,7 +1158,7 @@ def test_interim_evidence_is_visible_to_main():
         sh("cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[{"source": 2, "quote": BODY}], note="합성 중간 메모"),
         tool("report", quotes=[], note="합성 최종 메모"),
-        input_chars=_reader_limit(1100),
+        input_chars=_explore_limit(1100),
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 1200)
     ledger = Ledger()
@@ -1166,7 +1174,7 @@ def test_interim_evidence_is_visible_to_main():
 def test_unusable_interim_report_keeps_recent_pairs_and_reduces_all_outputs(interim):
     cmd = sh("cat mails/2026-11/m-000001.md")
     deps = setup(
-        signed(cmd, cmd), interim, tool("report", quotes=[], note=""), input_chars=_reader_limit(1300)
+        signed(cmd, cmd), interim, tool("report", quotes=[], note=""), input_chars=_explore_limit(1300)
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 650)
     _strict_gateway(deps)
@@ -1179,9 +1187,9 @@ def test_unusable_interim_report_keeps_recent_pairs_and_reduces_all_outputs(inte
     initial, summary, ai, *after = rebuilt[1]
     assert initial == request[1][0] and isinstance(summary, HumanMessage)
     assert ai == request[1][1] and [m.tool_call_id for m in after] == ["g0", "g1"]
-    assert all(reader.DATA_BANNER in m.text for m in after)
+    assert all(explore_agent.DATA_BANNER in m.text for m in after)
     assert all(0 < len(m.text) < len(old.text) for m, old in zip(after, before, strict=True))
-    assert sum(reader._chars(m) for m in rebuilt[1]) <= 0.4 * 1300
+    assert sum(explore_agent._chars(m) for m in rebuilt[1]) <= 0.4 * 1300
 
 
 def test_final_safety_folds_old_results_and_arguments_before_recent_batch():
@@ -1201,9 +1209,9 @@ def test_final_safety_folds_old_results_and_arguments_before_recent_batch():
     ]
     events = []
 
-    fitted = reader._fit(before, 1250, events)
+    fitted = explore_agent._fit(before, 1250, events)
 
-    assert sum(reader._chars(m) for m in fitted) <= 1250 and fitted[3:] == before[3:]
+    assert sum(explore_agent._chars(m) for m in fitted) <= 1250 and fitted[3:] == before[3:]
     assert fitted[1].tool_calls[0]["args"] == {"command": ("cat " + "가" * 600)[:80] + "…"}
     assert fitted[1].additional_kwargs == old.additional_kwargs
     assert fitted[2].tool_call_id == "g0" and "이전에 읽은 자료" in fitted[2].text
@@ -1227,7 +1235,7 @@ def test_oversized_latest_batch_is_reported_and_rebuild_guides_the_next_read():
         read_needed_line,
         sh("pwd"),
         tool("report", quotes=[], note="완료"),
-        input_chars=_reader_limit(2100) - 500 + 1900,
+        input_chars=_explore_limit(2100) - 500 + 1900,
     )
     new_body = f"{BODY}\n{'가' * 3000}"
     deps.read.mails[1] = replace(deps.read.mails[1], body=f"{new_body}\n{'나' * 2500}", new_body=new_body)
@@ -1241,7 +1249,7 @@ def test_oversized_latest_batch_is_reported_and_rebuild_guides_the_next_read():
     initial, before_summary, ai, *tail = interim[1]
     *recent, instruction = tail
     assert initial == first[1][0] and isinstance(before_summary, HumanMessage)
-    assert path in before_summary.text and instruction.text == reader.INTERIM_REPORT
+    assert path in before_summary.text and instruction.text == explore_agent.INTERIM_REPORT
     assert [m.tool_call_id for m in recent] == ["g0", "g1", "g2"]
     assert [c["id"] for c in ai.tool_calls] == ["g0", "g1", "g2"]
     assert ai.additional_kwargs[SIGNATURES] == {"g0": "sig-g0", "g1": "sig-g1", "g2": "sig-g2"}
@@ -1252,7 +1260,7 @@ def test_oversized_latest_batch_is_reported_and_rebuild_guides_the_next_read():
     sizes = [len(m.text) for m in recent]
     assert max(sizes) - min(sizes) <= 1
     view = next(event["interim_view"] for event in result.history if "interim_view" in event)
-    assert view["before"] > view["after"] == sum(reader._chars(m) for m in interim[1])
+    assert view["before"] > view["after"] == sum(explore_agent._chars(m) for m in interim[1])
     assert view["batches"] == 1
     assert all("interim_skipped" not in event for event in result.history)
 
@@ -1273,7 +1281,7 @@ def test_interim_view_packs_the_latest_whole_batches_in_conversation_order():
         *reads,
         tool("report", quotes=[], note=""),
         tool("report", quotes=[], note="완료"),
-        input_chars=_reader_limit(3600),
+        input_chars=_explore_limit(3600),
     )
     for mid, length in enumerate([650, 350, 350, 2450], 1):
         deps.read.mails[mid] = MailText(row(mid), (), "가" * length, ())
@@ -1285,12 +1293,12 @@ def test_interim_view_packs_the_latest_whole_batches_in_conversation_order():
     initial, summary, *recent, instruction = interim[1]
     assert len(normal) == 4 and initial == normal[0][1][0]
     assert all(path in summary.text for path in paths)
-    assert instruction.text == reader.INTERIM_REPORT
+    assert instruction.text == explore_agent.INTERIM_REPORT
     calls = [m for m in recent if isinstance(m, AIMessage)]
     assert [call.tool_calls[0]["args"] for call in calls] == [r.args for r in reads[1:]]
     originals = [event["output"] for event in result.history if event.get("tool") == "sh"]
     assert [m.text for m in recent if isinstance(m, ToolMessage)] == originals[1:]
     view = next(event["interim_view"] for event in result.history if "interim_view" in event)
-    assert view["before"] > view["after"] == sum(reader._chars(m) for m in interim[1])
+    assert view["before"] > view["after"] == sum(explore_agent._chars(m) for m in interim[1])
     assert view["batches"] == 3
     assert result.trace["rebuild_count"] == 1 and "이미 읽은 경로" in rebuilt[1][1].text

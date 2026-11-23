@@ -9,8 +9,8 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from mailmgr.core.llm.tools import without_args
 from mailmgr.features.qa.domain.context import Turn, history_text, plan_compaction
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.explore import DATA_BANNER
 from mailmgr.features.qa.ports import QaLlm
-from mailmgr.features.qa.reader import DATA_BANNER
 
 
 def compact(

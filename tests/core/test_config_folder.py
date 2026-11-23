@@ -444,3 +444,86 @@ def test_common_cli_config_dir(
     except SystemExit as exc:
         assert exc.code == 0
     assert received == [tmp_path / "chosen"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "new_exists"),
+    [("qa_reader", "qa_explore", False), ("qa_evidence", "qa_semantic_search", True)],
+)
+def test_renames_legacy_qa_stage_yaml_and_prompt_files(tmp_path, old, new, new_exists):
+    from mailmgr.core.config import ConfigStore
+    from mailmgr.core.llm import list_models, load_stage
+    from mailmgr.core.llm.config import list_stages
+    from mailmgr.core.llm.prompts import history
+
+    config = ConfigStore(tmp_path)
+    config.set(f"llm.stages.{old}", {"endpoint": "ollama", "model": "old-model", "max_tokens": 777})
+    config.set("llm.models", [{"id": 1, "endpoint": "ollama", "model": "old-model", "created_at": "now"}])
+    config._atomic_write(f"prompts/{old}.md", "original prompt\n")
+    config._atomic_write(f"prompts/{old}.retry.md", "retry prompt\n")
+    config._atomic_write(f".history/{old}/20261123T000000-abc.md", "archived prompt")
+    if new_exists:
+        config.set(f"llm.stages.{new}", {"endpoint": "ollama", "model": "new-model"})
+        config._atomic_write(f"prompts/{new}.md", "new prompt\n")
+    stage = load_stage(config, new)
+    assert stage.model == ("new-model" if new_exists else "old-model")
+    assert stage.system_prompt == ("new prompt" if new_exists else "original prompt")
+    assert stage.retry_prompt == "retry prompt"
+    assert old not in config.get("llm.stages")
+    assert not config.path(f"prompts/{old}.md").exists()
+    assert config.path(f"prompts/{new}.md").exists()
+    assert new in {stage.stage for stage in list_stages(config)}
+    assert old not in {stage.stage for stage in list_stages(config)}
+    legacy_model = next(model for model in list_models(config) if model.model == "old-model")
+    assert legacy_model.id == 1
+    assert (new in legacy_model.used_by) is not new_exists
+    assert history(config, new)[0]["after"]["system_prompt"] == "archived prompt"
+    assert not config.path(f".history/{old}/20261123T000000-abc.md").exists()
+
+
+def test_renames_legacy_db_qa_stages_runs_and_history(tmp_path):
+    from mailmgr.app.assembly import MIGRATIONS, open_store
+    from mailmgr.core.llm import load_stage
+    from mailmgr.core.llm.prompts import history
+    from mailmgr.core.store import Store
+
+    data, config = tmp_path / "data", tmp_path / "config"
+    old_db = Store(data)
+    old_db.migrate([m for m in MIGRATIONS if m.namespace != "core.llm" or m.version <= 9])
+    conn = old_db.writer
+    conn.execute("INSERT INTO llm_endpoint VALUES('ollama','openai','http://127.0.0.1:11434','[]',NULL)")
+    conn.executemany(
+        "INSERT INTO llm_stage(stage,endpoint,model) VALUES(?,'ollama',?)",
+        [("qa_reader", "old-explore"), ("qa_evidence", "old-search"), ("qa_semantic_search", "new-search")],
+    )
+    conn.execute(
+        "INSERT INTO llm_stage_history(stage,action,before_config,after_config,created_at)"
+        " VALUES('qa_evidence','edit',?,?,'2026-11-23T00:00:00Z')",
+        ('{"system_prompt":"first"}', '{"system_prompt":"last"}'),
+    )
+    conn.executemany(
+        "INSERT INTO ai_run(stage,endpoint,model,prompt_version,params,started_at,finished_at)"
+        " VALUES(?,'ollama','synthetic','unchanged','{}','now','now')",
+        [("qa_reader",), ("qa_evidence",), ("qa_semantic_search",)],
+    )
+    old_db.close()
+
+    store = open_store(data, config)
+    try:
+        assert load_stage(store.config, "qa_explore").model == "old-explore"
+        assert load_stage(store.config, "qa_semantic_search").model == "new-search"
+        assert [
+            tuple(row) for row in store.writer.execute("SELECT stage,prompt_version FROM ai_run ORDER BY id")
+        ] == [
+            ("qa_explore", "unchanged"),
+            ("qa_semantic_search", "unchanged"),
+            ("qa_semantic_search", "unchanged"),
+        ]
+        assert {h["after"]["system_prompt"] for h in history(store.config, "qa_semantic_search")} >= {
+            "first",
+            "last",
+        }
+        assert store.writer.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert store.migrate(MIGRATIONS) == []
+    finally:
+        store.close()

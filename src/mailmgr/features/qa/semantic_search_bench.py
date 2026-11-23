@@ -6,14 +6,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypedDict
 
-from mailmgr.features.qa import evaluation, reader_bench
+from mailmgr.features.qa import evaluation, explore_bench
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.evaluation_text import normalize
-from mailmgr.features.qa.evidence import find_evidence
 from mailmgr.features.qa.graph import ObservedLlm
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import error_code
+from mailmgr.features.qa.semantic_search import semantic_search
 
 FAILURE_STAGES = (
     "grade_invalid",
@@ -247,7 +247,7 @@ def find_question(
     observed = ObservedLlm(deps.llm, lambda _: None)
     baseline = observed.usage()
     try:
-        evidence = find_evidence(
+        evidence = semantic_search(
             **search.conditions,
             deps=replace(deps, llm=observed),
             ledger=ledger,
@@ -260,7 +260,7 @@ def find_question(
         trace = dict(evidence.trace or {})
         end = history[-1].get("end") if history else None
         row.update(history=history, trace=trace, note=evidence.note)
-        reader_bench.record_evidence(
+        explore_bench.record_evidence(
             row,
             turn,
             ledger,
@@ -270,7 +270,10 @@ def find_question(
         )
     except Exception as exc:
         row.update(
-            verdict="failed", failed=True, error=error_code(exc), history=getattr(exc, "evidence_history", [])
+            verdict="failed",
+            failed=True,
+            error=error_code(exc),
+            history=getattr(exc, "semantic_search_history", []),
         )
     row.update(_stage_counts(row["history"], set(turn.answer_mail_ids), turn.must_contain or ()))
     _classify(row)
@@ -279,7 +282,7 @@ def find_question(
 
 def answer_all(
     questions: Sequence[evaluation.Question],
-    run_with_deps: Callable[[reader_bench.BenchTask], dict[str, Any]],
+    run_with_deps: Callable[[explore_bench.BenchTask], dict[str, Any]],
     *,
     repeat: int,
     report: Path,
@@ -289,14 +292,14 @@ def answer_all(
     lanes: evaluation.AnswerLanes | None = None,
     cancel_running: Callable[[], None] = lambda: None,
 ) -> evaluation.AnswerBatch:
-    settings = dict(benchmark="evidence", with_explore=with_explore, repeat=repeat)
+    settings = dict(benchmark="semantic_search", with_explore=with_explore, repeat=repeat)
     replay_by_id = replayed if replayed is not None else {}
 
     def identity(q: evaluation.Question) -> dict[str, Any]:
         search = _search_for(q.turns[0], replay_by_id.get(q.id))
         return dict(**settings, conditions_source=search.source, conditions=search.conditions)
 
-    return reader_bench.collect_benchmark_answers(
+    return explore_bench.collect_benchmark_answers(
         questions,
         run_with_deps,
         lambda q, deps, budget, check: find_question(
@@ -312,16 +315,16 @@ def answer_all(
     )
 
 
-def judge_pending_rows(batch: evaluation.AnswerBatch, judges: reader_bench.ReaderJudges) -> None:
-    reader_bench.judge_pending_rows(batch, judges, after_score=_classify)
+def judge_pending_rows(batch: evaluation.AnswerBatch, judges: explore_bench.BenchJudges) -> None:
+    explore_bench.judge_pending_rows(batch, judges, after_score=_classify)
 
 
-def rejudge_report(report: Path, judges: reader_bench.ReaderJudges) -> tuple[Path, dict[str, Any]]:
+def rejudge_report(report: Path, judges: explore_bench.BenchJudges) -> tuple[Path, dict[str, Any]]:
     def validate(row: dict[str, Any]) -> None:
-        if row.get("benchmark") != "evidence":
+        if row.get("benchmark") != "semantic_search":
             raise ValueError("근거 찾기 벤치마크 보고서가 필요합니다")
 
-    return reader_bench.rejudge_report(
+    return explore_bench.rejudge_report(
         report, judges, metrics=_metrics, after_score=_classify, validate=validate
     )
 
@@ -333,7 +336,7 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     gold_ranks = [r["first_gold_rank"] for r in known if r["first_gold_rank"] is not None]
     searched = [r for r in rows if r["search_rounds"]]
     answer_sent = [r["gold_answer_sent"] for r in known if r.get("gold_answer_sent") is not None]
-    quality = reader_bench.quality_rates(rows)
+    quality = explore_bench.quality_rates(rows)
     quality["overlap_rate"] = sum(r["overlap"] for r in completed) / len(completed) if completed else None
     return dict(
         **quality,
@@ -365,4 +368,4 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 
 def finish(batch: evaluation.AnswerBatch) -> dict[str, Any]:
-    return reader_bench.summarize(batch, _metrics)
+    return explore_bench.summarize(batch, _metrics)

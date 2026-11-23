@@ -8,8 +8,8 @@ from langchain_core.messages import HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import Deps, InquiryResult, MailRow
-from mailmgr.features.qa.reader import DATA_BANNER, row_header
 
 
 def _parse(text: str) -> dict[str, Any]:

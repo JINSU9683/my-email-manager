@@ -312,7 +312,15 @@ def test_cli_stops_process_tree_and_cleans_images_within_two_seconds(fake_cli, t
         store.close()
 
 
-QA_STAGES = ("qa_main", "qa_reader", "qa_evidence", "qa_inquiry", "qa_verify", "qa_coverage", "qa_compact")
+QA_STAGES = (
+    "qa_main",
+    "qa_explore",
+    "qa_semantic_search",
+    "qa_inquiry",
+    "qa_verify",
+    "qa_coverage",
+    "qa_compact",
+)
 
 
 def make_runner(tmp_path, kind):
@@ -333,7 +341,7 @@ def make_runner(tmp_path, kind):
         for stage in (*QA_STAGES, "qa_image"):
             current = load_stage(config, stage)
             other = EndpointKind.CLAUDE_CLI if kind == EndpointKind.CODEX_EXEC else EndpointKind.CODEX_EXEC
-            endpoint = kind_names[other if stage in {"qa_image", "qa_evidence"} else kind]
+            endpoint = kind_names[other if stage in {"qa_image", "qa_semantic_search"} else kind]
             save_stage(config, replace(current, model=stage, endpoint=endpoint, num_ctx=24576, retries=0))
     finally:
         store.close()

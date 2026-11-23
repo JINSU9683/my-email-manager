@@ -151,7 +151,7 @@ def test_observed_stream_only_main_and_compact_progress():
     observed = ObservedLlm(
         Llm(*[LlmResult("synthetic", 1, "fake", "fake")] * 3), lambda _: None, events.append, stages.append
     )
-    for stage in ("qa_compact", "qa_reader", "qa_main"):
+    for stage in ("qa_compact", "qa_explore", "qa_main"):
         observed.call(stage, [HumanMessage("synthetic")])
     assert stages == ["compact", "prepare"]
     deltas = [e for e in events if e["type"] == "draft_delta"]

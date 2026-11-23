@@ -151,8 +151,8 @@ def default_stages() -> dict[str, StageConfig]:
     ]
     for name, tokens, timeout in (
         ("qa_main", 2048, 60),
-        ("qa_evidence", 4096, 45),
-        ("qa_reader", 1024, 45),
+        ("qa_semantic_search", 4096, 45),
+        ("qa_explore", 1024, 45),
         ("qa_verify", 1024, 45),
         ("qa_inquiry", 512, 30),
         ("qa_compact", 1024, 45),
@@ -170,7 +170,7 @@ def default_stages() -> dict[str, StageConfig]:
                 retries=1,
                 thinking=False,
                 response_format="json"
-                if name in {"qa_evidence", "qa_verify", "qa_inquiry", "qa_coverage"}
+                if name in {"qa_semantic_search", "qa_verify", "qa_inquiry", "qa_coverage"}
                 else None,
                 # 서브 에이전트·판정은 같은 입력에 같은 판단을 내도록 0(P3 개선 2차). 메인은 모델 기본값.
                 temperature=None if name == "qa_main" else 0.0,

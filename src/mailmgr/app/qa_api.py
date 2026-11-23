@@ -26,8 +26,8 @@ from mailmgr.features.qa.settings import Limits, load_limits, save_limits
 
 AGENT_STAGES = (
     "qa_main",
-    "qa_evidence",
-    "qa_reader",
+    "qa_semantic_search",
+    "qa_explore",
     "qa_verify",
     "qa_inquiry",
     "qa_compact",
