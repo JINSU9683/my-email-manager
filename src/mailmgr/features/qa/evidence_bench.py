@@ -113,7 +113,7 @@ def _stage_counts(
     first_round_hit = False
     first_gold_rank = None
     rounds = gold_candidates = gold_relevant = rejected_quotes = gold_rejected = 0
-    gold_sent_candidates = gold_sent_chunks = 0
+    gold_sent_candidates = gold_sent_chunks = report_retries = retry_registered_quotes = 0
     found_terms: set[str] = set()
     terms = {term for text in must_contain if (term := normalize(text))}
     graded = False
@@ -133,6 +133,9 @@ def _stage_counts(
                 ]
                 gold_sent_candidates += bool(sent)
                 gold_sent_chunks += len(sent)
+                header = candidate.get("header_source", {})
+                if header.get("sent_chars"):
+                    sent.append(header["text"])
                 for text in sent:
                     normalized = normalize(text)
                     found_terms.update(term for term in terms - found_terms if term in normalized)
@@ -141,6 +144,8 @@ def _stage_counts(
                 first_round_hit = rounds == 1
         if "grade" in event:
             graded = True
+        if event.get("report_retry"):
+            report_retries += 1
         if "register" in event:
             item = event["register"]
             rank = item["n"]
@@ -148,11 +153,19 @@ def _stage_counts(
             if rank in gold_ranks and quoted and rank not in retained:
                 retained.add(rank)
                 gold_relevant += 1
-            if item["reason"] == "quote_mismatch":
+            if item["reason"] in (
+                "quote_mismatch",
+                "quote_limit",
+                "unknown_source",
+                "empty_source",
+                "mail_unavailable",
+            ):
                 rejected_quotes += 1
                 gold_rejected += rank in gold_ranks
-            if rank in gold_ranks and item["registered"] is not None:
-                registered.add(item["registered"])
+            if item["registered"] is not None:
+                if rank in gold_ranks:
+                    registered.add(item["registered"])
+                retry_registered_quotes += bool(event.get("retry") and not item.get("duplicate"))
         if "strategy" in event:
             strategies.append(event["strategy"])
     return dict(
@@ -168,6 +181,8 @@ def _stage_counts(
         gold_registered=len(registered),
         rejected_quotes=rejected_quotes,
         gold_rejected_quotes=gold_rejected,
+        report_retries=report_retries,
+        retry_registered_quotes=retry_registered_quotes,
         strategies=strategies,
         would_explore="explore" in strategies,
     )
@@ -331,6 +346,8 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         gold_registered=sum(r["gold_registered"] for r in known),
         rejected_quotes=sum(r["rejected_quotes"] for r in rows),
         gold_rejected_quotes=sum(r["gold_rejected_quotes"] for r in known),
+        report_retries=sum(r.get("report_retries", 0) for r in rows),
+        retry_registered_quotes=sum(r.get("retry_registered_quotes", 0) for r in rows),
         retry_rate=sum(r["search_rounds"] > 1 for r in searched) / len(searched) if searched else None,
         rewrites=sum(r["strategies"].count("rewrite") for r in rows),
         relaxations=sum(r["strategies"].count("relax") for r in rows),

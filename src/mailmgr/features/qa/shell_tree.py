@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from mailmgr.features.qa.domain.okf import OkfName, okf_link, safe_okf_path, thread_path
 from mailmgr.features.qa.domain.vshell import Entry, Line, ShellError, path_matcher
 from mailmgr.features.qa.ports import Candidate, FileRef, MailRow, MailText, QaReadPort
+from mailmgr.features.qa.report import header_line, mail_header_fields
 
 _MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*)?\.md", re.ASCII)
 _MONTH = re.compile(r"\d{4}-\d{2}", re.ASCII)
@@ -25,14 +26,6 @@ def _okf_links(path: str, text: str) -> str:
         return f"]({joined}{sep}{fragment})" if safe_okf_path(joined) else match[0]
 
     return _LINK.sub(fix, text)
-
-
-def _line(text: str | None, limit: int = 300) -> str:
-    return " ".join((text or "").split())[:limit]
-
-
-def _person(name: str | None, address: str | None) -> str:
-    return f"{name} <{address}>" if name and address else name or address or ""
 
 
 def _under(path: str, root: str, *, recursive: bool) -> bool:
@@ -125,7 +118,7 @@ class MailShellTree:
                     counts[kind] += 1
                     path = f"{host}.{kind}{counts[kind]}.md"
                 paths = [path]
-            attachments.append(f"{_line(ref.name, 120) or '(이름 없음)'} → {paths[0]}")
+            attachments.append(f"{header_line(ref.name, 120) or '(이름 없음)'} → {paths[0]}")
             for path in paths:
                 used.add(path)
                 result.append(Entry(path, ref.name or "", mail_id=mid))
@@ -242,17 +235,12 @@ class MailShellTree:
 
     def _header(self, mail: MailText) -> list[str]:
         row = mail.row
-        sender = _person(row.sender_name, row.sender_address)
-        recipients = ", ".join(_person(name, addr) for _, name, addr in mail.recipients)
         thread = thread_path(row.thread_id)
         folder = thread.removesuffix(".md") + "/" if thread else ""
         self._files(row.mail_id, lambda: None)
         files = ", ".join(self._attachments.get(row.mail_id, ()))
         return [
-            f"제목: {_line(row.subject)}",
-            f"보낸 사람: {_line(sender)}",
-            f"받는 사람: {_line(recipients)}",
-            f"날짜: {_line(row.date)}",
+            *mail_header_fields(row, mail.recipients),
             f"스레드: {thread or ''} {folder}".rstrip(),
             f"첨부: {files}",
             "",

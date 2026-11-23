@@ -114,15 +114,15 @@ def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
     candidates = tuple(Candidate(row(i), "mail", "mail_body", None, None, BODY) for i in (2, 1, 1))
     unrelated = SearchOutcome(candidates[:1], False)
     ranked = SearchOutcome(candidates, False)
-    match = dict(source=2, quote="납품은 11월 20일로 확정되었습니다.")
-    rejected = dict(source=2, quote="합성 거부 인용")
+    match = dict(source=4, quote="납품은 11월 20일로 확정되었습니다.")
+    rejected = dict(source=4, quote="합성 거부 인용")
     partial = {"verdict": "partial", "reason": "합성 판정"}
     sufficient = {"verdict": "sufficient", "reason": "합성 판정"}
     fixtures = iter(
         [
             setup({"quotes": []}, outcomes=[unrelated]),
             setup({"quotes": []}, outcomes=[ranked]),
-            setup({"quotes": [rejected]}, outcomes=[ranked]),
+            setup({"quotes": [rejected]}, {"quotes": []}, outcomes=[ranked]),
             setup(
                 dict(quotes=[], new_query="합성 고친 질의"),
                 {"quotes": [match]},
@@ -293,7 +293,7 @@ def test_answer_chunk_sent_and_gold_candidate_kept_by_any_source():
         deps = setup({"quotes": quotes}, outcomes=[SearchOutcome((candidate, non_gold), False)])
         return evidence_bench.find_question(question().turns[0], deps, Budget(), lambda: None)
 
-    missing = run(gold, [{"source": 2, "quote": BODY}])
+    missing = run(gold, [{"source": 4, "quote": BODY}])
     assert missing["gold_sent_candidates"] == 1 and missing["gold_sent_chunks"] == 1
     assert missing["gold_relevant"] == 0 and missing["gold_answer_sent"] is False
     missing["verdict"] = "none"
@@ -302,7 +302,7 @@ def test_answer_chunk_sent_and_gold_candidate_kept_by_any_source():
 
     kept = run(
         Candidate(gold.row, gold.owner_kind, gold.part, None, None, gold.text, other_chunks=(answer,)),
-        [{"source": 2, "quote": BODY}, {"source": 2, "quote": BODY}],
+        [{"source": 3, "quote": BODY}, {"source": 3, "quote": BODY}],
     )
     assert kept["gold_sent_chunks"] == 2
     assert kept["gold_relevant"] == 1 and kept["gold_answer_sent"] is True
@@ -312,12 +312,18 @@ def test_rejudge_reads_pre_report_grader_history(tmp_path):
     path = tmp_path / "legacy.jsonl"
     batch = evidence_bench.answer_all(
         [question()],
-        lambda task: task(setup({"quotes": [{"source": 1, "quote": BODY}]}), Budget(), lambda: None),
+        lambda task: task(setup({"quotes": [{"source": 2, "quote": BODY}]}), Budget(), lambda: None),
         repeat=1,
         report=path,
     )
     row_data = batch.rows["a"]
-    for key in ("gold_sent_candidates", "gold_sent_chunks", "gold_answer_sent"):
+    for key in (
+        "gold_sent_candidates",
+        "gold_sent_chunks",
+        "gold_answer_sent",
+        "report_retries",
+        "retry_registered_quotes",
+    ):
         row_data.pop(key)
     row_data["history"] = [
         dict(search=1, candidates=[dict(rank=1, mail_id=1, text=BODY, sent_chars=len(BODY))]),
@@ -330,3 +336,22 @@ def test_rejudge_reads_pre_report_grader_history(tmp_path):
     )
     assert report_rows(out)[0]["history"] == row_data["history"]
     assert metrics["gold_kept_rate"] == 1 and metrics["gold_answer_sent_rate"] is None
+    assert metrics["report_retries"] == metrics["retry_registered_quotes"] == 0
+
+
+def test_benchmark_counts_report_retries_and_new_quotes(tmp_path):
+    first = dict(quotes=[dict(source=1, quote=BODY)])
+    retry = dict(quotes=[dict(source=2, quote=BODY), dict(source=2, quote=BODY)])
+    batch = evidence_bench.answer_all(
+        [question()],
+        lambda task: task(setup(first, retry), Budget(), lambda: None),
+        repeat=1,
+        report=tmp_path / "retry.jsonl",
+    )
+
+    (saved,) = report_rows(tmp_path / "retry.jsonl")
+    assert saved["search_rounds"] == 1 and saved["llm_calls"] == 2
+    assert saved["report_retries"] == 1 and saved["retry_registered_quotes"] == 1
+    assert saved["rejected_quotes"] == 1 and saved["gold_registered"] == 1
+    metrics = evidence_bench.finish(batch)
+    assert metrics["report_retries"] == 1 and metrics["retry_registered_quotes"] == 1

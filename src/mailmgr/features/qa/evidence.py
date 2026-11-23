@@ -2,19 +2,25 @@
 
 import json
 from bisect import bisect_right
-from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, replace
-from typing import Any
+from dataclasses import asdict, dataclass, replace
+from typing import Any, TypedDict
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
 from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult, Passage, QaLlm
-from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images, row_header
-from mailmgr.features.qa.report import register_passage, source_prefix
+from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images
+from mailmgr.features.qa.report import (
+    QuoteRegistration,
+    ReportQuotes,
+    mail_header_passage,
+    report_feedback,
+    row_header,
+    source_prefix,
+)
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.versions import attachment_header, attachment_preview, file_header
 
@@ -72,11 +78,11 @@ def _registration(
 
 def _grade_candidates(
     llm: QaLlm,
-    message: str,
+    messages: Sequence[BaseMessage],
     budget: Budget,
     check_cancel: Callable[[], None],
     event: dict[str, Any] | None,
-) -> tuple[dict[str, Any] | None, str]:
+) -> tuple[dict[str, Any] | None, str, str]:
     # 검증에서 예외를 낸 응답도 이력에 남긴다. 게이트웨이의 형식 재시도는 그대로 둔다.
     rejected_output: str | None = None
 
@@ -94,7 +100,7 @@ def _grade_candidates(
     try:
         result = llm.call(
             "qa_evidence",
-            [HumanMessage(message)],
+            messages,
             validate=validate if event is not None else _grade,
             time_left=budget.time_left(),
         )
@@ -114,7 +120,7 @@ def _grade_candidates(
     finally:
         if event is not None and baseline is not None:
             event.update(status=status, output=output, error=error, tokens=(llm.usage() - baseline).as_dict())
-    return grade, error or ""
+    return grade, error or "", output
 
 
 def _versions_event(ledger: Ledger, numbers: Sequence[int]) -> dict[str, Any]:
@@ -190,77 +196,111 @@ def _register_chunks(
     return EvidenceResult(tuple(dict.fromkeys([*versions, *numbers])), images, tuple(notices))
 
 
+def _json_chars(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+class _CandidateInput(TypedDict):
+    n: int
+    sources: list[str]
+
+
+@dataclass(frozen=True)
+class _GraderInput:
+    question: str
+    candidates: Sequence[Sequence[tuple[str, Passage]]]
+
+    def fit(
+        self, limit: int, check_cancel: Callable[[], None], records: list[dict[str, Any]] | None = None
+    ) -> tuple[str, dict[int, tuple[int, Passage]]] | None:
+        display = [
+            _CandidateInput(n=rank, sources=[prefix for prefix, _ in candidate])
+            for rank, candidate in enumerate(self.candidates, 1)
+        ]
+        payload = dict(question=self.question, candidates=display)
+        frame = DATA_BANNER + "\n"
+        remaining = limit - len(frame) - len(json.dumps(payload, ensure_ascii=False))
+        if remaining < 0:
+            return None
+        source_count = sum(len(candidate) for candidate in self.candidates)
+        header_share = remaining // max(1, source_count)
+        headers = [_fit_text(candidate[0][1].text, header_share) for candidate in self.candidates]
+        remaining -= sum(map(_json_chars, headers))
+        share = remaining // max(1, source_count - len(headers))
+        sources: dict[int, tuple[int, Passage]] = {}
+        for rank, (candidate, displayed, header) in enumerate(
+            zip(self.candidates, display, headers, strict=True), 1
+        ):
+            for position, (_, chunk) in enumerate(candidate):
+                check_cancel()
+                visible = header if position == 0 else _fit_text(chunk.text, share)
+                displayed["sources"][position] += visible
+                number = len(sources) + 1
+                sources[number] = rank, replace(chunk, text=visible)
+                if records:
+                    _record_source(records[rank - 1], number, chunk, visible, position)
+        return frame + json.dumps(payload, ensure_ascii=False), sources
+
+
+def _fit_text(text: str, share: int) -> str:
+    # JSON의 따옴표·역슬래시·제어 문자 이스케이프까지 각 원천 몫에 넣는다.
+    size = bisect_right(range(min(share, len(text)) + 1), share, key=lambda end: _json_chars(text[:end])) - 1
+    return text[:size]
+
+
 def _grader_input(
     query: str,
     candidates: Sequence[Candidate],
     deps: Deps,
-    records: list[dict[str, Any]],
+    limit: int,
     check_cancel: Callable[[], None],
-) -> tuple[str, dict[int, tuple[int, Passage]]] | None:
-    limit = deps.llm.input_chars("qa_evidence", body_only=True)
-    query_text = query[: max(0, limit // 5)]
-    payload: dict[str, Any] = {"question": query_text, "candidates": []}
-    sources: dict[int, tuple[int, Passage]] = {}
-    displayed: list[tuple[list[str], int]] = []
-    for rank, candidate in enumerate(candidates, 1):
-        header = row_header(candidate.row)
-        prefixes: list[str] = []
-        payload["candidates"].append(dict(n=rank, header=header, sources=prefixes))
-        for position, chunk in enumerate((candidate, *candidate.other_chunks[: MAX_CHUNKS - 1])):
+) -> _GraderInput:
+    displayed: list[list[tuple[str, Passage]]] = []
+    number = 0
+    for candidate in candidates:
+        check_cancel()
+        mail_id = candidate.row.mail_id
+        header = mail_header_passage(candidate.row, deps.read.mail_text(mail_id))
+        sources: list[tuple[str, Passage]] = []
+        for chunk in (header, candidate, *candidate.other_chunks[: MAX_CHUNKS - 1]):
             check_cancel()
-            number = len(sources) + 1
-            sources[number] = rank, chunk
+            number += 1
             if chunk.owner_kind == "attachment":
                 name = attachment_preview(chunk, deps.read)
             elif chunk.owner_kind == "image":
                 name = str(file_header(chunk.file_name or "이름 없는 이미지", None)["file"])
             else:
                 name = ""
-            location = f"메일 {candidate.row.mail_id}" + (f" · {name}" if name else "")
-            prefixes.append(source_prefix(number, chunk.part, f"{location}: "))
-            displayed.append((prefixes, position))
-    frame = DATA_BANNER + "\n"
-    remaining = limit - _GRADER_MARGIN - len(frame) - len(json.dumps(payload, ensure_ascii=False))
-    if remaining < 0:
-        return None
-    share = remaining // max(1, len(sources))
-    for number, (prefixes, position) in enumerate(displayed, 1):
-        rank, chunk = sources[number]
-        # JSON의 따옴표·역슬래시·제어 문자 이스케이프까지 각 조각 몫에 넣는다.
-        size = (
-            bisect_right(
-                range(min(share, len(chunk.text)) + 1),
-                share,
-                key=lambda end: len(json.dumps(chunk.text[:end], ensure_ascii=False)) - 2,
-            )
-            - 1
-        )
-        visible = chunk.text[:size]
-        prefixes[position] += visible
-        sources[number] = rank, replace(chunk, text=visible)
-        if records:
-            records[rank - 1]["chunks"].append(
-                dict(
-                    source=number,
-                    owner_kind=chunk.owner_kind,
-                    part=chunk.part,
-                    attachment_id=chunk.attachment_id,
-                    blob_hash=chunk.blob_hash,
-                    location=asdict(chunk.location) if chunk.location else None,
-                    selected_by=(
-                        "match"
-                        if position == 0
-                        else "distance"
-                        if chunk.distance_rank is not None
-                        else "source_order"
-                    ),
-                    distance_rank=chunk.distance_rank,
-                    text_chars=len(chunk.text),
-                    sent_chars=len(visible),
-                    text=visible,
-                )
-            )
-    return frame + json.dumps(payload, ensure_ascii=False), sources
+            location = f"메일 {mail_id}" + (f" · {name}" if name else "")
+            sources.append((source_prefix(number, chunk.part, f"{location}: "), chunk))
+        displayed.append(sources)
+    return _GraderInput(query[: max(0, limit // 5)], displayed)
+
+
+def _record_source(record: dict[str, Any], number: int, chunk: Passage, visible: str, position: int) -> None:
+    if position == 0:
+        selected_by = "header"
+    elif position == 1:
+        selected_by = "match"
+    else:
+        selected_by = "distance" if chunk.distance_rank is not None else "source_order"
+    entry = dict(
+        source=number,
+        owner_kind=chunk.owner_kind,
+        part=chunk.part,
+        attachment_id=chunk.attachment_id,
+        blob_hash=chunk.blob_hash,
+        location=asdict(chunk.location) if chunk.location else None,
+        selected_by=selected_by,
+        distance_rank=chunk.distance_rank,
+        text_chars=len(chunk.text),
+        sent_chars=len(visible),
+        text=visible,
+    )
+    if position == 0:
+        record["header_source"] = entry
+    else:
+        record["chunks"].append(entry)
 
 
 def _source_headers(
@@ -289,47 +329,127 @@ def _register_quotes(
     items: Sequence[dict[str, Any]],
     sources: dict[int, tuple[int, Passage]],
     headers: dict[int, dict[str, object]],
-    deps: Deps,
-    ledger: Ledger,
-    check_cancel: Callable[[], None],
+    report: ReportQuotes,
     events: list[dict[str, Any]] | None,
-) -> tuple[list[int], list[int]]:
+    *,
+    retry: bool,
+) -> tuple[list[QuoteRegistration], list[int], list[int]]:
+    entries: list[QuoteRegistration] = []
     numbers: list[int] = []
     mails: list[int] = []
-    counts: Counter[int] = Counter()
-    for item in items:
-        check_cancel()
-        source, quote = item["source"], item["quote"]
-        counts[source] += 1
-        match = sources.get(source)
-        rank, mail_id, number = None, None, None
-        reason: str | None
-        if match is None:
-            reason = "unknown_source"
-        else:
-            rank, chunk = match
-            mail_id = chunk.row.mail_id
-            if counts[source] > MAX_QUOTES:
-                reason = "quote_limit"
-            elif source not in headers:
-                reason = "empty_source"
-            elif not deps.read.rows([mail_id]):
-                reason = "mail_unavailable"
-            else:
-                number = register_passage(ledger, chunk, quote, headers[source])
-                reason = "quote_mismatch" if number is None else None
+    for entry in report.register(items, headers, retry=retry, source_limit=MAX_QUOTES):
+        entries.append(entry)
+        match = sources.get(entry.source)
+        rank, mail_id = (match[0], match[1].row.mail_id) if match else (None, None)
         if events is not None:
-            events.append(
-                {
-                    "register": dict(
-                        source=source, n=rank, mail_id=mail_id, quote=quote, registered=number, reason=reason
-                    )
-                }
-            )
-        if number is not None and mail_id is not None:
-            numbers.append(number)
+            event: dict[str, Any] = {
+                "register": dict(
+                    source=entry.source,
+                    n=rank,
+                    mail_id=mail_id,
+                    quote=entry.quote,
+                    registered=entry.registered,
+                    reason=entry.reason,
+                )
+            }
+            if retry:
+                event.update(retry=True)
+            if entry.duplicate:
+                event["register"]["duplicate"] = True
+            events.append(event)
+        if entry.registered is not None and not entry.duplicate and mail_id is not None:
+            numbers.append(entry.registered)
             mails.append(mail_id)
-    return numbers, mails
+    return entries, numbers, mails
+
+
+def _grade_round(
+    query: str,
+    candidates: Sequence[Candidate],
+    deps: Deps,
+    ledger: Ledger,
+    budget: Budget,
+    check_cancel: Callable[[], None],
+    version_numbers: list[int],
+    records: list[dict[str, Any]],
+    events: list[dict[str, Any]] | None,
+    round_number: int,
+) -> tuple[dict[str, Any] | None, str, list[int], list[int]]:
+    limit = deps.llm.input_chars("qa_evidence", body_only=True)
+    grader_input = _grader_input(query, candidates, deps, limit, check_cancel)
+    fitted = grader_input.fit(limit - _GRADER_MARGIN, check_cancel, records)
+    if fitted is None:
+        return None, "too_long", [], []
+    message, sources = fitted
+
+    report = ReportQuotes(
+        {number: source for number, (_, source) in sources.items()}, deps.read, ledger, check_cancel
+    )
+    headers: dict[int, dict[str, object]] = {}
+
+    def register(
+        grade: dict[str, Any], *, retry: bool
+    ) -> tuple[list[QuoteRegistration], list[int], list[int]]:
+        previous_versions = len(version_numbers)
+        quoted = {item["source"] for item in grade["quotes"]}
+        headers.update(
+            _source_headers(sources, quoted - headers.keys(), deps, ledger, version_numbers, check_cancel)
+        )
+        if events is not None and len(version_numbers) > previous_versions:
+            events.append(_versions_event(ledger, version_numbers[previous_versions:]))
+        return _register_quotes(grade["quotes"], sources, headers, report, events, retry=retry)
+
+    def call(
+        messages: Sequence[BaseMessage], event: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str, str]:
+        if events is not None:
+            events.append(event)
+        grade, error, output = _grade_candidates(
+            deps.llm, messages, budget, check_cancel, event if events is not None else None
+        )
+        if grade is not None and events is not None:
+            event.update(note=grade.get("note", ""), new_query=grade.get("new_query"))
+        return grade, error, output
+
+    first = HumanMessage(message)
+    grade, error, output = call([first], dict(grade=round_number, input=message, input_chars=len(message)))
+    if grade is None:
+        return None, error, [], []
+    entries, numbers, mails = register(grade, retry=False)
+    feedback = report_feedback(entries, "거부된 인용을 고쳐 같은 JSON 형식으로 한 번 더 내세요.")
+    if feedback is None:
+        return grade, "", numbers, mails
+
+    feedback_text = json.dumps(feedback, ensure_ascii=False)
+    # AIMessage에는 빈 도구 목록을 포함해 문맥 크기를 센다.
+    retry_room = limit - len(output) - len(feedback_text) - 2
+    retry_input = message
+    if len(message) > retry_room:
+        refitted = grader_input.fit(retry_room, check_cancel)
+        retry_input = refitted[0] if refitted is not None else ""
+    skipped = "time" if budget.time_left() <= 0 else "too_long" if not retry_input else ""
+    if skipped:
+        if events is not None:
+            events.append(dict(report_retry_skipped=skipped, round=round_number, feedback=feedback))
+        return grade, "", numbers, mails
+    retry, _, _ = call(
+        [HumanMessage(retry_input), AIMessage(output), HumanMessage(feedback_text)],
+        dict(
+            report_retry=True,
+            round=round_number,
+            feedback=feedback,
+            input=retry_input,
+            input_chars=len(retry_input) + len(output) + len(feedback_text),
+        ),
+    )
+    if retry is not None:
+        _, extra_numbers, extra_mails = register(retry, retry=True)
+        numbers.extend(extra_numbers)
+        mails.extend(extra_mails)
+        for key in ("note", "new_query"):
+            if retry.get(key, "").strip():
+                grade[key] = retry[key]
+    return grade, "", numbers, mails
 
 
 @contextmanager
@@ -363,11 +483,14 @@ def find_evidence(
     tried: list[str] = []
     notices: list[str] = []
     version_numbers: list[int] = []
+    note = ""
     variants, people = tuple(variants[:3]), tuple(people[:5])
 
     def finish(end: str, result: EvidenceResult | None = None) -> EvidenceResult:
         if result is None:
             result = EvidenceResult(tuple(version_numbers), notices=tuple(notices))
+        if note and not result.note.strip():
+            result = replace(result, note=note)
         if events is None:
             return result
         events.append({"end": end})
@@ -456,27 +579,22 @@ def find_evidence(
                 if events is not None:
                     events.append(dict(strategy="explore", new_query=None))
                 return fallback()
-            grader_input = _grader_input(query, outcome.candidates[:8], deps, records, check_cancel)
-            if grader_input is None:
-                return finish("too_long")
-            message, sources = grader_input
-            grade_event = None
-            if events is not None:
-                grade_event = dict(grade=round_number, input=message, input_chars=len(message))
-                events.append(grade_event)
-            grade, error = _grade_candidates(deps.llm, message, budget, check_cancel, grade_event)
-            if grade is None:
-                return finish(error, EvidenceResult(notices=tuple(notices)))
-            if grade_event is not None:
-                grade_event.update(note=grade.get("note", ""), new_query=grade.get("new_query"))
-            previous_versions = len(version_numbers)
-            quoted_sources = {item["source"] for item in grade["quotes"]}
-            headers = _source_headers(sources, quoted_sources, deps, ledger, version_numbers, check_cancel)
-            if events is not None and len(version_numbers) > previous_versions:
-                events.append(_versions_event(ledger, version_numbers[previous_versions:]))
-            numbers, mails = _register_quotes(
-                grade["quotes"], sources, headers, deps, ledger, check_cancel, events
+            grade, error, numbers, mails = _grade_round(
+                query,
+                outcome.candidates[:8],
+                deps,
+                ledger,
+                budget,
+                check_cancel,
+                version_numbers,
+                records,
+                events,
+                round_number,
             )
+            if grade is None:
+                return finish(error, None if error == "too_long" else EvidenceResult(notices=tuple(notices)))
+            if grade.get("note", "").strip():
+                note = grade["note"][:300]
             if numbers:
                 images = register_images(deps, ledger, mails, check_cancel)
                 if events is not None and images:

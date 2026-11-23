@@ -77,14 +77,14 @@ def test_read_latest_version_has_note():
 
 @pytest.mark.parametrize("digest,family", [("h1", True), ("h3", True), ("h1", False)])
 def test_search_candidate_attachment_header_shows_version(digest, family):
-    deps = versioned({"quotes": [{"source": 1, "quote": BODY}]}, digest=digest, family=family)
+    deps = versioned({"quotes": [{"source": 2, "quote": BODY}]}, digest=digest, family=family)
     deps.search.outcomes = [
         SearchOutcome((Candidate(row(), "attachment", "attachment_text", 7, digest, BODY),), False)
     ]
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     sent = json.loads(deps.llm.calls[0][1][0].text.split("\n", 1)[1])
-    source = sent["candidates"][0]["sources"][0]
+    source = sent["candidates"][0]["sources"][1]
     assert f"검토_v{digest[-1]}.pdf" in source
     assert ("판 " in source) == family
     if family:
@@ -98,7 +98,7 @@ def test_search_candidate_attachment_header_shows_version(digest, family):
 @pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_version_text_registered_as_query_evidence_and_citable(name):
     responses = (
-        [{"quotes": [{"source": 1, "quote": BODY}]}]
+        [{"quotes": [{"source": 2, "quote": BODY}]}]
         if name == "semantic_search"
         else [
             tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
@@ -151,7 +151,7 @@ def test_version_text_registered_as_query_evidence_and_citable(name):
 
 
 def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
-    deps = versioned({"quotes": [{"source": i, "quote": BODY} for i in range(1, 9)]})
+    deps = versioned({"quotes": [{"source": i, "quote": BODY} for i in range(2, 17, 2)]})
     candidate = Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY)
     deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
     ledger = Ledger()
@@ -161,13 +161,13 @@ def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
     assert text.count("조회 조건 [") == 1 and BODY in text
     sent = json.loads(deps.llm.calls[0][1][0].text.split("\n", 1)[1])
     assert [c["n"] for c in sent["candidates"]] == list(range(1, 9))
-    assert all("판 1/3" in c["sources"][0] for c in sent["candidates"])
+    assert all("판 1/3" in c["sources"][1] for c in sent["candidates"])
 
 
 @pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_hidden_latest_version_never_leaks_through_version_notes(name):
     responses = (
-        [{"quotes": [{"source": 1, "quote": BODY}]}]
+        [{"quotes": [{"source": 2, "quote": BODY}]}]
         if name == "semantic_search"
         else [
             tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
@@ -212,5 +212,5 @@ def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
     assert len(message) + 700 <= 4000
     sent = json.loads(message.split("\n", 1)[1])
     assert len(sent["candidates"]) == 8
-    labels = [c["sources"][0].split(": ", 1)[0].split(" · ", 1)[1] for c in sent["candidates"]]
+    labels = [c["sources"][1].split(": ", 1)[0].split(" · ", 1)[1] for c in sent["candidates"]]
     assert all(len(label) <= 100 and "\n" not in label for label in labels)
