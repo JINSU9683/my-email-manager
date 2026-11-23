@@ -155,8 +155,8 @@ def test_aggregate_reports_mean_min_max_and_per_question_counts():
     for key in ("judged_correct", "answer_correct", "citation_correct"):
         assert got[key] == {"mean": 1.0, "min": 0, "max": 2}
     assert got["per_question"] == {
-        "Q1": {"type": "body", "judged": 2, "answer": 2, "cited": 2},
-        "Q2": {"type": "other", "judged": 1, "answer": 1, "cited": 1},
+        "Q1": {"type": "body", "judged": 2, "answer": 2, "cited": 2, "correct": 2},
+        "Q2": {"type": "other", "judged": 1, "answer": 1, "cited": 1, "correct": 1},
     }
     assert got["by_type"]["body"] == {
         "count": 1,

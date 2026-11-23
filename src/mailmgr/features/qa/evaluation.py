@@ -542,6 +542,18 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+def question_correct(score: Mapping[str, Any]) -> bool | None:
+    """문항 하나가 맞았는지: 모름 정확 → 판정 정확 → 요약 통과 순으로 처음 정해진 값.
+
+    셋 다 없으면(판정 실패, 요약 미채점) 판정 없음(`None`)이다.
+    """
+    for key in ("unknown_correct", "judged_correct", "summary_passed"):
+        value = score.get(key)
+        if value is not None:
+            return bool(value)
+    return None
+
+
 def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """반복 실행의 숫자를 모은다. 판정 없는 문항은 정답 수에 넣지 않는다."""
 
@@ -556,9 +568,21 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     per_question: dict[str, dict[str, Any]] = {}
     for run in outcomes:
         for qid, score in run.items():
-            counts = per_question.setdefault(qid, dict(type=score["type"], judged=0, answer=0, cited=0))
+            counts = per_question.setdefault(
+                qid, dict(type=score["type"], judged=0, answer=0, cited=0, correct=0)
+            )
             for key in ("judged", "answer", "cited"):
                 counts[key] += int(score[key] is True)
+            counts["correct"] += int(
+                question_correct(
+                    dict(
+                        unknown_correct=score.get("unknown_correct"),
+                        judged_correct=score.get("judged"),
+                        summary_passed=score.get("summary_passed"),
+                    )
+                )
+                is True
+            )
             if score["type"] in SUMMARY_TYPES:
                 counts["summary_passed"] = counts.get("summary_passed", 0) + int(
                     score.get("summary_passed") is True

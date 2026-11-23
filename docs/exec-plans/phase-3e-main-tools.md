@@ -8,7 +8,7 @@ last_updated: 2026-11-23
 
 # P3 개선 5차(메인 도구 개선) 실행 계획
 
-> **실행 방식**: 네모트론 측정은 NVIDIA 프록시 연결의 아홉 칸(`--endpoints "nvidia:9"`)으로 하나씩 실행한다. 자료는 `pst_sample/reports/p3b2/data-nemo-img`, 설정은 `pst_sample/reports/p3c/config-nemo-img`(답변·채점 네모트론)이다.
+> **실행 방식**: 네모트론 측정은 NVIDIA 프록시 연결의 아홉 칸(`--endpoints "nvidia:9"`)으로 하나씩 실행한다. 자료는 `pst_sample/reports/p3b2/data-nemo-img`, 설정은 `pst_sample/reports/p3c/config-nemo-img`(답변·채점 네모트론)이다. 메인 비교가 끝나면 늘 `mailmgr qa track`으로 같은 master 코드의 이전 실행들을 기준 묶음, 이번 보고서를 새 묶음으로 두고, 기대 정답·흔들림 수와 기준에서도 흔들린 문항을 뺀 얻음·잃음을 결과 표에 함께 적는다(2026-11-24 사용자 결정).
 
 **목표**: 메인 에이전트 도구를 고쳐 자주 틀리는 유형을 줄인다(2026-11-23 사용자 결정 "다음은 메인 에이전트의 툴들을 개선").
 
@@ -52,3 +52,13 @@ last_updated: 2026-11-23
 - `sh` 명령 첫 낱말: `grep` 44, `cat` 10, `find` 8, `ls` 6, `sed` 4. `sh`를 쓴 31문항의 정답은 20(같은 문항 master 21), master에서 `grep`을 쓴 40문항은 master 28 → `sh` 30.
 - 근거가 넘치지 않았다(문항당 장부 근거 18.8 → 15.8). 입력 토큰은 6% 늘고 캐시 입력은 9% 줄었다. `partial`이 41 → 50으로 늘었다.
 - [x] 사용자 채택 결정(2026-11-23 "채택함") → 병합, `ARCHITECTURE.md`·개요서 반영.
+
+## 측정 도구: 문항별 추적 (`qa track`)
+
+설계는 [`agent-qa-design.md`](../design-docs/agent-qa-design.md#문항별-추적-qa-track-2026-11-24-사용자-결정). 같은 코드의 실행 흔들림(약 12%) 안팎을 문항 단위로 가르기 위해 둔다(2026-11-24 사용자 결정, 명령줄만).
+
+- [x] 정답 정의 함수 하나(`question_correct`)와 `aggregate`의 `per_question.correct`, `qa track`(묶음·비교·경로 펼치기·JSON), 시험.
+- [x] 기존 보고서로 확인: M1 비교(master `m1base` 대 `m1sh`)와 같은 master 코드의 실행들(`master`·`evid`·`m1base`)을 기준 묶음으로 둔 비교. 앞서 손으로 센 값(정답 182·179, 잃은 16·얻은 13)과 맞는지.
+  - `m1base` 대 `m1sh`: 기대 정답 182 · 179(손 집계와 같음), 얻음 13·잃음 15. 손 집계의 잃음 16 가운데 하나는 `m1sh`에서 요약 채점이 비어 판정 없음으로 빠졌다.
+  - 기준 세 실행(`master`·`evid`·`m1base`) 대 `m1sh`: 기준 기대 정답 177.00(늘 맞음 149·늘 틀림 17·흔들림 50), 새 179. 얻음 36 중 33, 잃음 22 중 17이 기준에서도 흔들린 문항이라 흔들림 밖의 변화는 얻음 3·잃음 5다.
+- [x] 사용자 병합 결정(2026-11-24) → `ARCHITECTURE.md`·`AGENTS.md` 명령 목록·개요서 반영.
