@@ -153,6 +153,7 @@ def test_history_survives_report_judging_and_stays_out_of_screen_summary(tmp_pat
     result = explore_bench.finish(batch)
     assert result["rejected_quotes"] == result["by_type"]["body"]["rejected_quotes"] == 2
     assert result["report_retries"] == result["by_type"]["body"]["report_retries"] == 1
+    assert result["sh_calls"] == result["by_type"]["body"]["sh_calls"] == 1
     assert explore_bench.aggregate([result, result])["report_retries"] == {"mean": 1, "min": 1, "max": 1}
     _print_explore_bench(result)
     screen = capsys.readouterr()

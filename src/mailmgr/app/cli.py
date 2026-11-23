@@ -413,6 +413,8 @@ def _print_summary(result: dict[str, Any]) -> None:
         f"출력 {result['output_tokens']:,}"
     )
 
+    print(f"메인 sh 호출 {result.get('sh_calls', 0)}회 · grep 호출 {result.get('grep_calls', 0)}회")
+
 
 def _print_aggregate(combined: dict[str, Any]) -> None:
     runs = combined["runs"]
@@ -458,6 +460,8 @@ def _print_aggregate(combined: dict[str, Any]) -> None:
                 f" · 모름 정확 평균 {group['unknown_correct']['mean']:.2f}/{group['unknown_questions']}문항"
             )
         print(f"유형 {kind} · {label}")
+
+    print(f"메인 sh 호출 합 {combined['sh_calls']}회 · grep 호출 합 {combined['grep_calls']}회")
 
 
 def _qa_rejudge(args: argparse.Namespace) -> int:
@@ -772,6 +776,7 @@ def _print_explore_bench(result: dict[str, Any]) -> None:
                 ("questions", "문항"),
                 ("tool_errors", "도구 오류"),
                 ("zero_hits", "결과 없는 도구 호출"),
+                ("sh_calls", "sh 호출"),
                 ("ask_image_calls", "ask_image 호출"),
                 ("image_questions", "이미지 질문"),
                 ("find_attachment_calls", "find_attachment 호출"),
@@ -807,6 +812,7 @@ def _print_semantic_search_bench(result: dict[str, Any]) -> None:
     )
     counts = (
         ("questions", "문항"),
+        ("sh_calls", "sh 호출"),
         ("gold_candidates", "정답 후보"),
         ("gold_sent_candidates", "조각을 보낸 정답 후보"),
         ("gold_sent_chunks", "보낸 정답 후보 조각"),

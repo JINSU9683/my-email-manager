@@ -5,7 +5,7 @@ import random
 import re
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -530,6 +530,8 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         max_seconds=max((s["seconds"] for s in scores), default=0),
         avg_calls=sum(s["calls"] for s in scores) / len(scores) if scores else 0,
         max_calls=max((s["calls"] for s in scores), default=0),
+        sh_calls=sum(s.get("sh_calls", 0) for s in scores),
+        grep_calls=sum(s.get("grep_calls", 0) for s in scores),
         unsourced_units=sum(s["unsourced_units"] for s in scores),
         research_over_two=sum(s["research_over_two"] for s in scores),
         failed=sum(s["failed"] for s in scores),
@@ -625,7 +627,14 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         **summary_totals,
         **{
             key: sum(r.get(key, 0) for r in results)
-            for key in ("judge_failed", "judge_backup", "unsourced_units", "research_over_two")
+            for key in (
+                "judge_failed",
+                "judge_backup",
+                "unsourced_units",
+                "research_over_two",
+                "sh_calls",
+                "grep_calls",
+            )
         },
         avg_seconds=sum(r["avg_seconds"] for r in results) / len(results) if results else 0.0,
         input_tokens_per_question=(
@@ -1067,10 +1076,17 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
     for q in batch.questions:
         if q.id not in batch.rows:
             continue
-        raw = batch.rows[q.id]["score"]
+        row = batch.rows[q.id]
+        raw = row["score"]
+        tools = Counter(
+            step.get("tool")
+            for turn in row.get("turns", ())
+            for step in (turn.get("process") or {}).get("steps", ())
+        )
         # 저장(details)은 숫자·참거짓만 받으므로 채점 이름 대신 대체 채점 여부를 둔다.
         score = {k: v for k, v in raw.items() if k not in {"judge_pending", "judge_by", "judge_endpoint"}}
         score["judge_backup"] = raw.get("judge_by") == "backup"
+        score.update(sh_calls=tools["sh"], grep_calls=tools["grep"])
         scores.append(score)
         outcomes[q.id] = dict(
             type=q.type,

@@ -8,7 +8,8 @@ import pytest
 from mailmgr.features.qa.domain.answer import compose, parse_draft
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import FileRef, MailText, RelatedThread
+from mailmgr.features.qa.domain.vshell import COMMAND_CHARS
+from mailmgr.features.qa.ports import MailText, RelatedThread
 from mailmgr.features.qa.tools import DATA_BANNER, TOOL_RESULT_CHARS, Executor
 
 from .fakes import BODY, row, setup, tool
@@ -34,13 +35,12 @@ def thread_deps(count=4):
         ("thread_status", {"mail_id": 0}),
         ("thread_status", {"mail_id": 1, "view": "all"}),
         ("thread_status", {"mail_id": 1, "view": 1}),
-        ("grep", {}),
-        ("grep", {"pattern": ""}),
-        ("grep", {"pattern": "x" * 501}),
-        ("grep", {"pattern": "납품", "mail_ids": list(range(1, 22))}),
-        ("grep", {"pattern": "납품", "mail_ids": ["1"]}),
-        ("grep", {"pattern": "납품", "context": 11}),
-        ("grep", {"pattern": "납품", "in": "files"}),
+        ("grep", {"pattern": "납품"}),
+        ("sh", {}),
+        ("sh", {"command": ""}),
+        ("sh", {"command": "x" * (COMMAND_CHARS + 1)}),
+        ("sh", {"command": ["ls"]}),
+        ("sh", {"command": "ls", "pattern": "납품"}),
         ("sql_search", {}),
         ("sql_search", {"sql": ""}),
         ("plan", {"items": []}),
@@ -133,81 +133,6 @@ def test_thread_status_without_card_uses_default_overview_and_has_no_items():
     assert ledger.numbers == {1, 2, 3}
 
 
-def test_grep_registers_citable_lines_newest_first_with_file_name():
-    deps = setup()
-    deps.read.mails[2] = MailText(
-        replace(row(2), subject="시험 결과"),
-        (),
-        "결과 요약\nCISPR 25 방사성 방출(RE) 시험은 통과했습니다.",
-        (FileRef("h1", 5, "결과표.xlsx", "attachment", True, None),),
-    )
-    deps.read.files[(2, "h1")] = "| 항목 | 결과 |\n|---|---|\n| cispr25 방사성방출(re) | 통과 |"
-    ledger = Ledger()
-    text = executor(deps, ledger).execute(
-        tool("grep", pattern=r"CISPR\s*25 방사성\s*방출\(RE\)", ignore_case=True)
-    )
-    assert "[1] " in text and "CISPR 25 방사성 방출(RE) 시험은 통과했습니다." in text
-    assert "[2] " in text and "파일: 결과표.xlsx" in text
-    first, second = ledger.get(1), ledger.get(2)
-    assert (first.kind, first.mail_id, first.part) == ("passage", 2, "mail_body")
-    assert (second.owner_kind, second.part, second.blob_hash) == ("attachment", "attachment_text", "h1")
-    assert second.table_header == "| 항목 | 결과 |"
-    step = executor(deps, Ledger())
-    step.execute(tool("grep", pattern="cispr", ignore_case=True, mail_ids=[2]))
-    assert step.steps[-1]["conditions"] == {
-        "pattern": "cispr",
-        "ignore_case": True,
-        "mail_ids": [2],
-        "matches": 2,
-    }
-    draft = parse_draft("RE 시험은 통과했습니다. [1]", known=ledger.numbers)
-    assert compose(draft, ledger).citations[0].excerpts[0].text == first.text
-
-
-def test_grep_never_returns_excluded_mail_and_respects_mail_ids():
-    deps = setup()
-    deps.read.mails[2] = MailText(row(2), (), BODY, ())
-    # 대상이 아닌 메일(읽기 포트에 없음)은 번호를 줘도 나오지 않는다.
-    ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("grep", pattern="11월 20일", mail_ids=[1, 99]))
-    assert {ledger.get(n).mail_id for n in ledger.numbers} == {1}
-    assert "외" not in text
-    none = executor(deps).execute(tool("grep", pattern="없는 글자"))
-    assert "맞는 줄 없음" in none
-
-
-def test_grep_caps_lines_and_reports_remainder():
-    deps = setup()
-    deps.read.mails = {
-        i: MailText(row(i), (), "\n".join(f"부품 번호 PN-{i}-{k} 확인" for k in range(3)), ())
-        for i in range(1, 21)
-    }
-    ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("grep", pattern="부품 번호"))
-    assert len(text) <= TOOL_RESULT_CHARS
-    shown = len(ledger.numbers)
-    assert shown == 8 and f"외 {60 - shown}건" in text
-    assert _labels(text) == sorted(ledger.numbers)
-    rest = text.split("그 밖에 맞은 메일", 1)[1]
-    assert rest.count("(3줄)") == 10 and "외 7통" in rest
-
-
-def _labels(text):
-    import re
-
-    return [int(n) for label in re.findall(r"^\[([\d,]+)\]", text, re.M) for n in label.split(",")]
-
-
-def test_grep_registers_only_lines_it_shows():
-    deps = setup()
-    deps.read.mails = {i: MailText(row(i), (), f"부품 번호 {i} " + "가" * 280, ()) for i in range(1, 21)}
-    ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("grep", pattern="부품 번호"))
-    assert len(text) <= TOOL_RESULT_CHARS
-    assert ledger.numbers and _labels(text) == sorted(ledger.numbers)
-    assert "그 밖에 맞은 메일" in text
-
-
 def test_plan_echoes_and_replaces_without_evidence():
     deps = setup()
     ledger = Ledger()
@@ -273,52 +198,6 @@ def test_calculate_requires_known_sources_except_date_arithmetic():
     )
     assert "= 2026-06-18(목)" in text and ledger.get(1).sources == ()
     assert json.dumps(run.steps[-1]["conditions"], ensure_ascii=False).count("next_weekday") == 1
-
-
-def _pn_deps():
-    deps = setup()
-    deps.read.mails = {
-        i: MailText(row(i), (), "\n".join(f"부품 번호 PN-{i}-{k} 확인" for k in range(3)), ())
-        for i in range(1, 4)
-    }
-    return deps
-
-
-@pytest.mark.parametrize(
-    "flag,label,count",
-    [
-        ("count", "맞은 줄 9개, 메일 3통", 9),
-        ("files_with_matches", "맞은 메일 3통", 3),
-        ("only_matching", "맞은 글 9개", 9),
-    ],
-)
-def test_grep_count_list_and_only_matching_are_one_query_evidence(flag, label, count):
-    deps = _pn_deps()
-    ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("grep", pattern=r"PN-\d+-\d+", **{flag: True}))
-    (n,) = ledger.numbers
-    evidence = ledger.get(n)
-    assert evidence.kind == "query" and evidence.tool == "grep" and evidence.count == count
-    assert label in evidence.label and f"조회 조건 [{n}]: " in text
-    assert len(evidence.conditions["results"]) == (9 if flag == "only_matching" else 3)
-    if flag == "only_matching":
-        assert "메일 3: PN-3-0" in text
-
-
-def test_grep_context_block_and_bad_regex():
-    deps = _pn_deps()
-    ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("grep", pattern="PN-2-1", before=1, after=1, mail_ids=[2]))
-    assert "부품 번호 PN-2-0 확인\n부품 번호 PN-2-1 확인\n부품 번호 PN-2-2 확인" in text
-    assert [ledger.get(n).text for n in ledger.numbers] == ["부품 번호 PN-2-1 확인"]
-    assert "정규식 오류" in executor(deps).execute(tool("grep", pattern="("))
-
-
-def test_grep_scope_and_filters_reach_read_port():
-    deps = _pn_deps()
-    executor(deps).execute(tool("grep", pattern="PN", sender="kim", date_from="2026-11-01", **{"in": "body"}))
-    query, mail_ids, scope = deps.read.grep_target_calls[-1]
-    assert (query.sender, query.date_from, mail_ids, scope) == ("kim", "2026-11-01", None, "body")
 
 
 def test_sql_search_registers_rows_as_one_query_evidence():

@@ -490,20 +490,61 @@ def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
     assert result.main_calls == 3
 
 
-def test_repeated_tool_without_evidence_and_ordered_list_conditions():
+def test_sh_exact_command_repeat_and_case_sensitive_distinction():
+    upper = "grep 'XYZ' mails"
+    lower = "grep 'xyz' mails"
     deps = setup(
-        signed(
-            tool("grep", pattern="없는 줄", mail_ids=[1, 2]),
-            tool("grep", pattern="없는 줄", mail_ids=[2, 1]),
-            tool("grep", pattern="없는 줄", mail_ids=[1, 2]),
-        ),
+        signed(tool("sh", command=upper), tool("sh", command=lower), tool("sh", command=upper)),
         tool("submit_answer", answer="", not_found=[]),
     )
-    result = run("없는 줄?", deps=deps)
+    deps.read.mails[1] = replace(deps.read.mails[1], body="xyz: 가짜 검색용 원문")
+    result = run("검색어가 있나?", deps=deps)
 
-    assert [c[1] for c in deps.read.grep_target_calls] == [[1, 2], [2, 1]]
-    assert "이미 본 결과입니다. 새로 등록된 근거가 없었습니다" in deps.llm.calls[1][1][-1].text
-    assert result.ledger.numbers == set()
+    steps = [step for step in result.process["steps"] if step["tool"] == "sh"]
+    assert [step["conditions"] for step in steps] == [{"command": c} for c in (upper, lower, upper)]
+    assert not steps[1].get("repeated") and steps[2]["repeated"]
+    assert result.ledger.get(1).kind == "query"
+    assert result.ledger.get(2).text == "xyz: 가짜 검색용 원문"
+    assert "이미 0줄" in deps.llm.calls[1][1][-1].text
+    assert not deps.search.calls
+
+
+def test_sh_source_is_verified_without_forced_search():
+    deps = setup(
+        tool("sh", command="grep -n '검수' mails/2026-11/m-000001.md"),
+        tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    result = run("납품일?", deps=deps)
+
+    assert result.answer.outcome == "answered"
+    assert result.answer.citations[0].mail_id == 1
+    assert result.answer.citations[0].excerpts[0].text == BODY
+    assert not deps.search.calls
+    assert stages(deps) == ["qa_main", "qa_main", "qa_coverage", "qa_verify"]
+    verification = json.loads(deps.llm.calls[-1][1][0].text.split("\n", 1)[1])
+    assert verification["units"][0]["evidence"][0]["text"] == BODY
+
+
+def test_sh_query_result_is_given_to_verifier_and_citation():
+    path = "mails/2026-11/m-000001.md"
+    command = f"grep -c '검수' {path}"
+    deps = setup(
+        tool("sh", command=command),
+        tool("submit_answer", answer="검수가 언급된 줄은 2개입니다. [1]", not_found=[]),
+        covered(),
+        {"units": [{"n": 1, "supported": True}]},
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body="검수 첫 줄\n검수 둘째 줄")
+    result = run("검수 언급이 몇 줄인가?", deps=deps)
+
+    assert result.answer.outcome == "answered"
+    assert result.answer.citations[0].query["result"] == f"{path}: 2"
+    verification = json.loads(deps.llm.calls[-1][1][0].text.split("\n", 1)[1])
+    evidence = verification["units"][0]["evidence"][0]
+    assert evidence["result"] == f"{path}: 2"
+    assert evidence["conditions"] == {"command": command} and evidence["output_lines"] == 1
 
 
 def test_repeated_tool_lists_at_most_thirty_evidence_numbers():

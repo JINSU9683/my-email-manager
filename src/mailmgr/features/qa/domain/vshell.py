@@ -54,6 +54,13 @@ class Line:
     source: str | None = None
     numbered: bool = False
     mail_id: int | None = None
+    derived_mails: tuple[int, ...] = ()
+
+
+def source_mails(lines: Iterable[Line]) -> tuple[int, ...]:
+    return tuple(
+        dict.fromkeys(mid for line in lines for mid in (line.mail_id, *line.derived_mails) if mid is not None)
+    )
 
 
 class Tree(Protocol):
@@ -453,7 +460,8 @@ def _listing(command: Command, tree: Tree, check: Callable[[], None]) -> list[Li
                 if entry.title and (find or command.has("-l"))
                 else ""
             )
-            result.append(Line(path + title))
+            related = (entry.mail_id,) if entry.mail_id is not None else ()
+            result.append(Line(path + title, derived_mails=related))
     return result
 
 
@@ -472,7 +480,11 @@ def _read(paths: Sequence[str], tree: Tree, check: Callable[[], None]) -> list[L
 
 
 def _filter(
-    command: Command, lines: Sequence[Line] | None, tree: Tree, check: Callable[[], None]
+    command: Command,
+    lines: Sequence[Line] | None,
+    tree: Tree,
+    check: Callable[[], None],
+    preserve_sorted_sources: bool,
 ) -> Sequence[Line]:
     name = command.name
     args = command.args
@@ -501,21 +513,32 @@ def _filter(
             words = sum(len(line.text.split()) for line in lines)
             size = sum(len(line.text.encode("utf-8")) + 1 for line in lines)
             size_text += f" {words} {size}"
-        return [Line(size_text)]
+        return [Line(size_text, derived_mails=source_mails(lines))]
     if name == "sort":
-        return [Line(line.text) for line in sorted(lines, key=lambda line: line.text)]
+        ordered = sorted(lines, key=lambda line: line.text)
+        return [
+            line
+            if preserve_sorted_sources and line.source
+            else Line(line.text, derived_mails=source_mails((line,)))
+            for line in ordered
+        ]
     result: list[Line] = []
-    previous: Line | None = None
-    count = 0
+    group: list[Line] = []
+
+    def unique() -> Line:
+        first = group[0]
+        if command.has("-c"):
+            return Line(f"{len(group)} {first.text}", derived_mails=source_mails(group))
+        return first
+
     for line in lines:
         check()
-        if previous is not None and previous.text != line.text:
-            result.append(Line(f"{count} {previous.text}") if command.has("-c") else previous)
-            count = 0
-        previous = previous if count else line
-        count += 1
-    if previous is not None:
-        result.append(Line(f"{count} {previous.text}") if command.has("-c") else previous)
+        if group and group[0].text != line.text:
+            result.append(unique())
+            group.clear()
+        group.append(line)
+    if group:
+        result.append(unique())
     return result
 
 
@@ -529,15 +552,15 @@ def _grep_result(
     result = grep_text(text + "\n", options, timeout=timeout, clamp_output=False)
     hits = min(result.total, search.maximum) if search.maximum is not None else result.total
     if "l" in search.flags:
-        return [Line(label or "(표준 입력)")] if hits else [], hits
+        return [Line(label or "(표준 입력)", derived_mails=source_mails(lines))] if hits else [], hits
     if "c" in search.flags:
-        return [Line(f"{label}: {hits}" if label else str(hits))], hits
+        return [Line(f"{label}: {hits}" if label else str(hits), derived_mails=source_mails(lines))], hits
     if "o" in search.flags:
         out = []
         for number, value in result.only:
             line = lines[number - 1]
             prefix = f"{line.path}:{line.number}: " if "n" in search.flags and line.path else ""
-            out.append(Line(prefix + value))
+            out.append(Line(prefix + value, derived_mails=source_mails((line,))))
         return out, hits
     chosen = []
     for block in result.blocks:
@@ -638,7 +661,11 @@ def _grep(
 
 
 def _run_pipeline(
-    pipeline: Pipeline, tree: Tree, time_left: Callable[[], float], check: Callable[[], None]
+    pipeline: Pipeline,
+    tree: Tree,
+    time_left: Callable[[], float],
+    check: Callable[[], None],
+    preserve_sorted_sources: bool,
 ) -> Output:
     lines: Sequence[Line] | None = None
     scan = None
@@ -664,7 +691,7 @@ def _run_pipeline(
                 lines = []
                 status = int(name == "false")
             else:
-                lines = _filter(command, lines, tree, check)
+                lines = _filter(command, lines, tree, check, preserve_sorted_sources)
         except (ShellError, GrepError) as exc:
             lines = []
             status = 2
@@ -678,10 +705,15 @@ def _run_pipeline(
 
 
 def run(
-    program: tuple[Pipeline, ...], tree: Tree, time_left: Callable[[], float], check: Callable[[], None]
+    program: tuple[Pipeline, ...],
+    tree: Tree,
+    time_left: Callable[[], float],
+    check: Callable[[], None],
+    *,
+    preserve_sorted_sources: bool = False,
 ) -> Output:
     if len(program) == 1:
-        return _run_pipeline(program[0], tree, time_left, check)
+        return _run_pipeline(program[0], tree, time_left, check, preserve_sorted_sources)
     lines: list[Line] = []
     errors: list[str] = []
     scans: list[tuple[int, Scan, str | None]] = []
@@ -689,7 +721,7 @@ def run(
     for index, pipeline in enumerate(program):
         if (pipeline.connector == "&&" and status) or (pipeline.connector == "||" and not status):
             continue
-        output = _run_pipeline(pipeline, tree, time_left, check)
+        output = _run_pipeline(pipeline, tree, time_left, check, preserve_sorted_sources)
         lines.extend(output.lines)
         errors.extend(output.errors)
         status = output.status

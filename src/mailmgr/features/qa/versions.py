@@ -1,5 +1,6 @@
 """판 안내와 그 안내를 검증할 조회 근거. 검색·읽기가 같은 표현을 쓴다."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -55,7 +56,14 @@ def _version_pair(read: QaReadPort, digest: str) -> tuple[FileVersion | None, Fi
     )
 
 
-def register_version(read: QaReadPort, ledger: Ledger, digest: str, *, tool: str) -> VersionNote | None:
+def register_version(
+    read: QaReadPort,
+    ledger: Ledger,
+    digest: str,
+    *,
+    tool: str,
+    fits: Callable[[VersionNote], bool] | None = None,
+) -> VersionNote | None:
     version, latest = _version_pair(read, digest)
     if version is None:
         return None
@@ -92,6 +100,9 @@ def register_version(read: QaReadPort, ledger: Ledger, digest: str, *, tool: str
                 None,
             )
             return VersionNote(version, latest, n, first)
+    latest_number = ledger.next_number + 1 if latest is not None and not version.is_latest else None
+    if fits is not None and not fits(VersionNote(version, latest, ledger.next_number, latest_number)):
+        return None
     number = ledger.add_query(
         tool, conditions, len(first_ids), mail_ids=first_ids, label="파일 판(처음 실린 메일)"
     )

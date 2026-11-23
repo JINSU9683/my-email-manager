@@ -358,6 +358,12 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         rewrites=sum(r["strategies"].count("rewrite") for r in rows),
         relaxations=sum(r["strategies"].count("relax") for r in rows),
         would_explore_rate=sum(r["would_explore"] for r in searched) / len(searched) if searched else None,
+        sh_calls=sum(
+            action.get("tool") == "sh"
+            for row in rows
+            for event in row.get("history", ())
+            for action in event.get("explore", ())
+        ),
         avg_calls=sum(r["llm_calls"] for r in rows) / len(rows) if rows else 0.0,
         avg_input_tokens=sum(r["tokens"]["input"] for r in rows) / len(rows) if rows else 0.0,
         avg_seconds=sum(r["seconds"] for r in rows) / len(rows) if rows else 0.0,
