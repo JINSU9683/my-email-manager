@@ -369,6 +369,20 @@ def _results(deps):
     ]
 
 
+def test_shell_original_result_preserves_output_and_field_order():
+    path = "mails/2026-11/m-000001.md"
+    deps = setup(
+        sh(f"grep -n '검수' {path}"), sh(f"sed -n '8p' {path} | sort"), tool("report", quotes=[], note="")
+    )
+    explore(deps)
+    messages = [m.text for m in deps.llm.calls[-1][1] if isinstance(m, ToolMessage)]
+    banner = explore_agent.DATA_BANNER
+    assert messages == [
+        f'{banner}\n{{"output": "[원천 1] (본문) {path}:8: {BODY}", "total": 1, "status": 0}}',
+        f'{banner}\n{{"output": "{BODY}", "total": 1, "status": 0}}',
+    ]
+
+
 def test_shell_grep_pipeline_reports_original_passage():
     deps = setup(
         sh(r"cat mails/2000-01/m-000001.md | grep -n '11월 20일\|다음 주' | head -n 1"),
