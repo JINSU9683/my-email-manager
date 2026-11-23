@@ -430,9 +430,9 @@
             <text x="590" y="265">ask_image → 이미지 모델</text>
             <text class="svg-sub" x="590" y="283">내용 이미지 최대 5장을 한 호출로</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="읽기 포트 도구 (모델 호출 없음)" data-desc="count_mails·list_mails(조회 조건 근거와 메일 수·목록), thread_status(스레드 메일 순서·회신 대상·관련 스레드 최대 5개), grep(정규식과 grep 옵션으로 대상 메일 전체의 본문·첨부를 줄 단위로 찾기, 보인 줄만 8줄까지 근거), sql_search(질문용 표 mails·recipients·attachments에 읽기 전용 SELECT, 본문 없음, 결과는 조회 근거 하나), find_attachment(이름 일치 → 이름 키워드 → 비슷한 이름). P3의 thread_status는 카드 요약·메일별 역할·한 줄을 안내용으로 보이고, 원문과 다시 대조한 항목 근거 문장과 내용이 비슷한 스레드 2개를 함께 표시합니다. 카드의 진행 상태는 숨깁니다. P3 개선부터 thread_status는 view 인자로 개요(overview)·메일 줄(mails)·항목(items) 보기를 나눕니다. app/qa_read.py가 다른 기능 모듈의 읽기 함수를 조립해 넘깁니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="읽기 포트 도구 (모델 호출 없음)" data-desc="count_mails·list_mails(조회 조건 근거와 메일 수·목록), thread_status(스레드 메일 순서·회신 대상·관련 스레드 최대 5개), sh(읽기·탐색과 같은 읽기 전용 가상 셸로 mails/·threads/를 찾고 이어 읽기. 보인 원문 조각은 바로 근거 번호를 받고, 개수·목록 결과는 조회 근거 하나, 결과 3,000자. P3 개선 5차에서 메인 grep을 대신함), sql_search(질문용 표 mails·recipients·attachments에 읽기 전용 SELECT, 본문 없음, 결과는 조회 근거 하나), find_attachment(이름 일치 → 이름 키워드 → 비슷한 이름). P3의 thread_status는 카드 요약·메일별 역할·한 줄을 안내용으로 보이고, 원문과 다시 대조한 항목 근거 문장과 내용이 비슷한 스레드 2개를 함께 표시합니다. 카드의 진행 상태는 숨깁니다. P3 개선부터 thread_status는 view 인자로 개요(overview)·메일 줄(mails)·항목(items) 보기를 나눕니다. app/qa_read.py가 다른 기능 모듈의 읽기 함수를 조립해 넘깁니다.">
             <rect x="576" y="302" width="388" height="48" rx="10"/>
-            <text x="590" y="323">count · list · thread_status · grep · sql · find_attachment</text>
+            <text x="590" y="323">count · list · thread_status · sh · sql · find_attachment</text>
             <text class="svg-sub" x="590" y="341">읽기 포트 · 모델 호출 없음 · thread_status 보기 3종</text>
           </g>
           <g class="svg-module" tabindex="0" role="button" data-title="plan · calculate (호출 없음)" data-desc="plan은 하위 질문 목록(☐·☑)을 통째로 바꿔 돌려주며 답 점검 입력에 쓰입니다. calculate는 Python ast 허용 목록의 식(사칙연산, sum·min·max·round, 날짜 도우미)만 계산하고, 입력 값의 근거 번호를 요구합니다.">
