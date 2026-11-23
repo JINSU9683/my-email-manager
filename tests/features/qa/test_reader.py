@@ -1104,3 +1104,34 @@ def test_reader_sends_report_only_after_folding_at_the_cap(monkeypatch):
     assert deps.llm.calls[-1][1][-1].text == reader.REPORT_ONLY
     report_only_index = result.history.index({"report_only": True})
     assert result.history[report_only_index + 1]["fold"] > 0
+
+
+def test_reader_never_sends_more_than_the_gateway_accepts_when_folding():
+    """게이트웨이(QaLlm)의 입력 검사와 같은 몫으로 접어야 탐색이 `qa_context_limit`로 실패하지 않는다."""
+    from mailmgr.core.llm.tools import json_instruction
+    from mailmgr.features.qa.compact import message_chars
+
+    path = "mails/2026-11/m-000001.md"
+    deps = setup(
+        sh(f"grep '검수' {path}"),
+        sh(f"cat {path}"),
+        tool("report", quotes=[{"source": 99, "quote": BODY}], note=""),
+        tool("report", quotes=[{"source": 1, "quote": BODY}], note=""),
+        input_chars=4300,
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 9000)
+    # 실제 게이트웨이처럼 본문 몫이 시스템 프롬프트(두 번 셈)만큼 전체보다 작다.
+    deps.llm.input_chars = lambda stage, *, body_only=False: 4300 - 1900 if body_only else 4300
+    original = deps.llm.call
+
+    def strict(stage, messages, *, tools=None, **kwargs):
+        reserve = len(json_instruction(tools or (), cli=False)) if tools else 0
+        if sum(message_chars(m) for m in messages) > deps.llm.input_chars(stage, body_only=True) - reserve:
+            raise ValueError("qa_context_limit")
+        return original(stage, messages, tools=tools, **kwargs)
+
+    deps.llm.call = strict
+    result = explore(deps, history=True)
+    assert result.evidence == (1,)
+    assert result.trace["report_retries"] == 1
+    assert any(e.get("fold") for e in result.history if "fold" in e)

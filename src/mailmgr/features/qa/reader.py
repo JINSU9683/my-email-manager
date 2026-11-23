@@ -10,7 +10,7 @@ from typing import Any, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
-from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
+from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, json_instruction, without_args
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.vshell import (
@@ -313,6 +313,16 @@ class _State(TypedDict):
     pending: tuple[ToolCall, ...]
     done: bool
     retry: bool
+
+
+# 게이트웨이(QaLlm)의 입력 검사와 같은 몫을 빼고 남기는 여유. 둘이 어긋나면 탐색이 한도 안이라고 본
+# 대화를 게이트웨이가 거부해(`qa_context_limit`) 탐색 전체가 실패한다(2026-11-23 문맥 16k 실측).
+FIT_MARGIN = 50
+
+
+def _tool_reserve(tools: Sequence[ToolSpec]) -> int:
+    """게이트웨이가 도구 목록 몫으로 빼는 글자 수. 연결 종류를 모르므로 큰 쪽을 쓴다."""
+    return max(len(json_instruction(tools, cli=cli)) for cli in (False, True))
 
 
 def _chars(message: BaseMessage) -> int:
@@ -668,8 +678,7 @@ def explore(
         if last and events is not None:
             events.append({"report_only": True})
         tools = (REPORT,) if last or retry else READER_TOOLS
-        tool_chars = sum(len(json.dumps(t.native(), ensure_ascii=False)) for t in tools)
-        limit = max(0, deps.llm.input_chars("qa_reader") - tool_chars - 900)
+        limit = max(0, deps.llm.input_chars("qa_reader", body_only=True) - _tool_reserve(tools) - FIT_MARGIN)
         history_limit = max(0, limit - len(REPORT_ONLY)) if last else limit
         messages = _fit(state["messages"], history_limit, events)
         if last:
