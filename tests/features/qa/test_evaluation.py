@@ -80,6 +80,20 @@ def test_judge_phase_rewrites_report_with_judgements(tmp_path):
     assert got["details"][0]["answer_correct"] is False
 
 
+def test_tool_counts_include_main_sh_and_legacy_grep():
+    def run(q, h):
+        return replace(
+            result(),
+            process={"steps": [{"tool": "sh"}, {"tool": "sh", "repeated": True}, {"tool": "grep"}]},
+        )
+
+    report = evaluation.evaluate([question()], run)
+    assert report["sh_calls"] == report["details"][0]["sh_calls"] == 2
+    assert report["grep_calls"] == report["by_type"]["body"]["grep_calls"] == 1
+    repeated = evaluation.aggregate([report, report])
+    assert repeated["sh_calls"] == 4 and repeated["grep_calls"] == 2
+
+
 def test_resume_after_stop_in_judge_phase_does_not_answer_again(tmp_path):
     report = tmp_path / "answers.jsonl"
     questions = [question(qid, must=("정답",)) for qid in ("a", "b", "c")]

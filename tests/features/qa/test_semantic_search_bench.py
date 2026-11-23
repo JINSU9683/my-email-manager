@@ -416,3 +416,12 @@ def test_semantic_search_bench_resumes_and_rejudges_legacy_benchmark_tag(tmp_pat
     )
     assert metrics["questions"] == 1 and report_rows(out)[0]["benchmark"] == "semantic_search"
     assert report_rows(report)[0]["benchmark"] == "evidence"
+
+
+def test_semantic_search_benchmark_counts_explore_shell_calls():
+    from mailmgr.features.qa import evaluation
+
+    got = semantic_search_bench._empty_row(evaluation.QuestionTurn("합성 질문", (), None))
+    got["seconds"] = 0.0
+    got["history"] = [{"explore": [{"tool": "sh"}, {"tool": "ask_image"}, {"tool": "sh"}]}]
+    assert semantic_search_bench._metrics([got])["sh_calls"] == 2

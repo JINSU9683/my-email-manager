@@ -432,6 +432,7 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         avg_seconds=sum(r["seconds"] for r in rows) / len(rows) if rows else 0.0,
         tool_errors=sum(bool(t.get("error")) for t in tools),
         zero_hits=sum(t.get("hits") == 0 for t in tools),
+        sh_calls=sum(t.get("tool") == "sh" for t in tools),
         ask_image_calls=sum(t.get("tool") == "ask_image" for t in tools),
         image_questions=sum(t.get("image_questions", 0) for t in tools),
         find_attachment_calls=sum(t.get("tool") == "find_attachment" for t in tools),
