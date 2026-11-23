@@ -553,7 +553,22 @@ def test_gemini_upper_case_max_tokens_is_invalid(conn: sqlite3.Connection, tmp_p
 
     gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: Cut(messages=iter([])))
     result = gateway.invoke(conn, "triage", [HumanMessage("x")], DataClass.COMPANY_MAIL)
-    assert result.status == "failed"
+    assert result.status == "failed" and result.cut is True
+
+
+def test_sdk_length_error_marks_result_cut(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    class LengthFinishReasonError(Exception):
+        pass
+
+    class Cut(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            raise LengthFinishReasonError()
+
+    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: Cut(messages=iter([])))
+    result = gateway.invoke(conn, "triage", [HumanMessage("x")], DataClass.COMPANY_MAIL)
+    assert result.status == "failed" and result.cut is True
+    error = conn.execute("SELECT error FROM ai_run ORDER BY id DESC").fetchone()[0]
+    assert error == "LengthFinishReasonError"
 
 
 def test_http_status_reads_google_error_code_and_cause() -> None:

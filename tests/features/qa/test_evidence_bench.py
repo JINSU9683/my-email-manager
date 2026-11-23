@@ -374,3 +374,22 @@ def test_benchmark_counts_report_retries_and_new_quotes(tmp_path):
     assert saved["rejected_quotes"] == 1 and saved["gold_registered"] == 1
     metrics = evidence_bench.finish(batch)
     assert metrics["report_retries"] == 1 and metrics["retry_registered_quotes"] == 1
+
+
+def test_output_limit_is_a_grade_stage_not_a_run_failure(tmp_path):
+    from mailmgr.core.llm import LlmResult
+
+    report = tmp_path / "bench.jsonl"
+    ranked = SearchOutcome((Candidate(row(1), "mail", "mail_body", None, None, BODY),), False)
+    deps = setup(LlmResult("", 1, "fake", "fake", status="failed", cut=True), outcomes=[ranked])
+
+    batch = evidence_bench.answer_all(
+        [question()], lambda task: task(deps, Budget(), lambda: None), repeat=1, report=report
+    )
+    evidence_bench.judge_pending_rows(
+        batch, reader_bench.ReaderJudges(lambda payload, known: pytest.fail("판정 호출"))
+    )
+    saved = report_rows(report)[0]
+    assert saved["failed"] is False
+    assert saved["verdict"] == "none"
+    assert saved["failure_stage"] == "grade_invalid"

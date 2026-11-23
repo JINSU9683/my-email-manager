@@ -24,6 +24,8 @@ from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.versions import attachment_header, file_header
 
 MAX_QUOTES = 5
+# 한 번의 채점 응답에서 받는 인용 수. 비슷한 메일이 많을 때 인용이 끝없이 늘어 출력 한도를 넘는 것을 막는다.
+MAX_RESPONSE_QUOTES = 40
 MAX_CHUNKS = 3
 _GRADER_MARGIN = 700
 
@@ -108,7 +110,13 @@ def _grade_candidates(
         if status == "done":
             grade = _grade(output)
         else:
-            error = "invalid_grade" if output == rejected_output else "grader_failed"
+            error = (
+                "invalid_grade"
+                if output == rejected_output
+                else "output_limit"
+                if result.cut
+                else "grader_failed"
+            )
     except (ValueError, TypeError):
         status = "failed"
         output = rejected_output if rejected_output is not None else output
@@ -392,13 +400,18 @@ def _grade_round(
         grade: dict[str, Any], *, retry: bool
     ) -> tuple[list[QuoteRegistration], list[int], list[int]]:
         previous_versions = len(version_numbers)
-        quoted = {item["source"] for item in grade["quotes"]}
+        quotes = grade["quotes"]
+        if len(quotes) > MAX_RESPONSE_QUOTES:
+            if events is not None:
+                events.append(dict(quotes_over_limit=len(quotes) - MAX_RESPONSE_QUOTES, round=round_number))
+            quotes = quotes[:MAX_RESPONSE_QUOTES]
+        quoted = {item["source"] for item in quotes}
         headers.update(
             _source_headers(sources, quoted - headers.keys(), deps, ledger, version_numbers, check_cancel)
         )
         if events is not None and len(version_numbers) > previous_versions:
             events.append(_versions_event(ledger, version_numbers[previous_versions:]))
-        return _register_quotes(grade["quotes"], sources, headers, report, events, retry=retry)
+        return _register_quotes(quotes, sources, headers, report, events, retry=retry)
 
     def call(
         messages: Sequence[BaseMessage], event: dict[str, Any]

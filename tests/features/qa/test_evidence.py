@@ -664,3 +664,38 @@ def test_grader_retry_fits_context_and_keeps_report_and_feedback():
     assert json.loads(retry_messages[-1].text)["rejected"]
     assert retry_messages[0].text.splitlines()[2].startswith("[원천 1] (본문)")
     assert len(retry_messages[0].text) < len(deps.llm.calls[0][1][0].text)
+
+
+def test_quotes_beyond_forty_in_one_response_are_dropped_without_retry():
+    from mailmgr.features.qa.ports import Candidate, Passage
+
+    from .fakes import row
+
+    parts = ["납품은 11월 20일로", "11월 20일로 확정", "검수는 그 다음 주에"]
+    hits = [
+        replace(
+            Candidate(row(n), "mail", "mail_body", None, None, BODY),
+            other_chunks=(Passage(row(n), "mail", "quote", None, None, BODY),),
+        )
+        for n in range(1, 9)
+    ]
+    # 원천 16개 × 3개 = 48개. 원천당 한도(5)에는 걸리지 않고 응답 전체 한도(40)에만 걸린다.
+    report = [{"source": s, "quote": q} for s in range(1, 17) for q in parts]
+    deps = setup({"quotes": report}, outcomes=[SearchOutcome(tuple(hits), False)])
+    for n in range(2, 9):
+        deps.read.mails[n] = replace(deps.read.mails[1], row=row(n))
+    ledger = Ledger()
+    result = find(deps, ledger, history=True)
+    assert len(result.evidence) == evidence.MAX_RESPONSE_QUOTES == 40
+    assert len([e for e in result.history if "register" in e]) == 40
+    assert [e["quotes_over_limit"] for e in result.history if "quotes_over_limit" in e] == [8]
+    assert [stage for stage, *_ in deps.llm.calls] == ["qa_evidence"]
+
+
+def test_grader_cut_at_output_limit_is_recorded_as_output_limit():
+    deps = setup(LlmResult("", 1, "fake", "fake", status="failed", cut=True))
+    result = find(deps, history=True)
+    assert result.evidence == ()
+    grade = next(e for e in result.history if "grade" in e)
+    assert grade["error"] == "output_limit"
+    assert result.history[-1] == {"end": "output_limit"}

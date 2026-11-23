@@ -98,6 +98,8 @@ class LlmResult:
     tool_calls: tuple[ToolCall, ...] = ()
     # 표준 방식으로 도구 호출을 받은 시도의 공급사 응답 원본. 이력에는 이것을 넣어 생각 서명 등을 지킨다.
     message: BaseMessage | None = None
+    # 마지막 시도가 출력 한도에서 잘려 실패했는가(공급사 오류 포함).
+    cut: bool = False
 
 
 class InvalidResponse(ValueError):
@@ -667,6 +669,7 @@ class LlmCall:
             clipped = False
             sends = 0
             invalid = interrupted = streaming_fallback = False
+            cut = False
 
             try:
                 attempt_messages = (
@@ -692,6 +695,7 @@ class LlmCall:
                 reason = meta.get("done_reason") or meta.get("finish_reason") or meta.get("stop_reason")
                 # Gemini는 대문자(MAX_TOKENS)로 준다.
                 if str(reason).lower() in {"length", "max_tokens"}:
+                    cut = True
                     raise InvalidResponse("출력 한도에 도달함")
                 if self.tools:
                     try:
@@ -730,6 +734,8 @@ class LlmCall:
                 stop, status, error = exc, "failed", "RateLimited"
             except Exception as exc:
                 streaming_fallback = isinstance(exc, _StreamingUnsupported)
+                # OpenAI 호환 SDK는 출력 한도에서 잘린 응답을 예외로 알린다.
+                cut = cut or type(exc).__name__ == "LengthFinishReasonError"
                 if isinstance(exc, ToolsUnsupported):
                     tools_error = exc
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
@@ -805,6 +811,7 @@ class LlmCall:
                     attempt,
                     tool_calls if done else (),
                     original if done else None,
+                    cut=cut and not done,
                 )
             attempt += 1
             resend = 0

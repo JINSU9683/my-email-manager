@@ -191,8 +191,11 @@ def _stage_counts(
 def _classify(row: dict[str, Any]) -> None:
     stage = None
     if row["verdict"] in ("partial", "none"):
-        if any(e.get("grade") is not None and e.get("error") == "invalid_grade" for e in row["history"]):
-            # 채점 모델이 잘린·깨진 JSON을 내 근거가 0개가 된 것.
+        if any(
+            e.get("grade") is not None and e.get("error") in ("invalid_grade", "output_limit")
+            for e in row["history"]
+        ):
+            # 채점 모델이 잘린·깨진 JSON을 내거나 출력 한도를 넘겨 근거가 0개가 된 것.
             # 다시 돌려도 같은 결과라 실행 실패로 세지 않는다.
             stage = "grade_invalid"
         elif not row["any_round_hit"]:
