@@ -9,9 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
+from core.test_llm_context import Limited
 from core.test_llm_rate_limit import Clock, TooMany
 from features.qa.fakes import setup
 from mailmgr.app.assembly import open_store
@@ -551,5 +552,33 @@ def test_app_judge_uses_gateway_records_run_without_content(tmp_path, monkeypatc
         assert {r["stage"] for r in rows} == {"qa_eval_judge"} and len(rows) == 4
         text = json.dumps(rows, ensure_ascii=False) + caplog.text
         assert "비밀질문" not in text and "3 dB" not in text and "감쇠" not in text
+    finally:
+        store.close()
+
+
+def test_qa_reader_accepts_128k_and_retries_with_smaller_tool_history(tmp_path):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    try:
+        stage = load_stage(store.config, "qa_reader")
+        assert stage.num_ctx == 32_768
+        remote = replace(
+            load_endpoint(store.config, "ollama"),
+            name="reader-remote",
+            base_url="https://llm.example.invalid/v1",
+        )
+        save_endpoint(store.config, remote)
+        save_stage(store.config, replace(stage, endpoint=remote.name, num_ctx=131_072))
+        assert load_stage(store.config, "qa_reader").num_ctx == 131_072
+        model = Limited(max_tokens=131_072, tokens_per_char=2.0)
+        gateway = LlmGateway(
+            MemoryCredentialStore(), tmp_path / "logs", chat_factory=model, config=store.config
+        )
+        llm = QaLlm(store, gateway)
+        assert llm.input_chars("qa_reader") == int((131_072 - stage.max_tokens - 256) / 1.5)
+        result = llm.call(
+            "qa_reader", [HumanMessage("합성 요청"), ToolMessage("가" * 70_000, tool_call_id="x")]
+        )
+        assert result.status == "done" and result.attempts == 2
+        assert model.sent[0] > 65_536 > model.sent[1]
     finally:
         store.close()

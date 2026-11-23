@@ -141,6 +141,7 @@ def _empty_row(turn: evaluation.QuestionTurn) -> dict[str, Any]:
         judge_by=None,
         trace={},
         history=[],
+        fold_count=0,
         note="",
         llm_calls=0,
         tokens=dict(input=0, cached_input=0, output=0),
@@ -177,7 +178,7 @@ def read_question(
         )
         trace = dict(evidence.trace or {})
         row["history"] = evidence.history or []
-        row.update(trace=trace, note=evidence.note)
+        row.update(trace=trace, note=evidence.note, fold_count=_fold_count(row["history"]))
         record_evidence(
             row, turn, ledger, evidence, failed=trace.get("end") in ("failed", "time", "too_long")
         )
@@ -381,6 +382,20 @@ def _rejected_quotes(row: Mapping[str, Any]) -> int:
     return sum(bool(item["reason"]) for event in row.get("history", ()) for item in event.get("report", ()))
 
 
+def _fold_count(history: Sequence[Mapping[str, Any]]) -> int:
+    return sum("fold" in event for event in history)
+
+
+def _report_registered_quotes(row: Mapping[str, Any]) -> int:
+    if "report_registered_quotes" in row["trace"]:
+        return int(row["trace"]["report_registered_quotes"])
+    return sum(
+        item["registered"] is not None and not item.get("duplicate")
+        for event in row.get("history", ())
+        for item in event.get("report", ())
+    )
+
+
 def quality_rates(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     known = [r for r in rows if r["verdict"] in ("sufficient", "partial", "none")]
     unknown = [r for r in rows if r["verdict"] in ("clean", "misleading")]
@@ -398,16 +413,25 @@ def quality_rates(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     tools = [t for row in rows for t in row["trace"].get("tools", ())]
+    input_tokens = sum(r["tokens"]["input"] for r in rows)
+    cached_input = sum(r["tokens"].get("cached_input", 0) for r in rows)
     return dict(
         **quality_rates(rows),
         avg_calls=sum(r["llm_calls"] for r in rows) / len(rows) if rows else 0.0,
-        avg_input_tokens=sum(r["tokens"]["input"] for r in rows) / len(rows) if rows else 0.0,
+        avg_input_tokens=input_tokens / len(rows) if rows else 0.0,
+        cache_hit_rate=cached_input / input_tokens if input_tokens else None,
         avg_seconds=sum(r["seconds"] for r in rows) / len(rows) if rows else 0.0,
         tool_errors=sum(bool(t.get("error")) for t in tools),
         zero_hits=sum(t.get("hits") == 0 for t in tools),
         ask_image_calls=sum(t.get("tool") == "ask_image" for t in tools),
         image_questions=sum(t.get("image_questions", 0) for t in tools),
         find_attachment_calls=sum(t.get("tool") == "find_attachment" for t in tools),
+        cite_calls=sum(r["trace"].get("cite_calls", 0) for r in rows),
+        cite_registered_quotes=sum(r["trace"].get("cite_registered_quotes", 0) for r in rows),
+        report_registered_quotes=sum(_report_registered_quotes(r) for r in rows),
+        fold_count=sum(
+            r["fold_count"] if "fold_count" in r else _fold_count(r.get("history", ())) for r in rows
+        ),
         capped=sum(bool(r["trace"].get("capped")) for r in rows),
         rejected_quotes=sum(_rejected_quotes(r) for r in rows),
         report_retries=sum(r["trace"].get("report_retries", 0) for r in rows),

@@ -10,7 +10,14 @@ from mailmgr.features.qa.domain import vshell
 from mailmgr.features.qa.domain.answer import Draft, Unit
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import AttachmentFile, AttachmentMatches, FileRef, FileVersion, MailText
+from mailmgr.features.qa.ports import (
+    AttachmentFile,
+    AttachmentMatches,
+    FileRef,
+    FileVersion,
+    MailText,
+    TokenUsage,
+)
 from mailmgr.features.qa.tools import MAIN_TOOLS, Executor, evidence_lines
 
 from .fakes import BODY, SIGNATURES, row, setup, signed, tool
@@ -61,6 +68,10 @@ def test_benchmark_history_is_opt_in():
         "reported": [{"n": 1, "source": 1, "tool": "sh", "method": "quote"}],
         "rejected_quotes": 0,
         "report_retries": 0,
+        "cite_calls": 0,
+        "cite_registered_quotes": 0,
+        "cite_rejected_quotes": 0,
+        "report_registered_quotes": 1,
     }
     assert result.history is None and read(history=False) == result
     recorded = read(history=True)
@@ -115,7 +126,9 @@ def test_benchmark_history_records_actions_in_order(monkeypatch):
         "report",
         "end",
     ]
-    assert [event for event in events if "call" in event] == [
+    calls = [event for event in events if "call" in event]
+    assert all(event["tokens"] == TokenUsage().as_dict() for event in calls)
+    assert [{key: value for key, value in event.items() if key != "tokens"} for event in calls] == [
         {"call": 1, "tool_calls": [{"name": "sh", "args": read.args}], "text": "먼저 읽겠습니다"},
         {"call": 2, "tool_calls": [{"name": "sh", "args": miss.args}]},
         {"call": 3, "tool_calls": [{"name": "sh", "args": miss.args}]},
@@ -156,7 +169,7 @@ def test_benchmark_history_records_actions_in_order(monkeypatch):
 def test_benchmark_history_records_failure_and_timeout():
     deps = setup(LlmResult("합성 중단", 1, "fake", "fake", status="failed"))
     assert explore(deps, history=True).history == [
-        {"call": 1, "tool_calls": [], "text": "합성 중단"},
+        {"call": 1, "tool_calls": [], "text": "합성 중단", "tokens": TokenUsage().as_dict()},
         {"end": "failed"},
     ]
 
@@ -366,7 +379,7 @@ def test_shell_grep_pipeline_reports_original_passage():
     result = explore(deps, ledger)
     (payload,) = _results(deps)
     assert "[원천 1] (본문) mails/2026-11/m-000001.md:" in payload["output"]
-    assert BODY in payload["output"] and "report" in payload["note"] and "이어 읽" not in payload["note"]
+    assert BODY in payload["output"] and "cite" in payload["note"] and "이어 읽" not in payload["note"]
     assert result.evidence == (1,) and ledger.get(1).text == BODY
     assert result.trace["tools"][0]["args"]["commands"] == ["cat", "grep", "head"]
     assert result.trace["reported"][0]["tool"] == "sh"
@@ -582,7 +595,7 @@ def test_shell_starts_with_mail_headers_or_search_hint(ids):
     deps.read.mails[2] = MailText(row(2), (), BODY, ())
     explore(deps, mail_ids=ids)
     _, messages, specs, _ = deps.llm.calls[0]
-    assert [spec.name for spec in specs] == ["sh", "ask_image", "find_attachment", "report"]
+    assert [spec.name for spec in specs] == ["sh", "ask_image", "find_attachment", "cite", "report"]
     text = messages[0].text
     assert deps.read.okf_read_calls == []
     if ids:
@@ -969,3 +982,125 @@ def test_reader_find_attachment_rejects_invalid_args_without_search(args):
     assert not result.evidence and not hasattr(deps.read, "attachment_calls")
     (entry,) = result.trace["tools"]
     assert entry["tool"] == call.name and entry["error"]
+
+
+def test_cite_returns_registration_and_rejection_then_continues():
+    keep = {"source": 1, "quote": BODY}
+    fix = {"source": 99, "quote": BODY}
+    deps = setup(
+        sh("grep '검수' mails"),
+        tool("cite", quotes=[keep, fix]),
+        sh("pwd"),
+        tool("report", quotes=[], note="확인"),
+    )
+    ledger = Ledger()
+    result = explore(deps, ledger, history=True)
+    assert result.evidence == (1,) and ledger.get(1).text == BODY and result.note == "확인"
+    assert [call[0] for call in deps.llm.calls] == ["qa_reader"] * 4
+    offered = {spec.name: spec for spec in deps.llm.calls[1][2]}
+    assert (
+        offered["cite"].parameters["properties"]["quotes"]
+        == offered["report"].parameters["properties"]["quotes"]
+    )
+    message = deps.llm.calls[2][1][-1]
+    payload = json.loads(message.text.split("\n", 1)[1])
+    assert payload["registered"] == [{"index": 1, "source": 1, "line_range": "8", "n": 1}]
+    assert payload["rejected"] == [{"index": 2, "reason": "원천 99를 읽은 적이 없습니다."}]
+    assert "다시 cite" in payload["note"]
+    assert result.trace["cite_calls"] == 1
+    assert result.trace["cite_registered_quotes"] == result.trace["cite_rejected_quotes"] == 1
+    assert result.trace["report_registered_quotes"] == result.trace["report_retries"] == 0
+    assert next(e["cite"] for e in result.history if "cite" in e) == [
+        {**keep, "registered": 1, "reason": None},
+        {**fix, "registered": None, "reason": payload["rejected"][0]["reason"]},
+    ]
+
+
+def test_cite_and_report_share_limit_and_preserve_one_report_retry(monkeypatch):
+    monkeypatch.setattr(reader, "READER_STEPS", 2)
+    parts = [f"합성 납품 기록 번호 {i:02d}번입니다." for i in range(7)]
+    items = [{"source": 2, "quote": part} for part in parts]
+    duplicate = {**items[0], "quote": parts[0].replace(" ", "")}
+    deps = setup(
+        sh("cat mails/2026-11/m-000001.md"),
+        tool("cite", quotes=[items[0], duplicate, *items[1:4]]),
+        tool("report", quotes=[duplicate, items[4], items[5]], note="첫 보고"),
+        tool("report", quotes=[duplicate, items[6]], note=""),
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body="\n".join(parts))
+    ledger = Ledger()
+    result = explore(deps, ledger, history=True)
+    assert result.evidence == (1, 2, 3, 4, 5)
+    assert [ledger.get(n).text for n in result.evidence] == parts[:5]
+    assert result.note == "첫 보고" and result.trace["end"] == "report_after_cap"
+    assert result.trace["cite_registered_quotes"] == 4
+    assert result.trace["report_registered_quotes"] == 1 and result.trace["report_retries"] == 1
+    assert result.trace["rejected_quotes"] == 2
+    assert [[spec.name for spec in call[2]] for call in deps.llm.calls[2:]] == [["report"], ["report"]]
+    cite = next(e["cite"] for e in result.history if "cite" in e)
+    assert cite[1]["registered"] == 1 and cite[1]["duplicate"]
+    reports = [e["report"] for e in result.history if "report" in e]
+    assert all(report[0]["registered"] == 1 and report[0]["duplicate"] for report in reports)
+    assert all("최대 5개" in report[-1]["reason"] for report in reports)
+
+
+@pytest.mark.parametrize("main", [False, True])
+def test_cite_survives_folded_sources_and_its_own_folded_response(main):
+    path = "mails/2026-11/m-000001.md"
+    second = "검수 뒤에 별도 합성 일정을 확인합니다."
+    keep = {"source": 1, "quote": BODY}
+    extra = {"source": 1, "quote": second}
+    used = TokenUsage(300, 110, 40)
+    cite = tool("cite", quotes=[keep, {"source": 99, "quote": BODY}])
+    deps = setup(
+        sh(f"grep '검수' {path}"),
+        cite,
+        sh(f"cat {path}"),
+        tool("cite", quotes=[keep, extra]),
+        tool("report", quotes=[], note="합성 탐색 메모"),
+        input_chars=4300,
+        per_call=used,
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body=f"{BODY}\n{second}\n" + "가" * 7000)
+    ledger = Ledger()
+    if main:
+        text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("explore", task="찾기"))
+        assert all(line in text for line in evidence_lines(ledger, (1, 2)))
+        assert "읽기·탐색 메모(근거 아님, 인용하지 않음): 합성 탐색 메모" in text
+    else:
+        result = explore(deps, ledger, history=True)
+        assert result.evidence == (1, 2) and result.trace["report_registered_quotes"] == 0
+        cites = [e["cite"] for e in result.history if "cite" in e]
+        assert cites[1][0] == {**keep, "registered": 1, "reason": None, "duplicate": True}
+        assert cites[1][1] == {**extra, "registered": 2, "reason": None}
+        assert [e["tokens"] for e in result.history if "call" in e] == [used.as_dict()] * 5
+        assert any(e["fold"] >= 4 and e["before"] > e["after"] for e in result.history if "fold" in e)
+
+    assert ledger.numbers == {1, 2}
+    assert [ledger.get(n).text for n in (1, 2)] == [BODY, second]
+    after = deps.llm.calls[3][1]
+    outputs = [m for m in after if isinstance(m, ToolMessage)]
+    assert [m.name for m in outputs] == ["sh", "cite", "sh"]
+    assert all("이전에 읽은 자료" in m.text for m in outputs[:2])
+    assert not next(m.tool_calls[0]["args"] for m in after if isinstance(m, AIMessage))
+    assert outputs[-1].text.startswith(reader.DATA_BANNER) and len(outputs[-1].text) < reader.PAGE_CHARS
+
+
+def test_reader_sends_report_only_after_folding_at_the_cap(monkeypatch):
+    monkeypatch.setattr(reader, "READER_STEPS", 3)
+    path = "mails/2026-11/m-000001.md"
+    deps = setup(
+        sh(f"grep '검수' {path}"),
+        tool("cite", quotes=[{"source": 1, "quote": BODY}]),
+        sh(f"cat {path}"),
+        tool("report", quotes=[], note=""),
+        input_chars=4300,
+    )
+    deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 7000)
+
+    result = explore(deps, history=True)
+    assert result.trace["end"] == "report_after_cap" and result.evidence == (1,)
+    assert [spec.name for spec in deps.llm.calls[-1][2]] == ["report"]
+    assert deps.llm.calls[-1][1][-1].text == reader.REPORT_ONLY
+    report_only_index = result.history.index({"report_only": True})
+    assert result.history[report_only_index + 1]["fold"] > 0

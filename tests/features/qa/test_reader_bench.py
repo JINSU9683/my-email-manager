@@ -319,3 +319,72 @@ def test_benchmark_collects_attachment_evidence_and_counts_calls(tmp_path, capsy
         assert group["find_attachment_calls"] == 2
     _print_reader_bench(result)
     assert "find_attachment 호출 2" in capsys.readouterr().out
+
+
+def test_benchmark_records_cite_and_report_after_folding(tmp_path, capsys):
+    q = question()
+    path = "mails/2026-11/m-000001.md"
+    header = f"제목: {row().subject}"
+    deps = setup(
+        tool("sh", command=f"grep '검수' {path}"),
+        tool("cite", quotes=[{"source": 1, "quote": BODY}]),
+        tool("sh", command=f"cat {path}"),
+        tool("report", quotes=[{"source": 2, "quote": header}], note=""),
+        input_chars=4300,
+        per_call=TokenUsage(250, 100, 50),
+    )
+    original = deps.read.mails[1]
+    deps.read.mails[1] = replace(original, body=BODY + "\n" + "가" * 7000)
+
+    report = tmp_path / "report.jsonl"
+    batch = answer([q], lambda task: task(deps, Budget(), lambda: None), report)
+    saved = json.loads(report.read_text(encoding="utf-8"))
+    assert saved["reported_evidence"] == [1, 2]
+    folds = sum("fold" in event for event in saved["history"])
+    assert saved["fold_count"] == folds > 0
+    assert saved["trace"]["cite_registered_quotes"] == 1
+    assert saved["tokens"] == {"input": 1000, "cached_input": 400, "output": 200}
+    assert sum(e["tokens"]["cached_input"] for e in saved["history"] if "call" in e) == 400
+    result = reader_bench.finish(batch)
+    for group in (result, result["by_type"]["body"]):
+        assert (
+            group["cite_calls"] == group["cite_registered_quotes"] == group["report_registered_quotes"] == 1
+        )
+        assert group["fold_count"] == folds
+        assert group["cache_hit_rate"] == 0.4
+    _print_reader_bench(result)
+    output = capsys.readouterr().out
+    assert all(
+        label in output
+        for label in (
+            "cite 호출 1",
+            "cite 등록 인용 1",
+            "report 등록 인용 1",
+            f"접기 {folds}",
+            "캐시 적중률 40.0%",
+        )
+    )
+
+
+def test_benchmark_cache_hit_rate_is_weighted_by_input_tokens():
+    common = dict(trace={}, history=[], llm_calls=1, seconds=0.1, note="", failed=False, verdict=None)
+    rows = [
+        dict(common, tokens={"input": 90, "cached_input": 45}),
+        dict(
+            common,
+            tokens={"input": 10},
+            history=[
+                {"fold": 3},
+                {
+                    "report": [
+                        {"registered": 1, "reason": None},
+                        {"registered": 1, "reason": None, "duplicate": True},
+                    ]
+                },
+            ],
+        ),
+    ]
+    result = reader_bench._metrics(rows)
+    assert result["cache_hit_rate"] == 0.45
+    assert result["fold_count"] == result["report_registered_quotes"] == 1
+    assert reader_bench._metrics([])["cache_hit_rate"] is None

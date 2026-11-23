@@ -35,13 +35,14 @@ TOOL_RESULT_CHARS = 3000
 # 모델 호출 상한(P3 개선 3차 T1에서 6 → 10 → 20: 시작 메일을 여러 통 받는다). 그 뒤 report만 받는 호출 1회.
 READER_STEPS = 20
 REPORT_ONLY = (
-    "읽기 단계를 다 썼습니다. 지금까지 읽은 원문에서 근거 문장을 report 도구로 내세요. "
-    "다른 도구는 쓸 수 없습니다."
+    "읽기 단계를 다 썼습니다. report에 메모와 아직 등록하지 않은 인용을 내세요. "
+    "남은 인용이 없으면 quotes를 비우세요. 다른 도구는 쓸 수 없습니다."
 )
 PAGE_CHARS = 6000
-_REPORT_QUOTE_LIMIT = 24
-_GREP_REPORT = (
-    "원천 번호가 있는 덩어리에 답과 대상이 보이면 바로 report하세요. 문맥은 head·sed -n으로 확인하세요."
+_QUOTE_CALL_LIMIT = 24
+_QUOTES_PER_SOURCE = 5
+_CITE_HINT = (
+    "원천 번호가 있는 덩어리에 답과 대상이 보이면 바로 cite하세요. 문맥은 head·sed -n으로 확인하세요."
 )
 
 
@@ -68,21 +69,25 @@ def _spec(name: str, description: str, properties: dict[str, Any], required: lis
     )
 
 
+_QUOTES = {
+    "type": "array",
+    "maxItems": _QUOTE_CALL_LIMIT,
+    "items": {
+        "type": "object",
+        "properties": {"source": {"type": "integer"}, "quote": {"type": "string"}},
+        "required": ["source", "quote"],
+    },
+}
+CITE = _spec(
+    "cite",
+    "읽은 원문에서 근거 문장을 바로 등록하고 탐색을 이어 간다",
+    {"quotes": _QUOTES},
+    ["quotes"],
+)
 REPORT = _spec(
     "report",
-    "실제로 읽은 원문에서 근거 문장을 보고한다",
-    {
-        "quotes": {
-            "type": "array",
-            "maxItems": _REPORT_QUOTE_LIMIT,
-            "items": {
-                "type": "object",
-                "properties": {"source": {"type": "integer"}, "quote": {"type": "string"}},
-                "required": ["source", "quote"],
-            },
-        },
-        "note": {"type": "string"},
-    },
+    "메모와 아직 등록하지 않은 근거 문장을 보고하고 탐색을 끝낸다",
+    {"quotes": _QUOTES, "note": {"type": "string"}},
     ["quotes", "note"],
 )
 SH = _spec(
@@ -118,7 +123,7 @@ FIND_ATTACHMENT = _spec(
     },
     ["name"],
 )
-READER_TOOLS = (SH, ASK_IMAGE, FIND_ATTACHMENT, REPORT)
+READER_TOOLS = (SH, ASK_IMAGE, FIND_ATTACHMENT, CITE, REPORT)
 
 
 @dataclass(frozen=True)
@@ -375,7 +380,7 @@ def explore(
     sources: dict[int, Candidate] = {}
     headers: dict[int, dict[str, object]] = {}
     source_lines: dict[int, str] = {}
-    quotes = ReportQuotes(sources, deps.read, ledger, check_cancel)
+    quotes = ReportQuotes(sources, deps.read, ledger, check_cancel, deduplicate=True)
     numbers: list[int] = []
     quoted_mails: list[int] = []
     image_numbers: list[int] = []
@@ -386,7 +391,17 @@ def explore(
     note = ""
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
     trace: dict[str, Any] = dict(
-        calls=0, end="", capped=False, tools=[], reported=[], rejected_quotes=0, report_retries=0
+        calls=0,
+        end="",
+        capped=False,
+        tools=[],
+        reported=[],
+        rejected_quotes=0,
+        report_retries=0,
+        cite_calls=0,
+        cite_registered_quotes=0,
+        cite_rejected_quotes=0,
+        report_registered_quotes=0,
     )
     events: list[dict[str, Any]] | None = [] if history else None
     empty_greps: dict[ProgramKey, dict[str, Any]] = {}
@@ -504,6 +519,11 @@ def explore(
         return dict(output=result.text, total=result.count, evidence=result.evidence)
 
     def execute(call: ToolCall) -> dict[str, Any]:
+        if call.name == CITE.name:
+            trace["cite_calls"] += 1
+            if call.args.keys() != {"quotes"} or not isinstance(call.args["quotes"], list):
+                return dict(error="cite에 quotes 인용 목록을 넣으세요")
+            return record_quotes(call) or {}
         if call.name == FIND_ATTACHMENT.name:
             return execute_attachment(call)
         if call.name == "ask_image":
@@ -554,7 +574,7 @@ def explore(
                 else:
                     notes.append("맞은 줄이 없습니다")
         if len(sources) > first:
-            notes.append(_GREP_REPORT)
+            notes.append(_CITE_HINT)
         truncated = shown < len(output.lines) or len(text) == PAGE_CHARS
         if truncated:
             notes.append(f"결과 {len(output.lines)}줄 중 {shown}줄. head·sed -n·경로로 좁히세요")
@@ -578,43 +598,55 @@ def explore(
             empty_greps[key] = payload
         return payload
 
-    def record_report(call: ToolCall, *, retry: bool) -> dict[str, Any] | None:
+    def record_quotes(call: ToolCall, *, retry: bool = False) -> dict[str, Any] | None:
         nonlocal note
+        is_cite = call.name == CITE.name
         report_note = str(call.args.get("note", ""))
-        if report_note or not retry:
+        if not is_cite and (report_note or not retry):
             note = report_note[:300]
-        raw = call.args.get("quotes", [])
+        raw = call.args.get("quotes")
         items = raw if isinstance(raw, list) else []
-        reported = []
-        for entry in quotes.register(items[:_REPORT_QUOTE_LIMIT], headers, retry=retry):
-            reported.append(entry)
+        entries = list(
+            quotes.register(items[:_QUOTE_CALL_LIMIT], headers, retry=retry, source_limit=_QUOTES_PER_SOURCE)
+        )
+        registered = 0
+        for entry in entries:
             if entry.registered is not None and not entry.duplicate:
+                registered += 1
                 numbers.append(entry.registered)
                 quoted_mails.append(sources[entry.source].row.mail_id)
                 trace["reported"].append(
                     {"n": entry.registered, "source": entry.source, "tool": "sh", "method": "quote"}
                 )
-        excess = len(items) - len(reported)
-        trace["rejected_quotes"] += sum(entry.reason is not None for entry in reported) + excess
+        excess = len(items) - len(entries)
+        rejected = sum(entry.reason is not None for entry in entries) + excess
+        trace["rejected_quotes"] += rejected
+        if is_cite:
+            trace["cite_registered_quotes"] += registered
+            trace["cite_rejected_quotes"] += rejected
+        else:
+            trace["report_registered_quotes"] += registered
         if events is not None:
-            records = [entry.reader_event() for entry in reported]
+            records = [entry.reader_event() for entry in entries]
             records.extend(
                 dict(
                     source=item.get("source") if isinstance(item, dict) else None,
                     quote=item.get("quote") if isinstance(item, dict) else None,
                     registered=None,
-                    reason=f"한 번에 인용 {_REPORT_QUOTE_LIMIT}개까지만 받습니다.",
+                    reason=f"한 번에 인용 {_QUOTE_CALL_LIMIT}개까지만 받습니다.",
                 )
-                for item in items[_REPORT_QUOTE_LIMIT:]
+                for item in items[_QUOTE_CALL_LIMIT:]
             )
-            events.append({"report": records, "note": report_note})
+            events.append({"cite": records} if is_cite else {"report": records, "note": report_note})
         if retry:
             return None
+        instruction = (
+            "거부된 인용은 고쳐 다음 호출에서 다시 cite하거나 report에 넣으세요."
+            if is_cite
+            else "거부된 인용을 고쳐 report로 한 번 더 내세요."
+        )
         return report_feedback(
-            reported,
-            "거부된 인용을 고쳐 report로 한 번 더 내세요.",
-            source_lines=source_lines,
-            excess=excess,
+            entries, instruction, source_lines=source_lines, excess=excess, include_success=is_cite
         )
 
     def agent(state: _State) -> dict[str, Any]:
@@ -637,10 +669,9 @@ def explore(
             events.append({"report_only": True})
         tools = (REPORT,) if last or retry else READER_TOOLS
         tool_chars = sum(len(json.dumps(t.native(), ensure_ascii=False)) for t in tools)
-        limit = max(
-            0, deps.llm.input_chars("qa_reader") - tool_chars - 900 - (len(REPORT_ONLY) if last else 0)
-        )
-        messages = _fit(state["messages"], limit, events)
+        limit = max(0, deps.llm.input_chars("qa_reader") - tool_chars - 900)
+        history_limit = max(0, limit - len(REPORT_ONLY)) if last else limit
+        messages = _fit(state["messages"], history_limit, events)
         if last:
             # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부되고 읽은 것이 모두 버려진다.
             messages = [*messages, HumanMessage(REPORT_ONLY)]
@@ -650,15 +681,17 @@ def explore(
             trace["report_retries"] += 1
             if events is not None:
                 events.append({"report_retry": True})
+        baseline = deps.llm.usage() if events is not None else None
         result = deps.llm.call("qa_reader", messages, tools=tools, time_left=budget.time_left())
         check_cancel()
         calls = state["calls"] + 1
         trace["calls"] = calls
         pending = result.tool_calls
-        if events is not None:
+        if events is not None and baseline is not None:
             event: dict[str, Any] = {
                 "call": calls,
                 "tool_calls": [{"name": c.name, "args": c.args} for c in pending],
+                "tokens": (deps.llm.usage() - baseline).as_dict(),
             }
             if result.text:
                 event["text"] = result.text
@@ -666,7 +699,7 @@ def explore(
         if result.status != "done":
             return stop("failed", calls=calls)
         if len(pending) == 1 and pending[0].name == "report":
-            feedback = record_report(pending[0], retry=retry)
+            feedback = record_quotes(pending[0], retry=retry)
             if not retry:
                 trace["end"] = "report_after_cap" if last else "report"
             if feedback is not None:
@@ -680,7 +713,7 @@ def explore(
             return stop("invalid_retry" if retry else "cap", calls=calls)
         if not pending:
             return {
-                "messages": [*messages, HumanMessage("읽기 도구 또는 report 도구로만 답하세요")],
+                "messages": [*messages, HumanMessage("읽기 도구, cite 또는 report 도구로만 답하세요")],
                 "calls": calls,
                 "pending": (),
             }
@@ -778,6 +811,9 @@ def _trace_call(call: ToolCall, payload: Mapping[str, object], made: list[int]) 
             args["order"] = order[:6]
         if type(limit := call.args.get("limit")) is int:
             args["limit"] = limit
+    elif call.name == CITE.name:
+        items = call.args.get("quotes")
+        args = {"quote_count": len(items)} if isinstance(items, list) else {}
     elif isinstance(command := call.args.get("command"), str):
         args["command"] = command[:COMMAND_CHARS]
     entry: dict[str, object] = {"tool": call.name, "args": args, "sources": made, "error": "error" in payload}
