@@ -22,6 +22,7 @@
       <a href="#modules" class="tab">모듈</a>
       <a href="#flow" class="tab">동작 흐름</a>
       <a href="#agent" class="tab">에이전트 그래프</a>
+      <a href="#subagents" class="tab">서브 에이전트</a>
       <a href="#status" class="tab">구현 상태</a>
       <a href="#p3" class="tab">P3 적재 단계 구조화</a>
     </nav>
@@ -311,7 +312,7 @@
 
     <section id="agent" class="card span-2">
       <h2>질문 탭 에이전트 그래프 <span class="badge badge-done">P2 구현</span> <span class="badge badge-done">P3 개선 반영</span></h2>
-      <p>질문 하나가 지나가는 LangGraph <code>StateGraph</code>(<code>features/qa/graph.py</code>)입니다. 왼쪽 세로 줄이 그래프의 노드, 가운데가 도구 실행 노드와 <code>agent</code> 노드 안의 제출 관문, 오른쪽이 도구가 부르는 서브 에이전트와 읽기 포트입니다. 메인 에이전트는 근거 번호·머리글·근거 문장과 읽기·탐색의 메모를 받습니다. P3 개선에서 같은 조건 재호출 막기(규칙 10)와 근거를 찾지 않은 답 되돌리기(규칙 11)를 더했습니다.</p>
+      <p>질문 하나가 지나가는 LangGraph <code>StateGraph</code>(<code>features/qa/graph.py</code>)입니다. 왼쪽 세로 줄이 그래프의 노드, 가운데가 도구 실행 노드와 <code>agent</code> 노드 안의 제출 관문, 오른쪽이 도구가 부르는 서브 에이전트와 읽기 포트입니다. 서브 에이전트 안의 흐름과 도구는 <a href="#subagents">서브 에이전트와 도구</a>에서 펼쳐 봅니다. 메인 에이전트는 근거 번호·머리글·근거 문장과 읽기·탐색의 메모를 받습니다. P3 개선에서 같은 조건 재호출 막기(규칙 10)와 근거를 찾지 않은 답 되돌리기(규칙 11)를 더했습니다.</p>
       <div class="diagram-wrap">
         <svg id="agent-diagram" data-detail="agent-detail" viewBox="0 0 1000 660" role="img" aria-label="질문 탭 에이전트 그래프">
           <!-- 연결선: 그래프 노드 -->
@@ -446,6 +447,137 @@
       </div>
       <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다. 러너는 노드가 끝날 때마다 진행 단계를 갱신하고 중지 요청을 확인합니다.</p>
       <div id="agent-detail" class="detail" hidden></div>
+    </section>
+
+    <section id="subagents" class="card span-2">
+      <h2>서브 에이전트와 도구 <span class="badge badge-done">P3 개선 4차 반영</span></h2>
+      <p>위 그래프 오른쪽의 두 서브 에이전트 안을 펼친 그림입니다. 메인 에이전트가 부르는 도구 이름과 서브 에이전트의 LLM 단계·모듈 이름을 맞췄습니다(<code>semantic_search</code> → <code>qa_semantic_search</code>·<code>semantic_search.py</code>, <code>explore</code> → <code>qa_explore</code>·<code>explore.py</code>). <b>근거 찾기</b>는 모델에게 도구를 주지 않는 고정 흐름이고, <b>읽기·탐색</b>은 도구 4개를 직접 고르는 작은 ReAct입니다. 아래 줄의 하위 단계는 도구 없이 정해진 입력과 출력만 씁니다.</p>
+      <div class="diagram-wrap">
+        <svg id="subagent-diagram" data-detail="subagent-detail" viewBox="0 0 1000 640" role="img" aria-label="서브 에이전트와 도구">
+          <!-- 그룹 -->
+          <rect class="svg-group" x="20" y="24" width="470" height="440" rx="12"/>
+          <text class="svg-group-label" x="32" y="44">semantic_search → 근거 찾기 · qa_semantic_search · 고정 흐름</text>
+          <rect class="svg-group" x="510" y="24" width="470" height="440" rx="12"/>
+          <text class="svg-group-label" x="522" y="44">explore → 읽기·탐색 · qa_explore · 작은 ReAct(최대 20회)</text>
+          <rect class="svg-group" x="526" y="128" width="438" height="186" rx="10"/>
+          <text class="svg-group-label" x="538" y="146">탐색 모델이 고르는 도구 4개</text>
+          <rect class="svg-group" x="20" y="480" width="960" height="110" rx="12"/>
+          <text class="svg-group-label" x="32" y="500">도구 없이 정해진 입력·출력만 쓰는 하위 단계와 공용 처리</text>
+          <!-- 연결선 -->
+          <path class="svg-arrow" d="M255,114 V130"/>
+          <path class="svg-arrow" d="M255,180 V196"/>
+          <path class="svg-arrow" d="M255,246 V262"/>
+          <path class="svg-arrow" d="M255,312 V328"/>
+          <path class="svg-arrow" d="M255,378 V394"/>
+          <path class="svg-arrow dashed" d="M470,353 H500 V89 H530"/>
+          <text class="svg-arrow-label" x="476" y="240">대체</text>
+          <path class="svg-arrow" d="M700,114 V154"/>
+          <text class="svg-arrow-label" x="608" y="124">도구 호출</text>
+          <path class="svg-arrow" d="M800,154 V114"/>
+          <text class="svg-arrow-label" x="808" y="124">결과</text>
+          <path class="svg-arrow" d="M745,314 V330"/>
+          <text class="svg-arrow-label" x="752" y="326">대화가 한도 70% 넘으면</text>
+          <path class="svg-arrow" d="M745,386 V398"/>
+          <!-- 근거 찾기 -->
+          <g class="svg-module" tabindex="0" role="button" data-title="하이브리드 검색 (모델 호출 없음)" data-desc="메인이 준 검색어·변형·기간·사람·첨부 포함 조건으로 키워드 검색과 의미 검색 결과를 합치고(RRF) 관계로 연결된 메일을 더해 상위 메일 8통을 고릅니다. 의미 검색 준비는 15초까지 기다립니다.">
+            <rect x="40" y="64" width="430" height="50" rx="10"/>
+            <text x="54" y="86">① 하이브리드 검색</text>
+            <text class="svg-sub" x="54" y="104">키워드 + 의미 → RRF → 메일 8통</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="원천 줄 만들기 (모델 호출 없음)" data-desc="메일마다 조각을 최대 3개 골라 [원천 N] (종류) 메일 번호·날짜·보낸 사람·제목: 글 한 줄씩 만듭니다. 후보 번호 없이 원천 번호만 쓰고, 받는 사람·첨부 이름은 메일의 첫 원천 줄에만 붙입니다.">
+            <rect x="40" y="130" width="430" height="50" rx="10"/>
+            <text x="54" y="152">② 원천 줄 만들기</text>
+            <text class="svg-sub" x="54" y="170">메일마다 조각 ≤ 3 · [원천 N] 한 줄씩</text>
+          </g>
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="채점 · 인용 고르기 (qa_semantic_search)" data-desc="채점 모델이 관련 원천에서 답이 적힌 문장을 원천 번호로 인용해 JSON 하나로 답합니다: quotes(원천 번호·원문 그대로), note(메모), new_query(새 검색어). 원천당 5개, 응답당 40개까지 받고 출력 한도는 4,096토큰입니다. 출력 한도에서 잘린 채점은 output_limit로 기록합니다. 이 단계의 모델에는 도구를 주지 않습니다.">
+            <rect x="40" y="196" width="430" height="50" rx="10"/>
+            <text x="54" y="218">③ 채점 qa_semantic_search</text>
+            <text class="svg-sub" x="54" y="236">JSON {quotes, note, new_query} · 원천당 5 · 응답당 40</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="인용 등록 (공용 처리, 모델 호출 없음)" data-desc="인용을 원천 글과 글자 대조해 근거 장부에 등록합니다. 거부된 인용이 있으면 이유(같은 메일의 다른 원천에 그 글이 있으면 그 번호)를 알려 채점 모델에게 한 번 다시 보고받습니다. 읽기·탐색의 report와 같은 처리를 씁니다.">
+            <rect x="40" y="262" width="430" height="50" rx="10"/>
+            <text x="54" y="284">④ 인용 등록 · 거부 시 1번 다시 보고</text>
+            <text class="svg-sub" x="54" y="302">원문 대조 · 이유 안내 (읽기·탐색과 공용)</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="다시 검색 (모델 호출 없음)" data-desc="관련 근거가 없을 때만 한 턴에 합쳐 2회까지 다시 찾습니다: 채점이 제안한 새 검색어 → 필터 완화 → OKF 문서 직접 탐색(읽기·탐색으로 대체).">
+            <rect x="40" y="328" width="430" height="50" rx="10"/>
+            <text x="54" y="350">⑤ 다시 검색 ≤ 2회</text>
+            <text class="svg-sub" x="54" y="368">새 검색어 → 필터 완화 → 읽기·탐색 대체</text>
+          </g>
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="근거 찾기 결과 → 메인" data-desc="등록된 근거 번호와 근거 문장, 관련 메일 이미지(3개까지), 인용할 수 없는 채점 메모를 메인에 돌려줍니다.">
+            <rect x="40" y="394" width="430" height="50" rx="10"/>
+            <text x="54" y="416">⑥ → 메인: 근거 번호·문장·메모</text>
+          </g>
+          <!-- 읽기·탐색 -->
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="탐색 모델 (qa_explore)" data-desc="메인이 맡긴 일과 시작 메일 힌트를 받아 도구를 골라 부르는 작은 ReAct입니다. 기본 20회까지 부르고, 상한에 닿으면 report만 받는 호출을 한 번 더 합니다. 측정 설정은 원격 연결의 문맥을 131,072로 둡니다(로컬 기본 32,768).">
+            <rect x="530" y="64" width="430" height="50" rx="10"/>
+            <text x="544" y="86">탐색 모델 qa_explore</text>
+            <text class="svg-sub" x="544" y="104">도구 호출 ⇄ 결과 · 상한 20회 → report만 1회</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="sh (읽기 전용 가상 셸, 모델 호출 없음)" data-desc="OKF 가상 폴더 mails/·threads/를 셸처럼 다룹니다. ls·find로 목록과 경로를, grep·egrep으로 글을 찾고 cat·head·tail·sed -n으로 원문을 엽니다. wc·sort·uniq와 파이프(|)·;·&&·||를 씁니다. 메일 머리글에 보이는 첨부·이미지 가상 경로를 열면 저장된 추출 글이나 해석을 읽습니다. 디스크에 파일을 만들거나 운영체제 셸을 실행하지 않습니다.">
+            <rect x="540" y="158" width="205" height="70" rx="10"/>
+            <text x="554" y="180">sh</text>
+            <text class="svg-sub" x="554" y="198">가상 셸 · mails/ threads/</text>
+            <text class="svg-sub" x="554" y="214">ls find grep cat sed -n | head</text>
+          </g>
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="ask_image (qa_image)" data-desc="해석 글로 확인하지 못한 이미지를 메인과 같은 ask_image로 묻습니다. 여러 장을 한 번에 보낼 수 있고 탐색당 2번까지입니다. 답이 있는 이미지는 바로 근거로 등록됩니다.">
+            <rect x="753" y="158" width="205" height="70" rx="10"/>
+            <text x="767" y="180">ask_image</text>
+            <text class="svg-sub" x="767" y="198">이미지에 묻기 · 탐색당 2번</text>
+            <text class="svg-sub" x="767" y="214">여러 장 한 번에 · 바로 근거</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="find_attachment (모델 호출 없음)" data-desc="같은 파일이 실린 메일·처음 보낸 사람·다시 첨부·판을 물으면 메인과 같은 find_attachment로 찾습니다. 탐색당 3번까지이며 찾은 메일은 바로 근거로 등록됩니다.">
+            <rect x="540" y="236" width="205" height="70" rx="10"/>
+            <text x="554" y="258">find_attachment</text>
+            <text class="svg-sub" x="554" y="276">같은 파일이 실린 메일·판</text>
+            <text class="svg-sub" x="554" y="292">탐색당 3번 · 바로 근거</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="report (최종 보고, 모델 호출 없음)" data-desc="인용 목록 {source, quote}와 메모로 탐색을 끝냅니다. 인용은 근거 찾기와 같은 공용 처리로 원문 대조해 등록하고, 거부되면 이유를 알려 한 번 다시 보고받습니다. 메모는 인용할 수 없는 안내로 메인에 갑니다.">
+            <rect x="753" y="236" width="205" height="70" rx="10"/>
+            <text x="767" y="258">report</text>
+            <text class="svg-sub" x="767" y="276">최종 보고 · 인용 + 메모</text>
+            <text class="svg-sub" x="767" y="292">거부 시 1번 다시 보고</text>
+          </g>
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="중간 보고 → 대화 한 번에 다시 짜기 (코드가 끼워 넣음)" data-desc="다음 호출에 보낼 대화가 한도의 70%를 넘으면 코드가 report만 준 중간 보고 호출을 끼워 넣습니다. 이 report는 인용만 등록하고 탐색을 이어 가며 호출 상한에 세지 않습니다. 그 뒤 대화를 처음 요청 + 정리 메시지(등록된 근거·이미 읽은 경로) + 가장 최근 호출과 결과로 한 번에 다시 짜고, 다음 정리까지 뒤에 붙이기만 해 공급사 캐시를 유지합니다. 그래도 넘으면 최근 호출 결과 전부를 보호하며 접고, 오래된 호출 인자는 비우지 않고 줄입니다. 원천 번호는 정리 뒤에도 유효합니다.">
+            <rect x="530" y="330" width="430" height="56" rx="10"/>
+            <text x="544" y="352">중간 보고 → 대화 한 번에 다시 짜기</text>
+            <text class="svg-sub" x="544" y="370">report만 · 인용 등록 후 계속 · 이후 뒤에 붙이기만</text>
+          </g>
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="읽기·탐색 결과 → 메인" data-desc="report·중간 보고·ask_image·find_attachment로 등록된 근거와, 확인하지 못한 점을 적은 탐색 메모를 메인에 돌려줍니다.">
+            <rect x="530" y="398" width="430" height="50" rx="10"/>
+            <text x="544" y="420">→ 메인: 근거 + 탐색 메모</text>
+          </g>
+          <!-- 도구 없는 하위 단계 -->
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="list_unreplied → 문의 판정 (qa_inquiry)" data-desc="최근 N일의 미회신 후보를 규칙으로 고른 뒤 10통씩 묶어 실제로 답을 기다리는 문의인지 판정합니다. 내 주소가 없으면 모델을 부르지 않고 안내만 합니다.">
+            <rect x="30" y="512" width="228" height="66" rx="10"/>
+            <text x="44" y="534">문의 판정 qa_inquiry</text>
+            <text class="svg-sub" x="44" y="552">list_unreplied · 규칙 후보</text>
+            <text class="svg-sub" x="44" y="568">10통씩 판정</text>
+          </g>
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="근거 확인 (qa_verify)" data-desc="제출된 답의 사실 단위마다 인용한 근거가 뒷받침하는지 12개씩 묶어 확인하고, 뒷받침되지 않는 단위를 뺍니다. 생략할 수 없습니다.">
+            <rect x="268" y="512" width="228" height="66" rx="10"/>
+            <text x="282" y="534">근거 확인 qa_verify</text>
+            <text class="svg-sub" x="282" y="552">답 제출 뒤 자동</text>
+            <text class="svg-sub" x="282" y="568">사실 단위 12개씩 · 생략 불가</text>
+          </g>
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="답 점검 (qa_coverage)" data-desc="제출된 답이 질문의 묻는 항목을 모두 다루는지 보고, 빠진 항목이 있으면 메인에 한 번 되돌립니다. 사실 여부는 보지 않습니다.">
+            <rect x="506" y="512" width="228" height="66" rx="10"/>
+            <text x="520" y="534">답 점검 qa_coverage</text>
+            <text class="svg-sub" x="520" y="552">답 제출 뒤 자동</text>
+            <text class="svg-sub" x="520" y="568">빠진 항목 → 한 번 되돌림</text>
+          </g>
+          <g class="svg-module" tabindex="0" role="button" data-title="공용 인용 등록 (features/qa/report.py, 모델 호출 없음)" data-desc="근거 찾기의 채점 인용과 읽기·탐색의 report·중간 보고가 같은 등록 처리를 씁니다: 원천 번호로 원문 글자 대조, 원천당 한도, 중복 처리, 거부 이유(같은 메일의 다른 원천 안내) 만들기.">
+            <rect x="744" y="512" width="226" height="66" rx="10"/>
+            <text x="758" y="534">공용 인용 등록</text>
+            <text class="svg-sub" x="758" y="552">report.py · 원문 대조</text>
+            <text class="svg-sub" x="758" y="568">원천당 한도 · 거부 이유</text>
+          </g>
+          <text class="svg-arrow-label" x="30" y="612">흰 블록: 모델을 부름 · 파란 블록: 모델 호출 없음 · 강조 테두리: 메인과 주고받는 지점·코드가 끼워 넣는 호출</text>
+          <text class="svg-arrow-label" x="30" y="630">실선: 흐름 · 점선: 근거 찾기가 근거를 못 찾을 때 읽기·탐색으로 대체</text>
+        </svg>
+      </div>
+      <p class="hint">블록을 클릭하면(또는 Tab으로 이동해 Enter) 아래에 설명이 표시됩니다.</p>
+      <div id="subagent-detail" class="detail" hidden></div>
     </section>
 
     <section id="status" class="card span-2">
