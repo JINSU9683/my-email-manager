@@ -8,7 +8,7 @@ last_updated: 2026-11-23
 
 # P3 개선 5차(메인 도구 개선) 실행 계획
 
-> **실행 방식**: 네모트론 측정은 NVIDIA 프록시 연결의 아홉 칸(`--endpoints "nvidia:9"`)으로 하나씩 실행한다. 자료는 `pst_sample/reports/p3b2/data-nemo-img`, 설정은 `pst_sample/reports/p3c/config-nemo-img`(답변·채점 네모트론)이다.
+> **실행 방식**: 네모트론 측정은 NVIDIA 프록시 연결의 아홉 칸(`--endpoints "nvidia:9"`)으로 하나씩 실행한다. 자료는 `pst_sample/reports/p3b2/data-nemo-img`, 설정은 `pst_sample/reports/p3c/config-nemo-img`(답변·채점 네모트론)이다. 메인 비교가 끝나면 늘 `mailmgr qa track`으로 같은 master 코드의 이전 실행들을 기준 묶음, 이번 보고서를 새 묶음으로 두고, 기대 정답·흔들림 수와 기준에서도 흔들린 문항을 뺀 얻음·잃음을 결과 표에 함께 적는다(2026-11-24 사용자 결정).
 
 **목표**: 메인 에이전트 도구를 고쳐 자주 틀리는 유형을 줄인다(2026-11-23 사용자 결정 "다음은 메인 에이전트의 툴들을 개선").
 
