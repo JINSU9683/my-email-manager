@@ -658,15 +658,17 @@ def test_qa_image_stage_defaults():
     assert "이 이미지에 없음" in (stage.system_prompt or "")
 
 
-def test_main_tool_schema_matches_before_subagent_rename():
+def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     from hashlib import sha256
 
-    # ? ?? ??? ?? ??? ?? ???????? ???? ???.
+    # 기준 aaee172에서 grep을 제외하면 두 모드의 나머지 도구 이름·설명·인자가 같아야 한다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
-        snapshot = json.dumps([spec.native() for spec in specs], sort_keys=True)
+        names = {spec.name for spec in specs}
+        assert "sh" in names and "grep" not in names
+        snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "3f142f1c7e1b2228e8aa4814d7c0bdad6bc41df9b306304dbb825c79d9850b1e",
-        "e9605069fd55d8956ab924c2989bb0bd3ba2a06df2893f7973c1003a82b79fcf",
+        "95249706d8ebd2d5ef129b515e3074b9176dcc4eabb81c45f0890f82217a0eb1",
+        "07fa08aa6beba8fec79670e975c917dc9109c33478cf605fe0603085a60bce3a",
     ]

@@ -1,6 +1,6 @@
 """턴 안에서만 유지하는 근거·이미지와 검색 조건 장부. 원문은 저장하지 않는다."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -46,12 +46,17 @@ class Ledger:
         self._evidence: dict[int, Evidence] = {}
         self._chunk_numbers: dict[tuple[int, str, str, int | None, str | None, str], int] = {}
         self._images: dict[int, Image] = {}
+        self._observed_mails: set[int] = set()
         self.research_used = 0
         self.searched: list[dict[str, object]] = []
 
     @property
     def numbers(self) -> frozenset[int]:
         return frozenset(self._evidence)
+
+    @property
+    def next_number(self) -> int:
+        return len(self._evidence) + 1
 
     @property
     def mail_ids(self) -> frozenset[int]:
@@ -62,7 +67,11 @@ class Ledger:
             [e.mail_id for e in evidence if e.mail_id is not None]
             + [mid for e in evidence for mid in e.mail_ids]
             + [image.mail_id for image in images]
-        )
+        ).union(self._observed_mails)
+
+    def observe_mails(self, mail_ids: Iterable[int]) -> None:
+        """텍스트가 보인 메일은 인용 번호와 관계없이 턴에 연결한다."""
+        self._observed_mails.update(mail_ids)
 
     def get(self, number: int) -> Evidence:
         return self._evidence[number]
@@ -82,7 +91,7 @@ class Ledger:
         key = (mail_id, owner_kind, part, attachment_id, blob_hash, text)
         if previous := self._chunk_numbers.get(key):
             return previous
-        number = len(self._evidence) + 1
+        number = self.next_number
         self._evidence[number] = Evidence(
             number,
             "chunk",
@@ -114,7 +123,34 @@ class Ledger:
         matched = matched_excerpt(source, excerpt)
         if matched is None:
             return None
-        number = len(self._evidence) + 1
+        return self._add_passage(mail_id, source, matched, header, owner_kind, part, attachment_id, blob_hash)
+
+    def add_visible_passage(
+        self,
+        mail_id: int,
+        text: str,
+        *,
+        header: Mapping[str, object],
+        owner_kind: str,
+        part: str,
+        attachment_id: int | None,
+        blob_hash: str | None,
+    ) -> int:
+        """가상 셸이 표시한 원문 조각을 그대로 등록한다. 모델의 인용 검사는 add_passage에서 한다."""
+        return self._add_passage(mail_id, text, text, header, owner_kind, part, attachment_id, blob_hash)
+
+    def _add_passage(
+        self,
+        mail_id: int,
+        source: str,
+        matched: str,
+        header: Mapping[str, object] | None,
+        owner_kind: str,
+        part: str,
+        attachment_id: int | None,
+        blob_hash: str | None,
+    ) -> int:
+        number = self.next_number
         self._evidence[number] = Evidence(
             number,
             "passage",
@@ -149,7 +185,7 @@ class Ledger:
         text = answer.strip()
         if not text:
             return None
-        number = len(self._evidence) + 1
+        number = self.next_number
         self._evidence[number] = Evidence(
             number,
             "passage",
@@ -167,7 +203,7 @@ class Ledger:
 
     def add_meta(self, mail_id: int, header: Mapping[str, object]) -> int:
         """머리글만 등록한다. 안내용 모델 요약은 근거에서 제외한다."""
-        number = len(self._evidence) + 1
+        number = self.next_number
         self._evidence[number] = Evidence(
             number, "meta", mail_id, {k: v for k, v in header.items() if k != "summary"}
         )
@@ -182,12 +218,14 @@ class Ledger:
         mail_ids: Sequence[int] = (),
         mailbox_filter: Mapping[str, object] | None = None,
         label: str = "",
+        text: str = "",
     ) -> int:
         """구조화 조회 한 번의 조건·결과 수·표시할 메일 번호를 등록한다."""
-        number = len(self._evidence) + 1
+        number = self.next_number
         self._evidence[number] = Evidence(
             number,
             "query",
+            text=text,
             tool=tool,
             conditions=dict(conditions),
             count=count,
@@ -201,7 +239,7 @@ class Ledger:
         """계산기의 식과 결과를 인용할 수 있는 근거로 등록한다. sources는 이미 장부에 있는 번호다."""
         if any(n not in self._evidence for n in sources):
             raise KeyError("unknown_source")
-        number = len(self._evidence) + 1
+        number = self.next_number
         self._evidence[number] = Evidence(
             number,
             "calculation",

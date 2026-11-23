@@ -346,6 +346,7 @@ def compose(
                     "label": e.label,
                     "count": e.count,
                     "mailbox_filter": e.mailbox_filter,
+                    **({"result": e.text} if e.text else {}),
                 }
             citations.append(
                 Citation(len(citations) + 1, key[0], e.mail_id, e.header, query=query, mail_ids=e.mail_ids)

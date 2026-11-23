@@ -65,8 +65,12 @@ def _evidence(
             kind="query",
             tool=evidence.tool,
             conditions=evidence.conditions,
-            count=evidence.count,
             rows=[row_header(r) for r in deps.read.rows(evidence.mail_ids)],
+            **(
+                {"result": evidence.text, "output_lines": evidence.count}
+                if evidence.tool == "sh" and evidence.text
+                else {"count": evidence.count}
+            ),
         )
     result: dict[str, object] = dict(kind=evidence.kind, header=evidence.header)
     if evidence.kind == "passage" and evidence.part == "image_answer":
