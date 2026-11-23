@@ -52,3 +52,11 @@ last_updated: 2026-11-23
 - `sh` 명령 첫 낱말: `grep` 44, `cat` 10, `find` 8, `ls` 6, `sed` 4. `sh`를 쓴 31문항의 정답은 20(같은 문항 master 21), master에서 `grep`을 쓴 40문항은 master 28 → `sh` 30.
 - 근거가 넘치지 않았다(문항당 장부 근거 18.8 → 15.8). 입력 토큰은 6% 늘고 캐시 입력은 9% 줄었다. `partial`이 41 → 50으로 늘었다.
 - [x] 사용자 채택 결정(2026-11-23 "채택함") → 병합, `ARCHITECTURE.md`·개요서 반영.
+
+## 측정 도구: 문항별 추적 (`qa track`)
+
+설계는 [`agent-qa-design.md`](../design-docs/agent-qa-design.md#문항별-추적-qa-track-2026-11-24-사용자-결정). 같은 코드의 실행 흔들림(약 12%) 안팎을 문항 단위로 가르기 위해 둔다(2026-11-24 사용자 결정, 명령줄만).
+
+- [ ] 정답 정의 함수 하나(`question_correct`)와 `aggregate`의 `per_question.correct`, `qa track`(묶음·비교·경로 펼치기·JSON), 시험.
+- [ ] 기존 보고서로 확인: M1 비교(master `m1base` 대 `m1sh`)와 같은 master 코드의 실행들(`master`·`evid`·`m1base`)을 기준 묶음으로 둔 비교. 앞서 손으로 센 값(정답 182·179, 잃은 16·얻은 13)과 맞는지.
+- [ ] 사용자 병합 결정 → `ARCHITECTURE.md`·`AGENTS.md` 명령 목록 반영.
