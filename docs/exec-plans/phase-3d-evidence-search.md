@@ -8,7 +8,9 @@ last_updated: 2026-11-23
 
 # P3 개선 4차(근거 찾기 개선) 실행 계획
 
-> **실행 방식**: 3차와 같다. 측정은 네모트론 키 9칸(`--endpoints "nvidia*"`), 자료 `pst_sample/reports/p3b2/data-nemo-img`, 설정 `pst_sample/reports/p3c/config-nemo-img`(답변·채점 네모트론), 측정 하나씩. 브랜치 `p3d-evidence`.
+> **실행 방식**: 네모트론 측정은 NVIDIA 프록시 연결의 아홉 칸(`--endpoints "nvidia:9"`)으로 하나씩 실행한다. 자료는 `pst_sample/reports/p3b2/data-nemo-img`, 설정은 `pst_sample/reports/p3c/config-nemo-img`(답변·채점 네모트론), 브랜치는 `p3d-evidence`다.
+
+- 2026-11-23 진행 기록. 기존 측정은 키별 연결을 사용했다. 이후 측정은 [NVIDIA 프록시 연결](../design-docs/agent-qa-design.md#답변-평가-evaluationpy)을 사용하며, 측정 설정 파일 전환은 사용자가 맡는다.
 
 **목표**: 근거 찾기의 약한 단계를 숫자로 찾고 고친다(2026-11-23 사용자 결정 "Semantic search 수정", 추천대로 벤치마크부터).
 

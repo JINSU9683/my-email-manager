@@ -43,6 +43,11 @@ if TYPE_CHECKING:
     from mailmgr.features.qa.evaluation import AnswerLanes
 
 SEARCH_WARMUP_WAIT_S = 120
+_MAX_ENDPOINT_LANES = 16
+_ENDPOINT_LANE_COUNTS = frozenset(str(count) for count in range(1, _MAX_ENDPOINT_LANES + 1))
+_QA_ENDPOINTS_HELP = (
+    f'평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~{_MAX_ENDPOINT_LANES} 지정(예: "nvidia:9")'
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -94,7 +99,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     evaluate.add_argument(
         "--endpoints",
-        help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
+        help=_QA_ENDPOINTS_HELP,
     )
     bench_reader = qa.add_parser("bench-reader", help="읽기·탐색이 보고한 근거의 품질 측정")
     bench_evidence = qa.add_parser("bench-evidence", help="근거 찾기의 검색·채점·등록 단계 측정")
@@ -130,7 +135,7 @@ def main(argv: list[str] | None = None) -> None:
             )
         bench.add_argument(
             "--endpoints",
-            help='평가 연결 이름·패턴(쉼표 구분). :N으로 연결별 칸 수 1~4 지정(예: "nvidia*:2")',
+            help=_QA_ENDPOINTS_HELP,
         )
 
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
@@ -164,7 +169,9 @@ def main(argv: list[str] | None = None) -> None:
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
     images = repair.add_parser("reinterpret-images", help="기존 이미지 해석·요약·색인·OKF 문서 다시 만들기")
     images.add_argument("--data-dir", type=Path, help="데이터 폴더")
-    images.add_argument("--endpoints", help="이미지 해석 연결 이름 또는 패턴, 선택적으로 :칸 수(1~4)")
+    images.add_argument(
+        "--endpoints", help=f"이미지 해석 연결 이름 또는 패턴, 선택적으로 :칸 수(1~{_MAX_ENDPOINT_LANES})"
+    )
     for command_parser in (
         parser,
         serve,
@@ -514,8 +521,8 @@ def _expand_qa_endpoints(value: str, names: Collection[str]) -> tuple[str, ...]:
     counts: dict[str, int] = {}
     for item in items:
         pattern, suffix, count = item.partition(":")
-        if suffix and count not in {"1", "2", "3", "4"}:
-            raise _QaEndpointSelectionError("연결의 칸 수는 1~4여야 합니다")
+        if suffix and count not in _ENDPOINT_LANE_COUNTS:
+            raise _QaEndpointSelectionError(f"연결의 칸 수는 1~{_MAX_ENDPOINT_LANES}여야 합니다")
         matches = [name for name in ordered_names if fnmatchcase(name, pattern)]
         if not matches:
             raise _QaEndpointSelectionError("등록되지 않은 연결 이름 또는 일치하는 연결이 없는 패턴입니다")

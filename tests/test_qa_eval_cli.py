@@ -101,6 +101,7 @@ def eval_endpoints(repeat_cli):
         ("first", "http://first.invalid"),
         ("second", "http://second.invalid"),
         ("loopback", "http://[::1]:11434"),
+        ("nvidia", "http://127.0.0.1:8767/v1"),
     ):
         save_endpoint(runner.config, Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass)))
     save_stage(runner.config, replace(load_stage(runner.config, "qa_main"), endpoint="first"))
@@ -136,6 +137,11 @@ def test_endpoint_patterns_expand_in_name_order_and_keep_first_lane_count():
     assert cli._expand_qa_endpoints(
         " outside , nvidia*:2, nvidia2:4, outside", ("nvidia3", "nvidia2", "outside", "nvidia")
     ) == ("outside", "nvidia", "nvidia", "nvidia2", "nvidia2", "nvidia3", "nvidia3")
+
+
+@pytest.mark.parametrize("count", [9, 16])
+def test_endpoint_can_expand_to_multiple_lanes_with_the_same_name(count):
+    assert cli._expand_qa_endpoints(f"nvidia:{count}", ("nvidia",)) == ("nvidia",) * count
 
 
 def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
@@ -220,6 +226,7 @@ def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
     [
         ("second,first", [("first", 20), ("second", 40)]),
         ("second:2", [("second", 40), ("second", 40)]),
+        ("nvidia:9", [("nvidia", 40)] * 9),
     ],
 )
 def test_endpoints_repeat_runs_each_question_once_with_real_runner(
@@ -229,18 +236,20 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
     from mailmgr.features.qa import evaluation
 
     invoke, calls, runner = repeat_cli
-    together = threading.Barrier(2, timeout=5)
+    question_ids = tuple(str(index) for index in range(len(expected_tokens)))
+    together = threading.Barrier(len(question_ids), timeout=5)
     monkeypatch.setattr(
         evaluation,
         "load_questions",
         lambda *a: [
-            evaluation.Question(name, "unresolved", (evaluation.QuestionTurn(name, ()),)) for name in "ab"
+            evaluation.Question(name, "unresolved", (evaluation.QuestionTurn(name, ()),))
+            for name in question_ids
         ],
     )
 
     def deps(store):
         endpoint = load_stage(store.config, "qa_main").endpoint
-        assert endpoint in {"first", "second"}
+        assert endpoint in {"first", "second", "nvidia"}
 
         def after_call():
             assert load_stage(store.config, "qa_main").endpoint == endpoint
@@ -258,17 +267,19 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
     with eval_store.batch() as conn:
         conn.execute("CREATE TABLE eval_test_write(endpoint TEXT NOT NULL)")
     invoke("--endpoints", selection, "--repeat", 2, "--report", tmp_path / "R.jsonl")
-    assert sorted(calls) == ["a", "a", "b", "b"]
+    assert sorted(calls) == sorted(question_ids * 2)
     for index in (1, 2):
         rows = [
             json.loads(line)
             for line in (tmp_path / f"R.r{index}.jsonl").read_text(encoding="utf-8").splitlines()
         ]
-        assert {row["id"] for row in rows} == {"a", "b"}
+        assert {row["id"] for row in rows} == set(question_ids)
         assert (
             sorted((row["endpoint"], row["turns"][0]["tokens"]["input"]) for row in rows) == expected_tokens
         )
-    assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 8
+    assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 4 * len(
+        question_ids
+    )
     assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
 
 
@@ -329,12 +340,12 @@ def test_endpoints_interrupt_cancels_running_turns_without_starting_more(
         (" , ", "연결을 하나 이상"),
         ("first,missing", "등록되지 않은 연결"),
         ("first,missing*", "등록되지 않은 연결"),
-        ("first:0", "1~4"),
-        ("first:5", "1~4"),
-        ("first:-1", "1~4"),
-        ("first:", "1~4"),
-        ("first:2.0", "1~4"),
-        ("first:*", "1~4"),
+        ("first:0", "1~16"),
+        ("nvidia:17", "1~16"),
+        ("first:-1", "1~16"),
+        ("first:", "1~16"),
+        ("first:2.0", "1~16"),
+        ("first:*", "1~16"),
         ("first,ollama", "로컬 연결"),
         ("loop*:2", "로컬 연결"),
     ],
