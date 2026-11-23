@@ -222,10 +222,10 @@ def test_step_cap_forces_report_only_call():
 def test_paging_and_trim_keep_sources_for_comparison():
     deps = setup(
         sh("head -n 8 mails/2026-11/m-000001.md"),
-        sh("tail -n 1 mails/2026-11/m-000001.md"),
         LlmResult("", 1, "fake", "fake"),
+        sh("tail -n 1 mails/2026-11/m-000001.md"),
         tool("report", quotes=[{"source": 2, "quote": BODY}], note=""),
-        # 읽기 도구 설명(약 2,600자, grep 포함)을 빼고도 두 쪽을 줄여 담을 만큼.
+        # 첫 페이지 뒤 정리하고 두 번째 페이지를 이어서 읽는다.
         input_chars=5500,
     )
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "가" * 6000 + "\n마지막 페이지")
@@ -991,9 +991,8 @@ def _strict_gateway(deps):
 
     def strict(stage, messages, *, tools=None, **kwargs):
         reserve = len(json_instruction(tools or (), cli=False)) if tools else 0
-        assert (
-            sum(message_chars(m) for m in messages) <= deps.llm.input_chars(stage, body_only=True) - reserve
-        )
+        if sum(message_chars(m) for m in messages) > deps.llm.input_chars(stage, body_only=True) - reserve:
+            raise ValueError("qa_context_limit")
         expected = []
         for message in messages:
             if isinstance(message, AIMessage):
@@ -1046,6 +1045,9 @@ def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
     )
     assert sum(reader._chars(m) for m in small[1]) <= 0.7 * 1600
     assert sum(reader._chars(m) for m in interim[1][:-1]) > 0.7 * 1600
+    view = next(e["interim_view"] for e in result.history if "interim_view" in e)
+    assert view["before"] == view["after"] == sum(reader._chars(m) for m in interim[1])
+    assert view["batches"] == 2
     initial, summary, call, response = rebuilt[1]
     assert initial == first[1][0] and isinstance(summary, HumanMessage)
     assert BODY in summary.text and "[1]" in summary.text and path in summary.text
@@ -1208,31 +1210,87 @@ def test_final_safety_folds_old_results_and_arguments_before_recent_batch():
     assert len(events) == 1 and events[0]["fold"] == 2
 
 
-def test_reader_strict_gateway_accepts_multiple_rebuilds_and_oversized_batch():
+def test_oversized_latest_batch_is_reported_and_rebuild_guides_the_next_read():
     path = "mails/2026-11/m-000001.md"
-    small = sh(f"head -n 9 {path}")
     large = sh(f"cat {path}")
-    empty = tool("report", quotes=[], note="")
+    interim_quote = {"source": 2, "quote": BODY}
+
+    def read_needed_line(messages):
+        summary = messages[1].text
+        if path in summary and "다시 읽지 말고" in summary and "sed -n" in summary:
+            return sh(f"sed -n '8p' {path}")
+        return large
+
     deps = setup(
         signed(large, large, large),
+        tool("report", quotes=[interim_quote], note=""),
+        read_needed_line,
         sh("pwd"),
-        empty,
-        small,
-        empty,
-        tool("report", quotes=[{"source": 2, "quote": BODY}], note="완료"),
+        tool("report", quotes=[], note="완료"),
         input_chars=_reader_limit(2100) - 500 + 1900,
     )
-    deps.read.mails[1] = replace(deps.read.mails[1], body=f"{BODY}\n{'가' * 1500}\n{'나' * 7500}")
+    new_body = f"{BODY}\n{'가' * 3000}"
+    deps.read.mails[1] = replace(deps.read.mails[1], body=f"{new_body}\n{'나' * 2500}", new_body=new_body)
     overall = deps.llm.limit
     deps.llm.input_chars = lambda stage, *, body_only=False: overall - 1900 if body_only else overall
     _strict_gateway(deps)
 
     result = explore(deps, history=True)
 
-    assert result.evidence == (1,) and result.trace["end"] == "report"
-    assert result.trace["interim_reports"] == result.trace["rebuild_count"] == 2
-    assert result.trace["fold_count"] >= 1
-    assert len(deps.llm.calls) == 6
-    recent = [m for m in deps.llm.calls[1][1] if isinstance(m, ToolMessage)]
+    first, interim, rebuilt, appended, final = deps.llm.calls
+    initial, before_summary, ai, *tail = interim[1]
+    *recent, instruction = tail
+    assert initial == first[1][0] and isinstance(before_summary, HumanMessage)
+    assert path in before_summary.text and instruction.text == reader.INTERIM_REPORT
     assert [m.tool_call_id for m in recent] == ["g0", "g1", "g2"]
-    assert all("[원천" in m.text for m in recent)
+    assert [c["id"] for c in ai.tool_calls] == ["g0", "g1", "g2"]
+    assert ai.additional_kwargs[SIGNATURES] == {"g0": "sig-g0", "g1": "sig-g1", "g2": "sig-g2"}
+    originals = [event["output"] for event in result.history if event.get("tool") == "sh"][:3]
+    for message, original, late_source in zip(recent, originals, [3, 6, 9], strict=True):
+        assert message.text.startswith(original[:300]) and len(message.text) < len(original) / 2
+        assert f"[원천 {late_source}] (인용부) {path}:" in message.text
+    sizes = [len(m.text) for m in recent]
+    assert max(sizes) - min(sizes) <= 1
+    view = next(event["interim_view"] for event in result.history if "interim_view" in event)
+    assert view["before"] > view["after"] == sum(reader._chars(m) for m in interim[1])
+    assert view["batches"] == 1
+    assert all("interim_skipped" not in event for event in result.history)
+
+    assert result.evidence == (1,) and result.trace["end"] == "report"
+    assert result.trace["interim_reports"] == result.trace["rebuild_count"] == 1
+    assert result.trace["fold_count"] == 0
+    summary = rebuilt[1][1].text
+    assert "이미 읽은 경로" in summary and path in summary and f"[1] {path} · {BODY}" in summary
+    commands = [event["args"]["command"] for event in result.trace["tools"]]
+    assert commands == [large.args["command"]] * 3 + [f"sed -n '8p' {path}", "pwd"]
+    assert appended[1][: len(rebuilt[1])] == rebuilt[1] and final[1][: len(appended[1])] == appended[1]
+
+
+def test_interim_view_packs_the_latest_whole_batches_in_conversation_order():
+    paths = [f"mails/2026-11/m-{mid:06}.md" for mid in range(1, 5)]
+    reads = [sh(f"cat {path}") for path in paths]
+    deps = setup(
+        *reads,
+        tool("report", quotes=[], note=""),
+        tool("report", quotes=[], note="완료"),
+        input_chars=_reader_limit(3600),
+    )
+    for mid, length in enumerate([650, 350, 350, 2450], 1):
+        deps.read.mails[mid] = MailText(row(mid), (), "가" * length, ())
+    _strict_gateway(deps)
+
+    result = explore(deps, history=True)
+
+    *normal, interim, rebuilt = deps.llm.calls
+    initial, summary, *recent, instruction = interim[1]
+    assert len(normal) == 4 and initial == normal[0][1][0]
+    assert all(path in summary.text for path in paths)
+    assert instruction.text == reader.INTERIM_REPORT
+    calls = [m for m in recent if isinstance(m, AIMessage)]
+    assert [call.tool_calls[0]["args"] for call in calls] == [r.args for r in reads[1:]]
+    originals = [event["output"] for event in result.history if event.get("tool") == "sh"]
+    assert [m.text for m in recent if isinstance(m, ToolMessage)] == originals[1:]
+    view = next(event["interim_view"] for event in result.history if "interim_view" in event)
+    assert view["before"] > view["after"] == sum(reader._chars(m) for m in interim[1])
+    assert view["batches"] == 3
+    assert result.trace["rebuild_count"] == 1 and "이미 읽은 경로" in rebuilt[1][1].text

@@ -344,14 +344,18 @@ def test_benchmark_records_interim_and_final_reports_after_rebuilding(tmp_path, 
     assert saved["reported_evidence"] == [1, 2]
     folds = sum("fold" in event for event in saved["history"])
     assert saved["fold_count"] == folds > 0
-    assert saved["trace"]["interim_registered_quotes"] == saved["trace"]["rebuild_count"] == 1
+    assert saved["trace"]["interim_registered_quotes"] == 1
+    assert saved["trace"]["rebuild_count"] == 2
+    assert [e["interim_skipped"] for e in saved["history"] if "interim_skipped" in e] == [
+        "minimum_view_too_long"
+    ]
     assert saved["tokens"] == {"input": 1000, "cached_input": 400, "output": 200}
     assert sum(e["tokens"]["cached_input"] for e in saved["history"] if "call" in e) == 400
     result = reader_bench.finish(batch)
     for group in (result, result["by_type"]["body"]):
         assert group["interim_reports"] == group["interim_registered_quotes"] == 1
         assert group["report_registered_quotes"] == 1
-        assert group["rebuild_count"] == 1 and group["fold_count"] == folds
+        assert group["rebuild_count"] == 2 and group["fold_count"] == folds
         assert group["cache_hit_rate"] == 0.4
     _print_reader_bench(result)
     output = capsys.readouterr().out
@@ -361,7 +365,7 @@ def test_benchmark_records_interim_and_final_reports_after_rebuilding(tmp_path, 
             "중간 보고 호출 1",
             "중간 보고 등록 인용 1",
             "최종 보고 등록 인용 1",
-            "대화 정리 1",
+            "대화 정리 2",
             f"최후 접기 {folds}",
             "캐시 적중률 40.0%",
         )
