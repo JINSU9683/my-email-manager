@@ -21,7 +21,7 @@ def unknown(*not_found):
 
 
 def grade():
-    return {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]}
+    return {"quotes": [{"source": 1, "quote": BODY}]}
 
 
 def forced_steps(result):

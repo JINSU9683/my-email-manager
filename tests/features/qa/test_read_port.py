@@ -306,7 +306,7 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
     assert body_candidate is not None and body_candidate.text == "전달합니다."
 
     deps = replace(
-        setup({"candidates": [{"n": 1, "relevant": True, "quotes": [QUOTE]}]}),
+        setup({"quotes": [{"source": 1, "quote": QUOTE}]}),
         search=search,
         read=read,
     )

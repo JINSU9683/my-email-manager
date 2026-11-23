@@ -151,20 +151,31 @@ def test_reinterpret_images_updates_only_successful_images_and_their_dependents(
     assert job is not None and '"mail_ids": [1, 4]' in job[0]
 
 
-def test_reinterpret_images_runs_all_expanded_slots_concurrently(mail_data):
+@pytest.mark.parametrize(
+    ("selection", "expected_endpoints"),
+    [
+        ("synthetic-one:2,synthetic-*", ("synthetic-one", "synthetic-one", "synthetic-two")),
+        ("nvidia:9", ("nvidia",) * 9),
+    ],
+)
+def test_reinterpret_images_runs_all_expanded_slots_concurrently(mail_data, selection, expected_endpoints):
     from mailmgr.app.image_repair_cli import selected_endpoints
     from mailmgr.features.interpretation.repair import reinterpret_images
 
     settings, store = mail_data
     with store.batch() as conn:
-        for mid in (1, 2, 3):
+        for mid in range(1, len(expected_endpoints) + 1):
             _add_image(store, conn, mid)
-    for name in ("synthetic-one", "synthetic-two"):
-        endpoint = Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid", frozenset(DataClass))
+    for name, url in (
+        ("synthetic-one", "http://synthetic-one.invalid"),
+        ("synthetic-two", "http://synthetic-two.invalid"),
+        ("nvidia", "http://127.0.0.1:8767/v1"),
+    ):
+        endpoint = Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass))
         save_endpoint(store.config, endpoint)
-    endpoints = selected_endpoints("synthetic-one:2,synthetic-*", store.config)
-    assert endpoints == ("synthetic-one", "synthetic-one", "synthetic-two")
-    barrier = Barrier(3)
+    endpoints = selected_endpoints(selection, store.config)
+    assert endpoints == expected_endpoints
+    barrier = Barrier(len(expected_endpoints))
     lock = Lock()
     seen = []
 
@@ -176,7 +187,7 @@ def test_reinterpret_images_runs_all_expanded_slots_concurrently(mail_data):
 
     gateway = LlmGateway(MemoryCredentialStore(), settings.data_dir / "logs", chat, config=store.config)
     updates = reinterpret_images(store, gateway, endpoints)
-    assert len(updates.hashes) == 3 and updates.failed == 0
+    assert len(updates.hashes) == len(expected_endpoints) and updates.failed == 0
     assert sorted(seen) == [(name, "image_text") for name in endpoints]
     assert load_stage(store.config, "image_text").endpoint == "ollama"
 

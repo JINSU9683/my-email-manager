@@ -24,7 +24,7 @@ from mailmgr.features.qa.summary_scoring import SUMMARY_TYPES
 from mailmgr.features.qa.tools import evidence_lines
 
 Mode = Literal["bare", "hint"]
-ReaderTask = Callable[[Deps, Budget, Callable[[], None]], dict[str, Any]]
+BenchTask = Callable[[Deps, Budget, Callable[[], None]], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,7 @@ def parse_judgement(text: str, has_answer: bool) -> ReaderJudgement:
 
 
 def load_questions(
-    conn: sqlite3.Connection, qa_files: Sequence[Path], select: Path | None
+    conn: sqlite3.Connection, qa_files: Sequence[Path], select: Path | None, *, label: str = "읽기·탐색"
 ) -> list[evaluation.Question]:
     questions = evaluation.load_questions(conn, qa_files)
     chosen: set[str] | None = None
@@ -93,7 +93,7 @@ def load_questions(
             raise ValueError("문항 선택 목록에 문항 파일에 없는 번호가 있습니다")
     selected = [q for q in questions if q.type not in SUMMARY_TYPES and (chosen is None or q.id in chosen)]
     if not selected:
-        raise ValueError("읽기·탐색 벤치마크 문항이 비었습니다")
+        raise ValueError(f"{label} 벤치마크 문항이 비었습니다")
     return selected
 
 
@@ -177,34 +177,52 @@ def read_question(
         )
         trace = dict(evidence.trace or {})
         row["history"] = evidence.history or []
-        row.update(trace=trace, note=evidence.note, reported_evidence=list(evidence.evidence))
-        entries = [ledger.get(n) for n in evidence.evidence]
-        mail_ids = list(
-            dict.fromkeys(mid for e in entries for mid in (e.mail_id, *e.mail_ids) if mid is not None)
+        row.update(trace=trace, note=evidence.note)
+        record_evidence(
+            row, turn, ledger, evidence, failed=trace.get("end") in ("failed", "time", "too_long")
         )
-        overlap = len(set(turn.answer_mail_ids).intersection(mail_ids))
-        row.update(reported_mail_ids=mail_ids, overlap_count=overlap, overlap=bool(overlap))
-        if trace.get("end") in ("failed", "time", "too_long"):
-            row.update(verdict="failed", failed=True)
-        elif evidence.evidence:
-            row["judge_input"] = json.dumps(
-                dict(
-                    **_judge_fields(turn),
-                    has_answer_evidence=bool(turn.answer_mail_ids),
-                    evidence="\n".join(evidence_lines(ledger, evidence.evidence)),
-                ),
-                ensure_ascii=False,
-            )
-        else:
-            row["verdict"] = "none" if turn.answer_mail_ids else "clean"
     except Exception as exc:
         row.update(verdict="failed", failed=True, error=error_code(exc))
     return dict(row, llm_calls=observed.calls, tokens=(observed.usage() - baseline).as_dict())
 
 
+def record_evidence(
+    row: dict[str, Any],
+    turn: evaluation.QuestionTurn,
+    ledger: Ledger,
+    evidence: EvidenceResult,
+    *,
+    failed: bool,
+) -> None:
+    row["reported_evidence"] = list(evidence.evidence)
+    entries = [ledger.get(n) for n in evidence.evidence]
+    mail_ids = list(
+        dict.fromkeys(mid for e in entries for mid in (e.mail_id, *e.mail_ids) if mid is not None)
+    )
+    overlap = len(set(turn.answer_mail_ids).intersection(mail_ids))
+    row.update(
+        reported_mail_ids=mail_ids,
+        overlap_count=overlap,
+        overlap=bool(overlap),
+    )
+    if failed:
+        row.update(verdict="failed", failed=True)
+    elif evidence.evidence:
+        row["judge_input"] = json.dumps(
+            dict(
+                **_judge_fields(turn),
+                has_answer_evidence=bool(turn.answer_mail_ids),
+                evidence="\n".join(evidence_lines(ledger, evidence.evidence)),
+            ),
+            ensure_ascii=False,
+        )
+    else:
+        row["verdict"] = "none" if turn.answer_mail_ids else "clean"
+
+
 def answer_all(
     questions: Sequence[evaluation.Question],
-    run_with_deps: Callable[[ReaderTask], dict[str, Any]],
+    run_with_deps: Callable[[BenchTask], dict[str, Any]],
     *,
     mode: Mode,
     repeat: int,
@@ -213,8 +231,36 @@ def answer_all(
     lanes: evaluation.AnswerLanes | None = None,
     cancel_running: Callable[[], None] = lambda: None,
 ) -> evaluation.AnswerBatch:
+    settings = dict(mode=mode, repeat=repeat)
+    return collect_benchmark_answers(
+        questions,
+        run_with_deps,
+        lambda q, deps, budget, check: read_question(q.turns[0], mode, deps, budget, check),
+        lambda q: _empty_row(q.turns[0]),
+        lambda q: settings,
+        settings=settings,
+        report=report,
+        resume=resume,
+        lanes=lanes,
+        cancel_running=cancel_running,
+    )
+
+
+def collect_benchmark_answers(
+    questions: Sequence[evaluation.Question],
+    run_with_deps: Callable[[BenchTask], dict[str, Any]],
+    read_question: Callable[[evaluation.Question, Deps, Budget, Callable[[], None]], dict[str, Any]],
+    empty_row: Callable[[evaluation.Question], dict[str, Any]],
+    identity_fields: Callable[[evaluation.Question], dict[str, Any]],
+    *,
+    settings: dict[str, Any],
+    report: Path,
+    resume: bool,
+    lanes: evaluation.AnswerLanes | None,
+    cancel_running: Callable[[], None],
+) -> evaluation.AnswerBatch:
     def identity(q: evaluation.Question) -> dict[str, Any]:
-        return dict(id=q.id, type=q.type, mode=mode, repeat=repeat, question_hash=_question_hash(q.turns[0]))
+        return dict(id=q.id, type=q.type, **identity_fields(q), question_hash=_question_hash(q.turns[0]))
 
     def restore(q: evaluation.Question, row: dict[str, Any]) -> bool:
         if any(row.get(k) != v for k, v in identity(q).items()) or row.get("answer_mail_ids") != list(
@@ -232,21 +278,21 @@ def answer_all(
                     raise InterruptedError("stopped")
                 check_cancel()
 
-            return read_question(q.turns[0], mode, deps, budget, check)
+            return read_question(q, deps, budget, check)
 
         started = monotonic()
         try:
             row = run_with_deps(read)
         except Exception as exc:
-            row = _empty_row(q.turns[0])
+            row = empty_row(q)
             row.update(verdict="failed", failed=True, error=error_code(exc), tokens=tokens_of(exc).as_dict())
-        return dict(**identity(q), **row, seconds=monotonic() - started)
+        return dict(identity(q) | row, seconds=monotonic() - started)
 
     return evaluation.collect_answers(
         list(questions),
         answer,
         restore,
-        settings=dict(mode=mode, repeat=repeat),
+        settings=settings,
         report=report,
         resume=resume,
         lanes=lanes,
@@ -255,7 +301,11 @@ def answer_all(
 
 
 def judge_pending_rows(
-    batch: evaluation.AnswerBatch, judges: ReaderJudges, stopped: Callable[[], bool] = lambda: False
+    batch: evaluation.AnswerBatch,
+    judges: ReaderJudges,
+    stopped: Callable[[], bool] = lambda: False,
+    *,
+    after_score: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     fallback = evaluation.JudgeFallback(stopped)
     backup = judges.backup
@@ -276,6 +326,8 @@ def judge_pending_rows(
         else:
             row.update(verdict=result.verdict, reason=result.reason)
             attribution.record(row)
+        if after_score is not None:
+            after_score(row)
         return row
 
     evaluation.judge_rows(
@@ -287,7 +339,14 @@ def judge_pending_rows(
     )
 
 
-def rejudge_report(report: Path, judges: ReaderJudges) -> tuple[Path, dict[str, Any]]:
+def rejudge_report(
+    report: Path,
+    judges: ReaderJudges,
+    *,
+    metrics: Callable[[Sequence[dict[str, Any]]], dict[str, Any]] | None = None,
+    after_score: Callable[[dict[str, Any]], None] | None = None,
+    validate: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[Path, dict[str, Any]]:
     """보고서에 남긴 입력을 다시 채점하고 새 보고서와 지표를 돌려준다."""
     rows: dict[str, dict[str, Any]] = {}
     questions = []
@@ -295,6 +354,8 @@ def rejudge_report(report: Path, judges: ReaderJudges) -> tuple[Path, dict[str, 
         if not line.strip():
             continue
         row = json.loads(line)
+        if validate is not None:
+            validate(row)
         qid = row["id"]
         if qid in rows:
             raise ValueError("평가 보고서의 문항 번호가 중복됩니다")
@@ -309,8 +370,8 @@ def rejudge_report(report: Path, judges: ReaderJudges) -> tuple[Path, dict[str, 
     out = evaluation.rejudge_path(report, judges.mode)
     batch = evaluation.AnswerBatch(questions, rows, now_utc(), {}, out)
     evaluation.rewrite_report(batch)
-    judge_pending_rows(batch, judges)
-    return out, finish(batch)
+    judge_pending_rows(batch, judges, after_score=after_score)
+    return out, summarize(batch, metrics or _metrics)
 
 
 def _rejected_quotes(row: Mapping[str, Any]) -> int:
@@ -320,10 +381,9 @@ def _rejected_quotes(row: Mapping[str, Any]) -> int:
     return sum(bool(item["reason"]) for event in row.get("history", ()) for item in event.get("report", ()))
 
 
-def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def quality_rates(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     known = [r for r in rows if r["verdict"] in ("sufficient", "partial", "none")]
     unknown = [r for r in rows if r["verdict"] in ("clean", "misleading")]
-    tools = [t for row in rows for t in row["trace"].get("tools", ())]
     sufficient = sum(r["verdict"] == "sufficient" for r in known)
     return dict(
         questions=len(rows),
@@ -333,6 +393,13 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         sufficient_or_partial_rate=sum(r["verdict"] != "none" for r in known) / len(known) if known else None,
         overlap_rate=sum(r["overlap"] for r in known) / len(known) if known else None,
         clean_rate=sum(r["verdict"] == "clean" for r in unknown) / len(unknown) if unknown else None,
+    )
+
+
+def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    tools = [t for row in rows for t in row["trace"].get("tools", ())]
+    return dict(
+        **quality_rates(rows),
         avg_calls=sum(r["llm_calls"] for r in rows) / len(rows) if rows else 0.0,
         avg_input_tokens=sum(r["tokens"]["input"] for r in rows) / len(rows) if rows else 0.0,
         avg_seconds=sum(r["seconds"] for r in rows) / len(rows) if rows else 0.0,
@@ -351,11 +418,18 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 
 def finish(batch: evaluation.AnswerBatch) -> dict[str, Any]:
+    return summarize(batch, _metrics)
+
+
+def summarize(
+    batch: evaluation.AnswerBatch,
+    metrics: Callable[[Sequence[dict[str, Any]]], dict[str, Any]],
+) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     rows = [batch.rows[q.id] for q in batch.questions if q.id in batch.rows]
     for row in rows:
         grouped[row["type"]].append(row)
-    return dict(**_metrics(rows), by_type={kind: _metrics(group) for kind, group in grouped.items()})
+    return dict(**metrics(rows), by_type={kind: metrics(group) for kind, group in grouped.items()})
 
 
 def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

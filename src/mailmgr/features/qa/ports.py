@@ -100,13 +100,28 @@ class AttachmentMatches:
 
 
 @dataclass(frozen=True)
-class Candidate:
+class ChunkLocation:
+    chunk_id: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Passage:
     row: MailRow
     owner_kind: str
     part: str
     attachment_id: int | None
     blob_hash: str | None
     text: str
+    file_name: str | None = None
+    location: ChunkLocation | None = None
+    distance_rank: int | None = None
+
+
+@dataclass(frozen=True)
+class Candidate(Passage):
+    other_chunks: tuple[Passage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -283,6 +298,7 @@ class QaSearchPort(Protocol):
         people: Sequence[str] = (),
         in_attachments: bool = True,
         limit: int = 8,
+        evidence_chunks: int = 1,
         ready_wait: float = 15.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> SearchOutcome: ...
@@ -350,7 +366,7 @@ class EvidenceResult:
     note: str = ""
     # 읽기·탐색 서브 에이전트 진단 기록(호출 수·끝난 이유·도구 호출·보고 근거). 메일 글은 넣지 않는다.
     trace: Mapping[str, Any] | None = None
-    # 읽기·탐색 벤치마크만 요청하는 원문 포함 동작 이력.
+    # 벤치마크에서만 요청하는 원문 포함 동작 이력.
     history: list[dict[str, Any]] | None = None
 
 

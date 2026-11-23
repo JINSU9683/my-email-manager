@@ -18,6 +18,7 @@ class SearchPort(Protocol):
         rewrite: bool = True,
         rerank: bool = True,
         attachments: bool = True,
+        evidence_chunks: int = 1,
         ready_wait: float = 2.0,
         check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, Any]: ...

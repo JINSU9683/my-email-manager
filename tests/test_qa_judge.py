@@ -286,10 +286,13 @@ def rejudge_rows():
 def judge_gateway(store, tmp_path, monkeypatch):
     from mailmgr.app import qa
 
-    for name in ("first", "second", "third"):
-        save_endpoint(
-            store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid", frozenset(DataClass))
-        )
+    for name, url in (
+        ("first", "http://first.invalid"),
+        ("second", "http://second.invalid"),
+        ("third", "http://third.invalid"),
+        ("nvidia", "http://127.0.0.1:8767/v1"),
+    ):
+        save_endpoint(store.config, Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass)))
 
     def use(reply):
         class Chat(BaseChatModel):
@@ -321,10 +324,19 @@ def write_judge_report(path, count):
     return path
 
 
-def test_rejudge_uses_three_simultaneous_judge_lanes(store, tmp_path, judge_gateway):
+@pytest.mark.parametrize(
+    ("source", "selection", "expected_endpoints"),
+    [
+        ("first", "first,sec?nd,third", ("first", "second", "third")),
+        ("nvidia", "nvidia:9", ("nvidia",) * 9),
+    ],
+)
+def test_rejudge_uses_all_simultaneous_judge_lanes(
+    store, tmp_path, judge_gateway, source, selection, expected_endpoints
+):
     stage = load_stage(store.config, "qa_eval_judge")
-    save_stage(store.config, replace(stage, endpoint="first"))
-    report = write_judge_report(tmp_path / "base.jsonl", 6)
+    save_stage(store.config, replace(stage, endpoint=source))
+    report = write_judge_report(tmp_path / "base.jsonl", 2 * len(expected_endpoints))
     originals = report.read_bytes()
     lock = threading.Lock()
     ready = threading.Event()
@@ -338,7 +350,7 @@ def test_rejudge_uses_three_simultaneous_judge_lanes(store, tmp_path, judge_gate
             running[endpoint] += 1
             seen[endpoint] += 1
             peak = max(peak, running.total())
-            if len(+running) == 3:
+            if running.total() == len(expected_endpoints):
                 ready.set()
         try:
             ready.wait(3)
@@ -359,15 +371,15 @@ def test_rejudge_uses_three_simultaneous_judge_lanes(store, tmp_path, judge_gate
             "--rejudge",
             str(report),
             "--endpoints",
-            "first,sec?nd,third",
+            selection,
         ]
     )
     rows = [
         json.loads(line)["score"]
         for line in (tmp_path / "base.rejudged-local.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert peak == 3
-    assert set(seen) == {"first", "second", "third"}
+    assert peak == len(expected_endpoints)
+    assert set(seen) == set(expected_endpoints)
     assert Counter(row["judge_endpoint"] for row in rows) == seen
     assert {row["judge_by"] for row in rows} == {"local"}
     assert report.read_bytes() == originals

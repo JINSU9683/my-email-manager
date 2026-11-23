@@ -9,7 +9,7 @@ from .fakes import BODY, covered, setup, tool
 def test_steps_record_new_evidence_range_and_process_records_cited_numbers():
     deps = setup(
         tool("semantic_search", query="납품일"),
-        {"candidates": [{"n": 1, "relevant": True, "quotes": [BODY]}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]\n\n검수는 21일입니다. [1]", not_found=[]),
         covered(),
         {"units": [{"n": 1, "supported": True}, {"n": 2, "supported": False}]},

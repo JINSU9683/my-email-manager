@@ -16,8 +16,9 @@ from core.test_llm_rate_limit import Clock, TooMany
 from features.qa.fakes import setup
 from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
-from mailmgr.app.qa import build_runner
+from mailmgr.app.qa import build_runner, is_local_qa_endpoint
 from mailmgr.app.qa_llm import QaLlm
+from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LlmGateway,
     MemoryCredentialStore,
@@ -26,7 +27,7 @@ from mailmgr.core.llm import (
     save_endpoint,
     save_stage,
 )
-from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable
+from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable, _is_local_ollama
 from mailmgr.core.store import Store
 from mailmgr.features.qa import runner as runner_module
 from mailmgr.features.qa.domain.answer import Answer
@@ -288,10 +289,10 @@ def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(
     config = store.config
     stages = {"a": "qa_compact", "b": "qa_coverage"}
     for lane, stage in stages.items():
-        name = "shared" if shared_endpoint else lane
-        endpoint = replace(
-            load_endpoint(config, "ollama"), name=name, base_url=f"https://{name}.invalid", rpm=2
+        name, url = (
+            ("nvidia", "http://127.0.0.1:8767/v1") if shared_endpoint else (lane, f"https://{lane}.invalid")
         )
+        endpoint = replace(load_endpoint(config, "ollama"), name=name, base_url=url, rpm=2)
         save_endpoint(config, endpoint)
         save_stage(config, replace(load_stage(config, stage), endpoint=name, timeout=30))
     gateway = LlmGateway(
@@ -301,8 +302,15 @@ def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(
         config=config,
         rate_limiter=limiter,
     )
+
+    def no_gpu_lease(*args, **kwargs):
+        pytest.fail("프록시 연결은 GPU를 임대하지 않습니다")
+
+    lease = SimpleNamespace(query_use=no_gpu_lease)
     runner = QaRunner(
-        store.data_dir, lambda turn_store: replace(setup(), llm=QaLlm(turn_store, gateway)), config=config
+        store.data_dir,
+        lambda turn_store: replace(setup(), llm=QaLlm(turn_store, gateway, lease)),
+        config=config,
     )
     try:
         with runner.reserve_evaluation(parallel=True), ThreadPoolExecutor(max_workers=2) as pool:
@@ -325,6 +333,13 @@ def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(
     finally:
         runner.close()
         store.close()
+
+
+def test_nvidia_loopback_proxy_is_not_local_ollama():
+    ollama = load_endpoint(default_config_store(), "ollama")
+    proxy = replace(ollama, name="nvidia", base_url="http://127.0.0.1:8767/v1")
+    assert _is_local_ollama(ollama) and is_local_qa_endpoint(ollama)
+    assert not _is_local_ollama(proxy) and not is_local_qa_endpoint(proxy)
 
 
 def test_connection_timeout_without_turn_limit_stays_unavailable(tmp_path):

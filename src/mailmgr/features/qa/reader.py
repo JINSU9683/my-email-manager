@@ -11,7 +11,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, without_args
-from mailmgr.core.markdown.excerpt import compact_excerpt, matched_excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.vshell import (
@@ -25,6 +24,8 @@ from mailmgr.features.qa.domain.vshell import (
     signature,
 )
 from mailmgr.features.qa.ports import AttachmentMatches, Candidate, Deps, EvidenceResult, MailRow
+from mailmgr.features.qa.report import ReportQuotes, report_feedback, source_prefix
+from mailmgr.features.qa.report import row_header as row_header
 from mailmgr.features.qa.shell_tree import MailShellTree
 from mailmgr.features.qa.thread_view import day
 from mailmgr.features.qa.versions import file_header, register_version, version_text
@@ -39,27 +40,9 @@ REPORT_ONLY = (
 )
 PAGE_CHARS = 6000
 _REPORT_QUOTE_LIMIT = 24
-_SOURCE_LABELS = {
-    "mail_header": "머리글",
-    "mail_body": "본문",
-    "quote": "인용부",
-    "attachment_text": "첨부 글",
-    "image_text": "이미지 글",
-}
 _GREP_REPORT = (
     "원천 번호가 있는 덩어리에 답과 대상이 보이면 바로 report하세요. 문맥은 head·sed -n으로 확인하세요."
 )
-
-
-def row_header(row: MailRow) -> dict[str, object]:
-    """모델 요약을 섞지 않은 짧은 메일 머리글."""
-    return dict(
-        mail_id=row.mail_id,
-        subject=row.subject[:300],
-        sender_name=(row.sender_name or "")[:150],
-        sender_address=(row.sender_address or "")[:254],
-        date=row.date,
-    )
 
 
 def register_images(
@@ -379,20 +362,6 @@ def _fit(
     return result
 
 
-def _alternate_quote_source(
-    sources: dict[int, Candidate], source: int, quote: str, check_cancel: Callable[[], None]
-) -> int | None:
-    mail_id = sources[source].row.mail_id
-    for number in reversed(sources):
-        check_cancel()
-        candidate = sources[number]
-        if number == source or candidate.row.mail_id != mail_id:
-            continue
-        if matched_excerpt(candidate.text, quote) is not None:
-            return number
-    return None
-
-
 def explore(
     task: str,
     *,
@@ -406,7 +375,7 @@ def explore(
     sources: dict[int, Candidate] = {}
     headers: dict[int, dict[str, object]] = {}
     source_lines: dict[int, str] = {}
-    accepted: dict[int, dict[str, int]] = {}
+    quotes = ReportQuotes(sources, deps.read, ledger, check_cancel)
     numbers: list[int] = []
     quoted_mails: list[int] = []
     image_numbers: list[int] = []
@@ -457,7 +426,7 @@ def explore(
             n = len(sources) + 1
             prefix = location if first.numbered and first.path else ""
             if original is not None:
-                prefix = f"[원천 {n}] ({_SOURCE_LABELS[original.part]}) {location}"
+                prefix = source_prefix(n, original.part, location)
             room = PAGE_CHARS - size - len(separator) - len(prefix)
             if room < 0 or (text and room == 0):
                 break
@@ -609,90 +578,43 @@ def explore(
             empty_greps[key] = payload
         return payload
 
-    def register_quote(item: object, *, retry: bool) -> dict[str, Any]:
-        source = item.get("source") if isinstance(item, dict) else None
-        quote = item.get("quote") if isinstance(item, dict) else None
-        entry = dict(source=source, quote=quote, registered=None, reason=None)
-        if type(source) is not int or not isinstance(quote, str):
-            return dict(entry, reason="원천 번호와 인용할 글을 넣으세요.")
-        original = sources.get(source)
-        if original is None:
-            return dict(entry, reason=f"원천 {source}를 읽은 적이 없습니다.")
-        if not deps.read.rows([original.row.mail_id]):
-            return dict(entry, reason=f"원천 {source}의 메일을 읽을 수 없습니다.")
-        if retry and (previous := accepted.get(source)):
-            matched = matched_excerpt(original.text, quote)
-            if matched is not None and (known := previous.get(compact_excerpt(matched))) is not None:
-                return dict(entry, registered=known, duplicate=True)
-        n = ledger.add_passage(
-            original.row.mail_id,
-            original.text,
-            quote,
-            header=headers[source],
-            owner_kind=original.owner_kind,
-            part=original.part,
-            attachment_id=original.attachment_id,
-            blob_hash=original.blob_hash,
-        )
-        if n is None:
-            reason = f"원천 {source}에 그 글이 없습니다."
-            if not retry and (alternate := _alternate_quote_source(sources, source, quote, check_cancel)):
-                label = _SOURCE_LABELS[sources[alternate].part]
-                reason += f" 같은 메일에서 그 글이 있는 {label}은 원천 {alternate}입니다."
-            return dict(entry, reason=reason)
-        accepted.setdefault(source, {}).setdefault(compact_excerpt(ledger.get(n).text), n)
-        numbers.append(n)
-        quoted_mails.append(original.row.mail_id)
-        trace["reported"].append({"n": n, "source": source, "tool": "sh", "method": "quote"})
-        return dict(entry, registered=n)
-
     def record_report(call: ToolCall, *, retry: bool) -> dict[str, Any] | None:
         nonlocal note
         report_note = str(call.args.get("note", ""))
         if report_note or not retry:
             note = report_note[:300]
-        quotes = call.args.get("quotes", [])
-        reported: list[dict[str, Any]] = []
-        rejected: list[dict[str, Any]] = []
-        items = quotes if isinstance(quotes, list) else []
-        for index, item in enumerate(items[:_REPORT_QUOTE_LIMIT], 1):
-            check_cancel()
-            entry = register_quote(item, retry=retry)
+        raw = call.args.get("quotes", [])
+        items = raw if isinstance(raw, list) else []
+        reported = []
+        for entry in quotes.register(items[:_REPORT_QUOTE_LIMIT], headers, retry=retry):
             reported.append(entry)
-            if entry["reason"] is not None:
-                rejected.append(dict(index=index, reason=entry["reason"]))
+            if entry.registered is not None and not entry.duplicate:
+                numbers.append(entry.registered)
+                quoted_mails.append(sources[entry.source].row.mail_id)
+                trace["reported"].append(
+                    {"n": entry.registered, "source": entry.source, "tool": "sh", "method": "quote"}
+                )
         excess = len(items) - len(reported)
-        trace["rejected_quotes"] += len(rejected) + excess
-        if excess:
-            reason = f"한 번에 인용 {_REPORT_QUOTE_LIMIT}개까지만 받습니다."
-            rejected.append(dict(index=_REPORT_QUOTE_LIMIT + 1, count=excess, reason=reason))
-            if events is not None:
-                reported.extend(
-                    dict(
-                        source=item.get("source") if isinstance(item, dict) else None,
-                        quote=item.get("quote") if isinstance(item, dict) else None,
-                        registered=None,
-                        reason=reason,
-                    )
-                    for item in items[_REPORT_QUOTE_LIMIT:]
-                )
+        trace["rejected_quotes"] += sum(entry.reason is not None for entry in reported) + excess
         if events is not None:
-            events.append({"report": reported, "note": report_note})
-        if retry or not rejected:
-            return None
-        return dict(
-            registered=[
+            records = [entry.reader_event() for entry in reported]
+            records.extend(
                 dict(
-                    index=index,
-                    source=entry["source"],
-                    line_range=source_lines[entry["source"]],
-                    n=entry["registered"],
+                    source=item.get("source") if isinstance(item, dict) else None,
+                    quote=item.get("quote") if isinstance(item, dict) else None,
+                    registered=None,
+                    reason=f"한 번에 인용 {_REPORT_QUOTE_LIMIT}개까지만 받습니다.",
                 )
-                for index, entry in enumerate(reported, 1)
-                if entry["registered"] is not None
-            ],
-            rejected=rejected,
-            note="등록된 항목은 유지됩니다. 거부된 인용을 고쳐 report로 한 번 더 내세요.",
+                for item in items[_REPORT_QUOTE_LIMIT:]
+            )
+            events.append({"report": records, "note": report_note})
+        if retry:
+            return None
+        return report_feedback(
+            reported,
+            "거부된 인용을 고쳐 report로 한 번 더 내세요.",
+            source_lines=source_lines,
+            excess=excess,
         )
 
     def agent(state: _State) -> dict[str, Any]:
