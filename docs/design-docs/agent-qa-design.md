@@ -250,6 +250,22 @@ Claude Code의 TodoWrite에서 가져왔다. 여러 항목을 묻는 질문에�
 
 ## 서브 에이전트
 
+### 이름 맞춤 (2026-11-23 사용자 결정 "A로 둘 다 수정")
+
+메인 모델이 보는 도구 이름과 하위 에이전트의 단계·모듈·프롬프트·벤치마크 이름이 달라(`explore` ↔ `qa_reader`, `semantic_search` ↔ `qa_evidence`) 헷갈렸다. **메인 모델이 보는 도구 이름은 그대로 두고**(답변 동작이 바뀌지 않게) 나머지를 도구 이름에 맞춘다. 한국어 이름(읽기·탐색, 근거 찾기)은 그대로다.
+
+| 메인 도구 | 한국어 이름 | LLM 단계 | 모듈 | 프롬프트 | 벤치마크 명령 |
+|---|---|---|---|---|---|
+| `explore` | 읽기·탐색 | `qa_explore`(옛 `qa_reader`) | `features/qa/explore.py`·`explore_bench.py`(옛 `reader.py`·`reader_bench.py`) | `qa_explore.md` | `mailmgr qa bench-explore`(옛 `bench-reader`) |
+| `semantic_search` | 근거 찾기 | `qa_semantic_search`(옛 `qa_evidence`) | `features/qa/semantic_search.py`·`semantic_search_bench.py`(옛 `evidence.py`·`evidence_bench.py`) | `qa_semantic_search.md` | `mailmgr qa bench-semantic-search`(옛 `bench-evidence`) |
+
+- 설정: 옛 단계 이름(`qa_reader`·`qa_evidence`)으로 저장된 설정은 읽을 때 새 이름으로 옮겨 다시 저장한다(둘 다 있으면 새 이름 우선). 회사 PC·앱 설정·측정 설정 사본이 손대지 않고 넘어오게 한다.
+- 실행 기록: `ai_run`의 옛 단계 이름 행은 데이터 이전으로 새 이름으로 바꿔 통계가 이어지게 한다. 프롬프트 내용은 그대로라 프롬프트 버전도 그대로다.
+- 저장된 질문 턴·보고서: 실행 과정의 읽기·탐색 기록 키(옛 `reader`)는 새 턴부터 `explore`로 쓰고, 화면·다시 채점은 옛 키도 읽는다.
+- CLI: 옛 벤치마크 명령 이름은 당분간 숨은 별칭으로 남기고 새 이름을 쓰라고 한 줄 알린다.
+- 지난 실행 계획·측정 기록의 옛 이름은 기록이므로 고치지 않는다.
+
+
 ### 근거 찾기 (`evidence.py`, 고정 흐름)
 
 1. 검색 포트에서 서로 다른 메일 후보 최대 8통과 메일마다 조각 최대 3개를 받는다. 리랭커는 검색 탭과 같은 설정으로 후보 순서를 정한다.
