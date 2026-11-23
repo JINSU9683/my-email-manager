@@ -90,7 +90,7 @@ class QuoteRegistration:
 
 
 class ReportQuotes:
-    """재보고와 탐색 중 인용에서 처음 등록한 인용을 재사용한다."""
+    """후속 보고에서도 처음 등록한 인용을 재사용한다."""
 
     def __init__(
         self,
@@ -202,7 +202,6 @@ def report_feedback(
     *,
     source_lines: Mapping[int, str] | None = None,
     excess: int = 0,
-    include_success: bool = False,
 ) -> dict[str, Any] | None:
     registered = []
     rejected = []
@@ -220,4 +219,4 @@ def report_feedback(
         rejected.append(dict(index=len(entries) + 1, count=excess, reason=reason))
     if rejected:
         return dict(registered=registered, rejected=rejected, note=f"등록된 항목은 유지됩니다. {instruction}")
-    return dict(registered=registered, rejected=rejected) if include_success else None
+    return None

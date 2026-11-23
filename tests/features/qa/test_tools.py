@@ -301,10 +301,9 @@ def test_explore_accepts_no_start_mail(args):
 def test_explore_returns_cleaned_note_after_evidence():
     deps = setup(
         tool("sh", command="cat mails/2026-11/m-000001.md"),
-        tool("cite", quotes=[{"source": 2, "quote": BODY}]),
         tool(
             "report",
-            quotes=[{"source": 1, "quote": "받는 사람: 나 <me@x>"}],
+            quotes=[{"source": 2, "quote": BODY}, {"source": 1, "quote": "받는 사람: 나 <me@x>"}],
             note="  머리글과 본문을\n\t 확인했습니다.  ",
         ),
     )

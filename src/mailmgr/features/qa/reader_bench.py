@@ -426,8 +426,9 @@ def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         ask_image_calls=sum(t.get("tool") == "ask_image" for t in tools),
         image_questions=sum(t.get("image_questions", 0) for t in tools),
         find_attachment_calls=sum(t.get("tool") == "find_attachment" for t in tools),
-        cite_calls=sum(r["trace"].get("cite_calls", 0) for r in rows),
-        cite_registered_quotes=sum(r["trace"].get("cite_registered_quotes", 0) for r in rows),
+        interim_reports=sum(r["trace"].get("interim_reports", 0) for r in rows),
+        interim_registered_quotes=sum(r["trace"].get("interim_registered_quotes", 0) for r in rows),
+        rebuild_count=sum(r["trace"].get("rebuild_count", 0) for r in rows),
         report_registered_quotes=sum(_report_registered_quotes(r) for r in rows),
         fold_count=sum(
             r["fold_count"] if "fold_count" in r else _fold_count(r.get("history", ())) for r in rows

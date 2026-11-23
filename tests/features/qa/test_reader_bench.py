@@ -321,20 +321,22 @@ def test_benchmark_collects_attachment_evidence_and_counts_calls(tmp_path, capsy
     assert "find_attachment 호출 2" in capsys.readouterr().out
 
 
-def test_benchmark_records_cite_and_report_after_folding(tmp_path, capsys):
+def test_benchmark_records_interim_and_final_reports_after_rebuilding(tmp_path, capsys):
     q = question()
     path = "mails/2026-11/m-000001.md"
     header = f"제목: {row().subject}"
+    from .test_reader import _reader_limit
+
     deps = setup(
-        tool("sh", command=f"grep '검수' {path}"),
-        tool("cite", quotes=[{"source": 1, "quote": BODY}]),
         tool("sh", command=f"cat {path}"),
-        tool("report", quotes=[{"source": 2, "quote": header}], note=""),
-        input_chars=4300,
+        tool("report", quotes=[{"source": 2, "quote": BODY}], note="합성 중간"),
+        tool("sh", command="cat " + "가" * 20000),
+        tool("report", quotes=[{"source": 1, "quote": header}], note=""),
+        input_chars=_reader_limit(1200),
         per_call=TokenUsage(250, 100, 50),
     )
     original = deps.read.mails[1]
-    deps.read.mails[1] = replace(original, body=BODY + "\n" + "가" * 7000)
+    deps.read.mails[1] = replace(original, body=BODY + "\n" + "가" * 1200)
 
     report = tmp_path / "report.jsonl"
     batch = answer([q], lambda task: task(deps, Budget(), lambda: None), report)
@@ -342,25 +344,25 @@ def test_benchmark_records_cite_and_report_after_folding(tmp_path, capsys):
     assert saved["reported_evidence"] == [1, 2]
     folds = sum("fold" in event for event in saved["history"])
     assert saved["fold_count"] == folds > 0
-    assert saved["trace"]["cite_registered_quotes"] == 1
+    assert saved["trace"]["interim_registered_quotes"] == saved["trace"]["rebuild_count"] == 1
     assert saved["tokens"] == {"input": 1000, "cached_input": 400, "output": 200}
     assert sum(e["tokens"]["cached_input"] for e in saved["history"] if "call" in e) == 400
     result = reader_bench.finish(batch)
     for group in (result, result["by_type"]["body"]):
-        assert (
-            group["cite_calls"] == group["cite_registered_quotes"] == group["report_registered_quotes"] == 1
-        )
-        assert group["fold_count"] == folds
+        assert group["interim_reports"] == group["interim_registered_quotes"] == 1
+        assert group["report_registered_quotes"] == 1
+        assert group["rebuild_count"] == 1 and group["fold_count"] == folds
         assert group["cache_hit_rate"] == 0.4
     _print_reader_bench(result)
     output = capsys.readouterr().out
     assert all(
         label in output
         for label in (
-            "cite 호출 1",
-            "cite 등록 인용 1",
-            "report 등록 인용 1",
-            f"접기 {folds}",
+            "중간 보고 호출 1",
+            "중간 보고 등록 인용 1",
+            "최종 보고 등록 인용 1",
+            "대화 정리 1",
+            f"최후 접기 {folds}",
             "캐시 적중률 40.0%",
         )
     )
@@ -387,4 +389,5 @@ def test_benchmark_cache_hit_rate_is_weighted_by_input_tokens():
     result = reader_bench._metrics(rows)
     assert result["cache_hit_rate"] == 0.45
     assert result["fold_count"] == result["report_registered_quotes"] == 1
+    assert result["interim_reports"] == result["interim_registered_quotes"] == result["rebuild_count"] == 0
     assert reader_bench._metrics([])["cache_hit_rate"] is None

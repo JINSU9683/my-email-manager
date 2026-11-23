@@ -10,7 +10,8 @@ from typing import Any, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
-from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, json_instruction, without_args
+from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, json_instruction
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.vshell import (
@@ -38,12 +39,13 @@ REPORT_ONLY = (
     "읽기 단계를 다 썼습니다. report에 메모와 아직 등록하지 않은 인용을 내세요. "
     "남은 인용이 없으면 quotes를 비우세요. 다른 도구는 쓸 수 없습니다."
 )
+INTERIM_REPORT = (
+    "중간 보고다. 오래된 결과를 접기 전에 답에 필요한 인용을 report로 남겨라. "
+    "탐색은 이어진다. 남길 것이 없으면 quotes를 비운다."
+)
 PAGE_CHARS = 6000
 _QUOTE_CALL_LIMIT = 24
 _QUOTES_PER_SOURCE = 5
-_CITE_HINT = (
-    "원천 번호가 있는 덩어리에 답과 대상이 보이면 바로 cite하세요. 문맥은 head·sed -n으로 확인하세요."
-)
 
 
 def register_images(
@@ -78,15 +80,9 @@ _QUOTES = {
         "required": ["source", "quote"],
     },
 }
-CITE = _spec(
-    "cite",
-    "읽은 원문에서 근거 문장을 바로 등록하고 탐색을 이어 간다",
-    {"quotes": _QUOTES},
-    ["quotes"],
-)
 REPORT = _spec(
     "report",
-    "메모와 아직 등록하지 않은 근거 문장을 보고하고 탐색을 끝낸다",
+    "읽은 원문에서 근거 문장과 메모를 보고한다",
     {"quotes": _QUOTES, "note": {"type": "string"}},
     ["quotes", "note"],
 )
@@ -123,7 +119,7 @@ FIND_ATTACHMENT = _spec(
     },
     ["name"],
 )
-READER_TOOLS = (SH, ASK_IMAGE, FIND_ATTACHMENT, CITE, REPORT)
+READER_TOOLS = (SH, ASK_IMAGE, FIND_ATTACHMENT, REPORT)
 
 
 @dataclass(frozen=True)
@@ -313,6 +309,7 @@ class _State(TypedDict):
     pending: tuple[ToolCall, ...]
     done: bool
     retry: bool
+    interim: bool
 
 
 # 게이트웨이(QaLlm)의 입력 검사와 같은 몫을 빼고 남기는 여유. 둘이 어긋나면 탐색이 한도 안이라고 본
@@ -331,48 +328,90 @@ def _chars(message: BaseMessage) -> int:
     )
 
 
+def _size(messages: Sequence[BaseMessage]) -> int:
+    return sum(_chars(message) for message in messages)
+
+
+def _latest_call(messages: Sequence[BaseMessage]) -> int:
+    return next(
+        (i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage)), len(messages)
+    )
+
+
+def _shorten(text: str, keep: int) -> str:
+    return text[: keep - 1] + "…" if len(text) > keep and keep > 0 else text[:keep]
+
+
+def _short_arg(value: Any) -> Any:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text[:80] + "…" if len(text) > 80 else value
+
+
+def _trim_recent(results: list[BaseMessage], start: int, excess: int) -> int:
+    """함께 받은 도구 결과의 앞부분을 골고루 남기고 호출 ID를 보존한다."""
+    if excess <= 0:
+        return 0
+    # 짧은 결과는 그대로 두고 긴 결과부터 줄인다.
+    tools = [(i, results[i].text) for i in range(start, len(results)) if isinstance(results[i], ToolMessage)]
+    minimum = len(DATA_BANNER) + 2
+    low, high = minimum, max((len(text) for _, text in tools), default=minimum)
+    while low < high:
+        ceiling = (low + high + 1) // 2
+        if sum(max(0, len(text) - ceiling) for _, text in tools) >= excess:
+            low = ceiling
+        else:
+            high = ceiling - 1
+    for index, text in tools:
+        cut = min(excess, max(0, len(text) - low))
+        if cut:
+            results[index] = results[index].model_copy(update={"content": _shorten(text, len(text) - cut)})
+            excess -= cut
+    return excess
+
+
 def _fit(
     messages: Sequence[BaseMessage], limit: int, events: list[dict[str, Any]] | None = None
 ) -> list[BaseMessage]:
-    """오래 읽은 원문부터 한 줄로 바꾼다. 원천 사전은 손대지 않는다."""
+    """오래 읽은 결과와 인자부터 줄인다. 원천 사전은 손대지 않는다."""
     result = list(messages)
-    size = sum(_chars(m) for m in result)
-    before = size
-    latest_tool = max((i for i, m in enumerate(result) if isinstance(m, ToolMessage)), default=-1)
-    for index, message in enumerate(result):
+    before = _size(messages)
+    size = before
+    latest = _latest_call(result)
+    for index in range(latest):
         if size <= limit:
             break
-        if isinstance(message, ToolMessage) and index != latest_tool:
+        message = result[index]
+        if isinstance(message, ToolMessage):
             text = DATA_BANNER + "\n이전에 읽은 자료. 원천 번호는 계속 유효하다."
             if len(message.text) > len(text):
                 result[index] = message.model_copy(update={"content": text})
                 size -= len(message.text) - len(text)
-    # 오래된 호출의 큰 인자도 문맥에 포함된다. 호출 ID는 도구 결과와 계속 연결한다.
+    # 호출 ID와 공급사 서명은 유지한다. 인자를 비우면 모델이 빈 호출을 따라 한다.
     for index, message in enumerate(result):
         if size <= limit:
             break
         if isinstance(message, AIMessage) and message.tool_calls:
-            trimmed = without_args(message)
-            result[index] = trimmed
-            size -= _chars(message) - _chars(trimmed)
-    if size > limit and latest_tool >= 0:
-        message = result[latest_tool]
-        keep = max(len(DATA_BANNER), len(message.text) - (size - limit))
-        result[latest_tool] = message.model_copy(update={"content": message.text[:keep]})
-        size -= len(message.text) - keep
-    # 가장 최근 읽기의 원천 번호와 앞부분은 남기고 초기 요청과 시작 메일 안내를 줄인다.
+            calls = [
+                {**c, "args": {k: _short_arg(v) for k, v in c["args"].items()}} for c in message.tool_calls
+            ]
+            trimmed = message.model_copy(update={"tool_calls": calls})
+            if (saved := _chars(message) - _chars(trimmed)) > 0:
+                result[index] = trimmed
+                size -= saved
     if size > limit:
-        for index, message in enumerate(result):
+        size = limit + _trim_recent(result, latest + 1, size - limit)
+    # 최근 읽기의 앞부분과 초기 요청을 가능한 한 남긴다.
+    if size > limit:
+        for index in range(len(result) - 1, -1, -1):
             if size <= limit:
                 break
+            message = result[index]
             if isinstance(message, HumanMessage):
                 keep = max(0, len(message.text) - (size - limit))
-                result[index] = message.model_copy(update={"content": message.text[:keep]})
+                result[index] = message.model_copy(update={"content": _shorten(message.text, keep)})
                 size -= len(message.text) - keep
     if events is not None and size < before:
-        folded = sum(
-            old is not new and _chars(old) > _chars(new) for old, new in zip(messages, result, strict=True)
-        )
+        folded = sum(old is not new for old, new in zip(messages, result, strict=True))
         events.append({"fold": folded, "before": before, "after": size})
     return result
 
@@ -390,6 +429,9 @@ def explore(
     sources: dict[int, Candidate] = {}
     headers: dict[int, dict[str, object]] = {}
     source_lines: dict[int, str] = {}
+    source_paths: dict[int, str] = {}
+    read_paths: dict[str, None] = {}
+    quote_paths: dict[int, str] = {}
     quotes = ReportQuotes(sources, deps.read, ledger, check_cancel, deduplicate=True)
     numbers: list[int] = []
     quoted_mails: list[int] = []
@@ -408,9 +450,10 @@ def explore(
         reported=[],
         rejected_quotes=0,
         report_retries=0,
-        cite_calls=0,
-        cite_registered_quotes=0,
-        cite_rejected_quotes=0,
+        interim_reports=0,
+        interim_registered_quotes=0,
+        rebuild_count=0,
+        fold_count=0,
         report_registered_quotes=0,
     )
     events: list[dict[str, Any]] | None = [] if history else None
@@ -467,6 +510,9 @@ def explore(
                 headers[n] = header
                 last = first.number + len(visible.splitlines()) - 1
                 source_lines[n] = str(first.number) if first.number == last else f"{first.number}-{last}"
+                source_paths[n] = first.path
+            if first.path and visible:
+                read_paths[first.path] = None
             result.append(separator + prefix + visible)
             size += len(result[-1])
             shown += visible.count("\n") + 1
@@ -529,11 +575,6 @@ def explore(
         return dict(output=result.text, total=result.count, evidence=result.evidence)
 
     def execute(call: ToolCall) -> dict[str, Any]:
-        if call.name == CITE.name:
-            trace["cite_calls"] += 1
-            if call.args.keys() != {"quotes"} or not isinstance(call.args["quotes"], list):
-                return dict(error="cite에 quotes 인용 목록을 넣으세요")
-            return record_quotes(call) or {}
         if call.name == FIND_ATTACHMENT.name:
             return execute_attachment(call)
         if call.name == "ask_image":
@@ -583,8 +624,6 @@ def explore(
                     notes.append("시간 한도까지 찾았습니다. 경로·--include로 좁히세요")
                 else:
                     notes.append("맞은 줄이 없습니다")
-        if len(sources) > first:
-            notes.append(_CITE_HINT)
         truncated = shown < len(output.lines) or len(text) == PAGE_CHARS
         if truncated:
             notes.append(f"결과 {len(output.lines)}줄 중 {shown}줄. head·sed -n·경로로 좁히세요")
@@ -608,11 +647,12 @@ def explore(
             empty_greps[key] = payload
         return payload
 
-    def record_quotes(call: ToolCall, *, retry: bool = False) -> dict[str, Any] | None:
+    def record_quotes(
+        call: ToolCall, *, retry: bool = False, interim: bool = False
+    ) -> str | dict[str, Any] | None:
         nonlocal note
-        is_cite = call.name == CITE.name
         report_note = str(call.args.get("note", ""))
-        if not is_cite and (report_note or not retry):
+        if not interim and (report_note or not retry):
             note = report_note[:300]
         raw = call.args.get("quotes")
         items = raw if isinstance(raw, list) else []
@@ -624,6 +664,7 @@ def explore(
             if entry.registered is not None and not entry.duplicate:
                 registered += 1
                 numbers.append(entry.registered)
+                quote_paths[entry.registered] = source_paths[entry.source]
                 quoted_mails.append(sources[entry.source].row.mail_id)
                 trace["reported"].append(
                     {"n": entry.registered, "source": entry.source, "tool": "sh", "method": "quote"}
@@ -631,11 +672,8 @@ def explore(
         excess = len(items) - len(entries)
         rejected = sum(entry.reason is not None for entry in entries) + excess
         trace["rejected_quotes"] += rejected
-        if is_cite:
-            trace["cite_registered_quotes"] += registered
-            trace["cite_rejected_quotes"] += rejected
-        else:
-            trace["report_registered_quotes"] += registered
+        counter = "interim_registered_quotes" if interim else "report_registered_quotes"
+        trace[counter] += registered
         if events is not None:
             records = [entry.reader_event() for entry in entries]
             records.extend(
@@ -647,17 +685,106 @@ def explore(
                 )
                 for item in items[_QUOTE_CALL_LIMIT:]
             )
-            events.append({"cite": records} if is_cite else {"report": records, "note": report_note})
+            events.append(
+                {"interim_report": records} if interim else {"report": records, "note": report_note}
+            )
+        if interim:
+            reasons = list(dict.fromkeys(e.detail for e in entries if e.detail is not None))
+            if excess:
+                reasons.append(f"한 번에 인용 {_QUOTE_CALL_LIMIT}개까지만 받습니다.")
+            details = "(" + "; ".join(reasons) + ")" if reasons else ""
+            return f"중간 보고를 받았다. 등록 {registered}개, 거부 {rejected}개{details}. 탐색을 이어 간다."
         if retry:
             return None
-        instruction = (
-            "거부된 인용은 고쳐 다음 호출에서 다시 cite하거나 report에 넣으세요."
-            if is_cite
-            else "거부된 인용을 고쳐 report로 한 번 더 내세요."
-        )
         return report_feedback(
-            entries, instruction, source_lines=source_lines, excess=excess, include_success=is_cite
+            entries, "거부된 인용을 고쳐 report로 한 번 더 내세요.", source_lines=source_lines, excess=excess
         )
+
+    def limit_for(tools: Sequence[ToolSpec]) -> int:
+        return max(0, deps.llm.input_chars("qa_reader", body_only=True) - _tool_reserve(tools) - FIT_MARGIN)
+
+    def next_turn(state: _State) -> tuple[tuple[ToolSpec, ...], bool]:
+        last = not state["retry"] and state["calls"] >= READER_STEPS
+        return ((REPORT,) if last or state["retry"] else READER_TOOLS), last
+
+    def prepare(state: _State) -> dict[str, bool]:
+        messages = state["messages"]
+        tools, last = next_turn(state)
+        size = _size(messages)
+        next_size = size + (len(REPORT_ONLY) if last else 0)
+        if budget.time_left() <= 0 or next_size * 10 <= limit_for(tools) * 7:
+            return {"interim": False}
+        if size + len(INTERIM_REPORT) > limit_for((REPORT,)):
+            if events is not None:
+                events.append({"interim_skipped": "too_long"})
+            return {"interim": False}
+        return {"interim": True}
+
+    def model_call(
+        messages: list[BaseMessage], tools: tuple[ToolSpec, ...], *, interim: bool = False
+    ) -> LlmResult:
+        check_cancel()
+        baseline = deps.llm.usage() if events is not None else None
+        result = deps.llm.call("qa_reader", messages, tools=tools, time_left=budget.time_left())
+        check_cancel()
+        trace["calls"] += 1
+        if events is not None and baseline is not None:
+            event: dict[str, Any] = {
+                "call": trace["calls"],
+                "tool_calls": [{"name": c.name, "args": c.args} for c in result.tool_calls],
+                "tokens": (deps.llm.usage() - baseline).as_dict(),
+            }
+            if interim:
+                event["interim"] = True
+            if result.text:
+                event["text"] = result.text
+            events.append(event)
+        return result
+
+    def interim_report(state: _State) -> dict[str, Any]:
+        messages = state["messages"]
+        if budget.time_left() <= 0:
+            return {"interim": False}
+        trace["interim_reports"] += 1
+        result = model_call([*messages, HumanMessage(INTERIM_REPORT)], (REPORT,), interim=state["interim"])
+        pending = result.tool_calls
+        if result.status == "done" and pending and all(call.name == REPORT.name for call in pending):
+            ai = history_message(result.message, pending)
+            responses = [
+                ToolMessage(
+                    str(record_quotes(call, interim=state["interim"])), tool_call_id=call.id, name=call.name
+                )
+                for call in pending
+            ]
+            messages = [*messages, ai, *responses]
+        elif events is not None:
+            events.append(
+                {"interim_report": [], "reason": "invalid_report" if result.status == "done" else "failed"}
+            )
+
+        lines = [DATA_BANNER, "원천 번호는 계속 유효하다.", "등록된 근거"]
+        for number in numbers:
+            check_cancel()
+            evidence = ledger.get(number)
+            path = quote_paths.get(number)
+            if path is None and evidence.mail_id is not None:
+                path = deps.read.okf_mail_path(evidence.mail_id)
+            excerpt = evidence.text or str(evidence.header.get("subject", evidence.label))
+            quote = _shorten(" ".join(excerpt.split()), 160)
+            lines.append(f"[{number}] {path or evidence.tool or '조회'} · {quote}")
+        lines.extend(["이미 읽은 경로", *read_paths])
+        if state["retry"] and messages is not state["messages"]:
+            # 중간 보고 뒤에도 최종 보고에서 거부된 이유를 재보고에 전한다.
+            lines.extend(["최종 보고를 고칠 항목", state["messages"][-1].text])
+        recent = [m for m in messages[_latest_call(messages) :] if isinstance(m, AIMessage | ToolMessage)]
+        rebuilt = [messages[0], HumanMessage("\n".join(lines)), *recent]
+        tools, last = next_turn(state)
+        target = (limit_for(tools) * 4) // 10 - (len(REPORT_ONLY) if last else 0)
+        _trim_recent(rebuilt, 3, _size(rebuilt) - target)
+        trace["rebuild_count"] += 1
+        if events is not None:
+            events.append({"rebuild": {"before": _size(messages), "after": _size(rebuilt)}})
+        return {"messages": rebuilt, "interim": False}
 
     def agent(state: _State) -> dict[str, Any]:
         check_cancel()
@@ -673,38 +800,31 @@ def explore(
 
         if budget.time_left() <= 0:
             return stop("time")
-        last = not retry and state["calls"] >= READER_STEPS
+        tools, last = next_turn(state)
         trace["capped"] = trace["capped"] or last
         if last and events is not None:
             events.append({"report_only": True})
-        tools = (REPORT,) if last or retry else READER_TOOLS
-        limit = max(0, deps.llm.input_chars("qa_reader", body_only=True) - _tool_reserve(tools) - FIT_MARGIN)
+        limit = limit_for(tools)
         history_limit = max(0, limit - len(REPORT_ONLY)) if last else limit
-        messages = _fit(state["messages"], history_limit, events)
+        messages = state["messages"]
+        if _size(messages) > history_limit:
+            folds: list[dict[str, Any]] = []
+            messages = _fit(messages, history_limit, folds)
+            trace["fold_count"] += len(folds)
+            if events is not None:
+                events.extend(folds)
         if last:
-            # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 불러 거부되고 읽은 것이 모두 버려진다.
+            # 도구 목록만 바꾸면 모델이 이력대로 읽기 도구를 또 부를 수 있다.
             messages = [*messages, HumanMessage(REPORT_ONLY)]
-        if sum(_chars(m) for m in messages) > limit:
+        if _size(messages) > limit:
             return stop("too_long")
         if retry:
             trace["report_retries"] += 1
             if events is not None:
                 events.append({"report_retry": True})
-        baseline = deps.llm.usage() if events is not None else None
-        result = deps.llm.call("qa_reader", messages, tools=tools, time_left=budget.time_left())
-        check_cancel()
+        result = model_call(messages, tools)
         calls = state["calls"] + 1
-        trace["calls"] = calls
         pending = result.tool_calls
-        if events is not None and baseline is not None:
-            event: dict[str, Any] = {
-                "call": calls,
-                "tool_calls": [{"name": c.name, "args": c.args} for c in pending],
-                "tokens": (deps.llm.usage() - baseline).as_dict(),
-            }
-            if result.text:
-                event["text"] = result.text
-            events.append(event)
         if result.status != "done":
             return stop("failed", calls=calls)
         if len(pending) == 1 and pending[0].name == "report":
@@ -722,7 +842,7 @@ def explore(
             return stop("invalid_retry" if retry else "cap", calls=calls)
         if not pending:
             return {
-                "messages": [*messages, HumanMessage("읽기 도구, cite 또는 report 도구로만 답하세요")],
+                "messages": [*messages, HumanMessage("읽기 도구 또는 report 도구로만 답하세요")],
                 "calls": calls,
                 "pending": (),
             }
@@ -762,11 +882,15 @@ def explore(
         return {"messages": messages, "pending": ()}
 
     graph = StateGraph(_State)
+    graph.add_node("prepare", prepare)
+    graph.add_node("interim_report", interim_report)
     graph.add_node("agent", agent)
     graph.add_node("tools", tools)
-    graph.add_edge(START, "agent")
+    graph.add_edge(START, "prepare")
+    graph.add_conditional_edges("prepare", lambda s: "interim_report" if s["interim"] else "agent")
+    graph.add_edge("interim_report", "agent")
     graph.add_conditional_edges("agent", lambda s: END if s["done"] else "tools")
-    graph.add_conditional_edges("tools", lambda s: END if s["done"] else "agent")
+    graph.add_conditional_edges("tools", lambda s: END if s["done"] else "prepare")
     check_cancel()
     if budget.time_left() <= 0:
         trace["end"] = "time"
@@ -789,8 +913,8 @@ def explore(
     )
     messages: list[BaseMessage] = [HumanMessage(f"요청: {task}\n{hint}")]
     graph.compile().invoke(
-        {"messages": messages, "calls": 0, "pending": (), "done": False, "retry": False},
-        {"recursion_limit": 2 * (READER_STEPS + 2) + 3},
+        {"messages": messages, "calls": 0, "pending": (), "done": False, "retry": False, "interim": False},
+        {"recursion_limit": 4 * (READER_STEPS + 2) + 3},
     )
     check_cancel()
     if events is not None:
@@ -820,9 +944,6 @@ def _trace_call(call: ToolCall, payload: Mapping[str, object], made: list[int]) 
             args["order"] = order[:6]
         if type(limit := call.args.get("limit")) is int:
             args["limit"] = limit
-    elif call.name == CITE.name:
-        items = call.args.get("quotes")
-        args = {"quote_count": len(items)} if isinstance(items, list) else {}
     elif isinstance(command := call.args.get("command"), str):
         args["command"] = command[:COMMAND_CHARS]
     entry: dict[str, object] = {"tool": call.name, "args": args, "sources": made, "error": "error" in payload}
