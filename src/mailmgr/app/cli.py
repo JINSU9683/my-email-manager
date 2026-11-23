@@ -102,6 +102,14 @@ def main(argv: list[str] | None = None) -> None:
         "--endpoints",
         help=_QA_ENDPOINTS_HELP,
     )
+    track = qa.add_parser("track", help="끝난 답변 평가 보고서를 문항별로 묶어 비교(다시 채점 없음)")
+    for option, text in (
+        ("--report", "묶을 보고서(여러 번, * 펼침)"),
+        ("--base", "비교 기준 묶음의 보고서(여러 번, * 펼침)"),
+        ("--new", "비교할 새 묶음의 보고서(여러 번, * 펼침)"),
+    ):
+        track.add_argument(option, action="append", default=[], help=text)
+    track.add_argument("--json", type=Path, help="문항별 결과를 저장할 JSON 파일(번호·유형·숫자만)")
     bench_explore = qa.add_parser("bench-explore", help="읽기·탐색이 보고한 근거의 품질 측정")
     bench_semantic_search = qa.add_parser(
         "bench-semantic-search", help="근거 찾기의 검색·채점·등록 단계 측정"
@@ -207,6 +215,17 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "search":
         code = _search_eval(args)
         if code:
+            sys.exit(code)
+        return
+
+    if args.command == "qa" and args.qa_cmd == "track":
+        if bool(args.report) == bool(args.base or args.new) or (
+            not args.report and not (args.base and args.new)
+        ):
+            track.error("--report만 주거나 --base와 --new를 함께 주세요")
+        from mailmgr.app.qa_track_cli import track_command
+
+        if code := track_command(args.report, args.base, args.new, args.json):
             sys.exit(code)
         return
 

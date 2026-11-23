@@ -57,6 +57,8 @@ last_updated: 2026-11-23
 
 설계는 [`agent-qa-design.md`](../design-docs/agent-qa-design.md#문항별-추적-qa-track-2026-11-24-사용자-결정). 같은 코드의 실행 흔들림(약 12%) 안팎을 문항 단위로 가르기 위해 둔다(2026-11-24 사용자 결정, 명령줄만).
 
-- [ ] 정답 정의 함수 하나(`question_correct`)와 `aggregate`의 `per_question.correct`, `qa track`(묶음·비교·경로 펼치기·JSON), 시험.
-- [ ] 기존 보고서로 확인: M1 비교(master `m1base` 대 `m1sh`)와 같은 master 코드의 실행들(`master`·`evid`·`m1base`)을 기준 묶음으로 둔 비교. 앞서 손으로 센 값(정답 182·179, 잃은 16·얻은 13)과 맞는지.
+- [x] 정답 정의 함수 하나(`question_correct`)와 `aggregate`의 `per_question.correct`, `qa track`(묶음·비교·경로 펼치기·JSON), 시험.
+- [x] 기존 보고서로 확인: M1 비교(master `m1base` 대 `m1sh`)와 같은 master 코드의 실행들(`master`·`evid`·`m1base`)을 기준 묶음으로 둔 비교. 앞서 손으로 센 값(정답 182·179, 잃은 16·얻은 13)과 맞는지.
+  - `m1base` 대 `m1sh`: 기대 정답 182 · 179(손 집계와 같음), 얻음 13·잃음 15. 손 집계의 잃음 16 가운데 하나는 `m1sh`에서 요약 채점이 비어 판정 없음으로 빠졌다.
+  - 기준 세 실행(`master`·`evid`·`m1base`) 대 `m1sh`: 기준 기대 정답 177.00(늘 맞음 149·늘 틀림 17·흔들림 50), 새 179. 얻음 36 중 33, 잃음 22 중 17이 기준에서도 흔들린 문항이라 흔들림 밖의 변화는 얻음 3·잃음 5다.
 - [ ] 사용자 병합 결정 → `ARCHITECTURE.md`·`AGENTS.md` 명령 목록 반영.
