@@ -17,7 +17,7 @@ from .fakes import BODY, SIGNATURES, Coverage, covered, row, setup, signed, tool
 def search_responses():
     return [
         tool("semantic_search", query="납품"),
-        {"quotes": [{"source": 2, "quote": BODY}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
         covered(),
         {"units": [{"n": 1, "supported": True}]},
@@ -672,7 +672,7 @@ def plan_call(*items):
 def test_unfinished_plan_sends_answer_back_once():
     deps = setup(
         signed(plan_call(("납품일", False), ("검수일", False)), tool("semantic_search", query="납품")),
-        {"quotes": [{"source": 2, "quote": BODY}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
         plan_call(("납품일", True), ("검수일", True)),
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=["검수일"]),
@@ -705,7 +705,7 @@ def test_no_plan_before_answer_means_no_plan_check():
 def test_unfinished_plan_is_sent_back_only_once():
     deps = setup(
         signed(plan_call(("납품일", False)), tool("semantic_search", query="납품")),
-        {"quotes": [{"source": 2, "quote": BODY}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
         covered(),
@@ -719,7 +719,7 @@ def test_unfinished_plan_is_sent_back_only_once():
 def test_plan_with_submit_in_same_response_updates_list_first():
     deps = setup(
         signed(plan_call(("납품일", False)), tool("semantic_search", query="납품")),
-        {"quotes": [{"source": 2, "quote": BODY}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
         signed(
             plan_call(("납품일", True)),
             tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
@@ -738,7 +738,7 @@ def test_submit_with_search_in_same_response_is_still_rejected():
     deps = setup(
         signed(tool("semantic_search", query="납품"), tool("submit_answer", answer="답 [1]", not_found=[])),
         tool("semantic_search", query="납품"),
-        {"quotes": [{"source": 2, "quote": BODY}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
         tool("submit_answer", answer="납품은 11월 20일입니다. [1]", not_found=[]),
         covered(),
         {"units": [{"n": 1, "supported": True}]},

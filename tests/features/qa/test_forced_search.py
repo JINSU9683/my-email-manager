@@ -21,7 +21,7 @@ def unknown(*not_found):
 
 
 def grade():
-    return {"quotes": [{"source": 2, "quote": BODY}]}
+    return {"quotes": [{"source": 1, "quote": BODY}]}
 
 
 def forced_steps(result):

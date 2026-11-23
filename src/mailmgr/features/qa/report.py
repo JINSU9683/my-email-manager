@@ -42,9 +42,13 @@ def _person(name: str | None, address: str | None) -> str:
     return f"{name} <{address}>" if name and address else name or address or ""
 
 
+def _recipients(recipients: Sequence[tuple[str, str | None, str | None]]) -> str:
+    return ", ".join(_person(name, addr) for _, name, addr in recipients)
+
+
 def mail_header_fields(row: MailRow, recipients: Sequence[tuple[str, str | None, str | None]]) -> list[str]:
     sender = _person(row.sender_name, row.sender_address)
-    recipients_text = ", ".join(_person(name, addr) for _, name, addr in recipients)
+    recipients_text = _recipients(recipients)
     return [
         f"제목: {header_line(row.subject)}",
         f"보낸 사람: {header_line(sender)}",
@@ -53,11 +57,20 @@ def mail_header_fields(row: MailRow, recipients: Sequence[tuple[str, str | None,
     ]
 
 
-def mail_header_passage(row: MailRow, mail: MailText | None) -> Passage:
-    fields = mail_header_fields(mail.row if mail is not None else row, mail.recipients if mail else ())
-    names = [header_line(ref.name, 120) for ref in mail.files if ref.name] if mail else []
-    fields.append(f"첨부: {', '.join(names)}")
-    return Passage(row, "mail", "mail_header", None, None, "\n".join(fields))
+def mail_source_heading(row: MailRow, mail: MailText | None) -> tuple[tuple[str, str, str], tuple[str, ...]]:
+    heading = (
+        f"메일 {row.mail_id}·{header_line(row.date, 10)}",
+        header_line(_person(row.sender_name, row.sender_address), 80),
+        header_line(row.subject, 80),
+    )
+    if mail is None:
+        return heading, ()
+    recipients = header_line(_recipients(mail.recipients), 150)
+    names = header_line(", ".join(ref.name for ref in mail.files if ref.name), 150)
+    details = tuple(
+        f"{label}: {text}" for label, text in (("받는 사람", recipients), ("첨부", names)) if text
+    )
+    return heading, details
 
 
 @dataclass(frozen=True)

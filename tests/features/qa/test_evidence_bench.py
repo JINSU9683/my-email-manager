@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -7,7 +8,7 @@ from features.qa.fakes import BODY, FakeLlm, row, setup
 from mailmgr.app import cli
 from mailmgr.features.qa import evaluation, evidence_bench, reader_bench
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import Candidate, SearchOutcome, TokenUsage
+from mailmgr.features.qa.ports import Candidate, FileRef, SearchOutcome, TokenUsage
 
 
 def question(qid="a", *, kind="body", mails=(1,)):
@@ -114,8 +115,8 @@ def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
     candidates = tuple(Candidate(row(i), "mail", "mail_body", None, None, BODY) for i in (2, 1, 1))
     unrelated = SearchOutcome(candidates[:1], False)
     ranked = SearchOutcome(candidates, False)
-    match = dict(source=4, quote="납품은 11월 20일로 확정되었습니다.")
-    rejected = dict(source=4, quote="합성 거부 인용")
+    match = dict(source=2, quote="납품은 11월 20일로 확정되었습니다.")
+    rejected = dict(source=2, quote="합성 거부 인용")
     partial = {"verdict": "partial", "reason": "합성 판정"}
     sufficient = {"verdict": "sufficient", "reason": "합성 판정"}
     fixtures = iter(
@@ -293,7 +294,7 @@ def test_answer_chunk_sent_and_gold_candidate_kept_by_any_source():
         deps = setup({"quotes": quotes}, outcomes=[SearchOutcome((candidate, non_gold), False)])
         return evidence_bench.find_question(question().turns[0], deps, Budget(), lambda: None)
 
-    missing = run(gold, [{"source": 4, "quote": BODY}])
+    missing = run(gold, [{"source": 2, "quote": BODY}])
     assert missing["gold_sent_candidates"] == 1 and missing["gold_sent_chunks"] == 1
     assert missing["gold_relevant"] == 0 and missing["gold_answer_sent"] is False
     missing["verdict"] = "none"
@@ -302,17 +303,35 @@ def test_answer_chunk_sent_and_gold_candidate_kept_by_any_source():
 
     kept = run(
         Candidate(gold.row, gold.owner_kind, gold.part, None, None, gold.text, other_chunks=(answer,)),
-        [{"source": 3, "quote": BODY}, {"source": 3, "quote": BODY}],
+        [{"source": 2, "quote": BODY}, {"source": 2, "quote": BODY}],
     )
     assert kept["gold_sent_chunks"] == 2
     assert kept["gold_relevant"] == 1 and kept["gold_answer_sent"] is True
+
+
+def test_benchmark_counts_header_answer_sent_with_body_source():
+    turn = replace(question().turns[0], must_contain=("합성 검수 증명서.pdf",))
+    header = "첨부: 합성 검수 증명서.pdf"
+    deps = setup({"quotes": [{"source": 1, "quote": header}]})
+    mail = deps.read.mails[1]
+    deps.read.mails[1] = replace(
+        mail, files=(FileRef("pdf", 7, "합성 검수 증명서.pdf", "attachment", True, None),)
+    )
+
+    result = evidence_bench.find_question(turn, deps, Budget(), lambda: None)
+
+    (candidate,) = result["history"][0]["candidates"]
+    (chunk,) = candidate["chunks"]
+    assert header in chunk["header"]
+    assert result["gold_answer_sent"] is True
+    assert result["gold_sent_chunks"] == result["gold_relevant"] == result["gold_registered"] == 1
 
 
 def test_rejudge_reads_pre_report_grader_history(tmp_path):
     path = tmp_path / "legacy.jsonl"
     batch = evidence_bench.answer_all(
         [question()],
-        lambda task: task(setup({"quotes": [{"source": 2, "quote": BODY}]}), Budget(), lambda: None),
+        lambda task: task(setup({"quotes": [{"source": 1, "quote": BODY}]}), Budget(), lambda: None),
         repeat=1,
         report=path,
     )
@@ -340,8 +359,8 @@ def test_rejudge_reads_pre_report_grader_history(tmp_path):
 
 
 def test_benchmark_counts_report_retries_and_new_quotes(tmp_path):
-    first = dict(quotes=[dict(source=1, quote=BODY)])
-    retry = dict(quotes=[dict(source=2, quote=BODY), dict(source=2, quote=BODY)])
+    first = dict(quotes=[dict(source=1, quote="원문에 없는 합성 인용")])
+    retry = dict(quotes=[dict(source=1, quote=BODY), dict(source=1, quote=BODY)])
     batch = evidence_bench.answer_all(
         [question()],
         lambda task: task(setup(first, retry), Budget(), lambda: None),

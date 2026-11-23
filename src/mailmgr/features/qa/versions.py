@@ -114,21 +114,6 @@ def file_header(name: str | None, note: VersionNote | None) -> dict[str, object]
     return result
 
 
-def _attachment_name(candidate: Passage, read: QaReadPort) -> str | None:
-    if candidate.file_name:
-        return candidate.file_name
-    mail = read.mail_text(candidate.row.mail_id)
-    return next((f.name for f in mail.files if f.blob_hash == candidate.blob_hash), None) if mail else None
-
-
-def attachment_preview(candidate: Passage, read: QaReadPort) -> str:
-    name = str(file_header(_attachment_name(candidate, read), None)["file"])
-    if candidate.blob_hash is None:
-        return name
-    version, latest = _version_pair(read, candidate.blob_hash)
-    return name + _short_version(version, latest) if version is not None else name
-
-
 def attachment_header(
     candidate: Passage,
     header: dict[str, object],

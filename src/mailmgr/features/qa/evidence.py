@@ -1,11 +1,10 @@
 """검색·관련도 채점·글자 비교·재검색을 고정 순서로 실행한다."""
 
 import json
-from bisect import bisect_right
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
-from typing import Any, TypedDict
+from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
@@ -16,13 +15,13 @@ from mailmgr.features.qa.reader import DATA_BANNER, explore, register_images
 from mailmgr.features.qa.report import (
     QuoteRegistration,
     ReportQuotes,
-    mail_header_passage,
+    mail_source_heading,
     report_feedback,
     row_header,
     source_prefix,
 )
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.versions import attachment_header, attachment_preview, file_header
+from mailmgr.features.qa.versions import attachment_header, file_header
 
 MAX_QUOTES = 5
 MAX_CHUNKS = 3
@@ -196,56 +195,68 @@ def _register_chunks(
     return EvidenceResult(tuple(dict.fromkeys([*versions, *numbers])), images, tuple(notices))
 
 
-def _json_chars(text: str) -> int:
-    return len(json.dumps(text, ensure_ascii=False)) - 2
+# 원천 줄 안에서만 줄바꿈을 공백으로 표시한다. 대조용 원문은 표 행 구분을 보존한다.
+_ONE_LINE = str.maketrans(dict.fromkeys("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029", " "))
 
 
-class _CandidateInput(TypedDict):
-    n: int
-    sources: list[str]
+@dataclass(frozen=True)
+class _GraderSource:
+    rank: int
+    chunk: Passage
+    position: int
+    heading: tuple[str, str, str]
+    details: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class _GraderInput:
     question: str
-    candidates: Sequence[Sequence[tuple[str, Passage]]]
+    sources: Sequence[_GraderSource]
 
     def fit(
         self, limit: int, check_cancel: Callable[[], None], records: list[dict[str, Any]] | None = None
     ) -> tuple[str, dict[int, tuple[int, Passage]]] | None:
-        display = [
-            _CandidateInput(n=rank, sources=[prefix for prefix, _ in candidate])
-            for rank, candidate in enumerate(self.candidates, 1)
+        frame = f"{DATA_BANNER}\n질문: {self.question.translate(_ONE_LINE)}"
+        prefixes = [
+            source_prefix(number, item.chunk.part, item.heading[0])
+            for number, item in enumerate(self.sources, 1)
         ]
-        payload = dict(question=self.question, candidates=display)
-        frame = DATA_BANNER + "\n"
-        remaining = limit - len(frame) - len(json.dumps(payload, ensure_ascii=False))
+        remaining = limit - len(frame) - sum(len(prefix) + 3 for prefix in prefixes)  # 줄바꿈과 ': '
         if remaining < 0:
             return None
-        source_count = sum(len(candidate) for candidate in self.candidates)
-        header_share = remaining // max(1, source_count)
-        headers = [_fit_text(candidate[0][1].text, header_share) for candidate in self.candidates]
-        remaining -= sum(map(_json_chars, headers))
-        share = remaining // max(1, source_count - len(headers))
+        count = max(1, len(self.sources))
+        # 긴 제목과 발신자가 조각 글의 몫을 모두 차지하지 않게 한다.
+        field_share = max(0, remaining // (count * 4) - 1)
+        fields = [
+            f"·{sender[:field_share]}·{subject[:field_share]}"
+            for _, sender, subject in (item.heading for item in self.sources)
+        ]
+        remaining -= sum(map(len, fields))
+        if remaining < 0:
+            return None
+        extra_share = remaining // (count * 2)
+        extras = [_fit_details(item.details, extra_share) for item in self.sources]
+        share = (remaining - sum(map(len, extras))) // count
+        lines = [frame]
         sources: dict[int, tuple[int, Passage]] = {}
-        for rank, (candidate, displayed, header) in enumerate(
-            zip(self.candidates, display, headers, strict=True), 1
+        for number, (prefix, item, field, extra) in enumerate(
+            zip(prefixes, self.sources, fields, extras, strict=True), 1
         ):
-            for position, (_, chunk) in enumerate(candidate):
-                check_cancel()
-                visible = header if position == 0 else _fit_text(chunk.text, share)
-                displayed["sources"][position] += visible
-                number = len(sources) + 1
-                sources[number] = rank, replace(chunk, text=visible)
-                if records:
-                    _record_source(records[rank - 1], number, chunk, visible, position)
-        return frame + json.dumps(payload, ensure_ascii=False), sources
+            check_cancel()
+            chunk = item.chunk
+            visible = chunk.text[:share]
+            displayed = visible.translate(_ONE_LINE)
+            heading = item.heading[0] + field + extra
+            lines.append(f"{prefix}{field}{extra}: {displayed}")
+            sources[number] = item.rank, replace(chunk, text=f"{heading}: \n{visible}")
+            if records:
+                _record_source(records[item.rank - 1], number, chunk, displayed, heading, item.position)
+        return "\n".join(lines), sources
 
 
-def _fit_text(text: str, share: int) -> str:
-    # JSON의 따옴표·역슬래시·제어 문자 이스케이프까지 각 원천 몫에 넣는다.
-    size = bisect_right(range(min(share, len(text)) + 1), share, key=lambda end: _json_chars(text[:end])) - 1
-    return text[:size]
+def _fit_details(details: tuple[str, ...], share: int) -> str:
+    size = share // max(1, len(details)) - 1  # 앞의 구분 점
+    return "".join(f"·{field[:size]}" for field in details if size > field.index(":") + 2)
 
 
 def _grader_input(
@@ -255,52 +266,42 @@ def _grader_input(
     limit: int,
     check_cancel: Callable[[], None],
 ) -> _GraderInput:
-    displayed: list[list[tuple[str, Passage]]] = []
-    number = 0
-    for candidate in candidates:
+    sources: list[_GraderSource] = []
+    seen: set[int] = set()
+    for rank, candidate in enumerate(candidates, 1):
         check_cancel()
         mail_id = candidate.row.mail_id
-        header = mail_header_passage(candidate.row, deps.read.mail_text(mail_id))
-        sources: list[tuple[str, Passage]] = []
-        for chunk in (header, candidate, *candidate.other_chunks[: MAX_CHUNKS - 1]):
+        mail = deps.read.mail_text(mail_id) if mail_id not in seen else None
+        heading, details = mail_source_heading(candidate.row, mail)
+        seen.add(mail_id)
+        for position, chunk in enumerate((candidate, *candidate.other_chunks[: MAX_CHUNKS - 1])):
             check_cancel()
-            number += 1
-            if chunk.owner_kind == "attachment":
-                name = attachment_preview(chunk, deps.read)
-            elif chunk.owner_kind == "image":
-                name = str(file_header(chunk.file_name or "이름 없는 이미지", None)["file"])
-            else:
-                name = ""
-            location = f"메일 {mail_id}" + (f" · {name}" if name else "")
-            sources.append((source_prefix(number, chunk.part, f"{location}: "), chunk))
-        displayed.append(sources)
-    return _GraderInput(query[: max(0, limit // 5)], displayed)
+            sources.append(_GraderSource(rank, chunk, position, heading, details if position == 0 else ()))
+    return _GraderInput(query[: max(0, limit // 5)], sources)
 
 
-def _record_source(record: dict[str, Any], number: int, chunk: Passage, visible: str, position: int) -> None:
+def _record_source(
+    record: dict[str, Any], number: int, chunk: Passage, visible: str, heading: str, position: int
+) -> None:
+    selected_by = "distance" if chunk.distance_rank is not None else "source_order"
     if position == 0:
-        selected_by = "header"
-    elif position == 1:
         selected_by = "match"
-    else:
-        selected_by = "distance" if chunk.distance_rank is not None else "source_order"
-    entry = dict(
-        source=number,
-        owner_kind=chunk.owner_kind,
-        part=chunk.part,
-        attachment_id=chunk.attachment_id,
-        blob_hash=chunk.blob_hash,
-        location=asdict(chunk.location) if chunk.location else None,
-        selected_by=selected_by,
-        distance_rank=chunk.distance_rank,
-        text_chars=len(chunk.text),
-        sent_chars=len(visible),
-        text=visible,
+    record["chunks"].append(
+        dict(
+            source=number,
+            owner_kind=chunk.owner_kind,
+            part=chunk.part,
+            attachment_id=chunk.attachment_id,
+            blob_hash=chunk.blob_hash,
+            location=asdict(chunk.location) if chunk.location else None,
+            selected_by=selected_by,
+            distance_rank=chunk.distance_rank,
+            text_chars=len(chunk.text),
+            sent_chars=len(visible),
+            header=heading,
+            text=visible,
+        )
     )
-    if position == 0:
-        record["header_source"] = entry
-    else:
-        record["chunks"].append(entry)
 
 
 def _source_headers(

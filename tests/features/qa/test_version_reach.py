@@ -76,21 +76,19 @@ def test_read_latest_version_has_note():
 
 
 @pytest.mark.parametrize("digest,family", [("h1", True), ("h3", True), ("h1", False)])
-def test_search_candidate_attachment_header_shows_version(digest, family):
-    deps = versioned({"quotes": [{"source": 2, "quote": BODY}]}, digest=digest, family=family)
+def test_search_attachment_name_is_sent_and_quoted_version_is_reported(digest, family):
+    deps = versioned({"quotes": [{"source": 1, "quote": BODY}]}, digest=digest, family=family)
     deps.search.outcomes = [
         SearchOutcome((Candidate(row(), "attachment", "attachment_text", 7, digest, BODY),), False)
     ]
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
-    sent = json.loads(deps.llm.calls[0][1][0].text.split("\n", 1)[1])
-    source = sent["candidates"][0]["sources"][1]
-    assert f"검토_v{digest[-1]}.pdf" in source
-    assert ("판 " in source) == family
+    (source,) = deps.llm.calls[0][1][0].text.splitlines()[2:]
+    assert source.startswith("[원천 1] (첨부 글) 메일 1·")
+    assert f"·첨부: 검토_v{digest[-1]}.pdf: {BODY}" in source
+    assert ("조회 조건 [" in text) == family
     if family:
-        assert ("최신판은 검토_v3.pdf" in source) if digest == "h1" else ("판 3/3 최신판" in source)
-        assert len(source) <= 165 and "\n" not in source
-        assert "판 " in text and "조회 조건 [" in text
+        assert ("최신판은 검토_v3.pdf" in text) if digest == "h1" else ("판 3/3 최신판" in text)
     assert len(text) <= TOOL_RESULT_CHARS
     assert deps.search.calls[0][1]["limit"] == 8
 
@@ -98,7 +96,7 @@ def test_search_candidate_attachment_header_shows_version(digest, family):
 @pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_version_text_registered_as_query_evidence_and_citable(name):
     responses = (
-        [{"quotes": [{"source": 2, "quote": BODY}]}]
+        [{"quotes": [{"source": 1, "quote": BODY}]}]
         if name == "semantic_search"
         else [
             tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
@@ -151,7 +149,7 @@ def test_version_text_registered_as_query_evidence_and_citable(name):
 
 
 def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
-    deps = versioned({"quotes": [{"source": i, "quote": BODY} for i in range(2, 17, 2)]})
+    deps = versioned({"quotes": [{"source": i, "quote": BODY} for i in range(1, 9)]})
     candidate = Candidate(row(), "attachment", "attachment_text", 7, "h1", BODY)
     deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
     ledger = Ledger()
@@ -159,15 +157,17 @@ def test_repeated_attachment_candidates_share_version_query_and_keep_passages():
     queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
     assert len(queries) == 1
     assert text.count("조회 조건 [") == 1 and BODY in text
-    sent = json.loads(deps.llm.calls[0][1][0].text.split("\n", 1)[1])
-    assert [c["n"] for c in sent["candidates"]] == list(range(1, 9))
-    assert all("판 1/3" in c["sources"][1] for c in sent["candidates"])
+    sources = deps.llm.calls[0][1][0].text.splitlines()[2:]
+    assert [line.split("]", 1)[0] for line in sources] == [f"[원천 {i}" for i in range(1, 9)]
+    assert "·첨부: 검토_v1.pdf" in sources[0]
+    assert all("·첨부:" not in line for line in sources[1:])
+    assert "판 1/3" in text
 
 
 @pytest.mark.parametrize("name", ["body", "read", "semantic_search"])
 def test_hidden_latest_version_never_leaks_through_version_notes(name):
     responses = (
-        [{"quotes": [{"source": 2, "quote": BODY}]}]
+        [{"quotes": [{"source": 1, "quote": BODY}]}]
         if name == "semantic_search"
         else [
             tool("sh", command="cat mails/2026-11/m-000001.a1.md"),
@@ -209,8 +209,9 @@ def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
     ledger.research_used = 2
     Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     message = deps.llm.calls[0][1][0].text
-    assert len(message) + 700 <= 4000
-    sent = json.loads(message.split("\n", 1)[1])
-    assert len(sent["candidates"]) == 8
-    labels = [c["sources"][1].split(": ", 1)[0].split(" · ", 1)[1] for c in sent["candidates"]]
-    assert all(len(label) <= 100 and "\n" not in label for label in labels)
+    assert len(message) + 700 <= deps.llm.input_chars("qa_evidence", body_only=True)
+    sources = message.splitlines()[2:]
+    assert len(sources) == 8
+    first_fields = sources[0].split("·첨부: ", 1)[1].split(": ", 1)[0]
+    assert 0 < len(first_fields) <= 150
+    assert all("·첨부:" not in line for line in sources[1:])

@@ -128,15 +128,15 @@ def _stage_counts(
             for candidate in event["candidates"]:
                 if candidate["rank"] not in gold_ranks:
                     continue
-                sent = [
-                    chunk["text"] for chunk in candidate.get("chunks", [candidate]) if chunk.get("sent_chars")
-                ]
+                chunks = candidate.get("chunks", [candidate])
+                sent = [chunk["text"] for chunk in chunks if chunk.get("sent_chars")]
                 gold_sent_candidates += bool(sent)
                 gold_sent_chunks += len(sent)
+                headings = [chunk["header"] for chunk in chunks if isinstance(chunk.get("header"), str)]
                 header = candidate.get("header_source", {})
                 if header.get("sent_chars"):
-                    sent.append(header["text"])
-                for text in sent:
+                    headings.append(header["text"])
+                for text in (*sent, *headings):
                     normalized = normalize(text)
                     found_terms.update(term for term in terms - found_terms if term in normalized)
             if gold_ranks and first_gold_rank is None:

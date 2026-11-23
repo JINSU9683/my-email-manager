@@ -19,7 +19,7 @@ from ..search.test_thread_index import add_card
 from .fakes import BODY, LOCAL_DISABLED, local_deps, setup, tool
 
 GOOD = {
-    "quotes": [{"source": 2, "quote": "납품은 11월 20일로 확정되었습니다."}],
+    "quotes": [{"source": 1, "quote": "납품은 11월 20일로 확정되었습니다."}],
     "new_query": "",
 }
 EMPTY = {"quotes": [], "new_query": "납품 일정"}
@@ -70,7 +70,7 @@ def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
 
 
 def test_quote_not_in_passage_dropped_and_candidate_irrelevant():
-    bad = {"quotes": [{"source": 2, "quote": "납품은 11월 21일로 확정되었습니다."}]}
+    bad = {"quotes": [{"source": 1, "quote": "납품은 11월 21일로 확정되었습니다."}]}
     deps, ledger = setup(bad, {"quotes": []}), Ledger()
     ledger.research_used = 2
     assert find(deps, ledger).evidence == () and ledger.numbers == frozenset()
@@ -178,14 +178,16 @@ def test_long_passages_fit_grader_context():
     assert len(deps.llm.calls[0][1][0].text) < 4000
 
 
-def test_json_escaping_is_included_in_context_budget():
+def test_multiline_input_fits_context_as_one_line_per_source():
     original = setup().search.outcomes[0].candidates[0]
     outcome = SearchOutcome(tuple(replace(original, text='"\\\n' * 10000) for _ in range(8)), False)
     deps = setup({"quotes": []}, outcomes=[outcome], input_chars=4000)
     ledger = Ledger()
     ledger.research_used = 2
     find(deps, ledger)
-    assert len(deps.llm.calls[0][1][0].text) + 500 <= 4000
+    message = deps.llm.calls[0][1][0].text
+    assert len(message) + 700 <= deps.llm.input_chars("qa_evidence", body_only=True)
+    assert len(message.splitlines()) == 10
 
 
 @pytest.mark.skipif(LOCAL_DISABLED, reason="로컬 LLM 옵트인")
@@ -277,7 +279,7 @@ def test_evidence_history_records_candidate_trimming_quotes_and_search_strategie
     first = Candidate(row(1), "attachment", "attachment_text", 2, "synthetic-hash", BODY * 200)
     rest = tuple(Candidate(row(n), "mail", "mail_body", None, None, BODY) for n in range(2, 10))
     bad_quote = "원문에 없는 합성 인용"
-    grade = {"quotes": [{"source": 2, "quote": bad_quote}], "new_query": "납품 일정"}
+    grade = {"quotes": [{"source": 1, "quote": bad_quote}], "new_query": "납품 일정"}
     deps = setup(
         grade,
         {"quotes": []},
@@ -314,9 +316,9 @@ def test_evidence_history_records_candidate_trimming_quotes_and_search_strategie
     assert [c["rank"] for c in first_round["candidates"]] == list(range(1, 9))
     (chunk,) = first_round["candidates"][0]["chunks"]
     model_input = deps.llm.calls[0][1][0].text
-    prompt_source = json.loads(model_input.split("\n", 1)[1])["candidates"][0]["sources"][1]
+    prompt_source = model_input.splitlines()[2]
     assert prompt_source.endswith(chunk["text"])
-    assert chunk["source"] == 2 and chunk["selected_by"] == "match"
+    assert chunk["source"] == 1 and chunk["selected_by"] == "match"
     assert chunk["part"] == "attachment_text" and chunk["attachment_id"] == 2
     assert 0 < chunk["sent_chars"] < chunk["text_chars"] == len(first.text)
     assert history[1] == dict(
@@ -331,7 +333,7 @@ def test_evidence_history_records_candidate_trimming_quotes_and_search_strategie
         new_query="납품 일정",
     )
     assert history[2]["register"] == dict(
-        source=2,
+        source=1,
         n=1,
         mail_id=1,
         quote=bad_quote,
@@ -419,7 +421,7 @@ def test_up_to_five_quotes_per_source_are_registered():
 
     hit = setup().search.outcomes[0].candidates[0]
     other = Passage(hit.row, "mail", "quote", None, None, BODY)
-    report = [{"source": source, "quote": quote} for source in (2, 3) for quote in quotes]
+    report = [{"source": source, "quote": quote} for source in (1, 2) for quote in quotes]
     deps = setup(
         {"quotes": report},
         {"quotes": [report[5]]},
@@ -431,7 +433,7 @@ def test_up_to_five_quotes_per_source_are_registered():
     assert [ledger.get(n).part for n in result.evidence] == ["mail_body"] * 5 + ["quote"] * 5
     assert [
         r["source"] for e in result.history if (r := e.get("register")) and r["reason"] == "quote_limit"
-    ] == [2, 3, 2]
+    ] == [1, 2, 1]
     feedback = json.loads(deps.llm.calls[-1][1][-1].text)
     assert [item["index"] for item in feedback["rejected"]] == [6, 12]
     assert all("최대 5개" in item["reason"] for item in feedback["rejected"])
@@ -454,10 +456,10 @@ def test_grader_reports_numbered_sources_with_verbatim_table_and_source_rejectio
     deps = setup(
         {
             "quotes": [
-                {"source": 2, "quote": image_text},
-                {"source": 3, "quote": "| 납품일 | 확정 |"},
-                {"source": 4, "quote": image_text},
-                {"source": 5, "quote": "한도를 넘은 조각입니다."},
+                {"source": 1, "quote": image_text},
+                {"source": 2, "quote": "| 납품일 | 확정 |"},
+                {"source": 3, "quote": image_text},
+                {"source": 4, "quote": "한도를 넘은 조각입니다."},
             ],
             "note": "채점 메모",
         },
@@ -471,31 +473,38 @@ def test_grader_reports_numbered_sources_with_verbatim_table_and_source_rejectio
     assert ledger.get(result.evidence[0]).table_header == "| 항목 | 상태 |"
     assert ledger.get(result.evidence[1]).header["file"] == "결재.png"
     message = deps.llm.calls[0][1][0].text
-    sources = json.loads(message.split("\n", 1)[1])["candidates"][0]["sources"]
-    assert sources[0].startswith("[원천 1] (머리글) 메일 1: ")
-    assert sources[1:] == [
-        f"[원천 2] (본문) 메일 1: {BODY}",
-        f"[원천 3] (첨부 글) 메일 1 · 표.pdf: {table}",
-        f"[원천 4] (이미지 글) 메일 1 · 결재.png: {image_text}",
+    banner, question, *sources = message.splitlines()
+    assert banner == evidence.DATA_BANNER
+    assert question == "질문: 납품일?"
+    assert '"n"' not in message and '"candidates"' not in message
+    heading = "메일 1·2026-11-01·담당자 <other@x>·납품 일정 1"
+    assert sources == [
+        f"[원천 1] (본문) {heading}·받는 사람: 나 <me@x>: {BODY}",
+        f"[원천 2] (첨부 글) {heading}: {' '.join(table.splitlines())}",
+        f"[원천 3] (이미지 글) {heading}: {image_text}",
     ]
+    assert "header_source" not in result.history[0]["candidates"][0]
+    assert [chunk["source"] for chunk in result.history[0]["candidates"][0]["chunks"]] == [1, 2, 3]
     assert result.history[1]["note"] == "채점 메모"
     assert [(r["source"], r["reason"]) for e in result.history if (r := e.get("register"))] == [
-        (2, "quote_mismatch"),
+        (1, "quote_mismatch"),
+        (2, None),
         (3, None),
-        (4, None),
-        (5, "unknown_source"),
+        (4, "unknown_source"),
     ]
 
 
-def test_grader_splits_escaped_input_budget_per_chunk():
+def test_grader_splits_input_budget_per_chunk():
     from mailmgr.features.qa.ports import Passage
 
     original = setup().search.outcomes[0].candidates[0]
     text = '"\\\n' * 10000
+    long_header = replace(original.row, subject="합성 제목 " * 100, sender_name="합성 발신자 " * 100)
     hit = replace(
         original,
+        row=long_header,
         text=text,
-        other_chunks=(Passage(original.row, "mail", "quote", None, None, text),) * 2,
+        other_chunks=(Passage(long_header, "mail", "quote", None, None, text),) * 2,
     )
     deps = setup({"quotes": []}, outcomes=[SearchOutcome((hit,) * 8, False)], input_chars=5000)
     ledger = Ledger()
@@ -503,7 +512,11 @@ def test_grader_splits_escaped_input_budget_per_chunk():
     result = find(deps, ledger, history=True)
     sent = [s["sent_chars"] for c in result.history[0]["candidates"] for s in c["chunks"]]
     assert len(sent) == 24 and 0 < min(sent) == max(sent) < len(text)
-    assert len(deps.llm.calls[0][1][0].text) + 700 <= 5000
+    message = deps.llm.calls[0][1][0].text
+    assert len(message) + 700 <= deps.llm.input_chars("qa_evidence", body_only=True)
+    assert [line.split("]", 1)[0] for line in message.splitlines()[2:]] == [
+        f"[원천 {number}" for number in range(1, 25)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -527,7 +540,25 @@ def test_unquoted_attachment_adds_no_version_evidence(reply):
 
 def test_grader_registers_header_with_recipient_and_attachment_name():
     header = "받는 사람: 나 <me@x>"
-    deps = setup({"quotes": [{"source": 1, "quote": header}]}, {"quotes": []})
+    from features.qa.fakes import row
+    from mailmgr.features.qa.ports import Candidate, Passage
+
+    hit = setup().search.outcomes[0].candidates[0]
+    other = Passage(hit.row, "mail", "quote", None, None, "추가 검수 안내입니다.")
+    second = Candidate(row(2), "mail", "mail_body", None, None, "두 번째 합성 메일입니다.")
+    subject = "납품 일정 1"
+    sender = "담당자 <other@x>"
+    attachment = "첨부: 합성 보고서.pdf"
+    deps = setup(
+        {
+            "quotes": [
+                {"source": 1, "quote": header},
+                {"source": 1, "quote": attachment},
+                {"source": 2, "quote": f"2026-11-01·{sender}·{subject}"},
+            ]
+        },
+        outcomes=[SearchOutcome((replace(hit, other_chunks=(other,)), second), False)],
+    )
     mail = deps.read.mails[1]
     deps.read.mails[1] = replace(
         mail, files=(FileRef("pdf", 7, "합성 보고서.pdf", "attachment", True, None),)
@@ -536,35 +567,35 @@ def test_grader_registers_header_with_recipient_and_attachment_name():
 
     result = find(deps, ledger, history=True, explore_fallback=False)
 
-    (number,) = result.evidence
-    assert (ledger.get(number).part, ledger.get(number).text) == ("mail_header", header)
+    assert [(ledger.get(n).part, ledger.get(n).text) for n in result.evidence] == [
+        ("mail_body", header),
+        ("mail_body", attachment),
+        ("quote", f"2026-11-01·{sender}·{subject}"),
+    ]
     assert len(deps.llm.calls) == 1
-    message = deps.llm.calls[0][1][0].text
-    heading, body = json.loads(message.split("\n", 1)[1])["candidates"][0]["sources"]
-    assert heading.startswith("[원천 1] (머리글) 메일 1: ")
-    for field in (
-        "제목: 납품 일정 1",
-        "보낸 사람: 담당자 <other@x>",
-        header,
-        "날짜: 2026-11-01Z",
-        "첨부: 합성 보고서.pdf",
-    ):
-        assert field in heading
-    assert body == f"[원천 2] (본문) 메일 1: {BODY}"
+    first, second, third = deps.llm.calls[0][1][0].text.splitlines()[2:]
+    heading = f"메일 1·2026-11-01·{sender}·{subject}"
+    assert first == f"[원천 1] (본문) {heading}·{header}·{attachment}: {BODY}"
+    assert second == f"[원천 2] (인용부) {heading}: {other.text}"
+    assert third.startswith("[원천 3] (본문) 메일 2·2026-11-02·")
+    assert third.endswith("두 번째 합성 메일입니다.")
 
 
 def test_grader_retries_report_with_same_mail_hint_and_keeps_first_evidence():
     header = "받는 사람: 나 <me@x>"
-    first = dict(quotes=[dict(source=2, quote=BODY), dict(source=2, quote=header)], note="첫 메모")
+    hit = setup().search.outcomes[0].candidates[0]
+    other = replace(hit, part="quote", text="검수는 확정 이후 시작합니다.")
+    first = dict(quotes=[dict(source=1, quote=BODY), dict(source=2, quote=header)], note="첫 메모")
     retry = dict(
         quotes=[
-            dict(source=2, quote=BODY.replace(" ", "")),
+            dict(source=1, quote=BODY.replace(" ", "")),
             dict(source=1, quote=header),
             dict(source=1, quote="없는 합성 문장입니다."),
         ],
         note="",
     )
-    deps, ledger = setup(first, retry), Ledger()
+    deps = setup(first, retry, outcomes=[SearchOutcome((replace(hit, other_chunks=(other,)),), False)])
+    ledger = Ledger()
 
     result = find(deps, ledger, history=True)
 
@@ -575,8 +606,8 @@ def test_grader_retries_report_with_same_mail_hint_and_keeps_first_evidence():
     assert retry_messages[0] == first_messages[0]
     assert retry_messages[1].type == "ai" and json.loads(retry_messages[1].text) == first
     feedback = json.loads(retry_messages[2].text)
-    assert feedback["registered"] == [{"index": 1, "source": 2, "n": 1}]
-    assert "머리글은 원천 1" in feedback["rejected"][0]["reason"]
+    assert feedback["registered"] == [{"index": 1, "source": 1, "n": 1}]
+    assert "본문은 원천 1" in feedback["rejected"][0]["reason"]
     (attempt,) = [event for event in result.history if event.get("report_retry")]
     assert attempt["feedback"] == feedback and attempt["status"] == "done"
     retry_items = [event["register"] for event in result.history if event.get("retry")]
@@ -585,10 +616,10 @@ def test_grader_retries_report_with_same_mail_hint_and_keeps_first_evidence():
 
 
 def test_grader_researches_after_retry_without_evidence():
-    first = dict(quotes=[dict(source=1, quote=BODY)], new_query="기존 새 검색어")
+    first = dict(quotes=[dict(source=1, quote="원문에 없는 문장입니다.")], new_query="기존 새 검색어")
     retry = dict(quotes=[dict(source=9, quote=BODY)], new_query="재보고 검색어")
     outcome = setup().search.outcomes[0]
-    deps = setup(first, retry, dict(quotes=[dict(source=2, quote=BODY)]), outcomes=[outcome] * 2)
+    deps = setup(first, retry, dict(quotes=[dict(source=1, quote=BODY)]), outcomes=[outcome] * 2)
     ledger = Ledger()
 
     result = find(deps, ledger, history=True)
@@ -605,7 +636,7 @@ def test_grader_researches_after_retry_without_evidence():
 
 @pytest.mark.parametrize("with_quote", [True, False])
 def test_semantic_search_delivers_grader_note(with_quote):
-    quotes = [dict(source=2, quote=BODY)] if with_quote else []
+    quotes = [dict(source=1, quote=BODY)] if with_quote else []
     deps, ledger = setup(dict(quotes=quotes, note="합성   검색\n메모")), Ledger()
     ledger.research_used = 2
     executor = Executor(deps, ledger, Budget(), lambda: None)
@@ -620,8 +651,8 @@ def test_semantic_search_delivers_grader_note(with_quote):
 def test_grader_retry_fits_context_and_keeps_report_and_feedback():
     hit = setup().search.outcomes[0].candidates[0]
     hit = replace(hit, text=BODY * 100)
-    first = dict(quotes=[dict(source=2, quote="없는 합성 문장입니다." * 75)])
-    retry = dict(quotes=[dict(source=2, quote=BODY)])
+    first = dict(quotes=[dict(source=1, quote="없는 합성 문장입니다." * 175)])
+    retry = dict(quotes=[dict(source=1, quote=BODY)])
     deps = setup(first, retry, input_chars=4000, outcomes=[SearchOutcome((hit,), False)])
 
     result = find(deps)
@@ -631,6 +662,5 @@ def test_grader_retry_fits_context_and_keeps_report_and_feedback():
     assert sum(len(m.text) for m in retry_messages) <= deps.llm.input_chars("qa_evidence", body_only=True)
     assert json.loads(retry_messages[1].text) == first
     assert json.loads(retry_messages[-1].text)["rejected"]
-    assert json.loads(retry_messages[0].text.split("\n", 1)[1])["candidates"][0]["sources"][1].startswith(
-        "[원천 2] (본문)"
-    )
+    assert retry_messages[0].text.splitlines()[2].startswith("[원천 1] (본문)")
+    assert len(retry_messages[0].text) < len(deps.llm.calls[0][1][0].text)
