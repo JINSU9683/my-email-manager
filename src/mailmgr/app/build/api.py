@@ -637,9 +637,8 @@ def make_router(
         gw, ep = scoped(ep, api_key)
         started = time.perf_counter()
         try:
-            ok, seconds, detail = await asyncio.to_thread(
-                gw.test_endpoint, ep, model, **trials.callbacks(test_id)
-            )
+            # 비동기 시험: 중지를 누르면 진행 중인 요청을 끊고, 모델 하나는 30초를 넘기지 않는다.
+            ok, seconds, detail = await gw.atest_endpoint(ep, model, **trials.callbacks(test_id))
         except Exception as exc:
             ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
         ok, detail = redact(gw, ep, api_key, ok, detail)

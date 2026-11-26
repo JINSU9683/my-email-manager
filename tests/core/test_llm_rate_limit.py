@@ -78,6 +78,10 @@ class Factory:
                     raise value
                 return value
 
+            async def ainvoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                # 연결 시험은 끊을 수 있게 비동기로 부른다.
+                return self.invoke(input)
+
         return Model(messages=iter([]))
 
 

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -85,6 +86,10 @@ def parallel_evaluation_calls() -> Iterator[Thread]:
         yield owner
     finally:
         _evaluation_thread.reset(token)
+
+
+# 연결 시험에서 모델 하나에 주는 시간(초). 큰 모델 하나에 전체 시험이 묶이지 않게 한다.
+CONNECTION_TEST_TIMEOUT = 30.0
 
 
 @dataclass(frozen=True)
@@ -492,7 +497,12 @@ class LlmGateway:
         추론 모델은 출력 토큰 일부를 생각에 쓰므로 한도를 넉넉히 둔다.
         """
         st = StageConfig(
-            stage="connection_test", endpoint=ep.name, model=model, effort=effort, max_tokens=2048
+            stage="connection_test",
+            endpoint=ep.name,
+            model=model,
+            effort=effort,
+            max_tokens=2048,
+            timeout=CONNECTION_TEST_TIMEOUT,
         )
         started = time.perf_counter()
         secret = self.credentials.get(ep.credential_name) if ep.credential_name else None
@@ -519,6 +529,72 @@ class LlmGateway:
         except Exception as exc:  # 연결 시험은 실패 원인을 화면에 보여 준다
             return False, round(time.perf_counter() - started, 2), redact(f"{type(exc).__name__}: {exc}")
         return True, round(time.perf_counter() - started, 2), redact(_text_of(reply))[:200]
+
+    async def atest_endpoint(
+        self,
+        ep: Endpoint,
+        model: str,
+        effort: str | None = None,
+        *,
+        notify: Callable[[float | None], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        timeout: float = CONNECTION_TEST_TIMEOUT,
+    ) -> tuple[bool, float, str]:
+        """test_endpoint와 같은 시험을 끊을 수 있게 한다(초기 구축 설계 "시험 중지와 시간 상한").
+
+        HTTP 연결은 비동기 호출 작업으로 보내고, 중지 신호나 시간 상한이 오면 작업을 취소해 연결을 닫는다.
+        스레드에서 동기 호출을 기다리면 큰 모델이 답할 때까지 중지가 걸리지 않았다. CLI 연결은 프로세스를
+        끝내는 기존 경로(cancelled·timeout)를 쓴다.
+        """
+        if ep.kind in CLI_KINDS:
+            return await asyncio.to_thread(
+                self.test_endpoint, ep, model, effort, notify=notify, cancelled=cancelled
+            )
+        st = StageConfig(
+            stage="connection_test",
+            endpoint=ep.name,
+            model=model,
+            effort=effort,
+            max_tokens=2048,
+            timeout=timeout,
+        )
+        started = time.perf_counter()
+        secret = self.credentials.get(ep.credential_name) if ep.credential_name else None
+
+        def finish(ok: bool, text: str) -> tuple[bool, float, str]:
+            text = text.replace(secret, "[키 제거됨]") if secret else text
+            return ok, round(time.perf_counter() - started, 2), text
+
+        stopped = cancelled or (lambda: False)
+        try:
+            chat = self._model(ep, st)
+            # 요청 한도 자리만 먼저 받는다(대기 중 중지도 여기서 걸린다). 보내기는 아래 비동기 작업이 한다.
+            await asyncio.to_thread(
+                self.rate_limiter.call,
+                self._rate_key(ep),
+                ep.rpm,
+                lambda _: None,
+                notify=notify,
+                cancelled=cancelled,
+            )
+            if stopped():
+                return finish(False, "중지함")
+            task = asyncio.ensure_future(chat.ainvoke([HumanMessage("Reply with the single word: pong")]))
+            deadline = time.perf_counter() + timeout
+            while not task.done():
+                await asyncio.wait({task}, timeout=min(0.1, max(0.0, deadline - time.perf_counter())))
+                if task.done():
+                    break
+                if stopped() or time.perf_counter() >= deadline:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    return finish(False, "중지함" if stopped() else f"시간 초과({timeout:g}초)")
+            reply = task.result()
+        except Exception as exc:  # 연결 시험은 실패 원인을 화면에 보여 준다
+            if stopped():
+                return finish(False, "중지함")
+            return finish(False, f"{type(exc).__name__}: {exc}")
+        return finish(True, _text_of(reply)[:200])
 
     def list_models(
         self,

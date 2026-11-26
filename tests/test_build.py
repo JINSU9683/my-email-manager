@@ -259,7 +259,7 @@ def test_endpoint_keys_never_reflected(tmp_path: Path, monkeypatch: pytest.Monke
     class Gateway:
         credentials = creds
 
-        def test_endpoint(self, *args: object) -> tuple[bool, float, str]:
+        async def atest_endpoint(self, *args: object, **kwargs: object) -> tuple[bool, float, str]:
             return False, 0.1, "provider reflected test-secret-key"
 
     monkeypatch.setattr(api, "gateway", lambda _: Gateway())
@@ -534,7 +534,7 @@ def test_successful_ollama_test_rewarms_query_rewrite(
     class Gateway:
         credentials = creds
 
-        def test_endpoint(self, *args: object) -> tuple[bool, float, str]:
+        async def atest_endpoint(self, *args: object, **kwargs: object) -> tuple[bool, float, str]:
             return next(results), 0.1, "ok"
 
     warmed: list[int] = []
@@ -545,3 +545,50 @@ def test_successful_ollama_test_rewarms_query_rewrite(
         assert warmed == []
         assert client.post("/api/llm/endpoints/ollama/test", json={"model": "m"}).json()["ok"] is True
         assert warmed == [1]
+
+
+def test_stopping_a_trial_returns_the_model_test_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """시험 중지는 진행 중인 모델 요청을 끊고 바로 돌아온다(초기 구축 설계 "시험 중지와 시간 상한")."""
+    import asyncio
+    import threading
+    import time
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    from mailmgr.app.build import api
+    from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+
+    class SlowChat(GenericFakeChatModel):
+        cancelled: bool = False
+
+        async def _agenerate(self, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+            raise AssertionError("끊기지 않았다")
+
+    chat = SlowChat(messages=iter([]))
+    monkeypatch.setattr(
+        api, "gateway", lambda _: LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: chat)
+    )
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        result: dict[str, object] = {}
+
+        def run() -> None:
+            started = time.perf_counter()
+            body = client.post(
+                "/api/llm/endpoints/ollama/test", json={"model": "big", "test_id": "t1"}
+            ).json()
+            result.update(body, took=time.perf_counter() - started)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        time.sleep(0.5)
+        client.delete("/api/llm/tests/t1")
+        worker.join(10)
+        assert result["ok"] is False and result["detail"] == "중지함"
+        assert float(str(result["took"])) < 5 and chat.cancelled
