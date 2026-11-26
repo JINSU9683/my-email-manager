@@ -12,10 +12,22 @@ from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.service import current_state
 
 WINDOW_KEY = "interpretation.window"
+# 해석 단계가 모두 사내·외부 API일 때 동시에 해석할 항목 수(첨부 설계 "외부 API 동시 해석").
+PARALLEL_KEY = "interpretation.parallel"
+DEFAULT_PARALLEL = 8
 
 
 def load_window(config: ConfigStore) -> InterpretationWindow:
     return InterpretationWindow(**config.get(WINDOW_KEY, {}))
+
+
+def load_parallel(config: ConfigStore) -> int:
+    value = config.get(PARALLEL_KEY, DEFAULT_PARALLEL)
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 16
+        else DEFAULT_PARALLEL
+    )
 
 
 def backlog(conn: sqlite3.Connection, config: ConfigStore | None = None) -> dict[str, Any]:

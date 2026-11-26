@@ -3,25 +3,37 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Collection
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cache, partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from mailmgr.core.events import MAIL_INTERPRETED, THREAD_INTERPRETED, publish
-from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, NeedsPreparation, OutsideWork
-from mailmgr.core.llm import LlmGateway
+from mailmgr.core.jobs import (
+    STOP_GRACE_SECONDS,
+    BatchContext,
+    BatchResult,
+    JobInterrupted,
+    NeedsPreparation,
+    OutsideWork,
+)
+from mailmgr.core.llm import LlmGateway, load_stage
 from mailmgr.core.store import BlobStore
 from mailmgr.features.interpretation.domain.rules import summary_rule
 from mailmgr.features.interpretation.domain.thread_card import rule_card
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.okf import InterpretationWriter, ThreadCardWriter
 from mailmgr.features.interpretation.service import (
+    DESCRIPTION_STAGE,
     ELIGIBLE,
+    IMAGE_SUMMARY_STAGE,
     MAIL_STAGE,
+    VISION_STAGE,
     FilesJob,
     MailInput,
     MailsJob,
@@ -44,6 +56,18 @@ from mailmgr.features.interpretation.thread_cards import (
 )
 
 RECENT = "interpretation.recent"
+# 동시 해석은 이 단계가 모두 로컬 Ollama가 아닐 때만 한다(GPU 하나를 나눠 쓰지 않는다).
+PARALLEL_STAGES = (
+    VISION_STAGE,
+    IMAGE_SUMMARY_STAGE,
+    DESCRIPTION_STAGE,
+    THREAD_STAGE,
+    DETAIL_STAGE,
+    MAIL_STAGE,
+)
+LOCAL_ENDPOINT = "ollama"
+# 동시 해석 항목: ("file", (종류, 해시)) · ("card"|"detail", 스레드) · ("mail", 메일)
+ItemKey = tuple[str, object]
 
 
 @dataclass(frozen=True)
@@ -111,20 +135,24 @@ def pending_mails(
         current = state(conn, mid)
         if current not in ELIGIBLE:
             continue
-        value = mail_input(conn, mid, str(current)) if row["input_hash"] else None
-        summary_pending = any(
-            conn.execute(
-                "SELECT 1 FROM image_text t LEFT JOIN image_summary s USING(blob_hash)"
-                " WHERE t.blob_hash=? AND t.status='done' AND s.blob_hash IS NULL",
-                (ref.blob_hash,),
-            ).fetchone()
-            for ref in mail_files(conn, mid, "")
-        )
-        if value is None or row["input_hash"] != value.input_hash or summary_pending:
+        if _mail_pending(conn, mid, str(current), row["input_hash"]):
             result.append(mid)
             if limit is not None and len(result) >= limit:
                 break
     return result
+
+
+def _mail_pending(conn: sqlite3.Connection, mid: int, current: str, saved_hash: str | None) -> bool:
+    value = mail_input(conn, mid, current) if saved_hash else None
+    summary_pending = any(
+        conn.execute(
+            "SELECT 1 FROM image_text t LEFT JOIN image_summary s USING(blob_hash)"
+            " WHERE t.blob_hash=? AND t.status='done' AND s.blob_hash IS NULL",
+            (ref.blob_hash,),
+        ).fetchone()
+        for ref in mail_files(conn, mid, "")
+    )
+    return value is None or saved_hash != value.input_hash or summary_pending
 
 
 class RecentJob:
@@ -146,6 +174,7 @@ class RecentJob:
         batch_size: int = 50,
         stop_grace: float = STOP_GRACE_SECONDS,
         owners: Owners = no_owners,
+        parallel: Callable[[], int] | None = None,
     ) -> None:
         # 파일·메일 해석의 LLM 호출·GPU 자리 대기는 쓰기 트랜잭션 밖에서 한다(OutsideWork).
         self.outside = OutsideWork(stop_grace)
@@ -172,10 +201,30 @@ class RecentJob:
         self.owners = owners
         self._pending: list[ThreadWork] | None = None
         self.batch_size = batch_size
+        # 동시 해석(첨부 설계 "외부 API 동시 해석"): 항목별 밖 계산 결과, 다음 묶음 전에 할 호출,
+        # 이번 작업에서 이미 처리한 항목(실패해도 다시 고르지 않는다).
+        self.parallel = parallel or (lambda: 1)
+        # 동시 해석(첨부 설계 "외부 API 동시 해석"): 항목별 밖 계산 결과, 칸에서 도는 호출, 다음 준비 때
+        # 칸에 넣을 호출, 이번 작업에서 이미 처리한 항목(실패해도 다시 고르지 않는다).
+        self._items: dict[ItemKey, OutsideWork] = {}
+        self._running: dict[ItemKey, Future[None]] = {}
+        self._queue: list[tuple[ItemKey, NeedsPreparation]] = []
+        self._tried: tuple[int, set[ItemKey]] = (-1, set())
+        self._prepared_seconds = 0.0
+        self._pool: ThreadPoolExecutor | None = None
+        self._stopped = threading.Event()
 
     def finish(self) -> None:
         self._pending = None
         self.outside.clear()
+        # 일시정지·실패로 끝날 때 칸에서 도는 호출은 멈춤 신호를 받아 유예 시간 안에 버려진다.
+        self._stopped.set()
+        if self._running:
+            wait(list(self._running.values()))
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+        self._pool, self._stopped = None, threading.Event()
+        self._items, self._running, self._queue, self._tried = {}, {}, [], (-1, set())
 
     def _input(self, conn: sqlite3.Connection, mid: int) -> MailInput | None:
         return mail_input(conn, mid, str(self.mails.mail_state(conn, mid)))
@@ -186,8 +235,237 @@ class RecentJob:
         return self.outside.remember(("window", key), lambda: self.window.contains(self.clock()))
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        lanes = self._lanes()
         with self.outside.attempt():
+            # 칸에서 도는 호출이 남았으면 동시 처리 수를 줄였거나 시간대가 끝났어도 그 항목은 마저 저장한다.
+            if self._running or self._queue or (lanes > 1 and self.window.contains(self.clock())):
+                return self._run_parallel(ctx, cursor, lanes)
             return self._run_batch(ctx, cursor)
+
+    def _lanes(self) -> int:
+        gateway = self.mails.gateway
+        if gateway is None:
+            return 1
+        lanes = max(1, min(16, int(self.parallel())))
+        if lanes > 1 and any(
+            load_stage(gateway.config, stage).endpoint == LOCAL_ENDPOINT for stage in PARALLEL_STAGES
+        ):
+            return 1
+        return lanes
+
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
+        """지난 묶음이 모은 모델 호출을 빈 칸에 넣고, 칸의 호출 하나가 끝날 때까지 기다린다.
+
+        결과는 항목별 OutsideWork에 남아 다음 묶음에서 그 항목이 쓴다. 다른 칸은 그동안 계속 돈다.
+        """
+        queue, self._queue = self._queue, []
+        if not queue and not self._running:
+            return
+        started = self.timer()
+        stop = ctx.stop_requested
+        try:
+            for key, need in queue:
+                if need.thread:
+                    if self._pool is None:
+                        self._pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="interpret")
+                    # 멈춤 확인은 작업 스레드의 DB 연결을 쓰므로 여기서만 부르고 칸에는 신호만 준다.
+                    # 칸이 직접 부르면 SQLite가 거부해 모든 항목이 실패로 기록됐다(2026-11-26 e2e).
+                    self._running[key] = self._pool.submit(need.work, self._stopped.is_set)
+                else:  # GPU 자리 대기·모델 전환 기록은 작업 스레드에서 바로
+                    done: Future[None] = Future()
+                    need.work(stop)
+                    done.set_result(None)
+                    self._running[key] = done
+            futures = list(self._running.values())
+            while not wait(futures, timeout=0.1, return_when=FIRST_COMPLETED).done:
+                if stop():
+                    self._stopped.set()
+                    wait(futures)  # 멈춤 신호를 받은 호출은 유예 시간 안에 끝나거나 버려진다
+                    break
+            for future in futures:
+                if future.done() and isinstance(future.exception(), JobInterrupted):
+                    raise cast(JobInterrupted, future.exception())
+        finally:
+            self._prepared_seconds += self.timer() - started
+
+    def _run_parallel(self, ctx: BatchContext, cursor: Any | None, lanes: int) -> BatchResult:
+        """스레드마다 차례(파일 → 카드·카드 상세 → 메일)를 따로 밟으며 칸이 빌 때마다 항목을 채운다.
+
+        끝난 호출의 항목은 받은 결과로 저장하고, 새 항목은 저장점 안에서 처리해 본다. 모델 호출이 필요하면
+        저장점으로 되돌리고 그 호출을 다음 준비(prepare_batch) 때 빈 칸에 넣는다.
+        """
+        started = self.timer()
+        previous = cursor or {}
+        conn = ctx.conn
+        if self._tried[0] != ctx.job_id:
+            self._tried = (ctx.job_id, set())
+        tried = self._tried[1]
+        after = previous.get("after_thread")
+        if self._pending is None:
+            self._pending = [
+                w
+                for w in pending_work(conn, self.mails.mail_state, self.owners(conn))
+                if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
+            ]
+        owners = self.owners(conn)
+        counts = {"mails": 0, "files": 0, "cards": 0, "details": 0, "empty_details": 0}
+        writer = InterpretationWriter(conn, self.mails.root, self.mails.mail_state)
+        deferred = not self.window.contains(self.clock())
+        visited: set[ItemKey] = set()
+
+        def attempt(key: ItemKey, process: Callable[[], None]) -> None:
+            item = self._items.setdefault(key, OutsideWork(self.outside.grace))
+            item.restart()
+            conn.execute("SAVEPOINT interpret_item")
+            self.files.outside = self.mails.outside = self.cards.outside = item
+            try:
+                process()
+            except NeedsPreparation as need:
+                conn.execute("ROLLBACK TO interpret_item")
+                self._queue.append((key, need))
+            else:
+                tried.add(key)
+                self._items.pop(key, None)
+            finally:
+                conn.execute("RELEASE interpret_item")
+                self.files.outside = self.mails.outside = self.cards.outside = self.outside
+
+        # 앞 스레드가 오래 걸려도 칸이 놀지 않게 대상 메일이 동시 처리 수의 두 배인 스레드까지 함께 다룬다.
+        active: list[ThreadWork] = []
+        size = 0
+        for work in self._pending:
+            if active and size >= 2 * lanes:
+                break
+            active.append(work)
+            size += max(1, len(work.mail_ids))
+        finished_prefix = 0
+        for index, work in enumerate(active):
+            items = self._thread_items(ctx, work, owners, tried, writer, counts)
+            for key, process in items:
+                if key in visited:
+                    continue
+                visited.add(key)
+                future = self._running.get(key)
+                if future is not None:
+                    if not future.done():
+                        continue
+                    del self._running[key]
+                    future.result()  # 멈춤으로 버려진 호출은 prepare_batch가 이미 일시정지시켰다
+                    attempt(key, process)
+                elif not deferred and len(self._running) + len(self._queue) < lanes:
+                    # 끝났지만 아직 저장하지 않은 호출도 칸을 차지한다(그 항목이 다음 호출을 낼 수 있다).
+                    attempt(key, process)
+            if not items and finished_prefix == index:
+                finished_prefix = index + 1
+        # 차례가 바뀌어 더는 고르지 않는 항목의 끝난 호출은 버린다(다음에 그 항목을 고르면 다시 부른다).
+        for key in [k for k, f in self._running.items() if f.done() and k not in visited]:
+            self._running.pop(key).result()
+            self._items.pop(key, None)
+        self.files._switch(conn, None)
+        if finished_prefix:
+            after = (active[finished_prefix - 1].stamp, active[finished_prefix - 1].key)
+            self._pending = self._pending[finished_prefix:]
+        idle = not self._running and not self._queue
+        done = idle and (deferred or not self._pending)
+        remaining = sum(len(w.mail_ids) for w in self._pending)
+        if done:
+            remaining = sum(len(w.mail_ids) for w in pending_work(conn, self.mails.mail_state, owners))
+            self._maintenance(ctx, writer)
+        elapsed = self.timer() - started + self._prepared_seconds
+        self._prepared_seconds = 0.0
+        value = {
+            "processed_mails": previous.get("processed_mails", 0) + counts["mails"],
+            "processed_files": previous.get("processed_files", 0) + counts["files"],
+            "processed_cards": previous.get("processed_cards", 0) + counts["cards"],
+            "processed_card_details": previous.get("processed_card_details", 0) + counts["details"],
+            "empty_card_details": previous.get("empty_card_details", 0) + counts["empty_details"],
+            "elapsed_seconds": previous.get("elapsed_seconds", 0.0) + elapsed,
+            "remaining_mails": remaining,
+            "deferred": deferred,
+            "after_thread": after,
+        }
+        return BatchResult(value, counts["mails"], done, remaining=remaining)
+
+    def _thread_items(
+        self,
+        ctx: BatchContext,
+        work: ThreadWork,
+        owners: Collection[str],
+        tried: set[ItemKey],
+        writer: InterpretationWriter,
+        counts: dict[str, int],
+    ) -> list[tuple[ItemKey, Callable[[], None]]]:
+        """스레드 하나의 지금 차례 남은 항목. 앞 차례가 끝나야 다음 차례를 준다. 비면 그 스레드는 끝났다."""
+        conn = ctx.conn
+        mids = list(work.mail_ids)
+        # 복원 구성원은 남은 메일 수에는 세지 않지만 카드에 넣을 파일 설명은 필요하다.
+        if work.key > 0:
+            mids += [
+                int(row[0])
+                for row in conn.execute(
+                    "SELECT m.id FROM thread_member tm JOIN mail m ON m.id=tm.mail_id"
+                    " WHERE tm.thread_id=? AND m.is_restored=1",
+                    (work.key,),
+                )
+                if self.mails.mail_state(conn, int(row[0])) == "indexed"
+            ]
+        files: list[tuple[ItemKey, Callable[[], None]]] = [
+            (("file", (kind, digest)), partial(self._do_file, ctx, kind, digest, counts))
+            for kind, digest in self.files.pending(conn, 2**31 - 1, mids)
+            if ("file", (kind, digest)) not in tried
+        ]
+        if files:
+            return files
+        if work.key > 0:
+            value = thread_input(conn, work.key, self.mails.mail_state, owners)
+            if value is not None:
+                if is_pending(conn, value):
+                    if ("card", work.key) not in tried:
+                        return [(("card", work.key), partial(self._do_card, ctx, value, counts))]
+                elif (
+                    pending_detail_hash(conn, work.key) == value.input_hash
+                    and ("detail", work.key) not in tried
+                ):
+                    return [(("detail", work.key), partial(self._do_detail, ctx, value, counts))]
+        mails: list[tuple[ItemKey, Callable[[], None]]] = []
+        for mid in work.mail_ids:
+            saved = conn.execute(
+                "SELECT input_hash FROM mail_interpretation WHERE mail_id=?", (mid,)
+            ).fetchone()
+            state = str(self.mails.mail_state(conn, mid))
+            if ("mail", mid) in tried or not _mail_pending(conn, mid, state, saved[0] if saved else None):
+                continue
+            mails.append((("mail", mid), partial(self._do_mail, ctx, mid, writer, counts)))
+        return mails
+
+    def _do_file(self, ctx: BatchContext, kind: str, digest: str, counts: dict[str, int]) -> None:
+        self.files.process_item(ctx, kind, digest)
+        counts["files"] += 1
+
+    def _do_card(self, ctx: BatchContext, value: ThreadInput, counts: dict[str, int]) -> None:
+        self.cards.process_item(ctx, value)
+        ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state).render(value.thread_id)
+        counts["cards"] += 1
+
+    def _do_detail(self, ctx: BatchContext, value: ThreadInput, counts: dict[str, int]) -> None:
+        length = self.cards.process_detail(ctx, value)
+        if length is not None:
+            counts["details"] += 1
+            counts["empty_details"] += length == 0
+
+    def _do_mail(
+        self, ctx: BatchContext, mid: int, writer: InterpretationWriter, counts: dict[str, int]
+    ) -> None:
+        value = self._input(ctx.conn, mid)
+        if value is None:
+            return
+        method, _ = summary_rule(value.body, value.state)
+        if self.mails.gateway is None and (method == "llm" or value.files):
+            return
+        self.mails.process_item(ctx, value)
+        writer.render(mid)
+        publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
+        counts["mails"] += 1
 
     def _run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         started = self.timer()

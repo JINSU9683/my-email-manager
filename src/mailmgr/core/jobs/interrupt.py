@@ -107,9 +107,11 @@ class NeedsPreparation(BaseException):
     work는 작업 스레드에서 멈춤 확인 함수를 받아 실행한다. 기능별 Exception 격리를 지나도록 BaseException이다.
     """
 
-    def __init__(self, work: Callable[[Callable[[], bool]], None]) -> None:
+    def __init__(self, work: Callable[[Callable[[], bool]], None], *, thread: bool = True) -> None:
         super().__init__()
         self.work = work
+        # False면 GPU 자리 대기처럼 작업 스레드에서 해야 하는 계산이다(동시 해석도 차례로 한다).
+        self.thread = thread
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,10 @@ class OutsideWork:
     def clear(self) -> None:
         self._results, self._used, self.seconds = {}, {}, 0.0
 
+    def restart(self) -> None:
+        """받아 둔 결과는 두고 처음부터 다시 쓴다. 항목 하나를 묶음 여러 번에 걸쳐 처리할 때 쓴다."""
+        self._used = {}
+
     def remember[T](self, key: Hashable, compute: Callable[[], T]) -> T:
         """가벼운 판단(시간대 확인 등)을 처음 시도 때 정하고 다시 돌 때도 같은 값을 쓴다.
 
@@ -187,4 +193,4 @@ class OutsideWork:
                 self.seconds += monotonic() - started
             results.append(value)
 
-        raise NeedsPreparation(work)
+        raise NeedsPreparation(work, thread=thread)

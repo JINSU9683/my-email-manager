@@ -77,6 +77,31 @@ function InterpretationWindowPanel() {
   </section>
 }
 
+// 해석 단계가 모두 사내·외부 API일 때 동시에 해석할 항목 수(첨부 설계 "외부 API 동시 해석").
+function InterpretationParallelPanel() {
+  const { data, error, refresh } = useRemote<{ parallel: number }>('/settings/interpretation-parallel')
+  const [input, setInput] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState('')
+  const value = input ?? (data ? String(data.parallel) : '')
+  const number = Number(value)
+  const valid = Number.isInteger(number) && number >= 1 && number <= 16
+  const save = async () => {
+    setPending(true); setMessage('')
+    try {
+      await request('/settings/interpretation-parallel', { parallel: number })
+      await refresh(); setInput(null); setMessage('동시 처리 수를 저장했습니다. 진행 중인 해석도 다음 묶음부터 씁니다.')
+    } catch (e) { setMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <section className="card setup-form"><h3>외부 API 해석 동시 처리 수</h3>
+    <p>해석 단계(이미지·첨부·스레드 카드·메일 해석)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 해석합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p>
+    <label>동시 처리 수(1~16)<input type="number" min={1} max={16} step={1} value={value} disabled={pending || !data} onChange={(e) => setInput(e.target.value)} /></label>
+    <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>동시 처리 수 저장</button></div>
+    {(message || error) && <p role="status">{message || error}</p>}
+  </section>
+}
+
 type ScheduledTask = { kind: string; name: string; registered: boolean; next_run: string | null; last_run: string | null; last_result: string | null; detail?: string }
 const TASK_DESCRIPTION: Record<string, string> = { hourly: '1시간마다 · 실행 중인 Outlook에서 새 메일 수집', nightly: '매일 02:00 · 메일 동기화와 이미지·첨부·메일 해석', morning: '매일 아침 · 판단 요청·자동 제외 수와 동기화 실패 알림' }
 
@@ -338,7 +363,7 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><BuildProgress key={buildRevision} /><MailboxSettings /><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</>
+  return <><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><BuildProgress key={buildRevision} /><MailboxSettings /><OfficeSettings /><SearchQuality /><details className="card"><summary>고급</summary><GpuSettings /><InterpretationWindowPanel /><InterpretationParallelPanel /><SchedulePanel manage /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</>
 }
 
 function GpuSettings() {

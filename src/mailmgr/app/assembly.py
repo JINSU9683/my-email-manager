@@ -12,7 +12,7 @@ from weakref import WeakKeyDictionary
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import export_legacy
 from mailmgr.app.gpu import remember_ollama
-from mailmgr.app.interpretation import load_window
+from mailmgr.app.interpretation import load_parallel, load_window
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
@@ -324,6 +324,7 @@ def handlers(
             acquire_model=acquire_ollama,
             batch_size=1,
             owners=lambda conn: owner_identity(conn, store.config).addresses,
+            parallel=lambda: load_parallel(store.config),
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",

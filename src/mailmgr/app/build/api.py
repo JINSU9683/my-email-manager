@@ -28,7 +28,7 @@ from mailmgr.app.build.worker import PIPELINE, WAVE_SIZES, BuildWorker, enqueue
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
-from mailmgr.app.interpretation import WINDOW_KEY, backlog, load_window
+from mailmgr.app.interpretation import PARALLEL_KEY, WINDOW_KEY, backlog, load_parallel, load_window
 from mailmgr.app.llm_trials import Trials
 from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.jobs.wait import rate_waits
@@ -207,6 +207,10 @@ class ScheduleIn(BaseModel):
 
 class FallbackIn(BaseModel):
     enabled: bool
+
+
+class ParallelIn(BaseModel):
+    parallel: int = Field(ge=1, le=16, strict=True)
 
 
 class WindowIn(BaseModel):
@@ -806,6 +810,16 @@ def make_router(
     async def save_interpretation_window(body: WindowIn) -> dict[str, str]:
         get_store().config.set(WINDOW_KEY, body.model_dump())
         return body.model_dump()
+
+    @r.get("/settings/interpretation-parallel")
+    async def interpretation_parallel() -> dict[str, int]:
+        return {"parallel": load_parallel(get_store().config)}
+
+    @r.post("/settings/interpretation-parallel")
+    async def save_interpretation_parallel(body: ParallelIn) -> dict[str, int]:
+        # 해석 작업은 묶음마다 이 값을 읽으므로 진행 중인 해석도 다음 묶음부터 쓴다.
+        get_store().config.set(PARALLEL_KEY, body.parallel)
+        return {"parallel": body.parallel}
 
     @r.post("/sources/{source_id}/fallback")
     async def fallback_source(source_id: int, body: FallbackIn) -> dict[str, str]:
