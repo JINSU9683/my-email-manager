@@ -816,3 +816,55 @@ def test_local_model_card_ignores_instruction_in_mail(env: Env) -> None:
         )
     finally:
         release_model(env.c, tc.THREAD_STAGE, env.store.config)
+
+
+def test_parallel_cards_of_many_mail_threads_fill_every_lane(env: Env) -> None:
+    """카드 차례의 스레드는 메일이 많아도 호출이 1건이다. 메일 수가 아니라 칸이 찰 때까지 스레드를 들인다.
+
+    처음 규칙(대상 메일 합계가 동시 처리 수의 두 배까지)은 5통짜리 스레드 두 개만 다뤄 칸 4개 중 2개만 일했다.
+    """
+    import threading
+    import time
+
+    from mailmgr.features.interpretation.recent import RECENT
+
+    from .test_recent_parallel import use_endpoint
+
+    use_endpoint("company")
+    for mid in range(1, 31):  # 5통짜리 스레드 6개
+        env.add(mid, (mid - 1) // 5 + 1)
+    active: dict[str, int] = {}
+    peak: dict[str, int] = {}
+    guard = threading.Lock()
+
+    def models(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                with guard:
+                    active[st.stage] = active.get(st.stage, 0) + 1
+                    peak[st.stage] = max(peak.get(st.stage, 0), active[st.stage])
+                try:
+                    time.sleep(0.1)
+                    text = str(input[-1].content)
+                    if st.stage == tc.THREAD_STAGE:
+                        numbers = [int(n) for n in re.findall(r"(?m)^\[(\d+)\]", text)]
+                        lines = [{"n": n, "line": f"메일 {n}", "role": "report"} for n in numbers]
+                        return AIMessage(json.dumps({"summary": "요약", "state": "resolved", "mails": lines}))
+                    if st.stage == DETAIL_STAGE:
+                        return AIMessage("시험 조건을 검토했다.")
+                    files = json.loads(text)["files"]
+                    relations = [{"id": f["id"], "relation": "관계"} for f in files]
+                    return AIMessage(json.dumps({"summary": "메일 요약", "relations": relations}))
+                finally:
+                    with guard:
+                        active[st.stage] -= 1
+
+        return Model(messages=iter([]))
+
+    env.gateway.chat_factory = models
+    runner = recent_runner(env, batch_size=1, parallel=lambda: 4)
+    jid = runner.submit(RECENT)
+    state = runner.run(jid)
+    assert state == JobState.DONE, env.c.execute("SELECT error FROM job WHERE id=?", (jid,)).fetchone()[0]
+    assert env.c.execute("SELECT COUNT(*) FROM thread_card WHERE status='done'").fetchone()[0] == 6
+    assert peak[tc.THREAD_STAGE] == 4, peak

@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from statistics import median
@@ -28,14 +29,19 @@ from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
 from mailmgr.features.qa.runner import error_code, tokens_of
 from mailmgr.features.qa.summary_scoring import (
+    ANSWER_KINDS,
+    SUMMARY_KINDS,
     SUMMARY_TYPES,
+    ForbiddenPoint,
     SummaryJudgement,
+    SummaryPoint,
     SummaryRequest,
     SummarySpec,
     SummaryUnit,
     content_lines,
     keyword_lines,
     load_summary_spec,
+    parse_forbidden,
     split_units,
     summary_metrics,
 )
@@ -210,6 +216,10 @@ class QuestionTurn:
     answer_mail_ids: tuple[int, ...] = ()
     must_contain: tuple[str, ...] | None = None
     answer: object = None
+    answer_kind: str | None = None
+    forbidden: tuple[ForbiddenPoint, ...] = ()
+    """사실 문항의 금지 값. 요점·목록·표 문항의 금지 항목은 `summary`에 있다."""
+    summary: SummarySpec | None = None
 
 
 @dataclass(frozen=True)
@@ -218,35 +228,129 @@ class Question:
     type: str
     turns: tuple[QuestionTurn, ...]
     summary: SummarySpec | None = None
+    needs: tuple[str, ...] = ()
+
+    @property
+    def per_turn(self) -> bool:
+        """v1.2 이어 묻기: 턴마다 채점하고 모두 맞아야 맞음. v1의 2턴 대화는 마지막 턴만 본다."""
+        return len(self.turns) > 1 and all(turn.answer_kind for turn in self.turns)
 
 
-def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
-    """배포본의 합성 ID는 옆 messages.jsonl의 Message-ID를 거쳐 현재 DB 번호로 푼다."""
+def _read_json_lines(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _people(folder: Path) -> dict[str, str]:
+    """`people.json`의 인물 id → 동명이인을 가릴 수 있는 한 줄(이름·표시 이름·부서·주소)."""
+    path = folder / "people.json"
+    if not path.exists():
+        return {}
+    lines = {}
+    for person in json.loads(path.read_text(encoding="utf-8"))["people"]:
+        parts = [
+            "·".join(person.get("names", ())),
+            "·".join(person.get("display_names", ())),
+            person.get("dept") or "",
+            "·".join(person.get("addresses", ())),
+        ]
+        lines[person["id"]] = " / ".join(part for part in parts if part)
+    return lines
+
+
+def load_qa_file(path: Path, conn: sqlite3.Connection, *, at: str = "final") -> list[Question]:
+    """배포본의 합성 ID는 옆 messages.jsonl의 Message-ID를 거쳐 현재 DB 번호로 푼다.
+
+    `at`은 시점 짝 문항에서 읽을 쪽(`base`·`final`)이다.
+    """
     current = ""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        messages_path = path.parent / "messages.jsonl"
-        messages = (
-            [
-                json.loads(line)
-                for line in messages_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            if messages_path.exists()
-            else []
-        )
-        message_ids = {m["id"]: m["internet_message_id"].strip().casefold() for m in messages}
+        messages = {m["id"]: m for m in _read_json_lines(path.parent / "messages.jsonl")}
+        message_ids = {key: m["internet_message_id"].strip().casefold() for key, m in messages.items()}
         stored = {
             (r[1] or "").strip().casefold(): int(r[0])
             for r in conn.execute("SELECT id,internet_message_id FROM mail ORDER BY is_restored DESC,id DESC")
             if r[1]
         }
+        people = _people(path.parent)
 
         def resolve_mail(message_id: str) -> int:
             try:
                 return stored[message_ids.get(message_id, message_id).strip().casefold()]
             except KeyError:
                 raise _QaFileError(f"{current}: 근거 메일 {message_id}을(를) 메일함에서 찾지 못함") from None
+
+        def mail_line(message_id: str) -> str:
+            mail = messages[message_id]
+            sender = (mail.get("from") or {}).get("name", "")
+            date = str(mail.get("sent_at", ""))[:10]
+            return f"제목 {mail.get('subject', '')} · 보낸 사람 {sender} · 날짜 {date}"
+
+        def list_spec(raw: dict[str, Any], kind: str) -> SummarySpec:
+            """목록 문항: 정답 하나가 요점 하나, 넣으면 틀린 메일·사람이 금지 항목이다."""
+            forbidden = list(parse_forbidden(raw.get("forbidden", [])))
+            if kind == "mail_list":
+                points = [
+                    SummaryPoint(
+                        f"이 메일을 답에 담음: {mail_line(entry['message_id'])}",
+                        True,
+                        (),
+                        (resolve_mail(entry["message_id"]),),
+                    )
+                    for entry in raw["expected_mails"]
+                ]
+                forbidden += [
+                    ForbiddenPoint(f"이 메일을 조건에 맞다고 담음: {mail_line(mid)}", "out_of_scope")
+                    for mid in raw.get("forbidden_mails", [])
+                ]
+            else:
+                points = [
+                    SummaryPoint(f"이 사람을 답으로 듦: {people[pid]}", True, (), ())
+                    for pid in raw["expected_people"]
+                ]
+                forbidden += [
+                    ForbiddenPoint(f"이 사람을 답으로 듦: {people[pid]}", "wrong_person")
+                    for pid in raw.get("forbidden_people", [])
+                ]
+            if not points:
+                raise ValueError
+            return SummarySpec(tuple(points), tuple(forbidden), kind)
+
+        def load_turn(raw: dict[str, Any], qtype: str) -> QuestionTurn:
+            question = raw["question"]
+            must = raw.get("must_contain")
+            if not isinstance(question, str) or not 1 <= len(question.strip()) <= 2000:
+                raise ValueError
+            if must is not None and (
+                not isinstance(must, list)
+                or not all(type(s) in (str, int, float) and str(s).strip() for s in must)
+            ):
+                raise ValueError
+            kind = raw.get("answer_kind")
+            if kind is not None and kind not in ANSWER_KINDS:
+                raise ValueError
+            summary = None
+            if kind in ("mail_list", "people_list"):
+                summary = list_spec(raw, kind)
+            elif kind in SUMMARY_KINDS:
+                summary = load_summary_spec(raw, resolve_mail, kind)
+            elif kind is None and qtype in SUMMARY_TYPES:
+                summary = load_summary_spec({**raw, "type": qtype}, resolve_mail)
+            answers = [resolve_mail(e["message_id"]) for e in raw.get("evidence", [])]
+            # 시점 짝 문항은 그 시점에 "확인 못 함"이 정답이면 근거가 없고 정답 글자로 채점한다.
+            if not answers and qtype not in NO_EVIDENCE_TYPES and not (qtype == "timepoint" and must):
+                raise ValueError
+            return QuestionTurn(
+                question,
+                tuple(dict.fromkeys(answers)),
+                tuple(str(s) for s in must) if must and summary is None else None,
+                raw.get("answer"),
+                kind,
+                parse_forbidden(raw.get("forbidden", [])) if kind == "fact" else (),
+                summary,
+            )
 
         if not isinstance(payload, list):
             raise ValueError
@@ -258,39 +362,54 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
             if not isinstance(qid, str) or not qid or qid in seen or not isinstance(kind, str) or not kind:
                 raise ValueError
             seen.add(qid)
-            raw_turns = value["turns"] if kind == "followup" else [value]
-            if not isinstance(raw_turns, list) or len(raw_turns) != (2 if kind == "followup" else 1):
+            if kind == "timepoint":
+                raw_turns = [{**value["at"][at], "question": value["question"]}]
+            elif kind == "followup":
+                raw_turns = value["turns"]
+            else:
+                raw_turns = [value]
+            if not isinstance(raw_turns, list) or not raw_turns:
                 raise ValueError
-            summary = load_summary_spec(value, resolve_mail) if kind in SUMMARY_TYPES else None
-            turns = []
-            for raw in raw_turns:
-                question = raw["question"]
-                must = raw.get("must_contain")
-                if not isinstance(question, str) or not 1 <= len(question.strip()) <= 2000:
-                    raise ValueError
-                if must is not None and (
-                    not isinstance(must, list)
-                    or not all(type(s) in (str, int, float) and str(s).strip() for s in must)
-                ):
-                    raise ValueError
-                answers = [resolve_mail(e["message_id"]) for e in raw.get("evidence", [])]
-                if not answers and kind not in NO_EVIDENCE_TYPES:
-                    raise ValueError
-                turns.append(
-                    QuestionTurn(
-                        question,
-                        tuple(dict.fromkeys(answers)),
-                        tuple(str(s) for s in must) if must and summary is None else None,
-                        raw.get("answer"),
-                    )
-                )
-            questions.append(Question(qid, kind, tuple(turns), summary))
+            v1_followup = kind == "followup" and not all("answer_kind" in raw for raw in raw_turns)
+            if v1_followup and len(raw_turns) != 2:
+                raise ValueError
+            turns = tuple(load_turn(raw, kind) for raw in raw_turns)
+            questions.append(Question(qid, kind, turns, turns[-1].summary, tuple(value.get("needs", ()))))
         return questions
     except _QaFileError as exc:
         raise QaFileError(f"평가 문항 파일과 근거 메일을 확인하세요 ({exc})") from None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         where = f" ({current} 형식 오류)" if current else ""
         raise QaFileError(f"평가 문항 파일과 근거 메일을 확인하세요{where}") from None
+
+
+def reference_now(qa_files: Sequence[Path], *, at: str = "final") -> datetime | None:
+    """문항이 "오늘"로 삼는 시각. 시점 짝 문항의 해당 쪽 값, 없으면 옆 `manifest.json`의 값.
+
+    파일마다 다르면 거부한다. 어디에도 없으면 `None`(PC 시각).
+    """
+    found: set[str] = set()
+    for path in qa_files:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            sides = {
+                value["at"][at]["reference_now"]
+                for value in payload
+                if isinstance(value, dict) and "reference_now" in value.get("at", {}).get(at, {})
+            }
+            manifest = path.parent / "manifest.json"
+            if sides:
+                found |= sides
+            elif manifest.exists():
+                value = json.loads(manifest.read_text(encoding="utf-8")).get("reference_now")
+                if value:
+                    found.add(value)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise QaFileError("평가 문항 파일의 기준 시각을 읽지 못했습니다") from None
+    if len(found) > 1:
+        values = ", ".join(sorted(found))
+        raise QaFileError(f"문항 파일마다 기준 시각이 다릅니다({values}). --today를 지정하세요")
+    return datetime.fromisoformat(found.pop()) if found else None
 
 
 class _QaFileError(Exception):
@@ -302,10 +421,14 @@ class QaFileError(ValueError):
 
 
 def load_questions(
-    conn: sqlite3.Connection, qa_files: Sequence[Path] = (), followups: Path | None = None
+    conn: sqlite3.Connection,
+    qa_files: Sequence[Path] = (),
+    followups: Path | None = None,
+    *,
+    at: str = "final",
 ) -> list[Question]:
     questions = (
-        [q for path in qa_files for q in load_qa_file(path, conn)]
+        [q for path in qa_files for q in load_qa_file(path, conn, at=at)]
         if qa_files
         else [
             Question(
@@ -317,7 +440,7 @@ def load_questions(
         ]
     )
     if followups:
-        questions.extend(load_qa_file(followups, conn))
+        questions.extend(load_qa_file(followups, conn, at=at))
     if not questions or len({q.id for q in questions}) != len(questions):
         raise ValueError("평가 문항이 비었거나 번호가 중복됩니다")
     return questions
@@ -408,7 +531,8 @@ def _report_units(row: Mapping[str, Any]) -> list[SummaryUnit]:
                 or not all(type(mid) is int for mid in unit["mail_ids"])
             ):
                 raise ValueError("invalid_summary_units")
-            restored.append(SummaryUnit(n, unit["text"], tuple(unit["mail_ids"])))
+            direct = tuple(unit.get("direct_ids", ()))
+            restored.append(SummaryUnit(n, unit["text"], tuple(unit["mail_ids"]), direct))
         return restored
     # 요약 채점 도입 전 보고서는 답변 턴의 인용에서 단위를 복원한다.
     if not row.get("turns"):
@@ -419,6 +543,15 @@ def _report_units(row: Mapping[str, Any]) -> list[SummaryUnit]:
         for c in turn.get("citations", ())
     ]
     return split_units(turn.get("answer_md", ""), citations)
+
+
+def _graded_units(spec: SummarySpec | None, row: Mapping[str, Any]) -> list[SummaryUnit]:
+    """채점할 사실 단위. 표 문항은 "확인 못 함" 목록도 단위로 붙인다."""
+    units = _report_units(row)
+    if spec is not None and spec.mode == "table" and "summary_units" not in row and row.get("turns"):
+        for entry in row["turns"][-1].get("not_found", ()):
+            units.append(SummaryUnit(len(units) + 1, f"확인 못 함: {entry}", ()))
+    return units
 
 
 def _score_summary(
@@ -473,6 +606,93 @@ def _score_summary(
     ]
 
 
+def _check_forbidden(q: Question, row: dict[str, Any], run: _Fallback) -> None:
+    """사실 문항의 금지 값을 지금 사실로 단정했는지 따로 판정한다. 단정하면 틀림이다."""
+    score, turn = row["score"], q.turns[-1]
+    units = _report_units(row)
+    if score.get("failed") or not units:
+        return
+    try:
+        verdict, attribution = run.summary(SummaryRequest(turn.question, {}, turn.forbidden, tuple(units)))
+    except Exception:
+        score["judge_failed"] = True
+        if turn.must_contain:
+            score["judged_correct"] = None
+        return
+    score["forbidden_asserted"] = sum(verdict.forbidden.values())
+    if score["forbidden_asserted"] and score["judged_correct"]:
+        score["judged_correct"] = False
+    if "judge_by" not in score:
+        attribution.record(score)
+
+
+def _grade(q: Question, row: dict[str, Any], run: _Fallback | None) -> None:
+    """답 하나(`row["turns"][-1]`)를 그 문항의 답 모양으로 채점해 `row["score"]`에 쓴다."""
+    score = row["score"]
+    if q.summary is not None:
+        _score_summary(q, q.summary, row, _graded_units(q.summary, row), run)
+        return
+    answer = row["turns"][-1]["answer_md"] if row.get("turns") else ""
+    score["judged_correct"], score["judge_failed"], attribution = _judged(
+        q, answer, score["answer_correct"], run.fact if run else None
+    )
+    score.pop("judge_by", None)
+    score.pop("judge_endpoint", None)
+    if attribution is not None:
+        attribution.record(score)
+    score.pop("judge_pending", None)
+    if q.turns[-1].forbidden and run is not None:
+        _check_forbidden(q, row, run)
+
+
+def _grade_turns(q: Question, row: dict[str, Any], run: _Fallback | None) -> None:
+    """턴마다 채점한다. 모두 맞으면 맞음, 하나라도 틀리면 틀림, 그 밖은 판정 없음이다."""
+    score = row["score"]
+    results: list[dict[str, Any]] = []
+    for turn, payload in zip(q.turns, row["turns"], strict=False):
+        sub = Question(q.id, q.type, (turn,), turn.summary)
+        part: dict[str, Any] = {"turns": [payload], "score": _answer_score(sub, payload)}
+        _grade(sub, part, run)
+        verdict = part["score"]
+        results.append(dict(verdict, correct=question_correct(verdict)))
+    correct = [r["correct"] for r in results] + [None] * (len(q.turns) - len(results))
+    score["judged_correct"] = (
+        False if False in correct or score.get("failed") else None if None in correct else True
+    )
+    score["judge_failed"] = any(r.get("judge_failed") for r in results)
+    score["turns_graded"] = True
+    score.pop("judge_pending", None)
+    row["turn_scores"] = results
+
+
+def _expects_unknown(q: Question) -> bool:
+    return not q.turns[-1].answer_mail_ids and q.type != "timepoint"
+
+
+def _answer_score(q: Question, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """답 글·인용·결과 종류만으로 정해지는 점수."""
+    expected = q.turns[-1]
+    cited: set[int] = set()
+    for c in payload.get("citations", ()):
+        if c["kind"] == "mail" and c.get("mail_id") is not None:
+            cited.add(c["mail_id"])
+        elif c["kind"] == "query":
+            cited.update(c.get("mail_ids", ()))
+    unknown = payload.get("outcome") == "unknown"
+    answer = payload.get("answer_md", "")
+    return dict(
+        citation_correct=bool(set(expected.answer_mail_ids) & cited) if expected.answer_mail_ids else None,
+        unknown=unknown,
+        answer_correct=all(normalize(s) in normalize(answer) for s in expected.must_contain)
+        if expected.must_contain
+        else None,
+        unknown_correct=unknown if _expects_unknown(q) else None,
+        judged_correct=None,
+        judge_failed=False,
+        failed=False,
+    )
+
+
 def _token_score(tokens: TokenUsage) -> dict[str, int]:
     return dict(
         input_tokens=tokens.input, cached_input_tokens=tokens.cached_input, output_tokens=tokens.output
@@ -481,31 +701,24 @@ def _token_score(tokens: TokenUsage) -> dict[str, int]:
 
 def _score(
     q: Question,
-    result: RunResult,
+    payload: Mapping[str, Any],
     seconds: float,
     calls: int,
     unsourced: int,
     research: int,
     tokens: TokenUsage,
 ) -> dict[str, Any]:
-    answer = result.answer
-    cited = {c.mail_id for c in answer.citations if c.kind == "mail" and c.mail_id is not None}
-    for c in answer.citations:
-        if c.kind == "query":
-            cited.update(c.mail_ids)
-    expected = q.turns[-1]
+    score = _answer_score(q, payload)
+    del score["judged_correct"], score["judge_failed"]
+    if q.per_turn:
+        # 턴마다 채점하므로 마지막 턴의 문자열 일치·모름 지표는 문항 점수로 쓰지 않는다.
+        score.update(answer_correct=None, unknown_correct=None)
     return dict(
-        citation_correct=bool(set(expected.answer_mail_ids) & cited) if expected.answer_mail_ids else None,
-        unknown=answer.outcome == "unknown",
-        answer_correct=all(normalize(s) in normalize(answer.answer_md) for s in expected.must_contain)
-        if expected.must_contain
-        else None,
-        unknown_correct=answer.outcome == "unknown" if not expected.answer_mail_ids else None,
+        score,
         seconds=seconds,
         calls=calls,
         unsourced_units=unsourced,
         research_over_two=int(research > 2),
-        failed=False,
         **_token_score(tokens),
     )
 
@@ -521,7 +734,7 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         s
         for s in scores
         if "summary_passed" not in s
-        and s.get("answer_correct") is not None
+        and (s.get("answer_correct") is not None or s.get("turns_graded"))
         and s.get("unknown_correct") is None
     ]
     return dict(
@@ -536,6 +749,7 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         unscored=sum(
             "summary_passed" not in s
             and not s.get("failed")
+            and not s.get("turns_graded")
             and s.get("answer_correct") is None
             and s.get("unknown_correct") is None
             for s in scores
@@ -610,22 +824,29 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 )
                 is True
             )
-            if score["type"] in SUMMARY_TYPES:
+            if "summary_passed" in score:
                 counts["summary_passed"] = counts.get("summary_passed", 0) + int(
                     score.get("summary_passed") is True
                 )
     by_type = {}
     for kind in sorted({q["type"] for q in per_question.values()}):
-        summary = kind in SUMMARY_TYPES
         groups = [{qid: s for qid, s in run.items() if s["type"] == kind} for run in outcomes]
+        summary_ids = {qid for group in groups for qid, s in group.items() if "summary_passed" in s}
+        summary = bool(summary_ids)
+        mixed = summary and summary_ids != {qid for group in groups for qid in group}
         unknown_ids = {
             qid for group in groups for qid, s in group.items() if s.get("unknown_correct") is not None
         }
         judged_ids = (
-            set()
-            if summary
-            else {qid for group in groups for qid, s in group.items() if s["answer"] is not None}
-        ) - unknown_ids
+            {
+                qid
+                for group in groups
+                for qid, s in group.items()
+                if s["answer"] is not None or s.get("turns_graded")
+            }
+            - summary_ids
+            - unknown_ids
+        )
         by_type[kind] = {
             "count": sum(q["type"] == kind for q in per_question.values()),
             "judged_questions": len(judged_ids),
@@ -638,14 +859,14 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             by_type[kind]["summary_passed"] = stats(
                 [sum(s.get("summary_passed") is True for s in group.values()) for group in groups]
             )
-        else:
+        if mixed or not summary:
             by_type[kind]["judged_correct"] = stats(
                 [
                     sum(qid in judged_ids and s["judged"] is True for qid, s in group.items())
                     for group in groups
                 ]
             )
-    if any(kind in SUMMARY_TYPES for kind in by_type):
+    if any("summary_passed" in values for values in by_type.values()):
         summary_runs = [r for r in results if r.get("summary_questions")]
         summary_totals = dict(
             summary_passed=stats([r["summary_passed"] for r in summary_runs]),
@@ -798,6 +1019,10 @@ def answer_all(
 
     def prepare_report(q: Question, row: dict[str, Any]) -> None:
         row["questions"] = [turn.question for turn in q.turns]
+        if q.turns[-1].answer_kind:
+            row["answer_kind"] = q.turns[-1].answer_kind
+        if q.needs:
+            row["needs"] = list(q.needs)
         # 다시 채점이 문항 파일 없이 정답 핵심 문자열을 읽는다.
         if q.turns[-1].must_contain:
             row["must_contain"] = list(q.turns[-1].must_contain)
@@ -966,7 +1191,7 @@ def _answer_question(
             research = max(research, result.research_count)
             # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
             answer_md = result.answer.answer_md
-            if q.summary is not None:
+            if q.turns[index].summary is not None or q.summary is not None:
                 answer_md = "\n".join(content_lines(answer_md))
             markdown = re.sub(r"\[(\d+)\]\(#cite-\d+(?:-\d+)?\)", r"[\1]", answer_md)
             unsourced += len(
@@ -986,7 +1211,7 @@ def _answer_question(
             history.append(dict(payload, status="done", seq=index + 1))
         if stopped():
             return None
-        score = _score(q, result, monotonic() - began, calls, unsourced, research, tokens)
+        score = _score(q, turns[-1], monotonic() - began, calls, unsourced, research, tokens)
         row = dict(id=q.id, type=q.type, turns=turns, score=score)
         judged = True
     except Exception as exc:
@@ -998,7 +1223,7 @@ def _answer_question(
             answer_correct=False if q.turns[-1].must_contain else None,
             judged_correct=False if q.turns[-1].must_contain else None,
             judge_failed=False,
-            unknown_correct=False if not q.turns[-1].answer_mail_ids else None,
+            unknown_correct=False if _expects_unknown(q) else None,
             seconds=monotonic() - began,
             calls=calls,
             unsourced_units=unsourced,
@@ -1008,19 +1233,23 @@ def _answer_question(
         )
         row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
         judged = False
-    if q.summary is not None:
-        units = split_units(result.answer.answer_md, result.answer.citations) if judged else []
+    if q.per_turn:
+        score["judge_failed"] = False
+        if judged:
+            score.update(judged_correct=None, judge_pending=True)
+        else:
+            score.update(judged_correct=False, turns_graded=True)
+    elif q.summary is not None:
+        units = _graded_units(q.summary, row) if judged else []
         _score_summary(q, q.summary, row, units, defer=True)
     elif judged:
         # 판정 시간은 문항 시간에 넣지 않는다(답변 속도 지표와 섞지 않음).
         score["judged_correct"], score["judge_failed"], _ = _judged(
-            q, result.answer.answer_md, score["answer_correct"], None
+            q, turns[-1]["answer_md"], score["answer_correct"], None
         )
-        if (
-            q.turns[-1].must_contain
-            and score["judged_correct"] is None
-            and strip_citations(result.answer.answer_md)
-        ):
+        answered = bool(strip_citations(turns[-1]["answer_md"]))
+        undecided = bool(q.turns[-1].must_contain) and score["judged_correct"] is None
+        if answered and (undecided or q.turns[-1].forbidden):
             score["judge_pending"] = True
     return row
 
@@ -1059,19 +1288,11 @@ def judge_pending_rows(
     limit = max(1, concurrency or (judges.concurrency if judges else 1))
 
     def score_row(q: Question, original: dict[str, Any]) -> dict[str, Any]:
-        score = dict(original["score"])
-        row = {**original, "score": score}
-        if q.summary is not None:
-            _score_summary(q, q.summary, row, _report_units(row), run)
+        row = {**original, "score": dict(original["score"])}
+        if q.per_turn:
+            _grade_turns(q, row, run)
         else:
-            score["judged_correct"], score["judge_failed"], attribution = _judged(
-                q, row["turns"][-1]["answer_md"], score["answer_correct"], run.fact if run else None
-            )
-            score.pop("judge_by", None)
-            score.pop("judge_endpoint", None)
-            if attribution is not None:
-                attribution.record(score)
-            score.pop("judge_pending")
+            _grade(q, row, run)
         return row
 
     judge_rows(batch, lambda row: bool(row["score"].get("judge_pending")), score_row, stopped, limit)
@@ -1148,8 +1369,10 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
             unknown_correct=score.get("unknown_correct"),
             failed=score["failed"],
         )
-        if q.summary is not None:
+        if "summary_passed" in score:
             outcomes[q.id]["summary_passed"] = score["summary_passed"]
+        if score.get("turns_graded"):
+            outcomes[q.id]["turns_graded"] = True
         by_type[q.type].append(score)
     return dict(
         started_at=batch.started_at,
@@ -1258,7 +1481,19 @@ def rejudge_report(
     known = {q.id: q for q in questions}
     selected: list[Question] = []
     for row in rows:
-        if row["type"] in SUMMARY_TYPES:
+        loaded = known.get(row["id"])
+        graded_by_file = loaded is not None and (loaded.per_turn or bool(loaded.turns[-1].forbidden))
+        if row.get("turn_scores") or graded_by_file:
+            if loaded is None:
+                raise ValueError("이어 묻기의 다시 채점에는 해당 --qa-file·--followups 문항이 필요합니다")
+            asked = [t.get("question") for t in row.get("turns") or ()]
+            if asked != [t.question for t in loaded.turns[: len(asked)]]:
+                raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
+            if asked and not row["score"].get("failed"):
+                row["score"].update(judged_correct=None, judge_failed=False, judge_pending=True)
+            selected.append(loaded)
+            continue
+        if row["type"] in SUMMARY_TYPES or row.get("answer_kind") in SUMMARY_KINDS:
             summary_question = known.get(row["id"])
             if summary_question is None or summary_question.summary is None:
                 raise ValueError("요약·정리 문항의 다시 채점에는 해당 --qa-file 문항이 필요합니다")
@@ -1269,7 +1504,8 @@ def rejudge_report(
                 or summary_question.turns[-1].question != old.turns[-1].question
             ):
                 raise ValueError("평가 보고서의 문항이 현재 세트와 다릅니다")
-            _score_summary(summary_question, summary_question.summary, row, _report_units(row), defer=True)
+            units = _graded_units(summary_question.summary, row)
+            _score_summary(summary_question, summary_question.summary, row, units, defer=True)
             selected.append(summary_question)
             continue
         q = _report_question(row, known) or Question(row["id"], row["type"], (QuestionTurn(""),))

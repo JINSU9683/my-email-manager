@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import date
 from functools import partial
@@ -311,7 +312,7 @@ class SearchRuntime:
         finally:
             store.close()
 
-    def service(self, conn: sqlite3.Connection) -> SearchService:
+    def service(self, conn: sqlite3.Connection, *, today: Callable[[], date] = date.today) -> SearchService:
         self.configure(conn)
         reranker = self.reranker if self.reranker_choice(conn) is not None else None
         return SearchService(
@@ -321,6 +322,7 @@ class SearchRuntime:
             lease=self.lease,
             tuning=replace(TUNING, rewrite_timeout=self.rewrite_limit()),
             cutoff=partial(load_cutoff, self.config),
+            today=today,
         )
 
     def release_build(self) -> None:

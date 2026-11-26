@@ -286,6 +286,10 @@ def rejudge_rows():
 def judge_gateway(store, tmp_path, monkeypatch):
     from mailmgr.app import qa
 
+    # 대체 규칙·칸 나눔 시험은 `nvidia` 연결이 없을 때의 채점 단계(로컬·codex·claude)를 저장해 두고 본다.
+    for name in ("qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"):
+        save_stage(store.config, load_stage(store.config, name))
+
     for name, url in (
         ("first", "http://first.invalid"),
         ("second", "http://second.invalid"),
@@ -617,3 +621,23 @@ def test_summary_external_judge_shares_fallback_with_fact_judge(
         "units": [{"n": 1, "text": "값 1 값 2 값 3 값 4 다른 표현"}],
     }
     assert lease.models == []
+
+
+def test_judge_stages_default_to_nemotron_when_the_nvidia_endpoint_exists(store):
+    save_endpoint(store.config, Endpoint("nvidia", EndpointKind.OPENAI, "http://127.0.0.1:1/v1"))
+    for name in ("qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"):
+        stage = load_stage(store.config, name)
+        assert (stage.endpoint, stage.model) == ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        assert (stage.effort, stage.max_tokens, stage.timeout, stage.thinking) == (None, 1024, 60, False)
+        assert stage.system_prompt == package_prompt("qa_eval_judge")
+    # 사용자가 저장한 단계는 그대로다.
+    save_stage(store.config, replace(load_stage(store.config, "qa_eval_judge"), endpoint="ollama", model="m"))
+    assert (
+        load_stage(store.config, "qa_eval_judge").endpoint,
+        load_stage(store.config, "qa_eval_judge").model,
+    ) == (
+        "ollama",
+        "m",
+    )
+    # 다른 단계의 기본값은 바뀌지 않는다.
+    assert load_stage(store.config, "qa_main").endpoint == "ollama"

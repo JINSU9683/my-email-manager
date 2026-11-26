@@ -19,6 +19,8 @@ class QuestionTally:
     type: str
     correct: int = 0
     observed: int = 0
+    answer_kind: str | None = None
+    needs: tuple[str, ...] = ()
 
     @property
     def rate(self) -> float | None:
@@ -47,8 +49,8 @@ def expand(patterns: Iterable[str]) -> list[Path]:
     return paths
 
 
-def _read(path: Path) -> dict[str, tuple[str, bool | None]]:
-    rows: dict[str, tuple[str, bool | None]] = {}
+def _read(path: Path) -> dict[str, tuple[str, bool | None, str | None, tuple[str, ...]]]:
+    rows: dict[str, tuple[str, bool | None, str | None, tuple[str, ...]]] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -58,7 +60,10 @@ def _read(path: Path) -> dict[str, tuple[str, bool | None]]:
         qid, kind, score = row.get("id"), row.get("type"), row.get("score")
         if not isinstance(qid, str) or not isinstance(kind, str) or not isinstance(score, dict):
             raise ValueError(path.name)
-        rows[qid] = (kind, question_correct(score))  # 같은 번호는 마지막 줄을 쓴다.
+        needs = tuple(str(n) for n in row.get("needs") or ())
+        answer_kind = row.get("answer_kind")
+        # 같은 번호는 마지막 줄을 쓴다.
+        rows[qid] = (kind, question_correct(score), answer_kind, needs)
     return rows
 
 
@@ -66,8 +71,8 @@ def tally(paths: Sequence[Path]) -> Group:
     group = Group()
     for path in paths:
         group.files.append(path.name)
-        for qid, (kind, correct) in _read(path).items():
-            entry = group.questions.setdefault(qid, QuestionTally(kind))
+        for qid, (kind, correct, answer_kind, needs) in _read(path).items():
+            entry = group.questions.setdefault(qid, QuestionTally(kind, answer_kind=answer_kind, needs=needs))
             if entry.type != kind:
                 raise ValueError(qid)
             if correct is not None:
@@ -100,10 +105,16 @@ def _totals(entries: Iterable[QuestionTally]) -> dict[str, Any]:
 
 def summarize(group: Group) -> dict[str, Any]:
     kinds = sorted({e.type for e in group.questions.values()})
+    answer_kinds = sorted({e.answer_kind for e in group.questions.values() if e.answer_kind})
+    needs = sorted({need for e in group.questions.values() for need in e.needs})
     return dict(
         files=list(group.files),
         **_totals(group.questions.values()),
         by_type={k: _totals(e for e in group.questions.values() if e.type == k) for k in kinds},
+        by_answer_kind={
+            k: _totals(e for e in group.questions.values() if e.answer_kind == k) for k in answer_kinds
+        },
+        by_need={n: _totals(e for e in group.questions.values() if n in e.needs) for n in needs},
     )
 
 

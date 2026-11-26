@@ -91,7 +91,11 @@ def load_questions(
         chosen = {line for raw in lines if (line := raw.strip()) and not line.startswith("#")}
         if chosen.difference(q.id for q in questions):
             raise ValueError("문항 선택 목록에 문항 파일에 없는 번호가 있습니다")
-    selected = [q for q in questions if q.type not in SUMMARY_TYPES and (chosen is None or q.id in chosen)]
+    selected = [
+        q
+        for q in questions
+        if q.type not in SUMMARY_TYPES and q.summary is None and (chosen is None or q.id in chosen)
+    ]
     if not selected:
         raise ValueError(f"{label} 벤치마크 문항이 비었습니다")
     return selected

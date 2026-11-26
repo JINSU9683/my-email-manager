@@ -372,3 +372,24 @@ def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path
     assert seen[1][-1] == HumanMessage("DB retry instruction")
     assert seen[1][:-1] == seen[0]
     store.close()
+
+
+def test_explore_retry_after_cut_reply_asks_for_a_short_call(tmp_path: Path) -> None:
+    # 2026-11-26 v1.2 기준선: 원문 탐색 호출의 7%가 출력 한도(1,024)에서 잘렸다. 한 sh 명령에 메일 경로를
+    # 수십 개 나열한 경우였고, 같은 입력으로 다시 보내면 또 잘렸다(실패 299건 중 129건이 두 번째 시도).
+    store = open_store(tmp_path)
+    seen: list[list[str]] = []
+    replies = iter([AIMessage("", response_metadata={"finish_reason": "length"}), AIMessage("ok")])
+
+    class Model(GenericFakeChatModel):
+        def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+            seen.append([str(m.content) for m in input])
+            return next(replies)
+
+    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
+    result = gw.invoke(store.writer, "qa_explore", [HumanMessage("요청")], DataClass.COMPANY_MAIL)
+    assert result.attempts == 2
+    retry = seen[1][-1]
+    assert "출력 한도" in retry and "경로" in retry
+    assert "경로를 여러 개 나열하지" in (load_stage(default_config_store(), "qa_explore").system_prompt or "")
+    store.close()

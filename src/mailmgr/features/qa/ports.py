@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
 
 from langchain_core.messages import BaseMessage
@@ -354,6 +355,8 @@ class Deps:
     read: QaReadPort
     search: QaSearchPort
     llm: QaLlm
+    now: Callable[[], datetime] = lambda: datetime.now().astimezone()
+    """메인 안내의 "오늘". 답변 평가만 기준 시각으로 바꾼다."""
 
 
 @dataclass(frozen=True)

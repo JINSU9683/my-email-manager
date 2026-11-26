@@ -331,7 +331,8 @@ class RecentJob:
         deferred = not self.window.contains(self.clock())
         visited: set[ItemKey] = set()
 
-        def attempt(key: ItemKey, process: Callable[[], None]) -> None:
+        def attempt(key: ItemKey, process: Callable[[], None]) -> bool:
+            """처리해 보고 모델 호출 없이 끝났으면 참."""
             item = self._items.setdefault(key, OutsideWork(self.outside.grace))
             item.restart()
             conn.execute("SAVEPOINT interpret_item")
@@ -341,23 +342,27 @@ class RecentJob:
             except NeedsPreparation as need:
                 conn.execute("ROLLBACK TO interpret_item")
                 self._queue.append((key, need))
+                return False
             else:
                 tried.add(key)
                 self._items.pop(key, None)
+                return True
             finally:
                 conn.execute("RELEASE interpret_item")
                 self.files.outside = self.mails.outside = self.cards.outside = self.outside
 
-        # 앞 스레드가 오래 걸려도 칸이 놀지 않게 대상 메일이 동시 처리 수의 두 배인 스레드까지 함께 다룬다.
-        active: list[ThreadWork] = []
-        size = 0
+        # 최근 스레드부터 칸이 찰 때까지 들인다(메일 수로 세지 않는다: 카드 차례는 메일이 많아도 호출 1건).
+        # 칸에서 호출이 도는 스레드는 칸이 찼어도 들러 끝난 결과를 저장한다. 모델 호출 없이 끝나는 항목은
+        # 쓰기 트랜잭션이 길어지지 않게 한 묶음에 동시 처리 수의 두 배까지만 처리한다.
+        quick = 0
+        finished: set[int] = set()
+
+        def room() -> bool:
+            return not deferred and len(self._running) + len(self._queue) < lanes and quick < 2 * lanes
+
         for work in self._pending:
-            if active and size >= 2 * lanes:
+            if not room() and not self._running.keys() - visited:
                 break
-            active.append(work)
-            size += max(1, len(work.mail_ids))
-        finished_prefix = 0
-        for index, work in enumerate(active):
             items = self._thread_items(ctx, work, owners, tried, writer, counts)
             for key, process in items:
                 if key in visited:
@@ -369,20 +374,24 @@ class RecentJob:
                         continue
                     del self._running[key]
                     future.result()  # 멈춤으로 버려진 호출은 prepare_batch가 이미 일시정지시켰다
-                    attempt(key, process)
-                elif not deferred and len(self._running) + len(self._queue) < lanes:
+                    quick += attempt(key, process)
+                elif room():
                     # 끝났지만 아직 저장하지 않은 호출도 칸을 차지한다(그 항목이 다음 호출을 낼 수 있다).
-                    attempt(key, process)
-            if not items and finished_prefix == index:
-                finished_prefix = index + 1
+                    quick += attempt(key, process)
+            if not items:
+                finished.add(work.key)
         # 차례가 바뀌어 더는 고르지 않는 항목의 끝난 호출은 버린다(다음에 그 항목을 고르면 다시 부른다).
         for key in [k for k, f in self._running.items() if f.done() and k not in visited]:
             self._running.pop(key).result()
             self._items.pop(key, None)
         self.files._switch(conn, None)
-        if finished_prefix:
-            after = (active[finished_prefix - 1].stamp, active[finished_prefix - 1].key)
-            self._pending = self._pending[finished_prefix:]
+        if finished:
+            # 끝난 스레드는 위치와 상관없이 뺀다. 커서는 앞에서부터 이어서 끝난 스레드까지만 옮긴다.
+            for work in self._pending:
+                if work.key not in finished:
+                    break
+                after = (work.stamp, work.key)
+            self._pending = [w for w in self._pending if w.key not in finished]
         idle = not self._running and not self._queue
         done = idle and (deferred or not self._pending)
         remaining = sum(len(w.mail_ids) for w in self._pending)

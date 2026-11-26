@@ -157,8 +157,10 @@ class QaReader:
         config: ConfigStore | None = None,
         *,
         filenames: FilenameLookup | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.conn, self.data_dir, self.filenames = conn, data_dir, filenames
+        self.now = now
         self.config = config or default_config_store()
         self._okf_root = (data_dir / "okf").resolve()
         self.cte = (
@@ -721,7 +723,7 @@ class QaReader:
         identity = self.identity()
         if not identity.addresses or limit <= 0:
             return []
-        since = (datetime.now(UTC) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        since = (self.now().astimezone(UTC) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
         matches = self._select(
             "m.state='indexed' AND m.is_restored=0 AND m.time>=?", (since,), " ORDER BY m.time DESC,m.id DESC"
         )

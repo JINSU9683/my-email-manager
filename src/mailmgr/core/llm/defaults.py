@@ -1,8 +1,24 @@
 """LLM 단계 기본 실행값·기본 연결과 패키지 프롬프트. 누락된 단계는 기본값을 쓴다."""
 
+from collections.abc import Collection
+from dataclasses import replace
 from importlib.resources import files
 
 from mailmgr.core.llm.config import Endpoint, EndpointKind, StageConfig
+
+# 사내 API의 모델이 네모트론이다. 이 이름의 연결을 등록한 PC에서는 답변 채점이 기본으로 이 모델을 쓴다.
+NEMOTRON_ENDPOINT = "nvidia"
+NEMOTRON_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+JUDGE_STAGE_NAMES = frozenset({"qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"})
+
+
+def prefer_nemotron(default: StageConfig, endpoints: Collection[str]) -> StageConfig:
+    """`nvidia` 연결이 있으면 채점 단계의 기본값을 네모트론으로 바꾼다. 저장한 단계 설정이 이보다 앞선다."""
+    if default.stage not in JUDGE_STAGE_NAMES or NEMOTRON_ENDPOINT not in endpoints:
+        return default
+    return replace(
+        default, endpoint=NEMOTRON_ENDPOINT, model=NEMOTRON_MODEL, effort=None, max_tokens=1024, timeout=60
+    )
 
 
 def package_prompt(stage: str) -> str:
@@ -166,6 +182,9 @@ def default_stages() -> dict[str, StageConfig]:
                 "ollama",
                 "gemma4:e4b",
                 system_prompt=package_prompt(name),
+                # 원문 탐색은 잘린 응답(한 명령에 경로 수십 개)을 같은 입력으로 다시 보내면
+                # 또 잘렸다(2026-11-26 v1.2).
+                retry_prompt=package_prompt("qa_explore.retry") if name == "qa_explore" else None,
                 max_tokens=tokens,
                 num_ctx=32768,
                 timeout=timeout,

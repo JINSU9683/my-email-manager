@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Callable, Collection
 from dataclasses import replace
+from datetime import datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -80,6 +81,13 @@ def main(argv: list[str] | None = None) -> None:
         "--qa-file", type=Path, action="append", default=[], help="QA 문항 JSON 파일(생략하면 검색 평가 세트)"
     )
     evaluate.add_argument("--followups", type=Path, help="이어 묻기 문항 JSON 파일")
+    evaluate.add_argument(
+        "--today",
+        help="기준 시각(ISO 8601). 생략하면 문항 파일 옆 manifest.json의 reference_now, 없으면 PC 시각",
+    )
+    evaluate.add_argument(
+        "--at", choices=["base", "final"], default="final", help="시점 짝 문항에서 읽을 정답 쪽"
+    )
     evaluate.add_argument("--sample", type=int, help="유형별 균등 표본 수")
     evaluate.add_argument("--seed", type=int, default=1, help="표본 추출 시드(기본 1)")
     evaluate.add_argument("--repeat", type=int, default=1, help="같은 문항 반복 횟수(기본 1)")
@@ -405,9 +413,7 @@ def _print_summary(result: dict[str, Any]) -> None:
         f"다시 검색 초과 {result['research_over_two']}건"
     )
     if result.get("unscored"):
-        print(
-            f"채점 안 함 {result['unscored']}문항 (정답 문자열 없음 · 요점·목록 답 모양은 아직 채점하지 않음)"
-        )
+        print(f"채점 안 함 {result['unscored']}문항 (정답 문자열도 요점도 없음)")
     if result.get("summary_questions"):
         print(
             f"요약·정리 합격 {result['summary_passed']}/{result['summary_scored']}문항 · "
@@ -418,10 +424,12 @@ def _print_summary(result: dict[str, Any]) -> None:
             f"선택 요점 포함률 {_percentage(result['summary_optional_coverage'])}"
         )
     for kind, group in result["by_type"].items():
+        parts = []
         if group.get("summary_questions"):
-            label = f"합격 {group['summary_passed']}/{group['summary_scored']}문항"
-        else:
-            label = f"판정 정확 {group['judged_correct']}/{group['judged_questions']}문항"
+            parts.append(f"합격 {group['summary_passed']}/{group['summary_scored']}문항")
+        if group["judged_questions"] or not parts:
+            parts.append(f"판정 정확 {group['judged_correct']}/{group['judged_questions']}문항")
+        label = " · ".join(parts)
         if group["unknown_questions"]:
             label += f" · 모름 정확 {group['unknown_correct']}/{group['unknown_questions']}문항"
         print(f"유형 {kind} · {label}")
@@ -514,7 +522,7 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
             if args.qa_file or args.followups:
                 conn = store.reader()
                 try:
-                    questions = evaluation.load_questions(conn, args.qa_file, args.followups)
+                    questions = evaluation.load_questions(conn, args.qa_file, args.followups, at=args.at)
                 finally:
                     conn.close()
             endpoints: tuple[str, ...] = ()
@@ -657,10 +665,19 @@ def _qa_eval(args: argparse.Namespace) -> int:
             lanes = _qa_answer_lanes(args.endpoints, store.config)
             conn = store.reader()
             try:
-                questions = evaluation.load_questions(conn, args.qa_file, args.followups)
+                questions = evaluation.load_questions(conn, args.qa_file, args.followups, at=args.at)
             finally:
                 conn.close()
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
+            files = [*args.qa_file, *([args.followups] if args.followups else [])]
+            today = (
+                datetime.fromisoformat(args.today)
+                if args.today
+                else evaluation.reference_now(files, at=args.at)
+            )
+            if today is not None:
+                today = today.astimezone() if today.tzinfo is None else today
+                print(f"평가 기준 시각: {today.isoformat()}")
             runtime = SearchRuntime(settings)
             runtime_closed = False
 
@@ -676,7 +693,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
 
             cleanup.callback(close_runtime)
             _warmup_qa_search(runtime)
-            runner = build_runner(settings, runtime, config=store.config)
+            runner = build_runner(settings, runtime, config=store.config, today=today)
             cleanup.callback(runner.close)
             results = []
             # 채점 단계는 `--rejudge`처럼 GPU 임대 없이 채점한다. 채점 전에 런타임을 닫고 답변 모델을 내리므로
@@ -692,6 +709,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                     seed=args.seed,
                     repeat={"index": index, "of": args.repeat},
                     judge=args.judge,
+                    today=today.isoformat() if today else None,
                 )
                 with store.batch() as write:
                     persistence.save_eval(write, result)

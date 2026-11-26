@@ -167,7 +167,7 @@ def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
         )
         for i in range(4)
     ]
-    monkeypatch.setattr(evaluation, "load_questions", lambda *a: questions)
+    monkeypatch.setattr(evaluation, "load_questions", lambda *a, **kw: questions)
 
     def run_once(question, history):
         endpoint = load_stage(runner.config, "qa_main").endpoint
@@ -241,7 +241,7 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
     monkeypatch.setattr(
         evaluation,
         "load_questions",
-        lambda *a: [
+        lambda *a, **kw: [
             evaluation.Question(name, "unresolved", (evaluation.QuestionTurn(name, ()),))
             for name in question_ids
         ],
@@ -298,7 +298,7 @@ def test_endpoints_interrupt_cancels_running_turns_without_starting_more(
     monkeypatch.setattr(
         evaluation,
         "load_questions",
-        lambda *a: [
+        lambda *a, **kw: [
             evaluation.Question(name, "unresolved", (evaluation.QuestionTurn(name, ()),)) for name in "abcd"
         ],
     )
@@ -466,7 +466,7 @@ def test_repeat_reports_judged_and_unknown_denominators_by_type(repeat_cli, tmp_
         question("unknown_miss", "unresolved", ids=()),
         question("body", "body", must=("합성 정답",)),
     ]
-    monkeypatch.setattr(evaluation, "load_questions", lambda *a: questions)
+    monkeypatch.setattr(evaluation, "load_questions", lambda *a, **kw: questions)
     replies = iter(
         [result("합성 정답"), result(), result("", (), "unknown"), result(), result("합성 정답")] * 2
     )

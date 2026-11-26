@@ -39,6 +39,10 @@ def _print_group(name: str, group: tracking.Group, summary: dict[str, Any]) -> N
     for kind, totals in summary["by_type"].items():
         expected = f"{totals['expected_correct']:.2f}"
         print(f"  유형 {kind}: 문항 {totals['questions']} · 기대 정답 {expected} · {_classes(totals)}")
+    for label, key in (("답 모양", "by_answer_kind"), ("needs", "by_need")):
+        for kind, totals in summary[key].items():
+            expected = f"{totals['expected_correct']:.2f}"
+            print(f"  {label} {kind}: 문항 {totals['questions']} · 기대 정답 {expected}")
     for cls in ("always_wrong", "flaky"):
         for line in _ids_by_type(group, cls):
             print(f"  {_CLASS_LABELS[cls]}: {line}")

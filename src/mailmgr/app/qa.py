@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from queue import Queue
 from threading import Lock
@@ -49,24 +50,32 @@ def build_runner(
     *,
     config: ConfigStore | None = None,
     activity: Callable[[], None] = lambda: None,
+    today: datetime | None = None,
 ) -> QaRunner:
+    """`today`는 답변 평가의 기준 시각이다. 없으면 PC 시각."""
     selected_config = config or runtime.config
+
+    def now() -> datetime:
+        return today or datetime.now().astimezone()
 
     def deps(store: Store) -> Deps:
         conn = store.reader()
         store.on_close(conn.close)
-        service = runtime.service(conn)
+        # 기준 시각이 있으면 질의 변환의 "오늘"도 그 날짜다.
+        service = (
+            runtime.service(conn) if today is None else runtime.service(conn, today=lambda: now().date())
+        )
         # find_attachment의 ②·③ 단계: 이름 색인 키워드, 질의 임베딩으로 비슷한 이름.
         # 임베딩이 없는 검색 포트(시험용 대역 등)면 ③은 건너뛴다.
         filenames = FilenameMatcher(conn, getattr(service, "embedding", None))
-        read = QaReader(conn, settings.data_dir, selected_config, filenames=filenames)
+        read = QaReader(conn, settings.data_dir, selected_config, filenames=filenames, now=now)
         search = QaSearch(conn, service, read)
         llm = QaLlm(
             store,
             LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config),
             runtime.lease,
         )
-        return Deps(read, search, llm)
+        return Deps(read, search, llm, now)
 
     return QaRunner(settings.data_dir, deps, config=selected_config, activity=activity)
 

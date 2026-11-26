@@ -3,7 +3,6 @@
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from typing import Any, TypedDict
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -336,7 +335,7 @@ def build_graph(
         nonlocal saved_summary, saved_seq
         guard()
         identity = deps.read.identity()
-        now = datetime.now().astimezone()
+        now = deps.now()
         weekday = ("월", "화", "수", "목", "금", "토", "일")[now.weekday()]
         context = (
             f"오늘: {now.isoformat()} 요일: {weekday} PC 시간대: {now.tzname()}\n"

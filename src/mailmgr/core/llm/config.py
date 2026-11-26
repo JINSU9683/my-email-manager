@@ -468,9 +468,11 @@ def swapped_endpoints(mapping: Mapping[str, str], *, stages: Collection[str] | N
 
 
 def load_stage(config: ConfigStore, stage: str) -> StageConfig:
-    from mailmgr.core.llm.defaults import default_stages
+    from mailmgr.core.llm.defaults import default_stages, prefer_nemotron
 
     default = default_stages().get(stage)
+    if default is not None:
+        default = prefer_nemotron(default, {row["name"] for row in config.get("llm.endpoints", [])})
     row = _stage_rows(config, stage).get(stage)
     if default is not None:
         # 재시도 생각 모드는 패키지가 정한다. 화면에 칸이 없고 저장된 행은 저장 때 기본값을 굳혀 기본값 변경이

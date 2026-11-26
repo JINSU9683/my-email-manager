@@ -164,6 +164,26 @@ def test_slow_call_does_not_hold_other_lanes(tmp_path: Path) -> None:
     assert fake.calls.index((DESCRIPTION_STAGE, 8)) < fake.calls.index((MAIL_STAGE, 8))
 
 
+def test_finished_threads_free_lanes_while_the_newest_is_slow(tmp_path: Path) -> None:
+    # 맨 앞(가장 최근) 메일의 첨부 설명이 붙잡혀 있어도 뒤 스레드가 끝나는 대로 다음 스레드가 들어와 칸을
+    # 채운다. 처음 규칙(대상 메일 합계가 동시 처리 수의 두 배까지, 맨 앞부터 끝난 스레드만 뺌)은 뒤 7통의
+    # 호출 14번 뒤 칸이 모두 놀았다(2026-11-26 v1.2 e2e: 칸 16개 중 4~6개만 일했다).
+    others = 40
+
+    def delay(stage: str, mid: int) -> float:
+        if (stage, mid) != (DESCRIPTION_STAGE, 30):
+            return 0.02
+        deadline = time.monotonic() + 20
+        while len(fake.calls) < others and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return 0.0
+
+    fake = SlowModels(delay)
+    run(tmp_path, "company", parallel=4, mails=30, fake=fake)
+    assert fake.peak <= 4, fake.peak
+    assert fake.calls.index((DESCRIPTION_STAGE, 30)) >= others, fake.calls.index((DESCRIPTION_STAGE, 30))
+
+
 @pytest.mark.parametrize(("endpoint", "parallel"), [("ollama", 4), ("company", 1)])
 def test_local_endpoint_or_one_lane_stays_serial(tmp_path: Path, endpoint: str, parallel: int) -> None:
     fake = run(tmp_path, endpoint, parallel=parallel, mails=3)

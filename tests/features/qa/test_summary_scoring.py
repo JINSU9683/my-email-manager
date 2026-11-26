@@ -174,6 +174,28 @@ def test_summary_judgement_rejects_unsent_duplicate_or_malformed_items(payload):
         summary_scoring.parse_summary_judgement(json.dumps(payload), _request())
 
 
+@pytest.mark.parametrize("sent", [0, 2])
+def test_summary_judgement_ignores_unsent_numbers_when_every_sent_item_is_there(sent):
+    # 네모트론은 보낸 요점이 없어도(모두 글자 일치로 정해짐) 요점 1~N을 지어 적었다. 보낸 번호를 모두
+    # 적었으면 보내지 않은 번호는 판정에 쓰이지 않으므로 무시한다
+    # (2026-11-26 v1.2 기준선: 요약 채점 호출의 약 30% 실패).
+    extra = [{"n": n, "covered": True, "line": 1} for n in range(sent + 1, sent + 4)]
+    points = [{"n": n, "covered": n == 1, "line": 2 if n == 1 else None} for n in range(1, sent + 1)]
+    text = json.dumps({"points": points + extra, "forbidden": [{"n": 1, "asserted": True}]})
+    judgement = summary_scoring.parse_summary_judgement(text, _request(points=sent, forbidden=1))
+    assert judgement.points == ({1: 2, 2: None} if sent else {})
+    assert judgement.forbidden == {1: True}
+
+
+def test_summary_judgement_accepts_an_identical_repeated_item():
+    item = {"n": 1, "covered": True, "line": 2}
+    text = json.dumps({"points": [item, {"n": 2, "covered": False, "line": None}, item], "forbidden": []})
+    assert summary_scoring.parse_summary_judgement(text, _request(points=2, forbidden=0)).points == {
+        1: 2,
+        2: None,
+    }
+
+
 def test_summary_unsent_point_number_is_a_judge_failure(summary_file):
     raw, load = summary_file
     raw["points"].pop()
