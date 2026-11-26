@@ -289,6 +289,7 @@ def test_triage_fast_migration_changes_only_untouched_defaults(tmp_path: Path, e
         historical.pop("tool_mode")
         historical.pop("retry_thinking")
         historical.pop("temperature")
+        historical.pop("thinking_budget")
         names = ",".join(historical)
         placeholders = ",".join("?" for _ in historical)
         store.writer.execute(
@@ -646,6 +647,22 @@ def test_openai_compatible_thinking_off_uses_chat_template_kwargs() -> None:
     assert default_chat_factory(official, st, "k").extra_body is None  # type: ignore[attr-defined]
     unset = replace(st, thinking=None)
     assert default_chat_factory(nvidia, unset, "k").extra_body is None  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("thinking", "expected"),
+    [
+        (True, {"enable_thinking": True, "reasoning_budget": 3072}),
+        (None, {"reasoning_budget": 3072}),
+        (False, {"enable_thinking": False}),
+    ],
+)
+def test_openai_compatible_thinking_budget(thinking: bool | None, expected: dict[str, Any]) -> None:
+    st = StageConfig("thread_card", "nvidia", "nemotron", thinking=thinking, thinking_budget=3072)
+    nvidia = Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1")
+    assert default_chat_factory(nvidia, st, "k").extra_body == {"chat_template_kwargs": expected}  # type: ignore[attr-defined]
+    official = Endpoint("openai", EndpointKind.OPENAI, "https://api.openai.com/v1")
+    assert default_chat_factory(official, st, "k").extra_body is None  # type: ignore[attr-defined]
 
 
 def test_anthropic_factory_sends_effort_without_temperature() -> None:

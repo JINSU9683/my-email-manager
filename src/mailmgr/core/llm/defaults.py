@@ -51,6 +51,7 @@ def default_stages() -> dict[str, StageConfig]:
             "qwen3-vl:8b-instruct",
             system_prompt=package_prompt("image_text"),
             max_tokens=2048,
+            retry_thinking=True,
         ),
         StageConfig(
             "image_summary",
@@ -68,7 +69,7 @@ def default_stages() -> dict[str, StageConfig]:
             system_prompt=package_prompt("attachment_description"),
             max_tokens=2048,
             num_ctx=16384,
-            retry_thinking=True,
+            # 생각을 켠 채 쓴다. 끄면 세부(날짜·물량·적용 범위)가 줄었다(2026-11-26 Nemotron 206 → 149자).
         ),
         StageConfig(
             "mail_interpretation",
@@ -90,6 +91,7 @@ def default_stages() -> dict[str, StageConfig]:
             retry_prompt=package_prompt("thread_card.retry"),
             max_tokens=3072,
             num_ctx=16384,
+            retry_thinking=True,
             thinking=False,
             response_format="json",
         ),

@@ -95,7 +95,8 @@ def test_user_changed_mail_interpretation_row_is_kept(tmp_path: Path, change: di
 def test_attachment_description_default_keeps_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("mailmgr.core.llm.gateway._ollama_supports_thinking", lambda *_: True)
     stage = default_stages()["attachment_description"]
-    assert stage.thinking is None and stage.retry_thinking
+    # 첨부 설명은 생각을 켠 채 쓴다(세부 보존). 사내·외부 연결도 서버 기본값(Nemotron 켬)을 따른다.
+    assert stage.thinking is None and not stage.retry_thinking
     assert default_chat_factory(LOCAL_ENDPOINT, stage, None).reasoning is True
 
 

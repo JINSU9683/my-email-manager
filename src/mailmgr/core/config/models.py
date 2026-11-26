@@ -31,7 +31,7 @@ class Window(ConfigModel):
 class Interpretation(ConfigModel):
     window: Window = Field(default_factory=Window)
     # 해석 단계가 모두 사내·외부 API일 때 동시에 해석할 항목 수(첨부 설계 "외부 API 동시 해석").
-    parallel: int = Field(default=8, ge=1, le=16, strict=True)
+    parallel: int = Field(default=16, ge=1, le=16, strict=True)
 
 
 class Attachments(ConfigModel):
@@ -63,6 +63,7 @@ class StageDocument(ConfigModel):
     response_format: Literal["json"] | None = None
     tool_mode: Literal["native", "json"] = "native"
     temperature: float | None = Field(default=None, ge=0, le=2)
+    thinking_budget: int | None = Field(default=None, ge=128, le=131072)
 
     @model_validator(mode="after")
     def token_budget(self) -> "StageDocument":

@@ -131,6 +131,9 @@ class BudgetExhausted(LlmUnavailable):
 
 
 TRANSIENT_DELAYS = (5.0, 15.0)
+# 사내·외부 연결의 생각 모드 재시도에 더하는 출력 한도(생각 한도가 없을 때). Nemotron 카드 생각은 약 4,600토큰
+# 8,192 한도에 10~15%가 끊겼다(2026-11-26 실측).
+THINKING_RETRY_TOKENS = 12288
 MIN_RETRY_SECONDS = 5.0
 
 
@@ -176,6 +179,15 @@ def input_aborted(message: str) -> bool:
     """서버가 입력 탓에 생성을 끊었다고 알리는 오류인가. 문구는 기록하지 않고 분류에만 쓴다."""
     detail = message.casefold()
     return any(word in detail for word in _INPUT_ABORTED_WORDS)
+
+
+def _chat_template(ep: Endpoint) -> bool:
+    """생각 모드를 chat_template_kwargs로 켜고 끄는 사내·외부 OpenAI 호환 연결."""
+    return (
+        ep.kind == EndpointKind.OPENAI
+        and not _is_local_ollama(ep)
+        and urlparse(ep.base_url).hostname != "api.openai.com"
+    )
 
 
 def _is_local_ollama(ep: Endpoint) -> bool:
@@ -341,9 +353,16 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
             kwargs["reasoning_effort"] = st.effort
         if st.response_format:
             kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
-        if st.thinking is False and urlparse(ep.base_url).hostname != "api.openai.com":
-            # NVIDIA·vLLM·SGLang 계열의 대화 템플릿 규약. 기본으로 생각을 켜는 모델(Nemotron 등)을 끈다.
-            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        if urlparse(ep.base_url).hostname != "api.openai.com":
+            # NVIDIA·vLLM·SGLang 계열의 대화 템플릿 규약. 기본으로 생각을 켜는 모델(Nemotron 등)을 끄고 켠다.
+            # 생각 분량은 reasoning_budget만 줄였고 reasoning_effort는 Nemotron에 효과가 없었다(2026-11-26).
+            template: dict[str, Any] = {}
+            if st.thinking is not None:
+                template["enable_thinking"] = st.thinking
+            if st.thinking_budget and st.thinking is not False:
+                template["reasoning_budget"] = st.thinking_budget
+            if template:
+                kwargs["extra_body"] = {"chat_template_kwargs": template}
         return ChatOpenAI(**kwargs)
     if ep.kind == EndpointKind.CODEX_EXEC:
         from mailmgr.core.llm.codex import ChatCodexExec
@@ -699,7 +718,7 @@ class LlmCall:
             return DetachedResult(rows, None, exc)
 
     def run(self, record: Callable[[RunRow], int]) -> LlmResult:
-        st, ep, fit = self.st, self.ep, self.fit
+        st, ep, fit = self._first_stage(), self.ep, self.fit
         limiter = self.rate_limiter
         deadline = limiter.clock() + self.wait_limit if self.wait_limit is not None else None
         base_server = limiter.server_delay(thread=self.server_wait_thread) if self.server_wait else 0.0
@@ -728,7 +747,7 @@ class LlmCall:
             nonlocal clipped, actual, chat, sends
             clipped = remaining is not None and remaining < st.timeout
             # 연결·429 재전송은 원래 설정. 형식 검증 직후의 첫 전송에만 생각 모드를 올린다.
-            actual = self._retry_stage(model) if format_retry and resend == 0 and sends == 0 else st
+            actual = self._retry_stage(model, st) if format_retry and resend == 0 and sends == 0 else st
             chat = self.model(actual, remaining) if remaining is not None or actual != st else model
             sends += 1
             return self._send(chat, messages)
@@ -837,7 +856,7 @@ class LlmCall:
                         "effort": st.effort,
                         "max_tokens": actual.max_tokens,
                         "num_ctx": st.num_ctx,
-                        "thinking": getattr(chat, "reasoning", None) is True,
+                        "thinking": getattr(chat, "reasoning", None) is True or actual.thinking is True,
                         "waited_seconds": round(stats.waited_seconds, 3),
                         "http_429_count": stats.http_429_count,
                         "resend": resend,
@@ -891,13 +910,23 @@ class LlmCall:
                 )
             attempt += 1
             resend = 0
-            format_retry = invalid
+            # 출력 한도 끊김도 생각 모드 재시도 대상이다(OpenAI SDK는 끊김을 예외로 알린다).
+            format_retry = invalid or cut
         raise AssertionError("도달할 수 없는 재시도 상태")
 
-    def _retry_stage(self, model: BaseChatModel) -> StageConfig:
+    def _first_stage(self) -> StageConfig:
+        st = self.st
+        # 사내·외부 연결의 생각 기본값은 서버가 정한다(Nemotron은 켬). 재시도 생각 모드 단계는 첫 시도에 끈다.
+        if st.retry_thinking and st.thinking is None and _chat_template(self.ep):
+            return replace(st, thinking=False)
+        return st
+
+    def _retry_stage(self, model: BaseChatModel, st: StageConfig) -> StageConfig:
         from langchain_ollama import ChatOllama
 
-        st = self.st
+        if st.retry_thinking and st.thinking is False and _chat_template(self.ep):
+            extra = st.thinking_budget or THINKING_RETRY_TOKENS
+            return replace(st, thinking=True, max_tokens=st.max_tokens + extra)
         # 임의의 호환 API에는 기능 조회 규약이 없다. 명시적으로 확인할 수 있는 모델만 바꾼다.
         if st.retry_thinking and st.thinking is False and isinstance(model, ChatOllama):
             try:

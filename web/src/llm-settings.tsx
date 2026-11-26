@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 
 export type Endpoint = { name: string; kind: string; base_url: string; rpm: number | null; has_key: boolean; test_supported: boolean }
-type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
+type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; thinking_budget: number | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
 export type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 해석', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 해석', thread_card: '스레드 카드', thread_card_detail: '스레드 카드 상세', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_eval_judge_external: '답변 판정(외부)', qa_eval_judge_backup: '답변 판정(대체)', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
@@ -263,7 +263,7 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
     setPending(true); setMessage('')
     try {
       const toolMode = cli ? items.find(s => s.stage === selected)?.tool_mode ?? draft.tool_mode : draft.tool_mode
-      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, tool_mode: toolMode }
+      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, thinking_budget: draft.thinking_budget, tool_mode: toolMode }
       const result = await request<Stage>(`/llm/stages/${selected}${reset ? '/reset' : ''}`, reset ? {} : body, undefined, reset ? 'POST' : 'PUT')
       setDraft(result); setItems(items.map(s => s.stage === result.stage ? result : s)); setHistory(null)
       setMessage(reset ? '기본 프롬프트로 되돌렸습니다.' : '단계를 저장했습니다.')
@@ -291,6 +291,7 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
       {tokenInput('출력 최대 토큰', 'max_tokens', '한 번 응답의 최대 길이')}
       {tokenInput('문맥 길이(토큰)', 'num_ctx', '입력+출력 한도. 모델이 받는 최대 길이(예: 사내 모델 8192)로 맞추면 입력을 그 안으로 줄여 보냅니다.')}
       <label>추론 수준<select value={draft.effort ?? ''} onChange={e => setDraft({ ...draft, effort: e.target.value || null })}><option value="">기본</option>{['low', 'medium', 'high', 'xhigh', 'max'].map(e => <option key={e}>{e}</option>)}</select></label>
+      {!cli && <label>생각 한도(토큰)<input type="number" min={128} max={131072} step={256} placeholder="모델 기본값" value={draft.thinking_budget ?? ''} onChange={e => setDraft({ ...draft, thinking_budget: e.target.value === '' ? null : Number(e.target.value) })} /><span className="muted">생각을 켤 때 쓸 최대 토큰. 사내·외부 OpenAI 호환 연결(NVIDIA 등)에만 보냅니다. 비우면 모델 기본값입니다. 네모트론은 추론 수준이 아니라 이 값으로만 생각 분량이 줄었습니다.</span></label>}
       {group === 'agent' && <label>도구 호출 방식
         {cli
           ? <select disabled value="cli"><option value="cli">CLI 구조화 출력(자동)</option></select>

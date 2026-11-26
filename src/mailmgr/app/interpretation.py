@@ -14,7 +14,7 @@ from mailmgr.features.triage.service import current_state
 WINDOW_KEY = "interpretation.window"
 # 해석 단계가 모두 사내·외부 API일 때 동시에 해석할 항목 수(첨부 설계 "외부 API 동시 해석").
 PARALLEL_KEY = "interpretation.parallel"
-DEFAULT_PARALLEL = 8
+DEFAULT_PARALLEL = 16
 
 
 def load_window(config: ConfigStore) -> InterpretationWindow:

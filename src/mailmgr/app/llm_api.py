@@ -35,7 +35,8 @@ class StageIn(BaseModel):
     max_tokens: int | None = Field(default=None, ge=16, le=262144)
     num_ctx: int | None = Field(default=None, ge=512, le=2_000_000)
     tool_mode: Literal["native", "json"] = "native"
-    retry_thinking: bool = False
+    # 생각할 때의 토큰 한도(비우면 모델 기본값). 사내·외부 OpenAI 호환 연결에만 보낸다.
+    thinking_budget: int | None = Field(default=None, ge=128, le=131072)
 
 
 class ModelIn(BaseModel):

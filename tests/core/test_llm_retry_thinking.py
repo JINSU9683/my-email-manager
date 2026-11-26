@@ -7,11 +7,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_ollama import ChatOllama
 
 from mailmgr.app.assembly import open_store
-from mailmgr.core.llm import DataClass, StageConfig, load_stage, save_stage
+from mailmgr.core.llm import (
+    DataClass,
+    Endpoint,
+    EndpointKind,
+    StageConfig,
+    load_stage,
+    save_endpoint,
+    save_stage,
+)
 from mailmgr.core.llm.defaults import default_stages
 
 from .test_llm_rate_limit import Clock, TooMany, gateway
@@ -56,12 +65,16 @@ def test_format_failure_retry_turns_thinking_on(tmp_path: Path, monkeypatch: pyt
     assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (True, 2048)]
 
 
-def test_retry_thinking_off_keeps_original_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stored_retry_thinking_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 저장된 행은 저장 때의 기본값을 굳힌다. 패키지 기본값 변경이 기존 설정에도 닿게 패키지 값을 쓴다.
     gw, factory = prepare(tmp_path, monkeypatch, [AIMessage(""), AIMessage("ok")])
-    save_stage(gw.config, replace(load_stage(gw.config, "mail_interpretation"), retry_thinking=False))
+    gw.config.set("llm.stages.mail_interpretation.retry_thinking", False)
+    assert load_stage(gw.config, "mail_interpretation").retry_thinking is True
     with closing(open_store(tmp_path)) as store:
         assert gw.invoke(store.writer, "mail_interpretation", [], DataClass.PUBLIC).status == "done"
-    assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (False, 256)]
+    assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (True, 2048)]
+    save_stage(gw.config, load_stage(gw.config, "mail_interpretation"))
+    assert "retry_thinking" not in gw.config.get("llm.stages", {})["mail_interpretation"]
 
 
 def test_transient_retry_keeps_thinking_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,5 +112,81 @@ def test_unsupported_thinking_keeps_original_settings(
 def test_retry_thinking_default_only_for_interpretation_stages() -> None:
     assert {name for name, st in default_stages().items() if st.retry_thinking} == {
         "mail_interpretation",
-        "attachment_description",
+        "thread_card",
+        "image_text",
     }
+
+
+class OpenAIFactory:
+    """사내·외부 OpenAI 호환 연결의 가짜 모델. 보낸 단계 설정을 남긴다."""
+
+    def __init__(self, replies: list[AIMessage | Exception]) -> None:
+        self.replies = replies
+        self.sent: list[StageConfig] = []
+
+    def __call__(self, ep: Any, st: StageConfig, key: Any) -> Any:
+        factory = self
+
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                factory.sent.append(st)
+                value = factory.replies.pop(0)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+        return Model(messages=iter([]))
+
+
+class LengthFinishReasonError(Exception):
+    """OpenAI SDK가 출력 한도에서 잘린 응답을 알리는 예외와 같은 이름."""
+
+
+def external(tmp_path: Path, replies: list[AIMessage | Exception], **stage: Any):
+    factory = OpenAIFactory(replies)
+    gw = gateway(tmp_path, Clock(), None, factory)
+    save_endpoint(
+        gw.config,
+        Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1", frozenset(DataClass)),
+    )
+    base = load_stage(gw.config, "thread_card")
+    save_stage(gw.config, replace(base, endpoint="nvidia", model="nemotron", **stage))
+    return gw, factory
+
+
+@pytest.mark.parametrize(
+    ("stage", "first", "retry"),
+    [
+        ({"thinking": None, "max_tokens": 3072}, (False, 3072), (True, 3072 + 12288)),
+        ({"thinking": False, "max_tokens": 3072, "thinking_budget": 3072}, (False, 3072), (True, 6144)),
+    ],
+)
+def test_external_endpoint_thinks_only_on_retry(
+    tmp_path: Path, stage: dict[str, Any], first: tuple[bool, int], retry: tuple[bool, int]
+) -> None:
+    gw, factory = external(tmp_path, [AIMessage("not json"), AIMessage("{}")], **stage)
+    with closing(open_store(tmp_path)) as store:
+        result = gw.invoke(store.writer, "thread_card", [], DataClass.PUBLIC, validate=json.loads)
+        assert result.status == "done"
+        params = [json.loads(r[0]) for r in store.writer.execute("SELECT params FROM ai_run ORDER BY id")]
+        assert [p["thinking"] for p in params] == [False, True]
+    assert [(s.thinking, s.max_tokens) for s in factory.sent] == [first, retry]
+
+
+def test_external_length_cut_retries_with_thinking(tmp_path: Path) -> None:
+    gw, factory = external(tmp_path, [LengthFinishReasonError(), AIMessage("{}")], thinking=False)
+    with closing(open_store(tmp_path)) as store:
+        assert gw.invoke(store.writer, "thread_card", [], DataClass.PUBLIC).status == "done"
+    assert [s.thinking for s in factory.sent] == [False, True]
+
+
+def test_official_openai_and_unflagged_stage_keep_settings(tmp_path: Path) -> None:
+    gw, factory = external(tmp_path, [AIMessage("x"), AIMessage("{}")], thinking=None)
+    save_endpoint(
+        gw.config, Endpoint("nvidia", EndpointKind.OPENAI, "https://api.openai.com/v1", frozenset(DataClass))
+    )
+    with closing(open_store(tmp_path)) as store:
+        assert (
+            gw.invoke(store.writer, "thread_card", [], DataClass.PUBLIC, validate=json.loads).status == "done"
+        )
+    assert [s.thinking for s in factory.sent] == [None, None]

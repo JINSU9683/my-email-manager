@@ -144,16 +144,23 @@ def test_external_endpoint_interprets_items_concurrently(tmp_path: Path) -> None
 
 
 def test_slow_call_does_not_hold_other_lanes(tmp_path: Path) -> None:
-    # 가장 최근 메일(8)의 첨부 설명만 오래 걸린다. 다른 칸은 그동안 다음 항목을 채워 계속 일한다
-    # (2026-11-26 e2e: 모은 호출이 모두 끝나야 다음으로 가서 칸 9개 중 평균 2개만 일했다).
-    fake = run(
-        tmp_path,
-        "company",
-        parallel=4,
-        fake=SlowModels(lambda stage, mid: 1.5 if (stage, mid) == (DESCRIPTION_STAGE, 8) else 0.05),
-    )
+    # 가장 최근 메일(8)의 첨부 설명은 다른 호출 14개가 모두 끝날 때까지(최대 20초) 붙잡힌다. 다른 칸이 그동안
+    # 다음 항목을 채우면 곧 풀리고, 모은 호출이 모두 끝나기를 기다리는 구조면 20초 뒤 4번째로 끝난다
+    # (2026-11-26 e2e: 칸 9개 중 평균 2개만 일했다). 시간 대신 완료 수로 판정해 부하에 흔들리지 않는다.
+    others = 14
+
+    def delay(stage: str, mid: int) -> float:
+        if (stage, mid) != (DESCRIPTION_STAGE, 8):
+            return 0.05
+        deadline = time.monotonic() + 20
+        while len(fake.calls) < others and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return 0.0
+
+    fake = SlowModels(delay)
+    run(tmp_path, "company", parallel=4, fake=fake)
     assert fake.peak <= 4, fake.peak
-    assert fake.calls.index((DESCRIPTION_STAGE, 8)) >= 10, fake.calls
+    assert fake.calls.index((DESCRIPTION_STAGE, 8)) == others, fake.calls
     assert fake.calls.index((DESCRIPTION_STAGE, 8)) < fake.calls.index((MAIL_STAGE, 8))
 
 

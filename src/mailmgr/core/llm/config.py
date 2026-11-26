@@ -70,6 +70,8 @@ class StageConfig:
     retry_thinking: bool = False
     # 비우면 모델 기본값. CLI 연결에는 보내지 않는다(질문 탭 서브 에이전트·판정 단계 기본 0).
     temperature: float | None = None
+    # 생각할 때의 토큰 한도. 사내·외부 OpenAI 호환 연결에 chat_template_kwargs.reasoning_budget로 보낸다.
+    thinking_budget: int | None = None
 
 
 # v8 승격 비교용 역사적 스냅샷. 이후 패키지 프롬프트·기본값이 바뀌어도 비교 조건을 바꾸지 않는다.
@@ -287,7 +289,12 @@ def _interpretation_v9_sql() -> str:
     for stage in _INTERPRETATION_V8.values():
         conditions = []
         for key, value in asdict(stage).items():
-            if key in {"tool_mode", "retry_thinking", "temperature"}:  # 옛 DB에는 이 열이 없었다.
+            if key in {
+                "tool_mode",
+                "retry_thinking",
+                "temperature",
+                "thinking_budget",
+            }:  # 옛 DB에는 이 열이 없었다.
                 continue
             if value is None:
                 condition = f"{key} IS NULL"
@@ -466,7 +473,9 @@ def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     default = default_stages().get(stage)
     row = _stage_rows(config, stage).get(stage)
     if default is not None:
-        value = replace(default, **(row or {}))
+        # 재시도 생각 모드는 패키지가 정한다. 화면에 칸이 없고 저장된 행은 저장 때 기본값을 굳혀 기본값 변경이
+        # 기존 설정에 닿지 않는다(2026-11-26 스레드 카드·이미지 해석을 켬으로 바꿈).
+        value = replace(default, **{**(row or {}), "retry_thinking": default.retry_thinking})
     elif row is not None:
         value = StageConfig(stage=stage, **row)
     else:
@@ -613,9 +622,14 @@ def save_stage(config: ConfigStore, st: StageConfig) -> None:
     for key in ("stage", "system_prompt", "retry_prompt", "prompt_version"):
         row.pop(key)
 
+    if default is not None:
+        row.pop("retry_thinking")
+
     def update(doc: dict[str, Any]) -> None:
         stages = doc.setdefault("llm", {}).setdefault("stages", {})
         stages.setdefault(st.stage, {}).update(row)
+        if default is not None:
+            stages[st.stage].pop("retry_thinking", None)
 
     config.update_yaml("settings.yaml", update)
     remember_prompt(config, load_stage(config, st.stage))

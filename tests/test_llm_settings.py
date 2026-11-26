@@ -28,17 +28,25 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.service import gateway_vision
 
 
-def test_settings_roundtrip_retry_thinking(tmp_path: Path) -> None:
+def test_retry_thinking_is_package_owned_and_thinking_budget_roundtrips(tmp_path: Path) -> None:
+    # 재시도 생각 모드는 패키지가 정한다(첨부 설계 "외부 API의 생각 모드"). 생각 한도는 단계마다 저장한다.
     app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         stages = {s["stage"]: s for s in client.get("/api/llm/stages").json()["items"]}
-        assert stages["mail_interpretation"].get("retry_thinking") is True
-        for enabled in (False, True):
-            response = client.put("/api/llm/stages/mail_interpretation", json={"retry_thinking": enabled})
-            assert response.status_code == 200 and response.json()["retry_thinking"] is enabled
-            config = default_config_store()
-            assert config.get("llm.stages.mail_interpretation.retry_thinking") is enabled
-            assert load_stage(config, "mail_interpretation").retry_thinking is enabled
+        assert stages["thread_card"]["retry_thinking"] is True
+        assert stages["thread_card"]["thinking_budget"] is None
+        response = client.put(
+            "/api/llm/stages/thread_card", json={"retry_thinking": False, "thinking_budget": 3072}
+        )
+        assert response.status_code == 200
+        assert (response.json()["retry_thinking"], response.json()["thinking_budget"]) == (True, 3072)
+        config = default_config_store()
+        assert config.get("llm.stages.thread_card.thinking_budget") == 3072
+        assert "retry_thinking" not in config.get("llm.stages.thread_card")
+        cleared = client.put("/api/llm/stages/thread_card", json={"thinking_budget": None})
+        assert cleared.json()["thinking_budget"] is None
+        for bad in (64, 200000, "x"):
+            assert client.put("/api/llm/stages/thread_card", json={"thinking_budget": bad}).status_code == 422
 
 
 def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:

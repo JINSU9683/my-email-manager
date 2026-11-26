@@ -250,14 +250,14 @@ def test_retry_build_runs_files_then_cards_then_mails_outside_window(
     ]
 
 
-def test_parallel_setting_defaults_to_eight_and_rejects_out_of_range(tmp_path: Path) -> None:
+def test_parallel_setting_defaults_to_sixteen_and_rejects_out_of_range(tmp_path: Path) -> None:
     """외부 API 해석 동시 처리 수(첨부 설계 "외부 API 동시 해석"). 해석 작업은 다음 묶음부터 새 값을 쓴다."""
     from mailmgr.app.interpretation import load_parallel
     from mailmgr.core.config import default_config_store
 
     settings = Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web")
     with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
-        assert client.get("/api/settings/interpretation-parallel").json() == {"parallel": 8}
+        assert client.get("/api/settings/interpretation-parallel").json() == {"parallel": 16}
         assert client.post("/api/settings/interpretation-parallel", json={"parallel": 9}).json() == {
             "parallel": 9
         }
