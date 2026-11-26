@@ -9,9 +9,10 @@ const STORAGE_KEY = 'mailmgr.theme'
 function initialTheme(): Theme {
   try {
     const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved === 'light' || saved === 'system') return saved
-  } catch { /* A restricted browser still gets the default dark theme. */ }
-  return 'dark'
+    if (saved === 'dark' || saved === 'system') return saved
+  } catch { /* A restricted browser still gets the default light theme. */ }
+  // 다른 탭이 모두 밝은 화면이라 기본은 라이트다(2026-11-26 e2e: 질문 탭만 어두웠다).
+  return 'light'
 }
 
 export function QaRoot({ children }: { children: ReactNode }) {

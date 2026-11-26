@@ -11,13 +11,13 @@ type Attachment = {
 }
 type Copy = { source: string | null; folder: string | null; status: string }
 type QuotedBy = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; copies: Copy[] }
-type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null; restored: boolean; has_attachments: boolean; normalized: boolean; status: string | null }
+type ThreadMail = { id: number; subject: string; sender_name: string | null; sender_address: string | null; sent_at: string | null; preview: string | null; restored: boolean; has_attachments: boolean; normalized: boolean; status: string | null; outside?: boolean }
 type Mail = {
   id: number; subject: string; sender_name: string | null; sender_address: string | null
   sent_at: string | null; received_at: string | null; restored: boolean; status: string | null
   recipients: Person[]; categories: string[]; copies: Copy[]; quoted_by: QuotedBy[]
   attachments: Attachment[]; thread: ThreadMail[]; body_url: string; external_images: number; external_allowed: boolean
-  summary: string | null; interpretation_url: string | null
+  summary: string | null; interpretation_url: string | null; outside?: boolean
 }
 type Evidence = { text: string; part: string; attachment_id: number | null; blob_hash: string | null }
 type ViewerHighlight = { text: string; fallback?: string; attachmentId?: number | null; blobHash?: string | null }
@@ -188,6 +188,7 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
         <p className="date">보낸 시각 {date(mail.sent_at)} · 받은 시각 {date(mail.received_at)}</p>
         <p>{STATES[mail.status ?? 'pending'] ?? mail.status}{mail.categories.length > 0 && ` · 범주: ${mail.categories.join(', ')}`}</p>
         {mail.copies.map((copy, i) => <p key={i} className="muted">{copy.source} / {copy.folder} {COPY_STATES[copy.status] && `· ${COPY_STATES[copy.status]}`}</p>)}
+        {mail.outside && <p className="hint" role="note">가져오기 시작일 전 메일이라 검색·질문·메일함에서 숨깁니다. 설정 → 일반에서 시작일을 앞당기면 다시 보입니다.</p>}
         {mail.restored && <section className="quoted-by" aria-label="인용한 메일">
           <p className="hint">원본 없음(인용에서 복원) · 아래 메일의 인용에서 읽었습니다. Outlook에서는 이 메일들로 찾아보세요.</p>
           {mail.quoted_by.length ? <ol>{mail.quoted_by.map(q => <li key={q.id}>
@@ -223,7 +224,7 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
       </section><aside className="card thread-list"><h3>같은 스레드 · {thread.length}통</h3><ol>{thread.map(item => <li key={item.id} className={item.id === mail.id ? 'current' : ''}><a href={`/mail/${item.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(item.id) } : undefined} aria-current={item.id === mail.id ? 'page' : undefined}>
         <MailListContent sender={item.sender_name || item.sender_address || '알 수 없음'} senderTitle={person(item.sender_name, item.sender_address)}
           subject={item.subject} date={item.sent_at} preview={item.preview} hasAttachments={item.has_attachments}
-          details={item.restored ? <span>원본 없음(인용에서 복원)</span> : undefined} />
+          details={item.restored || item.outside ? <>{item.restored && <span>원본 없음(인용에서 복원)</span>}{item.outside && <span title="가져오기 시작일 전 메일이라 검색·메일함에서 숨깁니다">기간 밖</span>}</> : undefined} />
       </a></li>)}</ol></aside></div>
     </>}
   </Main></div>

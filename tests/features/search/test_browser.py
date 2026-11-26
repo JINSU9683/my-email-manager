@@ -135,7 +135,8 @@ def test_sort_without_request_stop_and_url(store: Store, monkeypatch: pytest.Mon
         assert len(calls) == 1
         page.get_by_label("결과 정렬").select_option("keyword")
         pending[0].fulfill(json=screen_payload())
-        sync_api.expect(page.get_by_text("보강된 결과 0건 추가", exact=True)).to_be_visible()
+        sync_api.expect(page.get_by_text("검색 결과 보강 중…", exact=True)).to_be_hidden()
+        assert page.get_by_text("보강된 결과 0건 추가", exact=True).count() == 0
         sync_api.expect(page.locator(".search-group h3").first).to_have_text("키워드 선두")
         page.screenshot(path=str(artifacts / "search-sorted.png"), full_page=True)
         page.get_by_role("textbox", name="찾을 메일").fill("중지할 입력")
@@ -222,7 +223,7 @@ def test_health_poll_priority_navigation_and_stage_table(
         state["build"] = {"state": "running", "kind": "search.index", "progress_done": 3, "progress_total": 8}
         page.clock.fast_forward(5000)
         sync_api.expect(
-            page.get_by_role("button", name="적재 실행 중 · 검색 색인 · 3/8", exact=True)
+            page.get_by_role("button", name="가져오기 실행 중 · 검색 색인 · 3/8", exact=True)
         ).to_be_visible()
         state["build"].update(state="paused", pause_reason="user_active", resume_in_seconds=120)
         page.clock.fast_forward(5000)
@@ -244,7 +245,7 @@ def test_health_poll_priority_navigation_and_stage_table(
         sync_api.expect(page.get_by_role("button", name="서버 연결 끊김", exact=True)).to_be_visible()
         page.get_by_role("button", name="서버 연결 끊김", exact=True).click()
         page.clock.run_for(500)
-        sync_api.expect(page.get_by_role("table", name="적재 단계 진행")).to_be_visible()
+        sync_api.expect(page.get_by_role("table", name="가져오기 단계 진행")).to_be_visible()
         sync_api.expect(page.locator("#build-progress tbody tr")).to_have_count(7)
         sync_api.expect(page.locator("#build-progress")).to_be_in_viewport()
         assert page.locator("#build-progress tbody tr").count() == 7
@@ -422,7 +423,9 @@ def test_setup_next_is_enabled_after_first_searchable_wave(
         sync_api.expect(page.get_by_role("button", name="다음", exact=True)).to_be_disabled()
         usable = True
         sync_api.expect(
-            page.get_by_text("바로 쓸 수 있음 · 최근 3통 검색 가능 · 나머지 6통 배경에서 적재 중", exact=True)
+            page.get_by_text(
+                "바로 쓸 수 있음 · 메일 3통 검색 가능 · 나머지 처리는 배경에서 진행 중", exact=True
+            )
         ).to_be_visible()
         sync_api.expect(page.get_by_role("button", name="다음", exact=True)).to_be_enabled()
         page.get_by_role("button", name="다음", exact=True).click()

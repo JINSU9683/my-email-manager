@@ -15,6 +15,7 @@ from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
 
+from mailmgr.core.config.start_date import in_range
 from mailmgr.core.embedding import Embedding, EmbeddingNotReady
 from mailmgr.core.embedding.readiness import query_readiness_budget
 from mailmgr.core.jobs import GpuLease
@@ -147,8 +148,11 @@ class SearchService:
         tuning: SearchTuning = TUNING,
         today: Callable[[], date] = date.today,
         rewrite_clock: Callable[[], float] = perf_counter,
+        cutoff: Callable[[], str | None] = lambda: None,
     ) -> None:
         self.embedding, self.rewrite_call, self.reranker = embedding, rewrite_call, reranker
+        # 가져오기 시작일 경계(UTC). 검색마다 읽어 그보다 이른 메일을 늘 뺀다(검색 설계 "② 필터").
+        self.cutoff = cutoff
         self.lease = lease or GpuLease({"reranker": reranker.unload if reranker else lambda: None})
         self.tokenizer, self.tuning, self.today = tokenizer or default_tokenizer(), tuning, today
         self._rewrite_clock = rewrite_clock
@@ -431,6 +435,7 @@ class _Request:
         attachments: bool = True,
     ) -> None:
         self.s, self.conn, self.filters, self.attachments = service, conn, filters, attachments
+        self.cutoff = service.cutoff()
         self.addresses = {a for p in people for a in p["addresses"]}
         self.rows: dict[int, sqlite3.Row | None] = {}
         self.chunks: dict[int, tuple[int, int]] = {}  # mail → (best rank, chunk id)
@@ -488,7 +493,7 @@ class _Request:
             return []
         model = self.s.embedding.model_name
         eligible_json = None
-        if self.filters.from_date or self.filters.to_date or self.addresses:
+        if self.filters.from_date or self.filters.to_date or self.addresses or self.cutoff:
             eligible: set[int] = set()
             for tid, mid in self.conn.execute("SELECT c.thread_id,tm.mail_id" + _THREAD_MEMBERS, (model,)):
                 check_cancel()
@@ -530,6 +535,8 @@ class _Request:
             return False
         stamp = (row["received_at"] or row["sent_at"] or "")[:10]
         if (self.filters.from_date or self.filters.to_date) and not stamp:
+            return False
+        if not in_range(row["received_at"] or row["sent_at"], self.cutoff):
             return False
         if (self.filters.from_date and stamp < self.filters.from_date) or (
             self.filters.to_date and stamp > self.filters.to_date

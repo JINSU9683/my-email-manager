@@ -8,6 +8,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
+from datetime import date as LocalDate
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -19,8 +20,10 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
+from mailmgr.app.build.estimate import speeds, stored_days
 from mailmgr.app.build.models import ModelDownloads, cached_model, candidates, validate_model
 from mailmgr.app.build.runs import log_run
+from mailmgr.app.build.scan import SCAN_KEY, ScanRunner
 from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.waves import pending_pipeline_count
@@ -30,6 +33,7 @@ from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import PARALLEL_KEY, WINDOW_KEY, backlog, load_parallel, load_window
 from mailmgr.app.llm_trials import Trials
+from mailmgr.core.config.start_date import load_cutoff, load_start_date, save_start_date
 from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.jobs.wait import rate_waits
 from mailmgr.core.llm import (
@@ -86,8 +90,8 @@ def busy(store: Store) -> bool:
 
 
 BUSY_MESSAGE = (
-    "적재가 진행 중이거나 일시정지 상태라 지금은 바꿀 수 없습니다."
-    " 상단 상태 배지에서 '지금 재개'로 적재를 끝낸 뒤 다시 시도하세요."
+    "가져오기가 진행 중이거나 일시정지 상태라 지금은 바꿀 수 없습니다."
+    " 상단 상태 배지에서 '지금 재개'로 가져오기를 끝낸 뒤 다시 시도하세요."
 )
 # 화면에 보이는 단계 이름(web/src/llm-settings.tsx의 LABELS와 같다).
 STAGE_LABELS = {
@@ -209,6 +213,11 @@ class FallbackIn(BaseModel):
     enabled: bool
 
 
+class StartDateIn(BaseModel):
+    # 가져오기 시작일(로컬 날짜). null이면 전부(초기 구축 설계 "가져오기 시작일").
+    date: LocalDate | None = None
+
+
 class ParallelIn(BaseModel):
     parallel: int = Field(ge=1, le=16, strict=True)
 
@@ -288,7 +297,7 @@ def _wave_counts(
         # 정규화를 끝낸 현재 배치도 후속 단계가 남아 있다. 고정 대상을 별도 한 배치로 세어
         # 정규화 도중 전체 배치 수가 줄거나 새 메일이 현재 배치에 끼어들지 않게 한다.
         # 공용 COUNT 뒤 새 원본이 커밋되어도 다음 폴링 전까지 음수 배치 수를 보이지 않는다.
-        pending = max(0, pending - pending_pipeline_count(store.writer, ids))
+        pending = max(0, pending - pending_pipeline_count(store.writer, ids, load_cutoff(store.config)))
         total = current + (pending + size - 1) // size
         if ids:
             query = "SELECT COALESCE(received_at,sent_at) FROM mail WHERE id IN ("
@@ -343,7 +352,11 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
         ).fetchone()[0]
     )
     if options.get("wave_mode"):
-        remaining = pending_pipeline_count(store.writer) if pending_total is None else pending_total
+        remaining = (
+            pending_pipeline_count(store.writer, cutoff=load_cutoff(store.config))
+            if pending_total is None
+            else pending_total
+        )
     totals: dict[str, int] = {}
     for step in steps:
         totals[step["kind"]] = totals.get(step["kind"], 0) + int(step["progress_done"] or 0)
@@ -371,7 +384,7 @@ def stage_progress(
     """물결을 일곱 단계로 합치고 전체 이력의 처리 수를 별도로 유지한다."""
     build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
     rows = conn.execute(
-        "SELECT s.kind,s.build_id,j.id AS job_id,j.state,j.progress_done,"
+        "SELECT s.kind,s.build_id,s.result,j.id AS job_id,j.state,j.progress_done,"
         " COALESCE(j.finished_at,c.updated_at,j.started_at) AS last_at,"
         " (b.state!='cancelled' AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0"
         " AND (j.error IS NOT NULL OR EXISTS(SELECT 1 FROM job_failure f"
@@ -397,6 +410,10 @@ def stage_progress(
                 state = "running"
             elif current and all(s == "done" for s in states):
                 state = "done"
+            elif "done" in states:
+                # 앞 배치를 끝내고 다음 배치를 기다리는 단계.
+                # "대기"에 처리 수가 붙어 헷갈렸다(2026-11-26 e2e).
+                state = "partial"
         elif current and all(s == "done" for s in states):
             # 끝난 빌드도 이번에 모두 끝낸 단계는 "완료"로 보인다. 실패 표시는 오류 칸이 맡는다.
             state = "done"
@@ -408,6 +425,9 @@ def stage_progress(
                 "cumulative": sum(r["progress_done"] or 0 for r in members),
                 "last_at": max((r["last_at"] for r in members if r["last_at"]), default=None),
                 "error": "처리 실패 · 최근 오류를 확인하세요" if any(r["error"] for r in current) else None,
+                # 해석 시간대 밖이라 이번 실행이 해석을 미뤘다. 화면이 이유와 시간대를 보인다.
+                "deferred": kind == RECENT
+                and any(json.loads(r["result"] or "{}").get("deferred") for r in current),
                 "rate_wait_seconds": max(
                     (
                         (waits or {})[r["job_id"]]
@@ -434,7 +454,7 @@ def recent_build_errors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             " AND NOT EXISTS(SELECT 1 FROM build_step s JOIN build b ON b.id=s.build_id"
             " WHERE (s.job_id=j.id OR EXISTS(SELECT 1 FROM json_each(s.result,'$.jobs') x"
             " WHERE x.value=j.id)) AND b.state='cancelled')"
-            " UNION ALL SELECT COALESCE(finished_at,created_at),'적재 실행 실패',NULL FROM build"
+            " UNION ALL SELECT COALESCE(finished_at,created_at),'가져오기 실행 실패',NULL FROM build"
             " WHERE error IS NOT NULL AND state!='cancelled' ORDER BY time DESC LIMIT 20"
         )
     ]
@@ -454,6 +474,7 @@ def make_router(
 ) -> APIRouter:
     r = APIRouter(prefix="/api", tags=["build"])
     trials = Trials()
+    scans = ScanRunner(settings.data_dir)
 
     @r.get("/llm/tests/{test_id}")
     async def trial_status(test_id: str) -> dict[str, int | bool | None]:
@@ -572,7 +593,7 @@ def make_router(
         store = get_store()
         # 연결도 LLM 호출마다 다시 읽으므로 적재 중에도 저장하고 다음 호출부터 쓴다.
         old = next((ep for ep in list_endpoints(store.config) if ep.name == body.name), None)
-        credential = old.credential_name if old else None
+        credential = kept_credential(body.name, old)
         if body.api_key is not None:
             try:
                 WindowsCredentialStore().set(body.name, body.api_key.get_secret_value())
@@ -607,6 +628,27 @@ def make_router(
         except Exception as exc:
             raise HTTPException(400, "저장된 키를 읽지 못했습니다") from exc
         return {"api_key": key}
+
+    def kept_credential(name: str, old: Endpoint | None) -> str | None:
+        """키 칸을 비웠을 때 쓸 자격 증명 이름. 저장된 연결의 키, 없으면 이 앱이 같은 이름으로 저장해 둔 키.
+
+        설정 폴더를 새로 만들어도 Windows 자격 증명(`mailmgr:<이름>`)은 남는다. 안내문 "빈 칸이면 기존 키를
+        유지"대로 그 키를 쓴다(2026-11-26 e2e: 401만 보였다).
+        """
+        if old and old.credential_name:
+            return old.credential_name
+        try:
+            return name if WindowsCredentialStore().get(name) else None
+        except Exception:
+            return None
+
+    def auth_hint(detail: str) -> str:
+        if any(
+            mark in detail
+            for mark in ("401", "403", "Unauthorized", "AuthenticationError", "PermissionDenied")
+        ):
+            return f"{detail} · API 키를 확인하세요(키 칸을 비우면 저장된 키를 씁니다)"
+        return detail
 
     def scoped(ep: Endpoint, api_key: str | None) -> tuple[LlmGateway, Endpoint]:
         gw = gateway(settings)
@@ -646,7 +688,12 @@ def make_router(
         except Exception as exc:
             ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
         ok, detail = redact(gw, ep, api_key, ok, detail)
-        return {"ok": ok, "seconds": seconds, "detail": detail, "test_supported": True}
+        return {
+            "ok": ok,
+            "seconds": seconds,
+            "detail": detail if ok else auth_hint(detail),
+            "test_supported": True,
+        }
 
     async def perform_discover(
         ep: Endpoint, api_key: str | None = None, test_id: str | None = None
@@ -668,7 +715,7 @@ def make_router(
         return {
             "ok": ok,
             "seconds": round(time.perf_counter() - started, 2),
-            "detail": detail,
+            "detail": detail if ok else auth_hint(detail),
             "models": models[:500],
             "listing_supported": supported,
         }
@@ -682,7 +729,7 @@ def make_router(
             EndpointKind(body.kind),
             body.base_url,
             frozenset(DataClass),
-            old.credential_name if old else None,
+            kept_credential(body.name, old),
             body.rpm,
         )
 
@@ -775,7 +822,10 @@ def make_router(
     async def gpu_settings() -> dict[str, Any]:
         store = get_store()
         embedding = get_setting(store, "embedding.model") or "nlpai-lab/KURE-v3"
-        names: dict[str, GpuUser] = {st.model: "ollama" for st in list_stages(store.config)}
+        # GPU를 쓰는 이 PC의 모델만 보인다. 사내·외부 API·CLI 연결 모델은 필요량을 정할 일이 없다.
+        names: dict[str, GpuUser] = {
+            st.model: "ollama" for st in list_stages(store.config) if st.endpoint == "ollama"
+        }
         names[embedding] = "embedding"
         reranker = get_setting(store, "search.reranker_model")
         if reranker:
@@ -820,6 +870,58 @@ def make_router(
         # 해석 작업은 묶음마다 이 값을 읽으므로 진행 중인 해석도 다음 묶음부터 쓴다.
         get_store().config.set(PARALLEL_KEY, body.parallel)
         return {"parallel": body.parallel}
+
+    @r.get("/settings/start-date")
+    async def start_date() -> dict[str, Any]:
+        store = get_store()
+        value = load_start_date(store.config)
+        return {
+            "date": value.isoformat() if value else None,
+            "scan": get_setting(store, SCAN_KEY),
+            "stored": stored_days(store.writer),
+            "speeds": speeds(store.writer),
+            "first_batch": WAVE_SIZES["initial"],
+        }
+
+    @r.post("/settings/start-date")
+    async def save_start(body: StartDateIn) -> dict[str, Any]:
+        store = get_store()
+        old = load_start_date(store.config)
+        save_start_date(store.config, body.date)
+        build = None
+        # 앞당기거나 비우면 빠졌던 메일을 지금 가져온다. 늦추면 저장만 하고 기간 밖 메일은 숨긴다.
+        earlier = old is not None and (body.date is None or body.date < old)
+        if earlier and get_setting(store, "setup.completed_at"):
+            ids = [
+                int(row[0])
+                for row in store.writer.execute(
+                    "SELECT id FROM source WHERE kind='pst' AND status!='unregistered' ORDER BY id"
+                )
+            ]
+            if (
+                ids
+                or store.writer.execute(
+                    "SELECT 1 FROM source WHERE kind='outlook' AND status='active'"
+                ).fetchone()
+            ):
+                build = (await submit("pst_add", ids))["id"]
+        return {"date": body.date.isoformat() if body.date else None, "build": build}
+
+    @r.post("/sources/scan")
+    async def scan_start() -> dict[str, Any]:
+        return scans.start()
+
+    @r.get("/sources/scan")
+    async def scan_status() -> dict[str, Any]:
+        status = scans.status()
+        if status["state"] != "running":
+            status["result"] = get_setting(get_store(), SCAN_KEY)
+        return status
+
+    @r.post("/sources/scan/stop")
+    async def scan_stop() -> dict[str, str]:
+        scans.stop()
+        return {"status": "ok"}
 
     @r.post("/sources/{source_id}/fallback")
     async def fallback_source(source_id: int, body: FallbackIn) -> dict[str, str]:
@@ -959,7 +1061,7 @@ def make_router(
             " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
         ).fetchall()
         # 미처리 수는 모든 빌드가 같은 저장소를 보므로 한 응답에서 한 번만 센다.
-        pending_total = pending_pipeline_count(store.writer) if rows else 0
+        pending_total = pending_pipeline_count(store.writer, cutoff=load_cutoff(store.config)) if rows else 0
         items = [build_status(store, row[0], pending_total=pending_total) for row in rows]
         for item in items:
             # 멈춤 요청 뒤 묶음 경계까지는 아직 running이다. 화면이 "일시정지하는 중"을 보이게 한다.

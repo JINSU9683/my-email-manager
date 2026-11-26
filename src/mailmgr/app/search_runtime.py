@@ -6,8 +6,9 @@ import hashlib
 import json
 import logging
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
+from functools import partial
 from threading import Event, RLock, Thread
 from time import monotonic, sleep
 
@@ -23,6 +24,7 @@ from mailmgr.app.model_host import (
     RemoteTokenizer,
 )
 from mailmgr.core.config import config_store
+from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.jobs import GpuLease, JobInterrupted
 from mailmgr.core.llm import (
     DataClass,
@@ -41,6 +43,8 @@ from mailmgr.features.search.evaluation import run_evaluation
 from mailmgr.features.search.query import SearchService
 
 QUERY_REWRITE_STAGE = "query_rewrite"
+# 사내·외부 API 질의 변환의 최소 대기 시간(초).
+EXTERNAL_REWRITE_TIMEOUT = 30.0
 RERANKER_SETTING = "search.reranker_model"
 # 기본은 끔: 샘플 평가에서 리랭커가 조정한 RRF보다 낫지 않았고 4B는 8GB GPU에서 너무 느렸다.
 RERANKER_CHOICES = ("nlpai-lab/KURE-Reranker-nano", "Qwen/Qwen3-Reranker-4B")
@@ -261,13 +265,24 @@ class SearchRuntime:
         name = json.loads(row[0]) if row else None
         return name if isinstance(name, str) and name else None
 
+    def rewrite_limit(self) -> float:
+        """질의 변환을 기다리는 시간. 로컬 Ollama는 8초 상한, 사내·외부 API는 단계 값과 30초 중 긴 값.
+
+        외부 API 모델은 한 번에 10~15초가 걸려 8초 고정 상한에 매번 걸렸다(2026-11-26 e2e). 첫 결과는 변환을
+        기다리지 않으므로 늘어난 시간은 보강 결과에만 걸린다(검색 설계 ① 질의 변환).
+        """
+        stage = load_stage(self.config, QUERY_REWRITE_STAGE)
+        if stage.endpoint == "ollama":
+            return min(stage.timeout, TUNING.rewrite_timeout)
+        return max(stage.timeout, EXTERNAL_REWRITE_TIMEOUT)
+
     def rewrite(self, question: str, today: date) -> str:
         started = monotonic()
         store = Store(self.settings.data_dir)
         try:
             llm = LlmGateway(WindowsCredentialStore(), self.settings.data_dir / "logs", config=self.config)
             stage = load_stage(self.config, QUERY_REWRITE_STAGE)
-            deadline = started + min(stage.timeout, TUNING.rewrite_timeout)
+            deadline = started + self.rewrite_limit()
 
             def invoke() -> LlmResult:
                 return llm.invoke(
@@ -299,7 +314,14 @@ class SearchRuntime:
     def service(self, conn: sqlite3.Connection) -> SearchService:
         self.configure(conn)
         reranker = self.reranker if self.reranker_choice(conn) is not None else None
-        return SearchService(self.embedding, rewrite_call=self.rewrite, reranker=reranker, lease=self.lease)
+        return SearchService(
+            self.embedding,
+            rewrite_call=self.rewrite,
+            reranker=reranker,
+            lease=self.lease,
+            tuning=replace(TUNING, rewrite_timeout=self.rewrite_limit()),
+            cutoff=partial(load_cutoff, self.config),
+        )
 
     def release_build(self) -> None:
         for user in ("embedding", "ollama"):

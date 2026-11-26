@@ -431,7 +431,8 @@ def test_connection_rpm_wait_countdown_stop_and_build_wait_display(
                 ),
             )
             page.goto(f"http://127.0.0.1:{port}/#sources")
-            expect(page.get_by_role("table", name="적재 단계 진행")).to_contain_text("요청 한도 대기 23초")
+            table = page.get_by_role("table", name="가져오기 단계 진행")
+            expect(table).to_contain_text("요청 한도 대기 23초")
             page.screenshot(path=str(captures / "build-wait.png"), full_page=True)
             browser.close()
     finally:

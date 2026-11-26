@@ -18,6 +18,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
 from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
@@ -165,7 +166,10 @@ class QaReader:
             + mail_relation()
             + ") i JOIN ("
             + mailbox_states()
-            + ") s ON s.mail_id=i.id) "
+            + ") s ON s.mail_id=i.id"
+            # 가져오기 시작일보다 이른·날짜 없는 메일은 질문 읽기 도구 전부에서 숨긴다(검색 설계 "② 필터").
+            + (" WHERE i.time>=" + cutoff_literal(cutoff) if (cutoff := load_cutoff(self.config)) else "")
+            + ") "
         )
 
     def identity(self) -> Identity:

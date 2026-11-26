@@ -107,6 +107,11 @@ class QaDocument(ConfigModel):
     evidence_mode: Literal["grader", "direct"] = "grader"
 
 
+class Capture(ConfigModel):
+    # 가져오기 시작일(로컬 날짜). 없으면 전부 가져온다(수집 설계 "가져오기 시작일").
+    start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
 class SettingsDocument(ConfigModel):
     version: Literal[1] = 1
     viewer: Viewer = Field(default_factory=Viewer)
@@ -116,3 +121,4 @@ class SettingsDocument(ConfigModel):
     llm: LlmDocument = Field(default_factory=LlmDocument)
     profile: ProfileDocument = Field(default_factory=ProfileDocument)
     qa: QaDocument = Field(default_factory=QaDocument)
+    capture: Capture = Field(default_factory=Capture)

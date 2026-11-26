@@ -122,7 +122,7 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         assert abs(theme_position["y"] - qa_position["y"]) <= 2
         tab.click()
         sync_api.expect(page.get_by_role("heading", name="스레드 카드", exact=True)).to_have_count(1)
-        recent_threads = board.get_by_role("region", name="최근 변경", exact=True)
+        recent_threads = board.get_by_role("region", name="최근 메일 순", exact=True)
         sync_api.expect(recent_threads.get_by_role("region", name="오늘")).to_contain_text("첫 합성 카드")
         sync_api.expect(recent_threads.get_by_role("region", name="어제")).to_contain_text("카드 실패")
         within_week = recent_threads.get_by_role("region", name="지난 7일")

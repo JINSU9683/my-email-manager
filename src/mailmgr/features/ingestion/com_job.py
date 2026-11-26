@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, Protocol
 
+from mailmgr.core.config.start_date import in_range
 from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
 from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.outlook import OutlookUnavailableError, launch_with_retries
@@ -92,8 +93,11 @@ class ComCaptureJob:
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         chunk: int = CHUNK_SIZE,
+        cutoff: Callable[[], str | None] = lambda: None,
     ) -> None:
         self.blobs = blobs
+        # 가져오기 시작일 경계(UTC). 묶음마다 다시 읽는다(수집 설계 "가져오기 시작일").
+        self.cutoff = cutoff
         self.chunk = chunk
         # (작업 번호, 폴더 번호, 목록 받은 시각, 목록). 폴더가 끝나거나 작업이 바뀌면 버린다.
         self._listing: tuple[int, int, datetime, list[CopyRef]] | None = None
@@ -163,10 +167,17 @@ class ComCaptureJob:
         listed_at, refs = listing[2], listing[3]
 
         processed = 0
+        cutoff = self.cutoff()
         for ref in refs[mi : mi + self.chunk]:
             processed += 1
             if ref.received_at is not None and (oldest_received is None or ref.received_at < oldest_received):
                 oldest_received = ref.received_at
+            if (
+                cutoff is not None
+                and not in_range(ref.received_at, cutoff)
+                and not cap.known_copy(source_id, ref.copy_key)
+            ):
+                continue  # 시작일 밖의 처음 보는 항목은 가져오지 않는다
             if fetched >= limit and self._needs_fetch(ctx.conn, source_id, ref):
                 complete = False  # 남은 항목은 다음 실행으로
                 continue

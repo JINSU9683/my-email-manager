@@ -158,3 +158,6 @@
   font-family: var(--font-mono);
   font-variant-ligatures: none;
 }
+
+/* 설정 카드의 체크박스는 한 줄에 하나씩(2026-11-26 e2e: 두 개가 한 줄에 붙어 보였다). */
+.checkbox-stack > label { display: flex; align-items: center; gap: 0.4rem; margin: 0.25rem 0; }

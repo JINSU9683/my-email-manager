@@ -9,6 +9,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
+from functools import partial
 from time import monotonic
 from typing import Any, TypeVar
 
@@ -26,6 +27,7 @@ from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import config_store
+from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.jobs import GpuLease, JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
@@ -65,8 +67,10 @@ def default_handlers(
         session = connect_outlook(True)
         return session.mailbox(), session.close
 
-    result[PST_CAPTURE] = PstCaptureJob(store.blobs, batch_size=1)
-    result[COM_CAPTURE] = ComCaptureJob(store.blobs, open_mailbox, chunk=1)
+    # 가져오기 시작일은 묶음마다 다시 읽어 설정을 바꾸면 진행 중인 읽기도 다음 묶음부터 따른다.
+    cutoff = partial(load_cutoff, store.config)
+    result[PST_CAPTURE] = PstCaptureJob(store.blobs, batch_size=1, cutoff=cutoff)
+    result[COM_CAPTURE] = ComCaptureJob(store.blobs, open_mailbox, chunk=1, cutoff=cutoff)
     return result
 
 
@@ -222,7 +226,7 @@ def cancel_build(store: Store, bid: int, settings: Settings) -> None:
         if row["state"] == "cancelled":
             return
         if row["kind"] == "rebuild_index" or row["state"] not in {"queued", "running", "paused", "failed"}:
-            raise ValueError("대기·진행·일시정지·실패한 적재만 취소할 수 있습니다")
+            raise ValueError("대기·진행·일시정지·실패한 가져오기만 취소할 수 있습니다")
         now = now_utc()
         conn.execute(
             "UPDATE job SET state='failed',params=json_set(params,'$.cancelled',json('true')),"  # noqa: S608 -- 고정 SQL
@@ -407,7 +411,7 @@ class BuildWorker:
                 "paused",
                 "failed",
             }:
-                raise ValueError("대기·진행·일시정지·실패한 적재만 취소할 수 있습니다")
+                raise ValueError("대기·진행·일시정지·실패한 가져오기만 취소할 수 있습니다")
             self.cancel(bid)
             return str(row["state"])
 
@@ -535,7 +539,9 @@ class BuildWorker:
                             key = str(arguments["wave"])
                             if key not in selected:
                                 selected[key] = pending_pipeline(
-                                    conn, int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
+                                    conn,
+                                    int(options.get("wave_size", WAVE_SIZES[row["kind"]])),
+                                    load_cutoff(store.config),
                                 )
                                 conn.execute(
                                     "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
@@ -555,7 +561,9 @@ class BuildWorker:
                                     conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
                                 )
                                 if "wave_total_mails" not in options:
-                                    options["wave_total_mails"] = pending_pipeline_count(conn)
+                                    options["wave_total_mails"] = pending_pipeline_count(
+                                        conn, cutoff=load_cutoff(store.config)
+                                    )
                                     conn.execute(
                                         "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
                                     )
@@ -658,7 +666,8 @@ class BuildWorker:
                 )
             options["completed_mails"] = sum(len(ids) for ids in options.get("wave_mail_ids", {}).values())
             size = int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
-            pending = pending_pipeline_count(conn) if pending_pipeline(conn, 1) else 0
+            cutoff = load_cutoff(store.config)
+            pending = pending_pipeline_count(conn, cutoff=cutoff) if pending_pipeline(conn, 1, cutoff) else 0
             # 정한 배치 수를 다 써도, 적재 중 새로 생긴 메일(인용 복원 메일 등)이 첫 배치 한도 안에 들면
             # 같은 빌드에서 이어 처리한다. 그렇지 않으면 "다음 정기 실행"까지 검색되지 않는다
             # (2026-11-26 파일럿 e2e).

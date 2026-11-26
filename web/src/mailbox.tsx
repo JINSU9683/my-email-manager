@@ -3,6 +3,7 @@ import { FilterChip } from './filter-chip.tsx'
 import { request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
 import { MailListContent } from './mail-list.tsx'
+import { RECORD_ONLY_HINT } from './lib/labels.ts'
 
 type Person = { name: string | null; address: string | null }
 type Line = {
@@ -124,13 +125,14 @@ export function MailboxView() {
     finally { if (id === generation.current) setExpanding(null) }
   }
   const choose = (mid: number) => { open(mid); list.current?.focus({ preventScroll: true }) }
-  const rowText = (row: Line) => <MailListContent
+  // 스레드 펼치기는 그 스레드 줄 안에 둔다(2026-11-26 e2e: 줄 아래 따로 떠 있어 어느 스레드 것인지 헷갈렸다).
+  const rowText = (row: Line, top = false) => <MailListContent
     className="mailbox-row-top"
     sender={`${row.participants.map(p => p.name || p.address || '알 수 없음').join(', ')}${row.participant_count > 3 ? ` 외 ${row.participant_count - 3}` : ''}`}
     senderTitle={row.participants.map(p => [p.name, p.address].filter(Boolean).join(' · ')).join(', ')}
     subject={row.subject} date={row.time} preview={row.summary} fallback={row.summary_fallback}
     hasAttachments={row.has_attachments}
-    details={<>{view === 'thread' && row.mail_count > 1 && <span>{row.mail_count}통</span>}{row.record_only && <span>기록 전용</span>}{row.restored && <span>인용에서 복원</span>}{row.not_indexed && <span className="search-badge">색인 전</span>}{result?.show_interpretation_pending && row.interpretation_pending && <span className="search-badge">해석 대기</span>}</>}
+    details={<>{top && view === 'thread' && row.thread_id && row.mail_count > 1 && <button type="button" className="mailbox-expand" disabled={expanding === row.thread_id} aria-expanded={!!expanded[row.thread_id]} onClick={e => { e.stopPropagation(); void expand(row.thread_id!) }}>{expanded[row.thread_id] ? '스레드 접기' : `스레드 펼치기 · ${row.mail_count}통`}</button>}{row.record_only && <span title={RECORD_ONLY_HINT}>기록 전용</span>}{row.restored && <span>인용에서 복원</span>}{row.not_indexed && <span className="search-badge">색인 전</span>}{result?.show_interpretation_pending && row.interpretation_pending && <span className="search-badge">해석 대기</span>}</>}
   />
 
   return <section className={`mailbox-layout${selected ? ' reading' : ''}`}>
@@ -172,8 +174,7 @@ export function MailboxView() {
           open(mid); list.current?.querySelector(`[data-mail-id="${mid}"]`)?.scrollIntoView({ block: 'nearest' })
         }}>
         {result?.items.map(row => <div className="mailbox-group" key={row.id}>
-          <div role="option" aria-selected={row.mail_id === selected} data-mail-id={row.mail_id} className={`mailbox-row${row.record_only ? ' record-only' : ''}`} onClick={() => choose(row.mail_id)}>{rowText(row)}</div>
-          {view === 'thread' && row.thread_id && row.mail_count > 1 && <button className="mailbox-expand" disabled={expanding === row.thread_id} aria-expanded={!!expanded[row.thread_id]} onClick={() => void expand(row.thread_id!)}>{expanded[row.thread_id] ? '스레드 접기' : `스레드 펼치기 · ${row.mail_count}통`}</button>}
+          <div role="option" aria-selected={row.mail_id === selected} data-mail-id={row.mail_id} className={`mailbox-row${row.record_only ? ' record-only' : ''}`} onClick={() => choose(row.mail_id)}>{rowText(row, true)}</div>
           {view === 'thread' && expanded[row.thread_id ?? 0]?.map(child => <div role="option" aria-selected={child.mail_id === selected} data-mail-id={child.mail_id} key={child.id} className={`mailbox-row mailbox-child${child.record_only ? ' record-only' : ''}`} onClick={() => choose(child.mail_id)}>{rowText(child)}</div>)}
         </div>)}
         <div ref={sentinel} className="mailbox-sentinel" />
@@ -209,5 +210,5 @@ export function MailboxSettings() {
     catch (e) { setBlockImages(previous); setError(String(e)) }
     finally { setBusy(false) }
   }
-  return <section className="card"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />해석 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단</label><p className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</p>{error && <p role="alert" className="error">{error}</p>}</section>
+  return <section className="card checkbox-stack"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />해석 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단</label><p className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</p>{error && <p role="alert" className="error">{error}</p>}</section>
 }

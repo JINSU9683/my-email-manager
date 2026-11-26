@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.mailbox import (
@@ -39,13 +40,15 @@ def save_mailbox_settings(config: ConfigStore, value: bool) -> dict[str, bool]:
     return mailbox_settings(config)
 
 
-def mailbox_target() -> str:
+def mailbox_target(cutoff: str | None = None) -> str:
+    """메일함 대상. `cutoff`가 있으면 가져오기 시작일보다 이른·날짜 없는 메일을 뺀다."""
     return (
         "SELECT i.*,s.state FROM ("  # noqa: S608 - 기능이 제공하는 고정 SQL, 값은 모두 바인딩
         + mailbox_relation()
         + ") i JOIN ("
         + mailbox_states()
         + ") s ON s.mail_id=i.id"
+        + (" WHERE i.time>=" + cutoff_literal(cutoff) if cutoff else "")
     )
 
 
@@ -53,7 +56,7 @@ class MailboxQuery:
     def __init__(self, conn: sqlite3.Connection, config: ConfigStore | None = None) -> None:
         self.config = config or default_config_store()
         self.conn = conn
-        self.target = mailbox_target()
+        self.target = mailbox_target(load_cutoff(self.config))
         self.cte = "WITH target AS NOT MATERIALIZED (" + self.target + ") "
         self.index = MailboxIndexReader(conn)
 

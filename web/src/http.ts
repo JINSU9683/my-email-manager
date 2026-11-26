@@ -7,7 +7,7 @@ type FieldError = { loc?: unknown[]; msg?: string; type?: string }
 const FIELDS: Record<string, string> = { name: '이름', base_url: '주소', model: '모델', kind: '방식', endpoint: '연결', api_key: 'API 키', rpm: '분당 요청 수', max_calls: '메인 에이전트 호출 상한', time_limit_s: '시간 상한', names: '사용자 이름', addresses: '이메일 주소', tool_mode: '도구 호출 방식', effort: '추론 수준', max_tokens: '출력 최대 토큰', num_ctx: '문맥 길이' }
 
 // FastAPI 입력 검사(422)는 칸별 오류 목록을 준다. 거부된 칸과 이유를 그대로 보인다.
-export function errorMessage(status: number, detail: unknown): string {
+export function errorMessage(status: number, detail: unknown, url = ''): string {
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail) && detail.length) {
     return (detail as FieldError[]).map(e => {
@@ -23,6 +23,11 @@ export function errorMessage(status: number, detail: unknown): string {
         return `${field}: ${key === 'names' ? '1~100' : '3~254'}자의 ${key === 'names' ? '이름' : '이메일 주소'}를 입력하세요`
       }
       if (key === 'rpm') return '분당 요청 수: 1~10000 사이의 정수를 입력하거나 비워 두세요'
+      // 칸마다 허용 범위를 알린다(2026-11-26 e2e: "입력 형식을 확인하세요"만 보였다).
+      if (key === 'parallel') return '동시 처리 수: 1~16 사이의 정수를 입력하세요'
+      if (key === 'required_gb') return '필요 GB: 0~128 사이의 수를 입력하세요'
+      if (key === 'thinking_budget') return '생각 한도: 128~131072 사이의 정수를 입력하거나 비워 두세요'
+      if (!key && url.startsWith('/settings/interpretation-window')) return '해석 시간대: 시각은 00:00~23:59 형식이고 시작과 끝은 달라야 합니다'
       if (key === 'name' && e.type === 'string_pattern_mismatch') return '이름: 글자·숫자·_·-만 64자까지 쓸 수 있습니다(공백·점·콜론·슬래시 불가)'
       return field ? `${field}: ${e.msg ?? '형식이 맞지 않습니다'}` : (e.msg ?? '형식이 맞지 않습니다')
     }).join(' / ')
@@ -37,6 +42,6 @@ export async function request<T>(url: string, body?: unknown, signal?: AbortSign
   let data: T & { detail?: unknown }
   try { data = await response.json() as T & { detail?: unknown } }
   catch { throw new HttpError(response.status, '서버 응답을 읽지 못했습니다.') }
-  if (!response.ok) throw new HttpError(response.status, errorMessage(response.status, data.detail))
+  if (!response.ok) throw new HttpError(response.status, errorMessage(response.status, data.detail, url))
   return data
 }

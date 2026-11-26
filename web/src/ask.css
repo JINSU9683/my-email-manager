@@ -54,6 +54,8 @@
   .qa-mail-row { display: block; width: 100%; text-align: left; padding: 0; background: var(--background); color: var(--foreground); border-bottom: 1px solid var(--border); cursor: pointer; }
   .qa-mail-row:hover, .qa-mail-row.selected { background: var(--accent); }
   .qa-mail-row .mail-list-preview, .qa-mail-row .mail-list-sender { color: var(--muted-foreground); }
+  /* 제목·날짜는 옛 메일 목록 색을 받지 않고 질문 탭 글자색을 쓴다(2026-11-26 e2e: 어두운 바탕에서 거의 안 보였다). */
+  .qa-mail-row .mail-list-subject, .qa-mail-row .mail-list-date { color: var(--foreground); }
   .qa-query, .qa-gone, .qa-image-answer { padding: 10px 12px; font-size: 13px; }
   .qa-query a, .qa-viewer-toolbar a { color: var(--foreground); text-decoration: underline; }
   .qa-viewer { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }

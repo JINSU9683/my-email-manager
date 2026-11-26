@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.store import Store
 from mailmgr.features.triage.domain.user_rules import UserRule, validate_rule
 from mailmgr.features.triage.service import (
@@ -149,6 +150,8 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         with store.batch() as conn:
             surface_requests(conn, datetime.now(UTC))
         conn = store.writer
+        # 가져오기 시작일보다 이른·날짜 없는 메일은 판단함에서도 숨긴다(검색 설계 "② 필터").
+        cutoff = load_cutoff(store.config)
         items = []
         for q in conn.execute(
             "SELECT * FROM decision_request WHERE status = 'open' AND shown_at IS NOT NULL"
@@ -159,9 +162,12 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
                 " FROM decision_request_mail rm"
                 " JOIN mail m ON m.id = rm.mail_id"
                 " LEFT JOIN triage_result t ON t.id=(SELECT MAX(id) FROM triage_result WHERE mail_id=m.id)"
-                " WHERE rm.request_id = ? ORDER BY m.sent_at DESC",
-                (q["id"],),
+                " WHERE rm.request_id = ? AND (? IS NULL OR COALESCE(m.received_at, m.sent_at) >= ?)"
+                " ORDER BY m.sent_at DESC",
+                (q["id"], cutoff, cutoff),
             ).fetchall()
+            if not mails:
+                continue
             items.append(
                 {
                     "id": q["id"],
@@ -204,11 +210,14 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
     async def excluded() -> dict[str, Any]:
         store = get_store()
         since = get_notice(store.writer, LAST_NOTICE_KEY)
+        cutoff = load_cutoff(store.config)
         rows = store.writer.execute(
             "SELECT m.id, m.subject, m.sender_name, m.sender_address, m.sent_at, s.source,"
             " t.reason, t.rule_id, t.decided_at FROM mail_status s JOIN mail m ON m.id = s.mail_id"
             " LEFT JOIN triage_result t ON t.id = (SELECT MAX(id) FROM triage_result WHERE mail_id = m.id)"
-            " WHERE s.state = 'excluded' ORDER BY t.decided_at DESC, m.sent_at DESC LIMIT 500"
+            " WHERE s.state = 'excluded' AND (? IS NULL OR COALESCE(m.received_at, m.sent_at) >= ?)"
+            " ORDER BY t.decided_at DESC, m.sent_at DESC LIMIT 500",
+            (cutoff, cutoff),
         ).fetchall()
         items = []
         for x in rows:

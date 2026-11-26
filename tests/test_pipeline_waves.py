@@ -13,7 +13,7 @@ import pytest
 from features.ingestion.test_waves import add_raw, factory
 from mailmgr.app.assembly import MIGRATIONS, open_store
 from mailmgr.app.build.api import build_status
-from mailmgr.app.build.waves import pending_pipeline_count
+from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.build.worker import BuildWorker, enqueue, resume
 from mailmgr.app.config import Settings
 from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner
@@ -250,3 +250,18 @@ def test_new_waves_use_current_pipeline_including_lineage(tmp_path: Path, legacy
         ]
         assert second == list(WAVE_PIPELINE)
         assert second.index("attachments.lineage") == second.index("attachments.office") + 1
+
+
+def test_waves_skip_mails_before_start_date(tmp_path: Path) -> None:
+    """가져오기 시작일: 기간 밖 메일은 물결 대상·남은 수에서 빠진다(초기 구축 설계 "가져오기 시작일")."""
+    store = open_store(tmp_path)
+    try:
+        for mid in range(1, 11):
+            add_raw(store, mid)  # 받은 시각 2026-01-01 ~ 2026-01-10
+        cutoff = "2026-01-06T00:00:00Z"
+        assert pending_pipeline(store.writer, 100, cutoff) == [10, 9, 8, 7, 6]
+        assert pending_pipeline_count(store.writer, cutoff=cutoff) == 5
+        assert pending_pipeline_count(store.writer, [1, 2, 7], cutoff=cutoff) == 1
+        assert pending_pipeline_count(store.writer) == 10
+    finally:
+        store.close()

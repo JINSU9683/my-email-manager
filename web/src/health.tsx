@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { HttpError, request } from './http.ts'
+import { HEALTH_REFRESH_EVENT } from './lib/health-refresh.ts'
 
 type Health = {
   config_errors?: { file: string; line: number; message: string }[]
@@ -16,7 +17,7 @@ const STAGE: Record<string, string> = {
   'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석',
   'interpretation.thread_cards': '스레드 카드',
   'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인',
-  'ingestion.pst_capture': 'PST 적재', 'app.pending_pst': '대기 PST 읽기', 'app.outlook_sync': 'Outlook 동기화',
+  'ingestion.pst_capture': 'PST 가져오기', 'app.pending_pst': '대기 PST 읽기', 'app.outlook_sync': 'Outlook 동기화',
   'ingestion.com_capture': 'Outlook 전체 읽기',
 }
 
@@ -48,16 +49,18 @@ export function HealthBadge({ onNavigate }: { onNavigate: (target?: string) => v
     }
     void poll()
     const timer = window.setInterval(() => void poll(), 5000)
-    return () => { disposed = true; window.clearInterval(timer); pending?.abort() }
+    const now = () => void poll()
+    window.addEventListener(HEALTH_REFRESH_EVENT, now)
+    return () => { disposed = true; window.clearInterval(timer); window.removeEventListener(HEALTH_REFRESH_EVENT, now); pending?.abort() }
   }, [revision])
   const build = health?.build
   const autoPaused = build?.state === 'paused' && build.pause_reason === 'user_active'
   const warming = health?.search_warmup?.ready === false
   const label = offline ? '서버 연결 끊김' : health?.recent_error ? '서버 오류 발생' : health?.config_errors?.length ? '설정 파일 오류' : warming ? '검색 준비 중'
-    : build?.cancelling ? '이번 적재 실행 취소 중'
-    : autoPaused ? `사용 중 · 적재 일시중지(${Math.max(1, Math.ceil((build.resume_in_seconds ?? 0) / 60))}분 뒤 재개)`
-    : build?.state === 'paused' ? `적재 일시중지 · ${build.pause_reason === 'user' ? '사용자 요청' : '재개 대기'}`
-    : build && ['running', 'queued'].includes(build.state) ? `적재 실행 중 · ${STAGE[build.kind ?? ''] ?? '준비 중'} · ${build.progress_done ?? 0}/${build.progress_total ?? '?'}`
+    : build?.cancelling ? '이번 가져오기 취소 중'
+    : autoPaused ? `사용 중 · 가져오기 일시중지(${Math.max(1, Math.ceil((build.resume_in_seconds ?? 0) / 60))}분 뒤 재개)`
+    : build?.state === 'paused' ? `가져오기 일시중지 · ${build.pause_reason === 'user' ? '사용자 요청' : '재개 대기'}`
+    : build && ['running', 'queued'].includes(build.state) ? `가져오기 실행 중 · ${STAGE[build.kind ?? ''] ?? '준비 중'} · ${build.progress_done ?? 0}/${build.progress_total ?? '?'}`
     : health ? '정상 대기' : '연결 확인 중'
   const resume = async () => {
     setResuming(true); setResumeError('')
@@ -67,7 +70,7 @@ export function HealthBadge({ onNavigate }: { onNavigate: (target?: string) => v
   }
   return <div className="health-status" aria-live="polite">
     <button className={`status health-badge${offline || health?.recent_error || health?.config_errors?.length ? ' bad' : ''}`} onClick={() => onNavigate(health?.config_errors?.length ? 'config-errors' : 'build-progress')}
-      title={health?.recent_error ? `${new Date(health.recent_error.time).toLocaleString('ko-KR')} · ${health.recent_error.summary}` : health?.config_errors?.length ? '설정 파일 오류 목록으로 이동' : '설정의 적재 진행 표로 이동'}>{label}</button>
+      title={health?.recent_error ? `${new Date(health.recent_error.time).toLocaleString('ko-KR')} · ${health.recent_error.summary}` : health?.config_errors?.length ? '설정 파일 오류 목록으로 이동' : '메일 원천의 가져오기 진행 표로 이동'}>{label}</button>
     {!offline && !health?.recent_error && !warming && autoPaused && !build?.cancelling && <button disabled={resuming} onClick={() => void resume()}>지금 재개</button>}
     {resumeError && <span role="alert" className="error">{resumeError}</span>}
   </div>

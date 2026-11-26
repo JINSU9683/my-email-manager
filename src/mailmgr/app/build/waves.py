@@ -14,7 +14,7 @@ from mailmgr.features.search.service import indexing_cleanup, indexing_pending
 from mailmgr.features.triage.service import triage_pending
 
 
-def _scope(mail_ids: Sequence[int] | None = None) -> tuple[str, tuple[Any, ...]]:
+def _scope(mail_ids: Sequence[int] | None = None, cutoff: str | None = None) -> tuple[str, tuple[Any, ...]]:
     normalize, triage, *downstream = [
         f()
         for f in (
@@ -35,14 +35,18 @@ def _scope(mail_ids: Sequence[int] | None = None) -> tuple[str, tuple[Any, ...]]
         " WHERE (m.is_restored=0 OR s.state IN ('indexed','record_only')) AND (" + condition + ")"
     )
     args = (*normalize[1], *triage[1], *(arg for _, values in [*downstream, *cleanup] for arg in values))
+    if cutoff is not None:
+        # 가져오기 시작일보다 이른·날짜 없는 메일은 물결에 넣지 않는다(초기 구축 설계 "가져오기 시작일").
+        sql += " AND COALESCE(m.received_at,m.sent_at,'')>=?"
+        args = (*args, cutoff)
     if mail_ids is not None:
         sql += " AND m.id IN (" + ",".join("?" for _ in mail_ids) + ")"
         args = (*args, *mail_ids)
     return sql, args
 
 
-def pending_pipeline(conn: sqlite3.Connection, limit: int) -> list[int]:
-    scope, args = _scope()
+def pending_pipeline(conn: sqlite3.Connection, limit: int, cutoff: str | None = None) -> list[int]:
+    scope, args = _scope(cutoff=cutoff)
     return [
         int(r[0])
         for r in conn.execute(
@@ -52,6 +56,8 @@ def pending_pipeline(conn: sqlite3.Connection, limit: int) -> list[int]:
     ]
 
 
-def pending_pipeline_count(conn: sqlite3.Connection, mail_ids: Sequence[int] | None = None) -> int:
-    scope, args = _scope(mail_ids)
+def pending_pipeline_count(
+    conn: sqlite3.Connection, mail_ids: Sequence[int] | None = None, cutoff: str | None = None
+) -> int:
+    scope, args = _scope(mail_ids, cutoff)
     return int(conn.execute("SELECT COUNT(*)" + scope, args).fetchone()[0])

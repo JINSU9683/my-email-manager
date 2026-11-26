@@ -177,10 +177,10 @@ def test_pst_process_death_rolls_back_batch_and_resumes_without_reprocessing(
     fetched: list[int] = []
     original = PstCaptureJob._one
 
-    def record(cap, scan, reader, nid, folder_id, index):  # type: ignore[no-untyped-def]
+    def record(cap, scan, reader, nid, folder_id, index, *rest):  # type: ignore[no-untyped-def]
         _, msg = next(reader.messages(nid, index))
         fetched.append(msg.identifier)
-        original(cap, scan, reader, nid, folder_id, index)
+        original(cap, scan, reader, nid, folder_id, index, *rest)
 
     monkeypatch.setattr(PstCaptureJob, "_one", staticmethod(record))
     handler = PstCaptureJob(store.blobs, batch_size=40)

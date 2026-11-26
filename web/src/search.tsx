@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { request } from './http.ts'
 import { FilterChip } from './filter-chip.tsx'
 import { MailListContent } from './mail-list.tsx'
+import { RECORD_ONLY_HINT } from './lib/labels.ts'
 
 type Filters = { from?: string | null; to?: string | null; people?: string[] }
 type Rewrite = { query: string; variants: string[]; filters: Filters }
@@ -69,7 +70,7 @@ function MailResult({ hit }: { hit: Hit }) {
         senderTitle={[hit.sender_name, hit.sender_address].filter(Boolean).join(' · ')}
         subject={hit.subject} date={hit.date} hasAttachments={hit.attachments.length > 0}
         preview={<Highlight text={hit.preview.text} ranges={hit.preview.highlights} />} previewTitle={hit.preview.text}
-        details={<>{hit.record_only && <span className="search-badge">기록 전용</span>}{hit.attachments.length > 0 && <span>맞은 첨부 · {hit.attachments.join(' · ')}</span>}{hit.location?.stale && <span className="hint">다시 색인 필요</span>}</>}
+        details={<>{hit.record_only && <span className="search-badge" title={RECORD_ONLY_HINT}>기록 전용</span>}{hit.attachments.length > 0 && <span>맞은 첨부 · {hit.attachments.join(' · ')}</span>}{hit.location?.stale && <span className="hint">다시 색인 필요</span>}</>}
       />
     </a>
   </div>
@@ -204,7 +205,7 @@ export function SearchView() {
     </details>
     {busy && <p role="status">검색 중…</p>}
     {enriching && <p className="muted" role="status">검색 결과 보강 중…</p>}
-    {added !== null && <p role="status">보강된 결과 {added}건 추가</p>}
+    {!!added && <p role="status">보강된 결과 {added}건 추가</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {result && <>
       <label className="search-sort">결과 정렬<select value={sort} onChange={e => {
@@ -225,7 +226,8 @@ export function SearchView() {
         {expanded.includes(hit.mail_id) && <div className="thread-matches">{hit.thread_matches?.map((child) => <Fragment key={child.mail_id}><MailResult hit={child} /></Fragment>)}</div>}
       </article>)}</div>
       {result.has_more && <div className="actions"><button disabled={busy} onClick={() => void search(result.filters, result.page + 1)}>더 보기</button></div>}
-      <p className="search-timings muted" aria-label="단계별 검색 시간">{Object.entries(result.timings).map(([key, seconds]) => `${STAGES[key] ?? key} ${seconds.toFixed(2)}초`).join(' · ')}</p>
+      {/* 단계별 시간은 문제를 볼 때만 펼친다(2026-11-26 e2e: 결과 아래에 늘 보였다). */}
+      <details className="search-timings muted"><summary>검색 {(result.timings.total ?? 0).toFixed(1)}초</summary><p aria-label="단계별 검색 시간">{Object.entries(result.timings).map(([key, seconds]) => `${STAGES[key] ?? key} ${seconds.toFixed(2)}초`).join(' · ')}</p></details>
     </>}
     {!result && !busy && <p className="muted">메일 본문과 첨부에서 찾습니다. 질문에 있는 기간과 사람은 검색 후 필터로 확인할 수 있습니다.</p>}
   </section>

@@ -100,12 +100,14 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   const [listingSupported, setListingSupported] = useState(true)
   const [picking, setPicking] = useState(false) // 모델이 많아 시험할 모델을 고르는 중
   const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [filter, setFilter] = useState('') // 모델이 많을 때 이름으로 거르기(사내 프록시 30개)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const { stop, trial, activeTest, waitSeconds, beginTest, finishTest, stopTest } = useConnectionTrial()
   const refresh = async () => setItems((await request<{ items: Endpoint[] }>('/llm/endpoints')).items)
   useEffect(() => { void request<{ items: Endpoint[] }>('/llm/endpoints').then(data => setItems(data.items)).catch(e => setMessage(errorText(e))) }, [])
-  const clearResults = () => { setRows([]); setTarget(null); setTested(false); setListingSupported(true); setPicking(false); setPicked(new Set()) }
+  const clearResults = () => { setRows([]); setTarget(null); setTested(false); setListingSupported(true); setPicking(false); setPicked(new Set()); setFilter('') }
+  const clearForm = () => { setName(''); setUrl(''); setKind('openai'); setKey(''); setRpm('') }
   const edit = async (item: Endpoint) => {
     setPending(true); setMessage('')
     try {
@@ -191,12 +193,14 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   const okModels = rows.filter(r => r.state === 'ok').map(r => r.model)
   const save = async () => {
     setPending(true); setMessage('')
-    const models = target === null ? okModels : []
+    // 저장한 연결을 시험한 결과도 같은 이름으로 저장하면 함께 넣는다(2026-11-26 e2e: 안내대로 "연결 저장"을
+    // 누르면 결과가 지워지고 모델이 0개 저장됐다).
+    const models = target === null || target === name.trim() ? okModels : []
     try {
       await request('/llm/endpoints', { ...payload(), models })
       await refresh(); onSaved?.(); if (name === 'ollama') onTested?.(false)
       setMessage(models.length ? `연결과 시험에 성공한 모델 ${models.length}개를 저장했습니다. 단계에서 고를 수 있습니다.` : '연결을 저장했습니다. 연결 시험으로 모델을 추가할 수 있습니다.')
-      clearResults()
+      clearResults(); clearForm()
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   const saveModels = async () => {
@@ -212,10 +216,19 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     try { await request(`/llm/endpoints/${encodeURIComponent(item.name)}`, undefined, undefined, 'DELETE'); await refresh(); onSaved?.(); clearResults(); setMessage(`${item.name} 연결을 지웠습니다.`) }
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
+  const results = <>
+    {message && <p role="status">{message}</p>}
+    {picking && <div className="actions"><button disabled={pending} onClick={() => setPicked(new Set(rows.map(r => r.model)))}>모두 선택</button><button disabled={pending} onClick={() => setPicked(new Set())}>선택 해제</button><button disabled={pending || picked.size === 0} onClick={() => void testPicked()}>선택한 모델 시험({picked.size}개)</button></div>}
+    {rows.length > PICK_ABOVE && <label>모델 이름으로 거르기<input value={filter} onChange={e => setFilter(e.target.value)} placeholder="예: nemotron" /></label>}
+    {rows.length > 0 && <ul className="model-tests" aria-label="모델별 시험 결과">{rows.filter(r => !filter.trim() || r.model.toLowerCase().includes(filter.trim().toLowerCase()) || picked.has(r.model)).map(r => <li key={r.model} className={r.state}>{picking ? <label style={{ display: 'inline' }}><input type="checkbox" disabled={pending} checked={picked.has(r.model)} onChange={e => togglePick(r.model, e.target.checked)} /><strong>{r.model}</strong></label> : <strong>{r.model}</strong>} · {ROW_STATE[r.state]}{r.seconds !== undefined ? ` (${r.seconds}초)` : ''}{r.state === 'fail' && r.detail ? ` · ${r.detail.slice(0, 160)}` : ''}</li>)}</ul>}
+    {tested && <div className="actions"><label>모델 이름 직접 시험<input value={manual} onChange={e => setManual(e.target.value)} placeholder={listingSupported ? '목록에 없는 모델 이름' : '모델 이름'} /></label><button disabled={pending || !manual.trim()} onClick={() => void testManual()}>모델 시험</button></div>}
+    {target !== null && okModels.length > 0 && <div className="actions"><button disabled={pending} onClick={() => void saveModels()}>시험에 성공한 모델 {okModels.length}개를 목록에 저장</button></div>}
+  </>
   return <section className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
     {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: {REQUIRED_OLLAMA_MODELS.join(", ")} (이 모델들을 먼저 시험하고, 성공하면 나머지 시험 중에도 다음 단계로 갈 수 있습니다)</p>}
     {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
       <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
+    {target !== null && results}
     <h4>연결 추가 / 수정</h4>
     <label>이름<input value={name} onChange={e => { setName(e.target.value); clearResults() }} /></label>
     <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'gemini') setUrl('https://generativelanguage.googleapis.com/v1beta/openai') }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="gemini">Gemini API</option><option value="codex_exec">Codex CLI</option><option value="claude_cli">Claude Code CLI</option></select></label>
@@ -226,12 +239,8 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     <p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p>
     <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{activeTest && <button onClick={() => { setMessage('시험을 중지하는 중…'); void stopTest().catch(e => setMessage(errorText(e))) }}>시험 중지</button>}</div>
     {activeTest && waitSeconds !== null && <p role="status">요청 한도 대기 {waitSeconds}초</p>}
-    <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 모델이 {PICK_ABOVE}개보다 많으면 시험할 모델을 골라 시험합니다. 연결 저장을 누르면 시험에 성공한 모델이 모델 목록에 들어갑니다.</p>
-    {message && <p role="status">{message}</p>}
-    {picking && <div className="actions"><button disabled={pending} onClick={() => setPicked(new Set(rows.map(r => r.model)))}>모두 선택</button><button disabled={pending} onClick={() => setPicked(new Set())}>선택 해제</button><button disabled={pending || picked.size === 0} onClick={() => void testPicked()}>선택한 모델 시험({picked.size}개)</button></div>}
-    {rows.length > 0 && <ul className="model-tests" aria-label="모델별 시험 결과">{rows.map(r => <li key={r.model} className={r.state}>{picking ? <label style={{ display: 'inline' }}><input type="checkbox" disabled={pending} checked={picked.has(r.model)} onChange={e => togglePick(r.model, e.target.checked)} /><strong>{r.model}</strong></label> : <strong>{r.model}</strong>} · {ROW_STATE[r.state]}{r.seconds !== undefined ? ` (${r.seconds}초)` : ''}{r.state === 'fail' && r.detail ? ` · ${r.detail.slice(0, 160)}` : ''}</li>)}</ul>}
-    {tested && <div className="actions"><label>모델 이름 직접 시험<input value={manual} onChange={e => setManual(e.target.value)} placeholder={listingSupported ? '목록에 없는 모델 이름' : '모델 이름'} /></label><button disabled={pending || !manual.trim()} onClick={() => void testManual()}>모델 시험</button></div>}
-    {target !== null && okModels.length > 0 && <div className="actions"><button disabled={pending} onClick={() => void saveModels()}>시험에 성공한 모델 {okModels.length}개를 목록에 저장</button></div>}
+    <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 모델이 {PICK_ABOVE}개보다 많으면 시험할 모델을 골라 시험합니다. 시험에 성공한 모델은 연결 저장이나 "목록에 저장"으로 모델 목록에 들어갑니다.</p>
+    {target === null && results}
   </section>
 }
 
@@ -278,7 +287,7 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
     setDraft({ ...draft, endpoint, model: endpoint === draft.endpoint ? draft.model : first?.model ?? '' })
   }
   const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><span className="muted">{hint}</span></label>
-  return <section className="card setup-form" aria-label={group === 'agent' ? '에이전트 단계 설정' : 'LLM 단계 설정'}><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 적재 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
+  return <section className="card setup-form" aria-label={group === 'agent' ? '에이전트 단계 설정' : 'LLM 단계 설정'}><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 가져오는 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
     <label>단계 선택<select disabled={pending} value={selected} onChange={e => { if (e.target.value === selected) return; setSelected(e.target.value); setDraft(null); setHistory(null); setMessage('') }}>{items.filter(s => group === 'agent' ? s.group === 'agent' : s.group !== 'agent').sort((a, b) => group === 'agent' ? AGENT_ORDER.indexOf(a.stage) - AGENT_ORDER.indexOf(b.stage) : 0).map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
     {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일: <code>{draft.prompt_path}</code></p><p className="muted">편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</p>
       <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>

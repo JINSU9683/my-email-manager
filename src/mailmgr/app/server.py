@@ -170,7 +170,7 @@ def create_app(settings: Settings) -> FastAPI:
             failure = (last[1],) if last and last[0] == "failed" else None
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
-            recent_error = {"time": failure[0], "summary": "적재 실행 실패"}
+            recent_error = {"time": failure[0], "summary": "가져오기 실행 실패"}
         return {
             "config_errors": health_config_errors(),
             "status": "ok",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from mailmgr.app.assembly import notify_decisions, open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
+from mailmgr.core.config.start_date import save_start_date
 from mailmgr.core.events import MAIL_NORMALIZED, publish
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.store import Store
@@ -142,3 +144,21 @@ def test_decision_notification_never_connects_to_mailbox(
     assert notify_decisions(store, Settings(data_dir=store.data_dir), toast=toast) == (1, 0)
     assert len(shown) == 1 and shown[0][2].endswith("#decisions")
     assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "confidence", "path"),
+    [("excluded", 0.99, "/api/excluded"), ("record_only", 0.3, "/api/decisions")],
+)
+def test_decision_and_excluded_lists_hide_mails_before_start(
+    store: Store, tmp_path: Path, state: str, confidence: float, path: str
+) -> None:
+    """가져오기 시작일: 판단함·제외함도 기간 밖 메일(여기서는 날짜 없는 메일)을 숨긴다."""
+    add_mail(store, 1)
+    classify(store, state, confidence)
+    save_start_date(store.config, date(2025, 1, 1))
+    with TestClient(
+        create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "no-web")),
+        base_url="http://127.0.0.1:8765",
+    ) as client:
+        assert client.get(path).json()["items"] == []

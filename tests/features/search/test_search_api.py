@@ -160,3 +160,24 @@ def test_search_api_contract_and_security(
         )
         assert result.status_code == 200 and result.json()["recall_at_10"] == 1
         assert client.get("/api/search/evaluation/recent").json()["items"][0]["id"] == result.json()["id"]
+
+
+def test_rewrite_limit_follows_endpoint(store: Store) -> None:
+    """2026-11-26 e2e: 외부 API 질의 변환이 8초 고정 상한에 매번 걸려 기간 필터가 빠졌다."""
+    from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, load_stage, save_endpoint, save_stage
+
+    runtime = SearchRuntime(Settings(data_dir=store.data_dir))
+    config = runtime.config
+    try:
+        assert runtime.rewrite_limit() == TUNING.rewrite_timeout
+        save_endpoint(
+            config,
+            Endpoint("nvidia", EndpointKind.OPENAI, "https://example.invalid/v1", frozenset(DataClass)),
+        )
+        save_stage(config, replace(load_stage(config, "query_rewrite"), endpoint="nvidia", model="remote"))
+        assert runtime.rewrite_limit() == 30
+        save_stage(config, replace(load_stage(config, "query_rewrite"), timeout=45))
+        assert runtime.rewrite_limit() == 45
+        assert runtime.service(store.writer).tuning.rewrite_timeout == 45
+    finally:
+        runtime.close()

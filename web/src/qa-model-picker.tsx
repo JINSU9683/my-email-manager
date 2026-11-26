@@ -32,10 +32,13 @@ export function MainModelPicker({ disabled, onError }: { disabled: boolean; onEr
   }
   const endpoints = [...new Set(models.map(m => m.endpoint))]
   const label = current ? `${current.model} · ${current.endpoint}` : '메인 에이전트 모델'
+  // 입력 칸 아래에는 짧은 이름만(2026-11-26 e2e: "nvidia/nemotron-…-a12b · nvidia" 전체가 보였다).
+  const short = current ? current.model.split('/').pop() ?? current.model : label
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
-      <Button variant="ghost" size="sm" className="max-w-[60%] text-muted-foreground" disabled={disabled || saving || !current} aria-label={`메인 에이전트 모델: ${label}`} title={disabled ? '실행 중에는 바꿀 수 없습니다' : '다음 질문부터 적용됩니다'}>
-        <Cpu /><span className="truncate">{label}</span><ChevronDown />
+      <Button variant="ghost" size="sm" className="max-w-[60%] text-muted-foreground" disabled={disabled || saving || !current} aria-label={`메인 에이전트 모델: ${label}`} title={`${label}
+${disabled ? '실행 중에는 바꿀 수 없습니다' : '다음 질문부터 적용됩니다'}`}>
+        <Cpu /><span className="truncate">{short}</span><ChevronDown />
       </Button>
     </DropdownMenuTrigger>
     <DropdownMenuContent portalContainer={portalContainer} align="start" className="max-h-80 overflow-y-auto">

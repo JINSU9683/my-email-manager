@@ -7,16 +7,18 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from mailmgr.core.config.start_date import in_range
 from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.ingestion.adapters.pst import PstLockedError, PstReader, item_props, read_message
 from mailmgr.features.ingestion.capture import Captured, Capturer, Scan, _rowid, copy_ref_from_bag
-from mailmgr.features.ingestion.domain.props import MessageBag
+from mailmgr.features.ingestion.domain.props import PR_CLIENT_SUBMIT_TIME, MessageBag, iso_utc
 
 PST_CAPTURE = "ingestion.pst_capture"
 BATCH_SIZE = 50
@@ -59,9 +61,17 @@ def register_pst(conn: sqlite3.Connection, path: Path) -> int:
 class PstCaptureJob:
     kind = PST_CAPTURE
 
-    def __init__(self, blobs: BlobStore, batch_size: int = BATCH_SIZE) -> None:
+    def __init__(
+        self,
+        blobs: BlobStore,
+        batch_size: int = BATCH_SIZE,
+        *,
+        cutoff: Callable[[], str | None] = lambda: None,
+    ) -> None:
         self.blobs = blobs
         self.batch_size = batch_size
+        # 가져오기 시작일 경계(UTC). 묶음마다 다시 읽는다(수집 설계 "가져오기 시작일").
+        self.cutoff = cutoff
         self._reader: tuple[int, PstReader] | None = None
 
     def close(self) -> None:
@@ -98,8 +108,9 @@ class PstCaptureJob:
         cap = Capturer(ctx.conn, self.blobs)
         scan = Scan(id=ctx.job_id, source_id=source_id, full=True)
 
+        cutoff = self.cutoff()
         if ctx.params.get("retry_failed"):
-            return self._retry(ctx, cursor, reader, cap, source_id)
+            return self._retry(ctx, cursor, reader, cap, source_id, cutoff)
 
         if cursor is None:
             folders = [
@@ -123,7 +134,7 @@ class PstCaptureJob:
             ctx.isolate(
                 "capture",
                 f"pst:{source_id}:{nid}:{index}",
-                partial(self._one, cap, scan, reader, nid, folder_id, index),
+                partial(self._one, cap, scan, reader, nid, folder_id, index, cutoff),
             )
             processed += 1
             mi += 1
@@ -154,6 +165,7 @@ class PstCaptureJob:
         reader: PstReader,
         cap: Capturer,
         source_id: int,
+        cutoff: str | None = None,
     ) -> BatchResult:
         reader.folders()
         if cursor is None:
@@ -181,15 +193,27 @@ class PstCaptureJob:
             folder = ctx.conn.execute(
                 "SELECT id FROM folder WHERE source_id=? AND folder_key=?", (source_id, str(nid))
             ).fetchone()
-            ctx.isolate("capture", ref, partial(self._one, cap, scan, reader, nid, folder[0], index))
+            ctx.isolate("capture", ref, partial(self._one, cap, scan, reader, nid, folder[0], index, cutoff))
         offset = start + len(selected)
         return BatchResult({"refs": refs, "offset": offset}, len(selected), offset >= len(refs), len(refs))
 
     @staticmethod
-    def _one(cap: Capturer, scan: Scan, reader: PstReader, nid: int, folder_id: int, index: int) -> None:
+    def _one(
+        cap: Capturer,
+        scan: Scan,
+        reader: PstReader,
+        nid: int,
+        folder_id: int,
+        index: int,
+        cutoff: str | None = None,
+    ) -> None:
         _, msg = next(reader.messages(nid, index))
         cheap = MessageBag(props=item_props(msg))
         ref = copy_ref_from_bag(cheap, str(msg.identifier), nid=msg.identifier)
+        if cutoff is not None:
+            stamp = ref.received_at or iso_utc(cheap.time(PR_CLIENT_SUBMIT_TIME))
+            if not in_range(stamp, cutoff) and not cap.known_copy(scan.source_id, ref.copy_key):
+                return  # 시작일 밖의 처음 보는 메일은 본문·첨부를 읽지 않는다
 
         def fetch() -> Captured:
             m = read_message(msg)

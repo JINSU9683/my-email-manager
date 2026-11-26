@@ -165,3 +165,25 @@ def test_gpu_settings_api_validates_and_persists(tmp_path: Path, monkeypatch: py
 def test_live_gpu_memory_metadata() -> None:
     value = gpu.gpu_memory()
     assert value is None or (value[0] >= 0 and value[1] >= 0)
+
+
+def test_gpu_settings_lists_only_models_on_this_pc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-11-26 e2e: 사내·외부 API·CLI 모델까지 "필요 GB" 빈 칸으로 보였다.
+
+    GPU를 쓰는 로컬 모델만 보인다.
+    """
+    from dataclasses import replace
+
+    from mailmgr.core.config import default_config_store
+    from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, load_stage, save_endpoint, save_stage
+
+    monkeypatch.setattr(gpu, "ollama_models", lambda *_: [])
+    config = default_config_store()
+    save_endpoint(
+        config, Endpoint("company", EndpointKind.OPENAI, "http://10.0.0.1/v1", frozenset(DataClass))
+    )
+    save_stage(config, replace(load_stage(config, "triage"), endpoint="company", model="remote-model"))
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        models = {item["model"] for item in client.get("/api/settings/gpu").json()["items"]}
+    assert "remote-model" not in models
+    assert "nlpai-lab/KURE-v3" in models

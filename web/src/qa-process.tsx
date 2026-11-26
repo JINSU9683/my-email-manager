@@ -33,9 +33,12 @@ function Draft({ attempt, text }: { attempt: number; text: string }) {
   return <div className="qa-draft"><p className="font-medium">근거 확인 전 초안 {attempt}</p><div ref={content} className="whitespace-pre-wrap" style={{ lineHeight: '24px', maxHeight: expanded ? undefined : 192, overflow: expanded ? undefined : 'hidden' }}>{text}</div>{long && <button type="button" onClick={() => setExpanded(!expanded)}>{expanded ? '접기' : '펼치기'}</button>}</div>
 }
 
-export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
+// 인용 표시를 뺀 본문. 마지막 초안이 최종 답과 같으면 과정에서 다시 보이지 않는다.
+const plain = (text: string) => text.replace(/\[(\d+)\](\(#cite-[\d-]+\))?/g, '').replace(/\s+/g, ' ').trim()
+
+export function ProcessView({ turn, latest, traceEnabled, tokenText, answer }: {
   turn: { id: number; status: string; process: QaProcess; events?: QaEvent[]; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; truncated?: boolean; tokens?: { input: number; cached_input: number; output: number } }
-  latest: boolean; traceEnabled: boolean; tokenText: (t: { input: number; cached_input: number; output: number }) => string
+  latest: boolean; traceEnabled: boolean; tokenText: (t: { input: number; cached_input: number; output: number }) => string; answer?: string | null
 }) {
   const [manual, setManual] = useState<boolean | null>(null)
   const [trace, setTrace] = useState<string[] | null>(null)
@@ -52,8 +55,9 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
       const end = events.find(e => e.type === 'tool_end' && e.id === event.id)
       const args = event.args ?? {}
       const core = Object.entries(args).filter(([, v]) => typeof v === 'string' || typeof v === 'number').map(([k, v]) => `${k}: ${String(v)}`).join(' · ')
-      const summary = Object.entries(end?.summary ?? {}).map(([k, n]) => `${SUMMARY[k] ?? k} ${n}${k.includes('research') ? '회' : k.includes('mail') ? '통' : '개'}`).join(' · ')
-      rows.push({ key: event.seq, content: <Tool toolPart={{ type: `${TOOLS[event.name ?? ''] ?? event.name}${event.forced ? ' · 자동' : ''}${end?.repeated ? ' · 같은 조건 재호출' : ''}${core ? ` · ${core}` : ''}${end ? ` · ${[summary, `${(end.seconds ?? 0).toFixed(1)}초`].filter(Boolean).join(' · ')}` : ''}`, state: !end ? 'input-streaming' : end.status === 'ok' || end.status === 'done' ? 'output-available' : 'output-error', input: args }} /> })
+      // 0인 수(다시 검색 0회)와 0.1초 미만 시간은 보이지 않는다(2026-11-26 e2e: "다시 검색 0회 · 0.0초"가 줄마다 반복).
+      const summary = Object.entries(end?.summary ?? {}).filter(([, n]) => n !== 0).map(([k, n]) => `${SUMMARY[k] ?? k} ${n}${k.includes('research') ? '회' : k.includes('mail') ? '통' : '개'}`).join(' · ')
+      rows.push({ key: event.seq, content: <Tool toolPart={{ type: `${TOOLS[event.name ?? ''] ?? event.name}${event.forced ? ' · 자동' : ''}${end?.repeated ? ' · 같은 조건 재호출' : ''}${core ? ` · ${core}` : ''}${end ? ` · ${[summary, (end.seconds ?? 0) >= 0.1 ? `${(end.seconds ?? 0).toFixed(1)}초` : ''].filter(Boolean).join(' · ')}` : ''}`, state: !end ? 'input-streaming' : end.status === 'ok' || end.status === 'done' ? 'output-available' : 'output-error', input: args }} /> })
     }
     if ((event.type === 'draft' || event.type === 'draft_delta') && !attempts.has(event.attempt ?? 1)) {
       const attempt = event.attempt ?? 1
@@ -62,7 +66,9 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
       let text = ''
       for (const delta of events.filter(e => e.type === 'draft_delta' && e.attempt === attempt)) text = delta.reset ? delta.text ?? '' : text + (delta.text ?? '')
       // 번호는 메인 호출 번호가 아니라 이 턴에서 몇 번째 초안인지다.
-      rows.push({ key: event.seq, content: <Draft attempt={attempts.size} text={full?.text ?? text} /> })
+      const body = full?.text ?? text
+      if (turn.status !== 'running' && answer && plain(body) === plain(answer)) continue
+      rows.push({ key: event.seq, content: <Draft attempt={attempts.size} text={body} /> })
     }
     if (event.type === 'draft' && event.outcome && !['accepted', 'final'].includes(event.outcome)) {
       const detail = event.outcome === 'unsourced' && typeof event.unsourced_count === 'number'
@@ -87,9 +93,11 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText }: {
   const model = events.filter(e => e.type === 'model_start').at(-1)
   const waiting = turn.status === 'running' && !!model && !events.some(e => e.type === 'model_end' && e.call === model.call && e.stage === model.stage && e.seq > model.seq)
   const loadTrace = async () => { try { setTrace((await request<{ lines: string[] }>(`/qa/turns/${turn.id}/trace`)).lines) } catch { setError('이 턴에는 상세 기록이 없습니다.') } }
-  return <Steps className="qa-process" open={manual ?? (latest || turn.status === 'running')} onOpenChange={setManual}>
+  // 끝난 턴의 과정은 접어 둔다. 답보다 길게 펼쳐져 있었다(2026-11-26 e2e).
+  void latest
+  return <Steps className="qa-process" open={manual ?? turn.status === 'running'} onOpenChange={setManual}>
     <StepsTrigger>과정 · {events.filter(e => e.type === 'stage').length || turn.process.nodes?.length || 0}단계 · {elapsed}초</StepsTrigger>
-    <StepsContent><div className="qa-progress">{turn.tokens && tokenText(turn.tokens)}</div>
+    <StepsContent>{!!turn.tokens && turn.tokens.input + turn.tokens.output > 0 && <div className="qa-progress">{tokenText(turn.tokens)}</div>}
       {events.length ? rows.map(r => <StepsItem key={r.key}>{r.content}</StepsItem>) : <>
         {(turn.process.nodes ?? []).map((s, i) => <StepsItem key={i}>{STAGES[s.stage ?? ''] ?? s.stage} · {s.elapsed_s ?? 0}초</StepsItem>)}
         {(turn.process.steps ?? []).map((s, i) => <StepsItem key={i}><p>{TOOLS[s.tool ?? ''] ?? s.tool}{s.forced ? ' · 자동' : ''} · {s.seconds ?? 0}초</p>{s.conditions != null && <details><summary>인자 JSON</summary><pre>{JSON.stringify(s.conditions, null, 2)}</pre></details>}</StepsItem>)}

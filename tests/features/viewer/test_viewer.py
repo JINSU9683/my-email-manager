@@ -5,6 +5,7 @@ import json
 import shutil
 import struct
 from collections.abc import Iterator
+from datetime import date
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 from mailmgr.app.assembly import MIGRATIONS, viewer_services
 from mailmgr.app.security import LocalOnlyMiddleware
 from mailmgr.app.viewer_api import make_router, viewer_settings_router
+from mailmgr.core.config.start_date import save_start_date
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.ports import MailBody, MailImage
 from mailmgr.core.store import Store
@@ -307,6 +309,21 @@ def test_api_body_files_permissions_and_restored(env: tuple[Store, Capturer, Sca
     restored_meta = client.get(f"/api/mails/{restored}").json()
     assert restored_meta["restored"]
     assert "<strong>새 본문</strong>" in client.get(restored_meta["body_url"]).text
+
+
+def test_viewer_marks_mails_before_start_date(env: tuple[Store, Capturer, Scan, int]) -> None:
+    """가져오기 시작일: 뷰어는 기간 밖 메일도 열되 그 메일과 같은 스레드 목록에 "기간 밖"을 표시한다."""
+    store, cap, scan, folder = env
+    bag = synthetic()  # 받은 시각 2026-03-02
+    mid = cap.capture(scan, folder, copy_ref_from_bag(bag, "old"), lambda: Captured("pst_props", bag, {}))[1]
+    assert mid
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    client = TestClient(viewer_app(store))
+    assert client.get(f"/api/mails/{mid}").json()["outside"] is False
+    save_start_date(store.config, date(2026, 4, 1))
+    metadata = client.get(f"/api/mails/{mid}").json()
+    assert metadata["outside"] is True
+    assert [item["outside"] for item in metadata["thread"]] == [True]
 
 
 def test_embedded_mail_opens_in_same_viewer(env: tuple[Store, Capturer, Scan, int]) -> None:

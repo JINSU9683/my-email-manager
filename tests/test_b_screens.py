@@ -64,7 +64,7 @@ def test_handled_item_failure_and_old_build_failure_do_not_stick_on_health(tmp_p
         )
     with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
         latest = client.get("/api/health").json()["recent_error"]
-        assert latest == {"time": "2026-11-12T02:05:00Z", "summary": "적재 실행 실패"}
+        assert latest == {"time": "2026-11-12T02:05:00Z", "summary": "가져오기 실행 실패"}
 
 
 def test_recent_server_error_expires(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,3 +174,46 @@ def test_interpretation_retry_counts_in_recent_stage(tmp_path: Path) -> None:
             row for row in stage_progress(store.writer, bid) if row["kind"] == "interpretation.recent"
         )
         assert recent["processed"] == 4 and recent["cumulative"] == 4
+
+
+def test_stage_partly_done_in_running_build_is_not_shown_as_waiting(tmp_path: Path) -> None:
+    """2026-11-26 e2e: 앞 배치를 끝낸 단계가 다음 배치를 기다리며 "대기 · 처리 36"으로 보였다."""
+    from mailmgr.app.build.api import stage_progress
+
+    with closing(open_store(tmp_path)) as store:
+        bid = enqueue(store, "pst_add", steps=[("search.index", {"wave": n}) for n in (1, 2)])
+        with store.batch() as conn:
+            for n, step in enumerate(conn.execute("SELECT id FROM build_step ORDER BY seq").fetchall()):
+                state, done = ("done", 3) if n == 0 else ("queued", 0)
+                job = conn.execute(
+                    "INSERT INTO job(kind,state,progress_done,created_at)"
+                    " VALUES ('search.index',?,?,'2026-11-26')",
+                    (state, done),
+                )
+                conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (job.lastrowid, step[0]))
+            conn.execute("UPDATE build SET state='running' WHERE id=?", (bid,))
+        row = next(r for r in stage_progress(store.writer, bid) if r["kind"] == "search.index")
+        assert (row["state"], row["processed"]) == ("partial", 3)
+
+
+def test_recent_stage_reports_window_deferral(tmp_path: Path) -> None:
+    """2026-11-26 e2e: 해석 시간대 밖이라 미룬 해석이 이유 없이 "대기 · 아직 실행하지 않음"으로만 보였다."""
+    import json
+
+    from mailmgr.app.build.api import stage_progress
+
+    with closing(open_store(tmp_path)) as store:
+        bid = enqueue(store, "initial", steps=[("interpretation.recent", {})])
+        with store.batch() as conn:
+            job = conn.execute(
+                "INSERT INTO job(kind,state,progress_done,created_at)"
+                " VALUES ('interpretation.recent','done',0,'2026-11-26')"
+            )
+            conn.execute(
+                "UPDATE build_step SET job_id=?,result=? WHERE build_id=?",
+                (job.lastrowid, json.dumps({"deferred": True}), bid),
+            )
+            conn.execute("UPDATE build SET state='done' WHERE id=?", (bid,))
+        rows = {r["kind"]: r for r in stage_progress(store.writer, bid)}
+        assert rows["interpretation.recent"]["deferred"] is True
+        assert rows["search.index"]["deferred"] is False

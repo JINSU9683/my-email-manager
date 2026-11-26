@@ -223,7 +223,21 @@ def fold_threads(items: Sequence[dict[str, object]]) -> list[dict[str, object]]:
     return list(groups.values())
 
 
+_MD_ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|~<>])")
+_MD_RULE = re.compile(r"[_*=~-]{4,}")
+_MD_STRONG = re.compile(r"\*\*|__")
+
+
+def plain_preview(text: str) -> str:
+    """색인 원문(Markdown)의 표시용 기호를 뺀다. 이스케이프(`\\_`), 구분선(`____`), 굵게(`**`)."""
+    text = _MD_ESCAPE.sub(r"\1", text)
+    text = _MD_RULE.sub(" ", text)
+    return re.sub(r"[ \t]{2,}", " ", _MD_STRONG.sub("", text))
+
+
 def preview(text: str, terms: Sequence[str], length: int = TUNING.preview_chars) -> dict[str, object]:
+    # 미리보기 칸에는 Markdown 기호가 그대로 보였다(2026-11-26 e2e). 기호를 뺀 글에서 위치를 센다.
+    text = plain_preview(text)
     matches = sorted(
         {(m.start(), m.end()) for term in terms if term for m in re.finditer(re.escape(term), text, re.I)}
     )

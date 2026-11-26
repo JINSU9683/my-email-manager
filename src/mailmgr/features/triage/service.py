@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -28,7 +29,7 @@ from mailmgr.core.events import (
     unfinished_ids,
 )
 from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, call_with_stop
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult
+from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, load_stage
 from mailmgr.core.store import now_utc
 from mailmgr.features.triage.domain.rules import (
     REUSE_CONFIDENCE,
@@ -750,9 +751,14 @@ class TriageJob:
         *,
         config: ConfigStore | None = None,
         stop_grace: float = STOP_GRACE_SECONDS,
+        parallel: Callable[[], int] | None = None,
     ) -> None:
         self.config = config or default_config_store()
         self.classify = classify
+        # 사내·외부 API면 다음 메일 N통의 호출을 미리 동시에 시작한다(등재 설계 "외부 API 동시 판정").
+        self.parallel = parallel or (lambda: 1)
+        self._ahead: dict[int, tuple[MailFacts, Future[SaveReply]]] = {}
+        self._pool: ThreadPoolExecutor | None = None
         # 사건 경로에서 한 번에 훑는 사건 수. 판정·저장은 늘 메일 한 통씩 한다.
         self.batch_size = batch_size
         self.stop_grace = stop_grace
@@ -760,6 +766,53 @@ class TriageJob:
 
     def finish(self) -> None:
         self._triager = None
+        # 미리 시작한 호출은 기다리지 않고 버린다. 그 메일은 쓰지 않았으므로 다음 실행이 다시 부른다.
+        self._ahead.clear()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    def _lanes(self) -> int:
+        if not isinstance(self.classify, GatewayClassifier):
+            return 1
+        lanes = max(1, min(16, int(self.parallel())))
+        if lanes > 1 and load_stage(self.config, LLM_STAGE).endpoint == "ollama":
+            return 1
+        return lanes
+
+    def _upcoming(self, ctx: BatchContext, lanes: int) -> list[int] | None:
+        """run_batch가 차례로 판정할 다음 메일들. 미리 부를 수 없는 경로(재시도·다시 적용)면 None."""
+        if ctx.params.get("retry_failed") or ctx.params.get("reapply"):
+            return None
+        if "mail_ids" in ctx.params:
+            return unfinished_ids(ctx.conn, triage_pending(), ctx.params["mail_ids"], lanes)
+        # 앱은 사건을 한 개씩 훑는다(batch_size=1). 미리 볼 때는 칸 수의 두 배까지 본다.
+        page = fetch(ctx.conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=max(self.batch_size, lanes * 2))
+        found = [
+            mid for mid in (int(e.payload["mail_id"]) for e in page.events) if self._wanted(ctx.conn, mid)
+        ]
+        return list(dict.fromkeys(found))[:lanes]
+
+    def _prepare_ahead(self, ctx: BatchContext, t: Triager, upcoming: list[int], lanes: int) -> None:
+        if self.classify is None:
+            return
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="mailmgr-triage")
+        for mid in list(self._ahead):
+            if mid not in upcoming:
+                self._ahead.pop(mid)
+        for mid in upcoming:
+            if mid in self._ahead:
+                continue
+            facts = t.pending_llm(mid)
+            if facts is not None:
+                self._ahead[mid] = (facts, self._pool.submit(_begin(self.classify, facts, ctx.conn)))
+        head = upcoming[0]
+        ready = self._ahead.pop(head, None)
+        if ready is None:
+            return
+        facts, future = ready
+        t.prepared[head] = (facts, call_with_stop(future.result, ctx.stop_requested, grace=self.stop_grace))
 
     def _handler(self, conn: sqlite3.Connection) -> Triager:
         # 사용자 주소의 원천인 수집 표는 이 작업 동안 바뀌지 않는다. 소유자 주소를
@@ -775,6 +828,11 @@ class TriageJob:
         t = self._handler(ctx.conn)
         t.prepared.clear()
         if self.classify is None:
+            return
+        lanes = self._lanes()
+        if lanes > 1 and (upcoming := self._upcoming(ctx, lanes)) is not None:
+            if upcoming:
+                self._prepare_ahead(ctx, t, upcoming, lanes)
             return
         picked = self._pick(ctx, cursor)
         if picked is None:
@@ -854,16 +912,22 @@ class TriageJob:
         page = fetch(conn, SUBSCRIBER, {MAIL_NORMALIZED}, limit=self.batch_size)
         for consumed, e in enumerate(page.events, 1):
             mid = int(e.payload["mail_id"])
-            if unfinished_ids(conn, triage_pending(), [mid]):
-                return mid, e.id, consumed
-            # 정상 사건 경로는 앞선 LLM 실패 기본값을 다시 시도할 수 있다.
-            # 물결은 같은 실패를 끝없이 고르지 않고 명시적 재시도에 남긴다.
-            latest = conn.execute(
-                "SELECT rule_id FROM triage_result WHERE mail_id=? ORDER BY id DESC LIMIT 1", (mid,)
-            ).fetchone()
-            if latest is not None and latest[0] == "llm_failed":
+            if self._wanted(conn, mid):
                 return mid, e.id, consumed
         return None, page.scanned_to, len(page.events)
+
+    @staticmethod
+    def _wanted(conn: sqlite3.Connection, mid: int) -> bool:
+        """사건 경로에서 판정할 메일인지. 정상 사건 경로는 앞선 LLM 실패 기본값을 다시 시도할 수 있다.
+
+        물결은 같은 실패를 끝없이 고르지 않고 명시적 재시도에 남긴다.
+        """
+        if unfinished_ids(conn, triage_pending(), [mid]):
+            return True
+        latest = conn.execute(
+            "SELECT rule_id FROM triage_result WHERE mail_id=? ORDER BY id DESC LIMIT 1", (mid,)
+        ).fetchone()
+        return latest is not None and latest[0] == "llm_failed"
 
     @staticmethod
     def _reapply_progress(conn: sqlite3.Connection, cursor: Any | None) -> dict[str, Any]:

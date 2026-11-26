@@ -38,7 +38,7 @@ def restored_command(data_dir: Path, mail_id: int | None = None) -> int:
                 finally:
                     store.close()
     except AlreadyRunningError:
-        print("서버 또는 적재가 실행 중이라 제목을 보정하지 않았습니다", file=sys.stderr)
+        print("서버 또는 가져오기가 실행 중이라 제목을 보정하지 않았습니다", file=sys.stderr)
         return 1
     except (OSError, ValueError):
         print("복원 메일 또는 원본을 읽을 수 없습니다", file=sys.stderr)

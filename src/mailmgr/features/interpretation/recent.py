@@ -13,6 +13,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
+from mailmgr.core.config.start_date import in_range
 from mailmgr.core.events import MAIL_INTERPRETED, THREAD_INTERPRETED, publish
 from mailmgr.core.jobs import (
     STOP_GRACE_SECONDS,
@@ -82,10 +83,24 @@ class ThreadWork:
 
 
 def pending_work(
-    conn: sqlite3.Connection, state: MailState, owners: Collection[str] = ()
+    conn: sqlite3.Connection, state: MailState, owners: Collection[str] = (), cutoff: str | None = None
 ) -> list[ThreadWork]:
+    """해석할 스레드 묶음.
+
+    `cutoff`(가져오기 시작일 경계)가 있으면 기간 밖 메일과 그런 메일뿐인 스레드는 뺀다.
+    """
     pending = set(pending_mails(conn, state))
     cards = set(pending_threads(conn, state, owners, include_details=True))
+    if cutoff is not None:
+        recent_threads = {
+            int(row[0])
+            for row in conn.execute(
+                "SELECT tm.thread_id FROM thread_member tm JOIN mail m ON m.id=tm.mail_id"
+                " GROUP BY tm.thread_id HAVING MAX(COALESCE(m.received_at,m.sent_at,'')) >= ?",
+                (cutoff,),
+            )
+        }
+        cards &= recent_threads
     groups: dict[int, list[int]] = {}
     stamps: dict[int, str] = {}
     for row in conn.execute(
@@ -94,7 +109,7 @@ def pending_work(
         " ORDER BY COALESCE(m.received_at,m.sent_at,'') DESC,m.id DESC"
     ):
         mid = int(row["id"])
-        if state(conn, mid) not in ELIGIBLE:
+        if not in_range(row["stamp"] or None, cutoff) or state(conn, mid) not in ELIGIBLE:
             continue
         key = int(row["thread_id"]) if row["thread_id"] is not None else -mid
         groups.setdefault(key, []).append(mid)
@@ -175,7 +190,10 @@ class RecentJob:
         stop_grace: float = STOP_GRACE_SECONDS,
         owners: Owners = no_owners,
         parallel: Callable[[], int] | None = None,
+        cutoff: Callable[[], str | None] = lambda: None,
     ) -> None:
+        # 가져오기 시작일 경계(UTC). 기간 밖 메일은 해석하지 않는다(초기 구축 설계 "가져오기 시작일").
+        self.cutoff = cutoff
         # 파일·메일 해석의 LLM 호출·GPU 자리 대기는 쓰기 트랜잭션 밖에서 한다(OutsideWork).
         self.outside = OutsideWork(stop_grace)
         self.files = FilesJob(
@@ -304,7 +322,7 @@ class RecentJob:
         if self._pending is None:
             self._pending = [
                 w
-                for w in pending_work(conn, self.mails.mail_state, self.owners(conn))
+                for w in pending_work(conn, self.mails.mail_state, self.owners(conn), self.cutoff())
                 if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
             ]
         owners = self.owners(conn)
@@ -369,7 +387,9 @@ class RecentJob:
         done = idle and (deferred or not self._pending)
         remaining = sum(len(w.mail_ids) for w in self._pending)
         if done:
-            remaining = sum(len(w.mail_ids) for w in pending_work(conn, self.mails.mail_state, owners))
+            remaining = sum(
+                len(w.mail_ids) for w in pending_work(conn, self.mails.mail_state, owners, self.cutoff())
+            )
             self._maintenance(ctx, writer)
         elapsed = self.timer() - started + self._prepared_seconds
         self._prepared_seconds = 0.0
@@ -474,7 +494,7 @@ class RecentJob:
         deferred = not self._open("start")
         after = previous.get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
         if self._pending is None:
-            all_work = pending_work(ctx.conn, self.mails.mail_state, self.owners(ctx.conn))
+            all_work = pending_work(ctx.conn, self.mails.mail_state, self.owners(ctx.conn), self.cutoff())
             self._pending = [
                 w for w in all_work if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
             ]
@@ -513,7 +533,9 @@ class RecentJob:
             if done:
                 remaining = sum(
                     len(w.mail_ids)
-                    for w in pending_work(ctx.conn, self.mails.mail_state, self.owners(ctx.conn))
+                    for w in pending_work(
+                        ctx.conn, self.mails.mail_state, self.owners(ctx.conn), self.cutoff()
+                    )
                 )
                 self._maintenance(ctx, writer)
             value = {

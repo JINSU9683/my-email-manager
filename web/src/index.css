@@ -149,6 +149,8 @@ mark { background: #fef08a; color: inherit; }
 .mailbox-toolbar { padding: 14px; background: #fff; border: 1px solid #dbe3ef; border-radius: 10px; }
 .mailbox-toolbar label { display: block; margin-bottom: 8px; }
 .mailbox-toolbar input:not([type="checkbox"]), .mailbox-toolbar select { width: 100%; box-sizing: border-box; }
+/* 빠른 거르기도 다른 입력 칸과 같은 높이·테두리(2026-11-26 e2e: 이 칸만 얇았다). */
+.mailbox-toolbar input:not([type="checkbox"]):not([type="date"]) { padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 8px; font: inherit; }
 .mailbox-quick { gap: 6px; }
 .mailbox-quick button { font-size: .8rem; }
 .mailbox-quick [aria-pressed="true"] { background: #dbeafe; color: #174ca0; }
@@ -160,7 +162,7 @@ mark { background: #fef08a; color: inherit; }
 .mailbox-row[aria-selected="true"] { background: #e1e1e1; }
 .record-only { color: #64748b; background: #f8fafc; }
 .mailbox-child { margin-left: 20px; border-left: 2px solid #c7d2fe; }
-.mailbox-expand { margin: 6px 12px; font-size: .8rem; }
+.mailbox-expand { margin: 0; padding: 1px 8px; font-size: .75rem; }
 .mailbox-sentinel { height: 1px; }
 .viewer-embedded .viewer-columns { grid-template-columns: minmax(0, 1fr); }
 .viewer-embedded .thread-list { position: static; }

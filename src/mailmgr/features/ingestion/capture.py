@@ -241,6 +241,15 @@ class Capturer:
             changed += 1
         return changed
 
+    def known_copy(self, source_id: int, copy_key: str) -> bool:
+        """이 원천에 이미 있는 사본인가. 가져오기 시작일 밖이어도 아는 사본은 평소처럼 본다."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM mail_copy WHERE source_id = ? AND copy_key = ?", (source_id, copy_key)
+            ).fetchone()
+            is not None
+        )
+
     # --- 내부 ---------------------------------------------------------------------------------
     def _tombstoned(self, ref: CopyRef) -> bool:
         if ref.search_key is None and ref.message_id is None:

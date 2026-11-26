@@ -316,3 +316,14 @@ def test_preview_offsets_are_plain_text_positions() -> None:
     result = preview("앞" * 200 + "Budget 검토", ["budget"])
     assert result["highlights"] == [[50, 56]]
     assert "Budget" in str(result["text"])
+
+
+def test_preview_drops_markdown_escapes_and_rules() -> None:
+    r"""2026-11-26 e2e: 미리보기에 Teams 초대 구분선 "\_\_\_…"과 "**[설계변경"이 그대로 보였다."""
+    text = "EG250A 냉각 검토를 진행한다. " + r"\_" * 40 + " **[설계변경]** 상태 : 승인"
+    result = preview(text, ["승인"])
+    shown = str(result["text"])
+    assert r"\_" not in shown and "**" not in shown and "___" not in shown
+    assert "[설계변경] 상태 : 승인" in shown
+    a, b = result["highlights"][0]
+    assert shown[a:b] == "승인"

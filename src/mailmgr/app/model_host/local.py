@@ -31,8 +31,9 @@ class LocalBackend:
         event({"warmup": "ready", **self.status()})
 
     def status(self) -> dict[str, Any]:
-        torch = sys.modules.get("torch")
-        reserved = float(torch.cuda.memory_reserved()) / 1024**3 if torch is not None else 0.0
+        # 다른 차선이 torch를 불러오는 중이면 sys.modules의 torch에 cuda가 아직 없다. 그때는 0으로 본다.
+        cuda = getattr(sys.modules.get("torch"), "cuda", None)
+        reserved = float(cuda.memory_reserved()) / 1024**3 if cuda is not None else 0.0
         return {
             "kiwi_ready": self._kiwi_ready,
             "query_ready": self.embedding.query_ready,

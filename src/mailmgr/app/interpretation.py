@@ -6,6 +6,7 @@ import sqlite3
 from typing import Any
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import pending_work
 from mailmgr.features.triage.mailbox import owner_identity
@@ -32,7 +33,8 @@ def load_parallel(config: ConfigStore) -> int:
 
 def backlog(conn: sqlite3.Connection, config: ConfigStore | None = None) -> dict[str, Any]:
     owners = owner_identity(conn, config).addresses
-    remaining = sum(len(work.mail_ids) for work in pending_work(conn, current_state, owners))
+    cutoff = load_cutoff(config or default_config_store())
+    remaining = sum(len(work.mail_ids) for work in pending_work(conn, current_state, owners, cutoff))
     speed = None
     # 0통 처리하고 미룬 실행은 이전의 실제 측정값을 지우지 않는다.
     for row in conn.execute(

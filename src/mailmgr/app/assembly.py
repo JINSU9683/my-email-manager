@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
@@ -17,6 +18,7 @@ from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
 from mailmgr.core.config import ConfigStore, config_store, default_config_store
+from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.embedding import check_model
 from mailmgr.core.jobs import JobHandler
 from mailmgr.core.llm import (
@@ -276,6 +278,7 @@ def handlers(
             else None,
             batch_size=1,
             config=store.config,
+            parallel=lambda: load_parallel(store.config),
         ),
         EXTRACT: ExtractJob(store.blobs, current_state, batch_size=1),
         LINEAGE: LineageJob(current_state),
@@ -325,6 +328,7 @@ def handlers(
             batch_size=1,
             owners=lambda conn: owner_identity(conn, store.config).addresses,
             parallel=lambda: load_parallel(store.config),
+            cutoff=partial(load_cutoff, store.config),
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",

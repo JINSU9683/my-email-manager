@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, Literal
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 from mailmgr.app.cards import set_card_favorite
 from mailmgr.app.mailbox import mailbox_settings, save_mailbox_settings
 from mailmgr.app.viewer_settings import save_viewer_settings, viewer_settings
+from mailmgr.core.config.start_date import in_range, load_cutoff
 from mailmgr.core.ports import MailFile, MailView
 from mailmgr.core.store import Store
 from mailmgr.features.viewer.cards import CardCursor, CardFilter, CardQueryPort, CardSort, CardState
@@ -285,10 +287,30 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
             headers=headers,
         )
 
+    def mark_outside(value: dict[str, Any]) -> dict[str, Any]:
+        """가져오기 시작일보다 이른·날짜 없는 메일에 "기간 밖" 표시(검색 설계 "② 필터 · 기간 밖 메일")."""
+        store = get_store()
+        cutoff = load_cutoff(store.config)
+        ids = [int(value["id"]), *(int(item["id"]) for item in value.get("thread", []))]
+        with closing(store.reader()) as conn:
+            stamps = {
+                int(row[0]): row[1]
+                for row in conn.execute(
+                    "SELECT id,COALESCE(received_at,sent_at) FROM mail"
+                    " WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(ids),),
+                )
+            }
+        value["outside"] = not in_range(stamps.get(int(value["id"])), cutoff)
+        for item in value.get("thread", []):
+            item["outside"] = not in_range(stamps.get(int(item["id"])), cutoff)
+        return value
+
     @router.get("/{mid}")
     def metadata(mid: int) -> dict[str, Any]:
         with session() as (viewer, _):
-            return viewer.metadata(mail(viewer, mid))
+            value = viewer.metadata(mail(viewer, mid))
+        return mark_outside(value)
 
     @router.get("/{mid}/body")
     def body(mid: int, external: int | None = Query(None, ge=0, le=1)) -> HTMLResponse:

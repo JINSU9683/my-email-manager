@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -558,3 +559,52 @@ def test_stage_token_values_are_saved_and_validated(tmp_path: Path) -> None:
             == 400
         )
         assert client.put("/api/llm/stages/attachment_description", json={"num_ctx": 100}).status_code == 422
+
+
+def test_blank_key_reuses_this_apps_saved_key_for_same_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-11-26 e2e: 새 설정 폴더에서 같은 이름 연결을 키 칸을 비워 시험하면, 이 앱이 Windows 자격 증명에
+    저장해 둔 같은 이름 키를 쓰지 않아 401만 보였다. 안내문은 "빈 칸이면 기존 키를 유지"였다."""
+    import mailmgr.app.build.api as api
+
+    recorder = Recorder("pong")
+    credentials = MemoryCredentialStore()
+    credentials.set("nvidia", "saved-secret")
+    keys: list[str | None] = []
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
+
+    def lister(ep: Any, key: str | None) -> list[str]:
+        keys.append(key)
+        return ["remote-model"]
+
+    monkeypatch.setattr(
+        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", recorder, lister)
+    )
+    draft = {"name": "nvidia", "kind": "openai", "base_url": "http://127.0.0.1:9999/v1"}
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        found = client.post("/api/llm/endpoints/discover", json=draft).json()
+        assert found["ok"] and keys == ["saved-secret"], found
+        assert client.post("/api/llm/endpoints", json=draft).status_code == 200
+        assert client.get("/api/llm/endpoints/nvidia/key").json() == {"api_key": "saved-secret"}
+        assert next(e for e in client.get("/api/llm/endpoints").json()["items"] if e["name"] == "nvidia")[
+            "has_key"
+        ]
+
+
+def test_auth_failure_tells_to_check_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mailmgr.app.build.api as api
+
+    credentials = MemoryCredentialStore()
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
+
+    def lister(ep: Any, key: str | None) -> list[str]:
+        raise RuntimeError("Error code: 401 - Unauthorized")
+
+    monkeypatch.setattr(
+        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("x"), lister)
+    )
+    draft = {"name": "nvidia", "kind": "openai", "base_url": "http://127.0.0.1:9999/v1"}
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        found = client.post("/api/llm/endpoints/discover", json=draft).json()
+    assert not found["ok"] and "API 키" in found["detail"], found

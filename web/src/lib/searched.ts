@@ -8,3 +8,14 @@ export function searchedText(value: unknown): string {
   if (c.in_attachments === false) parts.push('첨부 제외')
   return parts.join(' · ')
 }
+
+/** 찾아본 기간 중 가져오기 시작일보다 이른 부분이 있는가(그 메일은 숨겨져 근거가 될 수 없다). */
+export function searchedBeforeStart(searched: unknown[] | undefined, startDate: string | null): boolean {
+  if (!startDate || !searched) return false
+  return searched.some((value) => {
+    if (typeof value !== 'object' || value === null) return false
+    const c = value as { date_from?: unknown; date_to?: unknown }
+    if (!c.date_from && !c.date_to) return false
+    return typeof c.date_from !== 'string' || c.date_from.slice(0, 10) < startDate
+  })
+}

@@ -196,7 +196,8 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
         <h3>{card.subject}</h3>
         {card.participants.length > 0 && <p>{card.participants.map(person => person.name || person.address).join(' · ')}</p>}
         <p className="muted"><MailDate date={card.first_at} /> ~ <MailDate date={card.last_at} /> · 메일 {card.mail_count}통</p>
-        <p className="muted">{card.method === 'llm' ? 'AI' : '규칙'}{card.model && ` · ${card.model}`} · <time dateTime={card.created_at}>{new Date(card.created_at).toLocaleString('ko-KR')}</time>에 만듦</p>
+        {/* 만든 모델은 마우스를 올릴 때만 보인다(2026-11-26 e2e: 모델 전체 이름과 초 단위 시각이 늘 보였다). */}
+        <p className="muted" title={card.model ? `만든 모델: ${card.model}` : undefined}>{card.method === 'llm' ? 'AI' : '규칙'} · <time dateTime={card.created_at}>{new Date(card.created_at).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}</time>에 만듦</p>
         {card.status === 'failed' && <p><span className="cards-state cards-failed">카드 실패</span></p>}
         {card.new_mails > 0 && <p className="hint">카드 이후 새 메일 {card.new_mails}통</p>}
         {card.truncated && <p className="hint">일부 메일만 보고 만든 카드</p>}
@@ -452,7 +453,7 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
   const weekStart = localMidnight(new Date(boardDay), -6)
   const tomorrow = localMidnight(new Date(boardDay), 1)
   const packedBands = view === 'priority' ? priorityBands(items, weekStart, tomorrow) : []
-  const groupTitle = sort === 'recent' ? '최근 변경' : '미결 우선'
+  const groupTitle = sort === 'recent' ? '최근 메일 순' : '미결 우선'
   const GroupIcon = sort === 'recent' ? History : ListFilter
   const cardTile = (row: CardLine) => {
     const id = `card-row-${row.thread_id}`
@@ -558,7 +559,7 @@ function CardsContent({ onOpenMail }: { onOpenMail: (mid: number) => void }) {
         {groups.length > 0 && <section aria-label={groupTitle} className="cards-general-section">
           <h3><GroupIcon aria-hidden="true" />{groupTitle}</h3>
           {groups.map(({ key, label, rows }) => <section aria-label={label} className="cards-group" key={key}>
-            <h4>{label}</h4>
+            {groups.length > 1 && <h4>{label}</h4>}
             <div className="cards-grid">{rows.map(cardTile)}</div>
           </section>)}
         </section>}

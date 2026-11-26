@@ -169,6 +169,33 @@ def test_recent_received_then_sent_then_id_and_changed_input(tmp_path: Path) -> 
         store.close()
 
 
+def test_mails_before_start_date_are_not_interpreted(tmp_path: Path) -> None:
+    """가져오기 시작일: 기간 밖 메일(이른 메일·날짜 없는 메일)은 해석하지 않고 남은 수에도 세지 않는다."""
+    store = open_store(tmp_path)
+    try:
+        add_mail(store, 1, "2026-11-01T00:00:00Z")
+        add_mail(store, 2, "2026-11-08T00:00:00Z")
+        add_mail(store, 3, None)
+        clock = Clock()
+        fake = Models(clock)
+        gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+        job = RecentJob(
+            store.blobs,
+            store.data_dir / "okf",
+            lambda *_: "indexed",
+            gw,
+            clock=clock,
+            cutoff=lambda: "2026-11-05T00:00:00Z",
+        )
+        runner = JobRunner(store, {RECENT: job})
+        jid = runner.submit(RECENT)
+        assert runner.run(jid) == JobState.DONE
+        assert fake.calls == [(MAIL_STAGE, 2)]
+        assert stats(store, jid)["remaining_mails"] == 0
+    finally:
+        store.close()
+
+
 @pytest.mark.slow
 def test_batches_files_before_mails_without_touching_next_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

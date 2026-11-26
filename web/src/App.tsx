@@ -86,7 +86,7 @@ function HomeApp() {
             </button>
           ))}
         </nav>
-        <HealthBadge onNavigate={(target) => { choose('설정'); window.setTimeout(() => document.getElementById(target ?? 'build-progress')?.scrollIntoView({ behavior: 'smooth' }), 0) }} />
+        <HealthBadge onNavigate={(target) => { choose(target === 'config-errors' ? '설정' : '초기 구축'); window.setTimeout(() => document.getElementById(target ?? 'build-progress')?.scrollIntoView({ behavior: 'smooth' }), 0) }} />
       </header>
       <main className={tab === '메일함' || tab === '스레드 카드' ? 'mailbox-main' : tab === '질문' ? 'qa-main' : undefined}>
         {error && <p className="error" role="alert">초기 구축 상태를 읽지 못했습니다. 서버 연결을 확인하고 새로고침하세요.</p>}

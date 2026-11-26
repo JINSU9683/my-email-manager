@@ -133,11 +133,15 @@ def test_qa_theme_portal_fonts_and_network(design_screen):
     page.emulate_media(color_scheme="light")
     page.goto(origin + "/#ask")
     root = page.locator(".qa-root")
+    # 저장된 선택이 없으면 라이트다(2026-11-26 e2e: 다른 탭이 모두 밝아 질문 탭만 어두웠다).
+    expect(root).to_have_class("qa-root")
+    assert page.locator("html").get_attribute("class") is None
+    assert page.evaluate("window.themeMediaCalls") == 0
+    page.get_by_role("button", name="테마 선택").click()
+    page.get_by_role("menuitemradio", name="다크", exact=True).click()
     expect(root).to_have_class("qa-root dark")
     assert root.evaluate("e => getComputedStyle(e).backgroundColor") == "oklch(0.145 0 0)"
     assert root.evaluate("e => getComputedStyle(e).color") == "oklch(0.985 0 0)"
-    assert page.locator("html").get_attribute("class") is None
-    assert page.evaluate("window.themeMediaCalls") == 0
     page.get_by_role("button", name="테마 선택").click()
     menu = root.locator('[data-qa-portal] [role="menu"]')
     expect(menu).to_be_visible()

@@ -17,7 +17,7 @@ import { Message, MessageContent } from './components/prompt-kit/message'
 import { Button } from './components/ui/button'
 import { ConversationSidebar } from './qa-sidebar'
 import { ProcessView, type QaEvent, type QaProcess } from './qa-process'
-import { searchedText } from './lib/searched'
+import { searchedBeforeStart, searchedText } from './lib/searched'
 import { useIsMobile } from './hooks/use-mobile'
 
 type Mail = { mail_id: number; gone: boolean; subject?: string; sender_name?: string | null; sender_address?: string | null; date?: string | null; summary?: string | null; has_attachment?: boolean }
@@ -37,7 +37,14 @@ const STAGES: Record<string, string> = { prepare: '질문 준비 중', agent: '�
 const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.' }
 const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.' }
 const routeId = () => Number(/^#ask\/(\d+)$/.exec(window.location.hash)?.[1]) || null
-const seconds = (turn: Turn) => Math.floor(turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date().toISOString()) - Date.parse(turn.started_at)) / 1000))
+// 진행 중인 턴은 처음 받은 elapsed_s가 아니라 시작 시각에서 센다(2026-11-26 e2e: "0초"에 멈춰 보였다).
+const seconds = (turn: Turn, now = Date.now()) => Math.floor(turn.status === 'running' ? Math.max(0, (now - Date.parse(turn.started_at)) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date(now).toISOString()) - Date.parse(turn.started_at)) / 1000))
+// 진행 줄은 새 사건이 없어도 1초마다 다시 그린다.
+function RunningLine({ turn }: { turn: Turn }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer) }, [])
+  return <p className="qa-progress" role="status">{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn, now)}초</p>
+}
 const mails = (citation: Citation) => citation.mail ? [citation.mail] : citation.query?.mails ?? []
 const count = (value: number) => value.toLocaleString('ko-KR')
 // 턴이 지금까지 쓴 모델 토큰 누적. 캐시에서 읽은 입력은 있을 때만 보인다.
@@ -79,6 +86,9 @@ function AskContent() {
   const isMobile = useIsMobile()
   const portalContainer = usePortalContainer()
   const [image, setImage] = useState<{ url: string; alt: string } | null>(null)
+  // 가져오기 시작일 이전 기간을 물었으면 근거가 없는 이유를 알린다.
+  const [startDate, setStartDate] = useState<string | null>(null)
+  useEffect(() => { void request<{ date: string | null }>('/settings/start-date').then((value) => setStartDate(value.date)).catch(() => {}) }, [])
   const imageDialog = useRef<HTMLDialogElement>(null)
   const selectedTurn = conversation?.turns.find(t => t.id === selection?.turnId)
   const running = conversation?.turns.find(t => t.status === 'running')
@@ -253,7 +263,7 @@ function AskContent() {
 
   const sourcePanel = (      <section className="qa-sources" aria-label="출처 영역">
         <div className="qa-source-header"><h3>출처 {selectedTurn?.citations.length ?? 0}개</h3><Button variant="ghost" onClick={() => setSourcesOpen(false)}>닫기</Button></div>
-        <section className="qa-source-list"><h3>출처 {selectedTurn?.citations.length ?? 0}</h3><div className="qa-source-scroll" ref={sourceList}>{!selectedTurn?.citations.length ? <p className="muted">출처 없음</p> : selectedTurn.citations.map(citation => <div className="qa-citation-group" key={citation.number} data-citation={citation.number}>
+        <section className="qa-source-list" aria-label="출처 목록"><div className="qa-source-scroll" ref={sourceList}>{!selectedTurn?.citations.length ? <p className="muted">출처 없음</p> : selectedTurn.citations.map(citation => <div className="qa-citation-group" key={citation.number} data-citation={citation.number}>
           {citation.query?.tool === 'calculate' ? <div className="qa-query"><strong>출처 {citation.number} · 계산</strong><p>계산: {citation.query.expression} = {citation.query.result}{citation.query.sources?.length ? ` (근거 ${citation.query.sources.map(n => `[${n}]`).join('')})` : ''}</p></div> : citation.query && <div className="qa-query"><strong>출처 {citation.number} · {citation.query.label ?? '조회 조건'}</strong>{citation.query.tool === 'sh' && citation.query.result !== undefined ? <pre>{citation.query.result}</pre> : <p>{citation.query.count ?? citation.query.mails.length}통</p>}{citation.query.conditions && <pre>{JSON.stringify(citation.query.conditions, null, 2)}</pre>}{citation.query.mailbox_filter != null && <a href={mailboxHref(citation.query.mailbox_filter)}>메일함에서 모두 보기</a>}</div>}
           {mails(citation).map(mail => mail.gone ? <p className="qa-gone" key={mail.mail_id}>출처 {citation.number}: 더 이상 접근할 수 없는 출처</p> : <button type="button" key={mail.mail_id} className={`qa-mail-row${selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id ? ' selected' : ''}`} aria-label={`출처 ${citation.number}: ${mail.subject || '(제목 없음)'}`} aria-pressed={selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id} onClick={() => select(selectedTurn, citation, mail)}>
             <MailListContent sender={mail.sender_name || mail.sender_address || '(보낸 사람 없음)'} senderTitle={[mail.sender_name, mail.sender_address].filter(Boolean).join(' · ')} subject={mail.subject ?? null} date={mail.date ?? null} preview={`[${citation.number}] ${mail.summary || citation.excerpts[0]?.fallback || ''}`} fallback={!mail.summary} hasAttachments={mail.has_attachment} />
@@ -280,11 +290,10 @@ function AskContent() {
             <ChatContainerRoot className="qa-history" key={id ?? 'new'}><ChatContainerContent className="qa-chat-content">
               {loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? <p className="qa-empty">메일에 대해 질문해 보세요.</p> : conversation.turns.map((turn, i) => <article className="qa-turn" key={turn.id}>
                 <Message className="justify-end"><MessageContent className="qa-question">{turn.question}</MessageContent></Message>
-                <ProcessView turn={turn} latest={i === conversation.turns.length - 1} traceEnabled={traceEnabled} tokenText={tokenText} />
-                {turn.status === 'running' ? <p className="qa-progress" role="status">{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn)}초{turn.tokens && ` · ${tokenText(turn.tokens)}`}</p> : turn.status === 'done' ? <>
+                <ProcessView turn={turn} latest={i === conversation.turns.length - 1} traceEnabled={traceEnabled} tokenText={tokenText} answer={turn.answer_md} />
+                {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
                   <AnswerMarkdown text={turn.answer_md ?? ''} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
-                  <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.removed_count > 0 && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
-                  <TokenLine tokens={turn.tokens} />
+                  <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
                 </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p><TokenLine tokens={turn.tokens} />{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
               </article>)}
