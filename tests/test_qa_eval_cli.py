@@ -557,6 +557,29 @@ def test_cli_merges_multiple_qa_files(repeat_cli, tmp_path):
     assert calls == ["새 합성 질문 0", "새 합성 질문 1"] * 2
 
 
+def test_summary_prints_unscored_questions(capsys):
+    from mailmgr.features.qa import evaluation
+
+    cli._print_summary({**evaluation.summarize([]), "unscored": 2, "by_type": {}})
+    assert "채점 안 함 2문항" in capsys.readouterr().out
+
+
+def test_cli_names_question_and_missing_evidence_mail(repeat_cli, tmp_path, capsys):
+    invoke, calls, _ = repeat_cli
+    path = tmp_path / "qa.json"
+    path.write_text(
+        json.dumps(
+            [dict(id="Q-MISSING", type="body", question="합성 질문", evidence=[{"message_id": "M-404"}])]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as error:
+        invoke("--qa-file", path)
+    err = capsys.readouterr().err
+    assert error.value.code != 0 and calls == []
+    assert "Q-MISSING" in err and "M-404" in err
+
+
 def test_repeat_uses_same_sample_for_every_run(repeat_cli, eval_store, tmp_path, monkeypatch):
     from mailmgr.features.qa import evaluation
 

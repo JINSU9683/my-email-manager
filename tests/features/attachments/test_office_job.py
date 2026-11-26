@@ -219,6 +219,22 @@ def test_failure_is_sanitized_isolated_and_retryable(tmp_path: Path) -> None:
     store.close()
 
 
+def test_drm_suspect_that_office_cannot_open_is_protected_not_failed(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    add_attachment(store)
+    assert store.writer.execute("SELECT detected_type FROM attachment_text").fetchone()[0] == "drm_suspect"
+    fake = FakeOffice()
+    fake.status = "failed"
+    job = OfficeJob(
+        store.blobs, lambda *_: "indexed", fake, tmp_path, lambda _: True, timeout=0.1, wait=lambda _: None
+    )
+    runner = JobRunner(store, {OFFICE: job})
+    assert runner.run(runner.submit(OFFICE)) == JobState.DONE
+    assert store.writer.execute("SELECT status FROM attachment_text").fetchone()[0] == "protected"
+    assert store.writer.execute("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
+    store.close()
+
+
 def test_size_limit_skips_app_and_protected_has_no_text(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     add_attachment(store)

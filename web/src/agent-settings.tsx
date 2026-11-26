@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
-import { Stages, type Endpoint, type ModelItem } from './llm-settings.tsx'
+import { QaStageModels } from './qa-stage-models.tsx'
+import { Stages } from './llm-settings.tsx'
 
 type EvidenceMode = 'grader' | 'direct'
 type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
@@ -64,34 +65,6 @@ function AnswerEvaluation() {
   </section>
 }
 
-function BulkStages({ onChanged }: { onChanged: () => void }) {
-  const [models, setModels] = useState<ModelItem[]>([])
-  const [endpoints, setEndpoints] = useState<Endpoint[]>([])
-  const [endpoint, setEndpoint] = useState('')
-  const [model, setModel] = useState('')
-  const [pending, setPending] = useState(false)
-  const [message, setMessage] = useState('')
-  useEffect(() => {
-    let cancelled = false
-    void Promise.all([request<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints')])
-      .then(([list, eps]) => { if (!cancelled) { setModels(list.items); setEndpoints(eps.items); const first = list.items[0]; setEndpoint(first?.endpoint ?? eps.items[0]?.name ?? ''); setModel(first?.model ?? '') } })
-      .catch(e => { if (!cancelled) setMessage(errorText(e)) })
-    return () => { cancelled = true }
-  }, [])
-  const apply = async () => {
-    setPending(true); setMessage('')
-    try { await request('/qa/settings/stages', { endpoint, model }, undefined, 'PUT'); onChanged(); setMessage('일곱 단계의 연결과 모델을 바꿨습니다.') }
-    catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
-  }
-  return <section className="card setup-form" aria-label="한꺼번에 바꾸기"><h3>한꺼번에 바꾸기</h3><p>일곱 단계의 연결과 모델을 한 번에 바꿉니다. 다음 질문부터 쓰입니다.</p>
-    <label>한꺼번에 바꿀 연결<select disabled={pending} value={endpoint} onChange={e => { setEndpoint(e.target.value); setModel(models.find(m => m.endpoint === e.target.value)?.model ?? '') }}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
-    <label>한꺼번에 바꿀 모델<select disabled={pending} value={model} onChange={e => setModel(e.target.value)}>{!model && <option value="">모델을 고르세요</option>}{models.filter(m => m.endpoint === endpoint).map(m => <option key={m.id} value={m.model}>{m.model}</option>)}</select></label>
-    <p className="muted">연결과 모델은 LLM 단계 탭에서 등록하고 시험할 수 있습니다.</p>
-    <div className="actions"><button disabled={pending || !endpoint || !model} onClick={() => void apply()}>일곱 단계에 적용</button></div>
-    {message && <p role="status">{message}</p>}
-  </section>
-}
-
 export function AgentSettings() {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [calls, setCalls] = useState('8')
@@ -111,7 +84,7 @@ export function AgentSettings() {
     try { setSettings(await request<Settings>('/qa/settings/limits', { max_calls: calls.trim() ? Number(calls) : null, time_limit_s: seconds.trim() ? Number(seconds) : null, evidence_mode: evidenceMode }, undefined, 'PUT')); setMessage('실행 한도를 저장했습니다.') }
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  return <div className="agent-settings"><h2>에이전트</h2><div className="agent-settings-grid"><div className="llm-settings-column"><BulkStages onChanged={() => setRevision(r => r + 1)} />
+  return <div className="agent-settings"><h2>에이전트</h2><div className="agent-settings-grid"><div className="llm-settings-column"><QaStageModels onChanged={() => setRevision(r => r + 1)} />
     <section className="card setup-form" aria-label="실행 한도"><h3>실행 한도</h3>
       <label>메인 에이전트 호출 상한<input type="number" min={2} max={20} step={1} disabled={!settings || pending} value={calls} onChange={e => setCalls(e.target.value)} /><span className="muted">2~20회, 기본 8회</span></label>
       <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><span className="muted">20~600초, 기본 180초</span></label>

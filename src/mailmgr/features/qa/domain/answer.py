@@ -15,6 +15,7 @@ _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
 _SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
 # 출처 표시 바로 뒤의 문장부호·닫는 괄호는 단위가 아니라 앞 단위의 꼬리다.
+_SENTENCE_END = re.compile(r"[.!?。！？](?=\s|$)")
 _TAIL = re.compile(r"[.,;:!?。、，；：！？…)\]}\"'”’」』》〉]+")
 _TRAILING = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+(" + _TAIL.pattern + r")\s*$")
 
@@ -234,10 +235,23 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         paragraph = "\n".join(lines[i:end])
         offset, join = 0, "\n"
         for marker in _MARKERS.finditer(paragraph):
+            if marker.start() < offset:
+                continue
             cut = marker.end()
             tail = _TAIL.match(paragraph, cut)
+            close = marker.start() + len(marker[0].rstrip())
             if tail:
                 cut = tail.end()
+            elif close < len(paragraph) and paragraph[close].isalnum():
+                # "[1][2]에 포함되어"처럼 글자가 바로 붙으면 문장 중간이다. 그 문장 끝에서 자른다
+                # (표시에서 자르면 "문서는 [1][2]"만 남아 답이 끊겼다, 2026-11-26 파일럿 e2e).
+                stop = _SENTENCE_END.search(paragraph, close)
+                if stop is None:
+                    continue
+                cut = stop.end()
+                after = _MARKERS.match(paragraph, cut + len(paragraph[cut:]) - len(paragraph[cut:].lstrip()))
+                if after:
+                    cut = after.end()
             add(paragraph[offset:cut], i, paragraph=i, join=join)
             gap = re.match(r"\s*", paragraph[cut:])
             join = "\n" if gap and "\n" in paragraph[marker.start() : cut + gap.end()] else " "

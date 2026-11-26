@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,9 @@ from mailmgr.features.triage.service import TriageJob, current_state
 from ..search.conftest import FakeEmbedding
 
 
-def add_raw(store: Store, mid: int, body: str | None = None, *, automatic: bool = False) -> None:
+def add_raw(
+    store: Store, mid: int, body: str | None = None, *, automatic: bool = False, conn: object = None
+) -> None:
     data = MessageBag(
         {
             PR_BODY: Prop(
@@ -45,18 +48,25 @@ def add_raw(store: Store, mid: int, body: str | None = None, *, automatic: bool 
         bag.props[PR_TRANSPORT_HEADERS] = Prop(0x001F, "Auto-Submitted: auto-generated".encode("utf-16-le"))
         data = bag.to_bytes()
     blob = store.blobs.put(data)
-    with store.batch() as conn:
-        raw = conn.execute(
-            "INSERT INTO raw_object(blob_hash,format,size,captured_at) VALUES (?,'pst_props',?,'2026-01-01')",
-            (blob, len(data)),
-        ).lastrowid
-        conn.execute(
-            "INSERT INTO mail(id,canonical_raw_id,subject,sender_address,received_at,created_at)"
-            " VALUES (?,?,?,'sender@example.test',?,'2026-01-01')"
-            " ON CONFLICT(id) DO UPDATE SET canonical_raw_id=excluded.canonical_raw_id",
-            (mid, raw, f"검토 {mid}", f"2026-01-{mid:02}T00:00:00Z"),
-        )
-        publish(conn, MAIL_CAPTURED, {"mail_id": mid})
+    if conn is not None:
+        _insert_raw(conn, blob, data, mid)
+        return
+    with store.batch() as batch:
+        _insert_raw(batch, blob, data, mid)
+
+
+def _insert_raw(conn: Any, blob: str, data: bytes, mid: int) -> None:
+    raw = conn.execute(
+        "INSERT INTO raw_object(blob_hash,format,size,captured_at) VALUES (?,'pst_props',?,'2026-01-01')",
+        (blob, len(data)),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO mail(id,canonical_raw_id,subject,sender_address,received_at,created_at)"
+        " VALUES (?,?,?,'sender@example.test',?,'2026-01-01')"
+        " ON CONFLICT(id) DO UPDATE SET canonical_raw_id=excluded.canonical_raw_id",
+        (mid, raw, f"검토 {mid}", f"2026-01-{mid:02}T00:00:00Z"),
+    )
+    publish(conn, MAIL_CAPTURED, {"mail_id": mid})
 
 
 class NoInterpretation:
@@ -548,6 +558,44 @@ def test_initial_build_finishes_after_first_wave_and_next_run_continues(
     assert build_status(store, nid)["state"] == "done"
     assert store.writer.execute("SELECT COUNT(*) FROM mail_body").fetchone()[0] == 9
     assert build_status(store, nid)["remaining_mails"] == 0
+    store.close()
+
+
+def test_initial_build_also_handles_mail_created_during_first_wave_when_it_fits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """첫 배치 한도 안이면 적재 중 새로 생긴 메일(인용 복원 메일 등)도 같은 초기 적재에서 처리한다."""
+    from mailmgr.app.build import worker as module
+
+    monkeypatch.setitem(module.WAVE_SIZES, "initial", 5)
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    for mid in range(1, 4):
+        add_raw(store, mid)
+    jobs = factory(store, settings)
+    normalize = jobs["ingestion.normalize"]
+
+    class AddsMailOnce:
+        kind = "ingestion.normalize"
+        added = False
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            result = normalize.run_batch(ctx, cursor)
+            if result.done and not AddsMailOnce.added:
+                AddsMailOnce.added = True
+                add_raw(store, 4, conn=ctx.conn)  # 정규화가 새로 만든 메일 흉내
+            return result
+
+    jobs["ingestion.normalize"] = AddsMailOnce()
+    bid = enqueue(store, "initial")
+    worker = BuildWorker(settings, lambda *_: jobs)
+    while worker.run_next(store):
+        pass
+    status = build_status(store, bid)
+    assert status["state"] == "done"
+    assert status["remaining_mails"] == 0
+    assert status["searchable_mails"] == 4
+    assert status["waves"]["current"] == status["waves"]["total"] == 2
     store.close()
 
 

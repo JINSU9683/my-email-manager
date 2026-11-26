@@ -191,6 +191,18 @@ def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
     )
 
 
+_NOT_FOUND_PLACEHOLDERS = frozenset({"not_found", "none", "null", "n/a", "없음"})
+
+
+def _real_not_found(values: Sequence[str]) -> tuple[str, ...]:
+    """모델이 not_found 칸에 넣은 자리표시 값(`not_found`·`None`·빈 글자)은 화면에 보이지 않게 뺀다."""
+    return tuple(
+        text
+        for value in values
+        if (text := str(value).strip()) and text.casefold() not in _NOT_FOUND_PLACEHOLDERS
+    )
+
+
 def _evidence_correction(
     removed: Sequence[Unit], missing: Sequence[str], answer: str, not_found: Sequence[str]
 ) -> str:
@@ -453,7 +465,7 @@ def build_graph(
                 pass
         if accepted is not None:
             args = pending[0].args
-            not_found = tuple(args["not_found"])
+            not_found = _real_not_found(args["not_found"])
             forced_search_attempted = state["forced_search_attempted"]
             if (
                 retry_from is None

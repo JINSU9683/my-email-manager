@@ -74,6 +74,9 @@ def _attributed[T](value: T | LaneJudgement[T], by: JudgeBy) -> tuple[T, JudgeAt
     return value, JudgeAttribution(by)
 
 
+NO_EVIDENCE_TYPES = frozenset({"unresolved", "unanswerable", "near_miss_unknown"})
+"""근거 메일 없이 실릴 수 있는 문항 유형. 근거가 없으면 "모름"이 정답으로 채점된다(v1.1·v1.2 배포본)."""
+
 JUDGE_CONCURRENCY = 4
 """외부 채점에서 동시에 부르는 채점 수. CLI 호출은 한 번에 6~8초가 걸린다. 평소(로컬) 채점은 차례로 한다."""
 
@@ -219,6 +222,7 @@ class Question:
 
 def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
     """배포본의 합성 ID는 옆 messages.jsonl의 Message-ID를 거쳐 현재 DB 번호로 푼다."""
+    current = ""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         messages_path = path.parent / "messages.jsonl"
@@ -239,7 +243,10 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
         }
 
         def resolve_mail(message_id: str) -> int:
-            return stored[message_ids.get(message_id, message_id).strip().casefold()]
+            try:
+                return stored[message_ids.get(message_id, message_id).strip().casefold()]
+            except KeyError:
+                raise _QaFileError(f"{current}: 근거 메일 {message_id}을(를) 메일함에서 찾지 못함") from None
 
         if not isinstance(payload, list):
             raise ValueError
@@ -247,6 +254,7 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
         seen = set()
         for value in payload:
             qid, kind = value["id"], value["type"]
+            current = str(qid)
             if not isinstance(qid, str) or not qid or qid in seen or not isinstance(kind, str) or not kind:
                 raise ValueError
             seen.add(qid)
@@ -266,7 +274,7 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
                 ):
                     raise ValueError
                 answers = [resolve_mail(e["message_id"]) for e in raw.get("evidence", [])]
-                if not answers and kind != "unresolved":
+                if not answers and kind not in NO_EVIDENCE_TYPES:
                     raise ValueError
                 turns.append(
                     QuestionTurn(
@@ -278,8 +286,19 @@ def load_qa_file(path: Path, conn: sqlite3.Connection) -> list[Question]:
                 )
             questions.append(Question(qid, kind, tuple(turns), summary))
         return questions
+    except _QaFileError as exc:
+        raise QaFileError(f"평가 문항 파일과 근거 메일을 확인하세요 ({exc})") from None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError("평가 문항 파일과 근거 메일을 확인하세요") from None
+        where = f" ({current} 형식 오류)" if current else ""
+        raise QaFileError(f"평가 문항 파일과 근거 메일을 확인하세요{where}") from None
+
+
+class _QaFileError(Exception):
+    """문항 파일 안에서 어느 문항이 왜 실리지 않는지 담는다."""
+
+
+class QaFileError(ValueError):
+    """문항 파일을 실을 수 없다. 메시지는 문항 번호·합성 메일 번호만 담는다(경로·메일 내용 없음)."""
 
 
 def load_questions(
@@ -513,6 +532,14 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         judged_accuracy=ratio("judged_correct"),
         judged_questions=len(judged),
         judged_correct=sum(s.get("judged_correct") is True for s in judged),
+        # 정답 문자열도 요약 정답도 없고 근거가 있어 "모름" 채점도 아닌 문항(v1.2 요점·목록 답 모양 등).
+        unscored=sum(
+            "summary_passed" not in s
+            and not s.get("failed")
+            and s.get("answer_correct") is None
+            and s.get("unknown_correct") is None
+            for s in scores
+        ),
         judge_failed=sum(bool(s.get("judge_failed")) for s in scores),
         judge_backup=sum(bool(s.get("judge_backup")) for s in scores),
         summary_questions=sum("summary_passed" in s for s in scores),

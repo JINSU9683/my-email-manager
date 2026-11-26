@@ -57,7 +57,9 @@ from mailmgr.features.ingestion.domain.threads import (
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
 
-NORMALIZER_VERSION = 5  # 5: 본문 링크 주소를 `글자 (주소)`로 남김
+# 5: 본문 링크 주소를 `글자 (주소)`로 남김
+# 6: 인용의 인용 분리, 여러 메일 프로그램 머리글, 받는 사람 없는 복원(2026-11-26)
+NORMALIZER_VERSION = 6
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -297,7 +299,9 @@ class Normalizer:
                 continue
             original = self._find_original(mail, seg)
             if original is None:
-                restored = None if missing_fields(seg.header) else self._restored_mail(seg, mail["subject"])
+                # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
+                restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
+                restored = self._restored_mail(seg, mail["subject"]) if restorable else None
                 blocks.append(Block("quote", seg.text, restored, seg.header))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다

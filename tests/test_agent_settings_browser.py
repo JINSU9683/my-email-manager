@@ -143,10 +143,13 @@ def test_bulk_change_updates_all_seven(screen):
     assert page.request.post(base + "/api/llm/models", data={"endpoint": "company", "model": "fake-agent"}).ok
     before = stages(page, base)
     agent(page)
+    # 마법사와 같은 선택기: 지금 질문 단계가 쓰는 모델을 보인다(2026-11-26).
+    page.get_by_text("지금 질문 단계 모델: ollama · gemma4:e4b", exact=True).wait_for()
     page.get_by_label("한꺼번에 바꿀 연결").select_option("company")
     page.get_by_label("한꺼번에 바꿀 모델").select_option("fake-agent")
     page.get_by_role("button", name="일곱 단계에 적용", exact=True).click()
     page.get_by_text("일곱 단계의 연결과 모델을 바꿨습니다.", exact=True).wait_for()
+    page.get_by_text("지금 질문 단계 모델: company · fake-agent", exact=True).wait_for()
     after = stages(page, base)
     assert len(after) == 7 and all((s["endpoint"], s["model"]) == ("company", "fake-agent") for s in after)
     assert [s["system_prompt"] for s in after] == [s["system_prompt"] for s in before]

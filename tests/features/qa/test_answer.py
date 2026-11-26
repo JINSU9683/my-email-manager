@@ -258,3 +258,14 @@ def test_chunk_citations_use_preview_and_keep_attachment_location():
         "c" * 64,
     )
     assert "[2](#cite-2-0)" in answer.answer_md
+
+
+def test_marker_inside_a_sentence_does_not_cut_the_unit() -> None:
+    # "[1][2]에 포함되어"처럼 문장 중간 출처 표시에서 자르면 "문서는 [1][2]"만 남아 답이 끊겼다
+    # (2026-11-26 파일럿 e2e)
+    draft = parse_draft(
+        "목표 문서는 [1][2]에 포함되어 있습니다. 금액은 [3]에 첨부된 파일에 있습니다.", known={1, 2, 3}
+    )
+    assert [u.evidence for u in draft.units] == [(1, 2), (3,)]
+    assert "포함되어 있습니다" in draft.units[0].text and "첨부된 파일에 있습니다" in draft.units[1].text
+    assert draft.unsourced == ()

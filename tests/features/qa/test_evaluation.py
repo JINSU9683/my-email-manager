@@ -215,6 +215,16 @@ def test_multiple_qa_files_are_merged_and_duplicate_ids_rejected(qa_store, tmp_p
         evaluation.load_questions(qa_store.writer, files, files[0])
 
 
+@pytest.mark.parametrize("kind", ["near_miss_unknown", "unanswerable"])
+def test_no_answer_types_load_without_evidence(qa_store, tmp_path, kind):
+    path = tmp_path / "qa.json"
+    path.write_text(
+        json.dumps([dict(id="Q", type=kind, question="합성 질문", evidence=[])]), encoding="utf-8"
+    )
+    [loaded] = evaluation.load_questions(qa_store.writer, [path])
+    assert loaded.type == kind and loaded.turns[0].answer_mail_ids == ()
+
+
 def test_outcomes_are_not_stored_in_eval_run(qa_store):
     summary = evaluation.evaluate([question("private-id", must=("답",))], lambda q, h: result())
     assert summary["outcomes"] == {
@@ -249,6 +259,16 @@ def test_unknown_rate_and_unresolved_accuracy():
     )
     assert summary["unknown_rate"] == pytest.approx(1 / 3)
     assert summary["unknown_accuracy"] == 0.5
+
+
+def test_questions_without_expected_strings_are_counted_as_unscored():
+    replies = iter([result(), result()])
+    summary = evaluation.evaluate(
+        [question("points", ids=(1,)), question("fact", ids=(1,), must=("답",))],
+        lambda q, h: next(replies),
+    )
+    assert summary["questions"] == 2
+    assert summary["unscored"] == 1
 
 
 def test_unresolved_with_evidence_is_scored_like_other_types():

@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: PST 파싱과 Outlook COM
-description: libpff-python, 압축 RTF 처리, MAPI 식별자, Outlook COM 연동의 핵심 사실
+description: libpff-python, 압축 RTF 처리, MAPI 식별자, Outlook COM 연동의 핵심 사실과 샘플 배포본의 파일·쓰임
 last_verified: 2026-11-08
 ---
 
@@ -151,3 +151,55 @@ last_verified: 2026-11-08
 | 문항 | 250개 = 기존 116(원본 파일 그대로, 실행용 세트에서 86개 표현 보정) + 새 134(요약·정리 20, 근거 부족 `unresolved` 10). 나눔은 `qa_split_v1.json`, 실행용은 `qa_{dev,test,holdout}_v1.json`(개발 44·검증 155·숨김 31)과 `qa_summary_{dev,test,holdout}_v1.json`(4·13·3) |
 | 카드 정답 | `thread_cards_gold_v2.json`: 카드 80개, 진행 상태 206개(미결 45). 항목 근거 위치가 이미지인 결정 2개 |
 | 적재(2026-11-19) | 작업 실패 0, 복원된 메일 16, 저장소 스레드 218. 부모·인용 유무·첨부가 정답과 모두 맞는다. 인용 안 답(B2) 5통은 인용 사이 새 문장을 새 본문으로 잡는다. 머리글이 일부 빠진 원본 없는 전달 2통은 복원 메일을 만들지 못해 인용 블록이 메일과 이어지지 않는다 |
+
+## 샘플 배포본 2026-11-25_v1.2.0
+
+`pst_sample/2026-11-25_v1.2.0/`(Git 추적 제외, 배포 후보, 2026-11-26 받음)은 v1.1.0 585통에 [v1.2 추가 명세](../exec-plans/2026-11-24-sample-v1-2.md)의 묶음 I~Z(새 메일 550통)를 더한 확장판이다. 기존 585통은 두 PST를 합쳐 v1.1과 같고, 받는 사람→참조로 옮긴 116통만 받는 사람·참조 칸이 다르다(뒤 메일의 인용 머리는 옛 받는 사람 그대로). 생성 쪽 검수 27항목 통과, 독립 판독 51묶음 실패 0, 클래식 Outlook 표본 176/176통(`verification_report_2026-11-25_v1.2.0.md`).
+
+| 항목 | 내용 |
+|---|---|
+| 기준 시각 | `reference_now` 2026-09-04(금) 09:00 KST. 질문의 "오늘·이번 주·최근"은 이 시각 기준이다. 메일 기간은 2025-03 ~ 2026-09-03 |
+| 메일 | 1,135통, 정답 스레드 580개, 문서(첨부 파일) 176개, 인물 103명. 폴더: 받은 편지함 746, 그 아래 `뉴스 스크랩` 14·`사내 공지` 49·`시스템 알림` 34·`협력사` 29, 보낸 편지함 254, 정크 메일 3, 지운 편지함 6 |
+| PST 두 개 | 경계 2026-08-21 09:00. 도착 시각(받은 메일 `PR_MESSAGE_DELIVERY_TIME`, 보낸 메일 `PR_CLIENT_SUBMIT_TIME`, `PR_LAST_MODIFICATION_TIME`도 같음)이 경계 이하인 사본은 `…_base.pst`(약 74MB, 884통), 뒤는 `…_recent.pst`(약 6MB, 251통) |
+| 메일 종류 | 적재 정답 기준 `IPM.Note` 1,093, 부재중 `IPM.Note.Rules.OofTemplate.Microsoft` 15, 회의 `IPM.Schedule.Meeting.*` 20(요청 14·취소 2·응답 4), 반송 `REPORT.IPM.Note.NDR` 4, 회수 `IPM.Outlook.Recall` 3. 메일함에 없고 인용에만 있는 원래 메일 80 |
+| 첨부 | 오피스·HTML·PDF·이미지 외에 압축(zip·7z, 암호 3, 중첩 1, 분할 1. egg·alz는 같은 내용 7z로 대체하고 정답 `archive.substituted_from`에 원래 형식), DRM 3, 대용량 링크 3(첨부 아님). 50MB 이하 압축은 바깥 한 겹만 풀어 읽고 압축 안의 압축은 풀지 않는다(정답 `text`도 그렇다) |
+| 문항 | 378개 = 개발 64·검증 271·숨김 43(`qa_split_v2.json`, 씨앗 1124). v1.1 숨김에서 노출된 6문항은 검증으로 옮겼다(`exposed_holdout_to_test`). 새 문항·다시 설계한 문항 149개는 `qa_add_v2.json`, 다시 설계한 문항은 `-R2` 번호와 `redesigned_from`을 가진다 |
+| 답 모양 | `answer_kind`: 사실 `fact` 293, 요점 `points` 58, 메일 목록 `mail_list` 16, 사람 목록 `people_list` 6, 표 `table` 1. 함정 문항 99개는 `forbidden`을 가진다. 질문 표현은 `needs`(다른 말 `paraphrase`, 영어 낱말 `en_term`, 최신 값 `latest_value`, 기간 `period` 등)로 표시 |
+
+### 파일과 쓰임
+
+| 파일 | 담는 것 | 쓰는 곳 |
+|---|---|---|
+| `…_base.pst`, `…_recent.pst` | 메일 원본 | 기본 PST를 먼저 초기 적재하고, 최근 2주 PST를 같은 데이터 폴더에 **새 원천으로 추가 적재**한다. 질문 평가는 두 PST를 모두 적재한 뒤 한다. Outlook에서 열 때는 사본을 쓴다 |
+| `ground_truth_2026-11-25_v1.2.0.json` | 메일별 정답(`messages`: 새 본문·서명·인용·표·이미지·첨부·`received_as`·`unread`·`noise` 등), `threads`(진행 상태 `status`와 기본 PST 시점 `status_base`), `documents`(첨부 글), `people`, `qa`, `mailbox`, `release`, `stats` | 적재 결과 대조(`tests/features/ingestion/ground_truth.py` 형식의 정답 대조), 문항 근거 메일 번호를 Message-ID로 옮길 때 |
+| `messages.jsonl` | `ground_truth`의 `messages`를 한 줄에 한 통씩 | 메일 하나씩 훑는 스크립트 |
+| `emails/*.eml`, `rtf/*.rtf`, `attachments/` | 메일별 EML·저장된 RTF 본문·첨부 원본 | 원문 확인. 적재 입력은 PST다 |
+| `ingest_gold_v2.json` | 두 PST를 모두 적재한 뒤의 적재 정답: `originals` 1,215개(사본 `copies[]`의 폴더·`received_as`·`pst`(`base`/`recent`)·`read`, `message_class`, 새 본문·인용 블록·첨부·이미지·표), `threads` 580(`derived_from`·`subject_changed`), 같은 메일 `duplicates` 3, 다시 보낸 메일 `resends` 5 | 초기 적재 벤치마크(`mailmgr ingest eval`, 미구현). 형식은 명세의 [적재 정답](../exec-plans/2026-11-24-sample-v1-2.md#적재-정답-ingest_gold_v2json-초기-적재-벤치마크) |
+| `ingest_scenario_v1.json` | 두 적재 단계: `steps[0]`(기본 PST만 적재한 상태: 원래 메일 884·복원 60·스레드 448), `steps[1]`(추가 적재의 `arrivals` 251과 `changes`: 복원 생성 4·대체 3·인용 잇기 165·스레드 변화 38·사본 추가 2·뒤집힘 14·다시 만들 카드), 하네스 동작 제안 `harness_actions`(폴더 이동·지우기·중단 뒤 이어하기) | 추가 적재가 바르게 반영되는지(복원 메일 대체, 스레드 갱신, 카드 다시 만들기 범위) |
+| `INGEST_CHECKLIST.md` | 적재 확인 항목 A(초기 적재 14항목)~H와 사례 수 I | 적재 벤치마크의 항목 목록. B~F는 추가 적재, G는 나눠 적재 = 한꺼번에 적재, H는 PST로 잴 수 없어 평가 하네스가 직접 바꾸는 항목 |
+| `qa_v2_{dev,test,holdout}.json` | 사실·요점·표 문항(61·251·40) | `qa eval`의 v1.2 실행 파일 |
+| `qa_v2_list_{dev,test,holdout}.json` | 메일·사람 목록 문항(3·16·3): `expected_mails`·`forbidden_mails`·`filters`(기간·방향 등)·`traps` | 목록 채점(미구현) |
+| `qa_followups_v2.json` | 이어 묻기 4대화(2~3턴, 검증 세트) | 이어 묻기 평가 |
+| `qa_timepoint_v2.json` | 시점 짝 문항 12개. `at.base`(기준 시각 2026-08-21 09:00, 기본 PST만 적재)와 `at.final`(2026-09-04, 두 PST 적재)의 정답이 다르다 | 체크리스트 F5. 추가 적재 뒤 옛 값을 지금 값으로 답하면 틀림. 나눔 파일에는 없다 |
+| `qa_split_v2.json` | 문항 번호 → 세트 | 실행 파일과 같은지 확인 |
+| `qa_add_v2.json` | 새 문항·다시 설계한 문항 원본(`points`·`forbidden`·`needs` 포함) | 문항 일람, 세트 파일의 원본 |
+| `thread_cards_gold_v3.json` | 카드 정답 86개와 진행 상태 | 카드 평가. v1·v2 파일도 함께 있다 |
+| `people.json` | 인물 103명(이름·주소·소속·직급 `titles`·관계·동명이인 묶음), 기관 14, 직급 개편(2026-08-01) 대응표, 배포 목록 3 | 인물 관계 문서 정답률, 사람 필터 문항 |
+| `terms.json` | 차종 4개(이름·코드)와 부품 기종 11개(차종·별칭·개정판) | 차종↔부품 기종 잇기 |
+| v1.0·v1.1 문항 파일(`qa_2026-11-08_v1.0.0.json`, `qa_{dev,test,holdout}_v1.json`, `qa_summary_*_v1.json`, `qa_add_v1.json`, `qa_split_v1.json`, `ext_qa_v1.json`, `thread_cards_gold_v{1,2}.json`) | v1.1 배포본과 해시가 같은 그대로의 사본 | v1.1 숫자와 계속 비교 |
+| `manifest.json`, `release_integrity.json`, `verification_report_…md` | 파일 2,404개 SHA-256, 무결성 수치(두 PST·검수 항목·체크리스트 사례 수·세트 수), 생성 쪽 검증 보고서(묶음별 메일 수, 유형별 문항 수, 점검 42문항 판정, 받는 사람→참조 이동 목록, 인용 머리 22가지 표) | 받은 뒤 해시 대조, 문항 판정 이유 확인 |
+
+## 샘플 파일럿 세트 2026-11-26_v1.2.0-pilot
+
+`pst_sample/2026-11-26_v1.2.0-pilot/`은 v1.2.0 배포본(manifest SHA-256 `a8794927010f058b…`)에서 스레드 단위로 추린 가벼운 e2e 확인용 세트다. 메일은 배포 PST에서 바이트 그대로 옮겼고 정답 값도 배포본과 같다. 파일 이름·형식은 전체본과 같다.
+
+| 항목 | 내용 |
+|---|---|
+| 규모 | 106통, 60스레드, 첨부 문서 24개, PST 두 개(기본 약 6MB·73통, 최근 2주 약 2MB·33통). 기준 시각과 경계는 전체본과 같다. `manifest.json`(파일 248개 SHA-256, `status: pilot`, `source`에 출처 배포본)이 있다 |
+| 담은 것 | 적재 요소(체크리스트 항목별 140가지: 정형 블록·끼워 넣은 답·복원·제목 바뀜·같은 메일 걸러내기·최근 2주 추가 등)마다 1건 이상, 중요한 문항 종류 19가지(공지 목록·압축·본문·캡처·번복·깊은 인용·docx·외국어·HTML 첨부·회의·병합 표·여러 메일·근처 정보 답 없음·PDF·회수·장표·표·스레드 상태·두 시점)마다 1문항 |
+| 문항 | 19개 = 개발 3(`qa_v2_dev.json` 2, `qa_v2_list_dev.json` 1), 검증 15(`qa_v2_test.json`), 시점 짝 1(`qa_timepoint_v2.json`). 숨김 세트 문항은 넣지 않는다(자주 돌리는 세트라서). 이어 묻기는 비어 있다. 정답 `qa`와 `qa_split_v2.json`은 실행 문항 18개와 같고, 시점 짝 문항은 전체본처럼 둘 다에 없다 |
+| `coverage.json` | 요소 → 그 요소를 담은 스레드(`elements`), 문항 종류 → 문항 번호(`question_types`), 그림 종류(`optional_elements`, 담긴 것만), 원천에 없는 항목(`absent_in_source`: 전달 파생 스레드 `A6:derived`, 고아 복원 정리 `C4`, 뿌리 바뀜 `D2`). 요소별 시험의 대상 목록이다 |
+| 적재 정답 | `ingest_gold_v2.json`은 배포본 정답을 남긴 스레드로 거른 것(원래 메일 156, 그중 인용에만 있는 50, 같은 메일 2, 다시 보낸 메일 1. 복원 번호 `QO-`도 배포본 그대로). `ingest_scenario_v1.json`은 이 세트로 다시 만든 것이라(기본 PST 적재 뒤 원래 메일 73·복원 38·스레드 50, 추가 적재로 복원 대체 1·인용 잇기 22·스레드 변화 12·사본 추가 1·뒤집힘 7·다시 만들 카드 3) 수량이 이 세트 기준이고 체크리스트 I의 최소 사례 수는 적용하지 않는다 |
+| 그대로 둔 파일 | `INGEST_CHECKLIST.md`(배포본 그대로), `thread_cards_gold_v3.json`·`qa_split_v2.json`(남은 문항만), `people.json`·`terms.json` |
+
+쓰임: 새 적재·채점 기능을 전체본으로 돌리기 전에 이 세트로 끝까지 한 번 돌려 본다. 전체본 숫자와 직접 비교하지 않는다.

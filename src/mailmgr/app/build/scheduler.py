@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import getpass
+import hashlib
 import io
 import os
 import re
@@ -18,6 +19,8 @@ from typing import Any
 from mailmgr.app.config import Settings
 
 TASK_KINDS = ("hourly", "nightly", "morning")
+# 기본 `mailmgr`, 시험 전용 `mailmgr-test-…`, 기본이 아닌 데이터 폴더 `mailmgr-d<경로 해시 8자리>`.
+PREFIX_PATTERN = r"mailmgr(?:-test-[a-zA-Z0-9-]+|-d[0-9a-f]{8})?"
 NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 PROJECT_DIR = Path(__file__).resolve().parents[4]
 
@@ -38,7 +41,7 @@ def task_xml(
     now: datetime | None = None,
 ) -> str:
     validate_morning(morning)
-    if kind not in TASK_KINDS or not re.fullmatch(r"mailmgr(?:-test-[a-zA-Z0-9-]+)?", prefix):
+    if kind not in TASK_KINDS or not re.fullmatch(PREFIX_PATTERN, prefix):
         raise ValueError("지원하지 않는 작업 이름")
     at = now or datetime.now()
     task = ET.Element("Task", {"version": "1.2", "xmlns": NS})
@@ -92,15 +95,28 @@ def task_xml(
     return '<?xml version="1.0" encoding="UTF-16"?>\n' + ET.tostring(task, encoding="unicode")
 
 
+def default_prefix(settings: Settings) -> str:
+    """기본 데이터 폴더는 `mailmgr`, 다른 데이터 폴더는 경로에서 만든 꼬리표를 붙인다.
+
+    시험·평가용 데이터 폴더에서 일정을 등록해도 실제 설치의 작업(`/F`로 덮어씀)을 바꾸지 않게 한다
+    (2026-11-26 파일럿 e2e). 같은 폴더는 늘 같은 이름이라 해제·상태 조회가 등록한 작업을 찾는다.
+    """
+    folder = settings.data_dir.resolve()
+    if folder == Settings().data_dir.resolve():
+        return "mailmgr"
+    return "mailmgr-d" + hashlib.sha256(str(folder).casefold().encode("utf-8")).hexdigest()[:8]
+
+
 class TaskScheduler:
     def __init__(
         self,
         settings: Settings,
         *,
-        prefix: str = "mailmgr",
+        prefix: str | None = None,
         run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     ) -> None:
-        if not re.fullmatch(r"mailmgr(?:-test-[a-zA-Z0-9-]+)?", prefix):
+        prefix = prefix or default_prefix(settings)
+        if not re.fullmatch(PREFIX_PATTERN, prefix):
             raise ValueError("지원하지 않는 작업 이름")
         self.settings, self.prefix, self.run = settings, prefix, run
 

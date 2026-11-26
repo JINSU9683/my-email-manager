@@ -87,6 +87,29 @@ def test_schtasks_register_query_delete(tmp_path: Path) -> None:
     assert all("/F" in args for args in commands if "/Create" in args or "/Delete" in args)
 
 
+def test_task_names_are_separate_per_data_dir_and_unchanged_for_default(tmp_path: Path) -> None:
+    from mailmgr.app.build.scheduler import TaskScheduler
+
+    names: list[str] = []
+
+    def fake(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        names.append(args[args.index("/TN") + 1])
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    TaskScheduler(Settings(), run=fake).register()
+    TaskScheduler(Settings(data_dir=tmp_path / "a"), run=fake).register()
+    TaskScheduler(Settings(data_dir=tmp_path / "a"), run=fake).unregister()
+    TaskScheduler(Settings(data_dir=tmp_path / "b"), run=fake).register()
+
+    default, first, again, other = names[0:3], names[3:6], names[6:9], names[9:12]
+    assert default == ["mailmgr-hourly", "mailmgr-nightly", "mailmgr-morning"]
+    assert first == again  # 같은 데이터 폴더는 늘 같은 이름(해제가 등록한 작업을 찾는다)
+    assert not set(first) & set(default) and not set(first) & set(other)
+    assert all(
+        name.startswith("mailmgr-") and name.endswith(("-hourly", "-nightly", "-morning")) for name in first
+    )
+
+
 def test_default_task_uses_default_data_dir_and_morning_time() -> None:
     from mailmgr.app.build.scheduler import task_xml
 

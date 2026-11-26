@@ -188,6 +188,15 @@ class OfficeJob:
             else self._read_document(digest, app, suffix)
         )
         self._prepared = None
+        if error == "OfficeReadFailed" and got is not None and got.status == "failed":
+            detected = ctx.conn.execute(
+                "SELECT detected_type FROM attachment_text WHERE blob_hash=?", (digest,)
+            ).fetchone()
+            if detected is not None and detected[0] == "drm_suspect":
+                # 설치된 Office로도 열리지 않는 DRM 의심 문서는 다시 시도해도 같다.
+                # 읽을 수 없는 보안 문서로 남긴다
+                # (v1.2 파일럿 e2e, 2026-11-26). 시간 초과·실행 오류는 지금처럼 항목 실패로 재시도한다.
+                got, error = Extracted("protected", "", got.extractor), None
         ctx.conn.execute(
             "UPDATE attachment_text SET status=?,text_md=?,extractor=?,created_at=? WHERE blob_hash=?",
             (

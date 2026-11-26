@@ -240,7 +240,12 @@ def _waves(
 ) -> dict[str, Any] | None:
     waves = _wave_counts(store, kind, state, options, steps, pending)
     limit = options.get("max_waves")
-    if waves is None or limit is None or waves["total"] <= limit:
+    if waves is None or limit is None:
+        return waves
+    # 첫 배치 한도 안의 이어 처리(적재 중 생긴 복원 메일)로 정한 배치보다 더 돌았으면
+    # 실제로 돈 배치 수를 보인다.
+    limit = max(int(limit), int(waves["current"]))
+    if waves["total"] <= limit:
         return waves
     # 배치 수가 정해진 빌드(초기 적재)는 남은 메일이 있어도 정한 배치까지만 센다.
     return {**waves, "total": limit, "remaining": max(0, limit - waves["current"])}
@@ -388,6 +393,9 @@ def stage_progress(
                 state = "running"
             elif current and all(s == "done" for s in states):
                 state = "done"
+        elif current and all(s == "done" for s in states):
+            # 끝난 빌드도 이번에 모두 끝낸 단계는 "완료"로 보인다. 실패 표시는 오류 칸이 맡는다.
+            state = "done"
         stages.append(
             {
                 "kind": kind,
@@ -468,6 +476,7 @@ def make_router(
 
     async def submit(kind: str, ids: list[int] | None = None, **kwargs: Any) -> dict[str, Any]:
         bid = await write(lambda store: enqueue(store, kind, ids, **kwargs))
+        get_worker().user_started()
         return {"id": bid}
 
     @r.get("/setup")
@@ -724,6 +733,8 @@ def make_router(
         # 여러 모델을 차례로 시험하므로 성공만 기록한다(실패한 다른 모델이 지우지 않게).
         if name == "ollama" and result["ok"]:
             set_setting(get_store(), "setup.ollama_tested", True)
+            if (runtime := get_worker().runtime) is not None:
+                runtime.warm_rewrite()
         return result
 
     @r.get("/sources")
@@ -857,7 +868,10 @@ def make_router(
                 result["build"] = {"id": enqueue(store, "pst_add", ids)}
             return result
 
-        return await write(add)
+        added = await write(add)
+        if "build" in added:
+            get_worker().user_started()
+        return added
 
     @r.post("/sources/pst/browse")
     async def pst_browse() -> dict[str, Any]:

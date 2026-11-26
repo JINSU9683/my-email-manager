@@ -14,7 +14,15 @@ from typing import Any
 from bs4 import BeautifulSoup, Comment, Tag
 
 from mailmgr.core.markdown.html import TableConverter
-from mailmgr.features.ingestion.domain.quotes import QuoteHeader, Segment, parse_header, split_text
+from mailmgr.features.ingestion.domain.quotes import (
+    QuoteHeader,
+    Segment,
+    attach_wrote_lines,
+    leading_header,
+    parse_header,
+    split_nested,
+    split_text,
+)
 
 _MARK = "data-mailmgr-q"
 _BORDER_RE = re.compile(r"border-top\s*:\s*solid\s+#?(E1E1E1|B5C4DF)", re.I)
@@ -64,10 +72,39 @@ def _markers(soup: BeautifulSoup) -> list[Tag]:
             continue
         # 다른 표시 안에 든 표시는 인용 안의 인용(Outlook 머리 블록, gmail_quote)일 때만 쓴다
         nested = any(p in found for p in tag.parents)
+        if _gmail_body_of(tag, found):
+            continue
         if nested and tag.get("id", "") != "divRplyFwdMsg" and "gmail_quote" not in (tag.get("class") or []):
             continue
         found.append(tag)
     return found
+
+
+def _classes(tag: Tag) -> set[str]:
+    return set(tag.get("class") or [])
+
+
+def _gmail_body_of(tag: Tag, found: list[Tag]) -> bool:
+    """Gmail 인용 `div.gmail_quote`(머리글 줄 `gmail_attr` + `blockquote.gmail_quote`)의 본문 쪽이다.
+
+    본문을 따로 자르면 머리글 줄만 든 조각과 머리 없는 인용으로 갈라진다(2026-11-26 파일럿 e2e).
+    """
+    parent = tag.parent
+    return (
+        tag.name == "blockquote"
+        and parent is not None
+        and parent in found
+        and parent.name == "div"
+        and "gmail_quote" in _classes(parent)
+        and _gmail_attr(parent) is not None
+    )
+
+
+def _gmail_attr(tag: Tag) -> Tag | None:
+    if tag.name != "div" or "gmail_quote" not in _classes(tag):
+        return None
+    attr = tag.find(class_="gmail_attr", recursive=False)
+    return attr if isinstance(attr, Tag) else None
 
 
 def _is_header_block(tag: Tag) -> bool:
@@ -77,6 +114,8 @@ def _is_header_block(tag: Tag) -> bool:
 
 
 def _header_of(tag: Tag) -> QuoteHeader:
+    if (attr := _gmail_attr(tag)) is not None:
+        return parse_header(" ".join(attr.get_text(" ").split()))
     if not _is_header_block(tag):
         return QuoteHeader(raw="")
     # inline span/b 경계를 줄로 바꾸면 "(<span>공지</span>)"가 "("에서 잘린다.
@@ -153,7 +192,8 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
     soup = clean(html)
     markers = _markers(soup)
     if not markers:
-        return [Segment("new", to_markdown(soup))]
+        # 표시 요소가 없어도 글자로 남은 인용(한 줄 머리글 + blockquote, 구분선·머리 블록)은 나눈다
+        return split_text(to_markdown(soup))
     for i, m in enumerate(markers):
         m[_MARK] = str(i)
     segments: list[Segment] = []
@@ -161,14 +201,20 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
     for k in range(len(markers) + 1):
         rest = _split_at(part, markers[k]) if k < len(markers) else None
         if k == 0:
-            segments.append(Segment("new", to_markdown(part)))
+            segments.extend(split_text(to_markdown(part)))
         else:
             head = markers[k - 1]
             raw_html = str(part)
             header = _header_of(head)
-            if _is_header_block(head):
+            if (attr := _gmail_attr(head)) is not None:
+                attr.extract()
+            elif _is_header_block(head):
                 head.extract()
-            segments.append(Segment("quote", to_markdown(part), header, raw_html))
+            text = to_markdown(part)
+            if not header.raw and (found := leading_header(text)) is not None:
+                # Apple Mail `blockquote type=cite` 맨 앞의 "전달된 메일:" + 머리 블록
+                header, text = found
+            segments.append(Segment("quote", text, header, raw_html))
         if rest is not None:
             part = rest
-    return segments
+    return split_nested(attach_wrote_lines(segments))

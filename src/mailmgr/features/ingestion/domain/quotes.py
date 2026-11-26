@@ -10,36 +10,103 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-# 머리 블록 항목 이름(한국어·영어 Outlook)
+# 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
 _FIELD = {
-    "from": ("보낸 사람", "보낸사람", "From"),
-    "sent": ("보낸 날짜", "보낸날짜", "Sent", "Date", "날짜"),
-    "to": ("받는 사람", "받는사람", "To"),
-    "cc": ("참조", "Cc", "CC"),
-    "subject": ("제목", "Subject"),
+    "from": ("보낸 사람", "보낸사람", "보낸이(From)", "보낸이", "발신", "From", "发件人", "寄件者", "差出人"),
+    "sent": (
+        "보낸 날짜",
+        "보낸날짜",
+        "Sent",
+        "Date",
+        "날짜",
+        "날 짜",
+        "发送时间",
+        "寄件日期",
+        "送信日時",
+        "日期",
+    ),
+    "to": ("받는 사람", "받는사람", "받는이(To)", "받는이", "To", "收件人", "收件者", "宛先"),
+    "cc": ("참조", "참 조", "Cc", "CC", "抄送", "副本"),
+    "subject": ("제목", "메일 제목", "주제", "Subject", "主题", "主旨", "件名"),
 }
 _FIELD_RE = {
     key: re.compile(
-        r"^\s*\**\s*(?:" + "|".join(re.escape(n) for n in names) + r")\s*\**\s*:\**\s*(.*)$", re.I
+        r"^\s*\**\s*(?:" + "|".join(re.escape(n) for n in names) + r")\s*\**\s*[:：]\**\s*(.*)$", re.I
     )
     for key, names in _FIELD.items()
 }
 _SEPARATOR_RE = re.compile(
     r"^\s*-{3,}\s*(Original Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$", re.I
 )
-_WROTE_RE = re.compile(r"^\s*(On .+ wrote:|.+(님이|이\(가\)) 작성:?)\s*$")
+
+# Gmail 한 줄 머리글: "2026년 8월 3일 (월) 오전 10:00, 이름 <주소>님이 작성:" / "On <날짜> 이름 <주소> wrote:"
+# Apple Mail 한국어 "2026. 8. 18. 오전 9:10, 이름 <주소> 작성:", 네이버 "…, 이름님이 작성한 메시지:"
+# 그 밖의 국내 프로그램 "…님이 작성하였습니다:", "…님의 말:", 중국어 "在 <날짜>，이름 写道：",
+# 일본어 "2026年8月3日(月) 9:12 이름 <주소>:", Thunderbird "On 8/3/2026 9:12 AM, 이름 wrote:"
+# 각 모양은 (날짜, 사람) 두 묶음을 돌려준다.
+_WROTE_PATTERNS = (
+    re.compile(
+        r"^\s*(.*\d.*?),\s*(.+?)\s*(?:님이|이\(가\)|님의)?\s*"
+        r"(?:작성(?:하였습니다|했습니다|한 메시지)?|말)\s*[:：]?\s*$"
+    ),
+    re.compile(r"^\s*On\s+(.+?\d:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\s*,?\s+(.+?)\s+wrote:\s*$"),
+    re.compile(r"^\s*在\s*(.+?\d:\d{2}(?::\d{2})?)\s*[，,]\s*(.+?)\s*写道\s*[：:]\s*$"),
+    re.compile(r"^\s*(\d{4}\s*年.+?\d:\d{2}(?::\d{2})?)\s+(.+?<[^<>@\s]+@[^<>\s]+>)\s*[：:]\s*$"),
+)
+
+
+def _wrote_match(line: str) -> re.Match[str] | None:
+    return next((m for rx in _WROTE_PATTERNS if (m := rx.match(line))), None)
+
+
+# Apple Mail·Gmail 전달 머리: 이 줄 뒤에 "보낸 사람:" 머리 블록이 온다
+# Lotus Notes 전달: "----- Forwarded by 이름/조직 on 2026-08-03 09:12 -----"
+_LOTUS_FORWARD_RE = re.compile(r"^\s*-{3,}\s*Forwarded by\s+(.+?)\s+on\s+(.+?)\s*-{3,}\s*$", re.I)
+_FORWARD_LINE_RE = re.compile(r"^\s*(전달된 메일|Begin forwarded message)\s*:\s*$", re.I)
 _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\])?\s*[:：]\s*)+", re.I)
 _ANGLE_ADDR_RE = re.compile(r"^(.*?)\s*<([^<>@\s]+@[^<>\s]+)>\s*$")
 _BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
 
 _KO_DATE_RE = re.compile(
-    r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\S+요일)?\s*(오전|오후)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?"
+    r"(\d{4})\s*[년年]\s*(\d{1,2})\s*[월月]\s*(\d{1,2})\s*[일日](?:\s*\S+요일|\s*[(（]\S{1,3}[)）])?\s*"
+    r"(오전|오후)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?"
 )
 _ISO_DATE_RE = re.compile(
-    r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})\D+?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM|오전|오후)?", re.I
+    r"(?<!\d)(\d{4}|\d{2})[-./]\s*(\d{1,2})[-./]\s*(\d{1,2})\.?\D*?(오전|오후|AM|PM)?\s*"
+    r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM|오전|오후)?",
+    re.I,
 )
+# Apple Mail·Gmail: "August 7, 2026 at 4:50:00 PM GMT+9", "Fri, Aug 14, 2026 at 4:50 PM"
+_EN_AT_RE = re.compile(
+    r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s*(\d{4}),?\s+at\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?", re.I
+)
+_MONTHS = {
+    name: n
+    for n, names in enumerate(
+        (
+            ("jan", "january"),
+            ("feb", "february"),
+            ("mar", "march"),
+            ("apr", "april"),
+            ("may",),
+            ("jun", "june"),
+            ("jul", "july"),
+            ("aug", "august"),
+            ("sep", "sept", "september"),
+            ("oct", "october"),
+            ("nov", "november"),
+            ("dec", "december"),
+        ),
+        1,
+    )
+    for name in names
+}
 _EN_DATE_FORMATS = (
     "%A, %B %d, %Y %I:%M %p",
+    "%m/%d/%Y %I:%M %p",
+    "%m/%d/%Y %H:%M",
+    "%A, %B %d, %Y %I:%M:%S %p",
+    "%B %d, %Y %I:%M:%S %p",
     "%B %d, %Y %I:%M %p",
     "%a, %d %b %Y %H:%M:%S",
     "%a, %d %b %Y %H:%M",
@@ -117,8 +184,14 @@ def _parse_date(value: str) -> datetime | None:
         return datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
     m = _ISO_DATE_RE.search(value)
     if m:
-        y, mo, d, hh, mm, ss, ampm = m.groups()
-        return datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
+        y, mo, d, before, hh, mm, ss, after = m.groups()
+        year = int(y) + (2000 if len(y) == 2 else 0)
+        return datetime(year, int(mo), int(d), _hour(int(hh), before or after), int(mm), int(ss or 0))
+    m = _EN_AT_RE.search(value)
+    if m and m.group(1).lower() in _MONTHS:
+        mon, d, y, hh, mm, ss, ampm = m.groups()
+        hour = _hour(int(hh), ampm.upper()) if ampm else int(hh)
+        return datetime(int(y), _MONTHS[mon.lower()], int(d), hour, int(mm), int(ss or 0))
     for fmt in _EN_DATE_FORMATS:
         try:
             return datetime.strptime(value, fmt)
@@ -139,6 +212,9 @@ def _hour(h: int, ampm: str | None) -> int:
 
 
 def parse_header(text: str) -> QuoteHeader:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) == 1 and _wrote_match(lines[0]):
+        return parse_wrote(lines[0])
     fields: dict[str, str] = {}
     current: str | None = None
     quoted = text.lstrip().startswith(">")
@@ -171,6 +247,57 @@ def parse_header(text: str) -> QuoteHeader:
         to=parse_people(fields.get("to", "")),
         cc=parse_people(fields.get("cc", "")),
     )
+
+
+def parse_wrote(line: str) -> QuoteHeader:
+    """Gmail 한 줄 머리글에서 보낸 사람과 시각을 읽는다. 받는 사람은 이 모양에 없다."""
+    m = _wrote_match(line)
+    if not m:
+        return QuoteHeader(raw=line.strip())
+    name, addr = parse_address(_header_value(m.group(2)))
+    return QuoteHeader(
+        raw=line.strip(), sender_name=name, sender_address=addr, sent_local=parse_date(m.group(1))
+    )
+
+
+def _leading_header(quoted: list[str]) -> tuple[QuoteHeader, list[str]] | None:
+    """`>` 인용 맨 앞의 머리 블록(앞에 "전달된 메일:" 줄이 올 수 있음)을 읽고 나머지 본문을 돌려준다."""
+    k = 0
+    while k < len(quoted) and (not quoted[k].strip() or _FORWARD_LINE_RE.match(quoted[k])):
+        k += 1
+    end = _header_block_at(quoted, k) if k < len(quoted) else -1
+    if end < 0:
+        return None
+    return parse_header("\n".join(quoted[k:end])), quoted[end:]
+
+
+def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
+    """머리 없는 인용 본문(HTML `blockquote` 변환 결과 등)의 맨 앞 머리 블록을 읽는다.
+
+    줄마다 `>`가 붙어 있으면 한 겹 벗겨 읽는다. 머리 블록이 없으면 None.
+    """
+    lines = text.splitlines()
+    if lines and all(line.lstrip().startswith(">") for line in lines if line.strip()):
+        lines = [re.sub(r"^\s*>\s?", "", line) for line in lines]
+    # HTML 변환은 항목(div)마다 빈 줄을 넣는다. 머리 항목 사이의 빈 줄은 건너뛴다.
+    k = 0
+    while k < len(lines) and (not lines[k].strip() or _FORWARD_LINE_RE.match(lines[k])):
+        k += 1
+    block: list[str] = []
+    j = k
+    while j < len(lines):
+        if not lines[j].strip():
+            ahead = next((n for n in range(j, len(lines)) if lines[n].strip()), None)
+            if ahead is None or header_field(lines[ahead]) is None:
+                break
+            j = ahead
+        if header_field(lines[j]) is None:
+            break
+        block.append(lines[j])
+        j += 1
+    if not block or _header_block_at(block, 0) != len(block):
+        return None
+    return parse_header("\n".join(block)), "\n".join(lines[j:]).strip("\n")
 
 
 def parse_people(value: str) -> tuple[Person, ...]:
@@ -209,17 +336,19 @@ def header_field(line: str) -> str | None:
     return None
 
 
-def _header_block_at(lines: list[str], i: int) -> int:
+def _header_block_at(lines: list[str], i: int, *, any_start: bool = False) -> int:
     """i번째 줄에서 머리 블록이 시작하면 블록의 끝(다음 줄 번호)을, 아니면 -1을 돌려준다.
 
     "보낸 사람:"으로 시작하고 바로 뒤에 날짜·받는 사람·제목 항목이 이어져야 머리 블록이다.
     본문에 "보낸 사람:"이라는 글자만 있는 경우를 걸러 내려는 것이다.
     """
-    if header_field(lines[i]) != "from":
+    first = header_field(lines[i])
+    # 구분선 바로 뒤에서는 제목·날짜부터 시작하는 머리 블록도 받는다(Thunderbird·네이버 "전달된 메시지")
+    if first is None or (first != "from" and not any_start):
         return -1
     j = i + 1
-    seen = {"from"}
-    current = "from"
+    seen = {first}
+    current = first
     while j < len(lines) and j - i <= 64:
         key = header_field(lines[j])
         if key is None:
@@ -231,13 +360,101 @@ def _header_block_at(lines: list[str], i: int) -> int:
         seen.add(key)
         current = key
         j += 1
-    if len(seen) >= 3 and ("sent" in seen or "subject" in seen):
+    if "from" in seen and len(seen) >= 3 and ("sent" in seen or "subject" in seen):
         return j
     return -1
 
 
 def split_text(text: str) -> list[Segment]:
-    """텍스트 본문을 새 본문과 인용 조각으로 나눈다. 머리 블록마다 한 조각, `>` 줄 묶음도 한 조각이다."""
+    """텍스트 본문을 새 본문과 인용 조각으로 나눈다. 머리 블록마다 한 조각, `>` 줄 묶음도 한 조각이다.
+
+    인용 조각 안의 인용(한 줄 머리글 뒤 `>` 블록, 그 안의 구분선·머리 블록)도 같은 규칙으로 다시 나눈다.
+    """
+    return split_nested(_split_flat(text))
+
+
+def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
+    """본문이 빈 머리 있는 인용 + 바로 뒤 머리 없는 인용은 하나다(본문이 머리글보다 한 겹 깊은 `>`).
+
+    따로 두면 복원 메일 본문이 비고 머리 없는 조각이 파싱 실패로 남는다(2026-11-26 파일럿 e2e).
+    본문도 머리도 없는 인용 조각은 버린다.
+    """
+    out: list[Segment] = []
+    for seg in segments:
+        headed = bool(seg.header and seg.header.raw)
+        if seg.kind == "quote" and not headed and not seg.text.strip():
+            continue
+        prev = out[-1] if out else None
+        if (
+            seg.kind == "quote"
+            and not headed
+            and prev is not None
+            and prev.kind == "quote"
+            and prev.header is not None
+            and prev.header.raw
+            and not prev.text.strip()
+        ):
+            out[-1] = Segment("quote", seg.text, prev.header, prev.raw_html or seg.raw_html)
+            continue
+        out.append(seg)
+    return out
+
+
+def split_nested(segments: list[Segment]) -> list[Segment]:
+    """인용 조각마다 본문을 다시 나눠 인용의 인용을 따로 꺼낸다(HTML 인용 조각에도 쓴다).
+
+    HTML 인용 조각 안에 글자로 남은 인용이 나뉘지 않아 복원 메일이 모자랐다(2026-11-26 파일럿 e2e).
+    """
+    out: list[Segment] = []
+    for seg in segments:
+        if seg.kind == "quote" and (body := _unquote(seg.text)) != seg.text:
+            # HTML blockquote 변환처럼 조각 전체가 `>`로 시작하면 그 겹은 이 인용 자신의 표시다
+            seg = Segment("quote", body, seg.header, seg.raw_html)
+        if seg.kind == "quote" and not (seg.header and seg.header.raw):
+            lines = seg.text.splitlines()
+            first = next((n for n, line in enumerate(lines) if line.strip()), None)
+            if first is not None and _wrote_match(lines[first]):
+                # 머리 없는 인용이 한 줄 머리글로 시작하면 그 줄이 이 인용의 머리다
+                rest = "\n".join(lines[first + 1 :]).strip("\n")
+                seg = Segment("quote", rest, parse_wrote(lines[first].strip()), seg.raw_html)
+        inner = _split_flat(seg.text) if seg.kind == "quote" else [seg]
+        if seg.kind != "quote" or (len(inner) == 1 and inner[0].kind == "new"):
+            out.append(seg)
+            continue
+        lead = inner[0].text if inner[0].kind == "new" else ""
+        out.append(Segment("quote", lead, seg.header, seg.raw_html))
+        out.extend(split_nested(inner[1:] if inner[0].kind == "new" else inner))
+    return _merge_empty_headers(out)
+
+
+def attach_wrote_lines(segments: list[Segment]) -> list[Segment]:
+    """머리 없는 인용 바로 앞 조각이 한 줄 머리글("…님이 작성:", "On … wrote:")로 끝나면
+    그 줄을 인용의 머리로 옮긴다.
+
+    HTML에서는 머리글 줄이 `blockquote` 밖(앞 문단)에 있어 서로 다른 조각으로 갈린다(2026-11-26 파일럿 e2e).
+    """
+    out: list[Segment] = []
+    for seg in segments:
+        if out and seg.kind == "quote" and not (seg.header and seg.header.raw):
+            lines = out[-1].text.rstrip().splitlines()
+            if lines and _wrote_match(lines[-1]):
+                prev = out[-1]
+                out[-1] = Segment(prev.kind, "\n".join(lines[:-1]).rstrip(), prev.header, prev.raw_html)
+                seg = Segment("quote", seg.text, parse_wrote(lines[-1].strip()), seg.raw_html)
+        out.append(seg)
+    return out
+
+
+def _unquote(text: str) -> str:
+    lines = text.splitlines()
+    if not any(line.strip() for line in lines):
+        return text
+    if not all(line.lstrip().startswith(">") for line in lines if line.strip()):
+        return text
+    return "\n".join(re.sub(r"^\s*>\s?", "", line) for line in lines)
+
+
+def _split_flat(text: str) -> list[Segment]:
     lines = text.splitlines()
     segments: list[Segment] = []
     buf: list[str] = []
@@ -253,8 +470,23 @@ def split_text(text: str) -> list[Segment]:
     i = 0
     while i < len(lines):
         line = lines[i]
+        lotus = _LOTUS_FORWARD_RE.match(line)
+        one_line = None if lotus else _wrote_match(line)
+        strict = parse_wrote(line.strip()) if one_line else None
+        if lotus or (strict and (strict.sender_name or strict.sender_address) and strict.sent_local):
+            # 날짜와 보낸 사람을 읽은 한 줄 머리글은 뒤에 '>' 줄이 없어도 인용의 시작이다
+            # (HTML이 글자로 풀린 회신 사슬, 2026-11-26 파일럿 e2e). '>' 줄은 인용을 다시 나눌 때 벗긴다.
+            flush()
+            kind = "quote"
+            if lotus:
+                sent = parse_date(lotus.group(2))
+                header = QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip(), sent_local=sent)
+            else:
+                header = strict
+            i += 1
+            continue
         if _SEPARATOR_RE.match(line):
-            end = _header_block_at(lines, i + 1) if i + 1 < len(lines) else -1
+            end = _header_block_at(lines, i + 1, any_start=True) if i + 1 < len(lines) else -1
             flush()
             kind = "quote"
             if end > 0:
@@ -273,13 +505,20 @@ def split_text(text: str) -> list[Segment]:
             continue
         if kind == "new" and line.lstrip().startswith(">"):
             # 머리 블록 없는 '>' 인용: 바로 앞의 "... wrote:" 줄을 머리로 쓴다
-            wrote = buf.pop() if buf and _WROTE_RE.match(buf[-1]) else None
+            while buf and not buf[-1].strip():
+                buf.pop()
+            wrote = buf.pop() if buf and _wrote_match(buf[-1]) else None
             flush()
             quoted: list[str] = []
             while i < len(lines) and (lines[i].lstrip().startswith(">") or not lines[i].strip()):
                 quoted.append(re.sub(r"^\s*>\s?", "", lines[i]))
                 i += 1
-            segments.append(Segment("quote", "\n".join(quoted).strip("\n"), QuoteHeader(raw=wrote or "")))
+            leading = None if wrote else _leading_header(quoted)
+            if leading is not None:
+                quote_header, quoted = leading
+            else:
+                quote_header = parse_wrote(wrote) if wrote else QuoteHeader(raw="")
+            segments.append(Segment("quote", "\n".join(quoted).strip("\n"), quote_header))
             continue
         buf.append(line)
         i += 1

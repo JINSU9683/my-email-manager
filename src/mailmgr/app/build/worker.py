@@ -276,6 +276,15 @@ class BuildWorker:
             and self._clock() - self._last_activity < 600
         )
 
+    def user_started(self) -> None:
+        """사용자가 방금 직접 적재를 시작했다(PST 추가·적재 시작). 그 전의 사용 기록으로 멈추지 않는다.
+
+        다음 사용(메일함·검색·질문)이 오면 지금처럼 다시 자동 일시중지한다(v1.2 파일럿 e2e, 2026-11-26).
+        """
+        with self._guard:
+            self._resume_override = True
+        self.wake()
+
     def resume_now(self, store: Store) -> None:
         with self._guard:
             self._resume_override = True
@@ -648,7 +657,13 @@ class BuildWorker:
                     (json.dumps({"usable": True}), bid, bid),
                 )
             options["completed_mails"] = sum(len(ids) for ids in options.get("wave_mail_ids", {}).values())
-            if pending_pipeline(conn, 1) and options["waves_completed"] < options.get("max_waves", 2**31):
+            size = int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
+            pending = pending_pipeline_count(conn) if pending_pipeline(conn, 1) else 0
+            # 정한 배치 수를 다 써도, 적재 중 새로 생긴 메일(인용 복원 메일 등)이 첫 배치 한도 안에 들면
+            # 같은 빌드에서 이어 처리한다. 그렇지 않으면 "다음 정기 실행"까지 검색되지 않는다
+            # (2026-11-26 파일럿 e2e).
+            fits_first_batch = "max_waves" in options and options["completed_mails"] + pending <= size
+            if pending and (options["waves_completed"] < options.get("max_waves", 2**31) or fits_first_batch):
                 steps = _wave_steps(
                     options.get("wave_size", WAVE_SIZES[row["kind"]]), options["waves_completed"] + 1
                 )

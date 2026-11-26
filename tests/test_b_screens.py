@@ -101,7 +101,10 @@ def test_stage_rows_combine_waves_keep_counts_after_finish(tmp_path: Path) -> No
         with store.batch() as conn:
             conn.execute("UPDATE build SET state='done' WHERE id=?", (bid,))
         after = stage_progress(store.writer, bid)
-        assert all(r["state"] == "queued" for r in after)
+        # 끝난 빌드에서 이번에 모두 끝난 단계는 "완료", 이번 빌드에 없던 단계는 "대기"로 보인다
+        # (2026-11-26 파일럿 e2e).
+        assert {r["kind"]: r["state"] for r in after}["search.index"] == "done"
+        assert all(r["state"] == "queued" for r in after if r["kind"] != "search.index")
         assert after[-1]["processed"] == 9 and after[-1]["last_at"]
 
 

@@ -67,12 +67,14 @@ def read_message(msg: Any) -> PstMessage:
 
 def _read(msg: Any) -> tuple[MessageBag, dict[int, bytes]]:
     recipients: list[dict[int, Prop]] = []
-    rs = msg.recipients
+    # 회수 요청(IPM.Outlook.Recall) 같은 항목은 pypff가 메시지가 아닌 일반 item으로 돌려준다.
+    # 받는 사람·첨부 접근자가 없으므로 속성만 읽는다(v1.2 파일럿 e2e, 2026-11-26).
+    rs = getattr(msg, "recipients", None)
     if rs is not None:
         recipients = [item_props(rs, i) for i in range(rs.number_of_record_sets)]
     attachments: list[AttachmentBag] = []
     data: dict[int, bytes] = {}
-    for i in range(msg.number_of_attachments):
+    for i in range(getattr(msg, "number_of_attachments", 0)):
         att = msg.get_attachment(i)
         props = item_props(att)
         blob = props.pop(PR_ATTACH_DATA_BIN, None)  # 바이트는 원본 파일 보관소에 따로 둔다

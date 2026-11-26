@@ -79,6 +79,8 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
 
 type Discover = { ok: boolean; seconds: number; detail: string; models: string[]; listing_supported: boolean }
 type TestRow = { model: string; state: 'waiting' | 'testing' | 'ok' | 'fail' | 'stopped'; detail?: string; seconds?: number }
+// 서버 env.py REQUIRED_MODELS와 같다. 초기 구축 마법사가 먼저 시험한다.
+const REQUIRED_OLLAMA_MODELS = ['gemma4:e4b', 'qwen3-vl:8b-instruct']
 const ROW_STATE: Record<TestRow['state'], string> = { waiting: '대기', testing: '시험 중…', ok: '성공', fail: '실패', stopped: '중지함' }
 
 // 연결 시험: 모델 없이 접속을 확인해 모델 목록을 받고, 모델마다 시험한 뒤 성공한 모델을 저장한다.
@@ -116,16 +118,25 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     } catch (e) { return { model, state: 'fail', detail: errorText(e) } }
   }
   // 모델을 차례로 하나씩 시험한다(로컬 GPU·사내 호출 한도를 넘지 않게).
+  // 로컬 Ollama는 앱에 필요한 모델을 먼저 시험하고, 모두 성공하면 나머지를 기다리지 않고 다음 단계를 연다
+  // (2026-11-26 파일럿 e2e: 설치된 9개를 다 시험하느라 약 2분, 큰 모델이 llama-server를 멈춤).
   const testAll = async (models: string[], saved: string | null) => {
-    let current: TestRow[] = models.map(model => ({ model, state: 'waiting' }))
+    const required = saved === 'ollama' ? REQUIRED_OLLAMA_MODELS.filter(m => models.includes(m)) : []
+    const ordered = [...required, ...models.filter(m => !required.includes(m))]
+    let current: TestRow[] = ordered.map(model => ({ model, state: 'waiting' }))
     setRows(current)
     let anyOk = false
-    for (const model of models) {
+    let opened = false
+    for (const model of ordered) {
       if (stop.current) break
       current = current.map(r => r.model === model ? { ...r, state: 'testing' } : r); setRows(current)
       const done = await testOne(model, saved)
       anyOk ||= done.state === 'ok'
       current = current.map(r => r.model === model ? done : r); setRows(current)
+      if (!opened && required.length === REQUIRED_OLLAMA_MODELS.length && required.every(m => current.some(r => r.model === m && r.state === 'ok'))) {
+        opened = true
+        onTested?.(true)
+      }
     }
     if (stop.current) { current = current.map(r => r.state === 'waiting' ? { ...r, state: 'stopped' } : r); setRows(current) }
     if (saved === 'ollama' && anyOk) onTested?.(true)
@@ -179,7 +190,7 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   return <section className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
-    {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: gemma4:e4b, qwen3-vl:8b-instruct</p>}
+    {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: {REQUIRED_OLLAMA_MODELS.join(", ")} (이 모델들을 먼저 시험하고, 성공하면 나머지 시험 중에도 다음 단계로 갈 수 있습니다)</p>}
     {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
       <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
     <h4>연결 추가 / 수정</h4>

@@ -59,6 +59,37 @@ def test_activity_pause_resume_and_manual_pause(tmp_path: Path) -> None:
     store.close()
 
 
+def test_build_the_user_just_started_runs_despite_recent_activity(tmp_path: Path) -> None:
+    now = [100.0]
+    store = open_store(tmp_path)
+    ran: list[object] = []
+
+    class Once:
+        kind = "once"
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            ran.append(cursor)
+            return BatchResult(None, 1, True)
+
+    worker = BuildWorker(Settings(data_dir=tmp_path), lambda *_: {"once": Once()}, clock=lambda: now[0])
+    worker.activity()  # 방금 메일함을 봤다
+    enqueue(store, "retry", steps=[("once", {})])
+    worker.user_started()  # 이어서 PST 추가·적재 시작을 직접 눌렀다
+    assert worker.run_next(store)
+    assert ran == [None]
+    assert store.writer.execute("SELECT state FROM build").fetchone()[0] == "done"
+    store.close()
+
+
+def test_user_started_builds_clear_activity_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[int] = []
+    monkeypatch.setattr(BuildWorker, "user_started", lambda self: started.append(1))
+    app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "none"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/builds", json={"kind": "rules"}).status_code == 200
+    assert started == [1]
+
+
 def test_activity_paths_exclude_polling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths: list[int] = []
     monkeypatch.setattr(BuildWorker, "activity", lambda self: paths.append(1))

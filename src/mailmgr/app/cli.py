@@ -404,6 +404,10 @@ def _print_summary(result: dict[str, Any]) -> None:
         f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
         f"다시 검색 초과 {result['research_over_two']}건"
     )
+    if result.get("unscored"):
+        print(
+            f"채점 안 함 {result['unscored']}문항 (정답 문자열 없음 · 요점·목록 답 모양은 아직 채점하지 않음)"
+        )
     if result.get("summary_questions"):
         print(
             f"요약·정리 합격 {result['summary_passed']}/{result['summary_scored']}문항 · "
@@ -750,6 +754,9 @@ def _qa_eval(args: argparse.Namespace) -> int:
         return 1
     except _QaEndpointSelectionError as exc:
         print(exc, file=sys.stderr)
+        return 1
+    except evaluation.QaFileError as exc:
+        print(f"답변 평가에 실패했습니다: {exc}", file=sys.stderr)
         return 1
     except Exception:
         print("답변 평가에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)

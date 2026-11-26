@@ -84,6 +84,7 @@ class SearchRuntime:
         self._warmup = {"embedding": "pending", "rewrite": "pending"}
         self._warmup_thread: Thread | None = None
         self._query_warmer: Thread | None = None
+        self._rewrite_warmer: Thread | None = None
         self._closing = Event()
 
     def warmup_status(self) -> dict[str, object]:
@@ -143,6 +144,54 @@ class SearchRuntime:
         finally:
             store.close()
 
+    def _rewrite_state(self, tested: bool) -> str:
+        stage = load_stage(self.config, QUERY_REWRITE_STAGE)
+        if stage.endpoint != "ollama":
+            return "external"
+        if not tested:
+            return "unconfigured"
+        endpoint = load_endpoint(self.config, stage.endpoint)
+        state = "pending"
+        while not self._closing.is_set():
+            with self.lease.query_use(stage.model) as available:
+                if available:
+                    return (
+                        "ready" if warm(endpoint.base_url, stage.model, num_ctx=stage.num_ctx) else "failed"
+                    )
+            self._closing.wait(0.1)
+        return state
+
+    def warm_rewrite(self) -> None:
+        """로컬 연결 시험에 성공한 뒤 질의 변환 모델을 다시 데운다.
+
+        서버 시작 때 시험 전이라 "unconfigured"로 정한 상태가 그대로 남지 않게 한다(2026-11-26 파일럿 e2e).
+        이미 준비됐거나 데우는 중이면 아무것도 하지 않는다.
+        """
+        with self._warmup_guard:
+            if self._closing.is_set() or self._warmup["rewrite"] not in {"unconfigured", "failed"}:
+                return
+            if self._rewrite_warmer is not None and self._rewrite_warmer.is_alive():
+                return
+            self._warmup["rewrite"] = "pending"
+            self._rewrite_warmer = Thread(
+                target=self._warm_rewrite, name="mailmgr-rewrite-warmup", daemon=True
+            )
+            self._rewrite_warmer.start()
+
+    def _warm_rewrite(self) -> None:
+        store = Store(self.settings.data_dir)
+        try:
+            self.configure(store.writer)
+            state = self._rewrite_state(True)
+        except Exception:
+            state = "failed"
+            if not self._closing.is_set():
+                logging.getLogger(__name__).exception("", extra={"safe_event": "search_warmup_exception"})
+        finally:
+            store.close()
+        with self._warmup_guard:
+            self._warmup["rewrite"] = state
+
     def _prepare_search(self) -> None:
         from mailmgr.app.build.models import cached_model
 
@@ -169,24 +218,7 @@ class SearchRuntime:
                         if configured:
                             state = "not_cached" if not cached else "starting"
                     else:
-                        stage = load_stage(self.config, QUERY_REWRITE_STAGE)
-                        if stage.endpoint != "ollama":
-                            state = "external"
-                        elif not tested or json.loads(tested[0]) is not True:
-                            state = "unconfigured"
-                        else:
-                            endpoint = load_endpoint(self.config, stage.endpoint)
-                            state = "pending"
-                            while not self._closing.is_set():
-                                with self.lease.query_use(stage.model) as available:
-                                    if available:
-                                        state = (
-                                            "ready"
-                                            if warm(endpoint.base_url, stage.model, num_ctx=stage.num_ctx)
-                                            else "failed"
-                                        )
-                                        break
-                                self._closing.wait(0.1)
+                        state = self._rewrite_state(bool(tested) and json.loads(tested[0]) is True)
                     with self._warmup_guard:
                         self._warmup[component] = state
                 except Exception:
@@ -276,7 +308,7 @@ class SearchRuntime:
     def close(self) -> None:
         self._closing.set()
         self.model_host.close()
-        for thread in (self._warmup_thread, self._query_warmer):
+        for thread in (self._warmup_thread, self._query_warmer, self._rewrite_warmer):
             if thread is not None:
                 thread.join(timeout=1)
         try:

@@ -62,7 +62,6 @@ def test_subject_closing_angle_on_continuation_is_not_a_quote_prefix() -> None:
     [
         "Sent: 2026-11-01 09:00\nTo: receiver@test",
         "From: sender@test\nTo: receiver@test",
-        "From: sender@test\nSent: 2026-11-01 09:00",
     ],
 )
 def test_each_missing_field_blocks_restoration(env: tuple, raw: str) -> None:
@@ -74,6 +73,20 @@ def test_each_missing_field_blocks_restoration(env: tuple, raw: str) -> None:
     )
     assert blocks[0].quoted_mail_id is None
     assert store.writer.execute("SELECT count(*) FROM mail WHERE is_restored=1").fetchone()[0] == 0
+
+
+def test_missing_to_still_restores(env: tuple) -> None:
+    # Gmail 한 줄 머리글처럼 받는 사람이 없는 모양도 보낸 사람·시각이 있으면 복원한다(2026-11-26 사용자 결정).
+    store = env[0]
+    mid = capture(env)
+    parent = store.writer.execute("SELECT * FROM mail WHERE id=?", (mid,)).fetchone()
+    header = parse_header("From: sender@test\nSent: 2026-11-01 09:00")
+    blocks = Normalizer(store.writer, store.blobs)._resolve_quotes(
+        parent, [Segment("quote", "원본 없는 인용", header)]
+    )
+    rid = blocks[0].quoted_mail_id
+    assert rid is not None
+    assert store.writer.execute("SELECT count(*) FROM recipient WHERE mail_id=?", (rid,)).fetchone()[0] == 0
 
 
 def test_missing_to_does_not_prevent_linking_an_existing_original(env: tuple) -> None:
@@ -116,8 +129,11 @@ def capture(env: tuple, key: str = "quote", *, valid: bool = False, extra: str =
             to=[],
             minutes=sum(map(ord, key)),
             html='<p>새 본문</p><div id="divRplyFwdMsg">From: old@test<br>'
-            "Sent: 2026-11-01 09:00<br>"
-            + ("To: recipient@test<br>Cc: 참조 &lt;cc@test&gt;<br>" if valid else "")
+            + (
+                "Sent: 2026-11-01 09:00<br>To: recipient@test<br>Cc: 참조 &lt;cc@test&gt;<br>"
+                if valid
+                else ""
+            )
             + "Subject: 이전 제목<br>이어진 제목</div><p>인용 본문</p>"
             + extra,
         ),
@@ -132,7 +148,7 @@ def client_for(store: object) -> TestClient:
     return TestClient(app)
 
 
-def test_missing_to_stays_unlinked_and_valid_recipients_are_reused(env: tuple) -> None:
+def test_missing_sent_stays_unlinked_and_valid_recipients_are_reused(env: tuple) -> None:
     store = env[0]
     mid = capture(env)
     assert (
@@ -249,7 +265,7 @@ def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
         first = client.get("/api/quote-failures")
         assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
         data = first.json()
-        assert data["counts"] == {"total": 54, "sender": 27, "sent": 53, "to": 27}
+        assert data["counts"] == {"total": 54, "sender": 27, "sent": 54, "to": 27}
         assert len(data["items"]) == 50
         assert len(data["items"][0]["preview"]) == 200
         second = client.get("/api/quote-failures", params={"cursor": data["next_cursor"]}).json()
@@ -261,7 +277,7 @@ def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
             assert client.get("/api/quote-failures?" + query).status_code == 422
         before = store.writer.total_changes
         detail = client.get(f"/api/quote-failures/{mid}/1").json()
-        assert detail["missing"] == ["to"]
+        assert detail["missing"] == ["sent", "to"]
         assert detail["parsed_header"]["subject"] == "이전 제목 이어진 제목"
         assert "인용 본문" in detail["raw_quote_text"]
         assert "divRplyFwdMsg" in detail["raw_quote_html"]

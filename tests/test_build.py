@@ -516,3 +516,32 @@ def test_pause_request_is_visible_until_resume(tmp_path: Path) -> None:
     assert worker.pausing(1) and not worker.pausing(2)
     worker.clear_pause(1)
     assert not worker.pausing(1)
+
+
+def test_successful_ollama_test_rewarms_query_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 서버를 켠 뒤 마법사에서 연결 시험에 성공해도 질의 변환이 "설정 안 됨"으로 남던 문제
+    # (2026-11-26 파일럿 e2e).
+    from mailmgr.app.build import api
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.llm import MemoryCredentialStore
+
+    creds = MemoryCredentialStore()
+    monkeypatch.setattr(api, "WindowsCredentialStore", lambda: creds)
+    results = iter([False, True])
+
+    class Gateway:
+        credentials = creds
+
+        def test_endpoint(self, *args: object) -> tuple[bool, float, str]:
+            return next(results), 0.1, "ok"
+
+    warmed: list[int] = []
+    monkeypatch.setattr(api, "gateway", lambda _: Gateway())
+    monkeypatch.setattr(SearchRuntime, "warm_rewrite", lambda self: warmed.append(1))
+    with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/llm/endpoints/ollama/test", json={"model": "m"}).json()["ok"] is False
+        assert warmed == []
+        assert client.post("/api/llm/endpoints/ollama/test", json={"model": "m"}).json()["ok"] is True
+        assert warmed == [1]

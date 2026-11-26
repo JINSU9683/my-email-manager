@@ -217,3 +217,15 @@ def test_retry_still_respects_turn_timeout_and_cancellation(interrupted):
     )
     with pytest.raises(InterruptedError if interrupted else TimeoutError):
         run(QUESTION, deps=deps, budget=Budget(time_limit_s=90, clock=lambda: clock[0]), check_cancel=cancel)
+
+
+@pytest.mark.parametrize("placeholder", ["not_found", "None", " ", "없음"])
+def test_placeholder_not_found_entries_are_dropped(placeholder):
+    deps = setup(
+        tool("thread_status", mail_id=1),
+        submit(f"{DELIVERY} [1]", placeholder, "검수일"),
+        verdict(True),
+    )
+    result = run(QUESTION, deps=deps, budget=Budget(clock=lambda: 0))
+
+    assert result.answer.not_found == ("검수일",)
