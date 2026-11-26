@@ -13,7 +13,7 @@ class Budget:
     """메인 호출만 take_call로 센다. clock은 단조 시계이며 시험에서 주입한다."""
 
     def __init__(
-        self, max_calls: int = 8, time_limit_s: float = 180, *, clock: Callable[[], float] = monotonic
+        self, max_calls: int = 8, time_limit_s: float = 300, *, clock: Callable[[], float] = monotonic
     ) -> None:
         if max_calls < 1 or time_limit_s <= 0:
             raise ValueError("invalid_budget")

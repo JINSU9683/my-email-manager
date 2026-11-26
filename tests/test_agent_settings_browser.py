@@ -172,6 +172,7 @@ def test_limits_out_of_range_shows_field_and_reason(screen):
     assert page.request.get(base + "/api/qa/settings").json()["limits"] == {
         "max_calls": 10,
         "time_limit_s": 120,
+        "evidence_mode": "grader",
     }
 
 

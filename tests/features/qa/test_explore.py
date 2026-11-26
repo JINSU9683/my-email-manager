@@ -168,7 +168,7 @@ def test_benchmark_history_records_failure_and_timeout():
     ]
 
     now = [0.0]
-    budget = Budget(clock=lambda: now[0])
+    budget = Budget(time_limit_s=180, clock=lambda: now[0])
     now[0] = 181
     timed_out = explore_agent.explore(
         "읽기", deps=setup(), ledger=Ledger(), budget=budget, check_cancel=lambda: None, history=True
@@ -335,7 +335,7 @@ def test_cancel_during_read_and_expired_budget_never_register_evidence():
         )
     assert not ledger.numbers
     now = [0.0]
-    budget = Budget(clock=lambda: now[0])
+    budget = Budget(time_limit_s=180, clock=lambda: now[0])
     now[0] = 181
     explore_agent.explore(
         "읽기", deps=setup(), ledger=ledger, budget=budget, check_cancel=lambda: None, mail_ids=[1]
@@ -346,7 +346,7 @@ def test_cancel_during_read_and_expired_budget_never_register_evidence():
 def test_expired_budget_does_not_start_okf_navigation():
     deps = setup()
     now = [0.0]
-    budget = Budget(clock=lambda: now[0])
+    budget = Budget(time_limit_s=180, clock=lambda: now[0])
     now[0] = 181
 
     def forbidden(path):

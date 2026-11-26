@@ -8,10 +8,11 @@ from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from mailmgr import __version__
@@ -54,6 +55,24 @@ def _config_stamp(directory: Path) -> tuple[tuple[str, int, int], ...]:
             continue
         stamps.append((str(path), stat.st_mtime_ns, stat.st_size))
     return tuple(sorted(stamps))
+
+
+NO_CACHE = "no-cache"
+IMMUTABLE = "public, max-age=31536000, immutable"
+
+
+class WebFiles(StaticFiles):
+    """빌드한 화면. index.html은 매번 다시 확인하고, 이름에 해시가 든 assets/는 오래 둔다.
+
+    캐시 머리글이 없으면 브라우저가 옛 index.html을 스스로 오래 써서 앱을 고친 뒤에도 옛 화면이 떴다
+    (2026-11-26 e2e). assets/ 파일 이름은 빌드마다 내용 해시로 바뀌므로 오래 둬도 된다.
+    """
+
+    def file_response(self, full_path: Any, stat_result: Any, scope: Any, status_code: int = 200) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        path = str(scope.get("path", ""))
+        response.headers["Cache-Control"] = IMMUTABLE if path.startswith("/assets/") else NO_CACHE
+        return response
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -214,9 +233,9 @@ def create_app(settings: Settings) -> FastAPI:
         @app.get("/mail/{mid:int}")
         @app.get("/mail/{mid:int}/attachment/{aid:int}")
         async def mail_page(mid: int, aid: int | None = None) -> FileResponse:
-            return FileResponse(settings.web_dist / "index.html")
+            return FileResponse(settings.web_dist / "index.html", headers={"Cache-Control": NO_CACHE})
 
-        app.mount("/", StaticFiles(directory=settings.web_dist, html=True), name="web")
+        app.mount("/", WebFiles(directory=settings.web_dist, html=True), name="web")
 
     app.add_middleware(ActivityMiddleware, worker=worker)
     app.add_middleware(

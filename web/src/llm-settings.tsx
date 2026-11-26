@@ -78,10 +78,12 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
 }
 
 type Discover = { ok: boolean; seconds: number; detail: string; models: string[]; listing_supported: boolean }
-type TestRow = { model: string; state: 'waiting' | 'testing' | 'ok' | 'fail' | 'stopped'; detail?: string; seconds?: number }
+type TestRow = { model: string; state: 'waiting' | 'testing' | 'ok' | 'fail' | 'stopped' | 'skipped'; detail?: string; seconds?: number }
+// 연결이 주는 모델이 이보다 많으면 바로 시험하지 않고 고르게 한다(사내 프록시는 30개).
+const PICK_ABOVE = 5
 // 서버 env.py REQUIRED_MODELS와 같다. 초기 구축 마법사가 먼저 시험한다.
 const REQUIRED_OLLAMA_MODELS = ['gemma4:e4b', 'qwen3-vl:8b-instruct']
-const ROW_STATE: Record<TestRow['state'], string> = { waiting: '대기', testing: '시험 중…', ok: '성공', fail: '실패', stopped: '중지함' }
+const ROW_STATE: Record<TestRow['state'], string> = { waiting: '대기', testing: '시험 중…', ok: '성공', fail: '실패', stopped: '중지함', skipped: '시험 안 함' }
 
 // 연결 시험: 모델 없이 접속을 확인해 모델 목록을 받고, 모델마다 시험한 뒤 성공한 모델을 저장한다.
 export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) => void; onSaved?: () => void }) {
@@ -96,12 +98,14 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   const [tested, setTested] = useState(false)
   const [rows, setRows] = useState<TestRow[]>([])
   const [listingSupported, setListingSupported] = useState(true)
+  const [picking, setPicking] = useState(false) // 모델이 많아 시험할 모델을 고르는 중
+  const [picked, setPicked] = useState<Set<string>>(new Set())
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const { stop, trial, activeTest, waitSeconds, beginTest, finishTest, stopTest } = useConnectionTrial()
   const refresh = async () => setItems((await request<{ items: Endpoint[] }>('/llm/endpoints')).items)
   useEffect(() => { void request<{ items: Endpoint[] }>('/llm/endpoints').then(data => setItems(data.items)).catch(e => setMessage(errorText(e))) }, [])
-  const clearResults = () => { setRows([]); setTarget(null); setTested(false); setListingSupported(true) }
+  const clearResults = () => { setRows([]); setTarget(null); setTested(false); setListingSupported(true); setPicking(false); setPicked(new Set()) }
   const edit = async (item: Endpoint) => {
     setPending(true); setMessage('')
     try {
@@ -120,10 +124,11 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   // 모델을 차례로 하나씩 시험한다(로컬 GPU·사내 호출 한도를 넘지 않게).
   // 로컬 Ollama는 앱에 필요한 모델을 먼저 시험하고, 모두 성공하면 나머지를 기다리지 않고 다음 단계를 연다
   // (2026-11-26 파일럿 e2e: 설치된 9개를 다 시험하느라 약 2분, 큰 모델이 llama-server를 멈춤).
-  const testAll = async (models: string[], saved: string | null) => {
+  // base를 주면 그 줄들은 남기고 고른 모델만 다시 시험한다(모델 고르기).
+  const testAll = async (models: string[], saved: string | null, base: TestRow[] = []) => {
     const required = saved === 'ollama' ? REQUIRED_OLLAMA_MODELS.filter(m => models.includes(m)) : []
     const ordered = [...required, ...models.filter(m => !required.includes(m))]
-    let current: TestRow[] = ordered.map(model => ({ model, state: 'waiting' }))
+    let current: TestRow[] = base.length ? base.map(r => ordered.includes(r.model) ? { model: r.model, state: 'waiting' } : r) : ordered.map(model => ({ model, state: 'waiting' }))
     setRows(current)
     let anyOk = false
     let opened = false
@@ -150,11 +155,29 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
       setMessage(`${prefix}${found.ok ? '' : '연결 실패 · '}${found.detail} (${found.seconds}초)`)
       if (!found.ok || stop.current) return
       setTarget(saved?.name ?? null); setTested(true); setListingSupported(found.listing_supported)
+      if (found.models.length > PICK_ABOVE) {
+        // 미리 고르기: 로컬 Ollama는 앱에 필요한 모델, 다른 연결은 이미 모델 목록에 있는 그 연결의 모델.
+        const owner = saved?.name ?? name
+        const listed = owner === 'ollama' ? REQUIRED_OLLAMA_MODELS : (await request<{ items: ModelItem[] }>('/llm/models')).items.filter(m => m.endpoint === owner).map(m => m.model)
+        setRows(found.models.map(model => ({ model, state: 'skipped' }))); setPicked(new Set(found.models.filter(m => listed.includes(m)))); setPicking(true)
+        setMessage(`${prefix}연결 성공 · 모델 ${found.models.length}개. 시험할 모델을 고르세요.`)
+        return
+      }
       const done = await testAll(found.models, saved?.name ?? null)
       const ok = done.filter(r => r.state === 'ok').length
       if (found.models.length) setMessage(`${prefix}연결 성공 · 모델 ${found.models.length}개 중 ${ok}개 시험 성공${stop.current ? ' (중지함)' : ''}`)
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false); finishTest() }
   }
+  const testPicked = async () => {
+    const models = rows.map(r => r.model).filter(m => picked.has(m))
+    setPending(true); beginTest(); setMessage('고른 모델 시험 중…')
+    try {
+      const done = await testAll(models, target, rows)
+      const ok = done.filter(r => r.state === 'ok').length
+      setMessage(`${target ? `${target}: ` : ''}연결 성공 · 모델 ${done.length}개 중 ${ok}개 시험 성공${stop.current ? ' (중지함)' : ''}`)
+    } catch (e) { setMessage(errorText(e)) } finally { setPending(false); finishTest() }
+  }
+  const togglePick = (model: string, on: boolean) => setPicked(prev => { const next = new Set(prev); if (on) next.add(model); else next.delete(model); return next })
   const testManual = async () => {
     const model = manual.trim()
     setPending(true); beginTest()
@@ -203,9 +226,10 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     <p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p>
     <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{activeTest && <button onClick={() => { setMessage('시험을 중지하는 중…'); void stopTest().catch(e => setMessage(errorText(e))) }}>시험 중지</button>}</div>
     {activeTest && waitSeconds !== null && <p role="status">요청 한도 대기 {waitSeconds}초</p>}
-    <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 연결 저장을 누르면 시험에 성공한 모델이 모델 목록에 들어갑니다.</p>
+    <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 모델이 {PICK_ABOVE}개보다 많으면 시험할 모델을 골라 시험합니다. 연결 저장을 누르면 시험에 성공한 모델이 모델 목록에 들어갑니다.</p>
     {message && <p role="status">{message}</p>}
-    {rows.length > 0 && <ul className="model-tests" aria-label="모델별 시험 결과">{rows.map(r => <li key={r.model} className={r.state}><strong>{r.model}</strong> · {ROW_STATE[r.state]}{r.seconds !== undefined ? ` (${r.seconds}초)` : ''}{r.state === 'fail' && r.detail ? ` · ${r.detail.slice(0, 160)}` : ''}</li>)}</ul>}
+    {picking && <div className="actions"><button disabled={pending} onClick={() => setPicked(new Set(rows.map(r => r.model)))}>모두 선택</button><button disabled={pending} onClick={() => setPicked(new Set())}>선택 해제</button><button disabled={pending || picked.size === 0} onClick={() => void testPicked()}>선택한 모델 시험({picked.size}개)</button></div>}
+    {rows.length > 0 && <ul className="model-tests" aria-label="모델별 시험 결과">{rows.map(r => <li key={r.model} className={r.state}>{picking ? <label style={{ display: 'inline' }}><input type="checkbox" disabled={pending} checked={picked.has(r.model)} onChange={e => togglePick(r.model, e.target.checked)} /><strong>{r.model}</strong></label> : <strong>{r.model}</strong>} · {ROW_STATE[r.state]}{r.seconds !== undefined ? ` (${r.seconds}초)` : ''}{r.state === 'fail' && r.detail ? ` · ${r.detail.slice(0, 160)}` : ''}</li>)}</ul>}
     {tested && <div className="actions"><label>모델 이름 직접 시험<input value={manual} onChange={e => setManual(e.target.value)} placeholder={listingSupported ? '목록에 없는 모델 이름' : '모델 이름'} /></label><button disabled={pending || !manual.trim()} onClick={() => void testManual()}>모델 시험</button></div>}
     {target !== null && okModels.length > 0 && <div className="actions"><button disabled={pending} onClick={() => void saveModels()}>시험에 성공한 모델 {okModels.length}개를 목록에 저장</button></div>}
   </section>

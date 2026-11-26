@@ -40,7 +40,7 @@ def test_profile_rejects_invalid_values(tmp_path: Path, profile: Profile) -> Non
 
 def test_qa_document_defaults_and_ranges() -> None:
     doc = SettingsDocument()
-    assert doc.qa.max_calls == 8 and doc.qa.time_limit_s == 180
+    assert doc.qa.max_calls == 8 and doc.qa.time_limit_s == 300
     for value in ({"max_calls": 1}, {"max_calls": 21}, {"time_limit_s": 19}, {"time_limit_s": 601}):
         with pytest.raises(ValidationError):
             SettingsDocument.model_validate({"qa": value})

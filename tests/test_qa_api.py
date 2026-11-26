@@ -342,7 +342,7 @@ def test_gone_mail_marked_in_citation(api, action):
 def test_limits_roundtrip_and_bounds(api):
     with api.connect() as (client, _):
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=8, time_limit_s=180, evidence_mode="grader"
+            max_calls=8, time_limit_s=300, evidence_mode="grader"
         )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
