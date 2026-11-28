@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 from mailmgr.app.qa_read import QaReader
@@ -83,6 +84,9 @@ class QaSearch:
         mail = self.read.mail_text(mid)
         if mail is None:
             return None
+        carrier = hit.get("carrier_mail_id")
+        if isinstance(carrier, int):
+            mail = replace(mail, row=replace(mail.row, carrier_mail_id=carrier))
         matched = self._passage(mail, hit.get("location") or {})
         if matched is None:
             return None

@@ -27,13 +27,16 @@ def source_prefix(number: int, part: str, location: str) -> str:
 
 def row_header(row: MailRow) -> dict[str, object]:
     """모델 요약을 섞지 않은 짧은 메일 머리글."""
-    return dict(
+    header: dict[str, object] = dict(
         mail_id=row.mail_id,
         subject=row.subject[:300],
         sender_name=(row.sender_name or "")[:150],
         sender_address=(row.sender_address or "")[:254],
         date=row.date,
     )
+    if row.carrier_mail_id is not None:
+        header["carrier_mail_id"] = row.carrier_mail_id
+    return header
 
 
 def local_time(value: str | None) -> str | None:
@@ -82,6 +85,8 @@ def mail_line(header: dict[str, object], thread_id: int | None = None) -> str:
         ref += " " + thread_ref(thread_id)
     parts = [f"{ref} {date} {sender or '(보낸 사람 없음)'}"]
     parts.append(str(header.get("subject") or "(제목 없음)"))
+    if isinstance(carrier := header.get("carrier_mail_id"), int):
+        parts.append("실어 온 메일 " + mail_ref(carrier))
     for key, label in _LINE_EXTRAS:
         values = header.get(key)
         if isinstance(values, list | tuple) and values:

@@ -13,14 +13,12 @@ class MailboxIndexReader:
     def indexed(self, mid: int, state: str) -> bool:
         """메일함의 '색인 전' 표시가 필요한지 판단할 때 쓰는 완료 상태."""
         row = self.conn.execute(
-            "SELECT m.is_restored,s.raw_input_hash,s.triage_state FROM mail m LEFT JOIN index_source s"
+            "SELECT s.raw_input_hash,s.triage_state FROM mail m LEFT JOIN index_source s"
             " ON s.owner_kind='mail' AND s.owner_key=CAST(m.id AS TEXT) WHERE m.id=?",
             (mid,),
         ).fetchone()
         if row is None:
             return False
-        if row["is_restored"]:
-            return True  # 복원 메일에 별도 색인이 생길 때까지 기다리지 않는다.
         if row["triage_state"] != state:
             return False
         if self.names is None:

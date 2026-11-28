@@ -23,6 +23,7 @@ from mailmgr.core.contacts import contact_fields, field_changes, is_department
 from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
+from mailmgr.core.store.quote_links import eligible_since
 from mailmgr.features.attachments.qa_read import blobs_with_text, doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.okf import listed_attachments, mail_document_path
@@ -258,8 +259,12 @@ class QaReader:
             + ") i JOIN ("
             + mailbox_states()
             + ") s ON s.mail_id=i.id"
-            # 가져오기 시작일보다 이른·날짜 없는 메일은 질문 읽기 도구 전부에서 숨긴다(검색 설계 "② 필터").
-            + (" WHERE i.time>=" + cutoff_literal(cutoff) if (cutoff := load_cutoff(self.config)) else "")
+            # 검색에서 시작일을 통과한 복원 근거는 번호로 다시 읽어 검증할 수 있어야 한다.
+            + (
+                " WHERE i.id IN (" + eligible_since(cutoff_literal(cutoff)) + ")"
+                if (cutoff := load_cutoff(self.config))
+                else ""
+            )
             + ") "
         )
 
@@ -320,7 +325,7 @@ class QaReader:
             row["subject"] or "",
             row["sender_name"],
             row["sender_address"],
-            row["time"],
+            row["sent_at"] if row["is_restored"] else row["time"],
             row["state"],
             bool(row["has_attachments"]),
             summary(self.conn, row["id"]),

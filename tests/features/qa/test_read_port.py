@@ -671,6 +671,55 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
     assert ledger.get(number).text == QUOTE
 
 
+def test_restored_search_candidate_and_verifier_can_read_before_cutoff_source(qa_store: Store) -> None:
+    from dataclasses import replace
+    from datetime import date
+
+    from mailmgr.app.qa_search import QaSearch
+    from mailmgr.core.config.start_date import load_cutoff, save_start_date
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.semantic_search import semantic_search
+    from mailmgr.features.search.query import SearchService
+
+    from ..search.conftest import FakeEmbedding, indexer, run_index
+    from ..search.test_quote_chunks import QUOTE, add_quote
+    from .fakes import setup
+    from .test_verify import check
+
+    conn = qa_store.writer
+    add_mail(conn, 1, body="전달", sender="carrier@x", date="2026-06-01T00:00:00Z")
+    add_mail(conn, 2, body=QUOTE, sender="original@x", date="2026-01-01T00:00:00Z", restored=True)
+    add_quote(conn, 1, 2)
+    save_start_date(qa_store.config, date(2026, 5, 1))
+    fake = FakeEmbedding()
+    run_index(indexer(qa_store, fake)[0])
+    read = reader(qa_store)
+    search = QaSearch(conn, SearchService(fake, cutoff=lambda: load_cutoff(qa_store.config)), read)
+    matches = search.search("극저온센서", people=["carrier@x"], date_from="2026-06-01")
+    (candidate,) = matches.candidates
+    assert candidate.row.mail_id == 2 and candidate.row.carrier_mail_id == 1
+    assert candidate.row.sender_address == "original@x" and candidate.row.date == "2026-01-01T00:00:00Z"
+
+    deps = replace(setup({"quotes": [{"source": 1, "quote": QUOTE}]}), search=search, read=read)
+    ledger = Ledger()
+    found = semantic_search(
+        "극저온센서",
+        people=["carrier@x"],
+        date_from="2026-06-01",
+        deps=deps,
+        ledger=ledger,
+        budget=Budget(),
+        check_cancel=lambda: None,
+    )
+    (number,) = found.evidence
+    passage = ledger.get(number)
+    assert (passage.mail_id, passage.part, passage.text) == (2, "mail_body", QUOTE)
+    assert passage.header["carrier_mail_id"] == 1
+    verifying = replace(setup({"units": [{"n": 1, "supported": True}]}), read=read)
+    assert check(verifying, "납품일은 11월 20일입니다. [1]", ledger) == (0,)
+
+
 def test_quote_only_text_does_not_verify_a_card_item(qa_store: Store) -> None:
     from mailmgr.features.qa.domain.ledger import Ledger
     from mailmgr.features.qa.domain.limits import Budget

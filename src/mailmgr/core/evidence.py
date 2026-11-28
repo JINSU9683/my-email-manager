@@ -10,5 +10,5 @@ def matched_ids(found: Iterable[int], expected: Set[int], aliases: EvidenceAlias
     matched = ids & expected
     if aliases:
         for mid in ids:
-            matched.update(expected.intersection(aliases.get(mid, ())))
+            matched.update(expected & aliases.get(mid, frozenset()))
     return matched

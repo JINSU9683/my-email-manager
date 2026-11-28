@@ -190,4 +190,15 @@ CREATE VIRTUAL TABLE person_vec USING vec0(
 );
 """,
     ),
+    Migration(
+        "search",
+        12,
+        # 다음 증분 색인에서 기존 인용 소유자와 새로 색인할 복원 메일만 다시 살핀다.
+        """
+DELETE FROM job_mail_done WHERE stage='search.index' AND mail_id IN (
+    SELECT id FROM mail WHERE is_restored=1
+    UNION SELECT CAST(owner_key AS INTEGER) FROM index_chunk WHERE owner_kind='mail' AND part='quote'
+);
+""",
+    ),
 ]

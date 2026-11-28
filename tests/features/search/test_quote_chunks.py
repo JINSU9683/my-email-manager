@@ -8,7 +8,6 @@ import pytest
 
 from mailmgr.app.assembly import MIGRATIONS
 from mailmgr.core.store import Store
-from mailmgr.features.search.mailbox import MailboxIndexReader
 from mailmgr.features.search.query import SearchService
 from mailmgr.features.search.service import INDEX, StaleChunk, chunk_text
 from mailmgr.features.triage.service import set_override
@@ -71,46 +70,88 @@ def test_unlinked_quote_is_indexed_as_part_of_quoting_mail(store: Store) -> None
     assert f"\n{LABEL}\n{HEADER}\n인용 수정" in fake.chunk_texts()[0]
 
 
-def test_restored_mail_content_is_indexed_once_under_earliest_real_mail(store: Store) -> None:
+def test_carrier_with_ten_restored_mails_indexes_each_body_separately(store: Store) -> None:
     with store.batch() as conn:
-        for mid, day in [(1, 20), (2, 10), (3, 10), (4, 5), (9, 1)]:
-            add_mail(conn, mid, body="전달")
-            conn.execute("UPDATE mail SET sent_at=? WHERE id=?", (f"2026-01-{day:02d}", mid))
-        add_mail(conn, 5, body="전달")
-        conn.execute("UPDATE mail SET is_restored=1 WHERE id=9")
-        set_override(conn, 4, "excluded")
-        for mid in [1, 2, 3, 4, 5]:
-            add_quote(conn, mid, 9)
-        add_quote(conn, 2, 9, seq=2)
-    runner, _ = indexer(store, FakeEmbedding())
-    run_index(runner)
-    assert quote_owners(store.writer) == ["2"]
-
-    with store.batch() as conn:
-        set_override(conn, 2, "excluded")
-    # 이미 색인된 다른 전달 메일도 이 묶음에서 인용을 넘겨받는다.
-    jid = runner.submit(INDEX, {"mail_ids": [2]})
-    assert runner.run(jid).value == "done"
-    assert quote_owners(store.writer) == ["3"]
-
-
-def test_restored_mail_is_not_indexed_and_old_rows_are_removed(store: Store) -> None:
-    with store.batch() as conn:
-        add_mail(conn, 1)
-        add_mail(conn, 2, body=QUOTE)
-    runner, _ = indexer(store, FakeEmbedding())
-    run_index(runner)
-    with store.batch() as conn:
-        conn.execute("UPDATE mail SET is_restored=1 WHERE id=2")
-        add_quote(conn, 1, 2)
-        add_mail(conn, 3, body=QUOTE)
-        conn.execute("UPDATE mail SET is_restored=1 WHERE id=3")
+        add_mail(conn, 1, body="전달")
+        add_mail(conn, 2, body="다른 전달")
+        conn.execute("UPDATE mail SET sent_at='2026-01-18' WHERE id=1")
+        conn.execute("UPDATE mail SET sent_at='2026-01-17' WHERE id=2")
+        conn.execute("INSERT INTO thread(id) VALUES(40)")
+        for mid in range(10, 20):
+            add_mail(conn, mid, body=f"{QUOTE} 검수번호 A-{mid}로 등록해 주세요.")
+            conn.execute("UPDATE mail SET is_restored=1 WHERE id=?", (mid,))
+            if mid == 10:
+                add_quote(conn, 2, mid, seq=1)
+            add_quote(conn, 1 if mid < 19 else 10, mid, seq=mid)
+        conn.executemany(
+            "INSERT INTO thread_member(mail_id,thread_id,link_basis) VALUES (?,40,'root')",
+            [(1,), (2,), *((mid,) for mid in range(10, 20))],
+        )
+    fake = FakeEmbedding()
+    runner, _ = indexer(store, fake)
     run_index(runner)
     conn = store.writer
-    assert [row[0] for row in conn.execute("SELECT owner_key FROM index_source")] == ["1"]
-    assert [row[0] for row in conn.execute("SELECT DISTINCT mail_id FROM fts_doc WHERE live=1")] == [1]
-    assert conn.execute("SELECT count(*) FROM chunk_vec").fetchone()[0] == 2
-    assert MailboxIndexReader(conn).indexed(2, "indexed")  # 메일함의 '색인 전' 표시는 생기지 않는다.
+    assert quote_owners(conn) == []
+    assert {int(row[0]) for row in conn.execute("SELECT owner_key FROM index_chunk")} == set(range(10, 20))
+    assert conn.execute("SELECT COUNT(*) FROM fts_doc WHERE live=1").fetchone()[0] == 12
+    # contentless FTS에서 본문 열의 인용 핵심어가 carrier에 남았는지 확인한다.
+    assert not conn.execute(
+        "SELECT 1 FROM mail_fts JOIN fts_doc d ON d.docid=mail_fts.rowid"
+        " WHERE mail_fts MATCH 'body:극저온센서' AND d.live=1 AND d.mail_id IN (1,2)"
+    ).fetchone()
+    result = SearchService(fake).search(conn, "극저온센서", mode="keyword", rewrite=False, rerank=False)
+    assert set(result["mail_ids"]) == set(range(10, 20))
+    (hit,) = result["items"]
+    by_id = {item["mail_id"]: item for item in [hit, *hit["thread_matches"]]}
+    assert by_id[10]["carrier_mail_id"] == by_id[19]["carrier_mail_id"] == 2
+    assert by_id[11]["carrier_mail_id"] == 1
+
+
+@pytest.mark.parametrize("mode", ["keyword", "vector"])
+def test_restored_mail_uses_own_or_one_eligible_carriers_full_scope(store: Store, mode: str) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1, body="전달")
+        add_mail(conn, 2, body="전달")
+        add_mail(conn, 9, body=QUOTE)
+        conn.execute("UPDATE mail SET is_restored=1 WHERE id=9")
+        conn.executemany(
+            "UPDATE mail SET sent_at=?, received_at=?,sender_address=? WHERE id=?",
+            [
+                ("2026-01-05", "2026-01-06", "carrier@example.com", 1),
+                ("2026-01-02", "2026-01-04", "excluded@example.com", 2),
+                ("2026-01-01", "2026-01-07", "original@example.com", 9),
+            ],
+        )
+        add_quote(conn, 1, 9)
+        add_quote(conn, 2, 9)
+        set_override(conn, 2, "excluded")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    conn = store.writer
+
+    def has_restored(day: str, person: str, cutoff: str | None = None) -> bool:
+        response = SearchService(fake, cutoff=lambda: cutoff).search(
+            conn,
+            "극저온센서",
+            mode=mode,
+            rewrite=False,
+            rerank=False,
+            filters={"from": day, "to": day, "people": [person]},
+        )
+        assert response["people"][0]["found"]
+        return 9 in response["mail_ids"]
+
+    assert has_restored("2026-01-01", "original@example.com")
+    assert not has_restored("2026-01-07", "original@example.com")
+    assert has_restored("2026-01-06", "carrier@example.com", "2026-01-03")
+    assert not has_restored("2026-01-06", "original@example.com")
+    assert not has_restored("2026-01-04", "excluded@example.com")
+    assert not has_restored("2026-01-01", "original@example.com", "2026-01-03")
+    assert not has_restored("2026-01-06", "carrier@example.com", "2026-01-07")
+
+    with store.batch() as conn:
+        set_override(conn, 9, "excluded")
+    assert not has_restored("2026-01-06", "carrier@example.com")
 
 
 def test_quotes_with_original_in_mailbox_stay_out_of_index(store: Store) -> None:
@@ -131,31 +172,39 @@ def test_quotes_with_original_in_mailbox_stay_out_of_index(store: Store) -> None
 
 def test_index_version_reindexes_only_affected_mails(tmp_path: Path) -> None:
     with closing(Store(tmp_path / "data")) as store:
-        store.migrate([m for m in MIGRATIONS if m.namespace != "search" or m.version <= 9])
+        store.migrate([m for m in MIGRATIONS if m.namespace != "search" or m.version <= 11])
         with store.batch() as conn:
             add_mail(conn, 1, body="전달")
+            add_quote(conn, 1)
             add_mail(conn, 2)
-            add_mail(conn, 3)
         fake = FakeEmbedding()
         runner, _ = indexer(store, fake)
         run_index(runner)
         conn = store.writer
         unchanged = tuple(conn.execute("SELECT * FROM index_source WHERE owner_key='2'").fetchone())
         chunk_id = conn.execute("SELECT id FROM index_chunk WHERE owner_key='2'").fetchone()[0]
-        conn.execute("UPDATE mail SET is_restored=1 WHERE id=3")
-        add_quote(conn, 1, 3)
+        assert quote_owners(conn) == ["1"]
+        with store.batch() as conn:
+            add_mail(conn, 3, body=QUOTE)
+            conn.execute("UPDATE mail SET is_restored=1 WHERE id=3")
+            conn.execute("UPDATE body_block SET quoted_mail_id=3 WHERE mail_id=1 AND kind='quote'")
 
-        assert ("search", 10) in store.migrate(MIGRATIONS)
+        assert ("search", 12) in store.migrate(MIGRATIONS)
+        assert (
+            conn.execute(
+                "SELECT mail_id FROM job_mail_done WHERE stage=? ORDER BY mail_id", (INDEX,)
+            ).fetchall()[0][0]
+            == 2
+        )
         fake.calls.clear()
-        run_index(runner)
-        assert fake.calls == [[f"프로젝트 1\n{LABEL}\n{HEADER}\n{QUOTE}"]]
+        jid = runner.submit(INDEX, {"mail_ids": [1]})
+        assert runner.run(jid).value == "done"
+        assert fake.calls == [[f"프로젝트 3\n{QUOTE}"]]
+        assert quote_owners(conn) == []
         assert tuple(conn.execute("SELECT * FROM index_source WHERE owner_key='2'").fetchone()) == unchanged
         assert conn.execute("SELECT id FROM index_chunk WHERE owner_key='2'").fetchone()[0] == chunk_id
-        assert conn.execute("SELECT 1 FROM index_source WHERE owner_key='3'").fetchone() is None
+        assert conn.execute("SELECT 1 FROM index_source WHERE owner_key='3'").fetchone() is not None
 
         fake.calls.clear()
         run_index(runner)
         assert fake.calls == []
-        conn.execute("UPDATE body_block SET text_md=? WHERE mail_id=1", ("바뀐 인용 내용입니다.",))
-        run_index(runner)
-        assert fake.calls == [[f"프로젝트 1\n{LABEL}\n{HEADER}\n바뀐 인용 내용입니다."]]

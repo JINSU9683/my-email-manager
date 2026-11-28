@@ -85,6 +85,7 @@ class MailRow:
     state: str
     has_attachment: bool
     summary: str | None
+    carrier_mail_id: int | None = None
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,12 @@ from mailmgr.core.embedding import Embedding, EmbeddingNotReady
 from mailmgr.core.embedding.readiness import query_readiness_budget
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.llm import RateLimited
+from mailmgr.core.store.quote_links import (
+    ELIGIBLE_MAIL_STATE,
+    MAIL_STAMP,
+    representative_carriers,
+    with_carrier_matches,
+)
 from mailmgr.features.search.adapters.kiwi import Tokenizer, default_tokenizer
 from mailmgr.features.search.adapters.reranker import Reranker, RerankerUnavailable
 from mailmgr.features.search.domain.filenames import filename_key
@@ -103,7 +109,7 @@ _SHARED_CHUNKS = (
     " SELECT b.blob_hash FROM eligible_mail e JOIN body_image b ON b.mail_id=e.id"
     ") f JOIN index_chunk c ON c.owner_key=f.blob_hash AND c.owner_kind IN ('attachment','image')"
 )
-_MAIL_STAMP = "COALESCE(NULLIF(m.received_at,''), NULLIF(m.sent_at,''))"
+_ELIGIBLE_IDS = "SELECT value AS id FROM json_each(?)"
 _ATTACHMENT_NAMES = "SELECT mail_id,filename FROM attachment WHERE is_inline=0 AND filename IS NOT NULL"
 _VEC_MAX_K = 4096
 _KEYWORD_RANK = (
@@ -487,7 +493,6 @@ class _Request:
         self.prefilter = (
             bool(filters.from_date or filters.to_date or self.addresses) or self.cutoff is not None
         )
-        self._eligible_sql, self._eligible_params = self._mail_eligibility()
         self._allowed: dict[int, bool] = {}
         self.rows: dict[int, sqlite3.Row | None] = {}
         self.chunks: dict[int, tuple[int, int]] = {}  # mail → (best rank, chunk id)
@@ -526,7 +531,7 @@ class _Request:
 
     def _filename_owners(self, *, scoped: bool) -> dict[str, list[tuple[int, str]]]:
         if scoped not in self._name_owners:
-            scope = " AND EXISTS (" + self._eligible_sql + " AND m.id=attachment.mail_id)" if scoped else ""
+            scope = " AND mail_id IN (" + _ELIGIBLE_IDS + ")" if scoped else ""
             params = self._eligible_params if scoped else ()
             owners: dict[str, list[tuple[int, str]]] = {}
             for mid, name in self.conn.execute(
@@ -619,16 +624,16 @@ class _Request:
         return self.rows[mid]
 
     def _mail_eligibility(self) -> tuple[str, tuple[str, ...]]:
-        rules = ["NOT m.is_restored"]
+        rules = [f"s.state IN {ELIGIBLE_MAIL_STATE}"]
         params = []
         if self.cutoff is not None:
-            rules.append(_MAIL_STAMP + " >= ?")
+            rules.append("(" + MAIL_STAMP + ") >= ?")
             params.append(self.cutoff)
         if self.filters.from_date:
-            rules.append("substr(" + _MAIL_STAMP + ",1,10) >= ?")
+            rules.append("substr(" + MAIL_STAMP + ",1,10) >= ?")
             params.append(self.filters.from_date)
         if self.filters.to_date:
-            rules.append("substr(" + _MAIL_STAMP + ",1,10) <= ?")
+            rules.append("substr(" + MAIL_STAMP + ",1,10) <= ?")
             params.append(self.filters.to_date)
         if self.addresses:
             self.conn.create_function("mailmgr_search_casefold", 1, str.casefold, deterministic=True)
@@ -639,18 +644,28 @@ class _Request:
             )
             addresses = json.dumps(sorted(self.addresses))
             params.extend((addresses, addresses))
-        rules.append("s.state IN ('indexed','record_only')")
         sql = "SELECT m.id FROM mail m JOIN mail_status s ON s.mail_id=m.id WHERE " + " AND ".join(rules)  # noqa: S608
-        return sql, tuple(params)
+        return (with_carrier_matches(sql) if self.prefilter else sql), tuple(params)
+
+    @cached_property
+    def _scope_ids(self) -> set[int]:
+        sql, params = self._mail_eligibility()
+        return {int(row[0]) for row in self.conn.execute(sql, params)}
+
+    @cached_property
+    def _eligible_params(self) -> tuple[str, ...]:
+        return (json.dumps(sorted(self._scope_ids)),)
+
+    @cached_property
+    def _carriers(self) -> dict[int, int]:
+        return representative_carriers(self.conn)
 
     def allowed(self, mid: int) -> bool:
+        if self.prefilter:
+            return mid in self._scope_ids
         if mid not in self._allowed:
-            self._allowed[mid] = (
-                self.conn.execute(
-                    self._eligible_sql + " AND m.id=?", (*self._eligible_params, mid)
-                ).fetchone()
-                is not None
-            )
+            sql, params = self._mail_eligibility()
+            self._allowed[mid] = self.conn.execute(sql + " AND m.id=?", (*params, mid)).fetchone() is not None
         return self._allowed[mid]
 
     @cached_property
@@ -678,12 +693,12 @@ class _Request:
             rows = self.conn.execute(
                 "WITH ranked AS MATERIALIZED (" + _KEYWORD_RANK + order + ")"  # noqa: S608
                 " SELECT d.mail_id,d.docid,(SELECT count(*) FROM ranked) AS scanned FROM ranked d"
-                " WHERE EXISTS (" + self._eligible_sql + " AND m.id=d.mail_id)" + order,
+                " WHERE d.mail_id IN (" + _ELIGIBLE_IDS + ")" + order,
                 (*args, probe, *self._eligible_params, limit),
             ).fetchall()
             if len(rows) == limit or (rows and rows[0]["scanned"] < probe):
                 return rows
-        scope = " AND d.mail_id IN (" + self._eligible_sql + ")" if self.prefilter else ""
+        scope = " AND d.mail_id IN (" + _ELIGIBLE_IDS + ")" if self.prefilter else ""
         params = self._eligible_params if self.prefilter else ()
         return self.conn.execute(_KEYWORD_RANK + scope + order, (*args, *params, limit)).fetchall()
 
@@ -819,7 +834,7 @@ class _Request:
         params: tuple[str, ...] = ()
         if scoped:
             source = _MAIL_CHUNKS + " UNION ALL " + _SHARED_CHUNKS if self.attachments else _MAIL_CHUNKS
-            sql = "WITH eligible_mail AS (" + self._eligible_sql + ") " + sql
+            sql = "WITH eligible_mail AS (" + _ELIGIBLE_IDS + ") " + sql
             sql += " AND v.chunk_id IN (" + source + ")"
             params = self._eligible_params
         if not self.attachments:
@@ -1081,11 +1096,13 @@ class _Request:
                     names.append(name)
         return {
             "mail_id": mid,
+            "carrier_mail_id": self._carriers.get(mid) if row["is_restored"] else None,
+            "restored": bool(row["is_restored"]),
             "thread_id": row["thread_id"],
             "subject": row["subject"] or "",
             "sender_name": row["sender_name"],
             "sender_address": row["sender_address"],
-            "date": row["received_at"] or row["sent_at"],
+            "date": row["sent_at"] if row["is_restored"] else (row["received_at"] or row["sent_at"]),
             "record_only": row["state"] == "record_only",
             "score": score,
             "preview": preview(text, self.s.tokenizer(query).split(), self.s.tuning.preview_chars),

@@ -170,7 +170,7 @@ def test_prefilter_and_allowed_agree_on_legacy_boundaries(store: Store) -> None:
     service = SearchService(QueryEmbedding())
     conn = store.writer
     for raw, cutoff, expected in (
-        ({}, None, set(range(1, 11)) - {7, 8}),
+        ({}, None, set(range(1, 11)) - {8}),
         ({"to": DAY}, None, {2, 3, 4, 5, 6, 9, 10}),
         ({"from": DAY, "to": DAY, "people": ["straße"]}, None, {2, 3, 5, 6, 9}),
         ({"from": DAY}, "2026-06-01T10:00:00Z", {6}),
@@ -226,6 +226,6 @@ def test_default_search_keeps_bm25_cutoff_and_equal_score_order(store: Store) ->
     service = SearchService(QueryEmbedding())
     for raw in (None, {}, {"people": ["존재하지 않음"]}):
         result = service.search(store.writer, QUERY, filters=raw, mode="keyword", rewrite=False)
-        assert result["mail_ids"] == list(range(3, TUNING.candidates + 1))
+        assert result["mail_ids"] == [1, *range(3, TUNING.candidates + 1)]
         vector = service.search(store.writer, QUERY, filters=raw, mode="vector", rewrite=False)
-        assert vector["mail_ids"] == list(range(3, TUNING.candidates + 3))
+        assert vector["mail_ids"] == [1, *range(3, TUNING.candidates + 2)]

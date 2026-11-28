@@ -8,6 +8,7 @@ type Filters = { from?: string | null; to?: string | null; people?: string[] }
 type Rewrite = { query: string; variants: string[]; filters: Filters }
 type Hit = {
   mail_id: number; thread_id: number | null; subject: string; sender_name: string | null
+  carrier_mail_id?: number | null; restored?: boolean
   sender_address: string | null; date: string | null; record_only: boolean
   preview: { text: string; highlights: [number, number][] }
   attachments: string[]; location: { id?: number; stale?: boolean } | null
@@ -64,14 +65,20 @@ function Highlight({ text, ranges }: { text: string; ranges: [number, number][] 
 }
 
 function MailResult({ hit }: { hit: Hit }) {
-  const chunk = hit.location?.id
+  const mail = hit.carrier_mail_id ?? hit.mail_id
+  const chunk = hit.carrier_mail_id == null ? hit.location?.id : undefined
   return <div className="search-hit">
-    <a className="search-hit-link" href={`/mail/${hit.mail_id}${chunk ? `?chunk=${chunk}` : ''}`}>
+    <a className="search-hit-link" href={`/mail/${mail}${chunk ? `?chunk=${chunk}` : ''}`}>
       <MailListContent sender={hit.sender_name || hit.sender_address || '(보낸 사람 없음)'}
         senderTitle={[hit.sender_name, hit.sender_address].filter(Boolean).join(' · ')}
         subject={hit.subject} date={hit.date} hasAttachments={hit.attachments.length > 0}
         preview={<Highlight text={hit.preview.text} ranges={hit.preview.highlights} />} previewTitle={hit.preview.text}
-        details={<>{hit.record_only && <span className="search-badge" title={RECORD_ONLY_HINT}>기록 전용</span>}{hit.attachments.length > 0 && <span>맞은 첨부 · {hit.attachments.join(' · ')}</span>}{hit.location?.stale && <span className="hint">다시 색인 필요</span>}</>}
+        details={<>
+          {hit.restored && <span>인용에서 복원{hit.carrier_mail_id != null && ` · 실어 온 메일 #${hit.carrier_mail_id}`}</span>}
+          {hit.record_only && <span className="search-badge" title={RECORD_ONLY_HINT}>기록 전용</span>}
+          {hit.attachments.length > 0 && <span>맞은 첨부 · {hit.attachments.join(' · ')}</span>}
+          {hit.location?.stale && <span className="hint">다시 색인 필요</span>}
+        </>}
       />
     </a>
   </div>

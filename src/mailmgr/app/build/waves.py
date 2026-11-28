@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Sequence
 from typing import Any
 
+from mailmgr.core.store.quote_links import eligible_since
 from mailmgr.features.attachments.office import office_pending
 from mailmgr.features.attachments.service import extraction_pending
 from mailmgr.features.ingestion.normalize import normalization_pending
@@ -36,9 +37,12 @@ def _scope(mail_ids: Sequence[int] | None = None, cutoff: str | None = None) -> 
     )
     args = (*normalize[1], *triage[1], *(arg for _, values in [*downstream, *cleanup] for arg in values))
     if cutoff is not None:
-        # 가져오기 시작일보다 이른·날짜 없는 메일은 물결에 넣지 않는다(초기 구축 설계 "가져오기 시작일").
-        sql += " AND COALESCE(m.received_at,m.sent_at,'')>=?"
-        args = (*args, cutoff)
+        # 가져오기 시작일을 통과한 실제 메일과 실려 온 복원 메일을 대상으로 삼는다.
+        sql += (
+            " AND ((m.is_restored=0 AND COALESCE(NULLIF(m.received_at,''),m.sent_at)>=?)"
+            " OR (m.is_restored=1 AND m.id IN (" + eligible_since("?") + ")))"
+        )
+        args = (*args, cutoff, cutoff)
     if mail_ids is not None:
         sql += " AND m.id IN (" + ",".join("?" for _ in mail_ids) + ")"
         args = (*args, *mail_ids)

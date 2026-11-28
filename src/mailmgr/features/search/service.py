@@ -74,7 +74,7 @@ def _raw_hash(*parts: Any) -> str:
 def indexing_pending() -> tuple[str, tuple[Any, ...]]:
     predicate, args = unfinished(INDEX, INDEX_TYPES, _raw_hash("pipeline"))
     return (
-        "(" + predicate + ") OR (m.is_restored=0 AND EXISTS"  # noqa: S608
+        "(" + predicate + ") OR (EXISTS"  # noqa: S608
         " (SELECT 1 FROM mail_body b WHERE b.mail_id=m.id)"
         " AND NOT EXISTS (SELECT 1 FROM index_source i WHERE i.owner_kind='mail'"
         " AND i.owner_key=CAST(m.id AS TEXT)))",
@@ -381,6 +381,7 @@ def _mail_input_hash(
         relations,
         files,
         *(("quote", quotes) if quotes else ()),
+        *(("restored",) if row["is_restored"] else ()),
     )
 
 
@@ -389,7 +390,7 @@ def _mail_raw_hash(
     mid: int,
     names: FileNames,
     quotes: tuple[QuoteBlock, ...] | None = None,
-) -> tuple[str | None, list[tuple[str, str, str, str, str, str]]] | None:
+) -> tuple[str, list[tuple[str, str, str, str, str, str]]] | None:
     row = conn.execute(
         "SELECT m.subject, m.is_restored, b.new_body_md, b.signature_md, t.title, mi.summary"
         " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
@@ -400,8 +401,6 @@ def _mail_raw_hash(
     if row is None:
         return None
     file_inputs = [_file_raw_input(conn, kind, key, name, names) for kind, key, name in _files(conn, mid)]
-    if row["is_restored"]:
-        return None, file_inputs
     if quotes is None:
         quotes = tuple(quote_blocks(conn, mid).get(mid, ()))
     relations = [
@@ -457,8 +456,6 @@ def _mail_source(
         keyword_files.append(
             " ".join(dict.fromkeys([name, *default_tokenizer()(name).split(), *value.keywords.split()]))
         )
-    if row["is_restored"]:
-        return None, files
     if quotes is None:
         quotes = tuple(quote_blocks(conn, mid).get(mid, ()))
     body = without_signature(row["new_body_md"], row["signature_md"])
@@ -486,7 +483,7 @@ def _mail_source(
         relations,
         count,
         (row["subject"] or "", keyword_body, " ".join(keyword_files)),
-        short=is_short_reply(plain, bool(refs)),
+        short=not row["is_restored"] and is_short_reply(plain, bool(refs)),
         grams=grams,
         file_grams=file_grams,
         raw_input_hash=_mail_input_hash(mid, row, relations, raw_file_inputs, quotes),
@@ -704,7 +701,7 @@ class IndexJob:
             " JOIN mail_body b ON b.mail_id=m.id"
             " LEFT JOIN thread_member tm ON tm.mail_id=m.id LEFT JOIN thread t ON t.id=tm.thread_id"
             " LEFT JOIN mail_interpretation mi ON mi.mail_id=m.id AND mi.status='done'"
-            f" WHERE m.is_restored=0 AND m.id IN ({marks}) ORDER BY m.id",
+            f" WHERE m.id IN ({marks}) ORDER BY m.id",
             ids,
         )
         for row in rows:
@@ -1071,7 +1068,7 @@ class IndexJob:
     def _changed_quote_mails(
         self, conn: sqlite3.Connection, ids: set[int], quotes_by_mail: dict[int, list[QuoteBlock]]
     ) -> set[int]:
-        """묶음 밖으로 인용의 주인이 바뀌는 경우와 옛 복원 메일 행도 함께 처리한다."""
+        """묶음 밖의 새 복원 메일과 인용 연결이 바뀐 실제 메일을 함께 처리한다."""
         raw_column = _has_raw_input_column(conn)
         hashes = "s.raw_input_hash" if raw_column else "NULL"
         existing = {
@@ -1083,14 +1080,20 @@ class IndexJob:
                 " UNION SELECT CAST(id AS TEXT) FROM mail WHERE is_restored=1)"
             )
         }
-        candidates = (existing.keys() | quotes_by_mail.keys()) - ids
+        restored = {int(row[0]) for row in conn.execute("SELECT id FROM mail WHERE is_restored=1")}
+        candidates = (existing.keys() | quotes_by_mail.keys() | restored) - ids
         if not candidates:
             return set()
         names = _file_names(conn)
         changed = set()
         for mid in candidates:
+            state = self.mail_state(conn, mid)
+            if state not in ELIGIBLE:
+                if mid in existing:
+                    changed.add(mid)
+                continue
             raw = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())))
-            if raw is None or raw[0] is None or existing.get(mid) != raw[0]:
+            if raw is None or existing.get(mid) != raw[0]:
                 changed.add(mid)
         return changed
 
@@ -1177,8 +1180,7 @@ class IndexJob:
             raw_input = _mail_raw_hash(conn, mid, names, tuple(quotes_by_mail.get(mid, ())))
             if raw_input is None:
                 return None
-            if raw_input[0] is not None:
-                result[("mail", key)] = (raw_input[0], str(state))
+            result[("mail", key)] = (raw_input[0], str(state))
             for raw_file in raw_input[1]:
                 kind, file_key, _name, description, content, _part = raw_file
                 owner = (kind, file_key)
