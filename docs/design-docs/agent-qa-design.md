@@ -113,7 +113,7 @@ LangGraph `StateGraph`로 직접 구성한다(체크포인터 없음). 노드는
 
 - 설정 `qa.parallel_subagents`(`settings.yaml`의 `qa`): `auto`(기본)·`off`. 에이전트 설정 화면에 선택 칸을 둔다(구현자 판단으로 추가).
 - `auto`는 단계 `qa_main`·`qa_semantic_search`·`qa_explore`의 연결이 **모두 외부**일 때만 켠다. 턴을 시작할 때 한 번 판정한다(턴 중간에 설정이 바뀌어도 그 턴은 그대로).
-- **로컬 판정**: OpenAI 호환 연결(`EndpointKind.OPENAI`)이고 주소의 호스트가 내 PC(`127.0.0.1`·`localhost`·`::1`, 그 밖의 루프백 주소)면 로컬이다. 포트·연결 이름은 보지 않는다(llama.cpp 서버처럼 Ollama가 아닌 로컬 서버도 GPU를 쓴다). Anthropic·Gemini·CLI(`codex_exec`·`claude_cli`) 연결과 사내 게이트웨이는 외부다. 기존 `is_local_qa_endpoint`(GPU 임대 대상, Ollama 포트만)는 바꾸지 않는다.
+- **로컬 판정**: **Ollama만 로컬이다**(2026-11-29 사용자 결정 "내 로컬 프록시도 외부로 봅니다. 올라마만 로컬로 보기"). GPU 임대 대상을 가리는 기존 `is_local_qa_endpoint`(`app/qa.py`: 내 PC 주소의 `ollama` 연결 또는 11434 포트의 OpenAI 호환 연결)를 그대로 쓴다. 내 PC 주소라도 Ollama가 아닌 연결(외부 API로 넘겨 주는 로컬 프록시 등), Anthropic·Gemini·CLI(`codex_exec`·`claude_cli`) 연결, 사내 게이트웨이는 외부다.
 - 꺼져 있으면 지금과 한 글자도 다르지 않다: 프롬프트·도구 설명·실행 순서·기록 모양이 같다.
 
 #### 실행
