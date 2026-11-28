@@ -19,7 +19,8 @@ from mailmgr.features.qa.ports import Deps, MailRow, PeriodThread, ThreadMember,
 from mailmgr.features.qa.report import row_header
 from mailmgr.features.qa.thread_view import VerifiedCardItem, card_items, day
 
-PEOPLE_LIMIT = 8
+PEOPLE_LIMIT = 5
+PEOPLE_CHARS = 1000  # 사람 찾기 결과 글 한도(표지 제외). 도구 결과 한도 3,000자보다 짧게 둔다
 DIGEST_LIMIT = 8
 DIGEST_CANDIDATES = 60
 DIGEST_MAILS = 3
@@ -126,7 +127,7 @@ def find_people(
 
     # 결과가 넘치면 사람(그 사람의 스레드 줄 포함)을 뒤에서부터 뺀다.
     count = len(blocks)
-    while count and not fits(render(count)):
+    while count and not (len(text := render(count)) <= PEOPLE_CHARS and fits(text)):
         count -= 1
     mail_ids = list(dict.fromkeys(m for evidence in evidences[:count] for m in evidence))
     conditions.update(columns=PEOPLE_COLUMNS, rows=rows[:count])

@@ -404,7 +404,7 @@ def test_find_people_shows_fields_and_threads_not_signatures():
     assert lines[-1] == "도메인: v.example 2명"
     for word in ("서명", "보낸 메일", "통(", "받는 사람·참조"):
         assert word not in text
-    assert deps.read.contact_calls == [("PE팀 팀장", 8)]
+    assert deps.read.contact_calls == [("PE팀 팀장", 5)]  # 기본 5명
     evidence = ledger.get(1)
     assert evidence.kind == "query" and evidence.tool == "find_people"
     assert evidence.mail_ids == (9, 3)
@@ -457,6 +457,29 @@ def test_find_people_length_cut_matches_head_and_ledger():
     assert evidence.count == 1 and evidence.mail_ids == (9, 3)
     assert [row[0] for row in conditions["rows"]] == ["이수연"]
     assert lines[-1] == "도메인: v.example 1명"
+
+
+def test_find_people_result_stays_within_1000_chars():
+    # 사람 찾기 결과는 도구 결과 한도(3,000자)보다 짧은 1,000자 안에서 뒤 사람부터 뺀다.
+    deps = setup()
+    deps.read.contact_records = [
+        ports.ContactRecord(
+            f"person{i}@v.example",
+            f"사람{i}",
+            "볼트모빌리티㈜",
+            "파워트레인개발실 " + "가" * 60,
+            "책임연구원",
+            {"org": i},
+            (100 + i, "제목 " + "나" * 80),
+            (200 + i, "제목 " + "다" * 80),
+        )
+        for i in range(1, 6)
+    ]
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v", limit=5))
+    body = text.split("\n", 1)[1]
+    assert len(body) <= 1000
+    assert body.splitlines()[0] == '조회 조건 [1]: 사람 찾기 "v" · 5명 중 2명'
+    assert "외 3명" in body
 
 
 def test_find_people_description_mentions_threads_and_address_use():
@@ -1270,8 +1293,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "7611936333e4090b9a5bf7264e3c27c55446c07c3e08e8cd4ec8a76b2dd1100f",
-        "048f249c7228da0d059858c4c387ce5cb4e1c6c850547577fec0030e5aa1a074",
+        "6e9367c18fab3ebc3da3efebb4e3d4776260c333f4ef19bacb3d3754d5e32693",
+        "9410a972b5990958f74d44a91eac5785d2284bd4eca639c2e43bf6d17ca7e274",
     ]
 
 

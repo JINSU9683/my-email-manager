@@ -241,7 +241,7 @@ MAIN_TOOLS = (
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 15,
-                "default": 8,
+                "default": 5,
                 "description": "보일 사람 수",
             },
         },
