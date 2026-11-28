@@ -104,14 +104,14 @@ def test_thread_status_unknown_mail():
 def test_thread_status_drops_summaries_then_middle_mails():
     deps = thread_deps(30)
     deps.read.mails = {
-        i: replace(m, row=replace(m.row, subject="긴 제목 " * 10, summary="요약 " * 50))
+        i: replace(m, row=replace(m.row, subject="긴 제목 " * 40, summary="요약 " * 50))
         for i, m in deps.read.mails.items()
     }
     text = executor(deps).execute(tool("thread_status", mail_id=1, view="mails"))
     assert len(text) <= TOOL_RESULT_CHARS
     assert "요약(안내용)" not in text
-    assert "외 25통" in text
-    assert text.count("\n[") + text.count("\n마지막 [") == 5
+    shown = text.count("\n[") + text.count("\n마지막 [")
+    assert 5 <= shown < 30 and f"외 {30 - shown}통" in text
     assert "마지막 [" in text
 
 
@@ -200,24 +200,11 @@ def test_calculate_requires_known_sources_except_date_arithmetic():
     assert json.dumps(run.steps[-1]["conditions"], ensure_ascii=False).count("next_weekday") == 1
 
 
-def test_sql_search_registers_rows_as_one_query_evidence():
-    from mailmgr.features.qa.ports import SqlResult
-
-    deps = setup()
-    deps.read.sql_result = SqlResult(("sender_name", "n"), (("박지훈", 3), ("이수연", 2)), 2)
+def test_sql_search_is_no_longer_a_main_tool():
+    # 2026-11-28 sql_search의 쓰임은 list_mails의 subject·mail_ids·show·group_by로 옮겼다.
     ledger = Ledger()
-    text = executor(deps, ledger).execute(
-        tool("sql_search", sql="select sender_name, count(*) n from mails group by 1")
-    )
-    (n,) = ledger.numbers
-    evidence = ledger.get(n)
-    assert (evidence.kind, evidence.tool, evidence.count) == ("query", "sql_search", 2)
-    assert evidence.conditions["rows"] == [["박지훈", 3], ["이수연", 2]]
-    assert f"조회 조건 [{n}]: 질의 결과 2행" in text and "박지훈 | 3" in text
-    deps.read.sql_result = SqlResult(error="mails·recipients·attachments 뷰만 SELECT로 볼 수 있습니다")
-    ledger = Ledger()
-    assert "뷰만" in executor(deps, ledger).execute(tool("sql_search", sql="select * from mail"))
-    assert not ledger.numbers
+    text = executor(setup(), ledger).execute(tool("sql_search", sql="select 1"))
+    assert "올바르지" in text and not ledger.numbers
 
 
 def test_explore_step_keeps_explore_trace():

@@ -12,7 +12,14 @@ import pytest
 from mailmgr.app.qa_read import QaReader
 from mailmgr.core.config.profile import Profile, save_profile
 from mailmgr.core.store import Store
-from mailmgr.features.qa.ports import AttachmentMatches, Identity, MailQuery, QaReadPort
+from mailmgr.features.qa.ports import (
+    AttachmentMatches,
+    Identity,
+    MailDetails,
+    MailGroup,
+    MailQuery,
+    QaReadPort,
+)
 
 from .conftest import add_file, add_mail
 
@@ -182,13 +189,21 @@ def test_dci_narrows_paths_before_reading_db_text(qa_store: Store, monkeypatch: 
         (MailQuery(), {1, 2, 3}),
         (MailQuery(date_from="2026-11-10", date_to="2026-11-10"), {1, 3}),
         (MailQuery(sender="ALICE"), {1}),
-        (MailQuery(participant="partner"), {2}),
+        (MailQuery(recipient="partner"), {2}),
+        # 받는 사람(To)과 참조를 본다. 보낸 사람(alice)은 맞지 않는다.
+        (MailQuery(recipient="alice"), set()),
+        (MailQuery(recipient="ME@X"), {1, 2, 3}),
+        (MailQuery(cc="partner"), set()),
+        (MailQuery(cc="ME@X"), {2}),
         (MailQuery(folders=("2",)), {2}),
         (MailQuery(has_attachment=True), {1}),
         (MailQuery(has_attachment=False), {2, 3}),
         (MailQuery(state="record_only"), {3}),
-        (MailQuery(to_me="to"), {1, 3}),
-        (MailQuery(to_me="cc"), {2}),
+        (MailQuery(recipient="me"), {1, 2, 3}),
+        (MailQuery(to="me"), {1, 3}),
+        (MailQuery(to="!me"), {2}),
+        (MailQuery(to="partner"), {2}),
+        (MailQuery(cc="me"), {2}),
     ],
 )
 def test_count_and_list_agree_for_each_filter(qa_store: Store, query: MailQuery, expected: set[int]) -> None:
@@ -210,6 +225,203 @@ def test_count_and_list_agree_for_each_filter(qa_store: Store, query: MailQuery,
     rows = port.list_mails(query)
     assert {r.mail_id for r in rows} == expected
     assert port.count_mails(query) == len(rows)
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        (MailQuery(sender="me"), {1}),
+        # recipient=me는 받은 메일 전부(내가 보내지 않은 메일), recipient=!me는 내가 보낸 메일이다.
+        (MailQuery(recipient="ME"), {2, 3, 4, 5}),
+        (MailQuery(recipient="!me"), {1}),
+        (MailQuery(domains=("y.com",)), {1, 2}),
+        (MailQuery(domains=("y.com",), sender="me"), {1}),
+        (MailQuery(domains=("y.com",), recipient="me"), {2}),
+        (MailQuery(domains=("Z.COM", "w.com")), {3, 4, 5}),
+        (MailQuery(domains=("dl.x",), recipient="me"), set()),
+        # to는 받는 사람(To) 칸만 본다. me는 내 주소, !는 그 사람이 To에 있는 메일을 뺀다.
+        (MailQuery(to="me"), {2, 4}),
+        (MailQuery(to="!me"), {1, 3, 5}),
+        (MailQuery(to="@dl.x"), {3, 5}),
+        (MailQuery(to="!@dl.x", recipient="me"), {2, 4}),
+        (MailQuery(cc="me"), {3}),
+        # 참조로만 받음, 나를 직접 넣지 않은 받은 메일(배포 목록)
+        (MailQuery(cc="me", to="!me"), {3}),
+        (MailQuery(recipient="me", to="!me", cc="!me"), {5}),
+        # 다른 사람은 받는 사람·참조 어디든 맞고, 제외는 "어디에도 그런 사람이 없음"이다.
+        (MailQuery(recipient="other"), {4}),
+        (MailQuery(recipient="!other"), {1, 2, 3, 5}),
+        (MailQuery(recipient="!@dl.x"), {1, 2, 4}),
+        (MailQuery(sender="!carol"), {1, 2, 5}),
+        (MailQuery(sender="me", recipient="partner"), {1}),
+    ],
+)
+def test_people_me_and_domain_filters(qa_store: Store, query: MailQuery, expected: set[int]) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, sender="me@x", to=("partner@y.com",))
+    add_mail(conn, 2, sender="bob@y.com", to=("me@x",))
+    add_mail(conn, 3, sender="carol@z.com", to=("all@dl.x",), cc=("me@x",))
+    add_mail(conn, 4, sender="carol@z.com", to=("me@x",), cc=("other@x",))
+    add_mail(conn, 5, sender="dave@z.com", to=("all@dl.x",))
+    port = reader(qa_store)
+    assert {r.mail_id for r in port.list_mails(query)} == expected
+    assert port.count_mails(query) == len(expected)
+    # 메일함 화면에 없는 조건은 링크를 만들지 않는다.
+    link = port.mailbox_filter(query)
+    if query == MailQuery(to="me"):
+        assert link == {"recipient": "to_me"}
+    elif query == MailQuery(cc="me"):
+        assert link == {"recipient": "cc_me"}
+    else:
+        assert link is None
+
+
+def test_subject_words_and_mail_ids_filters(qa_store: Store) -> None:
+    conn = qa_store.writer
+    for mid, subject in ((1, "FW: 납품 일정"), (2, "반송: 회의 안내"), (3, "주간 보고"), (4, "fw: 숨김")):
+        add_mail(conn, mid, state="excluded" if mid == 4 else "indexed")
+        conn.execute("UPDATE mail SET subject=? WHERE id=?", (subject, mid))
+    port = reader(qa_store)
+    for query, expected in (
+        (MailQuery(subject=("fw", "반송")), {1, 2}),
+        (MailQuery(subject=("주간",), mail_ids=(1, 3)), {3}),
+        (MailQuery(mail_ids=(1, 3, 4)), {1, 3}),
+    ):
+        assert {r.mail_id for r in port.list_mails(query)} == expected
+        assert port.count_mails(query) == len(expected)
+        # 메일함 화면에 없는 조건은 링크를 만들지 않는다.
+        assert port.mailbox_filter(query) is None
+
+
+def test_mail_details_show_recipients_and_attachments_except_inline_images(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, to=("a@x", "b@y"), cc=("me@x",))
+    add_mail(conn, 2, state="excluded")
+    attach = (
+        "INSERT INTO attachment(mail_id,ordinal,filename,blob_hash,method,is_inline)"
+        " VALUES (?,?,?,?,'file',?)"
+    )
+    conn.execute(attach, (1, 0, "일정.xlsx", "a" * 64, 0))
+    conn.execute(attach, (1, 1, "image001.png", "b" * 64, 1))
+    conn.execute(attach, (2, 0, "숨김.pdf", "c" * 64, 0))
+    details = reader(qa_store).mail_details([1, 2, 3])
+    assert details == {
+        1: MailDetails(
+            to=(("받는 사람 0", "a@x"), ("받는 사람 1", "b@y")),
+            cc=(("받는 사람 2", "me@x"),),
+            attachments=("일정.xlsx",),
+        )
+    }
+
+
+def test_group_mails_counts_by_sender_domain_and_local_date(qa_store: Store) -> None:
+    conn = qa_store.writer
+    noon = datetime.combine(datetime(2026, 11, 10).date(), time(12)).astimezone(UTC).isoformat()
+    later = datetime.combine(datetime(2026, 11, 11).date(), time(12)).astimezone(UTC).isoformat()
+    add_mail(conn, 1, sender="Kim@A.example", date=noon)
+    add_mail(conn, 2, sender="kim@a.example", date=noon)
+    add_mail(conn, 3, sender="lee@b.example", date=later)
+    add_mail(conn, 4, sender="lee@b.example", date=later, state="excluded")
+    conn.execute("UPDATE mail SET sender_name='김철수' WHERE id IN (1,2)")
+    port = reader(qa_store)
+    assert port.group_mails(MailQuery(), "sender") == [
+        MailGroup("kim@a.example", 2, "김철수"),
+        MailGroup("lee@b.example", 1, "보낸 사람"),
+    ]
+    assert port.group_mails(MailQuery(), "sender_domain") == [
+        MailGroup("a.example", 2),
+        MailGroup("b.example", 1),
+    ]
+    assert port.group_mails(MailQuery(date_from="2026-11-11"), "date") == [MailGroup("2026-11-11", 1)]
+    assert port.group_mails(MailQuery(), "date") == [MailGroup("2026-11-10", 2), MailGroup("2026-11-11", 1)]
+
+
+def test_people_finds_senders_by_signature_and_recipients_by_name(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, sender="bang@v.example", to=("me@x",), date="2026-08-01T00:00:00Z")
+    add_mail(conn, 2, sender="bang@v.example", to=("me@x",), date="2026-09-01T00:00:00Z")
+    add_mail(conn, 3, sender="bang@v.example", state="excluded", date="2026-09-03T00:00:00Z")
+    add_mail(conn, 4, sender="me@x", to=("kim@hanbit.example",), date="2026-09-02T00:00:00Z")
+    for mid, signature in (
+        (1, "방성호 드림\n시험팀 선임"),
+        (2, "방성호 드림\n시험팀 책임"),
+        (3, "숨김 서명"),
+    ):
+        conn.execute("UPDATE mail_body SET signature_md=? WHERE mail_id=?", (signature, mid))
+    conn.execute("UPDATE mail SET sender_name='방성호' WHERE sender_address='bang@v.example'")
+    conn.execute("UPDATE recipient SET name='김한빛' WHERE address='kim@hanbit.example'")
+    port = reader(qa_store)
+
+    [bang] = port.people(["책임"])
+    assert (bang.address, bang.names, bang.sent) == ("bang@v.example", ("방성호",), 2)
+    assert [(s[0], s[2]) for s in bang.signatures] == [
+        ("방성호 드림\n시험팀 책임", 2),
+        ("방성호 드림\n시험팀 선임", 1),
+    ]
+    assert (bang.first, bang.last) == ("2026-08-01T00:00:00Z", "2026-09-01T00:00:00Z")
+    [kim] = port.people(["한빛"])
+    assert (kim.address, kim.sent, kim.received) == ("kim@hanbit.example", 0, 1)
+    assert not port.people(["숨김"])
+    assert [p.address for p in port.people([], addresses=["ME@x"])] == ["me@x"]
+
+
+def test_period_threads_groups_mails_in_period_and_skips_record_only_threads(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=1, date="2026-09-02T03:00:00Z")
+    add_mail(conn, 2, thread=1, state="record_only", to=("other@x",), date="2026-09-01T03:00:00Z")
+    add_mail(conn, 3, thread=2, state="record_only", date="2026-09-02T03:00:00Z")
+    add_mail(conn, 4, cc=("me@x",), to=("all@x",), date="2026-09-03T03:00:00Z")
+    add_mail(conn, 5, thread=1, date="2026-08-01T03:00:00Z")
+    port = reader(qa_store)
+
+    result = port.period_threads("2026-09-01", "2026-09-03")
+    assert (result.total, result.record_only) == (2, 1)
+    first, second = result.threads
+    assert (first.thread_id, first.mail_ids, first.indexed, first.to_me) == (1, (2, 1), 1, 1)
+    assert (second.thread_id, second.mail_ids, second.indexed, second.to_me) == (None, (4,), 1, 0)
+    assert second.last_date == "2026-09-03T03:00:00Z"
+    with_noise = port.period_threads("2026-09-01", "2026-09-03", include_record_only=True)
+    assert (with_noise.total, with_noise.record_only) == (3, 0)
+    assert len(port.period_threads("2026-09-01", "2026-09-03", candidates=1).threads) == 1
+
+
+def test_period_threads_keywords_keep_threads_with_a_matching_mail_in_period(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=1, body="EG250 냉각 채널 대책", date="2026-09-01T03:00:00Z")
+    add_mail(conn, 2, thread=1, body="확인했습니다", date="2026-09-02T03:00:00Z")
+    add_mail(conn, 3, thread=2, body="다른 이야기", date="2026-09-02T03:00:00Z")
+    add_mail(conn, 4, thread=3, body="EG250 언급", date="2026-08-01T03:00:00Z")
+    add_mail(conn, 5, thread=3, body="기간 안 다른 말", date="2026-09-02T03:00:00Z")
+    port = reader(qa_store)
+
+    result = port.period_threads("2026-09-01", "2026-09-03", keywords=("eg250", "없는말"))
+    assert [t.thread_id for t in result.threads] == [1]
+    assert result.threads[0].mail_ids == (1, 2)  # 스레드의 기간 안 메일은 모두 센다
+    assert (result.total, result.keyword_hits) == (1, 1)
+    # 맞는 스레드가 없으면 거르지 않고 0을 알린다.
+    fallback = port.period_threads("2026-09-01", "2026-09-03", keywords=("없는말",))
+    assert (fallback.total, fallback.keyword_hits) == (3, 0)
+    assert port.period_threads("2026-09-01", "2026-09-03").keyword_hits is None
+
+
+def test_mention_domains_count_outside_senders_of_mails_naming_the_org(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, sender="lee@hanbit.example", body="한빛모터텍 출하 일정 안내")
+    add_mail(conn, 2, sender="choi@hanbit.example", body="한빛모터텍 영업기술팀입니다")
+    add_mail(conn, 3, sender="kim@v.example", body="한빛모터텍 건 공유", to=("lee@hanbit.example",))
+    add_mail(conn, 4, sender="me@x", body="한빛모터텍에 회신", to=("lee@hanbit.example",))
+    add_mail(conn, 5, sender="other@z.example", body="관련 없음")
+    port = reader(qa_store)
+    assert port.mention_domains(["한빛모터텍"], exclude=("v.example", "x")) == [("hanbit.example", 4)]
+    assert port.mention_domains(["없는기관"], exclude=()) == []
+
+
+def test_list_offset_pages_through_the_same_order(qa_store: Store) -> None:
+    for mid in range(1, 11):
+        add_mail(qa_store.writer, mid, date=f"2026-11-{mid:02d}T00:00:00Z")
+    port = reader(qa_store)
+    assert [r.mail_id for r in port.list_mails(MailQuery(), limit=3, offset=3)] == [7, 6, 5]
+    assert [r.mail_id for r in port.list_mails(MailQuery(), newest_first=False, limit=3, offset=8)] == [9, 10]
 
 
 def test_list_order_and_limit_cap_50(qa_store: Store) -> None:
@@ -448,17 +660,27 @@ def test_identity_empty_without_profile_and_sent_folder(qa_store: Store) -> None
 
 
 def test_mailbox_filter_maps_query_to_mailbox_params(qa_store: Store) -> None:
-    query = MailQuery("2026-01-01", "2026-11-14", "김", "홍", ("2", "3"), True, "indexed", "cc")
+    query = MailQuery(
+        date_from="2026-01-01",
+        date_to="2026-11-14",
+        sender="김",
+        folders=("2", "3"),
+        has_attachment=True,
+        state="indexed",
+        cc="me",
+    )
     assert reader(qa_store).mailbox_filter(query) == {
         "from": "2026-01-01",
         "to": "2026-11-14",
         "sender": "김",
-        "participant": "홍",
         "folder": ["2", "3"],
         "has_attachment": True,
         "state": "indexed",
         "recipient": "cc_me",
     }
+    # 메일함 화면에는 받는 사람 이름·주소 필터와 제외가 없다.
+    for query in (MailQuery(recipient="홍"), MailQuery(sender="!김"), MailQuery(recipient="me", cc="me")):
+        assert reader(qa_store).mailbox_filter(query) is None
 
 
 def test_without_attachments_cannot_map_to_mailbox(qa_store: Store) -> None:

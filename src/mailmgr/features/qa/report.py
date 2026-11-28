@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from mailmgr.core.markdown.excerpt import compact_excerpt, matched_excerpt
@@ -32,6 +33,53 @@ def row_header(row: MailRow) -> dict[str, object]:
         sender_address=(row.sender_address or "")[:254],
         date=row.date,
     )
+
+
+def local_time(value: str | None) -> str | None:
+    """시간대가 있는 ISO 시각을 PC 현지 `YYYY-MM-DD HH:MM`으로. 그 밖의 값은 그대로 둔다.
+
+    질문의 "어제·이번 주"와 메일 파일의 시각이 현지 시각이라, 모델이 읽는 글도 현지 시각으로 맞춘다.
+    """
+    if not value or "T" not in value:
+        return value
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if moment.tzinfo is None:
+        return value
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def localize_dates(value: Any) -> Any:
+    """모델에 보낼 값 안의 `date` 칸을 현지 시각으로 바꾼 복사본. 장부·화면 값은 바꾸지 않는다."""
+    if isinstance(value, dict):
+        return {
+            key: local_time(item) if key == "date" and isinstance(item, str) else localize_dates(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [localize_dates(item) for item in value]
+    return value
+
+
+_LINE_EXTRAS = (("to", "받는 사람"), ("cc", "참조"), ("attachments", "첨부"))
+
+
+def mail_line(header: dict[str, object]) -> str:
+    """모델에 보이는 메일 한 줄: `#번호 날짜 보낸 사람 | 제목 | 받는 사람: … | 참조: … | 첨부: …`.
+
+    JSON 키 이름을 빼 목록 한 쪽에 더 많은 줄이 들게 한다. 근거 장부의 머리글은 사전 그대로다.
+    """
+    sender = _person(str(header.get("sender_name") or ""), str(header.get("sender_address") or ""))
+    date = local_time(str(header.get("date") or "")) or ""
+    parts = [f"#{header.get('mail_id')} {date} {sender or '(보낸 사람 없음)'}"]
+    parts.append(str(header.get("subject") or "(제목 없음)"))
+    for key, label in _LINE_EXTRAS:
+        values = header.get(key)
+        if isinstance(values, list | tuple) and values:
+            parts.append(f"{label}: {', '.join(str(v) for v in values)}")
+    return " | ".join(parts)
 
 
 def header_line(text: str | None, limit: int = 300) -> str:

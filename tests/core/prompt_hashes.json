@@ -11,7 +11,7 @@
   "qa_coverage.md": "fc9d90d34b58681cbc952ca2f1e44cfb72e8849288411ed335736e8e4da8f585",
   "qa_semantic_search.md": "813bd6ec44d1d5a83a1310e330f6fbc60243826b06be4a9e122700fd593b76da",
   "qa_inquiry.md": "55ca7c1fe6d8b8de867721fdc52391032fb2efcbaf3dc4c80df0ce1f9460cc87",
-  "qa_main.md": "381f374c625e8f0818f5c080f350601762287f84a5ff4cf28bdc91a472a6303a",
+  "qa_main.md": "91bd45b98d3537ee9d3d381f3d9bacfef2d9c49e578fa64acafdccff72861276",
   "qa_main.direct.md": "2d600709b03dcf5704925833e5a8691788da75a0daef516f276ebd3d1bd603d6",
   "qa_explore.md": "d2ee528a55b7ba08b7fb60924d45810061dbfdbbcef7efafcfe0ade9dfb6711c",
   "qa_verify.md": "73dcf660e02c5b615974b7811c5a8f6378af2ce178e0e1ce4f2de5cf300e271e",
@@ -22,5 +22,6 @@
   "thread_card.md": "52464f83001ab51f2da19e29a329453e1fe93d645eedb8e66c531ed685a3e079",
   "thread_card.retry.md": "9789c92cb810d2a89654026cfa91397c859f0546f223e9dec2123a7a5aa5b112",
   "thread_card_detail.md": "6dd546a831f287b3d97da4b7c77267b3acab9068595c0af08671daf9bc57c57c",
-  "qa_explore.retry.md": "9e92824049b8f337108a608919933ede2df3f0d9eb4a71618acf778df021c670"
+  "qa_explore.retry.md": "9e92824049b8f337108a608919933ede2df3f0d9eb4a71618acf778df021c670",
+  "qa_digest_rank.md": "56e5725a9506ba497f2f9f1ff41aca04bb64673fd7418d7897fde65187318b66"
 }

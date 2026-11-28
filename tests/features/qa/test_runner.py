@@ -129,7 +129,7 @@ def test_errors_map_to_code_without_message(qa_store, caplog, error, code):
 
 def test_source_gone_fails_turn(qa_store):
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -155,11 +155,12 @@ def test_summary_saved_with_final_answer(qa_store):
         qa_store_module.finish_turn(qa_store.writer, tid, Answer("이전 답변 " * 160, (), (), "answered", 0))
     deps = setup(
         LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
-        tool("count_mails"),
+        # 묶어 세기는 메일 줄을 근거에 남기지 않아 시험 저장소에 메일이 없어도 된다.
+        tool("list_mails", group_by="date"),
         tool("submit_answer", answer="", not_found=[]),
-        tool("count_mails"),
+        tool("list_mails", group_by="date"),
         tool("submit_answer", answer="", not_found=[]),
-        input_chars=15000,  # 메인 도구 설명이 grep·sql_search로 약 1,700자 늘었다
+        input_chars=16700,  # 메인 도구 설명이 거르기 도구·period·to_me로 늘었다(약 8,650자)
     )
     runner = make_runner(qa_store, deps)
     _, tid = runner.start(cid, "이어 질문")

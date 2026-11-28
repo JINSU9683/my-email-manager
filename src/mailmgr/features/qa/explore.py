@@ -16,7 +16,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.vshell import COMMAND_CHARS, Output
 from mailmgr.features.qa.ports import AttachmentMatches, Candidate, Deps, EvidenceResult, MailRow
-from mailmgr.features.qa.report import ReportQuotes, report_feedback, source_prefix
+from mailmgr.features.qa.report import ReportQuotes, localize_dates, report_feedback, source_prefix
 from mailmgr.features.qa.report import row_header as row_header
 from mailmgr.features.qa.shell_run import (
     DATA_BANNER as DATA_BANNER,
@@ -852,7 +852,7 @@ def explore(
             trace["tools"].append(entry)
             payload = {key: value for key, value in payload.items() if key != "commands"}
             check_cancel()
-            output = DATA_BANNER + "\n" + json.dumps(payload, ensure_ascii=False)
+            output = DATA_BANNER + "\n" + json.dumps(localize_dates(payload), ensure_ascii=False)
             messages.append(ToolMessage(output, tool_call_id=call.id, name=call.name))
             if events is not None:
                 events.append(

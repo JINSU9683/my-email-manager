@@ -63,6 +63,7 @@ from mailmgr.features.qa.domain.okf import (
     safe_okf_path,
     thread_path,
 )
+from mailmgr.features.qa.domain.person_filter import PersonFilter, parse_person
 from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
 from mailmgr.features.qa.ports import (
@@ -75,9 +76,14 @@ from mailmgr.features.qa.ports import (
     GrepResult,
     GrepTarget,
     Identity,
+    MailDetails,
+    MailGroup,
     MailQuery,
     MailRow,
     MailText,
+    PeriodThread,
+    PeriodThreads,
+    PersonRecord,
     RelatedThread,
     SqlResult,
     ThreadCard,
@@ -88,7 +94,7 @@ from mailmgr.features.qa.ports import (
 from mailmgr.features.search.domain.filenames import filename_key
 from mailmgr.features.search.quotes import QUOTE_LABEL, quote_blocks, quote_text
 from mailmgr.features.triage.domain.rules import is_noreply
-from mailmgr.features.triage.mailbox import mailbox_states, owner_filter, owner_identity
+from mailmgr.features.triage.mailbox import mailbox_states, owner_identity
 
 # 모든 대상 메일에서 찾을 때 파이썬으로 다시 비교하는 최신 메일 수
 GREP_MAILS = 200
@@ -147,6 +153,75 @@ def _sql_value(value: object) -> object:
     return "<binary>" if isinstance(value, bytes | memoryview) else value
 
 
+def _person_match(name: str, address: str, person: PersonFilter, owners: list[str]) -> tuple[str, list[Any]]:
+    """이름·주소에 글자가 들었거나(me면 내 주소 중 하나와 같은) 조건. 내 주소를 모르면 me는 거짓이다."""
+    if person.me:
+        if not owners:
+            return "0", []
+        return f"lower(COALESCE({address},'')) IN ({','.join('?' for _ in owners)})", list(owners)
+    return (
+        f"(instr(lower(COALESCE({name},'')),?)>0 OR instr(lower(COALESCE({address},'')),?)>0)",
+        [person.text, person.text],
+    )
+
+
+def _sender_clause(person: PersonFilter | None, owners: list[str]) -> tuple[str, list[Any]]:
+    if person is None:
+        return "", []
+    clause, values = _person_match("m.sender_name", "m.sender_address", person, owners)
+    return (f"NOT {clause}" if person.negate else clause), values
+
+
+def _recipient_clause(
+    kinds: tuple[str, ...], person: PersonFilter | None, owners: list[str]
+) -> tuple[str, list[Any]]:
+    """kinds(받는 사람 to·참조 cc) 칸의 사람 중 하나라도 맞음. 제외(!)는 그 칸에 그런 사람이 아무도 없음."""
+    if person is None:
+        return "", []
+    match, values = _person_match("r.name", "r.address", person, owners)
+    marks = ",".join("?" for _ in kinds)
+    clause = f"EXISTS(SELECT 1 FROM recipient r WHERE r.mail_id=m.id AND r.kind IN ({marks}) AND {match})"  # noqa: S608
+    return (f"NOT {clause}" if person.negate else clause), [*kinds, *values]
+
+
+def _received_clause(person: PersonFilter | None, owners: list[str]) -> tuple[str, list[Any]]:
+    """recipient 조건. me는 받은 메일 전부(내가 보내지 않은 메일)이고 그 밖에는 받는 사람·참조의 사람이다.
+
+    배포 목록·숨은 참조로 받은 메일에는 내 주소가 없으므로 me는 받는 사람 칸이 아니라 보낸 사람으로 판정한다.
+    """
+    if person is None or not person.me:
+        return _recipient_clause(("to", "cc"), person, owners)
+    sent, values = _person_match("m.sender_name", "m.sender_address", person, owners)
+    return (sent if person.negate else f"NOT {sent}"), values
+
+
+def _domain_clause(
+    domains: Sequence[str], sender: PersonFilter | None, recipient: PersonFilter | None
+) -> tuple[str, list[Any]]:
+    """보낸 메일(sender=me)은 받는 사람·참조 도메인, 받은 메일(recipient=me)은 보낸 사람 도메인.
+
+    그 밖에는 둘 중 하나가 맞으면 된다.
+    """
+    if not domains:
+        return "", []
+    values = [d.strip().lstrip("@").lower() for d in domains]
+    marks = ",".join("?" for _ in values)
+    by_sender = f"lower(substr(m.sender_address,instr(m.sender_address,'@')+1)) IN ({marks})"
+    by_recipient = (
+        "EXISTS(SELECT 1 FROM recipient r WHERE r.mail_id=m.id AND r.kind IN ('to','cc')"  # noqa: S608
+        f" AND lower(substr(r.address,instr(r.address,'@')+1)) IN ({marks}))"
+    )
+
+    def is_me(person: PersonFilter | None, *, negate: bool) -> bool:
+        return person is not None and person.me and person.negate == negate
+
+    sent = is_me(sender, negate=False) or is_me(recipient, negate=True)
+    received = is_me(recipient, negate=False) or is_me(sender, negate=True)
+    if sent != received:
+        return (by_recipient, values) if sent else (by_sender, values)
+    return f"({by_sender} OR {by_recipient})", [*values, *values]
+
+
 class QaReader:
     """요청 스레드가 소유한 연결을 쓰고, OKF 문서 머리는 요청 사이에서 공유한다."""
 
@@ -183,8 +258,8 @@ class QaReader:
             folders=tuple(int(folder) for folder in query.folders),
             start=_boundary(query.date_from),
             end=_boundary(query.date_to, end=True),
-            sender=query.sender or "",
-            participant=query.participant or "",
+            sender="",
+            participant="",
             has_attachment=query.has_attachment is True,
             q="",
         )
@@ -193,10 +268,29 @@ class QaReader:
         if query.state is not None:
             where += " AND m.state=?"
             args.append(query.state)
-        if query.to_me is not None:
-            clause, values = owner_filter(self.conn, query.to_me, self.config)
-            where += " AND " + clause
-            args.extend(values)
+        sender, recipient, cc, to = (
+            parse_person(v) for v in (query.sender, query.recipient, query.cc, query.to)
+        )
+        if any(p and p.me for p in (sender, recipient, cc, to)):
+            owners = [a.lower() for a in self.identity().addresses]
+        else:
+            owners = []
+        for clause, values in (
+            _sender_clause(sender, owners),
+            _received_clause(recipient, owners),
+            _recipient_clause(("cc",), cc, owners),
+            _recipient_clause(("to",), to, owners),
+            _domain_clause(query.domains, sender, recipient),
+        ):
+            if clause:
+                where += " AND " + clause
+                args.extend(values)
+        if words := [w.lower() for w in query.subject if w]:
+            where += " AND (" + " OR ".join("instr(lower(COALESCE(m.subject,'')),?)>0" for _ in words) + ")"
+            args.extend(words)
+        if query.mail_ids:
+            where += " AND m.id IN (" + ",".join("?" for _ in query.mail_ids) + ")"
+            args.extend(query.mail_ids)
         return where, args
 
     def _row(self, row: sqlite3.Row) -> MailRow:
@@ -227,13 +321,70 @@ class QaReader:
             ).fetchone()[0]
         )
 
-    def list_mails(self, query: MailQuery, *, newest_first: bool = True, limit: int = 20) -> list[MailRow]:
+    def list_mails(
+        self, query: MailQuery, *, newest_first: bool = True, limit: int = 20, offset: int = 0
+    ) -> list[MailRow]:
         where, args = self._where(query)
         order = "DESC" if newest_first else "ASC"
-        args.append(max(0, min(limit, 50)))
+        args.extend((max(0, min(limit, 50)), max(0, offset)))
         return [
-            self._row(r) for r in self._select(where, args, f" ORDER BY m.time {order},m.id {order} LIMIT ?")
+            self._row(r)
+            for r in self._select(where, args, f" ORDER BY m.time {order},m.id {order} LIMIT ? OFFSET ?")
         ]
+
+    def mail_details(self, mail_ids: Sequence[int]) -> dict[int, MailDetails]:
+        result: dict[int, MailDetails] = {}
+        for mid in dict.fromkeys(mail_ids):
+            if not self._select("m.id=?", (mid,)):
+                continue
+            people = self.conn.execute(
+                "SELECT kind,name,address FROM recipient"
+                " WHERE mail_id=? AND kind IN ('to','cc') ORDER BY seq",
+                (mid,),
+            ).fetchall()
+            files = self.conn.execute(
+                "SELECT filename FROM attachment WHERE mail_id=? AND NOT is_inline AND filename IS NOT NULL"
+                " ORDER BY ordinal",
+                (mid,),
+            ).fetchall()
+            result[mid] = MailDetails(
+                to=tuple((r["name"], r["address"]) for r in people if r["kind"] == "to"),
+                cc=tuple((r["name"], r["address"]) for r in people if r["kind"] == "cc"),
+                attachments=tuple(r["filename"] for r in files),
+            )
+        return result
+
+    def group_mails(self, query: MailQuery, by: str) -> list[MailGroup]:
+        where, args = self._where(query)
+        key = {
+            "sender": "lower(COALESCE(m.sender_address,''))",
+            "sender_domain": "lower(substr(m.sender_address,instr(m.sender_address,'@')+1))",
+            "date": "date(m.time,'localtime')",
+        }[by]
+        if by != "sender":
+            order = "key" if by == "date" else "n DESC,key"
+            rows = self.conn.execute(
+                self.cte + f"SELECT {key} AS key,COUNT(*) AS n FROM target m"  # noqa: S608 - 고정 SQL, 값 바인딩
+                f" WHERE {where} GROUP BY key ORDER BY {order}",
+                args,
+            ).fetchall()
+            return [MailGroup(r["key"] or "", int(r["n"])) for r in rows]
+        # 보낸 사람별이면 그 주소로 가장 많이 쓴 이름을 함께 보인다.
+        rows = self.conn.execute(
+            self.cte + f"SELECT {key} AS key,m.sender_name AS name,COUNT(*) AS n FROM target m"  # noqa: S608
+            f" WHERE {where} GROUP BY key,m.sender_name",
+            args,
+        ).fetchall()
+        counts: dict[str, int] = {}
+        names: dict[str, tuple[int, str]] = {}
+        for r in rows:
+            address, n = r["key"] or "", int(r["n"])
+            counts[address] = counts.get(address, 0) + n
+            best = names.get(address)
+            if r["name"] and (best is None or (-n, r["name"]) < (-best[0], best[1])):
+                names[address] = (n, r["name"])
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return [MailGroup(a, n, names[a][1] if a in names else None) for a, n in ordered]
 
     def rows(self, mail_ids: Sequence[int]) -> list[MailRow]:
         # 가변 길이 IN을 만들지 않아 SQLite 변수 개수 한도와 입력 중복에 영향받지 않는다.
@@ -351,6 +502,163 @@ class QaReader:
             if filename_key(name) in wanted
         }
         return matches, hashes
+
+    def period_threads(
+        self,
+        date_from: str,
+        date_to: str,
+        *,
+        include_record_only: bool = False,
+        candidates: int = 40,
+        keywords: Sequence[str] = (),
+    ) -> PeriodThreads:
+        """기간 안 메일을 스레드로 묶는다. 스레드가 없는 메일은 혼자 한 묶음이다.
+
+        keywords가 있으면 기간 안 메일의 제목·새 본문에 하나라도 든 스레드만 남긴다. 맞는 스레드가
+        없으면 거르지 않고 keyword_hits=0으로 알린다.
+        """
+        where, args = self._where(MailQuery(date_from=date_from, date_to=date_to))
+        owners = [a.lower() for a in self.identity().addresses] or [""]
+        marks = ",".join("?" for _ in owners)
+        keys = [k.casefold() for k in keywords if k.strip()][:8]
+        hit = " OR ".join(
+            "instr(lower(COALESCE(m.subject,'')),?)>0 OR instr(lower(COALESCE(b.new_body_md,'')),?)>0"
+            for _ in keys
+        )
+        # 자리표시와 고정 글만 이어 붙이고 값은 바인딩한다.
+        to_me = (
+            "EXISTS(SELECT 1 FROM recipient r WHERE r.mail_id=m.id AND r.kind='to' AND lower(r.address) IN ("
+        )
+        head = "SELECT m.id,m.thread_id,m.time,m.state," + to_me + marks + ")) AS to_me,"
+        head += "(" + (hit or "0") + ") AS hit FROM target m LEFT JOIN mail_body b ON b.mail_id=m.id WHERE "
+        sql = self.cte + head
+        values = [*owners, *(k for k in keys for _ in range(2)), *args]
+        rows = self.conn.execute(sql + where + " ORDER BY m.time,m.id", values).fetchall()
+        groups: dict[int, list[sqlite3.Row]] = {}
+        for row in rows:
+            key = row["thread_id"] if row["thread_id"] is not None else -row["id"]
+            groups.setdefault(key, []).append(row)
+        threads: list[tuple[PeriodThread, bool]] = []
+        record_only = 0
+        for members in groups.values():
+            indexed = sum(r["state"] == "indexed" for r in members)
+            if not indexed and not include_record_only:
+                record_only += 1
+                continue
+            thread = PeriodThread(
+                members[0]["thread_id"],
+                tuple(int(r["id"]) for r in members),
+                indexed,
+                sum(bool(r["to_me"]) for r in members),
+                members[-1]["time"],
+            )
+            threads.append((thread, any(r["hit"] for r in members)))
+        keyword_hits = sum(matched for _, matched in threads) if keys else None
+        kept = [t for t, matched in threads if matched or not keyword_hits]
+        kept.sort(key=lambda t: (t.indexed + 2 * t.to_me, t.last_date or ""), reverse=True)
+        return PeriodThreads(tuple(kept[: max(0, candidates)]), len(kept), record_only, keyword_hits)
+
+    def mention_domains(
+        self, tokens: Sequence[str], *, exclude: Sequence[str] = (), limit: int = 5
+    ) -> list[tuple[str, int]]:
+        keys = [t.casefold() for t in tokens if t.strip()][:8]
+        if not keys:
+            return []
+        clause = " AND ".join(
+            "(instr(lower(COALESCE(m.subject,'')),?)>0 OR instr(lower(COALESCE(b.new_body_md,'')),?)>0)"
+            for _ in keys
+        )
+        values = [k for k in keys for _ in range(2)]
+        skip = {d.lower() for d in exclude}
+        counts: dict[str, set[int]] = {}
+        rows = self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL, 값 바인딩
+            + "SELECT m.id,m.sender_address AS address FROM target m JOIN mail_body b ON b.mail_id=m.id"
+            " WHERE " + clause + " UNION ALL SELECT m.id,r.address FROM target m"
+            " JOIN mail_body b ON b.mail_id=m.id JOIN recipient r ON r.mail_id=m.id AND r.kind IN ('to','cc')"
+            " WHERE " + clause,
+            [*values, *values],
+        )
+        for mid, address in rows:
+            domain = str(address or "").rpartition("@")[2].lower()
+            if domain and domain not in skip:
+                counts.setdefault(domain, set()).add(int(mid))
+        ranked = sorted(counts.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        return [(domain, len(mails)) for domain, mails in ranked[:limit]]
+
+    def people(self, tokens: Sequence[str], *, addresses: Sequence[str] = ()) -> list[PersonRecord]:
+        """보낸 사람은 이름·주소·서명, 받는 사람·참조는 이름·주소로 찾는다. 대상 메일만 본다."""
+        keys = [t.casefold() for t in tokens if t.strip()][:8]
+        wanted = [a.lower() for a in addresses]
+        hit: dict[str, None] = {}
+
+        def any_token(*columns: str) -> tuple[str, list[str]]:
+            parts = [f"instr(lower(COALESCE({c},'')),?)>0" for c in columns for _ in keys]
+            values = [k for _ in columns for k in keys]
+            return (" OR ".join(parts) or "0"), values
+
+        if keys:
+            clause, values = any_token("m.sender_name", "m.sender_address", "b.signature_md")
+            for (address,) in self.conn.execute(
+                self.cte  # noqa: S608 - 고정 SQL, 값 바인딩
+                + "SELECT DISTINCT lower(m.sender_address) FROM target m"
+                " LEFT JOIN mail_body b ON b.mail_id=m.id WHERE m.sender_address IS NOT NULL AND ("
+                + clause
+                + ") LIMIT 200",
+                values,
+            ):
+                hit[address] = None
+            clause, values = any_token("r.name", "r.address")
+            for (address,) in self.conn.execute(
+                self.cte  # noqa: S608 - 고정 SQL, 값 바인딩
+                + "SELECT DISTINCT lower(r.address) FROM recipient r JOIN target m ON m.id=r.mail_id"
+                " WHERE r.kind IN ('to','cc') AND r.address IS NOT NULL AND (" + clause + ") LIMIT 200",
+                values,
+            ):
+                hit[address] = None
+        for address in wanted:
+            hit[address] = None
+        return [record for address in list(hit)[:200] if (record := self._person(address)) is not None]
+
+    def _person(self, address: str) -> PersonRecord | None:
+        sent = self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT COUNT(*),MIN(m.time),MAX(m.time) FROM target m WHERE lower(m.sender_address)=?",
+            (address,),
+        ).fetchone()
+        received = self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT COUNT(DISTINCT m.id) FROM recipient r JOIN target m ON m.id=r.mail_id"
+            " WHERE r.kind IN ('to','cc') AND lower(r.address)=?",
+            (address,),
+        ).fetchone()[0]
+        if not sent[0] and not received:
+            return None
+        names = [
+            str(row[0])
+            for row in self.conn.execute(
+                self.cte  # noqa: S608 - 고정 SQL
+                + "SELECT name FROM (SELECT m.sender_name AS name,COUNT(*) AS n FROM target m"
+                " WHERE lower(m.sender_address)=? AND m.sender_name IS NOT NULL GROUP BY m.sender_name"
+                " UNION ALL SELECT r.name,COUNT(*) FROM recipient r JOIN target m ON m.id=r.mail_id"
+                " WHERE lower(r.address)=? AND r.name IS NOT NULL GROUP BY r.name)"
+                " GROUP BY name ORDER BY SUM(n) DESC LIMIT 3",
+                (address, address),
+            )
+            if row[0] and str(row[0]).strip() and "@" not in str(row[0])
+        ]
+        signatures = tuple(
+            (str(row[0]), row[1], int(row[2]))
+            for row in self.conn.execute(
+                self.cte  # noqa: S608 - 고정 SQL
+                + "SELECT b.signature_md,MAX(m.time),MAX(m.id) FROM target m"
+                " JOIN mail_body b ON b.mail_id=m.id WHERE lower(m.sender_address)=?"
+                " AND length(trim(COALESCE(b.signature_md,'')))>0"
+                " GROUP BY b.signature_md ORDER BY MAX(m.time) DESC LIMIT 12",
+                (address,),
+            )
+        )
+        return PersonRecord(address, tuple(names), int(sent[0]), int(received), sent[1], sent[2], signatures)
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
         initial = self.rows([mail_id])
@@ -961,14 +1269,27 @@ class QaReader:
             return None
 
     def mailbox_filter(self, query: MailQuery) -> dict[str, object] | None:
-        if query.has_attachment is False:
+        # 메일함 화면에 없는 조건이면 링크가 다른 수를 보이므로 만들지 않는다.
+        sender, recipient, cc, to = (
+            parse_person(v) for v in (query.sender, query.recipient, query.cc, query.to)
+        )
+        if (
+            query.has_attachment is False
+            or query.domains
+            or query.subject
+            or query.mail_ids
+            or (sender is not None and (sender.me or sender.negate))
+            # 받은 메일 전부·받는 사람 이름·제외는 메일함 화면에 같은 조건이 없다.
+            or recipient is not None
+            or any(p is not None and (p.negate or not p.me) for p in (to, cc))
+            or (to is not None and cc is not None)
+        ):
             return None
         result: dict[str, object] = {}
         for key, value in (
             ("from", query.date_from),
             ("to", query.date_to),
-            ("sender", query.sender),
-            ("participant", query.participant),
+            ("sender", query.sender.strip() if sender is not None and query.sender else None),
             ("state", query.state),
         ):
             if value is not None:
@@ -977,6 +1298,8 @@ class QaReader:
             result["folder"] = list(query.folders)
         if query.has_attachment is not None:
             result["has_attachment"] = query.has_attachment
-        if query.to_me is not None:
-            result["recipient"] = "to_me" if query.to_me == "to" else "cc_me"
+        if to is not None:
+            result["recipient"] = "to_me"
+        elif cc is not None:
+            result["recipient"] = "cc_me"
         return result

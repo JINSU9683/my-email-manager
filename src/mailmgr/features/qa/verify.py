@@ -1,7 +1,6 @@
 """근거 확인은 생략하지 않는다. 실패는 내용 없는 코드로만 전달한다."""
 
 import json
-import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -12,6 +11,7 @@ from mailmgr.features.qa.domain.ledger import Evidence, Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import row_header
 from mailmgr.features.qa.ports import Deps
+from mailmgr.features.qa.report import localize_dates
 
 SOURCE_CHARS = 300  # 계산 근거의 입력 근거 글 길이
 
@@ -110,7 +110,8 @@ def _batch_message(
     if chunks:
         payload["chunks"] = list(chunks.values())
         banner += "\n각 단위의 evidence에서 chunk는 chunks의 n을 가리킨다. 그 조각의 원문으로 확인한다."
-    return banner + "\n" + json.dumps(payload, ensure_ascii=False)
+    # 메일 날짜는 답과 같은 PC 현지 시각으로 보인다.
+    return banner + "\n" + json.dumps(localize_dates(payload), ensure_ascii=False)
 
 
 VerificationKey = tuple[str, str, frozenset[int]]
@@ -186,16 +187,9 @@ def verify(
                 n = item["n"]
                 # 중복 판단은 안전하게 거부한다.
                 decisions[n] = item.get("supported") is True if n not in decisions else False
-        for i, unit in units:
-            if not decisions.get(i + 1, False):
-                continue
-            counts = [
-                ledger.get(n).count
-                for n in unit.evidence
-                if ledger.get(n).kind == "query" and ledger.get(n).tool == "count_mails"
-            ]
-            numbers = {n.replace(",", "") for n in re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?", unit.text)}
-            if all(str(count) in numbers for count in counts):
+        for i, _unit in units:
+            # 조회 근거의 전체 수는 근거 확인 모델이 count로 받아 판단한다(수만 세기는 2026-11-28에 없앴다).
+            if decisions.get(i + 1, False):
                 kept.append(i)
         start += len(units)
     return tuple(sorted(kept))

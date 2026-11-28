@@ -441,7 +441,7 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
     monkeypatch.setenv("MAILMGR_QA_TRACE", "1" if trace_on else "0")
     store = open_store(tmp_path / "data", tmp_path / "config")
     replies = [
-        AIMessage("", tool_calls=[dict(id="1", name="count_mails", args={})]),
+        AIMessage("", tool_calls=[dict(id="1", name="list_mails", args={"sender": "kim"})]),
         AIMessage(
             "",
             tool_calls=[

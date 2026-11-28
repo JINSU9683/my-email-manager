@@ -4,7 +4,15 @@ from mailmgr.core.config import ConfigStore
 from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_stage
 from mailmgr.core.llm.gateway import default_chat_factory
 
-SUB_STAGES = ("qa_semantic_search", "qa_explore", "qa_verify", "qa_inquiry", "qa_compact", "qa_coverage")
+SUB_STAGES = (
+    "qa_semantic_search",
+    "qa_explore",
+    "qa_verify",
+    "qa_inquiry",
+    "qa_digest_rank",
+    "qa_compact",
+    "qa_coverage",
+)
 
 
 @pytest.mark.parametrize("stage", SUB_STAGES)

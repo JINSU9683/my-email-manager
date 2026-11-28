@@ -10,6 +10,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import Deps, InquiryResult, MailRow
+from mailmgr.features.qa.report import localize_dates
 
 
 def _parse(text: str) -> dict[str, Any]:
@@ -49,7 +50,7 @@ def unreplied(
                     for i, c in enumerate(batch)
                 ]
             }
-            message = DATA_BANNER + "\n" + json.dumps(payload, ensure_ascii=False)
+            message = DATA_BANNER + "\n" + json.dumps(localize_dates(payload), ensure_ascii=False)
             if len(message) + 500 <= deps.llm.input_chars("qa_inquiry"):
                 break
             if len(batch) <= 1:

@@ -10,6 +10,7 @@ from langchain_core.messages import BaseMessage
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolSpec
 from mailmgr.features.qa.domain.okf import OkfName
+from mailmgr.features.qa.domain.people import PersonRecord as PersonRecord
 
 
 @dataclass(frozen=True)
@@ -22,12 +23,54 @@ class Identity:
 class MailQuery:
     date_from: str | None = None
     date_to: str | None = None
-    sender: str | None = None
-    participant: str | None = None
+    # 사람 조건: 이름·주소 일부, 앞의 "!"는 그런 사람이 없음(domain/person_filter.py).
+    sender: str | None = None  # 보낸 사람. "me"는 내가 보낸 메일
+    recipient: str | None = None  # 받는 사람(To)·참조. "me"는 받은 메일 전부(내가 보내지 않은 메일)
+    cc: str | None = None  # 참조
+    to: str | None = None  # 받는 사람(To) 칸만. "me"는 내 주소
     folders: tuple[str, ...] = ()
     has_attachment: bool | None = None
     state: str | None = None
-    to_me: str | None = None
+    domains: tuple[str, ...] = ()  # sender=me면 받는 사람·참조 도메인, recipient=me면 보낸 사람 도메인
+    subject: tuple[str, ...] = ()  # 제목에 그중 하나라도 든 메일(대소문자 무시)
+    mail_ids: tuple[int, ...] = ()  # 이 메일들 안에서만
+
+
+@dataclass(frozen=True)
+class MailDetails:
+    """목록 줄에 붙이는 받는 사람·참조((이름, 주소))와 첨부 이름(본문 이미지 제외)."""
+
+    to: tuple[tuple[str | None, str], ...] = ()
+    cc: tuple[tuple[str | None, str], ...] = ()
+    attachments: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MailGroup:
+    """묶어 세기의 한 묶음. name은 보낸 사람별일 때 그 주소로 가장 많이 쓴 이름이다."""
+
+    key: str
+    count: int
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class PeriodThread:
+    """기간 안에 메일이 있는 스레드. 스레드가 없는 메일은 그 메일 하나다."""
+
+    thread_id: int | None
+    mail_ids: tuple[int, ...]  # 기간 안 메일, 오래된 것 먼저
+    indexed: int  # 그중 등재 메일 수
+    to_me: int  # 그중 나를 받는 사람에 넣은 메일 수
+    last_date: str | None
+
+
+@dataclass(frozen=True)
+class PeriodThreads:
+    threads: tuple[PeriodThread, ...]  # 기간 안 등재·나에게 온 수가 많은 순, 후보 한도까지
+    total: int  # 기간 안 스레드 수(기록 전용만 있는 스레드를 뺐으면 뺀 뒤)
+    record_only: int  # 기록 전용 메일만 있어 뺀 스레드 수
+    keyword_hits: int | None = None  # 주제 낱말에 맞은 스레드 수. 0이면 거르지 않았다. 낱말 없으면 None
 
 
 @dataclass(frozen=True)
@@ -224,8 +267,35 @@ class QaReadPort(Protocol):
     def identity(self) -> Identity: ...
     def count_mails(self, query: MailQuery) -> int: ...
     def list_mails(
-        self, query: MailQuery, *, newest_first: bool = True, limit: int = 20
+        self, query: MailQuery, *, newest_first: bool = True, limit: int = 20, offset: int = 0
     ) -> list[MailRow]: ...
+    def mail_details(self, mail_ids: Sequence[int]) -> dict[int, MailDetails]:
+        """대상 메일의 받는 사람·참조·첨부 이름. 대상이 아닌 메일은 빠진다."""
+        ...
+
+    def group_mails(self, query: MailQuery, by: str) -> list[MailGroup]:
+        """by(sender·sender_domain·date)로 묶은 수. 많은 순(date는 날짜 순)."""
+        ...
+
+    def people(self, tokens: Sequence[str], *, addresses: Sequence[str] = ()) -> list[PersonRecord]:
+        """이름·주소·서명에 낱말 하나라도 든 사람, 또는 주소가 addresses인 사람(순위는 매기지 않음)."""
+        ...
+
+    def period_threads(
+        self,
+        date_from: str,
+        date_to: str,
+        *,
+        include_record_only: bool = False,
+        candidates: int = 40,
+        keywords: Sequence[str] = (),
+    ) -> PeriodThreads: ...
+    def mention_domains(
+        self, tokens: Sequence[str], *, exclude: Sequence[str] = (), limit: int = 5
+    ) -> list[tuple[str, int]]:
+        """제목·본문에 낱말이 모두 든 메일의 보낸 사람·받는 사람 도메인별 메일 수(exclude 도메인은 뺌)."""
+        ...
+
     def thread_of(self, mail_id: int) -> list[MailRow]: ...
     def thread_card(self, thread_id: int) -> ThreadCard | None: ...
     def thread_status(self, mail_id: int) -> ThreadStatus | None:

@@ -14,6 +14,8 @@ from mailmgr.core.llm.tools import ToolCall, ToolSpec
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.domain.period import PERIOD_HELP, PeriodError, resolve_period
+from mailmgr.features.qa.domain.person_filter import parse_person
 from mailmgr.features.qa.explore import (
     ASK_IMAGE,
     FIND_ATTACHMENT,
@@ -22,16 +24,19 @@ from mailmgr.features.qa.explore import (
     find_attachment,
     row_header,
 )
+from mailmgr.features.qa.filter_tools import PEOPLE_LIMIT, digest_period, find_people
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.main_shell import MAIN_SH, MainShell
 from mailmgr.features.qa.ports import (
     Deps,
     EvidenceResult,
+    MailGroup,
     MailQuery,
     MailRow,
     RelatedThread,
     ThreadStatus,
 )
+from mailmgr.features.qa.report import localize_dates, mail_line
 from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.shell_run import DATA_BANNER, REPEATED_ZERO_HITS
@@ -44,7 +49,26 @@ from mailmgr.features.qa.thread_view import (
     period,
 )
 
-SQL_ROWS = 50
+GROUP_ROWS = 30
+SHOW_ITEMS = 10
+# list_mails 한 번에 보이는 최대 통 수. 짧은 줄 20개가 요약 없이 결과 한도에 든다.
+LIST_LIMIT = 20
+# 목록이 넘치면 요약을 이 길이로 줄여 보고, 그래도 넘치면 뺀다.
+SUMMARY_CUTS = (300, 100, 0)
+_GROUP_TITLES = {"sender": "보낸 사람별", "sender_domain": "보낸 사람 도메인별", "date": "날짜별"}
+
+
+def _group_label(group: MailGroup, by: str) -> str:
+    if group.name and group.key:
+        return f"{group.name} <{group.key}>"
+    return group.name or group.key or ("(주소 없음)" if by == "sender" else "(없음)")
+
+
+def _capped(items: list[str], unit: str) -> list[str]:
+    """목록 줄의 받는 사람·첨부는 10개까지 보이고 나머지는 수만 적는다."""
+    return items if len(items) <= SHOW_ITEMS else [*items[:SHOW_ITEMS], f"외 {len(items) - SHOW_ITEMS}{unit}"]
+
+
 NO_NEW_CHUNKS = "새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요"
 
 
@@ -56,18 +80,49 @@ def _spec(name: str, description: str, properties: dict[str, Any], *required: st
     )
 
 
-_DATE = {"type": "string", "format": "date"}
 _STRING = {"type": "string", "minLength": 1, "maxLength": 2000}
 _MAIL = {"type": "integer", "minimum": 1}
+_PERSON = {"type": "string", "minLength": 1, "maxLength": 200}
+_PERIOD = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 40,
+    "description": "기간(PC 현지 날짜, 주는 월요일 시작). "
+    "today·yesterday·this_week·last_week·this_month·last_month, "
+    "-7D·-2W·-1M(그만큼 앞의 날부터 오늘까지), 2026-09-03(하루), "
+    "2026-09-01~2026-09-30(양 끝 포함)·2026-09-01~(그날부터)·~2026-08-31(그날까지)",
+}
 _QUERY: dict[str, Any] = {
-    "date_from": _DATE,
-    "date_to": _DATE,
-    "sender": _STRING,
-    "participant": _STRING,
-    "folders": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "default": []},
-    "has_attachment": {"type": "boolean"},
-    "state": {"type": "string", "enum": ["indexed", "record_only"]},
-    "to_me": {"type": "string", "enum": ["to", "cc"]},
+    "period": _PERIOD,
+    "sender": {
+        **_PERSON,
+        "description": "보낸 사람 이름·주소에 든 글자(대소문자 무시). me는 나. "
+        "앞에 !를 붙이면 NOT: 조건에 맞는 메일 중 그 사람이 보낸 메일을 뺀다",
+    },
+    "recipient": {
+        **_PERSON,
+        "description": "받는 사람·참조 중 누구라도 이름·주소에 이 글자가 든 메일. "
+        "me는 내가 받은 메일 전부(참조·배포 목록 포함). "
+        "앞에 !를 붙이면 NOT: 조건에 맞는 메일 중 그 사람이 받는 사람·참조에 있는 메일을 뺀다",
+    },
+    "to": {
+        **_PERSON,
+        "description": "받는 사람(To) 칸만 본다. 그 사람이 To로 받은 메일(참조 제외). me는 나. "
+        "앞에 !를 붙이면 NOT: 그 사람이 To로 받지 않은 메일",
+    },
+    "has_attachment": {
+        "type": "boolean",
+        "description": "true면 첨부 파일이 있는 메일, false면 없는 메일. 본문에 넣은 이미지는 첨부가 아니다",
+    },
+    "domains": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 5,
+        "items": {"type": "string", "minLength": 3, "maxLength": 253},
+        "description": "주소 @ 뒤 도메인 전체(예: abc.co.kr, 하위 도메인은 따로 넣는다). 여러 개면 하나라도. "
+        "이것만 주면 그 도메인과 오간 메일 전부. "
+        "sender=me와 함께면 받는 사람·참조의, recipient=me와 함께면 보낸 사람의 도메인",
+    },
 }
 SUBMIT = _spec(
     "submit_answer",
@@ -86,8 +141,7 @@ MAIN_TOOLS = (
         {
             "query": _STRING,
             "variants": {"type": "array", "maxItems": 3, "items": _STRING, "default": []},
-            "date_from": _DATE,
-            "date_to": _DATE,
+            "period": _PERIOD,
             "people": {"type": "array", "maxItems": 5, "items": _STRING, "default": []},
             "in_attachments": {"type": "boolean", "default": True},
         },
@@ -100,15 +154,80 @@ MAIN_TOOLS = (
         {"task": _STRING, "mail_ids": {"type": "array", "items": _MAIL, "maxItems": 5}},
         "task",
     ),
-    _spec("count_mails", "조건에 맞는 메일 수를 센다", _QUERY),
     _spec(
         "list_mails",
-        "메일 목록. 요약은 안내용이며 근거가 아니다",
+        "조건으로 메일을 골라 몇 통인지와 목록(한 쪽 20통까지)을 본다. "
+        "개수를 묻는 질문은 결과 첫 줄의 전체 수로 답하고, 여러 인자는 모두 만족하는 메일만 남긴다. "
+        '예) 참조·배포 목록처럼 나를 직접 넣지 않은 받은 메일: recipient="me", to="!me" / '
+        '김 책임이 참조로만 들어간 메일: recipient="김", to="!김" / '
+        '지난주 업체에 보낸 첨부 메일: sender="me", domains=["abc.co.kr"], has_attachment=true, '
+        'period="last_week". '
+        "각 메일 목록은 요약을 포함하며 근거는 원문을 참고한다",
         {
             **_QUERY,
-            "order": {"type": "string", "enum": ["newest", "oldest"], "default": "newest"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+            "subject": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": {"type": "string", "minLength": 1, "maxLength": 100},
+                "description": "제목에 든 낱말(대소문자 무시). 여러 개면 하나라도 든 메일",
+            },
+            "mail_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": _MAIL,
+                "description": "목록 줄의 #번호. 이 메일들 안에서만 고른다",
+            },
+            "show": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["recipients", "attachments"]},
+                "description": "recipients는 받는 사람·참조, attachments는 첨부 파일 이름을 줄마다 붙인다",
+            },
+            "group_by": {
+                "type": "string",
+                "enum": ["sender", "sender_domain", "date"],
+                "description": "목록 대신 묶음별 메일 수만 보인다. "
+                "sender는 보낸 사람 주소, sender_domain은 보낸 사람 도메인, date는 현지 날짜별",
+            },
+            "order": {
+                "type": "string",
+                "enum": ["newest", "oldest"],
+                "default": "newest",
+                "description": "newest는 최신부터(기본), oldest는 오래된 것부터",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000,
+                "default": 0,
+                "description": "잘린 목록에 안내된 다음 쪽 값",
+            },
         },
+    ),
+    _spec(
+        "digest_period",
+        "기간에 메일이 있는 스레드 중 question에 맞는 것을 골라 스레드마다 기간 안 최근 메일 줄"
+        "(날짜·보낸 사람·첫 문장 원문)과 결정·요청 근거 문장. 기간의 주요 일·급한 일·답할 메일 정리용",
+        {
+            "period": _PERIOD,
+            "question": {"type": "string", "maxLength": 200},
+            "topic": {"type": "string", "maxLength": 100},
+            "to_me": {"type": "boolean", "default": False},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 8},
+            "include_record_only": {"type": "boolean", "default": False},
+        },
+        "period",
+    ),
+    _spec(
+        "find_people",
+        "이름·성·부서·직함·기관·주소 일부로 메일에 나온 사람을 찾아 주소·서명(부서·직함)·도메인을 본다. "
+        "첫 줄은 나. 사람·기관 조건을 넣기 전에 쓴다",
+        {
+            "query": {"type": "string", "minLength": 1, "maxLength": 100},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 8},
+        },
+        "query",
     ),
     _spec(
         "thread_status",
@@ -121,16 +240,6 @@ MAIN_TOOLS = (
         "mail_id",
     ),
     MAIN_SH,
-    _spec(
-        "sql_search",
-        "질문용 표를 읽기 전용 SELECT 하나로 조회해 세거나 묶어 세거나 나열한다. "
-        "표: mails(mail_id, thread_id, date 현지 시각 'YYYY-MM-DD HH:MM:SS', sender_name, sender_address, "
-        "subject, folder, has_attachment 0·1, state), recipients(mail_id, kind to·cc, name, address), "
-        "attachments(mail_id, name, ext, size, "
-        "is_inline 0·1). 본문은 없다. 결과 50행까지 보이며 결과 전체가 조회 근거 하나다",
-        {"sql": {"type": "string", "minLength": 1, "maxLength": 2000}},
-        "sql",
-    ),
     _spec(
         "plan",
         "질문이 묻는 항목을 하위 질문 목록으로 적고, 찾았거나 not_found로 보낼 항목은 done으로 고친다. "
@@ -223,8 +332,6 @@ def validate_call(call: ToolCall, specs: Iterable[ToolSpec] = MAIN_TOOLS) -> Too
     if spec is None:
         raise ValueError("invalid_tool")
     _validate(call.args, spec.parameters)
-    if call.args.get("date_from", "") > call.args.get("date_to", "9999-12-31"):
-        raise ValueError("invalid_date_range")
     return spec
 
 
@@ -324,7 +431,7 @@ def evidence_lines(ledger: Ledger, numbers: Iterable[int], *, chunks_before: int
                 )
             continue
         label = "(머리글) " if e.part == "mail_header" else ""
-        lines.append(f"[{n}] {label}{json.dumps(e.header, ensure_ascii=False)}\n{e.text}")
+        lines.append(f"[{n}] {label}{json.dumps(localize_dates(e.header), ensure_ascii=False)}\n{e.text}")
     return lines
 
 
@@ -340,8 +447,15 @@ def _thread_heading(thread: RelatedThread, number: int) -> str:
     )
 
 
+def _scope(query: MailQuery) -> str:
+    """조회 결과 머리에 붙일 풀린 기간. 기간이 없으면 빈 글."""
+    if not (query.date_from or query.date_to):
+        return ""
+    return f"기간 {query.date_from or ''}~{query.date_to or ''}, "
+
+
 def _thread_mail_heading(row: MailRow, number: int, *, last: bool) -> str:
-    return ("마지막 " if last else "") + f"[{number}] " + json.dumps(row_header(row), ensure_ascii=False)
+    return ("마지막 " if last else "") + f"[{number}] " + mail_line(row_header(row))
 
 
 class Executor:
@@ -505,40 +619,6 @@ class Executor:
             self.ledger.add_passage(item.row.mail_id, item.body, item.quote, header=row_header(item.row))
         return bounded(text)
 
-    def _sql_search(self, sql: str) -> tuple[str, dict[str, object]]:
-        self.ledger.record_search(dict(tool="sql_search", sql=sql))
-        result = self.deps.read.sql_search(sql, limit=SQL_ROWS)
-        if result.error is not None:
-            return bounded(result.error), dict(sql=sql, rows=0)
-        columns = list(result.columns)
-        rows = [list(r) for r in result.rows]
-        mail_ids: list[int] = []
-        if "mail_id" in columns:
-            index = columns.index("mail_id")
-            for row in rows:
-                value = row[index]
-                if isinstance(value, int) and value not in mail_ids:
-                    mail_ids.append(value)
-        label = f"질의 결과 {result.total}행"
-        n = self.ledger.add_query(
-            "sql_search",
-            dict(sql=sql, columns=columns, rows=rows),
-            result.total,
-            mail_ids=mail_ids,
-            label=label,
-        )
-        lines = [f"조회 조건 [{n}]: {label}", " | ".join(columns)]
-        for index, row in enumerate(rows):
-            line = " | ".join("" if v is None else str(v) for v in row)
-            if not self._fits("\n".join([*lines, line, "외 0000행"])):
-                lines.append(f"외 {result.total - index}행")
-                break
-            lines.append(line)
-        else:
-            if result.total > len(rows):
-                lines.append(f"외 {result.total - len(rows)}행")
-        return bounded("\n".join(lines)), dict(sql=sql, rows=result.total)
-
     def _calculate(self, expression: str, sources: list[int]) -> str:
         unknown = [n for n in sources if n not in self.ledger.numbers]
         if unknown:
@@ -605,15 +685,46 @@ class Executor:
                 lines.append(json.dumps(entry.conditions, ensure_ascii=False))
                 if entry.text:
                     lines.append(entry.text)
-                lines.extend(
-                    json.dumps(row_header(row), ensure_ascii=False)
-                    for row in self.deps.read.rows(entry.mail_ids)
-                )
+                lines.extend(mail_line(row_header(row)) for row in self.deps.read.rows(entry.mail_ids))
             elif entry.kind == "calculation":
                 lines.append(f"[{n}] 계산: {entry.conditions['expression']} = {entry.conditions['result']}")
             else:
                 lines.extend(evidence_lines(self.ledger, (n,)))
         return DATA_BANNER + "\n" + "\n".join(lines)
+
+    def _details(self, mail_ids: list[int], show: set[str]) -> dict[int, dict[str, list[str]]]:
+        result: dict[int, dict[str, list[str]]] = {}
+        for mid, detail in self.deps.read.mail_details(mail_ids).items():
+            extra: dict[str, list[str]] = {}
+            if "recipients" in show:
+                for key, people in (("to", detail.to), ("cc", detail.cc)):
+                    if people:
+                        names = [f"{name} <{address}>" if name else address for name, address in people]
+                        extra[key] = _capped(names, "명")
+            if "attachments" in show and detail.attachments:
+                extra["attachments"] = _capped(list(detail.attachments), "개")
+            result[mid] = extra
+        return result
+
+    def _group_mails(self, query: MailQuery, conditions: dict[str, object], by: str) -> str:
+        groups = self.deps.read.group_mails(query, by)
+        total = self.deps.read.count_mails(query)
+        labels = [(_group_label(g, by), g.count) for g in groups]
+        title = f"{_scope(query)}전체 {total}통 · {_GROUP_TITLES[by]} {len(groups)}묶음"
+        shown = labels[:GROUP_ROWS]
+        while True:
+            rest = len(labels) - len(shown)
+            lines = [f"{label}: {count}통" for label, count in shown] + ([f"외 {rest}묶음"] if rest else [])
+            if not shown or self._fits("\n".join(["조회 조건 [0000]: " + title, *lines])):
+                break
+            shown = shown[:-1]
+        n = self.ledger.add_query(
+            "list_mails",
+            {**conditions, "group_by": by, "groups": [[label, count] for label, count in shown]},
+            total,
+            label="묶어 세기",
+        )
+        return bounded("\n".join([f"조회 조건 [{n}]: {title}", *lines]))
 
     def _rows(
         self,
@@ -622,28 +733,50 @@ class Executor:
         files: list[tuple[str, ...]] | None = None,
         *,
         similar: bool = False,
+        total: int | None = None,
+        offset: int = 0,
+        extras: dict[int, dict[str, list[str]]] | None = None,
+        scope: str = "",
     ) -> str:
-        headers = []
-        summaries = []
+        """메일 줄 목록. total을 주면 쪽 목록이며 보인 줄 기준 범위와 다음 쪽 offset을 알려 준다."""
+        if not rows and total is not None:
+            return bounded(f"조회 조건 [{query_number}], {scope}전체 {total}통 중 보일 메일 없음")
+        heads = []
         for i, row in enumerate(rows):
-            n = self.ledger.add_meta(row.mail_id, row_header(row))
+            # show로 붙인 받는 사람·첨부는 머리글에 넣어 근거 확인이 그 메일 정보로 확인하게 한다.
+            header = {**row_header(row), **(extras or {}).get(row.mail_id, {})}
+            n = self.ledger.add_meta(row.mail_id, header)
             attached = f" 첨부: {', '.join(files[i][:5])}" if files and files[i] else ""
             if similar:
                 # 이름 벡터로 찾은 줄은 모델이 맞는 파일인지 판단하게 표시한다.
                 attached += " (비슷한 이름)"
-            headers.append(f"[{n}] " + json.dumps(row_header(row), ensure_ascii=False) + attached)
-            summaries.append((row.summary or "")[:300])
-        prefix = f"조회 조건 [{query_number}], {len(rows)}통\n"
-        lines = [h + (f" 요약(안내용): {s}" if s else "") for h, s in zip(headers, summaries, strict=True)]
-        if len(DATA_BANNER) + 1 + len(prefix + "\n".join(lines)) > TOOL_RESULT_CHARS:
-            lines = headers
-        while lines:
-            remainder = f"\n외 {len(rows) - len(lines)}통" if len(lines) < len(rows) else ""
-            text = prefix + "\n".join(lines) + remainder
-            if len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS:
+            heads.append(f"[{n}] " + mail_line(header) + attached)
+        summaries = [row.summary or "" for row in rows]
+
+        def render(count: int, summary_chars: int) -> str:
+            lines = [
+                head + (f" 요약(안내용): {text[:summary_chars]}" if summary_chars and text else "")
+                for head, text in zip(heads[:count], summaries[:count], strict=True)
+            ]
+            if total is None:
+                rest = len(rows) - count
+                return (
+                    f"조회 조건 [{query_number}], {len(rows)}통\n"
+                    + "\n".join(lines)
+                    + (f"\n외 {rest}통" if rest else "")
+                )
+            rest = total - offset - count
+            page = f"전체 {total}통 중 {offset + 1}~{offset + count}번째" if count else f"전체 {total}통"
+            more = f"\n외 {rest}통 — 다음 쪽은 offset {offset + count}" if rest > 0 else ""
+            return f"조회 조건 [{query_number}], {scope}{page}\n" + "\n".join(lines) + more
+
+        for summary_chars in SUMMARY_CUTS:
+            if self._fits(text := render(len(rows), summary_chars)):
                 return bounded(text)
-            lines.pop()
-        return bounded(prefix + f"외 {len(rows)}통")
+        count = len(rows) - 1
+        while count > 0 and not self._fits(render(count, 0)):
+            count -= 1
+        return bounded(render(count, 0))
 
     def execute(self, call: ToolCall, *, forced: bool = False) -> str:
         self.check_cancel()
@@ -654,10 +787,26 @@ class Executor:
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
+        dates: dict[str, str] = {}
+        if "period" in args:
+            # 기간 표현을 기준 시각의 날짜로 풀어 포트·검색에는 지금처럼 date_from·date_to로 넘긴다.
+            today = self.deps.now().date()
+            try:
+                start, end = resolve_period(args["period"], today)
+            except PeriodError:
+                return bounded(f"period 값이 올바르지 않습니다. {PERIOD_HELP}")
+            if call.name == "digest_period":
+                if start is None:
+                    return bounded(
+                        f"period 값이 올바르지 않습니다. digest_period는 시작일이 필요합니다. {PERIOD_HELP}"
+                    )
+                end = end or today.isoformat()
+            dates = {key: value for key, value in (("date_from", start), ("date_to", end)) if value}
+            args = {key: value for key, value in args.items() if key != "period"} | dates
         direct_search = call.name == "semantic_search" and self.evidence_mode == "direct"
         mode_record = {"mode": self.evidence_mode} if call.name == "semantic_search" else {}
         extra_record: dict[str, object] = {}
-        conditions: dict[str, object] = dict(args)
+        conditions: dict[str, object] = {**call.args, **dates}
         key = None
         if call.name not in {"plan", "submit_answer"}:
             defaults = {
@@ -729,52 +878,69 @@ class Executor:
             text, shell_numbers = shell_result.text, shell_result.evidence
             if shell_result.repeated:
                 extra_record["repeated"] = True
-        elif call.name == "sql_search":
-            text, conditions = self._sql_search(args["sql"])
+        elif call.name == "find_people":
+            raw, conditions = find_people(
+                self.deps, self.ledger, args["query"], args.get("limit", PEOPLE_LIMIT), self._fits
+            )
+            text = bounded(raw)
+        elif call.name == "digest_period":
+            raw, conditions = digest_period(
+                self.deps, self.ledger, args, self._fits, self.check_cancel, self.budget.time_left
+            )
+            text = bounded(raw)
         elif call.name == "plan":
             self.plan = tuple((" ".join(i["text"].split()), i["done"]) for i in args["items"])
             lines = [f"{n}. {'☑' if done else '☐'} {item}" for n, (item, done) in enumerate(self.plan, 1)]
             text = bounded("하위 질문 목록(작업 메모, 인용하지 않음)\n" + "\n".join(lines))
         elif call.name == "calculate":
             text = self._calculate(args["expression"], args["sources"])
-        elif call.name in {"count_mails", "list_mails"}:
+        elif call.name == "list_mails":
             query = MailQuery(
                 date_from=args.get("date_from"),
                 date_to=args.get("date_to"),
                 sender=args.get("sender"),
-                participant=args.get("participant"),
-                folders=tuple(args.get("folders", ())),
+                recipient=args.get("recipient"),
+                to=args.get("to"),
                 has_attachment=args.get("has_attachment"),
-                state=args.get("state"),
-                to_me=args.get("to_me"),
+                domains=tuple(args.get("domains", ())),
+                subject=tuple(args.get("subject", ())),
+                mail_ids=tuple(args.get("mail_ids", ())),
             )
             query_conditions = asdict(query)
+            query_conditions.pop("cc")  # 참조만 보는 조건은 도구에 없다(2026-11-28 사용자 결정).
+            for name in ("domains", "subject", "mail_ids"):
+                if values := query_conditions.pop(name):
+                    query_conditions[name] = list(values)
+            people = (query.sender, query.recipient, query.to)
+            if any((person := parse_person(value)) and person.me for value in people):
+                # 근거 확인이 me가 누구인지 알도록 내 주소를 조건에 함께 남긴다.
+                query_conditions["me"] = list(self.deps.read.identity().addresses)
             self.ledger.record_search(dict(tool=call.name, **query_conditions))
-            if call.name == "count_mails":
-                count = self.deps.read.count_mails(query)
-                n = self.ledger.add_query(
-                    call.name,
-                    query_conditions,
-                    count,
-                    mailbox_filter=self.deps.read.mailbox_filter(query),
-                    label="메일 수",
-                )
-                text = bounded(f"조회 조건 [{n}]: {count}통")
+            if group_by := args.get("group_by"):
+                text = self._group_mails(query, query_conditions, group_by)
             else:
+                offset = args.get("offset", 0)
                 rows = self.deps.read.list_mails(
                     query,
                     newest_first=args.get("order", "newest") == "newest",
-                    limit=args.get("limit", 20),
+                    limit=LIST_LIMIT,
+                    offset=offset,
                 )
+                # 50통에서 잘려도 전체 수를 알려 목록이 다 찼다고 답하지 않게 한다.
+                total = self.deps.read.count_mails(query)
+                if offset:
+                    query_conditions["offset"] = offset
                 n = self.ledger.add_query(
                     call.name,
                     query_conditions,
-                    len(rows),
+                    total,
                     mail_ids=[r.mail_id for r in rows],
                     mailbox_filter=self.deps.read.mailbox_filter(query),
                     label="메일 목록",
                 )
-                text = self._rows(rows, n)
+                show = set(args.get("show", ()))
+                extras = self._details([r.mail_id for r in rows], show) if show and rows else None
+                text = self._rows(rows, n, total=total, offset=offset, extras=extras, scope=_scope(query))
         else:
             text = bounded("submit_answer는 단독으로 호출하세요")
         self.check_cancel()
@@ -790,7 +956,8 @@ class Executor:
         self.steps.append(
             dict(
                 tool=call.name,
-                conditions=conditions,
+                # 도구가 조건을 새로 만들어도 모델이 넣은 period 표현은 함께 남긴다.
+                conditions={**conditions, "period": call.args["period"]} if dates else conditions,
                 seconds=round(self.budget.elapsed - started, 3),
                 evidence_count=evidence_count,
                 # 이 호출이 새로 등록한 근거 번호 범위(진단용, 답에 쓰지 않음). 없으면 빈 목록.

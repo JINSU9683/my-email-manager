@@ -10,7 +10,7 @@ from .fakes import setup, tool
 def test_events_observe_graph_without_changing_answer():
     def deps():
         return setup(
-            tool("count_mails"),
+            tool("list_mails"),
             tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
             {"units": [{"n": 1, "supported": True}]},
         )
@@ -33,7 +33,7 @@ def test_final_and_unsourced_events():
     run(
         "몇 통?",
         deps=setup(
-            tool("count_mails"),
+            tool("list_mails"),
             tool("submit_answer", answer="근거 없음", not_found=[]),
             tool("submit_answer", answer="", not_found=[]),
         ),
@@ -71,8 +71,8 @@ def test_forced_search_coverage_repeated_and_verify_removed_events():
     deps = setup(
         tool("submit_answer", answer="", not_found=["date"]),
         {"quotes": [{"source": 1, "quote": BODY}]},
-        tool("count_mails"),
-        tool("count_mails"),
+        tool("list_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="합성 사실입니다. [1]", not_found=[]),
         covered("missing"),
         tool("submit_answer", answer="합성 사실입니다. [1]", not_found=["missing"]),

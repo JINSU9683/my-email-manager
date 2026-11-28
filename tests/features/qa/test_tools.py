@@ -9,7 +9,8 @@ from mailmgr.features.qa import ports, tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import row_header
-from mailmgr.features.qa.ports import FileRef, MailText, RelatedThread
+from mailmgr.features.qa.ports import FileRef, MailDetails, MailGroup, MailText, RelatedThread
+from mailmgr.features.qa.report import local_time, localize_dates, mail_line
 from mailmgr.features.qa.tools import DATA_BANNER, MAIN_TOOLS, TOOL_RESULT_CHARS, Executor, validate_call
 
 from .fakes import BODY, row, setup, tool
@@ -24,6 +25,517 @@ def test_tool_results_have_banner_and_cap():
     assert len(text) <= TOOL_RESULT_CHARS
     assert ledger.get(1).kind == "query"
     assert "summary" not in ledger.get(2).header
+
+
+def test_list_mails_passes_new_conditions_and_shows_page_of_total():
+    deps = setup()
+    deps.read.mails = {
+        i: MailText(replace(row(i), date=f"2026-11-{i:02d}T00:00:00Z"), (), "", ()) for i in range(1, 8)
+    }
+    ledger = Ledger()
+    args = dict(recipient="me", domains=["hanbit-mt.example"], sender="!kim", to="!me", offset=3)
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", **args))
+    query = deps.read.queries[-1]
+    assert (query.sender, query.recipient, query.cc, query.to) == ("!kim", "me", None, "!me")
+    assert query.domains == ("hanbit-mt.example",)
+    assert "전체 7통 중 4~7번째" in text
+    evidence = ledger.get(1)
+    assert evidence.count == 7 and evidence.mail_ids == (4, 3, 2, 1)
+    assert evidence.conditions["offset"] == 3 and evidence.conditions["domains"] == ["hanbit-mt.example"]
+
+
+def test_list_mails_has_no_limit_and_shows_at_most_twenty_with_the_total(monkeypatch):
+    deps = setup()
+    deps.read.mails = {i: MailText(row(i), (), "", ()) for i in range(1, 26)}
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", sender="kim"))
+    assert text.startswith(DATA_BANNER + "\n조회 조건 [1], 전체 25통 중 1~20번째")
+    assert "외 5통 — 다음 쪽은 offset 20" in text
+    evidence = ledger.get(1)
+    assert (evidence.tool, evidence.label, evidence.count) == ("list_mails", "메일 목록", 25)
+    assert len(evidence.mail_ids) == 20 and evidence.conditions["sender"] == "kim"
+    for bad in (0, 20):
+        with pytest.raises(ValueError):
+            validate_call(tool("list_mails", limit=bad))
+
+
+def test_main_tools_offer_list_mails_without_count_mails_folders_or_state():
+    names = [t.name for t in MAIN_TOOLS]
+    assert "count_mails" not in names and "sql_search" not in names
+    list_mails = next(t for t in MAIN_TOOLS if t.name == "list_mails")
+    assert {"folders", "state"}.isdisjoint(list_mails.parameters["properties"])
+
+
+def test_list_mails_passes_subject_and_mail_ids_to_the_query():
+    deps = setup()
+    Executor(deps, Ledger(), Budget(), lambda: None).execute(
+        tool("list_mails", subject=["FW", "반송"], mail_ids=[3, 1], recipient="kim@a.example")
+    )
+    query = deps.read.queries[-1]
+    assert (query.subject, query.mail_ids) == (("FW", "반송"), (3, 1))
+    assert query.recipient == "kim@a.example"
+
+
+def test_list_mails_show_puts_recipients_and_attachments_in_each_mail_header():
+    deps = setup()
+    deps.read.mails = {1: MailText(row(1), (), "", ())}
+    deps.read.details = {
+        1: MailDetails(
+            to=(("김철수", "kim@a.example"),), cc=((None, "lee@b.example"),), attachments=("일정.xlsx",)
+        )
+    }
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("list_mails", show=["recipients", "attachments"])
+    )
+    header = ledger.get(2).header
+    assert header["to"] == ["김철수 <kim@a.example>"] and header["cc"] == ["lee@b.example"]
+    assert header["attachments"] == ["일정.xlsx"]
+    assert "[2] #1 2026-11-01Z 담당자 <other@x> | 납품 일정 1" in text
+    assert "| 받는 사람: 김철수 <kim@a.example> | 참조: lee@b.example | 첨부: 일정.xlsx" in text
+    assert '"mail_id"' not in text
+    assert deps.read.detail_calls == [[1]]
+
+
+def test_mail_line_is_one_short_text_line():
+    header = {**row_header(row(3)), "to": ["가 <a@x>", "b@x"], "attachments": ["f.pdf"]}
+    assert (
+        mail_line(header)
+        == "#3 2026-11-03Z 담당자 <other@x> | 납품 일정 3 | 받는 사람: 가 <a@x>, b@x | 첨부: f.pdf"
+    )
+    nameless = {**row_header(row(1)), "sender_name": "", "sender_address": ""}
+    assert mail_line(nameless) == "#1 2026-11-01Z (보낸 사람 없음) | 납품 일정 1"
+    assert mail_line({**row_header(row(1)), "sender_name": ""}).startswith("#1 2026-11-01Z other@x |")
+
+
+@pytest.mark.parametrize("args", [{"sender": "!me"}, {"recipient": " !ME "}])
+def test_negated_me_is_an_ordinary_exclusion(args):
+    # !는 어느 값에나 "조건에 맞는 메일 중 그 사람을 뺀다"이다. !me도 따로 막지 않는다.
+    deps = setup()
+    Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", **args))
+    query = deps.read.queries[-1]
+    assert (query.sender, query.recipient) == (args.get("sender"), args.get("recipient"))
+
+
+def _at_friday(deps):
+    from datetime import datetime, timedelta, timezone
+
+    return replace(deps, now=lambda: datetime(2026, 9, 4, 9, 0, tzinfo=timezone(timedelta(hours=9))))
+
+
+def test_list_mails_period_is_resolved_with_the_reference_day_and_shown():
+    deps = _at_friday(setup())
+    ledger = Ledger()
+    executor = Executor(deps, ledger, Budget(), lambda: None)
+    text = executor.execute(tool("list_mails", period="last_week"))
+    query = deps.read.queries[-1]
+    assert (query.date_from, query.date_to) == ("2026-08-24", "2026-08-30")
+    assert text.splitlines()[1].startswith("조회 조건 [1], 기간 2026-08-24~2026-08-30, 전체 ")
+    conditions = executor.steps[-1]["conditions"]
+    assert (conditions["period"], conditions["date_from"], conditions["date_to"]) == (
+        "last_week",
+        "2026-08-24",
+        "2026-08-30",
+    )
+    assert ledger.get(1).conditions["date_from"] == "2026-08-24"
+    # 같은 날짜 범위를 다른 표현으로 다시 부르면 같은 호출이다.
+    again = executor.execute(tool("list_mails", period="2026-08-24~2026-08-30"))
+    assert "이미 본 결과" in again
+
+
+def test_open_ended_period_shows_only_the_given_side():
+    deps = _at_friday(setup())
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", period="2026-09-01~"))
+    assert (deps.read.queries[-1].date_from, deps.read.queries[-1].date_to) == ("2026-09-01", None)
+    assert "기간 2026-09-01~," in text
+
+
+def test_semantic_search_and_digest_period_take_period(monkeypatch):
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_search(**kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(tools, "semantic_search", fake_search)
+    with pytest.raises(Stop):
+        Executor(_at_friday(setup()), Ledger(), Budget(), lambda: None).execute(
+            tool("semantic_search", query="납품", period="-7D")
+        )
+    assert (seen["date_from"], seen["date_to"]) == ("2026-08-28", "2026-09-04") and "period" not in seen
+    with pytest.raises(ValueError):
+        validate_call(tool("digest_period"))
+    # digest_period는 시작일이 있어야 하고, 열린 끝은 오늘까지로 본다.
+    deps = _at_friday(setup())
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(
+        tool("digest_period", period="~2026-08-31")
+    )
+    assert "시작일이 필요합니다" in text
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("list_mails", {"period": "next_week"}),
+        ("semantic_search", {"query": "x", "period": "-0D"}),
+        ("digest_period", {"period": "9/1"}),
+        ("list_mails", {"period": "2026-09-30~2026-09-01"}),
+    ],
+)
+def test_invalid_period_lists_the_allowed_values_and_never_reaches_ports(name, args):
+    deps = _at_friday(setup())
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool(name, **args))
+    assert "period 값이 올바르지 않습니다" in text and "last_week" in text and "-7D" in text
+    assert not ledger.numbers and not deps.search.calls and not getattr(deps.read, "queries", [])
+
+
+def _local(value):
+    from datetime import datetime
+
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def test_every_list_mails_argument_has_a_description():
+    spec = next(t for t in MAIN_TOOLS if t.name == "list_mails")
+    properties = spec.parameters["properties"]
+    assert [name for name, prop in properties.items() if not prop.get("description")] == []
+    assert "last_week" in properties["period"]["description"]
+    assert "받은 메일 전부" in properties["recipient"]["description"]
+    assert "To" in properties["to"]["description"] and "to_me" not in properties
+    assert "오간 메일 전부" in properties["domains"]["description"]
+
+
+def test_local_time_shows_pc_local_minutes_and_leaves_other_values():
+    assert local_time("2026-09-02T23:50:32Z") == _local("2026-09-02T23:50:32Z")
+    assert local_time("2026-09-02T23:50:32+00:00") == _local("2026-09-02T23:50:32Z")
+    # 시간대가 없거나 읽지 못하는 값은 그대로 둔다.
+    for value in ("2026-11-01", "2026-11-03Z", "", None, "어제"):
+        assert local_time(value) == value
+
+
+def test_localize_dates_changes_only_date_keys_in_nested_values():
+    stamp = "2026-09-02T23:50:32Z"
+    value = {"date": stamp, "rows": [{"date": stamp, "subject": stamp}], "header": {"date": None}}
+    shown = localize_dates(value)
+    assert shown == {
+        "date": _local(stamp),
+        "rows": [{"date": _local(stamp), "subject": stamp}],
+        "header": {"date": None},
+    }
+    assert value["date"] == stamp
+
+
+def test_mail_line_and_evidence_lines_show_local_time_but_ledger_keeps_utc():
+    stamp = "2026-09-02T23:50:32Z"
+    header = row_header(replace(row(1), date=stamp))
+    assert mail_line(header).startswith(f"#1 {_local(stamp)} 담당자 <other@x> |")
+    ledger = Ledger()
+    n = ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header=header)
+    text = "\n".join(tools.evidence_lines(ledger, (n,)))
+    assert _local(stamp) in text and stamp not in text
+    assert ledger.get(n).header["date"] == stamp
+
+
+def test_list_mails_cut_list_says_the_next_offset_and_shown_range(monkeypatch):
+    deps = setup()
+    deps.read.mails = {i: MailText(replace(row(i), summary="요약 " * 100), (), "", ()) for i in range(1, 21)}
+    full = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", offset=0))
+    assert "전체 20통 중 1~20번째" in full and "다음 쪽" not in full
+    monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", 900)
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", offset=0))
+    shown = text.count(" | 납품 일정 ")
+    assert 0 < shown < 20 and len(text) <= 900
+    assert f"전체 20통 중 1~{shown}번째" in text
+    assert f"외 {20 - shown}통 — 다음 쪽은 offset {shown}" in text
+
+
+def test_list_mails_shortens_summaries_before_dropping_them(monkeypatch):
+    deps = setup()
+    deps.read.mails = {i: MailText(replace(row(i), summary="가" * 300), (), "", ()) for i in range(1, 4)}
+    full = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails"))
+    assert "가" * 300 in full
+    monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", len(full) - 10)
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails"))
+    assert text.count("요약(안내용): " + "가" * 100 + "\n") + text.endswith("가" * 100) == 3
+    assert "가" * 101 not in text
+
+
+def test_list_mails_show_caps_people_and_files_per_mail():
+    deps = setup()
+    deps.read.mails = {1: MailText(row(1), (), "", ())}
+    people = tuple((f"사람{i}", f"p{i}@x") for i in range(13))
+    files = tuple(f"f{i}.pdf" for i in range(12))
+    deps.read.details = {1: MailDetails(to=people, cc=(), attachments=files)}
+    ledger = Ledger()
+    Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("list_mails", show=["recipients", "attachments"])
+    )
+    header = ledger.get(2).header
+    assert len(header["to"]) == 11 and header["to"][-1] == "외 3명"
+    assert len(header["attachments"]) == 11 and header["attachments"][-1] == "외 2개"
+    assert "cc" not in header
+
+
+def test_list_mails_group_by_shows_counts_as_one_query_evidence():
+    deps = setup()
+    deps.read.mails = {i: MailText(row(i), (), "", ()) for i in range(1, 6)}
+    deps.read.groups = [MailGroup("kim@a.example", 3, "김철수"), MailGroup("lee@b.example", 2, None)]
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", group_by="sender"))
+    assert text == DATA_BANNER + (
+        "\n조회 조건 [1]: 전체 5통 · 보낸 사람별 2묶음\n김철수 <kim@a.example>: 3통\nlee@b.example: 2통"
+    )
+    evidence = ledger.get(1)
+    assert (evidence.label, evidence.count, evidence.mail_ids) == ("묶어 세기", 5, ())
+    assert evidence.conditions["group_by"] == "sender"
+    assert evidence.conditions["groups"] == [["김철수 <kim@a.example>", 3], ["lee@b.example", 2]]
+    assert ledger.numbers == {1} and deps.read.group_calls == ["sender"]
+
+
+def test_list_mails_group_by_sender_without_address_shows_the_name_only():
+    deps = setup()
+    deps.read.groups = [MailGroup("", 2, "길상훈"), MailGroup("", 1, None)]
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", group_by="sender"))
+    assert text.endswith("\n길상훈: 2통\n(주소 없음): 1통")
+
+
+def test_list_mails_group_by_shows_thirty_groups_and_the_rest_as_a_count():
+    deps = setup()
+    deps.read.groups = [MailGroup(f"2026-11-{i:02d}", 1) for i in range(1, 36)]
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", group_by="date"))
+    assert text.count("통\n") == 30 and text.endswith("외 5묶음")
+    assert len(ledger.get(1).conditions["groups"]) == 30
+
+
+def test_list_mails_me_condition_keeps_my_addresses_for_verification():
+    deps = setup()
+    ledger = Ledger()
+    Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", sender="me"))
+    conditions = ledger.get(1).conditions
+    assert conditions["sender"] == "me" and conditions["me"] == list(deps.read.identity().addresses)
+    ledger = Ledger()
+    Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", sender="kim"))
+    assert "me" not in ledger.get(1).conditions
+
+
+def test_list_mails_page_past_the_end_says_so():
+    deps = setup()
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", offset=5))
+    assert "전체 1통 중 보일 메일 없음" in text
+
+
+@pytest.mark.parametrize(
+    "args",
+    [{"recipient": "!kim"}, {"to": "!me"}, {"to": "kim"}, {"sender": "me"}, {"domains": ["a.example"] * 5}],
+)
+def test_new_list_conditions_validate(args):
+    validate_call(tool("list_mails", **args))
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"direction": "sent"},
+        {"domains": ["a"] * 6},
+        {"domains": []},
+        {"to_me": True},
+        {"to": True},
+        {"cc": "me"},
+        {"offset": -1},
+        {"limit": 0},
+        {"folders": ["1"]},
+        {"state": "indexed"},
+        {"participant": "kim"},
+        {"subject": []},
+        {"subject": ["a"] * 6},
+        {"subject": [""]},
+        {"mail_ids": [0]},
+        {"mail_ids": list(range(1, 52))},
+        {"show": ["body"]},
+        {"group_by": "recipient"},
+    ],
+)
+def test_bad_list_conditions_are_rejected(args):
+    with pytest.raises(ValueError):
+        validate_call(tool("list_mails", **args))
+
+
+def test_find_people_shows_me_first_people_and_domains_as_one_query_evidence():
+    deps = setup()
+    deps.read.people_records = [
+        ports.PersonRecord(
+            "me@x", ("나",), 3, 0, None, None, (("나 드림\nPE팀 책임연구원", "2026-09-01T00:00:00Z", 5),)
+        ),
+        ports.PersonRecord(
+            "lee@v.example",
+            ("이수연",),
+            12,
+            4,
+            "2026-01-02T00:00:00Z",
+            "2026-09-02T00:00:00Z",
+            (
+                ("이수연 팀장\nPE팀", "2026-09-02T00:00:00Z", 9),
+                ("이수연 책임\nPE팀", "2026-02-01T00:00:00Z", 3),
+            ),
+        ),
+        ports.PersonRecord("kim@hanbit.example", ("김한빛",), 0, 2, None, None, ()),
+    ]
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="PE팀 팀장"))
+    lines = text.splitlines()
+    assert lines[1].startswith("조회 조건 [1]: 사람 찾기")
+    assert lines[2] == "나: 나 <me@x> · 서명: PE팀 책임연구원"
+    assert "이수연 <lee@v.example>" in lines[3] and "서명(2026-09-02): 팀장 / PE팀" in lines[3]
+    assert "다른 서명(2026-02-01): 책임 / PE팀" in lines[3] and "보낸 메일 12통" in lines[3]
+    assert lines[-1] == "도메인: v.example 1명"
+    evidence = ledger.get(1)
+    assert evidence.kind == "query" and evidence.tool == "find_people"
+    assert evidence.mail_ids == (9,)
+    assert evidence.conditions["rows"][0][:2] == ["이수연", "lee@v.example"]
+
+
+def _digest_deps(*responses, threads=None):
+    deps = setup(*responses)
+    bodies = {
+        1: "박지훈 책임님,\n\n안녕하세요.\n납품은 11월 20일로 확정되었습니다. 검수는 다음 주에 진행합니다.",
+        2: "검수는 그 다음 주에 진행합니다.",
+        3: "그린로드 충전 중단이 재발했습니다. 회신 부탁드립니다.",
+        4: "TMS 업로드 실패 알림입니다.",
+    }
+    tids = {1: 1, 2: 1, 3: 2, 4: 3}
+    deps.read.mails = {
+        i: MailText(replace(row(i), thread_id=tids[i], sender_name=f"보낸이{i}"), (), body, ())
+        for i, body in bodies.items()
+    }
+    deps.read.cards = {
+        1: ports.ThreadCard("카드 요약은 보이지 않아야 함", (), (_card_item(1),), 0),
+    }
+    deps.read.period = ports.PeriodThreads(
+        threads
+        or (
+            ports.PeriodThread(1, (1, 2), 2, 0, "2026-11-02Z"),
+            ports.PeriodThread(2, (3,), 1, 1, "2026-11-03Z"),
+            ports.PeriodThread(3, (4,), 1, 0, "2026-11-04Z"),
+        ),
+        total=len(threads) if threads else 3,
+        record_only=1,
+    )
+    return deps
+
+
+def _digest(deps, ledger=None, **args):
+    args = {"period": "2026-11-01~2026-11-30", **args}
+    return Executor(deps, ledger or Ledger(), Budget(), lambda: None).execute(tool("digest_period", **args))
+
+
+def test_digest_period_picks_threads_with_llm_and_shows_original_sentences():
+    deps = _digest_deps({"threads": [2, 1]})
+    ledger = Ledger()
+    text = _digest(deps, ledger, question="급한 이슈", limit=2)
+    lines = text.splitlines()[1:]
+    assert lines[0] == (
+        "기간 정리 [1]: 2026-11-01~2026-11-30 · 스레드 3개(기록 전용만 있는 스레드 1개 뺌) · "
+        "후보 3개 중 2개를 질문 기준으로 고름"
+    )
+    assert lines[1].startswith("납품 일정 3 | 이 기간 1통(나에게 직접 1) | ")
+    assert lines[2] == "  [2] 2026-11-03 보낸이3: 그린로드 충전 중단이 재발했습니다."
+    assert lines[3].startswith("납품 일정 2 | 이 기간 2통 | ")
+    # 최근 메일 먼저, 인사·호칭 줄은 건너뛴 첫 문장 원문
+    assert lines[4] == "  [3] 2026-11-02 보낸이2: 검수는 그 다음 주에 진행합니다."
+    assert lines[5] == "  [4] 2026-11-01 보낸이1: 납품은 11월 20일로 확정되었습니다."
+    assert lines[6].startswith("  [5] 요청(안내용): 납품 안내문 준비")
+    assert "카드 요약" not in text and "TMS" not in text
+    stage, messages, _, _ = deps.llm.calls[0]
+    assert stage == "qa_digest_rank" and "급한 이슈" in messages[0].content
+    assert "카드 요약은 보이지 않아야 함" in messages[0].content  # 고르기 입력에는 쓴다
+    query = ledger.get(1)
+    assert (query.tool, query.count, query.mail_ids) == ("digest_period", 3, (1, 2, 3))
+    assert query.conditions["method"] == "llm" and query.conditions["question"] == "급한 이슈"
+    assert [ledger.get(n).kind for n in (2, 3, 4, 5)] == ["passage"] * 4
+    assert ledger.get(2).text == "그린로드 충전 중단이 재발했습니다."
+
+
+@pytest.mark.parametrize("response", [RuntimeError("down"), {"threads": "x"}])
+def test_digest_period_falls_back_to_score_order_when_ranking_fails(response):
+    deps = _digest_deps(response)
+    text = _digest(deps, question="주요 이슈", limit=2)
+    assert "후보 3개 중 2개를 점수 순으로 보임(고르기 실패)" in text
+    assert text.index("납품 일정 2") < text.index("납품 일정 3")
+
+
+def test_digest_period_without_question_or_few_candidates_skips_the_model():
+    deps = _digest_deps()
+    assert "점수 순으로 보임" in _digest(deps, limit=2)
+    assert "후보 3개 중 3개" in _digest(deps, question="주요 이슈", limit=5)
+    assert deps.llm.calls == []
+
+
+def test_digest_period_passes_topic_and_to_me_and_reports_fallbacks():
+    deps = _digest_deps()
+    deps.read.period = replace(deps.read.period, keyword_hits=0)
+    text = _digest(deps, topic="EG250 인버터", to_me=True)
+    assert deps.read.period_calls[-1][3] == ("eg250", "인버터")
+    assert "주제 낱말에 맞는 메일이 없어 기간 전체에서 고름" in text
+    # to_me: 나에게 직접 온 메일이 있는 스레드만
+    assert "납품 일정 3" in text and "납품 일정 2 |" not in text
+
+
+def test_digest_period_caps_candidates_at_60_and_says_so():
+    threads = tuple(ports.PeriodThread(1, (1,), 1, 0, "2026-11-01Z") for _ in range(60))
+    deps = _digest_deps({"threads": [1]}, threads=threads)
+    deps.read.period = replace(deps.read.period, total=75)
+    text = _digest(deps, question="주요 이슈", limit=1)
+    assert "후보 75개 중 60개만 검토(기간·주제를 좁히면 더 정확)" in text
+    assert deps.read.period_calls[-1][2] is False
+    assert deps.llm.calls[0][1][0].content.count('"n":') == 60
+
+
+def test_digest_period_drops_items_then_extra_mail_lines_then_threads(monkeypatch):
+    deps = _digest_deps()
+    monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", 330)
+    ledger = Ledger()
+    text = _digest(deps, ledger)
+    assert len(text) <= 330
+    assert "납품 안내문 준비" not in text and "검수는 그 다음 주에" in text
+    assert "납품은 11월 20일로" not in text  # 둘째 메일 줄은 항목 다음에 뺀다
+    shown = {ledger.get(n).text for n in ledger.numbers if ledger.get(n).kind == "passage"}
+    assert "납품은 11월 20일로 확정되었습니다." not in shown
+
+
+def test_find_people_without_match_says_so():
+    deps = setup()
+    deps.read.people_records = []
+    deps.read.mention = [("hanbit.example", 4), ("z.example", 1)]
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="한빛모터텍"))
+    assert "맞는 사람 없음" in text
+    # 이름·서명에 없는 기관 이름은 그 이름이 나온 메일의 바깥 도메인으로 알린다.
+    expected = "제목·본문에 이 말이 나온 메일의 바깥 도메인: hanbit.example 4통, z.example 1통"
+    assert text.splitlines()[-1] == expected
+    assert deps.read.mention_calls == [(["한빛모터텍"], ("x",))]
+    assert ledger.get(1).conditions["mention_domains"] == [["hanbit.example", 4], ["z.example", 1]]
+
+
+def test_find_people_with_match_still_shows_mention_domains():
+    # 옛 도메인 사람만 맞아도 본문에 나온 새 도메인을 알린다(1차 측정 L-09 "제이원기어").
+    deps = setup()
+    deps.read.people_records = [
+        ports.PersonRecord("a@jwgear.example", ("제이원 담당",), 2, 0, None, None, ())
+    ]
+    deps.read.mention = [("jw-drive.example", 6), ("jwgear.example", 2)]
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="제이원"))
+    lines = text.splitlines()
+    assert lines[-2] == "도메인: jwgear.example 1명"
+    assert (
+        lines[-1] == "제목·본문에 이 말이 나온 메일의 바깥 도메인: jw-drive.example 6통, jwgear.example 2통"
+    )
+    assert ledger.get(1).conditions["mention_domains"][0] == ["jw-drive.example", 6]
 
 
 def test_hundred_mail_thread_result_is_capped_with_remainder_count():
@@ -176,14 +688,14 @@ def test_thread_mails_drops_all_summaries_before_dropping_middle_mails(monkeypat
     monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", len(full) - 1)
     no_summaries, ledger = _thread_result(deps, view="mails")
     assert "한 줄(안내용)" not in no_summaries and "메일 안내" not in no_summaries
-    assert '"mail_id": 5' in no_summaries and "회신 대상 [6]" in no_summaries
+    assert "#5 " in no_summaries and "회신 대상 [6]" in no_summaries
     assert ledger.numbers == set(range(1, 11))
 
     limit = len(no_summaries) - 1
     monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", limit)
     text, ledger = _thread_result(deps, view="mails")
     assert len(text) <= limit and "외 4통" in text
-    assert '"mail_id": 5' not in text and "회신 대상" not in text and "메일 안내" not in text
+    assert "#5 " not in text and "회신 대상" not in text and "메일 안내" not in text
     assert ledger.get(1).mail_ids == tuple(range(1, 10))
     assert [ledger.get(n).mail_id for n in sorted(ledger.numbers - {1})] == [1, 2, 7, 8, 9]
     assert all(f"[{n}]" in text for n in ledger.numbers)
@@ -261,7 +773,7 @@ def test_thread_without_card_shows_compact_overview():
     assert text.splitlines() == [
         DATA_BANNER,
         "스레드 [1]: 납품 일정 1 | 참여: 담당자 | 기간 2026-11-01 | 1통",
-        f"마지막 [2] {json.dumps(row_header(row()), ensure_ascii=False)} 요약(안내용): 안내용 요약",
+        f"마지막 [2] {mail_line(row_header(row()))} 요약(안내용): 안내용 요약",
         "항목: 카드 없음",
         "메일 1통 — 메일 줄은 view=mails",
         "관련 스레드 없음",
@@ -272,8 +784,9 @@ def test_thread_without_card_shows_compact_overview():
 @pytest.mark.parametrize(
     "name,args",
     [
-        ("count_mails", {"date_from": "bad"}),
-        ("count_mails", {"state": "excluded"}),
+        ("list_mails", {"date_from": "2026-09-01"}),
+        ("semantic_search", {"query": "x", "date_to": "2026-09-01"}),
+        ("count_mails", {}),
         ("explore", {"task": "x", "mail_id": 1}),
         ("explore", {"task": "x", "mail_ids": [True]}),
         ("explore", {"task": "x", "mail_ids": [1, 2, 3, 4, 5, 6]}),
@@ -662,6 +1175,25 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     from hashlib import sha256
 
     # 기준 aaee172에서 grep을 제외하면 두 모드의 나머지 도구 이름·설명·인자가 같아야 한다.
+    # 2026-11-27 거르기 도구(목록 조건 확장, digest_period, find_people)로 의도해 바꿨다.
+    # 2026-11-27 count_mails를 list_mails의 limit 0으로 합치고 folders·state를 뺐다.
+    # 2026-11-28 sql_search를 없애고 list_mails에 subject·mail_ids·show·group_by를 더했다.
+    # 2026-11-28 list_mails의 participant를 recipient로 바꾸고 sender·recipient에 인자 설명을 붙였다.
+    # 2026-11-28 to_me·direction을 없애고 sender·recipient(To)·cc의 me·! 값으로 옮겼다.
+    # 2026-11-28 '배포 목록으로 받은 메일'을 '내가 받는 사람·참조에 없는 받은 메일'로 고쳐 적었다.
+    # 2026-11-28 list_mails limit 최대를 50에서 20으로 줄였다.
+    # 2026-11-28 list_mails의 limit(수만 세기 포함)을 없앴다.
+    # 2026-11-28 list_mails의 날짜·첨부·순서·쪽 인자에 설명을 붙이고 recipient·domains 설명을 보탰다.
+    # 2026-11-28 list_mails 설명을 예시·AND/OR 규칙으로 다시 쓰고 사람 인자의 !를 '뺀다'로 풀어 적었다.
+    # 2026-11-28 요약 안내를 '각 메일 목록은 요약을 포함하며 근거는 원문을 참고한다'로 바꿨다(사용자 문구).
+    # 2026-11-28 list_mails 설명에서 인자 설명과 겹치는 글(offset·group_by·OR)을 빼고 예시·쓰는 법만 남겼다.
+    # 2026-11-28 list_mails 인자 설명을 보강했다(시작·끝날, 대소문자 무시, false, 도메인 전체, 값별 뜻).
+    # 2026-11-28 list_mails 설명의 예를 쓰임새 셋과 그 인자 값으로 줄였다.
+    # 2026-11-28 날짜 도구 셋의 date_from·date_to를 period 하나로 합쳤다(달력·상대 기간·날짜 범위).
+    # 2026-11-28 recipient=me를 받은 메일 전부로 넓히고 to_me(To에 나)를 더했다. sender의 !me는 안내로 돌린다.
+    # 2026-11-28 cc를 없애고 !를 NOT(조건에 맞는 메일 중 그 사람을 뺀다)으로 설명했다. !me 안내도 없앴다.
+    # 2026-11-28 참·거짓 to_me를 사람 인자 to(받는 사람 To 칸, me·! 같은 모양)로 바꿨다.
+    # 2026-11-28 list_mails 설명의 ! 예시를 받는 사람 쪽(참조로만 들어간 메일)으로 바꿨다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -669,6 +1201,6 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "95249706d8ebd2d5ef129b515e3074b9176dcc4eabb81c45f0890f82217a0eb1",
-        "07fa08aa6beba8fec79670e975c917dc9109c33478cf605fe0603085a60bce3a",
+        "6ead66bae57c99a121afbdc975642192771199e15550066514344cb3d018c2dd",
+        "ca2c2b1f8f61623ea051fa54a6e5db0351011666717e9778ec326ddd2d802e1e",
     ]

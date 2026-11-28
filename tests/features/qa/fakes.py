@@ -135,12 +135,28 @@ class FakeRead:
         return self.owner
 
     def count_mails(self, query):
+        self.queries = [*getattr(self, "queries", []), query]
         return len(self.mails)
 
-    def list_mails(self, query, *, newest_first=True, limit=20):
-        return sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)[
-            :limit
-        ]
+    def list_mails(self, query, *, newest_first=True, limit=20, offset=0):
+        self.queries = [*getattr(self, "queries", []), query]
+        rows = sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)
+        return rows[offset : offset + limit]
+
+    def period_threads(self, date_from, date_to, *, include_record_only=False, candidates=40, keywords=()):
+        call = (date_from, date_to, include_record_only, tuple(keywords))
+        self.period_calls = [*getattr(self, "period_calls", []), call]
+        return replace(self.period, threads=self.period.threads[:candidates])
+
+    def mention_domains(self, tokens, *, exclude=(), limit=5):
+        self.mention_calls = [*getattr(self, "mention_calls", []), (list(tokens), tuple(exclude))]
+        return getattr(self, "mention", [])[:limit]
+
+    def people(self, tokens, *, addresses=()):
+        records = getattr(self, "people_records", [])
+        if addresses:
+            return [p for p in records if p.address in {a.lower() for a in addresses}]
+        return list(records)
 
     def mails_with_attachment(self, name, *, newest_first=False, limit=20):
         self.attachment_calls = [*getattr(self, "attachment_calls", []), (name, newest_first, limit)]
@@ -328,6 +344,16 @@ class FakeRead:
 
     def mailbox_filter(self, query):
         return {}
+
+    def mail_details(self, mail_ids):
+        self.detail_calls = [*getattr(self, "detail_calls", []), list(mail_ids)]
+        details = getattr(self, "details", {})
+        return {mid: details[mid] for mid in mail_ids if mid in details}
+
+    def group_mails(self, query, by):
+        self.queries = [*getattr(self, "queries", []), query]
+        self.group_calls = [*getattr(self, "group_calls", []), by]
+        return list(getattr(self, "groups", []))
 
 
 class FakeSearch:

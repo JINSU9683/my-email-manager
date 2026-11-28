@@ -5,6 +5,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.features.qa import tools
 from mailmgr.features.qa.compact import trim_messages
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.graph import run
@@ -83,20 +84,21 @@ def test_text_call_accepts_only_one_valid_known_call():
 
 def test_unsourced_units_rejected_once_then_dropped():
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
     result = run("몇 통?", deps=deps, budget=Budget(max_calls=3))
-    # 숫자 없는 집계 주장은 모델이 허용해도 코드가 제거한다.
-    assert result.answer.outcome == "unknown" and result.answer.removed_count == 2
+    # 근거 없는 문장만 빠진다. 수 주장은 근거 확인 모델이 판단한다(수만 세기 근거는 2026-11-28에 없앴다).
+    assert result.answer.outcome == "partial" and result.answer.removed_count == 1
+    assert "한 통입니다" in result.answer.answer_md
     assert "근거 없는 사실" not in result.answer.answer_md
 
 
 def test_correction_names_unsourced_sentence_and_available_numbers():
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="1통입니다.", not_found=[]),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
@@ -109,7 +111,7 @@ def test_correction_names_unsourced_sentence_and_available_numbers():
 
 def test_call_limit_forces_finalize_with_submit_only():
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -125,7 +127,7 @@ def test_time_limit_forces_finalize():
     clock = [0.0]
     budget = Budget(time_limit_s=20, clock=lambda: clock[0])
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="", not_found=[]),
         after_call=lambda: clock.__setitem__(0, 21),
     )
@@ -140,7 +142,7 @@ def test_finalize_without_valid_submit_is_unknown():
 
 
 def test_multiple_tool_calls_run_first_three_and_submit_must_be_alone():
-    calls = tuple(tool("count_mails", sender=f"sender{i}@x") for i in range(5))
+    calls = tuple(tool("list_mails", sender=f"sender{i}@x") for i in range(5))
     deps = setup(
         LlmResult("", 1, "fake", "fake", tool_calls=calls),
         LlmResult(
@@ -148,18 +150,19 @@ def test_multiple_tool_calls_run_first_three_and_submit_must_be_alone():
             1,
             "fake",
             "fake",
-            tool_calls=(tool("submit_answer", answer="", not_found=[]), tool("count_mails")),
+            tool_calls=(tool("submit_answer", answer="", not_found=[]), tool("list_mails")),
         ),
         tool("submit_answer", answer="", not_found=[]),
     )
     result = run("질문", deps=deps)
-    assert len(result.ledger.numbers) == 3
+    queries = [n for n in result.ledger.numbers if result.ledger.get(n).kind == "query"]
+    assert len(queries) == 3
     assert result.main_calls == 3
 
 
 def test_main_history_keeps_provider_message_with_local_ids_and_first_three():
     deps = setup(
-        signed(*(tool("count_mails", sender=f"s{i}") for i in range(5))),
+        signed(*(tool("list_mails", sender=f"s{i}") for i in range(5))),
         tool("submit_answer", answer="", not_found=[]),
     )
     run("질문", deps=deps)
@@ -175,11 +178,11 @@ def test_main_history_keeps_provider_message_with_local_ids_and_first_three():
 
 
 def test_trimming_keeps_provider_values_of_tool_call_message():
-    original = signed(tool("count_mails", sender="kim" * 200)).message
+    original = signed(tool("list_mails", sender="kim" * 200)).message
     messages = [
         HumanMessage("질문"),
         original,
-        ToolMessage("자료 " * 500, tool_call_id="g0", name="count_mails"),
+        ToolMessage("자료 " * 500, tool_call_id="g0", name="list_mails"),
     ]
     trimmed = trim_messages(messages, 300)
     ai = trimmed[1]
@@ -241,7 +244,7 @@ def test_keyword_only_notice():
 
 def test_count_question_cites_query_with_mailbox_filter():
     deps = setup(
-        tool("count_mails", sender="other"),
+        tool("list_mails", sender="other"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -278,11 +281,11 @@ def test_followup_reads_previous_source_mail():
 def test_in_run_trimming_keeps_evidence_citable():
     deps = setup(
         tool("list_mails"),
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        # 메인 도구 설명(grep·sql_search 포함 약 7,600자)을 빼고도 결과 둘을 줄여 담을 만큼.
-        input_chars=10700,
+        # 메인 도구 설명(period 포함 약 8,500자)을 빼고도 결과 둘을 줄여 담을 만큼.
+        input_chars=11000,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)
@@ -294,7 +297,7 @@ def test_in_run_trimming_keeps_evidence_citable():
     assert "이전 도구 결과 생략" in old_result.text
     assert "[2]" in old_result.text
     assert all(
-        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 10700
+        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 11000
         for stage, ms, ts, _ in deps.llm.calls
         if stage == "qa_main"
     )
@@ -340,7 +343,7 @@ def stages(deps):
 def test_coverage_sends_back_once_then_accepts_second_submit():
     answer = "1통입니다. [1]"
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer=answer, not_found=[]),
         covered("누가 보냈는가"),
         # 두 번째 제출은 여전히 빠졌어도 점검 없이 받는다.
@@ -391,7 +394,7 @@ def test_coverage_skipped_on_last_call():
     # 마무리 호출의 경우는 test_call_limit_forces_finalize_with_submit_only가 본다.
     # 마지막 메인 호출의 제출도 되돌려도 다시 낼 호출이 없으므로 점검하지 않는다.
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -402,7 +405,7 @@ def test_coverage_skipped_on_last_call():
 def test_coverage_skipped_when_time_is_short():
     clock = [0.0]
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
         after_call=lambda: clock.__setitem__(0, clock[0] + 35),
@@ -414,7 +417,7 @@ def test_coverage_skipped_when_time_is_short():
 def test_coverage_correction_caps_listed_parts():
     long = "가" * 200
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=["명단"]),
         covered(long, *(f"항목{i}" for i in range(6))),
         tool("submit_answer", answer="1통입니다. [1]", not_found=["명단"]),
@@ -469,7 +472,7 @@ def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
     deps = setup(
         signed(
             tool("find_attachment", name="  CAFE\u0301\tStraße  "),
-            tool("count_mails"),
+            tool("list_mails"),
             tool("find_attachment", limit=20, order="oldest", name="café strasse"),
         ),
         tool("find_attachment", name="다른 파일"),
@@ -480,7 +483,8 @@ def test_repeated_valid_tool_conditions_reuse_only_the_first_call_numbers():
     assert deps.read.attachment_calls == [("  CAFE\u0301\tStraße  ", False, 20), ("다른 파일", False, 20)]
     repeat = deps.llm.calls[1][1][-1].text
     assert "이미 본 결과입니다. 앞 결과의 근거 번호 [1], [2]를 쓰세요" in repeat
-    assert result.ledger.numbers == {1, 2, 3, 4, 5}
+    # list_mails는 조회 근거와 메일 줄 하나를 더한다.
+    assert result.ledger.numbers == {1, 2, 3, 4, 5, 6}
     assert result.process["steps"][2] == {
         "tool": "find_attachment",
         "conditions": {"name": "café strasse", "order": "oldest", "limit": 20},
@@ -547,9 +551,11 @@ def test_sh_query_result_is_given_to_verifier_and_citation():
     assert evidence["conditions"] == {"command": command} and evidence["output_lines"] == 1
 
 
-def test_repeated_tool_lists_at_most_thirty_evidence_numbers():
+def test_repeated_tool_lists_at_most_thirty_evidence_numbers(monkeypatch):
+    # 목록 한 쪽은 최대 20통이라, 근거 번호가 30개를 넘는 반복을 만들려고 기본 쪽 크기만 늘린다.
+    monkeypatch.setattr(tools, "LIST_LIMIT", 50)
     deps = setup(
-        signed(tool("list_mails", limit=50), tool("list_mails", limit=50)),
+        signed(tool("list_mails"), tool("list_mails")),
         tool("submit_answer", answer="", not_found=[]),
     )
     deps.read.mails = {i: MailText(row(i), (), BODY, ()) for i in range(1, 36)}
@@ -563,16 +569,16 @@ def test_repeated_tool_lists_at_most_thirty_evidence_numbers():
 def test_tools_from_previous_turn_are_executed_again():
     history = [{"seq": 1, "question": "메일 수?", "answer": "1통입니다.", "citations": []}]
     deps = setup(
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="", not_found=[]),
-        tool("count_mails"),
+        tool("list_mails"),
         tool("submit_answer", answer="", not_found=[]),
     )
 
     run("메일 수?", deps=deps)
     result = run("다시 세어 줘", history, deps=deps)
 
-    assert result.ledger.get(1).tool == "count_mails"
+    assert result.ledger.get(1).tool == "list_mails"
     assert "이미 본 결과" not in deps.llm.calls[4][1][-1].text
 
 
@@ -580,7 +586,7 @@ def test_identical_plan_and_resubmitted_answer_are_accepted():
     plan = tool("plan", items=[{"text": "메일 수", "done": True}])
     answer = tool("submit_answer", answer="1통입니다. [1]", not_found=[])
     deps = setup(
-        signed(plan, plan, tool("count_mails")),
+        signed(plan, plan, tool("list_mails")),
         answer,
         covered("받은 날짜"),
         answer,
@@ -588,7 +594,7 @@ def test_identical_plan_and_resubmitted_answer_are_accepted():
     )
     result = run("메일 수?", deps=deps)
 
-    assert [s["tool"] for s in result.process["steps"][:3]] == ["plan", "plan", "count_mails"]
+    assert [s["tool"] for s in result.process["steps"][:3]] == ["plan", "plan", "list_mails"]
     assert all(not s.get("repeated") for s in result.process["steps"])
     assert result.answer.outcome == "answered"
 
@@ -599,7 +605,7 @@ def test_plan_is_passed_to_coverage_check():
             tool(
                 "plan", items=[{"text": "몇 통인가", "done": False}, {"text": "누가 보냈나", "done": False}]
             ),
-            tool("count_mails"),
+            tool("list_mails"),
         ),
         tool("plan", items=[{"text": "몇 통인가", "done": True}, {"text": "누가 보냈나", "done": True}]),
         tool("submit_answer", answer="1통입니다. [1]", not_found=["보낸 사람"]),

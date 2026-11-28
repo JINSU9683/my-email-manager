@@ -26,6 +26,7 @@ AGENTS = [
     "qa_explore",
     "qa_verify",
     "qa_inquiry",
+    "qa_digest_rank",
     "qa_compact",
     "qa_coverage",
 ]

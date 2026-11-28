@@ -36,20 +36,32 @@ def test_unit_missing_in_reply_is_unsupported():
     assert check(setup({"units": []}), "제목 [1]", ledger) == ()
 
 
-@pytest.mark.parametrize(
-    "text,expected",
-    [
-        ("총 17통 [1]", (0,)),
-        ("총 117통 [1]", ()),
-        ("총 7통 [1]", ()),
-        ("조회 결과는 17, 모두 확인했습니다. [1]", (0,)),
-        ("조회 결과 17.5통 [1]", ()),
-    ],
-)
-def test_count_claim_must_contain_result_number(text, expected):
+def test_count_sentences_are_judged_by_the_verify_model_with_the_total():
+    # 수만 세기("메일 수" 근거)는 없어졌다. 목록 근거의 전체 수는 근거 확인 모델이 보고 판단한다.
     ledger = Ledger()
-    ledger.add_query("count_mails", {}, 17)
-    assert check(setup({"units": [{"n": 1, "supported": True}]}), text, ledger) == expected
+    ledger.add_query("list_mails", {}, 17, mail_ids=(1, 2), label="메일 목록")
+    deps = setup({"units": [{"n": 1, "supported": False}]})
+    assert check(deps, "총 7통 [1]", ledger) == ()
+    assert '"count": 17' in deps.llm.calls[-1][1][0].text
+
+
+def test_verify_input_shows_mail_dates_in_local_time():
+    from datetime import datetime
+
+    stamp = "2026-09-02T23:50:32Z"
+    local = datetime.fromisoformat("2026-09-02T23:50:32+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
+    ledger = Ledger()
+    ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header={"mail_id": 1, "date": stamp})
+    deps = setup({"units": [{"n": 1, "supported": True}]})
+    check(deps, "납품 [1]", ledger)
+    sent = deps.llm.calls[-1][1][0].text
+    assert local in sent and stamp not in sent
+
+
+def test_mail_list_evidence_does_not_need_the_total_in_each_line():
+    ledger = Ledger()
+    ledger.add_query("list_mails", {}, 17, mail_ids=(1, 2), label="메일 목록")
+    assert check(setup({"units": [{"n": 1, "supported": True}]}), "- 납품 일정 메일 [1]", ledger) == (0,)
 
 
 def test_batches_of_twelve():

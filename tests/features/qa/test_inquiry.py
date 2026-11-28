@@ -24,6 +24,21 @@ def test_only_inquiries_latest_first_with_limit():
     assert result.evidence and result.notices == ()
 
 
+def test_inquiry_input_shows_mail_dates_in_local_time():
+    from dataclasses import replace
+    from datetime import datetime
+
+    deps = setup({"mails": [{"n": 1, "inquiry": True}]})
+    candidates(deps.read, 1)
+    deps.read.candidates = [
+        replace(c, row=replace(c.row, date="2026-09-02T23:50:32Z")) for c in deps.read.candidates
+    ]
+    run(deps)
+    local = datetime.fromisoformat("2026-09-02T23:50:32+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
+    sent = deps.llm.calls[-1][1][0].text
+    assert local in sent and "23:50:32Z" not in sent
+
+
 def test_batches_of_ten_and_missing_is_not_inquiry():
     deps = setup({"mails": [{"n": 1, "inquiry": True}]}, {"mails": [{"n": 11, "inquiry": True}]})
     candidates(deps.read, 11)

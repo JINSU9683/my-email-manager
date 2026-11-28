@@ -113,6 +113,7 @@ STAGE_LABELS = {
     "qa_explore": "읽기·탐색",
     "qa_verify": "근거 확인",
     "qa_inquiry": "문의 판정",
+    "qa_digest_rank": "기간 정리 고르기",
     "qa_compact": "대화 요약",
     "qa_coverage": "답 점검",
 }
