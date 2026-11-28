@@ -10,3 +10,4 @@
 - [LLM 실행·연결과 에이전트](llm-agent-reference.md) - Ollama, 로컬 모델 라이선스, LangChain 연결, LangGraph(질문 탭 사용 방식), Phoenix
 - [웹앱과 실행 환경](app-runtime-reference.md) - FastAPI, pywebview, react-markdown, 스케줄링, uv
 - [적재 단계 구조화 근거 자료](ingest-structuring-reference.md) - 스레드 문맥, 문맥을 붙인 색인, 요약 계층과 그래프 색인, 장기 기억, 메일 과제 추출, 문맥 관리 논문·사례
+- [오픈소스 이메일 매니저 유사 프로젝트](email-manager-landscape-reference.md) - Outlook·PST 수집, 로컬 검색, 근거 기반 질의응답과 메일 자동화 관점에서 비교한 오픈소스 10개
