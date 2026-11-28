@@ -5,23 +5,24 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future, TimeoutError
 from contextlib import suppress
 from datetime import date
+from functools import cached_property
 from threading import Thread
 from time import perf_counter
 from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
 
-from mailmgr.core.config.start_date import in_range
 from mailmgr.core.embedding import Embedding, EmbeddingNotReady
 from mailmgr.core.embedding.readiness import query_readiness_budget
 from mailmgr.core.jobs import GpuLease
 from mailmgr.core.llm import RateLimited
 from mailmgr.features.search.adapters.kiwi import Tokenizer, default_tokenizer
 from mailmgr.features.search.adapters.reranker import Reranker, RerankerUnavailable
+from mailmgr.features.search.domain.filenames import filename_key
 from mailmgr.features.search.domain.query import (
     MAX_QUERY_LENGTH,
     TUNING,
@@ -43,7 +44,6 @@ from mailmgr.features.search.domain.rules import (
     without_signature,
 )
 from mailmgr.features.search.filenames import (
-    attachments_by_name,
     filename_index_ready,
     keyword_filenames,
     nearest_filenames,
@@ -89,14 +89,27 @@ def _bounded(
 
 
 _VECTOR_BASE = (
-    "SELECT c.*,v.distance FROM chunk_vec v JOIN index_chunk c ON c.id=v.chunk_id"
+    "SELECT c.id,c.owner_kind,c.owner_key,v.distance FROM chunk_vec v JOIN index_chunk c ON c.id=v.chunk_id"
     " WHERE v.embedding MATCH ? AND k=?"
 )
-# 첨부를 빼면 메일 본문 조각만 고른다(sqlite-vec 메타데이터 필터라 k개는 거른 뒤 기준이다).
-VECTOR_SQL = {
-    True: _VECTOR_BASE + " ORDER BY v.distance",
-    False: _VECTOR_BASE + " AND v.owner_kind='mail' ORDER BY v.distance",
-}
+_MAIL_CHUNKS = (
+    "SELECT c.id FROM eligible_mail e JOIN index_chunk c"
+    " ON c.owner_kind='mail' AND c.owner_key=CAST(e.id AS TEXT)"
+)
+_SHARED_CHUNKS = (
+    "SELECT c.id FROM ("
+    " SELECT a.blob_hash FROM eligible_mail e JOIN attachment a ON a.mail_id=e.id"
+    " WHERE a.blob_hash IS NOT NULL UNION"
+    " SELECT b.blob_hash FROM eligible_mail e JOIN body_image b ON b.mail_id=e.id"
+    ") f JOIN index_chunk c ON c.owner_key=f.blob_hash AND c.owner_kind IN ('attachment','image')"
+)
+_MAIL_STAMP = "COALESCE(NULLIF(m.received_at,''), NULLIF(m.sent_at,''))"
+_ATTACHMENT_NAMES = "SELECT mail_id,filename FROM attachment WHERE is_inline=0 AND filename IS NOT NULL"
+_VEC_MAX_K = 4096
+_KEYWORD_RANK = (
+    "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?,?) AS score FROM mail_fts"
+    " JOIN fts_doc d ON d.docid=mail_fts.rowid WHERE mail_fts MATCH ? AND d.live=1"
+)
 WORD_COLUMNS = {True: "{subject body attachments}", False: "{subject body}"}
 GRAM_COLUMNS = {True: ("grams", "file_grams"), False: ("grams",)}
 THREAD_CANDIDATES = 5
@@ -139,6 +152,13 @@ def nearest_thread_ids(
 
 def _word_expression(columns: str, words: Iterable[str]) -> str:
     return " OR ".join(columns + ' : "' + word.replace('"', '""') + '"' for word in words)
+
+
+def _probe_limit(limit: int) -> int:
+    # vec0의 k 상한이나 호출자가 지정한 0개 요청을 예비 조회가 바꾸지 않는다.
+    if 0 < limit < _VEC_MAX_K:
+        return min(_VEC_MAX_K, limit + max(4, limit // 8))
+    return limit
 
 
 def keyword_expression(tokenizer: Tokenizer, query: str, *, attachments: bool = True) -> str:
@@ -464,6 +484,11 @@ class _Request:
         self.s, self.conn, self.filters, self.attachments = service, conn, filters, attachments
         self.cutoff = service.cutoff()
         self.addresses = {a for p in people for a in p["addresses"]}
+        self.prefilter = (
+            bool(filters.from_date or filters.to_date or self.addresses) or self.cutoff is not None
+        )
+        self._eligible_sql, self._eligible_params = self._mail_eligibility()
+        self._allowed: dict[int, bool] = {}
         self.rows: dict[int, sqlite3.Row | None] = {}
         self.chunks: dict[int, tuple[int, int]] = {}  # mail → (best rank, chunk id)
         self.fields: dict[int, list[str]] = {}
@@ -475,7 +500,7 @@ class _Request:
         # 메일 → 이름으로 맞은 첨부 이름(키워드, 이름 벡터). 결과 줄의 "맞은 첨부 이름"에 더한다.
         self.keyword_names: dict[int, list[str]] = {}
         self.similar_names: dict[int, list[str]] = {}
-        self._name_owners: dict[str, list[tuple[int, str]]] | None = None
+        self._name_owners: dict[bool, dict[str, list[tuple[int, str]]]] = {}
 
     def encode(self, query: str) -> list[float]:
         """조각·첨부 이름·스레드 찾기는 질의 벡터를 함께 쓴다."""
@@ -487,11 +512,10 @@ class _Request:
         """이름 순위를 그 이름의 첨부를 가진 메일 순위로 바꾼다(메일마다 가장 좋은 이름 순위)."""
         if not keys:
             return []
-        if self._name_owners is None:
-            self._name_owners = attachments_by_name(self.conn)
+        owners = self._filename_owners(scoped=True in self._name_owners)
         best: dict[int, int] = {}
         for rank, key in enumerate(keys):
-            for mid, filename in self._name_owners.get(key, []):
+            for mid, filename in owners.get(key, []):
                 if not self.allowed(mid):
                     continue
                 best.setdefault(mid, rank)
@@ -500,17 +524,55 @@ class _Request:
                     names.append(filename)
         return sorted(best, key=lambda mid: (best[mid], mid))[: self.s.tuning.candidates]
 
+    def _filename_owners(self, *, scoped: bool) -> dict[str, list[tuple[int, str]]]:
+        if scoped not in self._name_owners:
+            scope = " AND EXISTS (" + self._eligible_sql + " AND m.id=attachment.mail_id)" if scoped else ""
+            params = self._eligible_params if scoped else ()
+            owners: dict[str, list[tuple[int, str]]] = {}
+            for mid, name in self.conn.execute(
+                _ATTACHMENT_NAMES + scope + " ORDER BY mail_id,ordinal", params
+            ):
+                key = filename_key(name)
+                if key:
+                    owners.setdefault(key, []).append((mid, name))
+            self._name_owners[scoped] = owners
+        return self._name_owners[scoped]
+
+    def _filename_keys(self, find: Callable[[int, Collection[str] | None], list[str]]) -> list[str]:
+        limit = self.s.tuning.filename_candidates
+        if not self.prefilter or limit <= 0:
+            return find(limit, None)
+        if self._broad_filter:
+            probe = _probe_limit(limit)
+            keys = find(probe, None)
+            if not keys:
+                return []
+            owners = self._filename_owners(scoped=False)
+            eligible = [key for key in keys if any(self.allowed(mid) for mid, _ in owners.get(key, []))]
+            if len(eligible) >= limit or len(keys) < probe:
+                return eligible[:limit]
+        return find(limit, self._filename_owners(scoped=True).keys())
+
     def filename_keyword(self, query: str) -> list[int]:
-        keys = keyword_filenames(
-            self.conn, query, tokenizer=self.s.tokenizer, limit=self.s.tuning.filename_candidates
+        if self.prefilter and not filename_index_ready(self.conn):
+            return []
+        keys = self._filename_keys(
+            lambda limit, name_keys: keyword_filenames(
+                self.conn, query, tokenizer=self.s.tokenizer, limit=limit, name_keys=name_keys
+            )
         )
         return self._filename_mails(keys, self.keyword_names)
 
     def filename_vector(self, query: str) -> list[int]:
         if not filename_index_ready(self.conn):
             return []
-        found = nearest_filenames(self.conn, self.encode(query), limit=self.s.tuning.filename_candidates)
-        return self._filename_mails([key for key, _ in found], self.similar_names)
+        vector = self.encode(query)
+        keys = self._filename_keys(
+            lambda limit, name_keys: [
+                key for key, _ in nearest_filenames(self.conn, vector, limit=limit, name_keys=name_keys)
+            ]
+        )
+        return self._filename_mails(keys, self.similar_names)
 
     def thread_candidates(self, query: str, check_cancel: Callable[[], None]) -> list[dict[str, int | float]]:
         if (
@@ -556,63 +618,129 @@ class _Request:
             ).fetchone()
         return self.rows[mid]
 
-    def allowed(self, mid: int) -> bool:
-        row = self.row(mid)
-        if row is None or row["is_restored"] or row["state"] not in {"indexed", "record_only"}:
-            return False
-        stamp = (row["received_at"] or row["sent_at"] or "")[:10]
-        if (self.filters.from_date or self.filters.to_date) and not stamp:
-            return False
-        if not in_range(row["received_at"] or row["sent_at"], self.cutoff):
-            return False
-        if (self.filters.from_date and stamp < self.filters.from_date) or (
-            self.filters.to_date and stamp > self.filters.to_date
-        ):
-            return False
+    def _mail_eligibility(self) -> tuple[str, tuple[str, ...]]:
+        rules = ["NOT m.is_restored"]
+        params = []
+        if self.cutoff is not None:
+            rules.append(_MAIL_STAMP + " >= ?")
+            params.append(self.cutoff)
+        if self.filters.from_date:
+            rules.append("substr(" + _MAIL_STAMP + ",1,10) >= ?")
+            params.append(self.filters.from_date)
+        if self.filters.to_date:
+            rules.append("substr(" + _MAIL_STAMP + ",1,10) <= ?")
+            params.append(self.filters.to_date)
         if self.addresses:
-            participants = {(row["sender_address"] or "").casefold()}
-            participants.update(
-                (r[0] or "").casefold()
-                for r in self.conn.execute("SELECT address FROM recipient WHERE mail_id=?", (mid,))
+            self.conn.create_function("mailmgr_search_casefold", 1, str.casefold, deterministic=True)
+            rules.append(
+                "(mailmgr_search_casefold(COALESCE(m.sender_address,'')) IN (SELECT value FROM json_each(?))"
+                " OR EXISTS (SELECT 1 FROM recipient r WHERE r.mail_id=m.id"
+                " AND mailmgr_search_casefold(COALESCE(r.address,'')) IN (SELECT value FROM json_each(?))))"
             )
-            if not participants & self.addresses:
-                return False
-        return True
+            addresses = json.dumps(sorted(self.addresses))
+            params.extend((addresses, addresses))
+        rules.append("s.state IN ('indexed','record_only')")
+        sql = "SELECT m.id FROM mail m JOIN mail_status s ON s.mail_id=m.id WHERE " + " AND ".join(rules)  # noqa: S608
+        return sql, tuple(params)
+
+    def allowed(self, mid: int) -> bool:
+        if mid not in self._allowed:
+            self._allowed[mid] = (
+                self.conn.execute(
+                    self._eligible_sql + " AND m.id=?", (*self._eligible_params, mid)
+                ).fetchone()
+                is not None
+            )
+        return self._allowed[mid]
+
+    @cached_property
+    def _broad_filter(self) -> bool:
+        # 표본은 실행 방법만 정한다. 필요한 적격 후보 수가 차지 않으면 언제나 범위를 직접 적용한다.
+        first, last = self.conn.execute(
+            "SELECT (SELECT min(id) FROM mail), (SELECT max(id) FROM mail)"
+        ).fetchone()
+        if first is None:
+            return False
+        sample_size = 16
+        positions = [first + (last - first) * i // (sample_size - 1) for i in range(sample_size)]
+        sample = self.conn.execute(
+            "SELECT DISTINCT (SELECT id FROM mail WHERE id >= value ORDER BY id LIMIT 1) FROM json_each(?)",
+            (json.dumps(positions),),
+        ).fetchall()
+        return sum(self.allowed(mid) for (mid,) in sample) * sample_size >= len(sample) * (sample_size - 1)
+
+    def _keyword_rows(self, expression: str) -> list[sqlite3.Row]:
+        order = " ORDER BY score,d.mail_id LIMIT ?"
+        args = (*self.s.tuning.bm25, expression)
+        limit = self.s.tuning.candidates
+        if self.prefilter and self._broad_filter:
+            probe = _probe_limit(limit)
+            rows = self.conn.execute(
+                "WITH ranked AS MATERIALIZED (" + _KEYWORD_RANK + order + ")"  # noqa: S608
+                " SELECT d.mail_id,d.docid,(SELECT count(*) FROM ranked) AS scanned FROM ranked d"
+                " WHERE EXISTS (" + self._eligible_sql + " AND m.id=d.mail_id)" + order,
+                (*args, probe, *self._eligible_params, limit),
+            ).fetchall()
+            if len(rows) == limit or (rows and rows[0]["scanned"] < probe):
+                return rows
+        scope = " AND d.mail_id IN (" + self._eligible_sql + ")" if self.prefilter else ""
+        params = self._eligible_params if self.prefilter else ()
+        return self.conn.execute(_KEYWORD_RANK + scope + order, (*args, *params, limit)).fetchall()
 
     def keyword(self, query: str) -> list[int]:
         expression = keyword_expression(self.s.tokenizer, query, attachments=self.attachments)
         if not expression:
             return []
-        rows = self.conn.execute(
-            "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?,?) AS score FROM mail_fts"
-            " JOIN fts_doc d ON d.docid=mail_fts.rowid WHERE mail_fts MATCH ? AND d.live=1"
-            " ORDER BY score,d.mail_id LIMIT ?",
-            (*self.s.tuning.bm25, expression, self.s.tuning.candidates),
-        ).fetchall()
-        result = []
+        rows = self._keyword_rows(expression)
+        if not rows:
+            return []
         words = self.s.tokenizer(query).split()
+        fields_to_check = (
+            ("subject", "body", "attachments", "grams", "file_grams")
+            if self.attachments
+            else ("subject", "body", "grams")
+        )
+        field_expressions = [
+            (
+                field,
+                " OR ".join(self.s.tokenizer.gram_phrases(query, (field,)))
+                if field in {"grams", "file_grams"}
+                else _word_expression(field, words),
+            )
+            for field in fields_to_check
+        ]
+        result = []
+        hit_fields = {}
         for row in rows:
             mid = int(row["mail_id"])
-            if not self.allowed(mid):
+            if not self.prefilter and not self.allowed(mid):
                 continue
             result.append(mid)
-            fields = self.fields.setdefault(mid, [])
-            fields_to_check = ("subject", "body", "attachments", "grams", "file_grams")
-            for field in fields_to_check if self.attachments else ("subject", "body", "grams"):
-                expr = (
-                    " OR ".join(self.s.tokenizer.gram_phrases(query, (field,)))
-                    if field in {"grams", "file_grams"}
-                    else _word_expression(field, words)
-                )
-                if (
-                    expr
-                    and self.conn.execute(
-                        "SELECT 1 FROM mail_fts WHERE rowid=? AND mail_fts MATCH ?", (row["docid"], expr)
-                    ).fetchone()
-                    and field not in fields
-                ):
-                    fields.append(field)
+            hit_fields[int(row["docid"])] = self.fields.setdefault(mid, [])
+        for field, expr in field_expressions:
+            if expr:
+                missing = {docid for docid, fields in hit_fields.items() if field not in fields}
+                for docid in self._keyword_field_hits(expr, missing):
+                    hit_fields[docid].append(field)
         return result
+
+    def _keyword_field_hits(self, expression: str, docids: set[int]) -> set[int]:
+        if not docids:
+            return set()
+        first, last = min(docids), max(docids)
+        if last - first < 4 * len(docids):
+            rows = self.conn.execute(
+                "SELECT rowid FROM mail_fts WHERE mail_fts MATCH ? AND rowid BETWEEN ? AND ?",
+                (expression, first, last),
+            )
+            return docids.intersection(row[0] for row in rows)
+        return {
+            docid
+            for docid in docids
+            if self.conn.execute(
+                "SELECT 1 FROM mail_fts WHERE rowid=? AND mail_fts MATCH ?", (docid, expression)
+            ).fetchone()
+        }
 
     def exact_identifiers(
         self, identifiers: set[str], limit: int, check_cancel: Callable[[], None]
@@ -686,18 +814,27 @@ class _Request:
                         return "attachments"
         return None
 
+    def _vector_rows(self, vector: bytes, limit: int, *, scoped: bool) -> list[sqlite3.Row]:
+        sql = _VECTOR_BASE
+        params: tuple[str, ...] = ()
+        if scoped:
+            source = _MAIL_CHUNKS + " UNION ALL " + _SHARED_CHUNKS if self.attachments else _MAIL_CHUNKS
+            sql = "WITH eligible_mail AS (" + self._eligible_sql + ") " + sql
+            sql += " AND v.chunk_id IN (" + source + ")"
+            params = self._eligible_params
+        if not self.attachments:
+            sql += " AND v.owner_kind='mail'"
+        return self.conn.execute(sql + " ORDER BY v.distance", (*params, vector, limit)).fetchall()
+
     def vector(self, query: str) -> list[int]:
         if self.conn.execute("SELECT 1 FROM index_chunk LIMIT 1").fetchone() is None:
             return []
         vector = sqlite_vec.serialize_float32(self.encode(query))
 
-        def find(limit: int) -> tuple[list[int], dict[int, int]]:
-            rows = self.conn.execute(
-                VECTOR_SQL[self.attachments],
-                (vector, limit),
-            ).fetchall()
+        def rank_mails(rows: list[sqlite3.Row], limit: int) -> tuple[list[int], dict[int, int], int]:
             distances: dict[int, float] = {}
             best_chunks: dict[int, int] = {}
+            eligible = 0
             for chunk in rows:
                 if chunk["owner_kind"] == "mail":
                     mids = [int(chunk["owner_key"])]
@@ -710,13 +847,25 @@ class _Request:
                             (chunk["owner_key"], chunk["owner_key"]),
                         )
                     ]
-                for mid in mids:
-                    if not self.allowed(mid):
-                        continue
+                owners = [mid for mid in mids if self.allowed(mid)]
+                for mid in owners:
                     distances.setdefault(mid, float(chunk["distance"]))
                     best_chunks.setdefault(mid, int(chunk["id"]))
+                eligible += bool(owners)
+                if eligible == limit:
+                    break
             ranked = sorted(distances, key=lambda mid: (distances[mid], mid))[: self.s.tuning.candidates]
-            return ranked, best_chunks
+            return ranked, best_chunks, eligible
+
+        def find(limit: int) -> tuple[list[int], dict[int, int]]:
+            if self.prefilter and self._broad_filter:
+                probe = _probe_limit(limit)
+                rows = self._vector_rows(vector, probe, scoped=False)
+                ranked, chunks, eligible = rank_mails(rows, limit)
+                if eligible == limit or len(rows) < probe:
+                    return ranked, chunks
+            ranked, chunks, _ = rank_mails(self._vector_rows(vector, limit, scoped=self.prefilter), limit)
+            return ranked, chunks
 
         result, best_chunks = find(self.s.tuning.vector_chunks)
         if len(result) < self.s.tuning.minimum_filtered:
