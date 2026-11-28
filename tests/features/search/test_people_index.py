@@ -122,3 +122,25 @@ def test_keyword_and_vector_candidates(store: Store) -> None:
     assert matcher.keyword("팀장") == ["suyeon.lee@x.example"]
     assert matcher.similar(LEE, limit=1)[0][0] == "suyeon.lee@x.example"
     assert PeopleMatcher(conn, None).similar(LEE) == []
+
+
+def test_unsigned_person_vector_text_uses_display_name_fields(store: Store) -> None:
+    with store.batch() as conn:
+        _person_mail(conn, 1, ("박지훈 책임매니저 (생산기술팀)", "p2@x.example"), ("나", "me@x.example"))
+    fake = FakeEmbedding()
+    runner, _ = indexer(store, fake)
+    run_index(runner)
+    assert "박지훈 책임매니저 (생산기술팀) · 생산기술팀 · 책임매니저" in _person_texts(fake)
+
+
+def test_past_title_is_searchable_by_keyword(store: Store) -> None:
+    with store.batch() as conn:
+        me = ("나", "me@x.example")
+        old, new = SignatureFields("", "시험팀", "과장"), SignatureFields("", "시험팀", "책임매니저")
+        _person_mail(conn, 1, ("소은영", "doyun@x.example"), me, signature="옛 서명", fields=old)
+        _person_mail(conn, 2, ("소은영", "doyun@x.example"), me, signature="새 서명", fields=new)
+    fake = FakeEmbedding()
+    runner, _ = indexer(store, fake)
+    run_index(runner)
+    assert keyword_people(store.writer, "과장") == ["doyun@x.example"]
+    assert "소은영 · 시험팀 · 책임매니저" in _person_texts(fake)

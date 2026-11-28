@@ -108,17 +108,81 @@ def split_signature_rule(signature: str, names: Sequence[str]) -> SignatureField
     found = {"org": "", "dept": "", "title": ""}
     for line in signature_lines(signature, names):
         for piece in _PIECE.split(line):
-            words = piece.split()
-            org, used = _org_words(words)
-            titles = [w for i, w in enumerate(words) if i not in used and w in TITLES]
-            rest = [w for i, w in enumerate(words) if i not in used and w not in TITLES]
-            if org and not found["org"]:
-                found["org"] = org
-            if titles and not found["title"]:
-                found["title"] = " ".join(titles)
-            if rest and _DEPT.search(rest[-1]) and not found["dept"]:
-                found["dept"] = " ".join(rest)
+            _fill_from_words(piece.split(), found)
     return SignatureFields(**found)
+
+
+def _fill_from_words(words: list[str], found: dict[str, str]) -> None:
+    """낱말 묶음 하나에서 기관·직함·부서를 읽어 아직 빈 칸만 채운다."""
+    org, used = _org_words(words)
+    titles = [w for i, w in enumerate(words) if i not in used and w in TITLES]
+    rest = [w for i, w in enumerate(words) if i not in used and w not in TITLES]
+    if org and not found["org"]:
+        found["org"] = org
+    if titles and not found["title"]:
+        found["title"] = " ".join(titles)
+    if rest and _DEPT.search(rest[-1]) and not found["dept"]:
+        found["dept"] = " ".join(rest)
+
+
+_NAME_PIECE = re.compile(r"[()\[\]<>/|,·]+")
+
+
+def display_name_fields(names: Sequence[str]) -> SignatureFields:
+    """표시 이름("박지훈 책임매니저 (생산기술팀)")에서 이름 뒤의 기관·부서·직함을 읽는다.
+
+    자주 쓴 표시 이름부터 보고 칸마다 처음 찾은 값을 쓴다. 첫 낱말이 부서처럼 끝나면 배포 목록이라 건너뛴다.
+    """
+    found = {"org": "", "dept": "", "title": ""}
+    for name in names:
+        pieces = [p.split() for p in _NAME_PIECE.split(name.replace("(주)", "㈜"))]
+        pieces = [p for p in pieces if p]
+        if not pieces or is_department(pieces[0][0]):
+            continue
+        pieces[0] = pieces[0][1:]  # 사람 이름
+        for words in pieces:
+            if words:
+                _fill_from_words(words, found)
+    return SignatureFields(**found)
+
+
+_HANGUL = re.compile(r"[가-힣]")
+
+
+def _same_value(a: str, b: str) -> bool:
+    """표기만 다른 같은 값: 공백·`|`·대소문자를 무시하고 한쪽이 다른 쪽을 포함한다."""
+    x, y = (re.sub(r"[\s|]+", "", v).casefold() for v in (a, b))
+    return x in y or y in x
+
+
+def field_changes(entries: Sequence[tuple[SignatureFields, str | None, int]]) -> dict[str, str]:
+    """칸 → 지금 값 바로 앞의 다른 값. 번갈아 쓴 서명·번역(한글과 영문)·표기 차이는 바뀐 것이 아니다."""
+    ordered = sorted(entries, key=lambda e: (e[1] or "", e[2]), reverse=True)
+    changes: dict[str, str] = {}
+    for name in FIELD_NAMES:
+        values = [v for e in ordered if (v := getattr(e[0], name))]
+        if not values:
+            continue
+        current = values[0]
+        i = next((i for i, v in enumerate(values) if not _same_value(v, current)), None)
+        if i is None:
+            continue
+        before = values[i]
+        if bool(_HANGUL.search(before)) != bool(_HANGUL.search(current)):
+            continue
+        if any(_same_value(v, current) for v in values[i + 1 :]):
+            continue
+        changes[name] = before
+    return changes
+
+
+def contact_fields(
+    entries: Sequence[tuple[SignatureFields, str | None, int]], names: Sequence[str]
+) -> tuple[SignatureFields, dict[str, int]]:
+    """서명 칸(칸마다 최신)을 먼저 쓰고, 빈 칸은 표시 이름에서 채운다. 표시 이름 값은 근거 메일이 없다."""
+    fields, evidence = merge_fields(entries)
+    shown = display_name_fields(names)
+    return SignatureFields(**{n: getattr(fields, n) or getattr(shown, n) for n in FIELD_NAMES}), evidence
 
 
 def merge_fields(

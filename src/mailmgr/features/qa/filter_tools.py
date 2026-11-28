@@ -28,9 +28,12 @@ RANK_SUMMARY_CHARS = 80
 
 def _contact_line(record: ContactRecord) -> str:
     """`이름 <주소> · 기관 · 부서 · 직함`. 빈 칸은 뺀다(서명 원문·날짜·통수는 보이지 않는다)."""
-    return " · ".join(
-        [f"{record.name} <{record.address}>", *(v for v in (record.org, record.dept, record.title) if v)]
-    )
+    values = [
+        f"{value}(이전 {record.previous[name]})" if name in record.previous else value
+        for name, value in (("org", record.org), ("dept", record.dept), ("title", record.title))
+        if value
+    ]
+    return " · ".join([f"{record.name} <{record.address}>", *values])
 
 
 def _thread_lines(record: ContactRecord) -> list[str]:
@@ -53,6 +56,7 @@ PEOPLE_COLUMNS = [
     "evidence_mail_id",
     "recent_thread",
     "busiest_thread",
+    "previous",
 ]
 
 
@@ -86,6 +90,7 @@ def find_people(
                 evidence[0] if evidence else None,
                 record.recent_thread[0] if record.recent_thread else None,
                 record.busiest_thread[0] if record.busiest_thread else None,
+                dict(record.previous) or None,
             ]
         )
         mail_ids.extend(m for m in evidence if m not in mail_ids)

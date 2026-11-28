@@ -377,6 +377,7 @@ def _contacts():
             {"org": 9, "dept": 9, "title": 3},
             (475, "[주간] PE팀 주간 회의 결과"),
             (240, "게이트 드라이버 공용 검토 회의"),
+            {"dept": "차량개발PM팀", "title": "책임"},
         ),
         ports.ContactRecord("ptd-all@v.example", "파워트레인개발실 전체"),
     ]
@@ -390,7 +391,11 @@ def test_find_people_shows_fields_and_threads_not_signatures():
     lines = text.splitlines()
     assert lines[1] == '조회 조건 [1]: 사람 찾기 "PE팀 팀장" · 2명'
     assert lines[2] == "나: 나 <me@x> · 볼트 · PE팀 · 책임연구원"
-    assert lines[3] == "1. 이수연 <lee@v.example> · 볼트모빌리티㈜ · 파워트레인개발실 PE팀 · 팀장"
+    # 바뀐 칸은 지금 값 뒤에 바로 앞 값을 짧게 붙인다(날짜 없음).
+    assert (
+        lines[3] == "1. 이수연 <lee@v.example> · 볼트모빌리티㈜ · "
+        "파워트레인개발실 PE팀(이전 차량개발PM팀) · 팀장(이전 책임)"
+    )
     assert lines[4] == "   최근 보낸 스레드: thread:475 [주간] PE팀 주간 회의 결과"
     assert lines[5] == "   가장 많이 보낸 스레드: thread:240 게이트 드라이버 공용 검토 회의"
     assert lines[6] == "2. 파워트레인개발실 전체 <ptd-all@v.example>"
@@ -410,6 +415,7 @@ def test_find_people_shows_fields_and_threads_not_signatures():
         "evidence_mail_id",
         "recent_thread",
         "busiest_thread",
+        "previous",
     ]
     assert evidence.conditions["rows"][0] == [
         "이수연",
@@ -420,6 +426,7 @@ def test_find_people_shows_fields_and_threads_not_signatures():
         9,
         475,
         240,
+        {"dept": "차량개발PM팀", "title": "책임"},
     ]
 
 

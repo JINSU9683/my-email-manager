@@ -19,7 +19,7 @@ from ruamel.yaml.error import YAMLError
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
-from mailmgr.core.contacts import is_department, merge_fields
+from mailmgr.core.contacts import contact_fields, field_changes, is_department
 from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
@@ -632,8 +632,9 @@ class QaReader:
             scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
             entries = signature_entries(self.conn, scope, prefix=self.cte)
             texts = {
+                # 예전 칸 값도 넣어 "과장"으로 물어도 지금은 책임매니저인 사람을 찾는다.
                 address: " ".join(
-                    [address, *names, *astuple(merge_fields(entries.get(address, []))[0])]
+                    [address, *names, *(v for f, _, _ in entries.get(address, []) for v in astuple(f) if v)]
                 ).casefold()
                 for address, names in book.items()
             }
@@ -663,7 +664,7 @@ class QaReader:
         names = tuple(json.loads(row[0] or "[]"))
         scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
         entries = signature_entries(self.conn, scope, prefix=self.cte, addresses=[address])
-        fields, evidence = merge_fields(entries.get(address, []))
+        fields, evidence = contact_fields(entries.get(address, []), names)
         threads = self.conn.execute(
             self.cte  # noqa: S608 - 고정 SQL
             + "SELECT m.thread_id,COALESCE(t.title,''),COUNT(*) AS n,MAX(COALESCE(m.time,'')) AS at"
@@ -690,6 +691,7 @@ class QaReader:
             evidence,
             (int(recent[0]), str(recent[1])) if recent else None,
             (int(busiest[0]), str(busiest[1])) if busiest else None,
+            field_changes(entries.get(address, [])),
         )
 
     def thread_of(self, mail_id: int) -> list[MailRow]:

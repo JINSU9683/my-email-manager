@@ -10,11 +10,11 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 
 import sqlite_vec  # type: ignore[import-untyped]
 
-from mailmgr.core.contacts import FIELD_NAMES, SignatureFields, merge_fields, split_signature_rule
+from mailmgr.core.contacts import FIELD_NAMES, SignatureFields, contact_fields, split_signature_rule
 from mailmgr.core.embedding import Embedding, EmbeddingNotReady, ModelMismatch
 from mailmgr.core.embedding.readiness import query_readiness_budget
 from mailmgr.core.store import now_utc
@@ -37,6 +37,7 @@ class PersonTarget:
     fields: SignatureFields
     text: str  # 벡터 입력
     input_hash: str
+    past: tuple[str, ...] = ()  # 서명에 나온 예전 칸 값(키워드 색인에만)
 
 
 def person_vector_text(name: str, fields: SignatureFields) -> str:
@@ -118,11 +119,16 @@ def person_targets(conn: sqlite3.Connection) -> dict[str, PersonTarget]:
         if address not in addresses:
             continue
         names = tuple(json.loads(names_json or "[]"))
-        fields, _ = merge_fields(entries.get(address, []))
+        mine = entries.get(address, [])
+        fields, _ = contact_fields(mine, names)
         name = names[0] if names else address.split("@")[0]
         text = person_vector_text(name, fields)
-        digest = hashlib.sha256(json.dumps([address, names, text], ensure_ascii=False).encode()).hexdigest()
-        targets[address] = PersonTarget(address, names, fields, text, digest)
+        current = set(astuple(fields))
+        past = tuple(dict.fromkeys(v for f, _, _ in mine for v in astuple(f) if v and v not in current))
+        digest = hashlib.sha256(
+            json.dumps([address, names, text, past], ensure_ascii=False).encode()
+        ).hexdigest()
+        targets[address] = PersonTarget(address, names, fields, text, digest, past)
     return targets
 
 
@@ -185,7 +191,7 @@ def sync_people(
     ids = {str(a): int(i) for i, a in conn.execute("SELECT id,address FROM person_index")}
     for address, target in targets.items():
         local = address.split("@")[0]
-        text = " ".join([*target.names, *(getattr(target.fields, f) for f in FIELD_NAMES)])
+        text = " ".join([*target.names, *(getattr(target.fields, f) for f in FIELD_NAMES), *target.past])
         raw = [*text.split(), local, *local.replace(".", " ").replace("_", " ").split()]
         words = " ".join(dict.fromkeys([*tokenize(text).split(), *name_chunks(text), *raw]))
         conn.execute(

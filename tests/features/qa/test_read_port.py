@@ -1279,3 +1279,23 @@ def test_sql_search_reads_question_tables_only(qa_store: Store) -> None:
         ).error
         or ""
     )
+
+
+def test_unsigned_namesake_gets_fields_from_display_name(qa_store: Store) -> None:
+    # 평가 DB PP-04: 서명 없는 박지훈(생산기술팀)과 내 이름이 같아 칸 없이는 가릴 수 없었다.
+    conn = qa_store.writer
+    _person_mail(conn, 1, "박지훈 책임매니저 (생산기술팀)", "jihoon.park2@v.example", thread=1)
+    record = reader(qa_store).contact("jihoon.park2@v.example")
+    assert record is not None
+    assert (record.dept, record.title, dict(record.evidence)) == ("생산기술팀", "책임매니저", {})
+
+
+def test_contact_reports_previous_values_of_changed_fields(qa_store: Store) -> None:
+    conn = qa_store.writer
+    old = "김도윤 선임연구원\n볼트모빌리티㈜ | 파워트레인시험팀"
+    new = "김도윤 책임연구원\n볼트모빌리티㈜ | 파워트레인시험팀"
+    _person_mail(conn, 1, "김도윤", "doyun.kim@v.example", signature=old, date="2026-07-13T00:00:00Z")
+    _person_mail(conn, 2, "김도윤", "doyun.kim@v.example", signature=new, date="2026-08-14T00:00:00Z")
+    record = reader(qa_store).contact("doyun.kim@v.example")
+    assert record is not None
+    assert (record.title, dict(record.previous)) == ("책임연구원", {"title": "선임연구원"})

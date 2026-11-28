@@ -20,6 +20,7 @@ class ContactRecord:
     evidence: Mapping[str, int] = field(default_factory=dict)
     recent_thread: tuple[int, str] | None = None  # 직접 보낸 스레드 중 가장 최근
     busiest_thread: tuple[int, str] | None = None  # 보낸 메일이 가장 많은 스레드(최근 것과 다르게)
+    previous: Mapping[str, str] = field(default_factory=dict)  # 바뀐 칸 → 바로 앞 값
 
 
 def query_tokens(query: str) -> list[str]:
