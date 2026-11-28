@@ -5,7 +5,7 @@ import pytest
 
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import json_instruction, parse_cli_calls, parse_json_call
-from mailmgr.features.qa import ports, tools
+from mailmgr.features.qa import filter_tools, ports, tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import row_header
@@ -439,6 +439,24 @@ def test_find_people_truncates_and_counts_the_rest():
     lines = text.splitlines()
     assert lines[1] == '조회 조건 [1]: 사람 찾기 "v" · 2명 중 1명'
     assert "외 1명" in lines and "파워트레인개발실 전체" not in text
+
+
+def test_find_people_length_cut_matches_head_and_ledger():
+    # 글 길이로 사람을 뺐으면 머리 줄의 수와 장부(행·메일)도 보인 사람만 센다.
+    deps = setup()
+    deps.read.contact_records = [
+        *_contacts()[:2],
+        ports.ContactRecord("park@v.example", "박서준", "볼트모빌리티㈜", evidence={"org": 7}),
+    ]
+    ledger = Ledger()
+    text, conditions = filter_tools.find_people(deps, ledger, "v", 8, lambda t: "2. " not in t)
+    lines = text.splitlines()
+    assert lines[0] == '조회 조건 [1]: 사람 찾기 "v" · 2명 중 1명'
+    assert "외 1명" in lines and "박서준" not in text
+    evidence = ledger.get(1)
+    assert evidence.count == 1 and evidence.mail_ids == (9, 3)
+    assert [row[0] for row in conditions["rows"]] == ["이수연"]
+    assert lines[-1] == "도메인: v.example 1명"
 
 
 def test_find_people_description_mentions_threads_and_address_use():

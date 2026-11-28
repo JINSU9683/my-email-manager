@@ -77,10 +77,11 @@ def find_people(
 
     blocks: list[list[str]] = []
     rows: list[list[object]] = []
-    mail_ids: list[int] = []
+    evidences: list[list[int]] = []
     for i, record in enumerate(shown, 1):
         blocks.append([f"{i}. {_contact_line(record)}", *_thread_lines(record)])
         evidence = list(dict.fromkeys(record.evidence.values()))
+        evidences.append(evidence)
         rows.append(
             [
                 record.name,
@@ -94,35 +95,43 @@ def find_people(
                 dict(record.previous) or None,
             ]
         )
-        mail_ids.extend(m for m in evidence if m not in mail_ids)
-    domains = Counter(r.address.split("@")[-1] for r in shown)
-    domain_lines = ["도메인: " + ", ".join(f"{d} {n}명" for d, n in domains.most_common())] if domains else []
     # 기관 이름이 서명에 없거나(영문 서명 등) 도메인이 바뀐 때: 그 이름이 나온 메일의 바깥 도메인을 늘 알린다.
     own_domains = tuple(sorted({a.rpartition("@")[2].lower() for a in me.addresses if "@" in a}))
     mentioned = deps.read.mention_domains(query_tokens(query), exclude=own_domains)
+    mention_lines = []
     if mentioned:
         conditions["mention_domains"] = [[d, n] for d, n in mentioned]
-        domain_lines.append(
+        mention_lines.append(
             "제목·본문에 이 말이 나온 메일의 바깥 도메인: " + ", ".join(f"{d} {n}통" for d, n in mentioned)
         )
-    conditions.update(columns=PEOPLE_COLUMNS, rows=rows)
-    n = ledger.add_query("find_people", conditions, len(shown), mail_ids=mail_ids, label="사람 찾기")
-    if not shown:
-        head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · 맞는 사람 없음'
-    elif total > len(shown):
-        head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명 중 {len(shown)}명'
-    else:
-        head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명'
+    # 장부 번호는 등록 전에 정해져 있어, 글 길이로 사람을 먼저 뺀 뒤 보인 사람만 등록한다.
+    n = ledger.next_number
     body = [me_line] if me_line else []
 
-    # 결과가 넘치면 사람(그 사람의 스레드 줄 포함)을 뒤에서부터 뺀다.
-    def render(tail: list[str]) -> str:
-        return "\n".join([head, *body, *(x for b in blocks for x in b), *tail, *domain_lines])
+    def render(count: int) -> str:
+        if not shown:
+            head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · 맞는 사람 없음'
+        elif total > count:
+            head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명 중 {count}명'
+        else:
+            head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명'
+        domains = Counter(r.address.split("@")[-1] for r in shown[:count])
+        domain_lines = (
+            ["도메인: " + ", ".join(f"{d} {c}명" for d, c in domains.most_common())] if domains else []
+        )
+        tail = [f"외 {total - count}명"] if count < total and shown else []
+        return "\n".join(
+            [head, *body, *(x for b in blocks[:count] for x in b), *tail, *domain_lines, *mention_lines]
+        )
 
-    while blocks and not fits(render([f"외 {total}명"])):
-        blocks.pop()
-    tail = [f"외 {total - len(blocks)}명"] if len(blocks) < total and shown else []
-    return render(tail), conditions
+    # 결과가 넘치면 사람(그 사람의 스레드 줄 포함)을 뒤에서부터 뺀다.
+    count = len(blocks)
+    while count and not fits(render(count)):
+        count -= 1
+    mail_ids = list(dict.fromkeys(m for evidence in evidences[:count] for m in evidence))
+    conditions.update(columns=PEOPLE_COLUMNS, rows=rows[:count])
+    ledger.add_query("find_people", conditions, count, mail_ids=mail_ids, label="사람 찾기")
+    return render(count), conditions
 
 
 @dataclass
