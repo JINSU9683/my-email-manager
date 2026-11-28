@@ -14,6 +14,7 @@ from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, json_instruction
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.domain.refs import mail_ref, parse_ref
 from mailmgr.features.qa.domain.vshell import COMMAND_CHARS, Output
 from mailmgr.features.qa.ports import AttachmentMatches, Candidate, Deps, EvidenceResult, MailRow
 from mailmgr.features.qa.report import ReportQuotes, localize_dates, report_feedback, source_prefix
@@ -91,13 +92,16 @@ _IMAGE_QUESTION_CHARS = 300
 _IMAGE_COUNT = 5
 _IMAGE_ANSWER_CHARS = 400
 _ASK_IMAGE_LIMIT = 2
+IMAGE_NEEDS_MAIL = (
+    "ask_image에는 메일 번호(mail:번호)를 넣으세요. thread:번호면 thread_status로 메일을 고르세요"
+)
 _NOT_IN_IMAGE = "이 이미지에 없음"
 _IMAGE_LINE = re.compile(r"이미지[ \t]+([1-5])[ \t]*[:：][ \t]*(\S.*)")
 ASK_IMAGE = _spec(
     "ask_image",
     "그 메일의 내용 이미지마다 이미지 모델에 같은 질문을 한다. 질문은 메일 문맥 없이 이미지 내용만",
     {
-        "mail_id": {"type": "integer", "minimum": 1},
+        "mail_id": {"type": "string", "minLength": 1, "maxLength": 24, "description": "mail:번호"},
         "question": {"type": "string", "minLength": 1, "maxLength": _IMAGE_QUESTION_CHARS},
     },
     ["mail_id", "question"],
@@ -174,7 +178,7 @@ def _attachment_rows(
 
     def first(row: MailRow) -> str:
         sender = row.sender_name or row.sender_address or "?"
-        return f"[{number(row)}] (메일 {row.mail_id}·{day(row.date)}·{sender})"
+        return f"[{number(row)}] ({mail_ref(row.mail_id)}·{day(row.date)}·{sender})"
 
     headers: list[str] = []
     repeats: list[list[str]] = []
@@ -563,10 +567,17 @@ def explore(
 
     def execute_image(call: ToolCall) -> dict[str, Any]:
         nonlocal image_calls
-        mail_id, question = call.args.get("mail_id"), call.args.get("question")
+        raw, question = call.args.get("mail_id"), call.args.get("question")
+        try:
+            ref = parse_ref(raw)
+        except ValueError:
+            ref = None
+        if ref is not None and ref.kind != "mail":
+            return dict(error=IMAGE_NEEDS_MAIL, image_questions=0)
+        mail_id = ref.id if ref is not None else 0
         if (
             call.args.keys() != {"mail_id", "question"}
-            or type(mail_id) is not int
+            or ref is None
             or not 1 <= mail_id < 2**63
             or not isinstance(question, str)
             or not 1 <= len(question) <= _IMAGE_QUESTION_CHARS
@@ -891,7 +902,7 @@ def explore(
         if path is not None:
             sender = row.sender_name or row.sender_address or ""
             starts.append(
-                f"{path} · {row.subject[:300]} · {row.date or ''} · {sender[:254]} · mail_id={row.mail_id}"
+                f"{path} · {row.subject[:300]} · {row.date or ''} · {sender[:254]} · {mail_ref(row.mail_id)}"
             )
     hint = (
         "\n".join(["시작 메일 (" + DATA_BANNER + ")", *starts])

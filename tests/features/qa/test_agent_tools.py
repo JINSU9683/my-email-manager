@@ -32,9 +32,11 @@ def thread_deps(count=4):
     "name,args",
     [
         ("thread_status", {}),
-        ("thread_status", {"mail_id": 0}),
-        ("thread_status", {"mail_id": 1, "view": "all"}),
-        ("thread_status", {"mail_id": 1, "view": 1}),
+        ("thread_status", {"id": "mail:0"}),
+        ("thread_status", {"id": "EG250A"}),
+        ("thread_status", {"mail_id": 1}),  # 예전 인자 이름
+        ("thread_status", {"id": "mail:1", "view": "all"}),
+        ("thread_status", {"id": "mail:1", "view": 1}),
         ("grep", {"pattern": "납품"}),
         ("sh", {}),
         ("sh", {"command": ""}),
@@ -71,10 +73,10 @@ def test_thread_status_mails_lists_members_reply_target_and_last():
         )
     ]
     ledger = Ledger()
-    text = executor(deps, ledger).execute(tool("thread_status", mail_id=2, view="mails"))
+    text = executor(deps, ledger).execute(tool("thread_status", id="mail:2", view="mails"))
     assert text.startswith(DATA_BANNER + "\n")
     lines = text.splitlines()
-    assert lines[1].startswith("스레드 [1]: 납품 일정 1 | 참여: 사람1, 사람2, 사람3, 사람4 | 기간 ")
+    assert lines[1].startswith("스레드 [1] thread:1 | 납품 일정 1 | 참여: 사람1, 사람2, 사람3, 사람4 | 기간 ")
     assert "| 4통" in lines[1]
     assert lines[2].startswith("[2] ") and "요약(안내용): 요약 1" in lines[2]
     assert "회신 대상" not in lines[3]  # 바로 앞 메일에 회신
@@ -97,7 +99,7 @@ def test_thread_status_mails_lists_members_reply_target_and_last():
 def test_thread_status_unknown_mail():
     deps = setup()
     ledger = Ledger()
-    assert "스레드를 찾을 수 없음" in executor(deps, ledger).execute(tool("thread_status", mail_id=99))
+    assert "스레드를 찾을 수 없음" in executor(deps, ledger).execute(tool("thread_status", id="mail:99"))
     assert not ledger.numbers
 
 
@@ -107,7 +109,7 @@ def test_thread_status_drops_summaries_then_middle_mails():
         i: replace(m, row=replace(m.row, subject="긴 제목 " * 40, summary="요약 " * 50))
         for i, m in deps.read.mails.items()
     }
-    text = executor(deps).execute(tool("thread_status", mail_id=1, view="mails"))
+    text = executor(deps).execute(tool("thread_status", id="mail:1", view="mails"))
     assert len(text) <= TOOL_RESULT_CHARS
     assert "요약(안내용)" not in text
     shown = text.count("\n[") + text.count("\n마지막 [")
@@ -119,7 +121,7 @@ def test_thread_status_without_card_uses_default_overview_and_has_no_items():
     deps = thread_deps(2)
     ledger = Ledger()
     run_tool = executor(deps, ledger)
-    text = run_tool.execute(tool("thread_status", mail_id=1))
+    text = run_tool.execute(tool("thread_status", id="mail:1"))
     assert "요약(안내용): 요약 2" in text and "요약 1" not in text
     assert "항목: 카드 없음" in text and "메일 2통 — 메일 줄은 view=mails" in text
     assert "관련 스레드 없음" in text
@@ -127,7 +129,7 @@ def test_thread_status_without_card_uses_default_overview_and_has_no_items():
     assert ledger.get(2).mail_id == 2
     assert ledger.numbers == {1, 2}
 
-    items = run_tool.execute(tool("thread_status", mail_id=1, view="items"))
+    items = run_tool.execute(tool("thread_status", id="mail:1", view="items"))
     assert items.splitlines()[-1] == "항목 없음"
     assert ledger.get(3).conditions == {"mail_id": 1, "view": "items"}
     assert ledger.numbers == {1, 2, 3}
@@ -217,3 +219,26 @@ def test_explore_step_keeps_explore_trace():
     trace = step.steps[-1]["explore"]
     assert trace["end"] == "report" and trace["tools"][0]["tool"] == "sh"
     assert trace["tools"][0]["args"]["commands"] == ["cat"]
+
+
+def test_thread_status_takes_a_thread_ref_and_shows_thread_refs():
+    deps = thread_deps(3)
+    deps.read.related = [
+        RelatedThread(
+            7, "DC-link 커패시터 대체 업체 제안", "2026-04-23Z", 6, replace(row(9), summary="미결"), "subject"
+        )
+    ]
+    ledger = Ledger()
+    text = executor(deps, ledger).execute(tool("thread_status", id="thread:1"))
+    # 스레드 번호는 그 스레드의 가장 최근 대상 메일로 푼다.
+    assert deps.read.queries[-1].thread_ids == (1,)
+    assert ledger.get(1).conditions == {"thread_id": 1, "mail_id": 3, "view": "overview"}
+    assert text.splitlines()[1].startswith("스레드 [1] thread:1 | ")
+    assert "- thread:7 DC-link 커패시터 대체 업체 제안 |" in text
+
+
+def test_thread_status_old_integer_mail_id_still_works():
+    deps = thread_deps(2)
+    ledger = Ledger()
+    executor(deps, ledger).execute(tool("thread_status", id=2))
+    assert ledger.get(1).conditions == {"mail_id": 2, "view": "overview"}

@@ -477,7 +477,7 @@ def test_grader_reports_numbered_sources_with_verbatim_table_and_source_rejectio
     assert banner == semantic_search.DATA_BANNER
     assert question == "질문: 납품일?"
     assert '"n"' not in message and '"candidates"' not in message
-    heading = "메일 1·2026-11-01·담당자 <other@x>·납품 일정 1"
+    heading = "mail:1·2026-11-01·담당자 <other@x>·납품 일정 1"
     assert sources == [
         f"[원천 1] (본문) {heading}·받는 사람: 나 <me@x>: {BODY}",
         f"[원천 2] (첨부 글) {heading}: {' '.join(table.splitlines())}",
@@ -574,10 +574,10 @@ def test_grader_registers_header_with_recipient_and_attachment_name():
     ]
     assert len(deps.llm.calls) == 1
     first, second, third = deps.llm.calls[0][1][0].text.splitlines()[2:]
-    heading = f"메일 1·2026-11-01·{sender}·{subject}"
+    heading = f"mail:1·2026-11-01·{sender}·{subject}"
     assert first == f"[원천 1] (본문) {heading}·{header}·{attachment}: {BODY}"
     assert second == f"[원천 2] (인용부) {heading}: {other.text}"
-    assert third.startswith("[원천 3] (본문) 메일 2·2026-11-02·")
+    assert third.startswith("[원천 3] (본문) mail:2·2026-11-02·")
     assert third.endswith("두 번째 합성 메일입니다.")
 
 

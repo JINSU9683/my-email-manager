@@ -9,7 +9,7 @@ from mailmgr.features.qa import ports, tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import row_header
-from mailmgr.features.qa.ports import FileRef, MailDetails, MailGroup, MailText, RelatedThread
+from mailmgr.features.qa.ports import EvidenceResult, FileRef, MailDetails, MailGroup, MailText, RelatedThread
 from mailmgr.features.qa.report import local_time, localize_dates, mail_line
 from mailmgr.features.qa.tools import DATA_BANNER, MAIN_TOOLS, TOOL_RESULT_CHARS, Executor, validate_call
 
@@ -91,7 +91,8 @@ def test_list_mails_show_puts_recipients_and_attachments_in_each_mail_header():
     header = ledger.get(2).header
     assert header["to"] == ["김철수 <kim@a.example>"] and header["cc"] == ["lee@b.example"]
     assert header["attachments"] == ["일정.xlsx"]
-    assert "[2] #1 2026-11-01Z 담당자 <other@x> | 납품 일정 1" in text
+    # 메일 줄은 그 메일이 든 스레드도 함께 보인다.
+    assert "[2] mail:1 thread:1 2026-11-01Z 담당자 <other@x> | 납품 일정 1" in text
     assert "| 받는 사람: 김철수 <kim@a.example> | 참조: lee@b.example | 첨부: 일정.xlsx" in text
     assert '"mail_id"' not in text
     assert deps.read.detail_calls == [[1]]
@@ -101,11 +102,12 @@ def test_mail_line_is_one_short_text_line():
     header = {**row_header(row(3)), "to": ["가 <a@x>", "b@x"], "attachments": ["f.pdf"]}
     assert (
         mail_line(header)
-        == "#3 2026-11-03Z 담당자 <other@x> | 납품 일정 3 | 받는 사람: 가 <a@x>, b@x | 첨부: f.pdf"
+        == "mail:3 2026-11-03Z 담당자 <other@x> | 납품 일정 3 | 받는 사람: 가 <a@x>, b@x | 첨부: f.pdf"
     )
+    assert mail_line(header, thread_id=7).startswith("mail:3 thread:7 2026-11-03Z 담당자 <other@x> |")
     nameless = {**row_header(row(1)), "sender_name": "", "sender_address": ""}
-    assert mail_line(nameless) == "#1 2026-11-01Z (보낸 사람 없음) | 납품 일정 1"
-    assert mail_line({**row_header(row(1)), "sender_name": ""}).startswith("#1 2026-11-01Z other@x |")
+    assert mail_line(nameless) == "mail:1 2026-11-01Z (보낸 사람 없음) | 납품 일정 1"
+    assert mail_line({**row_header(row(1)), "sender_name": ""}).startswith("mail:1 2026-11-01Z other@x |")
 
 
 @pytest.mark.parametrize("args", [{"sender": "!me"}, {"recipient": " !ME "}])
@@ -232,7 +234,7 @@ def test_localize_dates_changes_only_date_keys_in_nested_values():
 def test_mail_line_and_evidence_lines_show_local_time_but_ledger_keeps_utc():
     stamp = "2026-09-02T23:50:32Z"
     header = row_header(replace(row(1), date=stamp))
-    assert mail_line(header).startswith(f"#1 {_local(stamp)} 담당자 <other@x> |")
+    assert mail_line(header).startswith(f"mail:1 {_local(stamp)} 담당자 <other@x> |")
     ledger = Ledger()
     n = ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header=header)
     text = "\n".join(tools.evidence_lines(ledger, (n,)))
@@ -489,9 +491,9 @@ def test_digest_period_picks_threads_with_llm_and_shows_original_sentences():
         "기간 정리 [1]: 2026-11-01~2026-11-30 · 스레드 3개(기록 전용만 있는 스레드 1개 뺌) · "
         "후보 3개 중 2개를 질문 기준으로 고름"
     )
-    assert lines[1].startswith("납품 일정 3 | 이 기간 1통(나에게 직접 1) | ")
+    assert lines[1].startswith("thread:2 납품 일정 3 | 이 기간 1통(나에게 직접 1) | ")
     assert lines[2] == "  [2] 2026-11-03 보낸이3: 그린로드 충전 중단이 재발했습니다."
-    assert lines[3].startswith("납품 일정 2 | 이 기간 2통 | ")
+    assert lines[3].startswith("thread:1 납품 일정 2 | 이 기간 2통 | ")
     # 최근 메일 먼저, 인사·호칭 줄은 건너뛴 첫 문장 원문
     assert lines[4] == "  [3] 2026-11-02 보낸이2: 검수는 그 다음 주에 진행합니다."
     assert lines[5] == "  [4] 2026-11-01 보낸이1: 납품은 11월 20일로 확정되었습니다."
@@ -588,7 +590,7 @@ def test_hundred_mail_thread_result_is_capped_with_remainder_count():
     deps.read.mails = {i: MailText(replace(row(i), subject="제목" * 200), (), "", ()) for i in range(1, 101)}
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
-        tool("thread_status", mail_id=1, view="mails")
+        tool("thread_status", id="mail:1", view="mails")
     )
     assert len(text) <= TOOL_RESULT_CHARS
     assert "외 " in text and "통" in text
@@ -598,7 +600,7 @@ def test_hundred_mail_thread_result_is_capped_with_remainder_count():
 
 def _thread_result(deps, **args):
     ledger = Ledger()
-    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", mail_id=1, **args))
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("thread_status", id="mail:1", **args))
     return text, ledger
 
 
@@ -733,14 +735,14 @@ def test_thread_mails_drops_all_summaries_before_dropping_middle_mails(monkeypat
     monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", len(full) - 1)
     no_summaries, ledger = _thread_result(deps, view="mails")
     assert "한 줄(안내용)" not in no_summaries and "메일 안내" not in no_summaries
-    assert "#5 " in no_summaries and "회신 대상 [6]" in no_summaries
+    assert "mail:5 " in no_summaries and "회신 대상 [6]" in no_summaries
     assert ledger.numbers == set(range(1, 11))
 
     limit = len(no_summaries) - 1
     monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", limit)
     text, ledger = _thread_result(deps, view="mails")
     assert len(text) <= limit and "외 4통" in text
-    assert "#5 " not in text and "회신 대상" not in text and "메일 안내" not in text
+    assert "mail:5 " not in text and "회신 대상" not in text and "메일 안내" not in text
     assert ledger.get(1).mail_ids == tuple(range(1, 10))
     assert [ledger.get(n).mail_id for n in sorted(ledger.numbers - {1})] == [1, 2, 7, 8, 9]
     assert all(f"[{n}]" in text for n in ledger.numbers)
@@ -803,7 +805,7 @@ def test_thread_view_enum_is_available_in_standard_json_and_cli_tool_arguments()
     spec = next(t for t in MAIN_TOOLS if t.name == "thread_status")
     view = {"type": "string", "enum": ["overview", "mails", "items"], "default": "overview"}
     assert spec.native()["function"]["parameters"]["properties"]["view"] == view
-    call = {"tool": "thread_status", "args": {"mail_id": 1, "view": "items"}}
+    call = {"tool": "thread_status", "args": {"id": "mail:1", "view": "items"}}
     json_call = parse_json_call(json.dumps(call))[0]
     cli_call = parse_cli_calls(json.dumps({"calls": [{**call, "args": json.dumps(call["args"])}]}))[0]
     for cli, parsed_call in ((False, json_call), (True, cli_call)):
@@ -817,8 +819,8 @@ def test_thread_without_card_shows_compact_overview():
     text, ledger = _thread_result(setup())
     assert text.splitlines() == [
         DATA_BANNER,
-        "스레드 [1]: 납품 일정 1 | 참여: 담당자 | 기간 2026-11-01 | 1통",
-        f"마지막 [2] {mail_line(row_header(row()))} 요약(안내용): 안내용 요약",
+        "스레드 [1] thread:1 | 납품 일정 1 | 참여: 담당자 | 기간 2026-11-01 | 1통",
+        f"마지막 [2] {mail_line(row_header(row()), thread_id=1)} 요약(안내용): 안내용 요약",
         "항목: 카드 없음",
         "메일 1통 — 메일 줄은 view=mails",
         "관련 스레드 없음",
@@ -1061,7 +1063,7 @@ def test_first_mail_outside_limit_is_registered_and_cited_by_number(qa_store):
     assert ledger.get(1).mail_ids == (2,) and ledger.get(1).count == 1
     first = next(ledger.get(n) for n in ledger.numbers if ledger.get(n).mail_id == 1)
     assert first.kind == "meta" and f"처음 [{first.number}]" in text
-    assert "메일 1" in text and "2026-11-01" in text and "보낸 사람" in text
+    assert "mail:1" in text and "2026-11-01" in text and "보낸 사람" in text
     assert "다시 실림 [" in text
 
 
@@ -1123,7 +1125,8 @@ def test_ask_image_registers_answers_and_skips_not_in_image():
     assert [part["text"] for part in content[1::2]] == ["이미지 1", "이미지 2", "이미지 3"]
     assert all(part["image_url"]["url"].startswith("data:image/png;base64,") for part in content[2::2])
     assert executor.steps[-1]["tool"] == "ask_image"
-    assert executor.steps[-1]["conditions"] == {"mail_id": 1, "question": "가장 높은 막대의 색은?"}
+    # 과정 기록에는 고친 꼴(mail:번호)로 남는다.
+    assert executor.steps[-1]["conditions"] == {"mail_id": "mail:1", "question": "가장 높은 막대의 색은?"}
 
 
 def test_ask_image_asks_at_most_five_images():
@@ -1194,7 +1197,7 @@ def test_ask_image_without_content_images():
         {"mail_id": 0, "question": "색은?"},
         {"mail_id": 1, "question": ""},
         {"mail_id": 1, "question": "가" * 301},
-        {"mail_id": "1", "question": "색은?"},
+        {"mail_id": "EG250A", "question": "색은?"},
         {"mail_id": 1, "question": "색은?", "extra": True},
     ],
 )
@@ -1241,6 +1244,7 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-28 list_mails 설명의 ! 예시를 받는 사람 쪽(참조로만 들어간 메일)으로 바꿨다.
     # 2026-11-28 find_people을 주소록(기관·부서·직함·관련 스레드)으로 바꿨다.
     # 2026-11-28 사람 인자 설명에 완전한 주소 정확 일치를 적었다.
+    # 2026-11-28 메일 번호 인자가 mail:번호·thread:번호를 받는다(thread_status 인자 이름 id).
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1248,6 +1252,52 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "944b9fb1c2ce9d85157ff00577f2d0fa115a5294df3bdd81baeac8020e502c56",
-        "2cb4e5f74bd290007ab0303a357bf6eb5cf0eb8aeb92d1944aa99ac540a5bee5",
+        "7611936333e4090b9a5bf7264e3c27c55446c07c3e08e8cd4ec8a76b2dd1100f",
+        "048f249c7228da0d059858c4c387ce5cb4e1c6c850547577fec0030e5aa1a074",
     ]
+
+
+def test_list_mails_takes_mail_and_thread_refs():
+    deps = setup()
+    ledger = Ledger()
+    Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("list_mails", mail_ids=["mail:3", "thread:7", 1, "#2"])
+    )
+    query = deps.read.queries[-1]
+    assert (query.mail_ids, query.thread_ids) == ((3, 1, 2), (7,))
+    assert ledger.searched[-1]["mail_ids"] == [3, 1, 2] and ledger.searched[-1]["thread_ids"] == [7]
+
+
+@pytest.mark.parametrize("value", [["EG250A"], ["mail:0"], ["person:3"]])
+def test_list_mails_rejects_other_ids(value):
+    deps = setup()
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", mail_ids=value))
+    assert "올바르지" in text and not getattr(deps.read, "queries", [])
+
+
+def test_ask_image_needs_a_mail_ref():
+    deps = setup(_answer("이미지 1: 빨간색"))
+    _with_images(deps, 1)
+    executor = Executor(deps, Ledger(), Budget(), lambda: None)
+    assert "mail:" in executor.execute(tool("ask_image", mail_id="thread:1", question="색은?"))
+    assert not deps.llm.calls
+    assert "[1] 그림1.png: 빨간색" in executor.execute(tool("ask_image", mail_id="mail:1", question="색은?"))
+
+
+def test_explore_thread_hint_starts_from_the_latest_mail(monkeypatch):
+    from mailmgr.features.qa import tools as tools_module
+
+    deps = setup()
+    seen = []
+
+    def spy(**kwargs):
+        seen.append(kwargs.get("mail_ids"))
+        return EvidenceResult()
+
+    monkeypatch.setattr(tools_module, "explore", spy)
+    Executor(deps, Ledger(), Budget(), lambda: None).execute(
+        tool("explore", task="읽기", mail_ids=["thread:1"])
+    )
+    # 스레드 번호는 그 스레드의 가장 최근 대상 메일을 출발점으로 준다.
+    assert deps.read.queries[-1].thread_ids == (1,)
+    assert seen == [[max(deps.read.mails)]]

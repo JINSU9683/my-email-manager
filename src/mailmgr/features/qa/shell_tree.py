@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import PurePosixPath
 
 from mailmgr.features.qa.domain.okf import OkfName, okf_link, safe_okf_path, thread_path
+from mailmgr.features.qa.domain.refs import thread_ref
 from mailmgr.features.qa.domain.vshell import Entry, Line, ShellError, path_matcher
 from mailmgr.features.qa.ports import Candidate, FileRef, MailRow, MailText, QaReadPort
 from mailmgr.features.qa.report import header_line, mail_header_fields
@@ -241,7 +242,14 @@ class MailShellTree:
         files = ", ".join(self._attachments.get(row.mail_id, ()))
         return [
             *mail_header_fields(row, mail.recipients),
-            f"스레드: {thread or ''} {folder}".rstrip(),
+            " ".join(
+                [
+                    "스레드:",
+                    *([thread_ref(row.thread_id)] if row.thread_id is not None else []),
+                    thread or "",
+                    folder,
+                ]
+            ).rstrip(),
             f"첨부: {files}",
             "",
         ]

@@ -164,7 +164,7 @@ def test_observation_keeps_rejected_draft_sources_without_changing_answer():
     result = run(
         "synthetic",
         deps=setup(
-            tool("thread_status", mail_id=1, view="overview"),
+            tool("thread_status", id="mail:1", view="overview"),
             tool("submit_answer", answer="synthetic [2]\n\nunsourced", not_found=[]),
             tool("submit_answer", answer="", not_found=[]),
         ),

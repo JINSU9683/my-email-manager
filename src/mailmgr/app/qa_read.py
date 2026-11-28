@@ -302,9 +302,15 @@ class QaReader:
         if words := [w.lower() for w in query.subject if w]:
             where += " AND (" + " OR ".join("instr(lower(COALESCE(m.subject,'')),?)>0" for _ in words) + ")"
             args.extend(words)
+        ids = []
         if query.mail_ids:
-            where += " AND m.id IN (" + ",".join("?" for _ in query.mail_ids) + ")"
+            ids.append("m.id IN (" + ",".join("?" for _ in query.mail_ids) + ")")
             args.extend(query.mail_ids)
+        if query.thread_ids:
+            ids.append("m.thread_id IN (" + ",".join("?" for _ in query.thread_ids) + ")")
+            args.extend(query.thread_ids)
+        if ids:
+            where += " AND (" + " OR ".join(ids) + ")"
         return where, args
 
     def _row(self, row: sqlite3.Row) -> MailRow:

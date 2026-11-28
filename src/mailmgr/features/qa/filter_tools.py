@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage
 from mailmgr.features.qa.domain.digest import opening_sentence, parse_rank
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.people import ContactRecord, query_tokens
+from mailmgr.features.qa.domain.refs import thread_ref
 from mailmgr.features.qa.explore import DATA_BANNER
 from mailmgr.features.qa.ports import Deps, MailRow, PeriodThread, ThreadMember, ThreadStatus
 from mailmgr.features.qa.report import row_header
@@ -278,6 +279,8 @@ def digest_period(
         for block in blocks:
             mine = f"(나에게 직접 {block.thread.to_me})" if block.thread.to_me else ""
             subject = block.rows[-1].subject[:120]
+            tid = block.thread.thread_id
+            subject = f"{thread_ref(tid)} {subject}" if tid is not None else subject
             lines.append(f"{subject} | 이 기간 {len(block.thread.mail_ids)}통{mine} | {_span(block.rows)}")
             for line in block.lines:
                 who = line.row.sender_name or line.row.sender_address or ""

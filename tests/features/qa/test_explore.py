@@ -926,8 +926,8 @@ def test_explore_find_attachment_shares_main_output_and_evidence(monkeypatch):
     assert main_text == (
         explore_agent.DATA_BANNER + "\n"
         "조회 조건 [1], 2통\n"
-        "첨부: 설계_v1.pdf 판 1/2 처음 [2] (메일 1·2026-11-01·담당자) 다시 실림 [3], [4]\n"
-        "다른 판: 설계_v2.pdf 판 2/2 최신판 처음 [5] (메일 4·2026-11-04·담당자)"
+        "첨부: 설계_v1.pdf 판 1/2 처음 [2] (mail:1·2026-11-01·담당자) 다시 실림 [3], [4]\n"
+        "다른 판: 설계_v2.pdf 판 2/2 최신판 처음 [5] (mail:4·2026-11-04·담당자)"
     )
 
     ledger = Ledger()
@@ -1316,3 +1316,10 @@ def test_interim_view_packs_the_latest_whole_batches_in_conversation_order():
     assert view["before"] > view["after"] == sum(explore_agent._chars(m) for m in interim[1])
     assert view["batches"] == 3
     assert result.trace["rebuild_count"] == 1 and "이미 읽은 경로" in rebuilt[1][1].text
+
+
+def test_shell_mail_header_shows_thread_ref():
+    deps = setup(sh("cat mails/2026-11/m-000001.md"), tool("report", quotes=[], note=""))
+    explore(deps)
+    (opened,) = _results(deps)
+    assert "스레드: thread:1 threads/t-000001.md threads/t-000001/" in opened["output"]

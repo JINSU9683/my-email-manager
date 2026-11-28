@@ -46,7 +46,7 @@ def test_read_mail_files_carry_version_and_latest():
     payload, _ = read_payload(deps)
     (note,) = payload["versions"]
     assert "판 1/3" in note and "최신판은 검토_v3.pdf" in note
-    assert "처음 [" in note and "메일 3" in note
+    assert "처음 [" in note and "mail:3" in note
     deps = versioned(
         tool("sh", command="cat mails/2026-11/m-000001.md"), tool("report", quotes=[], note=""), digest="h3"
     )
@@ -84,7 +84,7 @@ def test_search_attachment_name_is_sent_and_quoted_version_is_reported(digest, f
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
     (source,) = deps.llm.calls[0][1][0].text.splitlines()[2:]
-    assert source.startswith("[원천 1] (첨부 글) 메일 1·")
+    assert source.startswith("[원천 1] (첨부 글) mail:1·")
     assert f"·첨부: 검토_v{digest[-1]}.pdf: {BODY}" in source
     assert ("조회 조건 [" in text) == family
     if family:

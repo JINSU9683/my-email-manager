@@ -42,7 +42,7 @@ def payload(messages):
 def test_empty_after_verification_can_correct_evidence_numbers():
     rejected = DELIVERY + "가" * 120
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{rejected} [1]", "검수일"),
         verdict(False),
         submit(f"{rejected} [1,2]"),
@@ -79,7 +79,7 @@ def test_empty_after_verification_can_correct_evidence_numbers():
 
 def test_missing_after_pruning_retries_and_reuses_both_verdicts_without_submit_gates():
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [2]\n\n{OWNER} [1]\n\n{INCORRECT} [1,2]", "검수일"),
         verdict(True, False, False),
         covered("담당자"),
@@ -116,7 +116,7 @@ def test_missing_after_pruning_retries_and_reuses_both_verdicts_without_submit_g
 @pytest.mark.parametrize("post_coverage", [covered(), Coverage(RuntimeError("합성 장애")), Coverage({})])
 def test_coverage_complete_or_failed_keeps_first_answer(post_coverage):
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [2]\n\n{OWNER} [1]"),
         verdict(True, False),
         post_coverage,
@@ -133,7 +133,7 @@ def test_coverage_complete_or_failed_keeps_first_answer(post_coverage):
 def test_verification_retry_respects_call_and_time_budget(condition):
     clock = [0.0]
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [2]"),
         verdict(False),
         after_call=lambda: clock.__setitem__(0, 61) if condition == "time" else None,
@@ -151,7 +151,7 @@ def test_verification_retry_respects_call_and_time_budget(condition):
 
 def test_fewer_supported_units_keep_first_diagnostics_after_more_search():
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [2]\n\n{OWNER} [1]", "검수일"),
         verdict(True, False),
         covered("담당자"),
@@ -182,7 +182,7 @@ def test_fewer_supported_units_keep_first_diagnostics_after_more_search():
 )
 def test_invalid_or_failed_retry_uses_first_verification(retry):
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [2]\n\n{OWNER} [1]", "검수일"),
         verdict(True, False),
         covered("담당자"),
@@ -209,7 +209,7 @@ def test_retry_still_respects_turn_timeout_and_cancellation(interrupted):
             raise InterruptedError()
 
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [1]"),
         verdict(False),
         submit(f"{DELIVERY} [2]"),
@@ -222,7 +222,7 @@ def test_retry_still_respects_turn_timeout_and_cancellation(interrupted):
 @pytest.mark.parametrize("placeholder", ["not_found", "None", " ", "없음"])
 def test_placeholder_not_found_entries_are_dropped(placeholder):
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         submit(f"{DELIVERY} [1]", placeholder, "검수일"),
         verdict(True),
     )

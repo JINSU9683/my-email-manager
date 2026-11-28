@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.refs import mail_ref
 from mailmgr.features.qa.ports import FileVersion, Passage, QaReadPort
 
 
@@ -33,7 +34,8 @@ class VersionNote:
             return f"이 파일은 판 {v.ordinal}/{v.total}, 최신판이다."
         latest = self.latest
         detail = (
-            f"최신판은 {latest.name} (판 {latest.ordinal}/{latest.total}, 메일 {latest.first.mail_id})이다. "
+            f"최신판은 {latest.name} (판 {latest.ordinal}/{latest.total}, "
+            f"{mail_ref(latest.first.mail_id)})이다. "
             f"처음 [{self.latest_first}]"
             if latest is not None
             else "최신판은 현재 조회 대상에서 확인할 수 없다."

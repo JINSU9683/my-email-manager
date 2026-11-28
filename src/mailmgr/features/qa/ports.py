@@ -34,6 +34,7 @@ class MailQuery:
     domains: tuple[str, ...] = ()  # sender=me면 받는 사람·참조 도메인, recipient=me면 보낸 사람 도메인
     subject: tuple[str, ...] = ()  # 제목에 그중 하나라도 든 메일(대소문자 무시)
     mail_ids: tuple[int, ...] = ()  # 이 메일들 안에서만
+    thread_ids: tuple[int, ...] = ()  # 이 스레드들의 메일(mail_ids와 함께 주면 둘 중 하나에 든 메일)
 
 
 @dataclass(frozen=True)

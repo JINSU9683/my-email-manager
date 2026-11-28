@@ -200,10 +200,10 @@ def test_verify_failure_fails_turn_without_answer():
 
 def test_same_tool_conditions_are_blocked_after_coverage_send_back():
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         tool("submit_answer", answer="납품 일정입니다. [1,2]", not_found=[]),
         covered("날짜"),
-        tool("thread_status", mail_id=1, view="overview"),
+        tool("thread_status", id="mail:1", view="overview"),
         tool("submit_answer", answer="납품 일정입니다. [1,2]", not_found=["날짜"]),
         {"units": [dict(n=1, supported=True)]},
     )
@@ -284,8 +284,8 @@ def test_in_run_trimming_keeps_evidence_citable():
         tool("list_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        # 메인 도구 설명(find_people 새 설명 포함 약 8,700자)을 빼고도 결과 둘을 줄여 담을 만큼.
-        input_chars=11250,
+        # 메인 도구 설명(find_people·번호 인자 포함 약 9,000자)을 빼고도 결과 둘을 줄여 담을 만큼.
+        input_chars=11450,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)
@@ -297,7 +297,7 @@ def test_in_run_trimming_keeps_evidence_citable():
     assert "이전 도구 결과 생략" in old_result.text
     assert "[2]" in old_result.text
     assert all(
-        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 11000
+        sum(len(m.text) for m in ms) + len(json.dumps([t.native() for t in ts], ensure_ascii=False)) <= 11450
         for stage, ms, ts, _ in deps.llm.calls
         if stage == "qa_main"
     )
@@ -434,7 +434,7 @@ def test_coverage_correction_caps_listed_parts():
 
 def test_thread_status_end_to_end_cites_last_mail():
     deps = setup(
-        tool("thread_status", mail_id=1),
+        tool("thread_status", id="mail:1"),
         tool("submit_answer", answer="마지막 메일은 납품 일정 1입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -449,9 +449,9 @@ def test_thread_status_end_to_end_cites_last_mail():
 def test_thread_status_view_is_part_of_the_repeat_conditions():
     deps = setup(
         signed(
-            tool("thread_status", mail_id=1),
-            tool("thread_status", mail_id=1, view="mails"),
-            tool("thread_status", mail_id=1, view="overview"),
+            tool("thread_status", id="mail:1"),
+            tool("thread_status", id="mail:1", view="mails"),
+            tool("thread_status", id="mail:1", view="overview"),
         ),
         tool("submit_answer", answer="", not_found=[]),
     )

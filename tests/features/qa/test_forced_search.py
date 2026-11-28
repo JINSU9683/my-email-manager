@@ -99,7 +99,7 @@ def test_plan_and_calculate_do_not_count_as_search():
 
 
 def test_executed_search_even_without_evidence_suppresses_forced_search():
-    deps = setup(tool("thread_status", mail_id=999), unknown(), covered())
+    deps = setup(tool("thread_status", id="mail:999"), unknown(), covered())
     result = graph.run(QUESTION, deps=deps)
 
     assert [step["tool"] for step in result.process["steps"]] == ["thread_status", "check_coverage"]
@@ -111,10 +111,10 @@ def test_blocked_call_does_not_count_as_search(monkeypatch):
         def __init__(self, *args):
             super().__init__(*args)
             # 이번 턴의 첫 단계부터 중복 차단만 있는 경우를 만든다.
-            self._previous_calls[("thread_status", '{"mail_id": 999, "view": "overview"}')] = range(1, 1)
+            self._previous_calls[("thread_status", '{"id": "mail:999", "view": "overview"}')] = range(1, 1)
 
     monkeypatch.setattr(graph, "Executor", SeededExecutor)
-    deps = setup(tool("thread_status", mail_id=999), unknown(), grade(), unknown(), covered())
+    deps = setup(tool("thread_status", id="mail:999"), unknown(), grade(), unknown(), covered())
     result = graph.run(QUESTION, deps=deps)
 
     assert result.process["steps"][0]["repeated"] is True

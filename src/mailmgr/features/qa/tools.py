@@ -16,9 +16,11 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.period import PERIOD_HELP, PeriodError, resolve_period
 from mailmgr.features.qa.domain.person_filter import parse_person
+from mailmgr.features.qa.domain.refs import Ref, parse_ref, thread_ref
 from mailmgr.features.qa.explore import (
     ASK_IMAGE,
     FIND_ATTACHMENT,
+    IMAGE_NEEDS_MAIL,
     ask_image,
     explore,
     find_attachment,
@@ -81,7 +83,8 @@ def _spec(name: str, description: str, properties: dict[str, Any], *required: st
 
 
 _STRING = {"type": "string", "minLength": 1, "maxLength": 2000}
-_MAIL = {"type": "integer", "minimum": 1}
+_NUMBER = {"type": "integer", "minimum": 1}  # 근거 번호
+_REF = {"type": "string", "minLength": 1, "maxLength": 24}  # mail:번호·thread:번호(domain/refs.py)
 _PERSON = {"type": "string", "minLength": 1, "maxLength": 200}
 _PERIOD = {
     "type": "string",
@@ -151,8 +154,8 @@ MAIN_TOOLS = (
     _spec(
         "explore",
         "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. "
-        "mail_ids(0~5통)는 출발점 힌트이며 찾는 범위는 전체 자료다",
-        {"task": _STRING, "mail_ids": {"type": "array", "items": _MAIL, "maxItems": 5}},
+        "mail_ids(0~5개, mail:번호 또는 thread:번호)는 출발점 힌트이며 찾는 범위는 전체 자료다",
+        {"task": _STRING, "mail_ids": {"type": "array", "items": _REF, "maxItems": 5}},
         "task",
     ),
     _spec(
@@ -177,8 +180,9 @@ MAIN_TOOLS = (
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 50,
-                "items": _MAIL,
-                "description": "목록 줄의 #번호. 이 메일들 안에서만 고른다",
+                "items": _REF,
+                "description": "목록 줄의 mail:번호 또는 thread:번호(그 스레드의 메일 전부). "
+                "이 메일들 안에서만 고른다",
             },
             "show": {
                 "type": "array",
@@ -248,10 +252,10 @@ MAIN_TOOLS = (
         "스레드 개요(overview), 보낸 순서의 메일(mails), 카드 항목의 원문 근거(items)를 본다. "
         "요약은 안내용이다",
         {
-            "mail_id": _MAIL,
+            "id": {**_REF, "description": "mail:번호(그 메일이 든 스레드) 또는 thread:번호"},
             "view": {"type": "string", "enum": ["overview", "mails", "items"], "default": "overview"},
         },
-        "mail_id",
+        "id",
     ),
     MAIN_SH,
     _spec(
@@ -283,7 +287,7 @@ MAIN_TOOLS = (
         'weekday(d)·next_weekday(d, "목", weeks_ahead=0). sources는 입력 값이 나온 근거 번호',
         {
             "expression": {"type": "string", "minLength": 1, "maxLength": 200},
-            "sources": {"type": "array", "maxItems": 10, "items": _MAIL},
+            "sources": {"type": "array", "maxItems": 10, "items": _NUMBER},
         },
         "expression",
         "sources",
@@ -303,7 +307,7 @@ MAIN_TOOLS = (
 RECALL = _spec(
     "recall",
     "근거 번호로 장부에서 원문을 다시 본다",
-    {"numbers": {"type": "array", "minItems": 1, "maxItems": 8, "items": _MAIL}},
+    {"numbers": {"type": "array", "minItems": 1, "maxItems": 8, "items": _NUMBER}},
     "numbers",
 )
 DIRECT_SEARCH = replace(
@@ -341,11 +345,30 @@ def _validate(value: Any, schema: dict[str, Any]) -> None:
             _validate(item, properties[key])
 
 
+# 메일·스레드 번호를 받는 인자. 숫자·`#번호`도 받아 `mail:번호`로 고친 뒤 검사한다(예전 꼴 대비).
+REF_ARGS = {"list_mails": "mail_ids", "explore": "mail_ids", "thread_status": "id", "ask_image": "mail_id"}
+
+
+def canonical_refs(call: ToolCall) -> ToolCall:
+    """번호 인자를 `mail:N`·`thread:N` 글자로 고친다. 풀 수 없는 값이면 ValueError."""
+    key = REF_ARGS.get(call.name)
+    if key is None or key not in call.args:
+        return call
+
+    def one(value: object) -> str:
+        ref = parse_ref(value)
+        return f"{ref.kind}:{ref.id}"
+
+    value = call.args[key]
+    fixed = [one(v) for v in value] if isinstance(value, list) else one(value)
+    return replace(call, args={**call.args, key: fixed})
+
+
 def validate_call(call: ToolCall, specs: Iterable[ToolSpec] = MAIN_TOOLS) -> ToolSpec:
     spec = next((s for s in specs if s.name == call.name), None)
     if spec is None:
         raise ValueError("invalid_tool")
-    _validate(call.args, spec.parameters)
+    _validate(canonical_refs(call).args, spec.parameters)
     return spec
 
 
@@ -441,7 +464,7 @@ def evidence_lines(ledger: Ledger, numbers: Iterable[int], *, chunks_before: int
                 lines.append(
                     f"첨부: {file['name']} 판 {file['ordinal']}/{file['total']}"
                     + (" 최신판" if file["is_latest"] else "")
-                    + f" 처음 메일 {file['first_mail_id']}"
+                    + f" 처음 mail:{file['first_mail_id']}"
                 )
             continue
         label = "(머리글) " if e.part == "mail_header" else ""
@@ -456,9 +479,16 @@ def bounded(text: str) -> str:
 
 def _thread_heading(thread: RelatedThread, number: int) -> str:
     return (
-        f"- {thread.subject[:200]} | 기간 {period(thread.first_date, thread.last.date)}"
+        f"- {thread_ref(thread.thread_id)} {thread.subject[:200]}"
+        f" | 기간 {period(thread.first_date, thread.last.date)}"
         f" | {thread.count}통 | 마지막 [{number}]"
     )
+
+
+def _ids(values: Iterable[str], kind: str) -> tuple[int, ...]:
+    """`mail:N`·`thread:N` 목록에서 한 종류의 번호만(순서 유지, 중복 제거)."""
+    refs = (parse_ref(v) for v in values)
+    return tuple(dict.fromkeys(r.id for r in refs if r.kind == kind))
 
 
 def _scope(query: MailQuery) -> str:
@@ -469,7 +499,7 @@ def _scope(query: MailQuery) -> str:
 
 
 def _thread_mail_heading(row: MailRow, number: int, *, last: bool) -> str:
-    return ("마지막 " if last else "") + f"[{number}] " + mail_line(row_header(row))
+    return ("마지막 " if last else "") + f"[{number}] " + mail_line(row_header(row), row.thread_id)
 
 
 class Executor:
@@ -497,8 +527,14 @@ class Executor:
     def _fits(self, text: str) -> bool:
         return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
 
-    def _thread_status(self, mail_id: int, view: str) -> str:
-        conditions = {"mail_id": mail_id, "view": view}
+    def _mail_of(self, ref: Ref) -> int | None:
+        """메일 번호는 그대로, 스레드 번호는 그 스레드의 가장 최근 대상 메일."""
+        if ref.kind == "mail":
+            return ref.id
+        rows = self.deps.read.list_mails(MailQuery(thread_ids=(ref.id,)), limit=1)
+        return rows[0].mail_id if rows else None
+
+    def _thread_status(self, mail_id: int, view: str, conditions: dict[str, object]) -> str:
         self.ledger.record_search(dict(tool="thread_status", **conditions))
         status = self.deps.read.thread_status(mail_id)
         if status is None or not status.members:
@@ -515,8 +551,10 @@ class Executor:
         shown_people = ", ".join(people[:MAX_PARTICIPANTS])
         if len(people) > MAX_PARTICIPANTS:
             shown_people += f" 외 {len(people) - MAX_PARTICIPANTS}명"
+        tid = rows[-1].thread_id
+        head = f"스레드 [{q}] {thread_ref(tid)} | " if tid is not None else f"스레드 [{q}]: "
         title = (
-            f"스레드 [{q}]: {rows[0].subject[:300]} | 참여: {shown_people or '없음'}"
+            f"{head}{rows[0].subject[:300]} | 참여: {shown_people or '없음'}"
             f" | 기간 {period(rows[0].date, rows[-1].date)} | {len(rows)}통"
         )
         if view == "mails":
@@ -656,7 +694,7 @@ class Executor:
         lines = evidence_lines(self.ledger, result.evidence, chunks_before=first_new_chunk or 0)
         for n in result.images:
             image = self.ledger.image(n)
-            lines.append(f"이미지 {n}: 메일 {image.mail_id} {image.description}")
+            lines.append(f"이미지 {n}: mail:{image.mail_id} {image.description}")
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         text = "\n".join(lines)
@@ -699,7 +737,9 @@ class Executor:
                 lines.append(json.dumps(entry.conditions, ensure_ascii=False))
                 if entry.text:
                     lines.append(entry.text)
-                lines.extend(mail_line(row_header(row)) for row in self.deps.read.rows(entry.mail_ids))
+                lines.extend(
+                    mail_line(row_header(row), row.thread_id) for row in self.deps.read.rows(entry.mail_ids)
+                )
             elif entry.kind == "calculation":
                 lines.append(f"[{n}] 계산: {entry.conditions['expression']} = {entry.conditions['result']}")
             else:
@@ -764,7 +804,7 @@ class Executor:
             if similar:
                 # 이름 벡터로 찾은 줄은 모델이 맞는 파일인지 판단하게 표시한다.
                 attached += " (비슷한 이름)"
-            heads.append(f"[{n}] " + mail_line(header) + attached)
+            heads.append(f"[{n}] " + mail_line(header, row.thread_id) + attached)
         summaries = [row.summary or "" for row in rows]
 
         def render(count: int, summary_chars: int) -> str:
@@ -797,6 +837,7 @@ class Executor:
         self.search_summary = None
         started = self.budget.elapsed
         try:
+            call = canonical_refs(call)
             spec = validate_call(call, self.specs)
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
@@ -861,7 +902,9 @@ class Executor:
         elif call.name == "recall":
             text = self._recall(args["numbers"])
         elif call.name == "explore":
-            explored = explore(**args, **shared)
+            starts = [self._mail_of(parse_ref(v)) for v in args.get("mail_ids", ())]
+            hints = [m for m in dict.fromkeys(starts) if m is not None]
+            explored = explore(**{**args, "mail_ids": hints} if "mail_ids" in args else args, **shared)
             if explored.trace is not None:
                 extra_record["explore"] = dict(explored.trace)
             text = self._evidence(explored)
@@ -879,14 +922,25 @@ class Executor:
             )
             text, conditions = bounded(attachment.text), attachment.conditions
         elif call.name == "ask_image":
-            answer = ask_image(
-                args["mail_id"], args["question"], self.deps, self.ledger, self.budget, self.check_cancel
-            )
-            text = bounded(answer.text)
+            image_ref = parse_ref(args["mail_id"])
+            if image_ref.kind != "mail":
+                text = bounded(IMAGE_NEEDS_MAIL)
+            else:
+                answer = ask_image(
+                    image_ref.id, args["question"], self.deps, self.ledger, self.budget, self.check_cancel
+                )
+                text = bounded(answer.text)
         elif call.name == "thread_status":
             view = args.get("view", "overview")
-            conditions = {"mail_id": args["mail_id"], "view": view}
-            text = self._thread_status(args["mail_id"], view)
+            target = parse_ref(args["id"])
+            mail_id = self._mail_of(target)
+            conditions = {"thread_id": target.id} if target.kind == "thread" else {}
+            conditions |= {"mail_id": mail_id, "view": view}
+            text = (
+                self._thread_status(mail_id, view, conditions)
+                if mail_id
+                else bounded("스레드를 찾을 수 없음")
+            )
         elif call.name == MAIN_SH.name:
             shell_result = self._shell.execute(call)
             text, shell_numbers = shell_result.text, shell_result.evidence
@@ -918,11 +972,12 @@ class Executor:
                 has_attachment=args.get("has_attachment"),
                 domains=tuple(args.get("domains", ())),
                 subject=tuple(args.get("subject", ())),
-                mail_ids=tuple(args.get("mail_ids", ())),
+                mail_ids=_ids(args.get("mail_ids", ()), "mail"),
+                thread_ids=_ids(args.get("mail_ids", ()), "thread"),
             )
             query_conditions = asdict(query)
             query_conditions.pop("cc")  # 참조만 보는 조건은 도구에 없다(2026-11-28 사용자 결정).
-            for name in ("domains", "subject", "mail_ids"):
+            for name in ("domains", "subject", "mail_ids", "thread_ids"):
                 if values := query_conditions.pop(name):
                     query_conditions[name] = list(values)
             people = (query.sender, query.recipient, query.to)

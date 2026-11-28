@@ -8,6 +8,7 @@ from typing import Any
 
 from mailmgr.core.markdown.excerpt import compact_excerpt, matched_excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.refs import mail_ref, thread_ref
 from mailmgr.features.qa.ports import MailRow, MailText, Passage, QaReadPort
 
 SOURCE_LABELS = {
@@ -66,14 +67,20 @@ def localize_dates(value: Any) -> Any:
 _LINE_EXTRAS = (("to", "받는 사람"), ("cc", "참조"), ("attachments", "첨부"))
 
 
-def mail_line(header: dict[str, object]) -> str:
-    """모델에 보이는 메일 한 줄: `#번호 날짜 보낸 사람 | 제목 | 받는 사람: … | 참조: … | 첨부: …`.
+def mail_line(header: dict[str, object], thread_id: int | None = None) -> str:
+    """모델에 보이는 메일 한 줄: `mail:번호 thread:번호 날짜 보낸 사람 | 제목 | 받는 사람: … | 첨부: …`.
+
+    스레드 번호를 함께 보여 메일 번호만 보고도 어느 스레드를 볼지 알게 한다(스레드가 없으면 뺀다).
 
     JSON 키 이름을 빼 목록 한 쪽에 더 많은 줄이 들게 한다. 근거 장부의 머리글은 사전 그대로다.
     """
     sender = _person(str(header.get("sender_name") or ""), str(header.get("sender_address") or ""))
     date = local_time(str(header.get("date") or "")) or ""
-    parts = [f"#{header.get('mail_id')} {date} {sender or '(보낸 사람 없음)'}"]
+    mid = header.get("mail_id")
+    ref = mail_ref(mid) if isinstance(mid, int) else f"mail:{mid}"
+    if thread_id is not None:
+        ref += " " + thread_ref(thread_id)
+    parts = [f"{ref} {date} {sender or '(보낸 사람 없음)'}"]
     parts.append(str(header.get("subject") or "(제목 없음)"))
     for key, label in _LINE_EXTRAS:
         values = header.get(key)
@@ -107,7 +114,7 @@ def mail_header_fields(row: MailRow, recipients: Sequence[tuple[str, str | None,
 
 def mail_source_heading(row: MailRow, mail: MailText | None) -> tuple[tuple[str, str, str], tuple[str, ...]]:
     heading = (
-        f"메일 {row.mail_id}·{header_line(row.date, 10)}",
+        f"{mail_ref(row.mail_id)}·{header_line(row.date, 10)}",
         header_line(_person(row.sender_name, row.sender_address), 80),
         header_line(row.subject, 80),
     )

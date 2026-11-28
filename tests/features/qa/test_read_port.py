@@ -691,7 +691,7 @@ def test_quote_only_text_does_not_verify_a_card_item(qa_store: Store) -> None:
     deps = replace(setup(), read=read)
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
-        tool("thread_status", mail_id=1, view="items")
+        tool("thread_status", id="mail:1", view="items")
     )
     assert "항목 글 1" not in text
     assert all(ledger.get(n).kind != "passage" for n in ledger.numbers)
@@ -1095,7 +1095,7 @@ def test_card_state_and_item_completion_are_never_shown(qa_store: Store) -> None
 
     deps = replace(setup(), read=port)
     text = Executor(deps, Ledger(), Budget(), lambda: None).execute(
-        tool("thread_status", mail_id=1, view="items")
+        tool("thread_status", id="mail:1", view="items")
     )
     assert "요청(안내용): 항목 글 1" in text
     assert all(value not in text for value in ("미결", "종결", "완료", "비공개", "open", "done"))
@@ -1127,7 +1127,7 @@ def test_thread_card_and_status_do_not_read_viewer_detail(qa_store: Store) -> No
         status = port.thread_status(1)
         assert status is not None and status.card == card
         deps = replace(setup(), read=port)
-        text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("thread_status", mail_id=1))
+        text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("thread_status", id="mail:1"))
         assert "합성 카드 요약" in text and detail not in text
     finally:
         conn.set_authorizer(None)
@@ -1299,3 +1299,15 @@ def test_contact_reports_previous_values_of_changed_fields(qa_store: Store) -> N
     record = reader(qa_store).contact("doyun.kim@v.example")
     assert record is not None
     assert (record.title, dict(record.previous)) == ("책임연구원", {"title": "선임연구원"})
+
+
+def test_mail_ids_and_thread_ids_select_either(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, sender="a@x", thread=1)
+    add_mail(conn, 2, sender="a@x", thread=2)
+    add_mail(conn, 3, sender="a@x", thread=2)
+    add_mail(conn, 4, sender="a@x", thread=3)
+    port = reader(qa_store)
+    rows = port.list_mails(MailQuery(mail_ids=(1,), thread_ids=(2,)))
+    assert sorted(r.mail_id for r in rows) == [1, 2, 3]
+    assert port.count_mails(MailQuery(thread_ids=(3,))) == 1
