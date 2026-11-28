@@ -99,7 +99,8 @@ _VECTOR_BASE = (
     " WHERE v.embedding MATCH ? AND k=?"
 )
 _MAIL_CHUNKS = (
-    "SELECT c.id FROM eligible_mail e JOIN index_chunk c"
+    # json_each에 조각마다 다시 들어가지 않도록 적격 번호로 소유자 인덱스를 조회한다.
+    "SELECT c.id FROM eligible_mail e CROSS JOIN index_chunk c"
     " ON c.owner_kind='mail' AND c.owner_key=CAST(e.id AS TEXT)"
 )
 _SHARED_CHUNKS = (

@@ -21,7 +21,7 @@ def test_eligible_restored_short_and_excluded(store: Store) -> None:
         add_mail(c, 2, "record_only")
         add_mail(c, 3, "excluded")
         add_mail(c, 4, body="확인했습니다. 감사합니다.")
-        add_mail(c, 5)
+        add_mail(c, 5, body="확인했습니다. 감사합니다.")
         c.execute("UPDATE mail SET is_restored=1 WHERE id=5")
     fake = FakeEmbedding()
     runner, job = indexer(store, fake)
@@ -31,9 +31,14 @@ def test_eligible_restored_short_and_excluded(store: Store) -> None:
         "1",
         "2",
         "4",
+        "5",
     ]
-    assert c.execute("SELECT count(*) FROM mail_fts").fetchone()[0] == 3
-    assert c.execute("SELECT count(*) FROM index_chunk").fetchone()[0] == 2
+    assert c.execute("SELECT count(*) FROM mail_fts").fetchone()[0] == 4
+    assert [r[0] for r in c.execute("SELECT owner_key FROM index_chunk ORDER BY owner_key")] == [
+        "1",
+        "2",
+        "5",
+    ]
     assert [r[0] for r in c.execute("SELECT DISTINCT triage_state FROM chunk_vec ORDER BY triage_state")] == [
         "indexed",
         "record_only",
@@ -112,6 +117,7 @@ def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
             ("search", 9),
             ("search", 10),
             ("search", 11),
+            ("search", 12),
         ]
         job._write_keywords = write_keywords  # type: ignore[method-assign]
         run_index(runner)

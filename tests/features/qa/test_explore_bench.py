@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from dataclasses import replace
 from inspect import signature
 
@@ -21,7 +20,7 @@ def question(qid="a", *, kind="body", mails=(1, 5)):
     )
 
 
-def load_fixture(tmp_path, select):
+def load_fixture(tmp_path, select, qa_store):
     path = tmp_path / "qa.json"
     path.write_text(
         json.dumps(
@@ -34,18 +33,16 @@ def load_fixture(tmp_path, select):
     )
     selection = tmp_path / "select.txt"
     selection.write_text(select, encoding="utf-8")
-    with sqlite3.connect(":memory:") as conn:
-        conn.execute("CREATE TABLE mail (id, internet_message_id, is_restored)")
-        return explore_bench.load_questions(conn, [path], selection)
+    return explore_bench.load_questions(qa_store.writer, [path], selection)
 
 
-def test_select_ignores_blank_and_comment_lines(tmp_path):
-    assert [q.id for q in load_fixture(tmp_path, "\n # 메모\n b \n\n")] == ["b"]
+def test_select_ignores_blank_and_comment_lines(tmp_path, qa_store):
+    assert [q.id for q in load_fixture(tmp_path, "\n # 메모\n b \n\n", qa_store)] == ["b"]
 
 
-def test_select_rejects_number_missing_from_qa_files(tmp_path):
+def test_select_rejects_number_missing_from_qa_files(tmp_path, qa_store):
     with pytest.raises(ValueError, match="목록"):
-        load_fixture(tmp_path, "a\nmissing\n")
+        load_fixture(tmp_path, "a\nmissing\n", qa_store)
 
 
 def test_summary_types_are_always_excluded(monkeypatch):
