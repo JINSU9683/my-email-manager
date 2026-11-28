@@ -295,7 +295,7 @@ def test_exact_identifiers_survive_candidate_limits_reranking_and_thread_folding
             add_mail(conn, mid)
         conn.execute("UPDATE mail SET subject='PO 2024 0153' WHERE id=1")
         conn.execute("UPDATE mail SET subject='PO-2024-0153-A' WHERE id=2")
-        conn.execute("UPDATE mail SET subject='납품po-2024-0153건' WHERE id IN (10,11,12,13)")
+        conn.execute("UPDATE mail SET subject='납품po-2024-0153건' WHERE id IN (10,11,12)")
         conn.execute("INSERT INTO thread(id,title) VALUES(1,'시험')")
         conn.execute(
             "INSERT INTO thread_member(mail_id,thread_id,link_basis) VALUES(10,1,'root'),(11,1,'root')"
@@ -354,6 +354,34 @@ def test_exact_identifier_respects_filters_and_attachment_option(store: Store) -
     assert {hit["mail_id"] for hit in result["items"] if "exact_identifier_rank" in hit} == {6, 7, 8}
     result = service.search(store.writer, "납품 내역", attachments=False, **options)  # type: ignore[arg-type]
     assert result["mail_ids"] == [6] and result["items"][0]["exact_identifier_rank"] == 1
+
+
+def test_exact_identifier_preserves_only_rare_codes_in_a_mixed_query(store: Store) -> None:
+    with store.batch() as conn:
+        for mid in range(1, 8):
+            add_mail(conn, mid)
+        conn.execute("UPDATE mail SET subject='MODEL2024' WHERE id IN (1,2,3,4)")
+        conn.execute("UPDATE mail SET subject='판 표기 rev3 v2 yk4' WHERE id=5")
+        conn.execute("UPDATE mail SET subject='발주서 DOC-59017' WHERE id=6")
+        conn.execute("UPDATE mail SET subject='다음 발주서 DOC-59017-A' WHERE id=7")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    baseline = SearchService(fake, tuning=replace(TUNING, exact_identifier_limit=0))
+    common = "MODEL2024 rev3 v2 yk4"
+    result = service.search(store.writer, common, rewrite=False, rerank=False)
+    old = baseline.search(store.writer, common, rewrite=False, rerank=False)
+    assert {key: v for key, v in result.items() if key != "timings"} == {
+        key: v for key, v in old.items() if key != "timings"
+    }
+
+    result = service.search(store.writer, f"{common} DOC-59017", rewrite=False, rerank=False)
+    assert result["mail_ids"][0] == 6
+    assert {
+        hit["mail_id"]: hit["exact_identifier_rank"]
+        for hit in result["items"]
+        if "exact_identifier_rank" in hit
+    } == {6: 1}
 
 
 def test_build_lease_skips_without_waiting_and_unloads_on_handoff(store: Store) -> None:

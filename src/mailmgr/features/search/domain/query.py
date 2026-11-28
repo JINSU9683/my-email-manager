@@ -37,6 +37,7 @@ class SearchTuning:
     filename_factor: float = 0.0
     filename_candidates: int = 20
     exact_identifier_limit: int = 3
+    exact_identifier_max_matches: int = 3
 
 
 TUNING = SearchTuning()

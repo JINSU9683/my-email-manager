@@ -18,6 +18,7 @@ ATTACHMENT_KEYWORDS = 100
 MAIL_KEYWORD_POS = ("NN", "NR", "NP", "VV", "VA", "XR", "SL", "SN", "SH")
 ATTACHMENT_KEYWORD_POS = frozenset({"NNG", "NNP", "SL", "SN", "SH"})
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![A-Za-z0-9])")
+_EDITION_IDENTIFIER = re.compile(r"(?:v|ver|rev)[-_/]?[0-9]+(?:[-_/][0-9]+)*")
 
 
 def _identifier_matches(text: str) -> Iterator[re.Match[str]]:
@@ -29,6 +30,15 @@ def _identifier_matches(text: str) -> Iterator[re.Match[str]]:
 def identifier_tokens(text: str) -> set[str]:
     """키워드 색인이 보존하는 식별자를 대소문자 없이 비교한다."""
     return {match[0].casefold() for match in _identifier_matches(text)}
+
+
+def preservation_identifiers(text: str) -> set[str]:
+    """짧은 코드와 판 표기는 일반 키워드 검색에서만 쓴다."""
+    return {
+        token
+        for token in identifier_tokens(text)
+        if sum(c.isalnum() for c in token) >= 4 and _EDITION_IDENTIFIER.fullmatch(token) is None
+    }
 
 
 def attachment_prefix(text: str, count: TokenCounter) -> str:

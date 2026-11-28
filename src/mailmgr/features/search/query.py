@@ -38,6 +38,7 @@ from mailmgr.features.search.domain.rules import (
     attachment_prefix,
     clean_text,
     identifier_tokens,
+    preservation_identifiers,
     source_text,
     without_signature,
 )
@@ -371,7 +372,9 @@ class SearchService:
         exact_ranks: dict[int, int] = {}
         limit = min(self.tuning.exact_identifier_limit, self.tuning.result_limit)
         if limit > 0 and (mode != "vector" or semantic_unavailable):
-            identifiers = identifier_tokens(" ".join((question, transformed.query, *transformed.variants)))
+            identifiers = preservation_identifiers(
+                " ".join((question, transformed.query, *transformed.variants))
+            )
             if identifiers:
                 exact = request.exact_identifiers(identifiers, limit, check)
                 if exact:
@@ -614,36 +617,45 @@ class _Request:
     def exact_identifiers(
         self, identifiers: set[str], limit: int, check_cancel: Callable[[], None]
     ) -> list[int]:
-        expression = _word_expression(WORD_COLUMNS[self.attachments], sorted(identifiers))
-        rows = self.conn.execute(
-            "SELECT d.mail_id,d.docid FROM mail_fts JOIN fts_doc d ON d.docid=mail_fts.rowid"
-            " WHERE mail_fts MATCH ? AND d.live=1 ORDER BY bm25(mail_fts,?,?,?,?,?),d.mail_id",
-            (expression, *self.s.tuning.bm25),
-        )
-        exact = []
-        for mid, docid in rows:
+        scores: dict[int, float] = {}
+        matched_fields: dict[int, set[str]] = {}
+        for identifier in sorted(identifiers):
             check_cancel()
-            if not self.allowed(mid):
-                continue
-            field = self._exact_identifier_field(mid, docid, identifiers)
-            if field is not None:
-                fields = self.fields.setdefault(mid, [])
-                if field not in fields:
-                    fields.append(field)
-                exact.append(mid)
-                if len(exact) == limit:
-                    break
+            expression = _word_expression(WORD_COLUMNS[self.attachments], (identifier,))
+            # 정렬 없이 읽어 흔한 코드의 원천을 한도보다 더 확인하지 않는다.
+            rows = self.conn.execute(
+                "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?,?) FROM mail_fts"
+                " JOIN fts_doc d ON d.docid=mail_fts.rowid WHERE mail_fts MATCH ? AND d.live=1",
+                (*self.s.tuning.bm25, expression),
+            )
+            matches: list[tuple[int, str, float]] = []
+            for mid, docid, score in rows:
+                check_cancel()
+                if not self.allowed(mid):
+                    continue
+                field = self._exact_identifier_field(mid, docid, identifier)
+                if field is not None:
+                    matches.append((mid, field, score))
+                    if len(matches) > self.s.tuning.exact_identifier_max_matches:
+                        break
+            else:
+                for mid, field, score in matches:
+                    scores[mid] = scores.get(mid, 0.0) + score
+                    matched_fields.setdefault(mid, set()).add(field)
+        exact = sorted(scores, key=lambda mid: (scores[mid], mid))[:limit]
+        for mid in exact:
+            fields = self.fields.setdefault(mid, [])
+            fields.extend(sorted(matched_fields[mid].difference(fields)))
         return exact
 
-    def _exact_identifier_field(self, mid: int, docid: int, identifiers: set[str]) -> str | None:
+    def _exact_identifier_field(self, mid: int, docid: int, identifier: str) -> str | None:
         def matches(field: str, text: str) -> bool:
             # FTS5 구절만으로는 연결 기호와 이웃 낱말의 경계를 구별할 수 없다.
-            shared = identifiers & identifier_tokens(text)
             return (
-                bool(shared)
+                identifier in identifier_tokens(text)
                 and self.conn.execute(
                     "SELECT 1 FROM mail_fts WHERE rowid=? AND mail_fts MATCH ?",
-                    (docid, _word_expression(field, sorted(shared))),
+                    (docid, _word_expression(field, (identifier,))),
                 ).fetchone()
                 is not None
             )
@@ -662,7 +674,9 @@ class _Request:
                     return "attachments"
                 _, _, _, description, content, _ = _file_raw_input(self.conn, kind, digest, name)
                 text = source_text("attachment_text", content)
-                if not (identifiers & (identifier_tokens(text) | identifier_tokens(description))):
+                if identifier not in identifier_tokens(text) and identifier not in identifier_tokens(
+                    description
+                ):
                     continue
                 with suppress(EmbeddingNotReady):
                     keywords = self.s.tokenizer.file_keywords(
