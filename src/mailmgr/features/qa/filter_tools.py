@@ -20,7 +20,7 @@ from mailmgr.features.qa.report import row_header
 from mailmgr.features.qa.thread_view import VerifiedCardItem, card_items, day
 
 PEOPLE_LIMIT = 5
-PEOPLE_CHARS = 1000  # 사람 찾기 결과 글 한도(표지 제외). 도구 결과 한도 3,000자보다 짧게 둔다
+PEOPLE_CHARS = 1500  # 사람 찾기 결과 글 한도(표지 제외). 도구 결과 한도 3,000자보다 짧게 둔다
 DIGEST_LIMIT = 8
 DIGEST_CANDIDATES = 60
 DIGEST_MAILS = 3

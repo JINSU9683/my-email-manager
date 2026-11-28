@@ -459,8 +459,8 @@ def test_find_people_length_cut_matches_head_and_ledger():
     assert lines[-1] == "도메인: v.example 1명"
 
 
-def test_find_people_result_stays_within_1000_chars():
-    # 사람 찾기 결과는 도구 결과 한도(3,000자)보다 짧은 1,000자 안에서 뒤 사람부터 뺀다.
+def test_find_people_result_stays_within_1500_chars():
+    # 사람 찾기 결과는 도구 결과 한도(3,000자)보다 짧은 1,500자 안에서 뒤 사람부터 뺀다.
     deps = setup()
     deps.read.contact_records = [
         ports.ContactRecord(
@@ -477,9 +477,9 @@ def test_find_people_result_stays_within_1000_chars():
     ]
     text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v", limit=5))
     body = text.split("\n", 1)[1]
-    assert len(body) <= 1000
-    assert body.splitlines()[0] == '조회 조건 [1]: 사람 찾기 "v" · 5명 중 2명'
-    assert "외 3명" in body
+    assert len(body) <= 1500
+    assert body.splitlines()[0] == '조회 조건 [1]: 사람 찾기 "v" · 5명 중 4명'
+    assert "외 1명" in body
 
 
 def test_find_people_description_mentions_threads_and_address_use():
