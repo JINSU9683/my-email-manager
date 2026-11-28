@@ -14,6 +14,7 @@ from langchain_core.messages import HumanMessage
 from mailmgr.core.llm import DataClass, LlmGateway
 from mailmgr.core.ports.search import SearchPort
 from mailmgr.core.store import now_utc
+from mailmgr.core.store.quote_links import restored_carriers
 from mailmgr.features.search.domain.query import (
     all_recall_at_k,
     coverage_at_k,
@@ -232,6 +233,13 @@ def run_evaluation(
     spans: list[int] = []
     per_question: dict[str, dict[str, object]] = {}
     members = dict(conn.execute("SELECT mail_id,thread_id FROM thread_member"))
+    carriers = restored_carriers(conn)
+    thread_aliases: dict[int, set[int]] = {}
+    for restored, actual in carriers.items():
+        if restored in members:
+            thread_aliases.setdefault(members[restored], set()).update(
+                members[mid] for mid in actual if mid in members
+            )
     times: dict[str, float] = {}
     skipped: dict[str, int] = {}
     for qid, kind, question, answers in questions:
@@ -249,18 +257,22 @@ def run_evaluation(
         )
         per_question[str(qid)] = {
             "type": kind,
-            "hit": bool(recall_at_k(ranking, answers)),
-            "all": bool(all_recall_at_k(ranking, answers)),
-            "coverage": coverage_at_k(ranking, answers),
+            "hit": bool(recall_at_k(ranking, answers, aliases=carriers)),
+            "all": bool(all_recall_at_k(ranking, answers, aliases=carriers)),
+            "coverage": coverage_at_k(ranking, answers, aliases=carriers),
             "threads": span,
         }
         for key, value in result["timings"].items():
             times[key] = times.get(key, 0.0) + float(value)
         for stage in result["skipped"]:
             skipped[stage] = skipped.get(stage, 0) + 1
-    measured = metrics(rows, spans=spans)
+    measured = metrics(rows, spans=spans, aliases=carriers)
+    strict = metrics(rows, spans=spans)
+    strict.pop("count")
+    strict.update(thread_candidate_metrics(thread_rows, spans))
     extra = {key: measured[key] for key in ("all_recall_at_10", "coverage_at_10", "multi", "cross_thread")}
-    extra.update(thread_candidate_metrics(thread_rows, spans))
+    extra.update(thread_candidate_metrics(thread_rows, spans, aliases=thread_aliases))
+    extra.update({f"strict_{key}": value for key, value in strict.items()})
     count = len(rows)
     summary = {
         "mode": mode,
@@ -291,6 +303,7 @@ def run_evaluation(
         "started_at": started,
         "settings": summary,
         **measured,
+        **extra,
         "extra": extra,
         "per_question": per_question,
         "timings": timings,

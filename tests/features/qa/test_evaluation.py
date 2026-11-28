@@ -233,6 +233,7 @@ def test_outcomes_are_not_stored_in_eval_run(qa_store):
             "judged": True,
             "answer": True,
             "cited": True,
+            "strict_cited": True,
             "unknown": False,
             "unknown_correct": None,
             "failed": False,
@@ -249,6 +250,20 @@ def test_citation_accuracy_counts_any_answer_mail():
     summary = evaluation.evaluate(questions, lambda q, h: next(replies))
     assert summary["citation_accuracy"] == 0.5
     assert summary["avg_calls"] == summary["max_calls"] == 4
+
+
+def test_citation_accuracy_accepts_restored_evidence_from_stored_question(qa_store):
+    with qa_store.batch() as conn:
+        add_mail(conn, 1)
+        add_mail(conn, 2, restored=True)
+        conn.execute(
+            "INSERT INTO body_block(mail_id,seq,kind,text_md,quoted_mail_id) VALUES (1,1,'quote','합성',2)"
+        )
+        conn.execute("INSERT INTO search_eval_question VALUES('a','합성 질문','[1]','body','user',1)")
+    questions = evaluation.load_questions(qa_store.writer)
+    summary = evaluation.evaluate(questions, lambda q, h: result(ids=(2,)))
+    assert summary["citation_accuracy"] == 1.0
+    assert summary["strict_citation_accuracy"] == 0.0
 
 
 def test_unknown_rate_and_unresolved_accuracy():

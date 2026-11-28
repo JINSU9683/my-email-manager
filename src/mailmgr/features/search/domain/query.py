@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from typing import cast
 
+from mailmgr.core.evidence import EvidenceAliases, matched_ids
+
 
 @dataclass(frozen=True)
 class SearchTuning:
@@ -252,36 +254,50 @@ def preview(text: str, terms: Sequence[str], length: int = TUNING.preview_chars)
     }
 
 
-def recall_at_k(ranking: Sequence[int], answers: Sequence[int], k: int = 10) -> float:
+def recall_at_k(
+    ranking: Sequence[int], answers: Sequence[int], k: int = 10, *, aliases: EvidenceAliases | None = None
+) -> float:
     """명세의 hit recall: 정답 중 하나라도 있으면 1."""
-    return float(bool(set(ranking[:k]) & set(answers)))
+    return float(bool(matched_ids(ranking[:k], set(answers), aliases)))
 
 
-def reciprocal_rank(ranking: Sequence[int], answers: Sequence[int]) -> float:
+def reciprocal_rank(
+    ranking: Sequence[int], answers: Sequence[int], *, aliases: EvidenceAliases | None = None
+) -> float:
     expected = set(answers)
-    return next((1.0 / rank for rank, mid in enumerate(ranking, 1) if mid in expected), 0.0)
+    return next(
+        (1.0 / rank for rank, mid in enumerate(ranking, 1) if matched_ids((mid,), expected, aliases)), 0.0
+    )
 
 
-def all_recall_at_k(ranking: Sequence[int], answers: Sequence[int], k: int = 10) -> float:
+def all_recall_at_k(
+    ranking: Sequence[int], answers: Sequence[int], k: int = 10, *, aliases: EvidenceAliases | None = None
+) -> float:
     expected = set(answers)
-    return float(bool(expected) and expected.issubset(ranking[:k]))
+    return float(bool(expected) and expected == matched_ids(ranking[:k], expected, aliases))
 
 
-def coverage_at_k(ranking: Sequence[int], answers: Sequence[int], k: int = 10) -> float:
+def coverage_at_k(
+    ranking: Sequence[int], answers: Sequence[int], k: int = 10, *, aliases: EvidenceAliases | None = None
+) -> float:
     expected = set(answers)
-    return len(expected.intersection(ranking[:k])) / len(expected) if expected else 0.0
+    return len(matched_ids(ranking[:k], expected, aliases)) / len(expected) if expected else 0.0
 
 
 def thread_candidate_metrics(
-    rows: Sequence[tuple[Sequence[int], Sequence[int]]], spans: Sequence[int]
+    rows: Sequence[tuple[Sequence[int], Sequence[int]]],
+    spans: Sequence[int],
+    *,
+    aliases: EvidenceAliases | None = None,
 ) -> dict[str, float]:
     cross_thread = [
-        all_recall_at_k(ranking, answers, 5) if len(answers) == span else 0.0
+        all_recall_at_k(ranking, answers, 5, aliases=aliases) if len(answers) == span else 0.0
         for (ranking, answers), span in zip(rows, spans, strict=True)
         if span >= 2
     ]
     return {
-        "thread_hit_at_3": sum(recall_at_k(ranking, answers, 3) for ranking, answers in rows) / len(rows)
+        "thread_hit_at_3": sum(recall_at_k(ranking, answers, 3, aliases=aliases) for ranking, answers in rows)
+        / len(rows)
         if rows
         else 0.0,
         "thread_all_at_5": sum(cross_thread) / len(cross_thread) if cross_thread else 0.0,
@@ -289,7 +305,10 @@ def thread_candidate_metrics(
 
 
 def metrics(
-    rows: Sequence[tuple[str, Sequence[int], Sequence[int]]], *, spans: Sequence[int] | None = None
+    rows: Sequence[tuple[str, Sequence[int], Sequence[int]]],
+    *,
+    spans: Sequence[int] | None = None,
+    aliases: EvidenceAliases | None = None,
 ) -> dict[str, object]:
     if spans is not None and len(spans) != len(rows):
         raise ValueError("문항과 스레드 수의 개수가 다릅니다")
@@ -298,10 +317,18 @@ def metrics(
         count = len(values)
         return {
             "count": count,
-            "recall_at_10": sum(recall_at_k(r, a) for _, r, a in values) / count if count else 0.0,
-            "mrr": sum(reciprocal_rank(r, a) for _, r, a in values) / count if count else 0.0,
-            "all_recall_at_10": sum(all_recall_at_k(r, a) for _, r, a in values) / count if count else 0.0,
-            "coverage_at_10": sum(coverage_at_k(r, a) for _, r, a in values) / count if count else 0.0,
+            "recall_at_10": sum(recall_at_k(r, a, aliases=aliases) for _, r, a in values) / count
+            if count
+            else 0.0,
+            "mrr": sum(reciprocal_rank(r, a, aliases=aliases) for _, r, a in values) / count
+            if count
+            else 0.0,
+            "all_recall_at_10": sum(all_recall_at_k(r, a, aliases=aliases) for _, r, a in values) / count
+            if count
+            else 0.0,
+            "coverage_at_10": sum(coverage_at_k(r, a, aliases=aliases) for _, r, a in values) / count
+            if count
+            else 0.0,
         }
 
     result: dict[str, object] = {

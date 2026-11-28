@@ -370,6 +370,13 @@ def _search_eval(args: argparse.Namespace) -> int:
                     "timings",
                 )
             }
+            numbers.update(
+                {
+                    key: value
+                    for key, value in result["extra"].items()
+                    if key.startswith(("strict_", "thread_"))
+                }
+            )
             if args.json:
                 args.json.parent.mkdir(parents=True, exist_ok=True)
                 args.json.write_text(
@@ -399,6 +406,7 @@ def _print_summary(result: dict[str, Any]) -> None:
     print(
         f"평가 {result['questions']}문항 · "
         f"출처 정확도 {_percentage(result['citation_accuracy'])} · "
+        f"번호 일치 {_percentage(result.get('strict_citation_accuracy'))} · "
         f"모름 비율 {_percentage(result['unknown_rate'])} · "
         f"평균 시간 {result['avg_seconds']:.2f}초"
     )

@@ -110,6 +110,22 @@ def test_condition_values_are_left_as_recorded_when_searched_is_missing(tmp_path
     assert kwargs["people"] == ("합성 인물",)
 
 
+def test_benchmark_matches_restored_candidates_and_registered_evidence():
+    candidates = tuple(Candidate(row(i), "mail", "mail_body", None, None, BODY) for i in (2, 1))
+    turn = replace(question().turns[0], evidence_aliases={2: {1}})
+    deps = setup(
+        {"quotes": [dict(source=1, quote="납품은 11월 20일로 확정되었습니다.")]},
+        outcomes=[SearchOutcome(candidates, False)],
+    )
+    deps.read.mails[2] = replace(deps.read.mails[1], row=row(2))
+    result = semantic_search_bench.find_question(turn, deps, Budget(), lambda: None)
+    assert result["first_gold_rank"] == 1
+    assert result["strict_first_gold_rank"] == 2
+    assert result["gold_candidates"] == 1
+    assert result["overlap"] and result["overlap_count"] == 1
+    assert not result["strict_overlap"]
+
+
 def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
     report = tmp_path / "bench.jsonl"
     candidates = tuple(Candidate(row(i), "mail", "mail_body", None, None, BODY) for i in (2, 1, 1))

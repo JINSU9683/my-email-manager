@@ -182,6 +182,41 @@ def test_run_evaluation_stores_extra_and_recent_results_returns_it(store: Store)
     assert "합성전용예산" not in json.dumps(dict(row), ensure_ascii=False)
 
 
+def test_evaluation_matches_restored_evidence_at_its_rank_and_counts_each_answer_once(store: Store) -> None:
+    evaluation_mails(store)
+    with store.batch() as conn:
+        conn.execute("UPDATE mail SET is_restored=1 WHERE id IN (2,3)")
+        conn.execute("UPDATE thread_member SET thread_id=20 WHERE mail_id=2")
+        for parent, child in ((1, 2), (2, 3), (3, 2)):
+            conn.execute(
+                "INSERT INTO body_block(mail_id,seq,kind,text_md,quoted_mail_id)"
+                " VALUES (?,1,'quote','복원 테스트',?)",
+                (parent, child),
+            )
+
+    class RankedSearch(SearchService):
+        def search(self, conn: sqlite3.Connection, question: str, **kwargs: object) -> dict[str, object]:
+            return {
+                "mail_ids": [98, 3] if question == "복원만" else [3, 1],
+                "threads": [{"thread_id": 20, "score": 1.0}],
+                "timings": {},
+                "skipped": {},
+            }
+
+    result = run_evaluation(
+        store.writer,
+        RankedSearch(FakeEmbedding()),
+        questions=[("a", "quote", "복원만", [1]), ("b", "quote", "둘 다", [1, 99])],
+    )
+    assert result["mrr"] == 0.75
+    assert result["strict_mrr"] == 0.25
+    assert result["recall_at_10"] == 1.0
+    assert result["strict_recall_at_10"] == 0.5
+    assert result["per_question"]["b"]["coverage"] == 0.5
+    assert result["extra"]["thread_hit_at_3"] == 1.0
+    assert result["extra"]["strict_thread_hit_at_3"] == 0.0
+
+
 def test_thread_metrics_hit_at_3_and_all_at_5(store: Store) -> None:
     evaluation_mails(store)
     candidates = {

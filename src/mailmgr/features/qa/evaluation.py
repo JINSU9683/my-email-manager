@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -19,8 +19,10 @@ from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any, Literal
 
+from mailmgr.core.evidence import EvidenceAliases, matched_ids
 from mailmgr.core.llm.config import swapped_endpoints
 from mailmgr.core.store import now_utc
+from mailmgr.core.store.quote_links import restored_carriers
 from mailmgr.features.qa.domain.answer import Citation, parse_draft
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.evaluation_text import judge_json, normalize, strip_citations
@@ -220,6 +222,7 @@ class QuestionTurn:
     forbidden: tuple[ForbiddenPoint, ...] = ()
     """사실 문항의 금지 값. 요점·목록·표 문항의 금지 항목은 `summary`에 있다."""
     summary: SummarySpec | None = None
+    evidence_aliases: EvidenceAliases | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -275,6 +278,7 @@ def load_qa_file(path: Path, conn: sqlite3.Connection, *, at: str = "final") -> 
             if r[1]
         }
         people = _people(path.parent)
+        aliases = restored_carriers(conn)
 
         def resolve_mail(message_id: str) -> int:
             try:
@@ -350,6 +354,7 @@ def load_qa_file(path: Path, conn: sqlite3.Connection, *, at: str = "final") -> 
                 kind,
                 parse_forbidden(raw.get("forbidden", [])) if kind == "fact" else (),
                 summary,
+                aliases,
             )
 
         if not isinstance(payload, list):
@@ -427,6 +432,7 @@ def load_questions(
     *,
     at: str = "final",
 ) -> list[Question]:
+    aliases = restored_carriers(conn) if not qa_files else None
     questions = (
         [q for path in qa_files for q in load_qa_file(path, conn, at=at)]
         if qa_files
@@ -434,7 +440,11 @@ def load_questions(
             Question(
                 str(r["id"]),
                 r["type"],
-                (QuestionTurn(r["question"], tuple(json.loads(r["answer_mail_ids"]))),),
+                (
+                    QuestionTurn(
+                        r["question"], tuple(json.loads(r["answer_mail_ids"])), evidence_aliases=aliases
+                    ),
+                ),
             )
             for r in conn.execute("SELECT * FROM search_eval_question WHERE enabled=1 ORDER BY id")
         ]
@@ -564,7 +574,13 @@ def _score_summary(
     defer: bool = False,
 ) -> None:
     score = row["score"]
-    score.update(judged_correct=None, answer_correct=None, citation_correct=None, judge_failed=False)
+    score.update(
+        judged_correct=None,
+        answer_correct=None,
+        citation_correct=None,
+        strict_citation_correct=None,
+        judge_failed=False,
+    )
     score.pop("judge_by", None)
     score.pop("judge_endpoint", None)
     score.pop("judge_pending", None)
@@ -680,8 +696,10 @@ def _answer_score(q: Question, payload: Mapping[str, Any]) -> dict[str, Any]:
             cited.update(c.get("mail_ids", ()))
     unknown = payload.get("outcome") == "unknown"
     answer = payload.get("answer_md", "")
+    gold = set(expected.answer_mail_ids)
     return dict(
-        citation_correct=bool(set(expected.answer_mail_ids) & cited) if expected.answer_mail_ids else None,
+        citation_correct=bool(matched_ids(cited, gold, expected.evidence_aliases)) if gold else None,
+        strict_citation_correct=bool(gold & cited) if gold else None,
         unknown=unknown,
         answer_correct=all(normalize(s) in normalize(answer) for s in expected.must_contain)
         if expected.must_contain
@@ -740,6 +758,7 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return dict(
         questions=len(scores),
         citation_accuracy=ratio("citation_correct"),
+        strict_citation_accuracy=ratio("strict_citation_correct"),
         unknown_rate=ratio("unknown"),
         answer_accuracy=ratio("answer_correct"),
         judged_accuracy=ratio("judged_correct"),
@@ -896,6 +915,11 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         runs=len(results),
         questions=len(per_question),
         **counts,
+        strict_citation_correct=stats(
+            [sum(s.get("strict_cited") is True for s in run.values()) for run in outcomes]
+        )
+        if any("strict_cited" in s for run in outcomes for s in run.values())
+        else None,
         **summary_totals,
         **{
             key: sum(r.get(key, 0) for r in results)
@@ -1219,6 +1243,7 @@ def _answer_question(
             return None
         score = dict(
             citation_correct=False if q.turns[-1].answer_mail_ids else None,
+            strict_citation_correct=False if q.turns[-1].answer_mail_ids else None,
             unknown=False,
             answer_correct=False if q.turns[-1].must_contain else None,
             judged_correct=False if q.turns[-1].must_contain else None,
@@ -1369,6 +1394,8 @@ def finish(batch: AnswerBatch) -> dict[str, Any]:
             unknown_correct=score.get("unknown_correct"),
             failed=score["failed"],
         )
+        if "strict_citation_correct" in score:
+            outcomes[q.id]["strict_cited"] = score["strict_citation_correct"]
         if "summary_passed" in score:
             outcomes[q.id]["summary_passed"] = score["summary_passed"]
         if score.get("turns_graded"):

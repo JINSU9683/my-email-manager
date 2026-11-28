@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypedDict
 
+from mailmgr.core.evidence import EvidenceAliases, matched_ids
 from mailmgr.features.qa import evaluation, explore_bench
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
@@ -105,11 +106,41 @@ def _search_for(turn: evaluation.QuestionTurn, replay: ReplayedConditions | None
     return replay if replay is not None else ReplayedConditions("default", _conditions(turn.question, {}))
 
 
+GOLD_STAGE_KEYS = (
+    "first_round_hit",
+    "any_round_hit",
+    "first_gold_rank",
+    "gold_candidates",
+    "gold_sent_candidates",
+    "gold_sent_chunks",
+    "gold_answer_sent",
+    "gold_relevant",
+    "gold_registered",
+    "gold_rejected_quotes",
+)
+
+
 def _stage_counts(
-    history: Sequence[Mapping[str, Any]], gold: set[int], must_contain: Sequence[str] = ()
+    history: Sequence[Mapping[str, Any]],
+    gold: set[int],
+    must_contain: Sequence[str] = (),
+    *,
+    aliases: EvidenceAliases | None = None,
 ) -> dict[str, Any]:
-    gold_ranks: set[int] = set()
-    retained: set[int] = set()
+    equivalents = (
+        {
+            target
+            for event in history
+            if "search" in event
+            for candidate in event["candidates"]
+            for target in matched_ids((candidate["mail_id"],), gold, aliases) - {candidate["mail_id"]}
+        }
+        if aliases
+        else set()
+    )
+    rank_keys: dict[int, set[tuple[str, int]]] = {}
+    retained: set[tuple[str, int]] = set()
+    rejected_keys: set[tuple[str, int]] = set()
     first_round_hit = False
     first_gold_rank = None
     rounds = gold_candidates = gold_relevant = rejected_quotes = gold_rejected = 0
@@ -117,21 +148,30 @@ def _stage_counts(
     found_terms: set[str] = set()
     terms = {term for text in must_contain if (term := normalize(text))}
     graded = False
-    registered: set[int] = set()
+    registered: set[tuple[str, int]] = set()
     strategies: list[str] = []
     for event in history:
         if "search" in event:
             rounds += 1
-            gold_ranks = {c["rank"] for c in event["candidates"] if c["mail_id"] in gold}
+            rank_keys = {
+                c["rank"]: {
+                    ("mail", target) if target in equivalents else ("rank", c["rank"])
+                    for target in matched_ids((c["mail_id"],), gold, aliases)
+                }
+                for c in event["candidates"]
+            }
+            rank_keys = {rank: keys for rank, keys in rank_keys.items() if keys}
             retained.clear()
-            gold_candidates += len(gold_ranks)
+            rejected_keys.clear()
+            sent_counts: dict[tuple[str, int], int] = {}
             for candidate in event["candidates"]:
-                if candidate["rank"] not in gold_ranks:
+                keys = rank_keys.get(candidate["rank"])
+                if not keys:
                     continue
                 chunks = candidate.get("chunks", [candidate])
                 sent = [chunk["text"] for chunk in chunks if chunk.get("sent_chars")]
-                gold_sent_candidates += bool(sent)
-                gold_sent_chunks += len(sent)
+                for key in keys:
+                    sent_counts[key] = max(sent_counts.get(key, 0), len(sent))
                 headings = [chunk["header"] for chunk in chunks if isinstance(chunk.get("header"), str)]
                 header = candidate.get("header_source", {})
                 if header.get("sent_chars"):
@@ -139,8 +179,11 @@ def _stage_counts(
                 for text in (*sent, *headings):
                     normalized = normalize(text)
                     found_terms.update(term for term in terms - found_terms if term in normalized)
-            if gold_ranks and first_gold_rank is None:
-                first_gold_rank = min(gold_ranks)
+            gold_candidates += len(sent_counts)
+            gold_sent_candidates += sum(count > 0 for count in sent_counts.values())
+            gold_sent_chunks += sum(sent_counts.values())
+            if rank_keys and first_gold_rank is None:
+                first_gold_rank = min(rank_keys)
                 first_round_hit = rounds == 1
         if "grade" in event:
             graded = True
@@ -150,9 +193,10 @@ def _stage_counts(
             item = event["register"]
             rank = item["n"]
             quoted = item.get("relevant", item.get("source") is not None)
-            if rank in gold_ranks and quoted and rank not in retained:
-                retained.add(rank)
-                gold_relevant += 1
+            keys = rank_keys.get(rank, set())
+            if quoted:
+                gold_relevant += len(keys - retained)
+                retained.update(keys)
             if item["reason"] in (
                 "quote_mismatch",
                 "quote_limit",
@@ -161,10 +205,13 @@ def _stage_counts(
                 "mail_unavailable",
             ):
                 rejected_quotes += 1
-                gold_rejected += rank in gold_ranks
+                # 실제 번호 기준 집계는 인용 시도 수를 보존한다.
+                gold_rejected += sum(key[0] == "rank" or key not in rejected_keys for key in keys)
+                rejected_keys.update(keys)
             if item["registered"] is not None:
-                if rank in gold_ranks:
-                    registered.add(item["registered"])
+                registered.update(
+                    key if key[0] == "mail" else ("evidence", item["registered"]) for key in keys
+                )
                 retry_registered_quotes += bool(event.get("retry") and not item.get("duplicate"))
         if "strategy" in event:
             strategies.append(event["strategy"])
@@ -275,7 +322,21 @@ def find_question(
             error=error_code(exc),
             history=getattr(exc, "semantic_search_history", []),
         )
-    row.update(_stage_counts(row["history"], set(turn.answer_mail_ids), turn.must_contain or ()))
+    gold = set(turn.answer_mail_ids)
+    strict = _stage_counts(row["history"], gold, turn.must_contain or ())
+    row.update({f"strict_{key}": strict[key] for key in GOLD_STAGE_KEYS})
+    overlap = matched_ids(row["reported_mail_ids"], gold, turn.evidence_aliases)
+    row.update(
+        strict_overlap_count=row["overlap_count"],
+        strict_overlap=row["overlap"],
+        overlap_count=len(overlap),
+        overlap=bool(overlap),
+    )
+    row.update(
+        _stage_counts(row["history"], gold, turn.must_contain or (), aliases=turn.evidence_aliases)
+        if turn.evidence_aliases
+        else strict
+    )
     _classify(row)
     return dict(row, llm_calls=observed.calls, tokens=(observed.usage() - baseline).as_dict())
 
@@ -329,29 +390,44 @@ def rejudge_report(report: Path, judges: explore_bench.BenchJudges) -> tuple[Pat
     )
 
 
-def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def _gold_metrics(rows: Sequence[dict[str, Any]], prefix: str = "") -> dict[str, Any]:
+    # 구형 보고서의 번호 일치 지표는 당시의 주 지표에 있다.
     known = [r for r in rows if r["answer_mail_ids"] and r["search_rounds"]]
     completed = [r for r in known if not r["failed"]]
-    gold_candidates = sum(r["gold_candidates"] for r in known)
-    gold_ranks = [r["first_gold_rank"] for r in known if r["first_gold_rank"] is not None]
+
+    def values(key: str, group: Sequence[dict[str, Any]] = known) -> list[Any]:
+        return [value for row in group if (value := row.get(prefix + key, row.get(key))) is not None]
+
+    def mean(numbers: Sequence[float]) -> float | None:
+        return sum(numbers) / len(numbers) if numbers else None
+
+    candidates = sum(values("gold_candidates"))
+    relevant = sum(values("gold_relevant"))
+    metrics = dict(
+        first_round_hit_rate=mean(values("first_round_hit")),
+        any_round_hit_rate=mean(values("any_round_hit")),
+        avg_first_gold_rank=mean(values("first_gold_rank")),
+        gold_candidates=candidates,
+        gold_sent_candidates=sum(values("gold_sent_candidates")),
+        gold_sent_chunks=sum(values("gold_sent_chunks")),
+        gold_answer_sent_rate=mean(values("gold_answer_sent")),
+        gold_relevant=relevant,
+        gold_kept_rate=relevant / candidates if candidates else None,
+        gold_registered=sum(values("gold_registered")),
+        gold_rejected_quotes=sum(values("gold_rejected_quotes")),
+        overlap_rate=mean(values("overlap", completed)),
+    )
+    return {prefix + key: value for key, value in metrics.items()}
+
+
+def _metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     searched = [r for r in rows if r["search_rounds"]]
-    answer_sent = [r["gold_answer_sent"] for r in known if r.get("gold_answer_sent") is not None]
     quality = explore_bench.quality_rates(rows)
-    quality["overlap_rate"] = sum(r["overlap"] for r in completed) / len(completed) if completed else None
+    quality.update(_gold_metrics(rows))
     return dict(
         **quality,
-        first_round_hit_rate=sum(r["first_round_hit"] for r in known) / len(known) if known else None,
-        any_round_hit_rate=sum(r["any_round_hit"] for r in known) / len(known) if known else None,
-        avg_first_gold_rank=sum(gold_ranks) / len(gold_ranks) if gold_ranks else None,
-        gold_candidates=gold_candidates,
-        gold_sent_candidates=sum(r.get("gold_sent_candidates", 0) for r in known),
-        gold_sent_chunks=sum(r.get("gold_sent_chunks", 0) for r in known),
-        gold_answer_sent_rate=sum(answer_sent) / len(answer_sent) if answer_sent else None,
-        gold_relevant=sum(r["gold_relevant"] for r in known),
-        gold_kept_rate=sum(r["gold_relevant"] for r in known) / gold_candidates if gold_candidates else None,
-        gold_registered=sum(r["gold_registered"] for r in known),
+        **_gold_metrics(rows, "strict_"),
         rejected_quotes=sum(r["rejected_quotes"] for r in rows),
-        gold_rejected_quotes=sum(r["gold_rejected_quotes"] for r in known),
         report_retries=sum(r.get("report_retries", 0) for r in rows),
         retry_registered_quotes=sum(r.get("retry_registered_quotes", 0) for r in rows),
         retry_rate=sum(r["search_rounds"] > 1 for r in searched) / len(searched) if searched else None,
