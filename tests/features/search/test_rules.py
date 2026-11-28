@@ -6,6 +6,7 @@ from mailmgr.core.markdown.text import plain_text
 from mailmgr.features.search.domain.rules import (
     clean_text,
     context_lines,
+    identifier_tokens,
     input_fingerprint,
     is_short_reply,
     split_chunks,
@@ -16,6 +17,21 @@ from mailmgr.features.search.domain.rules import (
 
 def count(text: str) -> int:
     return len(text.split())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("결재PO-2024-0153건 ABC123 KR_2025/07.pdf abc123", {"po-2024-0153", "abc123", "kr_2025/07"}),
+        (
+            "XABC123 ABC123-A ABC_123 ABC/123 ABC-123",
+            {"xabc123", "abc123-a", "abc_123", "abc/123", "abc-123"},
+        ),
+        ("12345 2025/07 10-02 ABC-DEF", set()),
+    ],
+)
+def test_identifier_tokens_keep_ascii_boundaries_and_connectors(text: str, expected: set[str]) -> None:
+    assert identifier_tokens(text) == expected
 
 
 def chunk_strings(text: str, limit: int = 500) -> list[str]:

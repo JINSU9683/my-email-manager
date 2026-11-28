@@ -100,6 +100,28 @@ def test_search_includes_thread_matches_and_limits(qa_store: Store) -> None:
     assert [c.row.mail_id for c in port.search("질문", limit=3).candidates] == [1, 2, 3]
 
 
+def test_search_preserves_identifier_ranks_across_thread_matches(qa_store: Store) -> None:
+    conn = qa_store.writer
+    for mid in range(1, 6):
+        add_mail(conn, mid)
+    fake = FakeSearch(
+        [
+            {
+                "mail_id": 1,
+                "exact_identifier_rank": 1,
+                "thread_matches": [
+                    {"mail_id": 3, "exact_identifier_rank": 3},
+                    {"mail_id": 4},
+                    {"mail_id": 5},
+                ],
+            },
+            {"mail_id": 2, "exact_identifier_rank": 2},
+        ]
+    )
+    port = QaSearch(conn, fake, QaReader(conn, qa_store.data_dir, qa_store.config))
+    assert [c.row.mail_id for c in port.search("ABC123", limit=3).candidates] == [1, 2, 3]
+
+
 def test_real_search_with_fake_model_reads_passages_and_rechecks_exclusion(qa_store: Store) -> None:
     from mailmgr.features.search.query import SearchService
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, TimeoutError
 from contextlib import suppress
 from datetime import date
@@ -34,7 +34,13 @@ from mailmgr.features.search.domain.query import (
     preview,
     rrf,
 )
-from mailmgr.features.search.domain.rules import attachment_prefix, clean_text, without_signature
+from mailmgr.features.search.domain.rules import (
+    attachment_prefix,
+    clean_text,
+    identifier_tokens,
+    source_text,
+    without_signature,
+)
 from mailmgr.features.search.filenames import (
     attachments_by_name,
     filename_index_ready,
@@ -48,6 +54,7 @@ from mailmgr.features.search.service import (
     _file_raw_input,
     _files,
     _has_thread_index,
+    _keyword_body,
     chunk_text,
 )
 
@@ -129,11 +136,16 @@ def nearest_thread_ids(
     return tuple(tid for tid, _ in sorted(rows, key=lambda row: (row[1], row[0])))
 
 
+def _word_expression(columns: str, words: Iterable[str]) -> str:
+    return " OR ".join(columns + ' : "' + word.replace('"', '""') + '"' for word in words)
+
+
 def keyword_expression(tokenizer: Tokenizer, query: str, *, attachments: bool = True) -> str:
     """attachments=False면 제목·본문 칸과 제목·본문 조각만 찾는다."""
     words = dict.fromkeys(tokenizer(query).split())
-    literals = [WORD_COLUMNS[attachments] + ' : "' + word.replace('"', '""') + '"' for word in words]
-    return " OR ".join([*literals, *tokenizer.gram_phrases(query, GRAM_COLUMNS[attachments])])
+    literals = _word_expression(WORD_COLUMNS[attachments], words)
+    expressions = tokenizer.gram_phrases(query, GRAM_COLUMNS[attachments])
+    return " OR ".join([literals, *expressions] if literals else expressions)
 
 
 class SearchService:
@@ -356,6 +368,16 @@ class SearchService:
         timings["reranker"] = perf_counter() - tick
         check()
         tick = perf_counter()
+        exact_ranks: dict[int, int] = {}
+        limit = min(self.tuning.exact_identifier_limit, self.tuning.result_limit)
+        if limit > 0 and (mode != "vector" or semantic_unavailable):
+            identifiers = identifier_tokens(" ".join((question, transformed.query, *transformed.variants)))
+            if identifiers:
+                exact = request.exact_identifiers(identifiers, limit, check)
+                if exact:
+                    exact_ranks = {mid: rank for rank, mid in enumerate(exact, 1)}
+                    remainder = [mid for mid in unranked if mid not in exact_ranks]
+                    unranked = [*exact, *remainder][: self.tuning.result_limit]
         # 쪽 밖의 메일은 정렬·접기에 필요한 머리글만 읽는다.
         folded = fold_threads(
             [
@@ -379,6 +401,8 @@ class SearchService:
                 hit = request.item(mid, scores.get(mid, 0.0), transformed.query)
                 hit["keyword_rank"] = keyword_ranks.get(mid)
                 hit["semantic_rank"] = semantic_ranks.get(mid)
+                if mid in exact_ranks:
+                    hit["exact_identifier_rank"] = exact_ranks[mid]
                 if evidence_chunks > 1:
                     hit["other_chunks"] = request.other_chunks(mid, vector, evidence_chunks - 1, check)
                 return hit
@@ -575,7 +599,7 @@ class _Request:
                 expr = (
                     " OR ".join(self.s.tokenizer.gram_phrases(query, (field,)))
                     if field in {"grams", "file_grams"}
-                    else " OR ".join(f'{field} : "' + w.replace('"', '""') + '"' for w in words)
+                    else _word_expression(field, words)
                 )
                 if (
                     expr
@@ -586,6 +610,67 @@ class _Request:
                 ):
                     fields.append(field)
         return result
+
+    def exact_identifiers(
+        self, identifiers: set[str], limit: int, check_cancel: Callable[[], None]
+    ) -> list[int]:
+        expression = _word_expression(WORD_COLUMNS[self.attachments], sorted(identifiers))
+        rows = self.conn.execute(
+            "SELECT d.mail_id,d.docid FROM mail_fts JOIN fts_doc d ON d.docid=mail_fts.rowid"
+            " WHERE mail_fts MATCH ? AND d.live=1 ORDER BY bm25(mail_fts,?,?,?,?,?),d.mail_id",
+            (expression, *self.s.tuning.bm25),
+        )
+        exact = []
+        for mid, docid in rows:
+            check_cancel()
+            if not self.allowed(mid):
+                continue
+            field = self._exact_identifier_field(mid, docid, identifiers)
+            if field is not None:
+                fields = self.fields.setdefault(mid, [])
+                if field not in fields:
+                    fields.append(field)
+                exact.append(mid)
+                if len(exact) == limit:
+                    break
+        return exact
+
+    def _exact_identifier_field(self, mid: int, docid: int, identifiers: set[str]) -> str | None:
+        def matches(field: str, text: str) -> bool:
+            # FTS5 구절만으로는 연결 기호와 이웃 낱말의 경계를 구별할 수 없다.
+            shared = identifiers & identifier_tokens(text)
+            return (
+                bool(shared)
+                and self.conn.execute(
+                    "SELECT 1 FROM mail_fts WHERE rowid=? AND mail_fts MATCH ?",
+                    (docid, _word_expression(field, sorted(shared))),
+                ).fetchone()
+                is not None
+            )
+
+        row = self.row(mid)
+        if row is None:
+            return None
+        if matches("subject", row["subject"] or ""):
+            return "subject"
+        body = without_signature(row["new_body_md"] or "", row["signature_md"] or "")
+        if matches("body", _keyword_body(body, quote_blocks(self.conn, mid).get(mid, ()))):
+            return "body"
+        if self.attachments:
+            for kind, digest, name in _files(self.conn, mid):
+                if matches("attachments", name):
+                    return "attachments"
+                _, _, _, description, content, _ = _file_raw_input(self.conn, kind, digest, name)
+                text = source_text("attachment_text", content)
+                if not (identifiers & (identifier_tokens(text) | identifier_tokens(description))):
+                    continue
+                with suppress(EmbeddingNotReady):
+                    keywords = self.s.tokenizer.file_keywords(
+                        text, description, self.s.embedding.count_tokens
+                    )
+                    if matches("attachments", keywords):
+                        return "attachments"
+        return None
 
     def vector(self, query: str) -> list[int]:
         if self.conn.execute("SELECT 1 FROM index_chunk LIMIT 1").fetchone() is None:

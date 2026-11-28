@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import batched
 from typing import Any
@@ -415,6 +415,10 @@ def _mail_raw_hash(
     return _mail_input_hash(mid, row, relations, file_inputs, quotes), file_inputs
 
 
+def _keyword_body(body: str, quotes: Sequence[QuoteBlock]) -> str:
+    return plain_text(body + "\n\n" + quote_text(quotes)) if quotes else plain_text(body)
+
+
 def _mail_source(
     conn: sqlite3.Connection,
     mid: int,
@@ -459,7 +463,7 @@ def _mail_source(
         quotes = tuple(quote_blocks(conn, mid).get(mid, ()))
     body = without_signature(row["new_body_md"], row["signature_md"])
     plain = plain_text(body)
-    keyword_body = plain_text(body + "\n\n" + quote_text(quotes)) if quotes else plain
+    keyword_body = _keyword_body(body, quotes) if quotes else plain
     grams, file_grams = split_gram_fields(
         [*tokenizer.analyze(row["subject"] or ""), *tokenizer.analyze(keyword_body)], file_tokens
     )

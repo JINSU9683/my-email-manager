@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from itertools import groupby, pairwise
 
 TokenCounter = Callable[[str], int]
@@ -17,6 +17,18 @@ ATTACHMENT_CHUNKS = 4
 ATTACHMENT_KEYWORDS = 100
 MAIL_KEYWORD_POS = ("NN", "NR", "NP", "VV", "VA", "XR", "SL", "SN", "SH")
 ATTACHMENT_KEYWORD_POS = frozenset({"NNG", "NNP", "SL", "SN", "SH"})
+_IDENTIFIER = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![A-Za-z0-9])")
+
+
+def _identifier_matches(text: str) -> Iterator[re.Match[str]]:
+    for match in _IDENTIFIER.finditer(text):
+        if re.search(r"[A-Za-z]", match[0]) and re.search(r"[0-9]", match[0]):
+            yield match
+
+
+def identifier_tokens(text: str) -> set[str]:
+    """키워드 색인이 보존하는 식별자를 대소문자 없이 비교한다."""
+    return {match[0].casefold() for match in _identifier_matches(text)}
 
 
 def attachment_prefix(text: str, count: TokenCounter) -> str:
@@ -36,10 +48,7 @@ def keyword_tokens(
     text: str, tokens: Sequence[tuple[str, str, int, int]], *, attachment: bool = False
 ) -> list[tuple[str, str]]:
     """형태소 위치로 영문 품번을 보존하고 숫자에 붙은 단위도 남긴다."""
-    identifiers = list(
-        re.finditer(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![A-Za-z0-9])", text)
-    )
-    identifiers = [m for m in identifiers if re.search(r"[A-Za-z]", m[0]) and re.search(r"\d", m[0])]
+    identifiers = list(_identifier_matches(text))
     result: list[tuple[str, str]] = []
     emitted: set[int] = set()
     previous_tag, previous_end = "", -1

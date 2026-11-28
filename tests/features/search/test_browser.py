@@ -148,6 +148,35 @@ def test_sort_without_request_stop_and_url(store: Store, monkeypatch: pytest.Mon
         browser.close()
 
 
+def test_combined_sort_uses_latest_exact_identifier_ranks(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    first, enriched = screen_payload(), screen_payload()
+    first["items"][1]["exact_identifier_rank"] = 1
+    enriched["items"][2]["exact_identifier_rank"] = 1
+    enriched["items"].pop(1)
+    with (
+        search_server(store, SearchService(FakeEmbedding()), monkeypatch) as origin,
+        sync_api.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        pending = []
+        page.route("**/api/search", lambda route: route.fulfill(json=first))
+        page.route("**/api/search/enrich", lambda route: pending.append(route))
+        page.goto(origin + "/#search")
+        page.get_by_role("textbox", name="찾을 메일").fill("ABC123")
+        page.get_by_role("main").get_by_role("button", name="검색", exact=True).click()
+        headings = page.locator(".search-group h3")
+        sync_api.expect(headings).to_have_text(["키워드 선두", "종합 선두", "의미 선두"])
+        pending[0].fulfill(json=enriched)
+        sync_api.expect(headings).to_have_text(["의미 선두", "종합 선두", "키워드 선두"])
+        page.get_by_label("결과 정렬").select_option("keyword")
+        sync_api.expect(headings.first).to_have_text("키워드 선두")
+        browser.close()
+
+
 def test_health_poll_priority_navigation_and_stage_table(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:

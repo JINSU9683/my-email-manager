@@ -285,6 +285,77 @@ def test_expansion_reranker_and_thread_folding(store: Store) -> None:
     assert result["items"][0]["thread_matches"][0]["mail_id"] == 1
 
 
+def test_exact_identifiers_survive_candidate_limits_reranking_and_thread_folding(store: Store) -> None:
+    class TiedEmbedding(FakeEmbedding):
+        def encode_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            return [[1.0, *([0.0] * 1023)] for _ in texts]
+
+    with store.batch() as conn:
+        for mid in range(1, 14):
+            add_mail(conn, mid)
+        conn.execute("UPDATE mail SET subject='PO 2024 0153' WHERE id=1")
+        conn.execute("UPDATE mail SET subject='PO-2024-0153-A' WHERE id=2")
+        conn.execute("UPDATE mail SET subject='납품po-2024-0153건' WHERE id IN (10,11,12,13)")
+        conn.execute("INSERT INTO thread(id,title) VALUES(1,'시험')")
+        conn.execute(
+            "INSERT INTO thread_member(mail_id,thread_id,link_basis) VALUES(10,1,'root'),(11,1,'root')"
+        )
+    fake = TiedEmbedding()
+    run_index(indexer(store, fake)[0])
+    tuning = replace(TUNING, candidates=2, result_limit=4, page_size=1)
+    reranker = FakeReranker()
+    options = {"previous_rewrite": {"query": "전표 검수", "variants": []}}
+    service = SearchService(fake, tuning=tuning, reranker=reranker)
+    result = service.search(store.writer, "PO-2024-0153", **options)
+    assert result["mail_ids"] == [10, 11, 12, 1]
+    assert reranker.documents and all("납품po" not in text for text in reranker.documents)
+    first = result["items"][0]
+    assert first["mail_id"] == 10 and first["exact_identifier_rank"] == 1
+    assert first["thread_matches"][0]["mail_id"] == 11
+    assert first["thread_matches"][0]["exact_identifier_rank"] == 2
+    second = service.search(store.writer, "PO-2024-0153", page=2, **options)["items"][0]
+    assert second["mail_id"] == 12 and second["exact_identifier_rank"] == 3
+    assert service.search(store.writer, "PO-2024-0153", mode="vector", **options)["mail_ids"] == [1, 2]
+
+    baseline = SearchService(fake, tuning=replace(tuning, exact_identifier_limit=0), reranker=reranker)
+    assert baseline.search(store.writer, "PO-2024-0153", **options)["mail_ids"] == [1, 2]
+    without_identifier = service.search(store.writer, "납품 내역", rewrite=False)
+    unchanged = baseline.search(store.writer, "납품 내역", rewrite=False)
+    assert {k: v for k, v in without_identifier.items() if k != "timings"} == {
+        k: v for k, v in unchanged.items() if k != "timings"
+    }
+
+
+def test_exact_identifier_respects_filters_and_attachment_option(store: Store) -> None:
+    with store.batch() as conn:
+        for mid in range(1, 9):
+            add_mail(conn, mid)
+        conn.execute("UPDATE mail SET received_at='2026-04-03T10:00:00Z', sender_address='team@test'")
+        conn.execute("UPDATE mail SET subject='KR_2025/07' WHERE id <= 5")
+        conn.execute("UPDATE mail SET received_at='2026-02-03T10:00:00Z' WHERE id=1")
+        conn.execute("UPDATE mail SET received_at='2026-05-01T10:00:00Z' WHERE id=2")
+        conn.execute("UPDATE mail SET sender_address='other@test' WHERE id=3")
+        conn.execute("UPDATE mail_body SET new_body_md='본문 kr_2025/07건 승인' WHERE mail_id=6")
+        add_attachment(conn, 7, name="kr_2025/07.pdf")
+        add_attachment(conn, 8, key="b" * 64)
+        conn.execute("UPDATE attachment_text SET text_md='첨부 KR_2025/07건' WHERE blob_hash=?", ("b" * 64,))
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    store.writer.execute("UPDATE mail SET is_restored=1 WHERE id=4")
+    set_override(store.writer, 5, "excluded")
+    service = SearchService(fake, cutoff=lambda: "2026-03-01T00:00:00Z")
+    options = {
+        "mode": "keyword",
+        "filters": {"from": "2026-01-01", "to": "2026-04-30", "people": ["team@test"]},
+        "previous_rewrite": {"query": "납품", "variants": ["승인 KR_2025/07"]},
+    }
+    result = service.search(store.writer, "납품 내역", **options)  # type: ignore[arg-type]
+    assert set(result["mail_ids"]) == {6, 7, 8}
+    assert {hit["mail_id"] for hit in result["items"] if "exact_identifier_rank" in hit} == {6, 7, 8}
+    result = service.search(store.writer, "납품 내역", attachments=False, **options)  # type: ignore[arg-type]
+    assert result["mail_ids"] == [6] and result["items"][0]["exact_identifier_rank"] == 1
+
+
 def test_build_lease_skips_without_waiting_and_unloads_on_handoff(store: Store) -> None:
     fake = populated(store)
     reranker = FakeReranker()

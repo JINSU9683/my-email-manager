@@ -36,6 +36,7 @@ class SearchTuning:
     # 이름 목록을 더할수록 떨어졌다(2026-11-15). 이름 색인은 find_attachment에만 쓴다.
     filename_factor: float = 0.0
     filename_candidates: int = 20
+    exact_identifier_limit: int = 3
 
 
 TUNING = SearchTuning()

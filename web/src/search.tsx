@@ -12,7 +12,7 @@ type Hit = {
   preview: { text: string; highlights: [number, number][] }
   attachments: string[]; location: { id?: number; stale?: boolean } | null
   thread_matches?: Hit[]; more_in_thread?: number
-  score?: number; keyword_rank?: number | null; semantic_rank?: number | null
+  score?: number; keyword_rank?: number | null; semantic_rank?: number | null; exact_identifier_rank?: number
 }
 type Result = {
   items: Hit[]; page: number; has_more: boolean; total: number; rewrite: Rewrite; filters: Filters
@@ -38,7 +38,8 @@ function sorted(items: Hit[], sort: Sort): Hit[] {
       const order = new Date(a.date).getTime() - new Date(b.date).getTime()
       return (sort === 'newest' ? -order : order) || a.mail_id - b.mail_id
     }
-    return (b.score ?? 0) - (a.score ?? 0) || a.mail_id - b.mail_id
+    return (a.exact_identifier_rank ?? Infinity) - (b.exact_identifier_rank ?? Infinity)
+      || (b.score ?? 0) - (a.score ?? 0) || a.mail_id - b.mail_id
   }
   // 정렬 기준에 맞는 메일을 스레드 대표로 삼아 접힌 결과도 같은 기준을 따른다.
   return items.map(hit => {
@@ -136,8 +137,13 @@ export function SearchView() {
           const additions = extra.items.flatMap(hit => [hit.mail_id, ...(hit.thread_matches ?? []).map(child => child.mail_id)]).filter(id => !before.has(id))
           // 자동 필터가 생기면 그 범위로 교체해 칩과 결과가 일치하게 한다.
           const filtersChanged = JSON.stringify(next.filters) !== JSON.stringify(extra.filters)
+          // 정확 일치 보존 순위는 보강 결과를 기준으로 한다.
+          const initial = filtersChanged ? [] : next.items.map(hit => ({
+            ...hit, exact_identifier_rank: undefined,
+            thread_matches: hit.thread_matches?.map(child => ({ ...child, exact_identifier_rank: undefined })),
+          }))
           const groups = new Map<string, Hit>()
-          for (const hit of [...(filtersChanged ? [] : next.items), ...extra.items]) {
+          for (const hit of [...initial, ...extra.items]) {
             const key = hit.thread_id === null ? `mail:${hit.mail_id}` : `thread:${hit.thread_id}`
             const previous = groups.get(key)
             if (!previous) groups.set(key, hit)

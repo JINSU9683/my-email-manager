@@ -54,18 +54,20 @@ class QaSearch:
         keyword_only = bool(result.get("skipped", {}).get("vector"))
         candidates = []
         seen = set()
-        for item in result["items"]:
-            for hit in (item, *item.get("thread_matches", [])):
-                check()
-                mid = int(hit["mail_id"])
-                if mid in seen:
-                    continue
-                candidate = self._candidate(mid, hit)
-                if candidate is not None:
-                    candidates.append(candidate)
-                    seen.add(mid)
-                if len(candidates) >= max(0, limit):
-                    return SearchOutcome(tuple(candidates[: max(0, limit)]), keyword_only)
+        hits = [hit for item in result["items"] for hit in (item, *item.get("thread_matches", []))]
+        # 접힌 스레드의 일반 자식이 다른 스레드의 정확 일치 메일을 앞지르지 않게 한다.
+        hits.sort(key=lambda hit: hit.get("exact_identifier_rank", float("inf")))
+        for hit in hits:
+            check()
+            mid = int(hit["mail_id"])
+            if mid in seen:
+                continue
+            candidate = self._candidate(mid, hit)
+            if candidate is not None:
+                candidates.append(candidate)
+                seen.add(mid)
+            if len(candidates) >= max(0, limit):
+                return SearchOutcome(tuple(candidates[: max(0, limit)]), keyword_only)
         return SearchOutcome(tuple(candidates), keyword_only)
 
     def similar_threads(
