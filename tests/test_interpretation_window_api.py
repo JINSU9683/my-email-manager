@@ -148,8 +148,9 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
         worker = BuildWorker(Settings(data_dir=tmp_path), factory)
         while worker.run_next(store):
             pass
-        expected = [k for k in PIPELINE if k != RECENT]
-        expected += ["ingestion.okf_render", "search.index"]
+        # 해석 단계(최근 메일·서명 정리)는 물결이 끝난 뒤 한 번 돈다. 최근 메일은 감싸지 않아 calls에 없다.
+        expected = [k for k in PIPELINE if k not in {RECENT, "interpretation.signatures"}]
+        expected += ["interpretation.signatures", "ingestion.okf_render", "search.index"]
         assert calls == expected
         assert store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0] == "done"
         result = store.writer.execute(

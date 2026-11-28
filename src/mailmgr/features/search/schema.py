@@ -173,4 +173,21 @@ CREATE INDEX search_quote_owner ON index_chunk(owner_key) WHERE owner_kind='mail
 CREATE INDEX search_body_block_quoted ON body_block(quoted_mail_id) WHERE kind='quote';
 """,
     ),
+    Migration(
+        "search",
+        11,
+        # 주소록 색인(2026-11-28, 설계: design-docs/address-book-design.md 4절). 다음 색인 실행 끝에서 채운다.
+        """
+CREATE TABLE person_index (
+ id INTEGER PRIMARY KEY,
+ address TEXT UNIQUE NOT NULL,
+ input_hash TEXT NOT NULL, embed_model TEXT NOT NULL, indexed_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE person_fts USING fts5(words, grams, content='', tokenize='unicode61');
+CREATE VIRTUAL TABLE person_vec USING vec0(
+ person_id INTEGER PRIMARY KEY,
+ embedding float[1024] distance_metric=cosine
+);
+""",
+    ),
 ]

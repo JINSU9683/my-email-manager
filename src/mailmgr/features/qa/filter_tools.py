@@ -12,7 +12,7 @@ from langchain_core.messages import HumanMessage
 
 from mailmgr.features.qa.domain.digest import opening_sentence, parse_rank
 from mailmgr.features.qa.domain.ledger import Ledger
-from mailmgr.features.qa.domain.people import query_tokens, rank_people, signature_variants
+from mailmgr.features.qa.domain.people import ContactRecord, query_tokens
 from mailmgr.features.qa.explore import DATA_BANNER
 from mailmgr.features.qa.ports import Deps, MailRow, PeriodThread, ThreadMember, ThreadStatus
 from mailmgr.features.qa.report import row_header
@@ -26,51 +26,70 @@ DIGEST_ITEMS = 2
 RANK_SUMMARY_CHARS = 80
 
 
+def _contact_line(record: ContactRecord) -> str:
+    """`이름 <주소> · 기관 · 부서 · 직함`. 빈 칸은 뺀다(서명 원문·날짜·통수는 보이지 않는다)."""
+    return " · ".join(
+        [f"{record.name} <{record.address}>", *(v for v in (record.org, record.dept, record.title) if v)]
+    )
+
+
+def _thread_lines(record: ContactRecord) -> list[str]:
+    lines = []
+    if record.recent_thread:
+        lines.append(f"   최근 보낸 스레드: thread:{record.recent_thread[0]} {record.recent_thread[1]}")
+    if record.busiest_thread:
+        lines.append(
+            f"   가장 많이 보낸 스레드: thread:{record.busiest_thread[0]} {record.busiest_thread[1]}"
+        )
+    return lines
+
+
+PEOPLE_COLUMNS = [
+    "name",
+    "address",
+    "org",
+    "dept",
+    "title",
+    "evidence_mail_id",
+    "recent_thread",
+    "busiest_thread",
+]
+
+
 def find_people(
     deps: Deps, ledger: Ledger, query: str, limit: int, fits: Callable[[str], bool]
 ) -> tuple[str, dict[str, object]]:
     conditions: dict[str, object] = {"query": query, "limit": limit}
     ledger.record_search(dict(tool="find_people", **conditions))
     me = deps.read.identity()
-    owners = {a.lower() for a in me.addresses}
-    ranked = [p for p in rank_people(deps.read.people(query_tokens(query)), query) if p.address not in owners]
-    mine = [p for p in deps.read.people([], addresses=me.addresses) if p.sent]
+    shown, total = deps.read.contacts(query, limit, exclude=me.addresses)
+    mine = next((r for a in me.addresses if (r := deps.read.contact(a)) is not None), None)
     me_line = ""
-    if mine or me.addresses:
-        record = max(mine, key=lambda p: p.sent) if mine else None
-        name = (me.names or (record.names if record else ()) or ("나",))[0]
-        address = record.address if record else me.addresses[0]
-        variants = signature_variants(record.signatures, (*me.names, *record.names)) if record else []
-        me_line = f"나: {name} <{address}>" + (f" · 서명: {variants[0][0]}" if variants else "")
+    if mine is not None:
+        me_line = "나: " + _contact_line(replace(mine, name=(me.names or (mine.name,))[0]))
+    elif me.addresses:
+        me_line = f"나: {(me.names or ('나',))[0]} <{me.addresses[0]}>"
 
-    shown = ranked[:limit]
-    lines: list[str] = []
+    blocks: list[list[str]] = []
     rows: list[list[object]] = []
     mail_ids: list[int] = []
-    for i, person in enumerate(shown, 1):
-        variants = signature_variants(person.signatures, person.names)
-        name = person.names[0] if person.names else person.address.split("@")[0]
-        parts = [f"{i}. {name} <{person.address}>"]
-        if variants:
-            parts.append(f"서명({day(variants[0][1])}): {variants[0][0]}")
-        if len(variants) > 1:
-            parts.append(f"다른 서명({day(variants[1][1])}): {variants[1][0]}")
-        if person.sent:
-            span = (
-                day(person.first)
-                if day(person.first) == day(person.last)
-                else f"{day(person.first)}~{day(person.last)}"
-            )
-            parts.append(f"보낸 메일 {person.sent}통({span})")
-        if person.received:
-            parts.append(f"받는 사람·참조 {person.received}통")
-        lines.append(" · ".join(parts))
+    for i, record in enumerate(shown, 1):
+        blocks.append([f"{i}. {_contact_line(record)}", *_thread_lines(record)])
+        evidence = list(dict.fromkeys(record.evidence.values()))
         rows.append(
-            [name, person.address, variants[0][0] if variants else "", variants[0][2] if variants else None]
+            [
+                record.name,
+                record.address,
+                record.org,
+                record.dept,
+                record.title,
+                evidence[0] if evidence else None,
+                record.recent_thread[0] if record.recent_thread else None,
+                record.busiest_thread[0] if record.busiest_thread else None,
+            ]
         )
-        if variants:
-            mail_ids.append(variants[0][2])
-    domains = Counter(p.address.split("@")[-1] for p in shown)
+        mail_ids.extend(m for m in evidence if m not in mail_ids)
+    domains = Counter(r.address.split("@")[-1] for r in shown)
     domain_lines = ["도메인: " + ", ".join(f"{d} {n}명" for d, n in domains.most_common())] if domains else []
     # 기관 이름이 서명에 없거나(영문 서명 등) 도메인이 바뀐 때: 그 이름이 나온 메일의 바깥 도메인을 늘 알린다.
     own_domains = tuple(sorted({a.rpartition("@")[2].lower() for a in me.addresses if "@" in a}))
@@ -80,18 +99,24 @@ def find_people(
         domain_lines.append(
             "제목·본문에 이 말이 나온 메일의 바깥 도메인: " + ", ".join(f"{d} {n}통" for d, n in mentioned)
         )
-    conditions.update(columns=["name", "address", "signature", "signature_mail_id"], rows=rows)
+    conditions.update(columns=PEOPLE_COLUMNS, rows=rows)
     n = ledger.add_query("find_people", conditions, len(shown), mail_ids=mail_ids, label="사람 찾기")
-    head = (
-        f'조회 조건 [{n}]: 사람 찾기 "{query}" · {len(ranked)}명 중 {len(shown)}명'
-        if shown
-        else f'조회 조건 [{n}]: 사람 찾기 "{query}" · 맞는 사람 없음'
-    )
-    body = [line for line in (me_line,) if line]
-    while lines and not fits("\n".join([head, *body, *lines, f"외 {len(ranked)}명", *domain_lines])):
-        lines.pop()
-    tail = [f"외 {len(ranked) - len(lines)}명"] if len(lines) < len(ranked) and shown else []
-    return "\n".join([head, *body, *lines, *tail, *domain_lines]), conditions
+    if not shown:
+        head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · 맞는 사람 없음'
+    elif total > len(shown):
+        head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명 중 {len(shown)}명'
+    else:
+        head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명'
+    body = [me_line] if me_line else []
+
+    # 결과가 넘치면 사람(그 사람의 스레드 줄 포함)을 뒤에서부터 뺀다.
+    def render(tail: list[str]) -> str:
+        return "\n".join([head, *body, *(x for b in blocks for x in b), *tail, *domain_lines])
+
+    while blocks and not fits(render([f"외 {total}명"])):
+        blocks.pop()
+    tail = [f"외 {total - len(blocks)}명"] if len(blocks) < total and shown else []
+    return render(tail), conditions
 
 
 @dataclass

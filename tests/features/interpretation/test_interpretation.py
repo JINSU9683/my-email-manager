@@ -227,7 +227,7 @@ def test_upgrade_does_not_reinterpret_existing_mails(relation_store: Store) -> N
             " VALUES (1,?,'image',0,'기존 모델 관계 문장','done')",
             (QUOTED_HASH,),
         )
-    assert store.migrate(MIGRATIONS) == [("interpretation", 5), ("interpretation", 6)]
+    assert store.migrate(MIGRATIONS) == [("interpretation", 5), ("interpretation", 6), ("interpretation", 7)]
     value = mail_input(c, 1, "indexed")
     assert value is not None and value.input_hash == previous_hash
     fake = FakeModels()

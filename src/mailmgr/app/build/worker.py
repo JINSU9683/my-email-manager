@@ -42,10 +42,14 @@ PIPELINE = (
     "attachments.office",
     "attachments.lineage",
     "interpretation.recent",
+    "interpretation.signatures",
     "ingestion.okf_render",
     "search.index",
 )
-WAVE_PIPELINE = tuple(name for name in PIPELINE if name != "interpretation.recent")
+# 해석 단계(최근 메일·서명 정리)는 물결이 모두 끝난 뒤 한 번 돈다.
+WAVE_PIPELINE = tuple(
+    name for name in PIPELINE if name not in {"interpretation.recent", "interpretation.signatures"}
+)
 WAVE_SIZES = {"initial": 200, "pst_add": 200, "hourly": 50, "nightly": 200, "sync": 200}
 Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
 T = TypeVar("T")
@@ -683,7 +687,12 @@ class BuildWorker:
                     if row["kind"] == "hourly" or "max_waves" in options
                     else [
                         (name, {})
-                        for name in ("interpretation.recent", "ingestion.okf_render", "search.index")
+                        for name in (
+                            "interpretation.recent",
+                            "interpretation.signatures",
+                            "ingestion.okf_render",
+                            "search.index",
+                        )
                     ]
                 )
             seq = int(

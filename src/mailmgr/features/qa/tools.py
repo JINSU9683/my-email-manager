@@ -96,18 +96,19 @@ _QUERY: dict[str, Any] = {
     "period": _PERIOD,
     "sender": {
         **_PERSON,
-        "description": "보낸 사람 이름·주소에 든 글자(대소문자 무시). me는 나. "
+        "description": "보낸 사람 이름·주소에 든 글자(대소문자 무시), 완전한 주소면 그 주소만. me는 나. "
         "앞에 !를 붙이면 NOT: 조건에 맞는 메일 중 그 사람이 보낸 메일을 뺀다",
     },
     "recipient": {
         **_PERSON,
-        "description": "받는 사람·참조 중 누구라도 이름·주소에 이 글자가 든 메일. "
+        "description": "받는 사람·참조 중 누구라도 이름·주소에 이 글자가 든 메일(완전한 주소면 그 주소만). "
         "me는 내가 받은 메일 전부(참조·배포 목록 포함). "
         "앞에 !를 붙이면 NOT: 조건에 맞는 메일 중 그 사람이 받는 사람·참조에 있는 메일을 뺀다",
     },
     "to": {
         **_PERSON,
-        "description": "받는 사람(To) 칸만 본다. 그 사람이 To로 받은 메일(참조 제외). me는 나. "
+        "description": "받는 사람(To) 칸만 본다. 그 사람(이름·주소 일부, 완전한 주소면 그 주소만)이 "
+        "To로 받은 메일(참조 제외). me는 나. "
         "앞에 !를 붙이면 NOT: 그 사람이 To로 받지 않은 메일",
     },
     "has_attachment": {
@@ -221,11 +222,24 @@ MAIN_TOOLS = (
     ),
     _spec(
         "find_people",
-        "이름·성·부서·직함·기관·주소 일부로 메일에 나온 사람을 찾아 주소·서명(부서·직함)·도메인을 본다. "
-        "첫 줄은 나. 사람·기관 조건을 넣기 전에 쓴다",
+        "이름·부서·직함·기관·주소 일부로 메일에 나온 사람을 찾아 주소, 기관·부서·직함, 그 사람이 최근 보낸 "
+        "스레드와 가장 많이 보낸 스레드를 본다. 나는 따로 한 줄로 보인다. 찾은 주소는 list_mails의 "
+        "sender·recipient·to에 그대로 넣고, 동명이인은 주소로 가린다",
         {
-            "query": {"type": "string", "minLength": 1, "maxLength": 100},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 8},
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100,
+                "description": "찾을 말. 이름(이수연), 부서·직함(PE팀 팀장), 기관(한결), 주소 일부(suyeon). "
+                "여러 낱말이면 함께 맞는 사람부터",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 15,
+                "default": 8,
+                "description": "보일 사람 수",
+            },
         },
         "query",
     ),

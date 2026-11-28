@@ -142,3 +142,25 @@ ALTER TABLE thread_card ADD COLUMN detail_hash TEXT NOT NULL DEFAULT '';
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=7,
+        sql="""
+-- 서명 칸(2026-11-28, 설계: design-docs/address-book-design.md 2절). 서명 글 해시마다 한 줄.
+CREATE TABLE signature_fields (
+ sig_hash TEXT PRIMARY KEY,
+ org TEXT NOT NULL DEFAULT '',
+ dept TEXT NOT NULL DEFAULT '',
+ title TEXT NOT NULL DEFAULT '',
+ method TEXT NOT NULL CHECK (method IN ('llm', 'rule')),
+ status TEXT NOT NULL CHECK (status IN ('done', 'failed')),
+ model TEXT,
+ ai_run_id INTEGER,
+ prompt_version TEXT,
+ updated_at TEXT NOT NULL
+);
+""",
+    )
+)

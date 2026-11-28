@@ -100,6 +100,16 @@ def default_stages() -> dict[str, StageConfig]:
             response_format="json",
         ),
         StageConfig(
+            "signature_fields",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("signature_fields"),
+            max_tokens=256,
+            num_ctx=4096,
+            thinking=False,
+            response_format="json",
+        ),
+        StageConfig(
             "thread_card",
             "ollama",
             "gemma4:e4b",

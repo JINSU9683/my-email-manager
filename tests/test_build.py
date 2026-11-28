@@ -40,7 +40,13 @@ def test_build_queue_order_and_fresh_handlers(tmp_path: Path) -> None:
     while worker.run_next(store):
         pass
     # 초기 적재는 첫 배치만 하고 끝낸다. 해석·정리 단계는 PST 추가처럼 모든 배치를 도는 빌드가 붙인다.
-    expected = [*WAVE_PIPELINE, "interpretation.recent", "ingestion.okf_render", "search.index"]
+    expected = [
+        *WAVE_PIPELINE,
+        "interpretation.recent",
+        "interpretation.signatures",
+        "ingestion.okf_render",
+        "search.index",
+    ]
     assert calls == [*WAVE_PIPELINE, *expected]
     assert len(generations) == 3
     assert [r[0] for r in store.writer.execute("SELECT state FROM build ORDER BY id")] == ["done", "done"]
@@ -357,7 +363,7 @@ def test_build_api_routes_and_confirmed_rebuild(tmp_path: Path, monkeypatch: pyt
         assert builds[0]["state"] == "done"
         # 초기 적재는 첫 배치로 끝나며 해석·정리 단계는 다음 정기 실행이 맡는다.
         assert [s["kind"] for s in builds[0]["steps"]] == [
-            name for name in PIPELINE if name != "interpretation.recent"
+            name for name in PIPELINE if name not in {"interpretation.recent", "interpretation.signatures"}
         ]
         assert builds[0]["pausing"] is False
         assert client.get(f"/api/builds/{bid}/failures").json() == {"items": []}

@@ -276,3 +276,31 @@ CREATE INDEX mail_copy_folder_mail ON mail_copy(folder_id,mail_id);
 """,
     )
 )
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        8,
+        """
+-- 주소록(2026-11-28, 설계: design-docs/address-book-design.md). 정규화할 때 갱신하고 기존 메일은
+-- NormalizeJob 첫 묶음이 한 번 채운다. 서명은 그 주소가 보낸 메일의 자기 서명만, 서명 글 해시마다 한 줄.
+CREATE TABLE contact (
+ id INTEGER PRIMARY KEY,
+ address TEXT UNIQUE NOT NULL,
+ names TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE contact_signature (
+ address TEXT NOT NULL,
+ sig_hash TEXT NOT NULL,
+ signature TEXT NOT NULL,
+ last_at TEXT,
+ mail_id INTEGER NOT NULL REFERENCES mail(id) ON DELETE CASCADE,
+ PRIMARY KEY (address, sig_hash)
+);
+CREATE INDEX contact_signature_hash ON contact_signature(sig_hash);
+CREATE INDEX contact_signature_mail ON contact_signature(mail_id);
+CREATE INDEX mail_sender_lower ON mail(lower(sender_address));
+CREATE INDEX recipient_address_lower ON recipient(lower(address));
+""",
+    )
+)

@@ -31,6 +31,7 @@ def test_existing_copies_survive_offline_status_migration(tmp_path: Path) -> Non
             ("ingestion", 5),
             ("ingestion", 6),
             ("ingestion", 7),
+            ("ingestion", 8),
         ]
         assert [tuple(row) for row in conn.execute("SELECT * FROM mail_copy ORDER BY id")] == before
         assert [tuple(row) for row in conn.execute("PRAGMA foreign_key_list(mail_copy)")] == foreign_keys

@@ -365,38 +365,78 @@ def test_bad_list_conditions_are_rejected(args):
         validate_call(tool("list_mails", **args))
 
 
-def test_find_people_shows_me_first_people_and_domains_as_one_query_evidence():
-    deps = setup()
-    deps.read.people_records = [
-        ports.PersonRecord(
-            "me@x", ("나",), 3, 0, None, None, (("나 드림\nPE팀 책임연구원", "2026-09-01T00:00:00Z", 5),)
-        ),
-        ports.PersonRecord(
+def _contacts():
+    return [
+        ports.ContactRecord("me@x", "나", "볼트", "PE팀", "책임연구원", {"title": 5}),
+        ports.ContactRecord(
             "lee@v.example",
-            ("이수연",),
-            12,
-            4,
-            "2026-01-02T00:00:00Z",
-            "2026-09-02T00:00:00Z",
-            (
-                ("이수연 팀장\nPE팀", "2026-09-02T00:00:00Z", 9),
-                ("이수연 책임\nPE팀", "2026-02-01T00:00:00Z", 3),
-            ),
+            "이수연",
+            "볼트모빌리티㈜",
+            "파워트레인개발실 PE팀",
+            "팀장",
+            {"org": 9, "dept": 9, "title": 3},
+            (475, "[주간] PE팀 주간 회의 결과"),
+            (240, "게이트 드라이버 공용 검토 회의"),
         ),
-        ports.PersonRecord("kim@hanbit.example", ("김한빛",), 0, 2, None, None, ()),
+        ports.ContactRecord("ptd-all@v.example", "파워트레인개발실 전체"),
     ]
+
+
+def test_find_people_shows_fields_and_threads_not_signatures():
+    deps = setup()
+    deps.read.contact_records = _contacts()
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="PE팀 팀장"))
     lines = text.splitlines()
-    assert lines[1].startswith("조회 조건 [1]: 사람 찾기")
-    assert lines[2] == "나: 나 <me@x> · 서명: PE팀 책임연구원"
-    assert "이수연 <lee@v.example>" in lines[3] and "서명(2026-09-02): 팀장 / PE팀" in lines[3]
-    assert "다른 서명(2026-02-01): 책임 / PE팀" in lines[3] and "보낸 메일 12통" in lines[3]
-    assert lines[-1] == "도메인: v.example 1명"
+    assert lines[1] == '조회 조건 [1]: 사람 찾기 "PE팀 팀장" · 2명'
+    assert lines[2] == "나: 나 <me@x> · 볼트 · PE팀 · 책임연구원"
+    assert lines[3] == "1. 이수연 <lee@v.example> · 볼트모빌리티㈜ · 파워트레인개발실 PE팀 · 팀장"
+    assert lines[4] == "   최근 보낸 스레드: thread:475 [주간] PE팀 주간 회의 결과"
+    assert lines[5] == "   가장 많이 보낸 스레드: thread:240 게이트 드라이버 공용 검토 회의"
+    assert lines[6] == "2. 파워트레인개발실 전체 <ptd-all@v.example>"
+    assert lines[-1] == "도메인: v.example 2명"
+    for word in ("서명", "보낸 메일", "통(", "받는 사람·참조"):
+        assert word not in text
+    assert deps.read.contact_calls == [("PE팀 팀장", 8)]
     evidence = ledger.get(1)
     assert evidence.kind == "query" and evidence.tool == "find_people"
-    assert evidence.mail_ids == (9,)
-    assert evidence.conditions["rows"][0][:2] == ["이수연", "lee@v.example"]
+    assert evidence.mail_ids == (9, 3)
+    assert evidence.conditions["columns"] == [
+        "name",
+        "address",
+        "org",
+        "dept",
+        "title",
+        "evidence_mail_id",
+        "recent_thread",
+        "busiest_thread",
+    ]
+    assert evidence.conditions["rows"][0] == [
+        "이수연",
+        "lee@v.example",
+        "볼트모빌리티㈜",
+        "파워트레인개발실 PE팀",
+        "팀장",
+        9,
+        475,
+        240,
+    ]
+
+
+def test_find_people_truncates_and_counts_the_rest():
+    deps = setup()
+    deps.read.contact_records = _contacts()
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v", limit=1))
+    lines = text.splitlines()
+    assert lines[1] == '조회 조건 [1]: 사람 찾기 "v" · 2명 중 1명'
+    assert "외 1명" in lines and "파워트레인개발실 전체" not in text
+
+
+def test_find_people_description_mentions_threads_and_address_use():
+    spec = next(t for t in tools.MAIN_TOOLS if t.name == "find_people").native()["function"]
+    assert "스레드" in spec["description"] and "list_mails" in spec["description"]
+    properties = spec["parameters"]["properties"]
+    assert [name for name, prop in properties.items() if not prop.get("description")] == []
 
 
 def _digest_deps(*responses, threads=None):
@@ -509,7 +549,7 @@ def test_digest_period_drops_items_then_extra_mail_lines_then_threads(monkeypatc
 
 def test_find_people_without_match_says_so():
     deps = setup()
-    deps.read.people_records = []
+    deps.read.contact_records = []
     deps.read.mention = [("hanbit.example", 4), ("z.example", 1)]
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="한빛모터텍"))
@@ -524,9 +564,7 @@ def test_find_people_without_match_says_so():
 def test_find_people_with_match_still_shows_mention_domains():
     # 옛 도메인 사람만 맞아도 본문에 나온 새 도메인을 알린다(1차 측정 L-09 "제이원기어").
     deps = setup()
-    deps.read.people_records = [
-        ports.PersonRecord("a@jwgear.example", ("제이원 담당",), 2, 0, None, None, ())
-    ]
+    deps.read.contact_records = [ports.ContactRecord("a@jwgear.example", "제이원 담당")]
     deps.read.mention = [("jw-drive.example", 6), ("jwgear.example", 2)]
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="제이원"))
@@ -1194,6 +1232,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-28 cc를 없애고 !를 NOT(조건에 맞는 메일 중 그 사람을 뺀다)으로 설명했다. !me 안내도 없앴다.
     # 2026-11-28 참·거짓 to_me를 사람 인자 to(받는 사람 To 칸, me·! 같은 모양)로 바꿨다.
     # 2026-11-28 list_mails 설명의 ! 예시를 받는 사람 쪽(참조로만 들어간 메일)으로 바꿨다.
+    # 2026-11-28 find_people을 주소록(기관·부서·직함·관련 스레드)으로 바꿨다.
+    # 2026-11-28 사람 인자 설명에 완전한 주소 정확 일치를 적었다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1201,6 +1241,6 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "6ead66bae57c99a121afbdc975642192771199e15550066514344cb3d018c2dd",
-        "ca2c2b1f8f61623ea051fa54a6e5db0351011666717e9778ec326ddd2d802e1e",
+        "944b9fb1c2ce9d85157ff00577f2d0fa115a5294df3bdd81baeac8020e502c56",
+        "2cb4e5f74bd290007ab0303a357bf6eb5cf0eb8aeb92d1944aa99ac540a5bee5",
     ]

@@ -10,7 +10,7 @@ from langchain_core.messages import BaseMessage
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolSpec
 from mailmgr.features.qa.domain.okf import OkfName
-from mailmgr.features.qa.domain.people import PersonRecord as PersonRecord
+from mailmgr.features.qa.domain.people import ContactRecord as ContactRecord
 
 
 @dataclass(frozen=True)
@@ -277,8 +277,17 @@ class QaReadPort(Protocol):
         """by(sender·sender_domain·date)로 묶은 수. 많은 순(date는 날짜 순)."""
         ...
 
-    def people(self, tokens: Sequence[str], *, addresses: Sequence[str] = ()) -> list[PersonRecord]:
-        """이름·주소·서명에 낱말 하나라도 든 사람, 또는 주소가 addresses인 사람(순위는 매기지 않음)."""
+    def contacts(
+        self, query: str, limit: int, *, exclude: Sequence[str] = ()
+    ) -> tuple[list[ContactRecord], int]:
+        """주소록에서 질의에 맞는 사람(정확히 맞은 이름·주소 먼저, 키워드·벡터 순위)과 맞은 전체 수.
+
+        대상 메일에 나온 주소만, exclude 주소는 뺀다.
+        """
+        ...
+
+    def contact(self, address: str) -> ContactRecord | None:
+        """주소 하나의 주소록 줄. 대상 메일에 나오지 않으면 None."""
         ...
 
     def period_threads(

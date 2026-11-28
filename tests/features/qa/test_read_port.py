@@ -12,6 +12,7 @@ import pytest
 from mailmgr.app.qa_read import QaReader
 from mailmgr.core.config.profile import Profile, save_profile
 from mailmgr.core.store import Store
+from mailmgr.features.ingestion.contacts import refresh_contacts
 from mailmgr.features.qa.ports import (
     AttachmentMatches,
     Identity,
@@ -336,33 +337,154 @@ def test_group_mails_counts_by_sender_domain_and_local_date(qa_store: Store) -> 
     assert port.group_mails(MailQuery(), "date") == [MailGroup("2026-11-10", 2), MailGroup("2026-11-11", 1)]
 
 
-def test_people_finds_senders_by_signature_and_recipients_by_name(qa_store: Store) -> None:
+LEE_SIG = "이수연 드림\n팀장 / 볼트모빌리티㈜ | 파워트레인개발실 PE팀"
+KIM_SIG = "김도윤 드림\n책임연구원 / 볼트모빌리티㈜ | 파워트레인시험팀"
+LEE_FIELDS = ("볼트모빌리티㈜", "파워트레인개발실 PE팀", "팀장")
+
+
+def _person_mail(
+    conn: sqlite3.Connection,
+    mid: int,
+    name: str,
+    address: str,
+    *,
+    signature: str = "",
+    date: str = "2026-09-01T00:00:00Z",
+    thread: int | None = None,
+    to: tuple[str, ...] = ("me@x",),
+    state: str = "indexed",
+) -> None:
+    add_mail(conn, mid, sender=address, date=date, thread=thread, to=to, state=state)
+    conn.execute("UPDATE mail SET sender_name=? WHERE id=?", (name, mid))
+    conn.execute("UPDATE mail_body SET signature_md=? WHERE mail_id=?", (signature, mid))
+    refresh_contacts(conn, mid)
+
+
+def _people_store(conn: sqlite3.Connection) -> None:
+    _person_mail(conn, 1, "이수연", "suyeon.lee@v.example", signature=LEE_SIG)
+    _person_mail(conn, 2, "김도윤", "doyun.kim@v.example", signature=KIM_SIG)
+
+
+def test_full_address_matches_only_that_address(qa_store: Store) -> None:
     conn = qa_store.writer
-    add_mail(conn, 1, sender="bang@v.example", to=("me@x",), date="2026-08-01T00:00:00Z")
-    add_mail(conn, 2, sender="bang@v.example", to=("me@x",), date="2026-09-01T00:00:00Z")
-    add_mail(conn, 3, sender="bang@v.example", state="excluded", date="2026-09-03T00:00:00Z")
-    add_mail(conn, 4, sender="me@x", to=("kim@hanbit.example",), date="2026-09-02T00:00:00Z")
-    for mid, signature in (
-        (1, "방성호 드림\n시험팀 선임"),
-        (2, "방성호 드림\n시험팀 책임"),
-        (3, "숨김 서명"),
-    ):
-        conn.execute("UPDATE mail_body SET signature_md=? WHERE mail_id=?", (signature, mid))
-    conn.execute("UPDATE mail SET sender_name='방성호' WHERE sender_address='bang@v.example'")
-    conn.execute("UPDATE recipient SET name='김한빛' WHERE address='kim@hanbit.example'")
+    add_mail(conn, 1, sender="lee@x.example")
+    add_mail(conn, 2, sender="suyeon.lee@x.example")
+    add_mail(conn, 3, sender="me@x", to=("suyeon.lee@x.example",))
     port = reader(qa_store)
 
-    [bang] = port.people(["책임"])
-    assert (bang.address, bang.names, bang.sent) == ("bang@v.example", ("방성호",), 2)
-    assert [(s[0], s[2]) for s in bang.signatures] == [
-        ("방성호 드림\n시험팀 책임", 2),
-        ("방성호 드림\n시험팀 선임", 1),
-    ]
-    assert (bang.first, bang.last) == ("2026-08-01T00:00:00Z", "2026-09-01T00:00:00Z")
-    [kim] = port.people(["한빛"])
-    assert (kim.address, kim.sent, kim.received) == ("kim@hanbit.example", 0, 1)
-    assert not port.people(["숨김"])
-    assert [p.address for p in port.people([], addresses=["ME@x"])] == ["me@x"]
+    def ids(query: MailQuery) -> set[int]:
+        assert port.count_mails(query) == len(port.list_mails(query))
+        return {row.mail_id for row in port.list_mails(query)}
+
+    assert ids(MailQuery(sender="lee@x.example")) == {1}
+    assert ids(MailQuery(sender="LEE@X.example")) == {1}
+    assert ids(MailQuery(sender="!lee@x.example")) == {2, 3}
+    assert ids(MailQuery(sender="lee@x")) == {1, 2}  # 주소 일부는 지금처럼 글자 포함
+    assert ids(MailQuery(to="lee@x.example")) == set()
+    assert ids(MailQuery(recipient="suyeon.lee@x.example")) == {3}
+
+
+def test_contacts_rank_exact_name_first(qa_store: Store) -> None:
+    conn = qa_store.writer
+    _people_store(conn)
+    records, total = reader(qa_store).contacts("이수연 책임", 8)
+    assert records[0].address == "suyeon.lee@v.example" and total >= 1
+    assert (records[0].org, records[0].dept, records[0].title) == LEE_FIELDS
+
+
+def test_contacts_without_person_index_fall_back_to_contact_table(qa_store: Store) -> None:
+    conn = qa_store.writer
+    _people_store(conn)
+    port = reader(qa_store)
+    assert [r.address for r in port.contacts("suyeon", 8)[0]] == ["suyeon.lee@v.example"]
+    assert [r.address for r in port.contacts("김도윤", 8)[0]] == ["doyun.kim@v.example"]
+    assert port.contacts("없는사람", 8) == ([], 0)
+    assert [r.address for r in port.contacts("me@x", 8)[0]] == ["me@x"]
+    assert port.contacts("me@x", 8, exclude=["ME@x"]) == ([], 0)
+
+
+def test_contacts_find_by_department_and_title(qa_store: Store) -> None:
+    from mailmgr.app.assembly import pin_embedding
+    from mailmgr.core.jobs import GpuLease, JobRunner, JobState
+    from mailmgr.features.search.people import PeopleMatcher
+    from mailmgr.features.search.service import INDEX, IndexJob
+    from mailmgr.features.triage.service import current_state
+
+    from ..search.conftest import FakeEmbedding
+
+    conn = qa_store.writer
+    _people_store(conn)
+    fake = FakeEmbedding()
+    lease = GpuLease({"embedding": fake.unload})
+    runner = JobRunner(qa_store, {INDEX: IndexJob(fake, current_state, pin_embedding, lease)})  # type: ignore[arg-type]
+    assert runner.run(runner.submit(INDEX)) == JobState.DONE
+    port = QaReader(conn, qa_store.data_dir, qa_store.config, people=PeopleMatcher(conn, fake))
+    assert port.contacts("PE팀 팀장", 8)[0][0].address == "suyeon.lee@v.example"
+    assert port.contacts("파워트레인시험팀", 8)[0][0].address == "doyun.kim@v.example"
+
+
+def test_department_named_group_is_not_an_exact_name_match(qa_store: Store) -> None:
+    conn = qa_store.writer
+    _person_mail(conn, 1, "이수연", "suyeon.lee@v.example", signature=LEE_SIG, to=("pe-team@v.example",))
+    conn.execute("UPDATE recipient SET name='PE팀 전체' WHERE address='pe-team@v.example'")
+    refresh_contacts(conn, 1)
+    records, _ = reader(qa_store).contacts("PE팀 팀장", 8)
+    assert [r.address for r in records] == ["suyeon.lee@v.example", "pe-team@v.example"]
+
+
+def test_contact_fields_are_merged_per_field_with_evidence(qa_store: Store) -> None:
+    conn = qa_store.writer
+    _person_mail(conn, 1, "이수연", "lee@v.example", signature=LEE_SIG, date="2026-08-11T00:00:00Z")
+    _person_mail(conn, 2, "이수연", "lee@v.example", signature="볼트모빌리티㈜ 파워트레인개발실 PE팀")
+    record = reader(qa_store).contact("lee@v.example")
+    assert record is not None
+    assert (record.org, record.dept, record.title) == ("볼트모빌리티㈜", "파워트레인개발실 PE팀", "팀장")
+    assert dict(record.evidence) == {"org": 2, "dept": 2, "title": 1}
+
+
+def test_related_threads_recent_and_busiest(qa_store: Store) -> None:
+    conn = qa_store.writer
+    _person_mail(conn, 1, "이수연", "lee@v.example", thread=10, date="2026-08-01T00:00:00Z")
+    _person_mail(conn, 2, "이수연", "lee@v.example", thread=10, date="2026-08-02T00:00:00Z")
+    _person_mail(conn, 3, "이수연", "lee@v.example", thread=11, date="2026-09-01T00:00:00Z")
+    _person_mail(conn, 4, "나", "me@x", thread=12, to=("lee@v.example",), date="2026-09-02T00:00:00Z")
+    record = reader(qa_store).contact("lee@v.example")
+    assert record is not None
+    assert (record.recent_thread, record.busiest_thread) == ((11, "스레드 11"), (10, "스레드 10"))
+    # 가장 많이 보낸 스레드가 최근 스레드와 같으면 그다음으로 많이 보낸 스레드를 쓴다.
+    _person_mail(conn, 5, "이수연", "lee@v.example", thread=10, date="2026-09-03T00:00:00Z")
+    record = reader(qa_store).contact("lee@v.example")
+    assert record is not None
+    assert (record.recent_thread, record.busiest_thread) == ((10, "스레드 10"), (11, "스레드 11"))
+
+
+def test_recipient_only_address_has_no_fields_or_threads(qa_store: Store) -> None:
+    conn = qa_store.writer
+    _person_mail(conn, 1, "나", "me@x", to=("ptd-all@v.example",), thread=1)
+    conn.execute("UPDATE recipient SET name='파워트레인개발실 전체' WHERE address='ptd-all@v.example'")
+    refresh_contacts(conn, 1)
+    records, _ = reader(qa_store).contacts("파워트레인개발실", 8)
+    [group] = [r for r in records if r.address == "ptd-all@v.example"]
+    assert group.name == "파워트레인개발실 전체"
+    assert (group.org, group.dept, group.title) == ("", "", "")
+    assert (group.recent_thread, group.busiest_thread) == (None, None)
+
+
+def test_contacts_follow_target_scope(qa_store: Store) -> None:
+    from mailmgr.core.config.start_date import save_start_date
+
+    conn = qa_store.writer
+    old, new = "2025-01-01T00:00:00Z", "2026-09-01T00:00:00Z"
+    _person_mail(conn, 1, "옛사람", "old@v.example", signature="볼트모빌리티㈜ 옛팀", date=old)
+    _person_mail(conn, 2, "이수연", "lee@v.example", signature=LEE_SIG, date=old)
+    _person_mail(conn, 3, "이수연", "lee@v.example", signature="볼트모빌리티㈜ PE팀", date=new)
+    _person_mail(conn, 4, "숨김", "hidden@v.example", signature="숨김팀", state="excluded")
+    save_start_date(qa_store.config, datetime(2026, 1, 1).date())
+    port = reader(qa_store)
+    assert port.contacts("옛사람", 8) == ([], 0)
+    assert port.contacts("숨김", 8) == ([], 0)
+    record = port.contact("lee@v.example")
+    assert record is not None and record.title == "" and record.dept == "PE팀"
 
 
 def test_period_threads_groups_mails_in_period_and_skips_record_only_threads(qa_store: Store) -> None:

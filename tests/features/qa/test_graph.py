@@ -284,8 +284,8 @@ def test_in_run_trimming_keeps_evidence_citable():
         tool("list_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        # 메인 도구 설명(period 포함 약 8,500자)을 빼고도 결과 둘을 줄여 담을 만큼.
-        input_chars=11000,
+        # 메인 도구 설명(find_people 새 설명 포함 약 8,700자)을 빼고도 결과 둘을 줄여 담을 만큼.
+        input_chars=11250,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)

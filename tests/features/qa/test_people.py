@@ -1,7 +1,11 @@
-"""사람 찾기: 서명 줄 정리와 순위."""
+"""사람 찾기: 서명 줄 정리(core)와 후보 합치기."""
 
-from mailmgr.features.qa.domain.people import rank_people, signature_lines, signature_variants
-from mailmgr.features.qa.ports import PersonRecord
+from mailmgr.core.contacts import signature_lines
+from mailmgr.features.qa.domain.people import merge_candidates
+
+
+def _line(raw: str, names: tuple[str, ...]) -> str:
+    return " / ".join(signature_lines(raw, names))
 
 
 def test_signature_lines_keep_title_and_department_only():
@@ -9,47 +13,40 @@ def test_signature_lines_keep_title_and_department_only():
         "--\n\n**이수연** 팀장\n\n볼트모빌리티㈜ | 파워트레인개발실 PE팀\n\n"
         "031-000-2401 | suyeon.lee@voltmobility.example\n\n![이미지](img:269e2ad4)"
     )
-    assert signature_lines(raw, ("이수연",)) == "팀장 / 볼트모빌리티㈜ | 파워트레인개발실 PE팀"
-    assert signature_lines("방성호 드림\n\n볼트모빌리티㈜ 파워트레인시험팀", ("방성호",)) == (
-        "볼트모빌리티㈜ 파워트레인시험팀"
+    assert _line(raw, ("이수연",)) == "팀장 / 볼트모빌리티㈜ | 파워트레인개발실 PE팀"
+    assert (
+        _line("방성호 드림\n\n볼트모빌리티㈜ 파워트레인시험팀", ("방성호",))
+        == "볼트모빌리티㈜ 파워트레인시험팀"
     )
-    assert signature_lines("--\n![이미지](img:1)", ("누구",)) == ""
+    assert _line("--\n![이미지](img:1)", ("누구",)) == ""
     # 서명 블록에 섞인 맺음 문장·인사·주소는 뺀다.
     mixed = (
         "박지훈 책임님도 참조로 함께 보냅니다. 혼선을 드려 죄송합니다.\n감사합니다.\n**소은영** 책임매니저\n"
         "볼트모빌리티㈜ | 차량개발PM팀\nwww.volt.example\nThis message is confidential."
     )
-    assert signature_lines(mixed, ("소은영",)) == "책임매니저 / 볼트모빌리티㈜ | 차량개발PM팀"
+    assert _line(mixed, ("소은영",)) == "책임매니저 / 볼트모빌리티㈜ | 차량개발PM팀"
 
 
-def test_signature_variants_dedupe_after_cleaning_newest_first():
-    signatures = (
-        ("방성호 드림\n볼트모빌리티㈜ 파워트레인시험팀 책임", "2026-09-02T00:00:00Z", 9),
-        ("방성호 드림\n\n볼트모빌리티㈜ 파워트레인시험팀 책임", "2026-08-20T00:00:00Z", 7),
-        ("방성호 드림\n볼트모빌리티㈜ 파워트레인시험팀 선임", "2026-03-01T00:00:00Z", 2),
+def test_exact_matches_lead_then_rrf_of_keyword_and_vector():
+    ranked = merge_candidates(
+        keyword=["b@x", "c@x", "a@x"],
+        vector=[("c@x", 0.1), ("d@x", 0.2)],
+        exact=["a@x"],
     )
-    assert signature_variants(signatures, ("방성호",)) == [
-        ("볼트모빌리티㈜ 파워트레인시험팀 책임", "2026-09-02T00:00:00Z", 9),
-        ("볼트모빌리티㈜ 파워트레인시험팀 선임", "2026-03-01T00:00:00Z", 2),
-    ]
+    assert ranked == ["a@x", "c@x", "b@x", "d@x"]
 
 
-def _person(address, name, signature="", sent=1):
-    return PersonRecord(address, (name,), sent, 0, None, None, ((signature, None, 1),) if signature else ())
+def test_far_vector_candidates_are_dropped():
+    assert merge_candidates([], [("far@x", 0.9), ("near@x", 0.3)], [], max_distance=0.5) == ["near@x"]
+    assert merge_candidates([], [("far@x", 0.9)], []) == []
 
 
-def test_rank_prefers_name_then_signature_then_address_then_volume():
-    people = [
-        _person("jihoon.park@v.example", "박지훈", "책임연구원 PE팀", sent=90),
-        _person("seongho.bang@v.example", "방성호", "파워트레인시험팀 책임", sent=5),
-        _person("eunji.bang@v.example", "방은지", "구매팀 선임", sent=8),
-        _person("office@bang.example", "총무", "", sent=50),
-    ]
-    ranked = rank_people(people, "방 책임 bang")
-    assert [p.address for p in ranked] == [
-        "seongho.bang@v.example",  # 이름 3 + 서명 2 + 주소 1
-        "eunji.bang@v.example",  # 이름 3 + 주소 1
-        "jihoon.park@v.example",  # 서명 2
-        "office@bang.example",  # 주소 1
-    ]
-    assert rank_people(people, "없는사람") == []
+def test_default_distance_cap_keeps_related_and_drops_unrelated():
+    # 평가 DB 실측(KURE): 부서·직함이 맞는 사람 0.54~0.72, 관계없는 사람 0.78 이상.
+    assert merge_candidates([], [("near@x", 0.72), ("far@x", 0.78)], []) == ["near@x"]
+
+
+def test_rrf_ties_follow_keyword_rank():
+    # 평가 DB "PE팀 팀장": 키워드는 이수연이 1위, 벡터는 PE팀 전체가 1위라 합이 같다.
+    ranked = merge_candidates(["suyeon@x", "pe-team@x"], [("pe-team@x", 0.6), ("suyeon@x", 0.7)], [])
+    assert ranked == ["suyeon@x", "pe-team@x"]

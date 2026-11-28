@@ -35,6 +35,7 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.ingestion.adapters.msg_file import parse_msg
 from mailmgr.features.ingestion.body import PICT_TOKEN_RE, Body, extract_body
+from mailmgr.features.ingestion.contacts import backfill_contacts, refresh_contacts
 from mailmgr.features.ingestion.domain.headers import auto_markers
 from mailmgr.features.ingestion.domain.props import PR_TRANSPORT_HEADERS, MessageBag, iso_utc
 from mailmgr.features.ingestion.domain.quotes import (
@@ -211,6 +212,7 @@ class Normalizer:
                 "SELECT 1 FROM body_block WHERE quoted_mail_id=? LIMIT 1", (rid,)
             ).fetchone():
                 self._delete_restored(rid, "restored_orphaned")
+        refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
 
     def load_bag(self, mail: sqlite3.Row) -> MessageBag:
@@ -436,6 +438,7 @@ class Normalizer:
             "INSERT INTO body_block (mail_id, seq, kind, text_md) VALUES (?, 0, 'new', ?)",
             (mail_id, seg.text),
         )
+        refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
         return mail_id
 
@@ -856,12 +859,17 @@ class NormalizeJob:
         self.batch_size = batch_size
         self.local_tz = local_tz
         self._normalizer: Normalizer | None = None
+        self._contacts_checked = False
 
     def finish(self) -> None:
         self._normalizer = None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         before = cursor_of(ctx.conn, SUBSCRIBER)
+        if not self._contacts_checked:
+            # 주소록 표가 생기기 전에 정규화한 메일(저장소 이전 직후)을 한 번 채운다.
+            backfill_contacts(ctx.conn)
+            self._contacts_checked = True
         if self._normalizer is None:
             self._normalizer = Normalizer(ctx.conn, self.blobs, self.local_tz, lookup=ThreadLookup(ctx.conn))
         norm = self._normalizer
@@ -886,6 +894,7 @@ class NormalizeJob:
                     "UPDATE mail_body SET signature_md = ?, normalizer_version = ? WHERE mail_id = ?",
                     (signature_of(row["new_body_md"]), NORMALIZER_VERSION, mid),
                 )
+                refresh_contacts(ctx.conn, mid)
             else:
                 self._attempt(ctx, norm, mid)
         if stale:

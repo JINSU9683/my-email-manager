@@ -23,3 +23,17 @@ def test_parse_person_reads_text_me_and_negation(value, expected):
 @pytest.mark.parametrize("value", [None, "", "  ", "!", " ! "])
 def test_empty_person_values_are_no_condition(value):
     assert parse_person(value) is None
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("Suyeon.Lee@X.example", PersonFilter("suyeon.lee@x.example", me=False, negate=False, exact=True)),
+        ("!lee@x.example", PersonFilter("lee@x.example", me=False, negate=True, exact=True)),
+        ("@x.example", PersonFilter("@x.example", me=False, negate=False, exact=False)),
+        ("lee@", PersonFilter("lee@", me=False, negate=False, exact=False)),
+        ("suyeon", PersonFilter("suyeon", me=False, negate=False, exact=False)),
+    ],
+)
+def test_full_address_is_an_exact_condition(value, expected):
+    assert parse_person(value) == expected

@@ -160,7 +160,7 @@ def test_summary_saved_with_final_answer(qa_store):
         tool("submit_answer", answer="", not_found=[]),
         tool("list_mails", group_by="date"),
         tool("submit_answer", answer="", not_found=[]),
-        input_chars=16700,  # 메인 도구 설명이 거르기 도구·period·to_me로 늘었다(약 8,650자)
+        input_chars=16950,  # 메인 도구 설명이 거르기 도구·period·find_people 새 설명으로 늘었다(약 8,700자)
     )
     runner = make_runner(qa_store, deps)
     _, tid = runner.start(cid, "이어 질문")

@@ -111,6 +111,7 @@ def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
             ("search", 8),
             ("search", 9),
             ("search", 10),
+            ("search", 11),
         ]
         job._write_keywords = write_keywords  # type: ignore[method-assign]
         run_index(runner)

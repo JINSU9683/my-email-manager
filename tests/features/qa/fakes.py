@@ -152,11 +152,14 @@ class FakeRead:
         self.mention_calls = [*getattr(self, "mention_calls", []), (list(tokens), tuple(exclude))]
         return getattr(self, "mention", [])[:limit]
 
-    def people(self, tokens, *, addresses=()):
-        records = getattr(self, "people_records", [])
-        if addresses:
-            return [p for p in records if p.address in {a.lower() for a in addresses}]
-        return list(records)
+    def contacts(self, query, limit, *, exclude=()):
+        self.contact_calls = [*getattr(self, "contact_calls", []), (query, limit)]
+        skip = {a.lower() for a in exclude}
+        records = [r for r in getattr(self, "contact_records", []) if r.address not in skip]
+        return records[:limit], len(records)
+
+    def contact(self, address):
+        return next((r for r in getattr(self, "contact_records", []) if r.address == address.lower()), None)
 
     def mails_with_attachment(self, name, *, newest_first=False, limit=20):
         self.attachment_calls = [*getattr(self, "attachment_calls", []), (name, newest_first, limit)]

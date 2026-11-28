@@ -8,7 +8,7 @@ import sqlite3
 import time as clock
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import astuple, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PurePosixPath
 from threading import Lock
@@ -19,6 +19,7 @@ from ruamel.yaml.error import YAMLError
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
+from mailmgr.core.contacts import is_department, merge_fields
 from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
@@ -63,6 +64,7 @@ from mailmgr.features.qa.domain.okf import (
     safe_okf_path,
     thread_path,
 )
+from mailmgr.features.qa.domain.people import merge_candidates, query_tokens
 from mailmgr.features.qa.domain.person_filter import PersonFilter, parse_person
 from mailmgr.features.qa.domain.threads import rank_related, subject_tokens, subjects_related
 from mailmgr.features.qa.domain.unreplied import addressed
@@ -70,6 +72,7 @@ from mailmgr.features.qa.ports import (
     AttachmentFile,
     AttachmentMatches,
     CardItem,
+    ContactRecord,
     FileRef,
     FileVersion,
     GrepHit,
@@ -83,7 +86,6 @@ from mailmgr.features.qa.ports import (
     MailText,
     PeriodThread,
     PeriodThreads,
-    PersonRecord,
     RelatedThread,
     SqlResult,
     ThreadCard,
@@ -92,6 +94,7 @@ from mailmgr.features.qa.ports import (
     UnrepliedCandidate,
 )
 from mailmgr.features.search.domain.filenames import filename_key
+from mailmgr.features.search.people import signature_entries
 from mailmgr.features.search.quotes import QUOTE_LABEL, quote_blocks, quote_text
 from mailmgr.features.triage.domain.rules import is_noreply
 from mailmgr.features.triage.mailbox import mailbox_states, owner_identity
@@ -116,6 +119,14 @@ class FilenameLookup(Protocol):
 
     def keyword(self, name: str) -> list[str]: ...
     def similar(self, name: str, *, limit: int = 5) -> list[str]: ...
+
+
+class PeopleLookup(Protocol):
+    """주소록 색인에서 주소를 찾는다. 색인이 없으면 ready()가 거짓이다."""
+
+    def ready(self) -> bool: ...
+    def keyword(self, query: str) -> list[str]: ...
+    def similar(self, query: str) -> list[tuple[str, float]]: ...
 
 
 # sql_search: 질문용 표(임시 표로 만든 뷰)만 읽기, 1초, 세는 행 상한.
@@ -159,6 +170,8 @@ def _person_match(name: str, address: str, person: PersonFilter, owners: list[st
         if not owners:
             return "0", []
         return f"lower(COALESCE({address},'')) IN ({','.join('?' for _ in owners)})", list(owners)
+    if person.exact:
+        return f"lower(COALESCE({address},''))=?", [person.text]
     return (
         f"(instr(lower(COALESCE({name},'')),?)>0 OR instr(lower(COALESCE({address},'')),?)>0)",
         [person.text, person.text],
@@ -232,9 +245,10 @@ class QaReader:
         config: ConfigStore | None = None,
         *,
         filenames: FilenameLookup | None = None,
+        people: PeopleLookup | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        self.conn, self.data_dir, self.filenames = conn, data_dir, filenames
+        self.conn, self.data_dir, self.filenames, self.people = conn, data_dir, filenames, people
         self.now = now
         self.config = config or default_config_store()
         self._okf_root = (data_dir / "okf").resolve()
@@ -586,79 +600,97 @@ class QaReader:
         ranked = sorted(counts.items(), key=lambda kv: (-len(kv[1]), kv[0]))
         return [(domain, len(mails)) for domain, mails in ranked[:limit]]
 
-    def people(self, tokens: Sequence[str], *, addresses: Sequence[str] = ()) -> list[PersonRecord]:
-        """보낸 사람은 이름·주소·서명, 받는 사람·참조는 이름·주소로 찾는다. 대상 메일만 본다."""
-        keys = [t.casefold() for t in tokens if t.strip()][:8]
-        wanted = [a.lower() for a in addresses]
-        hit: dict[str, None] = {}
+    def contacts(
+        self, query: str, limit: int, *, exclude: Sequence[str] = ()
+    ) -> tuple[list[ContactRecord], int]:
+        text = " ".join(query.split())
+        tokens = query_tokens(text)
+        if not tokens:
+            return [], 0
+        skip = {a.lower() for a in exclude}
+        book = {
+            str(address): tuple(json.loads(names or "[]"))
+            for address, names in self.conn.execute("SELECT address,names FROM contact")
+        }
 
-        def any_token(*columns: str) -> tuple[str, list[str]]:
-            parts = [f"instr(lower(COALESCE({c},'')),?)>0" for c in columns for _ in keys]
-            values = [k for _ in columns for k in keys]
-            return (" OR ".join(parts) or "0"), values
+        def personal(name: str) -> str:
+            # 표시 이름의 첫 낱말이 사람 이름이다("박지훈 책임매니저").
+            # 부서처럼 끝나면("PE팀 전체") 배포 목록이라 이름 일치로 보지 않는다.
+            first = name.split()[0] if name.split() else ""
+            return "" if is_department(first) else first.casefold()
 
-        if keys:
-            clause, values = any_token("m.sender_name", "m.sender_address", "b.signature_md")
-            for (address,) in self.conn.execute(
-                self.cte  # noqa: S608 - 고정 SQL, 값 바인딩
-                + "SELECT DISTINCT lower(m.sender_address) FROM target m"
-                " LEFT JOIN mail_body b ON b.mail_id=m.id WHERE m.sender_address IS NOT NULL AND ("
-                + clause
-                + ") LIMIT 200",
-                values,
-            ):
-                hit[address] = None
-            clause, values = any_token("r.name", "r.address")
-            for (address,) in self.conn.execute(
-                self.cte  # noqa: S608 - 고정 SQL, 값 바인딩
-                + "SELECT DISTINCT lower(r.address) FROM recipient r JOIN target m ON m.id=r.mail_id"
-                " WHERE r.kind IN ('to','cc') AND r.address IS NOT NULL AND (" + clause + ") LIMIT 200",
-                values,
-            ):
-                hit[address] = None
-        for address in wanted:
-            hit[address] = None
-        return [record for address in list(hit)[:200] if (record := self._person(address)) is not None]
-
-    def _person(self, address: str) -> PersonRecord | None:
-        sent = self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL
-            + "SELECT COUNT(*),MIN(m.time),MAX(m.time) FROM target m WHERE lower(m.sender_address)=?",
-            (address,),
-        ).fetchone()
-        received = self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL
-            + "SELECT COUNT(DISTINCT m.id) FROM recipient r JOIN target m ON m.id=r.mail_id"
-            " WHERE r.kind IN ('to','cc') AND lower(r.address)=?",
-            (address,),
-        ).fetchone()[0]
-        if not sent[0] and not received:
-            return None
-        names = [
-            str(row[0])
-            for row in self.conn.execute(
-                self.cte  # noqa: S608 - 고정 SQL
-                + "SELECT name FROM (SELECT m.sender_name AS name,COUNT(*) AS n FROM target m"
-                " WHERE lower(m.sender_address)=? AND m.sender_name IS NOT NULL GROUP BY m.sender_name"
-                " UNION ALL SELECT r.name,COUNT(*) FROM recipient r JOIN target m ON m.id=r.mail_id"
-                " WHERE lower(r.address)=? AND r.name IS NOT NULL GROUP BY r.name)"
-                " GROUP BY name ORDER BY SUM(n) DESC LIMIT 3",
-                (address, address),
-            )
-            if row[0] and str(row[0]).strip() and "@" not in str(row[0])
+        exact = [
+            address
+            for address, names in book.items()
+            if text.casefold() == address
+            or any(t in {n.casefold(), personal(n)} for n in names if n.strip() for t in tokens)
         ]
-        signatures = tuple(
-            (str(row[0]), row[1], int(row[2]))
-            for row in self.conn.execute(
+        if self.people is not None and self.people.ready():
+            keyword, vector = self.people.keyword(text), self.people.similar(text)
+        else:
+            # 주소록 색인이 아직 없으면 이름·주소·서명 칸의 글자 포함으로 찾고, 맞은 낱말이 많은 순으로 둔다.
+            scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
+            entries = signature_entries(self.conn, scope, prefix=self.cte)
+            texts = {
+                address: " ".join(
+                    [address, *names, *astuple(merge_fields(entries.get(address, []))[0])]
+                ).casefold()
+                for address, names in book.items()
+            }
+            hits = {address: sum(t in value for t in tokens) for address, value in texts.items()}
+            keyword = sorted((a for a, n in hits.items() if n), key=lambda a: (-hits[a], a))
+            vector = []
+        ranked = [a for a in merge_candidates(keyword, vector, exact) if a not in skip and self._in_scope(a)]
+        return [r for a in ranked[:limit] if (r := self.contact(a)) is not None], len(ranked)
+
+    def _in_scope(self, address: str) -> bool:
+        return (
+            self.conn.execute(
                 self.cte  # noqa: S608 - 고정 SQL
-                + "SELECT b.signature_md,MAX(m.time),MAX(m.id) FROM target m"
-                " JOIN mail_body b ON b.mail_id=m.id WHERE lower(m.sender_address)=?"
-                " AND length(trim(COALESCE(b.signature_md,'')))>0"
-                " GROUP BY b.signature_md ORDER BY MAX(m.time) DESC LIMIT 12",
-                (address,),
-            )
+                + "SELECT 1 FROM target m WHERE lower(m.sender_address)=?"
+                " UNION ALL SELECT 1 FROM recipient r JOIN target m ON m.id=r.mail_id"
+                " WHERE r.kind IN ('to','cc') AND lower(r.address)=? LIMIT 1",
+                (address, address),
+            ).fetchone()
+            is not None
         )
-        return PersonRecord(address, tuple(names), int(sent[0]), int(received), sent[1], sent[2], signatures)
+
+    def contact(self, address: str) -> ContactRecord | None:
+        address = address.strip().lower()
+        row = self.conn.execute("SELECT names FROM contact WHERE address=?", (address,)).fetchone()
+        if row is None or not self._in_scope(address):
+            return None
+        names = tuple(json.loads(row[0] or "[]"))
+        scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
+        entries = signature_entries(self.conn, scope, prefix=self.cte, addresses=[address])
+        fields, evidence = merge_fields(entries.get(address, []))
+        threads = self.conn.execute(
+            self.cte  # noqa: S608 - 고정 SQL
+            + "SELECT m.thread_id,COALESCE(t.title,''),COUNT(*) AS n,MAX(COALESCE(m.time,'')) AS at"
+            " FROM target m JOIN thread t ON t.id=m.thread_id"
+            " WHERE lower(m.sender_address)=? GROUP BY m.thread_id",
+            (address,),
+        ).fetchall()
+        recent = max(threads, key=lambda r: (r[3], r[0]), default=None)
+        busiest = next(
+            (
+                r
+                # 보낸 수가 많은 순, 같으면 최근 순.
+                for r in sorted(threads, key=lambda r: (r[2], r[3], r[0]), reverse=True)
+                if recent is None or r[0] != recent[0]
+            ),
+            None,
+        )
+        return ContactRecord(
+            address,
+            names[0] if names else address.split("@")[0],
+            fields.org,
+            fields.dept,
+            fields.title,
+            evidence,
+            (int(recent[0]), str(recent[1])) if recent else None,
+            (int(busiest[0]), str(busiest[1])) if busiest else None,
+        )
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
         initial = self.rows([mail_id])

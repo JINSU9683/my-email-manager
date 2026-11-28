@@ -54,6 +54,7 @@ from mailmgr.features.interpretation.service import (
     FilesJob,
     MailsJob,
 )
+from mailmgr.features.interpretation.signatures import SIGNATURES, SignaturesJob
 from mailmgr.features.interpretation.thread_cards import CARDS, ThreadCardsJob
 from mailmgr.features.qa.schema import QA_MIGRATIONS
 from mailmgr.features.search.schema import SEARCH_MIGRATIONS
@@ -329,6 +330,12 @@ def handlers(
             owners=lambda conn: owner_identity(conn, store.config).addresses,
             parallel=lambda: load_parallel(store.config),
             cutoff=partial(load_cutoff, store.config),
+        ),
+        SIGNATURES: SignaturesJob(
+            llm,
+            release_checked,
+            window=load_window(store.config),
+            acquire_model=acquire_ollama,
         ),
         OKF_RENDER: OkfRenderJob(
             settings.data_dir / "okf",

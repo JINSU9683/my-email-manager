@@ -42,6 +42,7 @@ from mailmgr.features.qa.summary_scoring import (
     parse_summary_judgement,
 )
 from mailmgr.features.search.filenames import FilenameMatcher
+from mailmgr.features.search.people import PeopleMatcher
 
 
 def build_runner(
@@ -67,8 +68,11 @@ def build_runner(
         )
         # find_attachment의 ②·③ 단계: 이름 색인 키워드, 질의 임베딩으로 비슷한 이름.
         # 임베딩이 없는 검색 포트(시험용 대역 등)면 ③은 건너뛴다.
-        filenames = FilenameMatcher(conn, getattr(service, "embedding", None))
-        read = QaReader(conn, settings.data_dir, selected_config, filenames=filenames, now=now)
+        embedding = getattr(service, "embedding", None)
+        filenames = FilenameMatcher(conn, embedding)
+        # find_people: 주소록 색인의 키워드·벡터 후보. 색인이 없으면 주소록 글자 찾기로 대신한다.
+        people = PeopleMatcher(conn, embedding)
+        read = QaReader(conn, settings.data_dir, selected_config, filenames=filenames, people=people, now=now)
         search = QaSearch(conn, service, read)
         llm = QaLlm(
             store,

@@ -128,6 +128,7 @@ def test_nightly_runs_pending_before_sync_and_records_fallback(
         "sync",
         *WAVE_PIPELINE,
         "interpretation.recent",
+        "interpretation.signatures",
         "ingestion.okf_render",
         "search.index",
     ]

@@ -76,6 +76,10 @@ class NoInterpretation:
         return BatchResult(None, 0, True)
 
 
+class NoSignatures(NoInterpretation):
+    kind = "interpretation.signatures"
+
+
 def factory(store: Store, settings: Settings) -> dict:
     fake = FakeEmbedding()
     return {
@@ -91,6 +95,7 @@ def factory(store: Store, settings: Settings) -> dict:
             fake, current_state, pin_embedding, GpuLease({"embedding": fake.unload}), tokenize=lambda x: x
         ),
         "interpretation.recent": NoInterpretation(),
+        "interpretation.signatures": NoSignatures(),
     }
 
 
@@ -318,6 +323,7 @@ def test_all_waves_resume_fixed_ids_after_new_mail(
     assert [json.loads(row[0])["mail_ids"] for row in jobs] == [[5, 4, 3], [6, 2, 1]]
     names = [r[0] for r in store.writer.execute("SELECT kind FROM build_step WHERE build_id=?", (bid,))]
     assert names.count("interpretation.recent") == (0 if kind == "hourly" else 1)
+    assert names.count("interpretation.signatures") == (0 if kind == "hourly" else 1)
     assert names.count("search.index") == (2 if kind == "hourly" else 3)
     store.close()
 

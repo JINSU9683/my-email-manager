@@ -50,6 +50,7 @@ from mailmgr.features.search.domain.rules import (
     without_signature,
 )
 from mailmgr.features.search.domain.threads import thread_input_hash, thread_vector_text
+from mailmgr.features.search.people import person_changes, sync_people
 from mailmgr.features.search.quotes import QUOTE_LABEL, QuoteBlock, quote_blocks, quote_text
 
 INDEX = "search.index"
@@ -106,6 +107,10 @@ def clear_index(conn: sqlite3.Connection) -> None:
     if _has_thread_index(conn):
         conn.execute("DELETE FROM thread_vec")
         conn.execute("DELETE FROM thread_index")
+    if _has_person_index(conn):
+        conn.execute("INSERT INTO person_fts(person_fts) VALUES ('delete-all')")
+        conn.execute("DELETE FROM person_vec")
+        conn.execute("DELETE FROM person_index")
 
 
 def _has_raw_input_column(conn: sqlite3.Connection) -> bool:
@@ -115,6 +120,11 @@ def _has_raw_input_column(conn: sqlite3.Connection) -> bool:
 def _has_filename_index(conn: sqlite3.Connection) -> bool:
     """검색 마이그레이션 v7 전 저장소는 이름 색인 없이 색인한다."""
     return conn.execute("SELECT 1 FROM sqlite_master WHERE name='filename_index'").fetchone() is not None
+
+
+def _has_person_index(conn: sqlite3.Connection) -> bool:
+    """검색 마이그레이션 v11 전 저장소는 주소록 색인 없이 색인한다."""
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='person_index'").fetchone() is not None
 
 
 def _has_thread_index(conn: sqlite3.Connection) -> bool:
@@ -598,12 +608,14 @@ class IndexJob:
         self._plan: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]] | None = None
         self._prepared_vectors: list[list[float]] | None = None
         self._prepared_names: dict[str, list[float]] | None = None
+        self._prepared_people: dict[str, list[float]] | None = None
         self._prepared_threads: _PreparedThreads | None = None
 
     def finish(self) -> None:
         self._plan = None
         self._prepared_vectors = None
         self._prepared_names = None
+        self._prepared_people = None
         self._prepared_threads = None
         self.lease.release("embedding")
 
@@ -761,6 +773,11 @@ class IndexJob:
             self._prepared_names = {
                 target.input_hash: vector for target, vector in zip(fresh, vectors, strict=True)
             }
+        if self._prepared_people is None and _has_person_index(ctx.conn):
+            # 주소록 사람 벡터도 마지막 묶음에서 쓰기 트랜잭션 밖에서 미리 만든다.
+            people = person_changes(ctx.conn, self.embedding.model_name)[1]
+            vectors = self._embed([person.text for person in people])
+            self._prepared_people = {p.input_hash: v for p, v in zip(people, vectors, strict=True)}
         if _has_thread_index(ctx.conn):
             self._prepared_threads = self._prepare_threads(ctx.conn)
 
@@ -868,6 +885,19 @@ class IndexJob:
                 (fid, words, gram_field(tokenizer.analyze(spaced))),
             )
 
+    def _sync_people(self, conn: sqlite3.Connection) -> None:
+        if not _has_person_index(conn):
+            return
+        prepared = {key: _checked_vector(v) for key, v in (self._prepared_people or {}).items()}
+        self._prepared_people = None
+        sync_people(
+            conn,
+            self.embedding.model_name,
+            prepared,
+            lambda texts: [_checked_vector(v) for v in self._embed(texts, check_stop=False)],
+            self.tokenize,
+        )
+
     def _thread_hashes(self, conn: sqlite3.Connection) -> dict[int, str]:
         hashes: dict[int, str] = {}
         for tid, fingerprint, model in conn.execute(
@@ -970,6 +1000,7 @@ class IndexJob:
         if not rest:
             self._compact_keywords(ctx.conn)
             self._sync_filenames(ctx.conn)
+            self._sync_people(ctx.conn)
             ids = (
                 ctx.params["mail_ids"]
                 if "mail_ids" in ctx.params
