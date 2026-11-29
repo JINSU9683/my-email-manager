@@ -149,11 +149,6 @@ class FakeRead:
         self.queries = [*getattr(self, "queries", []), query]
         return frozenset(self.mails)
 
-    def period_threads(self, date_from, date_to, *, include_record_only=False, candidates=40, keywords=()):
-        call = (date_from, date_to, include_record_only, tuple(keywords))
-        self.period_calls = [*getattr(self, "period_calls", []), call]
-        return replace(self.period, threads=self.period.threads[:candidates])
-
     def mention_domains(self, tokens, *, exclude=(), limit=5):
         self.mention_calls = [*getattr(self, "mention_calls", []), (list(tokens), tuple(exclude))]
         return getattr(self, "mention", [])[:limit]

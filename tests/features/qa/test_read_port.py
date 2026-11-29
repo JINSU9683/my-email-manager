@@ -488,45 +488,6 @@ def test_contacts_follow_target_scope(qa_store: Store) -> None:
     assert record is not None and record.title == "" and record.dept == "PE팀"
 
 
-def test_period_threads_groups_mails_in_period_and_skips_record_only_threads(qa_store: Store) -> None:
-    conn = qa_store.writer
-    add_mail(conn, 1, thread=1, date="2026-09-02T03:00:00Z")
-    add_mail(conn, 2, thread=1, state="record_only", to=("other@x",), date="2026-09-01T03:00:00Z")
-    add_mail(conn, 3, thread=2, state="record_only", date="2026-09-02T03:00:00Z")
-    add_mail(conn, 4, cc=("me@x",), to=("all@x",), date="2026-09-03T03:00:00Z")
-    add_mail(conn, 5, thread=1, date="2026-08-01T03:00:00Z")
-    port = reader(qa_store)
-
-    result = port.period_threads("2026-09-01", "2026-09-03")
-    assert (result.total, result.record_only) == (2, 1)
-    first, second = result.threads
-    assert (first.thread_id, first.mail_ids, first.indexed, first.to_me) == (1, (2, 1), 1, 1)
-    assert (second.thread_id, second.mail_ids, second.indexed, second.to_me) == (None, (4,), 1, 0)
-    assert second.last_date == "2026-09-03T03:00:00Z"
-    with_noise = port.period_threads("2026-09-01", "2026-09-03", include_record_only=True)
-    assert (with_noise.total, with_noise.record_only) == (3, 0)
-    assert len(port.period_threads("2026-09-01", "2026-09-03", candidates=1).threads) == 1
-
-
-def test_period_threads_keywords_keep_threads_with_a_matching_mail_in_period(qa_store: Store) -> None:
-    conn = qa_store.writer
-    add_mail(conn, 1, thread=1, body="EG250 냉각 채널 대책", date="2026-09-01T03:00:00Z")
-    add_mail(conn, 2, thread=1, body="확인했습니다", date="2026-09-02T03:00:00Z")
-    add_mail(conn, 3, thread=2, body="다른 이야기", date="2026-09-02T03:00:00Z")
-    add_mail(conn, 4, thread=3, body="EG250 언급", date="2026-08-01T03:00:00Z")
-    add_mail(conn, 5, thread=3, body="기간 안 다른 말", date="2026-09-02T03:00:00Z")
-    port = reader(qa_store)
-
-    result = port.period_threads("2026-09-01", "2026-09-03", keywords=("eg250", "없는말"))
-    assert [t.thread_id for t in result.threads] == [1]
-    assert result.threads[0].mail_ids == (1, 2)  # 스레드의 기간 안 메일은 모두 센다
-    assert (result.total, result.keyword_hits) == (1, 1)
-    # 맞는 스레드가 없으면 거르지 않고 0을 알린다.
-    fallback = port.period_threads("2026-09-01", "2026-09-03", keywords=("없는말",))
-    assert (fallback.total, fallback.keyword_hits) == (3, 0)
-    assert port.period_threads("2026-09-01", "2026-09-03").keyword_hits is None
-
-
 def test_mention_domains_count_outside_senders_of_mails_naming_the_org(qa_store: Store) -> None:
     conn = qa_store.writer
     add_mail(conn, 1, sender="lee@hanbit.example", body="한빛모터텍 출하 일정 안내")

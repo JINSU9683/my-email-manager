@@ -34,7 +34,6 @@ AGENT_STAGES = {
     "qa_explore",
     "qa_verify",
     "qa_inquiry",
-    "qa_digest_rank",
     "qa_compact",
     "qa_coverage",
 }
@@ -367,14 +366,14 @@ def test_limits_roundtrip_and_bounds(api):
         )
 
 
-def test_bulk_stage_change_touches_only_eight_agent_stages(api):
+def test_bulk_stage_change_touches_only_seven_agent_stages(api):
     with api.connect() as (client, app):
         config = app.state.store.config
         save_stage(config, replace(load_stage(config, "qa_main"), tool_mode="json", max_tokens=4096))
         before = {s.stage: s for s in list_stages(config)}
         response = client.put("/api/qa/settings/stages", json={"endpoint": "ollama", "model": "fake-model"})
         assert response.status_code == 200
-        assert len(response.json()["items"]) == 8
+        assert len(response.json()["items"]) == 7
         after = {s.stage: s for s in list_stages(config)}
         for name, stage in after.items():
             assert stage == (

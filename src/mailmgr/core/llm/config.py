@@ -445,10 +445,15 @@ def _stage_rows(config: ConfigStore, stage: str | None = None) -> dict[str, dict
     return rows
 
 
+# 패키지에서 없앤 단계. 예전 설정 파일에 남은 행은 지우지 않고 목록에서만 숨긴다
+# (2026-11-29 digest_period와 그 고르기 단계 삭제).
+RETIRED_STAGES = frozenset({"qa_digest_rank"})
+
+
 def list_stages(config: ConfigStore) -> list[StageConfig]:
     from mailmgr.core.llm.defaults import default_stages
 
-    names = default_stages().keys() | _stage_rows(config).keys()
+    names = (default_stages().keys() | _stage_rows(config).keys()) - RETIRED_STAGES
     return [load_stage(config, name) for name in sorted(names)]
 
 

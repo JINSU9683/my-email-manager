@@ -208,7 +208,7 @@ def test_semantic_search_rejects_variants(evidence_mode, old_arg):
     assert not deps.search.calls
 
 
-def test_semantic_search_and_digest_period_take_period(monkeypatch):
+def test_semantic_search_takes_period(monkeypatch):
     seen = {}
 
     class Stop(Exception):
@@ -224,14 +224,18 @@ def test_semantic_search_and_digest_period_take_period(monkeypatch):
             tool("semantic_search", query="납품", period="-7D")
         )
     assert (seen["date_from"], seen["date_to"]) == ("2026-08-28", "2026-09-04") and "period" not in seen
+
+
+def test_digest_period_is_removed():
+    # 2026-11-29 사용자 결정: 기간 정리는 기존 도구와 period_digest 스킬로 대신해 도구와 고르기 단계를 없앴다.
+    assert "digest_period" not in {t.name for t in (*MAIN_TOOLS, *tools.DIRECT_TOOLS)}
     with pytest.raises(ValueError):
-        validate_call(tool("digest_period"))
-    # digest_period는 시작일이 있어야 하고, 열린 끝은 오늘까지로 본다.
-    deps = _at_friday(setup())
-    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(
-        tool("digest_period", period="~2026-08-31")
-    )
-    assert "시작일이 필요합니다" in text
+        validate_call(tool("digest_period", period="-7D"))
+    deps = setup()
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("digest_period", period="-7D"))
+    assert "올바르지" in text and not deps.llm.calls and not ledger.numbers
+    assert not hasattr(ports.QaReadPort, "period_threads") and not hasattr(ports, "PeriodThread")
 
 
 @pytest.mark.parametrize(
@@ -239,7 +243,6 @@ def test_semantic_search_and_digest_period_take_period(monkeypatch):
     [
         ("list_mails", {"period": "next_week"}),
         ("semantic_search", {"query": "x", "period": "-0D"}),
-        ("digest_period", {"period": "9/1"}),
         ("list_mails", {"period": "2026-09-30~2026-09-01"}),
     ],
 )
@@ -585,114 +588,6 @@ def test_find_people_description_mentions_threads_and_address_use():
     assert "나는 따로" not in spec["description"]
     properties = spec["parameters"]["properties"]
     assert [name for name, prop in properties.items() if not prop.get("description")] == []
-
-
-def _digest_deps(*responses, threads=None):
-    deps = setup(*responses)
-    bodies = {
-        1: "박지훈 책임님,\n\n안녕하세요.\n납품은 11월 20일로 확정되었습니다. 검수는 다음 주에 진행합니다.",
-        2: "검수는 그 다음 주에 진행합니다.",
-        3: "그린로드 충전 중단이 재발했습니다. 회신 부탁드립니다.",
-        4: "TMS 업로드 실패 알림입니다.",
-    }
-    tids = {1: 1, 2: 1, 3: 2, 4: 3}
-    deps.read.mails = {
-        i: MailText(replace(row(i), thread_id=tids[i], sender_name=f"보낸이{i}"), (), body, ())
-        for i, body in bodies.items()
-    }
-    deps.read.cards = {
-        1: ports.ThreadCard("카드 요약은 보이지 않아야 함", (), (_card_item(1),), 0),
-    }
-    deps.read.period = ports.PeriodThreads(
-        threads
-        or (
-            ports.PeriodThread(1, (1, 2), 2, 0, "2026-11-02Z"),
-            ports.PeriodThread(2, (3,), 1, 1, "2026-11-03Z"),
-            ports.PeriodThread(3, (4,), 1, 0, "2026-11-04Z"),
-        ),
-        total=len(threads) if threads else 3,
-        record_only=1,
-    )
-    return deps
-
-
-def _digest(deps, ledger=None, **args):
-    args = {"period": "2026-11-01~2026-11-30", **args}
-    return Executor(deps, ledger or Ledger(), Budget(), lambda: None).execute(tool("digest_period", **args))
-
-
-def test_digest_period_picks_threads_with_llm_and_shows_original_sentences():
-    deps = _digest_deps({"threads": [2, 1]})
-    ledger = Ledger()
-    text = _digest(deps, ledger, question="급한 이슈", limit=2)
-    lines = text.splitlines()[1:]
-    assert lines[0] == (
-        "기간 정리 [1]: 2026-11-01~2026-11-30 · 스레드 3개(기록 전용만 있는 스레드 1개 뺌) · "
-        "후보 3개 중 2개를 질문 기준으로 고름"
-    )
-    assert lines[1].startswith("thread:2 납품 일정 3 | 이 기간 1통(나에게 직접 1) | ")
-    assert lines[2] == "  [2] 2026-11-03 보낸이3: 그린로드 충전 중단이 재발했습니다."
-    assert lines[3].startswith("thread:1 납품 일정 2 | 이 기간 2통 | ")
-    # 최근 메일 먼저, 인사·호칭 줄은 건너뛴 첫 문장 원문
-    assert lines[4] == "  [3] 2026-11-02 보낸이2: 검수는 그 다음 주에 진행합니다."
-    assert lines[5] == "  [4] 2026-11-01 보낸이1: 납품은 11월 20일로 확정되었습니다."
-    assert lines[6].startswith("  [5] 요청(안내용): 납품 안내문 준비")
-    assert "카드 요약" not in text and "TMS" not in text
-    stage, messages, _, _ = deps.llm.calls[0]
-    assert stage == "qa_digest_rank" and "급한 이슈" in messages[0].content
-    assert "카드 요약은 보이지 않아야 함" in messages[0].content  # 고르기 입력에는 쓴다
-    query = ledger.get(1)
-    assert (query.tool, query.count, query.mail_ids) == ("digest_period", 3, (1, 2, 3))
-    assert query.conditions["method"] == "llm" and query.conditions["question"] == "급한 이슈"
-    assert [ledger.get(n).kind for n in (2, 3, 4, 5)] == ["passage"] * 4
-    assert ledger.get(2).text == "그린로드 충전 중단이 재발했습니다."
-
-
-@pytest.mark.parametrize("response", [RuntimeError("down"), {"threads": "x"}])
-def test_digest_period_falls_back_to_score_order_when_ranking_fails(response):
-    deps = _digest_deps(response)
-    text = _digest(deps, question="주요 이슈", limit=2)
-    assert "후보 3개 중 2개를 점수 순으로 보임(고르기 실패)" in text
-    assert text.index("납품 일정 2") < text.index("납품 일정 3")
-
-
-def test_digest_period_without_question_or_few_candidates_skips_the_model():
-    deps = _digest_deps()
-    assert "점수 순으로 보임" in _digest(deps, limit=2)
-    assert "후보 3개 중 3개" in _digest(deps, question="주요 이슈", limit=5)
-    assert deps.llm.calls == []
-
-
-def test_digest_period_passes_topic_and_to_me_and_reports_fallbacks():
-    deps = _digest_deps()
-    deps.read.period = replace(deps.read.period, keyword_hits=0)
-    text = _digest(deps, topic="EG250 인버터", to_me=True)
-    assert deps.read.period_calls[-1][3] == ("eg250", "인버터")
-    assert "주제 낱말에 맞는 메일이 없어 기간 전체에서 고름" in text
-    # to_me: 나에게 직접 온 메일이 있는 스레드만
-    assert "납품 일정 3" in text and "납품 일정 2 |" not in text
-
-
-def test_digest_period_caps_candidates_at_60_and_says_so():
-    threads = tuple(ports.PeriodThread(1, (1,), 1, 0, "2026-11-01Z") for _ in range(60))
-    deps = _digest_deps({"threads": [1]}, threads=threads)
-    deps.read.period = replace(deps.read.period, total=75)
-    text = _digest(deps, question="주요 이슈", limit=1)
-    assert "후보 75개 중 60개만 검토(기간·주제를 좁히면 더 정확)" in text
-    assert deps.read.period_calls[-1][2] is False
-    assert deps.llm.calls[0][1][0].content.count('"n":') == 60
-
-
-def test_digest_period_drops_items_then_extra_mail_lines_then_threads(monkeypatch):
-    deps = _digest_deps()
-    monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", 330)
-    ledger = Ledger()
-    text = _digest(deps, ledger)
-    assert len(text) <= 330
-    assert "납품 안내문 준비" not in text and "검수는 그 다음 주에" in text
-    assert "납품은 11월 20일로" not in text  # 둘째 메일 줄은 항목 다음에 뺀다
-    shown = {ledger.get(n).text for n in ledger.numbers if ledger.get(n).kind == "passage"}
-    assert "납품은 11월 20일로 확정되었습니다." not in shown
 
 
 def test_find_people_without_match_says_so():
@@ -1390,6 +1285,7 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-29 list_mails의 mail_ids를 없앴다.
     # 2026-11-29 find_people 설명의 주소 쓰임을 다른 도구의 사람 조건으로 넓히고 '나' 줄 문장을 뺐다.
     # 2026-11-29 find_people의 limit 인자를 없앴다(늘 최대 10명).
+    # 2026-11-29 digest_period를 없앴다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1397,8 +1293,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "36ffed914937c171ab1d867336eae3b25e9c13df68c5289e92eb3953ad631ee6",
-        "4694d010ee4f9c79434b8f083bb65f397830f7f282619cde6a146366f24d58cb",
+        "3d4a3a3874a90d6dd8888121887551bd5c3bacca60e40e8fc1246b552a4a890d",
+        "b9b62c1a0de7c12b9f7451288bed06e2c44740e22d79d51d7dff38f95d1b31e6",
     ]
 
 

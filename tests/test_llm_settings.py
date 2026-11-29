@@ -29,6 +29,21 @@ from mailmgr.core.store import Store
 from mailmgr.features.interpretation.service import gateway_vision
 
 
+def test_removed_digest_stage_row_is_hidden_and_left_in_the_file(tmp_path: Path) -> None:
+    # 2026-11-29 사용자 결정: digest_period와 그 단계 qa_digest_rank를 없앴다. 예전 설정 파일에 남은 행은
+    # 지우지 않고(사용자 파일을 앱이 임의로 고치지 않는다) 단계 목록에서만 숨긴다.
+    config = default_config_store()
+    saved = "llm:\n  stages:\n    qa_digest_rank:\n      endpoint: nvidia\n      model: x\n"
+    config.path("settings.yaml").parent.mkdir(parents=True, exist_ok=True)
+    config.path("settings.yaml").write_text(saved, encoding="utf-8")
+    app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        listing = client.get("/api/llm/stages")
+        assert listing.status_code == 200
+        assert "qa_digest_rank" not in {row["stage"] for row in listing.json()["items"]}
+    assert config.path("settings.yaml").read_text(encoding="utf-8") == saved
+
+
 def test_retry_thinking_is_package_owned_and_thinking_budget_roundtrips(tmp_path: Path) -> None:
     # 재시도 생각 모드는 패키지가 정한다(첨부 설계 "외부 API의 생각 모드"). 생각 한도는 단계마다 저장한다.
     app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
@@ -76,7 +91,6 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "qa_explore",
             "qa_verify",
             "qa_inquiry",
-            "qa_digest_rank",
             "qa_compact",
             "qa_coverage",
         }
@@ -94,14 +108,14 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "qa_explore",
             "qa_verify",
             "qa_inquiry",
-            "qa_digest_rank",
             "qa_compact",
             "qa_coverage",
         }
         assert all(row["group"] == ("agent" if name in agent else "general") for name, row in stages.items())
-        # 답변 판정(기본·대체)은 평가용 일반 단계다. 에이전트 묶음은 여덟 단계다.
+        # 답변 판정(기본·대체)은 평가용 일반 단계다.
+        # 에이전트 묶음은 일곱 단계다(2026-11-29 qa_digest_rank 삭제).
         judge = stages["qa_eval_judge"]
-        assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 8
+        assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 7
         assert (judge["endpoint"], judge["model"], judge["max_tokens"], judge["num_ctx"]) == (
             "ollama",
             "gemma4:e4b",

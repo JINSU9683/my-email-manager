@@ -86,8 +86,6 @@ from mailmgr.features.qa.ports import (
     MailQuery,
     MailRow,
     MailText,
-    PeriodThread,
-    PeriodThreads,
     RelatedThread,
     SqlResult,
     ThreadCard,
@@ -547,61 +545,6 @@ class QaReader:
             if filename_key(name) in wanted
         }
         return matches, hashes
-
-    def period_threads(
-        self,
-        date_from: str,
-        date_to: str,
-        *,
-        include_record_only: bool = False,
-        candidates: int = 40,
-        keywords: Sequence[str] = (),
-    ) -> PeriodThreads:
-        """기간 안 메일을 스레드로 묶는다. 스레드가 없는 메일은 혼자 한 묶음이다.
-
-        keywords가 있으면 기간 안 메일의 제목·새 본문에 하나라도 든 스레드만 남긴다. 맞는 스레드가
-        없으면 거르지 않고 keyword_hits=0으로 알린다.
-        """
-        where, args = self._where(MailQuery(date_from=date_from, date_to=date_to))
-        owners = [a.lower() for a in self.identity().addresses] or [""]
-        marks = ",".join("?" for _ in owners)
-        keys = [k.casefold() for k in keywords if k.strip()][:8]
-        hit = " OR ".join(
-            "instr(lower(COALESCE(m.subject,'')),?)>0 OR instr(lower(COALESCE(b.new_body_md,'')),?)>0"
-            for _ in keys
-        )
-        # 자리표시와 고정 글만 이어 붙이고 값은 바인딩한다.
-        to_me = (
-            "EXISTS(SELECT 1 FROM recipient r WHERE r.mail_id=m.id AND r.kind='to' AND lower(r.address) IN ("
-        )
-        head = "SELECT m.id,m.thread_id,m.time,m.state," + to_me + marks + ")) AS to_me,"
-        head += "(" + (hit or "0") + ") AS hit FROM target m LEFT JOIN mail_body b ON b.mail_id=m.id WHERE "
-        sql = self.cte + head
-        values = [*owners, *(k for k in keys for _ in range(2)), *args]
-        rows = self.conn.execute(sql + where + " ORDER BY m.time,m.id", values).fetchall()
-        groups: dict[int, list[sqlite3.Row]] = {}
-        for row in rows:
-            key = row["thread_id"] if row["thread_id"] is not None else -row["id"]
-            groups.setdefault(key, []).append(row)
-        threads: list[tuple[PeriodThread, bool]] = []
-        record_only = 0
-        for members in groups.values():
-            indexed = sum(r["state"] == "indexed" for r in members)
-            if not indexed and not include_record_only:
-                record_only += 1
-                continue
-            thread = PeriodThread(
-                members[0]["thread_id"],
-                tuple(int(r["id"]) for r in members),
-                indexed,
-                sum(bool(r["to_me"]) for r in members),
-                members[-1]["time"],
-            )
-            threads.append((thread, any(r["hit"] for r in members)))
-        keyword_hits = sum(matched for _, matched in threads) if keys else None
-        kept = [t for t, matched in threads if matched or not keyword_hits]
-        kept.sort(key=lambda t: (t.indexed + 2 * t.to_me, t.last_date or ""), reverse=True)
-        return PeriodThreads(tuple(kept[: max(0, candidates)]), len(kept), record_only, keyword_hits)
 
     def mention_domains(
         self, tokens: Sequence[str], *, exclude: Sequence[str] = (), limit: int = 5

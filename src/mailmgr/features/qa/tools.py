@@ -30,7 +30,7 @@ from mailmgr.features.qa.explore import (
     find_attachment,
     row_header,
 )
-from mailmgr.features.qa.filter_tools import digest_period, find_people
+from mailmgr.features.qa.filter_tools import find_people
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.main_shell import MAIN_SH, MainShell
 from mailmgr.features.qa.ports import (
@@ -239,20 +239,6 @@ MAIN_TOOLS = (
                 "description": "잘린 목록에 안내된 다음 쪽 값",
             },
         },
-    ),
-    _spec(
-        "digest_period",
-        "기간에 메일이 있는 스레드 중 question에 맞는 것을 골라 스레드마다 기간 안 최근 메일 줄"
-        "(날짜·보낸 사람·첫 문장 원문)과 결정·요청 근거 문장. 기간의 주요 일·급한 일·답할 메일 정리용",
-        {
-            "period": _PERIOD,
-            "question": {"type": "string", "maxLength": 200},
-            "topic": {"type": "string", "maxLength": 100},
-            "to_me": {"type": "boolean", "default": False},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 8},
-            "include_record_only": {"type": "boolean", "default": False},
-        },
-        "period",
     ),
     _spec(
         "find_people",
@@ -927,12 +913,6 @@ class Executor:
                 start, end = resolve_period(args["period"], today)
             except PeriodError:
                 return bounded(f"period 값이 올바르지 않습니다. {PERIOD_HELP}")
-            if call.name == "digest_period":
-                if start is None:
-                    return bounded(
-                        f"period 값이 올바르지 않습니다. digest_period는 시작일이 필요합니다. {PERIOD_HELP}"
-                    )
-                end = end or today.isoformat()
             dates = {key: value for key, value in (("date_from", start), ("date_to", end)) if value}
             args = {key: value for key, value in args.items() if key != "period"} | dates
         conditions: dict[str, object] = {**call.args, **dates}
@@ -1103,11 +1083,6 @@ class Executor:
                 extra_record["repeated"] = True
         elif call.name == "find_people":
             raw, conditions = find_people(self.deps, self.ledger, args["query"], self._fits)
-            text = bounded(raw)
-        elif call.name == "digest_period":
-            raw, conditions = digest_period(
-                self.deps, self.ledger, args, self._fits, self.check_cancel, self.budget.time_left
-            )
             text = bounded(raw)
         elif call.name == "plan":
             self.plan = tuple((" ".join(i["text"].split()), i["done"]) for i in args["items"])

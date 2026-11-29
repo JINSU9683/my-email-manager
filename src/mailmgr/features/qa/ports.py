@@ -63,25 +63,6 @@ class MailGroup:
 
 
 @dataclass(frozen=True)
-class PeriodThread:
-    """기간 안에 메일이 있는 스레드. 스레드가 없는 메일은 그 메일 하나다."""
-
-    thread_id: int | None
-    mail_ids: tuple[int, ...]  # 기간 안 메일, 오래된 것 먼저
-    indexed: int  # 그중 등재 메일 수
-    to_me: int  # 그중 나를 받는 사람에 넣은 메일 수
-    last_date: str | None
-
-
-@dataclass(frozen=True)
-class PeriodThreads:
-    threads: tuple[PeriodThread, ...]  # 기간 안 등재·나에게 온 수가 많은 순, 후보 한도까지
-    total: int  # 기간 안 스레드 수(기록 전용만 있는 스레드를 뺐으면 뺀 뒤)
-    record_only: int  # 기록 전용 메일만 있어 뺀 스레드 수
-    keyword_hits: int | None = None  # 주제 낱말에 맞은 스레드 수. 0이면 거르지 않았다. 낱말 없으면 None
-
-
-@dataclass(frozen=True)
 class MailRow:
     mail_id: int
     thread_id: int | None
@@ -301,15 +282,6 @@ class QaReadPort(Protocol):
         """주소 하나의 주소록 줄. 대상 메일에 나오지 않으면 None."""
         ...
 
-    def period_threads(
-        self,
-        date_from: str,
-        date_to: str,
-        *,
-        include_record_only: bool = False,
-        candidates: int = 40,
-        keywords: Sequence[str] = (),
-    ) -> PeriodThreads: ...
     def mention_domains(
         self, tokens: Sequence[str], *, exclude: Sequence[str] = (), limit: int = 5
     ) -> list[tuple[str, int]]:

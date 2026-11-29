@@ -19,7 +19,7 @@ status: draft
 
 | 에이전트 | 프롬프트 | 도구 설명 합 | 도구 수 | 예산(문맥 32,768·답 8,192) | 남는 자리 | 예산(문맥 65,536) | 남는 자리 |
 |---|---|---|---|---|---|---|---|
-| 메인 `qa_main` | 2,190 | 9,468 | 13 | 16,213 | 4,555 | 38,058 | 26,400 |
+| 메인 `qa_main` | 2,123 | 8,616 | 12 | 16,213 | 5,474 | 38,058 | 27,319 |
 | 읽기·탐색 `qa_explore` | 764 | 2,013 | 4 | 단계 설정에 따름 | | | |
 
 도구 결과 하나는 최대 3,000자다. 남는 자리를 넘으면 오래된 도구 결과부터 "이전 도구 결과 생략"과 근거 번호만 남긴다.
@@ -28,7 +28,6 @@ status: draft
 |---|---|---|
 | `list_mails` | 321 | 2511 |
 | `semantic_search` | 90 | 1504 |
-| `digest_period` | 110 | 850 |
 | `find_people` | 145 | 478 |
 | `plan` | 161 | 589 |
 | `explore` | 40 | 537 |
@@ -90,20 +89,6 @@ status: draft
 | `order` | string |  | `newest` · `oldest`, 기본 `"newest"` | newest는 최신부터(기본), oldest는 오래된 것부터 |
 | `offset` | integer |  | ≥0, ≤100000, 기본 `0` | 잘린 목록에 안내된 다음 쪽 값 |
 
-### `digest_period`
-
-설명 110자 · 전체 850자
-
-> 기간에 메일이 있는 스레드 중 question에 맞는 것을 골라 스레드마다 기간 안 최근 메일 줄(날짜·보낸 사람·첫 문장 원문)과 결정·요청 근거 문장. 기간의 주요 일·급한 일·답할 메일 정리용
-
-| 인자 | 형식 | 필수 | 제약 | 설명 |
-|---|---|---|---|---|
-| `period` | string | 예 | 길이≥1, 길이≤40 | 기간(PC 현지 날짜, 주는 월요일 시작). today·yesterday·this_week·last_week·this_month·last_month, -7D·-2W·-1M(그만큼 앞의 날부터 오늘까지), 2026-09-03(하루), 2026-09-01~2026-09-30(양 끝 포함)·2026-09-01~(그날부터)·~2026-08-31(그날까지) |
-| `question` | string |  | 길이≤200 |  |
-| `topic` | string |  | 길이≤100 |  |
-| `to_me` | boolean |  | 기본 `false` |  |
-| `limit` | integer |  | ≥1, ≤15, 기본 `8` |  |
-| `include_record_only` | boolean |  | 기본 `false` |  |
 
 ### `find_people`
 
@@ -302,7 +287,6 @@ status: draft
 | `qa_semantic_search` | 근거 찾기 | JSON | `qa_semantic_search.md` |
 | `qa_verify` | 근거 확인 | JSON | `qa_verify.md` |
 | `qa_inquiry` | 문의 판정 | JSON | `qa_inquiry.md` |
-| `qa_digest_rank` | 기간 정리 고르기 | JSON | `qa_digest_rank.md` |
 | `qa_coverage` | 답 점검 | JSON | `qa_coverage.md` |
 | `qa_compact` | 대화 요약 | 글 | `qa_compact.md` |
 | `qa_image` | 이미지에 묻기 | 글 | `qa_image.md` |
