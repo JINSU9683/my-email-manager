@@ -343,11 +343,15 @@ def test_gone_mail_marked_in_citation(api, action):
 def test_limits_roundtrip_and_bounds(api):
     with api.connect() as (client, _):
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=8, time_limit_s=300, evidence_mode="grader"
+            max_calls=8, time_limit_s=300, evidence_mode="grader", parallel_subagents="auto"
         )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
-            assert client.get("/api/qa/settings").json()["limits"] == {**limits, "evidence_mode": "grader"}
+            assert client.get("/api/qa/settings").json()["limits"] == {
+                **limits,
+                "evidence_mode": "grader",
+                "parallel_subagents": "auto",
+            }
         for field, value in (
             ("max_calls", 1),
             ("max_calls", 21),
@@ -359,7 +363,7 @@ def test_limits_roundtrip_and_bounds(api):
             )
             assert response.status_code == 422 and response.json()["detail"][0]["loc"][-1] == field
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=20, time_limit_s=600, evidence_mode="grader"
+            max_calls=20, time_limit_s=600, evidence_mode="grader", parallel_subagents="auto"
         )
 
 
@@ -652,8 +656,31 @@ def test_evidence_mode_roundtrip_and_preserve_when_omitted(api):
         assert client.put(path, json={**limits, "max_calls": 9}).json()["limits"]["evidence_mode"] == "direct"
         assert client.put(path, json={**limits, "evidence_mode": "invalid"}).status_code == 422
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=9, time_limit_s=90, evidence_mode="direct"
+            max_calls=9, time_limit_s=90, evidence_mode="direct", parallel_subagents="auto"
         )
+
+
+def test_limits_put_without_parallel_keeps_saved_value(api):
+    with api.connect() as (client, _):
+        path = "/api/qa/settings/limits"
+        limits = dict(max_calls=8, time_limit_s=90)
+        saved = client.put(path, json={**limits, "parallel_subagents": "off"})
+        assert saved.json()["limits"]["parallel_subagents"] == "off"
+        assert client.put(path, json=limits).json()["limits"]["parallel_subagents"] == "off"
+        assert (
+            client.put(path, json={**limits, "parallel_subagents": "auto"}).json()["limits"][
+                "parallel_subagents"
+            ]
+            == "auto"
+        )
+
+
+def test_parallel_subagents_rejects_unknown(api):
+    with api.connect() as (client, _):
+        response = client.put(
+            "/api/qa/settings/limits", json={"max_calls": 8, "time_limit_s": 90, "parallel_subagents": "on"}
+        )
+        assert response.status_code == 422
 
 
 def test_turn_api_reads_legacy_explore_trace(api):

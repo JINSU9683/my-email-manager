@@ -105,6 +105,7 @@ class QaDocument(ConfigModel):
     max_calls: int = Field(default=8, ge=2, le=20)
     time_limit_s: int = Field(default=300, ge=20, le=600)
     evidence_mode: Literal["grader", "direct"] = "grader"
+    parallel_subagents: Literal["auto", "off"] = "auto"
 
 
 class Capture(ConfigModel):
