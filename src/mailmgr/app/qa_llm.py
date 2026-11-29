@@ -22,10 +22,18 @@ from mailmgr.features.qa.runner import question_cancelled
 
 
 class QaLlm:
-    def __init__(self, store: Store, gateway: LlmGateway, lease: GpuLease | None = None) -> None:
+    def __init__(
+        self,
+        store: Store,
+        gateway: LlmGateway,
+        lease: GpuLease | None = None,
+        *,
+        on_usage: Callable[[TokenUsage], None] | None = None,
+    ) -> None:
         self.store, self.gateway, self.lease = store, gateway, lease
         self._usage_lock = Lock()
         self._usage = TokenUsage()
+        self._on_usage = on_usage
 
     def usage(self) -> TokenUsage:
         with self._usage_lock:
@@ -33,13 +41,19 @@ class QaLlm:
 
     def _count(self, rows: Sequence[RunRow]) -> None:
         # insert_run 열 순서: input_tokens(7), output_tokens(8), cached_input_tokens(12). 값이 없으면 0.
-        added = TokenUsage(
-            sum(int(r[7] or 0) for r in rows),
-            sum(int(r[12] or 0) for r in rows),
-            sum(int(r[8] or 0) for r in rows),
+        self.add_usage(
+            TokenUsage(
+                sum(int(r[7] or 0) for r in rows),
+                sum(int(r[12] or 0) for r in rows),
+                sum(int(r[8] or 0) for r in rows),
+            )
         )
+
+    def add_usage(self, added: TokenUsage) -> None:
         with self._usage_lock:
             self._usage = self._usage + added
+        if self._on_usage is not None:
+            self._on_usage(added)
 
     def input_chars(self, stage: str, *, body_only: bool = False) -> int:
         total = self.gateway.input_chars(stage)

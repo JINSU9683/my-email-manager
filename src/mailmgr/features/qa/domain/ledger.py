@@ -1,7 +1,10 @@
 """턴 안에서만 유지하는 근거·이미지와 검색 조건 장부. 원문은 저장하지 않는다."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import Literal
 
 from mailmgr.core.markdown.excerpt import matched_excerpt, table_header
@@ -39,6 +42,12 @@ class Image:
     description: str
 
 
+@dataclass(frozen=True)
+class LedgerMap:
+    evidence: Mapping[int, int]
+    images: Mapping[int, int]
+
+
 class Ledger:
     """add_*는 등록 번호를 반환한다. 무효 근거 문장은 None이며 번호를 소비하지 않는다."""
 
@@ -47,8 +56,47 @@ class Ledger:
         self._chunk_numbers: dict[tuple[int, str, str, int | None, str | None, str], int] = {}
         self._images: dict[int, Image] = {}
         self._observed_mails: set[int] = set()
-        self.research_used = 0
+        self._parent: Ledger | None = None
+        self._research_lock = Lock()
+        self._research_used = 0
         self.searched: list[dict[str, object]] = []
+
+    def child(self) -> Ledger:
+        """근거는 독립적으로 모으고 다시 검색 한도는 턴 안에서 공유한다."""
+        ledger = Ledger()
+        ledger._parent = self
+        return ledger
+
+    def absorb(self, child: Ledger) -> LedgerMap:
+        """완료한 자식 장부를 기존 번호 순서로 옮긴다."""
+        chunks = {number: key for key, number in child._chunk_numbers.items()}
+        evidence: dict[int, int] = {}
+        for number in sorted(child._evidence):
+            entry = child._evidence[number]
+            if entry.kind == "chunk":
+                mail_id, owner_kind, part, attachment_id, blob_hash, text = chunks[number]
+                evidence[number] = self.add_chunk(
+                    mail_id,
+                    text,
+                    header=entry.header,
+                    owner_kind=owner_kind,
+                    part=part,
+                    attachment_id=attachment_id,
+                    blob_hash=blob_hash,
+                )
+            else:
+                new_number = self.next_number
+                self._evidence[new_number] = replace(
+                    entry, number=new_number, sources=tuple(evidence[n] for n in entry.sources)
+                )
+                evidence[number] = new_number
+        images = {
+            number: self.add_image(image.mail_id, image.blob_hash, image.description)
+            for number, image in sorted(child._images.items())
+        }
+        self.searched.extend(child.searched)
+        self.observe_mails(child._observed_mails)
+        return LedgerMap(evidence, images)
 
     @property
     def numbers(self) -> frozenset[int]:
@@ -263,9 +311,27 @@ class Ledger:
     def record_search(self, conditions: Mapping[str, object]) -> None:
         self.searched.append(dict(conditions))
 
+    @property
+    def research_used(self) -> int:
+        if self._parent is not None:
+            return self._parent.research_used
+        with self._research_lock:
+            return self._research_used
+
+    @research_used.setter
+    def research_used(self, used: int) -> None:
+        if self._parent is not None:
+            self._parent.research_used = used
+        else:
+            with self._research_lock:
+                self._research_used = used
+
     def use_research(self) -> bool:
         """턴 전체 2회 상한 안에서 다시 검색 횟수를 예약한다."""
-        if self.research_used >= MAX_RESEARCH:
-            return False
-        self.research_used += 1
-        return True
+        if self._parent is not None:
+            return self._parent.use_research()
+        with self._research_lock:
+            if self._research_used >= MAX_RESEARCH:
+                return False
+            self._research_used += 1
+            return True

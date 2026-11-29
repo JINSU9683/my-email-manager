@@ -6,13 +6,16 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, replace
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
+from contextvars import ContextVar, copy_context
+from dataclasses import asdict, dataclass, replace
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
-from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.ledger import Ledger, LedgerMap
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.period import PERIOD_HELP, PeriodError, resolve_period
 from mailmgr.features.qa.domain.person_filter import parse_person
@@ -35,6 +38,7 @@ from mailmgr.features.qa.ports import (
     MailGroup,
     MailQuery,
     MailRow,
+    QaReadPort,
     RelatedThread,
     ThreadStatus,
 )
@@ -52,6 +56,9 @@ from mailmgr.features.qa.thread_view import (
 )
 
 GROUP_ROWS = 30
+SUBAGENT_TOOLS = frozenset({"semantic_search", "explore"})
+MAX_PARALLEL = 3
+batch_call_id: ContextVar[str | None] = ContextVar("qa_batch_call_id", default=None)
 SHOW_ITEMS = 10
 # list_mails 한 번에 보이는 최대 통 수. 짧은 줄 20개가 요약 없이 결과 한도에 든다.
 LIST_LIMIT = 20
@@ -502,6 +509,59 @@ def _thread_mail_heading(row: MailRow, number: int, *, last: bool) -> str:
     return ("마지막 " if last else "") + f"[{number}] " + mail_line(row_header(row), row.thread_id)
 
 
+@dataclass(frozen=True)
+class CallOutcome:
+    text: str
+    search_summary: str | None
+    status: Literal["done", "failed"]
+    started: float
+    ended: float
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    call: ToolCall
+    args: dict[str, Any]
+    conditions: dict[str, object]
+    dates: dict[str, str]
+    normalized: dict[str, Any]
+    key: tuple[str, str] | None
+
+
+@dataclass(frozen=True)
+class _SubagentRun:
+    ledger: Ledger
+    result: EvidenceResult | None
+    started: float
+    ended: float
+    failure: str = ""
+
+
+@dataclass
+class _BatchCall:
+    call: ToolCall
+    prepared: _Prepared | None = None
+    outcome: CallOutcome | None = None
+    duplicate: int | None = None
+    step: dict[str, object] | None = None
+    numbers: tuple[int, ...] = ()
+
+
+def _renumber(result: EvidenceResult, numbers: LedgerMap) -> EvidenceResult:
+    trace = result.trace
+    if trace is not None and "reported" in trace:
+        trace = {
+            **trace,
+            "reported": [{**entry, "n": numbers.evidence[entry["n"]]} for entry in trace["reported"]],
+        }
+    return replace(
+        result,
+        evidence=tuple(numbers.evidence[n] for n in result.evidence),
+        images=tuple(numbers.images[n] for n in result.images),
+        trace=trace,
+    )
+
+
 class Executor:
     def __init__(
         self,
@@ -511,9 +571,11 @@ class Executor:
         check_cancel: Callable[[], None],
         *,
         evidence_mode: EvidenceMode = "grader",
+        parallel: bool = False,
     ) -> None:
         self.deps, self.ledger, self.budget, self.check_cancel = deps, ledger, budget, check_cancel
         self.evidence_mode = evidence_mode
+        self.parallel = parallel
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
         self.specs = DIRECT_TOOLS if evidence_mode == "direct" else MAIN_TOOLS
@@ -527,11 +589,13 @@ class Executor:
     def _fits(self, text: str) -> bool:
         return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
 
-    def _mail_of(self, ref: Ref) -> int | None:
+    def _mail_of(self, ref: Ref, *, read: QaReadPort | None = None) -> int | None:
         """메일 번호는 그대로, 스레드 번호는 그 스레드의 가장 최근 대상 메일."""
         if ref.kind == "mail":
             return ref.id
-        rows = self.deps.read.list_mails(MailQuery(thread_ids=(ref.id,)), limit=1)
+        rows = (read if read is not None else self.deps.read).list_mails(
+            MailQuery(thread_ids=(ref.id,)), limit=1
+        )
         return rows[0].mail_id if rows else None
 
     def _thread_status(self, mail_id: int, view: str, conditions: dict[str, object]) -> str:
@@ -832,10 +896,7 @@ class Executor:
             count -= 1
         return bounded(render(count, 0))
 
-    def execute(self, call: ToolCall, *, forced: bool = False) -> str:
-        self.check_cancel()
-        self.search_summary = None
-        started = self.budget.elapsed
+    def _prepare(self, call: ToolCall) -> _Prepared | str:
         try:
             call = canonical_refs(call)
             spec = validate_call(call, self.specs)
@@ -858,11 +919,9 @@ class Executor:
                 end = end or today.isoformat()
             dates = {key: value for key, value in (("date_from", start), ("date_to", end)) if value}
             args = {key: value for key, value in args.items() if key != "period"} | dates
-        direct_search = call.name == "semantic_search" and self.evidence_mode == "direct"
-        mode_record = {"mode": self.evidence_mode} if call.name == "semantic_search" else {}
-        extra_record: dict[str, object] = {}
         conditions: dict[str, object] = {**call.args, **dates}
         key = None
+        normalized: dict[str, Any] = {}
         if call.name not in {"plan", "submit_answer"}:
             defaults = {
                 name: prop["default"]
@@ -871,43 +930,106 @@ class Executor:
             }
             normalized = args if call.name == MAIN_SH.name else _normalize_condition(defaults | args)
             key = (call.name, json.dumps(normalized, ensure_ascii=False, sort_keys=True))
-            previous = self._previous_calls.get(key)
-            if previous is not None:
-                self.steps.append(
-                    dict(
-                        tool=call.name,
-                        conditions=normalized,
-                        repeated=True,
-                        seconds=0,
-                        **mode_record,
-                        **({"numbers": []} if direct_search else {}),
-                    )
-                )
-                text = _repeat_result(previous)
-                if call.name == MAIN_SH.name and args["command"] in self._shell.zero_commands:
-                    text += f"\n{REPEATED_ZERO_HITS}"
-                return f"{text}\n{NO_NEW_CHUNKS}" if direct_search else text
-        first_number = len(self.ledger.numbers) + 1
-        search_numbers: tuple[int, ...] | None = None
+        return _Prepared(call, args, conditions, dates, normalized, key)
+
+    def _mode_record(self, name: str) -> dict[str, str]:
+        return {"mode": self.evidence_mode} if name == "semantic_search" else {}
+
+    def _repeat(self, prepared: _Prepared, numbers: Sequence[int], *, same_response: bool = False) -> str:
+        name = prepared.call.name
+        direct_search = name == "semantic_search" and self.evidence_mode == "direct"
+        self.steps.append(
+            dict(
+                tool=name,
+                conditions=prepared.normalized,
+                repeated=True,
+                seconds=0,
+                **self._mode_record(name),
+                **({"numbers": []} if direct_search else {}),
+            )
+        )
+        text = _repeat_result(numbers)
+        if same_response:
+            text = bounded(
+                "같은 응답의 앞 호출과 같은 조건입니다. 그 결과의 근거 번호를 쓰세요.\n"
+                + text.removeprefix(DATA_BANNER + "\n")
+            )
+        if name == MAIN_SH.name and prepared.args["command"] in self._shell.zero_commands:
+            text += f"\n{REPEATED_ZERO_HITS}"
+        return f"{text}\n{NO_NEW_CHUNKS}" if direct_search else text
+
+    def _subagent(self, prepared: _Prepared, ledger: Ledger) -> EvidenceResult:
+        scope = self.deps.subagent_scope if ledger is not self.ledger else None
+        with scope() if scope is not None else nullcontext(self.deps) as deps:
+            shared: dict[str, Any] = dict(
+                deps=deps, ledger=ledger, budget=self.budget, check_cancel=self.check_cancel
+            )
+            args = prepared.args
+            if prepared.call.name == "semantic_search":
+                return semantic_search(**args, **shared, evidence_mode=self.evidence_mode)
+            if "mail_ids" in args:
+                starts = [self._mail_of(parse_ref(v), read=deps.read) for v in args["mail_ids"]]
+                args = {**args, "mail_ids": [m for m in dict.fromkeys(starts) if m is not None]}
+            return explore(**args, **shared)
+
+    def _finish(
+        self,
+        prepared: _Prepared,
+        result: EvidenceResult,
+        first_number: int,
+        started: float,
+        *,
+        forced: bool = False,
+        ended: float | None = None,
+    ) -> str:
+        name = prepared.call.name
+        direct_search = name == "semantic_search" and self.evidence_mode == "direct"
+        text = self._evidence(result, first_new_chunk=first_number if direct_search else None)
+        extra_record: dict[str, object] = {}
+        if direct_search:
+            self.search_summary = self._search_summary(result.evidence, first_number)
+        if name == "explore" and result.trace is not None:
+            extra_record["explore"] = dict(result.trace)
+        if ended is None:
+            self.check_cancel()
+        else:
+            extra_record.update(parallel=True, started_s=round(started, 3), ended_s=round(ended, 3))
+        self._record(
+            prepared,
+            prepared.conditions,
+            first_number,
+            started,
+            numbers=result.evidence if direct_search else None,
+            extra_record=extra_record,
+            forced=forced,
+            ended=ended,
+        )
+        return text
+
+    def execute(self, call: ToolCall, *, forced: bool = False) -> str:
+        self.check_cancel()
+        self.search_summary = None
+        started = self.budget.elapsed
+        prepared = self._prepare(call)
+        if isinstance(prepared, str):
+            return prepared
+        if prepared.key is not None and (previous := self._previous_calls.get(prepared.key)) is not None:
+            return self._repeat(prepared, previous)
+        first_number = self.ledger.next_number
+        if prepared.call.name in SUBAGENT_TOOLS:
+            result = self._subagent(prepared, self.ledger)
+            return self._finish(prepared, result, first_number, started, forced=forced)
+        return self._execute_main(prepared, first_number, started, forced=forced)
+
+    def _execute_main(self, prepared: _Prepared, first_number: int, started: float, *, forced: bool) -> str:
+        call, args, conditions = prepared.call, prepared.args, prepared.conditions
+        extra_record: dict[str, object] = {}
         shell_numbers: tuple[int, ...] | None = None
         shared: dict[str, Any] = dict(
             deps=self.deps, ledger=self.ledger, budget=self.budget, check_cancel=self.check_cancel
         )
-        if call.name == "semantic_search":
-            searched = semantic_search(**args, **shared, evidence_mode=self.evidence_mode)
-            text = self._evidence(searched, first_new_chunk=first_number if direct_search else None)
-            if direct_search:
-                search_numbers = searched.evidence
-                self.search_summary = self._search_summary(search_numbers, first_number)
-        elif call.name == "recall":
+        if call.name == "recall":
             text = self._recall(args["numbers"])
-        elif call.name == "explore":
-            starts = [self._mail_of(parse_ref(v)) for v in args.get("mail_ids", ())]
-            hints = [m for m in dict.fromkeys(starts) if m is not None]
-            explored = explore(**{**args, "mail_ids": hints} if "mail_ids" in args else args, **shared)
-            if explored.trace is not None:
-                extra_record["explore"] = dict(explored.trace)
-            text = self._evidence(explored)
         elif call.name == "list_unreplied":
             result = unreplied(**args, **shared)
             self.notices.extend(result.notices)
@@ -1013,28 +1135,174 @@ class Executor:
         else:
             text = bounded("submit_answer는 단독으로 호출하세요")
         self.check_cancel()
-        evidence_count = len(self.ledger.numbers)
-        if key is not None:
-            self._previous_calls[key] = (
-                search_numbers
-                if search_numbers is not None
-                else shell_numbers
-                if shell_numbers is not None
-                else range(first_number, evidence_count + 1)
+        self._record(
+            prepared,
+            conditions,
+            first_number,
+            started,
+            numbers=shell_numbers,
+            extra_record=extra_record,
+            forced=forced,
+        )
+        return text
+
+    def _record(
+        self,
+        prepared: _Prepared,
+        conditions: dict[str, object],
+        first_number: int,
+        started: float,
+        *,
+        numbers: Sequence[int] | None,
+        extra_record: dict[str, object],
+        forced: bool,
+        ended: float | None = None,
+    ) -> None:
+        call = prepared.call
+        evidence_count = self.ledger.next_number - 1
+        if prepared.key is not None:
+            self._previous_calls[prepared.key] = (
+                numbers if numbers is not None else range(first_number, evidence_count + 1)
             )
+        end = self.budget.elapsed if ended is None else ended
         self.steps.append(
             dict(
                 tool=call.name,
                 # 도구가 조건을 새로 만들어도 모델이 넣은 period 표현은 함께 남긴다.
-                conditions={**conditions, "period": call.args["period"]} if dates else conditions,
-                seconds=round(self.budget.elapsed - started, 3),
+                conditions={**conditions, "period": call.args["period"]} if prepared.dates else conditions,
+                seconds=round(end - started, 3),
                 evidence_count=evidence_count,
                 # 이 호출이 새로 등록한 근거 번호 범위(진단용, 답에 쓰지 않음). 없으면 빈 목록.
                 numbers=[first_number, evidence_count] if first_number <= evidence_count else [],
                 research_count=self.ledger.research_used,
-                **mode_record,
+                **self._mode_record(call.name),
                 **extra_record,
                 **({"forced": True} if forced else {}),
             )
         )
-        return text
+
+    def _failure_text(self, error: Exception) -> str:
+        if isinstance(error, TimeoutError) and self.budget.time_left() <= 0:
+            return bounded("실행 시간 한도에 도달했습니다")
+        return bounded("도구 실행에 실패했습니다")
+
+    def _run_subagent(self, prepared: _Prepared, ledger: Ledger) -> _SubagentRun:
+        started = self.budget.elapsed
+        try:
+            self.check_cancel()
+            if self.budget.time_left() <= 0:
+                raise TimeoutError("qa_budget")
+            result = self._subagent(prepared, ledger)
+            self.check_cancel()
+        except InterruptedError:
+            raise
+        except Exception as error:
+            return _SubagentRun(ledger, None, started, self.budget.elapsed, self._failure_text(error))
+        return _SubagentRun(ledger, result, started, self.budget.elapsed)
+
+    def _execute_outcome(self, call: ToolCall) -> CallOutcome:
+        started = self.budget.elapsed
+        text = self.execute(call)
+        return CallOutcome(text, self.search_summary, "done", started, self.budget.elapsed)
+
+    def _execute_batch_main(self, entry: _BatchCall) -> None:
+        offset, started = len(self.steps), self.budget.elapsed
+        token = batch_call_id.set(entry.call.id)
+        try:
+            if self.budget.time_left() <= 0:
+                raise TimeoutError("qa_budget")
+            entry.outcome = self._execute_outcome(entry.call)
+        except InterruptedError:
+            raise
+        except Exception as error:
+            entry.outcome = CallOutcome(
+                self._failure_text(error), None, "failed", started, self.budget.elapsed
+            )
+        finally:
+            batch_call_id.reset(token)
+        # 메인 장부는 즉시 갱신하고, 단계는 나중에 원래 호출 위치에 넣는다.
+        if len(self.steps) > offset:
+            entry.step = self.steps.pop()
+
+    def _batch_step(self, entry: _BatchCall, outcome: CallOutcome) -> dict[str, object]:
+        prepared = entry.prepared
+        return dict(
+            tool=entry.call.name,
+            conditions=prepared.conditions if prepared is not None else entry.call.args,
+            seconds=round(outcome.ended - outcome.started, 3),
+            evidence_count=self.ledger.next_number - 1,
+            numbers=[],
+            research_count=self.ledger.research_used,
+            **({"invalid": True} if outcome.status == "done" else {"failed": True}),
+            **self._mode_record(entry.call.name),
+        )
+
+    def _complete_batch_call(
+        self,
+        entry: _BatchCall,
+        entries: Sequence[_BatchCall],
+        run: _SubagentRun | None,
+    ) -> CallOutcome:
+        self.search_summary = None
+        if entry.outcome is not None:
+            outcome = entry.outcome
+            self.steps.append(entry.step if entry.step is not None else self._batch_step(entry, outcome))
+            return outcome
+        prepared = entry.prepared
+        if prepared is None:
+            raise RuntimeError("missing_prepared_call")
+        if entry.duplicate is not None:
+            now = self.budget.elapsed
+            text = self._repeat(prepared, entries[entry.duplicate].numbers, same_response=True)
+            return CallOutcome(text, None, "done", now, now)
+        if run is None:
+            now = self.budget.elapsed
+            return CallOutcome(self._repeat(prepared, entry.numbers), None, "done", now, now)
+        if run.result is None:
+            outcome = CallOutcome(run.failure, None, "failed", run.started, run.ended)
+            step = self._batch_step(entry, outcome)
+            step.update(parallel=True, started_s=round(run.started, 3), ended_s=round(run.ended, 3))
+            self.steps.append(step)
+            return outcome
+        first_number = self.ledger.next_number
+        result = _renumber(run.result, self.ledger.absorb(run.ledger))
+        entry.numbers = result.evidence
+        text = self._finish(prepared, result, first_number, run.started, ended=run.ended)
+        return CallOutcome(text, self.search_summary, "done", run.started, run.ended)
+
+    def execute_batch(self, calls: Sequence[ToolCall]) -> list[CallOutcome]:
+        if not self.parallel or sum(call.name in SUBAGENT_TOOLS for call in calls) < 2:
+            return [self._execute_outcome(call) for call in calls]
+        self.check_cancel()
+        entries = [_BatchCall(call) for call in calls]
+        first_calls: dict[tuple[str, str], int] = {}
+        futures: dict[int, Future[_SubagentRun]] = {}
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL, thread_name_prefix="qa-sub") as pool:
+            for i, entry in enumerate(entries):
+                if entry.call.name not in SUBAGENT_TOOLS:
+                    continue
+                started = self.budget.elapsed
+                prepared = self._prepare(entry.call)
+                if isinstance(prepared, str):
+                    entry.outcome = CallOutcome(prepared, None, "done", started, self.budget.elapsed)
+                    continue
+                entry.prepared = prepared
+                if prepared.key is None:
+                    raise RuntimeError("missing_subagent_key")
+                first = first_calls.setdefault(prepared.key, i)
+                if first != i:
+                    entry.duplicate = first
+                elif (previous := self._previous_calls.get(prepared.key)) is not None:
+                    entry.numbers = tuple(previous)
+                else:
+                    context = copy_context()
+                    context.run(batch_call_id.set, entry.call.id)
+                    futures[i] = pool.submit(context.run, self._run_subagent, prepared, self.ledger.child())
+            for entry in entries:
+                if entry.call.name not in SUBAGENT_TOOLS:
+                    self._execute_batch_main(entry)
+            wait(futures.values())
+        # 결과를 하나라도 옮기기 전에 중지 예외를 확인한다.
+        runs = {i: future.result() for i, future in futures.items()}
+        self.check_cancel()
+        return [self._complete_batch_call(entry, entries, runs.get(i)) for i, entry in enumerate(entries)]

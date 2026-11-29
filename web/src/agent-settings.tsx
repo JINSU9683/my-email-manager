@@ -4,7 +4,8 @@ import { QaStageModels } from './qa-stage-models.tsx'
 import { Stages } from './llm-settings.tsx'
 
 type EvidenceMode = 'grader' | 'direct'
-type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
+type ParallelMode = 'auto' | 'off'
+type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode; parallel_subagents: ParallelMode }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
 type Metrics = { questions: number; citation_accuracy: number | null; unknown_rate: number | null; answer_accuracy: number | null; judged_accuracy?: number | null; judge_failed?: number; judge_backup?: number; unknown_accuracy: number | null; avg_seconds: number; max_seconds: number; avg_calls: number; max_calls: number; unsourced_units: number; research_over_two: number; failed: number }
 type Result = Metrics & { started_at: string; finished_at: string; by_type: Record<string, Metrics> }
 type Evaluation = { status: 'idle' | 'starting' | 'running' | 'done' | 'stopped' | 'failed'; done: number; total: number; result: Result | null; error: string | null }
@@ -70,18 +71,34 @@ export function AgentSettings() {
   const [calls, setCalls] = useState('8')
   const [seconds, setSeconds] = useState('90')
   const [evidenceMode, setEvidenceMode] = useState<EvidenceMode>('grader')
+  const [parallelMode, setParallelMode] = useState<ParallelMode>('off')
   const [revision, setRevision] = useState(0)
   const [usesCli, setUsesCli] = useState(false)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
   useEffect(() => {
     let cancelled = false
-    void request<Settings>('/qa/settings').then(value => { if (!cancelled) { setSettings(value); setCalls(String(value.limits.max_calls)); setSeconds(String(value.limits.time_limit_s)); setEvidenceMode(value.limits.evidence_mode) } }).catch(e => { if (!cancelled) setMessage(errorText(e)) })
+    void request<Settings>('/qa/settings').then(value => {
+      if (cancelled) return
+      setSettings(value)
+      setCalls(String(value.limits.max_calls))
+      setSeconds(String(value.limits.time_limit_s))
+      setEvidenceMode(value.limits.evidence_mode)
+      setParallelMode(value.limits.parallel_subagents)
+    }).catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }
   }, [])
   const saveLimits = async () => {
     setPending(true); setMessage('')
-    try { setSettings(await request<Settings>('/qa/settings/limits', { max_calls: calls.trim() ? Number(calls) : null, time_limit_s: seconds.trim() ? Number(seconds) : null, evidence_mode: evidenceMode }, undefined, 'PUT')); setMessage('실행 한도를 저장했습니다.') }
+    try {
+      setSettings(await request<Settings>('/qa/settings/limits', {
+        max_calls: calls.trim() ? Number(calls) : null,
+        time_limit_s: seconds.trim() ? Number(seconds) : null,
+        evidence_mode: evidenceMode,
+        parallel_subagents: parallelMode,
+      }, undefined, 'PUT'))
+      setMessage('실행 한도를 저장했습니다.')
+    }
     catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
   return <div className="agent-settings"><h2>에이전트</h2><div className="agent-settings-grid"><div className="llm-settings-column"><QaStageModels onChanged={() => setRevision(r => r + 1)} />
@@ -93,6 +110,13 @@ export function AgentSettings() {
           <option value="grader">근거 찾기 서브 에이전트</option>
           <option value="direct">메인이 직접</option>
         </select>
+      </label>
+      <label>서브 에이전트 동시 실행
+        <select disabled={!settings || pending} value={parallelMode} onChange={e => setParallelMode(e.target.value === 'off' ? 'off' : 'auto')}>
+          <option value="auto">자동(외부 모델일 때)</option>
+          <option value="off">끔</option>
+        </select>
+        <span className="muted">Ollama로 돌 때는 켜지지 않습니다</span>
       </label>
       {usesCli && <p className="muted">CLI 연결은 호출마다 프로그램을 띄워 느립니다. 시간 한도를 넉넉히 두세요</p>}
       <div className="actions"><button disabled={!settings || pending} onClick={() => void saveLimits()}>실행 한도 저장</button></div>{message && <p role="status">{message}</p>}

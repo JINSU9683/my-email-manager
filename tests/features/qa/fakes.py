@@ -2,7 +2,9 @@
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import replace
+from threading import Lock
 
 from langchain_core.messages import AIMessage
 
@@ -389,6 +391,51 @@ class FakeSearch:
 def setup(*responses, outcomes=None, **kwargs):
     read = FakeRead()
     return Deps(read, FakeSearch(read, outcomes), FakeLlm(*responses, **kwargs))
+
+
+class RoutedLlm(FakeLlm):
+    """단계와 요청 문구로 스레드마다 독립적인 응답 큐를 고른다."""
+
+    def __init__(self, routes: Mapping[str, list], fallback: list):
+        super().__init__()
+        self.routes = {key: list(responses) for key, responses in routes.items()}
+        self.fallback = list(fallback)
+        self.lock = Lock()
+
+    def call(self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None):
+        request = next(
+            (
+                line.split(": ", 1)[1]
+                for message in messages
+                for line in message.text.splitlines()
+                if line.startswith(("질문: ", "question: ", "요청: "))
+            ),
+            "",
+        )
+        with self.lock:
+            queue = self.routes.get(f"{stage}:{request}", self.routes.get(stage, self.fallback))
+            self.calls.append((stage, list(messages), tools, time_left))
+            if stage == "qa_coverage" and not (queue and isinstance(queue[0], Coverage)):
+                response = Coverage({"parts": []})
+            else:
+                assert queue, f"예상하지 않은 모델 호출: {stage} {request}"
+                response = queue.pop(0)
+        # 응답을 만들 때 대기하거나 예외가 나도 다른 요청의 큐는 잠그지 않는다.
+        return FakeLlm(response).call(
+            stage, messages, tools=tools, validate=validate, time_left=time_left, on_delta=on_delta
+        )
+
+
+class RoutedSearch(FakeSearch):
+    def __init__(self, outcomes: Mapping[str, SearchOutcome]):
+        super().__init__(FakeRead(), ())
+        self.routes = dict(outcomes)
+        self.lock = Lock()
+
+    def search(self, query, **kwargs):
+        with self.lock:
+            self.calls.append((query, kwargs))
+        return self.routes[query]
 
 
 def candidates(read, count):

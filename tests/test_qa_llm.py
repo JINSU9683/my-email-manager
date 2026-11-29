@@ -14,13 +14,17 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from core.test_llm_context import Limited
 from core.test_llm_rate_limit import Clock, TooMany
+from features.qa.conftest import add_mail
 from features.qa.fakes import setup
+from mailmgr.app import qa as qa_assembly
 from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.qa import build_runner, is_local_qa_endpoint
 from mailmgr.app.qa_llm import QaLlm
-from mailmgr.core.config import default_config_store
+from mailmgr.app.qa_search import QaSearch
+from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm import (
+    EndpointKind,
     LlmGateway,
     MemoryCredentialStore,
     load_endpoint,
@@ -34,8 +38,9 @@ from mailmgr.features.qa import runner as runner_module
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.ports import Candidate, SearchOutcome, TokenUsage
 from mailmgr.features.qa.runner import QaRunner
+from mailmgr.features.qa.settings import Limits, save_limits
 
 
 class Chat(BaseChatModel):
@@ -341,6 +346,111 @@ def test_nvidia_loopback_proxy_is_not_local_ollama():
     proxy = replace(ollama, name="nvidia", base_url="http://127.0.0.1:8767/v1")
     assert _is_local_ollama(ollama) and is_local_qa_endpoint(ollama)
     assert not _is_local_ollama(proxy) and not is_local_qa_endpoint(proxy)
+
+
+QA_SUBAGENT_STAGES = ("qa_main", "qa_semantic_search", "qa_explore")
+
+
+def test_subagents_external_only_when_no_ollama(tmp_path):
+    config = ConfigStore(tmp_path)
+    ollama = load_endpoint(config, "ollama")
+    nvidia = replace(ollama, name="nvidia", base_url="https://integrate.api.nvidia.com/v1")
+    proxy = replace(ollama, name="proxy", base_url="http://127.0.0.1:8080/v1")
+    cli = replace(ollama, name="claude_cli", kind=EndpointKind.CLAUDE_CLI, base_url="claude")
+    for endpoint in (nvidia, proxy, cli):
+        save_endpoint(config, endpoint)
+    for stage in QA_SUBAGENT_STAGES:
+        save_stage(config, replace(load_stage(config, stage), endpoint=nvidia.name))
+    assert qa_assembly.subagents_external(config)
+    explore = load_stage(config, "qa_explore")
+    for name, external in (("ollama", False), ("proxy", True), ("claude_cli", True)):
+        save_stage(config, replace(explore, endpoint=name))
+        assert qa_assembly.subagents_external(config) is external
+    config.set("llm.stages.qa_explore.endpoint", "absent")
+    assert not qa_assembly.subagents_external(config)
+
+
+def test_external_parallel_worker_ports_and_token_count(tmp_path, monkeypatch):
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    config = store.config
+    endpoint = replace(load_endpoint(config, "ollama"), name="qa-proxy", base_url="http://127.0.0.1:8080/v1")
+    save_endpoint(config, endpoint)
+    for stage in QA_SUBAGENT_STAGES:
+        save_stage(config, replace(load_stage(config, stage), endpoint=endpoint.name, tool_mode="native"))
+    save_limits(config, Limits(parallel_subagents="auto"))
+    queries = {"납품": (1, "납품일은 다음 주입니다."), "단가": (2, "단가는 5만 원입니다.")}
+    with store.batch() as conn:
+        for mid, text in queries.values():
+            add_mail(conn, mid, body=text)
+
+    ready = threading.Barrier(2, timeout=5)
+    connections = set()
+    owners = set()
+    access = threading.Lock()
+
+    def search(self, query, **_):
+        mid, text = queries[query]
+        row = self.read.rows([mid])[0]
+        with access:
+            connections.add(id(self.conn))
+            owners.add(threading.get_ident())
+        ready.wait()
+        return SearchOutcome((Candidate(row, "mail", "mail_body", None, None, text),), False)
+
+    monkeypatch.setattr(QaSearch, "search", search)
+    main = [
+        AIMessage(
+            "",
+            tool_calls=[
+                dict(id=f"m{n}", name="semantic_search", args={"query": query})
+                for n, query in enumerate(queries)
+            ],
+        ),
+        AIMessage(
+            "", tool_calls=[dict(id="s", name="submit_answer", args=dict(answer="", not_found=["범위"]))]
+        ),
+    ]
+
+    class AgentChat(Chat):
+        stage: str
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *_args, **_kwargs):
+            if self.stage == "qa_main":
+                answer = main.pop(0)
+            elif self.stage == "qa_semantic_search":
+                query = next(query for query in queries if f"질문: {query}" in messages[-1].text)
+                answer = AIMessage(json.dumps({"quotes": [{"source": 1, "quote": queries[query][1]}]}))
+            else:
+                answer = AIMessage('{"parts":[]}')
+            answer.usage_metadata = dict(input_tokens=3, output_tokens=2, total_tokens=5)
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        tmp_path / "logs",
+        chat_factory=lambda _ep, stage, _key: AgentChat(stage=stage.stage, callback=None),
+        config=config,
+    )
+    monkeypatch.setattr(qa_assembly, "LlmGateway", lambda *args, **kwargs: gateway)
+    runtime = SimpleNamespace(config=config, service=lambda conn: object(), lease=None)
+    runner = build_runner(Settings(data_dir=store.data_dir, config_dir=config.config_dir), runtime)
+    try:
+        result = runner.run_once("납품일과 단가는?")
+        assert len(connections) == len(owners) == 2
+        assert threading.get_ident() not in owners
+        assert result.ledger.numbers == {1, 2}
+        assert all(step.get("parallel") for step in result.process["steps"][:2])
+        counts = store.writer.execute(
+            "SELECT count(*), sum(input_tokens), sum(output_tokens) FROM ai_run"
+        ).fetchone()
+        assert tuple(counts) == (result.llm_calls, result.tokens.input, result.tokens.output)
+        assert result.tokens == TokenUsage(result.llm_calls * 3, 0, result.llm_calls * 2)
+    finally:
+        runner.close()
+        store.close()
 
 
 def test_connection_timeout_without_turn_limit_stays_unavailable(tmp_path):
