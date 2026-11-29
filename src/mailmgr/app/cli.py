@@ -1025,6 +1025,9 @@ def _qa_bench(args: argparse.Namespace) -> int:
                 except ValueError as exc:
                     print(exc, file=sys.stderr)
                     return 1
+                dropped_variants = sum(replay.dropped_variants for replay in replayed.values())
+                dropped_people = sum(replay.dropped_people for replay in replayed.values())
+                print(f"옛 조건 variants {dropped_variants}건·people {dropped_people}건은 버렸습니다")
             runtime = SearchRuntime(settings)
             runtime_cleanup = cleanup.enter_context(ExitStack())
             runtime_cleanup.callback(runtime.close)
