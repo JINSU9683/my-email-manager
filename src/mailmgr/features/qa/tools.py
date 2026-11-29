@@ -178,9 +178,20 @@ MAIN_TOOLS = (
     ),
     _spec(
         "explore",
-        "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. "
-        "mail_ids(0~5개, mail:번호 또는 thread:번호)는 출발점 힌트이며 찾는 범위는 전체 자료다",
-        {"task": _STRING, "mail_ids": {"type": "array", "items": _REF, "maxItems": 5}},
+        "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. 찾는 범위는 전체 자료다",
+        {
+            "task": {
+                **_STRING,
+                "description": "찾거나 확인할 내용. 찾는 값과 대상(차종·문서명·사람·기관)을 함께 적는다",
+            },
+            "start_from": {
+                "type": "array",
+                "items": _REF,
+                "maxItems": 5,
+                "description": "출발점 메일 0~5개. mail:번호 또는 thread:번호(그 스레드의 마지막 메일). "
+                "힌트일 뿐 이 메일 밖에서도 찾는다",
+            },
+        },
         "task",
     ),
     _spec(
@@ -200,14 +211,6 @@ MAIN_TOOLS = (
                 "maxItems": 5,
                 "items": {"type": "string", "minLength": 1, "maxLength": 100},
                 "description": "제목에 든 낱말(대소문자 무시). 여러 개면 하나라도 든 메일",
-            },
-            "mail_ids": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 50,
-                "items": _REF,
-                "description": "목록 줄의 mail:번호 또는 thread:번호(그 스레드의 메일 전부). "
-                "이 메일들 안에서만 고른다",
             },
             "show": {
                 "type": "array",
@@ -371,7 +374,7 @@ def _validate(value: Any, schema: dict[str, Any]) -> None:
 
 
 # 메일·스레드 번호를 받는 인자. 숫자·`#번호`도 받아 `mail:번호`로 고친 뒤 검사한다(예전 꼴 대비).
-REF_ARGS = {"list_mails": "mail_ids", "explore": "mail_ids", "thread_status": "id", "ask_image": "mail_id"}
+REF_ARGS = {"explore": "start_from", "thread_status": "id", "ask_image": "mail_id"}
 
 
 def canonical_refs(call: ToolCall) -> ToolCall:
@@ -508,12 +511,6 @@ def _thread_heading(thread: RelatedThread, number: int) -> str:
         f" | 기간 {period(thread.first_date, thread.last.date)}"
         f" | {thread.count}통 | 마지막 [{number}]"
     )
-
-
-def _ids(values: Iterable[str], kind: str) -> tuple[int, ...]:
-    """`mail:N`·`thread:N` 목록에서 한 종류의 번호만(순서 유지, 중복 제거)."""
-    refs = (parse_ref(v) for v in values)
-    return tuple(dict.fromkeys(r.id for r in refs if r.kind == kind))
 
 
 def _scope(query: MailQuery) -> str:
@@ -987,9 +984,12 @@ class Executor:
             args = prepared.args
             if prepared.call.name == "semantic_search":
                 return semantic_search(**args, **shared, evidence_mode=self.evidence_mode)
-            if "mail_ids" in args:
-                starts = [self._mail_of(parse_ref(v), read=deps.read) for v in args["mail_ids"]]
-                args = {**args, "mail_ids": [m for m in dict.fromkeys(starts) if m is not None]}
+            # 모델에 보이는 start_from(mail:·thread: 번호)을 explore()의 시작 메일 번호로 푼다.
+            if "start_from" in args:
+                starts = [self._mail_of(parse_ref(v), read=deps.read) for v in args["start_from"]]
+                return explore(
+                    task=args["task"], mail_ids=[m for m in dict.fromkeys(starts) if m is not None], **shared
+                )
             return explore(**args, **shared)
 
     def _finish(
@@ -1114,11 +1114,10 @@ class Executor:
                 has_attachment=args.get("has_attachment"),
                 domains=tuple(args.get("domains", ())),
                 subject=tuple(args.get("subject", ())),
-                mail_ids=_ids(args.get("mail_ids", ()), "mail"),
-                thread_ids=_ids(args.get("mail_ids", ()), "thread"),
             )
             query_conditions = asdict(query)
             query_conditions.pop("cc")  # 참조만 보는 조건은 도구에 없다(2026-11-28 사용자 결정).
+            # 메일·스레드 번호 범위는 도구 인자에서 뺐다(2026-11-29 사용자 결정). 빈 칸은 남기지 않는다.
             for name in ("domains", "subject", "mail_ids", "thread_ids"):
                 if values := query_conditions.pop(name):
                     query_conditions[name] = list(values)

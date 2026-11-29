@@ -66,13 +66,13 @@ def test_main_tools_offer_list_mails_without_count_mails_folders_or_state():
     assert {"folders", "state"}.isdisjoint(list_mails.parameters["properties"])
 
 
-def test_list_mails_passes_subject_and_mail_ids_to_the_query():
+def test_list_mails_passes_subject_to_the_query():
     deps = setup()
     Executor(deps, Ledger(), Budget(), lambda: None).execute(
-        tool("list_mails", subject=["FW", "반송"], mail_ids=[3, 1], recipient="kim@a.example")
+        tool("list_mails", subject=["FW", "반송"], recipient="kim@a.example")
     )
     query = deps.read.queries[-1]
-    assert (query.subject, query.mail_ids) == (("FW", "반송"), (3, 1))
+    assert (query.subject, query.mail_ids, query.thread_ids) == (("FW", "반송"), (), ())
     assert query.recipient == "kim@a.example"
 
 
@@ -150,6 +150,23 @@ def test_open_ended_period_shows_only_the_given_side():
     text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", period="2026-09-01~"))
     assert (deps.read.queries[-1].date_from, deps.read.queries[-1].date_to) == ("2026-09-01", None)
     assert "기간 2026-09-01~," in text
+
+
+def test_explore_spec_args():
+    spec = next(t for t in MAIN_TOOLS if t.name == "explore")
+    properties = spec.parameters["properties"]
+    # 스레드 번호도 받으므로 mail_ids가 아니라 start_from이다(2026-11-29 사용자 결정).
+    assert set(properties) == {"task", "start_from"}
+    assert spec.parameters["required"] == ["task"]
+    assert spec.description == "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. 찾는 범위는 전체 자료다"
+    assert properties["task"]["description"] == (
+        "찾거나 확인할 내용. 찾는 값과 대상(차종·문서명·사람·기관)을 함께 적는다"
+    )
+    assert properties["start_from"]["maxItems"] == 5
+    assert properties["start_from"]["description"] == (
+        "출발점 메일 0~5개. mail:번호 또는 thread:번호(그 스레드의 마지막 메일). "
+        "힌트일 뿐 이 메일 밖에서도 찾는다"
+    )
 
 
 def test_semantic_search_spec_args():
@@ -915,8 +932,9 @@ def test_thread_without_card_shows_compact_overview():
         ("semantic_search", {"query": "x", "date_to": "2026-09-01"}),
         ("count_mails", {}),
         ("explore", {"task": "x", "mail_id": 1}),
-        ("explore", {"task": "x", "mail_ids": [True]}),
-        ("explore", {"task": "x", "mail_ids": [1, 2, 3, 4, 5, 6]}),
+        ("explore", {"task": "x", "start_from": [True]}),
+        ("explore", {"task": "x", "mail_ids": ["mail:1"]}),
+        ("explore", {"task": "x", "start_from": [1, 2, 3, 4, 5, 6]}),
         ("list_mails", {"order": "bad"}),
         ("find_attachment", {"name": ""}),
         ("find_attachment", {"name": "x", "order": "bad"}),
@@ -931,7 +949,7 @@ def test_invalid_arguments_never_reach_ports(name, args):
     assert not ledger.numbers and not deps.search.calls
 
 
-@pytest.mark.parametrize("args", [{}, {"mail_ids": []}])
+@pytest.mark.parametrize("args", [{}, {"start_from": []}])
 def test_explore_accepts_no_start_mail(args):
     deps = setup(tool("report", quotes=[], note=""))
     Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("explore", task="찾기", **args))
@@ -1326,6 +1344,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-28 사람 인자 설명에 완전한 주소 정확 일치를 적었다.
     # 2026-11-28 메일 번호 인자가 mail:번호·thread:번호를 받는다(thread_status 인자 이름 id).
     # 2026-11-29 semantic_search 사람 조건·첨부 기본값·설명을 바꾸고 variants를 없앴다.
+    # 2026-11-29 explore 인자에 설명을 넣고 mail_ids를 start_from으로 바꿨다.
+    # 2026-11-29 list_mails의 mail_ids를 없앴다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1333,27 +1353,19 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "89394c3a40b761b1c97c1a02ade125fda642ab6bd35781e104b62fbdd35cb6b8",
-        "c3d1f24b59a72c7c0e4250bd119eb9f2e2bcc1ad6619457b0a2efb186071cc91",
+        "1946c625740e4e0aa450ee0c61331851f6cae029b7d62ddf56c4ead0ad51d907",
+        "16f404144fa119eeccbbba761f413edec6e4a221d5c979571eece5ec67babd68",
     ]
 
 
-def test_list_mails_takes_mail_and_thread_refs():
+@pytest.mark.parametrize("value", [["mail:3"], ["thread:7"]])
+def test_list_mails_no_longer_takes_mail_ids(value):
+    # 2026-11-29 사용자 결정: 끔 측정 3회 55번 중 3번만 쓰였고 sh로 메일 머리글을 볼 수 있어 뺐다.
+    assert "mail_ids" not in next(t for t in MAIN_TOOLS if t.name == "list_mails").parameters["properties"]
     deps = setup()
     ledger = Ledger()
-    Executor(deps, ledger, Budget(), lambda: None).execute(
-        tool("list_mails", mail_ids=["mail:3", "thread:7", 1, "#2"])
-    )
-    query = deps.read.queries[-1]
-    assert (query.mail_ids, query.thread_ids) == ((3, 1, 2), (7,))
-    assert ledger.searched[-1]["mail_ids"] == [3, 1, 2] and ledger.searched[-1]["thread_ids"] == [7]
-
-
-@pytest.mark.parametrize("value", [["EG250A"], ["mail:0"], ["person:3"]])
-def test_list_mails_rejects_other_ids(value):
-    deps = setup()
-    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_mails", mail_ids=value))
-    assert "올바르지" in text and not getattr(deps.read, "queries", [])
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", mail_ids=value))
+    assert "올바르지" in text and not getattr(deps.read, "queries", []) and not ledger.numbers
 
 
 def test_ask_image_needs_a_mail_ref():
@@ -1377,7 +1389,7 @@ def test_explore_thread_hint_starts_from_the_latest_mail(monkeypatch):
 
     monkeypatch.setattr(tools_module, "explore", spy)
     Executor(deps, Ledger(), Budget(), lambda: None).execute(
-        tool("explore", task="읽기", mail_ids=["thread:1"])
+        tool("explore", task="읽기", start_from=["thread:1"])
     )
     # 스레드 번호는 그 스레드의 가장 최근 대상 메일을 출발점으로 준다.
     assert deps.read.queries[-1].thread_ids == (1,)

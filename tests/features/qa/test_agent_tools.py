@@ -215,7 +215,7 @@ def test_explore_step_keeps_explore_trace():
         tool("report", quotes=[{"source": 2, "quote": BODY}], note=""),
     )
     step = executor(deps)
-    step.execute(tool("explore", task="납품일", mail_ids=[1]))
+    step.execute(tool("explore", task="납품일", start_from=[1]))
     trace = step.steps[-1]["explore"]
     assert trace["end"] == "report" and trace["tools"][0]["tool"] == "sh"
     assert trace["tools"][0]["args"]["commands"] == ["cat"]

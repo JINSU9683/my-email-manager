@@ -112,7 +112,7 @@ def test_version_text_registered_as_query_evidence_and_citable(name):
     call = (
         tool(name, query="검토")
         if name == "semantic_search"
-        else tool("explore", task="판 확인", mail_ids=[1])
+        else tool("explore", task="판 확인", start_from=[1])
     )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     queries = [ledger.get(n) for n in ledger.numbers if ledger.get(n).kind == "query"]
@@ -186,7 +186,7 @@ def test_hidden_latest_version_never_leaks_through_version_notes(name):
     call = (
         tool(name, query="검토")
         if name == "semantic_search"
-        else tool("explore", task="판 확인", mail_ids=[1])
+        else tool("explore", task="판 확인", start_from=[1])
     )
     text = Executor(deps, ledger, Budget(), lambda: None).execute(call)
     assert "판 1/3" in text
