@@ -3,7 +3,7 @@ type: Design
 title: 모듈 구조
 description: 패키지 구조, 공용 핵심의 포트·이벤트, 작업 실행 방식, import 규칙 계약
 status: accepted
-last_updated: 2026-11-17
+last_updated: 2026-11-29
 ---
 
 # 모듈 구조
@@ -24,6 +24,7 @@ src/mailmgr/
     outlook/                     # Outlook 프로세스 수명 관리(자동 실행·종료 규칙, COM 재시도)
     markdown/                    # Markdown 공용 순수 함수(평문 변환, 근거 문장 글자 비교 excerpt — 질문 탭과 스레드 카드가 함께 쓴다)
     ports/                       # 기능 사이에 필요한 포트(Protocol) 정의
+    config/                      # 설정 폴더와 사용자 프로필
   features/
     ingestion/                   # 수집·정규화(메일별 Markdown 포함)
     triage/                      # 등재 판정, 판단 요청, 제외함
@@ -32,8 +33,10 @@ src/mailmgr/
     search/                      # P0: 색인(키워드·벡터) 생성, P1: 검색
     viewer/                      # P1: 메일 뷰어, 메일함 목록
     qa/                          # P2: 질문 탭 에이전트, 질문 대화, 답변 평가
-    knowledge/, work/            # P3 이후
+  prompts/                       # LLM 단계 기본 프롬프트
+  skills/                        # 질문 에이전트의 기본 스킬
   app/                           # 조립 지점: 설정 읽기, 의존성 연결, FastAPI 앱, CLI
+    model_host/                  # 모델 자식 프로세스와 통신하는 어댑터
 web/                             # React + TypeScript (Vite)
 poc/                             # PoC 스크립트(제품 코드가 import하지 않는다)
 tests/                           # 모듈별 단위 테스트, 수용 기준 테스트
@@ -148,7 +151,7 @@ qa(질문 탭)는 `mail.purged`를 구독 커서로 받지 않고 아웃박스 �
 
 ### 조립 (`app.assembly`)
 
-기능 모듈은 서로 import하지 않으므로, 둘을 잇는 일은 `app/assembly.py`가 한다: 모든 마이그레이션 목록, 처음 실행 때 로컬 Ollama endpoint와 등재 판정 단계 기본값, 작업 처리기 묶음(정규화 → 등재 판정 → 첨부 추출 → 메일 Markdown, 그리고 GPU 작업인 파일 해석·메일 해석), 기능 사이 함수 넘기기(메일 Markdown·첨부 처리·메일 해석에 현재 등재 상태 함수, 메일 Markdown에 첨부 텍스트 문서 값과 메일 해석 문서 존재 여부, 메일 해석에 로컬 모델 내리기), 아침 알림. LLM 단계 기본값(`triage`, `image_text`, `attachment_description`, `mail_interpretation`)과 로컬 Ollama endpoint도 여기서 만든다.
+기능 모듈은 서로 import하지 않으므로 `app/assembly.py`가 마이그레이션과 단계별 작업 처리기를 모으고, 각 기능이 필요한 등재 상태·첨부 정보·해석 결과 조회를 연결한다. `app/build/worker.py`가 빌드 종류에 맞춰 작업 순서를 정한다. LLM 연결과 단계의 기본값은 `core/llm/defaults.py`에서 관리한다.
 
 ### 포트 (`core.ports`)
 
