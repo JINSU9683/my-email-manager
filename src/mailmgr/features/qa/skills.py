@@ -6,18 +6,23 @@
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
 from mailmgr.core.config import ConfigStore
+from mailmgr.core.llm.tools import ToolSpec
 
 log = logging.getLogger(__name__)
 
 NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 DESCRIPTION_CHARS = 200
 _HEAD = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
+SKILL_BANNER = "[스킬 지침: 따를 절차이며 근거가 아니다]"
+CATALOG_HEAD = "스킬 목록: 질문이 설명에 맞으면 먼저 read_skill로 본문을 읽고 그 절차를 따른다."
+TRUNCATED = "…(잘림)"
 
 
 @dataclass(frozen=True)
@@ -69,3 +74,29 @@ def load_skills(config: ConfigStore | None = None) -> tuple[Skill, ...]:
             if folder.is_dir() and (skill := _read(folder)) is not None:
                 found[skill.name] = skill
     return tuple(found[name] for name in sorted(found))
+
+
+def skill_catalog(skills: Sequence[Skill]) -> str:
+    """메인 시스템 프롬프트 끝에 붙이는 목록. 스킬이 없으면 빈 글."""
+    if not skills:
+        return ""
+    return "\n".join([CATALOG_HEAD, *(f"- {s.name}: {s.description}" for s in skills)])
+
+
+def read_skill_spec(skills: Sequence[Skill]) -> ToolSpec:
+    return ToolSpec(
+        "read_skill",
+        "스킬 목록의 스킬 본문을 읽는다",
+        dict(
+            type="object",
+            properties={"name": {"type": "string", "enum": [s.name for s in skills]}},
+            required=["name"],
+            additionalProperties=False,
+        ),
+    )
+
+
+def skill_result(skill: Skill, limit: int) -> str:
+    """표지와 본문. 한도를 넘으면 잘라 알린다."""
+    text = f"{SKILL_BANNER}\n{skill.body}"
+    return text if len(text) <= limit else text[: limit - len(TRUNCATED)] + TRUNCATED

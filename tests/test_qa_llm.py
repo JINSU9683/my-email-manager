@@ -692,3 +692,29 @@ def test_qa_explore_accepts_128k_and_retries_with_smaller_tool_history(tmp_path)
         assert model.sent[0] > 65_536 > model.sent[1]
     finally:
         store.close()
+
+
+def test_runner_deps_carry_package_and_config_skills(tmp_path):
+    # 2026-11-29 스킬: 조립이 패키지 스킬과 설정 폴더 스킬을 Deps.skills로 넘긴다(부 에이전트 범위도 같다).
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    extra = store.config.path("skills/extra_one/SKILL.md")
+    extra.parent.mkdir(parents=True)
+    extra.write_text("---\nname: extra_one\ndescription: 시험용 스킬\n---\n본문\n", encoding="utf-8")
+
+    class Runtime:
+        config = store.config
+        lease = Lease()
+
+        def service(self, conn):
+            return object()
+
+    runner = build_runner(Settings(data_dir=store.data_dir, config_dir=store.config.config_dir), Runtime())
+    try:
+        deps = runner.deps_factory(store)
+        assert [s.name for s in deps.skills] == ["extra_one", "period_digest"]
+        assert deps.subagent_scope is not None
+        with deps.subagent_scope() as worker:
+            assert worker.skills == deps.skills
+    finally:
+        runner.close()
+        store.close()

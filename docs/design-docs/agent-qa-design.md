@@ -501,7 +501,7 @@ Claude Code의 TodoWrite에서 가져왔다. 여러 항목을 묻는 질문에�
 
 ## 스킬 (2026-11-29 사용자 결정)
 
-> 상태: 설계 승인(2026-11-29). 구현 전.
+> 상태: 스킬 읽기·목록·`read_skill` 구현(2026-11-29, `features/qa/skills.py`). `period_digest`로 `digest_period` 대체와 튜닝·비교는 [실행 계획](../exec-plans/2026-11-29-skills.md).
 
 ### 의도
 

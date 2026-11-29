@@ -12,6 +12,7 @@ from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolSpec
 from mailmgr.features.qa.domain.okf import OkfName
 from mailmgr.features.qa.domain.people import ContactRecord as ContactRecord
+from mailmgr.features.qa.skills import Skill
 
 
 @dataclass(frozen=True)
@@ -447,6 +448,8 @@ class Deps:
     """메인 안내의 "오늘". 답변 평가만 기준 시각으로 바꾼다."""
     subagent_scope: Callable[[], AbstractContextManager["Deps"]] | None = None
     """동시 실행 스레드에서 열고 닫는 작업 전용 포트."""
+    skills: tuple[Skill, ...] = ()
+    """메인이 read_skill로 읽는 스킬(2026-11-29). 없으면 도구와 목록을 붙이지 않는다."""
 
 
 @dataclass(frozen=True)

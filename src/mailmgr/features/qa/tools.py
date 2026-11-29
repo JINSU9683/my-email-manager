@@ -48,6 +48,7 @@ from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.shell_run import DATA_BANNER, REPEATED_ZERO_HITS
 from mailmgr.features.qa.shell_run import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
+from mailmgr.features.qa.skills import SKILL_BANNER, read_skill_spec, skill_result
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
     MAX_PARTICIPANTS,
@@ -587,7 +588,13 @@ class Executor:
         self.parallel = parallel
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
-        self.specs = DIRECT_TOOLS if evidence_mode == "direct" else MAIN_TOOLS
+        specs = DIRECT_TOOLS if evidence_mode == "direct" else MAIN_TOOLS
+        if deps.skills:
+            # 스킬이 있으면 read_skill을 submit_answer 바로 앞에 둔다(2026-11-29).
+            self.specs = (*specs[:-1], read_skill_spec(deps.skills), specs[-1])
+        else:
+            self.specs = specs
+        self._read_skills: set[str] = set()
         self.search_summary: str | None = None
         # 메인 그래프가 턴마다 새 실행기를 만든다.
         self._previous_calls: dict[tuple[str, str], Sequence[int]] = {}
@@ -946,6 +953,16 @@ class Executor:
     def _mode_record(self, name: str) -> dict[str, str]:
         return {"mode": self.evidence_mode} if name == "semantic_search" else {}
 
+    def _read_skill(self, name: str) -> str:
+        """스킬 본문은 지침이라 근거 장부에 넣지 않는다. 같은 턴 두 번째부터는 본문을 다시 주지 않는다."""
+        repeated = name in self._read_skills
+        self._read_skills.add(name)
+        self.steps.append(dict(tool="read_skill", conditions={"name": name}, repeated=repeated, seconds=0))
+        if repeated:
+            return f"{SKILL_BANNER}\n이미 읽은 스킬입니다. 앞에서 받은 절차를 따르세요."
+        skill = next(s for s in self.deps.skills if s.name == name)
+        return skill_result(skill, TOOL_RESULT_CHARS)
+
     def _repeat(self, prepared: _Prepared, numbers: Sequence[int], *, same_response: bool = False) -> str:
         name = prepared.call.name
         direct_search = name == "semantic_search" and self.evidence_mode == "direct"
@@ -1027,6 +1044,8 @@ class Executor:
         prepared = self._prepare(call)
         if isinstance(prepared, str):
             return prepared
+        if prepared.call.name == "read_skill":
+            return self._read_skill(prepared.args["name"])
         if prepared.key is not None and (previous := self._previous_calls.get(prepared.key)) is not None:
             return self._repeat(prepared, previous)
         first_number = self.ledger.next_number

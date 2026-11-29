@@ -56,3 +56,92 @@ def test_parse_skill_reads_head_and_body() -> None:
     assert (skill.name, skill.description, skill.body) == ("abc", "설명 한 줄", "본문\n둘째 줄")
     with pytest.raises(ValueError):
         parse_skill(_skill_text("abc", ""), "abc")
+
+
+# --- 목록과 read_skill 도구 (Task 2) ---
+
+from dataclasses import replace  # noqa: E402
+
+from langchain_core.messages import SystemMessage  # noqa: E402
+
+from mailmgr.features.qa.domain.ledger import Ledger  # noqa: E402
+from mailmgr.features.qa.domain.limits import Budget  # noqa: E402
+from mailmgr.features.qa.graph import run  # noqa: E402
+from mailmgr.features.qa.skills import SKILL_BANNER, Skill, skill_catalog  # noqa: E402
+from mailmgr.features.qa.tools import TOOL_RESULT_CHARS, Executor  # noqa: E402
+
+from .fakes import setup, tool  # noqa: E402
+
+DIGEST = Skill("period_digest", "기간 정리 질문", "1. list_mails로 본다\n2. thread_status로 확인한다")
+OTHER = Skill("other_skill", "다른 질문", "다른 절차")
+
+
+def _executor(*skills: Skill, mode: str = "grader") -> tuple[Executor, Ledger]:
+    ledger = Ledger()
+    deps = replace(setup(), skills=skills)
+    return Executor(deps, ledger, Budget(), lambda: None, evidence_mode=mode), ledger  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mode", ["grader", "direct"])
+def test_executor_adds_read_skill_only_with_skills(mode: str) -> None:
+    names = [s.name for s in _executor(mode=mode)[0].specs]
+    assert "read_skill" not in names
+    names = [s.name for s in _executor(DIGEST, OTHER, mode=mode)[0].specs]
+    assert names.index("read_skill") == names.index("submit_answer") - 1
+    spec = next(s for s in _executor(DIGEST, OTHER, mode=mode)[0].specs if s.name == "read_skill")
+    assert spec.description == "스킬 목록의 스킬 본문을 읽는다"
+    assert spec.parameters["properties"]["name"]["enum"] == ["period_digest", "other_skill"]
+    assert spec.parameters["required"] == ["name"]
+
+
+def test_read_skill_returns_body_without_ledger() -> None:
+    executor, ledger = _executor(DIGEST)
+    text = executor.execute(tool("read_skill", name="period_digest"))
+    assert text.startswith(SKILL_BANNER + "\n") and DIGEST.body in text
+    assert not ledger.numbers
+    assert executor.steps[-1]["tool"] == "read_skill"
+    again = executor.execute(tool("read_skill", name="period_digest"))
+    assert "이미 읽은 스킬입니다" in again and DIGEST.body not in again
+
+
+def test_read_skill_rejects_unknown_name() -> None:
+    executor, ledger = _executor(DIGEST)
+    assert "올바르지" in executor.execute(tool("read_skill", name="nope"))
+    assert not ledger.numbers
+
+
+def test_read_skill_truncates_long_body() -> None:
+    executor, _ = _executor(Skill("long_one", "긴 스킬", "가" * 4000))
+    text = executor.execute(tool("read_skill", name="long_one"))
+    assert len(text) <= TOOL_RESULT_CHARS and text.endswith("…(잘림)")
+
+
+def test_skill_catalog_lists_name_and_description() -> None:
+    assert skill_catalog(()) == ""
+    assert skill_catalog((DIGEST, OTHER)).splitlines() == [
+        "스킬 목록: 질문이 설명에 맞으면 먼저 read_skill로 본문을 읽고 그 절차를 따른다.",
+        "- period_digest: 기간 정리 질문",
+        "- other_skill: 다른 질문",
+    ]
+
+
+def _systems(deps) -> list[str]:  # type: ignore[no-untyped-def]
+    stage, messages, _, _ = deps.llm.calls[0]
+    assert stage == "qa_main"
+    return [m.text for m in messages if isinstance(m, SystemMessage)]
+
+
+def test_main_system_addendum_lists_skills() -> None:
+    deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=(DIGEST, OTHER))
+    run("이번 주 주요 이슈", deps=deps)
+    assert any(skill_catalog((DIGEST, OTHER)) in text for text in _systems(deps))
+    plain = setup(tool("submit_answer", answer="", not_found=[]))
+    run("이번 주 주요 이슈", deps=plain)
+    assert not any("스킬 목록" in text for text in _systems(plain))
+
+
+def test_new_turn_can_read_skill_again() -> None:
+    first, _ = _executor(DIGEST)
+    first.execute(tool("read_skill", name="period_digest"))
+    second, _ = _executor(DIGEST)  # 메인 그래프는 턴마다 새 실행기를 만든다.
+    assert DIGEST.body in second.execute(tool("read_skill", name="period_digest"))

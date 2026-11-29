@@ -31,6 +31,7 @@ from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
 from mailmgr.features.qa.settings import EvidenceMode
+from mailmgr.features.qa.skills import skill_catalog
 from mailmgr.features.qa.tools import (
     MAIN_TOOLS,
     SUBAGENT_TOOLS,
@@ -301,6 +302,8 @@ def build_graph(
     addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
     if parallel:
         addendum = "\n\n".join(filter(None, (addendum, package_prompt("qa_main.parallel").strip())))
+    # 스킬 목록은 시스템 프롬프트 끝에 붙인다(2026-11-29 사용자 결정).
+    addendum = "\n\n".join(filter(None, (addendum, skill_catalog(deps.skills))))
     prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
     base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
 

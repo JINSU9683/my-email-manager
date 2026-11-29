@@ -37,6 +37,7 @@ from mailmgr.features.qa import evaluation, explore_bench
 from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import QaRunner
+from mailmgr.features.qa.skills import load_skills
 from mailmgr.features.qa.summary_scoring import (
     SummaryJudgement,
     SummaryRequest,
@@ -78,6 +79,8 @@ def build_runner(
 
     def deps(store: Store) -> Deps:
         read, search = read_ports(store)
+        # 스킬 파일은 질문마다 다시 읽어 설정 폴더에서 고친 내용이 다음 질문부터 쓰인다.
+        skills = load_skills(selected_config)
         gateway = LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config)
         llm = QaLlm(store, gateway, runtime.lease)
 
@@ -88,11 +91,11 @@ def build_runner(
             try:
                 worker_read, worker_search = read_ports(worker)
                 worker_llm = QaLlm(worker, gateway, runtime.lease, on_usage=llm.add_usage)
-                yield Deps(worker_read, worker_search, worker_llm, now)
+                yield Deps(worker_read, worker_search, worker_llm, now, skills=skills)
             finally:
                 worker.close()
 
-        return Deps(read, search, llm, now, subagent_scope=subagent_scope)
+        return Deps(read, search, llm, now, subagent_scope=subagent_scope, skills=skills)
 
     return QaRunner(
         settings.data_dir,
