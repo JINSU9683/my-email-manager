@@ -110,7 +110,6 @@ REPORT = _spec(
 _IMAGE_QUESTION_CHARS = 300
 _IMAGE_COUNT = 5
 _IMAGE_ANSWER_CHARS = 400
-_ASK_IMAGE_LIMIT = 2
 IMAGE_NEEDS_MAIL = (
     "ask_image에는 메일 번호(mail:번호)를 넣으세요. thread:번호면 thread_status로 메일을 고르세요"
 )
@@ -529,7 +528,6 @@ def explore(
     image_numbers: list[int] = []
     attachment_calls = 0
     attachment_results: dict[tuple[str, str, int], AttachmentResult] = {}
-    image_calls = 0
     image_results: dict[tuple[int, str], str] = {}
     note = ""
     # 진단 기록(T0): 도구 호출과 끝난 이유. 원문 번호마다 만든 도구를 적어 보고 근거의 출처 도구를 가린다.
@@ -585,7 +583,6 @@ def explore(
         return shell.render(output.lines, room, show_source, read_path)
 
     def execute_image(call: ToolCall) -> dict[str, Any]:
-        nonlocal image_calls
         raw, question = call.args.get("mail_id"), call.args.get("question")
         try:
             ref = parse_ref(raw)
@@ -602,10 +599,7 @@ def explore(
             or not 1 <= len(question) <= _IMAGE_QUESTION_CHARS
         ):
             return dict(error="ask_image의 메일 번호와 질문을 확인하세요", image_questions=0)
-        if image_calls >= _ASK_IMAGE_LIMIT:
-            message = f"ask_image는 탐색당 {_ASK_IMAGE_LIMIT}번까지 쓸 수 있습니다"
-            return dict(error=message, image_questions=0)
-        image_calls += 1
+        # 탐색당 횟수 한도는 없다(2026-11-29 사용자 결정). 같은 메일·질문은 앞 답을 다시 준다.
         key = mail_id, " ".join(question.split())
         if key in image_results:
             return dict(output=image_results[key], image_questions=0, repeated=True)

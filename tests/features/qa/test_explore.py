@@ -593,6 +593,30 @@ def test_shell_globs_match_path_segments_and_find_types():
     assert "threads/t-000001/" in thread["output"]
 
 
+def test_shell_ls_ignores_hidden_file_flag():
+    # 2026-11-29 사용자 결정: 가상 폴더에 숨김 파일이 없으므로 ls -a는 무시한다(ls -la 실패 1건).
+    deps = setup(
+        sh("ls -la mails/2026-??/*.md"),
+        sh("ls -a mails/2026-11/"),
+        sh("ls mails/2026-11/"),
+        tool("report", quotes=[], note=""),
+    )
+    explore(deps)
+    long_list, hidden, plain = _results(deps)
+    assert long_list["output"] == "mails/2026-11/m-000001.md  납품 일정 1"
+    assert "error" not in hidden and hidden["output"] == plain["output"]
+
+
+def test_sh_command_describes_unsupported_syntax():
+    from mailmgr.features.qa.main_shell import MAIN_SH
+    from mailmgr.features.qa.shell_run import SH
+
+    for spec in (SH, MAIN_SH):
+        assert spec.parameters["properties"]["command"]["description"] == (
+            "명령 한 줄. 반복문(for·while)과 변수는 쓸 수 없다"
+        )
+
+
 def test_shell_resolves_navigation_links_but_keeps_them_out_of_sources():
     path = "mails/2026-11/index.md"
     deps = setup(sh(f"cat {path}"), tool("report", quotes=[], note=""))
@@ -905,24 +929,28 @@ def test_explore_ask_image_registers_answers_without_report():
     assert "그림 2: 이 이미지에 없음" in event["output"]
 
 
-def test_explore_ask_image_reuses_results_within_two_call_limit():
+def test_explore_ask_image_reuses_results_without_call_limit():
+    # 2026-11-29 사용자 결정: 탐색당 2회 한도를 없앤다. 같은 질문은 이미지 모델을 다시 부르지 않는다.
     call = tool("ask_image", mail_id=1, question="선의 색은?")
     deps = setup(
         call,
         LlmResult("이미지 1: 파란색입니다.", 1, "fake", "fake"),
         call,
         tool("ask_image", mail_id=1, question="축의 단위는?"),
+        LlmResult("이미지 1: 초입니다.", 1, "fake", "fake"),
+        tool("ask_image", mail_id=1, question="눈금 간격은?"),
+        LlmResult("이미지 1: 1초입니다.", 1, "fake", "fake"),
         tool("report", quotes=[], note=""),
     )
     deps.read.mails[1] = replace(deps.read.mails[1], files=(FileRef("hash", 7, "그림", "image", True, None),))
     result = explore(deps, history=True)
-    assert result.evidence == (1,) and result.images == (1,)
-    first, repeat, capped = result.trace["tools"]
-    assert first["image_questions"] == 1
+    first, repeat, second, third = result.trace["tools"]
+    assert first["image_questions"] == second["image_questions"] == third["image_questions"] == 1
     assert repeat["repeated"] and repeat["image_questions"] == 0
-    assert capped["error"] and capped["image_questions"] == 0
+    assert not any(t["error"] for t in result.trace["tools"])
+    assert len(result.evidence) == 3
     events = [e for e in result.history if e.get("tool") == "ask_image"]
-    assert "[1]" in events[1]["output"] and "2번" in events[2]["output"]
+    assert "[1]" in events[1]["output"] and "1초" in events[3]["output"]
 
 
 def test_explore_find_attachment_shares_main_output_and_evidence(monkeypatch):

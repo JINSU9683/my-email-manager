@@ -30,7 +30,14 @@ SH = ToolSpec(
     "읽기 전용 OKF 가상 폴더에서 " + SUPPORTED + "를 실행한다",
     dict(
         type="object",
-        properties={"command": {"type": "string", "minLength": 1, "maxLength": COMMAND_CHARS}},
+        properties={
+            "command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": COMMAND_CHARS,
+                "description": "명령 한 줄. 반복문(for·while)과 변수는 쓸 수 없다",
+            }
+        },
         required=["command"],
         additionalProperties=False,
     ),

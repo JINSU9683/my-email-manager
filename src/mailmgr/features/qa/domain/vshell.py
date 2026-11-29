@@ -257,7 +257,7 @@ def _command(words: tuple[str, ...]) -> Command:
     if name in {"find", "echo", "true", "false"}:
         return Command(name, (), tuple(args))
     simple = {
-        "ls": "l",
+        "ls": "la",  # -a는 받되 무시한다(숨김 파일 없음, 2026-11-29 사용자 결정)
         "cat": "",
         "head": "n:",
         "tail": "n:",
@@ -275,6 +275,8 @@ def _command(words: tuple[str, ...]) -> Command:
         )
     except getopt.GetoptError:
         return Command(name, (), (), f"{name}의 옵션을 확인하세요")
+    if name == "ls":
+        opts = [(flag, value) for flag, value in opts if flag != "-a"]
     return Command(name, tuple(opts), tuple(values))
 
 
