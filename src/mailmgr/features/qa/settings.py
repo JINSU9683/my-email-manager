@@ -15,7 +15,7 @@ class Limits:
     max_calls: int = 8
     time_limit_s: int = 300
     evidence_mode: EvidenceMode = "grader"
-    parallel_subagents: ParallelMode = "auto"
+    parallel_subagents: ParallelMode = "off"
 
 
 def load_limits(config: ConfigStore) -> Limits:

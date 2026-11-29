@@ -312,7 +312,7 @@
 
     <section id="agent" class="card span-2">
       <h2>질문 탭 에이전트 그래프 <span class="badge badge-done">P2 구현</span> <span class="badge badge-done">P3 개선 반영</span></h2>
-      <p>설정의 서브 에이전트 동시 실행은 기본값이 자동입니다. 메인·근거 찾기·읽기·탐색 연결이 모두 외부이면 한 응답의 근거 찾기와 읽기·탐색을 최대 3개 동시에 실행합니다. Ollama 연결이 있거나 설정이 꺼져 있으면 차례로 실행합니다.</p>
+      <p>설정의 서브 에이전트 동시 실행은 기본값이 꺼짐입니다(측정에서 정답률이 오르지 않았습니다). 자동을 고르면 메인·근거 찾기·읽기·탐색 연결이 모두 외부일 때 한 응답의 근거 찾기와 읽기·탐색을 최대 3개 동시에 실행합니다. Ollama 연결이 있거나 설정이 꺼져 있으면 차례로 실행합니다.</p>
       <p>질문 하나가 지나가는 LangGraph <code>StateGraph</code>(<code>features/qa/graph.py</code>)입니다. 왼쪽 세로 줄이 그래프의 노드, 가운데가 도구 실행 노드와 <code>agent</code> 노드 안의 제출 관문, 오른쪽이 도구가 부르는 서브 에이전트와 읽기 포트입니다. 서브 에이전트 안의 흐름과 도구는 <a href="#subagents">서브 에이전트와 도구</a>에서 펼쳐 봅니다. 메인 에이전트는 근거 번호·머리글·근거 문장과 읽기·탐색의 메모를 받습니다. P3 개선에서 같은 조건 재호출 막기(규칙 10)와 근거를 찾지 않은 답 되돌리기(규칙 11)를 더했습니다.</p>
       <div class="diagram-wrap">
         <svg id="agent-diagram" data-detail="agent-detail" viewBox="0 0 1000 660" role="img" aria-label="질문 탭 에이전트 그래프">

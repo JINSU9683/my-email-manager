@@ -71,7 +71,7 @@ export function AgentSettings() {
   const [calls, setCalls] = useState('8')
   const [seconds, setSeconds] = useState('90')
   const [evidenceMode, setEvidenceMode] = useState<EvidenceMode>('grader')
-  const [parallelMode, setParallelMode] = useState<ParallelMode>('auto')
+  const [parallelMode, setParallelMode] = useState<ParallelMode>('off')
   const [revision, setRevision] = useState(0)
   const [usesCli, setUsesCli] = useState(false)
   const [pending, setPending] = useState(false)

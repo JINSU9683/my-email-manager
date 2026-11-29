@@ -40,6 +40,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import Candidate, SearchOutcome, TokenUsage
 from mailmgr.features.qa.runner import QaRunner
+from mailmgr.features.qa.settings import Limits, save_limits
 
 
 class Chat(BaseChatModel):
@@ -376,6 +377,7 @@ def test_external_parallel_worker_ports_and_token_count(tmp_path, monkeypatch):
     save_endpoint(config, endpoint)
     for stage in QA_SUBAGENT_STAGES:
         save_stage(config, replace(load_stage(config, stage), endpoint=endpoint.name, tool_mode="native"))
+    save_limits(config, Limits(parallel_subagents="auto"))
     queries = {"납품": (1, "납품일은 다음 주입니다."), "단가": (2, "단가는 5만 원입니다.")}
     with store.batch() as conn:
         for mid, text in queries.values():
