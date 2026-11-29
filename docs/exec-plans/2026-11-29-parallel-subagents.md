@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 서브 에이전트 동시 실행
 description: 외부 모델에서 한 응답의 근거 찾기·읽기 탐색 호출을 최대 3개 동시에 실행하고, 근거 번호를 호출 순서로 결정적으로 매기며, nvidia 개발 세트로 채택을 정한다
-status: in-progress
+status: completed
 last_updated: 2026-11-29
 ---
 
@@ -189,19 +189,45 @@ def test_child_research_shares_turn_limit_across_threads():
 - [x] **Step 2: 전체 검증** — `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`, `graphify update .` 모두 성공.
 - [x] **Step 3: 커밋** — `docs: 서브 에이전트 동시 실행 구조 동기화`
 
-Task 1~6의 구현과 로컬 검증을 마쳤다. 개발 세트 측정과 채택 판정은 Task 7에 남아 있다.
+Task 1~6의 구현과 로컬 검증을 마쳤다.
 
 ### Task 7: nvidia 개발 세트 측정 (사용자 승인된 외부 연결)
 
 **Files:** 측정 폴더만(커밋하지 않음), 결과 요약은 이 문서 "측정 결과" 절에 추가해 커밋.
 
-- [ ] **Step 1: 사본 준비** — `C:/Users/jinsu/mailmgr-eval/v1.2.0/data`·`config`를 `C:/Users/jinsu/AppData/Local/Temp/` 아래 사본으로(원본 읽기만). 사본 설정에서 `qa_main`·`qa_semantic_search`·`qa_explore`·`qa_verify`·`qa_coverage`가 nvidia 연결인지 확인하고 `.env`·키 값은 읽거나 출력하지 않는다.
-- [ ] **Step 2: 여러 가지를 묻는 문항 목록 고정** — `qa_v2_dev.json`(61문항)에서 질문 글이 둘 이상을 묻는 문항 id를 골라 `multi_part.txt`로 저장하고 고른 기준과 목록을 보고서에 적는다.
-- [ ] **Step 3: 끔 3회** — 사본 설정 `qa.parallel_subagents: off`, 환경 변수 `MAILMGR_CONFIG_DIR=<사본>/config`·`HF_HUB_OFFLINE=1`·`PYTHONUTF8=1`로 `uv run mailmgr qa eval --data-dir <사본>/data --qa-file pst_sample/2026-11-25_v1.2.0/qa_v2_dev.json --repeat 3 --report off.jsonl --endpoints "nvidia:9"`(채점은 기존 측정과 같은 `--judge`).
-- [ ] **Step 4: 켬 3회** — `auto`로 같은 명령, `--report auto.jsonl`.
-- [ ] **Step 5: 비교** — `uv run mailmgr qa track --base off.jsonl --new auto.jsonl --json track.json`. 표: 여러 가지 문항 정답률·걸린 시간, 나머지 문항 정답률, 외부 호출 수 비율, 동시 실행이 일어난 문항 수·응답당 동시 호출 수(`steps.parallel`), 429 대기, 시간 한도 문항, 흔들림 밖 얻음·잃음.
-- [ ] **Step 6: 채택 판정 보고** — 기준: 여러 가지 문항 정답률 상승 또는 같으면서 시간 감소, 나머지 정답률 하락 없음, 외부 호출 ≤130%. 결과를 사용자에게 보고하고 채택 여부를 묻는다(기본값 `auto` 유지/변경은 사용자 결정).
+- [x] **Step 1: 사본 준비** — `C:/Users/jinsu/mailmgr-eval/v1.2.0/data`·`config`를 `C:/Users/jinsu/AppData/Local/Temp/` 아래 사본으로(원본 읽기만). 사본 설정에서 `qa_main`·`qa_semantic_search`·`qa_explore`·`qa_verify`·`qa_coverage`가 nvidia 연결인지 확인하고 `.env`·키 값은 읽거나 출력하지 않는다.
+- [x] **Step 2: 여러 가지를 묻는 문항 목록 고정** — `qa_v2_dev.json`(61문항)에서 질문 글이 둘 이상을 묻는 문항 id를 골라 `multi_part.txt`로 저장하고 고른 기준과 목록을 보고서에 적는다.
+- [x] **Step 3: 끔 3회** — 사본 설정 `qa.parallel_subagents: off`, 환경 변수 `MAILMGR_CONFIG_DIR=<사본>/config`·`HF_HUB_OFFLINE=1`·`PYTHONUTF8=1`로 `uv run mailmgr qa eval --data-dir <사본>/data --qa-file pst_sample/2026-11-25_v1.2.0/qa_v2_dev.json --repeat 3 --report off.jsonl --endpoints "nvidia:9"`(채점은 기존 측정과 같은 `--judge`).
+- [x] **Step 4: 켬 3회** — `auto`로 같은 명령, `--report auto.jsonl`.
+- [x] **Step 5: 비교** — `uv run mailmgr qa track --base "off.r*.jsonl" --new "auto.r*.jsonl" --json track.json`. 표: 여러 가지 문항 정답률·걸린 시간, 나머지 문항 정답률, 외부 호출 수 비율, 동시 실행이 일어난 문항 수·응답당 동시 호출 수(`steps.parallel`), 429 대기, 시간 한도 문항, 흔들림 밖 얻음·잃음.
+- [x] **Step 6: 채택 판정 보고** — 기준: 여러 가지 문항 정답률 상승 또는 같으면서 시간 감소, 나머지 정답률 하락 없음, 외부 호출 ≤130%. 결과를 사용자에게 보고한다(기본값 `auto` 유지/변경은 사용자 결정).
 
 ## 측정 결과
 
-(Task 7 뒤 채운다)
+개발 세트 61문항을 끔과 켬 각각 3회 실행했다. 응답과 채점은 NVIDIA였으며 `--judge local --endpoints nvidia:9 --today 2026-09-04T09:00:00+09:00 --at final --seed 1`을 공통으로 썼다. 복합 질문 33개는 서로 독립된 답 항목이 명시된 경우로 골라 사전에 `multi_part.txt`에 고정했다. 첫 문항은 검색 한 번이라 동시 실행 대상이 없었고, `QA-C08-03`에서 실제 동시 실행을 확인했다. 사전 점검은 비교 집계에서 제외했다.
+
+| 지표 | 끔 | 켬 | 켬/끔 |
+|---|---:|---:|---:|
+| 복합 질문 33개 기대 정답률 | 90.91% (30.00/33) | 85.86% (28.33/33) |  |
+| 복합 질문 시간 중앙값 | 29.75초 | 32.36초 |  |
+| 복합 질문 시간 평균 | 42.14초 | 41.68초 |  |
+| 나머지 28개 기대 정답률 | 89.29% (25.00/28) | 86.90% (24.33/28) |  |
+| 전체 61개 기대 정답률 | 90.16% (55.00/61) | 86.34% (52.67/61) |  |
+| 전체 판정 정확 | 94.77% (판정 실패 0) | 92.81% (판정 실패 0) |  |
+| 요약·정리 점수 | 19/27 합격, 요점 71.40%, 필수 72.78% | 14/27 합격, 요점 66.56%, 필수 70.74% |  |
+| NVIDIA 실행 기록 수 (답변 / 채점) | 2,295 (2,234 / 61) | 2,441 (2,374 / 67) | 106.36% |
+| NVIDIA 입력 토큰 (답변 / 채점) | 10,523,780 (10,473,160 / 50,620) | 11,748,821 (11,697,819 / 51,002) | 111.64% |
+| 동시 실행 문항 (고유 번호 / 반복 포함) | 0개, 0건 | 19개, 28건 |  |
+| 응답당 동시 호출 수 | 0개 575응답, 1개 0응답, 2개 0응답, 3개 0응답 | 0개 554응답, 1개 1응답, 2개 26응답, 3개 4응답 |  |
+| HTTP 429 발생·대기 | 0회 / 0.00초 | 0회 / 0.00초 |  |
+| 시간 한도 도달 | 0건 | 0건 |  |
+
+흔들림 밖 얻음 0개 · 없음
+
+흔들림 밖 잃음 6개 · QA-P02-03 3/3→2/3, QA-V11-A08-01 3/3→2/3, QA-V11-AS-10 3/3→2/3, QA-V11-H2-08 3/3→1/3, QA-V11-L-08 3/3→2/3, QA-V12-P-03 3/3→2/3
+
+- 복합 질문 정확도 상승 또는 동률에서 평균 시간 감소 — **미충족**
+- 나머지 질문 정확도 하락 없음 — **미충족**
+- 외부 호출이 끔의 130% 이내 — **충족**
+
+기대 정답률은 `qa track` 문항별 기대 정답을 사용했다. 판정 수는 복합 질문에서 양쪽 모두 99/99, 나머지 질문에서 양쪽 모두 84/84였다. 복합 질문 시간은 99건의 답변 시간이며 채점 시간은 제외했다. 동시 실행 문항은 같은 응답에 `steps.parallel` 표시가 두 개 이상인 경우로 셌다. 두 평가 실행의 종료 코드는 모두 0이며, 문항 실행 실패와 판정 실패는 없었다. 원본 보고서와 분류 기준·전체 목록은 저장소 밖 측정 폴더의 `result.md`에 있다. 기본값과 채택 여부는 사용자 결정으로 남겨 뒀다.
