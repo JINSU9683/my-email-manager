@@ -203,6 +203,7 @@ class SearchService:
         question: str,
         *,
         filters: Mapping[str, object] | None = None,
+        mail_ids: Collection[int] | None = None,
         previous_rewrite: Mapping[str, object] | None = None,
         page: int = 1,
         mode: str = "hybrid",
@@ -218,6 +219,7 @@ class SearchService:
                 conn,
                 question,
                 filters=filters,
+                mail_ids=mail_ids,
                 previous_rewrite=previous_rewrite,
                 page=page,
                 mode=mode,
@@ -234,6 +236,7 @@ class SearchService:
         question: str,
         *,
         filters: Mapping[str, object] | None,
+        mail_ids: Collection[int] | None,
         previous_rewrite: Mapping[str, object] | None,
         page: int,
         mode: str,
@@ -288,7 +291,7 @@ class SearchService:
         check()
         effective = parse_filters(filters) if filters is not None else transformed.filters
         resolved = self._resolve_people(conn, effective)
-        request = _Request(self, conn, effective, resolved, attachments=attachments)
+        request = _Request(self, conn, effective, resolved, attachments=attachments, mail_ids=mail_ids)
         lists: list[tuple[list[int], float]] = []
         keyword_lists: list[tuple[list[int], float]] = []
         semantic_unavailable = False
@@ -487,12 +490,16 @@ class _Request:
         people: list[dict[str, Any]],
         *,
         attachments: bool = True,
+        mail_ids: Collection[int] | None = None,
     ) -> None:
         self.s, self.conn, self.filters, self.attachments = service, conn, filters, attachments
         self.cutoff = service.cutoff()
         self.addresses = {a for p in people for a in p["addresses"]}
+        self.mail_ids = mail_ids
         self.prefilter = (
-            bool(filters.from_date or filters.to_date or self.addresses) or self.cutoff is not None
+            bool(filters.from_date or filters.to_date or self.addresses)
+            or self.cutoff is not None
+            or mail_ids is not None
         )
         self._allowed: dict[int, bool] = {}
         self.rows: dict[int, sqlite3.Row | None] = {}
@@ -588,7 +595,7 @@ class _Request:
             return []
         model = self.s.embedding.model_name
         eligible_json = None
-        if self.filters.from_date or self.filters.to_date or self.addresses or self.cutoff:
+        if self.prefilter:
             eligible: set[int] = set()
             for tid, mid in self.conn.execute("SELECT c.thread_id,tm.mail_id" + _THREAD_MEMBERS, (model,)):
                 check_cancel()
@@ -636,6 +643,9 @@ class _Request:
         if self.filters.to_date:
             rules.append("substr(" + MAIL_STAMP + ",1,10) <= ?")
             params.append(self.filters.to_date)
+        if self.mail_ids is not None:
+            rules.append("m.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(sorted(self.mail_ids)))
         if self.addresses:
             self.conn.create_function("mailmgr_search_casefold", 1, str.casefold, deterministic=True)
             rules.append(

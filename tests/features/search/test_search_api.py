@@ -108,6 +108,24 @@ def test_rewrite_timeout_does_not_remove_first_results(
             release.set()
 
 
+def test_search_api_ignores_mail_ids_filter(store: Store, tmp_path: Path, monkeypatch) -> None:
+    with store.batch() as conn:
+        for mail_id in (1, 2):
+            add_mail(conn, mail_id, body="예산 프로젝트 검토 결과입니다.")
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    service = SearchService(fake)
+    monkeypatch.setattr(SearchRuntime, "service", lambda self, conn: service)
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
+    app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        baseline = client.post("/api/search", json={"question": "예산"})
+        filtered = client.post("/api/search", json={"question": "예산", "filters": {"mail_ids": [2]}})
+    assert baseline.status_code == filtered.status_code == 200
+    assert set(baseline.json()["mail_ids"]) == {1, 2}
+    assert filtered.json()["mail_ids"] == baseline.json()["mail_ids"]
+
+
 def test_search_api_contract_and_security(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

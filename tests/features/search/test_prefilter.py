@@ -54,6 +54,18 @@ def add_corpus(conn: sqlite3.Connection, count: int, *, eligible: int = 1) -> No
 
 
 @pytest.mark.parametrize("mode", ["keyword", "vector"])
+def test_mail_ids_prefilter_limits_candidates(store: Store, mode: str) -> None:
+    with store.batch() as conn:
+        add_corpus(conn, 3, eligible=3)
+    service = SearchService(QueryEmbedding())
+    options = dict(mode=mode, rewrite=False, rerank=False)
+
+    assert set(service.search(store.writer, QUERY, **options)["mail_ids"]) == {1, 2, 3}
+    assert service.search(store.writer, QUERY, mail_ids={2}, **options)["mail_ids"] == [2]
+    assert service.search(store.writer, QUERY, mail_ids=set(), **options)["mail_ids"] == []
+
+
+@pytest.mark.parametrize("mode", ["keyword", "vector"])
 @pytest.mark.parametrize("filter_kind", ["date", "people", "cutoff"])
 def test_search_fills_limits_inside_active_range(store: Store, mode: str, filter_kind: str) -> None:
     target = TUNING.wider_chunks + 2
