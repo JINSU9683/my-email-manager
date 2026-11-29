@@ -77,9 +77,9 @@ def test_text_call_accepts_only_one_valid_known_call():
     assert text_call('delete_all(query="x")', names) is None
     assert text_call("semantic_search(query=__import__('os'))", names) is None
     # Gemma 도구 호출 원문이 해석되지 않고 글로 온 경우
-    gemma = 'semantic_search{query:<|"|>5월 14일, 명단: 총원<|"|>,variants:[<|"|>총원<|"|>]}<tool_call|>'
+    gemma = 'semantic_search{query:<|"|>5월 14일, 명단: 총원<|"|>,sender:<|"|>김<|"|>}<tool_call|>'
     call = text_call(gemma, names)
-    assert call is not None and call.args == {"query": "5월 14일, 명단: 총원", "variants": ["총원"]}
+    assert call is not None and call.args == {"query": "5월 14일, 명단: 총원", "sender": "김"}
     call = text_call('<|tool_call>call:semantic_search{query:<|"|>새빛회 {점검}<|"|>}<tool_call|>', names)
     assert call is not None and call.args == {"query": "새빛회 {점검}"}
     assert text_call('semantic_search{query:<|"|>x<|"|>', names) is None
@@ -287,8 +287,8 @@ def test_in_run_trimming_keeps_evidence_citable():
         tool("list_mails"),
         tool("submit_answer", answer="납품 일정 메일입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
-        # 메인 도구 설명(find_people·번호 인자 포함 약 9,000자)을 빼고도 결과 둘을 줄여 담을 만큼.
-        input_chars=11450,
+        # 메인 도구 설명(약 9,600자)을 빼고도 결과 둘을 줄여 담을 만큼.
+        input_chars=12100,
     )
     deps.read.mails = {
         i: MailText(replace(row(i), subject="납품 일정 " * 50), (), "", ()) for i in range(1, 21)

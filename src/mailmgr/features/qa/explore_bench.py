@@ -168,7 +168,10 @@ def explore_question(
         if mode == "hint":
             # 메인 semantic_search와 같은 포트가 대상 메일과 하이브리드 검색을 처리한다.
             result = deps.search.search(
-                turn.question, ready_wait=min(15.0, budget.time_left()), check_cancel=check_cancel
+                turn.question,
+                in_attachments=True,
+                ready_wait=min(15.0, budget.time_left()),
+                check_cancel=check_cancel,
             )
             row["start_mail_ids"] = list(dict.fromkeys(c.row.mail_id for c in result.candidates))[:3]
         check_cancel()

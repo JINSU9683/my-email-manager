@@ -696,7 +696,8 @@ def test_restored_search_candidate_and_verifier_can_read_before_cutoff_source(qa
     run_index(indexer(qa_store, fake)[0])
     read = reader(qa_store)
     search = QaSearch(conn, SearchService(fake, cutoff=lambda: load_cutoff(qa_store.config)), read)
-    matches = search.search("극저온센서", people=["carrier@x"], date_from="2026-06-01")
+    mail_ids = read.mail_ids_matching(MailQuery(sender="carrier@x"))
+    matches = search.search("극저온센서", mail_ids=mail_ids, date_from="2026-06-01")
     (candidate,) = matches.candidates
     assert candidate.row.mail_id == 2 and candidate.row.carrier_mail_id == 1
     assert candidate.row.sender_address == "original@x" and candidate.row.date == "2026-01-01T00:00:00Z"
@@ -705,7 +706,7 @@ def test_restored_search_candidate_and_verifier_can_read_before_cutoff_source(qa
     ledger = Ledger()
     found = semantic_search(
         "극저온센서",
-        people=["carrier@x"],
+        sender="carrier@x",
         date_from="2026-06-01",
         deps=deps,
         ledger=ledger,

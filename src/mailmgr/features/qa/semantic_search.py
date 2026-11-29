@@ -11,7 +11,15 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
 from mailmgr.features.qa.explore import DATA_BANNER, explore, register_images
-from mailmgr.features.qa.ports import Candidate, Deps, EvidenceResult, Passage, QaLlm
+from mailmgr.features.qa.ports import (
+    Candidate,
+    Deps,
+    EvidenceResult,
+    MailQuery,
+    Passage,
+    QaLlm,
+    SearchOutcome,
+)
 from mailmgr.features.qa.report import (
     QuoteRegistration,
     ReportQuotes,
@@ -483,11 +491,12 @@ def semantic_search(
     ledger: Ledger,
     budget: Budget,
     check_cancel: Callable[[], None],
-    variants: Sequence[str] = (),
     date_from: str | None = None,
     date_to: str | None = None,
-    people: Sequence[str] = (),
-    in_attachments: bool = True,
+    sender: str | None = None,
+    recipient: str | None = None,
+    to: str | None = None,
+    in_attachments: bool = False,
     evidence_mode: EvidenceMode = "grader",
     history: bool = False,
     explore_fallback: bool = True,
@@ -498,7 +507,11 @@ def semantic_search(
     notices: list[str] = []
     version_numbers: list[int] = []
     note = ""
-    variants, people = tuple(variants[:3]), tuple(people[:5])
+
+    def relax() -> None:
+        nonlocal date_from, date_to, sender, recipient, to, in_attachments
+        date_from = date_to = sender = recipient = to = None
+        in_attachments = True
 
     def finish(end: str, result: EvidenceResult | None = None) -> EvidenceResult:
         if result is None:
@@ -536,12 +549,15 @@ def semantic_search(
                 return finish("time")
             conditions = dict(
                 query=query,
-                variants=variants,
                 date_from=date_from,
                 date_to=date_to,
-                people=people,
+                sender=sender,
+                recipient=recipient,
+                to=to,
                 in_attachments=in_attachments,
             )
+            has_people = bool(sender or recipient or to)
+            can_relax = bool(date_from or date_to or has_people or not in_attachments)
             ledger.record_search(conditions)
             search_event = None
             records: list[dict[str, Any]] = []
@@ -551,18 +567,26 @@ def semantic_search(
                     search=round_number, conditions=conditions, keyword_only=None, candidates=records
                 )
                 events.append(search_event)
-            outcome = deps.search.search(
-                query,
-                variants=variants,
-                date_from=date_from,
-                date_to=date_to,
-                people=people,
-                in_attachments=in_attachments,
-                limit=8,
-                evidence_chunks=1 if evidence_mode == "direct" else MAX_CHUNKS,
-                ready_wait=min(15.0, budget.time_left()),
-                check_cancel=check_cancel,
+            mail_ids = (
+                deps.read.mail_ids_matching(MailQuery(sender=sender, recipient=recipient, to=to))
+                if has_people
+                else None
             )
+            no_matching_mails = mail_ids is not None and not mail_ids
+            if no_matching_mails:
+                outcome = SearchOutcome((), False)
+            else:
+                outcome = deps.search.search(
+                    query,
+                    date_from=date_from,
+                    date_to=date_to,
+                    mail_ids=mail_ids,
+                    in_attachments=in_attachments,
+                    limit=8,
+                    evidence_chunks=1 if evidence_mode == "direct" else MAX_CHUNKS,
+                    ready_wait=min(15.0, budget.time_left()),
+                    check_cancel=check_cancel,
+                )
             check_cancel()
             if search_event is not None:
                 search_event["keyword_only"] = outcome.keyword_only
@@ -585,48 +609,47 @@ def semantic_search(
                 if tried:
                     return finish("research_limit")
                 ledger.use_research()
-                if date_from or date_to or people:
+                if can_relax:
                     if events is not None:
                         events.append(dict(strategy="relax", new_query=None))
                     tried.append("relax")
-                    date_from, date_to, people = None, None, ()
+                    relax()
                     continue
                 if events is not None:
                     events.append(dict(strategy="explore", new_query=None))
                 return fallback()
-            grade, error, numbers, mails = _grade_round(
-                query,
-                outcome.candidates[:8],
-                deps,
-                ledger,
-                budget,
-                check_cancel,
-                version_numbers,
-                records,
-                events,
-                round_number,
-            )
-            if grade is None:
-                return finish(error, None if error == "too_long" else EvidenceResult(notices=tuple(notices)))
-            if grade.get("note", "").strip():
-                note = grade["note"][:300]
-            if numbers:
-                images = register_images(deps, ledger, mails, check_cancel)
-                if events is not None and images:
-                    events.append(_images_event(ledger, images))
-                return finish(
-                    "found", EvidenceResult(tuple([*version_numbers, *numbers]), images, tuple(notices))
+            suggested_query = None
+            if not no_matching_mails:
+                grade, error, numbers, mails = _grade_round(
+                    query,
+                    outcome.candidates[:8],
+                    deps,
+                    ledger,
+                    budget,
+                    check_cancel,
+                    version_numbers,
+                    records,
+                    events,
+                    round_number,
                 )
-            new_query = grade.get("new_query")
-            if isinstance(new_query, str):
-                new_query = new_query.strip()
+                if grade is None:
+                    return finish(
+                        error, None if error == "too_long" else EvidenceResult(notices=tuple(notices))
+                    )
+                if grade.get("note", "").strip():
+                    note = grade["note"][:300]
+                if numbers:
+                    images = register_images(deps, ledger, mails, check_cancel)
+                    if events is not None and images:
+                        events.append(_images_event(ledger, images))
+                    return finish(
+                        "found", EvidenceResult(tuple([*version_numbers, *numbers]), images, tuple(notices))
+                    )
+                suggested_query = grade.get("new_query")
+            new_query = (suggested_query or "").strip()
             if not new_query or new_query == query.strip():
                 new_query = None
-            strategy = next_strategy(
-                tried,
-                new_query=new_query,
-                can_relax=bool(date_from or date_to or people),
-            )
+            strategy = next_strategy(tried, new_query=new_query, can_relax=can_relax)
             if strategy is None:
                 return finish("research_limit")
             if budget.time_left() <= 0:
@@ -636,13 +659,13 @@ def semantic_search(
                 events.append(
                     dict(
                         strategy="explore" if strategy == "okf" else strategy,
-                        new_query=grade.get("new_query"),
+                        new_query=suggested_query,
                     )
                 )
             tried.append(strategy)
             if strategy == "rewrite":
-                query, variants = str(new_query).strip(), ()
+                query = str(new_query)
             elif strategy == "relax":
-                date_from, date_to, people = None, None, ()
+                relax()
             else:
                 return fallback()

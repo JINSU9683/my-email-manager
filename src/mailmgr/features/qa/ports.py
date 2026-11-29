@@ -267,6 +267,8 @@ class GrepResult:
 
 
 class QaReadPort(Protocol):
+    def mail_ids_matching(self, query: MailQuery) -> frozenset[int]: ...
+
     def identity(self) -> Identity: ...
     def count_mails(self, query: MailQuery) -> int: ...
     def list_mails(
@@ -375,11 +377,10 @@ class QaSearchPort(Protocol):
         self,
         query: str,
         *,
-        variants: Sequence[str] = (),
         date_from: str | None = None,
         date_to: str | None = None,
-        people: Sequence[str] = (),
-        in_attachments: bool = True,
+        mail_ids: frozenset[int] | None = None,
+        in_attachments: bool = False,
         limit: int = 8,
         evidence_chunks: int = 1,
         ready_wait: float = 15.0,

@@ -295,7 +295,10 @@ def find_question(
     baseline = observed.usage()
     try:
         evidence = semantic_search(
-            **search.conditions,
+            search.conditions["query"],
+            date_from=search.conditions["date_from"],
+            date_to=search.conditions["date_to"],
+            in_attachments=search.conditions["in_attachments"],
             deps=replace(deps, llm=observed),
             ledger=ledger,
             budget=budget,

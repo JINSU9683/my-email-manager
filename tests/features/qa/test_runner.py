@@ -195,7 +195,7 @@ def test_summary_saved_with_final_answer(qa_store):
         tool("submit_answer", answer="", not_found=[]),
         tool("list_mails", group_by="date"),
         tool("submit_answer", answer="", not_found=[]),
-        input_chars=17150,  # 메인 도구 설명이 거르기·period·find_people·번호 인자로 늘었다(약 9,000자)
+        input_chars=18500,  # 메인 도구 설명을 포함해 요약 전은 70%를 넘고, 요약 뒤에는 70% 이하다.
     )
     runner = make_runner(qa_store, deps)
     _, tid = runner.start(cid, "이어 질문")

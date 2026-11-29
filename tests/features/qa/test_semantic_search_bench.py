@@ -74,8 +74,9 @@ def test_uses_first_recorded_semantic_search_and_defaults_when_missing(tmp_path)
             question(qid).turns[0], deps, Budget(), lambda: None, replay=conditions.get(qid)
         )
         query, kwargs = deps.search.calls[0]
-        actual = dict(query=query, **{name: kwargs[name] for name in expected if name != "query"})
-        assert json.loads(json.dumps(actual)) == expected
+        assert query == expected["query"]
+        for name in ("date_from", "date_to", "in_attachments"):
+            assert kwargs[name] == expected[name]
         assert result["conditions_source"] == (str(report) if qid == "a" else "default")
 
 
@@ -107,7 +108,7 @@ def test_condition_values_are_left_as_recorded_when_searched_is_missing(tmp_path
     query, kwargs = deps.search.calls[0]
     assert query == first["query"]
     assert kwargs["in_attachments"] is False
-    assert kwargs["people"] == ("합성 인물",)
+    assert kwargs["mail_ids"] is None
 
 
 def test_benchmark_matches_restored_candidates_and_registered_evidence():
