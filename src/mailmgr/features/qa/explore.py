@@ -39,7 +39,7 @@ _SOURCE_LINE = re.compile(r"^\[원천 \d+\] \([^)]+\) .+?:\d+: ", re.MULTILINE)
 # 모델 호출 상한(P3 개선 3차 T1에서 6 → 10 → 20: 시작 메일을 여러 통 받는다). 그 뒤 report만 받는 호출 1회.
 EXPLORE_STEPS = 20
 REPORT_ONLY = (
-    "읽기 단계를 다 썼습니다. report에 메모와 아직 등록하지 않은 인용을 내세요. "
+    "읽기 단계를 다 썼습니다. report에 결과 요약과 아직 등록하지 않은 인용을 내세요. "
     "남은 인용이 없으면 quotes를 비우세요. 다른 도구는 쓸 수 없습니다."
 )
 INTERIM_REPORT = (
@@ -47,6 +47,8 @@ INTERIM_REPORT = (
     "탐색은 이어진다. 남길 것이 없으면 quotes를 비운다."
 )
 _QUOTE_CALL_LIMIT = 24
+# report의 note(요청에 대한 결과 요약) 길이. 2026-11-29 사용자 결정으로 300 → 500.
+NOTE_CHARS = 500
 _QUOTES_PER_SOURCE = 5
 
 
@@ -78,14 +80,31 @@ _QUOTES = {
     "maxItems": _QUOTE_CALL_LIMIT,
     "items": {
         "type": "object",
-        "properties": {"source": {"type": "integer"}, "quote": {"type": "string"}},
+        "properties": {
+            "source": {"type": "integer", "description": "인용한 글이 나온 [원천 N]의 번호 N"},
+            "quote": {
+                "type": "string",
+                "description": "그 원천 원문을 그대로 옮긴 글(공백 빼고 8~300자). "
+                "떨어진 구절은 원문 순서대로 …로 잇는다",
+            },
+        },
         "required": ["source", "quote"],
     },
+    "description": f"답에 쓸 근거 인용 목록(한 번에 {_QUOTE_CALL_LIMIT}개, "
+    f"원천당 {_QUOTES_PER_SOURCE}개까지). 근거가 없으면 빈 목록",
 }
 REPORT = _spec(
     "report",
-    "읽은 원문에서 근거 문장과 메모를 보고한다",
-    {"quotes": _QUOTES, "note": {"type": "string"}},
+    "읽은 원문의 근거 인용과 요청에 대한 결과 요약을 보고한다",
+    {
+        "quotes": _QUOTES,
+        "note": {
+            "type": "string",
+            "description": f"요청에 대한 탐색 결과 요약({NOTE_CHARS}자까지). "
+            "인용한 내용이 요청의 무엇에 답하는지 그 근거를 적고, 찾지 못하거나 확인하지 못한 점도 적는다. "
+            "이 글은 출처가 되지 않으니 답이 될 사실은 quotes로 낸다",
+        },
+    },
     ["quotes", "note"],
 )
 _IMAGE_QUESTION_CHARS = 300
@@ -640,7 +659,7 @@ def explore(
         nonlocal note
         report_note = str(call.args.get("note", ""))
         if not interim and (report_note or not retry):
-            note = report_note[:300]
+            note = report_note[:NOTE_CHARS]
         raw = call.args.get("quotes")
         items = raw if isinstance(raw, list) else []
         entries = list(

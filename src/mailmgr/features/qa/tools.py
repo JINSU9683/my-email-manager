@@ -24,6 +24,7 @@ from mailmgr.features.qa.explore import (
     ASK_IMAGE,
     FIND_ATTACHMENT,
     IMAGE_NEEDS_MAIL,
+    NOTE_CHARS,
     ask_image,
     explore,
     find_attachment,
@@ -778,7 +779,7 @@ class Executor:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         text = "\n".join(lines)
         footer = f"\n다시 검색 사용: {self.ledger.research_used}"
-        note = " ".join(result.note.split())[:300].rstrip()
+        note = " ".join(result.note.split())[:NOTE_CHARS].rstrip()
         if note:
             footer = f"\n읽기·탐색 메모(근거 아님, 인용하지 않음): {note}" + footer
         if first_new_chunk is None:

@@ -8,7 +8,7 @@ from mailmgr.core.llm.tools import json_instruction, parse_cli_calls, parse_json
 from mailmgr.features.qa import filter_tools, ports, tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.explore import row_header
+from mailmgr.features.qa.explore import NOTE_CHARS, row_header
 from mailmgr.features.qa.ports import EvidenceResult, FileRef, MailDetails, MailGroup, MailText, RelatedThread
 from mailmgr.features.qa.report import local_time, localize_dates, mail_line
 from mailmgr.features.qa.tools import DATA_BANNER, MAIN_TOOLS, TOOL_RESULT_CHARS, Executor, validate_call
@@ -1003,7 +1003,7 @@ def test_explore_without_note_keeps_output(note):
 
 
 def test_explore_keeps_entire_note_when_evidence_fills_output():
-    note = "메" * 299 + "끝"
+    note = "메" * (NOTE_CHARS - 1) + "끝"
     deps = setup(
         tool("find_attachment", name="보고서"),
         tool("report", quotes=[], note=note + "한도 밖"),

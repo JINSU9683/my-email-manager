@@ -92,7 +92,7 @@ def test_benchmark_history_records_actions_in_order(monkeypatch):
         {"source": 99, "quote": BODY},
         {"source": "잘못된 번호", "quote": BODY},
     ]
-    note = "메" * 350
+    note = "메" * 600
     report = tool("report", quotes=quotes, note=note)
     deps = setup(
         LlmResult("먼저 읽겠습니다", 1, "fake", "fake", tool_calls=(read,)),
@@ -105,7 +105,7 @@ def test_benchmark_history_records_actions_in_order(monkeypatch):
     deps.read.mails[1] = replace(deps.read.mails[1], body=BODY + "\n" + "가" * 6000)
 
     result = explore(deps, history=True)
-    assert result.evidence == (1,) and result.note == note[:300]
+    assert result.evidence == (1,) and result.note == note[: explore_agent.NOTE_CHARS]
     events = result.history
     assert events is not None
     assert [next(iter(event)) for event in events] == [
@@ -600,6 +600,28 @@ def test_shell_resolves_navigation_links_but_keeps_them_out_of_sources():
     result = explore(deps)
     (payload,) = _results(deps)
     assert "[메일](mails/2026-11/m-000001.md)" in payload["output"] and result.evidence == ()
+
+
+def test_report_spec_describes_each_arg():
+    # 2026-11-29 사용자 결정: report 인자에 모델이 보는 설명을 넣는다.
+    properties = explore_agent.REPORT.parameters["properties"]
+    quote_fields = properties["quotes"]["items"]["properties"]
+    assert properties["quotes"]["description"] == (
+        "답에 쓸 근거 인용 목록(한 번에 24개, 원천당 5개까지). 근거가 없으면 빈 목록"
+    )
+    assert quote_fields["source"]["description"] == "인용한 글이 나온 [원천 N]의 번호 N"
+    assert quote_fields["quote"]["description"] == (
+        "그 원천 원문을 그대로 옮긴 글(공백 빼고 8~300자). 떨어진 구절은 원문 순서대로 …로 잇는다"
+    )
+    # note는 확인하지 못한 점만이 아니라 요청에 대한 결과 요약이다(2026-11-29 사용자 결정).
+    # 2026-11-29 사용자 결정: 500자까지, 인용 항목이 요청에 답하는 근거를 담는다.
+    assert explore_agent.NOTE_CHARS == 500
+    assert properties["note"]["description"] == (
+        "요청에 대한 탐색 결과 요약(500자까지). "
+        "인용한 내용이 요청의 무엇에 답하는지 그 근거를 적고, 찾지 못하거나 확인하지 못한 점도 적는다. "
+        "이 글은 출처가 되지 않으니 답이 될 사실은 quotes로 낸다"
+    )
+    assert explore_agent.REPORT.description == "읽은 원문의 근거 인용과 요청에 대한 결과 요약을 보고한다"
 
 
 @pytest.mark.parametrize("ids", [[], [1], [1, 2]])
@@ -1160,7 +1182,7 @@ def test_interim_rebuild_preserves_final_report_retry_feedback():
 
     result = explore(deps, history=True)
 
-    assert result.evidence == (1,) and result.note == "가" * 300
+    assert result.evidence == (1,) and result.note == "가" * explore_agent.NOTE_CHARS
     assert result.trace["report_retries"] == result.trace["interim_reports"] == 1
     assert result.trace["report_registered_quotes"] == 1 and result.trace["interim_registered_quotes"] == 0
     summary = deps.llm.calls[-1][1][1]
