@@ -3,7 +3,7 @@ type: Design
 title: 초기 구축과 메일 원천 관리
 description: 초기 구축 화면 흐름, 서버 안 작업 스레드와 적재 순서(빌드), 진행률·일시정지·실패 재시도 API, PST 추가·등록 해제, 임베딩 모델 선택·내려받기, 검색 색인 다시 만들기
 status: accepted
-last_updated: 2026-11-29
+last_updated: 2026-11-30
 ---
 
 # 초기 구축과 메일 원천 관리
@@ -166,9 +166,9 @@ last_updated: 2026-11-29
 
 ## 검색 색인 처음부터 다시 만들기
 
-- 설정 탭 → 고급에 둔다. 경고(시간, 의미 검색 중지, 다른 데이터는 유지)를 보이고, 확인 칸을 체크해야 실행 버튼이 켜진다. API도 확인 값이 없으면 거부한다.
+- 설정 탭 → 고급에 둔다. 경고(색인 삭제·재구축, 시간, 의미 검색 중지, 다른 데이터는 유지)를 보이고, 확인 칸을 체크해야 실행 버튼이 켜진다. API도 확인 값이 없으면 거부한다.
 - 이때만 임베딩 모델을 다시 고를 수 있다(2단계와 같은 후보·내려받기).
-- 실행하면 `rebuild_index` 빌드가 `index_source`·`index_chunk`·`chunk_vec`·`mail_fts`와 설정 `embedding.model`·`embedding.dim`을 비우고 새 모델을 기록한 뒤 검색 색인 작업을 돈다. 비우는 일은 search 모듈이 자기 표에 대해 제공하는 함수로 한다.
+- 실행하면 `rebuild_index` 빌드가 search 모듈의 `clear_index`로 [벡터·키워드 색인을 비운다](search-index-design.md#다시-만들-때와-등재-상태-반영). 설정의 `embedding.model`·`embedding.dim`을 비우고 새 모델을 기록한 뒤 검색 색인 작업을 돈다.
 
 ## API
 
