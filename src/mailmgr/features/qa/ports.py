@@ -1,6 +1,7 @@
 """질문 기능이 쓰는 읽기 전용 경계. 기능 간 조립은 app이 맡는다."""
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -438,6 +439,8 @@ class Deps:
     llm: QaLlm
     now: Callable[[], datetime] = lambda: datetime.now().astimezone()
     """메인 안내의 "오늘". 답변 평가만 기준 시각으로 바꾼다."""
+    subagent_scope: Callable[[], AbstractContextManager["Deps"]] | None = None
+    """동시 실행 스레드에서 열고 닫는 작업 전용 포트."""
 
 
 @dataclass(frozen=True)
