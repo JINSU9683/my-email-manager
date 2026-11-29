@@ -1,6 +1,7 @@
 """질문 러너의 조립. 기능 모듈은 이곳에서만 서로 연결한다."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -59,7 +60,7 @@ def build_runner(
     def now() -> datetime:
         return today or datetime.now().astimezone()
 
-    def deps(store: Store) -> Deps:
+    def read_ports(store: Store) -> tuple[QaReader, QaSearch]:
         conn = store.reader()
         store.on_close(conn.close)
         # 기준 시각이 있으면 질의 변환의 "오늘"도 그 날짜다.
@@ -73,15 +74,33 @@ def build_runner(
         # find_people: 주소록 색인의 키워드·벡터 후보. 색인이 없으면 주소록 글자 찾기로 대신한다.
         people = PeopleMatcher(conn, embedding)
         read = QaReader(conn, settings.data_dir, selected_config, filenames=filenames, people=people, now=now)
-        search = QaSearch(conn, service, read)
-        llm = QaLlm(
-            store,
-            LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config),
-            runtime.lease,
-        )
-        return Deps(read, search, llm, now)
+        return read, QaSearch(conn, service, read)
 
-    return QaRunner(settings.data_dir, deps, config=selected_config, activity=activity)
+    def deps(store: Store) -> Deps:
+        read, search = read_ports(store)
+        gateway = LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config)
+        llm = QaLlm(store, gateway, runtime.lease)
+
+        @contextmanager
+        def subagent_scope() -> Iterator[Deps]:
+            # SQLite 연결은 만든 스레드 안에서만 사용하고 닫는다.
+            worker = Store(settings.data_dir, config=selected_config)
+            try:
+                worker_read, worker_search = read_ports(worker)
+                worker_llm = QaLlm(worker, gateway, runtime.lease, on_usage=llm.add_usage)
+                yield Deps(worker_read, worker_search, worker_llm, now)
+            finally:
+                worker.close()
+
+        return Deps(read, search, llm, now, subagent_scope=subagent_scope)
+
+    return QaRunner(
+        settings.data_dir,
+        deps,
+        config=selected_config,
+        activity=activity,
+        parallel_allowed=lambda: subagents_external(selected_config),
+    )
 
 
 JUDGE_STAGE = "qa_eval_judge"
@@ -100,6 +119,19 @@ def is_local_qa_endpoint(endpoint: Endpoint) -> bool:
         and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
         and parsed.port == 11434
     )
+
+
+def subagents_external(config: ConfigStore) -> bool:
+    """메인과 서브 에이전트 단계 모두 외부 연결일 때 동시 실행을 허용한다."""
+    try:
+        for stage in ("qa_main", "qa_semantic_search", "qa_explore"):
+            endpoint = load_endpoint(config, load_stage(config, stage).endpoint)
+            if is_local_qa_endpoint(endpoint):
+                return False
+        settings_file = str(config.path("settings.yaml"))
+        return all(error.file != settings_file for error in config.errors())
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 def release_qa_models(store: Store) -> None:

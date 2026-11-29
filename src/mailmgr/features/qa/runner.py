@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from threading import Event, RLock, Thread, Timer, get_ident
+from threading import Event, RLock, Thread, Timer, current_thread, get_ident
 from time import monotonic
 from typing import Any
 
@@ -86,10 +86,12 @@ class QaRunner:
         *,
         config: ConfigStore | None = None,
         activity: Callable[[], None] = lambda: None,
+        parallel_allowed: Callable[[], bool] = lambda: False,
     ) -> None:
         self.data_dir, self.deps_factory = data_dir, deps_factory
         self.config = config or default_config_store()
         self.activity, self.lock = activity, RLock()
+        self.parallel_allowed = parallel_allowed
         self._active: _Execution | None = None
         self._evaluation_owner: int | None = None
         self._parallel_executions: dict[int, _Execution] | None = None
@@ -207,10 +209,13 @@ class QaRunner:
     ) -> RunResult:
         self._check(execution)
         limits = load_limits(self.config)
+        parallel = limits.parallel_subagents == "auto" and self.parallel_allowed()
+        own_wait_context = parallel and server_wait_thread is None
+        wait_owner = current_thread() if own_wait_context else server_wait_thread
 
         def budget_clock() -> float:
             # 타이머도 질문 스레드가 기록한 429 대기를 읽어야 한다.
-            return monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=server_wait_thread)
+            return monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=wait_owner)
 
         budget = Budget(limits.max_calls, limits.time_limit_s, clock=budget_clock)
         timers: list[Timer] = []
@@ -259,20 +264,22 @@ class QaRunner:
                         }
                 writer.write(value)
 
-            result = run(
-                question,
-                history,
-                deps=deps,
-                budget=budget,
-                check_cancel=lambda: self._check(execution),
-                progress=lambda node: self._progress(execution, node),
-                trace=detail,
-                event=execution.events.emit,
-                observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
-                summary=summary,
-                summary_upto_seq=summary_upto_seq,
-                evidence_mode=limits.evidence_mode,
-            )
+            with parallel_evaluation_calls() if own_wait_context else nullcontext():
+                result = run(
+                    question,
+                    history,
+                    deps=deps,
+                    budget=budget,
+                    check_cancel=lambda: self._check(execution),
+                    progress=lambda node: self._progress(execution, node),
+                    trace=detail,
+                    event=execution.events.emit,
+                    observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
+                    summary=summary,
+                    summary_upto_seq=summary_upto_seq,
+                    evidence_mode=limits.evidence_mode,
+                    parallel=parallel,
+                )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
             if set(result.answer.mail_ids) - {r.mail_id for r in deps.read.rows(result.answer.mail_ids)}:

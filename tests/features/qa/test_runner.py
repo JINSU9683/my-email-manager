@@ -3,11 +3,12 @@ import time
 
 import pytest
 
-from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
+from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable, _evaluation_thread
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.features.qa import store as qa_store_module
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.runner import Busy, QaRunner
+from mailmgr.features.qa.settings import Limits, save_limits
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .conftest import add_mail
@@ -32,6 +33,40 @@ def wait_done(runner, tid):
 
 def make_runner(store, deps, **kwargs):
     return QaRunner(store.data_dir, lambda _: deps, config=store.config, **kwargs)
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize(
+    ("allowed", "setting", "expected"), [(True, "auto", True), (True, "off", False), (False, "auto", False)]
+)
+def test_runner_passes_parallel_flag(qa_store, monkeypatch, interactive, allowed, setting, expected):
+    from mailmgr.features.qa import runner as runner_module
+
+    calls, checks = [], []
+    original = runner_module.run
+
+    def check_connection():
+        checks.append(allowed)
+        return allowed
+
+    def run(question, history, *, parallel, **kwargs):
+        calls.append((parallel, _evaluation_thread.get() is threading.current_thread()))
+        return original(question, history, parallel=parallel, **kwargs)
+
+    monkeypatch.setattr(runner_module, "run", run)
+    save_limits(qa_store.config, Limits(parallel_subagents=setting))
+    deps = setup(tool("submit_answer", answer="", not_found=[]))
+    runner = make_runner(qa_store, deps, parallel_allowed=check_connection)
+    try:
+        if interactive:
+            _, tid = runner.start(None, "테스트 질문")
+            assert wait_done(runner, tid)["status"] == "done"
+        else:
+            assert runner.run_once("테스트 질문").answer.outcome == "unknown"
+    finally:
+        runner.close()
+    assert calls == [(expected, expected)]
+    assert checks == ([allowed] if setting == "auto" else [])
 
 
 def test_start_running_then_done(qa_store):

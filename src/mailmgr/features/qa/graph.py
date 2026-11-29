@@ -1,8 +1,11 @@
 """메인의 제출·한도·검증 경로를 코드로 강제하는 StateGraph."""
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from threading import Lock
 from typing import Any, TypedDict
 
@@ -122,12 +125,29 @@ class ObservedLlm:
         self.event, self.progress, self.main_calls = event, progress, 0
         self.stage_calls: dict[str, int] = {}
         self._calls_lock = Lock()
+        self._worker_llm: ContextVar[QaLlm | None] = ContextVar("qa_worker_llm", default=None)
+
+    @contextmanager
+    def worker_scope(self, scope: Callable[[], AbstractContextManager[Deps]]) -> Iterator[Deps]:
+        with scope() as deps:
+            token = self._worker_llm.set(deps.llm)
+            try:
+                yield replace(deps, llm=self)
+            finally:
+                self._worker_llm.reset(token)
 
     def input_chars(self, stage: str, *, body_only: bool = False) -> int:
-        return self.llm.input_chars(stage, body_only=True) if body_only else self.llm.input_chars(stage)
+        llm = self._worker_llm.get() or self.llm
+        return llm.input_chars(stage, body_only=True) if body_only else llm.input_chars(stage)
 
     def usage(self) -> TokenUsage:
-        return self.llm.usage()
+        return (self._worker_llm.get() or self.llm).usage()
+
+    def _model_end(self, stage: str, call: int, status: str) -> None:
+        if self.event is not None:
+            with self._calls_lock:
+                self.event(dict(type="model_end", stage=stage, call=call, status=status))
+                self.event(dict(type="tokens", **self.llm.usage().as_dict()))
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
         with self._calls_lock:
@@ -162,12 +182,10 @@ class ObservedLlm:
             tools=[t.native() for t in kwargs.get("tools") or ()],
         )
         try:
-            result = self.llm.call(stage, messages, **kwargs)
+            result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
         except Exception:
             self.trace(dict(**details, status="failed"))
-            if self.event is not None:
-                self.event(dict(type="model_end", stage=stage, call=call, status="failed"))
-                self.event(dict(type="tokens", **self.usage().as_dict()))
+            self._model_end(stage, call, "failed")
             raise
         self.trace(
             dict(
@@ -177,9 +195,7 @@ class ObservedLlm:
                 tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
             )
         )
-        if self.event is not None:
-            self.event(dict(type="model_end", stage=stage, call=call, status=result.status))
-            self.event(dict(type="tokens", **self.usage().as_dict()))
+        self._model_end(stage, call, result.status)
         if event is not None and stage == "qa_compact":
             self.progress("prepare")
         return result
@@ -271,7 +287,8 @@ def build_graph(
 
     observed = ObservedLlm(deps.llm, model_trace if parallel else trace, event, node_progress)
     emit = event or (lambda _: None)
-    deps = replace(deps, llm=observed)
+    scope = partial(observed.worker_scope, deps.subagent_scope) if deps.subagent_scope is not None else None
+    deps = replace(deps, llm=observed, subagent_scope=scope)
     if parallel:
         executor = Executor(deps, ledger, budget, check_cancel, evidence_mode=evidence_mode, parallel=True)
     elif evidence_mode == "direct":
