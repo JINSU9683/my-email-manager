@@ -1,0 +1,71 @@
+"""메인 에이전트 스킬: 필요할 때 읽는 절차 문서(2026-11-29 사용자 결정).
+
+패키지 `mailmgr/skills/<이름>/SKILL.md`를 쓰고, 설정 폴더 `skills/<이름>/SKILL.md`가 있으면 그것이 덮어쓴다.
+머리글(`---`)에 `name`·`description`, 그 뒤가 본문이다. 틀린 파일은 그 스킬만 건너뛴다.
+"""
+
+import logging
+import re
+from dataclasses import dataclass
+from importlib.resources import files
+from importlib.resources.abc import Traversable
+from pathlib import Path
+
+from mailmgr.core.config import ConfigStore
+
+log = logging.getLogger(__name__)
+
+NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+DESCRIPTION_CHARS = 200
+_HEAD = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
+
+
+@dataclass(frozen=True)
+class Skill:
+    name: str
+    description: str
+    body: str
+
+
+def parse_skill(text: str, folder: str) -> Skill:
+    """머리글의 name·description과 본문. 이름이 폴더와 다르거나 형식이 틀리면 ValueError."""
+    match = _HEAD.match(text.lstrip("﻿"))
+    if match is None:
+        raise ValueError("머리글 없음")
+    head: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            head[key.strip()] = value.strip()
+    name, description = head.get("name", ""), head.get("description", "")
+    if not NAME.match(name) or name != folder:
+        raise ValueError(f"이름이 틀림: {name!r}")
+    if not description or len(description) > DESCRIPTION_CHARS:
+        raise ValueError("설명이 비었거나 200자를 넘음")
+    return Skill(name, description, match.group(2).strip())
+
+
+def _read(folder: Traversable | Path) -> Skill | None:
+    path = folder / "SKILL.md"
+    if not path.is_file():
+        return None
+    try:
+        return parse_skill(path.read_text(encoding="utf-8"), folder.name)
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        log.warning("스킬 파일을 건너뜀 %s: %s", path, exc)
+        return None
+
+
+def load_skills(config: ConfigStore | None = None) -> tuple[Skill, ...]:
+    """패키지 스킬과 설정 폴더 스킬(같은 이름이면 설정 폴더)을 이름 순으로."""
+    found: dict[str, Skill] = {}
+    roots: list[Traversable | Path] = [files("mailmgr").joinpath("skills")]
+    if config is not None:
+        roots.append(config.path("skills"))
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for folder in root.iterdir():
+            if folder.is_dir() and (skill := _read(folder)) is not None:
+                found[skill.name] = skill
+    return tuple(found[name] for name in sorted(found))
