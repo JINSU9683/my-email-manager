@@ -327,7 +327,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     <p className="hint">정규화와 PST 가져오기는 원본 메일만 셉니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p>
     <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
-    {initial && <p>원본을 모두 가져온 뒤 최신 메일 200통(배치 1개)만 검색까지 준비하고 처음 가져오기를 마칩니다. 나머지 메일은 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 처리합니다. 이미지·첨부·메일 해석은 <WindowHint window={slot} />.</p>}
+    {initial && <p>원본을 모두 가져온 뒤 최신 메일 200통을 먼저 검색까지 준비하고 처음 가져오기를 마칩니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 나머지 메일은 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 처리합니다. 이미지·첨부·메일 해석은 <WindowHint window={slot} />.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable)) && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>처음 가져오기 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
