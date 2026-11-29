@@ -148,13 +148,31 @@ SUBMIT = _spec(
 MAIN_TOOLS = (
     _spec(
         "semantic_search",
-        "내용을 하이브리드 검색해 실제 근거 문장을 찾는다",
+        "메일 본문(첨부는 in_attachments)을 하이브리드 검색해 실제 근거 문장을 찾는다. "
+        "관련 후보가 없으면 코드가 검색어를 바꾸거나 조건을 풀어 다시 찾는다",
         {
-            "query": _STRING,
-            "variants": {"type": "array", "maxItems": 3, "items": _STRING, "default": []},
-            "period": _PERIOD,
-            "people": {"type": "array", "maxItems": 5, "items": _STRING, "default": []},
-            "in_attachments": {"type": "boolean", "default": True},
+            "query": {
+                **_STRING,
+                "description": "찾을 내용. 질문의 대상(차종·문서명·사람·기관)과 찾는 값을 함께 넣는다. "
+                "짧은 낱말 하나만 넣지 않는다",
+            },
+            "period": {
+                **_PERIOD,
+                "description": "메일을 보내거나 받은 시기를 질문이 정할 때만 넣는다"
+                "(예: 이번 달 들어온 메일, 지난달 요청, 작년 하반기 메일). "
+                "회의·마감·시험 날짜처럼 메일 내용 속 날짜는 넣지 않는다"
+                "(그 메일은 보통 더 먼저 왔다). 질문에 시기가 없으면 넣지 않는다. "
+                "기간(PC 현지 날짜, 주는 월요일 시작). "
+                "today·yesterday·this_week·last_week·this_month·last_month, "
+                "2026-09-03(하루), 2026-09-01~2026-09-30(양 끝 포함)·"
+                "2026-09-01~(그날부터)·~2026-08-31(그날까지)",
+            },
+            **{name: _QUERY[name] for name in ("sender", "recipient", "to")},
+            "in_attachments": {
+                "type": "boolean",
+                "default": False,
+                "description": "true면 첨부 파일(문서·표·장표) 내용도 찾는다. 첨부 문서에 있을 내용이면 true",
+            },
         },
         "query",
     ),
@@ -929,6 +947,8 @@ class Executor:
                 if "default" in prop
             }
             normalized = args if call.name == MAIN_SH.name else _normalize_condition(defaults | args)
+            if call.name == "semantic_search":
+                conditions.setdefault("in_attachments", defaults["in_attachments"])
             key = (call.name, json.dumps(normalized, ensure_ascii=False, sort_keys=True))
         return _Prepared(call, args, conditions, dates, normalized, key)
 

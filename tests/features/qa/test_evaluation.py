@@ -196,7 +196,8 @@ def test_aggregate_sums_mandatory_checks_and_averages_run_metrics():
     ]
     got = evaluation.aggregate(runs)
     assert got["judge_failed"] == 3
-    assert got["unsourced_units"] == 5 and got["research_over_two"] == 2
+    assert got["unsourced_units"] == 5
+    assert "research_over_two" not in got
     assert got["avg_seconds"] == 4.0 and got["input_tokens_per_question"] == 20.0
     for key in ("judged_correct", "answer_correct", "citation_correct", "unknown", "failed"):
         assert got[key] == {"mean": 0.5, "min": 0, "max": 1}
@@ -314,12 +315,12 @@ def test_answer_accuracy_ignores_thousands_separators_and_markdown():
         assert summary["answer_accuracy"] == 0, must
 
 
-def test_mandatory_checks_count_unsourced_units_and_research_over_two():
+def test_mandatory_checks_count_unsourced_units_without_research_limit():
     summary = evaluation.evaluate(
         [question()], lambda q, h: result("누락 문장\n\n답 [1](#cite-1)", research=3)
     )
     assert summary["unsourced_units"] == 1
-    assert summary["research_over_two"] == 1
+    assert "research_over_two" not in summary
     # 삭제 추적용 mail_ids에는 최종 답에 없는 메일도 들어 있으므로 채점에 쓰면 안 된다.
     reply = result(ids=(2,))
     reply = replace(reply, answer=replace(reply.answer, mail_ids=(1, 2)))
@@ -868,12 +869,15 @@ def test_slow_lane_stops_taking_questions_and_others_finish(monkeypatch, capsys)
     assert capsys.readouterr().err.count("느린 연결 slow") <= 1
 
 
-def test_resume_and_rejudge_keep_legacy_explore_trace(tmp_path):
+def test_resume_and_rejudge_read_legacy_research_score_and_explore_trace(tmp_path):
     report = tmp_path / "legacy.jsonl"
     questions = [question()]
     process = {"steps": [{"tool": "explore", "reader": {"model_calls": 3}}]}
     run = replace(result(), process=process)
     evaluation.answer_all(questions, lambda *a: run, report=report)
+    row = json.loads(report.read_bytes())
+    row["score"]["research_over_two"] = 1
+    report.write_text(json.dumps(row) + "\n", encoding="utf-8")
     original = report.read_bytes()
 
     batch = evaluation.answer_all(questions, lambda *a: pytest.fail("rerun"), report=report, resume=True)
@@ -881,5 +885,6 @@ def test_resume_and_rejudge_keep_legacy_explore_trace(tmp_path):
     assert batch.rows["q"]["turns"][0]["process"]["steps"] == expected
     out, stats = evaluation.rejudge_report(report, None)
     assert stats["questions"] == evaluation.finish(batch)["questions"] == 1
+    assert "research_over_two" not in stats
     assert json.loads(out.read_bytes())["turns"][0]["process"]["steps"] == expected
     assert report.read_bytes() == original

@@ -197,7 +197,7 @@ def test_hidden_latest_version_never_leaks_through_version_notes(name):
 
 
 def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
-    deps = versioned({"quotes": []}, input_chars=4000)
+    deps = versioned({"quotes": []}, tool("report", quotes=[]), input_chars=4000)
     long_name = "검토\n" * 2000 + ".pdf"
     deps.read.mails[1] = replace(
         deps.read.mails[1], files=(replace(deps.read.mails[1].files[0], name=long_name),)
@@ -206,8 +206,9 @@ def test_versioned_attachment_headers_fit_grader_budget_with_long_names():
     candidate = Candidate(row(), "attachment", "attachment_text", 7, "h1", '"\\\n' * 10000)
     deps.search.outcomes = [SearchOutcome((candidate,) * 8, False)]
     ledger = Ledger()
-    ledger.research_used = 2
-    Executor(deps, ledger, Budget(), lambda: None).execute(tool("semantic_search", query="검토"))
+    Executor(deps, ledger, Budget(), lambda: None).execute(
+        tool("semantic_search", query="검토", in_attachments=True)
+    )
     message = deps.llm.calls[0][1][0].text
     assert len(message) + 700 <= deps.llm.input_chars("qa_semantic_search", body_only=True)
     sources = message.splitlines()[2:]

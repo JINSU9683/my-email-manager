@@ -152,6 +152,45 @@ def test_open_ended_period_shows_only_the_given_side():
     assert "기간 2026-09-01~," in text
 
 
+def test_semantic_search_spec_args():
+    spec = next(t for t in MAIN_TOOLS if t.name == "semantic_search")
+    properties = spec.parameters["properties"]
+    assert set(properties) == {"query", "period", "sender", "recipient", "to", "in_attachments"}
+    assert spec.parameters["required"] == ["query"]
+    assert properties["in_attachments"]["default"] is False
+    assert spec.description == (
+        "메일 본문(첨부는 in_attachments)을 하이브리드 검색해 실제 근거 문장을 찾는다. "
+        "관련 후보가 없으면 코드가 검색어를 바꾸거나 조건을 풀어 다시 찾는다"
+    )
+    assert properties["query"]["description"] == (
+        "찾을 내용. 질문의 대상(차종·문서명·사람·기관)과 찾는 값을 함께 넣는다. 짧은 낱말 하나만 넣지 않는다"
+    )
+    period = properties["period"]["description"]
+    assert period.startswith(
+        "메일을 보내거나 받은 시기를 질문이 정할 때만 넣는다(예: 이번 달 들어온 메일, 지난달 요청, "
+        "작년 하반기 메일). 회의·마감·시험 날짜처럼 메일 내용 속 날짜는 넣지 않는다"
+        "(그 메일은 보통 더 먼저 왔다). 질문에 시기가 없으면 넣지 않는다."
+    )
+    assert all(value in period for value in ("today", "this_week", "2026-09-03", "2026-09-01~2026-09-30"))
+    assert "-7D" not in period and "-1M" not in period
+    assert properties["in_attachments"]["description"] == (
+        "true면 첨부 파일(문서·표·장표) 내용도 찾는다. 첨부 문서에 있을 내용이면 true"
+    )
+    list_properties = next(t for t in MAIN_TOOLS if t.name == "list_mails").parameters["properties"]
+    for key in ("sender", "recipient", "to"):
+        assert properties[key] is list_properties[key]
+
+
+@pytest.mark.parametrize("evidence_mode", ("grader", "direct"))
+@pytest.mark.parametrize("old_arg", ("variants", "people"))
+def test_semantic_search_rejects_variants(evidence_mode, old_arg):
+    deps = setup({"quotes": [{"source": 1, "quote": BODY}]})
+    executor = Executor(deps, Ledger(), Budget(), lambda: None, evidence_mode=evidence_mode)
+    text = executor.execute(tool("semantic_search", query="납품", **{old_arg: ["대체"]}))
+    assert "도구 인자가 올바르지 않습니다" in text
+    assert not deps.search.calls
+
+
 def test_semantic_search_and_digest_period_take_period(monkeypatch):
     seen = {}
 
@@ -1286,6 +1325,7 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-28 find_people을 주소록(기관·부서·직함·관련 스레드)으로 바꿨다.
     # 2026-11-28 사람 인자 설명에 완전한 주소 정확 일치를 적었다.
     # 2026-11-28 메일 번호 인자가 mail:번호·thread:번호를 받는다(thread_status 인자 이름 id).
+    # 2026-11-29 semantic_search 사람 조건·첨부 기본값·설명을 바꾸고 variants를 없앴다.
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1293,8 +1333,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "6e9367c18fab3ebc3da3efebb4e3d4776260c333f4ef19bacb3d3754d5e32693",
-        "9410a972b5990958f74d44a91eac5785d2284bd4eca639c2e43bf6d17ca7e274",
+        "89394c3a40b761b1c97c1a02ade125fda642ab6bd35781e104b62fbdd35cb6b8",
+        "c3d1f24b59a72c7c0e4250bd119eb9f2e2bcc1ad6619457b0a2efb186071cc91",
     ]
 
 

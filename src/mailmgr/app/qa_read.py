@@ -203,7 +203,8 @@ def _received_clause(person: PersonFilter | None, owners: list[str]) -> tuple[st
 
     배포 목록·숨은 참조로 받은 메일에는 내 주소가 없으므로 me는 받는 사람 칸이 아니라 보낸 사람으로 판정한다.
     """
-    if person is None or not person.me:
+    # 내 주소가 없으면 다른 사람 조건과 같이 me는 일치하지 않고 !me는 모두 일치한다.
+    if person is None or not person.me or not owners:
         return _recipient_clause(("to", "cc"), person, owners)
     sent, values = _person_match("m.sender_name", "m.sender_address", person, owners)
     return (sent if person.negate else f"NOT {sent}"), values
@@ -356,6 +357,16 @@ class QaReader:
             self._row(r)
             for r in self._select(where, args, f" ORDER BY m.time {order},m.id {order} LIMIT ? OFFSET ?")
         ]
+
+    def mail_ids_matching(self, query: MailQuery) -> frozenset[int]:
+        where, args = self._where(query)
+        return frozenset(
+            row[0]
+            for row in self.conn.execute(
+                self.cte + "SELECT m.id FROM target m WHERE " + where,  # noqa: S608 - 고정 SQL, 값 바인딩
+                args,
+            )
+        )
 
     def mail_details(self, mail_ids: Sequence[int]) -> dict[int, MailDetails]:
         result: dict[int, MailDetails] = {}

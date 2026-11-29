@@ -154,6 +154,27 @@ def test_restored_mail_uses_own_or_one_eligible_carriers_full_scope(store: Store
     assert not has_restored("2026-01-06", "carrier@example.com")
 
 
+@pytest.mark.parametrize("mode", ["keyword", "vector"])
+def test_mail_ids_prefilter_allows_restored_by_carrier(store: Store, mode: str) -> None:
+    with store.batch() as conn:
+        add_mail(conn, 1, body="전달")
+        add_mail(conn, 2, body="다른 전달")
+        add_mail(conn, 9, body=QUOTE)
+        conn.execute("UPDATE mail SET is_restored=1 WHERE id=9")
+        add_quote(conn, 1, 9)
+    fake = FakeEmbedding()
+    run_index(indexer(store, fake)[0])
+    search = SearchService(fake)
+
+    def matches(mail_ids: set[int]) -> list[int]:
+        return search.search(
+            store.writer, "극저온센서", mail_ids=mail_ids, mode=mode, rewrite=False, rerank=False
+        )["mail_ids"]
+
+    assert 9 in matches({1})
+    assert 9 not in matches({2})
+
+
 def test_quotes_with_original_in_mailbox_stay_out_of_index(store: Store) -> None:
     with store.batch() as conn:
         add_mail(conn, 1, body="전달")

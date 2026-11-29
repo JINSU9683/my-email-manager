@@ -10,8 +10,9 @@ from mailmgr.features.qa import explore_bench
 from mailmgr.features.qa.runner import QaRunner
 
 
+@pytest.mark.parametrize("use_old_conditions", (False, True))
 def test_bench_semantic_search_repeats_and_rejudges_without_exposing_report_text(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, use_old_conditions
 ):
     data, config = tmp_path / "data", tmp_path / "config"
     monkeypatch.setenv("MAILMGR_CONFIG_DIR", str(config))
@@ -44,13 +45,22 @@ def test_bench_semantic_search_repeats_and_rejudges_without_exposing_report_text
     questions.write_text('[{"id":"a","type":"unresolved","question":"합성 질문"}]', encoding="utf-8")
     report = tmp_path / "R.jsonl"
     args = ["qa", "bench-semantic-search", "--data-dir", str(data)]
-    cli.main([*args, "--qa-file", str(questions), "--report", str(report), "--repeat", "2"])
+    conditions = []
+    source = tmp_path / "before.jsonl"
+    if use_old_conditions:
+        step = dict(
+            tool="semantic_search", conditions=dict(query="합성 질문", variants=["변형"], people=["김"])
+        )
+        row = dict(id="a", turns=[dict(process=dict(steps=[step]))])
+        source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        conditions = ["--conditions-from", str(source)]
+    cli.main([*args, "--qa-file", str(questions), "--report", str(report), "--repeat", "2", *conditions])
     assert events == ["warmup", "find", "find", "close", "release", "judge", "judge"]
     assert not report.exists()
     first, second = (report.with_suffix(f".r{index}.jsonl") for index in (1, 2))
     row = json.loads(first.read_text(encoding="utf-8"))
     assert row["repeat"] == 1 and row["verdict"] == "misleading"
-    assert row["conditions_source"] == "default"
+    assert row["conditions_source"] == (str(source) if use_old_conditions else "default")
     assert row["history"][2]["register"]["quote"] == BODY
     cli.main([*args, "--rejudge", str(first), "--rejudge", str(second)])
     assert events[-2:] == ["judge", "judge"] and events.count("find") == 2
@@ -58,6 +68,8 @@ def test_bench_semantic_search_repeats_and_rejudges_without_exposing_report_text
     total = json.loads(report.with_suffix(".repeat.json").read_text(encoding="utf-8"))
     assert total["runs"] == 2 and total["clean_rate"]["mean"] == 0
     output = capsys.readouterr().out
+    if use_old_conditions:
+        assert output.splitlines().count("옛 조건 variants 1건·people 1건은 버렸습니다") == 1
     assert all(marker not in output for marker in (BODY, "합성 질문", "합성 판정"))
     store = open_store(data, config)
     try:

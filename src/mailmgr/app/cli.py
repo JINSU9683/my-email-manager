@@ -417,8 +417,7 @@ def _print_summary(result: dict[str, Any]) -> None:
         f"대체 채점 {result.get('judge_backup', 0)}문항 · "
         f"답변 정확 {_percentage(result['answer_accuracy'])} · "
         f"모름 정확 {_percentage(result['unknown_accuracy'])} · "
-        f"출처 없는 사실 단위 {result['unsourced_units']}건 · "
-        f"다시 검색 초과 {result['research_over_two']}건"
+        f"출처 없는 사실 단위 {result['unsourced_units']}건"
     )
     if result.get("unscored"):
         print(f"채점 안 함 {result['unscored']}문항 (정답 문자열도 요점도 없음)")
@@ -1026,6 +1025,9 @@ def _qa_bench(args: argparse.Namespace) -> int:
                 except ValueError as exc:
                     print(exc, file=sys.stderr)
                     return 1
+                dropped_variants = sum(replay.dropped_variants for replay in replayed.values())
+                dropped_people = sum(replay.dropped_people for replay in replayed.values())
+                print(f"옛 조건 variants {dropped_variants}건·people {dropped_people}건은 버렸습니다")
             runtime = SearchRuntime(settings)
             runtime_cleanup = cleanup.enter_context(ExitStack())
             runtime_cleanup.callback(runtime.close)

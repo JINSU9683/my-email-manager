@@ -57,11 +57,15 @@ def test_searches_after_unknown_and_checks_resubmission():
     (search,) = deps.search.calls
     query, conditions = search
     assert query == QUESTION
-    assert {
-        key: conditions[key] for key in ("variants", "date_from", "date_to", "people", "in_attachments")
-    } == {"variants": (), "date_from": None, "date_to": None, "people": (), "in_attachments": True}
+    assert {key: conditions[key] for key in ("date_from", "date_to", "mail_ids", "in_attachments")} == {
+        "date_from": None,
+        "date_to": None,
+        "mail_ids": None,
+        "in_attachments": False,
+    }
     (step,) = forced_steps(result)
-    assert step["tool"] == "semantic_search" and step["conditions"] == {"query": QUESTION}
+    assert step["tool"] == "semantic_search"
+    assert step["conditions"] == {"query": QUESTION, "in_attachments": False}
     assert step["evidence_count"] == 1
     (event,) = [e for e in events if e.get("name") == "semantic_search"]
     correction = deps.llm.calls[2][1][-1]
@@ -125,7 +129,7 @@ def test_main_cannot_repeat_forced_search_conditions():
     deps = setup(
         unknown(),
         grade(),
-        tool("semantic_search", query="납품일은 언제인가요?", variants=[], people=[], in_attachments=True),
+        tool("semantic_search", query="납품일은 언제인가요?", in_attachments=False),
         unknown(),
         covered(),
     )

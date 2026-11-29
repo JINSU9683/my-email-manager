@@ -6,7 +6,7 @@
 
 ## 문서
 
-- [semantic_search 인자 정리](2026-11-29-semantic-search-args.md) - (계획) 다시 검색 턴 한도 제거, 인자 설명, 사람 조건 sender·recipient·to, 첨부 기본 끔과 조건 풀기 때 첨부 켜기, variants 제거
+- [semantic_search 인자 정리](2026-11-29-semantic-search-args.md) - (완료 2026-11-29) 다시 검색 턴 한도 제거, 인자 설명, 사람 조건 sender·recipient·to, 첨부 기본 끔과 조건 풀기 때 첨부 켜기, variants 제거
 - [서브 에이전트 동시 실행](2026-11-29-parallel-subagents.md) - (완료 2026-11-29, 측정에서 정답률이 오르지 않아 기본값 `off`) 외부 모델에서 근거 찾기·읽기 탐색을 최대 3개 동시에 실행하고 호출 순서대로 근거 번호를 매긴다
 - [검색 상위 후보의 사전 필터](2026-11-28-search-prefilter.md) - 조건 내 후보 누락 재현, 선택 방식별 검증과 합성 지연 비교
 - [주소록과 사람 찾기 구현](2026-11-28-address-book.md) - (진행 중) 가져오기 때 주소록, 서명 칸 나누기 LLM 단계와 서명 해시 저장, 주소록 키워드·임베딩 색인, find_people 새 출력, list_mails 완전한 주소 정확 일치

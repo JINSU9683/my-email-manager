@@ -145,6 +145,10 @@ class FakeRead:
         rows = sorted((m.row for m in self.mails.values()), key=lambda r: r.date or "", reverse=newest_first)
         return rows[offset : offset + limit]
 
+    def mail_ids_matching(self, query):
+        self.queries = [*getattr(self, "queries", []), query]
+        return frozenset(self.mails)
+
     def period_threads(self, date_from, date_to, *, include_record_only=False, candidates=40, keywords=()):
         call = (date_from, date_to, include_record_only, tuple(keywords))
         self.period_calls = [*getattr(self, "period_calls", []), call]

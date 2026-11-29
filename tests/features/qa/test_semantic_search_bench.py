@@ -21,6 +21,65 @@ def report_rows(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def test_load_conditions_drops_old_args(tmp_path):
+    report = tmp_path / "old.jsonl"
+    process = dict(
+        steps=[dict(tool="semantic_search", conditions=dict(query="합성 질의", variants=["변형"]))],
+        searched=[dict(query="합성 질의", people=["합성 인물"])],
+    )
+    empty = dict(steps=[dict(tool="semantic_search", conditions=dict(query="둘째", variants=[], people=[]))])
+    rows = [dict(id=qid, turns=[dict(process=p)]) for qid, p in (("a", process), ("b", empty))]
+    report.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    loaded = semantic_search_bench.load_conditions([report, report])
+
+    assert set(loaded) == {"a", "b"}
+    assert all({"variants", "people"}.isdisjoint(replay.conditions) for replay in loaded.values())
+    assert sum(replay.dropped_variants for replay in loaded.values()) == 1
+    assert sum(replay.dropped_people for replay in loaded.values()) == 1
+
+
+def test_old_conditions_keep_attachments_true(tmp_path):
+    report = tmp_path / "old.jsonl"
+    step = dict(tool="semantic_search", conditions=dict(query="옛 검색어"))
+    row = dict(id="a", turns=[dict(process=dict(steps=[step]))])
+    report.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    replay = semantic_search_bench.load_conditions([report])["a"]
+    assert replay.conditions["in_attachments"] is True
+
+    grade = {"quotes": [dict(source=1, quote=BODY)]}
+    for expected, conditions in ((True, replay), (False, None)):
+        deps = setup(grade)
+        result = semantic_search_bench.find_question(
+            question().turns[0], deps, Budget(), lambda: None, replay=conditions
+        )
+        assert deps.search.calls[0][1]["in_attachments"] is expected
+        assert result["conditions"]["in_attachments"] is expected
+        assert result["reported_mail_ids"] == [1]
+
+
+def test_load_conditions_replays_new_people_args(tmp_path):
+    report = tmp_path / "new.jsonl"
+    args = dict(query="새 검색어", sender="!me", recipient="김", to="김", in_attachments=False)
+    step = dict(tool="semantic_search", conditions=args)
+    row = dict(id="a", turns=[dict(process=dict(steps=[step]))])
+    report.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    replay = semantic_search_bench.load_conditions([report])["a"]
+    deps = setup({"quotes": [dict(source=1, quote=BODY)]})
+
+    result = semantic_search_bench.find_question(
+        question().turns[0], deps, Budget(), lambda: None, replay=replay
+    )
+
+    assert (deps.read.queries[0].sender, deps.read.queries[0].recipient, deps.read.queries[0].to) == (
+        "!me",
+        "김",
+        "김",
+    )
+    assert result["reported_mail_ids"] == [1]
+    assert result["conditions"]["in_attachments"] is False
+
+
 def test_uses_first_recorded_semantic_search_and_defaults_when_missing(tmp_path):
     report = tmp_path / "eval.jsonl"
     replay = dict(
@@ -64,9 +123,7 @@ def test_uses_first_recorded_semantic_search_and_defaults_when_missing(tmp_path)
         ("a", replay),
         (
             "b",
-            dict(
-                query="합성 질문", variants=[], date_from=None, date_to=None, people=[], in_attachments=True
-            ),
+            dict(query="합성 질문", date_from=None, date_to=None, in_attachments=False),
         ),
     ):
         deps = setup({"quotes": []})
@@ -74,8 +131,9 @@ def test_uses_first_recorded_semantic_search_and_defaults_when_missing(tmp_path)
             question(qid).turns[0], deps, Budget(), lambda: None, replay=conditions.get(qid)
         )
         query, kwargs = deps.search.calls[0]
-        actual = dict(query=query, **{name: kwargs[name] for name in expected if name != "query"})
-        assert json.loads(json.dumps(actual)) == expected
+        assert query == expected["query"]
+        for name in ("date_from", "date_to", "in_attachments"):
+            assert kwargs[name] == expected[name]
         assert result["conditions_source"] == (str(report) if qid == "a" else "default")
 
 
@@ -107,7 +165,7 @@ def test_condition_values_are_left_as_recorded_when_searched_is_missing(tmp_path
     query, kwargs = deps.search.calls[0]
     assert query == first["query"]
     assert kwargs["in_attachments"] is False
-    assert kwargs["people"] == ("합성 인물",)
+    assert kwargs["mail_ids"] is None
 
 
 def test_benchmark_matches_restored_candidates_and_registered_evidence():
@@ -137,9 +195,9 @@ def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
     sufficient = {"verdict": "sufficient", "reason": "합성 판정"}
     fixtures = iter(
         [
-            setup({"quotes": []}, outcomes=[unrelated]),
-            setup({"quotes": []}, outcomes=[ranked]),
-            setup({"quotes": [rejected]}, {"quotes": []}, outcomes=[ranked]),
+            setup({"quotes": []}, {"quotes": []}, outcomes=[unrelated, unrelated]),
+            setup({"quotes": []}, {"quotes": []}, outcomes=[ranked, ranked]),
+            setup({"quotes": [rejected]}, {"quotes": []}, {"quotes": []}, outcomes=[ranked, ranked]),
             setup(
                 dict(quotes=[], new_query="합성 고친 질의"),
                 {"quotes": [match]},
@@ -190,11 +248,11 @@ def test_stage_metrics_failure_classification_and_rejudge(tmp_path, capsys):
         first_round_hit_rate=0.6,
         any_round_hit_rate=0.8,
         avg_first_gold_rank=2,
-        gold_kept_rate=0.375,
+        gold_kept_rate=0.25,
         gold_registered=2,
         rejected_quotes=1,
         overlap_rate=0.4,
-        retry_rate=0.2,
+        retry_rate=0.8,
         rewrites=1,
         would_explore_rate=0.6,
         search_miss=1,
@@ -237,7 +295,15 @@ def test_resume_rejects_changed_search_conditions_or_explore_mode(tmp_path):
 
     replay = semantic_search_bench.ReplayedConditions(
         "eval.jsonl",
-        dict(query="바뀐 검색어", variants=[], date_from=None, date_to=None, people=[], in_attachments=True),
+        dict(
+            query="바뀐 검색어",
+            date_from=None,
+            date_to=None,
+            sender=None,
+            recipient=None,
+            to=None,
+            in_attachments=True,
+        ),
     )
     with pytest.raises(ValueError, match="현재 실행"):
         semantic_search_bench.answer_all(
@@ -262,14 +328,15 @@ def test_optional_reader_fallback_supplies_final_evidence_and_stays_in_nested_hi
 
     deps = setup(
         {"quotes": []},
+        {"quotes": []},
         tool("sh", command="cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[dict(source=2, quote=BODY)], note=""),
-        outcomes=[SearchOutcome((), False)],
+        outcomes=[SearchOutcome((), False)] * 2,
     )
     result = semantic_search_bench.find_question(
         question().turns[0], deps, Budget(), lambda: None, with_explore=True
     )
-    assert result["would_explore"] and result["strategies"] == ["explore"]
+    assert result["would_explore"] and result["strategies"] == ["relax", "explore"]
     assert not result["any_round_hit"] and result["gold_registered"] == 0
     assert result["reported_mail_ids"] == [1] and result["overlap"]
     assert json.loads(result["judge_input"])["evidence"]
@@ -416,8 +483,9 @@ def test_output_limit_is_a_grade_stage_not_a_run_failure(tmp_path):
 def test_semantic_search_bench_resumes_and_rejudges_legacy_benchmark_tag(tmp_path):
     report = tmp_path / "old.jsonl"
     questions = [question()]
+    deps = setup({"quotes": []}, {"quotes": []}, outcomes=[SearchOutcome((), False)] * 2)
     semantic_search_bench.answer_all(
-        questions, lambda task: task(setup({"quotes": []}), Budget(), lambda: None), repeat=1, report=report
+        questions, lambda task: task(deps, Budget(), lambda: None), repeat=1, report=report
     )
     row = report_rows(report)[0]
     assert row["benchmark"] == "semantic_search"

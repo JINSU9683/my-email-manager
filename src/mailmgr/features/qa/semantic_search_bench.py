@@ -28,10 +28,11 @@ FAILURE_STAGES = (
 
 class SearchConditions(TypedDict):
     query: str
-    variants: list[str]
     date_from: str | None
     date_to: str | None
-    people: list[str]
+    sender: str | None
+    recipient: str | None
+    to: str | None
     in_attachments: bool
 
 
@@ -39,20 +40,23 @@ class SearchConditions(TypedDict):
 class ReplayedConditions:
     source: str
     conditions: SearchConditions
+    dropped_variants: bool = False
+    dropped_people: bool = False
 
 
 def _conditions(query: str, recorded: Mapping[str, Any]) -> SearchConditions:
     return SearchConditions(
         query=query,
-        variants=recorded.get("variants", []),
         date_from=recorded.get("date_from"),
         date_to=recorded.get("date_to"),
-        people=recorded.get("people", []),
-        in_attachments=recorded.get("in_attachments", True),
+        sender=recorded.get("sender"),
+        recipient=recorded.get("recipient"),
+        to=recorded.get("to"),
+        in_attachments=recorded.get("in_attachments", False),
     )
 
 
-def _first_search(row: Mapping[str, Any]) -> SearchConditions | None:
+def _first_search(row: Mapping[str, Any], source: str) -> ReplayedConditions | None:
     turns = row.get("turns") or ()
     if not turns:
         return None
@@ -74,14 +78,21 @@ def _first_search(row: Mapping[str, Any]) -> SearchConditions | None:
         ),
         {},
     )
-    return _conditions(
-        query,
-        arguments
+    # 첨부 설정이 기록되지 않은 보고서는 당시의 기본값으로 재현한다.
+    recorded = (
+        {"in_attachments": True}
+        | arguments
         | {
             key: applied[key]
-            for key in ("date_from", "date_to", "people", "in_attachments")
+            for key in ("date_from", "date_to", "sender", "recipient", "to", "in_attachments")
             if key in applied
-        },
+        }
+    )
+    return ReplayedConditions(
+        source,
+        _conditions(query, recorded),
+        dropped_variants=bool(arguments.get("variants") or applied.get("variants")),
+        dropped_people=bool(arguments.get("people") or applied.get("people")),
     )
 
 
@@ -95,8 +106,8 @@ def load_conditions(reports: Sequence[Path]) -> dict[str, ReplayedConditions]:
                         continue
                     row = json.loads(line)
                     qid = row["id"]
-                    if qid not in by_id and (conditions := _first_search(row)) is not None:
-                        by_id[qid] = ReplayedConditions(str(report), conditions)
+                    if qid not in by_id and (replay := _first_search(row, str(report))) is not None:
+                        by_id[qid] = replay
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             raise ValueError("검색 조건 보고서를 읽을 수 없습니다") from None
     return by_id

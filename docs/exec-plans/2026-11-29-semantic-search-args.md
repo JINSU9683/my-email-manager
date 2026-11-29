@@ -2,7 +2,7 @@
 type: Execution Plan
 title: semantic_search 인자 정리
 description: 다시 검색 턴 한도 제거, 인자 설명, 사람 조건 sender·recipient·to, 첨부 기본 끔과 조건 풀기 때 첨부 켜기, variants 제거
-status: planned
+status: completed
 last_updated: 2026-11-29
 ---
 
@@ -52,13 +52,13 @@ last_updated: 2026-11-29
 - Produces: `next_strategy(tried, *, new_query=None, can_relax=False) -> Strategy | None`. `research_used` 인자를 없앤다. `can_relax`는 Task 3에서 첨부 꺼짐까지 포함한다. 이 Task에서는 지금의 `has_filters` 값을 넘긴다.
 - `Ledger.use_research() -> None`: 사용 횟수만 1 올린다(잠금 유지, 자식 장부는 부모로 위임). `MAX_RESEARCH`는 지운다.
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_research_not_limited_per_turn`: 한 턴에서 `semantic_search` 세 번이 각각 다시 검색을 쓴다. 세 번째도 `research_limit`으로 끝나지 않고, `ledger.research_used == 3` 이상이다.
   - `test_strategy_order_once_each`: `tried=[]`에서 새 검색어가 있으면 `rewrite`. `tried=["rewrite"]`에 `can_relax=True`면 `relax`. `tried=["rewrite","relax"]`면 `okf`. 셋 다 쓰면 `None`.
-- [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/qa -k "research or strategy" -q`
-- [ ] **Step 3: 구현** — 위 시그니처. `direct` 모드의 `if tried or not ledger.use_research()`는 `if tried`로 바꾸고 사용 횟수를 센다. 평가의 `research_over_two` 계산·집계·CLI 출력("다시 검색 초과")을 지운다. 옛 보고서에 그 칸이 있어도 읽기(`qa track`·`--rejudge`·`--resume`)가 깨지지 않게 한다.
-- [ ] **Step 4: 통과 확인** — `uv run pytest -q`
-- [ ] **Step 5: 커밋** — `feat: 다시 검색의 턴 전체 횟수 한도 제거`
+- [x] **Step 2: 실패 확인** — `uv run pytest tests/features/qa -k "research or strategy" -q`
+- [x] **Step 3: 구현** — 위 시그니처. `direct` 모드의 `if tried or not ledger.use_research()`는 `if tried`로 바꾸고 사용 횟수를 센다. 평가의 `research_over_two` 계산·집계·CLI 출력("다시 검색 초과")을 지운다. 옛 보고서에 그 칸이 있어도 읽기(`qa track`·`--rejudge`·`--resume`)가 깨지지 않게 한다.
+- [x] **Step 4: 통과 확인** — `uv run pytest -q`
+- [x] **Step 5: 커밋** — `feat: 다시 검색의 턴 전체 횟수 한도 제거`
 
 ### Task 2: 검색 서비스의 `mail_ids` 사전 필터
 
@@ -70,12 +70,12 @@ last_updated: 2026-11-29
 - Produces: 검색 서비스 `search(..., mail_ids: Collection[int] | None = None)`. `None`이면 지금과 같다. 집합이면 `_mail_eligibility`에 `m.id IN (SELECT value FROM json_each(?))`를 더하고 사전 필터를 켠다(`prefilter=True`). 복원 메일은 `with_carrier_matches`로 지금 기간 조건과 같게 처리한다.
 - 검색 탭 API는 이 칸을 받지 않는다. 클라이언트 `filters`에 넣어도 무시한다.
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_mail_ids_prefilter_limits_candidates`: 합성 메일 3통에 같은 낱말이 있고 `mail_ids={2}`이면 후보는 2번뿐이다.
   - `test_mail_ids_prefilter_allows_restored_by_carrier`: 복원 메일의 담은 메일이 집합에 있으면 복원 메일 후보가 남는다.
   - `test_search_api_ignores_mail_ids_filter`: 검색 API에 `filters.mail_ids`를 보내도 결과가 같다.
-- [ ] **Step 2~4**: 실패 확인 → 구현 → `uv run pytest -q`
-- [ ] **Step 5: 커밋** — `feat: 검색 서비스에 메일 번호 사전 필터`
+- [x] **Step 2~4**: 실패 확인 → 구현 → `uv run pytest -q`
+- [x] **Step 5: 커밋** — `feat: 검색 서비스에 메일 번호 사전 필터`
 
 ### Task 3: `semantic_search` 인자와 설명
 
@@ -91,15 +91,15 @@ last_updated: 2026-11-29
 - 조건 풀기: `can_relax = bool(date_from or date_to or sender or recipient or to or not in_attachments)`. 풀면 기간·사람을 지우고 `in_attachments=True`. 조건 기록 `conditions`: `query, date_from, date_to, sender, recipient, to, in_attachments`(빈 값은 넣지 않아도 된다. 지금 기록 모양 규칙을 따른다).
 - 사람 조건이 있고 `mail_ids_matching`이 빈 집합이면 검색 포트를 부르지 않고 후보 0으로 처리한다.
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_semantic_search_spec_args`: 스펙 properties 키가 정확히 `{query, period, sender, recipient, to, in_attachments}`이고, `in_attachments.default is False`다. 도구·`query`·`period`·`in_attachments` 설명이 설계 문구를 포함한다.
   - `test_semantic_search_rejects_variants`: `variants`를 보내면 인자 오류다.
   - `test_sender_filter_uses_list_mails_rules`: 합성 메일(나→A, B→나, C→나 참조)에서 `sender="me"`·`recipient="me"`·`to="!me"`가 `list_mails`와 같은 메일 집합으로 검색을 거른다.
   - `test_me_unknown_relaxes`: 내 주소가 없고 `sender="me"`이면 검색 포트 호출 없이 조건 풀기로 다시 찾고, 두 번째 검색은 사람 조건 없이 `in_attachments=True`다.
   - `test_relax_turns_on_attachments_without_other_filters`: 조건 없이 첫 검색이 후보 0이면 조건 풀기로 `in_attachments=True` 재검색을 한다.
   - `direct` 모드도 같은 두 경우(빈 결과 → 조건 풀기 때 첨부 켬)를 확인한다.
-- [ ] **Step 2~4**: 실패 확인 → 구현 → `uv run pytest -q`
-- [ ] **Step 5: 커밋** — `feat: semantic_search 인자 정리(사람 조건 분리·첨부 기본 끔·variants 제거·설명)`
+- [x] **Step 2~4**: 실패 확인 → 구현 → `uv run pytest -q`
+- [x] **Step 5: 커밋** — `feat: semantic_search 인자 정리(사람 조건 분리·첨부 기본 끔·variants 제거·설명)`
 
 ### Task 4: 근거 찾기 벤치마크와 기록 호환
 
@@ -111,15 +111,15 @@ last_updated: 2026-11-29
 - `load_conditions`는 옛 조건의 `variants`·`people`을 버리고, 버린 문항 수를 `ReplayedConditions`(또는 반환값)에 담는다. CLI가 "옛 조건 variants N건·people M건은 버렸습니다"를 한 줄 출력한다.
 - 옛 조건에 `in_attachments`가 없으면 옛 기본값 `true`로 재현한다(그때 실제로 쓴 값). 새 기본 조건(`_conditions`)은 `false`다.
 
-- [ ] **Step 1: 실패하는 시험** — `test_load_conditions_drops_old_args`(옛 줄에 `variants`·`people` → 재현 조건에 없고 개수가 센다), `test_old_conditions_keep_attachments_true`.
-- [ ] **Step 2~4**: 실패 확인 → 구현 → `uv run pytest -q`
-- [ ] **Step 5: 커밋** — `feat: 근거 찾기 벤치마크의 옛 조건 호환`
+- [x] **Step 1: 실패하는 시험** — `test_load_conditions_drops_old_args`(옛 줄에 `variants`·`people` → 재현 조건에 없고 개수가 센다), `test_old_conditions_keep_attachments_true`.
+- [x] **Step 2~4**: 실패 확인 → 구현 → `uv run pytest -q`
+- [x] **Step 5: 커밋** — `feat: 근거 찾기 벤치마크의 옛 조건 호환`
 
 ### Task 5: 문서 동기화와 전체 검증
 
 **Files:**
 - Modify: `docs/design-docs/agent-qa-tools.md`(코드에서 도구 설명·글자 수 다시 뽑기, `list_unreplied` 줄 포함), `docs/ARCHITECTURE.md`, `overview/index.html`(`overview/OVERVIEW_GUIDE.md` 규칙), 이 계획 문서 체크와 `status: completed`, `docs/exec-plans/index.md` 줄
 
-- [ ] **Step 1**: 실제 코드 확인 → `ARCHITECTURE.md` → `overview/index.html` 순서로 동기화한다(다시 검색 한도, `semantic_search` 인자, 첨부 기본 끔).
-- [ ] **Step 2: 전체 검증** — `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`, `graphify update .`. 모두 종료 0.
-- [ ] **Step 3: 커밋** — `docs: semantic_search 인자 정리 구조 동기화`
+- [x] **Step 1**: 실제 코드 확인 → `ARCHITECTURE.md` → `overview/index.html` 순서로 동기화한다(다시 검색 한도, `semantic_search` 인자, 첨부 기본 끔).
+- [x] **Step 2: 전체 검증** — `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`, `graphify update .`. 모두 종료 0.
+- [x] **Step 3: 커밋** — `docs: semantic_search 인자 정리 구조 동기화`

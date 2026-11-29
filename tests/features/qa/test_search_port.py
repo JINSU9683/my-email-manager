@@ -48,10 +48,9 @@ def test_search_port_returns_passages_and_passes_filters(qa_store: Store) -> Non
 
     result = port.search(
         "납기",
-        variants=("일정",),
         date_from="2026-01-01",
         date_to="2026-11-14",
-        people=("김",),
+        mail_ids=frozenset({1}),
         in_attachments=False,
         ready_wait=15,
         check_cancel=cancel,
@@ -64,8 +63,9 @@ def test_search_port_returns_passages_and_passes_filters(qa_store: Store) -> Non
     assert fake.kwargs["rewrite"] is False and fake.kwargs["mode"] == "hybrid"
     assert fake.kwargs["attachments"] is False and fake.kwargs["ready_wait"] == 15
     assert fake.kwargs["check_cancel"] is cancel
-    assert fake.kwargs["previous_rewrite"] == {"query": "납기", "variants": ["일정"]}
-    assert fake.kwargs["filters"] == {"from": "2026-01-01", "to": "2026-11-14", "people": ["김"]}
+    assert "previous_rewrite" not in fake.kwargs
+    assert fake.kwargs["filters"] == {"from": "2026-01-01", "to": "2026-11-14"}
+    assert fake.kwargs["mail_ids"] == {1}
 
 
 def test_search_filters_excluded_purged_and_unowned_files(qa_store: Store) -> None:
@@ -183,14 +183,14 @@ def test_grader_chunks_match_first_then_cosine_distance_or_source_order(qa_store
         conn.execute("UPDATE chunk_vec SET embedding=? WHERE chunk_id=?", (vector, chunk_id))
 
     port = QaSearch(conn, SearchService(fake), QaReader(conn, qa_store.data_dir, qa_store.config))
-    (hit,) = port.search("문서", evidence_chunks=3).candidates
+    (hit,) = port.search("문서", evidence_chunks=3, in_attachments=True).candidates
     assert hit.text == "문서 전체 텍스트"
     assert [c.part for c in hit.other_chunks] == ["image_text", "mail_body"]
     assert hit.other_chunks[0].text == "그림 설명\n그림 속 합성 글자"
     assert [c.distance_rank for c in hit.other_chunks] == [1, 2]
 
     fake.down = True
-    result = port.search("문서", evidence_chunks=3)
+    result = port.search("문서", evidence_chunks=3, in_attachments=True)
     assert result.keyword_only
     (hit,) = result.candidates
     assert hit.text == "문서 전체 텍스트"

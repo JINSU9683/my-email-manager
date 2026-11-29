@@ -8,7 +8,6 @@ from threading import Lock
 from typing import Literal
 
 from mailmgr.core.markdown.excerpt import matched_excerpt, table_header
-from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 
 @dataclass(frozen=True)
@@ -318,20 +317,10 @@ class Ledger:
         with self._research_lock:
             return self._research_used
 
-    @research_used.setter
-    def research_used(self, used: int) -> None:
+    def use_research(self) -> None:
+        """턴에서 사용한 다시 검색을 한 번 센다."""
         if self._parent is not None:
-            self._parent.research_used = used
-        else:
-            with self._research_lock:
-                self._research_used = used
-
-    def use_research(self) -> bool:
-        """턴 전체 2회 상한 안에서 다시 검색 횟수를 예약한다."""
-        if self._parent is not None:
-            return self._parent.use_research()
+            self._parent.use_research()
+            return
         with self._research_lock:
-            if self._research_used >= MAX_RESEARCH:
-                return False
             self._research_used += 1
-            return True
