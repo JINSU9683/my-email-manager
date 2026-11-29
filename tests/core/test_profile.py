@@ -21,6 +21,16 @@ def test_profile_roundtrip_and_validation(tmp_path: Path) -> None:
     assert load_profile(config) == Profile(("다른 이름",), ("other@example.test",))
 
 
+def test_profile_work_is_one_normalized_sentence(tmp_path: Path) -> None:
+    # 2026-11-29 사용자 결정: 주요 업무 한 문장(200자)을 직접 적는다. 비어 있으면 빈 글.
+    config = ConfigStore(tmp_path)
+    assert load_profile(config).work == ""
+    save_profile(config, Profile(("홍길동",), ("me@x",), "  모터 제어 SW\n검증과 일정 관리  "))
+    assert load_profile(config) == Profile(("홍길동",), ("me@x",), "모터 제어 SW 검증과 일정 관리")
+    with pytest.raises(ValidationError):
+        save_profile(config, Profile((), (), "가" * 201))
+
+
 @pytest.mark.parametrize(
     "profile",
     [

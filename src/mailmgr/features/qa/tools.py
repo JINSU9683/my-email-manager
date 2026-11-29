@@ -30,7 +30,7 @@ from mailmgr.features.qa.explore import (
     find_attachment,
     row_header,
 )
-from mailmgr.features.qa.filter_tools import PEOPLE_LIMIT, digest_period, find_people
+from mailmgr.features.qa.filter_tools import digest_period, find_people
 from mailmgr.features.qa.inquiry import unreplied
 from mailmgr.features.qa.main_shell import MAIN_SH, MainShell
 from mailmgr.features.qa.ports import (
@@ -256,8 +256,8 @@ MAIN_TOOLS = (
     _spec(
         "find_people",
         "이름·부서·직함·기관·주소 일부로 메일에 나온 사람을 찾아 주소, 기관·부서·직함, 그 사람이 최근 보낸 "
-        "스레드와 가장 많이 보낸 스레드를 본다. 나는 따로 한 줄로 보인다. 찾은 주소는 list_mails의 "
-        "sender·recipient·to에 그대로 넣고, 동명이인은 주소로 가린다",
+        "스레드와 가장 많이 보낸 스레드를 본다. 찾은 주소는 다른 도구의 "
+        "사람 조건(sender·recipient·to)에 그대로 넣고, 동명이인은 주소로 가린다",
         {
             "query": {
                 "type": "string",
@@ -265,13 +265,6 @@ MAIN_TOOLS = (
                 "maxLength": 100,
                 "description": "찾을 말. 이름(이수연), 부서·직함(PE팀 팀장), 기관(한결), 주소 일부(suyeon). "
                 "여러 낱말이면 함께 맞는 사람부터",
-            },
-            "limit": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 15,
-                "default": 5,
-                "description": "보일 사람 수",
             },
         },
         "query",
@@ -1090,9 +1083,7 @@ class Executor:
             if shell_result.repeated:
                 extra_record["repeated"] = True
         elif call.name == "find_people":
-            raw, conditions = find_people(
-                self.deps, self.ledger, args["query"], args.get("limit", PEOPLE_LIMIT), self._fits
-            )
+            raw, conditions = find_people(self.deps, self.ledger, args["query"], self._fits)
             text = bounded(raw)
         elif call.name == "digest_period":
             raw, conditions = digest_period(

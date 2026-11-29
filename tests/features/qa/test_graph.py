@@ -12,7 +12,7 @@ from mailmgr.features.qa import tools
 from mailmgr.features.qa.compact import trim_messages
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.graph import run
-from mailmgr.features.qa.ports import MailText, SearchOutcome
+from mailmgr.features.qa.ports import Identity, MailText, SearchOutcome
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .fakes import BODY, SIGNATURES, Coverage, RoutedLlm, RoutedSearch, covered, row, setup, signed, tool
@@ -305,6 +305,32 @@ def test_in_run_trimming_keeps_evidence_citable():
         for stage, ms, ts, _ in deps.llm.calls
         if stage == "qa_main"
     )
+
+
+def _first_message(deps) -> str:
+    stage, messages, _, _ = deps.llm.calls[0]
+    assert stage == "qa_main"
+    return next(m.text for m in messages if isinstance(m, HumanMessage))
+
+
+def test_first_message_carries_my_affiliation_and_work():
+    # 2026-11-29 사용자 결정: 내 기관·부서·직함(주소록)과 주요 업무(프로필)를 내 주소 뒤에 둔다.
+    deps = setup(tool("submit_answer", answer="", not_found=[]))
+    deps.read.owner = Identity(
+        ("me@x",), ("나",), org="볼트", dept="PE팀", title="책임", work="모터 제어 SW 검증"
+    )
+    run("질문", deps=deps)
+    lines = _first_message(deps).splitlines()
+    mine = lines.index("내 주소: ('me@x',)")
+    assert lines[mine + 1 : mine + 3] == ["내 소속: 볼트 · PE팀 · 책임", "내 주요 업무: 모터 제어 SW 검증"]
+
+
+def test_first_message_skips_missing_affiliation_and_work():
+    deps = setup(tool("submit_answer", answer="", not_found=[]))
+    deps.read.owner = Identity(("me@x",), ("나",), dept="PE팀")
+    run("질문", deps=deps)
+    text = _first_message(deps)
+    assert "내 소속: PE팀\n" in text and "내 주요 업무" not in text
 
 
 def test_main_calls_never_exceed_max_calls():

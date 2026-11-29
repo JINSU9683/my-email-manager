@@ -18,6 +18,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.config.profile import load_profile
 from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
 from mailmgr.core.contacts import contact_fields, field_changes, is_department
 from mailmgr.core.markdown.documents import label
@@ -271,7 +272,15 @@ class QaReader:
 
     def identity(self) -> Identity:
         value = owner_identity(self.conn, self.config)
-        return Identity(value.addresses, value.names)
+        mine = next((r for a in value.addresses if (r := self.contact(a)) is not None), None)
+        return Identity(
+            value.addresses,
+            value.names,
+            org=(mine.org or "") if mine else "",
+            dept=(mine.dept or "") if mine else "",
+            title=(mine.title or "") if mine else "",
+            work=load_profile(self.config).work,
+        )
 
     def _where(self, query: MailQuery) -> tuple[str, list[Any]]:
         where, args = mailbox_filter(

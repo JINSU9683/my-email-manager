@@ -258,10 +258,14 @@ def test_profile_card_add_remove_and_detected_read_only(screen):
     page.get_by_role("button", name="이름 추가", exact=True).click()
     page.get_by_label("추가할 이메일 주소").fill("ME@X")
     page.get_by_role("button", name="주소 추가", exact=True).click()
+    profile.get_by_label("주요 업무", exact=True).fill("  인버터 시험 일정 관리  ")
     profile.get_by_role("button", name="프로필 저장", exact=True).click()
     profile.get_by_text("프로필을 저장했습니다.", exact=True).wait_for()
     saved = page.request.get(base + "/api/settings/profile").json()
     assert saved["names"] == ["홍길동"] and saved["addresses"] == ["me@x"]
+    # 주요 업무는 저장할 때 앞뒤 공백을 줄여 돌려받는다.
+    assert saved["work"] == "인버터 시험 일정 관리"
+    expect(profile.get_by_label("주요 업무", exact=True)).to_have_value("인버터 시험 일정 관리")
     detected = profile.get_by_role("group", name="자동 감지한 값")
     expect(detected.get_by_text("자동 이름", exact=True)).to_be_visible()
     expect(detected.get_by_text("detected@x", exact=True)).to_be_visible()

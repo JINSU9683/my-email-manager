@@ -15,6 +15,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.ingestion.contacts import refresh_contacts
 from mailmgr.features.qa.ports import (
     AttachmentMatches,
+    ContactRecord,
     Identity,
     MailDetails,
     MailGroup,
@@ -829,6 +830,17 @@ def test_okf_read_rejects_existing_forbidden_files(qa_store: Store, tmp_path: Pa
 def test_identity_empty_without_profile_and_sent_folder(qa_store: Store) -> None:
     save_profile(qa_store.config, Profile((), ()))
     assert reader(qa_store).identity() == Identity((), ())
+
+
+def test_identity_carries_my_affiliation_and_work(qa_store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 2026-11-29 사용자 결정: 주소록의 내 기관·부서·직함과 프로필의 주요 업무를 신원에 싣는다.
+    save_profile(qa_store.config, Profile(("홍길동",), ("me@x",), "모터 제어 SW 검증"))
+    port = reader(qa_store)
+    mine = ContactRecord("me@x", "홍길동", "볼트", "PE팀", "책임")
+    monkeypatch.setattr(port, "contact", lambda address: mine if address == "me@x" else None)
+    identity = port.identity()
+    mine_fields = (identity.org, identity.dept, identity.title, identity.work)
+    assert mine_fields == ("볼트", "PE팀", "책임", "모터 제어 SW 검증")
 
 
 def test_mailbox_filter_maps_query_to_mailbox_params(qa_store: Store) -> None:

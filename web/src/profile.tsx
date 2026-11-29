@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { request } from './http.ts'
 
-type Profile = { names: string[]; addresses: string[]; detected_names: string[]; detected_addresses: string[] }
+type Profile = { names: string[]; addresses: string[]; work: string; detected_names: string[]; detected_addresses: string[] }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
 
 export function ProfileCard() {
@@ -31,7 +31,7 @@ export function ProfileCard() {
     const names = name.trim() ? [...profile.names, name.trim()] : profile.names
     const addresses = address.trim() ? [...profile.addresses, address.trim()] : profile.addresses
     try {
-      setProfile(await request<Profile>('/settings/profile', { names, addresses }, undefined, 'PUT'))
+      setProfile(await request<Profile>('/settings/profile', { names, addresses, work: profile.work }, undefined, 'PUT'))
       setName(''); setAddress(''); setMessage('프로필을 저장했습니다.')
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
@@ -46,6 +46,8 @@ export function ProfileCard() {
       <ul className="profile-values">{profile.addresses.map((value, index) => <li key={index}><span>{value}</span><button aria-label={`${value} 주소 삭제`} onClick={() => remove('addresses', index)}>삭제</button></li>)}</ul>
       <label>추가할 이메일 주소<input type="text" inputMode="email" value={address} onChange={e => setAddress(e.target.value)} /></label>
       <div className="actions"><button disabled={!address.trim()} onClick={() => add('addresses', address)}>주소 추가</button></div>
+      <h3>주요 업무</h3><p className="muted">맡은 일을 한 문장으로, 최대 200자. 질문 탭 에이전트가 “내 일”, “우리 팀” 같은 질문의 기준으로 씁니다.</p>
+      <label>주요 업무<input value={profile.work} maxLength={200} onChange={e => { setProfile({ ...profile, work: e.target.value }); setMessage('') }} /></label>
       <div className="actions"><button onClick={() => void save()}>프로필 저장</button></div>
     </fieldset>
     <div role="group" aria-label="자동 감지한 값"><h3>자동 감지한 값 · 읽기 전용</h3>

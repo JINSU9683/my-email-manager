@@ -19,7 +19,7 @@ from mailmgr.features.qa.ports import Deps, MailRow, PeriodThread, ThreadMember,
 from mailmgr.features.qa.report import row_header
 from mailmgr.features.qa.thread_view import VerifiedCardItem, card_items, day
 
-PEOPLE_LIMIT = 5
+PEOPLE_LIMIT = 10  # 늘 최대 10명(2026-11-29 사용자 결정, limit 인자 없음)
 PEOPLE_CHARS = 1500  # 사람 찾기 결과 글 한도(표지 제외). 도구 결과 한도 3,000자보다 짧게 둔다
 DIGEST_LIMIT = 8
 DIGEST_CANDIDATES = 60
@@ -63,18 +63,13 @@ PEOPLE_COLUMNS = [
 
 
 def find_people(
-    deps: Deps, ledger: Ledger, query: str, limit: int, fits: Callable[[str], bool]
+    deps: Deps, ledger: Ledger, query: str, fits: Callable[[str], bool]
 ) -> tuple[str, dict[str, object]]:
-    conditions: dict[str, object] = {"query": query, "limit": limit}
+    conditions: dict[str, object] = {"query": query}
     ledger.record_search(dict(tool="find_people", **conditions))
     me = deps.read.identity()
-    shown, total = deps.read.contacts(query, limit, exclude=me.addresses)
-    mine = next((r for a in me.addresses if (r := deps.read.contact(a)) is not None), None)
-    me_line = ""
-    if mine is not None:
-        me_line = "나: " + _contact_line(replace(mine, name=(me.names or (mine.name,))[0]))
-    elif me.addresses:
-        me_line = f"나: {(me.names or ('나',))[0]} <{me.addresses[0]}>"
+    # 나는 목록에서만 뺀다. 내 소속은 메인 첫 메시지에 있다(2026-11-29 사용자 결정, "나:" 줄 없음).
+    shown, _ = deps.read.contacts(query, PEOPLE_LIMIT, exclude=me.addresses)
 
     blocks: list[list[str]] = []
     rows: list[list[object]] = []
@@ -107,32 +102,41 @@ def find_people(
         )
     # 장부 번호는 등록 전에 정해져 있어, 글 길이로 사람을 먼저 뺀 뒤 보인 사람만 등록한다.
     n = ledger.next_number
-    body = [me_line] if me_line else []
 
-    def render(count: int) -> str:
+    def render(count: int, bare: int) -> str:
+        # 후보는 키워드·벡터 상위를 합친 순위 목록이라 전체 인원은 보이지 않는다(2026-11-29 사용자 결정).
         if not shown:
             head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · 맞는 사람 없음'
-        elif total > count:
-            head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명 중 {count}명'
         else:
-            head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · {total}명'
+            head = f'조회 조건 [{n}]: 사람 찾기 "{query}" · 가까운 순 {count}명'
         domains = Counter(r.address.split("@")[-1] for r in shown[:count])
         domain_lines = (
             ["도메인: " + ", ".join(f"{d} {c}명" for d, c in domains.most_common())] if domains else []
         )
-        tail = [f"외 {total - count}명"] if count < total and shown else []
-        return "\n".join(
-            [head, *body, *(x for b in blocks[:count] for x in b), *tail, *domain_lines, *mention_lines]
-        )
+        # 뒤 bare명은 사람 줄만 보이고 스레드 줄을 뺀다.
+        people = (x for i, b in enumerate(blocks[:count]) for x in (b[:1] if i >= count - bare else b))
+        return "\n".join([head, *people, *domain_lines, *mention_lines])
 
-    # 결과가 넘치면 사람(그 사람의 스레드 줄 포함)을 뒤에서부터 뺀다.
-    count = len(blocks)
-    while count and not (len(text := render(count)) <= PEOPLE_CHARS and fits(text)):
-        count -= 1
+    def ok(text: str) -> bool:
+        return len(text) <= PEOPLE_CHARS and fits(text)
+
+    # 결과가 넘치면 뒷사람부터 스레드 줄을 빼고(2026-11-29 사용자 결정), 모두 빼도 넘칠 때만 뒤 사람을 뺀다.
+    count, bare = len(blocks), 0
+    while count and not ok(render(count, bare)):
+        if bare < count:
+            bare += 1
+        else:
+            count, bare = count - 1, 0
+    if count and bare:
+        # 장부 행도 보인 것과 맞춘다: 스레드 줄을 뺀 사람은 스레드 칸을 비운다.
+        thread_cols = (PEOPLE_COLUMNS.index("recent_thread"), PEOPLE_COLUMNS.index("busiest_thread"))
+        for row in rows[count - bare : count]:
+            for col in thread_cols:
+                row[col] = None
     mail_ids = list(dict.fromkeys(m for evidence in evidences[:count] for m in evidence))
     conditions.update(columns=PEOPLE_COLUMNS, rows=rows[:count])
     ledger.add_query("find_people", conditions, count, mail_ids=mail_ids, label="사람 찾기")
-    return render(count), conditions
+    return render(count, bare), conditions
 
 
 @dataclass

@@ -18,6 +18,11 @@ from mailmgr.features.qa.domain.people import ContactRecord as ContactRecord
 class Identity:
     addresses: tuple[str, ...]
     names: tuple[str, ...]
+    # 주소록의 내 서명 칸과 프로필의 주요 업무(2026-11-29). 모르면 빈 글.
+    org: str = ""
+    dept: str = ""
+    title: str = ""
+    work: str = ""
 
 
 @dataclass(frozen=True)

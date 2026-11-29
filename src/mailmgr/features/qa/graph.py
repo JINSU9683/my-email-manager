@@ -394,6 +394,11 @@ def build_graph(
             f"오늘: {now.isoformat()} 요일: {weekday} PC 시간대: {now.tzname()}\n"
             f"사용자 이름: {identity.names}\n내 주소: {identity.addresses}\n"
         )
+        # 내 소속(주소록)과 주요 업무(프로필)는 있을 때만 넣는다(2026-11-29 사용자 결정).
+        if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
+            context += f"내 소속: {affiliation}\n"
+        if identity.work:
+            context += f"내 주요 업무: {identity.work}\n"
         previous_turns: list[Turn] = []
         for turn in history:
             citations = turn.get("citations", ())

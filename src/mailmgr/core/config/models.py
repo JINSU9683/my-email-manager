@@ -95,10 +95,19 @@ class ProfileDocument(ConfigModel):
         Field(default_factory=list, max_length=20)
     )
 
+    # 주요 업무 한 문장(2026-11-29 사용자 결정). 질문 에이전트의 첫 메시지에 넣는다.
+    work: Annotated[str, Field(max_length=200)] = ""
+
     @field_validator("addresses")
     @classmethod
     def normalized_addresses(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(address.lower() for address in value))
+
+    @field_validator("work", mode="before")
+    @classmethod
+    def one_line_work(cls, value: object) -> object:
+        # 앞뒤 공백과 줄바꿈을 한 칸으로 줄인 뒤 길이를 잰다.
+        return " ".join(value.split()) if isinstance(value, str) else value
 
 
 class QaDocument(ConfigModel):

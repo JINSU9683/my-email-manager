@@ -447,20 +447,21 @@ def test_find_people_shows_fields_and_threads_not_signatures():
     ledger = Ledger()
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="PE팀 팀장"))
     lines = text.splitlines()
-    assert lines[1] == '조회 조건 [1]: 사람 찾기 "PE팀 팀장" · 2명'
-    assert lines[2] == "나: 나 <me@x> · 볼트 · PE팀 · 책임연구원"
+    assert lines[1] == '조회 조건 [1]: 사람 찾기 "PE팀 팀장" · 가까운 순 2명'
+    # 2026-11-29 사용자 결정: 나는 목록에서 빼고 "나:" 줄도 보이지 않는다(내 소속은 메인 첫 메시지).
+    assert not any(line.startswith("나:") for line in lines) and "me@x" not in text
     # 바뀐 칸은 지금 값 뒤에 바로 앞 값을 짧게 붙인다(날짜 없음).
     assert (
-        lines[3] == "1. 이수연 <lee@v.example> · 볼트모빌리티㈜ · "
+        lines[2] == "1. 이수연 <lee@v.example> · 볼트모빌리티㈜ · "
         "파워트레인개발실 PE팀(이전 차량개발PM팀) · 팀장(이전 책임)"
     )
-    assert lines[4] == "   최근 보낸 스레드: thread:475 [주간] PE팀 주간 회의 결과"
-    assert lines[5] == "   가장 많이 보낸 스레드: thread:240 게이트 드라이버 공용 검토 회의"
-    assert lines[6] == "2. 파워트레인개발실 전체 <ptd-all@v.example>"
+    assert lines[3] == "   최근 보낸 스레드: thread:475 [주간] PE팀 주간 회의 결과"
+    assert lines[4] == "   가장 많이 보낸 스레드: thread:240 게이트 드라이버 공용 검토 회의"
+    assert lines[5] == "2. 파워트레인개발실 전체 <ptd-all@v.example>"
     assert lines[-1] == "도메인: v.example 2명"
     for word in ("서명", "보낸 메일", "통(", "받는 사람·참조"):
         assert word not in text
-    assert deps.read.contact_calls == [("PE팀 팀장", 5)]  # 기본 5명
+    assert deps.read.contact_calls == [("PE팀 팀장", 10)]  # 늘 10명
     evidence = ledger.get(1)
     assert evidence.kind == "query" and evidence.tool == "find_people"
     assert evidence.mail_ids == (9, 3)
@@ -488,13 +489,25 @@ def test_find_people_shows_fields_and_threads_not_signatures():
     ]
 
 
-def test_find_people_truncates_and_counts_the_rest():
+def test_find_people_shows_up_to_ten_without_total():
+    # 2026-11-29 사용자 결정: limit 인자 없이 늘 최대 10명을 보인다.
     deps = setup()
-    deps.read.contact_records = _contacts()
-    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v", limit=1))
+    deps.read.contact_records = [ports.ContactRecord(f"p{i}@v.example", f"사람{i}") for i in range(1, 13)]
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v"))
     lines = text.splitlines()
-    assert lines[1] == '조회 조건 [1]: 사람 찾기 "v" · 2명 중 1명'
-    assert "외 1명" in lines and "파워트레인개발실 전체" not in text
+    assert deps.read.contact_calls == [("v", 10)]
+    # 2026-11-29 사용자 결정: 후보 순위 목록이라 전체 인원("12명 중", "외 2명")은 보이지 않는다.
+    assert lines[1] == '조회 조건 [1]: 사람 찾기 "v" · 가까운 순 10명'
+    assert "10. 사람10 <p10@v.example>" in lines and "사람11" not in text
+    assert "12명" not in text and not any(line.startswith("외 ") for line in lines)
+
+
+def test_find_people_no_longer_takes_limit():
+    spec = next(t for t in tools.MAIN_TOOLS if t.name == "find_people").native()["function"]
+    assert list(spec["parameters"]["properties"]) == ["query"]
+    deps = setup()
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v", limit=3))
+    assert "올바르지" in text and not getattr(deps.read, "contact_calls", [])
 
 
 def test_find_people_length_cut_matches_head_and_ledger():
@@ -505,42 +518,71 @@ def test_find_people_length_cut_matches_head_and_ledger():
         ports.ContactRecord("park@v.example", "박서준", "볼트모빌리티㈜", evidence={"org": 7}),
     ]
     ledger = Ledger()
-    text, conditions = filter_tools.find_people(deps, ledger, "v", 8, lambda t: "2. " not in t)
+    text, conditions = filter_tools.find_people(deps, ledger, "v", lambda t: "2. " not in t)
     lines = text.splitlines()
-    assert lines[0] == '조회 조건 [1]: 사람 찾기 "v" · 2명 중 1명'
-    assert "외 1명" in lines and "박서준" not in text
+    assert lines[0] == '조회 조건 [1]: 사람 찾기 "v" · 가까운 순 1명'
+    assert "박서준" not in text and not any(line.startswith("외 ") for line in lines)
     evidence = ledger.get(1)
     assert evidence.count == 1 and evidence.mail_ids == (9, 3)
     assert [row[0] for row in conditions["rows"]] == ["이수연"]
     assert lines[-1] == "도메인: v.example 1명"
 
 
-def test_find_people_result_stays_within_1500_chars():
-    # 사람 찾기 결과는 도구 결과 한도(3,000자)보다 짧은 1,500자 안에서 뒤 사람부터 뺀다.
-    deps = setup()
-    deps.read.contact_records = [
+def _long_people(count, *, dept_pad=60, title_pad=80):
+    return [
         ports.ContactRecord(
             f"person{i}@v.example",
             f"사람{i}",
             "볼트모빌리티㈜",
-            "파워트레인개발실 " + "가" * 60,
+            "파워트레인개발실 " + "가" * dept_pad,
             "책임연구원",
             {"org": i},
-            (100 + i, "제목 " + "나" * 80),
-            (200 + i, "제목 " + "다" * 80),
+            (100 + i, "제목 " + "나" * title_pad),
+            (200 + i, "제목 " + "다" * title_pad),
         )
-        for i in range(1, 6)
+        for i in range(1, count + 1)
     ]
-    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v", limit=5))
+
+
+def test_find_people_drops_threads_from_the_back_before_people():
+    # 2026-11-29 사용자 결정: 1,500자에 10명이 다 들지 않으면 뒷사람부터 스레드 줄을 빼고,
+    # 그래도 넘칠 때만 사람을 뺀다.
+    deps = setup()
+    deps.read.contact_records = _long_people(10, dept_pad=10, title_pad=30)
+    ledger = Ledger()
+    text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("find_people", query="v"))
+    body = text.split("\n", 1)[1]
+    lines = body.splitlines()
+    assert len(body) <= 1500
+    assert lines[0] == '조회 조건 [1]: 사람 찾기 "v" · 가까운 순 10명'
+    with_threads = [i for i in range(1, 11) if f"thread:{100 + i} " in body]
+    # 앞사람은 스레드 줄을 지키고, 뺀 사람은 맨 뒤부터 이어진다.
+    assert with_threads and with_threads == list(range(1, len(with_threads) + 1)) and len(with_threads) < 10
+    assert any(line.startswith("10. 사람10 <person10@v.example>") for line in lines)
+    # 장부 행도 보인 것과 같다: 스레드 줄을 뺀 사람은 스레드 칸이 비어 있다.
+    rows = ledger.get(1).conditions["rows"]
+    assert [r[6] is not None for r in rows] == [i in with_threads for i in range(1, 11)]
+
+
+def test_find_people_result_stays_within_1500_chars():
+    # 스레드 줄을 모두 빼도 넘치면 그때 뒤 사람부터 뺀다.
+    deps = setup()
+    deps.read.contact_records = _long_people(10, dept_pad=150)
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("find_people", query="v"))
     body = text.split("\n", 1)[1]
     assert len(body) <= 1500
-    assert body.splitlines()[0] == '조회 조건 [1]: 사람 찾기 "v" · 5명 중 4명'
-    assert "외 1명" in body
+    head = body.splitlines()[0]
+    assert head.startswith('조회 조건 [1]: 사람 찾기 "v" · 가까운 순 ')
+    assert head != '조회 조건 [1]: 사람 찾기 "v" · 가까운 순 10명'
+    assert "thread:" not in body
 
 
 def test_find_people_description_mentions_threads_and_address_use():
     spec = next(t for t in tools.MAIN_TOOLS if t.name == "find_people").native()["function"]
-    assert "스레드" in spec["description"] and "list_mails" in spec["description"]
+    # 2026-11-29 사용자 결정: 주소는 list_mails만이 아니라 다른 도구의 사람 조건에도 쓴다.
+    assert "스레드" in spec["description"] and "list_mails" not in spec["description"]
+    assert "다른 도구의 사람 조건(sender·recipient·to)" in spec["description"]
+    assert "나는 따로" not in spec["description"]
     properties = spec["parameters"]["properties"]
     assert [name for name, prop in properties.items() if not prop.get("description")] == []
 
@@ -1346,6 +1388,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-29 semantic_search 사람 조건·첨부 기본값·설명을 바꾸고 variants를 없앴다.
     # 2026-11-29 explore 인자에 설명을 넣고 mail_ids를 start_from으로 바꿨다.
     # 2026-11-29 list_mails의 mail_ids를 없앴다.
+    # 2026-11-29 find_people 설명의 주소 쓰임을 다른 도구의 사람 조건으로 넓히고 '나' 줄 문장을 뺐다.
+    # 2026-11-29 find_people의 limit 인자를 없앴다(늘 최대 10명).
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1353,8 +1397,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "1946c625740e4e0aa450ee0c61331851f6cae029b7d62ddf56c4ead0ad51d907",
-        "16f404144fa119eeccbbba761f413edec6e4a221d5c979571eece5ec67babd68",
+        "36ffed914937c171ab1d867336eae3b25e9c13df68c5289e92eb3953ad631ee6",
+        "4694d010ee4f9c79434b8f083bb65f397830f7f282619cde6a146366f24d58cb",
     ]
 
 

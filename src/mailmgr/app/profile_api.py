@@ -23,13 +23,14 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         return {
             "names": profile.names,
             "addresses": profile.addresses,
+            "work": profile.work,
             "detected_names": identity.detected_names,
             "detected_addresses": identity.detected_addresses,
         }
 
     @router.put("")
     def save(value: ProfileDocument) -> dict[str, object]:
-        save_profile(get_store().config, Profile(tuple(value.names), tuple(value.addresses)))
+        save_profile(get_store().config, Profile(tuple(value.names), tuple(value.addresses), value.work))
         return read()
 
     return router

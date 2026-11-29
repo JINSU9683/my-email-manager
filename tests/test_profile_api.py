@@ -27,6 +27,7 @@ def test_profile_api_get_put(profile_api: tuple[Store, TestClient]) -> None:
     assert client.get("/api/settings/profile").json() == {
         "names": [],
         "addresses": [],
+        "work": "",
         "detected_names": [],
         "detected_addresses": [],
     }
@@ -34,6 +35,11 @@ def test_profile_api_get_put(profile_api: tuple[Store, TestClient]) -> None:
     assert response.status_code == 200
     assert response.json()["addresses"] == ["me@x"]
     assert client.get("/api/settings/profile").json()["names"] == ["나"]
+    response = client.put(
+        "/api/settings/profile", json={"names": ["나"], "addresses": ["me@x"], "work": "인버터 시험 담당"}
+    )
+    assert response.json()["work"] == "인버터 시험 담당"
+    assert client.put("/api/settings/profile", json={"work": "가" * 201}).status_code == 422
 
 
 def test_profile_put_rejects_bad_address_with_field(profile_api: tuple[Store, TestClient]) -> None:
