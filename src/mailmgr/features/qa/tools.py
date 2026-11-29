@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from typing import Any, Literal
@@ -58,6 +58,7 @@ from mailmgr.features.qa.thread_view import (
 GROUP_ROWS = 30
 SUBAGENT_TOOLS = frozenset({"semantic_search", "explore"})
 MAX_PARALLEL = 3
+batch_call_id: ContextVar[str | None] = ContextVar("qa_batch_call_id", default=None)
 SHOW_ITEMS = 10
 # list_mails 한 번에 보이는 최대 통 수. 짧은 줄 20개가 요약 없이 결과 한도에 든다.
 LIST_LIMIT = 20
@@ -1206,6 +1207,7 @@ class Executor:
 
     def _execute_batch_main(self, entry: _BatchCall) -> None:
         offset, started = len(self.steps), self.budget.elapsed
+        token = batch_call_id.set(entry.call.id)
         try:
             if self.budget.time_left() <= 0:
                 raise TimeoutError("qa_budget")
@@ -1216,6 +1218,8 @@ class Executor:
             entry.outcome = CallOutcome(
                 self._failure_text(error), None, "failed", started, self.budget.elapsed
             )
+        finally:
+            batch_call_id.reset(token)
         # 메인 장부는 즉시 갱신하고, 단계는 나중에 원래 호출 위치에 넣는다.
         if len(self.steps) > offset:
             entry.step = self.steps.pop()
@@ -1229,6 +1233,7 @@ class Executor:
             evidence_count=self.ledger.next_number - 1,
             numbers=[],
             research_count=self.ledger.research_used,
+            **({"invalid": True} if outcome.status == "done" else {"failed": True}),
             **self._mode_record(entry.call.name),
         )
 
@@ -1290,9 +1295,9 @@ class Executor:
                 elif (previous := self._previous_calls.get(prepared.key)) is not None:
                     entry.numbers = tuple(previous)
                 else:
-                    futures[i] = pool.submit(
-                        copy_context().run, self._run_subagent, prepared, self.ledger.child()
-                    )
+                    context = copy_context()
+                    context.run(batch_call_id.set, entry.call.id)
+                    futures[i] = pool.submit(context.run, self._run_subagent, prepared, self.ledger.child())
             for entry in entries:
                 if entry.call.name not in SUBAGENT_TOOLS:
                     self._execute_batch_main(entry)

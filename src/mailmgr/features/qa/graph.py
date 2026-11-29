@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import Any, TypedDict
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -27,7 +28,16 @@ from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.tools import MAIN_TOOLS, SUBMIT, Executor, bounded, text_call, validate_call
+from mailmgr.features.qa.tools import (
+    MAIN_TOOLS,
+    SUBAGENT_TOOLS,
+    SUBMIT,
+    Executor,
+    batch_call_id,
+    bounded,
+    text_call,
+    validate_call,
+)
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
 EVIDENCE_TOOLS = frozenset(
@@ -111,6 +121,7 @@ class ObservedLlm:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
         self.stage_calls: dict[str, int] = {}
+        self._calls_lock = Lock()
 
     def input_chars(self, stage: str, *, body_only: bool = False) -> int:
         return self.llm.input_chars(stage, body_only=True) if body_only else self.llm.input_chars(stage)
@@ -119,13 +130,14 @@ class ObservedLlm:
         return self.llm.usage()
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
-        self.calls += 1
-        self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
-        call = self.calls
+        with self._calls_lock:
+            self.calls += 1
+            self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
+            call = self.calls
+            if stage == "qa_main":
+                self.main_calls += 1
+            attempt = self.main_calls
         event = self.event
-        if stage == "qa_main":
-            self.main_calls += 1
-        attempt = self.main_calls
         if event is not None:
             if stage == "qa_compact":
                 self.progress("compact")
@@ -243,20 +255,35 @@ def build_graph(
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
+    parallel: bool = False,
 ) -> Any:
     ledger = Ledger()
     observe_ledger(ledger)
-    observed = ObservedLlm(deps.llm, trace, event, node_progress)
+    batch_traces: dict[str, list[dict[str, Any]]] = {}
+    trace_lock = Lock()
+
+    def model_trace(entry: dict[str, Any]) -> None:
+        if (call_id := batch_call_id.get()) is None:
+            trace(entry)
+        else:
+            with trace_lock:
+                batch_traces.setdefault(call_id, []).append(entry)
+
+    observed = ObservedLlm(deps.llm, model_trace if parallel else trace, event, node_progress)
     emit = event or (lambda _: None)
     deps = replace(deps, llm=observed)
-    executor = (
-        Executor(deps, ledger, budget, check_cancel, evidence_mode="direct")
-        if evidence_mode == "direct"
-        else Executor(deps, ledger, budget, check_cancel)
-    )
+    if parallel:
+        executor = Executor(deps, ledger, budget, check_cancel, evidence_mode=evidence_mode, parallel=True)
+    elif evidence_mode == "direct":
+        executor = Executor(deps, ledger, budget, check_cancel, evidence_mode="direct")
+    else:
+        executor = Executor(deps, ledger, budget, check_cancel)
     search_summaries: dict[int, str | None] = {}
+    search_responses: list[list[int]] = []
     saved_summary, saved_seq = summary, summary_upto_seq
     addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
+    if parallel:
+        addendum = "\n\n".join(filter(None, (addendum, package_prompt("qa_main.parallel").strip())))
     prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
     base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
 
@@ -274,13 +301,22 @@ def build_graph(
     def tool_end(call: ToolCall, start: float, offset: int, status: str = "done") -> None:
         steps = executor.steps[offset:]
         step = steps[-1] if steps else {}
-        summary = {k: v for k, v in step.items() if type(v) in (int, float) and k != "seconds"}
+        emit_tool_end(call, start, budget.elapsed, step, status)
+
+    def emit_tool_end(
+        call: ToolCall, start: float, end: float, step: Mapping[str, object], status: str
+    ) -> None:
+        summary = {
+            k: v
+            for k, v in step.items()
+            if type(v) in (int, float) and k not in {"seconds", "started_s", "ended_s"}
+        }
         emit(
             dict(
                 type="tool_end",
                 id=call.id,
                 status=status,
-                seconds=round(budget.elapsed - start, 3),
+                seconds=round(end - start, 3),
                 repeated=bool(step.get("repeated")),
                 summary=summary,
             )
@@ -389,9 +425,10 @@ def build_graph(
         specs = (SUBMIT,) if final else executor.specs
         reserve = prompt_chars + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
         context = list(state["messages"])
-        for index in list(search_summaries)[:-2]:
-            if short := search_summaries[index]:
-                context[index] = context[index].model_copy(update={"content": short})
+        for indices in search_responses[:-2]:
+            for index in indices:
+                if short := search_summaries[index]:
+                    context[index] = context[index].model_copy(update={"content": short})
         available = deps.llm.input_chars("qa_main") - reserve
         messages = trim_messages(context, available)
         if sum(message_chars(m) for m in messages) > available:
@@ -471,7 +508,8 @@ def build_graph(
                 and not forced_search_attempted
                 and can_send_back(final)
                 and not any(
-                    step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") for step in executor.steps
+                    step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") and not step.get("invalid")
+                    for step in executor.steps
                 )
             ):
                 forced_search_attempted = True
@@ -480,6 +518,7 @@ def build_graph(
                     draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
                     if evidence_mode == "direct":
+                        search_responses.append([len(messages)])
                         search_summaries[len(messages)] = (
                             f"{FORCED_SEARCH_NOTICE}\n{DATA_BANNER}\n{executor.search_summary}\n{previous}"
                             if executor.search_summary is not None
@@ -576,7 +615,43 @@ def build_graph(
 
     def tools(state: _State) -> dict[str, Any]:
         messages = list(state["messages"])
-        for call in state["pending"]:
+        pending = state["pending"]
+        group: list[int] = []
+
+        def append_result(call: ToolCall, text: str, search_summary: str | None) -> None:
+            trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+            if evidence_mode == "direct" and call.name == "semantic_search":
+                index = len(messages)
+                search_summaries[index] = f"{DATA_BANNER}\n{search_summary}" if search_summary else None
+                if parallel:
+                    group.append(index)
+                else:
+                    search_responses.append([index])
+            messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
+
+        if executor.parallel and sum(call.name in SUBAGENT_TOOLS for call in pending) >= 2:
+            guard()
+            started, offset = budget.elapsed, len(executor.steps)
+            for call in pending:
+                tool_start(call)
+            try:
+                outcomes = executor.execute_batch(pending)
+            except Exception:
+                for call in pending:
+                    for entry in batch_traces.pop(call.id, ()):
+                        trace(entry)
+                    emit_tool_end(call, started, budget.elapsed, {}, "failed")
+                raise
+            for call, outcome, step in zip(pending, outcomes, executor.steps[offset:], strict=True):
+                for entry in batch_traces.pop(call.id, ()):
+                    trace(entry)
+                emit_tool_end(call, outcome.started, outcome.ended, step, outcome.status)
+                append_result(call, outcome.text, outcome.search_summary)
+            if group:
+                search_responses.append(group)
+            return {"messages": messages, "pending": ()}
+
+        for call in pending:
             guard()
             start, offset = budget.elapsed, len(executor.steps)
             search_summary = None
@@ -597,12 +672,9 @@ def build_graph(
                 status = "done"
             finally:
                 tool_end(call, start, offset, status)
-            trace(dict(kind="tool", name=call.name, args=call.args, result=text))
-            if evidence_mode == "direct" and call.name == "semantic_search":
-                search_summaries[len(messages)] = (
-                    f"{DATA_BANNER}\n{search_summary}" if search_summary else None
-                )
-            messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
+            append_result(call, text, search_summary)
+        if group:
+            search_responses.append(group)
         return {"messages": messages, "pending": ()}
 
     def finalize(state: _State) -> dict[str, Any]:
@@ -742,6 +814,7 @@ def run(
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
+    parallel: bool = False,
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -759,6 +832,7 @@ def run(
         summary=summary,
         summary_upto_seq=summary_upto_seq,
         evidence_mode=evidence_mode,
+        parallel=parallel,
     )
     initial: _State = dict(
         messages=[],

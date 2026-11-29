@@ -1,9 +1,12 @@
 import json
 from dataclasses import replace
+from datetime import datetime
+from threading import Event
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
+from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.features.qa import tools
 from mailmgr.features.qa.compact import trim_messages
@@ -12,7 +15,7 @@ from mailmgr.features.qa.graph import run
 from mailmgr.features.qa.ports import MailText, SearchOutcome
 from mailmgr.features.qa.verify import VerifyFailed
 
-from .fakes import BODY, SIGNATURES, Coverage, covered, row, setup, signed, tool
+from .fakes import BODY, SIGNATURES, Coverage, RoutedLlm, RoutedSearch, covered, row, setup, signed, tool
 
 
 def search_responses():
@@ -700,6 +703,143 @@ def test_direct_reuses_chunk_numbers_across_mixed_and_redundant_searches():
     assert first.text not in messages[3] and second.text not in messages[3]
     assert messages[3].endswith("새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요")
     assert first.text in messages[4]
+
+
+def _parallel_question(*, failure=False):
+    base = setup()
+    first = base.search.outcomes[0]
+    second_text = "단가는 5만 원으로 정해졌습니다."
+    other = row(2)
+    base.read.mails[2] = MailText(other, (), second_text, ())
+    second = replace(first, candidates=(replace(first.candidates[0], row=other, text=second_text),))
+    submit = "납품은 11월 20일입니다. [1]"
+    if not failure:
+        submit += "\n\n단가는 5만 원입니다. [2]"
+    llm = RoutedLlm(
+        {
+            "qa_main": [
+                signed(tool("semantic_search", query="납품"), tool("semantic_search", query="단가")),
+                tool("submit_answer", answer=submit, not_found=[]),
+            ],
+            "qa_semantic_search:납품": [{"quotes": [{"source": 1, "quote": BODY}]}],
+            "qa_semantic_search:단가": [
+                RuntimeError("test") if failure else {"quotes": [{"source": 1, "quote": second_text}]}
+            ],
+            "qa_verify": [{"units": [{"n": n, "supported": True} for n in range(1, 2 if failure else 3)]}],
+        },
+        [],
+    )
+    return replace(base, llm=llm, search=RoutedSearch({"납품": first, "단가": second}))
+
+
+def test_parallel_two_searches_end_to_end(monkeypatch):
+    deps = _parallel_question()
+    trace, second_finished = [], Event()
+    original = tools.semantic_search
+
+    def search(query, **kwargs):
+        if query == "납품":
+            assert second_finished.wait(timeout=5)
+        result = original(query, **kwargs)
+        if query == "단가":
+            second_finished.set()
+        return result
+
+    monkeypatch.setattr(tools, "semantic_search", search)
+    result = run("납품일과 단가는?", deps=deps, parallel=True, trace=trace.append)
+    messages = [entry[1] for entry in deps.llm.calls if entry[0] == "qa_main"][1]
+    (ai,) = [m for m in messages if isinstance(m, AIMessage)]
+    replies = [m for m in messages if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in replies] == [c["id"] for c in ai.tool_calls] == ["main-1-0", "main-1-1"]
+    assert "[1]" in replies[0].text and "[2]" in replies[1].text
+    assert result.main_calls == 2 and result.llm_calls == 6
+    assert result.process["stage_calls"]["qa_semantic_search"] == 2
+    assert result.answer.outcome == "answered"
+    assert "[1]" in result.answer.answer_md and "[2]" in result.answer.answer_md
+    model_trace = [entry for entry in trace if entry.get("stage") == "qa_semantic_search"]
+    assert "질문: 납품" in model_trace[0]["messages"][0]["content"]
+    assert "질문: 단가" in model_trace[1]["messages"][0]["content"]
+
+
+def test_parallel_one_failure_preserves_message_pairs():
+    deps = _parallel_question(failure=True)
+    events = []
+    result = run("납품일과 단가는?", deps=deps, parallel=True, event=events.append)
+    messages = [entry[1] for entry in deps.llm.calls if entry[0] == "qa_main"][1]
+    (ai,) = [m for m in messages if isinstance(m, AIMessage)]
+    replies = [m for m in messages if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in replies] == [c["id"] for c in ai.tool_calls]
+    assert "[1]" in replies[0].text and "도구 실행에 실패했습니다" in replies[1].text
+    assert [e["status"] for e in events if e["type"] == "tool_end"] == ["done", "failed"]
+    assert result.ledger.numbers == {1}
+
+
+def test_parallel_prompt_addendum_only_when_on():
+    question = "테스트"
+    today = datetime.fromisoformat("2026-11-29T09:00:00+09:00")
+    original = replace(setup(tool("submit_answer", answer="", not_found=[])), now=lambda: today)
+    run(question, deps=original, budget=Budget(max_calls=1), evidence_mode="direct", parallel=False)
+    (base, *content) = original.llm.calls[0][1]
+    assert isinstance(base, SystemMessage)
+    assert base.text == package_prompt("qa_main.direct").strip()
+    enabled = replace(setup(tool("submit_answer", answer="", not_found=[])), now=lambda: today)
+    run(question, deps=enabled, budget=Budget(max_calls=1), evidence_mode="direct", parallel=True)
+    (combined, *messages) = enabled.llm.calls[0][1]
+    assert isinstance(combined, SystemMessage)
+    assert combined.text == base.text + "\n\n" + package_prompt("qa_main.parallel").strip()
+    assert [m.text for m in messages] == [m.text for m in content]
+    assert enabled.llm.calls[0][2] == original.llm.calls[0][2]
+
+
+def test_parallel_off_matches_today():
+    deps = _parallel_question()
+    events, trace = [], []
+    result = run("납품일과 단가는?", deps=deps, parallel=False, event=events.append, trace=trace.append)
+    assert [query for query, _ in deps.search.calls] == ["납품", "단가"]
+    assert all("parallel" not in step for step in result.process["steps"])
+    assert [e["type"] for e in events if e["type"].startswith("tool_")] == ["tool_start", "tool_end"] * 2
+    assert all("parallel" not in row for row in trace)
+
+
+def test_parallel_direct_keeps_latest_two_responses():
+    base = setup()
+    outcome = base.search.outcomes[0]
+    queries = ("first", "second", "third", "fourth")
+    chunks = {query: f"{query} 검색 결과 원문입니다." for query in queries}
+    searches = [tool("semantic_search", query=query) for query in queries]
+    llm = RoutedLlm(
+        {"qa_main": [signed(*searches[:2]), *searches[2:], tool("submit_answer", answer="", not_found=[])]},
+        [],
+    )
+    deps = replace(
+        base,
+        llm=llm,
+        search=RoutedSearch(
+            {
+                query: replace(outcome, candidates=(replace(outcome.candidates[0], text=text),))
+                for query, text in chunks.items()
+            }
+        ),
+    )
+    run("테스트", deps=deps, evidence_mode="direct", parallel=True)
+    messages = [entry[1] for entry in llm.calls if entry[0] == "qa_main"]
+    at_third = [m.text for m in messages[2] if isinstance(m, ToolMessage)]
+    assert all(chunks[q] in text for q, text in zip(queries[:3], at_third, strict=True))
+    at_fourth = [m.text for m in messages[3] if isinstance(m, ToolMessage)]
+    assert all("조각 글 생략" in text for text in at_fourth[:2])
+    assert chunks["third"] in at_fourth[2] and chunks["fourth"] in at_fourth[3]
+
+
+def test_parallel_emits_tool_start_for_all_before_end():
+    deps = _parallel_question()
+    events = []
+    run("납품일과 단가는?", deps=deps, parallel=True, event=events.append)
+    assert [(e["type"], e["id"]) for e in events if e["type"].startswith("tool_")] == [
+        ("tool_start", "main-1-0"),
+        ("tool_start", "main-1-1"),
+        ("tool_end", "main-1-0"),
+        ("tool_end", "main-1-1"),
+    ]
 
 
 def test_grader_exposes_the_original_main_tools_only():
