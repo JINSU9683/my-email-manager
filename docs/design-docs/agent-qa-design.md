@@ -500,7 +500,7 @@ Claude Code의 TodoWrite에서 가져왔다. 여러 항목을 묻는 질문에�
 
 ## 스킬 (2026-11-29 사용자 결정)
 
-> 상태: 스킬 읽기·목록·`read_skill` 구현(2026-11-29, `features/qa/skills.py`). `period_digest`로 `digest_period` 대체와 튜닝·비교는 [실행 계획](../exec-plans/2026-11-29-skills.md).
+> 상태: 구현 완료(2026-11-29, `features/qa/skills.py`, `skills/period_digest/SKILL.md`). `digest_period`를 대체했고, 비교 측정에서 스킬 방식을 채택했다(아래 "비교 측정 > 결과"). 튜닝은 사용자 결정으로 탐침 4회에서 마무리했다. 남은 약점(`L-11` 급한 것을 `list_unreplied`로 좁힘, `L-13` 스킬을 늘 읽지는 않음)은 고치지 않고 남긴다. [실행 계획](../exec-plans/2026-11-29-skills.md)
 
 ### 의도
 
