@@ -397,7 +397,10 @@ def test_connection_rpm_wait_countdown_stop_and_build_wait_display(
             assert len(factory.sent) == 3
             # 저장 전 폼의 RPM도 지키며, 대기 중 중지하면 나머지 모델을 보내지 않는다.
             release.clear()
+            # "연결 저장"은 입력 칸을 비운다(2026-11-26 e497147). 저장 전 폼을 다시 채운다.
             page.get_by_label("이름", exact=True).fill("rpm-stop")
+            page.get_by_label("주소", exact=True).fill("https://llm.example.invalid/v1")
+            rpm.fill("2")
             page.get_by_role("button", name="입력한 연결 시험", exact=True).click()
             expect(wait).to_contain_text("60초", timeout=10000)
             page.get_by_role("button", name="시험 중지", exact=True).click()

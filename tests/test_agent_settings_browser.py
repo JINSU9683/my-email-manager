@@ -173,6 +173,8 @@ def test_limits_out_of_range_shows_field_and_reason(screen):
         "max_calls": 10,
         "time_limit_s": 120,
         "evidence_mode": "grader",
+        # 2026-11-29 서브 에이전트 동시 실행 설정(79bbe1f)이 더한 값. 이 화면은 그대로 둔다.
+        "parallel_subagents": "off",
     }
 
 
