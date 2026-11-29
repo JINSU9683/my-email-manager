@@ -1,6 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 
 def test_numbers_start_at_one_across_kinds() -> None:
@@ -66,3 +70,48 @@ def test_add_passage_stores_source_line_when_quote_drops_table_marks() -> None:
     n = ledger.add_passage(1, source, "문서 번호 DOC-TEST-2026-0001")
     assert n is not None
     assert ledger.get(n).text == "| 문서 번호 | DOC-TEST-2026-0001 |"
+
+
+def test_absorb_renumbers_in_child_order_and_reuses_chunks() -> None:
+    main = Ledger()
+    text = "본문 A" + "가" * 2400
+    seen = main.add_chunk(1, text, header={"subject": "가"})
+    a, b = main.child(), main.child()
+    a_seen = a.add_chunk(1, text, header={"subject": "가"})
+    a_new = a.add_passage(2, "납품일은 11월 20일입니다", "납품일은 11월 20일입니다")
+    b_img = b.add_image(3, "h" * 64, "그래프")
+    b_meta = b.add_meta(3, {"subject": "다"})
+    b_calc = b.add_calculation("1+2", "3", [b_meta])
+    ma = main.absorb(a)
+    mb = main.absorb(b)
+    assert ma.evidence == {a_seen: seen, a_new: 2}
+    assert mb.evidence == {b_meta: 3, b_calc: 4}
+    assert mb.images == {b_img: 1}
+    assert main.get(2).text == "납품일은 11월 20일입니다"
+    assert main.get(3).kind == "meta"
+    assert main.get(4).sources == (3,)
+    assert main.image(1).description == "그래프"
+
+
+def test_absorb_carries_searched_and_observed_mails() -> None:
+    main = Ledger()
+    child = main.child()
+    child.record_search({"tool": "semantic_search", "query": "q"})
+    child.observe_mails([7])
+    main.absorb(child)
+    assert main.searched == [{"tool": "semantic_search", "query": "q"}]
+    assert 7 in main.mail_ids
+
+
+def test_child_research_shares_turn_limit_across_threads() -> None:
+    main = Ledger()
+    kids = [main.child() for _ in range(3)]
+    ready = Barrier(3, timeout=5)
+
+    def reserve(ledger: Ledger) -> int:
+        ready.wait()
+        return sum(ledger.use_research() for _ in range(2))
+
+    with ThreadPoolExecutor(3) as pool:
+        assert sum(pool.map(reserve, kids)) == MAX_RESEARCH == main.research_used
+    assert all(k.research_used == MAX_RESEARCH for k in kids)
