@@ -723,7 +723,6 @@ def _score(
     seconds: float,
     calls: int,
     unsourced: int,
-    research: int,
     tokens: TokenUsage,
 ) -> dict[str, Any]:
     score = _answer_score(q, payload)
@@ -736,7 +735,6 @@ def _score(
         seconds=seconds,
         calls=calls,
         unsourced_units=unsourced,
-        research_over_two=int(research > 2),
         **_token_score(tokens),
     )
 
@@ -793,7 +791,6 @@ def summarize(scores: Sequence[dict[str, Any]]) -> dict[str, Any]:
         sh_calls=sum(s.get("sh_calls", 0) for s in scores),
         grep_calls=sum(s.get("grep_calls", 0) for s in scores),
         unsourced_units=sum(s["unsourced_units"] for s in scores),
-        research_over_two=sum(s["research_over_two"] for s in scores),
         failed=sum(s["failed"] for s in scores),
         # 토큰 기록 이전의 보고서·저장 결과는 0으로 본다.
         input_tokens=sum(s.get("input_tokens", 0) for s in scores),
@@ -927,7 +924,6 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 "judge_failed",
                 "judge_backup",
                 "unsourced_units",
-                "research_over_two",
                 "sh_calls",
                 "grep_calls",
             )
@@ -1198,7 +1194,7 @@ def _answer_question(
     history: list[Turn] = []
     turns = []
     began = monotonic()
-    calls = unsourced = research = 0
+    calls = unsourced = 0
     tokens = TokenUsage()
     try:
         for index, turn in enumerate(q.turns):
@@ -1212,7 +1208,6 @@ def _answer_question(
                 raise
             tokens += result.tokens
             calls += result.llm_calls
-            research = max(research, result.research_count)
             # 조립된 링크를 parser의 장부 표기로 되돌려 최종 사실 단위를 검사한다.
             answer_md = result.answer.answer_md
             if q.turns[index].summary is not None or q.summary is not None:
@@ -1235,7 +1230,7 @@ def _answer_question(
             history.append(dict(payload, status="done", seq=index + 1))
         if stopped():
             return None
-        score = _score(q, turns[-1], monotonic() - began, calls, unsourced, research, tokens)
+        score = _score(q, turns[-1], monotonic() - began, calls, unsourced, tokens)
         row = dict(id=q.id, type=q.type, turns=turns, score=score)
         judged = True
     except Exception as exc:
@@ -1252,7 +1247,6 @@ def _answer_question(
             seconds=monotonic() - began,
             calls=calls,
             unsourced_units=unsourced,
-            research_over_two=int(research > 2),
             failed=True,
             **_token_score(tokens),
         )

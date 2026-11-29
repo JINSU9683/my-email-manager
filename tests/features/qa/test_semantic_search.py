@@ -72,8 +72,7 @@ def test_find_evidence_output_has_no_thread_candidates(qa_store: Store) -> None:
 def test_quote_not_in_passage_dropped_and_candidate_irrelevant():
     bad = {"quotes": [{"source": 1, "quote": "납품은 11월 21일로 확정되었습니다."}]}
     deps, ledger = setup(bad, {"quotes": []}), Ledger()
-    ledger.research_used = 2
-    assert find(deps, ledger).evidence == () and ledger.numbers == frozenset()
+    assert find(deps, ledger, explore_fallback=False).evidence == () and ledger.numbers == frozenset()
 
 
 def test_no_relevant_rewrites_then_relaxes_filters():
@@ -99,12 +98,17 @@ def test_without_filters_rewrites_then_starts_direct_exploration():
     assert "sh의 find나 grep으로 시작하세요" in message.text
 
 
-def test_research_budget_shared_across_calls():
-    deps = setup(EMPTY, EMPTY, GOOD, EMPTY, outcomes=[setup().search.outcomes[0]] * 4)
+@pytest.mark.parametrize("mode", ["grader", "direct"])
+def test_research_not_limited_per_turn(mode):
     ledger = Ledger()
-    find(deps, ledger, date_from="2026-11-01")
-    assert find(deps, ledger).evidence == () and ledger.research_used == 2
-    assert len(deps.search.calls) == 4
+    hit = setup().search.outcomes[0]
+    for _ in range(3):
+        deps = setup({"quotes": []}, GOOD, outcomes=[SearchOutcome((), False), hit])
+        result = find(deps, ledger, evidence_mode=mode, date_from="2026-11-01", history=True)
+        assert result.evidence
+        assert result.history[-1] == {"end": "found"}
+        assert len(deps.search.calls) == 2
+    assert ledger.research_used == 3
 
 
 def test_keyword_only_flag_propagates():
@@ -173,8 +177,7 @@ def test_long_passages_fit_grader_context():
     outcome = SearchOutcome(tuple(replace(original, text=BODY * 1000) for _ in range(8)), False)
     deps = setup({"quotes": []}, outcomes=[outcome], input_chars=4000)
     ledger = Ledger()
-    ledger.research_used = 2
-    find(deps, ledger)
+    find(deps, ledger, explore_fallback=False)
     assert len(deps.llm.calls[0][1][0].text) < 4000
 
 
@@ -183,8 +186,7 @@ def test_multiline_input_fits_context_as_one_line_per_source():
     outcome = SearchOutcome(tuple(replace(original, text='"\\\n' * 10000) for _ in range(8)), False)
     deps = setup({"quotes": []}, outcomes=[outcome], input_chars=4000)
     ledger = Ledger()
-    ledger.research_used = 2
-    find(deps, ledger)
+    find(deps, ledger, explore_fallback=False)
     message = deps.llm.calls[0][1][0].text
     assert len(message) + 700 <= deps.llm.input_chars("qa_semantic_search", body_only=True)
     assert len(message.splitlines()) == 10
@@ -193,13 +195,13 @@ def test_multiline_input_fits_context_as_one_line_per_source():
 @pytest.mark.skipif(LOCAL_DISABLED, reason="로컬 LLM 옵트인")
 def test_local_grader_marks_obvious_passage(tmp_path):
     deps, ledger = local_deps(tmp_path), Ledger()
-    ledger.research_used = 2
     result = semantic_search.semantic_search(
         "납품은 언제로 확정되었나요?",
         deps=deps,
         ledger=ledger,
         budget=Budget(time_limit_s=180),
         check_cancel=lambda: None,
+        explore_fallback=False,
     )
     assert result.evidence and "11월20일" in ledger.get(result.evidence[0]).text.replace(" ", "")
 
@@ -508,8 +510,7 @@ def test_grader_splits_input_budget_per_chunk():
     )
     deps = setup({"quotes": []}, outcomes=[SearchOutcome((hit,) * 8, False)], input_chars=5000)
     ledger = Ledger()
-    ledger.research_used = 2
-    result = find(deps, ledger, history=True)
+    result = find(deps, ledger, history=True, explore_fallback=False)
     sent = [s["sent_chars"] for c in result.history[0]["candidates"] for s in c["chunks"]]
     assert len(sent) == 24 and 0 < min(sent) == max(sent) < len(text)
     message = deps.llm.calls[0][1][0].text
@@ -527,14 +528,13 @@ def test_unquoted_attachment_adds_no_version_evidence(reply):
     from mailmgr.features.qa.ports import Candidate, FileVersion
 
     deps, ledger = setup(reply), Ledger()
-    ledger.research_used = 2
     mail = deps.read.mails[1]
     candidate = Candidate(mail.row, "attachment", "attachment_text", 9, "file-hash", BODY)
     deps.search.outcomes = [SearchOutcome((candidate,), False)]
     deps.read.mails[1] = replace(mail, files=(FileRef("file-hash", 9, "합성.pdf", "document", True, None),))
     deps.read.versions["file-hash"] = (FileVersion("file-hash", "합성.pdf", 1, 1, True, mail.row),)
 
-    assert find(deps, ledger).evidence == ()
+    assert find(deps, ledger, explore_fallback=False).evidence == ()
     assert ledger.numbers == frozenset()
 
 
@@ -637,15 +637,15 @@ def test_grader_researches_after_retry_without_evidence():
 @pytest.mark.parametrize("with_quote", [True, False])
 def test_semantic_search_delivers_grader_note(with_quote):
     quotes = [dict(source=1, quote=BODY)] if with_quote else []
-    deps, ledger = setup(dict(quotes=quotes, note="합성   검색\n메모")), Ledger()
-    ledger.research_used = 2
+    deps = setup(dict(quotes=quotes, note="합성   검색\n메모"), tool("report", quotes=[]))
+    ledger = Ledger()
     executor = Executor(deps, ledger, Budget(), lambda: None)
 
     text = executor.execute(tool("semantic_search", query="납품일"))
 
     assert (BODY if with_quote else "근거 없음. 찾아본 조건:") in text
     assert "\n읽기·탐색 메모(근거 아님, 인용하지 않음): 합성 검색 메모\n" in text
-    assert len(deps.llm.calls) == 1
+    assert [call[0] for call in deps.llm.calls].count("qa_semantic_search") == 1
 
 
 def test_grader_retry_fits_context_and_keeps_report_and_feedback():

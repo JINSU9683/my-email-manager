@@ -4,7 +4,6 @@ from collections.abc import Callable, Sequence
 from time import monotonic
 from typing import Literal
 
-MAX_RESEARCH = 2
 FINAL_GRACE_S = 60
 Strategy = Literal["rewrite", "relax", "okf"]
 
@@ -44,13 +43,11 @@ class Budget:
 
 
 def next_strategy(
-    research_used: int, tried: Sequence[str], *, new_query: str | None = None, has_filters: bool = False
+    tried: Sequence[str], *, new_query: str | None = None, can_relax: bool = False
 ) -> Strategy | None:
-    """턴 전체 사용 횟수와 이번 탐색의 tried를 받아 쓸 수 있는 다음 방법을 고른다."""
-    if research_used >= MAX_RESEARCH:
-        return None
+    """이번 검색에서 아직 쓰지 않은 다음 방법을 고른다."""
     if new_query and new_query.strip() and "rewrite" not in tried:
         return "rewrite"
-    if has_filters and "relax" not in tried:
+    if can_relax and "relax" not in tried:
         return "relax"
     return "okf" if "okf" not in tried else None

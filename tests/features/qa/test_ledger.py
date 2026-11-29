@@ -4,7 +4,6 @@ from threading import Barrier
 import pytest
 
 from mailmgr.features.qa.domain.ledger import Ledger
-from mailmgr.features.qa.domain.limits import MAX_RESEARCH
 
 
 def test_numbers_start_at_one_across_kinds() -> None:
@@ -59,9 +58,6 @@ def test_location_fallback_images_and_search_history() -> None:
     assert ledger.image(image).description == "일정표"
     ledger.record_search({"query": "일정", "date_from": "2026-01-01"})
     assert ledger.searched == [{"query": "일정", "date_from": "2026-01-01"}]
-    assert ledger.use_research() and ledger.use_research()
-    assert not ledger.use_research()
-    assert ledger.research_used == 2
 
 
 def test_add_passage_stores_source_line_when_quote_drops_table_marks() -> None:
@@ -103,15 +99,17 @@ def test_absorb_carries_searched_and_observed_mails() -> None:
     assert 7 in main.mail_ids
 
 
-def test_child_research_shares_turn_limit_across_threads() -> None:
+def test_child_research_counts_all_uses_across_threads() -> None:
     main = Ledger()
     kids = [main.child() for _ in range(3)]
     ready = Barrier(3, timeout=5)
 
-    def reserve(ledger: Ledger) -> int:
+    def count(ledger: Ledger) -> None:
         ready.wait()
-        return sum(ledger.use_research() for _ in range(2))
+        for _ in range(2):
+            assert ledger.use_research() is None
 
     with ThreadPoolExecutor(3) as pool:
-        assert sum(pool.map(reserve, kids)) == MAX_RESEARCH == main.research_used
-    assert all(k.research_used == MAX_RESEARCH for k in kids)
+        list(pool.map(count, kids))
+    assert main.research_used == 6
+    assert all(k.research_used == 6 for k in kids)

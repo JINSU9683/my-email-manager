@@ -1,4 +1,4 @@
-from mailmgr.features.qa.domain.limits import MAX_RESEARCH, Budget, next_strategy
+from mailmgr.features.qa.domain.limits import Budget, next_strategy
 
 
 def test_budget_calls_and_time() -> None:
@@ -14,11 +14,10 @@ def test_budget_calls_and_time() -> None:
     assert budget.time_left(final=True) == 0
 
 
-def test_next_strategy_order() -> None:
-    assert MAX_RESEARCH == 2
-    assert next_strategy(0, (), new_query="새 검색", has_filters=True) == "rewrite"
-    assert next_strategy(1, ("rewrite",), has_filters=True) == "relax"
-    assert next_strategy(1, ("rewrite",), has_filters=False) == "okf"
-    assert next_strategy(0, (), new_query="", has_filters=True) == "relax"
-    assert next_strategy(0, (), has_filters=False) == "okf"
-    assert next_strategy(2, (), new_query="새 검색", has_filters=True) is None
+def test_strategy_order_once_each() -> None:
+    assert next_strategy((), new_query="새 검색", can_relax=True) == "rewrite"
+    assert next_strategy(("rewrite",), new_query="또 다른 검색", can_relax=True) == "relax"
+    assert next_strategy(("rewrite", "relax"), can_relax=True) == "okf"
+    assert next_strategy(("rewrite", "relax", "okf"), new_query="새 검색", can_relax=True) is None
+    assert next_strategy((), can_relax=True) == "relax"
+    assert next_strategy(()) == "okf"

@@ -67,6 +67,13 @@ def test_last_line_wins_for_same_id_in_one_file_and_other_sets_join(tmp_path):
     assert set(group.questions) == {"D1", "T1"}
 
 
+def test_track_reads_legacy_research_score(tmp_path):
+    legacy = row("Q1", judged=True)
+    legacy["score"]["research_over_two"] = 1
+    group = tracking.tally([write(tmp_path / "legacy.jsonl", [legacy])])
+    assert tracking.summarize(group)["classes"]["always_correct"] == 1
+
+
 def test_compare_marks_gained_lost_and_base_flaky(tmp_path):
     base1 = write(
         tmp_path / "b1.jsonl", [row("Q1", judged=True), row("Q2", judged=False), row("Q3", judged=True)]

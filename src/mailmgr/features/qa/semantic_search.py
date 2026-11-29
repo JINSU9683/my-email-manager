@@ -582,8 +582,9 @@ def semantic_search(
                         outcome.candidates[:8], deps, ledger, check_cancel, notices, events, records
                     )
                     return finish("found" if result.evidence else "no_evidence", result)
-                if tried or not ledger.use_research():
+                if tried:
                     return finish("research_limit")
+                ledger.use_research()
                 if date_from or date_to or people:
                     if events is not None:
                         events.append(dict(strategy="relax", new_query=None))
@@ -622,17 +623,15 @@ def semantic_search(
             if not new_query or new_query == query.strip():
                 new_query = None
             strategy = next_strategy(
-                ledger.research_used,
                 tried,
                 new_query=new_query,
-                has_filters=bool(date_from or date_to or people),
+                can_relax=bool(date_from or date_to or people),
             )
             if strategy is None:
                 return finish("research_limit")
             if budget.time_left() <= 0:
                 return finish("time")
-            if not ledger.use_research():
-                return finish("research_limit")
+            ledger.use_research()
             if events is not None:
                 events.append(
                     dict(

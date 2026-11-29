@@ -56,6 +56,26 @@ def test_batch_runs_subagents_concurrently(monkeypatch):
     assert all(QUERIES[q] in result.text for q, result in zip(("납품", "단가"), results, strict=True))
 
 
+def test_parallel_research_counts_all_search_retries(monkeypatch):
+    executor = make_executor()
+    executor.evidence_mode = "direct"
+    first_searches = Barrier(3, timeout=5)
+    original = executor.deps.search.search
+
+    def search(query, **kwargs):
+        if kwargs["date_from"] is not None:
+            first_searches.wait()
+            return SearchOutcome((), False)
+        return original(query, **kwargs)
+
+    monkeypatch.setattr(executor.deps.search, "search", search)
+    calls = [tool("semantic_search", query=query, period="2026-11-01") for query in QUERIES]
+    results = executor.execute_batch(calls)
+
+    assert all(text in result.text for text, result in zip(QUERIES.values(), results, strict=True))
+    assert executor.ledger.research_used == 3
+
+
 def test_batch_numbers_follow_call_order_not_finish_order(monkeypatch):
     executor = make_executor()
     serial = make_executor(parallel=False)
