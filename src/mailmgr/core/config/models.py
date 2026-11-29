@@ -111,7 +111,7 @@ class ProfileDocument(ConfigModel):
 
 
 class QaDocument(ConfigModel):
-    max_calls: int = Field(default=8, ge=2, le=20)
+    max_calls: int = Field(default=20, ge=2, le=20)  # 2026-11-29 사용자 결정 8 → 20
     time_limit_s: int = Field(default=300, ge=20, le=600)
     evidence_mode: Literal["grader", "direct"] = "grader"
     parallel_subagents: Literal["auto", "off"] = "off"

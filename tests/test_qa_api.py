@@ -341,8 +341,9 @@ def test_gone_mail_marked_in_citation(api, action):
 
 def test_limits_roundtrip_and_bounds(api):
     with api.connect() as (client, _):
+        # 2026-11-29 사용자 결정: 메인 호출 기본 한도 8 → 20.
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=8, time_limit_s=300, evidence_mode="grader", parallel_subagents="off"
+            max_calls=20, time_limit_s=300, evidence_mode="grader", parallel_subagents="off"
         )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200

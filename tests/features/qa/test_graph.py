@@ -334,9 +334,10 @@ def test_first_message_skips_missing_affiliation_and_work():
 
 
 def test_main_calls_never_exceed_max_calls():
-    deps = setup(*([LlmResult("도구 없는 글", 1, "fake", "fake")] * 9))
+    # 기본 한도는 20회(2026-11-29 사용자 결정 8 → 20).
+    deps = setup(*([LlmResult("도구 없는 글", 1, "fake", "fake")] * 21))
     result = run("질문", deps=deps)
-    assert result.main_calls == 8 and result.llm_calls == 9
+    assert result.main_calls == 20 and result.llm_calls == 21
     assert [t.name for t in deps.llm.calls[-1][2]] == ["submit_answer"]
 
 

@@ -14,8 +14,8 @@ def test_parallel_subagents_default_off_and_roundtrip(qa_store):
 
 
 def test_limits_roundtrip_and_bounds(qa_store):
-    assert load_limits(qa_store.config) == Limits(8, 300)
-    save_limits(qa_store.config, Limits(20, 600))
-    assert load_limits(qa_store.config) == Limits(20, 600)
+    assert load_limits(qa_store.config) == Limits(20, 300)  # 2026-11-29 기본 20회
+    save_limits(qa_store.config, Limits(8, 600))
+    assert load_limits(qa_store.config) == Limits(8, 600)
     with pytest.raises(ValidationError):
         save_limits(qa_store.config, Limits(21, 90))

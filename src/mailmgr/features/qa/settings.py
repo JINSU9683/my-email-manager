@@ -12,7 +12,7 @@ ParallelMode = Literal["auto", "off"]
 
 @dataclass(frozen=True)
 class Limits:
-    max_calls: int = 8
+    max_calls: int = 20
     time_limit_s: int = 300
     evidence_mode: EvidenceMode = "grader"
     parallel_subagents: ParallelMode = "off"

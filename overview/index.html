@@ -132,7 +132,7 @@
             <text x="424" y="190" text-anchor="middle">메일 뷰어</text>
             <text class="svg-sub" x="424" y="207" text-anchor="middle">Outlook 같은 렌더링</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="질의응답 에이전트 (P2 구현)" data-desc="질문 탭에서 출처가 달린 답변을 만듭니다. LangGraph로 직접 짠 메인 ReAct 에이전트가 도구 12개(근거 찾기, 읽기·탐색, 메일 수 세기·목록, 스레드 상태, 글자 찾기, 첨부 찾기, 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 답 제출) 중에서 고릅니다. 서브 에이전트는 원문에서 근거를 모으고, 읽기·탐색은 근거와 함께 탐색 메모도 돌려줍니다. 근거 찾기는 호출마다 방법별 1회 다시 찾을 수 있습니다. 코드는 메인 호출 8회·300초 한도, 출처 없는 문장 거부, 근거 확인을 적용합니다. 이어 묻기, 중지·다시 시도, 답변 평가(mailmgr qa eval)와 읽기·탐색 벤치마크(mailmgr qa bench-explore)를 지원합니다. P3부터 스레드 상태 도구가 카드 요약과 원문으로 확인한 근거를 보입니다. 요약·정리 문항은 외부에서 요점 단위로 채점합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="질의응답 에이전트 (P2 구현)" data-desc="질문 탭에서 출처가 달린 답변을 만듭니다. LangGraph로 직접 짠 메인 ReAct 에이전트가 도구 12개(근거 찾기, 읽기·탐색, 메일 수 세기·목록, 스레드 상태, 글자 찾기, 첨부 찾기, 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 답 제출) 중에서 고릅니다. 서브 에이전트는 원문에서 근거를 모으고, 읽기·탐색은 근거와 함께 탐색 메모도 돌려줍니다. 근거 찾기는 호출마다 방법별 1회 다시 찾을 수 있습니다. 코드는 메인 호출 20회·300초 한도, 출처 없는 문장 거부, 근거 확인을 적용합니다. 이어 묻기, 중지·다시 시도, 답변 평가(mailmgr qa eval)와 읽기·탐색 벤치마크(mailmgr qa bench-explore)를 지원합니다. P3부터 스레드 상태 도구가 카드 요약과 원문으로 확인한 근거를 보입니다. 요약·정리 문항은 외부에서 요점 단위로 채점합니다.">
             <rect x="504" y="160" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="640" y="173" text-anchor="end">P2</text>
             <text x="576" y="190" text-anchor="middle">질의응답 에이전트</text>
@@ -357,7 +357,7 @@
             <text x="160" y="100" text-anchor="middle">prepare</text>
             <text class="svg-sub" x="160" y="120" text-anchor="middle">이전 턴 · 길면 요약(qa_compact)</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="agent (메인 ReAct, qa_main)" data-desc="메인 에이전트 모델을 한 번 부릅니다. 도구 호출이 있으면 tools로 가고, submit_answer 단독 호출이면 이 노드 안의 제출 관문을 거쳐 받아들여질 때 verify로 갑니다. 메인 호출 8회나 실행 300초 한도(설정 → 에이전트에서 바꿈)에 닿으면 finalize로 갑니다. 로컬 모델이 도구 호출을 글로 쓰면 인자 검사를 통과하는 한 개만 호출로 받고, 그렇지 않은 글 응답은 답으로 쓰지 않고 교정 메시지를 돌려줍니다(호출 수에 포함). 교정·되돌림 메시지는 빈 tools를 거쳐 다시 agent로 옵니다. 메일 원문은 이 노드의 문맥에 들어오지 않습니다. 기본 연결은 로컬 Ollama이고, P3 개선부터 Codex·Claude Code CLI 연결도 이 단계에 둘 수 있습니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="agent (메인 ReAct, qa_main)" data-desc="메인 에이전트 모델을 한 번 부릅니다. 도구 호출이 있으면 tools로 가고, submit_answer 단독 호출이면 이 노드 안의 제출 관문을 거쳐 받아들여질 때 verify로 갑니다. 메인 호출 20회나 실행 300초 한도(설정 → 에이전트에서 바꿈)에 닿으면 finalize로 갑니다. 로컬 모델이 도구 호출을 글로 쓰면 인자 검사를 통과하는 한 개만 호출로 받고, 그렇지 않은 글 응답은 답으로 쓰지 않고 교정 메시지를 돌려줍니다(호출 수에 포함). 교정·되돌림 메시지는 빈 tools를 거쳐 다시 agent로 옵니다. 메일 원문은 이 노드의 문맥에 들어오지 않습니다. 기본 연결은 로컬 Ollama이고, P3 개선부터 Codex·Claude Code CLI 연결도 이 단계에 둘 수 있습니다.">
             <rect x="40" y="162" width="240" height="64" rx="10"/>
             <text x="160" y="188" text-anchor="middle">agent · 메인 ReAct</text>
             <text class="svg-sub" x="160" y="208" text-anchor="middle">qa_main · 8회 · 300초</text>
