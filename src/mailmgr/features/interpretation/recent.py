@@ -215,6 +215,7 @@ class RecentJob:
             outside=self.outside,
         )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
+        self._ignore_window = False  # 지금 AI 정리: 이번 잡은 시간대를 열린 것으로 본다
         self.cards = CardMaker(gateway, outside=self.outside, acquire=acquire, acquire_model=acquire_model)
         self.owners = owners
         self._pending: list[ThreadWork] | None = None
@@ -250,13 +251,17 @@ class RecentJob:
     def _open(self, key: object) -> bool:
         # 다시 도는 시도도 처음 시도의 시간대 판단을 쓴다. 밖에서 모델을 부르는 동안 시간대가 끝나도
         # 이미 시작한 항목은 지금처럼 끝까지 한다.
-        return self.outside.remember(("window", key), lambda: self.window.contains(self.clock()))
+        return self.outside.remember(("window", key), self._window_open)
+
+    def _window_open(self) -> bool:
+        return self._ignore_window or self.window.contains(self.clock())
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        self._ignore_window = bool(ctx.params.get("ignore_window"))
         lanes = self._lanes()
         with self.outside.attempt():
             # 칸에서 도는 호출이 남았으면 동시 처리 수를 줄였거나 시간대가 끝났어도 그 항목은 마저 저장한다.
-            if self._running or self._queue or (lanes > 1 and self.window.contains(self.clock())):
+            if self._running or self._queue or (lanes > 1 and self._window_open()):
                 return self._run_parallel(ctx, cursor, lanes)
             return self._run_batch(ctx, cursor)
 
@@ -328,7 +333,7 @@ class RecentJob:
         owners = self.owners(conn)
         counts = {"mails": 0, "files": 0, "cards": 0, "details": 0, "empty_details": 0}
         writer = InterpretationWriter(conn, self.mails.root, self.mails.mail_state)
-        deferred = not self.window.contains(self.clock())
+        deferred = not self._window_open()
         visited: set[ItemKey] = set()
 
         def attempt(key: ItemKey, process: Callable[[], None]) -> bool:

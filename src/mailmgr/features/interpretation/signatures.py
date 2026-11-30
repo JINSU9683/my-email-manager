@@ -78,8 +78,11 @@ class SignaturesJob(_OutsideCalls):
         state = dict(cursor or {})
         seen = list(state.get("seen", [])) if retry else []
         # 사용자가 누른 다시 시도는 시간대를 따르지 않는다(해석 단계와 같다).
-        deferred = not retry and not self.outside.remember(
-            ("window",), lambda: self.window.contains(self.clock())
+        # 지금 AI 정리(ignore_window)도 시간대를 따르지 않는다(가져오기 초기화 설계 2절).
+        deferred = (
+            not retry
+            and not ctx.params.get("ignore_window")
+            and not self.outside.remember(("window",), lambda: self.window.contains(self.clock()))
         )
         pending = _pending(ctx.conn, retry, seen)
         if deferred or not pending:

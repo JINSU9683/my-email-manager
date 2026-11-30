@@ -182,6 +182,10 @@ def validate_endpoint(body: EndpointIn) -> None:
         raise HTTPException(400, "기본 Ollama 연결은 로컬 OpenAI 호환 주소여야 합니다")
 
 
+class RunIn(BaseModel):
+    ai_now: bool = False  # 지금 AI 정리: 시간대와 상관없이 AI 정리까지 한다(지금 동기화만)
+
+
 class PstsIn(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=100)
 
@@ -1012,8 +1016,13 @@ def make_router(
         return {"status": "ok"}
 
     @r.post("/runs/{kind}")
-    async def run_start(kind: Literal["hourly", "nightly", "sync"]) -> dict[str, Any]:
-        result = await submit(kind)
+    async def run_start(
+        kind: Literal["hourly", "nightly", "sync"], body: RunIn | None = None
+    ) -> dict[str, Any]:
+        ai_now = bool(body and body.ai_now)
+        if ai_now and kind != "sync":
+            raise HTTPException(400, "지금 AI 정리는 지금 동기화로만 요청할 수 있습니다")
+        result = await submit(kind, params={"ai_now": True}) if ai_now else await submit(kind)
         if result["id"] is None:
             log_run(settings, kind, "skipped")
         result["status"] = "accepted" if result["id"] else "skipped"

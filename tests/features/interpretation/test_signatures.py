@@ -156,3 +156,17 @@ def test_parse_signature_reply_rejects_extra_keys_and_long_values() -> None:
 def test_pipeline_runs_signatures_after_recent_and_not_in_waves() -> None:
     assert PIPELINE[PIPELINE.index("interpretation.recent") + 1] == SIGNATURES
     assert SIGNATURES not in WAVE_PIPELINE
+
+
+def test_ignore_window_runs_outside_window(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    try:
+        _add_mail(store, 1, "lee@x.example", "이수연")
+        clock = Clock()
+        clock.now = datetime(2026, 11, 9, 12)
+        models = Models([REPLY])
+        runner = _runner(store, models, clock)
+        assert runner.run(runner.submit(SIGNATURES, {"ignore_window": True})) == JobState.DONE
+        assert models.inputs != [] and _fields(store) != []
+    finally:
+        store.close()

@@ -126,10 +126,25 @@ def enqueue(
                     )
                     return None
         existing = store.writer.execute(
-            "SELECT id FROM build WHERE kind=? AND state IN ('queued','running') ORDER BY id LIMIT 1", (kind,)
+            "SELECT id,params FROM build WHERE kind=? AND state IN ('queued','running') ORDER BY id LIMIT 1",
+            (kind,),
         ).fetchone()
-        if existing:
-            return int(existing[0])
+        if existing and (params or {}).get("ai_now"):
+            # 지금 AI 정리: AI 정리 단계를 아직 붙이지 않은 같은 실행이면 그 실행을 올린다. 이미 붙였다면
+            # 그 단계는 시간대를 따르므로 뒤에 새 실행을 넣는다(가져오기 초기화 설계 2절).
+            started = store.writer.execute(
+                "SELECT 1 FROM build_step WHERE build_id=? AND kind='interpretation.recent'",
+                (existing["id"],),
+            ).fetchone()
+            if not started:
+                with store.batch() as conn:
+                    conn.execute(
+                        "UPDATE build SET params=json_set(params,'$.ai_now',json('true')) WHERE id=?",
+                        (existing["id"],),
+                    )
+                return int(existing["id"])
+        elif existing:
+            return int(existing["id"])
     options = dict(params or {})
     if steps is None:
         steps = []
@@ -697,12 +712,16 @@ class BuildWorker:
                 )
             else:
                 options["waves_done"] = True
+                ai_now = bool(options.get("ai_now"))
                 steps = (
                     # 처음 가져오기는 물결 뒤 나머지 원본만 읽는다(처리는 다음 정기 실행).
                     [(str(name), dict(arguments)) for name, arguments in options.get("rest_capture", [])]
                     if row["kind"] == "hourly" or "max_waves" in options
                     else [
-                        (name, {})
+                        (
+                            name,
+                            {"ignore_window": True} if ai_now and name.startswith("interpretation.") else {},
+                        )
                         for name in (
                             "interpretation.recent",
                             "interpretation.signatures",

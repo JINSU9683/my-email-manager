@@ -12,6 +12,7 @@ from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
 from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.store import Store
 
 
 def test_build_queue_order_and_fresh_handlers(tmp_path: Path) -> None:
@@ -735,3 +736,86 @@ def test_relink_runs_before_triage(tmp_path: Path) -> None:
         pass
     assert seen == ["excluded"]
     store.close()
+
+
+def _ai_steps(store: Store, bid: int) -> list[tuple[str, dict[str, object]]]:
+    return [
+        (str(r[0]), json.loads(r[1]))
+        for r in store.writer.execute(
+            "SELECT kind,params FROM build_step WHERE build_id=? AND kind LIKE 'interpretation.%'"
+            " ORDER BY seq",
+            (bid,),
+        )
+    ]
+
+
+def test_ai_now_sync_passes_ignore_window(tmp_path: Path) -> None:
+    """지금 AI 정리: 지금 동기화 빌드의 AI 정리 단계가 시간대를 무시한다(가져오기 초기화 설계 2절)."""
+    from mailmgr.app.build.worker import PIPELINE, BuildWorker, enqueue
+
+    store = open_store(tmp_path)
+
+    class Handler:
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            return BatchResult(None, 1, True, 1)
+
+    worker = BuildWorker(Settings(data_dir=tmp_path), factory=lambda *_: {k: Handler() for k in PIPELINE})  # type: ignore[arg-type]
+    now = enqueue(store, "sync", params={"ai_now": True})
+    assert now is not None
+    while worker.run_next(store):
+        pass
+    plain = enqueue(store, "sync")
+    assert plain is not None and plain != now
+    while worker.run_next(store):
+        pass
+    assert _ai_steps(store, now) == [
+        ("interpretation.recent", {"ignore_window": True}),
+        ("interpretation.signatures", {"ignore_window": True}),
+    ]
+    assert _ai_steps(store, plain) == [("interpretation.recent", {}), ("interpretation.signatures", {})]
+    store.close()
+
+
+def test_ai_now_upgrades_queued_sync(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import enqueue
+
+    store = open_store(tmp_path)
+    first = enqueue(store, "sync")
+    assert enqueue(store, "sync", params={"ai_now": True}) == first
+    params = json.loads(store.writer.execute("SELECT params FROM build WHERE id=?", (first,)).fetchone()[0])
+    assert params["ai_now"] is True
+    store.close()
+
+
+def test_ai_now_behind_running_build_is_kept(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import enqueue
+
+    store = open_store(tmp_path)
+    first = enqueue(store, "sync")
+    with store.batch() as conn:
+        conn.execute("UPDATE build SET state='running' WHERE id=?", (first,))
+        conn.execute(
+            "INSERT INTO build_step(build_id,seq,kind,params) VALUES (?,99,'interpretation.recent','{}')",
+            (first,),
+        )
+    second = enqueue(store, "sync", params={"ai_now": True})
+    assert second is not None and second != first
+    assert store.writer.execute("SELECT state FROM build WHERE id=?", (second,)).fetchone()[0] == "queued"
+    store.close()
+
+
+def test_runs_api_ai_now(tmp_path: Path) -> None:
+    from mailmgr.app.build.worker import BuildWorker
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(BuildWorker, "start", lambda self: None)
+        app = create_app(Settings(data_dir=tmp_path))
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            assert client.post("/api/runs/hourly", json={"ai_now": True}).status_code == 400
+            bid = client.post("/api/runs/sync", json={"ai_now": True}).json()["id"]
+            assert client.post("/api/runs/sync").status_code == 200  # 정기 실행 CLI는 본문 없이 부른다
+        store = app.state.store
+        params = json.loads(
+            store.reader().execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
+        )
+        assert params["ai_now"] is True

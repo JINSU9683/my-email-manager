@@ -439,3 +439,24 @@ def test_failed_scan_retry_releases_failure_and_reuses_successful_reading(
         assert store.writer.execute("SELECT COUNT(*) FROM ai_run").fetchone()[0] == 5
     finally:
         store.close()
+
+
+def test_ignore_window_interprets_outside_window(tmp_path: Path) -> None:
+    """지금 AI 정리: 시간대 밖이어도 단계 인자 ignore_window면 미루지 않는다(가져오기 초기화 설계 2절)."""
+    store = open_store(tmp_path)
+    try:
+        for mid in range(1, 3):
+            add_mail(store, mid, "2026-11-09", file=True)
+        clock = Clock()
+        clock.now = datetime(2026, 11, 9, 12)  # 기본 시간대 02:00~07:00 밖
+        fake = Models(clock)
+        runner = recent(store, clock, fake)
+        plain = runner.submit(RECENT)
+        assert runner.run(plain) == JobState.DONE
+        assert fake.calls == [] and stats(store, plain)["deferred"] is True
+        now = runner.submit(RECENT, {"ignore_window": True})
+        assert runner.run(now) == JobState.DONE
+        assert stats(store, now)["deferred"] is False and stats(store, now)["remaining_mails"] == 0
+        assert [mid for stage, mid in fake.calls if stage == MAIL_STAGE] == [2, 1]
+    finally:
+        store.close()
