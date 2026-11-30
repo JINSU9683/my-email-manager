@@ -440,7 +440,9 @@ def test_query_citation_does_not_repeat_separately_cited_mails(screen):
     s.expect(sources.get_by_role("button", name="출처 1:", exact=False)).to_have_count(1)
     s.expect(sources.locator(".mail-list-content:visible")).to_have_count(2)
     # 처음 고른 출처는 메일 자체의 번호다.
-    s.expect(sources.get_by_role("button", name="출처 2:", exact=False)).to_have_attribute("aria-pressed", "true")
+    s.expect(sources.get_by_role("button", name="출처 2:", exact=False)).to_have_attribute(
+        "aria-pressed", "true"
+    )
 
 
 def test_notices_and_unknown_conditions(screen):
