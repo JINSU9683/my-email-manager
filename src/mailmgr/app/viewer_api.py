@@ -377,7 +377,7 @@ def make_router(get_store: Callable[[], Store], factory: ViewerFactory) -> APIRo
         with session() as (viewer, _):
             path = viewer.document(mail(viewer, mid))
             if path is None:
-                raise HTTPException(404, "메일 해석 문서가 없습니다")
+                raise HTTPException(404, "메일 AI 정리 문서가 없습니다")
             return PlainTextResponse(path.read_text(encoding="utf-8"), headers=HEADERS)
 
     @router.get("/{mid}/attachments/{aid}/text")

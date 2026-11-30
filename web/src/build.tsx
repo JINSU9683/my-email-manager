@@ -28,13 +28,13 @@ type Build = { id: number; kind: string; state: string; error: string | null; pa
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 type StageProgress = { kind: string; state: string; processed: number; cumulative: number; last_at: string | null; error: string | null; rate_wait_seconds?: number | null; deferred?: boolean }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', cancelled: '취소됨', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
-const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 가져오기', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 해석', 'interpretation.mails': '메일 해석', 'interpretation.signatures': '서명 정리', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
+const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 가져오기', 'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.normalize': '정규화', 'triage.classify': '등재 판정', 'attachments.extract': '첨부 텍스트 추출', 'interpretation.files': '이미지·첨부 설명', 'interpretation.mails': '메일 요약', 'interpretation.signatures': '서명 정리', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인' }
 const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback: '대체 PST', skipped: '건너뜀', failed: '동기화 실패', pst: '대기 PST 읽기', locked: 'Outlook이 사용 중 · 야간에 다시 시도' }
 const BUILD_KIND: Record<string, string> = { initial: '처음 가져오기', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기', hourly: '1시간 수집', nightly: '야간 동기화', sync: '지금 동기화' }
 BUILD_KIND.rules = '등재 규칙 적용'
 STAGE['app.pending_pst'] = '대기 PST 읽기'
 STAGE['app.outlook_sync'] = 'Outlook 동기화'
-STAGE['interpretation.recent'] = '최근 메일부터 해석'
+STAGE['interpretation.recent'] = '최근 메일부터 AI 정리'
 STAGE['interpretation.thread_cards'] = '스레드 카드'
 STAGE['attachments.office'] = 'Office 보안 문서 텍스트 추출'
 STAGE['attachments.lineage'] = '문서 계보'
@@ -95,7 +95,7 @@ function insideWindow(window: InterpretationWindow, now = new Date()) {
 const windowText = (window: InterpretationWindow | null) => window ? `${window.start}~${window.end}` : '설정한 시간대'
 // 해석이 왜 아직인지와 바꾸는 곳을 함께 알린다(2026-11-26 e2e: "대기 · 아직 실행하지 않음"만 보였다).
 function WindowHint({ window }: { window: InterpretationWindow | null }) {
-  return <>해석 시간대({windowText(window)})에 진행합니다 · 설정 → 일반 → 해석 시간대에서 바꿀 수 있습니다 · "지금 AI 정리"로 바로 시작할 수 있습니다</>
+  return <>AI 정리 시간대({windowText(window)})에 진행합니다 · 설정 → 일반 → AI 정리 시간대에서 바꿀 수 있습니다 · "지금 AI 정리"로 바로 시작할 수 있습니다</>
 }
 
 // 시간대와 상관없이 남은 메일을 모두 AI 정리한다(가져오기 초기화 설계 2절 "지금 AI 정리").
@@ -126,16 +126,16 @@ function InterpretationWindowPanel() {
     try {
       await request('/settings/interpretation-window', value)
       await refresh(); setInput(null)
-      setMessage(insideWindow(value) ? '해석 시간대를 저장했습니다. 지금이 시간대 안이라 다음 실행부터 해석합니다.' : '해석 시간대를 저장했습니다.')
+      setMessage(insideWindow(value) ? 'AI 정리 시간대를 저장했습니다. 지금이 시간대 안이라 다음 실행부터 AI 정리합니다.' : 'AI 정리 시간대를 저장했습니다.')
     } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <section className="card setup-form"><h3>해석 시간대</h3>
-    <p>PC의 로컬 시각을 기준으로 최근 메일부터 해석합니다. 자정을 넘는 시간대도 지정할 수 있습니다. 남은 메일은 다음 시간대에 이어서 처리합니다.</p>
+  return <section className="card setup-form"><h3>AI 정리 시간대</h3>
+    <p>PC의 로컬 시각을 기준으로 최근 메일부터 AI 정리합니다. 자정을 넘는 시간대도 지정할 수 있습니다. 남은 메일은 다음 시간대에 이어서 처리합니다.</p>
     <label>시작 시각<input type="time" required value={value.start} disabled={pending || !data} onChange={(e) => setInput({ ...value, start: e.target.value })} /></label>
     <label>끝 시각<input type="time" required value={value.end} disabled={pending || !data} onChange={(e) => setInput({ ...value, end: e.target.value })} /></label>
     {value.start === value.end && <p className="error">시작과 끝 시각은 달라야 합니다.</p>}
-    <div className="actions"><button disabled={pending || !data || !value.start || !value.end || value.start === value.end} onClick={() => void save()}>해석 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
+    <div className="actions"><button disabled={pending || !data || !value.start || !value.end || value.start === value.end} onClick={() => void save()}>AI 정리 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
     <p className="hint">시간대 밖에도 "지금 AI 정리"로 남은 메일을 바로 정리할 수 있습니다.</p>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>
@@ -154,12 +154,12 @@ function InterpretationParallelPanel() {
     setPending(true); setMessage('')
     try {
       await request('/settings/interpretation-parallel', { parallel: number })
-      await refresh(); setInput(null); setMessage('동시 처리 수를 저장했습니다. 진행 중인 해석·등재 판정도 다음 묶음부터 씁니다.')
+      await refresh(); setInput(null); setMessage('동시 처리 수를 저장했습니다. 진행 중인 AI 정리·등재 판정도 다음 묶음부터 씁니다.')
     } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
   return <section className="card setup-form"><h3>외부 API 동시 처리 수</h3>
-    <p>해석 단계(이미지·첨부·스레드 카드·메일 해석)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 해석합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 등재 판정도 사내·외부 API 연결을 쓰면 다음 메일 여러 통을 동시에 판정합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p>
+    <p>AI 정리 단계(이미지·첨부 설명·스레드 카드·메일 요약)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 정리합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 등재 판정도 사내·외부 API 연결을 쓰면 다음 메일 여러 통을 동시에 판정합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p>
     <label>동시 처리 수(1~16)<input type="number" min={1} max={16} step={1} value={value} disabled={pending || !data} onChange={(e) => setInput(e.target.value)} /></label>
     <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>동시 처리 수 저장</button></div>
     {(message || error) && <p role="status">{message || error}</p>}
@@ -191,7 +191,7 @@ function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onCom
   return <section className="card setup-form"><h3>정기 실행 일정</h3>
     <p>로그인해 있을 때 사용자 권한으로 실행합니다. 앱을 닫아도 작업이 실행되며 암호는 저장하지 않습니다. PC가 꺼져 놓친 야간 작업과 아침 알림은 다시 켜면 실행합니다.</p>
     <ul>{Object.entries(TASK_DESCRIPTION).map(([kind, description]) => <li key={kind}>{description}{kind === 'morning' ? ` (${morning})` : ''}</li>)}</ul>
-    <p className="hint">이미지·첨부·메일 해석은 해석 시간대({windowText(slot)}) 안에 도는 실행(1시간 수집·야간 동기화·지금 동기화)이 이어서 합니다.{slot && !insideWindow(slot, new Date(2000, 0, 1, 2, 0)) && ' 야간 동기화(02:00)는 시간대 밖이라 해석하지 않습니다.'}</p>
+    <p className="hint">AI 정리(이미지·첨부 설명·메일 요약)는 AI 정리 시간대({windowText(slot)}) 안에 도는 실행(1시간 수집·야간 동기화·지금 동기화)이 이어서 합니다.{slot && !insideWindow(slot, new Date(2000, 0, 1, 2, 0)) && ' 야간 동기화(02:00)는 시간대 밖이라 AI 정리를 하지 않습니다.'}</p>
     {manage && <label>아침 알림 시각<input type="time" value={morning} disabled={pending} onChange={(e) => setMorning(e.target.value)} /></label>}
     <div className="table-scroll"><table className="list"><thead><tr><th>작업</th><th>등록 상태</th><th>다음 실행</th><th>마지막 실행</th><th>마지막 결과</th></tr></thead><tbody>{data?.items.map((task) => <tr key={task.kind}><td title={task.name}>{TASK_NAME[task.kind] ?? task.name}</td><td>{task.registered ? '등록됨' : task.detail ?? '미등록'}</td><td>{task.next_run || '—'}</td><td>{task.last_run || '—'}</td><td>{task.last_result ?? '—'}</td></tr>)}</tbody></table></div>
     <div className="actions">{manage && <><button disabled={pending || !morning} onClick={() => void act('register')}>{registered ? '다시 등록' : '등록'}</button>{!onComplete && <button disabled={pending} onClick={() => void act('unregister')}>해제</button>}</>}<button disabled={pending} onClick={() => void refresh()}>작업 상태 새로고침</button>{onComplete && <><button disabled={pending} onClick={() => void onComplete()}>나중에</button>{registered && <button disabled={pending} onClick={() => void onComplete()}>구축 완료</button>}</>}</div>
@@ -295,16 +295,16 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
   })
   return <>
     {showBuilds && !!data?.office_pending && <p role="status">Office로 열 문서 {data.office_pending.toLocaleString('ko-KR')}개</p>}
-    {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">해석 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
-    {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. 해석은 해석 시간대 안에서 진행합니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일반에서 등록하고 확인합니다.</p></section></>}
+    {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">AI 정리 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
+    {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. AI 정리는 AI 정리 시간대 안에서 하고, "지금 AI 정리"로 바로 할 수도 있습니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일반에서 등록하고 확인합니다.</p></section></>}
     <section id="wizard-pst" className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복으로 가져오지 않습니다.</p>{showBuilds && <StartDateNote />}
       <label>파일 경로(한 줄에 하나)<textarea value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="C:\mail\archive.pst" /></label>
       <div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ paths: string[] }>('/sources/pst/browse', {}); setPaths(result.paths.join('\n')) })}>찾아보기…</button><button disabled={pending || !paths.trim()} onClick={() => void add(paths.split(/\r?\n/).map((p) => p.trim().replace(/^"|"$/g, '')).filter(Boolean))}>PST 추가</button><button disabled={pending} onClick={() => void refresh()}>목록 새로고침</button></div>
       {pending && <p aria-live="polite">처리 중… 파일 열기 창이 열렸다면 파일을 고르거나 취소하세요.</p>}
       {(message || error) && <p className="result-message" role="status">{message || error}</p>}
     </section>
-    {!!data?.items.length && <>{data.items.some((source) => source.kind === 'pst' && source.status !== 'unregistered') && <p className="muted">Outlook 대체 원천은 Outlook 규칙으로 메일함을 복사해 두는 PST만 선택하세요. Outlook 동기화에 실패했을 때 이 PST를 읽습니다.</p>}
-    <div className="table-scroll"><table className="list"><thead><tr><th>원천</th><th>경로 / 감시 폴더</th><th>상태</th><th>메일 수</th><th>마지막 읽은 시각</th><th>관리</th></tr></thead><tbody>{data?.items.map((source) => <tr key={source.id}><td>{source.display_name}<div className="reason">{source.kind === 'pst' ? 'PST' : 'Outlook'}</div>{source.kind === 'pst' && source.status !== 'unregistered' && <label><input type="checkbox" checked={source.fallback} disabled={pending} onChange={(e) => { const enabled = e.target.checked; void act(async () => { await request(`/sources/${source.id}/fallback`, { enabled }) }) }} />Outlook 대체 원천</label>}</td><td className="path">{source.path ?? `${source.folder_count}개 폴더`}</td><td>{STATE[source.status]}</td><td>{source.mail_count}통</td><td>{date(source.last_scan_at)}</td><td><div className="actions">{source.status === 'pending_locked' && source.path && <button disabled={pending} onClick={() => void add([source.path!])}>지금 다시 시도</button>}{source.status !== 'unregistered' && <button disabled={pending} onClick={() => void act(async () => { await request(`/sources/${source.id}/unregister`, {}); setMessage('등록을 해제했습니다. 메일과 검색 색인은 유지됩니다.') })}>등록 해제</button>}</div></td></tr>)}</tbody></table></div></>}
+    {!!data?.items.length && <>{data.items.some((source) => source.kind === 'pst' && source.status !== 'unregistered') && <p className="muted">Outlook 대체 PST는 Outlook 규칙으로 메일함을 복사해 두는 PST만 선택하세요. Outlook 동기화에 실패했을 때 이 PST를 읽습니다.</p>}
+    <div className="table-scroll"><table className="list"><thead><tr><th>가져올 곳</th><th>경로 / 감시 폴더</th><th>상태</th><th>메일 수</th><th>마지막 읽은 시각</th><th>관리</th></tr></thead><tbody>{data?.items.map((source) => <tr key={source.id}><td>{source.display_name}<div className="reason">{source.kind === 'pst' ? 'PST' : 'Outlook'}</div>{source.kind === 'pst' && source.status !== 'unregistered' && <label><input type="checkbox" checked={source.fallback} disabled={pending} onChange={(e) => { const enabled = e.target.checked; void act(async () => { await request(`/sources/${source.id}/fallback`, { enabled }) }) }} />Outlook 대체 PST</label>}</td><td className="path">{source.path ?? `${source.folder_count}개 폴더`}</td><td>{STATE[source.status]}</td><td>{source.mail_count}통</td><td>{date(source.last_scan_at)}</td><td><div className="actions">{source.status === 'pending_locked' && source.path && <button disabled={pending} onClick={() => void add([source.path!])}>지금 다시 시도</button>}{source.status !== 'unregistered' && <button disabled={pending} onClick={() => void act(async () => { await request(`/sources/${source.id}/unregister`, {}); setMessage('등록을 해제했습니다. 메일과 검색 색인은 유지됩니다.') })}>등록 해제</button>}</div></td></tr>)}</tbody></table></div></>}
     <section id="wizard-outlook" className="card setup-form"><h3>Outlook 감시 폴더</h3><p className="muted">불러오기를 누르면 Outlook을 필요할 때 자동 실행합니다. 폴더 이름·경로·메일 수만 읽습니다.</p><div className="actions"><button disabled={pending} onClick={() => void loadFolders()}>Outlook 폴더 불러오기</button></div>
       {tree.map((folder) => <label key={`${folder.store_id}:${folder.entry_id}`} style={{ paddingLeft: `${folder.depth * 20}px` }}><input type="checkbox" checked={checked.includes(folder.entry_id)} disabled={!folder.selectable || pending} onChange={(e) => setChecked(e.target.checked ? [...checked, folder.entry_id] : checked.filter((id) => id !== folder.entry_id))} />{folder.name} · {folder.count}통 <small className="muted">{folder.path}</small>{folder.pst && folder.depth === 0 && <small className="hint"> · PST 파일(Outlook에 연결됨) · 메일이 많으면 처음 가져오기가 오래 걸립니다</small>}</label>)}
       {tree.length > 0 && <p className="muted" role="status">선택한 폴더 {checked.length}개 · 메일 {tree.filter((f) => checked.includes(f.entry_id)).reduce((sum, f) => sum + f.count, 0)}통</p>}
@@ -360,12 +360,12 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
   }
   return <section id="build-progress" className="card"><h3>가져오기 및 검색 색인 진행</h3>
     <div className="build-table-scroll"><table aria-label="가져오기 단계 진행" className="build-table"><thead><tr><th>단계</th><th>상태</th><th>이번 빌드 처리 수</th><th>누적 처리 수</th><th>마지막 실행 시각</th><th>오류</th></tr></thead>
-      <tbody>{data?.stages?.map(stage => { const waiting = stage.kind === 'interpretation.recent' && !['running', 'failed'].includes(stage.state) && (stage.deferred || !stage.last_at); return <tr key={stage.kind}><th scope="row">{STAGE[stage.kind] ?? stage.kind}</th><td>{stage.rate_wait_seconds != null ? `요청 한도 대기 ${stage.rate_wait_seconds}초` : waiting ? `해석 시간대(${windowText(slot)}) 대기` : STAGE_STATE[stage.state] ?? '대기'}</td><td>{stage.processed.toLocaleString('ko-KR')}</td><td>{stage.cumulative.toLocaleString('ko-KR')}</td><td>{stage.last_at ? date(stage.last_at) : '아직 실행하지 않음'}</td><td>{stage.error ?? '—'}</td></tr> })}</tbody>
+      <tbody>{data?.stages?.map(stage => { const waiting = stage.kind === 'interpretation.recent' && !['running', 'failed'].includes(stage.state) && (stage.deferred || !stage.last_at); return <tr key={stage.kind}><th scope="row">{STAGE[stage.kind] ?? stage.kind}</th><td>{stage.rate_wait_seconds != null ? `요청 한도 대기 ${stage.rate_wait_seconds}초` : waiting ? `AI 정리 시간대(${windowText(slot)}) 대기` : STAGE_STATE[stage.state] ?? '대기'}</td><td>{stage.processed.toLocaleString('ko-KR')}</td><td>{stage.cumulative.toLocaleString('ko-KR')}</td><td>{stage.last_at ? date(stage.last_at) : '아직 실행하지 않음'}</td><td>{stage.error ?? '—'}</td></tr> })}</tbody>
     </table></div>
     <p className="hint">정규화와 PST 가져오기는 원본 메일만 셉니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p>
     <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
-    {initial && <p>모든 PST·Outlook 폴더에서 메일 날짜만 먼저 훑어 최신 메일 200통만 본문까지 가져오고, 검색까지 준비하면 바로 쓸 수 있습니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 그다음 같은 실행이 나머지 원본을 가져오고 처음 가져오기를 마칩니다. 나머지 메일의 처리는 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 합니다. 이미지·첨부·메일 해석은 <WindowHint window={slot} />.</p>}
+    {initial && <p>모든 PST·Outlook 폴더에서 메일 날짜만 먼저 훑어 최신 메일 200통만 본문까지 가져오고, 검색까지 준비하면 바로 쓸 수 있습니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 그다음 같은 실행이 나머지 원본을 가져오고 처음 가져오기를 마칩니다. 나머지 메일의 처리는 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 합니다. AI 정리(이미지·첨부 설명·메일 요약)는 <WindowHint window={slot} />.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable)) && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>처음 가져오기 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
@@ -375,7 +375,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
       {build.pause_reason === 'user_active' && <p className="hint" role="status">사용 중 · 가져오기 일시중지. 마지막 사용 10분 뒤 자동 재개합니다.</p>}
       {!!build.office_pending && <p role="status">Office로 열 문서 {build.office_pending.toLocaleString('ko-KR')}개</p>}
       {build.usable && <p role="status">바로 쓸 수 있음 · 메일 {build.searchable_mails ?? 0}통 검색 가능{!['done', 'cancelled'].includes(build.state) ? ` · 나머지 처리는 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '실패 · 재개 필요' : '배경에서 진행 중'}` : (build.remaining_mails ?? 0) > 0 ? ' · 남은 처리는 다음 정기 실행이 이어서 합니다' : ''}</p>}
-      {build.steps.some((step) => step.kind === 'interpretation.recent' && step.result.deferred) && <p className="hint" role="status">이번 실행은 해석을 미뤘습니다. <WindowHint window={slot} /></p>}
+      {build.steps.some((step) => step.kind === 'interpretation.recent' && step.result.deferred) && <p className="hint" role="status">이번 실행은 AI 정리를 미뤘습니다. <WindowHint window={slot} /></p>}
       {build.error && <p className="error">{build.error}</p>}
       {build.steps.filter(step => step.result.path).map(step => <p key={step.id} className="muted">{STAGE[step.kind] ?? step.kind} · {RUN_RESULT[step.result.path ?? ''] ?? step.result.path}{step.source_name && ` · ${step.source_name}`}</p>)}
       {build.cancelling && <p className="hint" role="status">처리 중인 항목을 마치면(최대 5초) 취소합니다</p>}
@@ -398,7 +398,7 @@ function NextChecklist({ items }: { items: Condition[] }) {
   </section>
 }
 
-const STEPS = ['환경 점검', '임베딩 모델', 'LLM 연결', '메일 원천', '처음 가져오기', '일정 등록']
+const STEPS = ['환경 점검', '임베딩 모델', 'LLM 연결', '가져올 곳', '처음 가져오기', '일정 등록']
 export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted: () => Promise<void> }) {
   const [step, setStep] = useState(setup.current_step)
   const [ready, setReady] = useState('')
@@ -453,7 +453,7 @@ export function SettingsView() {
   const [pending, setPending] = useState(false)
   const rebuild = async () => {
     setPending(true)
-    try { const result = await request<{ id: number }>('/index/rebuild', { confirmed, model }); setMessage(`검색 색인 다시 만들기 #${result.id}를 시작했습니다. 진행은 메일 원천 탭에서 볼 수 있습니다.`); setConfirmed(false) }
+    try { const result = await request<{ id: number }>('/index/rebuild', { confirmed, model }); setMessage(`검색 색인 다시 만들기 #${result.id}를 시작했습니다. 진행은 가져오기 탭에서 볼 수 있습니다.`); setConfirmed(false) }
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }

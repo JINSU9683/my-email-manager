@@ -353,7 +353,7 @@ class CardMaker(_OutsideCalls):
         if detail:
             ctx.resolve(DETAIL_STAGE, item)
         else:
-            ctx.record_failure(DETAIL_STAGE, item, "스레드 카드 상세 해석 실패")
+            ctx.record_failure(DETAIL_STAGE, item, "스레드 카드 상세 만들기 실패")
         return len(detail)
 
     @staticmethod
@@ -388,7 +388,7 @@ class CardMaker(_OutsideCalls):
                 "INSERT OR REPLACE INTO thread_card_mail VALUES (?,?,'','other',?)",
                 [(value.thread_id, m.mail_id, body_hash(m.source)) for m in value.members],
             )
-        ctx.record_failure(CARDS, f"thread:{value.thread_id}", "스레드 카드 해석 실패")
+        ctx.record_failure(CARDS, f"thread:{value.thread_id}", "스레드 카드 만들기 실패")
 
     @staticmethod
     def _save(

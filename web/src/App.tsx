@@ -82,7 +82,7 @@ function HomeApp() {
               className={name === tab ? 'tab active' : 'tab'}
               onClick={() => choose(name)}
             >
-              {name === '초기 구축' && setup?.completed ? '메일 원천' : name}
+              {name === '초기 구축' && setup?.completed ? '가져오기' : name}
             </button>
           ))}
         </nav>
@@ -90,7 +90,7 @@ function HomeApp() {
       </header>
       <main className={tab === '메일함' || tab === '스레드 카드' ? 'mailbox-main' : tab === '질문' ? 'qa-main' : undefined}>
         {error && <p className="error" role="alert">초기 구축 상태를 읽지 못했습니다. 서버 연결을 확인하고 새로고침하세요.</p>}
-        <h2>{tab === '초기 구축' && setup?.completed ? '메일 원천' : tab}</h2>
+        <h2>{tab === '초기 구축' && setup?.completed ? '가져오기' : tab}</h2>
         {tab === '질문' ? setup?.completed ? <Suspense fallback={<p>질문 화면을 읽고 있습니다.</p>}><AskView /></Suspense> : <p className="muted">초기 구축을 마치면 질문할 수 있습니다.</p> : tab === '메일함' ? setup?.completed ? <MailboxView /> : <p className="muted">초기 구축을 마치면 메일함을 볼 수 있습니다.</p> : tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '스레드 카드' ? (

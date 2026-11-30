@@ -23,7 +23,7 @@ type Evidence = { text: string; part: string; attachment_id: number | null; blob
 type ViewerHighlight = { text: string; fallback?: string; attachmentId?: number | null; blobHash?: string | null }
 const SANDBOX = 'allow-same-origin allow-popups allow-popups-to-escape-sandbox'
 const STATES: Record<string, string> = { indexed: '등재', record_only: '기록 전용', excluded: '제외', pending: '판정 대기' }
-const COPY_STATES: Record<string, string> = { present: '', removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '원천 등록 해제' }
+const COPY_STATES: Record<string, string> = { present: '', removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '가져올 곳 등록 해제' }
 const date = (value: string | null) => value ? new Date(value).toLocaleString('ko-KR') : '알 수 없음'
 const person = (name: string | null, address: string | null) => name && address ? `${name} <${address}>` : name || address || '알 수 없음'
 const size = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
@@ -195,12 +195,12 @@ export function ViewerContent({ mailId, attachmentId, embedded, highlight, onSel
             <a href={`/mail/${q.id}`} onClick={onSelect ? e => { e.preventDefault(); onSelect(q.id) } : undefined}>
               <MailListContent sender={q.sender_name || q.sender_address || '알 수 없음'} senderTitle={person(q.sender_name, q.sender_address)}
                 subject={q.subject} date={q.sent_at}
-                preview={q.copies.length ? q.copies.map(c => `${c.source ?? '원천 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'} />
+                preview={q.copies.length ? q.copies.map(c => `${c.source ?? '가져올 곳 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'} />
             </a>
           </li>)}</ol> : <p className="muted">이 인용을 담은 메일을 찾을 수 없습니다.</p>}
         </section>}
-        {mail.summary && <details className="ai-summary"><summary>AI 요약</summary><p>{mail.summary}</p>{mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 해석 문서</a>}</details>}
-        {!mail.summary && mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 해석 문서</a>}
+        {mail.summary && <details className="ai-summary"><summary>AI 요약</summary><p>{mail.summary}</p>{mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 AI 정리 문서</a>}</details>}
+        {!mail.summary && mail.interpretation_url && <a href={mail.interpretation_url} target="_blank" rel="noopener noreferrer">메일 AI 정리 문서</a>}
         {mail.external_images > 0 && <p className="hint">외부 이미지 {mail.external_images}개 {external ? '표시 중' : '차단됨'}{!external && <> · <button type="button" onClick={() => setExternal(true)}>표시</button></>}</p>}
         {notice && <p role="status" className="hint">{notice}</p>}
       </header>

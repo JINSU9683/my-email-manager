@@ -410,7 +410,7 @@ def test_model_list_seeds_defaults_adds_and_protects_used_entries(tmp_path: Path
 
         used = items[("ollama", "qwen3-vl:8b-instruct")]["id"]
         refused = client.delete(f"/api/llm/models/{used}")
-        assert refused.status_code == 409 and "이미지 해석" in refused.json()["detail"]
+        assert refused.status_code == 409 and "이미지 텍스트화" in refused.json()["detail"]
         assert client.delete(f"/api/llm/models/{added.json()['id']}").status_code == 200
         assert client.delete(f"/api/llm/models/{added.json()['id']}").status_code == 404
 

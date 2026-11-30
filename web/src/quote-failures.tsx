@@ -15,8 +15,8 @@ type RestoredPage = { items: Restored[]; next_cursor: string | null }
 const LABEL: Record<Missing, string> = { sender: '보낸 사람 없음', sent: '보낸 시각 없음', to: '받는 사람 없음' }
 const person = (p: Person) => [p.name, p.address].filter(Boolean).join(' ')
 const value = (v: string | null | undefined) => v || '못 읽음'
-const COPY_STATES: Record<string, string> = { removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '원천 등록 해제' }
-const locations = (copies: Copy[]) => copies.length ? copies.map(c => `${c.source ?? '원천 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'
+const COPY_STATES: Record<string, string> = { removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '가져올 곳 등록 해제' }
+const locations = (copies: Copy[]) => copies.length ? copies.map(c => `${c.source ?? '가져올 곳 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'
 
 // 인용을 담은 원래 메일: Outlook에서 원천을 찾을 수 있게 위치까지 보인다.
 function Origin({ id, subject, sender, sent, copies }: { id: number; subject: string | null; sender: string; sent: string | null; copies: Copy[] }) {
@@ -38,7 +38,7 @@ function Parsed({ header }: { header: Header }) {
 
 function SourceView({ source }: { source: Source }) {
   return <>{source.source_error && <p role="alert" className="error">원본을 읽지 못했습니다: {source.source_error}</p>}
-    <h4>원본 재해석 결과</h4><Parsed header={source.parsed_header} />
+    <h4>원본 다시 읽은 결과</h4><Parsed header={source.parsed_header} />
     <h4>인용 본문</h4><pre>{source.raw_quote_text ?? '원본 인용을 읽지 못했습니다.'}</pre>
     <details><summary>인용 HTML</summary><pre>{source.raw_quote_html ?? 'HTML 없음'}</pre></details>
     <details><summary>원본 메일 HTML</summary><pre>{source.source_html ?? 'HTML 없음'}</pre></details>
@@ -111,8 +111,8 @@ export function QuoteFailuresView() {
       {!loading && (mode === 'failed' ? page?.items.length === 0 : restored?.items.length === 0) && <p>해당 인용이 없습니다.</p>}
       {(mode === 'failed' ? page?.next_cursor : restored?.next_cursor) && <button disabled={loading} onClick={() => void more()}>더 보기</button>}
     </div><div aria-label="인용 진단 상세" aria-live="polite">
-      {detail && <><h3>{detail.subject || '제목 없음'}</h3><p>{detail.missing.map(key => LABEL[key]).join(' · ')}</p><Origin id={detail.mail_id} subject={detail.subject} sender={person({ name: detail.sender_name, address: detail.sender_address })} sent={detail.sent_at} copies={detail.parent_copies} /><h4>저장된 머리글 해석</h4><Parsed header={detail.parsed} /><h4>머리글 원문</h4><pre>{detail.header_raw || '머리글 없음'}</pre><SourceView source={detail} /><a href={`/mail/${detail.mail_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></>}
-      {restoredDetail && <><h3>{restoredDetail.subject || '제목 없음'}</h3>{restoredDetail.parents.map((parent, index) => <article key={`${parent.parent_id}/${index}`}><Origin id={parent.parent_id} subject={parent.parent_subject} sender={person({ name: parent.parent_sender_name, address: parent.parent_sender_address })} sent={parent.parent_sent_at} copies={parent.parent_copies} /><h4>제목 비교</h4><table><tbody><tr><th>저장된 제목</th><td>{value(restoredDetail.subject)}</td></tr><tr><th>머리글 원문의 제목 줄</th><td><pre>{subjectLines(parent.stored_header.raw)}</pre></td></tr><tr><th>원본 재해석 제목</th><td>{value(parent.parsed_header.subject)}</td></tr></tbody></table><h4>저장된 머리글 해석</h4><Parsed header={parent.stored_header} /><h4>머리글 원문</h4><pre>{parent.stored_header.raw}</pre><SourceView source={parent} /><a href={`/mail/${parent.parent_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></article>)}</>}
+      {detail && <><h3>{detail.subject || '제목 없음'}</h3><p>{detail.missing.map(key => LABEL[key]).join(' · ')}</p><Origin id={detail.mail_id} subject={detail.subject} sender={person({ name: detail.sender_name, address: detail.sender_address })} sent={detail.sent_at} copies={detail.parent_copies} /><h4>저장된 머리글 읽기 결과</h4><Parsed header={detail.parsed} /><h4>머리글 원문</h4><pre>{detail.header_raw || '머리글 없음'}</pre><SourceView source={detail} /><a href={`/mail/${detail.mail_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></>}
+      {restoredDetail && <><h3>{restoredDetail.subject || '제목 없음'}</h3>{restoredDetail.parents.map((parent, index) => <article key={`${parent.parent_id}/${index}`}><Origin id={parent.parent_id} subject={parent.parent_subject} sender={person({ name: parent.parent_sender_name, address: parent.parent_sender_address })} sent={parent.parent_sent_at} copies={parent.parent_copies} /><h4>제목 비교</h4><table><tbody><tr><th>저장된 제목</th><td>{value(restoredDetail.subject)}</td></tr><tr><th>머리글 원문의 제목 줄</th><td><pre>{subjectLines(parent.stored_header.raw)}</pre></td></tr><tr><th>원본 다시 읽은 제목</th><td>{value(parent.parsed_header.subject)}</td></tr></tbody></table><h4>저장된 머리글 읽기 결과</h4><Parsed header={parent.stored_header} /><h4>머리글 원문</h4><pre>{parent.stored_header.raw}</pre><SourceView source={parent} /><a href={`/mail/${parent.parent_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></article>)}</>}
       {!selected && <p className="muted">목록에서 인용을 선택하세요.</p>}
     </div></div>
   </section>

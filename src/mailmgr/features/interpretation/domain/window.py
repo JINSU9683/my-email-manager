@@ -13,9 +13,9 @@ class InterpretationWindow:
     def __post_init__(self) -> None:
         pattern = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
         if any(not re.fullmatch(pattern, value) for value in (self.start, self.end)):
-            raise ValueError("해석 시간대는 HH:MM 형식의 로컬 시각이어야 합니다")
+            raise ValueError("AI 정리 시간대는 HH:MM 형식의 로컬 시각이어야 합니다")
         if self.start == self.end:
-            raise ValueError("해석 시작과 끝 시각은 달라야 합니다")
+            raise ValueError("AI 정리 시작과 끝 시각은 달라야 합니다")
 
     def contains(self, at: datetime) -> bool:
         now = at.time()

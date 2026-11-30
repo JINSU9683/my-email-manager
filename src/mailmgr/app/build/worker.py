@@ -633,7 +633,7 @@ class BuildWorker:
                     continue
                 if state == JobState.FAILED:
                     self._failed(
-                        store, bid, "단계 실행에 실패했습니다. 연결과 원천을 확인한 뒤 다시 시도하세요."
+                        store, bid, "단계 실행에 실패했습니다. 연결과 가져올 곳을 확인한 뒤 다시 시도하세요."
                     )
                     return True
             if self._boundary(store, bid):
@@ -654,7 +654,7 @@ class BuildWorker:
             logging.getLogger(__name__).exception(
                 "", extra={"safe_event": "build_exception", "build_id": bid}
             )
-            self._failed(store, bid, "빌드를 시작하지 못했습니다. 설정과 원천을 확인하세요.")
+            self._failed(store, bid, "빌드를 시작하지 못했습니다. 설정과 가져올 곳을 확인하세요.")
         finally:
             self._gpu_lease, self._gpu_bid = None, None
             for handler in jobs.values():

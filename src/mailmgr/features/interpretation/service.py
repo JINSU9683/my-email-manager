@@ -419,7 +419,7 @@ class FilesJob(_OutsideCalls):
         else:
             if kind == "scan":
                 self._failed_scan(ctx.conn, h)
-            ctx.record_failure(FILES, ref, "파일 해석 실패 또는 모델 거부")
+            ctx.record_failure(FILES, ref, "파일 설명 실패 또는 모델 거부")
 
     def _image(self, conn: sqlite3.Connection, h: str) -> None:
         if self.gateway is None:
@@ -764,7 +764,7 @@ class MailsJob(_OutsideCalls):
         if status == "done":
             ctx.resolve(MAILS, f"mail:{value.mid}")
         else:
-            ctx.record_failure(MAILS, f"mail:{value.mid}", "메일 해석 실패")
+            ctx.record_failure(MAILS, f"mail:{value.mid}", "메일 요약 실패")
 
     def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:
         method, summary = summary_rule(value.body, value.state)

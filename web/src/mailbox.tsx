@@ -132,7 +132,7 @@ export function MailboxView() {
     senderTitle={row.participants.map(p => [p.name, p.address].filter(Boolean).join(' · ')).join(', ')}
     subject={row.subject} date={row.time} preview={row.summary} fallback={row.summary_fallback}
     hasAttachments={row.has_attachments}
-    details={<>{top && view === 'thread' && row.thread_id && row.mail_count > 1 && <button type="button" className="mailbox-expand" disabled={expanding === row.thread_id} aria-expanded={!!expanded[row.thread_id]} onClick={e => { e.stopPropagation(); void expand(row.thread_id!) }}>{expanded[row.thread_id] ? '스레드 접기' : `스레드 펼치기 · ${row.mail_count}통`}</button>}{row.record_only && <span title={RECORD_ONLY_HINT}>기록 전용</span>}{row.restored && <span>인용에서 복원</span>}{row.not_indexed && <span className="search-badge">색인 전</span>}{result?.show_interpretation_pending && row.interpretation_pending && <span className="search-badge">해석 대기</span>}</>}
+    details={<>{top && view === 'thread' && row.thread_id && row.mail_count > 1 && <button type="button" className="mailbox-expand" disabled={expanding === row.thread_id} aria-expanded={!!expanded[row.thread_id]} onClick={e => { e.stopPropagation(); void expand(row.thread_id!) }}>{expanded[row.thread_id] ? '스레드 접기' : `스레드 펼치기 · ${row.mail_count}통`}</button>}{row.record_only && <span title={RECORD_ONLY_HINT}>기록 전용</span>}{row.restored && <span>인용에서 복원</span>}{row.not_indexed && <span className="search-badge">색인 전</span>}{result?.show_interpretation_pending && row.interpretation_pending && <span className="search-badge">AI 정리 대기</span>}</>}
   />
 
   return <section className={`mailbox-layout${selected ? ' reading' : ''}`}>
@@ -160,7 +160,7 @@ export function MailboxView() {
       </div>
       {error && <p className="error" role="alert">{error} <button onClick={() => setRetry(value => value + 1)}>다시 시도</button></p>}
       {busy && <p role="status">메일함을 불러오고 있습니다.</p>}
-      {result && !result.items.length && <p role="status">{result.has_mail ? <>조건에 맞는 메일 없음 · <button onClick={clear}>필터 지우기</button></> : <>아직 등재된 메일이 없습니다 · <a href="#sources">진행 상황 보기(메일 원천)</a></>}</p>}
+      {result && !result.items.length && <p role="status">{result.has_mail ? <>조건에 맞는 메일 없음 · <button onClick={clear}>필터 지우기</button></> : <>아직 등재된 메일이 없습니다 · <a href="#sources">진행 상황 보기(가져오기)</a></>}</p>}
       <div ref={list} className="mailbox-list" role="listbox" aria-label="메일함 목록" tabIndex={0} aria-busy={busy}
         onKeyDown={e => {
           if (e.target !== e.currentTarget || !result?.items.length) return
@@ -210,5 +210,5 @@ export function MailboxSettings() {
     catch (e) { setBlockImages(previous); setError(String(e)) }
     finally { setBusy(false) }
   }
-  return <section className="card checkbox-stack"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />해석 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단</label><p className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</p>{error && <p role="alert" className="error">{error}</p>}</section>
+  return <section className="card checkbox-stack"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />AI 정리 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단</label><p className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</p>{error && <p role="alert" className="error">{error}</p>}</section>
 }

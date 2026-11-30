@@ -100,10 +100,10 @@ BUSY_MESSAGE = (
 # 화면에 보이는 단계 이름(web/src/llm-settings.tsx의 LABELS와 같다).
 STAGE_LABELS = {
     "triage": "등재 판정",
-    "image_text": "이미지 해석",
+    "image_text": "이미지 텍스트화",
     "image_summary": "이미지 요약",
     "attachment_description": "첨부 설명",
-    "mail_interpretation": "메일 해석",
+    "mail_interpretation": "메일 요약",
     "thread_card": "스레드 카드",
     "thread_card_detail": "스레드 카드 상세",
     "signature_fields": "서명 정리",
@@ -1004,7 +1004,7 @@ def make_router(
                 "SELECT kind,status FROM source WHERE id=?", (source_id,)
             ).fetchone()
             if not source or source["kind"] != "pst" or source["status"] == "unregistered":
-                raise HTTPException(400, "등록된 PST 원천만 선택하세요")
+                raise HTTPException(400, "등록된 PST만 선택하세요")
             ids = set(get_setting(store, "sync.fallback_pst") or [])
             if body.enabled:
                 ids.add(source_id)
@@ -1123,13 +1123,13 @@ def make_router(
             body.kind != "rules"
             and not store.writer.execute("SELECT 1 FROM source WHERE status!='unregistered'").fetchone()
         ):
-            raise HTTPException(409, "메일 원천을 먼저 등록하세요")
+            raise HTTPException(409, "가져올 곳(PST·Outlook 폴더)을 먼저 등록하세요")
         if body.source_ids:
             for sid in body.source_ids:
                 if not store.writer.execute(
                     "SELECT 1 FROM source WHERE id=? AND status!='unregistered'", (sid,)
                 ).fetchone():
-                    raise HTTPException(400, "등록된 원천을 선택하세요")
+                    raise HTTPException(400, "등록된 가져올 곳을 선택하세요")
         return await submit(body.kind, body.source_ids)
 
     @r.get("/builds/current")

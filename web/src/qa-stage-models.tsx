@@ -48,8 +48,8 @@ export function QaStageModels({ onChanged, revision = 0, intro, title = '한꺼�
 
 // 초기 구축 마법사에서 질문 밖 단계의 모델도 고른다(2026-11-26 e2e: 해석·등재 판정은 설정에서 단계마다 바꿔야 했다).
 const STAGE_GROUPS = [
-  { label: '메일 해석', stages: ['attachment_description', 'thread_card', 'thread_card_detail', 'mail_interpretation', 'signature_fields'], hint: '첨부 설명·스레드 카드·메일 해석·서명 정리' },
-  { label: '이미지 해석', stages: ['image_text', 'image_summary'], hint: '이미지를 읽는 모델(비전 모델)이어야 합니다' },
+  { label: 'AI 정리', stages: ['attachment_description', 'thread_card', 'thread_card_detail', 'mail_interpretation', 'signature_fields'], hint: '첨부 설명·스레드 카드·메일 요약·서명 정리' },
+  { label: '이미지 텍스트화·요약', stages: ['image_text', 'image_summary'], hint: '이미지를 읽는 모델(비전 모델)이어야 합니다' },
   { label: '등재 판정', stages: ['triage'], hint: '메일을 검색에 넣을지 정합니다' },
 ]
 
@@ -78,8 +78,8 @@ export function StageGroupModels({ revision = 0 }: { revision?: number }) {
       setMessage(`${group.label} 단계에 ${picked.endpoint} · ${picked.model}을(를) 적용했습니다.`)
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  return <section className="card setup-form" aria-label="해석·등재 판정 모델"><h3>해석·등재 판정 모델</h3>
-    <p>해석과 등재 판정이 쓸 모델을 고릅니다(선택 사항). 고르지 않으면 로컬 기본 모델을 씁니다. 나중에 설정 → LLM 단계에서 단계마다 바꿀 수 있습니다.</p>
+  return <section className="card setup-form" aria-label="AI 정리·등재 판정 모델"><h3>AI 정리·등재 판정 모델</h3>
+    <p>AI 정리와 등재 판정이 쓸 모델을 고릅니다(선택 사항). 고르지 않으면 로컬 기본 모델을 씁니다. 나중에 설정 → LLM 단계에서 단계마다 바꿀 수 있습니다.</p>
     {STAGE_GROUPS.map(group => { const now = stages.find(s => s.stage === group.stages[0]); return <div key={group.label} className="stage-group">
       <label>{group.label} <small className="muted">· {group.hint} · 지금 {now ? `${now.endpoint} · ${now.model}` : '—'}</small>
         <select disabled={pending} value={choice[group.label] ?? ''} onChange={e => setChoice(c => ({ ...c, [group.label]: e.target.value }))}><option value="">바꾸지 않음</option>{models.map(m => <option key={m.id} value={key(m)}>{m.endpoint} · {m.model}</option>)}</select></label>

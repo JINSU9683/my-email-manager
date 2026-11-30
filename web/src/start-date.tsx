@@ -56,7 +56,7 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
       const result = await request<{ date: string | null; build: number | null }>('/settings/start-date', { date: next })
       setInput(null); await load()
       const later = saved === null ? next !== null : next !== null && next > saved
-      setMessage(result.build ? `지금 가져오기(#${result.build})를 시작했습니다. 빠졌던 메일을 가져오며 진행은 메일 원천 탭에서 볼 수 있습니다.`
+      setMessage(result.build ? `지금 가져오기(#${result.build})를 시작했습니다. 빠졌던 메일을 가져오며 진행은 가져오기 탭에서 볼 수 있습니다.`
         : inWizard ? (next ? `${next}부터 가져옵니다.` : '모든 메일을 가져옵니다.')
           : later ? '저장했습니다. 이미 가져온 메일은 지우지 않고 검색·질문·메일함에서 숨깁니다.' : '저장했습니다.')
     } catch (e) { setMessage(String(e)) }
@@ -96,7 +96,7 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
     <p role="status">{from ? `${from}부터 가져옵니다` : '전체 기간을 가져옵니다'}
       {toImport !== null && ` · 가져올 메일 약 ${number(toImport)}통`}
       {estimate && ` · 검색 시작까지 ${duration(estimate.ready)} · 전체 처리 ${duration(estimate.total)}`}
-      {estimate && speeds && ` (${speeds.measured ? '이 PC에서 잰 속도' : '기준 속도로 계산한 대략값'}, 해석 제외)`}
+      {estimate && speeds && ` (${speeds.measured ? '이 PC에서 잰 속도' : '기준 속도로 계산한 대략값'}, AI 정리 제외)`}
       {!result && ' · 아래 확인을 누르면 가져올 메일 수와 예상 시간이 나옵니다'}</p>
     {!inWizard && hidden > 0 && <p className="hint">{changed ? '저장하면 ' : ''}이미 가져온 메일 중 {number(hidden)}통은 시작일 전(또는 날짜 없음)이라 검색·질문·메일함에서 숨{changed ? '깁니다' : '기고 있습니다'}. 지우지는 않습니다.</p>}
     {changed && <div className="actions"><button disabled={pending} onClick={() => void save(input || null)}>가져오기 시작일 저장</button></div>}
@@ -106,7 +106,7 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
     <div className="actions">{running ? <><span role="status">확인하는 중 · {number(scan.done)}{scan.total ? ` / ${number(scan.total)}` : ''}통</span><button onClick={() => void stopScan()}>중지</button></> : <button disabled={pending} onClick={() => void startScan()}>{result ? '다시 확인' : '확인'}</button>}</div>
     {scan?.state === 'stopped' && <p role="status">확인을 중지했습니다.</p>}
     {scan?.state === 'failed' && <p className="error">확인하지 못했습니다: {scan.error}</p>}
-    {result && <div className="table-scroll"><table className="list"><thead><tr><th>원천</th><th>메일 수</th><th>기간</th></tr></thead><tbody>
+    {result && <div className="table-scroll"><table className="list"><thead><tr><th>가져올 곳</th><th>메일 수</th><th>기간</th></tr></thead><tbody>
       {result.sources.map((source) => <tr key={source.id}><td>{source.name}<div className="reason">{source.kind === 'pst' ? 'PST' : 'Outlook'}</div></td>
         {source.status === 'ok' ? <><td>{number(source.count ?? 0)}통{source.dateless ? <div className="reason">날짜 없음 {number(source.dateless)}통</div> : null}</td><td>{source.oldest ? `${source.oldest} ~ ${source.newest}` : '—'}</td></> : <td colSpan={2}>{SOURCE_STATUS[source.status] ?? source.status}</td>}</tr>)}
       <tr><td>합계</td><td>{number(count(result.days, null) + result.dateless)}통</td><td>{new Date(result.scanned_at).toLocaleString('ko-KR')}에 확인</td></tr>

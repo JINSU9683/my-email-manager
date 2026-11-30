@@ -162,7 +162,7 @@ function CardsEmpty({ filtered, onReset }: { filtered: boolean; onReset: () => v
     {filtered ? <>
       <p>조건에 맞는 카드 없음</p>
       <Button type="button" variant="outline" size="sm" onClick={onReset}>거르기 지우기</Button>
-    </> : <p>아직 만든 스레드 카드가 없습니다(메일 해석 시간대에 만들어집니다)</p>}
+    </> : <p>아직 만든 스레드 카드가 없습니다(AI 정리 시간대나 "지금 AI 정리"로 만들어집니다)</p>}
   </div>
 }
 

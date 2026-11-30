@@ -431,8 +431,14 @@ def test_common_cli_config_dir(
     from mailmgr.app.config import Settings
 
     received = []
-    monkeypatch.setattr(cli, "create_app", lambda settings: received.append(settings.config_dir))
-    monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
+    from types import SimpleNamespace
+
+    def app(settings: Settings) -> SimpleNamespace:
+        received.append(settings.config_dir)
+        return SimpleNamespace(state=SimpleNamespace())
+
+    monkeypatch.setattr(cli, "create_app", app)
+    monkeypatch.setattr(cli.uvicorn.Server, "run", lambda self, sockets=None: None)
     monkeypatch.setattr(run_cli, "run_once", lambda settings, kind: received.append(settings.config_dir) or 0)
     monkeypatch.setattr(cli, "_llm", lambda args: received.append(Settings.from_env().config_dir) or 0)
     monkeypatch.setattr(
