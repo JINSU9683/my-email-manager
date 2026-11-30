@@ -701,3 +701,37 @@ def test_stopping_a_trial_returns_the_model_test_at_once(
         worker.join(10)
         assert result["ok"] is False and result["detail"] == "중지함"
         assert float(str(result["took"])) < 5 and chat.cancelled
+
+
+def test_relink_runs_before_triage(tmp_path: Path) -> None:
+    """초기화 뒤 직접 고친 결정은 등재 판정이 그 메일을 보기 전에 붙는다(가져오기 초기화 설계)."""
+    from mailmgr.app.build.worker import BuildWorker, enqueue
+
+    store = open_store(tmp_path)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO reset_mail_key(old_mail_id,message_id) VALUES (1,'<a@x>')")
+        conn.execute(
+            "INSERT INTO reset_carry(kind,old_mail_id,payload)"
+            " VALUES ('override',1,'{\"state\":\"excluded\"}')"
+        )
+        conn.execute("INSERT INTO mail(id,subject,internet_message_id,created_at) VALUES (9,'s','<a@x>','t')")
+    seen: list[object] = []
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            if self.kind == "triage.classify":
+                seen.append(
+                    ctx.conn.execute("SELECT state FROM triage_override WHERE mail_id=9").fetchone()[0]
+                )
+            return BatchResult(None, 1, True, 1)
+
+    enqueue(store, "rules")
+    kinds = ["triage.classify", "ingestion.okf_render", "search.index"]
+    worker = BuildWorker(Settings(data_dir=tmp_path), factory=lambda *_: {k: Handler(k) for k in kinds})  # type: ignore[arg-type]
+    while worker.run_next(store):
+        pass
+    assert seen == ["excluded"]
+    store.close()

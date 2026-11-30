@@ -25,6 +25,7 @@ from mailmgr.app.build.runs import (
 )
 from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
+from mailmgr.app.reset_relink import relink
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import config_store
 from mailmgr.core.config.start_date import load_cutoff
@@ -584,6 +585,10 @@ class BuildWorker:
                         jid = runner.submit(step["kind"], json.loads(step["params"]))
                         with store.batch() as conn:
                             conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
+                    if step["kind"] == "triage.classify":
+                        # 초기화 뒤 직접 고친 결정·답한 판단 요청을 판정 전에 같은 메일에 다시 잇는다.
+                        with store.batch() as conn:
+                            relink(conn)
                     state = runner.run(jid, stop_requested=lambda: self._boundary(store, bid))
                     if step["kind"] == "interpretation.recent":
                         with store.batch() as conn:
