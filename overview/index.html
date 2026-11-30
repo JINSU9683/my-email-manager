@@ -68,14 +68,14 @@
           <path class="svg-arrow" d="M800,360 H806 V434 H830"/>
 
           <!-- 그룹 테두리 -->
-          <text class="svg-group-label" x="24" y="13">메일 원천</text>
+          <text class="svg-group-label" x="24" y="13">가져올 곳</text>
           <rect class="svg-group" x="190" y="66" width="620" height="168" rx="12"/>
           <text class="svg-group-label" x="200" y="84">기능 모듈 · 서로 직접 연결하지 않음</text>
           <rect class="svg-group" x="190" y="272" width="620" height="196" rx="12"/>
           <text class="svg-group-label" x="200" y="290">공용 핵심</text>
           <text class="svg-group-label" x="832" y="292">LLM</text>
 
-          <!-- 메일 원천 -->
+          <!-- 가져올 곳 -->
           <g class="svg-module svg-source" tabindex="0" role="button" data-title="PST 파일" data-desc="초기 구축, PST 추가, Outlook이 꺼져 있을 때 파서로 직접 읽습니다. Outlook이 연 PST는 잠겨 있으므로 처음 가져오기에서는 건너뛰고, Outlook이 꺼진 뒤 야간에 다시 읽습니다. 가져오기 시작일이 있으면 그보다 이른 처음 보는 메일은 본문을 읽지 않고 건너뜁니다(Outlook도 같음).">
             <rect x="24" y="20" width="144" height="44" rx="10"/>
             <text x="96" y="47" text-anchor="middle">PST 파일</text>
@@ -87,7 +87,7 @@
           </g>
 
           <!-- 웹 UI -->
-          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="웹 UI (P0부터 단계별)" data-desc="브라우저로 127.0.0.1에 접속해 쓰는 화면입니다. 지금은 메일함(구축 뒤 기본 화면), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축(메일 원천), 설정(일반·LLM 단계·에이전트) 탭이 있습니다. 토픽, 초안함, 할 일 탭은 P3 이후입니다.">
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="웹 UI (P0부터 단계별)" data-desc="브라우저로 127.0.0.1에 접속해 쓰는 화면입니다. 지금은 메일함(구축 뒤 기본 화면), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축(가져오기), 설정(일반·LLM 단계·에이전트) 탭이 있습니다. 토픽, 초안함, 할 일 탭은 P3 이후입니다.">
             <rect x="200" y="8" width="600" height="40" rx="10"/>
             <text x="500" y="33" text-anchor="middle">웹 UI · 브라우저(127.0.0.1)</text>
             <text class="svg-phase" x="790" y="22" text-anchor="end">P0~</text>
@@ -106,7 +106,7 @@
             <text x="424" y="122" text-anchor="middle">선별</text>
             <text class="svg-sub" x="424" y="139" text-anchor="middle">등재 판정·판단 요청</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 · 메일 해석 (P0)" data-desc="첨부 처리는 바이트로 문서 형식을 판별하고 Word·Excel·PowerPoint·PDF·HTML과 첨부된 메일의 텍스트를 읽습니다. 옛 Office·암호화·사내 DRM 의심 문서는 다음 Office 단계에서 읽기 전용·매크로 끔으로 엽니다(50MiB·120초 제한, 임시 원본 즉시 삭제). 설정에서 설치 여부·켜짐을 확인하며 원천·진행 화면에 Office 대기 수를 보입니다. 일시 실패는 1·2초 대기 뒤 최대 2회 재시도하고 암호 문서는 재시도하지 않습니다. 실패 원인은 시간초과·보호됨·기타로만 기록합니다. 사용자 PowerPoint는 종료하지 않습니다. 장식 이미지는 크기로 거르고 내용 이미지·첨부를 로컬 모델로 설명해 메일마다 100자 요약과 본문과의 관계를 AI층에 둡니다. 해석은 기본 02:00~07:00에 최근 메일부터 합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="첨부 처리 · 메일 해석 (P0)" data-desc="첨부 처리는 바이트로 문서 형식을 판별하고 Word·Excel·PowerPoint·PDF·HTML과 첨부된 메일의 텍스트를 읽습니다. 옛 Office·암호화·사내 DRM 의심 문서는 다음 Office 단계에서 읽기 전용·매크로 끔으로 엽니다(50MiB·120초 제한, 임시 원본 즉시 삭제). 설정에서 설치 여부·켜짐을 확인하며 가져오기 탭에 Office 대기 수를 보입니다. 일시 실패는 1·2초 대기 뒤 최대 2회 재시도하고 암호 문서는 재시도하지 않습니다. 실패 원인은 시간초과·보호됨·기타로만 기록합니다. 사용자 PowerPoint는 종료하지 않습니다. 장식 이미지는 크기로 거르고 내용 이미지·첨부를 로컬 모델로 설명해 메일마다 100자 요약과 본문과의 관계를 AI층에 둡니다. AI 정리(옛 이름 해석)는 기본 02:00~07:00에 최근 메일부터 하고, "지금 AI 정리"로 시간대와 상관없이 바로 할 수도 있습니다. 시간대 안에서는 합니다.">
             <rect x="504" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="640" y="105" text-anchor="end">P0</text>
             <text x="576" y="122" text-anchor="middle">첨부 · 메일 해석</text>
@@ -241,7 +241,7 @@
         <article class="module-card"><header><strong>적재 단계 구조화</strong><span class="badge badge-done">P3 첫 묶음 구현</span></header><p><b>입력</b> 등재 메일이 있는 스레드와 새 본문, 첨부 이름·텍스트·설명, 원본 메일함에 없는 인용<br><b>출력</b> 문서 계보(규칙, 정규화층), 스레드 카드(요약·진행 상태·메일별 역할과 한 줄·근거를 확인한 항목, AI층), 스레드 계층 색인과 인용 조각 색인<br><b>질문 탭</b> 스레드 상태 도구는 카드의 일부 내용을 표시하며 진행 상태는 숨김<br><b>카드 상세</b>(P3 개선) 별도 단계 <code>thread_card_detail</code>이 문제·배경, 경과, 지금 상태와 남은 일을 600자 이내로 씀. 스레드 카드 탭에만 표시. <a href="#p3">P3 적재 단계 구조화</a>에서 단계별 결과 확인</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> 스레드 카드, AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
-        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-done">P0~P3 구현</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축, 설정(일반·LLM 단계·에이전트). 토픽·초안함·할 일은 P3 이후<br><b>질문 탭</b>(2026-11-21 채팅 UI) 상시 사이드바(날짜별 대화·이름 바꾸기·삭제·접기·테마), 가운데 채팅 열과 아래 고정 입력창(Enter 보내기·한글 조합 보호·보내기↔중지·메인 모델 고르기), 실시간 과정 영역(도구 줄·근거 확인 전 초안·되돌림·뺀 문장, 지우지 않음), 출처 번호를 누르면 열리는 출처 패널(목록·뷰어·너비 조절·근거 문장 강조), 라이트 기본(다크·시스템 선택), 끝난 답의 과정은 접힘, 900px 미만 서랍<br><b>디자인 기반</b> Tailwind v4 + shadcn(Radix) + prompt-kit, lucide, Pretendard·JetBrains Mono 내장(외부 요청 없음), 기존 화면은 legacy 층으로 그대로, PWA 설치 정보<br><b>공통 메일 목록</b> Outlook처럼 보낸 사람 / 제목·날짜 / 미리보기 3줄 행을 메일함·검색·판단함·제외함이 함께 씀<br><b>P0</b> 초기 구축 마법사(최신순 물결 적재·첫 200통만 먼저 읽어 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간·지금 단계 남은 시간, 일시정지·재개·실패 재시도·이번 실행 취소(화면 안 확인·취소 대기 안내·취소됨 표시·검색 준비 전 취소하면 다시 시작)), 일정 등록, 메일 원천(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-done">P0~P3 구현</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축, 설정(일반·LLM 단계·에이전트). 토픽·초안함·할 일은 P3 이후<br><b>질문 탭</b>(2026-11-21 채팅 UI) 상시 사이드바(날짜별 대화·이름 바꾸기·삭제·접기·테마), 가운데 채팅 열과 아래 고정 입력창(Enter 보내기·한글 조합 보호·보내기↔중지·메인 모델 고르기), 실시간 과정 영역(도구 줄·근거 확인 전 초안·되돌림·뺀 문장, 지우지 않음), 출처 번호를 누르면 열리는 출처 패널(목록·뷰어·너비 조절·근거 문장 강조), 라이트 기본(다크·시스템 선택), 끝난 답의 과정은 접힘, 900px 미만 서랍<br><b>디자인 기반</b> Tailwind v4 + shadcn(Radix) + prompt-kit, lucide, Pretendard·JetBrains Mono 내장(외부 요청 없음), 기존 화면은 legacy 층으로 그대로, PWA 설치 정보<br><b>공통 메일 목록</b> Outlook처럼 보낸 사람 / 제목·날짜 / 미리보기 3줄 행을 메일함·검색·판단함·제외함이 함께 씀<br><b>P0</b> 초기 구축 마법사(최신순 물결 적재·첫 200통만 먼저 읽어 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간·지금 단계 남은 시간, 일시정지·재개·실패 재시도·이번 실행 취소(화면 안 확인·취소 대기 안내·취소됨 표시·검색 준비 전 취소하면 다시 시작)), 일정 등록, 가져오기 탭(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
       </div>
     </section>
 
@@ -273,8 +273,8 @@
             <li>필요하면 Outlook을 창 없이 자동 실행해 감시 폴더 전체 목록 비교, 새 원본과 변경된 원본을 가져오고 이동·삭제를 반영</li>
             <li>앱이 띄운 Outlook은 동기화가 끝나면 사용자가 창을 열지 않은 경우 닫기</li>
             <li>최신순 200통 물결로 정규화부터 검색 색인까지 처리</li>
-            <li>해석 시간대 안에서 이미지·첨부 해석 → 스레드 카드 → 메일 해석, 이어서 주소록 서명 정리</li>
-            <li>메일 Markdown과 검색 색인에 해석 결과 반영</li>
+            <li>AI 정리 시간대 안에서(또는 "지금 AI 정리"로 바로) 이미지·첨부 설명 → 스레드 카드 → 메일 요약, 이어서 주소록 서명 정리</li>
+            <li>메일 Markdown과 검색 색인에 AI 정리 결과 반영</li>
           </ol>
         </article>
         <article class="flow-card">
@@ -596,7 +596,7 @@
           <tr><td>첨부 처리</td><td><span class="badge badge-done">구현</span></td><td>P0 6단계, Office 보안 문서 추출(COM 격리·자동 재시도). 사내 DRM 문서는 회사 PC 확인 남음</td></tr>
           <tr><td>메일 해석(계층별 메일 문서)</td><td><span class="badge badge-done">구현</span></td><td>P0 6.5단계, 9단계 야간 빌드 연결, 10단계 해석 시간대(기본 02:00~07:00)·최근 메일 우선, 이미지 100자 요약, 사내·외부 API 해석은 여러 항목 동시 처리(기본 16)</td></tr>
           <tr><td>검색 색인(벡터·키워드)</td><td><span class="badge badge-done">구현</span></td><td>P0 7단계(샘플 302통 21.6초, 합성 5만 통의 바뀐 것 없는 1시간 빌드 28초), 첨부 이름 색인</td></tr>
-          <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-done">구현</span></td><td>P0 8·9단계 초기 구축 마법사(일정 등록 포함)·메일 원천·색인 다시 만들기, 헬스 배지(누르면 메일 원천의 가져오기 진행 표)·가져오기 진행 표(일부 완료·해석 시간대 대기 표시)·이번 실행 취소, 설정 일반(가져오기 시작일·정기 작업 포함, 시작일을 늦추면 이전 메일은 지우지 않고 검색·질문·메일함에서 숨기고 뷰어에 "기간 밖" 표시, 앞당기면 바로 가져오기)과 접힌 고급(외부 API 동시 처리 수: 해석·등재 판정), 판단함·제외함·등재 규칙·파싱 실패·설정 탭, 메일함·스레드 카드·검색·질문 탭. 토픽·초안함·할 일 화면은 P3 이후</td></tr>
+          <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-done">구현</span></td><td>P0 8·9단계 초기 구축 마법사(일정 등록 포함, 단계마다 "다음으로 가려면" 조건 목록)·가져오기 탭·색인 다시 만들기·가져온 메일 초기화(새 데이터 폴더로 바꾸고 옛 폴더 보존, 직접 고친 결정·즐겨찾기·질문 출처를 Message-ID로 다시 이음), 헬스 배지(누르면 가져오기 탭의 진행 표)·가져오기 진행 표(일부 완료·AI 정리 시간대 대기 표시, 지금 AI 정리)·이번 실행 취소, 설정 일반(가져오기 시작일·정기 작업 포함, 시작일을 늦추면 이전 메일은 지우지 않고 검색·질문·메일함에서 숨기고 뷰어에 "기간 밖" 표시, 앞당기면 바로 가져오기)과 접힌 고급(외부 API 동시 처리 수: AI 정리·등재 판정), 판단함·제외함·등재 규칙·파싱 실패·설정 탭, 메일함·스레드 카드·검색·질문 탭. 토픽·초안함·할 일 화면은 P3 이후</td></tr>
           <tr><td>검색(질의 변환·하이브리드 검색·리랭커), 메일 뷰어</td><td><span class="badge badge-done">구현</span></td><td>P1: 검색 백엔드·탭·평가·품질 조정, 메일 뷰어. 샘플 수용 기준 시험·Outlook 20통 비교 통과. 메일함 목록·2단 읽기 창·필터·커서와 5만 통 성능 검증 완료. 회사 PC 평가 남음</td></tr>
           <tr><td>질의응답 에이전트(질문 탭), 사용자 프로필, 답변 평가</td><td><span class="badge badge-done">구현</span></td><td>메인·서브 에이전트, 기본 도구 13개(기간 정리 스킬 포함), 근거 장부·근거 확인, 이어 묻기, 답변 평가, 첨부 이름 색인, 공통 3줄 메일 목록. 샘플 기준선 측정 완료. 회사 PC 평가 남음</td></tr>
           <tr><td>적재 단계 구조화(측정 기반, 문서 계보, 스레드 카드, 스레드 계층 색인, 카드 우선 질의, 인용 조각 색인)</td><td><span class="badge badge-done">구현</span></td><td>P3 첫 묶음은 전부 구현·master 병합(2026-11-19). 회사 PC 확인 남음</td></tr>

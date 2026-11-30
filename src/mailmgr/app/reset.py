@@ -221,6 +221,9 @@ def apply_pending_reset(data_dir: Path, config_dir: Path | None, *, stamp: str) 
     try:
         _rename(folder, backup)
     except OSError as exc:
+        # 옛 폴더는 그대로다. 서버가 옛 데이터로 계속 도는 동안 바뀐 것을 놓치지 않게 미리 만든 새 폴더를
+        # 버리고, 다음 시작이 그때 데이터로 다시 만든다.
+        shutil.rmtree(new, ignore_errors=True)
         raise ResetBlocked(str(exc)) from exc
     _rename(new, folder)
     (folder / READY_FILE).unlink()

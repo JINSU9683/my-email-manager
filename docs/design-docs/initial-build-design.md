@@ -89,7 +89,8 @@ last_updated: 2026-11-30
 - **서버 다시 켜기(`serve.cmd`)**: 옛 서버가 떠 있으면 `uv sync`·`uv run`이 `.venv\Scripts\mailmgr.exe`(의존성이 바뀌면 DLL도)를 바꾸지 못해 os error 32("다른 프로세스가 파일을 사용 중")로 끝난다. 앱 코드가 돌기 전의 오류라 `mailmgr serve` 안에서는 막을 수 없으므로, 저장소 루트의 `serve.cmd`가 `uv`보다 먼저 옛 서버를 끈다(2026-11-30 사용자 결정). `serve.cmd`는 실행 정책과 무관하게 `scripts\stop-server.ps1`을 `-ExecutionPolicy Bypass`로 부른 뒤 `uv run mailmgr serve %*`를 실행한다.
   - 찾기: 명령줄에 이 저장소의 `.venv\Scripts\mailmgr.exe`와 ` serve`가 함께 있는 프로세스. `uv run`이 띄우면 `uv.exe → mailmgr.exe → .venv python.exe → 기본 python.exe`가 모두 이 명령줄을 갖는다. 다른 저장소·`run`·`qa eval` 등은 끄지 않는다.
   - 끄기: 명령줄의 `--port`(없으면 `MAILMGR_PORT`, 그다음 8765)로 `POST /api/server/shutdown`을 보내고 15초 기다린다. 남아 있으면 가장 바깥 `mailmgr.exe`부터 `taskkill /T /F`로 묶음째 끈다. 강제 종료는 이미 강제 종료 이어하기 시험을 통과한 경로다.
-  - `POST /api/server/shutdown`은 기존 Host·Origin 검사를 그대로 받고, 응답을 보낸 뒤 서버 프로세스에 SIGINT를 올려 uvicorn의 정상 종료(작업 스레드 멈춤·연결 닫기)를 탄다. 같은 PC의 프로그램은 어차피 프로세스를 끌 수 있으므로 별도 토큰은 두지 않는다.
+  - `POST /api/server/shutdown`은 기존 Host·Origin 검사를 그대로 받고, 응답을 보낸 뒤 uvicorn의 정상 종료(작업 스레드 멈춤·연결 닫기)를 탄다. `mailmgr serve`가 띄운 서버는 서버 객체의 종료 표시(`should_exit`)로 끝낸다. SIGINT로 끝내면 종료 코드가 Ctrl+C가 되어 cmd가 "일괄 작업을 끝내시겠습니까"를 묻기 때문이다(2026-11-30 수동 확인). 같은 PC의 프로그램은 어차피 프로세스를 끌 수 있으므로 별도 토큰은 두지 않는다.
+  - 다시 켜기 루프: 서버가 스스로 다시 켜져야 할 때(가져오기 초기화) 종료 코드 75로 끝난다. `serve.cmd`는 `MAILMGR_RESTARTABLE=1`을 넘기고, 종료 코드가 75면 `uv run mailmgr serve %*`를 다시 실행한다. 다른 종료 코드는 그대로 끝낸다([가져오기 초기화](import-reset-design.md)).
 - 단계가 실패로 끝나면(묶음 전체 실패, 예: Ollama 연결 실패) 빌드는 failed가 되고, 화면의 "다시 시도"가 그 단계부터 이어 한다.
 - GPU 임대는 한 작업 스레드 안에서 쓰므로 빌드 동안 하나의 임대 객체를 함께 쓴다.
 
@@ -202,6 +203,8 @@ last_updated: 2026-11-30
 | `GET /api/builds/{id}/failures` · `POST /api/builds/{id}/retry` | 단계별 실패 항목, 실패 항목 다시 시도 |
 | `POST /api/setup/complete` | 구축 완료 기록 |
 | `POST /api/server/shutdown` | 서버 정상 종료 요청(`serve.cmd`가 다시 켜기 전에 부름) |
+| `GET /api/reset` · `POST /api/reset/import` · `POST /api/reset/backups/delete` | 가져오기 초기화 상태(대기·다시 켜기 가능·메일 수·데이터 크기·옛 데이터 폴더·마지막 결과·막힘), 초기화 요청(확인 필요, 다시 켜기), 옛 데이터 폴더 지우기([가져오기 초기화](import-reset-design.md)) |
+| `POST /api/runs/{kind}` | 정기 실행 요청. 본문 `{"ai_now": true}`(지금 동기화만)는 AI 정리 단계가 시간대를 무시한다(지금 AI 정리) |
 | `POST /api/index/rebuild` | 검색 색인 다시 만들기(확인 값과 모델 필요) |
 
 ## 시험

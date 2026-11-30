@@ -2,7 +2,7 @@
 type: ExecPlan
 title: 가져오기 초기화·지금 AI 정리·마법사 안내·용어 구현
 description: import-reset-design의 네 가지(새 데이터 폴더로 바꾸는 초기화와 다시 잇기, 시간대와 상관없는 AI 정리와 강제 종료 E2E, 마법사 다음 단계 목록, "해석"·"원천" 용어)를 작업 단위로 나눈 계획
-status: active
+status: completed
 last_updated: 2026-11-30
 ---
 

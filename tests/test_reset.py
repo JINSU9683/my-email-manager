@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -344,10 +346,28 @@ def test_blocked_rename_keeps_old_data(old: Path) -> None:
     finally:
         held.close()
     assert (old / REQUEST_FILE).exists()
-    assert (old.parent / "MailManager.reset-new" / "READY").exists()
+    # 막힌 동안 서버가 옛 데이터로 계속 돌므로 미리 만든 새 폴더는 버린다(다음 시작이 최신으로 다시 만든다).
+    assert not (old.parent / "MailManager.reset-new").exists()
     store = _new(old)
     try:
         assert _rows(store, "SELECT COUNT(*) FROM mail") == [(4,)]
+    finally:
+        store.close()
+
+
+def test_retry_after_block_carries_changes_made_meanwhile(old: Path) -> None:
+    held = (old / "mail.db").open("rb")
+    try:
+        with pytest.raises(ResetBlocked):
+            apply_pending_reset(old, None, stamp=STAMP)
+    finally:
+        held.close()
+    with closing(sqlite3.connect(old / "mail.db")) as conn, conn:
+        conn.execute("INSERT INTO setting(key,value) VALUES ('test.after_block','\"kept\"')")
+    apply_pending_reset(old, None, stamp=STAMP)
+    store = _new(old)
+    try:
+        assert _rows(store, "SELECT value FROM setting WHERE key='test.after_block'") == [('"kept"',)]
     finally:
         store.close()
 
