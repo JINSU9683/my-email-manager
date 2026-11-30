@@ -4,7 +4,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from importlib.resources import files
 
-from mailmgr.core.llm.config import Endpoint, EndpointKind, StageConfig
+from mailmgr.core.llm.config import CLI_KINDS, Endpoint, EndpointKind, StageConfig, is_local_ollama
 
 # 사내 API의 모델이 네모트론이다. 이 이름의 연결을 등록한 PC에서는 답변 채점이 기본으로 이 모델을 쓴다.
 NEMOTRON_ENDPOINT = "nvidia"
@@ -19,6 +19,21 @@ def prefer_nemotron(default: StageConfig, endpoints: Collection[str]) -> StageCo
     return replace(
         default, endpoint=NEMOTRON_ENDPOINT, model=NEMOTRON_MODEL, effort=None, max_tokens=1024, timeout=60
     )
+
+
+# 원격 연결(NVIDIA 등)을 쓰는 메인 에이전트의 기본값(2026-11-30 사용자 결정). 11-30 측정 기준선
+# (v1.2.0-bl1130, 네모트론)과 같은 값이다. 네모트론은 생각 글도 출력 한도 안에서 세어 2,048이면 잘리고,
+# 문맥 32k는 메인 입력을 약 2만 자에서 자른다(문맥만 64k로 늘린 측정: 한도 도달 회당 20.3 → 10.7).
+# 로컬 Ollama 기본값(2,048·32,768·생각 끔)은 8GB GPU와, 같은 모델 단계끼리 문맥 길이를 맞춰
+# 다시 올리지 않게 하려는 이유로 그대로 둔다. CLI 연결은 토큰·생각 값을 보내지 않아 바꾸지 않는다.
+REMOTE_MAIN_TOKENS, REMOTE_MAIN_CONTEXT = 8192, 65536
+
+
+def for_endpoint(default: StageConfig, endpoint: Endpoint) -> StageConfig:
+    """단계가 쓸 연결에 맞춘 기본값. 저장한 단계 설정이 이보다 앞선다."""
+    if default.stage != "qa_main" or endpoint.kind in CLI_KINDS or is_local_ollama(endpoint):
+        return default
+    return replace(default, max_tokens=REMOTE_MAIN_TOKENS, num_ctx=REMOTE_MAIN_CONTEXT, thinking=True)
 
 
 def package_prompt(stage: str) -> str:

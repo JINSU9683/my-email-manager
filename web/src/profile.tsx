@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { request } from './http.ts'
+import { Titled } from './info.tsx'
 
 type Profile = { names: string[]; addresses: string[]; work: string; detected_names: string[]; detected_addresses: string[] }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
@@ -35,27 +36,27 @@ export function ProfileCard() {
       setName(''); setAddress(''); setMessage('프로필을 저장했습니다.')
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  return <section className="card setup-form profile-card" aria-label="사용자 프로필"><h2>사용자 프로필</h2>
+  return <section className="card setup-form profile-card" aria-label="사용자 프로필"><Titled as="h2" title="사용자 프로필">
     <p>이름과 이메일 주소를 자동 감지한 값과 합쳐 내 주소와 나를 부르는 이름으로 씁니다. 입력하지 않으면 자동 감지한 값만 씁니다.</p>
+    <p className="muted">이미 끝난 등재 판정은 자동으로 바뀌지 않습니다. 필요한 경우 등재 규칙에서 “지금 기존 메일에 적용”을 실행하세요.</p></Titled>
     {profile && <><fieldset disabled={pending}><legend>직접 입력한 값</legend>
-      <h3>사용자 이름</h3><p className="muted">성명, 영문 이름, 호칭 등 최대 10개, 각 100자</p>
+      <Titled title="사용자 이름"><p className="muted">성명, 영문 이름, 호칭 등 최대 10개, 각 100자</p></Titled>
       <ul className="profile-values">{profile.names.map((value, index) => <li key={index}><span>{value}</span><button aria-label={`${value} 이름 삭제`} onClick={() => remove('names', index)}>삭제</button></li>)}</ul>
       <label>추가할 사용자 이름<input value={name} onChange={e => setName(e.target.value)} /></label>
       <div className="actions"><button disabled={!name.trim()} onClick={() => add('names', name)}>이름 추가</button></div>
-      <h3>이메일 주소</h3><p className="muted">별칭 주소 포함 최대 20개, 각 254자. 대소문자는 구분하지 않습니다.</p>
+      <Titled title="이메일 주소"><p className="muted">별칭 주소 포함 최대 20개, 각 254자. 대소문자는 구분하지 않습니다.</p></Titled>
       <ul className="profile-values">{profile.addresses.map((value, index) => <li key={index}><span>{value}</span><button aria-label={`${value} 주소 삭제`} onClick={() => remove('addresses', index)}>삭제</button></li>)}</ul>
       <label>추가할 이메일 주소<input type="text" inputMode="email" value={address} onChange={e => setAddress(e.target.value)} /></label>
       <div className="actions"><button disabled={!address.trim()} onClick={() => add('addresses', address)}>주소 추가</button></div>
-      <h3>주요 업무</h3><p className="muted">맡은 일을 한 문장으로, 최대 200자. 질문 탭 에이전트가 “내 일”, “우리 팀” 같은 질문의 기준으로 씁니다.</p>
+      <Titled title="주요 업무"><p className="muted">맡은 일을 한 문장으로, 최대 200자. 질문 탭 에이전트가 “내 일”, “우리 팀” 같은 질문의 기준으로 씁니다.</p></Titled>
       <label>주요 업무<input value={profile.work} maxLength={200} onChange={e => { setProfile({ ...profile, work: e.target.value }); setMessage('') }} /></label>
       <div className="actions"><button onClick={() => void save()}>프로필 저장</button></div>
     </fieldset>
-    <div role="group" aria-label="자동 감지한 값"><h3>자동 감지한 값 · 읽기 전용</h3>
-      <p className="muted">보낸 편지함 사본에서 감지했습니다.</p>
+    <div role="group" aria-label="자동 감지한 값"><Titled title="자동 감지한 값 · 읽기 전용">
+      <p className="muted">보낸 편지함 사본에서 감지했습니다.</p></Titled>
       <p>이름: {profile.detected_names.length ? profile.detected_names.map(value => <span className="profile-detected" key={value}>{value}</span>) : '없음'}</p>
       <p>주소: {profile.detected_addresses.length ? profile.detected_addresses.map(value => <span className="profile-detected" key={value}>{value}</span>) : '없음'}</p>
     </div></>}
-    <p className="muted">이미 끝난 등재 판정은 자동으로 바뀌지 않습니다. 필요한 경우 등재 규칙에서 “지금 기존 메일에 적용”을 실행하세요.</p>
     {message && <p role="status">{message}</p>}
   </section>
 }

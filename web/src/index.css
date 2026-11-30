@@ -301,4 +301,23 @@ mark { background: #fef08a; color: inherit; }
 .profile-detected { display: inline-block; margin-right: 12px; overflow-wrap: anywhere; }
 @media (max-width: 800px) { .agent-settings-grid { grid-template-columns: minmax(0, 1fr); } }
 
+/* 설정 화면의 설명 (i). 누르면 항목 아래에 설명을 편다(info.tsx). */
+.info-tip { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; margin-left: 6px; border: 1px solid #9ca3af; border-radius: 50%; color: #6b7280; background: #fff; font: italic 600 11px/1 Georgia, 'Times New Roman', serif; cursor: pointer; user-select: none; vertical-align: middle; }
+.info-tip::before { content: "i"; }
+.info-tip:hover, .info-tip[aria-expanded="true"] { color: #245bb2; border-color: #245bb2; }
+.info-tip:focus-visible { outline: 2px solid #245bb2; outline-offset: 2px; }
+.info-text { display: block; margin: 4px 0 8px; }
+.info-text.info-block > :first-child { margin-top: 0; }
+.info-text.info-block > :last-child { margin-bottom: 0; }
+.info-title { display: flex; align-items: center; }
+/* (i)가 든 칸: 칸 이름 바로 뒤에 (i), 입력은 다음 줄, 펼친 설명은 입력 아래. 체크박스·라디오는 맨 앞에 둔다. */
+label:has(> .info-tip) { display: flex; flex-wrap: wrap; align-items: center; }
+label:has(> .info-tip) > * { order: 2; flex-basis: 100%; }
+label:has(> .info-tip) > .info-tip { order: 1; flex-basis: auto; }
+label:has(> .info-tip) > .info-text { order: 3; }
+/* 입력 칸 최대 너비(650px)가 한 줄에 남아도 (i) 뒤에서 줄을 바꾼다. */
+label:has(> .info-tip)::after { content: ""; order: 1; flex-basis: 100%; height: 0; }
+label:has(> .info-tip) > input[type=checkbox], label:has(> .info-tip) > input[type=radio] { order: -1; flex-basis: auto; }
+p:has(> .info-tip) .info-tip, .actions > .info-tip { align-self: center; }
+
 }

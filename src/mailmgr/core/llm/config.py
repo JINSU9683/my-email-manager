@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from ruamel.yaml import YAML
 from ruamel.yaml.nodes import MappingNode, ScalarNode
@@ -472,13 +473,32 @@ def swapped_endpoints(mapping: Mapping[str, str], *, stages: Collection[str] | N
         _endpoint_swap.reset(token)
 
 
-def load_stage(config: ConfigStore, stage: str) -> StageConfig:
-    from mailmgr.core.llm.defaults import default_stages, prefer_nemotron
+def is_local_ollama(ep: Endpoint) -> bool:
+    return (
+        ep.kind == EndpointKind.OPENAI
+        and ep.name == "ollama"
+        and urlparse(ep.base_url).hostname in {"127.0.0.1", "localhost", "::1"}
+    )
+
+
+def stage_default(config: ConfigStore, stage: str, endpoint: str | None = None) -> StageConfig | None:
+    """이 PC의 연결 목록과 단계가 쓸 연결(`endpoint`, 비우면 기본 연결)에 맞춘 패키지 기본값."""
+    from mailmgr.core.llm.defaults import default_stages, for_endpoint, prefer_nemotron
 
     default = default_stages().get(stage)
-    if default is not None:
-        default = prefer_nemotron(default, {row["name"] for row in config.get("llm.endpoints", [])})
+    if default is None:
+        return None
+    default = prefer_nemotron(default, {row["name"] for row in config.get("llm.endpoints", [])})
+    try:
+        ep = load_endpoint(config, endpoint or default.endpoint)
+    except KeyError:
+        return default
+    return for_endpoint(default, ep)
+
+
+def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     row = _stage_rows(config, stage).get(stage)
+    default = stage_default(config, stage, (row or {}).get("endpoint"))
     if default is not None:
         # 재시도 생각 모드는 패키지가 정한다. 화면에 칸이 없고 저장된 행은 저장 때 기본값을 굳혀 기본값 변경이
         # 기존 설정에 닿지 않는다(2026-11-26 스레드 카드·이미지 해석을 켬으로 바꿈).

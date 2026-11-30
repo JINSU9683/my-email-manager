@@ -159,6 +159,57 @@ def test_observed_stream_only_main_and_compact_progress():
     assert deltas[1]["reset"]
 
 
+def test_observed_thinking_coalesces_and_flushes_in_order():
+    from langchain_core.messages import HumanMessage
+
+    from mailmgr.core.llm.gateway import LlmResult
+    from mailmgr.features.qa.graph import ObservedLlm
+
+    from .fakes import FakeLlm
+
+    events = []
+
+    class Llm(FakeLlm):
+        def call(self, stage, messages, *, on_delta=None, on_thinking=None, **kwargs):
+            if stage == "qa_main":
+                assert on_thinking is not None
+                for piece in "생각을 조금씩":
+                    on_thinking(piece)
+                on_delta("초안")
+                on_thinking("x" * 900)
+                on_thinking("끝")
+            else:
+                assert on_thinking is None
+            return super().call(stage, messages, **kwargs)
+
+    observed = ObservedLlm(
+        Llm(*[LlmResult("synthetic", 1, "fake", "fake")] * 2), lambda _: None, events.append
+    )
+    observed.call("qa_explore", [HumanMessage("synthetic")])
+    observed.call("qa_main", [HumanMessage("synthetic")])
+    main = next(i for i, e in enumerate(events) if e.get("stage") == "qa_main")
+    kinds = [e["type"] for e in events[main:] if e["type"] in {"thinking_delta", "draft_delta", "model_end"}]
+    thoughts = [e for e in events if e["type"] == "thinking_delta"]
+    # 잘게 온 조각은 묶이고, 초안 조각과 호출 끝 앞에서 남은 생각을 먼저 낸다.
+    assert thoughts[0]["text"] == "생각을 조금씩"
+    assert kinds.index("draft_delta") == 1
+    assert kinds[-2] == "thinking_delta" and kinds[-1] == "model_end"
+    assert "".join(e["text"] for e in thoughts) == "생각을 조금씩" + "x" * 900 + "끝"
+    assert len(thoughts) <= 4
+    assert {(e["call"], e["attempt"]) for e in thoughts} == {(2, 1)}
+
+
+def test_buffer_drops_thinking_first_and_redacts_it():
+    buffer = EventBuffer(clock=lambda: 1)
+    buffer.emit(dict(type="draft_delta", attempt=1, text="초안"))
+    for _ in range(600):
+        buffer.emit(dict(type="thinking_delta", call=1, attempt=1, text="생각"))
+    events = buffer.snapshot()["events"]
+    assert len(events) <= 500 and events[0]["type"] == "draft_delta"
+    buffer.redact()
+    assert all(e["text"] == "" for e in buffer.snapshot()["events"] if e["type"] == "thinking_delta")
+
+
 def test_observation_keeps_rejected_draft_sources_without_changing_answer():
     observed, events = [], []
     result = run(

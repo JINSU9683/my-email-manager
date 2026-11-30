@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from threading import Lock
+from time import monotonic
 from typing import Any, TypedDict
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -112,6 +113,33 @@ def _without_images(message: dict[str, Any]) -> dict[str, Any]:
     return message
 
 
+THINKING_FLUSH_SECONDS = 0.3
+THINKING_FLUSH_CHARS = 400
+
+
+class _ThinkingStream:
+    """토큰 단위로 오는 생각 조각을 묶어 사건 하나로 낸다. 사건 500개 상한을 생각 글이 다 쓰지 않게 한다."""
+
+    def __init__(self, emit: Callable[[str], None], clock: Callable[[], float] = monotonic) -> None:
+        self.emit, self.clock = emit, clock
+        self.pending: list[str] = []
+        self.size, self.since = 0, 0.0
+
+    def feed(self, text: str) -> None:
+        if not self.pending:
+            self.since = self.clock()
+        self.pending.append(text)
+        self.size += len(text)
+        if self.size >= THINKING_FLUSH_CHARS or self.clock() - self.since >= THINKING_FLUSH_SECONDS:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.pending:
+            self.emit("".join(self.pending))
+        self.pending.clear()
+        self.size = 0
+
+
 class ObservedLlm:
     """서브 에이전트 호출까지 센다. 내용 기록은 옵트인 콜백에만 전달한다."""
 
@@ -159,13 +187,20 @@ class ObservedLlm:
                 self.main_calls += 1
             attempt = self.main_calls
         event = self.event
+        thoughts: _ThinkingStream | None = None
         if event is not None:
             if stage == "qa_compact":
                 self.progress("compact")
             event(dict(type="model_start", stage=stage, call=call))
             if stage == "qa_main":
+                stream = thoughts = _ThinkingStream(
+                    lambda text: event(dict(type="thinking_delta", call=call, attempt=attempt, text=text))
+                )
+                kwargs["on_thinking"] = stream.feed
 
                 def delta(text: str) -> None:
+                    # 초안 조각 앞의 생각을 먼저 내 순서를 지킨다.
+                    stream.flush()
                     event(
                         dict(
                             type="draft_delta",
@@ -185,6 +220,8 @@ class ObservedLlm:
         try:
             result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
         except Exception:
+            if thoughts is not None:
+                thoughts.flush()
             self.trace(dict(**details, status="failed"))
             self._model_end(stage, call, "failed")
             raise
@@ -196,6 +233,8 @@ class ObservedLlm:
                 tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
             )
         )
+        if thoughts is not None:
+            thoughts.flush()
         self._model_end(stage, call, result.status)
         if event is not None and stage == "qa_compact":
             self.progress("prepare")

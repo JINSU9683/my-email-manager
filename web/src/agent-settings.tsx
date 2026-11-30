@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 import { QaStageModels } from './qa-stage-models.tsx'
 import { Stages } from './llm-settings.tsx'
+import { FieldHint, Titled } from './info.tsx'
 
 type EvidenceMode = 'grader' | 'direct'
 type ParallelMode = 'auto' | 'off'
@@ -50,18 +51,16 @@ function AnswerEvaluation() {
       setState(value); if (value.result) setLast(value.result)
     } catch (e) { setMessage(errorText(e)) } finally { action.current = false; setPending(false) }
   }
-  return <section className="card setup-form" aria-label="답변 평가"><h3>답변 평가</h3>
-    <p>검색 품질 평가의 문항으로 수동 평가합니다. 평가 중에는 질문을 실행할 수 없습니다.</p>
+  return <section className="card setup-form" aria-label="답변 평가"><Titled title="답변 평가"><p>검색 품질 평가의 문항으로 수동 평가합니다. 평가 중에는 질문을 실행할 수 없습니다.</p></Titled>
     <div className="actions"><button disabled={!state || active || pending} onClick={() => void run(false)}>평가 실행</button><button disabled={!active || pending} onClick={() => void run(true)}>평가 중지</button></div>
     {state && <p role="status">{STATUS_LABELS[state.status]}{state.status !== 'idle' && ` · ${state.done} / ${state.total}문항`}</p>}
     {active && <progress aria-label="답변 평가 진행" value={state?.done ?? 0} max={Math.max(state?.total ?? 0, 1)} />}
     {state?.status === 'failed' && <p role="alert">답변 평가를 완료하지 못했습니다. 연결과 모델 설정을 확인한 뒤 다시 실행하세요.</p>}
     {message && <p role="alert">{message}</p>}
     {pollError && <p role="alert">{pollError}</p>}
-    {last && <div className="agent-eval-result"><h4>마지막 결과</h4><p className="muted">{new Date(last.finished_at).toLocaleString('ko-KR')} · {last.questions}문항</p>
+    {last && <div className="agent-eval-result"><Titled as="h4" title="마지막 결과"><p className="muted">출처 정확도는 정답 메일이 있는 문항, 답변 정확은 정답 문자열이 있는 문항, 모름 정확은 근거 없는 문항을 대상으로 계산합니다.</p></Titled><p className="muted">{new Date(last.finished_at).toLocaleString('ko-KR')} · {last.questions}문항</p>
       <dl className="agent-metrics"><dt>출처 정확도</dt><dd>{percent(last.citation_accuracy)}</dd><dt>모름 비율</dt><dd>{percent(last.unknown_rate)}</dd><dt>평균 시간</dt><dd>{last.avg_seconds.toFixed(1)}초</dd><dt>최대 시간</dt><dd>{last.max_seconds.toFixed(1)}초</dd><dt>답변 정확</dt><dd>{percent(last.answer_accuracy)}</dd><dt>판정 정확</dt><dd>{percent(last.judged_accuracy ?? null)}{last.judge_failed ? ` · 판정 실패 ${last.judge_failed}건` : ''}{last.judge_backup ? ` · 대체 채점 ${last.judge_backup}문항` : ''}</dd><dt>모름 정확</dt><dd>{percent(last.unknown_accuracy)}</dd><dt>평균 모델 호출</dt><dd>{last.avg_calls.toFixed(1)}회</dd><dt>최대 모델 호출</dt><dd>{last.max_calls}회</dd><dt>출처 없는 사실 단위</dt><dd>{last.unsourced_units}건</dd><dt>실패</dt><dd>{last.failed}문항</dd></dl>
       <h4>유형별 결과</h4><div className="agent-table-scroll"><table><thead><tr><th>유형</th><th>문항 수</th><th>출처 정확도</th><th>모름 비율</th><th>답변 정확</th><th>판정 정확</th><th>모름 정확</th><th>평균 시간</th><th>실패</th></tr></thead><tbody>{Object.entries(last.by_type).map(([kind, row]) => <tr key={kind}><th scope="row">{TYPE_LABELS[kind] ?? kind}</th><td>{row.questions}</td><td>{percent(row.citation_accuracy)}</td><td>{percent(row.unknown_rate)}</td><td>{percent(row.answer_accuracy)}</td><td>{percent(row.judged_accuracy ?? null)}</td><td>{percent(row.unknown_accuracy)}</td><td>{row.avg_seconds.toFixed(1)}초</td><td>{row.failed}</td></tr>)}</tbody></table></div>
-      <p className="muted">출처 정확도는 정답 메일이 있는 문항, 답변 정확은 정답 문자열이 있는 문항, 모름 정확은 근거 없는 문항을 대상으로 계산합니다.</p>
     </div>}
   </section>
 }
@@ -103,8 +102,8 @@ export function AgentSettings() {
   }
   return <div className="agent-settings"><h2>에이전트</h2><div className="agent-settings-grid"><div className="llm-settings-column"><QaStageModels onChanged={() => setRevision(r => r + 1)} />
     <section className="card setup-form" aria-label="실행 한도"><h3>실행 한도</h3>
-      <label>메인 에이전트 호출 상한<input type="number" min={2} max={20} step={1} disabled={!settings || pending} value={calls} onChange={e => setCalls(e.target.value)} /><span className="muted">2~20회, 기본 20회</span></label>
-      <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><span className="muted">20~600초, 기본 300초</span></label>
+      <label>메인 에이전트 호출 상한<input type="number" min={2} max={20} step={1} disabled={!settings || pending} value={calls} onChange={e => setCalls(e.target.value)} /><FieldHint>2~20회, 기본 20회</FieldHint></label>
+      <label>시간 상한(초)<input type="number" min={20} max={600} step={1} disabled={!settings || pending} value={seconds} onChange={e => setSeconds(e.target.value)} /><FieldHint>20~600초, 기본 300초</FieldHint></label>
       <label>근거 방식
         <select disabled={!settings || pending} value={evidenceMode} onChange={e => setEvidenceMode(e.target.value === 'direct' ? 'direct' : 'grader')}>
           <option value="grader">근거 찾기 서브 에이전트</option>
@@ -116,11 +115,11 @@ export function AgentSettings() {
           <option value="auto">자동(외부 모델일 때)</option>
           <option value="off">끔</option>
         </select>
-        <span className="muted">Ollama로 돌 때는 켜지지 않습니다</span>
+        <FieldHint>Ollama로 돌 때는 켜지지 않습니다</FieldHint>
       </label>
       {usesCli && <p className="muted">CLI 연결은 호출마다 프로그램을 띄워 느립니다. 시간 한도를 넉넉히 두세요</p>}
       <div className="actions"><button disabled={!settings || pending} onClick={() => void saveLimits()}>실행 한도 저장</button></div>{message && <p role="status">{message}</p>}
     </section>
-    <section className="card setup-form" aria-label="상세 기록"><h3>상세 기록</h3>{settings && <><p>상세 기록 {settings.trace.enabled ? '켜짐' : '꺼짐'}</p><p>기록 폴더: <code>{settings.trace.directory}</code></p></>}<p className="muted">서버를 실행할 때 환경 변수 <code>MAILMGR_QA_TRACE=1</code>로만 켤 수 있습니다. 기록에는 질문·응답·메일 내용이 포함될 수 있으며 7일 뒤 자동 삭제됩니다.</p></section>
+    <section className="card setup-form" aria-label="상세 기록"><Titled title="상세 기록"><p className="muted">서버를 실행할 때 환경 변수 <code>MAILMGR_QA_TRACE=1</code>로만 켤 수 있습니다. 기록에는 질문·응답·메일 내용이 포함될 수 있으며 7일 뒤 자동 삭제됩니다.</p></Titled>{settings && <><p>상세 기록 {settings.trace.enabled ? '켜짐' : '꺼짐'}</p><p>기록 폴더: <code>{settings.trace.directory}</code></p></>}</section>
   </div><Stages key={revision} revision={revision} group="agent" onCliUseChanged={setUsesCli} /></div><AnswerEvaluation /></div>
 }

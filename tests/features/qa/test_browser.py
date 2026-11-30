@@ -220,7 +220,10 @@ def submit(s, *, finish=True):
     s.page.get_by_role("textbox", name="질문 입력").fill("납품 일정은?")
     s.page.get_by_role("button", name="보내기", exact=True).click()
     s.expect(s.page.get_by_role("button", name="중지", exact=True)).to_be_enabled()
-    s.expect(s.page.locator(".qa-progress").last).to_contain_text("토큰 입력 12,345 (캐시 6,000) · 출력 456")
+    # 진행 줄(RunningLine)도 .qa-progress라 과정 영역 안의 토큰 줄로 좁힌다.
+    s.expect(s.page.locator(".qa-process .qa-progress").last).to_contain_text(
+        "토큰 입력 12,345 (캐시 6,000) · 출력 456"
+    )
     if finish:
         s.release.set()
         s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
@@ -415,6 +418,29 @@ def test_query_citation_mailbox_filter(screen):
         s.page.get_by_role("link", name="메일함에서 모두 보기").get_attribute("href")
         == "/?state=indexed#mail"
     )
+
+
+def test_query_citation_does_not_repeat_separately_cited_mails(screen):
+    # 2026-12-01 사용자 지적: "최근 메일 10개"에서 메일 목록 조회 출처가 쪽의 20통을 모두 [1]로 펼쳐
+    # 출처 11개인데 행이 30개였다. 같은 메일은 자기 번호 한 행만, 조회의 나머지는 접는다.
+    s = screen
+    s.answer = "최근 메일입니다. [1](#cite-1) 첫 메일 [2](#cite-2)"
+    s.citations = (
+        Citation(1, "query", query={"label": "메일 목록", "count": 223}, mail_ids=(1, 2)),
+        Citation(2, "mail", 1, excerpts=(Excerpt(0, BODY, BODY, "mail", "body", None, None),)),
+    )
+    submit(s)
+    s.page.get_by_role("button", name="이 답변의 출처 2개").click()
+    sources = s.page.locator(".qa-sources")
+    s.expect(sources.locator(".mail-list-content:visible")).to_have_count(1)
+    s.expect(sources.get_by_role("button", name="출처 2:", exact=False)).to_have_count(1)
+    s.expect(sources.get_by_role("button", name="출처 1:", exact=False)).to_have_count(0)
+    s.expect(sources.locator(".qa-query")).to_contain_text("223통")
+    sources.get_by_text("조회된 나머지 메일 1통", exact=False).click()
+    s.expect(sources.get_by_role("button", name="출처 1:", exact=False)).to_have_count(1)
+    s.expect(sources.locator(".mail-list-content:visible")).to_have_count(2)
+    # 처음 고른 출처는 메일 자체의 번호다.
+    s.expect(sources.get_by_role("button", name="출처 2:", exact=False)).to_have_attribute("aria-pressed", "true")
 
 
 def test_notices_and_unknown_conditions(screen):
@@ -789,6 +815,33 @@ def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s.expect(s.page.get_by_text("근거 찾기 생각 중", exact=False)).to_be_visible()
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
     s.event(dict(type="model_end", stage="qa_semantic_search", call=2, status="ok"))
+    s.release.set()
+    s.expect(s.page.locator(".qa-answer")).to_be_visible()
+
+
+def test_thinking_streams_open_then_collapses_and_reopens(screen):
+    s = screen
+    submit(s, finish=False)
+    s.event(dict(type="model_start", stage="qa_main", call=1))
+    s.event(dict(type="thinking_delta", call=1, attempt=1, text="먼저 메일 목록을 "))
+    block = s.page.locator(".qa-thinking")
+    body = block.locator(".qa-thinking-body")
+    s.expect(block.get_by_text("생각 중", exact=True)).to_be_visible()
+    s.expect(body).to_have_text("먼저 메일 목록을 ")
+    s.event(dict(type="thinking_delta", call=1, attempt=1, text="세어 본다"))
+    s.expect(body).to_have_text("먼저 메일 목록을 세어 본다")
+    s.expect(block).to_contain_text("15자")
+    # 호출이 끝나면 접히고, 눌러서 다시 펼칠 수 있다.
+    s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
+    s.expect(body).to_have_count(0)
+    block.get_by_role("button").click()
+    s.expect(body).to_have_text("먼저 메일 목록을 세어 본다")
+    # 다음 메인 호출의 생각은 따로 블록을 만든다.
+    s.event(dict(type="model_start", stage="qa_main", call=2))
+    s.event(dict(type="thinking_delta", call=2, attempt=2, text="답을 쓴다"))
+    s.expect(block).to_have_count(2)
+    s.expect(body.nth(0)).to_have_text("먼저 메일 목록을 세어 본다")
+    s.event(dict(type="model_end", stage="qa_main", call=2, status="ok"))
     s.release.set()
     s.expect(s.page.locator(".qa-answer")).to_be_visible()
 

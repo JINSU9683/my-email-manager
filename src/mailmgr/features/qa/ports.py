@@ -402,6 +402,7 @@ class QaLlm(Protocol):
         validate: Callable[[str], object] | None = None,
         time_left: float | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
     ) -> LlmResult: ...
 
     def input_chars(self, stage: str, *, body_only: bool = False) -> int: ...

@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Brain, ChevronDown } from 'lucide-react'
 import { request } from './http'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { Steps, StepsContent, StepsItem, StepsTrigger } from './components/prompt-kit/steps'
 import { TextShimmer } from './components/prompt-kit/text-shimmer'
 import { Tool } from './components/prompt-kit/tool'
@@ -33,6 +35,29 @@ function Draft({ attempt, text }: { attempt: number; text: string }) {
   return <div className="qa-draft"><p className="font-medium">근거 확인 전 초안 {attempt}</p><div ref={content} className="whitespace-pre-wrap" style={{ lineHeight: '24px', maxHeight: expanded ? undefined : 192, overflow: expanded ? undefined : 'hidden' }}>{text}</div>{long && <button type="button" onClick={() => setExpanded(!expanded)}>{expanded ? '접기' : '펼치기'}</button>}</div>
 }
 
+// 메인 모델 호출 하나의 생각 글. 받는 중에는 펼쳐 블록 안에서 아래로 따라가고, 끝나면 접는다. 사용자가 연 상태는 지킨다.
+function Thinking({ text, live }: { text: string; live: boolean }) {
+  const [manual, setManual] = useState<boolean | null>(null)
+  const body = useRef<HTMLDivElement>(null)
+  const stick = useRef(true)
+  const open = manual ?? live
+  useLayoutEffect(() => {
+    const element = body.current
+    if (element && open && live && stick.current) element.scrollTop = element.scrollHeight
+  }, [text, open, live])
+  return <Collapsible className="qa-thinking" open={open} onOpenChange={setManual}>
+    <CollapsibleTrigger className="group qa-thinking-trigger">
+      <Brain className="size-3.5" aria-hidden />
+      {live ? <TextShimmer>생각 중</TextShimmer> : <span>생각</span>}
+      <span className="tabular-nums">· {text.length.toLocaleString()}자</span>
+      <ChevronDown className="size-3.5 transition-transform group-data-[state=open]:rotate-180" aria-hidden />
+    </CollapsibleTrigger>
+    <CollapsibleContent>
+      <div ref={body} className="qa-thinking-body" onScroll={e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24 }}>{text}</div>
+    </CollapsibleContent>
+  </Collapsible>
+}
+
 // 인용 표시를 뺀 본문. 마지막 초안이 최종 답과 같으면 과정에서 다시 보이지 않는다.
 const plain = (text: string) => text.replace(/\[(\d+)\](\(#cite-[\d-]+\))?/g, '').replace(/\s+/g, ' ').trim()
 
@@ -49,7 +74,15 @@ export function ProcessView({ turn, latest, traceEnabled, tokenText, answer }: {
   const elapsed = Math.floor(turn.status === 'running' ? Math.max(0, (now - Date.parse(turn.started_at)) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? turn.started_at) - Date.parse(turn.started_at)) / 1000))
   const rows: { key: number; content: React.ReactNode }[] = []
   const attempts = new Set<number>()
+  const thoughts = new Set<number>()
   for (const event of events) {
+    if (event.type === 'thinking_delta' && !thoughts.has(event.call ?? 0)) {
+      const call = event.call ?? 0
+      thoughts.add(call)
+      const text = events.filter(e => e.type === 'thinking_delta' && (e.call ?? 0) === call).map(e => e.text ?? '').join('')
+      const live = turn.status === 'running' && !events.some(e => e.type === 'model_end' && e.call === call)
+      if (text) rows.push({ key: event.seq, content: <Thinking text={text} live={live} /> })
+    }
     if (event.type === 'stage') rows.push({ key: event.seq, content: <p>{STAGES[event.node ?? ''] ?? event.node} · {event.t.toFixed(1)}초</p> })
     if (event.type === 'tool_start') {
       const end = events.find(e => e.type === 'tool_end' && e.id === event.id)

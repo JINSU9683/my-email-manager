@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { request } from './http.ts'
 import { duration } from './lib/duration.ts'
+import { FieldHint, Titled } from './info.tsx'
 
 // 가져오기 시작일(초기 구축 설계 "가져오기 시작일"): 모든 PST·Outlook에 같은 날짜 하나.
 type Days = Record<string, number>
@@ -89,10 +90,10 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
   } : null
   const changed = !inWizard && input !== null && (input || null) !== saved
 
-  return <section className="card setup-form" aria-label="가져오기 시작일"><h3>가져오기 시작일</h3>
-    <p>모든 PST와 Outlook에 같은 날짜를 씁니다. 그날부터 지금까지의 메일(받은 날짜, 없으면 보낸 날짜)을 가져옵니다. 비워 두면 전부 가져옵니다.</p>
+  return <section className="card setup-form" aria-label="가져오기 시작일"><Titled title="가져오기 시작일">
+    <p>모든 PST와 Outlook에 같은 날짜를 씁니다. 그날부터 지금까지의 메일(받은 날짜, 없으면 보낸 날짜)을 가져옵니다. 비워 두면 전부 가져옵니다.</p></Titled>
     <div className="actions" role="group" aria-label="바로가기">{SHORTCUTS.map(([label, months]) => <button key={label} disabled={pending || !data} onClick={() => choose(monthsAgo(months))}>{label}</button>)}<button disabled={pending || !data} onClick={() => choose(null)}>전체</button></div>
-    <label>시작일<input type="date" value={value} max={today} disabled={pending || !data} onChange={(e) => choose(e.target.value || null)} /></label>
+    <label>시작일<input type="date" value={value} max={today} disabled={pending || !data} onChange={(e) => choose(e.target.value || null)} />{!inWizard && <FieldHint className="hint">시작일을 앞당기거나 비우면 저장할 때 빠졌던 메일을 바로 가져옵니다.</FieldHint>}</label>
     <p role="status">{from ? `${from}부터 가져옵니다` : '전체 기간을 가져옵니다'}
       {toImport !== null && ` · 가져올 원본 메일 약 ${number(toImport)}통`}
       {estimate && ` · 검색 시작까지 ${duration(estimate.ready)} · 전체 처리 ${duration(estimate.total)}`}
@@ -100,9 +101,8 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
       {!result && ' · 아래 확인을 누르면 가져올 메일 수와 예상 시간이 나옵니다'}</p>
     {!inWizard && hidden > 0 && <p className="hint">{changed ? '저장하면 ' : ''}이미 가져온 메일 중 {number(hidden)}통은 시작일 전(또는 날짜 없음)이라 검색·질문·메일함에서 숨{changed ? '깁니다' : '기고 있습니다'}. 지우지는 않습니다.</p>}
     {changed && <div className="actions"><button disabled={pending} onClick={() => void save(input || null)}>가져오기 시작일 저장</button></div>}
-    {!inWizard && <p className="hint">시작일을 앞당기거나 비우면 저장할 때 빠졌던 메일을 바로 가져옵니다.</p>}
-    <h4>확인</h4>
-    <p className="hint">{inWizard ? 'PST를 모두 추가한 뒤 누르세요. ' : ''}등록한 PST 전부와 Outlook 감시 폴더(Outlook이 켜져 있을 때만)를 훑어 날짜별 메일 수를 셉니다. 본문은 읽지 않습니다. 누르지 않아도 진행할 수 있습니다.</p>
+    <Titled as="h4" title="확인">
+    <p className="hint">{inWizard ? 'PST를 모두 추가한 뒤 누르세요. ' : ''}등록한 PST 전부와 Outlook 감시 폴더(Outlook이 켜져 있을 때만)를 훑어 날짜별 메일 수를 셉니다. 본문은 읽지 않습니다. 누르지 않아도 진행할 수 있습니다.</p></Titled>
     <div className="actions">{running ? <><span role="status">확인하는 중 · {number(scan.done)}{scan.total ? ` / ${number(scan.total)}` : ''}통</span><button onClick={() => void stopScan()}>중지</button></> : <button disabled={pending} onClick={() => void startScan()}>{result ? '다시 확인' : '확인'}</button>}</div>
     {scan?.state === 'stopped' && <p role="status">확인을 중지했습니다.</p>}
     {scan?.state === 'failed' && <p className="error">확인하지 못했습니다: {scan.error}</p>}

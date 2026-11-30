@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from threading import Thread, current_thread
 from typing import Any, cast
@@ -41,6 +41,7 @@ from mailmgr.core.llm.config import (
     Endpoint,
     EndpointKind,
     StageConfig,
+    is_local_ollama,
     load_endpoint,
     load_stage,
 )
@@ -190,17 +191,7 @@ def _chat_template(ep: Endpoint) -> bool:
     )
 
 
-def _is_local_ollama(ep: Endpoint) -> bool:
-    return (
-        ep.kind == EndpointKind.OPENAI
-        and ep.name == "ollama"
-        and urlparse(ep.base_url).hostname
-        in {
-            "127.0.0.1",
-            "localhost",
-            "::1",
-        }
-    )
+_is_local_ollama = is_local_ollama
 
 
 def input_limit(ep: Endpoint, st: StageConfig) -> int:
@@ -335,8 +326,6 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 temperature=st.temperature,
                 client_kwargs={"timeout": st.timeout},
             )
-        from langchain_openai import ChatOpenAI
-
         kwargs: dict[str, Any] = {
             "model": st.model,
             "base_url": ep.base_url,
@@ -363,7 +352,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
                 template["reasoning_budget"] = st.thinking_budget
             if template:
                 kwargs["extra_body"] = {"chat_template_kwargs": template}
-        return ChatOpenAI(**kwargs)
+        return _chat_openai_class()(**kwargs)
     if ep.kind == EndpointKind.CODEX_EXEC:
         from mailmgr.core.llm.codex import ChatCodexExec
 
@@ -424,6 +413,7 @@ class LlmGateway:
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
     ) -> LlmResult:
         """단계 모델을 부른다.
 
@@ -441,6 +431,7 @@ class LlmGateway:
             server_wait=server_wait,
             cancelled=cancelled,
             on_delta=on_delta,
+            on_thinking=on_thinking,
         ).run(partial(insert_run, conn))
 
     def prepare(
@@ -457,6 +448,7 @@ class LlmGateway:
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -495,6 +487,7 @@ class LlmGateway:
             server_wait=server_wait,
             cancelled=cancelled,
             on_delta=on_delta,
+            on_thinking=on_thinking,
         )
 
     def input_chars(self, stage: str) -> int:
@@ -645,6 +638,53 @@ def _text_of(reply: BaseMessage) -> str:
     return str(reply.content)
 
 
+def _thinking_text(chunk: AIMessageChunk) -> str:
+    """스트림 조각의 생각 글. Ollama·호환 서버는 reasoning_content, Claude는 thinking 블록에 싣는다."""
+    value = chunk.additional_kwargs.get("reasoning_content")
+    if isinstance(value, str):
+        return value
+    if isinstance(chunk.content, list):
+        return "".join(
+            block["thinking"]
+            for block in chunk.content
+            if isinstance(block, dict)
+            and block.get("type") == "thinking"
+            and isinstance(block.get("thinking"), str)
+        )
+    return ""
+
+
+@cache
+def _chat_openai_class() -> type[BaseChatModel]:
+    from langchain_openai import ChatOpenAI
+
+    class ChatOpenAICompatible(ChatOpenAI):
+        """vLLM·SGLang·NVIDIA 등이 스트림 델타의 비표준 필드로 보내는 생각 글을 꺼낸다.
+
+        ChatOpenAI는 `reasoning_content`·`reasoning`을 버린다. 꺼낸 글은 additional_kwargs에만 두며,
+        ChatOpenAI는 이 키를 다음 요청 이력으로 보내지 않는다.
+        """
+
+        def _convert_chunk_to_generation_chunk(
+            self,
+            chunk: dict[str, Any],
+            default_chunk_class: type,
+            base_generation_info: dict[str, Any] | None,
+        ) -> Any:
+            generation = super()._convert_chunk_to_generation_chunk(
+                chunk, default_chunk_class, base_generation_info
+            )
+            choices = chunk.get("choices") or []
+            if generation is not None and choices:
+                delta = choices[0].get("delta") or {}
+                value = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(value, str) and value:
+                    generation.message.additional_kwargs["reasoning_content"] = value
+            return generation
+
+    return ChatOpenAICompatible
+
+
 @dataclass
 class DetachedResult:
     """DB 없이 끝낸 호출. save(conn)이 실행 기록을 남기고 바로 부른 것과 같은 결과·예외를 돌려준다."""
@@ -685,6 +725,7 @@ class LlmCall:
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -701,6 +742,7 @@ class LlmCall:
         self.server_wait_thread = _evaluation_thread.get()
         self.cancelled = cancelled if self.cli or self.server_wait_thread is not None else None
         self.on_delta = on_delta
+        self.on_thinking = on_thinking
         self._stream_sends = 0
         self._stream_disabled = False
 
@@ -958,18 +1000,23 @@ class LlmCall:
         return self._invoke(chat, messages)
 
     def _invoke(self, chat: Any, messages: Sequence[BaseMessage], *, wrapped: bool = False) -> BaseMessage:
-        callback = self.on_delta
-        if (
-            callback is None
-            or self._stream_disabled
-            or self.ep.kind not in {EndpointKind.OPENAI, EndpointKind.ANTHROPIC}
-            or (_is_local_ollama(self.ep) and not wrapped)
-        ):
+        streams = not self._stream_disabled and self.ep.kind in {EndpointKind.OPENAI, EndpointKind.ANTHROPIC}
+        local = _is_local_ollama(self.ep)
+        # 로컬 Ollama 표준 도구는 도구 호출이 끝에 한 조각으로 와서 초안을 흘리지 않는다.
+        callback = self.on_delta if streams and not (local and not wrapped) else None
+        # 로컬 Ollama는 생각을 켠 모델 객체일 때만 스트리밍한다(꺼져 있으면 지금처럼 한 번에 받는다).
+        thinking = (
+            self.on_thinking
+            if streams and (not local or getattr(getattr(chat, "bound", chat), "reasoning", None) is True)
+            else None
+        )
+        if callback is None and thinking is None:
             return cast(BaseMessage, chat.invoke(messages))
-        if self._stream_sends:
-            # Empty delta is an out-of-band reset; answer characters are never empty.
-            callback("")
-        self._stream_sends += 1
+        if callback is not None:
+            if self._stream_sends:
+                # Empty delta is an out-of-band reset; answer characters are never empty.
+                callback("")
+            self._stream_sends += 1
         parser = AnswerDelta(wrapped=True)
         tools: dict[int, dict[str, Any]] = {}
         total: AIMessageChunk | None = None
@@ -978,14 +1025,19 @@ class LlmCall:
                 if not isinstance(chunk, AIMessageChunk):
                     # BaseChatModel's non-streaming fallback yields a complete message.
                     if isinstance(chunk, AIMessage):
-                        for call in chunk.tool_calls:
-                            if call["name"] == "submit_answer" and isinstance(
-                                call["args"].get("answer"), str
-                            ):
-                                callback(call["args"]["answer"])
+                        if callback is not None:
+                            for call in chunk.tool_calls:
+                                if call["name"] == "submit_answer" and isinstance(
+                                    call["args"].get("answer"), str
+                                ):
+                                    callback(call["args"]["answer"])
                         return chunk
                     continue
                 total = chunk if total is None else total + chunk
+                if thinking is not None and (thought := _thinking_text(chunk)):
+                    thinking(thought)
+                if callback is None:
+                    continue
                 text = chunk.text
                 if text:
                     delta = parser.feed(text) if wrapped else text
@@ -1009,7 +1061,7 @@ class LlmCall:
             if isinstance(exc, NotImplementedError) or (
                 code in {400, 422, 501} and "stream" in str(exc).lower()
             ):
-                if total is not None:
+                if total is not None and callback is not None:
                     callback("")
                 self._stream_disabled = True
                 raise _StreamingUnsupported() from None

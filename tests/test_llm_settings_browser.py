@@ -132,6 +132,8 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             assert next(e for e in endpoints if e["name"] == "ollama")["base_url"] == "http://127.0.0.1:11434"
             page.get_by_label("단계 선택").select_option("image_summary")
             expect(page.get_by_text("프롬프트 파일:", exact=False)).to_contain_text("image_summary.md")
+            # 설정 화면의 설명은 (i)를 눌러야 보인다(2026-12-01 사용자 결정).
+            page.locator("p", has_text="프롬프트 파일:").get_by_role("button", name="설명").click()
             expect(
                 page.get_by_text("편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.", exact=True)
             ).to_be_visible()

@@ -5,6 +5,9 @@ from threading import RLock
 from time import monotonic
 from typing import Any
 
+# 메일을 인용할 수 있는 모델 글. 합계 글자 상한과 출처 삭제 비우기를 함께 받는다.
+TEXT_EVENTS = frozenset({"draft", "draft_delta", "thinking_delta"})
+
 
 def upgrade_explore_trace(process: dict[str, Any]) -> None:
     """저장된 턴과 평가 보고서의 탐색 기록을 현재 키로 읽는다."""
@@ -43,10 +46,16 @@ class EventBuffer:
 
     def _bound(self) -> None:
         def chars() -> int:
-            return sum(len(e.get("text", "")) for e in self.events if e["type"] in {"draft", "draft_delta"})
+            return sum(len(e.get("text", "")) for e in self.events if e["type"] in TEXT_EVENTS)
 
-        for kinds in ({"draft_delta"}, {"model_start", "model_end"}, {"tokens"}, {"stage"}):
-            while len(self.events) > 500 or ("draft_delta" in kinds and chars() > 200000):
+        for kinds in (
+            {"thinking_delta"},
+            {"draft_delta"},
+            {"model_start", "model_end"},
+            {"tokens"},
+            {"stage"},
+        ):
+            while len(self.events) > 500 or (kinds & TEXT_EVENTS and chars() > 200000):
                 index = next((i for i, e in enumerate(self.events) if e["type"] in kinds), None)
                 if index is None:
                     break
@@ -66,7 +75,7 @@ class EventBuffer:
         """Remove source-derived text before saving a source_gone execution."""
         with self.lock:
             for event in self.events:
-                if event["type"] in {"draft", "draft_delta"}:
+                if event["type"] in TEXT_EVENTS:
                     event["text"] = ""
                 elif event["type"] == "verify":
                     event["removed"] = [{**r, "text": ""} for r in event["removed"]]

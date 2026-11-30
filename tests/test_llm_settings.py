@@ -23,7 +23,7 @@ from mailmgr.core.llm import (
     save_endpoint,
     save_stage,
 )
-from mailmgr.core.llm.config import DataClass
+from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind
 from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.service import gateway_vision
@@ -63,6 +63,63 @@ def test_retry_thinking_is_package_owned_and_thinking_budget_roundtrips(tmp_path
         assert cleared.json()["thinking_budget"] is None
         for bad in (64, 200000, "x"):
             assert client.put("/api/llm/stages/thread_card", json={"thinking_budget": bad}).status_code == 422
+
+
+NVIDIA = Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1")
+
+
+def _set_main(config: Any, **values: Any) -> None:
+    config.update_yaml(
+        "settings.yaml",
+        lambda doc: (
+            doc.setdefault("llm", {}).setdefault("stages", {}).setdefault("qa_main", {}).update(values)
+        ),
+    )
+
+
+def _tokens(stage: Any) -> tuple[Any, ...]:
+    if isinstance(stage, dict):
+        return stage["max_tokens"], stage["num_ctx"], stage["thinking"]
+    return stage.max_tokens, stage.num_ctx, stage.thinking
+
+
+def test_remote_main_stage_defaults_follow_connection(tmp_path: Path) -> None:
+    # 2026-11-30 사용자 결정: 원격 연결의 메인 에이전트 기본값은 측정 기준선(v1.2.0-bl1130)과 같은
+    # 출력 8,192·문맥 65,536·생각 켬. 로컬 Ollama 기본값은 8GB GPU·모델 재적재 때문에 그대로 둔다.
+    config = default_config_store()
+    save_endpoint(config, NVIDIA)
+    assert _tokens(load_stage(config, "qa_main")) == (2048, 32768, False)
+    _set_main(config, endpoint="nvidia", model="nvidia/synthetic")
+    assert _tokens(load_stage(config, "qa_main")) == (8192, 65536, True)
+    # 서브 에이전트는 원격 연결이어도 기본값 그대로다.
+    config.update_yaml(
+        "settings.yaml",
+        lambda doc: doc["llm"]["stages"].setdefault("qa_verify", {}).update(endpoint="nvidia", model="m"),
+    )
+    assert _tokens(load_stage(config, "qa_verify")) == (1024, 32768, False)
+    # 사용자가 적은 값이 기본값보다 앞선다.
+    _set_main(config, max_tokens=4096, thinking=False)
+    assert _tokens(load_stage(config, "qa_main")) == (4096, 65536, False)
+
+
+def test_main_model_switch_follows_connection_defaults_and_thinking_toggle(tmp_path: Path) -> None:
+    config = default_config_store()
+    save_endpoint(config, NVIDIA)
+    app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        remote = client.put("/api/llm/stages/qa_main", json={"endpoint": "nvidia", "model": "m"})
+        assert _tokens(remote.json()) == (8192, 65536, True)
+        local = client.put("/api/llm/stages/qa_main", json={"endpoint": "ollama", "model": "gemma4:e4b"})
+        assert _tokens(local.json()) == (2048, 32768, False)
+        # 직접 고친 값은 연결을 바꿔도 남는다.
+        client.put("/api/llm/stages/qa_main", json={"max_tokens": 4096})
+        mixed = client.put("/api/llm/stages/qa_main", json={"endpoint": "nvidia", "model": "m"})
+        assert _tokens(mixed.json()) == (4096, 65536, True)
+        # 생각 켜기·끄기·모델 기본값(비움)을 단계 편집에서 저장한다.
+        for value in (False, None, True):
+            saved = client.put("/api/llm/stages/qa_main", json={"thinking": value})
+            assert saved.status_code == 200 and saved.json()["thinking"] is value
+        assert client.put("/api/llm/stages/qa_main", json={"thinking": "x"}).status_code == 422
 
 
 def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:

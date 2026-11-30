@@ -10,6 +10,8 @@ import { ProfileCard } from './profile.tsx'
 import { StartDateNote, StartDatePanel } from './start-date.tsx'
 import { duration } from './lib/duration.ts'
 import { ResetPanel } from './reset.tsx'
+import { FoldedHints, HintBlock, Titled } from './info.tsx'
+import { useHint } from './hint.tsx'
 import { REQUIRED_OLLAMA_MODELS } from './lib/ollama.ts'
 
 export type Setup = {
@@ -133,13 +135,13 @@ function InterpretationWindowPanel() {
     } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <section className="card setup-form"><h3>AI 정리 시간대</h3>
+  return <section className="card setup-form"><Titled title="AI 정리 시간대">
     <p>PC의 로컬 시각을 기준으로 최근 메일부터 AI 정리합니다. 자정을 넘는 시간대도 지정할 수 있습니다. 남은 메일은 다음 시간대에 이어서 처리합니다.</p>
+    <p className="hint">시간대 밖에도 "지금 AI 정리"로 남은 메일을 바로 정리할 수 있습니다.</p></Titled>
     <label>시작 시각<input type="time" required value={value.start} disabled={pending || !data} onChange={(e) => setInput({ ...value, start: e.target.value })} /></label>
     <label>끝 시각<input type="time" required value={value.end} disabled={pending || !data} onChange={(e) => setInput({ ...value, end: e.target.value })} /></label>
     {value.start === value.end && <p className="error">시작과 끝 시각은 달라야 합니다.</p>}
     <div className="actions"><button disabled={pending || !data || !value.start || !value.end || value.start === value.end} onClick={() => void save()}>AI 정리 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
-    <p className="hint">시간대 밖에도 "지금 AI 정리"로 남은 메일을 바로 정리할 수 있습니다.</p>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>
 }
@@ -161,8 +163,8 @@ function InterpretationParallelPanel() {
     } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <section className="card setup-form"><h3>외부 API 동시 처리 수</h3>
-    <p>AI 정리 단계(이미지·첨부 설명·스레드 카드·메일 요약)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 정리합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 등재 판정도 사내·외부 API 연결을 쓰면 다음 메일 여러 통을 동시에 판정합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p>
+  return <section className="card setup-form"><Titled title="외부 API 동시 처리 수">
+    <p>AI 정리 단계(이미지·첨부 설명·스레드 카드·메일 요약)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 정리합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 등재 판정도 사내·외부 API 연결을 쓰면 다음 메일 여러 통을 동시에 판정합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p></Titled>
     <label>동시 처리 수(1~16)<input type="number" min={1} max={16} step={1} value={value} disabled={pending || !data} onChange={(e) => setInput(e.target.value)} /></label>
     <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>동시 처리 수 저장</button></div>
     {(message || error) && <p role="status">{message || error}</p>}
@@ -191,10 +193,10 @@ function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onCom
     } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <section className="card setup-form"><h3>정기 실행 일정</h3>
+  return <section className="card setup-form"><Titled title="정기 실행 일정">
     <p>로그인해 있을 때 사용자 권한으로 실행합니다. 앱을 닫아도 작업이 실행되며 암호는 저장하지 않습니다. PC가 꺼져 놓친 야간 작업과 아침 알림은 다시 켜면 실행합니다.</p>
     <ul>{Object.entries(TASK_DESCRIPTION).map(([kind, description]) => <li key={kind}>{description}{kind === 'morning' ? ` (${morning})` : ''}</li>)}</ul>
-    <p className="hint">AI 정리(이미지·첨부 설명·메일 요약)는 AI 정리 시간대({windowText(slot)}) 안에 도는 실행(1시간 수집·야간 동기화·지금 동기화)이 이어서 합니다.{slot && !insideWindow(slot, new Date(2000, 0, 1, 2, 0)) && ' 야간 동기화(02:00)는 시간대 밖이라 AI 정리를 하지 않습니다.'}</p>
+    <p className="hint">AI 정리(이미지·첨부 설명·메일 요약)는 AI 정리 시간대({windowText(slot)}) 안에 도는 실행(1시간 수집·야간 동기화·지금 동기화)이 이어서 합니다.{slot && !insideWindow(slot, new Date(2000, 0, 1, 2, 0)) && ' 야간 동기화(02:00)는 시간대 밖이라 AI 정리를 하지 않습니다.'}</p></Titled>
     {manage && <label>아침 알림 시각<input type="time" value={morning} disabled={pending} onChange={(e) => setMorning(e.target.value)} /></label>}
     <div className="table-scroll"><table className="list"><thead><tr><th>작업</th><th>등록 상태</th><th>다음 실행</th><th>마지막 실행</th><th>마지막 결과</th></tr></thead><tbody>{data?.items.map((task) => <tr key={task.kind}><td title={task.name}>{TASK_NAME[task.kind] ?? task.name}</td><td>{task.registered ? '등록됨' : task.detail ?? '미등록'}</td><td>{task.next_run || '—'}</td><td>{task.last_run || '—'}</td><td>{task.last_result ?? '—'}</td></tr>)}</tbody></table></div>
     <div className="actions">{manage && <><button disabled={pending || !morning} onClick={() => void act('register')}>{registered ? '다시 등록' : '등록'}</button>{!onComplete && <button disabled={pending} onClick={() => void act('unregister')}>해제</button>}</>}<button disabled={pending} onClick={() => void refresh()}>작업 상태 새로고침</button></div>
@@ -232,8 +234,9 @@ export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: bool
   }
   const candidate = data?.items.find((item) => item.model === selected)
   return <section id={forRebuild ? undefined : 'wizard-model'} className="card setup-form">
+    <HintBlock label="모델 고르는 법">
     <p>잘 모르겠으면 권장 모델을 그대로 두고 "선택한 모델 준비 / 내려받기"를 누르세요. 크기는 모델 규모(클수록 정확하지만 느림), 필요 VRAM은 그래픽카드 메모리, MTEB-ko v2는 한국어 검색 성능 점수(높을수록 좋음)입니다.</p>
-    <p className="hint">첫 색인을 기록하면 모델이 고정되어 이후 변경할 수 없습니다. 변경할 때는 검색 색인을 처음부터 다시 만들어야 합니다. 모두 1024차원으로 저장합니다.</p>
+    <p className="hint">첫 색인을 기록하면 모델이 고정되어 이후 변경할 수 없습니다. 변경할 때는 검색 색인을 처음부터 다시 만들어야 합니다. 모두 1024차원으로 저장합니다.</p></HintBlock>
     <div className="table-scroll"><table className="list"><thead><tr><th>선택</th><th>크기</th><th>필요 VRAM</th><th>MTEB-ko v2</th><th>라이선스</th></tr></thead><tbody>
       {data?.items.map((item) => <tr key={item.model}><td><label><input type="radio" name={forRebuild ? 'rebuild-model' : 'setup-model'} checked={selected === item.model} disabled={!item.available || pending || progress?.state === 'downloading'} onChange={() => { setSelected(item.model); onReady('') }} />{item.name}{item.model === RECOMMENDED_MODEL && ' (권장)'}</label>{!item.available && <small className="error"> VRAM 부족</small>}<div className="reason">{item.speed}</div></td><td>{item.size}</td><td>{item.vram_gb}GB</td><td>{item.score}</td><td>{item.license}</td></tr>)}
     </tbody></table></div>
@@ -247,6 +250,7 @@ export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: bool
 }
 
 function OfficeSettings({ inWizard = false }: { inWizard?: boolean }) {
+  const officeHint = useHint('매크로를 끄고 읽기 전용으로 엽니다. Office 보안 업데이트를 유지하세요. 끄면 문서는 대기로 남습니다.', { original: content => <p className="hint">{content}</p>, className: 'hint', inLabel: true })
   const { data, error, refresh } = useRemote<{ enabled: boolean; available: Record<string, boolean>; pending: number; detected_types: Record<string, number> }>('/settings/office')
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
@@ -258,8 +262,8 @@ function OfficeSettings({ inWizard = false }: { inWizard?: boolean }) {
   }
   return <section className="card"><h3>Office 보안 문서</h3>
     {data && <>{!inWizard && <p>{Object.entries(data.available).map(([name, available]) => `${({ word: 'Word', excel: 'Excel', powerpoint: 'PowerPoint' })[name] ?? name}: ${available ? '사용 가능' : '미설치'}`).join(' · ')}</p>}
-      <label><input type="checkbox" disabled={pending} checked={data.enabled} onChange={(e) => void save(e.target.checked)} />사내 보안 문서를 Office로 열기</label>
-      <p className="hint">매크로를 끄고 읽기 전용으로 엽니다. Office 보안 업데이트를 유지하세요. 끄면 문서는 대기로 남습니다.</p>
+      <label><input type="checkbox" disabled={pending} checked={data.enabled} onChange={(e) => void save(e.target.checked)} />사내 보안 문서를 Office로 열기{officeHint.toggle}{officeHint.folded && officeHint.text}</label>
+      {!officeHint.folded && officeHint.text}
       {data.pending > 0 && <p>Office로 열 문서 {data.pending.toLocaleString('ko-KR')}개</p>}
       {Object.keys(data.detected_types).length > 0 && <details><summary>판별한 문서 유형</summary><p>{Object.entries(data.detected_types).map(([type, count]) => `${type}: ${count}개`).join(' · ')}</p></details>}</>}
     {(error || message) && <p className="error" role="alert">{message || error}</p>}
@@ -466,7 +470,7 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><StartDatePanel /><InterpretationWindowPanel /><SchedulePanel manage /><MailboxSettings /><OfficeSettings /><details className="card"><summary>고급</summary><InterpretationParallelPanel /><GpuSettings /><SearchQuality /><ResetPanel /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</>
+  return <FoldedHints><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><StartDatePanel /><InterpretationWindowPanel /><SchedulePanel manage /><MailboxSettings /><OfficeSettings /><details className="card"><summary>고급</summary><InterpretationParallelPanel /><GpuSettings /><SearchQuality /><ResetPanel /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</FoldedHints>
 }
 
 function GpuSettings() {
@@ -480,7 +484,7 @@ function GpuSettings() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <section className="setup-form"><h3>모델별 GPU 메모리</h3><p className="muted">모델 필요량에 여유 1 GB를 더해 확인합니다. 부족하면 1분마다 확인하고 1시간 수집은 10분, 나머지 빌드는 30분 뒤 일시정지합니다.</p>
+  return <section className="setup-form"><Titled title="모델별 GPU 메모리"><p className="muted">모델 필요량에 여유 1 GB를 더해 확인합니다. 부족하면 1분마다 확인하고 1시간 수집은 10분, 나머지 빌드는 30분 뒤 일시정지합니다.</p></Titled>
     {data?.items.map((item) => { const value = drafts[item.model] ?? (item.required_gb == null ? '' : String(Math.round(item.required_gb * 10) / 10)); return <div key={item.model}><label>{item.model} · 필요 GB<input aria-label={`${item.model} 필요 GB`} type="number" min="0" max="128" step="0.1" value={value} onChange={(e) => setDrafts({ ...drafts, [item.model]: e.target.value })} /></label><button disabled={pending || value === '' || !Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 128} onClick={() => void save(item.model, value)}>저장</button></div> })}
     {(message || error) && <p role="status">{message || error}</p>}
   </section>

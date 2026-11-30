@@ -26,6 +26,11 @@
   .qa-process pre, .qa-notices pre, .qa-query pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-variant-ligatures: none; font-size: 12px; }
   .qa-draft { border-left: 2px solid var(--border); padding: 8px 12px; margin-block: 8px; }
   .qa-draft > p { margin-bottom: 6px; }
+  .qa-thinking { margin-block: 6px; }
+  .qa-thinking-trigger { display: inline-flex; align-items: center; gap: 6px; color: var(--muted-foreground); }
+  .qa-thinking-trigger:hover { color: var(--foreground); }
+  /* 약 12줄. 긴 생각은 과정 영역을 밀어내지 않고 블록 안에서 스크롤한다. */
+  .qa-thinking-body { margin-top: 6px; border-left: 2px solid var(--border); padding: 4px 12px; max-height: 288px; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; line-height: 24px; color: var(--muted-foreground); }
   .qa-progress, .qa-notices, .qa-tokens { color: var(--muted-foreground); font-size: 12px; font-variant-numeric: tabular-nums; }
   .qa-notices p { margin-block: 6px; }
   .qa-tokens { margin-top: 8px; }
@@ -57,6 +62,7 @@
   /* 제목·날짜는 옛 메일 목록 색을 받지 않고 질문 탭 글자색을 쓴다(2026-11-26 e2e: 어두운 바탕에서 거의 안 보였다). */
   .qa-mail-row .mail-list-subject, .qa-mail-row .mail-list-date { color: var(--foreground); }
   .qa-query, .qa-gone, .qa-image-answer { padding: 10px 12px; font-size: 13px; }
+  .qa-query-rest > summary { padding: 6px 12px 10px; font-size: 13px; color: var(--muted-foreground); cursor: pointer; }
   .qa-query a, .qa-viewer-toolbar a { color: var(--foreground); text-decoration: underline; }
   .qa-viewer { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
   .qa-viewer-toolbar { padding: 8px 12px; font-size: 13px; }

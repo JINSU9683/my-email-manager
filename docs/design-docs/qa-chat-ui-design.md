@@ -3,7 +3,7 @@ type: Design
 title: 질문 탭 채팅 UI 개편
 description: 질문 탭을 일반적인 AI 채팅 화면(상시 사이드바, 가운데 채팅 열, 필요할 때 여는 출처 패널)으로 바꾸고, 실행 과정을 SSE로 실시간 표시하며, Tailwind v4·shadcn 디자인 기반과 prompt-kit 컴포넌트를 들이는 방법
 status: accepted
-last_updated: 2026-11-29
+last_updated: 2026-11-30
 ---
 
 # 질문 탭 채팅 UI 개편
@@ -118,14 +118,15 @@ last_updated: 2026-11-29
 | `tool_start` | `{id, name, args, forced}`. `args`는 도구 인자(검색어·조건·메일 번호, 지금 `process.steps`의 `conditions`에 남는 것과 같은 수준) | `graph.tools`, `force_search` |
 | `tool_end` | `{id, status, seconds, repeated, summary}`. `summary`는 숫자만(근거 수, 메일 수, 다시 검색 수, 빠진 항목 수) | 같은 곳, `Executor.steps`와 같은 값 |
 | `draft_delta` | `{attempt, text}`: 초안 글 조각 | 게이트웨이 스트리밍([아래](#게이트웨이-스트리밍)) |
+| `thinking_delta` | `{call, attempt, text}`: 메인 모델의 생각(추론) 글 조각. `call`은 같은 턴의 `model_start` 번호 | 게이트웨이 스트리밍([생각 흘리기](#생각-흘리기)) |
 | `draft` | `{attempt, text, outcome}`: 초안 전체. `outcome`은 `accepted`·`unsourced`·`forced_search`·`coverage`·`invalid`·`final`. 되돌림 상세: `unsourced`면 `unsourced_count`(출처 번호 없는 문장 수), `coverage`면 `missing`(빠진 항목 이름 목록, 질문에서 나온 글) | `graph.response` |
 | `verify` | `{kept, removed: [{text, reason}]}` | `check_evidence` 뒤 |
 | `tokens` | `{input, cached_input, output}` | 모델 호출이 끝날 때 |
 | `end` | `{status, error?}` | 턴이 끝날 때 |
 
-- **도구 결과 원문은 사건에 넣지 않는다.** 메일 글은 지금처럼 상세 기록(켜져 있을 때만)에만 남는다. 사건에 들어가는 메일 유래 글은 초안과 뺀 문장뿐이며, 이것은 지금도 답변·`process.removed`로 `mail.db`에 저장되는 것과 같은 종류다.
+- **도구 결과 원문은 사건에 넣지 않는다.** 메일 글은 지금처럼 상세 기록(켜져 있을 때만)에만 남는다. 사건에 들어가는 메일 유래 글은 초안·생각 글과 뺀 문장뿐이며(생각 글은 메일을 인용할 수 있어 초안과 똑같이 다룬다: `source_gone`이면 비운다), 이것은 지금도 답변·`process.removed`로 `mail.db`에 저장되는 것과 같은 종류다.
 - **완전 삭제**: 되돌린 초안·실패한 턴의 초안도 남으므로, 턴이 근거 장부에 등록한 모든 메일을 `qa_turn_mail`에 저장해 그 메일을 완전 삭제하면 대화가 지워지게 한다. 저장 직전에 그 메일이 이미 지워졌으면 턴은 `source_gone`이고 사건의 메일 유래 글을 비운다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)).
-- **저장**: 턴이 끝날 때(완료·중지·실패·시간 초과) 사건 목록과 `end`를 `qa_turn.process.events`로 함께 저장한다(새 열 없음, 실행 중 주기 저장 없음 — 쓰기 세 종류 원칙 유지). 서버가 실행 중에 꺼져 재시작 때 `interrupted`로 바뀐 턴은 DB에 남은 사건(보통 없음)에 `end(interrupted)`만 덧붙인다. 사건은 500개, 초안 글은 턴 합계 200,000자까지다. 넘치면 오래된 `draft_delta` → `model_start`/`model_end` → `tokens` → `stage` 순으로 버리고(`tool_*`, `draft`, `verify`, `end`는 남긴다), 그래도 초안 글이 넘치면 오래된 `draft`의 글을 뒤에서 자른다. 마지막 `draft`와 `end`는 버리지 않고, 버리거나 자르면 `truncated`를 표시한다. 다시 시도하면 비운다. 로그 파일에는 쓰지 않는다.
+- **저장**: 턴이 끝날 때(완료·중지·실패·시간 초과) 사건 목록과 `end`를 `qa_turn.process.events`로 함께 저장한다(새 열 없음, 실행 중 주기 저장 없음 — 쓰기 세 종류 원칙 유지). 서버가 실행 중에 꺼져 재시작 때 `interrupted`로 바뀐 턴은 DB에 남은 사건(보통 없음)에 `end(interrupted)`만 덧붙인다. 사건은 500개, 초안·생각 글은 턴 합계 200,000자까지다. 넘치면 오래된 `thinking_delta` → `draft_delta` → `model_start`/`model_end` → `tokens` → `stage` 순으로 버리고(`tool_*`, `draft`, `verify`, `end`는 남긴다), 그래도 초안 글이 넘치면 오래된 `draft`의 글을 뒤에서 자른다. 마지막 `draft`와 `end`는 버리지 않고, 버리거나 자르면 `truncated`를 표시한다. 다시 시도하면 비운다. 로그 파일에는 쓰지 않는다.
 - 저장된 턴을 다시 열면 같은 과정 영역을 사건에서 다시 그린다. 사건이 없는 옛 턴은 지금의 `process.nodes`·`steps`로 줄을 만든다.
 
 ### SSE
@@ -146,6 +147,20 @@ last_updated: 2026-11-29
   - **JSON 도구 방식**(`tool_mode: json`): 응답 글이 곧 JSON이라 OpenAI 호환·Ollama 모두 글 조각을 받아 같은 방법으로 `answer`를 꺼낸다.
 - 스트리밍 중 오류·형식 오류·재시도 규칙은 지금과 같다. 재시도하면 같은 `attempt`의 조각을 버리고 다시 보낸다는 표시(`draft_delta`에 `reset: true`)를 보낸다.
 - 토큰 수, 실행 기록(`ai_run`), 요청 한도(RPM)는 스트리밍과 상관없이 지금처럼 센다.
+
+### 생각 흘리기
+
+2026-11-30 사용자 요청: 메인 모델이 답을 찾아 가는 동안 생각(think) 글도 실시간으로 보이고, 접을 수 있게 한다.
+
+- 게이트웨이 `call`에 선택 인자 `on_thinking(text)`를 더한다. `on_delta`처럼 메인 단계(`qa_main`)에서만 넘긴다. 서브 에이전트는 스트리밍하지 않으므로 생각도 흘리지 않는다.
+- **연결별 생각 글의 위치**:
+  - **로컬 Ollama**: 생각을 켠 경우(`thinking: true`, 또는 비워 두고 모델이 생각을 지원)에만 스트리밍으로 부르고 조각의 `reasoning_content`를 넘긴다. 이때도 초안 조각(`draft_delta`)은 흘리지 않는다(도구 호출이 끝에 한 조각으로 와서 이득이 없고, 기존 동작을 바꾸지 않음). 생각이 꺼져 있으면 지금처럼 스트리밍 없이 부른다.
+  - **OpenAI 호환(사내 vLLM·SGLang·NVIDIA 등)**: 스트림 델타의 비표준 필드 `reasoning_content`(없으면 `reasoning`)를 꺼낸다. `ChatOpenAI`는 이 필드를 버리므로 조각 변환만 덮어쓴 하위 클래스를 쓴다. 생각 글을 다음 요청 이력에 다시 보내지 않는다.
+  - **Claude API**: 응답의 `thinking` 블록 조각을 넘긴다.
+  - **Gemini, codex·claude CLI**: 흘리지 않는다(스트리밍하지 않는 연결).
+- 생각 조각은 아주 잘게(토큰 단위) 오므로 러너가 0.3초 또는 400자마다 묶어 한 사건으로 낸다. 초안 조각이나 호출 끝이 오면 남은 것을 먼저 낸다(순서 유지). 사건 500개 상한을 생각 글이 다 쓰지 않게 하기 위해서다.
+- 다시 시도·재전송해도 앞 생각을 지우지 않는다(지우지 않는다는 과정 영역 원칙). 상세 기록·로그 파일에는 쓰지 않는다.
+- **화면**: 과정 영역에서 그 호출의 첫 생각 조각 자리에 "생각" 블록 하나를 둔다(모델 호출마다 하나). 그 호출이 진행 중이면 "생각 중 · N자"로 펼치고 글이 늘면 블록 안에서 아래로 따라가며(높이 약 12줄, 넘치면 블록 안 스크롤), 호출이 끝나면 "생각 · N자"로 접는다. 사용자가 열거나 닫은 블록은 그 상태를 유지한다. 글은 글자 그대로 그린다.
 
 ## 서버 API 변경
 
@@ -182,6 +197,7 @@ last_updated: 2026-11-29
 - 제출 관문에서 되돌려진 초안과 되돌림 사유, 근거 확인에서 뺀 문장이 과정 영역에 남고, 새로 고친 뒤에도 같은 순서로 보인다.
 - 확정 답변에는 근거 확인을 통과한 단위만 있다. 근거 확인이 실패하면 확정 답변이 없고 턴이 실패로 보인다(과정의 초안은 "근거 확인 전"으로 남는다).
 - OpenAI 호환 연결(시험용 가짜 서버)에서 초안이 여러 조각으로 나뉘어 도착하고, 이어 붙인 글이 최종 `submit_answer`의 `answer`와 같다. Ollama 연결에서는 한 번에 도착한다.
+- 생각을 켠 메인 모델(Ollama `reasoning_content`, OpenAI 호환 `reasoning_content`, Claude `thinking`)의 생각 글이 여러 조각으로 도착해 "생각" 블록에 쌓이고, 그 호출이 끝나면 블록이 접히며 다시 펼칠 수 있다. 생각이 꺼진 Ollama는 지금처럼 스트리밍하지 않는다.
 - SSE 연결을 끊으면 폴링으로 바뀌고 빠진 사건 없이 이어진다. 연결 5개째는 429이고 화면은 폴링으로 동작한다.
 - 한글 조합 중 Enter로 질문이 보내지지 않는다. Shift+Enter는 줄바꿈이다.
 - 위로 올려 읽는 중에는 새 사건이 와도 스크롤이 움직이지 않고 "아래로" 버튼이 보인다.

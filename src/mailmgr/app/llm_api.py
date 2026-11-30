@@ -19,7 +19,7 @@ from mailmgr.core.llm import (
     save_stage,
     sync_stage_models,
 )
-from mailmgr.core.llm.config import list_stages
+from mailmgr.core.llm.config import list_stages, stage_default
 from mailmgr.core.llm.prompts import history as prompt_history
 from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store, now_utc
@@ -37,6 +37,8 @@ class StageIn(BaseModel):
     tool_mode: Literal["native", "json"] = "native"
     # 생각할 때의 토큰 한도(비우면 모델 기본값). 사내·외부 OpenAI 호환 연결에만 보낸다.
     thinking_budget: int | None = Field(default=None, ge=128, le=131072)
+    # 생각(추론) 켜기·끄기. 비우면 모델·서버 기본값(네모트론은 켬, Ollama는 모델이 지원하면 켬).
+    thinking: bool | None = Field(default=None, strict=True)
 
 
 class ModelIn(BaseModel):
@@ -79,6 +81,15 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         before = read(stage)
         if any(changes.get(key, "") is None for key in ("endpoint", "model", "max_tokens", "num_ctx")):
             raise HTTPException(400, "연결·모델·토큰 값을 입력하세요")
+        if changes.get("endpoint", before.endpoint) != before.endpoint:
+            # 연결만 바꾸면(질문 탭 모델 고르기) 직접 고치지 않은 토큰·생각 값은 새 연결의 기본값을 따른다.
+            # 저장은 단계 행 전체를 쓰므로 여기서 바꾸지 않으면 옛 연결의 기본값이 굳는다.
+            config = get_store().config
+            old = stage_default(config, stage, before.endpoint)
+            new = stage_default(config, stage, changes["endpoint"])
+            for key in ("max_tokens", "num_ctx", "thinking"):
+                if old and new and key not in changes and getattr(before, key) == getattr(old, key):
+                    changes[key] = getattr(new, key)
         after = replace(before, **changes)
         if not after.model.strip() or not after.endpoint.strip():
             raise HTTPException(400, "연결과 모델을 입력하세요")

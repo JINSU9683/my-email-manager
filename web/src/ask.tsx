@@ -46,6 +46,10 @@ function RunningLine({ turn }: { turn: Turn }) {
   return <p className="qa-progress" role="status">{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn, now)}초</p>
 }
 const mails = (citation: Citation) => citation.mail ? [citation.mail] : citation.query?.mails ?? []
+// 같은 메일은 출처 목록에 한 행만 보인다(질문 탭 설계 "출처"). 자기 번호가 있는 메일은 조회 조건 출처 아래에서 뺀다.
+const ownMails = (citations: Citation[]) => new Set(citations.flatMap(c => c.mail ? [c.mail.mail_id] : []))
+// 메일 자체를 가리키는 출처를 앞에 둔다. 조회 조건 출처가 앞번호여도 그 메일의 번호를 고른다.
+const byMailFirst = (citations: Citation[]) => [...citations.filter(c => c.mail), ...citations.filter(c => !c.mail)]
 const count = (value: number) => value.toLocaleString('ko-KR')
 // 턴이 지금까지 쓴 모델 토큰 누적. 캐시에서 읽은 입력은 있을 때만 보인다.
 const tokenText = (tokens: Tokens) => `토큰 입력 ${count(tokens.input)}${tokens.cached_input > 0 ? ` (캐시 ${count(tokens.cached_input)})` : ''} · 출력 ${count(tokens.output)}`
@@ -54,7 +58,7 @@ const TokenLine = ({ tokens }: { tokens?: Tokens }) => tokens && tokens.input + 
 
 function initialSelection(turn?: Turn): Selection | null {
   if (!turn) return null
-  const citation = turn.citations.find(c => mails(c).some(m => !m.gone)) ?? turn.citations[0]
+  const citation = byMailFirst(turn.citations).find(c => mails(c).some(m => !m.gone)) ?? turn.citations[0]
   return citation ? { turnId: turn.id, number: citation.number, mail: mails(citation).find(m => !m.gone) ?? null, excerpt: citation.excerpts[0] } : { turnId: turn.id, number: 0, mail: null }
 }
 
@@ -203,7 +207,9 @@ function AskContent() {
   }, [image])
 
   const select = (turn: Turn, citation: Citation, mail?: Mail, reveal = true, seq?: number) => {
-    setSelection({ turnId: turn.id, number: citation.number, mail: mail ?? mails(citation).find(m => !m.gone) ?? null, excerpt: citation.excerpts.find(e => e.seq === seq) ?? citation.excerpts[0] })
+    const own = citation.mail ? new Set<number>() : ownMails(turn.citations)
+    const first = mails(citation).find(m => !m.gone && !own.has(m.mail_id)) ?? mails(citation).find(m => !m.gone)
+    setSelection({ turnId: turn.id, number: citation.number, mail: mail ?? first ?? null, excerpt: citation.excerpts.find(e => e.seq === seq) ?? citation.excerpts[0] })
     if (reveal) setSourcesOpen(true)
     window.setTimeout(() => sourceList.current?.querySelector(`[data-citation="${citation.number}"]`)?.scrollIntoView({ block: 'nearest' }), 0)
   }
@@ -247,7 +253,7 @@ function AskContent() {
     } catch (e) { setError(e instanceof Error ? e.message : '대화를 삭제하지 못했습니다.') }
   }
   const openImage = (turn: Turn, url: string, alt: string, mid: number) => {
-    const citation = turn.citations.find(c => mails(c).some(m => m.mail_id === mid && !m.gone))
+    const citation = byMailFirst(turn.citations).find(c => mails(c).some(m => m.mail_id === mid && !m.gone))
     if (!citation) return
     select(turn, citation, mails(citation).find(m => m.mail_id === mid))
     setImage({ url, alt })
@@ -261,13 +267,22 @@ function AskContent() {
   const selectedMail = selection?.mail && !selection.mail.gone ? selection.mail : null
   const viewerHref = selectedMail ? `/mail/${selectedMail.mail_id}${excerpt?.attachment_id ? `/attachment/${excerpt.attachment_id}` : ''}#${new URLSearchParams({ ...(noFind(excerpt) ? {} : { find: excerpt?.text ?? '', ...(excerpt?.fallback ? { fallback: excerpt.fallback } : {}) }), ...(excerpt?.blob_hash ? { file: excerpt.blob_hash } : {}) })}` : ''
 
+  const own = ownMails(selectedTurn?.citations ?? [])
   const sourcePanel = (      <section className="qa-sources" aria-label="출처 영역">
         <div className="qa-source-header"><h3>출처 {selectedTurn?.citations.length ?? 0}개</h3><Button variant="ghost" onClick={() => setSourcesOpen(false)}>닫기</Button></div>
         <section className="qa-source-list" aria-label="출처 목록"><div className="qa-source-scroll" ref={sourceList}>{!selectedTurn?.citations.length ? <p className="muted">출처 없음</p> : selectedTurn.citations.map(citation => <div className="qa-citation-group" key={citation.number} data-citation={citation.number}>
           {citation.query?.tool === 'calculate' ? <div className="qa-query"><strong>출처 {citation.number} · 계산</strong><p>계산: {citation.query.expression} = {citation.query.result}{citation.query.sources?.length ? ` (근거 ${citation.query.sources.map(n => `[${n}]`).join('')})` : ''}</p></div> : citation.query && <div className="qa-query"><strong>출처 {citation.number} · {citation.query.label ?? '조회 조건'}</strong>{citation.query.tool === 'sh' && citation.query.result !== undefined ? <pre>{citation.query.result}</pre> : <p>{citation.query.count ?? citation.query.mails.length}통</p>}{citation.query.conditions && <pre>{JSON.stringify(citation.query.conditions, null, 2)}</pre>}{citation.query.mailbox_filter != null && <a href={mailboxHref(citation.query.mailbox_filter)}>메일함에서 모두 보기</a>}</div>}
-          {mails(citation).map(mail => mail.gone ? <p className="qa-gone" key={mail.mail_id}>출처 {citation.number}: 더 이상 접근할 수 없는 출처</p> : <button type="button" key={mail.mail_id} className={`qa-mail-row${selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id ? ' selected' : ''}`} aria-label={`출처 ${citation.number}: ${mail.subject || '(제목 없음)'}`} aria-pressed={selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id} onClick={() => select(selectedTurn, citation, mail)}>
-            <MailListContent sender={mail.sender_name || mail.sender_address || '(보낸 사람 없음)'} senderTitle={[mail.sender_name, mail.sender_address].filter(Boolean).join(' · ')} subject={mail.subject ?? null} date={mail.date ?? null} preview={`[${citation.number}] ${mail.summary || citation.excerpts[0]?.fallback || ''}`} fallback={!mail.summary} hasAttachments={mail.has_attachment} />
-          </button>)}
+          {(() => {
+            const all = mails(citation)
+            // 조회 조건 출처: 따로 번호가 있는 메일은 빼고, 그런 메일이 있으면(답이 목록에서 메일을 골라 인용함) 나머지는 접는다.
+            const rest = citation.mail ? all : all.filter(m => !own.has(m.mail_id))
+            const rows = rest.map(mail => mail.gone ? <p className="qa-gone" key={mail.mail_id}>출처 {citation.number}: 더 이상 접근할 수 없는 출처</p> : <button type="button" key={mail.mail_id} className={`qa-mail-row${selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id ? ' selected' : ''}`} aria-label={`출처 ${citation.number}: ${mail.subject || '(제목 없음)'}`} aria-pressed={selection?.number === citation.number && selectedMail?.mail_id === mail.mail_id} onClick={() => select(selectedTurn, citation, mail)}>
+              <MailListContent sender={mail.sender_name || mail.sender_address || '(보낸 사람 없음)'} senderTitle={[mail.sender_name, mail.sender_address].filter(Boolean).join(' · ')} subject={mail.subject ?? null} date={mail.date ?? null} preview={`[${citation.number}] ${mail.summary || citation.excerpts[0]?.fallback || ''}`} fallback={!mail.summary} hasAttachments={mail.has_attachment} />
+            </button>)
+            if (rest.length === all.length || !rest.length) return rows
+            const opened = selection?.number === citation.number && rest.some(m => m.mail_id === selectedMail?.mail_id)
+            return <details className="qa-query-rest" open={opened || undefined}><summary>조회된 나머지 메일 {rest.length}통 (출처로 따로 보이는 {all.length - rest.length}통 제외)</summary>{rows}</details>
+          })()}
           {citation.mail && !citation.mail.gone && citation.excerpts.filter(imageAnswer).map(e => <figure className="qa-image-answer" key={e.seq}><img src={`/api/mails/${citation.mail?.mail_id}/images/${e.blob_hash}`} alt="" /><figcaption>이미지 확인: {e.text}</figcaption></figure>)}
         </div>)}</div></section>
         <section className="qa-viewer" aria-label="출처 메일"><div className="qa-viewer-toolbar">{selectedMail && <a href={viewerHref} target="_blank" rel="noreferrer">새 창에서 열기</a>}</div><div className="qa-viewer-scroll">

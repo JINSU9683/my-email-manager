@@ -4,6 +4,7 @@ import { request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
 import { MailListContent } from './mail-list.tsx'
 import { RECORD_ONLY_HINT } from './lib/labels.ts'
+import { FieldHint } from './info.tsx'
 
 type Person = { name: string | null; address: string | null }
 type Line = {
@@ -210,5 +211,5 @@ export function MailboxSettings() {
     catch (e) { setBlockImages(previous); setError(String(e)) }
     finally { setBusy(false) }
   }
-  return <section className="card checkbox-stack"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />AI 정리 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단</label><p className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</p>{error && <p role="alert" className="error">{error}</p>}</section>
+  return <section className="card checkbox-stack"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />AI 정리 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단<FieldHint className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</FieldHint></label>{error && <p role="alert" className="error">{error}</p>}</section>
 }

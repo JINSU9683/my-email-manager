@@ -134,6 +134,22 @@ def test_tool_mode_select_saves(screen):
     expect(page.get_by_label("도구 호출 방식")).to_have_value("json")
 
 
+def test_thinking_toggle_saves(screen):
+    from playwright.sync_api import expect
+
+    page, base = screen
+    agent(page)
+    # 로컬 Ollama 메인 기본값은 생각 끔이다.
+    expect(page.get_by_label("생각(추론)")).to_have_value("false")
+    page.get_by_label("생각(추론)").select_option("true")
+    page.get_by_role("button", name="단계 저장", exact=True).click()
+    page.get_by_text("단계를 저장했습니다.", exact=True).wait_for()
+    assert stages(page, base)[0]["thinking"] is True
+    page.reload()
+    agent(page)
+    expect(page.get_by_label("생각(추론)")).to_have_value("true")
+
+
 def test_bulk_change_updates_all_seven(screen):
     page, base = screen
     assert page.request.post(
@@ -188,7 +204,37 @@ def test_trace_status_is_read_only(screen):
     directory = trace["directory"]
     assert directory in section.inner_text()
     assert section.locator("input, select, button").count() == 0
+    # 설명은 제목 옆 (i)를 눌러야 보인다(2026-12-01 사용자 결정).
+    assert "MAILMGR_QA_TRACE=1" not in section.inner_text()
+    section.get_by_role("button", name="설명").click()
     assert "MAILMGR_QA_TRACE=1" in section.inner_text()
+
+
+def test_settings_descriptions_fold_behind_info_toggles(screen):
+    from playwright.sync_api import expect
+
+    page, _ = screen
+    agent(page)
+    limits = page.get_by_role("region", name="실행 한도")
+    hint = limits.get_by_text("2~20회, 기본 20회")
+    expect(hint).to_have_count(0)
+    # label 안의 (i)는 칸 이름에 붙지 않고, 눌러도 칸을 건드리지 않고 설명만 편다.
+    expect(page.get_by_label("메인 에이전트 호출 상한", exact=True)).to_be_visible()
+    field = limits.get_by_role("spinbutton").first
+    toggle = limits.locator("label").first.locator(".info-tip")
+    toggle.click()
+    expect(hint).to_be_visible()
+    expect(field).not_to_be_focused()
+    toggle.click()
+    expect(hint).to_have_count(0)
+    # 제목 옆 (i)는 키보드로도 편다.
+    stage = page.get_by_role("region", name="에이전트 단계 설정")
+    toggle = stage.get_by_role("button", name="설명").first
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    toggle.focus()
+    page.keyboard.press("Enter")
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(stage.get_by_text("저장하면 다음 LLM 호출부터", exact=False)).to_be_visible()
 
 
 def test_eval_run_shows_progress_and_result(screen):

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { request } from './http.ts'
+import { Titled } from './info.tsx'
 
 type Question = { id?: string; question: string; answer_mail_ids: number[]; type: string; enabled?: boolean; source?: 'sample' | 'user' }
 type Metric = { count: number; recall_at_10: number; mrr: number }
@@ -105,8 +106,7 @@ export function SearchQuality() {
   const selected = questions.filter((q) => q.source === source)
   const latest = runs?.[0]
   return <section className="search-quality" aria-busy={!!busy}>
-    <h3>검색 품질</h3>
-    <p className="muted">회사 PC의 질문은 이 PC 안에서 만들고 검수합니다. 샘플 점수는 검색 설정 비교용입니다.</p>
+    <Titled title="검색 품질"><p className="muted">회사 PC의 질문은 이 PC 안에서 만들고 검수합니다. 샘플 점수는 검색 설정 비교용입니다.</p></Titled>
     <section className="card">
       <h4>마지막 평가</h4>
       {runs === null ? <p>평가 기록을 불러오는 중…</p> : latest ? <>

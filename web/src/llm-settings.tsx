@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
 import { REQUIRED_OLLAMA_MODELS } from './lib/ollama.ts'
+import { FieldHint, Titled } from './info.tsx'
+import { useHint } from './hint.tsx'
 
 export type Endpoint = { name: string; kind: string; base_url: string; rpm: number | null; has_key: boolean; test_supported: boolean }
-type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; thinking_budget: number | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
+type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; thinking: boolean | null; thinking_budget: number | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
 export type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
 const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 텍스트화', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 요약', thread_card: '스레드 카드', thread_card_detail: '스레드 카드 상세', signature_fields: '서명 정리', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_eval_judge_external: '답변 판정(외부)', qa_eval_judge_backup: '답변 판정(대체)', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
@@ -64,8 +66,7 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
       return `${item.endpoint} / ${item.model}: ${result.ok ? '성공' : '실패'} · ${result.detail} (${result.seconds}초)`
     } finally { finishTest() }
   })
-  return <section className="card setup-form" aria-label="모델 목록"><h3>모델 목록</h3>
-    <p className="muted">쓸 모델을 연결과 함께 추가해 두면 모든 단계에서 골라 쓸 수 있습니다. 단계가 쓰는 모델은 지울 수 없습니다.</p>
+  return <section className="card setup-form" aria-label="모델 목록"><Titled title="모델 목록"><p className="muted">쓸 모델을 연결과 함께 추가해 두면 모든 단계에서 골라 쓸 수 있습니다. 단계가 쓰는 모델은 지울 수 없습니다.</p></Titled>
     {items.map(item => <div className="endpoint" key={item.id}><div><strong>{item.endpoint} / {item.model}</strong><p className="muted">{item.used_by.length ? `사용: ${item.used_by.map(s => LABELS[s] ?? s).join(', ')}` : '쓰는 단계 없음'}</p></div>
       <div className="actions"><button disabled={pending} onClick={() => void test(item)} aria-label={`${item.endpoint} / ${item.model} 연결 시험`}>연결 시험</button><button disabled={pending || item.used_by.length > 0} onClick={() => void remove(item)} aria-label={`${item.endpoint} / ${item.model} 삭제`}>삭제</button></div></div>)}
     <h4>모델 추가</h4>
@@ -226,6 +227,9 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   </>
   // 마법사에서는 필수인 로컬 Ollama를 맨 위에 두고 나머지는 접는다(가져오기 초기화 설계 3절 "실사용 점검 뒤 고침").
   const wizard = !!onTested
+  const keyHint = useHint(<>{kind === 'gemini' && <>Google AI Studio에서 발급한 API 키를 입력하세요. 주소는 모델 목록 조회에만 쓰고, 대화는 Google 공식 API로 보냅니다. </>}이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</>,
+    { inLabel: true, original: () => <>{kind === 'gemini' && <p className="muted">Google AI Studio에서 발급한 API 키를 입력하세요. 주소는 모델 목록 조회에만 쓰고, 대화는 Google 공식 API로 보냅니다.</p>}<p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p></> })
+  const testHint = useHint(`연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 모델이 ${PICK_ABOVE}개보다 많으면 시험할 모델을 골라 시험합니다. 시험에 성공한 모델은 연결 저장이나 "목록에 저장"으로 모델 목록에 들어갑니다.`)
   const [optionalOpen, setOptionalOpen] = useState(false)
   const row = (item: Endpoint) => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong>{wizard && item.name === 'ollama' && ' (필수)'} · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
       <div className="actions"><button disabled={pending} onClick={() => { setOptionalOpen(true); void edit(item) }} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>
@@ -234,13 +238,13 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     <label>이름<input value={name} onChange={e => { setName(e.target.value); clearResults() }} /></label>
     <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'gemini') setUrl('https://generativelanguage.googleapis.com/v1beta/openai') }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="gemini">Gemini API</option><option value="codex_exec">Codex CLI</option><option value="claude_cli">Claude Code CLI</option></select></label>
     <label>주소<input value={url} onChange={e => { setUrl(e.target.value); clearResults() }} placeholder={kind === 'codex_exec' ? 'codex 또는 실행 파일 경로' : kind === 'claude_cli' ? 'claude 또는 claude.exe 경로' : 'https://사내주소/v1 또는 http://127.0.0.1:11434'} /></label>
-    <label>API 키<input type="text" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} /></label>
+    <label>API 키<input type="text" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} />{keyHint.toggle}{keyHint.folded && keyHint.text}</label>
     <label>분당 요청 수(비우면 제한 없음)<input type="number" min={1} max={10000} step={1} value={rpm} onChange={e => { setRpm(e.target.value); clearResults() }} /></label>
-    {kind === 'gemini' && <p className="muted">Google AI Studio에서 발급한 API 키를 입력하세요. 주소는 모델 목록 조회에만 쓰고, 대화는 Google 공식 API로 보냅니다.</p>}
-    <p className="muted">이 PC의 화면에는 저장된 키가 그대로 보입니다. Windows 자격 증명 관리자에 저장하며 빈 칸이면 기존 키를 유지합니다.</p>
-    <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{activeTest && <button onClick={() => { setMessage('시험을 중지하는 중…'); void stopTest().catch(e => setMessage(errorText(e))) }}>시험 중지</button>}</div>
+    {!keyHint.folded && keyHint.text}
+    <div className="actions"><button disabled={pending || !name.trim() || !url.trim()} onClick={() => void discover()}>입력한 연결 시험</button>{testHint.toggle}<button disabled={pending || !name.trim() || !url.trim()} onClick={() => void save()}>연결 저장</button>{activeTest && <button onClick={() => { setMessage('시험을 중지하는 중…'); void stopTest().catch(e => setMessage(errorText(e))) }}>시험 중지</button>}</div>
+    {testHint.folded && testHint.text}
     {activeTest && waitSeconds !== null && <p role="status">요청 한도 대기 {waitSeconds}초</p>}
-    <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 모델이 {PICK_ABOVE}개보다 많으면 시험할 모델을 골라 시험합니다. 시험에 성공한 모델은 연결 저장이나 "목록에 저장"으로 모델 목록에 들어갑니다.</p>
+    {!testHint.folded && testHint.text}
     {target === null && results}
   </>
   return <section id={onTested ? 'wizard-ollama' : undefined} className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
@@ -278,7 +282,7 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
     setPending(true); setMessage('')
     try {
       const toolMode = cli ? items.find(s => s.stage === selected)?.tool_mode ?? draft.tool_mode : draft.tool_mode
-      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, thinking_budget: draft.thinking_budget, tool_mode: toolMode }
+      const body = { endpoint: draft.endpoint, model: draft.model, effort: draft.effort, system_prompt: draft.system_prompt, retry_prompt: draft.retry_prompt, max_tokens: draft.max_tokens, num_ctx: draft.num_ctx, thinking_budget: draft.thinking_budget, ...(cli ? {} : { thinking: draft.thinking }), tool_mode: toolMode }
       const result = await request<Stage>(`/llm/stages/${selected}${reset ? '/reset' : ''}`, reset ? {} : body, undefined, reset ? 'POST' : 'PUT')
       setDraft(result); setItems(items.map(s => s.stage === result.stage ? result : s)); setHistory(null)
       setMessage(reset ? '기본 프롬프트로 되돌렸습니다.' : '단계를 저장했습니다.')
@@ -292,10 +296,10 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
     const first = models.find(m => m.endpoint === endpoint)
     setDraft({ ...draft, endpoint, model: endpoint === draft.endpoint ? draft.model : first?.model ?? '' })
   }
-  const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><span className="muted">{hint}</span></label>
-  return <section className="card setup-form" aria-label={group === 'agent' ? '에이전트 단계 설정' : 'LLM 단계 설정'}><h3>단계</h3><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 가져오는 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p>
+  const tokenInput = (label: string, field: 'max_tokens' | 'num_ctx', hint: string) => <label>{label}<input type="number" min={field === 'num_ctx' ? 512 : 16} step={256} value={draft?.[field] ?? ''} onChange={e => draft && setDraft({ ...draft, [field]: Number(e.target.value) })} /><FieldHint>{hint}</FieldHint></label>
+  return <section className="card setup-form" aria-label={group === 'agent' ? '에이전트 단계 설정' : 'LLM 단계 설정'}><Titled title="단계"><p>저장하면 다음 LLM 호출부터 연결·모델·프롬프트·토큰 값이 바뀝니다. 가져오는 중에도 저장할 수 있습니다. 완료된 결과는 당시 모델·프롬프트 버전을 기록해 둡니다.</p></Titled>
     <label>단계 선택<select disabled={pending} value={selected} onChange={e => { if (e.target.value === selected) return; setSelected(e.target.value); setDraft(null); setHistory(null); setMessage('') }}>{items.filter(s => group === 'agent' ? s.group === 'agent' : s.group !== 'agent').sort((a, b) => group === 'agent' ? AGENT_ORDER.indexOf(a.stage) - AGENT_ORDER.indexOf(b.stage) : 0).map(s => <option key={s.stage} value={s.stage}>{LABELS[s.stage] ?? s.stage}</option>)}</select></label>
-    {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일: <code>{draft.prompt_path}</code></p><p className="muted">편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</p>
+    {draft && <><p>프롬프트 버전 {draft.prompt_version} · {draft.is_default ? '기본값' : '사용자 설정'}</p><p>프롬프트 파일:<FieldHint inLabel={false}>편집기에서 직접 고쳐도 다음 호출부터 쓰입니다.</FieldHint> <code>{draft.prompt_path}</code></p>
       <label>단계 연결<select value={draft.endpoint} onChange={e => pickEndpoint(e.target.value)}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
       <label>단계 모델<select value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}>
         {draft.model && !choices.some(m => m.model === draft.model) && <option value={draft.model}>(목록에 없음) {draft.model}</option>}
@@ -305,12 +309,13 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
       {choices.length === 0 && <p className="hint">이 연결의 모델이 목록에 없습니다. 연결 시험으로 모델을 저장하거나 모델 목록에서 추가하세요.</p>}
       {tokenInput('출력 최대 토큰', 'max_tokens', '한 번 응답의 최대 길이')}
       {tokenInput('문맥 길이(토큰)', 'num_ctx', '입력+출력 한도. 모델이 받는 최대 길이(예: 사내 모델 8192)로 맞추면 입력을 그 안으로 줄여 보냅니다.')}
-      <label>추론 수준<select value={draft.effort ?? ''} onChange={e => setDraft({ ...draft, effort: e.target.value || null })}><option value="">기본</option>{['low', 'medium', 'high', 'xhigh', 'max'].map(e => <option key={e}>{e}</option>)}</select></label>
-      {!cli && <label>생각 한도(토큰)<input type="number" min={128} max={131072} step={256} placeholder="모델 기본값" value={draft.thinking_budget ?? ''} onChange={e => setDraft({ ...draft, thinking_budget: e.target.value === '' ? null : Number(e.target.value) })} /><span className="muted">생각을 켤 때 쓸 최대 토큰. 사내·외부 OpenAI 호환 연결(NVIDIA 등)에만 보냅니다. 비우면 모델 기본값입니다. 네모트론은 추론 수준이 아니라 이 값으로만 생각 분량이 줄었습니다.</span></label>}
+      {!cli && <label>생각(추론)<select value={draft.thinking === null ? '' : String(draft.thinking)} onChange={e => setDraft({ ...draft, thinking: e.target.value === '' ? null : e.target.value === 'true' })}><option value="true">켬</option><option value="false">끔</option><option value="">모델 기본값</option></select><FieldHint>모델이 답하기 전에 생각할지 정합니다. 켜면 질문하기 과정에 생각 글이 보이고, 생각 글도 응답 길이 한도에 들어갑니다. 모델 기본값은 아무 값도 보내지 않습니다(네모트론은 켬).</FieldHint></label>}
+      <label>추론 수준<select value={draft.effort ?? ''} onChange={e => setDraft({ ...draft, effort: e.target.value || null })}><option value="">기본</option>{['low', 'medium', 'high', 'xhigh', 'max'].map(e => <option key={e}>{e}</option>)}</select><FieldHint>생각의 깊이(OpenAI·Claude·CLI 연결). 생각을 켜고 끄는 것은 위 칸입니다.</FieldHint></label>
+      {!cli && <label>생각 한도(토큰)<input type="number" min={128} max={131072} step={256} placeholder="모델 기본값" value={draft.thinking_budget ?? ''} onChange={e => setDraft({ ...draft, thinking_budget: e.target.value === '' ? null : Number(e.target.value) })} /><FieldHint>생각을 켤 때 쓸 최대 토큰. 사내·외부 OpenAI 호환 연결(NVIDIA 등)에만 보냅니다. 비우면 모델 기본값입니다. 네모트론은 추론 수준이 아니라 이 값으로만 생각 분량이 줄었습니다.</FieldHint></label>}
       {group === 'agent' && <label>도구 호출 방식
         {cli
           ? <select disabled value="cli"><option value="cli">CLI 구조화 출력(자동)</option></select>
-          : <><select value={draft.tool_mode} onChange={e => setDraft({ ...draft, tool_mode: e.target.value as Stage['tool_mode'] })}><option value="native">표준 도구 호출</option><option value="json">JSON 방식</option></select><span className="muted">표준 도구 호출을 지원하지 않는 모델은 JSON 방식을 고르세요.</span></>}
+          : <><select value={draft.tool_mode} onChange={e => setDraft({ ...draft, tool_mode: e.target.value as Stage['tool_mode'] })}><option value="native">표준 도구 호출</option><option value="json">JSON 방식</option></select><FieldHint>표준 도구 호출을 지원하지 않는 모델은 JSON 방식을 고르세요.</FieldHint></>}
       </label>}
       <label>시스템 프롬프트<textarea aria-label="시스템 프롬프트" rows={8} value={draft.system_prompt ?? ''} onChange={e => setDraft({ ...draft, system_prompt: e.target.value })} /></label>
       {selected === 'mail_interpretation' && <label>재시도 프롬프트<textarea aria-label="재시도 프롬프트" rows={4} value={draft.retry_prompt ?? ''} onChange={e => setDraft({ ...draft, retry_prompt: e.target.value })} /></label>}

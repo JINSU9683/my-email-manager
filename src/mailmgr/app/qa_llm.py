@@ -72,6 +72,7 @@ class QaLlm:
         validate: Callable[[str], object] | None = None,
         time_left: float | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
     ) -> LlmResult:
         deadline = monotonic() + time_left if time_left is not None else None
         st = load_stage(self.gateway.config, stage)
@@ -116,6 +117,7 @@ class QaLlm:
                 # 서버 429는 기다려 다시 보내고 그 시간은 질문 실행 시간에서 뺀다.
                 server_wait=True,
                 on_delta=on_delta,
+                on_thinking=on_thinking,
             )
             if addendum:
                 # JSON 도구 모드와 기본 호출 모두 게이트웨이에서 시스템 메시지 하나를 조립한다.

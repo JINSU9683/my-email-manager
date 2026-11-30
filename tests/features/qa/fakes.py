@@ -94,7 +94,9 @@ class FakeLlm:
     def usage(self):
         return self.used
 
-    def call(self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None):
+    def call(
+        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+    ):
         self.calls.append((stage, list(messages), tools, time_left))
         if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
             # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
@@ -401,7 +403,9 @@ class RoutedLlm(FakeLlm):
         self.fallback = list(fallback)
         self.lock = Lock()
 
-    def call(self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None):
+    def call(
+        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+    ):
         request = next(
             (
                 line.split(": ", 1)[1]
@@ -421,7 +425,13 @@ class RoutedLlm(FakeLlm):
                 response = queue.pop(0)
         # 응답을 만들 때 대기하거나 예외가 나도 다른 요청의 큐는 잠그지 않는다.
         return FakeLlm(response).call(
-            stage, messages, tools=tools, validate=validate, time_left=time_left, on_delta=on_delta
+            stage,
+            messages,
+            tools=tools,
+            validate=validate,
+            time_left=time_left,
+            on_delta=on_delta,
+            on_thinking=on_thinking,
         )
 
 
@@ -454,7 +464,9 @@ class LocalLlm:
             MemoryCredentialStore(), tmp_path / "logs", config=ConfigStore(tmp_path / "config")
         )
 
-    def call(self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None):
+    def call(
+        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+    ):
         from mailmgr.core.llm.config import DataClass
 
         detached = self.gateway.prepare(
