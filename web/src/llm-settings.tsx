@@ -224,10 +224,12 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     {tested && <div className="actions"><label>모델 이름 직접 시험<input value={manual} onChange={e => setManual(e.target.value)} placeholder={listingSupported ? '목록에 없는 모델 이름' : '모델 이름'} /></label><button disabled={pending || !manual.trim()} onClick={() => void testManual()}>모델 시험</button></div>}
     {target !== null && okModels.length > 0 && <div className="actions"><button disabled={pending} onClick={() => void saveModels()}>시험에 성공한 모델 {okModels.length}개를 목록에 저장</button></div>}
   </>
-  return <section id={onTested ? 'wizard-ollama' : undefined} className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
-    {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
-      <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
-    {target !== null && results}
+  // 마법사에서는 필수인 로컬 Ollama를 맨 위에 두고 나머지는 접는다(가져오기 초기화 설계 3절 "실사용 점검 뒤 고침").
+  const wizard = !!onTested
+  const [optionalOpen, setOptionalOpen] = useState(false)
+  const row = (item: Endpoint) => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong>{wizard && item.name === 'ollama' && ' (필수)'} · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
+      <div className="actions"><button disabled={pending} onClick={() => { setOptionalOpen(true); void edit(item) }} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>
+  const form = <>
     <h4>연결 추가 / 수정</h4>
     <label>이름<input value={name} onChange={e => { setName(e.target.value); clearResults() }} /></label>
     <label>방식<select value={kind} onChange={e => { setKind(e.target.value); clearResults(); if (e.target.value === 'gemini') setUrl('https://generativelanguage.googleapis.com/v1beta/openai') }}><option value="openai">OpenAI 호환</option><option value="anthropic">Claude 방식</option><option value="gemini">Gemini API</option><option value="codex_exec">Codex CLI</option><option value="claude_cli">Claude Code CLI</option></select></label>
@@ -240,6 +242,11 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     {activeTest && waitSeconds !== null && <p role="status">요청 한도 대기 {waitSeconds}초</p>}
     <p className="muted">연결 시험은 모델 없이 접속을 확인하고, 연결이 주는 모델을 하나씩 시험합니다. 모델이 {PICK_ABOVE}개보다 많으면 시험할 모델을 골라 시험합니다. 시험에 성공한 모델은 연결 저장이나 "목록에 저장"으로 모델 목록에 들어갑니다.</p>
     {target === null && results}
+  </>
+  return <section id={onTested ? 'wizard-ollama' : undefined} className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
+    {wizard ? <>{items.filter(item => item.name === 'ollama').map(row)}{target === 'ollama' && results}
+      <details open={optionalOpen} onToggle={e => setOptionalOpen(e.currentTarget.open)}><summary>사내·외부 연결 추가(선택)</summary>{items.filter(item => item.name !== 'ollama').map(row)}{target !== null && target !== 'ollama' && results}{form}</details></>
+      : <>{items.map(row)}{target !== null && results}{form}</>}
   </section>
 }
 

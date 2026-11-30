@@ -96,7 +96,7 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
     <p role="status">{from ? `${from}부터 가져옵니다` : '전체 기간을 가져옵니다'}
       {toImport !== null && ` · 가져올 메일 약 ${number(toImport)}통`}
       {estimate && ` · 검색 시작까지 ${duration(estimate.ready)} · 전체 처리 ${duration(estimate.total)}`}
-      {estimate && speeds && ` (${speeds.measured ? '이 PC에서 잰 속도' : '기준 속도로 계산한 대략값'}, AI 정리 제외)`}
+      {estimate && speeds && ` (${speeds.measured ? '이 PC에서 잰 속도' : '기준 속도로 넉넉히 잡은 값 · 실제로는 더 빠를 수 있음'}, AI 정리 제외)`}
       {!result && ' · 아래 확인을 누르면 가져올 메일 수와 예상 시간이 나옵니다'}</p>
     {!inWizard && hidden > 0 && <p className="hint">{changed ? '저장하면 ' : ''}이미 가져온 메일 중 {number(hidden)}통은 시작일 전(또는 날짜 없음)이라 검색·질문·메일함에서 숨{changed ? '깁니다' : '기고 있습니다'}. 지우지는 않습니다.</p>}
     {changed && <div className="actions"><button disabled={pending} onClick={() => void save(input || null)}>가져오기 시작일 저장</button></div>}

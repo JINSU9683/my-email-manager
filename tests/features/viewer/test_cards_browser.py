@@ -366,7 +366,9 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         store.writer.execute("DELETE FROM thread_card")
         page.reload()
         sync_api.expect(
-            page.get_by_text('아직 만든 스레드 카드가 없습니다(AI 정리 시간대나 "지금 AI 정리"로 만들어집니다)', exact=True)
+            page.get_by_text(
+                '아직 만든 스레드 카드가 없습니다(AI 정리 시간대나 "지금 AI 정리"로 만들어집니다)', exact=True
+            )
         ).to_be_visible()
         page.wait_for_load_state("networkidle")
         assert external == []

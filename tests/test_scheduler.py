@@ -174,3 +174,16 @@ def test_live_scheduler_uses_test_names_and_cleans_up(
     finally:
         assert all(item["ok"] for item in scheduler.unregister())
     assert not any(item["registered"] for item in scheduler.status())
+
+
+def test_status_tells_missing_task_from_query_failure(tmp_path: Path) -> None:
+    from mailmgr.app.build.scheduler import TaskScheduler
+
+    def fake(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # schtasks /Query: 작업이 없으면 종료 코드 1, 그 밖의 실패는 다른 코드.
+        code = 1 if args[args.index("/TN") + 1].endswith("hourly") else 5
+        return subprocess.CompletedProcess(args, code, "", "오류")
+
+    statuses = {item["kind"]: item for item in TaskScheduler(Settings(data_dir=tmp_path), run=fake).status()}
+    assert statuses["hourly"]["registered"] is False and statuses["hourly"]["detail"] == "미등록"
+    assert statuses["nightly"]["detail"] == "조회하지 못했습니다(코드 5)"

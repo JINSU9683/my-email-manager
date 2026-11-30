@@ -179,8 +179,11 @@ class TaskScheduler:
                     # /V CSV의 열 순서는 Windows 표시 언어와 무관하다. 헤더는 번역되므로 /NH를 쓴다.
                     row = rows[0]
                     item.update(registered=True, next_run=row[2], last_run=row[5], last_result=row[6])
+                elif output.returncode == 1:
+                    # schtasks는 작업이 없으면 1로 끝난다. 다른 코드는 조회 실패라 따로 알린다.
+                    item["detail"] = "미등록"
                 else:
-                    item["detail"] = "등록되지 않았거나 조회할 수 없습니다."
+                    item["detail"] = f"조회하지 못했습니다(코드 {output.returncode})"
             except (OSError, subprocess.SubprocessError, csv.Error):
                 item["detail"] = "작업 스케줄러를 조회하지 못했습니다."
             items.append(item)

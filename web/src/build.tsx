@@ -194,15 +194,17 @@ function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onCom
     <p className="hint">AI 정리(이미지·첨부 설명·메일 요약)는 AI 정리 시간대({windowText(slot)}) 안에 도는 실행(1시간 수집·야간 동기화·지금 동기화)이 이어서 합니다.{slot && !insideWindow(slot, new Date(2000, 0, 1, 2, 0)) && ' 야간 동기화(02:00)는 시간대 밖이라 AI 정리를 하지 않습니다.'}</p>
     {manage && <label>아침 알림 시각<input type="time" value={morning} disabled={pending} onChange={(e) => setMorning(e.target.value)} /></label>}
     <div className="table-scroll"><table className="list"><thead><tr><th>작업</th><th>등록 상태</th><th>다음 실행</th><th>마지막 실행</th><th>마지막 결과</th></tr></thead><tbody>{data?.items.map((task) => <tr key={task.kind}><td title={task.name}>{TASK_NAME[task.kind] ?? task.name}</td><td>{task.registered ? '등록됨' : task.detail ?? '미등록'}</td><td>{task.next_run || '—'}</td><td>{task.last_run || '—'}</td><td>{task.last_result ?? '—'}</td></tr>)}</tbody></table></div>
-    <div className="actions">{manage && <><button disabled={pending || !morning} onClick={() => void act('register')}>{registered ? '다시 등록' : '등록'}</button>{!onComplete && <button disabled={pending} onClick={() => void act('unregister')}>해제</button>}</>}<button disabled={pending} onClick={() => void refresh()}>작업 상태 새로고침</button>{onComplete && <><button disabled={pending} onClick={() => void onComplete()}>나중에</button>{registered && <button disabled={pending} onClick={() => void onComplete()}>구축 완료</button>}</>}</div>
+    <div className="actions">{manage && <><button disabled={pending || !morning} onClick={() => void act('register')}>{registered ? '다시 등록' : '등록'}</button>{!onComplete && <button disabled={pending} onClick={() => void act('unregister')}>해제</button>}</>}<button disabled={pending} onClick={() => void refresh()}>작업 상태 새로고침</button></div>
+    {onComplete && <><p className="hint">마치면 메일함으로 이동합니다.{!registered && ' 일정이 없으면 남은 메일은 가져오기 탭의 "지금 동기화"를 눌러야 처리됩니다. 일정은 나중에 설정 → 일반에서도 등록할 수 있습니다.'}</p><div className="actions"><button disabled={pending} onClick={() => void onComplete()}>{registered ? '마치고 메일함으로' : '일정 없이 마치기'}</button></div></>}
     {(message || error) && <p className="result-message" role="status">{message || error}</p>}
   </section>
 }
 
+const RECOMMENDED_MODEL = 'nlpai-lab/KURE-v3'
 export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: boolean; onReady: (model: string) => void }) {
   const { data, error } = useRemote<{ items: Candidate[] }>('/embedding/candidates')
   const { data: download } = useRemote<Download>('/embedding/download')
-  const [selected, setSelected] = useState('nlpai-lab/KURE-v3')
+  const [selected, setSelected] = useState(RECOMMENDED_MODEL)
   const [folder, setFolder] = useState('')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -227,9 +229,10 @@ export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: bool
   }
   const candidate = data?.items.find((item) => item.model === selected)
   return <section id={forRebuild ? undefined : 'wizard-model'} className="card setup-form">
+    <p>잘 모르겠으면 권장 모델을 그대로 두고 "선택한 모델 준비 / 내려받기"를 누르세요. 크기는 모델 규모(클수록 정확하지만 느림), 필요 VRAM은 그래픽카드 메모리, MTEB-ko v2는 한국어 검색 성능 점수(높을수록 좋음)입니다.</p>
     <p className="hint">첫 색인을 기록하면 모델이 고정되어 이후 변경할 수 없습니다. 변경할 때는 검색 색인을 처음부터 다시 만들어야 합니다. 모두 1024차원으로 저장합니다.</p>
     <div className="table-scroll"><table className="list"><thead><tr><th>선택</th><th>크기</th><th>필요 VRAM</th><th>MTEB-ko v2</th><th>라이선스</th></tr></thead><tbody>
-      {data?.items.map((item) => <tr key={item.model}><td><label><input type="radio" name={forRebuild ? 'rebuild-model' : 'setup-model'} checked={selected === item.model} disabled={!item.available || pending || progress?.state === 'downloading'} onChange={() => { setSelected(item.model); onReady('') }} />{item.name}</label>{!item.available && <small className="error"> VRAM 부족</small>}<div className="reason">{item.speed}</div></td><td>{item.size}</td><td>{item.vram_gb}GB</td><td>{item.score}</td><td>{item.license}</td></tr>)}
+      {data?.items.map((item) => <tr key={item.model}><td><label><input type="radio" name={forRebuild ? 'rebuild-model' : 'setup-model'} checked={selected === item.model} disabled={!item.available || pending || progress?.state === 'downloading'} onChange={() => { setSelected(item.model); onReady('') }} />{item.name}{item.model === RECOMMENDED_MODEL && ' (권장)'}</label>{!item.available && <small className="error"> VRAM 부족</small>}<div className="reason">{item.speed}</div></td><td>{item.size}</td><td>{item.vram_gb}GB</td><td>{item.score}</td><td>{item.license}</td></tr>)}
     </tbody></table></div>
     <div className="actions"><button disabled={pending || !candidate?.available || progress?.state === 'downloading'} onClick={() => void select(selected)}>선택한 모델 준비 / 내려받기</button></div>
     <label>로컬 모델 폴더<input value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="C:\models\KURE-v3" /></label>
@@ -358,15 +361,15 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     try { await request(url, body); await refresh() } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
+  const notStarted = initial && !!data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable))
   return <section id="build-progress" className="card"><h3>가져오기 및 검색 색인 진행</h3>
-    <div className="build-table-scroll"><table aria-label="가져오기 단계 진행" className="build-table"><thead><tr><th>단계</th><th>상태</th><th>이번 빌드 처리 수</th><th>누적 처리 수</th><th>마지막 실행 시각</th><th>오류</th></tr></thead>
+    {notStarted && <><p>최신 메일 200통부터 가져와 검색까지 준비하면 바로 쓸 수 있습니다. 나머지 메일은 같은 실행과 이후 정기 실행이 이어서 처리합니다.</p><div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>처음 가져오기 시작</button></div><details><summary>자세한 처리 순서</summary><p className="hint">모든 PST·Outlook 폴더에서 메일 날짜만 먼저 훑어 최신 메일 200통만 본문까지 가져오고, 검색까지 준비하면 바로 쓸 수 있습니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 그다음 같은 실행이 나머지 원본을 가져오고 처음 가져오기를 마칩니다. 나머지 메일의 처리는 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 합니다. AI 정리(이미지·첨부 설명·메일 요약)는 <WindowHint window={slot} />.</p></details></>}
+    {!notStarted && <><div className="build-table-scroll"><table aria-label="가져오기 단계 진행" className="build-table"><thead><tr><th>단계</th><th>상태</th><th>이번 빌드 처리 수</th><th>누적 처리 수</th><th>마지막 실행 시각</th><th>오류</th></tr></thead>
       <tbody>{data?.stages?.map(stage => { const waiting = stage.kind === 'interpretation.recent' && !['running', 'failed'].includes(stage.state) && (stage.deferred || !stage.last_at); return <tr key={stage.kind}><th scope="row">{STAGE[stage.kind] ?? stage.kind}</th><td>{stage.rate_wait_seconds != null ? `요청 한도 대기 ${stage.rate_wait_seconds}초` : waiting ? `AI 정리 시간대(${windowText(slot)}) 대기` : STAGE_STATE[stage.state] ?? '대기'}</td><td>{stage.processed.toLocaleString('ko-KR')}</td><td>{stage.cumulative.toLocaleString('ko-KR')}</td><td>{stage.last_at ? date(stage.last_at) : '아직 실행하지 않음'}</td><td>{stage.error ?? '—'}</td></tr> })}</tbody>
     </table></div>
-    <p className="hint">정규화와 PST 가져오기는 원본 메일만 셉니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p>
-    <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
+    <p className="hint">정규화와 PST 가져오기는 원본 메일만 셉니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p></>}
+    {!notStarted && <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>}
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
-    {initial && <p>모든 PST·Outlook 폴더에서 메일 날짜만 먼저 훑어 최신 메일 200통만 본문까지 가져오고, 검색까지 준비하면 바로 쓸 수 있습니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 그다음 같은 실행이 나머지 원본을 가져오고 처음 가져오기를 마칩니다. 나머지 메일의 처리는 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 합니다. AI 정리(이미지·첨부 설명·메일 요약)는 <WindowHint window={slot} />.</p>}
-    {initial && data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable)) && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>처음 가져오기 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
       {waveLine(build) && <p role="status">{waveLine(build)}</p>}
@@ -374,7 +377,7 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
       {build.pause_reason === 'gpu_busy' && <p className="hint" role="status">GPU 메모리 부족으로 일시정지했습니다. 다음 정기 실행이나 재개 버튼으로 같은 배치부터 이어 합니다.</p>}
       {build.pause_reason === 'user_active' && <p className="hint" role="status">사용 중 · 가져오기 일시중지. 마지막 사용 10분 뒤 자동 재개합니다.</p>}
       {!!build.office_pending && <p role="status">Office로 열 문서 {build.office_pending.toLocaleString('ko-KR')}개</p>}
-      {build.usable && <p role="status">바로 쓸 수 있음 · 메일 {build.searchable_mails ?? 0}통 검색 가능{!['done', 'cancelled'].includes(build.state) ? ` · 나머지 처리는 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '실패 · 재개 필요' : '배경에서 진행 중'}` : (build.remaining_mails ?? 0) > 0 ? ' · 남은 처리는 다음 정기 실행이 이어서 합니다' : ''}</p>}
+      {build.usable && <p role="status">바로 쓸 수 있음 · 메일 {build.searchable_mails ?? 0}통 검색 가능(인용에서 되살린 이전 메일 포함){!['done', 'cancelled'].includes(build.state) ? ` · 나머지 처리는 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '실패 · 재개 필요' : '배경에서 진행 중'}` : (build.remaining_mails ?? 0) > 0 ? ` · 남은 ${(build.remaining_mails ?? 0).toLocaleString('ko-KR')}통은 정기 실행${initial ? '(다음 단계에서 등록)' : ''}이나 가져오기 탭의 "지금 동기화"로 이어서 처리합니다` : ''}</p>}
       {build.steps.some((step) => step.kind === 'interpretation.recent' && step.result.deferred) && <p className="hint" role="status">이번 실행은 AI 정리를 미뤘습니다. <WindowHint window={slot} /></p>}
       {build.error && <p className="error">{build.error}</p>}
       {build.steps.filter(step => step.result.path).map(step => <p key={step.id} className="muted">{STAGE[step.kind] ?? step.kind} · {RUN_RESULT[step.result.path ?? ''] ?? step.result.path}{step.source_name && ` · ${step.source_name}`}</p>)}
@@ -393,8 +396,8 @@ type Condition = { label: string; done: boolean; target?: string }
 function NextChecklist({ items }: { items: Condition[] }) {
   const go = (target?: string) => { if (target) document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
   return <section id="wizard-next-conditions" className="card wizard-next" aria-label="다음으로 가려면"><h4>다음으로 가려면</h4>
-    {items.length === 0 ? <p>바로 다음으로 갈 수 있습니다(문제 항목이 있어도 됩니다).</p> : <ul className="wizard-conditions">{items.map((item) => <li key={item.label} className={item.done ? 'done' : 'todo'}>
-      <span aria-hidden="true">{item.done ? '✓' : '○'}</span> {item.done || !item.target ? item.label : <button type="button" className="link" onClick={() => go(item.target)}>{item.label}</button>}<span className="sr-only">{item.done ? ' (완료)' : ' (남음)'}</span></li>)}</ul>}
+    {items.length === 0 ? <p>바로 다음으로 갈 수 있습니다(문제 항목이 있어도 됩니다).</p> : items.every((item) => item.done) ? <p><span aria-hidden="true">✓</span> 조건을 모두 채웠습니다 · "다음"을 누르세요</p> : <ul className="wizard-conditions">{items.filter((item) => !item.done).map((item) => <li key={item.label} className="todo">
+      <span aria-hidden="true">○</span> {item.target ? <button type="button" className="link" onClick={() => go(item.target)}>{item.label}</button> : item.label}<span className="sr-only"> (남음)</span></li>)}</ul>}
   </section>
 }
 
@@ -413,9 +416,9 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
   const nextAllowed = step === 1 || step === 2 && (!!ready || setup.model_locked) || step === 3 && tested || step === 4 && hasSources || step === 5 && done
   const conditions: Record<number, Condition[]> = {
     1: [],
-    2: [{ label: '임베딩 모델 준비 · 모델을 고르고 "선택한 모델 준비 / 내려받기"(또는 로컬 폴더 사용)', done: !!ready || setup.model_locked, target: 'wizard-model' }],
-    3: [{ label: `로컬 Ollama 연결 시험 성공 · 필요한 모델 ${REQUIRED_OLLAMA_MODELS.join(', ')}(이 모델이 성공하면 나머지 시험 중에도 다음으로 갈 수 있습니다) · 사내·외부 연결과 단계 모델은 선택 사항`, done: tested, target: 'wizard-ollama' }],
-    4: [{ label: 'PST 하나 이상 추가 또는 Outlook 폴더 하나 이상 등록 · 시작일은 선택 사항', done: hasSources, target: 'wizard-pst' }],
+    2: [{ label: '임베딩 모델 준비("선택한 모델 준비 / 내려받기" 또는 로컬 폴더 사용)', done: !!ready || setup.model_locked, target: 'wizard-model' }],
+    3: [{ label: `ollama "연결 시험"에서 ${REQUIRED_OLLAMA_MODELS.join(', ')} 성공(나머지는 선택 사항)`, done: tested, target: 'wizard-ollama' }],
+    4: [{ label: 'PST 또는 Outlook 폴더 하나 이상 등록(시작일은 선택 사항)', done: hasSources, target: 'wizard-pst' }],
     5: [{ label: '처음 가져오기 시작', done: started, target: 'build-progress' }, { label: '첫 배치 검색 준비', done, target: 'build-progress' }],
   }
   const finish = async () => {
@@ -429,7 +432,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
     {step === 5 && <BuildProgress initial onDone={loaded} onStarted={began} />}
     {step === 5 && started && !done && <details className="card"><summary>정기 실행 먼저 등록</summary><p className="hint">처음 가져오기가 끝나기 전에 등록해도 됩니다. 정기 실행은 진행 중인 가져오기와 겹치지 않게 차례를 기다립니다.</p><SchedulePanel manage /></details>}
     {step === 6 && <SchedulePanel manage onComplete={finish} />}
-    {message && <p className="error">{message}</p>}{step < 6 && <NextChecklist items={conditions[step] ?? []} />}<div className="actions wizard-actions">{step > 1 && step <= 5 && !started && <button onClick={() => setStep(step - 1)}>이전</button>}{step < 6 && <button disabled={!nextAllowed} aria-describedby="wizard-next-conditions" onClick={() => setStep(step + 1)}>다음</button>}</div>
+    {message && <p className="error">{message}</p>}{step < 6 && <div className="wizard-footer"><NextChecklist items={conditions[step] ?? []} /><div className="actions wizard-actions">{step > 1 && !started && <button onClick={() => setStep(step - 1)}>이전</button>}<button disabled={!nextAllowed} aria-describedby="wizard-next-conditions" onClick={() => setStep(step + 1)}>다음</button></div></div>}
   </>
 }
 
