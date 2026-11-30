@@ -192,3 +192,27 @@ APP_MIGRATIONS.append(
         "thread_id INTEGER PRIMARY KEY REFERENCES thread(id) ON DELETE CASCADE);",
     )
 )
+
+# 가져오기 초기화 뒤 사용자 입력을 같은 메일(Message-ID·search_key)에 다시 잇는다(가져오기 초기화 설계).
+APP_MIGRATIONS.append(
+    Migration(
+        "app",
+        9,
+        """
+CREATE TABLE reset_mail_key (
+    old_mail_id INTEGER PRIMARY KEY,
+    message_id TEXT,
+    search_key TEXT,
+    new_mail_id INTEGER
+);
+CREATE TABLE reset_carry (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('override', 'decision_mail', 'favorite')),
+    old_mail_id INTEGER NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    applied_at TEXT
+);
+CREATE INDEX reset_carry_open ON reset_carry(applied_at, old_mail_id);
+""",
+    )
+)
