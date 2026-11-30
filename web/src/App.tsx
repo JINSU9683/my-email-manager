@@ -6,6 +6,7 @@ import { MailViewer } from './viewer.tsx'
 import { SearchView } from './search.tsx'
 import { RulesView } from './rules.tsx'
 import { MailboxView } from './mailbox.tsx'
+import { ErrorBoundary } from './error-boundary.tsx'
 import { HealthBadge } from './health.tsx'
 import { QuoteFailuresView } from './quote-failures.tsx'
 
@@ -53,6 +54,8 @@ function HomeApp() {
       request<Setup>('/setup').then(setSetup).catch(() => { setSetup(previous); setError(true) })
     }
   }
+  // 구축 전에 마친 뒤에만 쓰는 탭 주소로 들어오면 마법사로 가는 길을 함께 보인다(재점검 새 01).
+  const needsSetup = (what: string) => <p className="muted">초기 구축을 마치면 {what}. <button type="button" onClick={() => choose('초기 구축')}>초기 구축으로 가기</button></p>
   const openCardMail = (mid: number) => {
     rememberCards()
     window.history.pushState(null, '', `${window.location.pathname}${otherSearch.current}#mail/${mid}`)
@@ -89,15 +92,17 @@ function HomeApp() {
         <HealthBadge onNavigate={(target) => { choose(target === 'config-errors' ? '설정' : '초기 구축'); window.setTimeout(() => document.getElementById(target ?? 'build-progress')?.scrollIntoView({ behavior: 'smooth' }), 0) }} />
       </header>
       <main className={tab === '메일함' || tab === '스레드 카드' ? 'mailbox-main' : tab === '질문' ? 'qa-main' : undefined}>
+        <ErrorBoundary key={tab}>
         {error && <p className="error" role="alert">초기 구축 상태를 읽지 못했습니다. 서버 연결을 확인하고 새로고침하세요.</p>}
         <h2>{tab === '초기 구축' && setup?.completed ? '가져오기' : tab}</h2>
-        {tab === '질문' ? setup?.completed ? <Suspense fallback={<p>질문 화면을 읽고 있습니다.</p>}><AskView /></Suspense> : <p className="muted">초기 구축을 마치면 질문할 수 있습니다.</p> : tab === '메일함' ? setup?.completed ? <MailboxView /> : <p className="muted">초기 구축을 마치면 메일함을 볼 수 있습니다.</p> : tab === '검색' ? setup?.completed ? <SearchView /> : <p className="muted">초기 구축을 마치면 검색할 수 있습니다.</p> : tab === '판단함' ? (
+        {tab === '질문' ? setup?.completed ? <Suspense fallback={<p>질문 화면을 읽고 있습니다.</p>}><AskView /></Suspense> : needsSetup('질문할 수 있습니다') : tab === '메일함' ? setup?.completed ? <MailboxView /> : needsSetup('메일함을 볼 수 있습니다') : tab === '검색' ? setup?.completed ? <SearchView /> : needsSetup('검색할 수 있습니다') : tab === '판단함' ? (
           <DecisionsView onShowExcluded={() => choose('제외함')} />
         ) : tab === '스레드 카드' ? (
-          setup?.completed ? <Suspense fallback={<p>스레드 카드 화면을 읽고 있습니다.</p>}><CardsView onOpenMail={openCardMail} /></Suspense> : <p className="muted">초기 구축을 마치면 스레드 카드를 볼 수 있습니다.</p>
+          setup?.completed ? <Suspense fallback={<p>스레드 카드 화면을 읽고 있습니다.</p>}><CardsView onOpenMail={openCardMail} /></Suspense> : needsSetup('스레드 카드를 볼 수 있습니다')
         ) : tab === '제외함' ? (
           <ExcludedView />
-        ) : tab === '등재 규칙' ? <RulesView /> : tab === '파싱 실패' ? setup?.completed ? <QuoteFailuresView /> : <p className="muted">초기 구축을 마치면 파싱 실패를 볼 수 있습니다.</p> : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
+        ) : tab === '등재 규칙' ? <RulesView /> : tab === '파싱 실패' ? setup?.completed ? <QuoteFailuresView /> : needsSetup('파싱 실패를 볼 수 있습니다') : tab === '설정' ? <SettingsView /> : setup ? setup.completed ? <SourcesView /> : <SetupWizard setup={setup} onCompleted={loadSetup} /> : <p className="muted">초기 구축 상태를 확인하고 있습니다.</p>}
+        </ErrorBoundary>
       </main>
     </div>
   )

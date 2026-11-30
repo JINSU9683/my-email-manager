@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import threading
 import time
@@ -155,6 +156,45 @@ def test_wizard_layout_puts_required_action_first(tmp_path: Path) -> None:
             sync_api.expect(page.get_by_role("button", name="일정 없이 마치기", exact=True)).to_be_visible()
             sync_api.expect(page.get_by_text("마치면 메일함으로 이동합니다", exact=False)).to_be_visible()
             page.screenshot(path=".pytest_cache/wizard-step6.png", full_page=True)
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+
+
+def test_tab_before_setup_offers_wizard_and_render_error_is_recoverable(tmp_path: Path) -> None:
+    """재점검 새 01: 구축 전 탭은 마법사로 가는 버튼을, 그리다 난 오류는 빈 화면 대신 복구 안내를 보인다."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    data = tmp_path / "data"
+    open_store(data).close()
+    server, thread, port = _serve(data)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{port}/#mail")
+            page.get_by_role("button", name="초기 구축으로 가기", exact=True).click()
+            page.get_by_role("heading", name="1. 환경 점검", exact=True).wait_for(timeout=5000)
+
+            store = open_store(data)
+            try:
+                set_setting(store, "setup.completed_at", "2026-11-30T00:00:00+00:00")
+            finally:
+                store.close()
+            # 메일함 응답이 깨져 화면이 그리다 오류를 낸다.
+            broken = re.compile(r".*/api/mailbox\?.*")
+            page.route(
+                broken, lambda route: route.fulfill(json={"items": [None], "next_cursor": None, "total": 1})
+            )
+            page.goto(f"http://127.0.0.1:{port}/#mail")
+            page.reload()  # 주소의 #만 바뀌면 다시 읽지 않는다.
+            sync_api.expect(page.get_by_text("화면을 그리지 못했습니다", exact=False)).to_be_visible(
+                timeout=5000
+            )
+            sync_api.expect(page.get_by_role("button", name="다시 읽기", exact=True)).to_be_visible()
+            page.unroute(broken)
+            page.get_by_role("button", name="처음 화면으로", exact=True).click()
+            sync_api.expect(page.get_by_text("화면을 그리지 못했습니다", exact=False)).to_have_count(0)
             browser.close()
     finally:
         server.should_exit = True

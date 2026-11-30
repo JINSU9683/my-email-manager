@@ -47,7 +47,10 @@ function nowText(build: Build) {
   if (now) {
     const source = now.source_name ? `(${now.source_name})` : ''
     const total = now.total != null ? ` / ${now.total.toLocaleString('ko-KR')}` : ''
-    parts.push(`지금 ${STAGE[now.kind] ?? now.kind}${source} ${now.done.toLocaleString('ko-KR')}${total}`)
+    // 첫 배치 단계의 수는 메일이 아니라 PST 안 항목을 훑은 수다(재점검 새 03).
+    parts.push(now.kind === 'ingestion.first_batch'
+      ? `지금 메일 날짜 훑기·첫 배치 가져오기${source}(PST 항목 ${now.done.toLocaleString('ko-KR')}${total})`
+      : `지금 ${STAGE[now.kind] ?? now.kind}${source} ${now.done.toLocaleString('ko-KR')}${total}`)
     if (now.eta_seconds != null) parts.push(`이 단계 ${duration(now.eta_seconds)}`)
   }
   if (build.ready_eta_seconds != null) parts.push(`검색 시작까지 ${duration(build.ready_eta_seconds)}`)
@@ -377,7 +380,8 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
       {build.pause_reason === 'gpu_busy' && <p className="hint" role="status">GPU 메모리 부족으로 일시정지했습니다. 다음 정기 실행이나 재개 버튼으로 같은 배치부터 이어 합니다.</p>}
       {build.pause_reason === 'user_active' && <p className="hint" role="status">사용 중 · 가져오기 일시중지. 마지막 사용 10분 뒤 자동 재개합니다.</p>}
       {!!build.office_pending && <p role="status">Office로 열 문서 {build.office_pending.toLocaleString('ko-KR')}개</p>}
-      {build.usable && <p role="status">바로 쓸 수 있음 · 메일 {build.searchable_mails ?? 0}통 검색 가능(인용에서 되살린 이전 메일 포함){!['done', 'cancelled'].includes(build.state) ? ` · 나머지 처리는 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '실패 · 재개 필요' : '배경에서 진행 중'}` : (build.remaining_mails ?? 0) > 0 ? ` · 남은 ${(build.remaining_mails ?? 0).toLocaleString('ko-KR')}통은 정기 실행${initial ? '(다음 단계에서 등록)' : ''}이나 가져오기 탭의 "지금 동기화"로 이어서 처리합니다` : ''}</p>}
+      {build.usable && <p role="status">바로 쓸 수 있음 · 메일 {build.searchable_mails ?? 0}통 검색 가능(인용에서 되살린 이전 메일 포함){!['done', 'cancelled'].includes(build.state) ? ` · 나머지 처리는 ${build.state === 'paused' ? '일시정지' : build.state === 'failed' ? '실패 · 재개 필요' : '배경에서 진행 중'}` : (build.remaining_mails ?? 0) > 0 ? ` · 아직 처리하지 않은 메일 ${(build.remaining_mails ?? 0).toLocaleString('ko-KR')}통(되살린 이전 메일 포함)은 정기 실행${initial ? '(다음 단계에서 등록)' : ''}이나 가져오기 탭의 "지금 동기화"로 이어서 처리합니다` : ''}</p>}
+      {build.usable && initial && <p className="hint">가져올 곳 확인의 수는 PST 안 원본 메일 수입니다. 검색 가능·아직 처리하지 않은 수에는 인용 속에서 되살린 이전 메일도 들어가 합이 맞지 않을 수 있습니다.</p>}
       {build.steps.some((step) => step.kind === 'interpretation.recent' && step.result.deferred) && <p className="hint" role="status">이번 실행은 AI 정리를 미뤘습니다. <WindowHint window={slot} /></p>}
       {build.error && <p className="error">{build.error}</p>}
       {build.steps.filter(step => step.result.path).map(step => <p key={step.id} className="muted">{STAGE[step.kind] ?? step.kind} · {RUN_RESULT[step.result.path ?? ''] ?? step.result.path}{step.source_name && ` · ${step.source_name}`}</p>)}
@@ -395,8 +399,10 @@ type Condition = { label: string; done: boolean; target?: string }
 // 마법사 "다음"이 켜지려면 무엇이 남았는지(가져오기 초기화 설계 3절). 남은 조건을 누르면 그 칸으로 간다.
 function NextChecklist({ items }: { items: Condition[] }) {
   const go = (target?: string) => { if (target) document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+  // 조건을 다 채웠으면 한 줄로 줄여 띠가 내용을 덜 가리게 한다(재점검 새 02).
+  if (items.every((item) => item.done)) return <section id="wizard-next-conditions" className="card wizard-next" aria-label="다음으로 가려면"><p>{items.length === 0 ? '바로 다음으로 갈 수 있습니다(문제 항목이 있어도 됩니다).' : <><span aria-hidden="true">✓</span> 조건을 모두 채웠습니다 · "다음"을 누르세요</>}</p></section>
   return <section id="wizard-next-conditions" className="card wizard-next" aria-label="다음으로 가려면"><h4>다음으로 가려면</h4>
-    {items.length === 0 ? <p>바로 다음으로 갈 수 있습니다(문제 항목이 있어도 됩니다).</p> : items.every((item) => item.done) ? <p><span aria-hidden="true">✓</span> 조건을 모두 채웠습니다 · "다음"을 누르세요</p> : <ul className="wizard-conditions">{items.filter((item) => !item.done).map((item) => <li key={item.label} className="todo">
+    {<ul className="wizard-conditions">{items.filter((item) => !item.done).map((item) => <li key={item.label} className="todo">
       <span aria-hidden="true">○</span> {item.target ? <button type="button" className="link" onClick={() => go(item.target)}>{item.label}</button> : item.label}<span className="sr-only"> (남음)</span></li>)}</ul>}
   </section>
 }

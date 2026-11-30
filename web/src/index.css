@@ -74,6 +74,8 @@ input[type=radio], input[type=checkbox] { margin-right: 8px; }
 .wizard-footer { position: sticky; bottom: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 16px; padding: 10px 16px; background: #fff; border-top: 1px solid #e5e7eb; box-shadow: 0 -4px 12px rgb(0 0 0 / 6%); }
 .wizard-footer .wizard-next { flex: 1 1 320px; margin: 0; padding: 0; border: 0; box-shadow: none; background: none; }
 .wizard-footer .wizard-actions { margin: 0; }
+/* 조건 칸으로 스크롤할 때 아래 띠에 가리지 않게 한다. */
+html:has(.wizard-footer) { scroll-padding-bottom: 160px; }
 .wizard-next h4 { margin: 0 0 4px; font-size: 0.9rem; }
 .wizard-next p { margin: 0; }
 .wizard-conditions { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }

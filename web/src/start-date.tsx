@@ -94,7 +94,7 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
     <div className="actions" role="group" aria-label="바로가기">{SHORTCUTS.map(([label, months]) => <button key={label} disabled={pending || !data} onClick={() => choose(monthsAgo(months))}>{label}</button>)}<button disabled={pending || !data} onClick={() => choose(null)}>전체</button></div>
     <label>시작일<input type="date" value={value} max={today} disabled={pending || !data} onChange={(e) => choose(e.target.value || null)} /></label>
     <p role="status">{from ? `${from}부터 가져옵니다` : '전체 기간을 가져옵니다'}
-      {toImport !== null && ` · 가져올 메일 약 ${number(toImport)}통`}
+      {toImport !== null && ` · 가져올 원본 메일 약 ${number(toImport)}통`}
       {estimate && ` · 검색 시작까지 ${duration(estimate.ready)} · 전체 처리 ${duration(estimate.total)}`}
       {estimate && speeds && ` (${speeds.measured ? '이 PC에서 잰 속도' : '기준 속도로 넉넉히 잡은 값 · 실제로는 더 빠를 수 있음'}, AI 정리 제외)`}
       {!result && ' · 아래 확인을 누르면 가져올 메일 수와 예상 시간이 나옵니다'}</p>
