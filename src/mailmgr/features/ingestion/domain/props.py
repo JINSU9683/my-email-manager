@@ -7,6 +7,7 @@ MAPI 속성은 (속성 ID, 자료형, 원래 바이트)로 그대로 보관한�
 from __future__ import annotations
 
 import base64
+import codecs
 import gzip
 import json
 import struct
@@ -82,16 +83,66 @@ def codec_for_charset(name: str | None, default: str = "utf-8") -> str:
     return _CHARSET_ALIASES.get(name.strip().lower(), name.strip().lower())
 
 
+# Windows 코드 페이지 번호 → Python 코덱. `cp{번호}` 이름이 Python에 없는 번호만 적는다.
+# 없는 이름을 그대로 쓰면 LookupError로 메일 한 통이 통째로 실패한다(사내 PC 메일, 2026-11-30).
+# 1200·1201(UTF-16)은 PT_STRING8 바이트의 코드 페이지일 수 없어 모르는 번호로 둔다.
+_CODEPAGE_CODECS = {
+    949: "cp949",
+    20949: "cp949",
+    51949: "cp949",
+    50225: "iso2022_kr",
+    65001: "utf-8",
+    65000: "utf-7",
+    20127: "ascii",
+    20932: "euc_jp",
+    51932: "euc_jp",
+    50220: "iso2022_jp",
+    50221: "iso2022_jp",
+    50222: "iso2022_jp",
+    20936: "gb2312",
+    51936: "gb2312",
+    52936: "hz",
+    54936: "gb18030",
+    10000: "mac_roman",
+    **{28590 + n: f"iso8859_{n}" for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 15)},
+}
+
+
+def _known_codec(cp: int | None) -> str | None:
+    if not cp:
+        return None
+    name = _CODEPAGE_CODECS.get(cp, f"cp{cp}")
+    try:
+        codecs.lookup(name)
+    except LookupError:
+        return None
+    return name
+
+
 def codec_for_codepage(cp: int | None, default: str = "cp949") -> str:
-    if cp is None:
-        return default
-    if cp in (949, 51949):
-        return "cp949"
-    if cp == 65001:
-        return "utf-8"
-    if cp == 20127:
-        return "ascii"
-    return f"cp{cp}"
+    """코드 페이지의 코덱. 번호가 없거나 Python이 모르는 번호면 기본값."""
+    return _known_codec(cp) or default
+
+
+def decode_string8(data: bytes, codec: str | None) -> str:
+    """PT_STRING8 바이트를 코드 페이지 코덱 → UTF-8 → CP949 순으로 엄격하게 읽는다.
+
+    코드 페이지 표시가 실제 바이트와 다른 메일이 있어 첫 후보만 믿지 않는다. 코드 페이지를 모르면
+    UTF-8부터 본다(UTF-8 바이트는 CP949로 엄격 해석이 우연히 통과할 수 있지만 반대는 거의 없다).
+    모두 실패하면 첫 후보로 읽고 못 읽은 바이트만 대체 문자로 바꾼다.
+    """
+    candidates = list(dict.fromkeys(c for c in (codec, "utf-8", "cp949") if c))
+    for candidate in candidates:
+        try:
+            return data.decode(candidate)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    for candidate in candidates:
+        try:
+            return data.decode(candidate, errors="replace")
+        except LookupError:
+            continue
+    return data.decode("utf-8", errors="replace")
 
 
 @dataclass(frozen=True)
@@ -135,8 +186,9 @@ class MessageBag:
         return _time(self.props, tag)
 
     @property
-    def string8_codec(self) -> str:
-        return codec_for_codepage(_int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID))
+    def string8_codec(self) -> str | None:
+        """PT_STRING8의 첫 디코딩 후보. 코드 페이지가 없거나 모르는 번호면 None(UTF-8 → CP949 순으로 시도)."""
+        return _known_codec(_int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID))
 
     def recipient_list(self) -> list[tuple[str, str | None, str | None]]:
         """(종류 to·cc·bcc, 이름, 주소). 주소는 SMTP 주소를 우선한다."""
@@ -168,7 +220,7 @@ class MessageBag:
         return _bag_from_json(json.loads(gzip.decompress(data)))
 
 
-def attachment_text(att: AttachmentBag, tag: int, codec: str = "cp949") -> str | None:
+def attachment_text(att: AttachmentBag, tag: int, codec: str | None = None) -> str | None:
     return _text(att.props, tag, codec)
 
 
@@ -181,14 +233,14 @@ def _raw(props: dict[int, Prop], tag: int) -> bytes | None:
     return p.data if p is not None and p.data else None
 
 
-def _text(props: dict[int, Prop], tag: int, string8_codec: str) -> str | None:
+def _text(props: dict[int, Prop], tag: int, string8_codec: str | None) -> str | None:
     p = props.get(tag)
     if p is None or not p.data:
         return None
     if p.ptype == PT_UNICODE:
         value = p.data.decode("utf-16-le", errors="replace")
     elif p.ptype == PT_STRING8:
-        value = p.data.decode(string8_codec, errors="replace")
+        value = decode_string8(p.data, string8_codec)
     else:
         return None
     return value.rstrip("\x00") or None

@@ -112,6 +112,8 @@ _EN_DATE_FORMATS = (
     "%a, %d %b %Y %H:%M",
     "%d %B %Y %H:%M",
     "%A, %d %B %Y %H:%M",
+    "%d %B %Y %H:%M:%S",
+    "%A, %d %B %Y %H:%M:%S",
 )
 
 
