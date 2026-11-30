@@ -94,7 +94,23 @@ function insideWindow(window: InterpretationWindow, now = new Date()) {
 const windowText = (window: InterpretationWindow | null) => window ? `${window.start}~${window.end}` : '설정한 시간대'
 // 해석이 왜 아직인지와 바꾸는 곳을 함께 알린다(2026-11-26 e2e: "대기 · 아직 실행하지 않음"만 보였다).
 function WindowHint({ window }: { window: InterpretationWindow | null }) {
-  return <>해석 시간대({windowText(window)})에 진행합니다 · 설정 → 일반 → 해석 시간대에서 바꿀 수 있습니다</>
+  return <>해석 시간대({windowText(window)})에 진행합니다 · 설정 → 일반 → 해석 시간대에서 바꿀 수 있습니다 · "지금 AI 정리"로 바로 시작할 수 있습니다</>
+}
+
+// 시간대와 상관없이 남은 메일을 모두 AI 정리한다(가져오기 초기화 설계 2절 "지금 AI 정리").
+async function startAiNow() {
+  const result = await request<{ id: number | null }>('/runs/sync', { ai_now: true })
+  return result.id ? `AI 정리를 시작했습니다(#${result.id}). 시간대와 상관없이 남은 메일을 모두 정리합니다. 진행은 가져오기 탭에서 볼 수 있습니다.` : '진행 중인 실행이 이어서 AI 정리합니다.'
+}
+
+function AiNowButton({ remaining, onMessage }: { remaining: number; onMessage: (message: string) => void }) {
+  const [pending, setPending] = useState(false)
+  const run = async () => {
+    setPending(true)
+    try { onMessage(await startAiNow()) } catch (e) { onMessage(String(e)) }
+    finally { setPending(false) }
+  }
+  return <button disabled={pending || remaining <= 0} title={remaining <= 0 ? 'AI 정리할 메일이 없습니다' : undefined} onClick={() => void run()}>지금 AI 정리</button>
 }
 
 function InterpretationWindowPanel() {
@@ -103,23 +119,14 @@ function InterpretationWindowPanel() {
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
   const value = input ?? data ?? { start: '02:00', end: '07:00' }
-  const [startNow, setStartNow] = useState(false)
+  const { data: backlog } = useRemote<{ interpretation: InterpretationBacklog }>('/sources')
   const save = async () => {
-    setPending(true); setMessage(''); setStartNow(false)
+    setPending(true); setMessage('')
     try {
       await request('/settings/interpretation-window', value)
       await refresh(); setInput(null)
-      // 저장만으로는 해석이 시작되지 않는다. 지금이 시간대 안이면 바로 시작할 수 있게 한다(2026-11-26 e2e).
-      const inside = insideWindow(value)
-      setStartNow(inside)
-      setMessage(inside ? '해석 시간대를 저장했습니다. 지금이 시간대 안이라 바로 해석을 시작할 수 있습니다.' : '해석 시간대를 저장했습니다.')
+      setMessage(insideWindow(value) ? '해석 시간대를 저장했습니다. 지금이 시간대 안이라 다음 실행부터 해석합니다.' : '해석 시간대를 저장했습니다.')
     } catch (e) { setMessage(String(e)) }
-    finally { setPending(false) }
-  }
-  const run = async () => {
-    setPending(true)
-    try { const result = await request<{ id: number | null }>('/runs/sync', {}); setStartNow(false); setMessage(result.id ? `해석을 시작했습니다(지금 동기화 #${result.id}). 진행은 메일 원천 탭에서 볼 수 있습니다.` : '진행 중인 실행이 이어서 해석합니다.') }
-    catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
   return <section className="card setup-form"><h3>해석 시간대</h3>
@@ -127,7 +134,8 @@ function InterpretationWindowPanel() {
     <label>시작 시각<input type="time" required value={value.start} disabled={pending || !data} onChange={(e) => setInput({ ...value, start: e.target.value })} /></label>
     <label>끝 시각<input type="time" required value={value.end} disabled={pending || !data} onChange={(e) => setInput({ ...value, end: e.target.value })} /></label>
     {value.start === value.end && <p className="error">시작과 끝 시각은 달라야 합니다.</p>}
-    <div className="actions"><button disabled={pending || !data || !value.start || !value.end || value.start === value.end} onClick={() => void save()}>해석 시간대 저장</button>{startNow && <button disabled={pending} onClick={() => void run()}>지금 해석 시작</button>}</div>
+    <div className="actions"><button disabled={pending || !data || !value.start || !value.end || value.start === value.end} onClick={() => void save()}>해석 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
+    <p className="hint">시간대 밖에도 "지금 AI 정리"로 남은 메일을 바로 정리할 수 있습니다.</p>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>
 }
@@ -286,7 +294,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
   })
   return <>
     {showBuilds && !!data?.office_pending && <p role="status">Office로 열 문서 {data.office_pending.toLocaleString('ko-KR')}개</p>}
-    {showBuilds && !!data?.interpretation?.remaining_mails && <p role="status">해석 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p>}
+    {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">해석 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
     {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. 해석은 해석 시간대 안에서 진행합니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일반에서 등록하고 확인합니다.</p></section></>}
     <section className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복으로 가져오지 않습니다.</p>{showBuilds && <StartDateNote />}
       <label>파일 경로(한 줄에 하나)<textarea value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="C:\mail\archive.pst" /></label>
