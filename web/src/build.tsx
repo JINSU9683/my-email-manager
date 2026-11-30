@@ -10,6 +10,7 @@ import { ProfileCard } from './profile.tsx'
 import { StartDateNote, StartDatePanel } from './start-date.tsx'
 import { duration } from './lib/duration.ts'
 import { ResetPanel } from './reset.tsx'
+import { REQUIRED_OLLAMA_MODELS } from './lib/ollama.ts'
 
 export type Setup = {
   completed: boolean; current_step: number; embedding_model: string | null
@@ -225,7 +226,7 @@ export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: bool
     finally { setPending(false) }
   }
   const candidate = data?.items.find((item) => item.model === selected)
-  return <section className="card setup-form">
+  return <section id={forRebuild ? undefined : 'wizard-model'} className="card setup-form">
     <p className="hint">첫 색인을 기록하면 모델이 고정되어 이후 변경할 수 없습니다. 변경할 때는 검색 색인을 처음부터 다시 만들어야 합니다. 모두 1024차원으로 저장합니다.</p>
     <div className="table-scroll"><table className="list"><thead><tr><th>선택</th><th>크기</th><th>필요 VRAM</th><th>MTEB-ko v2</th><th>라이선스</th></tr></thead><tbody>
       {data?.items.map((item) => <tr key={item.model}><td><label><input type="radio" name={forRebuild ? 'rebuild-model' : 'setup-model'} checked={selected === item.model} disabled={!item.available || pending || progress?.state === 'downloading'} onChange={() => { setSelected(item.model); onReady('') }} />{item.name}</label>{!item.available && <small className="error"> VRAM 부족</small>}<div className="reason">{item.speed}</div></td><td>{item.size}</td><td>{item.vram_gb}GB</td><td>{item.score}</td><td>{item.license}</td></tr>)}
@@ -296,7 +297,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
     {showBuilds && !!data?.office_pending && <p role="status">Office로 열 문서 {data.office_pending.toLocaleString('ko-KR')}개</p>}
     {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">해석 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
     {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. 해석은 해석 시간대 안에서 진행합니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일반에서 등록하고 확인합니다.</p></section></>}
-    <section className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복으로 가져오지 않습니다.</p>{showBuilds && <StartDateNote />}
+    <section id="wizard-pst" className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복으로 가져오지 않습니다.</p>{showBuilds && <StartDateNote />}
       <label>파일 경로(한 줄에 하나)<textarea value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="C:\mail\archive.pst" /></label>
       <div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ paths: string[] }>('/sources/pst/browse', {}); setPaths(result.paths.join('\n')) })}>찾아보기…</button><button disabled={pending || !paths.trim()} onClick={() => void add(paths.split(/\r?\n/).map((p) => p.trim().replace(/^"|"$/g, '')).filter(Boolean))}>PST 추가</button><button disabled={pending} onClick={() => void refresh()}>목록 새로고침</button></div>
       {pending && <p aria-live="polite">처리 중… 파일 열기 창이 열렸다면 파일을 고르거나 취소하세요.</p>}
@@ -304,7 +305,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
     </section>
     {!!data?.items.length && <>{data.items.some((source) => source.kind === 'pst' && source.status !== 'unregistered') && <p className="muted">Outlook 대체 원천은 Outlook 규칙으로 메일함을 복사해 두는 PST만 선택하세요. Outlook 동기화에 실패했을 때 이 PST를 읽습니다.</p>}
     <div className="table-scroll"><table className="list"><thead><tr><th>원천</th><th>경로 / 감시 폴더</th><th>상태</th><th>메일 수</th><th>마지막 읽은 시각</th><th>관리</th></tr></thead><tbody>{data?.items.map((source) => <tr key={source.id}><td>{source.display_name}<div className="reason">{source.kind === 'pst' ? 'PST' : 'Outlook'}</div>{source.kind === 'pst' && source.status !== 'unregistered' && <label><input type="checkbox" checked={source.fallback} disabled={pending} onChange={(e) => { const enabled = e.target.checked; void act(async () => { await request(`/sources/${source.id}/fallback`, { enabled }) }) }} />Outlook 대체 원천</label>}</td><td className="path">{source.path ?? `${source.folder_count}개 폴더`}</td><td>{STATE[source.status]}</td><td>{source.mail_count}통</td><td>{date(source.last_scan_at)}</td><td><div className="actions">{source.status === 'pending_locked' && source.path && <button disabled={pending} onClick={() => void add([source.path!])}>지금 다시 시도</button>}{source.status !== 'unregistered' && <button disabled={pending} onClick={() => void act(async () => { await request(`/sources/${source.id}/unregister`, {}); setMessage('등록을 해제했습니다. 메일과 검색 색인은 유지됩니다.') })}>등록 해제</button>}</div></td></tr>)}</tbody></table></div></>}
-    <section className="card setup-form"><h3>Outlook 감시 폴더</h3><p className="muted">불러오기를 누르면 Outlook을 필요할 때 자동 실행합니다. 폴더 이름·경로·메일 수만 읽습니다.</p><div className="actions"><button disabled={pending} onClick={() => void loadFolders()}>Outlook 폴더 불러오기</button></div>
+    <section id="wizard-outlook" className="card setup-form"><h3>Outlook 감시 폴더</h3><p className="muted">불러오기를 누르면 Outlook을 필요할 때 자동 실행합니다. 폴더 이름·경로·메일 수만 읽습니다.</p><div className="actions"><button disabled={pending} onClick={() => void loadFolders()}>Outlook 폴더 불러오기</button></div>
       {tree.map((folder) => <label key={`${folder.store_id}:${folder.entry_id}`} style={{ paddingLeft: `${folder.depth * 20}px` }}><input type="checkbox" checked={checked.includes(folder.entry_id)} disabled={!folder.selectable || pending} onChange={(e) => setChecked(e.target.checked ? [...checked, folder.entry_id] : checked.filter((id) => id !== folder.entry_id))} />{folder.name} · {folder.count}통 <small className="muted">{folder.path}</small>{folder.pst && folder.depth === 0 && <small className="hint"> · PST 파일(Outlook에 연결됨) · 메일이 많으면 처음 가져오기가 오래 걸립니다</small>}</label>)}
       {tree.length > 0 && <p className="muted" role="status">선택한 폴더 {checked.length}개 · 메일 {tree.filter((f) => checked.includes(f.entry_id)).reduce((sum, f) => sum + f.count, 0)}통</p>}
       {tree.length > 0 && <div className="actions"><button disabled={pending || !checked.length} onClick={() => void act(async () => { await request('/sources/outlook', { folders: tree.filter((f) => checked.includes(f.entry_id)) }); setMessage('감시 폴더를 등록했습니다.') })}>선택한 폴더 등록</button></div>}
@@ -387,6 +388,16 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
   </section>
 }
 
+type Condition = { label: string; done: boolean; target?: string }
+// 마법사 "다음"이 켜지려면 무엇이 남았는지(가져오기 초기화 설계 3절). 남은 조건을 누르면 그 칸으로 간다.
+function NextChecklist({ items }: { items: Condition[] }) {
+  const go = (target?: string) => { if (target) document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+  return <section id="wizard-next-conditions" className="card wizard-next" aria-label="다음으로 가려면"><h4>다음으로 가려면</h4>
+    {items.length === 0 ? <p>바로 다음으로 갈 수 있습니다(문제 항목이 있어도 됩니다).</p> : <ul className="wizard-conditions">{items.map((item) => <li key={item.label} className={item.done ? 'done' : 'todo'}>
+      <span aria-hidden="true">{item.done ? '✓' : '○'}</span> {item.done || !item.target ? item.label : <button type="button" className="link" onClick={() => go(item.target)}>{item.label}</button>}<span className="sr-only">{item.done ? ' (완료)' : ' (남음)'}</span></li>)}</ul>}
+  </section>
+}
+
 const STEPS = ['환경 점검', '임베딩 모델', 'LLM 연결', '메일 원천', '처음 가져오기', '일정 등록']
 export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted: () => Promise<void> }) {
   const [step, setStep] = useState(setup.current_step)
@@ -400,6 +411,13 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
   const loaded = useCallback(() => setDone(true), [])
   const began = useCallback(() => setStarted(true), [])
   const nextAllowed = step === 1 || step === 2 && (!!ready || setup.model_locked) || step === 3 && tested || step === 4 && hasSources || step === 5 && done
+  const conditions: Record<number, Condition[]> = {
+    1: [],
+    2: [{ label: '임베딩 모델 준비 · 모델을 고르고 "선택한 모델 준비 / 내려받기"(또는 로컬 폴더 사용)', done: !!ready || setup.model_locked, target: 'wizard-model' }],
+    3: [{ label: `로컬 Ollama 연결 시험 성공 · 필요한 모델 ${REQUIRED_OLLAMA_MODELS.join(', ')}(이 모델이 성공하면 나머지 시험 중에도 다음으로 갈 수 있습니다) · 사내·외부 연결과 단계 모델은 선택 사항`, done: tested, target: 'wizard-ollama' }],
+    4: [{ label: 'PST 하나 이상 추가 또는 Outlook 폴더 하나 이상 등록 · 시작일은 선택 사항', done: hasSources, target: 'wizard-pst' }],
+    5: [{ label: '처음 가져오기 시작', done: started, target: 'build-progress' }, { label: '첫 배치 검색 준비', done, target: 'build-progress' }],
+  }
   const finish = async () => {
     try { await request('/setup/complete', {}); await onCompleted() } catch (e) { setMessage(String(e)) }
   }
@@ -411,7 +429,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
     {step === 5 && <BuildProgress initial onDone={loaded} onStarted={began} />}
     {step === 5 && started && !done && <details className="card"><summary>정기 실행 먼저 등록</summary><p className="hint">처음 가져오기가 끝나기 전에 등록해도 됩니다. 정기 실행은 진행 중인 가져오기와 겹치지 않게 차례를 기다립니다.</p><SchedulePanel manage /></details>}
     {step === 6 && <SchedulePanel manage onComplete={finish} />}
-    {message && <p className="error">{message}</p>}<div className="actions wizard-actions">{step > 1 && step <= 5 && !started && <button onClick={() => setStep(step - 1)}>이전</button>}{step < 6 && <button disabled={!nextAllowed} onClick={() => setStep(step + 1)}>다음</button>}</div>
+    {message && <p className="error">{message}</p>}{step < 6 && <NextChecklist items={conditions[step] ?? []} />}<div className="actions wizard-actions">{step > 1 && step <= 5 && !started && <button onClick={() => setStep(step - 1)}>이전</button>}{step < 6 && <button disabled={!nextAllowed} aria-describedby="wizard-next-conditions" onClick={() => setStep(step + 1)}>다음</button>}</div>
   </>
 }
 

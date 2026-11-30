@@ -70,6 +70,11 @@ input[type=radio], input[type=checkbox] { margin-right: 8px; }
 .wizard-steps li { padding: 6px 12px; border-radius: 8px; }
 .wizard-steps .active { color: #3b6fe0; background: #e8efff; font-weight: 600; }
 .wizard-actions { margin: 24px 0; justify-content: flex-end; }
+.wizard-next h4 { margin: 0 0 8px; }
+.wizard-conditions { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.wizard-conditions li.done { color: #6b7280; }
+.wizard-conditions li.todo { color: #1f2937; font-weight: 600; }
+.wizard-conditions button.link { background: none; border: 0; padding: 0; color: #3b6fe0; text-decoration: underline; cursor: pointer; font: inherit; text-align: left; }
 .env-item { padding: 8px 0; border-bottom: 1px solid #eef0f4; }
 .env-item p { margin: 4px 0; }
 .endpoint { padding: 12px 0; border-bottom: 1px solid #eef0f4; overflow-wrap: anywhere; }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from './http.ts'
+import { REQUIRED_OLLAMA_MODELS } from './lib/ollama.ts'
 
 export type Endpoint = { name: string; kind: string; base_url: string; rpm: number | null; has_key: boolean; test_supported: boolean }
 type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; thinking_budget: number | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
@@ -82,7 +83,6 @@ type TestRow = { model: string; state: 'waiting' | 'testing' | 'ok' | 'fail' | '
 // 연결이 주는 모델이 이보다 많으면 바로 시험하지 않고 고르게 한다(사내 프록시는 30개).
 const PICK_ABOVE = 5
 // 서버 env.py REQUIRED_MODELS와 같다. 초기 구축 마법사가 먼저 시험한다.
-const REQUIRED_OLLAMA_MODELS = ['gemma4:e4b', 'qwen3-vl:8b-instruct']
 const ROW_STATE: Record<TestRow['state'], string> = { waiting: '대기', testing: '시험 중…', ok: '성공', fail: '실패', stopped: '중지함', skipped: '시험 안 함' }
 
 // 연결 시험: 모델 없이 접속을 확인해 모델 목록을 받고, 모델마다 시험한 뒤 성공한 모델을 저장한다.
@@ -224,8 +224,7 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
     {tested && <div className="actions"><label>모델 이름 직접 시험<input value={manual} onChange={e => setManual(e.target.value)} placeholder={listingSupported ? '목록에 없는 모델 이름' : '모델 이름'} /></label><button disabled={pending || !manual.trim()} onClick={() => void testManual()}>모델 시험</button></div>}
     {target !== null && okModels.length > 0 && <div className="actions"><button disabled={pending} onClick={() => void saveModels()}>시험에 성공한 모델 {okModels.length}개를 목록에 저장</button></div>}
   </>
-  return <section className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
-    {onTested && <p>저장된 로컬 Ollama 연결 시험에 성공해야 다음 단계로 갈 수 있습니다. 필요한 모델: {REQUIRED_OLLAMA_MODELS.join(", ")} (이 모델들을 먼저 시험하고, 성공하면 나머지 시험 중에도 다음 단계로 갈 수 있습니다)</p>}
+  return <section id={onTested ? 'wizard-ollama' : undefined} className="card setup-form" aria-label="LLM 연결"><h3>연결</h3>
     {items.map(item => <div className="endpoint" key={item.name}><div><strong>{item.name}</strong> · {item.kind === 'codex_exec' ? 'Codex CLI' : item.kind === 'claude_cli' ? 'Claude Code CLI' : item.kind === 'gemini' ? 'Gemini API' : item.kind === 'anthropic' ? 'Claude 방식' : 'OpenAI 호환'} · {item.base_url} · {item.rpm == null ? '요청 한도 없음' : `분당 ${item.rpm}회`}</div>
       <div className="actions"><button disabled={pending} onClick={() => void edit(item)} aria-label={`${item.name} 수정`}>수정</button><button disabled={pending} onClick={() => void discover(item)} aria-label={`${item.name} 연결 시험`}>연결 시험</button>{item.name !== 'ollama' && <button disabled={pending} onClick={() => void remove(item)} aria-label={`${item.name} 삭제`}>삭제</button>}</div></div>)}
     {target !== null && results}
