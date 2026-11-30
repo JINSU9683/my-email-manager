@@ -9,6 +9,7 @@ import { AgentSettings } from './agent-settings.tsx'
 import { ProfileCard } from './profile.tsx'
 import { StartDateNote, StartDatePanel } from './start-date.tsx'
 import { duration } from './lib/duration.ts'
+import { ResetPanel } from './reset.tsx'
 
 export type Setup = {
   completed: boolean; current_step: number; embedding_model: string | null
@@ -430,7 +431,7 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><StartDatePanel /><InterpretationWindowPanel /><SchedulePanel manage /><MailboxSettings /><OfficeSettings /><details className="card"><summary>고급</summary><InterpretationParallelPanel /><GpuSettings /><SearchQuality /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</>
+  return <><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트'].map(item => <button role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><StartDatePanel /><InterpretationWindowPanel /><SchedulePanel manage /><MailboxSettings /><OfficeSettings /><details className="card"><summary>고급</summary><InterpretationParallelPanel /><GpuSettings /><SearchQuality /><ResetPanel /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</>
 }
 
 function GpuSettings() {
