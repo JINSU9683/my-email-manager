@@ -87,7 +87,7 @@ def test_mailbox_layout_keys_url_empty_and_security(env: tuple, tmp_path: Path) 
         date_box = first_row.locator("time").bounding_box()
         assert subject_box["x"] + subject_box["width"] <= date_box["x"]
         assert first_row.locator("time").inner_text().count("-") == 2
-        sync_api.expect(page.get_by_text("해석 대기", exact=True)).to_have_count(0)
+        sync_api.expect(page.get_by_text("AI 정리 대기", exact=True)).to_have_count(0)
         listing.focus()
         listing.press("ArrowDown")
         sync_api.expect(page.get_by_role("link", name="따로 열기", exact=True)).to_have_attribute(
@@ -148,7 +148,7 @@ def test_mailbox_layout_keys_url_empty_and_security(env: tuple, tmp_path: Path) 
         # 해시만 바꾸는 이동은 같은 문서다. 설정을 API로 바꾼 뒤 다시 읽도록 새로 고친다.
         page.reload()
         sync_api.expect(listing.get_by_role("option")).to_have_count(2)
-        sync_api.expect(page.get_by_text("해석 대기", exact=True)).to_have_count(2)
+        sync_api.expect(page.get_by_text("AI 정리 대기", exact=True)).to_have_count(2)
         # 빈 메일함은 API 응답만 대체하고 화면을 검증한다.
         page.route(
             "**/api/mailbox?*",
@@ -163,7 +163,7 @@ def test_mailbox_layout_keys_url_empty_and_security(env: tuple, tmp_path: Path) 
         )
         page.goto(origin + "/#mail")
         sync_api.expect(page.get_by_text("아직 등재된 메일이 없습니다", exact=False)).to_be_visible()
-        sync_api.expect(page.get_by_role("link", name="진행 상황 보기(메일 원천)")).to_be_visible()
+        sync_api.expect(page.get_by_role("link", name="진행 상황 보기(가져오기)")).to_be_visible()
         browser.close()
 
 

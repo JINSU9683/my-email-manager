@@ -71,7 +71,7 @@ def test_diagnostics_and_escaped_html(env: tuple, tmp_path: Path) -> None:
         row.click()
         sync_api.expect(panel.get_by_role("heading", name="제목 비교")).to_be_visible()
         sync_api.expect(panel.get_by_role("region", name="인용을 담은 메일")).to_contain_text("받은 편지함")
-        sync_api.expect(panel.get_by_text("원본 재해석 제목", exact=True)).to_be_visible()
+        sync_api.expect(panel.get_by_text("원본 다시 읽은 제목", exact=True)).to_be_visible()
         sync_api.expect(panel.locator("pre").first).to_contain_text("이어진 제목")
         page.set_viewport_size({"width": 600, "height": 900})
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

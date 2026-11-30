@@ -57,7 +57,7 @@ def test_wizard_reloads_step_when_returning_to_tab(tmp_path: Path) -> None:
 
             page.get_by_role("button", name="설정", exact=True).click()
             page.get_by_role("button", name="초기 구축", exact=True).click()
-            page.get_by_role("heading", name="4. 메일 원천", exact=True).wait_for(timeout=5000)
+            page.get_by_role("heading", name="4. 가져올 곳", exact=True).wait_for(timeout=5000)
             browser.close()
     finally:
         server.should_exit = True
