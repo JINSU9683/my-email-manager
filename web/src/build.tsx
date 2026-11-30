@@ -8,6 +8,7 @@ import { QaStageModels, StageGroupModels } from './qa-stage-models.tsx'
 import { AgentSettings } from './agent-settings.tsx'
 import { ProfileCard } from './profile.tsx'
 import { StartDateNote, StartDatePanel } from './start-date.tsx'
+import { duration } from './lib/duration.ts'
 
 export type Setup = {
   completed: boolean; current_step: number; embedding_model: string | null
@@ -19,7 +20,9 @@ type Source = { id: number; kind: string; display_name: string; path: string | n
 type Folder = { entry_id: string; store_id: string; path: string; name: string; count: number; depth: number; default: boolean; selectable: boolean; pst?: boolean }
 
 type Step = { id: number; kind: string; wave?: number; source_name: string | null; state: string | null; progress_done: number | null; progress_total: number | null; failures: number; result: { path?: string; deferred?: boolean; remaining_mails?: number; processed_mails?: number; elapsed_seconds?: number } }
-type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; cancelling?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[] }
+type Build = { id: number; kind: string; state: string; error: string | null; pause_reason?: string | null; gpu_waiting?: { required_gb: number; available_gb: number; started_at: string } | null; pausing?: boolean; cancelling?: boolean; usable?: boolean; searchable_mails?: number; remaining_mails?: number; office_pending?: number; stage_totals?: Record<string, number>; waves?: { current: number; total: number; remaining: number; size: number; period: { from: string; to: string } | null } | null; steps: Step[]
+  phase?: 'first_batch' | 'capture' | 'wave' | 'rest' | null; ready_eta_seconds?: number | null
+  now?: { kind: string; done: number; total: number | null; source_name: string | null; eta_seconds: number | null } | null }
 type Failure = { id: number; step_id: number; label: string; error: string; attempts: number }
 type StageProgress = { kind: string; state: string; processed: number; cumulative: number; last_at: string | null; error: string | null; rate_wait_seconds?: number | null; deferred?: boolean }
 const STATE: Record<string, string> = { queued: '대기', running: '진행 중', paused: '일시정지', done: '완료', cancelled: '취소됨', failed: '실패', active: '등록됨', unregistered: '등록 해제됨', pending_locked: 'Outlook이 사용 중이라 대기', added: '새로 추가됨', exists: '이미 등록됨', error: '추가 실패' }
@@ -33,6 +36,31 @@ STAGE['interpretation.recent'] = '최근 메일부터 해석'
 STAGE['interpretation.thread_cards'] = '스레드 카드'
 STAGE['attachments.office'] = 'Office 보안 문서 텍스트 추출'
 STAGE['attachments.lineage'] = '문서 계보'
+STAGE['ingestion.first_batch'] = '첫 배치 가져오기'
+
+// 배치 상태 줄 뒤에 붙는 지금 단계·남은 시간(초기 구축 설계 "지금 단계와 남은 시간").
+function nowText(build: Build) {
+  const parts: string[] = []
+  const now = build.now
+  if (now) {
+    const source = now.source_name ? `(${now.source_name})` : ''
+    const total = now.total != null ? ` / ${now.total.toLocaleString('ko-KR')}` : ''
+    parts.push(`지금 ${STAGE[now.kind] ?? now.kind}${source} ${now.done.toLocaleString('ko-KR')}${total}`)
+    if (now.eta_seconds != null) parts.push(`이 단계 ${duration(now.eta_seconds)}`)
+  }
+  if (build.ready_eta_seconds != null) parts.push(`검색 시작까지 ${duration(build.ready_eta_seconds)}`)
+  return parts.length ? ` · ${parts.join(' · ')}` : ''
+}
+
+function waveLine(build: Build) {
+  const waves = build.waves
+  if (!waves) return null
+  if (['done', 'cancelled'].includes(build.state)) return waves.total > 1 ? `배치 ${waves.total.toLocaleString('ko-KR')}개 처리` : null
+  if (build.phase === 'first_batch') return `최신 메일 ${waves.size.toLocaleString('ko-KR')}통 고르는 중${nowText(build)}`
+  if (build.phase === 'capture') return `원본 가져오는 중${nowText(build)}`
+  if (build.phase === 'rest') return `첫 배치 완료 · 나머지 원본 가져오는 중${nowText(build)}`
+  return `배치 ${waves.current.toLocaleString('ko-KR')} / ${waves.total.toLocaleString('ko-KR')} 처리 중${waves.period ? ` · ${waves.period.from} ~ ${waves.period.to} 메일` : ''}${nowText(build)}`
+}
 
 function useRemote<T>(url: string) {
   const [data, setData] = useState<T | null>(null)
@@ -327,13 +355,11 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     <p className="hint">정규화와 PST 가져오기는 원본 메일만 셉니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p>
     <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
-    {initial && <p>원본을 모두 가져온 뒤 최신 메일 200통을 먼저 검색까지 준비하고 처음 가져오기를 마칩니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 나머지 메일은 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 처리합니다. 이미지·첨부·메일 해석은 <WindowHint window={slot} />.</p>}
+    {initial && <p>모든 PST·Outlook 폴더에서 메일 날짜만 먼저 훑어 최신 메일 200통만 본문까지 가져오고, 검색까지 준비하면 바로 쓸 수 있습니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 그다음 같은 실행이 나머지 원본을 가져오고 처음 가져오기를 마칩니다. 나머지 메일의 처리는 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 합니다. 이미지·첨부·메일 해석은 <WindowHint window={slot} />.</p>}
     {initial && data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable)) && <div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>처음 가져오기 시작</button></div>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
     {data?.items.filter((build, index) => expanded(build, index)).map((build) => <div key={build.id} className="build-item"><h4>#{build.id} {BUILD_KIND[build.kind]} · {STATE[build.state]}</h4>
-      {build.waves && (['done', 'cancelled'].includes(build.state)
-        ? build.waves.total > 1 && <p role="status">배치 {build.waves.total.toLocaleString('ko-KR')}개 처리</p>
-        : <p role="status">배치 {build.waves.current.toLocaleString('ko-KR')} / {build.waves.total.toLocaleString('ko-KR')} 처리 중{build.waves.period && ` · ${build.waves.period.from} ~ ${build.waves.period.to} 메일`}</p>)}
+      {waveLine(build) && <p role="status">{waveLine(build)}</p>}
       {build.gpu_waiting && <p role="status">GPU 메모리 대기(필요 {build.gpu_waiting.required_gb.toFixed(1)} GB · 사용 가능 {build.gpu_waiting.available_gb.toFixed(1)} GB)</p>}
       {build.pause_reason === 'gpu_busy' && <p className="hint" role="status">GPU 메모리 부족으로 일시정지했습니다. 다음 정기 실행이나 재개 버튼으로 같은 배치부터 이어 합니다.</p>}
       {build.pause_reason === 'user_active' && <p className="hint" role="status">사용 중 · 가져오기 일시중지. 마지막 사용 10분 뒤 자동 재개합니다.</p>}

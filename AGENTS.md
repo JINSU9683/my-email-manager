@@ -34,7 +34,7 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 - Python은 프로젝트 루트 `.venv`를 사용하며 전역 설치를 피한다.
 - 다른 스택은 프로젝트 로컬 격리 환경을 사용한다.
 - 설치: `uv sync`(Python 3.12, `uv.lock` 해시 고정), `cd web && npm ci`(`package-lock.json` 고정)
-- 실행: `uv run mailmgr serve [--config-dir 폴더]` → http://127.0.0.1:8765 (빌드한 화면 포함)
+- 실행: `uv run mailmgr serve [--config-dir 폴더]` → http://127.0.0.1:8765 (빌드한 화면 포함). 서버를 다시 켤 때는 `serve.cmd [같은 인수]`(같은 저장소의 떠 있는 서버를 끈 뒤 실행, 끄지 않으면 `uv`가 os error 32로 실패)
 - 정기 실행: `uv run mailmgr run hourly|nightly|sync [--data-dir 폴더]` (서버가 떠 있으면 요청만 하고 끝난다)
 - 답변 평가: `uv run mailmgr qa eval [--data-dir 폴더] [--qa-file 문항.json] [--followups 이어묻기.json] [--today 2026-09-04T09:00:00+09:00] [--at base|final] [--sample N --seed 1] [--repeat 3] [--judge local|external] [--report 보고서.jsonl --resume] [--rejudge 보고서.jsonl] [--endpoints "nvidia:9"]` (문항 파일은 여러 번 줄 수 있고, 생략하면 검색 평가 세트를 쓴다. 요약·정리 문항은 늘 외부 채점. `--today`를 생략하면 문항 파일 옆 `manifest.json`의 `reference_now`를 쓴다. `--at`은 시점 짝 문항의 정답 쪽. `--rejudge`에도 `--endpoints`를 함께 줄 수 있다)
 - 검색 평가: `uv run mailmgr search eval [--data-dir 폴더] [--qa-file 문항.json] [--json 결과.json]`

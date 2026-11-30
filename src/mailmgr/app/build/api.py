@@ -21,13 +21,14 @@ from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
 from mailmgr.app.build.estimate import speeds, stored_days
+from mailmgr.app.build.eta import LiveRate, ready_seconds, wave_shares
 from mailmgr.app.build.models import ModelDownloads, cached_model, candidates, validate_model
 from mailmgr.app.build.runs import log_run
 from mailmgr.app.build.scan import SCAN_KEY, ScanRunner
 from mailmgr.app.build.scheduler import TaskScheduler
 from mailmgr.app.build.sources import add_outlook, add_psts, outlook_folders
 from mailmgr.app.build.waves import pending_pipeline_count
-from mailmgr.app.build.worker import PIPELINE, WAVE_SIZES, BuildWorker, enqueue
+from mailmgr.app.build.worker import PIPELINE, WAVE_PIPELINE, WAVE_SIZES, BuildWorker, enqueue
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
@@ -51,6 +52,9 @@ from mailmgr.core.llm.config import delete_endpoint, list_endpoints, list_stages
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.attachments.adapters.office_com import installed as office_installed
 from mailmgr.features.attachments.office import OFFICE_SETTING
+from mailmgr.features.ingestion.com_job import COM_CAPTURE
+from mailmgr.features.ingestion.first_batch import FIRST_BATCH
+from mailmgr.features.ingestion.pst_job import PST_CAPTURE
 from mailmgr.features.ingestion.sources import unregister_source
 from mailmgr.features.interpretation.domain.window import InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT
@@ -361,6 +365,29 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
     totals: dict[str, int] = {}
     for step in steps:
         totals[step["kind"]] = totals.get(step["kind"], 0) + int(step["progress_done"] or 0)
+    usable = row["kind"] in {"initial", "pst_add"} and (bool(options.get("usable")) or row["state"] == "done")
+    current = (
+        next((s for s in steps if s["state"] != "done" and s["result"].get("path") != "locked"), None)
+        if row["state"] not in {"done", "cancelled"}
+        else None
+    )
+    phase = _phase(options, current)
+    now, fraction_left = _now(row["state"], current)
+    ready = None
+    if row["kind"] == "initial" and not usable and now is not None and phase in {"first_batch", "wave"}:
+        size = int(options.get("wave_size", WAVE_SIZES["initial"]))
+        mails = len(options.get("wave_mail_ids", {}).get(str(current["wave"] if current else 1), [])) or size
+        seconds = ready_seconds(
+            phase=str(phase),
+            wave_kinds=WAVE_PIPELINE,
+            current_kind=now["kind"],
+            current_eta=now["eta_seconds"],
+            current_fraction_left=fraction_left,
+            mails=mails,
+            seconds_per_mail=float(speeds(store.writer)["pipeline_seconds"]),
+            shares=wave_shares(store.writer, WAVE_PIPELINE),
+        )
+        ready = round(seconds) if seconds is not None else None
     return {
         "id": bid,
         "kind": row["kind"],
@@ -369,14 +396,56 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
         "pause_reason": row["pause_reason"],
         "created_at": row["created_at"],
         "steps": steps,
-        "usable": row["kind"] in {"initial", "pst_add"}
-        and (bool(options.get("usable")) or row["state"] == "done"),
+        "usable": usable,
         "searchable_mails": searchable,
         "remaining_mails": remaining,
         "stage_totals": totals,
         "office_pending": office_pending(store),
         "waves": _waves(store, row["kind"], row["state"], options, steps, remaining),
+        "phase": phase,
+        "now": now,
+        "ready_eta_seconds": ready,
     }
+
+
+# 진행률 조회 사이의 처리 수 표본(지금 단계의 실제 속도). 서버 프로세스 하나에 하나다.
+LIVE_RATE = LiveRate()
+
+
+def _phase(options: dict[str, Any], current: dict[str, Any] | None) -> str | None:
+    """배치 상태 줄의 구간: 첫 배치 고르기·원본 확보·물결·나머지 가져오기."""
+    if not options.get("wave_mode"):
+        return None
+    if current is not None and current["kind"] == FIRST_BATCH:
+        return "first_batch"
+    if current is not None and current["kind"] in {PST_CAPTURE, COM_CAPTURE}:
+        return "rest" if options.get("waves_done") else "capture"
+    return "wave"
+
+
+def _now(state: str, current: dict[str, Any] | None) -> tuple[dict[str, Any] | None, float | None]:
+    """지금 단계의 처리 수와 남은 시간(초). 실측 속도가 없으면 남은 시간은 None이다."""
+    if current is None:
+        return None, None
+    done = int(current["progress_done"] or 0)
+    total = current["progress_total"]
+    per_item = (
+        LIVE_RATE.observe(
+            int(current["job_id"]), done, running=state == "running" and current["state"] == "running"
+        )
+        if current["job_id"]
+        else None
+    )
+    eta = (int(total) - done) * per_item if per_item is not None and total and int(total) > done else None
+    fraction = (int(total) - done) / int(total) if total else None
+    info = {
+        "kind": current["kind"],
+        "done": done,
+        "total": total,
+        "source_name": current["source_name"],
+        "eta_seconds": round(eta) if eta is not None else None,
+    }
+    return info, fraction
 
 
 def stage_progress(

@@ -18,7 +18,7 @@ const STAGE: Record<string, string> = {
   'interpretation.thread_cards': '스레드 카드',
   'interpretation.signatures': '서명 정리', 'ingestion.okf_render': '메일 Markdown', 'search.index': '검색 색인',
   'ingestion.pst_capture': 'PST 가져오기', 'app.pending_pst': '대기 PST 읽기', 'app.outlook_sync': 'Outlook 동기화',
-  'ingestion.com_capture': 'Outlook 전체 읽기',
+  'ingestion.com_capture': 'Outlook 전체 읽기', 'ingestion.first_batch': '첫 배치 가져오기',
 }
 
 export function HealthBadge({ onNavigate }: { onNavigate: (target?: string) => void }) {

@@ -32,6 +32,7 @@ from mailmgr.core.jobs import GpuLease, JobHandler, JobRunner, JobState
 from mailmgr.core.store import Store, now_utc
 from mailmgr.features.ingestion.adapters.outlook_com import connect_outlook
 from mailmgr.features.ingestion.com_job import COM_CAPTURE, ComCaptureJob
+from mailmgr.features.ingestion.first_batch import FIRST_BATCH, FirstBatchJob
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob
 from mailmgr.features.search.service import clear_index
 
@@ -75,6 +76,7 @@ def default_handlers(
     cutoff = partial(load_cutoff, store.config)
     result[PST_CAPTURE] = PstCaptureJob(store.blobs, batch_size=1, cutoff=cutoff)
     result[COM_CAPTURE] = ComCaptureJob(store.blobs, open_mailbox, chunk=1, cutoff=cutoff)
+    result[FIRST_BATCH] = FirstBatchJob(store.blobs, open_mailbox, cutoff=cutoff)
     return result
 
 
@@ -161,20 +163,28 @@ def enqueue(
             options.update(wave_mode=True, wave_size=WAVE_SIZES[kind], wave_scope=2)
             steps.extend(_wave_steps(WAVE_SIZES[kind], 1))
         elif kind != "rebuild_index":
+            capture: list[tuple[str, dict[str, Any]]] = []
             for row in store.writer.execute(
                 "SELECT id, kind FROM source WHERE status != 'unregistered' ORDER BY id"
             ):
                 if source_ids is not None and row["id"] not in source_ids:
                     continue
                 if row["kind"] == "pst":
-                    steps.append((PST_CAPTURE, {"source_id": row["id"]}))
+                    capture.append((PST_CAPTURE, {"source_id": row["id"]}))
             for row in store.writer.execute(
                 "SELECT DISTINCT s.id FROM source s JOIN folder f ON f.source_id=s.id"
                 " WHERE s.kind='outlook' AND s.status='active' AND f.watched=1 ORDER BY s.id"
             ):
-                steps.append(
+                capture.append(
                     (COM_CAPTURE, {"source_id": row["id"], "mode": "full", "fetch_limit": 2147483647})
                 )
+            if kind == "initial" and capture:
+                # 원본 전체를 기다리지 않고 최신 첫 배치만 먼저 읽는다. 나머지 원본은 물결 뒤에 읽는다
+                # (초기 구축 설계 "초기 적재는 첫 배치 원본만 먼저 가져온다", 2026-11-30).
+                steps.append((FIRST_BATCH, {"size": WAVE_SIZES[kind]}))
+                options["rest_capture"] = [[name, arguments] for name, arguments in capture]
+            else:
+                steps.extend(capture)
             if kind in {"initial", "pst_add"}:
                 options.update(wave_mode=True, wave_size=WAVE_SIZES[kind], wave_scope=2)
                 if kind == "initial":
@@ -683,7 +693,8 @@ class BuildWorker:
             else:
                 options["waves_done"] = True
                 steps = (
-                    []
+                    # 처음 가져오기는 물결 뒤 나머지 원본만 읽는다(처리는 다음 정기 실행).
+                    [(str(name), dict(arguments)) for name, arguments in options.get("rest_capture", [])]
                     if row["kind"] == "hourly" or "max_waves" in options
                     else [
                         (name, {})

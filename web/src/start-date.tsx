@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { request } from './http.ts'
+import { duration } from './lib/duration.ts'
 
 // 가져오기 시작일(초기 구축 설계 "가져오기 시작일"): 모든 PST·Outlook에 같은 날짜 하나.
 type Days = Record<string, number>
@@ -7,7 +8,7 @@ type ScanSource = { id: number; kind: string; name: string; status: string; coun
 type ScanResult = { scanned_at: string; sources: ScanSource[]; days: Days; dateless: number }
 type StartDate = {
   date: string | null; scan: ScanResult | null; stored: { days: Days; dateless: number }
-  speeds: { capture_seconds: number; pipeline_seconds: number; measured: boolean }; first_batch: number
+  speeds: { capture_seconds: number; pipeline_seconds: number; scan_seconds: number; measured: boolean }; first_batch: number
 }
 type ScanStatus = { state: 'idle' | 'running' | 'done' | 'stopped' | 'failed'; done: number; total: number; error: string | null; result?: ScanResult | null }
 
@@ -24,13 +25,6 @@ function monthsAgo(months: number, today = new Date()) {
 const count = (days: Days, from: string | null, before = false) =>
   Object.entries(days).reduce((sum, [day, n]) => sum + ((from === null ? !before : before ? day < from : day >= from) ? n : 0), 0)
 const number = (n: number) => n.toLocaleString('ko-KR')
-function duration(seconds: number) {
-  if (seconds < 60) return '1분 미만'
-  const minutes = Math.round(seconds / 60)
-  if (minutes < 60) return `약 ${minutes}분`
-  const hours = Math.floor(minutes / 60), rest = minutes % 60
-  return `약 ${hours}시간${rest ? ` ${rest}분` : ''}`
-}
 
 export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
   const [data, setData] = useState<StartDate | null>(null)
@@ -84,8 +78,13 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
   const toImport = found === null ? null : Math.max(0, found - have)
   const hidden = from ? count(stored.days, from, true) + stored.dateless : 0
   const speeds = data?.speeds
+  const firstBatch = Math.min(toImport ?? 0, data?.first_batch ?? 200)
+  // 처음 가져오기는 날짜만 훑은 뒤 첫 배치만 본문까지 읽는다. 설정의 "지금 가져오기"는 원본을 먼저 모두 읽는다.
+  const scanned = result ? count(result.days, null) + result.dateless : 0
   const estimate = toImport !== null && speeds ? {
-    ready: toImport * speeds.capture_seconds + Math.min(toImport, data?.first_batch ?? 200) * speeds.pipeline_seconds,
+    ready: inWizard
+      ? scanned * speeds.scan_seconds + firstBatch * (speeds.capture_seconds + speeds.pipeline_seconds)
+      : toImport * speeds.capture_seconds + firstBatch * speeds.pipeline_seconds,
     total: toImport * (speeds.capture_seconds + speeds.pipeline_seconds),
   } : null
   const changed = !inWizard && input !== null && (input || null) !== saved

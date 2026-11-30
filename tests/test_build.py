@@ -512,6 +512,109 @@ def test_locked_pst_is_skipped_and_initial_build_continues(tmp_path: Path) -> No
     store.close()
 
 
+def test_initial_reads_first_batch_then_waves_then_rest(tmp_path: Path) -> None:
+    from mailmgr.app.build.api import build_status
+    from mailmgr.app.build.worker import PIPELINE, WAVE_PIPELINE, WAVE_SIZES, BuildWorker, enqueue
+    from mailmgr.features.ingestion.com_job import COM_CAPTURE
+    from mailmgr.features.ingestion.first_batch import FIRST_BATCH
+    from mailmgr.features.ingestion.pst_job import PST_CAPTURE
+
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO source (kind, path, display_name) VALUES ('pst','a.pst','A')")
+        conn.execute("INSERT INTO source (kind, store_record_key, display_name) VALUES ('outlook','S','나')")
+        outlook = conn.execute("SELECT id FROM source WHERE kind='outlook'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO folder (source_id, path, folder_key, watched) VALUES (?, 'in', 'E', 1)", (outlook,)
+        )
+    calls: list[tuple[str, dict[str, object]]] = []
+    phases: list[str] = []
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            calls.append((self.kind, dict(ctx.params)))
+            if self.kind in {PST_CAPTURE, COM_CAPTURE}:
+                phases.append(build_status(store, bid)["phase"])
+            return BatchResult(None, 1, True, 1)
+
+    kinds = [FIRST_BATCH, PST_CAPTURE, COM_CAPTURE, *PIPELINE]
+    bid = enqueue(store, "initial")
+    worker = BuildWorker(settings, factory=lambda *_: {kind: Handler(kind) for kind in kinds})  # type: ignore[arg-type]
+    while worker.run_next(store):
+        pass
+    # 원본 전체를 기다리지 않고 최신 첫 배치만 먼저 읽어 검색을 연 뒤, 나머지 원본을 읽는다(2026-11-30).
+    assert [kind for kind, _ in calls] == [FIRST_BATCH, *WAVE_PIPELINE, PST_CAPTURE, COM_CAPTURE]
+    assert calls[0][1] == {"size": WAVE_SIZES["initial"]}
+    assert calls[-1][1]["mode"] == "full"
+    assert phases == ["rest", "rest"]
+    status = build_status(store, bid)
+    assert status["state"] == "done" and status["usable"]
+    store.close()
+
+
+def test_status_line_reports_current_step_and_remaining_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mailmgr.app.build import api
+    from mailmgr.app.build.eta import LiveRate
+    from mailmgr.app.build.worker import PIPELINE, BuildWorker, enqueue
+    from mailmgr.features.ingestion.first_batch import FIRST_BATCH
+    from mailmgr.features.ingestion.pst_job import PST_CAPTURE
+
+    clock = [0.0]
+    monkeypatch.setattr(api, "LIVE_RATE", LiveRate(clock=lambda: clock[0]))
+    settings = Settings(data_dir=tmp_path)
+    store = open_store(tmp_path)
+    with store.batch() as conn:
+        conn.execute("INSERT INTO source (kind, path, display_name) VALUES ('pst','a.pst','A')")
+    seen: list[dict[str, object]] = []
+
+    class First:
+        kind = FIRST_BATCH
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            seen.append(api.build_status(store, bid))
+            clock[0] += 5.0
+            n = int(cursor or 0) + 10
+            return BatchResult(n, 10, n >= 40, remaining=40 - n)
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            if self.kind == "ingestion.normalize":
+                seen.append(api.build_status(store, bid))
+            return BatchResult(None, 1, True, 1)
+
+    handlers = {FIRST_BATCH: First(), PST_CAPTURE: Handler(PST_CAPTURE), **{k: Handler(k) for k in PIPELINE}}
+    bid = enqueue(store, "initial")
+    worker = BuildWorker(settings, factory=lambda *_: handlers)  # type: ignore[arg-type]
+    while worker.run_next(store):
+        pass
+    first, third, wave = seen[0], seen[2], seen[-1]
+    assert first["phase"] == "first_batch" and first["now"]["kind"] == FIRST_BATCH  # type: ignore[index]
+    assert first["now"]["eta_seconds"] is None  # type: ignore[index]  # 표본이 하나뿐이면 재지 않는다
+    # 10통에 5초 → 남은 20통은 약 10초. 검색 시작까지는 여기에 물결 하나(기준 속도 2초 × 200통)를 더한다.
+    assert third["now"] == {  # type: ignore[comparison-overlap]
+        "kind": FIRST_BATCH,
+        "done": 20,
+        "total": 40,
+        "source_name": None,
+        "eta_seconds": 10,
+    }
+    assert third["ready_eta_seconds"] == 10 + 400
+    assert wave["phase"] == "wave" and wave["now"]["kind"] == "ingestion.normalize"  # type: ignore[index]
+    assert isinstance(wave["ready_eta_seconds"], int)
+    done = api.build_status(store, bid)
+    assert done["now"] is None and done["ready_eta_seconds"] is None
+    store.close()
+
+
 def test_pause_request_is_visible_until_resume(tmp_path: Path) -> None:
     from mailmgr.app.build.worker import BuildWorker
 

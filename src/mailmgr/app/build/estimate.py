@@ -13,6 +13,8 @@ from typing import Any
 # 물결 123통 126~180초(등재 판정 사내 API). 로컬 모델 판정이면 더 느릴 수 있어 넉넉히 잡는다.
 CAPTURE_SECONDS = 0.02
 PIPELINE_SECONDS = 2.0
+# 처음 가져오기의 날짜 훑기(값싼 속성만 읽음). 재지 않는 기준값이다.
+SCAN_SECONDS = 0.002
 _SECONDS = "(julianday(j.finished_at)-julianday(j.started_at))*86400"
 
 
@@ -39,6 +41,7 @@ def speeds(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "capture_seconds": capture or CAPTURE_SECONDS,
         "pipeline_seconds": pipeline or PIPELINE_SECONDS,
+        "scan_seconds": SCAN_SECONDS,
         "measured": capture is not None and pipeline is not None,
     }
 

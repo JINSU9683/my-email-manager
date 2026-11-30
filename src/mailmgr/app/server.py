@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
 from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
@@ -10,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, BackgroundTasks, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -59,6 +61,11 @@ def _config_stamp(directory: Path) -> tuple[tuple[str, int, int], ...]:
 
 NO_CACHE = "no-cache"
 IMMUTABLE = "public, max-age=31536000, immutable"
+
+
+def _request_shutdown() -> None:
+    """uvicorn이 Ctrl+C와 같은 정상 종료(작업 스레드 멈춤·연결 닫기)를 하게 한다."""
+    signal.raise_signal(signal.SIGINT)
 
 
 class WebFiles(StaticFiles):
@@ -132,6 +139,7 @@ def create_app(settings: Settings) -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
+    app.state.request_shutdown = _request_shutdown
 
     api = APIRouter(prefix="/api")
 
@@ -180,6 +188,12 @@ def create_app(settings: Settings) -> FastAPI:
             "search_warmup": search_runtime.warmup_status(),
             "build": build,
         }
+
+    @api.post("/server/shutdown")
+    def shutdown(background: BackgroundTasks) -> dict[str, object]:
+        # serve.cmd가 다시 켜기 전에 부른다. 응답을 보낸 뒤 uvicorn 정상 종료(SIGINT)를 탄다.
+        background.add_task(app.state.request_shutdown)
+        return {"pid": os.getpid()}
 
     @api.get("/settings/config")
     def config_status() -> dict[str, object]:

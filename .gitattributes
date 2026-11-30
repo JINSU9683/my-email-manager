@@ -1,2 +1,5 @@
 # 기본 프롬프트는 내용 해시로 버전을 정하므로 PC와 관계없이 같은 바이트(LF)로 받는다.
 src/mailmgr/prompts/*.md text eol=lf
+# cmd.exe·Windows PowerShell 5.1이 읽는 실행 파일은 CRLF로 받는다(.ps1은 한글 때문에 BOM 있는 UTF-8).
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
