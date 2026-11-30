@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import json
 import os
@@ -305,10 +306,8 @@ def main(argv: list[str] | None = None) -> None:
         app = create_app(settings)
         server = uvicorn.Server(uvicorn.Config(app, host=BIND_HOST, port=settings.port, log_level="info"))
         app.state.server = server
-        try:
+        with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C: uvicorn.run처럼 조용히 끝낸다
             server.run()
-        except KeyboardInterrupt:  # Ctrl+C: uvicorn.run처럼 조용히 끝낸다
-            pass
         if getattr(app.state, "restart_requested", False):
             sys.exit(RESTART_EXIT)
 
