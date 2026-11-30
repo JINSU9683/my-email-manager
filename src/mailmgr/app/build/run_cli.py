@@ -11,6 +11,7 @@ from mailmgr.app.assembly import notify_decisions, open_store
 from mailmgr.app.build.runs import log_run
 from mailmgr.app.build.worker import BuildWorker, enqueue
 from mailmgr.app.config import Settings
+from mailmgr.app.reset import pending_reset
 from mailmgr.core.jobs import AlreadyRunningError, RunLock
 
 
@@ -50,6 +51,10 @@ def run_once(settings: Settings, kind: str) -> int:
     except RuntimeError:
         log_run(settings, kind, "rejected")
         return 1
+    if pending_reset(settings.data_dir):
+        # 초기화를 기다리는 옛 DB에 새 메일을 넣지 않는다. 서버를 켜면 바꾼 뒤 처음 가져오기가 돈다.
+        log_run(settings, kind, "reset_pending")
+        return 0
     try:
         with RunLock(settings.data_dir):
             store = open_store(settings.data_dir, settings.config_dir)

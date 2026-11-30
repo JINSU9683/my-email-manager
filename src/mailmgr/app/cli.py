@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import uvicorn
 
 from mailmgr.app.config import BIND_HOST, Settings
+from mailmgr.app.reset import RESTART_EXIT
 from mailmgr.app.server import create_app
 from mailmgr.core.llm import (
     CredentialStore,
@@ -300,7 +301,42 @@ def main(argv: list[str] | None = None) -> None:
                 config_dir=settings.config_dir,
                 dev=args.dev or settings.dev,
             )
-        uvicorn.run(create_app(settings), host=BIND_HOST, port=settings.port, log_level="info")
+        _apply_reset(settings)
+        app = create_app(settings)
+        server = uvicorn.Server(uvicorn.Config(app, host=BIND_HOST, port=settings.port, log_level="info"))
+        app.state.server = server
+        try:
+            server.run()
+        except KeyboardInterrupt:  # Ctrl+C: uvicorn.run처럼 조용히 끝낸다
+            pass
+        if getattr(app.state, "restart_requested", False):
+            sys.exit(RESTART_EXIT)
+
+
+def _apply_reset(settings: Settings) -> None:
+    """초기화 요청이 있으면 실행 잠금을 잡기 전에 새 데이터 폴더로 바꾼다(가져오기 초기화 설계 "흐름 3")."""
+    import json
+    from datetime import datetime
+
+    from mailmgr.app import reset
+    from mailmgr.app.reset_api import ERROR_FILE
+
+    try:
+        outcome = reset.apply_pending_reset(
+            settings.data_dir, settings.config_dir, stamp=datetime.now().strftime("%Y%m%d-%H%M%S")
+        )
+    except reset.ResetBlocked:
+        message = (
+            "가져온 메일을 초기화하지 못했습니다. 데이터 폴더의 파일을 연 프로그램을 닫고 서버를 다시 켜세요."
+        )
+        (settings.data_dir / ERROR_FILE).write_text(
+            json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "message": message}),
+            encoding="utf-8",
+        )
+        print(message, file=sys.stderr)
+        return
+    if outcome is not None:
+        print(f"가져온 메일을 초기화했습니다. 옛 데이터: {outcome.backup}", file=sys.stderr)
 
 
 def _search_eval(args: argparse.Namespace) -> int:

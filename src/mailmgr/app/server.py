@@ -21,7 +21,7 @@ from mailmgr import __version__
 from mailmgr.app.assembly import open_store, viewer_services
 from mailmgr.app.build.api import make_router as build_router
 from mailmgr.app.build.models import ModelDownloads
-from mailmgr.app.build.worker import BuildWorker
+from mailmgr.app.build.worker import BuildWorker, enqueue
 from mailmgr.app.cards import card_services
 from mailmgr.app.config import Settings
 from mailmgr.app.llm_api import make_router as llm_router
@@ -32,6 +32,7 @@ from mailmgr.app.qa import build_judge, build_runner
 from mailmgr.app.qa_api import make_router as qa_router
 from mailmgr.app.qa_eval_api import make_router as qa_eval_router
 from mailmgr.app.quote_failures_api import make_router as quote_failures_router
+from mailmgr.app.reset_api import reset_router
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
@@ -66,6 +67,15 @@ IMMUTABLE = "public, max-age=31536000, immutable"
 def _request_shutdown() -> None:
     """uvicorn이 Ctrl+C와 같은 정상 종료(작업 스레드 멈춤·연결 닫기)를 하게 한다."""
     signal.raise_signal(signal.SIGINT)
+
+
+def _start_after_reset(store: Store) -> None:
+    """초기화로 바꾼 새 데이터 폴더면 처음 가져오기를 한 번 넣는다(가져오기 초기화 설계 "흐름 3")."""
+    if store.writer.execute("SELECT 1 FROM setting WHERE key='reset.start_initial'").fetchone() is None:
+        return
+    enqueue(store, "initial")
+    with store.batch() as conn:
+        conn.execute("DELETE FROM setting WHERE key='reset.start_initial'")
 
 
 class WebFiles(StaticFiles):
@@ -114,6 +124,7 @@ def create_app(settings: Settings) -> FastAPI:
             clean_office_temp(settings.data_dir)
             holder["store"] = app.state.store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(holder["store"].close)
+            _start_after_reset(holder["store"])
             # 상태 확인은 이벤트 루프의 같은 스레드에서 짧은 읽기 연결을 계속 쓴다.
             app.state.health_reader = holder["store"].reader()
             cleanup.callback(app.state.health_reader.close)
@@ -139,7 +150,23 @@ def create_app(settings: Settings) -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
-    app.state.request_shutdown = _request_shutdown
+
+    def request_shutdown() -> None:
+        """CLI가 띄운 서버는 종료 표시로 끝낸다(SIGINT는 종료 코드가 Ctrl+C가 되어 cmd가 묻는다)."""
+        server = getattr(app.state, "server", None)
+        if server is not None:
+            server.should_exit = True
+        else:
+            _request_shutdown()
+
+    app.state.request_shutdown = request_shutdown
+
+    def request_restart() -> None:
+        """종료 코드 75로 끝내 serve.cmd가 다시 켜게 한다. CLI가 아니면(시험 등) 정상 종료만 한다."""
+        app.state.restart_requested = True
+        app.state.request_shutdown()
+
+    app.state.request_restart = request_restart
 
     api = APIRouter(prefix="/api")
 
@@ -211,6 +238,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(api)
     app.include_router(quote_failures_router(lambda: holder["store"]))
     app.include_router(triage_router(lambda: holder["store"]))
+    app.include_router(reset_router(lambda: holder["store"], settings, lambda: app.state.request_restart()))
     app.include_router(build_router(lambda: holder["store"], lambda: worker, downloads, settings))
     app.include_router(llm_router(lambda: holder["store"]))
     app.include_router(profile_router(lambda: holder["store"]))
