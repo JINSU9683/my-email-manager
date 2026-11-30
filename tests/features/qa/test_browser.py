@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -541,10 +542,19 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     s.release.set()
     s.expect(s.page.locator(".qa-answer strong")).to_have_text("납품 일정")
     s.expect(s.page.locator(".qa-answer")).not_to_contain_text("초안")
-    before = process.inner_text()
+    # 끝난 턴의 과정은 접힌다(2026-11-26 e2e). 다시 펴면 새로 고침 뒤에도 같은 과정이다.
+    removed = process.locator("details", has_text="뺀 문장 1개")
+
+    def reopen():
+        s.expect(process).to_have_attribute("data-state", "closed")
+        process.get_by_role("button", name=re.compile(r"^과정 · ")).click()
+        removed.evaluate("e => { e.open = true }")
+        s.expect(process).to_contain_text("<b>뺀 문장</b>")
+        return process.inner_text()
+
+    before = reopen()
     s.page.reload()
-    s.page.get_by_text("뺀 문장 1개", exact=True).click()
-    assert process.inner_text() == before
+    assert reopen() == before
     if fallback:
         assert any("/turns/1?after=" in url for url in requests)
 
@@ -576,6 +586,10 @@ def test_trace_only_when_enabled_and_plain_text(screen):
     )
     submit(s)
     s.expect(s.page.get_by_text("상세 기록 켜짐", exact=True)).to_be_visible()
+    # 상세 기록은 과정 영역 안에 있고 끝난 턴의 과정은 접힌다.
+    process = s.page.locator(".qa-process")
+    s.expect(process).to_have_attribute("data-state", "closed")
+    process.get_by_role("button", name=re.compile(r"^과정 · ")).click()
     s.page.get_by_role("button", name="상세 기록 불러오기").click()
     s.page.get_by_text("상세 기록 1", exact=False).click()
     s.expect(s.page.locator(".qa-trace pre")).to_contain_text("<img")
@@ -587,6 +601,11 @@ def test_narrow_sheets_and_theme_portal_and_screenshots(screen):
 
     s = screen
     submit(s)
+    # 기본 테마는 라이트다(2026-11-26 e2e). 다크 화면부터 찍으려고 먼저 다크를 고른다.
+    assert s.page.locator(".qa-root").get_attribute("class") == "qa-root"
+    s.page.get_by_role("button", name="테마 선택").click()
+    s.page.get_by_role("menuitemradio", name="다크").click()
+    s.expect(s.page.locator(".qa-root")).to_have_class("qa-root dark")
     root = Path(".pytest_cache/u5")
     root.mkdir(parents=True, exist_ok=True)
     assert s.page.locator(".topbar").bounding_box()["y"] >= 0
@@ -693,6 +712,7 @@ def test_legacy_process_prior_turns_collapse_and_trace_hidden(screen):
     s.page.route("**/api/qa/conversations/1", legacy)
     s.page.reload()
     process = s.page.locator(".qa-process")
+    process.get_by_role("button", name=re.compile(r"^과정 · ")).click()
     s.expect(process).to_contain_text("다시 검색 2회")
     s.page.get_by_text("찾아본 조건", exact=True).click()
     s.expect(process).to_contain_text("납품")
@@ -702,8 +722,9 @@ def test_legacy_process_prior_turns_collapse_and_trace_hidden(screen):
     s.page.get_by_role("textbox", name="질문 입력").fill("이어 묻기")
     s.page.get_by_role("button", name="보내기", exact=True).click()
     s.expect(s.page.locator(".qa-answer")).to_have_count(2)
-    s.expect(s.page.locator(".qa-process").first).to_have_attribute("data-state", "closed")
-    s.expect(s.page.locator(".qa-process").last).to_have_attribute("data-state", "open")
+    # 사용자가 편 지난 턴은 그대로, 새로 끝난 턴은 접힌다.
+    s.expect(s.page.locator(".qa-process").first).to_have_attribute("data-state", "open")
+    s.expect(s.page.locator(".qa-process").last).to_have_attribute("data-state", "closed")
 
 
 def test_sse_retries_after_ten_seconds_and_deduplicates(screen):
