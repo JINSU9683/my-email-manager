@@ -181,6 +181,28 @@ def test_plain_missing_charset_tries_utf8_before_cp949() -> None:
     assert extract_body(bag).text == "한글 본문"
 
 
+@pytest.mark.parametrize("tag", [PR_HTML, PR_BODY])
+def test_unicode_body_uses_utf16_despite_western_codepage(tag: int) -> None:
+    text = "첨부 본문 및 café"
+    bag = synthetic()
+    bag.props.pop(PR_HTML)
+    bag.props[PR_INTERNET_CPID] = Prop(PT_LONG, (1252).to_bytes(4, "little"))
+    bag.props[tag] = u(text)
+    body = extract_body(bag)
+    assert (body.html if tag == PR_HTML else body.text) == text
+
+
+def test_pure_rtf_viewer_shows_recovered_korean_and_preserves_western_text() -> None:
+    rtf = rb"{\rtf1\ansi\ansicpg1252 \u54620\'e9 \b\'41\'c7\'d1\'b1\'db\b0  caf\'e9}"
+    bag = synthetic()
+    del bag.props[PR_HTML]
+    bag.props[PR_RTF_COMPRESSED] = Prop(PT_BINARY, compressed_rtf.compress(rtf))
+    body = extract_body(bag)
+    assert body.text == "한 A한글 café"
+    html = render_body(MailBody(body.source, body.rtf or "", body.charset), 1).html
+    assert "한 A한글 café" in BeautifulSoup(html, "lxml").get_text()
+
+
 def test_rtf_table_format_picture_charset() -> None:
     korean = "한글 똠".encode("cp949")
     encoded = "".join(f"\\'{byte:02x}" for byte in korean)
@@ -340,7 +362,10 @@ def test_embedded_mail_opens_in_same_viewer(env: tuple[Store, Capturer, Scan, in
     assert reader.attached(999, value.attachments[0].id) is None
 
 
-def test_eml_body_inline_images_and_files(env: tuple[Store, Capturer, Scan, int]) -> None:
+@pytest.mark.parametrize(("declared", "actual"), [("utf-8", "utf-8"), ("windows-1252", "cp949")])
+def test_eml_body_inline_images_and_files(
+    env: tuple[Store, Capturer, Scan, int], declared: str, actual: str
+) -> None:
     store, cap, scan, folder = env
     eml = EmailMessage()
     eml["From"], eml["To"], eml["Subject"] = (
@@ -349,7 +374,9 @@ def test_eml_body_inline_images_and_files(env: tuple[Store, Capturer, Scan, int]
         "첨부 EML",
     )
     eml.set_content("대체 본문")
-    eml.add_alternative('<p>첨부 본문</p><img src="cid:inside">', subtype="html")
+    html = '<p>첨부 본문</p><img src="cid:inside">'
+    eml.add_alternative(html.encode(actual), maintype="text", subtype="html")
+    eml.get_payload()[1].set_param("charset", declared)
     eml.get_payload()[1].add_related(
         PNG, maintype="image", subtype="png", cid="<inside>", filename="inside.png"
     )
@@ -367,6 +394,7 @@ def test_eml_body_inline_images_and_files(env: tuple[Store, Capturer, Scan, int]
     opened = client.get(base).json()
     assert opened["subject"] == "첨부 EML" and opened["sender_address"] == "s@example.test"
     body = client.get(opened["body_url"])
+    assert "첨부 본문" in body.text
     digest = hashlib.sha256(PNG).hexdigest()
     assert f"{base}/images/{digest}" in body.text
     assert client.get(f"{base}/images/{digest}").content == PNG

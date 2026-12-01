@@ -125,19 +125,59 @@ def codec_for_codepage(cp: int | None, default: str = "cp949") -> str:
 
 
 def decode_string8(data: bytes, codec: str | None) -> str:
-    """PT_STRING8 바이트를 코드 페이지 코덱 → UTF-8 → CP949 순으로 엄격하게 읽는다.
+    """PT_STRING8 속성의 바이트를 메일 문자셋 규칙으로 읽는다."""
+    return decode_mail_text(data, codec)
 
-    코드 페이지 표시가 실제 바이트와 다른 메일이 있어 첫 후보만 믿지 않는다. 코드 페이지를 모르면
-    UTF-8부터 본다(UTF-8 바이트는 CP949로 엄격 해석이 우연히 통과할 수 있지만 반대는 거의 없다).
-    모두 실패하면 첫 후보로 읽고 못 읽은 바이트만 대체 문자로 바꾼다.
-    """
-    candidates = list(dict.fromkeys(c for c in (codec, "utf-8", "cp949") if c))
+
+def is_western_codec(codec: str) -> bool:
+    try:
+        return codecs.lookup(codec).name in {"cp1252", "iso8859-1"}
+    except LookupError:
+        return False
+
+
+def recover_korean_text(data: bytes) -> str | None:
+    """서유럽 코덱으로 표시된 비ASCII 바이트에 적용할 엄격한 대안 디코딩."""
+    if data.isascii():
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = data.decode("cp949")
+    except UnicodeDecodeError:
+        return None
+    non_ascii = ks_count = 0
+    has_ks_hangul = False
+    for char in text:
+        if char.isascii():
+            continue
+        non_ascii += 1
+        # Python의 EUC-KR은 확장 음절도 자모 조합으로 쓰므로 글자당 2바이트일 때만 센다.
+        if len(char.encode("euc-kr", errors="ignore")) == 2:
+            ks_count += 1
+            has_ks_hangul |= "가" <= char <= "힣"
+    return text if has_ks_hangul and ks_count * 10 >= non_ascii * 9 else None
+
+
+def decode_mail_text(
+    data: bytes,
+    codec: str | None,
+    *,
+    fallback_codecs: tuple[str, ...] = ("utf-8", "cp949"),
+    replacement_codec: str | None = None,
+) -> str:
+    """문자셋 표시가 잘못되었을 수 있는 메일의 바이트를 읽는다."""
+    if codec and not data.isascii() and is_western_codec(codec):
+        return recover_korean_text(data) or data.decode(codec, errors="replace")
+    candidates = tuple(dict.fromkeys(c for c in (codec, *fallback_codecs) if c))
     for candidate in candidates:
         try:
             return data.decode(candidate)
         except (UnicodeDecodeError, LookupError):
             continue
-    for candidate in candidates:
+    for candidate in dict.fromkeys(c for c in (replacement_codec, *candidates) if c):
         try:
             return data.decode(candidate, errors="replace")
         except LookupError:

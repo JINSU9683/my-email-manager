@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime
 
+import compressed_rtf  # type: ignore[import-untyped]
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -13,6 +14,7 @@ from mailmgr.features.ingestion.domain.props import (
     PR_BODY,
     PR_HTML,
     PR_INTERNET_CPID,
+    PR_RTF_COMPRESSED,
     PT_BINARY,
     PT_LONG,
     PT_STRING8,
@@ -25,7 +27,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     parse_header,
     split_text,
 )
-from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION, Normalizer
+from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
 from mailmgr.features.triage.service import current_state
 
@@ -81,8 +83,13 @@ def test_parse_mojibake_header_keeps_raw_text(codec: str, misread_as: str) -> No
     assert header.raw == raw
 
 
-@pytest.mark.parametrize("body_kind", ["plain", "html", "html-border"])
-def test_normalization_restores_quote_from_misdecoded_pst_body(env: tuple, body_kind: str) -> None:
+@pytest.mark.parametrize(
+    "body_kind", ["plain", "html", "html-meta", "html-border", "rtf", "rtf-html", "rtf-text"]
+)
+@pytest.mark.parametrize("encoding", ["cp949", "utf-8"])
+def test_normalization_restores_quote_from_misdecoded_pst_body(
+    env: tuple, body_kind: str, encoding: str
+) -> None:
     store, cap, scan, folder = env
     header = (
         "보낸 사람: 김민수 <original@test>\n보낸 날짜: 2026년 3월 1일 오전 9:00\n"
@@ -92,16 +99,53 @@ def test_normalization_restores_quote_from_misdecoded_pst_body(env: tuple, body_
         "misencoded", subject="RE: 이전 메일", sender=("부모", "parent@test"), to=[], minutes=0, html=""
     )
     bag.props[PR_INTERNET_CPID] = Prop(PT_LONG, (1252).to_bytes(4, "little"))
-    if body_kind == "plain":
-        del bag.props[PR_HTML]
-        bag.props[PR_BODY] = Prop(PT_STRING8, f"Reply\n\n{header}\n\nQuote".encode("cp949"))
+    reply = "답장 드립니다."
+    quote = "인용 본문의 한글 문장입니다."
+    plain = f"{reply}\n\n{header}\n\n{quote}"
+    attr = 'style="border-top:solid #E1E1E1"' if body_kind == "html-border" else 'id="divRplyFwdMsg"'
+    lines = header.replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+    html = f"<p>{reply}</p><div {attr}>{lines}</div><p>{quote}</p>"
+    if body_kind.startswith("html"):
+        if body_kind == "html-meta":
+            html = '<meta charset="windows-1252">' + html
+        bag.props[PR_HTML] = Prop(PT_BINARY, html.encode(encoding))
     else:
-        attr = 'id="divRplyFwdMsg"' if body_kind == "html" else 'style="border-top:solid #E1E1E1"'
-        lines = header.replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-        html = f"<p>Reply</p><div {attr}>{lines}</div><p>Quote</p>"
-        bag.props[PR_HTML] = Prop(PT_BINARY, html.encode("cp949"))
+        del bag.props[PR_HTML]
+        if body_kind == "plain":
+            bag.props[PR_BODY] = Prop(PT_STRING8, plain.encode(encoding))
+        else:
+            rtf_type = {"rtf-html": rb"\fromhtml1", "rtf-text": rb"\fromtext"}.get(body_kind, b"")
+            preamble = rb"{\rtf1\ansi\ansicpg1252" + rtf_type + rb"\deff0{\fonttbl{\f0\fcharset0 Arial;}}\f0 "
+            source = html if body_kind == "rtf-html" else plain
+            rtf = b"".join(
+                rb"\par " if byte == 10 else rb"\'" + f"{byte:02x}".encode() if byte >= 128 else bytes([byte])
+                for byte in source.encode(encoding)
+            )
+            if body_kind == "rtf-html":
+                rtf = rb"{\*\htmltag1 " + rtf + b"}"
+            bag.props[PR_RTF_COMPRESSED] = Prop(PT_BINARY, compressed_rtf.compress(preamble + rtf + b"}"))
     mid = put(cap, scan, folder, bag)
-    Normalizer(store.writer, store.blobs, local_tz=UTC).normalize(mid)
+    store.writer.commit()
+    runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=UTC)})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+
+    # 판 6에 저장된 본문도 새 수집 이벤트 없이 원본 바이트로 다시 만든다.
+    with store.batch() as conn:
+        conn.execute(
+            "UPDATE mail_body SET normalizer_version=6, new_body_md='broken' WHERE mail_id=?", (mid,)
+        )
+        conn.execute("UPDATE body_block SET text_md='broken' WHERE mail_id=?", (mid,))
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    body = store.writer.execute(
+        "SELECT new_body_md,normalizer_version FROM mail_body WHERE mail_id=?", (mid,)
+    ).fetchone()
+    assert tuple(body) == (reply, NORMALIZER_VERSION)
+    assert (
+        store.writer.execute(
+            "SELECT text_md FROM body_block WHERE mail_id=? AND kind='new'", (mid,)
+        ).fetchone()[0]
+        == reply
+    )
 
     row = store.writer.execute(
         "SELECT b.text_md, m.sender_name, m.sender_address, m.sent_at, m.subject, r.address"
@@ -111,7 +155,7 @@ def test_normalization_restores_quote_from_misdecoded_pst_body(env: tuple, body_
     ).fetchone()
     assert row is not None
     assert tuple(row) == (
-        "Quote",
+        quote,
         "김민수",
         "original@test",
         "2026-03-01T09:00:00Z",

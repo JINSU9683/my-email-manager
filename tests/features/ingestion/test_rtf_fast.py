@@ -36,6 +36,8 @@ CASES = [
     rb"{\*\htmltag50 </body>}{\*\htmltag27 </html>}}",
     # 한국어 cp949 16진(글꼴 fcharset129), 묶음 안에서만 바뀌는 글꼴
     rb"{\*\htmltag64 <p>}{\f4 \'c8\'ab\'b1\'e6\'b5\'bf \'b4\'d4}\htmlrtf\par\htmlrtf0 {\*\htmltag72 </p>}}",
+    # 짝이 잘린 CP949 바이트는 표시된 글꼴의 대체 문자로 읽는다.
+    rb"{\*\htmltag64 <p>}{\f4 \'c7}{\*\htmltag72 </p>}}",
     # 유니코드와 대체 글자(uc1·uc2), 서로게이트 쌍, 줄바꿈 없는 공백
     rb"{\*\htmltag64 <p>}caf\u233?\u-10179?\u-8704?"
     rb"{\uc2 \u54620\'c7\'d1\u44544\'b1\'db} 1\u160?2\htmlrtf0 {\*\htmltag72 </p>}}",

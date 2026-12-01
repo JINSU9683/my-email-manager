@@ -26,8 +26,11 @@ from mailmgr.features.ingestion.domain.props import (
     PR_MESSAGE_CODEPAGE,
     PR_RTF_COMPRESSED,
     PT_STRING8,
+    PT_UNICODE,
     MessageBag,
+    codec_for_charset,
     codec_for_codepage,
+    decode_mail_text,
 )
 
 # 순수 RTF 그림 자리에 넣는 표시. striprtf 변환 뒤 이미지 자리표시자로 바꾼다.
@@ -35,17 +38,12 @@ PICT_TOKEN = "\u2063MAILMGR-PICT-{n}\u2063"  # noqa: S105 - 비밀번호가 아�
 PICT_TOKEN_RE = re.compile("\u2063MAILMGR-PICT-(\\d+)\u2063")
 
 
-_strict_decode_hex_char = _rtfde_text.decode_hex_char
-
-
 def _lenient_decode_hex_char(item: bytes, codec: str | None) -> bytes:
-    """RTFDE는 `\'hh` 묶음을 엄격하게 디코딩한다. Outlook이 `.msg`로 저장할 때 cp949 두 바이트 글자 사이에서
-    묶음이 끊기면 예외가 나 메일 전체를 잃는다(개발 PC COM 시험). 그 글자만 대체 문자로 바꾸고 계속한다."""
-    try:
-        result: bytes = _strict_decode_hex_char(item, codec)
-    except UnicodeDecodeError:
-        result = item.decode(codec or "cp1252", errors="replace").encode()
-    return result
+    """Outlook이 `.msg`로 저장할 때 CP949 글자 사이에서 16진 바이트 묶음이 끊길 수 있다.
+
+    끊긴 글자 때문에 RTFDE가 메일 전체를 버리지 않도록 공통 문자셋 판정과 대체 문자 규칙을 적용한다.
+    """
+    return decode_mail_text(item, codec or "cp1252", fallback_codecs=()).encode()
 
 
 _rtfde_text.decode_hex_char = _lenient_decode_hex_char
@@ -76,39 +74,33 @@ class Body:
 
 
 def extract_body(bag: MessageBag) -> Body:
-    html = bag.raw(PR_HTML)
-    if html:
+    html_prop = bag.props.get(PR_HTML)
+    if html_prop and html_prop.data:
+        if html_prop.ptype == PT_UNICODE:
+            return Body("html", html=bag.text(PR_HTML), charset="utf-16-le")
         codec = codec_for_codepage(bag.integer(PR_INTERNET_CPID), default="utf-8")
-        meta = re.search(rb"charset\s*=\s*[\"']?([\w-]+)", html[:8192], re.I)
+        meta = re.search(rb"charset\s*=\s*[\"']?([\w-]+)", html_prop.data[:8192], re.I)
         if meta:
-            from mailmgr.features.ingestion.domain.props import codec_for_charset
-
             codec = codec_for_charset(meta[1].decode("ascii", errors="ignore"))
-        return Body("html", html=_decode(html, codec), charset=codec)
+        text = decode_mail_text(html_prop.data, codec, replacement_codec="cp949")
+        return Body("html", html=text, charset=codec)
     rtf_raw = bag.raw(PR_RTF_COMPRESSED)
     if rtf_raw:
         body = _from_rtf(rtf_raw)
         if body is not None:
             return body
-    plain = bag.text(PR_BODY)
     prop = bag.props.get(PR_BODY)
     plain_codec = codec_for_codepage(
         bag.integer(PR_MESSAGE_CODEPAGE) or bag.integer(PR_INTERNET_CPID), default="utf-8"
     )
+    plain: str | None
     if prop and prop.ptype == PT_STRING8:
-        plain = _decode(prop.data, plain_codec).rstrip("\x00")
+        plain = decode_mail_text(prop.data, plain_codec, replacement_codec="cp949").rstrip("\x00")
+    else:
+        plain = bag.text(PR_BODY)
     if plain:
         return Body("plain", text=plain, charset=plain_codec)
     return Body("none", text="")
-
-
-def _decode(data: bytes, codec: str) -> str:
-    for candidate in dict.fromkeys((codec, "utf-8", "cp949")):
-        try:
-            return data.decode(candidate)
-        except (UnicodeDecodeError, LookupError):
-            pass
-    return data.decode("cp949", errors="replace")
 
 
 def _from_rtf(raw: bytes) -> Body | None:
@@ -141,17 +133,17 @@ def _as_str(value: str | bytes | None) -> str:
 
 def _pure_rtf(rtf: bytes) -> Body:
     """캡슐화되지 않은 RTF. `\\'hh` 이스케이프는 `\\ansicpg` 코드 페이지(한국어 949)로 읽는다."""
-    text = rtf.decode("latin-1")
-    m = re.search(r"\\ansicpg(\d+)", text[:2048])
+    m = re.search(rb"\\ansicpg(\d+)", rtf[:2048])
     codec = codec_for_codepage(int(m.group(1)) if m else None)
-    text, picts = _take_picts(_drop_groups(text, "{\\*\\fldinst"))
+    display_rtf = rtf_fast.repair_hex_text(rtf, codec)
+    text, picts = _take_picts(_drop_groups(display_rtf, "{\\*\\fldinst"))
     text, table_cells = _mark_tables(text)
     out: str = rtf_to_text(text, encoding=codec, errors="replace")  # type: ignore[no-untyped-call]
     out = _render_tables(out, table_cells)
     # Word 목록 표시(`•<탭>`, `1.<탭>`)를 HTML 본문 변환 결과와 같은 Markdown 목록으로 맞춘다
     out = _BULLET_RE.sub("- ", out)
     out = _NUMBER_RE.sub(r"\1. ", out)
-    return Body("rtf_pure", text=out, picts=picts, rtf=rtf.decode("latin-1"), charset=codec)
+    return Body("rtf_pure", text=out, picts=picts, rtf=display_rtf, charset=codec)
 
 
 _RTF_CONTROL = re.compile(r"\\(?:'[0-9a-fA-F]{2}|[a-zA-Z]+-?\d* ?|.)")

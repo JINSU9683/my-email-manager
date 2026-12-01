@@ -18,6 +18,7 @@ from mailmgr.features.ingestion.domain.props import (
     Prop,
     attachment_text,
     codec_for_codepage,
+    decode_string8,
 )
 
 
@@ -71,3 +72,33 @@ def test_undecodable_bytes_are_replaced_not_raised() -> None:
 def test_attachment_name_without_codec_uses_fallback_order() -> None:
     att = AttachmentBag(props={0x3707: Prop(PT_STRING8, "견적서.xlsx".encode())})
     assert attachment_text(att, 0x3707) == "견적서.xlsx"
+
+
+@pytest.mark.parametrize("declared", ["cp1252", "windows-1252", "latin-1", "iso-8859-1"])
+@pytest.mark.parametrize("actual", ["utf-8", "cp949"])
+def test_western_codec_recovers_korean_bytes(declared: str, actual: str) -> None:
+    text = "한글 문장"
+    assert decode_string8(text.encode(actual), declared) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "für",
+        "café",
+        "naïve",
+        "Für Änne ist das Wetter schön.",
+        "Où est la gare ? Un café, s'il vous plaît.",
+        "ÆR",
+        "çà",
+    ],
+)
+def test_cp1252_preserves_western_text(text: str) -> None:
+    assert decode_string8(text.encode("cp1252"), "cp1252") == text
+
+
+def test_cp949_override_needs_ninety_percent_ks_x_1001_and_a_hangul_syllable() -> None:
+    accepted = "가나다라마바사아漢힣"
+    rejected = "가나다라마바사漢힣"
+    assert decode_string8(accepted.encode("cp949"), "cp1252") == accepted
+    assert decode_string8(rejected.encode("cp949"), "cp1252") == rejected.encode("cp949").decode("cp1252")

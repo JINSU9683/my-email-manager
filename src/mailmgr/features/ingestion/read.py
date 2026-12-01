@@ -342,8 +342,7 @@ class MailReader:
         message_payload = part.get_payload(decode=True)
         content = message_payload if isinstance(message_payload, bytes) else b""
         # MessageBag과 동일한 문자셋 별칭·대체 규칙으로 읽는다.
-        from mailmgr.features.ingestion.body import _decode
-        from mailmgr.features.ingestion.domain.props import codec_for_charset
+        from mailmgr.features.ingestion.domain.props import codec_for_charset, decode_mail_text
 
         charset = codec_for_charset(part.get_content_charset())
         sent = None
@@ -389,7 +388,7 @@ class MailReader:
             False,
             MailBody(
                 "html" if part.get_content_type() == "text/html" else "plain",
-                _decode(content, charset),
+                decode_mail_text(content, charset, replacement_codec="cp949"),
                 charset,
                 tuple(images),
             ),
