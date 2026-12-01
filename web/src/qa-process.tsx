@@ -67,6 +67,7 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [] }: {
   const rows: { key: number; content: React.ReactNode }[] = []
   const attempts = new Set<number>()
   const thoughts = new Set<number>()
+  const spoken = new Set<number>()
   // 턴 중간 압축의 요약은 대화의 압축 기록에서 순서대로 짝짓는다.
   let compacted = 0
   for (const event of events) {
@@ -79,6 +80,13 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [] }: {
       const live = turn.status === 'running' && !end
       const seconds = Math.max(0, Math.round((end?.t ?? parts.at(-1)?.t ?? event.t) - event.t))
       if (text) rows.push({ key: event.seq, content: <Thinking text={text} live={live} seconds={seconds} /> })
+    }
+    // 메인이 도구 호출과 함께 쓴 글. 접지 않고 글자 그대로 보인다(Markdown·링크로 바꾸지 않는다).
+    if (event.type === 'assistant_text' && !spoken.has(event.call ?? 0)) {
+      const call = event.call ?? 0
+      spoken.add(call)
+      const text = events.filter(e => e.type === 'assistant_text' && (e.call ?? 0) === call).map(e => e.text ?? '').join('')
+      if (text.trim()) rows.push({ key: event.seq, content: <div className="qa-assistant-text">{text}</div> })
     }
     if (event.type === 'stage') rows.push({ key: event.seq, content: <p>{STAGES[event.node ?? ''] ?? event.node} · {event.t.toFixed(1)}초</p> })
     if (event.type === 'tool_start') {

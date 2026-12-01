@@ -36,6 +36,7 @@
   /* 턴 과정은 접지 않고 대화 흐름에 펼친다. */
   .qa-process-row { margin-block: 6px; }
   .qa-process-row > p { color: var(--muted-foreground); }
+  .qa-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 22px; font-size: 14px; color: var(--foreground); }
   .qa-rejection ul { list-style: disc; padding-left: 20px; margin-top: 4px; }
   /* 최종 답변 카드: 받아들여진 답만 테두리로 구분한다. */
   .qa-final { border: 1px solid var(--border); border-radius: 12px; padding: 4px 16px 8px; }

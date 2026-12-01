@@ -6,7 +6,7 @@ from time import monotonic
 from typing import Any
 
 # 메일을 인용할 수 있는 모델 글. 합계 글자 상한과 출처 삭제 비우기를 함께 받는다.
-TEXT_EVENTS = frozenset({"draft", "draft_delta", "thinking_delta"})
+TEXT_EVENTS = frozenset({"draft", "draft_delta", "thinking_delta", "assistant_text"})
 
 
 def upgrade_explore_trace(process: dict[str, Any]) -> None:
@@ -65,7 +65,7 @@ class EventBuffer:
         for event in self.events:
             if excess <= 0:
                 break
-            if event["type"] == "draft":
+            if event["type"] in {"draft", "assistant_text"}:
                 cut = min(excess, len(event["text"]))
                 event["text"] = event["text"][: len(event["text"]) - cut]
                 event["truncated"] = self.truncated = True

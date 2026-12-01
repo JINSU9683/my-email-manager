@@ -357,6 +357,16 @@ class ObservedLlm:
             self._model_end(stage, call, status, attempts, main_request)
         if event is not None and stage == "qa_compact":
             self.progress("prepare")
+        # 메인이 표준 도구 호출과 함께 쓴 글. JSON·CLI 방식의 글은 호출 그 자체이고,
+        # 도구 호출 없는 글은 초안(draft)으로 나가므로 여기서 내지 않는다.
+        if (
+            event is not None
+            and stage == "qa_main"
+            and result.tool_calls
+            and result.message is not None
+            and (text := result.text.strip())
+        ):
+            event(dict(type="assistant_text", call=call, attempt=attempt, text=text))
         return result
 
 

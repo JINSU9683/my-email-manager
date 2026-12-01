@@ -1,8 +1,10 @@
 import json
 
 import pytest
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
+from mailmgr.core.llm.gateway import LlmResult
+from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa import ports
 from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.domain.limits import Budget
@@ -313,3 +315,41 @@ def test_observation_keeps_rejected_draft_sources_without_changing_answer():
     assert result.answer.mail_ids == ()
     assert observed[0].mail_ids == frozenset({1})
     assert any(e.get("outcome") == "unsourced" for e in events)
+
+
+def test_main_text_beside_native_tool_call_is_an_event_before_the_tool():
+    """메인이 표준 도구 호출과 함께 쓴 글만 assistant_text로 낸다(문맥 관리 설계 "모델 글과 답변 표시")."""
+    events = []
+    call = tool("list_mails", group_by="sender")
+
+    def native(text, name):
+        calls = (ToolCall(f"n-{name}", call.name, call.args),)
+        message = AIMessage(content=text, tool_calls=[dict(name=c.name, args=c.args, id=c.id) for c in calls])
+        return LlmResult(text, 1, "fake", "fake", tool_calls=calls, message=message)
+
+    written = "<b>발신자</b>별로 [먼저](https://external.invalid) 세어 본다"
+    # JSON 방식의 글은 도구 호출 그 자체라 내지 않는다. 빈 글도 내지 않는다.
+    json_call = LlmResult(
+        json.dumps({"name": call.name, "args": call.args}), 1, "fake", "fake", tool_calls=(call,)
+    )
+    deps = setup(
+        native(f"  {written}\n", "a"),
+        native(" \n ", "b"),
+        json_call,
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    run("몇 통?", deps=deps, event=events.append)
+    texts = [e for e in events if e["type"] == "assistant_text"]
+    assert texts == [dict(type="assistant_text", call=1, attempt=1, text=written)]
+    at = events.index(texts[0])
+    end = next(i for i, e in enumerate(events) if e["type"] == "model_end" and e["call"] == 1)
+    first_tool = next(i for i, e in enumerate(events) if e["type"] == "tool_start")
+    assert end < at < first_tool
+
+    # 글자 상한과 출처 삭제 비우기는 다른 모델 글과 같다.
+    buffer = EventBuffer(clock=lambda: 1)
+    buffer.emit(dict(type="assistant_text", call=1, attempt=1, text="글" * 150000))
+    buffer.emit(dict(type="draft", attempt=1, text="초안" * 40000))
+    assert sum(len(e["text"]) for e in buffer.snapshot()["events"]) <= 200000
+    buffer.redact()
+    assert all(e["text"] == "" for e in buffer.snapshot()["events"])

@@ -394,6 +394,43 @@ def test_manual_compaction_errors_are_explained(screen, status, detail, text):
     s.expect(s.page.get_by_text(re.compile(r"대화 압축 중"))).to_have_count(0)
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, disconnect):
+    s = screen
+    if disconnect:
+        # SSE가 끊기면 턴 읽기(폴링)로 이어 받는다. 같은 자리에 보여야 한다.
+        s.page.route("**/api/qa/turns/*/events?*", lambda r: r.abort())
+    submit(s, finish=False)
+    first = "<b>먼저</b> 발신자별로 [세어](https://external.invalid) 본다"
+    s.event(dict(type="model_start", stage="qa_main", call=1))
+    s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
+    s.event(dict(type="assistant_text", call=1, attempt=1, text=first))
+    s.event(dict(type="tool_start", id="t1", name="count_mails", args={}, forced=False))
+    s.event(dict(type="tool_end", id="t1", status="done", seconds=0.2, summary={"count": 2}))
+    s.event(dict(type="model_start", stage="qa_main", call=2))
+    s.event(dict(type="model_end", stage="qa_main", call=2, status="ok"))
+    s.event(dict(type="assistant_text", call=2, attempt=2, text="두 통이므로\n답을 낸다"))
+    process = s.page.locator(".qa-process")
+
+    def order():
+        s.expect(process.get_by_text(first, exact=True)).to_be_visible()
+        s.expect(process.locator(".qa-assistant-text").nth(1)).to_have_text("두 통이므로\n답을 낸다")
+        text = process.inner_text()
+        assert text.index(first) < text.index("메일 개수 조회") < text.index("두 통이므로")
+        assert process.locator(".qa-assistant-text b, .qa-assistant-text a").count() == 0
+
+    order()
+    s.release.set()
+    s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
+    order()
+    s.page.reload()
+    order()
+    root = Path(".pytest_cache/qa-context-screen")
+    root.mkdir(parents=True, exist_ok=True)
+    if not disconnect:
+        settled_screenshot(s, root / "assistant-text-light.png")
+
+
 def test_final_answer_marks_unverified_in_place_and_copies_verified_only(screen):
     s = screen
     s.answer = "앞 문장입니다. [1](#cite-1-0)\n\n뒤 문장입니다. [1](#cite-1-0)"
