@@ -117,6 +117,7 @@ class QaDocument(ConfigModel):
     parallel_subagents: Literal["auto", "off"] = "off"
     auto_compact: bool = True
     auto_compact_pct: int = Field(default=100, ge=1, le=100)
+    max_concurrent: int = Field(default=3, ge=1, le=8)
 
 
 class Capture(ConfigModel):

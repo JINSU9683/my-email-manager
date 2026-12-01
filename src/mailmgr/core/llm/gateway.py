@@ -209,6 +209,10 @@ def input_limit(ep: Endpoint, st: StageConfig, *, ratio: float = TOKENS_PER_CHAR
     return max(MIN_INPUT_CHARS, int(tokens / ratio))
 
 
+def input_chars(st: StageConfig, *, ratio: float = TOKENS_PER_CHAR) -> int:
+    return int((st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS) / ratio)
+
+
 def _shrunk(limit: int, sent_chars: int, overflow: tuple[int, int], st: StageConfig) -> int:
     requested, allowed = overflow
     ratio = 0.5
@@ -460,16 +464,20 @@ class LlmGateway:
         input_ratio: float = TOKENS_PER_CHAR,
         report_overflow: bool = False,
         allow_extra_output: bool = True,
+        route: tuple[StageConfig, Endpoint] | None = None,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
         쓰기 트랜잭션 밖에서 `LlmCall.run_detached()`로 부르고, 트랜잭션 안에서 `save(conn)`으로 실행 기록을
         남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
         """
-        st = load_stage(self.config, stage)
+        if route is None:
+            st = load_stage(self.config, stage)
+            ep = load_endpoint(self.config, st.endpoint)
+        else:
+            st, ep = route
         if not allow_extra_output:
             st = replace(st, retry_thinking=False)
-        ep = load_endpoint(self.config, st.endpoint)
         if tools and ep.kind not in CLI_KINDS and st.tool_mode == "json":
             st = replace(st, response_format="json")
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
@@ -508,7 +516,7 @@ class LlmGateway:
     def input_chars(self, stage: str, *, ratio: float = TOKENS_PER_CHAR) -> int:
         """시스템·도구 설명까지 포함한 입력 예산. 로컬 연결에도 같은 식을 쓴다."""
         st = load_stage(self.config, stage)
-        return int((st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS) / ratio)
+        return input_chars(st, ratio=ratio)
 
     def test_endpoint(
         self,

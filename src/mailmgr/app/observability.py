@@ -109,14 +109,9 @@ class ActivityMiddleware:
         path, method = scope["path"], scope["method"]
         if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}:
             method = "OTHER"
-        if (method == "POST" and path in {"/api/search", "/api/search/enrich", "/api/qa/ask"}) or (
+        if (method == "POST" and path in {"/api/search", "/api/search/enrich"}) or (
             method == "GET"
-            and (
-                path == "/api/mailbox"
-                or path.startswith("/api/mailbox/")
-                or path.startswith("/api/mails/")
-                or path.startswith("/api/qa/turns/")
-            )
+            and (path == "/api/mailbox" or path.startswith("/api/mailbox/") or path.startswith("/api/mails/"))
         ):
             self.worker.activity()
         started = perf_counter()

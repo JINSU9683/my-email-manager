@@ -54,7 +54,7 @@ def make_router(
 
     @router.get("")
     def status() -> dict[str, Any]:
-        get_runner().activity()
+        get_runner().evaluation_activity()
         current = snapshot()
         if current["status"] == "idle":
             with closing(eval_store()) as store, closing(store.reader()) as conn:
@@ -98,7 +98,7 @@ def make_router(
                     store.close()
 
             try:
-                with runner.reserve_evaluation():
+                with runner.reserve_evaluation() as local:
                     with guard:
                         state.update(status="running")
                     ready.set()
@@ -112,7 +112,7 @@ def make_router(
                         report=body.report,
                         resume=body.resume,
                         judge=get_judge(),
-                        before_judge=before_judge,
+                        before_judge=before_judge if local else lambda: None,
                     )
                     with closing(eval_store()) as store, store.batch() as write:
                         result["id"] = persistence.save_eval(write, result)
@@ -135,7 +135,7 @@ def make_router(
                 ready.set()
 
         with guard:
-            if state["status"] in {"starting", "running"} or runner.busy():
+            if state["status"] in {"starting", "running"}:
                 raise HTTPException(409, "질문 또는 답변 평가가 실행 중입니다")
             cancel.clear()
             state.update(

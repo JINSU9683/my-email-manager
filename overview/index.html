@@ -377,7 +377,7 @@
             <text x="160" y="548" text-anchor="middle">compose · 조립</text>
             <text class="svg-sub" x="160" y="568" text-anchor="middle">출처 번호 · 이미지 · 안내</text>
           </g>
-          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="저장 · 화면" data-desc="질문·답변·출처·실행 과정, 대화 메시지와 압축 기록을 chat.db에 저장합니다. 노드와 도구는 실행 사건(단계, 도구 시작·끝, 근거 확인 전 초안과 되돌림 사유, 뺀 문장, 토큰)을 내고, 화면은 SSE(/api/qa/turns/{id}/events, 막히면 폴링)로 받아 과정 영역에 생기는 대로 쌓습니다. 도구 결과 원문은 사건에 넣지 않습니다. 출처 번호를 누르면 출처 패널이 열리고 뷰어가 근거 문장을 강조합니다. 코드가 대신 실행한 검색은 '자동'으로 표시합니다.">
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="저장 · 화면" data-desc="질문·답변·출처·실행 과정, 대화 메시지와 압축 기록을 chat.db에 저장합니다. 대화마다 질문이나 수동 압축 하나를 실행합니다. 질문용 일곱 단계가 모두 원격이면 서로 다른 대화의 실행을 기본 3개까지 함께 처리하고, 자리가 없으면 대기열에 넣습니다. 화면은 턴별 SSE(막히면 폴링)로 진행 사건을 받습니다. 출처 번호를 누르면 출처 패널이 열리고 뷰어가 근거 문장을 강조합니다. 코드가 대신 실행한 검색은 '자동'으로 표시합니다.">
             <rect x="40" y="604" width="240" height="36" rx="18"/>
             <text x="160" y="627" text-anchor="middle">저장 · 화면</text>
           </g>

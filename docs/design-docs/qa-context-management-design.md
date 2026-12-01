@@ -204,8 +204,10 @@ last_updated: 2026-12-01
 - 질문 실행이 쓰는 LLM 단계(`qa_main`, `qa_semantic_search`, `qa_explore`, `qa_verify`, `qa_coverage`, `qa_inquiry`, `qa_compact`)가 모두 원격 연결(로컬 Ollama가 아님)이면 다른 대화의 원격 실행과 동시에 돈다. 하나라도 로컬이면 지금처럼 혼자 돈다(다른 실행이 끝나기를 기다리고, 그동안 새 실행은 기다린다).
 - 한 대화에서는 한 번에 한 턴(또는 수동 압축) 하나만 돈다.
 - 동시 실행 수 상한은 설정 `qa.max_concurrent`(기본 3, 1~8, 이 앱의 결정). 넘으면 409 대신 대기열에 넣고 화면에 `대기 중`을 보인다.
+- 대기 중인 턴과 수동 압축은 중지할 수 있다. 이미 원격으로 시작한 실행은 연결이 로컬로 바뀌면 앞서 선택한 원격 연결을 이어 쓰고, 다음 실행부터 새 설정을 적용한다.
 - 연결별 분당 요청 한도는 지금처럼 게이트웨이가 지킨다. 검색의 임베딩·리랭커는 로컬 모델 프로세스라 동시 실행이어도 그 단계는 차례로 처리된다.
 - 평가 실행의 자리 잡기(`reserve_evaluation`)와 정기 작업의 GPU 임대 규칙은 로컬 실행에만 적용한다.
+- 사용자 활동 시간은 진행 중인 로컬 질문과 수동 압축, 로컬 평가에서 갱신한다.
 
 ## 화면
 
@@ -241,7 +243,8 @@ last_updated: 2026-12-01
 ## API
 
 - `GET /api/qa/conversations/{id}/context` → 측정·추정 사용량, 창 크기, 압축 한계, 자동 압축 설정, 항목별 내역, 마지막 압축.
-- `POST /api/qa/conversations/{id}/compact` `{instructions?}` → 202와 진행 사건 주소(`GET /api/qa/conversations/{id}/compact/events`, SSE는 턴 사건과 같은 방식), 실행 중이면 409.
+- `POST /api/qa/conversations/{id}/compact` `{instructions?}` → 202와 진행 사건 주소(`GET /api/qa/conversations/{id}/compact/events`, SSE는 턴 사건과 같은 방식). 같은 대화에 실행 중이거나 대기 중인 요청이 있으면 409.
+- `POST /api/qa/conversations/{id}/compact/stop`은 수동 압축을 중지한다. 슬롯을 기다리는 압축도 중지할 수 있다.
 - 턴 응답에 `context`(`tokens`, `limit`), 대화 응답에 압축 기록 목록.
 - 에이전트 설정(설정 폴더의 실행 한도와 같은 파일, [ADR-0010](adr/0010-settings-folder-and-prompt-files.md))과 그 API에 `auto_compact`(bool, 기본 켬), `auto_compact_pct`(1~100, 기본 100).
 - 턴 오류 코드에 `context_full`, 턴 안내에 `compact_failed`를 더한다(`chat.db`의 `qa_turn` 제약도 함께).

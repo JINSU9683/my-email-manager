@@ -8,7 +8,6 @@ from pathlib import Path
 from queue import Queue
 from threading import Lock
 from time import monotonic, sleep
-from urllib.parse import urlsplit
 
 from langchain_core.messages import HumanMessage
 
@@ -22,7 +21,7 @@ from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, WindowsCredentialStore
 from mailmgr.core.llm.config import (
     Endpoint,
-    EndpointKind,
+    is_qa_gpu_endpoint,
     list_stages,
     load_endpoint,
     load_stage,
@@ -113,15 +112,7 @@ JUDGE_STAGES = frozenset({JUDGE_STAGE, JUDGE_EXTERNAL_STAGE, JUDGE_BACKUP_STAGE}
 
 
 def is_local_qa_endpoint(endpoint: Endpoint) -> bool:
-    if _is_local_ollama(endpoint):
-        return True
-    # QaLlm은 다른 이름을 쓰는 연결도 로컬 Ollama 주소면 GPU 임대 대상으로 본다.
-    parsed = urlsplit(endpoint.base_url)
-    return (
-        endpoint.kind == EndpointKind.OPENAI
-        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-        and parsed.port == 11434
-    )
+    return _is_local_ollama(endpoint) or is_qa_gpu_endpoint(endpoint)
 
 
 def subagents_external(config: ConfigStore) -> bool:

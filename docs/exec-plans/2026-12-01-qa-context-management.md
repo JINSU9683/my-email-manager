@@ -177,16 +177,16 @@ last_updated: 2026-12-01
 **Interfaces:**
 - Consumes: Task 1~4의 러너·저장소.
 - Produces: 러너의 실행 자리 하나(`_active`)를 실행 집합으로 바꾼다. `is_remote_only(config) -> bool`(설계의 7개 단계가 모두 로컬 Ollama가 아님, 판정은 `qa_llm`의 로컬 판정과 같은 규칙). 원격 전용 실행은 `qa.max_concurrent`까지 함께, 로컬 포함 실행은 다른 실행이 없을 때만. 대화당 하나. 넘치면 대기열(턴 상태 `running`, 단계 `queued`, 화면 `대기 중`). 중지는 대기열에서도 된다. 평가 자리 잡기·GPU 임대는 로컬 실행에만.
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_two_remote_conversations_run_concurrently`: 가짜 실행 두 개가 서로를 기다리는 장벽을 통과(동시에 돌지 않으면 시간 초과).
   - `test_local_stage_runs_exclusively`: 한 단계를 로컬로 바꾼 설정 → 두 번째 실행은 첫 실행이 끝난 뒤 시작.
   - `test_same_conversation_second_turn_conflicts`: 409.
   - `test_over_limit_queues_and_runs_later`: `max_concurrent=1` → 두 번째 `queued`, 첫 실행 끝나면 실행, 대기 중 중지하면 `stopped`.
   - `test_status_and_stop_address_each_execution`: 동시 실행 둘의 `status()`·`stop()`이 서로 섞이지 않음.
-- [ ] **Step 2:** FAIL 확인
-- [ ] **Step 3:** 구현(설정 API에 `max_concurrent`)
-- [ ] **Step 4:** 전체 시험 PASS(`timing` 표시 시험 포함 `uv run pytest -m timing -n 0`)
-- [ ] **Step 5:** 커밋 `feat: 원격 연결 질문 실행의 동시 실행`
+- [x] **Step 2:** FAIL 확인
+- [x] **Step 3:** 구현(설정 API에 `max_concurrent`)
+- [x] **Step 4:** 전체 시험 PASS(`timing` 표시 시험 포함 `uv run pytest -m timing -n 0`)
+- [x] **Step 5:** 커밋 `feat: 원격 연결 질문 실행의 동시 실행`
 
 ### Task 6: 화면
 

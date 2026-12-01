@@ -124,6 +124,12 @@ def wait_idle(runner):
     assert not runner.busy()
 
 
+def timeout_turn(runner, turn_id):
+    running = runner._turn_request(turn_id)
+    assert running is not None
+    runner._timeout(running)
+
+
 def test_context_endpoint_breakdown_sums_to_measured(api):
     from features.qa.test_compact import seed
 
@@ -253,13 +259,51 @@ def test_ask_creates_conversation_and_turn(api):
         assert len(client.get(f"/api/qa/conversations/{ids['conversation_id']}").json()["turns"]) == 2
 
 
-def test_ask_while_running_409_with_reason(api):
+def test_same_conversation_second_turn_conflicts(api):
+    from features.qa.test_compact import seed
+    from features.qa.test_runner import remote_stages
+
+    with api.connect() as (client, app):
+        remote_stages(app.state.store.config)
+        first = ask(client)
+        assert api.entered.wait(3)
+        second = ask(client, question="독립 질문")
+        assert first["conversation_id"] != second["conversation_id"]
+        cid = first["conversation_id"]
+        retry = client.post("/api/qa/ask", json={"question": "중복 질문", "conversation_id": cid})
+        assert retry.status_code == 409
+        assert client.post(f"/api/qa/conversations/{cid}/compact", json={}).status_code == 409
+        assert client.get(f"/api/qa/turns/{first['turn_id']}").status_code == 200
+        assert not api.activity
+        assert client.put("/api/qa/settings/limits", json={"max_concurrent": 2}).status_code == 200
+        with closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat:
+            waiting = seed(chat, "이전 내용 " * 1800)
+        path = f"/api/qa/conversations/{waiting}/compact"
+        compact = client.post(path, json={})
+        assert compact.status_code == 202
+        assert app.state.qa_runner.compaction_status(waiting)["stage"] == "queued"
+        assert (
+            client.post("/api/qa/ask", json={"question": "중복", "conversation_id": waiting}).status_code
+            == 409
+        )
+        assert client.post(path + "/stop").json() == {"stopped": True}
+        events = client.get(compact.json()["events"]).text
+        assert '"node":"queued"' in events and '"status":"stopped"' in events
+        api.release.set()
+
+
+def test_ask_in_another_conversation_queues_while_local_is_running(api):
     with api.connect() as (client, _):
         ask(client)
-        response = client.post("/api/qa/ask", json={"question": "두 번째"})
-        assert response.status_code == 409
-        assert "실행 중" in response.json()["detail"]
-        assert len(client.get("/api/qa/conversations").json()["items"]) == 1
+        assert api.entered.wait(3)
+        second = ask(client, question="두 번째")
+        path = f"/api/qa/turns/{second['turn_id']}"
+        queued = client.get(path).json()
+        assert (queued["status"], queued["stage"]) == ("running", "queued")
+        assert client.post(path + "/stop").json()["status"] == "stopped"
+        assert client.get(path).json()["status"] == "stopped"
+        assert len(client.get("/api/qa/conversations").json()["items"]) == 2
+        api.release.set()
 
 
 @pytest.mark.parametrize("question", ["", "  \n", "비밀" * 1001])
@@ -436,6 +480,7 @@ def test_limits_roundtrip_and_bounds(api):
             parallel_subagents="off",
             auto_compact=True,
             auto_compact_pct=100,
+            max_concurrent=3,
         )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
@@ -445,6 +490,7 @@ def test_limits_roundtrip_and_bounds(api):
                 "parallel_subagents": "off",
                 "auto_compact": True,
                 "auto_compact_pct": 100,
+                "max_concurrent": 3,
             }
         for field, value in (
             ("max_calls", 1),
@@ -453,6 +499,8 @@ def test_limits_roundtrip_and_bounds(api):
             ("time_limit_s", 601),
             ("auto_compact_pct", 0),
             ("auto_compact_pct", 101),
+            ("max_concurrent", 0),
+            ("max_concurrent", 9),
         ):
             response = client.put(
                 "/api/qa/settings/limits", json={"max_calls": 8, "time_limit_s": 90, field: value}
@@ -465,6 +513,7 @@ def test_limits_roundtrip_and_bounds(api):
             parallel_subagents="off",
             auto_compact=True,
             auto_compact_pct=100,
+            max_concurrent=3,
         )
         assert (
             client.put(
@@ -472,8 +521,11 @@ def test_limits_roundtrip_and_bounds(api):
             ).status_code
             == 200
         )
+        changed = client.put("/api/qa/settings/limits", json={"max_concurrent": 8})
+        assert changed.json()["limits"]["max_concurrent"] == 8
         limits = client.put("/api/qa/settings/limits", json={"max_calls": 8}).json()["limits"]
         assert (limits["auto_compact"], limits["auto_compact_pct"]) == (False, 73)
+        assert limits["max_concurrent"] == 8
 
 
 def test_bulk_stage_change_touches_only_seven_agent_stages(api):
@@ -524,15 +576,20 @@ def test_turn_trace_and_delete_conversation_removes_trace_files(api, monkeypatch
         assert client.get(url).status_code == 404
 
 
-def test_ask_and_poll_count_as_activity(api):
+def test_running_local_turn_and_its_poll_count_as_activity(api):
     with api.connect() as (client, _):
         client.get("/api/qa/settings")
         assert not api.activity
         assert client.post("/api/qa/ask", json={"question": ""}).status_code == 422
+        assert client.get("/api/qa/turns/999").status_code == 404
+        assert not api.activity
+        ids = ask(client)
+        assert api.entered.wait(3)
         assert api.activity
         before = len(api.activity)
-        client.get("/api/qa/turns/999")
+        client.get(f"/api/qa/turns/{ids['turn_id']}")
         assert len(api.activity) > before
+        api.release.set()
 
 
 def test_host_origin_checks_apply(api):
@@ -552,16 +609,18 @@ def test_startup_marks_interrupted_turns_failed_and_closes_runner(api):
     open_store(data, config).close()
     with closing(open_chat_store(data, config)) as chat, chat.batch() as conn:
         _, tid = persistence.create_turn(conn, "재시작 전 질문")
+        _, other = persistence.create_turn(conn, "재시작 전 두 번째 질문")
         removed, removed_turn = persistence.create_turn(conn, "삭제 대상 대화")
         conn.execute("INSERT INTO qa_turn_mail VALUES (?,10)", (removed_turn,))
     with closing(Store(data)) as mail, mail.batch() as conn:
         publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "user"})
     with api.connect() as (client, app):
         assert client.get(f"/api/qa/conversations/{removed}").status_code == 404
-        turn = client.get(f"/api/qa/turns/{tid}").json()
-        assert turn["status"] == "failed" and turn["error"] == "interrupted"
-        assert turn["events"][-1]["error"] == "interrupted"
-        assert turn["process"]["events"] == turn["events"]
+        for interrupted in (tid, other):
+            turn = client.get(f"/api/qa/turns/{interrupted}").json()
+            assert turn["status"] == "failed" and turn["error"] == "interrupted"
+            assert turn["events"][-1]["error"] == "interrupted"
+            assert turn["process"]["events"] == turn["events"]
         ids = ask(client)
         assert api.entered.wait(2)
         api.release.set()
@@ -619,7 +678,7 @@ def test_terminal_events_saved_and_retry_clears(api, ending):
         if ending == "stop":
             client.post(f"/api/qa/turns/{tid}/stop")
         elif ending == "timeout":
-            runner._timeout(runner._active)
+            timeout_turn(runner, tid)
         else:
             api.error = RuntimeError("private_details")
             api.release.set()
@@ -680,7 +739,7 @@ def test_all_ledger_sources_are_tracked_on_every_ending(api, ending):
             if ending == "stopped":
                 client.post(f"/api/qa/turns/{ids['turn_id']}/stop")
             elif ending == "timeout":
-                app.state.qa_runner._timeout(app.state.qa_runner._active)
+                timeout_turn(app.state.qa_runner, ids["turn_id"])
             else:
                 if ending == "failed":
                     api.error = RuntimeError("synthetic")
@@ -720,7 +779,7 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
             if ending == "stopped":
                 client.post(f"/api/qa/turns/{ids['turn_id']}/stop")
             elif ending == "timeout":
-                app.state.qa_runner._timeout(app.state.qa_runner._active)
+                timeout_turn(app.state.qa_runner, ids["turn_id"])
             else:
                 if ending == "failed":
                     api.error = RuntimeError("synthetic")
@@ -782,6 +841,7 @@ def test_evidence_mode_roundtrip_and_preserve_when_omitted(api):
             parallel_subagents="off",
             auto_compact=True,
             auto_compact_pct=100,
+            max_concurrent=3,
         )
 
 

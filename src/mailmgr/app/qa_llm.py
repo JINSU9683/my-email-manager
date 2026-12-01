@@ -5,14 +5,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from threading import Lock
 from time import monotonic, sleep
-from urllib.parse import urlparse
 
 from langchain_core.messages import BaseMessage, SystemMessage
 
 from mailmgr.core.jobs.gpu import GpuLease
-from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, LlmResult
-from mailmgr.core.llm.config import CLI_KINDS, load_endpoint, load_stage
-from mailmgr.core.llm.gateway import TOKENS_PER_CHAR, BudgetExhausted, input_limit
+from mailmgr.core.llm import DataClass, LlmGateway, LlmResult
+from mailmgr.core.llm.config import CLI_KINDS, is_qa_gpu_endpoint
+from mailmgr.core.llm.gateway import TOKENS_PER_CHAR, BudgetExhausted, input_chars, input_limit
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
@@ -27,6 +26,7 @@ from mailmgr.features.qa.ports import (
     usage_sink,
 )
 from mailmgr.features.qa.runner import question_cancelled
+from mailmgr.features.qa.settings import qa_route
 
 _ESTIMATED_STAGES = {"qa_semantic_search", "qa_explore"}
 
@@ -69,28 +69,26 @@ class QaLlm:
             self._on_usage(added)
 
     def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int:
-        st = load_stage(self.gateway.config, stage)
+        st, ep = qa_route(self.gateway.config, stage)
         with self._usage_lock:
             ratio = self._ratios.get((stage, st.endpoint, st.model), ratio or TOKENS_PER_CHAR)
-        total = self.gateway.input_chars(stage, ratio=ratio)
+        total = input_chars(st, ratio=ratio)
         if not body_only:
             return total
-        ep = load_endpoint(self.gateway.config, st.endpoint)
         return min(total - len(st.system_prompt or ""), input_limit(ep, st, ratio=ratio))
 
     def context_config(self) -> ContextConfig:
-        st = load_stage(self.gateway.config, "qa_main")
-        ep = load_endpoint(self.gateway.config, st.endpoint)
+        st, ep = qa_route(self.gateway.config, "qa_main")
         identity = json.dumps([ep.name, ep.kind.value, st.model, st.tool_mode], ensure_ascii=False)
         return ContextConfig(identity, st.num_ctx, st.max_tokens)
 
     def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
-        st = load_stage(self.gateway.config, "qa_main")
+        st, endpoint = qa_route(self.gateway.config, "qa_main")
         chars = len(st.system_prompt or "")
         if has_addendum and st.system_prompt:
             chars += 2
         if tools:
-            cli = load_endpoint(self.gateway.config, st.endpoint).kind in CLI_KINDS
+            cli = endpoint.kind in CLI_KINDS
             if cli or st.tool_mode == "json":
                 chars += len(json_instruction(tools, cli=cli)) + (2 if chars or has_addendum else 0)
             else:
@@ -98,8 +96,8 @@ class QaLlm:
         return chars, st.max_tokens
 
     def main_message_format(self) -> tuple[str, str]:
-        st = load_stage(self.gateway.config, "qa_main")
-        kind = load_endpoint(self.gateway.config, st.endpoint).kind
+        st, endpoint = qa_route(self.gateway.config, "qa_main")
+        kind = endpoint.kind
         return kind.value, "json" if kind in CLI_KINDS else st.tool_mode
 
     def call(
@@ -114,23 +112,17 @@ class QaLlm:
         on_thinking: Callable[[str], None] | None = None,
     ) -> LlmResult:
         deadline = monotonic() + time_left if time_left is not None else None
-        st = load_stage(self.gateway.config, stage)
+        st, ep = qa_route(self.gateway.config, stage)
         addendum = ""
         if stage == "qa_main" and messages and isinstance(messages[0], SystemMessage):
             addendum = messages[0].text
             messages = messages[1:]
-        ep = load_endpoint(self.gateway.config, st.endpoint)
         owned_main = stage == "qa_main" and graph_main_request.get()
         key = (stage, st.endpoint, st.model)
         with self._usage_lock:
             ratio = self._ratios.get(key, DEFAULT_RATIO if stage in _ESTIMATED_STAGES else TOKENS_PER_CHAR)
         sent_chars = 0
-        parsed = urlparse(ep.base_url)
-        local = (
-            ep.kind == EndpointKind.OPENAI
-            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-            and parsed.port == 11434
-        )
+        local = is_qa_gpu_endpoint(ep)
 
         def invoke() -> LlmResult:
             remaining = max(0.0, deadline - monotonic()) if deadline is not None else None
@@ -142,7 +134,7 @@ class QaLlm:
                 reserve = len(st.system_prompt or "") + (len(addendum) + 2 if addendum else 0)
                 if tools:
                     reserve += len(json_instruction(tools, cli=ep.kind in CLI_KINDS))
-                available = min(limit, self.gateway.input_chars(stage, ratio=ratio) - reserve)
+                available = min(limit, input_chars(st, ratio=ratio) - reserve)
                 fitted = trim_messages(messages, available)
                 sent_chars = sum(message_chars(m) for m in fitted) + reserve
                 if sent_chars - reserve > available:
@@ -160,6 +152,7 @@ class QaLlm:
                 input_ratio=ratio,
                 report_overflow=owned_main,
                 allow_extra_output=stage != "qa_compact",
+                route=(st, ep),
                 cancelled=question_cancelled.get(),
                 # 서버 429는 기다려 다시 보내고 그 시간은 질문 실행 시간에서 뺀다.
                 server_wait=True,

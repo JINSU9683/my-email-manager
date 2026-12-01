@@ -41,7 +41,14 @@ from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import ObservedLlm, RunResult, main_addendum, run
 from mailmgr.features.qa.ports import ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
 from mailmgr.features.qa.schema import CHAT_DB_FILE
-from mailmgr.features.qa.settings import Limits, load_limits
+from mailmgr.features.qa.settings import (
+    Limits,
+    QaRoutes,
+    load_limits,
+    qa_route,
+    remote_routes,
+    use_remote_routes,
+)
 from mailmgr.features.qa.tools import Executor
 from mailmgr.features.qa.transcript import DEFAULT_FORMAT, FORMAT_KEY, Dialogue, Transcript
 from mailmgr.features.qa.verify import VerifyFailed
@@ -58,6 +65,8 @@ class Busy(RuntimeError):
 @dataclass
 class _Execution:
     turn_id: int | None
+    instructions: str = ""
+    routes: QaRoutes | None = None
     started: float = field(default_factory=monotonic)
     cancel: Event = field(default_factory=Event)
     stage: str = "prepare"
@@ -69,8 +78,26 @@ class _Execution:
     usage: Callable[[], TokenUsage] | None = None
     baseline: TokenUsage = field(default_factory=TokenUsage)
 
+    @property
+    def remote(self) -> bool:
+        return self.routes is not None
+
     def tokens(self) -> TokenUsage:
         return self.usage() - self.baseline if self.usage is not None else TokenUsage()
+
+
+@dataclass
+class _Evaluation:
+    owner: int
+    routes: QaRoutes | None
+    parallel: bool
+    executions: dict[int, _Execution] = field(default_factory=dict)
+    stopped: bool = False
+    closing: bool = False
+
+    @property
+    def remote(self) -> bool:
+        return self.routes is not None
 
 
 def tokens_of(exc: BaseException) -> TokenUsage:
@@ -115,11 +142,10 @@ class QaRunner:
         self.config = config or default_config_store()
         self.activity, self.lock = activity, RLock()
         self.parallel_allowed = parallel_allowed
-        self._active: _Execution | None = None
+        self._requests: dict[int, _Execution] = {}
         self._manual: dict[int, _Execution] = {}
-        self._evaluation_owner: int | None = None
-        self._parallel_executions: dict[int, _Execution] | None = None
-        self._evaluation_stopped = False
+        self._evaluation: _Evaluation | None = None
+        self._standalone: dict[int, _Execution] = {}
         self._closed = False
         store = self._store()
         try:
@@ -148,18 +174,88 @@ class QaRunner:
 
     def busy(self) -> bool:
         with self.lock:
-            return self._active is not None
+            return bool(self._requests or self._standalone or self._evaluation)
 
     @property
     def running_turn_id(self) -> int | None:
         with self.lock:
-            return self._active.turn_id if self._active else None
+            return next((item.turn_id for item in self._requests.values() if item.turn_id is not None), None)
 
-    def _available(self) -> None:
+    def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("runner_closed")
-        if self._active is not None:
+
+    def _check_admission(self, conversation_id: int | None) -> None:
+        self._check_open()
+        if conversation_id in self._requests or (
+            self._evaluation is not None and not self._evaluation.remote
+        ):
             raise Busy()
+
+    def _turn_request(self, turn_id: int) -> _Execution | None:
+        return next((item for item in self._requests.values() if item.turn_id == turn_id), None)
+
+    def _enqueue(self, conversation_id: int, execution: _Execution) -> None:
+        self._requests[conversation_id] = execution
+        self._dispatch()
+        if execution.thread is None:
+            execution.events.emit(dict(type="stage", node="queued"))
+
+    def dispatch_waiting(self) -> None:
+        with self.lock:
+            self._dispatch()
+
+    def _dispatch(self) -> None:
+        """호출자가 잠금을 잡고 들어온다. 앞에서 기다리는 로컬 실행부터 시작한다."""
+        if self._closed or not any(item.thread is None for item in self._requests.values()):
+            return
+        evaluation = self._evaluation
+        if evaluation is not None and not evaluation.remote:
+            return
+        working = [item for item in self._requests.values() if item.thread is not None]
+        running = [*working, *self._standalone.values()]
+        if any(not item.remote for item in running):
+            return
+        routes = remote_routes(self.config)
+        remote = routes is not None
+        if not remote and (running or evaluation is not None):
+            return
+        slots = load_limits(self.config).max_concurrent - len(working) if remote else 1
+        for cid, execution in self._requests.items():
+            if slots <= 0:
+                break
+            if execution.thread is not None:
+                continue
+            execution.routes = routes
+            execution.stage = "prepare" if execution.turn_id is not None else "compact"
+            execution.started = monotonic()
+            execution.thread = Thread(
+                target=self._request_worker,
+                args=(cid, execution),
+                name=f"qa-turn-{execution.turn_id}" if execution.turn_id is not None else f"qa-compact-{cid}",
+                daemon=True,
+            )
+            execution.thread.start()
+            slots -= 1
+
+    def _request_worker(self, conversation_id: int, execution: _Execution) -> None:
+        try:
+            with (
+                use_remote_routes(execution.routes),
+                parallel_evaluation_calls() if execution.remote else nullcontext(),
+            ):
+                if execution.turn_id is None:
+                    self._compact_worker(conversation_id, execution.instructions, execution)
+                else:
+                    self._worker(execution)
+        finally:
+            with self.lock:
+                del self._requests[conversation_id]
+                self._dispatch()
+
+    def _activity(self, execution: _Execution) -> None:
+        if not execution.remote:
+            self.activity()
 
     def _context_config(self, deps: Deps) -> ContextConfig:
         stage = load_stage(self.config, "qa_main")
@@ -172,7 +268,7 @@ class QaRunner:
     def _context_parts(self, deps: Deps, messages: Sequence[BaseMessage], limits: Limits) -> dict[str, int]:
         parallel = limits.parallel_subagents == "auto" and self.parallel_allowed()
         profile = main_addendum(deps, limits.evidence_mode, parallel)
-        prompt = load_stage(self.config, "qa_main").system_prompt or ""
+        prompt = qa_route(self.config, "qa_main")[0].system_prompt or ""
         system = len(prompt) + len(profile) + (2 if prompt and profile else 0)
         specs = Executor(
             deps, Ledger(), Budget(), lambda: None, evidence_mode=limits.evidence_mode, parallel=parallel
@@ -254,7 +350,7 @@ class QaRunner:
 
     def start_compaction(self, conversation_id: int, instructions: str) -> None:
         with self.lock:
-            self._available()
+            self._check_admission(conversation_id)
             with closing(self._store()) as chat:
                 self._sync_purges(chat)
             value = self.context(conversation_id)
@@ -264,15 +360,10 @@ class QaRunner:
                 if part["key"] in {"summary", "messages", "tool_results"}
             ):
                 raise ValueError("too_small")
-            execution = _Execution(None, stage="compact")
-            self._active = self._manual[conversation_id] = execution
-            execution.thread = Thread(
-                target=self._compact_worker,
-                args=(conversation_id, instructions, execution),
-                name=f"qa-compact-{conversation_id}",
-                daemon=True,
+            execution = self._manual[conversation_id] = _Execution(
+                None, instructions=instructions, stage="queued"
             )
-            execution.thread.start()
+            self._enqueue(conversation_id, execution)
 
     def compaction_status(self, conversation_id: int) -> dict[str, Any] | None:
         with self.lock:
@@ -280,15 +371,28 @@ class QaRunner:
             if execution is None:
                 return None
             return {
-                "status": "running" if self._active is execution else "done",
+                "status": "done" if execution.events.finished else "running",
+                "stage": execution.stage,
                 **execution.events.snapshot(),
             }
 
+    def stop_compaction(self, conversation_id: int) -> bool:
+        with self.lock:
+            execution = self._manual.get(conversation_id)
+            if execution is None or execution.events.finished or execution.stage == "done":
+                return False
+            execution.cancel.set()
+            if execution.thread is None:
+                execution.stage = "stopped"
+                execution.events.end("stopped")
+                del self._requests[conversation_id]
+                self._dispatch()
+            return True
+
     def discard_compaction(self, conversation_id: int) -> None:
         with self.lock:
-            execution = self._manual.pop(conversation_id, None)
-            if execution is not None:
-                execution.cancel.set()
+            self.stop_compaction(conversation_id)
+            self._manual.pop(conversation_id, None)
 
     def _compact_worker(self, conversation_id: int, instructions: str, execution: _Execution) -> None:
         emit = execution.events.emit
@@ -296,7 +400,8 @@ class QaRunner:
         status = "failed"
         token = question_cancelled.set(execution.cancel.is_set)
         try:
-            self.activity()
+            self._check(execution)
+            self._activity(execution)
             with closing(self._store()) as chat, closing(Store(self.data_dir, config=self.config)) as mail:
                 deps = self.deps_factory(mail)
                 transcript = Transcript()
@@ -314,16 +419,17 @@ class QaRunner:
                     dict(type="compact_start", trigger="manual", before=before, after=None, status="running")
                 )
                 limits = load_limits(self.config)
+                wait_owner = current_thread() if execution.remote else None
                 budget = Budget(
                     limits.max_calls,
                     limits.time_limit_s,
-                    clock=lambda: monotonic() - PROCESS_RATE_LIMITER.server_delay(),
+                    clock=lambda: monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=wait_owner),
                 )
                 observed = ObservedLlm(
                     deps.llm,
                     lambda _: None,
                     emit,
-                    lambda _: self.activity(),
+                    lambda _: self._activity(execution),
                     auto_compact_pct=limits.auto_compact_pct,
                 )
                 summary, replacement = compact_messages(
@@ -341,27 +447,29 @@ class QaRunner:
                 for message in replacement:
                     message.response_metadata[FORMAT_KEY] = origin
                 after = estimate(None, sum(map(message_chars, replacement)) + overhead, ratio)
-                with self.lock, chat.batch() as conn:
-                    self._check(execution)
-                    if not conn.execute(
-                        "SELECT 1 FROM qa_conversation WHERE id=?", (conversation_id,)
-                    ).fetchone():
-                        raise InterruptedError("stopped")
-                    _check_visibility(deps.read, visible)
-                    transcript.replace_with_summary(
-                        conn,
-                        conversation_id,
-                        replacement[0],
-                        None,
-                        following=replacement[1:],
-                        visible_mails=visible,
-                    )
-                    persistence.record_compaction(
-                        conn,
-                        conversation_id,
-                        None,
-                        Compaction("manual", instructions, summary, before, after),
-                    )
+                with self.lock:
+                    with chat.batch() as conn:
+                        self._check(execution)
+                        if not conn.execute(
+                            "SELECT 1 FROM qa_conversation WHERE id=?", (conversation_id,)
+                        ).fetchone():
+                            raise InterruptedError("stopped")
+                        _check_visibility(deps.read, visible)
+                        transcript.replace_with_summary(
+                            conn,
+                            conversation_id,
+                            replacement[0],
+                            None,
+                            following=replacement[1:],
+                            visible_mails=visible,
+                        )
+                        persistence.record_compaction(
+                            conn,
+                            conversation_id,
+                            None,
+                            Compaction("manual", instructions, summary, before, after),
+                        )
+                    execution.stage = "done"
                 status = "done"
                 emit(dict(type="compact_end", trigger="manual", before=before, after=after, status=status))
                 emit(
@@ -383,12 +491,10 @@ class QaRunner:
             if status != "done":
                 emit(dict(type="compact_end", trigger="manual", before=before, after=None, status=status))
             execution.events.end(status, "compact_failed" if status == "failed" else None)
-            with self.lock:
-                self._active = None
 
     def start(self, conversation_id: int | None, question: str) -> tuple[int, int]:
         with self.lock:
-            self._available()
+            self._check_admission(conversation_id)
             store = self._store()
             try:
                 self._sync_purges(store)
@@ -397,32 +503,28 @@ class QaRunner:
                     cid, tid = persistence.create_turn(conn, question, conversation_id=conversation_id)
             finally:
                 store.close()
-            self._launch(tid)
+            self._enqueue(cid, _Execution(tid, stage="queued"))
             return cid, tid
 
     def retry(self, turn_id: int) -> tuple[int, int]:
         with self.lock:
-            self._available()
+            self._check_admission(None)
             store = self._store()
             try:
                 self._sync_purges(store)
                 self._prune(store)
                 with store.batch() as conn:
+                    turn = persistence.get_turn(conn, turn_id)
+                    if turn is None:
+                        raise KeyError(turn_id)
+                    cid = int(turn["conversation_id"])
+                    self._check_admission(cid)
                     if not persistence.retry_turn(conn, turn_id):
                         raise ValueError("invalid_retry")
-                    turn = persistence.get_turn(conn, turn_id)
-                if turn is None:
-                    raise KeyError(turn_id)
             finally:
                 store.close()
-            self._launch(turn_id)
-            return int(turn["conversation_id"]), turn_id
-
-    def _launch(self, tid: int) -> None:
-        execution = _Execution(tid)
-        self._active = execution
-        execution.thread = Thread(target=self._worker, args=(execution,), name=f"qa-turn-{tid}", daemon=True)
-        execution.thread.start()
+            self._enqueue(cid, _Execution(turn_id, stage="queued"))
+            return cid, turn_id
 
     def _check(self, execution: _Execution) -> None:
         if execution.cancel.is_set():
@@ -434,13 +536,14 @@ class QaRunner:
             execution.stage = node
             if node != "done":
                 execution.events.emit(dict(type="stage", node=node))
-        self.activity()
+        self._activity(execution)
 
     def _timeout(self, execution: _Execution) -> None:
         with self.lock:
-            if self._active is not execution and (
-                self._parallel_executions is None
-                or not any(current is execution for current in self._parallel_executions.values())
+            evaluation = self._evaluation.executions.values() if self._evaluation is not None else ()
+            if not any(
+                current is execution
+                for current in (*self._requests.values(), *self._standalone.values(), *evaluation)
             ):
                 return
             execution.cancel.set()
@@ -505,7 +608,7 @@ class QaRunner:
         timers[0].start()
         cancel_token = question_cancelled.set(execution.cancel.is_set)
         try:
-            self.activity()
+            self._activity(execution)
             deps = self.deps_factory(store)
             with self.lock:
                 execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
@@ -515,7 +618,7 @@ class QaRunner:
                 if writer is None or not trace.enabled() or execution.cancel.is_set():
                     return
                 if value.get("kind") == "model":
-                    prompt = load_stage(self.config, value["stage"]).system_prompt
+                    prompt = qa_route(self.config, value["stage"])[0].system_prompt
                     messages = value["messages"]
                     if value["stage"] == "qa_main" and messages and messages[0]["type"] == "system":
                         prompt = "\n\n".join(filter(None, (prompt, messages[0]["content"])))
@@ -712,6 +815,7 @@ class QaRunner:
                 on_measurement=measured,
                 on_compaction=save_compaction,
                 compaction_source=compact_source,
+                server_wait_thread=current_thread() if execution.remote else None,
             )
             with self.lock:
                 self._check(execution)
@@ -770,42 +874,54 @@ class QaRunner:
                 logger.warning("qa_turn_tokens_not_saved turn_id=%d", tid)
             store.close()
             mail_store.close()
-            with self.lock:
-                if self._active is execution:
-                    self._active = None
             # 내용·예외·도구 인자를 로그에 전달하지 않는다.
             logger.info("qa_turn_finished turn_id=%d seconds=%.3f", tid, monotonic() - execution.started)
 
     @contextmanager
-    def reserve_evaluation(self, *, parallel: bool = False) -> Iterator[None]:
-        """평가가 실행권을 유지한다. CLI 병렬 평가에서만 작업 스레드의 run_once를 허용한다."""
+    def reserve_evaluation(self, *, parallel: bool = False) -> Iterator[bool]:
+        """평가의 중지를 관리하고, 로컬 평가에는 단독 실행권을 준다."""
         owner = get_ident()
         with self.lock:
-            self._available()
-            self._active = _Execution(None)
-            self._evaluation_owner = owner
-            self._parallel_executions = {} if parallel else None
-            self._evaluation_stopped = False
+            self._check_open()
+            routes = remote_routes(self.config)
+            if self._evaluation is not None or not self._can_run_evaluation(routes is not None):
+                raise Busy()
+            self._evaluation = _Evaluation(owner, routes, parallel)
         try:
-            yield
+            yield routes is None
         finally:
             with self.lock:
-                if self._evaluation_owner == owner:
-                    if self._parallel_executions is not None:
-                        for execution in self._parallel_executions.values():
-                            execution.cancel.set()
-                        self._parallel_executions = None
-                    self._active = None
-                    self._evaluation_owner = None
+                self.stop_evaluation()
+                if self._evaluation is not None:
+                    self._evaluation.closing = True
+                self._reap_evaluation()
+                self._dispatch()
+
+    def _reap_evaluation(self) -> None:
+        evaluation = self._evaluation
+        if evaluation is not None and evaluation.closing and not evaluation.executions:
+            self._evaluation = None
+
+    def _can_run_evaluation(self, remote: bool) -> bool:
+        if not remote:
+            return not (self._requests or self._standalone or self._evaluation)
+        return not (
+            (self._evaluation is not None and not self._evaluation.remote)
+            or any(not item.remote for item in self._standalone.values())
+            or any(not item.remote for item in self._requests.values() if item.thread is not None)
+        )
+
+    def evaluation_activity(self) -> None:
+        with self.lock:
+            if self._evaluation is not None and not self._evaluation.remote:
+                self.activity()
 
     def stop_evaluation(self) -> None:
         with self.lock:
-            if self._evaluation_owner is not None and self._active is not None:
-                self._evaluation_stopped = True
-                self._active.cancel.set()
-                if self._parallel_executions is not None:
-                    for execution in self._parallel_executions.values():
-                        execution.cancel.set()
+            if self._evaluation is not None:
+                self._evaluation.stopped = True
+                for execution in self._evaluation.executions.values():
+                    execution.cancel.set()
 
     def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
         return self._run_once(
@@ -832,7 +948,7 @@ class QaRunner:
             )
             token = question_cancelled.set(execution.cancel.is_set)
             try:
-                self.activity()
+                self._activity(execution)
                 deps = self.deps_factory(store)
                 execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
                 return task(deps, budget, lambda: self._check(execution))
@@ -844,25 +960,31 @@ class QaRunner:
     def _run_once[T](self, execute: Callable[[_Execution, Store, Thread | None], T]) -> T:
         owner = get_ident()
         with self.lock:
-            parallel = self._parallel_executions
-            reserved = parallel is not None or self._evaluation_owner == owner
-            if reserved:
-                if self._evaluation_stopped:
+            self._check_open()
+            evaluation = self._evaluation
+            if evaluation is not None and (evaluation.parallel or evaluation.owner == owner):
+                if evaluation.stopped:
                     raise InterruptedError("stopped")
+                routes = evaluation.routes
+                executions = evaluation.executions
+                thread_budget = evaluation.remote or evaluation.parallel
             else:
-                self._available()
-            # 문항마다 새 실행 상태를 쓴다. 한 문항의 시간 초과가 다음 문항을 중지시키지 않는다.
-            execution = _Execution(None)
-            if parallel is not None:
-                if owner in parallel:
+                routes = remote_routes(self.config)
+                if not self._can_run_evaluation(routes is not None):
                     raise Busy()
-                parallel[owner] = execution
-            else:
-                self._active = execution
+                executions = self._standalone
+                thread_budget = routes is not None
+            # 문항마다 새 실행 상태를 쓴다. 한 문항의 시간 초과가 다음 문항을 중지시키지 않는다.
+            if owner in executions:
+                raise Busy()
+            execution = executions[owner] = _Execution(None, routes=routes)
         try:
             store = Store(self.data_dir, config=self.config)
             try:
-                with parallel_evaluation_calls() if parallel is not None else nullcontext() as owner_thread:
+                with (
+                    use_remote_routes(routes),
+                    parallel_evaluation_calls() if thread_budget else nullcontext() as owner_thread,
+                ):
                     return execute(execution, store, owner_thread)
             finally:
                 store.close()
@@ -872,10 +994,9 @@ class QaRunner:
             raise
         finally:
             with self.lock:
-                if parallel is not None:
-                    parallel.pop(owner)
-                elif not reserved and self._active is execution:
-                    self._active = None
+                executions.pop(owner)
+                self._reap_evaluation()
+                self._dispatch()
 
     def _save_events(
         self,
@@ -916,21 +1037,15 @@ class QaRunner:
                 persistence.save_context(conn, execution.turn_id, execution.context)
 
     def status(self, turn_id: int) -> dict[str, Any] | None:
-        self.activity()
-        store = self._store()
-        try:
-            conn = store.reader()
-            try:
-                turn = persistence.get_turn(conn, turn_id)
-            finally:
-                conn.close()
-        finally:
-            store.close()
-        if turn is None:
-            return None
         with self.lock:
-            current = self._active
+            with closing(self._store()) as store, closing(store.reader()) as conn:
+                turn = persistence.get_turn(conn, turn_id)
+            if turn is None:
+                return None
+            current = self._requests.get(turn["conversation_id"])
             if current is not None and current.turn_id == turn_id:
+                if current.thread is not None and turn["status"] == "running":
+                    self._activity(current)
                 turn.update(
                     stage=current.stage,
                     elapsed_s=monotonic() - current.started,
@@ -951,32 +1066,35 @@ class QaRunner:
 
     def stop(self, turn_id: int) -> bool:
         with self.lock:
-            current = self._active
-            tokens = None
-            if current is not None and current.turn_id == turn_id:
-                current.cancel.set()
-                tokens = current.tokens()
-            store = self._store()
-            try:
-                with store.batch() as conn:
-                    stopped = persistence.stop_turn(conn, turn_id, tokens=tokens)
-                    if stopped and current is not None and current.turn_id == turn_id:
-                        self._save_events(conn, current, "stopped")
-                    return stopped
-            finally:
-                store.close()
+            current = self._turn_request(turn_id)
+            with closing(self._store()) as store, store.batch() as conn:
+                stopped = persistence.stop_turn(conn, turn_id, tokens=current.tokens() if current else None)
+                if stopped and current is not None:
+                    current.cancel.set()
+                    self._save_events(conn, current, "stopped")
+                turn = persistence.get_turn(conn, turn_id) if stopped else None
+            if turn is not None and current is not None and current.thread is None:
+                del self._requests[turn["conversation_id"]]
+                self._dispatch()
+            return stopped
 
     def close(self) -> None:
         with self.lock:
             self._closed = True
             self.stop_evaluation()
-            current = self._active
-            if current is not None:
-                current.cancel.set()
-                if current.turn_id is not None:
-                    self.stop(current.turn_id)
-        if current is not None and current.thread is not None:
-            current.thread.join(timeout=1)
+            for execution in self._standalone.values():
+                execution.cancel.set()
+            requests = list(self._requests.items())
+            for conversation_id, execution in requests:
+                execution.cancel.set()
+                if execution.turn_id is not None:
+                    self.stop(execution.turn_id)
+                else:
+                    self.stop_compaction(conversation_id)
+        deadline = monotonic() + 1
+        for _, execution in requests:
+            if execution.thread is not None:
+                execution.thread.join(timeout=max(0.0, deadline - monotonic()))
 
 
 class SourceGone(RuntimeError):

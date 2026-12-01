@@ -1,13 +1,15 @@
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
+from mailmgr.core.llm import load_endpoint, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.gateway import LlmUnavailable, _evaluation_thread
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.features.qa import store as qa_store_module
 from mailmgr.features.qa.runner import Busy, QaRunner
-from mailmgr.features.qa.settings import Limits, save_limits
+from mailmgr.features.qa.settings import AGENT_STAGES, Limits, is_remote_only, qa_route, save_limits
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .conftest import add_mail
@@ -32,6 +34,159 @@ def wait_done(runner, tid):
 
 def make_runner(store, deps, **kwargs):
     return QaRunner(store.data_dir, lambda _: deps, config=store.config, **kwargs)
+
+
+def remote_stages(config):
+    endpoint = replace(
+        load_endpoint(config, "ollama"), name="qa-test-remote", base_url="http://127.0.0.1:8767/v1"
+    )
+    save_endpoint(config, endpoint)
+    for name in AGENT_STAGES:
+        save_stage(config, replace(load_stage(config, name), endpoint=endpoint.name))
+    assert is_remote_only(config)
+
+
+@pytest.fixture
+def controlled_questions(qa_store, monkeypatch):
+    from mailmgr.features.qa import runner as execution
+
+    add_mail(qa_store.writer, 1)
+    entered = {question: threading.Event() for question in ("first", "second", "cancelled")}
+    release = {question: threading.Event() for question in entered}
+    activity = []
+    routes = {}
+    original = execution.run
+
+    def run(question, *args, **kwargs):
+        kwargs["progress"](question)
+        kwargs["event"]({"type": "stage", "node": f"private-{question}"})
+        entered[question].set()
+        assert release[question].wait(5)
+        routes[question] = qa_route(qa_store.config, "qa_inquiry")[1].name
+        return original(question, *args, **kwargs)
+
+    monkeypatch.setattr(execution, "run", run)
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("list_mails"), tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+        activity=lambda: activity.append(1),
+    )
+    try:
+        yield runner, entered, release, activity, routes
+    finally:
+        for event in release.values():
+            event.set()
+        runner.close()
+
+
+def test_two_remote_conversations_run_concurrently(qa_store, monkeypatch):
+    from mailmgr.features.qa import runner as execution
+
+    remote_stages(qa_store.config)
+    add_mail(qa_store.writer, 1)
+    barrier = threading.Barrier(3, timeout=5)
+    original = execution.run
+    activity = []
+
+    def run(*args, **kwargs):
+        barrier.wait()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "run", run)
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("list_mails"), tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+        activity=lambda: activity.append(1),
+    )
+    try:
+        with runner.reserve_evaluation():
+            _, first = runner.start(None, "first")
+            _, second = runner.start(None, "second")
+            barrier.wait()
+        assert wait_done(runner, first)["status"] == runner.status(second)["status"] == "done"
+        assert not activity
+    finally:
+        barrier.abort()
+        runner.close()
+
+
+def test_local_stage_runs_exclusively(qa_store, controlled_questions):
+    remote_stages(qa_store.config)
+    config = qa_store.config
+    endpoint = replace(
+        load_endpoint(config, "ollama"), name="qa-test-local", base_url="http://localhost:11434/v1"
+    )
+    save_endpoint(config, endpoint)
+    save_stage(config, replace(load_stage(config, "qa_inquiry"), endpoint=endpoint.name))
+    assert not is_remote_only(config)
+    runner, entered, release, activity, routes = controlled_questions
+    _, first = runner.start(None, "first")
+    assert entered["first"].wait(3)
+    _, second = runner.start(None, "second")
+    assert runner.status(second)["stage"] == "queued"
+    assert not entered["second"].is_set()
+    release["first"].set()
+    assert entered["second"].wait(3)
+    assert runner.status(first)["status"] == "done"
+    assert activity
+    release["second"].set()
+    assert wait_done(runner, second)["status"] == "done"
+    assert set(routes.values()) == {endpoint.name}
+
+    # 진행 중인 원격 실행은 로컬로 바뀐 연결을 그 실행이 끝날 때까지 쓰지 않는다.
+    remote_stages(config)
+    entered["first"].clear()
+    release["first"].clear()
+    _, first = runner.start(None, "first")
+    assert entered["first"].wait(3)
+    save_stage(config, replace(load_stage(config, "qa_inquiry"), endpoint=endpoint.name))
+    release["first"].set()
+    assert wait_done(runner, first)["status"] == "done"
+    assert routes["first"] == "qa-test-remote"
+
+
+def test_over_limit_queues_and_runs_later(qa_store, controlled_questions):
+    remote_stages(qa_store.config)
+    # 첫 실행이 진행 중일 때 대기열에 두 요청을 넣는다.
+    qa_store.config.update_yaml(
+        "settings.yaml", lambda doc: doc.setdefault("qa", {}).update(max_concurrent=1)
+    )
+    runner, entered, release, _, _ = controlled_questions
+    runner.start(None, "first")
+    assert entered["first"].wait(3)
+    _, second = runner.start(None, "second")
+    cid, cancelled = runner.start(None, "cancelled")
+    assert (runner.status(second)["status"], runner.status(second)["stage"]) == ("running", "queued")
+    assert runner.status(cancelled)["stage"] == "queued"
+    with pytest.raises(Busy):
+        runner.start(cid, "중복")
+    assert runner.stop(cancelled)
+    assert runner.status(cancelled)["status"] == "stopped"
+    release["first"].set()
+    assert entered["second"].wait(3)
+    assert not entered["cancelled"].is_set()
+    release["second"].set()
+    assert wait_done(runner, second)["status"] == "done"
+
+
+def test_status_and_stop_address_each_execution(qa_store, controlled_questions):
+    remote_stages(qa_store.config)
+    runner, entered, release, _, _ = controlled_questions
+    _, first = runner.start(None, "first")
+    _, second = runner.start(None, "second")
+    assert entered["first"].wait(3) and entered["second"].wait(3)
+    one, two = runner.status(first), runner.status(second)
+    assert one["stage"] == "first" and two["stage"] == "second"
+    assert "private-first" not in {item.get("node") for item in two["events"]}
+    assert "private-second" not in {item.get("node") for item in one["events"]}
+    assert runner.stop(first)
+    assert runner.status(first)["status"] == "stopped"
+    assert runner.status(second)["status"] == "running"
+    release["first"].set()
+    release["second"].set()
+    assert wait_done(runner, second)["status"] == "done"
 
 
 @pytest.mark.parametrize("ending", ["done", "stopped", "failed"])
@@ -116,18 +271,18 @@ def test_start_running_then_done(qa_store):
     runner.close()
 
 
-def test_second_start_raises_busy_and_progress_visible(qa_store):
+def test_same_conversation_busy_and_progress_visible(qa_store):
     entered, release = threading.Event(), threading.Event()
     deps = setup(
         tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
     )
     runner = make_runner(qa_store, deps)
-    _, tid = runner.start(None, "질문")
+    cid, tid = runner.start(None, "질문")
     assert entered.wait(2)
     try:
         assert runner.status(tid)["stage"] == "agent"
         with pytest.raises(Busy):
-            runner.start(None, "두번째")
+            runner.start(cid, "두번째")
         with pytest.raises(Busy):
             runner.run_once("평가", [])
     finally:
@@ -262,7 +417,9 @@ def test_grace_watchdog_marks_timeout_without_waiting_for_model(qa_store, monkey
     _, tid = runner.start(None, "질문")
     assert entered.wait(2)
     try:
-        runner._timeout(runner._active)
+        running = runner._turn_request(tid)
+        assert running is not None
+        runner._timeout(running)
         assert runner.status(tid)["error"] == "timeout"
         assert runner.status(tid)["answer_md"] is None
     finally:

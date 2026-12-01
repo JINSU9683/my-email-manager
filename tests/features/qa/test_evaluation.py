@@ -590,16 +590,24 @@ def test_followups_file_well_formed():
             assert {e["message_id"] for e in turn["evidence"]} <= messages
 
 
-def test_timeout_of_one_question_does_not_stop_next_question(qa_store):
+def test_timeout_of_one_question_does_not_stop_next_question(qa_store, monkeypatch):
     runner = QaRunner(
         qa_store.data_dir,
         lambda _: setup(tool("submit_answer", answer="", not_found=[])),
         config=qa_store.config,
     )
+    executions = []
+    original = runner._execute
+
+    def remember(execution, *args, **kwargs):
+        executions.append(execution)
+        return original(execution, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "_execute", remember)
     try:
         with runner.reserve_evaluation():
             assert runner.run_once("첫 문항", []).answer.outcome == "unknown"
-            runner._timeout(runner._active)  # 첫 문항의 마무리 여유가 지난 상황
+            runner._timeout(executions[0])  # 첫 문항의 마무리 여유가 지난 상황
             assert runner.run_once("둘째 문항", []).answer.outcome == "unknown"
             assert runner.busy()
         assert not runner.busy()

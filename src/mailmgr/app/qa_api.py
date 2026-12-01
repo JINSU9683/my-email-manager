@@ -23,17 +23,8 @@ from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.runner import Busy, QaRunner
 from mailmgr.features.qa.schema import CHAT_DB_FILE
-from mailmgr.features.qa.settings import Limits, load_limits, save_limits
+from mailmgr.features.qa.settings import AGENT_STAGES, Limits, load_limits, save_limits
 
-AGENT_STAGES = (
-    "qa_main",
-    "qa_semantic_search",
-    "qa_explore",
-    "qa_verify",
-    "qa_inquiry",
-    "qa_compact",
-    "qa_coverage",
-)
 Id = Annotated[int, Path(ge=1)]
 
 
@@ -223,6 +214,13 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         runner = get_runner()
         return event_stream(lambda: runner.compaction_status(conversation_id), request, after)
 
+    @router.post("/conversations/{conversation_id}/compact/stop")
+    def stop_compaction(conversation_id: Id) -> dict[str, bool]:
+        runner = get_runner()
+        if runner.compaction_status(conversation_id) is None:
+            raise _missing()
+        return {"stopped": runner.stop_compaction(conversation_id)}
+
     def event_stream(
         status: Callable[[], dict[str, Any] | None], request: Request, after: int | None
     ) -> StreamingResponse:
@@ -333,7 +331,9 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             preserve_parallel="parallel_subagents" not in value.model_fields_set,
             preserve_auto_compact="auto_compact" not in value.model_fields_set,
             preserve_auto_compact_pct="auto_compact_pct" not in value.model_fields_set,
+            preserve_max_concurrent="max_concurrent" not in value.model_fields_set,
         )
+        get_runner().dispatch_waiting()
         return settings()
 
     @router.put("/settings/stages")
@@ -353,6 +353,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
         # 한 번의 원자적 설정 저장으로 일곱 단계만 바꾼다. 프롬프트·한도는 보존한다.
         config.update_yaml("settings.yaml", update)
+        get_runner().dispatch_waiting()
         return {"items": [asdict(load_stage(config, name)) for name in AGENT_STAGES]}
 
     return router

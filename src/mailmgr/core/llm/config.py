@@ -481,6 +481,16 @@ def is_local_ollama(ep: Endpoint) -> bool:
     )
 
 
+def is_qa_gpu_endpoint(ep: Endpoint) -> bool:
+    """질문 모델이 GPU 임대를 쓰는 로컬 Ollama 주소인지 판정한다."""
+    parsed = urlparse(ep.base_url)
+    return (
+        ep.kind == EndpointKind.OPENAI
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.port == 11434
+    )
+
+
 def stage_default(config: ConfigStore, stage: str, endpoint: str | None = None) -> StageConfig | None:
     """이 PC의 연결 목록과 단계가 쓸 연결(`endpoint`, 비우면 기본 연결)에 맞춘 패키지 기본값."""
     from mailmgr.core.llm.defaults import default_stages, for_endpoint, prefer_nemotron
