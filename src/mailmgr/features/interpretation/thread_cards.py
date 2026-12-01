@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -190,6 +190,16 @@ def thread_input(
         hashes.append((mid, source, readings))
     return ThreadInput(
         thread_id, thread["title"] or "(제목 없음)", tuple(people), tuple(members), fingerprint(hashes)
+    )
+
+
+def mark_cards_pending(conn: sqlite3.Connection, mail_ids: Iterable[int]) -> None:
+    """카드 입력 해시에 들어가지 않는 이름·제목이 보정됐으면 다시 계산하게 한다."""
+    conn.executemany(
+        "UPDATE thread_card SET input_hash='',failed_hash=NULL WHERE thread_id="
+        "(SELECT thread_id FROM thread_member WHERE mail_id=?)"
+        " AND (input_hash<>'' OR failed_hash IS NOT NULL)",
+        ((mid,) for mid in mail_ids),
     )
 
 

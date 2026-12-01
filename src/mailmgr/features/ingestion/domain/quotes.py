@@ -12,7 +12,20 @@ from datetime import datetime
 
 # 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
 _FIELD = {
-    "from": ("보낸 사람", "보낸사람", "보낸이(From)", "보낸이", "발신", "From", "发件人", "寄件者", "差出人"),
+    "from": (
+        "보낸 사람",
+        "보낸사람",
+        "보낸이",
+        "보낸 이",
+        "보내는 사람",
+        "발신",
+        "발신자",
+        "From",
+        "Sender",
+        "发件人",
+        "寄件者",
+        "差出人",
+    ),
     "sent": (
         "보낸 날짜",
         "보낸날짜",
@@ -25,19 +38,62 @@ _FIELD = {
         "送信日時",
         "日期",
     ),
-    "to": ("받는 사람", "받는사람", "받는이(To)", "받는이", "To", "收件人", "收件者", "宛先"),
+    "to": (
+        "받는 사람",
+        "받는사람",
+        "받는이",
+        "받는 이",
+        "수신",
+        "수신자",
+        "To",
+        "Recipient",
+        "Recipients",
+        "收件人",
+        "收件者",
+        "宛先",
+    ),
     "cc": ("참조", "참 조", "Cc", "CC", "抄送", "副本"),
-    "subject": ("제목", "메일 제목", "주제", "Subject", "主题", "主旨", "件名"),
+    "subject": ("제목", "제 목", "메일 제목", "주제", "Subject", "主题", "主旨", "件名"),
+    "ignored": (
+        "숨은참조",
+        "숨은 참조",
+        "숨은참조(Bcc)",
+        "숨은 참조(Bcc)",
+        "Bcc",
+        "첨부",
+        "첨부파일",
+        "Attachments",
+        "회신 대상",
+        "답장받는 사람",
+        "Reply-To",
+        "중요도",
+        "Importance",
+        "Organization",
+    ),
 }
+_FIELD_SUFFIX = {"from": "From", "sent": "Sent|Date", "to": "To", "cc": "Cc", "subject": "Subject"}
+
+
+def _field_label(key: str, name: str) -> str:
+    if key in _FIELD_SUFFIX and "가" <= name[0] <= "힣":
+        return re.escape(name) + rf"(?:\s*\((?:{_FIELD_SUFFIX[key]})\))?"
+    return re.escape(name)
+
+
 _FIELD_RE = {
     key: re.compile(
-        r"^\s*\**\s*(?:" + "|".join(re.escape(n) for n in names) + r")\s*\**\s*[:：]\**\s*(.*)$", re.I
+        r"^\s*\**\s*(?:" + "|".join(_field_label(key, n) for n in names) + r")\s*\**\s*[:：]\**\s*(.*)$", re.I
     )
     for key, names in _FIELD.items()
 }
+# CP949·UTF-8 한글의 첫 바이트는 서유럽 코덱으로 잘못 읽히면 Latin-1 인쇄 문자로 보인다.
+_MOJIBAKE_START_RE = re.compile(r"^\s*\**\s*[\xa0-\xff]")
+_MOJIBAKE_CODECS = (("cp1252", "cp949"), ("latin-1", "cp949"), ("cp1252", "utf-8"), ("latin-1", "utf-8"))
 _SEPARATOR_RE = re.compile(
-    r"^\s*-{3,}\s*(Original Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$", re.I
+    r"^\s*-{3,}\s*(Original Message|Reply Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$",
+    re.I,
 )
+_UNDERSCORE_SEPARATOR_RE = re.compile(r"^\s*_{32,}\s*$")
 
 # Gmail 한 줄 머리글: "2026년 8월 3일 (월) 오전 10:00, 이름 <주소>님이 작성:" / "On <날짜> 이름 <주소> wrote:"
 # Apple Mail 한국어 "2026. 8. 18. 오전 9:10, 이름 <주소> 작성:", 네이버 "…, 이름님이 작성한 메시지:"
@@ -46,8 +102,12 @@ _SEPARATOR_RE = re.compile(
 # 각 모양은 (날짜, 사람) 두 묶음을 돌려준다.
 _WROTE_PATTERNS = (
     re.compile(
-        r"^\s*(.*\d.*?),\s*(.+?)\s*(?:님이|이\(가\)|님의)?\s*"
-        r"(?:작성(?:하였습니다|했습니다|한 메시지)?|말)\s*[:：]?\s*$"
+        r"^\s*((?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|\d{2,4}[-./]\s*\d{1,2}[-./]\s*\d{1,4}\.?)"
+        r"(?:\s*\S+요일|\s*[（(]\S{1,3}[)）])?\s*(?:오전|오후|AM|PM)?\s*"
+        r"\d{1,2}:\d{2}(?::\d{2})?(?:\s+(?:AM|PM))?)(?:\s*,\s*|\s+)"
+        r"(.+?)\s*(?:님이|이\(가\)|님의)?\s*(?:작성(?:하였습니다|했습니다|한 메시지)?|쓰시길|말)"
+        r"\s*[:：]?\s*$",
+        re.I,
     ),
     re.compile(r"^\s*On\s+(.+?\d:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\s*,?\s+(.+?)\s+wrote:\s*$"),
     re.compile(r"^\s*在\s*(.+?\d:\d{2}(?::\d{2})?)\s*[，,]\s*(.+?)\s*写道\s*[：:]\s*$"),
@@ -226,19 +286,16 @@ def parse_header(text: str) -> QuoteHeader:
         if not line.strip():
             current = None
             continue
-        for key, rx in _FIELD_RE.items():
-            m = rx.match(line)
-            if m:
-                current = key
-                fields.setdefault(key, _header_value(m.group(1)))
-                break
-        else:
-            if current is not None:
-                previous, value = fields[current], _header_value(line)
-                separator = (
-                    "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
-                )
-                fields[current] = (previous + separator + value).strip()
+        if match := _match_field_with_fallback(line):
+            current, value = match
+            if current == "ignored":
+                current = None
+            else:
+                fields.setdefault(current, _header_value(value))
+        elif current is not None:
+            previous, value = fields[current], _header_value(line)
+            separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
+            fields[current] = (previous + separator + value).strip()
     name, addr = parse_address(fields["from"]) if "from" in fields else (None, None)
     return QuoteHeader(
         raw=text.strip(),
@@ -287,13 +344,17 @@ def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
         k += 1
     block: list[str] = []
     j = k
+    current = None
     while j < len(lines):
         if not lines[j].strip():
             ahead = next((n for n in range(j, len(lines)) if lines[n].strip()), None)
             if ahead is None or header_field(lines[ahead]) is None:
                 break
             j = ahead
-        if header_field(lines[j]) is None:
+        key = header_field(lines[j])
+        if key is not None:
+            current = key
+        elif current != "ignored" or not _ignored_continuation(lines[j], lines[j + 1 : k + 65]):
             break
         block.append(lines[j])
         j += 1
@@ -331,11 +392,42 @@ def restored_subject(subject: str | None, parent_subject: str | None) -> str | N
     return value if sum(c.isalnum() for c in value) >= 2 else strip_reply_prefix(parent_subject)
 
 
-def header_field(line: str) -> str | None:
+def _match_field(line: str) -> tuple[str, str] | None:
     for key, rx in _FIELD_RE.items():
-        if rx.match(line):
-            return key
+        if match := rx.match(line):
+            return key, match.group(1)
     return None
+
+
+def _match_field_with_fallback(line: str) -> tuple[str, str] | None:
+    match = _match_field(line)
+    if match is not None or not _MOJIBAKE_START_RE.match(line):
+        return match
+    for mistaken_codec, correct_codec in _MOJIBAKE_CODECS:
+        try:
+            recovered = line.encode(mistaken_codec).decode(correct_codec)
+        except UnicodeError:
+            continue
+        if match := _match_field(recovered):
+            return match
+    return None
+
+
+def header_field(line: str) -> str | None:
+    match = _match_field_with_fallback(line)
+    return match[0] if match is not None else None
+
+
+def _ignored_continuation(line: str, following: list[str]) -> bool:
+    if line[0:1].isspace():
+        return True
+    # 들여쓰기가 사라진 줄은 빈 줄 전에 다음 항목이 있을 때만 머리글로 본다.
+    for next_line in following:
+        if not next_line.strip():
+            break
+        if header_field(next_line) is not None:
+            return True
+    return False
 
 
 def _header_block_at(lines: list[str], i: int, *, any_start: bool = False) -> int:
@@ -346,7 +438,7 @@ def _header_block_at(lines: list[str], i: int, *, any_start: bool = False) -> in
     """
     first = header_field(lines[i])
     # 구분선 바로 뒤에서는 제목·날짜부터 시작하는 머리 블록도 받는다(Thunderbird·네이버 "전달된 메시지")
-    if first is None or (first != "from" and not any_start):
+    if first in (None, "ignored") or (first != "from" and not any_start):
         return -1
     j = i + 1
     seen = {first}
@@ -355,11 +447,17 @@ def _header_block_at(lines: list[str], i: int, *, any_start: bool = False) -> in
         key = header_field(lines[j])
         if key is None:
             # 제목은 빈 줄 또는 다음 항목까지 이어질 수 있다. 본문과 머리글의 빈 줄은 보존한다.
-            if not lines[j].strip() or (current != "subject" and not lines[j][0:1].isspace()):
+            if not lines[j].strip():
+                break
+            if current == "ignored":
+                if not _ignored_continuation(lines[j], lines[j + 1 : i + 65]):
+                    break
+            elif current != "subject" and not lines[j][0:1].isspace():
                 break
             j += 1
             continue
-        seen.add(key)
+        if key != "ignored":
+            seen.add(key)
         current = key
         j += 1
     if "from" in seen and len(seen) >= 3 and ("sent" in seen or "subject" in seen):
@@ -487,17 +585,21 @@ def _split_flat(text: str) -> list[Segment]:
                 header = strict
             i += 1
             continue
-        if _SEPARATOR_RE.match(line):
+        separator = _SEPARATOR_RE.match(line)
+        if separator or _UNDERSCORE_SEPARATOR_RE.match(line):
             end = _header_block_at(lines, i + 1, any_start=True) if i + 1 < len(lines) else -1
-            flush()
-            kind = "quote"
             if end > 0:
+                flush()
+                kind = "quote"
                 header = parse_header("\n".join(lines[i + 1 : end]))
                 i = end
-            else:
+                continue
+            if separator:
+                flush()
+                kind = "quote"
                 header = QuoteHeader(raw=line.strip())
                 i += 1
-            continue
+                continue
         end = _header_block_at(lines, i)
         if end > 0:
             flush()

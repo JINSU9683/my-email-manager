@@ -42,6 +42,7 @@ from mailmgr.features.ingestion.domain.props import (
     PR_MESSAGE_FLAGS,
     PR_RTF_COMPRESSED,
     PR_SEARCH_KEY,
+    AttachmentBag,
     MessageBag,
     attachment_int,
     attachment_text,
@@ -314,32 +315,27 @@ class Capturer:
         return mail_id, raw_id
 
     def _insert_mail_row(self, bag: MessageBag, raw_id: int | None, embedded_in: int | None) -> int:
-        sender_name, sender_addr = bag.sender()
         sk = bag.raw(PR_SEARCH_KEY)
         ci = bag.raw(PR_CONVERSATION_INDEX)
         cur = self.conn.execute(
             "INSERT INTO mail (search_key, internet_message_id, fallback_key, canonical_raw_id, subject,"
             " sender_name, sender_address, sent_at, received_at, conversation_index, conversation_topic,"
             " in_reply_to, references_header, message_class, embedded_in_attachment_id, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                sk.hex() if sk else None,
-                _clean_id(bag.text(PR_INTERNET_MESSAGE_ID)),
-                fallback_key(bag),
-                raw_id,
-                bag.subject(),
-                sender_name,
-                sender_addr,
-                iso_utc(bag.time(PR_CLIENT_SUBMIT_TIME)),
-                iso_utc(bag.time(PR_MESSAGE_DELIVERY_TIME)),
-                ci.hex() if ci else None,
-                bag.text(PR_CONVERSATION_TOPIC),
-                _clean_id(bag.text(PR_IN_REPLY_TO)),
-                bag.text(PR_INTERNET_REFERENCES),
-                bag.text(PR_MESSAGE_CLASS),
-                embedded_in,
-                now_utc(),
-            ),
+            " VALUES (:search_key, :internet_message_id, :fallback_key, :canonical_raw_id, :subject,"
+            " :sender_name, :sender_address, :sent_at, :received_at, :conversation_index,"
+            " :conversation_topic,"
+            " :in_reply_to, :references_header, :message_class, :embedded_in_attachment_id, :created_at)",
+            {
+                **mail_text_fields(bag),
+                "search_key": sk.hex() if sk else None,
+                "fallback_key": fallback_key(bag),
+                "canonical_raw_id": raw_id,
+                "sent_at": iso_utc(bag.time(PR_CLIENT_SUBMIT_TIME)),
+                "received_at": iso_utc(bag.time(PR_MESSAGE_DELIVERY_TIME)),
+                "conversation_index": ci.hex() if ci else None,
+                "embedded_in_attachment_id": embedded_in,
+                "created_at": now_utc(),
+            },
         )
         return _rowid(cur)
 
@@ -356,19 +352,17 @@ class Capturer:
             cur = self.conn.execute(
                 "INSERT INTO attachment (mail_id, ordinal, filename, mime, content_id, size, blob_hash, "
                 "method,"
-                " is_inline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    mail_id,
-                    ordinal,
-                    attachment_text(att, PR_ATTACH_LONG_FILENAME, codec)
-                    or attachment_text(att, PR_ATTACH_FILENAME, codec),
-                    attachment_text(att, PR_ATTACH_MIME_TAG, codec),
-                    attachment_text(att, PR_ATTACH_CONTENT_ID, codec),
-                    att.size,
-                    att.blob_hash,
-                    method,
-                    1 if attachment_int(att, PR_ATTACHMENT_HIDDEN) else 0,
-                ),
+                " is_inline) VALUES (:mail_id, :ordinal, :filename, :mime, :content_id, :size, :blob_hash,"
+                " :method, :is_inline)",
+                {
+                    **attachment_text_fields(att, codec),
+                    "mail_id": mail_id,
+                    "ordinal": ordinal,
+                    "size": att.size,
+                    "blob_hash": att.blob_hash,
+                    "method": method,
+                    "is_inline": int(bool(attachment_int(att, PR_ATTACHMENT_HIDDEN))),
+                },
             )
             if att.embedded is not None:
                 # 첨부 안의 메일도 메일 행이 된다(사본 없음, 부모 첨부를 가리킨다).
@@ -427,6 +421,29 @@ class Capturer:
         if mail is not None and mail["canonical_raw_id"] != raw_id and _body_changed(self, mail, captured):
             self.conn.execute("UPDATE mail SET canonical_raw_id = ? WHERE id = ?", (raw_id, copy["mail_id"]))
             publish(self.conn, MAIL_CAPTURED, {"mail_id": copy["mail_id"]})
+
+
+def mail_text_fields(bag: MessageBag) -> dict[str, str | None]:
+    sender_name, sender_address = bag.sender()
+    return {
+        "subject": bag.subject(),
+        "sender_name": sender_name,
+        "sender_address": sender_address,
+        "conversation_topic": bag.text(PR_CONVERSATION_TOPIC),
+        "internet_message_id": _clean_id(bag.text(PR_INTERNET_MESSAGE_ID)),
+        "in_reply_to": _clean_id(bag.text(PR_IN_REPLY_TO)),
+        "references_header": bag.text(PR_INTERNET_REFERENCES),
+        "message_class": bag.text(PR_MESSAGE_CLASS),
+    }
+
+
+def attachment_text_fields(att: AttachmentBag, codec: str | None) -> dict[str, str | None]:
+    return {
+        "filename": attachment_text(att, PR_ATTACH_LONG_FILENAME, codec)
+        or attachment_text(att, PR_ATTACH_FILENAME, codec),
+        "mime": attachment_text(att, PR_ATTACH_MIME_TAG, codec),
+        "content_id": attachment_text(att, PR_ATTACH_CONTENT_ID, codec),
+    }
 
 
 def upsert_folder(conn: sqlite3.Connection, source_id: int, folder_key: str, path: str) -> int:

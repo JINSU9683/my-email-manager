@@ -1,14 +1,25 @@
 """복원 조건·삭제 연동·읽기 전용 진단의 회귀 시험."""
 
 import json
-from datetime import UTC
+from datetime import UTC, datetime
 
+import compressed_rtf  # type: ignore[import-untyped]
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from mailmgr.app.quote_failures_api import make_router
 from mailmgr.core.jobs import JobRunner, JobState
+from mailmgr.features.ingestion.domain.props import (
+    PR_BODY,
+    PR_HTML,
+    PR_INTERNET_CPID,
+    PR_RTF_COMPRESSED,
+    PT_BINARY,
+    PT_LONG,
+    PT_STRING8,
+    Prop,
+)
 from mailmgr.features.ingestion.domain.quotes import (
     Person,
     Segment,
@@ -16,7 +27,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     parse_header,
     split_text,
 )
-from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION, Normalizer
+from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
 from mailmgr.features.triage.service import current_state
 
@@ -43,6 +54,116 @@ def test_header_people_and_missing(labels: tuple, prefix: str, separator: str) -
     assert parse_header("To: Hong, Jinsu").to == (Person("Hong, Jinsu", None),)
 
 
+@pytest.mark.parametrize(
+    ("sender", "recipient"),
+    [("Sender", "Recipient"), ("Sender", "Recipients"), ("보낸 이", "받는 이"), ("발신자", "수신자")],
+)
+def test_sender_and_recipient_aliases_form_a_quote(sender: str, recipient: str) -> None:
+    text = f"답장\n\n{sender}: original@test\nSent: 2026-03-01 09:00\n{recipient}: receiver@test\n\n인용"
+    _, quote = split_text(text)
+    assert quote.kind == "quote"
+    assert quote.header is not None
+    assert quote.header.sender_address == "original@test"
+    assert quote.header.to == (Person(None, "receiver@test"),)
+
+
+@pytest.mark.parametrize(
+    ("codec", "misread_as"), [("cp949", "cp1252"), ("utf-8", "cp1252"), ("utf-8", "latin-1")]
+)
+def test_parse_mojibake_header_keeps_raw_text(codec: str, misread_as: str) -> None:
+    raw = (
+        ("보낸 사람: original@test\n보낸 날짜: 2026-03-01 09:00\n받는 사람: receiver@test")
+        .encode(codec)
+        .decode(misread_as)
+    )
+    header = parse_header(raw)
+    assert header.sender_address == "original@test"
+    assert header.sent_local == datetime(2026, 3, 1, 9)
+    assert header.to == (Person(None, "receiver@test"),)
+    assert header.raw == raw
+
+
+@pytest.mark.parametrize(
+    "body_kind", ["plain", "html", "html-meta", "html-border", "rtf", "rtf-html", "rtf-text"]
+)
+@pytest.mark.parametrize("encoding", ["cp949", "utf-8"])
+def test_normalization_restores_quote_from_misdecoded_pst_body(
+    env: tuple, body_kind: str, encoding: str
+) -> None:
+    store, cap, scan, folder = env
+    header = (
+        "보낸 사람: 김민수 <original@test>\n보낸 날짜: 2026년 3월 1일 오전 9:00\n"
+        "받는 사람: receiver@test\n제목: 이전 메일"
+    )
+    bag = mail(
+        "misencoded", subject="RE: 이전 메일", sender=("부모", "parent@test"), to=[], minutes=0, html=""
+    )
+    bag.props[PR_INTERNET_CPID] = Prop(PT_LONG, (1252).to_bytes(4, "little"))
+    reply = "답장 드립니다."
+    quote = "인용 본문의 한글 문장입니다."
+    plain = f"{reply}\n\n{header}\n\n{quote}"
+    attr = 'style="border-top:solid #E1E1E1"' if body_kind == "html-border" else 'id="divRplyFwdMsg"'
+    lines = header.replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+    html = f"<p>{reply}</p><div {attr}>{lines}</div><p>{quote}</p>"
+    if body_kind.startswith("html"):
+        if body_kind == "html-meta":
+            html = '<meta charset="windows-1252">' + html
+        bag.props[PR_HTML] = Prop(PT_BINARY, html.encode(encoding))
+    else:
+        del bag.props[PR_HTML]
+        if body_kind == "plain":
+            bag.props[PR_BODY] = Prop(PT_STRING8, plain.encode(encoding))
+        else:
+            rtf_type = {"rtf-html": rb"\fromhtml1", "rtf-text": rb"\fromtext"}.get(body_kind, b"")
+            preamble = rb"{\rtf1\ansi\ansicpg1252" + rtf_type + rb"\deff0{\fonttbl{\f0\fcharset0 Arial;}}\f0 "
+            source = html if body_kind == "rtf-html" else plain
+            rtf = b"".join(
+                rb"\par " if byte == 10 else rb"\'" + f"{byte:02x}".encode() if byte >= 128 else bytes([byte])
+                for byte in source.encode(encoding)
+            )
+            if body_kind == "rtf-html":
+                rtf = rb"{\*\htmltag1 " + rtf + b"}"
+            bag.props[PR_RTF_COMPRESSED] = Prop(PT_BINARY, compressed_rtf.compress(preamble + rtf + b"}"))
+    mid = put(cap, scan, folder, bag)
+    store.writer.commit()
+    runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=UTC)})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+
+    # 판 7에 저장된 본문도 새 수집 이벤트 없이 원본 바이트로 다시 만든다.
+    with store.batch() as conn:
+        conn.execute(
+            "UPDATE mail_body SET normalizer_version=7, new_body_md='broken' WHERE mail_id=?", (mid,)
+        )
+        conn.execute("UPDATE body_block SET text_md='broken' WHERE mail_id=?", (mid,))
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    body = store.writer.execute(
+        "SELECT new_body_md,normalizer_version FROM mail_body WHERE mail_id=?", (mid,)
+    ).fetchone()
+    assert tuple(body) == (reply, NORMALIZER_VERSION)
+    assert (
+        store.writer.execute(
+            "SELECT text_md FROM body_block WHERE mail_id=? AND kind='new'", (mid,)
+        ).fetchone()[0]
+        == reply
+    )
+
+    row = store.writer.execute(
+        "SELECT b.text_md, m.sender_name, m.sender_address, m.sent_at, m.subject, r.address"
+        " FROM body_block b JOIN mail m ON m.id=b.quoted_mail_id"
+        " JOIN recipient r ON r.mail_id=m.id WHERE b.mail_id=? AND b.kind='quote' AND m.is_restored=1",
+        (mid,),
+    ).fetchone()
+    assert row is not None
+    assert tuple(row) == (
+        quote,
+        "김민수",
+        "original@test",
+        "2026-03-01T09:00:00Z",
+        "이전 메일",
+        "receiver@test",
+    )
+
+
 @pytest.mark.parametrize("date", ["2026-99-99 09:00", "2026년 13월 1일 오전 9:00", "알 수 없는 시각"])
 def test_invalid_date_is_a_missing_field(date: str) -> None:
     assert missing_fields(parse_header(f"From: sender@test\nSent: {date}\nTo: receiver@test")) == ["sent"]
@@ -51,6 +172,93 @@ def test_invalid_date_is_a_missing_field(date: str) -> None:
 def test_headerless_angle_quote_is_a_failure() -> None:
     quote = split_text("답변\n> 인용 본문")[1]
     assert missing_fields(quote.header) == ["sender", "sent", "to"]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "숨은참조",
+        "숨은 참조",
+        "BCC",
+        "bcc",
+        "숨은참조(Bcc)",
+        "첨부",
+        "첨부파일",
+        "Attachments",
+        "회신 대상",
+        "답장받는 사람",
+        "Reply-To",
+        "중요도",
+        "Importance",
+        "Organization",
+    ],
+)
+@pytest.mark.parametrize("indent", ["  ", ""])
+def test_ignored_header_field_ends_previous_value_but_keeps_quote(label: str, indent: str) -> None:
+    raw = (
+        "From: sender@test\nCc: copy@test\n"
+        f"{label}: hidden@test\n{indent}folded@test\n"
+        "Sent: 2026-12-01 09:00\nTo: recipient@test"
+    )
+    segments = split_text("답장\n\n" + raw + "\n\n인용")
+    assert [s.kind for s in segments] == ["new", "quote"]
+    assert segments[1].text == "인용"
+    header = segments[1].header
+    assert header is not None
+    assert header.cc == (Person(None, "copy@test"),)
+    assert header.to == (Person(None, "recipient@test"),)
+    assert header.sent_local == datetime(2026, 12, 1, 9)
+
+
+def test_body_without_blank_line_after_ignored_field_is_kept() -> None:
+    segments = split_text(
+        "답장\nFrom: sender@test\nSent: 2026-12-01 09:00\nTo: recipient@test\n첨부: 보고서\n인용 본문"
+    )
+    assert [s.kind for s in segments] == ["new", "quote"]
+    assert segments[1].text == "인용 본문"
+
+
+@pytest.mark.parametrize("separator", ["-----Reply Message-----", "_" * 32])
+@pytest.mark.parametrize("date_label", ["날짜(Date)", "날 짜(Date)"])
+def test_localized_header_after_reply_separator(separator: str, date_label: str) -> None:
+    raw = (
+        f"답장\n{separator}\n{date_label}: 2026-12-01 09:00\n"
+        "보내는 사람(From): sender@test\n수신: recipient@test\n제 목(Subject): 원본\n\n인용"
+    )
+    segments = split_text(raw)
+    assert [s.kind for s in segments] == ["new", "quote"]
+    assert segments[0].text == "답장"
+    assert segments[1].text == "인용"
+    header = segments[1].header
+    assert header is not None
+    assert header.sender_address == "sender@test"
+    assert header.to == (Person(None, "recipient@test"),)
+    assert header.subject == "원본"
+    assert parse_header("제 목: 원본").subject == "원본"
+
+
+@pytest.mark.parametrize("ending", ["이(가) 작성:", " 쓰시길:", " 작성:"])
+def test_localized_one_line_reply_starts_with_date(ending: str) -> None:
+    segments = split_text(f"답장\n2026년 12월 1일 오전 9:00 김민수{ending}\n인용")
+    assert [s.kind for s in segments] == ["new", "quote"]
+    header = segments[1].header
+    assert header is not None
+    assert header.sender_name == "김민수"
+    assert header.sent_local == datetime(2026, 12, 1, 9)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "수신: 확인했습니다\n날짜: 2026-12-01 09:00\n제 목: 메모",
+        "보고서 작성:\n확인했습니다",
+        "보고서 2026-12-01 09:00, 김민수 작성:\n확인했습니다",
+        "________________________________\nBcc: hidden@test\n첨부: 보고서\n본문",
+    ],
+)
+def test_body_labels_and_misc_fields_do_not_start_quotes(text: str) -> None:
+    segments = split_text(text)
+    assert [(s.kind, s.text) for s in segments] == [("new", text)]
 
 
 def test_subject_closing_angle_on_continuation_is_not_a_quote_prefix() -> None:

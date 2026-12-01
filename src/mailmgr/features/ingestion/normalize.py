@@ -60,7 +60,9 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 
 # 5: 본문 링크 주소를 `글자 (주소)`로 남김
 # 6: 인용의 인용 분리, 여러 메일 프로그램 머리글, 받는 사람 없는 복원(2026-11-26)
-NORMALIZER_VERSION = 6
+# 7: 인용 머리글 인코딩 복원, 항목 이름·무시할 항목·한 줄 머리글·구분선 확장
+# 8: 코드 페이지를 모를 때와 잘못된 서유럽 표시를 보정할 때 CP949를 먼저 시도
+NORMALIZER_VERSION = 8
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다

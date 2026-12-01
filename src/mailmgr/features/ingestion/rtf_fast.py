@@ -12,6 +12,13 @@ import re
 import struct
 import zlib
 
+from mailmgr.features.ingestion.domain.props import (
+    codec_for_codepage,
+    decode_mail_text,
+    is_western_codec,
+    recover_korean_text,
+)
+
 _INIT_DICT = (
     b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript "
     b"\\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par "
@@ -111,16 +118,7 @@ class Unsupported(Exception):
     """빠른 경로가 다루지 않는 구조. 호출자는 RTFDE로 넘어간다."""
 
 
-def _decode(data: bytes, codec: str) -> str:
-    try:
-        return data.decode(codec)
-    except UnicodeDecodeError:
-        return data.decode(codec, errors="replace")
-    except LookupError:
-        return data.decode("cp1252", errors="replace")
-
-
-def _font_table(rtf: bytes) -> dict[int, str]:
+def _font_table(rtf: bytes, default_codec: str = "cp1252") -> dict[int, str]:
     m = re.search(rb"\{\\fonttbl", rtf[:65536])
     if m is None:
         return {}
@@ -151,8 +149,69 @@ def _font_table(rtf: bytes) -> dict[int, str]:
             cpg = re.search(rb"\\cpg(\d+)", text)
             if cpg is not None:
                 page = int(cpg.group(1))
-        table[int(num.group(1))] = f"cp{page}" if page is not None else "cp1252"
+        table[int(num.group(1))] = codec_for_codepage(page, default=default_codec)
     return table
+
+
+_PURE_HIDDEN = _HIDDEN | {b"pict", b"stylesheet", b"info", b"object", b"header", b"footer"}
+_RTF_TEXT_ESCAPES = str.maketrans({"\\": r"\\", "{": r"\{", "}": r"\}", "\r": r"\u13 ", "\n": r"\u10 "})
+
+
+def repair_hex_text(rtf: bytes, default_codec: str) -> str:
+    """순수 RTF의 잘못 표시된 16진 텍스트만 고쳐 두 렌더러가 읽을 문자열을 만든다."""
+    if rb"\'" not in rtf:
+        return rtf.decode("latin-1")
+    fonts = {font: is_western_codec(codec) for font, codec in _font_table(rtf, default_codec).items()}
+    default_western = is_western_codec(default_codec)
+    if not default_western and not any(fonts.values()):
+        return rtf.decode("latin-1")
+
+    western, uc, hidden = default_western, 1, False
+    stack: list[tuple[bool, int, bool]] = []
+    skip = written = start = end = 0
+    hexes = bytearray()
+    out: list[str] = []
+
+    def flush() -> None:
+        nonlocal written
+        if hexes:
+            if recovered := recover_korean_text(bytes(hexes)):
+                out.append(rtf[written:start].decode("latin-1"))
+                out.append(r"{\uc0 " + recovered.translate(_RTF_TEXT_ESCAPES) + "}")
+                written = end
+            hexes.clear()
+
+    for token in _TOKEN.finditer(rtf):
+        word, arg, hex_byte, symbol, brace, text, _ = token.groups()
+        if hex_byte is not None:
+            if skip:
+                skip -= 1
+            elif western and not hidden:
+                if not hexes:
+                    start = token.start()
+                hexes.append(int(hex_byte, 16))
+                end = token.end()
+            continue
+        flush()
+        if brace == b"{":
+            stack.append((western, uc, hidden))
+            skip = 0
+        elif brace == b"}" and stack:
+            western, uc, hidden = stack.pop()
+            skip = 0
+        elif symbol == b"*" or word in _PURE_HIDDEN:
+            hidden = True
+        elif word is not None:
+            skip = uc if word == b"u" else 0
+            if word == b"f" and arg is not None:
+                western = fonts.get(int(arg), default_western)
+            elif word == b"uc" and arg is not None:
+                uc = int(arg)
+        elif skip and (text is not None or symbol is not None):
+            skip = max(0, skip - (len(text) if text is not None else 1))
+    flush()
+    out.append(rtf[written:].decode("latin-1"))
+    return "".join(out)
 
 
 def deencapsulate_html(rtf: bytes) -> str:
@@ -179,7 +238,7 @@ def deencapsulate_html(rtf: bytes) -> str:
     def flush() -> None:
         if hexbuf:
             if not htmlrtf and not hidden:
-                out.append(_decode(bytes(hexbuf), codec))
+                out.append(decode_mail_text(bytes(hexbuf), codec, fallback_codecs=()))
             hexbuf.clear()
 
     def emit(text: str) -> None:
@@ -269,7 +328,7 @@ def deencapsulate_html(rtf: bytes) -> str:
                 text = stripped[cut:]
                 if not text:
                     continue
-            emit(text.decode("latin-1") if text.isascii() else _decode(text, "utf-8"))
+            emit(text.decode("utf-8", errors="replace"))
     flush()
     # RTFDE는 HTML 결과의 줄바꿈 없는 공백을 엔터티로 바꾼다.
     return "".join(out).replace("\xa0", "&nbsp;")
