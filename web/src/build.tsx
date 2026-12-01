@@ -34,6 +34,7 @@ const STAGE: Record<string, string> = { 'ingestion.pst_capture': 'PST 가져오�
 const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback: '대체 PST', skipped: '건너뜀', failed: '동기화 실패', pst: '대기 PST 읽기', locked: 'Outlook이 사용 중 · 야간에 다시 시도' }
 const BUILD_KIND: Record<string, string> = { initial: '처음 가져오기', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기', hourly: '1시간 수집', nightly: '야간 동기화', sync: '지금 동기화' }
 BUILD_KIND.rules = '등재 규칙 적용'
+BUILD_KIND.quote_reparse = '인용 다시 파싱'
 STAGE['app.pending_pst'] = '대기 PST 읽기'
 STAGE['app.outlook_sync'] = 'Outlook 동기화'
 STAGE['interpretation.recent'] = '최근 메일부터 AI 정리'

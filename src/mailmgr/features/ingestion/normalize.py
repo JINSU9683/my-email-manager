@@ -828,6 +828,16 @@ def _rowid(cur: sqlite3.Cursor) -> int:
     return cur.lastrowid
 
 
+def quote_failure_count(conn: sqlite3.Connection, mail_id: int) -> int:
+    """원본도 복원 메일도 잇지 못한 인용 블록 수(인용 진단 "복원 실패"의 대상)."""
+    return int(
+        conn.execute(
+            "SELECT count(*) FROM body_block WHERE mail_id=? AND kind='quote' AND quoted_mail_id IS NULL",
+            (mail_id,),
+        ).fetchone()[0]
+    )
+
+
 def normalization_pending() -> tuple[str, tuple[Any, ...]]:
     return (
         "m.is_restored=0 AND (m.captured_event_id>m.normalization_attempted_event_id"
@@ -895,6 +905,8 @@ class NormalizeJob:
                 self._attempt(ctx, norm, int(ref.split(":")[1]))
             after = refs[-1] if refs else str(cursor or "")
             return BatchResult(after, len(refs), not refs, remaining=ctx.failed_count("normalize", after))
+        if "reparse_mail_ids" in ctx.params:
+            return self._reparse(ctx, cursor, norm)
         if "wave_limit" in ctx.params:
             return self._wave(ctx, cursor, norm)
         # 수집 이벤트를 이미 소비했어도 정규화 규칙 판이 바뀌면 원본에서 다시 만든다.
@@ -957,6 +969,34 @@ class NormalizeJob:
         ctx.isolate("normalize", f"mail:{mid}", partial(norm.normalize, mid))
         ctx.conn.execute(
             "UPDATE mail SET normalization_attempted_event_id=captured_event_id WHERE id=?", (mid,)
+        )
+
+    def _reparse(self, ctx: BatchContext, cursor: Any, norm: Normalizer) -> BatchResult:
+        """인용 진단의 다시 파싱: 판·수집 사건과 상관없이 고른 메일을 저장된 원본에서 다시 정규화한다.
+
+        미해결 정규화 실패가 남은 메일도 다시 시도한다(`isolate`가 성공하면 해결한다). 결과 수는 진행 위치와
+        함께 저장해 일시정지·재시작 뒤에도 잇는다.
+        """
+        ids = [int(mid) for mid in ctx.params["reparse_mail_ids"]]
+        state: dict[str, int] = dict(cursor or {"after": 0, "parsed": 0, "fixed": 0, "still": 0, "errors": 0})
+        after = state["after"]
+        batch = ids[after : after + self.batch_size]
+        for mid in batch:
+            row = ctx.conn.execute("SELECT is_restored FROM mail WHERE id=?", (mid,)).fetchone()
+            if row is None or row[0]:
+                continue  # 그 사이 지워졌거나 복원 메일로 바뀐 메일
+            failures = ctx.failures
+            self._attempt(ctx, norm, mid)
+            state["parsed"] += 1
+            if ctx.failures > failures:
+                state["errors"] += 1
+            elif quote_failure_count(ctx.conn, mid):
+                state["still"] += 1
+            else:
+                state["fixed"] += 1
+        state["after"] = after + len(batch)
+        return BatchResult(
+            state, len(batch), state["after"] >= len(ids), total=len(ids), remaining=len(ids) - state["after"]
         )
 
     def _wave(self, ctx: BatchContext, cursor: Any, norm: Normalizer) -> BatchResult:

@@ -55,7 +55,17 @@ WAVE_PIPELINE = tuple(
 )
 WAVE_SIZES = {"initial": 200, "pst_add": 200, "hourly": 50, "nightly": 200, "sync": 200}
 Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
+# 인용 진단의 다시 파싱(수집 설계 "인용 진단에서 다시 파싱"). 단계는 요청이 정한다.
+QUOTE_REPARSE = "quote_reparse"
 T = TypeVar("T")
+
+
+class BuildExistsError(RuntimeError):
+    """같은 종류의 빌드가 이미 대기·진행·일시정지 중이다."""
+
+    def __init__(self, build_id: int) -> None:
+        super().__init__(f"빌드 {build_id}")
+        self.build_id = build_id
 
 
 def _wave_steps(size: int, number: int) -> list[tuple[str, dict[str, Any]]]:
@@ -89,8 +99,13 @@ def enqueue(
     *,
     steps: Sequence[tuple[str, dict[str, Any]]] | None = None,
     params: dict[str, Any] | None = None,
+    exclusive: bool = False,
 ) -> int | None:
-    if kind not in {"initial", "pst_add", "retry", "rebuild_index", "rules", *RUN_KINDS}:
+    """빌드를 큐에 넣는다. `exclusive`면 같은 종류가 대기·진행·일시정지 중일 때 `BuildExistsError`를 낸다.
+
+    확인과 넣기는 한 쓰기 트랜잭션(BEGIN IMMEDIATE)이라 같은 요청이 겹쳐도 하나만 들어간다.
+    """
+    if kind not in {"initial", "pst_add", "retry", "rebuild_index", "rules", QUOTE_REPARSE, *RUN_KINDS}:
         raise ValueError("지원하지 않는 빌드 종류")
     if kind in RUN_KINDS:
         with store.batch() as conn:
@@ -213,6 +228,14 @@ def enqueue(
         else:
             steps.append(("search.index", {}))
     with store.batch() as conn:
+        if exclusive:
+            active = conn.execute(
+                "SELECT id FROM build WHERE kind=? AND state IN ('queued','running','paused')"
+                " ORDER BY id LIMIT 1",
+                (kind,),
+            ).fetchone()
+            if active:
+                raise BuildExistsError(int(active[0]))
         if kind == "hourly":
             conn.execute("DELETE FROM setting WHERE key='schedule.hourly_skipped'")
         bid = conn.execute(

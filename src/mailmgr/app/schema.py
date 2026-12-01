@@ -216,3 +216,42 @@ CREATE INDEX reset_carry_open ON reset_carry(applied_at, old_mail_id);
 """,
     )
 )
+
+# 인용 진단의 다시 파싱 빌드(수집 설계 "인용 진단에서 다시 파싱"). 7과 같은 방식으로 CHECK만 넓힌다.
+APP_MIGRATIONS.append(
+    Migration(
+        "app",
+        10,
+        """
+CREATE TABLE build_new (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN
+        ('initial','pst_add','retry','rebuild_index','hourly','nightly','sync','rules','quote_reparse')),
+    state TEXT NOT NULL CHECK(state IN ('queued','running','paused','done','failed','cancelled')),
+    params TEXT NOT NULL DEFAULT '{}',
+    prepared INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    pause_reason TEXT
+);
+INSERT INTO build_new SELECT * FROM build;
+CREATE TABLE build_step_new (
+    id INTEGER PRIMARY KEY,
+    build_id INTEGER NOT NULL REFERENCES build_new(id),
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    params TEXT NOT NULL,
+    job_id INTEGER REFERENCES job(id),
+    result TEXT,
+    UNIQUE(build_id, seq)
+);
+INSERT INTO build_step_new SELECT * FROM build_step;
+DROP TABLE build_step;
+DROP TABLE build;
+ALTER TABLE build_new RENAME TO build;
+ALTER TABLE build_step_new RENAME TO build_step;
+CREATE INDEX build_queue ON build(state,id);
+""",
+    )
+)
