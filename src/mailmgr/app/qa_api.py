@@ -60,6 +60,11 @@ class TitleIn(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class CompactIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    instructions: str = Field(default="", max_length=500)
+
+
 class StagesIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     endpoint: str = Field(min_length=1, max_length=64)
@@ -149,6 +154,27 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
                 raise _missing()
         return {"status": "ok"}
 
+    @router.get("/conversations/{conversation_id}/context")
+    def conversation_context(conversation_id: Id) -> dict[str, Any]:
+        try:
+            return get_runner().context(conversation_id)
+        except KeyError:
+            raise _missing() from None
+
+    @router.post("/conversations/{conversation_id}/compact", status_code=202)
+    def compact_conversation(conversation_id: Id, value: CompactIn | None = None) -> dict[str, str]:
+        try:
+            get_runner().start_compaction(conversation_id, value.instructions if value else "")
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from None
+        except KeyError:
+            raise _missing() from None
+        except ValueError as exc:
+            if str(exc) != "too_small":
+                raise
+            raise HTTPException(400, "too_small") from None
+        return {"events": f"/api/qa/conversations/{conversation_id}/compact/events"}
+
     @router.delete("/conversations/{conversation_id}")
     def delete(conversation_id: Id) -> dict[str, str]:
         runner, store = get_runner(), get_store()
@@ -161,6 +187,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             for turn in value["turns"]:
                 if turn["status"] == "running":
                     runner.stop(turn["id"])
+            runner.discard_compaction(conversation_id)
             with chat.batch() as conn:
                 ids = persistence.delete_conversation(conn, conversation_id)
             trace.remove(store.data_dir, ids)
@@ -186,9 +213,21 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     def events(
         turn_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
     ) -> StreamingResponse:
-        nonlocal connections
         runner = get_runner()
-        if runner.status(turn_id) is None:
+        return event_stream(lambda: runner.status(turn_id), request, after)
+
+    @router.get("/conversations/{conversation_id}/compact/events")
+    def compaction_events(
+        conversation_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
+    ) -> StreamingResponse:
+        runner = get_runner()
+        return event_stream(lambda: runner.compaction_status(conversation_id), request, after)
+
+    def event_stream(
+        status: Callable[[], dict[str, Any] | None], request: Request, after: int | None
+    ) -> StreamingResponse:
+        nonlocal connections
+        if status() is None:
             raise _missing()
         if after is None:
             try:
@@ -216,7 +255,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             cursor, heartbeat = after, monotonic()
             try:
                 while not await request.is_disconnected():
-                    turn = runner.status(turn_id)
+                    turn = status()
                     if turn is None:
                         return
                     for value in turn["events"]:
@@ -289,9 +328,11 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     def limits(value: QaDocument) -> dict[str, Any]:
         save_limits(
             get_store().config,
-            Limits(value.max_calls, value.time_limit_s, value.evidence_mode, value.parallel_subagents),
+            Limits(**value.model_dump()),
             preserve_mode="evidence_mode" not in value.model_fields_set,
             preserve_parallel="parallel_subagents" not in value.model_fields_set,
+            preserve_auto_compact="auto_compact" not in value.model_fields_set,
+            preserve_auto_compact_pct="auto_compact_pct" not in value.model_fields_set,
         )
         return settings()
 

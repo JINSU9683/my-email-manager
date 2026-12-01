@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from mailmgr.core.events import MAIL_PURGED, advance, cursor_of
 from mailmgr.core.store import Store, now_utc, savepoint
+from mailmgr.features.qa.compact import Compaction, Measurement
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.events import EventBuffer, upgrade_explore_trace
 from mailmgr.features.qa.ports import MainContext, TokenUsage
@@ -347,6 +348,69 @@ def save_context(conn: sqlite3.Connection, turn_id: int, ctx: MainContext) -> bo
     return result.rowcount > 0
 
 
+def load_measurement(conn: sqlite3.Connection, conversation_id: int) -> Measurement | None:
+    row = conn.execute("SELECT * FROM qa_context WHERE conversation_id=?", (conversation_id,)).fetchone()
+    if row is None:
+        return None
+    return Measurement(
+        MainContext(row["tokens"], row["input_limit"], row["sent_chars"]),
+        row["message_chars"],
+        row["model"],
+        bool(row["valid"]),
+        row["overhead_chars"],
+    )
+
+
+def save_measurement(conn: sqlite3.Connection, conversation_id: int, value: Measurement) -> None:
+    conn.execute(
+        "INSERT INTO qa_context VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(conversation_id) DO UPDATE SET "
+        "model=excluded.model,tokens=excluded.tokens,input_limit=excluded.input_limit,"
+        "sent_chars=excluded.sent_chars,message_chars=excluded.message_chars,valid=1,"
+        "overhead_chars=excluded.overhead_chars",
+        (
+            conversation_id,
+            value.model,
+            value.context.tokens,
+            value.context.limit,
+            value.context.sent_chars,
+            value.message_chars,
+            value.overhead_chars,
+        ),
+    )
+
+
+def record_compaction(
+    conn: sqlite3.Connection, conversation_id: int, turn_id: int | None, value: Compaction
+) -> None:
+    stamp = now_utc()
+    conn.execute(
+        "INSERT INTO qa_compaction"
+        "(conversation_id,turn_id,trigger,instructions,summary,before,after,created_at)"
+        " VALUES(?,?,?,?,?,?,?,?)",
+        (
+            conversation_id,
+            turn_id,
+            value.trigger,
+            value.instructions,
+            value.summary,
+            value.before,
+            value.after,
+            stamp,
+        ),
+    )
+    conn.execute("UPDATE qa_context SET valid=0 WHERE conversation_id=?", (conversation_id,))
+    conn.execute("UPDATE qa_conversation SET updated_at=? WHERE id=?", (stamp, conversation_id))
+
+
+def compactions(conn: sqlite3.Connection, conversation_id: int) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM qa_compaction WHERE conversation_id=? ORDER BY id", (conversation_id,)
+        )
+    ]
+
+
 def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
     """실패·중지된 마지막 턴을 같은 번호로 되돌린다. 완료 턴은 다시 쓰지 않는다."""
     with savepoint(conn, "qa_retry"):
@@ -363,7 +427,13 @@ def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
             return False
         conn.execute("DELETE FROM qa_citation WHERE turn_id=?", (turn_id,))
         conn.execute("DELETE FROM qa_turn_mail WHERE turn_id=?", (turn_id,))
+        conn.execute("DELETE FROM qa_compaction WHERE turn_id=?", (turn_id,))
         Transcript().drop_turn(conn, turn_id)
+        conn.execute(
+            "UPDATE qa_context SET valid=0"
+            " WHERE conversation_id=(SELECT conversation_id FROM qa_turn WHERE id=?)",
+            (turn_id,),
+        )
         _touch(conn, turn_id)
     return True
 
@@ -425,6 +495,7 @@ def get_conversation(conn: sqlite3.Connection, conversation_id: int) -> dict[str
     if row is None:
         return None
     result = dict(row)
+    result["compactions"] = compactions(conn, conversation_id)
     result["turns"] = [
         get_turn(conn, r[0])
         for r in conn.execute(
@@ -473,16 +544,6 @@ def previous_turns(
             ]
             turns.append(turn)
     return turns
-
-
-def save_summary(conn: sqlite3.Connection, conversation_id: int, summary: str, upto_seq: int) -> None:
-    """1,500자 이내 요약과 요약에 들어간 마지막 순번을 함께 갱신한다."""
-    if len(summary) > 1500 or upto_seq < 0:
-        raise ValueError("invalid_summary")
-    conn.execute(
-        "UPDATE qa_conversation SET summary=?,summary_upto_seq=?,updated_at=? WHERE id=?",
-        (summary, upto_seq, now_utc(), conversation_id),
-    )
 
 
 def _numeric(value: object) -> bool:
@@ -549,6 +610,10 @@ def get_eval(conn: sqlite3.Connection, run_id: int | None = None) -> dict[str, A
 
 def save_process(conn: sqlite3.Connection, turn_id: int, process: Mapping[str, object]) -> None:
     conn.execute("UPDATE qa_turn SET process=? WHERE id=?", (_json(process), turn_id))
+
+
+def save_notices(conn: sqlite3.Connection, turn_id: int, notices: Sequence[str]) -> None:
+    conn.execute("UPDATE qa_turn SET notices=? WHERE id=?", (_json(notices), turn_id))
 
 
 def rename_conversation(conn: sqlite3.Connection, conversation_id: int, title: str) -> bool:

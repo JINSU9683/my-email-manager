@@ -1,21 +1,8 @@
-from mailmgr.features.qa.domain.context import history_text, plan_compaction
+from mailmgr.features.qa.domain.context import history_text
 
 
 def turn(seq: int, text: str = "가" * 200) -> dict[str, object]:
     return {"seq": seq, "status": "done", "outcome": "answered", "question": "질문", "answer_md": text}
-
-
-def test_compaction_starts_over_70_percent_and_stops_under_50() -> None:
-    turns = [turn(i) for i in range(1, 6)]
-    assert plan_compaction(turns, input_chars=2000, fixed_chars=100) == ()
-    selected = plan_compaction(turns, input_chars=1500, fixed_chars=100)
-    assert [t["seq"] for t in selected] == [1, 2]
-    assert 100 + len(history_text(turns[2:])) <= 1500 * 0.5
-
-
-def test_latest_turn_never_summarized() -> None:
-    turns = [turn(1), turn(2, "가" * 2000)]
-    assert [t["seq"] for t in plan_compaction(turns, input_chars=1000)] == [1]
 
 
 def test_history_strips_cite_links_and_skips_failed_turns() -> None:

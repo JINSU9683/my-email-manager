@@ -189,7 +189,7 @@ def test_legacy_conversation_bootstraps_from_history_and_continues_numbers(qa_st
     chat_db.writer.execute(
         "INSERT INTO qa_citation(turn_id,number,kind,mail_id) VALUES (?,8,'mail',1)", (tid,)
     )
-    store.save_summary(chat_db.writer, cid, "옛 요약", 0)
+    chat_db.writer.execute("UPDATE qa_conversation SET summary=? WHERE id=?", ("옛 요약", cid))
     deps = setup(tool("list_mails", group_by="date"), tool("submit_answer", answer="", not_found=[]))
     runner = make_runner(qa_store, deps)
     try:

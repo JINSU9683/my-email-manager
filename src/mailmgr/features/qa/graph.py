@@ -16,8 +16,19 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
+from mailmgr.core.llm.gateway import ContextOverflow
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message
-from mailmgr.features.qa.compact import compact, message_chars, trim_messages
+from mailmgr.features.qa.compact import (
+    Compaction,
+    ContextFull,
+    Measurement,
+    compact_messages,
+    estimate,
+    measure,
+    message_chars,
+    threshold,
+    trim_messages,
+)
 from mailmgr.features.qa.coverage import (
     COVERAGE_MIN_S,
     MAX_LISTED,
@@ -40,9 +51,19 @@ from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
-from mailmgr.features.qa.ports import AttemptUsage, Deps, MainContext, QaLlm, TokenUsage, usage_sink
+from mailmgr.features.qa.ports import (
+    DEFAULT_RATIO,
+    AttemptUsage,
+    ContextConfig,
+    Deps,
+    MainContext,
+    QaLlm,
+    TokenUsage,
+    graph_main_request,
+    usage_sink,
+)
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.skills import skill_catalog
+from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, skill_catalog
 from mailmgr.features.qa.tools import (
     MAIN_TOOLS,
     SUBAGENT_TOOLS,
@@ -86,8 +107,6 @@ class RunResult:
     main_calls: int
     llm_calls: int
     research_count: int
-    summary: str = ""
-    summary_upto_seq: int = 0
     # 러너가 채운다: 이 실행이 쓴 모델 토큰 누적(실패한 시도 포함).
     tokens: TokenUsage = field(default_factory=TokenUsage)
 
@@ -180,10 +199,12 @@ class ObservedLlm:
         progress: Callable[[str], None] = lambda _: None,
         *,
         observe_context: Callable[[MainContext], None] = lambda _: None,
+        auto_compact_pct: int = 100,
     ) -> None:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
         self.observe_context = observe_context
+        self.auto_compact_pct = auto_compact_pct
         self.stage_calls: dict[str, int] = {}
         self._tool_usage: dict[str, TokenUsage] = {}
         self._calls_lock = Lock()
@@ -198,9 +219,15 @@ class ObservedLlm:
             finally:
                 self._worker_llm.reset(token)
 
-    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
+    def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int:
         llm = self._worker_llm.get() or self.llm
+        if ratio is not None:
+            return llm.input_chars(stage, body_only=body_only, ratio=ratio)
         return llm.input_chars(stage, body_only=True) if body_only else llm.input_chars(stage)
+
+    def context_config(self) -> ContextConfig:
+        config = getattr(self.llm, "context_config", None)
+        return config() if config is not None else ContextConfig("", 0, 0)
 
     def usage(self) -> TokenUsage:
         return (self._worker_llm.get() or self.llm).usage()
@@ -221,7 +248,7 @@ class ObservedLlm:
         main_request: tuple[int, int] | None,
     ) -> None:
         context = None
-        threshold = 0
+        cutoff = 0
         last = (
             next((a for a in reversed(attempts) if a.tokens.input > 0), None)
             if main_request is not None
@@ -230,7 +257,7 @@ class ObservedLlm:
         if main_request is not None and last is not None and last.context_limit > 0:
             sent_chars, max_tokens = main_request
             context = MainContext(last.tokens.input, last.context_limit, sent_chars)
-            threshold = context.limit - max_tokens
+            cutoff = threshold(context.limit, max_tokens, self.auto_compact_pct)
         with self._calls_lock:
             if attempts and (call_id := tool_call_id.get() or batch_call_id.get()) is not None:
                 total = self._tool_usage.get(call_id, TokenUsage())
@@ -245,7 +272,7 @@ class ObservedLlm:
                             type="context",
                             tokens=context.tokens,
                             limit=context.limit,
-                            threshold=threshold,
+                            threshold=cutoff,
                             estimated=False,
                         )
                     )
@@ -389,6 +416,26 @@ def _after_verify(state: Mapping[str, Any]) -> str:
     return "compose" if state.get("verified") is not None else "agent"
 
 
+def main_addendum(deps: Deps, evidence_mode: EvidenceMode, parallel: bool) -> str:
+    identity = deps.read.identity()
+    profile = [f"사용자 이름: {identity.names}", f"내 주소: {identity.addresses}"]
+    if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
+        profile.append(f"내 소속: {affiliation}")
+    if identity.work:
+        profile.append(f"내 주요 업무: {identity.work}")
+    return "\n\n".join(
+        filter(
+            None,
+            (
+                package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else "",
+                package_prompt("qa_main.parallel").strip() if parallel else "",
+                "\n".join(profile),
+                skill_catalog(deps.skills),
+            ),
+        )
+    )
+
+
 def build_graph(
     question: str,
     history: Sequence[Turn] = (),
@@ -401,6 +448,7 @@ def build_graph(
     event: Callable[[dict[str, Any]], None] | None = None,
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
     observe_context: Callable[[MainContext], None] = lambda _: None,
+    observe_measurement: Callable[[Measurement], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
@@ -412,6 +460,12 @@ def build_graph(
     visible_mails: set[int] | None = None,
     start_number: int = 1,
     turn_id: int | None = None,
+    measurement: Measurement | None = None,
+    auto_compact: bool = True,
+    auto_compact_pct: int = 100,
+    skill_names: Sequence[str] = (),
+    compaction_source: Callable[[], list[BaseMessage]] | None = None,
+    on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
 ) -> Any:
     for previous in history:
         citations = previous.get("citations")
@@ -436,8 +490,25 @@ def build_graph(
             with trace_lock:
                 batch_traces.setdefault(call_id, []).append(entry)
 
+    measurement_size = 0
+    measurement_model = ""
+    measurement_overhead = 0
+
+    def measured(context: MainContext) -> None:
+        nonlocal measurement
+        measurement = Measurement(
+            context, measurement_size, measurement_model, overhead_chars=measurement_overhead
+        )
+        observe_context(context)
+        observe_measurement(measurement)
+
     observed = ObservedLlm(
-        deps.llm, model_trace if parallel else trace, event, node_progress, observe_context=observe_context
+        deps.llm,
+        model_trace if parallel else trace,
+        event,
+        node_progress,
+        observe_context=measured,
+        auto_compact_pct=auto_compact_pct,
     )
     emit = event or (lambda _: None)
     scope = partial(observed.worker_scope, deps.subagent_scope) if deps.subagent_scope is not None else None
@@ -450,24 +521,10 @@ def build_graph(
         executor = Executor(deps, ledger, budget, check_cancel)
     search_summaries: dict[int, str | None] = {}
     search_responses: list[list[int]] = []
-    saved_summary, saved_seq = summary, summary_upto_seq
-    addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
-    if parallel:
-        addendum = "\n\n".join(filter(None, (addendum, package_prompt("qa_main.parallel").strip())))
-    catalog = skill_catalog(deps.skills)
-    base_prompt_chars = len(package_prompt("qa_main"))
+    read_skills = list(skill_names)
     format_for = getattr(observed.llm, "main_message_format", lambda: DEFAULT_FORMAT)
     message_format = format_for()
     prefix = f"turn-{turn_id or len(transcript or ())}-" if transcript else ""
-
-    def system_addendum() -> str:
-        identity = deps.read.identity()
-        profile = [f"사용자 이름: {identity.names}", f"내 주소: {identity.addresses}"]
-        if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
-            profile.append(f"내 소속: {affiliation}")
-        if identity.work:
-            profile.append(f"내 주요 업무: {identity.work}")
-        return "\n\n".join(filter(None, (addendum, "\n".join(profile), catalog)))
 
     def append(
         messages: list[BaseMessage],
@@ -479,6 +536,7 @@ def build_graph(
         metadata = {**message.response_metadata, FORMAT_KEY: message_format}
         if skill is not None:
             metadata[SKILL_KEY] = skill
+            read_skills.append(skill[0])
         message = message.model_copy(update={"response_metadata": metadata})
         messages.append(message)
         on_messages([message], [sorted(set(mails))])
@@ -576,7 +634,6 @@ def build_graph(
         return missing if sent_back and missing else []
 
     def prepare(state: _State) -> dict[str, Any]:
-        nonlocal saved_summary, saved_seq
         guard()
         messages = list(transcript or ())
         today = deps.now().date().isoformat()
@@ -613,22 +670,7 @@ def build_graph(
                 descriptors.append(descriptor)
             previous_turns.append({**turn, "citations": descriptors})
         blocked = refs - {row.mail_id for row in deps.read.rows(sorted(refs))}
-        if not blocked:
-            base_chars = (
-                base_prompt_chars
-                + len(system_addendum())
-                + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
-            )
-            saved_summary, saved_seq = compact(
-                previous_turns,
-                llm=observed,
-                budget=budget,
-                check_cancel=guard,
-                fixed_chars=base_chars + len(context),
-                summary=summary,
-                summary_upto_seq=summary_upto_seq,
-            )
-        previous = history_text(previous_turns, summary=saved_summary, summary_upto_seq=saved_seq)
+        previous = history_text(previous_turns, summary=summary, summary_upto_seq=summary_upto_seq)
         if previous:
             append(messages, HumanMessage("이전 대화(도구 기록 없음)\n" + previous), sorted(refs))
             if blocked:
@@ -637,11 +679,11 @@ def build_graph(
         return {"messages": messages}
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
-        nonlocal message_format
+        nonlocal message_format, measurement, measurement_size, measurement_model
         guard()
         message_format = format_for()
         raw = list(state["messages"])
-        profile = system_addendum()
+        profile = main_addendum(deps, evidence_mode, parallel)
         retry_from = state.get("retry_from")
         attempt = observed.main_calls + 1
 
@@ -658,41 +700,157 @@ def build_graph(
             )
 
         specs = (SUBMIT,) if final else executor.specs
-        reserve = (
-            base_prompt_chars
-            + len(profile)
-            + 2
-            + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
-        )
-        context = list(raw)
-        for indices in search_responses[:-2]:
-            for index in indices:
-                if short := search_summaries[index]:
-                    context[index] = context[index].model_copy(update={"content": short})
-        available = deps.llm.input_chars("qa_main") - reserve
-        messages = trim_messages(context, available)
-        if sum(message_chars(m) for m in messages) > available:
-            for index, short in search_summaries.items():
-                if short and isinstance(messages[index], HumanMessage):
-                    context[index] = context[index].model_copy(update={"content": short})
-            messages = trim_messages(context, available)
-        limit_message = None
-        if final:
-            limit_message = HumanMessage(
-                "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
-                "근거가 없으면 빈 답을 제출하세요."
+        reserve, _ = observed.main_request_overhead(specs, has_addendum=bool(profile))
+        reserve += len(profile)
+        config = observed.context_config()
+        if measurement is not None and measurement.model != config.model:
+            measurement = None
+        cutoff = threshold(config.limit, config.max_tokens, auto_compact_pct)
+        capacity = threshold(config.limit, config.max_tokens, 100)
+        legacy_room = deps.llm.input_chars("qa_main") - reserve if not config.limit else 0
+
+        def sending_copy() -> list[BaseMessage]:
+            messages = list(raw)
+            for indices in search_responses[:-2]:
+                for index in indices:
+                    if short := search_summaries[index]:
+                        messages[index] = messages[index].model_copy(update={"content": short})
+            return messages
+
+        def estimate_now() -> tuple[int, float | None]:
+            size = sum(map(message_chars, sending_copy()))
+            tokens, _, ratio = measure(config.model, measurement, size, reserve)
+            return tokens, ratio
+
+        def announce() -> None:
+            if config.limit:
+                emit(
+                    dict(
+                        type="context",
+                        tokens=estimate_now()[0],
+                        limit=config.limit,
+                        threshold=cutoff,
+                        estimated=True,
+                    )
+                )
+
+        def compress(trigger: str) -> bool:
+            nonlocal measurement
+            before, ratio = estimate_now()
+            emit(dict(type="compact_start", trigger=trigger, before=before, after=None, status="running"))
+            try:
+                source = compaction_source() if compaction_source is not None else raw
+                summary, replacement = compact_messages(
+                    source,
+                    llm=observed,
+                    budget=budget,
+                    check_cancel=guard,
+                    today=deps.now().date().isoformat(),
+                    skills=deps.skills,
+                    names=read_skills,
+                    ratio=ratio,
+                )
+            except InterruptedError:
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
+                raise
+            except Exception:
+                guard()
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="failed"))
+                emit(dict(type="notice", code="compact_failed"))
+                executor.notices.append("compact_failed")
+                return False
+            if observed.main_calls:
+                replacement.append(HumanMessage(f"새 질문: {question}"))
+            if final:
+                replacement.append(limit_message)
+            replacement = [
+                m.model_copy(
+                    update={"response_metadata": {**m.response_metadata, FORMAT_KEY: message_format}}
+                )
+                for m in replacement
+            ]
+            after = estimate(None, sum(map(message_chars, replacement)) + reserve, ratio)
+            try:
+                on_compaction(Compaction(trigger, "", summary, before, after), replacement)
+            except InterruptedError:
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
+                raise
+            except Exception:
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="failed"))
+                raise
+            if measurement is not None:
+                measurement = replace(measurement, valid=False)
+            raw[:] = replacement
+            executor.keep_read_skills(
+                m.response_metadata[SKILL_MESSAGE_KEY]
+                for m in replacement
+                if SKILL_MESSAGE_KEY in m.response_metadata and m.text.startswith(SKILL_BANNER)
             )
-            messages.append(limit_message)
-        if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
+            search_summaries.clear()
+            search_responses.clear()
+            emit(dict(type="compact_end", trigger=trigger, before=before, after=after, status="done"))
+            announce()
+            return True
+
+        def send(safety_room: int | None = None) -> Any:
+            nonlocal measurement_size, measurement_model, measurement_overhead
+            guard()
+            messages = sending_copy()
+            size = sum(map(message_chars, messages))
+            tokens, _, ratio = measure(config.model, measurement, size, reserve)
+            if config.limit:
+                available = size + int((capacity - tokens) / (ratio or DEFAULT_RATIO))
+            else:
+                available = legacy_room
+            if safety_room is not None:
+                available = min(available, safety_room)
+            if sum(map(message_chars, messages)) > available:
+                messages = trim_messages(messages, available)
+            if sum(map(message_chars, messages)) > available:
+                for index, short in search_summaries.items():
+                    if short and isinstance(messages[index], HumanMessage):
+                        messages[index] = messages[index].model_copy(update={"content": short})
+            if sum(map(message_chars, messages)) > available:
+                raise ContextFull("context_full")
+            measurement_size = sum(map(message_chars, messages))
+            measurement_model = config.model
+            measurement_overhead = reserve
+            sent = [SystemMessage(profile), *model_messages(messages, message_format)]
+            token = graph_main_request.set(bool(config.limit))
+            try:
+                return deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
+            finally:
+                graph_main_request.reset(token)
+
+        limit_message = HumanMessage(
+            "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
+            "근거가 없으면 빈 답을 제출하세요."
+        )
+        if final:
+            append(raw, limit_message)
+        announce()
+        if auto_compact and config.limit:
+            for _ in range(5):
+                if estimate_now()[0] < cutoff or not compress("auto"):
+                    break
+        try:
+            try:
+                result = send()
+            except ContextOverflow as exc:
+                compacted = auto_compact and compress("overflow")
+                if not compacted and exc.retry_chars is None:
+                    raise ContextFull("context_full") from None
+                try:
+                    result = send(None if compacted else exc.retry_chars)
+                except ContextOverflow:
+                    raise ContextFull("context_full") from None
+        except ContextFull:
+            if config.limit:
+                raise
             if retry_from is not None:
                 return {"verified": retry_from}
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
-        if limit_message is not None:
-            append(raw, limit_message)
-        try:
-            sent = [SystemMessage(profile), *model_messages(messages, message_format)]
-            result = deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
         except InterruptedError:
             raise
         except Exception as exc:
@@ -1076,8 +1234,6 @@ def build_graph(
                 budget.calls,
                 observed.calls,
                 ledger.research_used,
-                saved_summary,
-                saved_seq,
             ),
         }
 
@@ -1113,6 +1269,7 @@ def run(
     event: Callable[[dict[str, Any]], None] | None = None,
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
     observe_context: Callable[[MainContext], None] = lambda _: None,
+    observe_measurement: Callable[[Measurement], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
@@ -1124,6 +1281,12 @@ def run(
     visible_mails: set[int] | None = None,
     start_number: int = 1,
     turn_id: int | None = None,
+    measurement: Measurement | None = None,
+    auto_compact: bool = True,
+    auto_compact_pct: int = 100,
+    skill_names: Sequence[str] = (),
+    compaction_source: Callable[[], list[BaseMessage]] | None = None,
+    on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -1139,6 +1302,7 @@ def run(
         event=event,
         observe_ledger=observe_ledger,
         observe_context=observe_context,
+        observe_measurement=observe_measurement,
         summary=summary,
         summary_upto_seq=summary_upto_seq,
         evidence_mode=evidence_mode,
@@ -1150,6 +1314,12 @@ def run(
         visible_mails=visible_mails,
         start_number=start_number,
         turn_id=turn_id,
+        measurement=measurement,
+        auto_compact=auto_compact,
+        auto_compact_pct=auto_compact_pct,
+        skill_names=skill_names,
+        compaction_source=compaction_source,
+        on_compaction=on_compaction,
     )
     initial: _State = dict(
         messages=[],

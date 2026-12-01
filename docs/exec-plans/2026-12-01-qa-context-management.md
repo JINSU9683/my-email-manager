@@ -149,7 +149,7 @@ last_updated: 2026-12-01
   - 그래프: 메인 호출 직전 추정 ≥ 한계면 압축(최대 5회), 공급사 문맥 초과 오류면 1회 압축 후 재호출, 요약 실패면 안내 `compact_failed`로 축소 진행. 사건 `compact_start`·`compact_end`(`trigger`, `before`, `after`, `status`)와 추정 `context` 사건(`estimated: true`).
   - 압축 기록: 대화, 이어지는 첫 턴, 종류, 지시문, 요약, 전·후 추정 토큰, 시각. 압축 전 메시지는 지운다.
   - API: `GET /api/qa/conversations/{id}/context` → `{tokens, estimated, limit, threshold, auto_compact, auto_compact_pct, breakdown: [{key, tokens}], last_compaction}`(`key`: `system`·`tools`·`summary`·`messages`·`tool_results`·`reserve`·`free`), `POST /api/qa/conversations/{id}/compact {instructions?}` → 202(실행 중 409, 추정 2,000 미만이면 400 `too_small`), 대화 응답에 `compactions`.
-- [ ] **Step 1: 실패하는 시험**(`test_compact.py`)
+- [x] **Step 1: 실패하는 시험**(`test_compact.py`)
   - `test_estimate_and_threshold_values`: 측정 10,000 + 2,000자 × 0.5 = 11,000, 측정 없음 → 비율 0.5. `threshold(65536, 8192, 100) == 57344`, `pct 50 → 28672`.
   - `test_auto_compact_before_main_call_when_over_threshold`: 압축 뒤 문맥이 요약 메시지로 시작, `chat.db`에 압축 전 메시지 없음, 압축 기록 1개, 같은 턴이 답을 냄.
   - `test_mid_turn_compaction_repeats_question`.
@@ -163,10 +163,10 @@ last_updated: 2026-12-01
   - `test_skill_reinject_limits`: 스킬 3개(각 추정 6,000·3,000·3,000토큰) → 5,000 넘는 것은 이름만, 합계 25,000 안에서 최근 것부터.
   - `test_trim_not_before_auto_compact`: `num_ctx 65536, max_tokens 8192`, 비율 0.5에서 글자 40,000자 문맥 → 생략 없음. 압축 5회 뒤에도 넘칠 때만 생략.
   - 서브 에이전트 입력 한도가 토큰 추정 기준인지 `test_semantic_search.py`·`test_explore.py`에 한 개씩.
-- [ ] **Step 2:** FAIL 확인
-- [ ] **Step 3:** 구현
-- [ ] **Step 4:** PASS
-- [ ] **Step 5:** 커밋 `feat: 토큰 기준 자동·수동 압축과 문맥 내역 API`
+- [x] **Step 2:** FAIL 확인
+- [x] **Step 3:** 구현
+- [x] **Step 4:** PASS
+- [x] **Step 5:** 커밋 `feat: 토큰 기준 자동·수동 압축과 문맥 내역 API`
 
 (Task 4 Files에 더함: `src/mailmgr/core/llm/gateway.py`(`input_chars`·`input_limit`이 측정 비율을 받을 수 있게), `src/mailmgr/app/qa_llm.py`, `src/mailmgr/features/qa/skills.py`, `semantic_search`·`explore` 서브 에이전트의 입력 예산 계산.)
 

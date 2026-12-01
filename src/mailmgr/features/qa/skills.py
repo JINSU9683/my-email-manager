@@ -12,6 +12,8 @@ from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
+from langchain_core.messages import BaseMessage, HumanMessage
+
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.llm.tools import ToolSpec
 
@@ -23,6 +25,7 @@ _HEAD = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
 SKILL_BANNER = "[스킬 지침: 따를 절차이며 근거가 아니다]"
 CATALOG_HEAD = "스킬 목록: 질문이 설명에 맞으면 먼저 read_skill로 본문을 읽고 그 절차를 따른다."
 TRUNCATED = "…(잘림)"
+SKILL_MESSAGE_KEY = "qa_reinjected_skill"
 
 
 @dataclass(frozen=True)
@@ -100,3 +103,18 @@ def skill_result(skill: Skill, limit: int) -> str:
     """표지와 본문. 한도를 넘으면 잘라 알린다."""
     text = f"{SKILL_BANNER}\n{skill.body}"
     return text if len(text) <= limit else text[: limit - len(TRUNCATED)] + TRUNCATED
+
+
+def reinject(skills: Sequence[Skill], names: Sequence[str], *, ratio: float) -> list[BaseMessage]:
+    by_name = {skill.name: skill for skill in skills}
+    remaining = 25000
+    messages: list[BaseMessage] = []
+    for name in dict.fromkeys(reversed(names)):
+        skill = by_name.get(name)
+        tokens = round(len(skill.body) * ratio) if skill is not None else 0
+        content = f"스킬 {name}: 본문이 필요하면 read_skill로 다시 읽으세요."
+        if skill is not None and tokens <= min(5000, remaining):
+            content = f"{SKILL_BANNER}\n스킬 {name}\n{skill.body}"
+            remaining -= tokens
+        messages.append(HumanMessage(content, response_metadata={SKILL_MESSAGE_KEY: name}))
+    return messages

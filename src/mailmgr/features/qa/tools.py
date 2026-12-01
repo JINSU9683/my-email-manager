@@ -944,6 +944,9 @@ class Executor:
         skill = next(s for s in self.deps.skills if s.name == name)
         return skill_result(skill, TOOL_RESULT_CHARS)
 
+    def keep_read_skills(self, names: Iterable[str]) -> None:
+        self._read_skills.intersection_update(names)
+
     def _repeat(self, prepared: _Prepared, numbers: Sequence[int], *, same_response: bool = False) -> str:
         name = prepared.call.name
         direct_search = name == "semantic_search" and self.evidence_mode == "direct"

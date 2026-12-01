@@ -3,10 +3,9 @@ import time
 
 import pytest
 
-from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable, _evaluation_thread
+from mailmgr.core.llm.gateway import LlmUnavailable, _evaluation_thread
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.features.qa import store as qa_store_module
-from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.runner import Busy, QaRunner
 from mailmgr.features.qa.settings import Limits, save_limits
 from mailmgr.features.qa.verify import VerifyFailed
@@ -217,39 +216,6 @@ def test_run_once_does_not_store_conversation(chat_db, qa_store):
     runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
     assert runner.run_once("평가", []).answer.outcome == "unknown"
     assert chat_db.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
-    runner.close()
-
-
-def test_summary_saved_with_final_answer(chat_db, qa_store):
-    cid = None
-    for i in range(4):
-        cid, tid = qa_store_module.create_turn(chat_db.writer, f"이전 질문 {i}", conversation_id=cid)
-        qa_store_module.finish_turn(
-            chat_db.writer,
-            tid,
-            Answer("이전 답변 " * 160, (), (), "answered", 0),
-            mail_exists=lambda mid: (
-                qa_store.writer.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None
-            ),
-        )
-    deps = setup(
-        LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
-        # 묶어 세기는 메일 줄을 근거에 남기지 않아 시험 저장소에 메일이 없어도 된다.
-        tool("list_mails", group_by="date"),
-        tool("submit_answer", answer="", not_found=[]),
-        tool("list_mails", group_by="date"),
-        tool("submit_answer", answer="", not_found=[]),
-        input_chars=18500,  # 메인 도구 설명을 포함해 요약 전은 70%를 넘고, 요약 뒤에는 70% 이하다.
-    )
-    runner = make_runner(qa_store, deps)
-    _, tid = runner.start(cid, "이어 질문")
-    assert wait_done(runner, tid)["status"] == "done"
-    conversation = qa_store_module.get_conversation(chat_db.writer, cid)
-    assert conversation["summary"] == "메일 42의 이전 대화 요약"
-    assert conversation["summary_upto_seq"] == 3
-    _, tid = runner.start(cid, "다음 질문")
-    assert wait_done(runner, tid)["status"] == "done"
-    assert sum(stage == "qa_compact" for stage, _, _, _ in deps.llm.calls) == 1
     runner.close()
 
 

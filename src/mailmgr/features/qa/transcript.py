@@ -13,17 +13,18 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 
 from mailmgr.core.llm.tools import json_messages
 from mailmgr.core.store import now_utc, savepoint
-from mailmgr.features.qa.compact import message_chars
+from mailmgr.features.qa.compact import SUMMARY_KEY, Measurement, message_chars
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.ports import QaReadPort
+from mailmgr.features.qa.skills import SKILL_MESSAGE_KEY
 
 REDACTED = "[제외된 메일의 내용이라 생략]"
 MISSING_RESULT = "실행이 중지되어 결과 없음"
 DEFAULT_FORMAT = ("", "native")
 FORMAT_KEY = "_qa_format"
 SKILL_KEY = "_qa_skill"
-_DATE = re.compile(r"\A오늘: (\d{4}-\d{2}-\d{2})\n새 질문: ")
+_DATE = re.compile(r"\A오늘: (\d{4}-\d{2}-\d{2})\n")
 
 
 def _json(value: object) -> str:
@@ -80,6 +81,8 @@ def model_messages(messages: Sequence[BaseMessage], origin: tuple[str, str]) -> 
         metadata = dict(message.response_metadata)
         previous = tuple(metadata.pop(FORMAT_KEY, origin))
         metadata.pop(SKILL_KEY, None)
+        metadata.pop(SUMMARY_KEY, None)
+        metadata.pop(SKILL_MESSAGE_KEY, None)
         if previous != origin and isinstance(message, AIMessage):
             output.append(AIMessage(message.text, tool_calls=message.tool_calls))
         else:
@@ -112,11 +115,20 @@ class Dialogue:
     ledger_state: dict[str, Any] = field(default_factory=dict)
     last_date: str | None = None
     start_number: int = 1
+    skill_names: list[str] = field(default_factory=list)
+    measurement: Measurement | None = None
 
     def append(self, messages: Sequence[BaseMessage], mail_ids: Sequence[list[int]]) -> None:
         for message, ids in zip(messages, mail_ids, strict=True):
             self.messages.append(Message(_stored(message), tuple(ids)))
             self.last_date = prompt_date(message) or self.last_date
+            if skill := message.response_metadata.get(SKILL_KEY):
+                self.skill_names.append(skill[0])
+
+    def compact(self, messages: Sequence[BaseMessage]) -> None:
+        refs = sorted({mid for entry in self.messages for mid in entry.mail_ids})
+        self.messages.clear()
+        self.append(messages, [refs, *([] for _ in messages[1:])])
 
     def request(self, read: QaReadPort) -> tuple[list[BaseMessage], set[int]]:
         ledger = Ledger.load(self.ledger_state)
@@ -193,7 +205,12 @@ class Transcript:
             " WHERE t.conversation_id=?",
             (conversation_id,),
         )
-        return Dialogue(messages, ledger, last_date.fetchone()[0], highest.fetchone()[0] + 1)
+        names = conn.execute(
+            "SELECT name FROM qa_skill_read WHERE conversation_id=? ORDER BY id", (conversation_id,)
+        )
+        return Dialogue(
+            messages, ledger, last_date.fetchone()[0], highest.fetchone()[0] + 1, [row[0] for row in names]
+        )
 
     def append(
         self,
@@ -284,6 +301,10 @@ class Transcript:
         conversation_id: int,
         summary_message: BaseMessage,
         keep_from_turn: int | None,
+        *,
+        following: Sequence[BaseMessage] = (),
+        turn_id: int | None = None,
+        visible_mails: set[int] | None = None,
     ) -> None:
         with savepoint(conn, "qa_replace_summary"):
             rows = conn.execute(
@@ -293,10 +314,16 @@ class Transcript:
                 (conversation_id, keep_from_turn, keep_from_turn),
             ).fetchall()
             mails = {mid for row in rows for mid in json.loads(row["mail_ids"])}
+            if visible_mails is not None:
+                mails.intersection_update(visible_mails)
             seq = conn.execute(
-                "SELECT COALESCE(MIN(seq)-1,1) FROM qa_message WHERE conversation_id=?", (conversation_id,)
+                "SELECT COALESCE(MIN(seq)-?,1) FROM qa_message WHERE conversation_id=?",
+                (1 + len(following), conversation_id),
             ).fetchone()[0]
-            self._write(conn, conversation_id, None, seq, summary_message, mails)
+            for offset, message in enumerate((summary_message, *following)):
+                self._write(
+                    conn, conversation_id, turn_id, seq + offset, message, mails if not offset else ()
+                )
 
     def replace_mail(self, conn: sqlite3.Connection, old: int, new: int) -> None:
         """대화에서 읽기 경계를 확인할 메일 번호를 다시 잇는다."""

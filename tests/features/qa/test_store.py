@@ -167,15 +167,17 @@ def test_tokens_saved_on_every_ending_and_cleared_on_retry(
     assert qa.get_turn(db.writer, tid)["tokens"] == {"input": 20, "cached_input": 8, "output": 6}
 
 
-def test_summary_roundtrip_and_newest_conversation_first(
+def test_compaction_roundtrip_and_newest_conversation_first(
     db: Store, mail_exists: Callable[[int], bool]
 ) -> None:
+    from mailmgr.features.qa.compact import Compaction
+
     cid, tid = qa.create_turn(db.writer, "첫 질문")
     qa.finish_turn(db.writer, tid, answer(), mail_exists=mail_exists)
-    qa.save_summary(db.writer, cid, "메일 10의 일정", 1)
-    assert qa.get_conversation(db.writer, cid)["summary_upto_seq"] == 1
-    with pytest.raises(ValueError, match="invalid_summary"):
-        qa.save_summary(db.writer, cid, "가" * 1501, 1)
+    summary = "메일 10의 일정 " * 200
+    qa.record_compaction(db.writer, cid, tid, Compaction("auto", "", summary, 5000, 1200))
+    (item,) = qa.get_conversation(db.writer, cid)["compactions"]
+    assert (item["summary"], item["before"], item["after"]) == (summary, 5000, 1200)
     cid2, _ = qa.create_turn(db.writer, "둘째 질문")
     assert [c["id"] for c in qa.list_conversations(db.writer)] == [cid2, cid]
 

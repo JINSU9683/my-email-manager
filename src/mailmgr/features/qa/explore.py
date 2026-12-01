@@ -16,7 +16,14 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.refs import mail_ref, parse_ref
 from mailmgr.features.qa.domain.vshell import COMMAND_CHARS, Output
-from mailmgr.features.qa.ports import AttachmentMatches, Candidate, Deps, EvidenceResult, MailRow
+from mailmgr.features.qa.ports import (
+    DEFAULT_RATIO,
+    AttachmentMatches,
+    Candidate,
+    Deps,
+    EvidenceResult,
+    MailRow,
+)
 from mailmgr.features.qa.report import ReportQuotes, localize_dates, report_feedback, source_prefix
 from mailmgr.features.qa.report import row_header as row_header
 from mailmgr.features.qa.shell_run import (
@@ -701,7 +708,12 @@ def explore(
         )
 
     def limit_for(tools: Sequence[ToolSpec]) -> int:
-        return max(0, deps.llm.input_chars("qa_explore", body_only=True) - _tool_reserve(tools) - FIT_MARGIN)
+        return max(
+            0,
+            deps.llm.input_chars("qa_explore", body_only=True, ratio=DEFAULT_RATIO)
+            - _tool_reserve(tools)
+            - FIT_MARGIN,
+        )
 
     def next_turn(state: _State) -> tuple[tuple[ToolSpec, ...], bool]:
         last = not state["retry"] and state["calls"] >= EXPLORE_STEPS

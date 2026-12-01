@@ -352,12 +352,12 @@
             <rect x="40" y="10" width="240" height="36" rx="18"/>
             <text x="160" y="33" text-anchor="middle">질문</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="prepare" data-desc="이전 턴(질문, 답변, 출처 목록)을 불러옵니다. 대화가 문맥의 70%를 넘으면 오래된 턴을 qa_compact로 요약해 저장·재사용하고 50% 아래로 줄입니다. 가장 최근 턴은 요약하지 않습니다. 첫 메시지에는 오늘 날짜·요일·PC 시간대와 사용자 이름·내 주소를 넣고, 값이 있으면 내 소속과 내 주요 업무도 넣습니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="prepare" data-desc="chat.db에서 이전 메시지와 도구 결과, 근거 번호를 불러옵니다. 읽기 경계 밖 메일을 가린 사본에 새 질문을 붙입니다. 첫 질문과 날짜가 바뀐 뒤의 질문에는 오늘 날짜를 넣습니다. 사용자 프로필은 메인의 시스템 프롬프트에 붙입니다.">
             <rect x="40" y="76" width="240" height="56" rx="10"/>
             <text x="160" y="100" text-anchor="middle">prepare</text>
-            <text class="svg-sub" x="160" y="120" text-anchor="middle">이전 턴 · 길면 요약(qa_compact)</text>
+            <text class="svg-sub" x="160" y="120" text-anchor="middle">저장 문맥 · 새 질문</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="agent (메인 ReAct, qa_main)" data-desc="메인 에이전트 모델을 한 번 부릅니다. 도구 호출이 있으면 tools로 가고, submit_answer를 이 노드 안의 제출 관문에서 받아 verify로 보냅니다. 함께 들어온 plan은 먼저 실행해 목록을 갱신합니다. 메인 호출 20회나 실행 300초 한도(설정 → 에이전트에서 바꿈)에 닿으면 finalize로 갑니다. 로컬 모델이 도구 호출을 글로 쓰면 인자 검사를 통과하는 한 개만 호출로 받고, 그렇지 않은 글 응답은 답으로 쓰지 않고 교정 메시지를 돌려줍니다(호출 수에 포함). 교정·되돌림 메시지는 빈 tools를 거쳐 다시 agent로 옵니다. 메인은 도구가 가져온 원문 조각과 근거 번호를 받아 답을 씁니다. 기본 연결은 로컬 Ollama이고, P3 개선부터 Codex·Claude Code CLI 연결도 이 단계에 둘 수 있습니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="agent (메인 ReAct, qa_main)" data-desc="메인 호출 전에 입력 토큰을 어림하고 한계에 닿으면 qa_compact로 요약합니다. 요약과 다시 넣은 스킬은 chat.db에 저장합니다. 도구 호출이 있으면 tools로 가고, submit_answer를 이 노드 안의 제출 관문에서 받아 verify로 보냅니다. 함께 들어온 plan은 먼저 실행해 목록을 갱신합니다. 메인 호출 20회나 실행 300초 한도(설정 → 에이전트에서 바꿈)에 닿으면 finalize로 갑니다. 로컬 모델이 도구 호출을 글로 쓰면 인자 검사를 통과하는 한 개만 호출로 받고, 그렇지 않은 글 응답은 답으로 쓰지 않고 교정 메시지를 돌려줍니다(호출 수에 포함). 교정·되돌림 메시지는 빈 tools를 거쳐 다시 agent로 옵니다. 기본 연결은 로컬 Ollama이고, P3 개선부터 Codex·Claude Code CLI 연결도 이 단계에 둘 수 있습니다.">
             <rect x="40" y="162" width="240" height="64" rx="10"/>
             <text x="160" y="188" text-anchor="middle">agent · 메인 ReAct</text>
             <text class="svg-sub" x="160" y="208" text-anchor="middle">qa_main · 기본 20회 · 300초</text>
@@ -377,7 +377,7 @@
             <text x="160" y="548" text-anchor="middle">compose · 조립</text>
             <text class="svg-sub" x="160" y="568" text-anchor="middle">출처 번호 · 이미지 · 안내</text>
           </g>
-          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="저장 · 화면" data-desc="질문·답변·출처·실행 과정만 qa 소유 표에 저장합니다(체크포인터 없음). 노드와 도구는 실행 사건(단계, 도구 시작·끝, 근거 확인 전 초안과 되돌림 사유, 뺀 문장, 토큰)을 내고, 화면은 SSE(/api/qa/turns/{id}/events, 막히면 폴링)로 받아 과정 영역에 생기는 대로 쌓습니다. 도구 결과 원문은 사건에 넣지 않습니다. 출처 번호를 누르면 출처 패널이 열리고 뷰어가 근거 문장을 강조합니다. 코드가 대신 실행한 검색은 '자동'으로 표시합니다.">
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="저장 · 화면" data-desc="질문·답변·출처·실행 과정, 대화 메시지와 압축 기록을 chat.db에 저장합니다. 노드와 도구는 실행 사건(단계, 도구 시작·끝, 근거 확인 전 초안과 되돌림 사유, 뺀 문장, 토큰)을 내고, 화면은 SSE(/api/qa/turns/{id}/events, 막히면 폴링)로 받아 과정 영역에 생기는 대로 쌓습니다. 도구 결과 원문은 사건에 넣지 않습니다. 출처 번호를 누르면 출처 패널이 열리고 뷰어가 근거 문장을 강조합니다. 코드가 대신 실행한 검색은 '자동'으로 표시합니다.">
             <rect x="40" y="604" width="240" height="36" rx="18"/>
             <text x="160" y="627" text-anchor="middle">저장 · 화면</text>
           </g>

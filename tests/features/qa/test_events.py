@@ -21,7 +21,8 @@ def test_main_context_event_uses_last_attempt_and_reports_limit():
         context_limit=8192,
     )
     run("몇 통?", deps=deps, event=events.append, observe_context=measured.append)
-    indices = [i for i, e in enumerate(events) if e["type"] == "context"]
+    indices = [i for i, e in enumerate(events) if e["type"] == "context" and not e["estimated"]]
+    assert len([e for e in events if e["type"] == "context" and e["estimated"]]) == 2
     assert len(indices) == len(measured) == 2
     for i in indices:
         assert events[i - 1]["type"] == "model_end" and events[i - 1]["stage"] == "qa_main"

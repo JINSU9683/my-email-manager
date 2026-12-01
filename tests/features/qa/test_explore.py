@@ -1077,6 +1077,19 @@ def _strict_gateway(deps):
     deps.llm.call = strict
 
 
+def test_explore_uses_token_estimate_for_input_budget():
+    deps = setup(sh("cat index.md"), tool("report", quotes=[], not_found=[]))
+    observed = []
+
+    def limit(stage, *, body_only=False, ratio=None):
+        observed.append((stage, ratio))
+        return 18000
+
+    deps.llm.input_chars = limit
+    explore(deps)
+    assert observed[0] == ("qa_explore", 0.5)
+
+
 def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
     path = "mails/2026-11/m-000001.md"
     keep = {"source": 2, "quote": BODY}
@@ -1304,7 +1317,9 @@ def test_oversized_latest_batch_is_reported_and_rebuild_guides_the_next_read():
     new_body = f"{BODY}\n{'가' * 3000}"
     deps.read.mails[1] = replace(deps.read.mails[1], body=f"{new_body}\n{'나' * 2500}", new_body=new_body)
     overall = deps.llm.limit
-    deps.llm.input_chars = lambda stage, *, body_only=False: overall - 1900 if body_only else overall
+    deps.llm.input_chars = lambda stage, *, body_only=False, ratio=None: (
+        overall - 1900 if body_only else overall
+    )
     _strict_gateway(deps)
 
     result = explore(deps, history=True)

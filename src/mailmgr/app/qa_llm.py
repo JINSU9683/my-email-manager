@@ -12,14 +12,23 @@ from langchain_core.messages import BaseMessage, SystemMessage
 from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, EndpointKind, LlmGateway, LlmResult
 from mailmgr.core.llm.config import CLI_KINDS, load_endpoint, load_stage
-from mailmgr.core.llm.gateway import BudgetExhausted, input_limit
+from mailmgr.core.llm.gateway import TOKENS_PER_CHAR, BudgetExhausted, input_limit
 from mailmgr.core.llm.prompts import remember_prompt
 from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
 from mailmgr.core.store import Store
 from mailmgr.features.qa.compact import message_chars, trim_messages
-from mailmgr.features.qa.ports import AttemptUsage, TokenUsage, usage_sink
+from mailmgr.features.qa.ports import (
+    DEFAULT_RATIO,
+    AttemptUsage,
+    ContextConfig,
+    TokenUsage,
+    graph_main_request,
+    usage_sink,
+)
 from mailmgr.features.qa.runner import question_cancelled
+
+_ESTIMATED_STAGES = {"qa_semantic_search", "qa_explore"}
 
 
 class QaLlm:
@@ -34,6 +43,7 @@ class QaLlm:
         self.store, self.gateway, self.lease = store, gateway, lease
         self._usage_lock = Lock()
         self._usage = TokenUsage()
+        self._ratios: dict[tuple[str, str, str], float] = {}
         self._on_usage = on_usage
 
     def usage(self) -> TokenUsage:
@@ -58,13 +68,21 @@ class QaLlm:
         if self._on_usage is not None:
             self._on_usage(added)
 
-    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
-        total = self.gateway.input_chars(stage)
+    def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int:
+        st = load_stage(self.gateway.config, stage)
+        with self._usage_lock:
+            ratio = self._ratios.get((stage, st.endpoint, st.model), ratio or TOKENS_PER_CHAR)
+        total = self.gateway.input_chars(stage, ratio=ratio)
         if not body_only:
             return total
-        st = load_stage(self.gateway.config, stage)
         ep = load_endpoint(self.gateway.config, st.endpoint)
-        return min(total, input_limit(ep, st)) - len(st.system_prompt or "")
+        return min(total - len(st.system_prompt or ""), input_limit(ep, st, ratio=ratio))
+
+    def context_config(self) -> ContextConfig:
+        st = load_stage(self.gateway.config, "qa_main")
+        ep = load_endpoint(self.gateway.config, st.endpoint)
+        identity = json.dumps([ep.name, ep.kind.value, st.model, st.tool_mode], ensure_ascii=False)
+        return ContextConfig(identity, st.num_ctx, st.max_tokens)
 
     def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
         st = load_stage(self.gateway.config, "qa_main")
@@ -102,6 +120,11 @@ class QaLlm:
             addendum = messages[0].text
             messages = messages[1:]
         ep = load_endpoint(self.gateway.config, st.endpoint)
+        owned_main = stage == "qa_main" and graph_main_request.get()
+        key = (stage, st.endpoint, st.model)
+        with self._usage_lock:
+            ratio = self._ratios.get(key, DEFAULT_RATIO if stage in _ESTIMATED_STAGES else TOKENS_PER_CHAR)
+        sent_chars = 0
         parsed = urlparse(ep.base_url)
         local = (
             ep.kind == EndpointKind.OPENAI
@@ -115,14 +138,14 @@ class QaLlm:
                 raise TimeoutError("timeout")
 
             def fit(limit: int) -> Sequence[BaseMessage]:
-                reserve = len(st.system_prompt or "")
-                if addendum:
-                    reserve += len(addendum) + 2
+                nonlocal sent_chars
+                reserve = len(st.system_prompt or "") + (len(addendum) + 2 if addendum else 0)
                 if tools:
                     reserve += len(json_instruction(tools, cli=ep.kind in CLI_KINDS))
-                available = min(limit, self.gateway.input_chars(stage)) - reserve
+                available = min(limit, self.gateway.input_chars(stage, ratio=ratio) - reserve)
                 fitted = trim_messages(messages, available)
-                if sum(message_chars(m) for m in fitted) > available:
+                sent_chars = sum(message_chars(m) for m in fitted) + reserve
+                if sent_chars - reserve > available:
                     raise ValueError("qa_context_limit")
                 return fitted
 
@@ -133,7 +156,10 @@ class QaLlm:
                 tools=tools,
                 validate=validate,
                 wait_limit=remaining,
-                fit=fit,
+                fit=None if owned_main else fit,
+                input_ratio=ratio,
+                report_overflow=owned_main,
+                allow_extra_output=stage != "qa_compact",
                 cancelled=question_cancelled.get(),
                 # 서버 429는 기다려 다시 보내고 그 시간은 질문 실행 시간에서 뺀다.
                 server_wait=True,
@@ -153,6 +179,11 @@ class QaLlm:
                     last = insert_run(conn, row)
             # 실패한 시도·재시도도 비용이므로 오류를 다시 던지기 전에 센다.
             self._count(detached.rows)
+            if stage in _ESTIMATED_STAGES and sent_chars:
+                tokens = next((int(row[7]) for row in reversed(detached.rows) if row[7]), 0)
+                if tokens:
+                    with self._usage_lock:
+                        self._ratios[key] = tokens / sent_chars
             if isinstance(detached.error, BudgetExhausted):
                 # 질문 시간으로 줄인 호출이 끝남: 그래프가 TimeoutError로 받아 지금까지의 근거로 마무리한다.
                 raise TimeoutError("timeout") from detached.error

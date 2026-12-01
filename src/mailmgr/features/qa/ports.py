@@ -412,6 +412,17 @@ class MainContext:
         return {"tokens": self.tokens, "limit": self.limit, "sent_chars": self.sent_chars}
 
 
+DEFAULT_RATIO = 0.5
+graph_main_request: ContextVar[bool] = ContextVar("graph_main_request", default=False)
+
+
+@dataclass(frozen=True)
+class ContextConfig:
+    model: str
+    limit: int
+    max_tokens: int
+
+
 class QaLlm(Protocol):
     def call(
         self,
@@ -425,7 +436,9 @@ class QaLlm(Protocol):
         on_thinking: Callable[[str], None] | None = None,
     ) -> LlmResult: ...
 
-    def input_chars(self, stage: str, *, body_only: bool = False) -> int: ...
+    def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int: ...
+
+    def context_config(self) -> ContextConfig: ...
 
     def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
         """메인 호출에 덧붙는 시스템·도구 글자 수와 메인 단계의 최대 출력 토큰."""

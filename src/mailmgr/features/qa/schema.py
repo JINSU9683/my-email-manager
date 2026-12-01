@@ -87,6 +87,26 @@ CREATE TABLE qa_skill_read (
 CREATE INDEX qa_skill_read_conversation ON qa_skill_read(conversation_id,id);
 """,
     ),
+    Migration(
+        "qa",
+        3,
+        """
+CREATE TABLE qa_context (
+ conversation_id INTEGER PRIMARY KEY REFERENCES qa_conversation(id) ON DELETE CASCADE,
+ model TEXT NOT NULL, tokens INTEGER NOT NULL, input_limit INTEGER NOT NULL,
+ sent_chars INTEGER NOT NULL, message_chars INTEGER NOT NULL, valid INTEGER NOT NULL, overhead_chars INTEGER
+);
+CREATE TABLE qa_compaction (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ conversation_id INTEGER NOT NULL REFERENCES qa_conversation(id) ON DELETE CASCADE,
+ turn_id INTEGER REFERENCES qa_turn(id) ON DELETE SET NULL,
+ trigger TEXT NOT NULL CHECK(trigger IN ('auto','overflow','manual')),
+ instructions TEXT NOT NULL, summary TEXT NOT NULL,
+ before INTEGER NOT NULL, after INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX qa_compaction_conversation ON qa_compaction(conversation_id,id);
+""",
+    ),
 ]
 
 QA_EVAL_MIGRATIONS = [

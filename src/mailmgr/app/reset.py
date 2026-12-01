@@ -153,6 +153,8 @@ _COPY_CHAT: tuple[tuple[str, str, dict[str, str]], ...] = (
         {"entry": "CASE kind WHEN 'evidence' THEN json_set(entry,'$.attachment_id',NULL) ELSE entry END"},
     ),
     ("qa_skill_read", "", {}),
+    ("qa_context", "", {}),
+    ("qa_compaction", "", {}),
 )
 
 

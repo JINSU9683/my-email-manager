@@ -118,6 +118,7 @@ last_updated: 2026-12-01
 
 - **완전 삭제**: 그 메일을 출처로 쓰거나 장부에 등록한 대화는 지금처럼 통째로 지운다([chat.db](#chatdb)의 사건 처리).
 - **제외**(완전 삭제 아님)와 읽기 경계 밖이 된 메일: 턴을 시작할 때와 압축할 때, 메시지의 메일 번호 목록과 장부 항목의 메일 번호를 읽기 경계(`deps.read.rows`)로 다시 확인한다. 경계 밖 메일이 나온 메시지는 보낼 사본에서 `[제외된 메일의 내용이라 생략]`으로 바꾸고, 그 장부 항목은 이번 턴의 근거 확인에서 쓸 수 없다(인용하면 근거 없음으로 뺀다). 저장된 원본은 메일이 다시 들어올 수 있으므로 지우지 않는다. 메일을 완전 삭제하면 위 규칙으로 대화째 지워진다.
+- **오염 전파**: 보낼 문맥에서 제외된 메일이 한 번 나오면 그 뒤의 모델 글과 호출 인자, 메일 번호가 없는 도구 결과, 교정·안내 메시지도 가린다. 메일 번호를 직접 달지 않은 글에도 앞에서 읽은 원문이 반복될 수 있기 때문이다. 사용자가 입력한 질문과, 읽기 경계 안의 메일 번호가 붙은 도구 결과는 이어서 보낸다.
 
 ## 문맥 재기
 
@@ -240,7 +241,7 @@ last_updated: 2026-12-01
 ## API
 
 - `GET /api/qa/conversations/{id}/context` → 측정·추정 사용량, 창 크기, 압축 한계, 자동 압축 설정, 항목별 내역, 마지막 압축.
-- `POST /api/qa/conversations/{id}/compact` `{instructions?}` → 202와 진행 사건(SSE는 턴 사건과 같은 방식), 실행 중이면 409.
+- `POST /api/qa/conversations/{id}/compact` `{instructions?}` → 202와 진행 사건 주소(`GET /api/qa/conversations/{id}/compact/events`, SSE는 턴 사건과 같은 방식), 실행 중이면 409.
 - 턴 응답에 `context`(`tokens`, `limit`), 대화 응답에 압축 기록 목록.
 - 에이전트 설정(설정 폴더의 실행 한도와 같은 파일, [ADR-0010](adr/0010-settings-folder-and-prompt-files.md))과 그 API에 `auto_compact`(bool, 기본 켬), `auto_compact_pct`(1~100, 기본 100).
 - 턴 오류 코드에 `context_full`, 턴 안내에 `compact_failed`를 더한다(`chat.db`의 `qa_turn` 제약도 함께).

@@ -18,6 +18,7 @@ from mailmgr.features.qa.ports import (
     AttachmentMatches,
     AttemptUsage,
     Candidate,
+    ContextConfig,
     Deps,
     GrepHit,
     GrepResult,
@@ -126,8 +127,11 @@ class FakeLlm:
             validate(result.text)
         return result
 
-    def input_chars(self, stage, *, body_only=False):
+    def input_chars(self, stage, *, body_only=False, ratio=None):
         return self.limit - 500 if body_only else self.limit
+
+    def context_config(self):
+        return ContextConfig(f"{self.endpoint_kind}/{self.tool_mode}", self.context_limit, 2048)
 
     def main_request_overhead(self, tools, *, has_addendum):
         chars = len(package_prompt("qa_main")) + (2 if has_addendum else 0)
@@ -494,7 +498,7 @@ class LocalLlm:
         assert detached.result is not None
         return detached.result
 
-    def input_chars(self, stage, *, body_only=False):
+    def input_chars(self, stage, *, body_only=False, ratio=None):
         from mailmgr.core.llm.config import load_stage
 
         limit = self.gateway.input_chars(stage)

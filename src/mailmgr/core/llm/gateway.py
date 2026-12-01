@@ -131,6 +131,14 @@ class BudgetExhausted(LlmUnavailable):
     """남은 실행 예산으로 줄인 모델 timeout이 끝났다."""
 
 
+class ContextOverflow(KeepsRuns, RuntimeError):
+    """공급사가 문맥 길이 초과로 입력을 거절했다."""
+
+    def __init__(self, message: str, *, retry_chars: int | None = None) -> None:
+        super().__init__(message)
+        self.retry_chars = retry_chars
+
+
 TRANSIENT_DELAYS = (5.0, 15.0)
 # 사내·외부 연결의 생각 모드 재시도에 더하는 출력 한도(생각 한도가 없을 때). Nemotron 카드 생각은 약 4,600토큰
 # 8,192 한도에 10~15%가 끊겼다(2026-11-26 실측).
@@ -194,11 +202,11 @@ def _chat_template(ep: Endpoint) -> bool:
 _is_local_ollama = is_local_ollama
 
 
-def input_limit(ep: Endpoint, st: StageConfig) -> int:
+def input_limit(ep: Endpoint, st: StageConfig, *, ratio: float = TOKENS_PER_CHAR) -> int:
     """연결 종류에 관계없이 변하는 내용에 쓸 수 있는 글자 수."""
     system = len(st.system_prompt or "") + len(st.retry_prompt or "")
-    tokens = st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS - system * TOKENS_PER_CHAR
-    return max(MIN_INPUT_CHARS, int(tokens / TOKENS_PER_CHAR))
+    tokens = st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS - system * ratio
+    return max(MIN_INPUT_CHARS, int(tokens / ratio))
 
 
 def _shrunk(limit: int, sent_chars: int, overflow: tuple[int, int], st: StageConfig) -> int:
@@ -449,6 +457,9 @@ class LlmGateway:
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
+        input_ratio: float = TOKENS_PER_CHAR,
+        report_overflow: bool = False,
+        allow_extra_output: bool = True,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -456,6 +467,8 @@ class LlmGateway:
         남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
         """
         st = load_stage(self.config, stage)
+        if not allow_extra_output:
+            st = replace(st, retry_thinking=False)
         ep = load_endpoint(self.config, st.endpoint)
         if tools and ep.kind not in CLI_KINDS and st.tool_mode == "json":
             st = replace(st, response_format="json")
@@ -488,12 +501,14 @@ class LlmGateway:
             cancelled=cancelled,
             on_delta=on_delta,
             on_thinking=on_thinking,
+            input_ratio=input_ratio,
+            report_overflow=report_overflow,
         )
 
-    def input_chars(self, stage: str) -> int:
+    def input_chars(self, stage: str, *, ratio: float = TOKENS_PER_CHAR) -> int:
         """시스템·도구 설명까지 포함한 입력 예산. 로컬 연결에도 같은 식을 쓴다."""
         st = load_stage(self.config, stage)
-        return int((st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS) / TOKENS_PER_CHAR)
+        return int((st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS) / ratio)
 
     def test_endpoint(
         self,
@@ -726,6 +741,8 @@ class LlmCall:
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
+        input_ratio: float = TOKENS_PER_CHAR,
+        report_overflow: bool = False,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -743,6 +760,8 @@ class LlmCall:
         self.cancelled = cancelled if self.cli or self.server_wait_thread is not None else None
         self.on_delta = on_delta
         self.on_thinking = on_thinking
+        self.input_ratio = input_ratio
+        self.report_overflow = report_overflow
         self._stream_sends = 0
         self._stream_disabled = False
 
@@ -774,7 +793,7 @@ class LlmCall:
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         if self.tools and (self.cli or st.tool_mode == "json"):
             system = json_system(st.system_prompt, self.tools, cli=self.cli)
-        limit = input_limit(ep, st) if fit is not None else NO_LIMIT
+        limit = input_limit(ep, st, ratio=self.input_ratio) if fit is not None else NO_LIMIT
         body = list(fit(limit)) if fit is not None else list(self.messages)
         full = [*system, *body]
         attempts = st.retries + 1
@@ -876,7 +895,12 @@ class LlmCall:
                 if isinstance(exc, ToolsUnsupported):
                     tools_error = exc
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
-                if overflow is not None and fit is not None:
+                if overflow is not None and self.report_overflow:
+                    safe = input_limit(ep, st)
+                    stop = ContextOverflow(
+                        "context_full", retry_chars=_shrunk(safe, _chars(body), overflow, st)
+                    )
+                elif overflow is not None and fit is not None:
                     # 문맥 길이 초과: 서버가 알려 준 길이 비율로 줄여 다음 시도에 쓴다(메일 탓이 아님).
                     limit = _shrunk(limit, _chars(body), overflow, st)
                     body = list(fit(limit))

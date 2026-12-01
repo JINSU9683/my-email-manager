@@ -588,6 +588,27 @@ def test_grader_reports_numbered_sources_with_verbatim_table_and_source_rejectio
     ]
 
 
+def test_semantic_search_uses_token_estimate_for_input_budget():
+    original = setup().search.outcomes[0].candidates[0]
+    content = "Z" * 8500
+    hit = replace(original, text=content)
+    deps = setup(
+        {"quotes": [{"source": 1, "quote": "Z" * 20}]},
+        outcomes=[SearchOutcome((hit,), False)],
+        input_chars=6500,
+    )
+    observed = []
+
+    def limit(stage, *, body_only=False, ratio=None):
+        observed.append((stage, ratio))
+        return 18000 if ratio == 0.5 else 6500
+
+    deps.llm.input_chars = limit
+    find(deps, explore_fallback=False)
+    assert observed[0] == ("qa_semantic_search", 0.5)
+    assert content in deps.llm.calls[0][1][0].text
+
+
 def test_grader_splits_input_budget_per_chunk():
     from mailmgr.features.qa.ports import Passage
 

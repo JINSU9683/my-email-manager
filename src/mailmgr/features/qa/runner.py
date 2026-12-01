@@ -12,7 +12,7 @@ from threading import Event, RLock, Thread, Timer, current_thread, get_ident
 from time import monotonic
 from typing import Any
 
-from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
@@ -23,15 +23,27 @@ from mailmgr.core.store import Store, connect
 from mailmgr.core.store.db import DB_FILE
 from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
+from mailmgr.features.qa.compact import (
+    SUMMARY_KEY,
+    Compaction,
+    ContextFull,
+    Measurement,
+    compact_messages,
+    estimate,
+    measure,
+    message_chars,
+    threshold,
+)
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.events import EventBuffer
-from mailmgr.features.qa.graph import RunResult, run
-from mailmgr.features.qa.ports import Deps, MainContext, TokenUsage
+from mailmgr.features.qa.graph import ObservedLlm, RunResult, main_addendum, run
+from mailmgr.features.qa.ports import ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
 from mailmgr.features.qa.schema import CHAT_DB_FILE
-from mailmgr.features.qa.settings import load_limits
-from mailmgr.features.qa.transcript import Dialogue, Transcript
+from mailmgr.features.qa.settings import Limits, load_limits
+from mailmgr.features.qa.tools import Executor
+from mailmgr.features.qa.transcript import DEFAULT_FORMAT, FORMAT_KEY, Dialogue, Transcript
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
@@ -68,6 +80,8 @@ def tokens_of(exc: BaseException) -> TokenUsage:
 
 
 def error_code(exc: Exception) -> str:
+    if isinstance(exc, ContextFull):
+        return "context_full"
     if isinstance(exc, (TimeoutError, BudgetExhausted)):
         return "timeout"
     if isinstance(exc, ToolsUnsupported):
@@ -102,6 +116,7 @@ class QaRunner:
         self.activity, self.lock = activity, RLock()
         self.parallel_allowed = parallel_allowed
         self._active: _Execution | None = None
+        self._manual: dict[int, _Execution] = {}
         self._evaluation_owner: int | None = None
         self._parallel_executions: dict[int, _Execution] | None = None
         self._evaluation_stopped = False
@@ -145,6 +160,231 @@ class QaRunner:
             raise RuntimeError("runner_closed")
         if self._active is not None:
             raise Busy()
+
+    def _context_config(self, deps: Deps) -> ContextConfig:
+        stage = load_stage(self.config, "qa_main")
+        describe = getattr(deps.llm, "context_config", None)
+        config = describe() if describe is not None else None
+        if isinstance(config, ContextConfig) and config.limit:
+            return config
+        return ContextConfig(f"{stage.endpoint}/{stage.model}", stage.num_ctx, stage.max_tokens)
+
+    def _context_parts(self, deps: Deps, messages: Sequence[BaseMessage], limits: Limits) -> dict[str, int]:
+        parallel = limits.parallel_subagents == "auto" and self.parallel_allowed()
+        profile = main_addendum(deps, limits.evidence_mode, parallel)
+        prompt = load_stage(self.config, "qa_main").system_prompt or ""
+        system = len(prompt) + len(profile) + (2 if prompt and profile else 0)
+        specs = Executor(
+            deps, Ledger(), Budget(), lambda: None, evidence_mode=limits.evidence_mode, parallel=parallel
+        ).specs
+        overhead = getattr(deps.llm, "main_request_overhead", None)
+        if overhead is None:
+            from mailmgr.core.llm.tools import json_instruction
+
+            tool_chars = len(json_instruction(specs))
+        else:
+            tool_chars = max(0, overhead(specs, has_addendum=bool(profile))[0] + len(profile) - system)
+        parts = dict(system=system, tools=tool_chars, summary=0, messages=0, tool_results=0)
+        for message in messages:
+            if message.response_metadata.get(SUMMARY_KEY):
+                key = "summary"
+            else:
+                key = "tool_results" if isinstance(message, ToolMessage) else "messages"
+            parts[key] += message_chars(message)
+        return parts
+
+    def _context_info(
+        self,
+        conn: sqlite3.Connection,
+        conversation_id: int,
+        deps: Deps,
+        dialogue: Dialogue,
+    ) -> tuple[dict[str, Any], list[BaseMessage], set[int], float | None, int]:
+        limits = load_limits(self.config)
+        config = self._context_config(deps)
+        messages, visible = dialogue.request(deps.read)
+        parts = self._context_parts(deps, messages, limits)
+        overhead = parts["system"] + parts["tools"]
+        size = sum(parts.values()) - overhead
+        stored = persistence.load_measurement(conn, conversation_id)
+        tokens, estimated, ratio = measure(config.model, stored, size, overhead)
+        cutoff = threshold(config.limit, config.max_tokens, limits.auto_compact_pct)
+        total = max(1, sum(parts.values()))
+        breakdown = []
+        used_chars = used_tokens = 0
+        for key, chars in parts.items():
+            used_chars += chars
+            boundary = round(tokens * used_chars / total)
+            breakdown.append({"key": key, "tokens": boundary - used_tokens})
+            used_tokens = boundary
+        breakdown.extend(
+            (
+                {"key": "reserve", "tokens": config.limit - cutoff},
+                {"key": "free", "tokens": max(0, cutoff - tokens)},
+            )
+        )
+        last = conn.execute(
+            "SELECT * FROM qa_compaction WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        return (
+            dict(
+                tokens=tokens,
+                estimated=estimated,
+                limit=config.limit,
+                threshold=cutoff,
+                auto_compact=limits.auto_compact,
+                auto_compact_pct=limits.auto_compact_pct,
+                breakdown=breakdown,
+                last_compaction=dict(last) if last else None,
+            ),
+            messages,
+            visible,
+            ratio,
+            overhead,
+        )
+
+    def context(self, conversation_id: int) -> dict[str, Any]:
+        with closing(self._store()) as chat, closing(chat.reader()) as conn:
+            if not conn.execute("SELECT 1 FROM qa_conversation WHERE id=?", (conversation_id,)).fetchone():
+                raise KeyError(conversation_id)
+            dialogue = Transcript().dialogue(conn, conversation_id)
+            with closing(Store(self.data_dir, config=self.config)) as mail:
+                return self._context_info(conn, conversation_id, self.deps_factory(mail), dialogue)[0]
+
+    def start_compaction(self, conversation_id: int, instructions: str) -> None:
+        with self.lock:
+            self._available()
+            with closing(self._store()) as chat:
+                self._sync_purges(chat)
+            value = self.context(conversation_id)
+            if value["tokens"] < 2000 or not any(
+                part["tokens"]
+                for part in value["breakdown"]
+                if part["key"] in {"summary", "messages", "tool_results"}
+            ):
+                raise ValueError("too_small")
+            execution = _Execution(None, stage="compact")
+            self._active = self._manual[conversation_id] = execution
+            execution.thread = Thread(
+                target=self._compact_worker,
+                args=(conversation_id, instructions, execution),
+                name=f"qa-compact-{conversation_id}",
+                daemon=True,
+            )
+            execution.thread.start()
+
+    def compaction_status(self, conversation_id: int) -> dict[str, Any] | None:
+        with self.lock:
+            execution = self._manual.get(conversation_id)
+            if execution is None:
+                return None
+            return {
+                "status": "running" if self._active is execution else "done",
+                **execution.events.snapshot(),
+            }
+
+    def discard_compaction(self, conversation_id: int) -> None:
+        with self.lock:
+            execution = self._manual.pop(conversation_id, None)
+            if execution is not None:
+                execution.cancel.set()
+
+    def _compact_worker(self, conversation_id: int, instructions: str, execution: _Execution) -> None:
+        emit = execution.events.emit
+        before = 0
+        status = "failed"
+        token = question_cancelled.set(execution.cancel.is_set)
+        try:
+            self.activity()
+            with closing(self._store()) as chat, closing(Store(self.data_dir, config=self.config)) as mail:
+                deps = self.deps_factory(mail)
+                transcript = Transcript()
+                with closing(chat.reader()) as conn:
+                    if not conn.execute(
+                        "SELECT 1 FROM qa_conversation WHERE id=?", (conversation_id,)
+                    ).fetchone():
+                        raise InterruptedError("stopped")
+                    dialogue = transcript.dialogue(conn, conversation_id)
+                    info, messages, visible, ratio, overhead = self._context_info(
+                        conn, conversation_id, deps, dialogue
+                    )
+                before = info["tokens"]
+                emit(
+                    dict(type="compact_start", trigger="manual", before=before, after=None, status="running")
+                )
+                limits = load_limits(self.config)
+                budget = Budget(
+                    limits.max_calls,
+                    limits.time_limit_s,
+                    clock=lambda: monotonic() - PROCESS_RATE_LIMITER.server_delay(),
+                )
+                observed = ObservedLlm(
+                    deps.llm,
+                    lambda _: None,
+                    emit,
+                    lambda _: self.activity(),
+                    auto_compact_pct=limits.auto_compact_pct,
+                )
+                summary, replacement = compact_messages(
+                    messages,
+                    llm=observed,
+                    budget=budget,
+                    check_cancel=lambda: self._check(execution),
+                    today=deps.now().date().isoformat(),
+                    skills=deps.skills,
+                    names=dialogue.skill_names,
+                    ratio=ratio,
+                    instructions=instructions,
+                )
+                origin = getattr(deps.llm, "main_message_format", lambda: DEFAULT_FORMAT)()
+                for message in replacement:
+                    message.response_metadata[FORMAT_KEY] = origin
+                after = estimate(None, sum(map(message_chars, replacement)) + overhead, ratio)
+                with self.lock, chat.batch() as conn:
+                    self._check(execution)
+                    if not conn.execute(
+                        "SELECT 1 FROM qa_conversation WHERE id=?", (conversation_id,)
+                    ).fetchone():
+                        raise InterruptedError("stopped")
+                    _check_visibility(deps.read, visible)
+                    transcript.replace_with_summary(
+                        conn,
+                        conversation_id,
+                        replacement[0],
+                        None,
+                        following=replacement[1:],
+                        visible_mails=visible,
+                    )
+                    persistence.record_compaction(
+                        conn,
+                        conversation_id,
+                        None,
+                        Compaction("manual", instructions, summary, before, after),
+                    )
+                status = "done"
+                emit(dict(type="compact_end", trigger="manual", before=before, after=after, status=status))
+                emit(
+                    dict(
+                        type="context",
+                        tokens=after,
+                        limit=info["limit"],
+                        threshold=info["threshold"],
+                        estimated=True,
+                    )
+                )
+        except InterruptedError:
+            status = "stopped"
+        except Exception as exc:
+            logger.info("qa_compact_failed conversation_id=%d error=%s", conversation_id, type(exc).__name__)
+            emit(dict(type="notice", code="compact_failed"))
+        finally:
+            question_cancelled.reset(token)
+            if status != "done":
+                emit(dict(type="compact_end", trigger="manual", before=before, after=None, status=status))
+            execution.events.end(status, "compact_failed" if status == "failed" else None)
+            with self.lock:
+                self._active = None
 
     def start(self, conversation_id: int | None, question: str) -> tuple[int, int]:
         with self.lock:
@@ -226,6 +466,9 @@ class QaRunner:
         server_wait_thread: Thread | None = None,
         dialogue: Dialogue | None = None,
         on_messages: Callable[[list[BaseMessage], list[list[int]], dict[str, Any]], None] | None = None,
+        on_measurement: Callable[[Measurement], None] | None = None,
+        on_compaction: Callable[[Compaction, list[BaseMessage]], None] | None = None,
+        compaction_source: Callable[[Deps], list[BaseMessage]] | None = None,
     ) -> RunResult:
         self._check(execution)
         limits = load_limits(self.config)
@@ -288,6 +531,13 @@ class QaRunner:
                 with self.lock:
                     execution.context = ctx
 
+            def observe_measurement(value: Measurement) -> None:
+                with self.lock:
+                    if on_measurement is not None:
+                        on_measurement(replace(value, model=value.model or self._context_config(deps).model))
+                    elif dialogue is not None:
+                        dialogue.measurement = value
+
             messages, visible = dialogue.request(deps.read) if dialogue is not None else (None, None)
 
             def remember(messages: list[BaseMessage], mail_ids: list[list[int]]) -> None:
@@ -299,6 +549,21 @@ class QaRunner:
                 else:
                     dialogue.append(messages, mail_ids)
                     dialogue.ledger_state = state
+
+            def remember_compaction(record: Compaction, replacement: list[BaseMessage]) -> None:
+                if on_compaction is not None:
+                    on_compaction(record, replacement)
+                elif dialogue is not None:
+                    dialogue.compact(replacement)
+                    if dialogue.measurement is not None:
+                        dialogue.measurement = replace(dialogue.measurement, valid=False)
+
+            def source() -> list[BaseMessage]:
+                if compaction_source is not None:
+                    return compaction_source(deps)
+                if dialogue is None:
+                    raise RuntimeError("missing_dialogue")
+                return dialogue.request(deps.read)[0]
 
             with parallel_evaluation_calls() if own_wait_context else nullcontext():
                 result = run(
@@ -312,6 +577,7 @@ class QaRunner:
                     event=execution.events.emit,
                     observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
                     observe_context=observe_context,
+                    observe_measurement=observe_measurement,
                     summary=summary,
                     summary_upto_seq=summary_upto_seq,
                     evidence_mode=limits.evidence_mode,
@@ -323,6 +589,12 @@ class QaRunner:
                     start_number=dialogue.start_number if dialogue is not None else 1,
                     on_messages=remember,
                     turn_id=execution.turn_id or len(history) + 1,
+                    measurement=dialogue.measurement if dialogue is not None else None,
+                    auto_compact=limits.auto_compact,
+                    auto_compact_pct=limits.auto_compact_pct,
+                    skill_names=dialogue.skill_names if dialogue is not None else (),
+                    on_compaction=remember_compaction,
+                    compaction_source=source if dialogue is not None else None,
                 )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
@@ -343,6 +615,7 @@ class QaRunner:
         store = self._store()
         mail_store = Store(self.data_dir, config=self.config)
         transcript = Transcript()
+        boundary: tuple[QaReadPort, set[int]] | None = None
         try:
             conn = store.reader()
             try:
@@ -351,18 +624,21 @@ class QaRunner:
                     return
                 cid = turn["conversation_id"]
                 dialogue = transcript.dialogue(conn, cid)
+                dialogue.measurement = persistence.load_measurement(conn, cid)
                 history = (
                     persistence.previous_turns(conn, cid, before_seq=turn["seq"])
                     if not dialogue.messages
                     else []
                 )
-                conversation = conn.execute(
-                    "SELECT summary,summary_upto_seq FROM qa_conversation WHERE id=?", (cid,)
-                ).fetchone()
+                legacy = (
+                    conn.execute(
+                        "SELECT summary,summary_upto_seq FROM qa_conversation WHERE id=?", (cid,)
+                    ).fetchone()
+                    if not dialogue.messages
+                    else None
+                )
             finally:
                 conn.close()
-            if conversation is None:
-                return
             mail_reader = self._read_mail()
             mail_store.on_close(mail_reader.close)
 
@@ -387,15 +663,55 @@ class QaRunner:
                             raise SourceGone()
                         transcript.append(conn, cid, tid, messages, mail_ids, ledger_state=ledger_state)
 
+            def measured(value: Measurement) -> None:
+                with store.batch() as conn:
+                    if conn.execute("SELECT 1 FROM qa_conversation WHERE id=?", (cid,)).fetchone():
+                        persistence.save_measurement(conn, cid, value)
+
+            def compact_source(deps: Deps) -> list[BaseMessage]:
+                nonlocal boundary
+                with closing(store.reader()) as conn:
+                    source = transcript.dialogue(conn, cid)
+                messages, visible = source.request(deps.read)
+                boundary = deps.read, visible
+                if execution.ledger is not None:
+                    execution.ledger.restrict(visible)
+                return messages
+
+            def save_compaction(record: Compaction, messages: list[BaseMessage]) -> None:
+                with self.lock, store.batch() as conn:
+                    self._check(execution)
+                    if not conn.execute(
+                        "SELECT 1 FROM qa_turn WHERE id=? AND status='running'", (tid,)
+                    ).fetchone():
+                        raise InterruptedError("stopped")
+                    visible = None
+                    if boundary is not None:
+                        read, visible = boundary
+                        _check_visibility(read, visible)
+                    transcript.replace_with_summary(
+                        conn,
+                        cid,
+                        messages[0],
+                        None,
+                        following=messages[1:],
+                        turn_id=tid,
+                        visible_mails=visible,
+                    )
+                    persistence.record_compaction(conn, cid, tid, record)
+
             result = self._execute(
                 execution,
                 mail_store,
                 turn["question"],
                 history,
-                summary=conversation["summary"],
-                summary_upto_seq=conversation["summary_upto_seq"],
+                summary=legacy["summary"] if legacy is not None else "",
+                summary_upto_seq=legacy["summary_upto_seq"] if legacy is not None else 0,
                 dialogue=dialogue,
                 on_messages=remember,
+                on_measurement=measured,
+                on_compaction=save_compaction,
+                compaction_source=compact_source,
             )
             with self.lock:
                 self._check(execution)
@@ -421,9 +737,6 @@ class QaRunner:
                             tokens=result.tokens,
                         )
                         if saved:
-                            persistence.save_summary(
-                                conn, turn["conversation_id"], result.summary, result.summary_upto_seq
-                            )
                             self._save_events(conn, execution, "done", process=result.process)
         except InterruptedError:
             pass
@@ -595,7 +908,10 @@ class QaRunner:
             if missing_sources:
                 process = {**process, "removed": []}
                 execution.events.redact()
-            persistence.save_process(conn, execution.turn_id, {**process, **execution.events.snapshot()})
+            snapshot = execution.events.snapshot()
+            persistence.save_process(conn, execution.turn_id, {**process, **snapshot})
+            if status != "done" and any(item.get("code") == "compact_failed" for item in snapshot["events"]):
+                persistence.save_notices(conn, execution.turn_id, ("compact_failed",))
             if execution.context is not None:
                 persistence.save_context(conn, execution.turn_id, execution.context)
 
@@ -665,3 +981,8 @@ class QaRunner:
 
 class SourceGone(RuntimeError):
     pass
+
+
+def _check_visibility(read: QaReadPort, visible: set[int]) -> None:
+    if visible and visible - {row.mail_id for row in read.rows(sorted(visible))}:
+        raise SourceGone()

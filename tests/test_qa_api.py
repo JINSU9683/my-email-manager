@@ -4,6 +4,7 @@ import json
 import time
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import datetime
 from threading import Event
 from types import SimpleNamespace
 
@@ -26,7 +27,7 @@ from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.ports import MainContext, TokenUsage
 
 AGENT_STAGES = {
     "qa_main",
@@ -68,6 +69,13 @@ def api(tmp_path, monkeypatch):
                 dict(type="verify", kept=0, removed=[dict(text=state.draft_text, reason="unsupported")])
             )
         kwargs["progress"]("verify")
+        if getattr(state, "context", None) is not None:
+            from mailmgr.features.qa.compact import Measurement, message_chars
+
+            kwargs["observe_context"](state.context)
+            kwargs["observe_measurement"](
+                Measurement(state.context, sum(map(message_chars, kwargs["transcript"])), "")
+            )
         # 한 노드 안의 서브 에이전트 호출처럼 진행 단계가 바뀌지 않아도 토큰은 늘어난다.
         state.used += TokenUsage(1200, 500, 30)
         state.entered.set()
@@ -85,7 +93,9 @@ def api(tmp_path, monkeypatch):
             store.on_close(conn.close)
             return SimpleNamespace(
                 read=QaReader(conn, store.data_dir, store.config),
-                llm=SimpleNamespace(usage=lambda: state.used),
+                llm=getattr(state, "llm", SimpleNamespace(usage=lambda: state.used)),
+                now=lambda: datetime.now().astimezone(),
+                skills=(),
             )
 
         runner = execution.QaRunner(settings.data_dir, deps, config=config, activity=activity)
@@ -112,6 +122,76 @@ def wait_idle(runner):
     while runner.busy() and time.monotonic() < deadline:
         time.sleep(0.005)
     assert not runner.busy()
+
+
+def test_context_endpoint_breakdown_sums_to_measured(api):
+    from features.qa.test_compact import seed
+
+    with (
+        api.connect() as (client, _),
+        closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat,
+    ):
+        cid = seed(chat, "이전 대화")
+        api.context = MainContext(14000, 65536, 28000)
+        api.release.set()
+        ask(client, conversation_id=cid)
+        wait_idle(api.runners[0])
+        response = client.get(f"/api/qa/conversations/{cid}/context")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["tokens"] == 14000 and not data["estimated"]
+        assert {item["key"] for item in data["breakdown"]} == {
+            "system",
+            "tools",
+            "summary",
+            "messages",
+            "tool_results",
+            "reserve",
+            "free",
+        }
+        assert (
+            sum(item["tokens"] for item in data["breakdown"] if item["key"] not in {"reserve", "free"})
+            == 14000
+        )
+
+
+def test_manual_compact_conflict_and_too_small(api):
+    from features.qa.test_compact import seed
+
+    with (
+        api.connect() as (client, _),
+        closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat,
+    ):
+        cid = seed(chat, "")
+        path = f"/api/qa/conversations/{cid}/compact"
+        response = client.post(path, json={})
+        assert (response.status_code, response.json()["detail"]) == (400, "too_small")
+        ask(client, conversation_id=cid)
+        assert api.entered.wait(3)
+        assert client.post(path, json={}).status_code == 409
+        api.release.set()
+
+
+def test_manual_compact_passes_instructions(api):
+    from features.qa.fakes import FakeLlm
+    from features.qa.test_compact import seed, summary
+
+    api.llm = FakeLlm(summary(), context_limit=65536)
+    with (
+        api.connect() as (client, _),
+        closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat,
+    ):
+        cid = seed(chat, "이전 진행 사항 " * 800)
+        path = f"/api/qa/conversations/{cid}"
+        assert client.post(path + "/compact", json={"instructions": "x" * 501}).status_code == 422
+        started = client.post(path + "/compact", json={"instructions": "납기 위주"})
+        assert started.status_code == 202
+        wait_idle(api.runners[0])
+        events = client.get(started.json()["events"]).text
+        assert '"type":"compact_start"' in events and '"type":"compact_end"' in events
+        assert "사용자 요청: 납기 위주" in api.llm.calls[0][1][0].text
+        (record,) = client.get(path).json()["compactions"]
+        assert record["trigger"] == "manual" and record["instructions"] == "납기 위주"
 
 
 def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeypatch):
@@ -350,7 +430,12 @@ def test_limits_roundtrip_and_bounds(api):
     with api.connect() as (client, _):
         # 2026-11-29 사용자 결정: 메인 호출 기본 한도 8 → 20.
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=20, time_limit_s=300, evidence_mode="grader", parallel_subagents="off"
+            max_calls=20,
+            time_limit_s=300,
+            evidence_mode="grader",
+            parallel_subagents="off",
+            auto_compact=True,
+            auto_compact_pct=100,
         )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
@@ -358,20 +443,37 @@ def test_limits_roundtrip_and_bounds(api):
                 **limits,
                 "evidence_mode": "grader",
                 "parallel_subagents": "off",
+                "auto_compact": True,
+                "auto_compact_pct": 100,
             }
         for field, value in (
             ("max_calls", 1),
             ("max_calls", 21),
             ("time_limit_s", 19),
             ("time_limit_s", 601),
+            ("auto_compact_pct", 0),
+            ("auto_compact_pct", 101),
         ):
             response = client.put(
                 "/api/qa/settings/limits", json={"max_calls": 8, "time_limit_s": 90, field: value}
             )
             assert response.status_code == 422 and response.json()["detail"][0]["loc"][-1] == field
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=20, time_limit_s=600, evidence_mode="grader", parallel_subagents="off"
+            max_calls=20,
+            time_limit_s=600,
+            evidence_mode="grader",
+            parallel_subagents="off",
+            auto_compact=True,
+            auto_compact_pct=100,
         )
+        assert (
+            client.put(
+                "/api/qa/settings/limits", json={"auto_compact": False, "auto_compact_pct": 73}
+            ).status_code
+            == 200
+        )
+        limits = client.put("/api/qa/settings/limits", json={"max_calls": 8}).json()["limits"]
+        assert (limits["auto_compact"], limits["auto_compact_pct"]) == (False, 73)
 
 
 def test_bulk_stage_change_touches_only_seven_agent_stages(api):
@@ -674,7 +776,12 @@ def test_evidence_mode_roundtrip_and_preserve_when_omitted(api):
         assert client.put(path, json={**limits, "max_calls": 9}).json()["limits"]["evidence_mode"] == "direct"
         assert client.put(path, json={**limits, "evidence_mode": "invalid"}).status_code == 422
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=9, time_limit_s=90, evidence_mode="direct", parallel_subagents="off"
+            max_calls=9,
+            time_limit_s=90,
+            evidence_mode="direct",
+            parallel_subagents="off",
+            auto_compact=True,
+            auto_compact_pct=100,
         )
 
 
