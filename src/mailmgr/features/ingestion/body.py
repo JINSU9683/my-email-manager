@@ -31,6 +31,7 @@ from mailmgr.features.ingestion.domain.props import (
     codec_for_codepage,
     declared_codec_for_codepage,
     decode_mail_text,
+    decode_string8,
 )
 
 # 순수 RTF 그림 자리에 넣는 표시. striprtf 변환 뒤 이미지 자리표시자로 바꾼다.
@@ -93,7 +94,9 @@ def extract_body(bag: MessageBag) -> Body:
     plain_codec = bag.string8_codec
     plain: str | None
     if prop and prop.ptype == PT_STRING8:
-        plain = decode_mail_text(prop.data, plain_codec, replacement_codec="cp949").rstrip("\x00")
+        plain = decode_string8(
+            prop.data, plain_codec, codepage=bag.string8_codepage, replacement_codec="cp949"
+        ).rstrip("\x00")
     else:
         plain = bag.text(PR_BODY)
     if plain:

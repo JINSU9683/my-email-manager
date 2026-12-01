@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import struct
+import sys
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -93,10 +96,32 @@ def _read(msg: Any) -> tuple[MessageBag, dict[int, bytes]]:
     return MessageBag(props=item_props(msg), recipients=recipients, attachments=attachments), data
 
 
+_FALLBACK_ANSI_CODEPAGE = 949
+
+
+def _ansi_codepage() -> int:
+    """이 PC의 ANSI 코드 페이지(옛 형식 PST의 8비트 문자열을 쓴 코드 페이지). 알 수 없으면 949."""
+    if sys.platform == "win32":
+        with suppress(AttributeError, OSError):
+            return int(ctypes.windll.kernel32.GetACP())
+    return _FALLBACK_ANSI_CODEPAGE
+
+
+def _set_ascii_codepage(file: Any) -> None:
+    """pypff 기본값 cp1252로는 옛 형식(ANSI) PST의 폴더 이름이 깨진다(2026-12-02 실험)."""
+    for codepage in dict.fromkeys((_ansi_codepage(), _FALLBACK_ANSI_CODEPAGE)):
+        try:
+            file.set_ascii_codepage(f"windows-{codepage}")
+            return
+        except (ValueError, TypeError, OSError):
+            continue
+
+
 class PstReader:
     def __init__(self, path: Path) -> None:
         self.path = Path(path).resolve()  # libpff는 절대 경로가 필요하다(PoC-1)
         self._file = pypff.file()
+        _set_ascii_codepage(self._file)
         try:
             self._file.open(str(self.path))
         except OSError as exc:

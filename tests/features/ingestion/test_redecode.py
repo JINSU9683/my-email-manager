@@ -73,7 +73,7 @@ def test_redecode_updates_captured_metadata_and_queues_derived_work(
         legacy.setattr(
             props,
             "decode_string8",
-            lambda data, codec: data.decode(codec) if codec == "cp1252" else decode(data, codec),
+            lambda data, codec, **kw: data.decode(codec) if codec == "cp1252" else decode(data, codec, **kw),
         )
         mid = put(cap, scan, folder, broken)
         korean = put(cap, scan, folder, _message("good", "정상 제목", "cp949", 949))
@@ -197,3 +197,61 @@ def test_redecode_repairs_ambiguous_subject_previously_read_as_utf8(
     main(["repair", "redecode", "--data-dir", str(store.data_dir)])
     assert json.loads(capsys.readouterr().out)["fields"]["mail.subject"] == 1
     assert store.writer.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0] == "짜"
+
+
+# 옛 형식(ANSI) PST로 옮긴 메일의 PR_SUBJECT(2026-12-02 실험 바이트).
+# 첫 NUL 뒤에 UTF-16LE 조각과 찌꺼기가 남는다.
+MOVED_SUBJECT = bytes.fromhex(
+    "010152453a2050726f6a65637420c8b8c0c720c0cfc1a420c8aec0ce20286d6f76656420637036353030312900"
+    "00310029000000000000010c005829e484f97f00001829e484f97f0000126c8cfab081dd0156125c00"
+)
+
+
+@pytest.mark.parametrize("cpid", [65001, 949])
+def test_redecode_repairs_values_read_past_the_first_nul(
+    env: tuple[Store, Capturer, Scan, int],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cpid: int,
+) -> None:
+    store, cap, scan, folder = env
+    bag = _message("moved", "placeholder", "cp949", cpid)
+    bag.props[PR_SUBJECT] = Prop(PT_STRING8, MOVED_SUBJECT)
+    name = "받는 이름".encode("cp949") + b"\x00" + "Hong".encode("utf-16-le")
+    bag.recipients[0][PR_DISPLAY_NAME] = Prop(PT_STRING8, name)
+    with monkeypatch.context() as legacy:
+        # 판 8 규칙: 첫 NUL 뒤까지 읽었다
+        legacy.setattr(props, "decode_string8", lambda data, codec, **kw: props.decode_mail_text(data, codec))
+        mid = put(cap, scan, folder, bag)
+    store.writer.commit()
+    stored = store.writer.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0]
+    assert "\x00" in stored or "�" in stored
+    main(["repair", "redecode", "--data-dir", str(store.data_dir)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["fields"]["mail.subject"] == 1
+    assert report["fields"]["recipient.name"] == 1
+    conn = store.writer
+    assert conn.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0] == (
+        "RE: Project 회의 일정 확인 (moved cp65001)"
+    )
+    assert conn.execute("SELECT name FROM recipient WHERE mail_id=?", (mid,)).fetchone()[0] == "받는 이름"
+
+
+def test_redecode_repairs_ascii_subject_with_utf16_tail(
+    env: tuple[Store, Capturer, Scan, int],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store, cap, scan, folder = env
+    bag = _message("ascii-tail", "placeholder", "cp949", 949)
+    bag.props[PR_SUBJECT] = Prop(PT_STRING8, b"RE: Weekly report\x00" + "RE: W".encode("utf-16-le"))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(props, "decode_string8", lambda data, codec, **kw: props.decode_mail_text(data, codec))
+        mid = put(cap, scan, folder, bag)
+    store.writer.commit()
+    main(["repair", "redecode", "--data-dir", str(store.data_dir)])
+    assert json.loads(capsys.readouterr().out)["fields"]["mail.subject"] == 1
+    assert (
+        store.writer.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0]
+        == "RE: Weekly report"
+    )

@@ -35,16 +35,25 @@ class RedecodeReport:
     mail_ids: list[int] = field(default_factory=list)
 
 
-def _previous_props(props: dict[int, Prop], codec: str | None, *, western_override: bool) -> dict[int, Prop]:
+# 이전 판들의 PT_STRING8 해석. 저장된 값이 이 중 하나와 같을 때만 새 해석으로 바꾼다.
+# western: 서유럽 표시를 그대로 따름, utf8_first: UTF-8 우선(판 7까지), full_bytes: 첫 NUL 뒤까지 읽음(판 8)
+PREVIOUS_RULES = ("utf8_first", "full_bytes", "western")
+
+
+def _previous_props(props: dict[int, Prop], codec: str | None, *, rule: str) -> dict[int, Prop]:
     # 비교할 이전 해석만 만든다. 본문 해시는 항상 저장된 원래 바이트를 사용한다.
     previous = props.copy()
     for tag, prop in props.items():
-        if prop.ptype != PT_STRING8 or tag in (PR_BODY, PR_HTML) or prop.data.isascii():
+        if prop.ptype != PT_STRING8 or tag in (PR_BODY, PR_HTML):
             continue
-        if codec and western_override:
+        if prop.data.isascii() and b"\x00" not in prop.data.rstrip(b"\x00"):
+            continue
+        if rule == "western" and codec:
             text = recover_korean_text(prop.data, utf8_first=True) or prop.data.decode(
                 codec, errors="replace"
             )
+        elif rule == "full_bytes":
+            text = decode_mail_text(prop.data, codec)
         else:
             text = decode_mail_text(prop.data, codec, fallback_codecs=("utf-8", "cp949"), prefer_korean=False)
         previous[tag] = Prop(PT_UNICODE, text.encode("utf-16-le"))
@@ -93,16 +102,14 @@ def redecode(conn: sqlite3.Connection, blobs: BlobStore, *, dry_run: bool) -> Re
             report.unreadable += 1
             continue
         codec = bag.string8_codec
-        western_overrides = (False, True) if codec and is_western_codec(codec) else (False,)
+        rules = [r for r in PREVIOUS_RULES if r != "western" or (codec and is_western_codec(codec))]
         previous_bags = [
             replace(
                 bag,
-                props=_previous_props(bag.props, codec, western_override=override),
-                recipients=[
-                    _previous_props(props, codec, western_override=override) for props in bag.recipients
-                ],
+                props=_previous_props(bag.props, codec, rule=rule),
+                recipients=[_previous_props(props, codec, rule=rule) for props in bag.recipients],
             )
-            for override in western_overrides
+            for rule in rules
         ]
         previous, decoded = [mail_text_fields(old) for old in previous_bags], mail_text_fields(bag)
         if any(before[key] != decoded[key] for before in previous for key in ("subject", "sender_address")):
@@ -144,9 +151,9 @@ def redecode(conn: sqlite3.Connection, blobs: BlobStore, *, dry_run: bool) -> Re
             decoded = attachment_text_fields(att, codec)
             previous = [
                 attachment_text_fields(
-                    replace(att, props=_previous_props(att.props, codec, western_override=override)), codec
+                    replace(att, props=_previous_props(att.props, codec, rule=rule)), codec
                 )
-                for override in western_overrides
+                for rule in rules
             ]
             previous = [
                 before

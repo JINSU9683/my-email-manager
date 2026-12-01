@@ -18,7 +18,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
     attach_wrote_lines,
-    header_field,
+    header_starts,
     leading_header,
     parse_header,
     split_nested,
@@ -60,7 +60,7 @@ def _is_marker(tag: Tag) -> bool:
     style = tag.get("style")
     if tag.name == "div" and isinstance(style, str) and _BORDER_RE.search(style):
         return bool(_HEADER_TEXT_RE.search(tag.get_text(" "))) or any(
-            header_field(line) == "from" for line in _header_lines(tag)
+            header_starts(line) for line in _header_lines(tag)
         )
     if tag.name in ("p", "div", "span") and _SEPARATOR_RE.match(tag.get_text(" ")):
         return not any(isinstance(c, Tag) and c.name in ("p", "div") for c in tag.children)

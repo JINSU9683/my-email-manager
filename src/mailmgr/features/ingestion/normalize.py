@@ -15,7 +15,7 @@ import hashlib
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
 from typing import Any
 
@@ -62,7 +62,8 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 6: 인용의 인용 분리, 여러 메일 프로그램 머리글, 받는 사람 없는 복원(2026-11-26)
 # 7: 인용 머리글 인코딩 복원, 항목 이름·무시할 항목·한 줄 머리글·구분선 확장
 # 8: 코드 페이지를 모를 때와 잘못된 서유럽 표시를 보정할 때 CP949를 먼저 시도
-NORMALIZER_VERSION = 8
+# 9: PT_STRING8 본문을 첫 NUL에서 끝내고 UTF-16 내용을 읽음, 이름이 깨진 인용 머리글을 값 모양으로 복구
+NORMALIZER_VERSION = 9
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -327,19 +328,32 @@ class Normalizer:
     def _find_original(self, mail: sqlite3.Row, seg: Segment) -> int | None:
         h = seg.header
         if h is not None and h.sent_local is not None and (h.sender_address or h.sender_name):
-            sent = self._to_utc(h.sent_local)
-            rows = self.conn.execute(
-                "SELECT id, subject, sent_at FROM mail"
-                " WHERE is_restored = 0 AND id != ? AND sent_at IS NOT NULL"
-                " AND abs(julianday(sent_at) - julianday(?)) * 86400 <= ?"
-                " AND (lower(sender_address) = lower(?) OR (? IS NULL AND sender_name = ?))",
-                (mail["id"], sent, QUOTE_TIME_WINDOW_S, h.sender_address, h.sender_address, h.sender_name),
-            ).fetchall()
+            local_times = [h.sent_local]
+            if h.sent_hour_ambiguous:
+                # 깨진 머리에서 오전·오후를 잃었다: 12시간 뒤(12시는 앞) 시각도 본다
+                shift = timedelta(hours=12 if h.sent_local.hour < 12 else -12)
+                local_times.append(h.sent_local + shift)
             want = normalize_subject(h.subject)
-            hits = [r for r in rows if not want or normalize_subject(r["subject"]) == want]
-            if hits:
-                best = min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))
-                return int(best["id"])
+            for local in local_times:
+                sent = self._to_utc(local)
+                rows = self.conn.execute(
+                    "SELECT id, subject, sent_at FROM mail"
+                    " WHERE is_restored = 0 AND id != ? AND sent_at IS NOT NULL"
+                    " AND abs(julianday(sent_at) - julianday(?)) * 86400 <= ?"
+                    " AND (lower(sender_address) = lower(?) OR (? IS NULL AND sender_name = ?))",
+                    (
+                        mail["id"],
+                        sent,
+                        QUOTE_TIME_WINDOW_S,
+                        h.sender_address,
+                        h.sender_address,
+                        h.sender_name,
+                    ),
+                ).fetchall()
+                hits = [r for r in rows if not want or normalize_subject(r["subject"]) == want]
+                if hits:
+                    best = min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))
+                    return int(best["id"])
         # 머리 블록으로 못 찾으면 같은 대화 키의 메일과 본문 유사도로 찾는다
         key = conversation_key(mail["conversation_index"])
         if key is None or not seg.text.strip():

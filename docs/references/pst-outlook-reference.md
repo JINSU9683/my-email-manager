@@ -2,7 +2,7 @@
 type: Reference
 title: PST 파싱과 Outlook COM
 description: libpff-python, 압축 RTF 처리, MAPI 식별자, Outlook COM 연동의 핵심 사실과 샘플 배포본의 파일·쓰임
-last_verified: 2026-11-08
+last_verified: 2026-12-02
 ---
 
 # PST 파싱과 Outlook COM
@@ -63,7 +63,7 @@ last_verified: 2026-11-08
 - 회사 Exchange 메일함에서 폴더 이동 시 수정 시각이 그대로인지(EntryID가 바뀌는 것은 확인됨)
 - 사내 메일에 Internet-Message-ID가 항상 있는지(샘플 PST에서는 보낸 편지함까지 모두 있었다. 회사 Exchange 메일로 다시 확인한다)
 - pypff로 임베디드 msg를 꺼낼 수 있는지(API에 `attachment.sub_items`가 있으나 샘플 PST에 첨부 메일이 없어 미검증)
-- 회사 메일의 문자셋(`ks_c_5601-1987`)이 PST에 어떻게 남는지(샘플은 모두 코드 페이지 65001)
+- 회사 메일의 문자셋(`ks_c_5601-1987`)이 PST에 어떻게 남는지(샘플은 모두 코드 페이지 65001). 옛 형식(ANSI) PST와 코드 페이지가 어긋난 메일의 모양은 [ANSI PST 실험](#ansi-pst와-코드-페이지-실험-2026-12-02)에서 확인했다. 회사 PST에 코드 페이지 1200 메일이 있는지는 아직 모른다
 
 ## PoC-1 결과 (2026-11-08, 샘플 PST)
 
@@ -203,3 +203,20 @@ last_verified: 2026-11-08
 | 그대로 둔 파일 | `INGEST_CHECKLIST.md`(배포본 그대로), `thread_cards_gold_v3.json`·`qa_split_v2.json`(남은 문항만), `people.json`·`terms.json` |
 
 쓰임: 새 적재·채점 기능을 전체본으로 돌리기 전에 이 세트로 끝까지 한 번 돌려 본다. 전체본 숫자와 직접 비교하지 않는다.
+
+## ANSI PST와 코드 페이지 실험 (2026-12-02)
+
+회사 PC에서 제목에 UTF-16LE 조각과 CP949 한글이 한 값에 섞이고, PT_STRING8 값에 UTF-16LE가 보이며, 인용 머리글 이름이 깨지는 메일이 나와 원인을 확인했다. 한국어 Windows(ANSI 코드 페이지 949)의 Outlook 2016 클래식에서 새 PST를 잠시 붙여 메일을 만들고, pypff와 `.msg` 읽기로 저장된 바이트를 봤다. 측정 저장소 원본 1,140통(개인 Unicode PST)은 문자열이 모두 PT_UNICODE라 이 현상이 없다.
+
+| 확인한 사실 | 근거 |
+|---|---|
+| Unicode 저장소의 메일을 옛 형식(ANSI, 97-2002) PST로 옮기면 PR_SUBJECT가 PT_STRING8로 바뀐다. 값의 길이는 원래 UTF-16 문자열의 바이트 수(42자 → 84바이트)이고 앞에 `01 01` 접두와 CP949 제목, NUL이 있으며 그 뒤에 원래 UTF-16LE 조각(`52 00 45 00 3a 00 20 00` = "RE: ")과 찌꺼기가 남는다 | 옮긴 메일 3통 모두. 같은 메일의 대화 주제·받는 사람 표시·받는 사람 이름은 길이가 맞았다 |
+| libpff의 문자열 읽기(`get_data_as_string`)는 첫 NUL에서 끊는다. 원래 바이트(`entry.data`)에는 찌꺼기가 그대로 있다. 영문 조각은 `R\0E\0`처럼 알아보기 쉽고 한글 UTF-16 조각은 무작위 바이트처럼 보여 "영어는 UTF-16, 한글은 CP949"로 보인다 | pypff 대조 |
+| 찌꺼기까지 디코딩하면 제목 뒤에 NUL과 기호가 붙고, 엄격한 디코딩이 모두 실패하면 대체 디코딩으로 한글까지 깨진다(코드 페이지 65001 표시 메일: `RE: Project ȸ�� ����`) | 판 8 규칙으로 재현 |
+| libpff는 메시지 코드 페이지가 1200이면 PT_STRING8 값을 0 바이트가 있을 때 UTF-16LE, 없을 때 UTF-8로 읽는다. Outlook 개체 모델에서는 1200을 지정해도 65001로 바뀌고 PT_STRING8 제목·보낸 사람을 직접 쓸 수 없어 재현하지 못했다. Outlook이 아닌 MAPI 작성기(보관·이관 도구 등)가 만든 메일에서 나올 수 있다 | [libpff_mapi_value.c](https://github.com/libyal/libpff/blob/main/libpff/libpff_mapi_value.c) |
+| ANSI PST와 ANSI `.msg`(olMSG)의 PT_STRING8은 메시지 코드 페이지와 상관없이 PC의 ANSI 코드 페이지(949)로 저장된다. 코드 페이지 1252를 지정해도 한글이 들어가면 949로, 1200은 65001로 바뀐다 | 코드 페이지 없음·949·1252·65001·1200 각 1통 |
+| 본문이 CP949로 저장된 뒤 메일 코드 페이지를 65001로 바꾸면 Outlook이 저장하면서 한글을 U+FFFD(Unicode `.msg`) 또는 `?`(ANSI `.msg`)로 바꾼다. 인용 머리글의 "보낸 사람"·"보낸 날짜" 이름과 오전/오후는 되돌릴 수 없고, 주소(`<minsu@example.com>`), 숫자, 콜론, `-----Original Message-----` 구분선은 남는다 | 실험 메일 본문 |
+| pypff는 ANSI PST의 8비트 문자열을 기본 cp1252로 읽어 폴더 이름이 깨진다(`최상위 Outlook 데이터 파일` → `ÃÖ»óÀ§ Outlook µ¥ÀÌÅÍ ÆÄÀÏ`). 열기 전에 `set_ascii_codepage("windows-949")`를 부르면 바르게 읽는다 | 실험 PST |
+| 저장소 폴더에서 `Items.Add`로 만든 보내지 않은 메일은 그 폴더가 아니라 기본 저장소의 임시 보관함에 저장된다. 실험은 사용자 메일함에 쓰지 않도록 이 경로를 쓰지 않는다 | 실험 중 확인 |
+
+설계에 반영한 규칙은 [수집과 정규화](../design-docs/ingestion-design.md#1-본문-추출)와 [인용 분리](../design-docs/ingestion-design.md#4-인용-분리)에 있다.

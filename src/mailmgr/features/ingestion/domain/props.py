@@ -85,7 +85,7 @@ def codec_for_charset(name: str | None, default: str = "utf-8") -> str:
 
 # Windows 코드 페이지 번호 → Python 코덱. `cp{번호}` 이름이 Python에 없는 번호만 적는다.
 # 없는 이름을 그대로 쓰면 LookupError로 메일 한 통이 통째로 실패한다(사내 PC 메일, 2026-11-30).
-# 1200·1201(UTF-16)은 PT_STRING8 바이트의 코드 페이지일 수 없어 모르는 번호로 둔다.
+# 1200·1201(UTF-16)은 8비트 코덱이 아니라 표에서 빼고 `decode_string8`이 따로 다룬다.
 _CODEPAGE_CODECS = {
     949: "cp949",
     20949: "cp949",
@@ -124,9 +124,86 @@ def codec_for_codepage(cp: int | None, default: str = "cp949") -> str:
     return declared_codec_for_codepage(cp) or default
 
 
-def decode_string8(data: bytes, codec: str | None) -> str:
-    """PT_STRING8 속성의 바이트를 메일 문자셋 규칙으로 읽는다."""
-    return decode_mail_text(data, codec)
+CODEPAGE_UTF16LE = 1200
+CODEPAGE_UTF16BE = 1201
+
+
+def decode_string8(
+    data: bytes, codec: str | None, *, codepage: int | None = None, replacement_codec: str | None = None
+) -> str:
+    """PT_STRING8 속성의 바이트를 읽는다(수집 설계 "본문 추출"의 PT_STRING8 규칙).
+
+    값은 첫 NUL 바이트에서 끝난다. 옛 형식(ANSI) PST로 옮긴 제목은 원래 UTF-16 길이만큼 잡힌 값의
+    NUL 뒤에 UTF-16LE 조각과 찌꺼기가 남는다(2026-12-02 실험). 자료형이 PT_STRING8이어도 내용이
+    UTF-16이면 UTF-16으로 읽는다(libpff는 코드 페이지 1200에서 같은 처리를 한다).
+    """
+    if codepage in (CODEPAGE_UTF16LE, CODEPAGE_UTF16BE) and (text := _declared_unicode(data, codepage)):
+        return text
+    end = data.find(b"\x00")
+    utf16 = _utf16le_candidate(data)
+    if utf16 is not None and end > 0 and end % 2 == 1 and _ascii_units(utf16) >= max(2, len(utf16) / 4):
+        return utf16
+    text = decode_mail_text(data if end < 0 else data[:end], codec, replacement_codec=replacement_codec)
+    if utf16 is not None and _looks_broken(text):
+        return utf16
+    return text
+
+
+def _declared_unicode(data: bytes, codepage: int) -> str | None:
+    """코드 페이지 1200·1201: 0 바이트가 있으면 UTF-16, 없으면 UTF-8(libpff 규칙). 실패하면 None."""
+    if b"\x00" not in data.rstrip(b"\x00"):
+        end = data.find(b"\x00")
+        try:
+            return (data if end < 0 else data[:end]).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    codec = "utf-16-le" if codepage == CODEPAGE_UTF16LE else "utf-16-be"
+    try:
+        return _until_utf16_terminator(data).decode(codec)
+    except UnicodeDecodeError:
+        return None
+
+
+def _until_utf16_terminator(data: bytes) -> bytes:
+    for i in range(0, len(data) - 1, 2):
+        if data[i] == 0 and data[i + 1] == 0:
+            return data[:i]
+    return data[: len(data) // 2 * 2]
+
+
+def _utf16le_candidate(data: bytes) -> str | None:
+    """UTF-16LE로 읽은 글자가 90% 이상 ASCII 인쇄 문자·한글·공백·문장 부호일 때만 그 글자."""
+    body = _until_utf16_terminator(data)
+    if not body:
+        return None
+    try:
+        text = body.decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+    usual = sum(_usual_char(c) for c in text)
+    return text if usual * 10 >= len(text) * 9 else None
+
+
+def _usual_char(c: str) -> bool:
+    # 한자는 넣지 않는다. 8비트 ASCII 두 글자를 UTF-16으로 읽으면 대개 한자(U+2020~U+7E7E)가 된다.
+    o = ord(c)
+    return (
+        0x20 <= o <= 0x7E
+        or c in "\t\r\n\x01"
+        or 0xAC00 <= o <= 0xD7A3
+        or 0x3130 <= o <= 0x318F
+        or 0x2000 <= o <= 0x206F
+        or 0x3000 <= o <= 0x303F
+        or 0xFF01 <= o <= 0xFF5E
+    )
+
+
+def _ascii_units(text: str) -> int:
+    return sum(0x20 <= ord(c) <= 0x7E for c in text)
+
+
+def _looks_broken(text: str) -> bool:
+    return any(c == "�" or (c < " " and c not in "\t\r\n\x01") for c in text)
 
 
 def is_western_codec(codec: str) -> bool:
@@ -228,7 +305,7 @@ class MessageBag:
         return _raw(self.props, tag)
 
     def text(self, tag: int) -> str | None:
-        return _text(self.props, tag, self.string8_codec)
+        return _text(self.props, tag, self.string8_codec, self.string8_codepage)
 
     def subject(self) -> str | None:
         """제목. PST의 PR_SUBJECT는 앞에 \x01과 접두 길이 문자 한 개가 붙을 수 있어 뗀다."""
@@ -246,20 +323,24 @@ class MessageBag:
     @property
     def string8_codec(self) -> str | None:
         """PT_STRING8의 표시 코덱. 번호를 모르면 None을 돌려 CP949부터 시도하게 한다."""
-        return declared_codec_for_codepage(
-            _int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID)
-        )
+        return declared_codec_for_codepage(self.string8_codepage)
+
+    @property
+    def string8_codepage(self) -> int | None:
+        """메시지 코드 페이지 번호(1200·1201 UTF-16 표시를 가리는 데 쓴다)."""
+        return _int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID)
 
     def recipient_list(self) -> list[tuple[str, str | None, str | None]]:
         """(종류 to·cc·bcc, 이름, 주소). 주소는 SMTP 주소를 우선한다."""
+        codec, codepage = self.string8_codec, self.string8_codepage
         out: list[tuple[str, str | None, str | None]] = []
         for r in self.recipients:
             kind = RECIPIENT_KIND.get(_int(r, PR_RECIPIENT_TYPE) or 1, "to")
-            name = _text(r, PR_DISPLAY_NAME, self.string8_codec)
-            addr = _text(r, PR_SMTP_ADDRESS, self.string8_codec)
-            if not addr and (_text(r, PR_ADDRTYPE, self.string8_codec) or "").upper() == "SMTP":
-                addr = _text(r, PR_EMAIL_ADDRESS, self.string8_codec)
-            out.append((kind, name, addr or _text(r, PR_EMAIL_ADDRESS, self.string8_codec)))
+            name = _text(r, PR_DISPLAY_NAME, codec, codepage)
+            addr = _text(r, PR_SMTP_ADDRESS, codec, codepage)
+            if not addr and (_text(r, PR_ADDRTYPE, codec, codepage) or "").upper() == "SMTP":
+                addr = _text(r, PR_EMAIL_ADDRESS, codec, codepage)
+            out.append((kind, name, addr or _text(r, PR_EMAIL_ADDRESS, codec, codepage)))
         return out
 
     def sender(self) -> tuple[str | None, str | None]:
@@ -293,14 +374,16 @@ def _raw(props: dict[int, Prop], tag: int) -> bytes | None:
     return p.data if p is not None and p.data else None
 
 
-def _text(props: dict[int, Prop], tag: int, string8_codec: str | None) -> str | None:
+def _text(
+    props: dict[int, Prop], tag: int, string8_codec: str | None, codepage: int | None = None
+) -> str | None:
     p = props.get(tag)
     if p is None or not p.data:
         return None
     if p.ptype == PT_UNICODE:
         value = p.data.decode("utf-16-le", errors="replace")
     elif p.ptype == PT_STRING8:
-        value = decode_string8(p.data, string8_codec)
+        value = decode_string8(p.data, string8_codec, codepage=codepage)
     else:
         return None
     return value.rstrip("\x00") or None

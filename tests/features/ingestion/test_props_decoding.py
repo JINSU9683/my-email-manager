@@ -66,7 +66,8 @@ def test_missing_codepage_can_read_utf8_and_cp949() -> None:
     assert _bag("회의록 공유".encode("cp949")).subject() == "회의록 공유"
 
 
-@pytest.mark.parametrize("cpid", [None, 1200, 1252, 28591, 20127])
+# 1200은 빠진다: libpff처럼 0 바이트가 없는 PT_STRING8을 UTF-8로 읽는다(test_garbled_encoding.py).
+@pytest.mark.parametrize("cpid", [None, 1252, 28591, 20127])
 def test_cp949_precedes_utf8_when_both_can_decode(cpid: int | None) -> None:
     assert _bag(b"\xc2\xa5", cpid).subject() == "짜"
 
