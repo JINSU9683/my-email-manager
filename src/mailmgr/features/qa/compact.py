@@ -7,7 +7,9 @@ from dataclasses import dataclass
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
-from mailmgr.core.llm.tools import without_args
+from mailmgr.core.llm.defaults import default_stages, package_prompt
+from mailmgr.core.llm.gateway import ContextOverflow
+from mailmgr.core.llm.tools import ToolSpec, without_args
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER
 from mailmgr.features.qa.ports import DEFAULT_RATIO, MainContext, QaLlm
@@ -34,6 +36,17 @@ class Measurement:
         return self.context.tokens / self.context.sent_chars if self.context.sent_chars else None
 
 
+# 압축 방식: native는 메인 모델에 직전 메인 호출과 같은 앞부분을 보내 요약을 받는다(Claude Code 방식),
+# text는 대화를 글로 풀어 qa_compact 단계로 나눠 요약한다(대비책).
+NATIVE, TEXT = "native", "text"
+# 대비책으로 넘어간 이유.
+FALLBACK_REASONS = ("too_large", "tool_call", "empty", "overflow", "error")
+NATIVE_CORRECTION = (
+    "앞 응답은 도구 호출이었거나 비어 있었다. 도구를 부르지 말고 submit_answer도 하지 말고, "
+    "지금까지의 대화를 요약한 글만 답하라."
+)
+
+
 @dataclass(frozen=True)
 class Compaction:
     trigger: str
@@ -41,6 +54,37 @@ class Compaction:
     summary: str
     before: int
     after: int
+    method: str = TEXT
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class NativeStyle:
+    """요약 지시(프롬프트 파일)와 이 호출에만 쓸 출력 상한(qa_compact 단계 값)."""
+
+    prompt: str
+    max_tokens: int
+
+
+@dataclass(frozen=True)
+class NativeRequest:
+    """직전 메인 호출과 같은 앞부분. prefix는 보낼 메시지 그대로(시스템 메시지 포함), tools는 같은 도구 정의.
+
+    fits는 (대화 + 요약 지시 + 요약 출력 상한) 추정이 메인 창 − 안전 여유 안인가다.
+    """
+
+    prefix: Sequence[BaseMessage]
+    tools: Sequence[ToolSpec]
+    style: NativeStyle
+    fits: bool
+
+
+@dataclass(frozen=True)
+class CompactResult:
+    summary: str
+    messages: list[BaseMessage]
+    method: str
+    reason: str | None
 
 
 def estimate(measured: MainContext | None, added_chars: int, ratio: float | None) -> int:
@@ -123,6 +167,56 @@ def summarize(
     return summary
 
 
+def default_native_style() -> NativeStyle:
+    """설정 폴더를 모를 때(시험·도구)의 기본값: 패키지 프롬프트와 qa_compact 기본 출력 상한."""
+    return NativeStyle(package_prompt("qa_main.compact"), default_stages()["qa_compact"].max_tokens)
+
+
+def native_instruction(style: NativeStyle, instructions: str = "") -> str:
+    return style.prompt.strip() + (f"\n\n사용자 요청: {instructions}" if instructions else "")
+
+
+def summarize_native(
+    request: NativeRequest,
+    *,
+    llm: QaLlm,
+    budget: Budget,
+    check_cancel: Callable[[], None],
+    instructions: str = "",
+) -> tuple[str | None, str | None]:
+    """메인 모델에 같은 앞부분 + 요약 지시 하나를 보낸다. (요약, None) 또는 (None, 대비책 이유)."""
+    if not request.fits:
+        return None, "too_large"
+    instruction = native_instruction(request.style, instructions)
+    reason = "empty"
+    for attempt in range(2):
+        check_cancel()
+        text = instruction if attempt == 0 else f"{instruction}\n\n{NATIVE_CORRECTION}"
+        try:
+            result = llm.call(
+                "qa_main",
+                [*request.prefix, HumanMessage(text)],
+                tools=request.tools,
+                time_left=budget.time_left(),
+                max_tokens=request.style.max_tokens,
+            )
+        except InterruptedError:
+            raise
+        except ContextOverflow:
+            return None, "overflow"
+        except Exception:
+            return None, "error"
+        check_cancel()
+        if result.tool_calls:
+            reason = "tool_call"
+            continue
+        if result.status != "done" or not result.text.strip():
+            reason = "empty"
+            continue
+        return result.text.strip(), None
+    return None, reason
+
+
 def compact_messages(
     messages: Sequence[BaseMessage],
     *,
@@ -134,10 +228,19 @@ def compact_messages(
     names: Sequence[str],
     ratio: float | None = None,
     instructions: str = "",
-) -> tuple[str, list[BaseMessage]]:
-    summary = summarize(
-        messages, llm=llm, budget=budget, check_cancel=check_cancel, instructions=instructions
+    native: NativeRequest | None = None,
+) -> CompactResult:
+    """native가 있으면 메인 모델 요약(A)을 먼저 쓰고, 안 되면 글 방식(B)으로 요약한다."""
+    summary, reason = (
+        summarize_native(native, llm=llm, budget=budget, check_cancel=check_cancel, instructions=instructions)
+        if native is not None
+        else (None, None)
     )
+    method = NATIVE if summary is not None else TEXT
+    if summary is None:
+        summary = summarize(
+            messages, llm=llm, budget=budget, check_cancel=check_cancel, instructions=instructions
+        )
     fixed_lines = {
         line.strip()
         for skill in skills
@@ -149,7 +252,9 @@ def compact_messages(
     header = HumanMessage(
         f"오늘: {today}\n{SUMMARY_BANNER}\n{summary}", response_metadata={SUMMARY_KEY: True}
     )
-    return summary, [header, *reinject(skills, names, ratio=ratio or DEFAULT_RATIO)]
+    return CompactResult(
+        summary, [header, *reinject(skills, names, ratio=ratio or DEFAULT_RATIO)], method, reason
+    )
 
 
 def message_chars(message: BaseMessage) -> int:

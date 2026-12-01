@@ -16,9 +16,15 @@ from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
-from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable, parallel_evaluation_calls
+from mailmgr.core.llm.defaults import package_prompt
+from mailmgr.core.llm.gateway import (
+    CONTEXT_MARGIN_TOKENS,
+    BudgetExhausted,
+    LlmUnavailable,
+    parallel_evaluation_calls,
+)
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited
-from mailmgr.core.llm.tools import ToolsUnsupported
+from mailmgr.core.llm.tools import ToolSpec, ToolsUnsupported
 from mailmgr.core.store import Store, connect
 from mailmgr.core.store.db import DB_FILE
 from mailmgr.features.qa import store as persistence
@@ -28,10 +34,13 @@ from mailmgr.features.qa.compact import (
     Compaction,
     ContextFull,
     Measurement,
+    NativeRequest,
+    NativeStyle,
     compact_messages,
     estimate,
     measure,
     message_chars,
+    native_instruction,
     threshold,
 )
 from mailmgr.features.qa.domain.context import Turn
@@ -39,7 +48,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import ObservedLlm, RunResult, main_addendum, run
-from mailmgr.features.qa.ports import ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
+from mailmgr.features.qa.ports import DEFAULT_RATIO, ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
 from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import (
     Limits,
@@ -50,7 +59,7 @@ from mailmgr.features.qa.settings import (
     use_remote_routes,
 )
 from mailmgr.features.qa.tools import Executor
-from mailmgr.features.qa.transcript import DEFAULT_FORMAT, FORMAT_KEY, Dialogue, Transcript
+from mailmgr.features.qa.transcript import DEFAULT_FORMAT, FORMAT_KEY, Dialogue, Transcript, model_messages
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
@@ -265,14 +274,24 @@ class QaRunner:
             return config
         return ContextConfig(f"{stage.endpoint}/{stage.model}", stage.num_ctx, stage.max_tokens)
 
-    def _context_parts(self, deps: Deps, messages: Sequence[BaseMessage], limits: Limits) -> dict[str, int]:
+    def _main_parts(self, deps: Deps, limits: Limits) -> tuple[str, Sequence[ToolSpec]]:
+        """메인 호출에 붙는 시스템 추가분과 도구 정의(그래프가 첫 메인 호출에 쓰는 것과 같다)."""
         parallel = limits.parallel_subagents == "auto" and self.parallel_allowed()
         profile = main_addendum(deps, limits.evidence_mode, parallel)
-        prompt = qa_route(self.config, "qa_main")[0].system_prompt or ""
-        system = len(prompt) + len(profile) + (2 if prompt and profile else 0)
         specs = Executor(
             deps, Ledger(), Budget(), lambda: None, evidence_mode=limits.evidence_mode, parallel=parallel
         ).specs
+        return profile, specs
+
+    def native_style(self) -> NativeStyle:
+        """요약 지시는 설정 폴더 프롬프트 파일(없으면 패키지 기본), 출력 상한은 qa_compact 단계 값이다."""
+        prompt = self.config.read_text("prompts/qa_main.compact.md") or package_prompt("qa_main.compact")
+        return NativeStyle(prompt, load_stage(self.config, "qa_compact").max_tokens)
+
+    def _context_parts(self, deps: Deps, messages: Sequence[BaseMessage], limits: Limits) -> dict[str, int]:
+        profile, specs = self._main_parts(deps, limits)
+        prompt = qa_route(self.config, "qa_main")[0].system_prompt or ""
+        system = len(prompt) + len(profile) + (2 if prompt and profile else 0)
         overhead = getattr(deps.llm, "main_request_overhead", None)
         if overhead is None:
             from mailmgr.core.llm.tools import json_instruction
@@ -432,7 +451,22 @@ class QaRunner:
                     lambda _: self._activity(execution),
                     auto_compact_pct=limits.auto_compact_pct,
                 )
-                summary, replacement = compact_messages(
+                origin = getattr(deps.llm, "main_message_format", lambda: DEFAULT_FORMAT)()
+                # 턴의 메인 호출과 같은 시스템 추가분·도구 정의·메시지 사본 끝에 요약 지시 하나(A).
+                profile, specs = self._main_parts(deps, limits)
+                style = self.native_style()
+                needed = (
+                    before
+                    + round(len(native_instruction(style, instructions)) * (ratio or DEFAULT_RATIO))
+                    + style.max_tokens
+                )
+                native = NativeRequest(
+                    [SystemMessage(profile), *model_messages(messages, origin)],
+                    specs,
+                    style,
+                    fits=not info["limit"] or needed <= info["limit"] - CONTEXT_MARGIN_TOKENS,
+                )
+                compacted = compact_messages(
                     messages,
                     llm=observed,
                     budget=budget,
@@ -442,8 +476,9 @@ class QaRunner:
                     names=dialogue.skill_names,
                     ratio=ratio,
                     instructions=instructions,
+                    native=native,
                 )
-                origin = getattr(deps.llm, "main_message_format", lambda: DEFAULT_FORMAT)()
+                summary, replacement = compacted.summary, compacted.messages
                 for message in replacement:
                     message.response_metadata[FORMAT_KEY] = origin
                 after = estimate(None, sum(map(message_chars, replacement)) + overhead, ratio)
@@ -467,11 +502,28 @@ class QaRunner:
                             conn,
                             conversation_id,
                             None,
-                            Compaction("manual", instructions, summary, before, after),
+                            Compaction(
+                                "manual",
+                                instructions,
+                                summary,
+                                before,
+                                after,
+                                compacted.method,
+                                compacted.reason,
+                            ),
                         )
                     execution.stage = "done"
                 status = "done"
-                emit(dict(type="compact_end", trigger="manual", before=before, after=after, status=status))
+                emit(
+                    dict(
+                        type="compact_end",
+                        trigger="manual",
+                        before=before,
+                        after=after,
+                        status=status,
+                        method=compacted.method,
+                    )
+                )
                 emit(
                     dict(
                         type="context",
@@ -698,6 +750,7 @@ class QaRunner:
                     skill_names=dialogue.skill_names if dialogue is not None else (),
                     on_compaction=remember_compaction,
                     compaction_source=source if dialogue is not None else None,
+                    native_compact=self.native_style(),
                 )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.

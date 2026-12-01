@@ -465,8 +465,12 @@ class LlmGateway:
         report_overflow: bool = False,
         allow_extra_output: bool = True,
         route: tuple[StageConfig, Endpoint] | None = None,
+        free_text: bool = False,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
+
+        free_text면 도구 정의는 그대로 보내되(앞부분이 같아 캐시가 맞게) 응답을 JSON으로 강제하지 않고,
+        도구 호출 꼴이 아닌 글이나 빈 글도 실패로 보지 않는다(대화 요약 호출).
 
         쓰기 트랜잭션 밖에서 `LlmCall.run_detached()`로 부르고, 트랜잭션 안에서 `save(conn)`으로 실행 기록을
         남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
@@ -478,7 +482,7 @@ class LlmGateway:
             st, ep = route
         if not allow_extra_output:
             st = replace(st, retry_thinking=False)
-        if tools and ep.kind not in CLI_KINDS and st.tool_mode == "json":
+        if tools and ep.kind not in CLI_KINDS and st.tool_mode == "json" and not free_text:
             st = replace(st, response_format="json")
         retry_instruction = st.retry_prompt if st.retry_prompt is not None else retry_instruction
         remember_prompt(self.config, st)
@@ -511,6 +515,7 @@ class LlmGateway:
             on_thinking=on_thinking,
             input_ratio=input_ratio,
             report_overflow=report_overflow,
+            free_text=free_text,
         )
 
     def input_chars(self, stage: str, *, ratio: float = TOKENS_PER_CHAR) -> int:
@@ -751,6 +756,7 @@ class LlmCall:
         on_thinking: Callable[[str], None] | None = None,
         input_ratio: float = TOKENS_PER_CHAR,
         report_overflow: bool = False,
+        free_text: bool = False,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -770,6 +776,7 @@ class LlmCall:
         self.on_thinking = on_thinking
         self.input_ratio = input_ratio
         self.report_overflow = report_overflow
+        self.free_text = free_text
         self._stream_sends = 0
         self._stream_disabled = False
 
@@ -873,8 +880,11 @@ class LlmCall:
                         if any(c.name not in {t.name for t in self.tools} for c in tool_calls):
                             raise ValueError("등록되지 않은 도구")
                     except ValueError:
-                        raise InvalidResponse("도구 호출 형식 오류") from None
-                if not text and not tool_calls:
+                        if not self.free_text:
+                            raise InvalidResponse("도구 호출 형식 오류") from None
+                        # 글로 받는 호출: 도구 호출 꼴이 아니면 글 답이다.
+                        tool_calls, original = (), None
+                if not text and not tool_calls and not self.free_text:
                     raise InvalidResponse("빈 응답")
                 if self.cli and not self.tools and st.response_format == "json":
                     try:

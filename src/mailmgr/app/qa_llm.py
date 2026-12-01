@@ -110,14 +110,20 @@ class QaLlm:
         time_left: float | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
+        max_tokens: int | None = None,
     ) -> LlmResult:
         deadline = monotonic() + time_left if time_left is not None else None
         st, ep = qa_route(self.gateway.config, stage)
+        # 대화 요약 호출(Claude Code 방식 압축): 메인 단계 그대로에 이 호출의 출력 상한만 바꾼다.
+        # 보낼 사본을 줄이지 않고(fit 없음, 넘치면 ContextOverflow), 도구 정의는 보내되 응답은 글로 받는다.
+        summarizing = stage == "qa_main" and max_tokens is not None
+        if max_tokens is not None:
+            st = replace(st, max_tokens=max_tokens)
         addendum = ""
         if stage == "qa_main" and messages and isinstance(messages[0], SystemMessage):
             addendum = messages[0].text
             messages = messages[1:]
-        owned_main = stage == "qa_main" and graph_main_request.get()
+        owned_main = stage == "qa_main" and (graph_main_request.get() or summarizing)
         key = (stage, st.endpoint, st.model)
         with self._usage_lock:
             ratio = self._ratios.get(key, DEFAULT_RATIO if stage in _ESTIMATED_STAGES else TOKENS_PER_CHAR)
@@ -158,6 +164,7 @@ class QaLlm:
                 server_wait=True,
                 on_delta=on_delta,
                 on_thinking=on_thinking,
+                free_text=summarizing,
             )
             if addendum:
                 # JSON 도구 모드와 기본 호출 모두 게이트웨이에서 시스템 메시지 하나를 조립한다.

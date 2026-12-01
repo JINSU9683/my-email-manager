@@ -170,6 +170,23 @@ last_updated: 2026-12-01
 
 (Task 4 Files에 더함: `src/mailmgr/core/llm/gateway.py`(`input_chars`·`input_limit`이 측정 비율을 받을 수 있게), `src/mailmgr/app/qa_llm.py`, `src/mailmgr/features/qa/skills.py`, `semantic_search`·`explore` 서브 에이전트의 입력 예산 계산.)
 
+### Task 4b: Claude Code 방식 압축(메인 모델 요약 + 글 방식 대비책)
+
+2026-12-01 사용자 결정: 압축 요약을 Claude Code처럼 같은 모델에 지금 대화를 그대로 보내 받는다. 설계 [자동 압축 › 방법](../design-docs/qa-context-management-design.md#자동-압축).
+
+**Files:** `src/mailmgr/features/qa/compact.py`(`NativeStyle`·`NativeRequest`·`CompactResult`, `summarize_native`), `graph.py`(`compress`가 직전 메인 호출과 같은 앞부분으로 A 요청, `ObservedLlm`이 요약 호출을 메인 호출·측정에서 뺌), `runner.py`(수동 압축 같은 경로, 설정 폴더 프롬프트·`qa_compact` 출력 상한), `ports.py`·`app/qa_llm.py`(`call(max_tokens=)`), `core/llm/gateway.py`(`free_text`: 도구 정의는 보내되 응답은 글로 받기), `schema.py`(chat.db 마이그레이션 4: `qa_compaction.method`·`reason`), `store.py`, 새 프롬프트 `src/mailmgr/prompts/qa_main.compact.md`, 시험 `tests/features/qa/test_compact.py`, `test_qa_api.py`, `test_cli_qa.py`
+
+**Interfaces:**
+- A: `qa_main` 단계에 직전 메인 호출과 같은 시스템·도구 정의·메시지 사본 + 요약 지시 하나. 출력 상한은 이 호출에만 `qa_compact` 값. 도구 호출·빈 글이면 교정 문구를 붙여 한 번 더, 또 그러면 B.
+- 판단: (추정 + 요약 지시 + 요약 출력 상한) ≤ `num_ctx − CONTEXT_MARGIN_TOKENS`이면 A, 아니면 B(`too_large`). 길이 초과 거절은 B(`overflow`), 그 밖의 호출 오류는 B(`error`).
+- B: 지금의 글 방식(`qa_compact`로 나눠 요약).
+- 압축 기록에 `method`(`native`|`text`)·`reason`, `compact_end` 사건에 `method`. 화면은 바꾸지 않는다.
+- [x] **Step 1: 실패하는 시험**: `test_native_compaction_reuses_main_prefix`, `test_native_compaction_tool_call_retries_then_falls_back`, `test_native_compaction_too_large_uses_text`, `test_native_compaction_overflow_falls_back`, `test_native_summary_strips_skill_lines`. 기존 시험은 방식에 맞게 기대값만 고친다(5회 상한·`context_full`·스킬 1회·수동 지시문 규칙 유지).
+- [x] **Step 2:** FAIL 확인
+- [x] **Step 3:** 구현
+- [x] **Step 4:** PASS, `uv run pytest`·ruff·lint-imports·mypy
+- [x] **Step 5:** 커밋 `feat: 대화 압축을 메인 모델 요약으로, 글 방식은 대비책으로`
+
 ### Task 5: 원격 실행 동시 실행
 
 **Files:** `src/mailmgr/features/qa/runner.py`, `src/mailmgr/features/qa/settings.py`, `src/mailmgr/app/qa.py`·`qa_api.py`, 시험 `tests/features/qa/test_runner.py`, `tests/test_qa_api.py`

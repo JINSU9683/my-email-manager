@@ -97,14 +97,26 @@ class FakeLlm:
         self.endpoint_kind = "fake"
         self.tool_mode = "native"
         self.used = TokenUsage()
+        # 호출마다 덮어쓴 출력 상한(대화 요약 호출만 준다). calls 튜플은 기존 시험이 넷으로 풀어 쓴다.
+        self.output_limits = []
 
     def usage(self):
         return self.used
 
     def call(
-        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+        self,
+        stage,
+        messages,
+        *,
+        tools=None,
+        validate=None,
+        time_left=None,
+        on_delta=None,
+        on_thinking=None,
+        max_tokens=None,
     ):
         self.calls.append((stage, list(messages), tools, time_left))
+        self.output_limits.append(max_tokens)
         if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
             # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
             self.responses.insert(0, Coverage({"parts": []}))
@@ -425,7 +437,16 @@ class RoutedLlm(FakeLlm):
         self.lock = Lock()
 
     def call(
-        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+        self,
+        stage,
+        messages,
+        *,
+        tools=None,
+        validate=None,
+        time_left=None,
+        on_delta=None,
+        on_thinking=None,
+        max_tokens=None,
     ):
         request = next(
             (
@@ -486,7 +507,16 @@ class LocalLlm:
         )
 
     def call(
-        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+        self,
+        stage,
+        messages,
+        *,
+        tools=None,
+        validate=None,
+        time_left=None,
+        on_delta=None,
+        on_thinking=None,
+        max_tokens=None,
     ):
         from mailmgr.core.llm.config import DataClass
 

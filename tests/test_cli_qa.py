@@ -408,6 +408,10 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
             *submit(),
             *explore(),
             *submit(),
+            # 압축은 메인 모델 요약(A)을 먼저 쓴다.
+            # 두 번 모두 도구 호출로 답하면 글 방식(qa_compact)으로 넘어간다.
+            {"calls": [called("list_unreplied")]},
+            {"calls": [called("list_unreplied")]},
             "이전 합성 대화 요약",
             *explore(),
             *submit(),
@@ -439,7 +443,8 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
         calls = records(root)
         stages = [c["args"][c["args"].index("--model") + 1] for c in calls]
         index = stages.index("qa_compact")
-        assert stages[index + 1] == "qa_main"
+        assert stages[index - 2 : index + 2] == ["qa_main", "qa_main", "qa_compact", "qa_main"]
+        assert "[대화 압축 요청]" in calls[index - 2]["stdin"] and "예전 질문" in calls[index - 2]["stdin"]
         assert "예전 질문" in calls[index]["stdin"] and "최근 질문" in calls[index]["stdin"]
         assert "이전 합성 대화 요약" in calls[index + 1]["stdin"]
         assert {c["args"][c["args"].index("--model") + 1] for c in calls} == {*QA_STAGES, "qa_image"}

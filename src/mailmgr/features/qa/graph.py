@@ -16,16 +16,20 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.core.llm.gateway import ContextOverflow
+from mailmgr.core.llm.gateway import CONTEXT_MARGIN_TOKENS, ContextOverflow
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message
 from mailmgr.features.qa.compact import (
     Compaction,
     ContextFull,
     Measurement,
+    NativeRequest,
+    NativeStyle,
     compact_messages,
+    default_native_style,
     estimate,
     measure,
     message_chars,
+    native_instruction,
     threshold,
     trim_messages,
 )
@@ -281,20 +285,24 @@ class ObservedLlm:
             self.observe_context(context)
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
+        # 메인 모델에 출력 상한을 덮어써 부르면 대화 요약 호출이다(Claude Code 방식 압축).
+        # 메인 호출 수·초안·생각 흐름·문맥 측정에 넣지 않는다.
+        main = stage == "qa_main" and kwargs.get("max_tokens") is None
+        compacting = stage == "qa_compact" or (stage == "qa_main" and not main)
         with self._calls_lock:
             self.calls += 1
             self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
             call = self.calls
-            if stage == "qa_main":
+            if main:
                 self.main_calls += 1
             attempt = self.main_calls
         event = self.event
         thoughts: _ThinkingStream | None = None
         if event is not None:
-            if stage == "qa_compact":
+            if compacting:
                 self.progress("compact")
             event(dict(type="model_start", stage=stage, call=call))
-            if stage == "qa_main":
+            if main:
                 stream = thoughts = _ThinkingStream(
                     lambda text: event(dict(type="thinking_delta", call=call, attempt=attempt, text=text))
                 )
@@ -324,7 +332,7 @@ class ObservedLlm:
         main_request = None
         status = "failed"
         try:
-            if stage == "qa_main":
+            if main:
                 # 실행 중 설정을 바꿔도 끝난 호출의 글자 수와 출력 한도는 호출 전 설정을 따른다.
                 overhead, max_tokens = self.main_request_overhead(
                     tools,
@@ -355,13 +363,13 @@ class ObservedLlm:
             if thoughts is not None:
                 thoughts.flush()
             self._model_end(stage, call, status, attempts, main_request)
-        if event is not None and stage == "qa_compact":
+        if event is not None and compacting:
             self.progress("prepare")
         # 메인이 표준 도구 호출과 함께 쓴 글. JSON·CLI 방식의 글은 호출 그 자체이고,
         # 도구 호출 없는 글은 초안(draft)으로 나가므로 여기서 내지 않는다.
         if (
             event is not None
-            and stage == "qa_main"
+            and main
             and result.tool_calls
             and result.message is not None
             and (text := result.text.strip())
@@ -476,7 +484,9 @@ def build_graph(
     skill_names: Sequence[str] = (),
     compaction_source: Callable[[], list[BaseMessage]] | None = None,
     on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
+    native_compact: NativeStyle | None = None,
 ) -> Any:
+    style = native_compact or default_native_style()
     for previous in history:
         citations = previous.get("citations")
         if isinstance(citations, (list, tuple)):
@@ -750,7 +760,20 @@ def build_graph(
             emit(dict(type="compact_start", trigger=trigger, before=before, after=None, status="running"))
             try:
                 source = compaction_source() if compaction_source is not None else raw
-                summary, replacement = compact_messages(
+                # A: 직전 메인 호출과 같은 시스템·도구·메시지 사본 끝에 요약 지시 하나(공급사 캐시가 맞는다).
+                copy = source if compaction_source is not None else sending_copy()
+                needed = (
+                    measure(config.model, measurement, sum(map(message_chars, copy)), reserve)[0]
+                    + round(len(native_instruction(style)) * (ratio or DEFAULT_RATIO))
+                    + style.max_tokens
+                )
+                native = NativeRequest(
+                    [SystemMessage(profile), *model_messages(copy, message_format)],
+                    specs,
+                    style,
+                    fits=not config.limit or needed <= config.limit - CONTEXT_MARGIN_TOKENS,
+                )
+                compacted = compact_messages(
                     source,
                     llm=observed,
                     budget=budget,
@@ -759,7 +782,9 @@ def build_graph(
                     skills=deps.skills,
                     names=read_skills,
                     ratio=ratio,
+                    native=native,
                 )
+                summary, replacement = compacted.summary, compacted.messages
             except InterruptedError:
                 emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
                 raise
@@ -781,7 +806,10 @@ def build_graph(
             ]
             after = estimate(None, sum(map(message_chars, replacement)) + reserve, ratio)
             try:
-                on_compaction(Compaction(trigger, "", summary, before, after), replacement)
+                on_compaction(
+                    Compaction(trigger, "", summary, before, after, compacted.method, compacted.reason),
+                    replacement,
+                )
             except InterruptedError:
                 emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
                 raise
@@ -798,7 +826,16 @@ def build_graph(
             )
             search_summaries.clear()
             search_responses.clear()
-            emit(dict(type="compact_end", trigger=trigger, before=before, after=after, status="done"))
+            emit(
+                dict(
+                    type="compact_end",
+                    trigger=trigger,
+                    before=before,
+                    after=after,
+                    status="done",
+                    method=compacted.method,
+                )
+            )
             announce()
             return True
 
@@ -1297,6 +1334,7 @@ def run(
     skill_names: Sequence[str] = (),
     compaction_source: Callable[[], list[BaseMessage]] | None = None,
     on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
+    native_compact: NativeStyle | None = None,
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -1330,6 +1368,7 @@ def run(
         skill_names=skill_names,
         compaction_source=compaction_source,
         on_compaction=on_compaction,
+        native_compact=native_compact,
     )
     initial: _State = dict(
         messages=[],

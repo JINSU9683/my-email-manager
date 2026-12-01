@@ -195,9 +195,14 @@ def test_manual_compact_passes_instructions(api):
         wait_idle(api.runners[0])
         events = client.get(started.json()["events"]).text
         assert '"type":"compact_start"' in events and '"type":"compact_end"' in events
-        assert "사용자 요청: 납기 위주" in api.llm.calls[0][1][0].text
+        # 수동 압축도 메인 모델 요약(A): 대화 사본 끝의 요약 지시에 사용자 요청이 붙는다.
+        stage, messages, *_ = api.llm.calls[0]
+        assert stage == "qa_main" and api.llm.output_limits[0] is not None
+        assert messages[-1].text.endswith("사용자 요청: 납기 위주")
+        assert '"method":"native"' in events
         (record,) = client.get(path).json()["compactions"]
         assert record["trigger"] == "manual" and record["instructions"] == "납기 위주"
+        assert (record["method"], record["reason"]) == ("native", None)
 
 
 def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeypatch):

@@ -434,7 +434,11 @@ class QaLlm(Protocol):
         time_left: float | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
-    ) -> LlmResult: ...
+        max_tokens: int | None = None,
+    ) -> LlmResult:
+        """max_tokens는 이 호출에만 쓸 출력 상한이다. qa_main에 주면 대화 요약 호출로 다룬다
+        (단계 설정은 바꾸지 않고, 도구 정의는 보내되 응답은 글로 받는다)."""
+        ...
 
     def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int: ...
 

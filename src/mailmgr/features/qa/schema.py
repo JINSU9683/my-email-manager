@@ -107,6 +107,17 @@ CREATE TABLE qa_compaction (
 CREATE INDEX qa_compaction_conversation ON qa_compaction(conversation_id,id);
 """,
     ),
+    # 압축 방식(native: 메인 모델에 같은 앞부분, text: 글로 풀어 qa_compact)과 대비책으로 넘어간 이유.
+    Migration(
+        "qa",
+        4,
+        """
+ALTER TABLE qa_compaction ADD COLUMN method TEXT NOT NULL DEFAULT 'text'
+ CHECK(method IN ('native','text'));
+ALTER TABLE qa_compaction ADD COLUMN reason TEXT
+ CHECK(reason IS NULL OR reason IN ('too_large','tool_call','empty','overflow','error'));
+""",
+    ),
 ]
 
 QA_EVAL_MIGRATIONS = [
