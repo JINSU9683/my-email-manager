@@ -60,7 +60,7 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 
 # 5: 본문 링크 주소를 `글자 (주소)`로 남김
 # 6: 인용의 인용 분리, 여러 메일 프로그램 머리글, 받는 사람 없는 복원(2026-11-26)
-# 7: 인코딩이 깨진 인용 머리글 복원과 보낸 사람·받는 사람 이름 변형 추가
+# 7: 인용 머리글 인코딩 복원, 항목 이름·무시할 항목·한 줄 머리글·구분선 확장
 NORMALIZER_VERSION = 7
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"

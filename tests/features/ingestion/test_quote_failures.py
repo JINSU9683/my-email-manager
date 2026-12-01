@@ -174,6 +174,93 @@ def test_headerless_angle_quote_is_a_failure() -> None:
     assert missing_fields(quote.header) == ["sender", "sent", "to"]
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "숨은참조",
+        "숨은 참조",
+        "BCC",
+        "bcc",
+        "숨은참조(Bcc)",
+        "첨부",
+        "첨부파일",
+        "Attachments",
+        "회신 대상",
+        "답장받는 사람",
+        "Reply-To",
+        "중요도",
+        "Importance",
+        "Organization",
+    ],
+)
+@pytest.mark.parametrize("indent", ["  ", ""])
+def test_ignored_header_field_ends_previous_value_but_keeps_quote(label: str, indent: str) -> None:
+    raw = (
+        "From: sender@test\nCc: copy@test\n"
+        f"{label}: hidden@test\n{indent}folded@test\n"
+        "Sent: 2026-12-01 09:00\nTo: recipient@test"
+    )
+    segments = split_text("답장\n\n" + raw + "\n\n인용")
+    assert [s.kind for s in segments] == ["new", "quote"]
+    assert segments[1].text == "인용"
+    header = segments[1].header
+    assert header is not None
+    assert header.cc == (Person(None, "copy@test"),)
+    assert header.to == (Person(None, "recipient@test"),)
+    assert header.sent_local == datetime(2026, 12, 1, 9)
+
+
+def test_body_without_blank_line_after_ignored_field_is_kept() -> None:
+    segments = split_text(
+        "답장\nFrom: sender@test\nSent: 2026-12-01 09:00\nTo: recipient@test\n첨부: 보고서\n인용 본문"
+    )
+    assert [s.kind for s in segments] == ["new", "quote"]
+    assert segments[1].text == "인용 본문"
+
+
+@pytest.mark.parametrize("separator", ["-----Reply Message-----", "_" * 32])
+@pytest.mark.parametrize("date_label", ["날짜(Date)", "날 짜(Date)"])
+def test_localized_header_after_reply_separator(separator: str, date_label: str) -> None:
+    raw = (
+        f"답장\n{separator}\n{date_label}: 2026-12-01 09:00\n"
+        "보내는 사람(From): sender@test\n수신: recipient@test\n제 목(Subject): 원본\n\n인용"
+    )
+    segments = split_text(raw)
+    assert [s.kind for s in segments] == ["new", "quote"]
+    assert segments[0].text == "답장"
+    assert segments[1].text == "인용"
+    header = segments[1].header
+    assert header is not None
+    assert header.sender_address == "sender@test"
+    assert header.to == (Person(None, "recipient@test"),)
+    assert header.subject == "원본"
+    assert parse_header("제 목: 원본").subject == "원본"
+
+
+@pytest.mark.parametrize("ending", ["이(가) 작성:", " 쓰시길:", " 작성:"])
+def test_localized_one_line_reply_starts_with_date(ending: str) -> None:
+    segments = split_text(f"답장\n2026년 12월 1일 오전 9:00 김민수{ending}\n인용")
+    assert [s.kind for s in segments] == ["new", "quote"]
+    header = segments[1].header
+    assert header is not None
+    assert header.sender_name == "김민수"
+    assert header.sent_local == datetime(2026, 12, 1, 9)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "수신: 확인했습니다\n날짜: 2026-12-01 09:00\n제 목: 메모",
+        "보고서 작성:\n확인했습니다",
+        "보고서 2026-12-01 09:00, 김민수 작성:\n확인했습니다",
+        "________________________________\nBcc: hidden@test\n첨부: 보고서\n본문",
+    ],
+)
+def test_body_labels_and_misc_fields_do_not_start_quotes(text: str) -> None:
+    segments = split_text(text)
+    assert [(s.kind, s.text) for s in segments] == [("new", text)]
+
+
 def test_subject_closing_angle_on_continuation_is_not_a_quote_prefix() -> None:
     assert parse_header("Subject: <공지\n> 주간 보고").subject == "<공지> 주간 보고"
 
