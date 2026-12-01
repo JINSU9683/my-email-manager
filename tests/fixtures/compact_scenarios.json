@@ -1,7 +1,7 @@
 [
   {
     "id": "CX-1",
-    "kind": 1,
+    "kind": 9,
     "turns": ["첫 질문", "둘째 질문"],
     "compact": {"auto_compact_pct": 30},
     "probe": {

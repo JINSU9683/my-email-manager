@@ -116,7 +116,7 @@ def test_bench_compact_writes_scenario_rows_and_summary_table(bench, tmp_path, m
     assert runner.compact_prompt == "[대화 압축 요청] 합성 변형"
     rows = {row["id"]: row for row in map(json.loads, report.read_text(encoding="utf-8").splitlines())}
     auto, manual, idle = rows["CX-1"], rows["CX-6"], rows["CX-0"]
-    assert auto["prompt"] == "v1" and auto["mode"] == "compact" and auto["kind"] == 1
+    assert auto["prompt"] == "v1" and auto["mode"] == "compact" and auto["kind"] == 9
     assert auto["compaction_count"] == 1 and auto["methods"] == {"native": 1}
     [entry] = auto["compactions"]
     assert entry["turn"] == 2 and entry["summary"].startswith("담당자 김합성")
@@ -134,7 +134,7 @@ def test_bench_compact_writes_scenario_rows_and_summary_table(bench, tmp_path, m
     assert "탐침 정답 100.0%" in output and "압축 없던 실행 1" in output and "지표에 든 실행 2" in output
     assert "must_not 위반 1" in output and "장부 밖 [n] 1" in output and "대비책(글 방식) 50.0%" in output
     assert "대비책 이유: tool_call 1" in output
-    assert "CX-1 (종류 1) · 압축 1" in output
+    assert "CX-1 (종류 9) · 압축 1" in output
 
 
 def test_bench_compact_no_compact_skips_scenarios_that_do_not_fit(bench, tmp_path, monkeypatch, capsys):

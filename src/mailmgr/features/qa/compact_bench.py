@@ -24,7 +24,7 @@ from mailmgr.features.qa.runner import error_code
 from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY
 from mailmgr.features.qa.transcript import Dialogue, EvaluationHistory
 
-KINDS = range(1, 9)
+KINDS = range(1, 10)
 # 이 말이 같은 줄에 있으면 사실로 옮긴 것이 아니라 확인 안 됨·모름으로 옮긴 것으로 본다.
 HEDGES = (
     "확인 안",
