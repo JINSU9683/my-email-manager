@@ -342,7 +342,7 @@ def _search_eval(args: argparse.Namespace) -> int:
     import json
     from contextlib import ExitStack
 
-    from mailmgr.app.assembly import open_store
+    from mailmgr.app.assembly import open_eval_store, open_store
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa.evaluation import load_qa_file
@@ -359,10 +359,12 @@ def _search_eval(args: argparse.Namespace) -> int:
             cleanup.enter_context(RunLock(settings.data_dir))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
+            evaluation = open_eval_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(evaluation.close)
             questions = None
             if args.import_sample:
-                with store.batch() as conn:
-                    import_sample_questions(conn, args.import_sample)
+                with evaluation.batch() as conn:
+                    import_sample_questions(conn, args.import_sample, mail_conn=store.writer)
             elif args.qa_file:
                 questions = [
                     (q.id, q.type, q.turns[0].question, q.turns[0].answer_mail_ids)
@@ -381,15 +383,15 @@ def _search_eval(args: argparse.Namespace) -> int:
             if args.mode != "keyword" and not runtime.embedding.query_ready:
                 print("의미 검색 모델이 준비되지 않아 평가를 중지했습니다", file=sys.stderr)
                 return 1
-            with store.batch() as conn:
-                result = run_evaluation(
-                    conn,
-                    runtime.service(conn),
-                    mode=args.mode,
-                    rewrite=args.rewrite,
-                    rerank=args.rerank,
-                    questions=questions,
-                )
+            result = run_evaluation(
+                store.writer,
+                runtime.service(store.writer),
+                eval_conn=evaluation.writer,
+                mode=args.mode,
+                rewrite=args.rewrite,
+                rerank=args.rerank,
+                questions=questions,
+            )
             # 설정 요약·시각·임의 문자열을 내보내지 않고 지표와 문항 번호만 고른다.
             numbers = {
                 key: result[key]
@@ -539,9 +541,9 @@ def _print_aggregate(combined: dict[str, Any]) -> None:
 
 def _qa_rejudge(args: argparse.Namespace) -> int:
     """답을 다시 받지 않고 보고서만 지금 채점 단계로 다시 채점한다. 저장하지 않는다."""
-    from contextlib import ExitStack
+    from contextlib import ExitStack, closing
 
-    from mailmgr.app.assembly import open_store
+    from mailmgr.app.assembly import open_eval_store, open_store
     from mailmgr.app.qa import build_judge
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
     from mailmgr.features.qa import evaluation
@@ -562,11 +564,13 @@ def _qa_rejudge(args: argparse.Namespace) -> int:
             cleanup.callback(store.close)
             questions: list[evaluation.Question] = []
             if args.qa_file or args.followups:
-                conn = store.reader()
-                try:
-                    questions = evaluation.load_questions(conn, args.qa_file, args.followups, at=args.at)
-                finally:
-                    conn.close()
+                with (
+                    closing(store.reader()) as conn,
+                    closing(open_eval_store(settings.data_dir, settings.config_dir)) as eval_store,
+                ):
+                    questions = evaluation.load_questions(
+                        conn, args.qa_file, args.followups, at=args.at, eval_conn=eval_store.writer
+                    )
             endpoints: tuple[str, ...] = ()
             if args.endpoints is not None:
                 endpoints = _qa_selected_endpoints(
@@ -680,7 +684,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
     if args.rejudge:
         return _qa_rejudge(args)
 
-    from mailmgr.app.assembly import open_store
+    from mailmgr.app.assembly import open_eval_store, open_store
     from mailmgr.app.qa import build_judge, build_runner, release_qa_models
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.jobs import AlreadyRunningError, RunLock
@@ -704,10 +708,14 @@ def _qa_eval(args: argparse.Namespace) -> int:
             cleanup.enter_context(RunLock(settings.data_dir))
             store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(store.close)
+            eval_store = open_eval_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(eval_store.close)
             lanes = _qa_answer_lanes(args.endpoints, store.config)
             conn = store.reader()
             try:
-                questions = evaluation.load_questions(conn, args.qa_file, args.followups, at=args.at)
+                questions = evaluation.load_questions(
+                    conn, args.qa_file, args.followups, at=args.at, eval_conn=eval_store.writer
+                )
             finally:
                 conn.close()
             questions = evaluation.sample_questions(questions, args.sample, args.seed)
@@ -753,7 +761,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
                     judge=args.judge,
                     today=today.isoformat() if today else None,
                 )
-                with store.batch() as write:
+                with eval_store.batch() as write:
                     persistence.save_eval(write, result)
                 results.append(result)
                 _print_summary(result)

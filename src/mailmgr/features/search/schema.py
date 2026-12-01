@@ -83,21 +83,6 @@ INSERT INTO search_keyword_rebuild VALUES (1);
     ),
     Migration(
         "search",
-        5,
-        """
-CREATE TABLE search_eval_question (
- id TEXT PRIMARY KEY, question TEXT NOT NULL, answer_mail_ids TEXT NOT NULL,
- type TEXT NOT NULL, source TEXT NOT NULL CHECK (source IN ('sample','user')),
- enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))
-);
-CREATE TABLE search_eval_run (
- id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, settings TEXT NOT NULL,
- recall_at_10 REAL NOT NULL, mrr REAL NOT NULL, by_type TEXT NOT NULL, timings TEXT NOT NULL
-);
-""",
-    ),
-    Migration(
-        "search",
         6,
         # 첨부를 빼고 찾을 수 있게 조각 칸을 제목·본문(grams)과 첨부(file_grams)로 나눈다.
         # 벡터는 그대로 두고 다음 색인 실행 끝에 키워드 색인만 원천에서 다시 채운다.
@@ -128,11 +113,6 @@ CREATE VIRTUAL TABLE filename_vec USING vec0(
  embedding float[1024] distance_metric=cosine
 );
 """,
-    ),
-    Migration(
-        "search",
-        8,
-        "ALTER TABLE search_eval_run ADD COLUMN extra TEXT NOT NULL DEFAULT '{}';",
     ),
     Migration(
         "search",
@@ -198,6 +178,25 @@ CREATE VIRTUAL TABLE person_vec USING vec0(
 DELETE FROM job_mail_done WHERE stage='search.index' AND mail_id IN (
     SELECT id FROM mail WHERE is_restored=1
     UNION SELECT CAST(owner_key AS INTEGER) FROM index_chunk WHERE owner_kind='mail' AND part='quote'
+);
+""",
+    ),
+]
+
+SEARCH_EVAL_MIGRATIONS = [
+    Migration(
+        "search",
+        1,
+        """
+CREATE TABLE search_eval_question (
+ id TEXT PRIMARY KEY, question TEXT NOT NULL, answer_mail_ids TEXT NOT NULL,
+ type TEXT NOT NULL, source TEXT NOT NULL CHECK (source IN ('sample','user')),
+ enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))
+);
+CREATE TABLE search_eval_run (
+ id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, settings TEXT NOT NULL,
+ recall_at_10 REAL NOT NULL, mrr REAL NOT NULL, by_type TEXT NOT NULL, timings TEXT NOT NULL,
+ extra TEXT NOT NULL DEFAULT '{}'
 );
 """,
     ),

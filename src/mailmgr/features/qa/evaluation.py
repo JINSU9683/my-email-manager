@@ -431,12 +431,13 @@ def load_questions(
     followups: Path | None = None,
     *,
     at: str = "final",
+    eval_conn: sqlite3.Connection | None = None,
 ) -> list[Question]:
-    aliases = restored_carriers(conn) if not qa_files else None
-    questions = (
-        [q for path in qa_files for q in load_qa_file(path, conn, at=at)]
-        if qa_files
-        else [
+    if qa_files:
+        questions = [q for path in qa_files for q in load_qa_file(path, conn, at=at)]
+    elif eval_conn is not None:
+        aliases = restored_carriers(conn)
+        questions = [
             Question(
                 str(r["id"]),
                 r["type"],
@@ -446,9 +447,10 @@ def load_questions(
                     ),
                 ),
             )
-            for r in conn.execute("SELECT * FROM search_eval_question WHERE enabled=1 ORDER BY id")
+            for r in eval_conn.execute("SELECT * FROM search_eval_question WHERE enabled=1 ORDER BY id")
         ]
-    )
+    else:
+        raise ValueError("평가 문항 파일이나 평가 저장소가 필요합니다")
     if followups:
         questions.extend(load_qa_file(followups, conn, at=at))
     if not questions or len({q.id for q in questions}) != len(questions):

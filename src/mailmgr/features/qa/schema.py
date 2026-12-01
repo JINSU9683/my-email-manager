@@ -2,7 +2,9 @@
 
 from mailmgr.core.store import Migration
 
-QA_MIGRATIONS = [
+CHAT_DB_FILE = "chat.db"
+
+CHAT_MIGRATIONS = [
     Migration(
         "qa",
         1,
@@ -21,10 +23,13 @@ CREATE TABLE qa_turn (
  not_found TEXT NOT NULL DEFAULT '[]', removed_count INTEGER NOT NULL DEFAULT 0,
  notices TEXT NOT NULL DEFAULT '[]', process TEXT NOT NULL DEFAULT '{}',
  error TEXT CHECK(error IN ('llm_unavailable','rate_limited','tools_unsupported','verify_failed',
-                           'timeout','source_gone','interrupted','internal')),
+                           'timeout','source_gone','interrupted','internal','context_full')),
  started_at TEXT NOT NULL, finished_at TEXT,
  main_calls INTEGER NOT NULL DEFAULT 0, llm_calls INTEGER NOT NULL DEFAULT 0,
- research_count INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation_id,seq)
+ research_count INTEGER NOT NULL DEFAULT 0,
+ input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+ output_tokens INTEGER NOT NULL DEFAULT 0, context_tokens INTEGER, context_limit INTEGER,
+ UNIQUE(conversation_id,seq)
 );
 CREATE TABLE qa_citation (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,55 +51,25 @@ CREATE TABLE qa_turn_mail (
  mail_id INTEGER NOT NULL, PRIMARY KEY(turn_id,mail_id)
 );
 CREATE INDEX qa_turn_mail_mail ON qa_turn_mail(mail_id);
+CREATE TABLE event_cursor (
+ subscriber TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL
+);
+""",
+    ),
+]
+
+QA_EVAL_MIGRATIONS = [
+    Migration(
+        "qa",
+        1,
+        """
 CREATE TABLE qa_eval_run (
  id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT,
  settings TEXT NOT NULL DEFAULT '{}', questions INTEGER NOT NULL,
  citation_accuracy REAL, unknown_rate REAL, answer_accuracy REAL, unknown_accuracy REAL,
- avg_seconds REAL, avg_calls REAL, by_type TEXT NOT NULL DEFAULT '{}', details TEXT NOT NULL DEFAULT '[]'
+ avg_seconds REAL, avg_calls REAL, by_type TEXT NOT NULL DEFAULT '{}', details TEXT NOT NULL DEFAULT '[]',
+ judged_accuracy REAL, judge_failed INTEGER NOT NULL DEFAULT 0
 );
-CREATE TRIGGER qa_replace_restored AFTER INSERT ON event
-WHEN NEW.type='mail.purged' AND json_extract(NEW.payload,'$.reason')='restored_replaced'
- AND json_extract(NEW.payload,'$.by') IS NOT NULL
-BEGIN
- UPDATE qa_citation SET mail_id=json_extract(NEW.payload,'$.by')
-  WHERE mail_id=json_extract(NEW.payload,'$.mail_id');
- UPDATE qa_citation_mail SET mail_id=json_extract(NEW.payload,'$.by')
-  WHERE mail_id=json_extract(NEW.payload,'$.mail_id');
- INSERT OR IGNORE INTO qa_turn_mail(turn_id,mail_id)
-  SELECT turn_id,json_extract(NEW.payload,'$.by') FROM qa_turn_mail
-  WHERE mail_id=json_extract(NEW.payload,'$.mail_id');
- DELETE FROM qa_turn_mail WHERE mail_id=json_extract(NEW.payload,'$.mail_id')
-  AND mail_id!=json_extract(NEW.payload,'$.by');
-END;
-CREATE TRIGGER qa_purge_conversation AFTER INSERT ON event
-WHEN NEW.type='mail.purged' AND (
- COALESCE(json_extract(NEW.payload,'$.reason'),'')!='restored_replaced'
- OR json_extract(NEW.payload,'$.by') IS NULL)
-BEGIN
- DELETE FROM qa_conversation WHERE id IN (
-  SELECT t.conversation_id FROM qa_turn t JOIN qa_turn_mail m ON m.turn_id=t.id
-  WHERE m.mail_id=json_extract(NEW.payload,'$.mail_id')
- );
-END;
-""",
-    ),
-    # 판정 정확: 로컬 모델 판정 비율과 판정 호출 실패 건수(숫자만).
-    Migration(
-        "qa",
-        2,
-        """
-ALTER TABLE qa_eval_run ADD COLUMN judged_accuracy REAL;
-ALTER TABLE qa_eval_run ADD COLUMN judge_failed INTEGER NOT NULL DEFAULT 0;
-""",
-    ),
-    # 턴이 쓴 모델 토큰 누적(입력, 그중 캐시 입력, 출력). 외부 API 비용을 보기 위한 숫자만 둔다.
-    Migration(
-        "qa",
-        3,
-        """
-ALTER TABLE qa_turn ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE qa_turn ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE qa_turn ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
 """,
     ),
 ]

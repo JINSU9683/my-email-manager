@@ -15,7 +15,9 @@ last_updated: 2026-11-17
 메일 데이터는 저장소(Git)가 아니라 사용자 데이터 폴더에 둔다. 기본 위치는 `%LOCALAPPDATA%\MailManager\`이고 초기 구축에서 바꿀 수 있다.
 
 ```
-mail.db                 # SQLite(WAL): 메일·색인·사용자 응답·실행 상태
+mail.db                 # SQLite(WAL): 메일·색인·메일에 붙은 사용자 응답·처리 상태
+chat.db                 # SQLite(WAL): 질문 대화·턴·출처·삭제 사건 커서
+eval.db                 # SQLite(WAL): 답변·검색 평가 결과와 검색 평가 문항
 blobs/ab/abcdef…        # 원본 파일 보관소(SHA-256 이름, 앞 2글자 하위 폴더)
 okf/                    # 메일별 Markdown(정규화층, 다시 만들 수 있음)
 logs/                   # 앱 로그(메일 본문을 쓰지 않는다). qa-trace/는 질문 탭 상세 기록을 켰을 때만 생긴다
@@ -146,19 +148,30 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
 | `setting` | app | 실행 상태와 기존 보조 설정(키·JSON). 임베딩 모델·차원, 구축·스케줄·GPU 상태, 검색 리랭커. 화면·Office·해석 시간대의 옛 키는 보존만 함 |
-| `search_eval_question` | search | 검색 평가 세트 문항 | `id`, `question`, `answer_mail_ids`(JSON), `type`, `source`(sample·user), `enabled` |
-| `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON), `extra`(JSON, 기본 `'{}'`: `all_recall_at_10`·`coverage_at_10`과 `multi`·`cross_thread` 집계. 검색 마이그레이션 8) |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | 이전 연결 설정 보존용. 내보내기 뒤 `settings.yaml` 사용 |
 | `llm_model` | core.llm | 이전 모델 목록 보존용. 내보내기 뒤 `settings.yaml` 사용 |
 | `llm_stage`·`llm_stage_history` | core.llm | 이전 단계·프롬프트·이력 보존용. 내보내기 뒤 YAML·Markdown·`.history` 사용 |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
+
+### 질문 대화 (`chat.db`)
+
+| 표 | 소유 | 내용 |
+|---|---|---|
 | `qa_conversation` | qa | 질문 대화(제목, 오래된 턴의 요약) |
-| `qa_turn` | qa | 턴: 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적 |
+| `qa_turn` | qa | 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적, 문맥 사용량·한도 |
 | `qa_citation`·`qa_citation_excerpt`·`qa_citation_mail` | qa | 턴의 출처(메일 또는 조회 조건), 근거 문장, 조회 조건 출처가 보여 줄 메일 |
 | `qa_turn_mail` | qa | 턴의 답변·실행 과정에 내용이 남은 메일(완전 삭제 반영용) |
+| `event_cursor` | qa | 마지막으로 반영한 메일 삭제 사건 번호 |
+
+### 평가 (`eval.db`)
+
+| 표 | 소유 | 내용 |
+|---|---|---|
 | `qa_eval_run` | qa | 답변 평가 결과(숫자만) |
+| `search_eval_question` | search | 검색 평가 세트 문항. 질문, 정답 메일 번호, 유형, 출처(sample·user), 활성 여부 |
+| `search_eval_run` | search | 검색 평가 실행 결과. 설정 요약, Recall@10, MRR, 유형별 지표, 응답 시간, 추가 지표 |
 
 - `decision_request`는 앱이 만들지만 응답과 묶여 있고 만료 기록이 사용자 경험에 남아야 하므로 사용자 입력 쪽에 둔다.
 - **질문 대화**는 에이전트가 만든 답변을 담지만 사용자가 나눈 대화 기록이므로 사용자 입력 쪽에 둔다. AI층·검색 색인을 다시 만들어도 남는다. 답을 만들며 읽은 메일 원문은 저장하지 않고, 근거 문장은 조각 번호가 아니라 글자로 저장한다(색인을 다시 만들어도 유효하다). qa 표는 `mail`로 가는 외래 키를 두지 않는다. 열과 규칙은 [질문 탭 설계](agent-qa-design.md#저장)에 있다.

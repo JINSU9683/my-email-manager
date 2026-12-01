@@ -127,11 +127,11 @@ def test_search_api_ignores_mail_ids_filter(store: Store, tmp_path: Path, monkey
 
 
 def test_search_api_contract_and_security(
-    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    store: Store, eval_db: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with store.batch() as conn:
         add_mail(conn, 1, body="예산 프로젝트 검토의 결과를 길게 공유하니 회신해 주세요.")
-        conn.execute("INSERT INTO search_eval_question VALUES('a','예산','[1]','body','user',1)")
+    eval_db.writer.execute("INSERT INTO search_eval_question VALUES('a','예산','[1]','body','user',1)")
     fake = FakeEmbedding()
     run_index(indexer(store, fake)[0])
     service = SearchService(fake)

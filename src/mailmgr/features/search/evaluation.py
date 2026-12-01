@@ -124,6 +124,7 @@ def list_questions(conn: sqlite3.Connection, source: str | None = None) -> list[
 def save_question(
     conn: sqlite3.Connection,
     *,
+    mail_conn: sqlite3.Connection,
     question: str,
     answer_mail_ids: list[int],
     kind: str,
@@ -137,7 +138,7 @@ def save_question(
     if not ids or len(ids) > 100 or any(type(mid) is not int or mid < 1 for mid in ids):
         raise ValueError("정답 메일 번호를 확인하세요")
     for mid in ids:
-        if conn.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is None:
+        if mail_conn.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is None:
             raise ValueError("정답 메일을 찾지 못했습니다")
     if question_id is not None:
         if conn.execute("SELECT 1 FROM search_eval_question WHERE id=?", (question_id,)).fetchone() is None:
@@ -161,7 +162,7 @@ def delete_question(conn: sqlite3.Connection, question_id: str) -> None:
         raise KeyError(question_id)
 
 
-def import_sample_questions(conn: sqlite3.Connection, release: Path) -> int:
+def import_sample_questions(conn: sqlite3.Connection, release: Path, *, mail_conn: sqlite3.Connection) -> int:
     """QA 근거 → ground truth Message-ID → 현재 저장소 번호. 누락은 조용히 버리지 않는다."""
     ground_files = sorted(release.glob("ground_truth_*.json"))
     qa_files = sorted(release.glob("qa_*.json"))
@@ -171,7 +172,9 @@ def import_sample_questions(conn: sqlite3.Connection, release: Path) -> int:
     message_ids = {m["id"]: m["internet_message_id"].strip().casefold() for m in ground["messages"]}
     stored = {
         (r[1] or "").strip().casefold(): int(r[0])
-        for r in conn.execute("SELECT id,internet_message_id FROM mail ORDER BY is_restored DESC,id DESC")
+        for r in mail_conn.execute(
+            "SELECT id,internet_message_id FROM mail ORDER BY is_restored DESC,id DESC"
+        )
         if r[1]
     }
     questions: list[tuple[str, str, str, str]] = []
@@ -206,6 +209,7 @@ def run_evaluation(
     conn: sqlite3.Connection,
     search: SearchPort,
     *,
+    eval_conn: sqlite3.Connection,
     mode: str = "hybrid",
     rewrite: bool = False,
     rerank: bool = False,
@@ -220,7 +224,7 @@ def run_evaluation(
     if questions is None:
         questions = [
             (str(row["id"]), row["type"], row["question"], json.loads(row["answer_mail_ids"]))
-            for row in conn.execute(
+            for row in eval_conn.execute(
                 "SELECT * FROM search_eval_question WHERE enabled=1 AND (? IS NULL OR source=?) ORDER BY id",
                 (source, source),
             )
@@ -285,7 +289,7 @@ def run_evaluation(
     timings: dict[str, Any] = {key: value / count for key, value in times.items()}
     timings["count"] = count
     timings["skipped"] = skipped
-    row_id = conn.execute(
+    row_id = eval_conn.execute(
         "INSERT INTO search_eval_run(started_at,settings,recall_at_10,mrr,by_type,timings,extra)"
         " VALUES (?,?,?,?,?,?,?)",
         (

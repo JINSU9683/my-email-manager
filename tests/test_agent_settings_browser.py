@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_eval_store
 from mailmgr.app.config import Settings
 from mailmgr.app.server import create_app
 from mailmgr.features.qa.domain.answer import Answer
@@ -49,7 +49,7 @@ def screen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fixt
         return RunResult(Answer("", (), (), "unknown", 0), Ledger(), {}, 1, 1, 0)
 
     monkeypatch.setattr(QaRunner, "run_once", fake_run)
-    store = open_store(tmp_path / "data")
+    store = open_eval_store(tmp_path / "data")
     with store.batch() as conn:
         for i in range(3):
             conn.execute(

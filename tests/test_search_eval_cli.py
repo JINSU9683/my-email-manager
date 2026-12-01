@@ -5,7 +5,7 @@ import pytest
 
 from features.search.conftest import FakeEmbedding, add_mail, indexer, run_index
 from mailmgr.app import cli, search_runtime
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_eval_store, open_store
 from mailmgr.core.jobs import RunLock
 from mailmgr.features.search.query import SearchService
 
@@ -13,10 +13,13 @@ from mailmgr.features.search.query import SearchService
 @pytest.fixture
 def search_store(tmp_path, monkeypatch):
     store = open_store(tmp_path / "data", tmp_path / "config")
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     with store.batch() as conn:
         add_mail(conn, 1, body="합성비공개예산 검토 결과와 긴 의견을 공유합니다.")
         conn.execute("UPDATE mail SET internet_message_id='<synthetic@example.test>' WHERE id=1")
-        conn.execute("INSERT INTO search_eval_question VALUES('q','합성비공개예산','[1]','body','user',1)")
+    evaluation.writer.execute(
+        "INSERT INTO search_eval_question VALUES('q','합성비공개예산','[1]','body','user',1)"
+    )
     embedding = FakeEmbedding()
     run_index(indexer(store, embedding)[0])
 
@@ -37,7 +40,8 @@ def search_store(tmp_path, monkeypatch):
             self.closed = True
 
     monkeypatch.setattr(search_runtime, "SearchRuntime", Runtime)
-    yield store
+    yield evaluation
+    evaluation.close()
     store.close()
 
 

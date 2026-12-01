@@ -22,6 +22,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.runner import Busy, QaRunner
+from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import Limits, load_limits, save_limits
 
 AGENT_STAGES = (
@@ -113,6 +114,10 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     router = APIRouter(prefix="/api/qa")
     connections, connection_lock = 0, Lock()
 
+    def chat_store() -> Store:
+        mail = get_store()
+        return Store(mail.data_dir, db_file=CHAT_DB_FILE, config=mail.config)
+
     def read_turn(tid: int) -> dict[str, Any]:
         turn = get_runner().status(tid)
         if turn is None:
@@ -123,50 +128,41 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
     @router.get("/conversations")
     def conversations() -> dict[str, Any]:
-        with closing(get_store().reader()) as conn:
+        with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             return {"items": persistence.list_conversations(conn)}
 
     @router.get("/conversations/{conversation_id}")
     def conversation(conversation_id: Id) -> dict[str, Any]:
         store = get_store()
-        with closing(store.reader()) as conn:
+        with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             value = persistence.get_conversation(conn, conversation_id)
             if value is None:
                 raise _missing()
-            value["turns"] = [_describe_turn(store, conn, turn) for turn in value["turns"]]
+        with closing(store.reader()) as mail:
+            value["turns"] = [_describe_turn(store, mail, turn) for turn in value["turns"]]
         return value
 
     @router.patch("/conversations/{conversation_id}")
     def rename(conversation_id: Id, value: TitleIn) -> dict[str, str]:
-        store = get_store()
-        own = Store(store.data_dir, config=store.config)
-        try:
-            with own.batch() as conn:
-                if not persistence.rename_conversation(conn, conversation_id, value.title):
-                    raise _missing()
-        finally:
-            own.close()
+        with closing(chat_store()) as chat, chat.batch() as conn:
+            if not persistence.rename_conversation(conn, conversation_id, value.title):
+                raise _missing()
         return {"status": "ok"}
 
     @router.delete("/conversations/{conversation_id}")
     def delete(conversation_id: Id) -> dict[str, str]:
         runner, store = get_runner(), get_store()
         # 시작·재시도와 중지→삭제가 겹치지 않게 한다.
-        with runner.lock:
-            with closing(store.reader()) as conn:
+        with runner.lock, closing(chat_store()) as chat:
+            with closing(chat.reader()) as conn:
                 value = persistence.get_conversation(conn, conversation_id)
             if value is None:
                 raise _missing()
             for turn in value["turns"]:
                 if turn["status"] == "running":
                     runner.stop(turn["id"])
-            # 제어 Store의 쓰기 연결은 루프 소유이므로 이 요청 스레드의 연결을 연다.
-            own = Store(store.data_dir, config=store.config)
-            try:
-                with own.batch() as conn:
-                    ids = persistence.delete_conversation(conn, conversation_id)
-            finally:
-                own.close()
+            with chat.batch() as conn:
+                ids = persistence.delete_conversation(conn, conversation_id)
             trace.remove(store.data_dir, ids)
         return {"status": "ok"}
 
@@ -272,7 +268,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     @router.get("/turns/{turn_id}/trace")
     def turn_trace(turn_id: Id) -> dict[str, Any]:
         store = get_store()
-        with closing(store.reader()) as conn:
+        with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             if persistence.get_turn(conn, turn_id) is None:
                 raise _missing()
         lines = trace.read(store.data_dir, turn_id)

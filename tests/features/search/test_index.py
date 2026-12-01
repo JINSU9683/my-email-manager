@@ -110,10 +110,8 @@ def test_migration_backfills_raw_summary_without_reembedding(tmp_path) -> None:
         calls = len(fake.calls)
         assert store.migrate(MIGRATIONS) == [
             ("search", 4),
-            ("search", 5),
             ("search", 6),
             ("search", 7),
-            ("search", 8),
             ("search", 9),
             ("search", 10),
             ("search", 11),

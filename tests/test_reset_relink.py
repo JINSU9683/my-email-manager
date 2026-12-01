@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import open_store
-from mailmgr.app.reset_relink import relink
+from mailmgr.app.assembly import open_chat_store, open_store
+from mailmgr.app.reset_relink import relink, relink_chat
 from mailmgr.core.store import Store
 
 
@@ -34,6 +35,7 @@ def store(tmp_path: Path) -> Iterator[Store]:
             "INSERT INTO decision_request(id,kind,group_key,title,default_state,status,created_at)"
             " VALUES (10,'triage_sender','a@x','t','indexed','answered','t')"
         )
+    with closing(open_chat_store(tmp_path)) as chat, chat.batch() as c:
         c.execute("INSERT INTO qa_conversation(id,title,created_at,updated_at) VALUES (1,'c','t','t')")
         c.execute(
             "INSERT INTO qa_turn(id,conversation_id,seq,question,status,started_at)"
@@ -67,7 +69,9 @@ def _mail(
 
 def _run(store: Store) -> int:
     with store.batch() as c:
-        return relink(c)
+        done = relink(c)
+    with closing(open_chat_store(store.data_dir)) as chat:
+        return done + relink_chat(chat, store.writer)
 
 
 def _one(store: Store, sql: str) -> list[tuple[object, ...]]:
@@ -124,9 +128,10 @@ def test_favorite_waits_for_thread(store: Store) -> None:
 def test_qa_ids_rewritten(store: Store) -> None:
     _mail(store, 100, "<a@x>", None)
     _run(store)
-    assert _one(store, "SELECT id,mail_id FROM qa_citation ORDER BY id") == [(1, 100), (2, -4)]
-    assert _one(store, "SELECT mail_id FROM qa_citation_mail") == [(100,)]
-    assert _one(store, "SELECT mail_id FROM qa_turn_mail") == [(100,)]
+    with closing(open_chat_store(store.data_dir)) as chat:
+        assert _one(chat, "SELECT id,mail_id FROM qa_citation ORDER BY id") == [(1, 100), (2, -4)]
+        assert _one(chat, "SELECT mail_id FROM qa_citation_mail") == [(100,)]
+        assert _one(chat, "SELECT mail_id FROM qa_turn_mail") == [(100,)]
 
 
 def test_relink_is_idempotent(store: Store) -> None:

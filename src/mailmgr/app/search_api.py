@@ -12,6 +12,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from mailmgr.app.assembly import open_eval_store
 from mailmgr.app.search_runtime import RERANKER_CHOICES, RERANKER_SETTING, SearchRuntime
 from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
 from mailmgr.core.store import Store
@@ -70,6 +71,10 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return Store(get_store().data_dir, config=get_store().config)
 
     store_dependency = Depends(session_store)
+
+    def eval_store() -> Store:
+        store = get_store()
+        return open_eval_store(store.data_dir, store.config.config_dir)
 
     @router.post("/search")
     async def search(body: SearchInput, request: Request) -> dict[str, Any]:
@@ -154,15 +159,13 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
 
     @router.post("/search/evaluation/run")
     async def evaluate(body: EvaluationInput) -> dict[str, Any]:
-        data_dir = get_store().data_dir
-
         def execute() -> dict[str, Any]:
-            store = Store(data_dir, config=get_store().config)
-            try:
+            with closing(session_store()) as store, closing(eval_store()) as evaluation:
                 try:
                     return run_evaluation(
                         store.writer,
                         runtime.service(store.writer),
+                        eval_conn=evaluation.writer,
                         mode=body.mode,
                         rewrite=body.rewrite,
                         rerank=body.rerank,
@@ -171,14 +174,12 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
                     )
                 except ValueError as exc:
                     raise HTTPException(422, "평가 세트와 검색 설정을 확인하세요") from exc
-            finally:
-                store.close()
 
         return await asyncio.to_thread(execute)
 
     @router.get("/search/evaluation/recent")
-    def recent(store: Store = store_dependency) -> dict[str, Any]:
-        with closing(store):
+    def recent() -> dict[str, Any]:
+        with closing(eval_store()) as store:
             return {"items": recent_results(store.writer)}
 
     @router.post("/search/evaluation/candidates")
@@ -201,17 +202,16 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return await asyncio.to_thread(execute)
 
     @router.get("/search/evaluation/questions")
-    def questions(
-        source: Literal["sample", "user"] | None = None, store: Store = store_dependency
-    ) -> dict[str, Any]:
-        with closing(store):
+    def questions(source: Literal["sample", "user"] | None = None) -> dict[str, Any]:
+        with closing(eval_store()) as store:
             return {"items": list_questions(store.writer, source)}
 
     def write_question(store: Store, body: QuestionInput, question_id: str | None = None) -> dict[str, Any]:
         try:
-            with closing(store), store.batch() as conn:
+            with closing(store), closing(store.reader()) as mail, closing(eval_store()) as evaluation:
                 saved_id = save_question(
-                    conn,
+                    evaluation.writer,
+                    mail_conn=mail,
                     question=body.question,
                     answer_mail_ids=body.answer_mail_ids,
                     kind=body.type,
@@ -235,10 +235,10 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return write_question(store, body, question_id)
 
     @router.post("/search/evaluation/questions/{question_id}/delete")
-    def remove_question(question_id: str, store: Store = store_dependency) -> dict[str, Any]:
+    def remove_question(question_id: str) -> dict[str, Any]:
         try:
-            with closing(store), store.batch() as conn:
-                delete_question(conn, question_id)
+            with closing(eval_store()) as evaluation:
+                delete_question(evaluation.writer, question_id)
         except KeyError as exc:
             raise HTTPException(404, "평가 문항을 찾지 못했습니다") from exc
         return {"deleted": True}

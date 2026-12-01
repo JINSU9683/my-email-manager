@@ -23,6 +23,8 @@ from pathlib import Path
 
 from mailmgr.app.assembly import open_store
 from mailmgr.core.jobs.lock import RunLock
+from mailmgr.core.store.db import DB_FILE
+from mailmgr.features.qa.schema import CHAT_DB_FILE
 
 REQUEST_FILE = "reset-request.json"
 READY_FILE = "READY"
@@ -44,12 +46,6 @@ KEEP_TABLES = frozenset(
         "folder",
         "decision_request",
         "decision_answer",
-        "qa_conversation",
-        "qa_turn",
-        "qa_citation",
-        "qa_citation_excerpt",
-        "qa_turn_mail",
-        "qa_citation_mail",
     }
 )
 # 메일 번호에 묶인 사용자 입력. `reset_carry`로 바꿔 두었다가 다시 잇는다.
@@ -99,12 +95,9 @@ DROP_TABLES = frozenset(
         "person_fts",
         "person_index",
         "person_vec",
-        "qa_eval_run",
         "raw_object",
         "recipient",
         "scan_reading",
-        "search_eval_question",
-        "search_eval_run",
         "search_keyword_rebuild",
         "signature_fields",
         "subject_hint",
@@ -144,6 +137,8 @@ _COPY: tuple[tuple[str, str, dict[str, str]], ...] = (
     ("folder", "", {"last_sync_utc": "NULL"}),
     ("decision_request", "status='answered'", {}),
     ("decision_answer", "request_id IN (SELECT id FROM old.decision_request WHERE status='answered')", {}),
+)
+_COPY_CHAT: tuple[tuple[str, str, dict[str, str]], ...] = (
     ("qa_conversation", "", {}),
     ("qa_turn", "", {}),
     ("qa_citation", "", {"mail_id": "-mail_id"}),
@@ -212,7 +207,7 @@ def apply_pending_reset(data_dir: Path, config_dir: Path | None, *, stamp: str) 
         lock = RunLock(folder)
         lock.acquire()
         try:
-            unlinkable = _build(folder / "mail.db", new, config_dir, backup)
+            unlinkable = _build(folder, new, config_dir, backup)
         finally:
             lock.release()
         ready.write_text(json.dumps({"backup": backup.name, "unlinkable": unlinkable}), encoding="utf-8")
@@ -230,12 +225,21 @@ def apply_pending_reset(data_dir: Path, config_dir: Path | None, *, stamp: str) 
     return ResetOutcome(backup, int(info["unlinkable"]))
 
 
-def _build(old_db: Path, new: Path, config_dir: Path | None, backup: Path) -> int:
-    store = open_store(new, config_dir)
-    store.close()
-    with closing(sqlite3.connect(new / "mail.db")) as conn:
+def _build(old: Path, new: Path, config_dir: Path | None, backup: Path) -> int:
+    # 구버전의 대화 분리와 아직 반영하지 않은 삭제 사건을 먼저 처리한다.
+    open_store(old, config_dir).close()
+    # 평가 결과·문항과 삭제 사건 커서는 새 데이터에서 처음부터 시작한다.
+    open_store(new, config_dir).close()
+    with closing(sqlite3.connect(new / CHAT_DB_FILE)) as conn:
+        conn.execute("ATTACH DATABASE ? AS old", (str(old / CHAT_DB_FILE),))
+        with conn:
+            for table, where, change in _COPY_CHAT:
+                _copy(conn, table, where, change)
+        conn.execute("DETACH DATABASE old")
+    with closing(sqlite3.connect(new / DB_FILE)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF")
-        conn.execute("ATTACH DATABASE ? AS old", (str(old_db),))
+        conn.execute("ATTACH DATABASE ? AS old", (str(old / DB_FILE),))
+        conn.execute("ATTACH DATABASE ? AS chat", (str(new / CHAT_DB_FILE),))
         with conn:
             for table, where, change in _COPY:
                 _copy(conn, table, where, change)
@@ -248,6 +252,7 @@ def _build(old_db: Path, new: Path, config_dir: Path | None, backup: Path) -> in
                 ],
             )
         conn.execute("DETACH DATABASE old")
+        conn.execute("DETACH DATABASE chat")
     return unlinkable
 
 
@@ -289,8 +294,8 @@ def _carry(conn: sqlite3.Connection) -> int:
         "INSERT INTO reset_mail_key(old_mail_id,message_id,search_key)"
         " SELECT m.id, m.internet_message_id, m.search_key FROM old.mail m WHERE m.id IN ("
         " SELECT old_mail_id FROM reset_carry"
-        " UNION SELECT -mail_id FROM qa_citation WHERE mail_id < 0"
-        " UNION SELECT -mail_id FROM qa_turn_mail UNION SELECT -mail_id FROM qa_citation_mail)"
+        " UNION SELECT -mail_id FROM chat.qa_citation WHERE mail_id < 0"
+        " UNION SELECT -mail_id FROM chat.qa_turn_mail UNION SELECT -mail_id FROM chat.qa_citation_mail)"
     )
     row = conn.execute(
         "SELECT COUNT(*) FROM reset_mail_key WHERE message_id IS NULL AND search_key IS NULL"

@@ -164,7 +164,7 @@ def test_calculate_registers_citable_calculation_with_sources():
     assert 1 in answer.mail_ids
 
 
-def test_calculation_citation_is_saved_as_query(qa_store):
+def test_calculation_citation_is_saved_as_query(chat_db, qa_store):
     from mailmgr.features.qa import store as qa
 
     from .conftest import add_mail
@@ -174,9 +174,16 @@ def test_calculation_citation_is_saved_as_query(qa_store):
     source = ledger.add_passage(1, BODY, "납품은 11월 20일로 확정되었습니다.", header={"mail_id": 1})
     ledger.add_calculation('date("2026-11-20") + days(7)', "2026-11-27(금)", [source])
     answer = compose(parse_draft("검수 마감은 11월 27일입니다. [2]", known=ledger.numbers), ledger)
-    _, tid = qa.create_turn(qa_store.writer, "검수 마감은?")
-    qa.finish_turn(qa_store.writer, tid, answer)
-    saved = qa.get_turn(qa_store.writer, tid)
+    _, tid = qa.create_turn(chat_db.writer, "검수 마감은?")
+    qa.finish_turn(
+        chat_db.writer,
+        tid,
+        answer,
+        mail_exists=lambda mid: (
+            qa_store.writer.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None
+        ),
+    )
+    saved = qa.get_turn(chat_db.writer, tid)
     assert saved is not None
     by_kind = {c["number"]: c for c in saved["citations"]}
     calc = next(c for c in by_kind.values() if c["query"] and c["query"].get("tool") == "calculate")

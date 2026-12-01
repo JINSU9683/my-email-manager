@@ -125,19 +125,19 @@ def test_stop_marks_stopped_and_discards_late_result(qa_store, monkeypatch):
     runner.close()
 
 
-def test_retry_reruns_same_turn(qa_store):
+def test_retry_reruns_same_turn(chat_db, qa_store):
     deps = setup(ToolsUnsupported("비밀 질문"), tool("submit_answer", answer="", not_found=[]))
     runner = make_runner(qa_store, deps)
     cid, tid = runner.start(None, "질문")
     assert wait_done(runner, tid)["error"] == "tools_unsupported"
     assert runner.retry(tid) == (cid, tid)
     assert wait_done(runner, tid)["status"] == "done"
-    assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 1
+    assert chat_db.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 1
     runner.close()
 
 
-def test_interrupted_turns_failed_on_startup(qa_store):
-    _, tid = qa_store_module.create_turn(qa_store.writer, "중단 질문")
+def test_interrupted_turns_failed_on_startup(chat_db, qa_store):
+    _, tid = qa_store_module.create_turn(chat_db.writer, "중단 질문")
     runner = make_runner(qa_store, setup())
     assert runner.status(tid)["error"] == "interrupted"
     runner.close()
@@ -176,18 +176,25 @@ def test_source_gone_fails_turn(qa_store):
     runner.close()
 
 
-def test_run_once_does_not_store_conversation(qa_store):
+def test_run_once_does_not_store_conversation(chat_db, qa_store):
     runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
     assert runner.run_once("평가", []).answer.outcome == "unknown"
-    assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+    assert chat_db.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
     runner.close()
 
 
-def test_summary_saved_with_final_answer(qa_store):
+def test_summary_saved_with_final_answer(chat_db, qa_store):
     cid = None
     for i in range(4):
-        cid, tid = qa_store_module.create_turn(qa_store.writer, f"이전 질문 {i}", conversation_id=cid)
-        qa_store_module.finish_turn(qa_store.writer, tid, Answer("이전 답변 " * 160, (), (), "answered", 0))
+        cid, tid = qa_store_module.create_turn(chat_db.writer, f"이전 질문 {i}", conversation_id=cid)
+        qa_store_module.finish_turn(
+            chat_db.writer,
+            tid,
+            Answer("이전 답변 " * 160, (), (), "answered", 0),
+            mail_exists=lambda mid: (
+                qa_store.writer.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None
+            ),
+        )
     deps = setup(
         LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
         # 묶어 세기는 메일 줄을 근거에 남기지 않아 시험 저장소에 메일이 없어도 된다.
@@ -200,7 +207,7 @@ def test_summary_saved_with_final_answer(qa_store):
     runner = make_runner(qa_store, deps)
     _, tid = runner.start(cid, "이어 질문")
     assert wait_done(runner, tid)["status"] == "done"
-    conversation = qa_store_module.get_conversation(qa_store.writer, cid)
+    conversation = qa_store_module.get_conversation(chat_db.writer, cid)
     assert conversation["summary"] == "메일 42의 이전 대화 요약"
     assert conversation["summary_upto_seq"] == 3
     _, tid = runner.start(cid, "다음 질문")

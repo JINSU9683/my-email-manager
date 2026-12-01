@@ -7,7 +7,7 @@ import pytest
 
 from features.qa.fakes import setup
 from mailmgr.app import cli, qa, search_runtime
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_eval_store, open_store
 from mailmgr.core.llm import DataClass, LlmResult
 from mailmgr.core.llm.config import Endpoint, EndpointKind, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.defaults import package_prompt
@@ -92,9 +92,9 @@ def test_bench_explore_runs_all_repeats_before_judging_and_does_not_save_eval(tm
     assert total["runs"] == 2 and total["clean_rate"]["mean"] == 1
     output = capsys.readouterr().out
     assert all(text not in output for text in ("합성 메모", "합성 질문", "합성 근거", "합성 이유"))
-    store = open_store(data, config)
+    store = open_eval_store(data, config)
     try:
-        with store.reader() as conn:
+        with store.writer as conn:
             assert conn.execute("SELECT COUNT(*) FROM qa_eval_run").fetchone()[0] == 0
     finally:
         store.close()

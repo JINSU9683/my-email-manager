@@ -59,16 +59,16 @@ last_updated: 2026-12-01
 - `finish_turn`의 메일 존재 확인은 인자로 받은 `mail_exists: Callable[[int], bool]`로 바꾼다.
 - 호출 위치: 완전 삭제 커밋 직후(같은 프로세스), 서버 시작, 턴 시작 전 `sync_purges`.
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_chat_db.py::test_move_copies_rows_once_and_drops_mail_tables_and_triggers`: 질문·평가 표에 행이 있는 `mail.db` → 옮긴 뒤 `chat.db`·`eval.db` 행 수가 같고 `mail.db`에 `qa_%`·`search_eval_%` 표와 트리거 두 개가 없음. 다시 불러도 행 수 그대로.
   - `test_chat_db.py::test_move_interrupted_then_retried_is_complete`: 복사 도중 예외를 넣은 뒤 다시 실행 → 행 수 일치, 중복 없음, `mail.db` 원본은 완료 전까지 남아 있음.
   - `test_chat_db.py::test_purge_event_deletes_conversation_after_restart`: 메일 완전 삭제 사건을 커밋하고 `sync_purges`를 부르기 전에 저장소를 닫음 → 다시 열고 `sync_purges` 뒤 그 메일을 쓴 대화 없음, 다른 대화는 남음, 두 번째 호출은 0.
   - `test_chat_db.py::test_restored_replaced_relinks_instead_of_deleting`: `reason=restored_replaced, by=새번호` → 대화 남고 출처·턴 메일 번호가 새 번호.
   - 기존 `test_store.py`·reset 시험을 `chat.db`·`eval.db` 기준으로 고친다(동작 기대값은 그대로).
-- [ ] **Step 2:** 해당 시험 FAIL 확인
-- [ ] **Step 3:** 구현. 화면·CLI·평가가 모두 새 저장소를 쓰게 잇고, `docs/SECURITY.md`의 "질문 대화에 메일 내용이 오래 남음" 행을 설계 [보안](../design-docs/qa-context-management-design.md#보안)대로 고친다.
-- [ ] **Step 4:** 전체 시험·lint·type PASS
-- [ ] **Step 5:** 커밋 `feat: 질문 대화는 chat.db, 평가 결과는 eval.db로 분리`
+- [x] **Step 2:** 해당 시험 FAIL 확인
+- [x] **Step 3:** 구현. 화면·CLI·평가가 모두 새 저장소를 쓰게 잇고, `docs/SECURITY.md`의 "질문 대화에 메일 내용이 오래 남음" 행을 설계 [보안](../design-docs/qa-context-management-design.md#보안)대로 고친다.
+- [x] **Step 4:** 전체 시험·lint·type PASS
+- [x] **Step 5:** 커밋 `feat: 질문 대화는 chat.db, 평가 결과는 eval.db로 분리`
 
 ### Task 2: 시도별 사용량, 문맥 측정, 서브 에이전트 토큰
 

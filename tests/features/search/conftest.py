@@ -4,11 +4,12 @@ import hashlib
 import math
 import sqlite3
 from collections.abc import Iterator, Sequence
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import MIGRATIONS, pin_embedding
+from mailmgr.app.assembly import MIGRATIONS, open_eval_store, pin_embedding
 from mailmgr.core.jobs import GpuLease, JobRunner, JobState
 from mailmgr.core.store import Store
 from mailmgr.features.search.service import INDEX, IndexJob
@@ -58,6 +59,12 @@ def store(tmp_path: Path) -> Iterator[Store]:
     store.migrate(MIGRATIONS)
     yield store
     store.close()
+
+
+@pytest.fixture
+def eval_db(store: Store) -> Iterator[Store]:
+    with closing(open_eval_store(store.data_dir, store.config.config_dir)) as evaluation:
+        yield evaluation
 
 
 def add_mail(conn: sqlite3.Connection, mid: int, state: str = "indexed", body: str = BODY) -> None:

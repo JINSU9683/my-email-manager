@@ -287,7 +287,7 @@ def test_summary_pass_needs_75_percent_points_50_percent_required_and_no_wrong(
     assert metrics["summary_coverage"] == (required_hit + optional_hit) / 10
 
 
-def test_summary_excludes_normal_accuracy_and_saves_numeric_metrics(summary_file, qa_store):
+def test_summary_excludes_normal_accuracy_and_saves_numeric_metrics(eval_db, summary_file):
     raw, load = summary_file
     raw["points"].pop()
     summary = load()
@@ -295,8 +295,8 @@ def test_summary_excludes_normal_accuracy_and_saves_numeric_metrics(summary_file
     replies = iter([result(summary_answer, ids=(20,)), result("정답 [1](#cite-1)")])
     evaluated = evaluation.evaluate([summary, question(must=("정답",))], lambda *_: next(replies))
     assert evaluated["judged_accuracy"] == evaluated["answer_accuracy"] == evaluated["citation_accuracy"] == 1
-    persistence.save_eval(qa_store.writer, evaluated)
-    saved = persistence.get_eval(qa_store.writer)
+    persistence.save_eval(eval_db.writer, evaluated)
+    saved = persistence.get_eval(eval_db.writer)
     assert saved["by_type"]["thread_summary"]["summary_passed"] == 1
     assert saved["details"][0]["summary_passed"] is True
     assert evaluation.summarize(saved["details"])["summary_passed"] == 1

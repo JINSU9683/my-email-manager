@@ -2,7 +2,7 @@
 
 import json
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mailmgr.app import server
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.qa_read import QaReader
@@ -131,7 +131,7 @@ def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeyp
     monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: events.append(stage))
     with api.connect() as (client, _app):
         monkeypatch.setattr(SearchRuntime, "close", lambda self: pytest.fail("서버 검색 런타임을 닫음"))
-        source = open_store(api.settings.data_dir, api.settings.config_dir)
+        source = open_eval_store(api.settings.data_dir, api.settings.config_dir)
         try:
             with source.batch() as conn:
                 conn.execute(
@@ -197,6 +197,7 @@ def seed_answer(api, process=None):
     with store.batch() as conn:
         conn.execute("INSERT INTO mail(id,subject,is_restored,created_at) VALUES(1,'합성 제목',1,'now')")
         conn.execute("INSERT INTO triage_override VALUES(1,'indexed','now')")
+    with closing(open_chat_store(store.data_dir, store.config.config_dir)) as chat, chat.batch() as conn:
         cid, tid = persistence.create_turn(conn, "저장한 질문")
         answer = Answer(
             "문장입니다. [1] 총 1통입니다. [2]",
@@ -219,7 +220,13 @@ def seed_answer(api, process=None):
             0,
         )
         assert persistence.finish_turn(
-            conn, tid, answer, process=process or {"steps": [{"tool": "semantic_search", "forced": True}]}
+            conn,
+            tid,
+            answer,
+            mail_exists=lambda mid: (
+                store.writer.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None
+            ),
+            process=process or {"steps": [{"tool": "semantic_search", "forced": True}]},
         )
     store.close()
     return cid, tid
@@ -439,11 +446,16 @@ def test_host_origin_checks_apply(api):
 
 
 def test_startup_marks_interrupted_turns_failed_and_closes_runner(api):
-    store = open_store(api.settings.data_dir, api.settings.config_dir)
-    with store.batch() as conn:
+    data, config = api.settings.data_dir, api.settings.config_dir
+    open_store(data, config).close()
+    with closing(open_chat_store(data, config)) as chat, chat.batch() as conn:
         _, tid = persistence.create_turn(conn, "재시작 전 질문")
-    store.close()
+        removed, removed_turn = persistence.create_turn(conn, "삭제 대상 대화")
+        conn.execute("INSERT INTO qa_turn_mail VALUES (?,10)", (removed_turn,))
+    with closing(Store(data)) as mail, mail.batch() as conn:
+        publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "user"})
     with api.connect() as (client, app):
+        assert client.get(f"/api/qa/conversations/{removed}").status_code == 404
         turn = client.get(f"/api/qa/turns/{tid}").json()
         assert turn["status"] == "failed" and turn["error"] == "interrupted"
         assert turn["events"][-1]["error"] == "interrupted"
@@ -572,7 +584,10 @@ def test_all_ledger_sources_are_tracked_on_every_ending(api, ending):
                     api.error = RuntimeError("synthetic")
                 api.release.set()
                 wait_idle(app.state.qa_runner)
-            with source.reader() as conn:
+            with (
+                closing(open_chat_store(source.data_dir, source.config.config_dir)) as chat,
+                closing(chat.reader()) as conn,
+            ):
                 assert [
                     r[0]
                     for r in conn.execute(
@@ -620,7 +635,7 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
             source.close()
 
 
-def test_observed_draft_source_replacement_uses_existing_purge_trigger(api):
+def test_observed_draft_source_replacement_follows_committed_purge_event(api):
     with api.connect() as (client, app):
         source = open_store(api.settings.data_dir, api.settings.config_dir)
         try:
@@ -637,7 +652,10 @@ def test_observed_draft_source_replacement_uses_existing_purge_trigger(api):
             with source.batch() as conn:
                 publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "restored_replaced", "by": 20})
             assert client.get(f"/api/qa/conversations/{ids['conversation_id']}").status_code == 200
-            with source.reader() as conn:
+            with (
+                closing(open_chat_store(source.data_dir, source.config.config_dir)) as chat,
+                closing(chat.reader()) as conn,
+            ):
                 assert [r[0] for r in conn.execute("SELECT mail_id FROM qa_turn_mail")] == [20]
             with source.batch() as conn:
                 publish(conn, MAIL_PURGED, {"mail_id": 20, "reason": "user"})

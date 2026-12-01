@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from mailmgr.core.store import now_utc, savepoint
+from mailmgr.core.events import MAIL_PURGED, advance, cursor_of
+from mailmgr.core.store import Store, now_utc, savepoint
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.events import EventBuffer, upgrade_explore_trace
 from mailmgr.features.qa.ports import TokenUsage
@@ -27,8 +28,135 @@ ERROR_CODES = frozenset(
         "source_gone",
         "interrupted",
         "internal",
+        "context_full",
     }
 )
+
+CHAT_TABLES = (
+    "qa_conversation",
+    "qa_turn",
+    "qa_citation",
+    "qa_citation_excerpt",
+    "qa_citation_mail",
+    "qa_turn_mail",
+)
+EVAL_TABLES = ("qa_eval_run", "search_eval_run", "search_eval_question")
+PURGE_SUBSCRIBER = "qa.purges"
+
+
+def replace_mail(conn: sqlite3.Connection, old: int, new: int) -> int:
+    """여러 근거가 같은 메일로 합쳐져도 턴의 메일 연결을 한 번만 남긴다."""
+    if old == new:
+        return 0
+    updated = conn.execute("UPDATE qa_citation SET mail_id=? WHERE mail_id=?", (new, old)).rowcount
+    updated += conn.execute("UPDATE qa_citation_mail SET mail_id=? WHERE mail_id=?", (new, old)).rowcount
+    updated += conn.execute(
+        "INSERT OR IGNORE INTO qa_turn_mail SELECT turn_id,? FROM qa_turn_mail WHERE mail_id=?", (new, old)
+    ).rowcount
+    conn.execute("DELETE FROM qa_turn_mail WHERE mail_id=?", (old,))
+    return updated
+
+
+def sync_purges(chat_conn: sqlite3.Connection, mail_conn: sqlite3.Connection) -> int:
+    """삭제·복원 교체와 커서를 chat.db의 같은 트랜잭션에서 반영한다."""
+    after = cursor_of(chat_conn, PURGE_SUBSCRIBER)
+    if (
+        mail_conn.execute(
+            "SELECT 1 FROM event WHERE type=? AND id>? LIMIT 1", (MAIL_PURGED, after)
+        ).fetchone()
+        is None
+    ):
+        return 0
+    count = 0
+    with savepoint(chat_conn, "qa_purges"):
+        # 쓰기 잠금을 먼저 잡아 커서를 다시 읽는다. 다른 구독 호출과 겹쳐도 한 번만 적용한다.
+        advance(chat_conn, PURGE_SUBSCRIBER, 0)
+        after = cursor_of(chat_conn, PURGE_SUBSCRIBER)
+        for row in mail_conn.execute(
+            "SELECT id,payload FROM event WHERE type=? AND id>? ORDER BY id", (MAIL_PURGED, after)
+        ):
+            event = json.loads(row["payload"])
+            mid, replacement = event["mail_id"], event.get("by")
+            if event.get("reason") == "restored_replaced" and replacement is not None:
+                replace_mail(chat_conn, mid, replacement)
+            else:
+                chat_conn.execute(
+                    "DELETE FROM qa_conversation WHERE id IN ("
+                    " SELECT t.conversation_id FROM qa_turn t JOIN qa_turn_mail m ON m.turn_id=t.id"
+                    " WHERE m.mail_id=?)",
+                    (mid,),
+                )
+            after = row["id"]
+            count += 1
+        advance(chat_conn, PURGE_SUBSCRIBER, after)
+    return count
+
+
+def _legacy_tables(conn: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table'"
+            " AND (name GLOB 'qa_*' OR name GLOB 'search_eval_*')"
+        )
+    }.intersection(CHAT_TABLES + EVAL_TABLES)
+
+
+def move_from_mail_db(chat_store: Store, eval_store: Store, mail_store: Store) -> bool:
+    """원본을 잠근 채 파일마다 복사하고, 모두 확인된 뒤에만 원본을 정리한다."""
+    if not _legacy_tables(mail_store.writer):
+        return False
+    with mail_store.batch() as mail:
+        tables = _legacy_tables(mail)
+        if not tables:
+            return False
+        chat_tables = tuple(table for table in CHAT_TABLES if table in tables)
+        eval_tables = tuple(table for table in EVAL_TABLES if table in tables)
+        if chat_tables:
+            with chat_store.batch() as chat:
+                _copy_legacy(mail, chat, chat_tables)
+                # 옛 트리거가 이 시점까지의 사건을 이미 복사본에 반영했다.
+                last = mail.execute("SELECT COALESCE(MAX(id),0) FROM event WHERE type=?", (MAIL_PURGED,))
+                advance(chat, PURGE_SUBSCRIBER, last.fetchone()[0])
+        if eval_tables:
+            with eval_store.batch() as evaluation:
+                _copy_legacy(mail, evaluation, eval_tables)
+        mail.execute("DROP TRIGGER IF EXISTS qa_replace_restored")
+        mail.execute("DROP TRIGGER IF EXISTS qa_purge_conversation")
+        for table in reversed(chat_tables + eval_tables):
+            mail.execute(f"DROP TABLE {table}")
+    return True
+
+
+def _copy_legacy(source: sqlite3.Connection, target: sqlite3.Connection, tables: tuple[str, ...]) -> None:
+    # WAL의 파일 간 커밋은 원자적이지 않다. 표식이 남은 파일은 끊긴 이전 복사본이므로
+    # 아직 메일 DB에 남아 있는 원본을 기준으로 다시 채운다.
+    retry = target.execute(
+        "SELECT 1 FROM schema_migration WHERE namespace='mail_split' AND version=1"
+    ).fetchone()
+    if retry is None:
+        for table in tables:
+            if target.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():  # noqa: S608
+                raise RuntimeError(f"옮길 대상 표에 이미 데이터가 있습니다: {table}")
+    for table in reversed(tables):
+        target.execute(f"DELETE FROM {table}")  # noqa: S608
+    for table in tables:
+        old_columns = {row["name"] for row in source.execute(f"PRAGMA table_info({table})")}
+        columns = [
+            row["name"] for row in target.execute(f"PRAGMA table_info({table})") if row["name"] in old_columns
+        ]
+        names, marks = ",".join(columns), ",".join("?" for _ in columns)
+        rows = source.execute(f"SELECT {names} FROM {table}")  # noqa: S608
+        target.executemany(f"INSERT INTO {table}({names}) VALUES ({marks})", rows)  # noqa: S608
+        expected = source.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+        actual = target.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+        if actual != expected:
+            raise RuntimeError(f"옮긴 표의 행 수가 원본과 다릅니다: {table}")
+        sequence = source.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+        if sequence is not None:
+            target.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
+            target.execute("INSERT INTO sqlite_sequence VALUES (?,?)", (table, sequence[0]))
+    target.execute("INSERT OR IGNORE INTO schema_migration VALUES ('mail_split',1,?)", (now_utc(),))
 
 
 def _json(value: object) -> str:
@@ -80,6 +208,7 @@ def finish_turn(
     turn_id: int,
     answer: Answer,
     *,
+    mail_exists: Callable[[int], bool],
     process: Mapping[str, object] | None = None,
     main_calls: int = 0,
     llm_calls: int = 0,
@@ -99,7 +228,7 @@ def finish_turn(
             if citation.mail_id is not None:
                 mail_ids.add(citation.mail_id)
             mail_ids.update(citation.mail_ids)
-        if any(conn.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is None for mid in mail_ids):
+        if not all(map(mail_exists, mail_ids)):
             fail_turn(conn, turn_id, "source_gone")
             return False
         conn.execute(
@@ -406,13 +535,15 @@ def rename_conversation(conn: sqlite3.Connection, conversation_id: int, title: s
     )
 
 
-def save_observed_sources(conn: sqlite3.Connection, turn_id: int, mail_ids: Iterable[int]) -> bool:
+def save_observed_sources(
+    conn: sqlite3.Connection, turn_id: int, mail_ids: Iterable[int], *, mail_exists: Callable[[int], bool]
+) -> bool:
     """Link every ledger source in the same transaction as the terminal process."""
     if conn.execute("SELECT 1 FROM qa_turn WHERE id=?", (turn_id,)).fetchone() is None:
         return True
     ids = tuple(mail_ids)
     conn.executemany("INSERT OR IGNORE INTO qa_turn_mail VALUES(?,?)", [(turn_id, mid) for mid in ids])
-    return all(conn.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None for mid in ids)
+    return all(map(mail_exists, ids))
 
 
 def invalidate_source(conn: sqlite3.Connection, turn_id: int) -> None:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import MIGRATIONS, handlers, open_store
+from mailmgr.app.assembly import MIGRATIONS, handlers, open_eval_store, open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.jobs import JobRunner, JobState
@@ -34,6 +34,7 @@ def test_sample_baselines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     copied = tmp_path / "release"
     shutil.copytree(RELEASE, copied)
     store = open_store(tmp_path / "data")
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     runtime = SearchRuntime(Settings(data_dir=store.data_dir))
     results = []
     omissions: list[str] = []
@@ -57,13 +58,13 @@ def test_sample_baselines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             assert runner.run(jid) == JobState.DONE, runner._load(jid)["error"]
         capture.close()
         runtime.release_build()
-        with store.batch() as conn:
-            assert import_sample_questions(conn, copied) == 96
+        with evaluation.batch() as conn:
+            assert import_sample_questions(conn, copied, mail_conn=store.writer) == 96
         service = runtime.service(store.writer)
         # 키워드·벡터·RRF 비교는 변환·리랭커 없이 측정한다.
         for mode in ("keyword", "vector", "hybrid"):
             print(f"baseline evaluating: {mode}", flush=True)
-            results.append(run_evaluation(store.writer, service, mode=mode))
+            results.append(run_evaluation(store.writer, service, eval_conn=evaluation.writer, mode=mode))
         from huggingface_hub import snapshot_download
 
         try:
@@ -72,7 +73,7 @@ def test_sample_baselines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             omissions.append("RRF+리랭커: Qwen3-Reranker-4B 모델이 로컬 캐시에 없어 생략")
         else:
             print("baseline evaluating: reranker", flush=True)
-            results.append(run_evaluation(store.writer, service, rerank=True))
+            results.append(run_evaluation(store.writer, service, eval_conn=evaluation.writer, rerank=True))
         try:
             with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as response:
                 available = {m["name"] for m in json.load(response)["models"]}
@@ -80,7 +81,9 @@ def test_sample_baselines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             available = set()
         if "gemma4:e4b" in available:
             print("baseline evaluating: rewrite", flush=True)
-            results.append(run_evaluation(store.writer, service, rewrite=True, rerank=False))
+            results.append(
+                run_evaluation(store.writer, service, eval_conn=evaluation.writer, rewrite=True, rerank=False)
+            )
         else:
             omissions.append("질의 변환 포함: 로컬 Ollama 또는 gemma4:e4b가 없어 생략")
         lines = [
@@ -131,4 +134,5 @@ def test_sample_baselines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         assert len(results) >= 3
     finally:
         runtime.close()
+        evaluation.close()
         store.close()

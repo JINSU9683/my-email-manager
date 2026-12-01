@@ -1,8 +1,9 @@
 """서버 소유 단일 실행 관리자. 대기 중에는 쓰기 연결의 트랜잭션을 열지 않는다."""
 
 import logging
+import sqlite3
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -18,7 +19,8 @@ from mailmgr.core.llm.config import load_stage
 from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable, parallel_evaluation_calls
 from mailmgr.core.llm.rate_limit import PROCESS_RATE_LIMITER, RateLimited
 from mailmgr.core.llm.tools import ToolsUnsupported
-from mailmgr.core.store import Store
+from mailmgr.core.store import Store, connect
+from mailmgr.core.store.db import DB_FILE
 from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.context import Turn
@@ -27,6 +29,7 @@ from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import RunResult, run
 from mailmgr.features.qa.ports import Deps, TokenUsage
+from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import load_limits
 from mailmgr.features.qa.verify import VerifyFailed
 
@@ -76,6 +79,10 @@ def error_code(exc: Exception) -> str:
     return "internal"
 
 
+def _mail_exists(conn: sqlite3.Connection, mail_id: int) -> bool:
+    return conn.execute("SELECT 1 FROM mail WHERE id=?", (mail_id,)).fetchone() is not None
+
+
 class QaRunner:
     """deps_factory는 작업 스레드 자신의 Store에 읽기·검색·LLM을 조립한다."""
 
@@ -106,7 +113,14 @@ class QaRunner:
             store.close()
 
     def _store(self) -> Store:
-        return Store(self.data_dir, config=self.config)
+        return Store(self.data_dir, db_file=CHAT_DB_FILE, config=self.config)
+
+    def _read_mail(self) -> sqlite3.Connection:
+        return connect(self.data_dir / DB_FILE, readonly=True)
+
+    def _sync_purges(self, chat: Store) -> None:
+        with closing(self._read_mail()) as mail:
+            persistence.sync_purges(chat.writer, mail)
 
     def _prune(self, store: Store) -> None:
         conn = store.reader()
@@ -135,6 +149,7 @@ class QaRunner:
             self._available()
             store = self._store()
             try:
+                self._sync_purges(store)
                 self._prune(store)
                 with store.batch() as conn:
                     cid, tid = persistence.create_turn(conn, question, conversation_id=conversation_id)
@@ -148,6 +163,7 @@ class QaRunner:
             self._available()
             store = self._store()
             try:
+                self._sync_purges(store)
                 self._prune(store)
                 with store.batch() as conn:
                     if not persistence.retry_turn(conn, turn_id):
@@ -297,6 +313,7 @@ class QaRunner:
         if tid is None:
             return
         store = self._store()
+        mail_store = Store(self.data_dir, config=self.config)
         try:
             conn = store.reader()
             try:
@@ -311,7 +328,7 @@ class QaRunner:
                 return
             result = self._execute(
                 execution,
-                store,
+                mail_store,
                 turn["question"],
                 history,
                 summary=conversation["summary"],
@@ -319,9 +336,13 @@ class QaRunner:
             )
             with self.lock:
                 self._check(execution)
-                with store.batch() as conn:
+                with closing(self._read_mail()) as mail, store.batch() as conn:
+
+                    def exists(mid: int) -> bool:
+                        return _mail_exists(mail, mid)
+
                     sources = execution.ledger.mail_ids if execution.ledger is not None else ()
-                    if not persistence.save_observed_sources(conn, tid, sources):
+                    if not persistence.save_observed_sources(conn, tid, sources, mail_exists=exists):
                         persistence.fail_turn(conn, tid, "source_gone", tokens=execution.tokens())
                         self._save_events(conn, execution, "failed", "source_gone")
                     else:
@@ -329,6 +350,7 @@ class QaRunner:
                             conn,
                             tid,
                             result.answer,
+                            mail_exists=exists,
                             process={**result.process, **execution.events.snapshot()},
                             main_calls=result.main_calls,
                             llm_calls=result.llm_calls,
@@ -369,6 +391,7 @@ class QaRunner:
             except Exception:
                 logger.warning("qa_turn_tokens_not_saved turn_id=%d", tid)
             store.close()
+            mail_store.close()
             with self.lock:
                 if self._active is execution:
                     self._active = None
@@ -454,7 +477,7 @@ class QaRunner:
             else:
                 self._active = execution
         try:
-            store = self._store()
+            store = Store(self.data_dir, config=self.config)
             try:
                 with parallel_evaluation_calls() if parallel is not None else nullcontext() as owner_thread:
                     return execute(execution, store, owner_thread)
@@ -483,7 +506,11 @@ class QaRunner:
         missing_sources = False
         if execution.turn_id is not None:
             sources = execution.ledger.mail_ids if execution.ledger is not None else ()
-            if not persistence.save_observed_sources(conn, execution.turn_id, sources):
+            with closing(self._read_mail()) as mail:
+                found = persistence.save_observed_sources(
+                    conn, execution.turn_id, sources, mail_exists=lambda mid: _mail_exists(mail, mid)
+                )
+            if not found:
                 missing_sources = True
                 status, error = "failed", "source_gone"
                 persistence.invalidate_source(conn, execution.turn_id)
