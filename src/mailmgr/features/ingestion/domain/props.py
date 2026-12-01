@@ -108,7 +108,7 @@ _CODEPAGE_CODECS = {
 }
 
 
-def _known_codec(cp: int | None) -> str | None:
+def declared_codec_for_codepage(cp: int | None) -> str | None:
     if not cp:
         return None
     name = _CODEPAGE_CODECS.get(cp, f"cp{cp}")
@@ -121,7 +121,7 @@ def _known_codec(cp: int | None) -> str | None:
 
 def codec_for_codepage(cp: int | None, default: str = "cp949") -> str:
     """코드 페이지의 코덱. 번호가 없거나 Python이 모르는 번호면 기본값."""
-    return _known_codec(cp) or default
+    return declared_codec_for_codepage(cp) or default
 
 
 def decode_string8(data: bytes, codec: str | None) -> str:
@@ -136,18 +136,22 @@ def is_western_codec(codec: str) -> bool:
         return False
 
 
-def recover_korean_text(data: bytes) -> str | None:
+def recover_korean_text(data: bytes, *, utf8_first: bool = False) -> str | None:
     """서유럽 코덱으로 표시된 비ASCII 바이트에 적용할 엄격한 대안 디코딩."""
     if data.isascii():
         return None
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    try:
-        text = data.decode("cp949")
-    except UnicodeDecodeError:
-        return None
+    candidates = ("utf-8", "cp949") if utf8_first else ("cp949", "utf-8")
+    for codec in candidates:
+        try:
+            text = data.decode(codec)
+        except UnicodeDecodeError:
+            continue
+        if codec == "utf-8" or _has_plausible_korean(text):
+            return text
+    return None
+
+
+def _has_plausible_korean(text: str) -> bool:
     non_ascii = ks_count = 0
     has_ks_hangul = False
     for char in text:
@@ -158,14 +162,14 @@ def recover_korean_text(data: bytes) -> str | None:
         if len(char.encode("euc-kr", errors="ignore")) == 2:
             ks_count += 1
             has_ks_hangul |= "가" <= char <= "힣"
-    return text if has_ks_hangul and ks_count * 10 >= non_ascii * 9 else None
+    return has_ks_hangul and ks_count * 10 >= non_ascii * 9
 
 
 def decode_mail_text(
     data: bytes,
     codec: str | None,
     *,
-    fallback_codecs: tuple[str, ...] = ("utf-8", "cp949"),
+    fallback_codecs: tuple[str, ...] = ("cp949", "utf-8"),
     replacement_codec: str | None = None,
     prefer_korean: bool = True,
 ) -> str:
@@ -173,11 +177,24 @@ def decode_mail_text(
     if prefer_korean and codec and not data.isascii() and is_western_codec(codec):
         return recover_korean_text(data) or data.decode(codec, errors="replace")
     candidates = tuple(dict.fromkeys(c for c in (codec, *fallback_codecs) if c))
+    cp949_fallback = None
     for candidate in candidates:
         try:
-            return data.decode(candidate)
+            text = data.decode(candidate)
         except (UnicodeDecodeError, LookupError):
             continue
+        if (
+            candidate == "cp949"
+            and candidate != codec
+            and "utf-8" in candidates
+            and not text.isascii()
+            and not _has_plausible_korean(text)
+        ):
+            cp949_fallback = text
+            continue
+        return text
+    if cp949_fallback is not None:
+        return cp949_fallback
     for candidate in dict.fromkeys(c for c in (replacement_codec, *candidates) if c):
         try:
             return data.decode(candidate, errors="replace")
@@ -228,8 +245,10 @@ class MessageBag:
 
     @property
     def string8_codec(self) -> str | None:
-        """PT_STRING8의 첫 디코딩 후보. 코드 페이지가 없거나 모르는 번호면 None(UTF-8 → CP949 순으로 시도)."""
-        return _known_codec(_int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID))
+        """PT_STRING8의 표시 코덱. 번호를 모르면 None을 돌려 CP949부터 시도하게 한다."""
+        return declared_codec_for_codepage(
+            _int(self.props, PR_MESSAGE_CODEPAGE) or _int(self.props, PR_INTERNET_CPID)
+        )
 
     def recipient_list(self) -> list[tuple[str, str | None, str | None]]:
         """(종류 to·cc·bcc, 이름, 주소). 주소는 SMTP 주소를 우선한다."""

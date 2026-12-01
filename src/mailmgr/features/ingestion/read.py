@@ -344,7 +344,8 @@ class MailReader:
         # MessageBag과 동일한 문자셋 별칭·대체 규칙으로 읽는다.
         from mailmgr.features.ingestion.domain.props import codec_for_charset, decode_mail_text
 
-        charset = codec_for_charset(part.get_content_charset())
+        declared = part.get_content_charset()
+        charset = codec_for_charset(declared) if declared else None
         sent = None
         if msg.get("Date"):
             with suppress(TypeError, ValueError):

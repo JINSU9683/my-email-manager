@@ -129,10 +129,10 @@ def test_normalization_restores_quote_from_misdecoded_pst_body(
     runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=UTC)})
     assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
 
-    # 판 6에 저장된 본문도 새 수집 이벤트 없이 원본 바이트로 다시 만든다.
+    # 판 7에 저장된 본문도 새 수집 이벤트 없이 원본 바이트로 다시 만든다.
     with store.batch() as conn:
         conn.execute(
-            "UPDATE mail_body SET normalizer_version=6, new_body_md='broken' WHERE mail_id=?", (mid,)
+            "UPDATE mail_body SET normalizer_version=7, new_body_md='broken' WHERE mail_id=?", (mid,)
         )
         conn.execute("UPDATE body_block SET text_md='broken' WHERE mail_id=?", (mid,))
     assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE

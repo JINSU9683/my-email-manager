@@ -23,13 +23,13 @@ from mailmgr.features.ingestion.domain.props import (
     PR_BODY,
     PR_HTML,
     PR_INTERNET_CPID,
-    PR_MESSAGE_CODEPAGE,
     PR_RTF_COMPRESSED,
     PT_STRING8,
     PT_UNICODE,
     MessageBag,
     codec_for_charset,
     codec_for_codepage,
+    declared_codec_for_codepage,
     decode_mail_text,
 )
 
@@ -78,7 +78,7 @@ def extract_body(bag: MessageBag) -> Body:
     if html_prop and html_prop.data:
         if html_prop.ptype == PT_UNICODE:
             return Body("html", html=bag.text(PR_HTML), charset="utf-16-le")
-        codec = codec_for_codepage(bag.integer(PR_INTERNET_CPID), default="utf-8")
+        codec = declared_codec_for_codepage(bag.integer(PR_INTERNET_CPID))
         meta = re.search(rb"charset\s*=\s*[\"']?([\w-]+)", html_prop.data[:8192], re.I)
         if meta:
             codec = codec_for_charset(meta[1].decode("ascii", errors="ignore"))
@@ -90,9 +90,7 @@ def extract_body(bag: MessageBag) -> Body:
         if body is not None:
             return body
     prop = bag.props.get(PR_BODY)
-    plain_codec = codec_for_codepage(
-        bag.integer(PR_MESSAGE_CODEPAGE) or bag.integer(PR_INTERNET_CPID), default="utf-8"
-    )
+    plain_codec = bag.string8_codec
     plain: str | None
     if prop and prop.ptype == PT_STRING8:
         plain = decode_mail_text(prop.data, plain_codec, replacement_codec="cp949").rstrip("\x00")

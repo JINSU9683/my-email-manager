@@ -173,12 +173,22 @@ def test_local_background_image_is_preserved_and_external_css_removed() -> None:
     assert "track.test" not in rendered.html
 
 
-def test_plain_missing_charset_tries_utf8_before_cp949() -> None:
+def test_plain_missing_charset_can_fall_back_to_utf8() -> None:
     bag = synthetic()
     bag.props.pop(PR_HTML)
     bag.props.pop(PR_INTERNET_CPID)
-    bag.props[PR_BODY] = Prop(PT_STRING8, "한글 본문".encode())
-    assert extract_body(bag).text == "한글 본문"
+    bag.props[PR_BODY] = Prop(PT_STRING8, "주간 보고".encode())
+    assert extract_body(bag).text == "주간 보고"
+
+
+@pytest.mark.parametrize("tag", [PR_HTML, PR_BODY])
+def test_body_without_codepage_prefers_cp949_over_utf8(tag: int) -> None:
+    bag = synthetic()
+    bag.props.pop(PR_HTML)
+    bag.props.pop(PR_INTERNET_CPID)
+    bag.props[tag] = Prop(PT_BINARY if tag == PR_HTML else PT_STRING8, b"\xc2\xa5")
+    body = extract_body(bag)
+    assert (body.html if tag == PR_HTML else body.text) == "짜"
 
 
 @pytest.mark.parametrize("tag", [PR_HTML, PR_BODY])

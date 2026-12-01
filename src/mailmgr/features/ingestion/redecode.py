@@ -17,6 +17,7 @@ from mailmgr.features.ingestion.domain.props import (
     Prop,
     decode_mail_text,
     is_western_codec,
+    recover_korean_text,
 )
 from mailmgr.features.ingestion.normalize import Normalizer
 
@@ -34,13 +35,19 @@ class RedecodeReport:
     mail_ids: list[int] = field(default_factory=list)
 
 
-def _legacy_props(props: dict[int, Prop], codec: str) -> dict[int, Prop]:
+def _previous_props(props: dict[int, Prop], codec: str | None, *, western_override: bool) -> dict[int, Prop]:
     # 비교할 이전 해석만 만든다. 본문 해시는 항상 저장된 원래 바이트를 사용한다.
     previous = props.copy()
     for tag, prop in props.items():
-        if prop.ptype == PT_STRING8 and tag not in (PR_BODY, PR_HTML) and not prop.data.isascii():
-            text = decode_mail_text(prop.data, codec, prefer_korean=False)
-            previous[tag] = Prop(PT_UNICODE, text.encode("utf-16-le"))
+        if prop.ptype != PT_STRING8 or tag in (PR_BODY, PR_HTML) or prop.data.isascii():
+            continue
+        if codec and western_override:
+            text = recover_korean_text(prop.data, utf8_first=True) or prop.data.decode(
+                codec, errors="replace"
+            )
+        else:
+            text = decode_mail_text(prop.data, codec, fallback_codecs=("utf-8", "cp949"), prefer_korean=False)
+        previous[tag] = Prop(PT_UNICODE, text.encode("utf-16-le"))
     return previous
 
 
@@ -48,13 +55,15 @@ def _update(
     conn: sqlite3.Connection,
     table: str,
     row: sqlite3.Row,
-    previous: TextFields,
+    previous: list[TextFields],
     decoded: TextFields,
     report: RedecodeReport,
     dry_run: bool,
 ) -> bool:
     changes = {
-        key: value for key, value in decoded.items() if row[key] == previous[key] and row[key] != value
+        key: value
+        for key, value in decoded.items()
+        if row[key] != value and any(row[key] == before[key] for before in previous)
     }
     if not changes:
         return False
@@ -84,36 +93,42 @@ def redecode(conn: sqlite3.Connection, blobs: BlobStore, *, dry_run: bool) -> Re
             report.unreadable += 1
             continue
         codec = bag.string8_codec
-        if not codec or not is_western_codec(codec):
-            continue
-
-        legacy = replace(
-            bag,
-            props=_legacy_props(bag.props, codec),
-            recipients=[_legacy_props(props, codec) for props in bag.recipients],
-        )
-        previous, decoded = mail_text_fields(legacy), mail_text_fields(bag)
-        if (previous["subject"], previous["sender_address"]) != (
-            decoded["subject"],
-            decoded["sender_address"],
-        ):
-            previous["fallback_key"], decoded["fallback_key"] = fallback_key(legacy), fallback_key(bag)
+        western_overrides = (False, True) if codec and is_western_codec(codec) else (False,)
+        previous_bags = [
+            replace(
+                bag,
+                props=_previous_props(bag.props, codec, western_override=override),
+                recipients=[
+                    _previous_props(props, codec, western_override=override) for props in bag.recipients
+                ],
+            )
+            for override in western_overrides
+        ]
+        previous, decoded = [mail_text_fields(old) for old in previous_bags], mail_text_fields(bag)
+        if any(before[key] != decoded[key] for before in previous for key in ("subject", "sender_address")):
+            for before, old in zip(previous, previous_bags, strict=True):
+                before["fallback_key"] = fallback_key(old)
+            decoded["fallback_key"] = fallback_key(bag)
         changed = _update(conn, "mail", row, previous, decoded, report, dry_run)
 
-        previous_people, people = legacy.recipient_list(), bag.recipient_list()
+        previous_people, people = [old.recipient_list() for old in previous_bags], bag.recipient_list()
         for recipient in conn.execute("SELECT * FROM recipient WHERE mail_id=? ORDER BY seq,id", (mid,)):
             seq = recipient["seq"]
             if not 0 <= seq < len(people):
                 continue
             kind, name, address = people[seq]
-            _, old_name, old_address = previous_people[seq]
-            if recipient["kind"] != kind or recipient["address"] not in (old_address, address):
+            previous = []
+            for old_people in previous_people:
+                _, old_name, old_address = old_people[seq]
+                if recipient["address"] in (old_address, address):
+                    previous.append({"name": old_name, "address": old_address})
+            if recipient["kind"] != kind or not previous:
                 continue
             changed |= _update(
                 conn,
                 "recipient",
                 recipient,
-                {"name": old_name, "address": old_address},
+                previous,
                 {"name": name, "address": address},
                 report,
                 dry_run,
@@ -126,9 +141,19 @@ def redecode(conn: sqlite3.Connection, blobs: BlobStore, *, dry_run: bool) -> Re
             att = bag.attachments[ordinal]
             if att.blob_hash is not None and attachment["blob_hash"] != att.blob_hash:
                 continue
-            old_att = replace(att, props=_legacy_props(att.props, codec))
-            previous, decoded = attachment_text_fields(old_att, codec), attachment_text_fields(att, codec)
-            if any(attachment[key] not in (previous[key], decoded[key]) for key in decoded):
+            decoded = attachment_text_fields(att, codec)
+            previous = [
+                attachment_text_fields(
+                    replace(att, props=_previous_props(att.props, codec, western_override=override)), codec
+                )
+                for override in western_overrides
+            ]
+            previous = [
+                before
+                for before in previous
+                if all(attachment[key] in (before[key], decoded[key]) for key in decoded)
+            ]
+            if not previous:
                 continue
             changed |= _update(conn, "attachment", attachment, previous, decoded, report, dry_run)
 

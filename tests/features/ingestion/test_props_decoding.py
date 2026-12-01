@@ -52,17 +52,27 @@ def test_unknown_codepage_does_not_raise() -> None:
     assert _bag("보고서".encode("cp949"), 1200).subject() == "보고서"
 
 
-def test_utf8_bytes_under_wrong_codepage_fall_back_to_utf8() -> None:
-    assert _bag("주간 보고".encode(), 20127).subject() == "주간 보고"
+@pytest.mark.parametrize("codepage", [None, 20127])
+def test_utf8_wins_when_cp949_fallback_is_implausible(codepage: int | None) -> None:
+    assert _bag("주간 보고".encode(), codepage).subject() == "주간 보고"
 
 
 def test_cp949_bytes_under_wrong_codepage_fall_back_to_cp949() -> None:
     assert _bag("주간 보고".encode("cp949"), 65001).subject() == "주간 보고"
 
 
-def test_missing_codepage_tries_utf8_then_cp949() -> None:
+def test_missing_codepage_can_read_utf8_and_cp949() -> None:
     assert _bag("회의록 공유".encode()).subject() == "회의록 공유"
     assert _bag("회의록 공유".encode("cp949")).subject() == "회의록 공유"
+
+
+@pytest.mark.parametrize("cpid", [None, 1200, 1252, 28591, 20127])
+def test_cp949_precedes_utf8_when_both_can_decode(cpid: int | None) -> None:
+    assert _bag(b"\xc2\xa5", cpid).subject() == "짜"
+
+
+def test_explicit_utf8_precedes_cp949_when_both_can_decode() -> None:
+    assert _bag(b"\xc2\xa5", 65001).subject() == "¥"
 
 
 def test_undecodable_bytes_are_replaced_not_raised() -> None:

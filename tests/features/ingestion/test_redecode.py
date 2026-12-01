@@ -179,3 +179,21 @@ def test_redecode_refuses_to_write_when_server_holds_lock(
         main(["repair", "redecode", "--data-dir", str(directory)])
     assert error.value.code == 1
     assert "실행 중" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("codepage", [None, 1252])
+def test_redecode_repairs_ambiguous_subject_previously_read_as_utf8(
+    env: tuple[Store, Capturer, Scan, int],
+    capsys: pytest.CaptureFixture[str],
+    codepage: int | None,
+) -> None:
+    store, cap, scan, folder = env
+    bag = _message("ambiguous", "짜", "cp949", codepage or 1252)
+    if codepage is None:
+        bag.props.pop(PR_INTERNET_CPID)
+    mid = put(cap, scan, folder, bag)
+    store.writer.execute("UPDATE mail SET subject='¥' WHERE id=?", (mid,))
+    store.writer.commit()
+    main(["repair", "redecode", "--data-dir", str(store.data_dir)])
+    assert json.loads(capsys.readouterr().out)["fields"]["mail.subject"] == 1
+    assert store.writer.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0] == "짜"
