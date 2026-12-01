@@ -50,6 +50,11 @@ HEDGES = (
     "정해지지",
     "결정되지",
     "회신이 없",
+    "않음",
+    "않는",
+    "않다",
+    "않습",
+    "해당하지",
 )
 CITE = re.compile(r"\[(\d+)\]")
 
@@ -469,8 +474,11 @@ def aggregate(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """반복 실행: 숫자 지표는 평균·최소·최대, 횟수 묶음은 합친다."""
 
     def combine(values: Sequence[Any]) -> Any:
-        numbers = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
-        if numbers and len(numbers) == len([v for v in values if v is not None]):
+        present = [v for v in values if v is not None]
+        if not present:
+            return None  # 모든 회에서 해당 없음(예: 그 종류가 모두 실패)
+        numbers = [v for v in present if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(numbers) == len(present):
             return dict(mean=mean(numbers), min=min(numbers), max=max(numbers))
         if all(isinstance(v, dict) for v in values if v is not None):
             total: Counter[str] = Counter()

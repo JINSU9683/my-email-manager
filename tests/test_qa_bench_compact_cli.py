@@ -182,3 +182,16 @@ def test_compact_once_summarizes_evaluation_dialogue_with_main_model(tmp_path):
     assert "A 건 요약" in history.dialogue.messages[0].value.text
     stage, messages, *_ = deps.llm.calls[-1]
     assert stage == "qa_main" and messages[-1].text.endswith("사용자 요청: A 건만 남겨")
+
+
+def test_repeat_summary_prints_kind_that_failed_in_every_repeat(capsys):
+    from mailmgr.features.qa import compact_bench
+
+    group = dict(scored=0, probe_correct_rate=None, must_keep_rate=None, fallback_reasons={})
+    combined = compact_bench.aggregate(
+        [dict(by_kind={3: group}, probe_correct_rate=0.5), dict(by_kind={3: group}, probe_correct_rate=1.0)]
+    )
+
+    assert combined["by_kind"][3]["probe_correct_rate"] is None
+    assert combined["probe_correct_rate"] == dict(mean=0.75, min=0.5, max=1.0)
+    assert cli._format_bench_metric(combined["by_kind"][3]["probe_correct_rate"], ".1%") == "해당 없음"
