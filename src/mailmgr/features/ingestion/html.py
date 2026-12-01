@@ -18,6 +18,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
     attach_wrote_lines,
+    header_field,
     leading_header,
     parse_header,
     split_nested,
@@ -58,7 +59,9 @@ def _is_marker(tag: Tag) -> bool:
         return True
     style = tag.get("style")
     if tag.name == "div" and isinstance(style, str) and _BORDER_RE.search(style):
-        return bool(_HEADER_TEXT_RE.search(tag.get_text(" ")))
+        return bool(_HEADER_TEXT_RE.search(tag.get_text(" "))) or any(
+            header_field(line) == "from" for line in _header_lines(tag)
+        )
     if tag.name in ("p", "div", "span") and _SEPARATOR_RE.match(tag.get_text(" ")):
         return not any(isinstance(c, Tag) and c.name in ("p", "div") for c in tag.children)
     return False
@@ -118,14 +121,17 @@ def _header_of(tag: Tag) -> QuoteHeader:
         return parse_header(" ".join(attr.get_text(" ").split()))
     if not _is_header_block(tag):
         return QuoteHeader(raw="")
+    return parse_header("\n".join(_header_lines(tag)))
+
+
+def _header_lines(tag: Tag) -> list[str]:
     # inline span/b 경계를 줄로 바꾸면 "(<span>공지</span>)"가 "("에서 잘린다.
     header = BeautifulSoup(str(tag), "lxml")
     for br in header.find_all("br"):
         br.replace_with("\n")
     for block in header.find_all(["p", "div", "tr", "td"]):
         block.append("\n")
-    lines = [ln.strip() for ln in header.get_text().splitlines()]
-    return parse_header("\n".join(ln for ln in lines if ln))
+    return [line for raw in header.get_text().splitlines() if (line := raw.strip())]
 
 
 _WEB_URL = re.compile(r"https?://[^\s<>()\"']+", re.I)

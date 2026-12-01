@@ -12,7 +12,20 @@ from datetime import datetime
 
 # 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
 _FIELD = {
-    "from": ("보낸 사람", "보낸사람", "보낸이(From)", "보낸이", "발신", "From", "发件人", "寄件者", "差出人"),
+    "from": (
+        "보낸 사람",
+        "보낸사람",
+        "보낸이(From)",
+        "보낸이",
+        "보낸 이",
+        "발신",
+        "발신자",
+        "From",
+        "Sender",
+        "发件人",
+        "寄件者",
+        "差出人",
+    ),
     "sent": (
         "보낸 날짜",
         "보낸날짜",
@@ -25,7 +38,20 @@ _FIELD = {
         "送信日時",
         "日期",
     ),
-    "to": ("받는 사람", "받는사람", "받는이(To)", "받는이", "To", "收件人", "收件者", "宛先"),
+    "to": (
+        "받는 사람",
+        "받는사람",
+        "받는이(To)",
+        "받는이",
+        "받는 이",
+        "수신자",
+        "To",
+        "Recipient",
+        "Recipients",
+        "收件人",
+        "收件者",
+        "宛先",
+    ),
     "cc": ("참조", "참 조", "Cc", "CC", "抄送", "副本"),
     "subject": ("제목", "메일 제목", "주제", "Subject", "主题", "主旨", "件名"),
 }
@@ -35,6 +61,9 @@ _FIELD_RE = {
     )
     for key, names in _FIELD.items()
 }
+# CP949·UTF-8 한글의 첫 바이트는 서유럽 코덱으로 잘못 읽히면 Latin-1 인쇄 문자로 보인다.
+_MOJIBAKE_START_RE = re.compile(r"^\s*\**\s*[\xa0-\xff]")
+_MOJIBAKE_CODECS = (("cp1252", "cp949"), ("latin-1", "cp949"), ("cp1252", "utf-8"), ("latin-1", "utf-8"))
 _SEPARATOR_RE = re.compile(
     r"^\s*-{3,}\s*(Original Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$", re.I
 )
@@ -226,19 +255,13 @@ def parse_header(text: str) -> QuoteHeader:
         if not line.strip():
             current = None
             continue
-        for key, rx in _FIELD_RE.items():
-            m = rx.match(line)
-            if m:
-                current = key
-                fields.setdefault(key, _header_value(m.group(1)))
-                break
-        else:
-            if current is not None:
-                previous, value = fields[current], _header_value(line)
-                separator = (
-                    "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
-                )
-                fields[current] = (previous + separator + value).strip()
+        if match := _match_field_with_fallback(line):
+            current, value = match
+            fields.setdefault(current, _header_value(value))
+        elif current is not None:
+            previous, value = fields[current], _header_value(line)
+            separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
+            fields[current] = (previous + separator + value).strip()
     name, addr = parse_address(fields["from"]) if "from" in fields else (None, None)
     return QuoteHeader(
         raw=text.strip(),
@@ -331,11 +354,30 @@ def restored_subject(subject: str | None, parent_subject: str | None) -> str | N
     return value if sum(c.isalnum() for c in value) >= 2 else strip_reply_prefix(parent_subject)
 
 
-def header_field(line: str) -> str | None:
+def _match_field(line: str) -> tuple[str, str] | None:
     for key, rx in _FIELD_RE.items():
-        if rx.match(line):
-            return key
+        if match := rx.match(line):
+            return key, match.group(1)
     return None
+
+
+def _match_field_with_fallback(line: str) -> tuple[str, str] | None:
+    match = _match_field(line)
+    if match is not None or not _MOJIBAKE_START_RE.match(line):
+        return match
+    for mistaken_codec, correct_codec in _MOJIBAKE_CODECS:
+        try:
+            recovered = line.encode(mistaken_codec).decode(correct_codec)
+        except UnicodeError:
+            continue
+        if match := _match_field(recovered):
+            return match
+    return None
+
+
+def header_field(line: str) -> str | None:
+    match = _match_field_with_fallback(line)
+    return match[0] if match is not None else None
 
 
 def _header_block_at(lines: list[str], i: int, *, any_start: bool = False) -> int:

@@ -1,7 +1,7 @@
 """복원 조건·삭제 연동·읽기 전용 진단의 회귀 시험."""
 
 import json
-from datetime import UTC
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -9,6 +9,15 @@ from fastapi.testclient import TestClient
 
 from mailmgr.app.quote_failures_api import make_router
 from mailmgr.core.jobs import JobRunner, JobState
+from mailmgr.features.ingestion.domain.props import (
+    PR_BODY,
+    PR_HTML,
+    PR_INTERNET_CPID,
+    PT_BINARY,
+    PT_LONG,
+    PT_STRING8,
+    Prop,
+)
 from mailmgr.features.ingestion.domain.quotes import (
     Person,
     Segment,
@@ -41,6 +50,74 @@ def test_header_people_and_missing(labels: tuple, prefix: str, separator: str) -
     assert missing_fields(parse_header("")) == ["sender", "sent", "to"]
     assert missing_fields(parse_header("Cc: c@test")) == ["sender", "sent", "to"]
     assert parse_header("To: Hong, Jinsu").to == (Person("Hong, Jinsu", None),)
+
+
+@pytest.mark.parametrize(
+    ("sender", "recipient"),
+    [("Sender", "Recipient"), ("Sender", "Recipients"), ("보낸 이", "받는 이"), ("발신자", "수신자")],
+)
+def test_sender_and_recipient_aliases_form_a_quote(sender: str, recipient: str) -> None:
+    text = f"답장\n\n{sender}: original@test\nSent: 2026-03-01 09:00\n{recipient}: receiver@test\n\n인용"
+    _, quote = split_text(text)
+    assert quote.kind == "quote"
+    assert quote.header is not None
+    assert quote.header.sender_address == "original@test"
+    assert quote.header.to == (Person(None, "receiver@test"),)
+
+
+@pytest.mark.parametrize(
+    ("codec", "misread_as"), [("cp949", "cp1252"), ("utf-8", "cp1252"), ("utf-8", "latin-1")]
+)
+def test_parse_mojibake_header_keeps_raw_text(codec: str, misread_as: str) -> None:
+    raw = (
+        ("보낸 사람: original@test\n보낸 날짜: 2026-03-01 09:00\n받는 사람: receiver@test")
+        .encode(codec)
+        .decode(misread_as)
+    )
+    header = parse_header(raw)
+    assert header.sender_address == "original@test"
+    assert header.sent_local == datetime(2026, 3, 1, 9)
+    assert header.to == (Person(None, "receiver@test"),)
+    assert header.raw == raw
+
+
+@pytest.mark.parametrize("body_kind", ["plain", "html", "html-border"])
+def test_normalization_restores_quote_from_misdecoded_pst_body(env: tuple, body_kind: str) -> None:
+    store, cap, scan, folder = env
+    header = (
+        "보낸 사람: 김민수 <original@test>\n보낸 날짜: 2026년 3월 1일 오전 9:00\n"
+        "받는 사람: receiver@test\n제목: 이전 메일"
+    )
+    bag = mail(
+        "misencoded", subject="RE: 이전 메일", sender=("부모", "parent@test"), to=[], minutes=0, html=""
+    )
+    bag.props[PR_INTERNET_CPID] = Prop(PT_LONG, (1252).to_bytes(4, "little"))
+    if body_kind == "plain":
+        del bag.props[PR_HTML]
+        bag.props[PR_BODY] = Prop(PT_STRING8, f"Reply\n\n{header}\n\nQuote".encode("cp949"))
+    else:
+        attr = 'id="divRplyFwdMsg"' if body_kind == "html" else 'style="border-top:solid #E1E1E1"'
+        lines = header.replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+        html = f"<p>Reply</p><div {attr}>{lines}</div><p>Quote</p>"
+        bag.props[PR_HTML] = Prop(PT_BINARY, html.encode("cp949"))
+    mid = put(cap, scan, folder, bag)
+    Normalizer(store.writer, store.blobs, local_tz=UTC).normalize(mid)
+
+    row = store.writer.execute(
+        "SELECT b.text_md, m.sender_name, m.sender_address, m.sent_at, m.subject, r.address"
+        " FROM body_block b JOIN mail m ON m.id=b.quoted_mail_id"
+        " JOIN recipient r ON r.mail_id=m.id WHERE b.mail_id=? AND b.kind='quote' AND m.is_restored=1",
+        (mid,),
+    ).fetchone()
+    assert row is not None
+    assert tuple(row) == (
+        "Quote",
+        "김민수",
+        "original@test",
+        "2026-03-01T09:00:00Z",
+        "이전 메일",
+        "receiver@test",
+    )
 
 
 @pytest.mark.parametrize("date", ["2026-99-99 09:00", "2026년 13월 1일 오전 9:00", "알 수 없는 시각"])
