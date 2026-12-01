@@ -74,7 +74,8 @@ def test_mid_turn_compaction_repeats_question():
     run("이번 질문", deps=deps, auto_compact_pct=85)
     # 턴 중간 압축도 메인 모델 요약(A)을 먼저 쓴다. 둘째 호출이 출력 상한을 덮어쓴 요약 호출이다.
     assert [s for s, *_ in deps.llm.calls][:3] == ["qa_main", "qa_main", "qa_main"]
-    assert deps.llm.output_limits[:3] == [None, 1024, None]
+    # 요약 호출의 출력 상한은 qa_main 출력 최대 토큰(기본 2048, 생각 토큰 자리 포함)이다.
+    assert deps.llm.output_limits[:3] == [None, 2048, None]
     messages = deps.llm.calls[2][1]
     assert messages[-1].text == "새 질문: 이번 질문"
 
@@ -95,7 +96,7 @@ def test_provider_overflow_triggers_one_compaction_and_retry():
     run("질문", deps=deps, transcript=[HumanMessage("이전 기록")])
     # 짧은 대화라 메인 모델 요약(A)이 들어간다(창 − 여유 안).
     assert [stage for stage, *_ in deps.llm.calls][:3] == ["qa_main", "qa_main", "qa_main"]
-    assert deps.llm.output_limits[1] == 1024
+    assert deps.llm.output_limits[1] == 2048
 
 
 def test_summary_failure_falls_back_with_notice():
@@ -223,7 +224,7 @@ def native_run(*responses, tokens=98000):
         deps=deps,
         event=events.append,
         on_compaction=lambda record, _: records.append(record),
-        native_compact=NativeStyle(STYLE_PROMPT, 300),
+        native_compact=NativeStyle(STYLE_PROMPT, 1000, 300),
         transcript=[HumanMessage("이전 기록 " * 20000)],
     )
     return deps, events, records
@@ -244,7 +245,9 @@ def test_native_compaction_reuses_main_prefix():
     assert compact[2] == first[2]
     assert isinstance(compact[1][-1], HumanMessage) and compact[1][-1].text.startswith(STYLE_PROMPT)
     assert sum(isinstance(m, HumanMessage) and STYLE_PROMPT in m.text for m in compact[1]) == 1
-    assert deps.llm.output_limits[:3] == [None, 300, None]
+    # 호출의 출력 상한은 qa_main 값(1000), 요약 글 상한(300)은 지시에 적는다.
+    assert deps.llm.output_limits[:3] == [None, 1000, None]
+    assert "요약 글은 300토큰" in compact[1][-1].text
     assert [(r.method, r.reason, r.summary) for r in records] == [("native", None, "요약됨 [1]")]
     end = next(e for e in events if e["type"] == "compact_end")
     assert (end["status"], end["method"]) == ("done", "native")
@@ -298,16 +301,80 @@ def test_native_summary_strips_skill_lines():
         today="2026-12-01",
         skills=(Skill("one", "설명", line),),
         names=("one",),
-        native=NativeRequest(prefix, (), NativeStyle(STYLE_PROMPT, 300), fits=True),
+        native=NativeRequest(prefix, (), NativeStyle(STYLE_PROMPT, 1000, 300), fits=True),
     )
     assert (result.method, result.reason) == ("native", None)
     assert result.summary == "요약\n남은 일 없음"
     # 캐시를 위해 보낸 사본은 바꾸지 않는다(스킬 본문도 그대로).
     assert llm.calls[0][1][:-1] == prefix
-    assert llm.calls[0][1][-1].text == STYLE_PROMPT
+    assert llm.calls[0][1][-1].text == f"{STYLE_PROMPT}\n\n요약 글은 300토큰(약 600자) 안으로 쓴다."
     # 기본 요약 지시(사용자 편집 가능한 프롬프트 파일)는 스킬 본문을 요약에 쓰지 말라고 적는다.
     from mailmgr.core.llm.defaults import package_prompt
 
     default = package_prompt("qa_main.compact")
     assert "스킬 본문은 압축 뒤" in default and "submit_answer" in default
     assert sum(m.text.count(line) for m in result.messages) == 1
+
+
+def native_compact(*responses):
+    """대화 두 메시지를 요약 지시 하나로 A 요약한다. 분량 상한 300토큰(기본 비율로 약 600자)."""
+    from langchain_core.messages import SystemMessage
+
+    from mailmgr.features.qa.compact import NativeRequest, NativeStyle, compact_messages
+
+    messages = [HumanMessage("이전 질문"), AIMessage("이전 답")]
+    llm = FakeLlm(*responses)
+    result = compact_messages(
+        messages,
+        llm=llm,
+        budget=Budget(),
+        check_cancel=lambda: None,
+        today="2026-12-01",
+        skills=(),
+        names=(),
+        native=NativeRequest(
+            [SystemMessage("프로필"), *messages], (), NativeStyle(STYLE_PROMPT, 1000, 300), True
+        ),
+    )
+    return llm, result
+
+
+def test_native_summary_over_limit_retries_once_then_clips_at_line():
+    long = "\n".join(f"{n}번째 줄 요약 내용" for n in range(100))
+    llm, result = native_compact(summary(long), summary(long + "\n더 긴 줄"))
+    assert [stage for stage, *_ in llm.calls] == ["qa_main", "qa_main"]
+    retry = llm.calls[1][1][-1].text
+    assert "상한을 넘었다" in retry and "300토큰(약 600자)" in retry
+    assert (result.method, result.reason, result.truncated) == ("native", None, True)
+    assert len(result.summary) <= 600 and long.startswith(result.summary)
+    assert result.summary.endswith("요약 내용")
+
+
+def test_native_summary_shortened_on_retry_is_not_truncated():
+    long = "가" * 700
+    llm, result = native_compact(summary(long), summary("줄인 요약"))
+    assert (result.summary, result.truncated, len(llm.calls)) == ("줄인 요약", False, 2)
+
+
+def test_native_cut_by_output_limit_falls_back_with_length_reason():
+    from mailmgr.core.llm import LlmResult
+
+    cut = LlmResult("", 1, "fake", "fake", status="failed", cut=True)
+    llm, result = native_compact(cut, cut, summary("글 요약"))
+    assert [stage for stage, *_ in llm.calls] == ["qa_main", "qa_main", "qa_compact"]
+    assert (result.method, result.reason, result.summary) == ("text", "length", "글 요약")
+
+
+def test_compaction_record_keeps_length_reason_and_truncated(chat_db):
+    from mailmgr.features.qa import store
+    from mailmgr.features.qa.compact import Compaction
+
+    cid = seed(chat_db)
+    with chat_db.batch() as conn:
+        for record in (
+            Compaction("auto", "", "요약", 9000, 900, "text", "length"),
+            Compaction("auto", "", "요약", 9000, 900, "native", None, True),
+        ):
+            store.record_compaction(conn, cid, None, record)
+    rows = chat_db.writer.execute("SELECT method,reason,truncated FROM qa_compaction ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [("text", "length", 0), ("native", None, 1)]

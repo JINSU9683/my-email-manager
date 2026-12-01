@@ -74,7 +74,7 @@ def bench(tmp_path, monkeypatch):
 
 def record(summary, trigger="auto", method="native", reason=None, instructions=""):
     usage = TokenUsage(8000, 6000, 300)
-    return Compaction(trigger, instructions, summary, 9000, 1200, method, reason, 2.5, usage)
+    return Compaction(trigger, instructions, summary, 9000, 1200, method, reason, seconds=2.5, tokens=usage)
 
 
 def test_bench_compact_writes_scenario_rows_and_summary_table(bench, tmp_path, monkeypatch, capsys):

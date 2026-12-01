@@ -1218,6 +1218,7 @@ def _print_compact_bench(result: dict[str, Any]) -> None:
         ("must_not_violations", "must_not 위반", count_fmt),
         ("unknown_refs", "장부 밖 [n]", count_fmt),
         ("skill_duplicates", "스킬 본문 중복", count_fmt),
+        ("truncated", "요약 자름", count_fmt),
     )
     print(show(result, rates))
     print(show(result, averages))

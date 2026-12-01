@@ -39,10 +39,10 @@ class Measurement:
 # 압축 방식: native는 메인 모델에 직전 메인 호출과 같은 앞부분을 보내 요약을 받는다(Claude Code 방식),
 # text는 대화를 글로 풀어 qa_compact 단계로 나눠 요약한다(대비책).
 NATIVE, TEXT = "native", "text"
-# 대비책으로 넘어간 이유.
-FALLBACK_REASONS = ("too_large", "tool_call", "empty", "overflow", "error")
+# 대비책으로 넘어간 이유. length는 출력 한도에서 끊김(생각 토큰이 상한을 다 쓴 경우 포함).
+FALLBACK_REASONS = ("too_large", "tool_call", "empty", "length", "overflow", "error")
 NATIVE_CORRECTION = (
-    "앞 응답은 도구 호출이었거나 비어 있었다. 도구를 부르지 말고 submit_answer도 하지 말고, "
+    "앞 응답은 도구 호출이었거나 비어 있었거나 끊겼다. 도구를 부르지 말고 submit_answer도 하지 말고, "
     "지금까지의 대화를 요약한 글만 답하라."
 )
 
@@ -56,6 +56,8 @@ class Compaction:
     after: int
     method: str = TEXT
     reason: str | None = None
+    # 메인 모델 요약이 분량 상한을 두 번 넘어 줄 경계에서 자름.
+    truncated: bool = False
     # 요약에 든 시간과 토큰(측정용, 저장하지 않는다).
     seconds: float = 0.0
     tokens: TokenUsage = field(default_factory=TokenUsage)
@@ -63,10 +65,15 @@ class Compaction:
 
 @dataclass(frozen=True)
 class NativeStyle:
-    """요약 지시(프롬프트 파일)와 이 호출에만 쓸 출력 상한(qa_compact 단계 값)."""
+    """요약 지시(프롬프트 파일), 이 호출의 출력 상한, 요약 글의 분량 상한.
+
+    max_tokens는 호출의 출력 상한(qa_main 출력 최대 토큰, 생각 토큰 자리 포함)이고 들어가는지 판단에도 쓴다.
+    summary_tokens는 요약 글(생각 제외)의 상한(qa_compact 출력 최대 토큰, 사용자 결정)이다.
+    """
 
     prompt: str
     max_tokens: int
+    summary_tokens: int
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,7 @@ class CompactResult:
     messages: list[BaseMessage]
     method: str
     reason: str | None
+    truncated: bool = False
 
 
 def estimate(measured: MainContext | None, added_chars: int, ratio: float | None) -> int:
@@ -161,6 +169,8 @@ def summarize(
             "qa_compact", [HumanMessage(prefix + remaining[:end])], time_left=budget.time_left()
         )
         check_cancel()
+        if getattr(result, "cut", False):
+            raise RuntimeError("compact_failed_length")
         if result.status != "done" or not result.text.strip():
             raise RuntimeError("compact_failed")
         summary = result.text.strip()
@@ -171,12 +181,30 @@ def summarize(
 
 
 def default_native_style() -> NativeStyle:
-    """설정 폴더를 모를 때(시험·도구)의 기본값: 패키지 프롬프트와 qa_compact 기본 출력 상한."""
-    return NativeStyle(package_prompt("qa_main.compact"), default_stages()["qa_compact"].max_tokens)
+    """설정 폴더를 모를 때(시험·도구)의 기본값: 패키지 프롬프트, qa_main·qa_compact 기본 출력 상한."""
+    stages = default_stages()
+    return NativeStyle(
+        package_prompt("qa_main.compact"), stages["qa_main"].max_tokens, stages["qa_compact"].max_tokens
+    )
 
 
-def native_instruction(style: NativeStyle, instructions: str = "") -> str:
-    return style.prompt.strip() + (f"\n\n사용자 요청: {instructions}" if instructions else "")
+def summary_limit(style: NativeStyle, ratio: float | None = None) -> tuple[int, int]:
+    """요약 글 상한 (토큰, 대략 글자 수)."""
+    return style.summary_tokens, int(style.summary_tokens / (ratio or DEFAULT_RATIO))
+
+
+def native_instruction(style: NativeStyle, instructions: str = "", ratio: float | None = None) -> str:
+    tokens, chars = summary_limit(style, ratio)
+    limit = f"\n\n요약 글은 {tokens:,}토큰(약 {chars:,}자) 안으로 쓴다."
+    return style.prompt.strip() + limit + (f"\n\n사용자 요청: {instructions}" if instructions else "")
+
+
+def _clip(text: str, chars: int) -> str:
+    """줄 경계에서 글자 수 상한까지 자른다(첫 줄이 넘으면 그 줄을 자른다)."""
+    if len(text) <= chars:
+        return text
+    cut = text.rfind("\n", 0, chars + 1)
+    return (text[:cut] if cut > 0 else text[:chars]).rstrip()
 
 
 def summarize_native(
@@ -186,15 +214,29 @@ def summarize_native(
     budget: Budget,
     check_cancel: Callable[[], None],
     instructions: str = "",
-) -> tuple[str | None, str | None]:
-    """메인 모델에 같은 앞부분 + 요약 지시 하나를 보낸다. (요약, None) 또는 (None, 대비책 이유)."""
+    ratio: float | None = None,
+) -> tuple[str | None, str | None, bool]:
+    """메인 모델에 같은 앞부분 + 요약 지시 하나를 보낸다.
+
+    (요약, None, 자름) 또는 (None, 대비책 이유, False). 도구 호출·빈 글·출력 한도 끊김이면 교정 문구를
+    붙여 한 번 더 묻는다. 요약 글의 추정 토큰이 분량 상한을 넘으면 줄여 다시 한 번 묻고, 또 넘으면 줄
+    경계에서 자른다.
+    """
     if not request.fits:
-        return None, "too_large"
-    instruction = native_instruction(request.style, instructions)
+        return None, "too_large", False
+    instruction = native_instruction(request.style, instructions, ratio)
+    tokens, chars = summary_limit(request.style, ratio)
+    shorten = (
+        f"앞 요약 글이 상한을 넘었다. 같은 내용을 {tokens:,}토큰(약 {chars:,}자) 안으로 줄여 "
+        "요약 글만 다시 답하라."
+    )
     reason = "empty"
-    for attempt in range(2):
+    correction = ""
+    longest: str | None = None
+    attempts = shortened = 0
+    while attempts < 2:
         check_cancel()
-        text = instruction if attempt == 0 else f"{instruction}\n\n{NATIVE_CORRECTION}"
+        text = f"{instruction}\n\n{correction}" if correction else instruction
         try:
             result = llm.call(
                 "qa_main",
@@ -206,18 +248,34 @@ def summarize_native(
         except InterruptedError:
             raise
         except ContextOverflow:
-            return None, "overflow"
+            return None, "overflow", False
         except Exception:
-            return None, "error"
+            return None, "error", False
         check_cancel()
-        if result.tool_calls:
-            reason = "tool_call"
+        failed = (
+            "tool_call"
+            if result.tool_calls
+            else "length"
+            if getattr(result, "cut", False)
+            else "empty"
+            if result.status != "done" or not result.text.strip()
+            else None
+        )
+        if failed is not None and longest is not None:
+            break  # 줄여 달라는 요청이 실패하면 앞의 긴 요약을 자른다.
+        if failed is not None:
+            reason, correction, attempts = failed, NATIVE_CORRECTION, attempts + 1
             continue
-        if result.status != "done" or not result.text.strip():
-            reason = "empty"
-            continue
-        return result.text.strip(), None
-    return None, reason
+        summary = result.text.strip()
+        if len(summary) <= chars:
+            return summary, None, False
+        longest = summary
+        if shortened:
+            break
+        shortened, correction = 1, shorten
+    if longest is not None:
+        return _clip(longest, chars), None, True
+    return None, reason, False
 
 
 def compact_messages(
@@ -234,10 +292,12 @@ def compact_messages(
     native: NativeRequest | None = None,
 ) -> CompactResult:
     """native가 있으면 메인 모델 요약(A)을 먼저 쓰고, 안 되면 글 방식(B)으로 요약한다."""
-    summary, reason = (
-        summarize_native(native, llm=llm, budget=budget, check_cancel=check_cancel, instructions=instructions)
+    summary, reason, truncated = (
+        summarize_native(
+            native, llm=llm, budget=budget, check_cancel=check_cancel, instructions=instructions, ratio=ratio
+        )
         if native is not None
-        else (None, None)
+        else (None, None, False)
     )
     method = NATIVE if summary is not None else TEXT
     if summary is None:
@@ -256,7 +316,7 @@ def compact_messages(
         f"오늘: {today}\n{SUMMARY_BANNER}\n{summary}", response_metadata={SUMMARY_KEY: True}
     )
     return CompactResult(
-        summary, [header, *reinject(skills, names, ratio=ratio or DEFAULT_RATIO)], method, reason
+        summary, [header, *reinject(skills, names, ratio=ratio or DEFAULT_RATIO)], method, reason, truncated
     )
 
 

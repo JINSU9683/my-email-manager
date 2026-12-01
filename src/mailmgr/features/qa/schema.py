@@ -118,6 +118,32 @@ ALTER TABLE qa_compaction ADD COLUMN reason TEXT
  CHECK(reason IS NULL OR reason IN ('too_large','tool_call','empty','overflow','error'));
 """,
     ),
+    # 출력 한도 끊김(length)을 대비책 이유로 따로 남기고, 메인 모델 요약을 분량 상한에서 자른 표시(truncated).
+    # SQLite는 CHECK를 바꿀 수 없어 표를 다시 만든다.
+    Migration(
+        "qa",
+        5,
+        """
+CREATE TABLE qa_compaction_new (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ conversation_id INTEGER NOT NULL REFERENCES qa_conversation(id) ON DELETE CASCADE,
+ turn_id INTEGER REFERENCES qa_turn(id) ON DELETE SET NULL,
+ trigger TEXT NOT NULL CHECK(trigger IN ('auto','overflow','manual')),
+ instructions TEXT NOT NULL, summary TEXT NOT NULL,
+ before INTEGER NOT NULL, after INTEGER NOT NULL, created_at TEXT NOT NULL,
+ method TEXT NOT NULL DEFAULT 'text' CHECK(method IN ('native','text')),
+ reason TEXT CHECK(reason IS NULL OR reason IN ('too_large','tool_call','empty','length','overflow','error')),
+ truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1))
+);
+INSERT INTO qa_compaction_new
+ (id,conversation_id,turn_id,trigger,instructions,summary,before,after,created_at,method,reason)
+ SELECT id,conversation_id,turn_id,trigger,instructions,summary,before,after,created_at,method,reason
+ FROM qa_compaction;
+DROP TABLE qa_compaction;
+ALTER TABLE qa_compaction_new RENAME TO qa_compaction;
+CREATE INDEX qa_compaction_conversation ON qa_compaction(conversation_id,id);
+""",
+    ),
 ]
 
 QA_EVAL_MIGRATIONS = [

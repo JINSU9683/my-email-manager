@@ -385,8 +385,8 @@ def record_compaction(
     stamp = now_utc()
     conn.execute(
         "INSERT INTO qa_compaction"
-        "(conversation_id,turn_id,trigger,instructions,summary,before,after,created_at,method,reason)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "(conversation_id,turn_id,trigger,instructions,summary,before,after,created_at,method,reason,truncated)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (
             conversation_id,
             turn_id,
@@ -398,6 +398,7 @@ def record_compaction(
             stamp,
             value.method,
             value.reason,
+            int(value.truncated),
         ),
     )
     conn.execute("UPDATE qa_context SET valid=0 WHERE conversation_id=?", (conversation_id,))

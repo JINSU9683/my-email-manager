@@ -286,13 +286,21 @@ class QaRunner:
         return profile, specs
 
     def native_style(self) -> NativeStyle:
-        """요약 지시는 설정 폴더 프롬프트 파일(없으면 패키지 기본), 출력 상한은 qa_compact 단계 값이다."""
+        """요약 지시는 설정 폴더 프롬프트 파일(없으면 패키지 기본).
+
+        호출의 출력 상한은 qa_main 출력 최대 토큰(생각 토큰 자리 포함), 요약 글의 분량 상한은 qa_compact 출력
+        최대 토큰이다.
+        """
         prompt = (
             self.compact_prompt
             or self.config.read_text("prompts/qa_main.compact.md")
             or package_prompt("qa_main.compact")
         )
-        return NativeStyle(prompt, load_stage(self.config, "qa_compact").max_tokens)
+        return NativeStyle(
+            prompt,
+            load_stage(self.config, "qa_main").max_tokens,
+            load_stage(self.config, "qa_compact").max_tokens,
+        )
 
     def _context_parts(self, deps: Deps, messages: Sequence[BaseMessage], limits: Limits) -> dict[str, int]:
         profile, specs = self._main_parts(deps, limits)
@@ -457,7 +465,7 @@ class QaRunner:
         before = info["tokens"]
         needed = (
             before
-            + round(len(native_instruction(style, instructions)) * (ratio or DEFAULT_RATIO))
+            + round(len(native_instruction(style, instructions, ratio)) * (ratio or DEFAULT_RATIO))
             + style.max_tokens
         )
         native = NativeRequest(
@@ -491,6 +499,7 @@ class QaRunner:
             after,
             compacted.method,
             compacted.reason,
+            compacted.truncated,
             monotonic() - started,
             observed.usage() - used,
         )
@@ -602,6 +611,7 @@ class QaRunner:
                         after=after,
                         status=status,
                         method=record.method,
+                        truncated=record.truncated,
                     )
                 )
                 emit(

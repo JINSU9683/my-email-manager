@@ -764,7 +764,7 @@ def build_graph(
                 copy = source if compaction_source is not None else sending_copy()
                 needed = (
                     measure(config.model, measurement, sum(map(message_chars, copy)), reserve)[0]
-                    + round(len(native_instruction(style)) * (ratio or DEFAULT_RATIO))
+                    + round(len(native_instruction(style, ratio=ratio)) * (ratio or DEFAULT_RATIO))
                     + style.max_tokens
                 )
                 native = NativeRequest(
@@ -816,6 +816,7 @@ def build_graph(
                         after,
                         compacted.method,
                         compacted.reason,
+                        compacted.truncated,
                         monotonic() - started,
                         observed.usage() - used,
                     ),
@@ -845,6 +846,7 @@ def build_graph(
                     after=after,
                     status="done",
                     method=compacted.method,
+                    truncated=compacted.truncated,
                 )
             )
             announce()

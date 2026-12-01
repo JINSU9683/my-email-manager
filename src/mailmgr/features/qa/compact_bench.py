@@ -230,6 +230,7 @@ def _compaction_row(turn: int, record: Compaction) -> dict[str, Any]:
         trigger=record.trigger,
         method=record.method,
         reason=record.reason,
+        truncated=record.truncated,
         before=record.before,
         after=record.after,
         seconds=round(record.seconds, 2),
@@ -261,6 +262,7 @@ def compaction_metrics(
         compacted=bool(compactions),
         methods=dict(methods),
         fallback_reasons=[c["reason"] for c in compactions if c["reason"]],
+        truncated=sum(bool(c.get("truncated")) for c in compactions),
         summary_tokens=sum(c["tokens"]["output"] for c in compactions),
         summary_input_tokens=sum(c["tokens"]["input"] for c in compactions),
         summary_cached_tokens=sum(c["tokens"]["cached_input"] for c in compactions),
@@ -428,6 +430,7 @@ def metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         cached_share=sum(c["tokens"]["cached_input"] for c in compactions) / tokens_in if tokens_in else None,
         fallback_rate=_rate(c["method"] == "text" for c in compactions),
         fallback_reasons=dict(Counter(c["reason"] for c in compactions if c["reason"])),
+        truncated=sum(bool(c.get("truncated")) for c in compactions) if compact_mode else None,
         manual_errors=sum(1 for r in rows if r.get("manual_error")),
     )
 
