@@ -347,9 +347,10 @@ v2 종류 9의 실행 실패는 없었다. v4 최초 실행에서 원격 실패 
 
 ### Task 7: 문서 동기화와 측정
 
-**Files:** `docs/ARCHITECTURE.md`, `docs/CHANGELOG.md`, `overview/index.html`, `docs/design-docs/agent-qa-design.md`(대화 저장·이어 묻기 절이 새 설계를 가리키게), `docs/design-docs/data-model-design.md`(파일 3개), `docs/exec-plans/index.md`, 이 계획(완료 표시)
+**Files:** `docs/ARCHITECTURE.md`, `docs/CHANGELOG.md`, `overview/index.html`, `docs/design-docs/agent-qa-design.md`(대화 저장·이어 묻기 절이 새 설계를 가리키게), `docs/design-docs/data-model-design.md`(파일 3개), `AGENTS.md`(압축 벤치마크 명령), `docs/exec-plans/index.md`, 이 계획(완료 표시)
 
-- [ ] **Step 1:** 문서 갱신(코드 확인 → ARCHITECTURE → overview 순서)
+- [x] **Step 0:** `master`의 파서 변경을 `qa-context`에 병합했다(`8194e19`, 충돌 없음). 병합 직후 `uv run pytest`에서 3,157개가 통과하고 146개를 건너뛰었다.
+- [x] **Step 1:** 문서 갱신(코드 확인 → ARCHITECTURE → overview 순서). 설계 문서의 저장·삭제·동시 실행 설명을 코드와 맞추고, OKF 헤더·내부 링크와 개요서의 로컬 로딩 및 SVG 선택을 확인했다.
 - [ ] **Step 2:** 병합 전 시험: `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, 브라우저 시험, 실제 로컬 LLM 시험 `MAILMGR_TEST_LLM=1`(가능하면)
-- [ ] **Step 3: 측정**: 측정 저장소 `C:\Users\jinsu\mailmgr-eval\v1.2.0`의 **사본**에서 기준선 v1.2.0-bl1130과 같은 문항·설정(이어 묻기 포함)으로 `qa eval`을 돌리고, `qa track --base 기준 --new 새`로 얻음·잃음, 이어 묻기 정답률, 턴당 입력 토큰을 표로 이 계획 끝에 붙인다. 한 턴 문항이 흔들림 밖으로 떨어지면 원인 메모와 함께 멈추고 조정자에게 알린다. 외부 채점이 필요한 문항은 조정자에게 묻고 진행한다.
+- [ ] **Step 3: 측정**: `v1.2.0-bl1130`의 데이터·설정·문항 사본 `C:\Users\jinsu\mailmgr-eval\qa-context-t7`에서 기준선과 같은 조건으로 `qa eval`을 실행한다. `qa track --base 기준 --new 새`로 흔들림 밖 얻음·잃음과 한 턴 정답, 이어 묻기 정답률, 요약·정리 합격, 턴당 입력 토큰을 비교한다. 한 턴 문항이 흔들림 밖으로 떨어지면 원인을 확인하고 조정자에게 묻는다. 요약·정리 문항의 외부 채점은 기준선과 같은 설정으로 실행한다.
 - [ ] **Step 4:** `graphify update .`, 커밋 `docs: 질문 탭 문맥 관리 반영과 측정`
