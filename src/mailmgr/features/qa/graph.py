@@ -1,6 +1,8 @@
 """메인의 제출·한도·검증 경로를 코드로 강제하는 StateGraph."""
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -10,12 +12,27 @@ from threading import Lock
 from time import monotonic
 from typing import Any, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.core.llm.tools import ToolCall, history_message
-from mailmgr.features.qa.compact import compact, message_chars, trim_messages
+from mailmgr.core.llm.gateway import CONTEXT_MARGIN_TOKENS, ContextOverflow
+from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message
+from mailmgr.features.qa.compact import (
+    Compaction,
+    ContextFull,
+    Measurement,
+    NativeRequest,
+    NativeStyle,
+    compact_messages,
+    default_native_style,
+    estimate,
+    measure,
+    message_chars,
+    native_instruction,
+    threshold,
+    trim_messages,
+)
 from mailmgr.features.qa.coverage import (
     COVERAGE_MIN_S,
     MAX_LISTED,
@@ -25,14 +42,32 @@ from mailmgr.features.qa.coverage import (
     previous_submission,
     uncovered_parts,
 )
-from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, kept_markdown, parse_draft
+from mailmgr.features.qa.domain.answer import (
+    Answer,
+    Draft,
+    Unit,
+    answer_units,
+    compose,
+    kept_markdown,
+    parse_draft,
+)
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
-from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
+from mailmgr.features.qa.ports import (
+    DEFAULT_RATIO,
+    AttemptUsage,
+    ContextConfig,
+    Deps,
+    MainContext,
+    QaLlm,
+    TokenUsage,
+    graph_main_request,
+    usage_sink,
+)
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.skills import skill_catalog
+from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, skill_catalog
 from mailmgr.features.qa.tools import (
     MAIN_TOOLS,
     SUBAGENT_TOOLS,
@@ -42,6 +77,14 @@ from mailmgr.features.qa.tools import (
     bounded,
     text_call,
     validate_call,
+)
+from mailmgr.features.qa.transcript import (
+    DEFAULT_FORMAT,
+    FORMAT_KEY,
+    REDACTED,
+    SKILL_KEY,
+    model_messages,
+    prompt_date,
 )
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
@@ -68,8 +111,6 @@ class RunResult:
     main_calls: int
     llm_calls: int
     research_count: int
-    summary: str = ""
-    summary_upto_seq: int = 0
     # 러너가 채운다: 이 실행이 쓴 모델 토큰 누적(실패한 시도 포함).
     tokens: TokenUsage = field(default_factory=TokenUsage)
 
@@ -97,6 +138,7 @@ class _State(TypedDict):
     final: bool
     retry_from: _Verified | None
     verified: _Verified | None
+    submit_id: str | None
     result: RunResult | None
 
 
@@ -115,6 +157,16 @@ def _without_images(message: dict[str, Any]) -> dict[str, Any]:
 
 THINKING_FLUSH_SECONDS = 0.3
 THINKING_FLUSH_CHARS = 400
+tool_call_id: ContextVar[str | None] = ContextVar("qa_tool_call_id", default=None)
+
+
+@contextmanager
+def _tool_scope(call_id: str) -> Iterator[None]:
+    token = tool_call_id.set(call_id)
+    try:
+        yield
+    finally:
+        tool_call_id.reset(token)
 
 
 class _ThinkingStream:
@@ -149,10 +201,16 @@ class ObservedLlm:
         trace: Callable[[dict[str, Any]], None],
         event: Callable[[dict[str, Any]], None] | None = None,
         progress: Callable[[str], None] = lambda _: None,
+        *,
+        observe_context: Callable[[MainContext], None] = lambda _: None,
+        auto_compact_pct: int = 100,
     ) -> None:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
+        self.observe_context = observe_context
+        self.auto_compact_pct = auto_compact_pct
         self.stage_calls: dict[str, int] = {}
+        self._tool_usage: dict[str, TokenUsage] = {}
         self._calls_lock = Lock()
         self._worker_llm: ContextVar[QaLlm | None] = ContextVar("qa_worker_llm", default=None)
 
@@ -165,34 +223,86 @@ class ObservedLlm:
             finally:
                 self._worker_llm.reset(token)
 
-    def input_chars(self, stage: str, *, body_only: bool = False) -> int:
+    def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int:
         llm = self._worker_llm.get() or self.llm
+        if ratio is not None:
+            return llm.input_chars(stage, body_only=body_only, ratio=ratio)
         return llm.input_chars(stage, body_only=True) if body_only else llm.input_chars(stage)
+
+    def context_config(self) -> ContextConfig:
+        config = getattr(self.llm, "context_config", None)
+        return config() if config is not None else ContextConfig("", 0, 0)
 
     def usage(self) -> TokenUsage:
         return (self._worker_llm.get() or self.llm).usage()
 
-    def _model_end(self, stage: str, call: int, status: str) -> None:
-        if self.event is not None:
-            with self._calls_lock:
+    def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
+        return self.llm.main_request_overhead(tools, has_addendum=has_addendum)
+
+    def take_tool_usage(self, call_id: str) -> TokenUsage:
+        with self._calls_lock:
+            return self._tool_usage.pop(call_id, TokenUsage())
+
+    def _model_end(
+        self,
+        stage: str,
+        call: int,
+        status: str,
+        attempts: Sequence[AttemptUsage],
+        main_request: tuple[int, int] | None,
+    ) -> None:
+        context = None
+        cutoff = 0
+        last = (
+            next((a for a in reversed(attempts) if a.tokens.input > 0), None)
+            if main_request is not None
+            else None
+        )
+        if main_request is not None and last is not None and last.context_limit > 0:
+            sent_chars, max_tokens = main_request
+            context = MainContext(last.tokens.input, last.context_limit, sent_chars)
+            cutoff = threshold(context.limit, max_tokens, self.auto_compact_pct)
+        with self._calls_lock:
+            if attempts and (call_id := tool_call_id.get() or batch_call_id.get()) is not None:
+                total = self._tool_usage.get(call_id, TokenUsage())
+                for attempt in attempts:
+                    total += attempt.tokens
+                self._tool_usage[call_id] = total
+            if self.event is not None:
                 self.event(dict(type="model_end", stage=stage, call=call, status=status))
+                if context is not None:
+                    self.event(
+                        dict(
+                            type="context",
+                            tokens=context.tokens,
+                            limit=context.limit,
+                            threshold=cutoff,
+                            estimated=False,
+                        )
+                    )
                 self.event(dict(type="tokens", **self.llm.usage().as_dict()))
+        if context is not None:
+            self.observe_context(context)
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
+        # 메인 모델에 출력 상한을 덮어써 부르면 대화 요약 호출이다(Claude Code 방식 압축).
+        # 메인 호출 수·초안·생각 흐름·문맥 측정에 넣지 않는다.
+        main = stage == "qa_main" and kwargs.get("max_tokens") is None
+        compacting = stage == "qa_compact" or (stage == "qa_main" and not main)
         with self._calls_lock:
             self.calls += 1
             self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
             call = self.calls
-            if stage == "qa_main":
+            if main:
                 self.main_calls += 1
             attempt = self.main_calls
         event = self.event
         thoughts: _ThinkingStream | None = None
         if event is not None:
-            if stage == "qa_compact":
+            if compacting:
                 self.progress("compact")
             event(dict(type="model_start", stage=stage, call=call))
-            if stage == "qa_main":
+            if main:
                 stream = thoughts = _ThinkingStream(
                     lambda text: event(dict(type="thinking_delta", call=call, attempt=attempt, text=text))
                 )
@@ -211,33 +321,60 @@ class ObservedLlm:
                     )
 
                 kwargs["on_delta"] = delta
+        tools = kwargs.get("tools") or ()
         details = dict(
             kind="model",
             stage=stage,
             messages=[_without_images(m.model_dump()) for m in messages],
-            tools=[t.native() for t in kwargs.get("tools") or ()],
+            tools=[t.native() for t in tools],
         )
+        attempts: list[AttemptUsage] = []
+        main_request = None
+        status = "failed"
         try:
-            result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
+            if main:
+                # 실행 중 설정을 바꿔도 끝난 호출의 글자 수와 출력 한도는 호출 전 설정을 따른다.
+                overhead, max_tokens = self.main_request_overhead(
+                    tools,
+                    has_addendum=bool(
+                        messages and isinstance(messages[0], SystemMessage) and messages[0].text
+                    ),
+                )
+                main_request = overhead + sum(map(message_chars, messages)), max_tokens
+            token = usage_sink.set(attempts)
+            try:
+                result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
+            finally:
+                usage_sink.reset(token)
         except Exception:
+            self.trace(dict(**details, status="failed"))
+            raise
+        else:
+            status = result.status
+            self.trace(
+                dict(
+                    **details,
+                    status=status,
+                    response=result.text,
+                    tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
+                )
+            )
+        finally:
             if thoughts is not None:
                 thoughts.flush()
-            self.trace(dict(**details, status="failed"))
-            self._model_end(stage, call, "failed")
-            raise
-        self.trace(
-            dict(
-                **details,
-                status=result.status,
-                response=result.text,
-                tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
-            )
-        )
-        if thoughts is not None:
-            thoughts.flush()
-        self._model_end(stage, call, result.status)
-        if event is not None and stage == "qa_compact":
+            self._model_end(stage, call, status, attempts, main_request)
+        if event is not None and compacting:
             self.progress("prepare")
+        # 메인이 표준 도구 호출과 함께 쓴 글. JSON·CLI 방식의 글은 호출 그 자체이고,
+        # 도구 호출 없는 글은 초안(draft)으로 나가므로 여기서 내지 않는다.
+        if (
+            event is not None
+            and main
+            and result.tool_calls
+            and result.message is not None
+            and (text := result.text.strip())
+        ):
+            event(dict(type="assistant_text", call=call, attempt=attempt, text=text))
         return result
 
 
@@ -297,6 +434,26 @@ def _after_verify(state: Mapping[str, Any]) -> str:
     return "compose" if state.get("verified") is not None else "agent"
 
 
+def main_addendum(deps: Deps, evidence_mode: EvidenceMode, parallel: bool) -> str:
+    identity = deps.read.identity()
+    profile = [f"사용자 이름: {identity.names}", f"내 주소: {identity.addresses}"]
+    if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
+        profile.append(f"내 소속: {affiliation}")
+    if identity.work:
+        profile.append(f"내 주요 업무: {identity.work}")
+    return "\n\n".join(
+        filter(
+            None,
+            (
+                package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else "",
+                package_prompt("qa_main.parallel").strip() if parallel else "",
+                "\n".join(profile),
+                skill_catalog(deps.skills),
+            ),
+        )
+    )
+
+
 def build_graph(
     question: str,
     history: Sequence[Turn] = (),
@@ -308,12 +465,40 @@ def build_graph(
     node_progress: Callable[[str], None] = lambda _: None,
     event: Callable[[dict[str, Any]], None] | None = None,
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
+    observe_context: Callable[[MainContext], None] = lambda _: None,
+    observe_measurement: Callable[[Measurement], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
     parallel: bool = False,
+    transcript: Sequence[BaseMessage] | None = None,
+    ledger_state: dict[str, Any] | None = None,
+    on_messages: Callable[[list[BaseMessage], list[list[int]]], None] = lambda *_: None,
+    last_date: str | None = None,
+    visible_mails: set[int] | None = None,
+    start_number: int = 1,
+    turn_id: int | None = None,
+    measurement: Measurement | None = None,
+    auto_compact: bool = True,
+    auto_compact_pct: int = 100,
+    skill_names: Sequence[str] = (),
+    compaction_source: Callable[[], list[BaseMessage]] | None = None,
+    on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
+    native_compact: NativeStyle | None = None,
 ) -> Any:
-    ledger = Ledger()
+    style = native_compact or default_native_style()
+    for previous in history:
+        citations = previous.get("citations")
+        if isinstance(citations, (list, tuple)):
+            for citation in citations:
+                if isinstance(citation, Mapping) and type(citation.get("number")) is int:
+                    start_number = max(start_number, citation["number"] + 1)
+    ledger = Ledger.load(ledger_state or {}, start_number=start_number)
+    ledger.turn_id = turn_id
+    if ledger_state:
+        if visible_mails is None:
+            visible_mails = {row.mail_id for row in deps.read.rows(sorted(ledger.mail_ids))}
+        ledger.restrict(visible_mails)
     observe_ledger(ledger)
     batch_traces: dict[str, list[dict[str, Any]]] = {}
     trace_lock = Lock()
@@ -325,7 +510,26 @@ def build_graph(
             with trace_lock:
                 batch_traces.setdefault(call_id, []).append(entry)
 
-    observed = ObservedLlm(deps.llm, model_trace if parallel else trace, event, node_progress)
+    measurement_size = 0
+    measurement_model = ""
+    measurement_overhead = 0
+
+    def measured(context: MainContext) -> None:
+        nonlocal measurement
+        measurement = Measurement(
+            context, measurement_size, measurement_model, overhead_chars=measurement_overhead
+        )
+        observe_context(context)
+        observe_measurement(measurement)
+
+    observed = ObservedLlm(
+        deps.llm,
+        model_trace if parallel else trace,
+        event,
+        node_progress,
+        observe_context=measured,
+        auto_compact_pct=auto_compact_pct,
+    )
     emit = event or (lambda _: None)
     scope = partial(observed.worker_scope, deps.subagent_scope) if deps.subagent_scope is not None else None
     deps = replace(deps, llm=observed, subagent_scope=scope)
@@ -337,14 +541,28 @@ def build_graph(
         executor = Executor(deps, ledger, budget, check_cancel)
     search_summaries: dict[int, str | None] = {}
     search_responses: list[list[int]] = []
-    saved_summary, saved_seq = summary, summary_upto_seq
-    addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
-    if parallel:
-        addendum = "\n\n".join(filter(None, (addendum, package_prompt("qa_main.parallel").strip())))
-    # 스킬 목록은 시스템 프롬프트 끝에 붙인다(2026-11-29 사용자 결정).
-    addendum = "\n\n".join(filter(None, (addendum, skill_catalog(deps.skills))))
-    prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
-    base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
+    read_skills = list(skill_names)
+    format_for = getattr(observed.llm, "main_message_format", lambda: DEFAULT_FORMAT)
+    message_format = format_for()
+    prefix = f"turn-{turn_id or len(transcript or ())}-" if transcript else ""
+
+    def append(
+        messages: list[BaseMessage],
+        message: BaseMessage,
+        mails: Sequence[int] = (),
+        *,
+        skill: tuple[str, str] | None = None,
+    ) -> None:
+        metadata = {**message.response_metadata, FORMAT_KEY: message_format}
+        if skill is not None:
+            metadata[SKILL_KEY] = skill
+            read_skills.append(skill[0])
+        message = message.model_copy(update={"response_metadata": metadata})
+        messages.append(message)
+        on_messages([message], [sorted(set(mails))])
+
+    def shown_mails(text: str) -> set[int]:
+        return ledger.evidence_mails(int(n) for n in re.findall(r"\[(\d+)\]", text))
 
     def guard() -> None:
         check_cancel()
@@ -370,6 +588,7 @@ def build_graph(
             for k, v in step.items()
             if type(v) in (int, float) and k not in {"seconds", "started_s", "ended_s"}
         }
+        tokens = observed.take_tool_usage(call.id)
         emit(
             dict(
                 type="tool_end",
@@ -378,28 +597,36 @@ def build_graph(
                 seconds=round(end - start, 3),
                 repeated=bool(step.get("repeated")),
                 summary=summary,
+                **(
+                    {"tokens": tokens.as_dict()}
+                    if call.name in SUBAGENT_TOOLS and tokens != TokenUsage()
+                    else {}
+                ),
             )
         )
 
-    def force_search() -> str | None:
+    def force_search() -> tuple[str, list[int]] | None:
         call = ToolCall("forced-search", "semantic_search", {"query": question[:2000]})
         event = dict(kind="tool", name=call.name, args=call.args, forced=True)
         start, offset = budget.elapsed, len(executor.steps)
         tool_start(call, True)
+        status = "failed"
+        marker = ledger.mark()
         try:
-            text = executor.execute(call, forced=True)
+            with _tool_scope(call.id):
+                text = executor.execute(call, forced=True)
+            guard()
+            status = "done"
         except InterruptedError:
-            tool_end(call, start, offset, "failed")
             raise
         except Exception:
             guard()
-            tool_end(call, start, offset, "failed")
             trace(dict(**event, status="failed"))
             return None
-        guard()
-        tool_end(call, start, offset)
+        finally:
+            tool_end(call, start, offset, status)
         trace(dict(**event, result=text))
-        return text
+        return text, ledger.mails_since(marker, (int(n) for n in re.findall(r"\[(\d+)\]", text)))
 
     def check_coverage(answer: str, not_found: tuple[str, ...], *, after_verify: bool = False) -> list[str]:
         started = budget.elapsed
@@ -427,22 +654,22 @@ def build_graph(
         return missing if sent_back and missing else []
 
     def prepare(state: _State) -> dict[str, Any]:
-        nonlocal saved_summary, saved_seq
         guard()
-        identity = deps.read.identity()
-        now = deps.now()
-        weekday = ("월", "화", "수", "목", "금", "토", "일")[now.weekday()]
-        context = (
-            f"오늘: {now.isoformat()} 요일: {weekday} PC 시간대: {now.tzname()}\n"
-            f"사용자 이름: {identity.names}\n내 주소: {identity.addresses}\n"
+        messages = list(transcript or ())
+        today = deps.now().date().isoformat()
+        previous_date = last_date or next(
+            (date for m in reversed(messages) if (date := prompt_date(m))), None
         )
-        # 내 소속(주소록)과 주요 업무(프로필)는 있을 때만 넣는다(2026-11-29 사용자 결정).
-        if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
-            context += f"내 소속: {affiliation}\n"
-        if identity.work:
-            context += f"내 주요 업무: {identity.work}\n"
+        context = (f"오늘: {today}\n" if today != previous_date else "") + f"새 질문: {question}"
+        if messages or not history:
+            append(messages, HumanMessage(context))
+            return {"messages": messages}
         previous_turns: list[Turn] = []
+        refs: set[int] = set()
         for turn in history:
+            mail_ids = turn.get("mail_ids", ())
+            if isinstance(mail_ids, (list, tuple)):
+                refs.update(mid for mid in mail_ids if type(mid) is int)
             citations = turn.get("citations", ())
             if not isinstance(citations, (list, tuple)):
                 citations = ()
@@ -452,25 +679,31 @@ def build_graph(
                     continue
                 descriptor = dict(citation)
                 mid = descriptor.get("mail_id")
+                if type(mid) is int:
+                    refs.add(mid)
+                cited_mails = descriptor.get("mail_ids", ())
+                if isinstance(cited_mails, (list, tuple)):
+                    refs.update(mid for mid in cited_mails if type(mid) is int)
                 rows = deps.read.rows([mid]) if type(mid) is int else []
                 if rows:
                     descriptor["header"] = row_header(rows[0])
                 descriptors.append(descriptor)
             previous_turns.append({**turn, "citations": descriptors})
-        saved_summary, saved_seq = compact(
-            previous_turns,
-            llm=observed,
-            budget=budget,
-            check_cancel=guard,
-            fixed_chars=base_chars + len(context) + len(question),
-            summary=summary,
-            summary_upto_seq=summary_upto_seq,
-        )
-        previous = history_text(previous_turns, summary=saved_summary, summary_upto_seq=saved_seq)
-        return {"messages": [HumanMessage(context + "이전 대화:\n" + previous + "\n새 질문: " + question)]}
+        blocked = refs - {row.mail_id for row in deps.read.rows(sorted(refs))}
+        previous = history_text(previous_turns, summary=summary, summary_upto_seq=summary_upto_seq)
+        if previous:
+            append(messages, HumanMessage("이전 대화(도구 기록 없음)\n" + previous), sorted(refs))
+            if blocked:
+                messages[-1] = HumanMessage(REDACTED)
+        append(messages, HumanMessage(context))
+        return {"messages": messages}
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
+        nonlocal message_format, measurement, measurement_size, measurement_model
         guard()
+        message_format = format_for()
+        raw = list(state["messages"])
+        profile = main_addendum(deps, evidence_mode, parallel)
         retry_from = state.get("retry_from")
         attempt = observed.main_calls + 1
 
@@ -487,34 +720,197 @@ def build_graph(
             )
 
         specs = (SUBMIT,) if final else executor.specs
-        reserve = prompt_chars + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
-        context = list(state["messages"])
-        for indices in search_responses[:-2]:
-            for index in indices:
-                if short := search_summaries[index]:
-                    context[index] = context[index].model_copy(update={"content": short})
-        available = deps.llm.input_chars("qa_main") - reserve
-        messages = trim_messages(context, available)
-        if sum(message_chars(m) for m in messages) > available:
-            for index, short in search_summaries.items():
-                if short and isinstance(messages[index], HumanMessage):
-                    context[index] = context[index].model_copy(update={"content": short})
-            messages = trim_messages(context, available)
-        if final:
-            messages.append(
-                HumanMessage(
-                    "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
-                    "근거가 없으면 빈 답을 제출하세요."
+        reserve, _ = observed.main_request_overhead(specs, has_addendum=bool(profile))
+        reserve += len(profile)
+        config = observed.context_config()
+        if measurement is not None and measurement.model != config.model:
+            measurement = None
+        cutoff = threshold(config.limit, config.max_tokens, auto_compact_pct)
+        capacity = threshold(config.limit, config.max_tokens, 100)
+        legacy_room = deps.llm.input_chars("qa_main") - reserve if not config.limit else 0
+
+        def sending_copy() -> list[BaseMessage]:
+            messages = list(raw)
+            for indices in search_responses[:-2]:
+                for index in indices:
+                    if short := search_summaries[index]:
+                        messages[index] = messages[index].model_copy(update={"content": short})
+            return messages
+
+        def estimate_now() -> tuple[int, float | None]:
+            size = sum(map(message_chars, sending_copy()))
+            tokens, _, ratio = measure(config.model, measurement, size, reserve)
+            return tokens, ratio
+
+        def announce() -> None:
+            if config.limit:
+                emit(
+                    dict(
+                        type="context",
+                        tokens=estimate_now()[0],
+                        limit=config.limit,
+                        threshold=cutoff,
+                        estimated=True,
+                    )
+                )
+
+        def compress(trigger: str) -> bool:
+            nonlocal measurement
+            before, ratio = estimate_now()
+            emit(dict(type="compact_start", trigger=trigger, before=before, after=None, status="running"))
+            try:
+                source = compaction_source() if compaction_source is not None else raw
+                # A: 직전 메인 호출과 같은 시스템·도구·메시지 사본 끝에 요약 지시 하나(공급사 캐시가 맞는다).
+                copy = source if compaction_source is not None else sending_copy()
+                needed = (
+                    measure(config.model, measurement, sum(map(message_chars, copy)), reserve)[0]
+                    + round(len(native_instruction(style, ratio=ratio)) * (ratio or DEFAULT_RATIO))
+                    + style.max_tokens
+                )
+                native = NativeRequest(
+                    [SystemMessage(profile), *model_messages(copy, message_format)],
+                    specs,
+                    style,
+                    fits=not config.limit or needed <= config.limit - CONTEXT_MARGIN_TOKENS,
+                )
+                started, used = monotonic(), observed.usage()
+                compacted = compact_messages(
+                    source,
+                    llm=observed,
+                    budget=budget,
+                    check_cancel=guard,
+                    today=deps.now().date().isoformat(),
+                    skills=deps.skills,
+                    names=read_skills,
+                    ratio=ratio,
+                    native=native,
+                )
+                summary, replacement = compacted.summary, compacted.messages
+            except InterruptedError:
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
+                raise
+            except Exception:
+                guard()
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="failed"))
+                emit(dict(type="notice", code="compact_failed"))
+                executor.notices.append("compact_failed")
+                return False
+            if observed.main_calls:
+                replacement.append(HumanMessage(f"새 질문: {question}"))
+            if final:
+                replacement.append(limit_message)
+            replacement = [
+                m.model_copy(
+                    update={"response_metadata": {**m.response_metadata, FORMAT_KEY: message_format}}
+                )
+                for m in replacement
+            ]
+            after = estimate(None, sum(map(message_chars, replacement)) + reserve, ratio)
+            try:
+                on_compaction(
+                    Compaction(
+                        trigger,
+                        "",
+                        summary,
+                        before,
+                        after,
+                        compacted.method,
+                        compacted.reason,
+                        compacted.truncated,
+                        monotonic() - started,
+                        observed.usage() - used,
+                    ),
+                    replacement,
+                )
+            except InterruptedError:
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
+                raise
+            except Exception:
+                emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="failed"))
+                raise
+            if measurement is not None:
+                measurement = replace(measurement, valid=False)
+            raw[:] = replacement
+            executor.keep_read_skills(
+                m.response_metadata[SKILL_MESSAGE_KEY]
+                for m in replacement
+                if SKILL_MESSAGE_KEY in m.response_metadata and m.text.startswith(SKILL_BANNER)
+            )
+            search_summaries.clear()
+            search_responses.clear()
+            emit(
+                dict(
+                    type="compact_end",
+                    trigger=trigger,
+                    before=before,
+                    after=after,
+                    status="done",
+                    method=compacted.method,
+                    truncated=compacted.truncated,
                 )
             )
-        if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
+            announce()
+            return True
+
+        def send(safety_room: int | None = None) -> Any:
+            nonlocal measurement_size, measurement_model, measurement_overhead
+            guard()
+            messages = sending_copy()
+            size = sum(map(message_chars, messages))
+            tokens, _, ratio = measure(config.model, measurement, size, reserve)
+            if config.limit:
+                available = size + int((capacity - tokens) / (ratio or DEFAULT_RATIO))
+            else:
+                available = legacy_room
+            if safety_room is not None:
+                available = min(available, safety_room)
+            if sum(map(message_chars, messages)) > available:
+                messages = trim_messages(messages, available)
+            if sum(map(message_chars, messages)) > available:
+                for index, short in search_summaries.items():
+                    if short and isinstance(messages[index], HumanMessage):
+                        messages[index] = messages[index].model_copy(update={"content": short})
+            if sum(map(message_chars, messages)) > available:
+                raise ContextFull("context_full")
+            measurement_size = sum(map(message_chars, messages))
+            measurement_model = config.model
+            measurement_overhead = reserve
+            sent = [SystemMessage(profile), *model_messages(messages, message_format)]
+            token = graph_main_request.set(bool(config.limit))
+            try:
+                return deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
+            finally:
+                graph_main_request.reset(token)
+
+        limit_message = HumanMessage(
+            "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
+            "근거가 없으면 빈 답을 제출하세요."
+        )
+        if final:
+            append(raw, limit_message)
+        announce()
+        if auto_compact and config.limit:
+            for _ in range(5):
+                if estimate_now()[0] < cutoff or not compress("auto"):
+                    break
+        try:
+            try:
+                result = send()
+            except ContextOverflow as exc:
+                compacted = auto_compact and compress("overflow")
+                if not compacted and exc.retry_chars is None:
+                    raise ContextFull("context_full") from None
+                try:
+                    result = send(None if compacted else exc.retry_chars)
+                except ContextOverflow:
+                    raise ContextFull("context_full") from None
+        except ContextFull:
+            if config.limit:
+                raise
             if retry_from is not None:
                 return {"verified": retry_from}
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
-        try:
-            sent = [SystemMessage(addendum), *messages] if addendum else messages
-            result = deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
         except InterruptedError:
             raise
         except Exception as exc:
@@ -524,14 +920,34 @@ def build_graph(
             if isinstance(exc, TimeoutError):
                 guard()
                 if budget.time_left() <= 0 and not final:
-                    return {"final": final, "pending": (), "messages": messages}
+                    return {"final": final, "pending": (), "messages": raw}
             raise
-        guard()
         pending = result.tool_calls if result.status == "done" else ()
         if result.status == "done" and not pending:
             # 로컬 모델이 도구 호출을 글로 쓴 경우: 인자 검사를 통과하는 한 개만 호출로 받는다.
             written = text_call(result.text, (s.name for s in specs))
             pending = (written,) if written else ()
+        pending = tuple(
+            replace(call, id=f"{prefix}main-{budget.calls}-{i}") for i, call in enumerate(pending[:3])
+        )
+        if pending:
+            ai = history_message(result.message if result.tool_calls else None, pending)
+            if not result.tool_calls and result.text:
+                ai = ai.model_copy(update={"content": result.text})
+            append(raw, ai)
+        elif isinstance(result.message, AIMessage):
+            append(raw, history_message(result.message, ()))
+        elif result.text:
+            append(raw, AIMessage(result.text))
+        guard()
+
+        def feedback(text: str, mails: Sequence[int] = ()) -> None:
+            for call in pending:
+                append(
+                    raw, ToolMessage("호출을 받아들이지 않았습니다.", tool_call_id=call.id, name=call.name)
+                )
+            append(raw, HumanMessage(text), mails)
+
         names = [c.name for c in pending]
         if len(names) > 1 and names.count("submit_answer") == 1 and set(names) == {"plan", "submit_answer"}:
             # 규칙 3의 예외(후보 9b): 같은 응답의 plan을 먼저 실행해 목록을 고친 뒤 제출로 받는다.
@@ -543,6 +959,7 @@ def build_graph(
                     text = executor.execute(call)
                     tool_end(call, start, offset)
                     trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+                    append(raw, ToolMessage(text, tool_call_id=call.id, name=call.name))
             pending = tuple(c for c in pending if c.name == "submit_answer")
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
         accepted: Draft | None = None
@@ -552,14 +969,8 @@ def build_graph(
                 draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
                 if draft.unsourced and not state["rejected"] and not final and retry_from is None:
                     draft_event(pending[0].args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
-                    return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(correction(draft.unsourced, sorted(ledger.numbers))),
-                        ],
-                        "pending": (),
-                        "rejected": True,
-                    }
+                    feedback(correction(draft.unsourced, sorted(ledger.numbers)))
+                    return {"messages": raw, "pending": (), "rejected": True}
                 accepted = draft
             except (ValueError, TypeError):
                 pass
@@ -571,28 +982,29 @@ def build_graph(
                 retry_from is None
                 and not forced_search_attempted
                 and can_send_back(final)
+                and not any(ledger.inherited_numbers.intersection(unit.evidence) for unit in accepted.units)
                 and not any(
                     step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") and not step.get("invalid")
                     for step in executor.steps
                 )
             ):
                 forced_search_attempted = True
-                evidence = force_search()
-                if evidence is not None:
+                forced = force_search()
+                if forced is not None:
+                    evidence, mails = forced
                     draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
+                    feedback(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}", mails)
                     if evidence_mode == "direct":
-                        search_responses.append([len(messages)])
-                        search_summaries[len(messages)] = (
+                        index = len(raw) - 1
+                        search_responses.append([index])
+                        search_summaries[index] = (
                             f"{FORCED_SEARCH_NOTICE}\n{DATA_BANNER}\n{executor.search_summary}\n{previous}"
                             if executor.search_summary is not None
                             else None
                         )
                     return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}"),
-                        ],
+                        "messages": raw,
                         "pending": (),
                         "forced_search_attempted": True,
                     }
@@ -606,11 +1018,9 @@ def build_graph(
                 )
                 if unfinished:
                     draft_event(args["answer"], "plan", missing=[text for _, text in unfinished])
+                    feedback(plan_correction(unfinished, args["answer"], not_found))
                     return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(plan_correction(unfinished, args["answer"], not_found)),
-                        ],
+                        "messages": raw,
                         "pending": (),
                         "plan_checked": True,
                         "forced_search_attempted": forced_search_attempted,
@@ -620,11 +1030,9 @@ def build_graph(
                 missing = check_coverage(args["answer"], not_found)
                 if missing:
                     draft_event(args["answer"], "coverage", missing=list(missing))
+                    feedback(coverage_correction(missing, args["answer"], not_found))
                     return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(coverage_correction(missing, args["answer"], not_found)),
-                        ],
+                        "messages": raw,
                         "pending": (),
                         "checked": True,
                         "plan_checked": plan_checked,
@@ -636,8 +1044,9 @@ def build_graph(
                 "draft": accepted,
                 "draft_text": args["answer"],
                 "not_found": not_found,
-                "messages": messages,
+                "messages": raw,
                 "pending": (),
+                "submit_id": pending[0].id,
                 "final": final,
                 "checked": True,
                 "plan_checked": plan_checked,
@@ -645,29 +1054,23 @@ def build_graph(
             }
         if final:
             draft_event(result.text, "final")
-            return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
+            if pending:
+                feedback("답변을 제출하지 못했습니다.")
+            return {
+                "final": True,
+                "pending": (),
+                "messages": raw,
+                "draft": parse_draft("", known=ledger.numbers),
+            }
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
-            if retry_from is not None:
-                return {"verified": retry_from}
-            return {
-                "messages": [
-                    *messages,
-                    HumanMessage(
-                        "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
-                        "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
-                        "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
-                    ),
-                ],
-                "pending": (),
-            }
-        # 앞에서부터 3개만 실행한다(Gemini는 첫 호출에 생각 서명을 둔다).
-        pending = tuple(pending[:3])
-        # 모델이 중복 ID를 보내도 메시지 쌍이 일치하게 로컬 ID를 부여한다.
-        pending = tuple(replace(c, id=f"main-{budget.calls}-{i}") for i, c in enumerate(pending))
-        # 표준 호출이면 모델이 돌려준 응답을 복사해 넣는다. 글로 쓴 호출(text_call)만 새로 만든다.
-        ai = history_message(result.message if result.tool_calls else None, pending)
-        return {"messages": [*messages, ai], "pending": pending}
+            feedback(
+                "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
+                "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
+                "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
+            )
+            return {"messages": raw, "pending": (), **({"verified": retry_from} if retry_from else {})}
+        return {"messages": raw, "pending": pending}
 
     def agent(state: _State) -> dict[str, Any]:
         guard()
@@ -682,7 +1085,12 @@ def build_graph(
         pending = state["pending"]
         group: list[int] = []
 
-        def append_result(call: ToolCall, text: str, search_summary: str | None) -> None:
+        def append_result(
+            call: ToolCall,
+            text: str,
+            search_summary: str | None,
+            mails: Sequence[int] = (),
+        ) -> None:
             trace(dict(kind="tool", name=call.name, args=call.args, result=text))
             if evidence_mode == "direct" and call.name == "semantic_search":
                 index = len(messages)
@@ -691,7 +1099,18 @@ def build_graph(
                     group.append(index)
                 else:
                     search_responses.append([index])
-            messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
+            skill = (
+                next((s for s in deps.skills if s.name == call.args.get("name")), None)
+                if call.name == "read_skill"
+                else None
+            )
+            read_skill = (skill.name, hashlib.sha256(skill.body.encode()).hexdigest()) if skill else None
+            append(
+                messages,
+                ToolMessage(text, tool_call_id=call.id, name=call.name),
+                sorted(shown_mails(text).union(mails)),
+                skill=read_skill,
+            )
 
         if executor.parallel and sum(call.name in SUBAGENT_TOOLS for call in pending) >= 2:
             guard()
@@ -710,7 +1129,7 @@ def build_graph(
                 for entry in batch_traces.pop(call.id, ()):
                     trace(entry)
                 emit_tool_end(call, outcome.started, outcome.ended, step, outcome.status)
-                append_result(call, outcome.text, outcome.search_summary)
+                append_result(call, outcome.text, outcome.search_summary, outcome.mail_ids)
             if group:
                 search_responses.append(group)
             return {"messages": messages, "pending": ()}
@@ -718,6 +1137,7 @@ def build_graph(
         for call in pending:
             guard()
             start, offset = budget.elapsed, len(executor.steps)
+            marker = ledger.mark()
             search_summary = None
             tool_start(call)
             status = "failed"
@@ -726,7 +1146,8 @@ def build_graph(
                     text = bounded("실행 시간 한도에 도달했습니다")
                 else:
                     try:
-                        text = executor.execute(call)
+                        with _tool_scope(call.id):
+                            text = executor.execute(call)
                         search_summary = executor.search_summary
                     except TimeoutError:
                         guard()
@@ -736,7 +1157,7 @@ def build_graph(
                 status = "done"
             finally:
                 tool_end(call, start, offset, status)
-            append_result(call, text, search_summary)
+            append_result(call, text, search_summary, ledger.mails_since(marker))
         if group:
             search_responses.append(group)
         return {"messages": messages, "pending": ()}
@@ -790,9 +1211,23 @@ def build_graph(
                 )
             )
             correction = _evidence_correction(unsupported, missing, answer, current.not_found)
+            messages = list(state["messages"])
+            if submit_id := state["submit_id"]:
+                append(
+                    messages,
+                    ToolMessage(
+                        "근거 확인 뒤 다시 제출해야 합니다.", tool_call_id=submit_id, name="submit_answer"
+                    ),
+                )
+            append(
+                messages,
+                HumanMessage(correction),
+                sorted(ledger.evidence_mails(n for u in draft.units for n in u.evidence)),
+            )
             return {
                 "draft": None,
-                "messages": [*state["messages"], HumanMessage(correction)],
+                "messages": messages,
+                "submit_id": None,
                 "retry_from": current,
             }
         return {"verified": first if first is not None and len(kept) < len(first.keep) else current}
@@ -811,6 +1246,25 @@ def build_graph(
             not_found=verified.not_found,
             notices=tuple(dict.fromkeys(executor.notices)),
         )
+        messages = list(state["messages"])
+        lines = ["답변을 제출했습니다. 사용자에게 보인 답변:"]
+        if answer.removed_count:
+            for unit in answer_units(draft, kept):
+                markers = (
+                    "".join(f"[{n}]" for n in unit["citations"]) if unit["verified"] else "(근거 확인 안 됨)"
+                )
+                lines.append(f"{unit['text']} {markers}")
+            lines.append(f"뺀 문장 {answer.removed_count}개")
+        elif answer.answer_md:
+            lines.append(kept_markdown(draft, kept))
+        if answer.not_found:
+            lines.append("확인하지 못한 것: " + ", ".join(answer.not_found))
+        text = "\n".join(lines)
+        if submit_id := state["submit_id"]:
+            done_message: BaseMessage = ToolMessage(text, tool_call_id=submit_id, name="submit_answer")
+            append(messages, done_message, answer.mail_ids)
+        elif draft.units or draft.unsourced:
+            append(messages, HumanMessage(text), answer.mail_ids)
         removed = [
             dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
             for i, u in enumerate(draft.units)
@@ -832,6 +1286,7 @@ def build_graph(
             stage_calls=dict(observed.stage_calls),
         )
         return {
+            "messages": messages,
             "result": RunResult(
                 answer,
                 ledger,
@@ -839,9 +1294,7 @@ def build_graph(
                 budget.calls,
                 observed.calls,
                 ledger.research_used,
-                saved_summary,
-                saved_seq,
-            )
+            ),
         }
 
     graph = StateGraph(_State)
@@ -875,10 +1328,26 @@ def run(
     trace: Callable[[dict[str, Any]], None] = lambda _: None,
     event: Callable[[dict[str, Any]], None] | None = None,
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
+    observe_context: Callable[[MainContext], None] = lambda _: None,
+    observe_measurement: Callable[[Measurement], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
     parallel: bool = False,
+    transcript: Sequence[BaseMessage] | None = None,
+    ledger_state: dict[str, Any] | None = None,
+    on_messages: Callable[[list[BaseMessage], list[list[int]]], None] = lambda *_: None,
+    last_date: str | None = None,
+    visible_mails: set[int] | None = None,
+    start_number: int = 1,
+    turn_id: int | None = None,
+    measurement: Measurement | None = None,
+    auto_compact: bool = True,
+    auto_compact_pct: int = 100,
+    skill_names: Sequence[str] = (),
+    compaction_source: Callable[[], list[BaseMessage]] | None = None,
+    on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
+    native_compact: NativeStyle | None = None,
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -893,10 +1362,26 @@ def run(
         node_progress=progress,
         event=event,
         observe_ledger=observe_ledger,
+        observe_context=observe_context,
+        observe_measurement=observe_measurement,
         summary=summary,
         summary_upto_seq=summary_upto_seq,
         evidence_mode=evidence_mode,
         parallel=parallel,
+        transcript=transcript,
+        ledger_state=ledger_state,
+        on_messages=on_messages,
+        last_date=last_date,
+        visible_mails=visible_mails,
+        start_number=start_number,
+        turn_id=turn_id,
+        measurement=measurement,
+        auto_compact=auto_compact,
+        auto_compact_pct=auto_compact_pct,
+        skill_names=skill_names,
+        compaction_source=compaction_source,
+        on_compaction=on_compaction,
+        native_compact=native_compact,
     )
     initial: _State = dict(
         messages=[],
@@ -911,6 +1396,7 @@ def run(
         final=False,
         retry_from=None,
         verified=None,
+        submit_id=None,
         result=None,
     )
     result = None

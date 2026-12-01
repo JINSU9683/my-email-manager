@@ -376,6 +376,7 @@ def poll(predicate, timeout=5):
 @pytest.mark.parametrize("kind", [EndpointKind.CODEX_EXEC, EndpointKind.CLAUDE_CLI])
 def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path, kind):
     from features.qa.fakes import BODY
+    from mailmgr.features.qa.settings import Limits, save_limits
 
     def explore():
         return [
@@ -407,6 +408,10 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
             *submit(),
             *explore(),
             *submit(),
+            # 압축은 메인 모델 요약(A)을 먼저 쓴다.
+            # 두 번 모두 도구 호출로 답하면 글 방식(qa_compact)으로 넘어간다.
+            {"calls": [called("list_unreplied")]},
+            {"calls": [called("list_unreplied")]},
             "이전 합성 대화 요약",
             *explore(),
             *submit(),
@@ -427,14 +432,21 @@ def test_all_qa_stages_use_fake_clis_with_image_and_followup(fake_cli, tmp_path,
         assert turn["status"] == "done" and turn["citations"][0]["mail_id"] == 1
         assert "납품일과 도면을 확인해 주세요" in records(root)[10]["stdin"]
 
-        # 대화 요약은 오래된 완료 턴이 입력 한도를 넘길 때만 호출한다.
+        # 입력 토큰이 설정한 한계에 닿으면 첫 메인 호출 전에 요약한다.
         old_turns = [
             dict(status="done", seq=1, question="예전 질문", answer_md="예전 답변 " * 2500),
             dict(status="done", seq=2, question="최근 질문", answer_md="최근 답변"),
         ]
+        save_limits(runner.config, Limits(auto_compact_pct=50))
         compacted = runner.run_once("납품일?", old_turns)
-        assert compacted.summary == "이전 합성 대화 요약" and compacted.answer.citations[0].mail_id == 1
+        assert compacted.answer.citations[0].mail_id == 1
         calls = records(root)
+        stages = [c["args"][c["args"].index("--model") + 1] for c in calls]
+        index = stages.index("qa_compact")
+        assert stages[index - 2 : index + 2] == ["qa_main", "qa_main", "qa_compact", "qa_main"]
+        assert "[대화 압축 요청]" in calls[index - 2]["stdin"] and "예전 질문" in calls[index - 2]["stdin"]
+        assert "예전 질문" in calls[index]["stdin"] and "최근 질문" in calls[index]["stdin"]
+        assert "이전 합성 대화 요약" in calls[index + 1]["stdin"]
         assert {c["args"][c["args"].index("--model") + 1] for c in calls} == {*QA_STAGES, "qa_image"}
         assert len(calls[4]["image_files"]) == 1 and not Path(calls[4]["image_files"][0]).exists()
     finally:

@@ -115,6 +115,9 @@ class QaDocument(ConfigModel):
     time_limit_s: int = Field(default=300, ge=20, le=600)
     evidence_mode: Literal["grader", "direct"] = "grader"
     parallel_subagents: Literal["auto", "off"] = "off"
+    auto_compact: bool = True
+    auto_compact_pct: int = Field(default=100, ge=1, le=100)
+    max_concurrent: int = Field(default=3, ge=1, le=8)
 
 
 class Capture(ConfigModel):

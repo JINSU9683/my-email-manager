@@ -22,17 +22,9 @@ from mailmgr.core.store import Store
 from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.runner import Busy, QaRunner
-from mailmgr.features.qa.settings import Limits, load_limits, save_limits
+from mailmgr.features.qa.schema import CHAT_DB_FILE
+from mailmgr.features.qa.settings import AGENT_STAGES, Limits, load_limits, save_limits
 
-AGENT_STAGES = (
-    "qa_main",
-    "qa_semantic_search",
-    "qa_explore",
-    "qa_verify",
-    "qa_inquiry",
-    "qa_compact",
-    "qa_coverage",
-)
 Id = Annotated[int, Path(ge=1)]
 
 
@@ -57,6 +49,11 @@ class TitleIn(BaseModel):
     @classmethod
     def trim(cls, value: Any) -> Any:
         return value.strip() if isinstance(value, str) else value
+
+
+class CompactIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    instructions: str = Field(default="", max_length=500)
 
 
 class StagesIn(BaseModel):
@@ -113,6 +110,10 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     router = APIRouter(prefix="/api/qa")
     connections, connection_lock = 0, Lock()
 
+    def chat_store() -> Store:
+        mail = get_store()
+        return Store(mail.data_dir, db_file=CHAT_DB_FILE, config=mail.config)
+
     def read_turn(tid: int) -> dict[str, Any]:
         turn = get_runner().status(tid)
         if turn is None:
@@ -123,50 +124,63 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
     @router.get("/conversations")
     def conversations() -> dict[str, Any]:
-        with closing(get_store().reader()) as conn:
+        with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             return {"items": persistence.list_conversations(conn)}
 
     @router.get("/conversations/{conversation_id}")
     def conversation(conversation_id: Id) -> dict[str, Any]:
         store = get_store()
-        with closing(store.reader()) as conn:
+        with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             value = persistence.get_conversation(conn, conversation_id)
             if value is None:
                 raise _missing()
-            value["turns"] = [_describe_turn(store, conn, turn) for turn in value["turns"]]
+        with closing(store.reader()) as mail:
+            value["turns"] = [_describe_turn(store, mail, turn) for turn in value["turns"]]
         return value
 
     @router.patch("/conversations/{conversation_id}")
     def rename(conversation_id: Id, value: TitleIn) -> dict[str, str]:
-        store = get_store()
-        own = Store(store.data_dir, config=store.config)
-        try:
-            with own.batch() as conn:
-                if not persistence.rename_conversation(conn, conversation_id, value.title):
-                    raise _missing()
-        finally:
-            own.close()
+        with closing(chat_store()) as chat, chat.batch() as conn:
+            if not persistence.rename_conversation(conn, conversation_id, value.title):
+                raise _missing()
         return {"status": "ok"}
+
+    @router.get("/conversations/{conversation_id}/context")
+    def conversation_context(conversation_id: Id) -> dict[str, Any]:
+        try:
+            return get_runner().context(conversation_id)
+        except KeyError:
+            raise _missing() from None
+
+    @router.post("/conversations/{conversation_id}/compact", status_code=202)
+    def compact_conversation(conversation_id: Id, value: CompactIn | None = None) -> dict[str, str]:
+        try:
+            get_runner().start_compaction(conversation_id, value.instructions if value else "")
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from None
+        except KeyError:
+            raise _missing() from None
+        except ValueError as exc:
+            if str(exc) != "too_small":
+                raise
+            raise HTTPException(400, "too_small") from None
+        return {"events": f"/api/qa/conversations/{conversation_id}/compact/events"}
 
     @router.delete("/conversations/{conversation_id}")
     def delete(conversation_id: Id) -> dict[str, str]:
         runner, store = get_runner(), get_store()
         # 시작·재시도와 중지→삭제가 겹치지 않게 한다.
-        with runner.lock:
-            with closing(store.reader()) as conn:
+        with runner.lock, closing(chat_store()) as chat:
+            with closing(chat.reader()) as conn:
                 value = persistence.get_conversation(conn, conversation_id)
             if value is None:
                 raise _missing()
             for turn in value["turns"]:
                 if turn["status"] == "running":
                     runner.stop(turn["id"])
-            # 제어 Store의 쓰기 연결은 루프 소유이므로 이 요청 스레드의 연결을 연다.
-            own = Store(store.data_dir, config=store.config)
-            try:
-                with own.batch() as conn:
-                    ids = persistence.delete_conversation(conn, conversation_id)
-            finally:
-                own.close()
+            runner.discard_compaction(conversation_id)
+            with chat.batch() as conn:
+                ids = persistence.delete_conversation(conn, conversation_id)
             trace.remove(store.data_dir, ids)
         return {"status": "ok"}
 
@@ -190,9 +204,28 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     def events(
         turn_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
     ) -> StreamingResponse:
-        nonlocal connections
         runner = get_runner()
-        if runner.status(turn_id) is None:
+        return event_stream(lambda: runner.status(turn_id), request, after)
+
+    @router.get("/conversations/{conversation_id}/compact/events")
+    def compaction_events(
+        conversation_id: Id, request: Request, after: Annotated[int | None, Query(ge=0)] = None
+    ) -> StreamingResponse:
+        runner = get_runner()
+        return event_stream(lambda: runner.compaction_status(conversation_id), request, after)
+
+    @router.post("/conversations/{conversation_id}/compact/stop")
+    def stop_compaction(conversation_id: Id) -> dict[str, bool]:
+        runner = get_runner()
+        if runner.compaction_status(conversation_id) is None:
+            raise _missing()
+        return {"stopped": runner.stop_compaction(conversation_id)}
+
+    def event_stream(
+        status: Callable[[], dict[str, Any] | None], request: Request, after: int | None
+    ) -> StreamingResponse:
+        nonlocal connections
+        if status() is None:
             raise _missing()
         if after is None:
             try:
@@ -220,7 +253,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             cursor, heartbeat = after, monotonic()
             try:
                 while not await request.is_disconnected():
-                    turn = runner.status(turn_id)
+                    turn = status()
                     if turn is None:
                         return
                     for value in turn["events"]:
@@ -272,7 +305,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     @router.get("/turns/{turn_id}/trace")
     def turn_trace(turn_id: Id) -> dict[str, Any]:
         store = get_store()
-        with closing(store.reader()) as conn:
+        with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             if persistence.get_turn(conn, turn_id) is None:
                 raise _missing()
         lines = trace.read(store.data_dir, turn_id)
@@ -293,10 +326,14 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     def limits(value: QaDocument) -> dict[str, Any]:
         save_limits(
             get_store().config,
-            Limits(value.max_calls, value.time_limit_s, value.evidence_mode, value.parallel_subagents),
+            Limits(**value.model_dump()),
             preserve_mode="evidence_mode" not in value.model_fields_set,
             preserve_parallel="parallel_subagents" not in value.model_fields_set,
+            preserve_auto_compact="auto_compact" not in value.model_fields_set,
+            preserve_auto_compact_pct="auto_compact_pct" not in value.model_fields_set,
+            preserve_max_concurrent="max_concurrent" not in value.model_fields_set,
         )
+        get_runner().dispatch_waiting()
         return settings()
 
     @router.put("/settings/stages")
@@ -316,6 +353,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
         # 한 번의 원자적 설정 저장으로 일곱 단계만 바꾼다. 프롬프트·한도는 보존한다.
         config.update_yaml("settings.yaml", update)
+        get_runner().dispatch_waiting()
         return {"items": [asdict(load_stage(config, name)) for name in AGENT_STAGES]}
 
     return router

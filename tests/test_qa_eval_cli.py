@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from features.qa.fakes import BODY, setup, tool
 from mailmgr.app import cli
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.app.qa_eval_api import make_router
 from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa.ports import TokenUsage
@@ -230,7 +231,7 @@ def test_endpoints_share_queue_and_keep_followups_on_one_endpoint(
     ],
 )
 def test_endpoints_repeat_runs_each_question_once_with_real_runner(
-    repeat_cli, eval_endpoints, tmp_path, eval_store, monkeypatch, selection, expected_tokens
+    mail_db, repeat_cli, eval_endpoints, tmp_path, eval_store, monkeypatch, selection, expected_tokens
 ):
     from mailmgr.core.llm.config import load_stage
     from mailmgr.features.qa import evaluation
@@ -264,7 +265,7 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
         )
 
     monkeypatch.setattr(runner, "deps_factory", deps)
-    with eval_store.batch() as conn:
+    with mail_db.batch() as conn:
         conn.execute("CREATE TABLE eval_test_write(endpoint TEXT NOT NULL)")
     invoke("--endpoints", selection, "--repeat", 2, "--report", tmp_path / "R.jsonl")
     assert sorted(calls) == sorted(question_ids * 2)
@@ -277,10 +278,11 @@ def test_endpoints_repeat_runs_each_question_once_with_real_runner(
         assert (
             sorted((row["endpoint"], row["turns"][0]["tokens"]["input"]) for row in rows) == expected_tokens
         )
-    assert eval_store.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 4 * len(
+    assert mail_db.writer.execute("SELECT count(*) FROM eval_test_write").fetchone()[0] == 4 * len(
         question_ids
     )
-    assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+    with closing(open_chat_store(eval_store.data_dir, eval_store.config.config_dir)) as chat:
+        assert chat.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("selection", ["first,second", "first:2"])
@@ -516,7 +518,9 @@ def test_rejudge_prints_same_type_metrics_for_old_reports(repeat_cli, tmp_path, 
     assert "판정 정확 평균 1.00/1문항 (최소 1, 최대 1) · 모름 정확 평균 1.00/1문항" in output
 
 
-def test_repeat_resume_skips_finished_runs_and_continues_partial_run(repeat_cli, eval_store, tmp_path):
+def test_repeat_resume_skips_finished_runs_and_continues_partial_run(
+    mail_db, repeat_cli, eval_store, tmp_path
+):
     from mailmgr.features.qa import evaluation
 
     invoke, calls, runner = repeat_cli
@@ -524,7 +528,7 @@ def test_repeat_resume_skips_finished_runs_and_continues_partial_run(repeat_cli,
         "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
         " VALUES ('q2','둘째 합성 질문','[]','unresolved','user')"
     )
-    questions = evaluation.load_questions(eval_store.writer)
+    questions = evaluation.load_questions(mail_db.writer, eval_conn=eval_store.writer)
     evaluation.evaluate(questions, runner.run_once, report=tmp_path / "R.r1.jsonl")
     evaluation.evaluate(questions[:1], runner.run_once, report=tmp_path / "R.r2.jsonl")
     calls.clear()
@@ -658,8 +662,14 @@ def test_repeat_rejects_non_positive_count(eval_store, repeat):
 
 
 @pytest.fixture
-def eval_store(tmp_path):
-    store = open_store(tmp_path / "data", tmp_path / "config")
+def mail_db(tmp_path):
+    with closing(open_store(tmp_path / "data", tmp_path / "config")) as store:
+        yield store
+
+
+@pytest.fixture
+def eval_store(mail_db):
+    store = open_eval_store(mail_db.data_dir, mail_db.config.config_dir)
     with store.batch() as conn:
         conn.execute(
             "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
@@ -723,7 +733,8 @@ def test_cli_writes_report_and_prints_summary(eval_store, monkeypatch, capsys, t
     assert reported["turns"][0]["outcome"] == "unknown"
     assert reported["turns"][0]["tokens"] == {"input": 1234, "cached_input": 1000, "output": 56}
     assert persistence.get_eval(eval_store.writer)["questions"] == 1
-    assert eval_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+    with closing(open_chat_store(eval_store.data_dir, eval_store.config.config_dir)) as chat:
+        assert chat.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
 
 
 def test_cli_passes_judge_and_prints_judged_accuracy(eval_store, monkeypatch, capsys):
@@ -796,7 +807,7 @@ def test_cli_passes_judge_and_prints_judged_accuracy(eval_store, monkeypatch, ca
     assert saved["judged_accuracy"] == 0.5 and saved["judge_failed"] == 2
 
 
-def test_eval_api_passes_judge(eval_store, monkeypatch):
+def test_eval_api_passes_judge(mail_db, eval_store, monkeypatch):
     from mailmgr.features.qa import evaluation
 
     runner = QaRunner(eval_store.data_dir, lambda _: setup(), config=eval_store.config)
@@ -811,7 +822,7 @@ def test_eval_api_passes_judge(eval_store, monkeypatch):
 
     monkeypatch.setattr(evaluation, "evaluate", fake_evaluate)
     app = FastAPI()
-    app.include_router(make_router(lambda: eval_store, lambda: runner, lambda: judge))
+    app.include_router(make_router(lambda: mail_db, lambda: runner, lambda: judge))
     try:
         with TestClient(app) as client:
             assert client.post("/api/qa/eval", json={}).status_code == 200
@@ -836,12 +847,14 @@ def test_cli_invalid_resume_is_safe(eval_store, capsys):
     assert "Traceback" not in capsys.readouterr().err
 
 
-def test_summary_cli_rejudge_requires_qa_file_and_prints_summary(eval_store, tmp_path, monkeypatch, capsys):
+def test_summary_cli_rejudge_requires_qa_file_and_prints_summary(
+    mail_db, eval_store, tmp_path, monkeypatch, capsys
+):
     from features.qa.conftest import add_mail
     from mailmgr.app import qa
     from mailmgr.features.qa import evaluation, summary_scoring
 
-    with eval_store.batch() as conn:
+    with mail_db.batch() as conn:
         add_mail(conn, 10)
         conn.execute("UPDATE mail SET internet_message_id='<m@x>' WHERE id=10")
     evidence = [dict(message_id="m1", location="body")]
@@ -929,14 +942,14 @@ def test_summary_cli_rejudge_requires_qa_file_and_prints_summary(eval_store, tmp
 
 
 @pytest.mark.timing
-def test_eval_api_start_progress_stop(eval_store):
+def test_eval_api_start_progress_stop(mail_db, eval_store):
     entered, release = threading.Event(), threading.Event()
     deps = setup(
         tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
     )
     runner = QaRunner(eval_store.data_dir, lambda _: deps, config=eval_store.config)
     app = FastAPI()
-    app.include_router(make_router(lambda: eval_store, lambda: runner))
+    app.include_router(make_router(lambda: mail_db, lambda: runner))
     try:
         with TestClient(app) as client:
             assert client.get("/api/qa/eval").json()["status"] == "idle"
@@ -963,7 +976,7 @@ def test_eval_api_start_progress_stop(eval_store):
         runner.close()
 
 
-def test_eval_api_completes_and_restores_last_result(eval_store):
+def test_eval_api_completes_and_restores_last_result(mail_db, eval_store):
     unknown = tool("submit_answer", answer="", not_found=[])
     runner = QaRunner(
         eval_store.data_dir,
@@ -973,7 +986,7 @@ def test_eval_api_completes_and_restores_last_result(eval_store):
 
     def client_for_router():
         app = FastAPI()
-        app.include_router(make_router(lambda: eval_store, lambda: runner))
+        app.include_router(make_router(lambda: mail_db, lambda: runner))
         return TestClient(app)
 
     try:
@@ -994,14 +1007,14 @@ def test_eval_api_completes_and_restores_last_result(eval_store):
         runner.close()
 
 
-def test_eval_api_rejects_while_turn_running_and_hides_errors(eval_store):
+def test_eval_api_rejects_while_turn_running_and_hides_errors(mail_db, eval_store):
     entered, release = threading.Event(), threading.Event()
     deps = setup(
         tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
     )
     runner = QaRunner(eval_store.data_dir, lambda _: deps, config=eval_store.config)
     app = FastAPI()
-    app.include_router(make_router(lambda: eval_store, lambda: runner))
+    app.include_router(make_router(lambda: mail_db, lambda: runner))
     try:
         runner.start(None, "질문")
         assert entered.wait(2)

@@ -8,6 +8,7 @@ from threading import Lock
 
 from langchain_core.messages import AIMessage
 
+from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
 from mailmgr.features.qa.domain.grep import matching_lines
@@ -15,7 +16,9 @@ from mailmgr.features.qa.domain.okf import OkfName, mail_document, safe_okf_path
 from mailmgr.features.qa.ports import (
     AttachmentFile,
     AttachmentMatches,
+    AttemptUsage,
     Candidate,
+    ContextConfig,
     Deps,
     GrepHit,
     GrepResult,
@@ -29,6 +32,7 @@ from mailmgr.features.qa.ports import (
     ThreadStatus,
     TokenUsage,
     UnrepliedCandidate,
+    usage_sink,
 )
 
 LOCAL_DISABLED = os.environ.get("MAILMGR_TEST_LLM") != "1"
@@ -82,27 +86,44 @@ def covered(*missing):
 
 
 class FakeLlm:
-    def __init__(self, *responses, input_chars=20000, after_call=None, per_call=None):
+    def __init__(self, *responses, input_chars=20000, after_call=None, per_call=None, context_limit=0):
         self.responses = list(responses)
         self.calls = []
         self.limit = input_chars
         self.after_call = after_call
         # 실패 응답을 포함해 호출마다 이만큼 토큰을 쓴 것으로 센다.
         self.per_call = per_call or TokenUsage()
+        self.context_limit = context_limit
+        self.endpoint_kind = "fake"
+        self.tool_mode = "native"
         self.used = TokenUsage()
+        # 호출마다 덮어쓴 출력 상한(대화 요약 호출만 준다). calls 튜플은 기존 시험이 넷으로 풀어 쓴다.
+        self.output_limits = []
 
     def usage(self):
         return self.used
 
     def call(
-        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+        self,
+        stage,
+        messages,
+        *,
+        tools=None,
+        validate=None,
+        time_left=None,
+        on_delta=None,
+        on_thinking=None,
+        max_tokens=None,
     ):
         self.calls.append((stage, list(messages), tools, time_left))
+        self.output_limits.append(max_tokens)
         if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
             # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
             self.responses.insert(0, Coverage({"parts": []}))
         assert self.responses, f"예상하지 않은 모델 호출: {stage}"
         self.used += self.per_call
+        if self.context_limit > 0 and (sink := usage_sink.get()) is not None:
+            sink.append(AttemptUsage(self.per_call, self.context_limit))
         response = self.responses.pop(0)
         if callable(response):
             response = response(messages)
@@ -118,8 +139,20 @@ class FakeLlm:
             validate(result.text)
         return result
 
-    def input_chars(self, stage, *, body_only=False):
+    def input_chars(self, stage, *, body_only=False, ratio=None):
         return self.limit - 500 if body_only else self.limit
+
+    def context_config(self):
+        return ContextConfig(f"{self.endpoint_kind}/{self.tool_mode}", self.context_limit, 2048)
+
+    def main_request_overhead(self, tools, *, has_addendum):
+        chars = len(package_prompt("qa_main")) + (2 if has_addendum else 0)
+        if tools:
+            chars += len(json.dumps([tool.native() for tool in tools], ensure_ascii=False))
+        return chars, 2048
+
+    def main_message_format(self):
+        return self.endpoint_kind, self.tool_mode
 
 
 class FakeRead:
@@ -404,7 +437,16 @@ class RoutedLlm(FakeLlm):
         self.lock = Lock()
 
     def call(
-        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+        self,
+        stage,
+        messages,
+        *,
+        tools=None,
+        validate=None,
+        time_left=None,
+        on_delta=None,
+        on_thinking=None,
+        max_tokens=None,
     ):
         request = next(
             (
@@ -465,7 +507,16 @@ class LocalLlm:
         )
 
     def call(
-        self, stage, messages, *, tools=None, validate=None, time_left=None, on_delta=None, on_thinking=None
+        self,
+        stage,
+        messages,
+        *,
+        tools=None,
+        validate=None,
+        time_left=None,
+        on_delta=None,
+        on_thinking=None,
+        max_tokens=None,
     ):
         from mailmgr.core.llm.config import DataClass
 
@@ -477,7 +528,7 @@ class LocalLlm:
         assert detached.result is not None
         return detached.result
 
-    def input_chars(self, stage, *, body_only=False):
+    def input_chars(self, stage, *, body_only=False, ratio=None):
         from mailmgr.core.llm.config import load_stage
 
         limit = self.gateway.input_chars(stage)
@@ -487,6 +538,15 @@ class LocalLlm:
 
     def usage(self):
         return TokenUsage()
+
+    def main_request_overhead(self, tools, *, has_addendum):
+        from mailmgr.core.llm.config import load_stage
+
+        stage = load_stage(self.gateway.config, "qa_main")
+        chars = len(stage.system_prompt or "")
+        if tools:
+            chars += len(json.dumps([tool.native() for tool in tools], ensure_ascii=False))
+        return chars, stage.max_tokens
 
 
 def local_deps(tmp_path):

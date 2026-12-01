@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -56,8 +58,9 @@ from mailmgr.features.interpretation.service import (
 )
 from mailmgr.features.interpretation.signatures import SIGNATURES, SignaturesJob
 from mailmgr.features.interpretation.thread_cards import CARDS, ThreadCardsJob
-from mailmgr.features.qa.schema import QA_MIGRATIONS
-from mailmgr.features.search.schema import SEARCH_MIGRATIONS
+from mailmgr.features.qa.schema import CHAT_DB_FILE, CHAT_MIGRATIONS, QA_EVAL_MIGRATIONS
+from mailmgr.features.qa.store import move_from_mail_db, sync_purges
+from mailmgr.features.search.schema import SEARCH_EVAL_MIGRATIONS, SEARCH_MIGRATIONS
 from mailmgr.features.search.service import INDEX, IndexJob, chunk_text
 from mailmgr.features.triage.adapters.toast import show_toast
 from mailmgr.features.triage.mailbox import owner_identity
@@ -84,8 +87,9 @@ MIGRATIONS = [
     *INTERPRETATION_MIGRATIONS,
     *APP_MIGRATIONS,
     *SEARCH_MIGRATIONS,
-    *QA_MIGRATIONS,
 ]
+EVAL_DB_FILE = "eval.db"
+EVAL_MIGRATIONS = [*QA_EVAL_MIGRATIONS, *SEARCH_EVAL_MIGRATIONS]
 
 LOCAL_ENDPOINT = Endpoint(
     name="ollama",
@@ -154,12 +158,62 @@ def viewer_services(
     )
 
 
+def open_chat_store(data_dir: Path, config_dir: Path | None = None) -> Store:
+    store = Store(data_dir, db_file=CHAT_DB_FILE, config=_config(config_dir))
+    try:
+        store.migrate(CHAT_MIGRATIONS)
+        return store
+    except BaseException:
+        store.close()
+        raise
+
+
+def open_eval_store(data_dir: Path, config_dir: Path | None = None) -> Store:
+    store = Store(data_dir, db_file=EVAL_DB_FILE, config=_config(config_dir))
+    try:
+        store.migrate(EVAL_MIGRATIONS)
+        return store
+    except BaseException:
+        store.close()
+        raise
+
+
+def _config(config_dir: Path | None) -> ConfigStore:
+    return config_store(config_dir) if config_dir is not None else default_config_store()
+
+
+def follow_chat_purges(mail_store: Store, chat_store: Store) -> None:
+    """쓰기 스레드에 삭제 사건 구독을 연결하고, 닫을 때 chat 연결도 닫는다."""
+
+    def after_commit(conn: sqlite3.Connection) -> None:
+        try:
+            sync_purges(chat_store.writer, conn)
+        except sqlite3.Error:
+            # 메일 묶음은 이미 커밋됐다. 다음 커밋·서버 시작·질문 시작에서 남은 사건을 다시 읽는다.
+            logging.getLogger(__name__).warning("qa_purge_sync_pending")
+
+    mail_store.on_commit(after_commit)
+    mail_store.on_close(chat_store.close)
+
+
 def open_store(data_dir: Path, config_dir: Path | None = None) -> Store:
-    config = config_store(config_dir) if config_dir else default_config_store()
+    config = _config(config_dir)
     store = Store(data_dir, config=config)
-    store.migrate(MIGRATIONS)
-    export_legacy(store.writer, config)
-    return store
+    chat = None
+    try:
+        store.migrate(MIGRATIONS)
+        chat = open_chat_store(data_dir, config.config_dir)
+        with closing(open_eval_store(data_dir, config.config_dir)) as evaluation:
+            move_from_mail_db(chat, evaluation, store)
+        sync_purges(chat.writer, store.writer)
+        export_legacy(store.writer, config)
+        follow_chat_purges(store, chat)
+        return store
+    except BaseException:
+        if chat is not None:
+            chat.close()
+        store.close()
+        raise
 
 
 def gateway(settings: Settings) -> LlmGateway:

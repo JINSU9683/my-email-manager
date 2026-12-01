@@ -226,7 +226,7 @@ def test_no_answer_types_load_without_evidence(qa_store, tmp_path, kind):
     assert loaded.type == kind and loaded.turns[0].answer_mail_ids == ()
 
 
-def test_outcomes_are_not_stored_in_eval_run(qa_store):
+def test_outcomes_are_not_stored_in_eval_run(eval_db):
     summary = evaluation.evaluate([question("private-id", must=("답",))], lambda q, h: result())
     assert summary["outcomes"] == {
         "private-id": {
@@ -240,8 +240,8 @@ def test_outcomes_are_not_stored_in_eval_run(qa_store):
             "failed": False,
         }
     }
-    persistence.save_eval(qa_store.writer, summary)
-    saved = persistence.get_eval(qa_store.writer)
+    persistence.save_eval(eval_db.writer, summary)
+    saved = persistence.get_eval(eval_db.writer)
     assert "outcomes" not in saved and "private-id" not in json.dumps(saved)
 
 
@@ -253,15 +253,15 @@ def test_citation_accuracy_counts_any_answer_mail():
     assert summary["avg_calls"] == summary["max_calls"] == 4
 
 
-def test_citation_accuracy_accepts_restored_evidence_from_stored_question(qa_store):
+def test_citation_accuracy_accepts_restored_evidence_from_stored_question(eval_db, qa_store):
     with qa_store.batch() as conn:
         add_mail(conn, 1)
         add_mail(conn, 2, restored=True)
         conn.execute(
             "INSERT INTO body_block(mail_id,seq,kind,text_md,quoted_mail_id) VALUES (1,1,'quote','합성',2)"
         )
-        conn.execute("INSERT INTO search_eval_question VALUES('a','합성 질문','[1]','body','user',1)")
-    questions = evaluation.load_questions(qa_store.writer)
+    eval_db.writer.execute("INSERT INTO search_eval_question VALUES('a','합성 질문','[1]','body','user',1)")
+    questions = evaluation.load_questions(qa_store.writer, eval_conn=eval_db.writer)
     summary = evaluation.evaluate(questions, lambda q, h: result(ids=(2,)))
     assert summary["citation_accuracy"] == 1.0
     assert summary["strict_citation_accuracy"] == 0.0
@@ -327,6 +327,34 @@ def test_mandatory_checks_count_unsourced_units_without_research_limit():
     assert evaluation.evaluate([question()], lambda q, h: reply)["citation_accuracy"] == 0
 
 
+def test_followups_use_transcript(qa_store):
+    from langchain_core.messages import ToolMessage
+
+    from .fakes import BODY
+    from .test_transcript import first_deps, main_messages
+
+    add_mail(qa_store.writer, 1)
+    deps = first_deps()
+    deps.llm.responses.extend(
+        [
+            tool("submit_answer", answer="이어 답하기 [2]", not_found=[]),
+            {"units": [{"n": 1, "supported": True}]},
+        ]
+    )
+    runner = QaRunner(qa_store.data_dir, lambda _: deps, config=qa_store.config)
+    try:
+        q = evaluation.Question(
+            "f",
+            "followup",
+            (evaluation.QuestionTurn("첫 질문", (1,)), evaluation.QuestionTurn("이어 질문", (1,))),
+        )
+        got = evaluation.evaluate([q], runner.run_once)
+        assert got["citation_accuracy"] == 1
+        assert any(isinstance(m, ToolMessage) and BODY in m.text for m in main_messages(deps))
+    finally:
+        runner.close()
+
+
 def test_followup_scores_second_turn_with_first_turn_history():
     calls = []
 
@@ -389,13 +417,13 @@ def test_resume_includes_failed_report_rows(tmp_path):
     assert "예외 원문" not in str(row)
 
 
-def test_without_qa_file_uses_search_eval_questions(qa_store):
+def test_without_qa_file_uses_search_eval_questions(eval_db, qa_store):
     add_mail(qa_store.writer, 1)
-    qa_store.writer.execute(
+    eval_db.writer.execute(
         "INSERT INTO search_eval_question(id,question,answer_mail_ids,type,source)"
         " VALUES ('q','합성 질문','[1]','body','user')"
     )
-    questions = evaluation.load_questions(qa_store.writer)
+    questions = evaluation.load_questions(qa_store.writer, eval_conn=eval_db.writer)
     assert questions == [question()]
 
 
@@ -451,10 +479,10 @@ def test_load_qa_file_rejects_non_numeric_non_text_expected_values(qa_store, tmp
         evaluation.load_qa_file(path, qa_store.writer)
 
 
-def test_eval_run_stores_numbers_only(qa_store, caplog):
+def test_eval_run_stores_numbers_only(eval_db, caplog):
     summary = evaluation.evaluate([question()], lambda q, h: result())
-    persistence.save_eval(qa_store.writer, summary)
-    saved = persistence.get_eval(qa_store.writer)
+    persistence.save_eval(eval_db.writer, summary)
+    saved = persistence.get_eval(eval_db.writer)
     assert saved["questions"] == 1
     assert "합성 질문" not in json.dumps(saved, ensure_ascii=False)
     assert "답" not in json.dumps(saved, ensure_ascii=False)
@@ -479,7 +507,7 @@ def test_failure_and_stop_do_not_leak_or_write_late_report(tmp_path):
     assert not report.read_text(encoding="utf-8")
 
 
-def test_eval_and_turn_are_mutually_exclusive(qa_store):
+def test_eval_and_turn_are_mutually_exclusive(chat_db, qa_store):
     runner = QaRunner(
         qa_store.data_dir,
         lambda _: setup(tool("submit_answer", answer="", not_found=[])),
@@ -507,7 +535,7 @@ def test_eval_and_turn_are_mutually_exclusive(qa_store):
             assert runner.run_once("평가", []).answer.outcome == "unknown"
             assert runner.busy()  # 문항 사이에도 예약 유지
         assert not runner.busy()
-        assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
+        assert chat_db.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
     finally:
         runner.close()
 
@@ -562,16 +590,24 @@ def test_followups_file_well_formed():
             assert {e["message_id"] for e in turn["evidence"]} <= messages
 
 
-def test_timeout_of_one_question_does_not_stop_next_question(qa_store):
+def test_timeout_of_one_question_does_not_stop_next_question(qa_store, monkeypatch):
     runner = QaRunner(
         qa_store.data_dir,
         lambda _: setup(tool("submit_answer", answer="", not_found=[])),
         config=qa_store.config,
     )
+    executions = []
+    original = runner._execute
+
+    def remember(execution, *args, **kwargs):
+        executions.append(execution)
+        return original(execution, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "_execute", remember)
     try:
         with runner.reserve_evaluation():
             assert runner.run_once("첫 문항", []).answer.outcome == "unknown"
-            runner._timeout(runner._active)  # 첫 문항의 마무리 여유가 지난 상황
+            runner._timeout(executions[0])  # 첫 문항의 마무리 여유가 지난 상황
             assert runner.run_once("둘째 문항", []).answer.outcome == "unknown"
             assert runner.busy()
         assert not runner.busy()
@@ -715,8 +751,8 @@ def test_followup_judges_second_turn():
     assert summary["judged_accuracy"] == 1 and summary["answer_accuracy"] == 0
 
 
-def test_eval_run_stores_judged_accuracy_and_failures(qa_store):
-    columns = {r[1] for r in qa_store.writer.execute("PRAGMA table_info(qa_eval_run)")}
+def test_eval_run_stores_judged_accuracy_and_failures(eval_db):
+    columns = {r[1] for r in eval_db.writer.execute("PRAGMA table_info(qa_eval_run)")}
     assert {"judged_accuracy", "judge_failed"} <= columns
     judge = FakeJudge(RuntimeError("실패"), True)
     summary = evaluation.evaluate(
@@ -724,8 +760,8 @@ def test_eval_run_stores_judged_accuracy_and_failures(qa_store):
         lambda q, h: result("다름 [1](#cite-1)"),
         judge=judge,
     )
-    persistence.save_eval(qa_store.writer, summary)
-    saved = persistence.get_eval(qa_store.writer)
+    persistence.save_eval(eval_db.writer, summary)
+    saved = persistence.get_eval(eval_db.writer)
     assert saved["judged_accuracy"] == 1 and saved["judge_failed"] == 1
     assert "합성 질문" not in json.dumps(saved, ensure_ascii=False)
     assert evaluation.summarize(saved["details"])["judge_failed"] == 1
@@ -736,7 +772,7 @@ def test_eval_run_stores_judged_accuracy_and_failures(qa_store):
     assert evaluation.summarize(old)["judged_accuracy"] is None
 
 
-def test_tokens_summed_per_turn_including_failed_question(qa_store, tmp_path):
+def test_tokens_summed_per_turn_including_failed_question(eval_db, tmp_path):
     def run_once(text, history):
         if text == "실패":
             exc = TimeoutError("timeout")
@@ -760,8 +796,8 @@ def test_tokens_summed_per_turn_including_failed_question(qa_store, tmp_path):
     rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
     assert [t["tokens"] for t in rows[0]["turns"]] == [{"input": 100, "cached_input": 60, "output": 9}] * 2
     assert rows[1]["score"]["input_tokens"] == 7
-    persistence.save_eval(qa_store.writer, summary)
-    saved = persistence.get_eval(qa_store.writer)
+    persistence.save_eval(eval_db.writer, summary)
+    saved = persistence.get_eval(eval_db.writer)
     assert evaluation.summarize(saved["details"])["output_tokens"] == 19
     # 토큰 기록 이전에 저장된 details는 0으로 집계한다.
     old = [{k: v for k, v in d.items() if not k.endswith("_tokens")} for d in saved["details"]]

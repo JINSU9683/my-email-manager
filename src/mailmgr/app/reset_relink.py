@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import sqlite3
 
-from mailmgr.core.store.db import now_utc
+from mailmgr.core.store import Store, now_utc
+from mailmgr.features.qa.store import replace_mail
 
 # 같은 열쇠의 메일이 여럿이면 원본 메일(인용에서 되살린 메일이 아닌 것), 그중 번호가 작은 것.
 _MATCH = (
@@ -25,11 +26,10 @@ _OPEN = (
     " FROM reset_carry c JOIN reset_mail_key k ON k.old_mail_id = c.old_mail_id"
     " WHERE c.applied_at IS NULL AND k.new_mail_id IS NOT NULL AND c.kind = '{kind}'"
 )
-_QA = (("qa_citation", "mail_id"), ("qa_citation_mail", "mail_id"), ("qa_turn_mail", "mail_id"))
 
 
 def relink(conn: sqlite3.Connection) -> int:
-    """이번에 이은 입력 수(보관 행과 질문 출처). 이을 것이 없으면 표 두 개만 보고 0."""
+    """메일 DB의 사용자 입력을 다시 잇고 대화 출처가 쓸 번호 대응을 남긴다."""
     waiting = conn.execute(
         "SELECT EXISTS(SELECT 1 FROM reset_mail_key WHERE new_mail_id IS NULL)"
         " OR EXISTS(SELECT 1 FROM reset_carry WHERE applied_at IS NULL)"
@@ -59,15 +59,26 @@ def relink(conn: sqlite3.Connection) -> int:
         )
         done += conn.execute(applied, (now,)).rowcount
     done += _favorites(conn, now)
-    for table, column in _QA:
-        mapped = f"(SELECT k.new_mail_id FROM reset_mail_key k WHERE k.old_mail_id = -{table}.{column})"  # noqa: S608
-        rewrite = (
-            f"UPDATE OR IGNORE {table} SET {column} = {mapped} WHERE {column} < 0 AND {mapped} IS NOT NULL"  # noqa: S608
-        )
-        done += conn.execute(rewrite).rowcount
-        # 같은 새 메일로 합쳐져 겹친 행은 남은 음수 행을 지운다.
-        conn.execute(f"DELETE FROM {table} WHERE {column} < 0 AND {mapped} IS NOT NULL")  # noqa: S608
     return done
+
+
+def relink_chat(chat: Store, mail: sqlite3.Connection) -> int:
+    """커밋된 번호 대응만 적용한다. 두 파일 사이에서 중단되어도 다시 잇는다."""
+    mapped = dict(
+        mail.execute("SELECT old_mail_id,new_mail_id FROM reset_mail_key WHERE new_mail_id IS NOT NULL")
+    )
+    if not mapped:
+        return 0
+    pending = chat.writer.execute(
+        "SELECT -mail_id FROM qa_citation WHERE mail_id < 0"
+        " UNION SELECT -mail_id FROM qa_citation_mail WHERE mail_id < 0"
+        " UNION SELECT -mail_id FROM qa_turn_mail WHERE mail_id < 0"
+    )
+    links = [(row[0], mapped[row[0]]) for row in pending if row[0] in mapped]
+    if not links:
+        return 0
+    with chat.batch() as conn:
+        return sum(replace_mail(conn, -old, new) for old, new in links)
 
 
 def _favorites(conn: sqlite3.Connection, now: str) -> int:

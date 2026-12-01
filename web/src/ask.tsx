@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { HttpError, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
 import { AnswerMarkdown } from './markdown.tsx'
@@ -17,6 +17,7 @@ import { Message, MessageContent } from './components/prompt-kit/message'
 import { Button } from './components/ui/button'
 import { ConversationSidebar } from './qa-sidebar'
 import { ProcessView, type QaEvent, type QaProcess } from './qa-process'
+import { CompactingLine, CompactionMarker, ContextBar, type Compaction, type ContextValue } from './qa-context'
 import { searchedBeforeStart, searchedText } from './lib/searched'
 import { useIsMobile } from './hooks/use-mobile'
 
@@ -28,14 +29,14 @@ const imageAnswer = (excerpt?: Excerpt) => excerpt?.part === 'image_answer'
 const noFind = (excerpt?: Excerpt) => imageAnswer(excerpt) || excerpt?.part === 'file_name'
 type Citation = { number: number; kind: string; mail: Mail | null; excerpts: Excerpt[]; query: { tool?: string; expression?: string; result?: string; sources?: number[]; label?: string; count?: number; conditions?: Record<string, unknown>; mailbox_filter?: Record<string, string | string[] | number | boolean> | null; mails: Mail[] } | null }
 type Process = QaProcess
-type Tokens = { input: number; cached_input: number; output: number }
-type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; events?: QaEvent[]; truncated?: boolean; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null; tokens?: Tokens }
-type Conversation = { id: number; title: string; turns: Turn[] }
+type AnswerUnit = { text: string; verified: boolean; citations: number[] }
+type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; answer_units?: AnswerUnit[]; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; events?: QaEvent[]; truncated?: boolean; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null }
+type Conversation = { id: number; title: string; turns: Turn[]; compactions?: Compaction[] }
 type Title = { id: number; title: string; running: boolean; updated_at: string }
 type Selection = { turnId: number; number: number; mail: Mail | null; excerpt?: Excerpt }
-const STAGES: Record<string, string> = { prepare: '질문 준비 중', agent: '질문 검토 중', tools: '근거 찾는 중', fallback: '찾은 근거 정리 중', verify: '근거 확인 중', finalize: '답변 정리 중', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
-const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.' }
-const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.' }
+const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', agent: '질문 검토 중', tools: '근거 찾는 중', fallback: '찾은 근거 정리 중', verify: '근거 확인 중', finalize: '답변 정리 중', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검' }
+const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.', compact_failed: '대화를 압축하지 못해 줄인 문맥으로 이어 갔습니다.' }
+const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.', context_full: '문맥이 가득 차 더 진행할 수 없습니다. 새 대화를 시작하세요.' }
 const routeId = () => Number(/^#ask\/(\d+)$/.exec(window.location.hash)?.[1]) || null
 // 진행 중인 턴은 처음 받은 elapsed_s가 아니라 시작 시각에서 센다(2026-11-26 e2e: "0초"에 멈춰 보였다).
 const seconds = (turn: Turn, now = Date.now()) => Math.floor(turn.status === 'running' ? Math.max(0, (now - Date.parse(turn.started_at)) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date(now).toISOString()) - Date.parse(turn.started_at)) / 1000))
@@ -43,6 +44,8 @@ const seconds = (turn: Turn, now = Date.now()) => Math.floor(turn.status === 'ru
 function RunningLine({ turn }: { turn: Turn }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer) }, [])
+  // 동시 실행 상한이나 로컬 실행 때문에 기다리는 턴(문맥 관리 설계 "동시 실행").
+  if (turn.stage === 'queued') return <p className="qa-progress" role="status">대기 중</p>
   return <p className="qa-progress" role="status">{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn, now)}초</p>
 }
 const mails = (citation: Citation) => citation.mail ? [citation.mail] : citation.query?.mails ?? []
@@ -50,11 +53,37 @@ const mails = (citation: Citation) => citation.mail ? [citation.mail] : citation
 const ownMails = (citations: Citation[]) => new Set(citations.flatMap(c => c.mail ? [c.mail.mail_id] : []))
 // 메일 자체를 가리키는 출처를 앞에 둔다. 조회 조건 출처가 앞번호여도 그 메일의 번호를 고른다.
 const byMailFirst = (citations: Citation[]) => [...citations.filter(c => c.mail), ...citations.filter(c => !c.mail)]
-const count = (value: number) => value.toLocaleString('ko-KR')
-// 턴이 지금까지 쓴 모델 토큰 누적. 캐시에서 읽은 입력은 있을 때만 보인다.
-const tokenText = (tokens: Tokens) => `토큰 입력 ${count(tokens.input)}${tokens.cached_input > 0 ? ` (캐시 ${count(tokens.cached_input)})` : ''} · 출력 ${count(tokens.output)}`
-// 끝난 턴은 조용한 한 줄로 남긴다. 모두 0이면(토큰 기록 이전 턴, 모델을 부르기 전에 끝난 턴) 보이지 않는다.
-const TokenLine = ({ tokens }: { tokens?: Tokens }) => tokens && tokens.input + tokens.output > 0 ? <p className="qa-tokens">{tokenText(tokens)}</p> : null
+// 누적 토큰 줄은 보이지 않는다(문맥 관리 설계 "화면"). 턴 누적은 평가·벤치마크에만 쓴다.
+
+type Segment = { verified: boolean; text: string }
+// 최종 답변의 조각. answer_md에는 근거 확인을 통과한 단위만 있으므로, 통과하지 못한 단위를
+// 다음 통과 단위가 시작하는 자리(줄 머리의 목록·인용 표지 앞)에 끼운다. 찾지 못하면 뒤에 둔다.
+function answerSegments(markdown: string, units: AnswerUnit[]): Segment[] {
+  if (!units.some(u => !u.verified)) return [{ verified: true, text: markdown }]
+  const result: Segment[] = []
+  let cursor = 0
+  let from = 0
+  let pending: string[] = []
+  const flush = (at: number) => {
+    if (markdown.slice(cursor, at).trim()) result.push({ verified: true, text: markdown.slice(cursor, at) })
+    for (const text of pending) result.push({ verified: false, text })
+    pending = []
+    cursor = at
+  }
+  for (const unit of units) {
+    if (!unit.verified) { if (unit.text.trim()) pending.push(unit.text.trim()); continue }
+    const needle = unit.text.trim().split('\n')[0].slice(0, 40)
+    let at = needle ? markdown.indexOf(needle, from) : -1
+    if (at < 0) continue
+    from = at + needle.length
+    if (!pending.length) continue
+    const line = markdown.lastIndexOf('\n', at - 1) + 1
+    if (/^[\s>#*+\-\d.)|]*$/.test(markdown.slice(line, at))) at = line
+    flush(Math.max(cursor, at))
+  }
+  flush(markdown.length)
+  return result
+}
 
 function initialSelection(turn?: Turn): Selection | null {
   if (!turn) return null
@@ -96,7 +125,11 @@ function AskContent() {
   const imageDialog = useRef<HTMLDialogElement>(null)
   const selectedTurn = conversation?.turns.find(t => t.id === selection?.turnId)
   const running = conversation?.turns.find(t => t.status === 'running')
-  const busy = sending || runningId !== null || !!running
+  // 수동 압축은 대화 하나의 실행 자리를 쓴다(문맥 관리 설계 "수동 압축").
+  const [compacting, setCompacting] = useState<{ cid: number; started: number } | null>(null)
+  const [context, setContext] = useState<ContextValue | null>(null)
+  // 다른 대화의 실행은 이 대화를 막지 않는다. 서버가 동시 실행 상한을 넘으면 대기열에 넣는다.
+  const busy = sending || !!running || compacting?.cid === id
   const sourceList = useRef<HTMLDivElement>(null)
 
   const navigate = (next: number | null) => {
@@ -104,6 +137,11 @@ function AskContent() {
     window.location.hash = next === null ? '#ask' : `#ask/${next}`
   }
   const refreshTitles = async () => setTitles((await request<{ items: Title[] }>('/qa/conversations')).items)
+  // 턴이나 압축이 끝나면 문맥 표시와 압축 기록을 다시 읽는다.
+  const refreshContext = (cid: number) => {
+    void request<ContextValue>(`/qa/conversations/${cid}/context`).then(value => { if (routeId() === cid) setContext(value) }).catch(() => {})
+    void request<Conversation>(`/qa/conversations/${cid}`).then(value => setConversation(current => current?.id === cid ? { ...current, compactions: value.compactions } : current)).catch(() => {})
+  }
 
   useEffect(() => {
     const sync = () => setId(routeId())
@@ -114,16 +152,19 @@ function AskContent() {
   useEffect(() => {
     const abort = new AbortController()
     const load = async () => {
-      setLoading(true); setError(''); setDraft('')
+      setLoading(true); setError('')
       try {
-        const [list, settings, value] = await Promise.all([
+        setContext(null)
+        const [list, settings, value, measured] = await Promise.all([
           request<{ items: Title[] }>('/qa/conversations', undefined, abort.signal),
           request<{ trace: { enabled: boolean }; running_turn_id: number | null }>('/qa/settings', undefined, abort.signal),
           id === null ? Promise.resolve(null) : request<Conversation>(`/qa/conversations/${id}`, undefined, abort.signal),
+          id === null ? Promise.resolve(null) : request<ContextValue>(`/qa/conversations/${id}/context`, undefined, abort.signal).catch(() => null),
         ])
         if (abort.signal.aborted) return
-        setTitles(list.items); setTraceEnabled(settings.trace.enabled); setRunningId(settings.running_turn_id)
-        setConversation(value); setSelection(initialSelection(value?.turns.filter(t => t.status === 'done').at(-1)))
+        // 실행 중인 턴은 이 대화의 턴 목록에서 찾는다. 다른 대화의 실행은 따라가지 않는다.
+        setTitles(list.items); setTraceEnabled(settings.trace.enabled); setRunningId(null)
+        setConversation(value); setContext(measured); setSelection(initialSelection(value?.turns.filter(t => t.status === 'done').at(-1)))
         setSourcesOpen(false)
         const resume = resumeOnMount.current
         resumeOnMount.current = false
@@ -158,6 +199,7 @@ function AskContent() {
         finished = true; stream?.close(); clearTimeout(pollTimer); clearTimeout(retryTimer)
         setRunningId(null)
         void refreshTitles().catch(() => {})
+        refreshContext(turn.conversation_id)
       }
     }
     const read = async () => {
@@ -186,7 +228,7 @@ function AskContent() {
         if (event.seq <= seq) return
         seq = event.seq
         if (event.type === 'end') { stream?.close(); clearTimeout(pollTimer); clearTimeout(retryTimer); polling = true; void poll(); return }
-        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === tid ? { ...t, events: merge(t.events ?? t.process.events ?? [], [event]), ...(event.type === 'stage' ? { stage: event.node } : {}), ...(event.type === 'tokens' ? { tokens: { input: event.input ?? 0, cached_input: event.cached_input ?? 0, output: event.output ?? 0 } } : {}) } : t) }))
+        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === tid ? { ...t, events: merge(t.events ?? t.process.events ?? [], [event]), ...(event.type === 'stage' ? { stage: event.node } : {}) } : t) }))
       }
       stream.onerror = () => {
         stream?.close()
@@ -238,13 +280,59 @@ function AskContent() {
         setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === value.id ? value : t) }))
       } else {
         const ids = await request<{ turn_id: number }>(`/qa/turns/${turn.id}/retry`, {})
-        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === turn.id ? { ...t, status: 'running', stage: 'prepare', answer_md: null, citations: [], tokens: undefined, events: [], process: {} } : t) }))
+        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === turn.id ? { ...t, status: 'running', stage: 'queued', answer_md: null, answer_units: [], citations: [], events: [], process: {} } : t) }))
         setRunningId(ids.turn_id)
       }
       void refreshTitles().catch(() => {})
     } catch (e) { setError(e instanceof Error ? e.message : '요청을 처리하지 못했습니다.') }
     finally { submitting.current = false }
   }
+  const compact = async (instructions: string) => {
+    if (id === null || submitting.current) return
+    const cid = id
+    submitting.current = true; setError('')
+    try {
+      await request(`/qa/conversations/${cid}/compact`, { instructions })
+      setCompacting({ cid, started: Date.now() })
+    } catch (e) {
+      setError(e instanceof HttpError && e.status === 409 ? '실행 중인 질문이 있어 지금은 압축할 수 없습니다.' : e instanceof HttpError && e.message === 'too_small' ? '압축할 만큼 대화가 길지 않습니다.' : e instanceof Error ? e.message : '대화를 압축하지 못했습니다.')
+    } finally { submitting.current = false }
+  }
+  const stopCompaction = async (cid: number) => {
+    try { await request(`/qa/conversations/${cid}/compact/stop`, {}) } catch (e) { setError(e instanceof Error ? e.message : '압축을 중지하지 못했습니다.') }
+  }
+  // 압축 진행은 턴 사건과 같은 SSE로 받는다. 끊기면 1초 뒤 이어 받고, 열 번 실패하면 기다리지 않는다.
+  useEffect(() => {
+    if (!compacting) return
+    const { cid } = compacting
+    let stream: EventSource | null = null
+    let timer: number | undefined
+    let done = false
+    let seq = 0
+    let failures = 0
+    const finish = (status?: string) => {
+      if (done) return
+      done = true; stream?.close(); clearTimeout(timer); setCompacting(null)
+      if (status === 'failed') setError('대화를 압축하지 못했습니다. 잠시 뒤 다시 시도하세요.')
+      refreshContext(cid)
+    }
+    const connect = () => {
+      if (done) return
+      stream = new EventSource(`/api/qa/conversations/${cid}/compact/events?after=${seq}`)
+      stream.onmessage = message => {
+        let event: QaEvent
+        try { event = JSON.parse(message.data) as QaEvent } catch { return }
+        if (event.seq <= seq) return
+        seq = event.seq; failures = 0
+        if (event.type === 'compact_end' || event.type === 'end') finish(event.status)
+      }
+      stream.onerror = () => { stream?.close(); if (!done) { failures += 1; if (failures >= 10) finish(); else timer = window.setTimeout(connect, 1000) } }
+    }
+    connect()
+    return () => { done = true; stream?.close(); clearTimeout(timer) }
+    // refreshContext는 상태 설정 함수만 쓴다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compacting])
   const remove = async (cid: number) => {
     try {
       await request(`/qa/conversations/${cid}`, undefined, undefined, 'DELETE')
@@ -293,29 +381,48 @@ function AskContent() {
     try { await request(`/qa/conversations/${cid}`, { title }, undefined, 'PATCH'); await refreshTitles(); setConversation(value => value?.id === cid ? { ...value, title } : value) }
     catch (e) { setError(e instanceof Error ? e.message : '이름을 바꾸지 못했습니다.'); throw e }
   }
+  // 실행 중에는 메인 호출이 끝날 때마다 오는 context 사건으로 표시를 갱신한다.
+  const live = running ? (running.events ?? []).filter(e => e.type === 'context' && typeof e.tokens === 'number').at(-1) : undefined
+  const shownContext: ContextValue | null = live && typeof live.tokens === 'number'
+    ? { ...(context ?? {}), tokens: live.tokens, limit: live.limit ?? context?.limit ?? 1, threshold: live.threshold ?? context?.threshold ?? live.limit ?? 1, estimated: !!live.estimated }
+    : context
+  // 사이 압축(수동)은 압축 시각 직전에 시작한 턴 뒤에 둔다. 턴 중간 압축은 그 턴의 과정 안에 둔다.
+  const turns = conversation?.turns ?? []
+  const between = (conversation?.compactions ?? []).filter(c => c.turn_id === null && c.after !== null)
+  const placed = (index: number) => between.filter(c => turns.findLastIndex(t => Date.parse(t.started_at) <= Date.parse(c.created_at)) === index).map(c => <CompactionMarker key={`c${c.id}`} trigger={c.trigger} before={c.before} after={c.after ?? 0} summary={c.summary} />)
   const changeSidebar = (open: boolean) => { setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
   return <section className="qa-screen" aria-label="질문 대화">
     <SidebarProvider open={sidebarOpen} onOpenChange={changeSidebar} className="qa-sidebar-provider min-h-0">
-      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={next => { if (next === null) { setConversation(null); setSelection(null); setDraft(''); setSourcesOpen(false) } navigate(next) }} rename={rename} remove={remove} />
+      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={next => { setDraft(''); if (next === null) { setConversation(null); setSelection(null); setSourcesOpen(false) } navigate(next) }} rename={rename} remove={remove} />
       <div className="qa-workspace">
         <header className="qa-toolbar"><SidebarTrigger aria-label="이전 대화" /><h3>{conversation?.title ?? '새 대화'}</h3></header>
         {error && <p className="qa-error" role="alert">{error}</p>}
         <ResizablePanelGroup orientation="horizontal" className="qa-layout">
           <ResizablePanel id="chat" defaultSize="55%" minSize="30%"><section className="qa-conversation" aria-label="현재 대화">
             <ChatContainerRoot className="qa-history" key={id ?? 'new'}><ChatContainerContent className="qa-chat-content">
-              {loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? <p className="qa-empty">메일에 대해 질문해 보세요.</p> : conversation.turns.map((turn, i) => <article className="qa-turn" key={turn.id}>
+              {loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? <p className="qa-empty">메일에 대해 질문해 보세요.</p> : <>{placed(-1)}{conversation.turns.map((turn, i) => {
+                const segments = answerSegments(turn.answer_md ?? '', turn.answer_units ?? [])
+                const shownInPlace = segments.some(s => !s.verified)
+                return <Fragment key={turn.id}><article className="qa-turn">
                 <Message className="justify-end"><MessageContent className="qa-question">{turn.question}</MessageContent></Message>
-                <ProcessView turn={turn} latest={i === conversation.turns.length - 1} traceEnabled={traceEnabled} tokenText={tokenText} answer={turn.answer_md} />
+                <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md} compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)} />
                 {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
-                  <AnswerMarkdown text={turn.answer_md ?? ''} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
-                  <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div><TokenLine tokens={turn.tokens} />
+                  {/* 받아들여진 답만 카드로 구분한다. 근거 확인을 통과하지 못한 문장은 빼지 않고 흐린 글자와 표지로 제자리에 둔다. */}
+                  <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
+                    {segments.map((segment, n) => segment.verified ? <AnswerMarkdown key={n} text={segment.text} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
+                      : <p key={n} className="qa-unverified"><span className="qa-unverified-text">{segment.text}</span><span className="qa-unverified-tag">근거 확인 안 됨</span></p>)}
+                  </section>
+                  <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
+                  {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
                   <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
-                </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p><TokenLine tokens={turn.tokens} />{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
-              </article>)}
+                </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
+              </article>{placed(i)}</Fragment>
+              })}</>}
+              {compacting && compacting.cid === id && <CompactingLine started={compacting.started} />}
             </ChatContainerContent><ScrollButton aria-label="아래로" className="qa-scroll-bottom" /></ChatContainerRoot>
             <div className="qa-input"><label htmlFor="qa-question" className="sr-only">질문 입력</label><PromptInput value={draft} onValueChange={setDraft} onSubmit={() => void submit()} maxHeight={192} isLoading={busy}>
               <PromptInputTextarea id="qa-question" maxLength={2000} placeholder="메일에 대해 물어보세요" />
-              <PromptInputActions className="justify-between gap-2 px-2 pb-1"><div className="flex min-w-0 items-center gap-2"><MainModelPicker disabled={busy} onError={setError} /><small className="text-muted-foreground tabular-nums">남은 글자 {2000 - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small></div>{busy ? <Button aria-label="중지" disabled={!running} onClick={() => running && void control(running, 'stop')}>중지</Button> : <Button aria-label="보내기" disabled={loading || !draft.trim()} onClick={() => void submit()}>보내기</Button>}</PromptInputActions>
+              <PromptInputActions className="justify-between gap-2 px-2 pb-1"><div className="flex min-w-0 flex-wrap items-center gap-2"><MainModelPicker disabled={busy} onError={setError} />{!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy} onCompact={instructions => void compact(instructions)} />}<small className="text-muted-foreground tabular-nums">남은 글자 {2000 - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small></div>{busy ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>중지</Button> : <Button aria-label="보내기" disabled={loading || !draft.trim()} onClick={() => void submit()}>보내기</Button>}</PromptInputActions>
             </PromptInput></div>
           </section></ResizablePanel>
           {sourcesOpen && !isMobile && <><ResizableHandle withHandle aria-label="출처 패널 너비 조절" /><ResizablePanel id="sources" defaultSize="45%" minSize="25%">{sourcePanel}</ResizablePanel></>}

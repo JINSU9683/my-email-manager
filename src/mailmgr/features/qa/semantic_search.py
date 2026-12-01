@@ -12,6 +12,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
 from mailmgr.features.qa.explore import DATA_BANNER, explore, register_images
 from mailmgr.features.qa.ports import (
+    DEFAULT_RATIO,
     Candidate,
     Deps,
     EvidenceResult,
@@ -392,7 +393,7 @@ def _grade_round(
     events: list[dict[str, Any]] | None,
     round_number: int,
 ) -> tuple[dict[str, Any] | None, str, list[int], list[int]]:
-    limit = deps.llm.input_chars("qa_semantic_search", body_only=True)
+    limit = deps.llm.input_chars("qa_semantic_search", body_only=True, ratio=DEFAULT_RATIO)
     grader_input = _grader_input(query, candidates, deps, limit, check_cancel)
     fitted = grader_input.fit(limit - _GRADER_MARGIN, check_cancel, records)
     if fitted is None:
@@ -444,7 +445,8 @@ def _grade_round(
 
     feedback_text = json.dumps(feedback, ensure_ascii=False)
     # AIMessage에는 빈 도구 목록을 포함해 문맥 크기를 센다.
-    retry_room = limit - len(output) - len(feedback_text) - 2
+    retry_limit = deps.llm.input_chars("qa_semantic_search", body_only=True, ratio=DEFAULT_RATIO)
+    retry_room = retry_limit - len(output) - len(feedback_text) - 2
     retry_input = message
     if len(message) > retry_room:
         refitted = grader_input.fit(retry_room, check_cancel)

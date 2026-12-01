@@ -20,13 +20,16 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from mailmgr.app.assembly import pin_embedding
+from mailmgr.app.assembly import EVAL_DB_FILE, open_chat_store, open_eval_store, pin_embedding
 from mailmgr.app.config import Settings
 from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.jobs import GpuLease, JobRunner, JobState, RunLock
 from mailmgr.core.markdown.text import plain_text
 from mailmgr.core.store import Store
+from mailmgr.core.store.db import DB_FILE
 from mailmgr.features.qa.evaluation import load_qa_file
+from mailmgr.features.qa.schema import CHAT_DB_FILE
+from mailmgr.features.qa.store import move_from_mail_db
 from mailmgr.features.search import service as indexing
 from mailmgr.features.search.evaluation import run_evaluation
 from mailmgr.features.search.query import SearchService
@@ -122,6 +125,11 @@ def measure(data_dir: Path, qa_files: Sequence[Path]) -> dict[str, Any]:
         cleanup.enter_context(RunLock(directory))
         store = Store(directory)
         cleanup.callback(store.close)
+        chat = open_chat_store(directory)
+        cleanup.callback(chat.close)
+        evaluation = open_eval_store(directory)
+        cleanup.callback(evaluation.close)
+        move_from_mail_db(chat, evaluation, store)
         questions = None
         if qa_files:
             questions = [
@@ -132,7 +140,7 @@ def measure(data_dir: Path, qa_files: Sequence[Path]) -> dict[str, Any]:
             ]
             if not questions or len({q[0] for q in questions}) != len(questions):
                 raise ValueError("평가 문항 번호를 확인하세요")
-        elif not store.writer.execute("SELECT 1 FROM search_eval_question WHERE enabled=1").fetchone():
+        elif not evaluation.writer.execute("SELECT 1 FROM search_eval_question WHERE enabled=1").fetchone():
             raise ValueError("평가 문항이 필요합니다")
         embedding = LocalEmbedding()
         cleanup.callback(embedding.unload)
@@ -157,10 +165,10 @@ def measure(data_dir: Path, qa_files: Sequence[Path]) -> dict[str, Any]:
             "SELECT count(*) FROM job_failure WHERE job_id=? AND resolved=0", (jid,)
         ).fetchone()[0]:
             raise RuntimeError("색인 실패 항목이 있습니다")
-        with store.batch() as conn:
-            result = run_evaluation(
-                conn, SearchService(embedding), questions=questions, rewrite=False, rerank=False
-            )
+        result = run_evaluation(
+            store.writer, SearchService(embedding), eval_conn=evaluation.writer,
+            questions=questions, rewrite=False, rerank=False
+        )
         numbers = _numbers(result)
         numbers["indexed_mails"] = store.writer.execute(
             "SELECT count(*) FROM index_source WHERE owner_kind='mail'"
@@ -179,9 +187,10 @@ def main() -> int:
     previous = logging.root.manager.disable
     try:
         logging.disable(logging.CRITICAL)
-        db = args.data_dir.resolve() / "mail.db"
-        if args.json.resolve() == db or (args.json.exists() and db.exists() and args.json.samefile(db)):
-            raise ValueError("출력 경로를 확인하세요")
+        for db_file in (DB_FILE, CHAT_DB_FILE, EVAL_DB_FILE):
+            db = args.data_dir.resolve() / db_file
+            if args.json.resolve() == db or (args.json.exists() and db.exists() and args.json.samefile(db)):
+                raise ValueError("출력 경로를 확인하세요")
         with (
             Path(os.devnull).open("w", encoding="utf-8") as quiet,
             redirect_stdout(quiet),

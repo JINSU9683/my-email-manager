@@ -2,8 +2,9 @@
 
 import json
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import datetime
 from threading import Event
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mailmgr.app import server
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.qa_read import QaReader
@@ -26,7 +27,7 @@ from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.ports import MainContext, TokenUsage
 
 AGENT_STAGES = {
     "qa_main",
@@ -68,6 +69,13 @@ def api(tmp_path, monkeypatch):
                 dict(type="verify", kept=0, removed=[dict(text=state.draft_text, reason="unsupported")])
             )
         kwargs["progress"]("verify")
+        if getattr(state, "context", None) is not None:
+            from mailmgr.features.qa.compact import Measurement, message_chars
+
+            kwargs["observe_context"](state.context)
+            kwargs["observe_measurement"](
+                Measurement(state.context, sum(map(message_chars, kwargs["transcript"])), "")
+            )
         # 한 노드 안의 서브 에이전트 호출처럼 진행 단계가 바뀌지 않아도 토큰은 늘어난다.
         state.used += TokenUsage(1200, 500, 30)
         state.entered.set()
@@ -85,7 +93,9 @@ def api(tmp_path, monkeypatch):
             store.on_close(conn.close)
             return SimpleNamespace(
                 read=QaReader(conn, store.data_dir, store.config),
-                llm=SimpleNamespace(usage=lambda: state.used),
+                llm=getattr(state, "llm", SimpleNamespace(usage=lambda: state.used)),
+                now=lambda: datetime.now().astimezone(),
+                skills=(),
             )
 
         runner = execution.QaRunner(settings.data_dir, deps, config=config, activity=activity)
@@ -114,6 +124,87 @@ def wait_idle(runner):
     assert not runner.busy()
 
 
+def timeout_turn(runner, turn_id):
+    running = runner._turn_request(turn_id)
+    assert running is not None
+    runner._timeout(running)
+
+
+def test_context_endpoint_breakdown_sums_to_measured(api):
+    from features.qa.test_compact import seed
+
+    with (
+        api.connect() as (client, _),
+        closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat,
+    ):
+        cid = seed(chat, "이전 대화")
+        api.context = MainContext(14000, 65536, 28000)
+        api.release.set()
+        ask(client, conversation_id=cid)
+        wait_idle(api.runners[0])
+        response = client.get(f"/api/qa/conversations/{cid}/context")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["tokens"] == 14000 and not data["estimated"]
+        assert {item["key"] for item in data["breakdown"]} == {
+            "system",
+            "tools",
+            "summary",
+            "messages",
+            "tool_results",
+            "reserve",
+            "free",
+        }
+        assert (
+            sum(item["tokens"] for item in data["breakdown"] if item["key"] not in {"reserve", "free"})
+            == 14000
+        )
+
+
+def test_manual_compact_conflict_and_too_small(api):
+    from features.qa.test_compact import seed
+
+    with (
+        api.connect() as (client, _),
+        closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat,
+    ):
+        cid = seed(chat, "")
+        path = f"/api/qa/conversations/{cid}/compact"
+        response = client.post(path, json={})
+        assert (response.status_code, response.json()["detail"]) == (400, "too_small")
+        ask(client, conversation_id=cid)
+        assert api.entered.wait(3)
+        assert client.post(path, json={}).status_code == 409
+        api.release.set()
+
+
+def test_manual_compact_passes_instructions(api):
+    from features.qa.fakes import FakeLlm
+    from features.qa.test_compact import seed, summary
+
+    api.llm = FakeLlm(summary(), context_limit=65536)
+    with (
+        api.connect() as (client, _),
+        closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat,
+    ):
+        cid = seed(chat, "이전 진행 사항 " * 800)
+        path = f"/api/qa/conversations/{cid}"
+        assert client.post(path + "/compact", json={"instructions": "x" * 501}).status_code == 422
+        started = client.post(path + "/compact", json={"instructions": "납기 위주"})
+        assert started.status_code == 202
+        wait_idle(api.runners[0])
+        events = client.get(started.json()["events"]).text
+        assert '"type":"compact_start"' in events and '"type":"compact_end"' in events
+        # 수동 압축도 메인 모델 요약(A): 대화 사본 끝의 요약 지시에 사용자 요청이 붙는다.
+        stage, messages, *_ = api.llm.calls[0]
+        assert stage == "qa_main" and api.llm.output_limits[0] is not None
+        assert messages[-1].text.endswith("사용자 요청: 납기 위주")
+        assert '"method":"native"' in events
+        (record,) = client.get(path).json()["compactions"]
+        assert record["trigger"] == "manual" and record["instructions"] == "납기 위주"
+        assert (record["method"], record["reason"]) == ("native", None)
+
+
 def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeypatch):
     from mailmgr.app import assembly
     from mailmgr.features.qa import evaluation
@@ -131,7 +222,7 @@ def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeyp
     monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: events.append(stage))
     with api.connect() as (client, _app):
         monkeypatch.setattr(SearchRuntime, "close", lambda self: pytest.fail("서버 검색 런타임을 닫음"))
-        source = open_store(api.settings.data_dir, api.settings.config_dir)
+        source = open_eval_store(api.settings.data_dir, api.settings.config_dir)
         try:
             with source.batch() as conn:
                 conn.execute(
@@ -173,13 +264,51 @@ def test_ask_creates_conversation_and_turn(api):
         assert len(client.get(f"/api/qa/conversations/{ids['conversation_id']}").json()["turns"]) == 2
 
 
-def test_ask_while_running_409_with_reason(api):
+def test_same_conversation_second_turn_conflicts(api):
+    from features.qa.test_compact import seed
+    from features.qa.test_runner import remote_stages
+
+    with api.connect() as (client, app):
+        remote_stages(app.state.store.config)
+        first = ask(client)
+        assert api.entered.wait(3)
+        second = ask(client, question="독립 질문")
+        assert first["conversation_id"] != second["conversation_id"]
+        cid = first["conversation_id"]
+        retry = client.post("/api/qa/ask", json={"question": "중복 질문", "conversation_id": cid})
+        assert retry.status_code == 409
+        assert client.post(f"/api/qa/conversations/{cid}/compact", json={}).status_code == 409
+        assert client.get(f"/api/qa/turns/{first['turn_id']}").status_code == 200
+        assert not api.activity
+        assert client.put("/api/qa/settings/limits", json={"max_concurrent": 2}).status_code == 200
+        with closing(open_chat_store(api.settings.data_dir, api.settings.config_dir)) as chat:
+            waiting = seed(chat, "이전 내용 " * 1800)
+        path = f"/api/qa/conversations/{waiting}/compact"
+        compact = client.post(path, json={})
+        assert compact.status_code == 202
+        assert app.state.qa_runner.compaction_status(waiting)["stage"] == "queued"
+        assert (
+            client.post("/api/qa/ask", json={"question": "중복", "conversation_id": waiting}).status_code
+            == 409
+        )
+        assert client.post(path + "/stop").json() == {"stopped": True}
+        events = client.get(compact.json()["events"]).text
+        assert '"node":"queued"' in events and '"status":"stopped"' in events
+        api.release.set()
+
+
+def test_ask_in_another_conversation_queues_while_local_is_running(api):
     with api.connect() as (client, _):
         ask(client)
-        response = client.post("/api/qa/ask", json={"question": "두 번째"})
-        assert response.status_code == 409
-        assert "실행 중" in response.json()["detail"]
-        assert len(client.get("/api/qa/conversations").json()["items"]) == 1
+        assert api.entered.wait(3)
+        second = ask(client, question="두 번째")
+        path = f"/api/qa/turns/{second['turn_id']}"
+        queued = client.get(path).json()
+        assert (queued["status"], queued["stage"]) == ("running", "queued")
+        assert client.post(path + "/stop").json()["status"] == "stopped"
+        assert client.get(path).json()["status"] == "stopped"
+        assert len(client.get("/api/qa/conversations").json()["items"]) == 2
+        api.release.set()
 
 
 @pytest.mark.parametrize("question", ["", "  \n", "비밀" * 1001])
@@ -197,6 +326,7 @@ def seed_answer(api, process=None):
     with store.batch() as conn:
         conn.execute("INSERT INTO mail(id,subject,is_restored,created_at) VALUES(1,'합성 제목',1,'now')")
         conn.execute("INSERT INTO triage_override VALUES(1,'indexed','now')")
+    with closing(open_chat_store(store.data_dir, store.config.config_dir)) as chat, chat.batch() as conn:
         cid, tid = persistence.create_turn(conn, "저장한 질문")
         answer = Answer(
             "문장입니다. [1] 총 1통입니다. [2]",
@@ -219,7 +349,13 @@ def seed_answer(api, process=None):
             0,
         )
         assert persistence.finish_turn(
-            conn, tid, answer, process=process or {"steps": [{"tool": "semantic_search", "forced": True}]}
+            conn,
+            tid,
+            answer,
+            mail_exists=lambda mid: (
+                store.writer.execute("SELECT 1 FROM mail WHERE id=?", (mid,)).fetchone() is not None
+            ),
+            process=process or {"steps": [{"tool": "semantic_search", "forced": True}]},
         )
     store.close()
     return cid, tid
@@ -343,7 +479,13 @@ def test_limits_roundtrip_and_bounds(api):
     with api.connect() as (client, _):
         # 2026-11-29 사용자 결정: 메인 호출 기본 한도 8 → 20.
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=20, time_limit_s=300, evidence_mode="grader", parallel_subagents="off"
+            max_calls=20,
+            time_limit_s=300,
+            evidence_mode="grader",
+            parallel_subagents="off",
+            auto_compact=True,
+            auto_compact_pct=100,
+            max_concurrent=3,
         )
         for limits in (dict(max_calls=2, time_limit_s=20), dict(max_calls=20, time_limit_s=600)):
             assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
@@ -351,20 +493,44 @@ def test_limits_roundtrip_and_bounds(api):
                 **limits,
                 "evidence_mode": "grader",
                 "parallel_subagents": "off",
+                "auto_compact": True,
+                "auto_compact_pct": 100,
+                "max_concurrent": 3,
             }
         for field, value in (
             ("max_calls", 1),
             ("max_calls", 21),
             ("time_limit_s", 19),
             ("time_limit_s", 601),
+            ("auto_compact_pct", 0),
+            ("auto_compact_pct", 101),
+            ("max_concurrent", 0),
+            ("max_concurrent", 9),
         ):
             response = client.put(
                 "/api/qa/settings/limits", json={"max_calls": 8, "time_limit_s": 90, field: value}
             )
             assert response.status_code == 422 and response.json()["detail"][0]["loc"][-1] == field
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=20, time_limit_s=600, evidence_mode="grader", parallel_subagents="off"
+            max_calls=20,
+            time_limit_s=600,
+            evidence_mode="grader",
+            parallel_subagents="off",
+            auto_compact=True,
+            auto_compact_pct=100,
+            max_concurrent=3,
         )
+        assert (
+            client.put(
+                "/api/qa/settings/limits", json={"auto_compact": False, "auto_compact_pct": 73}
+            ).status_code
+            == 200
+        )
+        changed = client.put("/api/qa/settings/limits", json={"max_concurrent": 8})
+        assert changed.json()["limits"]["max_concurrent"] == 8
+        limits = client.put("/api/qa/settings/limits", json={"max_calls": 8}).json()["limits"]
+        assert (limits["auto_compact"], limits["auto_compact_pct"]) == (False, 73)
+        assert limits["max_concurrent"] == 8
 
 
 def test_bulk_stage_change_touches_only_seven_agent_stages(api):
@@ -415,15 +581,20 @@ def test_turn_trace_and_delete_conversation_removes_trace_files(api, monkeypatch
         assert client.get(url).status_code == 404
 
 
-def test_ask_and_poll_count_as_activity(api):
+def test_running_local_turn_and_its_poll_count_as_activity(api):
     with api.connect() as (client, _):
         client.get("/api/qa/settings")
         assert not api.activity
         assert client.post("/api/qa/ask", json={"question": ""}).status_code == 422
+        assert client.get("/api/qa/turns/999").status_code == 404
+        assert not api.activity
+        ids = ask(client)
+        assert api.entered.wait(3)
         assert api.activity
         before = len(api.activity)
-        client.get("/api/qa/turns/999")
+        client.get(f"/api/qa/turns/{ids['turn_id']}")
         assert len(api.activity) > before
+        api.release.set()
 
 
 def test_host_origin_checks_apply(api):
@@ -439,15 +610,22 @@ def test_host_origin_checks_apply(api):
 
 
 def test_startup_marks_interrupted_turns_failed_and_closes_runner(api):
-    store = open_store(api.settings.data_dir, api.settings.config_dir)
-    with store.batch() as conn:
+    data, config = api.settings.data_dir, api.settings.config_dir
+    open_store(data, config).close()
+    with closing(open_chat_store(data, config)) as chat, chat.batch() as conn:
         _, tid = persistence.create_turn(conn, "재시작 전 질문")
-    store.close()
+        _, other = persistence.create_turn(conn, "재시작 전 두 번째 질문")
+        removed, removed_turn = persistence.create_turn(conn, "삭제 대상 대화")
+        conn.execute("INSERT INTO qa_turn_mail VALUES (?,10)", (removed_turn,))
+    with closing(Store(data)) as mail, mail.batch() as conn:
+        publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "user"})
     with api.connect() as (client, app):
-        turn = client.get(f"/api/qa/turns/{tid}").json()
-        assert turn["status"] == "failed" and turn["error"] == "interrupted"
-        assert turn["events"][-1]["error"] == "interrupted"
-        assert turn["process"]["events"] == turn["events"]
+        assert client.get(f"/api/qa/conversations/{removed}").status_code == 404
+        for interrupted in (tid, other):
+            turn = client.get(f"/api/qa/turns/{interrupted}").json()
+            assert turn["status"] == "failed" and turn["error"] == "interrupted"
+            assert turn["events"][-1]["error"] == "interrupted"
+            assert turn["process"]["events"] == turn["events"]
         ids = ask(client)
         assert api.entered.wait(2)
         api.release.set()
@@ -505,7 +683,7 @@ def test_terminal_events_saved_and_retry_clears(api, ending):
         if ending == "stop":
             client.post(f"/api/qa/turns/{tid}/stop")
         elif ending == "timeout":
-            runner._timeout(runner._active)
+            timeout_turn(runner, tid)
         else:
             api.error = RuntimeError("private_details")
             api.release.set()
@@ -566,13 +744,16 @@ def test_all_ledger_sources_are_tracked_on_every_ending(api, ending):
             if ending == "stopped":
                 client.post(f"/api/qa/turns/{ids['turn_id']}/stop")
             elif ending == "timeout":
-                app.state.qa_runner._timeout(app.state.qa_runner._active)
+                timeout_turn(app.state.qa_runner, ids["turn_id"])
             else:
                 if ending == "failed":
                     api.error = RuntimeError("synthetic")
                 api.release.set()
                 wait_idle(app.state.qa_runner)
-            with source.reader() as conn:
+            with (
+                closing(open_chat_store(source.data_dir, source.config.config_dir)) as chat,
+                closing(chat.reader()) as conn,
+            ):
                 assert [
                     r[0]
                     for r in conn.execute(
@@ -603,7 +784,7 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
             if ending == "stopped":
                 client.post(f"/api/qa/turns/{ids['turn_id']}/stop")
             elif ending == "timeout":
-                app.state.qa_runner._timeout(app.state.qa_runner._active)
+                timeout_turn(app.state.qa_runner, ids["turn_id"])
             else:
                 if ending == "failed":
                     api.error = RuntimeError("synthetic")
@@ -620,7 +801,7 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
             source.close()
 
 
-def test_observed_draft_source_replacement_uses_existing_purge_trigger(api):
+def test_observed_draft_source_replacement_follows_committed_purge_event(api):
     with api.connect() as (client, app):
         source = open_store(api.settings.data_dir, api.settings.config_dir)
         try:
@@ -637,7 +818,10 @@ def test_observed_draft_source_replacement_uses_existing_purge_trigger(api):
             with source.batch() as conn:
                 publish(conn, MAIL_PURGED, {"mail_id": 10, "reason": "restored_replaced", "by": 20})
             assert client.get(f"/api/qa/conversations/{ids['conversation_id']}").status_code == 200
-            with source.reader() as conn:
+            with (
+                closing(open_chat_store(source.data_dir, source.config.config_dir)) as chat,
+                closing(chat.reader()) as conn,
+            ):
                 assert [r[0] for r in conn.execute("SELECT mail_id FROM qa_turn_mail")] == [20]
             with source.batch() as conn:
                 publish(conn, MAIL_PURGED, {"mail_id": 20, "reason": "user"})
@@ -656,7 +840,13 @@ def test_evidence_mode_roundtrip_and_preserve_when_omitted(api):
         assert client.put(path, json={**limits, "max_calls": 9}).json()["limits"]["evidence_mode"] == "direct"
         assert client.put(path, json={**limits, "evidence_mode": "invalid"}).status_code == 422
         assert client.get("/api/qa/settings").json()["limits"] == dict(
-            max_calls=9, time_limit_s=90, evidence_mode="direct", parallel_subagents="off"
+            max_calls=9,
+            time_limit_s=90,
+            evidence_mode="direct",
+            parallel_subagents="off",
+            auto_compact=True,
+            auto_compact_pct=100,
+            max_concurrent=3,
         )
 
 

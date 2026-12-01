@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import MIGRATIONS, handlers, open_store
+from mailmgr.app.assembly import MIGRATIONS, handlers, open_eval_store, open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.jobs import JobRunner, JobState
@@ -34,6 +34,7 @@ def test_sample_search_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     copied = tmp_path / "release"
     shutil.copytree(RELEASE, copied)
     store = open_store(tmp_path / "data")
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     runtime = SearchRuntime(Settings(data_dir=store.data_dir))
     try:
         store.migrate(MIGRATIONS)
@@ -54,19 +55,21 @@ def test_sample_search_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert runner.run(jid) == JobState.DONE, runner._load(jid)["error"]
         capture.close()
         runtime.release_build()
-        with store.batch() as conn:
-            assert import_sample_questions(conn, copied) == 96
+        with evaluation.batch() as conn:
+            assert import_sample_questions(conn, copied, mail_conn=store.writer) == 96
         service = runtime.service(store.writer)
         assert service.reranker is None  # 기본은 리랭커 끔
 
-        result = run_evaluation(store.writer, service, mode="hybrid")
+        result = run_evaluation(store.writer, service, eval_conn=evaluation.writer, mode="hybrid")
         # 조각 칸 분리(검색 v6) 뒤에도 조정 결과(2026-11-09, Recall@10 0.979)를 지킨다.
         assert result["recall_at_10"] >= 0.97, result["recall_at_10"]
         # 수용 기준: 한국어 질문으로 영어 메일을 찾는다(샘플 english 유형 전부 상위 10 안).
         assert result["by_type"]["english"]["recall_at_10"] == 1.0, result["by_type"]["english"]
 
         # 첨부를 빼고 찾으면 첨부 조각 위치가 결과에 나오지 않는다.
-        questions = [r["question"] for r in store.writer.execute("SELECT question FROM search_eval_question")]
+        questions = [
+            r["question"] for r in evaluation.writer.execute("SELECT question FROM search_eval_question")
+        ]
         for question in questions[:10]:
             body_only = service.search(store.writer, question, rewrite=False, attachments=False)
             assert all(
@@ -87,4 +90,5 @@ def test_sample_search_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
     finally:
         runtime.close()
+        evaluation.close()
         store.close()

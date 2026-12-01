@@ -9,11 +9,12 @@ import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
+from contextlib import closing
 from functools import partial
 from time import monotonic
 from typing import Any, TypeVar
 
-from mailmgr.app.assembly import gateway, handlers
+from mailmgr.app.assembly import follow_chat_purges, gateway, handlers, open_chat_store, open_eval_store
 from mailmgr.app.build.runs import (
     BUILD_JOBS,
     OUTLOOK_SYNC,
@@ -25,7 +26,7 @@ from mailmgr.app.build.runs import (
 )
 from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
-from mailmgr.app.reset_relink import relink
+from mailmgr.app.reset_relink import relink, relink_chat
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import config_store
 from mailmgr.core.config.start_date import load_cutoff
@@ -476,6 +477,7 @@ class BuildWorker:
         # 적재 스레드는 묶음 트랜잭션을 이어 열므로 요청 쪽 쓰기가 기다리면 양보한다(쓰기 잠금 공정성).
         store = Store(self.settings.data_dir, config=config_store(self.settings.config_dir), background=True)
         try:
+            follow_chat_purges(store, open_chat_store(store.data_dir, store.config.config_dir))
             with store.batch() as conn:
                 conn.execute(
                     "UPDATE build SET state='queued',pause_reason=NULL WHERE state='paused'"
@@ -604,6 +606,9 @@ class BuildWorker:
                         # 초기화 뒤 직접 고친 결정·답한 판단 요청을 판정 전에 같은 메일에 다시 잇는다.
                         with store.batch() as conn:
                             relink(conn)
+                        if store.writer.execute("SELECT 1 FROM reset_mail_key LIMIT 1").fetchone():
+                            with closing(open_chat_store(store.data_dir, store.config.config_dir)) as chat:
+                                relink_chat(chat, store.writer)
                     state = runner.run(jid, stop_requested=lambda: self._boundary(store, bid))
                     if step["kind"] == "interpretation.recent":
                         with store.batch() as conn:
@@ -672,7 +677,8 @@ class BuildWorker:
                 log_run(self.settings, row["kind"], "gpu_busy")
             if row["kind"] == "nightly" and final == "done" and self.runtime is not None:
                 try:
-                    self.runtime.evaluate_if_changed(store)
+                    with closing(open_eval_store(store.data_dir, store.config.config_dir)) as evaluation:
+                        self.runtime.evaluate_if_changed(store, evaluation)
                 except Exception as exc:
                     # 평가 실패는 수집 완료를 되돌리지 않는다. 다음 야간 실행에서 재시도한다.
                     logging.getLogger(__name__).warning("검색 평가 실행 실패: %s", type(exc).__name__)

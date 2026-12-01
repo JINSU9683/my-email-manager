@@ -173,10 +173,8 @@ def test_v3_rebuilds_keywords_without_touching_v2_vectors(tmp_path: Path, fail_o
         assert store.migrate(MIGRATIONS) == [
             ("search", 3),
             ("search", 4),
-            ("search", 5),
             ("search", 6),
             ("search", 7),
-            ("search", 8),
             ("search", 9),
             ("search", 10),
             ("search", 11),

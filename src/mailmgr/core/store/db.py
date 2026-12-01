@@ -94,24 +94,31 @@ def _gate(db_path: Path) -> _WriteGate:
 
 
 class Store:
-    """메일 저장소: 데이터 폴더의 `mail.db`와 원본 파일 보관소.
+    """데이터 폴더의 SQLite 파일 하나. 원본 파일 보관소는 mail.db에서 쓴다.
 
     `background=True`는 적재 스레드처럼 쓰기 트랜잭션을 이어 여는 쪽이다. 같은 프로세스의 다른 저장소가
     쓰기를 기다리거나 쓰는 동안에는 다음 트랜잭션을 열지 않고 양보한다(최대 `WRITE_WAIT_S`).
     """
 
     def __init__(
-        self, data_dir: Path, *, config: ConfigStore | None = None, background: bool = False
+        self,
+        data_dir: Path,
+        *,
+        db_file: str = DB_FILE,
+        config: ConfigStore | None = None,
+        background: bool = False,
     ) -> None:
         self.config = config or default_config_store()
         self.data_dir = data_dir
         data_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = data_dir / DB_FILE
-        self.blobs = BlobStore(data_dir / BLOB_DIR)
+        self.db_path = data_dir / db_file
+        if db_file == DB_FILE:
+            self.blobs = BlobStore(data_dir / BLOB_DIR)
         self.background = background
         self._gate = _gate(self.db_path)
         self._writer: sqlite3.Connection | None = None
         self._close_callbacks: list[Callable[[], None]] = []
+        self._commit_callbacks: list[Callable[[sqlite3.Connection], None]] = []
 
     @property
     def writer(self) -> sqlite3.Connection:
@@ -157,6 +164,8 @@ class Store:
             conn.execute("COMMIT")
         finally:
             self._leave()
+        for callback in self._commit_callbacks:
+            callback(conn)
 
     def _leave(self) -> None:
         gate = self._gate
@@ -182,6 +191,11 @@ class Store:
             if (m.namespace, m.version) in done:
                 continue
             with self.batch() as tx:
+                if tx.execute(
+                    "SELECT 1 FROM schema_migration WHERE namespace=? AND version=?",
+                    (m.namespace, m.version),
+                ).fetchone():
+                    continue
                 for statement in _split_sql(m.sql):
                     tx.execute(statement)
                 tx.execute(
@@ -194,7 +208,12 @@ class Store:
         """이 저장소 수명에 조립한 외부 자원을 연결한다. core는 자원의 구현을 알지 않는다."""
         self._close_callbacks.append(callback)
 
+    def on_commit(self, callback: Callable[[sqlite3.Connection], None]) -> None:
+        """묶음이 커밋되고 쓰기 순서를 양보한 뒤 부른다."""
+        self._commit_callbacks.append(callback)
+
     def close(self) -> None:
+        self._commit_callbacks.clear()
         callbacks, self._close_callbacks = self._close_callbacks, []
         for callback in reversed(callbacks):
             callback()

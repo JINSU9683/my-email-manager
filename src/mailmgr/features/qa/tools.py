@@ -512,6 +512,7 @@ class CallOutcome:
     status: Literal["done", "failed"]
     started: float
     ended: float
+    mail_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -943,6 +944,9 @@ class Executor:
         skill = next(s for s in self.deps.skills if s.name == name)
         return skill_result(skill, TOOL_RESULT_CHARS)
 
+    def keep_read_skills(self, names: Iterable[str]) -> None:
+        self._read_skills.intersection_update(names)
+
     def _repeat(self, prepared: _Prepared, numbers: Sequence[int], *, same_response: bool = False) -> str:
         name = prepared.call.name
         direct_search = name == "semantic_search" and self.evidence_mode == "direct"
@@ -1207,8 +1211,16 @@ class Executor:
 
     def _execute_outcome(self, call: ToolCall) -> CallOutcome:
         started = self.budget.elapsed
+        seen = self.ledger.mark()
         text = self.execute(call)
-        return CallOutcome(text, self.search_summary, "done", started, self.budget.elapsed)
+        return CallOutcome(
+            text,
+            self.search_summary,
+            "done",
+            started,
+            self.budget.elapsed,
+            tuple(self.ledger.mails_since(seen)),
+        )
 
     def _execute_batch_main(self, entry: _BatchCall) -> None:
         offset, started = len(self.steps), self.budget.elapsed
@@ -1273,7 +1285,9 @@ class Executor:
         result = _renumber(run.result, self.ledger.absorb(run.ledger))
         entry.numbers = result.evidence
         text = self._finish(prepared, result, first_number, run.started, ended=run.ended)
-        return CallOutcome(text, self.search_summary, "done", run.started, run.ended)
+        return CallOutcome(
+            text, self.search_summary, "done", run.started, run.ended, tuple(sorted(run.ledger.mail_ids))
+        )
 
     def execute_batch(self, calls: Sequence[ToolCall]) -> list[CallOutcome]:
         if not self.parallel or sum(call.name in SUBAGENT_TOOLS for call in calls) < 2:

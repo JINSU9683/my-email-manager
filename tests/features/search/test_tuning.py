@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from mailmgr.app.assembly import handlers, open_store
+from mailmgr.app.assembly import handlers, open_eval_store, open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import default_config_store
@@ -61,6 +61,7 @@ def test_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if not copied.exists():
         shutil.copytree(ROOT / "pst_sample" / "2026-11-08_v1.0.0", copied)
     store = open_store(root / "data")
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     runtime = SearchRuntime(Settings(data_dir=store.data_dir))
     report: dict[str, Any] = {"seed": SEED, "notes": []}
     try:
@@ -86,8 +87,8 @@ def test_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             finally:
                 capture.close()
                 runtime.release_build()
-        assert import_sample_questions(conn, copied) == 96
-        questions = conn.execute(
+        assert import_sample_questions(evaluation.writer, copied, mail_conn=store.writer) == 96
+        questions = evaluation.writer.execute(
             "SELECT * FROM search_eval_question WHERE source='sample' ORDER BY id"
         ).fetchall()
         train, holdout = _split(questions)
@@ -252,6 +253,7 @@ def test_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (SCRATCH / "p1_tuning_measurements.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     finally:
         runtime.close()
+        evaluation.close()
         store.close()
 
 
@@ -339,6 +341,7 @@ def test_final_reranker_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
     root = Path(os.environ["MAILMGR_TUNING_DATA"])
     store = open_store(root / "data")
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     runtime = SearchRuntime(Settings(data_dir=store.data_dir))
     model = LocalReranker()
     path = SCRATCH / "p1_tuning_measurements.json"
@@ -346,7 +349,7 @@ def test_final_reranker_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     tuning = SearchTuning(**{**report["selected"], "bm25": tuple(report["selected"]["bm25"])})
     try:
         runtime._unload_ollama()
-        questions = store.writer.execute(
+        questions = evaluation.writer.execute(
             "SELECT * FROM search_eval_question WHERE source='sample' ORDER BY id"
         ).fetchall()
         train, holdout = _split(questions)
@@ -374,6 +377,7 @@ def test_final_reranker_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         model.unload()
         runtime.close()
+        evaluation.close()
         store.close()
 
 
@@ -384,9 +388,16 @@ def test_final_rewrite_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     root = Path(os.environ["MAILMGR_TUNING_DATA"])
     store = open_store(root / "data")
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     runtime = SearchRuntime(Settings(data_dir=store.data_dir))
     try:
-        result = run_evaluation(store.writer, runtime.service(store.writer), rewrite=True, rerank=False)
+        result = run_evaluation(
+            store.writer,
+            runtime.service(store.writer),
+            eval_conn=evaluation.writer,
+            rewrite=True,
+            rerank=False,
+        )
         path = SCRATCH / "p1_tuning_measurements.json"
         report = json.loads(path.read_text(encoding="utf-8"))
         report.setdefault("rewrite_before_calendar_fix", report["comparison"]["rewrite+RRF"])
@@ -397,4 +408,5 @@ def test_final_rewrite_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     finally:
         runtime.close()
+        evaluation.close()
         store.close()

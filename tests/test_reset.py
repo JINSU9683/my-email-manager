@@ -8,8 +8,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import ToolMessage
 
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.app.reset import (
     CARRY_TABLES,
     DROP_TABLES,
@@ -23,6 +24,8 @@ from mailmgr.app.reset import (
     request_reset,
 )
 from mailmgr.core.store import Store
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.transcript import Transcript
 
 STAMP = "20261130-153000"
 
@@ -78,19 +81,6 @@ def _seed(data_dir: Path) -> None:
                 "INSERT INTO thread_member(mail_id,thread_id,link_basis) VALUES (?,5,'root')", [(1,), (2,)]
             )
             c.execute("INSERT INTO thread_card_favorite(thread_id) VALUES (5)")
-            c.execute("INSERT INTO qa_conversation(id,title,created_at,updated_at) VALUES (1,'대화','t','t')")
-            c.execute(
-                "INSERT INTO qa_turn(id,conversation_id,seq,question,status,answer_md,started_at)"
-                " VALUES (1,1,1,'질문','done','답 [1]','t')"
-            )
-            c.execute("INSERT INTO qa_citation(id,turn_id,number,kind,mail_id) VALUES (1,1,1,'mail',1)")
-            c.execute(
-                "INSERT INTO qa_citation_excerpt(citation_id,seq,text,fallback,owner_kind,part,attachment_id)"
-                " VALUES (1,0,'근거',0,'attachment','body',7)"
-            )
-            c.execute("INSERT INTO qa_citation_mail(citation_id,seq,mail_id) VALUES (1,0,4)")
-            c.execute("INSERT INTO qa_turn_mail(turn_id,mail_id) VALUES (1,2)")
-            c.execute("INSERT INTO qa_eval_run(started_at,questions) VALUES ('t',3)")
             c.execute(
                 "INSERT INTO llm_endpoint(name,kind,base_url,allowed) VALUES ('company','openai','http://c/v1','[]')"
             )
@@ -128,6 +118,37 @@ def _seed(data_dir: Path) -> None:
             c.execute(
                 "INSERT INTO purge_tombstone(search_key,internet_message_id,purged_at)"
                 " VALUES ('SK9','<z@x>','t')"
+            )
+        with closing(open_chat_store(data_dir)) as chat, chat.batch() as c:
+            c.execute("INSERT INTO qa_conversation(id,title,created_at,updated_at) VALUES (1,'대화','t','t')")
+            c.execute(
+                "INSERT INTO qa_turn(id,conversation_id,seq,question,status,answer_md,started_at)"
+                " VALUES (1,1,1,'질문','done','답 [1]','t')"
+            )
+            c.execute("INSERT INTO qa_citation(id,turn_id,number,kind,mail_id) VALUES (1,1,1,'mail',1)")
+            c.execute(
+                "INSERT INTO qa_citation_excerpt(citation_id,seq,text,fallback,owner_kind,part,attachment_id)"
+                " VALUES (1,0,'근거',0,'attachment','body',7)"
+            )
+            c.execute("INSERT INTO qa_citation_mail(citation_id,seq,mail_id) VALUES (1,0,4)")
+            c.execute("INSERT INTO qa_turn_mail(turn_id,mail_id) VALUES (1,2)")
+            ledger = Ledger()
+            ledger.turn_id = 1
+            ledger.add_meta(2, {"mail_id": 2})
+            Transcript().append(
+                c,
+                1,
+                1,
+                [ToolMessage("이전 도구 결과", tool_call_id="saved")],
+                [[2]],
+                ledger_state=ledger.dump(),
+            )
+        with closing(open_eval_store(data_dir)) as evaluation, evaluation.batch() as c:
+            c.execute("INSERT INTO qa_eval_run(started_at,questions) VALUES ('t',3)")
+            c.execute("INSERT INTO search_eval_question VALUES ('Q1','q','[1]','fact','sample',1)")
+            c.execute(
+                "INSERT INTO search_eval_run(started_at,settings,recall_at_10,mrr,by_type,timings)"
+                " VALUES ('t','{}',1,1,'{}','{}')"
             )
     finally:
         store.close()
@@ -205,7 +226,7 @@ def test_mail_data_is_dropped(old: Path) -> None:
     assert outcome.backup == backup
     store = _new(old)
     try:
-        for table in ("mail", "attachment", "thread", "job", "qa_eval_run"):
+        for table in ("mail", "attachment", "thread", "job"):
             assert _rows(store, f"SELECT COUNT(*) FROM {table}") == [(0,)], table  # noqa: S608
         builds = _rows(store, "SELECT kind,state FROM build")
         assert builds == []
@@ -222,6 +243,11 @@ def test_mail_data_is_dropped(old: Path) -> None:
         assert _rows(previous, "SELECT COUNT(*) FROM mail") == [(4,)]
     finally:
         previous.close()
+    with closing(open_eval_store(old)) as evaluation, closing(open_eval_store(backup)) as old_eval:
+        for table in ("qa_eval_run", "search_eval_question", "search_eval_run"):
+            query = f"SELECT COUNT(*) FROM {table}"  # noqa: S608
+            assert _rows(evaluation, query) == [(0,)]
+            assert _rows(old_eval, query) == [(1,)]
     assert (backup / REQUEST_FILE).exists() and not (old / REQUEST_FILE).exists()
     assert not pending_reset(old)
 
@@ -244,11 +270,14 @@ def test_user_inputs_are_carried(old: Path) -> None:
         assert _rows(store, "SELECT request_id,choice,note FROM decision_answer") == [
             (10, "record_only", "메모")
         ]
-        assert _rows(store, "SELECT mail_id FROM qa_citation") == [(-1,)]
-        assert _rows(store, "SELECT mail_id FROM qa_turn_mail") == [(-2,)]
-        assert _rows(store, "SELECT mail_id FROM qa_citation_mail") == [(-4,)]
-        assert _rows(store, "SELECT attachment_id FROM qa_citation_excerpt") == [(None,)]
-        assert _rows(store, "SELECT answer_md FROM qa_turn") == [("답 [1]",)]
+        with closing(open_chat_store(old)) as chat:
+            assert _rows(chat, "SELECT mail_id FROM qa_citation") == [(-1,)]
+            assert _rows(chat, "SELECT mail_id FROM qa_turn_mail") == [(-2,)]
+            assert _rows(chat, "SELECT mail_id FROM qa_citation_mail") == [(-4,)]
+            assert _rows(chat, "SELECT attachment_id FROM qa_citation_excerpt") == [(None,)]
+            assert _rows(chat, "SELECT answer_md FROM qa_turn") == [("답 [1]",)]
+            assert _rows(chat, "SELECT mail_ids FROM qa_message") == [("[-2]",)]
+            assert _rows(chat, "SELECT json_extract(entry,'$.mail_id') FROM qa_ledger") == [(-2,)]
         keys = _rows(
             store, "SELECT old_mail_id,message_id,search_key,new_mail_id FROM reset_mail_key ORDER BY 1"
         )

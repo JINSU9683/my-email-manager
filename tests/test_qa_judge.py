@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from mailmgr.app import cli
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_eval_store, open_store
 from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore
 from mailmgr.core.llm.config import list_endpoints, list_models, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.defaults import package_prompt
@@ -494,11 +494,11 @@ def test_cli_rejudge_writes_new_files_prints_summary_and_saves_nothing(store, tm
     assert "one.rejudged-external.jsonl" in out and "판정 정확" in out and "대체 채점 2문항" in out
     assert "채점 external" in out
     assert "2회 평균 판정 정확 0.50문항 (최소 0, 최대 1)" in out
-    conn = store.reader()
+    results_store = open_eval_store(store.data_dir, store.config.config_dir)
     try:
-        assert persistence.get_eval(conn) is None
+        assert persistence.get_eval(results_store.writer) is None
     finally:
-        conn.close()
+        results_store.close()
 
 
 def test_cli_rejudge_rejects_answer_options(store, tmp_path, capsys):

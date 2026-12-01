@@ -162,9 +162,7 @@ def test_judging_runs_at_most_four_at_once():
     assert all(row["score"]["judged_correct"] is True for row in batch.rows.values())
 
 
-def test_finished_details_store_only_numbers(tmp_path):
-    from mailmgr.app.assembly import open_store
-
+def test_finished_details_store_only_numbers(eval_db):
     batch = answered([question("a"), question("b")])
     evaluation.judge_pending_rows(
         batch, evaluation.Judges(Judge({"질문 a": RuntimeError("x")}), Judge(), "external"), concurrency=1
@@ -172,14 +170,10 @@ def test_finished_details_store_only_numbers(tmp_path):
     got = evaluation.finish(batch)
     assert all("judge_by" not in d for d in got["details"])
     assert [d["judge_backup"] for d in got["details"]] == [True, False]
-    store = open_store(tmp_path / "data", tmp_path / "config")
-    try:
-        with store.batch() as conn:
-            persistence.save_eval(conn, got)
-        saved = persistence.get_eval(store.reader())
-        assert evaluation.summarize(saved["details"])["judge_backup"] == 1
-    finally:
-        store.close()
+    with eval_db.batch() as conn:
+        persistence.save_eval(conn, got)
+    saved = persistence.get_eval(eval_db.writer)
+    assert evaluation.summarize(saved["details"])["judge_backup"] == 1
 
 
 def test_aggregate_sums_backup_judging():

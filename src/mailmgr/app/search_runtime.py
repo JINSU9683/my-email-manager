@@ -363,14 +363,19 @@ class SearchRuntime:
             "reranker": self.reranker_choice(conn),
         }
 
-    def evaluate_if_changed(self, store: Store) -> bool:
+    def evaluate_if_changed(self, store: Store, evaluation: Store) -> bool:
         conn = store.writer
-        if conn.execute("SELECT 1 FROM search_eval_question WHERE enabled=1 LIMIT 1").fetchone() is None:
+        if (
+            evaluation.writer.execute("SELECT 1 FROM search_eval_question WHERE enabled=1 LIMIT 1").fetchone()
+            is None
+        ):
             return False
         self.configure(conn)
         configuration = self.configuration(conn)
         rerank = configuration["reranker"] is not None
-        latest = conn.execute("SELECT settings FROM search_eval_run ORDER BY id DESC LIMIT 1").fetchone()
+        latest = evaluation.writer.execute(
+            "SELECT settings FROM search_eval_run ORDER BY id DESC LIMIT 1"
+        ).fetchone()
         if latest:
             previous = json.loads(latest[0])
             if (
@@ -381,6 +386,11 @@ class SearchRuntime:
             ):
                 return False
         run_evaluation(
-            conn, self.service(conn), rewrite=True, rerank=rerank, settings={"configuration": configuration}
+            conn,
+            self.service(conn),
+            eval_conn=evaluation.writer,
+            rewrite=True,
+            rerank=rerank,
+            settings={"configuration": configuration},
         )
         return True

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import open_store, pin_embedding
+from mailmgr.app.assembly import open_eval_store, open_store, pin_embedding
 from mailmgr.core.embedding import LocalEmbedding
 from mailmgr.core.jobs import GpuLease, JobRunner, JobState
 from mailmgr.features.ingestion.com_job import COM_CAPTURE, ComCaptureJob, register_outlook
@@ -49,11 +49,14 @@ def test_search_scale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
     monkeypatch.setenv("HF_HUB_DISABLE_TELEMETRY", "1")
     store = open_store(data_dir)
+    evaluation = open_eval_store(store.data_dir, store.config.config_dir)
     embedding = LocalEmbedding()
     capture = None
     try:
         assert (
-            store.writer.execute("SELECT count(*) FROM search_eval_question WHERE enabled=1").fetchone()[0]
+            evaluation.writer.execute("SELECT count(*) FROM search_eval_question WHERE enabled=1").fetchone()[
+                0
+            ]
             > 0
         )
         model = store.writer.execute("SELECT value FROM setting WHERE key='embedding.model'").fetchone()
@@ -107,8 +110,9 @@ def test_search_scale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             == count
         )
         embedding.preload_query()
-        with store.batch() as conn:
-            measured = run_evaluation(conn, SearchService(embedding), rewrite=False, rerank=False)
+        measured = run_evaluation(
+            store.writer, SearchService(embedding), eval_conn=evaluation.writer, rewrite=False, rerank=False
+        )
         result = {
             key: measured[key]
             for key in (
@@ -131,4 +135,5 @@ def test_search_scale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         if capture is not None:
             capture.close()
         embedding.unload()
+        evaluation.close()
         store.close()

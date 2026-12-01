@@ -1,14 +1,15 @@
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
-from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable, _evaluation_thread
+from mailmgr.core.llm import load_endpoint, load_stage, save_endpoint, save_stage
+from mailmgr.core.llm.gateway import LlmUnavailable, _evaluation_thread
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.features.qa import store as qa_store_module
-from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.runner import Busy, QaRunner
-from mailmgr.features.qa.settings import Limits, save_limits
+from mailmgr.features.qa.settings import AGENT_STAGES, Limits, is_remote_only, qa_route, save_limits
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .conftest import add_mail
@@ -33,6 +34,194 @@ def wait_done(runner, tid):
 
 def make_runner(store, deps, **kwargs):
     return QaRunner(store.data_dir, lambda _: deps, config=store.config, **kwargs)
+
+
+def remote_stages(config):
+    endpoint = replace(
+        load_endpoint(config, "ollama"), name="qa-test-remote", base_url="http://127.0.0.1:8767/v1"
+    )
+    save_endpoint(config, endpoint)
+    for name in AGENT_STAGES:
+        save_stage(config, replace(load_stage(config, name), endpoint=endpoint.name))
+    assert is_remote_only(config)
+
+
+@pytest.fixture
+def controlled_questions(qa_store, monkeypatch):
+    from mailmgr.features.qa import runner as execution
+
+    add_mail(qa_store.writer, 1)
+    entered = {question: threading.Event() for question in ("first", "second", "cancelled")}
+    release = {question: threading.Event() for question in entered}
+    activity = []
+    routes = {}
+    original = execution.run
+
+    def run(question, *args, **kwargs):
+        kwargs["progress"](question)
+        kwargs["event"]({"type": "stage", "node": f"private-{question}"})
+        entered[question].set()
+        assert release[question].wait(5)
+        routes[question] = qa_route(qa_store.config, "qa_inquiry")[1].name
+        return original(question, *args, **kwargs)
+
+    monkeypatch.setattr(execution, "run", run)
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("list_mails"), tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+        activity=lambda: activity.append(1),
+    )
+    try:
+        yield runner, entered, release, activity, routes
+    finally:
+        for event in release.values():
+            event.set()
+        runner.close()
+
+
+def test_two_remote_conversations_run_concurrently(qa_store, monkeypatch):
+    from mailmgr.features.qa import runner as execution
+
+    remote_stages(qa_store.config)
+    add_mail(qa_store.writer, 1)
+    barrier = threading.Barrier(3, timeout=5)
+    original = execution.run
+    activity = []
+
+    def run(*args, **kwargs):
+        barrier.wait()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "run", run)
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: setup(tool("list_mails"), tool("submit_answer", answer="", not_found=[])),
+        config=qa_store.config,
+        activity=lambda: activity.append(1),
+    )
+    try:
+        with runner.reserve_evaluation():
+            _, first = runner.start(None, "first")
+            _, second = runner.start(None, "second")
+            barrier.wait()
+        assert wait_done(runner, first)["status"] == runner.status(second)["status"] == "done"
+        assert not activity
+    finally:
+        barrier.abort()
+        runner.close()
+
+
+def test_local_stage_runs_exclusively(qa_store, controlled_questions):
+    remote_stages(qa_store.config)
+    config = qa_store.config
+    endpoint = replace(
+        load_endpoint(config, "ollama"), name="qa-test-local", base_url="http://localhost:11434/v1"
+    )
+    save_endpoint(config, endpoint)
+    save_stage(config, replace(load_stage(config, "qa_inquiry"), endpoint=endpoint.name))
+    assert not is_remote_only(config)
+    runner, entered, release, activity, routes = controlled_questions
+    _, first = runner.start(None, "first")
+    assert entered["first"].wait(3)
+    _, second = runner.start(None, "second")
+    assert runner.status(second)["stage"] == "queued"
+    assert not entered["second"].is_set()
+    release["first"].set()
+    assert entered["second"].wait(3)
+    assert runner.status(first)["status"] == "done"
+    assert activity
+    release["second"].set()
+    assert wait_done(runner, second)["status"] == "done"
+    assert set(routes.values()) == {endpoint.name}
+
+    # 진행 중인 원격 실행은 로컬로 바뀐 연결을 그 실행이 끝날 때까지 쓰지 않는다.
+    remote_stages(config)
+    entered["first"].clear()
+    release["first"].clear()
+    _, first = runner.start(None, "first")
+    assert entered["first"].wait(3)
+    save_stage(config, replace(load_stage(config, "qa_inquiry"), endpoint=endpoint.name))
+    release["first"].set()
+    assert wait_done(runner, first)["status"] == "done"
+    assert routes["first"] == "qa-test-remote"
+
+
+def test_over_limit_queues_and_runs_later(qa_store, controlled_questions):
+    remote_stages(qa_store.config)
+    # 첫 실행이 진행 중일 때 대기열에 두 요청을 넣는다.
+    qa_store.config.update_yaml(
+        "settings.yaml", lambda doc: doc.setdefault("qa", {}).update(max_concurrent=1)
+    )
+    runner, entered, release, _, _ = controlled_questions
+    runner.start(None, "first")
+    assert entered["first"].wait(3)
+    _, second = runner.start(None, "second")
+    cid, cancelled = runner.start(None, "cancelled")
+    assert (runner.status(second)["status"], runner.status(second)["stage"]) == ("running", "queued")
+    assert runner.status(cancelled)["stage"] == "queued"
+    with pytest.raises(Busy):
+        runner.start(cid, "중복")
+    assert runner.stop(cancelled)
+    assert runner.status(cancelled)["status"] == "stopped"
+    release["first"].set()
+    assert entered["second"].wait(3)
+    assert not entered["cancelled"].is_set()
+    release["second"].set()
+    assert wait_done(runner, second)["status"] == "done"
+
+
+def test_status_and_stop_address_each_execution(qa_store, controlled_questions):
+    remote_stages(qa_store.config)
+    runner, entered, release, _, _ = controlled_questions
+    _, first = runner.start(None, "first")
+    _, second = runner.start(None, "second")
+    assert entered["first"].wait(3) and entered["second"].wait(3)
+    one, two = runner.status(first), runner.status(second)
+    assert one["stage"] == "first" and two["stage"] == "second"
+    assert "private-first" not in {item.get("node") for item in two["events"]}
+    assert "private-second" not in {item.get("node") for item in one["events"]}
+    assert runner.stop(first)
+    assert runner.status(first)["status"] == "stopped"
+    assert runner.status(second)["status"] == "running"
+    release["first"].set()
+    release["second"].set()
+    assert wait_done(runner, second)["status"] == "done"
+
+
+@pytest.mark.parametrize("ending", ["done", "stopped", "failed"])
+def test_finished_turn_keeps_last_main_context(qa_store, chat_db, monkeypatch, ending):
+    from mailmgr.features.qa import ports
+    from mailmgr.features.qa import runner as runner_module
+
+    ready, release = threading.Event(), threading.Event()
+    original = runner_module.run
+
+    def run(*args, **kwargs):
+        observe = kwargs["observe_context"]
+        observe(ports.MainContext(100, 8192, 200))
+        observe(ports.MainContext(900, 8192, 1800))
+        ready.set()
+        assert release.wait(timeout=5)
+        if ending == "failed":
+            raise RuntimeError("synthetic")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "run", run)
+    runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
+    expected = {"tokens": 900, "limit": 8192}
+    try:
+        _, tid = runner.start(None, "질문")
+        assert ready.wait(timeout=5)
+        assert runner.status(tid)["context"] == expected
+        if ending == "stopped":
+            assert runner.stop(tid)
+        release.set()
+        assert wait_done(runner, tid)["status"] == ending
+        assert qa_store_module.get_turn(chat_db.writer, tid)["context"] == expected
+    finally:
+        release.set()
+        runner.close()
 
 
 @pytest.mark.parametrize("interactive", [False, True])
@@ -82,18 +271,18 @@ def test_start_running_then_done(qa_store):
     runner.close()
 
 
-def test_second_start_raises_busy_and_progress_visible(qa_store):
+def test_same_conversation_busy_and_progress_visible(qa_store):
     entered, release = threading.Event(), threading.Event()
     deps = setup(
         tool("submit_answer", answer="", not_found=[]), after_call=lambda: (entered.set(), release.wait(5))
     )
     runner = make_runner(qa_store, deps)
-    _, tid = runner.start(None, "질문")
+    cid, tid = runner.start(None, "질문")
     assert entered.wait(2)
     try:
         assert runner.status(tid)["stage"] == "agent"
         with pytest.raises(Busy):
-            runner.start(None, "두번째")
+            runner.start(cid, "두번째")
         with pytest.raises(Busy):
             runner.run_once("평가", [])
     finally:
@@ -125,19 +314,19 @@ def test_stop_marks_stopped_and_discards_late_result(qa_store, monkeypatch):
     runner.close()
 
 
-def test_retry_reruns_same_turn(qa_store):
+def test_retry_reruns_same_turn(chat_db, qa_store):
     deps = setup(ToolsUnsupported("비밀 질문"), tool("submit_answer", answer="", not_found=[]))
     runner = make_runner(qa_store, deps)
     cid, tid = runner.start(None, "질문")
     assert wait_done(runner, tid)["error"] == "tools_unsupported"
     assert runner.retry(tid) == (cid, tid)
     assert wait_done(runner, tid)["status"] == "done"
-    assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 1
+    assert chat_db.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 1
     runner.close()
 
 
-def test_interrupted_turns_failed_on_startup(qa_store):
-    _, tid = qa_store_module.create_turn(qa_store.writer, "중단 질문")
+def test_interrupted_turns_failed_on_startup(chat_db, qa_store):
+    _, tid = qa_store_module.create_turn(chat_db.writer, "중단 질문")
     runner = make_runner(qa_store, setup())
     assert runner.status(tid)["error"] == "interrupted"
     runner.close()
@@ -162,7 +351,7 @@ def test_errors_map_to_code_without_message(qa_store, caplog, error, code):
     runner.close()
 
 
-def test_source_gone_fails_turn(qa_store):
+def test_source_gone_fails_turn(qa_store, chat_db):
     deps = setup(
         tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
@@ -171,41 +360,17 @@ def test_source_gone_fails_turn(qa_store):
     # 조회 근거 자체는 메일을 요구하지 않는다. 목록 근거의 없어진 메일은 실패한다.
     deps.llm.responses[0] = tool("list_mails")
     runner = make_runner(qa_store, deps)
-    _, tid = runner.start(None, "몇 통?")
+    cid, tid = runner.start(None, "몇 통?")
     assert wait_done(runner, tid)["error"] == "source_gone"
+    assert not chat_db.writer.execute("SELECT 1 FROM qa_message WHERE conversation_id=?", (cid,)).fetchone()
+    assert not chat_db.writer.execute("SELECT 1 FROM qa_ledger WHERE conversation_id=?", (cid,)).fetchone()
     runner.close()
 
 
-def test_run_once_does_not_store_conversation(qa_store):
+def test_run_once_does_not_store_conversation(chat_db, qa_store):
     runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
     assert runner.run_once("평가", []).answer.outcome == "unknown"
-    assert qa_store.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
-    runner.close()
-
-
-def test_summary_saved_with_final_answer(qa_store):
-    cid = None
-    for i in range(4):
-        cid, tid = qa_store_module.create_turn(qa_store.writer, f"이전 질문 {i}", conversation_id=cid)
-        qa_store_module.finish_turn(qa_store.writer, tid, Answer("이전 답변 " * 160, (), (), "answered", 0))
-    deps = setup(
-        LlmResult("메일 42의 이전 대화 요약", 1, "fake", "fake"),
-        # 묶어 세기는 메일 줄을 근거에 남기지 않아 시험 저장소에 메일이 없어도 된다.
-        tool("list_mails", group_by="date"),
-        tool("submit_answer", answer="", not_found=[]),
-        tool("list_mails", group_by="date"),
-        tool("submit_answer", answer="", not_found=[]),
-        input_chars=18500,  # 메인 도구 설명을 포함해 요약 전은 70%를 넘고, 요약 뒤에는 70% 이하다.
-    )
-    runner = make_runner(qa_store, deps)
-    _, tid = runner.start(cid, "이어 질문")
-    assert wait_done(runner, tid)["status"] == "done"
-    conversation = qa_store_module.get_conversation(qa_store.writer, cid)
-    assert conversation["summary"] == "메일 42의 이전 대화 요약"
-    assert conversation["summary_upto_seq"] == 3
-    _, tid = runner.start(cid, "다음 질문")
-    assert wait_done(runner, tid)["status"] == "done"
-    assert sum(stage == "qa_compact" for stage, _, _, _ in deps.llm.calls) == 1
+    assert chat_db.writer.execute("SELECT count(*) FROM qa_turn").fetchone()[0] == 0
     runner.close()
 
 
@@ -252,7 +417,9 @@ def test_grace_watchdog_marks_timeout_without_waiting_for_model(qa_store, monkey
     _, tid = runner.start(None, "질문")
     assert entered.wait(2)
     try:
-        runner._timeout(runner._active)
+        running = runner._turn_request(tid)
+        assert running is not None
+        runner._timeout(running)
         assert runner.status(tid)["error"] == "timeout"
         assert runner.status(tid)["answer_md"] is None
     finally:

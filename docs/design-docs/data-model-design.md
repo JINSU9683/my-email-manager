@@ -3,19 +3,21 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-11-17
+last_updated: 2026-12-02
 ---
 
 # 데이터 모델
 
-[ADR-0002](adr/0002-four-layer-data.md)의 4계층과 메일별 사용자 응답을 [ADR-0006](adr/0006-sqlite-single-store.md)의 SQLite 파일 하나와 원본 파일 폴더에 담고, 사용자 설정은 [ADR-0010](adr/0010-settings-folder-and-prompt-files.md)의 별도 설정 폴더에 두는 방법이다. 표 이름과 주요 열만 적는다. 정확한 자료형과 인덱스는 마이그레이션 코드가 기준이다.
+메일의 4계층과 메일별 사용자 응답은 `mail.db`와 원본 파일 폴더에 담는다([ADR-0002](adr/0002-four-layer-data.md), [ADR-0006](adr/0006-sqlite-single-store.md)). [ADR-0015](adr/0015-chat-transcript-store.md)에 따라 질문 대화와 평가 결과는 각각 `chat.db`, `eval.db`에 둔다. 사용자 설정은 별도 설정 폴더에서 관리한다([ADR-0010](adr/0010-settings-folder-and-prompt-files.md)). 표 이름과 주요 열만 적는다. 정확한 자료형과 인덱스는 마이그레이션 코드가 기준이다.
 
 ## 데이터 폴더
 
 메일 데이터는 저장소(Git)가 아니라 사용자 데이터 폴더에 둔다. 기본 위치는 `%LOCALAPPDATA%\MailManager\`이고 초기 구축에서 바꿀 수 있다.
 
 ```
-mail.db                 # SQLite(WAL): 메일·색인·사용자 응답·실행 상태
+mail.db                 # SQLite(WAL): 메일·색인·메일에 붙은 사용자 응답·처리 상태
+chat.db                 # SQLite(WAL): 질문 대화·턴·출처·메시지·문맥·삭제 사건 커서
+eval.db                 # SQLite(WAL): 답변·검색 평가 결과와 검색 평가 문항
 blobs/ab/abcdef…        # 원본 파일 보관소(SHA-256 이름, 앞 2글자 하위 폴더)
 okf/                    # 메일별 Markdown(정규화층, 다시 만들 수 있음)
 logs/                   # 앱 로그(메일 본문을 쓰지 않는다). qa-trace/는 질문 탭 상세 기록을 켰을 때만 생긴다
@@ -146,23 +148,45 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `decision_request_mail` | triage | 판단 요청에 묶인 메일과 묻게 된 이유 |
 | `decision_answer` | triage | 판단 응답(등재·기록 전용·제외·기타, 메모, 규칙으로 저장 여부) |
 | `setting` | app | 실행 상태와 기존 보조 설정(키·JSON). 임베딩 모델·차원, 구축·스케줄·GPU 상태, 검색 리랭커. 화면·Office·해석 시간대의 옛 키는 보존만 함 |
-| `search_eval_question` | search | 검색 평가 세트 문항 | `id`, `question`, `answer_mail_ids`(JSON), `type`, `source`(sample·user), `enabled` |
-| `search_eval_run` | search | 평가 실행 결과(숫자만) | `id`, `started_at`, `settings`(JSON 요약), `recall_at_10`, `mrr`, `by_type`(JSON), `timings`(JSON), `extra`(JSON, 기본 `'{}'`: `all_recall_at_10`·`coverage_at_10`과 `multi`·`cross_thread` 집계. 검색 마이그레이션 8) |
 | `build` | app | 화면에서 시작한 작업 묶음(initial·pst_add·retry·rebuild_index)과 상태 |
 | `build_step` | app | 빌드의 단계 순서와 각 단계의 작업 번호(`job_id`) |
 | `llm_endpoint` | core.llm | 이전 연결 설정 보존용. 내보내기 뒤 `settings.yaml` 사용 |
 | `llm_model` | core.llm | 이전 모델 목록 보존용. 내보내기 뒤 `settings.yaml` 사용 |
 | `llm_stage`·`llm_stage_history` | core.llm | 이전 단계·프롬프트·이력 보존용. 내보내기 뒤 YAML·Markdown·`.history` 사용 |
 | `purge_tombstone` | core.store | 완전 삭제한 메일의 SearchKey·Message-ID |
+
+### 질문 대화 (`chat.db`)
+
+| 표 | 소유 | 내용 |
+|---|---|---|
 | `qa_conversation` | qa | 질문 대화(제목, 오래된 턴의 요약) |
-| `qa_turn` | qa | 턴: 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적 |
+| `qa_turn` | qa | 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적, 문맥 사용량·한도 |
 | `qa_citation`·`qa_citation_excerpt`·`qa_citation_mail` | qa | 턴의 출처(메일 또는 조회 조건), 근거 문장, 조회 조건 출처가 보여 줄 메일 |
 | `qa_turn_mail` | qa | 턴의 답변·실행 과정에 내용이 남은 메일(완전 삭제 반영용) |
+| `qa_message` | qa | 대화와 턴의 사용자·모델·도구 메시지, 보인 메일 번호, 생성 시 연결 종류와 도구 호출 방식 |
+| `qa_ledger` | qa | 등록 턴을 포함한 대화의 근거·이미지 장부 |
+| `qa_skill_read` | qa | 대화에서 읽은 스킬 이름·내용 해시와 순서 |
+| `qa_context` | qa | 대화의 최근 메인 측정(모델·입력 토큰·한계·보낸 글자 수·유효 상태) |
+| `qa_compaction` | qa | 압축 시각·턴·계기·지시·요약·전후 토큰, 메인/글 방식, 대비책 사유와 자름 표시 |
+| `event_cursor` | qa | 마지막으로 반영한 메일 삭제 사건 번호 |
+
+### 평가 (`eval.db`)
+
+| 표 | 소유 | 내용 |
+|---|---|---|
 | `qa_eval_run` | qa | 답변 평가 결과(숫자만) |
+| `search_eval_question` | search | 검색 평가 세트 문항. 질문, 정답 메일 번호, 유형, 출처(sample·user), 활성 여부 |
+| `search_eval_run` | search | 검색 평가 실행 결과. 설정 요약, Recall@10, MRR, 유형별 지표, 응답 시간, 추가 지표 |
 
 - `decision_request`는 앱이 만들지만 응답과 묶여 있고 만료 기록이 사용자 경험에 남아야 하므로 사용자 입력 쪽에 둔다.
-- **질문 대화**는 에이전트가 만든 답변을 담지만 사용자가 나눈 대화 기록이므로 사용자 입력 쪽에 둔다. AI층·검색 색인을 다시 만들어도 남는다. 답을 만들며 읽은 메일 원문은 저장하지 않고, 근거 문장은 조각 번호가 아니라 글자로 저장한다(색인을 다시 만들어도 유효하다). qa 표는 `mail`로 가는 외래 키를 두지 않는다. 열과 규칙은 [질문 탭 설계](agent-qa-design.md#저장)에 있다.
+- **질문 대화**는 에이전트가 만든 답변을 담지만 사용자가 나눈 대화 기록이므로 사용자 입력 쪽에 둔다. AI층·검색 색인을 다시 만들어도 남는다. 이어 묻기에 쓴 원문 조각은 대화의 도구 결과와 장부에 남는다. 근거 문장은 글자로 보관해 색인을 다시 만들어도 유효하다. 파일 사이에는 `mail`로 가는 외래 키를 두지 않는다. 대화·메일 삭제 시 정리는 [질문 탭 문맥 관리](qa-context-management-design.md)에 따른다.
 - **완전 삭제 흔적**: 사용자가 완전 삭제한 메일도 PST나 메일함에는 남아 있어 다음 수집에서 다시 들어올 수 있다. 그래서 식별 키만 `purge_tombstone`에 남기고, 수집은 여기 있는 메일을 건너뛴다.
+
+### 질문·평가 DB 분리 마이그레이션
+
+`open_store`가 처음 열 때 새 파일에 스키마를 적용한다. `chat.db`의 qa 1은 대화·턴·출처·삭제 커서, 2는 메시지·장부·스킬, 3은 문맥 내역, 4~5는 압축 방식·대비책 사유·요약 자름을 추가한다. `eval.db`의 qa 및 search 평가 스키마는 각 파일의 `schema_migration`으로 관리한다.
+
+`mail.db`에서 대화 표 여섯 개(`qa_conversation`, `qa_turn`, `qa_citation`, `qa_citation_excerpt`, `qa_citation_mail`, `qa_turn_mail`)와 위 평가 표 세 개를 옮긴다. 원본 잠금 아래 행 수를 대조하고 번호 시퀀스와 기존 삭제 커서를 이어받는다. 복사 확인이 끝나면 옛 표와 질문 삭제·교체 트리거(`qa_purge_conversation`, `qa_replace_restored`)를 `mail.db`에서 제거한다. 중단 시 대상 파일의 `mail_split` 표식을 따라 원본에서 다시 채운다. [분리 결정](adr/0015-chat-transcript-store.md)
 
 ### 현재 등재 상태
 
@@ -190,7 +214,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 ## 삭제와 정리
 
 - **제외**: 표에서 지우지 않는다. 등재 상태만 바뀌고, 색인과 메일 Markdown이 이벤트를 받아 정리한다.
-- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)). 그 메일을 출처로 쓴 질문 대화도 지운다. 그 메일이 구성원인 스레드의 카드도 `mail.purged` 이벤트 기록과 같은 트랜잭션에서 지운다(`event` 표의 `AFTER INSERT` 트리거, 복원된 메일이 실제 메일로 대체될 때도 같다). `mail.purged`가 아웃박스 표에 기록될 때 qa의 트리거가 같은 트랜잭션에서 처리하며, 복원된 메일이 실제 메일로 대체된 경우(`restored_replaced`)에는 지우지 않고 출처를 대체 메일로 바꾼다([질문 탭 설계](agent-qa-design.md#완전-삭제-반영)). 이 트리거는 `event` 표에 걸려 있으므로 `event` 표를 다시 만드는 마이그레이션은 트리거도 다시 만들어야 한다.
+- **완전 삭제**: 그 메일의 모든 계층 행, 색인, 메일 Markdown, 다른 메일이 참조하지 않는 원본 파일을 지우고 `purge_tombstone`을 남긴다([보안 정책](../SECURITY.md)). 그 메일을 출처로 쓴 질문 대화도 지운다. 그 메일이 구성원인 스레드의 카드도 `mail.purged` 이벤트 기록과 같은 트랜잭션에서 지운다(`event` 표의 `AFTER INSERT` 트리거, 복원된 메일이 실제 메일로 대체될 때도 같다). 질문 러너는 커밋된 `mail.purged`를 읽고 `chat.db`에 반영한다. 복원 메일이 실제 메일로 교체된 경우(`restored_replaced`)는 관련 출처를 대체 번호로 바꾼다. [질문 대화 삭제 반영](agent-qa-design.md#완전-삭제-반영)
 - **정리 작업**: 어떤 행도 가리키지 않는 원본 파일과 오래된 이벤트를 주 1회 지운다.
 
 ## 대안과 선택 이유

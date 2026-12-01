@@ -19,13 +19,15 @@ from .conftest import FakeEmbedding, add_mail, indexer, run_index
 
 
 def test_candidates_review_toggle_and_selected_evaluation(
-    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    store: Store, eval_db: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with store.batch() as conn:
         add_mail(conn, 1, body="예산 승인 회의의 결정과 프로젝트 진행 상황을 알려 드립니다.")
         add_mail(conn, 2, state="excluded")
         add_mail(conn, 3, state="record_only")
-        conn.execute("INSERT INTO search_eval_question VALUES('sample-a','예산','[1]','body','sample',1)")
+    eval_db.writer.execute(
+        "INSERT INTO search_eval_question VALUES('sample-a','예산','[1]','body','sample',1)"
+    )
     embedding = FakeEmbedding()
     run_index(indexer(store, embedding)[0])
     service = SearchService(embedding)

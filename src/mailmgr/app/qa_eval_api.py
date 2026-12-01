@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
+from mailmgr.app.assembly import open_eval_store
 from mailmgr.app.qa import release_qa_models
 from mailmgr.core.store import Store
 from mailmgr.features.qa import evaluation
@@ -42,20 +44,21 @@ def make_router(
     cancel = Event()
     state: dict[str, Any] = dict(status="idle", done=0, total=0, result=None, error=None)
 
+    def eval_store() -> Store:
+        mail = get_store()
+        return open_eval_store(mail.data_dir, mail.config.config_dir)
+
     def snapshot() -> dict[str, Any]:
         with guard:
             return dict(state)
 
     @router.get("")
     def status() -> dict[str, Any]:
-        get_runner().activity()
+        get_runner().evaluation_activity()
         current = snapshot()
         if current["status"] == "idle":
-            conn = get_store().reader()
-            try:
+            with closing(eval_store()) as store, closing(store.reader()) as conn:
                 saved = persistence.get_eval(conn)
-            finally:
-                conn.close()
             if saved:
                 # 고정 표 컬럼에 없는 최댓값·필수 검사는 숫자 details에서 다시 계산한다.
                 saved.update(evaluation.summarize(saved["details"]))
@@ -65,15 +68,17 @@ def make_router(
     @router.post("")
     def start(body: EvaluationInput) -> dict[str, Any]:
         source = get_store()
-        conn = source.reader()
         try:
-            questions = evaluation.load_questions(
-                conn, (body.qa_file,) if body.qa_file else (), body.followups
-            )
+            with (
+                closing(source.reader()) as conn,
+                closing(eval_store()) as store,
+                closing(store.reader()) as eval_conn,
+            ):
+                questions = evaluation.load_questions(
+                    conn, (body.qa_file,) if body.qa_file else (), body.followups, eval_conn=eval_conn
+                )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        finally:
-            conn.close()
         runner = get_runner()
         ready = Event()
         startup: list[str] = []
@@ -93,7 +98,7 @@ def make_router(
                     store.close()
 
             try:
-                with runner.reserve_evaluation():
+                with runner.reserve_evaluation() as local:
                     with guard:
                         state.update(status="running")
                     ready.set()
@@ -107,14 +112,10 @@ def make_router(
                         report=body.report,
                         resume=body.resume,
                         judge=get_judge(),
-                        before_judge=before_judge,
+                        before_judge=before_judge if local else lambda: None,
                     )
-                    store = Store(source.data_dir, config=source.config)
-                    try:
-                        with store.batch() as write:
-                            result["id"] = persistence.save_eval(write, result)
-                    finally:
-                        store.close()
+                    with closing(eval_store()) as store, store.batch() as write:
+                        result["id"] = persistence.save_eval(write, result)
                     with guard:
                         state.update(
                             status="stopped" if cancel.is_set() else "done",
@@ -134,7 +135,7 @@ def make_router(
                 ready.set()
 
         with guard:
-            if state["status"] in {"starting", "running"} or runner.busy():
+            if state["status"] in {"starting", "running"}:
                 raise HTTPException(409, "질문 또는 답변 평가가 실행 중입니다")
             cancel.clear()
             state.update(

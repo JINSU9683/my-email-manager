@@ -2,12 +2,13 @@
 
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.core.config.profile import Profile, save_profile
 from mailmgr.core.store import Store
 
@@ -64,3 +65,15 @@ def qa_store(tmp_path: Path) -> Iterator[Store]:
     save_profile(store.config, Profile(("홍길동", "Hong"), ("me@x",)))
     yield store
     store.close()
+
+
+@pytest.fixture
+def chat_db(qa_store: Store) -> Iterator[Store]:
+    with closing(open_chat_store(qa_store.data_dir, qa_store.config.config_dir)) as chat:
+        yield chat
+
+
+@pytest.fixture
+def eval_db(qa_store: Store) -> Iterator[Store]:
+    with closing(open_eval_store(qa_store.data_dir, qa_store.config.config_dir)) as evaluation:
+        yield evaluation

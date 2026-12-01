@@ -5,7 +5,7 @@ import pytest
 
 from features.qa.fakes import BODY, setup
 from mailmgr.app import cli, qa, search_runtime
-from mailmgr.app.assembly import open_store
+from mailmgr.app.assembly import open_eval_store, open_store
 from mailmgr.features.qa import explore_bench
 from mailmgr.features.qa.runner import QaRunner
 
@@ -71,9 +71,9 @@ def test_bench_semantic_search_repeats_and_rejudges_without_exposing_report_text
     if use_old_conditions:
         assert output.splitlines().count("옛 조건 variants 1건·people 1건은 버렸습니다") == 1
     assert all(marker not in output for marker in (BODY, "합성 질문", "합성 판정"))
-    store = open_store(data, config)
+    store = open_eval_store(data, config)
     try:
-        with store.reader() as conn:
+        with store.writer as conn:
             assert conn.execute("SELECT COUNT(*) FROM qa_eval_run").fetchone()[0] == 0
     finally:
         store.close()
