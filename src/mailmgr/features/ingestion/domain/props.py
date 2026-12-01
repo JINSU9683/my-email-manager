@@ -167,9 +167,10 @@ def decode_mail_text(
     *,
     fallback_codecs: tuple[str, ...] = ("utf-8", "cp949"),
     replacement_codec: str | None = None,
+    prefer_korean: bool = True,
 ) -> str:
     """문자셋 표시가 잘못되었을 수 있는 메일의 바이트를 읽는다."""
-    if codec and not data.isascii() and is_western_codec(codec):
+    if prefer_korean and codec and not data.isascii() and is_western_codec(codec):
         return recover_korean_text(data) or data.decode(codec, errors="replace")
     candidates = tuple(dict.fromkeys(c for c in (codec, *fallback_codecs) if c))
     for candidate in candidates:

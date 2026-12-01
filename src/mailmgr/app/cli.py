@@ -189,6 +189,9 @@ def main(argv: list[str] | None = None) -> None:
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    redecode = repair.add_parser("redecode", help="저장된 원본에서 깨진 메일 속성 보정")
+    redecode.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    redecode.add_argument("--dry-run", action="store_true", help="변경 건수와 예시만 보기")
     images = repair.add_parser("reinterpret-images", help="기존 이미지 해석·요약·색인·OKF 문서 다시 만들기")
     images.add_argument("--data-dir", type=Path, help="데이터 폴더")
     images.add_argument(
@@ -204,6 +207,7 @@ def main(argv: list[str] | None = None) -> None:
         notify,
         restored,
         subjects,
+        redecode,
         images,
         evaluate,
         bench_explore,
@@ -264,6 +268,14 @@ def main(argv: list[str] | None = None) -> None:
         if args.data_dir:
             settings = replace(settings, data_dir=args.data_dir.resolve())
         if code := reinterpret_images_command(settings, args.endpoints):
+            sys.exit(code)
+        return
+
+    if args.command == "repair" and args.repair_cmd == "redecode":
+        from mailmgr.app.redecode_cli import redecode_command
+
+        directory = args.data_dir.resolve() if args.data_dir else Settings.from_env().data_dir
+        if code := redecode_command(directory, dry_run=args.dry_run):
             sys.exit(code)
         return
 
