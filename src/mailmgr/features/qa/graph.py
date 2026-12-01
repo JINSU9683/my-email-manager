@@ -773,6 +773,7 @@ def build_graph(
                     style,
                     fits=not config.limit or needed <= config.limit - CONTEXT_MARGIN_TOKENS,
                 )
+                started, used = monotonic(), observed.usage()
                 compacted = compact_messages(
                     source,
                     llm=observed,
@@ -807,7 +808,17 @@ def build_graph(
             after = estimate(None, sum(map(message_chars, replacement)) + reserve, ratio)
             try:
                 on_compaction(
-                    Compaction(trigger, "", summary, before, after, compacted.method, compacted.reason),
+                    Compaction(
+                        trigger,
+                        "",
+                        summary,
+                        before,
+                        after,
+                        compacted.method,
+                        compacted.reason,
+                        monotonic() - started,
+                        observed.usage() - used,
+                    ),
                     replacement,
                 )
             except InterruptedError:

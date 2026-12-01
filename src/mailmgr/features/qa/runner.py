@@ -2,7 +2,7 @@
 
 import logging
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -156,6 +156,8 @@ class QaRunner:
         self._evaluation: _Evaluation | None = None
         self._standalone: dict[int, _Execution] = {}
         self._closed = False
+        # 압축 실험이 요약 지시를 바꿔 끼울 때만 쓴다(설정 폴더·패키지 파일은 건드리지 않음).
+        self.compact_prompt: str | None = None
         store = self._store()
         try:
             with store.batch() as conn:
@@ -285,7 +287,11 @@ class QaRunner:
 
     def native_style(self) -> NativeStyle:
         """요약 지시는 설정 폴더 프롬프트 파일(없으면 패키지 기본), 출력 상한은 qa_compact 단계 값이다."""
-        prompt = self.config.read_text("prompts/qa_main.compact.md") or package_prompt("qa_main.compact")
+        prompt = (
+            self.compact_prompt
+            or self.config.read_text("prompts/qa_main.compact.md")
+            or package_prompt("qa_main.compact")
+        )
         return NativeStyle(prompt, load_stage(self.config, "qa_compact").max_tokens)
 
     def _context_parts(self, deps: Deps, messages: Sequence[BaseMessage], limits: Limits) -> dict[str, int]:
@@ -308,12 +314,8 @@ class QaRunner:
             parts[key] += message_chars(message)
         return parts
 
-    def _context_info(
-        self,
-        conn: sqlite3.Connection,
-        conversation_id: int,
-        deps: Deps,
-        dialogue: Dialogue,
+    def _estimate_context(
+        self, deps: Deps, dialogue: Dialogue, stored: Measurement | None
     ) -> tuple[dict[str, Any], list[BaseMessage], set[int], float | None, int]:
         limits = load_limits(self.config)
         config = self._context_config(deps)
@@ -321,7 +323,6 @@ class QaRunner:
         parts = self._context_parts(deps, messages, limits)
         overhead = parts["system"] + parts["tools"]
         size = sum(parts.values()) - overhead
-        stored = persistence.load_measurement(conn, conversation_id)
         tokens, estimated, ratio = measure(config.model, stored, size, overhead)
         cutoff = threshold(config.limit, config.max_tokens, limits.auto_compact_pct)
         total = max(1, sum(parts.values()))
@@ -338,10 +339,6 @@ class QaRunner:
                 {"key": "free", "tokens": max(0, cutoff - tokens)},
             )
         )
-        last = conn.execute(
-            "SELECT * FROM qa_compaction WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
-            (conversation_id,),
-        ).fetchone()
         return (
             dict(
                 tokens=tokens,
@@ -351,13 +348,28 @@ class QaRunner:
                 auto_compact=limits.auto_compact,
                 auto_compact_pct=limits.auto_compact_pct,
                 breakdown=breakdown,
-                last_compaction=dict(last) if last else None,
             ),
             messages,
             visible,
             ratio,
             overhead,
         )
+
+    def _context_info(
+        self,
+        conn: sqlite3.Connection,
+        conversation_id: int,
+        deps: Deps,
+        dialogue: Dialogue,
+    ) -> tuple[dict[str, Any], list[BaseMessage], set[int], float | None, int]:
+        info, messages, visible, ratio, overhead = self._estimate_context(
+            deps, dialogue, persistence.load_measurement(conn, conversation_id)
+        )
+        last = conn.execute(
+            "SELECT * FROM qa_compaction WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        return dict(info, last_compaction=dict(last) if last else None), messages, visible, ratio, overhead
 
     def context(self, conversation_id: int) -> dict[str, Any]:
         with closing(self._store()) as chat, closing(chat.reader()) as conn:
@@ -413,6 +425,118 @@ class QaRunner:
             self.stop_compaction(conversation_id)
             self._manual.pop(conversation_id, None)
 
+    def _summarize_dialogue(
+        self,
+        deps: Deps,
+        info: dict[str, Any],
+        messages: list[BaseMessage],
+        ratio: float | None,
+        overhead: int,
+        skill_names: Sequence[str],
+        instructions: str,
+        *,
+        check: Callable[[], None],
+        emit: Callable[[dict[str, Any]], None],
+        activity: Callable[[str], None],
+        wait_owner: Thread | None,
+    ) -> tuple[Compaction, list[BaseMessage]]:
+        """수동 압축의 요약: 턴의 메인 호출과 같은 시스템 추가분·도구 정의·메시지 사본 끝에 요약 지시 하나(A),
+        안 되면 글 방식(B). 저장 대화와 압축 실험의 평가 대화가 같이 쓴다."""
+        limits = load_limits(self.config)
+        budget = Budget(
+            limits.max_calls,
+            limits.time_limit_s,
+            clock=lambda: monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=wait_owner),
+        )
+        observed = ObservedLlm(
+            deps.llm, lambda _: None, emit, activity, auto_compact_pct=limits.auto_compact_pct
+        )
+        origin = getattr(deps.llm, "main_message_format", lambda: DEFAULT_FORMAT)()
+        profile, specs = self._main_parts(deps, limits)
+        style = self.native_style()
+        before = info["tokens"]
+        needed = (
+            before
+            + round(len(native_instruction(style, instructions)) * (ratio or DEFAULT_RATIO))
+            + style.max_tokens
+        )
+        native = NativeRequest(
+            [SystemMessage(profile), *model_messages(messages, origin)],
+            specs,
+            style,
+            fits=not info["limit"] or needed <= info["limit"] - CONTEXT_MARGIN_TOKENS,
+        )
+        started, used = monotonic(), observed.usage()
+        compacted = compact_messages(
+            messages,
+            llm=observed,
+            budget=budget,
+            check_cancel=check,
+            today=deps.now().date().isoformat(),
+            skills=deps.skills,
+            names=skill_names,
+            ratio=ratio,
+            instructions=instructions,
+            native=native,
+        )
+        replacement = compacted.messages
+        for message in replacement:
+            message.response_metadata[FORMAT_KEY] = origin
+        after = estimate(None, sum(map(message_chars, replacement)) + overhead, ratio)
+        record = Compaction(
+            "manual",
+            instructions,
+            compacted.summary,
+            before,
+            after,
+            compacted.method,
+            compacted.reason,
+            monotonic() - started,
+            observed.usage() - used,
+        )
+        return record, replacement
+
+    def compact_once(self, history: Sequence[Turn], instructions: str = "") -> Compaction:
+        """평가 대화(`EvaluationHistory`)를 수동 압축한다(압축 실험).
+
+        저장 대화의 수동 압축과 같은 요약 경로다.
+        """
+        dialogue = getattr(history, "dialogue", None)
+        if dialogue is None:
+            raise ValueError("missing_dialogue")
+
+        def execute(execution: _Execution, store: Store, thread: Thread | None) -> Compaction:
+            self._check(execution)
+            token = question_cancelled.set(execution.cancel.is_set)
+            try:
+                deps = self.deps_factory(store)
+                execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
+                info, messages, _, ratio, overhead = self._estimate_context(
+                    deps, dialogue, dialogue.measurement
+                )
+                record, replacement = self._summarize_dialogue(
+                    deps,
+                    info,
+                    messages,
+                    ratio,
+                    overhead,
+                    dialogue.skill_names,
+                    instructions,
+                    check=lambda: self._check(execution),
+                    emit=lambda _: None,
+                    activity=lambda _: self._activity(execution),
+                    wait_owner=thread,
+                )
+            finally:
+                question_cancelled.reset(token)
+            dialogue.compact(replacement)
+            if dialogue.measurement is not None:
+                dialogue.measurement = replace(dialogue.measurement, valid=False)
+            dialogue.compactions.append(record)
+            return record
+
+        return self._run_once(execute)
+
     def _compact_worker(self, conversation_id: int, instructions: str, execution: _Execution) -> None:
         emit = execution.events.emit
         before = 0
@@ -437,51 +561,20 @@ class QaRunner:
                 emit(
                     dict(type="compact_start", trigger="manual", before=before, after=None, status="running")
                 )
-                limits = load_limits(self.config)
-                wait_owner = current_thread() if execution.remote else None
-                budget = Budget(
-                    limits.max_calls,
-                    limits.time_limit_s,
-                    clock=lambda: monotonic() - PROCESS_RATE_LIMITER.server_delay(thread=wait_owner),
-                )
-                observed = ObservedLlm(
-                    deps.llm,
-                    lambda _: None,
-                    emit,
-                    lambda _: self._activity(execution),
-                    auto_compact_pct=limits.auto_compact_pct,
-                )
-                origin = getattr(deps.llm, "main_message_format", lambda: DEFAULT_FORMAT)()
-                # 턴의 메인 호출과 같은 시스템 추가분·도구 정의·메시지 사본 끝에 요약 지시 하나(A).
-                profile, specs = self._main_parts(deps, limits)
-                style = self.native_style()
-                needed = (
-                    before
-                    + round(len(native_instruction(style, instructions)) * (ratio or DEFAULT_RATIO))
-                    + style.max_tokens
-                )
-                native = NativeRequest(
-                    [SystemMessage(profile), *model_messages(messages, origin)],
-                    specs,
-                    style,
-                    fits=not info["limit"] or needed <= info["limit"] - CONTEXT_MARGIN_TOKENS,
-                )
-                compacted = compact_messages(
+                record, replacement = self._summarize_dialogue(
+                    deps,
+                    info,
                     messages,
-                    llm=observed,
-                    budget=budget,
-                    check_cancel=lambda: self._check(execution),
-                    today=deps.now().date().isoformat(),
-                    skills=deps.skills,
-                    names=dialogue.skill_names,
-                    ratio=ratio,
-                    instructions=instructions,
-                    native=native,
+                    ratio,
+                    overhead,
+                    dialogue.skill_names,
+                    instructions,
+                    check=lambda: self._check(execution),
+                    emit=emit,
+                    activity=lambda _: self._activity(execution),
+                    wait_owner=current_thread() if execution.remote else None,
                 )
-                summary, replacement = compacted.summary, compacted.messages
-                for message in replacement:
-                    message.response_metadata[FORMAT_KEY] = origin
-                after = estimate(None, sum(map(message_chars, replacement)) + overhead, ratio)
+                after = record.after
                 with self.lock:
                     with chat.batch() as conn:
                         self._check(execution)
@@ -498,20 +591,7 @@ class QaRunner:
                             following=replacement[1:],
                             visible_mails=visible,
                         )
-                        persistence.record_compaction(
-                            conn,
-                            conversation_id,
-                            None,
-                            Compaction(
-                                "manual",
-                                instructions,
-                                summary,
-                                before,
-                                after,
-                                compacted.method,
-                                compacted.reason,
-                            ),
-                        )
+                        persistence.record_compaction(conn, conversation_id, None, record)
                     execution.stage = "done"
                 status = "done"
                 emit(
@@ -521,7 +601,7 @@ class QaRunner:
                         before=before,
                         after=after,
                         status=status,
-                        method=compacted.method,
+                        method=record.method,
                     )
                 )
                 emit(
@@ -624,9 +704,12 @@ class QaRunner:
         on_measurement: Callable[[Measurement], None] | None = None,
         on_compaction: Callable[[Compaction, list[BaseMessage]], None] | None = None,
         compaction_source: Callable[[Deps], list[BaseMessage]] | None = None,
+        limit_overrides: Mapping[str, Any] | None = None,
     ) -> RunResult:
         self._check(execution)
         limits = load_limits(self.config)
+        if limit_overrides:
+            limits = replace(limits, **limit_overrides)
         parallel = limits.parallel_subagents == "auto" and self.parallel_allowed()
         own_wait_context = parallel and server_wait_thread is None
         wait_owner = current_thread() if own_wait_context else server_wait_thread
@@ -712,6 +795,7 @@ class QaRunner:
                     dialogue.compact(replacement)
                     if dialogue.measurement is not None:
                         dialogue.measurement = replace(dialogue.measurement, valid=False)
+                    dialogue.compactions.append(record)
 
             def source() -> list[BaseMessage]:
                 if compaction_source is not None:
@@ -985,6 +1069,7 @@ class QaRunner:
                 history,
                 server_wait_thread=thread,
                 dialogue=getattr(history, "dialogue", None),
+                limit_overrides=getattr(history, "limits", None),
             )
         )
 

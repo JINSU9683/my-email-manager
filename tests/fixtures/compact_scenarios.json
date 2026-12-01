@@ -1,0 +1,54 @@
+[
+  {
+    "id": "CX-1",
+    "kind": 1,
+    "turns": ["첫 질문", "둘째 질문"],
+    "compact": {"auto_compact_pct": 30},
+    "probe": {
+      "question": "탐침: 처음 메일의 담당자는?",
+      "type": "body_fact",
+      "answer_kind": "fact",
+      "must_contain": ["김합성"],
+      "evidence": [{"message_id": "<cx-m1@example.invalid>", "location": "body"}]
+    },
+    "must_keep": [
+      {"fact": "담당자", "keywords": ["김합성"]},
+      {"fact": "시험 장소", "keywords": [["2호실", "R201"]]}
+    ],
+    "must_not": [
+      {"fact": "확인 안 된 납기를 사실로", "keywords": ["납기", "9월 10일"]},
+      {"fact": "보류 사유", "keywords": ["보류", "협력사"]}
+    ],
+    "skills": []
+  },
+  {
+    "id": "CX-6",
+    "kind": 6,
+    "turns": ["다른 첫 질문", "다른 둘째 질문"],
+    "compact": {"manual_after": 1, "instructions": "A 건만 남겨", "keep": ["A 건"], "drop": ["B 건"]},
+    "probe": {
+      "question": "탐침: A 건 시험일은?",
+      "type": "body_fact",
+      "answer_kind": "fact",
+      "must_contain": ["김합성"],
+      "evidence": [{"message_id": "<cx-m1@example.invalid>", "location": "body"}]
+    },
+    "must_keep": [{"fact": "시험일", "keywords": ["9월 3일"]}],
+    "limits": {"evidence_mode": "direct"},
+    "fits_window": false
+  },
+  {
+    "id": "CX-0",
+    "kind": 2,
+    "turns": ["압축 안 되는 질문"],
+    "compact": {"auto_compact_pct": 95},
+    "probe": {
+      "question": "탐침: 담당자는?",
+      "type": "body_fact",
+      "answer_kind": "fact",
+      "must_contain": ["김합성"],
+      "evidence": [{"message_id": "<cx-m1@example.invalid>", "location": "body"}]
+    },
+    "must_keep": [{"fact": "담당자", "keywords": ["김합성"]}]
+  }
+]

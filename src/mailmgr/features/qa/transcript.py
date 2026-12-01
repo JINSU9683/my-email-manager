@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 
 from mailmgr.core.llm.tools import json_messages
 from mailmgr.core.store import now_utc, savepoint
-from mailmgr.features.qa.compact import SUMMARY_KEY, Measurement, message_chars
+from mailmgr.features.qa.compact import SUMMARY_KEY, Compaction, Measurement, message_chars
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.ports import QaReadPort
@@ -117,6 +117,8 @@ class Dialogue:
     start_number: int = 1
     skill_names: list[str] = field(default_factory=list)
     measurement: Measurement | None = None
+    # 이 대화에서 일어난 압축 기록(평가·측정이 읽는다. 저장 대화는 qa_compaction 표에 남긴다).
+    compactions: list[Compaction] = field(default_factory=list)
 
     def append(self, messages: Sequence[BaseMessage], mail_ids: Sequence[list[int]]) -> None:
         for message, ids in zip(messages, mail_ids, strict=True):
@@ -169,11 +171,15 @@ class Dialogue:
 
 
 class EvaluationHistory(list[Turn]):
-    """평가 문항 하나의 메시지와 장부를 메모리에서 이어 쓴다."""
+    """평가 문항 하나의 메시지와 장부를 메모리에서 이어 쓴다.
 
-    def __init__(self) -> None:
+    limits를 주면 이 대화만 설정의 질문 제한 값(자동 압축·근거 방식 등)을 덮어쓴다(압축 실험).
+    """
+
+    def __init__(self, limits: Mapping[str, Any] | None = None) -> None:
         super().__init__()
         self.dialogue = Dialogue()
+        self.limits = dict(limits or {})
 
 
 class Transcript:

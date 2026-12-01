@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
@@ -12,7 +12,7 @@ from mailmgr.core.llm.gateway import ContextOverflow
 from mailmgr.core.llm.tools import ToolSpec, without_args
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER
-from mailmgr.features.qa.ports import DEFAULT_RATIO, MainContext, QaLlm
+from mailmgr.features.qa.ports import DEFAULT_RATIO, MainContext, QaLlm, TokenUsage
 from mailmgr.features.qa.skills import SKILL_MESSAGE_KEY, Skill, reinject
 
 SUMMARY_KEY = "qa_compaction_summary"
@@ -56,6 +56,9 @@ class Compaction:
     after: int
     method: str = TEXT
     reason: str | None = None
+    # 요약에 든 시간과 토큰(측정용, 저장하지 않는다).
+    seconds: float = 0.0
+    tokens: TokenUsage = field(default_factory=TokenUsage)
 
 
 @dataclass(frozen=True)

@@ -267,17 +267,27 @@ def load_qa_file(path: Path, conn: sqlite3.Connection, *, at: str = "final") -> 
 
     `at`은 시점 짝 문항에서 읽을 쪽(`base`·`final`)이다.
     """
-    current = ""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        messages = {m["id"]: m for m in _read_json_lines(path.parent / "messages.jsonl")}
+    except (OSError, ValueError):
+        raise QaFileError("평가 문항 파일과 근거 메일을 확인하세요") from None
+    return load_qa_payload(payload, path.parent, conn, at=at)
+
+
+def load_qa_payload(
+    payload: Any, folder: Path, conn: sqlite3.Connection, *, at: str = "final"
+) -> list[Question]:
+    """문항 파일 내용(목록)을 읽는다. 합성 메일 ID는 `folder`의 messages.jsonl로 푼다."""
+    current = ""
+    try:
+        messages = {m["id"]: m for m in _read_json_lines(folder / "messages.jsonl")}
         message_ids = {key: m["internet_message_id"].strip().casefold() for key, m in messages.items()}
         stored = {
             (r[1] or "").strip().casefold(): int(r[0])
             for r in conn.execute("SELECT id,internet_message_id FROM mail ORDER BY is_restored DESC,id DESC")
             if r[1]
         }
-        people = _people(path.parent)
+        people = _people(folder)
         aliases = restored_carriers(conn)
 
         def resolve_mail(message_id: str) -> int:
@@ -1051,7 +1061,7 @@ def answer_all(
 
     return collect_answers(
         selected,
-        lambda q, stopping: _answer_question(q, run_once, stopping),
+        lambda q, stopping: answer_question(q, run_once, stopping),
         restore,
         progress,
         stopped,
@@ -1188,14 +1198,20 @@ def collect_answers(
     return batch
 
 
-def _answer_question(
+def answer_question(
     q: Question,
     run_once: Callable[[str, Sequence[Turn]], RunResult],
     stopped: Callable[[], bool],
+    *,
+    history: list[Turn] | None = None,
+    after_turn: Callable[[int], None] = lambda _: None,
 ) -> dict[str, Any] | None:
+    """`history`를 주면 그 대화에 이어 쓴다(압축 실험이 설정을 덮어쓴 대화). `after_turn(턴 번호)`는
+    턴을 마칠 때마다 부른다(수동 압축 위치)."""
     from mailmgr.features.qa.transcript import EvaluationHistory
 
-    history = EvaluationHistory()
+    if history is None:
+        history = EvaluationHistory()
     turns = []
     began = monotonic()
     calls = unsourced = 0
@@ -1232,6 +1248,7 @@ def _answer_question(
             )
             turns.append(payload)
             history.append(dict(payload, status="done", seq=index + 1))
+            after_turn(index + 1)
         if stopped():
             return None
         score = _score(q, turns[-1], monotonic() - began, calls, unsourced, tokens)

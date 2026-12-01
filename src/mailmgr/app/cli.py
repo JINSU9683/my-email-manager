@@ -160,6 +160,38 @@ def main(argv: list[str] | None = None) -> None:
             help=_QA_ENDPOINTS_HELP,
         )
 
+    bench_compact = qa.add_parser("bench-compact", help="대화 압축 시나리오 실험(요약 품질·탐침 정답)")
+    bench_compact.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    bench_compact.add_argument(
+        "--scenarios",
+        type=Path,
+        action="append",
+        default=[],
+        help="압축 시나리오 JSON 파일(여러 번 지정 가능)",
+    )
+    bench_compact.add_argument("--report", type=Path, help="시나리오별 결과를 담는 JSONL 보고서")
+    bench_compact.add_argument("--resume", action="store_true", help="보고서에서 이어서 실행")
+    bench_compact.add_argument("--repeat", type=int, default=1, help="같은 시나리오 반복 횟수(기본 1)")
+    bench_compact.add_argument(
+        "--prompt",
+        type=Path,
+        help="바꿔 끼울 메인 모델 요약 지시 파일(qa_main.compact.md 대신, 파일은 쓰지 않음)",
+    )
+    bench_compact.add_argument(
+        "--no-compact", action="store_true", help="자동·수동 압축 없이 같은 대화(창 안에 드는 시나리오만)"
+    )
+    bench_compact.add_argument(
+        "--today", help="기준 시각(ISO 8601). 생략하면 시나리오 파일 옆 manifest.json의 reference_now"
+    )
+    bench_compact.add_argument("--judge", choices=["local", "external"], default="local", help="채점 방식")
+    bench_compact.add_argument(
+        "--rejudge",
+        type=Path,
+        action="append",
+        default=[],
+        help="답을 다시 받지 않고 탐침만 다시 채점할 보고서(--scenarios 필요, 결과 *.rejudged-*.jsonl)",
+    )
+    bench_compact.add_argument("--endpoints", help=_QA_ENDPOINTS_HELP)
     llm = sub.add_parser("llm", help="LLM endpoint 키 관리와 연결 시험").add_subparsers(
         dest="llm_cmd", required=True
     )
@@ -208,6 +240,7 @@ def main(argv: list[str] | None = None) -> None:
         evaluate,
         bench_explore,
         bench_semantic_search,
+        bench_compact,
     ):
         command_parser.add_argument("--config-dir", type=Path, help="설정 폴더")
     # 공통 옵션은 명령 앞뒤와 하위 명령 뒤에서 모두 받는다.
@@ -236,6 +269,15 @@ def main(argv: list[str] | None = None) -> None:
         from mailmgr.app.qa_track_cli import track_command
 
         if code := track_command(args.report, args.base, args.new, args.json):
+            sys.exit(code)
+        return
+
+    if args.command == "qa" and args.qa_cmd == "bench-compact":
+        if not args.scenarios:
+            bench_compact.error("--scenarios 옵션을 지정하세요")
+        if not args.rejudge and args.report is None:
+            bench_compact.error("실행하려면 --report 옵션을 지정하세요")
+        if code := _qa_bench_compact(args):
             sys.exit(code)
         return
 
@@ -1143,6 +1185,192 @@ def _qa_bench(args: argparse.Namespace) -> int:
             print("다시 채점에 실패했습니다. 보고서 파일과 설정을 확인하세요", file=sys.stderr)
         else:
             print(f"{label} 벤치마크에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
+        return 1
+
+
+def _print_compact_bench(result: dict[str, Any]) -> None:
+    def show(group: dict[str, Any], fields: tuple[tuple[str, str, str], ...]) -> str:
+        return " · ".join(
+            f"{label} {_format_bench_metric(group.get(key), fmt)}" for key, label, fmt in fields
+        )
+
+    count_fmt = ".2f" if "runs" in result else "d"
+    rates = (
+        ("probe_correct_rate", "탐침 정답", ".1%"),
+        ("probe_points_rate", "탐침 항목 충족", ".1%"),
+        ("citation_rate", "탐침 인용 근거", ".1%"),
+        ("must_keep_rate", "must_keep", ".1%"),
+        ("instructions_followed_rate", "지시문 반영", ".1%"),
+        ("fallback_rate", "대비책(글 방식)", ".1%"),
+        ("cached_share", "요약 캐시 읽기", ".1%"),
+    )
+    averages = (
+        ("avg_compactions", "평균 압축 횟수", ".2f"),
+        ("avg_summary_tokens", "평균 요약 토큰", ".0f"),
+        ("avg_compact_seconds", "평균 압축 시간(초)", ".1f"),
+    )
+    counts = (
+        ("rows", "실행", count_fmt),
+        ("scored", "지표에 든 실행", count_fmt),
+        ("not_compacted", "압축 없던 실행", count_fmt),
+        ("failed", "실행 실패", count_fmt),
+        ("manual_errors", "수동 압축 실패", count_fmt),
+        ("must_not_violations", "must_not 위반", count_fmt),
+        ("unknown_refs", "장부 밖 [n]", count_fmt),
+        ("skill_duplicates", "스킬 본문 중복", count_fmt),
+    )
+    print(show(result, rates))
+    print(show(result, averages))
+    print(show(result, counts))
+    for key, label in (("failure_reasons", "실패 원인"), ("fallback_reasons", "대비책 이유")):
+        if result.get(key):
+            print(f"{label}: " + ", ".join(f"{k} {v}" for k, v in sorted(result[key].items())))
+    print("종류 | 지표 실행 | 탐침 정답 | must_keep | must_not 위반 | 평균 압축 | 대비책")
+    for kind, group in result.get("by_kind", {}).items():
+        values = [
+            _format_bench_metric(group.get("scored"), count_fmt),
+            _format_bench_metric(group.get("probe_correct_rate"), ".1%"),
+            _format_bench_metric(group.get("must_keep_rate"), ".1%"),
+            _format_bench_metric(group.get("must_not_violations"), count_fmt),
+            _format_bench_metric(group.get("avg_compactions"), ".2f"),
+            _format_bench_metric(group.get("fallback_rate"), ".1%"),
+        ]
+        print(" | ".join([kind, *values]))
+    for row in result.get("scenarios", ()):
+        correct = {True: "맞음", False: "틀림", None: "판정 없음"}[row["correct"]]
+        error = f" · 오류 {row['error']}" if row.get("error") else ""
+        print(
+            f"{row['id']} (종류 {row['kind']}) · 압축 {row['compactions']} {row['methods'] or ''}"
+            f" · 탐침 {correct}"
+            f" · must_keep {_format_bench_metric(row['must_keep_rate'], '.0%')}"
+            f" · must_not 위반 {row['must_not_violations']}{error}"
+        )
+
+
+def _qa_bench_compact(args: argparse.Namespace) -> int:
+    """압축 시나리오 실험. 답변 평가처럼 원격 칸에서 돌리고 탐침을 채점한다."""
+    from contextlib import ExitStack, closing
+
+    from mailmgr.app.assembly import open_store
+    from mailmgr.app.qa import build_judge, build_runner, release_qa_models
+    from mailmgr.app.search_runtime import SearchRuntime
+    from mailmgr.core.jobs import AlreadyRunningError, RunLock
+    from mailmgr.features.qa import compact_bench, evaluation
+
+    if args.rejudge and (args.resume or args.report or args.repeat != 1 or args.prompt or args.no_compact):
+        print(
+            "--rejudge에는 --report·--resume·--repeat·--prompt·--no-compact를 쓸 수 없습니다", file=sys.stderr
+        )
+        return 1
+    if args.repeat < 1:
+        print("평가 반복 횟수는 1 이상이어야 합니다", file=sys.stderr)
+        return 1
+    prompt_text = None
+    prompt_name = "default"
+    if args.prompt is not None:
+        try:
+            prompt_text = args.prompt.read_text(encoding="utf-8").strip()
+        except OSError:
+            print("요약 지시 파일을 읽지 못했습니다", file=sys.stderr)
+            return 1
+        if not prompt_text:
+            print("요약 지시 파일이 비어 있습니다", file=sys.stderr)
+            return 1
+        prompt_name = args.prompt.stem
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings = replace(settings, data_dir=args.data_dir.resolve())
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            with closing(store.reader()) as conn:
+                scenarios = compact_bench.load_scenarios(conn, args.scenarios)
+            if args.rejudge:
+                endpoints: tuple[str, ...] = ()
+                if args.endpoints is not None:
+                    endpoints = _qa_selected_endpoints(
+                        args.endpoints, {ep.name: ep for ep in list_endpoints(store.config)}
+                    )
+                judge = build_judge(settings.data_dir, store.config, mode=args.judge, endpoints=endpoints)
+                for report in args.rejudge:
+                    out, result = compact_bench.rejudge(report, judge, scenarios)
+                    print(f"다시 채점: {out}")
+                    _print_compact_bench(result)
+                return 0
+            lanes = _qa_answer_lanes(args.endpoints, store.config)
+            today = (
+                datetime.fromisoformat(args.today) if args.today else evaluation.reference_now(args.scenarios)
+            )
+            if today is not None:
+                today = today.astimezone() if today.tzinfo is None else today
+                print(f"평가 기준 시각: {today.isoformat()}")
+            if args.no_compact:
+                skipped = [s.id for s in scenarios if not s.fits_window]
+                if skipped:
+                    print(f"창에 들지 않는 시나리오는 압축 없이 돌리지 않습니다: {', '.join(skipped)}")
+            runtime = SearchRuntime(settings)
+            runtime_cleanup = cleanup.enter_context(ExitStack())
+            runtime_cleanup.callback(runtime.close)
+            _warmup_qa_search(runtime)
+            runner = build_runner(settings, runtime, config=store.config, today=today)
+            cleanup.callback(runner.close)
+            runner.compact_prompt = prompt_text
+            judge = build_judge(
+                settings.data_dir, store.config, mode=args.judge, endpoints=lanes.endpoints if lanes else ()
+            )
+            reports = [
+                _qa_repeat_report(args.report, index) if args.repeat > 1 else args.report
+                for index in range(1, args.repeat + 1)
+            ]
+            results = []
+            try:
+                with runner.reserve_evaluation(parallel=lanes is not None and len(lanes.endpoints) > 1):
+                    batches = [
+                        compact_bench.answer_all(
+                            scenarios,
+                            runner.run_once,
+                            runner.compact_once,
+                            repeat=index,
+                            prompt=prompt_name,
+                            no_compact=args.no_compact,
+                            report=report,
+                            resume=args.resume,
+                            lanes=lanes,
+                            cancel_running=runner.stop_evaluation,
+                        )
+                        for index, report in enumerate(reports, 1)
+                    ]
+                runtime_cleanup.close()
+                release_qa_models(store)
+                for index, batch in enumerate(batches, 1):
+                    evaluation.judge_pending_rows(batch, judge)
+                    result = compact_bench.finish(batch)
+                    results.append(result)
+                    if args.repeat > 1:
+                        print(f"{index}/{args.repeat}회")
+                    _print_compact_bench(result)
+            except KeyboardInterrupt:
+                runner.stop_evaluation()
+                raise
+            if args.repeat > 1:
+                combined = compact_bench.aggregate(results)
+                _write_qa_repeat_summary(args.report, combined)
+                print(f"{args.repeat}회 평균")
+                _print_compact_bench(combined)
+            return 0
+    except KeyboardInterrupt:
+        print("압축 실험을 중지했습니다. --resume으로 보고서에서 이어갈 수 있습니다", file=sys.stderr)
+        return 130
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중입니다. 종료한 뒤 평가하세요", file=sys.stderr)
+        return 1
+    except _QaEndpointSelectionError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except (ValueError, evaluation.QaFileError) as exc:
+        print(f"압축 실험에 실패했습니다: {exc}", file=sys.stderr)
         return 1
 
 
