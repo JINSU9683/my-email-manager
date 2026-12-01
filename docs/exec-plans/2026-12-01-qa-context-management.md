@@ -196,7 +196,7 @@ last_updated: 2026-12-01
 - Consumes: 사건 `context`·`compact_start`·`compact_end`·`tool_end.tokens`, 턴 `context`, 대화 `compactions`, Task 4 API.
 - Produces: 설계 [화면](../design-docs/qa-context-management-design.md#화면)·[모델 글과 답변 표시](../design-docs/qa-context-management-design.md#모델-글과-답변-표시)와 Global Constraints의 글. 누적 토큰 줄(`tokenText`·`TokenLine`·과정 머리 줄) 제거. 턴 과정을 접지 않고 대화 흐름에 펼침(생각만 `생각 · N초` 한 줄 접기), 최종 답변 카드(`최종 답변`), 통과 못한 문장은 흐린 글자 + `근거 확인 안 됨`, 복사는 통과 문장만, `대기 중` 표시, 설정의 동시 실행 수.
 
-- [ ] **Step 1: 브라우저 시험 고치기(실패 확인)**: 가짜 실행에 `context`·압축·`tool_end.tokens` 사건과 API 응답을 넣고
+- [x] **Step 1: 브라우저 시험 고치기(실패 확인)**: 가짜 실행에 `context`·압축·`tool_end.tokens` 사건과 API 응답을 넣고
   - 채팅 바 `문맥 37%`, 추정이면 `약`, 20% 이하 `· 자동 압축까지 12%`, 5% 이하 강조 클래스, 꺼짐 `· 자동 압축 꺼짐`, 새 대화에서 숨김, 새로 고침 뒤 유지
   - 내역 열기: 항목 7개와 합
   - [압축] → 지시문 → 요청 본문에 지시문, 진행 `대화 압축 중`, 끝나면 `대화를 압축함 · 수동 · 약 …` 펼치면 요약
@@ -206,10 +206,10 @@ last_updated: 2026-12-01
   - 끝난 턴에서 메인 글·초안·되돌림이 펼쳐져 보임(기존 "끝난 턴 접힘" 시험 기대값을 바꾼다), 생각은 접힌 한 줄
   - 최종 답변 카드에 통과 못한 문장이 `근거 확인 안 됨`과 함께 제자리에, 출처 칩 없음, 복사 결과에 없음, 새로 고침 뒤 같음
   - 대기열 턴에 `대기 중`
-- [ ] **Step 2:** `cd web && npm run build` 뒤 `MAILMGR_TEST_BROWSER=1 uv run pytest -m "slow or not slow" tests/features/qa/test_browser.py -n 0` FAIL
-- [ ] **Step 3:** 구현
-- [ ] **Step 4:** 같은 명령 PASS, `npm run lint`·`npm run typecheck` PASS
-- [ ] **Step 5:** 커밋 `feat: 문맥 표시·내역·수동 압축 화면`
+- [x] **Step 2:** `cd web && npm run build` 뒤 `MAILMGR_TEST_BROWSER=1 uv run pytest -m "slow or not slow" tests/features/qa/test_browser.py -n 0` FAIL
+- [x] **Step 3:** 구현
+- [x] **Step 4:** 같은 명령 PASS, `npm run lint`·`npm run typecheck` PASS
+- [x] **Step 5:** 커밋 `feat: 문맥 표시·내역·수동 압축 화면`
 
 ### Task 7: 문서 동기화와 측정
 

@@ -9,6 +9,8 @@ import socket
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,12 +18,14 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from langchain_core.messages import HumanMessage
 
 from mailmgr.app.assembly import open_store, viewer_services
 from mailmgr.app.qa_api import make_router
 from mailmgr.app.qa_read import QaReader
 from mailmgr.app.security import LocalOnlyMiddleware
 from mailmgr.app.viewer_api import make_router as viewer_router
+from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.features.qa import runner as execution
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -46,6 +50,7 @@ def screen(qa_store, monkeypatch):
         add_mail(conn, 2, body="다른 합성 근거입니다.", restored=True)
     state = SimpleNamespace(
         release=threading.Event(),
+        script_ready=threading.Event(),
         completed=True,
         trace=False,
         asks=0,
@@ -60,6 +65,8 @@ def screen(qa_store, monkeypatch):
         event=None,
         finish_tool=threading.Event(),
         events=False,
+        answer_units=(),
+        compact_llm=None,
     )
     process = dict(
         nodes=[dict(stage="verify", elapsed_s=1, seconds=1)],
@@ -75,6 +82,7 @@ def screen(qa_store, monkeypatch):
         event = kwargs["event"]
         event(dict(type="tokens", input=12345, cached_input=6000, output=456))
         state.event = event
+        state.script_ready.set()
         if state.events:
             event(
                 dict(
@@ -94,6 +102,7 @@ def screen(qa_store, monkeypatch):
                     seconds=0.4,
                     repeated=True,
                     summary={"evidence_count": 2},
+                    tokens={"input": 8120, "cached_input": 20, "output": 640},
                 )
             )
             event(
@@ -116,9 +125,18 @@ def screen(qa_store, monkeypatch):
             event(dict(type="draft_delta", attempt=2, text=" · 둘째 조각"))
             event(dict(type="draft", attempt=2, text="첫 조각 · 둘째 조각", outcome="accepted"))
             event(dict(type="verify", kept=1, removed=[{"text": "<b>뺀 문장</b>", "reason": "unsupported"}]))
-        assert state.release.wait(30), "시험 대본 해제 시간 초과"
+        # 진짜 실행처럼 중지 신호를 따른다. 중지된 턴이 자리를 붙잡으면 다시 시도가 409가 된다.
+        cancelled = execution.question_cancelled.get() or (lambda: False)
+        deadline = time.monotonic() + 30
+        while not state.release.wait(0.05):
+            if cancelled():
+                raise InterruptedError("stopped")
+            assert time.monotonic() < deadline, "시험 대본 해제 시간 초과"
         if state.error:
             raise state.error
+        # 러너는 장부를 받은 뒤에만 대화 문맥을 저장한다. 수동 압축 시험이 압축할 문맥을 남긴다.
+        kwargs["observe_ledger"](Ledger())
+        kwargs["on_messages"]([HumanMessage("이전 합성 문맥 " * 800)], [[]])
         model = FakeLlm(dict(answer=state.answer))
         result = model.call("qa_main", [])
         answer = Answer(
@@ -129,6 +147,7 @@ def screen(qa_store, monkeypatch):
             state.removed,
             state.not_found,
             state.notices,
+            state.answer_units,
         )
         return RunResult(answer, Ledger(), process, 1, 1, 2)
 
@@ -143,7 +162,10 @@ def screen(qa_store, monkeypatch):
             conn = own.reader()
             own.on_close(conn.close)
             return SimpleNamespace(
-                read=QaReader(conn, own.data_dir, own.config), llm=SimpleNamespace(usage=lambda: state.used)
+                read=QaReader(conn, own.data_dir, own.config),
+                llm=state.compact_llm or SimpleNamespace(usage=lambda: state.used),
+                now=lambda: datetime.now().astimezone(),
+                skills=(),
             )
 
         runner = execution.QaRunner(store.data_dir, deps, config=store.config)
@@ -221,10 +243,7 @@ def submit(s, *, finish=True):
     s.page.get_by_role("textbox", name="질문 입력").fill("납품 일정은?")
     s.page.get_by_role("button", name="보내기", exact=True).click()
     s.expect(s.page.get_by_role("button", name="중지", exact=True)).to_be_enabled()
-    # 진행 줄(RunningLine)도 .qa-progress라 과정 영역 안의 토큰 줄로 좁힌다.
-    s.expect(s.page.locator(".qa-process .qa-progress").last).to_contain_text(
-        "토큰 입력 12,345 (캐시 6,000) · 출력 456"
-    )
+    assert s.script_ready.wait(5)
     if finish:
         s.release.set()
         s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
@@ -233,6 +252,217 @@ def submit(s, *, finish=True):
 def open_source(s, number=1):
     s.page.get_by_role("button", name=f"출처 {number} 열기").first.click()
     s.expect(s.page.locator(".qa-viewer")).to_be_visible()
+
+
+def settled_screenshot(s, path):
+    """대화 상자·테마의 전환 애니메이션이 끝난 뒤 찍는다."""
+    s.page.evaluate("Promise.all(document.getAnimations().map(a => a.finished.catch(() => null)))")
+    s.page.screenshot(path=path)
+
+
+def context_value(tokens=37000, *, enabled=True):
+    return {
+        "tokens": tokens,
+        "limit": 100000,
+        "threshold": 100000,
+        "estimated": False,
+        "auto_compact": enabled,
+        "auto_compact_pct": 100,
+        "last_compaction": {"created_at": "2026-12-01T04:20:00Z"},
+        "breakdown": [
+            {"key": key, "tokens": value}
+            for key, value in zip(
+                ("system", "tools", "summary", "messages", "tool_results", "reserve", "free"),
+                (1000, 2000, 3000, tokens - 10000, 4000, 0, 100000 - tokens),
+                strict=True,
+            )
+        ],
+    }
+
+
+def test_context_indicator_breakdown_warnings_and_reload(screen):
+    s = screen
+    value = context_value()
+    s.page.route("**/api/qa/conversations/*/context", lambda r: r.fulfill(json=value))
+    s.page.goto(s.origin + "/#ask")
+    s.expect(s.page.get_by_role("button", name=re.compile(r"문맥"))).to_have_count(0)
+    submit(s, finish=False)
+    context = s.page.get_by_role("button", name=re.compile(r"문맥"))
+    s.expect(context).to_have_text("문맥 37%")
+    for tokens in (88000, 96000):
+        s.event(dict(type="context", tokens=tokens, limit=100000, threshold=100000, estimated=True))
+        s.expect(context).to_have_text(
+            f"문맥 약 {tokens // 1000}% · 자동 압축까지 {(100000 - tokens) // 1000}%"
+        )
+    s.expect(context).to_have_class(re.compile(r"qa-context-critical"))
+    s.release.set()
+    s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
+    value.update(context_value(96000))
+    s.page.reload()
+    s.expect(context).to_have_text("문맥 96% · 자동 압축까지 4%")
+    root = Path(".pytest_cache/qa-context-screen")
+    root.mkdir(parents=True, exist_ok=True)
+    settled_screenshot(s, root / "warning-light.png")
+    context.click()
+    details = s.page.get_by_role("dialog", name="문맥 내역")
+    s.expect(details.locator("li")).to_have_count(7)
+    s.expect(details).to_contain_text("96,000토큰")
+    s.expect(details).to_contain_text("자동 압축: 켬 · 시점 100%")
+    s.expect(details).to_contain_text("마지막 압축")
+    assert sum(row["tokens"] for row in value["breakdown"][:5]) == 96000
+    settled_screenshot(s, root / "breakdown-light.png")
+    s.page.keyboard.press("Escape")
+    s.page.get_by_role("button", name="테마 선택").click()
+    s.page.get_by_role("menuitemradio", name="다크").click()
+    context.click()
+    s.expect(s.page.locator(".qa-root.dark").get_by_role("dialog", name="문맥 내역")).to_be_visible()
+    settled_screenshot(s, root / "breakdown-dark.png")
+    s.page.keyboard.press("Escape")
+    value.update(context_value(enabled=False))
+    s.page.reload()
+    s.expect(context).to_have_text("문맥 37% · 자동 압축 꺼짐")
+    s.page.get_by_role("button", name="새 대화", exact=True).click()
+    s.expect(context).to_have_count(0)
+
+
+def test_manual_compaction_instructions_progress_and_marker(screen):
+    s = screen
+    release = threading.Event()
+
+    def summarize(_):
+        assert release.wait(8)
+        return LlmResult("<b>합성 요약</b> [자료](https://external.invalid)", 1, "fake", "fake")
+
+    submit(s)
+    s.compact_llm = FakeLlm(summarize)
+    s.page.get_by_role("button", name="압축", exact=True).click()
+    dialog = s.page.get_by_role("dialog", name="대화 압축")
+    instructions = dialog.get_by_role("textbox", name="지시문(선택)")
+    s.expect(instructions).to_have_attribute("maxlength", "500")
+    instructions.fill("일정 중심으로 압축")
+    try:
+        with s.page.expect_request(re.compile(r"/api/qa/conversations/\d+/compact$")) as sent:
+            dialog.get_by_role("button", name="압축", exact=True).click()
+        assert sent.value.post_data_json == {"instructions": "일정 중심으로 압축"}
+        s.expect(s.page.get_by_text(re.compile(r"대화 압축 중 · \d+초"))).to_be_visible()
+    finally:
+        release.set()
+    marker = s.page.get_by_text(re.compile(r"대화를 압축함 · 수동 · 약 [\d,]+ → [\d,]+토큰"))
+    s.expect(marker).to_be_visible()
+    marker.click()
+    s.expect(
+        s.page.get_by_text("<b>합성 요약</b> [자료](https://external.invalid)", exact=True)
+    ).to_be_visible()
+    assert s.page.locator(".qa-compaction b, .qa-compaction a").count() == 0
+    root = Path(".pytest_cache/qa-context-screen")
+    root.mkdir(parents=True, exist_ok=True)
+    settled_screenshot(s, root / "compaction-light.png")
+    s.page.reload()
+    s.expect(marker).to_be_visible()
+
+
+def test_auto_compaction_inside_turn_flow(screen):
+    s = screen
+    submit(s, finish=False)
+    s.event(dict(type="compact_start", trigger="auto", before=52300, after=None, status="running"))
+    process = s.page.locator(".qa-process")
+    s.expect(process.get_by_text(re.compile(r"^대화 압축 중 · \d+초$"))).to_be_visible()
+    s.event(dict(type="compact_end", trigger="auto", before=52300, after=6100, status="done"))
+    s.expect(process.get_by_text("대화를 압축함 · 자동 · 약 52,300 → 6,100토큰", exact=True)).to_be_visible()
+    s.expect(process.get_by_text(re.compile(r"대화 압축 중"))).to_have_count(0)
+    s.release.set()
+    s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "text"),
+    [
+        (409, "busy", "실행 중인 질문이 있어 지금은 압축할 수 없습니다."),
+        (400, "too_small", "압축할 만큼 대화가 길지 않습니다."),
+    ],
+)
+def test_manual_compaction_errors_are_explained(screen, status, detail, text):
+    s = screen
+    submit(s)
+    s.page.route(
+        "**/api/qa/conversations/*/compact", lambda r: r.fulfill(status=status, json={"detail": detail})
+    )
+    s.page.get_by_role("button", name="압축", exact=True).click()
+    dialog = s.page.get_by_role("dialog", name="대화 압축")
+    dialog.get_by_role("button", name="압축", exact=True).click()
+    s.expect(s.page.get_by_text(text, exact=True)).to_be_visible()
+    s.expect(s.page.get_by_text(re.compile(r"대화 압축 중"))).to_have_count(0)
+
+
+def test_final_answer_marks_unverified_in_place_and_copies_verified_only(screen):
+    s = screen
+    s.answer = "앞 문장입니다. [1](#cite-1-0)\n\n뒤 문장입니다. [1](#cite-1-0)"
+    s.answer_units = (
+        {"text": "앞 문장입니다.", "verified": True, "citations": [1]},
+        {"text": "<b>확인되지 않은 문장.</b>", "verified": False, "citations": []},
+        {"text": "뒤 문장입니다.", "verified": True, "citations": [1]},
+    )
+    submit(s)
+    card = s.page.get_by_role("region", name="최종 답변")
+    for refresh in (False, True):
+        if refresh:
+            s.page.reload()
+        s.expect(card).to_be_visible()
+        body = card.inner_text()
+        assert (
+            body.index("앞 문장입니다.")
+            < body.index("<b>확인되지 않은 문장.</b>")
+            < body.index("뒤 문장입니다.")
+        )
+        row = card.locator(".qa-unverified")
+        s.expect(row).to_contain_text("근거 확인 안 됨")
+        assert row.locator("b, a, button").count() == 0
+    s.page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    s.page.get_by_role("button", name="복사", exact=True).click()
+    s.expect(s.page.get_by_text("답변을 복사했습니다.", exact=True)).to_be_visible()
+    copied = s.page.evaluate("navigator.clipboard.readText()")
+    assert "앞 문장입니다. [1]" in copied and "뒤 문장입니다. [1]" in copied
+    assert "확인되지 않은" not in copied
+    root = Path(".pytest_cache/qa-context-screen")
+    root.mkdir(parents=True, exist_ok=True)
+    settled_screenshot(s, root / "answer-light.png")
+    s.page.get_by_role("button", name="테마 선택").click()
+    s.page.get_by_role("menuitemradio", name="다크").click()
+    settled_screenshot(s, root / "answer-dark.png")
+
+
+def test_new_conversation_accepts_a_queued_turn(screen):
+    s = screen
+    submit(s, finish=False)
+    s.page.get_by_role("button", name="새 대화", exact=True).click()
+    s.page.get_by_role("textbox", name="질문 입력").fill("독립 질문")
+    s.page.get_by_role("button", name="보내기", exact=True).click()
+    s.expect(s.page.get_by_text("대기 중", exact=True).first).to_be_visible()
+    s.page.get_by_role("button", name="중지", exact=True).click()
+    s.expect(s.page.get_by_text("중지됨", exact=True)).to_be_visible()
+    s.release.set()
+
+
+def test_agent_context_settings_persist_after_reload(screen):
+    s = screen
+    s.page.goto(s.origin + "/#settings")
+    s.page.get_by_role("tab", name="에이전트", exact=True).click()
+    auto = s.page.get_by_role("checkbox", name="자동 압축", exact=True)
+    pct = s.page.get_by_role("spinbutton", name="자동 압축 시점(%)", exact=True)
+    concurrent = s.page.get_by_role("spinbutton", name="동시 실행 수", exact=True)
+    s.expect(auto).to_be_checked()
+    s.expect(pct).to_have_value("100")
+    s.expect(concurrent).to_have_value("3")
+    auto.uncheck()
+    pct.fill("80")
+    concurrent.fill("5")
+    s.page.get_by_role("button", name="실행 한도 저장", exact=True).click()
+    s.expect(s.page.get_by_text("실행 한도를 저장했습니다.", exact=True)).to_be_visible()
+    s.page.reload()
+    s.page.get_by_role("tab", name="에이전트", exact=True).click()
+    s.expect(auto).not_to_be_checked()
+    s.expect(pct).to_have_value("80")
+    s.expect(concurrent).to_have_value("5")
 
 
 def test_agent_evidence_mode_persists_after_reload(screen):
@@ -265,7 +495,9 @@ def test_chat_layout_source_resize_and_escape(screen):
     s = screen
     submit(s)
     s.expect(s.page.locator(".qa-answer strong")).to_have_text("납품 일정")
-    s.expect(s.page.locator(".qa-tokens")).to_have_text("토큰 입력 12,345 (캐시 6,000) · 출력 456")
+    # 누적 토큰 줄은 답변 아래에도 과정에도 없다(문맥 관리 설계 "화면").
+    s.expect(s.page.locator(".qa-tokens")).to_have_count(0)
+    s.expect(s.page.get_by_text(re.compile(r"토큰 입력"))).to_have_count(0)
     s.expect(s.page.locator(".qa-sources")).to_have_count(0)
     open_source(s)
     s.expect(s.page.locator(".qa-sources .mail-list-content")).to_have_count(1)
@@ -533,6 +765,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     assert time.monotonic() - started < (2 if fallback else 1)
     process = s.page.locator(".qa-process")
     s.expect(process).to_contain_text("같은 조건 재호출")
+    s.expect(process).to_contain_text("입력 8,120 · 출력 640")
     s.expect(process).to_contain_text("<b>초안</b> **글자** [링크](https://external.invalid)")
     s.expect(process).to_contain_text("되돌림 · 출처 없는 문장 3개")
     s.expect(process).to_contain_text("첫 조각 · 둘째 조각")
@@ -542,19 +775,21 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     s.release.set()
     s.expect(s.page.locator(".qa-answer strong")).to_have_text("납품 일정")
     s.expect(s.page.locator(".qa-answer")).not_to_contain_text("초안")
-    # 끝난 턴의 과정은 접힌다(2026-11-26 e2e). 다시 펴면 새로 고침 뒤에도 같은 과정이다.
+    # 끝난 턴도 과정을 접지 않는다: 초안·되돌림·도구 토큰이 대화 흐름에 그대로 보인다(문맥 관리 설계).
     removed = process.locator("details", has_text="뺀 문장 1개")
 
-    def reopen():
-        s.expect(process).to_have_attribute("data-state", "closed")
-        process.get_by_role("button", name=re.compile(r"^과정 · ")).click()
+    def shown():
+        s.expect(process).to_contain_text("<b>초안</b> **글자** [링크](https://external.invalid)")
+        s.expect(process).to_contain_text("되돌림 · 출처 없는 문장 3개")
+        s.expect(process).to_contain_text("입력 8,120 · 출력 640")
+        s.expect(process.get_by_role("button", name=re.compile(r"^과정 · "))).to_have_count(0)
         removed.evaluate("e => { e.open = true }")
         s.expect(process).to_contain_text("<b>뺀 문장</b>")
         return process.inner_text()
 
-    before = reopen()
+    before = shown()
     s.page.reload()
-    assert reopen() == before
+    assert shown() == before
     if fallback:
         assert any("/turns/1?after=" in url for url in requests)
 
@@ -586,10 +821,7 @@ def test_trace_only_when_enabled_and_plain_text(screen):
     )
     submit(s)
     s.expect(s.page.get_by_text("상세 기록 켜짐", exact=True)).to_be_visible()
-    # 상세 기록은 과정 영역 안에 있고 끝난 턴의 과정은 접힌다.
-    process = s.page.locator(".qa-process")
-    s.expect(process).to_have_attribute("data-state", "closed")
-    process.get_by_role("button", name=re.compile(r"^과정 · ")).click()
+    # 상세 기록은 과정 영역 안에 있고 끝난 턴에서도 펼쳐져 있다.
     s.page.get_by_role("button", name="상세 기록 불러오기").click()
     s.page.get_by_text("상세 기록 1", exact=False).click()
     s.expect(s.page.locator(".qa-trace pre")).to_contain_text("<img")
@@ -697,7 +929,7 @@ def test_pwa_manifest_icons_and_no_service_worker(screen):
     assert s.page.evaluate("navigator.serviceWorker.getRegistrations().then(r => r.length)") == 0
 
 
-def test_legacy_process_prior_turns_collapse_and_trace_hidden(screen):
+def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s = screen
     submit(s)
 
@@ -712,7 +944,6 @@ def test_legacy_process_prior_turns_collapse_and_trace_hidden(screen):
     s.page.route("**/api/qa/conversations/1", legacy)
     s.page.reload()
     process = s.page.locator(".qa-process")
-    process.get_by_role("button", name=re.compile(r"^과정 · ")).click()
     s.expect(process).to_contain_text("다시 검색 2회")
     s.page.get_by_text("찾아본 조건", exact=True).click()
     s.expect(process).to_contain_text("납품")
@@ -722,9 +953,10 @@ def test_legacy_process_prior_turns_collapse_and_trace_hidden(screen):
     s.page.get_by_role("textbox", name="질문 입력").fill("이어 묻기")
     s.page.get_by_role("button", name="보내기", exact=True).click()
     s.expect(s.page.locator(".qa-answer")).to_have_count(2)
-    # 사용자가 편 지난 턴은 그대로, 새로 끝난 턴은 접힌다.
-    s.expect(s.page.locator(".qa-process").first).to_have_attribute("data-state", "open")
-    s.expect(s.page.locator(".qa-process").last).to_have_attribute("data-state", "closed")
+    # 지난 턴도 새로 끝난 턴도 과정을 펼친 채 둔다.
+    s.expect(s.page.locator(".qa-process").first).to_contain_text("다시 검색 2회")
+    s.expect(s.page.locator(".qa-process").last).to_contain_text("근거 확인")
+    s.expect(s.page.get_by_role("button", name=re.compile(r"^과정 · "))).to_have_count(0)
 
 
 def test_sse_retries_after_ten_seconds_and_deduplicates(screen):
@@ -830,8 +1062,14 @@ def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_be_visible()
     s.event(dict(type="draft_delta", attempt=1, reset=True, text="새 조각\n" * 12))
     s.expect(s.page.locator(".qa-draft")).not_to_contain_text("사라질 조각")
-    s.page.get_by_role("button", name="펼치기", exact=True).click()
-    s.expect(s.page.locator(".qa-draft")).to_contain_text("새 조각")
+    # 초안은 접지 않는다: 긴 초안도 펼치기 없이 전부 보인다.
+    s.expect(s.page.get_by_role("button", name="펼치기", exact=True)).to_have_count(0)
+    draft = s.page.locator(".qa-draft")
+    s.expect(draft).to_contain_text("새 조각")
+    assert draft.inner_text().count("새 조각") == 12
+    assert draft.evaluate(
+        "e => [...e.querySelectorAll('*')].every(c => c.scrollHeight <= c.clientHeight + 1)"
+    )
     s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
     s.event(dict(type="model_start", stage="qa_semantic_search", call=2))
@@ -853,10 +1091,10 @@ def test_thinking_streams_open_then_collapses_and_reopens(screen):
     s.expect(body).to_have_text("먼저 메일 목록을 ")
     s.event(dict(type="thinking_delta", call=1, attempt=1, text="세어 본다"))
     s.expect(body).to_have_text("먼저 메일 목록을 세어 본다")
-    s.expect(block).to_contain_text("15자")
-    # 호출이 끝나면 접히고, 눌러서 다시 펼칠 수 있다.
+    # 호출이 끝나면 `생각 · N초` 한 줄로 접히고, 눌러서 다시 펼칠 수 있다.
     s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
     s.expect(body).to_have_count(0)
+    s.expect(block.get_by_role("button")).to_have_text(re.compile(r"^생각 · \d+초$"))
     block.get_by_role("button").click()
     s.expect(body).to_have_text("먼저 메일 목록을 세어 본다")
     # 다음 메인 호출의 생각은 따로 블록을 만든다.
@@ -892,7 +1130,7 @@ def test_rejection_event_optional_details_and_legacy_fallback(screen):
     s.expect(process).to_contain_text("되돌림 · 근거 확인 뒤 다시 쓰기 · 뺀 단위 3개")
     s.expect(process).to_contain_text("되돌림 · 형식 오류(도구 호출 교정)")
     assert process.locator("b").count() == 0
-    s.page.get_by_text("빠진 항목 2개", exact=True).click()
+    # 되돌림 사유는 접지 않는다.
     s.expect(process).to_contain_text("항목 <b>가</b>")
     assert process.locator("b").count() == 0
     s.release.set()

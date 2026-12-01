@@ -6,7 +6,7 @@ import { FieldHint, Titled } from './info.tsx'
 
 type EvidenceMode = 'grader' | 'direct'
 type ParallelMode = 'auto' | 'off'
-type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode; parallel_subagents: ParallelMode }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
+type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode; parallel_subagents: ParallelMode; auto_compact: boolean; auto_compact_pct: number; max_concurrent: number }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
 type Metrics = { questions: number; citation_accuracy: number | null; unknown_rate: number | null; answer_accuracy: number | null; judged_accuracy?: number | null; judge_failed?: number; judge_backup?: number; unknown_accuracy: number | null; avg_seconds: number; max_seconds: number; avg_calls: number; max_calls: number; unsourced_units: number; failed: number }
 type Result = Metrics & { started_at: string; finished_at: string; by_type: Record<string, Metrics> }
 type Evaluation = { status: 'idle' | 'starting' | 'running' | 'done' | 'stopped' | 'failed'; done: number; total: number; result: Result | null; error: string | null }
@@ -71,6 +71,9 @@ export function AgentSettings() {
   const [seconds, setSeconds] = useState('90')
   const [evidenceMode, setEvidenceMode] = useState<EvidenceMode>('grader')
   const [parallelMode, setParallelMode] = useState<ParallelMode>('off')
+  const [autoCompact, setAutoCompact] = useState(true)
+  const [compactPct, setCompactPct] = useState('100')
+  const [concurrent, setConcurrent] = useState('3')
   const [revision, setRevision] = useState(0)
   const [usesCli, setUsesCli] = useState(false)
   const [pending, setPending] = useState(false)
@@ -84,6 +87,9 @@ export function AgentSettings() {
       setSeconds(String(value.limits.time_limit_s))
       setEvidenceMode(value.limits.evidence_mode)
       setParallelMode(value.limits.parallel_subagents)
+      setAutoCompact(value.limits.auto_compact)
+      setCompactPct(String(value.limits.auto_compact_pct))
+      setConcurrent(String(value.limits.max_concurrent))
     }).catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }
   }, [])
@@ -95,6 +101,9 @@ export function AgentSettings() {
         time_limit_s: seconds.trim() ? Number(seconds) : null,
         evidence_mode: evidenceMode,
         parallel_subagents: parallelMode,
+        auto_compact: autoCompact,
+        auto_compact_pct: compactPct.trim() ? Number(compactPct) : null,
+        max_concurrent: concurrent.trim() ? Number(concurrent) : null,
       }, undefined, 'PUT'))
       setMessage('실행 한도를 저장했습니다.')
     }
@@ -117,6 +126,9 @@ export function AgentSettings() {
         </select>
         <FieldHint>Ollama로 돌 때는 켜지지 않습니다</FieldHint>
       </label>
+      <label><input type="checkbox" disabled={!settings || pending} checked={autoCompact} onChange={e => setAutoCompact(e.target.checked)} />자동 압축</label>
+      <label>자동 압축 시점(%)<input type="number" min={1} max={100} step={1} disabled={!settings || pending} value={compactPct} onChange={e => setCompactPct(e.target.value)} /><FieldHint>1~100%, 기본 100%. 압축 한계(문맥 길이 − 출력 최대 토큰)에 곱합니다</FieldHint></label>
+      <label>동시 실행 수<input type="number" min={1} max={8} step={1} disabled={!settings || pending} value={concurrent} onChange={e => setConcurrent(e.target.value)} /><FieldHint>1~8개, 기본 3개. 질문 단계가 모두 외부 연결일 때만 여러 대화가 함께 돕니다</FieldHint></label>
       {usesCli && <p className="muted">CLI 연결은 호출마다 프로그램을 띄워 느립니다. 시간 한도를 넉넉히 두세요</p>}
       <div className="actions"><button disabled={!settings || pending} onClick={() => void saveLimits()}>실행 한도 저장</button></div>{message && <p role="status">{message}</p>}
     </section>

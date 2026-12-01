@@ -183,6 +183,14 @@ def test_limits_out_of_range_shows_field_and_reason(screen):
     page.get_by_role("button", name="실행 한도 저장").click()
     page.get_by_text("시간 상한: 20~600", exact=False).wait_for()
     page.get_by_label("시간 상한(초)").fill("120")
+    page.get_by_label("자동 압축 시점(%)").fill("0")
+    page.get_by_role("button", name="실행 한도 저장").click()
+    page.get_by_text("자동 압축 시점(%): 1~100", exact=False).wait_for()
+    page.get_by_label("자동 압축 시점(%)").fill("90")
+    page.get_by_label("동시 실행 수").fill("9")
+    page.get_by_role("button", name="실행 한도 저장").click()
+    page.get_by_text("동시 실행 수: 1~8", exact=False).wait_for()
+    page.get_by_label("동시 실행 수").fill("2")
     page.get_by_role("button", name="실행 한도 저장").click()
     page.get_by_text("실행 한도를 저장했습니다.", exact=True).wait_for()
     assert page.request.get(base + "/api/qa/settings").json()["limits"] == {
@@ -191,6 +199,10 @@ def test_limits_out_of_range_shows_field_and_reason(screen):
         "evidence_mode": "grader",
         # 2026-11-29 서브 에이전트 동시 실행 설정(79bbe1f)이 더한 값. 이 화면은 그대로 둔다.
         "parallel_subagents": "off",
+        # 2026-12-01 문맥 관리(자동 압축)와 동시 실행 설정.
+        "auto_compact": True,
+        "auto_compact_pct": 90,
+        "max_concurrent": 2,
     }
 
 
