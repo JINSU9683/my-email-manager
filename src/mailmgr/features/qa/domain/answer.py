@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import TypedDict
 
 from mailmgr.features.qa.domain.ledger import Evidence, Ledger
 
@@ -45,6 +46,7 @@ class Draft:
     units: tuple[Unit, ...]
     unsourced: tuple[str, ...]
     _pieces: tuple[_Piece, ...] = ()
+    _order: tuple[int | str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,12 @@ class Citation:
     mail_ids: tuple[int, ...] = ()
 
 
+class AnswerUnit(TypedDict):
+    text: str
+    verified: bool
+    citations: list[int]
+
+
 @dataclass(frozen=True)
 class Answer:
     answer_md: str
@@ -78,6 +86,7 @@ class Answer:
     removed_count: int
     not_found: tuple[str, ...] = ()
     notices: tuple[str, ...] = ()
+    answer_units: tuple[AnswerUnit, ...] = ()
 
 
 def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
@@ -89,6 +98,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
     numbers = set(known)
     units: list[Unit] = []
     unsourced: list[str] = []
+    order: list[int | str] = []
     pieces: list[_Piece] = []
     positions: list[int] = []
     structures: list[tuple[int, int, int]] = []  # piece, first line, exclusive last line
@@ -118,12 +128,14 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
             return
         if evidence:
             previous = len(units)
+            order.append(previous)
             units.append(Unit(clean, evidence, prefix, suffix))
             positions.append(line)
             pieces.append(_Piece(unit=previous, paragraph=paragraph, join=join))
         else:
             previous = None
             unsourced.append(clean)
+            order.append(clean + suffix)
 
     def structure(text: str, start: int, end: int) -> None:
         structures.append((len(pieces), start, end))
@@ -262,7 +274,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         pieces[index] = replace(
             pieces[index], dependents=tuple(n for n, pos in enumerate(positions) if first < pos < last)
         )
-    return Draft(tuple(units), tuple(unsourced), tuple(pieces))
+    return Draft(tuple(units), tuple(unsourced), tuple(pieces), tuple(order))
 
 
 def _render_unit(unit: Unit, markers: str) -> str:
@@ -295,6 +307,30 @@ def kept_markdown(draft: Draft, keep: Iterable[int]) -> str:
         unit = draft.units[i]
         rendered[i] = _render_unit(unit, "".join(f"[{n}]" for n in unit.evidence))
     return _render(draft, rendered).strip()
+
+
+def answer_units(
+    draft: Draft,
+    keep: set[int],
+    citation_numbers: Mapping[int, int] | None = None,
+) -> tuple[AnswerUnit, ...]:
+    units: list[AnswerUnit] = []
+    for index in draft._order or tuple(range(len(draft.units))) + draft.unsourced:
+        if isinstance(index, str):
+            units.append(AnswerUnit(text=index, verified=False, citations=[]))
+            continue
+        unit = draft.units[index]
+        verified = index in keep
+        numbers = unit.evidence if verified else ()
+        citations = (
+            list(dict.fromkeys(citation_numbers[n] for n in numbers))
+            if citation_numbers is not None
+            else list(numbers)
+        )
+        text = unit.text + unit.suffix + unit.code
+        text = _IMAGE.sub(lambda match: match[1], text)
+        units.append(AnswerUnit(text=text, verified=verified, citations=citations))
+    return tuple(units)
 
 
 def compose(
@@ -401,4 +437,13 @@ def compose(
     missing = tuple(not_found)
     removed = len(draft.unsourced) + len(draft.units) - len(selected)
     outcome = "unknown" if not selected else "partial" if removed or missing else "answered"
-    return Answer(markdown, tuple(citations), tuple(all_mails), outcome, removed, missing, tuple(notices))
+    return Answer(
+        markdown,
+        tuple(citations),
+        tuple(all_mails),
+        outcome,
+        removed,
+        missing,
+        tuple(notices),
+        answer_units(draft, selected, {n: number for n, (number, _) in links.items()}),
+    )

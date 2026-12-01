@@ -262,7 +262,7 @@ def test_followup_reads_previous_source_mail():
         tool("explore", task="앞 메일 내용", start_from=[1]),
         tool("sh", command="cat mails/2026-11/m-000001.md"),
         tool("report", quotes=[{"source": 2, "quote": BODY}], note=""),
-        tool("submit_answer", answer="납품 일정입니다. [1]", not_found=[]),
+        tool("submit_answer", answer="납품 일정입니다. [2]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
     history = [
@@ -275,9 +275,10 @@ def test_followup_reads_previous_source_mail():
         }
     ]
     result = run("그 메일은?", history, deps=deps)
-    assert "mail_id" in deps.llm.calls[0][1][0].text
-    assert "other@x" in deps.llm.calls[0][1][0].text
-    assert "납품 일정 1" in deps.llm.calls[0][1][0].text
+    legacy = next(m.text for m in deps.llm.calls[0][1] if m.text.startswith("이전 대화(도구 기록 없음)"))
+    assert "mail_id" in legacy
+    assert "other@x" in legacy
+    assert "납품 일정 1" in legacy
     assert result.answer.citations[0].mail_id == 1
 
 
@@ -307,10 +308,10 @@ def test_in_run_trimming_keeps_evidence_citable():
     )
 
 
-def _first_message(deps) -> str:
+def _system_addendum(deps) -> str:
     stage, messages, _, _ = deps.llm.calls[0]
     assert stage == "qa_main"
-    return next(m.text for m in messages if isinstance(m, HumanMessage))
+    return next(m.text for m in messages if isinstance(m, SystemMessage))
 
 
 def test_first_message_carries_my_affiliation_and_work():
@@ -320,7 +321,7 @@ def test_first_message_carries_my_affiliation_and_work():
         ("me@x",), ("나",), org="볼트", dept="PE팀", title="책임", work="모터 제어 SW 검증"
     )
     run("질문", deps=deps)
-    lines = _first_message(deps).splitlines()
+    lines = _system_addendum(deps).splitlines()
     mine = lines.index("내 주소: ('me@x',)")
     assert lines[mine + 1 : mine + 3] == ["내 소속: 볼트 · PE팀 · 책임", "내 주요 업무: 모터 제어 SW 검증"]
 
@@ -329,8 +330,8 @@ def test_first_message_skips_missing_affiliation_and_work():
     deps = setup(tool("submit_answer", answer="", not_found=[]))
     deps.read.owner = Identity(("me@x",), ("나",), dept="PE팀")
     run("질문", deps=deps)
-    text = _first_message(deps)
-    assert "내 소속: PE팀\n" in text and "내 주요 업무" not in text
+    text = _system_addendum(deps)
+    assert "내 소속: PE팀" in text.splitlines() and "내 주요 업무" not in text
 
 
 def test_main_calls_never_exceed_max_calls():
@@ -809,12 +810,14 @@ def test_parallel_prompt_addendum_only_when_on():
     run(question, deps=original, budget=Budget(max_calls=1), evidence_mode="direct", parallel=False)
     (base, *content) = original.llm.calls[0][1]
     assert isinstance(base, SystemMessage)
-    assert base.text == package_prompt("qa_main.direct").strip()
+    direct = package_prompt("qa_main.direct").strip()
+    assert base.text.startswith(direct + "\n\n")
+    profile = base.text.removeprefix(direct + "\n\n")
     enabled = replace(setup(tool("submit_answer", answer="", not_found=[])), now=lambda: today)
     run(question, deps=enabled, budget=Budget(max_calls=1), evidence_mode="direct", parallel=True)
     (combined, *messages) = enabled.llm.calls[0][1]
     assert isinstance(combined, SystemMessage)
-    assert combined.text == base.text + "\n\n" + package_prompt("qa_main.parallel").strip()
+    assert combined.text == "\n\n".join((direct, package_prompt("qa_main.parallel").strip(), profile))
     assert [m.text for m in messages] == [m.text for m in content]
     assert enabled.llm.calls[0][2] == original.llm.calls[0][2]
 
@@ -876,7 +879,7 @@ def test_grader_exposes_the_original_main_tools_only():
     deps = setup(tool("submit_answer", answer="", not_found=[]))
     run("When?", deps=deps, budget=Budget(max_calls=1))
     assert deps.llm.calls[0][2] == MAIN_TOOLS
-    assert isinstance(deps.llm.calls[0][1][0], HumanMessage)
+    assert [m.type for m in deps.llm.calls[0][1]] == ["system", "human"]
     assert all(spec.name != "recall" for spec in MAIN_TOOLS)
 
 

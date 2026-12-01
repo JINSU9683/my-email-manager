@@ -12,7 +12,7 @@ from threading import Event, RLock, Thread, Timer, current_thread, get_ident
 from time import monotonic
 from typing import Any
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import BaseMessage, SystemMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
@@ -31,6 +31,7 @@ from mailmgr.features.qa.graph import RunResult, run
 from mailmgr.features.qa.ports import Deps, MainContext, TokenUsage
 from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import load_limits
+from mailmgr.features.qa.transcript import Dialogue, Transcript
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
@@ -223,6 +224,8 @@ class QaRunner:
         summary: str = "",
         summary_upto_seq: int = 0,
         server_wait_thread: Thread | None = None,
+        dialogue: Dialogue | None = None,
+        on_messages: Callable[[list[BaseMessage], list[list[int]], dict[str, Any]], None] | None = None,
     ) -> RunResult:
         self._check(execution)
         limits = load_limits(self.config)
@@ -285,6 +288,18 @@ class QaRunner:
                 with self.lock:
                     execution.context = ctx
 
+            messages, visible = dialogue.request(deps.read) if dialogue is not None else (None, None)
+
+            def remember(messages: list[BaseMessage], mail_ids: list[list[int]]) -> None:
+                if dialogue is None or execution.ledger is None:
+                    return
+                state = execution.ledger.dump()
+                if on_messages is not None:
+                    on_messages(messages, mail_ids, state)
+                else:
+                    dialogue.append(messages, mail_ids)
+                    dialogue.ledger_state = state
+
             with parallel_evaluation_calls() if own_wait_context else nullcontext():
                 result = run(
                     question,
@@ -301,6 +316,13 @@ class QaRunner:
                     summary_upto_seq=summary_upto_seq,
                     evidence_mode=limits.evidence_mode,
                     parallel=parallel,
+                    transcript=messages,
+                    ledger_state=dialogue.ledger_state if dialogue is not None else None,
+                    last_date=dialogue.last_date if dialogue is not None else None,
+                    visible_mails=visible,
+                    start_number=dialogue.start_number if dialogue is not None else 1,
+                    on_messages=remember,
+                    turn_id=execution.turn_id or len(history) + 1,
                 )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
@@ -320,18 +342,51 @@ class QaRunner:
             return
         store = self._store()
         mail_store = Store(self.data_dir, config=self.config)
+        transcript = Transcript()
         try:
             conn = store.reader()
             try:
                 turn = persistence.get_turn(conn, tid)
                 if turn is None:
                     return
-                history = persistence.previous_turns(conn, turn["conversation_id"], before_seq=turn["seq"])
-                conversation = persistence.get_conversation(conn, turn["conversation_id"])
+                cid = turn["conversation_id"]
+                dialogue = transcript.dialogue(conn, cid)
+                history = (
+                    persistence.previous_turns(conn, cid, before_seq=turn["seq"])
+                    if not dialogue.messages
+                    else []
+                )
+                conversation = conn.execute(
+                    "SELECT summary,summary_upto_seq FROM qa_conversation WHERE id=?", (cid,)
+                ).fetchone()
             finally:
                 conn.close()
             if conversation is None:
                 return
+            mail_reader = self._read_mail()
+            mail_store.on_close(mail_reader.close)
+
+            def remember(
+                messages: list[BaseMessage],
+                mail_ids: list[list[int]],
+                ledger_state: dict[str, Any],
+            ) -> None:
+                with self.lock:
+                    self._check(execution)
+                    with store.batch() as conn:
+                        found = conn.execute(
+                            "SELECT 1 FROM qa_turn WHERE id=? AND status='running'", (tid,)
+                        ).fetchone()
+                        if found is None:
+                            raise InterruptedError("stopped")
+                        # 삭제 사건이 먼저 반영돼도 삭제된 메일의 글을 뒤늦게 저장하지 않는다.
+                        linked = {mid for ids in mail_ids for mid in ids if mid > 0}
+                        if execution.ledger is not None:
+                            linked.update(execution.ledger.current_mail_ids)
+                        if any(not _mail_exists(mail_reader, mid) for mid in linked):
+                            raise SourceGone()
+                        transcript.append(conn, cid, tid, messages, mail_ids, ledger_state=ledger_state)
+
             result = self._execute(
                 execution,
                 mail_store,
@@ -339,6 +394,8 @@ class QaRunner:
                 history,
                 summary=conversation["summary"],
                 summary_upto_seq=conversation["summary_upto_seq"],
+                dialogue=dialogue,
+                on_messages=remember,
             )
             with self.lock:
                 self._check(execution)
@@ -347,7 +404,7 @@ class QaRunner:
                     def exists(mid: int) -> bool:
                         return _mail_exists(mail, mid)
 
-                    sources = execution.ledger.mail_ids if execution.ledger is not None else ()
+                    sources = execution.ledger.current_mail_ids if execution.ledger is not None else ()
                     if not persistence.save_observed_sources(conn, tid, sources, mail_exists=exists):
                         persistence.fail_turn(conn, tid, "source_gone", tokens=execution.tokens())
                         self._save_events(conn, execution, "failed", "source_gone")
@@ -440,7 +497,12 @@ class QaRunner:
     def run_once(self, question: str, history: Sequence[Turn] = ()) -> RunResult:
         return self._run_once(
             lambda execution, store, thread: self._execute(
-                execution, store, question, history, server_wait_thread=thread
+                execution,
+                store,
+                question,
+                history,
+                server_wait_thread=thread,
+                dialogue=getattr(history, "dialogue", None),
             )
         )
 
@@ -513,12 +575,12 @@ class QaRunner:
     ) -> None:
         missing_sources = False
         if execution.turn_id is not None:
-            sources = execution.ledger.mail_ids if execution.ledger is not None else ()
+            sources = execution.ledger.current_mail_ids if execution.ledger is not None else ()
             with closing(self._read_mail()) as mail:
                 found = persistence.save_observed_sources(
                     conn, execution.turn_id, sources, mail_exists=lambda mid: _mail_exists(mail, mid)
                 )
-            if not found:
+            if not found or error == "source_gone":
                 missing_sources = True
                 status, error = "failed", "source_gone"
                 persistence.invalidate_source(conn, execution.turn_id)

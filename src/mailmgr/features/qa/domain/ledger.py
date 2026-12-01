@@ -1,11 +1,11 @@
-"""턴 안에서만 유지하는 근거·이미지와 검색 조건 장부. 원문은 저장하지 않는다."""
+"""대화의 근거·이미지 장부와 턴마다 새로 세는 검색 조건."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from threading import Lock
-from typing import Literal
+from typing import Any, Literal
 
 from mailmgr.core.markdown.excerpt import matched_excerpt, table_header
 
@@ -31,6 +31,7 @@ class Evidence:
     table_header: str | None = None  # 근거 확인 문맥. 저장하지 않는다.
     question: str = ""  # 이미지 답의 질문. 근거 확인 문맥이며 저장하지 않는다.
     sources: tuple[int, ...] = ()  # 계산 근거의 입력 근거 번호
+    turn_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class Image:
     mail_id: int
     blob_hash: str
     description: str
+    turn_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,13 @@ class Ledger:
         self._chunk_numbers: dict[tuple[int, str, str, int | None, str | None, str], int] = {}
         self._images: dict[int, Image] = {}
         self._observed_mails: set[int] = set()
+        self._observations: list[int] = []
+        self._start_number = 1
+        self._inherited: frozenset[int] = frozenset()
+        self._inherited_images: frozenset[int] = frozenset()
+        self._hidden: set[int] = set()
+        self._hidden_images: set[int] = set()
+        self.turn_id: int | None = None
         self._parent: Ledger | None = None
         self._research_lock = Lock()
         self._research_used = 0
@@ -99,28 +108,100 @@ class Ledger:
 
     @property
     def numbers(self) -> frozenset[int]:
-        return frozenset(self._evidence)
+        return frozenset(self._evidence).difference(self._hidden)
+
+    @property
+    def inherited_numbers(self) -> frozenset[int]:
+        return self._inherited.difference(self._hidden)
 
     @property
     def next_number(self) -> int:
-        return len(self._evidence) + 1
+        return max(self._start_number, next(reversed(self._evidence), 0) + 1)
+
+    def dump(self) -> dict[str, Any]:
+        return {
+            "evidence": [
+                {**asdict(e), "turn_id": e.turn_id or self.turn_id} for e in self._evidence.values()
+            ],
+            "images": [{**asdict(i), "turn_id": i.turn_id or self.turn_id} for i in self._images.values()],
+        }
+
+    @classmethod
+    def load(cls, data: Mapping[str, Any], *, start_number: int = 1) -> Ledger:
+        ledger = cls()
+        ledger._start_number = start_number
+        for row in sorted(data.get("evidence", ()), key=lambda value: value["number"]):
+            entry = Evidence(
+                **{
+                    **row,
+                    "sources": tuple(row.get("sources", ())),
+                    "mail_ids": tuple(row.get("mail_ids", ())),
+                }
+            )
+            ledger._evidence[entry.number] = entry
+        for row in sorted(data.get("images", ()), key=lambda value: value["number"]):
+            image = Image(**row)
+            ledger._images[image.number] = image
+        ledger._inherited = frozenset(ledger._evidence)
+        ledger._inherited_images = frozenset(ledger._images)
+        return ledger
+
+    def evidence_mails(self, numbers: Iterable[int]) -> set[int]:
+        ids: set[int] = set()
+        pending = list(numbers)
+        visited: set[int] = set()
+        while pending:
+            number = pending.pop()
+            if number in visited or (entry := self._evidence.get(number)) is None:
+                continue
+            visited.add(number)
+            ids.update(entry.mail_ids)
+            if entry.mail_id is not None:
+                ids.add(entry.mail_id)
+            pending.extend(entry.sources)
+        return ids
+
+    def restrict(self, visible: Iterable[int]) -> None:
+        allowed = set(visible)
+        self._hidden = {number for number in self._inherited if self.evidence_mails((number,)) - allowed}
+        self._hidden_images = {
+            number for number in self._inherited_images if self._images[number].mail_id not in allowed
+        }
+
+    def mark(self) -> tuple[int, int, int]:
+        return len(self._observations), self.next_number, self.next_image
+
+    def mails_since(self, mark: tuple[int, int, int], numbers: Iterable[int] = ()) -> list[int]:
+        offset, first, first_image = mark
+        return sorted(
+            set(self._observations[offset:])
+            | self.evidence_mails((*numbers, *range(first, self.next_number)))
+            | {image.mail_id for n, image in self._images.items() if n >= first_image}
+        )
 
     @property
     def mail_ids(self) -> frozenset[int]:
         """All registered sources, including drafts that will never be accepted."""
-        evidence = tuple(self._evidence.values())
-        images = tuple(self._images.values())
-        return frozenset(
-            [e.mail_id for e in evidence if e.mail_id is not None]
-            + [mid for e in evidence for mid in e.mail_ids]
-            + [image.mail_id for image in images]
-        ).union(self._observed_mails)
+        return frozenset(self.evidence_mails(self.numbers)).union(
+            self._observed_mails, (i.mail_id for n, i in self._images.items() if n not in self._hidden_images)
+        )
+
+    @property
+    def current_mail_ids(self) -> frozenset[int]:
+        return frozenset(self.evidence_mails(self.numbers - self._inherited)).union(
+            self._observed_mails,
+            (i.mail_id for n, i in self._images.items() if n not in self._inherited_images),
+        )
 
     def observe_mails(self, mail_ids: Iterable[int]) -> None:
         """텍스트가 보인 메일은 인용 번호와 관계없이 턴에 연결한다."""
-        self._observed_mails.update(mail_ids)
+        ids = tuple(mail_ids)
+        self._observed_mails.update(ids)
+        self._observations.extend(ids)
 
     def get(self, number: int) -> Evidence:
+        if number in self._hidden:
+            raise KeyError(number)
         return self._evidence[number]
 
     def add_chunk(
@@ -284,7 +365,7 @@ class Ledger:
 
     def add_calculation(self, expression: str, result: str, sources: Sequence[int]) -> int:
         """계산기의 식과 결과를 인용할 수 있는 근거로 등록한다. sources는 이미 장부에 있는 번호다."""
-        if any(n not in self._evidence for n in sources):
+        if any(n not in self.numbers for n in sources):
             raise KeyError("unknown_source")
         number = self.next_number
         self._evidence[number] = Evidence(
@@ -300,12 +381,18 @@ class Ledger:
 
     def add_image(self, mail_id: int, blob_hash: str, description: str) -> int:
         """내용 이미지에 근거와 별개의 번호를 매긴다."""
-        number = len(self._images) + 1
+        number = self.next_image
         self._images[number] = Image(number, mail_id, blob_hash, description)
         return number
 
     def image(self, number: int) -> Image:
+        if number in self._hidden_images:
+            raise KeyError(number)
         return self._images[number]
+
+    @property
+    def next_image(self) -> int:
+        return next(reversed(self._images), 0) + 1
 
     def record_search(self, conditions: Mapping[str, object]) -> None:
         self.searched.append(dict(conditions))

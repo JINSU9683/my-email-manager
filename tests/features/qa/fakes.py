@@ -93,6 +93,8 @@ class FakeLlm:
         # 실패 응답을 포함해 호출마다 이만큼 토큰을 쓴 것으로 센다.
         self.per_call = per_call or TokenUsage()
         self.context_limit = context_limit
+        self.endpoint_kind = "fake"
+        self.tool_mode = "native"
         self.used = TokenUsage()
 
     def usage(self):
@@ -132,6 +134,9 @@ class FakeLlm:
         if tools:
             chars += len(json.dumps([tool.native() for tool in tools], ensure_ascii=False))
         return chars, 2048
+
+    def main_message_format(self):
+        return self.endpoint_kind, self.tool_mode
 
 
 class FakeRead:

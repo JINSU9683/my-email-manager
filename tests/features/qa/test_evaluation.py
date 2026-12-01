@@ -327,6 +327,34 @@ def test_mandatory_checks_count_unsourced_units_without_research_limit():
     assert evaluation.evaluate([question()], lambda q, h: reply)["citation_accuracy"] == 0
 
 
+def test_followups_use_transcript(qa_store):
+    from langchain_core.messages import ToolMessage
+
+    from .fakes import BODY
+    from .test_transcript import first_deps, main_messages
+
+    add_mail(qa_store.writer, 1)
+    deps = first_deps()
+    deps.llm.responses.extend(
+        [
+            tool("submit_answer", answer="이어 답하기 [2]", not_found=[]),
+            {"units": [{"n": 1, "supported": True}]},
+        ]
+    )
+    runner = QaRunner(qa_store.data_dir, lambda _: deps, config=qa_store.config)
+    try:
+        q = evaluation.Question(
+            "f",
+            "followup",
+            (evaluation.QuestionTurn("첫 질문", (1,)), evaluation.QuestionTurn("이어 질문", (1,))),
+        )
+        got = evaluation.evaluate([q], runner.run_once)
+        assert got["citation_accuracy"] == 1
+        assert any(isinstance(m, ToolMessage) and BODY in m.text for m in main_messages(deps))
+    finally:
+        runner.close()
+
+
 def test_followup_scores_second_turn_with_first_turn_history():
     calls = []
 

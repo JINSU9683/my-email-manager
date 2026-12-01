@@ -79,6 +79,11 @@ class QaLlm:
                 chars += len(json.dumps([tool.native() for tool in tools], ensure_ascii=False))
         return chars, st.max_tokens
 
+    def main_message_format(self) -> tuple[str, str]:
+        st = load_stage(self.gateway.config, "qa_main")
+        kind = load_endpoint(self.gateway.config, st.endpoint).kind
+        return kind.value, "json" if kind in CLI_KINDS else st.tool_mode
+
     def call(
         self,
         stage: str,

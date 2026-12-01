@@ -17,6 +17,7 @@ from mailmgr.core.store import Store, now_utc, savepoint
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.events import EventBuffer, upgrade_explore_trace
 from mailmgr.features.qa.ports import MainContext, TokenUsage
+from mailmgr.features.qa.transcript import Transcript
 
 ERROR_CODES = frozenset(
     {
@@ -54,6 +55,7 @@ def replace_mail(conn: sqlite3.Connection, old: int, new: int) -> int:
         "INSERT OR IGNORE INTO qa_turn_mail SELECT turn_id,? FROM qa_turn_mail WHERE mail_id=?", (new, old)
     ).rowcount
     conn.execute("DELETE FROM qa_turn_mail WHERE mail_id=?", (old,))
+    Transcript().replace_mail(conn, old, new)
     return updated
 
 
@@ -234,7 +236,8 @@ def finish_turn(
         conn.execute(
             "UPDATE qa_turn SET status='done',outcome=?,answer_md=?,not_found=?,removed_count=?,notices=?,"
             "process=?,error=NULL,finished_at=?,main_calls=?,llm_calls=?,research_count=?,"
-            "input_tokens=?,cached_input_tokens=?,output_tokens=? WHERE id=? AND status='running'",
+            "input_tokens=?,cached_input_tokens=?,output_tokens=?,answer_units=?"
+            " WHERE id=? AND status='running'",
             (
                 answer.outcome,
                 answer.answer_md,
@@ -247,6 +250,7 @@ def finish_turn(
                 llm_calls,
                 research_count,
                 *_token_values(tokens),
+                _json(answer.answer_units),
                 turn_id,
             ),
         )
@@ -349,7 +353,8 @@ def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
         cur = conn.execute(
             "UPDATE qa_turn SET status='running',outcome=NULL,answer_md=NULL,not_found='[]',removed_count=0,"
             "notices='[]',process='{}',error=NULL,started_at=?,finished_at=NULL,main_calls=0,llm_calls=0,research_count=0,"
-            "input_tokens=0,cached_input_tokens=0,output_tokens=0,context_tokens=NULL,context_limit=NULL"
+            "input_tokens=0,cached_input_tokens=0,output_tokens=0,context_tokens=NULL,context_limit=NULL,"
+            "answer_units='[]'"
             " WHERE id=? AND status IN ('failed','stopped') AND seq=(SELECT MAX(t.seq) FROM qa_turn t"
             " WHERE t.conversation_id=qa_turn.conversation_id)",
             (now_utc(), turn_id),
@@ -358,6 +363,7 @@ def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
             return False
         conn.execute("DELETE FROM qa_citation WHERE turn_id=?", (turn_id,))
         conn.execute("DELETE FROM qa_turn_mail WHERE turn_id=?", (turn_id,))
+        Transcript().drop_turn(conn, turn_id)
         _touch(conn, turn_id)
     return True
 
@@ -380,7 +386,7 @@ def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
     if row is None:
         return None
     result = dict(row)
-    for key in ("not_found", "notices", "process"):
+    for key in ("not_found", "notices", "process", "answer_units"):
         result[key] = json.loads(result[key])
     upgrade_explore_trace(result["process"])
     result["tokens"] = TokenUsage(
@@ -459,7 +465,14 @@ def previous_turns(
         "SELECT id FROM qa_turn WHERE conversation_id=? AND seq<? AND status='done' ORDER BY seq",
         (conversation_id, before_seq),
     )
-    return [turn for row in ids if (turn := get_turn(conn, row[0])) is not None]
+    turns = []
+    for row in ids:
+        if (turn := get_turn(conn, row[0])) is not None:
+            turn["mail_ids"] = [
+                r[0] for r in conn.execute("SELECT mail_id FROM qa_turn_mail WHERE turn_id=?", (row[0],))
+            ]
+            turns.append(turn)
+    return turns
 
 
 def save_summary(conn: sqlite3.Connection, conversation_id: int, summary: str, upto_seq: int) -> None:
@@ -562,7 +575,8 @@ def invalidate_source(conn: sqlite3.Connection, turn_id: int) -> None:
     """A purge racing any terminal write overrides stopped/failed as well as done."""
     conn.execute(
         "UPDATE qa_turn SET status='failed',error='source_gone',outcome=NULL,answer_md=NULL,"
-        "not_found='[]',notices='[]',removed_count=0,finished_at=? WHERE id=?",
+        "not_found='[]',notices='[]',answer_units='[]',removed_count=0,finished_at=? WHERE id=?",
         (now_utc(), turn_id),
     )
     conn.execute("DELETE FROM qa_citation WHERE turn_id=?", (turn_id,))
+    Transcript().drop_turn(conn, turn_id)

@@ -117,7 +117,7 @@ last_updated: 2026-12-01
   - 모델 바꾸기: 메시지마다 만든 연결 종류·도구 호출 방식을 저장하고, 보낼 때 지금과 다르면 공급사 고유 값을 빼고 지금 방식(표준 ↔ JSON)으로 바꾼다.
   - 답변 표시 저장: 근거 확인을 통과하지 못한 문장을 답변 순서(위치)와 함께 턴에 저장하고 턴 응답에 싣는다(`answer_units: [{text, verified, citations}]` 형태, 이름은 빌더 몫). 짝 도구 메시지에 `(근거 확인 안 됨)` 표시. `SECURITY.md` 프롬프트 인젝션 행을 설계 [보안](../design-docs/qa-context-management-design.md#보안)대로.
 
-- [ ] **Step 1: 실패하는 시험**(`test_transcript.py`)
+- [x] **Step 1: 실패하는 시험**(`test_transcript.py`)
   - `test_second_turn_sees_first_turn_tool_results`: 1턴 `semantic_search` 결과 메시지가 2턴 첫 `qa_main` 호출 입력에 있음.
   - `test_second_turn_can_cite_first_turn_evidence`: 2턴 답이 1턴 근거 [2]를 인용 → 근거 확인 통과, 출처에 그 근거.
   - `test_transcript_survives_runner_restart`: 러너를 새로 만들어도 위 두 가지 동일.
@@ -132,10 +132,10 @@ last_updated: 2026-12-01
   - `test_date_only_on_first_question_without_time`: 1턴 메시지에 `오늘: 2026-12-01`(시각 없음), 같은 날 2턴 메시지에 날짜 없음, `now`를 다음 날로 바꾼 3턴 메시지에 `오늘: 2026-12-02`, 같은 날 4턴에는 없음.
   - `test_switching_tool_mode_rewrites_sent_copy`: 1턴 표준 도구 호출(생각 서명 포함) → 2턴 JSON 방식 연결에서 보낸 사본에 고유 값 없음·JSON 글 형식, 저장 원본은 그대로.
   - `test_unverified_sentences_kept_in_order_and_marked`: 근거 확인이 2번째 문장을 통과시키지 않음 → 턴 응답 단위 순서 유지, 그 단위 `verified=false`·인용 없음, 짝 도구 메시지에 `(근거 확인 안 됨)`.
-- [ ] **Step 2:** FAIL 확인
-- [ ] **Step 3:** 구현. 기존 `plan_compaction` 경로는 Task 4에서 바꾸므로 이 작업에서는 옛 대화 시작에만 `history_text`를 쓴다.
-- [ ] **Step 4:** PASS(기존 `tests/features/qa` 전체 포함)
-- [ ] **Step 5:** 커밋 `feat: 질문 대화 문맥을 도구 결과까지 이어 쓴다`
+- [x] **Step 2:** FAIL 확인
+- [x] **Step 3:** 구현. 기존 `plan_compaction` 경로는 Task 4에서 바꾸므로 이 작업에서는 옛 대화 시작에만 `history_text`를 쓴다.
+- [x] **Step 4:** PASS(기존 `tests/features/qa` 전체 포함)
+- [x] **Step 5:** 커밋 `feat: 질문 대화 문맥을 도구 결과까지 이어 쓴다`
 
 ### Task 4: 문맥 추정과 자동·수동 압축
 

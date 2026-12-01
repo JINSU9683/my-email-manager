@@ -8,10 +8,13 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import ToolMessage
 
 from mailmgr.app.assembly import open_chat_store, open_store
 from mailmgr.app.reset_relink import relink, relink_chat
 from mailmgr.core.store import Store
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.transcript import Transcript
 
 
 @pytest.fixture
@@ -45,6 +48,12 @@ def store(tmp_path: Path) -> Iterator[Store]:
         c.execute("INSERT INTO qa_citation(id,turn_id,number,kind,mail_id) VALUES (2,1,2,'mail',-4)")
         c.execute("INSERT INTO qa_citation_mail(citation_id,seq,mail_id) VALUES (1,0,-1)")
         c.execute("INSERT INTO qa_turn_mail(turn_id,mail_id) VALUES (1,-1)")
+        ledger = Ledger()
+        ledger.turn_id = 1
+        ledger.add_meta(-1, {"mail_id": -1})
+        Transcript().append(
+            c, 1, 1, [ToolMessage("이전 도구 결과", tool_call_id="saved")], [[-1]], ledger_state=ledger.dump()
+        )
     yield s
     s.close()
 
@@ -132,6 +141,8 @@ def test_qa_ids_rewritten(store: Store) -> None:
         assert _one(chat, "SELECT id,mail_id FROM qa_citation ORDER BY id") == [(1, 100), (2, -4)]
         assert _one(chat, "SELECT mail_id FROM qa_citation_mail") == [(100,)]
         assert _one(chat, "SELECT mail_id FROM qa_turn_mail") == [(100,)]
+        assert _one(chat, "SELECT mail_ids FROM qa_message") == [("[100]",)]
+        assert _one(chat, "SELECT json_extract(entry,'$.mail_id') FROM qa_ledger") == [(100,)]
 
 
 def test_relink_is_idempotent(store: Store) -> None:

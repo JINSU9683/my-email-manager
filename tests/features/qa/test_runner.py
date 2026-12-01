@@ -197,7 +197,7 @@ def test_errors_map_to_code_without_message(qa_store, caplog, error, code):
     runner.close()
 
 
-def test_source_gone_fails_turn(qa_store):
+def test_source_gone_fails_turn(qa_store, chat_db):
     deps = setup(
         tool("list_mails"),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
@@ -206,8 +206,10 @@ def test_source_gone_fails_turn(qa_store):
     # 조회 근거 자체는 메일을 요구하지 않는다. 목록 근거의 없어진 메일은 실패한다.
     deps.llm.responses[0] = tool("list_mails")
     runner = make_runner(qa_store, deps)
-    _, tid = runner.start(None, "몇 통?")
+    cid, tid = runner.start(None, "몇 통?")
     assert wait_done(runner, tid)["error"] == "source_gone"
+    assert not chat_db.writer.execute("SELECT 1 FROM qa_message WHERE conversation_id=?", (cid,)).fetchone()
+    assert not chat_db.writer.execute("SELECT 1 FROM qa_ledger WHERE conversation_id=?", (cid,)).fetchone()
     runner.close()
 
 

@@ -1,6 +1,8 @@
 """메인의 제출·한도·검증 경로를 코드로 강제하는 StateGraph."""
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -10,7 +12,7 @@ from threading import Lock
 from time import monotonic
 from typing import Any, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
@@ -25,7 +27,15 @@ from mailmgr.features.qa.coverage import (
     previous_submission,
     uncovered_parts,
 )
-from mailmgr.features.qa.domain.answer import Answer, Draft, Unit, compose, kept_markdown, parse_draft
+from mailmgr.features.qa.domain.answer import (
+    Answer,
+    Draft,
+    Unit,
+    answer_units,
+    compose,
+    kept_markdown,
+    parse_draft,
+)
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
@@ -42,6 +52,14 @@ from mailmgr.features.qa.tools import (
     bounded,
     text_call,
     validate_call,
+)
+from mailmgr.features.qa.transcript import (
+    DEFAULT_FORMAT,
+    FORMAT_KEY,
+    REDACTED,
+    SKILL_KEY,
+    model_messages,
+    prompt_date,
 )
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
 
@@ -97,6 +115,7 @@ class _State(TypedDict):
     final: bool
     retry_from: _Verified | None
     verified: _Verified | None
+    submit_id: str | None
     result: RunResult | None
 
 
@@ -386,8 +405,26 @@ def build_graph(
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
     parallel: bool = False,
+    transcript: Sequence[BaseMessage] | None = None,
+    ledger_state: dict[str, Any] | None = None,
+    on_messages: Callable[[list[BaseMessage], list[list[int]]], None] = lambda *_: None,
+    last_date: str | None = None,
+    visible_mails: set[int] | None = None,
+    start_number: int = 1,
+    turn_id: int | None = None,
 ) -> Any:
-    ledger = Ledger()
+    for previous in history:
+        citations = previous.get("citations")
+        if isinstance(citations, (list, tuple)):
+            for citation in citations:
+                if isinstance(citation, Mapping) and type(citation.get("number")) is int:
+                    start_number = max(start_number, citation["number"] + 1)
+    ledger = Ledger.load(ledger_state or {}, start_number=start_number)
+    ledger.turn_id = turn_id
+    if ledger_state:
+        if visible_mails is None:
+            visible_mails = {row.mail_id for row in deps.read.rows(sorted(ledger.mail_ids))}
+        ledger.restrict(visible_mails)
     observe_ledger(ledger)
     batch_traces: dict[str, list[dict[str, Any]]] = {}
     trace_lock = Lock()
@@ -417,10 +454,37 @@ def build_graph(
     addendum = package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else ""
     if parallel:
         addendum = "\n\n".join(filter(None, (addendum, package_prompt("qa_main.parallel").strip())))
-    # 스킬 목록은 시스템 프롬프트 끝에 붙인다(2026-11-29 사용자 결정).
-    addendum = "\n\n".join(filter(None, (addendum, skill_catalog(deps.skills))))
-    prompt_chars = len(package_prompt("qa_main")) + (len(addendum) + 2 if addendum else 0)
-    base_chars = prompt_chars + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
+    catalog = skill_catalog(deps.skills)
+    base_prompt_chars = len(package_prompt("qa_main"))
+    format_for = getattr(observed.llm, "main_message_format", lambda: DEFAULT_FORMAT)
+    message_format = format_for()
+    prefix = f"turn-{turn_id or len(transcript or ())}-" if transcript else ""
+
+    def system_addendum() -> str:
+        identity = deps.read.identity()
+        profile = [f"사용자 이름: {identity.names}", f"내 주소: {identity.addresses}"]
+        if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
+            profile.append(f"내 소속: {affiliation}")
+        if identity.work:
+            profile.append(f"내 주요 업무: {identity.work}")
+        return "\n\n".join(filter(None, (addendum, "\n".join(profile), catalog)))
+
+    def append(
+        messages: list[BaseMessage],
+        message: BaseMessage,
+        mails: Sequence[int] = (),
+        *,
+        skill: tuple[str, str] | None = None,
+    ) -> None:
+        metadata = {**message.response_metadata, FORMAT_KEY: message_format}
+        if skill is not None:
+            metadata[SKILL_KEY] = skill
+        message = message.model_copy(update={"response_metadata": metadata})
+        messages.append(message)
+        on_messages([message], [sorted(set(mails))])
+
+    def shown_mails(text: str) -> set[int]:
+        return ledger.evidence_mails(int(n) for n in re.findall(r"\[(\d+)\]", text))
 
     def guard() -> None:
         check_cancel()
@@ -463,12 +527,13 @@ def build_graph(
             )
         )
 
-    def force_search() -> str | None:
+    def force_search() -> tuple[str, list[int]] | None:
         call = ToolCall("forced-search", "semantic_search", {"query": question[:2000]})
         event = dict(kind="tool", name=call.name, args=call.args, forced=True)
         start, offset = budget.elapsed, len(executor.steps)
         tool_start(call, True)
         status = "failed"
+        marker = ledger.mark()
         try:
             with _tool_scope(call.id):
                 text = executor.execute(call, forced=True)
@@ -483,7 +548,7 @@ def build_graph(
         finally:
             tool_end(call, start, offset, status)
         trace(dict(**event, result=text))
-        return text
+        return text, ledger.mails_since(marker, (int(n) for n in re.findall(r"\[(\d+)\]", text)))
 
     def check_coverage(answer: str, not_found: tuple[str, ...], *, after_verify: bool = False) -> list[str]:
         started = budget.elapsed
@@ -513,20 +578,21 @@ def build_graph(
     def prepare(state: _State) -> dict[str, Any]:
         nonlocal saved_summary, saved_seq
         guard()
-        identity = deps.read.identity()
-        now = deps.now()
-        weekday = ("월", "화", "수", "목", "금", "토", "일")[now.weekday()]
-        context = (
-            f"오늘: {now.isoformat()} 요일: {weekday} PC 시간대: {now.tzname()}\n"
-            f"사용자 이름: {identity.names}\n내 주소: {identity.addresses}\n"
+        messages = list(transcript or ())
+        today = deps.now().date().isoformat()
+        previous_date = last_date or next(
+            (date for m in reversed(messages) if (date := prompt_date(m))), None
         )
-        # 내 소속(주소록)과 주요 업무(프로필)는 있을 때만 넣는다(2026-11-29 사용자 결정).
-        if affiliation := " · ".join(v for v in (identity.org, identity.dept, identity.title) if v):
-            context += f"내 소속: {affiliation}\n"
-        if identity.work:
-            context += f"내 주요 업무: {identity.work}\n"
+        context = (f"오늘: {today}\n" if today != previous_date else "") + f"새 질문: {question}"
+        if messages or not history:
+            append(messages, HumanMessage(context))
+            return {"messages": messages}
         previous_turns: list[Turn] = []
+        refs: set[int] = set()
         for turn in history:
+            mail_ids = turn.get("mail_ids", ())
+            if isinstance(mail_ids, (list, tuple)):
+                refs.update(mid for mid in mail_ids if type(mid) is int)
             citations = turn.get("citations", ())
             if not isinstance(citations, (list, tuple)):
                 citations = ()
@@ -536,25 +602,46 @@ def build_graph(
                     continue
                 descriptor = dict(citation)
                 mid = descriptor.get("mail_id")
+                if type(mid) is int:
+                    refs.add(mid)
+                cited_mails = descriptor.get("mail_ids", ())
+                if isinstance(cited_mails, (list, tuple)):
+                    refs.update(mid for mid in cited_mails if type(mid) is int)
                 rows = deps.read.rows([mid]) if type(mid) is int else []
                 if rows:
                     descriptor["header"] = row_header(rows[0])
                 descriptors.append(descriptor)
             previous_turns.append({**turn, "citations": descriptors})
-        saved_summary, saved_seq = compact(
-            previous_turns,
-            llm=observed,
-            budget=budget,
-            check_cancel=guard,
-            fixed_chars=base_chars + len(context) + len(question),
-            summary=summary,
-            summary_upto_seq=summary_upto_seq,
-        )
+        blocked = refs - {row.mail_id for row in deps.read.rows(sorted(refs))}
+        if not blocked:
+            base_chars = (
+                base_prompt_chars
+                + len(system_addendum())
+                + len(json.dumps([t.native() for t in executor.specs], ensure_ascii=False))
+            )
+            saved_summary, saved_seq = compact(
+                previous_turns,
+                llm=observed,
+                budget=budget,
+                check_cancel=guard,
+                fixed_chars=base_chars + len(context),
+                summary=summary,
+                summary_upto_seq=summary_upto_seq,
+            )
         previous = history_text(previous_turns, summary=saved_summary, summary_upto_seq=saved_seq)
-        return {"messages": [HumanMessage(context + "이전 대화:\n" + previous + "\n새 질문: " + question)]}
+        if previous:
+            append(messages, HumanMessage("이전 대화(도구 기록 없음)\n" + previous), sorted(refs))
+            if blocked:
+                messages[-1] = HumanMessage(REDACTED)
+        append(messages, HumanMessage(context))
+        return {"messages": messages}
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
+        nonlocal message_format
         guard()
+        message_format = format_for()
+        raw = list(state["messages"])
+        profile = system_addendum()
         retry_from = state.get("retry_from")
         attempt = observed.main_calls + 1
 
@@ -571,8 +658,13 @@ def build_graph(
             )
 
         specs = (SUBMIT,) if final else executor.specs
-        reserve = prompt_chars + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
-        context = list(state["messages"])
+        reserve = (
+            base_prompt_chars
+            + len(profile)
+            + 2
+            + len(json.dumps([t.native() for t in specs], ensure_ascii=False))
+        )
+        context = list(raw)
         for indices in search_responses[:-2]:
             for index in indices:
                 if short := search_summaries[index]:
@@ -584,20 +676,22 @@ def build_graph(
                 if short and isinstance(messages[index], HumanMessage):
                     context[index] = context[index].model_copy(update={"content": short})
             messages = trim_messages(context, available)
+        limit_message = None
         if final:
-            messages.append(
-                HumanMessage(
-                    "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
-                    "근거가 없으면 빈 답을 제출하세요."
-                )
+            limit_message = HumanMessage(
+                "실행 한도에 도달했습니다. 지금까지의 근거로 submit_answer만 호출하세요. "
+                "근거가 없으면 빈 답을 제출하세요."
             )
+            messages.append(limit_message)
         if sum(message_chars(m) for m in messages) + reserve > deps.llm.input_chars("qa_main"):
             if retry_from is not None:
                 return {"verified": retry_from}
             draft_event("", "final")
             return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
+        if limit_message is not None:
+            append(raw, limit_message)
         try:
-            sent = [SystemMessage(addendum), *messages] if addendum else messages
+            sent = [SystemMessage(profile), *model_messages(messages, message_format)]
             result = deps.llm.call("qa_main", sent, tools=specs, time_left=budget.time_left(final=final))
         except InterruptedError:
             raise
@@ -608,14 +702,34 @@ def build_graph(
             if isinstance(exc, TimeoutError):
                 guard()
                 if budget.time_left() <= 0 and not final:
-                    return {"final": final, "pending": (), "messages": messages}
+                    return {"final": final, "pending": (), "messages": raw}
             raise
-        guard()
         pending = result.tool_calls if result.status == "done" else ()
         if result.status == "done" and not pending:
             # 로컬 모델이 도구 호출을 글로 쓴 경우: 인자 검사를 통과하는 한 개만 호출로 받는다.
             written = text_call(result.text, (s.name for s in specs))
             pending = (written,) if written else ()
+        pending = tuple(
+            replace(call, id=f"{prefix}main-{budget.calls}-{i}") for i, call in enumerate(pending[:3])
+        )
+        if pending:
+            ai = history_message(result.message if result.tool_calls else None, pending)
+            if not result.tool_calls and result.text:
+                ai = ai.model_copy(update={"content": result.text})
+            append(raw, ai)
+        elif isinstance(result.message, AIMessage):
+            append(raw, history_message(result.message, ()))
+        elif result.text:
+            append(raw, AIMessage(result.text))
+        guard()
+
+        def feedback(text: str, mails: Sequence[int] = ()) -> None:
+            for call in pending:
+                append(
+                    raw, ToolMessage("호출을 받아들이지 않았습니다.", tool_call_id=call.id, name=call.name)
+                )
+            append(raw, HumanMessage(text), mails)
+
         names = [c.name for c in pending]
         if len(names) > 1 and names.count("submit_answer") == 1 and set(names) == {"plan", "submit_answer"}:
             # 규칙 3의 예외(후보 9b): 같은 응답의 plan을 먼저 실행해 목록을 고친 뒤 제출로 받는다.
@@ -627,6 +741,7 @@ def build_graph(
                     text = executor.execute(call)
                     tool_end(call, start, offset)
                     trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+                    append(raw, ToolMessage(text, tool_call_id=call.id, name=call.name))
             pending = tuple(c for c in pending if c.name == "submit_answer")
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
         accepted: Draft | None = None
@@ -636,14 +751,8 @@ def build_graph(
                 draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
                 if draft.unsourced and not state["rejected"] and not final and retry_from is None:
                     draft_event(pending[0].args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
-                    return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(correction(draft.unsourced, sorted(ledger.numbers))),
-                        ],
-                        "pending": (),
-                        "rejected": True,
-                    }
+                    feedback(correction(draft.unsourced, sorted(ledger.numbers)))
+                    return {"messages": raw, "pending": (), "rejected": True}
                 accepted = draft
             except (ValueError, TypeError):
                 pass
@@ -655,28 +764,29 @@ def build_graph(
                 retry_from is None
                 and not forced_search_attempted
                 and can_send_back(final)
+                and not any(ledger.inherited_numbers.intersection(unit.evidence) for unit in accepted.units)
                 and not any(
                     step["tool"] in EVIDENCE_TOOLS and not step.get("repeated") and not step.get("invalid")
                     for step in executor.steps
                 )
             ):
                 forced_search_attempted = True
-                evidence = force_search()
-                if evidence is not None:
+                forced = force_search()
+                if forced is not None:
+                    evidence, mails = forced
                     draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
+                    feedback(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}", mails)
                     if evidence_mode == "direct":
-                        search_responses.append([len(messages)])
-                        search_summaries[len(messages)] = (
+                        index = len(raw) - 1
+                        search_responses.append([index])
+                        search_summaries[index] = (
                             f"{FORCED_SEARCH_NOTICE}\n{DATA_BANNER}\n{executor.search_summary}\n{previous}"
                             if executor.search_summary is not None
                             else None
                         )
                     return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}"),
-                        ],
+                        "messages": raw,
                         "pending": (),
                         "forced_search_attempted": True,
                     }
@@ -690,11 +800,9 @@ def build_graph(
                 )
                 if unfinished:
                     draft_event(args["answer"], "plan", missing=[text for _, text in unfinished])
+                    feedback(plan_correction(unfinished, args["answer"], not_found))
                     return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(plan_correction(unfinished, args["answer"], not_found)),
-                        ],
+                        "messages": raw,
                         "pending": (),
                         "plan_checked": True,
                         "forced_search_attempted": forced_search_attempted,
@@ -704,11 +812,9 @@ def build_graph(
                 missing = check_coverage(args["answer"], not_found)
                 if missing:
                     draft_event(args["answer"], "coverage", missing=list(missing))
+                    feedback(coverage_correction(missing, args["answer"], not_found))
                     return {
-                        "messages": [
-                            *messages,
-                            HumanMessage(coverage_correction(missing, args["answer"], not_found)),
-                        ],
+                        "messages": raw,
                         "pending": (),
                         "checked": True,
                         "plan_checked": plan_checked,
@@ -720,8 +826,9 @@ def build_graph(
                 "draft": accepted,
                 "draft_text": args["answer"],
                 "not_found": not_found,
-                "messages": messages,
+                "messages": raw,
                 "pending": (),
+                "submit_id": pending[0].id,
                 "final": final,
                 "checked": True,
                 "plan_checked": plan_checked,
@@ -729,29 +836,23 @@ def build_graph(
             }
         if final:
             draft_event(result.text, "final")
-            return {"final": True, "pending": (), "draft": parse_draft("", known=ledger.numbers)}
+            if pending:
+                feedback("답변을 제출하지 못했습니다.")
+            return {
+                "final": True,
+                "pending": (),
+                "messages": raw,
+                "draft": parse_draft("", known=ledger.numbers),
+            }
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
-            if retry_from is not None:
-                return {"verified": retry_from}
-            return {
-                "messages": [
-                    *messages,
-                    HumanMessage(
-                        "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
-                        "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
-                        "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
-                    ),
-                ],
-                "pending": (),
-            }
-        # 앞에서부터 3개만 실행한다(Gemini는 첫 호출에 생각 서명을 둔다).
-        pending = tuple(pending[:3])
-        # 모델이 중복 ID를 보내도 메시지 쌍이 일치하게 로컬 ID를 부여한다.
-        pending = tuple(replace(c, id=f"main-{budget.calls}-{i}") for i, c in enumerate(pending))
-        # 표준 호출이면 모델이 돌려준 응답을 복사해 넣는다. 글로 쓴 호출(text_call)만 새로 만든다.
-        ai = history_message(result.message if result.tool_calls else None, pending)
-        return {"messages": [*messages, ai], "pending": pending}
+            feedback(
+                "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
+                "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
+                "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
+            )
+            return {"messages": raw, "pending": (), **({"verified": retry_from} if retry_from else {})}
+        return {"messages": raw, "pending": pending}
 
     def agent(state: _State) -> dict[str, Any]:
         guard()
@@ -766,7 +867,12 @@ def build_graph(
         pending = state["pending"]
         group: list[int] = []
 
-        def append_result(call: ToolCall, text: str, search_summary: str | None) -> None:
+        def append_result(
+            call: ToolCall,
+            text: str,
+            search_summary: str | None,
+            mails: Sequence[int] = (),
+        ) -> None:
             trace(dict(kind="tool", name=call.name, args=call.args, result=text))
             if evidence_mode == "direct" and call.name == "semantic_search":
                 index = len(messages)
@@ -775,7 +881,18 @@ def build_graph(
                     group.append(index)
                 else:
                     search_responses.append([index])
-            messages.append(ToolMessage(text, tool_call_id=call.id, name=call.name))
+            skill = (
+                next((s for s in deps.skills if s.name == call.args.get("name")), None)
+                if call.name == "read_skill"
+                else None
+            )
+            read_skill = (skill.name, hashlib.sha256(skill.body.encode()).hexdigest()) if skill else None
+            append(
+                messages,
+                ToolMessage(text, tool_call_id=call.id, name=call.name),
+                sorted(shown_mails(text).union(mails)),
+                skill=read_skill,
+            )
 
         if executor.parallel and sum(call.name in SUBAGENT_TOOLS for call in pending) >= 2:
             guard()
@@ -794,7 +911,7 @@ def build_graph(
                 for entry in batch_traces.pop(call.id, ()):
                     trace(entry)
                 emit_tool_end(call, outcome.started, outcome.ended, step, outcome.status)
-                append_result(call, outcome.text, outcome.search_summary)
+                append_result(call, outcome.text, outcome.search_summary, outcome.mail_ids)
             if group:
                 search_responses.append(group)
             return {"messages": messages, "pending": ()}
@@ -802,6 +919,7 @@ def build_graph(
         for call in pending:
             guard()
             start, offset = budget.elapsed, len(executor.steps)
+            marker = ledger.mark()
             search_summary = None
             tool_start(call)
             status = "failed"
@@ -821,7 +939,7 @@ def build_graph(
                 status = "done"
             finally:
                 tool_end(call, start, offset, status)
-            append_result(call, text, search_summary)
+            append_result(call, text, search_summary, ledger.mails_since(marker))
         if group:
             search_responses.append(group)
         return {"messages": messages, "pending": ()}
@@ -875,9 +993,23 @@ def build_graph(
                 )
             )
             correction = _evidence_correction(unsupported, missing, answer, current.not_found)
+            messages = list(state["messages"])
+            if submit_id := state["submit_id"]:
+                append(
+                    messages,
+                    ToolMessage(
+                        "근거 확인 뒤 다시 제출해야 합니다.", tool_call_id=submit_id, name="submit_answer"
+                    ),
+                )
+            append(
+                messages,
+                HumanMessage(correction),
+                sorted(ledger.evidence_mails(n for u in draft.units for n in u.evidence)),
+            )
             return {
                 "draft": None,
-                "messages": [*state["messages"], HumanMessage(correction)],
+                "messages": messages,
+                "submit_id": None,
                 "retry_from": current,
             }
         return {"verified": first if first is not None and len(kept) < len(first.keep) else current}
@@ -896,6 +1028,25 @@ def build_graph(
             not_found=verified.not_found,
             notices=tuple(dict.fromkeys(executor.notices)),
         )
+        messages = list(state["messages"])
+        lines = ["답변을 제출했습니다. 사용자에게 보인 답변:"]
+        if answer.removed_count:
+            for unit in answer_units(draft, kept):
+                markers = (
+                    "".join(f"[{n}]" for n in unit["citations"]) if unit["verified"] else "(근거 확인 안 됨)"
+                )
+                lines.append(f"{unit['text']} {markers}")
+            lines.append(f"뺀 문장 {answer.removed_count}개")
+        elif answer.answer_md:
+            lines.append(kept_markdown(draft, kept))
+        if answer.not_found:
+            lines.append("확인하지 못한 것: " + ", ".join(answer.not_found))
+        text = "\n".join(lines)
+        if submit_id := state["submit_id"]:
+            done_message: BaseMessage = ToolMessage(text, tool_call_id=submit_id, name="submit_answer")
+            append(messages, done_message, answer.mail_ids)
+        elif draft.units or draft.unsourced:
+            append(messages, HumanMessage(text), answer.mail_ids)
         removed = [
             dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
             for i, u in enumerate(draft.units)
@@ -917,6 +1068,7 @@ def build_graph(
             stage_calls=dict(observed.stage_calls),
         )
         return {
+            "messages": messages,
             "result": RunResult(
                 answer,
                 ledger,
@@ -926,7 +1078,7 @@ def build_graph(
                 ledger.research_used,
                 saved_summary,
                 saved_seq,
-            )
+            ),
         }
 
     graph = StateGraph(_State)
@@ -965,6 +1117,13 @@ def run(
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
     parallel: bool = False,
+    transcript: Sequence[BaseMessage] | None = None,
+    ledger_state: dict[str, Any] | None = None,
+    on_messages: Callable[[list[BaseMessage], list[list[int]]], None] = lambda *_: None,
+    last_date: str | None = None,
+    visible_mails: set[int] | None = None,
+    start_number: int = 1,
+    turn_id: int | None = None,
 ) -> RunResult:
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
@@ -984,6 +1143,13 @@ def run(
         summary_upto_seq=summary_upto_seq,
         evidence_mode=evidence_mode,
         parallel=parallel,
+        transcript=transcript,
+        ledger_state=ledger_state,
+        on_messages=on_messages,
+        last_date=last_date,
+        visible_mails=visible_mails,
+        start_number=start_number,
+        turn_id=turn_id,
     )
     initial: _State = dict(
         messages=[],
@@ -998,6 +1164,7 @@ def run(
         final=False,
         retry_from=None,
         verified=None,
+        submit_id=None,
         result=None,
     )
     result = None

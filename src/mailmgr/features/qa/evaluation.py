@@ -1193,7 +1193,9 @@ def _answer_question(
     run_once: Callable[[str, Sequence[Turn]], RunResult],
     stopped: Callable[[], bool],
 ) -> dict[str, Any] | None:
-    history: list[Turn] = []
+    from mailmgr.features.qa.transcript import EvaluationHistory
+
+    history = EvaluationHistory()
     turns = []
     began = monotonic()
     calls = unsourced = 0

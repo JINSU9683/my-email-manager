@@ -337,7 +337,7 @@ def test_main_instructions_use_the_reference_time():
     deps = setup(LlmResult("직접 답", 1, "fake", "fake"), tool("submit_answer", answer="", not_found=[]))
     today = datetime.fromisoformat("2026-09-04T09:00:00+09:00")
     run("합성 질문", deps=replace(deps, now=lambda: today))
-    assert any("오늘: 2026-09-04T09:00:00+09:00 요일: 금" in m.text for m in deps.llm.calls[0][1])
+    assert any(m.text.startswith("오늘: 2026-09-04\n새 질문: ") for m in deps.llm.calls[0][1])
 
 
 def test_track_groups_by_answer_kind_and_need(tmp_path):

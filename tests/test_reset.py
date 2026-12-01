@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import ToolMessage
 
 from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.app.reset import (
@@ -23,6 +24,8 @@ from mailmgr.app.reset import (
     request_reset,
 )
 from mailmgr.core.store import Store
+from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.transcript import Transcript
 
 STAMP = "20261130-153000"
 
@@ -129,6 +132,17 @@ def _seed(data_dir: Path) -> None:
             )
             c.execute("INSERT INTO qa_citation_mail(citation_id,seq,mail_id) VALUES (1,0,4)")
             c.execute("INSERT INTO qa_turn_mail(turn_id,mail_id) VALUES (1,2)")
+            ledger = Ledger()
+            ledger.turn_id = 1
+            ledger.add_meta(2, {"mail_id": 2})
+            Transcript().append(
+                c,
+                1,
+                1,
+                [ToolMessage("이전 도구 결과", tool_call_id="saved")],
+                [[2]],
+                ledger_state=ledger.dump(),
+            )
         with closing(open_eval_store(data_dir)) as evaluation, evaluation.batch() as c:
             c.execute("INSERT INTO qa_eval_run(started_at,questions) VALUES ('t',3)")
             c.execute("INSERT INTO search_eval_question VALUES ('Q1','q','[1]','fact','sample',1)")
@@ -262,6 +276,8 @@ def test_user_inputs_are_carried(old: Path) -> None:
             assert _rows(chat, "SELECT mail_id FROM qa_citation_mail") == [(-4,)]
             assert _rows(chat, "SELECT attachment_id FROM qa_citation_excerpt") == [(None,)]
             assert _rows(chat, "SELECT answer_md FROM qa_turn") == [("답 [1]",)]
+            assert _rows(chat, "SELECT mail_ids FROM qa_message") == [("[-2]",)]
+            assert _rows(chat, "SELECT json_extract(entry,'$.mail_id') FROM qa_ledger") == [(-2,)]
         keys = _rows(
             store, "SELECT old_mail_id,message_id,search_key,new_mail_id FROM reset_mail_key ORDER BY 1"
         )

@@ -25,6 +25,7 @@ from mailmgr.app.assembly import open_store
 from mailmgr.core.jobs.lock import RunLock
 from mailmgr.core.store.db import DB_FILE
 from mailmgr.features.qa.schema import CHAT_DB_FILE
+from mailmgr.features.qa.transcript import Transcript
 
 REQUEST_FILE = "reset-request.json"
 READY_FILE = "READY"
@@ -145,6 +146,13 @@ _COPY_CHAT: tuple[tuple[str, str, dict[str, str]], ...] = (
     ("qa_citation_excerpt", "", {"attachment_id": "NULL"}),
     ("qa_turn_mail", "", {"mail_id": "-mail_id"}),
     ("qa_citation_mail", "", {"mail_id": "-mail_id"}),
+    ("qa_message", "", {}),
+    (
+        "qa_ledger",
+        "",
+        {"entry": "CASE kind WHEN 'evidence' THEN json_set(entry,'$.attachment_id',NULL) ELSE entry END"},
+    ),
+    ("qa_skill_read", "", {}),
 )
 
 
@@ -235,6 +243,14 @@ def _build(old: Path, new: Path, config_dir: Path | None, backup: Path) -> int:
         with conn:
             for table, where, change in _COPY_CHAT:
                 _copy(conn, table, where, change)
+            ids = conn.execute(
+                "SELECT -mail_id FROM qa_turn_mail WHERE mail_id<0"
+                " UNION SELECT -mail_id FROM qa_citation WHERE mail_id<0"
+                " UNION SELECT -mail_id FROM qa_citation_mail WHERE mail_id<0"
+            ).fetchall()
+            transcript = Transcript()
+            for (old_id,) in ids:
+                transcript.replace_mail(conn, old_id, -old_id)
         conn.execute("DETACH DATABASE old")
     with closing(sqlite3.connect(new / DB_FILE)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF")

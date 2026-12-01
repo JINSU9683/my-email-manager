@@ -56,6 +56,37 @@ CREATE TABLE event_cursor (
 );
 """,
     ),
+    Migration(
+        "qa",
+        2,
+        """
+ALTER TABLE qa_conversation ADD COLUMN last_prompt_date TEXT;
+ALTER TABLE qa_turn ADD COLUMN answer_units TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE qa_message (
+ conversation_id INTEGER NOT NULL REFERENCES qa_conversation(id) ON DELETE CASCADE,
+ turn_id INTEGER REFERENCES qa_turn(id) ON DELETE CASCADE,
+ seq INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('human','ai','tool')),
+ content TEXT NOT NULL, mail_ids TEXT NOT NULL, chars INTEGER NOT NULL, created_at TEXT NOT NULL,
+ endpoint_kind TEXT NOT NULL, tool_mode TEXT NOT NULL, prompt_date TEXT,
+ PRIMARY KEY(conversation_id,seq)
+);
+CREATE INDEX qa_message_turn ON qa_message(turn_id);
+CREATE TABLE qa_ledger (
+ conversation_id INTEGER NOT NULL REFERENCES qa_conversation(id) ON DELETE CASCADE,
+ turn_id INTEGER NOT NULL REFERENCES qa_turn(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('evidence','images')), number INTEGER NOT NULL, entry TEXT NOT NULL,
+ PRIMARY KEY(conversation_id,kind,number)
+);
+CREATE INDEX qa_ledger_turn ON qa_ledger(turn_id);
+CREATE TABLE qa_skill_read (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ conversation_id INTEGER NOT NULL REFERENCES qa_conversation(id) ON DELETE CASCADE,
+ turn_id INTEGER NOT NULL REFERENCES qa_turn(id) ON DELETE CASCADE,
+ name TEXT NOT NULL, digest TEXT NOT NULL
+);
+CREATE INDEX qa_skill_read_conversation ON qa_skill_read(conversation_id,id);
+""",
+    ),
 ]
 
 QA_EVAL_MIGRATIONS = [
