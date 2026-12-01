@@ -85,7 +85,7 @@ last_updated: 2026-12-01
   - `store.save_context(conn, turn_id, ctx: MainContext) -> bool`. `get_turn()["context"]` = `{"tokens","limit"}` 또는 `None`. `retry_turn`이 비운다. 러너 `status()`가 실행 중 값을 싣는다.
   - `FakeLlm(..., context_limit=0)`: 0보다 크면 호출마다 `AttemptUsage(per_call, context_limit)`를 수집함에 넣는다.
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_qa_llm.py::test_count_reports_each_attempt_with_num_ctx_to_open_sink`: 두 시도(입력 100·120, 출력 5·7, num_ctx 8192) → 수집함에 두 `AttemptUsage`, 수집함이 없으면 아무 일 없음.
   - `test_events.py::test_main_context_event_uses_last_attempt_and_reports_limit`: `per_call=TokenUsage(500,0,20), context_limit=8192`, 메인 2회 → `context` 사건 2개(`tokens 500, limit 8192`), 각각 `qa_main`의 `model_end` 바로 뒤.
   - `test_events.py::test_context_is_last_attempt_not_sum`: 한 호출에 시도 입력 300·450 → `tokens == 450`.
@@ -93,10 +93,10 @@ last_updated: 2026-12-01
   - `test_events.py::test_subagent_tool_end_carries_its_tokens_only`: `semantic_search` 안 2회(`TokenUsage(30,10,4)`) → `tool_end.tokens == {"input":60,"cached_input":20,"output":8}`, 서브 에이전트가 아닌 도구에는 `tokens` 없음, 메인 토큰은 어느 도구에도 없음.
   - `test_parallel_tools.py::test_parallel_subagents_keep_tokens_apart`: 동시 2개, 작업자 `per_call` 10·200 → 각자 호출 수 × 10, × 200.
   - `test_store.py::test_context_saved_read_and_cleared_on_retry`, `test_runner.py::test_finished_turn_keeps_last_main_context`(관찰 100 → 900, 저장값 900, 실행 중 `status()`에도 900).
-- [ ] **Step 2:** FAIL 확인
-- [ ] **Step 3:** 구현
-- [ ] **Step 4:** 시험 PASS
-- [ ] **Step 5:** 커밋 `feat: 메인 문맥 측정과 서브 에이전트 도구별 토큰`
+- [x] **Step 2:** FAIL 확인
+- [x] **Step 3:** 구현
+- [x] **Step 4:** 시험 PASS
+- [x] **Step 5:** 커밋 `feat: 메인 문맥 측정과 서브 에이전트 도구별 토큰`
 
 ### Task 3: 대화 문맥 이어 쓰기
 

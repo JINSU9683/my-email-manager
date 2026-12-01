@@ -14,7 +14,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, To
 from langgraph.graph import END, START, StateGraph
 
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.core.llm.tools import ToolCall, history_message
+from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message
 from mailmgr.features.qa.compact import compact, message_chars, trim_messages
 from mailmgr.features.qa.coverage import (
     COVERAGE_MIN_S,
@@ -30,7 +30,7 @@ from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
-from mailmgr.features.qa.ports import Deps, QaLlm, TokenUsage
+from mailmgr.features.qa.ports import AttemptUsage, Deps, MainContext, QaLlm, TokenUsage, usage_sink
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.skills import skill_catalog
 from mailmgr.features.qa.tools import (
@@ -115,6 +115,16 @@ def _without_images(message: dict[str, Any]) -> dict[str, Any]:
 
 THINKING_FLUSH_SECONDS = 0.3
 THINKING_FLUSH_CHARS = 400
+tool_call_id: ContextVar[str | None] = ContextVar("qa_tool_call_id", default=None)
+
+
+@contextmanager
+def _tool_scope(call_id: str) -> Iterator[None]:
+    token = tool_call_id.set(call_id)
+    try:
+        yield
+    finally:
+        tool_call_id.reset(token)
 
 
 class _ThinkingStream:
@@ -149,10 +159,14 @@ class ObservedLlm:
         trace: Callable[[dict[str, Any]], None],
         event: Callable[[dict[str, Any]], None] | None = None,
         progress: Callable[[str], None] = lambda _: None,
+        *,
+        observe_context: Callable[[MainContext], None] = lambda _: None,
     ) -> None:
         self.llm, self.trace, self.calls = llm, trace, 0
         self.event, self.progress, self.main_calls = event, progress, 0
+        self.observe_context = observe_context
         self.stage_calls: dict[str, int] = {}
+        self._tool_usage: dict[str, TokenUsage] = {}
         self._calls_lock = Lock()
         self._worker_llm: ContextVar[QaLlm | None] = ContextVar("qa_worker_llm", default=None)
 
@@ -172,11 +186,53 @@ class ObservedLlm:
     def usage(self) -> TokenUsage:
         return (self._worker_llm.get() or self.llm).usage()
 
-    def _model_end(self, stage: str, call: int, status: str) -> None:
-        if self.event is not None:
-            with self._calls_lock:
+    def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
+        return self.llm.main_request_overhead(tools, has_addendum=has_addendum)
+
+    def take_tool_usage(self, call_id: str) -> TokenUsage:
+        with self._calls_lock:
+            return self._tool_usage.pop(call_id, TokenUsage())
+
+    def _model_end(
+        self,
+        stage: str,
+        call: int,
+        status: str,
+        attempts: Sequence[AttemptUsage],
+        main_request: tuple[int, int] | None,
+    ) -> None:
+        context = None
+        threshold = 0
+        last = (
+            next((a for a in reversed(attempts) if a.tokens.input > 0), None)
+            if main_request is not None
+            else None
+        )
+        if main_request is not None and last is not None and last.context_limit > 0:
+            sent_chars, max_tokens = main_request
+            context = MainContext(last.tokens.input, last.context_limit, sent_chars)
+            threshold = context.limit - max_tokens
+        with self._calls_lock:
+            if attempts and (call_id := tool_call_id.get() or batch_call_id.get()) is not None:
+                total = self._tool_usage.get(call_id, TokenUsage())
+                for attempt in attempts:
+                    total += attempt.tokens
+                self._tool_usage[call_id] = total
+            if self.event is not None:
                 self.event(dict(type="model_end", stage=stage, call=call, status=status))
+                if context is not None:
+                    self.event(
+                        dict(
+                            type="context",
+                            tokens=context.tokens,
+                            limit=context.limit,
+                            threshold=threshold,
+                            estimated=False,
+                        )
+                    )
                 self.event(dict(type="tokens", **self.llm.usage().as_dict()))
+        if context is not None:
+            self.observe_context(context)
 
     def call(self, stage: str, messages: Sequence[BaseMessage], **kwargs: Any) -> Any:
         with self._calls_lock:
@@ -211,31 +267,48 @@ class ObservedLlm:
                     )
 
                 kwargs["on_delta"] = delta
+        tools = kwargs.get("tools") or ()
         details = dict(
             kind="model",
             stage=stage,
             messages=[_without_images(m.model_dump()) for m in messages],
-            tools=[t.native() for t in kwargs.get("tools") or ()],
+            tools=[t.native() for t in tools],
         )
+        attempts: list[AttemptUsage] = []
+        main_request = None
+        status = "failed"
         try:
-            result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
+            if stage == "qa_main":
+                # 실행 중 설정을 바꿔도 끝난 호출의 글자 수와 출력 한도는 호출 전 설정을 따른다.
+                overhead, max_tokens = self.main_request_overhead(
+                    tools,
+                    has_addendum=bool(
+                        messages and isinstance(messages[0], SystemMessage) and messages[0].text
+                    ),
+                )
+                main_request = overhead + sum(map(message_chars, messages)), max_tokens
+            token = usage_sink.set(attempts)
+            try:
+                result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
+            finally:
+                usage_sink.reset(token)
         except Exception:
+            self.trace(dict(**details, status="failed"))
+            raise
+        else:
+            status = result.status
+            self.trace(
+                dict(
+                    **details,
+                    status=status,
+                    response=result.text,
+                    tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
+                )
+            )
+        finally:
             if thoughts is not None:
                 thoughts.flush()
-            self.trace(dict(**details, status="failed"))
-            self._model_end(stage, call, "failed")
-            raise
-        self.trace(
-            dict(
-                **details,
-                status=result.status,
-                response=result.text,
-                tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
-            )
-        )
-        if thoughts is not None:
-            thoughts.flush()
-        self._model_end(stage, call, result.status)
+            self._model_end(stage, call, status, attempts, main_request)
         if event is not None and stage == "qa_compact":
             self.progress("prepare")
         return result
@@ -308,6 +381,7 @@ def build_graph(
     node_progress: Callable[[str], None] = lambda _: None,
     event: Callable[[dict[str, Any]], None] | None = None,
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
+    observe_context: Callable[[MainContext], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
@@ -325,7 +399,9 @@ def build_graph(
             with trace_lock:
                 batch_traces.setdefault(call_id, []).append(entry)
 
-    observed = ObservedLlm(deps.llm, model_trace if parallel else trace, event, node_progress)
+    observed = ObservedLlm(
+        deps.llm, model_trace if parallel else trace, event, node_progress, observe_context=observe_context
+    )
     emit = event or (lambda _: None)
     scope = partial(observed.worker_scope, deps.subagent_scope) if deps.subagent_scope is not None else None
     deps = replace(deps, llm=observed, subagent_scope=scope)
@@ -370,6 +446,7 @@ def build_graph(
             for k, v in step.items()
             if type(v) in (int, float) and k not in {"seconds", "started_s", "ended_s"}
         }
+        tokens = observed.take_tool_usage(call.id)
         emit(
             dict(
                 type="tool_end",
@@ -378,6 +455,11 @@ def build_graph(
                 seconds=round(end - start, 3),
                 repeated=bool(step.get("repeated")),
                 summary=summary,
+                **(
+                    {"tokens": tokens.as_dict()}
+                    if call.name in SUBAGENT_TOOLS and tokens != TokenUsage()
+                    else {}
+                ),
             )
         )
 
@@ -386,18 +468,20 @@ def build_graph(
         event = dict(kind="tool", name=call.name, args=call.args, forced=True)
         start, offset = budget.elapsed, len(executor.steps)
         tool_start(call, True)
+        status = "failed"
         try:
-            text = executor.execute(call, forced=True)
+            with _tool_scope(call.id):
+                text = executor.execute(call, forced=True)
+            guard()
+            status = "done"
         except InterruptedError:
-            tool_end(call, start, offset, "failed")
             raise
         except Exception:
             guard()
-            tool_end(call, start, offset, "failed")
             trace(dict(**event, status="failed"))
             return None
-        guard()
-        tool_end(call, start, offset)
+        finally:
+            tool_end(call, start, offset, status)
         trace(dict(**event, result=text))
         return text
 
@@ -726,7 +810,8 @@ def build_graph(
                     text = bounded("실행 시간 한도에 도달했습니다")
                 else:
                     try:
-                        text = executor.execute(call)
+                        with _tool_scope(call.id):
+                            text = executor.execute(call)
                         search_summary = executor.search_summary
                     except TimeoutError:
                         guard()
@@ -875,6 +960,7 @@ def run(
     trace: Callable[[dict[str, Any]], None] = lambda _: None,
     event: Callable[[dict[str, Any]], None] | None = None,
     observe_ledger: Callable[[Ledger], None] = lambda _: None,
+    observe_context: Callable[[MainContext], None] = lambda _: None,
     summary: str = "",
     summary_upto_seq: int = 0,
     evidence_mode: EvidenceMode = "grader",
@@ -893,6 +979,7 @@ def run(
         node_progress=progress,
         event=event,
         observe_ledger=observe_ledger,
+        observe_context=observe_context,
         summary=summary,
         summary_upto_seq=summary_upto_seq,
         evidence_mode=evidence_mode,

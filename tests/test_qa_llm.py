@@ -37,7 +37,7 @@ from mailmgr.core.store import Store
 from mailmgr.features.qa import runner as runner_module
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.domain.ledger import Ledger
-from mailmgr.features.qa.graph import RunResult
+from mailmgr.features.qa.graph import ObservedLlm, RunResult
 from mailmgr.features.qa.ports import Candidate, SearchOutcome, TokenUsage
 from mailmgr.features.qa.runner import QaRunner
 from mailmgr.features.qa.settings import Limits, save_limits
@@ -128,27 +128,48 @@ def test_image_message_passes_through_fit_unchanged(tmp_path):
 
 def test_main_system_addendum_appends_to_configured_prompt(tmp_path):
     store = open_store(tmp_path / "data", tmp_path / "config")
-    sent = []
+    sent, events, measured = [], [], []
 
     class Seen(Chat):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             sent.extend(messages)
-            return super()._generate(messages, stop, run_manager, **kwargs)
+            self.callback()
+            answer = AIMessage(
+                "완료", usage_metadata=dict(input_tokens=120, output_tokens=5, total_tokens=125)
+            )
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    def change_next_call():
+        stage = load_stage(store.config, "qa_main")
+        save_stage(store.config, replace(stage, system_prompt="Next prompt", max_tokens=768))
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
         tmp_path / "logs",
-        chat_factory=lambda *args: Seen(callback=lambda: None),
+        chat_factory=lambda *args: Seen(callback=change_next_call),
         config=store.config,
     )
     try:
         stage = load_stage(store.config, "qa_main")
-        save_stage(store.config, replace(stage, system_prompt="Configured base"))
-        QaLlm(store, gateway).call(
+        save_stage(
+            store.config, replace(stage, system_prompt="Configured base", num_ctx=8192, max_tokens=512)
+        )
+        observed = ObservedLlm(
+            QaLlm(store, gateway), lambda _: None, events.append, observe_context=measured.append
+        )
+        observed.call(
             "qa_main", [SystemMessage("Direct instructions"), HumanMessage("Question")], time_left=5
         )
         assert [message.type for message in sent] == ["system", "human"]
         assert sent[0].text == "Configured base\n\nDirect instructions"
+        assert [ctx.as_dict() for ctx in measured] == [
+            {
+                "tokens": 120,
+                "limit": 8192,
+                "sent_chars": len("Configured base\n\nDirect instructionsQuestion"),
+            }
+        ]
+        assert next(e for e in events if e["type"] == "context")["threshold"] == 7680
     finally:
         store.close()
 
@@ -519,6 +540,33 @@ def test_usage_sums_every_saved_attempt_including_failures(tmp_path, monkeypatch
     ).fetchone()
     assert tuple(total) == (350, 40, 10)
     store.close()
+
+
+def test_count_reports_each_attempt_with_num_ctx_to_open_sink(tmp_path):
+    from contextlib import closing
+
+    from mailmgr.features.qa import ports
+
+    with closing(open_store(tmp_path / "data", tmp_path / "config")) as store:
+        gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", config=store.config)
+        adapter = QaLlm(store, gateway)
+        rows = [
+            ("qa_main", "ollama", "m", "v1", '{"num_ctx":8192}', "t", "t", 100, 5, "failed", None, 1, 32),
+            ("qa_main", "ollama", "m", "v1", '{"num_ctx":8192}', "t", "t", 120, 7, "done", None, 2, 0),
+        ]
+        adapter._count(rows)
+        assert ports.usage_sink.get() is None
+        attempts = []
+        token = ports.usage_sink.set(attempts)
+        try:
+            adapter._count(rows)
+            adapter.add_usage(TokenUsage(999, 0, 0))
+        finally:
+            ports.usage_sink.reset(token)
+        assert attempts == [
+            ports.AttemptUsage(TokenUsage(100, 32, 5), 8192),
+            ports.AttemptUsage(TokenUsage(120, 0, 7), 8192),
+        ]
 
 
 def test_time_left_becomes_wait_limit(tmp_path, monkeypatch):

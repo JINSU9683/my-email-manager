@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from dataclasses import replace
 from threading import Barrier, Event, current_thread
 
 import pytest
@@ -6,11 +8,12 @@ from mailmgr.core.llm.gateway import _evaluation_thread
 from mailmgr.features.qa import tools
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.ports import Candidate, Deps, MailText, SearchOutcome
+from mailmgr.features.qa.graph import run
+from mailmgr.features.qa.ports import Candidate, Deps, MailText, SearchOutcome, TokenUsage
 from mailmgr.features.qa.runner import question_cancelled
 from mailmgr.features.qa.tools import Executor
 
-from .fakes import FakeRead, RoutedLlm, RoutedSearch, row, tool
+from .fakes import FakeLlm, FakeRead, RoutedLlm, RoutedSearch, row, signed, tool
 
 QUERIES = {
     "납품": "납품일은 11월 20일입니다.",
@@ -39,6 +42,34 @@ def make_executor(*, parallel=True, overrides=None, check_cancel=lambda: None, c
 
 def searches(*queries):
     return [tool("semantic_search", query=query) for query in queries]
+
+
+def test_parallel_subagents_keep_tokens_apart():
+    barrier = Barrier(2, timeout=5)
+    events = []
+    deps = make_executor().deps
+    amounts = {"납품": 10, "단가": 200}
+
+    @contextmanager
+    def worker():
+        call_id = tools.batch_call_id.get()
+        query = next(e["args"]["query"] for e in events if e["type"] == "tool_start" and e["id"] == call_id)
+        llm = FakeLlm(
+            {"quotes": [{"source": 1, "quote": "정확하지 않은 인용"}]},
+            {"quotes": [{"source": 1, "quote": QUERIES[query]}]},
+            per_call=TokenUsage(amounts[query], 0, 2),
+            context_limit=8192,
+        )
+        barrier.wait()
+        yield replace(deps, llm=llm)
+
+    main = FakeLlm(signed(*searches("납품", "단가")), tool("submit_answer", answer="", not_found=[]))
+    run("질문", deps=replace(deps, llm=main, subagent_scope=worker), event=events.append, parallel=True)
+    queries = {e["id"]: e["args"]["query"] for e in events if e["type"] == "tool_start"}
+    assert {queries[e["id"]]: e.get("tokens") for e in events if e["type"] == "tool_end"} == {
+        "납품": {"input": 20, "cached_input": 0, "output": 4},
+        "단가": {"input": 400, "cached_input": 0, "output": 4},
+    }
 
 
 def test_batch_runs_subagents_concurrently(monkeypatch):

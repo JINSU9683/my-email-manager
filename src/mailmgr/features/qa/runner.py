@@ -28,7 +28,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import RunResult, run
-from mailmgr.features.qa.ports import Deps, TokenUsage
+from mailmgr.features.qa.ports import Deps, MainContext, TokenUsage
 from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import load_limits
 from mailmgr.features.qa.verify import VerifyFailed
@@ -51,6 +51,7 @@ class _Execution:
     thread: Thread | None = None
     events: EventBuffer = field(default_factory=EventBuffer)
     ledger: Ledger | None = None
+    context: MainContext | None = None
     # 이 실행의 LLM 누적을 읽는 함수와 시작 시점 기준값. 같은 LLM 객체를 여러 실행이 써도 차이만 센다.
     usage: Callable[[], TokenUsage] | None = None
     baseline: TokenUsage = field(default_factory=TokenUsage)
@@ -280,6 +281,10 @@ class QaRunner:
                         }
                 writer.write(value)
 
+            def observe_context(ctx: MainContext) -> None:
+                with self.lock:
+                    execution.context = ctx
+
             with parallel_evaluation_calls() if own_wait_context else nullcontext():
                 result = run(
                     question,
@@ -291,6 +296,7 @@ class QaRunner:
                     trace=detail,
                     event=execution.events.emit,
                     observe_ledger=lambda ledger: setattr(execution, "ledger", ledger),
+                    observe_context=observe_context,
                     summary=summary,
                     summary_upto_seq=summary_upto_seq,
                     evidence_mode=limits.evidence_mode,
@@ -382,12 +388,14 @@ class QaRunner:
             try:
                 with self.lock, store.batch() as conn:
                     turn = persistence.get_turn(conn, tid)
-                    if turn is not None and turn["status"] != "running" and not execution.events.finished:
-                        self._save_events(conn, execution, turn["status"], turn.get("error"))
-                if execution.usage is not None:
-                    # 중지·시간 초과 뒤에 끝난 호출의 토큰까지 끝난 턴에 맞춘다.
-                    with store.batch() as conn:
-                        persistence.save_tokens(conn, tid, execution.tokens())
+                    if turn is not None and turn["status"] != "running":
+                        if not execution.events.finished:
+                            self._save_events(conn, execution, turn["status"], turn.get("error"))
+                        # 중지·시간 초과 뒤에 끝난 호출의 토큰과 문맥까지 끝난 턴에 맞춘다.
+                        if execution.usage is not None:
+                            persistence.save_tokens(conn, tid, execution.tokens())
+                        if execution.context is not None:
+                            persistence.save_context(conn, tid, execution.context)
             except Exception:
                 logger.warning("qa_turn_tokens_not_saved turn_id=%d", tid)
             store.close()
@@ -526,6 +534,8 @@ class QaRunner:
                 process = {**process, "removed": []}
                 execution.events.redact()
             persistence.save_process(conn, execution.turn_id, {**process, **execution.events.snapshot()})
+            if execution.context is not None:
+                persistence.save_context(conn, execution.turn_id, execution.context)
 
     def status(self, turn_id: int) -> dict[str, Any] | None:
         self.activity()
@@ -549,6 +559,8 @@ class QaRunner:
                     tokens=current.tokens().as_dict(),
                     **current.events.snapshot(),
                 )
+                if current.context is not None:
+                    turn["context"] = {"tokens": current.context.tokens, "limit": current.context.limit}
             else:
                 started = datetime.fromisoformat(turn["started_at"])
                 finished = datetime.fromisoformat(turn["finished_at"]) if turn["finished_at"] else started

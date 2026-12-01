@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -392,6 +393,25 @@ class TokenUsage:
         return {"input": self.input, "cached_input": self.cached_input, "output": self.output}
 
 
+@dataclass(frozen=True)
+class AttemptUsage:
+    tokens: TokenUsage
+    context_limit: int
+
+
+usage_sink: ContextVar[list[AttemptUsage] | None] = ContextVar("qa_usage_sink", default=None)
+
+
+@dataclass(frozen=True)
+class MainContext:
+    tokens: int
+    limit: int
+    sent_chars: int
+
+    def as_dict(self) -> dict[str, int]:
+        return {"tokens": self.tokens, "limit": self.limit, "sent_chars": self.sent_chars}
+
+
 class QaLlm(Protocol):
     def call(
         self,
@@ -406,6 +426,10 @@ class QaLlm(Protocol):
     ) -> LlmResult: ...
 
     def input_chars(self, stage: str, *, body_only: bool = False) -> int: ...
+
+    def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
+        """메인 호출에 덧붙는 시스템·도구 글자 수와 메인 단계의 최대 출력 토큰."""
+        ...
 
     def usage(self) -> TokenUsage:
         """이 객체로 부른 모든 시도(실패·재시도 포함)의 토큰 누적."""

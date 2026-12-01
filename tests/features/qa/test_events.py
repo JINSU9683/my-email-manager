@@ -1,10 +1,89 @@
 import json
 
+import pytest
+from langchain_core.messages import HumanMessage
+
+from mailmgr.features.qa import ports
+from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.events import EventBuffer
-from mailmgr.features.qa.graph import run
+from mailmgr.features.qa.graph import ObservedLlm, run
 
-from .fakes import setup, tool
+from .fakes import BODY, FakeLlm, setup, tool
+
+
+def test_main_context_event_uses_last_attempt_and_reports_limit():
+    events, measured = [], []
+    deps = setup(
+        tool("list_mails", group_by="sender"),
+        tool("submit_answer", answer="", not_found=[]),
+        per_call=ports.TokenUsage(500, 0, 20),
+        context_limit=8192,
+    )
+    run("몇 통?", deps=deps, event=events.append, observe_context=measured.append)
+    indices = [i for i, e in enumerate(events) if e["type"] == "context"]
+    assert len(indices) == len(measured) == 2
+    for i in indices:
+        assert events[i - 1]["type"] == "model_end" and events[i - 1]["stage"] == "qa_main"
+        assert events[i] == dict(type="context", tokens=500, limit=8192, threshold=6144, estimated=False)
+    assert all(
+        context.sent_chars > sum(map(message_chars, call[1]))
+        for context, call in zip(measured, (c for c in deps.llm.calls if c[0] == "qa_main"), strict=True)
+    )
+
+
+def test_context_is_last_attempt_not_sum():
+    events, measured = [], []
+
+    def response(_):
+        sink = ports.usage_sink.get()
+        assert sink is not None
+        sink.extend(
+            [
+                ports.AttemptUsage(ports.TokenUsage(300, 0, 5), 6144),
+                ports.AttemptUsage(ports.TokenUsage(450, 300, 7), 8192),
+                ports.AttemptUsage(ports.TokenUsage(0, 0, 1), 8192),
+            ]
+        )
+        return tool("submit_answer", answer="", not_found=[])
+
+    run("질문", deps=setup(response), event=events.append, observe_context=measured.append)
+    assert [(c.tokens, c.limit) for c in measured] == [(450, 8192)]
+    assert next(event for event in events if event["type"] == "context")["tokens"] == 450
+    assert ports.usage_sink.get() is None
+
+
+def test_failed_main_call_still_reports_context():
+    events, measured = [], []
+    observed = ObservedLlm(
+        FakeLlm(RuntimeError("synthetic"), per_call=ports.TokenUsage(450, 0, 7), context_limit=8192),
+        lambda _: None,
+        events.append,
+        observe_context=measured.append,
+    )
+    with pytest.raises(RuntimeError, match="synthetic"):
+        observed.call("qa_main", [HumanMessage("질문")])
+    assert [(c.tokens, c.limit) for c in measured] == [(450, 8192)]
+    assert [event["type"] for event in events[-3:]] == ["model_end", "context", "tokens"]
+    assert events[-3]["status"] == "failed"
+    assert ports.usage_sink.get() is None
+
+
+def test_subagent_tool_end_carries_its_tokens_only():
+    events = []
+    deps = setup(
+        tool("list_mails", group_by="sender"),
+        tool("semantic_search", query="일정"),
+        {"quotes": [{"source": 1, "quote": "정확하지 않은 인용"}]},
+        {"quotes": [{"source": 1, "quote": BODY}]},
+        tool("submit_answer", answer="", not_found=[]),
+        per_call=ports.TokenUsage(30, 10, 4),
+        context_limit=8192,
+    )
+    run("언제?", deps=deps, event=events.append)
+    first, second = [event for event in events if event["type"] == "tool_end"]
+    assert "tokens" not in first
+    assert second["tokens"] == {"input": 60, "cached_input": 20, "output": 8}
 
 
 def test_events_observe_graph_without_changing_answer():
@@ -77,6 +156,8 @@ def test_forced_search_coverage_repeated_and_verify_removed_events():
         covered("missing"),
         tool("submit_answer", answer="합성 사실입니다. [1]", not_found=["missing"]),
         {"units": [{"n": 1, "supported": False}]},
+        per_call=ports.TokenUsage(25, 10, 4),
+        context_limit=8192,
     )
     # 마지막 메인 호출에서 제출해 기존 관문과 근거 확인 사건을 함께 확인한다.
     run("date?", deps=deps, event=events.append, budget=Budget(max_calls=5))
@@ -85,7 +166,13 @@ def test_forced_search_coverage_repeated_and_verify_removed_events():
     assert drafts["coverage"]["missing"] == ["missing"]
     assert "unsourced_count" not in drafts["forced_search"]
     assert "missing" not in drafts["accepted"]
-    assert next(e for e in events if e["type"] == "tool_start")["forced"]
+    forced = next(e for e in events if e["type"] == "tool_start")
+    assert forced["forced"]
+    assert next(e for e in events if e["type"] == "tool_end" and e["id"] == forced["id"])["tokens"] == {
+        "input": 25,
+        "cached_input": 10,
+        "output": 4,
+    }
     assert any(e["repeated"] for e in events if e["type"] == "tool_end")
     assert next(e for e in events if e["type"] == "verify")["removed"][0]["reason"] == "unsupported"
     # Source body is allowed only in drafts/removed sentences, never in tool results.

@@ -199,3 +199,15 @@ def test_eval_results_are_numbers_only_and_survive_conversation_deletion(db: Sto
         assert qa.get_eval(evaluation.writer)["id"] == eid
         with pytest.raises(ValueError, match="invalid_eval"):
             qa.save_eval(evaluation.writer, {"questions": 1, "details": [{"question": "민감한 원문"}]})
+
+
+def test_context_saved_read_and_cleared_on_retry(db: Store) -> None:
+    from mailmgr.features.qa import ports
+
+    _, tid = qa.create_turn(db.writer, "질문")
+    assert qa.get_turn(db.writer, tid)["context"] is None
+    assert qa.save_context(db.writer, tid, ports.MainContext(900, 8192, 2100))
+    assert qa.stop_turn(db.writer, tid)
+    assert qa.get_turn(db.writer, tid)["context"] == {"tokens": 900, "limit": 8192}
+    assert qa.retry_turn(db.writer, tid)
+    assert qa.get_turn(db.writer, tid)["context"] is None

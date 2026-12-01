@@ -35,6 +35,41 @@ def make_runner(store, deps, **kwargs):
     return QaRunner(store.data_dir, lambda _: deps, config=store.config, **kwargs)
 
 
+@pytest.mark.parametrize("ending", ["done", "stopped", "failed"])
+def test_finished_turn_keeps_last_main_context(qa_store, chat_db, monkeypatch, ending):
+    from mailmgr.features.qa import ports
+    from mailmgr.features.qa import runner as runner_module
+
+    ready, release = threading.Event(), threading.Event()
+    original = runner_module.run
+
+    def run(*args, **kwargs):
+        observe = kwargs["observe_context"]
+        observe(ports.MainContext(100, 8192, 200))
+        observe(ports.MainContext(900, 8192, 1800))
+        ready.set()
+        assert release.wait(timeout=5)
+        if ending == "failed":
+            raise RuntimeError("synthetic")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "run", run)
+    runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
+    expected = {"tokens": 900, "limit": 8192}
+    try:
+        _, tid = runner.start(None, "질문")
+        assert ready.wait(timeout=5)
+        assert runner.status(tid)["context"] == expected
+        if ending == "stopped":
+            assert runner.stop(tid)
+        release.set()
+        assert wait_done(runner, tid)["status"] == ending
+        assert qa_store_module.get_turn(chat_db.writer, tid)["context"] == expected
+    finally:
+        release.set()
+        runner.close()
+
+
 @pytest.mark.parametrize("interactive", [False, True])
 @pytest.mark.parametrize(
     ("allowed", "setting", "expected"), [(True, "auto", True), (True, "off", False), (False, "auto", False)]

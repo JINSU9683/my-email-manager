@@ -16,7 +16,7 @@ from mailmgr.core.events import MAIL_PURGED, advance, cursor_of
 from mailmgr.core.store import Store, now_utc, savepoint
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.events import EventBuffer, upgrade_explore_trace
-from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.ports import MainContext, TokenUsage
 
 ERROR_CODES = frozenset(
     {
@@ -335,13 +335,21 @@ def save_tokens(conn: sqlite3.Connection, turn_id: int, tokens: TokenUsage) -> b
     return cur.rowcount > 0
 
 
+def save_context(conn: sqlite3.Connection, turn_id: int, ctx: MainContext) -> bool:
+    """턴에 마지막 메인 호출의 측정값을 저장한다."""
+    result = conn.execute(
+        "UPDATE qa_turn SET context_tokens=?,context_limit=? WHERE id=?", (ctx.tokens, ctx.limit, turn_id)
+    )
+    return result.rowcount > 0
+
+
 def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
     """실패·중지된 마지막 턴을 같은 번호로 되돌린다. 완료 턴은 다시 쓰지 않는다."""
     with savepoint(conn, "qa_retry"):
         cur = conn.execute(
             "UPDATE qa_turn SET status='running',outcome=NULL,answer_md=NULL,not_found='[]',removed_count=0,"
             "notices='[]',process='{}',error=NULL,started_at=?,finished_at=NULL,main_calls=0,llm_calls=0,research_count=0,"
-            "input_tokens=0,cached_input_tokens=0,output_tokens=0"
+            "input_tokens=0,cached_input_tokens=0,output_tokens=0,context_tokens=NULL,context_limit=NULL"
             " WHERE id=? AND status IN ('failed','stopped') AND seq=(SELECT MAX(t.seq) FROM qa_turn t"
             " WHERE t.conversation_id=qa_turn.conversation_id)",
             (now_utc(), turn_id),
@@ -378,6 +386,10 @@ def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
     result["tokens"] = TokenUsage(
         result.pop("input_tokens"), result.pop("cached_input_tokens"), result.pop("output_tokens")
     ).as_dict()
+    tokens, limit = result.pop("context_tokens"), result.pop("context_limit")
+    result["context"] = (
+        {"tokens": tokens, "limit": limit} if tokens is not None and limit is not None else None
+    )
     citations = []
     for row in conn.execute("SELECT * FROM qa_citation WHERE turn_id=? ORDER BY number", (turn_id,)):
         citation = dict(row)

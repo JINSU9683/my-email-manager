@@ -1,5 +1,6 @@
 """qa LLM 포트를 게이트웨이·짧은 실행 기록 저장·질의 GPU 임대로 연결한다."""
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from threading import Lock
@@ -17,7 +18,7 @@ from mailmgr.core.llm.runs import RunRow, insert_run
 from mailmgr.core.llm.tools import ToolSpec, json_instruction
 from mailmgr.core.store import Store
 from mailmgr.features.qa.compact import message_chars, trim_messages
-from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.ports import AttemptUsage, TokenUsage, usage_sink
 from mailmgr.features.qa.runner import question_cancelled
 
 
@@ -41,13 +42,15 @@ class QaLlm:
 
     def _count(self, rows: Sequence[RunRow]) -> None:
         # insert_run 열 순서: input_tokens(7), output_tokens(8), cached_input_tokens(12). 값이 없으면 0.
-        self.add_usage(
-            TokenUsage(
-                sum(int(r[7] or 0) for r in rows),
-                sum(int(r[12] or 0) for r in rows),
-                sum(int(r[8] or 0) for r in rows),
-            )
-        )
+        sink = usage_sink.get()
+        total = TokenUsage()
+        for row in rows:
+            tokens = TokenUsage(int(row[7] or 0), int(row[12] or 0), int(row[8] or 0))
+            if sink is not None:
+                params = json.loads(row[4])
+                sink.append(AttemptUsage(tokens, int(params.get("num_ctx") or 0)))
+            total += tokens
+        self.add_usage(total)
 
     def add_usage(self, added: TokenUsage) -> None:
         with self._usage_lock:
@@ -62,6 +65,19 @@ class QaLlm:
         st = load_stage(self.gateway.config, stage)
         ep = load_endpoint(self.gateway.config, st.endpoint)
         return min(total, input_limit(ep, st)) - len(st.system_prompt or "")
+
+    def main_request_overhead(self, tools: Sequence[ToolSpec], *, has_addendum: bool) -> tuple[int, int]:
+        st = load_stage(self.gateway.config, "qa_main")
+        chars = len(st.system_prompt or "")
+        if has_addendum and st.system_prompt:
+            chars += 2
+        if tools:
+            cli = load_endpoint(self.gateway.config, st.endpoint).kind in CLI_KINDS
+            if cli or st.tool_mode == "json":
+                chars += len(json_instruction(tools, cli=cli)) + (2 if chars or has_addendum else 0)
+            else:
+                chars += len(json.dumps([tool.native() for tool in tools], ensure_ascii=False))
+        return chars, st.max_tokens
 
     def call(
         self,
