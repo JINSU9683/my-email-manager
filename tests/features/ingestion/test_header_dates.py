@@ -123,3 +123,77 @@ def test_stated_offset_finds_original_in_utc(env: tuple) -> None:
     unstated = parse_header("From: kim@test\nSent: Mon, 9 Nov 2026 15:38:56\nTo: me@test\nSubject: 견적")
     blocks = normalizer._resolve_quotes(parent, [Segment("quote", "다른 글", unstated)])
     assert blocks[0].quoted_mail_id != original
+
+
+K = datetime(2026, 11, 26, 10, 58, 30)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # 2026-12-02 사용자 요청: 시각을 "시·분·초" 글자로 쓴 한국어 날짜
+        ("2026년 11월 26일 10:58:30", K),
+        ("2026년 11월 26일 10시 58분 30초", K),
+        ("2026년 11월 26일 목요일 10시 58분 30초", K),
+        ("2026년 11월 26일 (목) 10시58분30초", K),
+        ("2026년 11월 26일 오전 10시 58분", K.replace(second=0)),
+        ("2026년 11월 26일 오후 10시 58분 30초", K.replace(hour=22)),
+        ("2026년 11월 26일 오후 12시 5분", datetime(2026, 11, 26, 12, 5)),
+        ("2026-11-26 10시 58분 30초", K),
+        ("2026. 11. 26. 오후 3시 5분", datetime(2026, 11, 26, 15, 5)),
+        ("2026/11/26 (목) 오전 10시 58분", K.replace(second=0)),
+    ],
+)
+def test_korean_hour_minute_words(value: str, expected: datetime) -> None:
+    assert parse_date(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026년 11월 26일 10시",  # 분 없음: 시각으로 보기에 모자란다
+        "2026년 11월 26일 25시 10분",  # 없는 시각
+        "2026년 11월 26일 10시 61분",
+    ],
+)
+def test_korean_hour_words_need_valid_minutes(value: str) -> None:
+    assert parse_date(value) is None
+
+
+def test_korean_hour_words_in_header_and_wrote_line() -> None:
+    header = parse_header(
+        "보낸 사람: 김 <kim@test>\n보낸 날짜: 2026년 11월 26일 10시 58분 30초\n받는 사람: me@test"
+    )
+    assert header.sent_local == K
+    segs = split_text("네.\n\n2026년 11월 26일 (목) 오전 10시 58분, 김민수 <kim@test>님이 작성:\n> 원문")
+    assert segs[1].header is not None
+    assert (segs[1].header.sender_address, segs[1].header.sent_local) == ("kim@test", K.replace(second=0))
+
+
+@pytest.mark.parametrize("head", ["2026년 11월 26일", "2026년 11월 26일 목요일", "2026-11-26"])
+@pytest.mark.parametrize("tail", ["10시", "오후", "10:", "님이 작성:"])
+def test_long_gap_after_date_does_not_stall(head: str, tail: str) -> None:
+    # 날짜 뒤 공백 정규식 두 개가 붙어 있어 공백이 긴 줄에서 제곱 시간이 걸렸다(2만 칸에 수 초, 2026-12-02).
+    # 회귀가 시험 전체를 멈추지 않게 자식 프로세스에서 시간 한도로 잰다.
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import sys, time\n"
+        "from mailmgr.features.ingestion.domain.quotes import parse_date, split_text\n"
+        "line = sys.argv[1] + ' ' * 20000 + sys.argv[2]\n"
+        "started = time.perf_counter()\n"
+        "parse_date(line)\n"
+        "split_text('답장\\n\\n' + line + '\\n> 인용')\n"
+        "print(f'{time.perf_counter() - started:.3f}')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, head, tail],
+        capture_output=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert float(result.stdout.strip()) < 1.0

@@ -127,9 +127,10 @@ _UNDERSCORE_SEPARATOR_RE = re.compile(r"^\s*+(?:\\?+_){32,}+\s*+$")
 _WROTE_PATTERNS = (
     re.compile(
         r"^\s*((?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|\d{2,4}[-./]\s*\d{1,2}[-./]\s*\d{1,4}\.?)"
-        r"(?:\s*\S+요일|\s*[（(]\S{1,3}[)）])?\s*(?:오전|오후|AM|PM)?\s*"
-        r"\d{1,2}:\d{2}(?::\d{2})?(?:\s+(?:AM|PM))?)(?:\s*,\s*|\s+)"
-        r"(.+?)\s*(?:님이|이\(가\)|님의)?\s*(?:작성(?:하였습니다|했습니다|한 메시지)?|쓰시길|말)"
+        r"(?:\s*+\S+요일|\s*+[（(]\S{1,3}[)）])?\s*+(?:오전|오후|AM|PM)?\s*+"
+        r"(?:\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}\s*+시\s*+\d{1,2}\s*+분(?:\s*+\d{1,2}\s*+초)?)"
+        r"(?:\s+(?:AM|PM))?)(?:\s*,\s*|\s+)"
+        r"(.+?)\s*+(?:님이|이\(가\)|님의)?\s*+(?:작성(?:하였습니다|했습니다|한 메시지)?|쓰시길|말)"
         r"\s*[:：]?\s*$",
         re.I,
     ),
@@ -148,16 +149,24 @@ def _wrote_match(line: str) -> re.Match[str] | None:
 _LOTUS_FORWARD_RE = re.compile(r"^\s*-{3,}\s*Forwarded by\s+(.+?)\s+on\s+(.+?)\s*-{3,}\s*$", re.I)
 _FORWARD_LINE_RE = re.compile(r"^\s*(전달된 메일|Begin forwarded message)\s*:\s*$", re.I)
 _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\])?\s*[:：]\s*)+", re.I)
-_ANGLE_ADDR_RE = re.compile(r"^(.*?)\s*<([^<>@\s]+@[^<>\s]+)>\s*$")
+# 이름 뒤 공백은 parse_address가 strip으로 뗀다(`.*?\s*`는 공백이 긴 값에서 제곱 시간이 걸린다).
+_ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
 _BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
 
+# 시각: "10:58[:30]" 또는 "10시 58분[ 30초]"(2026-12-02 사용자 요청. 분이 없으면 시각으로 보지 않는다)
+_TIME = (
+    r"(?:(?P<hh>\d{1,2}):(?P<mm>\d{2})(?::(?P<ss>\d{2}))?"
+    r"|(?P<kh>\d{1,2})\s*+시\s*+(?P<km>\d{1,2})\s*+분(?:\s*+(?P<ks>\d{1,2})\s*+초)?)"
+)
+# 날짜 뒤 공백은 소유 수량자로 읽는다. 공백을 읽는 부분 둘이 붙어 있으면 공백이 긴 줄에서 제곱 시간이 걸렸다
+# (2만 칸에 수 초, 2026-12-02). 숫자 날짜와 시각 사이의 요일 등 글자는 40자까지만 건너뛴다.
 _KO_DATE_RE = re.compile(
-    r"(\d{4})\s*[년年]\s*(\d{1,2})\s*[월月]\s*(\d{1,2})\s*[일日](?:\s*\S+요일|\s*[(（]\S{1,3}[)）])?\s*"
-    r"(오전|오후)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?"
+    r"(?P<y>\d{4})\s*[년年]\s*(?P<mo>\d{1,2})\s*[월月]\s*(?P<d>\d{1,2})\s*[일日]"
+    r"(?:\s*+\S+요일|\s*+[(（]\S{1,3}[)）])?\s*+(?P<before>오전|오후)?\s*+" + _TIME
 )
 _ISO_DATE_RE = re.compile(
-    r"(?<!\d)(\d{4}|\d{2})[-./]\s*(\d{1,2})[-./]\s*(\d{1,2})\.?\D*?(오전|오후|AM|PM)?\s*"
-    r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM|오전|오후)?",
+    r"(?<!\d)(?P<y>\d{4}|\d{2})[-./]\s*(?P<mo>\d{1,2})[-./]\s*(?P<d>\d{1,2})\.?\s*+\D{0,40}?"
+    r"(?P<before>오전|오후|AM|PM)?\s*+" + _TIME + r"\s*+(?P<after>AM|PM|오전|오후)?",
     re.I,
 )
 _MONTHS = {
@@ -277,16 +286,13 @@ def parse_datetime(value: str) -> tuple[datetime | None, int | None]:
 
 
 def _parse_date(value: str) -> tuple[datetime | None, int | None]:
-    m = _KO_DATE_RE.search(value)
+    m = _KO_DATE_RE.search(value) or _ISO_DATE_RE.search(value)
     if m:
-        y, mo, d, ampm, hh, mm, ss = m.groups()
-        when = datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
-        return when, _offset_after(value, m.end())[0]
-    m = _ISO_DATE_RE.search(value)
-    if m:
-        y, mo, d, before, hh, mm, ss, after = m.groups()
+        y = m["y"]
         year = int(y) + (2000 if len(y) == 2 else 0)
-        when = datetime(year, int(mo), int(d), _hour(int(hh), before or after), int(mm), int(ss or 0))
+        hh, mm, ss = (m["hh"], m["mm"], m["ss"]) if m["hh"] else (m["kh"], m["km"], m["ks"])
+        ampm = m["before"] or m.groupdict().get("after")
+        when = datetime(year, int(m["mo"]), int(m["d"]), _hour(int(hh), ampm), int(mm), int(ss or 0))
         return when, _offset_after(value, m.end())[0]
     return _parse_parts(value)
 

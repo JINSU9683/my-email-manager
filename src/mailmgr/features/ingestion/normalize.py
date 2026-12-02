@@ -65,6 +65,7 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 9: PT_STRING8 본문을 첫 NUL에서 끝내고 UTF-16 내용을 읽음, 이름이 깨진 인용 머리글을 값 모양으로 복구
 # 10: 인용 머리글 영어 날짜를 구성 요소로 읽고(미국식 24시간제 등) 시각 뒤 시간대로 UTC를 계산,
 #     보낸 날짜 등이 첫 줄인 머리 블록, 구분선 뒤 빈 줄이 낀 머리 블록도 읽음
+#     한국어 시각 "10시 58분 30초"도 읽음
 NORMALIZER_VERSION = 10
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
