@@ -6,7 +6,7 @@ from importlib.resources import files
 
 from mailmgr.core.llm.config import CLI_KINDS, Endpoint, EndpointKind, StageConfig, is_local_ollama
 
-# 사내 API의 모델이 네모트론이다. 이 이름의 연결을 등록한 PC에서는 답변 채점이 기본으로 이 모델을 쓴다.
+# 아래 이름의 연결이 등록되어 있으면 답변 채점의 기본 모델로 네모트론을 쓴다.
 NEMOTRON_ENDPOINT = "nvidia"
 NEMOTRON_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 JUDGE_STAGE_NAMES = frozenset({"qa_eval_judge", "qa_eval_judge_external", "qa_eval_judge_backup"})

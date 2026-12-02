@@ -56,8 +56,8 @@ def clean(html: str, parser: str = "lxml") -> BeautifulSoup:
 def _join_source_lines(soup: BeautifulSoup) -> None:
     """원문 글자 안의 줄바꿈을 브라우저처럼 공백으로 바꾼다. 줄은 `<br>`과 블록 경계로만 생긴다.
 
-    Outlook은 원문을 일정 길이에서 끊어 저장한다. 끊긴 자리가 `&gt;` 앞이면 화면에서 한 줄인 경로 표시
-    "IPTx > IP Intelligence Report"가 `>` 줄이 되어 메일 인용으로 잘렸다(2026-12-02 회사 PC).
+    Outlook은 원문을 일정 길이에서 끊어 저장한다. 경로 구분자인 `&gt;` 앞에서 끊기면
+    화면에서 한 줄인 경로가 `>`로 시작하는 메일 인용으로 잘릴 수 있다.
     줄바꿈이 화면에 보이는 요소(pre·textarea·white-space: pre 계열) 안의 글자는 그대로 둔다.
     """
     for text in soup.find_all(string=_LINE_BREAK_RE):
@@ -185,7 +185,7 @@ def _header_lines(tag: Tag) -> list[str]:
     # inline span/b 경계를 줄로 바꾸면 "(<span>공지</span>)"가 "("에서 잘린다.
     header = BeautifulSoup(str(tag), "lxml")
     # 원문 글자 안의 줄바꿈은 브라우저처럼 공백이다. Outlook은 원문을 일정 길이에서 끊어 저장해
-    # 끊긴 자리가 "받는\n사람:"처럼 항목 이름 안이면 항목을 잃었다(2026-12-02 회사 PC).
+    # 끊긴 자리가 "받는\n사람:"처럼 항목 이름 안이면 해당 항목을 읽지 못한다.
     for text in header.find_all(string=_LINE_BREAK_RE):
         text.replace_with(_LINE_BREAK_RE.sub(" ", text))
     for br in header.find_all("br"):
@@ -193,7 +193,7 @@ def _header_lines(tag: Tag) -> list[str]:
     for block in header.find_all(["p", "div", "tr", "td"]):
         block.append("\n")
     # 줄바꿈 없는 공백(&nbsp;)과 이어진 공백은 Markdown 변환처럼 공백 하나다. Outlook은 "보낸&nbsp;사람:"처럼
-    # 항목 이름 사이에 넣기도 해 보낸 사람·받는 사람을 잃었다(2026-12-02 회사 PC). 제목 비교도 공백을 줄인다.
+    # 항목 이름 사이에 넣기도 한다. 보낸 사람·받는 사람을 읽고 제목을 비교할 때 공백을 줄인다.
     return [line for raw in header.get_text().splitlines() if (line := " ".join(raw.split()))]
 
 

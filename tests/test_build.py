@@ -502,7 +502,7 @@ def test_locked_pst_is_skipped_and_initial_build_continues(tmp_path: Path) -> No
     )
     worker = BuildWorker(settings, factory=factory)  # type: ignore[arg-type]
     assert worker.run_next(store)
-    # 잠긴 PST 하나 때문에 초기 적재 전체가 실패하지 않는다(회사 PC 시험에서 발견).
+    # 잠긴 PST 하나 때문에 초기 적재 전체가 실패하지 않는다.
     assert store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()[0] == "done"
     assert calls == list(PIPELINE)
     result = store.writer.execute(

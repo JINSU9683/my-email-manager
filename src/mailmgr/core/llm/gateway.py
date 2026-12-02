@@ -149,7 +149,7 @@ MIN_RETRY_SECONDS = 5.0
 _RETRY_LATER_CODES = frozenset({404, 408, 429})  # 모델 없음(설정)·시간 초과·과부하
 
 
-# 모델의 토크나이저는 모른다. 한국어는 글자당 약 1.4~1.5토큰(회사 PC 실측 12,000자 → 17,483)이라
+# 모델의 토크나이저는 모른다. 한국어 입력을 재면 글자당 약 1.4~1.5토큰이라
 # 보수적으로 1.5로 어림한다. 로컬 Ollama도 알리지 않고 잘리는 입력이 없도록 같은 예산을 쓴다.
 TOKENS_PER_CHAR = 1.5
 CONTEXT_MARGIN_TOKENS = 256
@@ -159,11 +159,11 @@ NO_LIMIT = 10**9
 Fit = Callable[[int], Sequence[BaseMessage]]
 
 _OVERFLOW_NUMBERS = (
-    # transformers 토크나이저 경고를 그대로 돌려주는 게이트웨이: "(17483>8192)"
+    # transformers 토크나이저 경고는 요청 토큰 수가 한도보다 먼저 나온다.
     (re.compile(r"sequence length[^()]*\((\d+)\s*>\s*(\d+)\)", re.I), False),
-    # vLLM: "maximum context length is 8192 tokens. However, you requested 17483 tokens"
+    # vLLM은 문맥 한도를 먼저 알린다.
     (re.compile(r"maximum context length is (\d+)\D+?(\d+) tokens", re.I), True),
-    # TGI: "must be <= 8192. Given: 17483"
+    # TGI도 한도를 먼저 알린다.
     (re.compile(r"must be <=? ?(\d+)\D+?Given: (\d+)", re.I), True),
 )
 _OVERFLOW_WORDS = re.compile(

@@ -88,6 +88,46 @@ def test_old_normalization_is_rebuilt_without_new_capture_event(
     assert version == NORMALIZER_VERSION
 
 
+def test_signature_anchor_settings_apply_to_normalization(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    from mailmgr.app.assembly import MIGRATIONS, handlers
+    from mailmgr.app.config import Settings
+
+    store, cap, scan, folder = env
+    store.migrate(MIGRATIONS)
+    config = store.config
+    config.config_dir.mkdir(parents=True, exist_ok=True)
+    config.path("settings.yaml").write_text(
+        "version: 1\ningestion:\n  signature_anchors:\n    - Example Electronics\n", encoding="utf-8"
+    )
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "custom-signature",
+            subject="서명 규칙 시험",
+            sender=PARK,
+            to=[KIM],
+            minutes=0,
+            html="<p>내용입니다.</p><p>Example Electronics</p>",
+        ),
+    )
+    store.writer.commit()
+
+    settings = Settings(data_dir=store.data_dir, config_dir=config.config_dir)
+    job = handlers(store, settings, None)[NORMALIZE]
+    runner = JobRunner(store, {NORMALIZE: job})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    body, signature = store.writer.execute(
+        "SELECT new_body_md, signature_md FROM mail_body WHERE mail_id = ?", (mid,)
+    ).fetchone()
+    assert body.endswith("Example Electronics")
+    assert signature == "Example Electronics"
+    assert config.errors() == []
+
+
 def test_signature_migration_preserves_existing_body(tmp_path: Path) -> None:
     store = Store(tmp_path / "old")
     try:

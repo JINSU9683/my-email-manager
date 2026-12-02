@@ -33,8 +33,7 @@ def quote_excerpt(body: Body, segments: list[Segment], target: Segment) -> dict[
     if body.html is not None:
         source, kind = body.html, "html"
         start, end, point = _html_range(source, segments, target)
-        # 머리(<title> 등)는 정규화가 지우는 부분이다. 본문의 같은 낱말보다 먼저 나와 실패 지점을
-        # 머리에서 잡았다(2026-12-02 회사 PC, 결재 알림 메일).
+        # 정규화는 머리(<title> 등)를 지운다. 머리와 본문에 같은 낱말이 있어도 본문에서 실패 지점을 찾는다.
         if (opening := _BODY_RE.search(source)) is not None and start < opening.start() < end:
             start = opening.start()
     elif body.text:

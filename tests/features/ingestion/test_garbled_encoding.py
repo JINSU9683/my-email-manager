@@ -33,18 +33,15 @@ from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from ..viewer.test_viewer import env as env
 from .synth import mail, put
 
-MOVED_CP_NONE = bytes.fromhex(
-    "010152453a2050726f6a65637420c8b8c0c720c0cfc1a420c8aec0ce20286d6f7665642063704e6f6e6529"
-    "0000006d0065000000000000000c0020bdfb20c70100003011eb20c701000080e7ed20c70100000000"
-)
-MOVED_CP949 = bytes.fromhex(
-    "010152453a2050726f6a65637420c8b8c0c720c0cfc1a420c8aec0ce20286d6f766564206370393439290000"
-    "00006d0065000000000000010c000100002065007500e068057cc7010000520045003a002000"
-)
-MOVED_CP65001 = bytes.fromhex(
-    "010152453a2050726f6a65637420c8b8c0c720c0cfc1a420c8aec0ce20286d6f76656420637036353030312900"
-    "00310029000000000000010c005829e484f97f00001829e484f97f0000126c8cfab081dd0156125c00"
-)
+
+def _moved_subject(suffix: str, tail: bytes) -> bytes:
+    # 접두어 두 바이트와 NUL 뒤의 UTF-16LE 조각·잡음을 넣어 ANSI PST 속성의 모양을 재현한다.
+    return b"\x01\x01" + f"RE: Sample 회의 일정 확인 (moved {suffix})".encode("cp949") + b"\x00" + tail
+
+
+MOVED_CP_NONE = _moved_subject("cpNone", "me".encode("utf-16-le") + b"\x00\x03\xff")
+MOVED_CP949 = _moved_subject("cp949", "RE: ".encode("utf-16-le") + b"\x00\x01\xf0")
+MOVED_CP65001 = _moved_subject("cp65001", "1)".encode("utf-16-le") + b"\x00\xfe\x03")
 
 
 def _long(value: int) -> Prop:
@@ -68,11 +65,11 @@ def _bag(data: bytes, *, cpid: int | None = None, codepage: int | None = None) -
     [(MOVED_CP_NONE, 949, "cpNone"), (MOVED_CP949, 949, "cp949"), (MOVED_CP65001, 65001, "cp65001")],
 )
 def test_subject_moved_to_ansi_pst_ends_at_first_nul(data: bytes, cpid: int, suffix: str) -> None:
-    assert _bag(data, cpid=cpid).subject() == f"RE: Project 회의 일정 확인 (moved {suffix})"
+    assert _bag(data, cpid=cpid).subject() == f"RE: Sample 회의 일정 확인 (moved {suffix})"
 
 
 def test_subject_without_codepage_ends_at_first_nul() -> None:
-    assert _bag(MOVED_CP_NONE).subject() == "RE: Project 회의 일정 확인 (moved cpNone)"
+    assert _bag(MOVED_CP_NONE).subject() == "RE: Sample 회의 일정 확인 (moved cpNone)"
 
 
 def test_recipient_name_ends_at_first_nul() -> None:
@@ -114,7 +111,7 @@ def test_ansi_text_is_not_mistaken_for_utf16(text: str) -> None:
 
 def test_decode_string8_takes_codepage_keyword() -> None:
     assert decode_string8("RE: 회의".encode("utf-16-le"), None, codepage=1200) == "RE: 회의"
-    assert decode_string8(MOVED_CP65001, "utf-8").startswith("\x01\x01RE: Project 회의")
+    assert decode_string8(MOVED_CP65001, "utf-8").startswith("\x01\x01RE: Sample 회의")
 
 
 def test_plain_body_string8_ends_at_first_nul() -> None:

@@ -1,8 +1,8 @@
 """새 본문 끝의 서명 판별. 본문은 보존하고 서명인 접미부만 돌려준다.
 
 두 규칙을 차례로 쓴다.
-1. 앵커 규칙(`strip_signature`): 회사 서명에만 나오는 줄(줄 머리 `T/M/F +82` 전화, 회사 홈페이지·영문
-   회사명·연구소 주소)을 앵커로 찾고, 그 위의 짧은 비문장 줄을 거슬러 올라가며 흡수한다. 맺음말
+1. 앵커 규칙(`strip_signature`): 줄 머리 `T/M/F +82` 전화나 사용자 설정 문구를 앵커로 찾고,
+   그 위의 짧은 비문장 줄을 거슬러 올라가며 흡수한다. 맺음말
    ("감사합니다.")은 문장이라 본문에 남는다.
 2. 맺음말 규칙(`_closing_signature`): 앵커가 없으면 끝의 맺음말·`--` 구분선·영문 이름 줄부터를 서명으로 본다.
 """
@@ -10,23 +10,29 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 # ── 앵커 규칙 ──────────────────────────────────────────────────────────────
 _HS = r"[^\S\r\n]"  # 줄을 넘지 않는 공백
 # mailto: 링크는 본문 중간의 수신인 멘션에도 나오므로 앵커로 쓰지 않는다.
 SIGNATURE_ANCHOR_RE = re.compile(
     # 전화: 줄 머리의 T/M/F 접두어와 +82 국가번호(Markdown 강조 `**T**`도 허용)
-    rf"^(?:{_HS}|[*_>])*[TMF](?:{_HS}|[*_.:])*\+{_HS}?82"
-    r"|(?i:www\.hyundai\.com)"
-    rf"|(?i:Hyundai{_HS}+Motor{_HS}+Company)"
-    r"|(?i:Hyundaiyeonguso-ro)"
-    rf"|남양읍{_HS}*현대연구소로",
+    rf"^(?:{_HS}|[*_>])*[TMF](?:{_HS}|[*_.:])*\+{_HS}?82",
     re.M,
 )
+_ADDRESS_PREFIX = re.compile(r"(?:mailto:|@)[^\s<>]*$", re.I)
 SIGNATURE_LINE_RE = re.compile(r"^[-_=─]{3,}\s*$")
 SENTENCE_END_RE = re.compile(r"(?:다|요|음|함|니다|습니다)[.!?~]?\s*$")
 MAX_SIGNATURE_LINE = 60
 _MARKUP = re.compile(r"[*`\\]")  # Markdown 강조·코드·이스케이프 기호는 판정에서 뺀다
+
+
+@lru_cache(maxsize=32)
+def _anchor_pattern(anchors: tuple[str, ...]) -> re.Pattern[str]:
+    phrases = [f"{_HS}+".join(map(re.escape, words)) for phrase in anchors if (words := phrase.split())]
+    if not phrases:
+        return SIGNATURE_ANCHOR_RE
+    return re.compile(SIGNATURE_ANCHOR_RE.pattern + rf"|(?P<custom>(?i:{'|'.join(phrases)}))", re.M)
 
 
 def _judged(line: str) -> str:
@@ -59,16 +65,18 @@ def _anchor_is_trailing(lines: list[str], idx: int) -> bool:
     return not any(_is_sentence(line) for line in lines[idx:])
 
 
-def _anchored_start(segment: str) -> int | None:
+def _anchored_start(segment: str, anchors: tuple[str, ...]) -> int | None:
     """앵커 규칙으로 찾은 서명 시작 위치(줄 머리). 없거나 본문 전체가 지워지면 None."""
     lines = segment.split("\n")
     starts = [0]
     for line in lines[:-1]:
         starts.append(starts[-1] + len(line) + 1)
     seen: set[int] = set()
-    for match in SIGNATURE_ANCHOR_RE.finditer(segment):
+    for match in _anchor_pattern(anchors).finditer(segment):
         idx = segment.count("\n", 0, match.start())
         if idx in seen:
+            continue
+        if match.lastgroup == "custom" and _ADDRESS_PREFIX.search(segment[starts[idx] : match.start()]):
             continue
         seen.add(idx)
         if not _anchor_is_trailing(lines, idx):
@@ -84,9 +92,9 @@ def _anchored_start(segment: str) -> int | None:
     return None
 
 
-def strip_signature(segment: str) -> str:
+def strip_signature(segment: str, anchors: tuple[str, ...] = ()) -> str:
     """새 본문 끝의 회사 서명 블록을 지운 본문. 앵커가 없거나 본문이 다 지워지면 원문 그대로."""
-    start = _anchored_start(segment)
+    start = _anchored_start(segment, anchors)
     return segment if start is None else segment[:start].rstrip()
 
 
@@ -127,9 +135,9 @@ def _closing_signature(body_md: str) -> str:
     return ""
 
 
-def signature_of(body_md: str) -> str:
+def signature_of(body_md: str, anchors: tuple[str, ...] = ()) -> str:
     """새 본문 끝의 서명 접미부. 앵커 규칙이 먼저고, 앵커가 없으면 맺음말 규칙을 쓴다."""
-    start = _anchored_start(body_md)
+    start = _anchored_start(body_md, anchors)
     if start is not None:
         return body_md[start:].strip()
     return _closing_signature(body_md)

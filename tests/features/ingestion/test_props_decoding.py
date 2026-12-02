@@ -1,4 +1,4 @@
-"""PT_STRING8 속성 디코딩: 사내 PC 메일에서 대량으로 나던 파서 오류(2026-11-30)의 회귀 시험."""
+"""PT_STRING8 속성 디코딩: 코드 페이지 처리 오류의 회귀 시험."""
 
 from __future__ import annotations
 
