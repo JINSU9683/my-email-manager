@@ -101,3 +101,15 @@ def test_quote_words_not_in_source_fall_back_to_range_start() -> None:
 def test_body_without_html_or_text_has_no_excerpt() -> None:
     segment = Segment("quote", "x")
     assert quote_excerpt(Body("none"), [segment], segment) is None
+
+
+def test_words_in_head_title_are_not_the_failure_point() -> None:
+    # 2026-12-02 회사 PC: 인용 본문의 낱말이 <title>에 먼저 나와 실패 지점을 머리에서 잡았다.
+    html = (
+        "<!DOCTYPE html><html><head><title>MI Demand Outlook(Milestone) 배포</title></head>"
+        "<body><p>결재 요청</p><p>&gt; MI Demand Outlook(Milestone) 배포 안내</p></body></html>"
+    )
+    segments = split_text("결재 요청\n\n> MI Demand Outlook(Milestone) 배포 안내")
+    excerpt = quote_excerpt(Body("html", html=html), segments, quotes(segments)[0])
+    assert excerpt["how"] == "anchor"
+    assert excerpt["point"] == html.index("Milestone", html.index("<body"))

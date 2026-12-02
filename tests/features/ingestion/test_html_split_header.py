@@ -141,3 +141,102 @@ def test_body_right_after_header_lines_after_marker_stays_body() -> None:
     )
     assert segs[1].header.subject == "RE: Agent Operating System 개발 보고드립니다."
     assert segs[1].text.startswith("원문 본문 첫 줄")
+
+
+def test_nbsp_in_field_names_inside_marker() -> None:
+    # 2026-12-02 회사 PC 진단 파일: Outlook이 "보낸&nbsp;사람:"처럼 항목 이름 사이에 줄바꿈 없는 공백을 넣고,
+    # 사내 메일이라 주소 없이 이름만 있으면 보낸 사람·받는 사람을 잃었다.
+    def label(a: str, b: str) -> str:
+        parts = (a, "&nbsp;", b, ":")
+        return "".join(f"<b><span>{part}</span></b>" for part in parts)
+
+    rows = [
+        label("보낸", "사람") + "<span>&nbsp;</span><span>임진승</span><span> JinSeung Lim 팀장</span>",
+        label("보낸", "날짜") + "&nbsp;2026년 10월&nbsp; 14일 수요일 오전&nbsp; 10:42:41",
+        label("받는", "사람") + "&nbsp;박찬우 팀장&nbsp; PE시스템생기팀; 서영진 파트장",
+        "<b>참조:</b>&nbsp;문상훈&nbsp; Sanghoon Moon 상무",
+        "<b>제목:</b>&nbsp;상용 전기버스&nbsp; PE 라인 점검",
+    ]
+    segs = split(
+        '<p>위</p><hr><div id="divRplyFwdMsg"><p class="MsoNormal">'
+        + "<br>".join(rows)
+        + "</p></div><p>박찬우 팀장님.</p>"
+    )
+    header = segs[1].header
+    assert missing_fields(header) == []
+    assert header.sender_name == "임진승 JinSeung Lim 팀장"
+    assert header.sent_local == datetime(2026, 10, 14, 10, 42, 41)
+    assert [p.name for p in header.to] == ["박찬우 팀장 PE시스템생기팀", "서영진 파트장"]
+    assert [p.name for p in header.cc] == ["문상훈 Sanghoon Moon 상무"]
+    assert header.subject == "상용 전기버스 PE 라인 점검"
+    assert "\xa0" not in header.raw
+
+
+def test_source_line_wrap_before_gt_in_body_is_not_a_quote() -> None:
+    # 2026-12-02 회사 PC 진단 파일: 뉴스레터 경로 표시 "IPTx > IP Intelligence Report > 신기술 특허 Brief"에서
+    # Outlook이 `&gt;` 앞에서 원문을 끊어 저장해 `>` 줄이 생기고 머리 없는 인용으로 잘렸다.
+    span = '<span style="font-size:14.0pt;color:#002C5F">{}</span>'
+    crumbs = "".join(
+        span.format(t)
+        for t in ("IPTx", "\n &gt; ", "IP Intelligence Report", "\n &gt; 신기술 특허 ", "Brief")
+    )
+    segs = split(f"<p>머리</p><p>{crumbs}</p><p>Vol.13 본문</p>")
+    assert [s.kind for s in segs] == ["new"]
+    assert "IPTx > IP Intelligence Report > 신기술 특허 Brief" in segs[0].text
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["<pre>{}</pre>", '<div style="white-space: pre-wrap">{}</div>', "<textarea>{}</textarea>"],
+)
+def test_visible_line_breaks_are_kept(wrapper: str) -> None:
+    segs = split(f"<p>답장</p>{wrapper.format('첫 줄&#10;둘째 줄')}")
+    assert "첫 줄\n둘째 줄" in segs[0].text
+
+
+def test_plain_text_style_quote_with_br_is_still_a_quote() -> None:
+    # 줄 앞 `&gt;`가 `<br>` 뒤에 있으면 화면에서도 인용 줄이다.
+    segs = split(
+        "<div>답장 본문<br><br>On Mon, Nov 30, 2026 at 9:12 AM 김 &lt;kim@x.example&gt; wrote:<br>"
+        "&gt; 원래 본문 첫 줄<br>&gt; 둘째 줄</div>"
+    )
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].header.sender_address == "kim@x.example"
+    assert segs[1].text == "원래 본문 첫 줄\n둘째 줄"
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        # 2026-12-02 회사 PC 결재 알림: 작성자가 문단 앞에 화살표 대용으로 넣은 `>`
+        "<p>1) 엑셀파일 다운로드</p><p><span>&nbsp; &nbsp; &nbsp; &nbsp;&gt;&nbsp;</span>"
+        '<span style="font-weight: bold;">MI Demand Outlook(Milestone)_261127</span></p>'
+        "<p>2) 대시보드에서 확인</p>",
+        # 들여쓰기용 blockquote
+        '<p>1) 엑셀파일 다운로드</p><blockquote style="margin:0 0 0 40px">'
+        "<p>MI Demand Outlook(Milestone)_261127</p></blockquote><p>2) 대시보드에서 확인</p>",
+    ],
+    ids=["gt-arrow", "indent-blockquote"],
+)
+def test_bare_gt_lines_in_html_body_stay_body(html: str) -> None:
+    segs = split(html)
+    assert [s.kind for s in segs] == ["new"]
+    assert "MI Demand Outlook(Milestone)" in segs[0].text
+    assert segs[0].text.index("1)") < segs[0].text.index("MI Demand") < segs[0].text.index("2)")
+
+
+def test_gt_lines_with_header_block_in_html_are_still_a_quote() -> None:
+    segs = split(
+        "<div>답장<br><br>&gt; 보낸 사람: 김 &lt;kim@x.example&gt;<br>&gt; 보낸 날짜: 2026-11-30 09:12<br>"
+        "&gt; 받는 사람: 이 &lt;lee@x.example&gt;<br>&gt; 제목: 보고<br>&gt;<br>&gt; 원래 본문</div>"
+    )
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].header.sender_address == "kim@x.example"
+    assert segs[1].text == "원래 본문"
+
+
+def test_bare_gt_lines_in_plain_text_are_still_a_quote() -> None:
+    from mailmgr.features.ingestion.domain.quotes import split_text
+
+    segs = split_text("답장\n\n> 원래 본문 첫 줄\n> 둘째 줄")
+    assert [s.kind for s in segs] == ["new", "quote"]

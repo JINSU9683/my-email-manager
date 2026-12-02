@@ -718,12 +718,15 @@ def _header_block_at(lines: list[str], i: int) -> int:
     return -1
 
 
-def split_text(text: str) -> list[Segment]:
+def split_text(text: str, *, bare_gt_quotes: bool = True) -> list[Segment]:
     """텍스트 본문을 새 본문과 인용 조각으로 나눈다. 머리 블록마다 한 조각, `>` 줄 묶음도 한 조각이다.
 
     인용 조각 안의 인용(한 줄 머리글 뒤 `>` 블록, 그 안의 구분선·머리 블록)도 같은 규칙으로 다시 나눈다.
+    `bare_gt_quotes`가 거짓이면(HTML 본문) 한 줄 머리글도 머리 블록도 없는 `>` 줄 묶음은 본문으로 둔다.
+    HTML에서 그런 `>` 줄은 작성자가 넣은 화살표·경로 표시나 들여쓰기용 blockquote였고, 머리 없는 인용은
+    어차피 복원될 수 없어 본문에서 글만 빠졌다(2026-12-02 회사 PC, 결재 알림 메일).
     """
-    return split_nested(_split_flat(text))
+    return split_nested(_split_flat(text, bare_gt_quotes), bare_gt_quotes=bare_gt_quotes)
 
 
 def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
@@ -753,15 +756,17 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
     return out
 
 
-def split_nested(segments: list[Segment]) -> list[Segment]:
+def split_nested(segments: list[Segment], *, bare_gt_quotes: bool = True) -> list[Segment]:
     """인용 조각마다 본문을 다시 나눠 인용의 인용을 따로 꺼낸다(HTML 인용 조각에도 쓴다).
 
     HTML 인용 조각 안에 글자로 남은 인용이 나뉘지 않아 복원 메일이 모자랐다(2026-11-26 파일럿 e2e).
     """
     out: list[Segment] = []
     for seg in segments:
-        if seg.kind == "quote" and (body := _unquote(seg.text)) != seg.text:
-            # HTML blockquote 변환처럼 조각 전체가 `>`로 시작하면 그 겹은 이 인용 자신의 표시다
+        while seg.kind == "quote" and (body := _unquote(seg.text)) != seg.text:
+            # HTML blockquote 변환처럼 조각 전체가 `>`로 시작하면 그 겹은 이 인용 자신의 표시다.
+            # 바깥 blockquote 안의 인용 표시 요소로 자른 조각은 겹이 여럿이다(머리 없는 `>` 묶음을
+            # HTML에서 본문으로 두면서 남은 겹이 다시 잘리지 않게 됐다, 2026-12-02).
             seg = Segment("quote", body, seg.header, seg.raw_html)
         if seg.kind == "quote" and not (seg.header and seg.header.raw):
             lines = seg.text.splitlines()
@@ -770,13 +775,15 @@ def split_nested(segments: list[Segment]) -> list[Segment]:
                 # 머리 없는 인용이 한 줄 머리글로 시작하면 그 줄이 이 인용의 머리다
                 rest = "\n".join(lines[first + 1 :]).strip("\n")
                 seg = Segment("quote", rest, parse_wrote(lines[first].strip()), seg.raw_html)
-        inner = _split_flat(seg.text) if seg.kind == "quote" else [seg]
+        inner = _split_flat(seg.text, bare_gt_quotes) if seg.kind == "quote" else [seg]
         if seg.kind != "quote" or (len(inner) == 1 and inner[0].kind == "new"):
             out.append(seg)
             continue
         lead = inner[0].text if inner[0].kind == "new" else ""
         out.append(Segment("quote", lead, seg.header, seg.raw_html))
-        out.extend(split_nested(inner[1:] if inner[0].kind == "new" else inner))
+        out.extend(
+            split_nested(inner[1:] if inner[0].kind == "new" else inner, bare_gt_quotes=bare_gt_quotes)
+        )
     return _merge_empty_headers(out)
 
 
@@ -807,7 +814,7 @@ def _unquote(text: str) -> str:
     return "\n".join(re.sub(r"^\s*>\s?", "", line) for line in lines)
 
 
-def _split_flat(text: str) -> list[Segment]:
+def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
     lines = text.splitlines()
     segments: list[Segment] = []
     buf: list[str] = []
@@ -872,6 +879,10 @@ def _split_flat(text: str) -> list[Segment]:
             i = end
             continue
         if kind == "new" and line.lstrip().startswith(">"):
+            if not bare_gt_quotes and (bare_end := _bare_gt_block(lines, i, buf)) is not None:
+                buf.extend(lines[i:bare_end])  # 머리 없는 `>` 줄 묶음은 화면에 보이는 본문 글이다(HTML)
+                i = bare_end
+                continue
             # 머리 블록 없는 '>' 인용: 바로 앞의 "... wrote:" 줄을 머리로 쓴다
             while buf and not buf[-1].strip():
                 buf.pop()
@@ -894,6 +905,22 @@ def _split_flat(text: str) -> list[Segment]:
     if not segments:
         segments.append(Segment("new", ""))
     return segments
+
+
+def _bare_gt_block(lines: list[str], i: int, buf: list[str]) -> int | None:
+    """i번째 줄부터의 `>` 줄 묶음이 머리 없는 묶음이면 그 끝(다음 줄 번호), 아니면 None.
+
+    바로 앞(빈 줄 건너뜀) 줄이 한 줄 머리글이거나 묶음 맨 앞에 머리 블록이 있으면 머리 있는 인용이다.
+    """
+    previous = next((line for line in reversed(buf) if line.strip()), None)
+    if previous is not None and _wrote_match(previous):
+        return None
+    end = i
+    quoted: list[str] = []
+    while end < len(lines) and (lines[end].lstrip().startswith(">") or not lines[end].strip()):
+        quoted.append(re.sub(r"^\s*>\s?", "", lines[end]))
+        end += 1
+    return None if _leading_header(quoted) is not None else end
 
 
 _URL_RE = re.compile(r"""\(?["']?(https?|mailto):[^\s)"']+["']?\)?""", re.I)
