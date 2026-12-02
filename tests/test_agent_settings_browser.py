@@ -28,6 +28,7 @@ AGENTS = [
     "qa_inquiry",
     "qa_compact",
     "qa_coverage",
+    "qa_route",
 ]
 
 
@@ -99,7 +100,7 @@ def stages(page, base):
     return [next(s for s in items if s["stage"] == stage) for stage in AGENTS]
 
 
-def test_agent_tab_lists_seven_stages_and_llm_tab_hides_them(screen):
+def test_agent_tab_lists_eight_stages_and_llm_tab_hides_them(screen):
     page, _ = screen
     agent(page)
     assert (
@@ -114,7 +115,7 @@ def test_agent_tab_lists_seven_stages_and_llm_tab_hides_them(screen):
     page.get_by_role("region", name="LLM 단계 설정", exact=True).get_by_label(
         "시스템 프롬프트", exact=True
     ).wait_for()
-    # qa_image·qa_eval_judge는 일반 단계다. 에이전트 일곱 단계만 분리한다.
+    # qa_image·qa_eval_judge는 일반 단계다. 에이전트 여덟 단계만 분리한다.
     assert set(AGENTS).isdisjoint(
         page.get_by_label("단계 선택").locator("option").evaluate_all("els => els.map(e => e.value)")
     )
@@ -150,7 +151,7 @@ def test_thinking_toggle_saves(screen):
     expect(page.get_by_label("생각(추론)")).to_have_value("true")
 
 
-def test_bulk_change_updates_all_seven(screen):
+def test_bulk_change_updates_all_eight(screen):
     page, base = screen
     assert page.request.post(
         base + "/api/llm/endpoints",
@@ -163,11 +164,11 @@ def test_bulk_change_updates_all_seven(screen):
     page.get_by_text("지금 질문 단계 모델: ollama · gemma4:e4b", exact=True).wait_for()
     page.get_by_label("한꺼번에 바꿀 연결").select_option("company")
     page.get_by_label("한꺼번에 바꿀 모델").select_option("fake-agent")
-    page.get_by_role("button", name="일곱 단계에 적용", exact=True).click()
-    page.get_by_text("일곱 단계의 연결과 모델을 바꿨습니다.", exact=True).wait_for()
+    page.get_by_role("button", name="여덟 단계에 적용", exact=True).click()
+    page.get_by_text("여덟 단계의 연결과 모델을 바꿨습니다.", exact=True).wait_for()
     page.get_by_text("지금 질문 단계 모델: company · fake-agent", exact=True).wait_for()
     after = stages(page, base)
-    assert len(after) == 7 and all((s["endpoint"], s["model"]) == ("company", "fake-agent") for s in after)
+    assert len(after) == 8 and all((s["endpoint"], s["model"]) == ("company", "fake-agent") for s in after)
     assert [s["system_prompt"] for s in after] == [s["system_prompt"] for s in before]
     assert page.get_by_label("단계 연결").input_value() == "company"
 

@@ -438,7 +438,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
   return <><ol className="wizard-steps">{STEPS.map((name, n) => <li key={name} className={step === n + 1 ? 'active' : ''}>{n + 1}. {name}</li>)}</ol><h3>{step}. {STEPS[step - 1]}</h3>
     {step === 1 && <><Environment /><OfficeSettings inWizard /></>}
     {step === 2 && (setup.model_locked ? <p className="hint">고정된 모델: {setup.embedding_model}</p> : <ModelPicker onReady={setReady} />)}
-    {step === 3 && <><Connections onTested={setTested} onSaved={() => setLlmRevision(r => r + 1)} /><QaStageModels revision={llmRevision} title="질문 단계 모델" intro="질문 탭이 쓸 모델을 고릅니다(선택 사항). 사내·외부 연결을 등록하고 시험에 성공한 모델을 고르면 질문 단계 일곱 개가 모두 그 모델을 씁니다. 고르지 않으면 로컬 기본 모델을 씁니다." /><StageGroupModels revision={llmRevision} /></>}
+    {step === 3 && <><Connections onTested={setTested} onSaved={() => setLlmRevision(r => r + 1)} /><QaStageModels revision={llmRevision} title="질문 단계 모델" intro="질문 탭이 쓸 모델을 고릅니다(선택 사항). 사내·외부 연결을 등록하고 시험에 성공한 모델을 고르면 질문 단계 여덟 개가 모두 그 모델을 씁니다. 고르지 않으면 로컬 기본 모델을 씁니다." /><StageGroupModels revision={llmRevision} /></>}
     {step === 4 && <><SourcesView showBuilds={false} onHasSources={setHasSources} /><StartDatePanel inWizard /></>}
     {step === 5 && <BuildProgress initial onDone={loaded} onStarted={began} />}
     {step === 5 && started && !done && <details className="card"><summary>정기 실행 먼저 등록</summary><p className="hint">처음 가져오기가 끝나기 전에 등록해도 됩니다. 정기 실행은 진행 중인 가져오기와 겹치지 않게 차례를 기다립니다.</p><SchedulePanel manage /></details>}
