@@ -12,7 +12,7 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>이메일 매니저 개요서</h1>
-        <p class="sub">출처: <code>docs/ARCHITECTURE.md</code> · Last Updated: 2026-12-02</p>
+        <p class="sub">출처: <code>docs/ARCHITECTURE.md</code> · Last Updated: 2026-12-03</p>
       </div>
     </div>
     <nav class="tabs" aria-label="섹션 이동">
@@ -31,14 +31,14 @@
   <main class="grid">
     <section id="intro" class="card span-2">
       <h2>프로젝트 소개</h2>
-      <p class="notice"><span class="badge badge-done">P0·P1·P2 구현 완료</span> <span class="badge badge-done">P3 첫 묶음 구현 완료</span> <span class="badge badge-done">P3 개선 완료</span> <span class="badge badge-done">질문 탭 채팅 UI 완료</span> 아래 구조는 요구사항과 ADR로 확정된 설계입니다. <b>P0</b>은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인, 초기 구축 마법사, 작업 스케줄러 정기 실행을 만들었습니다. <b>P1</b>은 검색 탭과 메일 뷰어·메일함(2단 읽기 창)을 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤습니다. <b>P2</b>는 출처 달린 답변을 주는 <b>질문 탭</b>(메인 ReAct 에이전트 + 서브 에이전트, 이어 묻기, 답변 평가)과 사용자 프로필을 만들고 샘플 기준선을 쟀습니다. <b>P3</b> 첫 묶음은 적재 때 문서 계보와 스레드 카드를 만들고, 색인과 질문 도구에 반영합니다. P3 개선 3차에서는 읽기·탐색에 가상 셸을 적용하고 이미지 상세 해석과 탐색 벤치마크를 더했습니다. P3 개선 4차에서는 근거 찾기가 메일마다 조각 여러 개를 원천 번호로 보고 인용하도록 고치고 근거 찾기 벤치마크를 더했습니다. 질문 탭은 앞에서 찾은 메일 자료를 이어 쓰고 문맥이 길어지면 요약합니다. 회사 PC 평가가 남았습니다.</p>
-      <p class="notice">서버는 읽기 요청을 별도 스레드에서 처리하며 적재는 한 항목씩 커밋합니다. 검색·메일함·메일 열기를 사용하면 적재와 GPU를 양보하고, 마지막 사용 10분 뒤 자동 재개합니다. 검색은 원 질문 결과를 먼저 보인 뒤 별도 변환 결과와 필터 칩으로 보강합니다. 임베딩·Kiwi·리랭커는 서버가 띄우는 별도 모델 프로세스에서 돌아 모델을 불러오는 동안에도 화면 요청이 멈추지 않습니다(준비 전 검색은 키워드 결과만 먼저). 모델 예열 상태는 헬스 API로 제공하며 서버 로그는 민감한 값 없이 매일 회전해 14일 보관합니다.</p>
-      <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색과 LLM 위키로 찾기·요약·회신 초안 작성을 돕습니다.</p>
+      <p class="notice"><span class="badge badge-done">P0·P1·P2 구현 완료</span> <span class="badge badge-done">P3 첫 묶음 구현 완료</span> <span class="badge badge-done">P3 개선 완료</span> <span class="badge badge-done">질문 탭 채팅 UI 완료</span> <b>P0</b>은 공용 핵심(메일 저장소, 작업 실행기·이벤트, LLM 게이트웨이, Outlook 수명 관리, 임베딩·GPU 임대)과 수집·정규화, 선별(등재 판정·판단함·아침 알림), 첨부 처리, 메일 해석, 검색 색인, 초기 구축 마법사, 작업 스케줄러 정기 실행을 만들었습니다. <b>P1</b>은 검색 탭과 메일 뷰어·메일함(2단 읽기 창)을 만들고 샘플 수용 기준 시험과 Outlook 나란히 비교를 마쳤습니다. <b>P2</b>는 출처 달린 답변을 주는 <b>질문 탭</b>(메인 ReAct 에이전트 + 서브 에이전트, 이어 묻기, 답변 평가)과 사용자 프로필을 만들고 샘플 기준선을 쟀습니다. <b>P3</b> 첫 묶음은 적재 때 문서 계보와 스레드 카드를 만들고, 색인과 질문 도구에 반영합니다. P3 개선 3차에서는 읽기·탐색에 가상 셸을 적용하고 이미지 상세 해석과 탐색 벤치마크를 더했습니다. P3 개선 4차에서는 근거 찾기가 메일마다 조각 여러 개를 원천 번호로 보고 인용하도록 고치고 근거 찾기 벤치마크를 더했습니다. 질문 탭은 앞에서 찾은 메일 자료를 이어 쓰고 문맥이 길어지면 요약합니다. 회사 PC 평가가 남았습니다.</p>
+      <p class="notice">서버는 읽기 요청을 별도 스레드에서 처리하며 적재는 한 항목씩 커밋합니다. 검색·메일함·메일 열기를 사용하면 적재와 GPU를 양보하고, 마지막 사용 10분 뒤 자동 재개합니다. 검색은 원 질문 결과를 먼저 보인 뒤 별도 변환 결과와 필터 칩으로 보강합니다. 임베딩·Kiwi·리랭커는 서버가 띄우는 별도 모델 프로세스에서 돌아 모델을 불러오는 동안에도 화면 요청이 멈추지 않습니다(준비 전 검색은 키워드 결과만 먼저). 모델 예열 상태는 헬스 API로 제공하며 서버 로그는 매일 회전해 이전 파일을 14개 보관합니다. 정규화 작업이 끝나거나 일시정지되면 처리 건수와 단계별 시간을 한 줄로 기록해, 메일 내용을 열지 않고 병목을 확인할 수 있습니다.</p>
+      <p>회사 Outlook 메일을 사용자 PC 안에서 모아 정리하고, 질문에 근거 메일을 붙여 답해 주는 <strong>1인용 이메일 매니저</strong>입니다. 메일을 스레드로 묶고 반복되는 인용을 걷어 낸 뒤, 한국어에 맞춘 하이브리드 검색으로 메일을 찾고 근거가 담긴 답변과 스레드 카드를 제공합니다. 위키와 회신 초안은 계획 단계입니다.</p>
       <ul class="chips">
-        <li>메일 원문은 PC와 사내망 밖으로 나가지 않음</li>
+        <li>메일 저장소는 PC에 두고 LLM 요청은 설정한 연결과 네트워크 정책을 따름</li>
         <li>브라우저로 쓰는 로컬 웹앱(127.0.0.1)</li>
         <li>기능 모듈끼리 직접 연결하지 않는 모듈러 모놀리스</li>
-        <li>P0 수집 → P1 검색 → P2 에이전트 → P3 업무 보조 → P4 지식층</li>
+        <li>P0 수집 → P1 검색 → P2 질문 → P3 문서 계보·스레드 카드</li>
       </ul>
     </section>
 
@@ -59,8 +59,11 @@
           <path class="svg-arrow" d="M168,42 H184 V112 H198"/>
           <path class="svg-arrow" d="M168,128 H198"/>
           <path class="svg-arrow dashed" d="M200,196 H96 V150"/>
-          <text class="svg-arrow-label" x="104" y="212">승인한 초안만</text>
-          <path class="svg-arrow" d="M500,48 V64"/>
+          <text class="svg-arrow-label" x="104" y="212">초안 저장 계획</text>
+          <path class="svg-arrow" d="M472,28 H526"/>
+          <path class="svg-arrow" d="M664,48 V64"/>
+          <path class="svg-arrow" d="M190,226 H96 V270"/>
+          <text class="svg-arrow-label" x="104" y="251">파이프</text>
           <path class="svg-arrow" d="M500,234 V270"/>
           <text class="svg-arrow-label" x="508" y="257">포트·이벤트로만 연결</text>
           <path class="svg-arrow" d="M800,318 H830"/>
@@ -80,17 +83,27 @@
             <rect x="24" y="20" width="144" height="44" rx="10"/>
             <text x="96" y="47" text-anchor="middle">PST 파일</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="기존 Outlook (COM)" data-desc="주 수집 경로입니다. 1시간마다 마지막 동기화 이후 바뀐 메일만 소량 읽습니다. 사용자가 승인한 초안 저장과, 정해진 조건에서의 자동 실행에도 COM을 씁니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="기존 Outlook (COM)" data-desc="주 수집 경로입니다. 1시간마다 마지막 동기화 이후 바뀐 메일만 소량 읽습니다. 야간에는 감시 폴더의 전체 목록을 비교합니다. 사용자 승인 후 초안을 저장하는 기능은 계획 단계입니다.">
             <rect x="24" y="92" width="144" height="56" rx="10"/>
             <text x="96" y="117" text-anchor="middle">기존 Outlook</text>
             <text class="svg-sub" x="96" y="135" text-anchor="middle">COM</text>
           </g>
 
-          <!-- 웹 UI -->
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="모델 프로세스" data-desc="서버가 띄우는 별도 프로세스가 로컬 임베딩·토큰 세기·Kiwi·리랭커를 실행합니다. 파이프로 요청을 받으며 검색과 적재 요청에 각각 자리를 둡니다. 프로세스가 멈추면 서버가 다시 띄웁니다.">
+            <rect x="24" y="272" width="144" height="64" rx="10"/>
+            <text x="96" y="294" text-anchor="middle">모델 프로세스</text>
+            <text class="svg-sub" x="96" y="313" text-anchor="middle">임베딩 · 토큰 세기</text>
+            <text class="svg-sub" x="96" y="329" text-anchor="middle">Kiwi · 리랭커</text>
+          </g>
+
+          <!-- 웹 UI와 조립 계층 -->
           <g class="svg-module svg-ui" tabindex="0" role="button" data-title="웹 UI (P0부터 단계별)" data-desc="브라우저로 127.0.0.1에 접속해 쓰는 화면입니다. 지금은 메일함(구축 뒤 기본 화면), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축(가져오기), 설정(일반·LLM 단계·에이전트) 탭이 있습니다. 토픽, 초안함, 할 일 탭은 P3 이후입니다.">
-            <rect x="200" y="8" width="600" height="40" rx="10"/>
-            <text x="500" y="33" text-anchor="middle">웹 UI · 브라우저(127.0.0.1)</text>
-            <text class="svg-phase" x="790" y="22" text-anchor="end">P0~</text>
+            <rect x="200" y="8" width="272" height="40" rx="10"/>
+            <text x="336" y="33" text-anchor="middle">웹 UI · 브라우저(127.0.0.1)</text>
+          </g>
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="조립 계층 (app/)" data-desc="기능 모듈이 쓰는 저장소와 모델 어댑터를 연결하고, 웹 API와 적재·정기 실행을 조립합니다.">
+            <rect x="528" y="8" width="272" height="40" rx="10"/>
+            <text x="664" y="33" text-anchor="middle">조립 계층 · 웹 API와 작업 실행</text>
           </g>
 
           <!-- 기능 모듈 1행 -->
@@ -100,7 +113,7 @@
             <text x="272" y="122" text-anchor="middle">수집·정규화</text>
             <text class="svg-sub" x="272" y="139" text-anchor="middle">COM·PST → 스레드·인용</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="선별 (P0)" data-desc="메일을 등재·기록 전용·제외로 가릅니다. 직접 지정·판단 응답 → 사용자 등재 규칙 → 사용자 발신·자동 발송 표시·대화 상속 → 반복 자동 메일 재사용 → 로컬 LLM 순입니다. 등재 규칙은 조건이 모두 맞고 예외가 없는 첫 규칙에서 멈추며 LLM을 부르지 않습니다. 규칙 화면에서 저장 전 미리보기와 기존 메일 재판정을 실행합니다. LLM 제외는 바로 적용하고 다음 아침 알림·제외함에서 알리며, 확신이 낮으면 판단함에서 묻습니다(하루 최대 10개, 7일 만료).">
+          <g class="svg-module" tabindex="0" role="button" data-title="선별 (P0)" data-desc="메일을 등재·기록 전용·제외로 가릅니다. 직접 지정·판단 응답 → 사용자 등재 규칙 → 사용자 발신·자동 발송 표시·대화 상속 → 기존 LLM 판정이나 반복 자동 메일 판정 재사용 → 설정된 LLM 순입니다. 등재 규칙은 조건이 모두 맞고 예외가 없는 첫 규칙에서 멈추며 LLM을 부르지 않습니다. 규칙 화면에서 저장 전 미리보기와 기존 메일 재판정을 실행합니다. LLM 제외는 바로 적용하고 다음 아침 알림·제외함에서 알리며, 확신이 낮으면 판단함에서 묻습니다(하루 최대 10개, 7일 만료).">
             <rect x="352" y="92" width="144" height="56" rx="10"/>
             <text class="svg-phase" x="488" y="105" text-anchor="end">P0</text>
             <text x="424" y="122" text-anchor="middle">선별</text>
@@ -120,9 +133,9 @@
           </g>
 
           <!-- 기능 모듈 2행 -->
-          <g class="svg-module" tabindex="0" role="button" data-title="업무 보조 (P3)" data-desc="답장이 필요한 메일을 찾아 페르소나에 맞춘 초안을 초안함에 만듭니다. 사용자가 승인하면 Outlook 임시 보관함에 원 메일의 회신으로 저장합니다. 액션 아이템도 추출하고 완료를 추적합니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="업무 보조 (계획)" data-desc="회신이 필요한 메일과 할 일을 찾고, 사용자가 승인한 초안을 Outlook 임시 보관함에 저장하는 기능입니다.">
             <rect x="200" y="160" width="144" height="56" rx="10"/>
-            <text class="svg-phase" x="336" y="173" text-anchor="end">P3</text>
+            <text class="svg-phase" x="336" y="173" text-anchor="end">계획</text>
             <text x="272" y="190" text-anchor="middle">업무 보조</text>
             <text class="svg-sub" x="272" y="207" text-anchor="middle">회신 필요·초안·할 일</text>
           </g>
@@ -138,9 +151,9 @@
             <text x="576" y="190" text-anchor="middle">질의응답 에이전트</text>
             <text class="svg-sub" x="576" y="207" text-anchor="middle">질문 탭 · 근거 장부</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="지식·위키 (P3~P4)" data-desc="여러 메일을 종합한 위키를 쌓고 고쳐 씁니다. 스레드 페이지(요약·관계도), 토픽 다이제스트, 인물 통합과 관계, 장기 메모리를 갱신하며, 모든 사실에 근거 메일과 유효 기간을 붙입니다. P3는 먼저 야간 해석이 스레드마다 근거 문장이 확인된 스레드 카드를 만들고, 위키·액션 아이템·메모리는 이 카드를 공통 원천으로 쓸 계획입니다(ADR-0014).">
+          <g class="svg-module" tabindex="0" role="button" data-title="지식·위키 (계획)" data-desc="여러 메일을 종합한 위키를 쌓고 고쳐 씁니다. 스레드 페이지(요약·관계도), 토픽 다이제스트, 인물 통합과 관계, 장기 메모리를 갱신하며, 모든 사실에 근거 메일과 유효 기간을 붙입니다. P3는 먼저 야간 해석이 스레드마다 근거 문장이 확인된 스레드 카드를 만들고, 위키·액션 아이템·메모리는 이 카드를 공통 원천으로 쓸 계획입니다(ADR-0014).">
             <rect x="656" y="160" width="144" height="56" rx="10"/>
-            <text class="svg-phase" x="792" y="173" text-anchor="end">P3~P4</text>
+            <text class="svg-phase" x="792" y="173" text-anchor="end">계획</text>
             <text x="728" y="190" text-anchor="middle">지식·위키</text>
             <text class="svg-sub" x="728" y="207" text-anchor="middle">스레드 카드·토픽·메모리</text>
           </g>
@@ -186,12 +199,12 @@
           </g>
 
           <!-- LLM 대상 -->
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="로컬 모델" data-desc="Ollama로 돌리는 로컬 LLM·비전 모델과, 서버가 띄우는 별도 모델 프로세스에서 항상 로컬로 실행하는 임베딩(KURE-v3)·Kiwi·리랭커. 모델 프로세스는 서버가 강제 종료되면 함께 끝나고, 죽으면 서버가 다시 띄웁니다. 등재 판정, 질의 변환, 이미지 설명, 검색 색인에 씁니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="로컬 LLM" data-desc="Ollama로 로컬 LLM과 비전 모델을 실행합니다. 등재 판정, 질의 변환, 이미지 설명, 질문 등 각 단계에 설정한 모델을 씁니다.">
             <rect x="832" y="298" width="152" height="48" rx="10"/>
-            <text x="908" y="318" text-anchor="middle">로컬 모델</text>
-            <text class="svg-sub" x="908" y="336" text-anchor="middle">Ollama · KURE-v3</text>
+            <text x="908" y="318" text-anchor="middle">로컬 LLM</text>
+            <text class="svg-sub" x="908" y="336" text-anchor="middle">Ollama</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="사내 endpoint" data-desc="회사 메일을 보내도 되는 사내 LLM endpoint입니다. 요약, 위키 갱신, 초안 작성, 엔티티 추출처럼 무거운 단계를 주로 맡습니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="사내 endpoint" data-desc="회사 메일을 보낼 수 있는 사내 LLM 연결입니다. 이 연결로 설정한 단계의 요청을 처리합니다.">
             <rect x="832" y="358" width="152" height="40" rx="10"/>
             <text x="908" y="383" text-anchor="middle">사내 endpoint</text>
           </g>
@@ -211,7 +224,7 @@
       <p>메일 저장소의 데이터는 믿을 수 있는 정도에 따라 네 계층으로 나뉩니다. 아래 계층일수록 원본에 가깝고, 위 계층은 아래 계층으로부터 다시 만들 수 있습니다.</p>
       <div class="layer-board">
         <ol class="layer-stack">
-          <li class="layer-item layer-wiki"><strong>위키층</strong><span>스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지</span><em>LLM이 여러 메일을 종합 · 재구축 가능</em></li>
+          <li class="layer-item layer-wiki"><strong>위키층 (계획)</strong><span>스레드 페이지(요약·관계도), 토픽 다이제스트, 인물·메모리 페이지</span><em>LLM이 여러 메일을 종합 · 재구축 가능</em></li>
           <li class="layer-item layer-ai"><strong>AI층</strong><span>등재 판정, 분류, 추출 결과, 임베딩 벡터, 이미지·첨부 설명과 본문과의 관계, 메일 요약·메일 해석 문서, 스레드 카드(P3 구현)</span><em>LLM이 메일·스레드·첨부 단위로 생성 · 항목별 재생성 가능</em></li>
           <li class="layer-item layer-norm"><strong>정규화층</strong><span>스레드, 새 본문과 인용 블록, 서명, 메일 Markdown, 첨부 텍스트 문서</span><em>규칙으로 계산 · 규칙 재실행으로 재생성</em></li>
           <li class="layer-item layer-raw"><strong>원본층</strong><span>메일함에서 가져온 그대로(MAPI 속성, 원본 본문, 첨부 파일)</span><em>다시 만들 수 없음 · 앱이 절대 수정하지 않음</em></li>
@@ -225,23 +238,23 @@
       <h3 class="group-title">공용 핵심</h3>
       <div class="module-grid">
         <article class="module-card core"><header><strong>메일 저장소</strong><span class="badge badge-done">P0 구현</span></header><p>메일과 색인·작업 상태는 <code>mail.db</code>, 질문 대화·출처·도구 결과·문맥 내역은 <code>chat.db</code>, 평가 결과와 검색 평가 문항은 <code>eval.db</code>에 보관합니다. 원본 메일과 첨부는 별도 폴더에 둡니다.</p></article>
-        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-done">단계 설정 구현</span></header><p>설정의 LLM 단계 탭에서 연결과 모델 목록을 관리합니다. 질문 에이전트의 일곱 단계 설정과 프롬프트는 에이전트 탭에서 관리합니다. 해석 단계는 사내·외부 API에서도 처음엔 생각 없이 빠르게 묻고, 형식이 틀린 답만 생각을 켜 다시 묻습니다. 저장 전 연결 시험, 연결별 분당 요청 수 한도와 대기, 로컬 API 키 표시, 프롬프트 복원·이력·내용 해시별 결과 기록을 지원하며 마법사와 연결 화면을 공유합니다. 마법사 3단계에서 사내·외부 연결을 시험·저장하고 질문 단계 모델(질문 탭 에이전트 일곱 단계)을 한 번에 고를 수 있습니다. 연결이 주는 모델이 5개보다 많으면 시험할 모델을 골라 시험합니다. 모델 하나는 30초를 넘기지 않고, 시험 중지는 진행 중인 요청을 바로 끊습니다. 설정은 별도 폴더의 YAML·Markdown에 남아 메일 데이터를 지워도 유지됩니다. 편집기로 고친 프롬프트는 다음 호출부터 반영되며 화면에 파일 위치를 보입니다. 잘못된 파일은 마지막 정상값으로 읽고 오류 배지에서 파일·줄·이유를 확인합니다. API 접근 제한은 실행 환경의 네트워크 정책이 담당합니다. Codex CLI·Claude Code CLI 연결은 응답 모양을 JSON 스키마로 정하는 구조화 출력으로 도구 호출을 받아 질문 탭의 어느 단계에도 쓸 수 있습니다(P3 개선).</p></article>
+        <article class="module-card core"><header><strong>LLM 게이트웨이</strong><span class="badge badge-done">단계 설정 구현</span></header><p>설정의 LLM 단계 탭에서 연결과 모델 목록을 관리합니다. 질문 에이전트의 여덟 단계 설정과 프롬프트는 에이전트 탭에서 관리합니다. 해석 단계는 사내·외부 API에서도 처음엔 생각 없이 빠르게 묻고, 형식이 틀린 답만 생각을 켜 다시 묻습니다. 저장 전 연결 시험, 연결별 분당 요청 수 한도와 대기, 로컬 API 키 표시, 프롬프트 복원·이력·내용 해시별 결과 기록을 지원하며 마법사와 연결 화면을 공유합니다. 마법사 3단계에서 사내·외부 연결을 시험·저장하고 질문 단계 모델(질문 탭 에이전트 여덟 단계)을 한 번에 고를 수 있습니다. 연결이 주는 모델이 5개보다 많으면 시험할 모델을 골라 시험합니다. 모델 하나는 30초를 넘기지 않고, 시험 중지는 진행 중인 요청을 바로 끊습니다. 설정은 별도 폴더의 YAML·Markdown에 남아 메일 데이터를 지워도 유지됩니다. 편집기로 고친 프롬프트는 다음 호출부터 반영되며 화면에 파일 위치를 보입니다. 잘못된 파일은 마지막 정상값으로 읽고 오류 배지에서 파일·줄·이유를 확인합니다. API 접근 제한은 실행 환경의 네트워크 정책이 담당합니다. Codex CLI·Claude Code CLI 연결은 응답 모양을 JSON 스키마로 정하는 구조화 출력으로 도구 호출을 받아 질문 탭의 어느 단계에도 쓸 수 있습니다(P3 개선).</p></article>
         <article class="module-card core"><header><strong>스케줄러·이벤트</strong><span class="badge badge-done">P0 구현</span></header><p>1시간·02:00 작업 실행, 미완료 빌드가 있으면 1시간 수집을 건너뛰고 그 횟수와 사유를 알립니다. GPU 여유가 부족하면 중단 요청을 확인하며 기다리고 한도 뒤 일시정지합니다. 메일·파일 한 건 단위 진행 위치 저장(이어하기), 사용 중 자동 일시중지와 GPU 반환·10분 유휴 재개(수동 중지는 유지, 사용자가 직접 시작한 적재는 바로 실행), 이번 실행 취소(처리 결과 보존·다음 정기 실행이 잔여 처리·오류와 1시간 수집 차단에서 제외), 모듈 간 이벤트 전달(같은 트랜잭션에 기록)을 맡습니다. Outlook 실행 재시도 대기 중에도 멈춤 요청에 반응합니다. 적재 중에도 재개·1시간 실행·설정 저장 요청은 바로 처리하고, 모델 호출은 쓰기 잠금 밖에서 한 건씩 저장해 일시정지·취소가 최대 5초 안에 멈춥니다.</p></article>
       </div>
       <h3 class="group-title">기능 모듈</h3>
       <div class="module-grid">
-        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> Outlook COM 증분 읽기, PST 파일<br><b>출력</b> 원본층·정규화층, "메일 수집됨" 이벤트<br><b>복원 기준</b> 보낸 사람·시각이 있으면 복원(받는 사람은 조건 아님). 받는 사람·참조는 있으면 저장, 다시 정규화한 뒤 고아 복원 메일 정리<br><b>인용 분리</b> 인용 조각과 HTML 새 본문도 글자 규칙으로 다시 나눠 인용의 인용을 꺼냄. 한·영 Outlook, 국내 그룹웨어, Gmail, Apple, Thunderbird, Lotus Notes, 중국어·일본어 머리글과 날짜를 읽음. 코드 페이지가 어긋나 이름이 깨진 머리글은 주소·날짜 모양으로 복구. v1.2 파일럿에서 복원해야 할 49통을 모두 복원(3통은 머리글에 시간대가 없어 시각 어긋남)<br><b>파싱 실패 탭</b> 누락별 건수·거르기·50개씩 조회. 복원된 메일과 보기 전환, 저장 제목·머리글 제목 줄·원본 재해석 제목 비교. 인용을 담은 원래 메일과 Outlook 위치 표시. 원문은 요청 때 다시 읽고 HTML은 글자 그대로 표시. 목록 전체나 메일 하나를 저장된 원본에서 바로 다시 파싱(빌드 큐에서 진행 표시, 결과: 복원 또는 연결·여전히 실패·오류). 등재 판정·검색 색인은 다음 빌드에서 이어짐. 실패 지점 앞 500자·뒤 1000자 원문과 원본 HTML 전체를 글자 파일로 내려받기<br><b>복원 제목</b> 괄호·이어지는 줄 보존, 짧으면 부모 제목 대체. 진단 CLI와 재정규화 없는 제목 보정 명령 제공<br><b>저장 속성 보정</b> <code>mailmgr repair redecode --dry-run</code>으로 미리 본 뒤 서버를 끄고 적용하면 저장된 원본에서 제목·이름·첨부 이름 등을 다시 읽습니다. 옛 형식(ANSI) PST로 옮겨져 제목 뒤에 남은 찌꺼기와 UTF-16 내용도 바로잡습니다.</p></article>
+        <article class="module-card"><header><strong>수집·정규화</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> Outlook COM, PST 파일<br><b>출력</b> 원본층·정규화층, 수집·정규화 사건<br><b>인용 원본 찾기</b> 머리글에 주소가 있으면 주소 색인을 쓰고, 이름만 있으면 이름으로 찾습니다. 머리글로 찾지 못하면 같은 대화의 본문을 비교합니다. 원본을 끝내 찾지 못했을 때 보낸 사람과 시각을 읽은 인용에서 이전 메일을 복원합니다.<br><b>인용 분리</b> 정규화 판 13은 머리글의 <code>&amp;nbsp;</code>와 HTML 소스의 줄바꿈을 공백으로 읽습니다. HTML에서 인용 표시나 메일 머리글이 없는 <code>&gt;</code> 줄 묶음은 본문으로 보존합니다. 예전 판의 메일은 빌드에서 다시 정규화합니다.<br><b>파싱 실패 탭</b> 누락 항목으로 거르고 원래 메일의 Outlook 위치를 확인합니다. 상세에서 실패 지점의 발췌와 원본 HTML을 글자 파일로 받을 수 있습니다. 저장된 원본 다시 파싱은 <a href="#quote-flow">파싱 실패 탭의 동작 흐름</a>을 참고하세요.<br><b>저장 속성 보정</b> <code>mailmgr repair redecode --dry-run</code>으로 변경값을 미리 봅니다. 서버를 끄고 적용하면 저장된 원본에서 제목·이름·첨부 이름 등을 다시 읽습니다.</p></article>
         <article class="module-card"><header><strong>선별</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> "메일 정규화됨", 판단 응답, 사용자 등재 규칙<br><b>처리</b> 조건 AND·예외 OR, 켜진 첫 규칙에서 멈춤. 직접 지정·판단 응답 우선<br><b>출력</b> 등재 상태, 판단 요청, 상태가 바뀐 메일의 "메일 등재됨" 이벤트</p></article>
         <article class="module-card"><header><strong>첨부 처리</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> 등재된 메일의 첨부·이미지<br><b>출력</b> 첨부 텍스트, 이미지 크기·장식 여부</p></article>
         <article class="module-card"><header><strong>메일 해석</strong><span class="badge badge-done">P0 구현</span></header><p><b>입력</b> 첨부 텍스트, 내용 이미지, 새 본문<br><b>출력</b> 이미지·첨부 설명, 본문과의 관계, 메일 100자 요약, 메일 해석 문서<br>이미지 속 글자와 표를 옮기고 그래프의 축·범례·값, 사진과 도면에서 보이는 대상·위치·부품 표기 등을 기록합니다. 해석을 보존하고 별도 단계로 100자 이내 한 줄 요약을 만들어 뷰어 카드·검색에 반영합니다.<br><b>기존 이미지 갱신</b> <code>mailmgr repair reinterpret-images</code>는 현재 프롬프트로 다시 해석하고, 성공한 이미지의 요약과 연결된 메일의 해석 문서·검색 색인을 다시 만듭니다.</p></article>
-        <article class="module-card"><header><strong>검색</strong><span class="badge badge-done">P0 색인 · P1 검색 구현</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말) KURE-v3 벡터, 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만<br><b>P3 색인</b> 스레드 계층 색인은 카드 제목·요약·메일별 한 줄을 메일 조각과 따로 저장. 복원 메일은 원래 보낸 사람·날짜 또는 이를 실은 실제 메일의 조건으로 검색. 복원하지 못한 인용은 실제 메일의 조각으로 색인</p></article>
+        <article class="module-card"><header><strong>검색</strong><span class="badge badge-done">P0 색인 · P1 검색 구현</span></header><p><b>입력</b> 질문, 기간·인물 필터<br><b>출력</b> 스레드별로 접힌 메일 목록, 검색 포트<br><b>P0 색인</b> 본문 청크(제목·요약·관계 머리말)의 로컬 임베딩(기본 KURE-v3), 첨부·이미지 벡터(해시 단위, 첨부는 앞 2,000토큰), Kiwi 키워드 색인(첨부는 단어 100개, 3글자 이상 복합명사는 2글자 조각도). 색인에는 글 원문 없이 위치만<br><b>P3 색인</b> 스레드 계층 색인은 카드 제목·요약·메일별 한 줄을 메일 조각과 따로 저장. 복원 메일은 원래 보낸 사람·날짜 또는 이를 실은 실제 메일의 조건으로 검색. 복원하지 못한 인용은 실제 메일의 조각으로 색인</p></article>
         <article class="module-card"><header><strong>메일 뷰어</strong><span class="badge badge-done">P1 구현</span></header><p><b>입력</b> 메일 원본(HTML·RTF, 삽입 이미지, 첨부)<br><b>출력</b> 메일함 목록과 2단 읽기 창, Outlook과 같은 화면, 출처 위치 강조<br><b>메일함</b> 스레드/메일 보기, 폴더·기간·사람·내 수신·상태·첨부 필터, 50줄 무한 스크롤. 요약 대체와 색인 전·해석 대기 표시, 첨부·인용 복원 표시. 합성 5만 통 성능 기준 충족<br><b>이미지</b> https 기본 표시, 설정에서 외부 이미지 차단(클릭 해제), http 항상 차단. 복원 메일 이미지는 인용을 담은 부모 메일에서 읽음<br><b>복원 메일 출처</b> 인용을 담은 메일을 Outlook 위치(원천/폴더)와 함께 보이고 눌러서 엶<br><b>스레드 카드 탭</b> 질문 탭과 같은 왼쪽 사이드바와 하단 테마 버튼. 보드, 한 줄 목록, 제목 연결 그래프, 가로폭을 채운 중요도 격자와 날짜별 게시물형 피드. 모든 보기가 검색·상태 필터와 상세 선택을 공유. 상세의 근거 문장을 누르면 그 메일을 열어 강조</p></article>
-        <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-done">P2 구현</span></header><p><b>입력</b> 질문, 이전 대화의 메시지와 도구 결과(이어 묻기)<br><b>출력</b> 출처 번호가 달린 Markdown 답변, 근거가 없으면 "모름"과 찾아본 조건<br><b>구조</b> 메인 ReAct 에이전트가 도구를 고르고, 서브 에이전트와 답 점검이 원문을 다룸(ADR-0013). 읽기·탐색은 찾은 근거와 탐색 메모를 메인에 전달<br><b>도구</b> 근거 찾기, 읽기·탐색, 메일 수·목록, 사람 찾기, 스레드 상태, 가상 셸, 첨부 찾기, 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 스킬 읽기, 답 제출<br><b>스킬</b> 메인 시스템 프롬프트 끝의 스킬 목록에서 질문에 맞는 설명을 보고 <code>read_skill</code>로 절차를 읽음. 기본 스킬은 기간 정리(<code>period_digest</code>)<br><b>직접 탐색</b> <code>explore</code>가 읽기 전용 가상 폴더에서 메일·스레드·첨부를 읽음. 이미지와 첨부 찾기 도구를 메인과 공유<br><b>P3 스레드 상태</b> <code>thread_status</code>가 카드 요약·메일별 역할·한 줄(안내용), 원문과 다시 대조한 항목 근거 문장, 내용이 비슷한 스레드 2개를 표시. 카드의 진행 상태는 숨김. P3 개선부터 <code>view</code>로 개요·메일 줄·항목 보기를 나눔<br><b>근거 장부</b> 대화에서 모델에게 준 근거에 이어지는 번호를 붙이고 그 번호로 인용. 근거 문장은 원문 글자와 비교, 요약은 안내용<br><b>강제 규칙</b> 기본 근거 방식의 다시 검색은 호출마다 방법별 1회(별도의 턴 횟수 한도 없음), 기본 메인 20회·300초, 출처 없는 문장·끝나지 않은 하위 질문·빠진 답변 항목은 각각 한 번 되돌림, 근거 확인 생략 불가. P3 개선: 같은 조건 도구 재호출은 실행하지 않음, 근거를 찾지 않고 낸 답은 코드가 질문 글로 근거를 찾아 함께 되돌림(과정에 "자동" 표시)<br><b>질문 분류</b> 메인과 동시에 <code>qa_route</code>가 질문만 보고 메일·도우미 자체·일반 지식(회사에 따라 답이 달라지면 메일)으로 나눔. 도우미 자체·일반 지식 질문의 근거 번호 없는 답은 되돌림·자동 검색·답 점검·근거 확인 없이 바로 받고, 일반 지식이면 안내를 붙임. 근거 번호를 인용한 글 응답도 제출로 받음(2026-12-02, 도구 질문 64초 → 13초)<br><b>평가</b> 샘플 이미지 제외 90문항 판정 정확 43% → 약 60%, 출처 정확도 약 70%, 필수 검사 0건, 문항당 약 21초(로컬 gemma4:e4b)<br><b>요약·정리 문항</b> 항상 외부에서 요점 단위로 채점. 전체 요점 75% 이상, 필수 요점 50% 이상, 틀린 요점 0개면 합격<br><b>P3 개선 평가</b> 샘플 v1.1.0 검증 세트 사실 155문항 판정 정확 80.7 → 86.7(로컬 3회), 같은 코드에 기준 모델이면 120. 요약·정리 문항은 그대로<br><b>근거 찾기</b> 검색어, 메일이 오간 기간, 보낸 사람·받는 사람/참조·To로 대상을 좁힘. 첨부 내용은 기본으로 끄고 조건을 풀 때 켬. 후보 메일마다 조각 최대 3개를 원천 번호가 붙은 한 줄씩 채점 모델에 보이고, 원천 번호로 인용받아 원문과 대조(원천당 5개·응답당 40개). 거부되면 이유를 알려 한 번 다시 보고받음. 벤치마크 근거 충분 74.7 → 84.8%<br><b>탐색 벤치마크</b> <code>mailmgr qa bench-explore</code>와 근거 찾기만 재는 <code>mailmgr qa bench-semantic-search</code>로 모은 근거의 충분함을 측정하고, <code>--rejudge</code>로 저장한 입력을 다시 채점. 답변 평가와 두 벤치마크에서 <code>--endpoints</code>로 원격 칸 여러 개(연결당 최대 16, NVIDIA 키는 로컬 프록시 연결 하나로 묶음)를 쓰면 해당 연결의 채점도 분산할 수 있음. 평가 막바지에는 느린 연결에 새 문항을 배정하지 않음<br><b>압축 벤치마크</b> <code>mailmgr qa bench-compact</code>로 여러 턴 질문의 답과 요약에 남은 사실, 압축 토큰·시간을 비교<br><b>문항별 추적</b> <code>mailmgr qa track</code>이 끝난 평가 보고서를 다시 채점 없이 문항별로 묶어, 늘 맞음·늘 틀림·흔들림과 기준 대비 얻은·잃은 문항(기준에서도 흔들렸는지 표시)을 보임</p></article>
+        <article class="module-card"><header><strong>질의응답 에이전트</strong><span class="badge badge-done">P2 구현</span></header><p><b>입력</b> 질문, 이전 대화의 메시지와 도구 결과(이어 묻기)<br><b>출력</b> 메일 질문에는 출처 달린 답변 또는 "모름"과 찾아본 조건. 도우미 자체와 일반 지식 질문에는 근거 없이 답할 수 있음<br><b>구조</b> 메인 ReAct 에이전트가 도구를 고르고, 서브 에이전트와 답 점검이 원문을 다룸(ADR-0013). 읽기·탐색은 찾은 근거와 탐색 메모를 메인에 전달<br><b>도구</b> 근거 찾기, 읽기·탐색, 메일 수·목록, 사람 찾기, 스레드 상태, 가상 셸, 첨부 찾기, 이미지에 묻기, 미회신, 하위 질문 목록, 계산, 스킬 읽기, 답 제출<br><b>스킬</b> 메인 시스템 프롬프트 끝의 스킬 목록에서 질문에 맞는 설명을 보고 <code>read_skill</code>로 절차를 읽음. 기본 스킬은 기간 정리(<code>period_digest</code>)<br><b>직접 탐색</b> <code>explore</code>가 읽기 전용 가상 폴더에서 메일·스레드·첨부를 읽음. 이미지와 첨부 찾기 도구를 메인과 공유<br><b>P3 스레드 상태</b> <code>thread_status</code>가 카드 요약·메일별 역할·한 줄(안내용), 원문과 다시 대조한 항목 근거 문장, 내용이 비슷한 스레드 2개를 표시. 카드의 진행 상태는 숨김. P3 개선부터 <code>view</code>로 개요·메일 줄·항목 보기를 나눔<br><b>근거 장부</b> 대화에서 모델에게 준 근거에 이어지는 번호를 붙이고 그 번호로 인용. 근거 문장은 원문 글자와 비교, 요약은 안내용<br><b>강제 규칙</b> 기본 근거 방식의 다시 검색은 호출마다 방법별 1회(별도의 턴 횟수 한도 없음), 기본 메인 20회·300초, 출처 없는 문장·끝나지 않은 하위 질문·빠진 답변 항목은 각각 한 번 되돌림, 메일 근거가 있는 답은 근거 확인. P3 개선: 같은 조건 도구 재호출은 실행하지 않음, 근거를 찾지 않고 낸 답은 코드가 질문 글로 근거를 찾아 함께 되돌림(과정에 "자동" 표시)<br><b>질문 분류</b> 메인과 동시에 <code>qa_route</code>가 새 질문과 앞 질문을 보고 메일·도우미 자체·일반 지식으로 나눔. 분류 실패는 메일로 처리. 도우미 자체·일반 지식 질문의 근거 번호 없는 답은 되돌림·자동 검색·답 점검·근거 확인 없이 바로 받고, 일반 지식이면 안내를 붙임. 근거 번호를 인용한 글 응답도 제출로 받음<br><b>평가</b> 샘플 이미지 제외 90문항 판정 정확 43% → 약 60%, 출처 정확도 약 70%, 필수 검사 0건, 문항당 약 21초(로컬 gemma4:e4b)<br><b>요약·정리 문항</b> 항상 외부에서 요점 단위로 채점. 전체 요점 75% 이상, 필수 요점 50% 이상, 틀린 요점 0개면 합격<br><b>P3 개선 평가</b> 샘플 v1.1.0 검증 세트 사실 155문항 판정 정확 80.7 → 86.7(로컬 3회), 같은 코드에 기준 모델이면 120. 요약·정리 문항은 그대로<br><b>근거 찾기</b> 검색어, 메일이 오간 기간, 보낸 사람·받는 사람/참조·To로 대상을 좁힘. 첨부 내용은 기본으로 끄고 조건을 풀 때 켬. 후보 메일마다 조각 최대 3개를 원천 번호가 붙은 한 줄씩 채점 모델에 보이고, 원천 번호로 인용받아 원문과 대조(원천당 5개·응답당 40개). 거부되면 이유를 알려 한 번 다시 보고받음. 벤치마크 근거 충분 74.7 → 84.8%<br><b>탐색 벤치마크</b> <code>mailmgr qa bench-explore</code>와 근거 찾기만 재는 <code>mailmgr qa bench-semantic-search</code>로 모은 근거의 충분함을 측정하고, <code>--rejudge</code>로 저장한 입력을 다시 채점. 답변 평가와 두 벤치마크에서 <code>--endpoints</code>로 원격 칸 여러 개(연결당 최대 16, NVIDIA 키는 로컬 프록시 연결 하나로 묶음)를 쓰면 해당 연결의 채점도 분산할 수 있음. 평가 막바지에는 느린 연결에 새 문항을 배정하지 않음<br><b>압축 벤치마크</b> <code>mailmgr qa bench-compact</code>로 여러 턴 질문의 답과 요약에 남은 사실, 압축 토큰·시간을 비교<br><b>문항별 추적</b> <code>mailmgr qa track</code>이 끝난 평가 보고서를 다시 채점 없이 문항별로 묶어, 늘 맞음·늘 틀림·흔들림과 기준 대비 얻은·잃은 문항(기준에서도 흔들렸는지 표시)을 보임</p></article>
         <article class="module-card"><header><strong>사용자 프로필</strong><span class="badge badge-done">P2 구현</span></header><p><b>입력</b> 이름, 내 주소, 주요 업무 한 문장(최대 200자, 설정 → 일반의 프로필 카드)<br><b>출력</b> 자동 감지 주소와 합친 "나" 정의 → 메일함 "내 수신", 미회신 판정, 에이전트 첫 메시지(주소록의 내 소속과 주요 업무 포함)</p></article>
         <article class="module-card"><header><strong>적재 단계 구조화</strong><span class="badge badge-done">P3 첫 묶음 구현</span></header><p><b>입력</b> 등재 메일이 있는 스레드와 새 본문, 첨부 이름·텍스트·설명, 원본 메일함에 없는 인용<br><b>출력</b> 문서 계보(규칙, 정규화층), 스레드 카드(요약·진행 상태·메일별 역할과 한 줄·근거를 확인한 항목, AI층), 스레드 계층 색인과 인용 조각 색인<br><b>질문 탭</b> 스레드 상태 도구는 카드의 일부 내용을 표시하며 진행 상태는 숨김<br><b>카드 상세</b>(P3 개선) 별도 단계 <code>thread_card_detail</code>이 문제·배경, 경과, 지금 상태와 남은 일을 600자 이내로 씀. 스레드 카드 탭에만 표시. <a href="#p3">P3 적재 단계 구조화</a>에서 단계별 결과 확인</p></article>
         <article class="module-card"><header><strong>지식·위키</strong><span class="badge badge-planned">P3 · P4</span></header><p><b>입력</b> 스레드 카드, AI층 결과, 사용자 입력<br><b>출력</b> 스레드 페이지, 토픽 다이제스트, 인물·관계, 장기 메모리</p></article>
         <article class="module-card"><header><strong>업무 보조</strong><span class="badge badge-planned">P3</span></header><p><b>입력</b> 등재된 스레드, 위키, 메모리, 페르소나<br><b>출력</b> 회신 필요 목록, 초안함, 할 일, 임시 보관함 초안</p></article>
-        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-done">P0~P3 구현</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축, 설정(일반·LLM 단계·에이전트). 토픽·초안함·할 일은 P3 이후<br><b>질문 탭</b>(2026-11-21 채팅 UI) 상시 사이드바(날짜별 대화·이름 바꾸기·삭제·접기·테마), 가운데 채팅 열과 아래 고정 입력창(Enter 보내기·한글 조합 보호·보내기↔중지·메인 모델 고르기), 실시간 과정 영역(도구 줄·근거 확인 전 초안·되돌림·뺀 문장, 지우지 않음), 출처 번호를 누르면 열리는 출처 패널(목록·뷰어·너비 조절·근거 문장 강조), 라이트 기본(다크·시스템 선택), 끝난 답의 과정은 접힘, 900px 미만 서랍<br><b>디자인 기반</b> Tailwind v4 + shadcn(Radix) + prompt-kit, lucide, Pretendard·JetBrains Mono 내장(외부 요청 없음), 기존 화면은 legacy 층으로 그대로, PWA 설치 정보<br><b>공통 메일 목록</b> Outlook처럼 보낸 사람 / 제목·날짜 / 미리보기 3줄 행을 메일함·검색·판단함·제외함이 함께 씀<br><b>P0</b> 초기 구축 마법사(최신순 물결 적재·첫 200통만 먼저 읽어 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간·지금 단계 남은 시간, 일시정지·재개·실패 재시도·이번 실행 취소(화면 안 확인·취소 대기 안내·취소됨 표시·검색 준비 전 취소하면 다시 시작)), 일정 등록, 가져오기 탭(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
+        <article class="module-card"><header><strong>웹 UI</strong><span class="badge badge-done">P0~P3 구현</span></header><p><b>화면</b> 메일함(구축 뒤 기본), 스레드 카드, 검색, 질문, 판단함, 제외함, 등재 규칙, 파싱 실패, 초기 구축, 설정(일반·LLM 단계·에이전트). 토픽·초안함·할 일은 P3 이후<br><b>질문 탭</b>(2026-11-21 채팅 UI) 상시 사이드바(날짜별 대화·이름 바꾸기·삭제·접기·테마), 가운데 채팅 열과 아래 고정 입력창(Enter 보내기·한글 조합 보호·보내기↔중지·메인 모델 고르기), 실시간 과정 영역(도구 줄·근거 확인 전 초안·되돌림·뺀 문장, 지우지 않음), 출처 번호를 누르면 열리는 출처 패널(목록·뷰어·너비 조절·근거 문장 강조), 라이트 기본(다크·시스템 선택), 끝난 뒤에도 과정이 표시됨, 900px 미만 서랍<br><b>디자인 기반</b> Tailwind v4 + shadcn(Radix) + prompt-kit, lucide, Pretendard·JetBrains Mono 내장(외부 요청 없음), 기존 화면은 legacy 층으로 그대로, PWA 설치 정보<br><b>공통 메일 목록</b> Outlook처럼 보낸 사람 / 제목·날짜 / 미리보기 3줄 행을 메일함·검색·판단함·제외함이 함께 씀<br><b>P0</b> 초기 구축 마법사(최신순 물결 적재·첫 200통만 먼저 읽어 바로 사용(1시간 수집 50통, 나머지 200통), 처리·전체·남은 수와 배치·메일 기간·지금 단계 남은 시간, 일시정지·재개·실패 재시도·이번 실행 취소(화면 안 확인·취소 대기 안내·취소됨 표시·검색 준비 전 취소하면 다시 시작)), 일정 등록, 가져오기 탭(PST 추가·등록 해제·지금 동기화·정기 작업 상태), 판단함·제외함(규칙 이름 표시), 등재 규칙(#rules: 조건·예외·켜기·순서·화면 안 삭제 확인·저장 전 미리보기), 기존 메일 적용(LLM 필요 예상 수·최신순 재판정 → Markdown → 색인), 색인 다시 만들기</p></article>
       </div>
     </section>
 
@@ -253,7 +266,7 @@
           <ol class="steps">
             <li>환경 점검(GPU, 기존 Outlook, Ollama, 디스크)</li>
             <li>임베딩 모델 선택(기본 KURE-v3, 첫 색인 뒤 모델 변경은 벡터·키워드 색인 재구축을 통해 가능)</li>
-            <li>LLM 연결 시험과 질문 에이전트 일곱 단계 모델 선택</li>
+            <li>LLM 연결 시험과 질문 에이전트 여덟 단계 모델 선택</li>
             <li>가져올 PST와 감시할 Outlook 폴더 선택, "확인"으로 날짜별 메일 수를 본 뒤 가져오기 시작일 선택(달력·최근 6개월/1년/3년/전체, 가져올 메일 수·예상 시간 표시)</li>
             <li>메일 날짜만 훑어 최신 200통만 먼저 가져온 뒤 정규화부터 검색 색인까지 처리. 첫 물결 뒤 마법사를 마치면 검색 가능(진행 줄에 지금 단계·남은 시간). 복원 메일 등 남은 메일을 이미 고른 메일과 합해 200통 이내면 같은 빌드에서 처리하고, 이어서 나머지 원본을 가져옴</li>
             <li>작업 스케줄러에 1시간·02:00 작업과 아침 알림 등록</li>
@@ -270,10 +283,10 @@
           <h3>매일 02:00 <small>무거운 작업</small></h3>
           <ol class="steps">
             <li>Outlook이 꺼져 있으면 대기 중인 PST부터 읽기</li>
-            <li>필요하면 Outlook을 창 없이 자동 실행해 감시 폴더 전체 목록 비교, 새 원본과 변경된 원본을 가져오고 이동·삭제를 반영</li>
+            <li>필요하면 Outlook을 창 없이 실행해 감시 폴더 전체 목록 비교. 새 원본과 바뀐 원본을 가져오고 이동·삭제를 반영. 동기화에 실패하면 등록된 대체 PST를 시도</li>
             <li>앱이 띄운 Outlook은 동기화가 끝나면 사용자가 창을 열지 않은 경우 닫기</li>
             <li>최신순 200통 물결로 정규화부터 검색 색인까지 처리</li>
-            <li>AI 정리 시간대 안에서(또는 "지금 AI 정리"로 바로) 이미지·첨부 설명 → 스레드 카드 → 메일 요약, 이어서 주소록 서명 정리</li>
+            <li>모든 물결 뒤 AI 정리 시간대 안에서 이미지·첨부 설명 → 스레드 카드 → 메일 요약, 이어서 주소록 서명 정리. 가져오기 탭의 <b>지금 AI 정리</b>로 시간대와 상관없이 시작 가능</li>
             <li>메일 Markdown과 검색 색인에 AI 정리 결과 반영</li>
           </ol>
         </article>
@@ -292,11 +305,26 @@
         <article class="flow-card">
           <h3>질문 탭 <small>P2</small></h3>
           <ol class="steps">
-            <li>질문 → 백그라운드 턴 시작, 이전 메시지·도구 결과·근거 번호 이어 쓰기. 문맥 한계에 닿으면 메인 모델로 요약하고 필요하면 글 방식으로 다시 시도</li>
+            <li>백그라운드에서 새 질문을 시작하며 질문을 분류. 이전 메시지·도구 결과·근거 번호를 이어 쓰고 문맥 한계에 닿으면 압축</li>
             <li>메인이 도구를 고르고 질문에 맞는 스킬의 절차를 읽음. 기본 근거 방식에서 근거를 얻지 못하면 한 호출 안에서 새 검색어 → 조건 풀기 → OKF 탐색 중 가능한 방법마다 한 번 시도. 읽기·탐색은 근거와 탐색 메모를 돌려줌</li>
-            <li><code>submit_answer</code>로 제출(근거 번호를 인용한 글 응답도 받음). 질문 분류가 도우미 자체·일반 지식으로 본 질문의 근거 없는 답은 그대로 받음. 근거를 찾지 않은 답은 질문 글로 찾은 근거와 함께, 출처 없는 문장·끝나지 않은 하위 질문·빠진 답변 항목은 각각 한 번 되돌림. 같은 조건의 도구 재호출은 실행하지 않음</li>
-            <li>근거 확인이 뒷받침 안 되는 문장을 뺌. 빠진 항목이 생기거나 답이 비면 한도 안에서 다시 제출 가능. 조립이 출처·이미지를 붙여 저장</li>
+            <li><code>submit_answer</code>로 제출(근거 번호를 인용한 글 응답도 받음). 질문 분류가 도우미 자체·일반 지식으로 본 질문의 근거 없는 답은 제출 관문을 건너뛰고 확인 모델 호출 없이 받음. 근거를 찾지 않은 답은 질문 글로 찾은 근거와 함께, 출처 없는 문장·끝나지 않은 하위 질문·빠진 답변 항목은 각각 한 번 되돌림. 같은 조건의 도구 재호출은 실행하지 않음</li>
+            <li>메일 근거가 있는 답은 확인 모델이 뒷받침되지 않는 문장을 뺌. 빠진 항목이 생기거나 답이 비면 한도 안에서 다시 제출 가능. 조립이 출처·이미지를 붙여 저장</li>
             <li>화면은 실행 사건을 SSE로 받아 과정과 문맥 사용량을 갱신(막히면 폴링). 입력창 옆 문맥 표시에서 사용량 내역과 수동 압축 열기. 확인된 답은 최종 답변 카드에 표시. 출처를 누르면 출처 패널이 열리고 뷰어가 근거 문장 강조, 조회 조건 출처는 메일함 필터로 열기</li>
+          </ol>
+        </article>
+        <article class="flow-card">
+          <h3>메일함 탭</h3>
+          <ol class="steps">
+            <li>스레드 또는 메일 단위로 보고 폴더·기간·사람·내 수신 등으로 거름</li>
+            <li>목록에서 메일을 열면 원본 뷰어에 표시. 필터와 선택한 메일은 주소에 남음</li>
+          </ol>
+        </article>
+        <article class="flow-card" id="quote-flow">
+          <h3>파싱 실패 탭</h3>
+          <ol class="steps">
+            <li>빠진 머리글 항목으로 거르고, 실패한 인용의 상세에서 원래 메일과 Outlook 위치 확인</li>
+            <li><b>실패 부분 받기</b>로 실패 지점 주변의 원문을 확인. 원본 HTML이 있으면 전체도 받기</li>
+            <li><b>다시 파싱</b>으로 현재 목록의 메일 전체 또는 메일 한 통을 저장된 원본에서 처리. 결과는 파싱 실패 탭, Markdown·검색 갱신은 다음 빌드에 반영</li>
           </ol>
         </article>
         <article class="flow-card">
@@ -334,6 +362,11 @@
           <path class="svg-arrow" d="M40,468 H20 V194 H40"/>
           <path class="svg-arrow" d="M160,496 V524"/>
           <path class="svg-arrow" d="M160,580 V604"/>
+          <!-- 질문 분류와 근거 없는 답의 흐름 -->
+          <path class="svg-arrow dashed" d="M280,104 H340"/>
+          <path class="svg-arrow dashed" d="M430,132 V148 H240 V162"/>
+          <path class="svg-arrow" d="M200,226 V440"/>
+          <text class="svg-arrow-label" x="208" y="370">근거 없는<tspan x="208" dy="13">답 통과</tspan></text>
           <!-- 연결선: 도구 → 서브 에이전트, 근거 장부 -->
           <path class="svg-arrow dashed" d="M520,194 H560"/>
           <path class="svg-arrow dashed" d="M700,420 V468 H520"/>
@@ -357,7 +390,12 @@
             <text x="160" y="100" text-anchor="middle">prepare</text>
             <text class="svg-sub" x="160" y="120" text-anchor="middle">저장 문맥 · 새 질문</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="agent (메인 ReAct, qa_main)" data-desc="메인 호출 전에 최신 입력 토큰과 추가 메시지로 문맥 사용량을 어림합니다. 한계에 닿으면 메인 모델로 요약하고 필요하면 글 방식으로 qa_compact를 부릅니다. 요약과 다시 넣은 스킬은 chat.db에 저장합니다. 도구 호출이 있으면 tools로 가고, submit_answer를 이 노드 안의 제출 관문에서 받아 verify로 보냅니다. 함께 들어온 plan은 먼저 실행해 목록을 갱신합니다. 메인 호출 20회나 실행 300초 한도(설정 → 에이전트에서 바꿈)에 닿으면 finalize로 갑니다. 로컬 모델이 도구 호출을 글로 쓰면 인자 검사를 통과하는 한 개만 호출로 받습니다. 그 밖의 글 응답은 근거 번호를 인용했거나, 질문 분류(qa_route, prepare 때 메인과 동시에 시작)가 도우미 자체·일반 지식 질문으로 본 경우에만 제출로 받고, 아니면 교정 메시지를 돌려줍니다(호출 수에 포함). 교정·되돌림 메시지는 빈 tools를 거쳐 다시 agent로 옵니다. 기본 연결은 로컬 Ollama이고, P3 개선부터 Codex·Claude Code CLI 연결도 이 단계에 둘 수 있습니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="질문 분류 (qa_route)" data-desc="준비 단계에서 새 질문과 바로 앞 질문을 따로 보내 메일, 도우미 자체, 일반 지식 중 하나로 분류합니다. 메인과 동시에 실행하고 분류에 실패하면 메일 질문으로 처리합니다. 도우미 자체·일반 지식 질문의 근거 없는 제출은 제출 관문을 건너뛰고 확인 모델을 부르지 않은 채 답을 조립합니다. 일반 지식 답에는 그 사실을 안내합니다.">
+            <rect x="340" y="76" width="180" height="56" rx="10"/>
+            <text x="430" y="100" text-anchor="middle">질문 분류 · qa_route</text>
+            <text class="svg-sub" x="430" y="120" text-anchor="middle">메일 · 도우미 · 일반 지식</text>
+          </g>
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="agent (메인 ReAct, qa_main)" data-desc="메인 호출 전에 최신 입력 토큰과 추가 메시지로 문맥 사용량을 어림합니다. 한계에 닿으면 메인 모델로 요약하고 필요하면 글 방식으로 qa_compact를 부릅니다. 요약과 다시 넣은 스킬은 chat.db에 저장합니다. 도구 호출이 있으면 tools로 가고, submit_answer를 이 노드 안의 제출 관문에서 받아 verify로 보냅니다. 도우미 자체·일반 지식 질문의 근거 없는 답은 관문을 건너뛰고 verify로 갑니다. 함께 들어온 plan은 먼저 실행해 목록을 갱신합니다. 메인 호출 20회나 실행 300초 한도(설정 → 에이전트에서 바꿈)에 닿으면 finalize로 갑니다. 로컬 모델이 도구 호출을 글로 쓰면 인자 검사를 통과하는 한 개만 호출로 받습니다. 그 밖의 글 응답은 근거 번호를 인용했거나, 질문 분류(qa_route, prepare 때 메인과 동시에 시작)가 도우미 자체·일반 지식 질문으로 본 경우에만 제출로 받고, 아니면 교정 메시지를 돌려줍니다(호출 수에 포함). 교정·되돌림 메시지는 빈 tools를 거쳐 다시 agent로 옵니다. 기본 연결은 로컬 Ollama이고, P3 개선부터 Codex·Claude Code CLI 연결도 이 단계에 둘 수 있습니다.">
             <rect x="40" y="162" width="240" height="64" rx="10"/>
             <text x="160" y="188" text-anchor="middle">agent · 메인 ReAct</text>
             <text class="svg-sub" x="160" y="208" text-anchor="middle">qa_main · 기본 20회 · 300초</text>
@@ -367,17 +405,17 @@
             <text x="115" y="286" text-anchor="middle">finalize</text>
             <text class="svg-sub" x="115" y="306" text-anchor="middle">제출만 받는 호출 1회</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="verify (근거 확인, qa_verify)" data-desc="답변의 사실 단위마다 인용한 근거가 그 내용을 뒷받침하는지 12개씩 묶어 확인하고, 뒷받침되지 않는 단위를 뺍니다. 답이 비거나 묻는 항목이 빠지면 한도 안에서 메인으로 한 번 되돌릴 수 있습니다. 개수 주장은 조회 결과 숫자가 있어야 합니다. 생략할 수 없으며, 근거 확인 호출이 실패하면 턴이 실패합니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="verify (근거 확인, qa_verify)" data-desc="메일 답변의 사실 단위마다 인용한 근거가 그 내용을 뒷받침하는지 12개씩 묶어 확인하고, 뒷받침되지 않는 단위를 뺍니다. 답이 비거나 묻는 항목이 빠지면 한도 안에서 메인으로 한 번 되돌릴 수 있습니다. 개수 주장은 조회 결과 숫자가 있어야 합니다. 메일 근거가 있는 답은 이 확인을 거칩니다. 분류에서 허용된 근거 없는 답은 모델 호출 없이 이 노드를 통과합니다.">
             <rect x="40" y="440" width="240" height="56" rx="10"/>
             <text x="160" y="464" text-anchor="middle">verify · 근거 확인</text>
-            <text class="svg-sub" x="160" y="484" text-anchor="middle">qa_verify · 생략 불가</text>
+            <text class="svg-sub" x="160" y="484" text-anchor="middle">메일 근거 확인 · 또는 그대로 통과</text>
           </g>
           <g class="svg-module svg-core" tabindex="0" role="button" data-title="compose (조립)" data-desc="남은 사실 단위와 근거 장부로 최종 Markdown을 만듭니다. 같은 메일의 근거는 출처 번호 하나로 합치고 #cite-번호-순번 링크를 붙이며, 인용한 메일의 이미지와 안내(키워드만 검색, 일부만 답함, 찾아본 조건)를 더합니다. 결과는 answered·partial·unknown 중 하나입니다.">
             <rect x="40" y="524" width="240" height="56" rx="10"/>
             <text x="160" y="548" text-anchor="middle">compose · 조립</text>
             <text class="svg-sub" x="160" y="568" text-anchor="middle">출처 번호 · 이미지 · 안내</text>
           </g>
-          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="저장 · 화면" data-desc="질문·답변·출처·실행 과정, 대화 메시지와 압축 기록을 chat.db에 저장합니다. 대화마다 질문이나 수동 압축 하나를 실행합니다. 질문용 일곱 단계가 모두 원격이면 서로 다른 대화의 실행을 기본 3개까지 함께 처리하고, 자리가 없으면 대기열에 넣습니다. 화면은 턴별 SSE(막히면 폴링)로 진행 사건을 받습니다. 출처 번호를 누르면 출처 패널이 열리고 뷰어가 근거 문장을 강조합니다. 코드가 대신 실행한 검색은 '자동'으로 표시합니다.">
+          <g class="svg-module svg-ui" tabindex="0" role="button" data-title="저장 · 화면" data-desc="질문·답변·출처·실행 과정, 대화 메시지와 압축 기록을 chat.db에 저장합니다. 대화마다 질문이나 수동 압축 하나를 실행합니다. 질문용 여덟 단계가 모두 원격이면 서로 다른 대화의 실행을 기본 3개까지 함께 처리하고, 자리가 없으면 대기열에 넣습니다. 화면은 턴별 SSE(막히면 폴링)로 진행 사건을 받습니다. 출처 번호를 누르면 출처 패널이 열리고 뷰어가 근거 문장을 강조합니다. 코드가 대신 실행한 검색은 '자동'으로 표시합니다.">
             <rect x="40" y="604" width="240" height="36" rx="18"/>
             <text x="160" y="627" text-anchor="middle">저장 · 화면</text>
           </g>
@@ -389,7 +427,7 @@
             <text class="svg-sub" x="430" y="202" text-anchor="middle">앞 3개 · 설정에 따라 동시 실행</text>
             <text class="svg-sub" x="430" y="218" text-anchor="middle">같은 조건 재호출 → 앞 번호</text>
           </g>
-          <g class="svg-module" tabindex="0" role="button" data-title="① 출처 없는 사실 단위 (모델 호출 없음)" data-desc="답은 submit_answer로 받습니다. 함께 쓸 수 있는 도구는 plan이며, 형식이 틀리면 다시 호출하라고 안내합니다. 질문 분류가 도우미 자체·일반 지식 질문으로 봤고 답에 근거 번호가 없으면 ①~④와 근거 확인을 건너뛰고 그대로 받습니다. 근거 번호가 없는 사실 단위가 있으면 그 문장(5개까지)과 지금까지 받은 근거 번호를 알려 한 번 되돌리고, 다음 제출에서는 번호 없는 단위를 빼고 받습니다.">
+          <g class="svg-module" tabindex="0" role="button" data-title="① 출처 없는 사실 단위 (모델 호출 없음)" data-desc="답은 submit_answer로 받습니다. 함께 쓸 수 있는 도구는 plan이며, 형식이 틀리면 다시 호출하라고 안내합니다. 질문 분류가 도우미 자체·일반 지식 질문으로 봤고 답에 근거 번호가 없으면 ①~④를 건너뛰고 확인 모델을 호출하지 않은 채 그대로 받습니다. 근거 번호가 없는 사실 단위가 있으면 그 문장(5개까지)과 지금까지 받은 근거 번호를 알려 한 번 되돌리고, 다음 제출에서는 번호 없는 단위를 빼고 받습니다.">
             <rect x="332" y="280" width="196" height="40" rx="8"/>
             <text x="344" y="297">① 출처 없는 단위</text>
             <text class="svg-sub" x="344" y="312">문장과 쓸 수 있는 번호를 알림</text>
@@ -404,7 +442,7 @@
             <text x="344" y="389">③ 끝나지 않은 하위 질문</text>
             <text class="svg-sub" x="344" y="404">④ 답 점검 qa_coverage</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="근거 장부 (Ledger)" data-desc="한 턴 동안 모델에게 준 근거(메일 글 passage, 머리글 meta, 조회 조건 query, 이미지 답, 계산)를 1부터 번호로 등록합니다. 근거 문장은 원문과 대조합니다(공백·줄바꿈·말줄임 차이는 허용). 동시에 실행한 서브 에이전트는 임시 장부를 쓰고, 모두 끝나면 호출 순서대로 합쳐 근거 번호를 매깁니다. 같은 조각은 기존 번호를 재사용합니다. 메인은 이 번호로 인용하고 근거 확인과 답변 조립에 장부를 씁니다. 메일 해석 요약은 안내용입니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="근거 장부 (Ledger)" data-desc="대화에서 모델에게 준 근거(메일 글 passage, 머리글 meta, 조회 조건 query, 이미지 답, 계산)를 1부터 번호로 등록합니다. 근거 문장은 원문과 대조합니다(공백·줄바꿈·말줄임 차이는 허용). 동시에 실행한 서브 에이전트는 임시 장부를 쓰고, 모두 끝나면 호출 순서대로 합쳐 근거 번호를 매깁니다. 같은 조각은 기존 번호를 재사용합니다. 메인은 이 번호로 인용하고 근거 확인과 답변 조립에 장부를 씁니다. 메일 해석 요약은 안내용입니다.">
             <rect x="340" y="440" width="180" height="56" rx="10"/>
             <text x="430" y="464" text-anchor="middle">근거 장부</text>
             <text class="svg-sub" x="430" y="484" text-anchor="middle">번호로만 인용</text>
@@ -555,7 +593,7 @@
             <text class="svg-sub" x="44" y="552">list_unreplied · 규칙 후보</text>
             <text class="svg-sub" x="44" y="568">10통씩 판정</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="근거 확인 (qa_verify)" data-desc="제출된 답의 사실 단위마다 인용한 근거가 뒷받침하는지 12개씩 묶어 확인하고, 뒷받침되지 않는 단위를 뺍니다. 생략할 수 없습니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="근거 확인 (qa_verify)" data-desc="메일 답변의 사실 단위마다 인용한 근거가 뒷받침하는지 12개씩 묶어 확인하고, 뒷받침되지 않는 단위를 뺍니다. 허용된 근거 없는 답은 확인 모델 호출 없이 통과합니다.">
             <rect x="268" y="512" width="228" height="66" rx="10"/>
             <text x="282" y="534">근거 확인 qa_verify</text>
             <text class="svg-sub" x="282" y="552">답 제출 뒤 자동</text>
@@ -587,18 +625,18 @@
         <thead><tr><th>기능 / 모듈</th><th>상태</th><th>설명</th></tr></thead>
         <tbody>
           <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획, PoC 결과, P0 설계 문서)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
-          <tr><td>서버 안정성과 검색 첫 결과</td><td><span class="badge badge-done">구현</span></td><td>요청 스레드·한 항목 커밋·사용 중 자동 중지·두 단계 검색·로컬 예열·Office 재시도. 회사 PC 실측 남음</td></tr>
+          <tr><td>서버 안정성과 검색 첫 결과</td><td><span class="badge badge-done">구현</span></td><td>요청 스레드·한 항목 커밋·사용 중 자동 중지·두 단계 검색·로컬 예열·Office 재시도·정규화 시간 요약. 회사 PC 실측 남음</td></tr>
           <tr><td>상태 표시와 검색 화면</td><td><span class="badge badge-done">구현</span></td><td>5초 헬스 배지·설정 파일 오류 위치·지금 재개·설정 이동, 서명 정리를 포함해 물결을 합친 9단계 표(이번/누적 처리 수·종료 뒤 대기)와 최근 오류 20줄, 검색 중지·자동 취소·재요청 없는 정렬 5종</td></tr>
           <tr><td>프로젝트 골격(패키지 구조, 로컬 웹 서버, 화면 셸, 검사 도구)</td><td><span class="badge badge-done">완료</span></td><td>P0 2단계</td></tr>
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트, 임베딩)</td><td><span class="badge badge-done">구현</span></td><td>P0 3단계 저장소·게이트웨이·이벤트, 7단계 임베딩·GPU 임대, 9단계 작업 스케줄러 정기 실행. LLM 단계 설정·연결별 RPM·Gemini API·설정 폴더 분리·모델 프로세스 분리. 회사 PC 하룻밤 실행 확인 남음</td></tr>
-          <tr><td>수집·정규화</td><td><span class="badge badge-done">구현</span></td><td>P0 4단계, 9단계 정기 실행 연결, 10단계 범주·오프라인 기간 밖 구분과 5만 통 성능 확인, 최신순 물결 적재, 인용 복원 기준·파싱 실패 탭(다시 파싱 포함). 회사 PC 실제 PST·Outlook 확인 남음</td></tr>
+          <tr><td>수집·정규화</td><td><span class="badge badge-done">구현</span></td><td>P0 4단계, 9단계 정기 실행 연결, 10단계 범주·오프라인 기간 밖 구분과 5만 통 성능 확인, 최신순 물결 적재, 인용 복원·파싱 실패 상세 내려받기와 저장된 원본 다시 파싱. 회사 PC 실제 PST·Outlook 확인 남음</td></tr>
           <tr><td>선별(등재 판정·판단 요청)</td><td><span class="badge badge-done">구현</span></td><td>P0 5단계, 9단계 아침 알림, 사용자 등재 규칙·기존 메일 적용, 판정 속도 개선. 판단 응답의 장기 메모리 반영은 P4</td></tr>
           <tr><td>첨부 처리</td><td><span class="badge badge-done">구현</span></td><td>P0 6단계, Office 보안 문서 추출(COM 격리·자동 재시도). 사내 DRM 문서는 회사 PC 확인 남음</td></tr>
           <tr><td>메일 해석(계층별 메일 문서)</td><td><span class="badge badge-done">구현</span></td><td>P0 6.5단계, 9단계 야간 빌드 연결, 10단계 해석 시간대(기본 02:00~07:00)·최근 메일 우선, 이미지 100자 요약, 사내·외부 API 해석은 여러 항목 동시 처리(기본 16)</td></tr>
           <tr><td>검색 색인(벡터·키워드)</td><td><span class="badge badge-done">구현</span></td><td>P0 7단계(샘플 302통 21.6초, 합성 5만 통의 바뀐 것 없는 1시간 빌드 28초), 첨부 이름 색인</td></tr>
           <tr><td>웹 UI(초기 구축 마법사부터)</td><td><span class="badge badge-done">구현</span></td><td>P0 8·9단계 초기 구축 마법사(일정 등록 포함, 화면 아래에 붙은 "다음으로 가려면" 조건 띠, 필수 Ollama 먼저·선택 연결 접기, "일정 없이 마치기" 안내)·가져오기 탭·색인 다시 만들기·가져온 메일 초기화(새 데이터 폴더로 바꾸고 옛 폴더 보존, 직접 고친 결정·즐겨찾기·질문 출처를 Message-ID로 다시 이음), 헬스 배지(누르면 가져오기 탭의 진행 표)·가져오기 진행 표(일부 완료·AI 정리 시간대 대기 표시, 지금 AI 정리)·이번 실행 취소, 설정 일반(가져오기 시작일·정기 작업 포함, 시작일을 늦추면 이전 메일은 지우지 않고 검색·질문·메일함에서 숨기고 뷰어에 "기간 밖" 표시, 앞당기면 바로 가져오기)과 접힌 고급(외부 API 동시 처리 수: AI 정리·등재 판정), 판단함·제외함·등재 규칙·파싱 실패·설정 탭, 메일함·스레드 카드·검색·질문 탭. 토픽·초안함·할 일 화면은 P3 이후</td></tr>
           <tr><td>검색(질의 변환·하이브리드 검색·리랭커), 메일 뷰어</td><td><span class="badge badge-done">구현</span></td><td>P1: 검색 백엔드·탭·평가·품질 조정, 메일 뷰어. 샘플 수용 기준 시험·Outlook 20통 비교 통과. 메일함 목록·2단 읽기 창·필터·커서와 5만 통 성능 검증 완료. 회사 PC 평가 남음</td></tr>
-          <tr><td>질의응답 에이전트(질문 탭), 사용자 프로필, 답변 평가</td><td><span class="badge badge-done">구현</span></td><td>메인·서브 에이전트, 기본 도구 13개(기간 정리 스킬 포함), 근거 장부·근거 확인, 이어 묻기, 답변 평가, 첨부 이름 색인, 공통 3줄 메일 목록. 샘플 기준선 측정 완료. 회사 PC 평가 남음</td></tr>
+          <tr><td>질의응답 에이전트(질문 탭), 사용자 프로필, 답변 평가</td><td><span class="badge badge-done">구현</span></td><td>메인·서브 에이전트, 기본 도구 13개(기간 정리 스킬 포함), 질문 분류, 근거 장부·근거 확인, 이어 묻기, 답변 평가, 첨부 이름 색인, 공통 3줄 메일 목록. 샘플 기준선 측정 완료. 회사 PC 평가 남음</td></tr>
           <tr><td>적재 단계 구조화(측정 기반, 문서 계보, 스레드 카드, 스레드 계층 색인, 카드 우선 질의, 인용 조각 색인)</td><td><span class="badge badge-done">구현</span></td><td>P3 첫 묶음은 전부 구현·master 병합(2026-11-19). 회사 PC 확인 남음</td></tr>
           <tr><td>질문 탭 채팅 UI 개편(사이드바·실시간 과정·출처 패널·테마 선택, 디자인 기반, 실행 사건 SSE, 초안·생각 스트리밍, 메인 모델 고르기, PWA)</td><td><span class="badge badge-done">구현</span></td><td>2026-11-21 병합(생각 스트리밍 2026-11-30). 기존 화면 모양 불변(스크린샷 비교). 회사 PC Edge 버전·PWA 확인 남음</td></tr>
           <tr><td>질문 탭 문맥 관리</td><td><span class="badge badge-done">구현</span></td><td>질문·평가 DB 분리, 메시지·도구 결과·근거 번호 이어 쓰기, 문맥 사용량 내역과 자동·수동 압축, 원격 대화 동시 실행, 최종 답변 카드, 압축 벤치마크</td></tr>
