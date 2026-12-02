@@ -118,7 +118,7 @@ def test_context_overflow_reads_requested_and_limit(detail: str, expected: tuple
 def test_company_input_is_cut_to_context_before_sending(conn: sqlite3.Connection, tmp_path: Path) -> None:
     model = Limited()
     gw = LlmGateway(MemoryCredentialStore(), tmp_path, model)
-    document = "가" * 12000  # 회사 PC에서 17,483토큰으로 거부된 첨부 설명 크기
+    document = "가" * 12000  # 문맥 한도를 넘기는 긴 첨부 설명을 재현한다.
     result = gw.invoke(conn, "describe", [HumanMessage(document)], DataClass.COMPANY_MAIL, fit=_fit(document))
     assert result.status == "done" and result.attempts == 1
     assert model.sent[0] * 1.5 <= 8192 - 1024

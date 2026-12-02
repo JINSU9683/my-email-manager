@@ -84,7 +84,7 @@ def codec_for_charset(name: str | None, default: str = "utf-8") -> str:
 
 
 # Windows 코드 페이지 번호 → Python 코덱. `cp{번호}` 이름이 Python에 없는 번호만 적는다.
-# 없는 이름을 그대로 쓰면 LookupError로 메일 한 통이 통째로 실패한다(사내 PC 메일, 2026-11-30).
+# 없는 이름을 그대로 쓰면 LookupError로 메일 한 통의 정규화가 실패한다.
 # 1200·1201(UTF-16)은 8비트 코덱이 아니라 표에서 빼고 `decode_string8`이 따로 다룬다.
 _CODEPAGE_CODECS = {
     949: "cp949",

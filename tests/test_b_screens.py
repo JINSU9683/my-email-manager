@@ -35,7 +35,7 @@ def test_health_safe_error_and_polling(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_handled_item_failure_and_old_build_failure_do_not_stick_on_health(tmp_path: Path) -> None:
-    """회사 PC: 적재가 시작되면 배지가 "서버 오류 발생"으로 바뀌고 서버를 다시 켤 때까지 남았다."""
+    """처리한 항목 실패와 이전 적재 실패가 서버 상태 배지에 계속 남지 않는다."""
     settings = Settings(data_dir=tmp_path)
     with closing(open_store(tmp_path)) as store, store.batch() as conn:
         conn.execute(

@@ -1,6 +1,6 @@
 """파싱 실패 진단 파일의 원문 발췌: 실패 지점 앞 500자와 실패 지점부터 1000자(2026-12-02 사용자 결정).
 
-화면에서 원본 HTML을 복사하면 긴 줄이 잘려 실패 원인을 넘기기 어려웠다(2026-12-02 회사 PC).
+화면에서 원본 HTML을 복사하면 긴 줄이 잘릴 수 있어 실패 지점 주변을 따로 발췌한다.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ def test_body_without_html_or_text_has_no_excerpt() -> None:
 
 
 def test_words_in_head_title_are_not_the_failure_point() -> None:
-    # 2026-12-02 회사 PC: 인용 본문의 낱말이 <title>에 먼저 나와 실패 지점을 머리에서 잡았다.
+    # 인용 본문의 낱말이 <title>에 먼저 나와도 실패 지점은 본문에서 찾는다.
     html = (
         "<!DOCTYPE html><html><head><title>MI Demand Outlook(Milestone) 배포</title></head>"
         "<body><p>결재 요청</p><p>&gt; MI Demand Outlook(Milestone) 배포 안내</p></body></html>"

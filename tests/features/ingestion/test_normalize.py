@@ -243,7 +243,7 @@ def test_sample_signatures_meet_accuracy_limits(loaded: Store) -> None:
 
 
 def test_normalize_job_logs_one_short_timing_line(loaded: Store, caplog: pytest.LogCaptureFixture) -> None:
-    """회사 PC 로그는 밖으로 못 꺼낸다. 사람이 옮겨 적을 짧은 숫자 한 줄만 남긴다(메일 내용 없음)."""
+    """메일 내용 없이 작업 시간을 옮겨 적기 쉬운 한 줄로 기록한다."""
     from mailmgr.app.log_formatter import SafeFormatter
 
     ids = [int(r[0]) for r in loaded.writer.execute("SELECT id FROM mail WHERE is_restored=0 ORDER BY id")]

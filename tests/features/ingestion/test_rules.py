@@ -113,7 +113,7 @@ def test_gmail_and_apple_header_dates() -> None:
 
 
 def test_day_month_year_header_dates_with_seconds() -> None:
-    # 사내 PC 메일(2026-11-30)에서 읽지 못한 머리글 날짜 모양
+    # 일·월·년 순서에 초가 포함된 머리글 날짜를 읽는다.
     assert parse_date("Wednesday, 07 October 2026 11:11:41") == datetime(2026, 10, 7, 11, 11, 41)
     assert parse_date("Tuesday, 29 September 2026 13:13:18") == datetime(2026, 9, 29, 13, 13, 18)
     assert parse_date("07 October 2026 11:11:41") == datetime(2026, 10, 7, 11, 11, 41)

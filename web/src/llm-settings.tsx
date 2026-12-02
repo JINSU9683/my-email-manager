@@ -81,7 +81,7 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
 
 type Discover = { ok: boolean; seconds: number; detail: string; models: string[]; listing_supported: boolean }
 type TestRow = { model: string; state: 'waiting' | 'testing' | 'ok' | 'fail' | 'stopped' | 'skipped'; detail?: string; seconds?: number }
-// 연결이 주는 모델이 이보다 많으면 바로 시험하지 않고 고르게 한다(사내 프록시는 30개).
+// 연결이 반환한 모델이 이보다 많으면 시험할 모델을 고르게 한다.
 const PICK_ABOVE = 5
 // 서버 env.py REQUIRED_MODELS와 같다. 초기 구축 마법사가 먼저 시험한다.
 const ROW_STATE: Record<TestRow['state'], string> = { waiting: '대기', testing: '시험 중…', ok: '성공', fail: '실패', stopped: '중지함', skipped: '시험 안 함' }
@@ -101,7 +101,7 @@ export function Connections({ onTested, onSaved }: { onTested?: (ok: boolean) =>
   const [listingSupported, setListingSupported] = useState(true)
   const [picking, setPicking] = useState(false) // 모델이 많아 시험할 모델을 고르는 중
   const [picked, setPicked] = useState<Set<string>>(new Set())
-  const [filter, setFilter] = useState('') // 모델이 많을 때 이름으로 거르기(사내 프록시 30개)
+  const [filter, setFilter] = useState('') // 모델이 많을 때 이름으로 거르기
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const { stop, trial, activeTest, waitSeconds, beginTest, finishTest, stopTest } = useConnectionTrial()

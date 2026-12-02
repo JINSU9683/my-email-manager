@@ -1,8 +1,8 @@
 """HTML 인용 표시 요소가 머리 블록 일부만 감쌀 때, 바로 뒤에 이어진 머리 항목 줄까지 한 머리로 읽는다.
 
-2026-12-02 회사 PC: 머리글에 "보낸 사람" 한 줄만 남고 보낸 날짜·받는 사람 줄이 인용 본문으로 들어가
-원본을 찾지 못했다. 표시 요소(위쪽 테두리 div, divRplyFwdMsg)가 첫 줄만 감싸고 나머지 머리 줄은 그 뒤
-형제 요소에 있는 구조에서만 같은 결과가 난다(표·중첩 div·문단마다 한 줄은 표시 요소 안이면 이미 읽었다).
+표시 요소(위쪽 테두리 div, divRplyFwdMsg)가 "보낸 사람" 줄만 감싸고 보낸 날짜·받는 사람 줄은
+그 뒤 형제 요소에 있으면, 나머지 항목까지 머리글로 읽어야 원본을 찾을 수 있다.
+표·중첩 div·문단 등 머리글 전체가 표시 요소 안에 있는 경우는 기존 경로로 처리한다.
 """
 
 from __future__ import annotations
@@ -70,8 +70,7 @@ def test_partial_marker_header_without_following_fields_is_unchanged() -> None:
     assert segs[1].text == "원문 본문"
 
 
-# 2026-12-02 회사 PC: Outlook HTML은 원문을 일정 길이에서 공백 자리 등으로 끊어 저장한다. 브라우저에서는
-# 공백으로 보이지만, 끊긴 자리가 항목 이름이나 값 안이면 보낸 사람·보낸 시각을 잃었다.
+# Outlook이 HTML 원문을 일정 길이에서 끊어 저장해도 항목 이름과 값의 줄바꿈은 공백으로 읽어야 한다.
 WRAP_FIELDS = [
     ("보낸 사람", "권여현 글로벌R&amp;D마스터 전동화시스템설계팀 &lt;ty@x.example&gt;"),
     ("보낸 날짜", "Monday, 30 November 2026 11:18:25"),
@@ -144,8 +143,7 @@ def test_body_right_after_header_lines_after_marker_stays_body() -> None:
 
 
 def test_nbsp_in_field_names_inside_marker() -> None:
-    # 2026-12-02 회사 PC 진단 파일: Outlook이 "보낸&nbsp;사람:"처럼 항목 이름 사이에 줄바꿈 없는 공백을 넣고,
-    # 사내 메일이라 주소 없이 이름만 있으면 보낸 사람·받는 사람을 잃었다.
+    # 항목 이름 사이에 줄바꿈 없는 공백이 있어도 주소 없이 적힌 보낸 사람·받는 사람을 읽는다.
     def label(a: str, b: str) -> str:
         parts = (a, "&nbsp;", b, ":")
         return "".join(f"<b><span>{part}</span></b>" for part in parts)
@@ -173,8 +171,7 @@ def test_nbsp_in_field_names_inside_marker() -> None:
 
 
 def test_source_line_wrap_before_gt_in_body_is_not_a_quote() -> None:
-    # 2026-12-02 회사 PC 진단 파일: 뉴스레터 경로 표시 "IPTx > IP Intelligence Report > 신기술 특허 Brief"에서
-    # Outlook이 `&gt;` 앞에서 원문을 끊어 저장해 `>` 줄이 생기고 머리 없는 인용으로 잘렸다.
+    # Outlook이 경로 구분자인 `&gt;` 앞에서 원문을 끊어 저장해도 경로 전체를 본문에 남긴다.
     span = '<span style="font-size:14.0pt;color:#002C5F">{}</span>'
     crumbs = "".join(
         span.format(t)
@@ -208,7 +205,7 @@ def test_plain_text_style_quote_with_br_is_still_a_quote() -> None:
 @pytest.mark.parametrize(
     "html",
     [
-        # 2026-12-02 회사 PC 결재 알림: 작성자가 문단 앞에 화살표 대용으로 넣은 `>`
+        # 문단 앞에 화살표 대용으로 넣은 `>`
         "<p>1) 엑셀파일 다운로드</p><p><span>&nbsp; &nbsp; &nbsp; &nbsp;&gt;&nbsp;</span>"
         '<span style="font-weight: bold;">MI Demand Outlook(Milestone)_261127</span></p>'
         "<p>2) 대시보드에서 확인</p>",

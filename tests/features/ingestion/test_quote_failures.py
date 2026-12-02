@@ -540,7 +540,7 @@ def test_restored_list_pages_and_invalid_cursors(env: tuple) -> None:
 @pytest.mark.parametrize("tail", ["", ":", "끝", "?? ?? : 값"])
 def test_long_blank_line_does_not_stall_header_checks(pad: str, tail: str) -> None:
     # 판 9의 깨진 머리 줄 정규식이 공백만 긴 줄에서 거듭제곱 역추적을 했다. 200칸이면 수 분 동안
-    # GIL을 쥐어 회사 PC 초기 가져오기 정규화 중 서버 전체가 응답하지 않았다(2026-12-02).
+    # GIL을 쥐어 정규화 중에 서버 전체가 응답하지 않을 수 있었다.
     # 회귀가 시험 전체를 멈추지 않게 자식 프로세스에서 시간 한도로 잰다.
     import os
     import subprocess
