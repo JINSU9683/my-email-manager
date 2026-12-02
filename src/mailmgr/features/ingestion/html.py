@@ -33,6 +33,7 @@ _SEPARATOR_RE = re.compile(r"^\s*-{3,}\s*(Original Message|원본 메시지)\s*-
 _HEADER_TEXT_RE = re.compile(r"(보낸\s*사람|From)\s*:", re.I)
 _MSO_IGNORE_RE = re.compile(r"mso-list\s*:\s*ignore", re.I)
 _LINE_BREAK_RE = re.compile(r"[\r\n]+")
+_PRE_STYLE_RE = re.compile(r"white-space\s*:\s*(pre|pre-wrap|pre-line|break-spaces)\b", re.I)
 _LIST_MARK_RE = re.compile(r"^\s*(\d+[.)]|[•·▪◦●○■□-])[\s ]+")
 
 
@@ -48,7 +49,28 @@ def clean(html: str, parser: str = "lxml") -> BeautifulSoup:
         first = li.find(string=True)
         if first is not None and _LIST_MARK_RE.match(first):
             first.replace_with(_LIST_MARK_RE.sub("", first, count=1))  # RTF에서 온 "1.	", "•	"
+    _join_source_lines(soup)
     return soup
+
+
+def _join_source_lines(soup: BeautifulSoup) -> None:
+    """원문 글자 안의 줄바꿈을 브라우저처럼 공백으로 바꾼다. 줄은 `<br>`과 블록 경계로만 생긴다.
+
+    Outlook은 원문을 일정 길이에서 끊어 저장한다. 끊긴 자리가 `&gt;` 앞이면 화면에서 한 줄인 경로 표시
+    "IPTx > IP Intelligence Report"가 `>` 줄이 되어 메일 인용으로 잘렸다(2026-12-02 회사 PC).
+    줄바꿈이 화면에 보이는 요소(pre·textarea·white-space: pre 계열) 안의 글자는 그대로 둔다.
+    """
+    for text in soup.find_all(string=_LINE_BREAK_RE):
+        if any(_keeps_line_breaks(parent) for parent in text.parents):
+            continue
+        text.replace_with(_LINE_BREAK_RE.sub(" ", text))
+
+
+def _keeps_line_breaks(tag: Tag) -> bool:
+    if tag.name in ("pre", "textarea", "listing", "plaintext", "xmp"):
+        return True
+    style = tag.get("style")
+    return isinstance(style, str) and bool(_PRE_STYLE_RE.search(style))
 
 
 def _is_marker(tag: Tag) -> bool:
@@ -170,7 +192,9 @@ def _header_lines(tag: Tag) -> list[str]:
         br.replace_with("\n")
     for block in header.find_all(["p", "div", "tr", "td"]):
         block.append("\n")
-    return [line for raw in header.get_text().splitlines() if (line := raw.strip())]
+    # 줄바꿈 없는 공백(&nbsp;)과 이어진 공백은 Markdown 변환처럼 공백 하나다. Outlook은 "보낸&nbsp;사람:"처럼
+    # 항목 이름 사이에 넣기도 해 보낸 사람·받는 사람을 잃었다(2026-12-02 회사 PC). 제목 비교도 공백을 줄인다.
+    return [line for raw in header.get_text().splitlines() if (line := " ".join(raw.split()))]
 
 
 _WEB_URL = re.compile(r"https?://[^\s<>()\"']+", re.I)
@@ -238,7 +262,7 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
     markers = _markers(soup)
     if not markers:
         # 표시 요소가 없어도 글자로 남은 인용(한 줄 머리글 + blockquote, 구분선·머리 블록)은 나눈다
-        return split_text(to_markdown(soup))
+        return split_text(to_markdown(soup), bare_gt_quotes=False)
     for i, m in enumerate(markers):
         m[_MARK] = str(i)
     segments: list[Segment] = []
@@ -246,7 +270,7 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
     for k in range(len(markers) + 1):
         rest = _split_at(part, markers[k]) if k < len(markers) else None
         if k == 0:
-            segments.extend(split_text(to_markdown(part)))
+            segments.extend(split_text(to_markdown(part), bare_gt_quotes=False))
         else:
             head = markers[k - 1]
             raw_html = str(part)
@@ -265,4 +289,4 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
             segments.append(Segment("quote", text, header, raw_html))
         if rest is not None:
             part = rest
-    return split_nested(attach_wrote_lines(segments))
+    return split_nested(attach_wrote_lines(segments), bare_gt_quotes=False)

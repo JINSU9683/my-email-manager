@@ -23,6 +23,7 @@ AFTER = 1000
 # 원문에서 찾을 낱말: Markdown 기호·HTML 특수 문자·공백이 없는 4자 이상. 원문은 낱말 사이에 태그·줄바꿈·
 # 엔티티가 낄 수 있어 낱말 하나씩 찾는다.
 _TOKEN_RE = re.compile(r"[^\s<>&\"'*_\\\[\]()#|`:;,]{4,}")
+_BODY_RE = re.compile(r"<body\b", re.I)
 _ANCHOR_LINES = 3
 _ANCHOR_TOKENS = 12
 
@@ -32,6 +33,10 @@ def quote_excerpt(body: Body, segments: list[Segment], target: Segment) -> dict[
     if body.html is not None:
         source, kind = body.html, "html"
         start, end, point = _html_range(source, segments, target)
+        # 머리(<title> 등)는 정규화가 지우는 부분이다. 본문의 같은 낱말보다 먼저 나와 실패 지점을
+        # 머리에서 잡았다(2026-12-02 회사 PC, 결재 알림 메일).
+        if (opening := _BODY_RE.search(source)) is not None and start < opening.start() < end:
+            start = opening.start()
     elif body.text:
         source, kind = body.text, "text"
         start, end, point = 0, len(source), None
