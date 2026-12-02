@@ -320,7 +320,11 @@ def handlers(
 
     # 무거운 작업: 최근 메일 묶음의 파일·메일 해석 → 메일 Markdown → 검색 색인.
     return {
-        NORMALIZE: NormalizeJob(store.blobs, batch_size=1),
+        NORMALIZE: NormalizeJob(
+            store.blobs,
+            batch_size=1,
+            signature_anchors=tuple(store.config.get("ingestion.signature_anchors", ())),
+        ),
         TRIAGE: TriageJob(
             gateway_classifier(
                 llm,

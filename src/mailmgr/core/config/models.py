@@ -125,6 +125,10 @@ class Capture(ConfigModel):
     start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
+class Ingestion(ConfigModel):
+    signature_anchors: list[str] = Field(default_factory=list)
+
+
 class SettingsDocument(ConfigModel):
     version: Literal[1] = 1
     viewer: Viewer = Field(default_factory=Viewer)
@@ -135,3 +139,4 @@ class SettingsDocument(ConfigModel):
     profile: ProfileDocument = Field(default_factory=ProfileDocument)
     qa: QaDocument = Field(default_factory=QaDocument)
     capture: Capture = Field(default_factory=Capture)
+    ingestion: Ingestion = Field(default_factory=Ingestion)

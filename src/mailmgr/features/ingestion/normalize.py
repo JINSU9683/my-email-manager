@@ -1,7 +1,6 @@
 """정규화: 원본층에서 본문·인용·스레드를 만든다(수집 설계 문서 "정규화 작업").
 
-- 규칙만으로 만든다(LLM 없음). 같은 원본이면 같은 결과다. 다시 돌리면 그 메일의 정규화층 행을 지우고 새로
-  쓴다.
+- 규칙만으로 만든다(LLM 없음). 원본과 규칙 설정이 같으면 결과도 같다. 다시 돌리면 정규화층 행을 새로 쓴다.
 - 스레드는 메일을 정규화할 때마다 그 메일과 이어진 대화 묶음 전체를 다시 계산한다. 그래서 부모보다 자식이
   먼저 들어와도, 처리 순서가 달라도 같은 메일 집합이면 같은 스레드가 나온다.
 - 인용 블록은 머리 블록(보낸 사람·날짜·제목)으로 저장된 원본을 찾고, 없으면 본문 유사도로 찾는다.
@@ -73,7 +72,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 12: 인용 머리글에서 HTML 원문 글자 안의 줄바꿈(Outlook이 원문을 끊어 저장한 자리)을 공백으로 읽음
 # 13: 표시 요소 안 인용 머리글의 줄바꿈 없는 공백(&nbsp;)과 이어진 공백을 공백 하나로 읽음,
 #     HTML 본문 원문 글자 안의 줄바꿈을 브라우저처럼 공백으로 봄(`&gt;` 앞 줄바꿈이 인용으로 잘리던 문제)
-NORMALIZER_VERSION = 13
+# 14: 회사별 서명 앵커를 설정으로 이동
+NORMALIZER_VERSION = 14
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -177,12 +177,14 @@ class Normalizer:
         local_tz: tzinfo | None = None,
         *,
         lookup: ThreadLookup | None = None,
+        signature_anchors: tuple[str, ...] = (),
     ) -> None:
         self.conn = conn
         self.blobs = blobs
         self.local_tz = local_tz
         self._new_text_cache: dict[int, str] = {}
         self.lookup = lookup
+        self.signature_anchors = signature_anchors
         self.timing = NormalizeTiming()
 
     # --- 공개 -------------------------------------------------------------------------------
@@ -220,7 +222,7 @@ class Normalizer:
         self.conn.execute(
             "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
             " VALUES (?, ?, ?, ?, ?)",
-            (mail_id, body.source, new_md, signature_of(new_md), NORMALIZER_VERSION),
+            (mail_id, body.source, new_md, signature_of(new_md, self.signature_anchors), NORMALIZER_VERSION),
         )
         self._new_text_cache[mail_id] = new_md
         for seq, b in enumerate(blocks):
@@ -489,7 +491,7 @@ class Normalizer:
         self.conn.execute(
             "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
             " VALUES (?, 'quote', ?, ?, ?)",
-            (mail_id, seg.text, signature_of(seg.text), NORMALIZER_VERSION),
+            (mail_id, seg.text, signature_of(seg.text, self.signature_anchors), NORMALIZER_VERSION),
         )
         self.conn.execute(
             "INSERT INTO body_block (mail_id, seq, kind, text_md) VALUES (?, 0, 'new', ?)",
@@ -925,10 +927,18 @@ class NormalizeJob:
 
     kind = NORMALIZE
 
-    def __init__(self, blobs: BlobStore, batch_size: int = 50, local_tz: tzinfo | None = None) -> None:
+    def __init__(
+        self,
+        blobs: BlobStore,
+        batch_size: int = 50,
+        local_tz: tzinfo | None = None,
+        *,
+        signature_anchors: tuple[str, ...] = (),
+    ) -> None:
         self.blobs = blobs
         self.batch_size = batch_size
         self.local_tz = local_tz
+        self.signature_anchors = signature_anchors
         self._normalizer: Normalizer | None = None
         self._contacts_checked = False
 
@@ -947,7 +957,13 @@ class NormalizeJob:
             backfill_contacts(ctx.conn)
             self._contacts_checked = True
         if self._normalizer is None:
-            self._normalizer = Normalizer(ctx.conn, self.blobs, self.local_tz, lookup=ThreadLookup(ctx.conn))
+            self._normalizer = Normalizer(
+                ctx.conn,
+                self.blobs,
+                self.local_tz,
+                lookup=ThreadLookup(ctx.conn),
+                signature_anchors=self.signature_anchors,
+            )
         norm = self._normalizer
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("normalize", str(cursor or ""), self.batch_size)
@@ -970,7 +986,7 @@ class NormalizeJob:
             if row["is_restored"]:
                 ctx.conn.execute(
                     "UPDATE mail_body SET signature_md = ?, normalizer_version = ? WHERE mail_id = ?",
-                    (signature_of(row["new_body_md"]), NORMALIZER_VERSION, mid),
+                    (signature_of(row["new_body_md"], self.signature_anchors), NORMALIZER_VERSION, mid),
                 )
                 refresh_contacts(ctx.conn, mid)
             else:

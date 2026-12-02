@@ -5,40 +5,41 @@ from __future__ import annotations
 import pytest
 
 from mailmgr.features.ingestion.domain.signatures import (
-    SIGNATURE_ANCHOR_RE,
     looks_like_signature_line,
     signature_of,
     strip_signature,
 )
 
-STANDARD = """안녕하세요, 강우영 연구원입니다.
+CUSTOM_ANCHORS = ("www.example.test", "Example Electronics", "Sample-ro", "가상시 샘플로")
+
+STANDARD = """안녕하세요, 홍길동 연구원입니다.
 
 요청하신 자료 전달드립니다.
 
 감사합니다.
 
-강우영 WOOYOUNG KANG
-연구원 / 전동화시스템설계팀
-T +82-31-368-7721
-M +82-10-2994-0428
-E wooyoung.kang@hyundai.com
-www.hyundai.com/worldwide"""
+홍길동 GILDONG HONG
+연구원 / 예시제품개발팀
+T +82-31-000-0011
+M +82-10-0000-0012
+E gildong.hong@example.test
+www.example.test/worldwide"""
 
 MENTION = """안녕하세요.
 
-@정지균 연구원 전동화시스템설계팀 <mailto:jigyun@hyundai.com>
+@이견본 연구원 예시제품개발팀 <mailto:sample.lee@example.test>
 
 해당 내용 확인 부탁드립니다.
 
 감사합니다.
 
-손병관 Byungkwan Son
-책임연구원 / 전동화시스템설계팀
-T +82-31-368-6587
-www.hyundai.com"""
+김예시 Yeesi Kim
+책임연구원 / 예시제품개발팀
+T +82-31-000-0013
+www.example.test"""
 
-ONLY_CONTACTS = """T +82-31-368-1133 M +82-10-6579-7896
-www.hyundai.com"""
+ONLY_CONTACTS = """T +82-31-000-0014 M +82-10-0000-0015
+www.example.test"""
 
 NO_SIGNATURE = """안녕하세요.
 
@@ -55,9 +56,9 @@ SEPARATOR = """안녕하세요.
 감사합니다.
 
 --------------------
-강우영 WOOYOUNG KANG
-연구원 / 전동화시스템설계팀
-T +82-31-368-7721"""
+홍길동 GILDONG HONG
+연구원 / 예시제품개발팀
+T +82-31-000-0011"""
 
 MANY_BLANKS = """안녕하세요.
 
@@ -67,26 +68,26 @@ MANY_BLANKS = """안녕하세요.
 
 
 
-강우영 WOOYOUNG KANG
-연구원 / 전동화시스템설계팀
-T +82-31-368-7721"""
+홍길동 GILDONG HONG
+연구원 / 예시제품개발팀
+T +82-31-000-0011"""
 
 PHONE_IN_BODY = """안녕하세요.
 
-연락처는 T +82-31-368-7721입니다.
+연락처는 T +82-31-000-0011입니다.
 회의 일정 확인 부탁드립니다.
 
 감사합니다."""
 
 
-STANDARD_KEPT = "안녕하세요, 강우영 연구원입니다.\n\n요청하신 자료 전달드립니다.\n\n감사합니다."
+STANDARD_KEPT = "안녕하세요, 홍길동 연구원입니다.\n\n요청하신 자료 전달드립니다.\n\n감사합니다."
 
 
 @pytest.mark.parametrize(
     ("segment", "expected"),
     [
         pytest.param(STANDARD, STANDARD_KEPT, id="1-standard"),
-        pytest.param(MENTION, MENTION.split("\n\n손병관")[0], id="2-mailto-mention"),
+        pytest.param(MENTION, MENTION.split("\n\n김예시")[0], id="2-mailto-mention"),
         pytest.param(ONLY_CONTACTS, ONLY_CONTACTS, id="3-whole-body-guard"),
         pytest.param(NO_SIGNATURE, NO_SIGNATURE, id="4-no-signature"),
         pytest.param(SEPARATOR, "안녕하세요.\n\n자료 전달드립니다.\n\n감사합니다.", id="5-separator"),
@@ -95,9 +96,9 @@ STANDARD_KEPT = "안녕하세요, 강우영 연구원입니다.\n\n요청하신 
     ],
 )
 def test_strip_signature_spec_cases(segment: str, expected: str) -> None:
-    assert strip_signature(segment) == expected
+    assert strip_signature(segment, CUSTOM_ANCHORS) == expected
     # 반복 실행해도 결과가 같다.
-    assert strip_signature(strip_signature(segment)) == expected
+    assert strip_signature(strip_signature(segment, CUSTOM_ANCHORS), CUSTOM_ANCHORS) == expected
 
 
 def test_crlf_line_endings() -> None:
@@ -106,61 +107,63 @@ def test_crlf_line_endings() -> None:
 
 
 def test_anchor_in_middle_of_line_removes_whole_line() -> None:
-    body = "자료 보내드립니다.\n\n홍길동 Gildong Hong\n전동화시스템설계팀 | Hyundai Motor Company"
-    assert strip_signature(body) == "자료 보내드립니다."
+    body = "자료 보내드립니다.\n\n홍길동 Gildong Hong\n예시제품개발팀 | Example Electronics"
+    assert strip_signature(body, CUSTOM_ANCHORS) == "자료 보내드립니다."
 
 
 def test_anchor_mention_in_sentence_is_not_a_signature() -> None:
     # 앵커 줄 자체가 본문 문장이면 앵커로 쓰지 않고 다음 앵커를 본다.
-    body = "자세한 내용은 www.hyundai.com 에서 확인 가능합니다.\n\n감사합니다.\n\n홍길동\nT +82-31-368-0000"
-    assert strip_signature(body) == "자세한 내용은 www.hyundai.com 에서 확인 가능합니다.\n\n감사합니다."
+    content = "자세한 내용은 www.example.test 에서 확인 가능합니다.\n\n감사합니다."
+    body = content + "\n\n홍길동\nT +82-31-000-0000"
+    assert strip_signature(body, CUSTOM_ANCHORS) == content
 
 
 def test_body_sentence_after_anchor_blocks_that_anchor() -> None:
     # 앵커 아래에 본문 문장이 이어지면 그 앵커는 끝 서명이 아니다(본문 손실 방지).
-    body = "안녕하세요.\n\n참고 사이트\nwww.hyundai.com\n회의 일정 확인 부탁드립니다.\n\n감사합니다."
-    assert strip_signature(body) == body
+    body = "안녕하세요.\n\n참고 사이트\nwww.example.test\n회의 일정 확인 부탁드립니다.\n\n감사합니다."
+    assert strip_signature(body, CUSTOM_ANCHORS) == body
 
 
 def test_long_disclaimer_after_anchor_is_removed_with_signature() -> None:
     disclaimer = "This e-mail and any attachments are confidential and intended solely for the addressee."
-    body = f"자료 전달드립니다.\n\n홍길동\nT +82-31-368-0000\n\n{disclaimer}"
+    body = f"자료 전달드립니다.\n\n홍길동\nT +82-31-000-0000\n\n{disclaimer}"
     assert strip_signature(body) == "자료 전달드립니다."
 
 
 def test_markdown_emphasis_on_phone_prefix() -> None:
-    body = "자료 전달드립니다.\n\n**홍길동** Gildong Hong\n**T** +82-31-368-0000"
+    body = "자료 전달드립니다.\n\n**홍길동** Gildong Hong\n**T** +82-31-000-0000"
     assert strip_signature(body) == "자료 전달드립니다."
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "T +82-31-368-7721",
-        "M +82-10-2994-0428",
-        "F +82-31-368-1234",
-        "T +82-31-368-1133 M +82-10-6579-7896",
-        "www.hyundai.com/worldwide",
-        "Hyundai Motor Company",
-        "150, Hyundaiyeonguso-ro, Namyang-eup",
-        "경기도 화성시 남양읍 현대연구소로 150",
+        "T +82-31-000-0011",
+        "M +82-10-0000-0012",
+        "F +82-31-000-0016",
+        "T +82-31-000-0014 M +82-10-0000-0015",
+        "www.example.test/worldwide",
+        "Example Electronics",
+        "100, Sample-ro, Example-dong",
+        "가상시 샘플로 100",
     ],
 )
 def test_anchor_regex_matches(text: str) -> None:
-    assert SIGNATURE_ANCHOR_RE.search(text)
+    assert strip_signature("본문입니다.\n\n" + text, CUSTOM_ANCHORS) == "본문입니다."
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "@정지균 연구원 전동화시스템설계팀 <mailto:jigyun@hyundai.com>",
-        "연락처는 T +82-31-368-7721입니다.",
-        "Tel 031-368-7721",
-        "hyundai.com",
+        "@이견본 연구원 예시제품개발팀 <mailto:sample.lee@example.test>",
+        "연락처는 T +82-31-000-0011입니다.",
+        "Tel 031-000-0011",
+        "example.test",
     ],
 )
 def test_anchor_regex_ignores(text: str) -> None:
-    assert not SIGNATURE_ANCHOR_RE.search(text)
+    body = "본문입니다.\n\n" + text
+    assert strip_signature(body, CUSTOM_ANCHORS) == body
 
 
 @pytest.mark.parametrize(
@@ -172,11 +175,11 @@ def test_anchor_regex_ignores(text: str) -> None:
         ("================", True),
         ("________________", True),
         ("────────────────", True),
-        ("강우영 WOOYOUNG KANG", True),
-        ("연구원 / 전동화시스템설계팀", True),
+        ("홍길동 GILDONG HONG", True),
+        ("연구원 / 예시제품개발팀", True),
         ("책임연구원", True),
-        ("Hyundai Motor Company", True),
-        ("E wooyoung.kang@hyundai.com", True),
+        ("Example Electronics", True),
+        ("E gildong.hong@example.test", True),
         ("감사합니다.", False),
         ("확인 부탁드립니다.", False),
         ("자료 전달드립니다.", False),
@@ -192,10 +195,25 @@ def test_looks_like_signature_line(line: str, expected: bool) -> None:
 
 def test_signature_of_uses_anchor_block_and_keeps_closing_in_body() -> None:
     sig = signature_of(STANDARD)
-    assert sig.startswith("강우영 WOOYOUNG KANG") and sig.endswith("www.hyundai.com/worldwide")
+    assert sig.startswith("홍길동 GILDONG HONG") and sig.endswith("www.example.test/worldwide")
     assert STANDARD.endswith(sig)
 
 
 def test_signature_of_falls_back_to_closing_rules_without_anchor() -> None:
     # "-- " 구분자 경우는 test_normalization_rules.py::test_signature_is_a_trailing_block이 본다.
     assert signature_of(PHONE_IN_BODY) == "감사합니다."
+
+
+def test_custom_anchor_literal_case_and_horizontal_space() -> None:
+    body = "자료입니다.\n\nExample\t  ELECTRONICS (Lab.)"
+    anchors = ("  Example Electronics (Lab.)  ", " ")
+    assert strip_signature(body) == body
+    assert strip_signature(body, anchors) == "자료입니다."
+    assert signature_of(body, anchors) == "Example\t  ELECTRONICS (Lab.)"
+    for tail in ("Example Electronics LabX", "Example\nElectronics (Lab.)"):
+        assert strip_signature("자료입니다.\n\n" + tail, anchors).endswith(tail)
+
+
+def test_custom_anchor_does_not_match_an_email_address() -> None:
+    body = "자료입니다.\n\n@홍길동 <mailto:contact@sub.example.test>"
+    assert strip_signature(body, ("example.test",)) == body
