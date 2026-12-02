@@ -12,11 +12,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from functools import partial
+from time import perf_counter
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
@@ -57,6 +59,7 @@ from mailmgr.features.ingestion.domain.threads import (
     references,
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
+from mailmgr.features.ingestion.timing import NormalizeTiming
 
 # 5: 본문 링크 주소를 `글자 (주소)`로 남김
 # 6: 인용의 인용 분리, 여러 메일 프로그램 머리글, 받는 사람 없는 복원(2026-11-26)
@@ -74,11 +77,22 @@ SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
 SIMILARITY_THRESHOLD = 0.6
 
+logger = logging.getLogger(__name__)
+
 STALE = (
     " FROM mail_body b JOIN mail m ON m.id = b.mail_id WHERE b.normalizer_version < ?"
     " AND NOT EXISTS (SELECT 1 FROM job_failure f WHERE f.job_id = ?"
     " AND f.stage = 'normalize' AND f.item_ref = 'mail:' || b.mail_id AND f.resolved = 0)"
 )
+# 인용 머리글로 원본 찾기. 주소가 있을 때와 이름만 있을 때를 나눠야 주소 쪽이 색인을 탄다
+# (OR로 묶으면 메일 표 전체를 인용마다 훑는다).
+_ORIGINAL = (
+    "SELECT id, subject, sent_at FROM mail"
+    " WHERE is_restored = 0 AND id != ? AND sent_at IS NOT NULL"
+    " AND abs(julianday(sent_at) - julianday(?)) * 86400 <= ?"
+)
+ORIGINAL_BY_ADDRESS = _ORIGINAL + " AND lower(sender_address) = lower(?)"
+ORIGINAL_BY_NAME = _ORIGINAL + " AND sender_name = ?"
 
 
 @dataclass
@@ -167,16 +181,22 @@ class Normalizer:
         self.local_tz = local_tz
         self._new_text_cache: dict[int, str] = {}
         self.lookup = lookup
+        self.timing = NormalizeTiming()
 
     # --- 공개 -------------------------------------------------------------------------------
     def normalize(self, mail_id: int) -> None:
         mail = self._mail(mail_id)
         if mail is None or mail["is_restored"]:
             return
+        timing = self.timing
+        timing.begin()
+        start = perf_counter()
         bag = self.load_bag(mail)
+        read = perf_counter()
         body = extract_body(bag)
         images: list[tuple[str, str]] = []  # (blob_hash, origin) 본문 순서
         segments = self._segments(mail_id, body, images)
+        parsed = perf_counter()
 
         previous_restored = [
             int(row[0])
@@ -189,8 +209,11 @@ class Normalizer:
 
         for t in ("body_block", "body_image", "mail_body", "mail_marker"):
             self.conn.execute(f"DELETE FROM {t} WHERE mail_id = ?", (mail_id,))  # noqa: S608
+        cleared = perf_counter()
         self.rebuild_threads(mail)
+        threaded = perf_counter()
         blocks = self._resolve_quotes(mail, segments)
+        quoted = perf_counter()
         new_md = "\n\n".join(b.text for b in blocks if b.kind == "new" and b.text).strip()
         self.conn.execute(
             "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
@@ -222,6 +245,14 @@ class Normalizer:
                 self._delete_restored(rid, "restored_orphaned")
         refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
+        end = perf_counter()
+        phases = timing.phases
+        phases["읽기"] += read - start
+        phases["본문"] += parsed - read
+        phases["스레드"] += threaded - cleared
+        phases["인용"] += quoted - threaded
+        phases["저장"] += (cleared - parsed) + (end - quoted)
+        timing.mail_done(mail_id, end - start)
 
     def load_bag(self, mail: sqlite3.Row) -> MessageBag:
         if mail["canonical_raw_id"] is not None:
@@ -341,20 +372,19 @@ class Normalizer:
             want = normalize_subject(h.subject)
             for local in local_times:
                 sent = self._to_utc(local, h.sent_offset)
+                begun = perf_counter()
+                by_address = h.sender_address is not None
                 rows = self.conn.execute(
-                    "SELECT id, subject, sent_at FROM mail"
-                    " WHERE is_restored = 0 AND id != ? AND sent_at IS NOT NULL"
-                    " AND abs(julianday(sent_at) - julianday(?)) * 86400 <= ?"
-                    " AND (lower(sender_address) = lower(?) OR (? IS NULL AND sender_name = ?))",
+                    ORIGINAL_BY_ADDRESS if by_address else ORIGINAL_BY_NAME,
                     (
                         mail["id"],
                         sent,
                         QUOTE_TIME_WINDOW_S,
-                        h.sender_address,
-                        h.sender_address,
-                        h.sender_name,
+                        h.sender_address if by_address else h.sender_name,
                     ),
                 ).fetchall()
+                self.timing.header_lookups += 1
+                self.timing.header_seconds += perf_counter() - begun
                 hits = [r for r in rows if not want or normalize_subject(r["subject"]) == want]
                 if hits:
                     best = min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))
@@ -380,6 +410,7 @@ class Normalizer:
             if mid == mail["id"]:
                 continue
             score = similarity(seg.text, self._new_text(mid))
+            self.timing.compares += 1
             if score > best_score:
                 best_id, best_score = mid, score
         return best_id if best_score >= SIMILARITY_THRESHOLD else None
@@ -397,8 +428,11 @@ class Normalizer:
         if row is not None and (row["normalizer_version"] == NORMALIZER_VERSION or restored):
             text = row["new_body_md"]  # 이미 정규화된 메일은 저장된 새 본문을 쓴다
         elif mail is not None and not restored:
+            begun = perf_counter()
             segs = self._segments(mail_id, extract_body(self.load_bag(mail)), [])
             text = "\n\n".join(s.text for s in segs if s.kind == "new")
+            self.timing.reparses += 1
+            self.timing.reparse_seconds += perf_counter() - begun
         self._new_text_cache[mail_id] = text
         return text
 
@@ -897,6 +931,11 @@ class NormalizeJob:
         self._contacts_checked = False
 
     def finish(self) -> None:
+        # 작업 한 번(물결 하나)에 한 줄. 일시정지하면 그때까지의 몫을 남긴다.
+        if self._normalizer is not None and self._normalizer.timing.mails:
+            logger.info(
+                "", extra={"safe_event": "normalize_timing", "timing": self._normalizer.timing.line()}
+            )
         self._normalizer = None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:

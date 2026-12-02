@@ -240,3 +240,48 @@ def test_sample_signatures_meet_accuracy_limits(loaded: Store) -> None:
     assert 1 - len(missed) / len(positive) >= 0.9, missed
     assert len(false) / len(negative) < 0.05, false
     assert all(not signatures[k] or signatures[k] in bodies[k] for k in signatures)
+
+
+def test_normalize_job_logs_one_short_timing_line(loaded: Store, caplog: pytest.LogCaptureFixture) -> None:
+    """회사 PC 로그는 밖으로 못 꺼낸다. 사람이 옮겨 적을 짧은 숫자 한 줄만 남긴다(메일 내용 없음)."""
+    from mailmgr.app.log_formatter import SafeFormatter
+
+    ids = [int(r[0]) for r in loaded.writer.execute("SELECT id FROM mail WHERE is_restored=0 ORDER BY id")]
+    runner = JobRunner(loaded, {NORMALIZE: NormalizeJob(loaded.blobs, batch_size=100)})
+    with caplog.at_level("INFO", logger="mailmgr.features.ingestion.normalize"):
+        assert runner.run(runner.submit(NORMALIZE, {"reparse_mail_ids": ids})) == JobState.DONE
+    lines = [r for r in caplog.records if getattr(r, "safe_event", None) == "normalize_timing"]
+    assert len(lines) == 1  # 묶음(100통)마다가 아니라 작업 한 번에 한 줄
+    timing = json.loads(SafeFormatter().format(lines[0]))["timing"]
+    assert timing.startswith(f"정규화 {len(ids)}통 ")
+    for part in (
+        "읽기 ",
+        "본문 ",
+        "스레드 ",
+        "인용 ",
+        "저장 ",
+        "기타 ",
+        "머리조회 ",
+        "비교 ",
+        "재해석 ",
+        "최장 #",
+    ):
+        assert part in timing, timing
+    assert int(re.search(r"머리조회 (\d+)회", timing)[1]) > 0  # type: ignore[index]
+    assert len(timing) < 200
+    # 제목·주소 같은 메일 내용은 들어가지 않는다
+    subjects = [r[0] for r in loaded.writer.execute("SELECT subject FROM mail WHERE subject != ''")]
+    assert not any(s in timing for s in subjects if len(s) > 3)
+
+
+def test_quote_original_lookup_uses_sender_index(loaded: Store) -> None:
+    """인용 원본 찾기가 메일 표 전체를 훑지 않는다(1만 통이면 인용마다 전체 훑기)."""
+    from mailmgr.features.ingestion.normalize import ORIGINAL_BY_ADDRESS
+
+    plan = " ".join(
+        str(r[3])
+        for r in loaded.writer.execute(
+            "EXPLAIN QUERY PLAN " + ORIGINAL_BY_ADDRESS, (1, "2026-01-01T00:00:00Z", 120, "a@example.test")
+        )
+    )
+    assert "mail_sender_lower" in plan, plan

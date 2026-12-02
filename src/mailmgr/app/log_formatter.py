@@ -27,6 +27,7 @@ class SafeFormatter(logging.Formatter):
             "attempt",
             "waited_seconds",
             "http_429_count",
+            "timing",  # 숫자만 담은 정규화 시간 요약(features/ingestion/timing.py)
         ):
             if hasattr(record, name):
                 value[name] = getattr(record, name)
