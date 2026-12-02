@@ -66,7 +66,8 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 10: 인용 머리글 영어 날짜를 구성 요소로 읽고(미국식 24시간제 등) 시각 뒤 시간대로 UTC를 계산,
 #     보낸 날짜 등이 첫 줄인 머리 블록, 구분선 뒤 빈 줄이 낀 머리 블록도 읽음
 #     한국어 시각 "10시 58분 30초"도 읽음
-NORMALIZER_VERSION = 10
+# 11: HTML 인용 표시 요소가 머리 일부만 감쌀 때 바로 뒤에 이어진 머리 항목 줄까지 한 머리로 읽음
+NORMALIZER_VERSION = 11
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다

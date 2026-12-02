@@ -539,6 +539,35 @@ def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
     return parse_header("\n".join(block)), "\n".join(lines[j:]).strip("\n")
 
 
+def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] | None:
+    """HTML 인용 표시 요소에서 읽은 머리 바로 뒤(인용 본문 맨 앞)에 이어진 머리 항목 줄까지 한 머리로 읽는다.
+
+    표시 요소(위쪽 테두리 div, divRplyFwdMsg)가 "보낸 사람" 줄만 감싸고 보낸 날짜·받는 사람 줄은 그 뒤 형제
+    요소에 있으면, 머리에는 보낸 사람만 남고 나머지 줄이 인용 본문으로 들어가 원본을 찾지 못했다
+    (2026-12-02 회사 PC). 머리에 아직 없던 항목 줄만 잇고(이미 있는 항목이 나오면 본문), 합친 결과가 머리
+    블록 조건(보낸 사람 포함 세 항목 이상, 날짜나 제목 포함)을 채울 때만 쓴다. 고칠 것이 없으면 None.
+    """
+    head = [line for line in header.raw.splitlines() if line.strip()]
+    seen = {key for line in head if (key := _line_key(line, ())) not in (None, "ignored")}
+    lines = text.splitlines()
+    taken: list[str] = []
+    j = end = 0
+    while j < len(lines) and len(taken) < 64:
+        if not lines[j].strip():
+            j += 1  # 항목마다 문단이면 사이에 빈 줄이 낀다
+            continue
+        key = _line_key(lines[j], seen)
+        if key is None or key in seen:
+            break
+        if key != "ignored":
+            seen.add(key)
+        taken.append(lines[j])
+        j = end = j + 1
+    if not taken or "from" not in seen or len(seen) < 3 or not {"sent", "subject"} & seen:
+        return None
+    return parse_header("\n".join(head + taken)), "\n".join(lines[end:]).strip("\n")
+
+
 def _spaced_header_block(lines: list[str], k: int) -> tuple[list[str], int] | None:
     """k번째 줄부터 항목 사이 빈 줄을 건너뛰며 머리 블록을 읽는다: (빈 줄을 뺀 머리 줄, 다음 줄 번호).
 

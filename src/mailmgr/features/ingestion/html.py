@@ -18,6 +18,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
     attach_wrote_lines,
+    continue_header,
     header_starts,
     leading_header,
     parse_header,
@@ -217,7 +218,10 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
             elif _is_header_block(head):
                 head.extract()
             text = to_markdown(part)
-            if not header.raw and (found := leading_header(text)) is not None:
+            if header.raw and _is_header_block(head) and (more := continue_header(header, text)) is not None:
+                # 표시 요소가 머리 블록 일부만 감싸고 나머지 머리 줄이 바로 뒤에 이어지는 Outlook HTML
+                header, text = more
+            elif not header.raw and (found := leading_header(text)) is not None:
                 # Apple Mail `blockquote type=cite` 맨 앞의 "전달된 메일:" + 머리 블록
                 header, text = found
             segments.append(Segment("quote", text, header, raw_html))
