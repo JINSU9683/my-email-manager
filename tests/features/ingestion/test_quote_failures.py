@@ -530,3 +530,50 @@ def test_restored_list_pages_and_invalid_cursors(env: tuple) -> None:
         assert not {r["id"] for r in first["items"]} & {r["id"] for r in second["items"]}
         assert second["items"][-1]["sent_at"] is None
         assert client.get("/api/quote-failures/restored?cursor=bad").status_code == 422
+
+
+@pytest.mark.parametrize("pad", [" ", "\xa0", "\t", "* "])
+@pytest.mark.parametrize("tail", ["", ":", "끝", "?? ?? : 값"])
+def test_long_blank_line_does_not_stall_header_checks(pad: str, tail: str) -> None:
+    # 판 9의 깨진 머리 줄 정규식이 공백만 긴 줄에서 거듭제곱 역추적을 했다. 200칸이면 수 분 동안
+    # GIL을 쥐어 회사 PC 초기 가져오기 정규화 중 서버 전체가 응답하지 않았다(2026-12-02).
+    # 회귀가 시험 전체를 멈추지 않게 자식 프로세스에서 시간 한도로 잰다.
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import sys, time\n"
+        "from mailmgr.features.ingestion.domain.quotes import split_text, parse_header, header_starts\n"
+        "line = sys.argv[1] * 5000 + sys.argv[2]\n"
+        "started = time.perf_counter()\n"
+        "split_text('답장\\n\\n' + line + '\\n보낸 사람: a@test\\n보낸 날짜: 2026-11-01 09:00\\n\\n인용')\n"
+        "parse_header(line)\n"
+        "header_starts(line)\n"
+        "print(f'{time.perf_counter() - started:.3f}')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, pad, tail],
+        capture_output=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert float(result.stdout) < 2.0
+
+
+def test_lost_header_line_rules_survive_whitespace_padding() -> None:
+    # 역추적을 없애도 깨진 머리 줄 판정은 그대로다: 앞뒤 공백·별표, 영문 괄호 표기.
+    from mailmgr.features.ingestion.domain.quotes import _lost_parts
+
+    assert _lost_parts("   ** ??? ?? **  :  a@test") == (None, "a@test")
+    assert _lost_parts("\xa0\xa0??? ??(From)\xa0:\xa0a@test") == ("from", "a@test")
+    assert _lost_parts("?? ?? ?? : 2026-11-01 09:00") == (None, "2026-11-01 09:00")
+    assert _lost_parts("From: a@test") is None  # ASCII 이름은 깨진 줄이 아니다
+    assert _lost_parts("        ") is None
+    assert _lost_parts("??: ") is None  # 값이 없다
+    assert _lost_parts("?(From):x") == ("from", "x")  # 한 글자 이름도 괄호 표기를 이름에 넣지 않는다
+    assert _lost_parts("?" * 24 + " : x") == (None, "x")  # 이름은 24자까지
+    assert _lost_parts("?" * 25 + " : x") is None

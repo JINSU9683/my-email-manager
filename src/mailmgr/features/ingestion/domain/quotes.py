@@ -83,18 +83,25 @@ def _field_label(key: str, name: str) -> str:
 
 _FIELD_RE = {
     key: re.compile(
-        r"^\s*\**\s*(?:" + "|".join(_field_label(key, n) for n in names) + r")\s*\**\s*[:：]\**\s*(.*)$", re.I
+        r"^\s*+\**+\s*+(?:"
+        + "|".join(_field_label(key, n) for n in names)
+        + r")\s*+\**+\s*+[:：]\**+\s*+(.*)$",
+        re.I,
     )
     for key, names in _FIELD.items()
 }
 # CP949·UTF-8 한글의 첫 바이트는 서유럽 코덱으로 잘못 읽히면 Latin-1 인쇄 문자로 보인다.
-_MOJIBAKE_START_RE = re.compile(r"^\s*\**\s*[\xa0-\xff]")
+# 앞 공백은 소유 수량자로 한 번만 먹는다. 범위 안의 공백(\xa0)은 공백으로 넘기지 않고 바로 시작 글자로 본다
+# (예전 식과 맞음·안 맞음이 같다).
+_MOJIBAKE_START_RE = re.compile(r"^[^\S\xa0-\xff]*+\**+[^\S\xa0-\xff]*+[\xa0-\xff]")
 _MOJIBAKE_CODECS = (("cp1252", "cp949"), ("latin-1", "cp949"), ("cp1252", "utf-8"), ("latin-1", "utf-8"))
 # 이름이 깨진 머리 줄: 코드 페이지가 어긋난 본문을 Outlook이 저장하면서 한글을 ?·U+FFFD로 바꾼다
 # (2026-12-02 실험). 이름은 못 읽어도 값의 모양(주소·날짜)과 순서로 항목을 정한다.
+# 공백은 소유 수량자로 한 번만 먹고 이름은 공백으로 시작·끝나지 않게 한다. 이름 칸이 공백도 받던 예전 식은
+# 공백만 긴 줄에서 칸 나누기를 모두 시도해(200칸에 수 분) GIL을 쥔 채 서버 전체를 멈췄다(2026-12-02).
 _LOST_LINE_RE = re.compile(
-    r"^\s*\**\s*(?P<label>[^:：<>@\d]{1,24}?)\s*(?:\((?P<hint>From|Sent|Date|To|Cc|Bcc|Subject)\))?"
-    r"\s*\**\s*[:：]\**\s*(?P<value>.*)$",
+    r"^\s*+\**+\s*+(?P<label>[^:：<>@\d\s](?:[^:：<>@\d]{0,22}?[^:：<>@\d\s])??)\s*+"
+    r"(?:\((?P<hint>From|Sent|Date|To|Cc|Bcc|Subject)\))?\s*+\**+\s*+[:：]\**+\s*+(?P<value>.*)$",
     re.I,
 )
 _LOST_HINTS = {"from": "from", "sent": "sent", "date": "sent", "to": "to", "cc": "cc", "subject": "subject"}
