@@ -78,6 +78,17 @@ class Coverage:
         self.value = value
 
 
+class Route:
+    """질문 분류(qa_route) 응답. 값은 JSON으로 보낼 객체, 글(LlmResult), 예외 중 하나다."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+def routed(kind):
+    return Route(dict(kind=kind))
+
+
 def covered(*missing):
     """빠진 항목 이름을 받아 답 점검 응답을 만든다. 없으면 모두 다룬 것이다."""
     parts = [dict(part="다룬 항목", covered=True)]
@@ -120,6 +131,9 @@ class FakeLlm:
         if stage == "qa_coverage" and not (self.responses and isinstance(self.responses[0], Coverage)):
             # 답 점검을 따로 정하지 않은 시험은 모든 항목을 다룬 것으로 답한다.
             self.responses.insert(0, Coverage({"parts": []}))
+        if stage == "qa_route" and not (self.responses and isinstance(self.responses[0], Route)):
+            # 질문 분류를 따로 정하지 않은 시험은 메일 질문으로 답한다(지금 규칙 그대로).
+            self.responses.insert(0, Route({"kind": "mail"}))
         assert self.responses, f"예상하지 않은 모델 호출: {stage}"
         self.used += self.per_call
         if self.context_limit > 0 and (sink := usage_sink.get()) is not None:
@@ -130,6 +144,9 @@ class FakeLlm:
         if isinstance(response, Coverage):
             assert stage == "qa_coverage", f"답 점검 응답을 {stage}가 받았다"
             response = response.value
+        if isinstance(response, Route):
+            assert stage == "qa_route", f"질문 분류 응답을 {stage}가 받았다"
+            response = response.value(messages) if callable(response.value) else response.value
         if isinstance(response, Exception):
             raise response
         result = response if isinstance(response, LlmResult) else reply(response)
@@ -422,6 +439,11 @@ class FakeSearch:
         )[:limit]
 
 
+def without_route(calls):
+    """질문 분류(qa_route) 호출을 뺀 모델 호출. 분류는 근거 없는 제출을 처음 볼 때 한 번 끼어든다."""
+    return [call for call in calls if call[0] != "qa_route"]
+
+
 def setup(*responses, outcomes=None, **kwargs):
     read = FakeRead()
     return Deps(read, FakeSearch(read, outcomes), FakeLlm(*responses, **kwargs))
@@ -462,6 +484,8 @@ class RoutedLlm(FakeLlm):
             self.calls.append((stage, list(messages), tools, time_left))
             if stage == "qa_coverage" and not (queue and isinstance(queue[0], Coverage)):
                 response = Coverage({"parts": []})
+            elif stage == "qa_route" and not (queue and isinstance(queue[0], Route)):
+                response = Route({"kind": "mail"})
             else:
                 assert queue, f"예상하지 않은 모델 호출: {stage} {request}"
                 response = queue.pop(0)

@@ -447,3 +447,13 @@ def compose(
         tuple(notices),
         answer_units(draft, selected, {n: number for n, (number, _) in links.items()}),
     )
+
+
+def compose_unsourced(markdown: str, *, not_found: Iterable[str] = (), notices: Iterable[str] = ()) -> Answer:
+    """메일 자료가 필요 없는 질문의 근거 없는 답(2026-12-02). 글을 그대로 쓰고 이미지 표시만 지운다.
+
+    출처·메일·답 단위가 없으므로 화면은 답 전체를 확정 답으로 보인다.
+    """
+    text = _IMAGE.sub("", markdown).strip()
+    missing = tuple(not_found)
+    return Answer(text, (), (), "partial" if missing else "answered", 0, missing, tuple(notices))

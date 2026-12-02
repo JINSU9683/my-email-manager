@@ -4,11 +4,14 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import wait as wait_futures
 from contextlib import AbstractContextManager, contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic
 from typing import Any, TypedDict
 
@@ -48,12 +51,14 @@ from mailmgr.features.qa.domain.answer import (
     Unit,
     answer_units,
     compose,
+    compose_unsourced,
     kept_markdown,
     parse_draft,
 )
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
+from mailmgr.features.qa.domain.route import MAIL, RouteKind
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import (
     DEFAULT_RATIO,
@@ -66,6 +71,7 @@ from mailmgr.features.qa.ports import (
     graph_main_request,
     usage_sink,
 )
+from mailmgr.features.qa.route import Route, classify, previous_question
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, skill_catalog
 from mailmgr.features.qa.tools import (
@@ -96,6 +102,8 @@ FORCED_SEARCH_NOTICE = (
     "근거를 읽고 답에 근거 번호를 붙여 submit_answer로 다시 내세요. "
     "더 필요하면 도구를 부르세요. 정말 메일에 없으면 다시 모른다고 내도 됩니다."
 )
+# 답을 조립할 때 아직 끝나지 않은 질문 분류를 기다리는 최대 시간.
+ROUTE_SETTLE_S = 5.0
 VERIFY_REASON = "인용한 근거만으로 이 문장 전체가 받쳐지지 않았습니다"
 VERIFY_GUIDANCE = (
     "문장마다 그 내용이 실린 근거 번호를 모두 붙이세요(같은 메일의 다른 근거 번호도 됩니다). "
@@ -121,6 +129,8 @@ class _Verified:
     keep: tuple[int, ...]
     not_found: tuple[str, ...]
     numbers: frozenset[int]
+    # 질문 분류가 받는 근거 없는 답(근거 확인 없이 그대로 조립한다).
+    unsourced: RouteKind | None = None
 
 
 class _State(TypedDict):
@@ -135,6 +145,8 @@ class _State(TypedDict):
     # 이번 질문에서 하위 질문 목록 확인(규칙 12)을 했는지. 한 번이다.
     plan_checked: bool
     forced_search_attempted: bool
+    # 질문 분류로 받은 근거 없는 답이면 그 종류(2026-12-02).
+    unsourced: RouteKind | None
     final: bool
     retry_from: _Verified | None
     verified: _Verified | None
@@ -572,6 +584,58 @@ def build_graph(
     def can_send_back(final: bool) -> bool:
         return not final and not budget.exhausted and budget.time_left() >= COVERAGE_MIN_S
 
+    # 질문 분류(2026-12-02): 준비 때 작업 스레드에서 메인과 동시에 시작하고 필요할 때 결과를 기다린다.
+    asked_before = previous_question(transcript or (), history)
+    routing: dict[str, Any] = {}
+
+    def start_route() -> None:
+        scope = deps.subagent_scope
+        if scope is None or "future" in routing:
+            return
+        future: Future[Route] = Future()
+        routing["future"] = future
+
+        def work() -> None:
+            try:
+                with scope() as worker:
+                    route = classify(question, asked_before, llm=worker.llm, time_left=budget.time_left())
+            except BaseException:
+                route = Route(MAIL, "failed", 0.0)
+            future.set_result(route)
+
+        Thread(target=copy_context().run, args=(work,), name="qa-route", daemon=True).start()
+
+    def route_kind() -> RouteKind:
+        if "route" not in routing:
+            future = routing.get("future")
+            if future is None:
+                left = budget.time_left()
+                routing["route"] = classify(question, asked_before, llm=observed, time_left=left)
+            else:
+                while "route" not in routing:
+                    guard()
+                    try:
+                        routing["route"] = future.result(timeout=0.2)
+                    except FutureTimeout:
+                        if budget.time_left() <= 0:
+                            routing["route"] = Route(MAIL, "failed", 0.0)
+        route: Route = routing["route"]
+        return route.kind
+
+    def route_record() -> dict[str, Any]:
+        route = routing.get("route")
+        future = routing.get("future")
+        if route is None and future is not None:
+            # 분류는 보통 메인 첫 호출보다 먼저 끝난다. 남았으면 잠깐만 기다려 호출 수·토큰에 넣는다.
+            # 답은 이미 정해졌으므로 시간 한도로 턴을 실패시키지 않고 중지 요청만 본다.
+            waited = monotonic()
+            while not future.done() and monotonic() - waited < ROUTE_SETTLE_S:
+                check_cancel()
+                wait_futures([future], timeout=0.2)
+        if route is None and future is not None and future.done():
+            route = future.result()
+        return route.record() if route is not None else dict(status="pending" if future else "skipped")
+
     def tool_start(call: ToolCall, forced: bool = False) -> None:
         emit(dict(type="tool_start", id=call.id, name=call.name, args=call.args, forced=forced))
 
@@ -655,6 +719,7 @@ def build_graph(
 
     def prepare(state: _State) -> dict[str, Any]:
         guard()
+        start_route()
         messages = list(transcript or ())
         today = deps.now().date().isoformat()
         previous_date = last_date or next(
@@ -940,6 +1005,14 @@ def build_graph(
         elif result.text:
             append(raw, AIMessage(result.text))
         guard()
+        # 글로 낸 답(규칙 3 완화, 2026-12-02): 장부의 근거 번호를 인용했거나, 근거 번호가 없고
+        # 질문 분류가 근거 없는 답을 받는 종류면 not_found 없는 제출로 받는다.
+        # 대응하는 도구 호출이 없어 id는 비운다.
+        written_answer: ToolCall | None = None
+        if result.status == "done" and not pending and result.text.strip():
+            cited = bool(parse_draft(result.text, known=ledger.numbers).units)
+            if cited or (not final and retry_from is None and route_kind().unsourced_ok):
+                written_answer = ToolCall("", "submit_answer", {"answer": result.text, "not_found": []})
 
         def feedback(text: str, mails: Sequence[int] = ()) -> None:
             for call in pending:
@@ -962,20 +1035,47 @@ def build_graph(
                     append(raw, ToolMessage(text, tool_call_id=call.id, name=call.name))
             pending = tuple(c for c in pending if c.name == "submit_answer")
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
+        submission = pending[0] if submitted else written_answer
         accepted: Draft | None = None
-        if submitted:
+        unsourced: RouteKind | None = None
+        if submission is not None:
             try:
-                validate_call(pending[0])
-                draft = parse_draft(pending[0].args["answer"], known=ledger.numbers)
-                if draft.unsourced and not state["rejected"] and not final and retry_from is None:
-                    draft_event(pending[0].args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
+                validate_call(submission)
+                draft = parse_draft(submission.args["answer"], known=ledger.numbers)
+                if (
+                    not draft.units
+                    and draft.unsourced
+                    and not final
+                    and retry_from is None
+                    and (kind := route_kind()).unsourced_ok
+                ):
+                    # 메일 자료가 필요 없는 질문의 근거 없는 답: 규칙 4·11·12·5와 근거 확인을 하지 않는다.
+                    unsourced = kind
+                elif draft.unsourced and not state["rejected"] and not final and retry_from is None:
+                    draft_event(submission.args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
                     feedback(correction(draft.unsourced, sorted(ledger.numbers)))
                     return {"messages": raw, "pending": (), "rejected": True}
                 accepted = draft
             except (ValueError, TypeError):
                 pass
-        if accepted is not None:
-            args = pending[0].args
+        if accepted is not None and submission is not None and unsourced is not None:
+            args = submission.args
+            executor.steps.append(dict(tool="accept_unsourced", kind=unsourced.name, seconds=0))
+            draft_event(args["answer"], "accepted")
+            trace(dict(kind="tool", name="submit_answer", args=args, result="accepted_unsourced"))
+            return {
+                "draft": accepted,
+                "draft_text": args["answer"],
+                "not_found": _real_not_found(args["not_found"]),
+                "messages": raw,
+                "pending": (),
+                "submit_id": submission.id or None,
+                "final": final,
+                "checked": True,
+                "unsourced": unsourced,
+            }
+        if accepted is not None and submission is not None:
+            args = submission.args
             not_found = _real_not_found(args["not_found"])
             forced_search_attempted = state["forced_search_attempted"]
             if (
@@ -1046,7 +1146,7 @@ def build_graph(
                 "not_found": not_found,
                 "messages": raw,
                 "pending": (),
-                "submit_id": pending[0].id,
+                "submit_id": submission.id or None,
                 "final": final,
                 "checked": True,
                 "plan_checked": plan_checked,
@@ -1170,6 +1270,9 @@ def build_graph(
         guard()
         started = budget.elapsed
         draft = state["draft"] or parse_draft("", known=ledger.numbers)
+        if (kind := state.get("unsourced")) is not None:
+            # 근거 없는 답은 확인할 단위가 없다(규칙 6의 예외).
+            return {"verified": _Verified(draft, (), state["not_found"], ledger.numbers, unsourced=kind)}
         first = state.get("retry_from")
         prior: dict[VerificationKey, bool] | None = None
         if first is not None:
@@ -1239,13 +1342,15 @@ def build_graph(
             raise RuntimeError("missing_verification")
         draft = verified.draft
         kept = set(verified.keep)
-        answer = compose(
-            draft,
-            ledger,
-            keep=kept,
-            not_found=verified.not_found,
-            notices=tuple(dict.fromkeys(executor.notices)),
-        )
+        notices = tuple(dict.fromkeys(executor.notices))
+        if verified.unsourced is not None:
+            answer = compose_unsourced(
+                state["draft_text"],
+                not_found=verified.not_found,
+                notices=notices + ((verified.unsourced.notice,) if verified.unsourced.notice else ()),
+            )
+        else:
+            answer = compose(draft, ledger, keep=kept, not_found=verified.not_found, notices=notices)
         messages = list(state["messages"])
         lines = ["답변을 제출했습니다. 사용자에게 보인 답변:"]
         if answer.removed_count:
@@ -1255,6 +1360,8 @@ def build_graph(
                 )
                 lines.append(f"{unit['text']} {markers}")
             lines.append(f"뺀 문장 {answer.removed_count}개")
+        elif verified.unsourced is not None:
+            lines.append(answer.answer_md)
         elif answer.answer_md:
             lines.append(kept_markdown(draft, kept))
         if answer.not_found:
@@ -1284,6 +1391,8 @@ def build_graph(
             ],
             # 단계별 모델 호출 수(진단용: 서브 에이전트가 호출을 얼마나 쓰는지).
             stage_calls=dict(observed.stage_calls),
+            # 질문 분류(2026-12-02). 질문 글은 넣지 않는다.
+            route=route_record(),
         )
         return {
             "messages": messages,
@@ -1393,6 +1502,7 @@ def run(
         checked=False,
         plan_checked=False,
         forced_search_attempted=False,
+        unsourced=None,
         final=False,
         retry_from=None,
         verified=None,

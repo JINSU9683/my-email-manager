@@ -120,6 +120,7 @@ STAGE_LABELS = {
     "qa_inquiry": "문의 판정",
     "qa_compact": "대화 요약",
     "qa_coverage": "답 점검",
+    "qa_route": "질문 분류",
 }
 
 

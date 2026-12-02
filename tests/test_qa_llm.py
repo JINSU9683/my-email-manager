@@ -444,6 +444,8 @@ def test_external_parallel_worker_ports_and_token_count(tmp_path, monkeypatch):
             elif self.stage == "qa_semantic_search":
                 query = next(query for query in queries if f"질문: {query}" in messages[-1].text)
                 answer = AIMessage(json.dumps({"quotes": [{"source": 1, "quote": queries[query][1]}]}))
+            elif self.stage == "qa_route":
+                answer = AIMessage('{"kind":"mail"}')
             else:
                 answer = AIMessage('{"parts":[]}')
             answer.usage_metadata = dict(input_tokens=3, output_tokens=2, total_tokens=5)
@@ -619,6 +621,9 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
             return self
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if messages[-1].text.startswith("분류할 자료이며"):
+                # 질문 분류는 작업 스레드에서 메인과 동시에 불린다. 메인 응답 순서와 따로 답한다.
+                return ChatResult(generations=[ChatGeneration(message=AIMessage('{"kind":"mail"}'))])
             return ChatResult(generations=[ChatGeneration(message=replies.pop(0))])
 
     class Runtime:
@@ -659,7 +664,12 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
         lines = trace.read(store.data_dir, tid)
         if trace_on:
             assert "비밀질문" in "".join(lines)
-            models = [json.loads(line) for line in lines if json.loads(line).get("kind") == "model"]
+            # 질문 분류는 작업 스레드에서 먼저 끝날 수 있어 메인 호출 기록만 본다.
+            models = [
+                json.loads(line)
+                for line in lines
+                if json.loads(line).get("kind") == "model" and json.loads(line).get("stage") == "qa_main"
+            ]
             assert models and models[0]["messages"][0]["type"] == "system"
             assert models[0]["tools"]
         else:

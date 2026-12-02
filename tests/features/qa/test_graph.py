@@ -15,7 +15,19 @@ from mailmgr.features.qa.graph import run
 from mailmgr.features.qa.ports import Identity, MailText, SearchOutcome
 from mailmgr.features.qa.verify import VerifyFailed
 
-from .fakes import BODY, SIGNATURES, Coverage, RoutedLlm, RoutedSearch, covered, row, setup, signed, tool
+from .fakes import (
+    BODY,
+    SIGNATURES,
+    Coverage,
+    RoutedLlm,
+    RoutedSearch,
+    covered,
+    row,
+    setup,
+    signed,
+    tool,
+    without_route,
+)
 
 
 def search_responses():
@@ -51,7 +63,7 @@ def test_text_only_reply_gets_correction_and_counts():
     deps = setup(LlmResult("직접 답", 1, "fake", "fake"), tool("submit_answer", answer="", not_found=[]))
     result = run("질문", deps=deps)
     assert result.main_calls == 2 and result.answer.outcome == "unknown"
-    assert "submit_answer" in deps.llm.calls[1][1][-1].text
+    assert "submit_answer" in without_route(deps.llm.calls)[1][1][-1].text
 
 
 def test_tool_call_written_as_text_is_taken_as_call():
@@ -107,7 +119,7 @@ def test_correction_names_unsourced_sentence_and_available_numbers():
         {"units": [{"n": 1, "supported": True}]},
     )
     result = run("몇 통?", deps=deps)
-    sent = str(deps.llm.calls[2][1][-1].content)
+    sent = str(without_route(deps.llm.calls)[2][1][-1].content)
     assert "- 1통입니다." in sent and "[1]" in sent and "submit_answer" in sent
     assert result.answer.removed_count == 0
 
@@ -338,7 +350,8 @@ def test_main_calls_never_exceed_max_calls():
     # 기본 한도는 20회(2026-11-29 사용자 결정 8 → 20).
     deps = setup(*([LlmResult("도구 없는 글", 1, "fake", "fake")] * 21))
     result = run("질문", deps=deps)
-    assert result.main_calls == 20 and result.llm_calls == 21
+    # 메인 20회 + 질문 분류 1회(도구 없는 글을 처음 볼 때)
+    assert result.main_calls == 20 and result.llm_calls == 22
     assert [t.name for t in deps.llm.calls[-1][2]] == ["submit_answer"]
 
 
