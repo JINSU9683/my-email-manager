@@ -7,7 +7,7 @@ import { useHint } from './hint.tsx'
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
 type StageRow = { stage: string; endpoint: string; model: string }
 
-/** 질문 탭 에이전트 일곱 단계의 연결·모델을 한 번에 바꾼다. 설정 → 에이전트 탭과 초기 구축 마법사 3단계가 함께 쓴다.
+/** 질문 탭 에이전트 여덟 단계의 연결·모델을 한 번에 바꾼다. 설정 → 에이전트 탭과 초기 구축 마법사 3단계가 함께 쓴다.
  *  revision이 바뀌면(마법사에서 연결·모델을 새로 저장하면) 목록을 다시 읽는다. */
 export function QaStageModels({ onChanged, revision = 0, intro, title = '한꺼번에 바꾸기' }: { onChanged?: () => void; revision?: number; intro?: string; title?: string }) {
   const [models, setModels] = useState<ModelItem[]>([])
@@ -36,15 +36,15 @@ export function QaStageModels({ onChanged, revision = 0, intro, title = '한꺼�
     setPending(true); setMessage('')
     try {
       await request('/qa/settings/stages', { endpoint, model }, undefined, 'PUT')
-      setCurrent({ stage: 'qa_main', endpoint, model }); onChanged?.(); setMessage('일곱 단계의 연결과 모델을 바꿨습니다.')
+      setCurrent({ stage: 'qa_main', endpoint, model }); onChanged?.(); setMessage('여덟 단계의 연결과 모델을 바꿨습니다.')
     } catch (e) { setMessage(errorText(e)) } finally { setPending(false) }
   }
-  return <section className="card setup-form" aria-label={title}><Titled title={title}><p>{intro ?? '일곱 단계의 연결과 모델을 한 번에 바꿉니다. 다음 질문부터 쓰입니다.'}</p></Titled>
+  return <section className="card setup-form" aria-label={title}><Titled title={title}><p>{intro ?? '여덟 단계의 연결과 모델을 한 번에 바꿉니다. 다음 질문부터 쓰입니다.'}</p></Titled>
     {current && <p className="muted">지금 질문 단계 모델: {current.endpoint} · {current.model}</p>}
     <label>한꺼번에 바꿀 연결<select disabled={pending} value={endpoint} onChange={e => { setEndpoint(e.target.value); setModel(models.find(m => m.endpoint === e.target.value)?.model ?? '') }}>{endpoints.map(ep => <option key={ep.name} value={ep.name}>{ep.name}</option>)}</select></label>
     <label>한꺼번에 바꿀 모델<select disabled={pending} value={model} onChange={e => setModel(e.target.value)}>{!model && <option value="">모델을 고르세요</option>}{models.filter(m => m.endpoint === endpoint).map(m => <option key={m.id} value={m.model}>{m.model}</option>)}</select>{modelHint.toggle}{modelHint.folded && modelHint.text}</label>
     {!modelHint.folded && modelHint.text}
-    <div className="actions"><button disabled={pending || !endpoint || !model} onClick={() => void apply()}>일곱 단계에 적용</button></div>
+    <div className="actions"><button disabled={pending || !endpoint || !model} onClick={() => void apply()}>여덟 단계에 적용</button></div>
     {message && <p role="status">{message}</p>}
   </section>
 }
