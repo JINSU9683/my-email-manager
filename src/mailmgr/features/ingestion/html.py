@@ -31,6 +31,7 @@ _BORDER_RE = re.compile(r"border-top\s*:\s*solid\s+#?(E1E1E1|B5C4DF)", re.I)
 _SEPARATOR_RE = re.compile(r"^\s*-{3,}\s*(Original Message|원본 메시지)\s*-{3,}\s*$", re.I)
 _HEADER_TEXT_RE = re.compile(r"(보낸\s*사람|From)\s*:", re.I)
 _MSO_IGNORE_RE = re.compile(r"mso-list\s*:\s*ignore", re.I)
+_LINE_BREAK_RE = re.compile(r"[\r\n]+")
 _LIST_MARK_RE = re.compile(r"^\s*(\d+[.)]|[•·▪◦●○■□-])[\s ]+")
 
 
@@ -128,6 +129,10 @@ def _header_of(tag: Tag) -> QuoteHeader:
 def _header_lines(tag: Tag) -> list[str]:
     # inline span/b 경계를 줄로 바꾸면 "(<span>공지</span>)"가 "("에서 잘린다.
     header = BeautifulSoup(str(tag), "lxml")
+    # 원문 글자 안의 줄바꿈은 브라우저처럼 공백이다. Outlook은 원문을 일정 길이에서 끊어 저장해
+    # 끊긴 자리가 "받는\n사람:"처럼 항목 이름 안이면 항목을 잃었다(2026-12-02 회사 PC).
+    for text in header.find_all(string=_LINE_BREAK_RE):
+        text.replace_with(_LINE_BREAK_RE.sub(" ", text))
     for br in header.find_all("br"):
         br.replace_with("\n")
     for block in header.find_all(["p", "div", "tr", "td"]):

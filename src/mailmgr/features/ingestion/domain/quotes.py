@@ -546,23 +546,41 @@ def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] |
     요소에 있으면, 머리에는 보낸 사람만 남고 나머지 줄이 인용 본문으로 들어가 원본을 찾지 못했다
     (2026-12-02 회사 PC). 머리에 아직 없던 항목 줄만 잇고(이미 있는 항목이 나오면 본문), 합친 결과가 머리
     블록 조건(보낸 사람 포함 세 항목 이상, 날짜나 제목 포함)을 채울 때만 쓴다. 고칠 것이 없으면 None.
+
+    Markdown에는 HTML 원문 글자 안의 줄바꿈이 남는다(Outlook은 원문을 일정 길이에서 끊어 저장한다,
+    2026-12-02 회사 PC). 그래서 빈 줄 없이 붙은 다음 줄과 공백으로 이어 항목 이름이 되는 줄("받는" +
+    "사람: …")은 한 줄로 합치고, 머리 줄 바로 뒤의 항목 이름 없는 줄은 앞 항목 값이 이어진 줄로 받는다.
+    빈 줄 뒤의 항목 이름 없는 줄은 본문이다.
     """
     head = [line for line in header.raw.splitlines() if line.strip()]
     seen = {key for line in head if (key := _line_key(line, ())) not in (None, "ignored")}
     lines = text.splitlines()
     taken: list[str] = []
     j = end = 0
+    attached = False  # 바로 앞 줄을 머리로 받았다(빈 줄 없이 이어짐)
     while j < len(lines) and len(taken) < 64:
-        if not lines[j].strip():
+        line = lines[j]
+        if not line.strip():
             j += 1  # 항목마다 문단이면 사이에 빈 줄이 낀다
+            attached = False
             continue
-        key = _line_key(lines[j], seen)
+        key = _line_key(line, seen)
+        step = 1
+        if key is None and j + 1 < len(lines) and lines[j + 1].strip():
+            merged = f"{line.rstrip()} {lines[j + 1].lstrip()}"
+            if (merged_key := _line_key(merged, seen)) is not None and merged_key not in seen:
+                line, key, step = merged, merged_key, 2
+        if key is None and attached:
+            taken.append(line)  # 앞 항목 값이 이어진 줄
+            j = end = j + 1
+            continue
         if key is None or key in seen:
             break
         if key != "ignored":
             seen.add(key)
-        taken.append(lines[j])
-        j = end = j + 1
+        taken.append(line)
+        j = end = j + step
+        attached = True
     if not taken or "from" not in seen or len(seen) < 3 or not {"sent", "subject"} & seen:
         return None
     return parse_header("\n".join(head + taken)), "\n".join(lines[end:]).strip("\n")

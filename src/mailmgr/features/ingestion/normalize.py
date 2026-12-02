@@ -67,7 +67,8 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 #     보낸 날짜 등이 첫 줄인 머리 블록, 구분선 뒤 빈 줄이 낀 머리 블록도 읽음
 #     한국어 시각 "10시 58분 30초"도 읽음
 # 11: HTML 인용 표시 요소가 머리 일부만 감쌀 때 바로 뒤에 이어진 머리 항목 줄까지 한 머리로 읽음
-NORMALIZER_VERSION = 11
+# 12: 인용 머리글에서 HTML 원문 글자 안의 줄바꿈(Outlook이 원문을 끊어 저장한 자리)을 공백으로 읽음
+NORMALIZER_VERSION = 12
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
