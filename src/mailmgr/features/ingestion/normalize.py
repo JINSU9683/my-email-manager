@@ -15,7 +15,7 @@ import hashlib
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from functools import partial
 from typing import Any
 
@@ -63,7 +63,9 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 7: 인용 머리글 인코딩 복원, 항목 이름·무시할 항목·한 줄 머리글·구분선 확장
 # 8: 코드 페이지를 모를 때와 잘못된 서유럽 표시를 보정할 때 CP949를 먼저 시도
 # 9: PT_STRING8 본문을 첫 NUL에서 끝내고 UTF-16 내용을 읽음, 이름이 깨진 인용 머리글을 값 모양으로 복구
-NORMALIZER_VERSION = 9
+# 10: 인용 머리글 영어 날짜를 구성 요소로 읽고(미국식 24시간제 등) 시각 뒤 시간대로 UTC를 계산,
+#     보낸 날짜 등이 첫 줄인 머리 블록, 구분선 뒤 빈 줄이 낀 머리 블록도 읽음
+NORMALIZER_VERSION = 10
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -335,7 +337,7 @@ class Normalizer:
                 local_times.append(h.sent_local + shift)
             want = normalize_subject(h.subject)
             for local in local_times:
-                sent = self._to_utc(local)
+                sent = self._to_utc(local, h.sent_offset)
                 rows = self.conn.execute(
                     "SELECT id, subject, sent_at FROM mail"
                     " WHERE is_restored = 0 AND id != ? AND sent_at IS NOT NULL"
@@ -399,7 +401,7 @@ class Normalizer:
 
     def _restored_mail(self, seg: Segment, parent_subject: str | None = None) -> int:
         h = seg.header or QuoteHeader(raw="")
-        sent = self._to_utc(h.sent_local) if h.sent_local else None
+        sent = self._to_utc(h.sent_local, h.sent_offset) if h.sent_local else None
         key_src = "\x1f".join(
             [
                 (h.sender_address or h.sender_name or ""),
@@ -799,8 +801,12 @@ class Normalizer:
         row: sqlite3.Row | None = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mail_id,)).fetchone()
         return row
 
-    def _to_utc(self, local: datetime) -> str:
-        aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()
+    def _to_utc(self, local: datetime, offset: int | None = None) -> str:
+        """머리 시각을 UTC로. 머리에 시간대가 적혀 있으면 그것을, 없으면 PC 시간대를 쓴다."""
+        if offset is not None:
+            aware = local.replace(tzinfo=timezone(timedelta(minutes=offset)))
+        else:
+            aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()
         return iso_utc(aware.astimezone(UTC)) or ""
 
 

@@ -116,7 +116,8 @@ _SEPARATOR_RE = re.compile(
     r"^\s*-{3,}\s*(Original Message|Reply Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$",
     re.I,
 )
-_UNDERSCORE_SEPARATOR_RE = re.compile(r"^\s*_{32,}\s*$")
+# HTML을 Markdown으로 바꾸면 밑줄이 `\_`로 바뀐다.
+_UNDERSCORE_SEPARATOR_RE = re.compile(r"^\s*+(?:\\?+_){32,}+\s*+$")
 
 # Gmail 한 줄 머리글: "2026년 8월 3일 (월) 오전 10:00, 이름 <주소>님이 작성:" / "On <날짜> 이름 <주소> wrote:"
 # Apple Mail 한국어 "2026. 8. 18. 오전 9:10, 이름 <주소> 작성:", 네이버 "…, 이름님이 작성한 메시지:"
@@ -159,10 +160,6 @@ _ISO_DATE_RE = re.compile(
     r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM|오전|오후)?",
     re.I,
 )
-# Apple Mail·Gmail: "August 7, 2026 at 4:50:00 PM GMT+9", "Fri, Aug 14, 2026 at 4:50 PM"
-_EN_AT_RE = re.compile(
-    r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s*(\d{4}),?\s+at\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?", re.I
-)
 _MONTHS = {
     name: n
     for n, names in enumerate(
@@ -184,20 +181,28 @@ _MONTHS = {
     )
     for name in names
 }
-_EN_DATE_FORMATS = (
-    "%A, %B %d, %Y %I:%M %p",
-    "%m/%d/%Y %I:%M %p",
-    "%m/%d/%Y %H:%M",
-    "%A, %B %d, %Y %I:%M:%S %p",
-    "%B %d, %Y %I:%M:%S %p",
-    "%B %d, %Y %I:%M %p",
-    "%a, %d %b %Y %H:%M:%S",
-    "%a, %d %b %Y %H:%M",
-    "%d %B %Y %H:%M",
-    "%A, %d %B %Y %H:%M",
-    "%d %B %Y %H:%M:%S",
-    "%A, %d %B %Y %H:%M:%S",
+# 영어 날짜는 형식 목록 대신 구성 요소로 읽는다(2026-12-02: 형식마다 하나씩 더하다 미국식 24시간제가 빠졌다).
+# 요일·월 이름·일·네 자리 연도는 순서와 상관없고, 시각(12·24시간제)과 그 뒤 시간대를 따로 찾는다.
+_WEEKDAYS = frozenset(
+    {
+        *("mon", "monday", "tue", "tues", "tuesday", "wed", "weds", "wednesday"),
+        *("thu", "thur", "thurs", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday"),
+    }
 )
+_DATE_FILLERS = frozenset({"at", "on", "the", "of"})
+_EN_TIME_RE = re.compile(
+    r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])(?:\s*+([ap])\.?\s?m\b\.?)?", re.I
+)
+# 시각 바로 뒤의 시간대. 오프셋은 UTC에서 동쪽으로 몇 분인지다.
+_TZ_RE = re.compile(
+    r"[\s,]*+\(?\s*+(?:(?:GMT|UTC)\s*+(?P<s1>[+-])\s*+(?P<h1>\d{1,2})(?::?(?P<m1>\d{2}))?"
+    r"|(?P<s2>[+-])(?P<h2>\d{2}):?(?P<m2>\d{2})(?!\d)|(?P<name>GMT|UTC|Z|KST|JST)(?![A-Za-z]))",
+    re.I,
+)
+_TZ_NAMES = {"gmt": 0, "utc": 0, "z": 0, "kst": 540, "jst": 540}
+_DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[A-Za-z]+|\S", re.I)
+# 숫자 날짜: '/'는 미국식 월/일/연, '.'은 유럽식 일.월.연. 연-월-일은 _ISO_DATE_RE가 먼저 읽는다.
+_NUM_DATE_RE = re.compile(r"(?<![\d./])(\d{1,2})([/.])(\d{1,2})\2(\d{4})(?![\d./])")
 
 
 @dataclass(frozen=True)
@@ -217,6 +222,8 @@ class QuoteHeader:
     cc: tuple[Person, ...] = ()
     # 이름이 깨진 머리에서 오전·오후 표시도 깨져 12시간 뒤(12시는 앞) 시각일 수도 있다
     sent_hour_ambiguous: bool = False
+    # 머리에 적힌 시간대(UTC에서 동쪽으로 분). 없으면 PC 시간대로 본다.
+    sent_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -256,35 +263,90 @@ def parse_address(value: str) -> tuple[str | None, str | None]:
 
 
 def parse_date(value: str) -> datetime | None:
+    """머리에 적힌 현지 시각(시간대 없음)."""
+    return parse_datetime(value)[0]
+
+
+def parse_datetime(value: str) -> tuple[datetime | None, int | None]:
+    """(머리에 적힌 현지 시각, 시각 뒤에 적힌 시간대 오프셋 분 또는 None)."""
     try:
-        return _parse_date(value)
+        return _parse_date(value.replace("\xa0", " ").strip())
     except ValueError:
         # 날짜 형식은 맞지만 달·일 등이 범위를 벗어나도 인용 전체를 버리지 않는다.
-        return None
+        return None, None
 
 
-def _parse_date(value: str) -> datetime | None:
-    value = value.strip()
+def _parse_date(value: str) -> tuple[datetime | None, int | None]:
     m = _KO_DATE_RE.search(value)
     if m:
         y, mo, d, ampm, hh, mm, ss = m.groups()
-        return datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
+        when = datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
+        return when, _offset_after(value, m.end())[0]
     m = _ISO_DATE_RE.search(value)
     if m:
         y, mo, d, before, hh, mm, ss, after = m.groups()
         year = int(y) + (2000 if len(y) == 2 else 0)
-        return datetime(year, int(mo), int(d), _hour(int(hh), before or after), int(mm), int(ss or 0))
-    m = _EN_AT_RE.search(value)
-    if m and m.group(1).lower() in _MONTHS:
-        mon, d, y, hh, mm, ss, ampm = m.groups()
-        hour = _hour(int(hh), ampm.upper()) if ampm else int(hh)
-        return datetime(int(y), _MONTHS[mon.lower()], int(d), hour, int(mm), int(ss or 0))
-    for fmt in _EN_DATE_FORMATS:
-        try:
-            return datetime.strptime(value, fmt)
-        except ValueError:
+        when = datetime(year, int(mo), int(d), _hour(int(hh), before or after), int(mm), int(ss or 0))
+        return when, _offset_after(value, m.end())[0]
+    return _parse_parts(value)
+
+
+def _parse_parts(value: str) -> tuple[datetime | None, int | None]:
+    """영어·숫자 날짜를 구성 요소로 읽는다. 날짜와 상관없는 낱말이 섞이면 읽지 않는다."""
+    t = _EN_TIME_RE.search(value)
+    if t is None:
+        return None, None
+    hh, mm, ss, ampm = t.groups()
+    hour = _hour(int(hh), f"{ampm}m" if ampm else None)
+    offset, end = _offset_after(value, t.end())
+    rest = re.sub(r"\([^()]*\)", " ", value[: t.start()] + " " + value[end:])
+    numeric = _NUM_DATE_RE.search(rest)
+    year = month = day = None
+    if numeric:
+        a, sep, b, y = numeric.groups()
+        first, second = int(a), int(b)
+        year = int(y)
+        month, day = (second, first) if sep == "." or first > 12 else (first, second)
+        rest = rest[: numeric.start()] + " " + rest[numeric.end() :]
+    for token in _DATE_TOKEN_RE.findall(rest):
+        word = token.lower()
+        if word in _WEEKDAYS or word in _DATE_FILLERS or word in {",", ".", "-"}:
             continue
-    return None
+        if word in _MONTHS and month is None:
+            month = _MONTHS[word]
+        elif token[0].isdigit():
+            digits = re.match(r"\d+", token)[0]  # type: ignore[index]
+            if len(digits) == 4 and year is None and digits == token:
+                year = int(digits)
+            elif len(digits) <= 2 and day is None:
+                day = int(digits)
+            else:
+                return None, None
+        else:
+            return None, None
+    if year is None or month is None or day is None:
+        return None, None
+    return datetime(year, month, day, hour, int(mm), int(ss or 0)), offset
+
+
+def _offset_after(value: str, position: int) -> tuple[int | None, int]:
+    """시각 바로 뒤의 시간대 (오프셋 분, 끝 위치). 없으면 (None, position)."""
+    m = _TZ_RE.match(value, position)
+    if m is None:
+        return None, position
+    if m.group("name"):
+        minutes = _TZ_NAMES[m.group("name").lower()]
+    else:
+        sign, hours, mins = (
+            (m.group("s1"), m.group("h1"), m.group("m1")) if m.group("s1") else m.group("s2", "h2", "m2")
+        )
+        if int(hours) > 14 or int(mins or 0) >= 60:
+            return None, position
+        minutes = (int(hours) * 60 + int(mins or 0)) * (-1 if sign == "-" else 1)
+    end = m.end()
+    if value[m.start() : end].lstrip(" ,").startswith("(") and value[end : end + 1] == ")":
+        end += 1
+    return minutes, end
 
 
 def _hour(h: int, ampm: str | None) -> int:
@@ -340,6 +402,7 @@ def parse_header(text: str) -> QuoteHeader:
         to=_people(fields.get("to", ""), lost=("to" in lost)),
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
         sent_hour_ambiguous=ambiguous,
+        sent_offset=parse_datetime(fields["sent"])[1] if sent is not None else None,
     )
 
 
@@ -435,8 +498,9 @@ def parse_wrote(line: str) -> QuoteHeader:
     if not m:
         return QuoteHeader(raw=line.strip())
     name, addr = parse_address(_header_value(m.group(2)))
+    sent, offset = parse_datetime(m.group(1))
     return QuoteHeader(
-        raw=line.strip(), sender_name=name, sender_address=addr, sent_local=parse_date(m.group(1))
+        raw=line.strip(), sender_name=name, sender_address=addr, sent_local=sent, sent_offset=offset
     )
 
 
@@ -459,15 +523,26 @@ def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
     lines = text.splitlines()
     if lines and all(line.lstrip().startswith(">") for line in lines if line.strip()):
         lines = [re.sub(r"^\s*>\s?", "", line) for line in lines]
-    # HTML 변환은 항목(div)마다 빈 줄을 넣는다. 머리 항목 사이의 빈 줄은 건너뛴다.
     k = 0
     while k < len(lines) and (not lines[k].strip() or _FORWARD_LINE_RE.match(lines[k])):
         k += 1
+    found = _spaced_header_block(lines, k)
+    if found is None:
+        return None
+    block, j = found
+    return parse_header("\n".join(block)), "\n".join(lines[j:]).strip("\n")
+
+
+def _spaced_header_block(lines: list[str], k: int) -> tuple[list[str], int] | None:
+    """k번째 줄부터 항목 사이 빈 줄을 건너뛰며 머리 블록을 읽는다: (빈 줄을 뺀 머리 줄, 다음 줄 번호).
+
+    HTML 변환은 항목(p·div)마다 빈 줄을 넣는다. 머리 블록 조건은 `_header_block_at`과 같다.
+    """
     block: list[str] = []
     j = k
     current = None
     seen: set[str] = set()
-    while j < len(lines):
+    while j < len(lines) and j - k <= 128:
         if not lines[j].strip():
             ahead = next((n for n in range(j, len(lines)) if lines[n].strip()), None)
             if ahead is None or _line_key(lines[ahead], seen) is None:
@@ -484,7 +559,7 @@ def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
         j += 1
     if not block or _header_block_at(block, 0) != len(block):
         return None
-    return parse_header("\n".join(block)), "\n".join(lines[j:]).strip("\n")
+    return block, j
 
 
 def parse_people(value: str) -> tuple[Person, ...]:
@@ -554,15 +629,16 @@ def _ignored_continuation(line: str, following: list[str]) -> bool:
     return False
 
 
-def _header_block_at(lines: list[str], i: int, *, any_start: bool = False) -> int:
+def _header_block_at(lines: list[str], i: int) -> int:
     """i번째 줄에서 머리 블록이 시작하면 블록의 끝(다음 줄 번호)을, 아니면 -1을 돌려준다.
 
-    "보낸 사람:"으로 시작하고 바로 뒤에 날짜·받는 사람·제목 항목이 이어져야 머리 블록이다.
-    본문에 "보낸 사람:"이라는 글자만 있는 경우를 걸러 내려는 것이다.
+    머리 항목(보낸 사람·보낸 날짜·받는 사람·참조·제목) 줄로 시작해 빈 줄 없이 이어진 줄들이 보낸 사람을 포함한
+    세 항목 이상이고 날짜나 제목이 있어야 머리 블록이다. 항목 순서는 상관없다(2026-12-02: 보낸 날짜가 첫 줄인
+    머리는 날짜 줄이 새 본문에 남고 보낸 시각을 잃었다).
+    본문에 "보낸 사람:" 같은 글자만 있는 경우를 걸러 낸다.
     """
     first = _line_key(lines[i], ())
-    # 구분선 바로 뒤에서는 제목·날짜부터 시작하는 머리 블록도 받는다(Thunderbird·네이버 "전달된 메시지")
-    if first in (None, "ignored") or (first != "from" and not any_start):
+    if first in (None, "ignored"):
         return -1
     j = i + 1
     seen = {first}
@@ -711,11 +787,22 @@ def _split_flat(text: str) -> list[Segment]:
             continue
         separator = _SEPARATOR_RE.match(line)
         if separator or _UNDERSCORE_SEPARATOR_RE.match(line):
-            end = _header_block_at(lines, i + 1, any_start=True) if i + 1 < len(lines) else -1
-            if end > 0:
+            # 구분선과 머리 사이, 머리 항목 사이의 빈 줄은 건너뛴다. 구분선이 따로 문단인 HTML은
+            # 글자로 풀면 빈 줄이 생겨 머리를 따로 읽었고, 보낸 사람으로 시작하지 않는 머리는
+            # 보낸 시각을 잃었다(2026-12-02).
+            k = i + 1
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            end = _header_block_at(lines, k) if k < len(lines) else -1
+            spaced = None if end > 0 or k >= len(lines) else _spaced_header_block(lines, k)
+            if end > 0 or spaced is not None:
                 flush()
                 kind = "quote"
-                header = parse_header("\n".join(lines[i + 1 : end]))
+                if spaced is not None:
+                    head_lines, end = spaced
+                else:
+                    head_lines = lines[k:end]
+                header = parse_header("\n".join(head_lines))
                 i = end
                 continue
             if separator:
