@@ -6,7 +6,7 @@ from mailmgr.features.qa import graph
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.tools import Executor
 
-from .fakes import BODY, Coverage, covered, setup, signed, tool
+from .fakes import BODY, Coverage, covered, setup, signed, tool, without_route
 
 QUESTION = "  납품일은  언제인가요? "
 NOTICE = (
@@ -201,8 +201,9 @@ def test_rule_4_rejects_unsourced_answer_before_forcing_search():
     result = graph.run(QUESTION, deps=deps)
 
     assert result.main_calls == 3 and len(forced_steps(result)) == 1
-    assert "아래 문장 끝에 근거 번호가 없어" in deps.llm.calls[1][1][-1].text
-    assert deps.llm.calls[3][1][-1].text.startswith(NOTICE)
+    calls = without_route(deps.llm.calls)
+    assert "아래 문장 끝에 근거 번호가 없어" in calls[1][1][-1].text
+    assert calls[3][1][-1].text.startswith(NOTICE)
 
 
 def test_graph_truncates_forced_query_to_2000_chars():

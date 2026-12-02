@@ -20,6 +20,7 @@ AGENT_STAGES = (
     "qa_inquiry",
     "qa_compact",
     "qa_coverage",
+    "qa_route",
 )
 type QaRoutes = dict[str, tuple[StageConfig, Endpoint]]
 _remote_routes: ContextVar[QaRoutes | None] = ContextVar("qa_remote_routes", default=None)

@@ -200,6 +200,7 @@ def default_stages() -> dict[str, StageConfig]:
         ("qa_inquiry", 512, 30),
         ("qa_compact", 1024, 45),
         ("qa_coverage", 512, 30),
+        ("qa_route", 256, 30),
     ):
         stages.append(
             StageConfig(
@@ -216,7 +217,7 @@ def default_stages() -> dict[str, StageConfig]:
                 retries=1,
                 thinking=False,
                 response_format="json"
-                if name in {"qa_semantic_search", "qa_verify", "qa_inquiry", "qa_coverage"}
+                if name in {"qa_semantic_search", "qa_verify", "qa_inquiry", "qa_coverage", "qa_route"}
                 else None,
                 # 서브 에이전트·판정은 같은 입력에 같은 판단을 내도록 0(P3 개선 2차). 메인은 모델 기본값.
                 temperature=None if name == "qa_main" else 0.0,

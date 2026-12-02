@@ -69,6 +69,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
                 "qa_inquiry",
                 "qa_compact",
                 "qa_coverage",
+                "qa_route",
             }
             else "general",
             prompt_path=str(get_store().config.path(f"prompts/{st.stage}.md")),

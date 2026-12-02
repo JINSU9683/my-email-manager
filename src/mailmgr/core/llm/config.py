@@ -506,8 +506,17 @@ def stage_default(config: ConfigStore, stage: str, endpoint: str | None = None) 
     return for_endpoint(default, ep)
 
 
+# 설정 파일에 없으면 연결·모델을 다른 단계에서 따르는 단계. 단계가 생기기 전에 모델을 고른 설정이
+# 로컬 기본값으로 떨어지지 않게 한다(2026-12-02 질문 분류는 답 점검을 따른다).
+_FOLLOWS = {"qa_route": "qa_coverage"}
+
+
 def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     row = _stage_rows(config, stage).get(stage)
+    if row is None and (source := _FOLLOWS.get(stage)) is not None:
+        followed = _stage_rows(config, source).get(source)
+        if followed and followed.get("endpoint") and followed.get("model"):
+            row = {"endpoint": followed["endpoint"], "model": followed["model"]}
     default = stage_default(config, stage, (row or {}).get("endpoint"))
     if default is not None:
         # 재시도 생각 모드는 패키지가 정한다. 화면에 칸이 없고 저장된 행은 저장 때 기본값을 굳혀 기본값 변경이
