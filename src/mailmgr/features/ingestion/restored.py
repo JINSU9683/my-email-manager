@@ -9,6 +9,7 @@ from typing import Any
 from mailmgr.core.events import MAIL_NORMALIZED, publish
 from mailmgr.core.store import BlobStore
 from mailmgr.features.ingestion.domain.quotes import parse_header, restored_subject
+from mailmgr.features.ingestion.excerpt import quote_excerpt
 from mailmgr.features.ingestion.locations import mail_locations
 from mailmgr.features.ingestion.normalize import Normalizer
 
@@ -55,14 +56,15 @@ def inspect_quote(
         "raw_quote_html": None,
         "raw_quote_text": None,
         "source_html": None,
+        "source_excerpt": None,
     }
     sources = sources if sources is not None else {}
     try:
         pid = block["mail_id"]
         if pid not in sources:
-            body, segments = Normalizer(conn, blobs).inspect_source(pid)
-            sources[pid] = body, [s for s in segments if s.kind == "quote"]
-        body, quotes = sources[pid]
+            sources[pid] = Normalizer(conn, blobs).inspect_source(pid)
+        body, segments = sources[pid]
+        quotes = [s for s in segments if s.kind == "quote"]
         ordinal = conn.execute(
             "SELECT count(*) FROM body_block WHERE mail_id=? AND kind='quote' AND seq<?",
             (pid, block["seq"]),
@@ -75,6 +77,7 @@ def inspect_quote(
                 parsed_header=asdict(matched.header or stored),
                 raw_quote_html=matched.raw_html,
                 raw_quote_text=matched.text,
+                source_excerpt=quote_excerpt(body, segments, matched),
             )
         else:
             item["source_error"] = "QuoteNotFound"

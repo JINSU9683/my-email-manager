@@ -65,6 +65,20 @@ def test_diagnostics_and_escaped_html(env: tuple, tmp_path: Path) -> None:
         )
         assert page.evaluate("window.pwned") is None
         assert page.locator("img, iframe").count() == 0
+        # 진단 파일은 글자 파일로 내려받는다(열어도 HTML이 실행되지 않음).
+        with page.expect_download() as info:
+            panel.get_by_role("button", name="실패 부분 받기", exact=True).click()
+        assert info.value.suggested_filename == f"quote-failure-{mid}-1.txt"
+        report = Path(info.value.path()).read_text(encoding="utf-8-sig")
+        assert "찾은 방법: 인용 표시 요소 시작" in report
+        assert "===== 실패 지점부터" in report and "divRplyFwdMsg" in report
+        assert "===== 정규화한 인용 본문 =====" in report
+        with page.expect_download() as info:
+            panel.get_by_role("button", name="원본 HTML 전체 받기", exact=True).click()
+        assert info.value.suggested_filename == f"mail-{mid}-source.txt"
+        source = Path(info.value.path()).read_text(encoding="utf-8-sig")
+        assert "<script>window.pwned=true</script>" in source
+        assert page.evaluate("window.pwned") is None
         page.screenshot(path=str(tmp_path / "quote-failures-desktop.png"), full_page=True)
         page.get_by_role("button", name="복원된 메일", exact=True).click()
         sync_api.expect(row).to_have_count(1)

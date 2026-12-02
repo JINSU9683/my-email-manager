@@ -489,6 +489,10 @@ def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
         assert detail["parsed_header"]["subject"] == "이전 제목 이어진 제목"
         assert "인용 본문" in detail["raw_quote_text"]
         assert "divRplyFwdMsg" in detail["raw_quote_html"]
+        excerpt = detail["source_excerpt"]
+        assert excerpt["kind"] == "html" and excerpt["how"] == "marker"
+        assert excerpt["after"].startswith("<div") and "divRplyFwdMsg" in excerpt["after"][:80]
+        assert excerpt["before"] == detail["source_html"][max(0, excerpt["point"] - 500) : excerpt["point"]]
         assert "<script>alert(1)</script>" in detail["source_html"]
         assert detail["parent_copies"] == [
             {"source": "시험 사본", "folder": "받은 편지함", "status": "present"}
