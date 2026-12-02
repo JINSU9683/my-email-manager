@@ -6,7 +6,8 @@ type Header = { sender_name: string | null; sender_address: string | null; sent_
 type Missing = 'sender' | 'sent' | 'to'
 type Failure = { mail_id: number; seq: number; subject: string | null; sender_name: string | null; sender_address: string | null; sent_at: string | null; missing: Missing[]; header_raw: string; parsed: Header; preview: string }
 type Copy = { source: string | null; folder: string | null; status: string }
-type Source = { parsed_header: Header; raw_quote_text: string | null; raw_quote_html: string | null; source_html: string | null; source_error?: string }
+type Excerpt = { kind: 'html' | 'text'; how: 'marker' | 'anchor' | 'range_start'; point: number; length: number; before: string; after: string }
+type Source = { parsed_header: Header; raw_quote_text: string | null; raw_quote_html: string | null; source_html: string | null; source_excerpt: Excerpt | null; source_error?: string }
 type Detail = Failure & Source & { parent_copies: Copy[] }
 type Restored = { id: number; subject: string | null; sender_name: string | null; sender_address: string | null; sent_at: string | null; parent_count: number }
 type RestoredDetail = { mail_id: number; subject: string | null; parents: (Source & { parent_id: number; stored_header: Header; parent_subject: string | null; parent_sender_name: string | null; parent_sender_address: string | null; parent_sent_at: string | null; parent_copies: Copy[] })[] }
@@ -31,6 +32,37 @@ function reparseLine(job: Reparse) {
 }
 const COPY_STATES: Record<string, string> = { removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '가져올 곳 등록 해제' }
 const locations = (copies: Copy[]) => copies.length ? copies.map(c => `${c.source ?? '가져올 곳 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'
+
+const HOW: Record<Excerpt['how'], string> = { marker: '인용 표시 요소 시작', anchor: '머리글·본문 낱말을 원문에서 찾은 자리', range_start: '낱말을 찾지 못해 범위 시작' }
+
+// 진단 파일은 누를 때만 화면에서 만든다. 열어도 HTML이 실행되지 않게 글자 파일로 저장한다(수집 설계 "실패 부분 받기").
+function saveText(name: string, text: string) {
+  const url = URL.createObjectURL(new Blob([String.fromCharCode(0xfeff), text], { type: 'text/plain;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function failureReport(d: Detail) {
+  const e = d.source_excerpt
+  const lines = [
+    '메일 매니저 파싱 실패 진단 파일',
+    `메일 번호: ${d.mail_id} · 인용 순번: ${d.seq}`,
+    `제목: ${d.subject ?? '제목 없음'}`,
+    `빠진 항목: ${d.missing.map(key => LABEL[key]).join(', ') || '없음'}`,
+    '', '===== 저장된 머리글 원문 =====', d.header_raw || '(머리글 없음)', '',
+  ]
+  if (e) lines.push(
+    `원문 종류: ${e.kind === 'html' ? 'HTML' : '추출한 글'} · 실패 지점: ${e.point}/${e.length}자 · 찾은 방법: ${HOW[e.how]}`,
+    `===== 실패 지점 앞 ${e.before.length}자 =====`, e.before,
+    `===== 실패 지점부터 ${e.after.length}자 =====`, e.after,
+  )
+  else lines.push(`원문 발췌 없음${d.source_error ? ` (${d.source_error})` : ''}`)
+  lines.push('', '===== 정규화한 인용 본문 =====', d.raw_quote_text ?? '(원본 인용을 읽지 못함)')
+  return lines.join('\n')
+}
 
 // 인용을 담은 원래 메일: Outlook에서 원천을 찾을 수 있게 위치까지 보인다.
 function Origin({ id, subject, sender, sent, copies }: { id: number; subject: string | null; sender: string; sent: string | null; copies: Copy[] }) {
@@ -155,7 +187,7 @@ export function QuoteFailuresView() {
       {!loading && (mode === 'failed' ? page?.items.length === 0 : restored?.items.length === 0) && <p>해당 인용이 없습니다.</p>}
       {(mode === 'failed' ? page?.next_cursor : restored?.next_cursor) && <button disabled={loading} onClick={() => void more()}>더 보기</button>}
     </div><div aria-label="인용 진단 상세" aria-live="polite">
-      {detail && <><h3>{detail.subject || '제목 없음'}</h3><p>{detail.missing.map(key => LABEL[key]).join(' · ')}</p><Origin id={detail.mail_id} subject={detail.subject} sender={person({ name: detail.sender_name, address: detail.sender_address })} sent={detail.sent_at} copies={detail.parent_copies} /><h4>저장된 머리글 읽기 결과</h4><Parsed header={detail.parsed} /><h4>머리글 원문</h4><pre>{detail.header_raw || '머리글 없음'}</pre><SourceView source={detail} /><div className="actions"><a href={`/mail/${detail.mail_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a><button disabled={reparsing} onClick={() => void reparse({ mail_ids: [detail.mail_id] })}>이 메일 다시 파싱</button></div></>}
+      {detail && <><h3>{detail.subject || '제목 없음'}</h3><p>{detail.missing.map(key => LABEL[key]).join(' · ')}</p><Origin id={detail.mail_id} subject={detail.subject} sender={person({ name: detail.sender_name, address: detail.sender_address })} sent={detail.sent_at} copies={detail.parent_copies} /><h4>저장된 머리글 읽기 결과</h4><Parsed header={detail.parsed} /><h4>머리글 원문</h4><pre>{detail.header_raw || '머리글 없음'}</pre><SourceView source={detail} /><div className="actions"><button onClick={() => saveText(`quote-failure-${detail.mail_id}-${detail.seq}.txt`, failureReport(detail))}>실패 부분 받기</button>{detail.source_html && <button onClick={() => saveText(`mail-${detail.mail_id}-source.txt`, detail.source_html ?? '')}>원본 HTML 전체 받기</button>}</div><p className="muted">받은 파일에는 회사 메일 원문과 주소가 들어 있습니다. 밖으로 보낼 때 주의하세요.</p><div className="actions"><a href={`/mail/${detail.mail_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a><button disabled={reparsing} onClick={() => void reparse({ mail_ids: [detail.mail_id] })}>이 메일 다시 파싱</button></div></>}
       {restoredDetail && <><h3>{restoredDetail.subject || '제목 없음'}</h3>{restoredDetail.parents.map((parent, index) => <article key={`${parent.parent_id}/${index}`}><Origin id={parent.parent_id} subject={parent.parent_subject} sender={person({ name: parent.parent_sender_name, address: parent.parent_sender_address })} sent={parent.parent_sent_at} copies={parent.parent_copies} /><h4>제목 비교</h4><table><tbody><tr><th>저장된 제목</th><td>{value(restoredDetail.subject)}</td></tr><tr><th>머리글 원문의 제목 줄</th><td><pre>{subjectLines(parent.stored_header.raw)}</pre></td></tr><tr><th>원본 다시 읽은 제목</th><td>{value(parent.parsed_header.subject)}</td></tr></tbody></table><h4>저장된 머리글 읽기 결과</h4><Parsed header={parent.stored_header} /><h4>머리글 원문</h4><pre>{parent.stored_header.raw}</pre><SourceView source={parent} /><a href={`/mail/${parent.parent_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></article>)}</>}
       {!selected && <p className="muted">목록에서 인용을 선택하세요.</p>}
     </div></div>

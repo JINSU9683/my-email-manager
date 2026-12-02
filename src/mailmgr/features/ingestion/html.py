@@ -27,6 +27,7 @@ from mailmgr.features.ingestion.domain.quotes import (
 )
 
 _MARK = "data-mailmgr-q"
+_MARK_RE = re.compile(r'data-mailmgr-q="(\d+)"')
 _BORDER_RE = re.compile(r"border-top\s*:\s*solid\s+#?(E1E1E1|B5C4DF)", re.I)
 _SEPARATOR_RE = re.compile(r"^\s*-{3,}\s*(Original Message|원본 메시지)\s*-{3,}\s*$", re.I)
 _HEADER_TEXT_RE = re.compile(r"(보낸\s*사람|From)\s*:", re.I)
@@ -35,8 +36,8 @@ _LINE_BREAK_RE = re.compile(r"[\r\n]+")
 _LIST_MARK_RE = re.compile(r"^\s*(\d+[.)]|[•·▪◦●○■□-])[\s ]+")
 
 
-def clean(html: str) -> BeautifulSoup:
-    soup = BeautifulSoup(html, "lxml")
+def clean(html: str, parser: str = "lxml") -> BeautifulSoup:
+    soup = BeautifulSoup(html, parser)
     for t in soup(["script", "style", "head", "meta", "link", "title", "xml"]):
         t.decompose()
     for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
@@ -83,6 +84,38 @@ def _markers(soup: BeautifulSoup) -> list[Tag]:
             continue
         found.append(tag)
     return found
+
+
+def marker_index(raw_html: str | None) -> int | None:
+    """`split_html`이 자른 인용 조각 HTML에서 그 조각을 연 표시 요소의 순번.
+
+    표시 요소로 자른 조각이 아니면 None.
+    """
+    found = _MARK_RE.search(raw_html or "")
+    return int(found.group(1)) if found else None
+
+
+def marker_offsets(html: str) -> list[int] | None:
+    """원문 HTML에서 표시 요소 시작 태그의 글자 위치(`split_html`의 표시 요소 순서). 진단 발췌 전용.
+
+    lxml은 원문 위치를 주지 않아 위치를 아는 `html.parser`로 다시 읽는다. 두 파서가 같은 표시 요소 목록을
+    내지 않으면(어긋난 HTML) 위치를 믿을 수 없으므로 None이다.
+    """
+    located = _markers(clean(html, "html.parser"))
+    if [_marker_key(t) for t in located] != [_marker_key(t) for t in _markers(clean(html))]:
+        return None
+    line_starts = [0, *(m.end() for m in re.finditer(r"\n", html))]
+    offsets = []
+    for tag in located:
+        if tag.sourceline is None or tag.sourcepos is None:
+            return None
+        offsets.append(line_starts[tag.sourceline - 1] + tag.sourcepos)
+    return offsets
+
+
+def _marker_key(tag: Tag) -> tuple[str, str, tuple[str, ...]]:
+    tag_id = tag.get("id")
+    return tag.name, tag_id if isinstance(tag_id, str) else "", tuple(tag.get("class") or [])
 
 
 def _classes(tag: Tag) -> set[str]:
