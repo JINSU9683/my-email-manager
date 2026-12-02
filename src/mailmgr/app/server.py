@@ -236,7 +236,7 @@ def create_app(settings: Settings) -> FastAPI:
         )
 
     app.include_router(api)
-    app.include_router(quote_failures_router(lambda: holder["store"]))
+    app.include_router(quote_failures_router(lambda: holder["store"], lambda: worker))
     app.include_router(triage_router(lambda: holder["store"]))
     app.include_router(reset_router(lambda: holder["store"], settings, lambda: app.state.request_restart()))
     app.include_router(build_router(lambda: holder["store"], lambda: worker, downloads, settings))

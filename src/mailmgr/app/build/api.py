@@ -540,6 +540,20 @@ def office_pending(store: Store) -> int:
     )
 
 
+async def write_via[R](worker: BuildWorker, action: Callable[[Store], R]) -> R:
+    """요청 쪽 연결의 짧은 트랜잭션으로 바로 쓰고 적재 스레드를 깨운다(적재를 기다리지 않는다).
+
+    이벤트 루프는 막지 않는다. 적재가 쓰기 잠금을 잠금 대기 시간보다 오래 쥐고 있으면(트랜잭션 안에서
+    모델을 부르는 이전 방식의 작업) 적재 스레드 대기열로 넘겨 다음 항목 경계에서 쓴다.
+    """
+    try:
+        return await asyncio.to_thread(worker.write_now, action)
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+        return await asyncio.wrap_future(worker.execute(action))
+
+
 def make_router(
     get_store: Callable[[], Store],
     get_worker: Callable[[], BuildWorker],
@@ -560,18 +574,7 @@ def make_router(
         return {"status": "ok"}
 
     async def write(action: Callable[[Store], T]) -> T:
-        """요청 쪽 연결의 짧은 트랜잭션으로 바로 쓰고 적재 스레드를 깨운다(적재를 기다리지 않는다).
-
-        이벤트 루프는 막지 않는다. 적재가 쓰기 잠금을 잠금 대기 시간보다 오래 쥐고 있으면(트랜잭션 안에서
-        모델을 부르는 이전 방식의 작업) 적재 스레드 대기열로 넘겨 다음 항목 경계에서 쓴다.
-        """
-        worker = get_worker()
-        try:
-            return await asyncio.to_thread(worker.write_now, action)
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc) and "busy" not in str(exc):
-                raise
-            return await asyncio.wrap_future(worker.execute(action))
+        return await write_via(get_worker(), action)
 
     async def submit(kind: str, ids: list[int] | None = None, **kwargs: Any) -> dict[str, Any]:
         bid = await write(lambda store: enqueue(store, kind, ids, **kwargs))

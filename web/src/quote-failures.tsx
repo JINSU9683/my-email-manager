@@ -10,11 +10,25 @@ type Source = { parsed_header: Header; raw_quote_text: string | null; raw_quote_
 type Detail = Failure & Source & { parent_copies: Copy[] }
 type Restored = { id: number; subject: string | null; sender_name: string | null; sender_address: string | null; sent_at: string | null; parent_count: number }
 type RestoredDetail = { mail_id: number; subject: string | null; parents: (Source & { parent_id: number; stored_header: Header; parent_subject: string | null; parent_sender_name: string | null; parent_sender_address: string | null; parent_sent_at: string | null; parent_copies: Copy[] })[] }
-type Page = { items: Failure[]; counts: Record<'total' | Missing, number>; next_cursor: string | null }
+type Page = { items: Failure[]; counts: Record<'total' | Missing, number>; mail_counts: Record<'total' | Missing, number>; next_cursor: string | null }
+type ReparseState = 'queued' | 'running' | 'paused' | 'done' | 'failed' | 'cancelled'
+type Reparse = { id: number; state: ReparseState; done: number; total: number; result: Record<'parsed' | 'fixed' | 'still' | 'errors', number> }
+const ACTIVE: ReparseState[] = ['queued', 'running', 'paused']
 type RestoredPage = { items: Restored[]; next_cursor: string | null }
 const LABEL: Record<Missing, string> = { sender: '보낸 사람 없음', sent: '보낸 시각 없음', to: '받는 사람 없음' }
 const person = (p: Person) => [p.name, p.address].filter(Boolean).join(' ')
 const value = (v: string | null | undefined) => v || '못 읽음'
+// 다시 파싱 빌드의 진행·결과 한 줄(수집 설계 "인용 진단에서 다시 파싱").
+function reparseLine(job: Reparse) {
+  const count = `${job.done}/${job.total}통`
+  if (job.state === 'queued') return `다시 파싱 대기 중 · ${count} · 앞선 가져오기가 끝나면 시작합니다`
+  if (job.state === 'running') return `다시 파싱 중 · ${count}`
+  if (job.state === 'paused') return `다시 파싱 일시정지 · ${count} · 상단 상태 배지에서 재개하세요`
+  if (job.state === 'failed') return '다시 파싱을 끝내지 못했습니다. 상단 상태 배지에서 다시 시도하세요.'
+  if (job.state === 'cancelled') return `다시 파싱을 취소했습니다 · ${count}`
+  const r = job.result
+  return `다시 파싱 ${r.parsed}통 · 복원 또는 연결 ${r.fixed}통 · 여전히 실패 ${r.still}통 · 오류 ${r.errors}통`
+}
 const COPY_STATES: Record<string, string> = { removed_from_mailbox: '메일함에서 사라짐', outside_offline_window: '오프라인 기간 밖', source_unregistered: '가져올 곳 등록 해제' }
 const locations = (copies: Copy[]) => copies.length ? copies.map(c => `${c.source ?? '가져올 곳 없음'} / ${c.folder ?? '폴더 없음'}${COPY_STATES[c.status] ? ` (${COPY_STATES[c.status]})` : ''}`).join(', ') : 'Outlook 위치 기록 없음'
 
@@ -66,6 +80,10 @@ export function QuoteFailuresView() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [reload, setReload] = useState(0)
+  const [job, setJob] = useState<Reparse | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [watch, setWatch] = useState(0)
+  const reparsing = starting || (job !== null && ACTIVE.includes(job.state))
   useEffect(() => {
     const controller = new AbortController()
     const url = mode === 'failed' ? `/quote-failures?missing=${filter}`.replace(/\?missing=$/, '') : '/quote-failures/restored'
@@ -83,6 +101,30 @@ export function QuoteFailuresView() {
     }).catch(e => { if (!controller.signal.aborted) setError(String(e)) })
     return () => controller.abort()
   }, [mode, selected])
+  // 다시 파싱 진행을 따라가다 끝나면 목록을 새로 읽는다. 일시정지 중에는 느리게 확인한다.
+  useEffect(() => {
+    let stopped = false
+    let timer: number | undefined
+    let previous: ReparseState | undefined
+    const poll = async () => {
+      try {
+        const { build } = await request<{ build: Reparse | null }>('/quote-failures/reparse')
+        if (stopped) return
+        setJob(build)
+        if (build && previous && ACTIVE.includes(previous) && !ACTIVE.includes(build.state)) {
+          setSelected(''); setDetail(null); setRestoredDetail(null); setPage(null); setRestored(null); setLoading(true); setReload(n => n + 1)
+        }
+        previous = build?.state
+        if (build && ACTIVE.includes(build.state)) timer = window.setTimeout(() => void poll(), build.state === 'paused' ? 3000 : 1000)
+      } catch (e) { if (!stopped) setError(e instanceof Error ? e.message : String(e)) }
+    }
+    void poll()
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [watch])
+  async function reparse(body: { mail_ids?: number[]; missing?: Missing }) {
+    setStarting(true); setError('')
+    try { await request('/quote-failures/reparse', body) } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setStarting(false); setWatch(n => n + 1) }
+  }
   function select(key: string) {
     setError(''); setDetail(null); setRestoredDetail(null); setSelected(key)
   }
@@ -105,13 +147,15 @@ export function QuoteFailuresView() {
     <div className="actions"><button disabled={loading} aria-pressed={mode === 'failed'} onClick={() => { if (mode !== 'failed') { reset(); setMode('failed') } }}>복원 실패</button><button disabled={loading} aria-pressed={mode === 'restored'} onClick={() => { if (mode !== 'restored') { reset(); setMode('restored') } }}>복원된 메일</button><button disabled={loading} onClick={() => { reset(); setReload(n => n + 1) }}>새로고침</button></div>
     {error && <p className="error" role="alert">{error}</p>}
     {mode === 'failed' && page && <div className="actions"><button disabled={loading} aria-pressed={!filter} onClick={() => { if (filter) { reset(); setFilter('') } }}>전체 {page.counts.total}</button>{(['sender', 'sent', 'to'] as const).map(key => <button disabled={loading} key={key} aria-pressed={filter === key} onClick={() => { if (filter !== key) { reset(); setFilter(key) } }}>{LABEL[key]} {page.counts[key]}</button>)}</div>}
+    {mode === 'failed' && page && <div className="actions"><button disabled={loading || reparsing || !page.mail_counts[filter || 'total']} onClick={() => void reparse(filter ? { missing: filter } : {})}>다시 파싱</button><span>대상 메일 {page.mail_counts[filter || 'total']}통</span></div>}
+    {mode === 'failed' && job && <p role="status" className="reparse-status">{reparseLine(job)}</p>}
     {loading && <p role="status">불러오는 중…</p>}
     <div className="quote-diagnostics-layout"><div aria-label="인용 진단 목록">
       {mode === 'failed' ? page?.items.map(item => <button className="quote-diagnostic-row" aria-pressed={selected === `${item.mail_id}/${item.seq}`} key={`${item.mail_id}/${item.seq}`} onClick={() => select(`${item.mail_id}/${item.seq}`)}><strong>{item.subject || '제목 없음'}</strong><span>{item.sender_name || item.sender_address || '알 수 없음'} · {item.sent_at || '시각 없음'}</span><span>{item.missing.map(key => <span className="badge" key={key}>{LABEL[key]} </span>)}</span><span>{item.header_raw.split('\n')[0] || '머리글 없음'}</span></button>) : restored?.items.map(item => <button className="quote-diagnostic-row" aria-pressed={selected === String(item.id)} key={item.id} onClick={() => select(String(item.id))}><strong>{item.subject || '제목 없음'}</strong><span>{item.sender_name || item.sender_address || '알 수 없음'} · {item.sent_at || '시각 없음'}</span><span>인용한 메일 {item.parent_count}통</span></button>)}
       {!loading && (mode === 'failed' ? page?.items.length === 0 : restored?.items.length === 0) && <p>해당 인용이 없습니다.</p>}
       {(mode === 'failed' ? page?.next_cursor : restored?.next_cursor) && <button disabled={loading} onClick={() => void more()}>더 보기</button>}
     </div><div aria-label="인용 진단 상세" aria-live="polite">
-      {detail && <><h3>{detail.subject || '제목 없음'}</h3><p>{detail.missing.map(key => LABEL[key]).join(' · ')}</p><Origin id={detail.mail_id} subject={detail.subject} sender={person({ name: detail.sender_name, address: detail.sender_address })} sent={detail.sent_at} copies={detail.parent_copies} /><h4>저장된 머리글 읽기 결과</h4><Parsed header={detail.parsed} /><h4>머리글 원문</h4><pre>{detail.header_raw || '머리글 없음'}</pre><SourceView source={detail} /><a href={`/mail/${detail.mail_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></>}
+      {detail && <><h3>{detail.subject || '제목 없음'}</h3><p>{detail.missing.map(key => LABEL[key]).join(' · ')}</p><Origin id={detail.mail_id} subject={detail.subject} sender={person({ name: detail.sender_name, address: detail.sender_address })} sent={detail.sent_at} copies={detail.parent_copies} /><h4>저장된 머리글 읽기 결과</h4><Parsed header={detail.parsed} /><h4>머리글 원문</h4><pre>{detail.header_raw || '머리글 없음'}</pre><SourceView source={detail} /><div className="actions"><a href={`/mail/${detail.mail_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a><button disabled={reparsing} onClick={() => void reparse({ mail_ids: [detail.mail_id] })}>이 메일 다시 파싱</button></div></>}
       {restoredDetail && <><h3>{restoredDetail.subject || '제목 없음'}</h3>{restoredDetail.parents.map((parent, index) => <article key={`${parent.parent_id}/${index}`}><Origin id={parent.parent_id} subject={parent.parent_subject} sender={person({ name: parent.parent_sender_name, address: parent.parent_sender_address })} sent={parent.parent_sent_at} copies={parent.parent_copies} /><h4>제목 비교</h4><table><tbody><tr><th>저장된 제목</th><td>{value(restoredDetail.subject)}</td></tr><tr><th>머리글 원문의 제목 줄</th><td><pre>{subjectLines(parent.stored_header.raw)}</pre></td></tr><tr><th>원본 다시 읽은 제목</th><td>{value(parent.parsed_header.subject)}</td></tr></tbody></table><h4>저장된 머리글 읽기 결과</h4><Parsed header={parent.stored_header} /><h4>머리글 원문</h4><pre>{parent.stored_header.raw}</pre><SourceView source={parent} /><a href={`/mail/${parent.parent_id}`} target="_blank" rel="noreferrer">원래 메일 열기</a></article>)}</>}
       {!selected && <p className="muted">목록에서 인용을 선택하세요.</p>}
     </div></div>

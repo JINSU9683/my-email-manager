@@ -18,6 +18,8 @@ FAILURES = (
     " WHERE b.kind='quote' AND b.quoted_mail_id IS NULL AND m.is_restored=0"
 )
 
+ORDER = " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC,b.seq DESC"
+
 
 def _item(row: sqlite3.Row) -> dict[str, Any]:
     header = parse_header(row["quote_header"] or "")
@@ -54,12 +56,15 @@ def quote_failures(
 ) -> dict[str, Any]:
     after = _cursor(cursor, 3)
     counts = dict.fromkeys(("total", "sender", "sent", "to"), 0)
+    mails: dict[str, set[int]] = {key: set() for key in counts}
     items: list[dict[str, Any]] = []
-    for row in conn.execute(FAILURES + " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC,b.seq DESC"):
+    for row in conn.execute(FAILURES + ORDER):
         item = _item(row)
         counts["total"] += 1
+        mails["total"].add(row["mail_id"])
         for key in item["missing"]:
             counts[key] += 1
+            mails[key].add(row["mail_id"])
         key = (row["sent_at"] or "", row["mail_id"], row["seq"])
         if (
             (missing is None or missing in item["missing"])
@@ -71,7 +76,18 @@ def quote_failures(
     if len(items) > 50:
         last = items[49]
         next_cursor = json.dumps([last["sent_at"] or "", last["mail_id"], last["seq"]])
-    return {"items": items[:50], "counts": counts, "next_cursor": next_cursor}
+    # 다시 파싱 단추 옆의 대상 메일 수(인용 블록 수가 아니라 메일 수).
+    mail_counts = {key: len(ids) for key, ids in mails.items()}
+    return {"items": items[:50], "counts": counts, "mail_counts": mail_counts, "next_cursor": next_cursor}
+
+
+def failing_mails(conn: sqlite3.Connection, missing: str | None = None) -> list[int]:
+    """복원 실패 목록(빠진 항목으로 거른 결과)에 든 메일 번호. 목록과 같은 최신순이다."""
+    ids: dict[int, None] = {}
+    for row in conn.execute(FAILURES + ORDER):
+        if missing is None or missing in missing_fields(parse_header(row["quote_header"] or "")):
+            ids.setdefault(int(row["mail_id"]))
+    return list(ids)
 
 
 def quote_failure_details(

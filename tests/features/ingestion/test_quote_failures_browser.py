@@ -83,3 +83,101 @@ def test_diagnostics_and_escaped_html(env: tuple, tmp_path: Path) -> None:
         sync_api.expect(page.get_by_role("button", name="파싱 실패", exact=True)).to_have_count(0)
         sync_api.expect(page.locator(".quote-diagnostic-row")).to_have_count(0)
         browser.close()
+
+
+def test_reparse_button_progress_result_and_refresh(
+    env: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from datetime import UTC
+
+    from mailmgr.app.build.worker import BuildWorker
+    from mailmgr.app.config import Settings
+    from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob, Normalizer
+
+    from .synth import mail, put
+    from .test_quote_reparse import fixed_parser
+
+    store, cap, scan, folder = env
+    fixed = capture(env)  # 고친 파서로 시각을 읽게 되는 인용
+    still = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "still",
+            subject="RE: 남는 실패",
+            sender=("부모", "parent@test"),
+            to=[],
+            minutes=5,
+            html='<p>새 본문</p><div id="divRplyFwdMsg">From: other@test<br>Subject: 남는 제목</div>'
+            "<p>인용</p>",
+        ),
+    )
+    Normalizer(store.writer, store.blobs).normalize(still)
+    store.writer.commit()
+    gate = threading.Event()
+
+    class Gated(NormalizeJob):
+        def run_batch(self, ctx, cursor):  # type: ignore[no-untyped-def]
+            if cursor is not None and "reparse_mail_ids" in ctx.params:
+                gate.wait(30)  # 첫 메일을 저장한 뒤 화면이 진행을 보일 때까지 기다린다
+            return super().run_batch(ctx, cursor)
+
+    worker = BuildWorker(
+        Settings(data_dir=store.data_dir, config_dir=tmp_path / "worker-config"),
+        lambda source, _: {NORMALIZE: Gated(source.blobs, batch_size=1, local_tz=UTC)},
+    )
+    fixed_parser(monkeypatch)
+
+    def configure(app: FastAPI) -> None:
+        app.include_router(make_router(lambda: store, lambda: worker))
+
+        @app.get("/api/setup")
+        def setup() -> dict:
+            return {"completed": True}
+
+        @app.get("/api/health")
+        def health() -> dict:
+            return {"status": "ok", "version": "test"}
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    worker.start()
+    try:
+        with serve_viewer(store, configure=configure) as origin, sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.goto(origin + "/#quote-failures")
+            sync_api.expect(page.get_by_text("대상 메일 2통", exact=True)).to_be_visible()
+            page.get_by_role("button", name="다시 파싱", exact=True).click()
+            status = page.locator(".reparse-status")
+            sync_api.expect(status).to_have_text("다시 파싱 중 · 1/2통", timeout=15000)
+            sync_api.expect(page.get_by_role("button", name="다시 파싱", exact=True)).to_be_disabled()
+            page.screenshot(path=str(tmp_path / "quote-reparse-progress.png"), full_page=True)
+            gate.set()
+            sync_api.expect(status).to_have_text(
+                "다시 파싱 2통 · 복원 또는 연결 1통 · 여전히 실패 1통 · 오류 0통", timeout=15000
+            )
+            # 끝나면 목록을 새로 읽는다. 여전히 실패한 메일만 남는다.
+            sync_api.expect(page.get_by_role("button", name="전체 1", exact=True)).to_be_visible()
+            row = page.locator(".quote-diagnostic-row")
+            sync_api.expect(row).to_have_count(1)
+            sync_api.expect(row).to_contain_text("남는 실패")
+            row.click()
+            page.get_by_role("button", name="이 메일 다시 파싱", exact=True).click()
+            sync_api.expect(status).to_have_text(
+                "다시 파싱 1통 · 복원 또는 연결 0통 · 여전히 실패 1통 · 오류 0통", timeout=15000
+            )
+            sync_api.expect(row).to_have_count(1)
+            page.screenshot(path=str(tmp_path / "quote-reparse-done.png"), full_page=True)
+            browser.close()
+    finally:
+        gate.set()
+        worker.close()
+    assert (
+        store.writer.execute(
+            "SELECT count(*) FROM body_block WHERE mail_id=? AND kind='quote' AND quoted_mail_id IS NULL",
+            (fixed,),
+        ).fetchone()[0]
+        == 0
+    )
