@@ -11,12 +11,12 @@ status: completed
 
 ## 배경(조사 결과)
 
-- 회사 API로 단계를 돌리자 "Token indices sequence length is longer than the specified maximum sequence length for this model (17483>8192)"로 호출이 실패했다. 각 단계는 입력을 글자 수로만 자른다(첨부 설명 12,000자 `description_prompt`, 메일 해석 본문 6,000자, 등재 판정 본문 1,500자, 평가 질문 메일당 1,200자×최대 20통). 로컬 Ollama는 `num_ctx`(8192)를 넘는 입력을 스스로 잘라 오류가 없었지만, OpenAI 호환 사내 API에는 `num_ctx`가 전달되지 않고 그대로 거부된다. 사내 모델 토크나이저는 한국어 1글자가 약 1.4~1.5토큰이라 12,000자가 약 17,000토큰이 된다.
+- 회사 API로 단계를 돌리자 요청 토큰 수가 모델의 문맥 한도를 넘어 호출이 실패했다. 각 단계는 입력을 글자 수로만 자른다(첨부 설명 12,000자 `description_prompt`, 메일 해석 본문 6,000자, 등재 판정 본문 1,500자, 평가 질문 메일당 1,200자×최대 20통). 로컬 Ollama는 `num_ctx`(8192)를 넘는 입력을 스스로 잘라 오류가 없었지만, OpenAI 호환 사내 API에는 `num_ctx`가 전달되지 않고 그대로 거부된다. 사내 모델 토크나이저는 한국어 1글자가 약 1.4~1.5토큰이라 12,000자가 약 17,000토큰이 된다.
 - 연결 시험은 모델 이름을 먼저 알아야 했고, 연결 삭제 API·버튼이 없었다. 단계 화면에서 토큰 값(`max_tokens`·`num_ctx`)을 바꿀 수 없었다.
 
 ## 결정
 
-1. **입력 길이 맞춤**(`core/llm/gateway.py`): `invoke(..., fit=)`를 더한다. `fit(limit)`은 변하는 내용(문서·본문)을 `limit`자 이내로 자른 메시지를 돌려준다. 로컬 Ollama(`ollama`·localhost)는 지금처럼 단계 자체 상한만 쓴다. 그 밖의 연결은 `limit = (num_ctx − max_tokens − 256 − 시스템 프롬프트 글자×1.5) ÷ 1.5`(최소 500자)로 시작한다. 호출이 길이 초과로 실패하면 오류 문구에서 요청·한도 토큰 수를 읽어(`(17483>8192)`, vLLM "maximum context length is N … requested M", TGI "must be <= N. Given: M") 그 비율로 줄여 다음 시도에 쓰고, 숫자를 못 읽으면 절반으로 줄인다. `fit`을 쓰는 곳: 첨부 설명, 이미지 요약, 메일 해석, 등재 판정. 평가 질문은 로컬 LLM만 허용하므로 쓰지 않는다.
+1. **입력 길이 맞춤**(`core/llm/gateway.py`): `invoke(..., fit=)`를 더한다. `fit(limit)`은 변하는 내용(문서·본문)을 `limit`자 이내로 자른 메시지를 돌려준다. 로컬 Ollama(`ollama`·localhost)는 지금처럼 단계 자체 상한만 쓴다. 그 밖의 연결은 `limit = (num_ctx − max_tokens − 256 − 시스템 프롬프트 글자×1.5) ÷ 1.5`(최소 500자)로 시작한다. 호출이 길이 초과로 실패하면 오류 문구에서 요청·한도 토큰 수를 읽어(`(9600>4096)`, vLLM "maximum context length is N … requested M", TGI "must be <= N. Given: M") 그 비율로 줄여 다음 시도에 쓰고, 숫자를 못 읽으면 절반으로 줄인다. `fit`을 쓰는 곳: 첨부 설명, 이미지 요약, 메일 해석, 등재 판정. 평가 질문은 로컬 LLM만 허용하므로 쓰지 않는다.
 2. **모델 탐색**: `LlmGateway.list_models(ep)`(OpenAI 호환은 `/models`, 로컬 Ollama는 `/v1/models`, Claude 방식은 Anthropic 모델 목록, Codex는 미지원). API `POST /api/llm/endpoints/discover`(작성 중 연결)·`POST /api/llm/endpoints/{name}/discover`(저장된 연결) → `{ok, seconds, detail, models, listing_supported}`. 모델별 시험은 기존 `/llm/endpoints/test`·`/llm/endpoints/{name}/test`.
 3. **저장**: `POST /api/llm/endpoints`에 `models`(성공한 모델 이름 목록)를 받아 모델 목록에 넣는다.
 4. **삭제**: `DELETE /api/llm/endpoints/{name}`. 단계가 쓰면 409(단계 이름), `ollama`는 400. 모델 목록 항목과 자격 증명도 지운다.
