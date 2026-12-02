@@ -60,8 +60,7 @@ class Limited:
                 tokens = int(chars * outer.ratio)
                 if tokens > outer.max_tokens:
                     raise OverflowError400(
-                        "Token indices sequence length is longer than the specified maximum sequence"
-                        f" length for this model ({tokens}>{outer.max_tokens})"
+                        f"Example gateway: sequence length exceeds the limit ({tokens}>{outer.max_tokens})"
                     )
                 return AIMessage("설명")
 
@@ -95,17 +94,16 @@ def _fit(document: str) -> Any:
     ("detail", "expected"),
     [
         (
-            "Token indices sequence length is longer than the specified maximum sequence length"
-            " for this model (17483>8192)",
-            (17483, 8192),
+            "Example gateway: sequence length exceeds the limit (9600>4096)",
+            (9600, 4096),
         ),
         (
-            "This model's maximum context length is 8192 tokens. However, you requested 17483 tokens",
-            (17483, 8192),
+            "Example gateway: maximum context length is 4096 tokens, request contained 9600 tokens",
+            (9600, 4096),
         ),
         (
-            "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 8192. Given: 17483",
-            (17483, 8192),
+            "Example gateway: input and output tokens must be <= 4096. Given: 9600",
+            (9600, 4096),
         ),
         ("context_length_exceeded", (0, 0)),
         ("rate limit", None),

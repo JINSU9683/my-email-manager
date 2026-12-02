@@ -15,12 +15,12 @@ from mailmgr.features.ingestion.domain.quotes import missing_fields
 from mailmgr.features.ingestion.html import markdown_of, split_html
 
 BORDER = 'style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm"'
-FROM = "<b>보낸 사람:</b> 진원석 연구원 &lt;stone@x.example&gt;"
+FROM = "<b>보낸 사람:</b> 홍길동 연구원 &lt;sender@x.example&gt;"
 REST = [
-    "<b>보낸 날짜:</b> Monday, 09 November 2026 15:38:56",
-    "<b>받는 사람:</b> 문상훈 &lt;moon@x.example&gt;",
+    "<b>보낸 날짜:</b> Monday, 08 November 2027 14:27:43",
+    "<b>받는 사람:</b> 문예시 &lt;recipient@x.example&gt;",
     "<b>참조:</b> 김 &lt;kim@x.example&gt;",
-    "<b>제목:</b> RE: Agent Operating System 개발 보고드립니다.",
+    "<b>제목:</b> RE: Sample Project 진행 상황 공유드립니다.",
 ]
 
 
@@ -46,11 +46,11 @@ def test_header_lines_after_marker_join_the_header(html: str) -> None:
     assert [s.kind for s in segs] == ["new", "quote"]
     header = segs[1].header
     assert missing_fields(header) == []
-    assert header.sender_address == "stone@x.example"
-    assert header.sent_local == datetime(2026, 11, 9, 15, 38, 56)
-    assert [p.address for p in header.to] == ["moon@x.example"]
+    assert header.sender_address == "sender@x.example"
+    assert header.sent_local == datetime(2027, 11, 8, 14, 27, 43)
+    assert [p.address for p in header.to] == ["recipient@x.example"]
     assert [p.address for p in header.cc] == ["kim@x.example"]
-    assert header.subject == "RE: Agent Operating System 개발 보고드립니다."
+    assert header.subject == "RE: Sample Project 진행 상황 공유드립니다."
     assert segs[1].text == "원문 본문"  # 머리 줄이 인용 본문에 남지 않는다
 
 
@@ -60,7 +60,7 @@ def test_body_after_complete_marker_header_stays_body() -> None:
     segs = split(
         f"<p>답장</p><div {BORDER}><p>{complete}</p></div><p>제목: 다음 회의 안건</p><p>원문 본문</p>"
     )
-    assert segs[1].header.subject == "RE: Agent Operating System 개발 보고드립니다."
+    assert segs[1].header.subject == "RE: Sample Project 진행 상황 공유드립니다."
     assert segs[1].text.startswith("제목: 다음 회의 안건")
 
 
@@ -72,11 +72,11 @@ def test_partial_marker_header_without_following_fields_is_unchanged() -> None:
 
 # Outlook이 HTML 원문을 일정 길이에서 끊어 저장해도 항목 이름과 값의 줄바꿈은 공백으로 읽어야 한다.
 WRAP_FIELDS = [
-    ("보낸 사람", "권여현 글로벌R&amp;D마스터 전동화시스템설계팀 &lt;ty@x.example&gt;"),
-    ("보낸 날짜", "Monday, 30 November 2026 11:18:25"),
-    ("받는 사람", "전동화구동설계실 &lt;room@x.example&gt;"),
-    ("참조", "김태우 팀장 &lt;kim@x.example&gt;"),
-    ("제목", "전달: Agent Operating System 개발 보고드립니다."),
+    ("보낸 사람", "김예시 제품R&amp;D담당 예시제품개발팀 &lt;example.kim@x.example&gt;"),
+    ("보낸 날짜", "Monday, 29 November 2027 10:24:36"),
+    ("받는 사람", "예시품질관리실 &lt;quality@x.example&gt;"),
+    ("참조", "김견본 팀장 &lt;kim@x.example&gt;"),
+    ("제목", "전달: Sample Project 진행 상황 공유드립니다."),
 ]
 WRAP_CASES = [
     (i, part)
@@ -99,13 +99,13 @@ def _wrapped_rows(index: int, part: str) -> list[str]:
 def _assert_full_header(seg) -> None:
     header = seg.header
     assert missing_fields(header) == []
-    assert header.sender_name == "권여현 글로벌R&D마스터 전동화시스템설계팀"
-    assert header.sender_address == "ty@x.example"
-    assert header.sent_local == datetime(2026, 11, 30, 11, 18, 25)
-    assert [(p.name, p.address) for p in header.to] == [("전동화구동설계실", "room@x.example")]
-    assert [(p.name, p.address) for p in header.cc] == [("김태우 팀장", "kim@x.example")]
-    assert header.subject == "전달: Agent Operating System 개발 보고드립니다."
-    assert seg.text == "상무님, 안녕하십니까."
+    assert header.sender_name == "김예시 제품R&D담당 예시제품개발팀"
+    assert header.sender_address == "example.kim@x.example"
+    assert header.sent_local == datetime(2027, 11, 29, 10, 24, 36)
+    assert [(p.name, p.address) for p in header.to] == [("예시품질관리실", "quality@x.example")]
+    assert [(p.name, p.address) for p in header.cc] == [("김견본 팀장", "kim@x.example")]
+    assert header.subject == "전달: Sample Project 진행 상황 공유드립니다."
+    assert seg.text == "담당자님, 안녕하십니까."
 
 
 @pytest.mark.parametrize(("index", "part"), WRAP_CASES)
@@ -113,7 +113,7 @@ def test_source_line_wrap_inside_marker_header(index: int, part: str) -> None:
     rows = _wrapped_rows(index, part)
     segs = split(
         f'<p>위</p><hr><div id="divRplyFwdMsg"><span>{"<br>".join(rows)}</span></div>'
-        "<div><p>상무님, 안녕하십니까.</p></div>"
+        "<div><p>담당자님, 안녕하십니까.</p></div>"
     )
     assert [s.kind for s in segs] == ["new", "quote"]
     _assert_full_header(segs[1])
@@ -126,7 +126,7 @@ def test_source_line_wrap_in_header_lines_after_marker(index: int, part: str) ->
     segs = split(
         f'<p>위</p><hr><div id="divRplyFwdMsg">{rows[0]}</div>'
         f'<div><div><div id="x_divRplyFwdMsg"><span>{"<br>".join(rows[1:])}</span>'
-        "<div>&nbsp;</div></div><div><p>상무님, 안녕하십니까.</p></div></div></div>"
+        "<div>&nbsp;</div></div><div><p>담당자님, 안녕하십니까.</p></div></div></div>"
     )
     assert [s.kind for s in segs] == ["new", "quote"]
     _assert_full_header(segs[1])
@@ -138,7 +138,7 @@ def test_body_right_after_header_lines_after_marker_stays_body() -> None:
         f'<p>답장</p><div id="divRplyFwdMsg">{FROM}</div><div>{"<br>".join(REST)}</div>'
         "<p>원문 본문 첫 줄\n이어진 줄</p>"
     )
-    assert segs[1].header.subject == "RE: Agent Operating System 개발 보고드립니다."
+    assert segs[1].header.subject == "RE: Sample Project 진행 상황 공유드립니다."
     assert segs[1].text.startswith("원문 본문 첫 줄")
 
 
@@ -149,37 +149,36 @@ def test_nbsp_in_field_names_inside_marker() -> None:
         return "".join(f"<b><span>{part}</span></b>" for part in parts)
 
     rows = [
-        label("보낸", "사람") + "<span>&nbsp;</span><span>임진승</span><span> JinSeung Lim 팀장</span>",
-        label("보낸", "날짜") + "&nbsp;2026년 10월&nbsp; 14일 수요일 오전&nbsp; 10:42:41",
-        label("받는", "사람") + "&nbsp;박찬우 팀장&nbsp; PE시스템생기팀; 서영진 파트장",
-        "<b>참조:</b>&nbsp;문상훈&nbsp; Sanghoon Moon 상무",
-        "<b>제목:</b>&nbsp;상용 전기버스&nbsp; PE 라인 점검",
+        label("보낸", "사람") + "<span>&nbsp;</span><span>임가상</span><span> Example Lim 팀장</span>",
+        label("보낸", "날짜") + "&nbsp;2026년 4월&nbsp; 15일 수요일 오전&nbsp; 09:21:32",
+        label("받는", "사람") + "&nbsp;박예시 팀장&nbsp; 예시공정지원팀; 서견본 파트장",
+        "<b>참조:</b>&nbsp;문예시&nbsp; Sample Moon 책임자",
+        "<b>제목:</b>&nbsp;사무용 기기&nbsp; 정기 점검",
     ]
     segs = split(
         '<p>위</p><hr><div id="divRplyFwdMsg"><p class="MsoNormal">'
         + "<br>".join(rows)
-        + "</p></div><p>박찬우 팀장님.</p>"
+        + "</p></div><p>박예시 팀장님.</p>"
     )
     header = segs[1].header
     assert missing_fields(header) == []
-    assert header.sender_name == "임진승 JinSeung Lim 팀장"
-    assert header.sent_local == datetime(2026, 10, 14, 10, 42, 41)
-    assert [p.name for p in header.to] == ["박찬우 팀장 PE시스템생기팀", "서영진 파트장"]
-    assert [p.name for p in header.cc] == ["문상훈 Sanghoon Moon 상무"]
-    assert header.subject == "상용 전기버스 PE 라인 점검"
+    assert header.sender_name == "임가상 Example Lim 팀장"
+    assert header.sent_local == datetime(2026, 4, 15, 9, 21, 32)
+    assert [p.name for p in header.to] == ["박예시 팀장 예시공정지원팀", "서견본 파트장"]
+    assert [p.name for p in header.cc] == ["문예시 Sample Moon 책임자"]
+    assert header.subject == "사무용 기기 정기 점검"
     assert "\xa0" not in header.raw
 
 
 def test_source_line_wrap_before_gt_in_body_is_not_a_quote() -> None:
     # Outlook이 경로 구분자인 `&gt;` 앞에서 원문을 끊어 저장해도 경로 전체를 본문에 남긴다.
-    span = '<span style="font-size:14.0pt;color:#002C5F">{}</span>'
+    span = '<span style="font-size:14.0pt;color:#123456">{}</span>'
     crumbs = "".join(
-        span.format(t)
-        for t in ("IPTx", "\n &gt; ", "IP Intelligence Report", "\n &gt; 신기술 특허 ", "Brief")
+        span.format(t) for t in ("자료실", "\n &gt; ", "월간 보고", "\n &gt; 기술 동향 ", "요약")
     )
-    segs = split(f"<p>머리</p><p>{crumbs}</p><p>Vol.13 본문</p>")
+    segs = split(f"<p>머리</p><p>{crumbs}</p><p>Vol.02 본문</p>")
     assert [s.kind for s in segs] == ["new"]
-    assert "IPTx > IP Intelligence Report > 신기술 특허 Brief" in segs[0].text
+    assert "자료실 > 월간 보고 > 기술 동향 요약" in segs[0].text
 
 
 @pytest.mark.parametrize(
@@ -206,20 +205,20 @@ def test_plain_text_style_quote_with_br_is_still_a_quote() -> None:
     "html",
     [
         # 문단 앞에 화살표 대용으로 넣은 `>`
-        "<p>1) 엑셀파일 다운로드</p><p><span>&nbsp; &nbsp; &nbsp; &nbsp;&gt;&nbsp;</span>"
-        '<span style="font-weight: bold;">MI Demand Outlook(Milestone)_261127</span></p>'
-        "<p>2) 대시보드에서 확인</p>",
+        "<p>1) 예시 파일 받기</p><p><span>&nbsp; &nbsp; &nbsp; &nbsp;&gt;&nbsp;</span>"
+        '<span style="font-weight: bold;">Sample Plan(Revision)_270402</span></p>'
+        "<p>2) 미리 보기에서 확인</p>",
         # 들여쓰기용 blockquote
-        '<p>1) 엑셀파일 다운로드</p><blockquote style="margin:0 0 0 40px">'
-        "<p>MI Demand Outlook(Milestone)_261127</p></blockquote><p>2) 대시보드에서 확인</p>",
+        '<p>1) 예시 파일 받기</p><blockquote style="margin:0 0 0 40px">'
+        "<p>Sample Plan(Revision)_270402</p></blockquote><p>2) 미리 보기에서 확인</p>",
     ],
     ids=["gt-arrow", "indent-blockquote"],
 )
 def test_bare_gt_lines_in_html_body_stay_body(html: str) -> None:
     segs = split(html)
     assert [s.kind for s in segs] == ["new"]
-    assert "MI Demand Outlook(Milestone)" in segs[0].text
-    assert segs[0].text.index("1)") < segs[0].text.index("MI Demand") < segs[0].text.index("2)")
+    assert "Sample Plan(Revision)" in segs[0].text
+    assert segs[0].text.index("1)") < segs[0].text.index("Sample Plan") < segs[0].text.index("2)")
 
 
 def test_gt_lines_with_header_block_in_html_are_still_a_quote() -> None:

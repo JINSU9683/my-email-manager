@@ -31,6 +31,7 @@ from mailmgr.features.triage.service import current_state, set_override
 from ..search.conftest import FakeEmbedding, indexer, run_index
 from ..viewer.test_viewer import env as env
 from .synth import embedded_attachment, mail, put
+from .test_garbled_encoding import MOVED_CP65001
 
 
 def _message(key: str, subject: str, encoding: str, cpid: int) -> MessageBag:
@@ -199,14 +200,6 @@ def test_redecode_repairs_ambiguous_subject_previously_read_as_utf8(
     assert store.writer.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0] == "짜"
 
 
-# 옛 형식(ANSI) PST로 옮긴 메일의 PR_SUBJECT(2026-12-02 실험 바이트).
-# 첫 NUL 뒤에 UTF-16LE 조각과 찌꺼기가 남는다.
-MOVED_SUBJECT = bytes.fromhex(
-    "010152453a2050726f6a65637420c8b8c0c720c0cfc1a420c8aec0ce20286d6f76656420637036353030312900"
-    "00310029000000000000010c005829e484f97f00001829e484f97f0000126c8cfab081dd0156125c00"
-)
-
-
 @pytest.mark.parametrize("cpid", [65001, 949])
 def test_redecode_repairs_values_read_past_the_first_nul(
     env: tuple[Store, Capturer, Scan, int],
@@ -216,7 +209,7 @@ def test_redecode_repairs_values_read_past_the_first_nul(
 ) -> None:
     store, cap, scan, folder = env
     bag = _message("moved", "placeholder", "cp949", cpid)
-    bag.props[PR_SUBJECT] = Prop(PT_STRING8, MOVED_SUBJECT)
+    bag.props[PR_SUBJECT] = Prop(PT_STRING8, MOVED_CP65001)
     name = "받는 이름".encode("cp949") + b"\x00" + "Hong".encode("utf-16-le")
     bag.recipients[0][PR_DISPLAY_NAME] = Prop(PT_STRING8, name)
     with monkeypatch.context() as legacy:
@@ -232,7 +225,7 @@ def test_redecode_repairs_values_read_past_the_first_nul(
     assert report["fields"]["recipient.name"] == 1
     conn = store.writer
     assert conn.execute("SELECT subject FROM mail WHERE id=?", (mid,)).fetchone()[0] == (
-        "RE: Project 회의 일정 확인 (moved cp65001)"
+        "RE: Sample 회의 일정 확인 (moved cp65001)"
     )
     assert conn.execute("SELECT name FROM recipient WHERE mail_id=?", (mid,)).fetchone()[0] == "받는 이름"
 

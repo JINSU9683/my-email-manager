@@ -22,10 +22,11 @@ def quotes(segments: list[Segment]) -> list[Segment]:
 FILLER = "<p>" + "가" * 700 + "</p>"
 MARKER = '<div id="divRplyFwdMsg" dir="ltr">'
 FIRST = (
-    f"{MARKER}<b>보낸 사람:</b> 권여현 &lt;ty@x.example&gt;<br><b>보낸 날짜:</b> Monday, 30 November 2026"
-    " 11:18:25<br><b>받는 사람:</b> 실 &lt;room@x.example&gt;<br><b>제목:</b> 전달: 보고</div>"
+    f"{MARKER}<b>보낸 사람:</b> 김예시 &lt;example.kim@x.example&gt;<br>"
+    "<b>보낸 날짜:</b> Monday, 29 November 2027 10:24:36<br>"
+    "<b>받는 사람:</b> 예시실 &lt;quality@x.example&gt;<br><b>제목:</b> 전달: 보고</div>"
 )
-SECOND = f"{MARKER}<b>보낸 사람:</b> 진원석\n&lt;stone@x.example&gt;</div>"
+SECOND = f"{MARKER}<b>보낸 사람:</b> 홍길동\n&lt;sender@x.example&gt;</div>"
 
 
 def test_marker_offsets_point_at_marker_start_tags_with_crlf() -> None:
@@ -106,10 +107,10 @@ def test_body_without_html_or_text_has_no_excerpt() -> None:
 def test_words_in_head_title_are_not_the_failure_point() -> None:
     # 인용 본문의 낱말이 <title>에 먼저 나와도 실패 지점은 본문에서 찾는다.
     html = (
-        "<!DOCTYPE html><html><head><title>MI Demand Outlook(Milestone) 배포</title></head>"
-        "<body><p>결재 요청</p><p>&gt; MI Demand Outlook(Milestone) 배포 안내</p></body></html>"
+        "<!DOCTYPE html><html><head><title>Sample Plan(Revision) 배포</title></head>"
+        "<body><p>검토 요청</p><p>&gt; Sample Plan(Revision) 배포 안내</p></body></html>"
     )
-    segments = split_text("결재 요청\n\n> MI Demand Outlook(Milestone) 배포 안내")
+    segments = split_text("검토 요청\n\n> Sample Plan(Revision) 배포 안내")
     excerpt = quote_excerpt(Body("html", html=html), segments, quotes(segments)[0])
     assert excerpt["how"] == "anchor"
-    assert excerpt["point"] == html.index("Milestone", html.index("<body"))
+    assert excerpt["point"] == html.index("Revision", html.index("<body"))

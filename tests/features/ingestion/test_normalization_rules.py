@@ -61,7 +61,7 @@ def test_rtf_wide_cell_fills_underlying_columns() -> None:
     ("body", "signature"),
     [
         ("본문\n\n박지훈 드림\n회사 PE팀\n![이미지](img:abc)", "박지훈 드림\n회사 PE팀\n![이미지](img:abc)"),
-        ("본문\n\n-- \nAlice\nCompany\n010-1234-5678", "-- \nAlice\nCompany\n010-1234-5678"),
+        ("본문\n\n-- \nAlice\nCompany\n010-0000-0017", "-- \nAlice\nCompany\n010-0000-0017"),
         ("본문\n\nBest regards,\nAlice\nCompany", "Best regards,\nAlice\nCompany"),
         ("확인 부탁드립니다.\n감사합니다.", "감사합니다."),
         ("감사합니다.\n\n다음 주 일정을 확인해 주세요.", ""),
