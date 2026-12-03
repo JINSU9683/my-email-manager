@@ -18,7 +18,9 @@ _INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
 _INTERNAL_TOKEN = rf"(?:`{_INTERNAL_ID}`|{_INTERNAL_ID})"
 _INTERNAL_IDS = rf"{_INTERNAL_TOKEN}(?:[ \t]*(?:[,·][ \t]*)?{_INTERNAL_TOKEN})*"
 _INTERNAL_REFS = re.compile(
-    rf"(?P<before>[ \t]*)(?:\([ \t]*{_INTERNAL_IDS}[ \t]*\)|(?<![A-Za-z0-9_./:@-]){_INTERNAL_IDS})"
+    # 연속한 앞 공백은 첫 자리에서만 훑는다.
+    r"(?P<before>(?:(?<![ \t])[ \t]+)?)"
+    rf"(?:\([ \t]*{_INTERNAL_IDS}[ \t]*\)|(?<![A-Za-z0-9_./:@-]){_INTERNAL_IDS})"
     r"(?P<after>[ \t]*)"
 )
 _SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
