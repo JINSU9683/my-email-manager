@@ -2,7 +2,7 @@
 type: Execution Plan
 title: / 스킬 명령·자동 완성과 회신 인터뷰 스킬 구현
 description: 스킬 머리글 invocation·mode, / 명령 처리와 대화 단위 답장 모드, 질문 분류 continue, reply 스킬, 입력창 자동 완성·색칩·내장 명령, 문서 동기화
-status: planned
+status: in-progress
 ---
 
 # / 스킬 명령·자동 완성과 회신 인터뷰 스킬 구현 계획
@@ -225,7 +225,7 @@ status: planned
 - Modify: `docs/design-docs/agent-qa-design.md` (질문 분류 표에 `continue`·`interactive`, 근거 없는 답 받기에 답장 모드, 화면 입력창), `docs/design-docs/agent-tools-settings-design.md` (스킬 줄 표시·`invocation`), `docs/design-docs/reply-skill-design.md` (상태 구현, "발동 확인과 튜닝" 절), `docs/GLOSSARY.md` ("회신 인터뷰", "/ 명령"), `docs/product-specs/` (짧은 명세 `reply-interview-spec.md` + index), `docs/ARCHITECTURE.md`, `overview/index.html`, `docs/CHANGELOG.md`, `docs/exec-plans/index.md`(이 계획 상태)
 - Test: 없음(검증 명령만)
 
-- [ ] **Step 1:** 실제 코드 확인 → 위 문서 → `overview/` 순서로 고친다(AGENTS.md 규칙). `docs/design-docs/agent-qa-tools.md`는 `read_skill` enum이 바뀌지 않으므로 그대로인지 확인만 한다(`uv run` 생성 스크립트가 있으면 다시 뽑아 차이 없음 확인).
-- [ ] **Step 2:** 전체 검증: `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`, `MAILMGR_TEST_BROWSER=1 uv run pytest -n 0 tests/features/qa/test_browser.py tests/features/qa/test_tool_settings_browser.py`, `graphify update .`.
-- [ ] **Step 3:** 커밋 `docs: / 명령·회신 인터뷰 문서 동기화`.
+- [x] **Step 1:** 실제 코드 확인 → 위 문서 → `overview/` 순서로 고친다(AGENTS.md 규칙). `docs/design-docs/agent-qa-tools.md`는 `read_skill` enum이 바뀌지 않으므로 그대로인지 확인만 한다(`uv run` 생성 스크립트가 있으면 다시 뽑아 차이 없음 확인).
+- [x] **Step 2:** 전체 검증: `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`, `MAILMGR_TEST_BROWSER=1 uv run pytest -n 0 tests/features/qa/test_browser.py tests/features/qa/test_tool_settings_browser.py`, `graphify update .`.
+- [x] **Step 3:** 커밋 `docs: / 명령·회신 인터뷰 문서 동기화`.
 - [ ] **Step 4 (사용자 승인 뒤):** 사용자와 함께 평가 저장소 사본(`C:\Users\jinsu\mailmgr-eval\v1.2.0`)에서 서버를 띄워 실제 스레드 2~3개로 `/reply`를 돌린다. 확인: 스레드 찾기, 스레드에 있는 사실을 묻지 않음, 한 묶음의 질문이 서로 기대지 않음, 방안의 사실 목록과 초안 사실 일치, 초안 턴 답이 본문만. 문구를 고쳤으면 고친 이유와 바퀴별 결과를 설계 "발동 확인과 튜닝" 절에 남기고 커밋 `docs: reply 스킬 튜닝 기록`.
