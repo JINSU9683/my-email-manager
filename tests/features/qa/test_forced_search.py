@@ -227,3 +227,20 @@ def test_graph_truncates_forced_query_to_2000_chars():
 
     assert result.answer.outcome == "unknown"
     assert deps.search.calls[0][0] == "가" * 2000
+
+
+def test_no_forced_search_when_semantic_search_is_off():
+    """설정 → 도구에서 semantic_search를 끄면 근거 없는 답에도 대신 찾기를 하지 않는다(2026-12-03)."""
+    from dataclasses import replace
+
+    from mailmgr.features.qa.settings import ToolChoice
+
+    deps = replace(
+        setup(unknown("납품일"), covered()),
+        tools=ToolChoice({"qa_main": frozenset({"semantic_search"})}, frozenset()),
+    )
+    result = graph.run(QUESTION, deps=deps)
+
+    assert not forced_steps(result)
+    assert not deps.search.calls
+    assert [stage for stage, *_ in deps.llm.calls] == ["qa_main", "qa_coverage"]
