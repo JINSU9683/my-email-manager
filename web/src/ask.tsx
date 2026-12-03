@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { HttpError, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
 import { AnswerMarkdown } from './markdown.tsx'
@@ -20,6 +20,9 @@ import { ProcessView, type QaEvent, type QaProcess } from './qa-process'
 import { CompactingLine, CompactionMarker, ContextBar, type Compaction, type ContextValue } from './qa-context'
 import { searchedBeforeStart, searchedText } from './lib/searched'
 import { useIsMobile } from './hooks/use-mobile'
+import { CommandChip } from './command-chip'
+import { SlashMenu } from './slash-menu'
+import { BUILTIN_COMMANDS, SLASH_MENU_ID, filterCommands, leadingCommand, optionId, skillCommands, type CommandItem, type ListedSkill } from './slash-commands'
 
 type Mail = { mail_id: number; gone: boolean; subject?: string; sender_name?: string | null; sender_address?: string | null; date?: string | null; summary?: string | null; has_attachment?: boolean }
 type Excerpt = { seq?: number; text: string; fallback: string; part?: string; attachment_id: number | null; blob_hash: string | null }
@@ -101,12 +104,29 @@ export function AskView() {
   return <QaRoot><AskContent /></QaRoot>
 }
 
+function QuestionText({ text, items }: { text: string; items: CommandItem[] }) {
+  const command = leadingCommand(text, items)
+  if (!command) return text
+  return <><CommandChip item={command.item} />{command.rest && ' ' + command.rest}</>
+}
+
 function AskContent() {
   const [id, setId] = useState(routeId)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [titles, setTitles] = useState<Title[]>([])
   const [selection, setSelection] = useState<Selection | null>(null)
-  const [draft, setDraft] = useState('')
+  const [input, setInput] = useState<{ chip: CommandItem | null; text: string }>({ chip: null, text: '' })
+  const { chip, text: draft } = input
+  const [skills, setSkills] = useState<CommandItem[]>([])
+  const [dismissed, setDismissed] = useState(false)
+  const [helpOpen, setHelpOpen] = useState(false)
+  const [contextOpen, setContextOpen] = useState(false)
+  const [modelOpen, setModelOpen] = useState(false)
+  const [inCommand, setInCommand] = useState(false)
+  const [selectedCommand, setSelectedCommand] = useState<string | null>(null)
+  const composer = useRef<HTMLDivElement>(null)
+  const question = chip ? '/' + chip.name + ' ' + draft : draft
+  const maxDraft = 2000 - (chip ? chip.name.length + 2 : 0)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
@@ -122,6 +142,13 @@ function AskContent() {
   // 가져오기 시작일 이전 기간을 물었으면 근거가 없는 이유를 알린다.
   const [startDate, setStartDate] = useState<string | null>(null)
   useEffect(() => { void request<{ date: string | null }>('/settings/start-date').then((value) => setStartDate(value.date)).catch(() => {}) }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    void request<{ agents: { stage: string; skills: ListedSkill[] | null }[] }>('/qa/tools', undefined, controller.signal)
+      .then(({ agents }) => setSkills(skillCommands(agents.find(agent => agent.stage === 'qa_main')?.skills ?? [])))
+      .catch(() => {})
+    return () => controller.abort()
+  }, [])
   const imageDialog = useRef<HTMLDialogElement>(null)
   const selectedTurn = conversation?.turns.find(t => t.id === selection?.turnId)
   const running = conversation?.turns.find(t => t.status === 'running')
@@ -130,6 +157,19 @@ function AskContent() {
   const [context, setContext] = useState<ContextValue | null>(null)
   // 다른 대화의 실행은 이 대화를 막지 않는다. 서버가 동시 실행 상한을 넘으면 대기열에 넣는다.
   const busy = sending || !!running || compacting?.cid === id
+  const hasConversation = id !== null && conversation?.id === id && conversation.turns.length > 0
+  const commands = [
+    ...BUILTIN_COMMANDS.map(item => ({
+      ...item,
+      disabled: (busy && !['new', 'clear', 'model', 'help'].includes(item.name))
+        || (!hasConversation && ['compact', 'context', 'rename'].includes(item.name)),
+    })),
+    ...skills,
+  ]
+  const menuOpen = helpOpen || (!chip && !dismissed && inCommand && /^\/[^\s]*$/.test(draft))
+  const groups = filterCommands(helpOpen ? '' : draft.slice(1), commands)
+  const choices = [...groups.builtin, ...groups.skill].filter(item => !item.disabled)
+  const active = choices.find(item => item.name === selectedCommand) ?? choices[0]
   const sourceList = useRef<HTMLDivElement>(null)
 
   const navigate = (next: number | null) => {
@@ -255,12 +295,89 @@ function AskContent() {
     if (reveal) setSourcesOpen(true)
     window.setTimeout(() => sourceList.current?.querySelector(`[data-citation="${citation.number}"]`)?.scrollIntoView({ block: 'nearest' }), 0)
   }
+  const dismissMenu = () => {
+    setDismissed(true)
+    setHelpOpen(false)
+  }
+  const clearInput = () => {
+    setInput({ chip: null, text: '' })
+    setSelectedCommand(null)
+    dismissMenu()
+  }
+  const changeConversation = (next: number | null) => {
+    clearInput()
+    setContextOpen(false)
+    if (next === null) {
+      setConversation(null)
+      setSelection(null)
+      setSourcesOpen(false)
+    }
+    navigate(next)
+  }
+  const focusComposer = () => {
+    requestAnimationFrame(() => {
+      const field = composer.current?.querySelector('textarea')
+      field?.focus()
+      if (field) field.setSelectionRange(field.value.length, field.value.length)
+    })
+  }
+  const pickCommand = (item: CommandItem, rest = '') => {
+    if (item.disabled) return
+    if (item.kind === 'builtin' && !item.takesArgument) {
+      void runBuiltin(item.name, rest)
+      return
+    }
+    setInput({ chip: item, text: rest })
+    dismissMenu()
+    focusComposer()
+  }
+  const changeDraft = (text: string) => {
+    const command = !chip && /^\/[^\s]+\s/.test(text) ? leadingCommand(text, commands) : null
+    if (command && !command.item.disabled) {
+      pickCommand(command.item, command.rest)
+      return
+    }
+    setInput({ chip, text })
+    setHelpOpen(false)
+    setDismissed(false)
+    setInCommand(true)
+    setSelectedCommand(null)
+  }
+  const removeChip = () => {
+    setInput({ chip: null, text: draft })
+    dismissMenu()
+  }
+  const commandKeys = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const { key, currentTarget: field } = event
+    if (key === 'Backspace' && chip && field.selectionStart === 0 && field.selectionEnd === 0) {
+      event.preventDefault()
+      removeChip()
+      return
+    }
+    if (!menuOpen) return
+    if (key === 'Escape') {
+      event.preventDefault()
+      dismissMenu()
+    } else if (key === 'Enter' || key === 'Tab') {
+      event.preventDefault()
+      if (active) pickCommand(active)
+    } else if ((key === 'ArrowDown' || key === 'ArrowUp') && active) {
+      event.preventDefault()
+      const next = (choices.indexOf(active) + (key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length
+      setSelectedCommand(choices[next].name)
+    }
+  }
   const submit = async () => {
-    if (submitting.current || busy || !draft.trim()) return
+    const command = leadingCommand(question, commands)
+    if (command?.item.kind === 'builtin') {
+      await runBuiltin(command.item.name, command.rest)
+      return
+    }
+    if (submitting.current || busy || !question.trim()) return
     submitting.current = true; setSending(true); setError('')
     try {
-      const ids = await request<{ conversation_id: number; turn_id: number }>('/qa/ask', { conversation_id: id, question: draft })
-      setDraft(''); setRunningId(ids.turn_id)
+      const ids = await request<{ conversation_id: number; turn_id: number }>('/qa/ask', { conversation_id: id, question })
+      clearInput(); setRunningId(ids.turn_id)
       if (ids.conversation_id !== id) navigate(ids.conversation_id)
       else {
         const value = await request<Conversation>(`/qa/conversations/${ids.conversation_id}`)
@@ -386,6 +503,38 @@ function AskContent() {
   const shownContext: ContextValue | null = live && typeof live.tokens === 'number'
     ? { ...(context ?? {}), tokens: live.tokens, limit: live.limit ?? context?.limit ?? 1, threshold: live.threshold ?? context?.threshold ?? live.limit ?? 1, estimated: !!live.estimated }
     : context
+  const runBuiltin = async (name: string, argument: string): Promise<void> => {
+    if (commands.find(item => item.name === name)?.disabled) return
+    clearInput()
+    setError('')
+    switch (name) {
+      case 'new':
+      case 'clear':
+        changeConversation(null)
+        break
+      case 'compact':
+        await compact(argument.slice(0, 500))
+        break
+      case 'context':
+        if (shownContext) setContextOpen(true)
+        else setError('문맥 내역을 읽지 못했습니다.')
+        break
+      case 'model':
+        setModelOpen(true)
+        break
+      case 'rename': {
+        if (id === null) break
+        const title = argument.trim().slice(0, 100)
+        if (!title) setError('새 이름을 함께 적어 주세요')
+        else await rename(id, title).catch(() => {})
+        break
+      }
+      case 'help':
+        setHelpOpen(true)
+        focusComposer()
+        break
+    }
+  }
   // 사이 압축(수동)은 압축 시각 직전에 시작한 턴 뒤에 둔다. 턴 중간 압축은 그 턴의 과정 안에 둔다.
   const turns = conversation?.turns ?? []
   const between = (conversation?.compactions ?? []).filter(c => c.turn_id === null && c.after !== null)
@@ -393,7 +542,7 @@ function AskContent() {
   const changeSidebar = (open: boolean) => { setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
   return <section className="qa-screen" aria-label="질문 대화">
     <SidebarProvider open={sidebarOpen} onOpenChange={changeSidebar} className="qa-sidebar-provider min-h-0">
-      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={next => { setDraft(''); if (next === null) { setConversation(null); setSelection(null); setSourcesOpen(false) } navigate(next) }} rename={rename} remove={remove} />
+      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={changeConversation} rename={rename} remove={remove} />
       <div className="qa-workspace">
         <header className="qa-toolbar"><SidebarTrigger aria-label="이전 대화" /><h3>{conversation?.title ?? '새 대화'}</h3></header>
         {error && <p className="qa-error" role="alert">{error}</p>}
@@ -404,7 +553,7 @@ function AskContent() {
                 const segments = answerSegments(turn.answer_md ?? '', turn.answer_units ?? [])
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
-                <Message className="justify-end"><MessageContent className="qa-question">{turn.question}</MessageContent></Message>
+                <Message className="justify-end"><MessageContent className="qa-question"><QuestionText text={turn.question} items={commands} /></MessageContent></Message>
                 <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md} compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)} />
                 {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
                   {/* 받아들여진 답만 카드로 구분한다. 근거 확인을 통과하지 못한 문장은 빼지 않고 흐린 글자와 표지로 제자리에 둔다. */}
@@ -420,10 +569,33 @@ function AskContent() {
               })}</>}
               {compacting && compacting.cid === id && <CompactingLine started={compacting.started} />}
             </ChatContainerContent><ScrollButton aria-label="아래로" className="qa-scroll-bottom" /></ChatContainerRoot>
-            <div className="qa-input"><label htmlFor="qa-question" className="sr-only">질문 입력</label><PromptInput value={draft} onValueChange={setDraft} onSubmit={() => void submit()} maxHeight={192} isLoading={busy}>
-              <PromptInputTextarea id="qa-question" maxLength={2000} placeholder="메일에 대해 물어보세요" />
-              <PromptInputActions className="justify-between gap-2 px-2 pb-1"><div className="flex min-w-0 flex-wrap items-center gap-2"><MainModelPicker disabled={busy} onError={setError} />{!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy} onCompact={instructions => void compact(instructions)} />}<small className="text-muted-foreground tabular-nums">남은 글자 {2000 - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small></div>{busy ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>중지</Button> : <Button aria-label="보내기" disabled={loading || !draft.trim()} onClick={() => void submit()}>보내기</Button>}</PromptInputActions>
-            </PromptInput></div>
+            <div className="qa-input">
+              <div ref={composer} className="relative" onBlur={event => {
+                if (menuOpen && !event.currentTarget.contains(event.relatedTarget)) dismissMenu()
+              }}>
+                {menuOpen && <SlashMenu groups={groups} active={active?.name} onPick={pickCommand} />}
+                <label htmlFor="qa-question" className="sr-only">질문 입력</label>
+                <PromptInput value={draft} onValueChange={changeDraft} onSubmit={() => void submit()} maxHeight={192} isLoading={busy}>
+                  <PromptInputTextarea id="qa-question" maxLength={maxDraft} placeholder="메일에 대해 물어보세요"
+                    aria-controls={menuOpen ? SLASH_MENU_ID : undefined} aria-autocomplete="list"
+                    aria-activedescendant={menuOpen && active ? optionId(active.name) : undefined}
+                    onSelect={event => setInCommand(event.currentTarget.selectionStart > 0)}
+                    onKeyDown={commandKeys}
+                    startAdornment={chip && <CommandChip item={chip} onRemove={() => { removeChip(); focusComposer() }} />} />
+                  <PromptInputActions className="justify-between gap-2 px-2 pb-1">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} />
+                      {!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy}
+                        open={contextOpen} onOpenChange={setContextOpen} onCompact={instructions => void compact(instructions)} />}
+                      <small className="text-muted-foreground tabular-nums">남은 글자 {maxDraft - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small>
+                    </div>
+                    {busy
+                      ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>중지</Button>
+                      : <Button aria-label="보내기" disabled={loading || !question.trim()} onClick={() => void submit()}>보내기</Button>}
+                  </PromptInputActions>
+                </PromptInput>
+              </div>
+            </div>
           </section></ResizablePanel>
           {sourcesOpen && !isMobile && <><ResizableHandle withHandle aria-label="출처 패널 너비 조절" /><ResizablePanel id="sources" defaultSize="45%" minSize="25%">{sourcePanel}</ResizablePanel></>}
         </ResizablePanelGroup>

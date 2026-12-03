@@ -769,7 +769,11 @@ def test_runner_deps_carry_package_and_config_skills(tmp_path):
     runner = build_runner(Settings(data_dir=store.data_dir, config_dir=store.config.config_dir), Runtime())
     try:
         deps = runner.deps_factory(store)
-        assert [s.name for s in deps.skills] == ["extra_one", "period_digest"]
+        assert [(s.name, s.invocation) for s in deps.skills] == [
+            ("extra_one", "auto"),
+            ("period_digest", "auto"),
+            ("reply", "user"),
+        ]
         assert deps.subagent_scope is not None
         with deps.subagent_scope() as worker:
             assert worker.skills == deps.skills

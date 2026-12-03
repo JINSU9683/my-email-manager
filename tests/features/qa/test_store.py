@@ -59,6 +59,22 @@ def test_create_finish_roundtrip(db: Store, mail_exists: Callable[[int], bool]) 
     assert qa.list_conversations(conn)[0]["running"] is False
 
 
+def test_last_done_turn_skips_failed_and_stopped(db: Store, mail_exists: Callable[[int], bool]) -> None:
+    from mailmgr.features.qa.domain.answer import compose_unsourced
+
+    conn = db.writer
+    cid, first = qa.create_turn(conn, "/reply")
+    qa.finish_turn(conn, first, compose_unsourced("Q1"), mail_exists=mail_exists, process={"mode": "reply"})
+    _, failed = qa.create_turn(conn, "네", conversation_id=cid)
+    qa.fail_turn(conn, failed, "timeout")
+    _, stopped = qa.create_turn(conn, "다시", conversation_id=cid)
+    qa.stop_turn(conn, stopped)
+    turn = qa.last_done_turn(conn, cid, before_seq=4)
+    assert turn is not None and turn["id"] == first
+    assert turn["answer_md"] == "Q1" and turn["process"]["mode"] == "reply"
+    assert qa.last_done_turn(conn, cid, before_seq=1) is None
+
+
 @pytest.mark.parametrize("action", ["stop", "fail"])
 def test_finish_only_when_running(db: Store, action: str) -> None:
     cid, tid = qa.create_turn(db.writer, "질문")

@@ -66,6 +66,8 @@ def catalog(
                         "description": skill.description,
                         "body": skill.body,
                         "origin": skill.origin,
+                        "invocation": skill.invocation,
+                        "mode": skill.mode,
                         "enabled": skill.name not in choice.skills_off,
                     }
                     for skill in skills

@@ -14,17 +14,59 @@ def _write(root: Path, folder: str, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _skill_text(name: str, description: str, body: str = "1. 절차") -> str:
-    return f"---\nname: {name}\ndescription: {description}\n---\n{body}\n"
+def _skill_text(name: str, description: str, body: str = "1. 절차", *, extra: str = "") -> str:
+    return f"---\nname: {name}\ndescription: {description}\n{extra}---\n{body}\n"
+
+
+def test_parse_invocation_and_mode() -> None:
+    user = parse_skill(_skill_text("test", "설명", extra="invocation: user\nmode: interactive\n"), "test")
+    auto = parse_skill(_skill_text("test", "설명"), "test")
+    assert (user.invocation, user.mode) == ("user", "interactive")
+    assert (auto.invocation, auto.mode) == ("auto", None)
+
+
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    [
+        ("bad", "invocation: always\n"),
+        ("bad", "mode: chat\n"),
+        ("bad", "mode: interactive\ninvocation: auto\n"),
+        ("compact", ""),
+    ],
+)
+def test_invalid_invocation_or_mode_skipped(tmp_path: Path, name: str, extra: str) -> None:
+    _write(tmp_path, name, _skill_text(name, "설명", extra=extra))
+    assert load_skills(ConfigStore(tmp_path)) == load_skills()
 
 
 def test_package_period_digest_loads() -> None:
-    skills = load_skills()
-    assert tuple(s.name for s in skills) == ("period_digest",)
-    digest = skills[0]
+    digest = next(s for s in load_skills() if s.name == "period_digest")
     assert len(digest.description) <= 200 and "기간" in digest.description
     assert "list_mails" in digest.body and "thread_status" in digest.body
     assert not digest.body.startswith("---")
+
+
+def test_package_reply_skill() -> None:
+    reply = next(s for s in load_skills() if s.name == "reply")
+    assert (reply.invocation, reply.mode) == ("user", "interactive")
+    assert len(reply.body) <= 2800
+    for text in (
+        "thread_status",
+        'list_mails(sender="me", to=',
+        'sh(command="cat mails/',
+        "➡️",
+        "이대로 쓸까요",
+    ):
+        assert text in reply.body
+    assert "확인 요청을 보낸 담당자" not in reply.body
+    assert "(간결한 존댓말 / 공식 보고체)" not in reply.body
+    assert "인사·맺음·서명" not in reply.body
+    assert "서명은 넣지 않는다" in reply.body
+    assert "서명 블록" in reply.body and "찾거나 옮기지 않는다" in reply.body
+    assert "서명은 묻거나 추천하지 않는다" in reply.body
+    assert [line for line in reply.body.splitlines() if "[확인 필요]" in line] == [
+        line for line in reply.body.splitlines() if "`[확인 필요]`를 쓰지 않는다" in line
+    ]
 
 
 def test_config_skill_overrides_package(tmp_path: Path) -> None:
@@ -32,7 +74,7 @@ def test_config_skill_overrides_package(tmp_path: Path) -> None:
     _write(tmp_path, "period_digest", _skill_text("period_digest", "덮어쓴 설명", "덮어쓴 본문"))
     _write(tmp_path, "extra_one", _skill_text("extra_one", "다른 스킬"))
     skills = load_skills(config)
-    assert tuple(s.name for s in skills) == ("extra_one", "period_digest")
+    assert tuple(s.name for s in skills) == ("extra_one", "period_digest", "reply")
     digest = skills[1]
     assert (digest.description, digest.body) == ("덮어쓴 설명", "덮어쓴 본문")
 
@@ -48,7 +90,7 @@ def test_config_skill_overrides_package(tmp_path: Path) -> None:
 )
 def test_invalid_skill_files_are_skipped(tmp_path: Path, folder: str, text: str) -> None:
     _write(tmp_path, folder, text)
-    assert tuple(s.name for s in load_skills(ConfigStore(tmp_path))) == ("period_digest",)
+    assert load_skills(ConfigStore(tmp_path)) == load_skills()
 
 
 def test_parse_skill_reads_head_and_body() -> None:
@@ -145,3 +187,14 @@ def test_new_turn_can_read_skill_again() -> None:
     first.execute(tool("read_skill", name="period_digest"))
     second, _ = _executor(DIGEST)  # 메인 그래프는 턴마다 새 실행기를 만든다.
     assert DIGEST.body in second.execute(tool("read_skill", name="period_digest"))
+
+
+def test_user_skill_hidden_from_model() -> None:
+    from mailmgr.features.qa.graph import main_addendum
+    from mailmgr.features.qa.tools import main_specs
+
+    user = Skill("manual", "설명", "절차", invocation="user")
+    deps = replace(setup(), skills=(DIGEST, user))
+    spec = next(spec for spec in main_specs("grader", deps.skills) if spec.name == "read_skill")
+    assert spec.parameters["properties"]["name"]["enum"] == ["period_digest"]
+    assert user.name not in main_addendum(deps, "grader", False)

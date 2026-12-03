@@ -36,6 +36,43 @@ def make_runner(store, deps, **kwargs):
     return QaRunner(store.data_dir, lambda _: deps, config=store.config, **kwargs)
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_runner_passes_mode_from_last_done_turn(qa_store, chat_db, monkeypatch, legacy):
+    from langchain_core.messages import HumanMessage
+
+    from mailmgr.features.qa import runner as execution
+    from mailmgr.features.qa.domain.answer import compose_unsourced
+    from mailmgr.features.qa.transcript import Transcript
+
+    conn = chat_db.writer
+    cid, first = qa_store_module.create_turn(conn, "/reply")
+    previous = "Q1 " + "가" * 1100
+    qa_store_module.finish_turn(
+        conn, first, compose_unsourced(previous), mail_exists=lambda _: True, process={"mode": "reply"}
+    )
+    if not legacy:
+        Transcript().append(conn, cid, first, [HumanMessage("새 질문: (대상을 지정하지 않음)")], [[]])
+    _, failed = qa_store_module.create_turn(conn, "실패한 질문", conversation_id=cid)
+    qa_store_module.fail_turn(conn, failed, "timeout")
+    seen = {}
+    actual = execution.run
+
+    def capture(*args, **kwargs):
+        seen.update(kwargs)
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "run", capture)
+    runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
+    try:
+        _, tid = runner.start(cid, "네")
+        assert wait_done(runner, tid)["status"] == "done"
+        assert seen["mode_before"] == "reply"
+        assert seen["previous_answer"] == previous[:1000]
+        assert bool(seen["transcript"]) is not legacy
+    finally:
+        runner.close()
+
+
 def remote_stages(config):
     endpoint = replace(
         load_endpoint(config, "ollama"), name="qa-test-remote", base_url="http://127.0.0.1:8767/v1"

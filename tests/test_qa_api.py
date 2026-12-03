@@ -899,6 +899,29 @@ def test_tools_catalog_and_toggle(api):
         assert client.put("/api/qa/tools/qa_unknown", json={}).status_code == 404
 
 
+def test_catalog_lists_invocation(api):
+    with api.connect() as (client, _):
+
+        def main():
+            return client.get("/api/qa/tools").json()["agents"][0]
+
+        before = main()
+        path = api.settings.config_dir / "skills" / "manual" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "---\nname: manual\ndescription: 설명\ninvocation: user\nmode: interactive\n---\n절차",
+            encoding="utf-8",
+        )
+        after = main()
+        assert {s["name"]: (s["invocation"], s["mode"]) for s in after["skills"]}["manual"] == (
+            "user",
+            "interactive",
+        )
+        assert sum(t["chars"] for t in after["tools"] if t["enabled"]) == sum(
+            t["chars"] for t in before["tools"] if t["enabled"]
+        )
+
+
 def test_tools_api_merges_changes_and_rejects_invalid_updates(api):
     path = "/api/qa/tools/qa_main"
     with api.connect() as (client, _):

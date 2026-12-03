@@ -10,24 +10,246 @@ from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.features.qa import tools
 from mailmgr.features.qa.compact import trim_messages
+from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.graph import run
 from mailmgr.features.qa.ports import Identity, MailText, SearchOutcome
+from mailmgr.features.qa.skills import SKILL_BANNER, Skill
+from mailmgr.features.qa.transcript import SKILL_KEY
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .fakes import (
     BODY,
     SIGNATURES,
     Coverage,
+    Route,
     RoutedLlm,
     RoutedSearch,
     covered,
+    routed,
     row,
     setup,
     signed,
     tool,
     without_route,
 )
+
+REPLY = Skill("reply", "회신 인터뷰", "받는 사람과 어투를 묻는다.", invocation="user")
+INTERVIEW = replace(REPLY, mode="interactive")
+
+
+@pytest.mark.parametrize("markdown", ["받는 사람을 정할까요?", "받는 사람을 정할까요? [1]"])
+def test_interactive_command_accepts_unsourced_and_strips_numbers(markdown):
+    ledger = Ledger()
+    ledger.add_meta(1, {})
+    deps = replace(setup(tool("submit_answer", answer=markdown, not_found=[])), skills=(INTERVIEW,))
+    result = run("/reply 요청", deps=deps, ledger_state=ledger.dump(), visible_mails={1})
+    assert result.answer.answer_md == "받는 사람을 정할까요?"
+    assert result.answer.outcome == "answered"
+    assert not result.answer.citations and not result.answer.notices
+    assert result.process["mode"] == "reply"
+    assert result.process["removed"] == []
+    assert {"tool": "accept_unsourced", "kind": "interactive", "seconds": 0} in result.process["steps"]
+    assert [s for s, *_ in deps.llm.calls] == ["qa_main"]
+
+
+@pytest.mark.parametrize("continuing", [False, True])
+def test_reply_mode_removes_internal_references_from_answer(continuing):
+    markdown = (
+        "스레드 thread:270의 일정입니다 (thread:270).[1]\n\n"
+        "mail:31 원문을 읽었습니다. 메일 `mail:32`을 참고했습니다.\n"
+        "후보 제목 (thread:40, mail:43) · E-mail:55 · 157초"
+    )
+    response = tool("submit_answer", answer=markdown, not_found=[])
+    deps = setup(response, routed("continue")) if continuing else setup(response)
+    deps = replace(deps, skills=(INTERVIEW,))
+    result = run(
+        "네" if continuing else "/reply 요청", deps=deps, mode_before="reply" if continuing else None
+    )
+    assert result.answer.answer_md == (
+        "스레드의 일정입니다.\n\n원문을 읽었습니다. 메일을 참고했습니다.\n후보 제목 · E-mail:55 · 157초"
+    )
+    assert {
+        "tool": "accept_unsourced",
+        "kind": "continue" if continuing else "interactive",
+        "seconds": 0,
+    } in (result.process["steps"])
+
+
+def test_turn_outside_reply_mode_keeps_reference_text():
+    markdown = "표기 예시는 thread:270과 (mail:31)입니다."
+    deps = replace(
+        setup(tool("submit_answer", answer=markdown, not_found=[]), routed("general")), skills=(INTERVIEW,)
+    )
+    result = run("표기 예를 적어 줘", deps=deps)
+    assert result.answer.answer_md == markdown
+    assert "mode" not in result.process
+
+
+@pytest.mark.parametrize("kind", ["continue", "general", "assistant", None])
+def test_mode_continues_on_continue_general_and_failure(kind):
+    classification = routed(kind) if kind else Route(TimeoutError())
+    deps = replace(
+        setup(tool("submit_answer", answer="방안을 확인해 주세요.", not_found=[]), classification),
+        skills=(INTERVIEW,),
+    )
+    result = run("1 네, 2 공식 보고체", deps=deps, mode_before="reply", previous_answer="Q1 받는 사람")
+    route = next(messages for stage, messages, *_ in deps.llm.calls if stage == "qa_route")
+    payload = json.loads(route[-1].text.split("\n", 1)[1])
+    assert payload["active_task"] == INTERVIEW.description and payload["previous_answer"] == "Q1 받는 사람"
+    assert result.process["mode"] == "reply"
+    assert result.answer.answer_md == "방안을 확인해 주세요." and not result.answer.notices
+
+
+@pytest.mark.parametrize("skills", [(INTERVIEW,), ()])
+def test_mail_question_ends_mode(skills):
+    deps = replace(
+        setup(
+            tool("list_mails"),
+            tool("submit_answer", answer="납품은 내일입니다.", not_found=[]),
+            routed("mail"),
+            tool("submit_answer", answer="", not_found=["납품일"]),
+        ),
+        skills=skills,
+    )
+    result = run("납품일?", deps=deps, mode_before="reply")
+    assert "mode" not in result.process
+    route = next(messages for stage, messages, *_ in deps.llm.calls if stage == "qa_route")
+    assert len(route) == (2 if skills else 1)
+    assert any("아래 문장 끝에 근거 번호가 없어" in ms[-1].text for _, ms, *_ in deps.llm.calls)
+
+
+def test_mode_before_ignored_when_skill_disabled():
+    deps = setup(
+        LlmResult("회신 문장입니다.", 1, "fake", "fake"),
+        routed("mail"),
+        tool("submit_answer", answer="", not_found=["본문"]),
+    )
+    result = run("이어 써 줘", deps=deps, budget=Budget(max_calls=1), mode_before="reply")
+    assert "mode" not in result.process and result.answer.outcome == "unknown"
+    route = next(messages for stage, messages, *_ in deps.llm.calls if stage == "qa_route")
+    assert len(route) == 1
+
+
+@pytest.mark.parametrize("answer", ["방안입니다.", "방안입니다. [1]"])
+def test_mode_accepts_on_finalize(answer):
+    deps = replace(setup(tool("list_mails"), LlmResult(answer, 1, "fake", "fake")), skills=(INTERVIEW,))
+    result = run("/reply 요청", deps=deps, budget=Budget(max_calls=1))
+    assert result.answer.answer_md == "방안입니다."
+    assert not result.answer.notices
+    assert result.process["mode"] == "reply"
+
+
+def test_other_command_ends_mode():
+    digest = Skill("period_digest", "기간 정리", "기간 내 메일을 조사한다.")
+    deps = replace(
+        setup(
+            tool("list_mails"),
+            tool("submit_answer", answer="이번 주에는 납품했습니다.", not_found=[]),
+            routed("mail"),
+            tool("submit_answer", answer="", not_found=["납품"]),
+        ),
+        skills=(INTERVIEW, digest),
+    )
+    result = run("/period_digest 이번 주", deps=deps, mode_before="reply")
+    assert "mode" not in result.process
+    assert any("아래 문장 끝에 근거 번호가 없어" in ms[-1].text for _, ms, *_ in deps.llm.calls)
+    route = next(messages for stage, messages, *_ in deps.llm.calls if stage == "qa_route")
+    assert len(route) == 1
+
+
+def test_reply_body_survives_compaction():
+    previous = replace(
+        setup(tool("submit_answer", answer="어투를 정할까요?", not_found=[])), skills=(INTERVIEW,)
+    )
+    transcript = []
+    first = run("/reply 요청", deps=previous, on_messages=lambda messages, _: transcript.extend(messages))
+    names = tuple(m.response_metadata[SKILL_KEY][0] for m in transcript if SKILL_KEY in m.response_metadata)
+    transcript.append(HumanMessage("오래된 기록 " * 18000))
+    deps = replace(
+        setup(
+            LlmResult("앞 대화 요약", 1, "fake", "fake"),
+            tool("submit_answer", answer="방안입니다.", not_found=[]),
+            routed("continue"),
+            context_limit=65536,
+            input_chars=200000,
+        ),
+        skills=(INTERVIEW,),
+    )
+    result = run(
+        "네",
+        deps=deps,
+        transcript=transcript,
+        skill_names=names,
+        mode_before=first.process["mode"],
+        previous_answer=first.answer.answer_md,
+    )
+    assert [s for s, *_ in deps.llm.calls][:2] == ["qa_compact", "qa_main"]
+    main = deps.llm.calls[1][1]
+    assert sum(INTERVIEW.body in m.text for m in main) == 1
+    assert result.process["mode"] == "reply"
+
+
+def test_invoked_skill_body_precedes_question():
+    deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=(REPLY,))
+    recorded = []
+    result = run("/reply 리플 검토", deps=deps, on_messages=lambda messages, _: recorded.extend(messages))
+    messages = without_route(deps.llm.calls)[0][1]
+    skill_index = next(i for i, m in enumerate(messages) if m.text.startswith(SKILL_BANNER))
+    assert isinstance(messages[skill_index], HumanMessage)
+    assert REPLY.body in messages[skill_index].text
+    assert recorded[skill_index - 1].response_metadata[SKILL_KEY][0] == "reply"
+    assert "새 질문: 리플 검토" in messages[skill_index + 1].text
+    assert {"tool": "invoke_skill", "name": "reply", "status": "ok"} in result.process["steps"]
+
+
+def test_empty_rest_uses_no_target():
+    deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=(REPLY,))
+    run("/reply", deps=deps)
+    assert "새 질문: (대상을 지정하지 않음)" in without_route(deps.llm.calls)[0][1][-1].text
+
+
+@pytest.mark.parametrize("name", ["missing", "reply", "new"])
+def test_unknown_or_disabled_command_answers_without_model(name):
+    deps = setup()
+    result = run(f"/{name}", deps=deps)
+    assert deps.llm.calls == []
+    assert result.answer.answer_md == f"사용할 수 없는 명령입니다: /{name}"
+    assert result.answer.outcome == "answered" and result.main_calls == 0
+    assert {"tool": "invoke_skill", "name": name, "status": "unknown"} in result.process["steps"]
+
+
+def test_auto_skill_invocation_keeps_evidence_rules():
+    digest = Skill("period_digest", "기간 정리", "기간 내 메일을 조사한다.")
+    deps = replace(
+        setup(
+            tool("read_skill", name=digest.name),
+            tool("submit_answer", answer="이번 주에는 납품했습니다.", not_found=[]),
+            tool("submit_answer", answer="", not_found=["납품"]),
+            {"quotes": []},
+            tool("submit_answer", answer="", not_found=["납품"]),
+        ),
+        skills=(digest,),
+    )
+    result = run("/period_digest 이번 주", deps=deps)
+    calls = without_route(deps.llm.calls)
+    assert any(digest.body in m.text for m in calls[0][1])
+    assert "이미 읽은 스킬입니다" in calls[1][1][-1].text
+    assert "아래 문장 끝에 근거 번호가 없어" in calls[2][1][-1].text
+    assert result.answer.outcome == "unknown"
+
+
+def test_main_input_unchanged_by_user_skill():
+    auto = Skill("period_digest", "설명", "절차")
+    manual = Skill("manual", "설명", "절차", invocation="user")
+    calls = []
+    for skills in ((auto,), (auto, manual)):
+        deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=skills)
+        run("질문", deps=deps)
+        calls.append(
+            next((messages, specs) for stage, messages, specs, _ in deps.llm.calls if stage == "qa_main")
+        )
+    assert calls[0] == calls[1]
 
 
 def search_responses():

@@ -55,10 +55,11 @@ from mailmgr.features.qa.domain.answer import (
     kept_markdown,
     parse_draft,
 )
+from mailmgr.features.qa.domain.commands import NO_TARGET, parse_command, unknown_command_text
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.domain.route import MAIL, RouteKind
+from mailmgr.features.qa.domain.route import CONTINUE, INTERACTIVE, MAIL, RouteKind
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
 from mailmgr.features.qa.ports import (
     DEFAULT_RATIO,
@@ -71,13 +72,21 @@ from mailmgr.features.qa.ports import (
     graph_main_request,
     usage_sink,
 )
-from mailmgr.features.qa.route import Route, classify, previous_question
+from mailmgr.features.qa.route import ActiveTask, Route, classify, previous_question
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, skill_catalog
+from mailmgr.features.qa.skills import (
+    SKILL_BANNER,
+    SKILL_MESSAGE_KEY,
+    Skill,
+    model_skills,
+    skill_catalog,
+    skill_result,
+)
 from mailmgr.features.qa.tools import (
     MAIN_TOOLS,
     SUBAGENT_TOOLS,
     SUBMIT,
+    TOOL_RESULT_CHARS,
     Executor,
     batch_call_id,
     bounded,
@@ -460,7 +469,7 @@ def main_addendum(deps: Deps, evidence_mode: EvidenceMode, parallel: bool) -> st
                 package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else "",
                 package_prompt("qa_main.parallel").strip() if parallel else "",
                 "\n".join(profile),
-                skill_catalog(deps.skills),
+                skill_catalog(model_skills(deps.skills)),
             ),
         )
     )
@@ -497,6 +506,9 @@ def build_graph(
     compaction_source: Callable[[], list[BaseMessage]] | None = None,
     on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
     native_compact: NativeStyle | None = None,
+    invoked_skill: Skill | None = None,
+    mode_before: str | None = None,
+    previous_answer: str = "",
 ) -> Any:
     style = native_compact or default_native_style()
     for previous in history:
@@ -587,10 +599,21 @@ def build_graph(
     # 질문 분류(2026-12-02): 준비 때 작업 스레드에서 메인과 동시에 시작하고 필요할 때 결과를 기다린다.
     asked_before = previous_question(transcript or (), history)
     routing: dict[str, Any] = {}
+    mode = invoked_skill.name if invoked_skill is not None and invoked_skill.mode == "interactive" else None
+    continuing = (
+        next(
+            (skill for skill in deps.skills if skill.name == mode_before and skill.mode == "interactive"),
+            None,
+        )
+        if invoked_skill is None and mode_before is not None
+        else None
+    )
+    task = ActiveTask(continuing.description, previous_answer) if continuing is not None else None
+    fallback = CONTINUE if task is not None else MAIL
 
     def start_route() -> None:
         scope = deps.subagent_scope
-        if scope is None or "future" in routing:
+        if mode is not None or scope is None or "future" in routing:
             return
         future: Future[Route] = Future()
         routing["future"] = future
@@ -598,19 +621,24 @@ def build_graph(
         def work() -> None:
             try:
                 with scope() as worker:
-                    route = classify(question, asked_before, llm=worker.llm, time_left=budget.time_left())
+                    route = classify(
+                        question, asked_before, llm=worker.llm, time_left=budget.time_left(), task=task
+                    )
             except BaseException:
-                route = Route(MAIL, "failed", 0.0)
+                route = Route(fallback, "failed", 0.0)
             future.set_result(route)
 
         Thread(target=copy_context().run, args=(work,), name="qa-route", daemon=True).start()
 
-    def route_kind() -> RouteKind:
+    def accept_kind() -> RouteKind:
+        nonlocal mode
+        if invoked_skill is not None and mode is not None:
+            return INTERACTIVE
         if "route" not in routing:
             future = routing.get("future")
             if future is None:
                 left = budget.time_left()
-                routing["route"] = classify(question, asked_before, llm=observed, time_left=left)
+                routing["route"] = classify(question, asked_before, llm=observed, time_left=left, task=task)
             else:
                 while "route" not in routing:
                     guard()
@@ -618,8 +646,10 @@ def build_graph(
                         routing["route"] = future.result(timeout=0.2)
                     except FutureTimeout:
                         if budget.time_left() <= 0:
-                            routing["route"] = Route(MAIL, "failed", 0.0)
+                            routing["route"] = Route(fallback, "failed", 0.0)
         route: Route = routing["route"]
+        if task is not None and route.kind is not MAIL:
+            mode = mode_before
         return route.kind
 
     def route_record() -> dict[str, Any]:
@@ -726,8 +756,22 @@ def build_graph(
             (date for m in reversed(messages) if (date := prompt_date(m))), None
         )
         context = (f"오늘: {today}\n" if today != previous_date else "") + f"새 질문: {question}"
-        if messages or not history:
+
+        def append_question() -> None:
+            if invoked_skill is not None:
+                name = invoked_skill.name
+                append(
+                    messages,
+                    HumanMessage(skill_result(invoked_skill, TOOL_RESULT_CHARS)),
+                    skill=(name, hashlib.sha256(invoked_skill.body.encode()).hexdigest()),
+                )
+                executor.steps.append(dict(tool="invoke_skill", name=name, status="ok"))
+                if invoked_skill.invocation == "auto":
+                    executor.mark_read_skill(name)
             append(messages, HumanMessage(context))
+
+        if messages or not history:
+            append_question()
             return {"messages": messages}
         previous_turns: list[Turn] = []
         refs: set[int] = set()
@@ -760,7 +804,7 @@ def build_graph(
             append(messages, HumanMessage("이전 대화(도구 기록 없음)\n" + previous), sorted(refs))
             if blocked:
                 messages[-1] = HumanMessage(REDACTED)
-        append(messages, HumanMessage(context))
+        append_question()
         return {"messages": messages}
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
@@ -1010,8 +1054,10 @@ def build_graph(
         # 대응하는 도구 호출이 없어 id는 비운다.
         written_answer: ToolCall | None = None
         if result.status == "done" and not pending and result.text.strip():
+            if task is not None:
+                accept_kind()
             cited = bool(parse_draft(result.text, known=ledger.numbers).units)
-            if cited or (not final and retry_from is None and route_kind().unsourced_ok):
+            if mode is not None or cited or (not final and retry_from is None and accept_kind().unsourced_ok):
                 written_answer = ToolCall("", "submit_answer", {"answer": result.text, "not_found": []})
 
         def feedback(text: str, mails: Sequence[int] = ()) -> None:
@@ -1042,16 +1088,27 @@ def build_graph(
             try:
                 validate_call(submission)
                 draft = parse_draft(submission.args["answer"], known=ledger.numbers)
-                if (
+                if mode is not None or task is not None:
+                    kind = accept_kind()
+                    if mode is not None:
+                        unsourced = kind
+                        draft = parse_draft("", known=ledger.numbers)
+                if unsourced is None and (
                     not draft.units
                     and draft.unsourced
                     and not final
                     and retry_from is None
-                    and (kind := route_kind()).unsourced_ok
+                    and (kind := accept_kind()).unsourced_ok
                 ):
                     # 메일 자료가 필요 없는 질문의 근거 없는 답: 규칙 4·11·12·5와 근거 확인을 하지 않는다.
                     unsourced = kind
-                elif draft.unsourced and not state["rejected"] and not final and retry_from is None:
+                elif (
+                    unsourced is None
+                    and draft.unsourced
+                    and not state["rejected"]
+                    and not final
+                    and retry_from is None
+                ):
                     draft_event(submission.args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
                     feedback(correction(draft.unsourced, sorted(ledger.numbers)))
                     return {"messages": raw, "pending": (), "rejected": True}
@@ -1066,7 +1123,7 @@ def build_graph(
             return {
                 "draft": accepted,
                 "draft_text": args["answer"],
-                "not_found": _real_not_found(args["not_found"]),
+                "not_found": () if mode is not None else _real_not_found(args["not_found"]),
                 "messages": raw,
                 "pending": (),
                 "submit_id": submission.id or None,
@@ -1344,12 +1401,16 @@ def build_graph(
             raise RuntimeError("missing_verification")
         draft = verified.draft
         kept = set(verified.keep)
-        notices = tuple(dict.fromkeys(executor.notices))
+        if task is not None:
+            accept_kind()
+        notices = tuple(dict.fromkeys(executor.notices)) if mode is None else ()
         if verified.unsourced is not None:
             answer = compose_unsourced(
                 state["draft_text"],
                 not_found=verified.not_found,
-                notices=notices + ((verified.unsourced.notice,) if verified.unsourced.notice else ()),
+                notices=notices
+                + ((verified.unsourced.notice,) if mode is None and verified.unsourced.notice else ()),
+                strip_citations=mode is not None,
             )
         else:
             answer = compose(draft, ledger, keep=kept, not_found=verified.not_found, notices=notices)
@@ -1372,7 +1433,7 @@ def build_graph(
         if submit_id := state["submit_id"]:
             done_message: BaseMessage = ToolMessage(text, tool_call_id=submit_id, name="submit_answer")
             append(messages, done_message, answer.mail_ids)
-        elif draft.units or draft.unsourced:
+        elif verified.unsourced is not None or draft.units or draft.unsourced:
             append(messages, HumanMessage(text), answer.mail_ids)
         removed = [
             dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
@@ -1396,6 +1457,8 @@ def build_graph(
             # 질문 분류(2026-12-02). 질문 글은 넣지 않는다.
             route=route_record(),
         )
+        if mode is not None:
+            process["mode"] = mode
         return {
             "messages": messages,
             "result": RunResult(
@@ -1459,7 +1522,20 @@ def run(
     compaction_source: Callable[[], list[BaseMessage]] | None = None,
     on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
     native_compact: NativeStyle | None = None,
+    mode_before: str | None = None,
+    previous_answer: str = "",
 ) -> RunResult:
+    invoked_skill = None
+    if command := parse_command(question):
+        invoked_skill = next((skill for skill in deps.skills if skill.name == command.name), None)
+        if invoked_skill is None:
+            check_cancel()
+            ledger = Ledger.load(ledger_state or {}, start_number=start_number)
+            ledger.turn_id = turn_id
+            observe_ledger(ledger)
+            process = dict(steps=[dict(tool="invoke_skill", name=command.name, status="unknown")])
+            return RunResult(compose_unsourced(unknown_command_text(command.name)), ledger, process, 0, 0, 0)
+        question = command.rest or NO_TARGET
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
     budget = budget or Budget()
@@ -1493,6 +1569,9 @@ def run(
         compaction_source=compaction_source,
         on_compaction=on_compaction,
         native_compact=native_compact,
+        invoked_skill=invoked_skill,
+        mode_before=mode_before,
+        previous_answer=previous_answer,
     )
     initial: _State = dict(
         messages=[],

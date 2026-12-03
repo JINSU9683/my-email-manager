@@ -49,7 +49,7 @@ from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.shell_run import DATA_BANNER, REPEATED_ZERO_HITS
 from mailmgr.features.qa.shell_run import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
-from mailmgr.features.qa.skills import SKILL_BANNER, Skill, read_skill_spec, skill_result
+from mailmgr.features.qa.skills import SKILL_BANNER, Skill, model_skills, read_skill_spec, skill_result
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
     MAX_PARTICIPANTS,
@@ -337,6 +337,7 @@ def main_specs(
     필수 도구는 꺼도 빠지지 않는다. read_skill은 켜진 스킬이 있을 때만, recall은 direct일 때만 들어간다.
     """
     off = off - MAIN.required - AUTO_TOOLS
+    skills = model_skills(skills)
     specs: list[ToolSpec] = []
     for name in MAIN.names:
         if name in off or (name in DIRECT_ONLY and evidence_mode != "direct"):
@@ -963,12 +964,15 @@ class Executor:
     def _read_skill(self, name: str) -> str:
         """스킬 본문은 지침이라 근거 장부에 넣지 않는다. 같은 턴 두 번째부터는 본문을 다시 주지 않는다."""
         repeated = name in self._read_skills
-        self._read_skills.add(name)
+        self.mark_read_skill(name)
         self.steps.append(dict(tool="read_skill", conditions={"name": name}, repeated=repeated, seconds=0))
         if repeated:
             return f"{SKILL_BANNER}\n이미 읽은 스킬입니다. 앞에서 받은 절차를 따르세요."
         skill = next(s for s in self.deps.skills if s.name == name)
         return skill_result(skill, TOOL_RESULT_CHARS)
+
+    def mark_read_skill(self, name: str) -> None:
+        self._read_skills.add(name)
 
     def keep_read_skills(self, names: Iterable[str]) -> None:
         self._read_skills.intersection_update(names)

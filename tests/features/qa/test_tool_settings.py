@@ -330,6 +330,8 @@ def test_catalog_lists_agents_in_order() -> None:
         "description": "기간 정리",
         "body": "절차",
         "origin": "package",
+        "invocation": "auto",
+        "mode": None,
         "enabled": True,
     }
     assert explore["skills"] is None and [t["name"] for t in explore["tools"]] == [

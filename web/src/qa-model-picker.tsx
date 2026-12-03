@@ -9,7 +9,12 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem,
 type MainStage = { stage: string; endpoint: string; model: string }
 
 // 입력창에서 메인 에이전트(qa_main)의 연결·모델만 바꾼다. 설정 → 에이전트의 단계 저장과 같은 API다.
-export function MainModelPicker({ disabled, onError }: { disabled: boolean; onError: (message: string) => void }) {
+export function MainModelPicker({ disabled, onError, open, onOpenChange }: {
+  disabled: boolean
+  onError: (message: string) => void
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
   const portalContainer = usePortalContainer()
   const [current, setCurrent] = useState<MainStage | null>(null)
   const [models, setModels] = useState<ModelItem[]>([])
@@ -34,7 +39,7 @@ export function MainModelPicker({ disabled, onError }: { disabled: boolean; onEr
   const label = current ? `${current.model} · ${current.endpoint}` : '메인 에이전트 모델'
   // 입력 칸 아래에는 짧은 이름만(2026-11-26 e2e: "nvidia/nemotron-…-a12b · nvidia" 전체가 보였다).
   const short = current ? current.model.split('/').pop() ?? current.model : label
-  return <DropdownMenu>
+  return <DropdownMenu open={open} onOpenChange={onOpenChange}>
     <DropdownMenuTrigger asChild>
       <Button variant="ghost" size="sm" className="max-w-[60%] text-muted-foreground" disabled={disabled || saving || !current} aria-label={`메인 에이전트 모델: ${label}`} title={`${label}
 ${disabled ? '실행 중에는 바꿀 수 없습니다' : '다음 질문부터 적용됩니다'}`}>

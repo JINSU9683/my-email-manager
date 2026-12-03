@@ -110,16 +110,21 @@ function PromptInput({
 
 export type PromptInputTextareaProps = {
   disableAutosize?: boolean
+  startAdornment?: React.ReactNode
 } & React.ComponentProps<typeof Textarea>
 
 function PromptInputTextarea({
   className,
   onKeyDown,
+  onCompositionStart,
+  onCompositionEnd,
+  startAdornment,
   disableAutosize = false,
   ...props
 }: PromptInputTextareaProps) {
   const { value, setValue, maxHeight, onSubmit, disabled, textareaRef } =
     usePromptInput()
+  const composing = useRef(false)
 
   const adjustHeight = (el: HTMLTextAreaElement | null) => {
     if (!el || disableAutosize) return
@@ -159,19 +164,24 @@ function PromptInputTextarea({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Local: Korean IME Enter commits composition without submitting (including legacy 229).
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+    if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return
+    onKeyDown?.(e)
+    if (e.key === "Enter" && !e.shiftKey && !e.defaultPrevented) {
       e.preventDefault()
       onSubmit?.()
     }
-    onKeyDown?.(e)
   }
 
   return (
+    <div className="flex min-w-0 items-start">
+    {startAdornment && <div className="mt-2 ml-1 shrink-0">{startAdornment}</div>}
     <Textarea
       ref={handleRef}
       value={value}
       onChange={handleChange}
       onKeyDown={handleKeyDown}
+      onCompositionStart={e => { composing.current = true; onCompositionStart?.(e) }}
+      onCompositionEnd={e => { composing.current = false; onCompositionEnd?.(e) }}
       className={cn(
         "text-primary min-h-[44px] w-full resize-none border-none bg-transparent shadow-none outline-none focus-visible:ring-0 focus-visible:ring-offset-0",
         className
@@ -180,6 +190,7 @@ function PromptInputTextarea({
       disabled={disabled}
       {...props}
     />
+    </div>
   )
 }
 

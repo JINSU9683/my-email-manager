@@ -49,6 +49,7 @@ from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import ObservedLlm, RunResult, main_addendum, run
 from mailmgr.features.qa.ports import DEFAULT_RATIO, ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
+from mailmgr.features.qa.route import PREVIOUS_ANSWER_CHARS
 from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import (
     Limits,
@@ -708,6 +709,8 @@ class QaRunner:
         *,
         summary: str = "",
         summary_upto_seq: int = 0,
+        mode_before: str | None = None,
+        previous_answer: str = "",
         server_wait_thread: Thread | None = None,
         dialogue: Dialogue | None = None,
         on_messages: Callable[[list[BaseMessage], list[list[int]], dict[str, Any]], None] | None = None,
@@ -854,6 +857,8 @@ class QaRunner:
                     on_compaction=remember_compaction,
                     compaction_source=source if dialogue is not None else None,
                     native_compact=self.native_style(),
+                    mode_before=mode_before,
+                    previous_answer=previous_answer,
                 )
             self._check(execution)
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
@@ -883,6 +888,7 @@ class QaRunner:
                 if turn is None:
                     return
                 cid = turn["conversation_id"]
+                previous = persistence.last_done_turn(conn, cid, before_seq=turn["seq"])
                 dialogue = transcript.dialogue(conn, cid)
                 dialogue.measurement = persistence.load_measurement(conn, cid)
                 history = (
@@ -967,6 +973,10 @@ class QaRunner:
                 history,
                 summary=legacy["summary"] if legacy is not None else "",
                 summary_upto_seq=legacy["summary_upto_seq"] if legacy is not None else 0,
+                mode_before=previous["process"].get("mode") if previous is not None else None,
+                previous_answer=(previous["answer_md"] or "")[:PREVIOUS_ANSWER_CHARS]
+                if previous is not None
+                else "",
                 dialogue=dialogue,
                 on_messages=remember,
                 on_measurement=measured,

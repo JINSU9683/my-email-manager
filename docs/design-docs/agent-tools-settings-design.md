@@ -3,7 +3,7 @@ type: Design
 title: 에이전트 도구·스킬 설정
 description: 설정 → 도구 탭에서 에이전트별 도구·스킬 목록을 보고, 설명·인자를 팝업으로 확인하고, 켜고 끄는 기능. 에이전트별 도구 목록을 한 파일로 모으기
 status: accepted
-last_updated: 2026-12-03
+last_updated: 2026-12-04
 ---
 
 # 에이전트 도구·스킬 설정
@@ -73,18 +73,18 @@ last_updated: 2026-12-03
 ```
 
 - 도구 이름을 누르면 팝업에서 도구 설명 전문과 인자 표(이름·형식·필수·제한·설명), 정의의 JSON 글자 수를 본다. 중첩 인자(`period`, `plan.items`)도 보인다. 닫기 버튼, Esc, 배경 클릭으로 닫는다.
-- 스킬 이름을 누르면 팝업: 설명과 본문(절차). 기본 스킬인지 설정 폴더 스킬인지 보인다.
+- 스킬 줄의 `/이름`을 누르면 설명과 본문을 볼 수 있다. 줄에는 기본·설정 폴더 출처와 함께 “직접 호출”(`user`) 또는 “자동”(`auto`)을 표시한다.
 - 근거 찾기는 "도구 없이 정해진 순서로 동작"만 보인다.
 - **설계자 판단**: 스위치를 바꾸면 바로 저장한다. 목록 위에 저장 중·완료·실패를 알린다. 설정 파일 형식 오류로 저장이 거부되면 이유와 파일을 고친 뒤 다시 시도하라는 안내를 보인다. 저장 중 다른 설정 탭에 갔다 돌아오면 진행 중인 요청이 끝난 뒤 최신 목록을 읽는다. 다음 질문 턴부터 적용되고 실행 중인 턴은 그대로다.
 - 묶음 스위치에는 필수·자동 도구를 제외한 대상 수와 찾기로 숨긴 항목도 바뀐다는 설명을 붙인다. 읽기·탐색의 `sh`에는 끌 경우 본문을 읽을 수 없다는 설명을 붙인다.
 - **설계자 판단**: 끄면 "프롬프트가 이 도구를 언급하면 모델이 부르려다 거절될 수 있습니다" 안내를 한 줄 보인다. 프롬프트 문장을 도구 켜짐에 따라 바꾸지는 않는다(프롬프트 버전·측정 기준이 흔들림).
-- **설계자 판단**: 메인의 켜짐 수와 글자 수 합계는 현재 근거 방식과 켜진 스킬에 대해 `main_specs`가 반환하는 정의를 센다. 팝업도 같은 기준으로 `semantic_search`의 두 설명을 고르고, `read_skill`의 인자에는 켜진 스킬만 보인다. 조건을 충족하지 못한 `recall`·`read_skill`은 목록에 “지금 안 쓰임”으로 남고 합계에서 빠진다. `recall`의 스위치는 이후 직접 방식에서 쓸 설정을 계속 바꿀 수 있다. 글자 수는 입력 예산에서 차지하는 몫을 보여 주기 위해 센다([도구 설명 모음](agent-qa-tools.md)의 표와 같은 기준 `ToolSpec.native()`).
+- 메인의 켜짐 수와 글자 수 합계는 현재 근거 방식에 맞춰 `main_specs`가 반환하는 정의를 센다. 팝업도 같은 기준으로 `semantic_search` 설명을 고르고 `read_skill` 인자에는 켜진 자동 스킬만 보인다. 조건을 충족하지 못한 `recall`·`read_skill`은 목록에 “지금 안 쓰임”으로 남고 합계에서 빠진다. `recall`의 스위치는 이후 직접 방식에서 쓸 설정을 계속 바꿀 수 있다. 글자 수는 입력에서 도구 설명이 차지하는 몫을 나타낸다. [도구 설명 모음](agent-qa-tools.md)
 
 ## 목록 관리 (설계자 판단)
 
 - **어떤 도구가 있는지**: 새 파일 `src/mailmgr/features/qa/agents.py` 한 곳에 에이전트별 도구 목록과 필수·조건 표시를 둔다. 실행 코드와 설정 API가 둘 다 이것만 읽는다. 도구 정의·실행 분기는 지금 자리에 둔다.
   - 도구마다 묶음(`builtin`·`custom`)을 적는다. 지금 도구는 모두 `builtin`이고, 커스텀 도구는 `custom`으로 넣는다. 화면 묶음은 이것을 따른다.
-  - `qa_main`: 지금 `MAIN_TOOLS` 순서 그대로. 필수 `submit_answer`. `recall`은 근거 방식 `direct`일 때만, `read_skill`은 켜진 스킬이 있을 때만(자동, 켜고 끄기 없음).
+  - `qa_main`: 지금 `MAIN_TOOLS` 순서 그대로. 필수 `submit_answer`. `recall`은 근거 방식 `direct`일 때만, `read_skill`은 켜진 자동 스킬이 있을 때만(자동, 켜고 끄기 없음).
   - `qa_explore`: `sh`·`ask_image`·`find_attachment`·`report`. 필수 `report`.
   - `DIRECT_TOOLS`를 `MAIN_TOOLS[1:-1]`처럼 위치로 자르지 않고 이름으로 `semantic_search`를 바꿔 끼우고 `recall`을 `submit_answer` 앞에 넣는다(끝에 커스텀 도구를 넣어도 깨지지 않게).
 - **무엇을 켜고 끌지**: `settings.yaml`에 에이전트별로 꺼진 이름만 둔다. 새로 넣은 도구는 기본으로 켜진다.
@@ -95,12 +95,12 @@ last_updated: 2026-12-03
       qa_explore: {disabled_tools: []}
   ```
   같은 이름 도구(`sh`·`ask_image`·`find_attachment`)는 에이전트마다 따로 켜고 끈다. 서버는 파일을 갱신하는 동안 요청에 든 이름의 상태만 합친다. 편집을 시작한 시점이 서로 달라도 다른 이름의 변경을 보존한다. 현재 코드나 설정 폴더에 없는 이름도 요청에서 건드리지 않으면 저장값을 유지한다(잠시 뺐다 되돌려도 설정이 살아 있게). 적용하거나 기록할 때는 등록된 단계와 그 단계에서 끌 수 있는 도구, 현재 있는 스킬만 읽는다.
-- **적용**: 메인은 도구 목록을 만들 때 꺼진 도구를 빼고, 스킬 목록·`read_skill`의 `name` 고를 값에서 꺼진 스킬을 뺀다. 켜진 스킬이 없으면 `read_skill`과 스킬 목록 절이 없다(지금 스킬이 없을 때와 같음). 메인의 `semantic_search`·`explore`를 끄면 그 서브 에이전트를 부르지 않는다. `semantic_search`를 끄면 근거 없이 낸 답에 질문 글로 대신 찾아 되돌리는 단계도 하지 않는다. 읽기·탐색은 단계마다 고르는 도구 묶음에서 꺼진 도구를 뺀다. 꺼진 도구 호출은 기존 "없는 도구" 거절 경로를 탄다.
+- **적용**: 메인은 도구 목록을 만들 때 꺼진 도구를 빼고, 스킬 목록·`read_skill`의 `name` 고를 값에는 켜진 자동 스킬을 넣는다. 켜진 자동 스킬이 없으면 `read_skill`과 스킬 목록 절이 없다(지금 스킬이 없을 때와 같음). 메인의 `semantic_search`·`explore`를 끄면 그 서브 에이전트를 부르지 않는다. `semantic_search`를 끄면 근거 없이 낸 답에 질문 글로 대신 찾아 되돌리는 단계도 하지 않는다. 읽기·탐색은 단계마다 고르는 도구 묶음에서 꺼진 도구를 뺀다. 꺼진 도구 호출은 기존 "없는 도구" 거절 경로를 탄다.
 - **실행 기록·측정**: 질문 실행을 시작할 때 적용할 꺼짐 목록을 기존 `process.disabled`에 저장한다. 완료·중지·실패 뒤에도 남으며, 질문 탭 실행 과정에서는 목록이 있을 때 한 줄로 보인다. `qa eval`·`bench-*`도 설정 폴더의 같은 설정을 따르며 답변 평가 보고서에는 기존 형태로 목록을 남긴다.
 
 ## API
 
-- `GET /api/qa/tools` → `agents: [{stage, label, note, tools: [{name, group, description, parameters, chars, enabled, configured_enabled, available, required, auto, note}], skills: [{name, description, body, origin, enabled}]}]`. 도구의 `enabled`는 현재 모델 제공 여부, `configured_enabled`는 스위치 상태, `available`은 현재 근거 방식과 스킬 조건을 충족하는지 표시한다.
+- `GET /api/qa/tools` → `agents: [{stage, label, note, tools: [{name, group, description, parameters, chars, enabled, configured_enabled, available, required, auto, note}], skills: [{name, description, body, origin, enabled, invocation, mode}]}]`. 도구의 `enabled`는 현재 모델 제공 여부, `configured_enabled`는 스위치 상태, `available`은 현재 근거 방식과 스킬 조건을 충족하는지 표시한다. 스킬의 `invocation`은 `auto` 또는 `user`이며, `mode`는 `null` 또는 `interactive`다. [스킬 머리글 설계](reply-skill-design.md)
 - `PUT /api/qa/tools/{stage}`는 바꿀 이름과 켜짐 여부만 받는다. 예: `{"tools": {"list_unreplied": false}, "skills": {"period_digest": true}}`. 묶음 스위치는 바꿀 이름을 한 요청에 보낸다. 성공하면 GET과 같은 모양을 반환한다. 모르는 단계는 404다. 해당 단계에 없는 도구나 필수 도구에 `false`를 보내거나, 도구가 없는 단계에 도구 변경을 보내거나, 스킬을 지원하지 않는 단계에 스킬 변경을 보내면 422다. 도구가 있는 단계에 모르는 도구 이름으로 `true`를 보내면 저장된 이름을 지울 수 있다.
 
 ## 수용 기준
