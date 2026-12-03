@@ -7,10 +7,11 @@
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from typing import Literal
 
 from langchain_core.messages import BaseMessage, HumanMessage
 
@@ -33,6 +34,8 @@ class Skill:
     name: str
     description: str
     body: str
+    origin: Literal["package", "config"] = field(default="package", compare=False)
+    """기본 스킬(패키지)인가 설정 폴더 스킬인가. 설정 화면에만 쓴다."""
 
 
 def parse_skill(text: str, folder: str) -> Skill:
@@ -53,12 +56,12 @@ def parse_skill(text: str, folder: str) -> Skill:
     return Skill(name, description, match.group(2).strip())
 
 
-def _read(folder: Traversable | Path) -> Skill | None:
+def _read(folder: Traversable | Path, origin: Literal["package", "config"]) -> Skill | None:
     path = folder / "SKILL.md"
     if not path.is_file():
         return None
     try:
-        return parse_skill(path.read_text(encoding="utf-8"), folder.name)
+        return replace(parse_skill(path.read_text(encoding="utf-8"), folder.name), origin=origin)
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         log.warning("스킬 파일을 건너뜀 %s: %s", path, exc)
         return None
@@ -70,11 +73,11 @@ def load_skills(config: ConfigStore | None = None) -> tuple[Skill, ...]:
     roots: list[Traversable | Path] = [files("mailmgr").joinpath("skills")]
     if config is not None:
         roots.append(config.path("skills"))
-    for root in roots:
+    for index, root in enumerate(roots):
         if not root.is_dir():
             continue
         for folder in root.iterdir():
-            if folder.is_dir() and (skill := _read(folder)) is not None:
+            if folder.is_dir() and (skill := _read(folder, "config" if index else "package")) is not None:
                 found[skill.name] = skill
     return tuple(found[name] for name in sorted(found))
 

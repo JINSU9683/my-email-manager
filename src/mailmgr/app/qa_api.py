@@ -23,7 +23,16 @@ from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.runner import Busy, QaRunner
 from mailmgr.features.qa.schema import CHAT_DB_FILE
-from mailmgr.features.qa.settings import AGENT_STAGES, Limits, load_limits, save_limits
+from mailmgr.features.qa.settings import (
+    AGENT_STAGES,
+    Limits,
+    load_limits,
+    load_tool_choice,
+    save_agent_tools,
+    save_limits,
+)
+from mailmgr.features.qa.skills import load_skills
+from mailmgr.features.qa.tool_catalog import catalog
 
 Id = Annotated[int, Path(ge=1)]
 
@@ -54,6 +63,14 @@ class TitleIn(BaseModel):
 class CompactIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     instructions: str = Field(default="", max_length=500)
+
+
+class AgentToolsIn(BaseModel):
+    """에이전트 하나의 꺼진 도구·스킬 이름 전체(설정 → 도구)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    disabled_tools: list[str] = Field(default_factory=list, max_length=200)
+    disabled_skills: list[str] = Field(default_factory=list, max_length=200)
 
 
 class StagesIn(BaseModel):
@@ -335,6 +352,21 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         )
         get_runner().dispatch_waiting()
         return settings()
+
+    @router.get("/tools")
+    def tools() -> dict[str, Any]:
+        config = get_store().config
+        return {"agents": catalog(load_skills(config), load_tool_choice(config))}
+
+    @router.put("/tools/{stage}")
+    def save_tools(stage: str, value: AgentToolsIn) -> dict[str, Any]:
+        try:
+            save_agent_tools(get_store().config, stage, value.disabled_tools, value.disabled_skills)
+        except KeyError as exc:
+            raise HTTPException(404, "없는 에이전트입니다") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return tools()
 
     @router.put("/settings/stages")
     def stages(value: StagesIn) -> dict[str, Any]:

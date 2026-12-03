@@ -144,13 +144,15 @@ FIND_ATTACHMENT = _spec(
     },
     ["name"],
 )
-_DEFINITIONS: dict[str, ToolSpec] = {spec.name: spec for spec in (SH, ASK_IMAGE, FIND_ATTACHMENT, REPORT)}
+EXPLORE_DEFINITIONS: dict[str, ToolSpec] = {
+    spec.name: spec for spec in (SH, ASK_IMAGE, FIND_ATTACHMENT, REPORT)
+}
 
 
 def explore_specs(off: frozenset[str] = frozenset()) -> tuple[ToolSpec, ...]:
     """읽기·탐색이 쓰는 도구. agents.EXPLORE 순서에서 꺼진 도구를 뺀다(필수 report는 남는다)."""
     off = off - EXPLORE.required
-    return tuple(_DEFINITIONS[name] for name in EXPLORE.names if name not in off)
+    return tuple(EXPLORE_DEFINITIONS[name] for name in EXPLORE.names if name not in off)
 
 
 EXPLORE_TOOLS = explore_specs()

@@ -238,3 +238,55 @@ def test_process_records_disabled_only_when_set() -> None:
     deps = replace(setup(_submit()), tools=_choice(qa_main={"sh", "plan"}, skills={"period_digest"}))
     result = run("When?", deps=deps, budget=Budget(max_calls=1))
     assert result.process["disabled"] == {"qa_main": ["plan", "sh"], "skills": ["period_digest"]}
+
+
+def test_catalog_lists_agents_in_order() -> None:
+    from mailmgr.features.qa.settings import ToolChoice
+    from mailmgr.features.qa.tool_catalog import catalog
+
+    agents = catalog((SKILL,), ToolChoice())
+    assert [a["stage"] for a in agents] == ["qa_main", "qa_explore", "qa_semantic_search"]
+    main, explore, search = agents
+    assert [t["name"] for t in main["tools"]] == [*MAIN_ORDER[:-1], "recall", "read_skill", "submit_answer"]
+    assert [s["name"] for s in main["skills"]] == ["period_digest"]
+    assert main["skills"][0] == {
+        "name": "period_digest",
+        "description": "기간 정리",
+        "body": "절차",
+        "origin": "package",
+        "enabled": True,
+    }
+    assert explore["skills"] is None and [t["name"] for t in explore["tools"]] == [
+        "sh",
+        "ask_image",
+        "find_attachment",
+        "report",
+    ]
+    assert search["tools"] == [] and search["skills"] is None and search["note"]
+
+
+def test_catalog_marks_required_and_notes() -> None:
+    from mailmgr.features.qa.settings import ToolChoice
+    from mailmgr.features.qa.tool_catalog import catalog
+
+    main = {t["name"]: t for t in catalog((SKILL,), ToolChoice())[0]["tools"]}
+    assert main["submit_answer"]["required"] and not main["plan"]["required"]
+    assert main["recall"]["note"] and main["read_skill"]["note"]
+    assert main["read_skill"]["parameters"]["properties"]["name"]["enum"] == ["period_digest"]
+    assert all(t["group"] == "builtin" for t in main.values())
+
+
+def test_catalog_chars_match_native_and_enabled_flags() -> None:
+    import json
+
+    from mailmgr.features.qa.tool_catalog import catalog
+    from mailmgr.features.qa.tools import MAIN_DEFINITIONS
+
+    agents = catalog((SKILL,), _choice(qa_main={"plan", "submit_answer"}, skills={"period_digest"}))
+    main = {t["name"]: t for t in agents[0]["tools"]}
+    spec = MAIN_DEFINITIONS["list_mails"]
+    assert main["list_mails"]["chars"] == len(json.dumps(spec.native(), ensure_ascii=False))
+    assert main["list_mails"]["description"] == spec.description
+    assert main["list_mails"]["parameters"] == spec.parameters
+    assert not main["plan"]["enabled"] and main["submit_answer"]["enabled"]
+    assert agents[0]["skills"][0]["enabled"] is False

@@ -28,6 +28,7 @@ from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import MainContext, TokenUsage
+from mailmgr.features.qa.settings import ToolChoice
 
 AGENT_STAGES = {
     "qa_main",
@@ -97,6 +98,7 @@ def api(tmp_path, monkeypatch):
                 llm=getattr(state, "llm", SimpleNamespace(usage=lambda: state.used)),
                 now=lambda: datetime.now().astimezone(),
                 skills=(),
+                tools=ToolChoice(),
             )
 
         runner = execution.QaRunner(settings.data_dir, deps, config=config, activity=activity)
@@ -879,3 +881,19 @@ def test_turn_api_reads_legacy_explore_trace(api):
         _, tid = seed_answer(api, process={"steps": [{"tool": "explore", "reader": {"model_calls": 2}}]})
         turn = client.get(f"/api/qa/turns/{tid}").json()
         assert turn["process"]["steps"] == [{"tool": "explore", "explore": {"model_calls": 2}}]
+
+
+def test_tools_catalog_and_toggle(api):
+    with api.connect() as (client, _):
+        agents = client.get("/api/qa/tools").json()["agents"]
+        assert [a["stage"] for a in agents] == ["qa_main", "qa_explore", "qa_semantic_search"]
+        saved = client.put("/api/qa/tools/qa_main", json={"disabled_tools": ["list_unreplied"]})
+        assert saved.status_code == 200
+        main = {t["name"]: t for t in saved.json()["agents"][0]["tools"]}
+        assert main["list_unreplied"]["enabled"] is False
+        again = {t["name"]: t for t in client.get("/api/qa/tools").json()["agents"][0]["tools"]}
+        assert again["list_unreplied"]["enabled"] is False
+        assert (
+            client.put("/api/qa/tools/qa_main", json={"disabled_tools": ["submit_answer"]}).status_code == 422
+        )
+        assert client.put("/api/qa/tools/qa_unknown", json={"disabled_tools": []}).status_code == 404
