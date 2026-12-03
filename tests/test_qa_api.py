@@ -887,13 +887,49 @@ def test_tools_catalog_and_toggle(api):
     with api.connect() as (client, _):
         agents = client.get("/api/qa/tools").json()["agents"]
         assert [a["stage"] for a in agents] == ["qa_main", "qa_explore", "qa_semantic_search"]
-        saved = client.put("/api/qa/tools/qa_main", json={"disabled_tools": ["list_unreplied"]})
+        saved = client.put("/api/qa/tools/qa_main", json={"tools": {"list_unreplied": False}})
         assert saved.status_code == 200
         main = {t["name"]: t for t in saved.json()["agents"][0]["tools"]}
         assert main["list_unreplied"]["enabled"] is False
         again = {t["name"]: t for t in client.get("/api/qa/tools").json()["agents"][0]["tools"]}
         assert again["list_unreplied"]["enabled"] is False
         assert (
-            client.put("/api/qa/tools/qa_main", json={"disabled_tools": ["submit_answer"]}).status_code == 422
+            client.put("/api/qa/tools/qa_main", json={"tools": {"submit_answer": False}}).status_code == 422
         )
-        assert client.put("/api/qa/tools/qa_unknown", json={"disabled_tools": []}).status_code == 404
+        assert client.put("/api/qa/tools/qa_unknown", json={}).status_code == 404
+
+
+def test_tools_api_merges_changes_and_rejects_invalid_updates(api):
+    path = "/api/qa/tools/qa_main"
+    with api.connect() as (client, _):
+        first = client.put(
+            path, json={"tools": {"list_unreplied": False}, "skills": {"period_digest": False}}
+        )
+        assert first.status_code == 200
+        second = client.put(path, json={"tools": {"list_mails": False}})
+        assert second.status_code == 200
+        main = second.json()["agents"][0]
+        assert {
+            tool["name"] for tool in main["tools"] if not tool["configured_enabled"] and not tool["auto"]
+        } == {"list_unreplied", "list_mails"}
+        assert next(skill for skill in main["skills"] if skill["name"] == "period_digest")["enabled"] is False
+        assert client.get("/api/qa/tools").json() == second.json()
+        assert client.put(path, json={"tools": {"submit_answer": False}}).status_code == 422
+        assert client.put(path, json={"tools": {"list_mails": "true"}}).status_code == 422
+        assert client.put("/api/qa/tools/qa_unknown", json={}).status_code == 404
+        assert (
+            client.put("/api/qa/tools/qa_explore", json={"skills": {"period_digest": True}}).status_code
+            == 422
+        )
+        assert client.get("/api/qa/tools").json() == second.json()
+
+
+def test_tools_api_uses_saved_evidence_mode(api):
+    from mailmgr.features.qa.tools import DIRECT_SEARCH
+
+    with api.connect() as (client, _):
+        initial = {tool["name"]: tool for tool in client.get("/api/qa/tools").json()["agents"][0]["tools"]}
+        assert client.put("/api/qa/settings/limits", json={"evidence_mode": "direct"}).status_code == 200
+        updated = {tool["name"]: tool for tool in client.get("/api/qa/tools").json()["agents"][0]["tools"]}
+        assert updated["semantic_search"]["description"] == DIRECT_SEARCH.description
+        assert not initial["recall"]["enabled"] and updated["recall"]["enabled"]

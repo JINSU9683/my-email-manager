@@ -66,11 +66,11 @@ class CompactIn(BaseModel):
 
 
 class AgentToolsIn(BaseModel):
-    """에이전트 하나의 꺼진 도구·스킬 이름 전체(설정 → 도구)."""
+    """설정 → 도구에서 바꾼 이름과 켜짐 여부."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    disabled_tools: list[str] = Field(default_factory=list, max_length=200)
-    disabled_skills: list[str] = Field(default_factory=list, max_length=200)
+    tools: dict[str, bool] = Field(default_factory=dict, max_length=200)
+    skills: dict[str, bool] = Field(default_factory=dict, max_length=200)
 
 
 class StagesIn(BaseModel):
@@ -356,14 +356,17 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     @router.get("/tools")
     def tools() -> dict[str, Any]:
         config = get_store().config
-        return {"agents": catalog(load_skills(config), load_tool_choice(config))}
+        return {
+            "agents": catalog(
+                load_skills(config), load_tool_choice(config), load_limits(config).evidence_mode
+            )
+        }
 
     @router.put("/tools/{stage}")
     def save_tools(stage: str, value: AgentToolsIn) -> dict[str, Any]:
         config = get_store().config
-        known = {skill.name for skill in load_skills(config)}
         try:
-            save_agent_tools(config, stage, value.disabled_tools, value.disabled_skills, known_skills=known)
+            save_agent_tools(config, stage, value.tools, value.skills)
         except KeyError as exc:
             raise HTTPException(404, "없는 에이전트입니다") from exc
         except ValueError as exc:

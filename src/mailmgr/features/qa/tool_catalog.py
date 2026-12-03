@@ -9,46 +9,48 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from mailmgr.core.llm.tools import ToolSpec
-from mailmgr.features.qa.agents import AGENTS, AUTO_TOOLS, MAIN, AgentEntry
-from mailmgr.features.qa.explore import EXPLORE_DEFINITIONS
-from mailmgr.features.qa.settings import ToolChoice
+from mailmgr.features.qa.agents import AGENTS, AUTO_TOOLS, EXPLORE, MAIN
+from mailmgr.features.qa.explore import EXPLORE_DEFINITIONS, explore_specs
+from mailmgr.features.qa.settings import EvidenceMode, ToolChoice
 from mailmgr.features.qa.skills import Skill, read_skill_spec
-from mailmgr.features.qa.tools import MAIN_DEFINITIONS
+from mailmgr.features.qa.tools import MAIN_DEFINITIONS, main_specs
 
 
-def _definitions(entry: AgentEntry, skills: Sequence[Skill]) -> dict[str, ToolSpec]:
-    if entry is MAIN:
-        return {**MAIN_DEFINITIONS, "read_skill": read_skill_spec(skills)}
-    return dict(EXPLORE_DEFINITIONS)
-
-
-def catalog(skills: Sequence[Skill], choice: ToolChoice) -> list[dict[str, Any]]:
+def catalog(
+    skills: Sequence[Skill], choice: ToolChoice, evidence_mode: EvidenceMode = "grader"
+) -> list[dict[str, Any]]:
     """skills는 꺼진 것까지 포함한 모든 스킬이다."""
     enabled_skills = [skill for skill in skills if skill.name not in choice.skills_off]
     agents: list[dict[str, Any]] = []
     for entry in AGENTS:
-        specs = _definitions(entry, skills) if entry.tools else {}
         off = choice.off(entry.stage)
+        if entry is MAIN:
+            available = {spec.name: spec for spec in main_specs(evidence_mode, enabled_skills)}
+            active = {spec.name: spec for spec in main_specs(evidence_mode, enabled_skills, off)}
+            fallback = {**MAIN_DEFINITIONS, "read_skill": read_skill_spec(())}
+        elif entry is EXPLORE:
+            available = fallback = EXPLORE_DEFINITIONS
+            active = {spec.name: spec for spec in explore_specs(off)}
+        else:
+            available = active = fallback = {}
         tools = []
         for tool in entry.tools:
-            spec = specs[tool.name]
-            if tool.required:
-                enabled = True
-            elif tool.name in AUTO_TOOLS:
-                enabled = bool(enabled_skills)
-            else:
-                enabled = tool.name not in off
+            name = tool.name
+            spec = active.get(name) or available.get(name) or fallback[name]
+            enabled = name in active
+            auto = name in AUTO_TOOLS
             tools.append(
                 {
-                    "name": tool.name,
+                    "name": name,
                     "group": tool.group,
                     "description": spec.description,
                     "parameters": spec.parameters,
                     "chars": len(json.dumps(spec.native(), ensure_ascii=False)),
                     "enabled": enabled,
+                    "configured_enabled": enabled if auto else tool.required or name not in off,
+                    "available": name in available,
                     "required": tool.required,
-                    "auto": tool.name in AUTO_TOOLS,
+                    "auto": auto,
                     "note": tool.note,
                 }
             )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -161,32 +161,34 @@ def load_tool_choice(config: ConfigStore) -> ToolChoice:
 def save_agent_tools(
     config: ConfigStore,
     stage: str,
-    disabled_tools: Sequence[str],
-    disabled_skills: Sequence[str],
-    *,
-    known_skills: Collection[str] | None = None,
+    tools: Mapping[str, bool],
+    skills: Mapping[str, bool],
 ) -> None:
-    """에이전트 하나의 꺼진 이름을 바꾼다. 모르는 단계는 KeyError, 필수 도구는 ValueError.
-
-    이 에이전트 목록에 없는 도구 이름과 `known_skills`에 없는 스킬 이름은 이전 저장값을 남긴다.
-    화면은 지금 있는 것만 보내므로, 코드·설정 폴더에서 잠시 빠졌다 돌아온 것이 다시 켜지지 않게 한다.
-    """
+    """파일 잠금 안에서 요청에 든 이름의 켜짐 여부만 반영한다."""
     entry = agent(stage)
-    if blocked := sorted(entry.required & set(disabled_tools)):
+    if blocked := sorted(name for name in entry.required if tools.get(name) is False):
         raise ValueError(f"필수 도구는 끌 수 없습니다: {', '.join(blocked)}")
+    if skills and not entry.skills:
+        raise ValueError("이 에이전트는 스킬 설정을 지원하지 않습니다")
 
     def update(doc: dict[str, Any]) -> None:
         qa = doc.setdefault("qa", {})
         previous = QaDocument.model_validate(qa).agents.get(stage, AgentToolsDocument())
-        tools = [*disabled_tools, *(n for n in previous.disabled_tools if n not in entry.names)]
-        skills = [*disabled_skills]
-        if known_skills is not None:
-            skills += [n for n in previous.disabled_skills if n not in known_skills]
         value = AgentToolsDocument(
-            disabled_tools=list(dict.fromkeys(tools)),
-            disabled_skills=list(dict.fromkeys(skills)) if entry.skills else [],
+            disabled_tools=_merge_disabled(previous.disabled_tools, tools),
+            disabled_skills=_merge_disabled(previous.disabled_skills, skills),
         )
         qa.setdefault("agents", {})[stage] = value.model_dump()
         QaDocument.model_validate(qa)
 
     config.update_yaml("settings.yaml", update)
+
+
+def _merge_disabled(previous: Sequence[str], changes: Mapping[str, bool]) -> list[str]:
+    disabled = dict.fromkeys(previous)
+    for name, enabled in changes.items():
+        if enabled:
+            disabled.pop(name, None)
+        else:
+            disabled[name] = None
+    return list(disabled)

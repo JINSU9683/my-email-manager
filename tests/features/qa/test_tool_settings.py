@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from mailmgr.features.qa.skills import Skill
 
 MAIN_ORDER = [
@@ -54,8 +58,9 @@ def test_tool_choice_round_trip(qa_store) -> None:
     from mailmgr.features.qa.settings import ToolChoice, load_tool_choice, save_agent_tools
 
     assert load_tool_choice(qa_store.config) == ToolChoice.empty()
-    save_agent_tools(qa_store.config, "qa_main", ["list_unreplied", "plan", "plan"], ["period_digest"])
-    save_agent_tools(qa_store.config, "qa_explore", ["sh"], [])
+    qa_store.config.set("qa.agents.qa_main.disabled_tools", ["list_unreplied", "plan", "plan"])
+    save_agent_tools(qa_store.config, "qa_main", {"plan": False}, {"period_digest": False})
+    save_agent_tools(qa_store.config, "qa_explore", {"sh": False}, {})
     choice = load_tool_choice(qa_store.config)
     assert choice.tools_off == {
         "qa_main": frozenset({"list_unreplied", "plan"}),
@@ -71,7 +76,7 @@ def test_limits_save_keeps_agents(qa_store) -> None:
 
     from mailmgr.features.qa.settings import load_limits, load_tool_choice, save_agent_tools, save_limits
 
-    save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
+    save_agent_tools(qa_store.config, "qa_main", {"plan": False}, {})
     save_limits(qa_store.config, replace(load_limits(qa_store.config), max_calls=8))
     assert load_tool_choice(qa_store.config).tools_off == {"qa_main": frozenset({"plan"})}
     assert load_limits(qa_store.config).max_calls == 8
@@ -83,7 +88,7 @@ def test_agent_save_keeps_limits(qa_store) -> None:
     from mailmgr.features.qa.settings import load_limits, save_agent_tools, save_limits
 
     save_limits(qa_store.config, replace(load_limits(qa_store.config), max_calls=8))
-    save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
+    save_agent_tools(qa_store.config, "qa_main", {"plan": False}, {})
     assert load_limits(qa_store.config).max_calls == 8
 
 
@@ -91,19 +96,32 @@ def test_unknown_tool_name_kept(qa_store) -> None:
     """코드에서 잠시 뺀 도구의 설정은 남아야 되돌렸을 때 다시 꺼진 채로 쓰인다."""
     from mailmgr.features.qa.settings import load_tool_choice, save_agent_tools
 
-    save_agent_tools(qa_store.config, "qa_main", ["gone_tool"], [])
+    save_agent_tools(qa_store.config, "qa_main", {"gone_tool": False}, {})
     assert load_tool_choice(qa_store.config).tools_off["qa_main"] == frozenset({"gone_tool"})
 
 
-def test_required_tool_rejected(qa_store) -> None:
-    import pytest
+def test_partial_agent_updates_keep_both_changes(qa_store) -> None:
+    from mailmgr.features.qa.settings import load_tool_choice, save_agent_tools
 
+    config = qa_store.config
+    save_agent_tools(config, "qa_main", {"list_unreplied": False}, {"period_digest": False})
+    save_agent_tools(config, "qa_main", {"list_mails": False}, {})
+    choice = load_tool_choice(config)
+    assert choice.off("qa_main") == {"list_unreplied", "list_mails"}
+    assert choice.skills_off == {"period_digest"}
+    save_agent_tools(config, "qa_main", {"list_mails": True}, {"period_digest": True})
+    choice = load_tool_choice(config)
+    assert choice.off("qa_main") == {"list_unreplied"}
+    assert not choice.skills_off
+
+
+def test_required_tool_rejected(qa_store) -> None:
     from mailmgr.features.qa.settings import save_agent_tools
 
     with pytest.raises(ValueError, match="submit_answer"):
-        save_agent_tools(qa_store.config, "qa_main", ["submit_answer"], [])
+        save_agent_tools(qa_store.config, "qa_main", {"submit_answer": False}, {})
     with pytest.raises(KeyError):
-        save_agent_tools(qa_store.config, "qa_unknown", [], [])
+        save_agent_tools(qa_store.config, "qa_unknown", {}, {})
 
 
 def test_load_limits_ignores_agents(qa_store) -> None:
@@ -111,7 +129,7 @@ def test_load_limits_ignores_agents(qa_store) -> None:
 
     from mailmgr.features.qa.settings import Limits, load_limits, save_agent_tools
 
-    save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
+    save_agent_tools(qa_store.config, "qa_main", {"plan": False}, {})
     assert "agents" not in {f.name for f in fields(Limits)}
     load_limits(qa_store.config)
 
@@ -277,8 +295,6 @@ def test_catalog_marks_required_and_notes() -> None:
 
 
 def test_catalog_chars_match_native_and_enabled_flags() -> None:
-    import json
-
     from mailmgr.features.qa.tool_catalog import catalog
     from mailmgr.features.qa.tools import MAIN_DEFINITIONS
 
@@ -292,11 +308,41 @@ def test_catalog_chars_match_native_and_enabled_flags() -> None:
     assert agents[0]["skills"][0]["enabled"] is False
 
 
+@pytest.mark.parametrize("mode", ["grader", "direct"])
+@pytest.mark.parametrize("skill_enabled", [True, False])
+def test_catalog_matches_main_specs_for_mode_and_enabled_skills(mode, skill_enabled) -> None:
+    from mailmgr.features.qa.tool_catalog import catalog
+    from mailmgr.features.qa.tools import main_specs
+
+    hidden = Skill("hidden_skill", "설명", "절차")
+    skills_off = {hidden.name} if skill_enabled else {hidden.name, SKILL.name}
+    choice = _choice(qa_main={"plan", "submit_answer"}, skills=skills_off)
+    expected = main_specs(mode, (SKILL,) if skill_enabled else (), choice.off("qa_main"))
+    tools = catalog((SKILL, hidden), choice, evidence_mode=mode)[0]["tools"]
+    enabled = [tool for tool in tools if tool["enabled"]]
+    assert [tool["name"] for tool in enabled] == [spec.name for spec in expected]
+    assert sum(tool["chars"] for tool in enabled) == sum(
+        len(json.dumps(spec.native(), ensure_ascii=False)) for spec in expected
+    )
+    for tool, spec in zip(enabled, expected, strict=True):
+        assert (tool["description"], tool["parameters"]) == (spec.description, spec.parameters)
+    by_name = {tool["name"]: tool for tool in tools}
+    assert by_name["recall"]["available"] == (mode == "direct")
+    assert by_name["recall"]["configured_enabled"] is True
+    assert by_name["read_skill"]["available"] == skill_enabled
+    assert by_name["read_skill"]["parameters"]["properties"]["name"]["enum"] == (
+        [SKILL.name] if skill_enabled else []
+    )
+
+
 def test_save_keeps_names_the_screen_cannot_see(qa_store) -> None:
     """화면은 지금 있는 도구·스킬만 보내므로, 코드·폴더에서 잠시 빠진 이름은 저장할 때 남긴다."""
     from mailmgr.features.qa.settings import save_agent_tools
 
-    save_agent_tools(qa_store.config, "qa_main", ["gone_tool", "plan"], ["old_skill", "period_digest"])
-    save_agent_tools(qa_store.config, "qa_main", ["sh"], [], known_skills={"period_digest"})
+    qa_store.config.set(
+        "qa.agents.qa_main",
+        {"disabled_tools": ["gone_tool", "plan"], "disabled_skills": ["old_skill", "period_digest"]},
+    )
+    save_agent_tools(qa_store.config, "qa_main", {"plan": True, "sh": False}, {"period_digest": True})
     raw = qa_store.config.get("qa", {})["agents"]["qa_main"]
-    assert raw == {"disabled_tools": ["sh", "gone_tool"], "disabled_skills": ["old_skill"]}
+    assert raw == {"disabled_tools": ["gone_tool", "sh"], "disabled_skills": ["old_skill"]}

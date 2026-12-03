@@ -22,7 +22,7 @@ last_updated: 2026-12-03
 | `features/qa/settings.py` | 실행 한도와 에이전트별 꺼진 도구·스킬 읽기·쓰기(`settings.yaml`의 `qa`, `qa.agents`) |
 | `features/qa/agents.py` | 에이전트별 도구 목록(순서·묶음·필수·조건부 안내)의 유일한 출처 |
 | `features/qa/tools.py` | 메인 에이전트 도구 정의와 실행, 이번 호출의 도구 고르기(`main_specs`) |
-| `features/qa/tool_catalog.py` | 설정 → 도구 화면의 에이전트별 도구·스킬 목록 |
+| `features/qa/tool_catalog.py` | 설정 → 도구 화면의 에이전트별 목록. 메인의 현재 도구 정의는 `main_specs`에서 읽는다 |
 | `features/qa/skills.py`, `src/mailmgr/skills/` | 스킬 파일·목록·읽기 도구와 기본 스킬 |
 | `features/qa/semantic_search.py`, `explore.py`, `verify.py`, `inquiry.py`, `coverage.py`, `route.py`, `compact.py` | 서브 에이전트 넷, 답 점검, 질문 분류, 대화 요약 |
 | `features/qa/graph.py` | 메인 에이전트 그래프(LangGraph `StateGraph`) |
