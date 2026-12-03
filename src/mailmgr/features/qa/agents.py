@@ -71,7 +71,7 @@ EXPLORE = AgentEntry(
     "qa_explore",
     "읽기·탐색",
     (
-        ToolEntry("sh"),
+        ToolEntry("sh", note="끄면 읽기·탐색이 메일 본문을 읽지 못합니다"),
         ToolEntry("ask_image"),
         ToolEntry("find_attachment"),
         ToolEntry("report", required=True),

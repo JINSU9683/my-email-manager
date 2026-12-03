@@ -224,6 +224,50 @@ def test_finished_turn_keeps_last_main_context(qa_store, chat_db, monkeypatch, e
         runner.close()
 
 
+@pytest.mark.parametrize("ending", ["done", "stopped", "failed"])
+def test_turn_keeps_tool_choice_from_start(qa_store, chat_db, monkeypatch, ending):
+    from mailmgr.features.qa import runner as runner_module
+    from mailmgr.features.qa.settings import load_tool_choice
+
+    ready, release = threading.Event(), threading.Event()
+    original = runner_module.run
+    config = qa_store.config
+    config.set("qa.agents.qa_main", {"disabled_tools": ["list_mails"], "disabled_skills": ["period_digest"]})
+
+    def run(*args, **kwargs):
+        ready.set()
+        assert release.wait(5)
+        if ending == "failed":
+            raise RuntimeError("synthetic")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "run", run)
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: replace(
+            setup(tool("submit_answer", answer="", not_found=[])), tools=load_tool_choice(config)
+        ),
+        config=config,
+    )
+    expected = {"qa_main": ["list_mails"], "skills": ["period_digest"]}
+    try:
+        _, tid = runner.start(None, "질문")
+        assert ready.wait(5)
+        assert runner.status(tid)["process"]["disabled"] == expected
+        config.set("qa.agents.qa_main", {})
+        if ending == "stopped":
+            assert runner.stop(tid)
+        release.set()
+        assert wait_done(runner, tid)["status"] == ending
+        assert qa_store_module.get_turn(chat_db.writer, tid)["process"]["disabled"] == expected
+        if ending == "done":
+            _, next_tid = runner.start(None, "다음 질문")
+            assert "disabled" not in wait_done(runner, next_tid)["process"]
+    finally:
+        release.set()
+        runner.close()
+
+
 @pytest.mark.parametrize("interactive", [False, True])
 @pytest.mark.parametrize(
     ("allowed", "setting", "expected"), [(True, "auto", True), (True, "off", False), (False, "auto", False)]

@@ -54,6 +54,38 @@ def test_agent_entries() -> None:
     assert {t.group for t in MAIN.tools} == {"builtin"}
 
 
+def test_registered_tools_have_definitions_and_main_execution_branches() -> None:
+    import ast
+    from inspect import getsource
+    from textwrap import dedent
+
+    from mailmgr.features.qa.agents import AGENTS, EXPLORE, MAIN, SEMANTIC_SEARCH
+    from mailmgr.features.qa.explore import EXPLORE_DEFINITIONS
+    from mailmgr.features.qa.skills import read_skill_spec
+    from mailmgr.features.qa.tools import MAIN_DEFINITIONS, MAIN_SH, SUBAGENT_TOOLS, Executor
+
+    definitions = {
+        MAIN.stage: {*MAIN_DEFINITIONS, read_skill_spec(()).name},
+        EXPLORE.stage: set(EXPLORE_DEFINITIONS),
+        SEMANTIC_SEARCH.stage: set(),
+    }
+    for entry in AGENTS:
+        assert not (set(entry.names) - definitions[entry.stage]), entry.stage
+
+    tree = ast.parse(dedent(getsource(Executor._execute_main)))
+    comparisons = (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Compare) and ast.unparse(node.left) == "call.name"
+    )
+    handled = {
+        node.comparators[0].value for node in comparisons if isinstance(node.comparators[0], ast.Constant)
+    }
+    # 이 이름들은 상수 또는 별도 실행 경로로 처리한다.
+    handled.update((*SUBAGENT_TOOLS, MAIN_SH.name, "read_skill", "submit_answer"))
+    assert not (set(MAIN.names) - handled)
+
+
 def test_tool_choice_round_trip(qa_store) -> None:
     from mailmgr.features.qa.settings import ToolChoice, load_tool_choice, save_agent_tools
 
@@ -96,8 +128,25 @@ def test_unknown_tool_name_kept(qa_store) -> None:
     """코드에서 잠시 뺀 도구의 설정은 남아야 되돌렸을 때 다시 꺼진 채로 쓰인다."""
     from mailmgr.features.qa.settings import load_tool_choice, save_agent_tools
 
-    save_agent_tools(qa_store.config, "qa_main", {"gone_tool": False}, {})
-    assert load_tool_choice(qa_store.config).tools_off["qa_main"] == frozenset({"gone_tool"})
+    config = qa_store.config
+    config.set(
+        "qa.agents",
+        {
+            "qa_main": {
+                "disabled_tools": ["gone_tool", "plan", "report", "submit_answer", "read_skill"],
+                "disabled_skills": ["gone_skill", "period_digest"],
+            },
+            "qa_explore": {"disabled_tools": ["sh", "list_mails"]},
+            "qa_typo": {"disabled_tools": ["list_mails"]},
+        },
+    )
+    save_agent_tools(config, "qa_main", {"list_mails": False}, {})
+    choice = load_tool_choice(config)
+    assert choice.tools_off == {"qa_main": {"plan", "list_mails"}, "qa_explore": {"sh"}}
+    assert choice.skills_off == {"period_digest"}
+    assert "gone_tool" in config.get("qa.agents.qa_main.disabled_tools")
+    assert "gone_skill" in config.get("qa.agents.qa_main.disabled_skills")
+    assert config.get("qa.agents.qa_typo.disabled_tools") == ["list_mails"]
 
 
 def test_partial_agent_updates_keep_both_changes(qa_store) -> None:
@@ -243,19 +292,28 @@ def test_reinject_skips_disabled_skill() -> None:
     ]
 
 
-def test_process_records_disabled_only_when_set() -> None:
+def test_evaluation_process_records_disabled_only_when_set(qa_store) -> None:
     from dataclasses import replace
 
-    from mailmgr.features.qa.domain.limits import Budget
-    from mailmgr.features.qa.graph import run
+    from mailmgr.features.qa.runner import QaRunner
 
     from .fakes import setup
 
-    plain = run("When?", deps=setup(_submit()), budget=Budget(max_calls=1))
-    assert "disabled" not in plain.process
-    deps = replace(setup(_submit()), tools=_choice(qa_main={"sh", "plan"}, skills={"period_digest"}))
-    result = run("When?", deps=deps, budget=Budget(max_calls=1))
-    assert result.process["disabled"] == {"qa_main": ["plan", "sh"], "skills": ["period_digest"]}
+    choice = _choice()
+    runner = QaRunner(
+        qa_store.data_dir,
+        lambda _: replace(setup(_submit()), tools=choice),
+        config=qa_store.config,
+    )
+    try:
+        assert "disabled" not in runner.run_once("When?").process
+        choice = _choice(qa_main={"sh", "plan"}, skills={"period_digest"})
+        assert runner.run_once("When?").process["disabled"] == {
+            "qa_main": ["plan", "sh"],
+            "skills": ["period_digest"],
+        }
+    finally:
+        runner.close()
 
 
 def test_catalog_lists_agents_in_order() -> None:
@@ -287,11 +345,15 @@ def test_catalog_marks_required_and_notes() -> None:
     from mailmgr.features.qa.settings import ToolChoice
     from mailmgr.features.qa.tool_catalog import catalog
 
-    main = {t["name"]: t for t in catalog((SKILL,), ToolChoice())[0]["tools"]}
+    main_agent, explore_agent, _ = catalog((SKILL,), ToolChoice())
+    main = {t["name"]: t for t in main_agent["tools"]}
     assert main["submit_answer"]["required"] and not main["plan"]["required"]
     assert main["recall"]["note"] and main["read_skill"]["note"]
     assert main["read_skill"]["parameters"]["properties"]["name"]["enum"] == ["period_digest"]
     assert all(t["group"] == "builtin" for t in main.values())
+    assert next(t["note"] for t in explore_agent["tools"] if t["name"] == "sh") == (
+        "끄면 읽기·탐색이 메일 본문을 읽지 못합니다"
+    )
 
 
 def test_catalog_chars_match_native_and_enabled_flags() -> None:

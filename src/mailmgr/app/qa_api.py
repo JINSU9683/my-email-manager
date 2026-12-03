@@ -16,6 +16,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
 from mailmgr.app.qa_read import QaReader
+from mailmgr.core.config import ConfigBrokenError
 from mailmgr.core.config.models import QaDocument
 from mailmgr.core.llm.config import load_endpoint, load_stage
 from mailmgr.core.store import Store
@@ -356,10 +357,9 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     @router.get("/tools")
     def tools() -> dict[str, Any]:
         config = get_store().config
+        skills = load_skills(config)
         return {
-            "agents": catalog(
-                load_skills(config), load_tool_choice(config), load_limits(config).evidence_mode
-            )
+            "agents": catalog(skills, load_tool_choice(config, skills), load_limits(config).evidence_mode)
         }
 
     @router.put("/tools/{stage}")
@@ -369,6 +369,8 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             save_agent_tools(config, stage, value.tools, value.skills)
         except KeyError as exc:
             raise HTTPException(404, "없는 에이전트입니다") from exc
+        except ConfigBrokenError as exc:
+            raise HTTPException(422, f"{exc}. 설정 파일을 고친 뒤 다시 시도하세요.") from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return tools()

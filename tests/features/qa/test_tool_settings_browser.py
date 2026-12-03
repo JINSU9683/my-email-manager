@@ -211,3 +211,34 @@ def test_tool_save_shows_status_above_list_and_can_retry_after_connection_failur
     toggle.click()
     expect(status).to_have_text("저장했습니다")
     expect(toggle).to_have_attribute("aria-checked", "false")
+
+
+def test_bad_tool_settings_file_save_explains_how_to_recover(screen, tmp_path):
+    page, _ = screen
+    open_tools(page)
+    path = tmp_path / "config" / "settings.yaml"
+    path.parent.mkdir(exist_ok=True)
+    invalid = "version: 1\nqa:\n  agents:\n    qa_main:\n      disabled_tools: list_mails\n"
+    path.write_text(invalid, encoding="utf-8")
+    toggle = page.get_by_role("switch", name="list_mails 켜기")
+    with page.expect_response(lambda response: response.request.method == "PUT") as saved:
+        toggle.click()
+    assert saved.value.status == 422
+    message = page.get_by_role("region", name="도구와 스킬").get_by_role("status")
+    expect(message).to_contain_text("목록을 입력하세요")
+    expect(message).to_contain_text("설정 파일을 고친 뒤 다시 시도하세요")
+    assert path.read_text(encoding="utf-8") == invalid
+
+
+def test_group_toggle_describes_filtered_scope(screen):
+    page, _ = screen
+    open_tools(page)
+    page.get_by_label("도구 찾기").fill("list_mails")
+    group = page.get_by_role("checkbox", name="기본 도구 모두 켜기")
+    expect(group).to_have_accessible_description(
+        "필수·자동 도구를 뺀 12개를 모두 끄기(찾기로 숨긴 도구 포함)"
+    )
+    group.click()
+    expect(group).to_have_accessible_description(
+        "필수·자동 도구를 뺀 12개를 모두 켜기(찾기로 숨긴 도구 포함)"
+    )

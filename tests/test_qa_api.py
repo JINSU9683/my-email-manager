@@ -933,3 +933,20 @@ def test_tools_api_uses_saved_evidence_mode(api):
         updated = {tool["name"]: tool for tool in client.get("/api/qa/tools").json()["agents"][0]["tools"]}
         assert updated["semantic_search"]["description"] == DIRECT_SEARCH.description
         assert not initial["recall"]["enabled"] and updated["recall"]["enabled"]
+
+
+def test_tools_api_rejects_unknown_changes_but_allows_removing_old_names(api):
+    path = "/api/qa/tools/qa_main"
+    with api.connect() as (client, app):
+        config = app.state.store.config
+        config.set("qa.agents.qa_main.disabled_tools", ["gone_tool"])
+        for url, change in [
+            (path, {"gone_tool": False}),
+            ("/api/qa/tools/qa_explore", {"list_mails": False}),
+            ("/api/qa/tools/qa_semantic_search", {"sh": True}),
+            ("/api/qa/tools/qa_semantic_search", {"sh": False}),
+        ]:
+            assert client.put(url, json={"tools": change}).status_code == 422
+        assert config.get("qa.agents.qa_main.disabled_tools") == ["gone_tool"]
+        assert client.put(path, json={"tools": {"gone_tool": True}}).status_code == 200
+        assert config.get("qa.agents.qa_main.disabled_tools") == []

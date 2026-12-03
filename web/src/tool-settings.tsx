@@ -97,8 +97,8 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   </dialog>
 }
 
-function Switch({ checked, label, describedBy, disabled, onChange, role = 'switch' }: { checked: boolean | 'mixed'; label: string; describedBy?: string; disabled?: boolean; onChange: () => void; role?: 'switch' | 'checkbox' }) {
-  return <button type="button" role={role} className="switch" aria-checked={checked} aria-label={label} aria-describedby={describedBy} disabled={disabled} onClick={onChange} />
+function Switch({ checked, label, describedBy, title, disabled, onChange, role = 'switch' }: { checked: boolean | 'mixed'; label: string; describedBy?: string; title?: string; disabled?: boolean; onChange: () => void; role?: 'switch' | 'checkbox' }) {
+  return <button type="button" role={role} className="switch" aria-checked={checked} aria-label={label} aria-describedby={describedBy} title={title} disabled={disabled} onClick={onChange} />
 }
 
 export function ToolSettings() {
@@ -139,7 +139,7 @@ export function ToolSettings() {
     if (saving) return
     setPending(true)
     saving = request<Catalog>(`/qa/tools/${agent.stage}`, changes, undefined, 'PUT')
-      .catch((error: unknown) => ({ error: errorReason(error) }))
+      .catch((error: unknown) => ({ error: error instanceof TypeError ? `다시 시도하세요: ${errorReason(error)}` : errorReason(error) }))
       .finally(() => { saving = null })
     const result = await saving
     if ('agents' in result) setAgents(result.agents)
@@ -162,7 +162,7 @@ export function ToolSettings() {
   const enabledTools = current?.tools.filter(tool => tool.enabled) ?? []
   const anyOff = current?.tools.some(tool => switchable(tool) && !tool.configured_enabled) ?? false
   const saveError = lastSave && 'error' in lastSave ? lastSave.error : ''
-  const saveMessage = pending ? '저장 중…' : saveError ? `저장하지 못했습니다. 다시 시도하세요: ${saveError}` : lastSave ? '저장했습니다' : ''
+  const saveMessage = pending ? '저장 중…' : saveError ? `저장하지 못했습니다. ${saveError}` : lastSave ? '저장했습니다' : ''
   return <section className="card tool-settings" aria-label="도구와 스킬"><h3>도구와 스킬</h3>
     <p className="muted">에이전트마다 쓸 수 있는 도구와 스킬입니다. 이름을 누르면 설명과 인자를 봅니다. 바꾸면 바로 저장되고 다음 질문부터 적용됩니다.</p>
     {agents && <div ref={tabList} className="actions" role="tablist" aria-label="에이전트 고르기">{agents.map((agent, index) => <button key={agent.stage} type="button" className="tab" id={`tool-tab-${agent.stage}`} role="tab" aria-selected={agent.stage === stage} aria-controls="agent-tool-panel" tabIndex={agent.stage === stage ? 0 : -1} onClick={() => selectAgent(agent)} onKeyDown={event => moveAgent(event, index)}>{agent.label}</button>)}</div>}
@@ -181,7 +181,7 @@ export function ToolSettings() {
         const next = state !== true
         return <div key={group.key} className="tool-group">
           <div className="tool-group-head"><h4>{group.label} ({all.filter(tool => tool.enabled).length}/{all.length})</h4>
-            {toggles.length > 0 && <Switch role="checkbox" checked={state} label={`${group.label} 모두 켜기`} disabled={pending} onChange={() => {
+            {toggles.length > 0 && <Switch role="checkbox" checked={state} label={`${group.label} 모두 켜기`} title={`필수·자동 도구를 뺀 ${toggles.length}개를 모두 ${next ? '켜기' : '끄기'}(찾기로 숨긴 도구 포함)`} disabled={pending} onChange={() => {
               const changed = toggles.filter(tool => tool.configured_enabled !== next)
               void save(current, { tools: Object.fromEntries(changed.map(tool => [tool.name, next])) })
             }} />}</div>

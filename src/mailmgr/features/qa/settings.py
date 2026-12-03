@@ -11,7 +11,8 @@ from typing import Any, Literal
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.config.models import AgentToolsDocument, QaDocument
 from mailmgr.core.llm.config import Endpoint, StageConfig, is_qa_gpu_endpoint, load_endpoint, load_stage
-from mailmgr.features.qa.agents import MAIN, agent
+from mailmgr.features.qa.agents import AGENTS, AUTO_TOOLS, MAIN, agent
+from mailmgr.features.qa.skills import Skill, load_skills
 
 EvidenceMode = Literal["grader", "direct"]
 ParallelMode = Literal["auto", "off"]
@@ -138,7 +139,7 @@ def save_limits(
 
 @dataclass(frozen=True)
 class ToolChoice:
-    """에이전트별 꺼진 도구와 메인의 꺼진 스킬. 코드에 없는 이름도 그대로 담는다(실행에서 무시)."""
+    """에이전트별로 끌 수 있는 도구와 현재 스킬에 적용하는 꺼짐 설정."""
 
     tools_off: Mapping[str, frozenset[str]] = field(default_factory=dict)
     skills_off: frozenset[str] = frozenset()
@@ -151,11 +152,19 @@ class ToolChoice:
         return self.tools_off.get(stage, frozenset())
 
 
-def load_tool_choice(config: ConfigStore) -> ToolChoice:
+def load_tool_choice(config: ConfigStore, skills: Sequence[Skill] | None = None) -> ToolChoice:
     agents = QaDocument.model_validate(config.get("qa", {})).agents
-    tools = {stage: frozenset(doc.disabled_tools) for stage, doc in agents.items() if doc.disabled_tools}
+    tools = {}
+    for entry in AGENTS:
+        if (doc := agents.get(entry.stage)) is not None:
+            off = frozenset(doc.disabled_tools).intersection(entry.names) - entry.required - AUTO_TOOLS
+            if off:
+                tools[entry.stage] = off
     main = agents.get(MAIN.stage)
-    return ToolChoice(tools, frozenset(main.disabled_skills) if main else frozenset())
+    skill_names = (skill.name for skill in (load_skills(config) if skills is None else skills))
+    return ToolChoice(
+        tools, frozenset(main.disabled_skills).intersection(skill_names) if main else frozenset()
+    )
 
 
 def save_agent_tools(
@@ -166,6 +175,10 @@ def save_agent_tools(
 ) -> None:
     """파일 잠금 안에서 요청에 든 이름의 켜짐 여부만 반영한다."""
     entry = agent(stage)
+    if tools and not entry.tools:
+        raise ValueError("이 에이전트에는 바꿀 도구가 없습니다")
+    if unknown := sorted(name for name, enabled in tools.items() if not enabled and name not in entry.names):
+        raise ValueError(f"알 수 없는 도구입니다: {', '.join(unknown)}")
     if blocked := sorted(name for name in entry.required if tools.get(name) is False):
         raise ValueError(f"필수 도구는 끌 수 없습니다: {', '.join(blocked)}")
     if skills and not entry.skills:

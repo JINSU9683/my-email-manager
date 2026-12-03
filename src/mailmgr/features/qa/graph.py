@@ -1541,12 +1541,4 @@ def run(
     if not isinstance(result, RunResult):
         raise RuntimeError("missing_result")
     result.process["nodes"] = nodes
-    disabled: dict[str, list[str]] = {
-        stage: sorted(names) for stage, names in sorted(deps.tools.tools_off.items()) if names
-    }
-    if deps.tools.skills_off:
-        disabled["skills"] = sorted(deps.tools.skills_off)
-    if disabled:
-        # 측정 보고서·질문 기록에서 어떤 도구·스킬을 끈 채 답했는지 알 수 있게 남긴다(2026-12-03).
-        result.process["disabled"] = disabled
     return result
