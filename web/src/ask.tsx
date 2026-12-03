@@ -161,7 +161,7 @@ function AskContent() {
   const commands = [
     ...BUILTIN_COMMANDS.map(item => ({
       ...item,
-      disabled: (busy && !['new', 'model', 'help'].includes(item.name))
+      disabled: (busy && !['new', 'clear', 'model', 'help'].includes(item.name))
         || (!hasConversation && ['compact', 'context', 'rename'].includes(item.name)),
     })),
     ...skills,

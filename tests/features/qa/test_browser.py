@@ -470,7 +470,8 @@ def test_empty_conversation_disables_compact(screen):
     assert s.asks == 0
 
 
-def test_builtin_commands_while_running(screen):
+@pytest.mark.parametrize("new_command", ["new", "clear"])
+def test_builtin_commands_while_running(screen, new_command):
     s = screen
     field, menu = slash_screen(s)
     s.page.route("**/api/llm/models", lambda route: route.fulfill(json={"items": []}))
@@ -486,7 +487,13 @@ def test_builtin_commands_while_running(screen):
     select_slash(field, menu, "help")
     s.expect(menu.get_by_role("option")).to_have_count(9)
     field.press("Escape")
-    select_slash(field, menu, "new")
+    s.expect(menu).to_have_count(0)
+    field.fill(f"/{new_command}")
+    s.expect(menu.get_by_role("option", name=f"/{new_command} ", exact=False)).to_have_attribute(
+        "aria-disabled", "false"
+    )
+    select_slash(field, menu, new_command)
+    s.expect(s.page).to_have_url(s.origin + "/#ask")
     s.expect(s.page.locator(".qa-toolbar h3")).to_have_text("새 대화")
     assert s.asks == 1
 
