@@ -252,6 +252,138 @@ def submit(s, *, finish=True):
         s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
 
 
+def slash_screen(s):
+    s.page.route(
+        "**/api/qa/tools",
+        lambda route: route.fulfill(
+            json={
+                "agents": [
+                    {
+                        "stage": "qa_main",
+                        "skills": [
+                            {
+                                "name": "reply",
+                                "description": "회신 초안",
+                                "invocation": "user",
+                                "enabled": True,
+                            },
+                            {
+                                "name": "period_digest",
+                                "description": "기간 정리",
+                                "invocation": "auto",
+                                "enabled": True,
+                            },
+                            {
+                                "name": "off_one",
+                                "description": "꺼진 스킬",
+                                "invocation": "auto",
+                                "enabled": False,
+                            },
+                        ],
+                    }
+                ]
+            }
+        ),
+    )
+    s.page.goto(s.origin + "/#ask")
+    return s.page.get_by_role("textbox", name="질문 입력"), s.page.get_by_role("listbox")
+
+
+def test_slash_menu_lists_enabled_skills_and_filters(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    field.fill("/")
+    s.expect(menu.get_by_role("group", name="명령", exact=True)).to_be_visible()
+    skills = menu.get_by_role("group", name="스킬", exact=True)
+    s.expect(skills.get_by_role("option")).to_have_count(2)
+    s.expect(skills.get_by_role("option", name="/reply", exact=False)).to_contain_text("직접 호출")
+    s.expect(skills.get_by_role("option", name="/period_digest", exact=False)).to_contain_text("자동")
+    s.expect(skills.get_by_text("/off_one", exact=True)).to_have_count(0)
+    field.fill("/re")
+    s.expect(skills.get_by_role("option")).to_have_count(1)
+    s.expect(skills.get_by_role("option")).to_contain_text("/reply")
+    field.fill("/zz")
+    s.expect(menu).to_contain_text("맞는 명령 없음")
+
+
+def test_slash_menu_keys_and_click(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    field.fill("/")
+    digest = menu.get_by_role("option", name="/period_digest", exact=False)
+    s.expect(digest).to_be_visible()
+    for _ in range(menu.get_by_role("option").count()):
+        field.press("ArrowDown")
+        if digest.get_attribute("aria-selected") == "true":
+            break
+    s.expect(digest).to_have_attribute("aria-selected", "true")
+    field.press("Enter")
+    s.expect(s.page.get_by_role("group", name="명령 /period_digest")).to_be_visible()
+    s.page.get_by_role("button", name="명령 /period_digest 지우기").click()
+    field.fill("/")
+    field.press("Escape")
+    s.expect(menu).to_have_count(0)
+    s.expect(field).to_have_value("/")
+    field.fill("/r")
+    menu.get_by_role("option", name="/reply", exact=False).click()
+    s.expect(s.page.get_by_role("group", name="명령 /reply")).to_be_visible()
+    assert s.asks == 0
+
+
+def test_slash_menu_ignores_enter_while_composing(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    field.fill("/reply")
+    s.expect(menu.get_by_role("option", name="/reply", exact=False)).to_be_visible()
+    field.evaluate('field => field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))')
+    field.dispatch_event("keydown", {"key": "Enter"})
+    s.expect(menu).to_be_visible()
+    s.expect(s.page.get_by_role("group", name="명령 /reply")).to_have_count(0)
+    field.evaluate('field => field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }))')
+    field.press("Enter")
+    s.expect(s.page.get_by_role("group", name="명령 /reply")).to_be_visible()
+    assert s.asks == 0
+
+
+def test_slash_chip_backspace_and_x(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    field.fill("/reply")
+    s.expect(menu.get_by_role("option", name="/reply", exact=False)).to_be_visible()
+    field.press("Space")
+    chip = s.page.get_by_role("group", name="명령 /reply")
+    s.expect(chip).to_be_visible()
+    field.fill("리플")
+    field.press("Home")
+    field.press("Backspace")
+    s.expect(chip).to_have_count(0)
+    s.expect(field).to_have_value("리플")
+    field.fill("/reply")
+    field.press("Tab")
+    s.page.get_by_role("button", name="명령 /reply 지우기").click()
+    s.expect(chip).to_have_count(0)
+    s.expect(field).to_have_value("")
+
+
+def test_slash_chip_survives_reload_in_bubble(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    field.fill("/reply")
+    menu.get_by_role("option", name="/reply", exact=False).click()
+    field.fill("리플 검토")
+    with s.page.expect_request("**/api/qa/ask") as request:
+        field.press("Enter")
+    assert request.value.post_data_json["question"] == "/reply 리플 검토"
+    s.release.set()
+    bubble = s.page.locator(".qa-question")
+    s.expect(bubble.get_by_role("group", name="명령 /reply")).to_be_visible()
+    s.expect(bubble).to_contain_text("리플 검토")
+    s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
+    s.page.reload()
+    s.expect(bubble.get_by_role("group", name="명령 /reply")).to_be_visible()
+    s.expect(bubble).to_contain_text("리플 검토")
+
+
 def open_source(s, number=1):
     s.page.get_by_role("button", name=f"출처 {number} 열기").first.click()
     s.expect(s.page.locator(".qa-viewer")).to_be_visible()

@@ -59,6 +59,17 @@ def main_tool(base, page, name):
     return next(t for t in agents[0]["tools"] if t["name"] == name)
 
 
+def test_tool_tab_shows_slash_and_invocation(screen):
+    page, _ = screen
+    open_tools(page)
+    skills = page.get_by_role("list", name="스킬")
+    for name, invocation in (("reply", "직접 호출"), ("period_digest", "자동")):
+        row = skills.get_by_role("listitem").filter(
+            has=page.get_by_role("button", name=f"/{name}", exact=True)
+        )
+        expect(row).to_contain_text(invocation)
+
+
 def test_tools_tab_toggle_persists_and_locks_required(screen):
     page, base = screen
     open_tools(page)

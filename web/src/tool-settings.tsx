@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { HttpError, request } from './http.ts'
+import { invocationLabel, type ListedSkill } from './slash-commands'
 
 // 설정 → 도구: 에이전트별 도구·스킬 목록, 설명·인자 팝업, 켜고 끄기(에이전트 도구·스킬 설정 설계, 2026-12-03).
 type Schema = {
@@ -8,7 +9,7 @@ type Schema = {
   properties?: Record<string, Schema>; required?: string[]; items?: Schema; anyOf?: Schema[]; oneOf?: Schema[]
 }
 type Tool = { name: string; group: 'builtin' | 'custom'; description: string; parameters: Schema; chars: number; enabled: boolean; configured_enabled: boolean; available: boolean; required: boolean; auto: boolean; note: string | null }
-type SkillItem = { name: string; description: string; body: string; origin: 'package' | 'config'; enabled: boolean }
+type SkillItem = ListedSkill & { body: string; origin: 'package' | 'config' }
 type Agent = { stage: string; label: string; note: string | null; tools: Tool[]; skills: SkillItem[] | null }
 type Opened = { tool: Tool } | { skill: SkillItem }
 type Row = { name: string; type: string; required: boolean; limits: string; description: string }
@@ -200,9 +201,9 @@ export function ToolSettings() {
       {anyOff && <p className="hint">끈 도구는 다음 질문부터 빠집니다. 프롬프트가 이 도구를 언급하면 모델이 부르려다 거절될 수 있습니다.</p>}
       {current.skills && <div className="tool-group"><div className="tool-group-head"><h4>스킬</h4></div>
         {current.skills.length ? <ul aria-label="스킬">{current.skills.map(skill => <li key={skill.name} className="tool-row">
-          <button type="button" className="link" onClick={() => setOpened({ skill })}>{skill.name}</button>
+          <button type="button" className="link" onClick={() => setOpened({ skill })}>/{skill.name}</button>
           <span className="tool-desc muted" title={skill.description}>{skill.description}</span>
-          <span className="tool-tags"><small className="muted">{skill.origin === 'config' ? '설정 폴더' : '기본'}</small></span>
+          <span className="tool-tags"><small className="muted">{invocationLabel(skill.invocation)}</small><small className="muted">{skill.origin === 'config' ? '설정 폴더' : '기본'}</small></span>
           <Switch checked={skill.enabled} label={`${skill.name} 켜기`} disabled={pending} onChange={() => void save(current, { skills: { [skill.name]: !skill.enabled } })} />
         </li>)}</ul> : <p className="muted">스킬 없음</p>}
       </div>}

@@ -178,17 +178,17 @@ status: planned
   - `filterCommands(query: string, items: CommandItem[]): { builtin: CommandItem[]; skill: CommandItem[] }` — 이름 앞부분 일치 먼저, 그다음 이름·설명 포함
   - `leadingCommand(text: string, items: CommandItem[]): { item: CommandItem; rest: string } | null` — 말풍선 칩용
 
-- [ ] **Step 1: 실패하는 브라우저 시험** (`MAILMGR_TEST_BROWSER=1`, 기존 `screen` 고정물, 스킬 목록은 가짜 API 응답 `reply`(user)·`period_digest`(auto)·꺼진 `off_one`)
+- [x] **Step 1: 실패하는 브라우저 시험** (`MAILMGR_TEST_BROWSER=1`, 기존 `screen` 고정물, 스킬 목록은 가짜 API 응답 `reply`(user)·`period_digest`(auto)·꺼진 `off_one`)
   - `test_slash_menu_lists_enabled_skills_and_filters`: 입력에 `/` → `role=listbox`에 묶음 "명령"·"스킬", 스킬 묶음은 `/reply`(직접 호출)·`/period_digest`(자동)만, `off_one` 없음. `/re` → 스킬 줄은 `/reply`만. `/zz` → "맞는 명령 없음".
   - `test_slash_menu_keys_and_click`: ↓·Enter로 `/period_digest` 칩, Esc로 닫힘(글 `/` 남음), 마우스 클릭으로 `/reply` 칩. 목록이 떠 있을 때 Enter가 질문을 보내지 않는다(보낸 요청 0개).
   - `test_slash_menu_ignores_enter_while_composing`: `compositionstart` 중 Enter → 목록 그대로, 칩 없음. `compositionend` 뒤 Enter → 칩.
   - `test_chip_backspace_and_x`: 칩 뒤 글 맨 앞에서 Backspace 한 번 → 칩 사라지고 `/`·이름이 글로 돌아오지 않음. 칩의 ×도 같음. 이름 그대로 친 `/reply` + 공백도 칩이 된다.
   - `test_chip_survives_reload_in_bubble`: `/reply` 칩 + "리플 검토" 보냄 → 서버가 받은 질문 글 `"/reply 리플 검토"`, 말풍선에 칩(`/reply`)과 글, 새로 고침 뒤에도 같음.
   - `test_tool_tab_shows_slash_and_invocation` (test_tool_settings_browser): 스킬 줄에 `/reply`·"직접 호출", `/period_digest`·"자동".
-- [ ] **Step 2:** `cd web && npm run build` 뒤 `MAILMGR_TEST_BROWSER=1 uv run pytest -n 0 -m "slow or not slow" tests/features/qa/test_browser.py -k slash` → 실패 확인.
-- [ ] **Step 3:** 구현. 목록 자료는 질문 탭을 열 때 `GET /api/qa/tools`의 `qa_main` 스킬을 한 번 읽는다. 칩은 `textarea` 앞의 별도 요소(설계 "색칩"), 입력 상태는 `{ chip: CommandItem | null; text: string }`, 보낼 때 `chip ? '/' + chip.name + ' ' + text : text`. 목록은 `listbox`/`option`, 입력창에 `aria-activedescendant`, 칩 `aria-label="명령 /이름"`. 900px 미만에서도 입력창 위 같은 너비. 기존 한글 조합 중 Enter 무시 규칙을 목록 키 처리에도 쓴다.
-- [ ] **Step 4:** `npm run lint`, `npm run typecheck`, `npm run build`, 위 브라우저 시험 통과.
-- [ ] **Step 5:** 커밋 `feat: 질문 입력창 / 자동 완성과 색칩`.
+- [x] **Step 2:** `cd web && npm run build` 뒤 `MAILMGR_TEST_BROWSER=1 uv run pytest -n 0 -m "slow or not slow" tests/features/qa/test_browser.py -k slash` → 실패 확인.
+- [x] **Step 3:** 구현. 목록 자료는 질문 탭을 열 때 `GET /api/qa/tools`의 `qa_main` 스킬을 한 번 읽는다. 칩은 `textarea` 앞의 별도 요소(설계 "색칩"), 입력 상태는 `{ chip: CommandItem | null; text: string }`, 보낼 때 `chip ? '/' + chip.name + ' ' + text : text`. 목록은 `listbox`/`option`, 입력창에 `aria-activedescendant`, 칩 `aria-label="명령 /이름"`. 900px 미만에서도 입력창 위 같은 너비. 기존 한글 조합 중 Enter 무시 규칙을 목록 키 처리에도 쓴다.
+- [x] **Step 4:** `npm run lint`, `npm run typecheck`, `npm run build`, 위 브라우저 시험 통과.
+- [x] **Step 5:** 커밋 `feat: 질문 입력창 / 자동 완성과 색칩`.
 
 ### Task 7: 내장 명령
 
