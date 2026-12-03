@@ -36,16 +36,25 @@ def test_parse_invocation_and_mode() -> None:
 )
 def test_invalid_invocation_or_mode_skipped(tmp_path: Path, name: str, extra: str) -> None:
     _write(tmp_path, name, _skill_text(name, "설명", extra=extra))
-    assert {s.name for s in load_skills(ConfigStore(tmp_path))} == {"period_digest"}
+    assert load_skills(ConfigStore(tmp_path)) == load_skills()
 
 
 def test_package_period_digest_loads() -> None:
-    skills = load_skills()
-    assert tuple(s.name for s in skills) == ("period_digest",)
-    digest = skills[0]
+    digest = next(s for s in load_skills() if s.name == "period_digest")
     assert len(digest.description) <= 200 and "기간" in digest.description
     assert "list_mails" in digest.body and "thread_status" in digest.body
     assert not digest.body.startswith("---")
+
+
+def test_package_reply_skill() -> None:
+    reply = next(s for s in load_skills() if s.name == "reply")
+    assert (reply.invocation, reply.mode) == ("user", "interactive")
+    assert len(reply.body) <= 2800
+    for text in ("thread_status", "list_mails", "➡️", "이대로 쓸까요"):
+        assert text in reply.body
+    assert [line for line in reply.body.splitlines() if "[확인 필요]" in line] == [
+        line for line in reply.body.splitlines() if "`[확인 필요]`를 쓰지 않는다" in line
+    ]
 
 
 def test_config_skill_overrides_package(tmp_path: Path) -> None:
@@ -53,7 +62,7 @@ def test_config_skill_overrides_package(tmp_path: Path) -> None:
     _write(tmp_path, "period_digest", _skill_text("period_digest", "덮어쓴 설명", "덮어쓴 본문"))
     _write(tmp_path, "extra_one", _skill_text("extra_one", "다른 스킬"))
     skills = load_skills(config)
-    assert tuple(s.name for s in skills) == ("extra_one", "period_digest")
+    assert tuple(s.name for s in skills) == ("extra_one", "period_digest", "reply")
     digest = skills[1]
     assert (digest.description, digest.body) == ("덮어쓴 설명", "덮어쓴 본문")
 
@@ -69,7 +78,7 @@ def test_config_skill_overrides_package(tmp_path: Path) -> None:
 )
 def test_invalid_skill_files_are_skipped(tmp_path: Path, folder: str, text: str) -> None:
     _write(tmp_path, folder, text)
-    assert tuple(s.name for s in load_skills(ConfigStore(tmp_path))) == ("period_digest",)
+    assert load_skills(ConfigStore(tmp_path)) == load_skills()
 
 
 def test_parse_skill_reads_head_and_body() -> None:
