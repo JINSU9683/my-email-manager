@@ -2,7 +2,7 @@
 type: Execution Plan
 title: 에이전트 도구·스킬 설정 구현
 description: 에이전트별 도구 목록 한 파일, 설정 저장·적용, 도구 목록 API, 설정 → 도구 탭과 설명·인자 팝업
-status: active
+status: completed
 ---
 
 # 에이전트 도구·스킬 설정 구현 계획

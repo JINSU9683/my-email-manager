@@ -2,7 +2,7 @@
 type: Design
 title: 에이전트 도구·스킬 설정
 description: 설정 → 도구 탭에서 에이전트별 도구·스킬 목록을 보고, 설명·인자를 팝업으로 확인하고, 켜고 끄는 기능. 에이전트별 도구 목록을 한 파일로 모으기
-status: proposed
+status: accepted
 last_updated: 2026-12-03
 ---
 

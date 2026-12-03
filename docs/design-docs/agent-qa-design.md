@@ -3,7 +3,7 @@ type: Design
 title: 질문 탭(에이전트)
 description: 메인 ReAct 에이전트와 서브 에이전트, 도구, 답변 형식과 근거 확인, 질문 대화 저장, 실행 관리, API, 화면, 답변 평가
 status: accepted
-last_updated: 2026-12-02
+last_updated: 2026-12-03
 ---
 
 # 질문 탭(에이전트)
@@ -19,8 +19,10 @@ last_updated: 2026-12-02
 | `features/qa/domain/` | 순수 규칙: 답변 단위 나누기(`answer.py`), 질문 분류 종류(`route.py`), 근거 장부(`ledger.py`), 한도와 다시 검색 순서(`limits.py`), 문맥 예산과 요약 대상(`context.py`), 미회신 규칙(`unreplied.py`), 관련 스레드 제목 비교(`threads.py`), 글자 찾기 비교(`grep.py`), 계산기(`calc.py`) |
 | `features/qa/ports.py` | qa가 밖에서 받는 포트(읽기·검색·LLM 호출)와 자료형 |
 | `features/qa/schema.py`, `store.py` | qa 소유 표, 저장·조회, 완전 삭제 반영 |
-| `features/qa/settings.py` | 실행 한도 읽기·쓰기(`settings.yaml`의 `qa`) |
-| `features/qa/tools.py` | 메인 에이전트 도구 정의와 실행 |
+| `features/qa/settings.py` | 실행 한도와 에이전트별 꺼진 도구·스킬 읽기·쓰기(`settings.yaml`의 `qa`, `qa.agents`) |
+| `features/qa/agents.py` | 에이전트별 도구 목록(순서·묶음·필수·조건부 안내)의 유일한 출처 |
+| `features/qa/tools.py` | 메인 에이전트 도구 정의와 실행, 이번 호출의 도구 고르기(`main_specs`) |
+| `features/qa/tool_catalog.py` | 설정 → 도구 화면의 에이전트별 도구·스킬 목록 |
 | `features/qa/skills.py`, `src/mailmgr/skills/` | 스킬 파일·목록·읽기 도구와 기본 스킬 |
 | `features/qa/semantic_search.py`, `explore.py`, `verify.py`, `inquiry.py`, `coverage.py`, `route.py`, `compact.py` | 서브 에이전트 넷, 답 점검, 질문 분류, 대화 요약 |
 | `features/qa/graph.py` | 메인 에이전트 그래프(LangGraph `StateGraph`) |
@@ -28,7 +30,7 @@ last_updated: 2026-12-02
 | `features/qa/evaluation.py` | 답변 평가 |
 | `app/qa_read.py`, `app/qa_search.py`, `app/qa_llm.py` | 포트 구현: 다른 기능의 읽기 함수, 검색 런타임, LLM 게이트웨이를 연결 |
 | `app/qa_api.py`, `app/profile_api.py` | API |
-| `web/src/ask.tsx`, `markdown.tsx`, `agent-settings.tsx`, `profile.tsx` | 화면 |
+| `web/src/ask.tsx`, `markdown.tsx`, `agent-settings.tsx`, `tool-settings.tsx`, `profile.tsx` | 화면 |
 
 `features/qa`는 다른 기능 모듈을 import하지 않는다. 메일함과 같은 방식으로 조립 계층(`app/`)이 ingestion·triage·interpretation·attachments·search의 읽기 함수를 연결해 포트 구현을 넘긴다.
 
@@ -1234,7 +1236,8 @@ qa:
 
 ## 설정 화면
 
-- 설정의 하위 탭을 "일반 · LLM 단계 · 에이전트"로 한다.
+- 설정의 하위 탭을 "일반 · LLM 단계 · 에이전트 · 도구"로 한다.
+- **도구 탭**(`tool-settings.tsx`, 2026-12-03): 에이전트별 도구·스킬 목록, 설명·인자 팝업, 켜고 끄기. 목록 순서·필수 표시는 `features/qa/agents.py` 한 곳에 있다([에이전트 도구·스킬 설정](agent-tools-settings-design.md)).
 - **에이전트 탭**(`agent-settings.tsx`): 단계 8개(LLM 단계 탭의 단계 편집 컴포넌트를 함께 쓰고 "도구 호출 방식" 선택을 더함), 한꺼번에 바꾸기, 실행 한도와 근거 방식("근거 찾기 서브 에이전트" · "메인이 직접"), 상세 기록 상태(읽기 전용), 답변 평가(실행·중지 버튼, 진행, 마지막 결과와 유형별 숫자).
 - **일반 탭 맨 위**(`profile.tsx`): 사용자 프로필 카드. 이름·주소를 여러 개 넣고 지우며, 자동 감지 값은 읽기 전용으로 구분해 보인다.
 
