@@ -8,7 +8,7 @@ import { CompactingLine, CompactionMarker, type Compaction } from './qa-context'
 
 export type QaEvent = { seq: number; t: number; type: string; node?: string; stage?: string; call?: number; status?: string; id?: string; name?: string; args?: Record<string, unknown>; forced?: boolean; seconds?: number; repeated?: boolean; summary?: Record<string, number>; attempt?: number; text?: string; reset?: boolean; outcome?: string; unsourced_count?: number; missing?: string[]; removed_count?: number; kept?: number; removed?: { text: string; reason: string }[]; input?: number; cached_input?: number; output?: number; tokens?: number | { input?: number; cached_input?: number; output?: number }; limit?: number; threshold?: number; estimated?: boolean; trigger?: string; before?: number; after?: number | null; code?: string }
 type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: number; forced?: boolean; [key: string]: unknown }
-export type QaProcess = { events?: QaEvent[]; truncated?: boolean; nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[] }
+export type QaProcess = { events?: QaEvent[]; truncated?: boolean; nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[]; disabled?: Record<string, string[]> }
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
 const TOOLS: Record<string, string> = { semantic_search: '근거 찾기', find_evidence: '근거 찾기', explore: '읽기·탐색', search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '메일·첨부 읽기', grep: '글자 찾기', sh: '원문 찾기·읽기', sql_search: '질의 조회', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회', list_unreplied: '미회신 목록 조회', digest_period: '기간 정리', find_people: '사람 찾기', find_attachment: '첨부 파일로 메일 찾기', ask_image: '이미지에 묻기', get_thread: '스레드 읽기', thread_status: '스레드 상태 보기', grep_mail: '글자 찾기', plan: '하위 질문 목록', check_plan: '하위 질문 확인', calculate: '계산', read_thread: '스레드 읽기', read_wiki: '위키 읽기', research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
@@ -61,6 +61,9 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [] }: {
   const [error, setError] = useState('')
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => { if (turn.status !== 'running') return; const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [turn.status])
+  const { skills: disabledSkills = [], ...disabledByAgent } = turn.process.disabled ?? {}
+  const disabledTools = [...new Set(Object.values(disabledByAgent).flat())]
+  const disabledText = [disabledTools.length ? `도구: ${disabledTools.join(', ')}` : '', disabledSkills.length ? `스킬: ${disabledSkills.join(', ')}` : ''].filter(Boolean).join(' · ')
   const events = turn.events ?? turn.process.events ?? []
   const started = Date.parse(turn.started_at)
   const elapsed = Math.floor(turn.status === 'running' ? Math.max(0, (now - started) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? turn.started_at) - started) / 1000))
@@ -145,6 +148,7 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [] }: {
   const waiting = turn.status === 'running' && !!model && !events.some(e => e.type === 'model_end' && e.call === model.call && e.stage === model.stage && e.seq > model.seq)
   const loadTrace = async () => { try { setTrace((await request<{ lines: string[] }>(`/qa/turns/${turn.id}/trace`)).lines) } catch { setError('이 턴에는 상세 기록이 없습니다.') } }
   return <div className="qa-process">
+    {disabledText && <p>이 질문에서 끈 {disabledText}</p>}
     {events.length ? rows.map(r => <div className="qa-process-row" key={r.key}>{r.content}</div>) : <>
       {(turn.process.nodes ?? []).map((s, i) => <div className="qa-process-row" key={i}>{STAGES[s.stage ?? ''] ?? s.stage} · {s.elapsed_s ?? 0}초</div>)}
       {(turn.process.steps ?? []).map((s, i) => <div className="qa-process-row" key={i}><p>{TOOLS[s.tool ?? ''] ?? s.tool}{s.forced ? ' · 자동' : ''} · {s.seconds ?? 0}초</p>{s.conditions != null && <details><summary>인자 JSON</summary><pre>{JSON.stringify(s.conditions, null, 2)}</pre></details>}</div>)}

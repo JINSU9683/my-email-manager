@@ -9,7 +9,7 @@ status: draft
 
 메인 에이전트(`qa_main`)와 하위 에이전트가 모델에 보내는 도구 설명과 인자 스키마를 한곳에 모았다. 도구를 고르는 기준·결과 모양·설계 이유는 [질문 에이전트 설계](agent-qa-design.md)가 원본이다.
 
-- 원본: 도구 정의는 `src/mailmgr/features/qa/tools.py`(메인), `explore.py`(읽기·탐색), `shell_run.py`(`sh`), `skills.py`(`read_skill`), 프롬프트는 `src/mailmgr/prompts/`이다.
+- 원본: 에이전트별 도구 목록과 순서는 `src/mailmgr/features/qa/agents.py`, 도구 정의는 `src/mailmgr/features/qa/tools.py`(메인), `explore.py`(읽기·탐색), `shell_run.py`(`sh`), `skills.py`(`read_skill`), 프롬프트는 `src/mailmgr/prompts/`이다.
 - 이 문서는 2026-11-29 코드에서 뽑은 사본이다. 코드와 다르면 코드가 맞고, 도구 설명을 바꿀 때 다시 뽑는다.
 - 글자 수는 모델에 보내는 JSON(`ToolSpec.native()`) 기준이다. 설명보다 인자 스키마가 더 큰 도구가 많다.
 

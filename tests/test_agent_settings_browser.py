@@ -100,6 +100,18 @@ def stages(page, base):
     return [next(s for s in items if s["stage"] == stage) for stage in AGENTS]
 
 
+@pytest.fixture
+def long_config_path(screen):
+    page, _ = screen
+    config_dir = "C:\\Users\\tester\\AppData\\Local\\Temp\\" + "long_config_folder_" * 6
+    page.route(
+        "**/api/settings/config", lambda route: route.fulfill(json={"config_dir": config_dir, "errors": []})
+    )
+    page.reload()
+    page.locator("#config-errors code").get_by_text(config_dir, exact=True).wait_for()
+    return screen
+
+
 def test_agent_tab_lists_eight_stages_and_llm_tab_hides_them(screen):
     page, _ = screen
     agent(page)
@@ -250,10 +262,10 @@ def test_settings_descriptions_fold_behind_info_toggles(screen):
     expect(stage.get_by_text("저장하면 다음 LLM 호출부터", exact=False)).to_be_visible()
 
 
-def test_eval_run_shows_progress_and_result(screen):
+def test_eval_run_shows_progress_and_result(long_config_path):
     from playwright.sync_api import expect
 
-    page, _ = screen
+    page, _ = long_config_path
     agent(page)
     section = page.get_by_role("region", name="답변 평가")
 
@@ -309,10 +321,10 @@ def test_agent_stage_prompt_edit_reset_history(screen):
     assert stages(page, base)[0]["is_default"]
 
 
-def test_profile_card_add_remove_and_detected_read_only(screen):
+def test_profile_card_add_remove_and_detected_read_only(long_config_path):
     from playwright.sync_api import expect
 
-    page, base = screen
+    page, base = long_config_path
     profile = page.get_by_role("region", name="사용자 프로필")
     page.get_by_label("추가할 사용자 이름").fill("홍길동")
     page.get_by_role("button", name="이름 추가", exact=True).click()

@@ -1081,6 +1081,8 @@ def build_graph(
             if (
                 retry_from is None
                 and not forced_search_attempted
+                # 설정 → 도구에서 semantic_search를 끄면 대신 찾기도 하지 않는다(2026-12-03).
+                and any(spec.name == "semantic_search" for spec in executor.specs)
                 and can_send_back(final)
                 and not any(ledger.inherited_numbers.intersection(unit.evidence) for unit in accepted.units)
                 and not any(

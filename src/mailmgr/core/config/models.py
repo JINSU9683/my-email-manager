@@ -110,6 +110,13 @@ class ProfileDocument(ConfigModel):
         return " ".join(value.split()) if isinstance(value, str) else value
 
 
+class AgentToolsDocument(ConfigModel):
+    """에이전트 하나의 꺼진 도구·스킬 이름(2026-12-03). 새 도구는 켜진 채로 들어간다."""
+
+    disabled_tools: list[str] = Field(default_factory=list)
+    disabled_skills: list[str] = Field(default_factory=list)
+
+
 class QaDocument(ConfigModel):
     max_calls: int = Field(default=20, ge=2, le=20)  # 2026-11-29 사용자 결정 8 → 20
     time_limit_s: int = Field(default=300, ge=20, le=600)
@@ -118,6 +125,7 @@ class QaDocument(ConfigModel):
     auto_compact: bool = True
     auto_compact_pct: int = Field(default=100, ge=1, le=100)
     max_concurrent: int = Field(default=3, ge=1, le=8)
+    agents: dict[str, AgentToolsDocument] = Field(default_factory=dict)
 
 
 class Capture(ConfigModel):

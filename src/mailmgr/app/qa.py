@@ -36,6 +36,7 @@ from mailmgr.features.qa import evaluation, explore_bench
 from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.ports import Deps
 from mailmgr.features.qa.runner import QaRunner
+from mailmgr.features.qa.settings import load_tool_choice
 from mailmgr.features.qa.skills import load_skills
 from mailmgr.features.qa.summary_scoring import (
     SummaryJudgement,
@@ -79,7 +80,10 @@ def build_runner(
     def deps(store: Store) -> Deps:
         read, search = read_ports(store)
         # 스킬 파일은 질문마다 다시 읽어 설정 폴더에서 고친 내용이 다음 질문부터 쓰인다.
-        skills = load_skills(selected_config)
+        # 꺼진 도구·스킬 설정도 질문마다 읽는다(설정 → 도구, 2026-12-03).
+        installed_skills = load_skills(selected_config)
+        choice = load_tool_choice(selected_config, installed_skills)
+        skills = tuple(skill for skill in installed_skills if skill.name not in choice.skills_off)
         gateway = LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config)
         llm = QaLlm(store, gateway, runtime.lease)
 
@@ -90,11 +94,11 @@ def build_runner(
             try:
                 worker_read, worker_search = read_ports(worker)
                 worker_llm = QaLlm(worker, gateway, runtime.lease, on_usage=llm.add_usage)
-                yield Deps(worker_read, worker_search, worker_llm, now, skills=skills)
+                yield Deps(worker_read, worker_search, worker_llm, now, skills=skills, tools=choice)
             finally:
                 worker.close()
 
-        return Deps(read, search, llm, now, subagent_scope=subagent_scope, skills=skills)
+        return Deps(read, search, llm, now, subagent_scope=subagent_scope, skills=skills, tools=choice)
 
     return QaRunner(
         settings.data_dir,

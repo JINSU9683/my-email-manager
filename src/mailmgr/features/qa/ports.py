@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -13,6 +13,7 @@ from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolSpec
 from mailmgr.features.qa.domain.okf import OkfName
 from mailmgr.features.qa.domain.people import ContactRecord as ContactRecord
+from mailmgr.features.qa.settings import ToolChoice
 from mailmgr.features.qa.skills import Skill
 
 
@@ -463,7 +464,9 @@ class Deps:
     subagent_scope: Callable[[], AbstractContextManager["Deps"]] | None = None
     """동시 실행 스레드에서 열고 닫는 작업 전용 포트."""
     skills: tuple[Skill, ...] = ()
-    """메인이 read_skill로 읽는 스킬(2026-11-29). 없으면 도구와 목록을 붙이지 않는다."""
+    """메인이 read_skill로 읽는 스킬(2026-11-29). 없으면 도구와 목록을 붙이지 않는다. 꺼진 것은 뺐다."""
+    tools: ToolChoice = field(default_factory=ToolChoice)
+    """에이전트별 꺼진 도구와 꺼진 스킬(2026-12-03). 실행 과정 기록에도 쓴다."""
 
 
 @dataclass(frozen=True)

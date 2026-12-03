@@ -16,6 +16,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
 from mailmgr.app.qa_read import QaReader
+from mailmgr.core.config import ConfigBrokenError
 from mailmgr.core.config.models import QaDocument
 from mailmgr.core.llm.config import load_endpoint, load_stage
 from mailmgr.core.store import Store
@@ -23,7 +24,16 @@ from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.runner import Busy, QaRunner
 from mailmgr.features.qa.schema import CHAT_DB_FILE
-from mailmgr.features.qa.settings import AGENT_STAGES, Limits, load_limits, save_limits
+from mailmgr.features.qa.settings import (
+    AGENT_STAGES,
+    Limits,
+    load_limits,
+    load_tool_choice,
+    save_agent_tools,
+    save_limits,
+)
+from mailmgr.features.qa.skills import load_skills
+from mailmgr.features.qa.tool_catalog import catalog
 
 Id = Annotated[int, Path(ge=1)]
 
@@ -54,6 +64,14 @@ class TitleIn(BaseModel):
 class CompactIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     instructions: str = Field(default="", max_length=500)
+
+
+class AgentToolsIn(BaseModel):
+    """설정 → 도구에서 바꾼 이름과 켜짐 여부."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    tools: dict[str, bool] = Field(default_factory=dict, max_length=200)
+    skills: dict[str, bool] = Field(default_factory=dict, max_length=200)
 
 
 class StagesIn(BaseModel):
@@ -326,7 +344,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     def limits(value: QaDocument) -> dict[str, Any]:
         save_limits(
             get_store().config,
-            Limits(**value.model_dump()),
+            Limits(**value.model_dump(exclude={"agents"})),
             preserve_mode="evidence_mode" not in value.model_fields_set,
             preserve_parallel="parallel_subagents" not in value.model_fields_set,
             preserve_auto_compact="auto_compact" not in value.model_fields_set,
@@ -335,6 +353,27 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
         )
         get_runner().dispatch_waiting()
         return settings()
+
+    @router.get("/tools")
+    def tools() -> dict[str, Any]:
+        config = get_store().config
+        skills = load_skills(config)
+        return {
+            "agents": catalog(skills, load_tool_choice(config, skills), load_limits(config).evidence_mode)
+        }
+
+    @router.put("/tools/{stage}")
+    def save_tools(stage: str, value: AgentToolsIn) -> dict[str, Any]:
+        config = get_store().config
+        try:
+            save_agent_tools(config, stage, value.tools, value.skills)
+        except KeyError as exc:
+            raise HTTPException(404, "없는 에이전트입니다") from exc
+        except ConfigBrokenError as exc:
+            raise HTTPException(422, f"{exc}. 설정 파일을 고친 뒤 다시 시도하세요.") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return tools()
 
     @router.put("/settings/stages")
     def stages(value: StagesIn) -> dict[str, Any]:

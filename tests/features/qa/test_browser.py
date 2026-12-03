@@ -159,6 +159,8 @@ def screen(qa_store, monkeypatch):
         store = open_store(qa_store.data_dir, qa_store.config.config_dir)
 
         def deps(own):
+            from mailmgr.features.qa.settings import load_tool_choice
+
             conn = own.reader()
             own.on_close(conn.close)
             return SimpleNamespace(
@@ -166,6 +168,7 @@ def screen(qa_store, monkeypatch):
                 llm=state.compact_llm or SimpleNamespace(usage=lambda: state.used),
                 now=lambda: datetime.now().astimezone(),
                 skills=(),
+                tools=load_tool_choice(own.config),
             )
 
         runner = execution.QaRunner(store.data_dir, deps, config=store.config)
@@ -994,6 +997,21 @@ def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s.expect(s.page.locator(".qa-process").first).to_contain_text("다시 검색 2회")
     s.expect(s.page.locator(".qa-process").last).to_contain_text("근거 확인")
     s.expect(s.page.get_by_role("button", name=re.compile(r"^과정 · "))).to_have_count(0)
+
+
+def test_process_shows_disabled_tools_and_skills_after_stop(screen):
+    s = screen
+    s.store.config.set(
+        "qa.agents.qa_main",
+        {"disabled_tools": ["list_mails"], "disabled_skills": ["period_digest"]},
+    )
+    submit(s, finish=False)
+    s.page.get_by_role("button", name="중지", exact=True).click()
+    s.expect(s.page.get_by_text("중지됨", exact=True)).to_be_visible()
+    s.page.reload()
+    s.expect(s.page.locator(".qa-process")).to_contain_text(
+        "이 질문에서 끈 도구: list_mails · 스킬: period_digest"
+    )
 
 
 def test_sse_retries_after_ten_seconds_and_deduplicates(screen):

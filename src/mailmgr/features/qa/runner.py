@@ -755,7 +755,16 @@ class QaRunner:
         try:
             self._activity(execution)
             deps = self.deps_factory(store)
+            disabled = {
+                stage: sorted(names) for stage, names in sorted(deps.tools.tools_off.items()) if names
+            }
+            if deps.tools.skills_off:
+                disabled["skills"] = sorted(deps.tools.skills_off)
             with self.lock:
+                self._check(execution)
+                if disabled and execution.turn_id is not None:
+                    with closing(self._store()) as chat, chat.batch() as conn:
+                        persistence.save_process(conn, execution.turn_id, {"disabled": disabled})
                 execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
             writer = trace.Writer(self.data_dir, execution.turn_id) if execution.turn_id is not None else None
 
@@ -850,7 +859,8 @@ class QaRunner:
             # 제외·삭제가 실행 중에 일어나도 현재 읽기 경계를 다시 통과해야 한다.
             if set(result.answer.mail_ids) - {r.mail_id for r in deps.read.rows(result.answer.mail_ids)}:
                 raise SourceGone()
-            return replace(result, tokens=execution.tokens())
+            process = {**result.process, "disabled": disabled} if disabled else result.process
+            return replace(result, process=process, tokens=execution.tokens())
         finally:
             question_cancelled.reset(cancel_token)
             with self.lock:
