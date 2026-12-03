@@ -20,6 +20,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     Segment,
     attach_wrote_lines,
     continue_header,
+    header_field,
     header_starts,
     leading_header,
     parse_header,
@@ -210,6 +211,29 @@ def _header_of(tag: Tag) -> QuoteHeader:
     return parse_header("\n".join(_header_lines(tag)))
 
 
+def _header_with_preceding_sender(marker: Tag) -> tuple[Tag, QuoteHeader] | None:
+    """보낸 사람 문단과 나머지 Outlook 머리글이 표시 요소 앞뒤로 갈린 경우를 읽는다."""
+    if marker.name != "div" or not _is_outlook_reply_marker(marker):
+        return None
+    previous = next((s for s in marker.previous_siblings if isinstance(s, Tag) or str(s).strip()), None)
+    if not isinstance(previous, Tag) or previous.name != "p":
+        return None
+    sender = _header_lines(previous)
+    if len(sender) != 1 or header_field(sender[0]) != "from":
+        return None
+
+    lines = _header_lines(marker)
+    if not lines or header_field(lines[0]) != "sent" or any(header_field(line) == "from" for line in lines):
+        return None
+    found = leading_header("\n".join(sender + lines))
+    if found is None:
+        return None
+    header, remaining = found
+    if remaining or header.sent_local is None or not (header.sender_name or header.sender_address):
+        return None
+    return previous, header
+
+
 def _header_lines(tag: Tag) -> list[str]:
     # inline span/b 경계를 줄로 바꾸면 "(<span>공지</span>)"가 "("에서 잘린다.
     header = BeautifulSoup(str(tag), "lxml")
@@ -292,18 +316,26 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
     if not markers:
         # 표시 요소가 없어도 글자로 남은 인용(한 줄 머리글 + blockquote, 구분선·머리 블록)은 나눈다
         return split_text(to_markdown(soup), bare_gt_quotes=False)
+    preceding_senders = [_header_with_preceding_sender(marker) for marker in markers]
     for i, m in enumerate(markers):
         m[_MARK] = str(i)
     segments: list[Segment] = []
     part = soup
     for k in range(len(markers) + 1):
-        rest = _split_at(part, markers[k]) if k < len(markers) else None
+        rest = None
+        if k < len(markers):
+            prefix = preceding_senders[k]
+            rest = _split_at(part, prefix[0] if prefix else markers[k])
         if k == 0:
             segments.extend(split_text(to_markdown(part), bare_gt_quotes=False))
         else:
             head = markers[k - 1]
             raw_html = str(part)
-            header = _header_of(head)
+            if prefix := preceding_senders[k - 1]:
+                sender_paragraph, header = prefix
+                sender_paragraph.extract()
+            else:
+                header = _header_of(head)
             if (attr := _gmail_attr(head)) is not None:
                 attr.extract()
             elif _is_header_block(head):

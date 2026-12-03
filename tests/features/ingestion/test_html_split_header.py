@@ -70,6 +70,41 @@ def test_partial_marker_header_without_following_fields_is_unchanged() -> None:
     assert segs[1].text == "원문 본문"
 
 
+@pytest.mark.parametrize("prior_quote", [False, True], ids=["after-new-body", "after-previous-quote"])
+def test_sender_paragraph_before_outlook_marker_belongs_to_quote(prior_quote: bool) -> None:
+    before = "<p>답장 본문</p>"
+    if prior_quote:
+        earlier_header = "<br>".join([FROM, *REST])
+        before += f"<div id=divRplyFwdMsg>{earlier_header}</div><p>앞 인용 본문</p>"
+
+    segs = split(
+        before + '<p class="MsoNormal"><span style="font-family:Calibri"><br>\n</span></p>\n'
+        '<p class="MsoNormal">\n&nbsp;</p>\n'
+        '<p class="MsoNormal">\n<b style="font-family:Calibri">보낸 사람:</b>'
+        '<span style="font-family:Calibri"> 차견본 자료지원팀</span></p>\n'
+        '<div id="divRplyFwdMsg" dir="ltr">\n<span style="font-family:Calibri">'
+        "<b>보낸 날짜:</b> Monday, 8 November\n2027 14:27:43<br>\n"
+        "<b>받는 사람:</b> 김견본 &lt;reader@example.test&gt;;\n 이가상 &lt;other@example.test&gt;<br>\n"
+        "<b>참조:</b> 박예시 &lt;copy@example.test&gt;<br>\n"
+        "<b>제목:</b> 일정 점검</span></div>\n<p>인용 본문</p>"
+    )
+    assert [seg.kind for seg in segs] == (["new", "quote", "quote"] if prior_quote else ["new", "quote"])
+    quote = segs[-1]
+    assert missing_fields(quote.header) == []
+    assert quote.header.sender_name == "차견본 자료지원팀"
+    assert quote.header.sent_local == datetime(2027, 11, 8, 14, 27, 43)
+    assert [person.address for person in quote.header.to] == ["reader@example.test", "other@example.test"]
+    assert quote.text == "인용 본문"
+    assert segs[-2].text.strip() == ("앞 인용 본문" if prior_quote else "답장 본문")
+
+
+def test_complete_outlook_marker_leaves_preceding_sender_paragraph_in_body() -> None:
+    complete = "<br>".join([FROM, *REST])
+    segs = split(f"<p>보낸 사람: 별도 표시</p><div id=divRplyFwdMsg>{complete}</div><p>인용 본문</p>")
+    assert segs[0].text == "보낸 사람: 별도 표시"
+    assert segs[1].header.sender_address == "sender@x.example"
+
+
 def test_groupware_sender_line_supplies_sent_time() -> None:
     segs = split(
         "<p>답장입니다.</p><p><b>제목</b><b>:</b> RE: 정기 점검<br>"
