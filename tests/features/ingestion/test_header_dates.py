@@ -118,6 +118,42 @@ def test_explicit_sent_date_precedes_sender_line_date(sender: str) -> None:
     assert (header.sent_local, header.sent_offset) == (D, -300)
 
 
+@pytest.mark.parametrize("sent_line", ["Sent: 알 수 없음", "Sent:"])
+def test_unreadable_sent_uses_valid_sender_line_date(sent_line: str) -> None:
+    header = parse_header(f"From: Example <sender@example.test> (11/8/2027, 2:27:43 PM GMT+9)\n{sent_line}")
+    assert (header.sent_local, header.sent_offset) == (D, 540)
+
+
+def test_sender_line_date_preserves_recovered_lost_sent() -> None:
+    header = parse_header(
+        "From: Example <sender@example.test> (11/8/2027, 2:27 PM GMT+9)\n"
+        "????(Sent): 2027?? 11?? 9?? ???? 9:12"
+    )
+    assert (header.sent_local, header.sent_offset) == (datetime(2027, 11, 9, 9, 12), None)
+    assert header.sent_hour_ambiguous
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("2027-11-08 14:27:43", D),
+        ("2027-11-08 오후 2:27:43 GMT+25:00", None),
+        ("2027-11-08 오후 2:27:43 GMT+9:99", None),
+        ("2027-02-30 오전 9:35", None),
+    ],
+)
+def test_sender_address_survives_parenthesized_timestamp(suffix: str, expected: datetime | None) -> None:
+    header = parse_header(f"From: Example <sender@example.test> ({suffix})")
+    assert (header.sender_name, header.sender_address) == ("Example", "sender@example.test")
+    assert (header.sent_local, header.sent_offset) == (expected, None)
+
+
+def test_nondatetime_parenthesis_is_preserved_in_sender_name() -> None:
+    header = parse_header("From: Example (영업팀) <sender@example.test>")
+    assert (header.sender_name, header.sender_address) == ("Example (영업팀)", "sender@example.test")
+    assert header.sent_local is None
+
+
 @pytest.mark.parametrize(
     "sender",
     [
@@ -154,6 +190,28 @@ def test_stated_offset_finds_original_in_utc(env: tuple) -> None:
     unstated = parse_header("From: kim@test\nSent: Mon, 8 Nov 2027 14:27:43\nTo: me@test\nSubject: 견적")
     blocks = normalizer._resolve_quotes(parent, [Segment("quote", "다른 글", unstated)])
     assert blocks[0].quoted_mail_id != original
+
+
+def test_invalid_sender_offset_does_not_use_pc_timezone_to_link(env: tuple) -> None:
+    store = env[0]
+    conn = store.writer
+    parent = conn.execute("SELECT * FROM mail WHERE id=?", (capture(env),)).fetchone()
+    original = conn.execute(
+        "INSERT INTO mail(subject,sender_address,sent_at,created_at)"
+        " VALUES ('Sample','sender@example.test','2027-11-08T14:27:43Z','now')"
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+        " VALUES (?,'plain','인용',?)",
+        (original, NORMALIZER_VERSION),
+    )
+    normalizer = Normalizer(conn, store.blobs, local_tz=UTC)
+    body = "\nTo: reader@example.test\nSubject: Sample"
+    unstated = parse_header("From: Example <sender@example.test> (2027-11-08 14:27:43)" + body)
+    invalid = parse_header("From: Example <sender@example.test> (2027-11-08 14:27:43 GMT+25:00)" + body)
+    matched = normalizer._resolve_quotes(parent, [Segment("quote", "인용", unstated)])
+    assert matched[0].quoted_mail_id == original
+    assert normalizer._resolve_quotes(parent, [Segment("quote", "인용", invalid)])[0].quoted_mail_id is None
 
 
 K = datetime(2026, 11, 26, 10, 58, 30)

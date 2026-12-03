@@ -153,8 +153,9 @@ _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\]
 _ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
 _BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
 _SENDER_TIME = r"(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?"
+_SENDER_24H_TIME = r"(?:[01]?\d|2[0-3]):\d{2}(?::\d{2})?"
 _SENDER_DATE_RE = re.compile(
-    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}\s++(?:오전|오후)\s++{_SENDER_TIME}"
+    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}(?:\s++(?:오전|오후)\s++{_SENDER_TIME}|(?:T|\s++){_SENDER_24H_TIME})"
     rf"|\d{{1,2}}/\d{{1,2}}/\d{{4}},?\s++{_SENDER_TIME}\s++(?:AM|PM))",
     re.I,
 )
@@ -401,8 +402,12 @@ def parse_header(text: str) -> QuoteHeader:
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
     name, addr, sender_date, sender_offset = _parse_sender(fields.get("from", ""))
-    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (sender_date, sender_offset)
-    sent, ambiguous = _lost_date(fields["sent"]) if "sent" in lost else (sent, False)
+    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (None, None)
+    ambiguous = False
+    if "sent" in lost:
+        sent, ambiguous = _lost_date(fields["sent"])
+    elif sent is None:
+        sent, offset = sender_date, sender_offset
     subject = fields.get("subject")
     if "subject" in lost and subject is not None and _has_lost_chars(subject):
         subject = None  # 깨진 제목은 원본 제목과 맞지 않아 원본 찾기를 막는다
@@ -424,11 +429,14 @@ def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None, 
     sender, _, suffix = value.rpartition("(")
     if sender and suffix.endswith(")"):
         stamp = suffix[:-1].strip()
-        if match := _SENDER_DATE_RE.match(stamp):
+        name, address = parse_address(sender)
+        if (name or address) and (match := _SENDER_DATE_RE.match(stamp)):
             offset, end = _offset_after(stamp, match.end())
-            name, address = parse_address(sender)
-            if end == len(stamp) and (name or address) and (sent := parse_date(match[0])) is not None:
+            # 시간대를 생략하면 이미 끝이다. 남은 시간대 글자를 못 읽으면 PC 시간대를 쓰지 않는다.
+            if end == len(stamp) and (sent := parse_date(match[0])) is not None:
                 return name, address, sent, offset
+        if address and re.search(r"\b\d{4}\b", stamp) and _EN_TIME_RE.search(stamp):
+            return name, address, None, None
     name, address = parse_address(value)
     return name, address, None, None
 

@@ -4,7 +4,8 @@ import pytest
 
 from mailmgr.features.ingestion.domain.quotes import parse_header, split_text
 from mailmgr.features.ingestion.html import markdown_of, split_html
-from mailmgr.features.ingestion.normalize import Normalizer
+from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION, Normalizer
+from mailmgr.features.ingestion.restored import repair_restored_subjects, restored_details
 
 from .synth import mail, put
 from .test_synthetic import env as env
@@ -119,6 +120,48 @@ def test_bulk_repair_refuses_running_server(env: tuple, capsys: pytest.CaptureFi
     with RunLock(store.data_dir):
         assert restored_command(store.data_dir) == 1
     assert "실행 중" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra_quote", [False, True], ids=["same-count", "different-count"])
+def test_stale_quote_without_matching_body_is_not_used_to_repair_title(env: tuple, extra_quote: bool) -> None:
+    store, cap, scan, folder = env
+    conn = store.writer
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "stale-quote",
+            subject="현재 제목",
+            sender=("현재", "new@example.test"),
+            to=[],
+            minutes=0,
+            html='<p>현재 본문</p><div id="divRplyFwdMsg">From: first@example.test<br>'
+            "Sent: 2027-11-08 09:00<br>Subject: 첫 인용</div><p>첫 인용 본문</p>"
+            '<div id="divRplyFwdMsg">From: second@example.test<br>'
+            "Sent: 2027-11-07 09:00<br>Subject: 다른 인용</div><p>다른 인용 본문</p>",
+        ),
+    )
+    Normalizer(conn, store.blobs).normalize(mid)
+    conn.execute("UPDATE mail_body SET normalizer_version=? WHERE mail_id=?", (NORMALIZER_VERSION - 1, mid))
+    rid = conn.execute("SELECT quoted_mail_id FROM body_block WHERE mail_id=? AND seq=2", (mid,)).fetchone()[
+        0
+    ]
+    conn.execute("UPDATE mail SET subject='저장 제목' WHERE id=?", (rid,))
+    conn.execute(
+        "UPDATE body_block SET text_md='저장 본문',quote_header='Subject: 저장 제목'"
+        " WHERE mail_id=? AND seq=2",
+        (mid,),
+    )
+    if extra_quote:
+        conn.execute("INSERT INTO body_block(mail_id,seq,kind,text_md) VALUES (?,3,'quote','---')", (mid,))
+
+    parent = restored_details(conn, store.blobs, rid)["parents"][0]
+    assert parent.get("source_error") == "QuoteNotFound"
+    assert parent["raw_quote_text"] is None and parent["source_excerpt"] is None
+    assert "다른 인용 본문" in parent["source_html"]
+    assert repair_restored_subjects(conn, store.blobs)["skipped_unmatched"] == 1
+    assert conn.execute("SELECT subject FROM mail WHERE id=?", (rid,)).fetchone()[0] == "저장 제목"
 
 
 @pytest.mark.parametrize(
