@@ -14,6 +14,7 @@ from datetime import date
 from typing import Any, Literal
 
 from mailmgr.core.llm.tools import ToolCall, ToolSpec
+from mailmgr.features.qa.agents import AUTO_TOOLS, DIRECT_ONLY, MAIN
 from mailmgr.features.qa.domain.calc import CalcError, evaluate, uses_date
 from mailmgr.features.qa.domain.ledger import Ledger, LedgerMap
 from mailmgr.features.qa.domain.limits import Budget
@@ -48,7 +49,7 @@ from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.shell_run import DATA_BANNER, REPEATED_ZERO_HITS
 from mailmgr.features.qa.shell_run import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
-from mailmgr.features.qa.skills import SKILL_BANNER, read_skill_spec, skill_result
+from mailmgr.features.qa.skills import SKILL_BANNER, Skill, read_skill_spec, skill_result
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
     MAX_PARTICIPANTS,
@@ -147,7 +148,8 @@ SUBMIT = _spec(
     "answer",
     "not_found",
 )
-MAIN_TOOLS = (
+# 메인 도구 정의. 순서는 agents.MAIN이 정한다(이 묶음의 순서는 쓰지 않는다).
+_MAIN_DEFINITIONS = (
     _spec(
         "semantic_search",
         "메일 본문(첨부는 in_attachments)을 하이브리드 검색해 실제 근거 문장을 찾는다. "
@@ -319,10 +321,38 @@ RECALL = _spec(
     {"numbers": {"type": "array", "minItems": 1, "maxItems": 8, "items": _NUMBER}},
     "numbers",
 )
+# 이름 → 정의. 커스텀 도구도 여기에 정의를 넣고 agents.MAIN에 이름을 넣는다.
+MAIN_DEFINITIONS: dict[str, ToolSpec] = {spec.name: spec for spec in (*_MAIN_DEFINITIONS, RECALL)}
 DIRECT_SEARCH = replace(
-    MAIN_TOOLS[0], description="검색 후보 원문을 돌려준다. 질문과 관련된 후보만 골라 그 번호로 인용한다"
+    MAIN_DEFINITIONS["semantic_search"],
+    description="검색 후보 원문을 돌려준다. 질문과 관련된 후보만 골라 그 번호로 인용한다",
 )
-DIRECT_TOOLS = (DIRECT_SEARCH, *MAIN_TOOLS[1:-1], RECALL, SUBMIT)
+
+
+def main_specs(
+    evidence_mode: EvidenceMode, skills: Sequence[Skill], off: frozenset[str] = frozenset()
+) -> tuple[ToolSpec, ...]:
+    """메인이 이번 호출에 쓰는 도구. agents.MAIN 순서에서 꺼진 도구를 빼고 조건부 도구를 고른다.
+
+    필수 도구는 꺼도 빠지지 않는다. read_skill은 켜진 스킬이 있을 때만, recall은 direct일 때만 들어간다.
+    """
+    off = off - MAIN.required - AUTO_TOOLS
+    specs: list[ToolSpec] = []
+    for name in MAIN.names:
+        if name in off or (name in DIRECT_ONLY and evidence_mode != "direct"):
+            continue
+        if name == "read_skill":
+            if skills:
+                specs.append(read_skill_spec(skills))
+        elif name == "semantic_search" and evidence_mode == "direct":
+            specs.append(DIRECT_SEARCH)
+        else:
+            specs.append(MAIN_DEFINITIONS[name])
+    return tuple(specs)
+
+
+MAIN_TOOLS = main_specs("grader", ())
+DIRECT_TOOLS = main_specs("direct", ())
 
 
 def _validate(value: Any, schema: dict[str, Any]) -> None:
@@ -575,12 +605,8 @@ class Executor:
         self.parallel = parallel
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
-        specs = DIRECT_TOOLS if evidence_mode == "direct" else MAIN_TOOLS
-        if deps.skills:
-            # 스킬이 있으면 read_skill을 submit_answer 바로 앞에 둔다(2026-11-29).
-            self.specs = (*specs[:-1], read_skill_spec(deps.skills), specs[-1])
-        else:
-            self.specs = specs
+        # 스킬이 있으면 read_skill을 submit_answer 바로 앞에 둔다(2026-11-29, 순서는 agents.MAIN).
+        self.specs = main_specs(evidence_mode, deps.skills)
         self._read_skills: set[str] = set()
         self.search_summary: str | None = None
         # 메인 그래프가 턴마다 새 실행기를 만든다.
