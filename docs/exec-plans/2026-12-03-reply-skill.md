@@ -54,16 +54,16 @@ status: planned
 - Produces: `model_skills(skills: Sequence[Skill]) -> tuple[Skill, ...]` — `invocation == "auto"`만
 - Produces: 도구 탭 API 스킬 항목에 `"invocation"`, `"mode"` 키
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_parse_invocation_and_mode`: 머리글에 `invocation: user`와 `mode: interactive` → `Skill.invocation == "user"`, `Skill.mode == "interactive"`. 칸이 없으면 `"auto"`, `None`.
   - `test_invalid_invocation_or_mode_skipped(tmp_path)` (parametrize): `invocation: always`, `mode: chat`, `mode: interactive` + `invocation: auto`, 이름 `compact`(내장 명령) → 설정 폴더의 그 스킬만 빠지고 `period_digest`는 남는다.
   - `test_user_skill_hidden_from_model`: `period_digest`(auto)와 `user` 스킬 하나를 가진 `Deps`로 `main_specs(...)`의 `read_skill` enum이 `["period_digest"]`, `main_addendum(...)`에 `user` 스킬 이름이 없다.
   - `test_main_input_unchanged_by_user_skill` (test_graph): `user` 스킬을 더하기 전과 뒤의 첫 `qa_main` 호출 메시지·도구 정의가 같다(가짜 모델이 받은 인자 비교).
   - `test_catalog_lists_invocation` (test_tool_settings): `GET /api/qa/tools`의 메인 스킬 항목에 `invocation`·`mode`가 있고, 켜진 도구 글자 수 합계가 `user` 스킬 유무와 상관없이 같다.
-- [ ] **Step 2:** `uv run pytest -m "slow or not slow" tests/features/qa/test_skills.py tests/features/qa/test_tool_settings.py tests/features/qa/test_graph.py` → 새 시험 실패 확인.
-- [ ] **Step 3:** 구현. `parse_skill`이 두 칸을 읽고 검사(틀리면 `ValueError`), 이름이 `BUILTIN_COMMANDS`면 `ValueError`. `main_addendum`의 `skill_catalog`, `main_specs`의 `read_skill` 조건·enum, `tool_catalog`의 `main_specs` 호출에는 `model_skills(...)`를 넘긴다. `reinject`와 `Deps.skills`는 모든 켜진 스킬 그대로(사용자 스킬 본문도 압축 뒤 되살아나야 한다).
-- [ ] **Step 4:** 위 명령으로 통과 확인, 전체 `uv run pytest`.
-- [ ] **Step 5:** 커밋 `feat: 스킬 머리글 invocation·mode와 사용자 호출 스킬 숨기기`.
+- [x] **Step 2:** `uv run pytest -m "slow or not slow" tests/features/qa/test_skills.py tests/features/qa/test_tool_settings.py tests/features/qa/test_graph.py` → 새 시험 실패 확인.
+- [x] **Step 3:** 구현. `parse_skill`이 두 칸을 읽고 검사(틀리면 `ValueError`), 이름이 `BUILTIN_COMMANDS`면 `ValueError`. `main_addendum`의 `skill_catalog`, `main_specs`의 `read_skill` 조건·enum, `tool_catalog`의 `main_specs` 호출에는 `model_skills(...)`를 넘긴다. `reinject`와 `Deps.skills`는 모든 켜진 스킬 그대로(사용자 스킬 본문도 압축 뒤 되살아나야 한다).
+- [x] **Step 4:** 위 명령으로 통과 확인, 전체 `uv run pytest`.
+- [x] **Step 5:** 커밋 `feat: 스킬 머리글 invocation·mode와 사용자 호출 스킬 숨기기`.
 
 ### Task 2: `/이름` 명령 읽기와 스킬 본문 넣기
 

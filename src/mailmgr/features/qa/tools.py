@@ -49,7 +49,7 @@ from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.shell_run import DATA_BANNER, REPEATED_ZERO_HITS
 from mailmgr.features.qa.shell_run import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
-from mailmgr.features.qa.skills import SKILL_BANNER, Skill, read_skill_spec, skill_result
+from mailmgr.features.qa.skills import SKILL_BANNER, Skill, model_skills, read_skill_spec, skill_result
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
     MAX_PARTICIPANTS,
@@ -337,6 +337,7 @@ def main_specs(
     필수 도구는 꺼도 빠지지 않는다. read_skill은 켜진 스킬이 있을 때만, recall은 direct일 때만 들어간다.
     """
     off = off - MAIN.required - AUTO_TOOLS
+    skills = model_skills(skills)
     specs: list[ToolSpec] = []
     for name in MAIN.names:
         if name in off or (name in DIRECT_ONLY and evidence_mode != "direct"):

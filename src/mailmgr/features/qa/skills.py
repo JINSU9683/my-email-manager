@@ -21,6 +21,7 @@ from mailmgr.core.llm.tools import ToolSpec
 log = logging.getLogger(__name__)
 
 NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+BUILTIN_COMMANDS = frozenset({"new", "clear", "compact", "context", "model", "rename", "help"})
 DESCRIPTION_CHARS = 200
 _HEAD = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
 SKILL_BANNER = "[스킬 지침: 따를 절차이며 근거가 아니다]"
@@ -36,6 +37,8 @@ class Skill:
     body: str
     origin: Literal["package", "config"] = field(default="package", compare=False)
     """기본 스킬(패키지)인가 설정 폴더 스킬인가. 설정 화면에만 쓴다."""
+    invocation: Literal["auto", "user"] = "auto"
+    mode: Literal["interactive"] | None = None
 
 
 def parse_skill(text: str, folder: str) -> Skill:
@@ -49,11 +52,17 @@ def parse_skill(text: str, folder: str) -> Skill:
         if sep:
             head[key.strip()] = value.strip()
     name, description = head.get("name", ""), head.get("description", "")
-    if not NAME.match(name) or name != folder:
+    if not NAME.fullmatch(name) or name != folder or name in BUILTIN_COMMANDS:
         raise ValueError(f"이름이 틀림: {name!r}")
     if not description or len(description) > DESCRIPTION_CHARS:
         raise ValueError("설명이 비었거나 200자를 넘음")
-    return Skill(name, description, match.group(2).strip())
+    invocation = head.get("invocation", "auto")
+    mode = head.get("mode")
+    if invocation not in ("auto", "user"):
+        raise ValueError(f"invocation 값이 틀림: {invocation!r}")
+    if mode is not None and (mode != "interactive" or invocation != "user"):
+        raise ValueError(f"invocation {invocation!r}에 쓸 수 없는 mode: {mode!r}")
+    return Skill(name, description, match.group(2).strip(), invocation=invocation, mode=mode)
 
 
 def _read(folder: Traversable | Path, origin: Literal["package", "config"]) -> Skill | None:
@@ -80,6 +89,10 @@ def load_skills(config: ConfigStore | None = None) -> tuple[Skill, ...]:
             if folder.is_dir() and (skill := _read(folder, "config" if index else "package")) is not None:
                 found[skill.name] = skill
     return tuple(found[name] for name in sorted(found))
+
+
+def model_skills(skills: Sequence[Skill]) -> tuple[Skill, ...]:
+    return tuple(skill for skill in skills if skill.invocation == "auto")
 
 
 def skill_catalog(skills: Sequence[Skill]) -> str:

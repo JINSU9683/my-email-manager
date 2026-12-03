@@ -13,6 +13,7 @@ from mailmgr.features.qa.compact import trim_messages
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.graph import run
 from mailmgr.features.qa.ports import Identity, MailText, SearchOutcome
+from mailmgr.features.qa.skills import Skill
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .fakes import (
@@ -28,6 +29,19 @@ from .fakes import (
     tool,
     without_route,
 )
+
+
+def test_main_input_unchanged_by_user_skill():
+    auto = Skill("period_digest", "설명", "절차")
+    manual = Skill("manual", "설명", "절차", invocation="user")
+    calls = []
+    for skills in ((auto,), (auto, manual)):
+        deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=skills)
+        run("질문", deps=deps)
+        calls.append(
+            next((messages, specs) for stage, messages, specs, _ in deps.llm.calls if stage == "qa_main")
+        )
+    assert calls[0] == calls[1]
 
 
 def search_responses():

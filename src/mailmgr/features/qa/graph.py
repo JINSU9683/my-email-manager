@@ -73,7 +73,7 @@ from mailmgr.features.qa.ports import (
 )
 from mailmgr.features.qa.route import Route, classify, previous_question
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, skill_catalog
+from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, model_skills, skill_catalog
 from mailmgr.features.qa.tools import (
     MAIN_TOOLS,
     SUBAGENT_TOOLS,
@@ -460,7 +460,7 @@ def main_addendum(deps: Deps, evidence_mode: EvidenceMode, parallel: bool) -> st
                 package_prompt("qa_main.direct").strip() if evidence_mode == "direct" else "",
                 package_prompt("qa_main.parallel").strip() if parallel else "",
                 "\n".join(profile),
-                skill_catalog(deps.skills),
+                skill_catalog(model_skills(deps.skills)),
             ),
         )
     )
