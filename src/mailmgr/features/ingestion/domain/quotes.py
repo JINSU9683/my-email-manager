@@ -152,6 +152,13 @@ _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\]
 # 이름 뒤 공백은 parse_address가 strip으로 뗀다(`.*?\s*`는 공백이 긴 값에서 제곱 시간이 걸린다).
 _ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
 _BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
+_SENDER_TIME = r"(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?"
+_SENDER_24H_TIME = r"(?:[01]?\d|2[0-3]):\d{2}(?::\d{2})?"
+_SENDER_DATE_RE = re.compile(
+    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}(?:\s++(?:오전|오후)\s++{_SENDER_TIME}|(?:T|\s++){_SENDER_24H_TIME})"
+    rf"|\d{{1,2}}/\d{{1,2}}/\d{{4}},?\s++{_SENDER_TIME}\s++(?:AM|PM))",
+    re.I,
+)
 
 # 시각: "10:58[:30]" 또는 "10시 58분[ 30초]"(2026-12-02 사용자 요청. 분이 없으면 시각으로 보지 않는다)
 _TIME = (
@@ -394,8 +401,13 @@ def parse_header(text: str) -> QuoteHeader:
             previous, value = fields[current], _header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
-    name, addr = parse_address(fields["from"]) if "from" in fields else (None, None)
-    sent, ambiguous = _lost_date(fields["sent"]) if "sent" in lost else (_sent(fields), False)
+    name, addr, sender_date, sender_offset = _parse_sender(fields.get("from", ""))
+    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (None, None)
+    ambiguous = False
+    if "sent" in lost:
+        sent, ambiguous = _lost_date(fields["sent"])
+    elif sent is None:
+        sent, offset = sender_date, sender_offset
     subject = fields.get("subject")
     if "subject" in lost and subject is not None and _has_lost_chars(subject):
         subject = None  # 깨진 제목은 원본 제목과 맞지 않아 원본 찾기를 막는다
@@ -408,12 +420,25 @@ def parse_header(text: str) -> QuoteHeader:
         to=_people(fields.get("to", ""), lost=("to" in lost)),
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
         sent_hour_ambiguous=ambiguous,
-        sent_offset=parse_datetime(fields["sent"])[1] if sent is not None else None,
+        sent_offset=offset if sent is not None else None,
     )
 
 
-def _sent(fields: dict[str, str]) -> datetime | None:
-    return parse_date(fields["sent"]) if "sent" in fields else None
+def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None, int | None]:
+    """그룹웨어 발신 줄 끝의 괄호에서 시각과 시간대를 읽는다."""
+    sender, _, suffix = value.rpartition("(")
+    if sender and suffix.endswith(")"):
+        stamp = suffix[:-1].strip()
+        name, address = parse_address(sender)
+        if (name or address) and (match := _SENDER_DATE_RE.match(stamp)):
+            offset, end = _offset_after(stamp, match.end())
+            # 시간대를 생략하면 이미 끝이다. 남은 시간대 글자를 못 읽으면 PC 시간대를 쓰지 않는다.
+            if end == len(stamp) and (sent := parse_date(match[0])) is not None:
+                return name, address, sent, offset
+        if address and re.search(r"\b\d{4}\b", stamp) and _EN_TIME_RE.search(stamp):
+            return name, address, None, None
+    name, address = parse_address(value)
+    return name, address, None, None
 
 
 def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
@@ -733,17 +758,22 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
     """본문이 빈 머리 있는 인용 + 바로 뒤 머리 없는 인용은 하나다(본문이 머리글보다 한 겹 깊은 `>`).
 
     따로 두면 복원 메일 본문이 비고 머리 없는 조각이 파싱 실패로 남는다(2026-11-26 파일럿 e2e).
-    본문도 머리도 없는 인용 조각은 버린다.
+    본문도 머리도 없는 인용 조각과 회신 구분선만 남은 조각은 버린다.
     """
     out: list[Segment] = []
     for seg in segments:
-        headed = bool(seg.header and seg.header.raw)
-        if seg.kind == "quote" and not headed and not seg.text.strip():
-            continue
+        raw_header = seg.header.raw if seg.header else ""
+        if seg.kind == "quote":
+            if not raw_header and not seg.text.strip():
+                continue
+            if _SEPARATOR_RE.fullmatch(raw_header) and all(
+                line.strip() in ("", "---") for line in seg.text.splitlines()
+            ):
+                continue
         prev = out[-1] if out else None
         if (
             seg.kind == "quote"
-            and not headed
+            and not raw_header
             and prev is not None
             and prev.kind == "quote"
             and prev.header is not None

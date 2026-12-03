@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from copy import copy
 from typing import Any
 
 from bs4 import BeautifulSoup, Comment, Tag
@@ -19,6 +20,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     Segment,
     attach_wrote_lines,
     continue_header,
+    header_field,
     header_starts,
     leading_header,
     parse_header,
@@ -74,8 +76,7 @@ def _keeps_line_breaks(tag: Tag) -> bool:
 
 
 def _is_marker(tag: Tag) -> bool:
-    tag_id = tag.get("id")
-    if isinstance(tag_id, str) and tag_id.lower() == "divrplyfwdmsg":
+    if _is_outlook_reply_marker(tag):
         return True
     classes: list[str] = list(tag.get("class") or [])
     if "OutlookMessageHeader" in classes or "gmail_quote" in classes:
@@ -90,6 +91,11 @@ def _is_marker(tag: Tag) -> bool:
     if tag.name in ("p", "div", "span") and _SEPARATOR_RE.match(tag.get_text(" ")):
         return not any(isinstance(c, Tag) and c.name in ("p", "div") for c in tag.children)
     return False
+
+
+def _is_outlook_reply_marker(tag: Tag) -> bool:
+    tag_id = tag.get("id")
+    return isinstance(tag_id, str) and tag_id.lower() == "divrplyfwdmsg"
 
 
 def _markers(soup: BeautifulSoup) -> list[Tag]:
@@ -108,6 +114,30 @@ def _markers(soup: BeautifulSoup) -> list[Tag]:
     return found
 
 
+def _quote_boundaries(soup: BeautifulSoup) -> list[Tag]:
+    markers = _markers(soup)
+    empty_outlook = [
+        i
+        for i, tag in enumerate(markers)
+        if tag.name == "div" and _is_outlook_reply_marker(tag) and not tag.get_text(strip=True)
+    ]
+    if not empty_outlook:
+        return markers
+
+    # 비어 있는 회신 표시 뒤에 머리가 있는지 검사한다. 앞 본문과 연결된 DOM은 실제로 자를 때까지 보존한다.
+    probe = copy(soup)
+    probe_markers = _markers(probe)
+    spacers: set[int] = set()
+    for i in empty_outlook:
+        part = _split_at(probe, probe_markers[i])
+        if i + 1 < len(probe_markers):
+            probe = _split_at(part, probe_markers[i + 1])
+        probe_markers[i].extract()
+        if leading_header(markdown_of(part, lambda _: None)) is None:
+            spacers.add(i)
+    return [tag for i, tag in enumerate(markers) if i not in spacers]
+
+
 def marker_index(raw_html: str | None) -> int | None:
     """`split_html`이 자른 인용 조각 HTML에서 그 조각을 연 표시 요소의 순번.
 
@@ -123,8 +153,8 @@ def marker_offsets(html: str) -> list[int] | None:
     lxml은 원문 위치를 주지 않아 위치를 아는 `html.parser`로 다시 읽는다. 두 파서가 같은 표시 요소 목록을
     내지 않으면(어긋난 HTML) 위치를 믿을 수 없으므로 None이다.
     """
-    located = _markers(clean(html, "html.parser"))
-    if [_marker_key(t) for t in located] != [_marker_key(t) for t in _markers(clean(html))]:
+    located = _quote_boundaries(clean(html, "html.parser"))
+    if [_marker_key(t) for t in located] != [_marker_key(t) for t in _quote_boundaries(clean(html))]:
         return None
     line_starts = [0, *(m.end() for m in re.finditer(r"\n", html))]
     offsets = []
@@ -179,6 +209,29 @@ def _header_of(tag: Tag) -> QuoteHeader:
     if not _is_header_block(tag):
         return QuoteHeader(raw="")
     return parse_header("\n".join(_header_lines(tag)))
+
+
+def _header_with_preceding_sender(marker: Tag) -> tuple[Tag, QuoteHeader] | None:
+    """보낸 사람 문단과 나머지 Outlook 머리글이 표시 요소 앞뒤로 갈린 경우를 읽는다."""
+    if marker.name != "div" or not _is_outlook_reply_marker(marker):
+        return None
+    previous = next((s for s in marker.previous_siblings if isinstance(s, Tag) or str(s).strip()), None)
+    if not isinstance(previous, Tag) or previous.name != "p":
+        return None
+    sender = _header_lines(previous)
+    if len(sender) != 1 or header_field(sender[0]) != "from":
+        return None
+
+    lines = _header_lines(marker)
+    if not lines or header_field(lines[0]) != "sent" or any(header_field(line) == "from" for line in lines):
+        return None
+    found = leading_header("\n".join(sender + lines))
+    if found is None:
+        return None
+    header, remaining = found
+    if remaining or header.sent_local is None or not (header.sender_name or header.sender_address):
+        return None
+    return previous, header
 
 
 def _header_lines(tag: Tag) -> list[str]:
@@ -259,22 +312,30 @@ def _split_at(part: BeautifulSoup, node: Tag) -> BeautifulSoup:
 
 def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> list[Segment]:
     soup = clean(html)
-    markers = _markers(soup)
+    markers = _quote_boundaries(soup)
     if not markers:
         # 표시 요소가 없어도 글자로 남은 인용(한 줄 머리글 + blockquote, 구분선·머리 블록)은 나눈다
         return split_text(to_markdown(soup), bare_gt_quotes=False)
+    preceding_senders = [_header_with_preceding_sender(marker) for marker in markers]
     for i, m in enumerate(markers):
         m[_MARK] = str(i)
     segments: list[Segment] = []
     part = soup
     for k in range(len(markers) + 1):
-        rest = _split_at(part, markers[k]) if k < len(markers) else None
+        rest = None
+        if k < len(markers):
+            prefix = preceding_senders[k]
+            rest = _split_at(part, prefix[0] if prefix else markers[k])
         if k == 0:
             segments.extend(split_text(to_markdown(part), bare_gt_quotes=False))
         else:
             head = markers[k - 1]
             raw_html = str(part)
-            header = _header_of(head)
+            if prefix := preceding_senders[k - 1]:
+                sender_paragraph, header = prefix
+                sender_paragraph.extract()
+            else:
+                header = _header_of(head)
             if (attr := _gmail_attr(head)) is not None:
                 attr.extract()
             elif _is_header_block(head):

@@ -70,6 +70,120 @@ def test_partial_marker_header_without_following_fields_is_unchanged() -> None:
     assert segs[1].text == "원문 본문"
 
 
+@pytest.mark.parametrize("prior_quote", [False, True], ids=["after-new-body", "after-previous-quote"])
+def test_sender_paragraph_before_outlook_marker_belongs_to_quote(prior_quote: bool) -> None:
+    before = "<p>답장 본문</p>"
+    if prior_quote:
+        earlier_header = "<br>".join([FROM, *REST])
+        before += f"<div id=divRplyFwdMsg>{earlier_header}</div><p>앞 인용 본문</p>"
+
+    segs = split(
+        before + '<p class="MsoNormal"><span style="font-family:Calibri"><br>\n</span></p>\n'
+        '<p class="MsoNormal">\n&nbsp;</p>\n'
+        '<p class="MsoNormal">\n<b style="font-family:Calibri">보낸 사람:</b>'
+        '<span style="font-family:Calibri"> 차견본 자료지원팀</span></p>\n'
+        '<div id="divRplyFwdMsg" dir="ltr">\n<span style="font-family:Calibri">'
+        "<b>보낸 날짜:</b> Monday, 8 November\n2027 14:27:43<br>\n"
+        "<b>받는 사람:</b> 김견본 &lt;reader@example.test&gt;;\n 이가상 &lt;other@example.test&gt;<br>\n"
+        "<b>참조:</b> 박예시 &lt;copy@example.test&gt;<br>\n"
+        "<b>제목:</b> 일정 점검</span></div>\n<p>인용 본문</p>"
+    )
+    assert [seg.kind for seg in segs] == (["new", "quote", "quote"] if prior_quote else ["new", "quote"])
+    quote = segs[-1]
+    assert missing_fields(quote.header) == []
+    assert quote.header.sender_name == "차견본 자료지원팀"
+    assert quote.header.sent_local == datetime(2027, 11, 8, 14, 27, 43)
+    assert [person.address for person in quote.header.to] == ["reader@example.test", "other@example.test"]
+    assert quote.text == "인용 본문"
+    assert segs[-2].text.strip() == ("앞 인용 본문" if prior_quote else "답장 본문")
+
+
+def test_complete_outlook_marker_leaves_preceding_sender_paragraph_in_body() -> None:
+    complete = "<br>".join([FROM, *REST])
+    segs = split(f"<p>보낸 사람: 별도 표시</p><div id=divRplyFwdMsg>{complete}</div><p>인용 본문</p>")
+    assert segs[0].text == "보낸 사람: 별도 표시"
+    assert segs[1].header.sender_address == "sender@x.example"
+
+
+def test_groupware_sender_line_supplies_sent_time() -> None:
+    segs = split(
+        "<p>답장입니다.</p><p><b>제목</b><b>:</b> RE: 정기 점검<br>"
+        '<b>발신</b><b>:</b> "문예시 기술팀" &lt;sender@example.test&gt; (2027-11-08 오전 9:35)<br>'
+        "<b>수신</b><b>:</b> 김견본 reader@example.test<br>"
+        "<b>참조</b><b>:</b> 이가상 copy1@example.test,박예시 copy2@example.test</p><p>예전 본문입니다.</p>"
+    )
+    assert [seg.kind for seg in segs] == ["new", "quote"]
+    quote = segs[1]
+    assert missing_fields(quote.header) == []
+    assert quote.header.sender_name == "문예시 기술팀"
+    assert quote.header.sender_address == "sender@example.test"
+    assert quote.header.sent_local == datetime(2027, 11, 8, 9, 35)
+    assert quote.header.subject == "RE: 정기 점검"
+    assert quote.text == "예전 본문입니다."
+
+
+def test_groupware_sender_name_supplies_us_style_time_and_offset() -> None:
+    segs = split(
+        "<p>답장입니다.</p><p><b>제목</b><b>:</b> 가상 안내<br>"
+        "<b>발신</b><b>:</b> 문예시 기술팀 (11/8/2027, 2:27:43 PM GMT+9)<br>"
+        "<b>수신</b><b>:</b> 김견본<br><b>참조</b><b>:</b> 이가상, 박예시</p><p>예전 본문입니다.</p>"
+    )
+    assert [seg.kind for seg in segs] == ["new", "quote"]
+    quote = segs[1]
+    assert missing_fields(quote.header) == []
+    assert quote.header.sender_name == "문예시 기술팀"
+    assert quote.header.sender_address is None
+    assert quote.header.sent_local == datetime(2027, 11, 8, 14, 27, 43)
+    assert quote.header.sent_offset == 540
+    assert quote.text == "예전 본문입니다."
+
+
+OUTLOOK_SPACER = (
+    "<div id=divRplyFwdMsg><p class=MsoNormal><span lang=EN-US>&nbsp;<o:p></o:p></span></p></div>"
+)
+
+
+def test_empty_outlook_marker_does_not_split_body() -> None:
+    segs = split(
+        "<p>일정 안내입니다.</p>"
+        f"{OUTLOOK_SPACER}"
+        "<p style='margin:0cm'><b><span lang=EN-US>7</span></b><b><span>월 정기 점검입니다.</span></b></p>"
+    )
+    assert [s.kind for s in segs] == ["new"]
+    assert segs[0].text == "일정 안내입니다.\n\n**7****월 정기 점검입니다.**"
+
+
+def test_empty_outlook_marker_does_not_split_previous_quote() -> None:
+    complete = "<br>".join([FROM, *REST])
+    segs = split(
+        f"<p>답장</p><div id=divRplyFwdMsg>{complete}</div><p>이전 본문</p>"
+        f"{OUTLOOK_SPACER}<p>이전 본문의 마지막 문단</p>"
+    )
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].text == "이전 본문\n\n이전 본문의 마지막 문단"
+
+
+def test_empty_outlook_marker_can_precede_separate_header_paragraphs() -> None:
+    rows = "".join(f"<p>{row}</p>" for row in [FROM, *REST])
+    segs = split(f"<p>답장</p>{OUTLOOK_SPACER}{rows}<p>원문 본문</p>")
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].header.sender_address == "sender@x.example"
+    assert segs[1].text == "원문 본문"
+
+
+@pytest.mark.parametrize("gap", ["", '<div align="center"><span><hr></span></div>'], ids=["empty", "rule"])
+def test_original_message_separator_does_not_create_empty_quote_before_outlook_header(gap: str) -> None:
+    complete = "<br>".join([FROM, *REST])
+    segs = split(
+        f"<p>새 본문</p><div id=divRplyFwdMsg>{complete}</div><p>앞 인용 본문</p>"
+        '<p class="MsoNormal"><span>------------ Original Message ------------</span></p>\n'
+        f'{gap}<div id="divRplyFwdMsg"><p>{complete}</p></div><p>뒤 인용 본문</p>'
+    )
+    assert [seg.kind for seg in segs] == ["new", "quote", "quote"]
+    assert [seg.text for seg in segs] == ["새 본문", "앞 인용 본문", "뒤 인용 본문"]
+    assert all(seg.header.sender_address == "sender@x.example" for seg in segs[1:])
+
+
 # Outlook이 HTML 원문을 일정 길이에서 끊어 저장해도 항목 이름과 값의 줄바꿈은 공백으로 읽어야 한다.
 WRAP_FIELDS = [
     ("보낸 사람", "김예시 제품R&amp;D담당 예시제품개발팀 &lt;example.kim@x.example&gt;"),
