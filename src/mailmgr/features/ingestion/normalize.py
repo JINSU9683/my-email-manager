@@ -74,7 +74,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 #     HTML 본문 원문 글자 안의 줄바꿈을 브라우저처럼 공백으로 봄(`&gt;` 앞 줄바꿈이 인용으로 잘리던 문제)
 # 14: 회사별 서명 앵커를 설정으로 이동
 # 15: 머리글이 뒤따르지 않는 빈 Outlook 회신 표시에서 인용을 자르지 않음
-NORMALIZER_VERSION = 15
+# 16: 그룹웨어 발신 줄의 주소 뒤 괄호 시각을 읽음
+NORMALIZER_VERSION = 16
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다

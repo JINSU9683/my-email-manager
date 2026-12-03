@@ -152,6 +152,9 @@ _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\]
 # 이름 뒤 공백은 parse_address가 strip으로 뗀다(`.*?\s*`는 공백이 긴 값에서 제곱 시간이 걸린다).
 _ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
 _BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
+_SENDER_DATE_RE = re.compile(
+    r"\(\s*+(\d{4}-\d{2}-\d{2}\s++(?:오전|오후)\s++(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?)\s*+\)"
+)
 
 # 시각: "10:58[:30]" 또는 "10시 58분[ 30초]"(2026-12-02 사용자 요청. 분이 없으면 시각으로 보지 않는다)
 _TIME = (
@@ -394,8 +397,9 @@ def parse_header(text: str) -> QuoteHeader:
             previous, value = fields[current], _header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
-    name, addr = parse_address(fields["from"]) if "from" in fields else (None, None)
-    sent, ambiguous = _lost_date(fields["sent"]) if "sent" in lost else (_sent(fields), False)
+    name, addr, sender_date = _parse_sender(fields.get("from", ""))
+    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (sender_date, None)
+    sent, ambiguous = _lost_date(fields["sent"]) if "sent" in lost else (sent, False)
     subject = fields.get("subject")
     if "subject" in lost and subject is not None and _has_lost_chars(subject):
         subject = None  # 깨진 제목은 원본 제목과 맞지 않아 원본 찾기를 막는다
@@ -408,12 +412,19 @@ def parse_header(text: str) -> QuoteHeader:
         to=_people(fields.get("to", ""), lost=("to" in lost)),
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
         sent_hour_ambiguous=ambiguous,
-        sent_offset=parse_datetime(fields["sent"])[1] if sent is not None else None,
+        sent_offset=offset if sent is not None else None,
     )
 
 
-def _sent(fields: dict[str, str]) -> datetime | None:
-    return parse_date(fields["sent"]) if "sent" in fields else None
+def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None]:
+    """그룹웨어 발신 줄에서 `<주소>` 바로 뒤의 괄호 시각을 함께 읽는다."""
+    sender, angle_end, suffix = value.rpartition(">")
+    if angle_end and (match := _SENDER_DATE_RE.fullmatch(suffix.strip())):
+        name, address = parse_address(sender + angle_end)
+        if address and (sent := parse_date(match[1])) is not None:
+            return name, address, sent
+    name, address = parse_address(value)
+    return name, address, None
 
 
 def _people(value: str, *, lost: bool) -> tuple[Person, ...]:

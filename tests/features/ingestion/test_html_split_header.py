@@ -70,6 +70,23 @@ def test_partial_marker_header_without_following_fields_is_unchanged() -> None:
     assert segs[1].text == "원문 본문"
 
 
+def test_groupware_sender_line_supplies_sent_time() -> None:
+    segs = split(
+        "<p>답장입니다.</p><p><b>제목</b><b>:</b> RE: 정기 점검<br>"
+        '<b>발신</b><b>:</b> "문예시 기술팀" &lt;sender@example.test&gt; (2027-11-08 오전 9:35)<br>'
+        "<b>수신</b><b>:</b> 김견본 reader@example.test<br>"
+        "<b>참조</b><b>:</b> 이가상 copy1@example.test,박예시 copy2@example.test</p><p>예전 본문입니다.</p>"
+    )
+    assert [seg.kind for seg in segs] == ["new", "quote"]
+    quote = segs[1]
+    assert missing_fields(quote.header) == []
+    assert quote.header.sender_name == "문예시 기술팀"
+    assert quote.header.sender_address == "sender@example.test"
+    assert quote.header.sent_local == datetime(2027, 11, 8, 9, 35)
+    assert quote.header.subject == "RE: 정기 점검"
+    assert quote.text == "예전 본문입니다."
+
+
 OUTLOOK_SPACER = (
     "<div id=divRplyFwdMsg><p class=MsoNormal><span lang=EN-US>&nbsp;<o:p></o:p></span></p></div>"
 )

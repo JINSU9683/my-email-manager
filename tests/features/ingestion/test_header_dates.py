@@ -102,6 +102,29 @@ def test_header_keeps_offset_and_us_order_restores() -> None:
     assert (segs[1].header.sent_local, segs[1].header.sent_offset) == (D, -300)
 
 
+def test_explicit_sent_date_precedes_sender_line_date() -> None:
+    header = parse_header(
+        "발신: 문예시 <sender@example.test> (2027-11-08 오전 9:35)\n"
+        "Sent: Monday, 8 November 2027 14:27:43 -0500\n수신: reader@example.test"
+    )
+    assert header.sender_name == "문예시"
+    assert header.sender_address == "sender@example.test"
+    assert (header.sent_local, header.sent_offset) == (D, -300)
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "문예시 (2027-11-08 오전 9:35) <sender@example.test>",
+        "문예시 <sender@example.test> (회의 2027-11-08 오전 9:35)",
+        "문예시 <sender@example.test> (2027-02-30 오전 9:35)",
+    ],
+)
+def test_sender_annotation_is_not_a_sent_date(sender: str) -> None:
+    header = parse_header(f"발신: {sender}\n수신: reader@example.test\n제목: 정기 점검")
+    assert header.sent_local is None
+
+
 def test_stated_offset_finds_original_in_utc(env: tuple) -> None:
     # 해외 협력사 머리처럼 시간대가 적혀 있으면 PC 시간대(여기서는 UTC)가 아니라 그 오프셋으로 맞춘다.
     store = env[0]
