@@ -77,7 +77,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 16: 그룹웨어 발신 줄의 주소 뒤 괄호 시각을 읽음
 # 17: Outlook 회신 표시 바로 앞에 분리된 보낸 사람 문단을 인용 머리글로 읽음
 # 18: 그룹웨어 발신 줄에서 주소 없는 이름과 미국식 날짜·시간대를 나누어 읽음
-NORMALIZER_VERSION = 18
+# 19: 글자 구분선과 수평선만 남은 빈 인용 조각을 제거
+NORMALIZER_VERSION = 19
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다

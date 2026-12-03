@@ -750,17 +750,22 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
     """본문이 빈 머리 있는 인용 + 바로 뒤 머리 없는 인용은 하나다(본문이 머리글보다 한 겹 깊은 `>`).
 
     따로 두면 복원 메일 본문이 비고 머리 없는 조각이 파싱 실패로 남는다(2026-11-26 파일럿 e2e).
-    본문도 머리도 없는 인용 조각은 버린다.
+    본문도 머리도 없는 인용 조각과 회신 구분선만 남은 조각은 버린다.
     """
     out: list[Segment] = []
     for seg in segments:
-        headed = bool(seg.header and seg.header.raw)
-        if seg.kind == "quote" and not headed and not seg.text.strip():
-            continue
+        raw_header = seg.header.raw if seg.header else ""
+        if seg.kind == "quote":
+            if not raw_header and not seg.text.strip():
+                continue
+            if _SEPARATOR_RE.fullmatch(raw_header) and all(
+                line.strip() in ("", "---") for line in seg.text.splitlines()
+            ):
+                continue
         prev = out[-1] if out else None
         if (
             seg.kind == "quote"
-            and not headed
+            and not raw_header
             and prev is not None
             and prev.kind == "quote"
             and prev.header is not None

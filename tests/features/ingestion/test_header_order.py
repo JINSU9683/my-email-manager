@@ -89,6 +89,21 @@ SEPARATORS = ["-----Original Message-----", "-----원본 메시지-----", "_" * 
 TWO_ORDERS = [("sent", "from", "to", "subject"), ("from", "sent", "to", "subject")]
 
 
+def test_trailing_original_message_separator_does_not_create_empty_quote() -> None:
+    segs = split_text("답장입니다.\n\n------------ Original Message ------------\n\n")
+    assert [seg.kind for seg in segs] == ["new"]
+    assert segs[0].text == "답장입니다."
+
+
+def test_original_message_separator_keeps_quote_with_body_and_missing_header() -> None:
+    separator = "------------ Original Message ------------"
+    segs = split_text(f"답장입니다.\n\n{separator}\n\n예전 본문입니다.")
+    assert [seg.kind for seg in segs] == ["new", "quote"]
+    assert segs[1].header is not None
+    assert segs[1].header.raw == separator
+    assert segs[1].text == "예전 본문입니다."
+
+
 @pytest.mark.parametrize("separator", SEPARATORS)
 @pytest.mark.parametrize("order", TWO_ORDERS, ids="-".join)
 @pytest.mark.parametrize("gap", ["\n", "\n\n", "\n\n\n"], ids=["no-blank", "blank", "two-blanks"])

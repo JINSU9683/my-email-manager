@@ -171,6 +171,19 @@ def test_empty_outlook_marker_can_precede_separate_header_paragraphs() -> None:
     assert segs[1].text == "원문 본문"
 
 
+@pytest.mark.parametrize("gap", ["", '<div align="center"><span><hr></span></div>'], ids=["empty", "rule"])
+def test_original_message_separator_does_not_create_empty_quote_before_outlook_header(gap: str) -> None:
+    complete = "<br>".join([FROM, *REST])
+    segs = split(
+        f"<p>새 본문</p><div id=divRplyFwdMsg>{complete}</div><p>앞 인용 본문</p>"
+        '<p class="MsoNormal"><span>------------ Original Message ------------</span></p>\n'
+        f'{gap}<div id="divRplyFwdMsg"><p>{complete}</p></div><p>뒤 인용 본문</p>'
+    )
+    assert [seg.kind for seg in segs] == ["new", "quote", "quote"]
+    assert [seg.text for seg in segs] == ["새 본문", "앞 인용 본문", "뒤 인용 본문"]
+    assert all(seg.header.sender_address == "sender@x.example" for seg in segs[1:])
+
+
 # Outlook이 HTML 원문을 일정 길이에서 끊어 저장해도 항목 이름과 값의 줄바꿈은 공백으로 읽어야 한다.
 WRAP_FIELDS = [
     ("보낸 사람", "김예시 제품R&amp;D담당 예시제품개발팀 &lt;example.kim@x.example&gt;"),
