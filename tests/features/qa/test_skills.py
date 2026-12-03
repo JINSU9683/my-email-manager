@@ -58,6 +58,8 @@ def test_package_reply_skill() -> None:
         "이대로 쓸까요",
     ):
         assert text in reply.body
+    assert "확인 요청을 보낸 담당자" not in reply.body
+    assert "(간결한 존댓말 / 공식 보고체)" not in reply.body
     assert [line for line in reply.body.splitlines() if "[확인 필요]" in line] == [
         line for line in reply.body.splitlines() if "`[확인 필요]`를 쓰지 않는다" in line
     ]
