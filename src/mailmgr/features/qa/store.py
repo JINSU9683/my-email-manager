@@ -531,6 +531,19 @@ def delete_conversation(conn: sqlite3.Connection, conversation_id: int) -> list[
     return ids
 
 
+def last_done_turn(
+    conn: sqlite3.Connection, conversation_id: int, *, before_seq: int
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT id,process,answer_md FROM qa_turn"
+        " WHERE conversation_id=? AND seq<? AND status='done' ORDER BY seq DESC LIMIT 1",
+        (conversation_id, before_seq),
+    ).fetchone()
+    if row is None:
+        return None
+    return dict(id=row["id"], process=json.loads(row["process"]), answer_md=row["answer_md"])
+
+
 def previous_turns(
     conn: sqlite3.Connection, conversation_id: int, *, before_seq: int
 ) -> list[dict[str, Any]]:

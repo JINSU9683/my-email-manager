@@ -133,7 +133,7 @@ status: planned
 3. 명령이 아니고 `mode_before`가 켜진 `interactive` 스킬 이름 → `classify(..., task=ActiveTask(skill.description, previous_answer))`. 결과가 `mail`이면 모드 없음(그 턴은 지금 규칙), 아니면 모드 = `mode_before`, 받는 종류는 분류 결과(`continue`·`assistant`·`general`).
 4. 그 밖 → 지금과 같다(`task=None`).
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_interactive_command_accepts_unsourced_and_strips_numbers`: `/reply …` 턴에서 근거 번호 `[1]`이 섞인 제출(장부에 1번 있음)과 번호 없는 제출 모두 근거 확인 없이 받는다. 답 글에 `[1]`이 없고, `citations` 없음, `steps`에 `accept_unsourced`(`kind: "interactive"`), `process["mode"] == "reply"`, 근거 확인(`qa_verify`)·답 점검(`qa_coverage`) 호출 0번.
   - `test_mode_continues_on_continue_general_and_failure` (parametrize `continue`·`general`·`assistant`·실패): `mode_before="reply"`, 질문 `"1 네, 2 공식 보고체"` → 받고 `process["mode"] == "reply"`.
   - `test_mail_question_ends_mode`: `mode_before="reply"`, 분류 `mail` → 근거 번호 없는 제출이 지금처럼 되돌려지고 `"mode"` 키 없음.
@@ -143,10 +143,10 @@ status: planned
   - `test_reply_body_survives_compaction`: 모드 턴들 뒤 자동 압축이 일어난 다음 턴의 메인 메시지에 `reply` 본문이 다시 들어 있다(기존 `reinject` 시험 방식).
   - `test_last_done_turn_skips_failed_and_stopped` (test_store): 순서 done(mode reply) → failed → stopped인 대화에서 `last_done_turn(..., before_seq=4)`가 첫 턴을 돌려준다.
   - `test_runner_passes_mode_from_last_done_turn` (test_runner): 첫 턴 `process.mode="reply"`·`answer_md` 저장 뒤 실패 턴, 그다음 턴 실행 시 `run`이 `mode_before="reply"`, `previous_answer`=첫 턴 `answer_md`를 받는다(이어 쓰는 문맥이 있을 때와 옛 형식 둘 다).
-- [ ] **Step 2:** 시험 실패 확인.
-- [ ] **Step 3:** 구현. `route_kind()`의 자리에 모드 판정 결과를 쓰는 `accept_kind() -> RouteKind | None`(모드면 `INTERACTIVE`/분류 결과, 아니면 분류 결과)을 두고, 글로 낸 답(규칙 3 완화)과 `submit_answer` 처리에서 모드면 `draft.units` 유무·`final`과 상관없이 받는다. 모드인 턴의 조립은 `compose_unsourced(..., strip_citations=True)`, `notices` 없음. 러너는 대화 문맥이 있든 없든 `last_done_turn`으로 `mode_before`·`previous_answer`(`answer_md` 앞 1,000자)를 읽어 `run`에 넘긴다. 모드 판정의 스킬은 `deps.skills`(켜진 것)에서 찾는다.
-- [ ] **Step 4:** 통과 확인, 전체 `uv run pytest`, `uv run pytest -m "slow and not timing"`.
-- [ ] **Step 5:** 커밋 `feat: 대화 단위 답장 모드`.
+- [x] **Step 2:** 시험 실패 확인.
+- [x] **Step 3:** 구현. `route_kind()`의 자리에 모드 판정 결과를 쓰는 `accept_kind() -> RouteKind | None`(모드면 `INTERACTIVE`/분류 결과, 아니면 분류 결과)을 두고, 글로 낸 답(규칙 3 완화)과 `submit_answer` 처리에서 모드면 `draft.units` 유무·`final`과 상관없이 받는다. 모드인 턴의 조립은 `compose_unsourced(..., strip_citations=True)`, `notices` 없음. 러너는 대화 문맥이 있든 없든 `last_done_turn`으로 `mode_before`·`previous_answer`(`answer_md` 앞 1,000자)를 읽어 `run`에 넘긴다. 모드 판정의 스킬은 `deps.skills`(켜진 것)에서 찾는다.
+- [x] **Step 4:** 통과 확인, 전체 `uv run pytest`, `uv run pytest -m "slow and not timing"`.
+- [x] **Step 5:** 커밋 `feat: 대화 단위 답장 모드`.
 
 ### Task 5: `reply` 스킬 파일
 

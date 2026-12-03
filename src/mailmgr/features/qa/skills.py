@@ -62,7 +62,13 @@ def parse_skill(text: str, folder: str) -> Skill:
         raise ValueError(f"invocation 값이 틀림: {invocation!r}")
     if mode is not None and (mode != "interactive" or invocation != "user"):
         raise ValueError(f"invocation {invocation!r}에 쓸 수 없는 mode: {mode!r}")
-    return Skill(name, description, match.group(2).strip(), invocation=invocation, mode=mode)
+    return Skill(
+        name,
+        description,
+        match.group(2).strip(),
+        invocation="user" if invocation == "user" else "auto",
+        mode="interactive" if mode is not None else None,
+    )
 
 
 def _read(folder: Traversable | Path, origin: Literal["package", "config"]) -> Skill | None:

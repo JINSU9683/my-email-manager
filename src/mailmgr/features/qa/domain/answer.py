@@ -449,11 +449,20 @@ def compose(
     )
 
 
-def compose_unsourced(markdown: str, *, not_found: Iterable[str] = (), notices: Iterable[str] = ()) -> Answer:
+def compose_unsourced(
+    markdown: str,
+    *,
+    not_found: Iterable[str] = (),
+    notices: Iterable[str] = (),
+    strip_citations: bool = False,
+) -> Answer:
     """메일 자료가 필요 없는 질문의 근거 없는 답(2026-12-02). 글을 그대로 쓰고 이미지 표시만 지운다.
 
     출처·메일·답 단위가 없으므로 화면은 답 전체를 확정 답으로 보인다.
     """
-    text = _IMAGE.sub("", markdown).strip()
+    text = _IMAGE.sub("", markdown)
+    if strip_citations:
+        # 근거 표시가 있던 줄의 줄바꿈은 유지한다.
+        text = _MARKERS.sub(lambda match: match[0][len(match[0].rstrip()) :], text)
     missing = tuple(not_found)
-    return Answer(text, (), (), "partial" if missing else "answered", 0, missing, tuple(notices))
+    return Answer(text.strip(), (), (), "partial" if missing else "answered", 0, missing, tuple(notices))
