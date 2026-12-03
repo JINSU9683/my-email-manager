@@ -104,15 +104,15 @@ status: planned
 - Produces: `classify(question, previous, *, llm, time_left, task: ActiveTask | None = None) -> Route`
 - Produces: `PREVIOUS_ANSWER_CHARS = 1000`
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_classify_without_task_input_unchanged`: `task=None`일 때 가짜 모델이 받은 메시지 목록이 지금과 같다(사람 메시지 하나, 같은 글).
   - `test_classify_with_task_adds_system_and_fields`: `task=ActiveTask("회신 인터뷰", "Q1 … " + "가"*2000)` → 메시지가 `[SystemMessage(qa_route.continue.md 본문), HumanMessage(...)]`, JSON에 `"active_task": "회신 인터뷰"`, `"previous_answer"` 길이 1,000.
   - `test_continue_only_with_task`: 모델 응답 `{"kind":"continue"}` → `task` 있으면 `CONTINUE`, 없으면 `MAIL`.
   - `test_failure_with_task_continues`: `task` 있을 때 실패·시간 초과·형식 오류 → `Route(CONTINUE, "failed", …)`. `task` 없으면 지금처럼 `MAIL`.
-- [ ] **Step 2:** 시험 실패 확인.
-- [ ] **Step 3:** 구현. `qa_route.continue.md` 내용(설계의 모드 절): 진행 중인 작업(`active_task`)과 앞 답(`previous_answer`)이 있다; 그 작업에 관한 답·확인·고치기 요청은 메일 내용을 가리키거나("3번은 김 책임이 말한 일정대로") 글 다듬기("더 공손하게")여도 `continue`; 작업과 상관없는 새 메일 질문만 `mail`; 출력 `{"kind":"continue"}` 형식. 기존 `qa_route.md`는 고치지 않는다.
-- [ ] **Step 4:** 통과 확인.
-- [ ] **Step 5:** 커밋 `feat: 질문 분류의 continue와 진행 중 작업 입력`.
+- [x] **Step 2:** 시험 실패 확인.
+- [x] **Step 3:** 구현. `qa_route.continue.md` 내용(설계의 모드 절): 진행 중인 작업(`active_task`)과 앞 답(`previous_answer`)이 있다; 그 작업에 관한 답·확인·고치기 요청은 메일 내용을 가리키거나("3번은 김 책임이 말한 일정대로") 글 다듬기("더 공손하게")여도 `continue`; 작업과 상관없는 새 메일 질문만 `mail`; 출력 `{"kind":"continue"}` 형식. 기존 `qa_route.md`는 고치지 않는다.
+- [x] **Step 4:** 통과 확인.
+- [x] **Step 5:** 커밋 `feat: 질문 분류의 continue와 진행 중 작업 입력`.
 
 ### Task 4: 답장 모드 (들어가기·잇기·끝내기·받는 답·기록)
 

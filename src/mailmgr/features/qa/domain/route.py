@@ -13,6 +13,8 @@ class RouteKind:
 
 
 MAIL = RouteKind("mail", unsourced_ok=False)
+CONTINUE = RouteKind("continue", unsourced_ok=True)
+INTERACTIVE = RouteKind("interactive", unsourced_ok=True)
 KINDS: dict[str, RouteKind] = {
     kind.name: kind
     for kind in (
@@ -23,6 +25,10 @@ KINDS: dict[str, RouteKind] = {
 }
 
 
-def kind_of(value: object) -> RouteKind:
+def kind_of(value: object, *, allow_continue: bool = False) -> RouteKind:
     """목록에 없거나 글자가 아닌 값은 메일 질문으로 본다(지금 동작과 같다)."""
-    return KINDS.get(value, MAIL) if isinstance(value, str) else MAIL
+    if not isinstance(value, str):
+        return MAIL
+    if allow_continue and value == CONTINUE.name:
+        return CONTINUE
+    return KINDS.get(value, MAIL)
