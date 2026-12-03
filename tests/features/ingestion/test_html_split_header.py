@@ -122,6 +122,22 @@ def test_groupware_sender_line_supplies_sent_time() -> None:
     assert quote.text == "예전 본문입니다."
 
 
+def test_groupware_sender_name_supplies_us_style_time_and_offset() -> None:
+    segs = split(
+        "<p>답장입니다.</p><p><b>제목</b><b>:</b> 가상 안내<br>"
+        "<b>발신</b><b>:</b> 문예시 기술팀 (11/8/2027, 2:27:43 PM GMT+9)<br>"
+        "<b>수신</b><b>:</b> 김견본<br><b>참조</b><b>:</b> 이가상, 박예시</p><p>예전 본문입니다.</p>"
+    )
+    assert [seg.kind for seg in segs] == ["new", "quote"]
+    quote = segs[1]
+    assert missing_fields(quote.header) == []
+    assert quote.header.sender_name == "문예시 기술팀"
+    assert quote.header.sender_address is None
+    assert quote.header.sent_local == datetime(2027, 11, 8, 14, 27, 43)
+    assert quote.header.sent_offset == 540
+    assert quote.text == "예전 본문입니다."
+
+
 OUTLOOK_SPACER = (
     "<div id=divRplyFwdMsg><p class=MsoNormal><span lang=EN-US>&nbsp;<o:p></o:p></span></p></div>"
 )

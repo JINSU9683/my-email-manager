@@ -102,10 +102,16 @@ def test_header_keeps_offset_and_us_order_restores() -> None:
     assert (segs[1].header.sent_local, segs[1].header.sent_offset) == (D, -300)
 
 
-def test_explicit_sent_date_precedes_sender_line_date() -> None:
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "문예시 <sender@example.test> (2027-11-08 오전 9:35)",
+        "문예시 <sender@example.test> (11/8/2027, 9:35 AM GMT+9)",
+    ],
+)
+def test_explicit_sent_date_precedes_sender_line_date(sender: str) -> None:
     header = parse_header(
-        "발신: 문예시 <sender@example.test> (2027-11-08 오전 9:35)\n"
-        "Sent: Monday, 8 November 2027 14:27:43 -0500\n수신: reader@example.test"
+        f"발신: {sender}\nSent: Monday, 8 November 2027 14:27:43 -0500\n수신: reader@example.test"
     )
     assert header.sender_name == "문예시"
     assert header.sender_address == "sender@example.test"
@@ -118,6 +124,8 @@ def test_explicit_sent_date_precedes_sender_line_date() -> None:
         "문예시 (2027-11-08 오전 9:35) <sender@example.test>",
         "문예시 <sender@example.test> (회의 2027-11-08 오전 9:35)",
         "문예시 <sender@example.test> (2027-02-30 오전 9:35)",
+        "문예시 (11/8/2027, 9:35 AM GMT+15)",
+        "문예시 (11/8/2027, 9:35 AM GMT+9 회의 시작)",
     ],
 )
 def test_sender_annotation_is_not_a_sent_date(sender: str) -> None:

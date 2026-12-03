@@ -152,8 +152,11 @@ _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\]
 # 이름 뒤 공백은 parse_address가 strip으로 뗀다(`.*?\s*`는 공백이 긴 값에서 제곱 시간이 걸린다).
 _ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
 _BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
+_SENDER_TIME = r"(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?"
 _SENDER_DATE_RE = re.compile(
-    r"\(\s*+(\d{4}-\d{2}-\d{2}\s++(?:오전|오후)\s++(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?)\s*+\)"
+    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}\s++(?:오전|오후)\s++{_SENDER_TIME}"
+    rf"|\d{{1,2}}/\d{{1,2}}/\d{{4}},?\s++{_SENDER_TIME}\s++(?:AM|PM))",
+    re.I,
 )
 
 # 시각: "10:58[:30]" 또는 "10시 58분[ 30초]"(2026-12-02 사용자 요청. 분이 없으면 시각으로 보지 않는다)
@@ -397,8 +400,8 @@ def parse_header(text: str) -> QuoteHeader:
             previous, value = fields[current], _header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
-    name, addr, sender_date = _parse_sender(fields.get("from", ""))
-    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (sender_date, None)
+    name, addr, sender_date, sender_offset = _parse_sender(fields.get("from", ""))
+    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (sender_date, sender_offset)
     sent, ambiguous = _lost_date(fields["sent"]) if "sent" in lost else (sent, False)
     subject = fields.get("subject")
     if "subject" in lost and subject is not None and _has_lost_chars(subject):
@@ -416,15 +419,18 @@ def parse_header(text: str) -> QuoteHeader:
     )
 
 
-def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None]:
-    """그룹웨어 발신 줄에서 `<주소>` 바로 뒤의 괄호 시각을 함께 읽는다."""
-    sender, angle_end, suffix = value.rpartition(">")
-    if angle_end and (match := _SENDER_DATE_RE.fullmatch(suffix.strip())):
-        name, address = parse_address(sender + angle_end)
-        if address and (sent := parse_date(match[1])) is not None:
-            return name, address, sent
+def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None, int | None]:
+    """그룹웨어 발신 줄 끝의 괄호에서 시각과 시간대를 읽는다."""
+    sender, _, suffix = value.rpartition("(")
+    if sender and suffix.endswith(")"):
+        stamp = suffix[:-1].strip()
+        if match := _SENDER_DATE_RE.match(stamp):
+            offset, end = _offset_after(stamp, match.end())
+            name, address = parse_address(sender)
+            if end == len(stamp) and (name or address) and (sent := parse_date(match[0])) is not None:
+                return name, address, sent, offset
     name, address = parse_address(value)
-    return name, address, None
+    return name, address, None, None
 
 
 def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
