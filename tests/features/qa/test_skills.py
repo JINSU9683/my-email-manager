@@ -50,7 +50,13 @@ def test_package_reply_skill() -> None:
     reply = next(s for s in load_skills() if s.name == "reply")
     assert (reply.invocation, reply.mode) == ("user", "interactive")
     assert len(reply.body) <= 2800
-    for text in ("thread_status", 'list_mails(sender="me"', "recipient=", "➡️", "이대로 쓸까요"):
+    for text in (
+        "thread_status",
+        'list_mails(sender="me", to=',
+        'sh(command="cat mails/',
+        "➡️",
+        "이대로 쓸까요",
+    ):
         assert text in reply.body
     assert [line for line in reply.body.splitlines() if "[확인 필요]" in line] == [
         line for line in reply.body.splitlines() if "`[확인 필요]`를 쓰지 않는다" in line
