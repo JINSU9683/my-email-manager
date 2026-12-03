@@ -290,3 +290,13 @@ def test_catalog_chars_match_native_and_enabled_flags() -> None:
     assert main["list_mails"]["parameters"] == spec.parameters
     assert not main["plan"]["enabled"] and main["submit_answer"]["enabled"]
     assert agents[0]["skills"][0]["enabled"] is False
+
+
+def test_save_keeps_names_the_screen_cannot_see(qa_store) -> None:
+    """화면은 지금 있는 도구·스킬만 보내므로, 코드·폴더에서 잠시 빠진 이름은 저장할 때 남긴다."""
+    from mailmgr.features.qa.settings import save_agent_tools
+
+    save_agent_tools(qa_store.config, "qa_main", ["gone_tool", "plan"], ["old_skill", "period_digest"])
+    save_agent_tools(qa_store.config, "qa_main", ["sh"], [], known_skills={"period_digest"})
+    raw = qa_store.config.get("qa", {})["agents"]["qa_main"]
+    assert raw == {"disabled_tools": ["sh", "gone_tool"], "disabled_skills": ["old_skill"]}

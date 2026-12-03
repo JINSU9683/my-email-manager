@@ -360,8 +360,10 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
 
     @router.put("/tools/{stage}")
     def save_tools(stage: str, value: AgentToolsIn) -> dict[str, Any]:
+        config = get_store().config
+        known = {skill.name for skill in load_skills(config)}
         try:
-            save_agent_tools(get_store().config, stage, value.disabled_tools, value.disabled_skills)
+            save_agent_tools(config, stage, value.disabled_tools, value.disabled_skills, known_skills=known)
         except KeyError as exc:
             raise HTTPException(404, "없는 에이전트입니다") from exc
         except ValueError as exc:

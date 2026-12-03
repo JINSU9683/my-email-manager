@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -159,19 +159,33 @@ def load_tool_choice(config: ConfigStore) -> ToolChoice:
 
 
 def save_agent_tools(
-    config: ConfigStore, stage: str, disabled_tools: Sequence[str], disabled_skills: Sequence[str]
+    config: ConfigStore,
+    stage: str,
+    disabled_tools: Sequence[str],
+    disabled_skills: Sequence[str],
+    *,
+    known_skills: Collection[str] | None = None,
 ) -> None:
-    """에이전트 하나의 꺼진 이름을 바꾼다. 모르는 단계는 KeyError, 필수 도구는 ValueError."""
+    """에이전트 하나의 꺼진 이름을 바꾼다. 모르는 단계는 KeyError, 필수 도구는 ValueError.
+
+    이 에이전트 목록에 없는 도구 이름과 `known_skills`에 없는 스킬 이름은 이전 저장값을 남긴다.
+    화면은 지금 있는 것만 보내므로, 코드·설정 폴더에서 잠시 빠졌다 돌아온 것이 다시 켜지지 않게 한다.
+    """
     entry = agent(stage)
     if blocked := sorted(entry.required & set(disabled_tools)):
         raise ValueError(f"필수 도구는 끌 수 없습니다: {', '.join(blocked)}")
-    value = AgentToolsDocument(
-        disabled_tools=list(dict.fromkeys(disabled_tools)),
-        disabled_skills=list(dict.fromkeys(disabled_skills)) if entry.skills else [],
-    )
 
     def update(doc: dict[str, Any]) -> None:
         qa = doc.setdefault("qa", {})
+        previous = QaDocument.model_validate(qa).agents.get(stage, AgentToolsDocument())
+        tools = [*disabled_tools, *(n for n in previous.disabled_tools if n not in entry.names)]
+        skills = [*disabled_skills]
+        if known_skills is not None:
+            skills += [n for n in previous.disabled_skills if n not in known_skills]
+        value = AgentToolsDocument(
+            disabled_tools=list(dict.fromkeys(tools)),
+            disabled_skills=list(dict.fromkeys(skills)) if entry.skills else [],
+        )
         qa.setdefault("agents", {})[stage] = value.model_dump()
         QaDocument.model_validate(qa)
 
