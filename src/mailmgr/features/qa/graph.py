@@ -55,6 +55,7 @@ from mailmgr.features.qa.domain.answer import (
     kept_markdown,
     parse_draft,
 )
+from mailmgr.features.qa.domain.commands import NO_TARGET, parse_command, unknown_command_text
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
@@ -73,11 +74,19 @@ from mailmgr.features.qa.ports import (
 )
 from mailmgr.features.qa.route import Route, classify, previous_question
 from mailmgr.features.qa.settings import EvidenceMode
-from mailmgr.features.qa.skills import SKILL_BANNER, SKILL_MESSAGE_KEY, model_skills, skill_catalog
+from mailmgr.features.qa.skills import (
+    SKILL_BANNER,
+    SKILL_MESSAGE_KEY,
+    Skill,
+    model_skills,
+    skill_catalog,
+    skill_result,
+)
 from mailmgr.features.qa.tools import (
     MAIN_TOOLS,
     SUBAGENT_TOOLS,
     SUBMIT,
+    TOOL_RESULT_CHARS,
     Executor,
     batch_call_id,
     bounded,
@@ -497,6 +506,7 @@ def build_graph(
     compaction_source: Callable[[], list[BaseMessage]] | None = None,
     on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
     native_compact: NativeStyle | None = None,
+    invoked_skill: Skill | None = None,
 ) -> Any:
     style = native_compact or default_native_style()
     for previous in history:
@@ -726,8 +736,22 @@ def build_graph(
             (date for m in reversed(messages) if (date := prompt_date(m))), None
         )
         context = (f"오늘: {today}\n" if today != previous_date else "") + f"새 질문: {question}"
-        if messages or not history:
+
+        def append_question() -> None:
+            if invoked_skill is not None:
+                name = invoked_skill.name
+                append(
+                    messages,
+                    HumanMessage(skill_result(invoked_skill, TOOL_RESULT_CHARS)),
+                    skill=(name, hashlib.sha256(invoked_skill.body.encode()).hexdigest()),
+                )
+                executor.steps.append(dict(tool="invoke_skill", name=name, status="ok"))
+                if invoked_skill.invocation == "auto":
+                    executor.mark_read_skill(name)
             append(messages, HumanMessage(context))
+
+        if messages or not history:
+            append_question()
             return {"messages": messages}
         previous_turns: list[Turn] = []
         refs: set[int] = set()
@@ -760,7 +784,7 @@ def build_graph(
             append(messages, HumanMessage("이전 대화(도구 기록 없음)\n" + previous), sorted(refs))
             if blocked:
                 messages[-1] = HumanMessage(REDACTED)
-        append(messages, HumanMessage(context))
+        append_question()
         return {"messages": messages}
 
     def response(state: _State, *, final: bool) -> dict[str, Any]:
@@ -1460,6 +1484,17 @@ def run(
     on_compaction: Callable[[Compaction, list[BaseMessage]], None] = lambda *_: None,
     native_compact: NativeStyle | None = None,
 ) -> RunResult:
+    invoked_skill = None
+    if command := parse_command(question):
+        invoked_skill = next((skill for skill in deps.skills if skill.name == command.name), None)
+        if invoked_skill is None:
+            check_cancel()
+            ledger = Ledger.load(ledger_state or {}, start_number=start_number)
+            ledger.turn_id = turn_id
+            observe_ledger(ledger)
+            process = dict(steps=[dict(tool="invoke_skill", name=command.name, status="unknown")])
+            return RunResult(compose_unsourced(unknown_command_text(command.name)), ledger, process, 0, 0, 0)
+        question = command.rest or NO_TARGET
     if not question.strip() or len(question) > 2000:
         raise ValueError("invalid_question")
     budget = budget or Budget()
@@ -1493,6 +1528,7 @@ def run(
         compaction_source=compaction_source,
         on_compaction=on_compaction,
         native_compact=native_compact,
+        invoked_skill=invoked_skill,
     )
     initial: _State = dict(
         messages=[],

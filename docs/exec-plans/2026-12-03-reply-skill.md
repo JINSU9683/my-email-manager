@@ -79,16 +79,16 @@ status: planned
 - Produces: `Executor.mark_read_skill(name: str) -> None` (같은 턴의 `read_skill` 재호출이 "이미 읽은 스킬"을 받게)
 - Produces: 실행 과정 `steps`의 `{"tool": "invoke_skill", "name": str, "status": "ok" | "unknown"}`
 
-- [ ] **Step 1: 실패하는 시험**
+- [x] **Step 1: 실패하는 시험**
   - `test_parse_command` (parametrize): `"/reply 리플 검토"` → `Command("reply", "리플 검토")`, `"/reply"` → `Command("reply", "")`, `"/reply\n둘째 줄"` → rest `"둘째 줄"`, `"/2025 실적"`·`"/ 공백"`·`"/Reply"`·`"질문 /reply"` → `None`.
   - `test_invoked_skill_body_precedes_question` (test_graph): 켜진 `user` 스킬 `reply`로 `run("/reply 리플 검토", …)` → 첫 `qa_main` 메시지 중 `SKILL_BANNER`로 시작하고 본문을 담은 사람 메시지가 `새 질문: 리플 검토` 메시지 앞에 있고, 그 메시지 `response_metadata`에 `SKILL_KEY`가 있다. `steps`에 `invoke_skill`(`ok`).
   - `test_empty_rest_uses_no_target`: `run("/reply", …)` → `새 질문: (대상을 지정하지 않음)`.
   - `test_unknown_or_disabled_command_answers_without_model` (parametrize: 없는 이름, 꺼진 스킬, 내장 명령 `/new`): 가짜 모델 호출 0번, `answer.markdown == "사용할 수 없는 명령입니다: /이름"`, `outcome == "answered"`, `main_calls == 0`, `steps`에 `invoke_skill`(`unknown`).
   - `test_auto_skill_invocation_keeps_evidence_rules`: `/period_digest 이번 주` → 본문이 들어가고, 모델이 같은 턴에 `read_skill("period_digest")`를 부르면 "이미 읽은 스킬입니다"를 받고, 근거 번호 없는 제출은 지금처럼 되돌려진다.
-- [ ] **Step 2:** 시험 실패 확인.
-- [ ] **Step 3:** 구현. `run()`에서 `parse_command`로 읽고 이름이 `deps.skills`(켜진 스킬)에 없으면 그래프를 만들지 않고 `compose_unsourced(unknown_command_text(name))`로 `RunResult`를 돌려준다(장부는 이어받은 그대로). 있으면 `question`을 `rest or NO_TARGET`으로 바꿔 `build_graph`에 넘기고, `prepare`가 질문 메시지 앞에 `skill_result(skill, TOOL_RESULT_CHARS)` 사람 메시지를 `append(..., skill=(name, sha256))`로 넣는다(이어 묻기 문맥·`reinject`·`dialogue.skill_names`가 기존 경로로 따라온다). `auto` 스킬이면 `executor.mark_read_skill(name)`. `invalid_question` 검사는 바꾼 질문에 한다.
-- [ ] **Step 4:** 통과 확인, 전체 `uv run pytest`.
-- [ ] **Step 5:** 커밋 `feat: / 스킬 명령으로 스킬 본문 넣기`.
+- [x] **Step 2:** 시험 실패 확인.
+- [x] **Step 3:** 구현. `run()`에서 `parse_command`로 읽고 이름이 `deps.skills`(켜진 스킬)에 없으면 그래프를 만들지 않고 `compose_unsourced(unknown_command_text(name))`로 `RunResult`를 돌려준다(장부는 이어받은 그대로). 있으면 `question`을 `rest or NO_TARGET`으로 바꿔 `build_graph`에 넘기고, `prepare`가 질문 메시지 앞에 `skill_result(skill, TOOL_RESULT_CHARS)` 사람 메시지를 `append(..., skill=(name, sha256))`로 넣는다(이어 묻기 문맥·`reinject`·`dialogue.skill_names`가 기존 경로로 따라온다). `auto` 스킬이면 `executor.mark_read_skill(name)`. `invalid_question` 검사는 바꾼 질문에 한다.
+- [x] **Step 4:** 통과 확인, 전체 `uv run pytest`.
+- [x] **Step 5:** 커밋 `feat: / 스킬 명령으로 스킬 본문 넣기`.
 
 ### Task 3: 질문 분류 `continue`와 모드 절
 

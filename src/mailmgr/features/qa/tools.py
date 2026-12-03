@@ -964,12 +964,15 @@ class Executor:
     def _read_skill(self, name: str) -> str:
         """스킬 본문은 지침이라 근거 장부에 넣지 않는다. 같은 턴 두 번째부터는 본문을 다시 주지 않는다."""
         repeated = name in self._read_skills
-        self._read_skills.add(name)
+        self.mark_read_skill(name)
         self.steps.append(dict(tool="read_skill", conditions={"name": name}, repeated=repeated, seconds=0))
         if repeated:
             return f"{SKILL_BANNER}\n이미 읽은 스킬입니다. 앞에서 받은 절차를 따르세요."
         skill = next(s for s in self.deps.skills if s.name == name)
         return skill_result(skill, TOOL_RESULT_CHARS)
+
+    def mark_read_skill(self, name: str) -> None:
+        self._read_skills.add(name)
 
     def keep_read_skills(self, names: Iterable[str]) -> None:
         self._read_skills.intersection_update(names)

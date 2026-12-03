@@ -13,7 +13,8 @@ from mailmgr.features.qa.compact import trim_messages
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.graph import run
 from mailmgr.features.qa.ports import Identity, MailText, SearchOutcome
-from mailmgr.features.qa.skills import Skill
+from mailmgr.features.qa.skills import SKILL_BANNER, Skill
+from mailmgr.features.qa.transcript import SKILL_KEY
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .fakes import (
@@ -29,6 +30,57 @@ from .fakes import (
     tool,
     without_route,
 )
+
+REPLY = Skill("reply", "회신 인터뷰", "받는 사람과 어투를 묻는다.", invocation="user")
+
+
+def test_invoked_skill_body_precedes_question():
+    deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=(REPLY,))
+    recorded = []
+    result = run("/reply 리플 검토", deps=deps, on_messages=lambda messages, _: recorded.extend(messages))
+    messages = without_route(deps.llm.calls)[0][1]
+    skill_index = next(i for i, m in enumerate(messages) if m.text.startswith(SKILL_BANNER))
+    assert isinstance(messages[skill_index], HumanMessage)
+    assert REPLY.body in messages[skill_index].text
+    assert recorded[skill_index - 1].response_metadata[SKILL_KEY][0] == "reply"
+    assert "새 질문: 리플 검토" in messages[skill_index + 1].text
+    assert {"tool": "invoke_skill", "name": "reply", "status": "ok"} in result.process["steps"]
+
+
+def test_empty_rest_uses_no_target():
+    deps = replace(setup(tool("submit_answer", answer="", not_found=[])), skills=(REPLY,))
+    run("/reply", deps=deps)
+    assert "새 질문: (대상을 지정하지 않음)" in without_route(deps.llm.calls)[0][1][-1].text
+
+
+@pytest.mark.parametrize("name", ["missing", "reply", "new"])
+def test_unknown_or_disabled_command_answers_without_model(name):
+    deps = setup()
+    result = run(f"/{name}", deps=deps)
+    assert deps.llm.calls == []
+    assert result.answer.answer_md == f"사용할 수 없는 명령입니다: /{name}"
+    assert result.answer.outcome == "answered" and result.main_calls == 0
+    assert {"tool": "invoke_skill", "name": name, "status": "unknown"} in result.process["steps"]
+
+
+def test_auto_skill_invocation_keeps_evidence_rules():
+    digest = Skill("period_digest", "기간 정리", "기간 내 메일을 조사한다.")
+    deps = replace(
+        setup(
+            tool("read_skill", name=digest.name),
+            tool("submit_answer", answer="이번 주에는 납품했습니다.", not_found=[]),
+            tool("submit_answer", answer="", not_found=["납품"]),
+            {"quotes": []},
+            tool("submit_answer", answer="", not_found=["납품"]),
+        ),
+        skills=(digest,),
+    )
+    result = run("/period_digest 이번 주", deps=deps)
+    calls = without_route(deps.llm.calls)
+    assert any(digest.body in m.text for m in calls[0][1])
+    assert "이미 읽은 스킬입니다" in calls[1][1][-1].text
+    assert "아래 문장 끝에 근거 번호가 없어" in calls[2][1][-1].text
+    assert result.answer.outcome == "unknown"
 
 
 def test_main_input_unchanged_by_user_skill():
