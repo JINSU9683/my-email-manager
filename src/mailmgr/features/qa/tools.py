@@ -606,7 +606,7 @@ class Executor:
         self.notices: list[str] = []
         self.steps: list[dict[str, object]] = []
         # 스킬이 있으면 read_skill을 submit_answer 바로 앞에 둔다(2026-11-29, 순서는 agents.MAIN).
-        self.specs = main_specs(evidence_mode, deps.skills)
+        self.specs = main_specs(evidence_mode, deps.skills, deps.tools.off(MAIN.stage))
         self._read_skills: set[str] = set()
         self.search_summary: str | None = None
         # 메인 그래프가 턴마다 새 실행기를 만든다.

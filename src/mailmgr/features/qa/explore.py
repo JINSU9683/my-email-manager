@@ -727,7 +727,7 @@ def explore(
 
     def next_turn(state: _State) -> tuple[tuple[ToolSpec, ...], bool]:
         last = not state["retry"] and state["calls"] >= EXPLORE_STEPS
-        return ((REPORT,) if last or state["retry"] else EXPLORE_TOOLS), last
+        return ((REPORT,) if last or state["retry"] else explore_specs(deps.tools.off(EXPLORE.stage))), last
 
     def prepare(state: _State) -> dict[str, bool]:
         messages = state["messages"]

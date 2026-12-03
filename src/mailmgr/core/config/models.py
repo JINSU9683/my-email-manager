@@ -111,7 +111,7 @@ class ProfileDocument(ConfigModel):
 
 
 class AgentToolsDocument(ConfigModel):
-    """에이전트 하나의 꺼진 도구·스킬 이름(에이전트 도구·스킬 설정, 2026-12-03). 새 도구는 켜진 채로 들어간다."""
+    """에이전트 하나의 꺼진 도구·스킬 이름(2026-12-03). 새 도구는 켜진 채로 들어간다."""
 
     disabled_tools: list[str] = Field(default_factory=list)
     disabled_skills: list[str] = Field(default_factory=list)

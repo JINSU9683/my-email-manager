@@ -111,9 +111,11 @@ def reinject(skills: Sequence[Skill], names: Sequence[str], *, ratio: float) -> 
     messages: list[BaseMessage] = []
     for name in dict.fromkeys(reversed(names)):
         skill = by_name.get(name)
-        tokens = round(len(skill.body) * ratio) if skill is not None else 0
+        if skill is None:
+            continue  # 지금 없는(꺼진·지운) 스킬은 다시 읽을 수도 없다(2026-12-03)
+        tokens = round(len(skill.body) * ratio)
         content = f"스킬 {name}: 본문이 필요하면 read_skill로 다시 읽으세요."
-        if skill is not None and tokens <= min(5000, remaining):
+        if tokens <= min(5000, remaining):
             content = f"{SKILL_BANNER}\n스킬 {name}\n{skill.body}"
             remaining -= tokens
         messages.append(HumanMessage(content, response_metadata={SKILL_MESSAGE_KEY: name}))

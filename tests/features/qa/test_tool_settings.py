@@ -114,3 +114,127 @@ def test_load_limits_ignores_agents(qa_store) -> None:
     save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
     assert "agents" not in {f.name for f in fields(Limits)}
     load_limits(qa_store.config)
+
+
+def _main_names(deps) -> list[str]:
+    return [spec.name for spec in deps.llm.calls[0][2]]
+
+
+def _choice(**off: set[str]):
+    from mailmgr.features.qa.settings import ToolChoice
+
+    skills = off.pop("skills", set())
+    return ToolChoice({stage: frozenset(names) for stage, names in off.items()}, frozenset(skills))
+
+
+def _submit():
+    from .fakes import tool
+
+    return tool("submit_answer", answer="", not_found=[])
+
+
+def test_main_drops_disabled_tool() -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.graph import run
+
+    from .fakes import setup
+
+    deps = replace(setup(_submit()), tools=_choice(qa_main={"list_unreplied", "sh"}))
+    run("When?", deps=deps, budget=Budget(max_calls=1))
+    assert _main_names(deps) == [n for n in MAIN_ORDER if n not in {"list_unreplied", "sh"}]
+
+
+def test_explore_keeps_tool_disabled_only_in_main() -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa import explore as explore_agent
+    from mailmgr.features.qa.domain.ledger import Ledger
+    from mailmgr.features.qa.domain.limits import Budget
+
+    from .fakes import setup, tool
+
+    def explore(choice):
+        deps = replace(setup(tool("report", quotes=[], note="")), tools=choice)
+        explore_agent.explore(
+            "납품일", deps=deps, ledger=Ledger(), budget=Budget(), check_cancel=lambda: None
+        )
+        return [spec.name for spec in deps.llm.calls[0][2]]
+
+    assert explore(_choice(qa_main={"sh"})) == ["sh", "ask_image", "find_attachment", "report"]
+    assert explore(_choice(qa_explore={"sh", "report"})) == ["ask_image", "find_attachment", "report"]
+
+
+def test_required_never_dropped() -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.graph import run
+
+    from .fakes import setup
+
+    deps = replace(setup(_submit()), tools=_choice(qa_main={"submit_answer"}))
+    run("When?", deps=deps, budget=Budget(max_calls=1))
+    assert "submit_answer" in _main_names(deps)
+
+
+def test_direct_mode_drops_search_variant() -> None:
+    from mailmgr.features.qa.tools import main_specs
+
+    names = [s.name for s in main_specs("direct", (), frozenset({"semantic_search"}))]
+    assert "semantic_search" not in names and "recall" in names
+
+
+def test_disabled_tool_call_is_rejected_and_turn_continues() -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.graph import run
+
+    from .fakes import setup, tool
+
+    deps = replace(setup(tool("list_unreplied"), _submit()), tools=_choice(qa_main={"list_unreplied"}))
+    result = run("When?", deps=deps, budget=Budget(max_calls=3))
+    assert len(deps.llm.calls) >= 2
+    assert result.answer is not None
+    assert all(step.get("tool") != "list_unreplied" or step.get("error") for step in result.process["steps"])
+
+
+def test_all_skills_off_removes_read_skill_and_catalog() -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.graph import run
+
+    from .fakes import setup
+
+    deps = replace(setup(_submit()), skills=())
+    run("When?", deps=deps, budget=Budget(max_calls=1))
+    assert "read_skill" not in _main_names(deps)
+    assert "스킬 목록" not in deps.llm.calls[0][1][0].content
+
+
+def test_reinject_skips_disabled_skill() -> None:
+    """이전 턴에 읽은 스킬을 껐으면 압축 뒤 본문도, read_skill로 다시 읽으라는 안내도 넣지 않는다."""
+    from mailmgr.features.qa.skills import reinject
+
+    assert reinject((), ("period_digest",), ratio=0.5) == []
+    assert [m.content.splitlines()[1] for m in reinject((SKILL,), ("period_digest",), ratio=0.5)] == [
+        "스킬 period_digest"
+    ]
+
+
+def test_process_records_disabled_only_when_set() -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.domain.limits import Budget
+    from mailmgr.features.qa.graph import run
+
+    from .fakes import setup
+
+    plain = run("When?", deps=setup(_submit()), budget=Budget(max_calls=1))
+    assert "disabled" not in plain.process
+    deps = replace(setup(_submit()), tools=_choice(qa_main={"sh", "plan"}, skills={"period_digest"}))
+    result = run("When?", deps=deps, budget=Budget(max_calls=1))
+    assert result.process["disabled"] == {"qa_main": ["plan", "sh"], "skills": ["period_digest"]}
