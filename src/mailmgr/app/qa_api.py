@@ -326,7 +326,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
     def limits(value: QaDocument) -> dict[str, Any]:
         save_limits(
             get_store().config,
-            Limits(**value.model_dump()),
+            Limits(**value.model_dump(exclude={"agents"})),
             preserve_mode="evidence_mode" not in value.model_fields_set,
             preserve_parallel="parallel_subagents" not in value.model_fields_set,
             preserve_auto_compact="auto_compact" not in value.model_fields_set,

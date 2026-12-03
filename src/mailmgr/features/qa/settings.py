@@ -1,14 +1,17 @@
 """질문 실행 한도. 설정 파일을 매 실행마다 읽는다."""
 
-from collections.abc import Iterator
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from mailmgr.core.config import ConfigStore
-from mailmgr.core.config.models import QaDocument
+from mailmgr.core.config.models import AgentToolsDocument, QaDocument
 from mailmgr.core.llm.config import Endpoint, StageConfig, is_qa_gpu_endpoint, load_endpoint, load_stage
+from mailmgr.features.qa.agents import MAIN, agent
 
 EvidenceMode = Literal["grader", "direct"]
 ParallelMode = Literal["auto", "off"]
@@ -88,7 +91,7 @@ def use_remote_routes(routes: QaRoutes | None) -> Iterator[None]:
 
 def load_limits(config: ConfigStore) -> Limits:
     value = QaDocument.model_validate(config.get("qa", {}))
-    return Limits(**value.model_dump())
+    return Limits(**value.model_dump(exclude={"agents"}))
 
 
 def save_limits(
@@ -104,7 +107,10 @@ def save_limits(
     value = QaDocument.model_validate(asdict(limits))
 
     def update(doc: dict[str, Any]) -> None:
-        data = value.model_dump()
+        data = value.model_dump(exclude={"agents"})
+        # 도구·스킬 설정은 실행 한도와 따로 저장한다(save_agent_tools).
+        if "agents" in doc.get("qa", {}):
+            data["agents"] = doc["qa"]["agents"]
         if any(
             (
                 preserve_mode,
@@ -126,5 +132,47 @@ def save_limits(
             if preserve_max_concurrent:
                 data["max_concurrent"] = previous.max_concurrent
         doc["qa"] = data
+
+    config.update_yaml("settings.yaml", update)
+
+
+@dataclass(frozen=True)
+class ToolChoice:
+    """에이전트별 꺼진 도구와 메인의 꺼진 스킬. 코드에 없는 이름도 그대로 담는다(실행에서 무시)."""
+
+    tools_off: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    skills_off: frozenset[str] = frozenset()
+
+    @classmethod
+    def empty(cls) -> ToolChoice:
+        return cls()
+
+    def off(self, stage: str) -> frozenset[str]:
+        return self.tools_off.get(stage, frozenset())
+
+
+def load_tool_choice(config: ConfigStore) -> ToolChoice:
+    agents = QaDocument.model_validate(config.get("qa", {})).agents
+    tools = {stage: frozenset(doc.disabled_tools) for stage, doc in agents.items() if doc.disabled_tools}
+    main = agents.get(MAIN.stage)
+    return ToolChoice(tools, frozenset(main.disabled_skills) if main else frozenset())
+
+
+def save_agent_tools(
+    config: ConfigStore, stage: str, disabled_tools: Sequence[str], disabled_skills: Sequence[str]
+) -> None:
+    """에이전트 하나의 꺼진 이름을 바꾼다. 모르는 단계는 KeyError, 필수 도구는 ValueError."""
+    entry = agent(stage)
+    if blocked := sorted(entry.required & set(disabled_tools)):
+        raise ValueError(f"필수 도구는 끌 수 없습니다: {', '.join(blocked)}")
+    value = AgentToolsDocument(
+        disabled_tools=list(dict.fromkeys(disabled_tools)),
+        disabled_skills=list(dict.fromkeys(disabled_skills)) if entry.skills else [],
+    )
+
+    def update(doc: dict[str, Any]) -> None:
+        qa = doc.setdefault("qa", {})
+        qa.setdefault("agents", {})[stage] = value.model_dump()
+        QaDocument.model_validate(qa)
 
     config.update_yaml("settings.yaml", update)

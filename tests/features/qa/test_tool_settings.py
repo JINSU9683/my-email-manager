@@ -48,3 +48,69 @@ def test_agent_entries() -> None:
     assert SEMANTIC_SEARCH.tools == ()
     assert agent("qa_explore") is EXPLORE
     assert {t.group for t in MAIN.tools} == {"builtin"}
+
+
+def test_tool_choice_round_trip(qa_store) -> None:
+    from mailmgr.features.qa.settings import ToolChoice, load_tool_choice, save_agent_tools
+
+    assert load_tool_choice(qa_store.config) == ToolChoice.empty()
+    save_agent_tools(qa_store.config, "qa_main", ["list_unreplied", "plan", "plan"], ["period_digest"])
+    save_agent_tools(qa_store.config, "qa_explore", ["sh"], [])
+    choice = load_tool_choice(qa_store.config)
+    assert choice.tools_off == {
+        "qa_main": frozenset({"list_unreplied", "plan"}),
+        "qa_explore": frozenset({"sh"}),
+    }
+    assert choice.skills_off == frozenset({"period_digest"})
+    raw = qa_store.config.get("qa", {})["agents"]["qa_main"]
+    assert raw == {"disabled_tools": ["list_unreplied", "plan"], "disabled_skills": ["period_digest"]}
+
+
+def test_limits_save_keeps_agents(qa_store) -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.settings import load_limits, load_tool_choice, save_agent_tools, save_limits
+
+    save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
+    save_limits(qa_store.config, replace(load_limits(qa_store.config), max_calls=8))
+    assert load_tool_choice(qa_store.config).tools_off == {"qa_main": frozenset({"plan"})}
+    assert load_limits(qa_store.config).max_calls == 8
+
+
+def test_agent_save_keeps_limits(qa_store) -> None:
+    from dataclasses import replace
+
+    from mailmgr.features.qa.settings import load_limits, save_agent_tools, save_limits
+
+    save_limits(qa_store.config, replace(load_limits(qa_store.config), max_calls=8))
+    save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
+    assert load_limits(qa_store.config).max_calls == 8
+
+
+def test_unknown_tool_name_kept(qa_store) -> None:
+    """코드에서 잠시 뺀 도구의 설정은 남아야 되돌렸을 때 다시 꺼진 채로 쓰인다."""
+    from mailmgr.features.qa.settings import load_tool_choice, save_agent_tools
+
+    save_agent_tools(qa_store.config, "qa_main", ["gone_tool"], [])
+    assert load_tool_choice(qa_store.config).tools_off["qa_main"] == frozenset({"gone_tool"})
+
+
+def test_required_tool_rejected(qa_store) -> None:
+    import pytest
+
+    from mailmgr.features.qa.settings import save_agent_tools
+
+    with pytest.raises(ValueError, match="submit_answer"):
+        save_agent_tools(qa_store.config, "qa_main", ["submit_answer"], [])
+    with pytest.raises(KeyError):
+        save_agent_tools(qa_store.config, "qa_unknown", [], [])
+
+
+def test_load_limits_ignores_agents(qa_store) -> None:
+    from dataclasses import fields
+
+    from mailmgr.features.qa.settings import Limits, load_limits, save_agent_tools
+
+    save_agent_tools(qa_store.config, "qa_main", ["plan"], [])
+    assert "agents" not in {f.name for f in fields(Limits)}
+    load_limits(qa_store.config)
