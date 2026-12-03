@@ -53,6 +53,39 @@ def test_interactive_command_accepts_unsourced_and_strips_numbers(markdown):
     assert [s for s, *_ in deps.llm.calls] == ["qa_main"]
 
 
+@pytest.mark.parametrize("continuing", [False, True])
+def test_reply_mode_removes_internal_references_from_answer(continuing):
+    markdown = (
+        "스레드 thread:270의 일정입니다 (thread:270).[1]\n\n"
+        "mail:31 원문을 읽었습니다. 메일 `mail:32`을 참고했습니다.\n"
+        "후보 제목 (thread:40, mail:43) · E-mail:55 · 157초"
+    )
+    response = tool("submit_answer", answer=markdown, not_found=[])
+    deps = setup(response, routed("continue")) if continuing else setup(response)
+    deps = replace(deps, skills=(INTERVIEW,))
+    result = run(
+        "네" if continuing else "/reply 요청", deps=deps, mode_before="reply" if continuing else None
+    )
+    assert result.answer.answer_md == (
+        "스레드의 일정입니다.\n\n원문을 읽었습니다. 메일을 참고했습니다.\n후보 제목 · E-mail:55 · 157초"
+    )
+    assert {
+        "tool": "accept_unsourced",
+        "kind": "continue" if continuing else "interactive",
+        "seconds": 0,
+    } in (result.process["steps"])
+
+
+def test_turn_outside_reply_mode_keeps_reference_text():
+    markdown = "표기 예시는 thread:270과 (mail:31)입니다."
+    deps = replace(
+        setup(tool("submit_answer", answer=markdown, not_found=[]), routed("general")), skills=(INTERVIEW,)
+    )
+    result = run("표기 예를 적어 줘", deps=deps)
+    assert result.answer.answer_md == markdown
+    assert "mode" not in result.process
+
+
 @pytest.mark.parametrize("kind", ["continue", "general", "assistant", None])
 def test_mode_continues_on_continue_general_and_failure(kind):
     classification = routed(kind) if kind else Route(TimeoutError())

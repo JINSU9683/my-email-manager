@@ -14,6 +14,13 @@ _MARKERS = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+")
 _LIST = re.compile(r"^(\s*)(?:[-+*]|\d+[.)])\s+")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
+_INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
+_INTERNAL_TOKEN = rf"(?:`{_INTERNAL_ID}`|{_INTERNAL_ID})"
+_INTERNAL_IDS = rf"{_INTERNAL_TOKEN}(?:[ \t]*(?:[,·][ \t]*)?{_INTERNAL_TOKEN})*"
+_INTERNAL_REFS = re.compile(
+    rf"(?P<before>[ \t]*)(?:\([ \t]*{_INTERNAL_IDS}[ \t]*\)|(?<![A-Za-z0-9_./:@-]){_INTERNAL_IDS})"
+    r"(?P<after>[ \t]*)"
+)
 _SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
 # 출처 표시 바로 뒤의 문장부호·닫는 괄호는 단위가 아니라 앞 단위의 꼬리다.
 _SENTENCE_END = re.compile(r"[.!?。！？](?=\s|$)")
@@ -449,6 +456,18 @@ def compose(
     )
 
 
+def _without_internal_refs(text: str) -> str:
+    def space(match: re.Match[str]) -> str:
+        # 남은 말이 조사나 문장부호로 시작하면 앞말과 바로 잇는다.
+        if not match["after"] or _TAIL.match(text, match.end()):
+            return ""
+        if match.start() == 0 or text[match.start() - 1] == "\n":
+            return match["before"]
+        return match["after"]
+
+    return _INTERNAL_REFS.sub(space, text)
+
+
 def compose_unsourced(
     markdown: str,
     *,
@@ -456,7 +475,7 @@ def compose_unsourced(
     notices: Iterable[str] = (),
     strip_citations: bool = False,
 ) -> Answer:
-    """메일 자료가 필요 없는 질문의 근거 없는 답(2026-12-02). 글을 그대로 쓰고 이미지 표시만 지운다.
+    """근거 없는 답. 이미지 표시를 지우고, 답장 모드에서는 근거 번호와 내부 참조도 제거한다.
 
     출처·메일·답 단위가 없으므로 화면은 답 전체를 확정 답으로 보인다.
     """
@@ -464,5 +483,6 @@ def compose_unsourced(
     if strip_citations:
         # 근거 표시가 있던 줄의 줄바꿈은 유지한다.
         text = _MARKERS.sub(lambda match: match[0][len(match[0].rstrip()) :], text)
+        text = _without_internal_refs(text)
     missing = tuple(not_found)
     return Answer(text.strip(), (), (), "partial" if missing else "answered", 0, missing, tuple(notices))
