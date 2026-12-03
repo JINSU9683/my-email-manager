@@ -70,6 +70,39 @@ def test_partial_marker_header_without_following_fields_is_unchanged() -> None:
     assert segs[1].text == "원문 본문"
 
 
+OUTLOOK_SPACER = (
+    "<div id=divRplyFwdMsg><p class=MsoNormal><span lang=EN-US>&nbsp;<o:p></o:p></span></p></div>"
+)
+
+
+def test_empty_outlook_marker_does_not_split_body() -> None:
+    segs = split(
+        "<p>일정 안내입니다.</p>"
+        f"{OUTLOOK_SPACER}"
+        "<p style='margin:0cm'><b><span lang=EN-US>7</span></b><b><span>월 정기 점검입니다.</span></b></p>"
+    )
+    assert [s.kind for s in segs] == ["new"]
+    assert segs[0].text == "일정 안내입니다.\n\n**7****월 정기 점검입니다.**"
+
+
+def test_empty_outlook_marker_does_not_split_previous_quote() -> None:
+    complete = "<br>".join([FROM, *REST])
+    segs = split(
+        f"<p>답장</p><div id=divRplyFwdMsg>{complete}</div><p>이전 본문</p>"
+        f"{OUTLOOK_SPACER}<p>이전 본문의 마지막 문단</p>"
+    )
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].text == "이전 본문\n\n이전 본문의 마지막 문단"
+
+
+def test_empty_outlook_marker_can_precede_separate_header_paragraphs() -> None:
+    rows = "".join(f"<p>{row}</p>" for row in [FROM, *REST])
+    segs = split(f"<p>답장</p>{OUTLOOK_SPACER}{rows}<p>원문 본문</p>")
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].header.sender_address == "sender@x.example"
+    assert segs[1].text == "원문 본문"
+
+
 # Outlook이 HTML 원문을 일정 길이에서 끊어 저장해도 항목 이름과 값의 줄바꿈은 공백으로 읽어야 한다.
 WRAP_FIELDS = [
     ("보낸 사람", "김예시 제품R&amp;D담당 예시제품개발팀 &lt;example.kim@x.example&gt;"),

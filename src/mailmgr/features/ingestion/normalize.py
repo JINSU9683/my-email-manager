@@ -73,7 +73,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 13: 표시 요소 안 인용 머리글의 줄바꿈 없는 공백(&nbsp;)과 이어진 공백을 공백 하나로 읽음,
 #     HTML 본문 원문 글자 안의 줄바꿈을 브라우저처럼 공백으로 봄(`&gt;` 앞 줄바꿈이 인용으로 잘리던 문제)
 # 14: 회사별 서명 앵커를 설정으로 이동
-NORMALIZER_VERSION = 14
+# 15: 머리글이 뒤따르지 않는 빈 Outlook 회신 표시에서 인용을 자르지 않음
+NORMALIZER_VERSION = 15
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
