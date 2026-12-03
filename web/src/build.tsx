@@ -370,12 +370,15 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
     finally { setPending(false) }
   }
   const notStarted = initial && !!data && !data.items.some((b) => b.kind === 'initial' && (b.state !== 'cancelled' || b.usable))
+  // 처음 가져오기의 나머지 원본 가져오기 중에는 처리 단계 줄의 수가 멈춘다(2026-12-03 사용자 보고).
+  const resting = !!data?.items.some((b) => b.phase === 'rest' && ['queued', 'running', 'paused'].includes(b.state))
   return <section id="build-progress" className="card"><h3>가져오기 및 검색 색인 진행</h3>
     {notStarted && <><p>최신 메일 200통부터 가져와 검색까지 준비하면 바로 쓸 수 있습니다. 나머지 메일은 같은 실행과 이후 정기 실행이 이어서 처리합니다.</p><div className="actions"><button disabled={pending} onClick={() => void act('/builds', { kind: 'initial' })}>처음 가져오기 시작</button></div><details><summary>자세한 처리 순서</summary><p className="hint">모든 PST·Outlook 폴더에서 메일 날짜만 먼저 훑어 최신 메일 200통만 본문까지 가져오고, 검색까지 준비하면 바로 쓸 수 있습니다. 처리 중 인용에서 되살린 이전 메일 등이 남았는데 앞서 고른 메일과 합쳐 200통 이내이면 같은 실행에서 이어 처리합니다. 그다음 같은 실행이 나머지 원본을 가져오고 처음 가져오기를 마칩니다. 나머지 메일의 처리는 다음 정기 실행(매시간·02:00·지금 동기화)이 이어서 합니다. AI 정리(이미지·첨부 설명·메일 요약)는 <WindowHint window={slot} />.</p></details></>}
     {!notStarted && <><div className="build-table-scroll"><table aria-label="가져오기 단계 진행" className="build-table"><thead><tr><th>단계</th><th>상태</th><th>이번 빌드 처리 수</th><th>누적 처리 수</th><th>마지막 실행 시각</th><th>오류</th></tr></thead>
       <tbody>{data?.stages?.map(stage => { const waiting = stage.kind === 'interpretation.recent' && !['running', 'failed'].includes(stage.state) && (stage.deferred || !stage.last_at); return <tr key={stage.kind}><th scope="row">{STAGE[stage.kind] ?? stage.kind}</th><td>{stage.rate_wait_seconds != null ? `요청 한도 대기 ${stage.rate_wait_seconds}초` : waiting ? `AI 정리 시간대(${windowText(slot)}) 대기` : STAGE_STATE[stage.state] ?? '대기'}</td><td>{stage.processed.toLocaleString('ko-KR')}</td><td>{stage.cumulative.toLocaleString('ko-KR')}</td><td>{stage.last_at ? date(stage.last_at) : '아직 실행하지 않음'}</td><td>{stage.error ?? '—'}</td></tr> })}</tbody>
     </table></div>
-    <p className="hint">정규화와 PST 가져오기는 원본 메일만 셉니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p></>}
+    {resting && <p className="hint" role="status">지금은 나머지 원본을 저장만 합니다. 정규화부터 검색 색인까지는 다음 정기 실행(매시간·02:00·지금 동기화)이 처리하므로 그 줄의 수는 이 동안 늘지 않습니다.</p>}
+    <p className="hint">PST 가져오기·Outlook 전체 읽기는 훑은 항목 수(시작일 밖·이미 가져온 메일 포함), 정규화는 원본 메일 수입니다. 등재 판정·메일 Markdown·검색 색인에는 인용 속에서 되살린 이전 메일과 첨부도 들어가 수가 더 큽니다.</p></>}
     {!notStarted && <details open={!!data?.recent_errors?.length}><summary>최근 오류(최대 20줄)</summary><ol className="recent-build-errors">{data?.recent_errors?.slice(0, 20).map((item, index) => <li key={index}>{date(item.time)} · {item.summary}{item.stage ? ` · ${STAGE[item.stage] ?? item.stage}` : ''}</li>)}</ol>{!data?.recent_errors?.length && <p className="muted">최근 오류가 없습니다.</p>}</details>}
     {data?.hourly_skipped && <p role="status">1시간 수집 {data.hourly_skipped.count}회 건너뜀 · 마지막 {date(data.hourly_skipped.last_at)} · 빌드 #{data.hourly_skipped.build_id}이(가) 끝나지 않음(재개·다시 시도하면 이어서 수집)</p>}
     {!initial && !data?.items.length && <p className="muted">아직 실행한 빌드가 없습니다.</p>}
