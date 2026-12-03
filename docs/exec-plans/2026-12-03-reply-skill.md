@@ -209,15 +209,15 @@ status: planned
 | `/rename 새 이름` | 사이드바와 같은 이름 바꾸기 요청(100자까지) | 대화 없음, 실행 중 |
 | `/help` | 거르지 않은 명령·스킬 목록 열기 | — |
 
-- [ ] **Step 1: 실패하는 브라우저 시험**
+- [x] **Step 1: 실패하는 브라우저 시험**
   - `test_builtin_commands_run_locally`: 대화가 있는 상태에서 `/new` 고르기 → 새 대화 화면(질문 요청 0개). `/clear`도 같음. `/compact` 칩 + "결정 사항 위주" 보내기 → 압축 요청 본문 `instructions == "결정 사항 위주"`, 질문 요청 0개. `/context` → 문맥 내역 열림. `/model` → 모델 고르기 열림. `/rename` 칩 + "리플 회신" → 이름 바꾸기 요청, 사이드바 제목 바뀜. `/help` → 모든 명령·스킬이 보이는 목록. 실행한 뒤 입력창 비어 있음.
   - `test_rename_without_argument_explains`: `/rename` 칩만 보내기 → "새 이름을 함께 적어 주세요", 요청 0개.
   - `test_empty_conversation_disables_compact`: 새 대화에서 `/` 목록의 `/compact`·`/context`·`/rename` 줄이 `aria-disabled="true"`이고 Enter로 고를 수 없다.
   - `test_builtin_commands_while_running`: 질문 실행 중 `/compact`·`/rename` 흐림, `/new`·`/model`·`/help`는 동작.
-- [ ] **Step 2:** 빌드 후 실패 확인.
-- [ ] **Step 3:** 구현. 인자 없는 명령은 목록에서 고르는 즉시 실행(칩 없음), `compact`·`rename`은 칩이 되고 보낼 때 실행. 칩 없이 글로 `/new`를 쳐서 보내도 같은 명령으로 실행한다(서버에 보내지 않는다). 실패하면 기존 동작이 보이는 오류 안내를 그대로 쓴다.
-- [ ] **Step 4:** lint·typecheck·build·브라우저 시험 통과.
-- [ ] **Step 5:** 커밋 `feat: 질문 탭 내장 / 명령`.
+- [x] **Step 2:** 빌드 후 실패 확인.
+- [x] **Step 3:** 구현. 인자 없는 명령은 목록에서 고르는 즉시 실행(칩 없음), `compact`·`rename`은 칩이 되고 보낼 때 실행. 칩 없이 글로 `/new`를 쳐서 보내도 같은 명령으로 실행한다(서버에 보내지 않는다). 실패하면 기존 동작이 보이는 오류 안내를 그대로 쓴다.
+- [x] **Step 4:** lint·typecheck·build·브라우저 시험 통과.
+- [x] **Step 5:** 커밋 `feat: 질문 탭 내장 / 명령`.
 
 ### Task 8: 문서 동기화와 실제 스레드 확인
 

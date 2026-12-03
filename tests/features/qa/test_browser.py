@@ -335,7 +335,9 @@ def test_slash_menu_ignores_enter_while_composing(screen):
     field, menu = slash_screen(s)
     field.fill("/reply")
     s.expect(menu.get_by_role("option", name="/reply", exact=False)).to_be_visible()
-    field.evaluate('field => field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))')
+    field.evaluate(
+        'field => field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))'
+    )
     field.dispatch_event("keydown", {"key": "Enter"})
     s.expect(menu).to_be_visible()
     s.expect(s.page.get_by_role("group", name="명령 /reply")).to_have_count(0)
@@ -382,6 +384,111 @@ def test_slash_chip_survives_reload_in_bubble(screen):
     s.page.reload()
     s.expect(bubble.get_by_role("group", name="명령 /reply")).to_be_visible()
     s.expect(bubble).to_contain_text("리플 검토")
+
+
+def select_slash(field, menu, name):
+    field.fill(f"/{name}")
+    menu.get_by_role("option", name=f"/{name} ", exact=False).click()
+
+
+def test_builtin_commands_run_locally(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    s.page.route("**/api/qa/conversations/*/context", lambda route: route.fulfill(json=context_value()))
+    s.page.route("**/api/llm/models", lambda route: route.fulfill(json={"items": []}))
+    submit(s)
+    original_asks = s.asks
+    for name in ("new", "clear"):
+        select_slash(field, menu, name)
+        s.expect(s.page).to_have_url(s.origin + "/#ask")
+        s.expect(s.page.locator(".qa-toolbar h3")).to_have_text("새 대화")
+        s.expect(s.page.get_by_text("메일에 대해 질문해 보세요.")).to_be_visible()
+        s.expect(field).to_have_value("")
+        s.page.get_by_role("button", name="납품 일정은?", exact=True).click()
+        s.expect(s.page.get_by_role("region", name="최종 답변")).to_be_visible()
+
+    select_slash(field, menu, "context")
+    s.expect(s.page.get_by_role("dialog", name="문맥 내역")).to_be_visible()
+    s.page.keyboard.press("Escape")
+    select_slash(field, menu, "model")
+    s.expect(s.page.get_by_role("menu")).to_contain_text("메인 에이전트 모델 · 다음 질문부터")
+    s.page.keyboard.press("Escape")
+
+    select_slash(field, menu, "rename")
+    field.fill("리플 회신")
+    with s.page.expect_request(lambda request: request.method == "PATCH") as rename:
+        field.press("Enter")
+    assert rename.value.post_data_json == {"title": "리플 회신"}
+    s.expect(s.page.get_by_role("button", name="리플 회신", exact=True)).to_be_visible()
+    s.expect(field).to_have_value("")
+
+    select_slash(field, menu, "help")
+    s.expect(menu.get_by_role("option")).to_have_count(9)
+    s.expect(field).to_have_value("")
+    field.press("Escape")
+
+    s.compact_llm = FakeLlm(LlmResult("합성 압축 요약", 1, "fake", "fake"))
+    select_slash(field, menu, "compact")
+    field.fill("결정 사항 위주")
+    with s.page.expect_request("**/api/qa/conversations/*/compact") as compact:
+        field.press("Enter")
+    assert compact.value.post_data_json == {"instructions": "결정 사항 위주"}
+    s.expect(s.page.get_by_text(re.compile(r"대화를 압축함 · 수동"))).to_be_visible()
+    s.expect(field).to_have_value("")
+    field.fill("/new")
+    s.page.get_by_role("button", name="보내기", exact=True).click()
+    s.expect(s.page.locator(".qa-toolbar h3")).to_have_text("새 대화")
+    assert s.asks == original_asks
+
+
+def test_rename_without_argument_explains(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    submit(s)
+    original_asks = s.asks
+    requests = []
+    s.page.on("request", lambda request: requests.append(request) if request.method == "PATCH" else None)
+    select_slash(field, menu, "rename")
+    field.press("Enter")
+    s.expect(s.page.get_by_role("alert")).to_have_text("새 이름을 함께 적어 주세요")
+    s.expect(field).to_have_value("")
+    assert s.asks == original_asks and requests == []
+
+
+def test_empty_conversation_disables_compact(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    field.fill("/")
+    for name in ("compact", "context", "rename"):
+        s.expect(menu.get_by_role("option", name=f"/{name} ", exact=False)).to_have_attribute(
+            "aria-disabled", "true"
+        )
+    field.fill("/compact")
+    field.press("Enter")
+    s.expect(field).to_have_value("/compact")
+    s.expect(s.page.get_by_role("group", name="명령 /compact")).to_have_count(0)
+    assert s.asks == 0
+
+
+def test_builtin_commands_while_running(screen):
+    s = screen
+    field, menu = slash_screen(s)
+    s.page.route("**/api/llm/models", lambda route: route.fulfill(json={"items": []}))
+    submit(s, finish=False)
+    field.fill("/")
+    for name in ("compact", "rename"):
+        s.expect(menu.get_by_role("option", name=f"/{name} ", exact=False)).to_have_attribute(
+            "aria-disabled", "true"
+        )
+    select_slash(field, menu, "model")
+    s.expect(s.page.get_by_role("menu")).to_be_visible()
+    s.page.keyboard.press("Escape")
+    select_slash(field, menu, "help")
+    s.expect(menu.get_by_role("option")).to_have_count(9)
+    field.press("Escape")
+    select_slash(field, menu, "new")
+    s.expect(s.page.locator(".qa-toolbar h3")).to_have_text("새 대화")
+    assert s.asks == 1
 
 
 def open_source(s, number=1):

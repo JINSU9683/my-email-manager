@@ -41,15 +41,20 @@ function Details({ value }: { value: ContextValue }) {
 }
 
 // 채팅 바(입력창 아래 줄, 모델 고르기 옆)의 문맥 표시와 [압축].
-export function ContextBar({ value, disabled, onCompact }: { value: ContextValue; disabled: boolean; onCompact: (instructions: string) => void }) {
-  const [details, setDetails] = useState(false)
+export function ContextBar({ value, disabled, onCompact, open, onOpenChange }: {
+  value: ContextValue
+  disabled: boolean
+  onCompact: (instructions: string) => void
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
   const [asking, setAsking] = useState(false)
   const [instructions, setInstructions] = useState('')
   const label = contextLabel(value)
   return <>
-    <Button variant="ghost" size="sm" className={`qa-context qa-context-${label.level} tabular-nums`} onClick={() => setDetails(true)}>{label.text}</Button>
+    <Button variant="ghost" size="sm" className={`qa-context qa-context-${label.level} tabular-nums`} onClick={() => onOpenChange(true)}>{label.text}</Button>
     <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setAsking(true)}>압축</Button>
-    <Dialog open={details} onOpenChange={setDetails}>
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="qa-context-details" aria-describedby={undefined}>
         <DialogTitle>문맥 내역</DialogTitle>
         <Details value={value} />

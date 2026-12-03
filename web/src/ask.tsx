@@ -119,14 +119,12 @@ function AskContent() {
   const { chip, text: draft } = input
   const [skills, setSkills] = useState<CommandItem[]>([])
   const [dismissed, setDismissed] = useState(false)
+  const [helpOpen, setHelpOpen] = useState(false)
+  const [contextOpen, setContextOpen] = useState(false)
+  const [modelOpen, setModelOpen] = useState(false)
   const [inCommand, setInCommand] = useState(false)
   const [selectedCommand, setSelectedCommand] = useState<string | null>(null)
   const composer = useRef<HTMLDivElement>(null)
-  const commands = [...BUILTIN_COMMANDS, ...skills]
-  const menuOpen = !chip && !dismissed && inCommand && /^\/[^\s]*$/.test(draft)
-  const groups = filterCommands(draft.slice(1), commands)
-  const choices = [...groups.builtin, ...groups.skill].filter(item => !item.disabled)
-  const active = choices.find(item => item.name === selectedCommand) ?? choices[0]
   const question = chip ? '/' + chip.name + ' ' + draft : draft
   const maxDraft = 2000 - (chip ? chip.name.length + 2 : 0)
   const [error, setError] = useState('')
@@ -159,6 +157,19 @@ function AskContent() {
   const [context, setContext] = useState<ContextValue | null>(null)
   // 다른 대화의 실행은 이 대화를 막지 않는다. 서버가 동시 실행 상한을 넘으면 대기열에 넣는다.
   const busy = sending || !!running || compacting?.cid === id
+  const hasConversation = id !== null && conversation?.id === id && conversation.turns.length > 0
+  const commands = [
+    ...BUILTIN_COMMANDS.map(item => ({
+      ...item,
+      disabled: (busy && !['new', 'model', 'help'].includes(item.name))
+        || (!hasConversation && ['compact', 'context', 'rename'].includes(item.name)),
+    })),
+    ...skills,
+  ]
+  const menuOpen = helpOpen || (!chip && !dismissed && inCommand && /^\/[^\s]*$/.test(draft))
+  const groups = filterCommands(helpOpen ? '' : draft.slice(1), commands)
+  const choices = [...groups.builtin, ...groups.skill].filter(item => !item.disabled)
+  const active = choices.find(item => item.name === selectedCommand) ?? choices[0]
   const sourceList = useRef<HTMLDivElement>(null)
 
   const navigate = (next: number | null) => {
@@ -284,10 +295,24 @@ function AskContent() {
     if (reveal) setSourcesOpen(true)
     window.setTimeout(() => sourceList.current?.querySelector(`[data-citation="${citation.number}"]`)?.scrollIntoView({ block: 'nearest' }), 0)
   }
+  const dismissMenu = () => {
+    setDismissed(true)
+    setHelpOpen(false)
+  }
   const clearInput = () => {
     setInput({ chip: null, text: '' })
     setSelectedCommand(null)
-    setDismissed(true)
+    dismissMenu()
+  }
+  const changeConversation = (next: number | null) => {
+    clearInput()
+    setContextOpen(false)
+    if (next === null) {
+      setConversation(null)
+      setSelection(null)
+      setSourcesOpen(false)
+    }
+    navigate(next)
   }
   const focusComposer = () => {
     requestAnimationFrame(() => {
@@ -297,25 +322,30 @@ function AskContent() {
     })
   }
   const pickCommand = (item: CommandItem, rest = '') => {
-    if (item.disabled || item.kind === 'builtin') return
+    if (item.disabled) return
+    if (item.kind === 'builtin' && !item.takesArgument) {
+      void runBuiltin(item.name, rest)
+      return
+    }
     setInput({ chip: item, text: rest })
-    setDismissed(true)
+    dismissMenu()
     focusComposer()
   }
   const changeDraft = (text: string) => {
     const command = !chip && /^\/[^\s]+\s/.test(text) ? leadingCommand(text, commands) : null
-    if (command && command.item.kind === 'skill') {
+    if (command && !command.item.disabled) {
       pickCommand(command.item, command.rest)
       return
     }
     setInput({ chip, text })
+    setHelpOpen(false)
     setDismissed(false)
     setInCommand(true)
     setSelectedCommand(null)
   }
   const removeChip = () => {
     setInput({ chip: null, text: draft })
-    setDismissed(true)
+    dismissMenu()
   }
   const commandKeys = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     const { key, currentTarget: field } = event
@@ -327,7 +357,7 @@ function AskContent() {
     if (!menuOpen) return
     if (key === 'Escape') {
       event.preventDefault()
-      setDismissed(true)
+      dismissMenu()
     } else if (key === 'Enter' || key === 'Tab') {
       event.preventDefault()
       if (active) pickCommand(active)
@@ -338,8 +368,12 @@ function AskContent() {
     }
   }
   const submit = async () => {
+    const command = leadingCommand(question, commands)
+    if (command?.item.kind === 'builtin') {
+      await runBuiltin(command.item.name, command.rest)
+      return
+    }
     if (submitting.current || busy || !question.trim()) return
-    if (leadingCommand(question, commands)?.item.kind === 'builtin') return
     submitting.current = true; setSending(true); setError('')
     try {
       const ids = await request<{ conversation_id: number; turn_id: number }>('/qa/ask', { conversation_id: id, question })
@@ -469,6 +503,38 @@ function AskContent() {
   const shownContext: ContextValue | null = live && typeof live.tokens === 'number'
     ? { ...(context ?? {}), tokens: live.tokens, limit: live.limit ?? context?.limit ?? 1, threshold: live.threshold ?? context?.threshold ?? live.limit ?? 1, estimated: !!live.estimated }
     : context
+  const runBuiltin = async (name: string, argument: string): Promise<void> => {
+    if (commands.find(item => item.name === name)?.disabled) return
+    clearInput()
+    setError('')
+    switch (name) {
+      case 'new':
+      case 'clear':
+        changeConversation(null)
+        break
+      case 'compact':
+        await compact(argument.slice(0, 500))
+        break
+      case 'context':
+        if (shownContext) setContextOpen(true)
+        else setError('문맥 내역을 읽지 못했습니다.')
+        break
+      case 'model':
+        setModelOpen(true)
+        break
+      case 'rename': {
+        if (id === null) break
+        const title = argument.trim().slice(0, 100)
+        if (!title) setError('새 이름을 함께 적어 주세요')
+        else await rename(id, title).catch(() => {})
+        break
+      }
+      case 'help':
+        setHelpOpen(true)
+        focusComposer()
+        break
+    }
+  }
   // 사이 압축(수동)은 압축 시각 직전에 시작한 턴 뒤에 둔다. 턴 중간 압축은 그 턴의 과정 안에 둔다.
   const turns = conversation?.turns ?? []
   const between = (conversation?.compactions ?? []).filter(c => c.turn_id === null && c.after !== null)
@@ -476,7 +542,7 @@ function AskContent() {
   const changeSidebar = (open: boolean) => { setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
   return <section className="qa-screen" aria-label="질문 대화">
     <SidebarProvider open={sidebarOpen} onOpenChange={changeSidebar} className="qa-sidebar-provider min-h-0">
-      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={next => { clearInput(); if (next === null) { setConversation(null); setSelection(null); setSourcesOpen(false) } navigate(next) }} rename={rename} remove={remove} />
+      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={changeConversation} rename={rename} remove={remove} />
       <div className="qa-workspace">
         <header className="qa-toolbar"><SidebarTrigger aria-label="이전 대화" /><h3>{conversation?.title ?? '새 대화'}</h3></header>
         {error && <p className="qa-error" role="alert">{error}</p>}
@@ -505,7 +571,7 @@ function AskContent() {
             </ChatContainerContent><ScrollButton aria-label="아래로" className="qa-scroll-bottom" /></ChatContainerRoot>
             <div className="qa-input">
               <div ref={composer} className="relative" onBlur={event => {
-                if (menuOpen && !event.currentTarget.contains(event.relatedTarget)) setDismissed(true)
+                if (menuOpen && !event.currentTarget.contains(event.relatedTarget)) dismissMenu()
               }}>
                 {menuOpen && <SlashMenu groups={groups} active={active?.name} onPick={pickCommand} />}
                 <label htmlFor="qa-question" className="sr-only">질문 입력</label>
@@ -518,8 +584,9 @@ function AskContent() {
                     startAdornment={chip && <CommandChip item={chip} onRemove={() => { removeChip(); focusComposer() }} />} />
                   <PromptInputActions className="justify-between gap-2 px-2 pb-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <MainModelPicker disabled={busy} onError={setError} />
-                      {!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy} onCompact={instructions => void compact(instructions)} />}
+                      <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} />
+                      {!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy}
+                        open={contextOpen} onOpenChange={setContextOpen} onCompact={instructions => void compact(instructions)} />}
                       <small className="text-muted-foreground tabular-nums">남은 글자 {maxDraft - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small>
                     </div>
                     {busy
