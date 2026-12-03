@@ -456,7 +456,7 @@ def _now(state: str, current: dict[str, Any] | None) -> tuple[dict[str, Any] | N
 def stage_progress(
     conn: sqlite3.Connection, bid: int | None, waits: dict[int, int] | None = None
 ) -> list[dict[str, Any]]:
-    """물결을 일곱 단계로 합치고 전체 이력의 처리 수를 별도로 유지한다."""
+    """물결을 단계당 한 줄로 합치고 전체 이력의 처리 수를 별도로 유지한다."""
     build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
     rows = conn.execute(
         "SELECT s.kind,s.build_id,s.result,j.id AS job_id,j.state,j.progress_done,"
@@ -469,7 +469,10 @@ def stage_progress(
         " LEFT JOIN job_checkpoint c ON c.job_id=j.id ORDER BY s.build_id,s.seq"
     ).fetchall()
     stages = []
-    for kind in PIPELINE:
+    # 원본만 읽는 단계(처음 가져오기의 나머지 원본 가져오기 등)도 진행이 보이게 처리 단계 앞에 둔다.
+    # 한 번도 돌지 않은 단계는 빈 줄이 되므로 이력이 있을 때만 보인다(2026-12-03 사용자 보고).
+    capture = [kind for kind in (PST_CAPTURE, COM_CAPTURE) if any(r["kind"] == kind for r in rows)]
+    for kind in (*capture, *PIPELINE):
         kinds = {kind}
         if kind == RECENT:
             # 실패 재시도는 파일·스레드 카드·메일 해석 핸들러로 나누어 실행한다.

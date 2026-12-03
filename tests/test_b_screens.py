@@ -217,3 +217,38 @@ def test_recent_stage_reports_window_deferral(tmp_path: Path) -> None:
         rows = {r["kind"]: r for r in stage_progress(store.writer, bid)}
         assert rows["interpretation.recent"]["deferred"] is True
         assert rows["search.index"]["deferred"] is False
+
+
+def test_capture_rows_count_rest_capture_before_pipeline(tmp_path: Path) -> None:
+    """2026-12-03 사용자 보고: 처음 가져오기의 나머지 원본 가져오기 동안 표의 수가 늘지 않았다.
+
+    표가 처리 단계만 보여 PST 가져오기·Outlook 전체 읽기의 진행이 어디에도 없었다.
+    """
+    from mailmgr.app.build.api import stage_progress
+
+    with closing(open_store(tmp_path)) as store:
+        # 가져오기 단계를 한 번도 돌리지 않은 저장소는 처리 단계 줄만 보인다.
+        bid = enqueue(store, "retry", steps=[("search.index", {})])
+        assert [r["kind"] for r in stage_progress(store.writer, bid)] == list(PIPELINE)
+        with store.batch() as conn:
+            conn.execute("UPDATE build SET state='done' WHERE id=?", (bid,))
+        rest = enqueue(
+            store,
+            "initial",
+            steps=[
+                ("ingestion.pst_capture", {"source_id": 1}),
+                ("ingestion.pst_capture", {"source_id": 2}),
+            ],
+        )
+        with store.batch() as conn:
+            step = conn.execute("SELECT id FROM build_step WHERE build_id=? ORDER BY seq", (rest,)).fetchone()
+            job = conn.execute(
+                "INSERT INTO job(kind,state,progress_done,progress_total,created_at,started_at)"
+                " VALUES ('ingestion.pst_capture','running',340,885,'2026-12-03','2026-12-03')"
+            )
+            conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (job.lastrowid, step[0]))
+            conn.execute("UPDATE build SET state='running' WHERE id=?", (rest,))
+        rows = stage_progress(store.writer, rest)
+        assert [r["kind"] for r in rows] == ["ingestion.pst_capture", *PIPELINE]
+        assert (rows[0]["state"], rows[0]["processed"], rows[0]["cumulative"]) == ("running", 340, 340)
+        assert rows[0]["last_at"] == "2026-12-03"
