@@ -684,3 +684,16 @@ def test_auth_failure_tells_to_check_api_key(tmp_path: Path, monkeypatch: pytest
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         found = client.post("/api/llm/endpoints/discover", json=draft).json()
     assert not found["ok"] and "API 키" in found["detail"], found
+
+
+def test_llm_routes_do_not_block_event_loop() -> None:
+    """설정 파일을 읽는 동기 작업이라 스레드에서 돌아야 한다(async면 서버 전체 요청이 기다린다)."""
+    import inspect
+
+    from fastapi.routing import APIRoute
+
+    from mailmgr.app.llm_api import make_router
+
+    routes = [r for r in make_router(lambda: None).routes if isinstance(r, APIRoute)]  # type: ignore[arg-type,return-value]
+    assert routes
+    assert [r.path for r in routes if inspect.iscoroutinefunction(r.endpoint)] == []

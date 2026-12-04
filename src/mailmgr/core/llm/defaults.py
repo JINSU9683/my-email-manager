@@ -2,6 +2,7 @@
 
 from collections.abc import Collection
 from dataclasses import replace
+from functools import cache
 from importlib.resources import files
 
 from mailmgr.core.llm.config import CLI_KINDS, Endpoint, EndpointKind, StageConfig, is_local_ollama
@@ -36,7 +37,9 @@ def for_endpoint(default: StageConfig, endpoint: Endpoint) -> StageConfig:
     return replace(default, max_tokens=REMOTE_MAIN_TOKENS, num_ctx=REMOTE_MAIN_CONTEXT, thinking=True)
 
 
+@cache
 def package_prompt(stage: str) -> str:
+    # 패키지 안 기본 프롬프트는 실행 중 바뀌지 않는다. 단계 목록 한 번에 수백 번 읽던 것을 한 번으로.
     return files("mailmgr").joinpath("prompts", stage + ".md").read_text(encoding="utf-8")
 
 

@@ -533,3 +533,28 @@ def test_renames_legacy_db_qa_stages_runs_and_history(tmp_path):
         assert store.migrate(MIGRATIONS) == []
     finally:
         store.close()
+
+
+def test_get_returns_copy_without_copying_whole_document(tmp_path: Path, monkeypatch) -> None:
+    """키 하나 읽기는 그 값만 복사한다. 고쳐도 다음 읽기에 번지지 않는다."""
+    import copy
+
+    from mailmgr.core.config import ConfigStore
+
+    config = ConfigStore(tmp_path)
+    config.set("viewer.block_external_images", True)
+    config.set("mailbox.show_interpretation_pending", True)
+    config.get("viewer.block_external_images")  # 캐시 채우기
+    copied: list[object] = []
+    original = copy.deepcopy
+
+    def spy(value, memo=None):
+        if memo is None:
+            copied.append(value)
+        return original(value, memo)
+
+    monkeypatch.setattr(copy, "deepcopy", spy)
+    viewer = config.get("viewer")
+    assert len(copied) == 1 and "block_external_images" in copied[0] and "mailbox" not in copied[0]
+    viewer["block_external_images"] = False
+    assert config.get("viewer.block_external_images") is True

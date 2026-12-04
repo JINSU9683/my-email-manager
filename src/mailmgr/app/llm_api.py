@@ -105,15 +105,15 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         return describe(read(stage))
 
     @router.get("/stages")
-    async def listing() -> dict[str, Any]:
+    def listing() -> dict[str, Any]:
         return {"items": [describe(st) for st in list_stages(get_store().config)]}
 
     @router.put("/stages/{stage}")
-    async def update(stage: str, body: StageIn) -> dict[str, Any]:
+    def update(stage: str, body: StageIn) -> dict[str, Any]:
         return change(stage, body.model_dump(exclude_unset=True))
 
     @router.post("/stages/{stage}/reset")
-    async def reset(stage: str) -> dict[str, Any]:
+    def reset(stage: str) -> dict[str, Any]:
         default = default_stages().get(stage)
         if default is None:
             read(stage)
@@ -121,16 +121,16 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         return change(stage, dict(system_prompt=default.system_prompt, retry_prompt=default.retry_prompt))
 
     @router.get("/stages/{stage}/history")
-    async def history(stage: str) -> dict[str, Any]:
+    def history(stage: str) -> dict[str, Any]:
         read(stage)
         return {"items": prompt_history(get_store().config, stage)}
 
     @router.get("/models")
-    async def models() -> dict[str, Any]:
+    def models() -> dict[str, Any]:
         return {"items": [asdict(m) for m in list_models(get_store().config)]}
 
     @router.post("/models")
-    async def model_add(body: ModelIn) -> dict[str, Any]:
+    def model_add(body: ModelIn) -> dict[str, Any]:
         model = body.model.strip()
         if not model:
             raise HTTPException(400, "모델 이름을 입력하세요")
@@ -143,7 +143,7 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         return dict(id=ident, endpoint=body.endpoint, model=model)
 
     @router.delete("/models/{model_id}")
-    async def model_delete(model_id: int) -> dict[str, str]:
+    def model_delete(model_id: int) -> dict[str, str]:
         try:
             used_by = delete_model(get_store().config, model_id)
         except KeyError as exc:

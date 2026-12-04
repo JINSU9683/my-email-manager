@@ -101,62 +101,62 @@ class ConfigStore:
 
     def read_yaml(self, name: str, model: type[BaseModel] | None = None) -> dict[str, Any]:
         with self._mutex:
-            if model is not None:
-                self._models[name] = model
-            stamp = self._stamp(name)
-            if name in self._cache and self._cache[name][0] == stamp:
-                return copy.deepcopy(self._cache[name][1])
-            doc: Any = {"version": 1}
-            try:
-                if stamp is not None:
-                    doc = YAML(typ="rt").load(self.path(name).read_text(encoding="utf-8"))
-                schema = self._models.get(name)
-                if schema:
-                    schema.model_validate(doc)
-                elif not isinstance(doc, dict):
-                    raise ValueError("YAML 루트는 매핑이어야 합니다")
-            except (YAMLError, ValidationError, ValueError, OSError) as exc:
-                mark = getattr(exc, "problem_mark", None)
-                line = mark.line + 1 if mark else 1
-                message = "설정 파일을 읽을 수 없습니다"
-                if isinstance(exc, ValidationError):
-                    error = exc.errors(include_input=False, include_url=False)[0]
-                    reasons = {
-                        "bool_type": "참/거짓 값을 입력하세요",
-                        "missing": "필수 항목이 없습니다",
-                        "extra_forbidden": "알 수 없는 항목입니다",
-                        "string_type": "문자열을 입력하세요",
-                        "int_type": "정수를 입력하세요",
-                        "float_type": "숫자를 입력하세요",
-                        "dict_type": "이름과 값으로 된 매핑을 입력하세요",
-                        "list_type": "목록을 입력하세요",
-                        "literal_error": "허용된 값이 아닙니다",
-                        "string_pattern_mismatch": "이름 또는 시간 형식이 올바르지 않습니다",
-                    }
-                    reason = reasons.get(error["type"], "설정 값의 형식과 범위를 확인하세요")
-                    if error["type"] == "value_error":
-                        reason = error["msg"].removeprefix("Value error, ")
-                    message = ".".join(map(str, error["loc"])) + ": " + reason
-                    node = doc
-                    for part in error["loc"]:
-                        try:
-                            locator = node.lc
-                            location = locator.key(part) if isinstance(node, dict) else locator.item(part)
-                            line = location[0] + 1
-                            node = node[part]
-                        except (AttributeError, KeyError, IndexError, TypeError):
-                            break
-                elif isinstance(exc, YAMLError):
-                    message = "YAML 형식 오류"
-                self._errors[name] = ConfigError(str(self.path(name)), line, message)
-                return (
-                    cast(dict[str, Any], copy.deepcopy(self._cache[name][1]))
-                    if name in self._cache
-                    else {"version": 1}
-                )
-            self._errors.pop(name, None)
-            self._cache[name] = stamp, copy.deepcopy(doc)
-            return cast(dict[str, Any], doc)
+            return copy.deepcopy(self._document(name, model))
+
+    def _document(self, name: str, model: type[BaseModel] | None = None) -> dict[str, Any]:
+        """캐시한 문서 그대로(복사 없음). 고치지 말고 필요한 부분만 복사한다. _mutex 안에서 부른다."""
+        if model is not None:
+            self._models[name] = model
+        stamp = self._stamp(name)
+        if name in self._cache and self._cache[name][0] == stamp:
+            return cast(dict[str, Any], self._cache[name][1])
+        doc: Any = {"version": 1}
+        try:
+            if stamp is not None:
+                doc = YAML(typ="rt").load(self.path(name).read_text(encoding="utf-8"))
+            schema = self._models.get(name)
+            if schema:
+                schema.model_validate(doc)
+            elif not isinstance(doc, dict):
+                raise ValueError("YAML 루트는 매핑이어야 합니다")
+        except (YAMLError, ValidationError, ValueError, OSError) as exc:
+            mark = getattr(exc, "problem_mark", None)
+            line = mark.line + 1 if mark else 1
+            message = "설정 파일을 읽을 수 없습니다"
+            if isinstance(exc, ValidationError):
+                error = exc.errors(include_input=False, include_url=False)[0]
+                reasons = {
+                    "bool_type": "참/거짓 값을 입력하세요",
+                    "missing": "필수 항목이 없습니다",
+                    "extra_forbidden": "알 수 없는 항목입니다",
+                    "string_type": "문자열을 입력하세요",
+                    "int_type": "정수를 입력하세요",
+                    "float_type": "숫자를 입력하세요",
+                    "dict_type": "이름과 값으로 된 매핑을 입력하세요",
+                    "list_type": "목록을 입력하세요",
+                    "literal_error": "허용된 값이 아닙니다",
+                    "string_pattern_mismatch": "이름 또는 시간 형식이 올바르지 않습니다",
+                }
+                reason = reasons.get(error["type"], "설정 값의 형식과 범위를 확인하세요")
+                if error["type"] == "value_error":
+                    reason = error["msg"].removeprefix("Value error, ")
+                message = ".".join(map(str, error["loc"])) + ": " + reason
+                node = doc
+                for part in error["loc"]:
+                    try:
+                        locator = node.lc
+                        location = locator.key(part) if isinstance(node, dict) else locator.item(part)
+                        line = location[0] + 1
+                        node = node[part]
+                    except (AttributeError, KeyError, IndexError, TypeError):
+                        break
+            elif isinstance(exc, YAMLError):
+                message = "YAML 형식 오류"
+            self._errors[name] = ConfigError(str(self.path(name)), line, message)
+            return cast(dict[str, Any], self._cache[name][1]) if name in self._cache else {"version": 1}
+        self._errors.pop(name, None)
+        self._cache[name] = stamp, doc
+        return cast(dict[str, Any], doc)
 
     def _atomic_write(self, name: str, text: str) -> None:
         path = self.path(name)
@@ -198,12 +198,14 @@ class ConfigStore:
             return result
 
     def get(self, key: str, default: Any = None) -> Any:
-        value: Any = self.read_yaml("settings.yaml")
-        for part in key.split("."):
-            if not isinstance(value, dict) or part not in value:
-                return default
-            value = value[part]
-        return value
+        # 키 하나를 읽을 때 문서 전체를 복사하지 않는다. 적재 스레드도 자주 불러 잠금을 오래 쥐었다.
+        with self._mutex:
+            value: Any = self._document("settings.yaml")
+            for part in key.split("."):
+                if not isinstance(value, dict) or part not in value:
+                    return default
+                value = value[part]
+            return copy.deepcopy(value)
 
     def set(self, key: str, value: Any) -> None:
         def update(doc: dict[str, Any]) -> None:

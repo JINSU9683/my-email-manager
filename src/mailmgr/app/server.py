@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import signal
@@ -206,8 +207,10 @@ def create_app(settings: Settings) -> FastAPI:
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
             recent_error = {"time": failure[0], "summary": "가져오기 실행 실패"}
+        # 설정이 바뀐 직후의 검사는 무거워 이벤트 루프를 막지 않게 스레드에서 한다.
+        config_errors = await asyncio.to_thread(health_config_errors)
         return {
-            "config_errors": health_config_errors(),
+            "config_errors": config_errors,
             "status": "ok",
             "connected": True,
             "version": __version__,
