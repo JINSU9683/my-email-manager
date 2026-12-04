@@ -1307,32 +1307,48 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
             saved.append(body)
             stage.update(body)
             return route.fulfill(json=stage)
-        return route.fulfill(
-            json={"items": [stage, {"stage": "qa_verify", "endpoint": "ollama", "model": "gemma4:e4b"}]}
-        )
+        reads.append(route.request.url)
+        return route.fulfill(json=stage)
 
-    s.page.route("**/api/llm/stages", stages)
+    reads: list[str] = []
+    model_reads: list[str] = []
+    # 단계 전체 목록은 읽지 않는다(단계 하나만 읽음).
+    listed: list[str] = []
+    s.page.route("**/api/llm/stages", lambda r: (listed.append(r.request.url), r.fulfill(json={"items": []})))
     s.page.route("**/api/llm/stages/qa_main", stages)
     s.page.route(
         "**/api/llm/models",
-        lambda r: r.fulfill(
-            json={
-                "items": [
-                    {"id": 1, "endpoint": "ollama", "model": "gemma4:e4b", "used_by": []},
-                    {"id": 2, "endpoint": "사내", "model": "합성-모델-1", "used_by": []},
-                ]
-            }
+        lambda r: (
+            model_reads.append(r.request.url),
+            r.fulfill(
+                json={
+                    "items": [
+                        {"id": 1, "endpoint": "ollama", "model": "gemma4:e4b", "used_by": []},
+                        {"id": 2, "endpoint": "사내", "model": "합성-모델-1", "used_by": []},
+                    ]
+                }
+            ),
         ),
     )
     s.page.goto(s.origin + "/#ask")
     picker = s.page.get_by_role("button", name="메인 에이전트 모델: gemma4:e4b · ollama")
     s.expect(picker).to_be_enabled()
+    # 탭을 옮겼다 돌아와도 고치기 전에는 다시 받지 않는다.
+    s.page.get_by_role("button", name="판단함", exact=True).click()
+    s.page.get_by_role("button", name="질문", exact=True).click()
+    s.expect(picker).to_be_enabled()
+    assert len(reads) == 1 and len(model_reads) == 1
     picker.click()
     menu = s.page.locator(".qa-root [role=menu]")
     s.expect(menu).to_contain_text("사내")
     s.page.get_by_role("menuitemradio", name="합성-모델-1").click()
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_visible()
     assert saved == [{"endpoint": "사내", "model": "합성-모델-1"}]
+    # 고친 뒤에는 기억을 버려, 탭을 다시 열면 새 값을 받는다.
+    s.page.get_by_role("button", name="판단함", exact=True).click()
+    s.page.get_by_role("button", name="질문", exact=True).click()
+    s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_visible()
+    assert len(reads) == 2 and len(model_reads) == 2 and listed == []
     submit(s, finish=False)
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_disabled()
     s.release.set()

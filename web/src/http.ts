@@ -37,7 +37,29 @@ export function errorMessage(status: number, detail: unknown, url = ''): string 
   return `요청이 거부되었습니다(HTTP ${status}).`
 }
 
+// 설정을 고칠 때만 바뀌는 무거운 읽기(모델 목록 등). 탭을 옮길 때마다 다시 받지 않는다.
+// 이 화면에서 무엇이든 고치는 요청이 나가면 모두 버리고, 새로 고침하면 처음부터 받는다.
+const kept = new Map<string, Promise<unknown>>()
+
+export function cachedRequest<T>(url: string): Promise<T> {
+  let value = kept.get(url)
+  if (!value) {
+    value = request<T>(url, undefined, undefined, 'GET')
+    kept.set(url, value)
+    value.catch(() => { if (kept.get(url) === value) kept.delete(url) })
+  }
+  return value as Promise<T>
+}
+
 export async function request<T>(url: string, body?: unknown, signal?: AbortSignal, method = 'POST'): Promise<T> {
+  const changes = method !== 'GET' && !(body === undefined && method === 'POST')
+  if (changes) kept.clear()
+  try { return await send<T>(url, body, signal, method) }
+  // 고치는 동안 받아 둔 옛 값도 버린다.
+  finally { if (changes) kept.clear() }
+}
+
+async function send<T>(url: string, body: unknown, signal: AbortSignal | undefined, method: string): Promise<T> {
   const response = await fetch(`/api${url}`, body === undefined && method === 'POST' ? { signal } : {
     method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal,
   })

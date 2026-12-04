@@ -108,6 +108,11 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
     def listing() -> dict[str, Any]:
         return {"items": [describe(st) for st in list_stages(get_store().config)]}
 
+    @router.get("/stages/{stage}")
+    def single(stage: str) -> dict[str, Any]:
+        # 질문 탭 모델 단추처럼 단계 하나만 필요한 화면이 전체 목록을 읽지 않게 한다.
+        return describe(read(stage))
+
     @router.put("/stages/{stage}")
     def update(stage: str, body: StageIn) -> dict[str, Any]:
         return change(stage, body.model_dump(exclude_unset=True))

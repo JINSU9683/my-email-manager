@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Check, ChevronDown, Cpu } from 'lucide-react'
-import { request } from './http'
+import { cachedRequest, request } from './http'
 import type { ModelItem } from './llm-settings.tsx'
 import { usePortalContainer } from './components/qa-root'
 import { Button } from './components/ui/button'
@@ -22,8 +22,9 @@ export function MainModelPicker({ disabled, onError, open, onOpenChange }: {
   // 읽기 실패는 질문을 막지 않으므로 경고 대신 고르기만 끈다(단추 이름으로 알린다).
   useEffect(() => {
     let cancelled = false
-    void Promise.all([request<{ items: MainStage[] }>('/llm/stages'), request<{ items: ModelItem[] }>('/llm/models')])
-      .then(([stages, list]) => { if (!cancelled) { setCurrent(stages.items.find(s => s.stage === 'qa_main') ?? null); setModels(list.items) } })
+    // 단계 전체 목록(프롬프트 포함)이 아니라 qa_main 하나만 읽고, 둘 다 고칠 때까지 기억해 둔다.
+    void Promise.all([cachedRequest<MainStage>('/llm/stages/qa_main'), cachedRequest<{ items: ModelItem[] }>('/llm/models')])
+      .then(([stage, list]) => { if (!cancelled) { setCurrent(stage); setModels(list.items) } })
       .catch(() => {})
     return () => { cancelled = true }
   }, [])
