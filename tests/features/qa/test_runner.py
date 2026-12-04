@@ -432,6 +432,33 @@ def test_errors_map_to_code_without_message(qa_store, caplog, error, code):
     runner.close()
 
 
+def test_failure_logs_type_and_location_without_message(qa_store, caplog):
+    """원인을 다른 PC에서도 찾을 수 있게 예외 종류·위치는 남기고 메시지는 남기지 않는다."""
+    runner = make_runner(qa_store, setup(KeyError("비밀 답변")))
+    with caplog.at_level("WARNING", logger="mailmgr.features.qa.runner"):
+        _, tid = runner.start(None, "비밀 질문")
+        assert wait_done(runner, tid)["error"] == "internal"
+    runner.close()
+    records = [r for r in caplog.records if r.getMessage().startswith("qa_turn_failed")]
+    assert len(records) == 1
+    line = records[0].getMessage()
+    assert f"turn_id={tid}" in line and "error=internal" in line and "exception=KeyError" in line
+    assert "fakes.py:" in line
+    assert "비밀" not in caplog.text and records[0].exc_info is None
+
+
+def test_failure_traceback_goes_to_trace_only_when_enabled(qa_store, monkeypatch):
+    from mailmgr.features.qa import trace
+
+    monkeypatch.setenv("MAILMGR_QA_TRACE", "1")
+    runner = make_runner(qa_store, setup(KeyError("비밀 답변")))
+    _, tid = runner.start(None, "질문")
+    wait_done(runner, tid)
+    runner.close()
+    lines = [line for line in trace.read(qa_store.data_dir, tid) if '"kind": "error"' in line]
+    assert len(lines) == 1 and "KeyError" in lines[0] and "비밀 답변" in lines[0]
+
+
 def test_source_gone_fails_turn(qa_store, chat_db):
     deps = setup(
         tool("list_mails"),
