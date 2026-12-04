@@ -1,8 +1,8 @@
 ---
 type: Execution Plan
 title: 답 검토 합치기
-description: 제출 뒤 점검(규칙 4·11·12·5)과 근거 확인을 review 노드 하나로 합치고, 사유를 묶어 턴당 최대 2번 되돌려 메인 호출 수와 응답 시간을 줄인다
-status: planned
+description: (보류 2026-12-05, 측정에서 턴 시간이 늘어 병합하지 않음) 제출 뒤 점검과 근거 확인을 review 노드 하나로 합치는 계획
+status: draft
 last_updated: 2026-12-05
 ---
 
@@ -16,7 +16,7 @@ last_updated: 2026-12-05
 
 **Tech Stack:** Python 3.12, LangGraph `StateGraph`, pytest(가짜 `FakeLlm`), React(`web/src/qa-process.tsx`)
 
-**Spec:** [질문 탭 설계 — 답 검토 합치기](../design-docs/agent-qa-design.md#답-검토-합치기-2026-12-05-사용자-결정-승인-대기). 계획과 설계가 다르면 설계를 따르고 조정자에게 알린다.
+**Spec:** [질문 탭 설계 — 답 검토 합치기](../design-docs/agent-qa-design.md#답-검토-합치기-2026-12-05-사용자-결정-측정-뒤-보류). 계획과 설계가 다르면 설계를 따르고 조정자에게 알린다.
 
 ## 측정한 출발점
 
