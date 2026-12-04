@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { HttpError, request } from './http.ts'
+import { HttpError, cachedRequest, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
 import { AnswerMarkdown } from './markdown.tsx'
 import { ViewerContent } from './viewer.tsx'
@@ -143,11 +143,11 @@ function AskContent() {
   const [startDate, setStartDate] = useState<string | null>(null)
   useEffect(() => { void request<{ date: string | null }>('/settings/start-date').then((value) => setStartDate(value.date)).catch(() => {}) }, [])
   useEffect(() => {
-    const controller = new AbortController()
-    void request<{ agents: { stage: string; skills: ListedSkill[] | null }[] }>('/qa/tools', undefined, controller.signal)
-      .then(({ agents }) => setSkills(skillCommands(agents.find(agent => agent.stage === 'qa_main')?.skills ?? [])))
+    let cancelled = false
+    void cachedRequest<{ agents: { stage: string; skills: ListedSkill[] | null }[] }>('/qa/tools')
+      .then(({ agents }) => { if (!cancelled) setSkills(skillCommands(agents.find(agent => agent.stage === 'qa_main')?.skills ?? [])) })
       .catch(() => {})
-    return () => controller.abort()
+    return () => { cancelled = true }
   }, [])
   const imageDialog = useRef<HTMLDialogElement>(null)
   const selectedTurn = conversation?.turns.find(t => t.id === selection?.turnId)

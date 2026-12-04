@@ -55,3 +55,30 @@ def test_health_reuses_connection_and_rechecks_only_changed_files(tmp_path: Path
         )
         prompt.unlink()
         assert client.get("/api/health").json()["config_errors"] == []
+
+
+def test_health_config_version_changes_only_when_config_files_change(tmp_path: Path) -> None:
+    """화면은 이 값이 바뀔 때만 기억해 둔 설정 읽기를 버린다(스킬·프롬프트 .md 포함)."""
+    import os
+    import time
+
+    settings = Settings(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    with (
+        patch.object(SearchRuntime, "start_warmup"),
+        patch.object(BuildWorker, "start"),
+        TestClient(server.create_app(settings), base_url="http://127.0.0.1:8765") as client,
+    ):
+        first = client.get("/api/health").json()["config_version"]
+        assert first and client.get("/api/health").json()["config_version"] == first
+        assert (
+            client.post("/api/settings/mailbox", json={"show_interpretation_pending": True}).status_code
+            == 200
+        )
+        second = client.get("/api/health").json()["config_version"]
+        assert second != first
+        skill = settings.config_dir / "skills" / "합성" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: 합성\ndescription: 시험\n---\n본문\n", encoding="utf-8")
+        later = time.time_ns() + 10**9
+        os.utime(skill, ns=(later, later))
+        assert client.get("/api/health").json()["config_version"] != second

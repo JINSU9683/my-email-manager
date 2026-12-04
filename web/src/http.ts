@@ -37,7 +37,37 @@ export function errorMessage(status: number, detail: unknown, url = ''): string 
   return `요청이 거부되었습니다(HTTP ${status}).`
 }
 
+// 설정 파일만으로 정해지는 읽기(모델·단계·도구 목록 등). 탭을 옮길 때마다 다시 받지 않는다.
+// 상태 확인(/health)이 알려 주는 설정 버전이 바뀌거나(파일을 직접 고친 경우 포함),
+// 이 화면에서 무엇이든 고치는 요청이 나가면 모두 버린다.
+const kept = new Map<string, Promise<unknown>>()
+let configVersion: string | undefined
+
+export function noteConfigVersion(version: string | undefined) {
+  if (!version) return
+  if (configVersion !== undefined && configVersion !== version) kept.clear()
+  configVersion = version
+}
+
+export function cachedRequest<T>(url: string): Promise<T> {
+  let value = kept.get(url)
+  if (!value) {
+    value = request<T>(url, undefined, undefined, 'GET')
+    kept.set(url, value)
+    value.catch(() => { if (kept.get(url) === value) kept.delete(url) })
+  }
+  return value as Promise<T>
+}
+
 export async function request<T>(url: string, body?: unknown, signal?: AbortSignal, method = 'POST'): Promise<T> {
+  const changes = method !== 'GET' && !(body === undefined && method === 'POST')
+  if (changes) kept.clear()
+  try { return await send<T>(url, body, signal, method) }
+  // 고치는 동안 받아 둔 옛 값도 버린다.
+  finally { if (changes) kept.clear() }
+}
+
+async function send<T>(url: string, body: unknown, signal: AbortSignal | undefined, method: string): Promise<T> {
   const response = await fetch(`/api${url}`, body === undefined && method === 'POST' ? { signal } : {
     method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal,
   })

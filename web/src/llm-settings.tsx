@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { request } from './http.ts'
+import { cachedRequest, request } from './http.ts'
 import { REQUIRED_OLLAMA_MODELS } from './lib/ollama.ts'
 import { FieldHint, Titled } from './info.tsx'
 import { useHint } from './hint.tsx'
@@ -47,7 +47,7 @@ function ModelList({ revision, onChanged }: { revision: number; onChanged: () =>
   const [pending, setPending] = useState(false)
   useEffect(() => {
     let cancelled = false
-    void Promise.all([request<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints')])
+    void Promise.all([cachedRequest<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints')])
       .then(([models, eps]) => { if (!cancelled) { setItems(models.items); setEndpoints(eps.items); setEndpoint(current => eps.items.some(ep => ep.name === current) ? current : eps.items[0]?.name ?? '') } })
       .catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }
@@ -265,11 +265,11 @@ export function Stages({ revision, group = 'general', onCliUseChanged }: {
   const [history, setHistory] = useState<History[] | null>(null)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
-  useEffect(() => { let cancelled = false; void request<{ items: Stage[] }>('/llm/stages').then(stages => { if (!cancelled) { setItems(stages.items); setDraft(stages.items.find(s => s.stage === selected) ?? null); setHistory(null) } }).catch(e => { if (!cancelled) setMessage(errorText(e)) }); return () => { cancelled = true } }, [selected])
+  useEffect(() => { let cancelled = false; void cachedRequest<{ items: Stage[] }>('/llm/stages').then(stages => { if (!cancelled) { setItems(stages.items); setDraft(stages.items.find(s => s.stage === selected) ?? null); setHistory(null) } }).catch(e => { if (!cancelled) setMessage(errorText(e)) }); return () => { cancelled = true } }, [selected])
   // 연결·모델 목록이 바뀌어도 고치던 단계 내용은 그대로 두고 선택지만 새로 읽는다.
   useEffect(() => {
     let cancelled = false
-    void Promise.all([request<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints')])
+    void Promise.all([cachedRequest<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints')])
       .then(([list, eps]) => { if (!cancelled) { setModels(list.items); setEndpoints(eps.items) } })
       .catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }

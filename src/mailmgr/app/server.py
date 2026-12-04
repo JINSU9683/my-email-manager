@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import os
 import signal
+import time
 from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
@@ -102,17 +105,21 @@ def create_app(settings: Settings) -> FastAPI:
     errors = RecentErrors()
     config_stamp: tuple[tuple[str, int, int], ...] | None = None
     config_errors: list[dict[str, object]] = []
+    config_version = ""
+    # 다시 켜면(업그레이드 포함) 패키지 기본값이 바뀔 수 있어 화면이 기억한 설정 읽기를 버리게 한다.
+    started = f"{os.getpid()}:{time.time_ns()}"
 
-    def health_config_errors() -> list[dict[str, object]]:
-        nonlocal config_stamp, config_errors
+    def health_config_errors() -> tuple[list[dict[str, object]], str]:
+        nonlocal config_stamp, config_errors, config_version
         config = holder["store"].config
         stamp = _config_stamp(config.config_dir)
         if stamp != config_stamp:
             load_rules(config)
             list_stages(config)
             config_errors = [asdict(error) for error in config.errors()]
+            config_version = hashlib.sha256(repr((started, stamp)).encode()).hexdigest()[:16]
             config_stamp = stamp
-        return config_errors
+        return config_errors, config_version
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -206,8 +213,12 @@ def create_app(settings: Settings) -> FastAPI:
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
             recent_error = {"time": failure[0], "summary": "가져오기 실행 실패"}
+        # 설정이 바뀐 직후의 검사는 무거워 이벤트 루프를 막지 않게 스레드에서 한다.
+        config_errors, config_version = await asyncio.to_thread(health_config_errors)
         return {
-            "config_errors": health_config_errors(),
+            "config_errors": config_errors,
+            # 설정 폴더(.yaml·.md)가 바뀌면 달라진다. 화면은 이 값으로 기억한 설정 읽기를 버린다.
+            "config_version": config_version,
             "status": "ok",
             "connected": True,
             "version": __version__,
