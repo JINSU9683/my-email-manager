@@ -22,7 +22,9 @@ _REQUIRED = re.compile(
     r"|(?P<slash_month>\d{1,2})/(?P<slash_day>\d{1,2})(?!\d)"
     r"|(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일"
     r"|(?P<hour>\d{1,2}):(?P<minute>\d{2})(?!\d)"
-    r"|(?P<code>(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])[a-z0-9]+(?:-[a-z0-9]+)*)"
+    r"|(?P<code>(?<![a-z0-9]-)(?=[a-z0-9])"
+    r"(?=(?:[a-z0-9]|-(?=[a-z0-9]))*[a-z])(?=(?:[a-z0-9]|-(?=[a-z0-9]))*[0-9])"
+    r"[a-z0-9]+(?:-[a-z0-9]+)*)"
     r"|(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<scale>[만억])?"
     r"|(?P<word>[a-z]{3,})(?![a-z0-9])"
     r")"
@@ -30,7 +32,10 @@ _REQUIRED = re.compile(
 _HANGUL = re.compile(r"[가-힣]{2,}")
 _PARTICLES = ("에서", "으로", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도")
 _ABSENCE_SOURCE = re.compile(r"메일|원문|근거|자료|첨부")
-_ABSENCE = re.compile(r"찾지 못했|확인할 수 없|확인되지 않|명시되(?:어 있)?지 않|언급되지 않|나와 있지 않")
+_ABSENCE = re.compile(
+    r"(?:찾지 못했|확인할 수 없|확인되지 않|명시되(?:어 있)?지 않|언급되지 않|나와 있지 않)"
+    r"(?:았|었)?(?:습니다|다|음)?[.!?。！？…,'\"”’)\]」』*_\s]*$"
+)
 
 
 @dataclass(frozen=True)
@@ -119,8 +124,8 @@ def attribute(
     max_new: int = MAX_NEW_EVIDENCE,
 ) -> Attribution:
     """장부 근거를 먼저 고르고, 필요한 경우에만 본 메일의 줄을 확인한다."""
-    numbers = sorted(ledger.numbers)
-    existing = {number: tokens(evidence_text(ledger.get(number))) for number in numbers}
+    known = ledger.numbers
+    existing: dict[int, Tokens] | None = None
     lines: list[tuple[MailSource, str, Tokens]] | None = None
     registered: dict[tuple[int, str], int | None] = {}
     new_left = min(max_new, MAX_NEW_EVIDENCE)
@@ -133,8 +138,10 @@ def attribute(
             continue
         claim = tokens(text)
         if claim.required:
+            if existing is None:
+                existing = {number: tokens(evidence_text(ledger.get(number))) for number in sorted(known)}
             candidates = sorted(
-                (number for number in numbers if claim.required <= existing[number].required),
+                (number for number, candidate in existing.items() if claim.required <= candidate.required),
                 key=lambda number: -len(claim.support & existing[number].support),
             )[:MAX_CANDIDATES]
         else:
@@ -143,7 +150,7 @@ def attribute(
                     number
                     for unit in neighbor_units(draft, index)
                     for number in draft.units[unit].evidence
-                    if number in existing
+                    if number in known
                 )
             )[:MAX_CANDIDATES]
         if candidates:

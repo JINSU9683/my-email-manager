@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from bisect import bisect_left, bisect_right
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
@@ -12,10 +11,10 @@ from mailmgr.features.qa.domain.ledger import Evidence, Ledger
 
 _MARKER = re.compile(r"(?<!!)\[(\d+(?:\s*,\s*\d+)*)\](?!\()")
 _MARKERS = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+")
-_LIST = re.compile(r"^(\s*)(?:[-+*]|\d+[.)])\s+")
+_LIST = re.compile(r"^(\s*)([-+*]|\d+[.)])\s+")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _BOLD_HEADING = re.compile(r"\*\*(?=\S)([^*\r\n]{1,40})(?<=\S)\*\*:?")
-_BLANK_LINE = re.compile(r"(?<=\n)[^\S\n]*\n")
+_NEXT_LIST_ITEM = re.compile(r"[^\S\r\n]*(?:\r\n|\r|\n)[ \t]*(?:[-+*]|\d+[.)])[ \t]+")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
 _INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
 _INTERNAL_TOKEN = rf"(?:`{_INTERNAL_ID}`|{_INTERNAL_ID})"
@@ -30,7 +29,7 @@ _SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
 # 출처 표시 바로 뒤의 문장부호·닫는 괄호는 단위가 아니라 앞 단위의 꼬리다.
 _SENTENCE_END = re.compile(r"[.!?。！？](?=\s|$)")
 _TAIL = re.compile(r"[.,;:!?。、，；：！？…)\]}\"'”’」』》〉]+")
-_TRAILING = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+(" + _TAIL.pattern + r")\s*$")
+_TRAILING = re.compile(_MARKERS.pattern + "(" + _TAIL.pattern + r")\s*(?:" + _MARKERS.pattern + r")?$")
 
 
 @dataclass(frozen=True)
@@ -117,6 +116,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
     pieces: list[_Piece] = []
     positions: list[int] = []
     bounds: list[tuple[int, int]] = []  # _order에 든 단위의 원문 범위
+    scopes: list[int | tuple[str, int] | None] = []  # 문단 번호 또는 목록 기호와 들여쓰기
     spans: list[tuple[int, int]] = []
     structures: list[tuple[int, int, int]] = []  # piece, first line, exclusive last line
     lines = markdown.splitlines()
@@ -151,6 +151,8 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         if not clean or _TAIL.fullmatch(re.sub(r"\s+", "", clean)):
             return
         bounds.append((start, end))
+        item = _LIST.match(prefix)
+        scopes.append((item[2][-1], len(item[1])) if item else paragraph)
         if evidence:
             previous = len(units)
             order.append(previous)
@@ -331,7 +333,15 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         pieces[index] = replace(
             pieces[index], dependents=tuple(n for n, pos in enumerate(positions) if first < pos < last)
         )
-    blanks = [match.start() for match in _BLANK_LINE.finditer(markdown)]
+
+    def adjacent(first: int, second: int) -> bool:
+        scope = scopes[first]
+        if scope is None or scope != scopes[second]:
+            return False
+        if isinstance(scope, int):
+            return True
+        return _NEXT_LIST_ITEM.fullmatch(markdown, bounds[first][1], bounds[second][0]) is not None
+
     neighbors = []
     for index, unit in enumerate(order):
         if not isinstance(unit, str):
@@ -342,8 +352,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 for other in (index - 1, index + 1)
                 if 0 <= other < len(order)
                 and isinstance(neighbor := order[other], int)
-                and bisect_left(blanks, bounds[max(index, other)][0])
-                == bisect_right(blanks, bounds[min(index, other)][1])
+                and adjacent(min(index, other), max(index, other))
             )
         )
     return Draft(
@@ -385,7 +394,7 @@ def annotate(markdown: str, draft: Draft, cite: Mapping[int, Sequence[int]], dro
 
 
 def neighbor_units(draft: Draft, index: int) -> tuple[int, ...]:
-    """빈 줄을 건너지 않는 앞뒤 사실 단위의 첨자를 돌려준다."""
+    """같은 문단이나 목록의 바로 앞뒤 사실 단위 첨자를 돌려준다."""
     return draft._neighbors[index] if draft._neighbors else ()
 
 

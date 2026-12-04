@@ -110,7 +110,7 @@ def test_events_observe_graph_without_changing_answer():
     )
 
 
-def test_final_and_unsourced_events():
+def test_final_and_unsourced_verification_events():
     events = []
     run(
         "몇 통?",
@@ -120,12 +120,20 @@ def test_final_and_unsourced_events():
             tool("submit_answer", answer="", not_found=[]),
         ),
         event=events.append,
-        budget=Budget(max_calls=2),
+        budget=Budget(max_calls=3),
     )
-    assert [e["outcome"] for e in events if e["type"] == "draft"] == ["unsourced", "final"]
-    unsourced = next(e for e in events if e["type"] == "draft" and e["outcome"] == "unsourced")
+    assert [e["outcome"] for e in events if e["type"] == "draft"] == ["accepted", "verify", "accepted"]
+    unsourced = next(e for e in events if e["type"] == "draft" and e["outcome"] == "verify")
     assert unsourced["unsourced_count"] == 1
     assert "missing" not in unsourced
+    events.clear()
+    run(
+        "몇 통?",
+        deps=setup(tool("list_mails"), tool("submit_answer", answer="근거 없음", not_found=[])),
+        event=events.append,
+        budget=Budget(max_calls=1),
+    )
+    assert [e["outcome"] for e in events if e["type"] == "draft"] == ["final"]
 
 
 def test_buffer_bounds_and_end():
@@ -307,6 +315,7 @@ def test_observation_keeps_rejected_draft_sources_without_changing_answer():
         deps=setup(
             tool("thread_status", id="mail:1", view="overview"),
             tool("submit_answer", answer="synthetic [2]\n\nunsourced", not_found=[]),
+            {"units": []},
             tool("submit_answer", answer="", not_found=[]),
         ),
         event=events.append,
@@ -314,7 +323,8 @@ def test_observation_keeps_rejected_draft_sources_without_changing_answer():
     )
     assert result.answer.mail_ids == ()
     assert observed[0].mail_ids == frozenset({1})
-    assert any(e.get("outcome") == "unsourced" for e in events)
+    [rejected] = [e for e in events if e.get("outcome") == "verify"]
+    assert rejected["unsourced_count"] == rejected["removed_count"] == 1
 
 
 def test_main_text_beside_native_tool_call_is_an_event_before_the_tool():

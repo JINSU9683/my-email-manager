@@ -37,6 +37,7 @@ def test_absence_sentence():
     assert is_absence("첨부 내용은 메일에서 찾지 못했습니다.")
     assert is_absence("반송 사유는 원문에 명시되지 않았습니다.")
     assert not is_absence("보정값은 승인되지 않았습니다.")
+    assert not is_absence("자료에서 확인되지 않았지만 담당자가 승인했습니다.")
 
 
 def test_evidence_text_includes_table_and_calculation_context():

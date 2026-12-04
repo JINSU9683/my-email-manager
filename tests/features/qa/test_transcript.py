@@ -198,7 +198,7 @@ def test_excluded_mail_content_not_sent(qa_store, chat_db):
     runner, cid, _ = first(qa_store, first_deps(draft=f"{BODY} [2]"))
     try:
         rejected = tool("submit_answer", answer="이전 자료 [2]", not_found=[])
-        deps = setup(rejected, rejected, outcomes=[SearchOutcome((), False)])
+        deps = setup(rejected, rejected, rejected, outcomes=[SearchOutcome((), False)])
         deps.read.mails.clear()
         deps, turn = following(runner, cid, deps)
         sent = "\n".join(str(m.content) + repr(getattr(m, "tool_calls", [])) for m in main_messages(deps, 0))

@@ -39,6 +39,20 @@ def test_neighbor_units_stop_at_blank_line() -> None:
     assert neighbor_units(draft, 1) == ()
 
 
+@pytest.mark.parametrize("separator", ["## 제목", "**제목**", "---"])
+def test_neighbor_units_do_not_cross_section_lines(separator: str) -> None:
+    draft = parse_draft(f"- 앞 사실 [1]\n{separator}\n- 뒷 사실", known=[1])
+    assert draft.unsourced == ("뒷 사실",)
+    assert neighbor_units(draft, 0) == ()
+
+
+def test_neighbor_units_stay_in_same_list_or_paragraph() -> None:
+    draft = parse_draft("앞 문단 [1]\n- 목록 하나\n- 목록 둘 [2]\n뒷 문단", known=[1, 2])
+    assert draft.unsourced == ("목록 하나", "뒷 문단")
+    assert neighbor_units(draft, 0) == (1,)
+    assert neighbor_units(draft, 1) == ()
+
+
 def test_spans_preserve_crlf_offsets_and_drop_numbered_item() -> None:
     md = "요약 [1]\r\n\r\n1. 지울 내용\r\n2. 남길 내용\r\n   계속되는 내용"
     draft = parse_draft(md, known=[1])
@@ -55,6 +69,8 @@ def test_annotate_with_unknown_marker_before_punctuation() -> None:
     assert annotated == "사실입니다 [99]. [1]"
     parsed = parse_draft(annotated, known=[1])
     assert parsed.unsourced == () and parsed.units[0].evidence == (1,)
+    assert parsed.units[0].text == draft.unsourced[0]
+    assert parsed.units[0].suffix == "."
 
 
 def test_paragraph_units_split_at_markers() -> None:
