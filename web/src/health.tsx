@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { HttpError, request } from './http.ts'
+import { HttpError, noteConfigVersion, request } from './http.ts'
 import { HEALTH_REFRESH_EVENT } from './lib/health-refresh.ts'
 
 type Health = {
   config_errors?: { file: string; line: number; message: string }[]
+  config_version?: string
   recent_error?: { time: string; summary: string } | null
   search_warmup?: { ready: boolean }
   build?: { id: number; state: string; kind: string | null; pause_reason?: string | null; cancelling?: boolean
@@ -37,6 +38,7 @@ export function HealthBadge({ onNavigate }: { onNavigate: (target?: string) => v
       const timeout = window.setTimeout(() => controller.abort(), 4500)
       try {
         const data = await request<Health>('/health', undefined, controller.signal)
+        noteConfigVersion(data.config_version)
         if (!disposed && pending === controller) { setHealth(data); setOffline(false) }
       } catch (e) {
         if (!disposed && pending === controller) {

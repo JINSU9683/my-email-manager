@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { request } from './http.ts'
+import { cachedRequest, request } from './http.ts'
 import type { Endpoint, ModelItem } from './llm-settings.tsx'
 import { Titled } from './info.tsx'
 import { useHint } from './hint.tsx'
@@ -19,7 +19,7 @@ export function QaStageModels({ onChanged, revision = 0, intro, title = '한꺼�
   const [message, setMessage] = useState('')
   useEffect(() => {
     let cancelled = false
-    void Promise.all([request<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints'), request<{ items: StageRow[] }>('/llm/stages')])
+    void Promise.all([cachedRequest<{ items: ModelItem[] }>('/llm/models'), request<{ items: Endpoint[] }>('/llm/endpoints'), cachedRequest<{ items: StageRow[] }>('/llm/stages')])
       .then(([list, eps, stages]) => {
         if (cancelled) return
         setModels(list.items); setEndpoints(eps.items)
@@ -64,7 +64,7 @@ export function StageGroupModels({ revision = 0 }: { revision?: number }) {
   const [message, setMessage] = useState('')
   useEffect(() => {
     let cancelled = false
-    void Promise.all([request<{ items: ModelItem[] }>('/llm/models'), request<{ items: StageRow[] }>('/llm/stages')])
+    void Promise.all([cachedRequest<{ items: ModelItem[] }>('/llm/models'), cachedRequest<{ items: StageRow[] }>('/llm/stages')])
       .then(([list, rows]) => { if (!cancelled) { setModels(list.items); setStages(rows.items); setChoice({}) } })
       .catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }

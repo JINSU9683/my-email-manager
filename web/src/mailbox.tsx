@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FilterChip } from './filter-chip.tsx'
-import { request } from './http.ts'
+import { cachedRequest, request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
 import { MailListContent } from './mail-list.tsx'
 import { RECORD_ONLY_HINT } from './lib/labels.ts'
@@ -193,7 +193,7 @@ export function MailboxSettings() {
   const [error, setError] = useState('')
   useEffect(() => {
     let live = true
-    void request<{ show_interpretation_pending: boolean }>('/settings/mailbox').then(value => { if (live) setEnabled(value.show_interpretation_pending) }).catch(e => { if (live) setError(String(e)) })
+    void cachedRequest<{ show_interpretation_pending: boolean }>('/settings/mailbox').then(value => { if (live) setEnabled(value.show_interpretation_pending) }).catch(e => { if (live) setError(String(e)) })
     void request<{ block_external_images: boolean }>('/settings/viewer').then(value => { if (live) setBlockImages(value.block_external_images) }).catch(e => { if (live) setError(String(e)) })
     return () => { live = false }
   }, [])

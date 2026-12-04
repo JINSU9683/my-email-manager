@@ -37,9 +37,17 @@ export function errorMessage(status: number, detail: unknown, url = ''): string 
   return `요청이 거부되었습니다(HTTP ${status}).`
 }
 
-// 설정을 고칠 때만 바뀌는 무거운 읽기(모델 목록 등). 탭을 옮길 때마다 다시 받지 않는다.
-// 이 화면에서 무엇이든 고치는 요청이 나가면 모두 버리고, 새로 고침하면 처음부터 받는다.
+// 설정 파일만으로 정해지는 읽기(모델·단계·도구 목록 등). 탭을 옮길 때마다 다시 받지 않는다.
+// 상태 확인(/health)이 알려 주는 설정 버전이 바뀌거나(파일을 직접 고친 경우 포함),
+// 이 화면에서 무엇이든 고치는 요청이 나가면 모두 버린다.
 const kept = new Map<string, Promise<unknown>>()
+let configVersion: string | undefined
+
+export function noteConfigVersion(version: string | undefined) {
+  if (!version) return
+  if (configVersion !== undefined && configVersion !== version) kept.clear()
+  configVersion = version
+}
 
 export function cachedRequest<T>(url: string): Promise<T> {
   let value = kept.get(url)

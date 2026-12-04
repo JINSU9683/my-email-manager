@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { request } from './http.ts'
+import { cachedRequest, request } from './http.ts'
 import { refreshHealth } from './lib/health-refresh.ts'
 import { SearchQuality } from './search-quality.tsx'
 import { MailboxSettings } from './mailbox.tsx'
@@ -71,18 +71,20 @@ function waveLine(build: Build) {
   return `배치 ${waves.current.toLocaleString('ko-KR')} / ${waves.total.toLocaleString('ko-KR')} 처리 중${waves.period ? ` · ${waves.period.from} ~ ${waves.period.to} 메일` : ''}${nowText(build)}`
 }
 
-function useRemote<T>(url: string) {
+// cached: 설정 파일만으로 정해지는 읽기. 설정 버전이 바뀌거나 무언가 고칠 때까지 다시 받지 않는다.
+function useRemote<T>(url: string, cached = false) {
   const [data, setData] = useState<T | null>(null)
   const [error, setError] = useState('')
+  const load = useCallback((): Promise<T> => cached ? cachedRequest<T>(url) : request<T>(url), [url, cached])
   const refresh = useCallback(async () => {
-    try { setData(await request<T>(url)); setError('') }
+    try { setData(await load()); setError('') }
     catch (e) { setError(String(e)) }
-  }, [url])
+  }, [load])
   useEffect(() => {
     let cancelled = false
-    void request<T>(url).then((value) => { if (!cancelled) setData(value) }).catch((e: unknown) => { if (!cancelled) setError(String(e)) })
+    void load().then((value) => { if (!cancelled) setData(value) }).catch((e: unknown) => { if (!cancelled) setError(String(e)) })
     return () => { cancelled = true }
-  }, [url])
+  }, [load])
   return { data, error, refresh }
 }
 
@@ -122,7 +124,7 @@ function AiNowButton({ remaining, onMessage }: { remaining: number; onMessage: (
 }
 
 function InterpretationWindowPanel() {
-  const { data, error, refresh } = useRemote<InterpretationWindow>('/settings/interpretation-window')
+  const { data, error, refresh } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
   const [input, setInput] = useState<InterpretationWindow | null>(null)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
@@ -150,7 +152,7 @@ function InterpretationWindowPanel() {
 
 // 해석 단계가 모두 사내·외부 API일 때 동시에 해석할 항목 수(첨부 설계 "외부 API 동시 해석").
 function InterpretationParallelPanel() {
-  const { data, error, refresh } = useRemote<{ parallel: number }>('/settings/interpretation-parallel')
+  const { data, error, refresh } = useRemote<{ parallel: number }>('/settings/interpretation-parallel', true)
   const [input, setInput] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
@@ -180,7 +182,7 @@ const TASK_NAME: Record<string, string> = { hourly: '1시간 수집', nightly: '
 
 function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onComplete?: () => Promise<void> }) {
   const { data, error, refresh } = useRemote<{ items: ScheduledTask[]; morning: string }>('/schedule')
-  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window')
+  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
   const [morningInput, setMorning] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -282,7 +284,7 @@ function Environment() {
 
 export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?: (has: boolean) => void; showBuilds?: boolean }) {
   const { data, error, refresh } = useRemote<{ items: Source[]; interpretation: InterpretationBacklog; office_pending: number }>('/sources')
-  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window')
+  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
   const [paths, setPaths] = useState('')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -348,7 +350,7 @@ function expanded(build: Build, index: number) {
 const STAGE_STATE: Record<string, string> = { queued: '대기', running: '진행', partial: '일부 완료', done: '완료', failed: '오류' }
 
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
-  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window')
+  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
   const { data, error, refresh } = useRemote<{ items: Build[]; stages?: StageProgress[]; recent_errors?: { time: string; summary: string; stage?: string | null }[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -455,7 +457,8 @@ function ConfigErrors() {
   const [status, setStatus] = useState<{ config_dir: string; errors: { file: string; line: number; message: string }[] } | null>(null)
   useEffect(() => {
     let disposed = false
-    const refresh = () => request<{ config_dir: string; errors: { file: string; line: number; message: string }[] }>('/settings/config').then(data => { if (!disposed) setStatus(data) }).catch(() => {})
+    // 설정 버전이 바뀔 때만 서버에 다시 묻는다(5초마다 부르지만 그 사이에는 기억한 값).
+    const refresh = () => cachedRequest<{ config_dir: string; errors: { file: string; line: number; message: string }[] }>('/settings/config').then(data => { if (!disposed) setStatus(data) }).catch(() => {})
     void refresh()
     const timer = window.setInterval(() => void refresh(), 5000)
     return () => { disposed = true; window.clearInterval(timer) }

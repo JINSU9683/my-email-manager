@@ -1330,14 +1330,32 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
             ),
         ),
     )
+    version = {"value": "v1"}
+    s.page.route(
+        "**/api/health",
+        lambda r: r.fulfill(
+            json={"status": "ok", "version": "synthetic", "config_version": version["value"]}
+        ),
+    )
     s.page.goto(s.origin + "/#ask")
     picker = s.page.get_by_role("button", name="메인 에이전트 모델: gemma4:e4b · ollama")
     s.expect(picker).to_be_enabled()
-    # 탭을 옮겼다 돌아와도 고치기 전에는 다시 받지 않는다.
-    s.page.get_by_role("button", name="판단함", exact=True).click()
-    s.page.get_by_role("button", name="질문", exact=True).click()
+
+    def revisit():
+        s.page.get_by_role("button", name="판단함", exact=True).click()
+        s.page.get_by_role("button", name="질문", exact=True).click()
+
+    # 탭을 옮겼다 돌아와도 설정이 그대로면 다시 받지 않는다.
+    revisit()
     s.expect(picker).to_be_enabled()
     assert len(reads) == 1 and len(model_reads) == 1
+    # 설정 파일을 직접 고쳐 상태 확인의 설정 버전이 바뀌면 다음 방문에 다시 받는다.
+    version["value"] = "v2"
+    with s.page.expect_response("**/api/health"):
+        s.page.evaluate("window.dispatchEvent(new Event('mailmgr:health-refresh'))")
+    revisit()
+    s.expect(picker).to_be_enabled()
+    assert len(reads) == 2 and len(model_reads) == 2
     picker.click()
     menu = s.page.locator(".qa-root [role=menu]")
     s.expect(menu).to_contain_text("사내")
@@ -1345,10 +1363,9 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_visible()
     assert saved == [{"endpoint": "사내", "model": "합성-모델-1"}]
     # 고친 뒤에는 기억을 버려, 탭을 다시 열면 새 값을 받는다.
-    s.page.get_by_role("button", name="판단함", exact=True).click()
-    s.page.get_by_role("button", name="질문", exact=True).click()
+    revisit()
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_visible()
-    assert len(reads) == 2 and len(model_reads) == 2 and listed == []
+    assert len(reads) == 3 and len(model_reads) == 3 and listed == []
     submit(s, finish=False)
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_disabled()
     s.release.set()

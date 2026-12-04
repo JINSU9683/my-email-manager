@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { HttpError, request } from './http.ts'
+import { HttpError, cachedRequest, request } from './http.ts'
 import { invocationLabel, type ListedSkill } from './slash-commands'
 
 // 설정 → 도구: 에이전트별 도구·스킬 목록, 설명·인자 팝업, 켜고 끄기(에이전트 도구·스킬 설정 설계, 2026-12-03).
@@ -120,7 +120,7 @@ export function ToolSettings() {
           if (cancelled) return
           setLastSave(result)
         }
-        const { agents } = await request<Catalog>('/qa/tools', undefined, undefined, 'GET')
+        const { agents } = await cachedRequest<Catalog>('/qa/tools')
         if (!cancelled) setAgents(agents)
       } catch (error) {
         if (!cancelled) setLoadError(`도구 목록을 불러오지 못했습니다. ${errorReason(error)}`)
