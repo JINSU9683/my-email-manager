@@ -28,6 +28,11 @@ class SafeFormatter(logging.Formatter):
             "waited_seconds",
             "http_429_count",
             "timing",  # 숫자만 담은 정규화 시간 요약(features/ingestion/timing.py)
+            # 질문 실패: 턴 번호와 예외 종류·위치만, 메시지는 없음(features/qa/runner.py)
+            "turn_id",
+            "exception_type",
+            "causes",
+            "stack_summary",
         ):
             if hasattr(record, name):
                 value[name] = getattr(record, name)

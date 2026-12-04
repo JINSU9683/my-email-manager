@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -130,6 +131,24 @@ def error_code(exc: Exception) -> str:
     if isinstance(exc, VerifyFailed):
         return "verify_failed"
     return "internal"
+
+
+def _failure_location(exc: BaseException, frames: int = 6) -> str:
+    """예외 메시지 없이 마지막 몇 단계의 파일 이름·줄·함수만 돌려준다."""
+    stack = traceback.extract_tb(exc.__traceback__)[-frames:]
+    return " < ".join(f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in reversed(stack))
+
+
+def _failure_causes(exc: BaseException) -> str:
+    """감싼 예외의 종류만 바깥에서 안쪽 순서로 잇는다."""
+    names: list[str] = []
+    seen: set[int] = set()
+    current = exc.__cause__ or exc.__context__
+    while current is not None and id(current) not in seen and len(names) < 5:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return ",".join(names) or "-"
 
 
 def _mail_exists(conn: sqlite3.Connection, mail_id: int) -> bool:
@@ -1012,19 +1031,31 @@ class QaRunner:
         except InterruptedError:
             pass
         except Exception as exc:
+            code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
+            # 메시지에는 질문·메일 내용이 섞일 수 있어 종류와 위치만 남긴다(SECURITY.md).
+            # server.log의 SafeFormatter는 메시지를 버리고 정해진 항목만 쓰므로 항목으로 넘긴다.
+            failure = {
+                "turn_id": tid,
+                "category": code,
+                "exception_type": type(exc).__name__,
+                "causes": _failure_causes(exc),
+                "stack_summary": _failure_location(exc),
+            }
+            logger.warning(
+                "qa_turn_failed turn_id=%(turn_id)d error=%(category)s exception=%(exception_type)s "
+                "causes=%(causes)s at=%(stack_summary)s",
+                failure,
+                extra={"safe_event": "qa_turn_failed", **failure},
+            )
+            try:
+                trace.Writer(self.data_dir, tid).write(
+                    {"kind": "error", "error": code, "traceback": "".join(traceback.format_exception(exc))}
+                )
+            except OSError:
+                logger.warning("qa_trace_not_saved turn_id=%d", tid)
             with store.batch() as conn:
-                persistence.fail_turn(
-                    conn,
-                    tid,
-                    "source_gone" if isinstance(exc, SourceGone) else error_code(exc),
-                    tokens=execution.tokens(),
-                )
-                self._save_events(
-                    conn,
-                    execution,
-                    "failed",
-                    "source_gone" if isinstance(exc, SourceGone) else error_code(exc),
-                )
+                persistence.fail_turn(conn, tid, code, tokens=execution.tokens())
+                self._save_events(conn, execution, "failed", code)
         finally:
             try:
                 with self.lock, store.batch() as conn:
@@ -1041,7 +1072,7 @@ class QaRunner:
                 logger.warning("qa_turn_tokens_not_saved turn_id=%d", tid)
             store.close()
             mail_store.close()
-            # 내용·예외·도구 인자를 로그에 전달하지 않는다.
+            # 내용·예외 메시지·도구 인자를 로그에 전달하지 않는다.
             logger.info("qa_turn_finished turn_id=%d seconds=%.3f", tid, monotonic() - execution.started)
 
     @contextmanager
