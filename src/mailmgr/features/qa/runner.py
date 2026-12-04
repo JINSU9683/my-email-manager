@@ -1033,13 +1033,19 @@ class QaRunner:
         except Exception as exc:
             code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
             # 메시지에는 질문·메일 내용이 섞일 수 있어 종류와 위치만 남긴다(SECURITY.md).
+            # server.log의 SafeFormatter는 메시지를 버리고 정해진 항목만 쓰므로 항목으로 넘긴다.
+            failure = {
+                "turn_id": tid,
+                "category": code,
+                "exception_type": type(exc).__name__,
+                "causes": _failure_causes(exc),
+                "stack_summary": _failure_location(exc),
+            }
             logger.warning(
-                "qa_turn_failed turn_id=%d error=%s exception=%s causes=%s at=%s",
-                tid,
-                code,
-                type(exc).__name__,
-                _failure_causes(exc),
-                _failure_location(exc),
+                "qa_turn_failed turn_id=%(turn_id)d error=%(category)s exception=%(exception_type)s "
+                "causes=%(causes)s at=%(stack_summary)s",
+                failure,
+                extra={"safe_event": "qa_turn_failed", **failure},
             )
             try:
                 trace.Writer(self.data_dir, tid).write(
