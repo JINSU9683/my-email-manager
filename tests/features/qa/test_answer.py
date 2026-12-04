@@ -1,7 +1,60 @@
 import pytest
 
-from mailmgr.features.qa.domain.answer import compose, parse_draft
+from mailmgr.features.qa.domain.answer import annotate, compose, kept_markdown, neighbor_units, parse_draft
 from mailmgr.features.qa.domain.ledger import Ledger
+
+MD = (
+    "납품은 5월입니다. [1]\n\n값은 3,100만 원입니다.\n\n- 항목 A [1]\n- 항목 B\n\n"
+    "| 팀 | 값 |\n|---|---|\n| 충전 | 3,100만 |"
+)
+
+
+def test_unsourced_spans_and_annotate_round_trip() -> None:
+    draft = parse_draft(MD, known=[1, 2, 3])
+    assert draft.unsourced == ("값은 3,100만 원입니다.", "항목 B", "충전 | 3,100만")
+    assert tuple(MD[start:end] for start, end in draft.spans) == draft.unsourced
+    parsed = parse_draft(annotate(MD, draft, {0: (2,), 1: (1,), 2: (3,)}, drop=()), known=[1, 2, 3])
+    assert parsed.unsourced == ()
+    assert [unit.evidence for unit in parsed.units] == [(1,), (2,), (1,), (1,), (3,)]
+
+
+def test_annotate_drop_removes_whole_list_line() -> None:
+    draft = parse_draft(MD, known=[1, 2, 3])
+    out = annotate(MD, draft, {}, drop={1})
+    assert "- 항목 B" not in out and "- \n" not in out and not out.rstrip().endswith("-")
+    assert parse_draft(out, known=[1, 2, 3]).unsourced == ("값은 3,100만 원입니다.", "충전 | 3,100만")
+
+
+def test_structure_lines_are_not_unsourced() -> None:
+    md = '**부탁 내용**\n- 자료 보내기 [1]\n\n---\n\nnot_found: ["명단"]\n\n**'
+    draft = parse_draft(md, known=[1])
+    assert draft.unsourced == () and draft.dropped_lines == 4
+    assert kept_markdown(draft, [0]).startswith("**부탁 내용**")
+    assert kept_markdown(draft, []) == ""
+
+
+def test_neighbor_units_stop_at_blank_line() -> None:
+    draft = parse_draft("가는 다. [1]\n나는 라.\n\n마는 바.", known=[1])
+    assert neighbor_units(draft, 0) == (0,)
+    assert neighbor_units(draft, 1) == ()
+
+
+def test_spans_preserve_crlf_offsets_and_drop_numbered_item() -> None:
+    md = "요약 [1]\r\n\r\n1. 지울 내용\r\n2. 남길 내용\r\n   계속되는 내용"
+    draft = parse_draft(md, known=[1])
+    assert md[slice(*draft.spans[1])] == "남길 내용\r\n   계속되는 내용"
+    assert annotate(md, draft, {1: (1,)}, drop={0}) == (
+        "요약 [1]\r\n\r\n2. 남길 내용\r\n   계속되는 내용 [1]"
+    )
+
+
+def test_annotate_with_unknown_marker_before_punctuation() -> None:
+    md = "사실입니다 [99]."
+    draft = parse_draft(md, known=[1])
+    annotated = annotate(md, draft, {0: (1,)}, drop=())
+    assert annotated == "사실입니다 [99]. [1]"
+    parsed = parse_draft(annotated, known=[1])
+    assert parsed.unsourced == () and parsed.units[0].evidence == (1,)
 
 
 def test_paragraph_units_split_at_markers() -> None:

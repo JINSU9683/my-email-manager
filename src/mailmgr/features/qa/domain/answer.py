@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from bisect import bisect_left, bisect_right
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
 
@@ -13,6 +14,8 @@ _MARKER = re.compile(r"(?<!!)\[(\d+(?:\s*,\s*\d+)*)\](?!\()")
 _MARKERS = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+")
 _LIST = re.compile(r"^(\s*)(?:[-+*]|\d+[.)])\s+")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
+_BOLD_HEADING = re.compile(r"\*\*(?=\S)([^*\r\n]{1,40})(?<=\S)\*\*:?")
+_BLANK_LINE = re.compile(r"(?<=\n)[^\S\n]*\n")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
 _INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
 _INTERNAL_TOKEN = rf"(?:`{_INTERNAL_ID}`|{_INTERNAL_ID})"
@@ -56,6 +59,9 @@ class Draft:
     unsourced: tuple[str, ...]
     _pieces: tuple[_Piece, ...] = ()
     _order: tuple[int | str, ...] = ()
+    spans: tuple[tuple[int, int], ...] = ()
+    dropped_lines: int = 0
+    _neighbors: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,20 +116,29 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
     order: list[int | str] = []
     pieces: list[_Piece] = []
     positions: list[int] = []
+    bounds: list[tuple[int, int]] = []  # _order에 든 단위의 원문 범위
+    spans: list[tuple[int, int]] = []
     structures: list[tuple[int, int, int]] = []  # piece, first line, exclusive last line
     lines = markdown.splitlines()
+    offsets = [0]
+    for raw in markdown.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(raw))
+    dropped_lines = 0
     i = 0
     previous: int | None = None
 
     def add(
         text: str,
         line: int,
+        start: int,
         prefix: str = "",
         suffix: str = "",
         paragraph: int | None = None,
         join: str = "\n",
     ) -> None:
         nonlocal previous
+        start += len(text) - len(text.lstrip())
+        end = start + len(text.strip())
         evidence = tuple(
             dict.fromkeys(
                 int(n) for marker in _MARKER.finditer(text) for n in marker[1].split(",") if int(n) in numbers
@@ -132,9 +147,10 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         tail = _TRAILING.search(text)
         if tail:
             text, suffix = text[: tail.start(1)], tail[1] + suffix
-        clean = _MARKER.sub("", text).strip()
+        clean = "\n".join(_MARKER.sub("", text).strip().splitlines())
         if not clean or _TAIL.fullmatch(re.sub(r"\s+", "", clean)):
             return
+        bounds.append((start, end))
         if evidence:
             previous = len(units)
             order.append(previous)
@@ -144,6 +160,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         else:
             previous = None
             unsourced.append(clean)
+            spans.append((start, end))
             order.append(clean + suffix)
 
     def structure(text: str, start: int, end: int) -> None:
@@ -169,6 +186,19 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 units[previous] = replace(units[previous], code=units[previous].code + "\n" + code)
             i = end + 1
             continue
+        if _ignored_structure(stripped):
+            dropped_lines += 1
+            i += 1
+            continue
+        if _BOLD_HEADING.fullmatch(stripped):
+            end = next(
+                (j for j in range(i + 1, len(lines)) if _is_heading(lines[j])),
+                len(lines),
+            )
+            structure(line, i, end)
+            dropped_lines += 1
+            i += 1
+            continue
         if _HEADING.match(line):
             level = len(stripped.split()[0])
             end = next(
@@ -188,18 +218,25 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 end += 1
             structure(line + "\n" + lines[i + 1], i, end)
             for row in range(i + 2, end):
-                content = lines[row].strip()
-                add(content.removeprefix("|").removesuffix("|").strip(), row, "| ", " |")
+                if _ignored_structure(lines[row].strip()):
+                    dropped_lines += 1
+                    continue
+                content = lines[row].lstrip()
+                start = offsets[row] + len(lines[row]) - len(content) + content.startswith("|")
+                add(content.removeprefix("|").rstrip().removesuffix("|"), row, start, "| ", " |")
             i = end
             continue
         item = _LIST.match(line)
         next_item = _LIST.match(lines[i + 1]) if i + 1 < len(lines) else None
         parent = item is not None and next_item is not None and len(next_item[1]) > len(item[1])
-        # 안내 줄: 출처 없는 짧은 한 줄 문단 뒤에 (빈 줄을 건너) 목록이나 표가 오면 그 단위에 종속시킨다.
+        # 목록·표를 소개하는 짧은 안내 줄은 뒤따르는 단위에 종속시킨다.
         lead = (
             not item
             and len(stripped) <= 120
-            and stripped.endswith((":", "：", ".", "。"))
+            and (
+                stripped.endswith((":", "："))
+                or (stripped.endswith((".", "。")) and ("다음" in stripped or "아래" in stripped))
+            )
             and not _MARKER.search(line)
         )
         start = i + 1
@@ -226,14 +263,19 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
             while (
                 end < len(lines)
                 and lines[end].strip()
-                and not (_LIST.match(lines[end]) or lines[end].lstrip().startswith(("```", "~~~")))
+                and not (
+                    _LIST.match(lines[end])
+                    or _is_heading(lines[end])
+                    or _ignored_structure(lines[end].strip())
+                    or lines[end].lstrip().startswith(("```", "~~~"))
+                )
             ):
                 indent = len(lines[end]) - len(lines[end].lstrip())
                 if indent <= len(item[1]):
                     break
                 end += 1
-            text = "\n".join([line[item.end() :], *lines[i + 1 : end]])
-            add(text, i, line[: item.end()])
+            start = offsets[i] + item.end()
+            add(markdown[start : offsets[end]], i, start, line[: item.end()])
             i = end
             continue
         if _IMAGE.fullmatch(stripped):
@@ -246,14 +288,15 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
             and lines[end].strip()
             and not (
                 _LIST.match(lines[end])
-                or _HEADING.match(lines[end])
+                or _is_heading(lines[end])
+                or _ignored_structure(lines[end].strip())
                 or lines[end].lstrip().startswith(("```", "~~~"))
             )
         ):
             if end + 1 < len(lines) and _SEPARATOR.match(lines[end + 1]):
                 break
             end += 1
-        paragraph = "\n".join(lines[i:end])
+        paragraph = markdown[offsets[i] : offsets[end]]
         offset, join = 0, "\n"
         for marker in _MARKERS.finditer(paragraph):
             if marker.start() < offset:
@@ -263,6 +306,11 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
             close = marker.start() + len(marker[0].rstrip())
             if tail:
                 cut = tail.end()
+                after_tail = _MARKERS.match(
+                    paragraph, cut + len(paragraph[cut:]) - len(paragraph[cut:].lstrip())
+                )
+                if after_tail:
+                    cut = after_tail.end()
             elif close < len(paragraph) and paragraph[close].isalnum():
                 # "[1][2]에 포함되어"처럼 글자가 바로 붙으면 문장 중간이다. 그 문장 끝에서 자른다
                 # (표시에서 자르면 "문서는 [1][2]"만 남아 답이 끊겼다, 2026-11-26 파일럿 e2e).
@@ -273,17 +321,72 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 after = _MARKERS.match(paragraph, cut + len(paragraph[cut:]) - len(paragraph[cut:].lstrip()))
                 if after:
                     cut = after.end()
-            add(paragraph[offset:cut], i, paragraph=i, join=join)
+            add(paragraph[offset:cut], i, offsets[i] + offset, paragraph=i, join=join)
             gap = re.match(r"\s*", paragraph[cut:])
             join = "\n" if gap and "\n" in paragraph[marker.start() : cut + gap.end()] else " "
             offset = cut
-        add(paragraph[offset:], i, paragraph=i, join=join)
+        add(paragraph[offset:], i, offsets[i] + offset, paragraph=i, join=join)
         i = end
     for index, first, last in structures:
         pieces[index] = replace(
             pieces[index], dependents=tuple(n for n, pos in enumerate(positions) if first < pos < last)
         )
-    return Draft(tuple(units), tuple(unsourced), tuple(pieces), tuple(order))
+    blanks = [match.start() for match in _BLANK_LINE.finditer(markdown)]
+    neighbors = []
+    for index, unit in enumerate(order):
+        if not isinstance(unit, str):
+            continue
+        neighbors.append(
+            tuple(
+                neighbor
+                for other in (index - 1, index + 1)
+                if 0 <= other < len(order)
+                and isinstance(neighbor := order[other], int)
+                and bisect_left(blanks, bounds[max(index, other)][0])
+                == bisect_right(blanks, bounds[min(index, other)][1])
+            )
+        )
+    return Draft(
+        tuple(units),
+        tuple(unsourced),
+        tuple(pieces),
+        tuple(order),
+        tuple(spans),
+        dropped_lines,
+        tuple(neighbors),
+    )
+
+
+def _ignored_structure(line: str) -> bool:
+    return line.lower().startswith("not_found") or not any(char.isalnum() for char in line)
+
+
+def _is_heading(line: str) -> bool:
+    return bool(_HEADING.match(line) or _BOLD_HEADING.fullmatch(line.strip()))
+
+
+def annotate(markdown: str, draft: Draft, cite: Mapping[int, Sequence[int]], drop: Collection[int]) -> str:
+    """번호 없는 단위에 근거를 붙이거나 원래 Markdown에서 지운다."""
+    for index in sorted(cite.keys() | set(drop), reverse=True):
+        start, end = draft.spans[index]
+        if index in drop:
+            first = markdown.rfind("\n", 0, start) + 1
+            last = markdown.find("\n", end)
+            last = len(markdown) if last == -1 else last + 1
+            remainder = markdown[first:start] + markdown[end:last]
+            item = _LIST.match(remainder)
+            if not (remainder[item.end() :] if item else remainder).strip(" |\t\r\n"):
+                start, end = first, last
+            markdown = markdown[:start] + markdown[end:]
+        else:
+            markers = "".join(f"[{number}]" for number in cite[index])
+            markdown = markdown[:end] + " " + markers + markdown[end:]
+    return markdown
+
+
+def neighbor_units(draft: Draft, index: int) -> tuple[int, ...]:
+    """빈 줄을 건너지 않는 앞뒤 사실 단위의 첨자를 돌려준다."""
+    return draft._neighbors[index] if draft._neighbors else ()
 
 
 def _render_unit(unit: Unit, markers: str) -> str:
