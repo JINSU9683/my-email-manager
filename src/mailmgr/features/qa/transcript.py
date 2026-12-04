@@ -203,6 +203,12 @@ class Transcript:
             "SELECT kind,entry FROM qa_ledger WHERE conversation_id=? ORDER BY number", (conversation_id,)
         ):
             ledger[row["kind"]].append(json.loads(row["entry"]))
+        observed = conn.execute(
+            "SELECT o.mail_ids FROM qa_observed_mail o JOIN qa_turn t ON t.id=o.turn_id"
+            " WHERE t.conversation_id=? ORDER BY t.seq DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        ledger["observed"] = json.loads(observed["mail_ids"]) if observed else []
         last_date = conn.execute(
             "SELECT last_prompt_date FROM qa_conversation WHERE id=?", (conversation_id,)
         )
@@ -235,7 +241,17 @@ class Transcript:
             for seq, (message, ids) in enumerate(zip(messages, mail_ids, strict=True), last + 1):
                 self._write(conn, conversation_id, turn_id, seq, message, ids)
             seen = {mid for ids in mail_ids for mid in ids}
-            for kind, entries in (ledger_state or {}).items():
+            state = ledger_state or {}
+            if "observed" in state:
+                observed = state["observed"]
+                conn.execute(
+                    "INSERT INTO qa_observed_mail VALUES (?,?)"
+                    " ON CONFLICT(turn_id) DO UPDATE SET mail_ids=excluded.mail_ids",
+                    (turn_id, _json(observed)),
+                )
+                seen.update(observed)
+            for kind in ("evidence", "images"):
+                entries = state.get(kind, ())
                 current = [entry for entry in entries if entry.get("turn_id") == turn_id]
                 for entry in current:
                     seen.update(entry.get("mail_ids", ()))
@@ -292,6 +308,7 @@ class Transcript:
         with savepoint(conn, "qa_drop_turn"):
             conn.execute("DELETE FROM qa_message WHERE turn_id=?", (turn_id,))
             conn.execute("DELETE FROM qa_ledger WHERE turn_id=?", (turn_id,))
+            conn.execute("DELETE FROM qa_observed_mail WHERE turn_id=?", (turn_id,))
             conn.execute("DELETE FROM qa_skill_read WHERE turn_id=?", (turn_id,))
             conn.execute(
                 "UPDATE qa_conversation SET last_prompt_date=(SELECT prompt_date FROM qa_message m"
@@ -359,4 +376,15 @@ class Transcript:
             conn.execute(
                 "UPDATE qa_ledger SET entry=? WHERE conversation_id=? AND kind=? AND number=?",
                 (_json(entry), conversation_id, kind, number),
+            )
+        observed = conn.execute(
+            "SELECT turn_id,mail_ids FROM qa_observed_mail"
+            " WHERE EXISTS(SELECT 1 FROM json_each(mail_ids) WHERE value=?)",
+            (old,),
+        ).fetchall()
+        for turn_id, mail_ids in observed:
+            newest_first = dict.fromkeys(new if mid == old else mid for mid in reversed(json.loads(mail_ids)))
+            conn.execute(
+                "UPDATE qa_observed_mail SET mail_ids=? WHERE turn_id=?",
+                (_json(list(reversed(newest_first))), turn_id),
             )

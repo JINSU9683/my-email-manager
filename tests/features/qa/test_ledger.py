@@ -3,7 +3,48 @@ from threading import Barrier
 
 import pytest
 
-from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.ledger import MAX_SAVED_OBSERVED, Ledger
+
+
+def test_observed_mails_survive_dump_and_load():
+    first = Ledger()
+    first.observe_mails([5, 7])
+    data = first.dump()
+    assert data["observed"] == [5, 7]
+    second = Ledger.load(data)
+    assert second.seen_mails(50) == (7, 5)
+    assert not second.current_mail_ids and second.mails_since((0, 1, 1)) == []
+
+
+def test_load_without_observed_key():
+    assert Ledger.load({"evidence": [], "images": []}).seen_mails(50) == ()
+
+
+def test_restrict_hides_observed_mails():
+    first = Ledger()
+    first.observe_mails([5, 7])
+    second = Ledger.load(first.dump())
+    second.restrict([5])
+    assert second.seen_mails(50) == (5,)
+    assert second.mail_ids == {5}
+
+
+def test_seen_mails_order_and_limit():
+    first = Ledger()
+    first.add_meta(6, {})
+    first.observe_mails([1])
+    second = Ledger.load(first.dump())
+    second.add_meta(3, {})
+    second.observe_mails([4, 2])
+    assert second.seen_mails(3) == (2, 4, 3)
+    assert second.seen_mails(50) == (2, 4, 3, 1, 6)
+    assert second.seen_mails(0) == ()
+
+
+def test_dump_caps_observed_mails_and_preserves_latest_occurrence():
+    ledger = Ledger.load({"observed": [1, 2]})
+    ledger.observe_mails([*range(3, MAX_SAVED_OBSERVED + 2), 1])
+    assert ledger.dump()["observed"] == [*range(3, MAX_SAVED_OBSERVED + 2), 1]
 
 
 def test_numbers_start_at_one_across_kinds() -> None:

@@ -193,7 +193,9 @@ def test_absence_is_dropped_not_matched(): ...
 
 **Files:**
 - Modify: `src/mailmgr/features/qa/domain/ledger.py` (`dump`, `load`, `restrict`, 새 `seen_mails`)
-- Test: `tests/features/qa/test_ledger.py`
+- Modify: `src/mailmgr/features/qa/transcript.py`, `src/mailmgr/features/qa/schema.py` (본 메일 목록의 저장·복원과 메일 교체·삭제 반영)
+- Modify: `docs/design-docs/data-model-design.md`, `docs/design-docs/agent-qa-design.md` (질문 대화 저장)
+- Test: `tests/features/qa/test_ledger.py`, `tests/features/qa/test_transcript.py`
 
 **Interfaces:**
 - Produces:

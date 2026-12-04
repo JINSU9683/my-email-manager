@@ -144,6 +144,16 @@ ALTER TABLE qa_compaction_new RENAME TO qa_compaction;
 CREATE INDEX qa_compaction_conversation ON qa_compaction(conversation_id,id);
 """,
     ),
+    Migration(
+        "qa",
+        6,
+        """
+CREATE TABLE qa_observed_mail (
+ turn_id INTEGER PRIMARY KEY REFERENCES qa_turn(id) ON DELETE CASCADE,
+ mail_ids TEXT NOT NULL
+);
+""",
+    ),
 ]
 
 QA_EVAL_MIGRATIONS = [
