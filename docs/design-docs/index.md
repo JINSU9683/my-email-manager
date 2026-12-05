@@ -10,6 +10,7 @@
 - [모듈 구조](module-structure-design.md) - 패키지 구조, 공용 핵심의 포트·이벤트(아웃박스), 작업 실행 방식, import 규칙 계약
 - [데이터 모델](data-model-design.md) - 4계층과 사용자 입력의 표 구조, 메일·사본 식별, 원본 파일 보관 방식
 - [수집과 정규화](ingestion-design.md) - COM·PST 어댑터, 증분과 이동·삭제 감지, 본문 추출, 스레드 복원, 인용 분리
+- [스레드 합치기와 복원 메일 중복 해소](thread-merge-design.md) - 동일 발송 판정, 가져오기 중 병합과 취소, 파생 스레드 관리, v1.3.2 채점
 - [메일 Markdown](mail-markdown-design.md) - 메일 Markdown·첨부 텍스트 문서(정규화층)와 메일 해석 문서(AI층) 형식, 원본 파일 폴더, 탐색용 index.md
 - [등재 판정과 판단 요청](triage-design.md) - 사용자 조건·예외 규칙과 기존 메일 적용, 스레드 상속·로컬 LLM 판정, 판단 요청·제외함·아침 알림
 - [첨부와 메일 해석](attachments-design.md) - 첨부 텍스트 추출·장식 이미지 판별(정규화층), 이미지·첨부 설명·본문과의 관계·메일 요약(AI층), LLM 재시도 규칙

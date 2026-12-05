@@ -304,3 +304,55 @@ CREATE INDEX recipient_address_lower ON recipient(lower(address));
 """,
     )
 )
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        9,
+        """
+CREATE TABLE thread_origin (
+    mail_id INTEGER PRIMARY KEY REFERENCES mail(id) ON DELETE CASCADE,
+    thread_id INTEGER NOT NULL,
+    derived_from_mail_id INTEGER REFERENCES mail(id) ON DELETE SET NULL
+);
+CREATE INDEX thread_origin_thread ON thread_origin(thread_id);
+CREATE TABLE thread_merge (
+    id INTEGER PRIMARY KEY,
+    source_id INTEGER NOT NULL,
+    representative_id INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','approved','rejected','undone')),
+    basis TEXT NOT NULL,
+    evidence_count INTEGER NOT NULL DEFAULT 0,
+    duplicate_count INTEGER NOT NULL DEFAULT 0,
+    changed_at TEXT NOT NULL,
+    CHECK (source_id <> representative_id),
+    UNIQUE (source_id, representative_id)
+);
+CREATE INDEX thread_merge_source ON thread_merge(source_id, state);
+CREATE UNIQUE INDEX thread_merge_active_source ON thread_merge(source_id) WHERE state='approved';
+CREATE TABLE thread_merge_history (
+    id INTEGER PRIMARY KEY,
+    merge_id INTEGER NOT NULL REFERENCES thread_merge(id) ON DELETE CASCADE,
+    state TEXT NOT NULL,
+    changed_at TEXT NOT NULL
+);
+CREATE TRIGGER thread_merge_insert_history AFTER INSERT ON thread_merge
+BEGIN
+    INSERT INTO thread_merge_history(merge_id,state,changed_at) VALUES (new.id,new.state,new.changed_at);
+END;
+CREATE TRIGGER thread_merge_update_history AFTER UPDATE OF state ON thread_merge
+WHEN old.state<>new.state
+BEGIN
+    INSERT INTO thread_merge_history(merge_id,state,changed_at) VALUES (new.id,new.state,new.changed_at);
+END;
+CREATE TABLE merged_restoration (
+    mail_id INTEGER PRIMARY KEY,
+    merge_id INTEGER NOT NULL REFERENCES thread_merge(id),
+    replacement_id INTEGER NOT NULL,
+    restored_key TEXT,
+    snapshot TEXT NOT NULL
+);
+CREATE INDEX merged_restoration_key ON merged_restoration(restored_key);
+""",
+    )
+)

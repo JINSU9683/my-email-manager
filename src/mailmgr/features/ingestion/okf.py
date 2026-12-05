@@ -741,7 +741,7 @@ class OkfWriter:
             tid = int(p.stem[2:])
             if (
                 tid in threads
-                or not self.conn.execute("SELECT 1 FROM thread WHERE id = ?", (tid,)).fetchone()
+                or not self.conn.execute("SELECT 1 FROM thread_member WHERE thread_id = ?", (tid,)).fetchone()
             ):
                 threads.add(tid)
         thread_months: set[str] = set()

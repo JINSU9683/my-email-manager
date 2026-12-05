@@ -7,6 +7,7 @@ from collections.abc import Callable
 from mailmgr.app.mailbox import mailbox_target
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion.mailbox import mailbox_participants, mailbox_threads
+from mailmgr.features.ingestion.merge import representative as resolve_thread
 from mailmgr.features.interpretation.card_read import (
     card_candidates,
     card_header,
@@ -77,6 +78,7 @@ class CardQuery:
         return CardPage(items, next_cursor, bool(items) or has_target_cards(self.conn, self.target))
 
     def detail(self, thread_id: int) -> CardDetail | None:
+        thread_id = resolve_thread(self.conn, thread_id)
         if not has_card_tables(self.conn):
             return None
         card = card_header(self.conn, self.threads, thread_id)
