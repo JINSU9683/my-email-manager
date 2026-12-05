@@ -62,8 +62,8 @@ def test_rtf_wide_cell_fills_underlying_columns() -> None:
     [
         ("본문\n\n박지훈 드림\n회사 PE팀\n![이미지](img:abc)", "박지훈 드림\n회사 PE팀\n![이미지](img:abc)"),
         ("본문\n\n-- \nAlice\nCompany\n010-0000-0017", "-- \nAlice\nCompany\n010-0000-0017"),
-        ("본문\n\nBest regards,\nAlice\nCompany", "Best regards,\nAlice\nCompany"),
-        ("확인 부탁드립니다.\n감사합니다.", "감사합니다."),
+        ("본문\n\nBest regards,\nAlice\nCompany", "Alice\nCompany"),  # 맺음말은 본문(4c)
+        ("확인 부탁드립니다.\n감사합니다.", ""),
         ("감사합니다.\n\n다음 주 일정을 확인해 주세요.", ""),
         ("본문만 있습니다.", ""),
     ],
