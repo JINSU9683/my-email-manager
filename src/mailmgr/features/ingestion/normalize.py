@@ -80,17 +80,18 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 18: 그룹웨어 발신 줄에서 주소 없는 이름과 미국식 날짜·시간대를 나누어 읽음
 # 19: 글자 구분선과 수평선만 남은 빈 인용 조각을 제거
 # 20: 괄호 시각과 발신 주소를 따로 읽고, 읽을 수 없는 날짜 항목을 유효한 괄호 시각으로 대체
-# 21: 겹친 머리 항목·모르는 이름 항목(회의 일정의 위치 등)이 앞 값에 붙지 않음,
-#     머리 줄의 Markdown 꾸밈을 벗김,
-#     Gmail 머리글 줄의 <br> 줄바꿈 유지, 머리 항목 없는 Outlook 회신 표시에서 자르지 않음,
+# 21: 겹친 머리 항목·회의 일정 항목(위치·When 등)이 앞 값에 붙지 않음, 이름과 콜론을 따로 굵게 한 머리,
+#     Gmail 머리글 줄의 <br> 줄바꿈 유지, 머리 항목 없는 Outlook 회신 표시에서 자르지 않음
+# 22: 인용 파서 일반화(docs/exec-plans/2026-12-05-quote-parser-generalization.md 1~4c단계):
+#     모르는 이름 항목이 앞 값에 붙지 않음, 머리 줄의 Markdown 꾸밈을 벗김,
 #     머리 블록 찾기 규칙 하나(`>` 인용 맨 앞 빈 줄, 문단 머리의 이어진 제목, 끊긴 이름을 모든 경로에서),
 #     인용 바로 앞 조각 끝의 수평선(---)을 뗌,
 #     날짜·사람 해석기 하나(범위 시각, [mailto:], On Behalf Of 담당자, 일/월 순서 후보),
 #     HTML 경계 판정 하나(머리 근거 없는 Outlook 표시 요소 전부를 경계에서 뺌, 앞 div 문단의 보낸 사람),
 #     앞 문단 보낸 사람과 표시 요소 사이의 수평선·빈 문단 건너뜀, 뒤에 인용 없는 구분선 줄을 본문에 남김,
-#     Apple Mail 한국어 "…에 이름 이(가) 쓴 글:" 한 줄 머리글, 서명 블록 규칙(표 서명·이름 직함 줄·면책 문구,
-#     맺음말은 본문)
-NORMALIZER_VERSION = 21
+#     Apple Mail 한국어 "…에 이름 이(가) 쓴 글:" 한 줄 머리글,
+#     서명 블록 규칙(표 서명·이름 직함 줄·면책 문구, 맺음말은 본문)
+NORMALIZER_VERSION = 22
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
