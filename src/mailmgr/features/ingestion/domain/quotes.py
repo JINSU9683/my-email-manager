@@ -70,6 +70,11 @@ _FIELD = {
         "중요도",
         "Importance",
         "Organization",
+        # 회의 일정 항목(2026-12-05): 값이 앞 항목(보낸 날짜·제목)에 이어 붙지 않게 경계로만 읽는다.
+        "위치",
+        "Location",
+        "Where",
+        "When",
     ),
 }
 _FIELD_SUFFIX = {"from": "From", "sent": "Sent|Date", "to": "To", "cc": "Cc", "subject": "Subject"}
@@ -85,7 +90,7 @@ _FIELD_RE = {
     key: re.compile(
         r"^\s*+\**+\s*+(?:"
         + "|".join(_field_label(key, n) for n in names)
-        + r")\s*+\**+\s*+[:：]\**+\s*+(.*)$",
+        + r")(?:\s*+\*)*+\s*+[:：]\**+\s*+(.*)$",
         re.I,
     )
     for key, names in _FIELD.items()
@@ -215,6 +220,7 @@ _TZ_RE = re.compile(
     r"|(?P<s2>[+-])(?P<h2>\d{2}):?(?P<m2>\d{2})(?!\d)|(?P<name>GMT|UTC|Z|KST|JST)(?![A-Za-z]))",
     re.I,
 )
+_ABSENT_RE = re.compile(r"^\(?(?:없음|none)\)?\.?$", re.I)
 _TZ_NAMES = {"gmt": 0, "utc": 0, "z": 0, "kst": 540, "jst": 540}
 _DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[A-Za-z]+|\S", re.I)
 # 숫자 날짜: '/'는 미국식 월/일/연, '.'은 유럽식 일.월.연. 연-월-일은 _ISO_DATE_RE가 먼저 읽는다.
@@ -240,6 +246,8 @@ class QuoteHeader:
     sent_hour_ambiguous: bool = False
     # 머리에 적힌 시간대(UTC에서 동쪽으로 분). 없으면 PC 시간대로 본다.
     sent_offset: int | None = None
+    # 보낸 날짜 값이 "없음"·"None": 원본 메일에 보낸 시각이 원래 없다(대리인이 전달한 회의 일정 등)
+    sent_absent: bool = False
 
 
 @dataclass(frozen=True)
@@ -397,6 +405,8 @@ def parse_header(text: str) -> QuoteHeader:
                 fields[current] = _header_value(value)
                 if guessed is not None:
                     lost.add(current)
+            else:
+                current = None  # 겹친 항목(회의 일정의 "날짜:" 등)과 그 이어진 줄은 앞 값에 붙이지 않는다
         elif current is not None:
             previous, value = fields[current], _header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
@@ -421,6 +431,7 @@ def parse_header(text: str) -> QuoteHeader:
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
         sent_hour_ambiguous=ambiguous,
         sent_offset=offset if sent is not None else None,
+        sent_absent=sent is None and _ABSENT_RE.match(fields.get("sent", "")) is not None,
     )
 
 

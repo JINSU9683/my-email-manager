@@ -24,6 +24,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     header_starts,
     leading_header,
     parse_header,
+    parse_wrote,
     split_nested,
     split_text,
 )
@@ -114,12 +115,26 @@ def _markers(soup: BeautifulSoup) -> list[Tag]:
     return found
 
 
+def _has_header_line(tag: Tag) -> bool:
+    """회신 표시 안에 머리 항목 줄(이름이 깨진 줄 포함)이 하나라도 있다.
+
+    비어 있거나 인사말 같은 본문만 든 표시는 뒤에 머리 블록이 이어질 때만 인용 경계다(2026-12-05: 머리글을
+    지운 회신에서 표시 안 "안녕하세요"를 머리로 본 머리 없는 인용이 파싱 실패로 남았다).
+    """
+    if not tag.get_text(strip=True):
+        return False
+    return any(
+        header_field(line) is not None or header_starts(line) or parse_wrote(line).sent_local is not None
+        for line in _header_lines(tag)
+    )
+
+
 def _quote_boundaries(soup: BeautifulSoup) -> list[Tag]:
     markers = _markers(soup)
     empty_outlook = [
         i
         for i, tag in enumerate(markers)
-        if tag.name == "div" and _is_outlook_reply_marker(tag) and not tag.get_text(strip=True)
+        if tag.name == "div" and _is_outlook_reply_marker(tag) and not _has_header_line(tag)
     ]
     if not empty_outlook:
         return markers
@@ -205,7 +220,10 @@ def _is_header_block(tag: Tag) -> bool:
 
 def _header_of(tag: Tag) -> QuoteHeader:
     if (attr := _gmail_attr(tag)) is not None:
-        return parse_header(" ".join(attr.get_text(" ").split()))
+        # <br>로 나눈 줄을 지킨다. 공백 하나로 이으면 전달 머리글(구분선·보낸사람·Date·To)이
+        # 한 줄이 되어 항목을 모두 잃고, 한 줄 머리글도 "&lt;<a>주소</a>&gt;"가 "< 주소 >"로
+        # 벌어져 주소를 잃었다(2026-12-05).
+        return parse_header("\n".join(_header_lines(attr)))
     if not _is_header_block(tag):
         return QuoteHeader(raw="")
     return parse_header("\n".join(_header_lines(tag)))

@@ -8,7 +8,7 @@ from dataclasses import asdict
 from typing import Any
 
 from mailmgr.core.store import BlobStore
-from mailmgr.features.ingestion.domain.quotes import missing_fields, parse_header
+from mailmgr.features.ingestion.domain.quotes import QuoteHeader, missing_fields, parse_header
 from mailmgr.features.ingestion.locations import mail_locations
 from mailmgr.features.ingestion.restored import inspect_quote
 
@@ -21,6 +21,11 @@ FAILURES = (
 ORDER = " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC,b.seq DESC"
 
 
+def _absent(header: QuoteHeader) -> bool:
+    """원본에 보낸 시각이 원래 없는 인용. 파서가 고칠 수 없어 실패 목록에서 뺀다(2026-12-05 사용자 결정)."""
+    return header.sent_absent and "sender" not in missing_fields(header)
+
+
 def _item(row: sqlite3.Row) -> dict[str, Any]:
     header = parse_header(row["quote_header"] or "")
     return {
@@ -28,6 +33,7 @@ def _item(row: sqlite3.Row) -> dict[str, Any]:
             key: row[key] for key in ("mail_id", "seq", "subject", "sender_name", "sender_address", "sent_at")
         },
         "missing": missing_fields(header),
+        "sent_absent": _absent(header),
         "header_raw": header.raw,
         "parsed": asdict(header),
         "preview": row["text_md"][:200],
@@ -57,9 +63,13 @@ def quote_failures(
     after = _cursor(cursor, 3)
     counts = dict.fromkeys(("total", "sender", "sent", "to"), 0)
     mails: dict[str, set[int]] = {key: set() for key in counts}
+    counts["sent_absent"] = 0
     items: list[dict[str, Any]] = []
     for row in conn.execute(FAILURES + ORDER):
         item = _item(row)
+        if item["sent_absent"]:
+            counts["sent_absent"] += 1
+            continue
         counts["total"] += 1
         mails["total"].add(row["mail_id"])
         for key in item["missing"]:
@@ -85,7 +95,8 @@ def failing_mails(conn: sqlite3.Connection, missing: str | None = None) -> list[
     """복원 실패 목록(빠진 항목으로 거른 결과)에 든 메일 번호. 목록과 같은 최신순이다."""
     ids: dict[int, None] = {}
     for row in conn.execute(FAILURES + ORDER):
-        if missing is None or missing in missing_fields(parse_header(row["quote_header"] or "")):
+        header = parse_header(row["quote_header"] or "")
+        if not _absent(header) and (missing is None or missing in missing_fields(header)):
             ids.setdefault(int(row["mail_id"]))
     return list(ids)
 

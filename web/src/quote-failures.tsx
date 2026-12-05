@@ -11,7 +11,7 @@ type Source = { parsed_header: Header; raw_quote_text: string | null; raw_quote_
 type Detail = Failure & Source & { parent_copies: Copy[] }
 type Restored = { id: number; subject: string | null; sender_name: string | null; sender_address: string | null; sent_at: string | null; parent_count: number }
 type RestoredDetail = { mail_id: number; subject: string | null; parents: (Source & { parent_id: number; stored_header: Header; parent_subject: string | null; parent_sender_name: string | null; parent_sender_address: string | null; parent_sent_at: string | null; parent_copies: Copy[] })[] }
-type Page = { items: Failure[]; counts: Record<'total' | Missing, number>; mail_counts: Record<'total' | Missing, number>; next_cursor: string | null }
+type Page = { items: Failure[]; counts: Record<'total' | Missing, number> & { sent_absent?: number }; mail_counts: Record<'total' | Missing, number>; next_cursor: string | null }
 type ReparseState = 'queued' | 'running' | 'paused' | 'done' | 'failed' | 'cancelled'
 type Reparse = { id: number; state: ReparseState; done: number; total: number; result: Record<'parsed' | 'fixed' | 'still' | 'errors', number> }
 const ACTIVE: ReparseState[] = ['queued', 'running', 'paused']
@@ -179,7 +179,7 @@ export function QuoteFailuresView() {
     <div className="actions"><button disabled={loading} aria-pressed={mode === 'failed'} onClick={() => { if (mode !== 'failed') { reset(); setMode('failed') } }}>복원 실패</button><button disabled={loading} aria-pressed={mode === 'restored'} onClick={() => { if (mode !== 'restored') { reset(); setMode('restored') } }}>복원된 메일</button><button disabled={loading} onClick={() => { reset(); setReload(n => n + 1) }}>새로고침</button></div>
     {error && <p className="error" role="alert">{error}</p>}
     {mode === 'failed' && page && <div className="actions"><button disabled={loading} aria-pressed={!filter} onClick={() => { if (filter) { reset(); setFilter('') } }}>전체 {page.counts.total}</button>{(['sender', 'sent', 'to'] as const).map(key => <button disabled={loading} key={key} aria-pressed={filter === key} onClick={() => { if (filter !== key) { reset(); setFilter(key) } }}>{LABEL[key]} {page.counts[key]}</button>)}</div>}
-    {mode === 'failed' && page && <div className="actions"><button disabled={loading || reparsing || !page.mail_counts[filter || 'total']} onClick={() => void reparse(filter ? { missing: filter } : {})}>다시 파싱</button><span>대상 메일 {page.mail_counts[filter || 'total']}통</span></div>}
+    {mode === 'failed' && page && <div className="actions"><button disabled={loading || reparsing || !page.mail_counts[filter || 'total']} onClick={() => void reparse(filter ? { missing: filter } : {})}>다시 파싱</button><span>대상 메일 {page.mail_counts[filter || 'total']}통</span>{!!page.counts.sent_absent && <span>· 보낸 시각이 원본에 없는 인용 {page.counts.sent_absent}개는 목록에서 뺐습니다</span>}</div>}
     {mode === 'failed' && job && <p role="status" className="reparse-status">{reparseLine(job)}</p>}
     {loading && <p role="status">불러오는 중…</p>}
     <div className="quote-diagnostics-layout"><div aria-label="인용 진단 목록">
