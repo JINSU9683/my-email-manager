@@ -667,7 +667,7 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
         s.expect(process.get_by_text(first, exact=True)).to_be_visible()
         s.expect(process.locator(".qa-assistant-text").nth(1)).to_have_text("두 통이므로\n답을 낸다")
         text = process.inner_text()
-        assert text.index(first) < text.index("메일 개수 조회") < text.index("두 통이므로")
+        assert text.index(first) < text.index("count_mails(메일 개수 조회)") < text.index("두 통이므로")
         assert process.locator(".qa-assistant-text b, .qa-assistant-text a").count() == 0
 
     order()
@@ -682,6 +682,44 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
         settled_screenshot(s, root / "assistant-text-light.png")
 
 
+def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
+    s = screen
+    submit(s, finish=False)
+    turn = s.page.locator(".qa-turn")
+    toggle = turn.get_by_role("button", name="실행 과정", exact=True)
+    process = turn.locator(".qa-process")
+    s.expect(toggle).to_have_attribute("aria-expanded", "true")
+    s.event(dict(type="assistant_text", call=1, text="합성 메일을 셉니다."))
+    s.event(dict(type="tool_start", id="count", name="count_mails", args={"subject": "합성 조건"}))
+    count_tool = process.locator("details").filter(
+        has=s.page.get_by_text("count_mails(메일 개수 조회)", exact=True)
+    )
+    count_tool.locator("summary").click()
+    arguments = count_tool.get_by_text("인자 JSON", exact=True)
+    s.expect(arguments).to_be_visible()
+    toggle.click()
+    s.expect(toggle).to_have_attribute("aria-expanded", "false")
+    s.expect(process).not_to_be_visible()
+    s.expect(turn.get_by_text("납품 일정은?", exact=True)).to_be_visible()
+    s.expect(s.page.get_by_role("button", name="중지", exact=True)).to_be_enabled()
+
+    s.event(dict(type="tool_end", id="count", status="done", summary={"count": 2}))
+    s.event(dict(type="tool_start", id="skill", name="read_skill", args={"name": "reply"}))
+    s.event(dict(type="skill_activated", id="skill", name="reply", invocation="automatic"))
+    s.event(dict(type="tool_end", id="skill", status="done"))
+    s.event(dict(type="draft", attempt=2, text="접힌 동안 보낸 초안", outcome="unsourced"))
+    s.release.set()
+    answer = turn.get_by_role("region", name="최종 답변")
+    s.expect(answer).to_be_visible()
+    s.expect(process).not_to_be_visible()
+    toggle.click()
+    s.expect(process.get_by_text("합성 메일을 셉니다.", exact=True)).to_be_visible()
+    s.expect(arguments).to_be_visible()
+    s.expect(process.get_by_text("read_skill(스킬 읽기)", exact=True)).to_be_visible()
+    s.expect(process.get_by_text("접힌 동안 보낸 초안", exact=True)).to_be_visible()
+    s.expect(answer).to_be_visible()
+
+
 def test_subagent_details_update_in_place_and_survive_reload(screen):
     s = screen
     submit(s, finish=False)
@@ -689,16 +727,16 @@ def test_subagent_details_update_in_place_and_survive_reload(screen):
     s.event(dict(type="tool_start", id="one", name="explore", args={"task": "첫 요청"}))
     s.event(dict(type="tool_start", id="two", name="explore", args={"task": "둘째 요청"}))
     s.expect(s.page.get_by_text("/reply", exact=True)).to_be_visible()
-    first = s.page.get_by_role("button", name="읽기·탐색 내역 보기").first
+    first = s.page.get_by_role("button", name="explore(읽기/탐색) 내역 보기").first
     first.click()
     panel = s.page.locator(".qa-agent-sheet")
-    s.expect(s.page.get_by_role("complementary", name="읽기·탐색")).to_be_visible()
+    s.expect(s.page.get_by_role("complementary", name="explore(읽기/탐색)")).to_be_visible()
     s.expect(s.page.get_by_role("textbox", name="질문 입력")).to_be_visible()
     s.expect(panel).to_contain_text("첫 요청")
     s.event(dict(type="subagent_step", parent_id="one", id="read", name="read_mail", status="running"))
     s.event(dict(type="subagent_text", parent_id="one", text="<b>첫 보고</b>"))
     s.event(dict(type="subagent_text", parent_id="two", text="둘째 보고"))
-    s.expect(panel).to_contain_text("메일 읽기")
+    s.expect(panel).to_contain_text("read_mail(메일 읽기)")
     s.expect(panel.get_by_text("<b>첫 보고</b>", exact=True)).to_be_visible()
     s.expect(panel).not_to_contain_text("둘째 보고")
     assert panel.locator("b").count() == 0
@@ -716,12 +754,17 @@ def test_subagent_details_update_in_place_and_survive_reload(screen):
     s.page.keyboard.press("Escape")
     s.expect(panel).not_to_be_visible()
     s.expect(first).to_be_focused()
+    first.click()
+    toggle = s.page.get_by_role("button", name="실행 과정", exact=True)
+    toggle.click()
+    s.expect(panel).not_to_be_visible()
+    toggle.click()
     s.release.set()
     s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
     s.page.reload()
     s.page.set_viewport_size({"width": 700, "height": 800})
     first.click()
-    s.expect(s.page.get_by_role("dialog", name="읽기·탐색")).to_be_visible()
+    s.expect(s.page.get_by_role("dialog", name="explore(읽기/탐색)")).to_be_visible()
     s.expect(panel).to_contain_text("첫 보고")
     assert panel.bounding_box()["width"] == pytest.approx(700, abs=0.5)
 
@@ -1341,13 +1384,14 @@ def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s.page.reload()
     process = s.page.locator(".qa-process")
     s.expect(process).to_contain_text("다시 검색 2회")
+    s.expect(process).to_contain_text("search_evidence(근거 검색)")
     s.page.get_by_text("찾아본 조건", exact=True).click()
     s.expect(process).to_contain_text("납품")
     s.page.get_by_text("뺀 내용과 이유", exact=True).click()
     s.expect(process).to_contain_text("확인되지 않은 문장")
     s.expect(s.page.get_by_role("button", name="상세 기록 불러오기")).to_have_count(0)
-    process.get_by_role("button", name="읽기·탐색 내역 보기").click()
-    panel = s.page.get_by_role("complementary", name="읽기·탐색")
+    process.get_by_role("button", name="explore(읽기/탐색) 내역 보기").click()
+    panel = s.page.get_by_role("complementary", name="explore(읽기/탐색)")
     s.expect(panel).to_contain_text("이전 작업 요청")
     s.expect(panel).to_contain_text("턴 집계 · 근거 2개")
     panel.get_by_role("button", name="서브에이전트 내역 닫기").click()
@@ -1491,7 +1535,7 @@ def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s = screen
     submit(s, finish=False)
     s.event(dict(type="tool_start", id="t1", name="count_mails", args={}, forced=False))
-    row = s.page.locator(".qa-process").get_by_text("메일 개수 조회", exact=False).first
+    row = s.page.locator(".qa-process").get_by_text("count_mails(메일 개수 조회)", exact=True)
     s.expect(row).to_be_visible()
     # 상태 글은 도구 배지(와 회전 아이콘의 화면 읽기 이름)에만 있고, 이름 줄에는 겹쳐 쓰지 않는다.
     s.expect(row).not_to_contain_text("실행 중")

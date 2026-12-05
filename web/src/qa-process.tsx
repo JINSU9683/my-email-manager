@@ -15,7 +15,7 @@ const MODELS: Record<string, string> = { qa_main: '메인 에이전트', qa_sema
 MODELS.qa_reader = MODELS.qa_explore
 MODELS.qa_evidence = MODELS.qa_semantic_search
 
-// 초안은 접지 않고 전부 보인다(문맥 관리 설계 "모델 글과 답변 표시").
+// 실행 과정을 펼치면 초안 본문을 전부 보인다.
 function Draft({ attempt, text, live }: { attempt: number; text: string; live: boolean }) {
   return <div className="qa-draft" data-live={live || undefined}><p>근거 확인 전 초안 {attempt}</p>
     <div className="qa-draft-body">{text}</div>
@@ -50,7 +50,6 @@ const plain = (text: string) => text.replace(/\[(\d+)\](\(#cite-[\d-]+\))?/g, ''
 const count = (value: number) => value.toLocaleString('ko-KR')
 const subagentTokens = (tokens?: QaEvent['tokens']) => typeof tokens === 'object' && (tokens.input ?? 0) + (tokens.output ?? 0) > 0 ? `입력 ${count(tokens.input ?? 0)} · 출력 ${count(tokens.output ?? 0)}` : ''
 
-// 턴 과정은 접지 않고 대화 흐름에 펼친다. 생각만 한 줄로 접는다(문맥 관리 설계 "모델 글과 답변 표시").
 export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOpenAgent }: {
   turn: { id: number; status: string; process: QaProcess; events?: QaEvent[]; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; truncated?: boolean }
   traceEnabled: boolean; answer?: string | null; compactions?: Compaction[]
@@ -84,7 +83,7 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       const seconds = Math.max(0, Math.round((end?.t ?? parts.at(-1)?.t ?? event.t) - event.t))
       if (text) rows.push({ key: event.seq, content: <Thinking text={text} live={live} seconds={seconds} /> })
     }
-    // 메인이 도구 호출과 함께 쓴 글. 접지 않고 글자 그대로 보인다(Markdown·링크로 바꾸지 않는다).
+    // 메인이 도구 호출과 함께 쓴 글은 Markdown으로 그리지 않는다.
     if (event.type === 'assistant_text' && !spoken.has(event.call ?? 0)) {
       const call = event.call ?? 0
       spoken.add(call)
@@ -107,13 +106,12 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       const preview = typeof core === 'string' && core.length > 80 ? core.slice(0, 80) + '…' : core
       const meta = [
         skill ? '자동 로딩' : event.forced ? '자동' : '', end?.repeated ? '같은 조건 재호출' : '',
-        skill ? '' : preview,
+        skill && typeof args.name === 'string' ? `/${args.name}` : preview,
         end?.seconds != null && end.seconds >= 0.1 ? `${end.seconds.toFixed(1)}초` : '', subagentTokens(end?.tokens),
       ].filter(Boolean).join(' · ')
-      const name = skill ? `스킬 /${String(args.name ?? '')}` : toolLabel(event.name)
       const status = skill && end?.status === 'done' && !call?.skill ? 'unknown' : activityStatus(turn.status, call?.skill ?? end ?? call?.result)
       const summary = agent && !call?.result ? recordedAgentSummary(end?.summary) : activitySummary((call?.result ?? end)?.summary, !!call?.result)
-      rows.push({ key: event.seq, content: <ToolActivity name={name} status={status} args={args}
+      rows.push({ key: event.seq, content: <ToolActivity name={toolLabel(event.name)} status={status} args={args}
         summary={summary} meta={meta}
         onOpen={agent ? click => onOpenAgent(event.seq, click.currentTarget) : undefined} /> })
     }

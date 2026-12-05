@@ -14,7 +14,7 @@ type Step = { stage?: string; tool?: string; elapsed_s?: number; seconds?: numbe
 export type QaProcess = { events?: QaEvent[]; truncated?: boolean; nodes?: Step[]; steps?: Step[]; searched?: unknown[]; research_count?: number; removed?: { text: string; reason: string }[]; disabled?: Record<string, string[]> }
 
 const TOOLS: Record<string, string> = {
-  semantic_search: '근거 찾기', find_evidence: '근거 찾기', explore: '읽기·탐색',
+  semantic_search: '근거 찾기', find_evidence: '근거 찾기', explore: '읽기/탐색',
   search_evidence: '근거 검색', read_mail: '메일 읽기', read_file: '메일·첨부 읽기', grep: '글자 찾기',
   sh: '원문 찾기·읽기', sql_search: '질의 조회', count_mails: '메일 개수 조회', list_mails: '메일 목록 조회',
   list_unreplied: '미회신 목록 조회', digest_period: '기간 정리', find_people: '사람 찾기',
@@ -22,6 +22,7 @@ const TOOLS: Record<string, string> = {
   thread_status: '스레드 상태 보기', grep_mail: '글자 찾기', plan: '하위 질문 목록',
   check_plan: '하위 질문 확인', calculate: '계산', read_thread: '스레드 읽기', read_wiki: '위키 읽기',
   research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검',
+  read_skill: '스킬 읽기', recall: '근거 다시 읽기',
   grade_evidence: '후보 근거 검토', explore_model: '탐색 계획 검토', report: '근거 보고',
 }
 const SUMMARY: Record<string, [string, string]> = {
@@ -29,7 +30,10 @@ const SUMMARY: Record<string, [string, string]> = {
   missing_count: ['빠진 항목', '개'], count: ['결과', '개'],
 }
 
-export const toolLabel = (name?: string) => TOOLS[name ?? ''] ?? name ?? '도구'
+export function toolLabel(name?: string): string {
+  if (!name) return '도구'
+  return Object.hasOwn(TOOLS, name) ? `${name}(${TOOLS[name]})` : name
+}
 export const isSubagent = (name?: string) => name === 'semantic_search' || name === 'explore'
 
 export function activitySummary(summary?: QaEvent['summary'], includeZero = false) {

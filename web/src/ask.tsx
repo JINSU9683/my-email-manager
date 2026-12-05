@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { ChevronDown } from 'lucide-react'
 import remarkGfm from 'remark-gfm'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
@@ -10,6 +11,7 @@ import './ask.css'
 import { QaRoot } from './components/qa-root'
 import { usePortalContainer } from './components/qa-root'
 import { SidebarProvider, SidebarTrigger } from './components/ui/sidebar'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { Sheet, SheetContent, SheetTitle } from './components/ui/sheet'
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from './components/ui/resizable'
 import { ChatContainerRoot, ChatContainerContent } from './components/prompt-kit/chat-container'
@@ -591,10 +593,21 @@ function AskContent() {
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
                 <Message className="justify-end"><MessageContent className="qa-question"><QuestionText text={turn.question} items={commands} /></MessageContent></Message>
-                <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md}
-                  compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
-                  onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
-                {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
+                <Collapsible defaultOpen className="qa-process-collapse" onOpenChange={open => {
+                  if (!open && agentSelection?.turnId === turn.id) setAgentSelection(null)
+                }}>
+                  <CollapsibleTrigger className="group qa-process-trigger">
+                    <ChevronDown className="size-3.5 transition-transform group-data-[state=closed]:-rotate-90" aria-hidden />
+                    실행 과정
+                  </CollapsibleTrigger>
+                  <CollapsibleContent forceMount className="qa-process-content">
+                    <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md}
+                      compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
+                      onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
+                    {turn.status === 'running' && <RunningLine turn={turn} />}
+                  </CollapsibleContent>
+                </Collapsible>
+                {turn.status === 'done' ? <>
                   {/* 근거 확인을 통과하지 못한 문장은 흐린 회색 글자로 표시한다. */}
                   <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
                     {segments.map((segment, n) => segment.verified ? <AnswerMarkdown key={n} text={segment.text} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
@@ -603,7 +616,7 @@ function AskContent() {
                   <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
                   <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setAgentSelection(null); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
-                </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
+                </> : turn.status !== 'running' && <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
               </article>{placed(i)}</Fragment>
               })}</>}
               {compacting && compacting.cid === id && <CompactingLine started={compacting.started} />}
