@@ -1060,6 +1060,20 @@ def test_answer_image_enlarges_and_opens_mail(screen):
     dialog.get_by_role("button", name="닫기", exact=True).click()
 
 
+def test_answer_mail_link_opens_viewer_in_new_tab(screen):
+    s = screen
+    # 조립이 mail:번호를 바꾼 링크만 살린다. 다른 경로·바깥 주소는 글자로 둔다.
+    s.answer += (
+        "\n\n원본 ([메일 열기](/mail/1)) · [경로](/mail/1/x) · [바깥](https://external.invalid/mail/1)"
+    )
+    submit(s)
+    links = s.page.locator(".qa-answer a")
+    s.expect(links).to_have_count(1)
+    s.expect(links).to_have_attribute("href", "/mail/1")
+    s.expect(links).to_have_attribute("target", "_blank")
+    s.expect(links).to_have_text("메일 열기")
+
+
 def test_gone_source_card(screen):
     s = screen
     s.citations += (Citation(2, "mail", 2),)

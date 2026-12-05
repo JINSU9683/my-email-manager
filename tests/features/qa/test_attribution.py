@@ -281,3 +281,15 @@ def test_absence_is_dropped_not_matched():
 
 def _unexpected_mail_sources():
     raise AssertionError("메일 본문을 읽을 필요가 없습니다.")
+
+
+@pytest.mark.parametrize("ref", ["mail:43", "`mail:43`", "thread:460", "[메일 열기](/mail/43)"])
+def test_internal_refs_are_not_tokens(ref: str) -> None:
+    assert tokens(f"EG250A 회의 {ref} 9/3").required == {"eg250a", "d:9-3"}
+
+
+def test_line_with_internal_ref_matches_evidence() -> None:
+    ledger = Ledger()
+    number = _passage(ledger, 43, "EG250A 2차 초도품 시험은 9/3에 합니다.")
+    draft = parse_draft("원본 메일 (mail:43): EG250A 2차 초도품 시험은 9/3입니다.", known=ledger.numbers)
+    assert attribute(draft, ledger, lambda: ()).cite == {0: (number,)}
