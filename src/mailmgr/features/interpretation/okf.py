@@ -9,12 +9,17 @@ from pathlib import Path
 
 from mailmgr.core.markdown.documents import clean, expose, label, write
 from mailmgr.core.store import BlobStore
-from mailmgr.features.interpretation.service import ELIGIBLE, MailState, mail_files
+from mailmgr.features.interpretation.service import MailState, mail_files
 from mailmgr.features.interpretation.thread_cards import stale_mails
 
 
 def _q(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+# 메일 해석 문서를 두는 상태. 메일 Markdown처럼 등재 메일만(2026-12-05).
+# 기록 전용 메일은 메일 Markdown이 없어 해석 문서의 링크가 깨진다.
+DOCUMENT_STATES = frozenset({"indexed"})
 
 
 class InterpretationWriter:
@@ -41,7 +46,7 @@ class InterpretationWriter:
             ).fetchone()
             if (
                 not recorded
-                or self.state(self.conn, mid) not in ELIGIBLE
+                or self.state(self.conn, mid) not in DOCUMENT_STATES
                 or self.relative(mid) != path.relative_to(self.root).as_posix()
             ):
                 path.unlink()
@@ -50,6 +55,9 @@ class InterpretationWriter:
 
     def render(self, mid: int) -> None:
         rel = self.relative(mid)
+        if rel is not None and self.state(self.conn, mid) not in DOCUMENT_STATES:
+            (self.root / rel).unlink(missing_ok=True)
+            return
         r = self.conn.execute("SELECT * FROM mail_interpretation WHERE mail_id = ?", (mid,)).fetchone()
         mail = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mid,)).fetchone()
         if rel is None or r is None or mail is None:
@@ -149,7 +157,7 @@ class InterpretationWriter:
             " JOIN mail_interpretation i ON i.mail_id = m.id"
             " ORDER BY m.sent_at, m.id"
         ):
-            if self.state(self.conn, int(r[0])) in ELIGIBLE and self.exists(int(r[0])):
+            if self.state(self.conn, int(r[0])) in DOCUMENT_STATES and self.exists(int(r[0])):
                 rel = self.relative(int(r[0]))
                 if rel:
                     groups.setdefault(Path(rel).parent.name, []).append((r[0], r[1] or "", r[2] or "", r[3]))

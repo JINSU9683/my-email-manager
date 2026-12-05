@@ -952,10 +952,14 @@ def explore(
             events.append({"end": "time"})
         return EvidenceResult(trace=trace, history=events)
     starts = []
+    missing = []
     for row in deps.read.rows(mail_ids or ()):
         check_cancel()
         path = deps.read.okf_mail_path(row.mail_id)
-        if path is not None:
+        if path is None:
+            # 기록 전용 메일 등은 문서 묶음에 없다(2026-12-05). 없는 파일을 찾아 헤매지 않게 알린다.
+            missing.append(mail_ref(row.mail_id))
+        else:
             if deps.observe_activity_mails is not None:
                 deps.observe_activity_mails((row.mail_id,))
             sender = row.sender_name or row.sender_address or ""
@@ -967,6 +971,8 @@ def explore(
         if starts
         else "sh의 find나 grep으로 시작하세요"
     )
+    if missing:
+        hint += "\n탐색 문서 없음: " + ", ".join(missing)
     messages: list[BaseMessage] = [HumanMessage(f"요청: {task}\n{hint}")]
     graph.compile().invoke(
         {"messages": messages, "calls": 0, "pending": (), "done": False, "retry": False, "interim": False},

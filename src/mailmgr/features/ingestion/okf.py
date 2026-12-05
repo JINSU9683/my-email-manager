@@ -41,11 +41,13 @@ from mailmgr.core.jobs import BatchContext, BatchResult
 from mailmgr.core.markdown.documents import clean, expose, extension, label
 from mailmgr.core.store import BlobStore
 
-FORMAT_VERSION = 2
+# 3(2026-12-05): 기록 전용 메일 문서를 뺀다. 올리면 기존 묶음을 모두 다시 만든다.
+FORMAT_VERSION = 3
 OKF_RENDER = "ingestion.okf_render"
 SUBSCRIBER = "ingestion.okf"
 MAX_RECIPIENTS = 10
-ELIGIBLE = frozenset({"indexed", "record_only", "pending"})
+# 문서를 만드는 상태. 기록 전용은 뺀다(2026-12-05): 탐색이 카드 없는 스레드를 보지 않게 한다.
+ELIGIBLE = frozenset({"indexed", "pending"})
 _IMG_RE = re.compile(r"!\[[^\]]*\]\(img:([0-9a-f]{64})\)")
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s", re.M)

@@ -191,3 +191,41 @@ def test_renormalize_with_same_start_mail_keeps_thread_id_and_card(env: Env) -> 
     normalizer.rebuild_threads(env.c.execute("SELECT * FROM mail WHERE id=1").fetchone())
     assert env.c.execute("SELECT thread_id FROM thread_member WHERE mail_id=1").fetchone()[0] == tid
     assert dict(env.card(tid)) == before
+
+
+def test_record_only_mails_get_no_documents_and_their_threads_disappear(env: Env) -> None:
+    # 2026-12-05: 탐색은 카드 있는 스레드만 봐야 한다. 카드는 등재 메일이 있는 스레드에만 있다.
+    env.add(1, 1)
+    env.add(2, 1, parent=1)
+    env.add(3, 2)
+    env.states.update({2: "record_only", 3: "record_only"})
+    env.c.execute("UPDATE thread SET last_at='2026-01-03T09:00:00+09:00'")
+    root = env.store.data_dir / "okf"
+    OkfWriter(env.c, root, env.state).render([1, 2, 3])
+    mails = sorted(p.name for p in root.glob("mails/*/m-*.md"))
+    assert mails == ["m-000001.md"]
+    assert (root / "threads/t-000001.md").is_file()
+    assert not (root / "threads/t-000002.md").exists()
+    thread = (root / "threads/t-000001.md").read_text("utf-8")
+    assert "m-000001.md" in thread and "m-000002.md" not in thread
+    months = "".join(p.read_text("utf-8") for p in root.glob("threads/????-??.md"))
+    assert "t-000001" in months and "t-000002" not in months
+    # 이미 만든 문서는 기록 전용이 되면 지운다.
+    env.states[1] = "record_only"
+    OkfWriter(env.c, root, env.state).render([1])
+    assert not list(root.glob("mails/*/m-*.md")) and not (root / "threads/t-000001.md").exists()
+
+
+def test_record_only_mail_interpretation_document_is_not_written(env: Env) -> None:
+    env.add(1)
+    env.c.execute(
+        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,model,input_hash)"
+        " VALUES (1,'done','합성 요약','llm','m','h')"
+    )
+    root = env.store.data_dir / "okf"
+    interpretation = InterpretationWriter(env.c, root, env.state)
+    interpretation.render(1)
+    assert interpretation.exists(1)
+    env.states[1] = "record_only"
+    interpretation.render(1)
+    assert not interpretation.exists(1)

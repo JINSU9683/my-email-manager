@@ -158,7 +158,9 @@ def test_explore_spec_args():
     # 스레드 번호도 받으므로 mail_ids가 아니라 start_from이다(2026-11-29 사용자 결정).
     assert set(properties) == {"task", "start_from"}
     assert spec.parameters["required"] == ["task"]
-    assert spec.description == "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. 찾는 범위는 전체 자료다"
+    assert spec.description == (
+        "메일·스레드·첨부에서 근거를 직접 찾고 읽는다. 찾는 범위는 등재 메일 전체다(기록 전용 메일은 없다)"
+    )
     assert properties["task"]["description"] == (
         "찾거나 확인할 내용. 찾는 값과 대상(차종·문서명·사람·기관)을 함께 적는다"
     )
@@ -1286,6 +1288,7 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
     # 2026-11-29 find_people 설명의 주소 쓰임을 다른 도구의 사람 조건으로 넓히고 '나' 줄 문장을 뺐다.
     # 2026-11-29 find_people의 limit 인자를 없앴다(늘 최대 10명).
     # 2026-11-29 digest_period를 없앴다.
+    # 2026-12-05 explore 찾는 범위를 등재 메일 전체로 적었다(기록 전용 메일 문서를 뺌).
     hashes = []
     for specs in (tools.MAIN_TOOLS, tools.DIRECT_TOOLS):
         names = {spec.name for spec in specs}
@@ -1293,8 +1296,8 @@ def test_main_tools_other_than_sh_keep_their_baseline_schemas():
         snapshot = json.dumps([spec.native() for spec in specs if spec.name != "sh"], sort_keys=True)
         hashes.append(sha256(snapshot.encode()).hexdigest())
     assert hashes == [
-        "3d4a3a3874a90d6dd8888121887551bd5c3bacca60e40e8fc1246b552a4a890d",
-        "b9b62c1a0de7c12b9f7451288bed06e2c44740e22d79d51d7dff38f95d1b31e6",
+        "ab189cf46e2b1331e4908dc526d9ba1875f65f7d4467692f2ce59ac005b4aa55",
+        "6cac01f006f5132e7ef2d63ebf2437692cb1ec16ba9fd9bf29932fc52d16b030",
     ]
 
 
