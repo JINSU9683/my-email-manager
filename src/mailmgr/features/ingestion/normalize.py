@@ -48,6 +48,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     missing_fields,
     normalize_subject,
     restored_subject,
+    same_sender,
     similarity,
     strip_reply_prefix,
 )
@@ -94,7 +95,9 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 #     서명 블록 규칙(표 서명·이름 직함 줄·면책 문구, 맺음말은 본문)
 # 23: Lotus Notes 전달 줄의 계층 이름에서 이름만, `>` 인용 맨 앞의 한 줄 머리글,
 #     쓴 사람 서명 뒤 다른 사람의 서명 있는 글을 머리 없는 인용으로(일반화 7단계)
-NORMALIZER_VERSION = 23
+# 24: 본문 유사도 원본 후보는 머리의 보낸 사람과 같아야 함, 인용 끝 서명 줄은 끼워 넣은 답변이 아님,
+#     머리 블록 앞 전달 안내 줄(전달된 메일:)을 경계로 뗌(일반화 8단계)
+NORMALIZER_VERSION = 24
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -380,7 +383,7 @@ class Normalizer:
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
             lines = seg.text.splitlines()
-            ranges = interleaved_lines(seg.text, self._new_text(original))
+            ranges = interleaved_lines(seg.text, self._new_text(original), self.signature_anchors)
             if not ranges:
                 blocks.append(Block("quote", seg.text, original, seg.header))
                 continue
@@ -465,6 +468,11 @@ class Normalizer:
         for mid in sorted(candidates):
             if mid == mail["id"]:
                 continue
+            if h is not None and (h.sender_name or h.sender_address):
+                # 머리에서 읽은 보낸 사람과 다른 사람의 메일은 서명 글이 비슷해도 잇지 않는다(일반화 8a단계)
+                cand = self._mail(mid)
+                if cand is None or not same_sender(h, cand["sender_name"], cand["sender_address"]):
+                    continue
             score = similarity(seg.text, self._new_text(mid))
             self.timing.compares += 1
             if score > best_score:

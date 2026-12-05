@@ -8,7 +8,13 @@ from datetime import datetime
 import pytest
 
 from mailmgr.features.ingestion.domain.people import Person, notes_name
-from mailmgr.features.ingestion.domain.quotes import Segment, parse_wrote, split_nested, split_text
+from mailmgr.features.ingestion.domain.quotes import (
+    QuoteHeader,
+    Segment,
+    parse_wrote,
+    split_nested,
+    split_text,
+)
 from mailmgr.features.ingestion.domain.signature_boundary import split_signed_tails
 from mailmgr.features.ingestion.html import markdown_of, split_html
 
@@ -167,3 +173,26 @@ def test_cut_goes_after_the_whole_authors_signature() -> None:
     tail = f"확인했습니다. 내부 검토 후 다시 연락드리겠습니다.\n\n{OTHER_SIG}"
     segs = split_signed_tails([_quote(f"{head}\n\n{tail}")], None)
     assert [s.text for s in segs] == [head, tail]
+
+
+# ── 8c. 머리 블록 앞의 전달 안내 줄 ────────────────────────────────────────
+FWD_HEADER = (
+    "**보낸 사람:** 둘째 <second@example.test>\n**제목:** RE: 출하 확인\n"
+    "**날짜:** August 21, 2026 at 9:10:00 AM GMT+9\n**받는 사람:** 독자 <reader@example.test>"
+)
+
+
+@pytest.mark.parametrize("intro", ["전달된 메일:", "Begin forwarded message:"])
+def test_forward_intro_line_belongs_to_the_header(intro: str) -> None:
+    # 평 blockquote 안에 겹친 Apple 전달 인용을 글자로 다시 나눌 때(v1.3.2 V12-P11-M01)
+    seg = Segment("quote", f"{intro}\n{FWD_HEADER}\n\n둘째 본문입니다.", QuoteHeader(raw=""))
+    segs = split_nested([seg], bare_gt_quotes=False)
+    assert [(s.header.sender_address if s.header else None, s.text) for s in segs] == [
+        ("second@example.test", "둘째 본문입니다.")
+    ]
+
+
+def test_forward_intro_line_after_body_is_dropped_from_the_body() -> None:
+    text = f"고연수 드림\n\n전달된 메일:\n\n{FWD_HEADER}\n\n둘째 본문입니다."
+    segs = split_text(text, bare_gt_quotes=False)
+    assert [s.text for s in segs] == ["고연수 드림", "둘째 본문입니다."]

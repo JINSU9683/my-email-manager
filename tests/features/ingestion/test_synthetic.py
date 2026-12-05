@@ -500,3 +500,119 @@ def test_broken_mail_is_isolated(env: tuple[Store, Capturer, Scan, int]) -> None
     ctx.isolate("capture", "good", lambda: put(cap, scan, f, good))
     assert store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
     assert store.writer.execute("SELECT item_ref FROM job_failure").fetchone()[0] == "bad"
+
+
+# ── 일반화 8단계(v1.3.2 2묶음, 2026-12-06) ───────────────────────────────────
+_FOOTER = (
+    "<p>예시모빌리티㈜ 경기도 가상시 예시로 77 예시모빌리티 R&amp;D센터 연구동 3층</p>"
+    "<p>대표전화 031-000-0000 팩스 031-000-0001 www.example.test</p>"
+)
+
+
+def test_body_similarity_fallback_skips_mails_of_another_sender(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    # 머리에서 보낸 사람을 읽은 인용은 서명 글이 비슷해도 다른 사람의 메일에 잇지 않는다(8a, V12-P01-M02)
+    store, cap, scan, f = env
+    root = ci_root("8a")
+    orig = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "a1",
+            subject="FW: 압입 사양",
+            sender=PARK,
+            to=[LEE],
+            minutes=0,
+            ci=root,
+            html=f"<p>참고용으로 전달드립니다.</p>{_FOOTER}",
+        ),
+    )
+    reply_html = (
+        "<html><body><p>확인했습니다.</p>"
+        '<div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm">'
+        "<p><b>보낸 사람:</b> 김도윤 &lt;kim@example.test&gt;<br><b>보낸 날짜:</b> 2026년 2월 27일 금요일 "
+        "오후 4:50<br><b>받는 사람:</b> 박지훈 &lt;park@example.test&gt;<br><b>제목:</b> 압입 사양</p></div>"
+        f"<p>참고용으로 공유드립니다.</p>{_FOOTER}</body></html>"
+    )
+    reply = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "a2",
+            subject="RE: FW: 압입 사양",
+            sender=LEE,
+            to=[PARK],
+            minutes=60,
+            ci=ci_child(root, 1),
+            html=reply_html,
+        ),
+    )
+    _norm(store, orig, reply)
+    body = store.writer.execute("SELECT new_body_md FROM mail_body WHERE mail_id = ?", (reply,)).fetchone()[0]
+    assert "공유드립니다" not in body
+    quoted = store.writer.execute(
+        "SELECT m.sender_name, m.is_restored FROM body_block b JOIN mail m ON m.id = b.quoted_mail_id"
+        " WHERE b.mail_id = ? AND b.kind = 'quote'",
+        (reply,),
+    ).fetchone()
+    assert tuple(quoted) == ("김도윤", 1)
+
+
+def test_signature_rows_of_a_quote_are_not_interleaved_answers(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    # 원본은 글 서명, 인용 사본은 주소 행이 더 있는 표 서명이다(8b, V12-K07-M03)
+    store, cap, scan, f = env
+    root = ci_root("8b")
+    orig = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "b1",
+            subject="시험 의뢰",
+            sender=PARK,
+            to=[KIM],
+            minutes=0,
+            ci=root,
+            html=(
+                "<p>열충격 시험을 의뢰드립니다. 시료는 따로 보내겠습니다.</p><p>감사합니다.</p>"
+                "<p><b>박지훈 책임연구원</b></p><p>예시모빌리티㈜ | 설계팀</p><p>park@example.test</p>"
+            ),
+        ),
+    )
+    reply_html = (
+        "<html><body><p>접수번호도 확인했습니다. 잘 부탁드립니다.</p><p>박지훈 드림</p>"
+        '<div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm">'
+        "<p><b>보낸 사람:</b> 박지훈 &lt;park@example.test&gt;<br><b>보낸 날짜:</b> 2026년 3월 2일 월요일 "
+        "오전 9:00<br><b>받는 사람:</b> 김도윤 &lt;kim@example.test&gt;<br><b>제목:</b> 시험 의뢰</p></div>"
+        "<p>열충격 시험을 의뢰드립니다. 시료는 따로 보내겠습니다.</p><p>감사합니다.</p>"
+        "<table><tr><td>박지훈 책임연구원</td></tr><tr><td>예시모빌리티㈜ | 설계팀</td></tr>"
+        "<tr><td>park@example.test</td></tr>"
+        "<tr><td>경기도 가상시 예시로 77 예시모빌리티 R&amp;D센터</td></tr>"
+        "</table></body></html>"
+    )
+    reply = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "b2",
+            subject="RE: 시험 의뢰",
+            sender=PARK,
+            to=[KIM],
+            minutes=60,
+            ci=ci_child(root, 1),
+            html=reply_html,
+        ),
+    )
+    _norm(store, orig, reply)
+    body = store.writer.execute("SELECT new_body_md FROM mail_body WHERE mail_id = ?", (reply,)).fetchone()[0]
+    assert "경기도 가상시" not in body
+    quote = store.writer.execute(
+        "SELECT text_md, quoted_mail_id FROM body_block WHERE mail_id = ? AND kind = 'quote'", (reply,)
+    ).fetchone()
+    assert quote[1] == orig and "경기도 가상시" in quote[0]
