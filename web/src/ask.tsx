@@ -49,6 +49,8 @@ const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비
 const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.', context_full: '문맥이 가득 차 더 진행할 수 없습니다. 새 대화를 시작하세요.' }
 const routeId = () => Number(/^#ask\/(\d+)$/.exec(window.location.hash)?.[1]) || null
 // 진행 중인 턴은 처음 받은 elapsed_s가 아니라 시작 시각에서 센다(2026-11-26 e2e: "0초"에 멈춰 보였다).
+// 질문 API와 같은 유니코드 문자 단위로 한도 초과를 검사한다.
+const QUESTION_TOO_LONG = /^.{2001}/su
 const seconds = (turn: Turn, now = Date.now()) => Math.floor(turn.status === 'running' ? Math.max(0, (now - Date.parse(turn.started_at)) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date(now).toISOString()) - Date.parse(turn.started_at)) / 1000))
 // 진행 줄은 새 사건이 없어도 1초마다 다시 그린다.
 function RunningLine({ turn }: { turn: Turn }) {
@@ -140,7 +142,7 @@ function AskContent() {
   const [selectedCommand, setSelectedCommand] = useState<string | null>(null)
   const composer = useRef<HTMLDivElement>(null)
   const question = chip ? '/' + chip.name + ' ' + draft : draft
-  const maxDraft = 2000 - (chip ? chip.name.length + 2 : 0)
+  const tooLong = QUESTION_TOO_LONG.test(question)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
@@ -194,9 +196,17 @@ function AskContent() {
   }
   const refreshTitles = async () => setTitles((await request<{ items: Title[] }>('/qa/conversations')).items)
   // 턴이나 압축이 끝나면 문맥 표시와 압축 기록을 다시 읽는다.
+  const refreshContextUsage = (cid: number) => request<ContextValue>(`/qa/conversations/${cid}/context`)
+    .then(value => { if (routeId() === cid) setContext(value) }).catch(() => {})
   const refreshContext = (cid: number) => {
-    void request<ContextValue>(`/qa/conversations/${cid}/context`).then(value => { if (routeId() === cid) setContext(value) }).catch(() => {})
+    void refreshContextUsage(cid)
     void request<Conversation>(`/qa/conversations/${cid}`).then(value => setConversation(current => current?.id === cid ? { ...current, compactions: value.compactions } : current)).catch(() => {})
+  }
+  const refreshAfterModelChange = () => {
+    const cid = routeId()
+    if (cid === null) return
+    setContext(null)
+    return refreshContextUsage(cid)
   }
 
   useEffect(() => {
@@ -389,6 +399,7 @@ function AskContent() {
     }
   }
   const submit = async () => {
+    if (tooLong) return
     const command = leadingCommand(question, commands)
     if (command?.item.kind === 'builtin') {
       await runBuiltin(command.item.name, command.rest)
@@ -528,8 +539,9 @@ function AskContent() {
   }
   // 실행 중에는 메인 호출이 끝날 때마다 오는 context 사건으로 표시를 갱신한다.
   const live = running ? (running.events ?? []).filter(e => e.type === 'context' && typeof e.tokens === 'number').at(-1) : undefined
-  const shownContext: ContextValue | null = live && typeof live.tokens === 'number'
-    ? { ...(context ?? {}), tokens: live.tokens, limit: live.limit ?? context?.limit ?? 1, threshold: live.threshold ?? context?.threshold ?? live.limit ?? 1, estimated: !!live.estimated }
+  const contextLimit = live?.limit ?? context?.limit
+  const shownContext: ContextValue | null = live && typeof live.tokens === 'number' && contextLimit
+    ? { ...(context ?? {}), tokens: live.tokens, limit: contextLimit, threshold: live.threshold ?? context?.threshold ?? contextLimit, estimated: !!live.estimated }
     : context
   const runBuiltin = async (name: string, argument: string): Promise<void> => {
     if (commands.find(item => item.name === name)?.disabled) return
@@ -628,7 +640,8 @@ function AskContent() {
                 {menuOpen && <SlashMenu groups={groups} active={active?.name} onPick={pickCommand} />}
                 <label htmlFor="qa-question" className="sr-only">질문 입력</label>
                 <PromptInput value={draft} onValueChange={changeDraft} onSubmit={() => void submit()} maxHeight={192} isLoading={busy}>
-                  <PromptInputTextarea id="qa-question" maxLength={maxDraft} placeholder="메일에 대해 물어보세요"
+                  <PromptInputTextarea id="qa-question" placeholder="메일에 대해 물어보세요"
+                    aria-invalid={tooLong || undefined} aria-describedby={tooLong ? 'qa-question-limit' : undefined}
                     aria-controls={menuOpen ? SLASH_MENU_ID : undefined} aria-autocomplete="list"
                     aria-activedescendant={menuOpen && active ? optionId(active.name) : undefined}
                     onSelect={event => setInCommand(event.currentTarget.selectionStart > 0)}
@@ -636,14 +649,15 @@ function AskContent() {
                     startAdornment={chip && <CommandChip item={chip} onRemove={() => { removeChip(); focusComposer() }} />} />
                   <PromptInputActions className="justify-between gap-2 px-2 pb-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} />
+                      <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} onSaved={refreshAfterModelChange} />
                       {!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy}
                         open={contextOpen} onOpenChange={setContextOpen} onCompact={instructions => void compact(instructions)} />}
-                      <small className="text-muted-foreground tabular-nums">남은 글자 {maxDraft - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small>
+                      {tooLong && <small id="qa-question-limit" className="text-destructive" role="alert">질문은 2,000자까지 보낼 수 있습니다.</small>}
+                      {busy && <small className="text-muted-foreground">실행 중에는 다음 질문을 보낼 수 없습니다.</small>}
                     </div>
                     {busy
                       ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>중지</Button>
-                      : <Button aria-label="보내기" disabled={loading || !question.trim()} onClick={() => void submit()}>보내기</Button>}
+                      : <Button aria-label="보내기" disabled={loading || tooLong || !question.trim()} onClick={() => void submit()}>보내기</Button>}
                   </PromptInputActions>
                 </PromptInput>
               </div>

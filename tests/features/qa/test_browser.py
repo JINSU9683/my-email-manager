@@ -539,18 +539,18 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.expect(s.page.get_by_role("button", name=re.compile(r"문맥"))).to_have_count(0)
     submit(s, finish=False)
     context = s.page.get_by_role("button", name=re.compile(r"문맥"))
-    s.expect(context).to_have_text("문맥 37%")
+    s.expect(context).to_have_text("문맥 37,000 / 100,000토큰")
     for tokens in (88000, 96000):
         s.event(dict(type="context", tokens=tokens, limit=100000, threshold=100000, estimated=True))
         s.expect(context).to_have_text(
-            f"문맥 약 {tokens // 1000}% · 자동 압축까지 {(100000 - tokens) // 1000}%"
+            f"문맥 약 {tokens:,} / 100,000토큰 · 자동 압축까지 {(100000 - tokens) // 1000}%"
         )
     s.expect(context).to_have_class(re.compile(r"qa-context-critical"))
     s.release.set()
     s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
     value.update(context_value(96000))
     s.page.reload()
-    s.expect(context).to_have_text("문맥 96% · 자동 압축까지 4%")
+    s.expect(context).to_have_text("문맥 96,000 / 100,000토큰 · 자동 압축까지 4%")
     root = Path(".pytest_cache/qa-context-screen")
     root.mkdir(parents=True, exist_ok=True)
     settled_screenshot(s, root / "warning-light.png")
@@ -571,7 +571,7 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.page.keyboard.press("Escape")
     value.update(context_value(enabled=False))
     s.page.reload()
-    s.expect(context).to_have_text("문맥 37% · 자동 압축 꺼짐")
+    s.expect(context).to_have_text("문맥 37,000 / 100,000토큰 · 자동 압축 꺼짐")
     s.page.get_by_role("button", name="새 대화", exact=True).click()
     s.expect(context).to_have_count(0)
 
@@ -1000,6 +1000,37 @@ def test_stop_retry_and_busy_input(screen):
     s.page.get_by_role("button", name="다시 시도", exact=True).click()
     s.release.set()
     s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
+
+
+def test_question_length_warns_only_over_limit_and_keeps_draft(screen):
+    s = screen
+    s.page.goto(s.origin + "/#ask")
+    field = s.page.get_by_role("textbox", name="질문 입력")
+    send = s.page.get_by_role("button", name="보내기", exact=True)
+    warning = s.page.get_by_role("alert").filter(has_text="질문은 2,000자까지 보낼 수 있습니다.")
+    s.expect(s.page.get_by_text(re.compile(r"^남은 글자"))).to_have_count(0)
+    s.expect(warning).to_have_count(0)
+    valid = "가" * 1999 + "📧"
+    field.fill(valid)
+    s.expect(send).to_be_enabled()
+    s.expect(warning).to_have_count(0)
+
+    invalid = valid + "가"
+    field.fill(invalid)
+    s.expect(field).to_have_value(invalid)
+    s.expect(warning).to_be_visible()
+    s.expect(send).to_be_disabled()
+    field.press("Enter")
+    s.expect(field).to_have_value(invalid)
+    assert s.asks == 0
+
+    field.press("Backspace")
+    s.expect(warning).to_have_count(0)
+    with s.page.expect_request("**/api/qa/ask") as sent:
+        send.click()
+    assert sent.value.post_data_json["question"] == valid
+    s.release.set()
+    s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
 
 
 def test_composition_enter_shift_enter_and_double_send(screen):
@@ -1469,12 +1500,19 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
         reads.append(route.request.url)
         return route.fulfill(json=stage)
 
+    def model_context(route):
+        value = context_value()
+        if stage["endpoint"] == "ollama":
+            value.update(limit=65536, threshold=57344)
+        return route.fulfill(json=value)
+
     reads: list[str] = []
     model_reads: list[str] = []
     # 단계 전체 목록은 읽지 않는다(단계 하나만 읽음).
     listed: list[str] = []
     s.page.route("**/api/llm/stages", lambda r: (listed.append(r.request.url), r.fulfill(json={"items": []})))
     s.page.route("**/api/llm/stages/qa_main", stages)
+    s.page.route("**/api/qa/conversations/*/context", model_context)
     s.page.route(
         "**/api/llm/models",
         lambda r: (
@@ -1528,7 +1566,12 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
     submit(s, finish=False)
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_disabled()
     s.release.set()
-    s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_enabled()
+    selected = s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")
+    s.expect(selected).to_be_enabled()
+    s.expect(s.page.get_by_role("button", name="문맥 37,000 / 100,000토큰", exact=True)).to_be_visible()
+    selected.click()
+    s.page.get_by_role("menuitemradio", name="gemma4:e4b").click()
+    s.expect(s.page.get_by_role("button", name="문맥 37,000 / 65,536토큰", exact=True)).to_be_visible()
 
 
 def test_draft_numbered_by_order_and_running_tool_label_once(screen):
