@@ -117,9 +117,13 @@ def test_okf_documents_are_deterministic_and_links_resolve(loaded: Store, tmp_pa
     assert (
         sum(1 for f in files_a if re.search(r"/m-\d{6}\.md$", f)) == 296 + 6
     )  # 원본이 메일함에 없는 인용 6개는 복원된 메일
+    # 병합으로 흡수된 스레드 번호는 취소용으로 남지만 구성원이 없어 문서를 쓰지 않는다.
     assert sum(1 for f in files_a if re.search(r"^threads/t-\d{6}\.md$", f)) == _q(
-        loaded, "SELECT COUNT(*) FROM thread"
+        loaded, "SELECT COUNT(DISTINCT thread_id) FROM thread_member"
     )
+    assert _q(loaded, "SELECT COUNT(*) FROM thread") - _q(
+        loaded, "SELECT COUNT(DISTINCT thread_id) FROM thread_member"
+    ) == _q(loaded, "SELECT COUNT(DISTINCT source_id) FROM thread_merge WHERE state = 'approved'")
     # 모든 상대 링크가 실제 파일을 가리킨다
     link = re.compile(r"\]\(([^)]+\.md)\)")
     for f in files_a:
