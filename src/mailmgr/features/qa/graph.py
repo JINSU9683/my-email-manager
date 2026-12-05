@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from threading import Lock, Thread
 from time import monotonic
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
@@ -136,6 +136,9 @@ class RunResult:
     tokens: TokenUsage = field(default_factory=TokenUsage)
 
 
+_AttributionLayer = Literal["ledger", "mail"]
+
+
 @dataclass(frozen=True)
 class _Verified:
     draft: Draft
@@ -144,6 +147,7 @@ class _Verified:
     numbers: frozenset[int]
     # 질문 분류가 받는 근거 없는 답(근거 확인 없이 그대로 조립한다).
     unsourced: RouteKind | None = None
+    attributed: Mapping[int, _AttributionLayer] = field(default_factory=dict)
 
 
 class _State(TypedDict):
@@ -152,7 +156,7 @@ class _State(TypedDict):
     draft: Draft | None
     draft_text: str
     not_found: tuple[str, ...]
-    attributed: tuple[int, ...]
+    attributed: tuple[tuple[int, _AttributionLayer], ...]
     attribute_step: int | None
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
@@ -1181,23 +1185,25 @@ def build_graph(
         if accepted is not None and submission is not None:
             args = submission.args
             not_found = _real_not_found(args["not_found"])
-            attributed: list[int] = []
+            attributed: list[tuple[int, _AttributionLayer]] = []
             attribute_step = None
             if accepted.unsourced or accepted.dropped_lines:
                 started = budget.elapsed
+                known = ledger.numbers
                 attribution = attribute(accepted, ledger, mail_sources)
                 guard()
-                annotated = annotate(args["answer"], accepted, attribution.cite, attribution.drop)
+                inserted: list[int] = []
+                annotated = annotate(
+                    args["answer"], accepted, attribution.cite, attribution.drop, inserted=inserted
+                )
                 sentences, structure = len(accepted.unsourced), accepted.dropped_lines
-                candidates = {(accepted.unsourced[i], numbers) for i, numbers in attribution.cite.items()}
-                original = Counter((unit.text, unit.evidence) for unit in accepted.units)
                 accepted = parse_draft(annotated, known=ledger.numbers)
-                for index, unit in enumerate(accepted.units):
-                    key = (unit.text, unit.evidence)
-                    if original[key]:
-                        original[key] -= 1
-                    elif key in candidates:
-                        attributed.append(index)
+                for index, (start, end) in enumerate(accepted.unit_spans):
+                    if any(start <= offset < end for offset in inserted):
+                        layer: _AttributionLayer = (
+                            "ledger" if known.issuperset(accepted.units[index].evidence) else "mail"
+                        )
+                        attributed.append((index, layer))
                 attribute_step = len(executor.steps)
                 executor.steps.append(
                     dict(
@@ -1423,10 +1429,14 @@ def build_graph(
                 prior[key] = prior.get(key, True) and i in kept_before
         kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard, prior=prior)
         guard()
-        current = _Verified(draft, kept, state["not_found"], ledger.numbers)
+        attributed = dict(state["attributed"])
+        current = _Verified(draft, kept, state["not_found"], ledger.numbers, attributed=attributed)
         kept_indices = set(kept)
         if (step := state.get("attribute_step")) is not None:
-            executor.steps[step]["verified"] = len(kept_indices.intersection(state["attributed"]))
+            counts = Counter(attributed[i] for i in kept_indices if i in attributed)
+            executor.steps[step].update(
+                verified=counts.total(), verified_ledger=counts["ledger"], verified_mail=counts["mail"]
+            )
         unsupported = [u for i, u in enumerate(draft.units) if i not in kept_indices]
         removed = [dict(text=u.text, reason="unsupported") for u in unsupported]
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
@@ -1522,11 +1532,16 @@ def build_graph(
             append(messages, done_message, answer.mail_ids)
         elif verified.unsourced is not None or draft.units or draft.unsourced:
             append(messages, HumanMessage(text), answer.mail_ids)
-        removed = [
-            dict(text=u.text, reason="unsupported", evidence=list(u.evidence))
-            for i, u in enumerate(draft.units)
-            if i not in kept
-        ]
+        removed: list[dict[str, Any]] = []
+        for i, draft_unit in enumerate(draft.units):
+            if i in kept:
+                continue
+            item: dict[str, Any] = dict(
+                text=draft_unit.text, reason="unsupported", evidence=list(draft_unit.evidence)
+            )
+            if (layer := verified.attributed.get(i)) is not None:
+                item.update(attributed=True, layer=layer)
+            removed.append(item)
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
         process = dict(
             steps=executor.steps,

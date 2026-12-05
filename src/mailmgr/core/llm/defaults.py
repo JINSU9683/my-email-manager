@@ -198,7 +198,7 @@ def default_stages() -> dict[str, StageConfig]:
     for name, tokens, timeout in (
         ("qa_main", 2048, 60),
         ("qa_semantic_search", 4096, 45),
-        ("qa_explore", 1024, 45),
+        ("qa_explore", 2048, 45),
         ("qa_verify", 1024, 45),
         ("qa_inquiry", 512, 30),
         ("qa_compact", 1024, 45),

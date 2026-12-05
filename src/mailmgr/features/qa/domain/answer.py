@@ -63,6 +63,7 @@ class Draft:
     spans: tuple[tuple[int, int], ...] = ()
     dropped_lines: int = 0
     _neighbors: tuple[tuple[int, ...], ...] = ()
+    unit_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -366,6 +367,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         tuple(spans),
         dropped_lines,
         tuple(neighbors),
+        tuple(bound for unit, bound in zip(order, bounds, strict=True) if isinstance(unit, int)),
     )
 
 
@@ -415,8 +417,15 @@ def _is_heading(line: str) -> bool:
     return bool(_HEADING.match(line) or _BOLD_HEADING.fullmatch(line.strip()))
 
 
-def annotate(markdown: str, draft: Draft, cite: Mapping[int, Sequence[int]], drop: Collection[int]) -> str:
-    """번호 없는 단위에 근거를 붙이거나 원래 Markdown에서 지운다."""
+def annotate(
+    markdown: str,
+    draft: Draft,
+    cite: Mapping[int, Sequence[int]],
+    drop: Collection[int],
+    *,
+    inserted: list[int] | None = None,
+) -> str:
+    """근거를 붙이거나 단위를 지운다. inserted에는 붙인 번호 묶음의 최종 위치를 남긴다."""
     for index in sorted(cite.keys() | set(drop), reverse=True):
         start, end = draft.spans[index]
         if index in drop:
@@ -427,10 +436,17 @@ def annotate(markdown: str, draft: Draft, cite: Mapping[int, Sequence[int]], dro
             item = _LIST.match(remainder)
             if not (remainder[item.end() :] if item else remainder).strip(" |\t\r\n"):
                 start, end = first, last
-            markdown = markdown[:start] + markdown[end:]
+            replacement = ""
         else:
-            markers = "".join(f"[{number}]" for number in cite[index])
-            markdown = markdown[:end] + " " + markers + markdown[end:]
+            start = end
+            replacement = " " + "".join(f"[{number}]" for number in cite[index])
+        if inserted is not None:
+            # 뒤에서부터 고치므로 이미 붙인 번호는 이번 편집 뒤에 있다.
+            shift = len(replacement) - (end - start)
+            inserted[:] = [offset + shift for offset in inserted]
+            if replacement:
+                inserted.append(start + 1)
+        markdown = markdown[:start] + replacement + markdown[end:]
     return markdown
 
 

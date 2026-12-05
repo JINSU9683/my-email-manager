@@ -369,7 +369,7 @@ def test_stage_tool_mode_roundtrip_and_rejects_unknown_value():
     [
         ("main", 2048, 60),
         ("semantic_search", 4096, 45),
-        ("explore", 1024, 45),
+        ("explore", 2048, 45),
         ("verify", 1024, 45),
         ("inquiry", 512, 30),
         ("compact", 1024, 45),
