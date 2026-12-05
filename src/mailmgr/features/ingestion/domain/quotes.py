@@ -7,9 +7,15 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Collection
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Literal
+
+from mailmgr.features.ingestion.domain.people import Person, parse_people, parse_person, parse_sender
+from mailmgr.features.ingestion.domain.when import Alternative, When, has_lost_chars, parse_when
+
+__all__ = ["Person", "parse_people"]  # 사람 해석기는 people.py, 여기서 다시 내보낸다(기존 가져오기 경로)
 
 # 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
 _FIELD = {
@@ -106,12 +112,6 @@ _LOST_LINE_RE = re.compile(
 )
 _LOST_HINTS = {"from": "from", "sent": "sent", "date": "sent", "to": "to", "cc": "cc", "subject": "subject"}
 _ADDRESS_IN_RE = re.compile(r"<[^<>@\s]+@[^<>\s]+>|(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_LOST_DATE_RE = re.compile(
-    r"(?<!\d)(\d{4})\D{1,6}?(\d{1,2})\D{1,6}?(\d{1,2})(?!\d)\D{0,16}?(?:(AM|PM)\s*)?"
-    r"(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?",
-    re.I,
-)
-_AMPM_RE = re.compile(r"AM|PM|오전|오후", re.I)
 _SEPARATOR_RE = re.compile(
     r"^\s*-{3,}\s*(Original Message|Reply Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$",
     re.I,
@@ -120,7 +120,8 @@ _SEPARATOR_RE = re.compile(
 _UNDERSCORE_SEPARATOR_RE = re.compile(r"^\s*+(?:\\?+_){32,}+\s*+$")
 
 # Gmail 한 줄 머리글: "2026년 8월 3일 (월) 오전 10:00, 이름 <주소>님이 작성:" / "On <날짜> 이름 <주소> wrote:"
-# Apple Mail 한국어 "2026. 8. 18. 오전 9:10, 이름 <주소> 작성:", 네이버 "…, 이름님이 작성한 메시지:"
+# Apple Mail 한국어 "2026. 8. 18. 오전 9:10, 이름 <주소> 작성:"·"2026. 8. 5. 오전 10:00에 이름 이(가) 쓴 글:",
+# 네이버 "…, 이름님이 작성한 메시지:"
 # 그 밖의 국내 프로그램 "…님이 작성하였습니다:", "…님의 말:", 중국어 "在 <날짜>，이름 写道：",
 # 일본어 "2026年8月3日(月) 9:12 이름 <주소>:", Thunderbird "On 8/3/2026 9:12 AM, 이름 wrote:"
 # 각 모양은 (날짜, 사람) 두 묶음을 돌려준다.
@@ -129,8 +130,8 @@ _WROTE_PATTERNS = (
         r"^\s*((?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|\d{2,4}[-./]\s*\d{1,2}[-./]\s*\d{1,4}\.?)"
         r"(?:\s*+\S+요일|\s*+[（(]\S{1,3}[)）])?\s*+(?:오전|오후|AM|PM)?\s*+"
         r"(?:\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}\s*+시\s*+\d{1,2}\s*+분(?:\s*+\d{1,2}\s*+초)?)"
-        r"(?:\s+(?:AM|PM))?)(?:\s*,\s*|\s+)"
-        r"(.+?)\s*+(?:님이|이\(가\)|님의)?\s*+(?:작성(?:하였습니다|했습니다|한 메시지)?|쓰시길|말)"
+        r"(?:\s+(?:AM|PM))?)(?:\s*,\s*|에?\s+)"
+        r"(.+?)\s*+(?:님이|이\(가\)|님의)?\s*+(?:작성(?:하였습니다|했습니다|한 메시지)?|쓰시길|쓴\s*글|말)"
         r"\s*[:：]?\s*$",
         re.I,
     ),
@@ -149,82 +150,68 @@ def _wrote_match(line: str) -> re.Match[str] | None:
 _LOTUS_FORWARD_RE = re.compile(r"^\s*-{3,}\s*Forwarded by\s+(.+?)\s+on\s+(.+?)\s*-{3,}\s*$", re.I)
 _FORWARD_LINE_RE = re.compile(r"^\s*(전달된 메일|Begin forwarded message)\s*:\s*$", re.I)
 _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\])?\s*[:：]\s*)+", re.I)
-# 이름 뒤 공백은 parse_address가 strip으로 뗀다(`.*?\s*`는 공백이 긴 값에서 제곱 시간이 걸린다).
-_ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
-_BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
-_SENDER_TIME = r"(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?"
-_SENDER_24H_TIME = r"(?:[01]?\d|2[0-3]):\d{2}(?::\d{2})?"
-_SENDER_DATE_RE = re.compile(
-    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}(?:\s++(?:오전|오후)\s++{_SENDER_TIME}|(?:T|\s++){_SENDER_24H_TIME})"
-    rf"|\d{{1,2}}/\d{{1,2}}/\d{{4}},?\s++{_SENDER_TIME}\s++(?:AM|PM))",
-    re.I,
-)
+_ABSENT_RE = re.compile(r"^\(?(?:없음|none)\)?\.?$", re.I)
 
-# 시각: "10:58[:30]" 또는 "10시 58분[ 30초]"(2026-12-02 사용자 요청. 분이 없으면 시각으로 보지 않는다)
-_TIME = (
-    r"(?:(?P<hh>\d{1,2}):(?P<mm>\d{2})(?::(?P<ss>\d{2}))?"
-    r"|(?P<kh>\d{1,2})\s*+시\s*+(?P<km>\d{1,2})\s*+분(?:\s*+(?P<ks>\d{1,2})\s*+초)?)"
+
+# 모르는 이름 줄: 글자로 시작하는 16자 이하 낱말·공백(영문 괄호 표기 허용) + 콜론 + 100자 이하 값.
+_UNKNOWN_RE = re.compile(
+    r"^\s*+(?P<label>[^\W\d_](?:[^\W_]|[ ](?=[^\W_])){0,15}+)"
+    r"\s*+(?:\([A-Za-z ]{1,20}\))?\s*+[:：]\s*+(?P<value>.*)$"
 )
-# 날짜 뒤 공백은 소유 수량자로 읽는다. 공백을 읽는 부분 둘이 붙어 있으면 공백이 긴 줄에서 제곱 시간이 걸렸다
-# (2만 칸에 수 초, 2026-12-02). 숫자 날짜와 시각 사이의 요일 등 글자는 40자까지만 건너뛴다.
-_KO_DATE_RE = re.compile(
-    r"(?P<y>\d{4})\s*[년年]\s*(?P<mo>\d{1,2})\s*[월月]\s*(?P<d>\d{1,2})\s*[일日]"
-    r"(?:\s*+\S+요일|\s*+[(（]\S{1,3}[)）])?\s*+(?P<before>오전|오후)?\s*+" + _TIME
+_NOT_LABELS = frozenset(
+    {"re", "fw", "fwd", "aw", "sv", "tr", "회신", "답장", "전달", "http", "https", "mailto"}
 )
-_ISO_DATE_RE = re.compile(
-    r"(?<!\d)(?P<y>\d{4}|\d{2})[-./]\s*(?P<mo>\d{1,2})[-./]\s*(?P<d>\d{1,2})\.?\s*+\D{0,40}?"
-    r"(?P<before>오전|오후|AM|PM)?\s*+" + _TIME + r"\s*+(?P<after>AM|PM|오전|오후)?",
-    re.I,
-)
-_MONTHS = {
-    name: n
-    for n, names in enumerate(
-        (
-            ("jan", "january"),
-            ("feb", "february"),
-            ("mar", "march"),
-            ("apr", "april"),
-            ("may",),
-            ("jun", "june"),
-            ("jul", "july"),
-            ("aug", "august"),
-            ("sep", "sept", "september"),
-            ("oct", "october"),
-            ("nov", "november"),
-            ("dec", "december"),
-        ),
-        1,
-    )
-    for name in names
-}
-# 영어 날짜는 형식 목록 대신 구성 요소로 읽는다(2026-12-02: 형식마다 하나씩 더하다 미국식 24시간제가 빠졌다).
-# 요일·월 이름·일·네 자리 연도는 순서와 상관없고, 시각(12·24시간제)과 그 뒤 시간대를 따로 찾는다.
-_WEEKDAYS = frozenset(
-    {
-        *("mon", "monday", "tue", "tues", "tuesday", "wed", "weds", "wednesday"),
-        *("thu", "thur", "thurs", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday"),
-    }
-)
-_DATE_FILLERS = frozenset({"at", "on", "the", "of"})
-_EN_TIME_RE = re.compile(
-    r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])(?:\s*+([ap])\.?\s?m\b\.?)?", re.I
-)
-# 시각 바로 뒤의 시간대. 오프셋은 UTC에서 동쪽으로 몇 분인지다.
-_TZ_RE = re.compile(
-    r"[\s,]*+\(?\s*+(?:(?:GMT|UTC)\s*+(?P<s1>[+-])\s*+(?P<h1>\d{1,2})(?::?(?P<m1>\d{2}))?"
-    r"|(?P<s2>[+-])(?P<h2>\d{2}):?(?P<m2>\d{2})(?!\d)|(?P<name>GMT|UTC|Z|KST|JST)(?![A-Za-z]))",
-    re.I,
-)
-_TZ_NAMES = {"gmt": 0, "utc": 0, "z": 0, "kst": 540, "jst": 540}
-_DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[A-Za-z]+|\S", re.I)
-# 숫자 날짜: '/'는 미국식 월/일/연, '.'은 유럽식 일.월.연. 연-월-일은 _ISO_DATE_RE가 먼저 읽는다.
-_NUM_DATE_RE = re.compile(r"(?<![\d./])(\d{1,2})([/.])(\d{1,2})\2(\d{4})(?![\d./])")
+# Markdown 꾸밈: 강조(`**`·`__`)와 백슬래시 이스케이프
+_EMPHASIS_RE = re.compile(r"\*\*|__")
+_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()<>#+.!|\-])")
 
 
 @dataclass(frozen=True)
-class Person:
-    name: str | None
-    address: str | None
+class Label:
+    """머리 줄 하나: 항목(from·sent·to·cc·subject·ignored·unknown)과 값.
+
+    `guessed`는 이름이 깨져 값의 모양으로 정한 항목이다.
+    """
+
+    key: str
+    value: str
+    guessed: bool = False
+
+
+def plain_line(line: str) -> str:
+    """머리 줄 읽기 전에 Markdown 꾸밈을 벗긴다(HTML 강조·이스케이프가 남긴 흔적)."""
+    return _EMPHASIS_RE.sub("", _ESCAPE_RE.sub(r"\1", line))
+
+
+def read_label(line: str, seen: Collection[str] = ()) -> Label | None:
+    """한 줄이 머리 줄이면 항목과 값. 아는 이름 → 깨진 글자 되돌리기 → 깨진 이름 추정 → 모르는 이름 순서다."""
+    text = plain_line(line)
+    if (match := _match_field_with_fallback(text)) is not None:
+        return Label(match[0], match[1].strip())
+    if (lost := _lost_field(text, seen)) is not None:
+        return Label(lost[0], lost[1].strip(), guessed=True)
+    unknown = _UNKNOWN_RE.match(text)
+    if (
+        unknown is not None
+        and unknown["label"].lower() not in _NOT_LABELS
+        and not unknown["value"].startswith("//")
+        and len(unknown["value"]) <= 100
+    ):
+        return Label("unknown", unknown["value"].strip())
+    return None
+
+
+def _unknown_fits(lines: list[str], j: int, limit: int) -> bool:
+    """j번째 줄부터 이어진 모르는 이름 줄들이 머리에 들 수 있다: 그 뒤가 빈 줄·끝이거나 아는 머리 줄이다."""
+    k = j
+    while (
+        k < len(lines)
+        and k < limit
+        and (label := read_label(lines[k])) is not None
+        and label.key == "unknown"
+    ):
+        k += 1
+    return k >= len(lines) or not lines[k].strip() or _line_key(lines[k], ()) is not None
 
 
 @dataclass(frozen=True)
@@ -236,10 +223,21 @@ class QuoteHeader:
     subject: str | None = None
     to: tuple[Person, ...] = ()
     cc: tuple[Person, ...] = ()
-    # 이름이 깨진 머리에서 오전·오후 표시도 깨져 12시간 뒤(12시는 앞) 시각일 수도 있다
-    sent_hour_ambiguous: bool = False
+    # 달리 읽을 수 있는 보낸 시각: 일/월 순서를 바꾼 시각(day_month), 깨진 머리라 12시간 차(hour_lost)
+    sent_alternatives: tuple[Alternative, ...] = ()
     # 머리에 적힌 시간대(UTC에서 동쪽으로 분). 없으면 PC 시간대로 본다.
     sent_offset: int | None = None
+    # 원본에 없는 항목(sent·to·cc·subject): 값이 "없음"·"None"이거나(대리인이 전달한 회의 일정 등),
+    # 보낸 사람을 읽은 이름 붙은 머리 블록에 그 줄이 없거나, 한 줄 머리글이라 원래 없는 항목.
+    # 인용 본문을 본 최종 판정은 `domain/header_status.py`가 한다.
+    absent: tuple[str, ...] = ()
+    garbled: tuple[str, ...] = ()  # 깨진 이름·글자라 값을 버린 항목
+    # 대리 발송(`대리인 On Behalf Of 담당자`)의 담당자. 보낸 사람 이름·주소는 실제로 보낸 대리인이다.
+    sender_representing: Person | None = None
+
+    @property
+    def sent_absent(self) -> bool:
+        return "sent" in self.absent
 
 
 @dataclass(frozen=True)
@@ -268,109 +266,25 @@ def is_forward_subject(subject: str | None) -> bool:
     return bool(re.match(r"^\s*(fw|fwd|전달)\s*[:：]", subject or "", re.I))
 
 
-def parse_address(value: str) -> tuple[str | None, str | None]:
-    value = value.strip().strip(";").strip()
-    m = _ANGLE_ADDR_RE.match(value)
-    if m:
-        return (m.group(1).strip().strip('"') or None), m.group(2).lower()
-    if _BARE_ADDR_RE.match(value):
-        return None, value.lower()
-    return (value or None), None
-
-
 def parse_date(value: str) -> datetime | None:
     """머리에 적힌 현지 시각(시간대 없음)."""
-    return parse_datetime(value)[0]
+    when = parse_when(value)
+    return when.local if when else None
 
 
 def parse_datetime(value: str) -> tuple[datetime | None, int | None]:
     """(머리에 적힌 현지 시각, 시각 뒤에 적힌 시간대 오프셋 분 또는 None)."""
-    try:
-        return _parse_date(value.replace("\xa0", " ").strip())
-    except ValueError:
-        # 날짜 형식은 맞지만 달·일 등이 범위를 벗어나도 인용 전체를 버리지 않는다.
-        return None, None
+    when = parse_when(value)
+    return (when.local, when.offset) if when else (None, None)
 
 
-def _parse_date(value: str) -> tuple[datetime | None, int | None]:
-    m = _KO_DATE_RE.search(value) or _ISO_DATE_RE.search(value)
-    if m:
-        y = m["y"]
-        year = int(y) + (2000 if len(y) == 2 else 0)
-        hh, mm, ss = (m["hh"], m["mm"], m["ss"]) if m["hh"] else (m["kh"], m["km"], m["ks"])
-        ampm = m["before"] or m.groupdict().get("after")
-        when = datetime(year, int(m["mo"]), int(m["d"]), _hour(int(hh), ampm), int(mm), int(ss or 0))
-        return when, _offset_after(value, m.end())[0]
-    return _parse_parts(value)
-
-
-def _parse_parts(value: str) -> tuple[datetime | None, int | None]:
-    """영어·숫자 날짜를 구성 요소로 읽는다. 날짜와 상관없는 낱말이 섞이면 읽지 않는다."""
-    t = _EN_TIME_RE.search(value)
-    if t is None:
-        return None, None
-    hh, mm, ss, ampm = t.groups()
-    hour = _hour(int(hh), f"{ampm}m" if ampm else None)
-    offset, end = _offset_after(value, t.end())
-    rest = re.sub(r"\([^()]*\)", " ", value[: t.start()] + " " + value[end:])
-    numeric = _NUM_DATE_RE.search(rest)
-    year = month = day = None
-    if numeric:
-        a, sep, b, y = numeric.groups()
-        first, second = int(a), int(b)
-        year = int(y)
-        month, day = (second, first) if sep == "." or first > 12 else (first, second)
-        rest = rest[: numeric.start()] + " " + rest[numeric.end() :]
-    for token in _DATE_TOKEN_RE.findall(rest):
-        word = token.lower()
-        if word in _WEEKDAYS or word in _DATE_FILLERS or word in {",", ".", "-"}:
-            continue
-        if word in _MONTHS and month is None:
-            month = _MONTHS[word]
-        elif token[0].isdigit():
-            digits = re.match(r"\d+", token)[0]  # type: ignore[index]
-            if len(digits) == 4 and year is None and digits == token:
-                year = int(digits)
-            elif len(digits) <= 2 and day is None:
-                day = int(digits)
-            else:
-                return None, None
-        else:
-            return None, None
-    if year is None or month is None or day is None:
-        return None, None
-    return datetime(year, month, day, hour, int(mm), int(ss or 0)), offset
-
-
-def _offset_after(value: str, position: int) -> tuple[int | None, int]:
-    """시각 바로 뒤의 시간대 (오프셋 분, 끝 위치). 없으면 (None, position)."""
-    m = _TZ_RE.match(value, position)
-    if m is None:
-        return None, position
-    if m.group("name"):
-        minutes = _TZ_NAMES[m.group("name").lower()]
-    else:
-        sign, hours, mins = (
-            (m.group("s1"), m.group("h1"), m.group("m1")) if m.group("s1") else m.group("s2", "h2", "m2")
-        )
-        if int(hours) > 14 or int(mins or 0) >= 60:
-            return None, position
-        minutes = (int(hours) * 60 + int(mins or 0)) * (-1 if sign == "-" else 1)
-    end = m.end()
-    if value[m.start() : end].lstrip(" ,").startswith("(") and value[end : end + 1] == ")":
-        end += 1
-    return minutes, end
-
-
-def _hour(h: int, ampm: str | None) -> int:
-    if ampm is None:
-        return h
-    pm = ampm.lower() in ("pm", "오후")
-    if pm and h < 12:
-        return h + 12
-    if not pm and h == 12:
-        return 0
-    return h
+def _with_sent(header: QuoteHeader, when: When | None) -> QuoteHeader:
+    """머리에 날짜 해석기가 읽은 보낸 시각(현지 시각·시간대·다른 후보)을 넣는다."""
+    if when is None:
+        return header
+    return replace(
+        header, sent_local=when.local, sent_offset=when.offset, sent_alternatives=when.alternatives
+    )
 
 
 def parse_header(text: str) -> QuoteHeader:
@@ -380,6 +294,7 @@ def parse_header(text: str) -> QuoteHeader:
     fields: dict[str, str] = {}
     lost: set[str] = set()  # 이름이 깨진 줄에서 값의 모양으로 정한 항목
     current: str | None = None
+    unknown = False  # 모르는 이름 줄: 빠진 항목이 그 줄에 숨어 있을 수 있다
     quoted = text.lstrip().startswith(">")
     for line in text.splitlines():
         if quoted:
@@ -387,58 +302,49 @@ def parse_header(text: str) -> QuoteHeader:
         if not line.strip():
             current = None
             continue
-        match = _match_field_with_fallback(line)
-        guessed = None if match is not None else _lost_field(line, fields)
-        if match := match or guessed:
-            current, value = match
-            if current == "ignored":
-                current = None
+        label = read_label(line, fields)
+        if label is not None:
+            current = label.key
+            unknown = unknown or current == "unknown"
+            if current in ("ignored", "unknown"):
+                current = None  # 무시할 항목·모르는 이름은 경계일 뿐 값을 모으지 않는다
             elif current not in fields:
-                fields[current] = _header_value(value)
-                if guessed is not None:
+                fields[current] = _header_value(label.value)
+                if label.guessed:
                     lost.add(current)
+            else:
+                current = None  # 겹친 항목(회의 일정의 "날짜:" 등)과 그 이어진 줄은 앞 값에 붙이지 않는다
         elif current is not None:
             previous, value = fields[current], _header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
-    name, addr, sender_date, sender_offset = _parse_sender(fields.get("from", ""))
-    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (None, None)
-    ambiguous = False
-    if "sent" in lost:
-        sent, ambiguous = _lost_date(fields["sent"])
-    elif sent is None:
-        sent, offset = sender_date, sender_offset
+    sender = parse_sender(fields.get("from", ""))
+    when = parse_when(fields["sent"], lost="sent" in lost) if "sent" in fields else None
+    if when is None and "sent" not in lost:
+        when = sender.when  # 보낸 날짜 항목을 읽지 못하면 발신 줄 괄호의 시각
     subject = fields.get("subject")
-    if "subject" in lost and subject is not None and _has_lost_chars(subject):
+    if "subject" in lost and subject is not None and has_lost_chars(subject):
         subject = None  # 깨진 제목은 원본 제목과 맞지 않아 원본 찾기를 막는다
-    return QuoteHeader(
+    name = sender.person.name
+    header = QuoteHeader(
         raw=text.strip(),
         sender_name=_drop_lost(name) if "from" in lost else name,
-        sender_address=addr,
-        sent_local=sent,
+        sender_address=sender.person.address,
         subject=subject,
         to=_people(fields.get("to", ""), lost=("to" in lost)),
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
-        sent_hour_ambiguous=ambiguous,
-        sent_offset=offset if sent is not None else None,
+        sender_representing=sender.representing,
     )
-
-
-def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None, int | None]:
-    """그룹웨어 발신 줄 끝의 괄호에서 시각과 시간대를 읽는다."""
-    sender, _, suffix = value.rpartition("(")
-    if sender and suffix.endswith(")"):
-        stamp = suffix[:-1].strip()
-        name, address = parse_address(sender)
-        if (name or address) and (match := _SENDER_DATE_RE.match(stamp)):
-            offset, end = _offset_after(stamp, match.end())
-            # 시간대를 생략하면 이미 끝이다. 남은 시간대 글자를 못 읽으면 PC 시간대를 쓰지 않는다.
-            if end == len(stamp) and (sent := parse_date(match[0])) is not None:
-                return name, address, sent, offset
-        if address and re.search(r"\b\d{4}\b", stamp) and _EN_TIME_RE.search(stamp):
-            return name, address, None, None
-    name, address = parse_address(value)
-    return name, address, None, None
+    header = _with_sent(header, when)
+    complete = "from" in fields and not unknown and not lost and bool(name or sender.person.address)
+    values = {"sent": header.sent_local, "to": header.to, "cc": header.cc, "subject": header.subject}
+    absent = tuple(
+        key
+        for key, value in values.items()
+        if not value and (_ABSENT_RE.match(fields[key]) is not None if key in fields else complete)
+    )
+    garbled = tuple(key for key in ("from", *values) if key in lost and not values.get(key, name))
+    return replace(header, absent=absent, garbled=garbled)
 
 
 def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
@@ -446,12 +352,8 @@ def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
     return tuple(Person(_drop_lost(p.name), p.address) for p in people) if lost else people
 
 
-def _has_lost_chars(value: str) -> bool:
-    return "�" in value or "??" in value or bool(re.search(r"[\x80-˿]", value))
-
-
 def _drop_lost(value: str | None) -> str | None:
-    return None if value is None or _has_lost_chars(value) else value
+    return None if value is None or has_lost_chars(value) else value
 
 
 def _lost_parts(line: str) -> tuple[str | None, str] | None:
@@ -485,30 +387,11 @@ def _lost_field(line: str, seen: Collection[str]) -> tuple[str, str] | None:
     if _ADDRESS_IN_RE.search(value):
         key = next((k for k in ("from", "to", "cc") if k not in seen), "ignored")
         return key, value
-    if "sent" not in seen and _lost_date(value)[0] is not None:
+    if "sent" not in seen and parse_when(value, lost=True) is not None:
         return "sent", value
     if "from" in seen and "subject" not in seen:
         return "subject", value
     return None
-
-
-def _lost_date(value: str) -> tuple[datetime | None, bool]:
-    """깨진 머리의 날짜. 등록된 모양이 아니면 네 자리 연도·월·일·시:분을 차례로 찾는다.
-
-    오전·오후 표시가 깨져 1~12시이면 12시간 차이를 알 수 없다고 표시한다.
-    """
-    parsed = parse_date(value)
-    if parsed is None and (m := _LOST_DATE_RE.search(value)):
-        y, mo, d, before, hh, mm, ss, after = m.groups()
-        ampm = before or after
-        try:
-            parsed = datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
-        except ValueError:
-            return None, False
-    if parsed is None:
-        return None, False
-    lost_ampm = not _AMPM_RE.search(value) and _has_lost_chars(value)
-    return parsed, lost_ampm and 1 <= parsed.hour <= 12
 
 
 def header_starts(line: str) -> bool:
@@ -517,10 +400,9 @@ def header_starts(line: str) -> bool:
 
 
 def _line_key(line: str, seen: Collection[str]) -> str | None:
-    if (key := header_field(line)) is not None:
-        return key
-    guessed = _lost_field(line, seen)
-    return guessed[0] if guessed is not None else None
+    """아는 머리 줄(깨진 이름 추정 포함)의 항목. 모르는 이름 줄과 머리 줄이 아닌 줄은 None."""
+    label = read_label(line, seen)
+    return label.key if label is not None and label.key != "unknown" else None
 
 
 def parse_wrote(line: str) -> QuoteHeader:
@@ -528,22 +410,22 @@ def parse_wrote(line: str) -> QuoteHeader:
     m = _wrote_match(line)
     if not m:
         return QuoteHeader(raw=line.strip())
-    name, addr = parse_address(_header_value(m.group(2)))
-    sent, offset = parse_datetime(m.group(1))
-    return QuoteHeader(
-        raw=line.strip(), sender_name=name, sender_address=addr, sent_local=sent, sent_offset=offset
+    person = parse_person(_header_value(m.group(2)))
+    header = QuoteHeader(
+        raw=line.strip(),
+        sender_name=person.name,
+        sender_address=person.address,
+        absent=("to", "cc", "subject"),  # 한 줄 머리글에는 받는 사람·참조·제목이 원래 없다
     )
+    return _with_sent(header, parse_when(m.group(1)))
 
 
 def _leading_header(quoted: list[str]) -> tuple[QuoteHeader, list[str]] | None:
-    """`>` 인용 맨 앞의 머리 블록(앞에 "전달된 메일:" 줄이 올 수 있음)을 읽고 나머지 본문을 돌려준다."""
-    k = 0
-    while k < len(quoted) and (not quoted[k].strip() or _FORWARD_LINE_RE.match(quoted[k])):
-        k += 1
-    end = _header_block_at(quoted, k) if k < len(quoted) else -1
-    if end < 0:
+    """`>` 인용 맨 앞의 머리 블록을 읽고 나머지 본문을 돌려준다."""
+    block = read_header(quoted, 0, context="quote")
+    if block is None:
         return None
-    return parse_header("\n".join(quoted[k:end])), quoted[end:]
+    return parse_header("\n".join(block.lines)), quoted[block.end :]
 
 
 def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
@@ -554,14 +436,11 @@ def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
     lines = text.splitlines()
     if lines and all(line.lstrip().startswith(">") for line in lines if line.strip()):
         lines = [re.sub(r"^\s*>\s?", "", line) for line in lines]
-    k = 0
-    while k < len(lines) and (not lines[k].strip() or _FORWARD_LINE_RE.match(lines[k])):
-        k += 1
-    found = _spaced_header_block(lines, k)
+    found = _leading_header(lines)
     if found is None:
         return None
-    block, j = found
-    return parse_header("\n".join(block)), "\n".join(lines[j:]).strip("\n")
+    header, rest = found
+    return header, "\n".join(rest).strip("\n")
 
 
 def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] | None:
@@ -569,80 +448,14 @@ def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] |
 
     표시 요소(위쪽 테두리 div, divRplyFwdMsg)가 "보낸 사람" 줄만 감싸고 보낸 날짜·받는 사람 줄은 그 뒤 형제
     요소에 있으면 머리에는 보낸 사람만 남는다. 나머지 줄이 인용 본문으로 들어가면 원본을 찾을 수 없다.
-    머리에 아직 없던 항목 줄만 잇고(이미 있는 항목이 나오면 본문), 합친 결과가 머리 블록 조건
-    (보낸 사람 포함 세 항목 이상, 날짜나 제목 포함)을 채울 때만 쓴다. 고칠 것이 없으면 None.
-
-    Outlook이 일정 길이에서 원문을 끊어 저장한 줄바꿈이 Markdown에 남을 수 있다.
-    그래서 빈 줄 없이 붙은 다음 줄과 공백으로 이어 항목 이름이 되는 줄("받는" +
-    "사람: …")은 한 줄로 합치고, 머리 줄 바로 뒤의 항목 이름 없는 줄은 앞 항목 값이 이어진 줄로 받는다.
-    빈 줄 뒤의 항목 이름 없는 줄은 본문이다.
+    머리에 아직 없던 항목 줄만 잇고, 합친 결과가 머리 블록 조건을 채울 때만 쓴다. 고칠 것이 없으면 None.
     """
     head = [line for line in header.raw.splitlines() if line.strip()]
-    seen = {key for line in head if (key := _line_key(line, ())) not in (None, "ignored")}
     lines = text.splitlines()
-    taken: list[str] = []
-    j = end = 0
-    attached = False  # 바로 앞 줄을 머리로 받았다(빈 줄 없이 이어짐)
-    while j < len(lines) and len(taken) < 64:
-        line = lines[j]
-        if not line.strip():
-            j += 1  # 항목마다 문단이면 사이에 빈 줄이 낀다
-            attached = False
-            continue
-        key = _line_key(line, seen)
-        step = 1
-        if key is None and j + 1 < len(lines) and lines[j + 1].strip():
-            merged = f"{line.rstrip()} {lines[j + 1].lstrip()}"
-            if (merged_key := _line_key(merged, seen)) is not None and merged_key not in seen:
-                line, key, step = merged, merged_key, 2
-        if key is None and attached:
-            taken.append(line)  # 앞 항목 값이 이어진 줄
-            j = end = j + 1
-            continue
-        if key is None or key in seen:
-            break
-        if key != "ignored":
-            seen.add(key)
-        taken.append(line)
-        j = end = j + step
-        attached = True
-    if not taken or "from" not in seen or len(seen) < 3 or not {"sent", "subject"} & seen:
+    block = read_header(lines, 0, context="continue", after=head)
+    if block is None:
         return None
-    return parse_header("\n".join(head + taken)), "\n".join(lines[end:]).strip("\n")
-
-
-def _spaced_header_block(lines: list[str], k: int) -> tuple[list[str], int] | None:
-    """k번째 줄부터 항목 사이 빈 줄을 건너뛰며 머리 블록을 읽는다: (빈 줄을 뺀 머리 줄, 다음 줄 번호).
-
-    HTML 변환은 항목(p·div)마다 빈 줄을 넣는다. 머리 블록 조건은 `_header_block_at`과 같다.
-    """
-    block: list[str] = []
-    j = k
-    current = None
-    seen: set[str] = set()
-    while j < len(lines) and j - k <= 128:
-        if not lines[j].strip():
-            ahead = next((n for n in range(j, len(lines)) if lines[n].strip()), None)
-            if ahead is None or _line_key(lines[ahead], seen) is None:
-                break
-            j = ahead
-        key = _line_key(lines[j], seen)
-        if key is not None:
-            current = key
-            if key != "ignored":
-                seen.add(key)
-        elif current != "ignored" or not _ignored_continuation(lines[j], lines[j + 1 : k + 65]):
-            break
-        block.append(lines[j])
-        j += 1
-    if not block or _header_block_at(block, 0) != len(block):
-        return None
-    return block, j
-
-
-def parse_people(value: str) -> tuple[Person, ...]:
-    parts = value.split(";") if ";" in value else re.split(r"(?<=>)\s*,\s*", value)
-    return tuple(Person(*parse_address(part)) for part in parts if part.strip())
+    return parse_header("\n".join([*head, *block.lines])), "\n".join(lines[block.end :]).strip("\n")
 
 
 def missing_fields(header: QuoteHeader | None) -> list[str]:
@@ -691,7 +504,8 @@ def _match_field_with_fallback(line: str) -> tuple[str, str] | None:
 
 
 def header_field(line: str) -> str | None:
-    match = _match_field_with_fallback(line)
+    """이름을 읽을 수 있는 아는 머리 줄의 항목(깨진 이름 추정과 모르는 이름은 빼고)."""
+    match = _match_field_with_fallback(plain_line(line))
     return match[0] if match is not None else None
 
 
@@ -707,40 +521,120 @@ def _ignored_continuation(line: str, following: list[str]) -> bool:
     return False
 
 
-def _header_block_at(lines: list[str], i: int) -> int:
-    """i번째 줄에서 머리 블록이 시작하면 블록의 끝(다음 줄 번호)을, 아니면 -1을 돌려준다.
+HeaderContext = Literal["start", "quote", "continue"]
+# 머리 블록이 걸칠 수 있는 줄 수. 받는 사람 목록이 긴 머리와 항목마다 빈 줄이 낀 머리를 담는다.
+_HEADER_SPAN = 128
 
-    머리 항목(보낸 사람·보낸 날짜·받는 사람·참조·제목) 줄로 시작해 빈 줄 없이 이어진 줄들이 보낸 사람을 포함한
-    세 항목 이상이고 날짜나 제목이 있어야 머리 블록이다. 항목 순서는 상관없다(2026-12-02: 보낸 날짜가 첫 줄인
-    머리는 날짜 줄이 새 본문에 남고 보낸 시각을 잃었다).
-    본문에 "보낸 사람:" 같은 글자만 있는 경우를 걸러 낸다.
+
+@dataclass(frozen=True)
+class HeaderBlock:
+    """찾은 머리 블록.
+
+    `lines`는 빈 줄을 뺀 머리 줄(끊긴 항목 이름은 한 줄로 합침), `start`·`end`는 첫 줄과 다음 줄 번호,
+    `keys`는 읽은 항목(이어 읽은 경우 앞 머리의 항목 포함)이다.
     """
-    first = _line_key(lines[i], ())
-    if first in (None, "ignored"):
-        return -1
-    j = i + 1
-    seen = {first}
-    current = first
-    while j < len(lines) and j - i <= 64:
-        key = _line_key(lines[j], seen)
-        if key is None:
-            # 제목은 빈 줄 또는 다음 항목까지 이어질 수 있다. 본문과 머리글의 빈 줄은 보존한다.
-            if not lines[j].strip():
-                break
-            if current == "ignored":
-                if not _ignored_continuation(lines[j], lines[j + 1 : i + 65]):
-                    break
-            elif current != "subject" and not lines[j][0:1].isspace():
-                break
-            j += 1
-            continue
-        if key != "ignored":
-            seen.add(key)
-        current = key
+
+    lines: tuple[str, ...]
+    start: int
+    end: int
+    keys: frozenset[str]
+
+
+def is_header_keys(keys: Collection[str]) -> bool:
+    """머리 블록 조건: 보낸 사람을 포함한 세 항목 이상이고 보낸 날짜나 제목이 있다."""
+    return "from" in keys and len(keys) >= 3 and ("sent" in keys or "subject" in keys)
+
+
+def _key_at(lines: list[str], j: int, seen: Collection[str]) -> tuple[str | None, str, int]:
+    """j번째 줄의 항목, 머리 줄 글자, 쓴 줄 수.
+
+    콜론 없는 줄과 다음 줄을 공백으로 이어 아직 없는 항목 이름이 되면("받는" + "사람: …") 한 줄로 본다.
+    원문 줄바꿈이 항목 이름 안에 남은 HTML(2026-12-02)을 모든 경로에서 같게 읽는다.
+    """
+    line = lines[j]
+    key = _line_key(line, seen)
+    if key is None and not re.search("[:：]", line) and j + 1 < len(lines) and lines[j + 1].strip():
+        merged = f"{line.rstrip()} {lines[j + 1].lstrip()}"
+        if (merged_key := _line_key(merged, seen)) is not None and merged_key not in seen:
+            return merged_key, merged, 2
+    return key, line, 1
+
+
+def _continues(current: str, lines: list[str], j: int, limit: int) -> bool:
+    """항목 이름이 없는 줄이 앞 항목 값의 이어진 줄인가.
+
+    제목은 다음 항목이나 빈 줄까지 이어지고, 다른 항목은 들여쓴 줄만 잇는다. 무시할 항목·겹친 항목·모르는
+    이름은 들여쓴 줄이나 빈 줄 전에 다음 항목이 오는 줄만 받는다(값은 버린다).
+    """
+    line = lines[j]
+    if current == "ignored":
+        return _ignored_continuation(line, lines[j + 1 : limit])
+    return current == "subject" or line[0:1].isspace()
+
+
+def read_header(
+    lines: list[str], start: int, *, context: HeaderContext = "start", after: Iterable[str] = ()
+) -> HeaderBlock | None:
+    """start번째 줄에서 머리 블록을 찾는다. 머리 블록을 찾는 곳은 이 함수 하나다(2026-12-05 일반화 2단계).
+
+    - 시작: 아는 항목 줄(무시할 항목·모르는 이름은 시작이 못 된다).
+    - 이어진 줄: `_continues`. 겹친 항목은 처음 값을 쓰고 그 줄과 이어진 줄은 경계로만 받는다.
+    - 모르는 이름 줄: 빈 줄 없이 머리에 붙어 있고 뒤가 빈 줄·끝·아는 머리 줄일 때 경계로 받는다.
+    - 빈 줄: `start`(근거 없는 자리)에서는 끝이다. `quote`(구분선·인용 표시·`>` 인용 뒤)와 `continue`(표시
+      요소에서 읽은 머리 뒤)에서는 빈 줄 뒤가 아는 항목 줄이면 계속한다. HTML은 항목 문단마다 빈 줄을 넣는다.
+    - `quote`는 맨 앞의 빈 줄과 "전달된 메일:" 줄을 건너뛰고, `continue`는 맨 앞의 빈 줄만 건너뛴다.
+    - `continue`는 `after`(앞 머리 줄)에 없던 항목만 잇고, 이미 있는 항목이 나오면 끝이다.
+    - 조건(`is_header_keys`)은 앞 머리와 합친 항목으로 본다.
+    """
+    seen = {key for line in after if (key := _line_key(line, ())) not in (None, "ignored")}
+    spaced = context != "start"
+    j = start
+    while (
+        spaced
+        and j < len(lines)
+        and (not lines[j].strip() or (context == "quote" and _FORWARD_LINE_RE.match(lines[j])))
+    ):
         j += 1
-    if "from" in seen and len(seen) >= 3 and ("sent" in seen or "subject" in seen):
-        return j
-    return -1
+    first = j
+    limit = min(len(lines), first + _HEADER_SPAN)
+    taken: list[str] = []
+    current: str | None = None  # 이어진 줄을 받을 항목. 빈 줄 뒤에는 None
+    end = first
+    while j < limit:
+        line = lines[j]
+        if not line.strip():
+            if not spaced or not taken:
+                break
+            ahead = next((n for n in range(j, limit) if lines[n].strip()), None)
+            if ahead is None or _key_at(lines, ahead, seen)[0] is None:
+                break
+            j, current = ahead, None
+            continue
+        key, text, step = _key_at(lines, j, seen)
+        if key is None:
+            label = read_label(line)
+            if not taken or current is None:
+                break
+            if label is not None and label.key == "unknown" and _unknown_fits(lines, j, limit):
+                current = "ignored"
+            elif not _continues(current, lines, j, limit):
+                break
+        elif not taken and key == "ignored" and context != "continue":
+            break
+        elif key in seen:
+            if context == "continue":
+                break
+            current = "ignored"  # 겹친 항목(회의 일정의 "날짜:" 등)
+        else:
+            current = key
+            if key != "ignored":
+                seen.add(key)
+        taken.append(text)
+        j += step
+        end = j
+    if not taken or not is_header_keys(seen):
+        return None
+    return HeaderBlock(tuple(taken), first, end, frozenset(seen))
 
 
 def split_text(text: str, *, bare_gt_quotes: bool = True) -> list[Segment]:
@@ -758,10 +652,12 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
     """본문이 빈 머리 있는 인용 + 바로 뒤 머리 없는 인용은 하나다(본문이 머리글보다 한 겹 깊은 `>`).
 
     따로 두면 복원 메일 본문이 비고 머리 없는 조각이 파싱 실패로 남는다(2026-11-26 파일럿 e2e).
-    본문도 머리도 없는 인용 조각과 회신 구분선만 남은 조각은 버린다.
+    본문도 머리도 없는 인용 조각은 버린다. 회신 구분선만 남은 조각은 뒤에 인용이 이어지면 그 경계의 일부로
+    버리고, 뒤에 인용이 없으면 경계가 아니므로 구분선 줄을 앞 조각 본문에 남긴다(2026-12-05 v1.3.1).
+    앞 조각이 없으면(인용 안을 다시 나눈 단계) 그대로 두고 바깥 단계가 판단한다.
     """
     out: list[Segment] = []
-    for seg in segments:
+    for k, seg in enumerate(segments):
         raw_header = seg.header.raw if seg.header else ""
         if seg.kind == "quote":
             if not raw_header and not seg.text.strip():
@@ -769,7 +665,13 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
             if _SEPARATOR_RE.fullmatch(raw_header) and all(
                 line.strip() in ("", "---") for line in seg.text.splitlines()
             ):
-                continue
+                if any(_is_real_quote(later) for later in segments[k + 1 :]):
+                    continue
+                if out:
+                    last = out[-1]
+                    text = "\n\n".join(t for t in (last.text.rstrip(), raw_header) if t)
+                    out[-1] = Segment(last.kind, text, last.header, last.raw_html)
+                    continue
         prev = out[-1] if out else None
         if (
             seg.kind == "quote"
@@ -782,6 +684,29 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
         ):
             out[-1] = Segment("quote", seg.text, prev.header, prev.raw_html or seg.raw_html)
             continue
+        out.append(seg)
+    return _drop_rules_before_quotes(out)
+
+
+_RULE_RE = re.compile(r"^\s*+([-*_])(?:\s*+\1){2,}+\s*+$")
+
+
+def _is_real_quote(seg: Segment) -> bool:
+    return seg.kind == "quote" and bool((seg.header and seg.header.raw) or seg.text.strip())
+
+
+def _drop_rules_before_quotes(segments: list[Segment]) -> list[Segment]:
+    """인용 바로 앞 조각 끝의 수평선(`<hr>`의 `---` 등)은 경계의 일부다. 떼고 빈 새 본문 조각은 버린다."""
+    out: list[Segment] = []
+    for k, seg in enumerate(segments):
+        if k + 1 < len(segments) and segments[k + 1].kind == "quote":
+            lines = seg.text.rstrip().splitlines()
+            if lines and _RULE_RE.match(lines[-1]):
+                while lines and (not lines[-1].strip() or _RULE_RE.match(lines[-1])):
+                    lines.pop()
+                seg = Segment(seg.kind, "\n".join(lines), seg.header, seg.raw_html)
+                if seg.kind == "new" and not seg.text.strip():
+                    continue
         out.append(seg)
     return out
 
@@ -869,8 +794,10 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
             flush()
             kind = "quote"
             if lotus:
-                sent = parse_date(lotus.group(2))
-                header = QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip(), sent_local=sent)
+                header = _with_sent(
+                    QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip()),
+                    parse_when(lotus.group(2)),
+                )
             else:
                 header = strict
             i += 1
@@ -880,20 +807,12 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
             # 구분선과 머리 사이, 머리 항목 사이의 빈 줄은 건너뛴다. 구분선이 따로 문단인 HTML은
             # 글자로 풀면 빈 줄이 생겨 머리를 따로 읽었고, 보낸 사람으로 시작하지 않는 머리는
             # 보낸 시각을 잃었다(2026-12-02).
-            k = i + 1
-            while k < len(lines) and not lines[k].strip():
-                k += 1
-            end = _header_block_at(lines, k) if k < len(lines) else -1
-            spaced = None if end > 0 or k >= len(lines) else _spaced_header_block(lines, k)
-            if end > 0 or spaced is not None:
+            block = read_header(lines, i + 1, context="quote")
+            if block is not None:
                 flush()
                 kind = "quote"
-                if spaced is not None:
-                    head_lines, end = spaced
-                else:
-                    head_lines = lines[k:end]
-                header = parse_header("\n".join(head_lines))
-                i = end
+                header = parse_header("\n".join(block.lines))
+                i = block.end
                 continue
             if separator:
                 flush()
@@ -901,12 +820,12 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
                 header = QuoteHeader(raw=line.strip())
                 i += 1
                 continue
-        end = _header_block_at(lines, i)
-        if end > 0:
+        block = read_header(lines, i)
+        if block is not None:
             flush()
             kind = "quote"
-            header = parse_header("\n".join(lines[i:end]))
-            i = end
+            header = parse_header("\n".join(block.lines))
+            i = block.end
             continue
         if kind == "new" and line.lstrip().startswith(">"):
             if not bare_gt_quotes and (bare_end := _bare_gt_block(lines, i, buf)) is not None:

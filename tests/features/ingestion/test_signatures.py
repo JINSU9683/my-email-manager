@@ -201,7 +201,7 @@ def test_signature_of_uses_anchor_block_and_keeps_closing_in_body() -> None:
 
 def test_signature_of_falls_back_to_closing_rules_without_anchor() -> None:
     # "-- " 구분자 경우는 test_normalization_rules.py::test_signature_is_a_trailing_block이 본다.
-    assert signature_of(PHONE_IN_BODY) == "감사합니다."
+    assert signature_of(PHONE_IN_BODY) == ""  # 맺음말은 본문에 남는다(4c, 2026-12-05)
 
 
 def test_custom_anchor_literal_case_and_horizontal_space() -> None:

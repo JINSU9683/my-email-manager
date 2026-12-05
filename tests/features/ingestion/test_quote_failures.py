@@ -340,7 +340,7 @@ def capture(env: tuple, key: str = "quote", *, valid: bool = False, extra: str =
             + (
                 "Sent: 2026-11-01 09:00<br>To: recipient@test<br>Cc: 참조 &lt;cc@test&gt;<br>"
                 if valid
-                else ""
+                else "Sent: 알 수 없는 시각<br>"  # 시각 줄은 있으나 읽지 못한 실패(줄이 없으면 원본에 없음)
             )
             + "Subject: 이전 제목<br>이어진 제목</div><p>인용 본문</p>"
             + extra,
@@ -465,7 +465,13 @@ def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
     for seq in range(2, 55):
         store.writer.execute(
             "INSERT INTO body_block(mail_id,seq,kind,text_md,quote_header) VALUES (?,?,'quote',?,?)",
-            (mid, seq, "x" * 220, "From: sender@test" if seq % 2 else "To: target@test"),
+            # 보낸 사람만 있는 머리는 받는 사람·시각이 원본에 없는 것으로 보므로(5단계) 읽지 못한 시각을 둔다
+            (
+                mid,
+                seq,
+                "x" * 220,
+                "From: sender@test\nSent: 알 수 없는 시각" if seq % 2 else "To: target@test",
+            ),
         )
     capture(env, "restored", valid=True)
     store.writer.commit()
@@ -473,7 +479,7 @@ def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
         first = client.get("/api/quote-failures")
         assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
         data = first.json()
-        assert data["counts"] == {"total": 54, "sender": 27, "sent": 54, "to": 27}
+        assert data["counts"] == {"total": 54, "sender": 27, "sent": 54, "to": 0, "absent_in_source": 0}
         assert len(data["items"]) == 50
         assert len(data["items"][0]["preview"]) == 200
         second = client.get("/api/quote-failures", params={"cursor": data["next_cursor"]}).json()
@@ -485,7 +491,8 @@ def test_api_counts_filter_paging_detail_and_source_error(env: tuple) -> None:
             assert client.get("/api/quote-failures?" + query).status_code == 422
         before = store.writer.total_changes
         detail = client.get(f"/api/quote-failures/{mid}/1").json()
-        assert detail["missing"] == ["sent", "to"]
+        assert detail["missing"] == ["sent"]
+        assert detail["absent"] == ["to"]
         assert detail["parsed_header"]["subject"] == "이전 제목 이어진 제목"
         assert "인용 본문" in detail["raw_quote_text"]
         assert "divRplyFwdMsg" in detail["raw_quote_html"]
@@ -581,3 +588,50 @@ def test_lost_header_line_rules_survive_whitespace_padding() -> None:
     assert _lost_parts("?(From):x") == ("from", "x")  # 한 글자 이름도 괄호 표기를 이름에 넣지 않는다
     assert _lost_parts("?" * 24 + " : x") == (None, "x")  # 이름은 24자까지
     assert _lost_parts("?" * 25 + " : x") is None
+
+
+@pytest.mark.parametrize("value", ["없음", "(없음)", "None", "(none)"])
+def test_sent_stated_as_none_is_marked_absent(value: str) -> None:
+    header = parse_header(
+        f"From: 대리인 On Behalf Of 담당자\nSent: {value}\nTo: reader@test\nSubject: 정기 회의"
+    )
+    assert header.sent_local is None
+    assert header.sent_absent
+    assert missing_fields(header) == ["sent"]
+
+
+@pytest.mark.parametrize("value", ["알 수 없는 시각", "2026-99-99 09:00", ""])
+def test_unreadable_sent_is_not_absent(value: str) -> None:
+    assert not parse_header(f"From: a@test\nSent: {value}\nTo: b@test").sent_absent
+
+
+def test_quote_without_sent_in_source_is_left_out_of_failures(env: tuple) -> None:
+    # 2026-12-05 사용자 결정: 원본에 보낸 시각이 없는 인용(Sent: 없음)은 파싱 실패 목록에서 빼고 따로 센다.
+    from mailmgr.features.ingestion.quote_failures import failing_mails, quote_failures
+
+    store, cap, scan, folder = env
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "absent",
+            subject="RE: 정기 회의",
+            sender=("부모", "parent@test"),
+            to=[],
+            minutes=7,
+            html='<p>새 본문</p><div id="divRplyFwdMsg">From: 대리인 On Behalf Of 담당자<br>Sent: 없음<br>'
+            "To: recipient@test<br>Subject: 정기 회의<br>When: 매주 월요일 오전 8:00<br>Where: 회의실</div>"
+            "<p>회의 안내 본문</p>",
+        ),
+    )
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    capture(env)  # 보낸 시각을 못 읽은 일반 실패
+    page = quote_failures(store.writer)
+    assert [item["mail_id"] for item in page["items"]] != [] and mid not in [
+        i["mail_id"] for i in page["items"]
+    ]
+    assert page["counts"]["absent_in_source"] == 1
+    assert page["counts"]["total"] == 1
+    assert mid not in failing_mails(store.writer)
+    assert mid not in failing_mails(store.writer, "sent")

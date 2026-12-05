@@ -143,7 +143,7 @@ def test_header_with_lost_labels_is_read_from_value_shapes(header: str) -> None:
     assert parsed.sender_address == "minsu@example.com"
     assert parsed.sender_name is None  # 깨진 이름은 원본과 맞지 않아 버린다
     assert parsed.sent_local == datetime(2026, 3, 1, 9, 0)
-    assert parsed.sent_hour_ambiguous
+    assert [a.reason for a in parsed.sent_alternatives] == ["hour_lost"]
     assert parsed.to == (Person(None, "gildong@example.com"),)
     assert parsed.subject is None  # 깨진 제목은 원본 찾기를 막으므로 버린다
     assert parsed.raw == header
@@ -178,14 +178,14 @@ def test_english_hint_in_lost_label_decides_field() -> None:
     assert parsed.to == (Person(None, "b@example.com"),)
     assert parsed.cc == (Person(None, "c@example.com"),)
     assert parsed.sent_local == datetime(2026, 3, 1, 21, 0)
-    assert not parsed.sent_hour_ambiguous
+    assert parsed.sent_alternatives == ()
 
 
 def test_lost_labels_with_ampm_kept_are_not_ambiguous() -> None:
     header = "????: a@example.com\n????: 2026?? 3?? 1?? PM 9:00\n????: b@example.com"
     parsed = parse_header(header)
     assert parsed.sent_local == datetime(2026, 3, 1, 21, 0)
-    assert not parsed.sent_hour_ambiguous
+    assert parsed.sent_alternatives == ()
 
 
 @pytest.mark.parametrize(
@@ -203,7 +203,7 @@ def test_intact_header_is_unchanged() -> None:
     )
     assert parsed.sender_name == "김민수"
     assert parsed.subject == "회의??"
-    assert not parsed.sent_hour_ambiguous
+    assert parsed.sent_alternatives == ()
 
 
 def test_outlook_border_header_with_lost_labels_is_a_quote() -> None:

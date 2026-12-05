@@ -1,10 +1,10 @@
 """새 본문 끝의 서명 판별. 본문은 보존하고 서명인 접미부만 돌려준다.
 
-두 규칙을 차례로 쓴다.
+두 규칙을 차례로 쓴다. 둘 다 맺음말("감사합니다.", "Best regards,")은 본문에 남긴다.
 1. 앵커 규칙(`strip_signature`): 줄 머리 `T/M/F +82` 전화나 사용자 설정 문구를 앵커로 찾고,
-   그 위의 짧은 비문장 줄을 거슬러 올라가며 흡수한다. 맺음말
-   ("감사합니다.")은 문장이라 본문에 남는다.
-2. 맺음말 규칙(`_closing_signature`): 앵커가 없으면 끝의 맺음말·`--` 구분선·영문 이름 줄부터를 서명으로 본다.
+   그 위의 짧은 비문장 줄과 표 행을 거슬러 올라가며 흡수한다.
+2. 서명 블록 규칙(`_signature_block`): 앵커가 없으면 끝에서 위로 서명 종류 줄(이름·연락처·조직·면책 문구·
+   그림·표 행)을 모으고, 그 안의 가장 위 시작 줄(`--`, `이름 드림`, 이름 직함 줄)부터를 서명으로 본다.
 """
 
 from __future__ import annotations
@@ -44,6 +44,8 @@ def looks_like_signature_line(line: str) -> bool:
     stripped = _judged(line)
     if not stripped:
         return True  # 서명 안의 빈 줄
+    if stripped.startswith("|"):
+        return _table_row_ok(line)  # 표 행은 칸 단위로 본다(그림 자리표시자 길이에 걸리지 않게)
     if SIGNATURE_LINE_RE.match(stripped):
         return True  # 구분선
     if len(stripped) > MAX_SIGNATURE_LINE:
@@ -98,46 +100,118 @@ def strip_signature(segment: str, anchors: tuple[str, ...] = ()) -> str:
     return segment if start is None else segment[:start].rstrip()
 
 
-# ── 맺음말 규칙(앵커가 없을 때) ─────────────────────────────────────────────
+# ── 서명 블록 규칙(앵커가 없을 때) ───────────────────────────────────────────
 _CLOSING = re.compile(
-    r"(?:드림|올림|배상|감사합니다|best regards|kind regards|regards|thanks)[.!。,\s]*$", re.I
+    r"(?:감사합니다|고맙습니다|best regards|kind regards|regards|thanks|thank you|sincerely|cheers)"
+    r"[.!。,\s]*$",
+    re.I,
 )
-_NAME = re.compile(r"[A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3}$")
-_CONTACT = re.compile(r"@|\d[\d ()+.-]{6,}\d|(?:팀|부서|주식회사|㈜|Co\.,? Ltd|GmbH|Engineering)\b", re.I)
+_SIGNOFF = re.compile(r"^(?:[가-힣]{2,4}|[A-Z][a-z]+(?: [A-Z][a-z]+)*)\s*(?:드림|올림|배상)[.!]?$")
+_TITLES = (
+    "책임연구원|선임연구원|수석연구원|주임연구원|전임연구원|연구원|책임매니저|선임매니저|매니저|책임|선임|수석|주임"
+    "|사원|대리|과장|차장|부장|팀장|파트장|그룹장|실장|센터장|본부장|소장|이사|상무|전무|부사장|사장|대표|프로"
+)
+_KO_NAME = re.compile(rf"^[가-힣]{{2,4}}\s+(?:{_TITLES})\S*(?:\s+\S+){{0,3}}$")
+_EN_NAME = re.compile(r"^[A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3}(?:\s+[A-Za-z][\w&./-]*){0,4}$")
+_SHORT_NAME = re.compile(r"^(?:[가-힣]{2,4}|[A-Z][a-z]+)$")
+_CONTACT = re.compile(
+    r"@|\d[\d ()+.-]{6,}\d|https?://|www\."
+    r"|(?:팀|부서|센터|본부|연구원|연구소|사업부|주식회사|㈜|Co\.,? Ltd|GmbH|Inc\.?|Corp\.?|Engineering)"
+    r"(?:\b|$|\s)",
+    re.I,
+)
+_NOTICE = re.compile(
+    r"기밀|수신인|수신자|무단|법적|보호되는 정보|confidential|intended (?:solely|only)|privileged|disclaimer"
+    r"|unauthori[sz]ed",
+    re.I,
+)
+_IMAGES_ONLY = re.compile(r"(?:\s*!\[[^\]]*\]\([^)]*\))+\s*")
+_LIST = re.compile(r"^(?:[-*•] |\d+[.)] )")
+_TABLE_RULE = re.compile(r":?-{2,}:?")
+_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+MAX_INFO_LINE = 60
+MAX_CONTACT_LINE = 120
+MAX_BLOCK_LINES = 30
 
 
 def _plain(line: str) -> str:
-    return re.sub(r"[*_`\\]", "", line).strip()
+    return re.sub(r"[*_`]|\\(?=[|*_`\\])", "", line).strip()
 
 
-def _signature_line(line: str) -> bool:
-    text = _plain(line)
-    if not text or re.fullmatch(r"!\[[^]]*\]\([^)]*\)", text):
+def _cells(line: str) -> list[str] | None:
+    """Markdown 표 행의 칸 글자들. 표 행이 아니면 None."""
+    text = line.strip()
+    if not text.startswith("|"):
+        return None
+    return [_plain(c) for c in _CELL_SPLIT.split(text.strip("|"))]
+
+
+def _is_info(text: str) -> bool:
+    """이름·직함·조직·주소·연락처 같은 짧은 비문장 글."""
+    if not text or _IMAGES_ONLY.fullmatch(text):
         return True
-    # 서명 뒤에 본문 문장·목록·표가 있으면 끝의 서명이 아니다.
-    return len(text) <= 120 and not (
-        re.match(r"^(?:[-*] |\d+[.)] |\|)", text) or re.search(r"(?:습니다|주세요|합니다)[.!。]?$", text)
+    if _NOTICE.search(text):
+        return True  # 면책 문구는 길이와 상관없이 서명이다
+    if _LIST.match(text) or _CLOSING.search(text) or SENTENCE_END_RE.search(text):
+        return False
+    limit = MAX_CONTACT_LINE if _CONTACT.search(text) else MAX_INFO_LINE
+    return len(_IMAGES_ONLY.sub("", text)) <= limit
+
+
+def _table_row_ok(line: str) -> bool:
+    cells = _cells(line) or []
+    return all(_is_info(c) or _TABLE_RULE.fullmatch(c) for c in cells)
+
+
+def _block_line(line: str) -> bool:
+    text = _plain(line)
+    if text.startswith("|"):
+        return _table_row_ok(line)
+    return text == "--" or _is_info(text)
+
+
+def _names(line: str) -> list[str]:
+    cells = _cells(line)
+    return [c for c in cells if c] if cells is not None else [_plain(line)]
+
+
+def _starts(lines: list[str], i: int) -> bool:
+    """i번 줄이 서명 시작 줄인가: `--`, `이름 드림`, (아래에 연락처·조직이 있는) 이름 직함 줄."""
+    text = _plain(lines[i])
+    rest = [s for s in lines[i + 1 :] if _plain(s)]
+    if text == "--":
+        return bool(rest)
+    if text.startswith("|") and i > 0 and _plain(lines[i - 1]).startswith("|"):
+        return False  # 표는 첫 행만 시작이 될 수 있다
+    cells = _names(lines[i])
+    if any(_SIGNOFF.match(c) for c in cells):
+        return True
+    evidence = any(_CONTACT.search(c) for s in rest for c in _names(s)) or (
+        text.startswith("|") and any(_CONTACT.search(c) for c in cells[1:])
     )
+    return evidence and any(_KO_NAME.match(c) or _EN_NAME.match(c) for c in cells)
 
 
-def _closing_signature(body_md: str) -> str:
-    lines = body_md.splitlines(keepends=True)
-    for i in range(len(lines) - 1, max(-1, len(lines) - 18), -1):
-        line = _plain(lines[i])
-        tail = lines[i + 1 :]
-        if not all(_signature_line(s) for s in tail):
-            continue
-        if line == "--" or (len(line) <= 60 and _CLOSING.search(line)):
-            return "".join(lines[i:]).strip()
-        # 맺음말 없이 이름·회사·부서만 남긴 영문 서명도 있다.
-        if _NAME.fullmatch(line) and any(_CONTACT.search(_plain(s)) for s in tail):
-            return "".join(lines[i:]).strip()
-    return ""
+def _signature_block(body_md: str) -> str:
+    lines = body_md.rstrip().split("\n")
+    top = len(lines)
+    while top > 0 and len(lines) - top < MAX_BLOCK_LINES and _block_line(lines[top - 1]):
+        top -= 1
+    start = next((i for i in range(top, len(lines)) if _starts(lines, i)), None)
+    if start is None and 0 < top < len(lines) and _CLOSING.search(_plain(lines[top - 1])):
+        # 맺음말 바로 다음의 짧은 이름 한 줄("Best regards," 다음 "Alice")
+        first = next((i for i in range(top, len(lines)) if _plain(lines[i])), None)
+        if first is not None and _SHORT_NAME.match(_plain(lines[first])):
+            start = first
+    if start is None or not "\n".join(lines[:start]).strip():
+        return ""  # 본문이 남지 않으면 서명으로 보지 않는다
+    return "\n".join(lines[start:]).strip()
 
 
 def signature_of(body_md: str, anchors: tuple[str, ...] = ()) -> str:
-    """새 본문 끝의 서명 접미부. 앵커 규칙이 먼저고, 앵커가 없으면 맺음말 규칙을 쓴다."""
+    """새 본문 끝의 서명 접미부. 앵커 규칙이 먼저고, 앵커가 없으면 서명 블록 규칙을 쓴다."""
+    body_md = body_md.replace("\r\n", "\n")
     start = _anchored_start(body_md, anchors)
     if start is not None:
         return body_md[start:].strip()
-    return _closing_signature(body_md)
+    return _signature_block(body_md)

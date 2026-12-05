@@ -40,6 +40,7 @@ from mailmgr.features.ingestion.contacts import backfill_contacts, refresh_conta
 from mailmgr.features.ingestion.domain.headers import auto_markers
 from mailmgr.features.ingestion.domain.props import PR_TRANSPORT_HEADERS, MessageBag, iso_utc
 from mailmgr.features.ingestion.domain.quotes import (
+    Person,
     QuoteHeader,
     Segment,
     interleaved_lines,
@@ -79,7 +80,18 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 18: 그룹웨어 발신 줄에서 주소 없는 이름과 미국식 날짜·시간대를 나누어 읽음
 # 19: 글자 구분선과 수평선만 남은 빈 인용 조각을 제거
 # 20: 괄호 시각과 발신 주소를 따로 읽고, 읽을 수 없는 날짜 항목을 유효한 괄호 시각으로 대체
-NORMALIZER_VERSION = 20
+# 21: 겹친 머리 항목·회의 일정 항목(위치·When 등)이 앞 값에 붙지 않음, 이름과 콜론을 따로 굵게 한 머리,
+#     Gmail 머리글 줄의 <br> 줄바꿈 유지, 머리 항목 없는 Outlook 회신 표시에서 자르지 않음
+# 22: 인용 파서 일반화(docs/exec-plans/2026-12-05-quote-parser-generalization.md 1~4c단계):
+#     모르는 이름 항목이 앞 값에 붙지 않음, 머리 줄의 Markdown 꾸밈을 벗김,
+#     머리 블록 찾기 규칙 하나(`>` 인용 맨 앞 빈 줄, 문단 머리의 이어진 제목, 끊긴 이름을 모든 경로에서),
+#     인용 바로 앞 조각 끝의 수평선(---)을 뗌,
+#     날짜·사람 해석기 하나(범위 시각, [mailto:], On Behalf Of 담당자, 일/월 순서 후보),
+#     HTML 경계 판정 하나(머리 근거 없는 Outlook 표시 요소 전부를 경계에서 뺌, 앞 div 문단의 보낸 사람),
+#     앞 문단 보낸 사람과 표시 요소 사이의 수평선·빈 문단 건너뜀, 뒤에 인용 없는 구분선 줄을 본문에 남김,
+#     Apple Mail 한국어 "…에 이름 이(가) 쓴 글:" 한 줄 머리글,
+#     서명 블록 규칙(표 서명·이름 직함 줄·면책 문구, 맺음말은 본문)
+NORMALIZER_VERSION = 22
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -371,34 +383,57 @@ class Normalizer:
                 blocks.append(Block("new", "\n".join(lines[a:b]).strip()))
         return blocks
 
+    def _original_by_header(self, mail: sqlite3.Row, h: QuoteHeader, local: datetime) -> int | None:
+        """머리의 보낸 사람·시각·제목으로 원본을 찾는다(수집 설계 "인용 블록과 원본 맞추기").
+
+        보낸 사람(주소, 없으면 이름) 다음에 대리 발송의 담당자로 찾는다. 일/월 순서가 모호한 날짜는 제목이
+        같은 원본만 보고, 한 해석에서만 원본이 나올 때 잇는다. 깨진 머리의 12시간 후보는 앞 시각부터 찾는다.
+        """
+        people = [p for p in (Person(h.sender_name, h.sender_address), h.sender_representing) if p]
+        keys = [
+            (ORIGINAL_BY_ADDRESS, p.address) if p.address else (ORIGINAL_BY_NAME, p.name)
+            for p in people
+            if p.address or p.name
+        ]
+        want = normalize_subject(h.subject)
+        ordered = any(a.reason == "day_month" for a in h.sent_alternatives)
+        if ordered and not want:
+            return None  # 날짜 순서를 알 수 없고 제목도 없으면 머리만으로는 잇지 않는다
+        times = [local, *(a.local for a in h.sent_alternatives)]
+        for sql, value in keys:
+            found: set[int] = set()
+            for at in times:
+                sent = self._to_utc(at, h.sent_offset)
+                hits = self._header_hits(mail, sql, value, sent, want)
+                if not hits:
+                    continue
+                best = int(min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))["id"])
+                if not ordered:
+                    return best
+                found.add(best)
+            if len(found) == 1:
+                return found.pop()
+            if found:
+                return None  # 두 해석 모두에서 원본이 나왔다: 어느 쪽인지 머리로는 알 수 없다
+        return None
+
+    def _header_hits(
+        self, mail: sqlite3.Row, sql: str, value: str | None, sent: str, want: str
+    ) -> list[sqlite3.Row]:
+        begun = perf_counter()
+        rows = self.conn.execute(sql, (mail["id"], sent, QUOTE_TIME_WINDOW_S, value)).fetchall()
+        self.timing.header_lookups += 1
+        self.timing.header_seconds += perf_counter() - begun
+        return [r for r in rows if not want or normalize_subject(r["subject"]) == want]
+
     def _find_original(self, mail: sqlite3.Row, seg: Segment) -> int | None:
         h = seg.header
-        if h is not None and h.sent_local is not None and (h.sender_address or h.sender_name):
-            local_times = [h.sent_local]
-            if h.sent_hour_ambiguous:
-                # 깨진 머리에서 오전·오후를 잃었다: 12시간 뒤(12시는 앞) 시각도 본다
-                shift = timedelta(hours=12 if h.sent_local.hour < 12 else -12)
-                local_times.append(h.sent_local + shift)
-            want = normalize_subject(h.subject)
-            for local in local_times:
-                sent = self._to_utc(local, h.sent_offset)
-                begun = perf_counter()
-                by_address = h.sender_address is not None
-                rows = self.conn.execute(
-                    ORIGINAL_BY_ADDRESS if by_address else ORIGINAL_BY_NAME,
-                    (
-                        mail["id"],
-                        sent,
-                        QUOTE_TIME_WINDOW_S,
-                        h.sender_address if by_address else h.sender_name,
-                    ),
-                ).fetchall()
-                self.timing.header_lookups += 1
-                self.timing.header_seconds += perf_counter() - begun
-                hits = [r for r in rows if not want or normalize_subject(r["subject"]) == want]
-                if hits:
-                    best = min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))
-                    return int(best["id"])
+        if (
+            h is not None
+            and h.sent_local is not None
+            and (found := self._original_by_header(mail, h, h.sent_local))
+        ):
+            return found
         # 머리 블록으로 못 찾으면 같은 대화 키의 메일과 본문 유사도로 찾는다
         key = conversation_key(mail["conversation_index"])
         if key is None or not seg.text.strip():

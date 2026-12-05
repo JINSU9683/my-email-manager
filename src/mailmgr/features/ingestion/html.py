@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from copy import copy
+from dataclasses import dataclass
 from typing import Any
 
 from bs4 import BeautifulSoup, Comment, Tag
@@ -24,6 +24,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     header_starts,
     leading_header,
     parse_header,
+    parse_wrote,
     split_nested,
     split_text,
 )
@@ -108,40 +109,26 @@ def _markers(soup: BeautifulSoup) -> list[Tag]:
         nested = any(p in found for p in tag.parents)
         if _gmail_body_of(tag, found):
             continue
-        if nested and tag.get("id", "") != "divRplyFwdMsg" and "gmail_quote" not in (tag.get("class") or []):
+        if nested and not _is_outlook_reply_marker(tag) and "gmail_quote" not in _classes(tag):
             continue
         found.append(tag)
     return found
 
 
-def _quote_boundaries(soup: BeautifulSoup) -> list[Tag]:
-    markers = _markers(soup)
-    empty_outlook = [
-        i
-        for i, tag in enumerate(markers)
-        if tag.name == "div" and _is_outlook_reply_marker(tag) and not tag.get_text(strip=True)
-    ]
-    if not empty_outlook:
-        return markers
-
-    # 비어 있는 회신 표시 뒤에 머리가 있는지 검사한다. 앞 본문과 연결된 DOM은 실제로 자를 때까지 보존한다.
-    probe = copy(soup)
-    probe_markers = _markers(probe)
-    spacers: set[int] = set()
-    for i in empty_outlook:
-        part = _split_at(probe, probe_markers[i])
-        if i + 1 < len(probe_markers):
-            probe = _split_at(part, probe_markers[i + 1])
-        probe_markers[i].extract()
-        if leading_header(markdown_of(part, lambda _: None)) is None:
-            spacers.add(i)
-    return [tag for i, tag in enumerate(markers) if i not in spacers]
+def _has_header_line(tag: Tag) -> bool:
+    """표시 요소 안에 머리 항목 줄(이름이 깨진 줄 포함)이나 날짜를 읽은 한 줄 머리글이 하나라도 있다."""
+    if not tag.get_text(strip=True):
+        return False
+    return any(
+        header_field(line) is not None or header_starts(line) or parse_wrote(line).sent_local is not None
+        for line in _header_lines(tag)
+    )
 
 
 def marker_index(raw_html: str | None) -> int | None:
-    """`split_html`이 자른 인용 조각 HTML에서 그 조각을 연 표시 요소의 순번.
+    """`split_html`이 자른 인용 조각 HTML에서 그 조각을 연 표시 요소의 후보 순번(`marker_offsets`의 번호).
 
-    표시 요소로 자른 조각이 아니면 None.
+    표시 요소로 자른 조각이 아니면 None. 경계가 아니라고 판정된 후보도 번호를 차지한다.
     """
     found = _MARK_RE.search(raw_html or "")
     return int(found.group(1)) if found else None
@@ -153,8 +140,8 @@ def marker_offsets(html: str) -> list[int] | None:
     lxml은 원문 위치를 주지 않아 위치를 아는 `html.parser`로 다시 읽는다. 두 파서가 같은 표시 요소 목록을
     내지 않으면(어긋난 HTML) 위치를 믿을 수 없으므로 None이다.
     """
-    located = _quote_boundaries(clean(html, "html.parser"))
-    if [_marker_key(t) for t in located] != [_marker_key(t) for t in _quote_boundaries(clean(html))]:
+    located = _markers(clean(html, "html.parser"))
+    if [_marker_key(t) for t in located] != [_marker_key(t) for t in _markers(clean(html))]:
         return None
     line_starts = [0, *(m.end() for m in re.finditer(r"\n", html))]
     offsets = []
@@ -203,27 +190,68 @@ def _is_header_block(tag: Tag) -> bool:
     )
 
 
-def _header_of(tag: Tag) -> QuoteHeader:
-    if (attr := _gmail_attr(tag)) is not None:
-        return parse_header(" ".join(attr.get_text(" ").split()))
+def _holds_header(tag: Tag) -> bool:
+    """머리를 담는 표시 요소(약한 후보): `divRplyFwdMsg`, `OutlookMessageHeader`, 위쪽 테두리 div.
+
+    머리 근거가 없으면 경계가 아니다. 인용 본문을 담는 `blockquote type=cite`·`gmail_quote`와 글자 구분선은
+    머리가 없어도 머리 없는 인용이다(강한 후보, 수집 설계 "경계 판정 하나").
+    """
     if not _is_header_block(tag):
-        return QuoteHeader(raw="")
-    return parse_header("\n".join(_header_lines(tag)))
+        return False
+    style = tag.get("style")
+    return (
+        _is_outlook_reply_marker(tag)
+        or "OutlookMessageHeader" in _classes(tag)
+        or (isinstance(style, str) and bool(_BORDER_RE.search(style)))
+    )
 
 
-def _header_with_preceding_sender(marker: Tag) -> tuple[Tag, QuoteHeader] | None:
-    """보낸 사람 문단과 나머지 Outlook 머리글이 표시 요소 앞뒤로 갈린 경우를 읽는다."""
-    if marker.name != "div" or not _is_outlook_reply_marker(marker):
+# 앞 문단의 보낸 사람과 표시 요소 사이에서 건너뛸 수 있는 빈 요소 수
+_SENDER_GAP = 3
+
+
+def _is_blank(node: object) -> bool:
+    """화면에 글이 없는 요소: 공백 글자, 수평선, 수평선이나 `&nbsp;`만 든 요소."""
+    if not isinstance(node, Tag):
+        return not str(node).strip()
+    return node.name == "hr" or (not node.get_text().replace(" ", " ").strip() and node.find("img") is None)
+
+
+def _gap_after(sender: Tag, marker: Tag) -> list[Tag]:
+    """보낸 사람 문단과 표시 요소 사이의 빈 요소들."""
+    gap = []
+    for node in sender.next_siblings:
+        if node is marker:
+            break
+        if isinstance(node, Tag):
+            gap.append(node)
+    return gap
+
+
+def _preceding_sender(marker: Tag) -> Tag | None:
+    """머리를 담는 표시 요소 앞 형제 문단(`<p>`·`<div>`)이 보낸 사람 한 줄이고, 표시 요소 안의 머리와
+    합쳐 보낸 사람·시각을 읽은 머리 블록이 되면 그 문단. Outlook이 보낸 사람 문단을 표시 요소 밖에 둔다.
+
+    사이의 수평선·빈 문단은 건너뛴다(v1.3.1 R05: `<p>보낸 사람</p><hr><div id=divRplyFwdMsg>`).
+    """
+    if not _holds_header(marker):
         return None
-    previous = next((s for s in marker.previous_siblings if isinstance(s, Tag) or str(s).strip()), None)
-    if not isinstance(previous, Tag) or previous.name != "p":
+    previous: object = None
+    skipped = 0
+    for node in marker.previous_siblings:
+        if not _is_blank(node):
+            previous = node
+            break
+        skipped += isinstance(node, Tag)
+        if skipped > _SENDER_GAP:
+            return None
+    if not isinstance(previous, Tag) or previous.name not in ("p", "div"):
         return None
     sender = _header_lines(previous)
     if len(sender) != 1 or header_field(sender[0]) != "from":
         return None
-
     lines = _header_lines(marker)
-    if not lines or header_field(lines[0]) != "sent" or any(header_field(line) == "from" for line in lines):
+    if not lines or any(header_field(line) == "from" for line in lines):
         return None
     found = leading_header("\n".join(sender + lines))
     if found is None:
@@ -231,7 +259,48 @@ def _header_with_preceding_sender(marker: Tag) -> tuple[Tag, QuoteHeader] | None
     header, remaining = found
     if remaining or header.sent_local is None or not (header.sender_name or header.sender_address):
         return None
-    return previous, header
+    return previous
+
+
+def _judge(
+    head: Tag, part: BeautifulSoup, sender: Tag | None, to_markdown: Callable[[Tag | BeautifulSoup], str]
+) -> tuple[QuoteHeader, str] | str:
+    """후보 하나의 경계 판정. 경계면 (머리, 인용 본문), 아니면 앞 조각에 이을 글.
+
+    part는 후보(앞 문단의 보낸 사람이 있으면 그 문단)부터 다음 후보 앞까지다. 머리는 앞 문단·표시 요소 안·
+    바로 뒤에 이어진 줄을 함께 본다(수집 설계 "경계 판정 하나", 2026-12-05 일반화 4단계).
+    """
+    if _holds_header(head) and sender is None and not _has_header_line(head):
+        # 약한 후보에 머리 근거가 없다: 바로 뒤에 머리 블록이 있을 때만 경계다
+        whole = to_markdown(part)
+        head.extract()
+        found = leading_header(to_markdown(part))
+        return found if found is not None else whole
+    attr = _gmail_attr(head)
+    lines = _header_lines(sender) if sender is not None else []
+    gap = _gap_after(sender, head) if sender is not None else []
+    if attr is not None:
+        # <br>로 나눈 줄을 지킨다. 공백 하나로 이으면 전달 머리글(구분선·보낸사람·Date·To)이
+        # 한 줄이 되어 항목을 모두 잃고, 한 줄 머리글도 "&lt;<a>주소</a>&gt;"가 "< 주소 >"로
+        # 벌어져 주소를 잃었다(2026-12-05).
+        lines += _header_lines(attr)
+        attr.extract()
+    elif _is_header_block(head):
+        lines += _header_lines(head)
+        head.extract()
+    for node in gap:
+        node.extract()  # 보낸 사람 문단과 표시 요소 사이의 수평선·빈 문단은 경계의 일부다
+    if sender is not None:
+        sender.extract()
+    header = parse_header("\n".join(lines)) if lines else QuoteHeader(raw="")
+    text = to_markdown(part)
+    if header.raw and _is_header_block(head) and (more := continue_header(header, text)) is not None:
+        # 표시 요소가 머리 블록 일부만 감싸고 나머지 머리 줄이 바로 뒤에 이어진다
+        return more
+    if not header.raw and (found := leading_header(text)) is not None:
+        # Apple Mail `blockquote type=cite` 맨 앞의 "전달된 메일:" + 머리 블록
+        return found
+    return header, text
 
 
 def _header_lines(tag: Tag) -> list[str]:
@@ -310,44 +379,44 @@ def _split_at(part: BeautifulSoup, node: Tag) -> BeautifulSoup:
         built, cur = target, parent
 
 
+@dataclass
+class _Part:
+    text: str
+    header: QuoteHeader | None = None
+    raw_html: str | None = None
+
+
 def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> list[Segment]:
     soup = clean(html)
-    markers = _quote_boundaries(soup)
+    markers = _markers(soup)
     if not markers:
         # 표시 요소가 없어도 글자로 남은 인용(한 줄 머리글 + blockquote, 구분선·머리 블록)은 나눈다
         return split_text(to_markdown(soup), bare_gt_quotes=False)
-    preceding_senders = [_header_with_preceding_sender(marker) for marker in markers]
+    senders = [_preceding_sender(marker) for marker in markers]
     for i, m in enumerate(markers):
         m[_MARK] = str(i)
-    segments: list[Segment] = []
+    # 후보마다 차례로 자르고 판정한다. 경계가 아닌 조각은 앞 조각에 다시 잇는다(문서를 복사해 보지 않는다).
+    parts: list[_Part] = []
     part = soup
     for k in range(len(markers) + 1):
         rest = None
         if k < len(markers):
-            prefix = preceding_senders[k]
-            rest = _split_at(part, prefix[0] if prefix else markers[k])
+            rest = _split_at(part, senders[k] or markers[k])
         if k == 0:
-            segments.extend(split_text(to_markdown(part), bare_gt_quotes=False))
+            parts.append(_Part(to_markdown(part)))
         else:
-            head = markers[k - 1]
             raw_html = str(part)
-            if prefix := preceding_senders[k - 1]:
-                sender_paragraph, header = prefix
-                sender_paragraph.extract()
+            judged = _judge(markers[k - 1], part, senders[k - 1], to_markdown)
+            if isinstance(judged, str):
+                prev = parts[-1]
+                joined = "\n\n".join(t for t in (prev.text, judged) if t.strip())
+                parts[-1] = _Part(
+                    joined, prev.header, None if prev.raw_html is None else prev.raw_html + raw_html
+                )
             else:
-                header = _header_of(head)
-            if (attr := _gmail_attr(head)) is not None:
-                attr.extract()
-            elif _is_header_block(head):
-                head.extract()
-            text = to_markdown(part)
-            if header.raw and _is_header_block(head) and (more := continue_header(header, text)) is not None:
-                # 표시 요소가 머리 블록 일부만 감싸고 나머지 머리 줄이 바로 뒤에 이어지는 Outlook HTML
-                header, text = more
-            elif not header.raw and (found := leading_header(text)) is not None:
-                # Apple Mail `blockquote type=cite` 맨 앞의 "전달된 메일:" + 머리 블록
-                header, text = found
-            segments.append(Segment("quote", text, header, raw_html))
+                parts.append(_Part(judged[1], judged[0], raw_html))
         if rest is not None:
             part = rest
+    segments = split_text(parts[0].text, bare_gt_quotes=False)
+    segments += [Segment("quote", p.text, p.header, p.raw_html) for p in parts[1:]]
     return split_nested(attach_wrote_lines(segments), bare_gt_quotes=False)

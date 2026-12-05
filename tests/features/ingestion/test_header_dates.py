@@ -130,7 +130,7 @@ def test_sender_line_date_preserves_recovered_lost_sent() -> None:
         "????(Sent): 2027?? 11?? 9?? ???? 9:12"
     )
     assert (header.sent_local, header.sent_offset) == (datetime(2027, 11, 9, 9, 12), None)
-    assert header.sent_hour_ambiguous
+    assert [a.reason for a in header.sent_alternatives] == ["hour_lost"]
 
 
 @pytest.mark.parametrize(
@@ -286,3 +286,21 @@ def test_long_gap_after_date_does_not_stall(head: str, tail: str) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert float(result.stdout.strip()) < 1.0
+
+
+# v1.3.1 측정(2026-12-05): Apple Mail 한국어의 "…에 이름 이(가) 쓴 글:" 머리 줄이 새 본문 끝에 남았다.
+@pytest.mark.parametrize(
+    "line",
+    [
+        "2026. 8. 5. 오전 10:00에 가상인 이(가) 쓴 글:",
+        "2026. 8. 5. 오전 10:00에 가상인 <sender@example.test> 이(가) 쓴 글:",
+        "2026. 8. 5. 오전 10:00, 가상인 <sender@example.test> 작성:",
+    ],
+)
+def test_apple_mail_korean_wrote_line_heads_the_quote(line: str) -> None:
+    segs = split_text(f"확인했습니다.\n\n유경호 드림\n\n{line}\n\n> 인용 본문\n")
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[0].text == "확인했습니다.\n\n유경호 드림"
+    assert segs[1].header.sender_name == "가상인"
+    assert segs[1].header.sent_local == datetime(2026, 8, 5, 10, 0)
+    assert segs[1].text == "인용 본문"
