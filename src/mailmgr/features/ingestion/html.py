@@ -206,13 +206,45 @@ def _holds_header(tag: Tag) -> bool:
     )
 
 
+# 앞 문단의 보낸 사람과 표시 요소 사이에서 건너뛸 수 있는 빈 요소 수
+_SENDER_GAP = 3
+
+
+def _is_blank(node: object) -> bool:
+    """화면에 글이 없는 요소: 공백 글자, 수평선, 수평선이나 `&nbsp;`만 든 요소."""
+    if not isinstance(node, Tag):
+        return not str(node).strip()
+    return node.name == "hr" or (not node.get_text().replace(" ", " ").strip() and node.find("img") is None)
+
+
+def _gap_after(sender: Tag, marker: Tag) -> list[Tag]:
+    """보낸 사람 문단과 표시 요소 사이의 빈 요소들."""
+    gap = []
+    for node in sender.next_siblings:
+        if node is marker:
+            break
+        if isinstance(node, Tag):
+            gap.append(node)
+    return gap
+
+
 def _preceding_sender(marker: Tag) -> Tag | None:
-    """머리를 담는 표시 요소 바로 앞 형제 문단(`<p>`·`<div>`)이 보낸 사람 한 줄이고, 표시 요소 안의 머리와
+    """머리를 담는 표시 요소 앞 형제 문단(`<p>`·`<div>`)이 보낸 사람 한 줄이고, 표시 요소 안의 머리와
     합쳐 보낸 사람·시각을 읽은 머리 블록이 되면 그 문단. Outlook이 보낸 사람 문단을 표시 요소 밖에 둔다.
+
+    사이의 수평선·빈 문단은 건너뛴다(v1.3.1 R05: `<p>보낸 사람</p><hr><div id=divRplyFwdMsg>`).
     """
     if not _holds_header(marker):
         return None
-    previous = next((s for s in marker.previous_siblings if isinstance(s, Tag) or str(s).strip()), None)
+    previous: object = None
+    skipped = 0
+    for node in marker.previous_siblings:
+        if not _is_blank(node):
+            previous = node
+            break
+        skipped += isinstance(node, Tag)
+        if skipped > _SENDER_GAP:
+            return None
     if not isinstance(previous, Tag) or previous.name not in ("p", "div"):
         return None
     sender = _header_lines(previous)
@@ -246,6 +278,7 @@ def _judge(
         return found if found is not None else whole
     attr = _gmail_attr(head)
     lines = _header_lines(sender) if sender is not None else []
+    gap = _gap_after(sender, head) if sender is not None else []
     if attr is not None:
         # <br>로 나눈 줄을 지킨다. 공백 하나로 이으면 전달 머리글(구분선·보낸사람·Date·To)이
         # 한 줄이 되어 항목을 모두 잃고, 한 줄 머리글도 "&lt;<a>주소</a>&gt;"가 "< 주소 >"로
@@ -255,6 +288,8 @@ def _judge(
     elif _is_header_block(head):
         lines += _header_lines(head)
         head.extract()
+    for node in gap:
+        node.extract()  # 보낸 사람 문단과 표시 요소 사이의 수평선·빈 문단은 경계의 일부다
     if sender is not None:
         sender.extract()
     header = parse_header("\n".join(lines)) if lines else QuoteHeader(raw="")

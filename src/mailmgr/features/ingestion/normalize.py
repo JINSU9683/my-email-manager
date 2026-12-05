@@ -86,7 +86,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 #     머리 블록 찾기 규칙 하나(`>` 인용 맨 앞 빈 줄, 문단 머리의 이어진 제목, 끊긴 이름을 모든 경로에서),
 #     인용 바로 앞 조각 끝의 수평선(---)을 뗌,
 #     날짜·사람 해석기 하나(범위 시각, [mailto:], On Behalf Of 담당자, 일/월 순서 후보),
-#     HTML 경계 판정 하나(머리 근거 없는 Outlook 표시 요소 전부를 경계에서 뺌, 앞 div 문단의 보낸 사람)
+#     HTML 경계 판정 하나(머리 근거 없는 Outlook 표시 요소 전부를 경계에서 뺌, 앞 div 문단의 보낸 사람),
+#     앞 문단 보낸 사람과 표시 요소 사이의 수평선·빈 문단 건너뜀, 뒤에 인용 없는 구분선 줄을 본문에 남김
 NORMALIZER_VERSION = 21
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"

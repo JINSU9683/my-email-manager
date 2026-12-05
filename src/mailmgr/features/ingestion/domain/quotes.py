@@ -629,10 +629,12 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
     """본문이 빈 머리 있는 인용 + 바로 뒤 머리 없는 인용은 하나다(본문이 머리글보다 한 겹 깊은 `>`).
 
     따로 두면 복원 메일 본문이 비고 머리 없는 조각이 파싱 실패로 남는다(2026-11-26 파일럿 e2e).
-    본문도 머리도 없는 인용 조각과 회신 구분선만 남은 조각은 버린다.
+    본문도 머리도 없는 인용 조각은 버린다. 회신 구분선만 남은 조각은 뒤에 인용이 이어지면 그 경계의 일부로
+    버리고, 뒤에 인용이 없으면 경계가 아니므로 구분선 줄을 앞 조각 본문에 남긴다(2026-12-05 v1.3.1).
+    앞 조각이 없으면(인용 안을 다시 나눈 단계) 그대로 두고 바깥 단계가 판단한다.
     """
     out: list[Segment] = []
-    for seg in segments:
+    for k, seg in enumerate(segments):
         raw_header = seg.header.raw if seg.header else ""
         if seg.kind == "quote":
             if not raw_header and not seg.text.strip():
@@ -640,7 +642,13 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
             if _SEPARATOR_RE.fullmatch(raw_header) and all(
                 line.strip() in ("", "---") for line in seg.text.splitlines()
             ):
-                continue
+                if any(_is_real_quote(later) for later in segments[k + 1 :]):
+                    continue
+                if out:
+                    last = out[-1]
+                    text = "\n\n".join(t for t in (last.text.rstrip(), raw_header) if t)
+                    out[-1] = Segment(last.kind, text, last.header, last.raw_html)
+                    continue
         prev = out[-1] if out else None
         if (
             seg.kind == "quote"
@@ -658,6 +666,10 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
 
 
 _RULE_RE = re.compile(r"^\s*+([-*_])(?:\s*+\1){2,}+\s*+$")
+
+
+def _is_real_quote(seg: Segment) -> bool:
+    return seg.kind == "quote" and bool((seg.header and seg.header.raw) or seg.text.strip())
 
 
 def _drop_rules_before_quotes(segments: list[Segment]) -> list[Segment]:

@@ -92,7 +92,8 @@ TWO_ORDERS = [("sent", "from", "to", "subject"), ("from", "sent", "to", "subject
 def test_trailing_original_message_separator_does_not_create_empty_quote() -> None:
     segs = split_text("답장입니다.\n\n------------ Original Message ------------\n\n")
     assert [seg.kind for seg in segs] == ["new"]
-    assert segs[0].text == "답장입니다."
+    # 뒤에 인용이 없는 구분선은 경계가 아니라 본문 글이다(2026-12-05 v1.3.1 empty_separator, 4b)
+    assert segs[0].text == "답장입니다.\n\n------------ Original Message ------------"
 
 
 def test_original_message_separator_keeps_quote_with_body_and_missing_header() -> None:
