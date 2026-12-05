@@ -114,6 +114,17 @@ def html_divrply_partial(rows: list[str]) -> str:
     )
 
 
+def html_sender_before_divrply(rows: list[str]) -> str:
+    # 보낸 사람 문단이 표시 요소 바로 앞 형제에 있다(12-04 회사 PC 모양, 4단계에서 div 형제로 넓힘)
+    return (
+        f'<p>{NEW}</p><div>{rows[0]}</div><div id="divRplyFwdMsg">{"<br>".join(rows[1:])}</div><p>{BODY}</p>'
+    )
+
+
+def html_outlook_message_header(rows: list[str]) -> str:
+    return f'<p>{NEW}</p><div class="OutlookMessageHeader">{"<br>".join(rows)}</div><p>{BODY}</p>'
+
+
 def html_border_paragraphs(rows: list[str]) -> str:
     inner = "".join(f"<p class=MsoNormal>{row}</p>" for row in rows)
     return f"<p>{NEW}</p><div {BORDER}>{inner}</div><p>{BODY}</p>"
@@ -150,6 +161,8 @@ SPACED = {"separator-paragraphs"}
 HTML_CONTAINERS: dict[str, Callable[[list[str]], str]] = {
     "divRplyFwdMsg": html_divrply,
     "divRplyFwdMsg-partial": html_divrply_partial,
+    "sender-before-divRplyFwdMsg": html_sender_before_divrply,
+    "OutlookMessageHeader": html_outlook_message_header,
     "border-paragraphs": html_border_paragraphs,
     "separator-paragraphs": html_separator_paragraphs,
     "hr-br": html_hr_br,

@@ -68,9 +68,11 @@ def _html_range(source: str, segments: list[Segment], target: Segment) -> tuple[
     parent = next(
         (m for s in reversed(segments[:index]) if (m := marker_index(s.raw_html)) is not None), None
     )
+    # 경계가 아니라고 판정된 후보도 번호를 차지하므로, 범위 끝은 조각을 실제로 연 다음 표시 요소다
+    used = sorted({m for s in segments if (m := marker_index(s.raw_html)) is not None and m < len(offsets)})
     if parent is None or parent >= len(offsets):
-        return 0, offsets[0] if offsets else len(source), None
-    end = offsets[parent + 1] if parent + 1 < len(offsets) else len(source)
+        return 0, offsets[used[0]] if used else len(source), None
+    end = next((offsets[m] for m in used if m > parent), len(source))
     return offsets[parent], end, None
 
 
