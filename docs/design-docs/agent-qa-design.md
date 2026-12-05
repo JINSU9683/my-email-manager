@@ -225,7 +225,8 @@ v1.2.0 사본, 개발 세트(`qa_v2_dev`·`qa_v2_list_dev`·이어 묻기) 3회,
 
 ### 기록과 화면
 
-- 실행 과정 `steps`: 짝짓기마다 `{"tool":"attribute","sentences":수,"structure":수,"absence":수,"ledger":1층에서 짝지은 수,"mail":2층에서 짝지은 수,"unmatched":수,"seconds":…}`. 근거 확인 뒤 짝지은 단위의 통과 수를 `"verified":수`로 같은 기록에 더한다.
+- 실행 과정 `steps`: 짝짓기마다 `{"tool":"attribute","sentences":수,"structure":수,"absence":수,"ledger":1층에서 짝지은 수,"mail":2층에서 짝지은 수,"unmatched":수,"seconds":…}`. 근거 확인을 거친 제출에는 통과 수 `verified`와 층별 통과 수 `verified_ledger`·`verified_mail`을 더한다.
+- 실행 과정 `removed`는 확정 답을 조립한 제출의 빠진 단위를 기록한다. 그 제출에서 짝짓기로 번호를 단 단위에는 `attributed: true`와 `layer`를 더한다. 짝짓기 시작 때 장부에 있던 번호만 쓰면 `ledger`, 이번 짝짓기에서 본 메일 줄을 새로 등록한 번호를 하나라도 쓰면 `mail`이다. 나머지 항목은 기존 형식으로 기록한다. 개발 세트 3회(`attr2-new`, `819c4c7`)에서 짝지은 문장 311개 중 53개가 근거 확인에서 빠졌다. 이 표시를 쓰면 빠진 198개 중 짝짓기로 번호를 받은 문장의 원인을 살필 수 있다.
 - 실행 사건 `draft`의 `outcome: "unsourced"`는 더 내지 않는다. 이미 저장된 사건은 지금처럼 보인다.
 - 짝지은 문장의 출처 표시는 메인이 단 것과 같게 보인다(화면 변경 없음). 구분은 실행 과정 기록으로만 한다.
 
@@ -1118,12 +1119,14 @@ Claude Code의 TodoWrite에서 가져왔다. 여러 항목을 묻는 질문에�
 |---|---|---|---|---|
 | `qa_main` | 메인 에이전트 | 2048 | 60 | 도구 호출 |
 | `qa_semantic_search` | 관련도 채점·근거 문장·새 검색어 | 4096(E4 뒤, 이전 2048·1024) | 45 | JSON |
-| `qa_explore` | 읽기·탐색 | 1024 | 45 | 도구 호출 |
+| `qa_explore` | 읽기·탐색 | 2048 | 45 | 도구 호출 |
 | `qa_verify` | 근거 확인 | 1024 | 45 | JSON |
 | `qa_inquiry` | 문의 판정 | 512 | 30 | JSON |
 | `qa_compact` | 대화 요약 | 1024 | 45 | 글 |
 | `qa_coverage` | 답 점검 | 512 | 30 | JSON |
 | `qa_route` | 질문 분류 | 256 | 30 | JSON |
+
+읽기·탐색의 기본 출력 한도는 1,024에서 2,048토큰으로 올린다. 개발 세트 3회(`attr2-new`, `819c4c7`)의 `ai_run` 기록에서 `qa_explore` 호출 596회 중 13회가 1,024토큰에 닿았고, 같은 단계에서 `InvalidResponse`가 14건 있었다. `qa_main`이 출력 한도에 닿은 호출은 0회였다.
 
 기본값은 모두 연결 `ollama`, 모델 `gemma4:e4b`, 문맥 길이 32,768, 재시도 1회, 도구 호출 방식 표준, 생각(thinking) 끔이다. 서브 에이전트·판정 단계(`qa_semantic_search`·`qa_explore`·`qa_verify`·`qa_inquiry`·`qa_compact`·`qa_coverage`·`qa_route`)는 온도(`temperature`) 0이다(2026-11-21, P3 개선 2차 후보 2). 근거: 온도를 주지 않으면 모델 기본값으로 불려 같은 입력의 근거 확인 판정이 뒤집혔다(재현 중 관찰). 메인(`qa_main`)은 모델 기본값을 그대로 둔다(도구 선택과 답 쓰기). 온도는 설정 파일의 단계 값으로 바꿀 수 있고, CLI 연결(`codex_exec`·`claude_cli`)에는 보내지 않는다. 시스템 프롬프트는 `src/mailmgr/prompts/qa_*.md`에 둔다. 숫자는 첫 측정 뒤 조정한다.
 
