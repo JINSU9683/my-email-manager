@@ -28,6 +28,21 @@ type Decision = {
   mails: DecisionMail[]
   suggested: State | null
 }
+type MergeDecision = {
+  id: number
+  state: 'pending' | 'approved'
+  source_title: string | null
+  representative_title: string | null
+  source_date: string | null
+  representative_date: string | null
+  source_count: number
+  representative_count: number
+  restored_count: number
+  evidence_count: number
+  duplicate_count: number
+  source_mail_id: number | null
+  representative_mail_id: number | null
+}
 type ExcludedMail = {
   rule_name: string | null
   id: number
@@ -145,6 +160,7 @@ export function DecisionsView({ onShowExcluded }: { onShowExcluded: () => void }
   const { data, error, reload } = useLoad<{ items: Decision[]; waiting: number; recent_excluded: number }>(
     '/api/decisions',
   )
+  const merges = useLoad<{ items: MergeDecision[] }>('/api/thread-merges')
   if (error) return <p className="error">판단함을 불러오지 못했습니다.</p>
   if (!data) return <p className="muted">불러오는 중</p>
   return (
@@ -161,11 +177,60 @@ export function DecisionsView({ onShowExcluded }: { onShowExcluded: () => void }
           </a>
         </p>
       )}
-      {data.items.length === 0 && <p>지금 답할 판단 요청이 없습니다.</p>}
+      {data.items.length === 0 && !merges.data?.items.some((item) => item.state === 'pending') &&
+        <p>지금 답할 판단 요청이 없습니다.</p>}
       {data.items.map((item) => (
         <DecisionCard key={item.id} item={item} onDone={reload} />
       ))}
+      {merges.error && <p className="error">스레드 병합 요청을 불러오지 못했습니다.</p>}
+      {merges.data?.items.map((item) => (
+        <MergeDecisionCard key={item.id} item={item} onDone={merges.reload} />
+      ))}
     </section>
+  )
+}
+
+function MergeDecisionCard({ item, onDone }: { item: MergeDecision; onDone: () => void }) {
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const answer = (action: 'approved' | 'rejected' | 'undone') => {
+    setBusy(true)
+    setFailed(false)
+    postJson(`/api/thread-merges/${item.id}`, { action })
+      .then(onDone)
+      .catch(() => setFailed(true))
+      .finally(() => setBusy(false))
+  }
+
+  return (
+    <article className="card">
+      <h3>{item.state === 'pending' ? '스레드 병합 검토' : '병합한 스레드'}</h3>
+      <ul>
+        <li>
+          {item.representative_mail_id
+            ? <a href={`/mail/${item.representative_mail_id}`} target="_blank" rel="noreferrer">{item.representative_title}</a>
+            : item.representative_title}
+          {' · '}{localDate(item.representative_date)} · {item.representative_count}통
+        </li>
+        <li>
+          {item.source_mail_id
+            ? <a href={`/mail/${item.source_mail_id}`} target="_blank" rel="noreferrer">{item.source_title}</a>
+            : item.source_title}
+          {' · '}{localDate(item.source_date)} · {item.source_count}통
+        </li>
+      </ul>
+      {item.state === 'pending' && (
+        <p>같은 발송으로 확인한 인용 {item.evidence_count}건 · 병합 시 정리할 복원본 {item.duplicate_count}통</p>
+      )}
+      {item.restored_count > 0 && <p>중복 복원본 {item.restored_count}통을 정리했습니다.</p>}
+      <div className="choices">
+        {item.state === 'pending' ? <>
+          <button type="button" disabled={busy} onClick={() => answer('approved')}>합치기</button>
+          <button type="button" disabled={busy} onClick={() => answer('rejected')}>따로 유지</button>
+        </> : <button type="button" disabled={busy} onClick={() => answer('undone')}>병합 취소</button>}
+      </div>
+      {failed && <p className="error">스레드 병합 상태를 바꾸지 못했습니다.</p>}
+    </article>
   )
 }
 

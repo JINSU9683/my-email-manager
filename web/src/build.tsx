@@ -36,6 +36,7 @@ const RUN_RESULT: Record<string, string> = { com: 'COM 동기화', pst_fallback:
 const BUILD_KIND: Record<string, string> = { initial: '처음 가져오기', pst_add: 'PST 추가', retry: '실패 항목 재시도', rebuild_index: '검색 색인 다시 만들기', hourly: '1시간 수집', nightly: '야간 동기화', sync: '지금 동기화' }
 BUILD_KIND.rules = '등재 규칙 적용'
 BUILD_KIND.quote_reparse = '인용 다시 파싱'
+BUILD_KIND.thread_merge_refresh = '스레드 병합 결과 갱신'
 STAGE['app.pending_pst'] = '대기 PST 읽기'
 STAGE['app.outlook_sync'] = 'Outlook 동기화'
 STAGE['interpretation.recent'] = '최근 메일부터 AI 정리'

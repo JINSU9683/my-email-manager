@@ -39,6 +39,7 @@ from mailmgr.app.reset_api import reset_router
 from mailmgr.app.search_api import make_router as search_router
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.security import LocalOnlyMiddleware
+from mailmgr.app.thread_merge_api import make_router as thread_merge_router
 from mailmgr.app.viewer_api import cards_router, mailbox_router, viewer_settings_router
 from mailmgr.app.viewer_api import make_router as viewer_router
 from mailmgr.core.config import ConfigBrokenError
@@ -249,6 +250,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(api)
     app.include_router(quote_failures_router(lambda: holder["store"], lambda: worker))
     app.include_router(triage_router(lambda: holder["store"]))
+    app.include_router(thread_merge_router(lambda: holder["store"]))
     app.include_router(reset_router(lambda: holder["store"], settings, lambda: app.state.request_restart()))
     app.include_router(build_router(lambda: holder["store"], lambda: worker, downloads, settings))
     app.include_router(llm_router(lambda: holder["store"]))

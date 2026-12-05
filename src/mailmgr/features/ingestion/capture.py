@@ -48,6 +48,7 @@ from mailmgr.features.ingestion.domain.props import (
     attachment_text,
     iso_utc,
 )
+from mailmgr.features.ingestion.merge import next_mail_id
 
 # Message-ID가 같아도 보낸 사람·보낸 시각(이 초 이내)이 같아야 같은 메일로 본다.
 MESSAGE_ID_TIME_WINDOW_S = 60
@@ -318,15 +319,16 @@ class Capturer:
         sk = bag.raw(PR_SEARCH_KEY)
         ci = bag.raw(PR_CONVERSATION_INDEX)
         cur = self.conn.execute(
-            "INSERT INTO mail (search_key, internet_message_id, fallback_key, canonical_raw_id, subject,"
+            "INSERT INTO mail (id, search_key, internet_message_id, fallback_key, canonical_raw_id, subject,"
             " sender_name, sender_address, sent_at, received_at, conversation_index, conversation_topic,"
             " in_reply_to, references_header, message_class, embedded_in_attachment_id, created_at)"
-            " VALUES (:search_key, :internet_message_id, :fallback_key, :canonical_raw_id, :subject,"
+            " VALUES (:id, :search_key, :internet_message_id, :fallback_key, :canonical_raw_id, :subject,"
             " :sender_name, :sender_address, :sent_at, :received_at, :conversation_index,"
             " :conversation_topic,"
             " :in_reply_to, :references_header, :message_class, :embedded_in_attachment_id, :created_at)",
             {
                 **mail_text_fields(bag),
+                "id": next_mail_id(self.conn),
                 "search_key": sk.hex() if sk else None,
                 "fallback_key": fallback_key(bag),
                 "canonical_raw_id": raw_id,

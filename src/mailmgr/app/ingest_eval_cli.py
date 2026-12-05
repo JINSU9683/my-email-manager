@@ -12,7 +12,7 @@ from typing import Any
 
 from mailmgr import __version__
 from mailmgr.core.store.db import connect
-from mailmgr.features.ingestion.domain.gold_eval import ITEMS, compare, evaluate
+from mailmgr.features.ingestion.domain.gold_eval import compare, evaluate
 from mailmgr.features.ingestion.gold_read import normalizer_versions, read_app_mails
 
 GOLD_FILES = ("ingest_gold_v3.json", "ingest_gold_v2.json")
@@ -27,6 +27,7 @@ LABELS = {
     "attachment": "첨부",
     "image": "본문 이미지",
     "table": "표",
+    "thread_merge_cases": "스레드 병합 사례",
 }
 _EXTRA_LABELS = {
     "mean_similarity": "평균 유사도",
@@ -87,8 +88,7 @@ def _print_report(report: dict[str, Any]) -> None:
         f"배포본 {report['release']} · 정답 {report['gold_file']}"
         f" · 빠진 메일 {len(unmatched['missing_mails'])} · 남는 메일 {len(unmatched['extra_mails'])}"
     )
-    for name in ITEMS:
-        item = report["items"][name]
+    for name, item in report["items"].items():
         line = f"{LABELS[name]}: {item['correct']}/{item['total']} ({_rate(item['rate'])})"
         extras = [
             f"{_EXTRA_LABELS[key]} {_rate(item[key]) if isinstance(item[key], float) else item[key]}"
@@ -103,8 +103,7 @@ def _print_report(report: dict[str, Any]) -> None:
 
 def _print_compare(result: dict[str, Any]) -> None:
     print("비교(새 − 기준):")
-    for name in ITEMS:
-        r = result[name]
+    for name, r in result.items():
         if r["base"] == r["new"] and not r["fixed"] and not r["broken"] and not r["only_one_side"]:
             continue
         print(

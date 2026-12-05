@@ -246,12 +246,48 @@ def test_resend_merged_into_one_app_mail_is_wrong() -> None:
     assert report["items"]["duplicate"]["failure_kinds"] == {"merged": 1}
 
 
+def test_thread_merge_scores_management_and_source_classification() -> None:
+    case = {
+        "id": "M10",
+        "kind": "forward",
+        "expected_thread_action": "keep_separate",
+        "threads": [
+            {"members": [{"oid": "M1", "message_id": "<M1@example.test>"}], "conversation_guid": "same"},
+            {
+                "members": [{"oid": "M2", "message_id": "<M2@example.test>"}],
+                "derived_from_message_id": "<M1@example.test>",
+                "conversation_guid": "same",
+            },
+        ],
+        "steps": [
+            {
+                "comparison_available": True,
+                "expected_threads": 2,
+                "expected_sends": 2,
+                "quote_targets": [{"message_id": "<M2@example.test>", "depth": 1, "send_id": "M1"}],
+            }
+        ],
+    }
+    original = _mail(1, message_id="<M1@example.test>", source_thread_id=1)
+    forwarded = _mail(
+        2,
+        message_id="<M2@example.test>",
+        source_thread_id=2,
+        derived_from_mail_id=1,
+        quotes=(AppQuote(ROOT_TEXT, 1),),
+    )
+
+    report = evaluate(_gold(thread_merge_cases=[case]), [original, forwarded])
+
+    assert report["items"]["thread_merge_cases"]["correct"] == 1
+
+
 def test_v3_sections_are_listed_as_unscored() -> None:
     report = evaluate(
         _gold(schema_version="ingest_gold_v3", thread_merge_cases=[], parser_cases=[]), _perfect()
     )
 
-    assert report["unscored_sections"] == ["parser_cases", "thread_merge_cases"]
+    assert report["unscored_sections"] == ["parser_cases"]
 
 
 def test_compare_names_fixed_and_broken_ids() -> None:
