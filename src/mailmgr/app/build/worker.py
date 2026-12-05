@@ -57,6 +57,7 @@ WAVE_SIZES = {"initial": 200, "pst_add": 200, "hourly": 50, "nightly": 200, "syn
 Factory = Callable[[Store, Settings], Mapping[str, JobHandler]]
 # 인용 진단의 다시 파싱(수집 설계 "인용 진단에서 다시 파싱"). 단계는 요청이 정한다.
 QUOTE_REPARSE = "quote_reparse"
+THREAD_MERGE_REFRESH = "thread_merge_refresh"
 T = TypeVar("T")
 
 
@@ -105,7 +106,16 @@ def enqueue(
 
     확인과 넣기는 한 쓰기 트랜잭션(BEGIN IMMEDIATE)이라 같은 요청이 겹쳐도 하나만 들어간다.
     """
-    if kind not in {"initial", "pst_add", "retry", "rebuild_index", "rules", QUOTE_REPARSE, *RUN_KINDS}:
+    if kind not in {
+        "initial",
+        "pst_add",
+        "retry",
+        "rebuild_index",
+        "rules",
+        QUOTE_REPARSE,
+        THREAD_MERGE_REFRESH,
+        *RUN_KINDS,
+    }:
         raise ValueError("지원하지 않는 빌드 종류")
     if kind in RUN_KINDS:
         with store.batch() as conn:
@@ -238,17 +248,23 @@ def enqueue(
                 raise BuildExistsError(int(active[0]))
         if kind == "hourly":
             conn.execute("DELETE FROM setting WHERE key='schedule.hourly_skipped'")
-        bid = conn.execute(
-            "INSERT INTO build(kind,state,params,created_at) VALUES (?,'queued',?,?)",
-            (kind, json.dumps(options), now_utc()),
-        ).lastrowid
-        if bid is None:
-            raise RuntimeError("빌드 번호를 받지 못했습니다")
-        for seq, (name, arguments) in enumerate(steps):
-            conn.execute(
-                "INSERT INTO build_step(build_id,seq,kind,params) VALUES (?,?,?,?)",
-                (bid, seq, name, json.dumps(arguments)),
-            )
+        return enqueue_steps(conn, kind, steps, options)
+
+
+def enqueue_steps(
+    conn: sqlite3.Connection, kind: str, steps: Sequence[tuple[str, dict[str, Any]]], params: dict[str, Any]
+) -> int:
+    bid = conn.execute(
+        "INSERT INTO build(kind,state,params,created_at) VALUES (?,'queued',?,?)",
+        (kind, json.dumps(params), now_utc()),
+    ).lastrowid
+    if bid is None:
+        raise RuntimeError("빌드 번호를 받지 못했습니다")
+    for seq, (name, arguments) in enumerate(steps):
+        conn.execute(
+            "INSERT INTO build_step(build_id,seq,kind,params) VALUES (?,?,?,?)",
+            (bid, seq, name, json.dumps(arguments)),
+        )
     return bid
 
 

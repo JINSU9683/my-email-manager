@@ -27,6 +27,7 @@ from mailmgr.core.store.db import BLOB_DIR
 from mailmgr.core.store.quote_links import eligible_since
 from mailmgr.features.attachments.qa_read import blobs_with_text, doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
+from mailmgr.features.ingestion.merge import representative, representative_mail
 from mailmgr.features.ingestion.okf import listed_attachments, mail_document_path
 from mailmgr.features.ingestion.qa_read import (
     attachment_hashes,
@@ -672,6 +673,7 @@ class QaReader:
         )
 
     def thread_of(self, mail_id: int) -> list[MailRow]:
+        mail_id = representative_mail(self.conn, mail_id)
         initial = self.rows([mail_id])
         if not initial:
             return []
@@ -681,12 +683,14 @@ class QaReader:
         return self._thread_rows(tid)
 
     def _thread_rows(self, thread_id: int) -> list[MailRow]:
+        thread_id = representative(self.conn, thread_id)
         return [
             self._row(r)
             for r in self._select("m.thread_id=?", (thread_id,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
         ]
 
     def thread_card(self, thread_id: int) -> ThreadCard | None:
+        thread_id = representative(self.conn, thread_id)
         return self._thread_card(thread_id, self._thread_rows(thread_id))
 
     def _thread_card(self, thread_id: int, rows: Sequence[MailRow]) -> ThreadCard | None:
@@ -703,6 +707,7 @@ class QaReader:
         )
 
     def thread_candidate(self, thread_id: int) -> RelatedThread | None:
+        thread_id = representative(self.conn, thread_id)
         card_summary = thread_card_summary(self.conn, thread_id)
         if card_summary is None:
             return None
@@ -1263,6 +1268,13 @@ class QaReader:
         return tuple(names)
 
     def okf_read(self, path: str) -> str | None:
+        folder, _, name = path.rpartition("/")
+        if folder == "threads" and (old := THREAD_DOCUMENT.fullmatch(name)):
+            thread_id = int(old[1])
+            if 1 <= thread_id < 2**63:
+                actual = representative(self.conn, thread_id)
+                if actual != thread_id:
+                    path = f"threads/t-{actual:06d}.md"
         file = self._okf_file(path)
         if file is None:
             return None

@@ -59,7 +59,6 @@ from mailmgr.features.ingestion.domain.threads import (
     references,
 )
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
-from mailmgr.features.ingestion.timing import NormalizeTiming
 
 # 5: 본문 링크 주소를 `글자 (주소)`로 남김
 # 6: 인용의 인용 분리, 여러 메일 프로그램 머리글, 받는 사람 없는 복원(2026-11-26)
@@ -91,7 +90,10 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 #     앞 문단 보낸 사람과 표시 요소 사이의 수평선·빈 문단 건너뜀, 뒤에 인용 없는 구분선 줄을 본문에 남김,
 #     Apple Mail 한국어 "…에 이름 이(가) 쓴 글:" 한 줄 머리글,
 #     서명 블록 규칙(표 서명·이름 직함 줄·면책 문구, 맺음말은 본문)
-NORMALIZER_VERSION = 22
+from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
+from mailmgr.features.ingestion.timing import NormalizeTiming
+
+NORMALIZER_VERSION = 23
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -275,6 +277,15 @@ class Normalizer:
         phases["인용"] += quoted - threaded
         phases["저장"] += (cleared - parsed) + (end - quoted)
         timing.mail_done(mail_id, end - start)
+
+    def reconcile_merges(self) -> None:
+        reconcile(self.conn, self._recompute_thread, self._replace_restored)
+
+    def decide_merge(self, merge_id: int, action: str) -> None:
+        change_merge(self.conn, merge_id, action, self._recompute_thread, self._replace_restored)
+
+    def _replace_restored(self, old: int, new: int) -> None:
+        self._delete_restored(old, "restored_replaced", by=new)
 
     def load_bag(self, mail: sqlite3.Row) -> MessageBag:
         if mail["canonical_raw_id"] is not None:
@@ -512,11 +523,19 @@ class Normalizer:
             if self._restored_recipients(int(row["id"]), h):
                 publish(self.conn, MAIL_NORMALIZED, {"mail_id": int(row["id"])})
             return int(row["id"])
+        alias = self.conn.execute(
+            "SELECT m.id FROM merged_restoration r JOIN mail m ON m.id=r.replacement_id"
+            " JOIN thread_merge d ON d.id=r.merge_id WHERE d.state='approved' AND r.restored_key=?",
+            (key,),
+        ).fetchone()
+        if alias is not None:
+            return int(alias[0])
         cur = self.conn.execute(
-            "INSERT INTO mail (subject, sender_name, sender_address, sent_at, is_restored, restored_key, "
+            "INSERT INTO mail (id, subject, sender_name, sender_address, sent_at, is_restored, restored_key, "
             "created_at)"
-            " VALUES (?, ?, ?, ?, 1, ?, ?)",
+            " VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
             (
+                next_mail_id(self.conn),
                 restored_subject(h.subject, parent_subject),
                 h.sender_name,
                 h.sender_address,
@@ -609,6 +628,10 @@ class Normalizer:
         if row is None or not row["is_restored"]:
             return
         member = self._member(rid)
+        if (replacement := extra.get("by")) is not None:
+            self.conn.execute(
+                "UPDATE merged_restoration SET replacement_id=? WHERE replacement_id=?", (replacement, rid)
+            )
         self.conn.execute("UPDATE thread_member SET parent_mail_id=NULL WHERE parent_mail_id=?", (rid,))
         self.conn.execute("UPDATE thread SET derived_from_mail_id=NULL WHERE derived_from_mail_id=?", (rid,))
         for table in ("body_block", "body_image", "mail_body", "mail_marker", "recipient", "thread_member"):
@@ -634,7 +657,9 @@ class Normalizer:
         old = {
             int(r["mail_id"]): int(r["thread_id"])
             for r in self.conn.execute(
-                f"SELECT mail_id, thread_id FROM thread_member WHERE mail_id IN ({marks})",  # noqa: S608
+                f"SELECT tm.mail_id, COALESCE(o.thread_id,tm.thread_id) AS thread_id"  # noqa: S608
+                " FROM thread_member tm LEFT JOIN thread_origin o ON o.mail_id=tm.mail_id"
+                f" WHERE tm.mail_id IN ({marks})",
                 group,
             )
         }
@@ -686,7 +711,13 @@ class Normalizer:
                 ),
             )
         for mid in rows:
-            self._insert_member(mid, tid[start_of[mid]], parent[mid], basis[mid])
+            start = start_of[mid]
+            self._insert_member(mid, tid[start], parent[mid], basis[mid])
+            self.conn.execute(
+                "INSERT INTO thread_origin VALUES (?,?,?) ON CONFLICT(mail_id) DO UPDATE SET"
+                " thread_id=excluded.thread_id,derived_from_mail_id=excluded.derived_from_mail_id",
+                (mid, tid[start], derived[start][1] if start in derived else None),
+            )
 
         # 복원된 메일은 자기를 인용한 메일의 스레드를 따른다. 비게 된 예전 스레드는 지운다.
         new_threads = set(tid.values())
@@ -835,6 +866,10 @@ class Normalizer:
             (thread_id,),
         ).fetchall()
         if not members:
+            if self.conn.execute(
+                "SELECT 1 FROM thread_merge WHERE source_id=? OR representative_id=?", (thread_id, thread_id)
+            ).fetchone():
+                return
             self.conn.execute(
                 "UPDATE thread SET derived_from_thread_id = NULL WHERE derived_from_thread_id = ?",
                 (thread_id,),
@@ -1006,6 +1041,14 @@ class NormalizeJob:
                 signature_anchors=self.signature_anchors,
             )
         norm = self._normalizer
+        result = self._normalize_batch(ctx, cursor, norm, before)
+        if result.done:
+            norm.reconcile_merges()
+        return result
+
+    def _normalize_batch(
+        self, ctx: BatchContext, cursor: Any | None, norm: Normalizer, before: int
+    ) -> BatchResult:
         if ctx.params.get("retry_failed"):
             refs = ctx.failed_items("normalize", str(cursor or ""), self.batch_size)
             for ref in refs:

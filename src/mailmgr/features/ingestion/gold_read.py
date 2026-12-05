@@ -42,12 +42,24 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
     ):
         images[mail_id][blob] = None if decorative is None else bool(decorative)
     out: list[AppMail] = []
+    has_origins = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_origin'"
+    ).fetchone()
+    origin_columns = (
+        "COALESCE(o.thread_id, tm.thread_id), COALESCE(o.derived_from_mail_id, t.derived_from_mail_id)"
+        if has_origins
+        else "tm.thread_id, t.derived_from_mail_id"
+    )
+    origin_join = " LEFT JOIN thread_origin o ON o.mail_id=m.id" if has_origins else ""
     for row in conn.execute(
-        "SELECT m.id, m.internet_message_id, m.is_restored, m.subject, m.sender_name, m.sender_address,"
-        " m.sent_at, b.new_body_md, b.signature_md, tm.thread_id, tm.parent_mail_id"
-        " FROM mail m LEFT JOIN mail_body b ON b.mail_id = m.id"
+        "SELECT m.id, m.internet_message_id, m.is_restored, m.subject, m.sender_name, m.sender_address,"  # noqa: S608
+        " m.sent_at, b.new_body_md, b.signature_md, tm.thread_id, tm.parent_mail_id, "
+        + origin_columns
+        + " FROM mail m LEFT JOIN mail_body b ON b.mail_id = m.id"
         " LEFT JOIN thread_member tm ON tm.mail_id = m.id"
-        " WHERE m.embedded_in_attachment_id IS NULL ORDER BY m.id"
+        " LEFT JOIN thread t ON t.id=tm.thread_id"
+        + origin_join
+        + " WHERE m.embedded_in_attachment_id IS NULL ORDER BY m.id"
     ):
         mid = int(row[0])
         out.append(
@@ -67,6 +79,8 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
                 copies=int(copies.get(mid, 0)),
                 attachments=tuple(attachments.get(mid, ())),
                 images=tuple(images.get(mid, {}).items()),
+                source_thread_id=row[11],
+                derived_from_mail_id=row[12],
             )
         )
     return out

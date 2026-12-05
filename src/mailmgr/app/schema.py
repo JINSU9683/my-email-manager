@@ -255,3 +255,12 @@ CREATE INDEX build_queue ON build(state,id);
 """,
     )
 )
+
+# 같은 빌드·단계 형식에서 스레드 병합 결과의 갱신 종류를 더한다.
+APP_MIGRATIONS.append(
+    Migration(
+        "app",
+        11,
+        APP_MIGRATIONS[-1].sql.replace("'quote_reparse')", "'quote_reparse','thread_merge_refresh')"),
+    )
+)

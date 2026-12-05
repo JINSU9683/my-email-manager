@@ -53,6 +53,100 @@ def _thread(store: Store, mail_id: int) -> tuple[int, int | None, str]:
     return int(r[0]), r[1], r[2]
 
 
+def test_late_original_merges_in_a_new_wave_and_can_be_undone(env) -> None:
+    store, cap, scan, folder = env
+    body = "내일 발송하는 시료 세트의 가공과 측정 일정을 확인해 주세요."
+    title = "시료 측정 일정"
+    reply = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "merge-reply",
+            subject=title,
+            sender=KIM,
+            to=[PARK],
+            minutes=45,
+            html=html_reply(
+                "측정 일정을 확인했습니다.",
+                [(PARK[0], PARK[1], "2026년 3월 2일 오전 9:06", f"{title}\n{body}")],
+            ),
+            ci=ci_root("merge-reply"),
+        ),
+    )
+    conn = store.writer
+    quote = "SELECT quoted_mail_id FROM body_block WHERE mail_id=? AND kind='quote'"
+    runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=KST)})
+    assert runner.run(runner.submit(NORMALIZE, {"wave_limit": 1})) == JobState.DONE
+    restored = conn.execute(quote, (reply,)).fetchone()[0]
+    assert restored is not None
+
+    original = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "merge-original",
+            subject=title,
+            sender=PARK,
+            to=[KIM],
+            minutes=0,
+            html=f"<p>{body}</p>",
+            ci=ci_root("merge-original"),
+        ),
+    )
+    assert runner.run(runner.submit(NORMALIZE, {"wave_limit": 1})) == JobState.DONE
+    assert _thread(store, original)[0] == _thread(store, reply)[0]
+    assert conn.execute(quote, (reply,)).fetchone()[0] == original
+    decision = conn.execute("SELECT id FROM thread_merge WHERE state='approved'").fetchone()[0]
+
+    normalizer = Normalizer(conn, store.blobs, local_tz=KST)
+    normalizer.decide_merge(decision, "undone")
+    normalizer.reconcile_merges()
+    assert _thread(store, original)[0] != _thread(store, reply)[0]
+    assert conn.execute(quote, (reply,)).fetchone()[0] == restored
+
+
+@pytest.mark.parametrize("action", ["approved", "rejected"])
+def test_review_of_one_shared_restoration_is_persistent(env, action: str) -> None:
+    store, cap, scan, folder = env
+    title = "시료 일정 확인"
+    text = "측정이 끝날 때까지 시험실에 보관할 시료 다섯 세트를 확인해 주세요."
+    ids = [
+        put(
+            cap,
+            scan,
+            folder,
+            mail(
+                key,
+                subject=title,
+                sender=KIM,
+                to=[PARK],
+                minutes=30 + minute,
+                html=html_reply(
+                    "확인했습니다.",
+                    [(PARK[0], PARK[1], f"2026년 3월 2일 오전 9:{minute:02d}", f"{title}\n{text}")],
+                ),
+                ci=ci_root(key),
+            ),
+        )
+        for key, minute in (("decision-left", 0), ("decision-right", 4))
+    ]
+    normalizer = _norm(store, *ids)
+    normalizer.reconcile_merges()
+    conn = store.writer
+    decision = conn.execute("SELECT id,state FROM thread_merge").fetchone()
+    assert decision["state"] == "pending"
+
+    normalizer.decide_merge(decision["id"], action)
+    normalizer.reconcile_merges()
+    assert conn.execute("SELECT state FROM thread_merge").fetchone()[0] == action
+    assert (_thread(store, ids[0])[0] == _thread(store, ids[1])[0]) == (action == "approved")
+    assert conn.execute("SELECT count(*) FROM mail WHERE is_restored=1").fetchone()[0] == (
+        1 if action == "approved" else 2
+    )
+
+
 def test_old_normalization_is_rebuilt_without_new_capture_event(
     env: tuple[Store, Capturer, Scan, int],
 ) -> None:

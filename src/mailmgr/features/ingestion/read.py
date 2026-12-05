@@ -29,6 +29,7 @@ from mailmgr.features.ingestion.domain.props import (
     iso_utc,
 )
 from mailmgr.features.ingestion.locations import mail_locations
+from mailmgr.features.ingestion.merge import representative_mail
 from mailmgr.features.ingestion.normalize import Normalizer
 
 
@@ -97,6 +98,7 @@ class MailReader:
         )
 
     def read(self, mail_id: int) -> MailView | None:
+        mail_id = representative_mail(self.conn, mail_id)
         row = self.conn.execute(
             "SELECT m.*,b.new_body_md FROM mail m LEFT JOIN mail_body b ON b.mail_id=m.id WHERE m.id=?",
             (mail_id,),
@@ -220,6 +222,7 @@ class MailReader:
         )
 
     def file(self, mail_id: int, blob_hash: str, *, attachment_id: int | None = None) -> MailFile | None:
+        mail_id = representative_mail(self.conn, mail_id)
         if attachment_id is not None:
             return self._attached_content(mail_id, attachment_id)[1].get(blob_hash)
         # 복원 메일에는 원본을 복제하지 않는다. 그 인용을 실제로 담은 메일만 파일 소유자로 인정한다.

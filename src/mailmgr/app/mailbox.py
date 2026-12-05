@@ -17,6 +17,7 @@ from mailmgr.features.ingestion.mailbox import (
     mailbox_participants,
     mailbox_relation,
 )
+from mailmgr.features.ingestion.merge import representative
 from mailmgr.features.interpretation.mailbox import mailbox_summary
 from mailmgr.features.search.mailbox import MailboxIndexReader
 from mailmgr.features.triage.mailbox import mailbox_states, owner_filter
@@ -141,6 +142,7 @@ class MailboxQuery:
         )
 
     def thread(self, thread_id: int) -> tuple[MailboxLine, ...]:
+        thread_id = representative(self.conn, thread_id)
         rows = self._rows("SELECT * FROM target WHERE thread_id=? ORDER BY time DESC,id DESC", (thread_id,))
         return tuple(self._line([r], r["id"], r["time"], grouped=False) for r in rows)
 

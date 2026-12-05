@@ -17,7 +17,9 @@ from typing import Any
 
 from mailmgr.features.ingestion.domain.quotes import normalize_subject, similarity
 
-GOLD_SECTIONS = frozenset({"schema_version", "release", "originals", "threads", "duplicates", "resends"})
+GOLD_SECTIONS = frozenset(
+    {"schema_version", "release", "originals", "threads", "duplicates", "resends", "thread_merge_cases"}
+)
 SIGNATURE_MIN = 0.9
 NEW_BODY_MIN = 0.95
 TABLE_MIN = 0.9
@@ -65,6 +67,8 @@ class AppMail:
     copies: int = 0
     attachments: tuple[tuple[str, str | None], ...] = ()
     images: tuple[tuple[str, bool | None], ...] = ()
+    source_thread_id: int | None = None
+    derived_from_mail_id: int | None = None
 
 
 def visible(text: str | None) -> str:
@@ -182,6 +186,85 @@ class _Scorer:
         self.extra: list[int] = []
         self._match_pst()
         self._match_restored()
+
+    def thread_merge_cases(self) -> _Item:
+        item = _Item()
+        by_key = {
+            message_key(mail.message_id): mail
+            for mail in self.mails.values()
+            if mail.message_id and not mail.is_restored
+        }
+        for case in self.gold.get("thread_merge_cases", []):
+            steps = case["steps"]
+            if steps and steps[-1]["comparison_available"]:
+                kind = self._merge_failure(case, steps[-1], by_key)
+                item.add(not kind, oid=case["id"], mail_id=None, kind=kind)
+        return item
+
+    def _merge_failure(
+        self, case: Mapping[str, Any], step: Mapping[str, Any], by_key: Mapping[str, AppMail]
+    ) -> str:
+        sends: dict[str, set[int]] = defaultdict(set)
+        group_ids: list[set[int | None]] = []
+        groups = case["threads"]
+        keys = {group.get("conversation_guid") for group in groups}
+        derived = (
+            case["kind"] == "forward"
+            and len(keys) == 1
+            and None not in keys
+            and any(group.get("derived_from_message_id") for group in groups)
+        )
+        source_groups: set[int | None] = set()
+        for group in groups:
+            group_ids.append(set())
+            parent = by_key.get(message_key(group.get("derived_from_message_id")))
+            for member in group["members"]:
+                mail = by_key.get(message_key(member["message_id"]))
+                if mail is None:
+                    return "missing_member"
+                sends[member["oid"]].add(mail.id)
+                group_ids[-1].add(mail.thread_id)
+                if derived:
+                    source_groups.add(mail.source_thread_id)
+                    if parent and mail.derived_from_mail_id != parent.id:
+                        return "missing_derivation"
+        if any(len(ids) != 1 or None in ids for ids in group_ids):
+            return "split"
+        expected = 1 if derived else step["expected_threads"]
+        managed = set().union(*group_ids)
+        if len(managed) != expected:
+            return "split" if len(managed) > expected else "merged"
+        if derived and (None in source_groups or len(source_groups) != step["expected_threads"]):
+            return "missing_source_group"
+        for reference in step["quote_targets"]:
+            owner = by_key.get(message_key(reference["message_id"]))
+            depth = reference["depth"]
+            if owner is None or not 1 <= depth <= len(owner.quotes):
+                return "missing_quote"
+            target = owner.quotes[depth - 1].quoted_mail_id
+            if target is None or target not in self.mails:
+                return "unlinked_quote"
+            sends[reference["send_id"]].add(target)
+        for pair in case.get("message_pairs", []):
+            endpoints = []
+            for side in ("left", "right"):
+                endpoint = pair[side]
+                mail = by_key.get(message_key(endpoint["message_id"]))
+                depth = endpoint.get("depth")
+                if mail is None or (depth is not None and not 1 <= depth <= len(mail.quotes)):
+                    return "missing_pair"
+                target = mail.id if depth is None else mail.quotes[depth - 1].quoted_mail_id
+                endpoints.append(target)
+            if None in endpoints or (endpoints[0] == endpoints[1]) != (pair["identity"] == "same_send"):
+                return "wrong_pair_identity"
+        if any(len(ids) != 1 for ids in sends.values()):
+            return "split_send"
+        actual = set().union(*sends.values())
+        if len(actual) != step["expected_sends"]:
+            return "wrong_send_count"
+        if {mail.id for mail in self.mails.values() if mail.thread_id in managed} != actual:
+            return "wrong_member_count"
+        return ""
 
     # --- 짝짓기 -------------------------------------------------------------
     def recoverable(self, oid: str) -> bool:
@@ -400,19 +483,32 @@ class _Scorer:
         app_thread = {mid: self.mails[mid].thread_id for mid in self.match.values()}
         gold_of: dict[int, str] = {}
         members: dict[str, list[str]] = {}
+        owner = {
+            oid: thread["thread"] for thread in self.gold.get("threads", []) for oid in thread["members"]
+        }
+        managed: dict[str, str] = {}
+        for case in self.gold.get("thread_merge_cases", []):
+            if case["expected_thread_action"] == "merge":
+                group = case["id"]
+                for thread in case["threads"]:
+                    for member in thread["members"]:
+                        if original := owner.get(member["oid"]):
+                            managed[original] = group
         for t in self.gold.get("threads", []):
             kept = [oid for oid in t.get("members", []) if self._counted(oid)]
-            members[t["thread"]] = kept
+            group = managed.get(t["thread"], t["thread"])
+            members.setdefault(group, []).extend(kept)
             for oid in kept:
                 if oid in self.match:
-                    gold_of[self.match[oid]] = t["thread"]
+                    gold_of[self.match[oid]] = group
         app_members: dict[int | None, list[int]] = defaultdict(list)
         for m in self.mails.values():
             app_members[m.thread_id].append(m.id)
         count_ok = changed_total = changed_ok = 0
-        scored = [t for t in self.gold.get("threads", []) if members[t["thread"]]]
+        scored = [t for t in self.gold.get("threads", []) if members[managed.get(t["thread"], t["thread"])]]
         for t in scored:
-            kept = members[t["thread"]]
+            group = managed.get(t["thread"], t["thread"])
+            kept = members[group]
             mids = [self.match[oid] for oid in kept if oid in self.match]
             threads = {app_thread[mid] for mid in mids}
             if len(mids) < len(kept):
@@ -421,7 +517,7 @@ class _Scorer:
                 ok, kind = False, "split"
             else:
                 (tid,) = threads
-                others = {gold_of.get(mid) for mid in app_members[tid]} - {t["thread"], None}
+                others = {gold_of.get(mid) for mid in app_members[tid]} - {group, None}
                 ok, kind = not others, "mixed"
             same_count = len(threads) == 1 and len(app_members[min(threads, key=str)]) == len(kept)
             count_ok += same_count
@@ -585,9 +681,11 @@ def evaluate(gold: Mapping[str, Any], mails: Sequence[AppMail]) -> dict[str, Any
         "image": scorer.image(),
         "table": scorer.table(),
     }
+    if "thread_merge_cases" in gold:
+        items["thread_merge_cases"] = scorer.thread_merge_cases()
     return {
         "gold_schema": gold.get("schema_version"),
-        "items": {name: items[name].report() for name in ITEMS},
+        "items": {name: item.report() for name, item in items.items()},
         "unmatched": {"missing_mails": scorer.missing, "extra_mails": scorer.extra},
         "unscored_sections": sorted(set(gold) - GOLD_SECTIONS),
     }
@@ -603,7 +701,10 @@ def compare(base: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
     한쪽에서만 판정된 번호(짝을 잃거나 새로 얻은 메일)는 `only_one_side`로 따로 센다.
     """
     out: dict[str, Any] = {}
-    for name in ITEMS:
+    names = (*ITEMS, "thread_merge_cases")
+    for name in names:
+        if name not in base.get("items", {}) and name not in new.get("items", {}) and name not in ITEMS:
+            continue
         b = base.get("items", {}).get(name) or {}
         n = new.get("items", {}).get(name) or {}
         bf, nf = _failure_ids(b), _failure_ids(n)

@@ -108,6 +108,10 @@ DROP_TABLES = frozenset(
         "thread_card_mail",
         "thread_index",
         "thread_member",
+        "thread_origin",
+        "thread_merge",
+        "thread_merge_history",
+        "merged_restoration",
         "thread_vec",
         "triage_result",
     }
