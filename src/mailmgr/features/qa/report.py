@@ -3,11 +3,11 @@
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
 from typing import Any
 
 from mailmgr.core.markdown.excerpt import compact_excerpt, matched_excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.domain.period import local_time as local_time
 from mailmgr.features.qa.domain.refs import mail_ref, thread_ref
 from mailmgr.features.qa.ports import MailRow, MailText, Passage, QaReadPort
 
@@ -37,22 +37,6 @@ def row_header(row: MailRow) -> dict[str, object]:
     if row.carrier_mail_id is not None:
         header["carrier_mail_id"] = row.carrier_mail_id
     return header
-
-
-def local_time(value: str | None) -> str | None:
-    """시간대가 있는 ISO 시각을 PC 현지 `YYYY-MM-DD HH:MM`으로. 그 밖의 값은 그대로 둔다.
-
-    질문의 "어제·이번 주"와 메일 파일의 시각이 현지 시각이라, 모델이 읽는 글도 현지 시각으로 맞춘다.
-    """
-    if not value or "T" not in value:
-        return value
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return value
-    if moment.tzinfo is None:
-        return value
-    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 def localize_dates(value: Any) -> Any:

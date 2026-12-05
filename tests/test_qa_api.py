@@ -795,6 +795,25 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending, sour
             api.draft_text = "synthetic_private"
             ids = ask(client)
             assert api.entered.wait(2)
+            with (
+                closing(open_chat_store(source.data_dir, source.config.config_dir)) as chat,
+                chat.batch() as conn,
+            ):
+                persistence.save_process(
+                    conn,
+                    ids["turn_id"],
+                    {
+                        "removed": [
+                            dict(
+                                text="synthetic_removed",
+                                reason="unsupported",
+                                evidence=[1],
+                                attributed=True,
+                                layer="mail",
+                            )
+                        ]
+                    },
+                )
             with source.batch() as conn:
                 conn.execute("DELETE FROM mail WHERE id=10")
             if ending == "stopped":
@@ -809,6 +828,7 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending, sour
             turn = client.get(f"/api/qa/turns/{ids['turn_id']}").json()
             assert turn["status"] == "failed" and turn["error"] == "source_gone"
             assert turn["answer_md"] is None
+            assert turn["process"]["removed"] == []
             assert "synthetic_private" not in json.dumps(turn)
             assert "subagent_private" not in json.dumps(turn)
             assert turn["events"][-1]["error"] == "source_gone"

@@ -1,11 +1,11 @@
-"""도구의 `period` 값을 기준일로 풀어 양 끝을 포함하는 `YYYY-MM-DD` 날짜 범위로 바꾼다.
+"""질문 도구의 현지 시각 표시와 날짜 범위 계산.
 
 모델이 "지난주·최근 7일"을 날짜로 계산하지 않고 질문의 표현을 그대로 넣게 한다. 주는 월요일에 시작한다.
 """
 
 import calendar
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 PERIOD_HELP = (
     "쓸 수 있는 값: today, yesterday, this_week, last_week, this_month, last_month, "
@@ -75,3 +75,19 @@ def resolve_period(value: str, today: date) -> tuple[str | None, str | None]:
     if first and last and first > last:
         raise PeriodError()
     return (first.isoformat() if first else None), (last.isoformat() if last else None)
+
+
+def local_time(value: str | None) -> str | None:
+    """시간대가 있는 ISO 시각을 PC 현지 `YYYY-MM-DD HH:MM`으로. 그 밖의 값은 그대로 둔다.
+
+    질문의 "어제·이번 주"와 메일 파일의 시각이 현지 시각이라, 모델이 읽는 글도 현지 시각으로 맞춘다.
+    """
+    if not value or "T" not in value:
+        return value
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if moment.tzinfo is None:
+        return value
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
