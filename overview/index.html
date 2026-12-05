@@ -171,7 +171,7 @@
               <rect class="layer-ai" x="212" y="358" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="376" text-anchor="middle">AI층</text>
             </g>
-            <g class="svg-module" tabindex="0" role="button" data-title="정규화층" data-desc="스레드, 새 본문과 인용 블록, 서명, 메일 Markdown(원본 이미지·첨부 링크), 첨부 텍스트 문서. 모델 결과는 담지 않습니다. 같은 원본과 설정으로 규칙을 다시 실행하면 같은 결과가 나옵니다.">
+            <g class="svg-module" tabindex="0" role="button" data-title="정규화층" data-desc="스레드, 새 본문과 인용 블록, 서명, 메일 Markdown(원본 이미지·첨부 링크), 첨부 텍스트 문서. 모델 결과는 담지 않습니다. 메일 Markdown은 등재 메일만 만듭니다(질문 탭 탐색이 카드 없는 스레드를 보지 않게). 같은 원본과 설정으로 규칙을 다시 실행하면 같은 결과가 나옵니다.">
               <rect class="layer-norm" x="212" y="388" width="252" height="26" rx="6"/>
               <text class="svg-layer-text" x="338" y="406" text-anchor="middle">정규화층</text>
             </g>
@@ -410,7 +410,7 @@
             <text x="160" y="464" text-anchor="middle">verify · 근거 확인</text>
             <text class="svg-sub" x="160" y="484" text-anchor="middle">메일 근거 확인 · 또는 그대로 통과</text>
           </g>
-          <g class="svg-module svg-core" tabindex="0" role="button" data-title="compose (조립)" data-desc="남은 사실 단위와 근거 장부로 최종 Markdown을 만듭니다. 같은 메일의 근거는 출처 번호 하나로 합치고 #cite-번호-순번 링크를 붙이며, 인용한 메일의 이미지와 안내(키워드만 검색, 일부만 답함, 찾아본 조건)를 더합니다. 결과는 answered·partial·unknown 중 하나입니다.">
+          <g class="svg-module svg-core" tabindex="0" role="button" data-title="compose (조립)" data-desc="남은 사실 단위와 근거 장부로 최종 Markdown을 만듭니다. 같은 메일의 근거는 출처 번호 하나로 합치고 #cite-번호-순번 링크를 붙이며, 인용한 메일의 이미지와 안내(키워드만 검색, 일부만 답함, 찾아본 조건)를 더합니다. 모델이 쓴 mail:번호 표기는 장부에 있는 메일이면 메일 뷰어 링크로 바꾸고, 그 밖의 내부 표기는 지웁니다. 결과는 answered·partial·unknown 중 하나입니다.">
             <rect x="40" y="524" width="240" height="56" rx="10"/>
             <text x="160" y="548" text-anchor="middle">compose · 조립</text>
             <text class="svg-sub" x="160" y="568" text-anchor="middle">출처 번호 · 이미지 · 안내</text>
@@ -454,7 +454,7 @@
             <text x="590" y="91">semantic_search → 근거 찾기</text>
             <text class="svg-sub" x="590" y="109">검색 → 관련도 채점 → 방법별로 다시 검색</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="explore → 읽기·탐색 (qa_explore)" data-desc="sh로 읽기 전용 OKF 가상 폴더 mails/·threads/를 탐색합니다. ls·find로 경로를, grep으로 글을 찾고 cat·sed -n으로 원문과 메일 머리글에 표시된 첨부·이미지 가상 경로를 엽니다. ask_image와 find_attachment는 메인과 공유합니다. 탐색 모델은 기본 상한인 20회에 도달하면 report만 받는 호출을 한 번 더 합니다. report는 원천 번호와 인용문을 확인하고, 거부된 인용의 이유를 알려 한 번 고쳐 보고받을 수 있습니다. 대화가 한도의 70%를 넘으면 접기 전에 중간 보고로 인용을 받고, 대화를 정리 메시지 하나로 다시 짠 뒤 뒤에 붙이기만 해 캐시를 유지합니다. 원천 번호는 정리 뒤에도 유효합니다. 찾은 근거가 답하는 내용과 확인하지 못한 점을 최대 500자의 인용할 수 없는 메모로 메인에 전달합니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="explore → 읽기·탐색 (qa_explore)" data-desc="sh로 읽기 전용 OKF 가상 폴더 mails/·threads/를 탐색합니다(등재 메일만, 기록 전용 메일과 그 스레드는 없음). ls·find로 경로를, grep으로 글을 찾고 cat·sed -n으로 원문과 메일 머리글에 표시된 첨부·이미지 가상 경로를 엽니다. ask_image와 find_attachment는 메인과 공유합니다. 탐색 모델은 기본 상한인 20회에 도달하면 report만 받는 호출을 한 번 더 합니다. report는 원천 번호와 인용문을 확인하고, 거부된 인용의 이유를 알려 한 번 고쳐 보고받을 수 있습니다. 대화가 한도의 70%를 넘으면 접기 전에 중간 보고로 인용을 받고, 대화를 정리 메시지 하나로 다시 짠 뒤 뒤에 붙이기만 해 캐시를 유지합니다. 원천 번호는 정리 뒤에도 유효합니다. 찾은 근거가 답하는 내용과 확인하지 못한 점을 최대 500자의 인용할 수 없는 메모로 메인에 전달합니다.">
             <rect x="576" y="128" width="388" height="48" rx="10"/>
             <text x="590" y="149">explore → 읽기·탐색</text>
             <text class="svg-sub" x="590" y="167">가상 셸 sh · report · 이미지·첨부 도구</text>

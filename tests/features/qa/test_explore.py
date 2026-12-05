@@ -1388,3 +1388,13 @@ def test_shell_mail_header_shows_thread_ref():
     explore(deps)
     (opened,) = _results(deps)
     assert "스레드: thread:1 threads/t-000001.md threads/t-000001/" in opened["output"]
+
+
+def test_start_mail_without_document_is_named_in_hint(monkeypatch):
+    # 기록 전용 메일은 문서 묶음에 없다(2026-12-05). 시작 안내에 알려 없는 파일을 찾아 헤매지 않게 한다.
+    deps = setup(tool("report", quotes=[], note="없음"))
+    monkeypatch.setattr(deps.read, "okf_mail_path", lambda mail_id, blob_hash=None: None)
+    explore(deps, mail_id=1)
+    (message,) = deps.llm.calls[0][1][-1:]
+    assert "sh의 find나 grep으로 시작하세요" in message.text
+    assert "탐색 문서 없음: mail:1" in message.text

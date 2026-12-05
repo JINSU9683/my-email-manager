@@ -370,3 +370,43 @@ def test_marker_inside_a_sentence_does_not_cut_the_unit() -> None:
     assert [u.evidence for u in draft.units] == [(1, 2), (3,)]
     assert "포함되어 있습니다" in draft.units[0].text and "첨부된 파일에 있습니다" in draft.units[1].text
     assert draft.unsourced == ()
+
+
+def test_compose_links_internal_mail_refs_to_viewer() -> None:
+    ledger = _two_mail_ledger()
+    ledger.observe_mails((30,))
+    draft = parse_draft(
+        "원본 메일 (mail:10)에 있습니다 [1].\n\n"
+        "- `mail:30` 회신 원문입니다 [2].\n"
+        "- 출처 (mail:20, mail:99) 확인 [2].\n"
+        "- 스레드 thread:7 흐름입니다 [1].",
+        known=ledger.numbers,
+    )
+    result = compose(draft, ledger)
+    assert result.answer_md == (
+        "원본 메일 ([메일 열기](/mail/10))에 있습니다 [1](#cite-1).\n\n"
+        "- [메일 열기](/mail/30) 회신 원문입니다 [2](#cite-2).\n"
+        "- 출처 ([메일 열기](/mail/20)) 확인 [2](#cite-2).\n"
+        "- 스레드 흐름입니다 [1](#cite-1)."
+    )
+    # 화면의 조각 나누기가 답 글에서 단위 글을 찾을 수 있게 단위 글도 같이 바꾼다.
+    assert [u["text"] for u in result.answer_units] == [
+        "원본 메일 ([메일 열기](/mail/10))에 있습니다.",
+        "[메일 열기](/mail/30) 회신 원문입니다.",
+        "출처 ([메일 열기](/mail/20)) 확인.",
+        "스레드 흐름입니다.",
+    ]
+    assert 30 in result.mail_ids
+    assert 99 not in result.mail_ids
+
+
+def test_compose_without_internal_refs_is_unchanged() -> None:
+    ledger = _two_mail_ledger()
+    draft = parse_draft("mail 서버와 thread 풀은 그대로 둔다 [1].", known=ledger.numbers)
+    assert compose(draft, ledger).answer_md == "mail 서버와 thread 풀은 그대로 둔다 [1](#cite-1)."
+
+
+def test_compose_links_refs_separated_by_slash() -> None:
+    ledger = _two_mail_ledger()
+    draft = parse_draft("이 스레드(thread:460 / mail:10)는 1통입니다 [1].", known=ledger.numbers)
+    assert compose(draft, ledger).answer_md == "이 스레드([메일 열기](/mail/10))는 1통입니다 [1](#cite-1)."

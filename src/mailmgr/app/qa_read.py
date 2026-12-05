@@ -643,7 +643,10 @@ class QaReader:
             self.cte  # noqa: S608 - 고정 SQL
             + "SELECT m.thread_id,COALESCE(t.title,''),COUNT(*) AS n,MAX(COALESCE(m.time,'')) AS at"
             " FROM target m JOIN thread t ON t.id=m.thread_id"
-            " WHERE lower(m.sender_address)=? GROUP BY m.thread_id",
+            " WHERE lower(m.sender_address)=?"
+            # 카드가 있는 스레드만(2026-12-05 사용자 결정): 답의 thread:번호가 카드 화면으로 열려야 한다.
+            " AND EXISTS (SELECT 1 FROM thread_card c WHERE c.thread_id=m.thread_id AND c.status='done')"
+            " GROUP BY m.thread_id",
             (address,),
         ).fetchall()
         recent = max(threads, key=lambda r: (r[3], r[0]), default=None)

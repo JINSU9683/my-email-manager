@@ -344,7 +344,7 @@ def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store:
     assert len(list(root.glob("ai/mails/*/m-*.md"))) >= 201
     for p in originals:
         text = p.read_text("utf-8")
-        assert "layer: normalized" in text and "format_version: 2" in text
+        assert "layer: normalized" in text and "format_version: 3" in text
         assert not any(v in text for v in (SUMMARY, DESCRIPTION, "모델 그림 설명", "自动生成"))
         mid = int(p.stem[2:])
         source = "\n\n".join(
@@ -398,10 +398,15 @@ def test_sample_pipeline_layers_links_relations_and_determinism(extracted_store:
         pdf.close()
     assert n_images >= 26
     assert fake.calls.count(VISION_STAGE) == n_images + pages
+    # 첨부 설명은 기록 전용 메일 것도 만든다. 메일 Markdown은 등재 메일만 있어(2026-12-05) 상태로 고른다.
+    interpreted = conn.execute(
+        "SELECT s.mail_id FROM mail_status s JOIN mail m ON m.id=s.mail_id"
+        " WHERE s.state IN ('indexed','record_only') AND m.is_restored=0"
+    ).fetchall()
     attachments = {
         ref.blob_hash
-        for p in originals
-        for ref in mail_files(conn, int(p.stem[2:]), "")
+        for (mid,) in interpreted
+        for ref in mail_files(conn, int(mid), "")
         if ref.kind == "attachment"
     }
     assert fake.calls.count(DESCRIPTION_STAGE) == len(attachments)

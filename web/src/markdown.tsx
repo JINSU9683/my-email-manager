@@ -6,6 +6,8 @@ const ELEMENTS = ['p', 'strong', 'em', 'del', 'ul', 'ol', 'li', 'table', 'thead'
 // 서버가 조립한 출처 링크: 메일 출처는 #cite-번호-순번(근거 문장), 조회 조건 출처는 #cite-번호
 const CITE = /^#cite-(\d+)(?:-(\d+))?$/
 const mailImage = (url: string) => /^\/api\/mails\/(\d+)\/images\/[a-f0-9]{64}$/.exec(url)
+// 서버가 답의 mail:번호 표기를 바꾼 메일 뷰어 링크(장부에 있는 메일만).
+const MAIL_LINK = /^\/mail\/\d+$/
 
 type Props = {
   text: string
@@ -19,9 +21,10 @@ type Props = {
 export function AnswerMarkdown({ text, selected, citationPreview, imageMailIds, onCitation, onImage }: Props) {
   const allowedImage = (url: string) => { const match = mailImage(url); return !!match && imageMailIds.includes(Number(match[1])) }
   return <div className="qa-answer"><Markdown remarkPlugins={[remarkGfm]} allowedElements={ELEMENTS} unwrapDisallowed skipHtml
-    urlTransform={url => CITE.test(url) || allowedImage(url) ? url : ''}
+    urlTransform={url => CITE.test(url) || MAIL_LINK.test(url) || allowedImage(url) ? url : ''}
     components={{
       a: ({ href, children }) => {
+        if (MAIL_LINK.test(href ?? '')) return <a className="qa-mail-link" href={href} target="_blank" rel="noreferrer">{children}</a>
         const match = CITE.exec(href ?? '')
         if (!match) return <>{children}</>
         const number = Number(match[1]), seq = match[2] === undefined ? undefined : Number(match[2])

@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
-from mailmgr.features.qa.domain.answer import Draft, neighbor_units
+from mailmgr.features.qa.domain.answer import INTERNAL_TEXT, Draft, neighbor_units
 from mailmgr.features.qa.domain.ledger import Evidence, Ledger, valid_passage_line
 from mailmgr.features.qa.domain.period import local_time
 
@@ -77,7 +77,8 @@ def _number(value: str, scale: str | None) -> str:
 
 
 def tokens(text: str) -> Tokens:
-    text = unicodedata.normalize("NFC", text).lower()
+    # mail:·thread: 내부 표기와 뷰어 링크 경로는 사실이 아니다. 영문 단어로 읽으면 필수 토큰이 된다.
+    text = INTERNAL_TEXT.sub(" ", unicodedata.normalize("NFC", text)).lower()
     required: set[str] = set()
     years: set[str] = set()
     for match in _REQUIRED.finditer(text):

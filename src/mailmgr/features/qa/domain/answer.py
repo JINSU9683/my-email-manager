@@ -19,8 +19,11 @@ _TOOL_IDENTIFIER = re.compile(r"^[a-z]+(?:_[a-z]+)+")
 _NEXT_LIST_ITEM = re.compile(r"[^\S\r\n]*(?:\r\n|\r|\n)[ \t]*(?:[-+*]|\d+[.)])[ \t]+")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
 _INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
+# 출처 사후 짝짓기가 토큰에서 빼는 내부 표기와 조립이 만든 뷰어 링크 경로.
+INTERNAL_TEXT = re.compile(rf"{_INTERNAL_ID}|\]\(/mail/[0-9]+\)")
+_MAIL_ID = re.compile(r"mail:([0-9]+)")
 _INTERNAL_TOKEN = rf"(?:`{_INTERNAL_ID}`|{_INTERNAL_ID})"
-_INTERNAL_IDS = rf"{_INTERNAL_TOKEN}(?:[ \t]*(?:[,·][ \t]*)?{_INTERNAL_TOKEN})*"
+_INTERNAL_IDS = rf"{_INTERNAL_TOKEN}(?:[ \t]*(?:[,·/][ \t]*)?{_INTERNAL_TOKEN})*"
 _INTERNAL_REFS = re.compile(
     # 연속한 앞 공백은 첫 자리에서만 훑는다.
     r"(?P<before>(?:(?<![ \t])[ \t]+)?)"
@@ -491,11 +494,14 @@ def answer_units(
     draft: Draft,
     keep: set[int],
     citation_numbers: Mapping[int, int] | None = None,
+    known_mails: Collection[int] | None = None,
 ) -> tuple[AnswerUnit, ...]:
+    """known_mails를 주면 조립처럼 단위 글의 내부 표기를 뷰어 링크로 바꾸거나 지운다."""
     units: list[AnswerUnit] = []
     for index in draft._order or tuple(range(len(draft.units))) + draft.unsourced:
         if isinstance(index, str):
-            units.append(AnswerUnit(text=index, verified=False, citations=[]))
+            text = index if known_mails is None else _without_internal_refs(index, known_mails)
+            units.append(AnswerUnit(text=text, verified=False, citations=[]))
             continue
         unit = draft.units[index]
         verified = index in keep
@@ -507,6 +513,8 @@ def answer_units(
         )
         text = unit.text + unit.suffix + unit.code
         text = _IMAGE.sub(lambda match: match[1], text)
+        if known_mails is not None:
+            text = _without_internal_refs(text, known_mails)
         units.append(AnswerUnit(text=text, verified=verified, citations=citations))
     return tuple(units)
 
@@ -612,6 +620,10 @@ def compose(
         return f"![{match[1]}](/api/mails/{image.mail_id}/images/{image.blob_hash})"
 
     markdown = _IMAGE.sub(image_link, _render(draft, rendered)).strip()
+    # 모델이 옮겨 쓴 내부 표기(2026-12-05): 장부에 있는 메일은 뷰어 링크로, 나머지는 지운다.
+    known_mails = ledger.mail_ids
+    all_mails.update(dict.fromkeys(sorted(linked_mails(markdown, known_mails))))
+    markdown = _without_internal_refs(markdown, known_mails)
     missing = tuple(not_found)
     removed = len(draft.unsourced) + len(draft.units) - len(selected)
     outcome = "unknown" if not selected else "partial" if removed or missing else "answered"
@@ -623,12 +635,24 @@ def compose(
         removed,
         missing,
         tuple(notices),
-        answer_units(draft, selected, {n: number for n, (number, _) in links.items()}),
+        answer_units(draft, selected, {n: number for n, (number, _) in links.items()}, known_mails),
     )
 
 
-def _without_internal_refs(text: str) -> str:
+def _without_internal_refs(text: str, known_mails: Collection[int] = ()) -> str:
+    """내부 표기를 지운다. known_mails에 있는 `mail:번호`는 메일 뷰어 링크로 바꾼다."""
+
     def space(match: re.Match[str]) -> str:
+        links = [
+            f"[메일 열기](/mail/{mid})"
+            for mid in dict.fromkeys(int(n) for n in _MAIL_ID.findall(match[0]))
+            if mid in known_mails
+        ]
+        if links:
+            joined = ", ".join(links)
+            if match[0].strip().startswith("("):
+                joined = f"({joined})"
+            return match["before"] + joined + match["after"]
         # 남은 말이 조사나 문장부호로 시작하면 앞말과 바로 잇는다.
         if not match["after"] or _TAIL.match(text, match.end()):
             return ""
@@ -637,6 +661,12 @@ def _without_internal_refs(text: str) -> str:
         return match["after"]
 
     return _INTERNAL_REFS.sub(space, text)
+
+
+def linked_mails(text: str, known_mails: Collection[int]) -> set[int]:
+    """_without_internal_refs가 뷰어 링크로 바꿀 메일 번호."""
+    found = {int(n) for match in _INTERNAL_REFS.finditer(text) for n in _MAIL_ID.findall(match[0])}
+    return found.intersection(known_mails)
 
 
 def compose_unsourced(
