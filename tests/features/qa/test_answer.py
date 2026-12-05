@@ -404,3 +404,9 @@ def test_compose_without_internal_refs_is_unchanged() -> None:
     ledger = _two_mail_ledger()
     draft = parse_draft("mail 서버와 thread 풀은 그대로 둔다 [1].", known=ledger.numbers)
     assert compose(draft, ledger).answer_md == "mail 서버와 thread 풀은 그대로 둔다 [1](#cite-1)."
+
+
+def test_compose_links_refs_separated_by_slash() -> None:
+    ledger = _two_mail_ledger()
+    draft = parse_draft("이 스레드(thread:460 / mail:10)는 1통입니다 [1].", known=ledger.numbers)
+    assert compose(draft, ledger).answer_md == "이 스레드([메일 열기](/mail/10))는 1통입니다 [1](#cite-1)."

@@ -23,7 +23,7 @@ _INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
 INTERNAL_TEXT = re.compile(rf"{_INTERNAL_ID}|\]\(/mail/[0-9]+\)")
 _MAIL_ID = re.compile(r"mail:([0-9]+)")
 _INTERNAL_TOKEN = rf"(?:`{_INTERNAL_ID}`|{_INTERNAL_ID})"
-_INTERNAL_IDS = rf"{_INTERNAL_TOKEN}(?:[ \t]*(?:[,·][ \t]*)?{_INTERNAL_TOKEN})*"
+_INTERNAL_IDS = rf"{_INTERNAL_TOKEN}(?:[ \t]*(?:[,·/][ \t]*)?{_INTERNAL_TOKEN})*"
 _INTERNAL_REFS = re.compile(
     # 연속한 앞 공백은 첫 자리에서만 훑는다.
     r"(?P<before>(?:(?<![ \t])[ \t]+)?)"
