@@ -1,0 +1,82 @@
+"""적재 채점용으로 앱 DB를 읽어 `AppMail` 묶음을 만든다(읽기 전용)."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from datetime import datetime
+
+from mailmgr.features.ingestion.domain.gold_eval import AppMail, AppQuote
+
+
+def _time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
+    """첨부에 든 메일(`embedded_in_attachment_id`)은 정답의 원래 메일이 아니라서 뺀다."""
+    quotes: dict[int, list[AppQuote]] = defaultdict(list)
+    for mail_id, text_md, quoted in conn.execute(
+        "SELECT mail_id, text_md, quoted_mail_id FROM body_block WHERE kind = 'quote' ORDER BY mail_id, seq"
+    ):
+        quotes[mail_id].append(AppQuote(text_md or "", quoted))
+    copies = dict(
+        conn.execute(
+            "SELECT mail_id, COUNT(*) FROM mail_copy WHERE status = 'present' GROUP BY mail_id"
+        ).fetchall()
+    )
+    attachments: dict[int, list[tuple[str, str | None]]] = defaultdict(list)
+    for mail_id, filename, blob in conn.execute(
+        "SELECT mail_id, filename, blob_hash FROM attachment WHERE is_inline = 0 ORDER BY mail_id, ordinal"
+    ):
+        attachments[mail_id].append((filename or "", blob))
+    images: dict[int, dict[str, bool | None]] = defaultdict(dict)
+    for mail_id, blob, decorative in conn.execute(
+        "SELECT b.mail_id, b.blob_hash, i.is_decorative FROM body_image b"
+        " LEFT JOIN image i ON i.blob_hash = b.blob_hash"
+    ):
+        images[mail_id][blob] = None if decorative is None else bool(decorative)
+    out: list[AppMail] = []
+    for row in conn.execute(
+        "SELECT m.id, m.internet_message_id, m.is_restored, m.subject, m.sender_name, m.sender_address,"
+        " m.sent_at, b.new_body_md, b.signature_md, tm.thread_id, tm.parent_mail_id"
+        " FROM mail m LEFT JOIN mail_body b ON b.mail_id = m.id"
+        " LEFT JOIN thread_member tm ON tm.mail_id = m.id"
+        " WHERE m.embedded_in_attachment_id IS NULL ORDER BY m.id"
+    ):
+        mid = int(row[0])
+        out.append(
+            AppMail(
+                id=mid,
+                message_id=row[1],
+                is_restored=bool(row[2]),
+                subject=row[3],
+                sender_name=row[4],
+                sender_address=row[5],
+                sent_at=_time(row[6]),
+                new_body_md=row[7] or "",
+                signature_md=row[8] or "",
+                quotes=tuple(quotes.get(mid, ())),
+                thread_id=row[9],
+                parent_id=row[10],
+                copies=int(copies.get(mid, 0)),
+                attachments=tuple(attachments.get(mid, ())),
+                images=tuple(images.get(mid, {}).items()),
+            )
+        )
+    return out
+
+
+def normalizer_versions(conn: sqlite3.Connection) -> dict[str, int]:
+    """보고서에 남길 정규화 판(판별 메일 수)."""
+    return {
+        str(version): int(count)
+        for version, count in conn.execute(
+            "SELECT normalizer_version, COUNT(*) FROM mail_body GROUP BY normalizer_version ORDER BY 1"
+        )
+    }
