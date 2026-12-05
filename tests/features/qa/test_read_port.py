@@ -449,6 +449,13 @@ def test_related_threads_recent_and_busiest(qa_store: Store) -> None:
     _person_mail(conn, 2, "이수연", "lee@v.example", thread=10, date="2026-08-02T00:00:00Z")
     _person_mail(conn, 3, "이수연", "lee@v.example", thread=11, date="2026-09-01T00:00:00Z")
     _person_mail(conn, 4, "나", "me@x", thread=12, to=("lee@v.example",), date="2026-09-02T00:00:00Z")
+    # 카드가 없는 스레드(기록 전용 알림 등)는 더 최근이고 더 많이 보냈어도 고르지 않는다.
+    for mid in (6, 7, 8):
+        _person_mail(
+            conn, mid, "이수연", "lee@v.example", thread=13, date="2026-09-05T00:00:00Z", state="record_only"
+        )
+    for tid, mid in ((10, 1), (11, 3), (12, 4)):
+        _insert_card(conn, tid, [mid])
     record = reader(qa_store).contact("lee@v.example")
     assert record is not None
     assert (record.recent_thread, record.busiest_thread) == ((11, "스레드 11"), (10, "스레드 10"))
