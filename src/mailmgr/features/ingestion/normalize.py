@@ -82,7 +82,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 21: 겹친 머리 항목·모르는 이름 항목(회의 일정의 위치 등)이 앞 값에 붙지 않음,
 #     머리 줄의 Markdown 꾸밈을 벗김,
 #     Gmail 머리글 줄의 <br> 줄바꿈 유지, 머리 항목 없는 Outlook 회신 표시에서 자르지 않음,
-#     머리 블록 찾기 규칙 하나(`>` 인용 맨 앞 빈 줄, 문단 머리의 이어진 제목, 끊긴 이름을 모든 경로에서)
+#     머리 블록 찾기 규칙 하나(`>` 인용 맨 앞 빈 줄, 문단 머리의 이어진 제목, 끊긴 이름을 모든 경로에서),
+#     인용 바로 앞 조각 끝의 수평선(---)을 뗌
 NORMALIZER_VERSION = 21
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"

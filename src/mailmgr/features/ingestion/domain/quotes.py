@@ -863,6 +863,25 @@ def _merge_empty_headers(segments: list[Segment]) -> list[Segment]:
             out[-1] = Segment("quote", seg.text, prev.header, prev.raw_html or seg.raw_html)
             continue
         out.append(seg)
+    return _drop_rules_before_quotes(out)
+
+
+_RULE_RE = re.compile(r"^\s*+([-*_])(?:\s*+\1){2,}+\s*+$")
+
+
+def _drop_rules_before_quotes(segments: list[Segment]) -> list[Segment]:
+    """인용 바로 앞 조각 끝의 수평선(`<hr>`의 `---` 등)은 경계의 일부다. 떼고 빈 새 본문 조각은 버린다."""
+    out: list[Segment] = []
+    for k, seg in enumerate(segments):
+        if k + 1 < len(segments) and segments[k + 1].kind == "quote":
+            lines = seg.text.rstrip().splitlines()
+            if lines and _RULE_RE.match(lines[-1]):
+                while lines and (not lines[-1].strip() or _RULE_RE.match(lines[-1])):
+                    lines.pop()
+                seg = Segment(seg.kind, "\n".join(lines), seg.header, seg.raw_html)
+                if seg.kind == "new" and not seg.text.strip():
+                    continue
+        out.append(seg)
     return out
 
 
