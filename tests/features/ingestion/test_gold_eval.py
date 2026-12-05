@@ -284,10 +284,11 @@ def test_thread_merge_scores_management_and_source_classification() -> None:
 
 def test_v3_sections_are_listed_as_unscored() -> None:
     report = evaluate(
-        _gold(schema_version="ingest_gold_v3", thread_merge_cases=[], parser_cases=[]), _perfect()
+        _gold(schema_version="ingest_gold_v3", thread_merge_cases=[], parser_cases=[], complex_threads=[]),
+        _perfect(),
     )
 
-    assert report["unscored_sections"] == ["parser_cases"]
+    assert report["unscored_sections"] == ["complex_threads"]
 
 
 def test_compare_names_fixed_and_broken_ids() -> None:

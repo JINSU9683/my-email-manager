@@ -21,10 +21,11 @@ def _time(value: str | None) -> datetime | None:
 def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
     """첨부에 든 메일(`embedded_in_attachment_id`)은 정답의 원래 메일이 아니라서 뺀다."""
     quotes: dict[int, list[AppQuote]] = defaultdict(list)
-    for mail_id, text_md, quoted in conn.execute(
-        "SELECT mail_id, text_md, quoted_mail_id FROM body_block WHERE kind = 'quote' ORDER BY mail_id, seq"
+    for mail_id, text_md, quoted, header in conn.execute(
+        "SELECT mail_id, text_md, quoted_mail_id, quote_header FROM body_block WHERE kind = 'quote'"
+        " ORDER BY mail_id, seq"
     ):
-        quotes[mail_id].append(AppQuote(text_md or "", quoted))
+        quotes[mail_id].append(AppQuote(text_md or "", quoted, header))
     copies = dict(
         conn.execute(
             "SELECT mail_id, COUNT(*) FROM mail_copy WHERE status = 'present' GROUP BY mail_id"
