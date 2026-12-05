@@ -1,3 +1,8 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from mailmgr.features.qa.domain import period
 from mailmgr.features.qa.domain.answer import parse_draft
 from mailmgr.features.qa.domain.attribution import MailSource, attribute, evidence_text, is_absence, tokens
 from mailmgr.features.qa.domain.ledger import Evidence, Ledger
@@ -34,6 +39,40 @@ def test_decimal_time_date_and_code_tokens_keep_distinct_values():
     }
     assert "y:2026" in result.support
     assert tokens("3,100").required != tokens("3,100만").required
+
+
+def test_time_tokens_read_hours_and_minutes_from_clock_with_seconds():
+    assert tokens("08:20:00").required == {"t:8:20"}
+    assert tokens("8:20:00").required == {"t:8:20"}
+    assert tokens("2026-09-03T08:20:00").required == {"d:9-3", "t:8:20"}
+
+
+@pytest.mark.parametrize("kind", ["meta", "passage", "chunk"])
+def test_attribution_matches_local_time_from_evidence_header(monkeypatch, kind):
+    class SeoulDatetime(datetime):
+        def astimezone(self, tz=None):
+            return super().astimezone(timezone(timedelta(hours=9)) if tz is None else tz)
+
+    monkeypatch.setattr(period, "datetime", SeoulDatetime)
+    ledger = Ledger()
+    stamp = "2026-09-03T08:20:00Z"
+    subject = "EG250A 2차 초도품 시험 준비 회의"
+    header = {"date": stamp, "subject": subject, "sender_name": "함유진"}
+    if kind == "meta":
+        number = ledger.add_meta(1, header)
+    elif kind == "passage":
+        number = ledger.add_passage(1, subject, subject, header=header)
+    else:
+        number = ledger.add_chunk(1, subject, header=header)
+    assert number is not None
+    draft = parse_draft(
+        "| 날짜 | 제목 | 보낸 사람 | 받는 사람 | 첨부 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        f"| 2026-09-03 17:20 | {subject} | 함유진 | — | — |",
+        known=ledger.numbers,
+    )
+    assert attribute(draft, ledger, _unexpected_mail_sources).cite == {0: (number,)}
+    assert ledger.get(number).header["date"] == stamp
 
 
 def test_absence_sentence():

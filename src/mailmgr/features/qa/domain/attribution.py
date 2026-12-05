@@ -10,6 +10,7 @@ from decimal import Decimal, localcontext
 
 from mailmgr.features.qa.domain.answer import Draft, neighbor_units
 from mailmgr.features.qa.domain.ledger import Evidence, Ledger, valid_passage_line
+from mailmgr.features.qa.domain.period import local_time
 
 MAX_CANDIDATES = 3
 MAX_NEW_EVIDENCE = 10
@@ -17,12 +18,12 @@ MAX_SEEN_MAILS = 50
 MAX_MAIL_CHARS = 200_000
 
 _REQUIRED = re.compile(
-    r"(?<![a-z0-9])(?:"
+    r"(?:(?<![a-z0-9:])|(?<=\d{4}-\d{2}-\d{2}t))(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::\d{2})?(?!\d)"
+    r"|(?<![a-z0-9])(?:"
     r"(?P<year>\d{4})(?P<date_sep>[.-])(?P<ymonth>\d{1,2})(?P=date_sep)(?P<yday>\d{1,2})(?!\d)"
     r"|(?P<slash_month>\d{1,2})/(?P<slash_day>\d{1,2})(?!\d)"
     r"|(?:(?P<korean_year>\d{4})\s*년\s*)?(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일"
     r"|(?P<standalone_year>\d{4})\s*년"
-    r"|(?P<hour>\d{1,2}):(?P<minute>\d{2})(?!\d)"
     r"|(?P<code>(?<![a-z0-9]-)(?=[a-z0-9])"
     r"(?=(?:[a-z0-9]|-(?=[a-z0-9]))*[a-z])(?=(?:[a-z0-9]|-(?=[a-z0-9]))*[0-9])"
     r"[a-z0-9]+(?:-[a-z0-9]+)*)"
@@ -113,7 +114,11 @@ def is_absence(text: str) -> bool:
 
 
 def evidence_text(evidence: Evidence) -> str:
-    parts = [*evidence.header.values(), evidence.table_header, evidence.text, evidence.label]
+    parts = [
+        local_time(value) if key == "date" and isinstance(value, str) else value
+        for key, value in evidence.header.items()
+    ]
+    parts.extend((evidence.table_header, evidence.text, evidence.label))
     if evidence.kind == "calculation":
         parts.extend(evidence.conditions.get(key) for key in ("expression", "result"))
     elif evidence.kind == "query":
