@@ -170,6 +170,11 @@ def _block_line(line: str) -> bool:
     return text == "--" or _is_info(text)
 
 
+def is_signature_block_line(line: str) -> bool:
+    """서명 블록에 들 수 있는 줄(이름·연락처·조직·면책 문구·그림·표 행, `--`)인가."""
+    return _block_line(line)
+
+
 def _names(line: str) -> list[str]:
     cells = _cells(line)
     return [c for c in cells if c] if cells is not None else [_plain(line)]

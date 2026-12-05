@@ -51,6 +51,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     similarity,
     strip_reply_prefix,
 )
+from mailmgr.features.ingestion.domain.signature_boundary import split_signed_tails
 from mailmgr.features.ingestion.domain.signatures import signature_of
 from mailmgr.features.ingestion.domain.threads import (
     conversation_key,
@@ -91,7 +92,9 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 #     앞 문단 보낸 사람과 표시 요소 사이의 수평선·빈 문단 건너뜀, 뒤에 인용 없는 구분선 줄을 본문에 남김,
 #     Apple Mail 한국어 "…에 이름 이(가) 쓴 글:" 한 줄 머리글,
 #     서명 블록 규칙(표 서명·이름 직함 줄·면책 문구, 맺음말은 본문)
-NORMALIZER_VERSION = 22
+# 23: Lotus Notes 전달 줄의 계층 이름에서 이름만, `>` 인용 맨 앞의 한 줄 머리글,
+#     쓴 사람 서명 뒤 다른 사람의 서명 있는 글을 머리 없는 인용으로(일반화 7단계)
+NORMALIZER_VERSION = 23
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -316,6 +319,14 @@ class Normalizer:
 
     def _segments(
         self, mail_id: int, body: Body, images: list[tuple[str, str]], *, persist_images: bool = True
+    ) -> list[Segment]:
+        segments = self._split_body(mail_id, body, images, persist_images=persist_images)
+        mail = self._mail(mail_id)
+        sender = Person(mail["sender_name"], mail["sender_address"]) if mail is not None else None
+        return split_signed_tails(segments, sender, self.signature_anchors)
+
+    def _split_body(
+        self, mail_id: int, body: Body, images: list[tuple[str, str]], *, persist_images: bool
     ) -> list[Segment]:
         if body.html is not None:
             cid_map = {

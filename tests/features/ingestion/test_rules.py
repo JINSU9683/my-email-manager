@@ -346,7 +346,8 @@ def test_lotus_notes_forwarded_by_line_starts_a_quote() -> None:
     segs = split_text("새 본문\n\n----- Forwarded by 김도윤/Volt on 2026-08-13 14:20 -----\n\n김 본문")
     assert [s.kind for s in segs] == ["new", "quote"]
     h = segs[1].header
-    assert h is not None and h.sender_name == "김도윤/Volt" and h.sent_local == datetime(2026, 8, 13, 14, 20)
+    # Notes 계층 이름의 조직(/Volt)은 떼고 이름만 둔다(일반화 7a단계, 2026-12-06)
+    assert h is not None and h.sender_name == "김도윤" and h.sent_local == datetime(2026, 8, 13, 14, 20)
     assert segs[1].text.strip() == "김 본문"
 
 

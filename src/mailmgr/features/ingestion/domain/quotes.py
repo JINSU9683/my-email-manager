@@ -12,7 +12,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
-from mailmgr.features.ingestion.domain.people import Person, parse_people, parse_person, parse_sender
+from mailmgr.features.ingestion.domain.people import (
+    Person,
+    notes_name,
+    parse_people,
+    parse_person,
+    parse_sender,
+)
 from mailmgr.features.ingestion.domain.when import Alternative, When, has_lost_chars, parse_when
 
 __all__ = ["Person", "parse_people"]  # 사람 해석기는 people.py, 여기서 다시 내보낸다(기존 가져오기 경로)
@@ -421,7 +427,16 @@ def parse_wrote(line: str) -> QuoteHeader:
 
 
 def _leading_header(quoted: list[str]) -> tuple[QuoteHeader, list[str]] | None:
-    """`>` 인용 맨 앞의 머리 블록을 읽고 나머지 본문을 돌려준다."""
+    """`>` 인용 맨 앞의 머리 블록이나 한 줄 머리글을 읽고 나머지 본문을 돌려준다.
+
+    한 줄 머리글은 날짜와 보낸 사람을 모두 읽은 것만 쓴다. Apple Mail은 겹친 인용 안 맨 앞에 한 줄 머리글을
+    둔다(일반화 7b단계, 2026-12-06).
+    """
+    first = next((n for n, line in enumerate(quoted) if line.strip()), None)
+    if first is not None and _wrote_match(quoted[first]):
+        wrote = parse_wrote(quoted[first].strip())
+        if (wrote.sender_name or wrote.sender_address) and wrote.sent_local:
+            return wrote, quoted[first + 1 :]
     block = read_header(quoted, 0, context="quote")
     if block is None:
         return None
@@ -795,7 +810,7 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
             kind = "quote"
             if lotus:
                 header = _with_sent(
-                    QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip()),
+                    QuoteHeader(raw=line.strip(), sender_name=notes_name(lotus.group(1))),
                     parse_when(lotus.group(2)),
                 )
             else:

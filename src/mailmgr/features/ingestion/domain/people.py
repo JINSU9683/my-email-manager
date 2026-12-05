@@ -52,6 +52,18 @@ def parse_person(value: str) -> Person:
     return Person(value or None, None)
 
 
+_NOTES_PART_RE = re.compile(r"^\s*(?:CN|OU|O|C)\s*=\s*", re.I)
+
+
+def notes_name(value: str) -> str:
+    """Lotus Notes 계층 이름(`이름/조직[/…]`, `CN=이름/O=조직`, 끝의 `@도메인`)에서 사람 이름만 꺼낸다.
+
+    Lotus 전달 줄의 이름은 늘 Notes 이름이라 그 줄에만 쓴다(일반화 7a단계, 2026-12-06).
+    """
+    first = value.strip().split("@", 1)[0].split("/", 1)[0]
+    return _NOTES_PART_RE.sub("", first).strip() or value.strip()
+
+
 def parse_people(value: str) -> tuple[Person, ...]:
     """여러 사람: `;`로, 없으면 `>`·`]` 뒤의 `,`로 나눈다(`Doe, Jane` 같은 이름 속 쉼표는 나누지 않는다)."""
     parts = value.split(";") if ";" in value else re.split(r"(?<=[>\]])\s*,\s*", value)
