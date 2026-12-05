@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
 from mailmgr.features.qa.domain.answer import Draft, neighbor_units
-from mailmgr.features.qa.domain.ledger import Evidence, Ledger
+from mailmgr.features.qa.domain.ledger import Evidence, Ledger, valid_passage_line
 
 MAX_CANDIDATES = 3
 MAX_NEW_EVIDENCE = 10
@@ -20,7 +20,8 @@ _REQUIRED = re.compile(
     r"(?<![a-z0-9])(?:"
     r"(?P<year>\d{4})(?P<date_sep>[.-])(?P<ymonth>\d{1,2})(?P=date_sep)(?P<yday>\d{1,2})(?!\d)"
     r"|(?P<slash_month>\d{1,2})/(?P<slash_day>\d{1,2})(?!\d)"
-    r"|(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일"
+    r"|(?:(?P<korean_year>\d{4})\s*년\s*)?(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일"
+    r"|(?P<standalone_year>\d{4})\s*년"
     r"|(?P<hour>\d{1,2}):(?P<minute>\d{2})(?!\d)"
     r"|(?P<code>(?<![a-z0-9]-)(?=[a-z0-9])"
     r"(?=(?:[a-z0-9]|-(?=[a-z0-9]))*[a-z])(?=(?:[a-z0-9]|-(?=[a-z0-9]))*[0-9])"
@@ -77,18 +78,20 @@ def _number(value: str, scale: str | None) -> str:
 def tokens(text: str) -> Tokens:
     text = unicodedata.normalize("NFC", text).lower()
     required: set[str] = set()
+    years: set[str] = set()
     for match in _REQUIRED.finditer(text):
         month = match["ymonth"] or match["slash_month"] or match["month"]
+        year = match["year"] or match["korean_year"] or match["standalone_year"]
+        if year:
+            years.add(f"y:{int(year):04}")
         if month:
             day = match["yday"] or match["slash_day"] or match["day"]
             required.add(f"d:{int(month)}-{int(day)}")
-            if match["year"]:
-                required.add(f"y:{match['year']}")
         elif match["hour"]:
             required.add(f"t:{int(match['hour'])}:{match['minute']}")
         elif match["number"]:
             required.add(_number(match["number"], match["scale"]))
-        else:
+        elif not year:
             required.add(match["code"] or match["word"])
     support = {
         next(
@@ -101,7 +104,7 @@ def tokens(text: str) -> Tokens:
         )
         for word in _HANGUL.findall(text)
     }
-    return Tokens(frozenset(required), frozenset(support))
+    return Tokens(frozenset(required), frozenset(support | years))
 
 
 def is_absence(text: str) -> bool:
@@ -113,7 +116,62 @@ def evidence_text(evidence: Evidence) -> str:
     parts = [*evidence.header.values(), evidence.table_header, evidence.text, evidence.label]
     if evidence.kind == "calculation":
         parts.extend(evidence.conditions.get(key) for key in ("expression", "result"))
+    elif evidence.kind == "query":
+        parts.append(evidence.count)
+        for value in evidence.conditions.values():
+            values = value if isinstance(value, (list, tuple)) else (value,)
+            parts.extend(item for item in values if type(item) in (str, int, float))
     return " ".join(str(part) for part in parts if part is not None)
+
+
+def _candidate_keys[Key](
+    claim: Tokens,
+    pool: Mapping[Key, Tokens],
+    *,
+    registered: Collection[Key] | None = None,
+    new_left: int = MAX_CANDIDATES,
+) -> list[Key]:
+    """원천 순서를 유지하며 완전 일치나 필수를 모두 덮는 조합을 고른다."""
+
+    def needs_registration(key: Key) -> bool:
+        return registered is not None and key not in registered
+
+    ranked = []
+    for key, candidate in pool.items():
+        if new_left <= 0 and needs_registration(key):
+            continue
+        if overlap := claim.required & candidate.required:
+            ranked.append((key, overlap, len(claim.support & candidate.support)))
+    full = sorted((row for row in ranked if row[1] == claim.required), key=lambda row: -row[2])
+    selected: list[Key] = []
+    for key, _, _ in full:
+        if new_left <= 0 and needs_registration(key):
+            continue
+        selected.append(key)
+        new_left -= needs_registration(key)
+        if len(selected) == MAX_CANDIDATES:
+            break
+    if selected:
+        return selected
+
+    remaining = claim.required
+    for _ in range(MAX_CANDIDATES):
+        best = max(
+            (row for row in ranked if new_left > 0 or not needs_registration(row[0])),
+            key=lambda row: (len(remaining & row[1]), row[2]),
+            default=None,
+        )
+        if best is None:
+            break
+        key, overlap, _ = best
+        if remaining.isdisjoint(overlap):
+            break
+        selected.append(key)
+        remaining -= overlap
+        new_left -= needs_registration(key)
+        if not remaining:
+            return selected
+    return []
 
 
 def attribute(
@@ -126,8 +184,9 @@ def attribute(
     """장부 근거를 먼저 고르고, 필요한 경우에만 본 메일의 줄을 확인한다."""
     known = ledger.numbers
     existing: dict[int, Tokens] | None = None
-    lines: list[tuple[MailSource, str, Tokens]] | None = None
-    registered: dict[tuple[int, str], int | None] = {}
+    lines: dict[tuple[int, str], Tokens] | None = None
+    sources: dict[tuple[int, str], MailSource] = {}
+    registered: dict[tuple[int, str], int] = {}
     new_left = min(max_new, MAX_NEW_EVIDENCE)
     cite: dict[int, tuple[int, ...]] = {}
     drop: set[int] = set()
@@ -140,10 +199,7 @@ def attribute(
         if claim.required:
             if existing is None:
                 existing = {number: tokens(evidence_text(ledger.get(number))) for number in sorted(known)}
-            candidates = sorted(
-                (number for number, candidate in existing.items() if claim.required <= candidate.required),
-                key=lambda number: -len(claim.support & existing[number].support),
-            )[:MAX_CANDIDATES]
+            candidates = _candidate_keys(claim, existing)
         else:
             candidates = list(
                 dict.fromkeys(
@@ -161,37 +217,35 @@ def attribute(
             unmatched += 1
             continue
         if lines is None:
-            lines = [
-                (source, line.strip(), tokens(line))
-                for source in mail_sources()
-                for line in source.text.split("\n")
-                if line.strip()
-            ]
-        ranked = sorted(
-            (row for row in lines if claim.required <= row[2].required),
-            key=lambda row: -len(claim.support & row[2].support),
-        )
-        for source, line, _ in ranked:
-            key = (source.mail_id, line)
-            if key not in registered and new_left > 0:
-                registered[key] = ledger.add_passage(
+            lines = {}
+            for source in mail_sources():
+                for raw in source.text.split("\n"):
+                    line = raw.strip()
+                    key = (source.mail_id, line)
+                    if key not in lines and valid_passage_line(line):
+                        lines[key] = tokens(line)
+                        sources[key] = source
+        selected = _candidate_keys(claim, lines, registered=registered, new_left=new_left)
+        for key in selected:
+            number = registered.get(key)
+            if number is None:
+                source = sources[key]
+                number = ledger.add_passage(
                     source.mail_id,
                     source.text,
-                    line,
+                    key[1],
                     header=source.header,
                     owner_kind=source.owner_kind,
                     part=source.part,
                     attachment_id=source.attachment_id,
                     blob_hash=source.blob_hash,
                 )
-                if registered[key] is not None:
-                    new_left -= 1
-            number = registered.get(key)
-            if number is not None and number not in candidates:
-                candidates.append(number)
-                if len(candidates) == MAX_CANDIDATES:
+                if number is None:
                     break
-        if candidates:
+                registered[key] = number
+                new_left -= 1
+            candidates.append(number)
+        if selected and len(candidates) == len(selected):
             cite[index] = tuple(candidates)
             mail_count += 1
         else:

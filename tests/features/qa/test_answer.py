@@ -33,6 +33,38 @@ def test_structure_lines_are_not_unsourced() -> None:
     assert kept_markdown(draft, []) == ""
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        '앞 글 <parameter name="기한">',
+        "글 </parameter> 끝",
+        "<tool_call>도구",
+        "글 </tool_call>",
+        "<|tool_call>도구",
+        "**list_unreplied(2일 이내 미회신 문의) 조회 결과**",
+        "  `count_mails` 조회 결과 19건",
+    ],
+)
+def test_tool_call_remnants_are_not_unsourced(line: str) -> None:
+    draft = parse_draft(f"확인된 사실 [1]\n{line}\n확인한 다음 사실 [1]", known=[1])
+    assert draft.unsourced == () and draft.dropped_lines == 1
+    assert len(draft.units) == 2 and line.strip() not in kept_markdown(draft, [0, 1])
+
+
+@pytest.mark.parametrize("following", ["- 자료 보냄 [1]", "| 항목 |\n| --- |\n| 자료 보냄 [1] |"])
+def test_short_title_is_kept_only_with_list_or_table(following: str) -> None:
+    draft = parse_draft(f"확인했습니다. [1]\n세부 (내용)\n\n{following}", known=[1])
+    assert draft.unsourced == () and draft.dropped_lines == 1
+    assert "세부 (내용)" in kept_markdown(draft, [1])
+    assert "세부 (내용)" not in kept_markdown(draft, [0])
+
+
+def test_short_fact_before_list_is_not_a_title() -> None:
+    claim = "샘(누수)은 발생하지 않았습니다."
+    draft = parse_draft(f"{claim}\n- 자료 보냄 [1]", known=[1])
+    assert draft.unsourced == (claim,) and draft.dropped_lines == 0
+
+
 def test_neighbor_units_stop_at_blank_line() -> None:
     draft = parse_draft("가는 다. [1]\n나는 라.\n\n마는 바.", known=[1])
     assert neighbor_units(draft, 0) == (0,)
@@ -212,8 +244,8 @@ def test_lead_in_without_following_list_stays_unsourced() -> None:
     assert draft.unsourced == ("출처 없는 주장입니다.",)
     draft = parse_draft("출처 없는 주장입니다.\n이어지는 줄입니다.\n\n- 확정 [1]", known={1})
     assert draft.unsourced == ("출처 없는 주장입니다.\n이어지는 줄입니다.",)
-    draft = parse_draft("출처 없는 주장\n\n- 확정 [1]", known={1})
-    assert draft.unsourced == ("출처 없는 주장",)
+    draft = parse_draft("출처 없는 주장 42\n\n- 확정 [1]", known={1})
+    assert draft.unsourced == ("출처 없는 주장 42",)
 
 
 def test_code_block_follows_previous_unit() -> None:

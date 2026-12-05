@@ -13,6 +13,11 @@ from mailmgr.core.markdown.excerpt import matched_excerpt, table_header
 MAX_SAVED_OBSERVED = 200
 
 
+def valid_passage_line(text: str) -> bool:
+    """이미 원문에서 가져온 한 줄의 인용 규칙을 등록 없이 확인한다."""
+    return matched_excerpt(text, text) is not None
+
+
 @dataclass(frozen=True)
 class Evidence:
     number: int

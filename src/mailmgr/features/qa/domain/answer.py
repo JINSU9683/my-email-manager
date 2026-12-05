@@ -14,6 +14,8 @@ _MARKERS = re.compile(r"(?:(?<!!)\[\d+(?:\s*,\s*\d+)*\](?!\()\s*)+")
 _LIST = re.compile(r"^(\s*)([-+*]|\d+[.)])\s+")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _BOLD_HEADING = re.compile(r"\*\*(?=\S)([^*\r\n]{1,40})(?<=\S)\*\*:?")
+_TOOL_TAG = re.compile(r"<parameter|</parameter>|<\|?tool_call|</tool_call>")
+_TOOL_IDENTIFIER = re.compile(r"^[a-z]+(?:_[a-z]+)+")
 _NEXT_LIST_ITEM = re.compile(r"[^\S\r\n]*(?:\r\n|\r|\n)[ \t]*(?:[-+*]|\d+[.)])[ \t]+")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\(img:(\d+)\)")
 _INTERNAL_ID = r"(?:thread|mail):[0-9]+(?![A-Za-z0-9_])"
@@ -120,6 +122,8 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
     spans: list[tuple[int, int]] = []
     structures: list[tuple[int, int, int]] = []  # piece, first line, exclusive last line
     lines = markdown.splitlines()
+    ignored = {index for index, line in enumerate(lines) if line.strip() and _ignored_structure(line.strip())}
+    short_headings = _short_headings(lines, ignored)
     offsets = [0]
     for raw in markdown.splitlines(keepends=True):
         offsets.append(offsets[-1] + len(raw))
@@ -188,13 +192,13 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 units[previous] = replace(units[previous], code=units[previous].code + "\n" + code)
             i = end + 1
             continue
-        if _ignored_structure(stripped):
+        if i in ignored:
             dropped_lines += 1
             i += 1
             continue
-        if _BOLD_HEADING.fullmatch(stripped):
+        if i in short_headings or _BOLD_HEADING.fullmatch(stripped):
             end = next(
-                (j for j in range(i + 1, len(lines)) if _is_heading(lines[j])),
+                (j for j in range(i + 1, len(lines)) if j in short_headings or _is_heading(lines[j])),
                 len(lines),
             )
             structure(line, i, end)
@@ -214,13 +218,13 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
             structure(line, i, end)
             i += 1
             continue
-        if i + 1 < len(lines) and "|" in line and _SEPARATOR.match(lines[i + 1]):
+        if _starts_table(lines, i):
             end = i + 2
             while end < len(lines) and "|" in lines[end] and lines[end].strip():
                 end += 1
             structure(line + "\n" + lines[i + 1], i, end)
             for row in range(i + 2, end):
-                if _ignored_structure(lines[row].strip()):
+                if row in ignored:
                     dropped_lines += 1
                     continue
                 content = lines[row].lstrip()
@@ -244,10 +248,7 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
         start = i + 1
         while lead and start < len(lines) and not lines[start].strip():
             start += 1
-        follows = start < len(lines) and (
-            bool(_LIST.match(lines[start]))
-            or (start + 1 < len(lines) and "|" in lines[start] and bool(_SEPARATOR.match(lines[start + 1])))
-        )
+        follows = start < len(lines) and (bool(_LIST.match(lines[start])) or _starts_table(lines, start))
         if parent or (lead and follows):
             end = i + 1 if parent else start
             while end < len(lines) and lines[end].strip():
@@ -268,7 +269,8 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
                 and not (
                     _LIST.match(lines[end])
                     or _is_heading(lines[end])
-                    or _ignored_structure(lines[end].strip())
+                    or end in short_headings
+                    or end in ignored
                     or lines[end].lstrip().startswith(("```", "~~~"))
                 )
             ):
@@ -291,7 +293,8 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
             and not (
                 _LIST.match(lines[end])
                 or _is_heading(lines[end])
-                or _ignored_structure(lines[end].strip())
+                or end in short_headings
+                or end in ignored
                 or lines[end].lstrip().startswith(("```", "~~~"))
             )
         ):
@@ -367,7 +370,45 @@ def parse_draft(markdown: str, *, known: Iterable[int]) -> Draft:
 
 
 def _ignored_structure(line: str) -> bool:
-    return line.lower().startswith("not_found") or not any(char.isalnum() for char in line)
+    return (
+        _tool_remnant(line)
+        or line.lower().startswith("not_found")
+        or not any(char.isalnum() for char in line)
+    )
+
+
+def _tool_remnant(line: str) -> bool:
+    return bool(_TOOL_TAG.search(line) or _TOOL_IDENTIFIER.match(line.lstrip(" \t*_`")))
+
+
+def _starts_table(lines: Sequence[str], index: int) -> bool:
+    return index + 1 < len(lines) and "|" in lines[index] and bool(_SEPARATOR.match(lines[index + 1]))
+
+
+def _short_headings(lines: Sequence[str], ignored: Collection[int]) -> set[int]:
+    headings = set()
+    following = len(lines)
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index].strip()
+        if not line:
+            continue
+        if (
+            index not in ignored
+            and following < len(lines)
+            and (_LIST.match(lines[following]) or _starts_table(lines, following))
+            and not (_LIST.match(line) or _is_heading(line) or _starts_table(lines, index))
+        ):
+            unstyled = line.strip("*_`~").strip()
+            plain = "".join(char for char in unstyled if char.isalnum() or char.isspace()).strip()
+            if (
+                0 < len(plain) <= 20
+                and not any(char.isnumeric() for char in plain)
+                and not unstyled.endswith(("다", "요", ".", "!", "?", ":", "。", "！", "？", "："))
+                and not plain.endswith(("다", "요"))
+            ):
+                headings.add(index)
+        following = index
+    return headings
 
 
 def _is_heading(line: str) -> bool:

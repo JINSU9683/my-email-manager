@@ -15,21 +15,24 @@ def test_number_normalization():
     assert tokens("값은 3,100만 원").required == {"31000000"}
     assert tokens("31,000,000원").required == {"31000000"}
     assert tokens("3,100건").required == {"3100"}
-    assert tokens("5/29, 5월 29일, 2026-05-29").required == {"d:5-29", "y:2026"}
+    dates = tokens("5/29, 5월 29일, 2026-05-29")
+    assert dates.required == {"d:5-29"}
+    assert "y:2026" in dates.support
     assert tokens("B-02는 NR4와 EMC").required == {"b-02", "nr4", "emc"}
     assert "충전시스템설계팀" in tokens("충전시스템설계팀의 값").support
 
 
 def test_decimal_time_date_and_code_tokens_keep_distinct_values():
-    assert tokens("1.50억 99.0 -2.50 2026.05.29 09:00 AB-123X").required == {
+    result = tokens("1.50억 99.0 -2.50 2026.05.29 09:00 AB-123X")
+    assert result.required == {
         "150000000",
         "99",
         "-2.5",
         "d:5-29",
-        "y:2026",
         "t:9:00",
         "ab-123x",
     }
+    assert "y:2026" in result.support
     assert tokens("3,100").required != tokens("3,100만").required
 
 
@@ -63,13 +66,103 @@ def test_matches_ledger_passage_with_all_required_tokens():
     assert (result.ledger, result.mail, result.unmatched) == (1, 0, 0)
 
 
-def test_required_tokens_split_across_evidence_is_not_candidate():
+def test_korean_date_with_year_matches_evidence_without_year():
+    claim = tokens("2026년 3월 20일(금) 오전")
+    assert claim.required == {"d:3-20"}
+    assert "y:2026" in claim.support
+    assert tokens("2026년").required == set() and tokens("2026년").support == {"y:2026"}
+    ledger = Ledger()
+    number = _passage(ledger, 1, "반영 희망 3/20(금) 오전")
+    same_year = _passage(ledger, 2, "반영 희망 2026년 3월 20일(금) 오전")
+    draft = parse_draft("반영 희망 시점은 2026년 3월 20일(금) 오전입니다.", known=ledger.numbers)
+    assert attribute(draft, ledger, _unexpected_mail_sources).cite == {0: (same_year, number)}
+
+
+def test_query_count_and_condition_values_can_be_matched():
+    ledger = Ledger()
+    number = ledger.add_query(
+        "count_mails", {"sender": ["B-02", "EMC"], "date_from": "2026-03-20", "limit": 20}, 19
+    )
+    query_tokens = tokens(evidence_text(ledger.get(number)))
+    assert query_tokens.required == {"19", "20", "d:3-20", "b-02", "emc"}
+    assert "y:2026" in query_tokens.support
+    draft = parse_draft("총 메일 수: 19통", known=ledger.numbers)
+    assert attribute(draft, ledger, _unexpected_mail_sources).cite == {0: (number,)}
+
+
+def test_required_dates_split_across_three_evidences_are_all_needed():
+    ledger = Ledger()
+    for text in ("최초 일정 8/14", "변경 일정 8/28", "완료 일정 9/2"):
+        _passage(ledger, 1, text)
+    draft = parse_draft("최초 8/14 → 변경 8/28 → 완료 9/2", known=ledger.numbers)
+    assert attribute(draft, ledger, _unexpected_mail_sources).cite == {0: (1, 2, 3)}
+    missing = parse_draft("최초 8/14 → 변경 8/28 → 완료 9/3", known=ledger.numbers)
+    assert attribute(missing, ledger, lambda: []).unmatched == 1
+
+
+def test_combination_never_uses_more_than_three_evidences():
+    ledger = Ledger()
+    for text in ("최초 일정 8/14", "변경 일정 8/28", "완료 일정 9/2", "검수 일정 9/3"):
+        _passage(ledger, 1, text)
+    draft = parse_draft("최초 8/14 → 변경 8/28 → 완료 9/2 → 검수 9/3", known=ledger.numbers)
+    result = attribute(draft, ledger, lambda: [])
+    assert result.cite == {} and result.unmatched == 1
+
+
+def test_required_tokens_split_across_evidence_with_missing_token_are_not_candidates():
     ledger = Ledger()
     _passage(ledger, 1, "설계 대상은 B-02")
     _passage(ledger, 2, "기준 문서는 T-02")
-    draft = parse_draft("B-02는 T-02 기준", known=ledger.numbers)
+    draft = parse_draft("B-02는 T-02와 ZX-99 기준", known=ledger.numbers)
     result = attribute(draft, ledger, lambda: [])
     assert result.cite == {} and result.unmatched == 1
+
+
+def test_full_match_is_preferred_to_combining_partial_matches():
+    ledger = Ledger()
+    _passage(ledger, 1, "최초 8/14 → 변경 8/28")
+    _passage(ledger, 2, "완료 9/2")
+    full = _passage(ledger, 3, "8/14에서 8/28로 변경한 뒤 9/2 완료")
+    draft = parse_draft("최초 8/14 → 변경 8/28 → 완료 9/2", known=ledger.numbers)
+    assert attribute(draft, ledger, _unexpected_mail_sources).cite == {0: (full,)}
+
+
+def test_combination_ranks_new_coverage_then_support_then_number():
+    ledger = Ledger()
+    _passage(ledger, 1, "반영 변경 8/14")
+    _passage(ledger, 2, "최초 8/14 또는 8/28")
+    _passage(ledger, 3, "완료 9/2")
+    _passage(ledger, 4, "반영 일정 9/2")
+    _passage(ledger, 5, "반영 내역 9/2")
+    draft = parse_draft("최초 반영 8/14 → 변경 8/28 → 반영 9/2", known=ledger.numbers)
+    assert attribute(draft, ledger, _unexpected_mail_sources).cite == {0: (2, 4)}
+
+
+def test_combination_within_mail_layer_registers_lines_once():
+    ledger = Ledger()
+    source = MailSource(9, "최초 일정은 8/14\n변경 일정은 8/28\n완료 일정은 9/2", {})
+    draft = parse_draft("최초 8/14 → 변경 8/28 → 완료 9/2\n\n8/14부터 9/2까지", known=())
+    result = attribute(draft, ledger, lambda: [source])
+    assert result.cite == {0: (1, 2, 3), 1: (1, 3)} and result.mail == 2
+    assert [ledger.get(n).text for n in sorted(ledger.numbers)] == source.text.splitlines()
+
+
+def test_incomplete_mail_combination_keeps_registration_budget_available():
+    ledger = Ledger()
+    source = MailSource(9, "최초 일정은 8/14\n변경 일정은 8/28", {})
+    draft = parse_draft("최초 8/14와 변경 8/28\n\n변경 8/28", known=())
+    result = attribute(draft, ledger, lambda: [source], max_new=1)
+    assert result.cite == {1: (1,)} and result.unmatched == 1
+    assert ledger.get(1).text == "변경 일정은 8/28"
+
+
+def test_combination_does_not_mix_layers_or_register_incomplete_candidates():
+    ledger = Ledger()
+    number = _passage(ledger, 1, "최초 8/14로 결정했습니다.")
+    source = MailSource(9, "변경 일정은 8/28", {})
+    draft = parse_draft("최초 8/14와 변경 8/28", known=ledger.numbers)
+    result = attribute(draft, ledger, lambda: [source])
+    assert result.cite == {} and result.unmatched == 1 and ledger.numbers == {number}
 
 
 def test_ranks_by_support_overlap_and_caps_three():
