@@ -134,7 +134,7 @@ description: "메일 「[YK4] 게이트 드라이버 …」의 첨부 텍스트,
 mail: "m-000001.md"
 file: "../../files/b8/b8e7…4c.xlsx"
 extractor: openpyxl
-format_version: 3
+format_version: 2
 ---
 
 # B샘플_게이트신호_측정_v1.xlsx
