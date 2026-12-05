@@ -30,10 +30,10 @@ from mailmgr.features.qa import runner as execution
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.ports import TokenUsage
+from mailmgr.features.qa.ports import Deps, TokenUsage
 
 from .conftest import add_mail
-from .fakes import BODY, FakeLlm
+from .fakes import BODY, FakeLlm, FakeSearch
 
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 
@@ -163,8 +163,10 @@ def screen(qa_store, monkeypatch):
 
             conn = own.reader()
             own.on_close(conn.close)
-            return SimpleNamespace(
-                read=QaReader(conn, own.data_dir, own.config),
+            read = QaReader(conn, own.data_dir, own.config)
+            return Deps(
+                read=read,
+                search=FakeSearch(read, outcomes=[]),
                 llm=state.compact_llm or SimpleNamespace(usage=lambda: state.used),
                 now=lambda: datetime.now().astimezone(),
                 skills=(),
@@ -680,6 +682,50 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
         settled_screenshot(s, root / "assistant-text-light.png")
 
 
+def test_subagent_details_update_in_place_and_survive_reload(screen):
+    s = screen
+    submit(s, finish=False)
+    s.event(dict(type="skill_activated", name="reply", invocation="manual"))
+    s.event(dict(type="tool_start", id="one", name="explore", args={"task": "첫 요청"}))
+    s.event(dict(type="tool_start", id="two", name="explore", args={"task": "둘째 요청"}))
+    s.expect(s.page.get_by_text("/reply", exact=True)).to_be_visible()
+    first = s.page.get_by_role("button", name="읽기·탐색 내역 보기").first
+    first.click()
+    panel = s.page.locator(".qa-agent-sheet")
+    s.expect(s.page.get_by_role("complementary", name="읽기·탐색")).to_be_visible()
+    s.expect(s.page.get_by_role("textbox", name="질문 입력")).to_be_visible()
+    s.expect(panel).to_contain_text("첫 요청")
+    s.event(dict(type="subagent_step", parent_id="one", id="read", name="read_mail", status="running"))
+    s.event(dict(type="subagent_text", parent_id="one", text="<b>첫 보고</b>"))
+    s.event(dict(type="subagent_text", parent_id="two", text="둘째 보고"))
+    s.expect(panel).to_contain_text("메일 읽기")
+    s.expect(panel.get_by_text("<b>첫 보고</b>", exact=True)).to_be_visible()
+    s.expect(panel).not_to_contain_text("둘째 보고")
+    assert panel.locator("b").count() == 0
+    s.event(dict(type="subagent_step", parent_id="one", id="read", name="read_mail", status="done"))
+    s.event(dict(type="subagent_result", parent_id="one", status="done", summary={"evidence_count": 1}))
+    s.expect(panel).to_contain_text("근거 1개")
+    s.event(dict(type="tool_end", id="two", status="done", summary={"evidence_count": 2}))
+    # 일부 호출은 tool_end를 받기 전에 같은 ID가 쓰인 새 호출을 보여 준다.
+    s.event(dict(type="tool_start", id="one", name="explore", args={"task": "셋째 요청"}))
+    s.event(dict(type="subagent_text", parent_id="one", text="셋째 보고"))
+    s.event(dict(type="tool_end", id="one", status="done", summary={"evidence_count": 9}))
+    s.expect(panel).to_contain_text("근거 1개")
+    s.expect(panel).not_to_contain_text("근거 9개")
+    s.expect(panel).not_to_contain_text("셋째 보고")
+    s.page.keyboard.press("Escape")
+    s.expect(panel).not_to_be_visible()
+    s.expect(first).to_be_focused()
+    s.release.set()
+    s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
+    s.page.reload()
+    s.page.set_viewport_size({"width": 700, "height": 800})
+    first.click()
+    s.expect(s.page.get_by_role("dialog", name="읽기·탐색")).to_be_visible()
+    s.expect(panel).to_contain_text("첫 보고")
+    assert panel.bounding_box()["width"] == pytest.approx(700, abs=0.5)
+
+
 def test_final_answer_marks_unverified_in_place_and_copies_verified_only(screen):
     s = screen
     s.answer = "앞 문장입니다. [1](#cite-1-0)\n\n뒤 문장입니다. [1](#cite-1-0)"
@@ -1147,7 +1193,7 @@ def test_narrow_sheets_and_theme_portal_and_screenshots(screen):
     open_source(s)
     sheet = s.page.get_by_role("dialog", name="출처 패널")
     s.expect(sheet).to_be_visible()
-    assert sheet.bounding_box()["width"] == 700
+    assert sheet.bounding_box()["width"] == pytest.approx(700, abs=0.5)
     assert s.page.locator('.qa-root [data-slot="sheet-content"]').count() == 1
     s.page.wait_for_timeout(550)
     s.page.screenshot(path=str(root / "narrow-sources.png"))
@@ -1224,6 +1270,8 @@ def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
         body = response.json()
         for turn in body["turns"]:
             turn["process"].pop("events", None)
+            if (steps := turn["process"].get("steps")) is not None:
+                steps.append(dict(tool="explore", conditions={"task": "이전 작업 요청"}, evidence_count=2))
             turn.pop("events", None)
         route.fulfill(json=body)
 
@@ -1236,6 +1284,11 @@ def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s.page.get_by_text("뺀 내용과 이유", exact=True).click()
     s.expect(process).to_contain_text("확인되지 않은 문장")
     s.expect(s.page.get_by_role("button", name="상세 기록 불러오기")).to_have_count(0)
+    process.get_by_role("button", name="읽기·탐색 내역 보기").click()
+    panel = s.page.get_by_role("complementary", name="읽기·탐색")
+    s.expect(panel).to_contain_text("이전 작업 요청")
+    s.expect(panel).to_contain_text("턴 집계 · 근거 2개")
+    panel.get_by_role("button", name="서브에이전트 내역 닫기").click()
     s.page.get_by_role("textbox", name="질문 입력").fill("이어 묻기")
     s.page.get_by_role("button", name="보내기", exact=True).click()
     s.expect(s.page.locator(".qa-answer")).to_have_count(2)

@@ -1,6 +1,6 @@
 """질문 기능이 쓰는 읽기 전용 경계. 기능 간 조립은 app이 맡는다."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -467,6 +467,10 @@ class Deps:
     """메인이 read_skill로 읽는 스킬(2026-11-29). 없으면 도구와 목록을 붙이지 않는다. 꺼진 것은 뺐다."""
     tools: ToolChoice = field(default_factory=ToolChoice)
     """에이전트별 꺼진 도구와 꺼진 스킬(2026-12-03). 실행 과정 기록에도 쓴다."""
+    activity: Callable[[dict[str, Any]], None] | None = None
+    """질문 화면의 실행 내역. 서브에이전트에는 상위 호출을 연결해 전달한다."""
+    observe_activity_mails: Callable[[Iterable[int]], None] | None = None
+    """하위 에이전트가 본 메일을 병렬 장부의 결과와 별개로 턴에 연결한다."""
 
 
 @dataclass(frozen=True)

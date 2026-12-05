@@ -1,12 +1,46 @@
 """턴의 관찰 사건. 메일 도구 결과와 파일 로그를 받지 않는 메모리 버퍼."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from threading import RLock
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 # 메일을 인용할 수 있는 모델 글. 합계 글자 상한과 출처 삭제 비우기를 함께 받는다.
-TEXT_EVENTS = frozenset({"draft", "draft_delta", "thinking_delta", "assistant_text"})
+TEXT_EVENTS = frozenset({"draft", "draft_delta", "thinking_delta", "assistant_text", "subagent_text"})
+
+
+@contextmanager
+def activity_step(
+    emit: Callable[[dict[str, Any]], None] | None, name: str, args: dict[str, Any] | None = None
+) -> Iterator[dict[str, Any]]:
+    """브라우저에 작업의 시작과 종료를 알린다. 원문 대신 상태와 건수를 전달한다."""
+    result: dict[str, Any] = {}
+    if emit is None:
+        yield result
+        return
+    key = dict(type="subagent_step", id=uuid4().hex, name=name)
+    preview = {
+        key: value[:600] if isinstance(value, str) else value
+        for key, value in (args or {}).items()
+        if isinstance(value, (str, int, float, bool))
+    }
+    emit(dict(**key, status="running", args=preview))
+    status = "failed"
+    try:
+        yield result
+        status = result.pop("status", "done")
+    except InterruptedError:
+        status = "stopped"
+        raise
+    finally:
+        emit(dict(**key, status=status, summary=result))
+
+
+def activity_text(emit: Callable[[dict[str, Any]], None] | None, text: str) -> None:
+    if emit is not None and (text := text.strip()):
+        emit(dict(type="subagent_text", text=text[:2000], truncated=len(text) > 2000))
 
 
 def upgrade_explore_trace(process: dict[str, Any]) -> None:
@@ -24,6 +58,24 @@ class EventBuffer:
         self.seq = 0
         self.truncated = False
         self.finished = False
+        self._recording = True
+        self._mail_ids: set[int] = set()
+
+    def observe_mails(self, mail_ids: Iterable[int]) -> None:
+        with self.lock:
+            if self._recording:
+                self._mail_ids.update(mail_ids)
+
+    @property
+    def mail_ids(self) -> frozenset[int]:
+        with self.lock:
+            return frozenset(self._mail_ids)
+
+    def stop_recording(self) -> frozenset[int]:
+        """Freeze the observed sources and prevent late events before checking sources."""
+        with self.lock:
+            self._recording = False
+            return frozenset(self._mail_ids)
 
     @classmethod
     def interrupted(cls, process: dict[str, Any]) -> dict[str, Any]:
@@ -38,17 +90,21 @@ class EventBuffer:
 
     def emit(self, value: dict[str, Any]) -> None:
         with self.lock:
-            if self.finished:
-                return
-            self.seq += 1
-            self.events.append({**value, "seq": self.seq, "t": round(self.clock() - self.started, 3)})
-            self._bound()
+            if self._recording:
+                self._append(value)
+
+    def _append(self, value: dict[str, Any]) -> None:
+        self.seq += 1
+        self.events.append({**value, "seq": self.seq, "t": round(self.clock() - self.started, 3)})
+        self._bound()
 
     def _bound(self) -> None:
         def chars() -> int:
             return sum(len(e.get("text", "")) for e in self.events if e["type"] in TEXT_EVENTS)
 
         for kinds in (
+            {"subagent_text"},
+            {"subagent_step"},
             {"thinking_delta"},
             {"draft_delta"},
             {"model_start", "model_end"},
@@ -77,6 +133,8 @@ class EventBuffer:
             for event in self.events:
                 if event["type"] in TEXT_EVENTS:
                     event["text"] = ""
+                elif event["type"] == "subagent_step":
+                    event.pop("args", None)
                 elif event["type"] == "verify":
                     event["removed"] = [{**r, "text": ""} for r in event["removed"]]
                 elif event["type"] == "end":
@@ -84,7 +142,10 @@ class EventBuffer:
 
     def end(self, status: str, error: str | None = None) -> None:
         with self.lock:
-            self.emit(dict(type="end", status=status, **({"error": error} if error else {})))
+            if self.finished:
+                return
+            self._recording = False
+            self._append(dict(type="end", status=status, **({"error": error} if error else {})))
             self.finished = True
 
     def snapshot(self, after: int = 0) -> dict[str, Any]:

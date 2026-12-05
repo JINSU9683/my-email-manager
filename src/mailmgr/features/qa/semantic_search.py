@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
+from mailmgr.features.qa.events import activity_step
 from mailmgr.features.qa.explore import DATA_BANNER, explore, register_images
 from mailmgr.features.qa.ports import (
     DEFAULT_RATIO,
@@ -427,9 +428,14 @@ def _grade_round(
     ) -> tuple[dict[str, Any] | None, str, str]:
         if events is not None:
             events.append(event)
-        grade, error, output = _grade_candidates(
-            deps.llm, messages, budget, check_cancel, event if events is not None else None
-        )
+        with activity_step(deps.activity, "grade_evidence") as activity:
+            grade, error, output = _grade_candidates(
+                deps.llm, messages, budget, check_cancel, event if events is not None else None
+            )
+            if grade is None:
+                activity["status"] = "failed"
+            elif deps.observe_activity_mails is not None and (grade.get("note") or grade.get("new_query")):
+                deps.observe_activity_mails(source.row.mail_id for _, source in sources.values())
         if grade is not None and events is not None:
             event.update(note=grade.get("note", ""), new_query=grade.get("new_query"))
         return grade, error, output
@@ -569,27 +575,29 @@ def semantic_search(
                     search=round_number, conditions=conditions, keyword_only=None, candidates=records
                 )
                 events.append(search_event)
-            mail_ids = (
-                deps.read.mail_ids_matching(MailQuery(sender=sender, recipient=recipient, to=to))
-                if has_people
-                else None
-            )
-            no_matching_mails = mail_ids is not None and not mail_ids
-            if no_matching_mails:
-                outcome = SearchOutcome((), False)
-            else:
-                outcome = deps.search.search(
-                    query,
-                    date_from=date_from,
-                    date_to=date_to,
-                    mail_ids=mail_ids,
-                    in_attachments=in_attachments,
-                    limit=8,
-                    evidence_chunks=1 if evidence_mode == "direct" else MAX_CHUNKS,
-                    ready_wait=min(15.0, budget.time_left()),
-                    check_cancel=check_cancel,
+            with activity_step(deps.activity, "search_evidence", conditions) as activity:
+                mail_ids = (
+                    deps.read.mail_ids_matching(MailQuery(sender=sender, recipient=recipient, to=to))
+                    if has_people
+                    else None
                 )
-            check_cancel()
+                no_matching_mails = mail_ids is not None and not mail_ids
+                if no_matching_mails:
+                    outcome = SearchOutcome((), False)
+                else:
+                    outcome = deps.search.search(
+                        query,
+                        date_from=date_from,
+                        date_to=date_to,
+                        mail_ids=mail_ids,
+                        in_attachments=in_attachments,
+                        limit=8,
+                        evidence_chunks=1 if evidence_mode == "direct" else MAX_CHUNKS,
+                        ready_wait=min(15.0, budget.time_left()),
+                        check_cancel=check_cancel,
+                    )
+                check_cancel()
+                activity["count"] = len(outcome.candidates)
             if search_event is not None:
                 search_event["keyword_only"] = outcome.keyword_only
                 for rank, candidate in enumerate(outcome.candidates[:8], 1):

@@ -10,6 +10,7 @@ from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.features.qa import store as qa_store_module
 from mailmgr.features.qa.runner import Busy, QaRunner
 from mailmgr.features.qa.settings import AGENT_STAGES, Limits, is_remote_only, qa_route, save_limits
+from mailmgr.features.qa.skills import load_skills
 from mailmgr.features.qa.verify import VerifyFailed
 
 from .conftest import add_mail
@@ -350,6 +351,23 @@ def test_start_running_then_done(qa_store):
     assert result["outcome"] == "unknown" and result["elapsed_s"] >= 0
     assert len(activity) >= 5
     runner.close()
+
+
+def test_direct_skill_activation_is_saved_before_the_main_model_call(qa_store):
+    deps = setup(tool("submit_answer", answer="어떤 메일에 답장할까요?", not_found=[]))
+    runner = make_runner(qa_store, replace(deps, skills=load_skills()))
+    try:
+        _, tid = runner.start(None, "/reply 납품 메일")
+        result = wait_done(runner, tid)
+        events = result["events"]
+        (skill,) = [event for event in events if event["type"] == "skill_activated"]
+        main = next(
+            event for event in events if event["type"] == "model_start" and event["stage"] == "qa_main"
+        )
+        assert skill["name"] == "reply" and skill["seq"] < main["seq"]
+        assert "text" not in skill
+    finally:
+        runner.close()
 
 
 def test_same_conversation_busy_and_progress_visible(qa_store):

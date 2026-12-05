@@ -44,6 +44,34 @@ def searches(*queries):
     return [tool("semantic_search", query=query) for query in queries]
 
 
+def test_parallel_subagent_activity_stays_with_each_call():
+    executor = make_executor(
+        overrides={
+            query: {"note": f"{query} 근거 확인", "quotes": [{"source": 1, "quote": text}]}
+            for query, text in QUERIES.items()
+        }
+    )
+    events = []
+    observed = []
+    executor.deps = replace(executor.deps, activity=events.append, observe_activity_mails=observed.extend)
+    calls = signed(*searches("납품", "단가")).tool_calls
+
+    executor.execute_batch(calls)
+
+    for call in calls:
+        steps = [item for item in events if item.get("parent_id") == call.id]
+        assert [(item["name"], item["status"]) for item in steps if item["type"] == "subagent_step"] == [
+            ("search_evidence", "running"),
+            ("search_evidence", "done"),
+            ("grade_evidence", "running"),
+            ("grade_evidence", "done"),
+        ]
+        assert steps[0]["args"]["query"] == call.args["query"]
+        assert "mail_body" not in str(steps)
+        assert steps[-1]["summary"] == {"evidence_count": 1}
+    assert sorted(observed) == [1, 2]
+
+
 def test_parallel_subagents_keep_tokens_apart():
     barrier = Barrier(2, timeout=5)
     events = []

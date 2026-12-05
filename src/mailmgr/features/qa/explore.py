@@ -17,6 +17,7 @@ from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.refs import mail_ref, parse_ref
 from mailmgr.features.qa.domain.vshell import COMMAND_CHARS, Output
+from mailmgr.features.qa.events import activity_step, activity_text
 from mailmgr.features.qa.ports import (
     DEFAULT_RATIO,
     AttachmentMatches,
@@ -599,7 +600,12 @@ def explore(
         read_paths[path] = None
 
     def render(output: Output, room: int) -> ShellPage:
-        return shell.render(output.lines, room, show_source, read_path)
+        page = shell.render(
+            output.lines, room, show_source, read_path, collect_mails=deps.observe_activity_mails is not None
+        )
+        if deps.observe_activity_mails is not None:
+            deps.observe_activity_mails(page.mail_ids)
+        return page
 
     def execute_image(call: ToolCall) -> dict[str, Any]:
         raw, question = call.args.get("mail_id"), call.args.get("question")
@@ -623,6 +629,8 @@ def explore(
         if key in image_results:
             return dict(output=image_results[key], image_questions=0, repeated=True)
         result = ask_image(mail_id, question, deps, ledger, budget, check_cancel)
+        if deps.observe_activity_mails is not None and result.questions:
+            deps.observe_activity_mails((mail_id,))
         image_results[key] = result.text
         numbers.extend(result.evidence)
         image_numbers.extend(result.images)
@@ -652,6 +660,8 @@ def explore(
             cached = attachment_results[key]
             return dict(output=cached.text, total=cached.count, repeated=True)
         result = find_attachment(deps, ledger, name, order, limit)
+        if deps.observe_activity_mails is not None:
+            deps.observe_activity_mails(ledger.evidence_mails(result.evidence))
         attachment_results[key] = result
         numbers.extend(result.evidence)
         trace["reported"].extend(
@@ -745,8 +755,12 @@ def explore(
     ) -> LlmResult:
         check_cancel()
         baseline = deps.llm.usage() if events is not None else None
-        result = deps.llm.call("qa_explore", messages, tools=tools, time_left=budget.time_left())
-        check_cancel()
+        with activity_step(deps.activity, "explore_model") as activity:
+            result = deps.llm.call("qa_explore", messages, tools=tools, time_left=budget.time_left())
+            check_cancel()
+            activity["status"] = result.status
+            if result.message is not None and result.tool_calls:
+                activity_text(deps.activity, result.text)
         trace["calls"] += 1
         if events is not None and baseline is not None:
             event: dict[str, Any] = {
@@ -863,7 +877,8 @@ def explore(
         if result.status != "done":
             return stop("failed", calls=calls)
         if len(pending) == 1 and pending[0].name == "report":
-            feedback = record_quotes(pending[0], retry=retry)
+            with activity_step(deps.activity, "report"):
+                feedback = record_quotes(pending[0], retry=retry)
             if not retry:
                 trace["end"] = "report_after_cap" if last else "report"
             if feedback is not None:
@@ -894,12 +909,16 @@ def explore(
                 trace["end"] = "time"
                 return {"done": True, "pending": (), "messages": messages}
             first = len(sources) + 1
-            payload = execute(call)
-            made = list(range(first, len(sources) + 1))
-            entry = _trace_call(call, payload, made)
-            trace["tools"].append(entry)
-            payload = {key: value for key, value in payload.items() if key != "commands"}
-            check_cancel()
+            with activity_step(deps.activity, call.name, call.args) as activity:
+                payload = execute(call)
+                made = list(range(first, len(sources) + 1))
+                entry = _trace_call(call, payload, made)
+                trace["tools"].append(entry)
+                payload = {key: value for key, value in payload.items() if key != "commands"}
+                check_cancel()
+                activity["status"] = "failed" if entry["error"] else "done"
+                if isinstance(hits := entry.get("hits"), int):
+                    activity["count"] = hits
             output = DATA_BANNER + "\n" + json.dumps(localize_dates(payload), ensure_ascii=False)
             messages.append(ToolMessage(output, tool_call_id=call.id, name=call.name))
             if events is not None:
@@ -937,6 +956,8 @@ def explore(
         check_cancel()
         path = deps.read.okf_mail_path(row.mail_id)
         if path is not None:
+            if deps.observe_activity_mails is not None:
+                deps.observe_activity_mails((row.mail_id,))
             sender = row.sender_name or row.sender_address or ""
             starts.append(
                 f"{path} · {row.subject[:300]} · {row.date or ''} · {sender[:254]} · {mail_ref(row.mail_id)}"
