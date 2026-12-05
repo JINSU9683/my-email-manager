@@ -121,18 +121,19 @@ def test_general_question_text_answer_is_accepted_with_notice():
 
 
 def test_mail_question_unsourced_answer_still_goes_through_rules():
-    """분류가 메일이면 근거 없는 답은 지금처럼 되돌린다(규칙 4)."""
+    """분류가 메일이면 짝짓기 뒤 빈 답이 근거 확인에서 돌아온다."""
     deps = setup(
+        tool("list_mails"),
         tool("submit_answer", answer="납품은 내일입니다.", not_found=[]),
         routed("mail"),
-        tool("submit_answer", answer="", not_found=["납품일"]),
-        {"quotes": []},
         tool("submit_answer", answer="", not_found=["납품일"]),
     )
     result = run("납품일?", deps=deps, budget=None)
     assert result.answer.outcome == "unknown"
     assert "accept_unsourced" not in [step["tool"] for step in result.process["steps"]]
-    assert "아래 문장 끝에 근거 번호가 없어" in without_route(deps.llm.calls)[1][1][-1].text
+    main = [messages[-1].text for stage, messages, *_ in deps.llm.calls if stage == "qa_main"]
+    assert "아래 문장 끝에 근거 번호가 없어" in main[2]
+    assert any(step["tool"] == "attribute" and step["unmatched"] == 1 for step in result.process["steps"])
 
 
 def test_cited_text_reply_is_taken_as_submission():

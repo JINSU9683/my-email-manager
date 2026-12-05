@@ -6,7 +6,7 @@ from mailmgr.features.qa import graph
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.tools import Executor
 
-from .fakes import BODY, Coverage, covered, setup, signed, tool, without_route
+from .fakes import BODY, Coverage, covered, setup, signed, tool
 
 QUESTION = "  납품일은  언제인가요? "
 NOTICE = (
@@ -190,20 +190,24 @@ def test_forced_search_propagates_turn_timeout():
         graph.run(QUESTION, deps=deps, budget=budget)
 
 
-def test_rule_4_rejects_unsourced_answer_before_forcing_search():
+def test_rule_4_attributes_before_forcing_search():
+    unmatched = tool("submit_answer", answer="근거 없는 사실입니다.", not_found=[])
     deps = setup(
-        tool("submit_answer", answer="근거 없는 사실입니다.", not_found=[]),
-        unknown(),
+        unmatched,
         grade(),
+        unmatched,
         unknown(),
-        covered(),
     )
     result = graph.run(QUESTION, deps=deps)
 
     assert result.main_calls == 3 and len(forced_steps(result)) == 1
-    calls = without_route(deps.llm.calls)
-    assert "아래 문장 끝에 근거 번호가 없어" in calls[1][1][-1].text
-    assert calls[3][1][-1].text.startswith(NOTICE)
+    calls = [call for call in deps.llm.calls if call[0] == "qa_main"]
+    assert calls[1][1][-1].text.startswith(NOTICE)
+    assert "아래 문장 끝에 근거 번호가 없어" in calls[2][1][-1].text
+    steps = result.process["steps"]
+    forced_index = next(i for i, step in enumerate(steps) if step.get("forced"))
+    tools = [step["tool"] for step in steps]
+    assert tools.index("attribute") < forced_index < tools.index("check_evidence")
 
 
 def test_graph_truncates_forced_query_to_2000_chars():
@@ -215,7 +219,8 @@ def test_graph_truncates_forced_query_to_2000_chars():
         pending=(),
         draft=None,
         not_found=(),
-        rejected=False,
+        attributed=(),
+        attribute_step=None,
         checked=False,
         plan_checked=False,
         forced_search_attempted=False,

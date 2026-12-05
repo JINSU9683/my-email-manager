@@ -162,9 +162,10 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | `qa_conversation` | qa | 질문 대화(제목, 오래된 턴의 요약) |
 | `qa_turn` | qa | 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적, 문맥 사용량·한도 |
 | `qa_citation`·`qa_citation_excerpt`·`qa_citation_mail` | qa | 턴의 출처(메일 또는 조회 조건), 근거 문장, 조회 조건 출처가 보여 줄 메일 |
-| `qa_turn_mail` | qa | 턴의 답변·실행 과정에 내용이 남은 메일(완전 삭제 반영용) |
+| `qa_turn_mail` | qa | 턴의 답변·실행 과정이나 본 메일 목록에 남은 메일(완전 삭제 반영용) |
 | `qa_message` | qa | 대화와 턴의 사용자·모델·도구 메시지, 보인 메일 번호, 생성 시 연결 종류와 도구 호출 방식 |
 | `qa_ledger` | qa | 등록 턴을 포함한 대화의 근거·이미지 장부 |
+| `qa_observed_mail` | qa | 턴 종료 시 장부가 기억하는 본 메일 번호 목록. 턴 삭제와 함께 지우고 복원 메일이 대체되면 번호를 다시 잇는다 |
 | `qa_skill_read` | qa | 대화에서 읽은 스킬 이름·내용 해시와 순서 |
 | `qa_context` | qa | 대화의 최근 메인 측정(모델·입력 토큰·한계·보낸 글자 수·유효 상태) |
 | `qa_compaction` | qa | 압축 시각·턴·계기·지시·요약·전후 토큰, 메인/글 방식, 대비책 사유와 자름 표시 |
@@ -184,7 +185,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 
 ### 질문·평가 DB 분리 마이그레이션
 
-`open_store`가 처음 열 때 새 파일에 스키마를 적용한다. `chat.db`의 qa 1은 대화·턴·출처·삭제 커서, 2는 메시지·장부·스킬, 3은 문맥 내역, 4~5는 압축 방식·대비책 사유·요약 자름을 추가한다. `eval.db`의 qa 및 search 평가 스키마는 각 파일의 `schema_migration`으로 관리한다.
+`open_store`가 처음 열 때 새 파일에 스키마를 적용한다. `chat.db`의 qa 1은 대화·턴·출처·삭제 커서, 2는 메시지·장부·스킬, 3은 문맥 내역, 4~5는 압축 방식·대비책 사유·요약 자름, 6은 본 메일 목록을 추가한다. 기존 대화의 본 메일 목록은 빈 상태로 시작한다. `eval.db`의 qa 및 search 평가 스키마는 각 파일의 `schema_migration`으로 관리한다.
 
 `mail.db`에서 대화 표 여섯 개(`qa_conversation`, `qa_turn`, `qa_citation`, `qa_citation_excerpt`, `qa_citation_mail`, `qa_turn_mail`)와 위 평가 표 세 개를 옮긴다. 원본 잠금 아래 행 수를 대조하고 번호 시퀀스와 기존 삭제 커서를 이어받는다. 복사 확인이 끝나면 옛 표와 질문 삭제·교체 트리거(`qa_purge_conversation`, `qa_replace_restored`)를 `mail.db`에서 제거한다. 중단 시 대상 파일의 `mail_split` 표식을 따라 원본에서 다시 채운다. [분리 결정](adr/0015-chat-transcript-store.md)
 

@@ -2,13 +2,13 @@
 type: Execution Plan
 title: 출처 사후 짝짓기
 description: 근거 번호 없는 문장을 되돌리지 않고, 대화에서 본 근거·메일 안에서 글자 비교로 후보 근거를 붙여 근거 확인에 넘긴다(규칙 4 되돌림 대체)
-status: planned
+status: completed
 last_updated: 2026-12-05
 ---
 
 # 출처 사후 짝짓기 구현 계획
 
-> **에이전트 작업자에게:** 이 계획은 작업 단위로 실행한다(superpowers:executing-plans 또는 subagent-driven-development). 단계는 `- [ ]` 상자로 표시한다. 계획과 설계 절을 함께 읽는다.
+> **에이전트 작업자에게:** 이 계획은 작업 단위로 실행한다(superpowers:executing-plans 또는 subagent-driven-development). 단계는 `- [x]` 상자로 표시한다. 계획과 설계 절을 함께 읽는다.
 
 **Goal:** 규칙 4 되돌림(메인 호출 한 번)을 없애고, 번호 없는 문장에 코드가 후보 근거를 붙여 기존 근거 확인으로 판정한다.
 
@@ -54,9 +54,9 @@ last_updated: 2026-12-05
   - `Draft.spans: tuple[tuple[int, int], ...] = ()` — `unsourced`와 같은 순서. 원래 Markdown에서 그 문장 글의 `[start, end)` 글자 위치. `end`는 근거 표시를 끼울 자리(문장 끝 문장부호 뒤, 뒤 공백 앞. 표 행은 마지막 칸 글 끝).
   - `Draft.dropped_lines: int = 0` — 구조로 지운 줄과 굵은 제목 줄 수.
   - `annotate(markdown: str, draft: Draft, cite: Mapping[int, Sequence[int]], drop: Collection[int]) -> str` — `cite`의 키·`drop`의 원소는 `draft.unsourced` 첨자. `cite[i]`이면 `spans[i][1]`에 `" [n][m]"`을 끼우고, `drop`이면 그 글을 지운다(지운 뒤 줄에 목록 기호·표 기호·공백만 남으면 줄째 지운다).
-  - `neighbor_units(draft: Draft, index: int) -> tuple[int, ...]` — `unsourced[index]` 바로 앞뒤(`_order` 기준) 단위 첨자 중, 그 단위와 문장 사이에 빈 줄이 없는 것.
+  - `neighbor_units(draft: Draft, index: int) -> tuple[int, ...]` — `unsourced[index]` 바로 앞뒤(`_order` 기준)에서 같은 문단이나 목록에 속한 단위 첨자. 빈 줄, 제목, 굵은 제목과 구분선을 넘지 않는다.
 
-- [ ] **단계 1: 실패하는 시험 쓰기**
+- [x] **단계 1: 실패하는 시험 쓰기**
 
 ```python
 MD = (
@@ -91,14 +91,14 @@ def test_neighbor_units_stop_at_blank_line():
     assert neighbor_units(d, 1) == ()
 ```
 
-- [ ] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_answer.py -k "spans or annotate or structure_lines or neighbor"` → `annotate`·`neighbor_units` import 실패 또는 단언 실패.
-- [ ] **단계 3: 구현** — `parse_draft`에서:
+- [x] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_answer.py -k "spans or annotate or structure_lines or neighbor"` → `annotate`·`neighbor_units` import 실패 또는 단언 실패.
+- [x] **단계 3: 구현** — `parse_draft`에서:
   - 구조 줄: `*`·`_`·`-`·`=`·`#`·`|`·`>`·백틱·공백을 뺀 뒤 글자·숫자가 없는 줄, 앞뒤 공백을 뺀 글이 `not_found`(대소문자 무시)로 시작하는 줄은 건너뛴다(조각·단위·`unsourced` 없음).
   - 굵은 제목 줄: 줄 전체가 `**…**`(뒤 `:` 허용)이고 안 글이 40자 이하면 제목 줄처럼 `structure`로 두고, 종속 범위는 다음 제목 줄·굵은 제목 줄 또는 문서 끝까지다.
   - 두 경우 모두 `dropped_lines`에 센다.
   - `add`가 출처 없는 글을 받을 때 원래 Markdown의 위치를 `spans`에 남긴다(목록 항목·표 행·문단 꼬리 각각).
-- [ ] **단계 4: 통과 확인** — 같은 명령 PASS, 그리고 `uv run pytest -n 0 tests/features/qa/test_answer.py` 전체 PASS. 굵은 제목·`---` 줄을 출처 없는 단위로 셌던 기존 시험이 깨지면 새 규칙에 맞게 단언을 고치고 커밋 메시지에 적는다.
-- [ ] **단계 5: 커밋** `feat(qa): 답 파싱이 구조 줄을 거르고 번호 없는 문장 위치를 기억함`
+- [x] **단계 4: 통과 확인** — 같은 명령 PASS, 그리고 `uv run pytest -n 0 tests/features/qa/test_answer.py` 전체 PASS. 굵은 제목·`---` 줄을 출처 없는 단위로 셌던 기존 시험이 깨지면 새 규칙에 맞게 단언을 고치고 커밋 메시지에 적는다.
+- [x] **단계 5: 커밋** `feat(qa): 답 파싱이 구조 줄을 거르고 번호 없는 문장 위치를 기억함`
 
 ### 작업 2: 짝짓기 모듈(순수)
 
@@ -123,11 +123,11 @@ def test_neighbor_units_stop_at_blank_line():
 - 보조: 한글 2자 이상 어절에서 끝 조사(`에서`·`으로`·`은`·`는`·`이`·`가`·`을`·`를`·`의`·`에`·`로`·`와`·`과`·`도`, 긴 것 먼저) 하나를 뗀 것(뗀 뒤 2자 이상일 때만).
 - 모든 비교 전 NFC·소문자.
 
-**없음 문장**: `메일|원문|근거|자료|첨부`를 포함하고 `찾지 못했|확인할 수 없|확인되지 않|명시되(어 있)?지 않|언급되지 않|나와 있지 않` 중 하나를 포함하는 문장.
+**없음 문장**은 `메일|원문|근거|자료|첨부`를 포함하고 마지막 서술어가 `찾지 못했|확인할 수 없|확인되지 않|명시되(어 있)?지 않|언급되지 않|나와 있지 않`에 해당한다. 어미와 끝 문장부호를 허용한다. 뒤에 다른 서술어가 이어지면 일반 짝짓기로 넘긴다.
 
 **고르기**(문장 `i`마다, 순서대로). 1층은 짝짓기를 시작할 때의 `ledger.numbers`다(이번 짝짓기에서 2층으로 새로 등록한 번호는 1층 후보가 아니고, 같은 (메일, 줄)이면 그 번호를 다시 쓴다). 없음 문장 → `drop`. 필수 토큰이 있으면 `tokens(evidence_text(e)).required ⊇ 문장 필수`인 1층 근거를 보조 토큰 겹침 수 내림차순·번호 오름차순으로 3개. 없으면 2층 각 `MailSource.text`의 줄(`\n`으로 나눔) 중 필수를 모두 담은 줄을 같은 순서로 골라 `add_passage(mail_id, text, 줄, header=…, owner_kind=…, part=…, attachment_id=…, blob_hash=…)`로 등록(`None`이면 건너뜀, 같은 (메일, 줄)은 한 번만 등록, 전체 `max_new`까지). 필수 토큰이 없으면 `neighbor_units`의 근거 번호(중복 제거, 3개). 아무것도 없으면 `unmatched`.
 
-- [ ] **단계 1: 실패하는 시험 쓰기**
+- [x] **단계 1: 실패하는 시험 쓰기**
 
 ```python
 def test_number_normalization():
@@ -184,16 +184,18 @@ def test_absence_is_dropped_not_matched(): ...
 
 `...`인 시험은 주석의 입력과 단언을 그대로 코드로 쓴다.
 
-- [ ] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_attribution.py` → 모듈 없음.
-- [ ] **단계 3: 구현** — 위 인터페이스와 규칙대로 `attribution.py`.
-- [ ] **단계 4: 통과 확인** — 같은 명령 PASS, `uv run lint-imports` PASS.
-- [ ] **단계 5: 커밋** `feat(qa): 본 자료 안에서 글자 비교로 출처 후보를 고르는 모듈`
+- [x] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_attribution.py` → 모듈 없음.
+- [x] **단계 3: 구현** — 위 인터페이스와 규칙대로 `attribution.py`.
+- [x] **단계 4: 통과 확인** — 같은 명령 PASS, `uv run lint-imports` PASS.
+- [x] **단계 5: 커밋** `feat(qa): 본 자료 안에서 글자 비교로 출처 후보를 고르는 모듈`
 
 ### 작업 3: 장부 — 본 메일을 턴 너머로 잇기
 
 **Files:**
 - Modify: `src/mailmgr/features/qa/domain/ledger.py` (`dump`, `load`, `restrict`, 새 `seen_mails`)
-- Test: `tests/features/qa/test_ledger.py`
+- Modify: `src/mailmgr/features/qa/transcript.py`, `src/mailmgr/features/qa/schema.py` (본 메일 목록의 저장·복원과 메일 교체·삭제 반영)
+- Modify: `docs/design-docs/data-model-design.md`, `docs/design-docs/agent-qa-design.md` (질문 대화 저장)
+- Test: `tests/features/qa/test_ledger.py`, `tests/features/qa/test_transcript.py`
 
 **Interfaces:**
 - Produces:
@@ -203,7 +205,7 @@ def test_absence_is_dropped_not_matched(): ...
   - 상수 `MAX_SAVED_OBSERVED = 200`.
   - `seen_mails(limit: int) -> tuple[int, ...]` — 최근 본 것부터: 이번 턴 관찰(늦은 것 먼저) → 이번 턴에 등록한 근거의 메일(번호 큰 것 먼저) → 이어받은 본 메일(늦은 것 먼저) → 이어받은 근거의 메일(번호 큰 것 먼저). 숨긴 것 제외, 중복 제거, `limit`개.
 
-- [ ] **단계 1: 실패하는 시험 쓰기**
+- [x] **단계 1: 실패하는 시험 쓰기**
 
 ```python
 def test_observed_mails_survive_dump_and_load():
@@ -229,10 +231,10 @@ def test_seen_mails_order_and_limit():
     ...  # 이어받은 관찰 [1], 이번 턴 근거 메일 3, 이번 턴 관찰 [4, 2] → seen_mails(3) == (2, 4, 3)
 ```
 
-- [ ] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_ledger.py -k "observed or seen_mails"` → FAIL.
-- [ ] **단계 3: 구현** — 위 인터페이스대로.
-- [ ] **단계 4: 통과 확인** — `uv run pytest -n 0 tests/features/qa/test_ledger.py tests/features/qa/test_transcript.py tests/features/qa/test_chat_db.py` PASS.
-- [ ] **단계 5: 커밋** `feat(qa): 장부가 본 메일 목록을 다음 턴으로 넘김`
+- [x] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_ledger.py -k "observed or seen_mails"` → FAIL.
+- [x] **단계 3: 구현** — 위 인터페이스대로.
+- [x] **단계 4: 통과 확인** — `uv run pytest -n 0 tests/features/qa/test_ledger.py tests/features/qa/test_transcript.py tests/features/qa/test_chat_db.py` PASS.
+- [x] **단계 5: 커밋** `feat(qa): 장부가 본 메일 목록을 다음 턴으로 넘김`
 
 ### 작업 4: 그래프 — 규칙 4 되돌림을 짝짓기로 바꾸기
 
@@ -247,7 +249,7 @@ def test_seen_mails_order_and_limit():
   - `_evidence_correction(removed, missing, answer, not_found, unsourced=(), numbers=())` — `unsourced`가 있으면 `unsourced_paragraph`를 맨 앞에 두고, `removed`가 있을 때만 “근거 확인에서 아래 단위를 뺐습니다.” 단락을 넣는다. 나머지는 지금 그대로.
   - 실행 과정 단계 `{"tool":"attribute","sentences":…,"structure":…,"absence":…,"ledger":…,"mail":…,"unmatched":…,"seconds":…}`, 근거 확인 뒤 같은 dict에 `"verified":짝지은 단위 중 남은 수`.
 
-- [ ] **단계 1: 실패하는 시험 쓰기**(`test_attribution_graph.py`, `fakes.setup`·`tool`·`covered` 사용. 근거 글은 `FakeRead`/`FakeSearch`가 돌려주는 메일 본문에 필요한 글자를 넣어 만든다)
+- [x] **단계 1: 실패하는 시험 쓰기**(`test_attribution_graph.py`, `fakes.setup`·`tool`·`covered` 사용. 근거 글은 `FakeRead`/`FakeSearch`가 돌려주는 메일 본문에 필요한 글자를 넣어 만든다)
   - `test_unsourced_sentence_matched_and_kept_without_send_back`: 근거 [1]의 글에 "3,100만"이 있고 제출이 `"값은 3,100만 원입니다."`(번호 없음) → 근거 확인 요청 글에 그 문장과 `[1]`이 들어 있고, 통과 응답이면 `result.answer.removed_count == 0`, 메인 호출(`qa_main`) 2회, 사람 메시지에 "아래 문장 끝에 근거 번호가 없어"가 없다.
   - `test_unmatched_sentence_dropped_without_send_back_when_units_remain`: `"한 통입니다. [1]\n\n근거 없는 ZX-99 사실."` + 근거 확인 통과 + `covered()` → `removed_count == 1`, `outcome == "partial"`, 메인 호출 2회.
   - `test_all_unmatched_sends_back_once_with_unsourced_paragraph`: 첫 제출 `"ZX-99 납품입니다."` → 두 번째 메인 요청의 마지막 사람 메시지에 "아래 문장 끝에 근거 번호가 없어", "- ZX-99 납품입니다.", "[1]"이 있고 "근거 확인에서 아래 단위를 뺐습니다"는 없다. 둘째 제출 `"납품입니다. [1]"` 통과 → `removed_count == 0`.
@@ -255,27 +257,36 @@ def test_seen_mails_order_and_limit():
   - `test_previous_turn_observed_mail_line_becomes_evidence`: `ledger_state`에 `observed: [메일 id]`를 주고 그 메일 본문에 "B-02 일정은 T-02 기준으로 확정"이 있을 때 제출 `"B-02는 T-02 기준입니다."` → 답의 출처에 그 메일, 단계 `attribute`의 `mail == 1`, `verified == 1`.
   - `test_finalize_submission_is_attributed`: 메인 호출 한도로 마무리에서 낸 번호 없는 문장도 1층에 짝지어 남는다.
   - `test_unsourced_route_answer_skips_attribution`: 근거 없는 답(질문 분류 `general`)에는 `attribute` 단계가 없다.
-- [ ] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_attribution_graph.py` → FAIL.
-- [ ] **단계 3: 구현**
+- [x] **단계 2: 실패 확인** — `uv run pytest -n 0 tests/features/qa/test_attribution_graph.py` → FAIL.
+- [x] **단계 3: 구현**
   - `response`: 근거 없는 답이 아니고 `draft.unsourced` 또는 `draft.dropped_lines`가 있으면(마무리·다시 낸 제출 포함) `attribute(draft, ledger, mail_sources)` → `draft = parse_draft(annotate(답 글, draft, r.cite, r.drop), known=ledger.numbers)` → 단계 기록. 규칙 4의 `draft_event(..., "unsourced", ...)`와 되돌림, `state["rejected"]`를 지운다. 짝지은 단위 첨자(새 `draft.units` 중 글이 `cite`에 쓴 문장과 같은 것)를 상태 `attributed`에, 단계 dict 위치를 `attribute_step`에 둔다.
   - `mail_sources`: `ledger.seen_mails(MAX_SEEN_MAILS)`의 메일마다 `deps.read.mail_text` 본문(`part="mail_body"`, 머리글 `row_header(row)`)과 `has_text`인 첨부의 `deps.read.file_text`(`owner_kind="attachment"`, `part="attachment_text"`, 머리글에 `file_header(name, None)` 더함). 메일당 `MAX_MAIL_CHARS`까지 자른다. 읽지 못하면 건너뛴다.
   - `check_evidence`: 되돌림 조건의 `unsupported`를 `unsupported or draft.unsourced`로 넓힌다(뺀 뒤 답이 비었거나 답 점검에서 빠진 항목, 턴에 한 번, 건너뜀 규칙 그대로). 메시지는 `_evidence_correction(unsupported, missing, answer, not_found, unsourced=draft.unsourced, numbers=sorted(ledger.numbers))`. `draft` 사건 `outcome:"verify"`에 `unsourced_count`를 더한다. 근거 확인 뒤 `attribute_step` 단계에 `verified`를 넣는다.
   - 기존 시험: 규칙 4 되돌림을 단언하던 시험은 새 동작(짝짓기 또는 근거 확인 되돌림의 번호 없는 문장 단락)을 단언하도록 고친다. 메인 호출 수·가짜 응답 순서만 바뀌는 시험은 묻지 않고 고치고 보고한다. 단언을 지우거나 약하게 하려면 조정자에게 먼저 묻는다.
-- [ ] **단계 4: 통과 확인** — `uv run pytest -n 0 tests/features/qa/test_attribution_graph.py` PASS, `uv run pytest` 전체 PASS.
-- [ ] **단계 5: 커밋** `feat(qa): 번호 없는 문장을 되돌리지 않고 출처를 짝지어 근거 확인에 넘김` (고친 기존 시험과 이유를 본문에)
+- [x] **단계 4: 통과 확인** — `uv run pytest -n 0 tests/features/qa/test_attribution_graph.py` PASS, `uv run pytest` 전체 PASS.
+- [x] **단계 5: 커밋** `feat(qa): 번호 없는 문장을 되돌리지 않고 출처를 짝지어 근거 확인에 넘김` (고친 기존 시험과 이유를 본문에)
 
 ### 작업 5: 문서 동기화와 전체 검증
 
 **Files:**
 - Modify: `docs/design-docs/agent-qa-design.md`(규칙 4 문단, 실행 흐름 그림, 사실 단위의 "단위가 아닌 것"에 구조 줄·굵은 제목 줄, 근거 장부 절에 `observed`, 근거 확인 되돌림 조건), `docs/ARCHITECTURE.md`, `overview/`(해당 설명), 이 계획의 상태
-- [ ] **단계 1:** 규칙 4 문단을 "번호 없는 문장은 되돌리지 않고 [출처 사후 짝짓기]로 근거를 붙여 근거 확인에 넘긴다. 못 붙인 문장은 빼고 받으며, 그 때문에 답이 비거나 빠진 항목이 생기면 근거 확인 되돌림에 함께 알린다"로 바꾸고 근거(측정 기록) 문장은 남긴다. 새 절 첫 문단의 "구현되면" 문장을 "이 절이 규칙 4의 되돌림을 대신한다"로 바꾼다.
-- [ ] **단계 2:** 실행 흐름 그림, 사실 단위, 근거 장부, 근거 확인 되돌림 조건을 코드에 맞춘다. 그다음 `docs/ARCHITECTURE.md` → `overview/` 순서로 같은 사실을 맞춘다.
-- [ ] **단계 3:** 확인 명령이 모두 0으로 끝난다: `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`.
-- [ ] **단계 4:** 이 계획 `status: completed`(측정 전이면 `in_progress`)와 단계 표시, `docs/exec-plans/index.md` 줄을 고친다.
-- [ ] **단계 5: 커밋** `docs: 출처 사후 짝짓기 문서·개요서 동기화`
+- [x] **단계 1:** 규칙 4 문단을 "번호 없는 문장은 되돌리지 않고 [출처 사후 짝짓기]로 근거를 붙여 근거 확인에 넘긴다. 못 붙인 문장은 빼고 받으며, 그 때문에 답이 비거나 빠진 항목이 생기면 근거 확인 되돌림에 함께 알린다"로 바꾸고 근거(측정 기록) 문장은 남긴다. 새 절 첫 문단의 "구현되면" 문장을 "이 절이 규칙 4의 되돌림을 대신한다"로 바꾼다.
+- [x] **단계 2:** 실행 흐름 그림, 사실 단위, 근거 장부, 근거 확인 되돌림 조건을 코드에 맞춘다. 그다음 `docs/ARCHITECTURE.md` → `overview/` 순서로 같은 사실을 맞춘다.
+- [x] **단계 3:** 확인 명령이 모두 0으로 끝난다: `uv run pytest`, `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy`, `cd web && npm run lint && npm run typecheck && npm run build`.
+- [x] **단계 4:** 이 계획 `status: completed`(측정 전이면 `in_progress`)와 단계 표시, `docs/exec-plans/index.md` 줄을 고친다.
+- [x] **단계 5: 커밋** `docs: 출처 사후 짝짓기 문서·개요서 동기화`
 
 ### 작업 6: 측정(조정자)
 
 - v1.2.0 사본(`mailmgr-eval/qa-review-dev`와 같은 설정, 새 데이터 사본)에서 개발 세트 3회, 외부 nvidia. 기준은 `review-base.r*.jsonl`(master `f3d81c8`).
 - `qa track --base … --new …`와 턴 집계(시간 중앙값·p90, 메인 호출, `attribute` 단계 합계: 1층·2층·못 짝지음·통과율, 메인이 직접 단 번호 비율, `partial` 턴 수).
 - 채택: 판정 정확 합 −1 이내, 번호 일치(3회 평균) −2%p 이내, 메인 호출 턴당 0.4 이상 감소, 턴 시간 중앙값 감소. 못 미치면 병합하지 않고 사용자에게 보고한다.
+
+### 작업 7: 1차 측정 뒤 보완
+
+1차 결과와 수용 규칙은 [질문 탭 설계의 1차 측정과 보완](../design-docs/agent-qa-design.md#1차-측정과-보완-2026-12-05)에 기록한다.
+
+- [x] 1차 측정과 연도·조회 결과·여러 근거·구조 줄의 보완 규칙을 설계에 반영한다.
+- [x] 각 보완 규칙의 실패 시험을 먼저 실행하고 구현한다. 같은 층에서 근거를 합치며 필수 토큰 전체가 포함될 때만 후보를 붙인다.
+- [x] 아키텍처와 개요서를 갱신하고 작업 5의 시험·검사·빌드 명령을 다시 돌린다.
+- [x] 조정자가 개발 세트 3회 측정을 다시 실행한다. 결과는 [보완 뒤 측정과 채택](../design-docs/agent-qa-design.md#보완-뒤-측정과-채택-2026-12-05-사용자-결정-병합): 기대 정답 60.33 → 61.00, 번호 일치 88.5% → 90.3%, 메인 호출 4.08 → 3.26, 턴 시간 중앙값 39.2 → 26.1초. 사용자 결정으로 병합.

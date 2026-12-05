@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from itertools import chain, islice
 from threading import Lock
 from typing import Any, Literal
 
 from mailmgr.core.markdown.excerpt import matched_excerpt, table_header
+
+MAX_SAVED_OBSERVED = 200
+
+
+def valid_passage_line(text: str) -> bool:
+    """이미 원문에서 가져온 한 줄의 인용 규칙을 등록 없이 확인한다."""
+    return matched_excerpt(text, text) is not None
 
 
 @dataclass(frozen=True)
@@ -58,6 +66,8 @@ class Ledger:
         self._images: dict[int, Image] = {}
         self._observed_mails: set[int] = set()
         self._observations: list[int] = []
+        self._inherited_observed: tuple[int, ...] = ()
+        self._hidden_observed: set[int] = set()
         self._start_number = 1
         self._inherited: frozenset[int] = frozenset()
         self._inherited_images: frozenset[int] = frozenset()
@@ -103,7 +113,7 @@ class Ledger:
             for number, image in sorted(child._images.items())
         }
         self.searched.extend(child.searched)
-        self.observe_mails(child._observed_mails)
+        self.observe_mails(child._observations)
         return LedgerMap(evidence, images)
 
     @property
@@ -119,11 +129,13 @@ class Ledger:
         return max(self._start_number, next(reversed(self._evidence), 0) + 1)
 
     def dump(self) -> dict[str, Any]:
+        recent = dict.fromkeys(chain(reversed(self._observations), self._previous_observations()))
         return {
             "evidence": [
                 {**asdict(e), "turn_id": e.turn_id or self.turn_id} for e in self._evidence.values()
             ],
             "images": [{**asdict(i), "turn_id": i.turn_id or self.turn_id} for i in self._images.values()],
+            "observed": list(reversed(tuple(islice(recent, MAX_SAVED_OBSERVED)))),
         }
 
     @classmethod
@@ -144,6 +156,7 @@ class Ledger:
             ledger._images[image.number] = image
         ledger._inherited = frozenset(ledger._evidence)
         ledger._inherited_images = frozenset(ledger._images)
+        ledger._inherited_observed = tuple(data.get("observed", ()))
         return ledger
 
     def evidence_mails(self, numbers: Iterable[int]) -> set[int]:
@@ -167,6 +180,7 @@ class Ledger:
         self._hidden_images = {
             number for number in self._inherited_images if self._images[number].mail_id not in allowed
         }
+        self._hidden_observed = set(self._inherited_observed) - allowed
 
     def mark(self) -> tuple[int, int, int]:
         return len(self._observations), self.next_number, self.next_image
@@ -183,7 +197,9 @@ class Ledger:
     def mail_ids(self) -> frozenset[int]:
         """All registered sources, including drafts that will never be accepted."""
         return frozenset(self.evidence_mails(self.numbers)).union(
-            self._observed_mails, (i.mail_id for n, i in self._images.items() if n not in self._hidden_images)
+            self._observed_mails,
+            self._previous_observations(),
+            (i.mail_id for n, i in self._images.items() if n not in self._hidden_images),
         )
 
     @property
@@ -198,6 +214,35 @@ class Ledger:
         ids = tuple(mail_ids)
         self._observed_mails.update(ids)
         self._observations.extend(ids)
+
+    def _previous_observations(self) -> Iterable[int]:
+        return (mid for mid in reversed(self._inherited_observed) if mid not in self._hidden_observed)
+
+    def seen_mails(self, limit: int) -> tuple[int, ...]:
+        """이번 턴과 앞 턴에 본 메일을 최근 순서로 돌려준다."""
+        if limit <= 0:
+            return ()
+
+        def evidence_mails(inherited: bool) -> Iterable[int]:
+            for number, entry in reversed(self._evidence.items()):
+                if number in self._hidden or (number in self._inherited) != inherited:
+                    continue
+                if entry.mail_id is not None:
+                    yield entry.mail_id
+                yield from entry.mail_ids
+
+        mails = chain(
+            reversed(self._observations),
+            evidence_mails(False),
+            self._previous_observations(),
+            evidence_mails(True),
+        )
+        seen: dict[int, None] = {}
+        for mail_id in mails:
+            seen[mail_id] = None
+            if len(seen) == limit:
+                break
+        return tuple(seen)
 
     def get(self, number: int) -> Evidence:
         if number in self._hidden:

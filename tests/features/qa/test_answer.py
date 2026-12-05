@@ -1,7 +1,108 @@
 import pytest
 
-from mailmgr.features.qa.domain.answer import compose, parse_draft
+from mailmgr.features.qa.domain.answer import annotate, compose, kept_markdown, neighbor_units, parse_draft
 from mailmgr.features.qa.domain.ledger import Ledger
+
+MD = (
+    "납품은 5월입니다. [1]\n\n값은 3,100만 원입니다.\n\n- 항목 A [1]\n- 항목 B\n\n"
+    "| 팀 | 값 |\n|---|---|\n| 충전 | 3,100만 |"
+)
+
+
+def test_unsourced_spans_and_annotate_round_trip() -> None:
+    draft = parse_draft(MD, known=[1, 2, 3])
+    assert draft.unsourced == ("값은 3,100만 원입니다.", "항목 B", "충전 | 3,100만")
+    assert tuple(MD[start:end] for start, end in draft.spans) == draft.unsourced
+    parsed = parse_draft(annotate(MD, draft, {0: (2,), 1: (1,), 2: (3,)}, drop=()), known=[1, 2, 3])
+    assert parsed.unsourced == ()
+    assert [unit.evidence for unit in parsed.units] == [(1,), (2,), (1,), (1,), (3,)]
+
+
+def test_annotate_drop_removes_whole_list_line() -> None:
+    draft = parse_draft(MD, known=[1, 2, 3])
+    out = annotate(MD, draft, {}, drop={1})
+    assert "- 항목 B" not in out and "- \n" not in out and not out.rstrip().endswith("-")
+    assert parse_draft(out, known=[1, 2, 3]).unsourced == ("값은 3,100만 원입니다.", "충전 | 3,100만")
+
+
+def test_structure_lines_are_not_unsourced() -> None:
+    md = '**부탁 내용**\n- 자료 보내기 [1]\n\n---\n\nnot_found: ["명단"]\n\n**'
+    draft = parse_draft(md, known=[1])
+    assert draft.unsourced == () and draft.dropped_lines == 4
+    assert kept_markdown(draft, [0]).startswith("**부탁 내용**")
+    assert kept_markdown(draft, []) == ""
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '앞 글 <parameter name="기한">',
+        "글 </parameter> 끝",
+        "<tool_call>도구",
+        "글 </tool_call>",
+        "<|tool_call>도구",
+        "**list_unreplied(2일 이내 미회신 문의) 조회 결과**",
+        "  `count_mails` 조회 결과 19건",
+    ],
+)
+def test_tool_call_remnants_are_not_unsourced(line: str) -> None:
+    draft = parse_draft(f"확인된 사실 [1]\n{line}\n확인한 다음 사실 [1]", known=[1])
+    assert draft.unsourced == () and draft.dropped_lines == 1
+    assert len(draft.units) == 2 and line.strip() not in kept_markdown(draft, [0, 1])
+
+
+@pytest.mark.parametrize("following", ["- 자료 보냄 [1]", "| 항목 |\n| --- |\n| 자료 보냄 [1] |"])
+def test_short_title_is_kept_only_with_list_or_table(following: str) -> None:
+    draft = parse_draft(f"확인했습니다. [1]\n세부 (내용)\n\n{following}", known=[1])
+    assert draft.unsourced == () and draft.dropped_lines == 1
+    assert "세부 (내용)" in kept_markdown(draft, [1])
+    assert "세부 (내용)" not in kept_markdown(draft, [0])
+
+
+def test_short_fact_before_list_is_not_a_title() -> None:
+    claim = "샘(누수)은 발생하지 않았습니다."
+    draft = parse_draft(f"{claim}\n- 자료 보냄 [1]", known=[1])
+    assert draft.unsourced == (claim,) and draft.dropped_lines == 0
+
+
+def test_neighbor_units_stop_at_blank_line() -> None:
+    draft = parse_draft("가는 다. [1]\n나는 라.\n\n마는 바.", known=[1])
+    assert neighbor_units(draft, 0) == (0,)
+    assert neighbor_units(draft, 1) == ()
+
+
+@pytest.mark.parametrize("separator", ["## 제목", "**제목**", "---"])
+def test_neighbor_units_do_not_cross_section_lines(separator: str) -> None:
+    draft = parse_draft(f"- 앞 사실 [1]\n{separator}\n- 뒷 사실", known=[1])
+    assert draft.unsourced == ("뒷 사실",)
+    assert neighbor_units(draft, 0) == ()
+
+
+def test_neighbor_units_stay_in_same_list_or_paragraph() -> None:
+    draft = parse_draft("앞 문단 [1]\n- 목록 하나\n- 목록 둘 [2]\n뒷 문단", known=[1, 2])
+    assert draft.unsourced == ("목록 하나", "뒷 문단")
+    assert neighbor_units(draft, 0) == (1,)
+    assert neighbor_units(draft, 1) == ()
+
+
+def test_spans_preserve_crlf_offsets_and_drop_numbered_item() -> None:
+    md = "요약 [1]\r\n\r\n1. 지울 내용\r\n2. 남길 내용\r\n   계속되는 내용"
+    draft = parse_draft(md, known=[1])
+    assert md[slice(*draft.spans[1])] == "남길 내용\r\n   계속되는 내용"
+    assert annotate(md, draft, {1: (1,)}, drop={0}) == (
+        "요약 [1]\r\n\r\n2. 남길 내용\r\n   계속되는 내용 [1]"
+    )
+
+
+def test_annotate_with_unknown_marker_before_punctuation() -> None:
+    md = "사실입니다 [99]."
+    draft = parse_draft(md, known=[1])
+    annotated = annotate(md, draft, {0: (1,)}, drop=())
+    assert annotated == "사실입니다 [99]. [1]"
+    parsed = parse_draft(annotated, known=[1])
+    assert parsed.unsourced == () and parsed.units[0].evidence == (1,)
+    assert parsed.units[0].text == draft.unsourced[0]
+    assert parsed.units[0].suffix == "."
 
 
 def test_paragraph_units_split_at_markers() -> None:
@@ -143,8 +244,8 @@ def test_lead_in_without_following_list_stays_unsourced() -> None:
     assert draft.unsourced == ("출처 없는 주장입니다.",)
     draft = parse_draft("출처 없는 주장입니다.\n이어지는 줄입니다.\n\n- 확정 [1]", known={1})
     assert draft.unsourced == ("출처 없는 주장입니다.\n이어지는 줄입니다.",)
-    draft = parse_draft("출처 없는 주장\n\n- 확정 [1]", known={1})
-    assert draft.unsourced == ("출처 없는 주장",)
+    draft = parse_draft("출처 없는 주장 42\n\n- 확정 [1]", known={1})
+    assert draft.unsourced == ("출처 없는 주장 42",)
 
 
 def test_code_block_follows_previous_unit() -> None:

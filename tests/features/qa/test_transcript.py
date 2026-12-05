@@ -2,10 +2,14 @@ from dataclasses import replace
 from datetime import datetime
 from threading import Event
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from mailmgr.core.store import Store
 from mailmgr.features.qa import store
+from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.ports import SearchOutcome
+from mailmgr.features.qa.schema import CHAT_MIGRATIONS
+from mailmgr.features.qa.transcript import Transcript
 
 from .conftest import add_mail
 from .fakes import BODY, SIGNATURES, setup, signed, tool
@@ -81,6 +85,57 @@ def test_transcript_survives_runner_restart(qa_store):
         restarted.close()
 
 
+def test_saved_observed_mails_restore_in_turn_order(chat_db):
+    conn = chat_db.writer
+    transcript = Transcript()
+    cid, tid = store.create_turn(conn, "첫 질문")
+    first = Ledger()
+    first.observe_mails([5, 7])
+    transcript.append(conn, cid, tid, [HumanMessage("첫 질문")], [[]], ledger_state=first.dump())
+    reopened = Ledger.load(Transcript().dialogue(conn, cid).ledger_state)
+    assert reopened.seen_mails(50) == (7, 5)
+    _, next_turn = store.create_turn(conn, "다음 질문", conversation_id=cid)
+    reopened.observe_mails([9, 5])
+    transcript.append(conn, cid, next_turn, [], [], ledger_state=reopened.dump())
+    assert Ledger.load(transcript.dialogue(conn, cid).ledger_state).seen_mails(50) == (5, 9, 7)
+    transcript.drop_turn(conn, next_turn)
+    assert Ledger.load(transcript.dialogue(conn, cid).ledger_state).seen_mails(50) == (7, 5)
+
+
+def test_qa_migration_keeps_old_transcript_without_observed_mails(tmp_path):
+    database = Store(tmp_path)
+    try:
+        database.migrate([migration for migration in CHAT_MIGRATIONS if migration.version <= 5])
+        conn = database.writer
+        cid, _ = store.create_turn(conn, "옛 질문")
+        assert database.migrate(CHAT_MIGRATIONS) == [("qa", 6)]
+        dialogue = Transcript().dialogue(conn, cid)
+        assert dialogue.ledger_state["observed"] == []
+        assert Ledger.load(dialogue.ledger_state).seen_mails(50) == ()
+    finally:
+        database.close()
+
+
+def test_replacement_updates_saved_observed_mails(chat_db):
+    conn = chat_db.writer
+    cid, tid = store.create_turn(conn, "질문")
+    transcript = Transcript()
+    transcript.append(conn, cid, tid, [], [], ledger_state={"observed": [7, 8, 5]})
+    store.replace_mail(conn, 5, 7)
+    assert Ledger.load(transcript.dialogue(conn, cid).ledger_state).seen_mails(50) == (7, 8)
+    assert [row[0] for row in conn.execute("SELECT mail_id FROM qa_turn_mail ORDER BY mail_id")] == [7, 8]
+
+
+def test_turn_deletion_cascades_to_saved_observed_mails(chat_db):
+    conn = chat_db.writer
+    cid, tid = store.create_turn(conn, "질문")
+    transcript = Transcript()
+    transcript.append(conn, cid, tid, [], [], ledger_state={"observed": [7, 8]})
+    conn.execute("DELETE FROM qa_turn WHERE id=?", (tid,))
+    assert conn.execute("SELECT COUNT(*) FROM qa_observed_mail").fetchone()[0] == 0
+    assert Ledger.load(transcript.dialogue(conn, cid).ledger_state).seen_mails(50) == ()
+
+
 def test_stopped_turn_dangling_tool_call_gets_placeholder(qa_store):
     entered, release = Event(), Event()
 
@@ -143,7 +198,7 @@ def test_excluded_mail_content_not_sent(qa_store, chat_db):
     runner, cid, _ = first(qa_store, first_deps(draft=f"{BODY} [2]"))
     try:
         rejected = tool("submit_answer", answer="이전 자료 [2]", not_found=[])
-        deps = setup(rejected, rejected, outcomes=[SearchOutcome((), False)])
+        deps = setup(rejected, rejected, rejected, outcomes=[SearchOutcome((), False)])
         deps.read.mails.clear()
         deps, turn = following(runner, cid, deps)
         sent = "\n".join(str(m.content) + repr(getattr(m, "tool_calls", [])) for m in main_messages(deps, 0))

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -49,12 +50,14 @@ from mailmgr.features.qa.domain.answer import (
     Answer,
     Draft,
     Unit,
+    annotate,
     answer_units,
     compose,
     compose_unsourced,
     kept_markdown,
     parse_draft,
 )
+from mailmgr.features.qa.domain.attribution import MAX_MAIL_CHARS, MAX_SEEN_MAILS, MailSource, attribute
 from mailmgr.features.qa.domain.commands import NO_TARGET, parse_command, unknown_command_text
 from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -102,6 +105,7 @@ from mailmgr.features.qa.transcript import (
     prompt_date,
 )
 from mailmgr.features.qa.verify import VerificationKey, verification_key, verify
+from mailmgr.features.qa.versions import file_header
 
 EVIDENCE_TOOLS = frozenset(
     spec.name for spec in MAIN_TOOLS if spec.name not in {"plan", "calculate", "submit_answer"}
@@ -148,7 +152,8 @@ class _State(TypedDict):
     draft: Draft | None
     draft_text: str
     not_found: tuple[str, ...]
-    rejected: bool
+    attributed: tuple[int, ...]
+    attribute_step: int | None
     # 이번 턴에 답 점검을 했는지. 되돌림은 한 턴에 한 번이다.
     checked: bool
     # 이번 질문에서 하위 질문 목록 확인(규칙 12)을 했는지. 한 번이다.
@@ -399,7 +404,7 @@ class ObservedLlm:
         return result
 
 
-def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
+def unsourced_paragraph(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
     """되돌려 보낼 때 번호가 없는 문장과 쓸 수 있는 번호를 알려 준다.
 
     작은 모델은 "출처 없는 단위가 있다"는 일반 안내만으로는 고치지 못한다.
@@ -410,9 +415,7 @@ def correction(unsourced: Sequence[str], numbers: Sequence[int]) -> str:
         "아래 문장 끝에 근거 번호가 없어 답변에 넣을 수 없습니다.\n"
         f"{quoted}\n"
         f"지금까지 받은 근거 번호: {available}\n"
-        "그 문장을 뒷받침하는 근거 번호를 문장 끝에 붙이세요(예: 납품일은 11월 20일입니다 [1]). "
-        "뒷받침하는 근거가 없는 문장은 빼고 not_found에 짧은 이름만 넣으세요. "
-        "submit_answer로 다시 제출하세요."
+        "그 문장을 뒷받침하는 근거 번호를 문장 끝에 붙이세요(예: 납품일은 11월 20일입니다 [1])."
     )
 
 
@@ -429,12 +432,19 @@ def _real_not_found(values: Sequence[str]) -> tuple[str, ...]:
 
 
 def _evidence_correction(
-    removed: Sequence[Unit], missing: Sequence[str], answer: str, not_found: Sequence[str]
+    removed: Sequence[Unit],
+    missing: Sequence[str],
+    answer: str,
+    not_found: Sequence[str],
+    unsourced: Sequence[str] = (),
+    numbers: Sequence[int] = (),
 ) -> str:
-    lines = ["근거 확인에서 아래 단위를 뺐습니다."]
-    for unit in removed:
-        numbers = ", ".join(f"[{n}]" for n in unit.evidence)
-        lines.append(f"- {unit.text[:PART_CHARS]} ({numbers}): {VERIFY_REASON}")
+    lines = [unsourced_paragraph(unsourced, numbers)] if unsourced else []
+    if removed:
+        lines.append("근거 확인에서 아래 단위를 뺐습니다.")
+        for unit in removed:
+            cited = ", ".join(f"[{n}]" for n in unit.evidence)
+            lines.append(f"- {unit.text[:PART_CHARS]} ({cited}): {VERIFY_REASON}")
     if missing:
         lines.append("질문에서 빠진 항목:")
         lines.extend(f"- {part[:PART_CHARS]}" for part in missing[:MAX_LISTED])
@@ -595,6 +605,53 @@ def build_graph(
 
     def can_send_back(final: bool) -> bool:
         return not final and not budget.exhausted and budget.time_left() >= COVERAGE_MIN_S
+
+    def mail_sources() -> list[MailSource]:
+        sources = []
+        for mail_id in ledger.seen_mails(MAX_SEEN_MAILS):
+            guard()
+            try:
+                mail = deps.read.mail_text(mail_id)
+            except (InterruptedError, TimeoutError):
+                raise
+            except Exception as error:
+                trace(dict(kind="attribute_read", part="mail_body", error=type(error).__name__))
+                continue
+            if mail is None:
+                continue
+            header = row_header(mail.row)
+            body = mail.body[:MAX_MAIL_CHARS]
+            if body:
+                sources.append(MailSource(mail_id, body, header))
+            room = MAX_MAIL_CHARS - len(body)
+            for file in mail.files:
+                if room == 0:
+                    break
+                if file.kind != "attachment" or not file.has_text:
+                    continue
+                guard()
+                try:
+                    text = deps.read.file_text(mail_id, file.blob_hash)
+                except (InterruptedError, TimeoutError):
+                    raise
+                except Exception as error:
+                    trace(dict(kind="attribute_read", part="attachment_text", error=type(error).__name__))
+                    continue
+                if text:
+                    text = text[:room]
+                    room -= len(text)
+                    sources.append(
+                        MailSource(
+                            mail_id,
+                            text,
+                            {**header, **file_header(file.name, None)},
+                            owner_kind="attachment",
+                            part="attachment_text",
+                            attachment_id=file.attachment_id,
+                            blob_hash=file.blob_hash,
+                        )
+                    )
+        return sources
 
     # 질문 분류(2026-12-02): 준비 때 작업 스레드에서 메인과 동시에 시작하고 필요할 때 결과를 기다린다.
     asked_before = previous_question(transcript or (), history)
@@ -1095,23 +1152,13 @@ def build_graph(
                         draft = parse_draft("", known=ledger.numbers)
                 if unsourced is None and (
                     not draft.units
-                    and draft.unsourced
+                    and (draft.unsourced or draft.dropped_lines)
                     and not final
                     and retry_from is None
                     and (kind := accept_kind()).unsourced_ok
                 ):
                     # 메일 자료가 필요 없는 질문의 근거 없는 답: 규칙 4·11·12·5와 근거 확인을 하지 않는다.
                     unsourced = kind
-                elif (
-                    unsourced is None
-                    and draft.unsourced
-                    and not state["rejected"]
-                    and not final
-                    and retry_from is None
-                ):
-                    draft_event(submission.args["answer"], "unsourced", unsourced_count=len(draft.unsourced))
-                    feedback(correction(draft.unsourced, sorted(ledger.numbers)))
-                    return {"messages": raw, "pending": (), "rejected": True}
                 accepted = draft
             except (ValueError, TypeError):
                 pass
@@ -1134,6 +1181,36 @@ def build_graph(
         if accepted is not None and submission is not None:
             args = submission.args
             not_found = _real_not_found(args["not_found"])
+            attributed: list[int] = []
+            attribute_step = None
+            if accepted.unsourced or accepted.dropped_lines:
+                started = budget.elapsed
+                attribution = attribute(accepted, ledger, mail_sources)
+                guard()
+                annotated = annotate(args["answer"], accepted, attribution.cite, attribution.drop)
+                sentences, structure = len(accepted.unsourced), accepted.dropped_lines
+                candidates = {(accepted.unsourced[i], numbers) for i, numbers in attribution.cite.items()}
+                original = Counter((unit.text, unit.evidence) for unit in accepted.units)
+                accepted = parse_draft(annotated, known=ledger.numbers)
+                for index, unit in enumerate(accepted.units):
+                    key = (unit.text, unit.evidence)
+                    if original[key]:
+                        original[key] -= 1
+                    elif key in candidates:
+                        attributed.append(index)
+                attribute_step = len(executor.steps)
+                executor.steps.append(
+                    dict(
+                        tool="attribute",
+                        sentences=sentences,
+                        structure=structure,
+                        absence=attribution.absence,
+                        ledger=attribution.ledger,
+                        mail=attribution.mail,
+                        unmatched=attribution.unmatched,
+                        seconds=round(budget.elapsed - started, 3),
+                    )
+                )
             forced_search_attempted = state["forced_search_attempted"]
             if (
                 retry_from is None
@@ -1210,6 +1287,8 @@ def build_graph(
                 "checked": True,
                 "plan_checked": plan_checked,
                 "forced_search_attempted": forced_search_attempted,
+                "attributed": tuple(attributed),
+                "attribute_step": attribute_step,
             }
         if final:
             draft_event(result.text, "final")
@@ -1220,6 +1299,8 @@ def build_graph(
                 "pending": (),
                 "messages": raw,
                 "draft": parse_draft("", known=ledger.numbers),
+                "attributed": (),
+                "attribute_step": None,
             }
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
@@ -1344,6 +1425,8 @@ def build_graph(
         guard()
         current = _Verified(draft, kept, state["not_found"], ledger.numbers)
         kept_indices = set(kept)
+        if (step := state.get("attribute_step")) is not None:
+            executor.steps[step]["verified"] = len(kept_indices.intersection(state["attributed"]))
         unsupported = [u for i, u in enumerate(draft.units) if i not in kept_indices]
         removed = [dict(text=u.text, reason="unsupported") for u in unsupported]
         removed.extend(dict(text=t, reason="unsourced") for t in draft.unsourced)
@@ -1352,13 +1435,14 @@ def build_graph(
         missing: list[str] = []
         answer = ""
         sent_back = False
-        if unsupported and first is None and can_send_back(state["final"]):
+        needs_evidence = bool(unsupported or draft.unsourced)
+        if needs_evidence and first is None and can_send_back(state["final"]):
             if kept:
                 answer = kept_markdown(draft, kept)
                 missing = check_coverage(answer, current.not_found, after_verify=True)
                 guard()
             sent_back = not kept or bool(missing)
-        if unsupported or first is not None:
+        if needs_evidence or first is not None:
             executor.steps.append(
                 dict(tool="check_evidence", removed=len(unsupported), sent_back=sent_back, seconds=seconds)
             )
@@ -1370,9 +1454,12 @@ def build_graph(
                     text=state["draft_text"],
                     outcome="verify",
                     removed_count=len(unsupported),
+                    unsourced_count=len(draft.unsourced),
                 )
             )
-            correction = _evidence_correction(unsupported, missing, answer, current.not_found)
+            correction = _evidence_correction(
+                unsupported, missing, answer, current.not_found, draft.unsourced, sorted(ledger.numbers)
+            )
             messages = list(state["messages"])
             if submit_id := state["submit_id"]:
                 append(
@@ -1579,7 +1666,8 @@ def run(
         draft=None,
         draft_text="",
         not_found=(),
-        rejected=False,
+        attributed=(),
+        attribute_step=None,
         checked=False,
         plan_checked=False,
         forced_search_attempted=False,

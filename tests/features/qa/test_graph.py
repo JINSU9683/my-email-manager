@@ -12,7 +12,7 @@ from mailmgr.features.qa import tools
 from mailmgr.features.qa.compact import trim_messages
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.graph import run
+from mailmgr.features.qa.graph import FORCED_SEARCH_NOTICE, run
 from mailmgr.features.qa.ports import Identity, MailText, SearchOutcome
 from mailmgr.features.qa.skills import SKILL_BANNER, Skill
 from mailmgr.features.qa.transcript import SKILL_KEY
@@ -221,21 +221,23 @@ def test_unknown_or_disabled_command_answers_without_model(name):
 
 def test_auto_skill_invocation_keeps_evidence_rules():
     digest = Skill("period_digest", "기간 정리", "기간 내 메일을 조사한다.")
+    unmatched = tool("submit_answer", answer="이번 주에는 납품했습니다.", not_found=[])
     deps = replace(
         setup(
             tool("read_skill", name=digest.name),
-            tool("submit_answer", answer="이번 주에는 납품했습니다.", not_found=[]),
-            tool("submit_answer", answer="", not_found=["납품"]),
-            {"quotes": []},
+            unmatched,
+            {"quotes": [{"source": 1, "quote": BODY}]},
+            unmatched,
             tool("submit_answer", answer="", not_found=["납품"]),
         ),
         skills=(digest,),
     )
     result = run("/period_digest 이번 주", deps=deps)
-    calls = without_route(deps.llm.calls)
+    calls = [call for call in deps.llm.calls if call[0] == "qa_main"]
     assert any(digest.body in m.text for m in calls[0][1])
     assert "이미 읽은 스킬입니다" in calls[1][1][-1].text
-    assert "아래 문장 끝에 근거 번호가 없어" in calls[2][1][-1].text
+    assert calls[2][1][-1].text.startswith(FORCED_SEARCH_NOTICE)
+    assert "아래 문장 끝에 근거 번호가 없어" in calls[3][1][-1].text
     assert result.answer.outcome == "unknown"
 
 
@@ -319,10 +321,9 @@ def test_text_call_accepts_only_one_valid_known_call():
     assert text_call('semantic_search{query:<|"|>x<|"|>', names) is None
 
 
-def test_unsourced_units_rejected_once_then_dropped():
+def test_unsourced_units_dropped_after_verify_when_answer_is_complete():
     deps = setup(
         tool("list_mails"),
-        tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         tool("submit_answer", answer="한 통입니다. [1]\n\n근거 없는 사실.", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
@@ -331,18 +332,20 @@ def test_unsourced_units_rejected_once_then_dropped():
     assert result.answer.outcome == "partial" and result.answer.removed_count == 1
     assert "한 통입니다" in result.answer.answer_md
     assert "근거 없는 사실" not in result.answer.answer_md
+    assert result.main_calls == 2
+    assert any(step["tool"] == "check_evidence" and not step["sent_back"] for step in result.process["steps"])
 
 
-def test_correction_names_unsourced_sentence_and_available_numbers():
+def test_evidence_correction_names_unsourced_sentence_and_available_numbers():
     deps = setup(
         tool("list_mails"),
-        tool("submit_answer", answer="1통입니다.", not_found=[]),
+        tool("submit_answer", answer="ZX-99가 한 통입니다.", not_found=[]),
         tool("submit_answer", answer="1통입니다. [1]", not_found=[]),
         {"units": [{"n": 1, "supported": True}]},
     )
     result = run("몇 통?", deps=deps)
-    sent = str(without_route(deps.llm.calls)[2][1][-1].content)
-    assert "- 1통입니다." in sent and "[1]" in sent and "submit_answer" in sent
+    sent = [messages[-1].text for stage, messages, *_ in deps.llm.calls if stage == "qa_main"][2]
+    assert "- ZX-99가 한 통입니다." in sent and "[1]" in sent and "submit_answer" in sent
     assert result.answer.removed_count == 0
 
 
