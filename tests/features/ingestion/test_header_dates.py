@@ -130,7 +130,7 @@ def test_sender_line_date_preserves_recovered_lost_sent() -> None:
         "????(Sent): 2027?? 11?? 9?? ???? 9:12"
     )
     assert (header.sent_local, header.sent_offset) == (datetime(2027, 11, 9, 9, 12), None)
-    assert header.sent_hour_ambiguous
+    assert [a.reason for a in header.sent_alternatives] == ["hour_lost"]
 
 
 @pytest.mark.parametrize(

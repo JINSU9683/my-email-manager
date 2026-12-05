@@ -261,3 +261,70 @@ def test_text_header_matrix(container: str, names: str) -> None:
 def test_body_lines_that_look_like_header_stay_body(body: str) -> None:
     segs = split_text(f"{NEW}\n\n{body}\n\n마지막 문장")
     assert [s.kind for s in segs] == ["new"]
+
+
+# --- 값 축(일반화 3단계): 날짜 모양 × 보낸 사람 모양 -------------------------------------------
+
+# 모두 2026-11-09 15:38로 읽어야 한다(범위 시각은 앞 시각, 순서가 모호한 '/' 날짜는 미국식이 먼저)
+DATES = (
+    "Monday, November 9, 2026 3:38 PM",
+    "Monday, 9 November 2026 15:38",
+    "Mon, 9 Nov 2026 15:38:00 +0900",
+    "2026-11-09T15:38:00+09:00",
+    "11/9/2026, 3:38 PM",
+    "09.11.2026 15:38",
+    "2026. 11. 9. 오후 3:38",
+    "26/11/09 오후 3:38",
+    "2026년 11월 9일 (월) 오후 3시 38분",
+    "Monday, November 9, 2026 3:38 PM-4:00 PM",
+    "2026년 11월 9일 월요일 오후 3:38~오후 4:00",
+)
+# (값, 보낸 사람 (이름, 주소), 담당자 이름)
+SENDERS = (
+    ("가상인 <sender@example.test>", ("가상인", "sender@example.test"), None),
+    ('"가상인" <sender@example.test>', ("가상인", "sender@example.test"), None),
+    ("가상인 [mailto:sender@example.test]", ("가상인", "sender@example.test"), None),
+    ("가상인 <mailto:sender@example.test>", ("가상인", "sender@example.test"), None),
+    ("sender@example.test", (None, "sender@example.test"), None),
+    ("가상인 <sender@example.test> (2026-11-09 오후 3:38)", ("가상인", "sender@example.test"), None),
+    ("가상인 On Behalf Of 담당자", ("가상인", None), "담당자"),
+    (
+        "가상인 <sender@example.test> on behalf of 담당자 <owner@example.test>",
+        ("가상인", "sender@example.test"),
+        "담당자",
+    ),
+)
+
+
+def value_problems(
+    segs: list[Segment], sender: tuple[str | None, str | None], representing: str | None
+) -> list[str]:
+    kinds = [s.kind for s in segs]
+    if kinds != ["new", "quote"] or segs[1].header is None:
+        return [f"조각 {kinds}"]
+    header = segs[1].header
+    got = (
+        (header.sender_name, header.sender_address),
+        header.sender_representing.name if header.sender_representing else None,
+        header.sent_local,
+        [p.address for p in header.to],
+        header.subject,
+    )
+    want = (sender, representing, WHEN, ["reader@example.test"], SUBJECT)
+    return [f"{a!r} != {b!r}" for a, b in zip(got, want, strict=True) if a != b]
+
+
+@pytest.mark.parametrize("container", [*HTML_CONTAINERS, *TEXT_CONTAINERS])
+def test_header_value_matrix(container: str) -> None:
+    failures = []
+    for date in DATES:
+        for value, sender, representing in SENDERS:
+            pairs = [("From", value), ("Sent", date), ("To", TO), ("Subject", SUBJECT)]
+            if container in HTML_CONTAINERS:
+                segs = split(HTML_CONTAINERS[container]([plain(name, v) for name, v in pairs]))
+            else:
+                segs = split_text(TEXT_CONTAINERS[container]([f"{name}: {v}" for name, v in pairs]))
+            found = value_problems(segs, sender, representing)
+            if found:
+                failures.append(f"{date} / {value}: {'; '.join(found)}")
+    assert not failures, "\n".join(failures)

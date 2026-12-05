@@ -8,9 +8,14 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
+
+from mailmgr.features.ingestion.domain.people import Person, parse_people, parse_person, parse_sender
+from mailmgr.features.ingestion.domain.when import Alternative, When, has_lost_chars, parse_when
+
+__all__ = ["Person", "parse_people"]  # 사람 해석기는 people.py, 여기서 다시 내보낸다(기존 가져오기 경로)
 
 # 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
 _FIELD = {
@@ -107,12 +112,6 @@ _LOST_LINE_RE = re.compile(
 )
 _LOST_HINTS = {"from": "from", "sent": "sent", "date": "sent", "to": "to", "cc": "cc", "subject": "subject"}
 _ADDRESS_IN_RE = re.compile(r"<[^<>@\s]+@[^<>\s]+>|(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_LOST_DATE_RE = re.compile(
-    r"(?<!\d)(\d{4})\D{1,6}?(\d{1,2})\D{1,6}?(\d{1,2})(?!\d)\D{0,16}?(?:(AM|PM)\s*)?"
-    r"(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?",
-    re.I,
-)
-_AMPM_RE = re.compile(r"AM|PM|오전|오후", re.I)
 _SEPARATOR_RE = re.compile(
     r"^\s*-{3,}\s*(Original Message|Reply Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{3,}\s*$",
     re.I,
@@ -150,77 +149,7 @@ def _wrote_match(line: str) -> re.Match[str] | None:
 _LOTUS_FORWARD_RE = re.compile(r"^\s*-{3,}\s*Forwarded by\s+(.+?)\s+on\s+(.+?)\s*-{3,}\s*$", re.I)
 _FORWARD_LINE_RE = re.compile(r"^\s*(전달된 메일|Begin forwarded message)\s*:\s*$", re.I)
 _REPLY_PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|회신|답장|전달)\s*(\[\d+\])?\s*[:：]\s*)+", re.I)
-# 이름 뒤 공백은 parse_address가 strip으로 뗀다(`.*?\s*`는 공백이 긴 값에서 제곱 시간이 걸린다).
-_ANGLE_ADDR_RE = re.compile(r"^(.*?)<([^<>@\s]+@[^<>\s]+)>\s*$")
-_BARE_ADDR_RE = re.compile(r"^[^<>@\s]+@[^<>\s]+$")
-_SENDER_TIME = r"(?:0?[1-9]|1[0-2]):\d{2}(?::\d{2})?"
-_SENDER_24H_TIME = r"(?:[01]?\d|2[0-3]):\d{2}(?::\d{2})?"
-_SENDER_DATE_RE = re.compile(
-    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}(?:\s++(?:오전|오후)\s++{_SENDER_TIME}|(?:T|\s++){_SENDER_24H_TIME})"
-    rf"|\d{{1,2}}/\d{{1,2}}/\d{{4}},?\s++{_SENDER_TIME}\s++(?:AM|PM))",
-    re.I,
-)
-
-# 시각: "10:58[:30]" 또는 "10시 58분[ 30초]"(2026-12-02 사용자 요청. 분이 없으면 시각으로 보지 않는다)
-_TIME = (
-    r"(?:(?P<hh>\d{1,2}):(?P<mm>\d{2})(?::(?P<ss>\d{2}))?"
-    r"|(?P<kh>\d{1,2})\s*+시\s*+(?P<km>\d{1,2})\s*+분(?:\s*+(?P<ks>\d{1,2})\s*+초)?)"
-)
-# 날짜 뒤 공백은 소유 수량자로 읽는다. 공백을 읽는 부분 둘이 붙어 있으면 공백이 긴 줄에서 제곱 시간이 걸렸다
-# (2만 칸에 수 초, 2026-12-02). 숫자 날짜와 시각 사이의 요일 등 글자는 40자까지만 건너뛴다.
-_KO_DATE_RE = re.compile(
-    r"(?P<y>\d{4})\s*[년年]\s*(?P<mo>\d{1,2})\s*[월月]\s*(?P<d>\d{1,2})\s*[일日]"
-    r"(?:\s*+\S+요일|\s*+[(（]\S{1,3}[)）])?\s*+(?P<before>오전|오후)?\s*+" + _TIME
-)
-_ISO_DATE_RE = re.compile(
-    r"(?<!\d)(?P<y>\d{4}|\d{2})[-./]\s*(?P<mo>\d{1,2})[-./]\s*(?P<d>\d{1,2})\.?\s*+\D{0,40}?"
-    r"(?P<before>오전|오후|AM|PM)?\s*+" + _TIME + r"\s*+(?P<after>AM|PM|오전|오후)?",
-    re.I,
-)
-_MONTHS = {
-    name: n
-    for n, names in enumerate(
-        (
-            ("jan", "january"),
-            ("feb", "february"),
-            ("mar", "march"),
-            ("apr", "april"),
-            ("may",),
-            ("jun", "june"),
-            ("jul", "july"),
-            ("aug", "august"),
-            ("sep", "sept", "september"),
-            ("oct", "october"),
-            ("nov", "november"),
-            ("dec", "december"),
-        ),
-        1,
-    )
-    for name in names
-}
-# 영어 날짜는 형식 목록 대신 구성 요소로 읽는다(2026-12-02: 형식마다 하나씩 더하다 미국식 24시간제가 빠졌다).
-# 요일·월 이름·일·네 자리 연도는 순서와 상관없고, 시각(12·24시간제)과 그 뒤 시간대를 따로 찾는다.
-_WEEKDAYS = frozenset(
-    {
-        *("mon", "monday", "tue", "tues", "tuesday", "wed", "weds", "wednesday"),
-        *("thu", "thur", "thurs", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday"),
-    }
-)
-_DATE_FILLERS = frozenset({"at", "on", "the", "of"})
-_EN_TIME_RE = re.compile(
-    r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])(?:\s*+([ap])\.?\s?m\b\.?)?", re.I
-)
-# 시각 바로 뒤의 시간대. 오프셋은 UTC에서 동쪽으로 몇 분인지다.
-_TZ_RE = re.compile(
-    r"[\s,]*+\(?\s*+(?:(?:GMT|UTC)\s*+(?P<s1>[+-])\s*+(?P<h1>\d{1,2})(?::?(?P<m1>\d{2}))?"
-    r"|(?P<s2>[+-])(?P<h2>\d{2}):?(?P<m2>\d{2})(?!\d)|(?P<name>GMT|UTC|Z|KST|JST)(?![A-Za-z]))",
-    re.I,
-)
 _ABSENT_RE = re.compile(r"^\(?(?:없음|none)\)?\.?$", re.I)
-_TZ_NAMES = {"gmt": 0, "utc": 0, "z": 0, "kst": 540, "jst": 540}
-_DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[A-Za-z]+|\S", re.I)
-# 숫자 날짜: '/'는 미국식 월/일/연, '.'은 유럽식 일.월.연. 연-월-일은 _ISO_DATE_RE가 먼저 읽는다.
-_NUM_DATE_RE = re.compile(r"(?<![\d./])(\d{1,2})([/.])(\d{1,2})\2(\d{4})(?![\d./])")
 
 
 # 모르는 이름 줄: 글자로 시작하는 16자 이하 낱말·공백(영문 괄호 표기 허용) + 콜론 + 100자 이하 값.
@@ -285,12 +214,6 @@ def _unknown_fits(lines: list[str], j: int, limit: int) -> bool:
 
 
 @dataclass(frozen=True)
-class Person:
-    name: str | None
-    address: str | None
-
-
-@dataclass(frozen=True)
 class QuoteHeader:
     raw: str
     sender_name: str | None = None
@@ -299,12 +222,14 @@ class QuoteHeader:
     subject: str | None = None
     to: tuple[Person, ...] = ()
     cc: tuple[Person, ...] = ()
-    # 이름이 깨진 머리에서 오전·오후 표시도 깨져 12시간 뒤(12시는 앞) 시각일 수도 있다
-    sent_hour_ambiguous: bool = False
+    # 달리 읽을 수 있는 보낸 시각: 일/월 순서를 바꾼 시각(day_month), 깨진 머리라 12시간 차(hour_lost)
+    sent_alternatives: tuple[Alternative, ...] = ()
     # 머리에 적힌 시간대(UTC에서 동쪽으로 분). 없으면 PC 시간대로 본다.
     sent_offset: int | None = None
     # 보낸 날짜 값이 "없음"·"None": 원본 메일에 보낸 시각이 원래 없다(대리인이 전달한 회의 일정 등)
     sent_absent: bool = False
+    # 대리 발송(`대리인 On Behalf Of 담당자`)의 담당자. 보낸 사람 이름·주소는 실제로 보낸 대리인이다.
+    sender_representing: Person | None = None
 
 
 @dataclass(frozen=True)
@@ -333,109 +258,25 @@ def is_forward_subject(subject: str | None) -> bool:
     return bool(re.match(r"^\s*(fw|fwd|전달)\s*[:：]", subject or "", re.I))
 
 
-def parse_address(value: str) -> tuple[str | None, str | None]:
-    value = value.strip().strip(";").strip()
-    m = _ANGLE_ADDR_RE.match(value)
-    if m:
-        return (m.group(1).strip().strip('"') or None), m.group(2).lower()
-    if _BARE_ADDR_RE.match(value):
-        return None, value.lower()
-    return (value or None), None
-
-
 def parse_date(value: str) -> datetime | None:
     """머리에 적힌 현지 시각(시간대 없음)."""
-    return parse_datetime(value)[0]
+    when = parse_when(value)
+    return when.local if when else None
 
 
 def parse_datetime(value: str) -> tuple[datetime | None, int | None]:
     """(머리에 적힌 현지 시각, 시각 뒤에 적힌 시간대 오프셋 분 또는 None)."""
-    try:
-        return _parse_date(value.replace("\xa0", " ").strip())
-    except ValueError:
-        # 날짜 형식은 맞지만 달·일 등이 범위를 벗어나도 인용 전체를 버리지 않는다.
-        return None, None
+    when = parse_when(value)
+    return (when.local, when.offset) if when else (None, None)
 
 
-def _parse_date(value: str) -> tuple[datetime | None, int | None]:
-    m = _KO_DATE_RE.search(value) or _ISO_DATE_RE.search(value)
-    if m:
-        y = m["y"]
-        year = int(y) + (2000 if len(y) == 2 else 0)
-        hh, mm, ss = (m["hh"], m["mm"], m["ss"]) if m["hh"] else (m["kh"], m["km"], m["ks"])
-        ampm = m["before"] or m.groupdict().get("after")
-        when = datetime(year, int(m["mo"]), int(m["d"]), _hour(int(hh), ampm), int(mm), int(ss or 0))
-        return when, _offset_after(value, m.end())[0]
-    return _parse_parts(value)
-
-
-def _parse_parts(value: str) -> tuple[datetime | None, int | None]:
-    """영어·숫자 날짜를 구성 요소로 읽는다. 날짜와 상관없는 낱말이 섞이면 읽지 않는다."""
-    t = _EN_TIME_RE.search(value)
-    if t is None:
-        return None, None
-    hh, mm, ss, ampm = t.groups()
-    hour = _hour(int(hh), f"{ampm}m" if ampm else None)
-    offset, end = _offset_after(value, t.end())
-    rest = re.sub(r"\([^()]*\)", " ", value[: t.start()] + " " + value[end:])
-    numeric = _NUM_DATE_RE.search(rest)
-    year = month = day = None
-    if numeric:
-        a, sep, b, y = numeric.groups()
-        first, second = int(a), int(b)
-        year = int(y)
-        month, day = (second, first) if sep == "." or first > 12 else (first, second)
-        rest = rest[: numeric.start()] + " " + rest[numeric.end() :]
-    for token in _DATE_TOKEN_RE.findall(rest):
-        word = token.lower()
-        if word in _WEEKDAYS or word in _DATE_FILLERS or word in {",", ".", "-"}:
-            continue
-        if word in _MONTHS and month is None:
-            month = _MONTHS[word]
-        elif token[0].isdigit():
-            digits = re.match(r"\d+", token)[0]  # type: ignore[index]
-            if len(digits) == 4 and year is None and digits == token:
-                year = int(digits)
-            elif len(digits) <= 2 and day is None:
-                day = int(digits)
-            else:
-                return None, None
-        else:
-            return None, None
-    if year is None or month is None or day is None:
-        return None, None
-    return datetime(year, month, day, hour, int(mm), int(ss or 0)), offset
-
-
-def _offset_after(value: str, position: int) -> tuple[int | None, int]:
-    """시각 바로 뒤의 시간대 (오프셋 분, 끝 위치). 없으면 (None, position)."""
-    m = _TZ_RE.match(value, position)
-    if m is None:
-        return None, position
-    if m.group("name"):
-        minutes = _TZ_NAMES[m.group("name").lower()]
-    else:
-        sign, hours, mins = (
-            (m.group("s1"), m.group("h1"), m.group("m1")) if m.group("s1") else m.group("s2", "h2", "m2")
-        )
-        if int(hours) > 14 or int(mins or 0) >= 60:
-            return None, position
-        minutes = (int(hours) * 60 + int(mins or 0)) * (-1 if sign == "-" else 1)
-    end = m.end()
-    if value[m.start() : end].lstrip(" ,").startswith("(") and value[end : end + 1] == ")":
-        end += 1
-    return minutes, end
-
-
-def _hour(h: int, ampm: str | None) -> int:
-    if ampm is None:
-        return h
-    pm = ampm.lower() in ("pm", "오후")
-    if pm and h < 12:
-        return h + 12
-    if not pm and h == 12:
-        return 0
-    return h
+def _with_sent(header: QuoteHeader, when: When | None) -> QuoteHeader:
+    """머리에 날짜 해석기가 읽은 보낸 시각(현지 시각·시간대·다른 후보)을 넣는다."""
+    if when is None:
+        return header
+    return replace(
+        header, sent_local=when.local, sent_offset=when.offset, sent_alternatives=when.alternatives
+    )
 
 
 def parse_header(text: str) -> QuoteHeader:
@@ -467,45 +308,25 @@ def parse_header(text: str) -> QuoteHeader:
             previous, value = fields[current], _header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
-    name, addr, sender_date, sender_offset = _parse_sender(fields.get("from", ""))
-    sent, offset = parse_datetime(fields["sent"]) if "sent" in fields else (None, None)
-    ambiguous = False
-    if "sent" in lost:
-        sent, ambiguous = _lost_date(fields["sent"])
-    elif sent is None:
-        sent, offset = sender_date, sender_offset
+    sender = parse_sender(fields.get("from", ""))
+    when = parse_when(fields["sent"], lost="sent" in lost) if "sent" in fields else None
+    if when is None and "sent" not in lost:
+        when = sender.when  # 보낸 날짜 항목을 읽지 못하면 발신 줄 괄호의 시각
     subject = fields.get("subject")
-    if "subject" in lost and subject is not None and _has_lost_chars(subject):
+    if "subject" in lost and subject is not None and has_lost_chars(subject):
         subject = None  # 깨진 제목은 원본 제목과 맞지 않아 원본 찾기를 막는다
-    return QuoteHeader(
+    name = sender.person.name
+    header = QuoteHeader(
         raw=text.strip(),
         sender_name=_drop_lost(name) if "from" in lost else name,
-        sender_address=addr,
-        sent_local=sent,
+        sender_address=sender.person.address,
         subject=subject,
         to=_people(fields.get("to", ""), lost=("to" in lost)),
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
-        sent_hour_ambiguous=ambiguous,
-        sent_offset=offset if sent is not None else None,
-        sent_absent=sent is None and _ABSENT_RE.match(fields.get("sent", "")) is not None,
+        sent_absent=when is None and _ABSENT_RE.match(fields.get("sent", "")) is not None,
+        sender_representing=sender.representing,
     )
-
-
-def _parse_sender(value: str) -> tuple[str | None, str | None, datetime | None, int | None]:
-    """그룹웨어 발신 줄 끝의 괄호에서 시각과 시간대를 읽는다."""
-    sender, _, suffix = value.rpartition("(")
-    if sender and suffix.endswith(")"):
-        stamp = suffix[:-1].strip()
-        name, address = parse_address(sender)
-        if (name or address) and (match := _SENDER_DATE_RE.match(stamp)):
-            offset, end = _offset_after(stamp, match.end())
-            # 시간대를 생략하면 이미 끝이다. 남은 시간대 글자를 못 읽으면 PC 시간대를 쓰지 않는다.
-            if end == len(stamp) and (sent := parse_date(match[0])) is not None:
-                return name, address, sent, offset
-        if address and re.search(r"\b\d{4}\b", stamp) and _EN_TIME_RE.search(stamp):
-            return name, address, None, None
-    name, address = parse_address(value)
-    return name, address, None, None
+    return _with_sent(header, when)
 
 
 def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
@@ -513,12 +334,8 @@ def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
     return tuple(Person(_drop_lost(p.name), p.address) for p in people) if lost else people
 
 
-def _has_lost_chars(value: str) -> bool:
-    return "�" in value or "??" in value or bool(re.search(r"[\x80-˿]", value))
-
-
 def _drop_lost(value: str | None) -> str | None:
-    return None if value is None or _has_lost_chars(value) else value
+    return None if value is None or has_lost_chars(value) else value
 
 
 def _lost_parts(line: str) -> tuple[str | None, str] | None:
@@ -552,30 +369,11 @@ def _lost_field(line: str, seen: Collection[str]) -> tuple[str, str] | None:
     if _ADDRESS_IN_RE.search(value):
         key = next((k for k in ("from", "to", "cc") if k not in seen), "ignored")
         return key, value
-    if "sent" not in seen and _lost_date(value)[0] is not None:
+    if "sent" not in seen and parse_when(value, lost=True) is not None:
         return "sent", value
     if "from" in seen and "subject" not in seen:
         return "subject", value
     return None
-
-
-def _lost_date(value: str) -> tuple[datetime | None, bool]:
-    """깨진 머리의 날짜. 등록된 모양이 아니면 네 자리 연도·월·일·시:분을 차례로 찾는다.
-
-    오전·오후 표시가 깨져 1~12시이면 12시간 차이를 알 수 없다고 표시한다.
-    """
-    parsed = parse_date(value)
-    if parsed is None and (m := _LOST_DATE_RE.search(value)):
-        y, mo, d, before, hh, mm, ss, after = m.groups()
-        ampm = before or after
-        try:
-            parsed = datetime(int(y), int(mo), int(d), _hour(int(hh), ampm), int(mm), int(ss or 0))
-        except ValueError:
-            return None, False
-    if parsed is None:
-        return None, False
-    lost_ampm = not _AMPM_RE.search(value) and _has_lost_chars(value)
-    return parsed, lost_ampm and 1 <= parsed.hour <= 12
 
 
 def header_starts(line: str) -> bool:
@@ -594,11 +392,9 @@ def parse_wrote(line: str) -> QuoteHeader:
     m = _wrote_match(line)
     if not m:
         return QuoteHeader(raw=line.strip())
-    name, addr = parse_address(_header_value(m.group(2)))
-    sent, offset = parse_datetime(m.group(1))
-    return QuoteHeader(
-        raw=line.strip(), sender_name=name, sender_address=addr, sent_local=sent, sent_offset=offset
-    )
+    person = parse_person(_header_value(m.group(2)))
+    header = QuoteHeader(raw=line.strip(), sender_name=person.name, sender_address=person.address)
+    return _with_sent(header, parse_when(m.group(1)))
 
 
 def _leading_header(quoted: list[str]) -> tuple[QuoteHeader, list[str]] | None:
@@ -637,11 +433,6 @@ def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] |
     if block is None:
         return None
     return parse_header("\n".join([*head, *block.lines])), "\n".join(lines[block.end :]).strip("\n")
-
-
-def parse_people(value: str) -> tuple[Person, ...]:
-    parts = value.split(";") if ";" in value else re.split(r"(?<=>)\s*,\s*", value)
-    return tuple(Person(*parse_address(part)) for part in parts if part.strip())
 
 
 def missing_fields(header: QuoteHeader | None) -> list[str]:
@@ -968,8 +759,10 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
             flush()
             kind = "quote"
             if lotus:
-                sent = parse_date(lotus.group(2))
-                header = QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip(), sent_local=sent)
+                header = _with_sent(
+                    QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip()),
+                    parse_when(lotus.group(2)),
+                )
             else:
                 header = strict
             i += 1
