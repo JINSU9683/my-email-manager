@@ -2,6 +2,7 @@
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from features.qa.fakes import FakeSearch
 from mailmgr.app import server
 from mailmgr.app.assembly import open_chat_store, open_eval_store, open_store
 from mailmgr.app.build.worker import BuildWorker
@@ -26,8 +28,9 @@ from mailmgr.features.qa import store as persistence
 from mailmgr.features.qa import trace
 from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
+from mailmgr.features.qa.events import EventBuffer
 from mailmgr.features.qa.graph import RunResult
-from mailmgr.features.qa.ports import MainContext, TokenUsage
+from mailmgr.features.qa.ports import Deps, MainContext, TokenUsage
 from mailmgr.features.qa.settings import ToolChoice
 
 AGENT_STAGES = {
@@ -53,6 +56,7 @@ def api(tmp_path, monkeypatch):
         runners=[],
         used=TokenUsage(),
         ledger_ids=[],
+        activity_ids=[],
         draft_text=None,
     )
     monkeypatch.setattr(BuildWorker, "start", lambda self: None)
@@ -64,6 +68,9 @@ def api(tmp_path, monkeypatch):
         for mid in state.ledger_ids:
             ledger.add_meta(mid, {})
         kwargs["observe_ledger"](ledger)
+        if state.activity_ids:
+            kwargs["deps"].observe_activity_mails(state.activity_ids)
+            kwargs["event"](dict(type="subagent_text", parent_id="explore", text="subagent_private"))
         if state.draft_text:
             kwargs["event"](dict(type="draft_delta", attempt=1, text=state.draft_text))
             kwargs["event"](dict(type="draft", attempt=1, text=state.draft_text, outcome="coverage"))
@@ -93,8 +100,10 @@ def api(tmp_path, monkeypatch):
         def deps(store):
             conn = store.reader()
             store.on_close(conn.close)
-            return SimpleNamespace(
-                read=QaReader(conn, store.data_dir, store.config),
+            read = QaReader(conn, store.data_dir, store.config)
+            return Deps(
+                read=read,
+                search=FakeSearch(read, outcomes=[]),
                 llm=getattr(state, "llm", SimpleNamespace(usage=lambda: state.used)),
                 now=lambda: datetime.now().astimezone(),
                 skills=(),
@@ -735,13 +744,15 @@ def test_sse_host_origin_and_missing_and_after(api):
 
 
 @pytest.mark.parametrize("ending", ["done", "stopped", "failed", "timeout"])
-def test_all_ledger_sources_are_tracked_on_every_ending(api, ending):
+@pytest.mark.parametrize("source_kind", ["ledger_ids", "activity_ids"])
+def test_all_ledger_sources_are_tracked_on_every_ending(api, ending, source_kind):
     with api.connect() as (client, app):
         source = open_store(api.settings.data_dir, api.settings.config_dir)
         try:
             with source.batch() as conn:
                 conn.execute("INSERT INTO mail(id,subject,created_at) VALUES(10,'synthetic','2026-11-21')")
-            api.ledger_ids, api.draft_text = [10], "synthetic_private"
+            setattr(api, source_kind, [10])
+            api.draft_text = "synthetic_private"
             ids = ask(client)
             assert api.entered.wait(2)
             if ending == "stopped":
@@ -773,13 +784,15 @@ def test_all_ledger_sources_are_tracked_on_every_ending(api, ending):
 
 
 @pytest.mark.parametrize("ending", ["done", "stopped", "failed", "timeout"])
-def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
+@pytest.mark.parametrize("source_kind", ["ledger_ids", "activity_ids"])
+def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending, source_kind):
     with api.connect() as (client, app):
         source = open_store(api.settings.data_dir, api.settings.config_dir)
         try:
             with source.batch() as conn:
                 conn.execute("INSERT INTO mail(id,subject,created_at) VALUES(10,'synthetic','2026-11-21')")
-            api.ledger_ids, api.draft_text = [10], "synthetic_private"
+            setattr(api, source_kind, [10])
+            api.draft_text = "synthetic_private"
             ids = ask(client)
             assert api.entered.wait(2)
             with source.batch() as conn:
@@ -797,11 +810,57 @@ def test_deleted_source_race_scrubs_event_text_on_every_ending(api, ending):
             assert turn["status"] == "failed" and turn["error"] == "source_gone"
             assert turn["answer_md"] is None
             assert "synthetic_private" not in json.dumps(turn)
+            assert "subagent_private" not in json.dumps(turn)
             assert turn["events"][-1]["error"] == "source_gone"
         finally:
             api.release.set()
             wait_idle(app.state.qa_runner)
             source.close()
+
+
+def test_live_source_gone_stream_publishes_only_redacted_failure(api, monkeypatch):
+    published = []
+    end = EventBuffer.end
+
+    def record_end(buffer, status, error=None):
+        end(buffer, status, error)
+        published.append(buffer.snapshot()["events"])
+
+    monkeypatch.setattr(EventBuffer, "end", record_end)
+    with (
+        api.connect() as (client, app),
+        closing(open_store(api.settings.data_dir, api.settings.config_dir)) as source,
+    ):
+        with source.batch() as conn:
+            conn.execute("INSERT INTO mail(id,subject,created_at) VALUES(10,'synthetic','2026-11-21')")
+        api.activity_ids = [10]
+        tid = ask(client)["turn_id"]
+        assert api.entered.wait(2)
+        watching = Event()
+        status = app.state.qa_runner.status
+
+        def observe_status(turn_id):
+            answer = status(turn_id)
+            watching.set()
+            return answer
+
+        monkeypatch.setattr(app.state.qa_runner, "status", observe_status)
+        with ThreadPoolExecutor(max_workers=1) as receiver:
+            stream = receiver.submit(client.get, f"/api/qa/turns/{tid}/events")
+            try:
+                assert watching.wait(2)
+                with source.batch() as conn:
+                    conn.execute("DELETE FROM mail WHERE id=10")
+                client.post(f"/api/qa/turns/{tid}/stop").raise_for_status()
+            finally:
+                api.release.set()
+            response = stream.result(timeout=5)
+        response.raise_for_status()
+        data = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert (data[-1]["type"], data[-1]["status"], data[-1]["error"]) == ("end", "failed", "source_gone")
+        (events,) = published
+        assert (events[-1]["status"], events[-1].get("error")) == ("failed", "source_gone")
+        assert "subagent_private" not in json.dumps(events)
 
 
 def test_observed_draft_source_replacement_follows_committed_purge_event(api):

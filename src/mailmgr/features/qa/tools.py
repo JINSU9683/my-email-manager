@@ -21,6 +21,7 @@ from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.period import PERIOD_HELP, PeriodError, resolve_period
 from mailmgr.features.qa.domain.person_filter import parse_person
 from mailmgr.features.qa.domain.refs import Ref, parse_ref, thread_ref
+from mailmgr.features.qa.events import activity_text
 from mailmgr.features.qa.explore import (
     ASK_IMAGE,
     FIND_ATTACHMENT,
@@ -1003,19 +1004,36 @@ class Executor:
     def _subagent(self, prepared: _Prepared, ledger: Ledger) -> EvidenceResult:
         scope = self.deps.subagent_scope if ledger is not self.ledger else None
         with scope() if scope is not None else nullcontext(self.deps) as deps:
+            if (emit := self.deps.activity) is not None:
+                deps = replace(
+                    deps,
+                    activity=lambda event: emit({**event, "parent_id": prepared.call.id}),
+                    observe_activity_mails=self.deps.observe_activity_mails,
+                )
             shared: dict[str, Any] = dict(
                 deps=deps, ledger=ledger, budget=self.budget, check_cancel=self.check_cancel
             )
             args = prepared.args
             if prepared.call.name == "semantic_search":
-                return semantic_search(**args, **shared, evidence_mode=self.evidence_mode)
+                result = semantic_search(**args, **shared, evidence_mode=self.evidence_mode)
             # 모델에 보이는 start_from(mail:·thread: 번호)을 explore()의 시작 메일 번호로 푼다.
-            if "start_from" in args:
+            elif "start_from" in args:
                 starts = [self._mail_of(parse_ref(v), read=deps.read) for v in args["start_from"]]
-                return explore(
+                result = explore(
                     task=args["task"], mail_ids=[m for m in dict.fromkeys(starts) if m is not None], **shared
                 )
-            return explore(**args, **shared)
+            else:
+                result = explore(**args, **shared)
+            activity_text(deps.activity, result.note)
+            if deps.activity is not None:
+                deps.activity(
+                    dict(
+                        type="subagent_result",
+                        status="done",
+                        summary={"evidence_count": len(result.evidence)},
+                    )
+                )
+            return result
 
     def _finish(
         self,
@@ -1056,6 +1074,15 @@ class Executor:
         self.search_summary = None
         started = self.budget.elapsed
         prepared = self._prepare(call)
+        if call.name == "read_skill" and self.deps.activity is not None:
+            self.deps.activity(
+                dict(
+                    type="skill_activated",
+                    id=call.id,
+                    invocation="automatic",
+                    status="failed" if isinstance(prepared, str) else "done",
+                )
+            )
         if isinstance(prepared, str):
             return prepared
         if prepared.call.name == "read_skill":

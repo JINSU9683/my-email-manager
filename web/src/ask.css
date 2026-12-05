@@ -17,15 +17,18 @@
   .qa-conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
   .qa-history { min-height: 0; flex: 1; position: relative; }
   .qa-history > div { scrollbar-gutter: stable; overscroll-behavior: contain; }
-  .qa-chat-content { width: 100%; max-width: 808px; margin-inline: auto; padding: 24px; gap: 36px; }
+  .qa-chat-content { width: 100%; max-width: 780px; margin-inline: auto; padding: 32px 24px; gap: 44px; }
   .qa-turn { min-width: 0; overflow-wrap: anywhere; }
-  .qa-question { background: var(--secondary); border-radius: 20px; padding: 12px 18px; max-width: 85%; white-space: pre-wrap; font-size: 15px; }
+  .qa-question { background: var(--secondary); border: 1px solid var(--border); border-radius: 16px 16px 4px 16px; padding: 12px 18px; max-width: 85%; white-space: pre-wrap; font-size: 15px; }
   .qa-process { margin-block: 16px; font-size: 13px; }
   .qa-process summary { cursor: pointer; }
   .qa-process button { cursor: pointer; }
   .qa-process pre, .qa-notices pre, .qa-query pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-variant-ligatures: none; font-size: 12px; }
-  .qa-draft { border-left: 2px solid var(--border); padding: 8px 12px; margin-block: 8px; }
-  .qa-draft > p { margin-bottom: 6px; }
+  .qa-draft { border-left: 2px solid var(--border); padding: 8px 14px; margin-block: 12px; }
+  .qa-draft > p { margin-bottom: 6px; color: var(--muted-foreground); font-weight: 600; }
+  .qa-draft-body { white-space: pre-wrap; line-height: 1.7; font-size: 15px; }
+  .qa-draft[data-live] .qa-draft-body::after { content: ''; display: inline-block; width: .4em; height: .8em; margin-inline-start: 4px; background: var(--primary); border-radius: 2px; animation: qa-writing 1.15s ease-in-out infinite alternate; }
+  @keyframes qa-writing { to { opacity: .25; } }
   .qa-thinking { margin-block: 6px; }
   .qa-thinking-trigger { display: inline-flex; align-items: center; gap: 6px; color: var(--muted-foreground); }
   .qa-thinking-trigger:hover { color: var(--foreground); }
@@ -36,11 +39,44 @@
   /* 턴 과정은 접지 않고 대화 흐름에 펼친다. */
   .qa-process-row { margin-block: 6px; }
   .qa-process-row > p { color: var(--muted-foreground); }
-  .qa-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 22px; font-size: 14px; color: var(--foreground); }
+  .qa-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 15px; color: var(--foreground); margin-block: 12px; }
+  .qa-activity-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-height: 32px; padding: 5px 8px; width: 100%; text-align: start; list-style: none; border-radius: 7px; font-size: 13px; }
+  .qa-activity-row::-webkit-details-marker { display: none; }
+  summary.qa-activity-row:hover, .qa-agent-trigger:hover { background: var(--accent); }
+  .qa-activity-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  .qa-activity-name { color: var(--foreground); font-weight: 600; }
+  .qa-activity-status { display: inline-flex; align-items: center; gap: 4px; color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
+  .qa-activity-status[data-status="running"] { color: var(--foreground); }
+  .qa-activity-status[data-status="running"] svg { animation: spin 1.4s linear infinite; }
+  .qa-activity-status[data-status="failed"], .qa-activity-status[data-status="error"], .qa-activity-status[data-status="timeout"] { color: var(--destructive); }
+  .qa-activity-meta { color: var(--muted-foreground); font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+  .qa-activity-arrow { margin-inline-start: auto; color: var(--muted-foreground); flex-shrink: 0; }
+  .qa-activity-detail[open] .qa-activity-arrow { transform: rotate(180deg); }
+  .qa-activity-data { padding: 6px 12px 10px; border-inline-start: 1px solid var(--border); margin-inline-start: 15px; }
+  .qa-activity-data h5 { color: var(--muted-foreground); font-size: 12px; margin-block: 4px; }
+  .qa-activity-data pre, .qa-agent-sheet pre { font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .qa-agent-trigger, .qa-skill-activity { background: var(--secondary); }
+  .qa-activity-description { display: contents; }
+  .qa-agent-sheet { gap: 0; }
+  .qa-agent-aside { height: 100%; display: flex; flex-direction: column; min-width: 0; background: var(--background); }
+  .qa-agent-header { position: relative; display: grid; gap: 4px; padding: 20px 48px 16px 24px; border-bottom: 1px solid var(--border); }
+  .qa-agent-close { position: absolute; inset: 16px 16px auto auto; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 7px; }
+  .qa-agent-close:hover { background: var(--accent); }
+  .qa-agent-history { min-height: 0; flex: 1; }
+  .qa-agent-content { gap: 8px; padding: 20px 24px; overflow-wrap: anywhere; }
+  .qa-agent-request, .qa-agent-result { padding: 14px 16px; border-radius: 12px; background: var(--secondary); }
+  .qa-agent-result { margin-top: 12px; border: 1px solid var(--border); background: var(--background); }
+  .qa-agent-request h4, .qa-agent-result h4 { margin-bottom: 5px; font-size: 13px; font-weight: 600; }
+  .qa-agent-request p, .qa-agent-result p { white-space: pre-wrap; line-height: 1.6; }
+  .qa-agent-empty, .qa-agent-arguments { font-size: 13px; color: var(--muted-foreground); padding: 4px 8px; }
+  .qa-agent-arguments summary { cursor: pointer; }
+  @media (prefers-reduced-motion: reduce) {
+    .qa-draft[data-live] .qa-draft-body::after, .qa-activity-status[data-status="running"] svg { animation: none; }
+  }
   .qa-rejection ul { list-style: disc; padding-left: 20px; margin-top: 4px; }
   /* 최종 답변 카드: 받아들여진 답만 테두리로 구분한다. */
-  .qa-final { border: 1px solid var(--border); border-radius: 12px; padding: 4px 16px 8px; }
-  .qa-final-title { font-size: 12px; font-weight: 600; color: var(--muted-foreground); margin-top: 10px; }
+  .qa-final { border-top: 1px solid var(--border); padding: 12px 0 4px; }
+  .qa-final-title { font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
   .qa-unverified { margin-block: 12px; line-height: 1.75; font-size: 15px; white-space: pre-wrap; }
   .qa-unverified-text { color: var(--muted-foreground); opacity: .75; }
   .qa-unverified-tag { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px dashed var(--border); border-radius: 6px; font-size: 11px; line-height: 18px; color: var(--muted-foreground); white-space: nowrap; vertical-align: 1px; }
@@ -79,7 +115,7 @@
   .qa-answer table { border-collapse: collapse; }
   .qa-answer th, .qa-answer td { border: 1px solid var(--border); padding: 6px 10px; }
   .qa-answer-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-  .qa-input { width: 100%; max-width: 808px; align-self: center; padding: 12px 24px max(16px, env(safe-area-inset-bottom)); }
+  .qa-input { width: 100%; max-width: 780px; align-self: center; padding: 12px 24px max(16px, env(safe-area-inset-bottom)); }
   .qa-input textarea { overflow-y: auto; line-height: 24px; }
   .qa-empty { margin: 20vh auto; color: var(--muted-foreground); }
   .qa-scroll-bottom { position: absolute; right: 24px; bottom: 16px; z-index: 2; }

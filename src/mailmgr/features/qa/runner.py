@@ -13,7 +13,7 @@ from threading import Event, RLock, Thread, Timer, current_thread, get_ident
 from time import monotonic
 from typing import Any
 
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import load_stage
@@ -61,7 +61,14 @@ from mailmgr.features.qa.settings import (
     use_remote_routes,
 )
 from mailmgr.features.qa.tools import Executor
-from mailmgr.features.qa.transcript import DEFAULT_FORMAT, FORMAT_KEY, Dialogue, Transcript, model_messages
+from mailmgr.features.qa.transcript import (
+    DEFAULT_FORMAT,
+    FORMAT_KEY,
+    SKILL_KEY,
+    Dialogue,
+    Transcript,
+    model_messages,
+)
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
@@ -777,6 +784,12 @@ class QaRunner:
         try:
             self._activity(execution)
             deps = self.deps_factory(store)
+            if execution.turn_id is not None:
+                deps = replace(
+                    deps,
+                    activity=execution.events.emit,
+                    observe_activity_mails=execution.events.observe_mails,
+                )
             disabled = {
                 stage: sorted(names) for stage, names in sorted(deps.tools.tools_off.items()) if names
             }
@@ -820,14 +833,18 @@ class QaRunner:
             messages, visible = dialogue.request(deps.read) if dialogue is not None else (None, None)
 
             def remember(messages: list[BaseMessage], mail_ids: list[list[int]]) -> None:
-                if dialogue is None or execution.ledger is None:
-                    return
-                state = execution.ledger.dump()
-                if on_messages is not None:
-                    on_messages(messages, mail_ids, state)
-                else:
-                    dialogue.append(messages, mail_ids)
-                    dialogue.ledger_state = state
+                if dialogue is not None and execution.ledger is not None:
+                    state = execution.ledger.dump()
+                    if on_messages is not None:
+                        on_messages(messages, mail_ids, state)
+                    else:
+                        dialogue.append(messages, mail_ids)
+                        dialogue.ledger_state = state
+                if deps.activity is not None:
+                    for message in messages:
+                        skill = message.response_metadata.get(SKILL_KEY)
+                        if isinstance(message, HumanMessage) and skill:
+                            deps.activity(dict(type="skill_activated", name=skill[0], invocation="manual"))
 
             def remember_compaction(record: Compaction, replacement: list[BaseMessage]) -> None:
                 if on_compaction is not None:
@@ -944,6 +961,7 @@ class QaRunner:
                         linked = {mid for ids in mail_ids for mid in ids if mid > 0}
                         if execution.ledger is not None:
                             linked.update(execution.ledger.current_mail_ids)
+                        linked.update(execution.events.mail_ids)
                         if any(not _mail_exists(mail_reader, mid) for mid in linked):
                             raise SourceGone()
                         transcript.append(conn, cid, tid, messages, mail_ids, ledger_state=ledger_state)
@@ -1011,7 +1029,9 @@ class QaRunner:
                         return _mail_exists(mail, mid)
 
                     sources = execution.ledger.current_mail_ids if execution.ledger is not None else ()
-                    if not persistence.save_observed_sources(conn, tid, sources, mail_exists=exists):
+                    if not persistence.save_observed_sources(
+                        conn, tid, execution.events.mail_ids.union(sources), mail_exists=exists
+                    ):
                         persistence.fail_turn(conn, tid, "source_gone", tokens=execution.tokens())
                         self._save_events(conn, execution, "failed", "source_gone")
                     else:
@@ -1206,20 +1226,22 @@ class QaRunner:
         *,
         process: dict[str, Any] | None = None,
     ) -> None:
+        observed_mails = execution.events.stop_recording()
         missing_sources = False
         if execution.turn_id is not None:
             sources = execution.ledger.current_mail_ids if execution.ledger is not None else ()
             with closing(self._read_mail()) as mail:
                 found = persistence.save_observed_sources(
-                    conn, execution.turn_id, sources, mail_exists=lambda mid: _mail_exists(mail, mid)
+                    conn,
+                    execution.turn_id,
+                    observed_mails.union(sources),
+                    mail_exists=lambda mid: _mail_exists(mail, mid),
                 )
             if not found or error == "source_gone":
                 missing_sources = True
                 status, error = "failed", "source_gone"
                 persistence.invalidate_source(conn, execution.turn_id)
                 execution.events.redact()
-                if process is not None:
-                    process = {**process, "removed": []}
         execution.events.end(status, error)
         if execution.turn_id is not None:
             if process is None:
@@ -1227,7 +1249,6 @@ class QaRunner:
                 process = turn["process"] if turn else {}
             if missing_sources:
                 process = {**process, "removed": []}
-                execution.events.redact()
             snapshot = execution.events.snapshot()
             persistence.save_process(conn, execution.turn_id, {**process, **snapshot})
             if status != "done" and any(item.get("code") == "compact_failed" for item in snapshot["events"]):

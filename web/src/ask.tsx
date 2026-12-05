@@ -16,7 +16,9 @@ import { MainModelPicker } from './qa-model-picker'
 import { Message, MessageContent } from './components/prompt-kit/message'
 import { Button } from './components/ui/button'
 import { ConversationSidebar } from './qa-sidebar'
-import { ProcessView, type QaEvent, type QaProcess } from './qa-process'
+import { ProcessView } from './qa-process'
+import { AgentActivityPanel } from './qa-activity'
+import { agentActivity, type QaEvent, type QaProcess } from './qa-events'
 import { CompactingLine, CompactionMarker, ContextBar, type Compaction, type ContextValue } from './qa-context'
 import { searchedBeforeStart, searchedText } from './lib/searched'
 import { useIsMobile } from './hooks/use-mobile'
@@ -135,6 +137,8 @@ function AskContent() {
   const [runningId, setRunningId] = useState<number | null>(null)
   const [traceEnabled, setTraceEnabled] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
+  const [agentSelection, setAgentSelection] = useState<{ turnId: number; seq: number } | null>(null)
+  const agentTrigger = useRef<HTMLButtonElement>(null)
   const [sidebarOpen, setSidebarOpen] = useState(() => { try { return localStorage.getItem('mailmgr.qa.sidebar') !== 'closed' } catch { return true } })
   const isMobile = useIsMobile()
   const portalContainer = usePortalContainer()
@@ -206,6 +210,7 @@ function AskContent() {
         setTitles(list.items); setTraceEnabled(settings.trace.enabled); setRunningId(null)
         setConversation(value); setContext(measured); setSelection(initialSelection(value?.turns.filter(t => t.status === 'done').at(-1)))
         setSourcesOpen(false)
+        setAgentSelection(null)
         const resume = resumeOnMount.current
         resumeOnMount.current = false
         if (resume && id === null && settings.running_turn_id !== null) {
@@ -292,7 +297,10 @@ function AskContent() {
     const own = citation.mail ? new Set<number>() : ownMails(turn.citations)
     const first = mails(citation).find(m => !m.gone && !own.has(m.mail_id)) ?? mails(citation).find(m => !m.gone)
     setSelection({ turnId: turn.id, number: citation.number, mail: mail ?? first ?? null, excerpt: citation.excerpts.find(e => e.seq === seq) ?? citation.excerpts[0] })
-    if (reveal) setSourcesOpen(true)
+    if (reveal) {
+      setAgentSelection(null)
+      setSourcesOpen(true)
+    }
     window.setTimeout(() => sourceList.current?.querySelector(`[data-citation="${citation.number}"]`)?.scrollIntoView({ block: 'nearest' }), 0)
   }
   const dismissMenu = () => {
@@ -307,6 +315,7 @@ function AskContent() {
   const changeConversation = (next: number | null) => {
     clearInput()
     setContextOpen(false)
+    setAgentSelection(null)
     if (next === null) {
       setConversation(null)
       setSelection(null)
@@ -464,10 +473,17 @@ function AskContent() {
     setImage({ url, alt })
   }
   useEffect(() => {
-    const close = (event: KeyboardEvent) => { if (event.key === 'Escape' && !imageDialog.current?.open) setSourcesOpen(false) }
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || imageDialog.current?.open) return
+      setSourcesOpen(false)
+      if (agentSelection && !isMobile) {
+        setAgentSelection(null)
+        agentTrigger.current?.focus()
+      }
+    }
     window.addEventListener('keydown', close)
     return () => window.removeEventListener('keydown', close)
-  }, [])
+  }, [agentSelection, isMobile])
   const excerpt = selection?.excerpt
   const selectedMail = selection?.mail && !selection.mail.gone ? selection.mail : null
   const viewerHref = selectedMail ? `/mail/${selectedMail.mail_id}${excerpt?.attachment_id ? `/attachment/${excerpt.attachment_id}` : ''}#${new URLSearchParams({ ...(noFind(excerpt) ? {} : { find: excerpt?.text ?? '', ...(excerpt?.fallback ? { fallback: excerpt.fallback } : {}) }), ...(excerpt?.blob_hash ? { file: excerpt.blob_hash } : {}) })}` : ''
@@ -537,6 +553,17 @@ function AskContent() {
   }
   // 사이 압축(수동)은 압축 시각 직전에 시작한 턴 뒤에 둔다. 턴 중간 압축은 그 턴의 과정 안에 둔다.
   const turns = conversation?.turns ?? []
+  const agentTurn = turns.find(turn => turn.id === agentSelection?.turnId)
+  const activity = agentTurn && agentSelection
+    ? agentActivity(agentSelection.seq, agentTurn.status, agentTurn.process, agentTurn.events)
+    : undefined
+  const restoreAgentFocus = () => agentTrigger.current?.focus()
+  const closeAgent = () => {
+    setAgentSelection(null)
+    if (!isMobile) restoreAgentFocus()
+  }
+  const agentPanel = activity && <AgentActivityPanel activity={activity} mobile={isMobile}
+    onClose={closeAgent} restoreFocus={restoreAgentFocus} />
   const between = (conversation?.compactions ?? []).filter(c => c.turn_id === null && c.after !== null)
   const placed = (index: number) => between.filter(c => turns.findLastIndex(t => Date.parse(t.started_at) <= Date.parse(c.created_at)) === index).map(c => <CompactionMarker key={`c${c.id}`} trigger={c.trigger} before={c.before} after={c.after ?? 0} summary={c.summary} />)
   const changeSidebar = (open: boolean) => { setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
@@ -554,7 +581,9 @@ function AskContent() {
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
                 <Message className="justify-end"><MessageContent className="qa-question"><QuestionText text={turn.question} items={commands} /></MessageContent></Message>
-                <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md} compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)} />
+                <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md}
+                  compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
+                  onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
                 {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
                   {/* 받아들여진 답만 카드로 구분한다. 근거 확인을 통과하지 못한 문장은 빼지 않고 흐린 글자와 표지로 제자리에 둔다. */}
                   <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
@@ -563,7 +592,7 @@ function AskContent() {
                   </section>
                   <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
-                  <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
+                  <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setAgentSelection(null); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
                 </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
               </article>{placed(i)}</Fragment>
               })}</>}
@@ -598,10 +627,12 @@ function AskContent() {
             </div>
           </section></ResizablePanel>
           {sourcesOpen && !isMobile && <><ResizableHandle withHandle aria-label="출처 패널 너비 조절" /><ResizablePanel id="sources" defaultSize="45%" minSize="25%">{sourcePanel}</ResizablePanel></>}
+          {agentPanel && !isMobile && <><ResizableHandle withHandle aria-label="서브에이전트 패널 너비 조절" /><ResizablePanel id="agent" defaultSize="40%" minSize="25%">{agentPanel}</ResizablePanel></>}
         </ResizablePanelGroup>
       </div>
     </SidebarProvider>
     <Sheet open={sourcesOpen && isMobile} onOpenChange={setSourcesOpen}><SheetContent portalContainer={portalContainer} className="qa-source-sheet w-full sm:max-w-none" showCloseButton={false} aria-describedby={undefined}><SheetTitle className="sr-only">출처 패널</SheetTitle>{sourcePanel}</SheetContent></Sheet>
+    {isMobile && agentPanel}
     <dialog className="qa-image-dialog" ref={imageDialog} aria-label="내용 이미지 확대" onCancel={e => { e.preventDefault(); setImage(null) }} onClose={() => setImage(null)}>{image && <><button type="button" onClick={() => setImage(null)}>닫기</button><img src={image.url} alt={image.alt} /></>}</dialog>
   </section>
 }
