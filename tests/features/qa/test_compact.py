@@ -66,7 +66,8 @@ def test_auto_compact_before_main_call_when_over_threshold(qa_store, chat_db):
 
 
 def test_mid_turn_compaction_repeats_question():
-    deps = setup(tool("read_skill", name="large"), summary(), tool("list_mails"), EMPTY, context_limit=10000)
+    # 문맥 한도는 메인 모델 요약(A)이 창 안에 드는 값이어야 한다. 시스템 프롬프트가 길어지면 경계를 넘는다.
+    deps = setup(tool("read_skill", name="large"), summary(), tool("list_mails"), EMPTY, context_limit=10500)
     deps.llm.limit = 200000
     from dataclasses import replace
 
