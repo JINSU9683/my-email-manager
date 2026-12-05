@@ -81,7 +81,7 @@ sent_at: "2026-11-07T05:32:10Z"
 from: "김민수 <minsu.kim@example.com>"
 to: ["박지영 <jy.park@example.com>"]
 cc: ["…"]
-triage: indexed            # indexed | record_only
+triage: indexed            # 등재 메일만 문서가 있어 늘 indexed(판정 없는 시험 조립은 pending)
 restored: false
 attachments: 2
 copies: ["받은 편지함", "archive-2026.pst/받은 편지함"]
@@ -243,7 +243,7 @@ derived_from: null
 - 같은 입력이면 같은 파일이 나와야 한다(멱등). 목록 정렬과 frontmatter 키 순서를 고정하고, 생성 시각을 파일에 쓰지 않는다.
 - 파일은 임시 파일에 쓴 뒤 이름 바꾸기로 바꾼다.
 - 메일 Markdown·첨부 텍스트 문서를 다시 만드는 계기: `mail.normalized`, `mail.triaged`, `attachment.text_ready`, `mail.interpreted`(해석 문서 링크), `copy.changed`, `mail.purged`.
-- 메일 해석 문서를 다시 만드는 계기: 그 메일의 요약·이미지 설명·첨부 설명·관계가 바뀔 때와 `mail.triaged`(제외되면 지운다). 바뀌면 `mail.interpreted`를 발행한다.
+- 메일 해석 문서를 다시 만드는 계기: 그 메일의 요약·이미지 설명·첨부 설명·관계가 바뀔 때와 `mail.triaged`(등재가 아니게 되면 지운다). 바뀌면 `mail.interpreted`를 발행한다.
 - 형식이 바뀌면 형식 버전을 올리고 전체를 다시 만든다(5천 통 기준 수 분).
 
 ## 보안
