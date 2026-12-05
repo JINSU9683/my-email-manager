@@ -136,3 +136,20 @@ def test_cli_writes_snapshot_and_diff(env: tuple, tmp_path: Path, capsys: object
     out = capsys.readouterr().out  # type: ignore[attr-defined]
     assert "그대로 2" in out
     assert json.loads(report.read_text(encoding="utf-8"))["unchanged"] == 2
+
+
+def test_snapshot_counts_signed_tail_headerless_quote_as_absent_in_source(env: tuple) -> None:
+    from .synth import SIGNED_TAIL_HTML, SIGNED_TAIL_SENDER
+
+    store, cap, scan, folder = env
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail("tail", subject="RE: 출하", sender=SIGNED_TAIL_SENDER, to=[], minutes=3, html=SIGNED_TAIL_HTML),
+    )
+    store.writer.commit()
+    row = snapshot_mail(Normalizer(store.writer, store.blobs), mid)
+    quotes = [seg for seg in row["segments"] if seg["kind"] == "quote"]
+    assert len(quotes) == 1
+    assert quotes[0]["header"]["absent"] == ["sender", "sent", "to"]

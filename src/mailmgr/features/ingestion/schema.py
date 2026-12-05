@@ -356,3 +356,15 @@ CREATE INDEX merged_restoration_key ON merged_restoration(restored_key);
 """,
     )
 )
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        10,
+        """
+-- 원본에도 머리가 없는 인용(서명 경계의 머리 없는 인용, 2026-12-06 사용자 결정). 파싱 실패 목록에서 빼고
+-- 원본에 없음으로 센다. 정규화 판 26의 다시 정규화가 채운다.
+ALTER TABLE body_block ADD COLUMN header_absent INTEGER NOT NULL DEFAULT 0;
+""",
+    )
+)

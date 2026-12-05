@@ -253,6 +253,9 @@ class Segment:
     text: str
     header: QuoteHeader | None = None
     raw_html: str | None = None  # 진단 화면 전용. DB·로그에 추가로 저장하지 않는다.
+    # 원본에도 머리가 없는 인용(서명 경계의 머리 없는 인용).
+    # 파싱 실패가 아니라 원본에 없음으로 센다(2026-12-06 사용자 결정).
+    header_absent: bool = False
 
 
 def normalize_subject(subject: str | None) -> str:

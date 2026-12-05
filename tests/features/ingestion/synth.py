@@ -114,3 +114,14 @@ def put(cap: Capturer, scan: Scan, folder_id: int, bag: MessageBag, copy_key: st
     _, mail_id = cap.capture(scan, folder_id, ref, lambda: Captured("pst_props", bag, {}))
     assert mail_id is not None
     return mail_id
+
+
+# 서명 경계의 머리 없는 인용(일반화 7c단계):
+# 보낸 사람(가상인) 서명 뒤에 다른 사람의 서명 있는 글이 머리 없이 붙음
+SIGNED_TAIL_HTML = (
+    "<p>고 책임님, 출하 확인 건 공유드립니다.</p>"
+    "<table><tr><td>가상인 매니저</td></tr><tr><td>예시모빌리티㈜ | 품질보증팀</td></tr>"
+    "<tr><td>sender@example.test</td></tr></table>"
+    "<p>확인했습니다. 다음 주에 다시 보겠습니다.</p><p>다른이 드림</p><p>예시모빌리티㈜ 시험팀</p>"
+)
+SIGNED_TAIL_SENDER = ("가상인", "sender@example.test")

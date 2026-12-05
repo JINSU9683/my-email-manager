@@ -3,7 +3,8 @@
 조각이 그 조각을 쓴 사람의 서명 블록으로 끝난 뒤 글이 더 있고, 그 글이 다른 사람의 서명 블록으로 끝나면
 서명 뒤를 머리 없는 인용으로 나눈다. 머리 없이 앞 메일 본문을 붙여 회신한 메일에서 앞 메일의 글과 서명이
 이 조각의 본문·서명으로 섞이던 것을 막는다(v1.3.2 QO-0043·0061·0075). 세 조건(쓴 사람 서명, 뒤 글, 다른
-사람 서명)이 모두 있을 때만 나눈다.
+사람 서명)이 모두 있을 때만 나눈다. 나뉜 인용은 원본에도 머리가 없어 `header_absent`로 표시한다(2026-12-06
+사용자 결정: 파싱 실패가 아니라 원본에 없음).
 """
 
 from __future__ import annotations
@@ -80,6 +81,9 @@ def split_signed_tails(
             out.append(seg)
             continue
         lines = seg.text.split("\n")
-        out.append(Segment(seg.kind, "\n".join(lines[:cut]).rstrip("\n"), seg.header, seg.raw_html))
-        out.append(Segment("quote", "\n".join(lines[cut:]).strip("\n"), None, seg.raw_html))
+        head = "\n".join(lines[:cut]).rstrip("\n")
+        out.append(Segment(seg.kind, head, seg.header, seg.raw_html, seg.header_absent))
+        out.append(
+            Segment("quote", "\n".join(lines[cut:]).strip("\n"), None, seg.raw_html, header_absent=True)
+        )
     return out

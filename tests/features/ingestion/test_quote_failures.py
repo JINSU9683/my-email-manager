@@ -635,3 +635,34 @@ def test_quote_without_sent_in_source_is_left_out_of_failures(env: tuple) -> Non
     assert page["counts"]["total"] == 1
     assert mid not in failing_mails(store.writer)
     assert mid not in failing_mails(store.writer, "sent")
+
+
+def test_signed_tail_headerless_quote_is_left_out_of_failures(env: tuple) -> None:
+    # 2026-12-06 사용자 결정: 서명 경계의 머리 없는 인용(7c)은 원본에도 머리가 없어 원본에 없음으로 센다
+    from mailmgr.features.ingestion.quote_failures import failing_mails, quote_failures
+
+    from .synth import SIGNED_TAIL_HTML, SIGNED_TAIL_SENDER
+
+    store, cap, scan, folder = env
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "tail",
+            subject="RE: 출하 확인",
+            sender=SIGNED_TAIL_SENDER,
+            to=[],
+            minutes=9,
+            html=SIGNED_TAIL_HTML,
+        ),
+    )
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    rows = store.writer.execute(
+        "SELECT kind, quote_header, header_absent FROM body_block WHERE mail_id=? ORDER BY seq", (mid,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("new", None, 0), ("quote", None, 1)]
+    page = quote_failures(store.writer)
+    assert page["items"] == [] and page["counts"]["total"] == 0
+    assert page["counts"]["absent_in_source"] == 1
+    assert failing_mails(store.writer) == []

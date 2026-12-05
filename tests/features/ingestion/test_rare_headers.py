@@ -121,6 +121,8 @@ def test_other_persons_signed_text_after_authors_signature_is_a_headerless_quote
     assert [s.kind for s in segs] == ["quote", "quote"]
     assert segs[0].text == head and segs[0].header.sender_address == AUTHOR.address
     assert segs[1].text == tail and segs[1].header is None
+    # 원본에도 머리가 없는 인용이라 파싱 실패가 아니라 원본에 없음으로 센다(2026-12-06 사용자 결정)
+    assert segs[1].header_absent and not segs[0].header_absent
 
 
 def test_new_body_uses_the_mail_sender_as_author() -> None:

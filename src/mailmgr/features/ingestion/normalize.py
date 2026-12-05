@@ -99,10 +99,11 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 #     인용 끝 서명 줄은 끼워 넣은 답변이 아님,
 #     머리 블록 앞 전달 안내 줄(전달된 메일:)을 경계로 뗌(일반화 8단계)
 # 25: 두 갈래(23·24와 master 23)를 합침. 어느 쪽 데이터든 한 번 다시 정규화한다
+# 26: 서명 경계의 머리 없는 인용에 원본에 머리 없음 표시(body_block.header_absent)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 25
+NORMALIZER_VERSION = 26
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -132,6 +133,7 @@ class Block:
     text: str
     quoted_mail_id: int | None = None
     header: QuoteHeader | None = None
+    header_absent: bool = False  # 원본에도 머리가 없는 인용(Segment.header_absent)
 
 
 class ThreadLookup:
@@ -256,9 +258,18 @@ class Normalizer:
         self._new_text_cache[mail_id] = new_md
         for seq, b in enumerate(blocks):
             self.conn.execute(
-                "INSERT INTO body_block (mail_id, seq, kind, text_md, quoted_mail_id, quote_header)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (mail_id, seq, b.kind, b.text, b.quoted_mail_id, b.header.raw if b.header else None),
+                "INSERT INTO body_block"
+                " (mail_id, seq, kind, text_md, quoted_mail_id, quote_header, header_absent)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    mail_id,
+                    seq,
+                    b.kind,
+                    b.text,
+                    b.quoted_mail_id,
+                    b.header.raw if b.header else None,
+                    int(b.header_absent),
+                ),
             )
         for seq, (digest, origin) in enumerate(images):
             self.conn.execute(
@@ -393,20 +404,20 @@ class Normalizer:
                 # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
                 restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
                 restored = self._restored_mail(seg, mail["subject"]) if restorable else None
-                blocks.append(Block("quote", seg.text, restored, seg.header))
+                blocks.append(Block("quote", seg.text, restored, seg.header, seg.header_absent))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
             lines = seg.text.splitlines()
             ranges = interleaved_lines(seg.text, self._new_text(original), self.signature_anchors)
             if not ranges:
-                blocks.append(Block("quote", seg.text, original, seg.header))
+                blocks.append(Block("quote", seg.text, original, seg.header, seg.header_absent))
                 continue
             keep = [True] * len(lines)
             for a, b in ranges:
                 for i in range(a, b):
                     keep[i] = False
             kept = "\n".join(x for x, k in zip(lines, keep, strict=True) if k)
-            blocks.append(Block("quote", kept, original, seg.header))
+            blocks.append(Block("quote", kept, original, seg.header, seg.header_absent))
             for a, b in ranges:
                 blocks.append(Block("new", "\n".join(lines[a:b]).strip()))
         return blocks
