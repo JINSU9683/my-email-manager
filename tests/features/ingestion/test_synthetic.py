@@ -710,3 +710,127 @@ def test_signature_rows_of_a_quote_are_not_interleaved_answers(
         "SELECT text_md, quoted_mail_id FROM body_block WHERE mail_id = ? AND kind = 'quote'", (reply,)
     ).fetchone()
     assert quote[1] == orig and "경기도 가상시" in quote[0]
+
+
+# ── 인용한 사람의 시간대 후보(quoter_tz, 2026-12-06 사용자 결정) ─────────────────────────
+MARTIN = ("Martin Vogel", "martin@example.test")
+_SCHEDULE = "열충격 시험 일정을 3월 9일로 확정했습니다. 시료는 다음 주에 보내겠습니다."
+
+
+def _with_date(bag, date: str):  # type: ignore[no-untyped-def]
+    from mailmgr.features.ingestion.domain.props import PR_TRANSPORT_HEADERS, Prop
+
+    bag.props[PR_TRANSPORT_HEADERS] = Prop(
+        0x001F, f"Received: from relay\r\nDate: {date}\r\n".encode("utf-16-le")
+    )
+    return bag
+
+
+def _schedule_original(cap: Capturer, scan: Scan, f: int, root: str) -> int:
+    # 2026-03-02 01:00Z(한국 10:00, 중부 유럽 02:00)에 보낸 원본
+    return put(
+        cap,
+        scan,
+        f,
+        mail(
+            "q0",
+            subject="시험 일정",
+            sender=PARK,
+            to=[MARTIN],
+            minutes=60,
+            ci=root,
+            html=f"<p>{_SCHEDULE}</p>",
+        ),
+    )
+
+
+def _quoted(store: Store, mail_id: int) -> list[tuple[int | None, int]]:
+    rows = store.writer.execute(
+        "SELECT b.quoted_mail_id, m.is_restored FROM body_block b LEFT JOIN mail m ON m.id = b.quoted_mail_id"
+        " WHERE b.mail_id = ? AND b.kind = 'quote' ORDER BY b.seq",
+        (mail_id,),
+    ).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+@pytest.mark.parametrize(
+    ("date", "body", "linked"),
+    [
+        ("Mon, 2 Mar 2026 18:00:00 +0100", _SCHEDULE, True),
+        (None, _SCHEDULE, False),  # 시간대 근거가 없으면 임의 시간대를 시도하지 않는다
+        ("Mon, 2 Mar 2026 18:00:00 +0100", "전혀 다른 내용의 글입니다. 회의실 예약을 바꿨습니다.", False),
+    ],
+    ids=["quoter-offset-known", "no-evidence", "body-differs"],
+)
+def test_quote_header_in_quoters_time_zone_links_by_quoter_offset(
+    env: tuple[Store, Capturer, Scan, int], date: str | None, body: str, linked: bool
+) -> None:
+    # 머리 시각은 인용한 사람(Martin, 메일 보낸 사람) 프로그램의 시간대(+01:00)로 적혔고 시간대 표시가 없다.
+    # 회신에 대화 키가 없어(다른 회사 메일 프로그램) 같은 대화 키의 본문 유사도로는 찾지 못한다.
+    store, cap, scan, f = env
+    root = ci_root("qtz")
+    orig = _schedule_original(cap, scan, f, root)
+    bag = mail(
+        "q1",
+        subject="RE: 시험 일정",
+        sender=MARTIN,
+        to=[PARK],
+        minutes=1020,
+        html=html_reply(
+            "Thanks, noted.",
+            [("박지훈", "park@example.test", "2026년 3월 2일 월요일 오전 2:00", f"시험 일정\n{body}")],
+        ),
+    )
+    reply = put(cap, scan, f, _with_date(bag, date) if date else bag)
+    _norm(store, orig, reply)
+    quoted = _quoted(store, reply)
+    assert len(quoted) == 1
+    assert (quoted[0] == (orig, 0)) is linked
+    if not linked:
+        assert quoted[0][1] == 1  # 원본을 못 찾아 복원(시각은 머리 시각을 PC 시간대로)
+
+
+def test_nested_quote_uses_the_outer_quote_senders_offset(env: tuple[Store, Capturer, Scan, int]) -> None:
+    # 두 번째 인용 머리는 바로 바깥 인용의 보낸 사람(Martin) 프로그램 시간대로 적혔다. Martin의 시간대는
+    # 메일함에 있는 Martin의 다른 메일 전송 헤더로 안다.
+    store, cap, scan, f = env
+    root = ci_root("qtz2")
+    orig = _schedule_original(cap, scan, f, root)
+    other = put(
+        cap,
+        scan,
+        f,
+        _with_date(
+            mail(
+                "q-other", subject="다른 건", sender=MARTIN, to=[LEE], minutes=5, html="<p>다른 건입니다.</p>"
+            ),
+            "Mon, 2 Mar 2026 01:05:00 +0100",
+        ),
+    )
+    html = html_reply(
+        "Martin 메일 공유드립니다.",
+        [
+            (
+                "Martin Vogel",
+                "martin@example.test",
+                "2026년 3월 3일 화요일 오전 2:00",
+                "RE: 시험 일정\nThanks, noted.",
+            ),
+            ("박지훈", "park@example.test", "2026년 3월 2일 월요일 오전 2:00", f"시험 일정\n{_SCHEDULE}"),
+        ],
+    )
+    fwd = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "q2",
+            subject="FW: RE: 시험 일정",
+            sender=LEE,
+            to=[KIM],
+            minutes=2000,
+            html=html,
+        ),
+    )
+    _norm(store, orig, other, fwd)
+    assert _quoted(store, fwd)[1] == (orig, 0)

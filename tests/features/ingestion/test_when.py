@@ -7,7 +7,7 @@ from datetime import datetime
 
 import pytest
 
-from mailmgr.features.ingestion.domain.when import Alternative, When, parse_when
+from mailmgr.features.ingestion.domain.when import Alternative, When, parse_when, transport_offset
 
 AT = datetime(2026, 11, 12, 13, 0)
 
@@ -103,3 +103,21 @@ def test_whole_reads_a_bare_timestamp(value: str, expected: datetime) -> None:
 )
 def test_whole_rejects_annotations(value: str) -> None:
     assert parse_when(value, whole=True) is None
+
+
+# ── 인용한 사람의 시간대 근거: 전송 헤더 Date 오프셋(2026-12-06 사용자 결정) ─────────────
+@pytest.mark.parametrize(
+    ("headers", "offset"),
+    [
+        ("Received: from a\r\nDate: Mon, 2 Mar 2026 18:00:00 +0100\r\nSubject: x", 60),
+        ("Date: Fri, 21 Aug 2026 10:00:00 +0900", 540),
+        ("Date: Mon, 17 Aug 2026 02:10:00 -0430 (VET)", -270),
+        ("Subject: x\r\nDate:\r\n Tue, 01 Sep 2026 09:00:00 +0800", 480),  # 접힌 머리
+        ("Subject: 날짜 없음", None),
+        ("Date: 알 수 없음", None),
+        ("Date: Mon, 2 Mar 2026 18:00:00 -0000", None),  # 시간대를 모른다는 표시(RFC 5322)
+        ("", None),
+    ],
+)
+def test_transport_offset(headers: str, offset: int | None) -> None:
+    assert transport_offset(headers) == offset

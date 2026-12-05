@@ -11,17 +11,20 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from email.utils import parsedate_tz
 from typing import Literal
 
-AlternativeReason = Literal["day_month", "hour_lost"]
+AlternativeReason = Literal["day_month", "hour_lost", "quoter_tz"]
 
 
 @dataclass(frozen=True)
 class Alternative:
-    """달리 읽은 시각. day_month: 일/월 순서를 바꿈, hour_lost: 깨진 머리라 12시간 차이."""
+    """달리 읽은 시각. day_month: 일/월 순서를 바꿈, hour_lost: 깨진 머리라 12시간 차이,
+    quoter_tz: 머리를 쓴 사람의 알려진 시간대로 읽음(`offset`, 2026-12-06 사용자 결정)."""
 
     local: datetime
     reason: AlternativeReason
+    offset: int | None = None  # 이 후보를 읽을 시간대(UTC에서 동쪽으로 분). 없으면 머리의 시간대를 쓴다
 
 
 @dataclass(frozen=True)
@@ -243,3 +246,24 @@ def _hour(h: int, ampm: str | None) -> int:
     if not pm and h == 12:
         return 0
     return h
+
+
+_DATE_LINE_RE = re.compile(r"^Date:[ \t]*(.*(?:\r?\n[ \t]+.*)*)", re.I | re.M)
+
+
+def transport_offset(headers: str | None) -> int | None:
+    """전송 헤더 `Date:`의 시간대(UTC에서 동쪽으로 분). 없거나 읽지 못하거나 `-0000`(모름)이면 None.
+
+    인용 머리를 쓴 사람의 메일 프로그램 시간대 근거다
+    (2026-12-06 사용자 결정, 수집 설계 "인용한 사람의 시간대 후보").
+    """
+    match = _DATE_LINE_RE.search(headers or "")
+    if match is None:
+        return None
+    value = " ".join(match.group(1).split())
+    parsed = parsedate_tz(value)
+    if parsed is None or parsed[9] is None:
+        return None
+    if parsed[9] == 0 and re.search(r"-0000\b", value):
+        return None
+    return int(parsed[9]) // 60

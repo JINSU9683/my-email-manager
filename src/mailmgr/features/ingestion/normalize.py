@@ -14,7 +14,7 @@ import hashlib
 import logging
 import sqlite3
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from functools import partial
 from time import perf_counter
@@ -60,6 +60,7 @@ from mailmgr.features.ingestion.domain.threads import (
     parent_index,
     references,
 )
+from mailmgr.features.ingestion.domain.when import Alternative, transport_offset
 from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split_html
 
 # 5: 본문 링크 주소를 `글자 (주소)`로 남김
@@ -100,10 +101,11 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 #     머리 블록 앞 전달 안내 줄(전달된 메일:)을 경계로 뗌(일반화 8단계)
 # 25: 두 갈래(23·24와 master 23)를 합침. 어느 쪽 데이터든 한 번 다시 정규화한다
 # 26: 서명 경계의 머리 없는 인용에 원본에 머리 없음 표시(body_block.header_absent)
+# 27: 시간대 없는 인용 머리에 인용한 사람의 알려진 시간대(전송 헤더 Date) 후보(quoter_tz)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 26
+NORMALIZER_VERSION = 27
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -214,6 +216,7 @@ class Normalizer:
         self.blobs = blobs
         self.local_tz = local_tz
         self._new_text_cache: dict[int, str] = {}
+        self._offset_cache: dict[str, int | None] = {}  # 주소별 전송 헤더 시간대(인용한 사람의 시간대 후보)
         self.lookup = lookup
         self.signature_anchors = signature_anchors
         self.timing = NormalizeTiming()
@@ -395,11 +398,14 @@ class Normalizer:
     # --- 인용 --------------------------------------------------------------------------------
     def _resolve_quotes(self, mail: sqlite3.Row, segments: list[Segment]) -> list[Block]:
         blocks: list[Block] = []
+        # 인용 머리를 쓴 사람: 첫 인용은 메일의 보낸 사람, 그 뒤는 바로 바깥 인용 머리의 보낸 사람(주소)
+        quoter: str | None = mail["sender_address"]
         for seg in segments:
             if seg.kind == "new":
                 blocks.append(Block("new", seg.text))
                 continue
-            original = self._find_original(mail, seg)
+            original = self._find_original(mail, seg, quoter)
+            quoter = seg.header.sender_address if seg.header is not None else None
             if original is None:
                 # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
                 restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
@@ -422,11 +428,15 @@ class Normalizer:
                 blocks.append(Block("new", "\n".join(lines[a:b]).strip()))
         return blocks
 
-    def _original_by_header(self, mail: sqlite3.Row, h: QuoteHeader, local: datetime) -> int | None:
+    def _original_by_header(
+        self, mail: sqlite3.Row, h: QuoteHeader, local: datetime, text: str = ""
+    ) -> int | None:
         """머리의 보낸 사람·시각·제목으로 원본을 찾는다(수집 설계 "인용 블록과 원본 맞추기").
 
         보낸 사람(주소, 없으면 이름) 다음에 대리 발송의 담당자로 찾는다. 일/월 순서가 모호한 날짜는 제목이
         같은 원본만 보고, 한 해석에서만 원본이 나올 때 잇는다. 깨진 머리의 12시간 후보는 앞 시각부터 찾는다.
+        인용한 사람의 시간대 후보(quoter_tz)는 인용 본문(`text`)과 새 본문이 비슷한 원본이 하나뿐일 때만
+        잇는다.
         """
         people = [p for p in (Person(h.sender_name, h.sender_address), h.sender_representing) if p]
         keys = [
@@ -438,12 +448,26 @@ class Normalizer:
         ordered = any(a.reason == "day_month" for a in h.sent_alternatives)
         if ordered and not want:
             return None  # 날짜 순서를 알 수 없고 제목도 없으면 머리만으로는 잇지 않는다
-        times = [local, *(a.local for a in h.sent_alternatives)]
+        times = [
+            (local, h.sent_offset, None),
+            *(
+                (a.local, a.offset if a.offset is not None else h.sent_offset, a.reason)
+                for a in h.sent_alternatives
+            ),
+        ]
         for sql, value in keys:
             found: set[int] = set()
-            for at in times:
-                sent = self._to_utc(at, h.sent_offset)
+            for at, offset, reason in times:
+                sent = self._to_utc(at, offset)
                 hits = self._header_hits(mail, sql, value, sent, want)
+                if reason == "quoter_tz":
+                    hits = [
+                        r
+                        for r in hits
+                        if similarity(text, self._new_text(int(r["id"]))) >= SIMILARITY_THRESHOLD
+                    ]
+                    if len(hits) != 1:
+                        continue  # 보낸 사람·제목·본문까지 맞는 원본이 하나뿐일 때만 이 후보로 잇는다
                 if not hits:
                     continue
                 best = int(min(hits, key=lambda r: (abs(_ts(r["sent_at"]) - _ts(sent)), r["id"]))["id"])
@@ -465,14 +489,15 @@ class Normalizer:
         self.timing.header_seconds += perf_counter() - begun
         return [r for r in rows if not want or normalize_subject(r["subject"]) == want]
 
-    def _find_original(self, mail: sqlite3.Row, seg: Segment) -> int | None:
+    def _find_original(self, mail: sqlite3.Row, seg: Segment, quoter: str | None = None) -> int | None:
         h = seg.header
-        if (
-            h is not None
-            and h.sent_local is not None
-            and (found := self._original_by_header(mail, h, h.sent_local))
-        ):
-            return found
+        if h is not None and h.sent_local is not None:
+            if found := self._original_by_header(mail, h, h.sent_local, seg.text):
+                return found
+            # 못 찾았을 때만 인용한 사람의 시간대 근거를 읽는다(원본 묶음 읽기가 드물게)
+            hq = self._with_quoter_tz(h, h.sent_local, quoter)
+            if hq is not h and (found := self._original_by_header(mail, hq, h.sent_local, seg.text)):
+                return found
         # 머리 블록으로 못 찾으면 같은 대화 키의 메일과 본문 유사도로 찾는다
         key = conversation_key(mail["conversation_index"])
         if key is None or not seg.text.strip():
@@ -950,6 +975,46 @@ class Normalizer:
     def _mail(self, mail_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mail_id,)).fetchone()
         return row
+
+    def _with_quoter_tz(self, h: QuoteHeader, local: datetime, quoter: str | None) -> QuoteHeader:
+        """시간대 없는 머리에, 머리를 쓴 사람의 알려진 시간대가 PC 시간대와 다르면 그 시간대로 읽은 후보를
+        더한다. 2026-12-06 사용자 결정(수집 설계 "인용한 사람의 시간대 후보"). 근거 없이 다른 시간대를
+        시도하지 않는다.
+        """
+        if h.sent_offset is not None or not quoter:
+            return h
+        offset = self._known_offset(quoter)
+        if offset is None or offset == self._pc_offset(local):
+            return h
+        return replace(h, sent_alternatives=(*h.sent_alternatives, Alternative(local, "quoter_tz", offset)))
+
+    def _known_offset(self, address: str) -> int | None:
+        """이 주소가 보낸 메일함 메일(최근 5통)의 전송 헤더 Date 시간대. 하나로 모일 때만 쓴다."""
+        key = address.casefold()
+        if key in self._offset_cache:
+            return self._offset_cache[key]
+        seen: set[int] = set()
+        rows = self.conn.execute(
+            "SELECT * FROM mail WHERE is_restored = 0 AND lower(sender_address) = ?"
+            " ORDER BY sent_at DESC, id DESC LIMIT 5",
+            (key,),
+        ).fetchall()
+        for row in rows:
+            try:
+                headers = self.load_bag(row).text(PR_TRANSPORT_HEADERS)
+            except Exception as error:  # 원본을 못 읽는 메일은 근거에서 뺀다
+                logger.debug("시간대 근거 원본 읽기 실패 mail=%s: %s", row["id"], type(error).__name__)
+                continue
+            if (offset := transport_offset(headers)) is not None:
+                seen.add(offset)
+        found = seen.pop() if len(seen) == 1 else None
+        self._offset_cache[key] = found
+        return found
+
+    def _pc_offset(self, local: datetime) -> int:
+        aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()
+        delta = aware.utcoffset()
+        return int(delta.total_seconds()) // 60 if delta is not None else 0
 
     def _to_utc(self, local: datetime, offset: int | None = None) -> str:
         """머리 시각을 UTC로. 머리에 시간대가 적혀 있으면 그것을, 없으면 PC 시간대를 쓴다."""
