@@ -3,6 +3,7 @@ import { Brain, ChevronDown, Sparkles } from 'lucide-react'
 import { request } from './http'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { TextShimmer } from './components/prompt-kit/text-shimmer'
+import { formatCompactTokens } from './lib/format-tokens'
 import { CompactingLine, CompactionMarker, type Compaction } from './qa-context'
 import { ToolActivity } from './qa-activity'
 import { activityStatus, activitySummary, indexToolActivity, isSubagent, recordedAgentSummary, toolLabel, type QaEvent, type QaProcess } from './qa-events'
@@ -47,8 +48,11 @@ function Thinking({ text, live, seconds }: { text: string; live: boolean; second
 // 인용 표시를 뺀 본문. 마지막 초안이 최종 답과 같으면 과정에서 다시 보이지 않는다.
 const plain = (text: string) => text.replace(/\[(\d+)\](\(#cite-[\d-]+\))?/g, '').replace(/\s+/g, ' ').trim()
 
-const count = (value: number) => value.toLocaleString('ko-KR')
-const subagentTokens = (tokens?: QaEvent['tokens']) => typeof tokens === 'object' && (tokens.input ?? 0) + (tokens.output ?? 0) > 0 ? `입력 ${count(tokens.input ?? 0)} · 출력 ${count(tokens.output ?? 0)}` : ''
+function subagentTokens(tokens?: QaEvent['tokens']) {
+  if (!tokens || typeof tokens !== 'object') return ''
+  const { input = 0, output = 0 } = tokens
+  return input + output > 0 ? `입력 ${formatCompactTokens(input)} · 출력 ${formatCompactTokens(output)}` : ''
+}
 
 export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOpenAgent }: {
   turn: { id: number; status: string; process: QaProcess; events?: QaEvent[]; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; truncated?: boolean }

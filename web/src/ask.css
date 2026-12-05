@@ -21,7 +21,9 @@
   .qa-turn { min-width: 0; overflow-wrap: anywhere; }
   .qa-question { background: var(--secondary); border: 1px solid var(--border); border-radius: 16px 16px 4px 16px; padding: 12px 18px; max-width: 85%; white-space: pre-wrap; font-size: 15px; }
   .qa-process-collapse { margin-block: 16px; }
-  .qa-process-trigger { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 6px; border-radius: 6px; color: var(--muted-foreground); cursor: pointer; font-size: 13px; }
+  .qa-process-collapse[data-state="closed"] { display: flex; align-items: center; gap: 8px; }
+  .qa-process-collapse[data-state="closed"] > .qa-progress { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qa-process-trigger { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; min-height: 28px; padding: 3px 6px; border-radius: 6px; color: var(--muted-foreground); cursor: pointer; font-size: 13px; }
   .qa-process-trigger:hover { color: var(--foreground); background: var(--accent); }
   .qa-process-trigger:focus-visible { outline: 2px solid var(--ring); }
   .qa-process-content[data-state="closed"] { display: none; }

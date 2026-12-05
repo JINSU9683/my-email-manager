@@ -4,6 +4,7 @@ import { Button } from './components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from './components/ui/dialog'
 import { Textarea } from './components/ui/textarea'
+import { formatCompactTokens } from './lib/format-tokens'
 
 // 문맥 관리 설계 "화면"·"문맥 내역"·"수동 압축". 모든 글은 글자 그대로 보인다(링크·HTML을 만들지 않는다).
 export type ContextPart = { key: string; tokens: number }
@@ -19,7 +20,7 @@ const INSTRUCTIONS_MAX = 500
 // 전체 한도는 문맥 창(num_ctx)이다. 자동 압축까지 남은 비율은 부풀리지 않게 내림한다.
 function contextLabel(value: ContextValue): { text: string; level: 'normal' | 'warning' | 'critical' } {
   const limit = Math.max(1, value.limit)
-  let text = `문맥 ${value.estimated ? '약 ' : ''}${count(value.tokens)} / ${count(value.limit)}토큰`
+  let text = `문맥 ${value.estimated ? '약 ' : ''}${formatCompactTokens(value.tokens)} / ${formatCompactTokens(value.limit)}토큰`
   if (value.auto_compact === false) return { text: `${text} · 자동 압축 꺼짐`, level: 'normal' }
   const left = Math.max(0, Math.floor((value.threshold - value.tokens) * 100 / limit))
   if (left > WARNING) return { text, level: 'normal' }

@@ -539,18 +539,21 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.expect(s.page.get_by_role("button", name=re.compile(r"문맥"))).to_have_count(0)
     submit(s, finish=False)
     context = s.page.get_by_role("button", name=re.compile(r"문맥"))
-    s.expect(context).to_have_text("문맥 37,000 / 100,000토큰")
+    s.expect(context).to_have_text("문맥 37k.0 / 100k.0토큰")
+    for tokens, display in ((999, "999"), (1000, "1k.0")):
+        s.event(dict(type="context", tokens=tokens, limit=100000, threshold=100000, estimated=True))
+        s.expect(context).to_have_text(f"문맥 약 {display} / 100k.0토큰")
     for tokens in (88000, 96000):
         s.event(dict(type="context", tokens=tokens, limit=100000, threshold=100000, estimated=True))
         s.expect(context).to_have_text(
-            f"문맥 약 {tokens:,} / 100,000토큰 · 자동 압축까지 {(100000 - tokens) // 1000}%"
+            f"문맥 약 {tokens // 1000}k.0 / 100k.0토큰 · 자동 압축까지 {(100000 - tokens) // 1000}%"
         )
     s.expect(context).to_have_class(re.compile(r"qa-context-critical"))
     s.release.set()
     s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
     value.update(context_value(96000))
     s.page.reload()
-    s.expect(context).to_have_text("문맥 96,000 / 100,000토큰 · 자동 압축까지 4%")
+    s.expect(context).to_have_text("문맥 96k.0 / 100k.0토큰 · 자동 압축까지 4%")
     root = Path(".pytest_cache/qa-context-screen")
     root.mkdir(parents=True, exist_ok=True)
     settled_screenshot(s, root / "warning-light.png")
@@ -571,7 +574,7 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.page.keyboard.press("Escape")
     value.update(context_value(enabled=False))
     s.page.reload()
-    s.expect(context).to_have_text("문맥 37,000 / 100,000토큰 · 자동 압축 꺼짐")
+    s.expect(context).to_have_text("문맥 37k.0 / 100k.0토큰 · 자동 압축 꺼짐")
     s.page.get_by_role("button", name="새 대화", exact=True).click()
     s.expect(context).to_have_count(0)
 
@@ -702,6 +705,12 @@ def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
     s.expect(process).not_to_be_visible()
     s.expect(turn.get_by_text("납품 일정은?", exact=True)).to_be_visible()
     s.expect(s.page.get_by_role("button", name="중지", exact=True)).to_be_enabled()
+    status = turn.get_by_role("status")
+    s.event(dict(type="stage", node="tools"))
+    s.expect(status).to_have_text(re.compile(r"^근거 찾는 중 · \d+초$"))
+    s.expect(status).not_to_have_text(status.inner_text())
+    s.event(dict(type="stage", node="compose"))
+    s.expect(status).to_have_text(re.compile(r"^답변 정리 중 · \d+초$"))
 
     s.event(dict(type="tool_end", id="count", status="done", summary={"count": 2}))
     s.event(dict(type="tool_start", id="skill", name="read_skill", args={"name": "reply"}))
@@ -711,6 +720,7 @@ def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
     s.release.set()
     answer = turn.get_by_role("region", name="최종 답변")
     s.expect(answer).to_be_visible()
+    s.expect(status).to_have_count(0)
     s.expect(process).not_to_be_visible()
     toggle.click()
     s.expect(process.get_by_text("합성 메일을 셉니다.", exact=True)).to_be_visible()
@@ -1233,7 +1243,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     assert time.monotonic() - started < (2 if fallback else 1)
     process = s.page.locator(".qa-process")
     s.expect(process).to_contain_text("같은 조건 재호출")
-    s.expect(process).to_contain_text("입력 8,120 · 출력 640")
+    s.expect(process).to_contain_text("입력 8k.1 · 출력 640")
     s.expect(process).to_contain_text("<b>초안</b> **글자** [링크](https://external.invalid)")
     s.expect(process).to_contain_text("되돌림 · 출처 없는 문장 3개")
     s.expect(process).to_contain_text("첫 조각 · 둘째 조각")
@@ -1249,7 +1259,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     def shown():
         s.expect(process).to_contain_text("<b>초안</b> **글자** [링크](https://external.invalid)")
         s.expect(process).to_contain_text("되돌림 · 출처 없는 문장 3개")
-        s.expect(process).to_contain_text("입력 8,120 · 출력 640")
+        s.expect(process).to_contain_text("입력 8k.1 · 출력 640")
         s.expect(process.get_by_role("button", name=re.compile(r"^과정 · "))).to_have_count(0)
         removed.evaluate("e => { e.open = true }")
         s.expect(process).to_contain_text("<b>뺀 문장</b>")
@@ -1568,10 +1578,10 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
     s.release.set()
     selected = s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")
     s.expect(selected).to_be_enabled()
-    s.expect(s.page.get_by_role("button", name="문맥 37,000 / 100,000토큰", exact=True)).to_be_visible()
+    s.expect(s.page.get_by_role("button", name="문맥 37k.0 / 100k.0토큰", exact=True)).to_be_visible()
     selected.click()
     s.page.get_by_role("menuitemradio", name="gemma4:e4b").click()
-    s.expect(s.page.get_by_role("button", name="문맥 37,000 / 65,536토큰", exact=True)).to_be_visible()
+    s.expect(s.page.get_by_role("button", name="문맥 37k.0 / 65k.5토큰", exact=True)).to_be_visible()
 
 
 def test_draft_numbered_by_order_and_running_tool_label_once(screen):
