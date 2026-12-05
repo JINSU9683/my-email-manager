@@ -64,6 +64,13 @@ def main(argv: list[str] | None = None) -> None:
     run = sub.add_parser("run", help="정기 수집·야간 처리·지금 동기화")
     run.add_argument("kind", choices=["hourly", "nightly", "sync"])
     run.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    ingest_parser = sub.add_parser("ingest", help="가져오기(적재) 평가")
+    ingest = ingest_parser.add_subparsers(dest="ingest_cmd", required=True)
+    ingest_eval = ingest.add_parser("eval", help="배포본의 적재 정답으로 정규화 결과를 항목별로 측정")
+    ingest_eval.add_argument("--data-dir", type=Path, required=True, help="그 배포본을 가져온 데이터 폴더")
+    ingest_eval.add_argument("--release", type=Path, required=True, help="배포본 폴더(ingest_gold_v2·v3)")
+    ingest_eval.add_argument("--report", type=Path, help="보고서 JSON(번호와 틀린 모양만)")
+    ingest_eval.add_argument("--base", type=Path, help="비교할 기준 보고서 JSON")
     search = sub.add_parser("search", help="검색 품질 평가").add_subparsers(dest="search_cmd", required=True)
     search_eval = search.add_parser("eval", help="평가 세트로 검색 지표 측정")
     search_eval.add_argument("--data-dir", type=Path, help="데이터 폴더")
@@ -258,6 +265,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(remaining)
     if common_args.config_dir:
         os.environ["MAILMGR_CONFIG_DIR"] = str(common_args.config_dir.resolve())
+
+    if args.command == "ingest":
+        from mailmgr.app.ingest_eval_cli import ingest_eval_command
+
+        if code := ingest_eval_command(args.data_dir, args.release, args.report, args.base):
+            sys.exit(code)
+        return
 
     if args.command == "search":
         code = _search_eval(args)
