@@ -9,11 +9,12 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem,
 type MainStage = { stage: string; endpoint: string; model: string }
 
 // 입력창에서 메인 에이전트(qa_main)의 연결·모델만 바꾼다. 설정 → 에이전트의 단계 저장과 같은 API다.
-export function MainModelPicker({ disabled, onError, open, onOpenChange }: {
+export function MainModelPicker({ disabled, onError, open, onOpenChange, onSaved }: {
   disabled: boolean
   onError: (message: string) => void
   open: boolean
   onOpenChange: (open: boolean) => void
+  onSaved: () => void | Promise<void>
 }) {
   const portalContainer = usePortalContainer()
   const [current, setCurrent] = useState<MainStage | null>(null)
@@ -34,6 +35,7 @@ export function MainModelPicker({ disabled, onError, open, onOpenChange }: {
     try {
       const saved = await request<MainStage>('/llm/stages/qa_main', { endpoint: item.endpoint, model: item.model }, undefined, 'PUT')
       setCurrent(saved)
+      await onSaved()
     } catch (e) { onError(e instanceof Error ? e.message : '메인 에이전트 모델을 바꾸지 못했습니다.') } finally { setSaving(false) }
   }
   const endpoints = [...new Set(models.map(m => m.endpoint))]
