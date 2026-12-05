@@ -834,3 +834,97 @@ def test_nested_quote_uses_the_outer_quote_senders_offset(env: tuple[Store, Capt
     )
     _norm(store, orig, other, fwd)
     assert _quoted(store, fwd)[1] == (orig, 0)
+
+
+def _tz_header_html(new: str, name: str, addr: str, date: str, subject: str, body: str) -> str:
+    # 시간대가 적힌 Apple 전달 머리(GMT+1 등)
+    return (
+        f"<p>{new}</p>"
+        f'<div><br><blockquote type="cite"><p>전달된 메일:<br><b>보낸 사람:</b> {name} &lt;{addr}&gt;<br>'
+        f"<b>제목:</b> {subject}<br><b>날짜:</b> {date}<br><b>받는 사람:</b> 독자 &lt;r@example.test&gt;</p>"
+        f"<p>{body}</p></blockquote></div>"
+    )
+
+
+def _martin_reply(cap: Capturer, scan: Scan, f: int, date: str | None = None) -> int:
+    bag = mail(
+        "q1",
+        subject="RE: 시험 일정",
+        sender=MARTIN,
+        to=[PARK],
+        minutes=1020,
+        html=html_reply(
+            "Thanks, noted.",
+            [("박지훈", "park@example.test", "2026년 3월 2일 월요일 오전 2:00", f"시험 일정\n{_SCHEDULE}")],
+        ),
+    )
+    return put(cap, scan, f, _with_date(bag, date) if date else bag)
+
+
+@pytest.mark.parametrize(
+    ("ev_date", "reply_date", "linked"),
+    [
+        ("February 20, 2026 at 9:00:00 AM GMT+1", None, True),  # 다른 메일에서 Martin이 쓴 시간대 있는 머리
+        ("February 20, 2026 at 9:00:00 AM GMT+2", "Mon, 2 Mar 2026 18:00:00 +0100", False),  # 근거가 엇갈림
+    ],
+    ids=["header-written-by-quoter", "conflicting-evidence"],
+)
+def test_quoter_offset_from_headers_the_quoter_wrote(
+    env: tuple[Store, Capturer, Scan, int], ev_date: str, reply_date: str | None, linked: bool
+) -> None:
+    store, cap, scan, f = env
+    orig = _schedule_original(cap, scan, f, ci_root("qtz3"))
+    evidence = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "q-ev",
+            subject="FW: 부품 목록",
+            sender=MARTIN,
+            to=[LEE],
+            minutes=3,
+            html=_tz_header_html(
+                "FYI", "Anna Keller", "anna@example.test", ev_date, "부품 목록", "목록입니다."
+            ),
+        ),
+    )
+    reply = _martin_reply(cap, scan, f, reply_date)
+    _norm(store, orig, evidence, reply)
+    assert (_quoted(store, reply)[0] == (orig, 0)) is linked
+
+
+def test_quoter_offset_from_another_header_in_the_same_mail(env: tuple[Store, Capturer, Scan, int]) -> None:
+    # 李伟처럼 한 사슬 안에서 같은 사람이 머리 둘을 썼다: Martin이 쓴 머리 하나(맨 안쪽)에만 시간대가 있다
+    store, cap, scan, f = env
+    orig = _schedule_original(cap, scan, f, ci_root("qtz4"))
+    html = html_reply(
+        "Martin 메일 공유드립니다.",
+        [
+            (
+                "Martin Vogel",
+                "martin@example.test",
+                "2026년 3월 3일 화요일 오전 2:00",
+                "RE: 시험 일정\nThanks, noted.",
+            ),
+            ("박지훈", "park@example.test", "2026년 3월 2일 월요일 오전 2:00", f"시험 일정\n{_SCHEDULE}"),
+            (
+                "Martin Vogel",
+                "martin@example.test",
+                "2026년 2월 27일 금요일 오후 6:00",
+                "일정 문의\n일정 알려 주세요.",
+            ),
+        ],
+    )
+    html = html.replace(
+        "</div></body></html>",
+        _tz_header_html(
+            "", "김도윤", "kim@example.test", "February 26, 2026 at 9:00:00 AM GMT+1", "문의", "확인 부탁"
+        )
+        + "</div></body></html>",
+    )
+    fwd = put(
+        cap, scan, f, mail("q5", subject="FW: RE: 시험 일정", sender=LEE, to=[KIM], minutes=2000, html=html)
+    )
+    _norm(store, orig, fwd)
+    assert _quoted(store, fwd)[1] == (orig, 0)
