@@ -1,4 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import remarkGfm from 'remark-gfm'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
 import { HttpError, cachedRequest, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
 import { AnswerMarkdown } from './markdown.tsx'
@@ -61,10 +64,12 @@ const byMailFirst = (citations: Citation[]) => [...citations.filter(c => c.mail)
 // 누적 토큰 줄은 보이지 않는다(문맥 관리 설계 "화면"). 턴 누적은 평가·벤치마크에만 쓴다.
 
 type Segment = { verified: boolean; text: string }
-// 최종 답변의 조각. answer_md에는 근거 확인을 통과한 단위만 있으므로, 통과하지 못한 단위를
-// 다음 통과 단위가 시작하는 자리(줄 머리의 목록·인용 표지 앞)에 끼운다. 찾지 못하면 뒤에 둔다.
+const answerParser = unified().use(remarkParse).use(remarkGfm)
+
+// 확인되지 않은 문장은 다음 통과 단위 앞에 둔다. 표·목록 같은 블록은 통째로 그린다.
 function answerSegments(markdown: string, units: AnswerUnit[]): Segment[] {
   if (!units.some(u => !u.verified)) return [{ verified: true, text: markdown }]
+  const blocks = answerParser.parse(markdown).children.filter(node => node.type !== 'paragraph')
   const result: Segment[] = []
   let cursor = 0
   let from = 0
@@ -82,8 +87,13 @@ function answerSegments(markdown: string, units: AnswerUnit[]): Segment[] {
     if (at < 0) continue
     from = at + needle.length
     if (!pending.length) continue
-    const line = markdown.lastIndexOf('\n', at - 1) + 1
-    if (/^[\s>#*+\-\d.)|]*$/.test(markdown.slice(line, at))) at = line
+    const blockStart = blocks.find(({ position }) => {
+      const start = position?.start.offset
+      const end = position?.end.offset
+      return start !== undefined && end !== undefined && start <= at && at < end
+    })?.position?.start.offset
+    const line = markdown.lastIndexOf('\n', (blockStart ?? at) - 1) + 1
+    if (blockStart !== undefined || /^[\s>#*+\-\d.)|]*$/.test(markdown.slice(line, at))) at = line
     flush(Math.max(cursor, at))
   }
   flush(markdown.length)

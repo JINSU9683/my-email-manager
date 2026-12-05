@@ -763,6 +763,53 @@ def test_final_answer_marks_unverified_in_place_and_copies_verified_only(screen)
     settled_screenshot(s, root / "answer-dark.png")
 
 
+@pytest.mark.parametrize(
+    ("markdown", "structure", "rows"),
+    [
+        (
+            "## 납품 현황\n\n"
+            "| 차종 | 현황 |\n| --- | --- |\n"
+            "| 합성 A | 출고 완료 [1](#cite-1-0) |\n"
+            "| 합성 B | 생산 중 [1](#cite-1-0) |",
+            "table",
+            "tbody tr",
+        ),
+        (
+            "## 납품 현황\n\n1. 합성 A 출고 완료 [1](#cite-1-0)\n2. 합성 B 생산 중 [1](#cite-1-0)",
+            "ol",
+            "li",
+        ),
+    ],
+    ids=("table", "ordered-list"),
+)
+def test_unverified_notice_keeps_answer_block_intact(screen, markdown, structure, rows):
+    s = screen
+    s.answer = markdown
+    s.answer_units = (
+        {"text": "임시 일정은 확인되지 않았습니다.", "verified": False, "citations": []},
+        {"text": "합성 A", "verified": True, "citations": [1]},
+        {"text": "다음 주 일정은 확인되지 않았습니다.", "verified": False, "citations": []},
+        {"text": "합성 B", "verified": True, "citations": [1]},
+    )
+    submit(s)
+    card = s.page.get_by_role("region", name="최종 답변")
+    for refresh in (False, True):
+        if refresh:
+            s.page.reload()
+        block = card.locator(structure)
+        s.expect(block).to_have_count(1)
+        s.expect(block.locator(rows)).to_have_count(2)
+        s.expect(block.get_by_role("button", name="출처 1 열기")).to_have_count(2)
+        body = card.inner_text()
+        assert (
+            body.index("납품 현황")
+            < body.index("임시 일정은 확인되지 않았습니다.")
+            < body.index("다음 주 일정은 확인되지 않았습니다.")
+            < body.index("합성 A")
+            < body.index("합성 B")
+        )
+
+
 def test_new_conversation_accepts_a_queued_turn(screen):
     s = screen
     submit(s, finish=False)
