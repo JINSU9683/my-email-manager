@@ -28,6 +28,7 @@ LABELS = {
     "image": "본문 이미지",
     "table": "표",
     "thread_merge_cases": "스레드 병합 사례",
+    "parser_cases": "파서 사례",
 }
 _EXTRA_LABELS = {
     "mean_similarity": "평균 유사도",

@@ -18,7 +18,16 @@ from typing import Any
 from mailmgr.features.ingestion.domain.quotes import normalize_subject, similarity
 
 GOLD_SECTIONS = frozenset(
-    {"schema_version", "release", "originals", "threads", "duplicates", "resends", "thread_merge_cases"}
+    {
+        "schema_version",
+        "release",
+        "originals",
+        "threads",
+        "duplicates",
+        "resends",
+        "thread_merge_cases",
+        "parser_cases",
+    }
 )
 SIGNATURE_MIN = 0.9
 NEW_BODY_MIN = 0.95
@@ -46,6 +55,7 @@ class AppQuote:
 
     text_md: str
     quoted_mail_id: int | None
+    header_raw: str | None = None  # 저장된 인용 머리 원문(`body_block.quote_header`)
 
 
 @dataclass(frozen=True)
@@ -134,7 +144,7 @@ def _depth_bucket(depth: int) -> str:
 
 
 @dataclass
-class _Item:
+class Item:
     total: int = 0
     correct: int = 0
     failures: list[dict[str, Any]] = field(default_factory=list)
@@ -181,14 +191,14 @@ class _Scorer:
             for block in o.get("quote_blocks", []):
                 self.headers[block["original"]].append(block.get("header") or {})
         self.match: dict[str, int] = {}
-        self.restore = _Item()
+        self.restore = Item()
         self.missing: list[str] = []
         self.extra: list[int] = []
         self._match_pst()
         self._match_restored()
 
-    def thread_merge_cases(self) -> _Item:
-        item = _Item()
+    def thread_merge_cases(self) -> Item:
+        item = Item()
         by_key = {
             message_key(mail.message_id): mail
             for mail in self.mails.values()
@@ -378,8 +388,8 @@ class _Scorer:
         item.extra["should_not_restore_count"] = len(item.extra.get("should_not_restore", []))
 
     # --- 항목 ---------------------------------------------------------------
-    def signature(self) -> _Item:
-        item = _Item()
+    def signature(self) -> Item:
+        item = Item()
         for oid, mid in self.match.items():
             sig = (self.originals[oid].get("body") or {}).get("signature") or {}
             fmt = sig.get("format") or "none"
@@ -396,8 +406,8 @@ class _Scorer:
                 item.add(ok, oid=oid, mail_id=mid, kind=kind, format=fmt, source=source)
         return item
 
-    def new_body(self) -> _Item:
-        item = _Item()
+    def new_body(self) -> Item:
+        item = Item()
         scores: list[float] = []
         for oid, mid in self.match.items():
             body = self.originals[oid].get("body") or {}
@@ -422,8 +432,8 @@ class _Scorer:
             return self.match.get(original), True
         return None, False
 
-    def quote_link(self) -> _Item:
-        item = _Item()
+    def quote_link(self) -> Item:
+        item = Item()
         for oid, o in self.originals.items():
             mid = self.match.get(oid)
             if not o.get("in_pst") or mid is None:
@@ -458,8 +468,8 @@ class _Scorer:
                     item.add(False, oid=oid, mail_id=mid, kind=kind, **groups)
         return item
 
-    def subject(self) -> _Item:
-        item = _Item()
+    def subject(self) -> Item:
+        item = Item()
         for oid, mid in self.match.items():
             o = self.originals[oid]
             got = self.mails[mid].subject or ""
@@ -478,8 +488,8 @@ class _Scorer:
             item.add(ok, oid=oid, mail_id=mid, kind="broken" if "�" in got else "different", source=source)
         return item
 
-    def thread(self) -> _Item:
-        item = _Item()
+    def thread(self) -> Item:
+        item = Item()
         app_thread = {mid: self.mails[mid].thread_id for mid in self.match.values()}
         gold_of: dict[int, str] = {}
         members: dict[str, list[str]] = {}
@@ -558,8 +568,8 @@ class _Scorer:
         o = self.originals.get(oid) or {}
         return bool(o.get("in_pst")) or self.recoverable(oid)
 
-    def duplicate(self) -> _Item:
-        item = _Item()
+    def duplicate(self) -> Item:
+        item = Item()
         for d in self.gold.get("duplicates", []):
             mid = self.match.get(d["oid"])
             got = self.mails[mid].copies if mid is not None else 0
@@ -577,8 +587,8 @@ class _Scorer:
             item.add(ok, oid="+".join(r.get("oids", [])), mail_id=None, kind="merged", reason="resend")
         return item
 
-    def attachment(self) -> _Item:
-        item = _Item()
+    def attachment(self) -> Item:
+        item = Item()
         files_total = files_found = 0
         for oid, mid in self.match.items():
             o = self.originals[oid]
@@ -598,8 +608,8 @@ class _Scorer:
         item.extra["file_recall"] = round(files_found / files_total, 4) if files_total else None
         return item
 
-    def image(self) -> _Item:
-        item = _Item()
+    def image(self) -> Item:
+        item = Item()
         present = role_ok = content_as_decorative = 0
         for oid, mid in self.match.items():
             o = self.originals[oid]
@@ -641,8 +651,8 @@ class _Scorer:
         )
         return item
 
-    def table(self) -> _Item:
-        item = _Item()
+    def table(self) -> Item:
+        item = Item()
         cells_total = cells_ok = 0
         for oid, mid in self.match.items():
             o = self.originals[oid]
@@ -683,6 +693,11 @@ def evaluate(gold: Mapping[str, Any], mails: Sequence[AppMail]) -> dict[str, Any
     }
     if "thread_merge_cases" in gold:
         items["thread_merge_cases"] = scorer.thread_merge_cases()
+    if "parser_cases" in gold:
+        # 파서 사례 채점은 이 모듈의 자료형을 쓰므로 순환 import를 피해 여기서 읽는다.
+        from mailmgr.features.ingestion.domain.gold_parser_eval import score_parser_cases
+
+        items["parser_cases"] = score_parser_cases(gold, mails)
     return {
         "gold_schema": gold.get("schema_version"),
         "items": {name: item.report() for name, item in items.items()},
@@ -701,7 +716,7 @@ def compare(base: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
     한쪽에서만 판정된 번호(짝을 잃거나 새로 얻은 메일)는 `only_one_side`로 따로 센다.
     """
     out: dict[str, Any] = {}
-    names = (*ITEMS, "thread_merge_cases")
+    names = (*ITEMS, "thread_merge_cases", "parser_cases")
     for name in names:
         if name not in base.get("items", {}) and name not in new.get("items", {}) and name not in ITEMS:
             continue
