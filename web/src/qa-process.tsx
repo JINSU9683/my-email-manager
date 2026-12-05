@@ -6,12 +6,12 @@ import { TextShimmer } from './components/prompt-kit/text-shimmer'
 import { formatCompactTokens } from './lib/format-tokens'
 import { CompactingLine, CompactionMarker, type Compaction } from './qa-context'
 import { ToolActivity } from './qa-activity'
-import { activityStatus, activitySummary, indexToolActivity, isSubagent, recordedAgentSummary, toolLabel, type QaEvent, type QaProcess } from './qa-events'
+import { activityStatus, activitySummary, indexToolActivity, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
 
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
 // 모델 대기 줄의 이름. 서브 에이전트 호출도 model_start를 내므로 단계별로 부른다.
-const MODELS: Record<string, string> = { qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_digest_rank: '기간 정리 고르기', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류', qa_image: '이미지 모델' }
+const MODELS: Record<string, string> = { qa_main: '메인 에이전트', ...SUBAGENT_STAGE_LABELS, qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_digest_rank: '기간 정리 고르기', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류', qa_image: '이미지 모델' }
 // Stored events may predate the stage rename.
 MODELS.qa_reader = MODELS.qa_explore
 MODELS.qa_evidence = MODELS.qa_semantic_search

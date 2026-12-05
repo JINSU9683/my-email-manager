@@ -34,6 +34,10 @@ export function toolLabel(name?: string): string {
   if (!name) return '도구'
   return Object.hasOwn(TOOLS, name) ? `${name}(${TOOLS[name]})` : name
 }
+export const SUBAGENT_STAGE_LABELS = {
+  qa_semantic_search: toolLabel('semantic_search'),
+  qa_explore: toolLabel('explore'),
+}
 export const isSubagent = (name?: string) => name === 'semantic_search' || name === 'explore'
 
 export function activitySummary(summary?: QaEvent['summary'], includeZero = false) {

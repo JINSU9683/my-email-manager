@@ -1619,9 +1619,12 @@ def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
     s.event(dict(type="model_start", stage="qa_semantic_search", call=2))
-    s.expect(s.page.get_by_text("근거 찾기 생각 중", exact=False)).to_be_visible()
+    s.expect(s.page.get_by_text("semantic_search(근거 찾기) 생각 중", exact=False)).to_be_visible()
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
     s.event(dict(type="model_end", stage="qa_semantic_search", call=2, status="ok"))
+    s.event(dict(type="model_start", stage="qa_explore", call=3))
+    s.expect(s.page.get_by_text("explore(읽기/탐색) 생각 중", exact=False)).to_be_visible()
+    s.event(dict(type="model_end", stage="qa_explore", call=3, status="ok"))
     s.release.set()
     s.expect(s.page.locator(".qa-answer")).to_be_visible()
 

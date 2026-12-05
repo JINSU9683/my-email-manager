@@ -7,7 +7,7 @@ status: draft
 
 # SECURITY.md
 
-Last Updated: 2026-11-23
+Last Updated: 2026-12-05
 
 회사 메일을 다루는 1인용 로컬 앱의 보안 정책과 위협 모델이다. 근거 결정은 [ADR-0012](design-docs/adr/0012-network-managed-api-access.md)(LLM 접근 제한)과 [ADR-0004](design-docs/adr/0004-outlook-access-and-ingestion.md)(Outlook 접근)이다.
 
