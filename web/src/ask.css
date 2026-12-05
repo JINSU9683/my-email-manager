@@ -77,9 +77,7 @@
   /* 최종 답변 카드: 받아들여진 답만 테두리로 구분한다. */
   .qa-final { border-top: 1px solid var(--border); padding: 12px 0 4px; }
   .qa-final-title { font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
-  .qa-unverified { margin-block: 12px; line-height: 1.75; font-size: 15px; white-space: pre-wrap; }
-  .qa-unverified-text { color: var(--muted-foreground); opacity: .75; }
-  .qa-unverified-tag { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px dashed var(--border); border-radius: 6px; font-size: 11px; line-height: 18px; color: var(--muted-foreground); white-space: nowrap; vertical-align: 1px; }
+  .qa-unverified { margin-block: 12px; line-height: 1.75; font-size: 15px; white-space: pre-wrap; color: var(--muted-foreground); opacity: .75; }
   /* 채팅 바의 문맥 표시. 자동 압축까지 20% 이하 경고색, 5% 이하 강조색. */
   .qa-root .qa-context { color: var(--muted-foreground); font-weight: 400; }
   .qa-root .qa-context-warning { color: oklch(0.55 0.14 65); }

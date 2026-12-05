@@ -595,10 +595,10 @@ function AskContent() {
                   compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
                   onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
                 {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
-                  {/* 받아들여진 답만 카드로 구분한다. 근거 확인을 통과하지 못한 문장은 빼지 않고 흐린 글자와 표지로 제자리에 둔다. */}
+                  {/* 근거 확인을 통과하지 못한 문장은 흐린 회색 글자로 표시한다. */}
                   <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
                     {segments.map((segment, n) => segment.verified ? <AnswerMarkdown key={n} text={segment.text} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
-                      : <p key={n} className="qa-unverified"><span className="qa-unverified-text">{segment.text}</span><span className="qa-unverified-tag">근거 확인 안 됨</span></p>)}
+                      : <p key={n} className="qa-unverified">{segment.text}</p>)}
                   </section>
                   <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
