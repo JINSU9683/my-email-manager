@@ -79,7 +79,8 @@ from mailmgr.features.ingestion.timing import NormalizeTiming
 # 18: 그룹웨어 발신 줄에서 주소 없는 이름과 미국식 날짜·시간대를 나누어 읽음
 # 19: 글자 구분선과 수평선만 남은 빈 인용 조각을 제거
 # 20: 괄호 시각과 발신 주소를 따로 읽고, 읽을 수 없는 날짜 항목을 유효한 괄호 시각으로 대체
-# 21: 겹친 머리 항목·회의 일정 항목(위치·When 등)이 앞 값에 붙지 않음, 이름과 콜론을 따로 굵게 한 머리,
+# 21: 겹친 머리 항목·모르는 이름 항목(회의 일정의 위치 등)이 앞 값에 붙지 않음,
+#     머리 줄의 Markdown 꾸밈을 벗김,
 #     Gmail 머리글 줄의 <br> 줄바꿈 유지, 머리 항목 없는 Outlook 회신 표시에서 자르지 않음
 NORMALIZER_VERSION = 21
 NORMALIZE = "ingestion.normalize"

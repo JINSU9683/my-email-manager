@@ -70,11 +70,6 @@ _FIELD = {
         "중요도",
         "Importance",
         "Organization",
-        # 회의 일정 항목(2026-12-05): 값이 앞 항목(보낸 날짜·제목)에 이어 붙지 않게 경계로만 읽는다.
-        "위치",
-        "Location",
-        "Where",
-        "When",
     ),
 }
 _FIELD_SUFFIX = {"from": "From", "sent": "Sent|Date", "to": "To", "cc": "Cc", "subject": "Subject"}
@@ -90,7 +85,7 @@ _FIELD_RE = {
     key: re.compile(
         r"^\s*+\**+\s*+(?:"
         + "|".join(_field_label(key, n) for n in names)
-        + r")(?:\s*+\*)*+\s*+[:：]\**+\s*+(.*)$",
+        + r")\s*+\**+\s*+[:：]\**+\s*+(.*)$",
         re.I,
     )
     for key, names in _FIELD.items()
@@ -225,6 +220,67 @@ _TZ_NAMES = {"gmt": 0, "utc": 0, "z": 0, "kst": 540, "jst": 540}
 _DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[A-Za-z]+|\S", re.I)
 # 숫자 날짜: '/'는 미국식 월/일/연, '.'은 유럽식 일.월.연. 연-월-일은 _ISO_DATE_RE가 먼저 읽는다.
 _NUM_DATE_RE = re.compile(r"(?<![\d./])(\d{1,2})([/.])(\d{1,2})\2(\d{4})(?![\d./])")
+
+
+# 모르는 이름 줄: 글자로 시작하는 16자 이하 낱말·공백(영문 괄호 표기 허용) + 콜론 + 100자 이하 값.
+_UNKNOWN_RE = re.compile(
+    r"^\s*+(?P<label>[^\W\d_](?:[^\W_]|[ ](?=[^\W_])){0,15}+)"
+    r"\s*+(?:\([A-Za-z ]{1,20}\))?\s*+[:：]\s*+(?P<value>.*)$"
+)
+_NOT_LABELS = frozenset(
+    {"re", "fw", "fwd", "aw", "sv", "tr", "회신", "답장", "전달", "http", "https", "mailto"}
+)
+# Markdown 꾸밈: 강조(`**`·`__`)와 백슬래시 이스케이프
+_EMPHASIS_RE = re.compile(r"\*\*|__")
+_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()<>#+.!|\-])")
+
+
+@dataclass(frozen=True)
+class Label:
+    """머리 줄 하나: 항목(from·sent·to·cc·subject·ignored·unknown)과 값.
+
+    `guessed`는 이름이 깨져 값의 모양으로 정한 항목이다.
+    """
+
+    key: str
+    value: str
+    guessed: bool = False
+
+
+def plain_line(line: str) -> str:
+    """머리 줄 읽기 전에 Markdown 꾸밈을 벗긴다(HTML 강조·이스케이프가 남긴 흔적)."""
+    return _EMPHASIS_RE.sub("", _ESCAPE_RE.sub(r"\1", line))
+
+
+def read_label(line: str, seen: Collection[str] = ()) -> Label | None:
+    """한 줄이 머리 줄이면 항목과 값. 아는 이름 → 깨진 글자 되돌리기 → 깨진 이름 추정 → 모르는 이름 순서다."""
+    text = plain_line(line)
+    if (match := _match_field_with_fallback(text)) is not None:
+        return Label(match[0], match[1].strip())
+    if (lost := _lost_field(text, seen)) is not None:
+        return Label(lost[0], lost[1].strip(), guessed=True)
+    unknown = _UNKNOWN_RE.match(text)
+    if (
+        unknown is not None
+        and unknown["label"].lower() not in _NOT_LABELS
+        and not unknown["value"].startswith("//")
+        and len(unknown["value"]) <= 100
+    ):
+        return Label("unknown", unknown["value"].strip())
+    return None
+
+
+def _unknown_fits(lines: list[str], j: int, limit: int) -> bool:
+    """j번째 줄부터 이어진 모르는 이름 줄들이 머리에 들 수 있다: 그 뒤가 빈 줄·끝이거나 아는 머리 줄이다."""
+    k = j
+    while (
+        k < len(lines)
+        and k < limit
+        and (label := read_label(lines[k])) is not None
+        and label.key == "unknown"
+    ):
+        k += 1
+    return k >= len(lines) or not lines[k].strip() or _line_key(lines[k], ()) is not None
 
 
 @dataclass(frozen=True)
@@ -395,15 +451,14 @@ def parse_header(text: str) -> QuoteHeader:
         if not line.strip():
             current = None
             continue
-        match = _match_field_with_fallback(line)
-        guessed = None if match is not None else _lost_field(line, fields)
-        if match := match or guessed:
-            current, value = match
-            if current == "ignored":
-                current = None
+        label = read_label(line, fields)
+        if label is not None:
+            current = label.key
+            if current in ("ignored", "unknown"):
+                current = None  # 무시할 항목·모르는 이름은 경계일 뿐 값을 모으지 않는다
             elif current not in fields:
-                fields[current] = _header_value(value)
-                if guessed is not None:
+                fields[current] = _header_value(label.value)
+                if label.guessed:
                     lost.add(current)
             else:
                 current = None  # 겹친 항목(회의 일정의 "날짜:" 등)과 그 이어진 줄은 앞 값에 붙이지 않는다
@@ -528,10 +583,9 @@ def header_starts(line: str) -> bool:
 
 
 def _line_key(line: str, seen: Collection[str]) -> str | None:
-    if (key := header_field(line)) is not None:
-        return key
-    guessed = _lost_field(line, seen)
-    return guessed[0] if guessed is not None else None
+    """아는 머리 줄(깨진 이름 추정 포함)의 항목. 모르는 이름 줄과 머리 줄이 아닌 줄은 None."""
+    label = read_label(line, seen)
+    return label.key if label is not None and label.key != "unknown" else None
 
 
 def parse_wrote(line: str) -> QuoteHeader:
@@ -638,10 +692,20 @@ def _spaced_header_block(lines: list[str], k: int) -> tuple[list[str], int] | No
                 break
             j = ahead
         key = _line_key(lines[j], seen)
+        unknown = (
+            key is None
+            and bool(block)
+            and lines[j - 1].strip() != ""
+            and (label := read_label(lines[j])) is not None
+            and label.key == "unknown"
+            and _unknown_fits(lines, j, k + 129)
+        )
         if key is not None:
             current = key
             if key != "ignored":
                 seen.add(key)
+        elif unknown:
+            current = "ignored"  # 빈 줄 없이 머리에 붙은 모르는 이름 줄
         elif current != "ignored" or not _ignored_continuation(lines[j], lines[j + 1 : k + 65]):
             break
         block.append(lines[j])
@@ -702,7 +766,8 @@ def _match_field_with_fallback(line: str) -> tuple[str, str] | None:
 
 
 def header_field(line: str) -> str | None:
-    match = _match_field_with_fallback(line)
+    """이름을 읽을 수 있는 아는 머리 줄의 항목(깨진 이름 추정과 모르는 이름은 빼고)."""
+    match = _match_field_with_fallback(plain_line(line))
     return match[0] if match is not None else None
 
 
@@ -734,6 +799,12 @@ def _header_block_at(lines: list[str], i: int) -> int:
     current = first
     while j < len(lines) and j - i <= 64:
         key = _line_key(lines[j], seen)
+        if key is None and lines[j].strip() and _unknown_fits(lines, j, i + 65):
+            label = read_label(lines[j])
+            if label is not None and label.key == "unknown":
+                current = "ignored"  # 모르는 이름 줄: 경계로 받고 필수 항목에는 세지 않는다
+                j += 1
+                continue
         if key is None:
             # 제목은 빈 줄 또는 다음 항목까지 이어질 수 있다. 본문과 머리글의 빈 줄은 보존한다.
             if not lines[j].strip():
