@@ -3,19 +3,20 @@ import { Brain, ChevronDown, Sparkles } from 'lucide-react'
 import { request } from './http'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { TextShimmer } from './components/prompt-kit/text-shimmer'
+import { formatCompactTokens } from './lib/format-tokens'
 import { CompactingLine, CompactionMarker, type Compaction } from './qa-context'
 import { ToolActivity } from './qa-activity'
-import { activityStatus, activitySummary, indexToolActivity, isSubagent, recordedAgentSummary, toolLabel, type QaEvent, type QaProcess } from './qa-events'
+import { activityStatus, activitySummary, indexToolActivity, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
 
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
 // 모델 대기 줄의 이름. 서브 에이전트 호출도 model_start를 내므로 단계별로 부른다.
-const MODELS: Record<string, string> = { qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_digest_rank: '기간 정리 고르기', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류', qa_image: '이미지 모델' }
+const MODELS: Record<string, string> = { qa_main: '메인 에이전트', ...SUBAGENT_STAGE_LABELS, qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_digest_rank: '기간 정리 고르기', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류', qa_image: '이미지 모델' }
 // Stored events may predate the stage rename.
 MODELS.qa_reader = MODELS.qa_explore
 MODELS.qa_evidence = MODELS.qa_semantic_search
 
-// 초안은 접지 않고 전부 보인다(문맥 관리 설계 "모델 글과 답변 표시").
+// 실행 과정을 펼치면 초안 본문을 전부 보인다.
 function Draft({ attempt, text, live }: { attempt: number; text: string; live: boolean }) {
   return <div className="qa-draft" data-live={live || undefined}><p>근거 확인 전 초안 {attempt}</p>
     <div className="qa-draft-body">{text}</div>
@@ -47,10 +48,12 @@ function Thinking({ text, live, seconds }: { text: string; live: boolean; second
 // 인용 표시를 뺀 본문. 마지막 초안이 최종 답과 같으면 과정에서 다시 보이지 않는다.
 const plain = (text: string) => text.replace(/\[(\d+)\](\(#cite-[\d-]+\))?/g, '').replace(/\s+/g, ' ').trim()
 
-const count = (value: number) => value.toLocaleString('ko-KR')
-const subagentTokens = (tokens?: QaEvent['tokens']) => typeof tokens === 'object' && (tokens.input ?? 0) + (tokens.output ?? 0) > 0 ? `입력 ${count(tokens.input ?? 0)} · 출력 ${count(tokens.output ?? 0)}` : ''
+function subagentTokens(tokens?: QaEvent['tokens']) {
+  if (!tokens || typeof tokens !== 'object') return ''
+  const { input = 0, output = 0 } = tokens
+  return input + output > 0 ? `입력 ${formatCompactTokens(input)} · 출력 ${formatCompactTokens(output)}` : ''
+}
 
-// 턴 과정은 접지 않고 대화 흐름에 펼친다. 생각만 한 줄로 접는다(문맥 관리 설계 "모델 글과 답변 표시").
 export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOpenAgent }: {
   turn: { id: number; status: string; process: QaProcess; events?: QaEvent[]; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; truncated?: boolean }
   traceEnabled: boolean; answer?: string | null; compactions?: Compaction[]
@@ -84,7 +87,7 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       const seconds = Math.max(0, Math.round((end?.t ?? parts.at(-1)?.t ?? event.t) - event.t))
       if (text) rows.push({ key: event.seq, content: <Thinking text={text} live={live} seconds={seconds} /> })
     }
-    // 메인이 도구 호출과 함께 쓴 글. 접지 않고 글자 그대로 보인다(Markdown·링크로 바꾸지 않는다).
+    // 메인이 도구 호출과 함께 쓴 글은 Markdown으로 그리지 않는다.
     if (event.type === 'assistant_text' && !spoken.has(event.call ?? 0)) {
       const call = event.call ?? 0
       spoken.add(call)
@@ -107,13 +110,12 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       const preview = typeof core === 'string' && core.length > 80 ? core.slice(0, 80) + '…' : core
       const meta = [
         skill ? '자동 로딩' : event.forced ? '자동' : '', end?.repeated ? '같은 조건 재호출' : '',
-        skill ? '' : preview,
+        skill && typeof args.name === 'string' ? `/${args.name}` : preview,
         end?.seconds != null && end.seconds >= 0.1 ? `${end.seconds.toFixed(1)}초` : '', subagentTokens(end?.tokens),
       ].filter(Boolean).join(' · ')
-      const name = skill ? `스킬 /${String(args.name ?? '')}` : toolLabel(event.name)
       const status = skill && end?.status === 'done' && !call?.skill ? 'unknown' : activityStatus(turn.status, call?.skill ?? end ?? call?.result)
       const summary = agent && !call?.result ? recordedAgentSummary(end?.summary) : activitySummary((call?.result ?? end)?.summary, !!call?.result)
-      rows.push({ key: event.seq, content: <ToolActivity name={name} status={status} args={args}
+      rows.push({ key: event.seq, content: <ToolActivity name={toolLabel(event.name)} status={status} args={args}
         summary={summary} meta={meta}
         onOpen={agent ? click => onOpenAgent(event.seq, click.currentTarget) : undefined} /> })
     }

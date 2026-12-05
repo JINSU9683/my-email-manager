@@ -20,7 +20,14 @@
   .qa-chat-content { width: 100%; max-width: 780px; margin-inline: auto; padding: 32px 24px; gap: 44px; }
   .qa-turn { min-width: 0; overflow-wrap: anywhere; }
   .qa-question { background: var(--secondary); border: 1px solid var(--border); border-radius: 16px 16px 4px 16px; padding: 12px 18px; max-width: 85%; white-space: pre-wrap; font-size: 15px; }
-  .qa-process { margin-block: 16px; font-size: 13px; }
+  .qa-process-collapse { margin-block: 16px; }
+  .qa-process-collapse[data-state="closed"] { display: flex; align-items: center; gap: 8px; }
+  .qa-process-collapse[data-state="closed"] > .qa-progress { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qa-process-trigger { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; min-height: 28px; padding: 3px 6px; border-radius: 6px; color: var(--muted-foreground); cursor: pointer; font-size: 13px; }
+  .qa-process-trigger:hover { color: var(--foreground); background: var(--accent); }
+  .qa-process-trigger:focus-visible { outline: 2px solid var(--ring); }
+  .qa-process-content[data-state="closed"] { display: none; }
+  .qa-process { margin-block-start: 6px; font-size: 13px; }
   .qa-process summary { cursor: pointer; }
   .qa-process button { cursor: pointer; }
   .qa-process pre, .qa-notices pre, .qa-query pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-variant-ligatures: none; font-size: 12px; }
@@ -36,7 +43,6 @@
   .qa-thinking-body { margin-top: 6px; border-left: 2px solid var(--border); padding: 4px 12px; max-height: 288px; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; line-height: 24px; color: var(--muted-foreground); }
   .qa-progress, .qa-notices { color: var(--muted-foreground); font-size: 12px; font-variant-numeric: tabular-nums; }
   .qa-notices p { margin-block: 6px; }
-  /* 턴 과정은 접지 않고 대화 흐름에 펼친다. */
   .qa-process-row { margin-block: 6px; }
   .qa-process-row > p { color: var(--muted-foreground); }
   .qa-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 15px; color: var(--foreground); margin-block: 12px; }
@@ -77,9 +83,7 @@
   /* 최종 답변 카드: 받아들여진 답만 테두리로 구분한다. */
   .qa-final { border-top: 1px solid var(--border); padding: 12px 0 4px; }
   .qa-final-title { font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
-  .qa-unverified { margin-block: 12px; line-height: 1.75; font-size: 15px; white-space: pre-wrap; }
-  .qa-unverified-text { color: var(--muted-foreground); opacity: .75; }
-  .qa-unverified-tag { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px dashed var(--border); border-radius: 6px; font-size: 11px; line-height: 18px; color: var(--muted-foreground); white-space: nowrap; vertical-align: 1px; }
+  .qa-unverified { margin-block: 12px; line-height: 1.75; font-size: 15px; white-space: pre-wrap; color: var(--muted-foreground); opacity: .75; }
   /* 채팅 바의 문맥 표시. 자동 압축까지 20% 이하 경고색, 5% 이하 강조색. */
   .qa-root .qa-context { color: var(--muted-foreground); font-weight: 400; }
   .qa-root .qa-context-warning { color: oklch(0.55 0.14 65); }

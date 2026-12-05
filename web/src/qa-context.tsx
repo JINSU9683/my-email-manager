@@ -4,6 +4,7 @@ import { Button } from './components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from './components/ui/dialog'
 import { Textarea } from './components/ui/textarea'
+import { formatCompactTokens } from './lib/format-tokens'
 
 // 문맥 관리 설계 "화면"·"문맥 내역"·"수동 압축". 모든 글은 글자 그대로 보인다(링크·HTML을 만들지 않는다).
 export type ContextPart = { key: string; tokens: number }
@@ -16,10 +17,10 @@ const WARNING = 20
 const CRITICAL = 5
 const INSTRUCTIONS_MAX = 500
 
-// 사용률은 창(num_ctx) 대비, 자동 압축까지는 압축 한계까지 남은 몫이다. 남은 몫은 부풀리지 않게 내림한다.
+// 전체 한도는 문맥 창(num_ctx)이다. 자동 압축까지 남은 비율은 부풀리지 않게 내림한다.
 function contextLabel(value: ContextValue): { text: string; level: 'normal' | 'warning' | 'critical' } {
   const limit = Math.max(1, value.limit)
-  let text = `문맥 ${value.estimated ? '약 ' : ''}${Math.round(value.tokens * 100 / limit)}%`
+  let text = `문맥 ${value.estimated ? '약 ' : ''}${formatCompactTokens(value.tokens)} / ${formatCompactTokens(value.limit)}토큰`
   if (value.auto_compact === false) return { text: `${text} · 자동 압축 꺼짐`, level: 'normal' }
   const left = Math.max(0, Math.floor((value.threshold - value.tokens) * 100 / limit))
   if (left > WARNING) return { text, level: 'normal' }
@@ -52,7 +53,7 @@ export function ContextBar({ value, disabled, onCompact, open, onOpenChange }: {
   const [instructions, setInstructions] = useState('')
   const label = contextLabel(value)
   return <>
-    <Button variant="ghost" size="sm" className={`qa-context qa-context-${label.level} tabular-nums`} onClick={() => onOpenChange(true)}>{label.text}</Button>
+    <Button variant="ghost" size="sm" className={`qa-context qa-context-${label.level} h-auto min-h-8 max-w-full whitespace-normal text-left tabular-nums`} onClick={() => onOpenChange(true)}>{label.text}</Button>
     <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setAsking(true)}>압축</Button>
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="qa-context-details" aria-describedby={undefined}>

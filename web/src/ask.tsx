@@ -1,4 +1,8 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { ChevronDown } from 'lucide-react'
+import remarkGfm from 'remark-gfm'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
 import { HttpError, cachedRequest, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
 import { AnswerMarkdown } from './markdown.tsx'
@@ -7,6 +11,7 @@ import './ask.css'
 import { QaRoot } from './components/qa-root'
 import { usePortalContainer } from './components/qa-root'
 import { SidebarProvider, SidebarTrigger } from './components/ui/sidebar'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './components/ui/collapsible'
 import { Sheet, SheetContent, SheetTitle } from './components/ui/sheet'
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from './components/ui/resizable'
 import { ChatContainerRoot, ChatContainerContent } from './components/prompt-kit/chat-container'
@@ -18,7 +23,7 @@ import { Button } from './components/ui/button'
 import { ConversationSidebar } from './qa-sidebar'
 import { ProcessView } from './qa-process'
 import { AgentActivityPanel } from './qa-activity'
-import { agentActivity, type QaEvent, type QaProcess } from './qa-events'
+import { agentActivity, SUBAGENT_STAGE_LABELS, type QaEvent, type QaProcess } from './qa-events'
 import { CompactingLine, CompactionMarker, ContextBar, type Compaction, type ContextValue } from './qa-context'
 import { searchedBeforeStart, searchedText } from './lib/searched'
 import { useIsMobile } from './hooks/use-mobile'
@@ -39,10 +44,12 @@ type Turn = { id: number; conversation_id: number; question: string; status: str
 type Conversation = { id: number; title: string; turns: Turn[]; compactions?: Compaction[] }
 type Title = { id: number; title: string; running: boolean; updated_at: string }
 type Selection = { turnId: number; number: number; mail: Mail | null; excerpt?: Excerpt }
-const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', agent: '질문 검토 중', tools: '근거 찾는 중', fallback: '찾은 근거 정리 중', verify: '근거 확인 중', finalize: '답변 정리 중', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류' }
+const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약 중', agent: '질문 검토 중', tools: '근거 찾는 중', fallback: '찾은 근거 정리 중', verify: '근거 확인 중', finalize: '답변 정리 중', compose: '답변 정리 중', qa_main: '메인 에이전트', ...SUBAGENT_STAGE_LABELS, qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류' }
 const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.', compact_failed: '대화를 압축하지 못해 줄인 문맥으로 이어 갔습니다.', general_answer: '메일 자료가 아닌 일반 지식으로 답했습니다.' }
 const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.', context_full: '문맥이 가득 차 더 진행할 수 없습니다. 새 대화를 시작하세요.' }
 const routeId = () => Number(/^#ask\/(\d+)$/.exec(window.location.hash)?.[1]) || null
+// 질문 API와 같은 유니코드 문자 단위로 한도 초과를 검사한다.
+const QUESTION_TOO_LONG = /^.{2001}/su
 // 진행 중인 턴은 처음 받은 elapsed_s가 아니라 시작 시각에서 센다(2026-11-26 e2e: "0초"에 멈춰 보였다).
 const seconds = (turn: Turn, now = Date.now()) => Math.floor(turn.status === 'running' ? Math.max(0, (now - Date.parse(turn.started_at)) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date(now).toISOString()) - Date.parse(turn.started_at)) / 1000))
 // 진행 줄은 새 사건이 없어도 1초마다 다시 그린다.
@@ -61,10 +68,12 @@ const byMailFirst = (citations: Citation[]) => [...citations.filter(c => c.mail)
 // 누적 토큰 줄은 보이지 않는다(문맥 관리 설계 "화면"). 턴 누적은 평가·벤치마크에만 쓴다.
 
 type Segment = { verified: boolean; text: string }
-// 최종 답변의 조각. answer_md에는 근거 확인을 통과한 단위만 있으므로, 통과하지 못한 단위를
-// 다음 통과 단위가 시작하는 자리(줄 머리의 목록·인용 표지 앞)에 끼운다. 찾지 못하면 뒤에 둔다.
+const answerParser = unified().use(remarkParse).use(remarkGfm)
+
+// 확인되지 않은 문장은 다음 통과 단위 앞에 둔다. 표·목록 같은 블록은 통째로 그린다.
 function answerSegments(markdown: string, units: AnswerUnit[]): Segment[] {
   if (!units.some(u => !u.verified)) return [{ verified: true, text: markdown }]
+  const blocks = answerParser.parse(markdown).children.filter(node => node.type !== 'paragraph')
   const result: Segment[] = []
   let cursor = 0
   let from = 0
@@ -82,8 +91,13 @@ function answerSegments(markdown: string, units: AnswerUnit[]): Segment[] {
     if (at < 0) continue
     from = at + needle.length
     if (!pending.length) continue
-    const line = markdown.lastIndexOf('\n', at - 1) + 1
-    if (/^[\s>#*+\-\d.)|]*$/.test(markdown.slice(line, at))) at = line
+    const blockStart = blocks.find(({ position }) => {
+      const start = position?.start.offset
+      const end = position?.end.offset
+      return start !== undefined && end !== undefined && start <= at && at < end
+    })?.position?.start.offset
+    const line = markdown.lastIndexOf('\n', (blockStart ?? at) - 1) + 1
+    if (blockStart !== undefined || /^[\s>#*+\-\d.)|]*$/.test(markdown.slice(line, at))) at = line
     flush(Math.max(cursor, at))
   }
   flush(markdown.length)
@@ -128,7 +142,7 @@ function AskContent() {
   const [selectedCommand, setSelectedCommand] = useState<string | null>(null)
   const composer = useRef<HTMLDivElement>(null)
   const question = chip ? '/' + chip.name + ' ' + draft : draft
-  const maxDraft = 2000 - (chip ? chip.name.length + 2 : 0)
+  const tooLong = QUESTION_TOO_LONG.test(question)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
@@ -182,9 +196,17 @@ function AskContent() {
   }
   const refreshTitles = async () => setTitles((await request<{ items: Title[] }>('/qa/conversations')).items)
   // 턴이나 압축이 끝나면 문맥 표시와 압축 기록을 다시 읽는다.
+  const refreshContextUsage = (cid: number) => request<ContextValue>(`/qa/conversations/${cid}/context`)
+    .then(value => { if (routeId() === cid) setContext(value) }).catch(() => {})
   const refreshContext = (cid: number) => {
-    void request<ContextValue>(`/qa/conversations/${cid}/context`).then(value => { if (routeId() === cid) setContext(value) }).catch(() => {})
+    void refreshContextUsage(cid)
     void request<Conversation>(`/qa/conversations/${cid}`).then(value => setConversation(current => current?.id === cid ? { ...current, compactions: value.compactions } : current)).catch(() => {})
+  }
+  const refreshAfterModelChange = () => {
+    const cid = routeId()
+    if (cid === null) return
+    setContext(null)
+    return refreshContextUsage(cid)
   }
 
   useEffect(() => {
@@ -377,6 +399,7 @@ function AskContent() {
     }
   }
   const submit = async () => {
+    if (tooLong) return
     const command = leadingCommand(question, commands)
     if (command?.item.kind === 'builtin') {
       await runBuiltin(command.item.name, command.rest)
@@ -516,8 +539,9 @@ function AskContent() {
   }
   // 실행 중에는 메인 호출이 끝날 때마다 오는 context 사건으로 표시를 갱신한다.
   const live = running ? (running.events ?? []).filter(e => e.type === 'context' && typeof e.tokens === 'number').at(-1) : undefined
-  const shownContext: ContextValue | null = live && typeof live.tokens === 'number'
-    ? { ...(context ?? {}), tokens: live.tokens, limit: live.limit ?? context?.limit ?? 1, threshold: live.threshold ?? context?.threshold ?? live.limit ?? 1, estimated: !!live.estimated }
+  const contextLimit = live?.limit ?? context?.limit
+  const shownContext: ContextValue | null = live && typeof live.tokens === 'number' && contextLimit
+    ? { ...(context ?? {}), tokens: live.tokens, limit: contextLimit, threshold: live.threshold ?? context?.threshold ?? contextLimit, estimated: !!live.estimated }
     : context
   const runBuiltin = async (name: string, argument: string): Promise<void> => {
     if (commands.find(item => item.name === name)?.disabled) return
@@ -581,19 +605,30 @@ function AskContent() {
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
                 <Message className="justify-end"><MessageContent className="qa-question"><QuestionText text={turn.question} items={commands} /></MessageContent></Message>
-                <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md}
-                  compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
-                  onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
-                {turn.status === 'running' ? <RunningLine turn={turn} /> : turn.status === 'done' ? <>
-                  {/* 받아들여진 답만 카드로 구분한다. 근거 확인을 통과하지 못한 문장은 빼지 않고 흐린 글자와 표지로 제자리에 둔다. */}
+                <Collapsible defaultOpen className="qa-process-collapse" onOpenChange={open => {
+                  if (!open && agentSelection?.turnId === turn.id) setAgentSelection(null)
+                }}>
+                  <CollapsibleTrigger className="group qa-process-trigger">
+                    <ChevronDown className="size-3.5 transition-transform group-data-[state=closed]:-rotate-90" aria-hidden />
+                    실행 과정
+                  </CollapsibleTrigger>
+                  <CollapsibleContent forceMount className="qa-process-content">
+                    <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md}
+                      compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
+                      onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
+                  </CollapsibleContent>
+                  {turn.status === 'running' && <RunningLine turn={turn} />}
+                </Collapsible>
+                {turn.status === 'done' ? <>
+                  {/* 근거 확인을 통과하지 못한 문장은 흐린 회색 글자로 표시한다. */}
                   <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
                     {segments.map((segment, n) => segment.verified ? <AnswerMarkdown key={n} text={segment.text} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
-                      : <p key={n} className="qa-unverified"><span className="qa-unverified-text">{segment.text}</span><span className="qa-unverified-tag">근거 확인 안 됨</span></p>)}
+                      : <p key={n} className="qa-unverified">{segment.text}</p>)}
                   </section>
                   <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
                   <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setAgentSelection(null); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
-                </> : <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
+                </> : turn.status !== 'running' && <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
               </article>{placed(i)}</Fragment>
               })}</>}
               {compacting && compacting.cid === id && <CompactingLine started={compacting.started} />}
@@ -605,7 +640,8 @@ function AskContent() {
                 {menuOpen && <SlashMenu groups={groups} active={active?.name} onPick={pickCommand} />}
                 <label htmlFor="qa-question" className="sr-only">질문 입력</label>
                 <PromptInput value={draft} onValueChange={changeDraft} onSubmit={() => void submit()} maxHeight={192} isLoading={busy}>
-                  <PromptInputTextarea id="qa-question" maxLength={maxDraft} placeholder="메일에 대해 물어보세요"
+                  <PromptInputTextarea id="qa-question" placeholder="메일에 대해 물어보세요"
+                    aria-invalid={tooLong || undefined} aria-describedby={tooLong ? 'qa-question-limit' : undefined}
                     aria-controls={menuOpen ? SLASH_MENU_ID : undefined} aria-autocomplete="list"
                     aria-activedescendant={menuOpen && active ? optionId(active.name) : undefined}
                     onSelect={event => setInCommand(event.currentTarget.selectionStart > 0)}
@@ -613,14 +649,15 @@ function AskContent() {
                     startAdornment={chip && <CommandChip item={chip} onRemove={() => { removeChip(); focusComposer() }} />} />
                   <PromptInputActions className="justify-between gap-2 px-2 pb-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} />
+                      <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} onSaved={refreshAfterModelChange} />
                       {!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy}
                         open={contextOpen} onOpenChange={setContextOpen} onCompact={instructions => void compact(instructions)} />}
-                      <small className="text-muted-foreground tabular-nums">남은 글자 {maxDraft - draft.length}자{busy && ' · 실행 중에는 다음 질문을 보낼 수 없습니다.'}</small>
+                      {tooLong && <small id="qa-question-limit" className="text-destructive" role="alert">질문은 2,000자까지 보낼 수 있습니다.</small>}
+                      {busy && <small className="text-muted-foreground">실행 중에는 다음 질문을 보낼 수 없습니다.</small>}
                     </div>
                     {busy
                       ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>중지</Button>
-                      : <Button aria-label="보내기" disabled={loading || !question.trim()} onClick={() => void submit()}>보내기</Button>}
+                      : <Button aria-label="보내기" disabled={loading || tooLong || !question.trim()} onClick={() => void submit()}>보내기</Button>}
                   </PromptInputActions>
                 </PromptInput>
               </div>

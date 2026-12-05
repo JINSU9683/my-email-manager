@@ -539,18 +539,21 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.expect(s.page.get_by_role("button", name=re.compile(r"문맥"))).to_have_count(0)
     submit(s, finish=False)
     context = s.page.get_by_role("button", name=re.compile(r"문맥"))
-    s.expect(context).to_have_text("문맥 37%")
+    s.expect(context).to_have_text("문맥 37k.0 / 100k.0토큰")
+    for tokens, display in ((999, "999"), (1000, "1k.0")):
+        s.event(dict(type="context", tokens=tokens, limit=100000, threshold=100000, estimated=True))
+        s.expect(context).to_have_text(f"문맥 약 {display} / 100k.0토큰")
     for tokens in (88000, 96000):
         s.event(dict(type="context", tokens=tokens, limit=100000, threshold=100000, estimated=True))
         s.expect(context).to_have_text(
-            f"문맥 약 {tokens // 1000}% · 자동 압축까지 {(100000 - tokens) // 1000}%"
+            f"문맥 약 {tokens // 1000}k.0 / 100k.0토큰 · 자동 압축까지 {(100000 - tokens) // 1000}%"
         )
     s.expect(context).to_have_class(re.compile(r"qa-context-critical"))
     s.release.set()
     s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
     value.update(context_value(96000))
     s.page.reload()
-    s.expect(context).to_have_text("문맥 96% · 자동 압축까지 4%")
+    s.expect(context).to_have_text("문맥 96k.0 / 100k.0토큰 · 자동 압축까지 4%")
     root = Path(".pytest_cache/qa-context-screen")
     root.mkdir(parents=True, exist_ok=True)
     settled_screenshot(s, root / "warning-light.png")
@@ -571,7 +574,7 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.page.keyboard.press("Escape")
     value.update(context_value(enabled=False))
     s.page.reload()
-    s.expect(context).to_have_text("문맥 37% · 자동 압축 꺼짐")
+    s.expect(context).to_have_text("문맥 37k.0 / 100k.0토큰 · 자동 압축 꺼짐")
     s.page.get_by_role("button", name="새 대화", exact=True).click()
     s.expect(context).to_have_count(0)
 
@@ -667,7 +670,7 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
         s.expect(process.get_by_text(first, exact=True)).to_be_visible()
         s.expect(process.locator(".qa-assistant-text").nth(1)).to_have_text("두 통이므로\n답을 낸다")
         text = process.inner_text()
-        assert text.index(first) < text.index("메일 개수 조회") < text.index("두 통이므로")
+        assert text.index(first) < text.index("count_mails(메일 개수 조회)") < text.index("두 통이므로")
         assert process.locator(".qa-assistant-text b, .qa-assistant-text a").count() == 0
 
     order()
@@ -682,6 +685,51 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
         settled_screenshot(s, root / "assistant-text-light.png")
 
 
+def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
+    s = screen
+    submit(s, finish=False)
+    turn = s.page.locator(".qa-turn")
+    toggle = turn.get_by_role("button", name="실행 과정", exact=True)
+    process = turn.locator(".qa-process")
+    s.expect(toggle).to_have_attribute("aria-expanded", "true")
+    s.event(dict(type="assistant_text", call=1, text="합성 메일을 셉니다."))
+    s.event(dict(type="tool_start", id="count", name="count_mails", args={"subject": "합성 조건"}))
+    count_tool = process.locator("details").filter(
+        has=s.page.get_by_text("count_mails(메일 개수 조회)", exact=True)
+    )
+    count_tool.locator("summary").click()
+    arguments = count_tool.get_by_text("인자 JSON", exact=True)
+    s.expect(arguments).to_be_visible()
+    toggle.click()
+    s.expect(toggle).to_have_attribute("aria-expanded", "false")
+    s.expect(process).not_to_be_visible()
+    s.expect(turn.get_by_text("납품 일정은?", exact=True)).to_be_visible()
+    s.expect(s.page.get_by_role("button", name="중지", exact=True)).to_be_enabled()
+    status = turn.get_by_role("status")
+    s.event(dict(type="stage", node="tools"))
+    s.expect(status).to_have_text(re.compile(r"^근거 찾는 중 · \d+초$"))
+    s.expect(status).not_to_have_text(status.inner_text())
+    s.event(dict(type="stage", node="compose"))
+    s.expect(status).to_have_text(re.compile(r"^답변 정리 중 · \d+초$"))
+
+    s.event(dict(type="tool_end", id="count", status="done", summary={"count": 2}))
+    s.event(dict(type="tool_start", id="skill", name="read_skill", args={"name": "reply"}))
+    s.event(dict(type="skill_activated", id="skill", name="reply", invocation="automatic"))
+    s.event(dict(type="tool_end", id="skill", status="done"))
+    s.event(dict(type="draft", attempt=2, text="접힌 동안 보낸 초안", outcome="unsourced"))
+    s.release.set()
+    answer = turn.get_by_role("region", name="최종 답변")
+    s.expect(answer).to_be_visible()
+    s.expect(status).to_have_count(0)
+    s.expect(process).not_to_be_visible()
+    toggle.click()
+    s.expect(process.get_by_text("합성 메일을 셉니다.", exact=True)).to_be_visible()
+    s.expect(arguments).to_be_visible()
+    s.expect(process.get_by_text("read_skill(스킬 읽기)", exact=True)).to_be_visible()
+    s.expect(process.get_by_text("접힌 동안 보낸 초안", exact=True)).to_be_visible()
+    s.expect(answer).to_be_visible()
+
+
 def test_subagent_details_update_in_place_and_survive_reload(screen):
     s = screen
     submit(s, finish=False)
@@ -689,16 +737,16 @@ def test_subagent_details_update_in_place_and_survive_reload(screen):
     s.event(dict(type="tool_start", id="one", name="explore", args={"task": "첫 요청"}))
     s.event(dict(type="tool_start", id="two", name="explore", args={"task": "둘째 요청"}))
     s.expect(s.page.get_by_text("/reply", exact=True)).to_be_visible()
-    first = s.page.get_by_role("button", name="읽기·탐색 내역 보기").first
+    first = s.page.get_by_role("button", name="explore(읽기/탐색) 내역 보기").first
     first.click()
     panel = s.page.locator(".qa-agent-sheet")
-    s.expect(s.page.get_by_role("complementary", name="읽기·탐색")).to_be_visible()
+    s.expect(s.page.get_by_role("complementary", name="explore(읽기/탐색)")).to_be_visible()
     s.expect(s.page.get_by_role("textbox", name="질문 입력")).to_be_visible()
     s.expect(panel).to_contain_text("첫 요청")
     s.event(dict(type="subagent_step", parent_id="one", id="read", name="read_mail", status="running"))
     s.event(dict(type="subagent_text", parent_id="one", text="<b>첫 보고</b>"))
     s.event(dict(type="subagent_text", parent_id="two", text="둘째 보고"))
-    s.expect(panel).to_contain_text("메일 읽기")
+    s.expect(panel).to_contain_text("read_mail(메일 읽기)")
     s.expect(panel.get_by_text("<b>첫 보고</b>", exact=True)).to_be_visible()
     s.expect(panel).not_to_contain_text("둘째 보고")
     assert panel.locator("b").count() == 0
@@ -716,12 +764,17 @@ def test_subagent_details_update_in_place_and_survive_reload(screen):
     s.page.keyboard.press("Escape")
     s.expect(panel).not_to_be_visible()
     s.expect(first).to_be_focused()
+    first.click()
+    toggle = s.page.get_by_role("button", name="실행 과정", exact=True)
+    toggle.click()
+    s.expect(panel).not_to_be_visible()
+    toggle.click()
     s.release.set()
     s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
     s.page.reload()
     s.page.set_viewport_size({"width": 700, "height": 800})
     first.click()
-    s.expect(s.page.get_by_role("dialog", name="읽기·탐색")).to_be_visible()
+    s.expect(s.page.get_by_role("dialog", name="explore(읽기/탐색)")).to_be_visible()
     s.expect(panel).to_contain_text("첫 보고")
     assert panel.bounding_box()["width"] == pytest.approx(700, abs=0.5)
 
@@ -747,7 +800,8 @@ def test_final_answer_marks_unverified_in_place_and_copies_verified_only(screen)
             < body.index("뒤 문장입니다.")
         )
         row = card.locator(".qa-unverified")
-        s.expect(row).to_contain_text("근거 확인 안 됨")
+        s.expect(row).to_have_text("<b>확인되지 않은 문장.</b>")
+        s.expect(row).to_have_css("opacity", "0.75")
         assert row.locator("b, a, button").count() == 0
     s.page.context.grant_permissions(["clipboard-read", "clipboard-write"])
     s.page.get_by_role("button", name="복사", exact=True).click()
@@ -761,6 +815,53 @@ def test_final_answer_marks_unverified_in_place_and_copies_verified_only(screen)
     s.page.get_by_role("button", name="테마 선택").click()
     s.page.get_by_role("menuitemradio", name="다크").click()
     settled_screenshot(s, root / "answer-dark.png")
+
+
+@pytest.mark.parametrize(
+    ("markdown", "structure", "rows"),
+    [
+        (
+            "## 납품 현황\n\n"
+            "| 차종 | 현황 |\n| --- | --- |\n"
+            "| 합성 A | 출고 완료 [1](#cite-1-0) |\n"
+            "| 합성 B | 생산 중 [1](#cite-1-0) |",
+            "table",
+            "tbody tr",
+        ),
+        (
+            "## 납품 현황\n\n1. 합성 A 출고 완료 [1](#cite-1-0)\n2. 합성 B 생산 중 [1](#cite-1-0)",
+            "ol",
+            "li",
+        ),
+    ],
+    ids=("table", "ordered-list"),
+)
+def test_unverified_notice_keeps_answer_block_intact(screen, markdown, structure, rows):
+    s = screen
+    s.answer = markdown
+    s.answer_units = (
+        {"text": "임시 일정은 확인되지 않았습니다.", "verified": False, "citations": []},
+        {"text": "합성 A", "verified": True, "citations": [1]},
+        {"text": "다음 주 일정은 확인되지 않았습니다.", "verified": False, "citations": []},
+        {"text": "합성 B", "verified": True, "citations": [1]},
+    )
+    submit(s)
+    card = s.page.get_by_role("region", name="최종 답변")
+    for refresh in (False, True):
+        if refresh:
+            s.page.reload()
+        block = card.locator(structure)
+        s.expect(block).to_have_count(1)
+        s.expect(block.locator(rows)).to_have_count(2)
+        s.expect(block.get_by_role("button", name="출처 1 열기")).to_have_count(2)
+        body = card.inner_text()
+        assert (
+            body.index("납품 현황")
+            < body.index("임시 일정은 확인되지 않았습니다.")
+            < body.index("다음 주 일정은 확인되지 않았습니다.")
+            < body.index("합성 A")
+            < body.index("합성 B")
+        )
 
 
 def test_new_conversation_accepts_a_queued_turn(screen):
@@ -909,6 +1010,37 @@ def test_stop_retry_and_busy_input(screen):
     s.page.get_by_role("button", name="다시 시도", exact=True).click()
     s.release.set()
     s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
+
+
+def test_question_length_warns_only_over_limit_and_keeps_draft(screen):
+    s = screen
+    s.page.goto(s.origin + "/#ask")
+    field = s.page.get_by_role("textbox", name="질문 입력")
+    send = s.page.get_by_role("button", name="보내기", exact=True)
+    warning = s.page.get_by_role("alert").filter(has_text="질문은 2,000자까지 보낼 수 있습니다.")
+    s.expect(s.page.get_by_text(re.compile(r"^남은 글자"))).to_have_count(0)
+    s.expect(warning).to_have_count(0)
+    valid = "가" * 1999 + "📧"
+    field.fill(valid)
+    s.expect(send).to_be_enabled()
+    s.expect(warning).to_have_count(0)
+
+    invalid = valid + "가"
+    field.fill(invalid)
+    s.expect(field).to_have_value(invalid)
+    s.expect(warning).to_be_visible()
+    s.expect(send).to_be_disabled()
+    field.press("Enter")
+    s.expect(field).to_have_value(invalid)
+    assert s.asks == 0
+
+    field.press("Backspace")
+    s.expect(warning).to_have_count(0)
+    with s.page.expect_request("**/api/qa/ask") as sent:
+        send.click()
+    assert sent.value.post_data_json["question"] == valid
+    s.release.set()
+    s.expect(s.page.get_by_text("최종 답변", exact=True)).to_be_visible()
 
 
 def test_composition_enter_shift_enter_and_double_send(screen):
@@ -1111,7 +1243,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     assert time.monotonic() - started < (2 if fallback else 1)
     process = s.page.locator(".qa-process")
     s.expect(process).to_contain_text("같은 조건 재호출")
-    s.expect(process).to_contain_text("입력 8,120 · 출력 640")
+    s.expect(process).to_contain_text("입력 8k.1 · 출력 640")
     s.expect(process).to_contain_text("<b>초안</b> **글자** [링크](https://external.invalid)")
     s.expect(process).to_contain_text("되돌림 · 출처 없는 문장 3개")
     s.expect(process).to_contain_text("첫 조각 · 둘째 조각")
@@ -1127,7 +1259,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
     def shown():
         s.expect(process).to_contain_text("<b>초안</b> **글자** [링크](https://external.invalid)")
         s.expect(process).to_contain_text("되돌림 · 출처 없는 문장 3개")
-        s.expect(process).to_contain_text("입력 8,120 · 출력 640")
+        s.expect(process).to_contain_text("입력 8k.1 · 출력 640")
         s.expect(process.get_by_role("button", name=re.compile(r"^과정 · "))).to_have_count(0)
         removed.evaluate("e => { e.open = true }")
         s.expect(process).to_contain_text("<b>뺀 문장</b>")
@@ -1293,13 +1425,14 @@ def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s.page.reload()
     process = s.page.locator(".qa-process")
     s.expect(process).to_contain_text("다시 검색 2회")
+    s.expect(process).to_contain_text("search_evidence(근거 검색)")
     s.page.get_by_text("찾아본 조건", exact=True).click()
     s.expect(process).to_contain_text("납품")
     s.page.get_by_text("뺀 내용과 이유", exact=True).click()
     s.expect(process).to_contain_text("확인되지 않은 문장")
     s.expect(s.page.get_by_role("button", name="상세 기록 불러오기")).to_have_count(0)
-    process.get_by_role("button", name="읽기·탐색 내역 보기").click()
-    panel = s.page.get_by_role("complementary", name="읽기·탐색")
+    process.get_by_role("button", name="explore(읽기/탐색) 내역 보기").click()
+    panel = s.page.get_by_role("complementary", name="explore(읽기/탐색)")
     s.expect(panel).to_contain_text("이전 작업 요청")
     s.expect(panel).to_contain_text("턴 집계 · 근거 2개")
     panel.get_by_role("button", name="서브에이전트 내역 닫기").click()
@@ -1377,12 +1510,19 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
         reads.append(route.request.url)
         return route.fulfill(json=stage)
 
+    def model_context(route):
+        value = context_value()
+        if stage["endpoint"] == "ollama":
+            value.update(limit=65536, threshold=57344)
+        return route.fulfill(json=value)
+
     reads: list[str] = []
     model_reads: list[str] = []
     # 단계 전체 목록은 읽지 않는다(단계 하나만 읽음).
     listed: list[str] = []
     s.page.route("**/api/llm/stages", lambda r: (listed.append(r.request.url), r.fulfill(json={"items": []})))
     s.page.route("**/api/llm/stages/qa_main", stages)
+    s.page.route("**/api/qa/conversations/*/context", model_context)
     s.page.route(
         "**/api/llm/models",
         lambda r: (
@@ -1436,14 +1576,19 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
     submit(s, finish=False)
     s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_disabled()
     s.release.set()
-    s.expect(s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")).to_be_enabled()
+    selected = s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")
+    s.expect(selected).to_be_enabled()
+    s.expect(s.page.get_by_role("button", name="문맥 37k.0 / 100k.0토큰", exact=True)).to_be_visible()
+    selected.click()
+    s.page.get_by_role("menuitemradio", name="gemma4:e4b").click()
+    s.expect(s.page.get_by_role("button", name="문맥 37k.0 / 65k.5토큰", exact=True)).to_be_visible()
 
 
 def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s = screen
     submit(s, finish=False)
     s.event(dict(type="tool_start", id="t1", name="count_mails", args={}, forced=False))
-    row = s.page.locator(".qa-process").get_by_text("메일 개수 조회", exact=False).first
+    row = s.page.locator(".qa-process").get_by_text("count_mails(메일 개수 조회)", exact=True)
     s.expect(row).to_be_visible()
     # 상태 글은 도구 배지(와 회전 아이콘의 화면 읽기 이름)에만 있고, 이름 줄에는 겹쳐 쓰지 않는다.
     s.expect(row).not_to_contain_text("실행 중")
@@ -1474,9 +1619,12 @@ def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
     s.event(dict(type="model_start", stage="qa_semantic_search", call=2))
-    s.expect(s.page.get_by_text("근거 찾기 생각 중", exact=False)).to_be_visible()
+    s.expect(s.page.get_by_text("semantic_search(근거 찾기) 생각 중", exact=False)).to_be_visible()
     s.expect(s.page.get_by_text("메인 에이전트 생각 중", exact=False)).to_have_count(0)
     s.event(dict(type="model_end", stage="qa_semantic_search", call=2, status="ok"))
+    s.event(dict(type="model_start", stage="qa_explore", call=3))
+    s.expect(s.page.get_by_text("explore(읽기/탐색) 생각 중", exact=False)).to_be_visible()
+    s.event(dict(type="model_end", stage="qa_explore", call=3, status="ok"))
     s.release.set()
     s.expect(s.page.locator(".qa-answer")).to_be_visible()
 
