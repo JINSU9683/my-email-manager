@@ -88,7 +88,7 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `merged_restoration` | 병합에서 치환한 복원본 | 이전·대표 메일 번호, 복원 키, 인용 연결과 취소에 필요한 정규화 자료 |
 | `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(new·conversation_index·in_reply_to·references·root·quote), `depth` |
 | `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `signature_md`(새 본문 끝에서 서명으로 본 부분, 새 본문에도 그대로 있음), `normalizer_version` |
-| `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문) |
+| `body_block` | 본문을 나눈 조각 | `mail_id`, `seq`, `kind`(new·quote), `text_md`, `quoted_mail_id`, `quote_header`(보낸 사람·날짜·제목 원문), `header_absent`(원본에 머리가 없는 인용: 서명 경계의 머리 없는 인용, 2026-12-06) |
 | `body_image` | 본문 안 이미지 위치 | `mail_id`, `seq`(본문 안 순서), `blob_hash`, `origin`(cid·rtf_pict·attachment) |
 | `doc_family` | attachments | 문서 계보(같은 문서의 판 묶음, 규칙. 첨부 마이그레이션 4) | `id`, `stem`(뿌리 이름), `ext_group`(doc·xls·ppt 또는 확장자), `name`(최신판 파일 이름) |
 | `doc_version` | attachments | 계보의 판 하나(해시 단위) | `blob_hash` PK, `family_id` → `doc_family` ON DELETE CASCADE, `label`(떼어 낸 판 표시), `ordinal`(1부터), `first_mail_id`, `first_sent_at`(대상 메일 안에서 가장 이른 메일), `is_latest` |

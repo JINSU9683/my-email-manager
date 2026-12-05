@@ -12,7 +12,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
-from mailmgr.features.ingestion.domain.people import Person, parse_people, parse_person, parse_sender
+from mailmgr.features.ingestion.domain.people import (
+    Person,
+    notes_name,
+    parse_people,
+    parse_person,
+    parse_sender,
+)
+from mailmgr.features.ingestion.domain.signatures import signature_of
 from mailmgr.features.ingestion.domain.when import Alternative, When, has_lost_chars, parse_when
 
 __all__ = ["Person", "parse_people"]  # 사람 해석기는 people.py, 여기서 다시 내보낸다(기존 가져오기 경로)
@@ -246,6 +253,9 @@ class Segment:
     text: str
     header: QuoteHeader | None = None
     raw_html: str | None = None  # 진단 화면 전용. DB·로그에 추가로 저장하지 않는다.
+    # 원본에도 머리가 없는 인용(서명 경계의 머리 없는 인용).
+    # 파싱 실패가 아니라 원본에 없음으로 센다(2026-12-06 사용자 결정).
+    header_absent: bool = False
 
 
 def normalize_subject(subject: str | None) -> str:
@@ -421,7 +431,16 @@ def parse_wrote(line: str) -> QuoteHeader:
 
 
 def _leading_header(quoted: list[str]) -> tuple[QuoteHeader, list[str]] | None:
-    """`>` 인용 맨 앞의 머리 블록을 읽고 나머지 본문을 돌려준다."""
+    """`>` 인용 맨 앞의 머리 블록이나 한 줄 머리글을 읽고 나머지 본문을 돌려준다.
+
+    한 줄 머리글은 날짜와 보낸 사람을 모두 읽은 것만 쓴다. Apple Mail은 겹친 인용 안 맨 앞에 한 줄 머리글을
+    둔다(일반화 7b단계, 2026-12-06).
+    """
+    first = next((n for n, line in enumerate(quoted) if line.strip()), None)
+    if first is not None and _wrote_match(quoted[first]):
+        wrote = parse_wrote(quoted[first].strip())
+        if (wrote.sender_name or wrote.sender_address) and wrote.sent_local:
+            return wrote, quoted[first + 1 :]
     block = read_header(quoted, 0, context="quote")
     if block is None:
         return None
@@ -456,6 +475,19 @@ def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] |
     if block is None:
         return None
     return parse_header("\n".join([*head, *block.lines])), "\n".join(lines[block.end :]).strip("\n")
+
+
+def same_sender(header: QuoteHeader, name: str | None, address: str | None) -> bool:
+    """머리의 보낸 사람이 이 이름·주소의 사람인가. 주소가 둘 다 있으면 주소로, 아니면 이름으로 본다.
+
+    이름은 공백을 빼고 한쪽이 다른 쪽에 들어 있으면 같다고 본다(`김서연 책임매니저 (품질보증팀)`과 `김서연`).
+    """
+    mine, theirs = (header.sender_address or "").casefold(), (address or "").casefold()
+    if mine and theirs:
+        return mine == theirs
+    a = re.sub(r"\s+", "", header.sender_name or "").casefold()
+    b = re.sub(r"\s+", "", name or "").casefold()
+    return bool(a and b) and (a in b or b in a)
 
 
 def missing_fields(header: QuoteHeader | None) -> list[str]:
@@ -795,7 +827,7 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
             kind = "quote"
             if lotus:
                 header = _with_sent(
-                    QuoteHeader(raw=line.strip(), sender_name=lotus.group(1).strip()),
+                    QuoteHeader(raw=line.strip(), sender_name=notes_name(lotus.group(1))),
                     parse_when(lotus.group(2)),
                 )
             else:
@@ -822,6 +854,7 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
                 continue
         block = read_header(lines, i)
         if block is not None:
+            _drop_forward_intro(buf)
             flush()
             kind = "quote"
             header = parse_header("\n".join(block.lines))
@@ -854,6 +887,18 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
     if not segments:
         segments.append(Segment("new", ""))
     return segments
+
+
+def _drop_forward_intro(buf: list[str]) -> None:
+    """머리 블록 바로 앞(빈 줄 건너뜀)의 전달 안내 줄은 구분선처럼 경계의 일부라 앞 본문에서 뗀다.
+
+    일반화 8c단계(2026-12-06).
+    """
+    end = len(buf)
+    while end and not buf[end - 1].strip():
+        end -= 1
+    if end and _FORWARD_LINE_RE.match(plain_line(buf[end - 1])):
+        del buf[end - 1 :]
 
 
 def _bare_gt_block(lines: list[str], i: int, buf: list[str]) -> int | None:
@@ -892,19 +937,39 @@ def normalize_line(line: str) -> str:
     return re.sub(r"[\s*_#>|`\\•·▪◦●○■□※-]+", "", line).lower()
 
 
-def interleaved_lines(quote_text: str, original_text: str) -> list[tuple[int, int]]:
+def _signature_start(text: str, anchors: tuple[str, ...]) -> int:
+    """조각 끝 서명 블록이 시작하는 줄 번호. 서명이 없으면 줄 수."""
+    lines = text.splitlines()
+    sig = signature_of(text, anchors)
+    if not sig:
+        return len(lines)
+    flat = text.replace("\r\n", "\n")
+    at = flat.rfind(sig)
+    return flat.count("\n", 0, at) if at >= 0 else len(lines)
+
+
+def interleaved_lines(
+    quote_text: str, original_text: str, anchors: tuple[str, ...] = ()
+) -> list[tuple[int, int]]:
     """인용 조각에서 원본 새 본문에 없는 줄 묶음의 (시작, 끝) 줄 범위. 끼워 넣은 답변 후보다.
 
     원본 줄과 하나씩 맞추지 않고, 정규화한 원본 전체 안에 그 줄이 들어 있는지 본다(줄 바꿈 차이 대비).
+    조각 끝 서명 블록 안의 줄은 보지 않는다. 같은 사람의 서명도 원본과 인용 사본에서 모양(글·표)과 줄이
+    다르다(일반화 8b단계, 2026-12-06).
     """
     original = "".join(normalize_line(x) for x in original_text.splitlines())
     lines = quote_text.splitlines()
+    signature_from = _signature_start(quote_text, anchors)
     ranges: list[tuple[int, int]] = []
     start: int | None = None
     for i, line in enumerate(lines):
         key = normalize_line(line)
         foreign = (
-            len(key) >= 4 and key not in original and header_field(line) is None and _lost_parts(line) is None
+            i < signature_from
+            and len(key) >= 4
+            and key not in original
+            and header_field(line) is None
+            and _lost_parts(line) is None
         )
         if foreign and start is None:
             start = i

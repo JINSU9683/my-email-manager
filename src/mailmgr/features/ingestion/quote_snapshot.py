@@ -37,8 +37,15 @@ def _digest(value: str | None) -> str | None:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
-def _header(header: QuoteHeader | None, with_text: bool, body: str = "", before: str = "") -> dict[str, Any]:
-    absent = absent_fields(header, body, before)
+def _header(
+    header: QuoteHeader | None,
+    with_text: bool,
+    body: str = "",
+    before: str = "",
+    *,
+    header_absent: bool = False,
+) -> dict[str, Any]:
+    absent = absent_fields(header, body, before, header_absent=header_absent)
     if header is None:
         header = QuoteHeader(raw="")
     out: dict[str, Any] = {
@@ -67,7 +74,7 @@ def _header(header: QuoteHeader | None, with_text: bool, body: str = "", before:
 def _segment(seg: Segment, with_text: bool, before: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {"kind": seg.kind, "hash": _digest(seg.text), "chars": len(seg.text)}
     if seg.kind == "quote":
-        out["header"] = _header(seg.header, with_text, seg.text, before)
+        out["header"] = _header(seg.header, with_text, seg.text, before, header_absent=seg.header_absent)
     if with_text:
         out["text"] = seg.text
     return out

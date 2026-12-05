@@ -29,10 +29,16 @@ def _nearby_labels(body: str, before: str) -> set[str]:
     return _labels(head) | _labels(tail)
 
 
-def field_status(header: QuoteHeader | None, body: str = "", before: str = "") -> dict[str, Status]:
-    """`body`는 인용 본문, `before`는 바로 앞 조각(새 본문이나 바깥 인용)의 글이다."""
+def field_status(
+    header: QuoteHeader | None, body: str = "", before: str = "", *, header_absent: bool = False
+) -> dict[str, Status]:
+    """`body`는 인용 본문, `before`는 바로 앞 조각(새 본문이나 바깥 인용)의 글이다.
+
+    `header_absent`는 원본에도 머리가 없는 인용(서명 경계의 머리 없는 인용)이다. 세 항목 모두 원본에 없음이다
+    (2026-12-06 사용자 결정).
+    """
     if header is None or not header.raw.strip():
-        return dict.fromkeys(FIELDS, "no_header")
+        return dict.fromkeys(FIELDS, "absent_in_source" if header_absent else "no_header")
     missing = set(missing_fields(header))
     at_head: set[str] | None = None
     out: dict[str, Status] = {}
@@ -51,12 +57,17 @@ def field_status(header: QuoteHeader | None, body: str = "", before: str = "") -
     return out
 
 
-def fixable_fields(header: QuoteHeader | None, body: str = "", before: str = "") -> list[str]:
+def fixable_fields(
+    header: QuoteHeader | None, body: str = "", before: str = "", *, header_absent: bool = False
+) -> list[str]:
     """빠진 항목 가운데 파서가 고칠 수 있는 것(읽지 못함·깨진 글자·머리 없음)."""
-    return [key for key, status in field_status(header, body, before).items() if status in FIXABLE]
+    status = field_status(header, body, before, header_absent=header_absent)
+    return [key for key, value in status.items() if value in FIXABLE]
 
 
-def absent_fields(header: QuoteHeader | None, body: str = "", before: str = "") -> list[str]:
+def absent_fields(
+    header: QuoteHeader | None, body: str = "", before: str = "", *, header_absent: bool = False
+) -> list[str]:
     """빠진 항목 가운데 원본에 없는 것."""
-    status = field_status(header, body, before)
+    status = field_status(header, body, before, header_absent=header_absent)
     return [key for key, value in status.items() if value == "absent_in_source"]

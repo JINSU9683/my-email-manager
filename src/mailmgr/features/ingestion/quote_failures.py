@@ -32,14 +32,16 @@ def _item(row: sqlite3.Row) -> dict[str, Any]:
     raw = row["quote_header"] or ""
     header = parse_header(raw) if raw.strip() else None
     body, before = row["text_md"] or "", row["before_md"] or ""
-    missing, absent = fixable_fields(header, body, before), absent_fields(header, body, before)
+    flag = bool(row["header_absent"])
+    missing = fixable_fields(header, body, before, header_absent=flag)
+    absent = absent_fields(header, body, before, header_absent=flag)
     return {
         **{
             key: row[key] for key in ("mail_id", "seq", "subject", "sender_name", "sender_address", "sent_at")
         },
         "missing": missing,
         "absent": absent,
-        "status": field_status(header, body, before),
+        "status": field_status(header, body, before, header_absent=flag),
         "only_absent": bool(absent) and not missing,
         "header_raw": raw.strip(),
         "parsed": asdict(header or parse_header("")),

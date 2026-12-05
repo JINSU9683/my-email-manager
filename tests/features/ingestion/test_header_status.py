@@ -84,3 +84,11 @@ def test_wrote_line_has_no_recipients_in_source() -> None:
 def test_headerless_quote() -> None:
     assert field_status(None, BODY) == {"sender": "no_header", "sent": "no_header", "to": "no_header"}
     assert fixable_fields(None, BODY) == ["sender", "sent", "to"]
+
+
+def test_headerless_quote_whose_source_has_no_header_is_absent_in_source() -> None:
+    # 2026-12-06 사용자 결정: 서명 경계의 머리 없는 인용(7c)은 원본에도 머리가 없어 원본에 없음이다
+    absent = {"sender": "absent_in_source", "sent": "absent_in_source", "to": "absent_in_source"}
+    assert field_status(None, BODY, header_absent=True) == absent
+    assert fixable_fields(None, BODY, header_absent=True) == []
+    assert absent_fields(None, BODY, header_absent=True) == ["sender", "sent", "to"]
