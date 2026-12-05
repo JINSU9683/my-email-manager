@@ -8,12 +8,14 @@ from dataclasses import asdict
 from typing import Any
 
 from mailmgr.core.store import BlobStore
-from mailmgr.features.ingestion.domain.quotes import QuoteHeader, missing_fields, parse_header
+from mailmgr.features.ingestion.domain.header_status import absent_fields, field_status, fixable_fields
+from mailmgr.features.ingestion.domain.quotes import parse_header
 from mailmgr.features.ingestion.locations import mail_locations
 from mailmgr.features.ingestion.restored import inspect_quote
 
 FAILURES = (
-    "SELECT b.*,m.subject,m.sender_name,m.sender_address,m.sent_at"
+    "SELECT b.*,m.subject,m.sender_name,m.sender_address,m.sent_at,"
+    " (SELECT p.text_md FROM body_block p WHERE p.mail_id=b.mail_id AND p.seq=b.seq-1) AS before_md"
     " FROM body_block b JOIN mail m ON m.id=b.mail_id"
     " WHERE b.kind='quote' AND b.quoted_mail_id IS NULL AND m.is_restored=0"
 )
@@ -21,21 +23,26 @@ FAILURES = (
 ORDER = " ORDER BY COALESCE(m.sent_at,'') DESC,m.id DESC,b.seq DESC"
 
 
-def _absent(header: QuoteHeader) -> bool:
-    """원본에 보낸 시각이 원래 없는 인용. 파서가 고칠 수 없어 실패 목록에서 뺀다(2026-12-05 사용자 결정)."""
-    return header.sent_absent and "sender" not in missing_fields(header)
-
-
 def _item(row: sqlite3.Row) -> dict[str, Any]:
-    header = parse_header(row["quote_header"] or "")
+    """`missing`은 파서가 고칠 수 있는 빠진 항목, `absent`는 원본에 없는 항목이다(일반화 5단계).
+
+    빠진 항목이 모두 원본에 없는 인용(`only_absent`)은 파서가 고칠 수 없어 실패 목록에서 빼고 따로 센다
+    (2026-12-05 보낸 시각 결정의 일반화).
+    """
+    raw = row["quote_header"] or ""
+    header = parse_header(raw) if raw.strip() else None
+    body, before = row["text_md"] or "", row["before_md"] or ""
+    missing, absent = fixable_fields(header, body, before), absent_fields(header, body, before)
     return {
         **{
             key: row[key] for key in ("mail_id", "seq", "subject", "sender_name", "sender_address", "sent_at")
         },
-        "missing": missing_fields(header),
-        "sent_absent": _absent(header),
-        "header_raw": header.raw,
-        "parsed": asdict(header),
+        "missing": missing,
+        "absent": absent,
+        "status": field_status(header, body, before),
+        "only_absent": bool(absent) and not missing,
+        "header_raw": raw.strip(),
+        "parsed": asdict(header or parse_header("")),
         "preview": row["text_md"][:200],
     }
 
@@ -63,12 +70,12 @@ def quote_failures(
     after = _cursor(cursor, 3)
     counts = dict.fromkeys(("total", "sender", "sent", "to"), 0)
     mails: dict[str, set[int]] = {key: set() for key in counts}
-    counts["sent_absent"] = 0
+    counts["absent_in_source"] = 0
     items: list[dict[str, Any]] = []
     for row in conn.execute(FAILURES + ORDER):
         item = _item(row)
-        if item["sent_absent"]:
-            counts["sent_absent"] += 1
+        if item["only_absent"]:
+            counts["absent_in_source"] += 1
             continue
         counts["total"] += 1
         mails["total"].add(row["mail_id"])
@@ -95,8 +102,8 @@ def failing_mails(conn: sqlite3.Connection, missing: str | None = None) -> list[
     """복원 실패 목록(빠진 항목으로 거른 결과)에 든 메일 번호. 목록과 같은 최신순이다."""
     ids: dict[int, None] = {}
     for row in conn.execute(FAILURES + ORDER):
-        header = parse_header(row["quote_header"] or "")
-        if not _absent(header) and (missing is None or missing in missing_fields(header)):
+        item = _item(row)
+        if not item["only_absent"] and (missing is None or missing in item["missing"]):
             ids.setdefault(int(row["mail_id"]))
     return list(ids)
 

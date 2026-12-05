@@ -227,10 +227,17 @@ class QuoteHeader:
     sent_alternatives: tuple[Alternative, ...] = ()
     # 머리에 적힌 시간대(UTC에서 동쪽으로 분). 없으면 PC 시간대로 본다.
     sent_offset: int | None = None
-    # 보낸 날짜 값이 "없음"·"None": 원본 메일에 보낸 시각이 원래 없다(대리인이 전달한 회의 일정 등)
-    sent_absent: bool = False
+    # 원본에 없는 항목(sent·to·cc·subject): 값이 "없음"·"None"이거나(대리인이 전달한 회의 일정 등),
+    # 보낸 사람을 읽은 이름 붙은 머리 블록에 그 줄이 없거나, 한 줄 머리글이라 원래 없는 항목.
+    # 인용 본문을 본 최종 판정은 `domain/header_status.py`가 한다.
+    absent: tuple[str, ...] = ()
+    garbled: tuple[str, ...] = ()  # 깨진 이름·글자라 값을 버린 항목
     # 대리 발송(`대리인 On Behalf Of 담당자`)의 담당자. 보낸 사람 이름·주소는 실제로 보낸 대리인이다.
     sender_representing: Person | None = None
+
+    @property
+    def sent_absent(self) -> bool:
+        return "sent" in self.absent
 
 
 @dataclass(frozen=True)
@@ -287,6 +294,7 @@ def parse_header(text: str) -> QuoteHeader:
     fields: dict[str, str] = {}
     lost: set[str] = set()  # 이름이 깨진 줄에서 값의 모양으로 정한 항목
     current: str | None = None
+    unknown = False  # 모르는 이름 줄: 빠진 항목이 그 줄에 숨어 있을 수 있다
     quoted = text.lstrip().startswith(">")
     for line in text.splitlines():
         if quoted:
@@ -297,6 +305,7 @@ def parse_header(text: str) -> QuoteHeader:
         label = read_label(line, fields)
         if label is not None:
             current = label.key
+            unknown = unknown or current == "unknown"
             if current in ("ignored", "unknown"):
                 current = None  # 무시할 항목·모르는 이름은 경계일 뿐 값을 모으지 않는다
             elif current not in fields:
@@ -324,10 +333,18 @@ def parse_header(text: str) -> QuoteHeader:
         subject=subject,
         to=_people(fields.get("to", ""), lost=("to" in lost)),
         cc=_people(fields.get("cc", ""), lost=("cc" in lost)),
-        sent_absent=when is None and _ABSENT_RE.match(fields.get("sent", "")) is not None,
         sender_representing=sender.representing,
     )
-    return _with_sent(header, when)
+    header = _with_sent(header, when)
+    complete = "from" in fields and not unknown and not lost and bool(name or sender.person.address)
+    values = {"sent": header.sent_local, "to": header.to, "cc": header.cc, "subject": header.subject}
+    absent = tuple(
+        key
+        for key, value in values.items()
+        if not value and (_ABSENT_RE.match(fields[key]) is not None if key in fields else complete)
+    )
+    garbled = tuple(key for key in ("from", *values) if key in lost and not values.get(key, name))
+    return replace(header, absent=absent, garbled=garbled)
 
 
 def _people(value: str, *, lost: bool) -> tuple[Person, ...]:
@@ -394,7 +411,12 @@ def parse_wrote(line: str) -> QuoteHeader:
     if not m:
         return QuoteHeader(raw=line.strip())
     person = parse_person(_header_value(m.group(2)))
-    header = QuoteHeader(raw=line.strip(), sender_name=person.name, sender_address=person.address)
+    header = QuoteHeader(
+        raw=line.strip(),
+        sender_name=person.name,
+        sender_address=person.address,
+        absent=("to", "cc", "subject"),  # 한 줄 머리글에는 받는 사람·참조·제목이 원래 없다
+    )
     return _with_sent(header, parse_when(m.group(1)))
 
 

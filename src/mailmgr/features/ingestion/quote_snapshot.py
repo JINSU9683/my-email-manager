@@ -13,6 +13,7 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 from mailmgr.core.store import BlobStore
+from mailmgr.features.ingestion.domain.header_status import absent_fields
 from mailmgr.features.ingestion.domain.quotes import QuoteHeader, Segment, missing_fields
 from mailmgr.features.ingestion.normalize import Normalizer
 
@@ -36,7 +37,8 @@ def _digest(value: str | None) -> str | None:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
-def _header(header: QuoteHeader | None, with_text: bool) -> dict[str, Any]:
+def _header(header: QuoteHeader | None, with_text: bool, body: str = "", before: str = "") -> dict[str, Any]:
+    absent = absent_fields(header, body, before)
     if header is None:
         header = QuoteHeader(raw="")
     out: dict[str, Any] = {
@@ -50,8 +52,8 @@ def _header(header: QuoteHeader | None, with_text: bool) -> dict[str, Any]:
         "raw": _digest(header.raw) if header.raw else None,
         "raw_lines": len([line for line in header.raw.splitlines() if line.strip()]),
     }
-    if header.sent_absent:
-        out["sent_absent"] = True
+    if absent:
+        out["absent"] = absent  # 빠진 항목 가운데 원본에 없는 것(파싱 실패에서 뺀다)
     if with_text:
         out.update(
             sender_name=header.sender_name,
@@ -62,10 +64,10 @@ def _header(header: QuoteHeader | None, with_text: bool) -> dict[str, Any]:
     return out
 
 
-def _segment(seg: Segment, with_text: bool) -> dict[str, Any]:
+def _segment(seg: Segment, with_text: bool, before: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {"kind": seg.kind, "hash": _digest(seg.text), "chars": len(seg.text)}
     if seg.kind == "quote":
-        out["header"] = _header(seg.header, with_text)
+        out["header"] = _header(seg.header, with_text, seg.text, before)
     if with_text:
         out["text"] = seg.text
     return out
@@ -83,7 +85,9 @@ def snapshot_mail(norm: Normalizer, mail_id: int, *, with_text: bool = False) ->
         "mail_id": mail_id,
         "key": key,
         "error": None,
-        "segments": [_segment(seg, with_text) for seg in segments],
+        "segments": [
+            _segment(seg, with_text, segments[k - 1].text if k else "") for k, seg in enumerate(segments)
+        ],
     }
 
 
@@ -99,19 +103,21 @@ def _quotes(row: dict[str, Any]) -> list[dict[str, Any]]:
     return [seg for seg in row["segments"] if seg["kind"] == "quote"]
 
 
-def _failures(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
-    """파싱 실패 목록과 같은 기준: 보낸 사람이나 보낸 시각이 없는 인용.
+def _old_absent(header: dict[str, Any]) -> set[str]:
+    return {"sent"} if header.get("sent_absent") and "sender" not in header["missing"] else set()
 
-    보낸 시각이 원본에 없는 인용은 뺀다.
+
+def _failures(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """파싱 실패 목록과 같은 기준: 보낸 사람이나 보낸 시각을 읽지 못한 인용.
+
+    원본에 없는 항목은 빠진 것으로 세지 않는다(옛 요약의 `sent_absent`는 보낸 시각이 원본에 없음으로 읽는다).
     """
     counts = dict.fromkeys(("total", "sender", "sent", "to"), 0)
     for row in rows:
         for quote in _quotes(row):
             header = quote["header"]
-            missing = set(header["missing"])
+            missing = set(header["missing"]) - set(header.get("absent", ())) - _old_absent(header)
             if not missing & {"sender", "sent"}:
-                continue
-            if header.get("sent_absent") and "sender" not in missing:
                 continue
             counts["total"] += 1
             for key in missing:

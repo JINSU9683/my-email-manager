@@ -196,8 +196,8 @@ def test_api_filter_targets_progress_duplicate_and_result(
     no_sent, no_sender = two_kinds(env)
     worker = worker_for(tmp_path)
     with client_with(store, worker) as client:
-        listing = client.get("/api/quote-failures").json()
-        assert listing["mail_counts"] == {"total": 2, "sender": 1, "sent": 1, "to": 1}
+        listing = client.get("/api/quote-failures").json()  # 받는 사람 줄 없음 = 원본에 없음
+        assert listing["mail_counts"] == {"total": 2, "sender": 1, "sent": 1, "to": 0}
         assert client.get("/api/quote-failures/reparse").json() == {"build": None}
         started = client.post("/api/quote-failures/reparse", json={"missing": "sender"})
         assert started.status_code == 200
