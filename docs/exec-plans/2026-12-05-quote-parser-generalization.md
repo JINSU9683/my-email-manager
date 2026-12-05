@@ -241,6 +241,14 @@ RTF·평문 ─┘          ▲                       │
 - [x] 합성 기준선 대비 변화 없음(1,135통 그대로).
 - DOM 줄 모델(2-1의 HTML 쪽)은 경계 판정을 DOM에서 하는 4단계로 옮긴다. 1단계에서는 글자 줄에서 꾸밈을 벗기는 쪽만 했다.
 
+### 2단계: 머리 블록 찾기 하나 (2026-12-05 완료)
+
+- [x] `read_header(lines, start, context=start|quote|continue, after=앞 머리 줄) -> HeaderBlock`(`domain/quotes.py`). `_header_block_at`·`_spaced_header_block`·`continue_header`의 반복문·`_leading_header`·`leading_header`의 찾기를 대신한다. 머리 조건은 `is_header_keys` 한 곳, 이어진 줄은 `_continues` 한 곳, 끊긴 이름은 `_key_at` 한 곳이다.
+- [x] 경로마다 같아진 동작: 끊긴 이름 합치기(표시 요소 뒤 전용 → 모든 경로), `>` 인용 맨 앞의 항목 사이 빈 줄(받지 않음 → 받음), 항목마다 문단인 머리의 이어진 제목(본문에 남음 → 제목), 겹친 항목의 이어진 줄(앞 항목 규칙 → 경계 규칙).
+- [x] 시험 `test_read_header.py`(문맥 3종, 시작 조건, 이어 읽기, 끊긴 이름·겹친 항목 × 문맥, `>` 인용 빈 줄, 문단 머리 이어진 제목, 구분선 뒤 끊긴 이름). 기존 인용 시험 모두 통과.
+- [x] 합성 기준선 대비 변화 없음(1,135통 그대로). 바뀐 동작은 합성 자료에 없는 모양이다. 회사 PC 요약 비교로 확인해야 한다.
+- 남은 호출부: HTML 쪽 `_header_with_preceding_sender`·`_quote_boundaries`는 `leading_header`를 통해 같은 규칙을 쓴다. 표시 요소 예외 자체를 없애는 일은 4단계다.
+
 ## 6. 위험과 대응
 
 - **실제 메일에서 동작이 바뀐다.** 단계마다 스냅숏 차이와 적재 채점으로 확인한다. 정규화 판은 6단계에서 한 번만 올린다. 그 전까지는 이 브랜치에만 둔다.

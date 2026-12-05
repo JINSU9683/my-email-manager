@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 # 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
 _FIELD = {
@@ -601,14 +602,11 @@ def parse_wrote(line: str) -> QuoteHeader:
 
 
 def _leading_header(quoted: list[str]) -> tuple[QuoteHeader, list[str]] | None:
-    """`>` 인용 맨 앞의 머리 블록(앞에 "전달된 메일:" 줄이 올 수 있음)을 읽고 나머지 본문을 돌려준다."""
-    k = 0
-    while k < len(quoted) and (not quoted[k].strip() or _FORWARD_LINE_RE.match(quoted[k])):
-        k += 1
-    end = _header_block_at(quoted, k) if k < len(quoted) else -1
-    if end < 0:
+    """`>` 인용 맨 앞의 머리 블록을 읽고 나머지 본문을 돌려준다."""
+    block = read_header(quoted, 0, context="quote")
+    if block is None:
         return None
-    return parse_header("\n".join(quoted[k:end])), quoted[end:]
+    return parse_header("\n".join(block.lines)), quoted[block.end :]
 
 
 def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
@@ -619,14 +617,11 @@ def leading_header(text: str) -> tuple[QuoteHeader, str] | None:
     lines = text.splitlines()
     if lines and all(line.lstrip().startswith(">") for line in lines if line.strip()):
         lines = [re.sub(r"^\s*>\s?", "", line) for line in lines]
-    k = 0
-    while k < len(lines) and (not lines[k].strip() or _FORWARD_LINE_RE.match(lines[k])):
-        k += 1
-    found = _spaced_header_block(lines, k)
+    found = _leading_header(lines)
     if found is None:
         return None
-    block, j = found
-    return parse_header("\n".join(block)), "\n".join(lines[j:]).strip("\n")
+    header, rest = found
+    return header, "\n".join(rest).strip("\n")
 
 
 def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] | None:
@@ -634,85 +629,14 @@ def continue_header(header: QuoteHeader, text: str) -> tuple[QuoteHeader, str] |
 
     표시 요소(위쪽 테두리 div, divRplyFwdMsg)가 "보낸 사람" 줄만 감싸고 보낸 날짜·받는 사람 줄은 그 뒤 형제
     요소에 있으면 머리에는 보낸 사람만 남는다. 나머지 줄이 인용 본문으로 들어가면 원본을 찾을 수 없다.
-    머리에 아직 없던 항목 줄만 잇고(이미 있는 항목이 나오면 본문), 합친 결과가 머리 블록 조건
-    (보낸 사람 포함 세 항목 이상, 날짜나 제목 포함)을 채울 때만 쓴다. 고칠 것이 없으면 None.
-
-    Outlook이 일정 길이에서 원문을 끊어 저장한 줄바꿈이 Markdown에 남을 수 있다.
-    그래서 빈 줄 없이 붙은 다음 줄과 공백으로 이어 항목 이름이 되는 줄("받는" +
-    "사람: …")은 한 줄로 합치고, 머리 줄 바로 뒤의 항목 이름 없는 줄은 앞 항목 값이 이어진 줄로 받는다.
-    빈 줄 뒤의 항목 이름 없는 줄은 본문이다.
+    머리에 아직 없던 항목 줄만 잇고, 합친 결과가 머리 블록 조건을 채울 때만 쓴다. 고칠 것이 없으면 None.
     """
     head = [line for line in header.raw.splitlines() if line.strip()]
-    seen = {key for line in head if (key := _line_key(line, ())) not in (None, "ignored")}
     lines = text.splitlines()
-    taken: list[str] = []
-    j = end = 0
-    attached = False  # 바로 앞 줄을 머리로 받았다(빈 줄 없이 이어짐)
-    while j < len(lines) and len(taken) < 64:
-        line = lines[j]
-        if not line.strip():
-            j += 1  # 항목마다 문단이면 사이에 빈 줄이 낀다
-            attached = False
-            continue
-        key = _line_key(line, seen)
-        step = 1
-        if key is None and j + 1 < len(lines) and lines[j + 1].strip():
-            merged = f"{line.rstrip()} {lines[j + 1].lstrip()}"
-            if (merged_key := _line_key(merged, seen)) is not None and merged_key not in seen:
-                line, key, step = merged, merged_key, 2
-        if key is None and attached:
-            taken.append(line)  # 앞 항목 값이 이어진 줄
-            j = end = j + 1
-            continue
-        if key is None or key in seen:
-            break
-        if key != "ignored":
-            seen.add(key)
-        taken.append(line)
-        j = end = j + step
-        attached = True
-    if not taken or "from" not in seen or len(seen) < 3 or not {"sent", "subject"} & seen:
+    block = read_header(lines, 0, context="continue", after=head)
+    if block is None:
         return None
-    return parse_header("\n".join(head + taken)), "\n".join(lines[end:]).strip("\n")
-
-
-def _spaced_header_block(lines: list[str], k: int) -> tuple[list[str], int] | None:
-    """k번째 줄부터 항목 사이 빈 줄을 건너뛰며 머리 블록을 읽는다: (빈 줄을 뺀 머리 줄, 다음 줄 번호).
-
-    HTML 변환은 항목(p·div)마다 빈 줄을 넣는다. 머리 블록 조건은 `_header_block_at`과 같다.
-    """
-    block: list[str] = []
-    j = k
-    current = None
-    seen: set[str] = set()
-    while j < len(lines) and j - k <= 128:
-        if not lines[j].strip():
-            ahead = next((n for n in range(j, len(lines)) if lines[n].strip()), None)
-            if ahead is None or _line_key(lines[ahead], seen) is None:
-                break
-            j = ahead
-        key = _line_key(lines[j], seen)
-        unknown = (
-            key is None
-            and bool(block)
-            and lines[j - 1].strip() != ""
-            and (label := read_label(lines[j])) is not None
-            and label.key == "unknown"
-            and _unknown_fits(lines, j, k + 129)
-        )
-        if key is not None:
-            current = key
-            if key != "ignored":
-                seen.add(key)
-        elif unknown:
-            current = "ignored"  # 빈 줄 없이 머리에 붙은 모르는 이름 줄
-        elif current != "ignored" or not _ignored_continuation(lines[j], lines[j + 1 : k + 65]):
-            break
-        block.append(lines[j])
-        j += 1
-    if not block or _header_block_at(block, 0) != len(block):
-        return None
-    return block, j
+    return parse_header("\n".join([*head, *block.lines])), "\n".join(lines[block.end :]).strip("\n")
 
 
 def parse_people(value: str) -> tuple[Person, ...]:
@@ -783,46 +707,120 @@ def _ignored_continuation(line: str, following: list[str]) -> bool:
     return False
 
 
-def _header_block_at(lines: list[str], i: int) -> int:
-    """i번째 줄에서 머리 블록이 시작하면 블록의 끝(다음 줄 번호)을, 아니면 -1을 돌려준다.
+HeaderContext = Literal["start", "quote", "continue"]
+# 머리 블록이 걸칠 수 있는 줄 수. 받는 사람 목록이 긴 머리와 항목마다 빈 줄이 낀 머리를 담는다.
+_HEADER_SPAN = 128
 
-    머리 항목(보낸 사람·보낸 날짜·받는 사람·참조·제목) 줄로 시작해 빈 줄 없이 이어진 줄들이 보낸 사람을 포함한
-    세 항목 이상이고 날짜나 제목이 있어야 머리 블록이다. 항목 순서는 상관없다(2026-12-02: 보낸 날짜가 첫 줄인
-    머리는 날짜 줄이 새 본문에 남고 보낸 시각을 잃었다).
-    본문에 "보낸 사람:" 같은 글자만 있는 경우를 걸러 낸다.
+
+@dataclass(frozen=True)
+class HeaderBlock:
+    """찾은 머리 블록.
+
+    `lines`는 빈 줄을 뺀 머리 줄(끊긴 항목 이름은 한 줄로 합침), `start`·`end`는 첫 줄과 다음 줄 번호,
+    `keys`는 읽은 항목(이어 읽은 경우 앞 머리의 항목 포함)이다.
     """
-    first = _line_key(lines[i], ())
-    if first in (None, "ignored"):
-        return -1
-    j = i + 1
-    seen = {first}
-    current = first
-    while j < len(lines) and j - i <= 64:
-        key = _line_key(lines[j], seen)
-        if key is None and lines[j].strip() and _unknown_fits(lines, j, i + 65):
-            label = read_label(lines[j])
-            if label is not None and label.key == "unknown":
-                current = "ignored"  # 모르는 이름 줄: 경계로 받고 필수 항목에는 세지 않는다
-                j += 1
-                continue
-        if key is None:
-            # 제목은 빈 줄 또는 다음 항목까지 이어질 수 있다. 본문과 머리글의 빈 줄은 보존한다.
-            if not lines[j].strip():
-                break
-            if current == "ignored":
-                if not _ignored_continuation(lines[j], lines[j + 1 : i + 65]):
-                    break
-            elif current != "subject" and not lines[j][0:1].isspace():
-                break
-            j += 1
-            continue
-        if key != "ignored":
-            seen.add(key)
-        current = key
+
+    lines: tuple[str, ...]
+    start: int
+    end: int
+    keys: frozenset[str]
+
+
+def is_header_keys(keys: Collection[str]) -> bool:
+    """머리 블록 조건: 보낸 사람을 포함한 세 항목 이상이고 보낸 날짜나 제목이 있다."""
+    return "from" in keys and len(keys) >= 3 and ("sent" in keys or "subject" in keys)
+
+
+def _key_at(lines: list[str], j: int, seen: Collection[str]) -> tuple[str | None, str, int]:
+    """j번째 줄의 항목, 머리 줄 글자, 쓴 줄 수.
+
+    콜론 없는 줄과 다음 줄을 공백으로 이어 아직 없는 항목 이름이 되면("받는" + "사람: …") 한 줄로 본다.
+    원문 줄바꿈이 항목 이름 안에 남은 HTML(2026-12-02)을 모든 경로에서 같게 읽는다.
+    """
+    line = lines[j]
+    key = _line_key(line, seen)
+    if key is None and not re.search("[:：]", line) and j + 1 < len(lines) and lines[j + 1].strip():
+        merged = f"{line.rstrip()} {lines[j + 1].lstrip()}"
+        if (merged_key := _line_key(merged, seen)) is not None and merged_key not in seen:
+            return merged_key, merged, 2
+    return key, line, 1
+
+
+def _continues(current: str, lines: list[str], j: int, limit: int) -> bool:
+    """항목 이름이 없는 줄이 앞 항목 값의 이어진 줄인가.
+
+    제목은 다음 항목이나 빈 줄까지 이어지고, 다른 항목은 들여쓴 줄만 잇는다. 무시할 항목·겹친 항목·모르는
+    이름은 들여쓴 줄이나 빈 줄 전에 다음 항목이 오는 줄만 받는다(값은 버린다).
+    """
+    line = lines[j]
+    if current == "ignored":
+        return _ignored_continuation(line, lines[j + 1 : limit])
+    return current == "subject" or line[0:1].isspace()
+
+
+def read_header(
+    lines: list[str], start: int, *, context: HeaderContext = "start", after: Iterable[str] = ()
+) -> HeaderBlock | None:
+    """start번째 줄에서 머리 블록을 찾는다. 머리 블록을 찾는 곳은 이 함수 하나다(2026-12-05 일반화 2단계).
+
+    - 시작: 아는 항목 줄(무시할 항목·모르는 이름은 시작이 못 된다).
+    - 이어진 줄: `_continues`. 겹친 항목은 처음 값을 쓰고 그 줄과 이어진 줄은 경계로만 받는다.
+    - 모르는 이름 줄: 빈 줄 없이 머리에 붙어 있고 뒤가 빈 줄·끝·아는 머리 줄일 때 경계로 받는다.
+    - 빈 줄: `start`(근거 없는 자리)에서는 끝이다. `quote`(구분선·인용 표시·`>` 인용 뒤)와 `continue`(표시
+      요소에서 읽은 머리 뒤)에서는 빈 줄 뒤가 아는 항목 줄이면 계속한다. HTML은 항목 문단마다 빈 줄을 넣는다.
+    - `quote`는 맨 앞의 빈 줄과 "전달된 메일:" 줄을 건너뛰고, `continue`는 맨 앞의 빈 줄만 건너뛴다.
+    - `continue`는 `after`(앞 머리 줄)에 없던 항목만 잇고, 이미 있는 항목이 나오면 끝이다.
+    - 조건(`is_header_keys`)은 앞 머리와 합친 항목으로 본다.
+    """
+    seen = {key for line in after if (key := _line_key(line, ())) not in (None, "ignored")}
+    spaced = context != "start"
+    j = start
+    while (
+        spaced
+        and j < len(lines)
+        and (not lines[j].strip() or (context == "quote" and _FORWARD_LINE_RE.match(lines[j])))
+    ):
         j += 1
-    if "from" in seen and len(seen) >= 3 and ("sent" in seen or "subject" in seen):
-        return j
-    return -1
+    first = j
+    limit = min(len(lines), first + _HEADER_SPAN)
+    taken: list[str] = []
+    current: str | None = None  # 이어진 줄을 받을 항목. 빈 줄 뒤에는 None
+    end = first
+    while j < limit:
+        line = lines[j]
+        if not line.strip():
+            if not spaced or not taken:
+                break
+            ahead = next((n for n in range(j, limit) if lines[n].strip()), None)
+            if ahead is None or _key_at(lines, ahead, seen)[0] is None:
+                break
+            j, current = ahead, None
+            continue
+        key, text, step = _key_at(lines, j, seen)
+        if key is None:
+            label = read_label(line)
+            if not taken or current is None:
+                break
+            if label is not None and label.key == "unknown" and _unknown_fits(lines, j, limit):
+                current = "ignored"
+            elif not _continues(current, lines, j, limit):
+                break
+        elif not taken and key == "ignored" and context != "continue":
+            break
+        elif key in seen:
+            if context == "continue":
+                break
+            current = "ignored"  # 겹친 항목(회의 일정의 "날짜:" 등)
+        else:
+            current = key
+            if key != "ignored":
+                seen.add(key)
+        taken.append(text)
+        j += step
+        end = j
+    if not taken or not is_header_keys(seen):
+        return None
+    return HeaderBlock(tuple(taken), first, end, frozenset(seen))
 
 
 def split_text(text: str, *, bare_gt_quotes: bool = True) -> list[Segment]:
@@ -962,20 +960,12 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
             # 구분선과 머리 사이, 머리 항목 사이의 빈 줄은 건너뛴다. 구분선이 따로 문단인 HTML은
             # 글자로 풀면 빈 줄이 생겨 머리를 따로 읽었고, 보낸 사람으로 시작하지 않는 머리는
             # 보낸 시각을 잃었다(2026-12-02).
-            k = i + 1
-            while k < len(lines) and not lines[k].strip():
-                k += 1
-            end = _header_block_at(lines, k) if k < len(lines) else -1
-            spaced = None if end > 0 or k >= len(lines) else _spaced_header_block(lines, k)
-            if end > 0 or spaced is not None:
+            block = read_header(lines, i + 1, context="quote")
+            if block is not None:
                 flush()
                 kind = "quote"
-                if spaced is not None:
-                    head_lines, end = spaced
-                else:
-                    head_lines = lines[k:end]
-                header = parse_header("\n".join(head_lines))
-                i = end
+                header = parse_header("\n".join(block.lines))
+                i = block.end
                 continue
             if separator:
                 flush()
@@ -983,12 +973,12 @@ def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
                 header = QuoteHeader(raw=line.strip())
                 i += 1
                 continue
-        end = _header_block_at(lines, i)
-        if end > 0:
+        block = read_header(lines, i)
+        if block is not None:
             flush()
             kind = "quote"
-            header = parse_header("\n".join(lines[i:end]))
-            i = end
+            header = parse_header("\n".join(block.lines))
+            i = block.end
             continue
         if kind == "new" and line.lstrip().startswith(">"):
             if not bare_gt_quotes and (bare_end := _bare_gt_block(lines, i, buf)) is not None:
