@@ -218,6 +218,15 @@ def main(argv: list[str] | None = None) -> None:
     restored = debug.add_parser("restored", help="원 인용 조각과 읽은 머리글 출력")
     restored.add_argument("mail_id", type=int)
     restored.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    snapshot = debug.add_parser("quote-snapshot", help="저장된 원본을 지금 파서로 읽은 인용 조각 요약 쓰기")
+    snapshot.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    snapshot.add_argument("--out", type=Path, required=True, help="요약 파일(JSONL)")
+    snapshot.add_argument("--with-text", action="store_true", help="글·머리 값도 남기기(합성 자료 검토용)")
+    quote_diff = debug.add_parser("quote-diff", help="두 인용 조각 요약 비교")
+    quote_diff.add_argument("base", type=Path, help="기준 요약")
+    quote_diff.add_argument("new", type=Path, help="새 요약")
+    quote_diff.add_argument("--json", type=Path, help="비교 결과 파일")
+    quote_diff.add_argument("--show", type=int, default=20, help="모양마다 보일 메일 키 수")
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
@@ -238,6 +247,7 @@ def main(argv: list[str] | None = None) -> None:
         test,
         notify,
         restored,
+        snapshot,
         subjects,
         redecode,
         images,
@@ -318,6 +328,18 @@ def main(argv: list[str] | None = None) -> None:
 
         directory = args.data_dir.resolve() if args.data_dir else Settings.from_env().data_dir
         if code := redecode_command(directory, dry_run=args.dry_run):
+            sys.exit(code)
+        return
+
+    if args.command == "debug" and args.debug_cmd in {"quote-snapshot", "quote-diff"}:
+        from mailmgr.app.quote_snapshot_cli import diff_command, snapshot_command
+
+        if args.debug_cmd == "quote-diff":
+            code = diff_command(args.base, args.new, report=args.json, show=args.show)
+        else:
+            directory = args.data_dir.resolve() if args.data_dir else Settings.from_env().data_dir
+            code = snapshot_command(directory, args.out, with_text=args.with_text)
+        if code:
             sys.exit(code)
         return
 
