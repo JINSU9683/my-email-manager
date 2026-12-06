@@ -5,12 +5,14 @@ from __future__ import annotations
 import pytest
 
 from mailmgr.features.interpretation.domain.issue_card import (
+    Correction,
     Evidence,
     History,
     Issue,
     IssueCard,
     IssueItem,
     parse_payload,
+    rename_duplicate_refs,
     simulate,
     thread_state,
 )
@@ -427,3 +429,271 @@ def test_optional_action_fields_accept_null() -> None:
     assert len(sim.card.issues) == 1
     item = sim.card.issues[0].items[0]
     assert (item.owner, item.due, item.direction, item.state) == ("", "", "", "open")
+
+
+def test_quote_line_correction_accepts_matched_source_line() -> None:
+    line = "| 1차 | 9월 10일 | 강남 교육장 | 120만원 | 확정 |"
+    m1 = _member(1, f"대관 일정 표입니다.\n{line}\n참고 바랍니다.")
+    card = IssueCard("요약", (), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관 확정",
+                "status": "open",
+                "judgment": "1차 일정이 표에 기록되었다.",
+                "mail": 1,
+                "quote": "1차 9월 10일 120만원 확정",
+            }
+        ],
+        {1: m1},
+        {1},
+    )
+    assert sim.errors == ()
+    assert sim.applied == 1
+    assert sim.corrections == (Correction(0, "line"),)
+    assert sim.card.issues[0].evidence == Evidence(1, line)
+
+
+def test_quote_line_correction_rejects_line_over_200_chars() -> None:
+    long_line = "| 1차 일정 | " + ("세부 조건 안내 " * 26) + "| 120만원 확정 |"
+    assert len(long_line) > 200
+    m1 = _member(1, long_line)
+    card = IssueCard("요약", (), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관 확정",
+                "status": "open",
+                "judgment": "1차 일정이 표에 기록되었다.",
+                "mail": 1,
+                "quote": "1차 일정 120만원 확정",
+            }
+        ],
+        {1: m1},
+        {1},
+    )
+    assert len(sim.errors) == 1
+    assert sim.applied == 0
+    assert sim.corrections == ()
+
+
+def test_quote_mail_correction_fixes_unique_matching_mail() -> None:
+    m1 = _member(1, "교육장 견적 비교표를 첨부해 드립니다.", at="2026-09-01T09:00:00Z")
+    m2 = _member(2, "재무팀 검토 결과 대관 비용을 최종 승인합니다.", at="2026-09-02T14:30:00Z")
+    m3 = _member(3, "미래 메일에만 있는 확정 문장입니다.", at="2026-09-03T10:00:00Z")
+    card = IssueCard("요약", (_issue_one(),), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "resolved",
+                "judgment": "재무팀이 대관 비용을 승인했다.",
+                "mail": 1,
+                "quote": "재무팀 검토 결과 대관 비용을 최종 승인합니다.",
+            },
+            {
+                "op": "set_judgment",
+                "issue": "I1",
+                "judgment": "미래 메일 인용은 보정하지 않는다.",
+                "mail": 1,
+                "quote": "미래 메일에만 있는 확정 문장입니다.",
+            },
+        ],
+        {1: m1, 2: m2, 3: m3},
+        {1, 2},
+    )
+    assert sim.applied == 1
+    assert sim.corrections == (Correction(0, "mail"),)
+    assert sim.card.issues[0].evidence == Evidence(2, "재무팀 검토 결과 대관 비용을 최종 승인합니다.")
+    assert sim.card.issues[0].history[-1].at == m2.at
+    assert len(sim.errors) == 1
+    assert sim.errors[0].index == 1
+
+
+def test_quote_mail_correction_rejects_ambiguous_multiple_mails() -> None:
+    shared = "교육장 대관 일정을 9월 15일로 확정합니다."
+    m1 = _member(1, "첫 번째 안건 안내 메일입니다.")
+    m2 = _member(2, shared)
+    m3 = _member(3, shared)
+    card = IssueCard("요약", (), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "title": "교육장 일정",
+                "status": "open",
+                "judgment": "일정 확정",
+                "mail": 1,
+                "quote": shared,
+            }
+        ],
+        {1: m1, 2: m2, 3: m3},
+        {1, 2, 3},
+    )
+    assert len(sim.errors) == 1
+    assert sim.applied == 0
+    assert sim.corrections == ()
+
+
+def test_failed_change_discards_tentative_corrections() -> None:
+    line = "| 1차 | 9월 10일 | 강남 교육장 | 120만원 | 확정 |"
+    m1 = _member(1, f"표:\n{line}")
+    card = IssueCard("요약", (), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "1차 일정 확정",
+                "mail": 1,
+                "quote": "1차 9월 10일 120만원 확정",
+                "items": [
+                    {
+                        "kind": "decision",
+                        "text": "잘못된 인용 항목",
+                        "mail": 1,
+                        "quote": "본문에 전혀 없는 문장입니다.",
+                    }
+                ],
+            }
+        ],
+        {1: m1},
+        {1},
+    )
+    assert len(sim.errors) == 1
+    assert sim.applied == 0
+    assert sim.corrections == ()
+
+
+def test_simulation_records_cause_index_and_temp_refs() -> None:
+    m1 = _member(1, "사무용품 발주 품목을 9월 10일까지 취합해 주세요.")
+    card = IssueCard("요약", (), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사무용품 발주",
+                "status": "open",
+                "judgment": "품목 취합 요청",
+                "mail": 1,
+                "quote": "사무용품 발주 품목을 9월 10일까지 취합해 주세요.",
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "박가람이 사무용품 품목을 취합한다.",
+                        "mail": 1,
+                        "quote": "사무용품 발주 품목을 9월 10일까지 취합해 주세요.",
+                    }
+                ],
+            },
+            {
+                "op": "add_issue",
+                "ref": "new_3",
+                "title": "실패할 이슈",
+                "status": "open",
+                "judgment": "근거 불일치",
+                "mail": 1,
+                "quote": "본문에 전혀 없는 문장입니다.",
+            },
+            {
+                "op": "add_item",
+                "issue": "new_3",
+                "ref": "new_4",
+                "kind": "fact",
+                "text": "연쇄 실패 항목",
+                "mail": 1,
+                "quote": "사무용품 발주 품목을 9월 10일까지 취합해 주세요.",
+            },
+            {
+                "op": "set_item_status",
+                "item": "new_4",
+                "status": "done",
+                "mail": 1,
+                "quote": "사무용품 발주 품목을 9월 10일까지 취합해 주세요.",
+            },
+        ],
+        {1: m1},
+        {1},
+    )
+    assert sim.temp_refs == (("new_1", "I1"), ("new_2", "I1-1"))
+    assert [(e.index, e.cause_index) for e in sim.errors] == [(1, None), (2, 1), (3, 1)]
+
+
+def test_rename_duplicate_refs_rewrites_redefined_and_keeps_inherited() -> None:
+    m1 = _member(1, "사무용품 발주 품목을 9월 10일까지 취합해 주세요.")
+    m2 = _member(2, "교육장 대관 견적도 함께 정리해 주세요.")
+    m3 = _member(3, "사무용품 품목 취합을 완료했습니다.")
+    valid1 = [
+        {
+            "op": "add_issue",
+            "ref": "new_1",
+            "title": "사무용품 발주",
+            "status": "open",
+            "judgment": "취합 요청",
+            "mail": 1,
+            "quote": "사무용품 발주 품목을 9월 10일까지 취합해 주세요.",
+            "items": [
+                {
+                    "ref": "new_2",
+                    "kind": "action",
+                    "text": "박가람이 사무용품 품목을 취합한다.",
+                    "mail": 1,
+                    "quote": "사무용품 발주 품목을 9월 10일까지 취합해 주세요.",
+                }
+            ],
+        }
+    ]
+    changes2 = [
+        {
+            "op": "set_item_status",
+            "item": "new_2",
+            "status": "done",
+            "mail": 3,
+            "quote": "사무용품 품목 취합을 완료했습니다.",
+        },
+        {
+            "op": "add_issue",
+            "ref": "new_1",
+            "title": "교육장 대관",
+            "status": "open",
+            "judgment": "견적 정리 요청",
+            "mail": 2,
+            "quote": "교육장 대관 견적도 함께 정리해 주세요.",
+            "links": ["new_1"],
+        },
+        {
+            "op": "add_item",
+            "issue": "new_1",
+            "kind": "fact",
+            "text": "교육장 견적 정리 요청이 들어왔다.",
+            "mail": 2,
+            "quote": "교육장 대관 견적도 함께 정리해 주세요.",
+        },
+    ]
+    rewritten = rename_duplicate_refs(changes2, {"new_1", "new_2"})
+    assert rewritten[0]["item"] == "new_2"
+    assert rewritten[1]["ref"] != "new_1"
+    assert rewritten[1]["links"] == ["new_1"]
+    assert rewritten[2]["issue"] == rewritten[1]["ref"]
+
+    sim = simulate(
+        IssueCard("요약", (), frozenset()), (*valid1, *rewritten), {1: m1, 2: m2, 3: m3}, {1, 2, 3}
+    )
+    assert sim.errors == ()
+    assert sim.applied == 4
+    assert len(sim.card.issues) == 2
+    assert sim.card.issues[0].items[0].state == "done"
+    assert len(sim.card.issues[1].items) == 1
+    assert sim.card.links == frozenset({(1, 2)})
