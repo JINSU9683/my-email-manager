@@ -58,7 +58,10 @@ def reinterpret_images(store: Store, gateway: LlmGateway, endpoints: Sequence[st
         str(row[0])
         for row in conn.execute(
             "SELECT t.blob_hash FROM image_text t JOIN image i USING(blob_hash)"
-            " WHERE t.status='done' AND i.status='ok' AND i.is_decorative=0 ORDER BY t.blob_hash"
+            " WHERE t.status='done' AND i.status='ok' AND i.is_decorative=0"
+            " AND (EXISTS (SELECT 1 FROM content_body_image b WHERE b.blob_hash=t.blob_hash)"
+            " OR EXISTS (SELECT 1 FROM content_attachment a WHERE a.blob_hash=t.blob_hash AND a.is_inline=0))"
+            " ORDER BY t.blob_hash"
         )
     ]
     source = load_stage(gateway.config, VISION_STAGE).endpoint
@@ -90,8 +93,8 @@ def reinterpret_images(store: Store, gateway: LlmGateway, endpoints: Sequence[st
             save_image_reading(conn, digest, result)
             conn.execute("DELETE FROM image_summary WHERE blob_hash=?", (digest,))
             affected = conn.execute(
-                "SELECT mail_id FROM body_image WHERE blob_hash=? UNION"
-                " SELECT mail_id FROM attachment WHERE blob_hash=?",
+                "SELECT mail_id FROM content_body_image WHERE blob_hash=? UNION"
+                " SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0",
                 (digest, digest),
             )
             for row in affected:

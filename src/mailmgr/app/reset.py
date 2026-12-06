@@ -101,6 +101,7 @@ DROP_TABLES = frozenset(
         "scan_reading",
         "search_keyword_rebuild",
         "signature_fields",
+        "signature_image",
         "subject_hint",
         "thread",
         "thread_card",

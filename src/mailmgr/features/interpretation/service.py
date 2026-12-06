@@ -154,7 +154,7 @@ def listed_attachments(conn: sqlite3.Connection, mid: int) -> list[sqlite3.Row]:
 def mail_files(conn: sqlite3.Connection, mid: int, body: str) -> list[FileRef]:
     result: list[FileRef] = []
     for r in conn.execute(
-        "SELECT b.*, i.is_decorative FROM body_image b LEFT JOIN image i ON i.blob_hash = b.blob_hash"
+        "SELECT b.*, i.is_decorative FROM content_body_image b LEFT JOIN image i ON i.blob_hash = b.blob_hash"
         " WHERE b.mail_id = ? ORDER BY b.seq",
         (mid,),
     ):

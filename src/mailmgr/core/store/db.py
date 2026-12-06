@@ -59,6 +59,7 @@ class Migration:
     namespace: str  # 소유 모듈(예: "core", "ingestion")
     version: int
     sql: str
+    backfill: Callable[[sqlite3.Connection], None] | None = None
 
 
 @contextmanager
@@ -198,6 +199,8 @@ class Store:
                     continue
                 for statement in _split_sql(m.sql):
                     tx.execute(statement)
+                if m.backfill is not None:
+                    m.backfill(tx)
                 tx.execute(
                     "INSERT INTO schema_migration VALUES (?, ?, ?)", (m.namespace, m.version, now_utc())
                 )

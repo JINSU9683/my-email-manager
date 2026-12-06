@@ -108,6 +108,7 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 28: 인용한 사람의 시간대 근거에 그 사람이 쓴 시간대 있는 머리, 복원 메일 시각도 전송 헤더 Date 시간대로
 # 29: 늦게 들어온 시간대 근거(처음 정규화한 메일의 전송 헤더)로 그 사람이 쓴 머리를 담은 메일을 다시 정규화
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
+from mailmgr.features.ingestion.signature_images import save_signature_images
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
 NORMALIZER_VERSION = 29
@@ -287,6 +288,8 @@ class Normalizer:
                 "INSERT INTO body_image (mail_id, seq, blob_hash, origin) VALUES (?, ?, ?, ?)",
                 (mail_id, seq, digest, origin),
             )
+        if images:
+            save_signature_images(self.conn, mail_id, self.signature_anchors)
         self.conn.executemany(
             "INSERT INTO mail_marker (mail_id, marker) VALUES (?, ?)",
             [(mail_id, m) for m in auto_markers(bag.text(PR_TRANSPORT_HEADERS))],
