@@ -85,7 +85,7 @@ def test_local_layered_mail_pipeline(extracted_store: Store) -> None:
     root = store.data_dir / "okf"
     with store.batch() as c:
         pass  # Defaults no longer need database registration.
-    gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs")
+    gw = LlmGateway(MemoryCredentialStore())
     runner = JobRunner(
         store,
         {

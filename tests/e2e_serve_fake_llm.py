@@ -38,7 +38,6 @@ def main() -> None:
     from mailmgr.core.config import default_config_store
     from mailmgr.core.jobs import BatchResult
     from mailmgr.core.llm import (
-        DataClass,
         Endpoint,
         EndpointKind,
         LlmGateway,
@@ -61,9 +60,7 @@ def main() -> None:
 
     # 사내·외부 연결로 두어 동시 처리 칸을 쓰고 GPU 자리 대기를 하지 않는다.
     config = default_config_store()
-    save_endpoint(
-        config, Endpoint("company", EndpointKind.OPENAI, "http://127.0.0.1:9/v1", frozenset(DataClass))
-    )
+    save_endpoint(config, Endpoint("company", EndpointKind.OPENAI, "http://127.0.0.1:9/v1"))
     for stage in stages:
         save_stage(config, replace(load_stage(config, stage), endpoint="company", model="fake"))
 
@@ -98,7 +95,7 @@ def main() -> None:
             return BatchResult(None, 0, True, 0)
 
     def factory(store: Any, settings: Any, runtime: Any = None) -> dict[str, Any]:
-        gateway = LlmGateway(MemoryCredentialStore(), settings.data_dir / "logs", models)
+        gateway = LlmGateway(MemoryCredentialStore(), models)
         handlers: dict[str, Any] = {kind: Noop() for kind in worker_module.PIPELINE}
         handlers[RECENT] = RecentJob(
             store.blobs,

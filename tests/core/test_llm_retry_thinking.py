@@ -13,7 +13,6 @@ from langchain_ollama import ChatOllama
 
 from mailmgr.app.assembly import open_store
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     StageConfig,
@@ -59,7 +58,7 @@ def prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replies: list[AIMes
 def test_format_failure_retry_turns_thinking_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gw, factory = prepare(tmp_path, monkeypatch, [AIMessage(""), AIMessage("ok")])
     with closing(open_store(tmp_path)) as store:
-        assert gw.invoke(store.writer, "mail_interpretation", [], DataClass.PUBLIC).status == "done"
+        assert gw.invoke(store.writer, "mail_interpretation", []).status == "done"
         params = [json.loads(r[0]) for r in store.writer.execute("SELECT params FROM ai_run ORDER BY id")]
         assert [(p["thinking"], p["max_tokens"]) for p in params] == [(False, 256), (True, 2048)]
     assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (True, 2048)]
@@ -71,7 +70,7 @@ def test_stored_retry_thinking_is_ignored(tmp_path: Path, monkeypatch: pytest.Mo
     gw.config.set("llm.stages.mail_interpretation.retry_thinking", False)
     assert load_stage(gw.config, "mail_interpretation").retry_thinking is True
     with closing(open_store(tmp_path)) as store:
-        assert gw.invoke(store.writer, "mail_interpretation", [], DataClass.PUBLIC).status == "done"
+        assert gw.invoke(store.writer, "mail_interpretation", []).status == "done"
     assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (True, 2048)]
     save_stage(gw.config, load_stage(gw.config, "mail_interpretation"))
     assert "retry_thinking" not in gw.config.get("llm.stages", {})["mail_interpretation"]
@@ -80,7 +79,7 @@ def test_stored_retry_thinking_is_ignored(tmp_path: Path, monkeypatch: pytest.Mo
 def test_transient_retry_keeps_thinking_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gw, factory = prepare(tmp_path, monkeypatch, [ConnectionError(), AIMessage("ok")])
     with closing(open_store(tmp_path)) as store:
-        assert gw.invoke(store.writer, "mail_interpretation", [], DataClass.PUBLIC).status == "done"
+        assert gw.invoke(store.writer, "mail_interpretation", []).status == "done"
     assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (False, 256)]
 
 
@@ -90,10 +89,7 @@ def test_transport_resend_after_format_retry_uses_original_settings(
 ) -> None:
     gw, factory = prepare(tmp_path, monkeypatch, [AIMessage(""), failure, AIMessage("ok")])
     with closing(open_store(tmp_path)) as store:
-        assert (
-            gw.invoke(store.writer, "mail_interpretation", [], DataClass.PUBLIC, wait_limit=30).status
-            == "done"
-        )
+        assert gw.invoke(store.writer, "mail_interpretation", [], wait_limit=30).status == "done"
         params = [json.loads(r[0]) for r in store.writer.execute("SELECT params FROM ai_run ORDER BY id")]
         assert params[-1]["thinking"] is False and params[-1]["max_tokens"] == 256
     assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (True, 2048), (False, 256)]
@@ -105,7 +101,7 @@ def test_unsupported_thinking_keeps_original_settings(
     gw, factory = prepare(tmp_path, monkeypatch, [AIMessage(""), AIMessage("ok")])
     monkeypatch.setattr("mailmgr.core.llm.gateway._ollama_supports_thinking", lambda *_: False)
     with closing(open_store(tmp_path)) as store:
-        assert gw.invoke(store.writer, "mail_interpretation", [], DataClass.PUBLIC).status == "done"
+        assert gw.invoke(store.writer, "mail_interpretation", []).status == "done"
     assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (False, 256)]
 
 
@@ -147,7 +143,7 @@ def external(tmp_path: Path, replies: list[AIMessage | Exception], **stage: Any)
     gw = gateway(tmp_path, Clock(), None, factory)
     save_endpoint(
         gw.config,
-        Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1", frozenset(DataClass)),
+        Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1"),
     )
     base = load_stage(gw.config, "thread_card")
     save_stage(gw.config, replace(base, endpoint="nvidia", model="nemotron", **stage))
@@ -166,7 +162,7 @@ def test_external_endpoint_thinks_only_on_retry(
 ) -> None:
     gw, factory = external(tmp_path, [AIMessage("not json"), AIMessage("{}")], **stage)
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(store.writer, "thread_card", [], DataClass.PUBLIC, validate=json.loads)
+        result = gw.invoke(store.writer, "thread_card", [], validate=json.loads)
         assert result.status == "done"
         params = [json.loads(r[0]) for r in store.writer.execute("SELECT params FROM ai_run ORDER BY id")]
         assert [p["thinking"] for p in params] == [False, True]
@@ -176,17 +172,13 @@ def test_external_endpoint_thinks_only_on_retry(
 def test_external_length_cut_retries_with_thinking(tmp_path: Path) -> None:
     gw, factory = external(tmp_path, [LengthFinishReasonError(), AIMessage("{}")], thinking=False)
     with closing(open_store(tmp_path)) as store:
-        assert gw.invoke(store.writer, "thread_card", [], DataClass.PUBLIC).status == "done"
+        assert gw.invoke(store.writer, "thread_card", []).status == "done"
     assert [s.thinking for s in factory.sent] == [False, True]
 
 
 def test_official_openai_and_unflagged_stage_keep_settings(tmp_path: Path) -> None:
     gw, factory = external(tmp_path, [AIMessage("x"), AIMessage("{}")], thinking=None)
-    save_endpoint(
-        gw.config, Endpoint("nvidia", EndpointKind.OPENAI, "https://api.openai.com/v1", frozenset(DataClass))
-    )
+    save_endpoint(gw.config, Endpoint("nvidia", EndpointKind.OPENAI, "https://api.openai.com/v1"))
     with closing(open_store(tmp_path)) as store:
-        assert (
-            gw.invoke(store.writer, "thread_card", [], DataClass.PUBLIC, validate=json.loads).status == "done"
-        )
+        assert gw.invoke(store.writer, "thread_card", [], validate=json.loads).status == "done"
     assert [s.thinking for s in factory.sent] == [None, None]

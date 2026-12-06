@@ -18,7 +18,7 @@ from mailmgr.app.qa_search import QaSearch
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.jobs.gpu import GpuLease
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, WindowsCredentialStore
+from mailmgr.core.llm import LlmGateway, LlmResult, WindowsCredentialStore
 from mailmgr.core.llm.config import (
     Endpoint,
     is_local_ollama,
@@ -84,7 +84,7 @@ def build_runner(
         installed_skills = load_skills(selected_config)
         choice = load_tool_choice(selected_config, installed_skills)
         skills = tuple(skill for skill in installed_skills if skill.name not in choice.skills_off)
-        gateway = LlmGateway(WindowsCredentialStore(), settings.data_dir / "logs", config=selected_config)
+        gateway = LlmGateway(WindowsCredentialStore(), config=selected_config)
         llm = QaLlm(store, gateway, runtime.lease)
 
         @contextmanager
@@ -150,7 +150,7 @@ class _JudgeCaller:
         self, data_dir: Path, config: ConfigStore, lease: GpuLease | None, endpoints: tuple[str, ...]
     ) -> None:
         self.data_dir, self.config, self.lease = data_dir, config, lease
-        self.gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=config)
+        self.gateway = LlmGateway(WindowsCredentialStore(), config=config)
         # 동시 채점에서 로컬 Ollama 호출은 차례로 보내 GPU 임대 대기 실패를 줄인다.
         self.local_turn = Lock()
         self.lane_sources: dict[str, str] = {}
@@ -182,9 +182,7 @@ class _JudgeCaller:
                 raise ValueError("qa_context_limit")
             return [message]
 
-        call = self.gateway.prepare(
-            stage, [message], DataClass.COMPANY_MAIL, validate=validate, fit=fit, server_wait=True
-        )
+        call = self.gateway.prepare(stage, [message], validate=validate, fit=fit, server_wait=True)
         # 준비한 호출에만 적용한다. 같은 단계에서 채점하는 일반 문항과 설정 파일에는 영향이 없다.
         call.st = replace(
             call.st,

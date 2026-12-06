@@ -18,13 +18,6 @@ from mailmgr.core.config import ConfigStore
 from mailmgr.core.store.db import Migration
 
 
-class DataClass(StrEnum):
-    """기존 내부 호출과 설정 파일 호환용 분류. 호출을 제한하지 않는다."""
-
-    PUBLIC = "public"  # 메일 내용이 없는 요청(연결 시험 등)
-    COMPANY_MAIL = "company_mail"  # 회사 메일 내용이 담긴 요청
-
-
 class EndpointKind(StrEnum):
     OPENAI = "openai"  # OpenAI 호환(Ollama, llama.cpp server, 사내 게이트웨이)
     ANTHROPIC = "anthropic"  # Claude(Anthropic Messages) 방식
@@ -45,7 +38,6 @@ class Endpoint:
     name: str
     kind: EndpointKind
     base_url: str
-    allowed: frozenset[DataClass] = frozenset(DataClass)  # 이전 설정 호환용. 호출 제한에는 쓰지 않는다.
     credential_name: str | None = None  # Windows 자격 증명 관리자의 이름. 키 값은 저장하지 않는다
     rpm: int | None = None
 
@@ -349,7 +341,6 @@ LOCAL_ENDPOINT = Endpoint(
     "ollama",
     EndpointKind.OPENAI,
     "http://127.0.0.1:11434",
-    frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
 )
 
 
@@ -363,7 +354,6 @@ def list_endpoints(config: ConfigStore) -> list[Endpoint]:
             row["name"],
             EndpointKind(row["kind"]),
             row["base_url"],
-            frozenset(DataClass),
             row.get("credential_name"),
             row.get("rpm"),
         )
@@ -380,7 +370,6 @@ def load_endpoint(config: ConfigStore, name: str) -> Endpoint:
 def save_endpoint(config: ConfigStore, ep: Endpoint) -> None:
     row = asdict(ep)
     row["kind"] = str(ep.kind)
-    row.pop("allowed")
 
     def update(doc: dict[str, Any]) -> None:
         rows = doc.setdefault("llm", {}).setdefault("endpoints", [])

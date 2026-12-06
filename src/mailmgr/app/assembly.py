@@ -25,7 +25,6 @@ from mailmgr.core.embedding import check_model
 from mailmgr.core.jobs import JobHandler
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -95,7 +94,6 @@ LOCAL_ENDPOINT = Endpoint(
     name="ollama",
     kind=EndpointKind.OPENAI,
     base_url="http://127.0.0.1:11434",
-    allowed=frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
 )
 LAST_NOTICE = "last_notified_at"
 _standalone_runtimes: WeakKeyDictionary[Store, SearchRuntime] = WeakKeyDictionary()
@@ -217,9 +215,7 @@ def open_store(data_dir: Path, config_dir: Path | None = None) -> Store:
 
 
 def gateway(settings: Settings) -> LlmGateway:
-    return LlmGateway(
-        WindowsCredentialStore(), settings.data_dir / "logs", config=config_store(settings.config_dir)
-    )
+    return LlmGateway(WindowsCredentialStore(), config=config_store(settings.config_dir))
 
 
 def okf_blob_text(conn: sqlite3.Connection, blob_hash: str) -> BlobText | None:

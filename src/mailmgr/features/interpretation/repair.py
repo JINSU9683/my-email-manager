@@ -5,7 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 from mailmgr.core.events import MAIL_INTERPRETED, publish
-from mailmgr.core.llm import DataClass, LlmGateway, load_stage
+from mailmgr.core.llm import LlmGateway, load_stage
 from mailmgr.core.llm.config import swapped_endpoints
 from mailmgr.core.llm.gateway import DetachedResult
 from mailmgr.core.llm.runs import insert_run
@@ -71,7 +71,7 @@ def reinterpret_images(store: Store, gateway: LlmGateway, endpoints: Sequence[st
         mapping = {source: endpoint} if endpoint is not None else {}
         with swapped_endpoints(mapping, stages=(VISION_STAGE,)):
             return gateway.prepare(
-                VISION_STAGE, vision_messages(png), DataClass.COMPANY_MAIL, validate=_validate_vision
+                VISION_STAGE, vision_messages(png), validate=_validate_vision
             ).run_detached()
 
     updated: list[str] = []

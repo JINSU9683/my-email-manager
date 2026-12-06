@@ -15,7 +15,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -27,14 +26,11 @@ from mailmgr.core.llm import (
 from mailmgr.core.llm.gateway import context_overflow, input_limit
 from mailmgr.core.store import Store
 
-LOCAL = Endpoint(
-    "ollama", EndpointKind.OPENAI, "http://127.0.0.1:11434", frozenset(DataClass), credential_name=None
-)
+LOCAL = Endpoint("ollama", EndpointKind.OPENAI, "http://127.0.0.1:11434", credential_name=None)
 COMPANY = Endpoint(
     "company",
     EndpointKind.OPENAI,
     "https://llm.example.invalid/v1",
-    frozenset(DataClass),
     credential_name=None,
 )
 
@@ -115,9 +111,9 @@ def test_context_overflow_reads_requested_and_limit(detail: str, expected: tuple
 
 def test_company_input_is_cut_to_context_before_sending(conn: sqlite3.Connection, tmp_path: Path) -> None:
     model = Limited()
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, model)
+    gw = LlmGateway(MemoryCredentialStore(), model)
     document = "가" * 12000  # 문맥 한도를 넘기는 긴 첨부 설명을 재현한다.
-    result = gw.invoke(conn, "describe", [HumanMessage(document)], DataClass.COMPANY_MAIL, fit=_fit(document))
+    result = gw.invoke(conn, "describe", [HumanMessage(document)], fit=_fit(document))
     assert result.status == "done" and result.attempts == 1
     assert model.sent[0] * 1.5 <= 8192 - 1024
     assert input_limit(StageConfig("describe", "company", "m", max_tokens=1024)) < 12000
@@ -128,9 +124,9 @@ def test_overflow_reply_shrinks_by_reported_ratio_and_retries(
 ) -> None:
     # 실제 토크나이저가 어림(글자당 1.5)보다 훨씬 촘촘해도 서버가 알려 준 길이로 맞춘다.
     model = Limited(tokens_per_char=3.0)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, model)
+    gw = LlmGateway(MemoryCredentialStore(), model)
     document = "가" * 12000
-    result = gw.invoke(conn, "describe", [HumanMessage(document)], DataClass.COMPANY_MAIL, fit=_fit(document))
+    result = gw.invoke(conn, "describe", [HumanMessage(document)], fit=_fit(document))
     assert result.status == "done" and result.attempts == 2
     assert model.sent[1] < model.sent[0]
     statuses = [row[0] for row in conn.execute("SELECT status FROM ai_run ORDER BY id")]
@@ -139,15 +135,15 @@ def test_overflow_reply_shrinks_by_reported_ratio_and_retries(
 
 def test_local_call_without_fit_unchanged(conn: sqlite3.Connection, tmp_path: Path) -> None:
     model = Limited(max_tokens=10**9)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, model)
+    gw = LlmGateway(MemoryCredentialStore(), model)
     document = "가" * 20000
-    result = gw.invoke(conn, "describe_local", [HumanMessage(document)], DataClass.COMPANY_MAIL)
+    result = gw.invoke(conn, "describe_local", [HumanMessage(document)])
     assert result.status == "done" and result.attempts == 1
     assert model.sent == [20000]
 
 
 def test_without_fit_messages_are_sent_unchanged(conn: sqlite3.Connection, tmp_path: Path) -> None:
     model = Limited(max_tokens=10**9)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, model)
-    gw.invoke(conn, "describe", [HumanMessage("짧은 질문")], DataClass.COMPANY_MAIL)
+    gw = LlmGateway(MemoryCredentialStore(), model)
+    gw.invoke(conn, "describe", [HumanMessage("짧은 질문")])
     assert model.sent == [len("요약하라") + len("짧은 질문")]

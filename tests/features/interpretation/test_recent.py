@@ -130,7 +130,7 @@ class Models:
 
 
 def recent(store: Store, clock: Clock, fake: Models) -> JobRunner:
-    gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+    gw = LlmGateway(MemoryCredentialStore(), fake)
     return JobRunner(
         store, {RECENT: RecentJob(store.blobs, store.data_dir / "okf", lambda *_: "indexed", gw, clock=clock)}
     )
@@ -178,7 +178,7 @@ def test_mails_before_start_date_are_not_interpreted(tmp_path: Path) -> None:
         add_mail(store, 3, None)
         clock = Clock()
         fake = Models(clock)
-        gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+        gw = LlmGateway(MemoryCredentialStore(), fake)
         job = RecentJob(
             store.blobs,
             store.data_dir / "okf",
@@ -284,7 +284,7 @@ def test_shared_images_vision_before_descriptions_and_mails(tmp_path: Path) -> N
                 return GenericFakeChatModel(messages=iter([AIMessage("파란 그림")]))
             return fake(ep, st, key)
 
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", models)
+        gw = LlmGateway(MemoryCredentialStore(), models)
         job = RecentJob(store.blobs, tmp_path / "okf", lambda *_: "indexed", gw, clock=Clock())
         runner = JobRunner(store, {RECENT: job})
         assert runner.run(runner.submit(RECENT)) == JobState.DONE
@@ -302,7 +302,7 @@ def test_unavailable_is_job_failure_without_item_failure(tmp_path: Path) -> None
         def unavailable(*_: Any) -> Any:
             raise LlmUnavailable("시험 연결 불가")
 
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", unavailable)
+        gw = LlmGateway(MemoryCredentialStore(), unavailable)
         releases = []
         runner = JobRunner(
             store,
@@ -425,7 +425,7 @@ def test_failed_scan_retry_releases_failure_and_reuses_successful_reading(
             )
             return GenericFakeChatModel(messages=iter([AIMessage(reply)] * 3))
 
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", models)
+        gw = LlmGateway(MemoryCredentialStore(), models)
         runner = JobRunner(store, {FILES: FilesJob(store.blobs, lambda *_: "indexed", gw)})
         assert runner.run(runner.submit(FILES)) == JobState.DONE
         assert store.writer.execute("SELECT status FROM scan_reading").fetchone()[0] == "refused"

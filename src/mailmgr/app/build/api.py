@@ -38,7 +38,6 @@ from mailmgr.core.config.start_date import load_cutoff, load_start_date, save_st
 from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.jobs.wait import rate_waits
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -687,7 +686,6 @@ def make_router(
                 body.name,
                 EndpointKind(body.kind),
                 body.base_url.rstrip("/"),
-                frozenset(DataClass),
                 credential,
                 body.rpm,
             ),
@@ -740,13 +738,12 @@ def make_router(
         memory.set(ep.name, api_key)
         scoped_gw = LlmGateway(
             memory,
-            settings.data_dir / "logs",
             gw.chat_factory,
             gw.model_lister,
             config=gw.config,
             rate_limiter=gw.rate_limiter,
         )
-        return scoped_gw, Endpoint(ep.name, ep.kind, ep.base_url, ep.allowed, ep.name, ep.rpm)
+        return scoped_gw, Endpoint(ep.name, ep.kind, ep.base_url, ep.name, ep.rpm)
 
     def redact(gw: LlmGateway, ep: Endpoint, api_key: str | None, ok: bool, detail: str) -> tuple[bool, str]:
         # 응답은 보여 주되 반사된 자격 증명 값은 제거한다.
@@ -809,7 +806,6 @@ def make_router(
             body.name,
             EndpointKind(body.kind),
             body.base_url,
-            frozenset(DataClass),
             kept_credential(body.name, old),
             body.rpm,
         )

@@ -25,7 +25,6 @@ from mailmgr.core.jobs import STOP_GRACE_SECONDS, JobInterrupted, call_with_stop
 from mailmgr.core.jobs.interrupt import background_work
 from mailmgr.core.jobs.wait import job_wait, rate_waits
 from mailmgr.core.llm import (
-    DataClass,
     LlmGateway,
     MemoryCredentialStore,
     RateLimited,
@@ -88,9 +87,7 @@ class Factory:
 def gateway(tmp_path: Path, clock: Clock, rpm: int | None, factory: Factory) -> LlmGateway:
     config = default_config_store()
     save_endpoint(config, replace(load_endpoint(config, "ollama"), rpm=rpm))
-    return LlmGateway(
-        MemoryCredentialStore(), tmp_path / "logs", factory, config=config, rate_limiter=clock.limiter()
-    )
+    return LlmGateway(MemoryCredentialStore(), factory, config=config, rate_limiter=clock.limiter())
 
 
 def test_five_rpm_twelve_background_requests_all_succeed(tmp_path: Path) -> None:
@@ -99,10 +96,7 @@ def test_five_rpm_twelve_background_requests_all_succeed(tmp_path: Path) -> None
     gw = gateway(tmp_path, clock, 5, factory)
     with closing(open_store(tmp_path)) as store:
         with background_work():
-            results = [
-                gw.invoke(store.writer, "triage", [HumanMessage("synthetic")], DataClass.COMPANY_MAIL)
-                for _ in range(12)
-            ]
+            results = [gw.invoke(store.writer, "triage", [HumanMessage("synthetic")]) for _ in range(12)]
         assert all(result.status == "done" for result in results)
         assert len(factory.sent) == 12 and factory.sent[-1] == pytest.approx(120)
         for end in factory.sent:
@@ -117,11 +111,11 @@ def test_unlimited_has_no_wait_and_enabling_counts_recent_sends(tmp_path: Path) 
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store:
         for _ in range(12):
-            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+            gw.invoke(store.writer, "triage", [])
         assert clock.sleeps == [] and factory.sent == [0] * 12
         save_endpoint(gw.config, replace(load_endpoint(gw.config, "ollama"), rpm=5))
         with pytest.raises(RateLimited):
-            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC, wait_limit=8)
+            gw.invoke(store.writer, "triage", [], wait_limit=8)
         assert clock.sleeps == []
 
 
@@ -131,24 +125,23 @@ def test_global_limiter_shares_gateway_objects_models_stages_and_tests(tmp_path:
     gw = gateway(tmp_path, clock, 2, factory)
     other = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path,
         factory,
         lambda *_: ["fake"],
         config=gw.config,
         rate_limiter=gw.rate_limiter,
     )
     with closing(open_store(tmp_path)) as store:
-        gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
-        other.invoke(store.writer, "image_summary", [], DataClass.PUBLIC)
+        gw.invoke(store.writer, "triage", [])
+        other.invoke(store.writer, "image_summary", [])
         assert other.test_endpoint(load_endpoint(gw.config, "ollama"), "different")[0]
         assert factory.sent == [0, 0, 60]
         assert other.list_models(load_endpoint(gw.config, "ollama")) == ["fake"]
-        other.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        other.invoke(store.writer, "triage", [])
         assert factory.sent[-1] == 120
     # 다른 설정 폴더와 다른 연결 이름은 서로 한도를 공유하지 않는다.
     other_config = ConfigStore(tmp_path / "separate")
     independent = LlmGateway(
-        MemoryCredentialStore(), tmp_path, factory, config=other_config, rate_limiter=gw.rate_limiter
+        MemoryCredentialStore(), factory, config=other_config, rate_limiter=gw.rate_limiter
     )
     ep = replace(load_endpoint(gw.config, "ollama"), name="other", rpm=1)
     assert other.test_endpoint(ep, "fake")[0]
@@ -157,8 +150,8 @@ def test_global_limiter_shares_gateway_objects_models_stages_and_tests(tmp_path:
 
 
 def test_default_gateway_uses_process_shared_limiter(tmp_path: Path) -> None:
-    first = LlmGateway(MemoryCredentialStore(), tmp_path)
-    second = LlmGateway(MemoryCredentialStore(), tmp_path)
+    first = LlmGateway(MemoryCredentialStore())
+    second = LlmGateway(MemoryCredentialStore())
     assert first.rate_limiter is second.rate_limiter
 
 
@@ -167,12 +160,12 @@ def test_interactive_full_window_skips_immediately_and_short_wait_fits_timeout(t
     factory = Factory(clock)
     gw = gateway(tmp_path, clock, 1, factory)
     with closing(open_store(tmp_path)) as store:
-        gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC)
+        gw.invoke(store.writer, "query_rewrite", [])
         with pytest.raises(RateLimited, match="요청 한도"):
-            gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+            gw.invoke(store.writer, "query_rewrite", [], wait_limit=8)
         assert clock.now == 0 and clock.sleeps == [] and len(factory.sent) == 1
         clock.now = 59
-        result = gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        result = gw.invoke(store.writer, "query_rewrite", [], wait_limit=8)
         assert result.status == "done" and clock.now == 60
         assert factory.timeouts[-1] == pytest.approx(7)
 
@@ -187,7 +180,7 @@ def test_429_retry_after_waits_without_attempt_or_item_failure(
     factory = Factory(clock, [TooMany(after), AIMessage("ok")])
     gw = gateway(tmp_path, clock, 5, factory)
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        result = gw.invoke(store.writer, "triage", [])
         assert result.status == "done" and result.attempts == 1
         assert factory.sent == pytest.approx([0, expected])
         rows = store.writer.execute("SELECT status,params FROM ai_run").fetchall()
@@ -205,7 +198,7 @@ def test_interactive_429_only_retries_once_and_respects_budget(tmp_path: Path) -
     gw = gateway(tmp_path, clock, 5, factory)
     with closing(open_store(tmp_path)) as store:
         with pytest.raises(RateLimited):
-            gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+            gw.invoke(store.writer, "query_rewrite", [], wait_limit=8)
         assert factory.sent == pytest.approx([0, 1])
         # 실제로 보낸 시도이므로 한 줄로 남긴다(429 횟수는 params에).
         rows = store.writer.execute("SELECT status, error, params FROM ai_run").fetchall()
@@ -216,7 +209,7 @@ def test_interactive_429_only_retries_once_and_respects_budget(tmp_path: Path) -
     factory2 = Factory(clock2, [TooMany("9")])
     gw2 = gateway(tmp_path, clock2, 5, factory2)
     with closing(open_store(tmp_path)) as store, pytest.raises(RateLimited):
-        gw2.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        gw2.invoke(store.writer, "query_rewrite", [], wait_limit=8)
     assert clock2.sleeps == [] and factory2.sent == [0]
 
 
@@ -225,7 +218,7 @@ def test_interactive_429_success_within_budget(tmp_path: Path) -> None:
     factory = Factory(clock, [TooMany("2"), AIMessage("ok")])
     gw = gateway(tmp_path, clock, 5, factory)
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8)
+        result = gw.invoke(store.writer, "query_rewrite", [], wait_limit=8)
         assert result.status == "done" and result.attempts == 1
         assert factory.timeouts[-1] == pytest.approx(6)
 
@@ -280,9 +273,7 @@ def test_gateway_server_wait_keeps_model_timeout_budget(tmp_path: Path) -> None:
     factory = Factory(clock, [TooMany(), AIMessage("ok")])
     gw = gateway(tmp_path, clock, 5, factory)
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(
-            store.writer, "query_rewrite", [], DataClass.PUBLIC, wait_limit=8, server_wait=True
-        )
+        result = gw.invoke(store.writer, "query_rewrite", [], wait_limit=8, server_wait=True)
         assert result.status == "done"
         assert factory.sent == pytest.approx([0, 60])
         assert factory.timeouts[-1] == pytest.approx(8)

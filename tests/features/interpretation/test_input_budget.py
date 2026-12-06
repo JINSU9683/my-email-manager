@@ -61,7 +61,7 @@ def store(tmp_path: Path) -> Iterator[Store]:
 
 
 def runner(store: Store, models: Models) -> JobRunner:
-    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", models)
+    gateway = LlmGateway(MemoryCredentialStore(), models)
     return JobRunner(
         store,
         {

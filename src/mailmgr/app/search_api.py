@@ -189,7 +189,7 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         def execute() -> dict[str, Any]:
             store = Store(data_dir, config=get_store().config)
             try:
-                gateway = LlmGateway(WindowsCredentialStore(), data_dir / "logs", config=store.config)
+                gateway = LlmGateway(WindowsCredentialStore(), config=store.config)
                 return {"items": generate_candidates(store.writer, gateway, count=body.count)}
             except CandidateError as exc:
                 raise HTTPException(422, str(exc)) from exc

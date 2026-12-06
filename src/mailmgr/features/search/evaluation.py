@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from langchain_core.messages import HumanMessage
 
-from mailmgr.core.llm import DataClass, LlmGateway
+from mailmgr.core.llm import LlmGateway
 from mailmgr.core.ports.search import SearchPort
 from mailmgr.core.store import now_utc
 from mailmgr.core.store.quote_links import restored_carriers
@@ -78,7 +78,6 @@ def generate_candidates(
                 )
             ),
         ],
-        DataClass.COMPANY_MAIL,
     )
     if result.status != "done":
         raise CandidateError(LLM_NO_RESPONSE)

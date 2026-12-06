@@ -38,7 +38,9 @@ def export_legacy(conn: sqlite3.Connection, config: ConfigStore) -> bool:
         settings["llm"] = llm
         defaults = default_stages()
         for r in conn.execute("SELECT * FROM llm_endpoint ORDER BY name"):
-            llm["endpoints"].append(dict(r, allowed=json.loads(r["allowed"])))
+            row = dict(r)
+            row.pop("allowed", None)
+            llm["endpoints"].append(row)
         for r in conn.execute("SELECT * FROM llm_model ORDER BY id"):
             llm["models"].append(dict(r))
 

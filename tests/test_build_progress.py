@@ -120,7 +120,7 @@ def test_recent_remaining_excludes_deferred_mails(tmp_path: Path) -> None:
         for mid in range(1, 52):
             add_mail(store, mid, "2026-11-09")
         clock = Clock()
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", Models(clock))
+        gw = LlmGateway(MemoryCredentialStore(), Models(clock))
         handler = RecentJob(store.blobs, tmp_path / "okf", lambda *_: "indexed", gw, clock=clock)
         assert progress(store, handler) == [1, 0]
         clock.now = clock.now.replace(hour=12)
@@ -151,7 +151,7 @@ def test_individual_interpretation_reports_unknown_until_done(tmp_path: Path, ki
 
     with closing(open_store(tmp_path)) as store:
         add_mail(store, 1, "2026-11-09", file=kind == "files")
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", Models(Clock()))
+        gw = LlmGateway(MemoryCredentialStore(), Models(Clock()))
         handler = (
             FilesJob(store.blobs, lambda *_: "indexed", gw)
             if kind == "files"

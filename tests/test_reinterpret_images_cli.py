@@ -14,7 +14,6 @@ from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.core.jobs import GpuLease, RunLock
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -109,7 +108,7 @@ def test_reinterpret_images_updates_only_successful_images_and_their_dependents(
         return Model()
 
     def gateway(_settings):
-        return LlmGateway(MemoryCredentialStore(), settings.data_dir / "logs", chat, config=config)
+        return LlmGateway(MemoryCredentialStore(), chat, config=config)
 
     runtime = SimpleNamespace(
         index_embedding=embedding,
@@ -162,7 +161,7 @@ def test_reinterpret_images_runs_all_expanded_slots_concurrently(mail_data, sele
     from mailmgr.app.image_repair_cli import selected_endpoints
     from mailmgr.features.interpretation.repair import reinterpret_images
 
-    settings, store = mail_data
+    _, store = mail_data
     with store.batch() as conn:
         for mid in range(1, len(expected_endpoints) + 1):
             _add_image(store, conn, mid)
@@ -171,7 +170,7 @@ def test_reinterpret_images_runs_all_expanded_slots_concurrently(mail_data, sele
         ("synthetic-two", "http://synthetic-two.invalid"),
         ("nvidia", "http://127.0.0.1:8767/v1"),
     ):
-        endpoint = Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass))
+        endpoint = Endpoint(name, EndpointKind.OPENAI, url)
         save_endpoint(store.config, endpoint)
     endpoints = selected_endpoints(selection, store.config)
     assert endpoints == expected_endpoints
@@ -185,7 +184,7 @@ def test_reinterpret_images_runs_all_expanded_slots_concurrently(mail_data, sele
         barrier.wait(timeout=5)
         return GenericFakeChatModel(messages=iter(["동시해석\n설명: 합성 이미지"]))
 
-    gateway = LlmGateway(MemoryCredentialStore(), settings.data_dir / "logs", chat, config=store.config)
+    gateway = LlmGateway(MemoryCredentialStore(), chat, config=store.config)
     updates = reinterpret_images(store, gateway, endpoints)
     assert len(updates.hashes) == len(expected_endpoints) and updates.failed == 0
     assert sorted(seen) == [(name, "image_text") for name in endpoints]

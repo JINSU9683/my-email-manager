@@ -1,6 +1,6 @@
 """LLM 게이트웨이: 기능 모듈이 LLM을 부르는 유일한 창구.
 
-- 기능 모듈은 `invoke(conn, stage, messages, data_class)`만 부른다. 단계 설정(endpoint, 모델, effort,
+- 기능 모듈은 `invoke(conn, stage, messages)`만 부른다. 단계 설정(endpoint, 모델, effort,
   시스템 프롬프트)은 게이트웨이가 찾는다.
 - API 접근 제한은 실행 환경의 네트워크 정책이 담당한다. 데이터 등급으로 호출을 제한하지 않는다.
 - 모든 시도는 같은 트랜잭션에 실행 기록(`ai_run`)을 남기고 마지막 번호를 돌려준다.
@@ -24,7 +24,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache, partial
-from pathlib import Path
 from threading import Thread, current_thread
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -37,7 +36,6 @@ from langchain_core.messages.utils import message_chunk_to_message
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.llm.config import (
     CLI_KINDS,
-    DataClass,
     Endpoint,
     EndpointKind,
     StageConfig,
@@ -391,7 +389,6 @@ class LlmGateway:
     def __init__(
         self,
         credentials: CredentialStore,
-        log_dir: Path,
         chat_factory: ChatFactory = default_chat_factory,
         model_lister: ModelLister = default_model_lister,
         *,
@@ -412,7 +409,6 @@ class LlmGateway:
         conn: sqlite3.Connection,
         stage: str,
         messages: Sequence[BaseMessage],
-        data_class: DataClass,
         validate: Callable[[str], object] | None = None,
         retry_instruction: str | None = None,
         fit: Fit | None = None,
@@ -431,7 +427,6 @@ class LlmGateway:
         return self.prepare(
             stage,
             messages,
-            data_class,
             validate,
             retry_instruction,
             fit,
@@ -447,7 +442,6 @@ class LlmGateway:
         self,
         stage: str,
         messages: Sequence[BaseMessage],
-        data_class: DataClass,
         validate: Callable[[str], object] | None = None,
         retry_instruction: str | None = None,
         fit: Fit | None = None,

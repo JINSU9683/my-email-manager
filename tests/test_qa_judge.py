@@ -14,7 +14,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from mailmgr.app import cli
 from mailmgr.app.assembly import open_eval_store, open_store
-from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore
+from mailmgr.core.llm import Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore
 from mailmgr.core.llm.config import list_endpoints, list_models, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.features.qa import evaluation, summary_scoring
@@ -122,7 +122,6 @@ def gateway_for(store, tmp_path, reply_by_stage, monkeypatch, seen=None):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda ep, st, key: Chat(stage=st.stage),
         config=store.config,
     )
@@ -207,7 +206,7 @@ def test_local_judge_calls_run_one_at_a_time(store, judge_gateway, local_endpoin
     if local_endpoint == "ollama-alias":
         save_endpoint(
             store.config,
-            Endpoint(local_endpoint, EndpointKind.OPENAI, "http://127.0.0.1:11434", frozenset(DataClass)),
+            Endpoint(local_endpoint, EndpointKind.OPENAI, "http://127.0.0.1:11434"),
         )
     stage = load_stage(store.config, "qa_eval_judge_external")
     save_stage(store.config, replace(stage, endpoint=local_endpoint, model="gemma4:e4b", effort=None))
@@ -296,7 +295,7 @@ def judge_gateway(store, tmp_path, monkeypatch):
         ("third", "http://third.invalid"),
         ("nvidia", "http://127.0.0.1:8767/v1"),
     ):
-        save_endpoint(store.config, Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass)))
+        save_endpoint(store.config, Endpoint(name, EndpointKind.OPENAI, url))
 
     def use(reply):
         class Chat(BaseChatModel):
@@ -313,7 +312,6 @@ def judge_gateway(store, tmp_path, monkeypatch):
 
         gateway = LlmGateway(
             MemoryCredentialStore(),
-            tmp_path / "logs",
             chat_factory=lambda ep, st, key: Chat(endpoint=ep.name, stage=st.stage),
             config=store.config,
         )
@@ -589,9 +587,7 @@ def test_summary_external_judge_shares_fallback_with_fact_judge(
         stages_seen.append((stage.stage, stage.max_tokens, endpoint.name))
         return Chat(stage=stage.stage, endpoint=endpoint.name)
 
-    gateway = LlmGateway(
-        MemoryCredentialStore(), tmp_path / "logs", chat_factory=factory, config=store.config
-    )
+    gateway = LlmGateway(MemoryCredentialStore(), chat_factory=factory, config=store.config)
     monkeypatch.setattr(qa, "LlmGateway", lambda *args, **kwargs: gateway)
     monkeypatch.setattr(evaluation, "JUDGE_CONCURRENCY", 1)
     lease = Lease()

@@ -58,7 +58,7 @@ def test_existing_reading_summarized_next_window_preserves_original_and_indexes(
                 (value.input_hash,),
             )
         assert pending_mails(store.writer, current_state) == [1]
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs")
+        gw = LlmGateway(MemoryCredentialStore())
         gw.chat_factory = lambda ep, st, key: GenericFakeChatModel(
             messages=iter(
                 [
@@ -134,7 +134,6 @@ def test_invalid_image_summary_is_failed_without_overwriting_reading(tmp_path: P
             )
         gw = LlmGateway(
             MemoryCredentialStore(),
-            tmp_path / "logs",
             lambda *_: GenericFakeChatModel(messages=iter([reply] * 3)),
         )
         runner = JobRunner(store, {FILES: FilesJob(store.blobs, current_state, gw)})
@@ -175,7 +174,7 @@ def test_local_smallest_generative_model_image_summary(tmp_path: Path) -> None:
                     thinking=True,
                 ),
             )
-        gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs")
+        gateway = LlmGateway(MemoryCredentialStore())
         runner = JobRunner(store, {FILES: FilesJob(store.blobs, current_state, gateway)})
         assert runner.run(runner.submit(FILES)) == JobState.DONE
         row = store.writer.execute("SELECT * FROM image_summary").fetchone()

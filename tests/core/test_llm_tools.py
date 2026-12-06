@@ -15,7 +15,6 @@ from pydantic import Field
 from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
-    DataClass,
     LlmGateway,
     MemoryCredentialStore,
     load_stage,
@@ -70,7 +69,7 @@ def runtime(tmp_path: Path):
 
 
 def gateway(tmp_path: Path, model: FakeModel) -> LlmGateway:
-    return LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: model)
+    return LlmGateway(MemoryCredentialStore(), lambda *_: model)
 
 
 def call(gw: LlmGateway, conn: Any, messages: Any = None, tools: Any = (COUNT,)):
@@ -78,7 +77,6 @@ def call(gw: LlmGateway, conn: Any, messages: Any = None, tools: Any = (COUNT,))
         conn,
         "qa_main",
         messages or [HumanMessage("몇 통? private-question")],
-        DataClass.COMPANY_MAIL,
         tools=tools,
     )
 
@@ -141,7 +139,6 @@ def test_prepare_preserves_multiple_native_calls_with_deadline(runtime, tmp_path
         .prepare(
             "qa_main",
             [HumanMessage("두 사람의 메일 수")],
-            DataClass.COMPANY_MAIL,
             tools=[COUNT],
             wait_limit=10,
         )
@@ -196,7 +193,7 @@ def test_json_mode_parses_single_tool_call(runtime, tmp_path):
         messages=iter([]), replies=[AIMessage(content='{"tool":"count_mails","args":{"sender":"kim"}}')]
     )
     seen = []
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: seen.append(st) or model)
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: seen.append(st) or model)
     result = call(gw, runtime)
     assert result.status == "done" and len(result.tool_calls) == 1
     assert result.tool_calls[0].name == "count_mails" and result.tool_calls[0].args == {"sender": "kim"}
@@ -384,7 +381,7 @@ def test_default_agent_stages(name, tokens, timeout):
 
 def local_model_tool_call(runtime, tmp_path, mode):
     save_stage(default_config_store(), replace(load_stage(default_config_store(), "qa_main"), tool_mode=mode))
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs")
+    gw = LlmGateway(MemoryCredentialStore())
     result = call(gw, runtime, [HumanMessage("count_mails 도구를 sender kim으로 호출하세요.")])
     assert result.status == "done" and result.tool_calls[0].name == "count_mails"
 

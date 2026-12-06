@@ -88,7 +88,6 @@ def test_runs_saved_in_short_transactions_and_local_ollama_uses_gpu_lease(tmp_pa
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=during_call),
         config=store.config,
     )
@@ -115,7 +114,6 @@ def test_image_message_passes_through_fit_unchanged(tmp_path):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Seen(callback=lambda: None),
         config=store.config,
     )
@@ -146,7 +144,6 @@ def test_main_system_addendum_appends_to_configured_prompt(tmp_path):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Seen(callback=change_next_call),
         config=store.config,
     )
@@ -183,7 +180,6 @@ def test_failed_call_records_commit_before_error_is_raised(tmp_path):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=fail),
         config=store.config,
         rate_limiter=Clock().limiter(),
@@ -205,7 +201,6 @@ def test_call_cut_by_turn_time_left_raises_timeout_for_finalize(tmp_path):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=slow),
         config=store.config,
         rate_limiter=Clock().limiter(),
@@ -246,7 +241,6 @@ def test_evaluation_stop_interrupts_http_429_retry_only_in_parallel(tmp_path, pa
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         lambda *_: RetryChat(callback=lambda: None),
         config=config,
         rate_limiter=clock.limiter(),
@@ -325,7 +319,6 @@ def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(
         save_stage(config, replace(load_stage(config, stage), endpoint=name, timeout=30))
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         lambda _endpoint, stage, _key: RetryChat(timeout=stage.timeout, callback=None),
         config=config,
         rate_limiter=limiter,
@@ -454,7 +447,6 @@ def test_external_parallel_worker_ports_and_token_count(tmp_path, monkeypatch):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda _ep, stage, _key: AgentChat(stage=stage.stage, callback=None),
         config=config,
     )
@@ -485,7 +477,6 @@ def test_connection_timeout_without_turn_limit_stays_unavailable(tmp_path):
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=slow),
         config=store.config,
         rate_limiter=Clock().limiter(),
@@ -499,7 +490,6 @@ def test_usage_sums_every_saved_attempt_including_failures(tmp_path, monkeypatch
     store = open_store(tmp_path / "data", tmp_path / "config")
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=lambda: None),
         config=store.config,
     )
@@ -551,7 +541,7 @@ def test_count_reports_each_attempt_with_num_ctx_to_open_sink(tmp_path):
     from mailmgr.features.qa import ports
 
     with closing(open_store(tmp_path / "data", tmp_path / "config")) as store:
-        gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", config=store.config)
+        gateway = LlmGateway(MemoryCredentialStore(), config=store.config)
         adapter = QaLlm(store, gateway)
         rows = [
             ("qa_main", "ollama", "m", "v1", '{"num_ctx":8192}', "t", "t", 100, 5, "failed", None, 1, 32),
@@ -576,7 +566,6 @@ def test_time_left_becomes_wait_limit(tmp_path, monkeypatch):
     store = open_store(tmp_path / "data", tmp_path / "config")
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: Chat(callback=lambda: None),
         config=store.config,
     )
@@ -638,7 +627,6 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: AgentChat(),
         config=store.config,
     )
@@ -703,7 +691,6 @@ def test_app_judge_uses_gateway_records_run_without_content(tmp_path, monkeypatc
 
     gateway = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         chat_factory=lambda *args: JudgeChat(),
         config=store.config,
     )
@@ -739,9 +726,7 @@ def test_qa_explore_accepts_128k_and_retries_with_smaller_tool_history(tmp_path)
         save_stage(store.config, replace(stage, endpoint=remote.name, num_ctx=131_072))
         assert load_stage(store.config, "qa_explore").num_ctx == 131_072
         model = Limited(max_tokens=131_072, tokens_per_char=2.0)
-        gateway = LlmGateway(
-            MemoryCredentialStore(), tmp_path / "logs", chat_factory=model, config=store.config
-        )
+        gateway = LlmGateway(MemoryCredentialStore(), chat_factory=model, config=store.config)
         llm = QaLlm(store, gateway)
         assert llm.input_chars("qa_explore") == int((131_072 - stage.max_tokens - 256) / 1.5)
         result = llm.call(

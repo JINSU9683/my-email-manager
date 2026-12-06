@@ -23,7 +23,6 @@ from mailmgr.core.config import default_config_store
 from mailmgr.core.events import MAIL_NORMALIZED, publish
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -99,14 +98,12 @@ def run(
 ) -> SlowModels:
     config = default_config_store()
     if endpoint != "ollama":
-        save_endpoint(
-            config, Endpoint(endpoint, EndpointKind.OPENAI, "http://127.0.0.1:9/v1", frozenset(DataClass))
-        )
+        save_endpoint(config, Endpoint(endpoint, EndpointKind.OPENAI, "http://127.0.0.1:9/v1"))
     save_stage(config, replace(load_stage(config, LLM_STAGE), endpoint=endpoint, model="fake"))
     for mid in range(1, mails + 1):
         add_mail(store, mid)
     fake = SlowModels()
-    gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+    gw = LlmGateway(MemoryCredentialStore(), fake)
     job = TriageJob(gateway_classifier(gw), batch_size=batch_size, config=config, parallel=lambda: parallel)
     runner = JobRunner(store, {TRIAGE: job})
     job_thread = threading.current_thread()

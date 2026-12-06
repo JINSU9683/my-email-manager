@@ -453,9 +453,7 @@ class LocalLlm:
         from mailmgr.core.config import ConfigStore
         from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 
-        self.gateway = LlmGateway(
-            MemoryCredentialStore(), tmp_path / "logs", config=ConfigStore(tmp_path / "config")
-        )
+        self.gateway = LlmGateway(MemoryCredentialStore(), config=ConfigStore(tmp_path / "config"))
 
     def call(
         self,
@@ -469,10 +467,9 @@ class LocalLlm:
         on_thinking=None,
         max_tokens=None,
     ):
-        from mailmgr.core.llm.config import DataClass
 
         detached = self.gateway.prepare(
-            stage, messages, DataClass.COMPANY_MAIL, validate=validate, wait_limit=time_left, tools=tools
+            stage, messages, validate=validate, wait_limit=time_left, tools=tools
         ).run_detached()
         if detached.error:
             raise detached.error

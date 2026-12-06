@@ -11,7 +11,7 @@ from core.test_llm import Recorder
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.server import create_app
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, load_endpoint, save_endpoint
+from mailmgr.core.llm import LlmGateway, LlmResult, load_endpoint, save_endpoint
 from mailmgr.core.store import Store
 from mailmgr.features.search.query import SearchService
 
@@ -34,8 +34,8 @@ def test_candidates_review_toggle_and_selected_evaluation(
     monkeypatch.setattr(SearchRuntime, "service", lambda self, conn: service)
     calls = []
 
-    def invoke(self, conn, stage, messages, data_class):
-        assert stage == "eval_question" and data_class == DataClass.COMPANY_MAIL
+    def invoke(self, conn, stage, messages):
+        assert stage == "eval_question"
         mails = json.loads(messages[-1].content)
         assert [mail["mail_id"] for mail in mails] == [1]
         calls.append(stage)
@@ -125,7 +125,7 @@ def test_candidates_use_only_search_indexed_mails(
     with store.batch() as conn:
         add_mail(conn, 2)
 
-    def invoke(self, conn, stage, messages, data_class):
+    def invoke(self, conn, stage, messages):
         assert [mail["mail_id"] for mail in json.loads(messages[-1].content)] == [1]
         return LlmResult('{"questions":[]}', 0, "fake", "ollama")
 
@@ -153,8 +153,8 @@ def test_candidates_use_company_endpoint_allowed_for_company_mail(
     run_index(indexer(store, FakeEmbedding())[0])
     calls = []
 
-    def invoke(self, conn, stage, messages, data_class):
-        calls.append(data_class)
+    def invoke(self, conn, stage, messages):
+        calls.append(stage)
         return LlmResult('{"questions":[{"mail_id":1,"question":"질문"}]}', 0, "fake", "ollama")
 
     monkeypatch.setattr(LlmGateway, "invoke", invoke)
@@ -164,10 +164,10 @@ def test_candidates_use_company_endpoint_allowed_for_company_mail(
         response = client.post("/api/search/evaluation/candidates", json={})
         assert response.status_code == 200
         assert response.json()["items"][0]["answer_mail_ids"] == [1]
-    assert calls == [DataClass.COMPANY_MAIL]
+    assert calls == ["eval_question"]
 
 
-def test_candidates_ignore_legacy_allowed_and_use_selected_endpoint(
+def test_candidates_use_selected_remote_endpoint(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with store.batch() as conn:
@@ -177,9 +177,7 @@ def test_candidates_ignore_legacy_allowed_and_use_selected_endpoint(
     monkeypatch.setattr(LlmGateway, "_model", lambda self, ep, st: recorder(ep, st, None))
     app = create_app(Settings(data_dir=store.data_dir, web_dist=tmp_path / "none"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        _set_eval_endpoint(
-            app, client, base_url="https://remote.invalid", allowed=frozenset({DataClass.PUBLIC})
-        )
+        _set_eval_endpoint(app, client, base_url="https://remote.invalid")
         response = client.post("/api/search/evaluation/candidates", json={})
         assert response.status_code == 200
         assert response.json()["items"][0]["answer_mail_ids"] == [1]

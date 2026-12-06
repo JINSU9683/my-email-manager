@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from langchain_core.messages import BaseMessage, SystemMessage
 
 from mailmgr.core.jobs.gpu import GpuLease
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult
+from mailmgr.core.llm import LlmGateway, LlmResult
 from mailmgr.core.llm.config import CLI_KINDS, is_qa_gpu_endpoint
 from mailmgr.core.llm.gateway import TOKENS_PER_CHAR, BudgetExhausted, input_chars, input_limit
 from mailmgr.core.llm.prompts import remember_prompt
@@ -150,7 +150,6 @@ class QaLlm:
             prepared = self.gateway.prepare(
                 stage,
                 messages,
-                DataClass.COMPANY_MAIL,
                 tools=tools,
                 validate=validate,
                 wait_limit=remaining,

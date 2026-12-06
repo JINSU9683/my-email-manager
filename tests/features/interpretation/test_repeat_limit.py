@@ -38,9 +38,7 @@ def repeat_limit_files(tmp_path: Path) -> Iterator[tuple[Store, JobRunner, str, 
                     raise ResponseError("prediction aborted, token repeat limit reached", status_code=500)
                 return AIMessage("첨부 설명")
 
-        gw = LlmGateway(
-            MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([]))
-        )
+        gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: Model(messages=iter([])))
         runner = JobRunner(store, {FILES: FilesJob(store.blobs, lambda *_: "indexed", gw, batch_size=1)})
         yield store, runner, bad_hash, good_hash, calls
     finally:

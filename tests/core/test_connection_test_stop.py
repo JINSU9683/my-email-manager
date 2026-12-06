@@ -15,10 +15,10 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore, StageConfig
+from mailmgr.core.llm import Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore, StageConfig
 from mailmgr.core.llm.gateway import CONNECTION_TEST_TIMEOUT
 
-LOCAL = Endpoint("ollama", EndpointKind.OPENAI, "http://127.0.0.1:11434", frozenset(DataClass))
+LOCAL = Endpoint("ollama", EndpointKind.OPENAI, "http://127.0.0.1:11434")
 
 
 class SlowChat(BaseChatModel):
@@ -54,7 +54,7 @@ def gateway_with(chat: SlowChat, tmp_path: Path, seen: list[StageConfig] | None 
             seen.append(st)
         return chat
 
-    return LlmGateway(MemoryCredentialStore(), tmp_path / "logs", factory)
+    return LlmGateway(MemoryCredentialStore(), factory)
 
 
 def test_stop_aborts_the_request_in_flight(tmp_path: Path) -> None:
