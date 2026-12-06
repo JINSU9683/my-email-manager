@@ -1,0 +1,226 @@
+@layer components {
+  .issue-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 12px 0;
+  }
+
+  .issue-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--card);
+    padding: 10px 12px;
+  }
+
+  .issue-card-closed {
+    opacity: 0.88;
+    background: var(--muted);
+  }
+
+  .issue-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--foreground);
+    list-style: none;
+  }
+
+  .issue-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .issue-caret {
+    display: inline-block;
+    width: 1em;
+    color: var(--muted-foreground);
+    transition: transform 0.15s ease;
+  }
+
+  .issue-card[open] > .issue-summary .issue-caret {
+    transform: rotate(90deg);
+  }
+
+  .issue-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .issue-status-badge {
+    font-size: 0.75rem;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--background);
+    color: var(--muted-foreground);
+  }
+
+  .issue-status-open,
+  .issue-status-deferred {
+    color: var(--cards-open, #b45309);
+    border-color: var(--cards-open, #b45309);
+  }
+
+  .issue-status-resolved {
+    color: var(--cards-resolved, #15803d);
+    border-color: var(--cards-resolved, #15803d);
+  }
+
+  .issue-body {
+    margin-top: 8px;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .issue-row {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    line-height: 1.45;
+  }
+
+  .issue-judgment-row {
+    color: var(--foreground);
+    font-size: 0.9rem;
+  }
+
+  .issue-row-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
+    background: none;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .issue-row-main:hover .issue-item-text,
+  .issue-row-main:hover .issue-judgment-text {
+    text-decoration: underline;
+  }
+
+  .issue-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .issue-item-superseded {
+    opacity: 0.55;
+  }
+
+  .issue-item-superseded .issue-item-text {
+    text-decoration: line-through;
+  }
+
+  .issue-kind-tag {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 1px 6px;
+    margin-right: 6px;
+    border-radius: 4px;
+    background: var(--muted);
+    color: var(--foreground);
+    border: 1px solid var(--border);
+    vertical-align: baseline;
+  }
+
+  .issue-item-meta {
+    margin-left: 6px;
+    font-size: 0.8rem;
+    color: var(--muted-foreground);
+  }
+
+  .issue-info-btn {
+    flex: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground);
+    cursor: pointer;
+    font-size: 0.88rem;
+    line-height: 1;
+    padding: 2px 4px;
+    border-radius: 4px;
+  }
+
+  .issue-info-btn:hover,
+  .issue-info-btn:focus-visible {
+    color: var(--foreground);
+    background: var(--accent);
+    outline: 2px solid var(--ring, var(--border));
+    outline-offset: 1px;
+  }
+
+  .issue-evidence-popup {
+    position: absolute;
+    left: 0;
+    top: calc(100% + 4px);
+    z-index: 30;
+    max-width: min(440px, 85vw);
+    padding: 10px 12px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--popover, var(--card));
+    color: var(--popover-foreground, var(--foreground));
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    font-size: 0.84rem;
+    line-height: 1.5;
+  }
+
+  .issue-evidence-text {
+    margin: 0 0 6px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .issue-evidence-text mark {
+    background: rgba(250, 204, 21, 0.45);
+    color: inherit;
+    padding: 0 2px;
+    border-radius: 2px;
+  }
+
+  .issue-evidence-open {
+    font-size: 0.78rem;
+    color: var(--cards-accent, #9a6700);
+    text-decoration: underline;
+  }
+
+  .issue-links {
+    margin: 0;
+    font-size: 0.8rem;
+    color: var(--muted-foreground);
+  }
+
+  .issue-history {
+    font-size: 0.84rem;
+    color: var(--muted-foreground);
+  }
+
+  .issue-history > summary {
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .issue-history-list {
+    list-style: none;
+    margin: 6px 0 0;
+    padding: 0 0 0 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+}
