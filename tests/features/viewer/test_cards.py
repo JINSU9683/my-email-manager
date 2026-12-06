@@ -45,7 +45,8 @@ def add_card(
         ),
     )
     store.writer.executemany(
-        "INSERT INTO thread_card_mail VALUES (?, ?, ?, 'request', 'hash')",
+        "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+        " VALUES (?, ?, ?, 'request', 'hash')",
         [(thread_id, mid, f"메일 {mid} 한 줄") for mid in members],
     )
 

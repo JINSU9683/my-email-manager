@@ -205,14 +205,16 @@ def mark_cards_pending(conn: sqlite3.Connection, mail_ids: Iterable[int]) -> Non
 
 def is_pending(conn: sqlite3.Connection, value: ThreadInput) -> bool:
     old = conn.execute(
-        "SELECT input_hash,failed_hash FROM thread_card WHERE thread_id=?", (value.thread_id,)
+        "SELECT format,input_hash,failed_hash FROM thread_card WHERE thread_id=?", (value.thread_id,)
     ).fetchone()
+    if old is not None and int(old["format"]) >= 2:
+        return False
     return old is None or value.input_hash not in (old["input_hash"], old["failed_hash"])
 
 
 def pending_detail_hash(conn: sqlite3.Connection, thread_id: int) -> str | None:
     row = conn.execute(
-        "SELECT input_hash FROM thread_card WHERE thread_id=? AND method='llm' AND status='done'"
+        "SELECT input_hash FROM thread_card WHERE thread_id=? AND format<2 AND method='llm' AND status='done'"
         " AND detail_hash<>input_hash",
         (thread_id,),
     ).fetchone()
@@ -222,11 +224,12 @@ def pending_detail_hash(conn: sqlite3.Connection, thread_id: int) -> str | None:
 def pending_threads(
     conn: sqlite3.Connection, state: MailState, owners: Collection[str], *, include_details: bool = False
 ) -> list[int]:
+    issue_cards = {int(r[0]) for r in conn.execute("SELECT thread_id FROM thread_card WHERE format>=2")}
     details = (
         dict(
             conn.execute(
                 "SELECT thread_id,input_hash FROM thread_card"
-                " WHERE method='llm' AND status='done' AND detail_hash<>input_hash"
+                " WHERE format<2 AND method='llm' AND status='done' AND detail_hash<>input_hash"
             )
         )
         if include_details
@@ -234,16 +237,17 @@ def pending_threads(
     )
     result = []
     for row in conn.execute("SELECT id FROM thread ORDER BY id"):
-        value = thread_input(conn, int(row[0]), state, owners)
+        tid = int(row[0])
+        if tid in issue_cards:
+            continue
+        value = thread_input(conn, tid, state, owners)
         if value is None:
             # 파일 해석 전에도 스레드를 골라야 복원 구성원의 파일까지 먼저 처리할 수 있다.
             if any(
                 state(conn, int(member[0])) == "indexed"
-                for member in conn.execute(
-                    "SELECT mail_id FROM thread_member WHERE thread_id=?", (int(row[0]),)
-                )
+                for member in conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (tid,))
             ):
-                result.append(int(row[0]))
+                result.append(tid)
         elif is_pending(conn, value) or details.get(value.thread_id) == value.input_hash:
             result.append(value.thread_id)
     return result
@@ -305,6 +309,13 @@ class CardMaker(_OutsideCalls):
         return self._invoke(conn, stage_name, messages(budget, record=False), validate=validate, fit=messages)
 
     def process_item(self, ctx: BatchContext, value: ThreadInput) -> None:
+        if (
+            ctx.conn.execute(
+                "SELECT 1 FROM thread_card WHERE thread_id=? AND format>=2", (value.thread_id,)
+            ).fetchone()
+            is not None
+        ):
+            return
         try:
             card = rule_card(value.members)
             method, model, run_id = "rule", None, None
@@ -339,7 +350,13 @@ class CardMaker(_OutsideCalls):
 
     def process_detail(self, ctx: BatchContext, value: ThreadInput) -> int | None:
         """현재 카드에 상세를 저장하고 글자 수를 돌려준다."""
-        if self.gateway is None:
+        if (
+            self.gateway is None
+            or ctx.conn.execute(
+                "SELECT 1 FROM thread_card WHERE thread_id=? AND format>=2", (value.thread_id,)
+            ).fetchone()
+            is not None
+        ):
             return None
         try:
             result = self._generate(ctx.conn, DETAIL_STAGE, value, DETAIL_REMINDER, detail_reply)
@@ -351,7 +368,7 @@ class CardMaker(_OutsideCalls):
         if not _members_exist(ctx.conn, value):
             return None
         saved = ctx.conn.execute(
-            "UPDATE thread_card SET detail=?,detail_hash=? WHERE thread_id=?"
+            "UPDATE thread_card SET detail=?,detail_hash=? WHERE thread_id=? AND format<2"
             " AND method='llm' AND status='done' AND input_hash=? AND detail_hash<>input_hash",
             (detail, value.input_hash, value.thread_id, value.input_hash),
         )
@@ -395,7 +412,8 @@ class CardMaker(_OutsideCalls):
             == "failed"
         ):
             ctx.conn.executemany(
-                "INSERT OR REPLACE INTO thread_card_mail VALUES (?,?,'','other',?)",
+                "INSERT OR REPLACE INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+                " VALUES (?,?,'','other',?)",
                 [(value.thread_id, m.mail_id, body_hash(m.source)) for m in value.members],
             )
         ctx.record_failure(CARDS, f"thread:{value.thread_id}", "스레드 카드 만들기 실패")
@@ -455,7 +473,7 @@ class CardMaker(_OutsideCalls):
         conn.execute("DELETE FROM thread_card_item WHERE thread_id=?", (value.thread_id,))
         lines = {line.n: line for line in card.lines}
         conn.executemany(
-            "INSERT INTO thread_card_mail VALUES (?,?,?,?,?)",
+            "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash) VALUES (?,?,?,?,?)",
             [
                 (
                     value.thread_id,
@@ -530,7 +548,8 @@ class ThreadCardsJob:
                 [
                     int(r[0])
                     for r in ctx.conn.execute(
-                        "SELECT thread_id FROM thread_card WHERE status='failed' OR failed_hash IS NOT NULL"
+                        "SELECT thread_id FROM thread_card"
+                        " WHERE format<2 AND (status='failed' OR failed_hash IS NOT NULL)"
                         " ORDER BY thread_id"
                     )
                 ]
@@ -563,7 +582,7 @@ class ThreadCardsJob:
         if not self._pending:
             for tid in writer.prune():
                 publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
-            for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done'"):
+            for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done' AND format<2"):
                 tid = int(row[0])
                 if not writer.exists(tid):
                     writer.render(tid)

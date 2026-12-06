@@ -697,8 +697,8 @@ class RecentJob:
             if self.mails.mail_state(ctx.conn, mid) in ELIGIBLE and not writer.exists(mid):
                 writer.render(mid)
                 publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
-        # 구성원이 모두 등재 대상에서 빠진 카드는 모델 호출 없이 폐기한다.
-        for row in ctx.conn.execute("SELECT thread_id FROM thread_card").fetchall():
+        # 구성원이 모두 등재 대상에서 빠진 카드는 모델 호출 없이 폐기한다(조정 기간 형식 판 2는 보호).
+        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE format<2").fetchall():
             tid = int(row[0])
             if not any(
                 self.mails.mail_state(ctx.conn, int(m[0])) == "indexed"
@@ -709,7 +709,7 @@ class RecentJob:
         cards = ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state)
         for tid in cards.prune():
             publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
-        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done'"):
+        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done' AND format<2"):
             tid = int(row[0])
             missing = not cards.exists(tid)
             cards.render(tid)

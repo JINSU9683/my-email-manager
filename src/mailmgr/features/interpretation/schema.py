@@ -164,3 +164,45 @@ CREATE TABLE signature_fields (
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=8,
+        sql="""
+-- 이슈 단위 스레드 카드 표(2026-12-06, 설계: design-docs/thread-card-issues-design.md).
+CREATE TABLE thread_card_issue (
+ thread_id INTEGER NOT NULL REFERENCES thread_card(thread_id) ON DELETE CASCADE,
+ no INTEGER NOT NULL, title TEXT NOT NULL CHECK(length(title)<=80),
+ status TEXT NOT NULL CHECK(status IN ('open','resolved','deferred','cancelled')),
+ judgment TEXT NOT NULL CHECK(length(judgment)<=300), mail_id INTEGER NOT NULL, quote TEXT NOT NULL,
+ opened_mail_id INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(thread_id,no)
+);
+CREATE TABLE thread_card_issue_history (
+ thread_id INTEGER NOT NULL, issue_no INTEGER NOT NULL, seq INTEGER NOT NULL,
+ status TEXT NOT NULL, reason TEXT NOT NULL CHECK(length(reason)<=300),
+ mail_id INTEGER NOT NULL, quote TEXT NOT NULL, at TEXT NOT NULL,
+ PRIMARY KEY(thread_id,issue_no,seq),
+ FOREIGN KEY(thread_id,issue_no) REFERENCES thread_card_issue(thread_id,no) ON DELETE CASCADE
+);
+CREATE TABLE thread_card_issue_item (
+ thread_id INTEGER NOT NULL, issue_no INTEGER NOT NULL, item_no INTEGER NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('decision','action','open_point','fact')),
+ text TEXT NOT NULL CHECK(length(text)<=200), mail_id INTEGER NOT NULL, quote TEXT NOT NULL,
+ owner TEXT NOT NULL DEFAULT '', due TEXT NOT NULL DEFAULT '',
+ direction TEXT NOT NULL DEFAULT '' CHECK(direction IN ('','mine','waiting','others')),
+ item_state TEXT NOT NULL DEFAULT '', state_mail_id INTEGER, state_quote TEXT NOT NULL DEFAULT '',
+ replaces_issue_no INTEGER, replaces_item_no INTEGER,
+ PRIMARY KEY(thread_id,issue_no,item_no),
+ FOREIGN KEY(thread_id,issue_no) REFERENCES thread_card_issue(thread_id,no) ON DELETE CASCADE
+);
+CREATE TABLE thread_card_issue_link (
+ thread_id INTEGER NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL, CHECK(a<b),
+ PRIMARY KEY(thread_id,a,b),
+ FOREIGN KEY(thread_id,a) REFERENCES thread_card_issue(thread_id,no) ON DELETE CASCADE,
+ FOREIGN KEY(thread_id,b) REFERENCES thread_card_issue(thread_id,no) ON DELETE CASCADE
+);
+ALTER TABLE thread_card_mail ADD COLUMN file_hash TEXT NOT NULL DEFAULT '';
+""",
+    )
+)

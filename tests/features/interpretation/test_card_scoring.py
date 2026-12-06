@@ -78,7 +78,8 @@ def test_items_outside_card_input_are_excluded_and_counted(card_db):
             (31,3,NULL,'root',0),(41,4,NULL,'root',0);
         INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)
         VALUES (1,'done','llm','a','2025-01-01'),(2,'failed','llm','b','2025-01-01');
-        INSERT INTO thread_card_mail VALUES (1,11,'','request','a'),(1,41,'','request','b');
+        INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)
+        VALUES (1,11,'','request','a'),(1,41,'','request','b');
         INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote,item_state)
         VALUES (1,0,'decision','물품 구매',11,'합성 근거',''),
                (1,1,'change','창고 이전',11,'합성 근거',''),
@@ -413,7 +414,8 @@ def test_evaluation_counts_missing_cards_and_adjustments(tmp_path, monkeypatch):
         VALUES (1,'done','llm','요약단서','open','a','2025-01-01',1,1),
                (2,'failed','llm','','unknown','b','2025-01-01',0,0),
                (3,'done','rule','짧은 글','unknown','c','2025-01-01',0,0);
-        INSERT INTO thread_card_mail VALUES (1,11,'한줄단서','request','a');
+        INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)
+        VALUES (1,11,'한줄단서','request','a');
         INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote,item_state)
         VALUES (1,0,'decision','예산 승인',11,'인용단서',''),
                (1,1,'action','검사 진행',11,'검사단서','unknown'),

@@ -95,7 +95,10 @@ def test_purged_member_deletes_card_in_same_transaction(tmp_path: Path) -> None:
             "INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)"
             " VALUES (1,'done','rule','input','2026-01-01')"
         )
-        c.execute("INSERT INTO thread_card_mail VALUES (1,99,'한 줄','other','hash')")
+        c.execute(
+            "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+            " VALUES (1,99,'한 줄','other','hash')"
+        )
         c.execute("BEGIN")
         publish(c, MAIL_PURGED, {"mail_id": 99})
         assert c.execute("SELECT COUNT(*) FROM thread_card").fetchone()[0] == 0
@@ -120,7 +123,10 @@ def test_restored_mail_replaced_by_real_mail_deletes_card(tmp_path: Path) -> Non
                 "INSERT INTO thread_card(thread_id,status,method,input_hash,created_at)"
                 " VALUES (1,'done','rule','input','2026-01-01')"
             )
-            c.execute("INSERT INTO thread_card_mail VALUES (1,99,'복원 메일 줄','other','hash')")
+            c.execute(
+                "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+                " VALUES (1,99,'복원 메일 줄','other','hash')"
+            )
             publish(c, MAIL_PURGED, {"mail_id": 99, "reason": "restored_replaced", "replacement_id": 100})
             assert not c.execute("SELECT 1 FROM thread_card").fetchone()
     finally:

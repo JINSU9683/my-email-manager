@@ -240,7 +240,9 @@ def test_format_one_card_gains_detail_without_regenerating(env: Env) -> None:
         (old_hash,),
     )
     env.c.execute(
-        "INSERT INTO thread_card_mail VALUES (1,1,'고정된 한 줄','request',?)", (tc.body_hash(body),)
+        "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+        " VALUES (1,1,'고정된 한 줄','request',?)",
+        (tc.body_hash(body),),
     )
     env.detail_response = "<p>일정 조정을 논의했습니다.</p> " + "가" * 600
     assert runner.run(runner.submit(RECENT)) == JobState.DONE
