@@ -1,0 +1,71 @@
+"""mailmgr debug issue-card 명령의 진행 출력과 종료 코드를 검증한다."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+
+from mailmgr.app.assembly import open_store
+from mailmgr.app.config import Settings
+from mailmgr.app.issue_card_cli import issue_card_command
+from mailmgr.core.config import ConfigStore
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+
+
+def test_cli_prints_progress(tmp_path: Path, capsys: Any) -> None:
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    store = open_store(data_dir, config_dir)
+    try:
+        with store.batch() as conn:
+            conn.execute("INSERT INTO thread(id,title) VALUES (1, '합성 교육장 대관')")
+            conn.execute(
+                "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+                " VALUES (10,'합성 교육장 대관','2026-09-01T09:00:00Z','이하늘','sky@example.test',0,"
+                "'2026-09-01T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                " VALUES (10,'plain','비밀본문글자 교육장 대관 견적을 공유합니다.',1)"
+            )
+            conn.execute("INSERT INTO thread_member VALUES (10,1,NULL,'root',0)")
+            conn.execute("INSERT INTO triage_override VALUES (10,'indexed','2026-09-01T09:00:00Z')")
+    finally:
+        store.close()
+
+    def factory(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                return AIMessage(
+                    json.dumps(
+                        {
+                            "summary": "교육장 대관 견적을 공유했다.",
+                            "mails": [{"n": 1, "line": "견적 공유", "role": "report"}],
+                            "changes": [
+                                {
+                                    "op": "add_issue",
+                                    "title": "교육장 대관",
+                                    "status": "open",
+                                    "judgment": "견적 공유 단계다.",
+                                    "mail": 1,
+                                    "quote": "교육장 대관 견적을 공유합니다.",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        return Model(messages=iter([]))
+
+    settings = Settings(data_dir=data_dir, config_dir=config_dir)
+    gw = LlmGateway(MemoryCredentialStore(), factory, config=ConfigStore(config_dir))
+    code = issue_card_command(settings, thread_id=1, gateway_override=gw)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "통 반영" in out
+    assert "비밀본문글자" not in out
