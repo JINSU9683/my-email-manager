@@ -104,6 +104,7 @@ STAGE_LABELS = {
     "attachment_description": "첨부 설명",
     "mail_interpretation": "메일 요약",
     "thread_card": "스레드 카드",
+    "thread_card_issues": "스레드 카드(이슈)",
     "thread_card_detail": "스레드 카드 상세",
     "signature_fields": "서명 정리",
     "query_rewrite": "질의 변환",

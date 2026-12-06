@@ -32,9 +32,13 @@ REMOTE_MAIN_TOKENS, REMOTE_MAIN_CONTEXT = 8192, 65536
 
 def for_endpoint(default: StageConfig, endpoint: Endpoint) -> StageConfig:
     """단계가 쓸 연결에 맞춘 기본값. 저장한 단계 설정이 이보다 앞선다."""
-    if default.stage != "qa_main" or endpoint.kind in CLI_KINDS or is_local_ollama(endpoint):
+    if endpoint.kind in CLI_KINDS or is_local_ollama(endpoint):
         return default
-    return replace(default, max_tokens=REMOTE_MAIN_TOKENS, num_ctx=REMOTE_MAIN_CONTEXT, thinking=True)
+    if default.stage == "qa_main":
+        return replace(default, max_tokens=REMOTE_MAIN_TOKENS, num_ctx=REMOTE_MAIN_CONTEXT, thinking=True)
+    if default.stage == "thread_card_issues":
+        return replace(default, max_tokens=REMOTE_MAIN_TOKENS, num_ctx=REMOTE_MAIN_CONTEXT, thinking=False)
+    return default
 
 
 @cache
@@ -138,6 +142,18 @@ def default_stages() -> dict[str, StageConfig]:
             retry_thinking=True,
             thinking=False,
             response_format="json",
+        ),
+        StageConfig(
+            "thread_card_issues",
+            "ollama",
+            "gemma4:e4b",
+            system_prompt=package_prompt("thread_card_issues"),
+            retry_prompt=package_prompt("thread_card_issues.retry"),
+            max_tokens=3072,
+            num_ctx=16384,
+            retry_thinking=False,
+            thinking=False,
+            response_format=None,
         ),
         StageConfig(
             "thread_card_detail",

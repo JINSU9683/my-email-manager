@@ -494,8 +494,8 @@ def stage_default(config: ConfigStore, stage: str, endpoint: str | None = None) 
 
 
 # 설정 파일에 없으면 연결·모델을 다른 단계에서 따르는 단계. 단계가 생기기 전에 모델을 고른 설정이
-# 로컬 기본값으로 떨어지지 않게 한다(2026-12-02 질문 분류는 답 점검을 따른다).
-_FOLLOWS = {"qa_route": "qa_coverage"}
+# 로컬 기본값으로 떨어지지 않게 한다(2026-12-02 질문 분류는 답 점검, 2026-12-06 이슈 카드는 스레드 카드).
+_FOLLOWS = {"qa_route": "qa_coverage", "thread_card_issues": "thread_card"}
 
 
 def load_stage(config: ConfigStore, stage: str) -> StageConfig:

@@ -51,7 +51,7 @@ export function QaStageModels({ onChanged, revision = 0, intro, title = '한꺼�
 
 // 초기 구축 마법사에서 질문 밖 단계의 모델도 고른다(2026-11-26 e2e: 해석·등재 판정은 설정에서 단계마다 바꿔야 했다).
 const STAGE_GROUPS = [
-  { label: 'AI 정리', stages: ['attachment_description', 'thread_card', 'thread_card_detail', 'mail_interpretation', 'signature_fields'], hint: '첨부 설명·스레드 카드·메일 요약·서명 정리' },
+  { label: 'AI 정리', stages: ['attachment_description', 'thread_card', 'thread_card_issues', 'thread_card_detail', 'mail_interpretation', 'signature_fields'], hint: '첨부 설명·스레드 카드·메일 요약·서명 정리' },
   { label: '이미지 텍스트화·요약', stages: ['image_text', 'image_summary'], hint: '이미지를 읽는 모델(비전 모델)이어야 합니다' },
   { label: '등재 판정', stages: ['triage'], hint: '메일을 검색에 넣을지 정합니다' },
 ]

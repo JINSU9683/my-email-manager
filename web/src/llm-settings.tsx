@@ -8,9 +8,9 @@ export type Endpoint = { name: string; kind: string; base_url: string; rpm: numb
 type Stage = { group: 'agent' | 'general'; tool_mode: 'native' | 'json'; prompt_path: string; is_default: boolean; stage: string; endpoint: string; model: string; effort: string | null; thinking: boolean | null; thinking_budget: number | null; system_prompt: string | null; retry_prompt: string | null; prompt_version: string; max_tokens: number; num_ctx: number }
 type History = { id: string; created_at: string; version: string; is_default: boolean; content: string }
 export type ModelItem = { id: number; endpoint: string; model: string; used_by: string[] }
-const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 텍스트화', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 요약', thread_card: '스레드 카드', thread_card_detail: '스레드 카드 상세', signature_fields: '서명 정리', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_eval_judge_external: '답변 판정(외부)', qa_eval_judge_backup: '답변 판정(대체)', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류' }
+const LABELS: Record<string, string> = { triage: '등재 판정', image_text: '이미지 텍스트화', image_summary: '이미지 요약', attachment_description: '첨부 설명', mail_interpretation: '메일 요약', thread_card: '스레드 카드', thread_card_issues: '스레드 카드(이슈)', thread_card_detail: '스레드 카드 상세', signature_fields: '서명 정리', query_rewrite: '질의 변환', eval_question: '평가 질문', qa_eval_judge: '답변 판정', qa_eval_judge_external: '답변 판정(외부)', qa_eval_judge_backup: '답변 판정(대체)', qa_image: '이미지에 묻기', qa_main: '메인 에이전트', qa_semantic_search: '근거 찾기', qa_explore: '읽기·탐색', qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류' }
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e)
-const AGENT_ORDER = ['qa_main', 'qa_semantic_search', 'qa_explore', 'qa_verify', 'qa_inquiry', 'qa_compact', 'qa_coverage', 'qa_route']
+const AGENT_ORDER = ['qa_main', 'qa_semantic_search', 'qa_explore', 'qa_verify', 'qa_inquiry', 'qa_compact', 'qa_coverage', 'qa_route', 'thread_card_issues']
 const isCliKind = (kind: string | undefined) => kind === 'codex_exec' || kind === 'claude_cli'
 
 function useConnectionTrial() {
