@@ -1,0 +1,418 @@
+"""이슈 카드 모델 호출(도구 없는 한 번 / LangGraph 갱신 에이전트)을 가짜 모델로 검증한다."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+
+from mailmgr.app.assembly import open_store
+from mailmgr.core.config import ConfigStore
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
+from mailmgr.features.interpretation.domain.issue_card import IssueCard
+from mailmgr.features.interpretation.domain.thread_card import Member
+from mailmgr.features.interpretation.issue_agent import (
+    LOOKUP_LIMIT,
+    StepInput,
+    data_budget,
+    run_agent,
+    run_once,
+)
+
+
+def _member(n: int, body: str) -> Member:
+    return Member(
+        n=n,
+        mail_id=n * 10,
+        when=f"2026-09-0{min(n, 9)}(화) 09:00",
+        sender="이하늘 <sky@example.test>",
+        recipients=("박가람 <river@example.test>",),
+        mine=False,
+        parent_n=None if n == 1 else n - 1,
+        restored=False,
+        body=body,
+        source=body,
+        files=(),
+        at=f"2026-09-0{min(n, 9)}T09:00:00Z",
+        file_hash="fh",
+    )
+
+
+class ScriptedChat:
+    def __init__(self, replies: list[AIMessage], *, on_invoke: Any = None) -> None:
+        self.replies = list(replies)
+        self.calls: list[list[BaseMessage]] = []
+        self.bound_tools: list[list[str]] = []
+        self.on_invoke = on_invoke
+
+    def factory(self, ep: Any, st: Any, key: Any) -> Any:
+        owner = self
+
+        class Model(GenericFakeChatModel):
+            def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+                names = [t["function"]["name"] for t in tools]
+                owner.bound_tools.append(names)
+                return self
+
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                if owner.on_invoke is not None:
+                    owner.on_invoke()
+                idx = len(owner.calls)
+                owner.calls.append(list(input))
+                return owner.replies[min(idx, len(owner.replies) - 1)]
+
+        return Model(messages=iter([]))
+
+
+def _gateway(tmp_path: Path, scripted: ScriptedChat) -> LlmGateway:
+    return LlmGateway(MemoryCredentialStore(), scripted.factory, config=ConfigStore(tmp_path / "cfg"))
+
+
+def test_run_once_returns_simulated_card(tmp_path: Path) -> None:
+    members = tuple(_member(i, f"교육장 대관 {i}번째 메일 본문입니다.") for i in (1, 2, 3))
+    reply = json.dumps(
+        {
+            "summary": "교육장 대관 일정을 논의했다.",
+            "mails": [{"n": i, "line": f"메일 {i} 정리", "role": "report"} for i in (1, 2, 3)],
+            "changes": [
+                {
+                    "op": "add_issue",
+                    "ref": "new_1",
+                    "title": "교육장 대관",
+                    "status": "open",
+                    "judgment": "견적 비교 중이다.",
+                    "mail": 1,
+                    "quote": "교육장 대관 1번째 메일 본문입니다.",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    scripted = ScriptedChat([AIMessage(reply)])
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="교육장 대관",
+        people=("이하늘 <sky@example.test>",),
+        card=IssueCard("", (), frozenset()),
+        lines=(),
+        visible=members,
+        new=members,
+        use_tools=False,
+        data_budget=data_budget(gw, tools=False),
+    )
+    out = run_once(gw, step)
+    assert out.payload is not None and out.simulation is not None
+    assert out.simulation.errors == ()
+    assert len(out.simulation.card.issues) == 1
+    assert len(scripted.calls) == 1
+    assert len(out.runs) == 1
+    assert out.returned is False
+
+
+def test_agent_lookup_limit_forces_submit_only(tmp_path: Path) -> None:
+    members = tuple(_member(i, f"사무용품 구매 {i}번째 메일 본문입니다.") for i in range(1, 4))
+    submit_args = {
+        "summary": "사무용품 구매를 확인했다.",
+        "mails": [{"n": 3, "line": "세 번째 메일 정리", "role": "report"}],
+        "changes": [],
+    }
+    replies = [
+        AIMessage(content="", tool_calls=[{"name": "read_mail", "args": {"n": 1}, "id": f"c{i}"}])
+        for i in range(LOOKUP_LIMIT)
+    ] + [
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": submit_args, "id": "sub"}]),
+    ]
+    scripted = ScriptedChat(replies)
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="사무용품 구매",
+        people=("이하늘",),
+        card=IssueCard("이전 요약", (), frozenset()),
+        lines=((1, "report", "첫 줄"), (2, "report", "둘째 줄")),
+        visible=members,
+        new=(members[2],),
+        use_tools=True,
+        data_budget=20_000,
+    )
+    out = run_agent(gw, step)
+    assert out.payload is not None and out.simulation is not None
+    assert out.lookups == LOOKUP_LIMIT
+    assert len(scripted.bound_tools) == LOOKUP_LIMIT + 1
+    assert scripted.bound_tools[-1] == ["submit_changes"]
+
+
+def test_agent_context_stop_forces_submit_only(tmp_path: Path) -> None:
+    big = "교육장 대관 세부 확인 내용입니다. " * 40
+    members = (_member(1, big), _member(2, "두 번째 메일 본문입니다."))
+    submit_args = {
+        "summary": "교육장 대관 진행 중",
+        "mails": [{"n": 2, "line": "두 번째 메일", "role": "report"}],
+        "changes": [],
+    }
+    replies = [
+        AIMessage(content="", tool_calls=[{"name": "read_mail", "args": {"n": 1}, "id": "c1"}]),
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": submit_args, "id": "sub"}]),
+    ]
+    scripted = ScriptedChat(replies)
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="교육장 대관",
+        people=("이하늘",),
+        card=IssueCard("이전 요약", (), frozenset()),
+        lines=((1, "report", "첫 줄"),),
+        visible=members,
+        new=(members[1],),
+        use_tools=True,
+        data_budget=1200,
+    )
+    out = run_agent(gw, step)
+    assert out.payload is not None
+    assert len(scripted.bound_tools) == 2
+    assert "read_mail" in scripted.bound_tools[0]
+    assert scripted.bound_tools[1] == ["submit_changes"]
+
+
+def test_tools_do_not_see_future_mails(tmp_path: Path) -> None:
+    visible = tuple(_member(i, f"과거 메일 {i} 본문입니다.") for i in range(1, 6))
+    submit_args = {
+        "summary": "과거 메일만 확인했다.",
+        "mails": [{"n": 5, "line": "5번 메일", "role": "report"}],
+        "changes": [],
+    }
+    replies = [
+        AIMessage(content="", tool_calls=[{"name": "read_mail", "args": {"n": 6}, "id": "c1"}]),
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": submit_args, "id": "sub"}]),
+    ]
+    scripted = ScriptedChat(replies)
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="합성 스레드",
+        people=("이하늘",),
+        card=IssueCard("이전 요약", (), frozenset()),
+        lines=(),
+        visible=visible,
+        new=(visible[4],),
+        use_tools=True,
+        data_budget=20_000,
+    )
+    run_agent(gw, step)
+    tool_msgs = [m for m in scripted.calls[1] if isinstance(m, ToolMessage)]
+    assert tool_msgs and "없는 메일" in tool_msgs[0].text
+    assert "과거 메일 5" not in tool_msgs[0].text
+
+
+def test_tool_result_is_capped(tmp_path: Path) -> None:
+    long_body = "긴내용" * 2000  # 6,000자
+    members = (_member(1, long_body), _member(2, "두 번째 메일 본문입니다."))
+    submit_args = {
+        "summary": "요약입니다.",
+        "mails": [{"n": 2, "line": "둘째 줄", "role": "report"}],
+        "changes": [],
+    }
+    replies = [
+        AIMessage(content="", tool_calls=[{"name": "read_mail", "args": {"n": 1}, "id": "c1"}]),
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": submit_args, "id": "sub"}]),
+    ]
+    scripted = ScriptedChat(replies)
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="합성 스레드",
+        people=("이하늘",),
+        card=IssueCard("이전 요약", (), frozenset()),
+        lines=(),
+        visible=members,
+        new=(members[1],),
+        use_tools=True,
+        data_budget=20_000,
+    )
+    run_agent(gw, step)
+    tool_msgs = [m for m in scripted.calls[1] if isinstance(m, ToolMessage)]
+    assert tool_msgs
+    assert len(tool_msgs[0].text) <= 3000 + len("(잘림)")
+    assert "(잘림)" in tool_msgs[0].text
+
+
+def test_plain_text_json_is_accepted_as_submission(tmp_path: Path) -> None:
+    members = (_member(1, "사무용품 발주를 요청합니다."),)
+    plain_json = json.dumps(
+        {
+            "summary": "사무용품 발주 요청이 들어왔다.",
+            "mails": [{"n": 1, "line": "발주 요청", "role": "request"}],
+            "changes": [
+                {
+                    "op": "add_issue",
+                    "title": "사무용품 발주",
+                    "status": "open",
+                    "judgment": "발주 요청 상태다.",
+                    "mail": 1,
+                    "quote": "사무용품 발주를 요청합니다.",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    scripted = ScriptedChat([AIMessage(content=plain_json)])
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="사무용품 발주",
+        people=("이하늘",),
+        card=IssueCard("", (), frozenset()),
+        lines=(),
+        visible=members,
+        new=members,
+        use_tools=True,
+        data_budget=20_000,
+    )
+    out = run_agent(gw, step)
+    assert out.payload is not None and out.simulation is not None
+    assert len(out.simulation.card.issues) == 1
+    assert out.simulation.errors == ()
+
+
+def test_return_once_then_drop(tmp_path: Path) -> None:
+    members = (_member(1, "교육장 대관 견적을 비교 검토합니다."),)
+    bad_first = {
+        "summary": "1차 요약입니다.",
+        "mails": [{"n": 1, "line": "견적 비교 요청", "role": "request"}],
+        "changes": [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "견적 검토 중이다.",
+                "mail": 1,
+                "quote": "원문에 없는 거짓 인용 문장입니다.",
+            }
+        ],
+    }
+    bad_second = {
+        "summary": "2차 요약입니다.",
+        "changes": [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "여전히 틀린 인용.",
+                "mail": 1,
+                "quote": "여전히 원문에 없는 거짓 인용입니다.",
+            }
+        ],
+    }
+    replies = [
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": bad_first, "id": "s1"}]),
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": bad_second, "id": "s2"}]),
+    ]
+    scripted = ScriptedChat(replies)
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="교육장 대관",
+        people=("이하늘",),
+        card=IssueCard("", (), frozenset()),
+        lines=(),
+        visible=members,
+        new=members,
+        use_tools=True,
+        data_budget=20_000,
+    )
+    out = run_agent(gw, step)
+    assert out.returned is True
+    assert out.simulation is not None
+    assert len(out.simulation.card.issues) == 0
+    assert len(out.simulation.errors) == 1
+    assert len(scripted.calls) == 2
+    assert scripted.bound_tools[1] == ["submit_changes"]
+
+
+def test_broken_return_keeps_first_valid_changes(tmp_path: Path) -> None:
+    members = (_member(1, "교육장 대관 견적을 비교 검토합니다."),)
+    first_args = {
+        "summary": "1차 유효 요약입니다.",
+        "mails": [{"n": 1, "line": "견적 비교", "role": "request"}],
+        "changes": [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "견적 비교 중이다.",
+                "mail": 1,
+                "quote": "교육장 대관 견적을 비교 검토합니다.",
+            },
+            {
+                "op": "add_issue",
+                "title": "틀린 이슈",
+                "status": "open",
+                "judgment": "틀린 인용",
+                "mail": 1,
+                "quote": "원문에 없는 거짓 인용 문장입니다.",
+            },
+        ],
+    }
+    replies = [
+        AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]),
+        AIMessage(content="깨진 응답입니다."),
+    ]
+    scripted = ScriptedChat(replies)
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="교육장 대관",
+        people=("이하늘",),
+        card=IssueCard("", (), frozenset()),
+        lines=(),
+        visible=members,
+        new=members,
+        use_tools=True,
+        data_budget=20_000,
+    )
+    out = run_agent(gw, step)
+    assert out.returned is True
+    assert out.payload is not None and out.simulation is not None
+    assert out.simulation.card.summary == "1차 유효 요약입니다."
+    assert len(out.simulation.card.issues) == 1
+    assert out.simulation.card.issues[0].title == "교육장 대관"
+
+
+def test_agent_runs_outside_transaction(tmp_path: Path) -> None:
+    store = open_store(tmp_path / "data")
+    try:
+        members = (_member(1, "교육장 대관 견적을 비교 검토합니다."),)
+        submit_args = {
+            "summary": "트랜잭션 밖에서 실행되었다.",
+            "mails": [{"n": 1, "line": "견적 비교", "role": "request"}],
+            "changes": [],
+        }
+
+        def check_not_in_tx() -> None:
+            assert not store.writer.in_transaction
+
+        scripted = ScriptedChat(
+            [AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": submit_args, "id": "s1"}])],
+            on_invoke=check_not_in_tx,
+        )
+        gw = _gateway(tmp_path, scripted)
+        step = StepInput(
+            thread_id=1,
+            title="교육장 대관",
+            people=("이하늘",),
+            card=IssueCard("", (), frozenset()),
+            lines=(),
+            visible=members,
+            new=members,
+            use_tools=True,
+            data_budget=20_000,
+        )
+        out = run_agent(gw, step)
+        assert out.payload is not None
+        assert len(scripted.calls) == 1
+    finally:
+        store.close()
