@@ -30,7 +30,7 @@ last_updated: 2026-12-06
 - 자동 시험은 가짜 모델만 쓴다. 실제 모델 호출은 Task 11의 수동 확인 한 번뿐이다.
 - 실제 회사 메일 글은 시험·커밋·문서·로그에 넣지 않는다. 실행 기록에는 본문 없이 구조화 값만 남긴다.
 - 프롬프트 예시는 샘플 메일과 무관한 업무 장면만 쓴다. 측정 사례(v1.3.3 thread:126 등)를 보고 그 결과가 맞게 나오도록 규칙·예시를 넣지 않는다(사용자가 치팅으로 판단, 2026-12-06).
-- 조정 스레드와 확인 스레드를 미리 고정한다. 조정은 v1.3.3 thread:123이고, 확인은 thread:126과 thread:505다. 확인 스레드는 조정 중에 새 방식으로 만들거나 열어 보지 않는다.
+- 조정 스레드와 확인 스레드를 미리 고정한다. 조정은 v1.3.3 thread:123이고, 확인은 thread:227과 thread:505다. 확인 스레드는 조정 중에 새 방식으로 만들거나 열어 보지 않는다.
 - 코드 탐색은 먼저 `graphify query "<질문>"`으로 하고, 코드를 고친 뒤에는 `graphify update .`을 실행한다.
 - 커밋만 한다. 푸시·병합은 하지 않는다. 커밋 끝에는 이 저장소의 공동 작성자 줄을 붙인다.
 - 사용자에게 보이는 글·로그 메시지는 한국어다.
@@ -529,7 +529,7 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
   - 측정 폴더 `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206`의 `data`를 새 사본 폴더 `data-issue`로 복사한다. 원본 `data`·`data-imported`·`data-view`는 건드리지 않는다.
   - `uv run mailmgr debug issue-card --thread 123 --data-dir <사본> --config-dir C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\config`를 한 번 돌린다.
   - 표로 보고할 것: 묶음 수, 묶음별 반영 수·조회 수·변경 수·버린 변경 수, 호출 수, 시간, 마지막 `thread_card.state`, 이슈 수.
-  - 내용 품질은 판정하지 않는다. 조정은 사용자가 한다. thread:126·505는 돌리지 않는다.
+  - 내용 품질은 판정하지 않는다. 조정은 사용자가 한다. thread:227·505는 돌리지 않는다.
 - [ ] **Step 3: 화면 확인.** 8765는 다른 확인용 서버가 쓸 수 있으므로 `cd web && npm run build` 뒤 `uv run mailmgr serve --port 8775 --data-dir <사본> --config-dir …`로 띄운다. 카드 탭에서 thread:123 이슈 목록과 팝업을 캡처하고, 끝나면 서버를 끈다. 못 띄우면 그 사실과 이유를 보고한다.
 - [ ] **Step 4: 문서 동기화.** `docs/ARCHITECTURE.md`에 이슈 카드(조정 기간, 명령, 표, 단계, 화면)를 현재 구조로 쓰고, `overview/`를 맞춘다. 이 계획의 단계에 체크와 측정 표를 남긴다. `graphify update .`을 실행한다.
 - [ ] **Step 5: 마무리.** `git diff --stat`으로 시크릿·회사 메일 글이 없는지 확인하고 커밋한다(`docs: 이슈 카드 조정 기간 구조와 수동 확인 기록`). worker_done에는 아래를 넣는다.
