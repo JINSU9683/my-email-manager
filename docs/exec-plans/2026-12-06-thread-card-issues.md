@@ -97,8 +97,8 @@ last_updated: 2026-12-06
 
 **Interfaces:**
 - Produces:
-  - `quote_matches(source: str, quote: str) -> bool`. `find_excerpt`를 통과하면 참이다. `compact_excerpt(source)`가 1~7자이고 `compact_excerpt(quote) == compact_excerpt(source)`일 때도 참이다(짧은 회신 예외).
-  - `locate_excerpt(source: str, quote: str) -> tuple[int, int] | None`: 원문 안의 시작·끝 글자 위치. `find_excerpt`와 같은 정규화(NFC, 공백 무시, `|*\``(`_MARKS`) 무시)를 쓴다. `…`로 나뉜 인용은 첫 조각 시작부터 마지막 조각 끝까지다.
+  - `quote_matches(source: str, quote: str) -> bool`. `find_excerpt`를 통과하거나, 양쪽을 NFC·공백 제거·`|*\``(`_MARKS`) 제거로 정규화해 8~300자 `…`/`...` 조각을 순서대로 찾거나, `compact_excerpt(source)`가 1~7자이고 `compact_excerpt(quote) == compact_excerpt(source)`일 때 참이다(짧은 회신 예외). 기존 `find_excerpt`는 그대로 둔다.
+  - `locate_excerpt(source: str, quote: str) -> tuple[int, int] | None`: 원문 안의 시작·끝 글자 위치. `quote_matches`와 같은 정규화(NFC, 공백 무시, `|*\``(`_MARKS`) 무시)로 원문 위치 대응표를 만들어 찾고, 짧은 회신 예외는 본문 전체 범위를 돌려준다. `…`로 나뉜 인용은 첫 조각 시작부터 마지막 조각 끝까지다.
   - `split_sentences(text: str) -> list[tuple[int, int]]`: 문장 위치. 경계는 `.!?。！？` 뒤 공백, 줄바꿈, 목록·표 행 시작이다.
   - `excerpt_context(source: str, quote: str, *, sentences: int = 2, limit: int = 600) -> tuple[str, str, str] | None`: (앞, 인용 부분, 뒤). 세 부분 합계는 `limit` 이내이고, 넘으면 앞뒤를 바깥쪽부터 줄인다.
 
@@ -112,7 +112,8 @@ def test_short_reply_whole_body_counts():
 def test_locate_matches_find_excerpt_normalization():
     source = "| 항목 | 값 |\n|---|---|\n| **납품 수량** | 120대 |\n다음 줄"
     quote = "납품 수량 | 120대"
-    assert find_excerpt(source, quote)
+    assert not find_excerpt(source, quote)
+    assert quote_matches(source, quote)
     start, end = locate_excerpt(source, quote)
     assert "납품" in source[start:end] and "120대" in source[start:end]
 
