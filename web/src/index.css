@@ -93,10 +93,6 @@ html:has(.wizard-footer) { scroll-padding-bottom: 160px; }
 .result-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 progress { accent-color: #3b6fe0; width: 220px; max-width: 100%; }
 .build-item { padding: 10px 0; border-top: 1px solid #eef0f4; }
-.build-steps { padding-left: 24px; }
-.build-steps li { padding: 5px; }
-.build-steps li span { display: inline-block; margin-right: 20px; }
-.build-steps progress { display: block; height: 8px; }
 details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .viewer-main { max-width: 1450px; }
 .mail-header p { margin: 6px 0; overflow-wrap: anywhere; }
@@ -139,7 +135,6 @@ details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .filter-dates { display: flex; flex-wrap: wrap; gap: 18px; }
 .search-hit-link { display: block; text-decoration: none; color: inherit; overflow-wrap: anywhere; }
 .search-hit-link:hover { background: #f2f2f2; }
-.search-preview { margin: 8px 0; white-space: pre-wrap; }
 .search-hit p { margin: 8px 0; }
 .search-badge { display: inline-block; margin-left: 10px; background: #fef3c7; color: #92400e; padding: 0 6px; border-radius: 6px; font-size: 0.8rem; }
 .search-timings { font-size: 0.75rem; }

@@ -7,7 +7,7 @@ type FieldError = { loc?: unknown[]; msg?: string; type?: string }
 const FIELDS: Record<string, string> = { name: '이름', base_url: '주소', model: '모델', kind: '방식', endpoint: '연결', api_key: 'API 키', rpm: '분당 요청 수', max_calls: '메인 에이전트 호출 상한', time_limit_s: '시간 상한', names: '사용자 이름', addresses: '이메일 주소', tool_mode: '도구 호출 방식', effort: '추론 수준', max_tokens: '출력 최대 토큰', num_ctx: '문맥 길이', auto_compact_pct: '자동 압축 시점(%)', max_concurrent: '동시 실행 수' }
 
 // FastAPI 입력 검사(422)는 칸별 오류 목록을 준다. 거부된 칸과 이유를 그대로 보인다.
-export function errorMessage(status: number, detail: unknown, url = ''): string {
+function errorMessage(status: number, detail: unknown, url = ''): string {
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail) && detail.length) {
     return (detail as FieldError[]).map(e => {
