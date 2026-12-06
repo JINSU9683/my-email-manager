@@ -61,6 +61,12 @@ def test_window_settings_and_numeric_backlog(tmp_path: Path) -> None:
         assert result["estimated_days"] == 1
         assert result["seconds_per_mail"] == 2520
         assert "비공개" not in json.dumps(result, ensure_ascii=False)
+        schedule = {
+            "weekday": {"start": "22:00", "end": "22:30"},
+            "weekend": {"start": "09:00", "end": "09:40"},
+        }
+        assert client.post("/api/settings/interpretation-schedule", json=schedule).json() == schedule
+        assert client.get("/api/sources").json()["interpretation"]["estimated_days"] == 2
         assert (
             client.post(
                 "/api/settings/interpretation-window",
@@ -77,6 +83,22 @@ def test_window_settings_and_numeric_backlog(tmp_path: Path) -> None:
             ).status_code
             == 403
         )
+
+
+def test_weekly_schedule_inherits_legacy_window_and_persists_both_groups(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web")
+    url = "/api/settings/interpretation-schedule"
+    legacy = {"start": "22:00", "end": "05:00"}
+    schedule = {"weekday": legacy, "weekend": {"start": "09:00", "end": "16:00"}}
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/settings/interpretation-window", json=legacy).status_code == 200
+        assert client.get(url).json() == {"weekday": legacy, "weekend": legacy}
+        assert client.post(url, json=schedule).json() == schedule
+        invalid = {"weekday": legacy, "weekend": {"start": "09:00", "end": "09:00"}}
+        assert client.post(url, json=invalid).status_code == 422
+
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        assert client.get(url).json() == schedule
 
 
 @pytest.mark.parametrize(

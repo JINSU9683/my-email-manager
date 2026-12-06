@@ -15,7 +15,7 @@ from weakref import WeakKeyDictionary
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import export_legacy
 from mailmgr.app.gpu import remember_ollama
-from mailmgr.app.interpretation import load_parallel, load_window
+from mailmgr.app.interpretation import load_parallel, load_schedule
 from mailmgr.app.schema import APP_MIGRATIONS
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.app.viewer_settings import viewer_settings
@@ -309,7 +309,7 @@ def handlers(
         release_model(conn, stage, store.config)
         lease.forget_model("ollama")
 
-    # 무거운 작업: 최근 메일 묶음의 파일·메일 해석 → 메일 Markdown → 검색 색인.
+    schedule = load_schedule(store.config)
     return {
         NORMALIZE: NormalizeJob(
             store.blobs,
@@ -372,7 +372,7 @@ def handlers(
             current_state,
             llm,
             release_checked,
-            window=load_window(store.config),
+            window=schedule,
             acquire=acquire_ollama,
             acquire_model=acquire_ollama,
             batch_size=1,
@@ -383,7 +383,7 @@ def handlers(
         SIGNATURES: SignaturesJob(
             llm,
             release_checked,
-            window=load_window(store.config),
+            window=schedule,
             acquire_model=acquire_ollama,
         ),
         OKF_RENDER: OkfRenderJob(

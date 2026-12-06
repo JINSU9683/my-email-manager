@@ -10,6 +10,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import closing
+from datetime import datetime, timedelta
 from functools import partial
 from time import monotonic
 from typing import Any, TypeVar
@@ -26,6 +27,7 @@ from mailmgr.app.build.runs import (
 )
 from mailmgr.app.build.waves import pending_pipeline, pending_pipeline_count
 from mailmgr.app.config import Settings
+from mailmgr.app.interpretation import hourly_window_open
 from mailmgr.app.reset_relink import relink, relink_chat
 from mailmgr.app.search_runtime import SearchRuntime
 from mailmgr.core.config import config_store
@@ -729,7 +731,7 @@ class BuildWorker:
     def _next_wave(store: Store, bid: int) -> bool:
         """완료한 물결과 다음 단계 목록을 함께 저장한다. 중단해도 같은 물결을 두 번 만들지 않는다."""
         with store.batch() as conn:
-            row = conn.execute("SELECT kind,params FROM build WHERE id=?", (bid,)).fetchone()
+            row = conn.execute("SELECT kind,params,created_at FROM build WHERE id=?", (bid,)).fetchone()
             options = json.loads(row["params"])
             if not options.get("wave_mode") or options.get("waves_done"):
                 return False
@@ -757,24 +759,30 @@ class BuildWorker:
                 )
             else:
                 options["waves_done"] = True
-                ai_now = bool(options.get("ai_now"))
-                steps = (
-                    # 처음 가져오기는 물결 뒤 나머지 원본만 읽는다(처리는 다음 정기 실행).
-                    [(str(name), dict(arguments)) for name, arguments in options.get("rest_capture", [])]
-                    if row["kind"] == "hourly" or "max_waves" in options
-                    else [
-                        (
-                            name,
-                            {"ignore_window": True} if ai_now and name.startswith("interpretation.") else {},
-                        )
-                        for name in (
-                            "interpretation.recent",
-                            "interpretation.signatures",
-                            "ingestion.okf_render",
-                            "search.index",
-                        )
-                    ]
+                interpretation_params: dict[str, Any] | None = (
+                    {"ignore_window": True} if options.get("ai_now") else {}
                 )
+                if row["kind"] == "hourly":
+                    at = datetime.now().astimezone()
+                    # 50분 작업 한도 안에 이미 시작한 해석과 재색인을 마칠 시간을 남긴다.
+                    stop_at = datetime.fromisoformat(row["created_at"]).astimezone() + timedelta(minutes=35)
+                    interpretation_params = (
+                        {"stop_at": stop_at.isoformat()}
+                        if at < stop_at and hourly_window_open(store.config, at)
+                        else None
+                    )
+                if interpretation_params is None or "max_waves" in options:
+                    # 처음 가져오기의 나머지 원본 읽기. 처리는 다음 정기 실행에 맡긴다.
+                    steps = [
+                        (str(name), dict(arguments)) for name, arguments in options.get("rest_capture", [])
+                    ]
+                else:
+                    steps = [
+                        ("interpretation.recent", interpretation_params),
+                        ("interpretation.signatures", interpretation_params),
+                        ("ingestion.okf_render", {}),
+                        ("search.index", {}),
+                    ]
             seq = int(
                 conn.execute("SELECT MAX(seq)+1 FROM build_step WHERE build_id=?", (bid,)).fetchone()[0]
             )

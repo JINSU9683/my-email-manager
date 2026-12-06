@@ -29,7 +29,10 @@ function errorMessage(status: number, detail: unknown, url = ''): string {
       if (key === 'parallel') return '동시 처리 수: 1~16 사이의 정수를 입력하세요'
       if (key === 'required_gb') return '필요 GB: 0~128 사이의 수를 입력하세요'
       if (key === 'thinking_budget') return '생각 한도: 128~131072 사이의 정수를 입력하거나 비워 두세요'
-      if (!key && url.startsWith('/settings/interpretation-window')) return 'AI 정리 시간대: 시각은 00:00~23:59 형식이고 시작과 끝은 달라야 합니다'
+      if (url === '/settings/interpretation-window' || url === '/settings/interpretation-schedule') {
+        const day = path.includes('weekday') ? '평일' : path.includes('weekend') ? '주말' : 'AI 정리'
+        return `${day} 시간대의 시작과 끝을 서로 다른 00:00~23:59 시각으로 입력하세요`
+      }
       if (key === 'name' && e.type === 'string_pattern_mismatch') return '이름: 글자·숫자·_·-만 64자까지 쓸 수 있습니다(공백·점·콜론·슬래시 불가)'
       return field ? `${field}: ${e.msg ?? '형식이 맞지 않습니다'}` : (e.msg ?? '형식이 맞지 않습니다')
     }).join(' / ')

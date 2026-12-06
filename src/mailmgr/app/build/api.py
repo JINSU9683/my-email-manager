@@ -32,7 +32,7 @@ from mailmgr.app.build.worker import PIPELINE, WAVE_PIPELINE, WAVE_SIZES, BuildW
 from mailmgr.app.config import Settings
 from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
-from mailmgr.app.interpretation import PARALLEL_KEY, WINDOW_KEY, backlog, load_parallel, load_window
+from mailmgr.app.interpretation import PARALLEL_KEY, WINDOW_KEY, backlog, load_parallel, load_schedule
 from mailmgr.app.llm_trials import Trials
 from mailmgr.core.config.start_date import load_cutoff, load_start_date, save_start_date
 from mailmgr.core.jobs.gpu import GpuUser
@@ -239,6 +239,11 @@ class WindowIn(BaseModel):
     def valid_window(self) -> WindowIn:
         InterpretationWindow(self.start, self.end)
         return self
+
+
+class WeeklyWindowIn(BaseModel):
+    weekday: WindowIn
+    weekend: WindowIn
 
 
 class GpuRequiredIn(BaseModel):
@@ -930,13 +935,26 @@ def make_router(
 
     @r.get("/settings/interpretation-window")
     async def interpretation_window() -> dict[str, str]:
-        window = load_window(get_store().config)
+        window = load_schedule(get_store().config).weekday
         return {"start": window.start, "end": window.end}
 
     @r.post("/settings/interpretation-window")
     async def save_interpretation_window(body: WindowIn) -> dict[str, str]:
         get_store().config.set(WINDOW_KEY, body.model_dump())
         return body.model_dump()
+
+    @r.get("/settings/interpretation-schedule")
+    async def interpretation_schedule() -> WeeklyWindowIn:
+        schedule = load_schedule(get_store().config)
+        return WeeklyWindowIn(
+            weekday=WindowIn(start=schedule.weekday.start, end=schedule.weekday.end),
+            weekend=WindowIn(start=schedule.weekend.start, end=schedule.weekend.end),
+        )
+
+    @r.post("/settings/interpretation-schedule")
+    async def save_interpretation_schedule(body: WeeklyWindowIn) -> WeeklyWindowIn:
+        get_store().config.set(WINDOW_KEY, body.model_dump())
+        return body
 
     @r.get("/settings/interpretation-parallel")
     async def interpretation_parallel() -> dict[str, int]:

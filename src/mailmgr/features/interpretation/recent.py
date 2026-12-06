@@ -27,7 +27,11 @@ from mailmgr.core.llm import LlmGateway, load_stage
 from mailmgr.core.store import BlobStore
 from mailmgr.features.interpretation.domain.rules import summary_rule
 from mailmgr.features.interpretation.domain.thread_card import rule_card
-from mailmgr.features.interpretation.domain.window import InterpretationWindow
+from mailmgr.features.interpretation.domain.window import (
+    InterpretationSchedule,
+    InterpretationWindow,
+    can_start,
+)
 from mailmgr.features.interpretation.okf import InterpretationWriter, ThreadCardWriter
 from mailmgr.features.interpretation.service import (
     DESCRIPTION_STAGE,
@@ -181,7 +185,7 @@ class RecentJob:
         gateway: LlmGateway | None,
         release: Release | None = None,
         *,
-        window: InterpretationWindow | None = None,
+        window: InterpretationWindow | InterpretationSchedule | None = None,
         clock: Callable[[], datetime] = datetime.now,
         timer: Callable[[], float] = time.monotonic,
         acquire: Callable[[], None] | None = None,
@@ -216,6 +220,7 @@ class RecentJob:
         )
         self.window, self.clock, self.timer = window or InterpretationWindow(), clock, timer
         self._ignore_window = False  # 지금 AI 정리: 이번 잡은 시간대를 열린 것으로 본다
+        self._stop_at: str | None = None
         self.cards = CardMaker(gateway, outside=self.outside, acquire=acquire, acquire_model=acquire_model)
         self.owners = owners
         self._pending: list[ThreadWork] | None = None
@@ -254,10 +259,11 @@ class RecentJob:
         return self.outside.remember(("window", key), self._window_open)
 
     def _window_open(self) -> bool:
-        return self._ignore_window or self.window.contains(self.clock())
+        return self._ignore_window or can_start(self.window, self.clock(), self._stop_at)
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         self._ignore_window = bool(ctx.params.get("ignore_window"))
+        self._stop_at = ctx.params.get("stop_at")
         lanes = self._lanes()
         with self.outside.attempt():
             # 칸에서 도는 호출이 남았으면 동시 처리 수를 줄였거나 시간대가 끝났어도 그 항목은 마저 저장한다.

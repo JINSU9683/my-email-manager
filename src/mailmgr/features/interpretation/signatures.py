@@ -23,7 +23,11 @@ from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import now_utc
 from mailmgr.features.interpretation.domain.signatures import parse_signature_reply
-from mailmgr.features.interpretation.domain.window import InterpretationWindow
+from mailmgr.features.interpretation.domain.window import (
+    InterpretationSchedule,
+    InterpretationWindow,
+    can_start,
+)
 from mailmgr.features.interpretation.service import Release, _OutsideCalls
 
 SIGNATURES = "interpretation.signatures"
@@ -54,7 +58,7 @@ class SignaturesJob(_OutsideCalls):
         gateway: LlmGateway | None,
         release: Release | None = None,
         *,
-        window: InterpretationWindow | None = None,
+        window: InterpretationWindow | InterpretationSchedule | None = None,
         acquire_model: Callable[[str], None] | None = None,
         clock: Callable[[], datetime] = datetime.now,
         outside: OutsideWork | None = None,
@@ -82,7 +86,9 @@ class SignaturesJob(_OutsideCalls):
         deferred = (
             not retry
             and not ctx.params.get("ignore_window")
-            and not self.outside.remember(("window",), lambda: self.window.contains(self.clock()))
+            and not self.outside.remember(
+                ("window",), lambda: can_start(self.window, self.clock(), ctx.params.get("stop_at"))
+            )
         )
         pending = _pending(ctx.conn, retry, seen)
         if deferred or not pending:

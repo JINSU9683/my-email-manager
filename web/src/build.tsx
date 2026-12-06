@@ -94,17 +94,20 @@ function date(value: string | null) { return value ? new Date(value).toLocaleStr
 
 type InterpretationBacklog = { remaining_mails: number; estimated_days: number | null }
 type InterpretationWindow = { start: string; end: string }
+type InterpretationSchedule = { weekday: InterpretationWindow; weekend: InterpretationWindow }
+const INTERPRETATION_SCHEDULE_URL = '/settings/interpretation-schedule'
+const WINDOW_GROUPS = [
+  { key: 'weekday', label: '평일 (월~금)' },
+  { key: 'weekend', label: '주말 (토·일)' },
+] as const
 
-// 해석 시간대 안인지(PC 로컬 시각, 자정을 넘는 시간대 포함).
-function insideWindow(window: InterpretationWindow, now = new Date()) {
-  const minutes = (value: string) => { const [h, m] = value.split(':').map(Number); return h * 60 + m }
-  const at = now.getHours() * 60 + now.getMinutes()
-  const start = minutes(window.start), end = minutes(window.end)
-  return start < end ? start <= at && at < end : at >= start || at < end
+function windowText(schedule: InterpretationSchedule | null) {
+  if (!schedule) return '설정한 시간대'
+  const { weekday, weekend } = schedule
+  return `평일 ${weekday.start}~${weekday.end} · 주말 ${weekend.start}~${weekend.end}`
 }
-const windowText = (window: InterpretationWindow | null) => window ? `${window.start}~${window.end}` : '설정한 시간대'
 // 해석이 왜 아직인지와 바꾸는 곳을 함께 알린다(2026-11-26 e2e: "대기 · 아직 실행하지 않음"만 보였다).
-function WindowHint({ window }: { window: InterpretationWindow | null }) {
+function WindowHint({ window }: { window: InterpretationSchedule | null }) {
   return <>AI 정리 시간대({windowText(window)})에 진행합니다 · 설정 → 일반 → AI 정리 시간대에서 바꿀 수 있습니다 · "지금 AI 정리"로 바로 시작할 수 있습니다</>
 }
 
@@ -125,28 +128,44 @@ function AiNowButton({ remaining, onMessage }: { remaining: number; onMessage: (
 }
 
 function InterpretationWindowPanel() {
-  const { data, error, refresh } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
-  const [input, setInput] = useState<InterpretationWindow | null>(null)
+  const { data, error, refresh } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
+  const [input, setInput] = useState<InterpretationSchedule | null>(null)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
-  const value = input ?? data ?? { start: '02:00', end: '07:00' }
+  const value = input ?? data
+  const valid = value && WINDOW_GROUPS.every(({ key }) => {
+    const { start, end } = value[key]
+    return start && end && start !== end
+  })
   const { data: backlog } = useRemote<{ interpretation: InterpretationBacklog }>('/sources')
   const save = async () => {
+    if (!valid) return
     setPending(true); setMessage('')
     try {
-      await request('/settings/interpretation-window', value)
+      await request(INTERPRETATION_SCHEDULE_URL, value)
       await refresh(); setInput(null)
-      setMessage(insideWindow(value) ? 'AI 정리 시간대를 저장했습니다. 지금이 시간대 안이라 다음 실행부터 AI 정리합니다.' : 'AI 정리 시간대를 저장했습니다.')
+      setMessage('AI 정리 시간대를 저장했습니다. 다음 실행부터 적용합니다.')
     } catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
   return <section className="card setup-form"><Titled title="AI 정리 시간대">
-    <p>PC의 로컬 시각을 기준으로 최근 메일부터 AI 정리합니다. 자정을 넘는 시간대도 지정할 수 있습니다. 남은 메일은 다음 시간대에 이어서 처리합니다.</p>
+    <p>PC의 로컬 시각을 기준으로 최근 메일부터 AI 정리합니다. 끝 시각이 시작보다 이르면 시작한 요일의 시간대가 다음 날까지 이어집니다.</p>
     <p className="hint">시간대 밖에도 "지금 AI 정리"로 남은 메일을 바로 정리할 수 있습니다.</p></Titled>
-    <label>시작 시각<input type="time" required value={value.start} disabled={pending || !data} onChange={(e) => setInput({ ...value, start: e.target.value })} /></label>
-    <label>끝 시각<input type="time" required value={value.end} disabled={pending || !data} onChange={(e) => setInput({ ...value, end: e.target.value })} /></label>
-    {value.start === value.end && <p className="error">시작과 끝 시각은 달라야 합니다.</p>}
-    <div className="actions"><button disabled={pending || !data || !value.start || !value.end || value.start === value.end} onClick={() => void save()}>AI 정리 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
+    <div className="interpretation-window-grid">
+      {WINDOW_GROUPS.map(({ key, label }) => {
+        const { start = '', end = '' } = value?.[key] ?? {}
+        const change = (field: keyof InterpretationWindow, time: string) => {
+          if (value) setInput({ ...value, [key]: { ...value[key], [field]: time } })
+        }
+        return <fieldset key={key} disabled={pending || !data}>
+          <legend>{label}</legend>
+          <label>시작 시각<input type="time" required value={start} onChange={(e) => change('start', e.target.value)} /></label>
+          <label>끝 시각<input type="time" required value={end} onChange={(e) => change('end', e.target.value)} /></label>
+          {start && start === end && <p className="error">시작과 끝 시각은 달라야 합니다.</p>}
+        </fieldset>
+      })}
+    </div>
+    <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>AI 정리 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>
 }
@@ -183,7 +202,7 @@ const TASK_NAME: Record<string, string> = { hourly: '1시간 수집', nightly: '
 
 function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onComplete?: () => Promise<void> }) {
   const { data, error, refresh } = useRemote<{ items: ScheduledTask[]; morning: string }>('/schedule')
-  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
+  const { data: slot } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
   const [morningInput, setMorning] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -201,7 +220,7 @@ function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onCom
   return <section className="card setup-form"><Titled title="정기 실행 일정">
     <p>로그인해 있을 때 사용자 권한으로 실행합니다. 앱을 닫아도 작업이 실행되며 암호는 저장하지 않습니다. PC가 꺼져 놓친 야간 작업과 아침 알림은 다시 켜면 실행합니다.</p>
     <ul>{Object.entries(TASK_DESCRIPTION).map(([kind, description]) => <li key={kind}>{description}{kind === 'morning' ? ` (${morning})` : ''}</li>)}</ul>
-    <p className="hint">AI 정리(이미지·첨부 설명·메일 요약)는 AI 정리 시간대({windowText(slot)}) 안에 도는 실행(1시간 수집·야간 동기화·지금 동기화)이 이어서 합니다.{slot && !insideWindow(slot, new Date(2000, 0, 1, 2, 0)) && ' 야간 동기화(02:00)는 시간대 밖이라 AI 정리를 하지 않습니다.'}</p></Titled>
+    <p className="hint">매시간 수집이나 동기화가 AI 정리 시간대({windowText(slot)}) 안에 실행되면 정리를 이어서 합니다.</p></Titled>
     {manage && <label>아침 알림 시각<input type="time" value={morning} disabled={pending} onChange={(e) => setMorning(e.target.value)} /></label>}
     <div className="table-scroll"><table className="list"><thead><tr><th>작업</th><th>등록 상태</th><th>다음 실행</th><th>마지막 실행</th><th>마지막 결과</th></tr></thead><tbody>{data?.items.map((task) => <tr key={task.kind}><td title={task.name}>{TASK_NAME[task.kind] ?? task.name}</td><td>{task.registered ? '등록됨' : task.detail ?? '미등록'}</td><td>{task.next_run || '—'}</td><td>{task.last_run || '—'}</td><td>{task.last_result ?? '—'}</td></tr>)}</tbody></table></div>
     <div className="actions">{manage && <><button disabled={pending || !morning} onClick={() => void act('register')}>{registered ? '다시 등록' : '등록'}</button>{!onComplete && <button disabled={pending} onClick={() => void act('unregister')}>해제</button>}</>}<button disabled={pending} onClick={() => void refresh()}>작업 상태 새로고침</button></div>
@@ -285,7 +304,7 @@ function Environment() {
 
 export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?: (has: boolean) => void; showBuilds?: boolean }) {
   const { data, error, refresh } = useRemote<{ items: Source[]; interpretation: InterpretationBacklog; office_pending: number }>('/sources')
-  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
+  const { data: slot } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
   const [paths, setPaths] = useState('')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
@@ -351,7 +370,7 @@ function expanded(build: Build, index: number) {
 const STAGE_STATE: Record<string, string> = { queued: '대기', running: '진행', partial: '일부 완료', done: '완료', failed: '오류' }
 
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
-  const { data: slot } = useRemote<InterpretationWindow>('/settings/interpretation-window', true)
+  const { data: slot } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
   const { data, error, refresh } = useRemote<{ items: Build[]; stages?: StageProgress[]; recent_errors?: { time: string; summary: string; stage?: string | null }[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
