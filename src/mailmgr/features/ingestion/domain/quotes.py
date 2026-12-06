@@ -5,13 +5,13 @@ HTML 구조 규칙은 `features/ingestion/html.py`에 있다. 여기는 입출�
 
 from __future__ import annotations
 
-import html
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
+from mailmgr.features.ingestion.domain import quote_lines
 from mailmgr.features.ingestion.domain.people import (
     Person,
     notes_name,
@@ -168,9 +168,6 @@ _UNKNOWN_RE = re.compile(
 _NOT_LABELS = frozenset(
     {"re", "fw", "fwd", "aw", "sv", "tr", "회신", "답장", "전달", "http", "https", "mailto"}
 )
-# Markdown 꾸밈: 강조(`**`·`__`)와 백슬래시 이스케이프
-_EMPHASIS_RE = re.compile(r"\*\*|__")
-_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()<>#+.!|\-])")
 
 
 @dataclass(frozen=True)
@@ -185,14 +182,9 @@ class Label:
     guessed: bool = False
 
 
-def plain_line(line: str) -> str:
-    """머리 줄 읽기 전에 Markdown 꾸밈을 벗긴다(HTML 강조·이스케이프가 남긴 흔적)."""
-    return _EMPHASIS_RE.sub("", _ESCAPE_RE.sub(r"\1", line))
-
-
 def read_label(line: str, seen: Collection[str] = ()) -> Label | None:
     """한 줄이 머리 줄이면 항목과 값. 아는 이름 → 깨진 글자 되돌리기 → 깨진 이름 추정 → 모르는 이름 순서다."""
-    text = plain_line(line)
+    text = quote_lines.plain_line(line)
     if (match := _match_field_with_fallback(text)) is not None:
         return Label(match[0], match[1].strip())
     if (lost := _lost_field(text, seen)) is not None:
@@ -319,13 +311,13 @@ def parse_header(text: str) -> QuoteHeader:
             if current in ("ignored", "unknown"):
                 current = None  # 무시할 항목·모르는 이름은 경계일 뿐 값을 모으지 않는다
             elif current not in fields:
-                fields[current] = _header_value(label.value)
+                fields[current] = quote_lines.header_value(label.value)
                 if label.guessed:
                     lost.add(current)
             else:
                 current = None  # 겹친 항목(회의 일정의 "날짜:" 등)과 그 이어진 줄은 앞 값에 붙이지 않는다
         elif current is not None:
-            previous, value = fields[current], _header_value(line)
+            previous, value = fields[current], quote_lines.header_value(line)
             separator = "" if previous.endswith(("(", "[", "<")) or value.startswith((")", "]", ">")) else " "
             fields[current] = (previous + separator + value).strip()
     sender = parse_sender(fields.get("from", ""))
@@ -420,7 +412,7 @@ def parse_wrote(line: str) -> QuoteHeader:
     m = _wrote_match(line)
     if not m:
         return QuoteHeader(raw=line.strip())
-    person = parse_person(_header_value(m.group(2)))
+    person = parse_person(quote_lines.header_value(m.group(2)))
     header = QuoteHeader(
         raw=line.strip(),
         sender_name=person.name,
@@ -504,13 +496,9 @@ def missing_fields(header: QuoteHeader | None) -> list[str]:
     ]
 
 
-def _header_value(value: str) -> str:
-    return html.unescape(re.sub(r"\\([\\`*_{}\[\]()<>#+.!|\-])", r"\1", value)).strip()
-
-
 def restored_subject(subject: str | None, parent_subject: str | None) -> str | None:
     """괄호·기호만 남은 머리글은 대화의 표시 제목으로 대체한다."""
-    value = _header_value(subject or "")
+    value = quote_lines.header_value(subject or "")
     return value if sum(c.isalnum() for c in value) >= 2 else strip_reply_prefix(parent_subject)
 
 
@@ -537,7 +525,7 @@ def _match_field_with_fallback(line: str) -> tuple[str, str] | None:
 
 def header_field(line: str) -> str | None:
     """이름을 읽을 수 있는 아는 머리 줄의 항목(깨진 이름 추정과 모르는 이름은 빼고)."""
-    match = _match_field_with_fallback(plain_line(line))
+    match = _match_field_with_fallback(quote_lines.plain_line(line))
     return match[0] if match is not None else None
 
 
@@ -750,7 +738,7 @@ def split_nested(segments: list[Segment], *, bare_gt_quotes: bool = True) -> lis
     """
     out: list[Segment] = []
     for seg in segments:
-        while seg.kind == "quote" and (body := _unquote(seg.text)) != seg.text:
+        while seg.kind == "quote" and (body := quote_lines.unquote(seg.text)) != seg.text:
             # HTML blockquote 변환처럼 조각 전체가 `>`로 시작하면 그 겹은 이 인용 자신의 표시다.
             # 바깥 blockquote 안의 인용 표시 요소로 자른 조각은 겹이 여럿이다(머리 없는 `>` 묶음을
             # HTML에서 본문으로 두면서 남은 겹이 다시 잘리지 않게 됐다, 2026-12-02).
@@ -790,15 +778,6 @@ def attach_wrote_lines(segments: list[Segment]) -> list[Segment]:
                 seg = Segment("quote", seg.text, parse_wrote(lines[-1].strip()), seg.raw_html)
         out.append(seg)
     return out
-
-
-def _unquote(text: str) -> str:
-    lines = text.splitlines()
-    if not any(line.strip() for line in lines):
-        return text
-    if not all(line.lstrip().startswith(">") for line in lines if line.strip()):
-        return text
-    return "\n".join(re.sub(r"^\s*>\s?", "", line) for line in lines)
 
 
 def _split_flat(text: str, bare_gt_quotes: bool = True) -> list[Segment]:
@@ -897,7 +876,7 @@ def _drop_forward_intro(buf: list[str]) -> None:
     end = len(buf)
     while end and not buf[end - 1].strip():
         end -= 1
-    if end and _FORWARD_LINE_RE.match(plain_line(buf[end - 1])):
+    if end and _FORWARD_LINE_RE.match(quote_lines.plain_line(buf[end - 1])):
         del buf[end - 1 :]
 
 
@@ -915,26 +894,6 @@ def _bare_gt_block(lines: list[str], i: int, buf: list[str]) -> int | None:
         quoted.append(re.sub(r"^\s*>\s?", "", lines[end]))
         end += 1
     return None if _leading_header(quoted) is not None else end
-
-
-_URL_RE = re.compile(r"""\(?["']?(https?|mailto):[^\s)"']+["']?\)?""", re.I)
-_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-
-
-def normalize_line(line: str) -> str:
-    """끼워 넣은 답변 판별용 비교 키: 링크 주소·이미지 자리표시자·글머리표·Markdown 기호·공백 차이를 무시한다.
-
-    같은 메일도 원본(예: 순수 RTF)과 인용(예: HTML)에서 글머리표, 링크 표시, 줄 바꿈이 다르게 나온다.
-    """
-    if line.lstrip().startswith("|"):
-        # 원본과 인용의 병합 표현이 달라도 반복된 같은 칸은 같은 내용이다.
-        cells = re.split(r"(?<!\\)\|", line.strip().strip("|"))
-        keys = [normalize_line(cell) for cell in cells]
-        return "".join(k for i, k in enumerate(keys) if i == 0 or k != keys[i - 1])
-    line = _IMAGE_RE.sub("", _URL_RE.sub("", line))
-    line = re.sub(r"^[\s*_#>]+", "", line)  # 앞쪽 Markdown 기호(굵게 등)를 먼저 뗀다
-    line = re.sub(r"^\s*((\d+[.)]|[-*•·])\s+)+", "", line)  # 목록 번호·글머리(두 번 붙은 경우 포함)
-    return re.sub(r"[\s*_#>|`\\•·▪◦●○■□※-]+", "", line).lower()
 
 
 def _signature_start(text: str, anchors: tuple[str, ...]) -> int:
@@ -957,13 +916,13 @@ def interleaved_lines(
     조각 끝 서명 블록 안의 줄은 보지 않는다. 같은 사람의 서명도 원본과 인용 사본에서 모양(글·표)과 줄이
     다르다(일반화 8b단계, 2026-12-06).
     """
-    original = "".join(normalize_line(x) for x in original_text.splitlines())
+    original = "".join(quote_lines.normalize_line(x) for x in original_text.splitlines())
     lines = quote_text.splitlines()
     signature_from = _signature_start(quote_text, anchors)
     ranges: list[tuple[int, int]] = []
     start: int | None = None
     for i, line in enumerate(lines):
-        key = normalize_line(line)
+        key = quote_lines.normalize_line(line)
         foreign = (
             i < signature_from
             and len(key) >= 4

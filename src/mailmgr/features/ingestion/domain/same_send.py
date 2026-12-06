@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from unicodedata import normalize
 
-from mailmgr.features.ingestion.domain.quotes import normalize_line, normalize_subject
+from mailmgr.features.ingestion.domain.quote_lines import normalize_line
+from mailmgr.features.ingestion.domain.quotes import normalize_subject
 
 SAME_SEND_SECONDS = 360
 
