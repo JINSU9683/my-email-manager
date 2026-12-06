@@ -1046,3 +1046,40 @@ def test_quoter_tz_restoration_still_finds_merge_alias_by_old_key(
     reply = _martin_reply(cap, scan, f, "Mon, 2 Mar 2026 18:00:00 +0100")
     _norm(store, reply)
     assert _quoted(store, reply) == [(keeper, 0)]
+
+
+@pytest.mark.parametrize("same_job", [True, False], ids=["same-job", "next-job"])
+def test_quoter_evidence_arriving_later_renormalizes_the_quoting_mail(
+    env: tuple[Store, Capturer, Scan, int], same_job: bool
+) -> None:
+    # 여러 PST로 가져올 때 인용한 사람(Martin)의 메일이 그 사람의 머리를 담은 메일보다
+    # 늦게 들어온다(v1.3.3 李伟)
+    store, cap, scan, f = env
+    job = NormalizeJob(store.blobs, local_tz=KST)
+    runner = JobRunner(store, {NORMALIZE: job})
+    reply = _martin_reply(cap, scan, f)  # 전송 헤더 없음: 이때는 Martin의 시간대 근거가 없다
+    store.writer.commit()
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    assert _restored_times(store, reply) == ["2026-03-01T17:00:00Z"]
+    put(
+        cap,
+        scan,
+        f,
+        _with_date(
+            mail(
+                "late", subject="다른 건", sender=MARTIN, to=[LEE], minutes=5000, html="<p>다른 건입니다.</p>"
+            ),
+            "Fri, 6 Mar 2026 10:00:00 +0100",
+        ),
+    )
+    store.writer.commit()
+    if not same_job:
+        runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=KST)})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    assert _restored_times(store, reply) == ["2026-03-02T01:00:00Z"]
+    assert (
+        store.writer.execute("SELECT normalizer_version FROM mail_body WHERE mail_id=?", (reply,)).fetchone()[
+            0
+        ]
+        == NORMALIZER_VERSION
+    )
