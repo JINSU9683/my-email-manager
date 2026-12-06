@@ -40,6 +40,8 @@ class Member:
     body: str
     source: str
     files: tuple[tuple[str, str], ...]
+    at: str = ""
+    file_hash: str = ""
 
 
 @dataclass(frozen=True)
