@@ -107,7 +107,7 @@ qa(질문 탭)는 `mail.purged`를 구독해 `chat.db`에 반영한다. 삭제�
 
 ### LLM 게이트웨이 (`core.llm`)
 
-- 기능 모듈은 `llm.invoke(conn, stage, messages, data_class)`만 부른다. 실행 기록이 호출한 쪽 트랜잭션에 함께 들어가도록 연결을 넘긴다. 단계 설정(endpoint, 모델, effort, 시스템 프롬프트)은 게이트웨이가 찾는다.
+- 기능 모듈은 `llm.invoke(conn, stage, messages)`만 부른다. 실행 기록이 호출한 쪽 트랜잭션에 함께 들어가도록 연결을 넘긴다. 단계 설정(endpoint, 모델, effort, 시스템 프롬프트)은 게이트웨이가 찾는다.
 - 호출은 사용자가 선택한 endpoint로 보내며 회사 메일 여부로 제한하지 않는다. 예전 데이터 등급 인자와 `allowed` 설정은 내부 인터페이스·설정 호환용으로만 유지한다. 대외 API 접근 제한은 실행 환경의 네트워크 정책을 따른다([ADR-0012](adr/0012-network-managed-api-access.md)).
 - 응답과 함께 실행 기록 번호(`ai_run`: 단계, endpoint, 모델, 프롬프트 버전, 시각, 토큰 수)를 돌려준다. AI층 결과는 이 기록을 함께 저장한다.
 - API 키는 Windows 자격 증명 관리자에서 읽는다(대상 이름 `mailmgr:<이름>`). 설정 표에는 자격 증명 이름만 둔다.
