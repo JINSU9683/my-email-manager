@@ -24,6 +24,7 @@ from mailmgr.features.interpretation.domain.issue_card import (
     IssueCard,
     Payload,
     Simulation,
+    missing_request_mails,
     parse_payload,
     rename_duplicate_refs,
     simulate,
@@ -118,6 +119,8 @@ class StepOutput:
     returned: bool
     first_simulation: Simulation | None = None
     first_changes: tuple[Mapping[str, Any], ...] = ()
+    missing_requests: tuple[int, ...] = ()
+    first_missing_requests: tuple[int, ...] = ()
 
 
 def data_budget(gateway: LlmGateway, *, tools: bool) -> int:
@@ -191,6 +194,19 @@ def _error_hint(
     issues_by_no = {issue.no: issue for issue in sim.card.issues}
     all_issue_nos = ", ".join(f"I{issue.no}" for issue in sim.card.issues)
 
+    if err.reason.startswith("열린 항목이 남아 있어 이슈를 닫을 수 없다:"):
+        items_str = err.reason.split(":", 1)[1].strip()
+        open_ino: int | None = None
+        if isinstance(change, Mapping):
+            open_ino = _extract_issue_no(change.get("issue"), temp_map)
+        if open_ino is None and items_str:
+            open_ino = _extract_issue_no(items_str.split(",")[0].strip(), temp_map)
+        issue_label = f"I{open_ino}" if open_ino is not None else "해당 이슈"
+        return (
+            f"  안내: {issue_label}에 열린 항목 {items_str}이 남아 있다. "
+            "근거가 있으면 먼저 done/resolved/cancelled로 바꾸고, 없으면 이슈를 열린 채 둔다."
+        )
+
     if err.reason.startswith("닫힌 이슈"):
         ino: int | None = None
         if isinstance(change, Mapping):
@@ -236,7 +252,13 @@ def _error_hint(
     return None
 
 
-def _retry_prompt(changes: Sequence[Mapping[str, Any]], sim: Simulation, *, tools: bool) -> str:
+def _retry_prompt(
+    changes: Sequence[Mapping[str, Any]],
+    sim: Simulation,
+    *,
+    missing_requests: tuple[int, ...] = (),
+    tools: bool,
+) -> str:
     temp_map = dict(sim.temp_refs)
     err_indices = {err.index for err in sim.errors}
     dependents: dict[int, list[ChangeError]] = {}
@@ -247,24 +269,45 @@ def _retry_prompt(changes: Sequence[Mapping[str, Any]], sim: Simulation, *, tool
         else:
             roots.append(err)
 
-    lines = ["이전 변경 목록 중 아래 항목이 검증을 통과하지 못했습니다:"]
-    for err in roots:
-        lines.append(f"- {_format_change_error(err, changes)}")
-        change = changes[err.index] if 0 <= err.index < len(changes) else None
-        hint = _error_hint(err, change if isinstance(change, Mapping) else None, sim, temp_map)
-        if hint is not None:
-            lines.append(hint)
-        if err.index in dependents:
-            lines.append(f"  changes[{err.index}]를 고치면 함께 다시 보내야 하는 변경:")
-            for dep in dependents[err.index]:
-                lines.append(f"  - {_format_change_error(dep, changes)}")
+    lines: list[str] = []
+    if roots:
+        lines.append("이전 변경 목록 중 아래 항목이 검증을 통과하지 못했습니다:")
+        for err in roots:
+            lines.append(f"- {_format_change_error(err, changes)}")
+            change = changes[err.index] if 0 <= err.index < len(changes) else None
+            hint = _error_hint(err, change if isinstance(change, Mapping) else None, sim, temp_map)
+            if hint is not None:
+                lines.append(hint)
+            if err.index in dependents:
+                lines.append(f"  changes[{err.index}]를 고치면 함께 다시 보내야 하는 변경:")
+                for dep in dependents[err.index]:
+                    lines.append(f"  - {_format_change_error(dep, changes)}")
+    if missing_requests:
+        lines.append("요청 메일 대조 확인:")
+        for n in missing_requests:
+            lines.append(
+                f"- 메일 [{n}]을 request로 분류했지만 그 메일을 근거로 한 action·open_point가 없다. "
+                "요청이면 항목을 추가하고, 이미 이행됐으면 이어서 상태도 바꾼다. "
+                "기존 항목의 독촉이면 새로 만들지 않아도 된다."
+            )
     if sim.temp_refs:
         mapping = ", ".join(f"{tmp}={official}" for tmp, official in sim.temp_refs)
         lines.append(f"이미 통과한 임시 번호 대응(정식 번호를 쓰세요): {mapping}")
-    lines.append(
-        "이미 통과한 변경은 다시 쓰지 말고, 위 실패 항목만 고쳐서 summary와 changes만 제출하세요"
-        "(mails 불필요)."
-    )
+    if roots and missing_requests:
+        lines.append(
+            "이미 통과한 변경은 다시 쓰지 말고, 위 실패 항목 수정과 누락된 요청 항목 추가만 담아 "
+            "summary와 changes만 제출하세요(mails 불필요)."
+        )
+    elif missing_requests:
+        lines.append(
+            "이미 통과한 변경은 다시 쓰지 말고, 누락된 요청 항목(추가할 항목이 없으면 빈 changes: [])과 "
+            "summary만 제출하세요(mails 불필요)."
+        )
+    else:
+        lines.append(
+            "이미 통과한 변경은 다시 쓰지 말고, 위 실패 항목만 고쳐서 summary와 changes만 제출하세요"
+            "(mails 불필요)."
+        )
     if tools:
         lines.append("반드시 submit_changes 도구를 호출해 끝내세요.")
     else:
@@ -392,12 +435,15 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
     payload1 = parse_payload(detached1.result.text, new_ns)
     sim1 = simulate(step.card, payload1.changes, members_map, allowed)
     sim1_final = replace(sim1, card=replace(sim1.card, summary=payload1.summary))
-    if not sim1.errors:
+    missing1 = missing_request_mails(sim1_final.card, payload1.mails)
+    if not sim1.errors and not missing1:
         return StepOutput(payload1, sim1_final, (detached1,), lookups=0, returned=False)
 
     err_idx = {err.index for err in sim1.errors}
     valid1 = tuple(c for i, c in enumerate(payload1.changes) if i not in err_idx)
-    retry_msg = HumanMessage(_retry_prompt(payload1.changes, sim1_final, tools=False))
+    retry_msg = HumanMessage(
+        _retry_prompt(payload1.changes, sim1_final, missing_requests=missing1, tools=False)
+    )
     detached2 = gateway.prepare(
         ISSUE_STAGE,
         [initial_msg, AIMessage(detached1.result.text), retry_msg],
@@ -414,6 +460,8 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
             returned=True,
             first_simulation=sim1_final,
             first_changes=payload1.changes,
+            missing_requests=missing1,
+            first_missing_requests=missing1,
         )
 
     payload2 = parse_payload(detached2.result.text, ())
@@ -422,6 +470,7 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
     sim2 = simulate(step.card, combined, members_map, allowed)
     final_payload = Payload(payload2.summary, payload1.mails, combined)
     final_sim = replace(sim2, card=replace(sim2.card, summary=payload2.summary))
+    missing2 = missing_request_mails(final_sim.card, payload1.mails)
     return StepOutput(
         final_payload,
         final_sim,
@@ -430,6 +479,8 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
         returned=True,
         first_simulation=sim1_final,
         first_changes=payload1.changes,
+        missing_requests=missing2,
+        first_missing_requests=missing1,
     )
 
 
@@ -440,6 +491,8 @@ class _AgentState(TypedDict):
     first_payload: Payload | None
     first_valid_changes: tuple[Mapping[str, Any], ...]
     first_simulation: Simulation | None
+    first_missing_requests: tuple[int, ...]
+    missing_requests: tuple[int, ...]
     simulation: Simulation | None
     returned: bool
     runs: list[DetachedResult]
@@ -471,6 +524,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                     "runs": runs,
                     "submitted": state["first_payload"],
                     "simulation": state["first_simulation"],
+                    "missing_requests": state["first_missing_requests"],
                     "last_tool_calls": (),
                     "next_action": "end",
                 }
@@ -495,6 +549,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                         "runs": runs,
                         "submitted": state["first_payload"],
                         "simulation": state["first_simulation"],
+                        "missing_requests": state["first_missing_requests"],
                         "last_tool_calls": (),
                         "next_action": "end",
                     }
@@ -551,6 +606,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                     "runs": runs,
                     "submitted": state["first_payload"],
                     "simulation": state["first_simulation"],
+                    "missing_requests": state["first_missing_requests"],
                     "last_tool_calls": (),
                     "next_action": "end",
                 }
@@ -602,14 +658,17 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         if not state["returned"]:
             sim1 = simulate(step.card, payload.changes, members_map, allowed)
             sim1_final = replace(sim1, card=replace(sim1.card, summary=payload.summary))
+            missing1 = missing_request_mails(sim1_final.card, payload.mails)
             err_idx = {err.index for err in sim1.errors}
             valid1 = tuple(c for i, c in enumerate(payload.changes) if i not in err_idx)
             return {
                 "first_payload": payload,
                 "first_valid_changes": valid1,
                 "first_simulation": sim1_final,
+                "first_missing_requests": missing1,
+                "missing_requests": missing1,
                 "simulation": sim1_final,
-                "next_action": "retry" if sim1.errors else "end",
+                "next_action": "retry" if (sim1.errors or missing1) else "end",
             }
         first_payload = state["first_payload"]
         first_sim = state["first_simulation"]
@@ -621,9 +680,11 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         sim2 = simulate(step.card, combined, members_map, allowed)
         final_payload = Payload(payload.summary, first_payload.mails, combined)
         final_sim = replace(sim2, card=replace(sim2.card, summary=payload.summary))
+        missing2 = missing_request_mails(final_sim.card, first_payload.mails)
         return {
             "submitted": final_payload,
             "simulation": final_sim,
+            "missing_requests": missing2,
             "next_action": "end",
         }
 
@@ -633,7 +694,16 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         changes = first_payload.changes if first_payload is not None else ()
         messages = list(state["messages"])
         if sim is not None:
-            messages.append(HumanMessage(_retry_prompt(changes, sim, tools=True)))
+            messages.append(
+                HumanMessage(
+                    _retry_prompt(
+                        changes,
+                        sim,
+                        missing_requests=state["first_missing_requests"],
+                        tools=True,
+                    )
+                )
+            )
         return {
             "messages": messages,
             "returned": True,
@@ -668,6 +738,8 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         "first_payload": None,
         "first_valid_changes": (),
         "first_simulation": None,
+        "first_missing_requests": (),
+        "missing_requests": (),
         "simulation": None,
         "returned": False,
         "runs": [],
@@ -684,4 +756,6 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         returned=final["returned"],
         first_simulation=final["first_simulation"] if final["returned"] else None,
         first_changes=first_payload.changes if final["returned"] and first_payload is not None else (),
+        missing_requests=final["missing_requests"],
+        first_missing_requests=final["first_missing_requests"] if final["returned"] else (),
     )

@@ -119,13 +119,14 @@ def issue_card_command(
                     if total_corr
                     else " · 보정 0"
                 )
+                missing_part = f" · 요청 누락 {len(res.missing_requests)}개" if res.missing_requests else ""
                 suffix = f" ({res.status})" if res.status != "saved" else ""
                 if res.drop_reasons:
                     suffix += f" [버림 이유: {', '.join(res.drop_reasons)}]"
                 print(
                     f"묶음 {batch_no}: {res.total}통 중 {res.reflected}통 반영"
                     f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}"
-                    f"{corr_part}{suffix}"
+                    f" · 무시 {res.ignored}{corr_part}{missing_part}{suffix}"
                 )
 
             results = build_thread(

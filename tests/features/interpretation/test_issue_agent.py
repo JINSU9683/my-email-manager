@@ -251,7 +251,7 @@ def test_plain_text_json_is_accepted_as_submission(tmp_path: Path) -> None:
     plain_json = json.dumps(
         {
             "summary": "사무용품 발주 요청이 들어왔다.",
-            "mails": [{"n": 1, "line": "발주 요청", "role": "request"}],
+            "mails": [{"n": 1, "line": "발주 공유", "role": "report"}],
             "changes": [
                 {
                     "op": "add_issue",
@@ -394,7 +394,7 @@ def test_agent_runs_outside_transaction(tmp_path: Path) -> None:
         members = (_member(1, "교육장 대관 견적을 비교 검토합니다."),)
         submit_args = {
             "summary": "트랜잭션 밖에서 실행되었다.",
-            "mails": [{"n": 1, "line": "견적 비교", "role": "request"}],
+            "mails": [{"n": 1, "line": "견적 비교", "role": "report"}],
             "changes": [],
         }
 
@@ -688,3 +688,166 @@ def test_retry_temp_ref_mapping_and_redefinition_in_both_paths(tmp_path: Path) -
         assert len(out.simulation.card.issues) == 2
         assert out.simulation.card.issues[0].items[0].state == "done"
         assert len(out.simulation.card.issues[1].items) == 1
+
+
+def test_missing_request_triggers_single_retry_with_guidance_in_both_paths(tmp_path: Path) -> None:
+    members = (_member(1, "사무용품 발주 품목을 금요일까지 제출해 주세요."),)
+    first_args = {
+        "summary": "사무용품 발주 요청이 들어왔다.",
+        "mails": [{"n": 1, "line": "발주 품목 제출 요청", "role": "request"}],
+        "changes": [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사무용품 발주",
+                "status": "open",
+                "judgment": "발주 요청이 접수되었다.",
+                "mail": 1,
+                "quote": "사무용품 발주 품목을 금요일까지 제출해 주세요.",
+            }
+        ],
+    }
+    add_action_second = {
+        "summary": "사무용품 발주 요청이 들어왔다.",
+        "changes": [
+            {
+                "op": "add_item",
+                "issue": "new_1",
+                "kind": "action",
+                "text": "담당자가 사무용품 발주 품목을 금요일까지 제출한다.",
+                "mail": 1,
+                "quote": "사무용품 발주 품목을 금요일까지 제출해 주세요.",
+            }
+        ],
+    }
+    empty_second = {"summary": "기존 항목 독촉 메일이다.", "changes": []}
+
+    for use_tools in (False, True):
+        # 1) 2차 응답이 누락 요청 항목을 추가하면 missing_requests가 비워진다.
+        replies_fill = (
+            [
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]
+                ),
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": add_action_second, "id": "s2"}]
+                ),
+            ]
+            if use_tools
+            else [
+                AIMessage(json.dumps(first_args, ensure_ascii=False)),
+                AIMessage(json.dumps(add_action_second, ensure_ascii=False)),
+            ]
+        )
+        scripted_fill = ScriptedChat(replies_fill)
+        gw_fill = _gateway(tmp_path, scripted_fill)
+        step = StepInput(
+            thread_id=1,
+            title="사무용품 발주",
+            people=("이하늘",),
+            card=IssueCard("", (), frozenset()),
+            lines=(),
+            visible=members,
+            new=members,
+            use_tools=use_tools,
+            data_budget=20_000,
+        )
+        out_fill = run_agent(gw_fill, step) if use_tools else run_once(gw_fill, step)
+        assert out_fill.returned is True
+        assert len(scripted_fill.calls) == 2
+        retry_text = str(scripted_fill.calls[1][-1].content)
+        assert (
+            "메일 [1]을 request로 분류했지만 그 메일을 근거로 한 action·open_point가 없다."
+            " 요청이면 항목을 추가하고, 이미 이행됐으면 이어서 상태도 바꾼다."
+            " 기존 항목의 독촉이면 새로 만들지 않아도 된다."
+        ) in retry_text
+        assert out_fill.first_missing_requests == (1,)
+        assert out_fill.missing_requests == ()
+        assert out_fill.simulation is not None and out_fill.simulation.errors == ()
+
+        # 2) 독촉이라 2차 응답이 빈 changes를 내면 버리지 않고 기록만 남긴다(추가 호출 없음).
+        replies_keep = (
+            [
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]
+                ),
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": empty_second, "id": "s2"}]
+                ),
+            ]
+            if use_tools
+            else [
+                AIMessage(json.dumps(first_args, ensure_ascii=False)),
+                AIMessage(json.dumps(empty_second, ensure_ascii=False)),
+            ]
+        )
+        scripted_keep = ScriptedChat(replies_keep)
+        gw_keep = _gateway(tmp_path, scripted_keep)
+        out_keep = run_agent(gw_keep, step) if use_tools else run_once(gw_keep, step)
+        assert out_keep.returned is True
+        assert len(scripted_keep.calls) == 2
+        assert out_keep.simulation is not None and out_keep.simulation.errors == ()
+        assert out_keep.first_missing_requests == (1,)
+        assert out_keep.missing_requests == (1,)
+
+
+def test_missing_request_shares_single_retry_with_open_items_error(tmp_path: Path) -> None:
+    ev1 = Evidence(1, "교육장 대관 견적을 요청했습니다.")
+    open_issue = Issue(
+        no=1,
+        title="교육장 대관",
+        status="open",
+        judgment="견적 대기 중",
+        evidence=ev1,
+        opened_n=1,
+        history=(History("open", "견적 대기 중", ev1, "2026-09-01T09:00:00Z"),),
+        items=(IssueItem(1, "action", "담당자가 견적을 보낸다.", ev1, state="open"),),
+    )
+    members = (
+        _member(1, "교육장 대관 견적을 요청했습니다."),
+        _member(2, "견적 검토를 부탁드리며 안건은 일단 마무리하겠습니다."),
+    )
+    first_args = {
+        "summary": "견적 검토를 요청하며 마무리를 시도했다.",
+        "mails": [{"n": 2, "line": "견적 검토 요청", "role": "request"}],
+        "changes": [
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "resolved",
+                "judgment": "마무리",
+                "mail": 2,
+                "quote": "견적 검토를 부탁드리며 안건은 일단 마무리하겠습니다.",
+            }
+        ],
+    }
+    second_args = {"summary": "열린 채 둔다.", "changes": []}
+    scripted = ScriptedChat(
+        [
+            AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]),
+            AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": second_args, "id": "s2"}]),
+        ]
+    )
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="교육장 대관",
+        people=("이하늘",),
+        card=IssueCard("기존 요약", (open_issue,), frozenset()),
+        lines=((1, "견적 요청", "request"),),
+        visible=members,
+        new=(members[1],),
+        use_tools=True,
+        data_budget=20_000,
+    )
+    out = run_agent(gw, step)
+    assert out.returned is True
+    assert len(scripted.calls) == 2
+    retry_text = str(scripted.calls[1][-1].content)
+    assert (
+        "I1에 열린 항목 I1-1이 남아 있다. 근거가 있으면 먼저 done/resolved/cancelled로 바꾸고,"
+        " 없으면 이슈를 열린 채 둔다."
+    ) in retry_text
+    assert "메일 [2]을 request로 분류했지만 그 메일을 근거로 한 action·open_point가 없다." in retry_text
+    assert out.first_missing_requests == (2,)
+    assert out.missing_requests == (2,)

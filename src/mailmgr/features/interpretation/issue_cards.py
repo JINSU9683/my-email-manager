@@ -72,6 +72,9 @@ class StepResult:
     drop_reasons: tuple[str, ...] = ()
     line_corrections: int = 0
     mail_corrections: int = 0
+    ignored: int = 0
+    missing_requests: tuple[int, ...] = ()
+    first_missing_requests: tuple[int, ...] = ()
 
 
 def prepare_step(
@@ -216,6 +219,7 @@ def apply_step(
     upto_n = step.batch[-1].n
     dropped = len(output.simulation.errors)
     applied = output.simulation.applied
+    ignored = output.simulation.ignored
     line_corr = sum(1 for c in output.simulation.corrections if c.kind == "line")
     mail_corr = sum(1 for c in output.simulation.corrections if c.kind == "mail")
     save_card(
@@ -240,8 +244,10 @@ def apply_step(
             lookups=output.lookups,
             changes=applied,
             dropped=dropped,
+            ignored=ignored,
             line_corrections=line_corr,
             mail_corrections=mail_corr,
+            missing_requests=len(output.missing_requests),
         )
     ref_count, total = progress(conn, step.value.thread_id, step.value)
     reasons = tuple(err.reason for err in output.simulation.errors)
@@ -255,6 +261,9 @@ def apply_step(
         reasons,
         line_corrections=line_corr,
         mail_corrections=mail_corr,
+        ignored=ignored,
+        missing_requests=output.missing_requests,
+        first_missing_requests=output.first_missing_requests,
     )
 
 
@@ -273,7 +282,7 @@ def _sim_trace(sim: Simulation, changes: tuple[Mapping[str, Any], ...]) -> dict[
                 "cause_index": err.cause_index,
             }
         )
-    return {"applied": sim.applied, "dropped": dropped_rows}
+    return {"applied": sim.applied, "ignored": sim.ignored, "dropped": dropped_rows}
 
 
 def _corr_trace(sim: Simulation | None) -> dict[str, Any]:
@@ -326,11 +335,13 @@ def build_trace_record(
             _sim_trace(output.simulation, final_changes) if output.simulation is not None else None
         ),
         "corrections": _corr_trace(output.simulation),
+        "missing_requests": list(output.missing_requests),
     }
     if output.returned and output.first_simulation is not None:
         record["first_simulation"] = {
             **_sim_trace(output.first_simulation, output.first_changes),
             "corrections": _corr_trace(output.first_simulation),
+            "missing_requests": list(output.first_missing_requests),
         }
     return record
 

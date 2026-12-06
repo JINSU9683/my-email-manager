@@ -196,3 +196,89 @@ def test_cli_trace_rejects_path_inside_repo(tmp_path: Path, capsys: Any) -> None
     assert code == 1
     assert "저장소" in err
     assert not inside.exists()
+
+
+def test_cli_reports_ignored_and_missing_requests_in_stdout_and_trace(tmp_path: Path, capsys: Any) -> None:
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    store = open_store(data_dir, config_dir)
+    try:
+        with store.batch() as conn:
+            conn.execute("INSERT INTO thread(id,title) VALUES (1, '합성 사무용품 발주')")
+            conn.execute(
+                "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+                " VALUES (10,'합성 사무용품 발주','2026-09-01T09:00:00Z','이하늘','sky@example.test',0,"
+                "'2026-09-01T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                " VALUES (10,'plain','사무용품 발주 품목 확인을 다시 요청드립니다.',1)"
+            )
+            conn.execute("INSERT INTO thread_member VALUES (10,1,NULL,'root',0)")
+            conn.execute("INSERT INTO triage_override VALUES (10,'indexed','2026-09-01T09:00:00Z')")
+    finally:
+        store.close()
+
+    replies = [
+        AIMessage(
+            json.dumps(
+                {
+                    "summary": "사무용품 발주 품목 확인을 요청했다.",
+                    "mails": [{"n": 1, "line": "품목 확인 재요청", "role": "request"}],
+                    "changes": [
+                        {
+                            "op": "add_issue",
+                            "ref": "new_1",
+                            "title": "사무용품 발주",
+                            "status": "open",
+                            "judgment": "재요청 접수",
+                            "mail": 1,
+                            "quote": "사무용품 발주 품목 확인을 다시 요청드립니다.",
+                        },
+                        {
+                            "op": "set_issue_status",
+                            "issue": "new_1",
+                            "status": "open",
+                            "judgment": "같은 상태 무시 확인",
+                            "mail": 1,
+                            "quote": "사무용품 발주 품목 확인을 다시 요청드립니다.",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        ),
+        AIMessage(
+            json.dumps(
+                {"summary": "기존 요청 독촉이라 추가 항목이 없다.", "changes": []},
+                ensure_ascii=False,
+            )
+        ),
+    ]
+    idx = 0
+
+    def factory(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                nonlocal idx
+                msg = replies[min(idx, len(replies) - 1)]
+                idx += 1
+                return msg
+
+        return Model(messages=iter([]))
+
+    trace_file = tmp_path / "traces" / "trace2.jsonl"
+    settings = Settings(data_dir=data_dir, config_dir=config_dir)
+    gw = LlmGateway(MemoryCredentialStore(), factory, config=ConfigStore(config_dir))
+    code = issue_card_command(settings, thread_id=1, trace_path=trace_file, gateway_override=gw)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "무시 1" in out
+    assert "요청 누락 1개" in out
+
+    rows = [json.loads(raw) for raw in trace_file.read_text(encoding="utf-8").splitlines() if raw.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["simulation"]["ignored"] == 1
+    assert row["missing_requests"] == [1]
+    assert row["first_simulation"]["missing_requests"] == [1]
