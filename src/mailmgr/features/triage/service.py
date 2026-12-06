@@ -327,7 +327,6 @@ class Triager:
         if rule:
             return Decision(rule.state, "rule", f"user_rule:{rule.id}", reason=rule.name)
         return rule_decision(
-            sender_rule=None,
             from_owner=self._from_owner(mail),
             markers=self._markers(mail["id"]),
             noreply=is_noreply(mail["sender_address"]),

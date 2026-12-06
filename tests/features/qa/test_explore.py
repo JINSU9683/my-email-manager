@@ -1049,7 +1049,7 @@ def test_explore_find_attachment_rejects_invalid_args_without_search(args):
 
 def _explore_limit(limit):
     # FakeLlm subtracts 500 characters of system prompt for its body-only limit.
-    return limit + explore_agent._tool_reserve(explore_agent.EXPLORE_TOOLS) + explore_agent.FIT_MARGIN + 500
+    return limit + explore_agent._tool_reserve(explore_agent.explore_specs()) + explore_agent.FIT_MARGIN + 500
 
 
 def _strict_gateway(deps):

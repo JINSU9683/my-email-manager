@@ -186,10 +186,6 @@ def _pdf(data: bytes) -> Extracted:
         pdf.close()
 
 
-def pdf_has_text(data: bytes) -> bool:
-    return _pdf(data).status != "no_text_layer"
-
-
 # --- HTML --------------------------------------------------------------------------------------
 def _html(html: str) -> str:
     return markdown_of_html(html)

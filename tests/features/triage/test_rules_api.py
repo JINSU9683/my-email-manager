@@ -21,7 +21,6 @@ from mailmgr.features.triage.domain.rules import (
     is_noreply,
     is_sent_folder,
     llm_decision,
-    match_sender_rule,
     parse_llm_reply,
     rule_decision,
 )
@@ -29,22 +28,16 @@ from mailmgr.features.triage.domain.rules import (
 from .test_triage import NEWSLETTER, FakeLlm, _triage
 
 
-def test_noreply_sent_folder_and_sender_rules() -> None:
+def test_noreply_and_sent_folder() -> None:
     assert is_noreply("approval-noreply@x.example") and is_noreply("no-reply@x.example")
     assert is_noreply("MAILER-DAEMON@x.example") and not is_noreply("noh.kim@x.example")
     assert is_sent_folder("\\\\test_mailbox\\보낸 편지함") and is_sent_folder("Sent Items")
     assert not is_sent_folder("받은 편지함")
-    rules = {"a@x.example": "indexed", "@x.example": "excluded"}
-    assert match_sender_rule(rules, "A@X.example") == ("a@x.example", "indexed")
-    assert match_sender_rule(rules, "b@x.example") == ("@x.example", "excluded")
-    assert match_sender_rule(rules, "b@y.example") is None
 
 
 def test_rule_order() -> None:
-    base = {"sender_rule": None, "from_owner": False, "markers": [], "noreply": False, "conversation": False}
+    base = {"from_owner": False, "markers": [], "noreply": False, "conversation": False}
     assert rule_decision(**base) is None  # type: ignore[arg-type]
-    d = rule_decision(**{**base, "sender_rule": ("@x", "excluded"), "from_owner": True})  # type: ignore[arg-type]
-    assert d is not None and (d.state, d.rule_id) == ("excluded", "sender_rule:@x")
     d = rule_decision(**{**base, "from_owner": True, "noreply": True})  # type: ignore[arg-type]
     assert d is not None and d.rule_id == "owner"
     d = rule_decision(**{**base, "markers": ["list-id"], "conversation": True})  # type: ignore[arg-type]

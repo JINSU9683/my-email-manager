@@ -46,7 +46,7 @@ from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
 from mailmgr.features.ingestion.okf import OKF_RENDER, BlobText, OkfRenderJob
 from mailmgr.features.ingestion.read import MailReader
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
-from mailmgr.features.interpretation.adapters.ollama import unload, unload_all
+from mailmgr.features.interpretation.adapters.ollama import unload
 from mailmgr.features.interpretation.okf import ThreadCardWriter
 from mailmgr.features.interpretation.recent import RECENT, RecentJob
 from mailmgr.features.interpretation.schema import INTERPRETATION_MIGRATIONS
@@ -266,11 +266,6 @@ def pin_embedding(conn: sqlite3.Connection, model: str, dimension: int) -> None:
     check_model(model, dimension, saved.get("embedding.model"), saved.get("embedding.dim"))
     for key, value in (("embedding.model", model), ("embedding.dim", dimension)):
         conn.execute("INSERT OR IGNORE INTO setting(key, value) VALUES (?,?)", (key, json.dumps(value)))
-
-
-def release_ollama(conn: sqlite3.Connection, config: ConfigStore | None = None) -> None:
-    if not unload_all(load_endpoint(config or default_config_store(), LOCAL_ENDPOINT.name).base_url):
-        raise RuntimeError("로컬 Ollama 모델을 모두 내리지 못했다")
 
 
 def office_enabled(config: ConfigStore) -> bool:

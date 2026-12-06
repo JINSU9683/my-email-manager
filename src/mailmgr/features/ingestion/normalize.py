@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from functools import partial
@@ -1190,17 +1190,6 @@ def normalization_pending() -> tuple[str, tuple[Any, ...]]:
 
 
 PENDING_WAVE_SCOPE = " FROM mail m WHERE " + normalization_pending()[0]
-
-
-def pending_wave_count(conn: sqlite3.Connection, mail_ids: Sequence[int] | None = None) -> int:
-    """물결 선택과 같은 조건으로 센다. 현재 물결의 고정 대상만 세는 경우도 지원한다."""
-    scope = "" if mail_ids is None else " AND m.id IN (" + ",".join("?" for _ in mail_ids) + ")"
-    return int(
-        conn.execute(
-            "SELECT COUNT(*)" + PENDING_WAVE_SCOPE + scope,
-            (NORMALIZER_VERSION, *(mail_ids or ())),
-        ).fetchone()[0]
-    )
 
 
 def pending_wave(conn: sqlite3.Connection, limit: int) -> list[int]:

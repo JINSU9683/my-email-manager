@@ -26,7 +26,7 @@ from mailmgr.core.llm import (
 from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind
 from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store
-from mailmgr.features.interpretation.service import gateway_vision
+from mailmgr.features.interpretation.service import VISION_STAGE, vision_messages
 
 
 def test_removed_digest_stage_row_is_hidden_and_left_in_the_file(tmp_path: Path) -> None:
@@ -215,7 +215,9 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             recorder = Recorder("설명: 그림")
             gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
             with store.batch() as conn:
-                result = gateway_vision(gw, conn, b"synthetic-image")
+                result = gw.invoke(
+                    conn, VISION_STAGE, vision_messages(b"synthetic-image"), DataClass.COMPANY_MAIL
+                )
                 run = conn.execute("SELECT * FROM ai_run WHERE id=?", (result.ai_run_id,)).fetchone()
                 assert (run["model"], run["prompt_version"]) == ("small-model", version)
                 assert recorder.sent[0][0].content == "사용자 이미지 지시"

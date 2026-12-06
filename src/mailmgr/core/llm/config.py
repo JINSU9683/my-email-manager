@@ -39,8 +39,6 @@ CLI_KINDS = frozenset({EndpointKind.CODEX_EXEC, EndpointKind.CLAUDE_CLI})
 # Gemini 연결의 기본 주소(모델 목록 조회용 OpenAI 호환 API).
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
-
 
 @dataclass(frozen=True)
 class Endpoint:

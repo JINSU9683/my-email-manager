@@ -156,9 +156,6 @@ def explore_specs(off: frozenset[str] = frozenset()) -> tuple[ToolSpec, ...]:
     return tuple(EXPLORE_DEFINITIONS[name] for name in EXPLORE.names if name not in off)
 
 
-EXPLORE_TOOLS = explore_specs()
-
-
 @dataclass(frozen=True)
 class AttachmentResult:
     text: str

@@ -63,12 +63,6 @@ def vision_messages(png: bytes) -> list[BaseMessage]:
     ]
 
 
-def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) -> LlmResult:
-    return gateway.invoke(
-        conn, VISION_STAGE, vision_messages(png), DataClass.COMPANY_MAIL, validate=_validate_vision
-    )
-
-
 def save_image_reading(conn: sqlite3.Connection, h: str, result: LlmResult) -> None:
     reading = parse_vision_reply(result.text) if result.status == "done" else None
     conn.execute(

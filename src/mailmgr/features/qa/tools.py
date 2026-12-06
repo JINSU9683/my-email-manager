@@ -53,7 +53,6 @@ from mailmgr.features.qa.shell_run import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
 from mailmgr.features.qa.skills import SKILL_BANNER, Skill, model_skills, read_skill_spec, skill_result
 from mailmgr.features.qa.thread_view import (
     CARD_ITEM_LABELS,
-    MAX_PARTICIPANTS,
     card_items,
     mail_guidance,
     period,
@@ -62,6 +61,7 @@ from mailmgr.features.qa.thread_view import (
 GROUP_ROWS = 30
 SUBAGENT_TOOLS = frozenset({"semantic_search", "explore"})
 MAX_PARALLEL = 3
+MAX_PARTICIPANTS = 10
 batch_call_id: ContextVar[str | None] = ContextVar("qa_batch_call_id", default=None)
 SHOW_ITEMS = 10
 # list_mails 한 번에 보이는 최대 통 수. 짧은 줄 20개가 요약 없이 결과 한도에 든다.

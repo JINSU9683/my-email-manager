@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 STATES = ("indexed", "record_only", "excluded")
@@ -57,30 +57,14 @@ def is_noreply(address: str | None) -> bool:
     return bool(local) and bool(_NOREPLY_RE.search(local))
 
 
-def match_sender_rule(rules: Mapping[str, str], address: str | None) -> tuple[str, str] | None:
-    """(규칙 패턴, 상태). 주소가 정확히 맞는 규칙이 도메인 규칙보다 먼저다."""
-    addr = (address or "").strip().lower()
-    if not addr:
-        return None
-    if addr in rules:
-        return addr, rules[addr]
-    domain = "@" + addr.split("@")[-1] if "@" in addr else None
-    if domain and domain in rules:
-        return domain, rules[domain]
-    return None
-
-
 def rule_decision(
     *,
-    sender_rule: tuple[str, str] | None,
     from_owner: bool,
     markers: Iterable[str],
     noreply: bool,
     conversation: bool,
 ) -> Decision | None:
     """LLM 없이 정해지는 판정(1~4번). 정해지지 않으면 None."""
-    if sender_rule is not None:
-        return Decision(sender_rule[1], "rule", f"sender_rule:{sender_rule[0]}")
     if from_owner:
         return Decision("indexed", "rule", "owner")
     marks = sorted(markers)
