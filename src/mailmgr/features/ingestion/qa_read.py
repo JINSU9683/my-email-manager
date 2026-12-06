@@ -12,7 +12,7 @@ def mail_relation() -> str:
     return (
         "SELECT m.id,m.subject,m.sender_name,m.sender_address,m.sent_at,m.created_at,m.is_restored,"
         "COALESCE(m.received_at,m.sent_at) AS time,tm.thread_id,"
-        "EXISTS(SELECT 1 FROM attachment a WHERE a.mail_id=m.id AND a.is_inline=0) AS has_attachments"
+        "EXISTS(SELECT 1 FROM content_attachment a WHERE a.mail_id=m.id AND a.is_inline=0) AS has_attachments"
         " FROM mail m LEFT JOIN thread_member tm ON tm.mail_id=m.id"
     )
 
@@ -42,9 +42,9 @@ def attachment_matches(conn: sqlite3.Connection, name: str) -> dict[int, list[st
         return {}
     pattern = "%" + re.sub(r"([!%_])", r"!\1", key) + "%"
     rows = conn.execute(
-        "WITH hit AS (SELECT blob_hash FROM attachment WHERE is_inline=0 AND blob_hash IS NOT NULL"
+        "WITH hit AS (SELECT blob_hash FROM content_attachment WHERE is_inline=0 AND blob_hash IS NOT NULL"
         " AND REPLACE(LOWER(filename),' ','') LIKE ? ESCAPE '!')"
-        " SELECT mail_id,filename FROM attachment WHERE is_inline=0"
+        " SELECT mail_id,filename FROM content_attachment WHERE is_inline=0"
         " AND (REPLACE(LOWER(filename),' ','') LIKE ? ESCAPE '!' OR blob_hash IN (SELECT blob_hash FROM hit))"
         " ORDER BY mail_id,ordinal",
         (pattern, pattern),
@@ -63,7 +63,7 @@ def attachments_named(conn: sqlite3.Connection, accept: Callable[[str], bool]) -
     attachment_matches와 같이 본문 이미지는 빼고 이름이 맞은 첨부와 내용이 같은 첨부도 더한다.
     """
     rows = conn.execute(
-        "SELECT mail_id,filename,blob_hash FROM attachment WHERE is_inline=0 ORDER BY mail_id,ordinal"
+        "SELECT mail_id,filename,blob_hash FROM content_attachment WHERE is_inline=0 ORDER BY mail_id,ordinal"
     ).fetchall()
     hit = {row[2] for row in rows if row[1] and row[2] is not None and accept(str(row[1]))}
     result: dict[int, list[str]] = {}
@@ -82,15 +82,16 @@ def files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, int | None, str
     result: list[tuple[str, int | None, str | None, bool]] = []
     seen: set[str] = set()
     for row in conn.execute(
-        "SELECT b.blob_hash,a.id,a.filename FROM body_image b LEFT JOIN attachment a"
-        " ON a.id=(SELECT x.id FROM attachment x WHERE x.mail_id=b.mail_id AND x.blob_hash=b.blob_hash"
+        "SELECT b.blob_hash,a.id,a.filename FROM content_body_image b LEFT JOIN content_attachment a"
+        " ON a.id=(SELECT x.id FROM content_attachment x"
+        " WHERE x.mail_id=b.mail_id AND x.blob_hash=b.blob_hash"
         " ORDER BY x.ordinal LIMIT 1) WHERE b.mail_id=? ORDER BY b.seq",
         (mid,),
     ):
         result.append((row[0], row[1], row[2], True))
         seen.add(row[0])
     for row in conn.execute(
-        "SELECT blob_hash,id,filename,mime FROM attachment WHERE mail_id=? AND is_inline=0"
+        "SELECT blob_hash,id,filename,mime FROM content_attachment WHERE mail_id=? AND is_inline=0"
         " AND blob_hash IS NOT NULL ORDER BY ordinal",
         (mid,),
     ):
@@ -146,7 +147,8 @@ def thread_attachment_blobs(conn: sqlite3.Connection, thread_id: int) -> list[st
     return [
         str(r[0])
         for r in conn.execute(
-            "SELECT DISTINCT a.blob_hash FROM attachment a JOIN thread_member tm ON tm.mail_id=a.mail_id"
+            "SELECT DISTINCT a.blob_hash FROM content_attachment a"
+            " JOIN thread_member tm ON tm.mail_id=a.mail_id"
             " WHERE tm.thread_id=? AND a.is_inline=0 AND a.blob_hash IS NOT NULL",
             (thread_id,),
         )
@@ -158,7 +160,8 @@ def threads_with_blob(conn: sqlite3.Connection, digest: str) -> list[int]:
     return [
         int(r[0])
         for r in conn.execute(
-            "SELECT DISTINCT tm.thread_id FROM attachment a JOIN thread_member tm ON tm.mail_id=a.mail_id"
+            "SELECT DISTINCT tm.thread_id FROM content_attachment a"
+            " JOIN thread_member tm ON tm.mail_id=a.mail_id"
             " WHERE a.blob_hash=? AND a.is_inline=0",
             (digest,),
         )
@@ -168,8 +171,8 @@ def threads_with_blob(conn: sqlite3.Connection, digest: str) -> list[int]:
 def mails_with_blob(conn: sqlite3.Connection, digest: str) -> set[int]:
     """그 파일이 첨부나 본문 이미지로 들어간 메일."""
     rows = conn.execute(
-        "SELECT mail_id FROM attachment WHERE blob_hash=?"
-        " UNION SELECT mail_id FROM body_image WHERE blob_hash=?",
+        "SELECT mail_id FROM content_attachment WHERE blob_hash=?"
+        " UNION SELECT mail_id FROM content_body_image WHERE blob_hash=?",
         (digest, digest),
     )
     return {int(r[0]) for r in rows}
@@ -180,7 +183,7 @@ def attachment_hashes(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str
     return [
         (str(r[0]), str(r[1] or ""))
         for r in conn.execute(
-            "SELECT blob_hash,filename FROM attachment WHERE mail_id=? AND is_inline=0"
+            "SELECT blob_hash,filename FROM content_attachment WHERE mail_id=? AND is_inline=0"
             " AND blob_hash IS NOT NULL ORDER BY ordinal",
             (mid,),
         )
@@ -196,7 +199,7 @@ def attachment_hashes_matching(conn: sqlite3.Connection, name: str) -> dict[str,
     return {
         str(r[0]): str(r[1])
         for r in conn.execute(
-            "SELECT blob_hash,filename FROM attachment WHERE is_inline=0 AND blob_hash IS NOT NULL"
+            "SELECT blob_hash,filename FROM content_attachment WHERE is_inline=0 AND blob_hash IS NOT NULL"
             " AND REPLACE(LOWER(filename),' ','') LIKE ? ESCAPE '!' ORDER BY mail_id,ordinal",
             (pattern,),
         )

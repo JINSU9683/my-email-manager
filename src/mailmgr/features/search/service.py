@@ -227,14 +227,15 @@ def _file_raw_input(
     first_name = names.get(key) if names is not None else None
     if names is None:
         first = conn.execute(
-            "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY mail_id, ordinal LIMIT 1", (key,)
+            "SELECT filename FROM content_attachment WHERE blob_hash=? ORDER BY mail_id, ordinal LIMIT 1",
+            (key,),
         ).fetchone()
         first_name = (first[0] or "") if first else None
     if first_name is not None:
         name = first_name
     else:
         first_image = conn.execute(
-            "SELECT mail_id FROM body_image WHERE blob_hash=? ORDER BY mail_id,seq LIMIT 1", (key,)
+            "SELECT mail_id FROM content_body_image WHERE blob_hash=? ORDER BY mail_id,seq LIMIT 1", (key,)
         ).fetchone()
         if first_image:
             name = next((n for _, h, n in _files(conn, first_image[0]) if h == key), name)
@@ -273,7 +274,8 @@ def _file_names(conn: sqlite3.Connection) -> FileNames:
     """해시마다 가장 먼저 등장한 파일 이름. 해시마다 첨부 전체를 다시 훑지 않는다."""
     result: FileNames = {}
     for digest, name in conn.execute(
-        "SELECT blob_hash,filename FROM attachment WHERE blob_hash IS NOT NULL ORDER BY mail_id,ordinal"
+        "SELECT blob_hash,filename FROM content_attachment WHERE blob_hash IS NOT NULL"
+        " ORDER BY mail_id,ordinal"
     ):
         result.setdefault(digest, name or "")
     return result
@@ -283,7 +285,7 @@ def _files(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str, str]]:
     """interpretation.mail_files와 같은 선택 규칙을 SQL로 구현한다."""
     result: list[tuple[str, str, str]] = []
     for row in conn.execute(
-        "SELECT b.blob_hash, a.filename FROM body_image b"
+        "SELECT b.blob_hash, a.filename FROM content_body_image b"
         " LEFT JOIN image i ON i.blob_hash=b.blob_hash"
         " LEFT JOIN attachment a ON a.id=(SELECT aa.id FROM attachment aa"
         " WHERE aa.mail_id=b.mail_id AND aa.blob_hash=b.blob_hash ORDER BY aa.ordinal LIMIT 1)"
@@ -568,8 +570,8 @@ def chunk_text(
     else:
         # 본문 이미지의 대체 파일 이름도 색인 때와 같은 첫 메일·본문 순서로 고른다.
         refs = conn.execute(
-            "SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
-            " SELECT mail_id FROM body_image WHERE blob_hash=? ORDER BY mail_id",
+            "SELECT mail_id FROM content_attachment WHERE blob_hash=? UNION"
+            " SELECT mail_id FROM content_body_image WHERE blob_hash=? ORDER BY mail_id",
             (key, key),
         )
         for ref in refs:
@@ -800,7 +802,7 @@ class IndexJob:
         states: dict[int, bool] = {}
         names: dict[str, str] = {}
         for mid, filename in conn.execute(
-            "SELECT a.mail_id,a.filename FROM attachment a JOIN mail_body b ON b.mail_id=a.mail_id"
+            "SELECT a.mail_id,a.filename FROM content_attachment a JOIN mail_body b ON b.mail_id=a.mail_id"
             " WHERE a.is_inline=0 ORDER BY a.mail_id,a.ordinal"
         ):
             display = " ".join(str(filename or "").split())
@@ -1023,14 +1025,19 @@ class IndexJob:
         for owner, file_source in list(sources.items()):
             if owner[0] != "mail" and file_source.state != "indexed":
                 users = conn.execute(
-                    "SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
-                    " SELECT mail_id FROM body_image WHERE blob_hash=?",
+                    "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
+                    " SELECT mail_id FROM content_body_image WHERE blob_hash=?",
                     (owner[1], owner[1]),
                 )
                 if any(self.mail_state(conn, int(row[0])) == "indexed" for row in users):
                     sources[owner] = replace(file_source, state="indexed")
         owners = {("mail", str(mid)) for mid in ids}
         owners.update((kind, key) for mid in ids for kind, key, _ in _files(conn, mid))
+        owners.update(
+            ("image", row[0])
+            for mid in ids
+            for row in conn.execute("SELECT blob_hash FROM signature_image WHERE mail_id=?", (mid,))
+        )
         groups: list[str] = []
         args: list[str] = []
         for kind in {owner[0] for owner in owners}:
@@ -1048,8 +1055,8 @@ class IndexJob:
                 raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
             if source is None and owner[0] != "mail":
                 users = conn.execute(
-                    "SELECT mail_id FROM attachment WHERE blob_hash=? UNION"
-                    " SELECT mail_id FROM body_image WHERE blob_hash=?",
+                    "SELECT mail_id FROM content_attachment WHERE blob_hash=? AND is_inline=0 UNION"
+                    " SELECT mail_id FROM content_body_image WHERE blob_hash=?",
                     (owner[1], owner[1]),
                 )
                 if any(self.mail_state(conn, int(r[0])) in ELIGIBLE for r in users):

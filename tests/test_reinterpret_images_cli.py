@@ -68,6 +68,8 @@ def test_reinterpret_images_updates_only_successful_images_and_their_dependents(
         good = _add_image(store, conn, 1)
         bad = _add_image(store, conn, 2)
         decorative = _add_image(store, conn, 3, decorative=True)
+        signature = _add_image(store, conn, 5)
+        conn.execute("INSERT INTO signature_image VALUES(5,?)", (signature,))
         add_mail(conn, 4)
         conn.execute("INSERT INTO body_image VALUES(4,0,?,'cid')", (good,))
         conn.execute(

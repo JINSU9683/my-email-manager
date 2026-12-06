@@ -11,10 +11,11 @@ import pytest
 from mailmgr.core.jobs import BatchContext, JobRunner, JobState
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.ingestion.capture import Capturer, Scan
+from mailmgr.features.ingestion.domain.props import PR_ATTACH_CONTENT_ID, AttachmentBag
 from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
-from .synth import ci_child, ci_root, embedded_attachment, html_reply, mail, put
+from .synth import ci_child, ci_root, embedded_attachment, html_reply, mail, put, u
 
 KST = timezone(timedelta(hours=9))
 PARK = ("박지훈", "park@example.test")
@@ -51,6 +52,53 @@ def _thread(store: Store, mail_id: int) -> tuple[int, int | None, str]:
         "SELECT thread_id, parent_mail_id, link_basis FROM thread_member WHERE mail_id = ?", (mail_id,)
     ).fetchone()
     return int(r[0]), r[1], r[2]
+
+
+def test_normalization_keeps_signature_images_in_raw_body_and_marks_their_use(env) -> None:
+    store, cap, scan, folder = env
+    own = store.blobs.put(b"own signature logo")
+    quoted = store.blobs.put(b"quoted signature logo")
+    mixed = store.blobs.put(b"content diagram and signature logo")
+    html = html_reply(
+        '자료를 확인해 주세요.<img src="cid:mixed"><br>가상인 드림<br>'
+        '<img src="cid:own"><img src="cid:mixed">',
+        [
+            (
+                PARK[0],
+                PARK[1],
+                "2026년 3월 2일 오전 9:06",
+                '예시 제목\n자료 원본입니다.\n다른이 드림\n<img src="cid:quoted">',
+            )
+        ],
+    )
+    mid = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "signature-images",
+            subject="예시 제목",
+            sender=KIM,
+            to=[PARK],
+            minutes=45,
+            html=html,
+            attachments=[
+                AttachmentBag({PR_ATTACH_CONTENT_ID: u(cid)}, blob_hash=digest)
+                for cid, digest in (("own", own), ("quoted", quoted), ("mixed", mixed))
+            ],
+        ),
+    )
+    conn = store.writer
+    for _ in range(2):
+        with store.batch():
+            _norm(store, mid)
+        assert {
+            r[0] for r in conn.execute("SELECT blob_hash FROM signature_image WHERE mail_id=?", (mid,))
+        } == {own, quoted}
+        assert [
+            r[0]
+            for r in conn.execute("SELECT blob_hash FROM body_image WHERE mail_id=? ORDER BY seq", (mid,))
+        ] == [mixed, own, mixed, quoted]
 
 
 def test_late_original_merges_in_a_new_wave_and_can_be_undone(env) -> None:

@@ -105,13 +105,15 @@ _MAIL_CHUNKS = (
 )
 _SHARED_CHUNKS = (
     "SELECT c.id FROM ("
-    " SELECT a.blob_hash FROM eligible_mail e JOIN attachment a ON a.mail_id=e.id"
+    " SELECT a.blob_hash FROM eligible_mail e JOIN content_attachment a ON a.mail_id=e.id"
     " WHERE a.blob_hash IS NOT NULL UNION"
-    " SELECT b.blob_hash FROM eligible_mail e JOIN body_image b ON b.mail_id=e.id"
+    " SELECT b.blob_hash FROM eligible_mail e JOIN content_body_image b ON b.mail_id=e.id"
     ") f JOIN index_chunk c ON c.owner_key=f.blob_hash AND c.owner_kind IN ('attachment','image')"
 )
 _ELIGIBLE_IDS = "SELECT value AS id FROM json_each(?)"
-_ATTACHMENT_NAMES = "SELECT mail_id,filename FROM attachment WHERE is_inline=0 AND filename IS NOT NULL"
+_ATTACHMENT_NAMES = (
+    "SELECT mail_id,filename FROM content_attachment WHERE is_inline=0 AND filename IS NOT NULL"
+)
 _VEC_MAX_K = 4096
 _KEYWORD_RANK = (
     "SELECT d.mail_id,d.docid,bm25(mail_fts,?,?,?,?,?) AS score FROM mail_fts"
@@ -868,8 +870,8 @@ class _Request:
                     mids = [
                         int(r[0])
                         for r in self.conn.execute(
-                            "SELECT mail_id FROM attachment WHERE blob_hash=?"
-                            " UNION SELECT mail_id FROM body_image WHERE blob_hash=?",
+                            "SELECT mail_id FROM content_attachment WHERE blob_hash=?"
+                            " UNION SELECT mail_id FROM content_body_image WHERE blob_hash=?",
                             (chunk["owner_key"], chunk["owner_key"]),
                         )
                     ]
@@ -944,8 +946,8 @@ class _Request:
                 "SELECT id FROM index_chunk WHERE (owner_kind='mail' AND owner_key=?"
                 " AND (? IS NULL OR part='quote'))"
                 " OR (? IS NULL AND owner_kind IN ('attachment','image') AND owner_key IN"
-                " (SELECT blob_hash FROM attachment WHERE mail_id=? UNION"
-                " SELECT blob_hash FROM body_image WHERE mail_id=?)) ORDER BY id",
+                " (SELECT blob_hash FROM content_attachment WHERE mail_id=? UNION"
+                " SELECT blob_hash FROM content_body_image WHERE mail_id=?)) ORDER BY id",
                 (str(mid), chunk_id, chunk_id, mid, mid),
             ).fetchall()
             best = -1
@@ -995,8 +997,8 @@ class _Request:
             " FROM index_chunk c LEFT JOIN chunk_vec v ON v.chunk_id=c.id"
             " WHERE c.id!=:matched AND ((c.owner_kind='mail' AND c.owner_key=:owner)"
             " OR (:attachments AND c.owner_kind IN ('attachment','image') AND c.owner_key IN"
-            " (SELECT blob_hash FROM attachment WHERE mail_id=:mid UNION"
-            " SELECT blob_hash FROM body_image WHERE mail_id=:mid)))"
+            " (SELECT blob_hash FROM content_attachment WHERE mail_id=:mid UNION"
+            " SELECT blob_hash FROM content_body_image WHERE mail_id=:mid)))"
             " ORDER BY distance IS NULL,distance,CASE c.owner_kind WHEN 'mail' THEN 0"
             " WHEN 'attachment' THEN 1 ELSE 2 END,c.part,c.id",
             dict(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mailmgr.core.store.db import Migration
+from mailmgr.features.ingestion.signature_images import backfill_signature_images
 
 INGESTION_MIGRATIONS = [
     Migration(
@@ -366,5 +367,28 @@ INGESTION_MIGRATIONS.append(
 -- 원본에 없음으로 센다. 정규화 판 26의 다시 정규화가 채운다.
 ALTER TABLE body_block ADD COLUMN header_absent INTEGER NOT NULL DEFAULT 0;
 """,
+    )
+)
+
+INGESTION_MIGRATIONS.append(
+    Migration(
+        "ingestion",
+        11,
+        """
+CREATE TABLE signature_image (
+    mail_id INTEGER NOT NULL REFERENCES mail_body(mail_id) ON DELETE CASCADE,
+    blob_hash TEXT NOT NULL,
+    PRIMARY KEY (mail_id, blob_hash)
+);
+CREATE VIEW content_body_image AS
+    SELECT b.* FROM body_image b WHERE NOT EXISTS (
+        SELECT 1 FROM signature_image s WHERE s.mail_id=b.mail_id AND s.blob_hash=b.blob_hash
+    );
+CREATE VIEW content_attachment AS
+    SELECT a.* FROM attachment a WHERE (a.content_id IS NULL AND a.is_inline=0) OR NOT EXISTS (
+        SELECT 1 FROM signature_image s WHERE s.mail_id=a.mail_id AND s.blob_hash=a.blob_hash
+    );
+""",
+        backfill_signature_images,
     )
 )
