@@ -201,7 +201,8 @@ export function IssueList({ threadId, issues }: { threadId: number; issues: Card
       data-issue={issue.no}
       data-status={issue.status}
       onKeyDown={event => {
-        if (event.key === 'Escape') {
+        if (event.key === 'Escape' && (pinnedRef || hoveredRef)) {
+          event.stopPropagation()
           setPinnedRef(null)
           setHoveredRef(null)
         }

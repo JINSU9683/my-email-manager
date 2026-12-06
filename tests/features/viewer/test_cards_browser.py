@@ -460,6 +460,11 @@ def test_issue_card_popup_and_open_mail(env: tuple) -> None:
         info_btn.press("Enter")
         sync_api.expect(tooltip.locator("mark")).to_have_text(quote)
 
+        # Escape로 팝업만 닫히고 카드 상세 패널은 유지된다.
+        info_btn.press("Escape")
+        sync_api.expect(tooltip).to_have_count(0)
+        sync_api.expect(open_issue).to_be_visible()
+
         # 2. 항목을 누르면 메일 보기가 열리고 주소에 #find=가 붙는다.
         with page.expect_popup() as opened:
             item_row.locator("button.issue-row-main").click()
