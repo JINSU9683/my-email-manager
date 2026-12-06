@@ -11,7 +11,6 @@ from langchain_core.messages import AIMessage
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
-from mailmgr.features.qa.domain.grep import matching_lines
 from mailmgr.features.qa.domain.okf import OkfName, mail_document, safe_okf_path, thread_path
 from mailmgr.features.qa.ports import (
     AttachmentFile,
@@ -20,14 +19,10 @@ from mailmgr.features.qa.ports import (
     Candidate,
     ContextConfig,
     Deps,
-    GrepHit,
-    GrepResult,
-    GrepTarget,
     Identity,
     MailRow,
     MailText,
     SearchOutcome,
-    SqlResult,
     ThreadMember,
     ThreadStatus,
     TokenUsage,
@@ -180,7 +175,6 @@ class FakeRead:
         self.owner = Identity(("me@x",), ("나",))
         self.candidates = []
         self.candidate_calls = []
-        self.grep_target_calls = []
         self.okf_read_calls = []
         self.versions = {}
         self.cards = {}
@@ -254,73 +248,6 @@ class FakeRead:
         return ThreadStatus(
             members, people, tuple(getattr(self, "related", ())), self.thread_card(rows[0].thread_id)
         )
-
-    def grep_mail(self, text, mail_ids=None, *, limit=100):
-        self.grep_calls = [*getattr(self, "grep_calls", []), (text, mail_ids)]
-        ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
-        hits = []
-        for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
-            mail = self.mails[mid]
-            hits += [
-                GrepHit(mail.row, "mail", "mail_body", None, None, mail.body, x)
-                for x in matching_lines(mail.body, text)
-            ]
-            for f in mail.files:
-                content = self.files.get((mid, f.blob_hash)) or ""
-                kind = "image" if f.kind == "image" else "attachment"
-                part = "image_text" if kind == "image" else "attachment_text"
-                hits += [
-                    GrepHit(mail.row, kind, part, f.attachment_id, f.blob_hash, content, x, f.name)
-                    for x in matching_lines(content, text)
-                ]
-        return GrepResult(tuple(hits[:limit]), len(hits))
-
-    def grep_targets(self, query, mail_ids=None, scope="all", *, okf_path_matches=None, thread_id=None):
-        self.grep_target_calls.append((query, mail_ids, scope))
-        ids = [m for m in (mail_ids if mail_ids is not None else self.mails) if m in self.mails]
-        for mid in sorted(ids, key=lambda m: (self.mails[m].row.date or "", m), reverse=True):
-            mail = self.mails[mid]
-            if thread_id is not None and mail.row.thread_id != thread_id:
-                continue
-            date = (mail.row.date or "")[:10]
-            if (okf_path_matches or thread_id is not None) and (
-                not (query.date_from or "") <= date <= (query.date_to or "9999-12-31")
-                or (
-                    query.sender and query.sender.casefold() not in (mail.row.sender_address or "").casefold()
-                )
-            ):
-                continue
-            path = self.okf_mail_path(mid) if okf_path_matches else None
-            if scope in {"body", "all"} and (not okf_path_matches or okf_path_matches(path)):
-                yield GrepTarget(mail.row, "mail", "mail_body", None, None, mail.body, okf_path=path)
-            if scope not in {"attachments", "all"}:
-                continue
-            for n, f in enumerate(mail.files, 1):
-                file_path = f"{path[:-3]}.a{n}.md" if path and f.kind == "attachment" and f.has_text else path
-                if okf_path_matches and not okf_path_matches(file_path):
-                    continue
-                if f.kind == "attachment" and f.name:
-                    yield GrepTarget(
-                        mail.row,
-                        "attachment",
-                        "file_name",
-                        f.attachment_id,
-                        f.blob_hash,
-                        f"첨부 파일 이름: {f.name}",
-                        f.name,
-                        file_path,
-                    )
-                content = self.files.get((mid, f.blob_hash))
-                if content:
-                    kind = "image" if f.kind == "image" else "attachment"
-                    part = "image_text" if kind == "image" else "attachment_text"
-                    yield GrepTarget(
-                        mail.row, kind, part, f.attachment_id, f.blob_hash, content, f.name, file_path
-                    )
-
-    def sql_search(self, sql, *, limit=50):
-        self.sql_calls = [*getattr(self, "sql_calls", []), sql]
-        return getattr(self, "sql_result", SqlResult(("mail_id", "subject"), ((1, "납품"),), 1))
 
     def unreplied_candidates(self, *, days=30, limit=60):
         self.candidate_calls.append((days, limit))

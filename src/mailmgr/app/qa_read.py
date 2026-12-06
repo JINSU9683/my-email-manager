@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-import time as clock
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import astuple, replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -25,7 +24,7 @@ from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
 from mailmgr.core.store.quote_links import eligible_since
-from mailmgr.features.attachments.qa_read import blobs_with_text, doc_versions, extracted_text, image_info
+from mailmgr.features.attachments.qa_read import doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.merge import representative, representative_mail
 from mailmgr.features.ingestion.okf import listed_attachments, mail_document_path
@@ -33,16 +32,13 @@ from mailmgr.features.ingestion.qa_read import (
     attachment_hashes,
     attachment_hashes_matching,
     attachment_matches,
-    attachment_names,
     attachments_named,
     body,
     conversation_threads,
     files,
     has_auto_marker,
-    like_pattern,
     mail_relation,
     mails_with_blob,
-    mails_with_text,
     recipients,
     replied_after,
     thread_attachment_blobs,
@@ -51,13 +47,11 @@ from mailmgr.features.ingestion.qa_read import (
 )
 from mailmgr.features.interpretation.adapters.images import to_png
 from mailmgr.features.interpretation.qa_read import (
-    blobs_with_interpretation,
     file_interpretation,
     summary,
     thread_card,
     thread_card_summary,
 )
-from mailmgr.features.qa.domain.grep import like_key, matching_lines, squash
 from mailmgr.features.qa.domain.okf import (
     MAIL_DOCUMENT,
     THREAD_DOCUMENT,
@@ -78,9 +72,6 @@ from mailmgr.features.qa.ports import (
     ContactRecord,
     FileRef,
     FileVersion,
-    GrepHit,
-    GrepResult,
-    GrepTarget,
     Identity,
     MailDetails,
     MailGroup,
@@ -88,7 +79,6 @@ from mailmgr.features.qa.ports import (
     MailRow,
     MailText,
     RelatedThread,
-    SqlResult,
     ThreadCard,
     ThreadMember,
     ThreadStatus,
@@ -99,9 +89,6 @@ from mailmgr.features.search.people import signature_entries
 from mailmgr.features.search.quotes import QUOTE_LABEL, quote_blocks, quote_text
 from mailmgr.features.triage.domain.rules import is_noreply
 from mailmgr.features.triage.mailbox import mailbox_states, owner_identity
-
-# 모든 대상 메일에서 찾을 때 파이썬으로 다시 비교하는 최신 메일 수
-GREP_MAILS = 200
 
 # 읽기 연결은 요청마다 새로 열지만 문서 머리는 프로세스에서 공유한다.
 _OKF_HEADERS: dict[Path, dict[Path, tuple[int, int, Mapping[str, Any]]]] = {}
@@ -128,41 +115,6 @@ class PeopleLookup(Protocol):
     def ready(self) -> bool: ...
     def keyword(self, query: str) -> list[str]: ...
     def similar(self, query: str) -> list[tuple[str, float]]: ...
-
-
-# sql_search: 질문용 표(임시 표로 만든 뷰)만 읽기, 1초, 세는 행 상한.
-SQL_VIEWS = frozenset({"mails", "recipients", "attachments"})
-SQL_TIMEOUT_S = 1.0
-SQL_MAX_ROWS = 10000
-_SQL_ALLOWED = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
-
-
-def _sql_authorizer(
-    real_tables: frozenset[str],
-) -> Callable[[int, str | None, str | None, str | None, str | None], int]:
-    """질문용 임시 표 읽기와 SELECT·함수만 허용한다. 원 표 읽기·PRAGMA·쓰기는 막는다.
-
-    count(*)처럼 열을 읽지 않는 접근과 CTE 접근은 열 이름 ''·DB 없음으로 온다.
-    그 이름이 원 표가 아닐 때만 허용한다.
-    """
-
-    def authorize(
-        action: int, first: str | None, second: str | None, db: str | None, source: str | None
-    ) -> int:
-        if action in _SQL_ALLOWED:
-            return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_READ:
-            if db == "temp" and first in SQL_VIEWS:
-                return sqlite3.SQLITE_OK
-            if db is None and second == "" and (first or "").lower() not in real_tables:
-                return sqlite3.SQLITE_OK
-        return sqlite3.SQLITE_DENY
-
-    return authorize
-
-
-def _sql_value(value: object) -> object:
-    return "<binary>" if isinstance(value, bytes | memoryview) else value
 
 
 def _person_match(name: str, address: str, person: PersonFilter, owners: list[str]) -> tuple[str, list[Any]]:
@@ -792,193 +744,6 @@ class QaReader:
                 )
         return tuple(result)
 
-    def grep_targets(
-        self,
-        query: MailQuery,
-        mail_ids: Sequence[int] | None = None,
-        scope: str = "all",
-        *,
-        okf_path_matches: Callable[[str], bool] | None = None,
-        thread_id: int | None = None,
-    ) -> Iterator[GrepTarget]:
-        targets: Iterator[tuple[int, str | None]]
-        if mail_ids is not None and okf_path_matches is None and thread_id is None:
-            rows = sorted(self.rows(mail_ids), key=lambda r: (r.date or "", r.mail_id), reverse=True)
-            targets = ((r.mail_id, None) for r in rows)
-        else:
-            where, args = self._where(query)
-            if thread_id is not None:
-                where += " AND m.thread_id=?"
-                args.append(thread_id)
-            if mail_ids is not None:
-                where += " AND m.id IN (SELECT value FROM json_each(?))"
-                args.append(json.dumps(list(mail_ids)))
-            selected = self._select(where, args, " ORDER BY m.time DESC,m.id DESC")
-            targets = ((r["id"], self._mail_document_path(r) if okf_path_matches else None) for r in selected)
-        want_body = scope in {"body", "all"}
-        want_files = scope in {"attachments", "all"}
-        for mid, mail_path in targets:
-            keep_mail = okf_path_matches is None or (mail_path is not None and okf_path_matches(mail_path))
-            paths: dict[int, str] = {}
-            if not keep_mail:
-                if want_files and mail_path:
-                    paths = self._attachment_paths(mid, mail_path, okf_path_matches)
-                if not paths:
-                    continue
-            mail = self.mail_text(mid)
-            if mail is None:
-                continue
-            row = mail.row
-            if want_body and keep_mail:
-                yield GrepTarget(row, "mail", "mail_body", None, None, mail.body, okf_path=mail_path)
-            if not want_files:
-                continue
-            if keep_mail and mail_path and mail.files:
-                paths = self._attachment_paths(mid, mail_path)
-            for ref in mail.files:
-                file_path = paths.get(ref.attachment_id) if ref.attachment_id is not None else None
-                path = file_path or mail_path
-                if okf_path_matches and (path is None or not okf_path_matches(path)):
-                    continue
-                if ref.kind == "attachment" and ref.name:
-                    yield GrepTarget(
-                        row,
-                        "attachment",
-                        "file_name",
-                        ref.attachment_id,
-                        ref.blob_hash,
-                        f"첨부 파일 이름: {ref.name}",
-                        ref.name,
-                        path,
-                    )
-                text = self.file_text(row.mail_id, ref.blob_hash)
-                if text:
-                    image = ref.kind == "image"
-                    yield GrepTarget(
-                        row,
-                        "image" if image else "attachment",
-                        "image_text" if image else "attachment_text",
-                        ref.attachment_id,
-                        ref.blob_hash,
-                        text,
-                        ref.name,
-                        path,
-                    )
-
-    def sql_search(self, sql: str, *, limit: int = 50) -> SqlResult:
-        path = self.conn.execute("PRAGMA database_list").fetchone()[2]
-        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False)
-        try:
-            for name, body in self._sql_views():
-                # 질문용 표를 임시 표로 만든 뒤 그 표만 읽게 한다(사용자 CTE 이름으로 원 표를 읽지 못하게).
-                conn.execute(f"CREATE TEMP TABLE {name} AS {body}")
-            real = frozenset(
-                str(r[0]).lower()
-                for r in conn.execute("SELECT name FROM main.sqlite_master WHERE type IN ('table','view')")
-            )
-            conn.set_authorizer(
-                _sql_authorizer(real | {"sqlite_master", "sqlite_temp_master", "sqlite_schema"})
-            )
-            deadline = clock.monotonic() + SQL_TIMEOUT_S
-            conn.set_progress_handler(lambda: int(clock.monotonic() > deadline), 1000)
-            try:
-                cursor = conn.execute(sql)
-                if cursor.description is None:
-                    return SqlResult(error="SELECT 질의 하나만 쓸 수 있습니다")
-                columns = tuple(str(d[0]) for d in cursor.description)
-                rows: list[tuple[object, ...]] = []
-                total = 0
-                while batch := cursor.fetchmany(500):
-                    total += len(batch)
-                    rows.extend(tuple(_sql_value(v) for v in r) for r in batch[: max(0, limit - len(rows))])
-                    if total >= SQL_MAX_ROWS:
-                        break
-            except sqlite3.DatabaseError as exc:
-                message = str(exc)
-                if "interrupted" in message:
-                    return SqlResult(error=f"질의가 {SQL_TIMEOUT_S:g}초를 넘었습니다. 조건을 좁히세요")
-                if "not authorized" in message or "prohibited" in message:
-                    return SqlResult(error="mails·recipients·attachments 뷰만 SELECT로 볼 수 있습니다")
-                return SqlResult(error=f"질의 오류: {message}")
-            except (sqlite3.ProgrammingError, sqlite3.Warning, ValueError) as exc:
-                return SqlResult(error=f"질의 오류: {exc}")
-            return SqlResult(columns, tuple(rows), total)
-        finally:
-            conn.close()
-
-    def _sql_views(self) -> list[tuple[str, str]]:
-        mails = (
-            self.cte + "SELECT m.id AS mail_id,m.thread_id,datetime(m.time,'localtime') AS date,"  # noqa: S608 - 고정 SQL(값 없음)
-            "m.sender_name,m.sender_address,m.subject,"
-            "(SELECT f.path FROM mail_copy c JOIN folder f ON f.id=c.folder_id"
-            " WHERE c.mail_id=m.id ORDER BY f.path LIMIT 1) AS folder,"
-            "m.has_attachments AS has_attachment,m.state FROM target m"
-        )
-        recipients = (
-            "SELECT r.mail_id,r.kind,r.name,r.address FROM main.recipient r"
-            " WHERE r.kind IN ('to','cc') AND r.mail_id IN (SELECT mail_id FROM temp.mails)"
-        )
-        attachments = (
-            "SELECT a.mail_id,a.filename AS name,"
-            "lower(CASE WHEN instr(a.filename,'.')>0"
-            " THEN replace(a.filename,rtrim(a.filename,replace(a.filename,'.','')),'') ELSE '' END) AS ext,"
-            "a.size,a.is_inline FROM main.attachment a WHERE a.mail_id IN (SELECT mail_id FROM temp.mails)"
-        )
-        return [("mails", mails), ("recipients", recipients), ("attachments", attachments)]
-
-    def grep_mail(self, text: str, mail_ids: Sequence[int] | None = None, *, limit: int = 100) -> GrepResult:
-        key = squash(text)
-        if not key:
-            return GrepResult()
-        quotes_by_mail = quote_blocks(self.conn)
-        if mail_ids is None:
-            pattern = like_pattern(like_key(text))
-            found = mails_with_text(self.conn, pattern)
-            found.update(mid for mid, blocks in quotes_by_mail.items() if key in squash(quote_text(blocks)))
-            for digest in blobs_with_text(self.conn, pattern) | blobs_with_interpretation(self.conn, pattern):
-                found |= mails_with_blob(self.conn, digest)
-            targets = sorted(self.rows(sorted(found)), key=lambda r: (r.date or "", r.mail_id), reverse=True)
-        else:
-            targets = sorted(self.rows(mail_ids), key=lambda r: (r.date or "", r.mail_id), reverse=True)
-        hits: list[GrepHit] = []
-        total = 0
-
-        def add(hit: GrepHit) -> None:
-            nonlocal total
-            total += 1
-            if len(hits) < limit:
-                hits.append(hit)
-
-        for row in targets[:GREP_MAILS]:
-            new_body = body(self.conn, row.mail_id)
-            quotes = quote_text(quotes_by_mail.get(row.mail_id, ()))
-            for part, source in (("mail_body", new_body), ("quote", quotes)):
-                for line in matching_lines(source, text):
-                    add(GrepHit(row, "mail", part, None, None, source, line))
-            for aid, filename, file_hash in attachment_names(self.conn, row.mail_id):
-                if key in squash(filename):
-                    label = f"첨부 파일 이름: {filename}"
-                    add(GrepHit(row, "attachment", "file_name", aid, file_hash, label, label, filename))
-            for ref in self._files(row.mail_id):
-                content = self.file_text(row.mail_id, ref.blob_hash)
-                if not content:
-                    continue
-                image = ref.kind == "image"
-                for line in matching_lines(content, text):
-                    add(
-                        GrepHit(
-                            row,
-                            "image" if image else "attachment",
-                            "image_text" if image else "attachment_text",
-                            ref.attachment_id,
-                            ref.blob_hash,
-                            content,
-                            line,
-                            ref.name,
-                        )
-                    )
-        return GrepResult(tuple(hits), total)
-
     def _files(self, mid: int) -> tuple[FileRef, ...]:
         result = []
         for digest, aid, name, image in files(self.conn, mid):
@@ -1144,16 +909,6 @@ class QaReader:
         parent = MAIL_DOCUMENT.fullmatch(PurePosixPath(owner_path).name)
         mid = int(parent[1]) if parent and parent[2] is None else 0
         return mid if 1 <= mid < 2**63 else None
-
-    def _attachment_paths(
-        self, mid: int, mail_path: str, matches: Callable[[str], bool] | None = None
-    ) -> dict[int, str]:
-        paths = {}
-        for number, attachment in enumerate(listed_attachments(self.conn, mid), 1):
-            path = f"{mail_path[:-3]}.a{number}.md"
-            if (matches is None or matches(path)) and self._okf_file(path) is not None:
-                paths[attachment["id"]] = path
-        return paths
 
     def okf_source(self, path: str) -> tuple[int, str | None] | None:
         safe = safe_okf_path(path)

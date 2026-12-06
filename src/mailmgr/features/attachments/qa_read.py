@@ -25,13 +25,3 @@ def extracted_text(conn: sqlite3.Connection, digest: str) -> str:
         "SELECT text_md FROM attachment_text WHERE blob_hash=? AND status='done'", (digest,)
     ).fetchone()
     return str(row[0]) if row else ""
-
-
-def blobs_with_text(conn: sqlite3.Connection, pattern: str) -> set[str]:
-    """공백을 지운 규칙 추출 텍스트가 LIKE 무늬(ESCAPE '!')에 맞는 파일 해시."""
-    rows = conn.execute(
-        "SELECT blob_hash FROM attachment_text WHERE status='done' AND REPLACE(REPLACE(REPLACE(REPLACE("
-        "text_md,' ',''),char(10),''),char(13),''),char(9),'') LIKE ? ESCAPE '!'",
-        (pattern,),
-    )
-    return {str(r[0]) for r in rows}

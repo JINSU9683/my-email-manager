@@ -120,7 +120,7 @@ def test_okf_names_refresh_metadata_and_recheck_visibility(qa_store: Store) -> N
     assert port.okf_read(thread) is None
 
 
-def test_dci_resolves_attachment_document_and_filters_grep_targets(qa_store: Store) -> None:
+def test_dci_resolves_attachment_document(qa_store: Store) -> None:
     conn = qa_store.writer
     add_mail(conn, 1, sender="alpha@x", date="2026-11-10T00:00:00Z")
     add_mail(conn, 2, sender="beta@x", date="2026-11-12T00:00:00Z")
@@ -142,47 +142,10 @@ def test_dci_resolves_attachment_document_and_filters_grep_targets(qa_store: Sto
     assert port.okf_source(attachment.replace("2026-11", "2026-10")) == (1, "a" * 64)
     assert port.okf_source("mails/2026-01/m-000002.md") == (2, None)
     assert port.okf_source("mails/2026-11/m-000001.a2.md") is None
-    query = MailQuery(sender="alpha", date_to="2026-11-11")
-    targets = list(port.grep_targets(query, [1, 2], okf_path_matches=lambda _: True))
-    assert [(t.part, t.okf_path) for t in targets] == [
-        ("mail_body", mail),
-        ("file_name", attachment),
-        ("attachment_text", attachment),
-    ]
     conn.execute("UPDATE triage_override SET state='excluded' WHERE mail_id=1")
     assert port.okf_source(mail.replace("2026-11", "2026-10")) is None
     assert port.okf_source(attachment.replace("2026-11", "2026-10")) is None
     assert port.okf_source("mails/../mails/2026-11/m-000002.md") is None
-
-
-def test_dci_thread_grep_preserves_visibility_and_mail_filters(qa_store: Store) -> None:
-    conn = qa_store.writer
-    add_mail(conn, 1, thread=1, sender="alpha@x")
-    add_mail(conn, 2, thread=1, sender="beta@x")
-    add_mail(conn, 3, thread=2, sender="alpha@x")
-    add_mail(conn, 4, thread=1, sender="alpha@x", state="excluded")
-    port = reader(qa_store)
-    targets = port.grep_targets(
-        MailQuery(sender="alpha"), [1, 2, 3, 4], thread_id=1, okf_path_matches=lambda _: True
-    )
-    assert [target.row.mail_id for target in targets] == [1]
-
-
-def test_dci_narrows_paths_before_reading_db_text(qa_store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = qa_store.writer
-    add_mail(conn, 1, date="2026-10-01T00:00:00Z")
-    add_mail(conn, 2, date="2026-11-01T00:00:00Z")
-    port = reader(qa_store)
-    read = port.mail_text
-    called = []
-
-    def mail_text(mid: int):
-        called.append(mid)
-        return read(mid)
-
-    monkeypatch.setattr(port, "mail_text", mail_text)
-    targets = list(port.grep_targets(MailQuery(), okf_path_matches=lambda p: p.startswith("mails/2026-10/")))
-    assert called == [1] and [t.row.mail_id for t in targets] == [1]
 
 
 @pytest.mark.parametrize(
@@ -600,9 +563,7 @@ def test_quote_chunk_passage_resolves_to_quote_text(qa_store: Store) -> None:
     run_index(indexer(qa_store, fake)[0])
     read = reader(qa_store)
     search = QaSearch(conn, SearchService(fake), read)
-    (hit,) = read.grep_mail("극저온센서").hits
     source = f"{earlier}\n\n{HEADER}\n{QUOTE}"
-    assert (hit.row.mail_id, hit.part, hit.source, hit.line) == (1, "quote", source, QUOTE)
     mail = read.mail_text(1)
     assert mail is not None and mail.body == f"전달합니다.\n\n{LABEL}\n{source}"
     body_candidate = search._candidate(1, {})
@@ -1232,83 +1193,6 @@ def test_search_adapter_uses_indexed_thread_vectors_and_target_metadata(qa_store
     conn.execute("DROP TABLE thread_index")
     assert adapter.similar_threads(1, exclude=(), limit=2) == ()
     assert QaReader(conn, qa_store.data_dir, qa_store.config).thread_card(1) is not None
-
-
-def test_grep_mail_body_attachment_and_name_visible_only(qa_store: Store) -> None:
-    conn = qa_store.writer
-    add_mail(conn, 1, body="시험 항목: CISPR 25 방사성 방출(RE)\n기타", date="2026-11-01T00:00:00Z")
-    add_mail(conn, 2, body="다른 내용이 여기에 있습니다", date="2026-11-02T00:00:00Z")
-    add_file(conn, 2, "b" * 64)
-    conn.execute("UPDATE attachment SET filename='보고서_RevC_v3.docx' WHERE mail_id=2")
-    conn.execute(
-        "UPDATE attachment_text SET text_md='| 항목 | 값 |\n|---|---|\n| 리플 | 2.55% |' WHERE blob_hash=?",
-        ("b" * 64,),
-    )
-    add_mail(conn, 3, state="excluded", body="CISPR 25 방사성 방출(RE) 제외", date="2026-11-03T00:00:00Z")
-    port = reader(qa_store)
-    hits = port.grep_mail("cispr25 방사성 방출 (re)").hits
-    assert [(h.row.mail_id, h.part, h.line) for h in hits] == [
-        (1, "mail_body", "시험 항목: CISPR 25 방사성 방출(RE)")
-    ]
-    table = port.grep_mail("2.55%")
-    assert [(h.row.mail_id, h.part, h.file_name, h.line) for h in table.hits] == [
-        (2, "attachment_text", "보고서_RevC_v3.docx", "| 리플 | 2.55% |")
-    ]
-    name = port.grep_mail("RevC_v3").hits
-    assert [(h.part, h.line) for h in name] == [("file_name", "첨부 파일 이름: 보고서_RevC_v3.docx")]
-    assert not port.grep_mail("CISPR", mail_ids=[2, 3]).hits
-    assert port.grep_mail("다른 내용", mail_ids=[2]).total == 1
-    # LIKE 무늬 문자는 글자로 찾는다.
-    assert not port.grep_mail("%_").hits
-
-
-def test_grep_targets_cover_body_files_and_names_of_visible_mail_only(qa_store: Store) -> None:
-    from mailmgr.features.qa.ports import MailQuery as Query
-
-    conn = qa_store.writer
-    add_mail(conn, 1, body="본문 하나", date="2026-11-01T00:00:00Z")
-    add_mail(conn, 2, body="본문 둘", date="2026-11-02T00:00:00Z")
-    add_file(conn, 2, "b" * 64)
-    conn.execute("UPDATE attachment SET filename='보고서_RevC_v3.docx' WHERE mail_id=2")
-    add_mail(conn, 3, state="excluded", body="제외 본문", date="2026-11-03T00:00:00Z")
-    port = reader(qa_store)
-    targets = [(t.row.mail_id, t.part) for t in port.grep_targets(Query())]
-    assert targets[0] == (2, "mail_body") and (2, "file_name") in targets and (1, "mail_body") in targets
-    assert all(mid != 3 for mid, _ in targets)
-    assert [t.part for t in port.grep_targets(Query(), [1, 3], "body")] == ["mail_body"]
-    assert all(t.row.mail_id == 2 for t in port.grep_targets(Query(), [2], "attachments"))
-
-
-def test_sql_search_reads_question_tables_only(qa_store: Store) -> None:
-    conn = qa_store.writer
-    add_mail(conn, 1, sender="alice@x", cc=("bob@x",))
-    add_mail(conn, 2, sender="alice@x")
-    add_mail(conn, 3, state="excluded", sender="alice@x")
-    add_file(conn, 1, "c" * 64)
-    conn.commit()
-    port = reader(qa_store)
-    ok = port.sql_search("select sender_address, count(*) from mails group by 1")
-    assert ok.error is None and ok.rows == (("alice@x", 2),)
-    assert port.sql_search("select count(*) from recipients where kind='cc'").rows == ((1,),)
-    assert port.sql_search("select count(*) from attachments").rows == ((1,),)
-    limited = port.sql_search("select mail_id from mails", limit=1)
-    assert limited.total == 2 and len(limited.rows) == 1
-    for sql in [
-        "select * from mail",
-        "select count(*) from main.mail",
-        "with t as (select * from mail) select * from t",
-        "select * from sqlite_master",
-        "pragma table_info(mail)",
-        "delete from mails",
-    ]:
-        assert port.sql_search(sql).error is not None, sql
-    assert port.sql_search("select 1; select 2").error is not None
-    assert "초를 넘었" in (
-        port.sql_search(
-            "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c"
-        ).error
-        or ""
-    )
 
 
 def test_unsigned_namesake_gets_fields_from_display_name(qa_store: Store) -> None:

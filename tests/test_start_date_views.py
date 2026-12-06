@@ -79,5 +79,3 @@ def test_qa_reader_hides_mails_before_start(store: Store) -> None:
     assert reader.count_mails(MailQuery()) == 1
     assert reader.rows([1, 2, 3]) == reader.rows([2])
     assert reader.mail_text(1) is None
-    sql = reader.sql_search("SELECT mail_id FROM mails")
-    assert sql.rows == ((2,),)

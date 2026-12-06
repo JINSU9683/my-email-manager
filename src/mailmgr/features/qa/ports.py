@@ -1,6 +1,6 @@
 """질문 기능이 쓰는 읽기 전용 경계. 기능 간 조립은 app이 맡는다."""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -215,46 +215,6 @@ class ThreadStatus:
     card: ThreadCard | None = None
 
 
-@dataclass(frozen=True)
-class GrepHit:
-    row: MailRow
-    owner_kind: str  # mail | attachment | image
-    part: str  # mail_body | attachment_text | image_text | file_name
-    attachment_id: int | None
-    blob_hash: str | None
-    source: str  # 근거 등록의 원천 글(그 본문·파일 글 전체)
-    line: str  # 맞은 원문 줄
-    file_name: str | None = None  # 첨부·이미지에서 맞았으면 그 파일 이름
-
-
-@dataclass(frozen=True)
-class GrepTarget:
-    """메인 grep이 찾는 글 하나(본문, 첨부 이름, 첨부·이미지 글)."""
-
-    row: MailRow
-    owner_kind: str  # mail | attachment | image
-    part: str  # mail_body | attachment_text | image_text | file_name
-    attachment_id: int | None
-    blob_hash: str | None
-    text: str
-    file_name: str | None = None
-    okf_path: str | None = None
-
-
-@dataclass(frozen=True)
-class SqlResult:
-    columns: tuple[str, ...] = ()
-    rows: tuple[tuple[object, ...], ...] = ()  # 보일 행(limit까지)
-    total: int = 0  # 전체 행 수
-    error: str | None = None
-
-
-@dataclass(frozen=True)
-class GrepResult:
-    hits: tuple[GrepHit, ...] = ()  # 최신 메일 먼저
-    total: int = 0  # 맞은 줄 수. hits보다 많을 수 있다.
-
-
 class QaReadPort(Protocol):
     def mail_ids_matching(self, query: MailQuery) -> frozenset[int]: ...
 
@@ -294,30 +254,6 @@ class QaReadPort(Protocol):
     def thread_card(self, thread_id: int) -> ThreadCard | None: ...
     def thread_status(self, mail_id: int) -> ThreadStatus | None:
         """그 메일 스레드의 대상 메일(보낸 순서)과 관련 스레드. 대상 메일이 아니면 None."""
-        ...
-
-    def grep_mail(self, text: str, mail_ids: Sequence[int] | None = None, *, limit: int = 100) -> GrepResult:
-        """대상 메일의 새 본문·첨부 글·첨부 이름에서 글자 그대로 찾은 줄. mail_ids가 없으면 모든 대상 메일."""
-        ...
-
-    def grep_targets(
-        self,
-        query: MailQuery,
-        mail_ids: Sequence[int] | None = None,
-        scope: str = "all",
-        *,
-        okf_path_matches: Callable[[str], bool] | None = None,
-        thread_id: int | None = None,
-    ) -> Iterator[GrepTarget]:
-        """글자 찾기 대상. 최신 메일 먼저, 메일마다 본문 → 첨부 이름·첨부 글 순서.
-
-        메인은 mail_ids가 있으면 query를 쓰지 않는다. 직접 탐색은 OKF 주소와 모든 좁히기 조건을 적용한다.
-        scope는 body·attachments·all. thread_id가 있으면 나머지 조건과 함께 적용한다.
-        """
-        ...
-
-    def sql_search(self, sql: str, *, limit: int = 50) -> SqlResult:
-        """질문용 뷰(mails·recipients·attachments)에만 읽기 전용 SELECT 하나를 실행한다."""
         ...
 
     def mails_with_attachment(
