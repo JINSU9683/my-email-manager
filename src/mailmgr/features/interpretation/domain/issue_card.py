@@ -8,7 +8,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from mailmgr.core.markdown.excerpt import matched_excerpt, quote_matches
+from mailmgr.core.markdown.excerpt import compact_excerpt, matched_excerpt, quote_matches
 from mailmgr.features.interpretation.domain.thread_card import (
     LINE_CHARS,
     ROLES,
@@ -98,12 +98,27 @@ class Correction:
 
 
 @dataclass(frozen=True)
+class ClosedOpenItems:
+    issue_no: int
+    status: str
+    items: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ChangeError:
     index: int
     reason: str
     cause_index: int | None = None
     mail: Any = None
     quote: Any = None
+    item_index: int | None = None
+    cause_item_index: int | None = None
+
+    @property
+    def location(self) -> str:
+        if self.item_index is not None:
+            return f"changes[{self.index}].items[{self.item_index}]"
+        return f"changes[{self.index}]"
 
 
 @dataclass(frozen=True)
@@ -114,6 +129,8 @@ class Simulation:
     corrections: tuple[Correction, ...] = ()
     temp_refs: tuple[tuple[str, str], ...] = ()
     ignored: int = 0
+    duplicate_ignored: int = 0
+    closed_issues: tuple[int, ...] = ()
 
 
 def parse_payload(data: Any, new_ns: Collection[int]) -> Payload:
@@ -176,12 +193,14 @@ class _OpError(Exception):
         reason: str,
         *,
         cause_index: int | None = None,
+        cause_item_index: int | None = None,
         mail: Any = None,
         quote: Any = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.cause_index = cause_index
+        self.cause_item_index = cause_item_index
         self.mail = mail
         self.quote = quote
 
@@ -243,7 +262,7 @@ def _check_temp_ref(
     raw: Any,
     temp_issues: Mapping[str, int],
     temp_items: Mapping[str, tuple[int, int]],
-    failed_refs: Mapping[str, int],
+    failed_refs: Mapping[str, tuple[int, int | None]],
     used_local: set[str],
 ) -> str | None:
     if raw is None or raw == "":
@@ -262,13 +281,18 @@ def _resolve_issue(
     raw: Any,
     issues: Mapping[int, _WorkIssue],
     temp_issues: Mapping[str, int],
-    failed_refs: Mapping[str, int],
+    failed_refs: Mapping[str, tuple[int, int | None]],
 ) -> int:
     if not isinstance(raw, str) or not raw.strip():
         raise _OpError("이슈 번호가 비어 있다")
     ref = raw.strip()
     if ref in failed_refs:
-        raise _OpError("앞 변경 실패: 참조한 이슈를 만들지 못했다", cause_index=failed_refs[ref])
+        c_idx, c_item = failed_refs[ref]
+        raise _OpError(
+            "앞 변경 실패: 참조한 이슈를 만들지 못했다",
+            cause_index=c_idx,
+            cause_item_index=c_item,
+        )
     if ref in temp_issues:
         return temp_issues[ref]
     match = _ISSUE_REF.match(ref)
@@ -284,13 +308,18 @@ def _resolve_item(
     raw: Any,
     issues: Mapping[int, _WorkIssue],
     temp_items: Mapping[str, tuple[int, int]],
-    failed_refs: Mapping[str, int],
+    failed_refs: Mapping[str, tuple[int, int | None]],
 ) -> tuple[int, int]:
     if not isinstance(raw, str) or not raw.strip():
         raise _OpError("항목 번호가 비어 있다")
     ref = raw.strip()
     if ref in failed_refs:
-        raise _OpError("앞 변경 실패: 참조한 항목을 만들지 못했다", cause_index=failed_refs[ref])
+        c_idx, c_item = failed_refs[ref]
+        raise _OpError(
+            "앞 변경 실패: 참조한 항목을 만들지 못했다",
+            cause_index=c_idx,
+            cause_item_index=c_item,
+        )
     if ref in temp_items:
         return temp_items[ref]
     match = _ITEM_REF.match(ref)
@@ -309,7 +338,7 @@ def _parse_item_spec(
     allowed: set[int],
     issues: Mapping[int, _WorkIssue],
     temp_items: Mapping[str, tuple[int, int]],
-    failed_refs: Mapping[str, int],
+    failed_refs: Mapping[str, tuple[int, int | None]],
     local_items: Mapping[tuple[int, int], IssueItem],
     *,
     change_idx: int,
@@ -397,6 +426,74 @@ def _open_item_refs(ino: int, items: Iterable[IssueItem]) -> list[str]:
     return [f"I{ino}-{it.no}" for it in items if it.kind in ("action", "open_point") and it.state == "open"]
 
 
+def closed_issues_with_open_items(
+    card: IssueCard, closed_nos: Collection[int]
+) -> tuple[ClosedOpenItems, ...]:
+    """이번 묶음에서 resolved·cancelled로 닫혔는데 열린 action·open_point가 남은 이슈 목록."""
+    closed_set = set(closed_nos)
+    out: list[ClosedOpenItems] = []
+    for issue in card.issues:
+        if issue.no not in closed_set or issue.status not in ("resolved", "cancelled"):
+            continue
+        open_refs = tuple(_open_item_refs(issue.no, issue.items))
+        if open_refs:
+            out.append(ClosedOpenItems(issue.no, issue.status, open_refs))
+    return tuple(out)
+
+
+def filter_valid_changes(
+    changes: Sequence[Mapping[str, Any]], errors: Sequence[ChangeError]
+) -> tuple[Mapping[str, Any], ...]:
+    """1차 변경 목록에서 실패한 변경과 중첩 실패 항목만 걸러 통과분을 남긴다."""
+    top_failed = {err.index for err in errors if err.item_index is None}
+    nested_failed: dict[int, set[int]] = {}
+    for err in errors:
+        if err.item_index is not None:
+            nested_failed.setdefault(err.index, set()).add(err.item_index)
+    out: list[Mapping[str, Any]] = []
+    for idx, change in enumerate(changes):
+        if idx in top_failed:
+            continue
+        if idx in nested_failed and isinstance(change, Mapping) and isinstance(change.get("items"), list):
+            row = dict(change)
+            bad = nested_failed[idx]
+            row["items"] = [item for j, item in enumerate(change["items"]) if j not in bad]
+            out.append(row)
+        else:
+            out.append(change)
+    return tuple(out)
+
+
+def _find_duplicate_item(items: Iterable[IssueItem], cand: IssueItem) -> IssueItem | None:
+    cand_quote = compact_excerpt(cand.evidence.quote)
+    for existing in items:
+        if (
+            existing.kind == cand.kind
+            and existing.evidence.n == cand.evidence.n
+            and compact_excerpt(existing.evidence.quote) == cand_quote
+        ):
+            return existing
+    return None
+
+
+def _find_duplicate_issue(
+    issues: Mapping[int, _WorkIssue], first_issue_nos: Collection[int], title: str, ev: Evidence
+) -> _WorkIssue | None:
+    norm_title = compact_excerpt(title)
+    norm_quote = compact_excerpt(ev.quote)
+    for no in sorted(first_issue_nos):
+        work = issues.get(no)
+        if work is None:
+            continue
+        if (
+            compact_excerpt(work.title) == norm_title
+            and work.evidence.n == ev.n
+            and compact_excerpt(work.evidence.quote) == norm_quote
+        ):
+            return work
+    return None
+
+
 def missing_request_mails(card: IssueCard, mails: Sequence[Line]) -> tuple[int, ...]:
     """이번 묶음에서 role='request'인 메일 중 action·open_point 근거로 쓰이지 않은 메일 번호."""
     covered = {
@@ -413,6 +510,8 @@ def simulate(
     changes: Sequence[Mapping[str, Any]],
     members: Mapping[int, Member],
     allowed: Collection[int],
+    *,
+    dedup_from: int | None = None,
 ) -> Simulation:
     """현재 카드 사본에 변경 목록을 순서대로 시험 적용한다."""
     allowed_set = set(allowed)
@@ -434,18 +533,22 @@ def simulate(
     temp_issues: dict[str, int] = {}
     temp_items: dict[str, tuple[int, int]] = {}
     temp_refs_list: list[tuple[str, str]] = []
-    failed_refs: dict[str, int] = {}
-    failed_reopen: dict[int, int] = {}
+    failed_refs: dict[str, tuple[int, int | None]] = {}
+    failed_reopen: dict[int, tuple[int, int | None]] = {}
+    first_issue_nos: set[int] = set()
+    closed_in_this_list: set[int] = set()
     errors: list[ChangeError] = []
     corrections: list[Correction] = []
     applied = 0
     ignored = 0
+    duplicate_ignored = 0
 
     for idx, change in enumerate(changes):
         if not isinstance(change, Mapping):
             errors.append(ChangeError(idx, "변경 항목은 객체여야 한다"))
             continue
         op = change.get("op")
+        in_retry = dedup_from is not None and idx >= dedup_from
         local_corrections: list[Correction] = []
         try:
             if op == "add_issue":
@@ -467,6 +570,8 @@ def simulate(
                 ev, at = _check_evidence(
                     change, members, allowed_set, change_idx=idx, corrections=local_corrections
                 )
+                title = sanitize(raw_title, TITLE_CHARS)
+                judgment = sanitize(raw_judgment, JUDGMENT_CHARS)
 
                 resolved_links: list[int] = []
                 raw_links = change.get("links")
@@ -477,47 +582,172 @@ def simulate(
                         resolved_links.append(_resolve_issue(lref, issues, temp_issues, failed_refs))
 
                 raw_items = change.get("items")
+                if raw_items is not None and not isinstance(raw_items, list):
+                    raise _OpError("항목 목록 형식이 잘못되었다")
+
+                dup_issue = _find_duplicate_issue(issues, first_issue_nos, title, ev) if in_retry else None
+                if dup_issue is not None:
+                    ignored += 1
+                    duplicate_ignored += 1
+                    if issue_ref is not None:
+                        temp_issues[issue_ref] = dup_issue.no
+                        temp_refs_list.append((issue_ref, f"I{dup_issue.no}"))
+                    if raw_items is not None:
+                        for raw_item_idx, row in enumerate(raw_items):
+                            item_corrs: list[Correction] = []
+                            try:
+                                if not isinstance(row, Mapping):
+                                    raise _OpError("항목은 객체여야 한다")
+                                iref = _check_temp_ref(
+                                    row.get("ref"), temp_issues, temp_items, failed_refs, used_local
+                                )
+                                if iref is not None:
+                                    used_local.add(iref)
+                                next_no = max(dup_issue.items, default=0) + 1
+                                item, rep = _parse_item_spec(
+                                    row,
+                                    next_no,
+                                    members,
+                                    allowed_set,
+                                    issues,
+                                    temp_items,
+                                    failed_refs,
+                                    {},
+                                    change_idx=idx,
+                                    corrections=item_corrs,
+                                )
+                                existing_item = _find_duplicate_item(dup_issue.items.values(), item)
+                                if existing_item is not None:
+                                    ignored += 1
+                                    duplicate_ignored += 1
+                                    if iref is not None:
+                                        temp_items[iref] = (dup_issue.no, existing_item.no)
+                                        temp_refs_list.append((iref, f"I{dup_issue.no}-{existing_item.no}"))
+                                    continue
+                                if dup_issue.status not in ACTIVE_ISSUE_STATUSES:
+                                    raise _OpError("닫힌 이슈에는 항목을 추가할 수 없다(먼저 다시 열어야 함)")
+                                dup_issue.items[item.no] = item
+                                if iref is not None:
+                                    temp_items[iref] = (dup_issue.no, item.no)
+                                    temp_refs_list.append((iref, f"I{dup_issue.no}-{item.no}"))
+                                if rep is not None:
+                                    rep_issue = issues[rep[0]]
+                                    rep_issue.items[rep[1]] = replace(
+                                        rep_issue.items[rep[1]], state="superseded"
+                                    )
+                                corrections.extend(item_corrs)
+                            except _OpError as item_exc:
+                                err_mail = (
+                                    item_exc.mail
+                                    if item_exc.mail is not None
+                                    else (row.get("mail") if isinstance(row, Mapping) else None)
+                                )
+                                err_quote = (
+                                    item_exc.quote
+                                    if item_exc.quote is not None
+                                    else (row.get("quote") if isinstance(row, Mapping) else None)
+                                )
+                                errors.append(
+                                    ChangeError(
+                                        idx,
+                                        item_exc.reason,
+                                        cause_index=item_exc.cause_index,
+                                        cause_item_index=item_exc.cause_item_index,
+                                        mail=err_mail,
+                                        quote=err_quote,
+                                        item_index=raw_item_idx,
+                                    )
+                                )
+                                if isinstance(row, Mapping):
+                                    raw_iref = row.get("ref")
+                                    if isinstance(raw_iref, str) and raw_iref.strip():
+                                        root_c = (
+                                            (item_exc.cause_index, item_exc.cause_item_index)
+                                            if item_exc.cause_index is not None
+                                            else (idx, raw_item_idx)
+                                        )
+                                        failed_refs.setdefault(raw_iref.strip(), root_c)
+                    continue
+
                 parsed_items: list[tuple[IssueItem, str | None, tuple[int, int] | None]] = []
                 local_temp_items = dict(temp_items)
                 local_items: dict[tuple[int, int], IssueItem] = {}
+                local_failed_refs: dict[str, tuple[int, int | None]] = {}
+                nested_errors: list[ChangeError] = []
                 ino = next_issue_no
+                next_item_no = 1
                 if raw_items is not None:
-                    if not isinstance(raw_items, list):
-                        raise _OpError("항목 목록 형식이 잘못되었다")
-                    for item_idx, row in enumerate(raw_items, 1):
-                        if not isinstance(row, Mapping):
-                            raise _OpError("항목은 객체여야 한다")
-                        iref = _check_temp_ref(
-                            row.get("ref"), temp_issues, local_temp_items, failed_refs, used_local
-                        )
-                        if iref is not None:
-                            used_local.add(iref)
-                        item, rep = _parse_item_spec(
-                            row,
-                            item_idx,
-                            members,
-                            allowed_set,
-                            issues,
-                            local_temp_items,
-                            failed_refs,
-                            local_items,
-                            change_idx=idx,
-                            corrections=local_corrections,
-                        )
-                        parsed_items.append((item, iref, rep))
-                        local_items[(ino, item.no)] = item
-                        if iref is not None:
-                            local_temp_items[iref] = (ino, item.no)
+                    for raw_item_idx, row in enumerate(raw_items):
+                        item_corrs = []
+                        try:
+                            if not isinstance(row, Mapping):
+                                raise _OpError("항목은 객체여야 한다")
+                            combined_failed = {**failed_refs, **local_failed_refs}
+                            iref = _check_temp_ref(
+                                row.get("ref"), temp_issues, local_temp_items, combined_failed, used_local
+                            )
+                            if iref is not None:
+                                used_local.add(iref)
+                            item, rep = _parse_item_spec(
+                                row,
+                                next_item_no,
+                                members,
+                                allowed_set,
+                                issues,
+                                local_temp_items,
+                                combined_failed,
+                                local_items,
+                                change_idx=idx,
+                                corrections=item_corrs,
+                            )
+                            if in_retry:
+                                dup_local = _find_duplicate_item(local_items.values(), item)
+                                if dup_local is not None:
+                                    ignored += 1
+                                    duplicate_ignored += 1
+                                    if iref is not None:
+                                        local_temp_items[iref] = (ino, dup_local.no)
+                                    continue
+                            parsed_items.append((item, iref, rep))
+                            local_items[(ino, item.no)] = item
+                            if iref is not None:
+                                local_temp_items[iref] = (ino, item.no)
+                            local_corrections.extend(item_corrs)
+                            next_item_no += 1
+                        except _OpError as item_exc:
+                            err_mail = (
+                                item_exc.mail
+                                if item_exc.mail is not None
+                                else (row.get("mail") if isinstance(row, Mapping) else None)
+                            )
+                            err_quote = (
+                                item_exc.quote
+                                if item_exc.quote is not None
+                                else (row.get("quote") if isinstance(row, Mapping) else None)
+                            )
+                            nested_errors.append(
+                                ChangeError(
+                                    idx,
+                                    item_exc.reason,
+                                    cause_index=item_exc.cause_index,
+                                    cause_item_index=item_exc.cause_item_index,
+                                    mail=err_mail,
+                                    quote=err_quote,
+                                    item_index=raw_item_idx,
+                                )
+                            )
+                            if isinstance(row, Mapping):
+                                raw_iref = row.get("ref")
+                                if isinstance(raw_iref, str) and raw_iref.strip():
+                                    root_c = (
+                                        (item_exc.cause_index, item_exc.cause_item_index)
+                                        if item_exc.cause_index is not None
+                                        else (idx, raw_item_idx)
+                                    )
+                                    local_failed_refs.setdefault(raw_iref.strip(), root_c)
 
-                if raw_status in ("resolved", "cancelled"):
-                    open_refs = _open_item_refs(ino, (item for item, _, _ in parsed_items))
-                    if open_refs:
-                        raise _OpError(f"열린 항목이 남아 있어 이슈를 닫을 수 없다: {', '.join(open_refs)}")
-
-                # 모두 통과했으므로 반영한다.
+                # 이슈 자체는 통과했으므로 반영하고, 틀린 중첩 항목만 버린다.
                 next_issue_no += 1
-                title = sanitize(raw_title, TITLE_CHARS)
-                judgment = sanitize(raw_judgment, JUDGMENT_CHARS)
                 work = _WorkIssue(
                     no=ino,
                     title=title,
@@ -529,6 +759,10 @@ def simulate(
                     items={},
                 )
                 issues[ino] = work
+                if dedup_from is not None and idx < dedup_from:
+                    first_issue_nos.add(ino)
+                if raw_status in ("resolved", "cancelled"):
+                    closed_in_this_list.add(ino)
                 if issue_ref is not None:
                     temp_issues[issue_ref] = ino
                     temp_refs_list.append((issue_ref, f"I{ino}"))
@@ -540,9 +774,15 @@ def simulate(
                     if rep is not None:
                         rep_issue = issues[rep[0]]
                         rep_issue.items[rep[1]] = replace(rep_issue.items[rep[1]], state="superseded")
+                for lref, lval in local_temp_items.items():
+                    if lref not in temp_items:
+                        temp_items[lref] = lval
+                        temp_refs_list.append((lref, f"I{lval[0]}-{lval[1]}"))
                 for other in resolved_links:
                     if other != ino:
                         links.add((min(ino, other), max(ino, other)))
+                errors.extend(nested_errors)
+                failed_refs.update(local_failed_refs)
                 corrections.extend(local_corrections)
                 applied += 1
 
@@ -556,10 +796,6 @@ def simulate(
                 if work.status == raw_status:
                     ignored += 1
                     continue
-                if raw_status in ("resolved", "cancelled"):
-                    open_refs = _open_item_refs(ino, (work.items[k] for k in sorted(work.items)))
-                    if open_refs:
-                        raise _OpError(f"열린 항목이 남아 있어 이슈를 닫을 수 없다: {', '.join(open_refs)}")
                 if not isinstance(raw_judgment, str) or not sanitize(raw_judgment, JUDGMENT_CHARS):
                     raise _OpError("판단 내용이 비어 있다")
                 ev, at = _check_evidence(
@@ -572,6 +808,9 @@ def simulate(
                 work.history.append(History(raw_status, judgment, ev, at))
                 if raw_status in ACTIVE_ISSUE_STATUSES:
                     failed_reopen.pop(ino, None)
+                    closed_in_this_list.discard(ino)
+                else:
+                    closed_in_this_list.add(ino)
                 corrections.extend(local_corrections)
                 applied += 1
 
@@ -580,9 +819,11 @@ def simulate(
                 work = issues[ino]
                 if work.status not in ACTIVE_ISSUE_STATUSES:
                     if ino in failed_reopen:
+                        c_idx, c_item = failed_reopen[ino]
                         raise _OpError(
                             "앞 변경 실패: 이슈를 다시 열지 못해 판단을 고칠 수 없다",
-                            cause_index=failed_reopen[ino],
+                            cause_index=c_idx,
+                            cause_item_index=c_item,
                         )
                     raise _OpError("닫힌 이슈의 판단은 바꿀 수 없다")
                 raw_judgment = change.get("judgment")
@@ -599,14 +840,44 @@ def simulate(
             elif op == "add_item":
                 ino = _resolve_issue(change.get("issue"), issues, temp_issues, failed_refs)
                 work = issues[ino]
+                used_local = set()
                 if work.status not in ACTIVE_ISSUE_STATUSES:
+                    if in_retry:
+                        try:
+                            iref_dup = _check_temp_ref(
+                                change.get("ref"), temp_issues, temp_items, failed_refs, used_local
+                            )
+                            item_dup, _ = _parse_item_spec(
+                                change,
+                                max(work.items, default=0) + 1,
+                                members,
+                                allowed_set,
+                                issues,
+                                temp_items,
+                                failed_refs,
+                                {},
+                                change_idx=idx,
+                                corrections=[],
+                            )
+                            existing_dup = _find_duplicate_item(work.items.values(), item_dup)
+                        except _OpError:
+                            existing_dup = None
+                            iref_dup = None
+                        if existing_dup is not None:
+                            ignored += 1
+                            duplicate_ignored += 1
+                            if iref_dup is not None:
+                                temp_items[iref_dup] = (ino, existing_dup.no)
+                                temp_refs_list.append((iref_dup, f"I{ino}-{existing_dup.no}"))
+                            continue
                     if ino in failed_reopen:
+                        c_idx, c_item = failed_reopen[ino]
                         raise _OpError(
                             "앞 변경 실패: 이슈를 다시 열지 못해 항목을 추가할 수 없다",
-                            cause_index=failed_reopen[ino],
+                            cause_index=c_idx,
+                            cause_item_index=c_item,
                         )
                     raise _OpError("닫힌 이슈에는 항목을 추가할 수 없다(먼저 다시 열어야 함)")
-                used_local = set()
                 iref = _check_temp_ref(change.get("ref"), temp_issues, temp_items, failed_refs, used_local)
                 item_no = max(work.items, default=0) + 1
                 item, rep = _parse_item_spec(
@@ -621,6 +892,15 @@ def simulate(
                     change_idx=idx,
                     corrections=local_corrections,
                 )
+                if in_retry:
+                    existing_item = _find_duplicate_item(work.items.values(), item)
+                    if existing_item is not None:
+                        ignored += 1
+                        duplicate_ignored += 1
+                        if iref is not None:
+                            temp_items[iref] = (ino, existing_item.no)
+                            temp_refs_list.append((iref, f"I{ino}-{existing_item.no}"))
+                        continue
                 work.items[item_no] = item
                 if iref is not None:
                     temp_items[iref] = (ino, item_no)
@@ -634,17 +914,39 @@ def simulate(
             elif op == "set_item_status":
                 ino, item_no = _resolve_item(change.get("item"), issues, temp_items, failed_refs)
                 work = issues[ino]
+                item = work.items[item_no]
+                raw_status = change.get("status")
                 if work.status not in ACTIVE_ISSUE_STATUSES:
                     if ino in failed_reopen:
+                        c_idx, c_item = failed_reopen[ino]
                         raise _OpError(
                             "앞 변경 실패: 이슈를 다시 열지 못해 항목 상태를 바꿀 수 없다",
-                            cause_index=failed_reopen[ino],
+                            cause_index=c_idx,
+                            cause_item_index=c_item,
                         )
-                    raise _OpError("닫힌 이슈의 항목 상태는 바꿀 수 없다")
-                item = work.items[item_no]
+                    if ino not in closed_in_this_list:
+                        raise _OpError("닫힌 이슈의 항목 상태는 바꿀 수 없다")
+                    if item.kind not in ("action", "open_point"):
+                        raise _OpError("상태를 바꿀 수 없는 항목 종류")
+                    if isinstance(raw_status, str) and raw_status == item.state:
+                        ignored += 1
+                        continue
+                    if item.state != "open":
+                        raise _OpError("열린 상태가 아닌 항목은 다시 바꾸거나 열 수 없다")
+                    allowed_close = (
+                        ("done", "cancelled") if item.kind == "action" else ("resolved", "cancelled")
+                    )
+                    if not isinstance(raw_status, str) or raw_status not in allowed_close:
+                        raise _OpError("닫힌 이슈의 항목 상태는 바꿀 수 없다")
+                    ev, _ = _check_evidence(
+                        change, members, allowed_set, change_idx=idx, corrections=local_corrections
+                    )
+                    work.items[item_no] = replace(item, state=raw_status, state_evidence=ev)
+                    corrections.extend(local_corrections)
+                    applied += 1
+                    continue
                 if item.kind not in ("action", "open_point"):
                     raise _OpError("상태를 바꿀 수 없는 항목 종류")
-                raw_status = change.get("status")
                 if isinstance(raw_status, str) and raw_status == item.state:
                     ignored += 1
                     continue
@@ -674,9 +976,18 @@ def simulate(
             err_mail = exc.mail if exc.mail is not None else change.get("mail")
             err_quote = exc.quote if exc.quote is not None else change.get("quote")
             errors.append(
-                ChangeError(idx, exc.reason, cause_index=exc.cause_index, mail=err_mail, quote=err_quote)
+                ChangeError(
+                    idx,
+                    exc.reason,
+                    cause_index=exc.cause_index,
+                    cause_item_index=exc.cause_item_index,
+                    mail=err_mail,
+                    quote=err_quote,
+                )
             )
-            root_cause = exc.cause_index if exc.cause_index is not None else idx
+            root_cause = (
+                (exc.cause_index, exc.cause_item_index) if exc.cause_index is not None else (idx, None)
+            )
             for ref_name in _collect_refs(change):
                 failed_refs.setdefault(ref_name, root_cause)
             if op == "set_issue_status" and change.get("status") in ACTIVE_ISSUE_STATUSES:
@@ -706,6 +1017,8 @@ def simulate(
         corrections=tuple(corrections),
         temp_refs=tuple(temp_refs_list),
         ignored=ignored,
+        duplicate_ignored=duplicate_ignored,
+        closed_issues=tuple(sorted(closed_in_this_list)),
     )
 
 
