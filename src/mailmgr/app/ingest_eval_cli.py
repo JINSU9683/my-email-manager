@@ -28,6 +28,7 @@ LABELS = {
     "image": "본문 이미지",
     "table": "표",
     "thread_merge_cases": "스레드 병합 사례",
+    "complex_threads": "복잡한 스레드 사례",
     "parser_cases": "파서 사례",
 }
 _EXTRA_LABELS = {
@@ -103,7 +104,7 @@ def _print_report(report: dict[str, Any]) -> None:
 
 
 def _print_compare(result: dict[str, Any]) -> None:
-    print("비교(새 − 기준):")
+    print("비교(새 - 기준):")
     for name, r in result.items():
         if r["base"] == r["new"] and not r["fixed"] and not r["broken"] and not r["only_one_side"]:
             continue

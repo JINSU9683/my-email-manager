@@ -3,21 +3,23 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
+from mailmgr.features.ingestion.domain.gold_eval import AppMail, body_without_signature, message_key, visible
+from mailmgr.features.ingestion.gold_read import read_app_mails
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
-from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
 from ..markdown_tables import tables
 from .conftest import GROUND_TRUTH
-from .ground_truth import check_ground_truth
+from .sample_gold import GOLD_RELEASE, assert_matches_baseline, copy_release, ingest_pst
 
 # 모든 시험이 공통 준비에서 합성 PST 전체를 적재한다.
 pytestmark = pytest.mark.slow
@@ -27,21 +29,11 @@ def _q(store: Store, sql: str) -> int:
     return int(store.writer.execute(sql).fetchone()[0])
 
 
-def _ingest(store: Store, pst: Path) -> None:
-    with store.batch() as conn:
-        source_id = register_pst(conn, pst)
-    cap = PstCaptureJob(store.blobs)
-    runner = JobRunner(store, {PST_CAPTURE: cap, NORMALIZE: NormalizeJob(store.blobs)})
-    assert runner.run(runner.submit(PST_CAPTURE, {"source_id": source_id})) == JobState.DONE
-    cap.close()
-    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
-
-
 @pytest.fixture(scope="module")
 def loaded(sample_pst: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Store]:
     store = Store(tmp_path_factory.mktemp("norm") / "data")
     store.migrate([*CORE_MIGRATIONS, *INGESTION_MIGRATIONS])
-    _ingest(store, sample_pst)
+    ingest_pst(store, sample_pst)
     yield store
     store.close()
 
@@ -138,25 +130,38 @@ def test_okf_documents_are_deterministic_and_links_resolve(loaded: Store, tmp_pa
     assert doc.read_text(encoding="utf-8").startswith("---\ntype: Mail\n")
 
 
-def test_matches_ground_truth(loaded: Store) -> None:
-    """샘플 배포본의 ground truth(메일별 부모·인용·첨부·새 본문)와 맞춘다."""
-    check_ground_truth(loaded)
+def _ingest_gold(store: Store, release: Path, work: Path) -> tuple[dict[str, Any], list[AppMail]]:
+    gold, psts = copy_release(release, work)
+    store.migrate(ATTACHMENTS_MIGRATIONS)
+    for pst in psts:
+        ingest_pst(store, pst)
+    assert _q(store, "SELECT COUNT(*) FROM job_failure") == 0
+    return gold, read_app_mails(store.writer)
 
 
-def test_release_matches_ground_truth(store: Store, tmp_path: Path) -> None:
-    """MAILMGR_GT_RELEASE로 고른 배포본의 PST 사본을 같은 판의 정답과 비교한다."""
+def test_matches_ingest_gold(store: Store, tmp_path: Path) -> None:
+    gold, mails = _ingest_gold(store, GOLD_RELEASE, tmp_path)
+    assert_matches_baseline(gold, mails)
+    # Ingest eval은 정답 인용마다 링크를 잰다. 여분 인용과 끼워 넣은 답도 확인한다.
+    by_key = {message_key(mail.message_id): mail for mail in mails if not mail.is_restored}
+    inline_count = 0
+    for original in gold["originals"]:
+        if not original["in_pst"]:
+            continue
+        mail = by_key[message_key(original["message_id"])]
+        assert len(mail.quotes) == len(original["quote_blocks"]), original["oid"]
+        for reply in original["body"].get("inline_replies", []):
+            assert visible(reply) in body_without_signature(mail), original["oid"]
+            inline_count += 1
+    assert inline_count == 6
+
+
+def test_release_matches_ingest_gold(store: Store, tmp_path: Path) -> None:
+    """MAILMGR_GT_RELEASE로 고른 배포본의 PST 사본을 가져와 기준선과 비교한다."""
     release = os.environ.get("MAILMGR_GT_RELEASE")
     if not release:
         pytest.skip("MAILMGR_GT_RELEASE 설정 시 실행")
-    sample = Path(release)
-    psts = [path for path in sample.glob("*.pst") if path.is_file()]
-    answers = [path for path in sample.glob("ground_truth_*.json") if path.is_file()]
-    assert len(psts) == 1, "배포본에 PST 파일이 하나 있어야 한다"
-    assert len(answers) == 1, "배포본에 정답 파일이 하나 있어야 한다"
-    pst_copy = tmp_path / "copy.pst"
-    shutil.copyfile(psts[0], pst_copy)
-    _ingest(store, pst_copy)
-    check_ground_truth(store, answers[0])
+    assert_matches_baseline(*_ingest_gold(store, Path(release), tmp_path))
 
 
 def _sample_bodies(store: Store) -> tuple[list[dict[str, object]], dict[str, str], dict[str, str]]:

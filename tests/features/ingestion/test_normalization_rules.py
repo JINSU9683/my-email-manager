@@ -75,9 +75,9 @@ def test_signature_is_a_trailing_block(body: str, signature: str) -> None:
 
 
 def test_ground_truth_normalization_preserves_letters_and_measurement_symbols() -> None:
-    from .ground_truth import plain
+    from mailmgr.features.ingestion.domain.gold_eval import visible
 
-    assert plain("| SiC MOSFET | ± 1.4% |") == "SiC MOSFET ± 1.4%"
+    assert visible("| SiC MOSFET | ± 1.4% |") == "SiC MOSFET ± 1.4%"
 
 
 def test_link_address_is_kept_as_plain_text() -> None:

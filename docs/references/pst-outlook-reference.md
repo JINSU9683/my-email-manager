@@ -171,7 +171,7 @@ last_verified: 2026-12-02
 | 파일 | 담는 것 | 쓰는 곳 |
 |---|---|---|
 | `…_base.pst`, `…_recent.pst` | 메일 원본 | 기본 PST를 먼저 초기 적재하고, 최근 2주 PST를 같은 데이터 폴더에 **새 원천으로 추가 적재**한다. 질문 평가는 두 PST를 모두 적재한 뒤 한다. Outlook에서 열 때는 사본을 쓴다 |
-| `ground_truth_2026-11-25_v1.2.0.json` | 메일별 정답(`messages`: 새 본문·서명·인용·표·이미지·첨부·`received_as`·`unread`·`noise` 등), `threads`(진행 상태 `status`와 기본 PST 시점 `status_base`), `documents`(첨부 글), `people`, `qa`, `mailbox`, `release`, `stats` | 적재 결과 대조(`tests/features/ingestion/ground_truth.py` 형식의 정답 대조), 문항 근거 메일 번호를 Message-ID로 옮길 때 |
+| `ground_truth_2026-11-25_v1.2.0.json` | 메일별 정답(`messages`: 새 본문·서명·인용·표·이미지·첨부·`received_as`·`unread`·`noise` 등), `threads`(진행 상태 `status`와 기본 PST 시점 `status_base`), `documents`(첨부 글), `people`, `qa`, `mailbox`, `release`, `stats` | 배포본의 메일별 정보 확인, 문항 근거 메일 번호를 Message-ID로 옮길 때 |
 | `messages.jsonl` | `ground_truth`의 `messages`를 한 줄에 한 통씩 | 메일 하나씩 훑는 스크립트 |
 | `emails/*.eml`, `rtf/*.rtf`, `attachments/` | 메일별 EML·저장된 RTF 본문·첨부 원본 | 원문 확인. 적재 입력은 PST다 |
 | `ingest_gold_v2.json` | 두 PST를 모두 적재한 뒤의 적재 정답: `originals` 1,215개(사본 `copies[]`의 폴더·`received_as`·`pst`(`base`/`recent`)·`read`, `message_class`, 새 본문·인용 블록·첨부·이미지·표), `threads` 580(`derived_from`·`subject_changed`), 같은 메일 `duplicates` 3, 다시 보낸 메일 `resends` 5 | 초기 적재 벤치마크(`mailmgr ingest eval`, 미구현). 형식은 명세의 [적재 정답](../exec-plans/2026-11-24-sample-v1-2.md#적재-정답-ingest_gold_v2json-초기-적재-벤치마크) |
