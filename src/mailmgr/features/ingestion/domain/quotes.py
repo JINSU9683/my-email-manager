@@ -992,3 +992,30 @@ def similarity(a: str, b: str) -> float:
     if not sa or not sb:
         return 0.0
     return len(sa & sb) / len(sa | sb)
+
+
+def header_writers(sender: str | None, segments: list[Segment]) -> list[str | None]:
+    """조각마다 그 인용 머리를 쓴 사람의 주소(소문자). 새 본문 조각은 None.
+
+    첫 인용 머리는 메일의 보낸 사람이, 그 뒤 인용 머리는 바로 바깥 인용 머리의 보낸 사람이 쓴 것으로 본다
+    (인용한 사람의 시간대 후보, 2026-12-06 사용자 결정). 바깥 머리에 주소가 없으면 모른다(None).
+    """
+    writer = sender.casefold() if sender else None
+    out: list[str | None] = []
+    for seg in segments:
+        if seg.kind != "quote":
+            out.append(None)
+            continue
+        out.append(writer)
+        address = seg.header.sender_address if seg.header is not None else None
+        writer = address.casefold() if address else None
+    return out
+
+
+def written_offsets(sender: str | None, segments: list[Segment]) -> dict[str, set[int]]:
+    """사람(주소)마다 그 사람이 쓴 인용 머리에 적힌 시간대(UTC에서 동쪽으로 분)."""
+    out: dict[str, set[int]] = {}
+    for seg, writer in zip(segments, header_writers(sender, segments), strict=True):
+        if writer and seg.header is not None and seg.header.sent_offset is not None:
+            out.setdefault(writer, set()).add(seg.header.sent_offset)
+    return out

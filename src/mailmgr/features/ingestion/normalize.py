@@ -43,14 +43,17 @@ from mailmgr.features.ingestion.domain.quotes import (
     Person,
     QuoteHeader,
     Segment,
+    header_writers,
     interleaved_lines,
     is_forward_subject,
     missing_fields,
     normalize_subject,
+    parse_header,
     restored_subject,
     same_sender,
     similarity,
     strip_reply_prefix,
+    written_offsets,
 )
 from mailmgr.features.ingestion.domain.signature_boundary import split_signed_tails
 from mailmgr.features.ingestion.domain.signatures import signature_of
@@ -101,11 +104,13 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 #     머리 블록 앞 전달 안내 줄(전달된 메일:)을 경계로 뗌(일반화 8단계)
 # 25: 두 갈래(23·24와 master 23)를 합침. 어느 쪽 데이터든 한 번 다시 정규화한다
 # 26: 서명 경계의 머리 없는 인용에 원본에 머리 없음 표시(body_block.header_absent)
-# 27: 시간대 없는 인용 머리에 인용한 사람의 알려진 시간대(전송 헤더 Date) 후보(quoter_tz)
+# 27: 시간대 없는 인용 머리에 인용한 사람의 알려진 시간대(전송 헤더 Date, 그 사람이 쓴 머리) 후보(quoter_tz)
+# 28: 인용한 사람의 시간대 근거에 그 사람이 쓴 시간대 있는 머리, 복원 메일 시각도 전송 헤더 Date 시간대로
+# 29: 늦게 들어온 시간대 근거(처음 정규화한 메일의 전송 헤더)로 그 사람이 쓴 머리를 담은 메일을 다시 정규화
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 27
+NORMALIZER_VERSION = 29
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -216,7 +221,9 @@ class Normalizer:
         self.blobs = blobs
         self.local_tz = local_tz
         self._new_text_cache: dict[int, str] = {}
-        self._offset_cache: dict[str, int | None] = {}  # 주소별 전송 헤더 시간대(인용한 사람의 시간대 후보)
+        # 주소별 시간대 근거(인용한 사람의 시간대 후보)
+        self._offset_cache: dict[str, frozenset[int]] = {}
+        self._transport_cache: dict[str, frozenset[int]] = {}
         self.lookup = lookup
         self.signature_anchors = signature_anchors
         self.timing = NormalizeTiming()
@@ -236,6 +243,7 @@ class Normalizer:
         segments = self._segments(mail_id, body, images)
         parsed = perf_counter()
 
+        first = not self.conn.execute("SELECT 1 FROM mail_body WHERE mail_id = ?", (mail_id,)).fetchone()
         previous_restored = [
             int(row[0])
             for row in self.conn.execute(
@@ -285,6 +293,8 @@ class Normalizer:
         )
         self._place_restored(mail_id, blocks)
         self._adopt_restored(mail)
+        if first:
+            self._late_tz_evidence(mail, bag.text(PR_TRANSPORT_HEADERS))
         for rid in previous_restored:
             if not self.conn.execute(
                 "SELECT 1 FROM body_block WHERE quoted_mail_id=? LIMIT 1", (rid,)
@@ -398,18 +408,19 @@ class Normalizer:
     # --- 인용 --------------------------------------------------------------------------------
     def _resolve_quotes(self, mail: sqlite3.Row, segments: list[Segment]) -> list[Block]:
         blocks: list[Block] = []
-        # 인용 머리를 쓴 사람: 첫 인용은 메일의 보낸 사람, 그 뒤는 바로 바깥 인용 머리의 보낸 사람(주소)
-        quoter: str | None = mail["sender_address"]
-        for seg in segments:
+        # 인용 머리를 쓴 사람과, 이 메일 안에서 그 사람이 쓴 머리에 적힌 시간대(인용한 사람의 시간대 후보)
+        writers = header_writers(mail["sender_address"], segments)
+        in_mail = written_offsets(mail["sender_address"], segments)
+        for seg, writer in zip(segments, writers, strict=True):
             if seg.kind == "new":
                 blocks.append(Block("new", seg.text))
                 continue
-            original = self._find_original(mail, seg, quoter)
-            quoter = seg.header.sender_address if seg.header is not None else None
+            original = self._find_original(mail, seg, writer, frozenset(in_mail.get(writer or "", ())))
             if original is None:
                 # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
                 restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
-                restored = self._restored_mail(seg, mail["subject"]) if restorable else None
+                offset = self._restore_offset(seg.header, writer, frozenset(in_mail.get(writer or "", ())))
+                restored = self._restored_mail(seg, mail["subject"], offset) if restorable else None
                 blocks.append(Block("quote", seg.text, restored, seg.header, seg.header_absent))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
@@ -489,13 +500,19 @@ class Normalizer:
         self.timing.header_seconds += perf_counter() - begun
         return [r for r in rows if not want or normalize_subject(r["subject"]) == want]
 
-    def _find_original(self, mail: sqlite3.Row, seg: Segment, quoter: str | None = None) -> int | None:
+    def _find_original(
+        self,
+        mail: sqlite3.Row,
+        seg: Segment,
+        quoter: str | None = None,
+        in_mail: frozenset[int] = frozenset(),
+    ) -> int | None:
         h = seg.header
         if h is not None and h.sent_local is not None:
             if found := self._original_by_header(mail, h, h.sent_local, seg.text):
                 return found
             # 못 찾았을 때만 인용한 사람의 시간대 근거를 읽는다(원본 묶음 읽기가 드물게)
-            hq = self._with_quoter_tz(h, h.sent_local, quoter)
+            hq = self._with_quoter_tz(h, h.sent_local, quoter, in_mail)
             if hq is not h and (found := self._original_by_header(mail, hq, h.sent_local, seg.text)):
                 return found
         # 머리 블록으로 못 찾으면 같은 대화 키의 메일과 본문 유사도로 찾는다
@@ -550,18 +567,18 @@ class Normalizer:
         self._new_text_cache[mail_id] = text
         return text
 
-    def _restored_mail(self, seg: Segment, parent_subject: str | None = None) -> int:
+    def _restored_mail(
+        self, seg: Segment, parent_subject: str | None = None, quoter_offset: int | None = None
+    ) -> int:
+        """인용에서 메일을 복원한다. `quoter_offset`은 머리를 쓴 사람의 시간대(수집 설계 "복원 시각")다."""
         h = seg.header or QuoteHeader(raw="")
-        sent = self._to_utc(h.sent_local, h.sent_offset) if h.sent_local else None
-        key_src = "\x1f".join(
-            [
-                (h.sender_address or h.sender_name or ""),
-                sent or "",
-                normalize_subject(h.subject),
-                seg.text.strip(),
-            ]
-        )
-        key = hashlib.sha256(key_src.encode()).hexdigest()
+        offset = quoter_offset if quoter_offset is not None else h.sent_offset
+        sent = self._to_utc(h.sent_local, offset) if h.sent_local else None
+        key = self._restored_key(h, sent, seg.text)
+        # 스레드 합치기 별칭은 바뀌기 전 키(PC 시간대로 읽은 시각)로 저장돼 있을 수 있다
+        aliases = [key]
+        if quoter_offset is not None and h.sent_local is not None:
+            aliases.append(self._restored_key(h, self._to_utc(h.sent_local, h.sent_offset), seg.text))
         row = self.conn.execute("SELECT id FROM mail WHERE restored_key = ?", (key,)).fetchone()
         if row is None:
             # 제목 보정 전의 키도 유지한다. 같은 머리글·본문이면 뒤에 같은 인용을 읽어도 복제하지 않는다.
@@ -583,8 +600,9 @@ class Normalizer:
             return int(row["id"])
         alias = self.conn.execute(
             "SELECT m.id FROM merged_restoration r JOIN mail m ON m.id=r.replacement_id"
-            " JOIN thread_merge d ON d.id=r.merge_id WHERE d.state='approved' AND r.restored_key=?",
-            (key,),
+            " JOIN thread_merge d ON d.id=r.merge_id WHERE d.state='approved' AND r.restored_key IN (?, ?)"
+            " ORDER BY r.restored_key = ? DESC LIMIT 1",
+            (aliases[0], aliases[-1], key),
         ).fetchone()
         if alias is not None:
             return int(alias[0])
@@ -618,6 +636,16 @@ class Normalizer:
         refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
         return mail_id
+
+    @staticmethod
+    def _restored_key(h: QuoteHeader, sent: str | None, text: str) -> str:
+        parts = [
+            (h.sender_address or h.sender_name or ""),
+            sent or "",
+            normalize_subject(h.subject),
+            text.strip(),
+        ]
+        return hashlib.sha256(chr(0x1F).join(parts).encode()).hexdigest()
 
     def _restored_recipients(self, mail_id: int, header: QuoteHeader) -> bool:
         if self.conn.execute("SELECT 1 FROM recipient WHERE mail_id=? LIMIT 1", (mail_id,)).fetchone():
@@ -976,23 +1004,37 @@ class Normalizer:
         row: sqlite3.Row | None = self.conn.execute("SELECT * FROM mail WHERE id = ?", (mail_id,)).fetchone()
         return row
 
-    def _with_quoter_tz(self, h: QuoteHeader, local: datetime, quoter: str | None) -> QuoteHeader:
+    def _with_quoter_tz(
+        self, h: QuoteHeader, local: datetime, quoter: str | None, in_mail: frozenset[int] = frozenset()
+    ) -> QuoteHeader:
         """시간대 없는 머리에, 머리를 쓴 사람의 알려진 시간대가 PC 시간대와 다르면 그 시간대로 읽은 후보를
-        더한다. 2026-12-06 사용자 결정(수집 설계 "인용한 사람의 시간대 후보"). 근거 없이 다른 시간대를
-        시도하지 않는다.
+        더한다. 2026-12-06 사용자 결정(수집 설계 "인용한 사람의 시간대 후보"). 근거(그 사람의 전송 헤더
+        Date, 그 사람이 쓴 시간대 있는 인용 머리)가 하나로 모일 때만 쓰고, 근거 없이 다른 시간대를 시도하지
+        않는다. `in_mail`은 이 메일 안에서 그 사람이 쓴 머리의 시간대다.
         """
         if h.sent_offset is not None or not quoter:
             return h
-        offset = self._known_offset(quoter)
-        if offset is None or offset == self._pc_offset(local):
+        offsets = self._known_offsets(quoter) | in_mail
+        if len(offsets) != 1:
+            return h
+        offset = next(iter(offsets))
+        if offset == self._pc_offset(local):
             return h
         return replace(h, sent_alternatives=(*h.sent_alternatives, Alternative(local, "quoter_tz", offset)))
 
-    def _known_offset(self, address: str) -> int | None:
-        """이 주소가 보낸 메일함 메일(최근 5통)의 전송 헤더 Date 시간대. 하나로 모일 때만 쓴다."""
+    def _known_offsets(self, address: str) -> frozenset[int]:
+        """이 주소의 시간대 근거: 보낸 메일함 메일(최근 5통)의 전송 헤더 Date 시간대와,
+        저장된 인용 조각 가운데 이 사람이 쓴 머리에 적힌 시간대.
+        """
         key = address.casefold()
-        if key in self._offset_cache:
-            return self._offset_cache[key]
+        if key not in self._offset_cache:
+            self._offset_cache[key] = self._transport_offsets(key) | self._written_offsets(key)
+        return self._offset_cache[key]
+
+    def _transport_offsets(self, key: str) -> frozenset[int]:
+        """이 주소가 보낸 메일함 메일(최근 5통)의 전송 헤더 Date 시간대."""
+        if key in self._transport_cache:
+            return self._transport_cache[key]
         seen: set[int] = set()
         rows = self.conn.execute(
             "SELECT * FROM mail WHERE is_restored = 0 AND lower(sender_address) = ?"
@@ -1007,9 +1049,87 @@ class Normalizer:
                 continue
             if (offset := transport_offset(headers)) is not None:
                 seen.add(offset)
-        found = seen.pop() if len(seen) == 1 else None
-        self._offset_cache[key] = found
+        found = frozenset(seen)
+        self._transport_cache[key] = found
         return found
+
+    def _late_tz_evidence(self, mail: sqlite3.Row, headers: str | None) -> None:
+        """처음 정규화한 메일이 보낸 사람의 시간대 근거를 새로 가져오면, 그 사람이 쓴 시간대 없는 머리로
+        원본을 못 찾았거나 복원한 이미 정규화된 메일을 다시 정규화 대상으로 표시한다.
+
+        수집 설계 "늦게 들어온 시간대 근거"(2026-12-06).
+        """
+        address, offset = mail["sender_address"], transport_offset(headers)
+        if not address or offset is None or not mail["sent_at"]:
+            return
+        key = address.casefold()
+        self._transport_cache.pop(key, None)
+        self._offset_cache.pop(key, None)
+        sent = datetime.fromisoformat(mail["sent_at"].replace("Z", "+00:00"))
+        local = sent.astimezone(self.local_tz) if self.local_tz else sent.astimezone()
+        if offset == self._pc_offset(local.replace(tzinfo=None)) or self._known_offsets(address) != {offset}:
+            return
+        stale = {
+            mid
+            for mid, writer, header, linked in self._quotes_written_by(key)
+            if writer == key
+            and mid != mail["id"]
+            and header.sent_offset is None
+            and header.sent_local is not None
+            and not linked
+        }
+        # 판 0: 같은 정규화 작업의 다시 정규화 경로(STALE)가 이어서 다시 만든다
+        self.conn.executemany(
+            "UPDATE mail_body SET normalizer_version = 0 WHERE mail_id = ?", [(mid,) for mid in sorted(stale)]
+        )
+
+    def _restore_offset(
+        self, h: QuoteHeader | None, quoter: str | None, in_mail: frozenset[int]
+    ) -> int | None:
+        """복원 메일 시각을 읽을 인용한 사람의 시간대. 전송 헤더 Date 근거가 하나로 모이고 다른 근거도 같으며
+        PC 시간대와 다를 때만(2026-12-06 사용자 결정, 수집 설계 "복원 시각"). 아니면 None(머리대로)."""
+        if h is None or h.sent_local is None or h.sent_offset is not None or not quoter:
+            return None
+        transport = self._transport_offsets(quoter.casefold())
+        if len(transport) != 1 or (self._known_offsets(quoter) | in_mail) != transport:
+            return None
+        offset = next(iter(transport))
+        return None if offset == self._pc_offset(h.sent_local) else offset
+
+    def _written_offsets(self, key: str) -> set[int]:
+        """저장된 인용 조각에서 이 사람이 쓴 머리에 적힌 시간대.
+
+        이 사람이 보낸 메일의 첫 인용 머리, 또는 바로 바깥 인용 머리의 보낸 사람이 이 사람인 머리다.
+        아직 정규화되지 않은 메일의 머리는 들지 않는다.
+        """
+        return {
+            header.sent_offset
+            for _, writer, header, _ in self._quotes_written_by(key)
+            if writer == key and header.sent_offset is not None
+        }
+
+    def _quotes_written_by(self, key: str) -> list[tuple[int, str | None, QuoteHeader, bool]]:
+        """이 사람이 썼을 수 있는 저장된 인용 머리: (메일, 머리를 쓴 사람, 머리, 메일함 원본에 이어짐)."""
+        rows = self.conn.execute(
+            "SELECT b.mail_id, b.quote_header AS hdr, lower(m.sender_address) AS sender,"
+            " (SELECT COALESCE(p.quote_header, '') FROM body_block p WHERE p.mail_id = b.mail_id"
+            "  AND p.kind = 'quote' AND p.seq < b.seq ORDER BY p.seq DESC LIMIT 1) AS outer_hdr,"
+            " (SELECT q.is_restored = 0 FROM mail q WHERE q.id = b.quoted_mail_id) AS linked"
+            " FROM body_block b JOIN mail m ON m.id = b.mail_id"
+            " WHERE b.kind = 'quote' AND m.is_restored = 0 AND b.quote_header IS NOT NULL"
+            " AND (lower(m.sender_address) = ? OR b.mail_id IN"
+            "  (SELECT mail_id FROM body_block WHERE kind = 'quote' AND instr(lower(quote_header), ?) > 0))",
+            (key, key),
+        ).fetchall()
+        out: list[tuple[int, str | None, QuoteHeader, bool]] = []
+        for row in rows:
+            if row["outer_hdr"] is None:
+                writer = row["sender"]
+            else:
+                outer = parse_header(row["outer_hdr"]).sender_address if row["outer_hdr"] else None
+                writer = outer.casefold() if outer else None
+            out.append((int(row["mail_id"]), writer, parse_header(row["hdr"]), bool(row["linked"])))
+        return out
 
     def _pc_offset(self, local: datetime) -> int:
         aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()

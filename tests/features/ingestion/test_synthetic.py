@@ -834,3 +834,252 @@ def test_nested_quote_uses_the_outer_quote_senders_offset(env: tuple[Store, Capt
     )
     _norm(store, orig, other, fwd)
     assert _quoted(store, fwd)[1] == (orig, 0)
+
+
+def _tz_header_html(new: str, name: str, addr: str, date: str, subject: str, body: str) -> str:
+    # 시간대가 적힌 Apple 전달 머리(GMT+1 등)
+    return (
+        f"<p>{new}</p>"
+        f'<div><br><blockquote type="cite"><p>전달된 메일:<br><b>보낸 사람:</b> {name} &lt;{addr}&gt;<br>'
+        f"<b>제목:</b> {subject}<br><b>날짜:</b> {date}<br><b>받는 사람:</b> 독자 &lt;r@example.test&gt;</p>"
+        f"<p>{body}</p></blockquote></div>"
+    )
+
+
+def _martin_reply(cap: Capturer, scan: Scan, f: int, date: str | None = None) -> int:
+    bag = mail(
+        "q1",
+        subject="RE: 시험 일정",
+        sender=MARTIN,
+        to=[PARK],
+        minutes=1020,
+        html=html_reply(
+            "Thanks, noted.",
+            [("박지훈", "park@example.test", "2026년 3월 2일 월요일 오전 2:00", f"시험 일정\n{_SCHEDULE}")],
+        ),
+    )
+    return put(cap, scan, f, _with_date(bag, date) if date else bag)
+
+
+@pytest.mark.parametrize(
+    ("ev_date", "reply_date", "linked"),
+    [
+        ("February 20, 2026 at 9:00:00 AM GMT+1", None, True),  # 다른 메일에서 Martin이 쓴 시간대 있는 머리
+        ("February 20, 2026 at 9:00:00 AM GMT+2", "Mon, 2 Mar 2026 18:00:00 +0100", False),  # 근거가 엇갈림
+    ],
+    ids=["header-written-by-quoter", "conflicting-evidence"],
+)
+def test_quoter_offset_from_headers_the_quoter_wrote(
+    env: tuple[Store, Capturer, Scan, int], ev_date: str, reply_date: str | None, linked: bool
+) -> None:
+    store, cap, scan, f = env
+    orig = _schedule_original(cap, scan, f, ci_root("qtz3"))
+    evidence = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "q-ev",
+            subject="FW: 부품 목록",
+            sender=MARTIN,
+            to=[LEE],
+            minutes=3,
+            html=_tz_header_html(
+                "FYI", "Anna Keller", "anna@example.test", ev_date, "부품 목록", "목록입니다."
+            ),
+        ),
+    )
+    reply = _martin_reply(cap, scan, f, reply_date)
+    _norm(store, orig, evidence, reply)
+    assert (_quoted(store, reply)[0] == (orig, 0)) is linked
+
+
+def test_quoter_offset_from_another_header_in_the_same_mail(env: tuple[Store, Capturer, Scan, int]) -> None:
+    # 李伟처럼 한 사슬 안에서 같은 사람이 머리 둘을 썼다: Martin이 쓴 머리 하나(맨 안쪽)에만 시간대가 있다
+    store, cap, scan, f = env
+    orig = _schedule_original(cap, scan, f, ci_root("qtz4"))
+    html = html_reply(
+        "Martin 메일 공유드립니다.",
+        [
+            (
+                "Martin Vogel",
+                "martin@example.test",
+                "2026년 3월 3일 화요일 오전 2:00",
+                "RE: 시험 일정\nThanks, noted.",
+            ),
+            ("박지훈", "park@example.test", "2026년 3월 2일 월요일 오전 2:00", f"시험 일정\n{_SCHEDULE}"),
+            (
+                "Martin Vogel",
+                "martin@example.test",
+                "2026년 2월 27일 금요일 오후 6:00",
+                "일정 문의\n일정 알려 주세요.",
+            ),
+        ],
+    )
+    html = html.replace(
+        "</div></body></html>",
+        _tz_header_html(
+            "", "김도윤", "kim@example.test", "February 26, 2026 at 9:00:00 AM GMT+1", "문의", "확인 부탁"
+        )
+        + "</div></body></html>",
+    )
+    fwd = put(
+        cap, scan, f, mail("q5", subject="FW: RE: 시험 일정", sender=LEE, to=[KIM], minutes=2000, html=html)
+    )
+    _norm(store, orig, fwd)
+    assert _quoted(store, fwd)[1] == (orig, 0)
+
+
+# ── 복원 시각에도 인용한 사람의 시간대(2026-12-06 사용자 결정, 판 28) ─────────────────────
+def _restored_times(store: Store, mail_id: int) -> list[str]:
+    rows = store.writer.execute(
+        "SELECT m.sent_at FROM body_block b JOIN mail m ON m.id = b.quoted_mail_id"
+        " WHERE b.mail_id = ? AND b.kind = 'quote' AND m.is_restored = 1 ORDER BY b.seq",
+        (mail_id,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+@pytest.mark.parametrize(
+    ("transport", "header_evidence", "sent"),
+    [
+        ("Mon, 2 Mar 2026 18:00:00 +0100", False, "2026-03-02T01:00:00Z"),  # 근거: 전송 헤더 +01:00
+        (None, False, "2026-03-01T17:00:00Z"),  # 근거 없음: PC 시간대(KST)
+        (None, True, "2026-03-01T17:00:00Z"),  # 인용 머리 근거만으로는 복원 시각을 바꾸지 않는다
+    ],
+    ids=["transport-offset", "no-evidence", "header-evidence-only"],
+)
+def test_restored_mail_time_uses_quoter_transport_offset(
+    env: tuple[Store, Capturer, Scan, int], transport: str | None, header_evidence: bool, sent: str
+) -> None:
+    store, cap, scan, f = env
+    ids = []
+    if header_evidence:
+        ids.append(
+            put(
+                cap,
+                scan,
+                f,
+                mail(
+                    "r-ev",
+                    subject="FW: 부품 목록",
+                    sender=MARTIN,
+                    to=[LEE],
+                    minutes=3,
+                    html=_tz_header_html(
+                        "FYI",
+                        "Anna Keller",
+                        "anna@example.test",
+                        "February 20, 2026 at 9:00:00 AM GMT+1",
+                        "부품",
+                        "목록",
+                    ),
+                ),
+            )
+        )
+    reply = _martin_reply(cap, scan, f, transport)  # 원본(박지훈의 메일)은 메일함에 없다
+    _norm(store, *ids, reply)
+    assert _restored_times(store, reply) == [sent]
+
+
+def test_same_send_quoted_in_two_time_zones_is_restored_once(env: tuple[Store, Capturer, Scan, int]) -> None:
+    # 같은 발송을 Martin(+01:00, 근거 있음)과 이수연(PC 시간대)이 각자 시간대로 인용했다 → 복원 메일 하나
+    store, cap, scan, f = env
+    martin = _martin_reply(cap, scan, f, "Mon, 2 Mar 2026 18:00:00 +0100")
+    lee = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "r-lee",
+            subject="RE: 시험 일정",
+            sender=LEE,
+            to=[PARK],
+            minutes=1100,
+            html=html_reply(
+                "확인했습니다.",
+                [
+                    (
+                        "박지훈",
+                        "park@example.test",
+                        "2026년 3월 2일 월요일 오전 10:00",
+                        f"시험 일정\n{_SCHEDULE}",
+                    )
+                ],
+            ),
+        ),
+    )
+    _norm(store, martin, lee)
+    restored = {
+        r[0]
+        for r in store.writer.execute(
+            "SELECT quoted_mail_id FROM body_block WHERE mail_id IN (?, ?) AND kind = 'quote'", (martin, lee)
+        )
+    }
+    assert len(restored) == 1
+    assert _restored_times(store, martin) == _restored_times(store, lee) == ["2026-03-02T01:00:00Z"]
+
+
+def test_quoter_tz_restoration_still_finds_merge_alias_by_old_key(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    # 스레드 합치기로 승인된 복원 별칭은 판 28 전 키(PC 시간대 시각)로 저장돼 있다
+    import hashlib
+
+    store, cap, scan, f = env
+    keeper = put(
+        cap,
+        scan,
+        f,
+        mail("r-keep", subject="시험 일정", sender=PARK, to=[MARTIN], minutes=7, html="<p>대표</p>"),
+    )
+    _norm(store, keeper)
+    old_key = hashlib.sha256(
+        "\x1f".join(["park@example.test", "2026-03-01T17:00:00Z", "시험 일정", _SCHEDULE]).encode()
+    ).hexdigest()
+    conn = store.writer
+    conn.execute(
+        "INSERT INTO thread_merge (id, source_id, representative_id, state, basis, changed_at)"
+        " VALUES (1, 900, 901, 'approved', 'same_send', '2026-03-03T00:00:00Z')"
+    )
+    conn.execute("INSERT INTO merged_restoration VALUES (950, 1, ?, ?, '{}')", (keeper, old_key))
+    reply = _martin_reply(cap, scan, f, "Mon, 2 Mar 2026 18:00:00 +0100")
+    _norm(store, reply)
+    assert _quoted(store, reply) == [(keeper, 0)]
+
+
+@pytest.mark.parametrize("same_job", [True, False], ids=["same-job", "next-job"])
+def test_quoter_evidence_arriving_later_renormalizes_the_quoting_mail(
+    env: tuple[Store, Capturer, Scan, int], same_job: bool
+) -> None:
+    # 여러 PST로 가져올 때 인용한 사람(Martin)의 메일이 그 사람의 머리를 담은 메일보다
+    # 늦게 들어온다(v1.3.3 李伟)
+    store, cap, scan, f = env
+    job = NormalizeJob(store.blobs, local_tz=KST)
+    runner = JobRunner(store, {NORMALIZE: job})
+    reply = _martin_reply(cap, scan, f)  # 전송 헤더 없음: 이때는 Martin의 시간대 근거가 없다
+    store.writer.commit()
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    assert _restored_times(store, reply) == ["2026-03-01T17:00:00Z"]
+    put(
+        cap,
+        scan,
+        f,
+        _with_date(
+            mail(
+                "late", subject="다른 건", sender=MARTIN, to=[LEE], minutes=5000, html="<p>다른 건입니다.</p>"
+            ),
+            "Fri, 6 Mar 2026 10:00:00 +0100",
+        ),
+    )
+    store.writer.commit()
+    if not same_job:
+        runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=KST)})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+    assert _restored_times(store, reply) == ["2026-03-02T01:00:00Z"]
+    assert (
+        store.writer.execute("SELECT normalizer_version FROM mail_body WHERE mail_id=?", (reply,)).fetchone()[
+            0
+        ]
+        == NORMALIZER_VERSION
+    )
