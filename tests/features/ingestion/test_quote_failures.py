@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from mailmgr.app.quote_failures_api import make_router
 from mailmgr.core.jobs import JobRunner, JobState
+from mailmgr.features.ingestion.domain.people import Person
 from mailmgr.features.ingestion.domain.props import (
     PR_BODY,
     PR_HTML,
@@ -21,7 +22,6 @@ from mailmgr.features.ingestion.domain.props import (
     Prop,
 )
 from mailmgr.features.ingestion.domain.quotes import (
-    Person,
     Segment,
     missing_fields,
     parse_header,
@@ -555,7 +555,8 @@ def test_long_blank_line_does_not_stall_header_checks(pad: str, tail: str) -> No
 
     script = (
         "import sys, time\n"
-        "from mailmgr.features.ingestion.domain.quotes import split_text, parse_header, header_starts\n"
+        "from mailmgr.features.ingestion.domain.quote_labels import header_starts\n"
+        "from mailmgr.features.ingestion.domain.quotes import split_text, parse_header\n"
         "line = sys.argv[1] * 5000 + sys.argv[2]\n"
         "started = time.perf_counter()\n"
         "split_text('답장\\n\\n' + line + '\\n보낸 사람: a@test\\n보낸 날짜: 2026-11-01 09:00\\n\\n인용')\n"
@@ -577,17 +578,17 @@ def test_long_blank_line_does_not_stall_header_checks(pad: str, tail: str) -> No
 
 def test_lost_header_line_rules_survive_whitespace_padding() -> None:
     # 역추적을 없애도 깨진 머리 줄 판정은 그대로다: 앞뒤 공백·별표, 영문 괄호 표기.
-    from mailmgr.features.ingestion.domain.quotes import _lost_parts
+    from mailmgr.features.ingestion.domain.quote_labels import lost_parts
 
-    assert _lost_parts("   ** ??? ?? **  :  a@test") == (None, "a@test")
-    assert _lost_parts("\xa0\xa0??? ??(From)\xa0:\xa0a@test") == ("from", "a@test")
-    assert _lost_parts("?? ?? ?? : 2026-11-01 09:00") == (None, "2026-11-01 09:00")
-    assert _lost_parts("From: a@test") is None  # ASCII 이름은 깨진 줄이 아니다
-    assert _lost_parts("        ") is None
-    assert _lost_parts("??: ") is None  # 값이 없다
-    assert _lost_parts("?(From):x") == ("from", "x")  # 한 글자 이름도 괄호 표기를 이름에 넣지 않는다
-    assert _lost_parts("?" * 24 + " : x") == (None, "x")  # 이름은 24자까지
-    assert _lost_parts("?" * 25 + " : x") is None
+    assert lost_parts("   ** ??? ?? **  :  a@test") == (None, "a@test")
+    assert lost_parts("\xa0\xa0??? ??(From)\xa0:\xa0a@test") == ("from", "a@test")
+    assert lost_parts("?? ?? ?? : 2026-11-01 09:00") == (None, "2026-11-01 09:00")
+    assert lost_parts("From: a@test") is None  # ASCII 이름은 깨진 줄이 아니다
+    assert lost_parts("        ") is None
+    assert lost_parts("??: ") is None  # 값이 없다
+    assert lost_parts("?(From):x") == ("from", "x")  # 한 글자 이름도 괄호 표기를 이름에 넣지 않는다
+    assert lost_parts("?" * 24 + " : x") == (None, "x")  # 이름은 24자까지
+    assert lost_parts("?" * 25 + " : x") is None
 
 
 @pytest.mark.parametrize("value", ["없음", "(없음)", "None", "(none)"])

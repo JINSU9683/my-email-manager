@@ -6,7 +6,8 @@ from datetime import datetime
 
 import pytest
 
-from mailmgr.features.ingestion.domain.quotes import parse_header, read_label, split_text
+from mailmgr.features.ingestion.domain.quote_labels import read_label
+from mailmgr.features.ingestion.domain.quotes import parse_header, split_text
 from mailmgr.features.ingestion.html import markdown_of, split_html
 
 HEAD = [

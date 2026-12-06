@@ -15,13 +15,12 @@ from typing import Any
 from bs4 import BeautifulSoup, Comment, Tag
 
 from mailmgr.core.markdown.html import TableConverter
+from mailmgr.features.ingestion.domain.quote_labels import header_field, header_starts
 from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
     attach_wrote_lines,
     continue_header,
-    header_field,
-    header_starts,
     leading_header,
     parse_header,
     parse_wrote,

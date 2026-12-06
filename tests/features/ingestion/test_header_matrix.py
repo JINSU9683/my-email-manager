@@ -14,7 +14,8 @@ from datetime import datetime
 
 import pytest
 
-from mailmgr.features.ingestion.domain.quotes import Segment, read_label, split_text
+from mailmgr.features.ingestion.domain.quote_labels import read_label
+from mailmgr.features.ingestion.domain.quotes import Segment, split_text
 from mailmgr.features.ingestion.html import markdown_of, split_html
 
 SENDER = "가상인 <sender@example.test>"

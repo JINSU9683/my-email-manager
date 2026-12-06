@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from mailmgr.features.ingestion.domain.quotes import QuoteHeader, missing_fields, read_label
+from mailmgr.features.ingestion.domain.quote_labels import read_label
+from mailmgr.features.ingestion.domain.quotes import QuoteHeader, missing_fields
 
 Status = Literal["ok", "absent_in_source", "unreadable", "garbled", "no_header"]
 FIELDS = ("sender", "sent", "to")
