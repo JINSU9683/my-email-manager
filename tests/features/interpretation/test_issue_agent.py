@@ -12,7 +12,13 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from mailmgr.app.assembly import open_store
 from mailmgr.core.config import ConfigStore
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
-from mailmgr.features.interpretation.domain.issue_card import IssueCard
+from mailmgr.features.interpretation.domain.issue_card import (
+    Evidence,
+    History,
+    Issue,
+    IssueCard,
+    IssueItem,
+)
 from mailmgr.features.interpretation.domain.thread_card import Member
 from mailmgr.features.interpretation.issue_agent import (
     LOOKUP_LIMIT,
@@ -416,3 +422,269 @@ def test_agent_runs_outside_transaction(tmp_path: Path) -> None:
         assert len(scripted.calls) == 1
     finally:
         store.close()
+
+
+def test_retry_prompt_groups_dependents_and_shows_op_mail_quote(tmp_path: Path) -> None:
+    members = (
+        _member(1, "교육장 대관 견적을 비교 검토합니다."),
+        _member(2, "견적 비교 결과를 내일까지 정리해 주세요."),
+    )
+    first_args = {
+        "summary": "견적 검토 중이다.",
+        "mails": [
+            {"n": 1, "line": "견적 비교 시작", "role": "request"},
+            {"n": 2, "line": "정리 요청", "role": "request"},
+        ],
+        "changes": [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "견적 비교",
+                "mail": 1,
+                "quote": "본문에 전혀 없는 틀린 인용 문장입니다.",
+            },
+            {
+                "op": "add_item",
+                "issue": "new_1",
+                "kind": "action",
+                "text": "담당자가 견적 비교 결과를 정리한다.",
+                "mail": 2,
+                "quote": "견적 비교 결과를 내일까지 정리해 주세요.",
+            },
+        ],
+    }
+    second_args = {"summary": "견적 검토 중이다.", "changes": []}
+    for use_tools in (False, True):
+        if use_tools:
+            replies = [
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]
+                ),
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": second_args, "id": "s2"}]
+                ),
+            ]
+        else:
+            replies = [
+                AIMessage(json.dumps(first_args, ensure_ascii=False)),
+                AIMessage(json.dumps(second_args, ensure_ascii=False)),
+            ]
+        scripted = ScriptedChat(replies)
+        gw = _gateway(tmp_path, scripted)
+        step = StepInput(
+            thread_id=1,
+            title="교육장 대관",
+            people=("이하늘",),
+            card=IssueCard("", (), frozenset()),
+            lines=(),
+            visible=members,
+            new=members,
+            use_tools=use_tools,
+            data_budget=20_000,
+        )
+        out = run_agent(gw, step) if use_tools else run_once(gw, step)
+        assert out.returned is True
+        retry_text = str(scripted.calls[1][-1].content)
+        assert "add_issue" in retry_text
+        assert "mail=1" in retry_text
+        assert "본문에 전혀 없는 틀린 인용 문장입니다." in retry_text
+        assert "changes[0]를 고치면 함께 다시 보내야 하는 변경" in retry_text
+        assert "changes[1]" in retry_text
+        assert "add_item" in retry_text
+
+
+def test_retry_prompt_closed_issue_and_missing_ref_hints(tmp_path: Path) -> None:
+    ev1 = Evidence(1, "교육장 대관 일정을 최종 확정했습니다.")
+    item1 = IssueItem(1, "action", "담당자가 계약서를 제출한다.", ev1, state="open")
+    item2 = IssueItem(2, "decision", "교육장 대관 일정을 확정했다.", ev1)
+    closed_issue = Issue(
+        no=1,
+        title="교육장 대관",
+        status="resolved",
+        judgment="대관이 확정되었다.",
+        evidence=ev1,
+        opened_n=1,
+        history=(History("resolved", "확정", ev1, "2026-09-01T09:00:00Z"),),
+        items=(item1, item2),
+    )
+    open_issue = Issue(
+        no=2,
+        title="참석자 명단",
+        status="open",
+        judgment="명단 취합 중",
+        evidence=ev1,
+        opened_n=1,
+        history=(History("open", "취합 중", ev1, "2026-09-01T09:00:00Z"),),
+        items=(IssueItem(1, "fact", "참석자는 20명이다.", ev1),),
+    )
+    members = (
+        _member(1, "교육장 대관 일정을 최종 확정했습니다."),
+        _member(2, "추가 좌석 확보와 명단 마감을 요청합니다."),
+    )
+    first_args = {
+        "summary": "추가 요청이 들어왔다.",
+        "mails": [{"n": 2, "line": "추가 요청", "role": "request"}],
+        "changes": [
+            {
+                "op": "add_item",
+                "issue": "I1",
+                "kind": "action",
+                "text": "담당자가 추가 좌석을 확보한다.",
+                "mail": 2,
+                "quote": "추가 좌석 확보와 명단 마감을 요청합니다.",
+            },
+            {
+                "op": "set_item_status",
+                "item": "I1-99",
+                "status": "done",
+                "mail": 2,
+                "quote": "추가 좌석 확보와 명단 마감을 요청합니다.",
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "I9",
+                "status": "resolved",
+                "judgment": "없는 이슈",
+                "mail": 2,
+                "quote": "추가 좌석 확보와 명단 마감을 요청합니다.",
+            },
+        ],
+    }
+    second_args = {"summary": "추가 요청이 들어왔다.", "changes": []}
+    scripted = ScriptedChat(
+        [
+            AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]),
+            AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": second_args, "id": "s2"}]),
+        ]
+    )
+    gw = _gateway(tmp_path, scripted)
+    step = StepInput(
+        thread_id=1,
+        title="교육장 대관",
+        people=("이하늘",),
+        card=IssueCard("기존 요약", (closed_issue, open_issue), frozenset()),
+        lines=((1, "확정 안내", "decision"),),
+        visible=members,
+        new=(members[1],),
+        use_tools=True,
+        data_budget=20_000,
+    )
+    run_agent(gw, step)
+    retry_text = str(scripted.calls[1][-1].content)
+    assert "resolved" in retry_text
+    assert "같은 목록에서 먼저 open으로 다시 열거나 새 이슈로" in retry_text
+    assert "I1-1" in retry_text and "I1-2" in retry_text
+    assert "I1" in retry_text and "I2" in retry_text
+
+
+def test_retry_temp_ref_mapping_and_redefinition_in_both_paths(tmp_path: Path) -> None:
+    members = (
+        _member(1, "사무용품 발주 품목을 이번 주까지 취합해 주세요."),
+        _member(2, "교육장 대관 견적을 다음 주까지 비교해 주세요."),
+        _member(3, "사무용품 품목 취합을 방금 완료했습니다."),
+    )
+    first_args = {
+        "summary": "두 안건을 정리 중이다.",
+        "mails": [
+            {"n": 1, "line": "사무용품 취합 요청", "role": "request"},
+            {"n": 2, "line": "교육장 견적 비교 요청", "role": "request"},
+            {"n": 3, "line": "사무용품 취합 완료", "role": "report"},
+        ],
+        "changes": [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사무용품 발주",
+                "status": "open",
+                "judgment": "취합 요청",
+                "mail": 1,
+                "quote": "사무용품 발주 품목을 이번 주까지 취합해 주세요.",
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "담당자가 사무용품 품목을 취합한다.",
+                        "mail": 1,
+                        "quote": "사무용품 발주 품목을 이번 주까지 취합해 주세요.",
+                    }
+                ],
+            },
+            {
+                "op": "add_issue",
+                "ref": "new_3",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "실패할 인용",
+                "mail": 2,
+                "quote": "원문에 존재하지 않는 잘못된 인용입니다.",
+            },
+        ],
+    }
+    second_args = {
+        "summary": "사무용품 취합이 완료되었고 교육장 대관 견적을 비교 중이다.",
+        "changes": [
+            {
+                "op": "set_item_status",
+                "item": "new_2",
+                "status": "done",
+                "mail": 3,
+                "quote": "사무용품 품목 취합을 방금 완료했습니다.",
+            },
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "견적 비교 요청",
+                "mail": 2,
+                "quote": "교육장 대관 견적을 다음 주까지 비교해 주세요.",
+            },
+            {
+                "op": "add_item",
+                "issue": "new_1",
+                "kind": "action",
+                "text": "담당자가 교육장 대관 견적을 비교한다.",
+                "mail": 2,
+                "quote": "교육장 대관 견적을 다음 주까지 비교해 주세요.",
+            },
+        ],
+    }
+    for use_tools in (False, True):
+        if use_tools:
+            replies = [
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]
+                ),
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": second_args, "id": "s2"}]
+                ),
+            ]
+        else:
+            replies = [
+                AIMessage(json.dumps(first_args, ensure_ascii=False)),
+                AIMessage(json.dumps(second_args, ensure_ascii=False)),
+            ]
+        scripted = ScriptedChat(replies)
+        gw = _gateway(tmp_path, scripted)
+        step = StepInput(
+            thread_id=1,
+            title="사무용품 및 대관",
+            people=("이하늘",),
+            card=IssueCard("", (), frozenset()),
+            lines=(),
+            visible=members,
+            new=members,
+            use_tools=use_tools,
+            data_budget=20_000,
+        )
+        out = run_agent(gw, step) if use_tools else run_once(gw, step)
+        assert out.returned is True
+        assert out.simulation is not None
+        assert out.simulation.errors == ()
+        retry_text = str(scripted.calls[1][-1].content)
+        assert "new_1=I1" in retry_text and "new_2=I1-1" in retry_text
+        assert len(out.simulation.card.issues) == 2
+        assert out.simulation.card.issues[0].items[0].state == "done"
+        assert len(out.simulation.card.issues[1].items) == 1
