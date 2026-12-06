@@ -282,3 +282,102 @@ def test_cli_reports_ignored_and_missing_requests_in_stdout_and_trace(tmp_path: 
     assert row["simulation"]["ignored"] == 1
     assert row["missing_requests"] == [1]
     assert row["first_simulation"]["missing_requests"] == [1]
+
+
+def test_cli_reports_closed_open_items_and_duplicate_ignored_in_trace(tmp_path: Path, capsys: Any) -> None:
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    store = open_store(data_dir, config_dir)
+    try:
+        with store.batch() as conn:
+            conn.execute("INSERT INTO thread(id,title) VALUES (1, '합성 대관 마무리')")
+            conn.execute(
+                "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+                " VALUES (10,'합성 대관 마무리','2026-09-01T09:00:00Z','이하늘','sky@example.test',0,"
+                "'2026-09-01T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                " VALUES (10,'plain','교육장 대관을 마감하되 주차 확인은 남았습니다.',1)"
+            )
+            conn.execute("INSERT INTO thread_member VALUES (10,1,NULL,'root',0)")
+            conn.execute("INSERT INTO triage_override VALUES (10,'indexed','2026-09-01T09:00:00Z')")
+    finally:
+        store.close()
+
+    replies = [
+        AIMessage(
+            json.dumps(
+                {
+                    "summary": "대관을 마감했다.",
+                    "mails": [{"n": 1, "line": "대관 마감 공유", "role": "report"}],
+                    "changes": [
+                        {
+                            "op": "add_issue",
+                            "ref": "new_1",
+                            "title": "교육장 대관",
+                            "status": "resolved",
+                            "judgment": "대관 마감",
+                            "mail": 1,
+                            "quote": "교육장 대관을 마감하되 주차 확인은 남았습니다.",
+                            "items": [
+                                {
+                                    "kind": "open_point",
+                                    "text": "주차 확인이 남아 있다.",
+                                    "mail": 1,
+                                    "quote": "교육장 대관을 마감하되 주차 확인은 남았습니다.",
+                                }
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        ),
+        AIMessage(
+            json.dumps(
+                {
+                    "summary": "대관을 마감했다.",
+                    "changes": [
+                        {
+                            "op": "add_item",
+                            "issue": "I1",
+                            "kind": "open_point",
+                            "text": "중복 추가 시도",
+                            "mail": 1,
+                            "quote": "교육장 대관을 마감하되 주차 확인은 남았습니다.",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        ),
+    ]
+    idx = 0
+
+    def factory(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                nonlocal idx
+                msg = replies[min(idx, len(replies) - 1)]
+                idx += 1
+                return msg
+
+        return Model(messages=iter([]))
+
+    trace_file = tmp_path / "traces" / "trace3.jsonl"
+    settings = Settings(data_dir=data_dir, config_dir=config_dir)
+    gw = LlmGateway(MemoryCredentialStore(), factory, config=ConfigStore(config_dir))
+    code = issue_card_command(settings, thread_id=1, trace_path=trace_file, gateway_override=gw)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "중복 1" in out
+    assert "닫힌 이슈 열린 항목 1개" in out
+
+    rows = [json.loads(raw) for raw in trace_file.read_text(encoding="utf-8").splitlines() if raw.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["simulation"]["duplicate_ignored"] == 1
+    assert row["closed_open_count"] == 1
+    assert row["first_simulation"]["closed_open_count"] == 1
+    assert row["empty_first_card"] is False

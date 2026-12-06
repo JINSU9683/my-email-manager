@@ -75,6 +75,11 @@ class StepResult:
     ignored: int = 0
     missing_requests: tuple[int, ...] = ()
     first_missing_requests: tuple[int, ...] = ()
+    duplicate_ignored: int = 0
+    closed_open_items: int = 0
+    first_closed_open_items: int = 0
+    empty_first_card: bool = False
+    first_empty_first_card: bool = False
 
 
 def prepare_step(
@@ -220,6 +225,9 @@ def apply_step(
     dropped = len(output.simulation.errors)
     applied = output.simulation.applied
     ignored = output.simulation.ignored
+    dup_ignored = output.simulation.duplicate_ignored
+    closed_open_cnt = sum(len(entry.items) for entry in output.closed_open_items)
+    first_closed_open_cnt = sum(len(entry.items) for entry in output.first_closed_open_items)
     line_corr = sum(1 for c in output.simulation.corrections if c.kind == "line")
     mail_corr = sum(1 for c in output.simulation.corrections if c.kind == "mail")
     save_card(
@@ -245,9 +253,12 @@ def apply_step(
             changes=applied,
             dropped=dropped,
             ignored=ignored,
+            duplicate_ignored=dup_ignored,
             line_corrections=line_corr,
             mail_corrections=mail_corr,
             missing_requests=len(output.missing_requests),
+            closed_open_items=closed_open_cnt,
+            empty_first_card=int(output.empty_first_card),
         )
     ref_count, total = progress(conn, step.value.thread_id, step.value)
     reasons = tuple(err.reason for err in output.simulation.errors)
@@ -264,6 +275,11 @@ def apply_step(
         ignored=ignored,
         missing_requests=output.missing_requests,
         first_missing_requests=output.first_missing_requests,
+        duplicate_ignored=dup_ignored,
+        closed_open_items=closed_open_cnt,
+        first_closed_open_items=first_closed_open_cnt,
+        empty_first_card=output.empty_first_card,
+        first_empty_first_card=output.first_empty_first_card,
     )
 
 
@@ -271,18 +287,30 @@ def _sim_trace(sim: Simulation, changes: tuple[Mapping[str, Any], ...]) -> dict[
     dropped_rows: list[dict[str, Any]] = []
     for err in sim.errors:
         change = changes[err.index] if 0 <= err.index < len(changes) else None
-        op = change.get("op") if isinstance(change, Mapping) else None
+        op = (
+            "add_issue.item"
+            if err.item_index is not None
+            else (change.get("op") if isinstance(change, Mapping) else None)
+        )
         dropped_rows.append(
             {
                 "index": err.index,
+                "item_index": err.item_index,
+                "location": err.location,
                 "op": op,
                 "reason": err.reason,
                 "mail": err.mail,
                 "quote": err.quote,
                 "cause_index": err.cause_index,
+                "cause_item_index": err.cause_item_index,
             }
         )
-    return {"applied": sim.applied, "ignored": sim.ignored, "dropped": dropped_rows}
+    return {
+        "applied": sim.applied,
+        "ignored": sim.ignored,
+        "duplicate_ignored": sim.duplicate_ignored,
+        "dropped": dropped_rows,
+    }
 
 
 def _corr_trace(sim: Simulation | None) -> dict[str, Any]:
@@ -336,12 +364,24 @@ def build_trace_record(
         ),
         "corrections": _corr_trace(output.simulation),
         "missing_requests": list(output.missing_requests),
+        "closed_open_items": [
+            {"issue": f"I{entry.issue_no}", "status": entry.status, "items": list(entry.items)}
+            for entry in output.closed_open_items
+        ],
+        "closed_open_count": sum(len(entry.items) for entry in output.closed_open_items),
+        "empty_first_card": output.empty_first_card,
     }
     if output.returned and output.first_simulation is not None:
         record["first_simulation"] = {
             **_sim_trace(output.first_simulation, output.first_changes),
             "corrections": _corr_trace(output.first_simulation),
             "missing_requests": list(output.first_missing_requests),
+            "closed_open_items": [
+                {"issue": f"I{entry.issue_no}", "status": entry.status, "items": list(entry.items)}
+                for entry in output.first_closed_open_items
+            ],
+            "closed_open_count": sum(len(entry.items) for entry in output.first_closed_open_items),
+            "empty_first_card": output.first_empty_first_card,
         }
     return record
 
