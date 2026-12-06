@@ -21,11 +21,11 @@ from mailmgr.features.ingestion.domain.props import (
     PT_STRING8,
     Prop,
 )
+from mailmgr.features.ingestion.domain.quote_boundary import split_text
 from mailmgr.features.ingestion.domain.quotes import (
     Segment,
     missing_fields,
     parse_header,
-    split_text,
 )
 from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.okf import OKF_RENDER, OkfRenderJob
@@ -556,7 +556,8 @@ def test_long_blank_line_does_not_stall_header_checks(pad: str, tail: str) -> No
     script = (
         "import sys, time\n"
         "from mailmgr.features.ingestion.domain.quote_labels import header_starts\n"
-        "from mailmgr.features.ingestion.domain.quotes import split_text, parse_header\n"
+        "from mailmgr.features.ingestion.domain.quote_boundary import split_text\n"
+        "from mailmgr.features.ingestion.domain.quotes import parse_header\n"
         "line = sys.argv[1] * 5000 + sys.argv[2]\n"
         "started = time.perf_counter()\n"
         "split_text('답장\\n\\n' + line + '\\n보낸 사람: a@test\\n보낸 날짜: 2026-11-01 09:00\\n\\n인용')\n"

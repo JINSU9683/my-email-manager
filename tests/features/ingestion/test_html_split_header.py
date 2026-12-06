@@ -346,7 +346,7 @@ def test_gt_lines_with_header_block_in_html_are_still_a_quote() -> None:
 
 
 def test_bare_gt_lines_in_plain_text_are_still_a_quote() -> None:
-    from mailmgr.features.ingestion.domain.quotes import split_text
+    from mailmgr.features.ingestion.domain.quote_boundary import split_text
 
     segs = split_text("답장\n\n> 원래 본문 첫 줄\n> 둘째 줄")
     assert [s.kind for s in segs] == ["new", "quote"]

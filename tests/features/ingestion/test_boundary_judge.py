@@ -11,7 +11,8 @@ from datetime import datetime
 
 import pytest
 
-from mailmgr.features.ingestion.domain.quotes import missing_fields, split_text
+from mailmgr.features.ingestion.domain.quote_boundary import split_text
+from mailmgr.features.ingestion.domain.quotes import missing_fields
 from mailmgr.features.ingestion.html import markdown_of, marker_index, marker_offsets, split_html
 
 ROWS = [

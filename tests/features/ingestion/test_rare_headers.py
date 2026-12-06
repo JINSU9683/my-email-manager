@@ -8,12 +8,11 @@ from datetime import datetime
 import pytest
 
 from mailmgr.features.ingestion.domain.people import Person, notes_name
+from mailmgr.features.ingestion.domain.quote_boundary import split_nested, split_text
 from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
     parse_wrote,
-    split_nested,
-    split_text,
 )
 from mailmgr.features.ingestion.domain.signature_boundary import split_signed_tails
 from mailmgr.features.ingestion.html import markdown_of, split_html
