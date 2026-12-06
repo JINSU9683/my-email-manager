@@ -3,11 +3,12 @@
 import json
 import math
 import sqlite3
+from datetime import datetime
 from typing import Any
 
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.config.start_date import load_cutoff
-from mailmgr.features.interpretation.domain.window import InterpretationWindow
+from mailmgr.features.interpretation.domain.window import InterpretationSchedule, InterpretationWindow
 from mailmgr.features.interpretation.recent import pending_work
 from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.service import current_state
@@ -18,8 +19,24 @@ PARALLEL_KEY = "interpretation.parallel"
 DEFAULT_PARALLEL = 16
 
 
-def load_window(config: ConfigStore) -> InterpretationWindow:
-    return InterpretationWindow(**config.get(WINDOW_KEY, {}))
+def _weekly_schedule(value: dict[str, Any]) -> InterpretationSchedule:
+    return InterpretationSchedule(
+        weekday=InterpretationWindow(**value["weekday"]),
+        weekend=InterpretationWindow(**value["weekend"]),
+    )
+
+
+def load_schedule(config: ConfigStore) -> InterpretationSchedule:
+    value = config.get(WINDOW_KEY, {})
+    if "weekday" in value:
+        return _weekly_schedule(value)
+    window = InterpretationWindow(**value)
+    return InterpretationSchedule(weekday=window, weekend=window)
+
+
+def hourly_window_open(config: ConfigStore, now: datetime) -> bool:
+    value = config.get(WINDOW_KEY, {})
+    return "weekday" in value and _weekly_schedule(value).contains(now)
 
 
 def load_parallel(config: ConfigStore) -> int:
@@ -50,7 +67,7 @@ def backlog(conn: sqlite3.Connection, config: ConfigStore | None = None) -> dict
         "remaining_mails": remaining,
         "seconds_per_mail": speed,
         "estimated_days": math.ceil(
-            remaining * speed / load_window(config or default_config_store()).daily_seconds
+            remaining * speed * 7 / load_schedule(config or default_config_store()).weekly_seconds
         )
         if speed is not None
         else None,

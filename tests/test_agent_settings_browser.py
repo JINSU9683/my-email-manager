@@ -20,6 +20,33 @@ from mailmgr.features.triage.mailbox import OwnerIdentity
 
 pytestmark = pytest.mark.skipif(os.environ.get("MAILMGR_TEST_BROWSER") != "1", reason="브라우저 옵트인")
 
+
+def test_weekday_and_weekend_ai_windows_save_independently(screen):
+    from playwright.sync_api import expect
+
+    page, _ = screen
+    weekday = page.get_by_role("group", name="평일 (월~금)")
+    weekend = page.get_by_role("group", name="주말 (토·일)")
+    weekday_start = weekday.get_by_label("시작 시각")
+    weekend_start = weekend.get_by_label("시작 시각")
+    weekend_end = weekend.get_by_label("끝 시각")
+    save = page.get_by_role("button", name="AI 정리 시간대 저장")
+    expect(weekday_start).to_have_value("02:00")
+    weekday_start.fill("22:00")
+    weekend_start.fill("09:00")
+    weekend_end.fill("09:00")
+    expect(save).to_be_disabled()
+    weekend_end.fill("16:00")
+    save.click()
+    expect(page.get_by_text("AI 정리 시간대를 저장했습니다.", exact=False)).to_be_visible()
+
+    page.reload()
+    expect(weekday_start).to_have_value("22:00")
+    expect(weekday.get_by_label("끝 시각")).to_have_value("07:00")
+    expect(weekend_start).to_have_value("09:00")
+    expect(weekend_end).to_have_value("16:00")
+
+
 AGENTS = [
     "qa_main",
     "qa_semantic_search",

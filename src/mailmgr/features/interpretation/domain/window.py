@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
 
+def _minutes(value: str) -> int:
+    return int(value[:2]) * 60 + int(value[3:])
+
+
 @dataclass(frozen=True)
 class InterpretationWindow:
     start: str = "02:00"
@@ -31,6 +35,44 @@ class InterpretationWindow:
 
     @property
     def daily_seconds(self) -> int:
-        start = int(self.start[:2]) * 60 + int(self.start[3:])
-        end = int(self.end[:2]) * 60 + int(self.end[3:])
-        return ((end - start) % (24 * 60)) * 60
+        return ((_minutes(self.end) - _minutes(self.start)) % (24 * 60)) * 60
+
+
+@dataclass(frozen=True)
+class InterpretationSchedule:
+    weekday: InterpretationWindow
+    weekend: InterpretationWindow
+
+    def _window_for(self, weekday: int) -> InterpretationWindow:
+        return self.weekday if weekday < 5 else self.weekend
+
+    def contains(self, at: datetime) -> bool:
+        today = self._window_for(at.weekday())
+        yesterday = self._window_for((at.weekday() - 1) % 7)
+        now = at.time()
+        # 자정을 넘기는 아침 부분은 구간이 시작된 전날의 설정을 쓴다.
+        return (now >= time.fromisoformat(today.start) and today.contains(at)) or (
+            yesterday.start > yesterday.end and now < time.fromisoformat(yesterday.end)
+        )
+
+    @property
+    def weekly_seconds(self) -> int:
+        def overlap(previous: InterpretationWindow, current: InterpretationWindow) -> int:
+            if previous.start < previous.end:
+                return 0
+            end = previous.end if current.start > current.end else min(previous.end, current.end)
+            return max(0, _minutes(end) - _minutes(current.start)) * 60
+
+        # 같은 시간대를 연속 쓰는 날에는 겹치지 않는다. 금→토, 일→월만 확인한다.
+        return (
+            5 * self.weekday.daily_seconds
+            + 2 * self.weekend.daily_seconds
+            - overlap(self.weekday, self.weekend)
+            - overlap(self.weekend, self.weekday)
+        )
+
+
+def can_start(
+    window: InterpretationWindow | InterpretationSchedule, at: datetime, stop_at: str | None
+) -> bool:
+    return (stop_at is None or at.astimezone() < datetime.fromisoformat(stop_at)) and window.contains(at)

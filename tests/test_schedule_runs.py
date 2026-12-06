@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,49 @@ def test_regular_queue_deduplicates_and_hourly_has_no_interpretation(tmp_path: P
         assert store.writer.execute("SELECT COUNT(*) FROM build").fetchone()[0] == 2
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(("hour", "elapsed", "runs"), [(10, 0, True), (12, 0, False), (10, 35, False)])
+def test_hourly_runs_ai_in_weekend_window_with_time_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hour: int, elapsed: int, runs: bool
+) -> None:
+    from mailmgr.app.build import worker
+
+    at = datetime(2026, 11, 14, hour).astimezone()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls) -> datetime:
+            return at
+
+    class Handler:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
+            return BatchResult(None, 0, True)
+
+    monkeypatch.setattr(worker, "datetime", Clock)
+    with closing(open_store(tmp_path)) as store:
+        store.config.set(
+            "interpretation.window",
+            {"weekday": {"start": "02:00", "end": "07:00"}, "weekend": {"start": "09:00", "end": "11:00"}},
+        )
+        bid = enqueue(store, "hourly")
+        with store.batch() as conn:
+            conn.execute(
+                "UPDATE build SET created_at=? WHERE id=?",
+                ((at - timedelta(minutes=elapsed)).isoformat(), bid),
+            )
+        BuildWorker(Settings(data_dir=tmp_path), lambda *_: {k: Handler(k) for k in PIPELINE}).run_next(store)
+        steps = [
+            row[0]
+            for row in store.writer.execute(
+                "SELECT kind FROM build_step WHERE build_id=? AND kind LIKE 'interpretation.%' ORDER BY seq",
+                (bid,),
+            )
+        ]
+        assert steps == (["interpretation.recent", "interpretation.signatures"] if runs else [])
 
 
 @pytest.mark.parametrize("state", ["queued", "running", "paused", "failed"])

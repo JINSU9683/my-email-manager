@@ -12,10 +12,11 @@ from langchain_core.messages import AIMessage
 from PIL import Image
 
 from mailmgr.app.assembly import open_store
+from mailmgr.app.interpretation import load_schedule
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, LlmUnavailable, MemoryCredentialStore
 from mailmgr.core.store import Store
-from mailmgr.features.interpretation.domain.window import InterpretationWindow
+from mailmgr.features.interpretation.domain.window import InterpretationSchedule, InterpretationWindow
 from mailmgr.features.interpretation.recent import RECENT, RecentJob, pending_mails
 from mailmgr.features.interpretation.service import (
     DESCRIPTION_STAGE,
@@ -43,6 +44,17 @@ def test_window(start: str, end: str, at: str, inside: bool, ending: str | None)
     now = datetime.fromisoformat(at)
     assert window.contains(now) is inside
     assert window.ends_at(now) == (datetime.fromisoformat(ending) if ending else None)
+
+
+def test_weekly_window_counts_sunday_to_monday_overlap_once() -> None:
+    schedule = InterpretationSchedule(
+        weekday=InterpretationWindow("02:00", "07:00"),
+        weekend=InterpretationWindow("22:00", "05:00"),
+    )
+    assert schedule.contains(datetime(2026, 11, 16, 1))
+    assert schedule.contains(datetime(2026, 11, 16, 6))
+    assert not schedule.contains(datetime(2026, 11, 16, 7))
+    assert schedule.weekly_seconds == 36 * 60 * 60
 
 
 @pytest.mark.parametrize(
@@ -140,6 +152,47 @@ def stats(store: Store, jid: int) -> dict[str, Any]:
     return json.loads(
         store.writer.execute("SELECT cursor FROM job_checkpoint WHERE job_id=?", (jid,)).fetchone()[0]
     )
+
+
+@pytest.mark.parametrize(
+    ("at", "inside"),
+    [
+        ("2026-11-13T21:59", False),  # 금요일: 주말 시간대를 앞당기지 않는다.
+        ("2026-11-13T22:00", True),
+        ("2026-11-14T04:59", True),  # 토요일: 금요일 밤 구간이 이어진다.
+        ("2026-11-14T05:00", False),
+        ("2026-11-14T09:00", True),  # 토요일: 주말 시간대를 시작한다.
+        ("2026-11-15T16:00", False),
+        ("2026-11-16T04:59", False),  # 월요일: 일요일에 자정을 넘긴 구간이 없었다.
+    ],
+)
+def test_recent_uses_weekly_schedule(tmp_path: Path, at: str, inside: bool) -> None:
+    store = open_store(tmp_path)
+    try:
+        store.config.set(
+            "interpretation.window",
+            {"weekday": {"start": "22:00", "end": "05:00"}, "weekend": {"start": "09:00", "end": "16:00"}},
+        )
+        clock = Clock()
+        clock.now = datetime.fromisoformat(at)
+        add_mail(store, 1, "2026-11-09")
+        fake = Models(clock)
+        gateway = LlmGateway(MemoryCredentialStore(), fake)
+        job = RecentJob(
+            store.blobs,
+            tmp_path / "okf",
+            lambda *_: "indexed",
+            gateway,
+            window=load_schedule(store.config),
+            clock=clock,
+        )
+        runner = JobRunner(store, {RECENT: job})
+        jid = runner.submit(RECENT)
+        assert runner.run(jid) == JobState.DONE
+        assert stats(store, jid)["deferred"] is (not inside)
+        assert bool(fake.calls) is inside
+    finally:
+        store.close()
 
 
 def test_recent_received_then_sent_then_id_and_changed_input(tmp_path: Path) -> None:
