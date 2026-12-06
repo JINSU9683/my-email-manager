@@ -391,3 +391,39 @@ def test_history_time_is_evidence_mail_time() -> None:
     )
     assert sim.errors == ()
     assert [h.at for h in sim.card.issues[0].history] == [m1.at, m2.at]
+
+
+def test_optional_action_fields_accept_null() -> None:
+    m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
+    card = IssueCard("요약", (), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "title": "교육장 대관",
+                "status": "open",
+                "judgment": "견적 검토 중이다.",
+                "mail": 1,
+                "quote": "교육장 대관 견적을 비교 검토합니다.",
+                "items": [
+                    {
+                        "kind": "action",
+                        "text": "담당자가 견적을 비교 검토한다.",
+                        "mail": 1,
+                        "quote": "교육장 대관 견적을 비교 검토합니다.",
+                        "owner": None,
+                        "due": None,
+                        "direction": None,
+                        "status": None,
+                    }
+                ],
+            }
+        ],
+        {1: m1},
+        {1},
+    )
+    assert sim.errors == ()
+    assert len(sim.card.issues) == 1
+    item = sim.card.issues[0].items[0]
+    assert (item.owner, item.due, item.direction, item.state) == ("", "", "", "open")

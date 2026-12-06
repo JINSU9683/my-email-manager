@@ -67,6 +67,7 @@ class StepResult:
     lookups: int
     changes: int
     dropped: int
+    drop_reasons: tuple[str, ...] = ()
 
 
 def prepare_step(
@@ -235,7 +236,8 @@ def apply_step(
             dropped=dropped,
         )
     ref_count, total = progress(conn, step.value.thread_id, step.value)
-    return StepResult("saved", ref_count, total, output.lookups, applied, dropped)
+    reasons = tuple(err.reason for err in output.simulation.errors)
+    return StepResult("saved", ref_count, total, output.lookups, applied, dropped, reasons)
 
 
 def build_thread(

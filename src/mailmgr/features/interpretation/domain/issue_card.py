@@ -285,9 +285,9 @@ def _parse_item_spec(
     owner = due = direction = state = ""
     state_ev: Evidence | None = None
     if kind == "action":
-        raw_owner = row.get("owner", "")
-        raw_due = row.get("due", "")
-        raw_dir = row.get("direction", "")
+        raw_owner = "" if row.get("owner") is None else row.get("owner")
+        raw_due = "" if row.get("due") is None else row.get("due")
+        raw_dir = "" if row.get("direction") is None else row.get("direction")
         if not isinstance(raw_owner, str) or not isinstance(raw_due, str) or not isinstance(raw_dir, str):
             raise _OpError("할 일 추가 칸 형식이 잘못되었다")
         if raw_dir and raw_dir not in DIRECTIONS:
@@ -295,14 +295,16 @@ def _parse_item_spec(
         owner = sanitize(raw_owner, ITEM_TEXT_CHARS)
         due = sanitize(raw_due, ITEM_TEXT_CHARS)
         direction = raw_dir
-        raw_state = row.get("status", row.get("state", "open"))
+        raw_state_val = row.get("status") if row.get("status") is not None else row.get("state")
+        raw_state = "open" if raw_state_val is None or raw_state_val == "" else raw_state_val
         if not isinstance(raw_state, str) or raw_state not in ACTION_STATES:
             raise _OpError("허용되지 않은 할 일 상태")
         state = raw_state
         if state != "open":
             state_ev = ev
     elif kind == "open_point":
-        raw_state = row.get("status", row.get("state", "open"))
+        raw_state_val = row.get("status") if row.get("status") is not None else row.get("state")
+        raw_state = "open" if raw_state_val is None or raw_state_val == "" else raw_state_val
         if not isinstance(raw_state, str) or raw_state not in OPEN_POINT_STATES:
             raise _OpError("허용되지 않은 미결 상태")
         state = raw_state
