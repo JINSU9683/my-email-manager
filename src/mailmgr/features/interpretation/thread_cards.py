@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -54,6 +55,7 @@ class ThreadInput:
     people: tuple[str, ...]
     members: tuple[Member, ...]
     input_hash: str
+    parts: tuple[tuple[int, str, tuple[Mapping[str, Any], ...]], ...] = ()
 
 
 def body_hash(source: str) -> str:
@@ -172,11 +174,15 @@ def thread_input(
         for person in (sender, *recipients):
             if person:
                 people[person] = None
+        raw_at = str(row["sent_at"] or row["received_at"] or row["created_at"])
+        file_digest = hashlib.sha256(
+            json.dumps(readings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
         members.append(
             Member(
                 numbers[mid],
                 mid,
-                _when(row["sent_at"] or row["received_at"] or row["created_at"]),
+                _when(raw_at),
                 sender,
                 recipients,
                 (row["sender_address"] or "").casefold() in addresses,
@@ -185,11 +191,19 @@ def thread_input(
                 re.sub(r"!\[[^\]]*\]\(img:[a-f0-9]{64}\)", "", text).strip(),
                 source,
                 tuple(files),
+                raw_at,
+                file_digest,
             )
         )
         hashes.append((mid, source, readings))
+    parts = tuple((mid, src, tuple(rds)) for mid, src, rds in hashes)
     return ThreadInput(
-        thread_id, thread["title"] or "(제목 없음)", tuple(people), tuple(members), fingerprint(hashes)
+        thread_id,
+        thread["title"] or "(제목 없음)",
+        tuple(people),
+        tuple(members),
+        fingerprint(hashes),
+        parts,
     )
 
 
