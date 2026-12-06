@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack, closing
+from pathlib import Path
+from typing import Any
 
 from mailmgr.app.assembly import gateway, open_store
 from mailmgr.app.cli import _expand_qa_endpoints
@@ -19,6 +23,22 @@ from mailmgr.features.triage.mailbox import owner_identity
 from mailmgr.features.triage.service import current_state
 
 
+def _repo_roots() -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for start in (Path(__file__).resolve().parent, Path.cwd().resolve()):
+        for cand in (start, *start.parents):
+            if (cand / ".git").exists() or (cand / "pyproject.toml").is_file():
+                if cand not in roots:
+                    roots.append(cand)
+                break
+    return tuple(roots)
+
+
+def _is_inside_repo(path: Path) -> bool:
+    target = path.resolve()
+    return any(target == root or target.is_relative_to(root) for root in _repo_roots())
+
+
 def issue_card_command(
     settings: Settings,
     *,
@@ -26,8 +46,12 @@ def issue_card_command(
     reset: bool = False,
     max_batches: int | None = None,
     endpoints: str | None = None,
+    trace_path: Path | None = None,
     gateway_override: LlmGateway | None = None,
 ) -> int:
+    if trace_path is not None and _is_inside_repo(trace_path):
+        print("추적 파일(--trace)은 저장소 밖 경로로 지정해야 합니다", file=sys.stderr)
+        return 1
     if not (settings.data_dir / "mail.db").is_file():
         print("데이터베이스를 찾을 수 없습니다", file=sys.stderr)
         return 1
@@ -72,17 +96,36 @@ def issue_card_command(
                 runtime.lease.acquire("ollama", stage.model)
                 cleanup.callback(runtime.lease.release, "ollama")
 
+            on_trace: Callable[[dict[str, Any]], None] | None = None
+            if trace_path is not None:
+                resolved_trace = trace_path.resolve()
+                resolved_trace.parent.mkdir(parents=True, exist_ok=True)
+                trace_handle = cleanup.enter_context(resolved_trace.open("w", encoding="utf-8"))
+
+                def write_trace(record: dict[str, Any]) -> None:
+                    trace_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    trace_handle.flush()
+
+                on_trace = write_trace
+
             batch_no = 0
 
             def on_step(res: StepResult) -> None:
                 nonlocal batch_no
                 batch_no += 1
+                total_corr = res.line_corrections + res.mail_corrections
+                corr_part = (
+                    f" · 보정 {total_corr}(줄 {res.line_corrections}·메일 {res.mail_corrections})"
+                    if total_corr
+                    else " · 보정 0"
+                )
                 suffix = f" ({res.status})" if res.status != "saved" else ""
                 if res.drop_reasons:
                     suffix += f" [버림 이유: {', '.join(res.drop_reasons)}]"
                 print(
                     f"묶음 {batch_no}: {res.total}통 중 {res.reflected}통 반영"
-                    f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}{suffix}"
+                    f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}"
+                    f"{corr_part}{suffix}"
                 )
 
             results = build_thread(
@@ -94,6 +137,7 @@ def issue_card_command(
                 reset=reset,
                 max_batches=max_batches,
                 on_step=on_step,
+                on_trace=on_trace,
             )
             if not results:
                 print(f"스레드 {thread_id}: 이미 모든 등재 메일이 반영되었습니다")

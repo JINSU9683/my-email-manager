@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import closing
 from dataclasses import dataclass
+from typing import Any
 
 from mailmgr.core.llm import LlmGateway
 from mailmgr.core.llm.runs import record_run_counts
@@ -14,6 +15,7 @@ from mailmgr.features.interpretation.domain.issue_card import (
     ACTIVE_ISSUE_STATUSES,
     ISSUE_FORMAT,
     IssueCard,
+    Simulation,
 )
 from mailmgr.features.interpretation.domain.issue_input import (
     NEW_SHARE_RATIO,
@@ -68,6 +70,8 @@ class StepResult:
     changes: int
     dropped: int
     drop_reasons: tuple[str, ...] = ()
+    line_corrections: int = 0
+    mail_corrections: int = 0
 
 
 def prepare_step(
@@ -212,6 +216,8 @@ def apply_step(
     upto_n = step.batch[-1].n
     dropped = len(output.simulation.errors)
     applied = output.simulation.applied
+    line_corr = sum(1 for c in output.simulation.corrections if c.kind == "line")
+    mail_corr = sum(1 for c in output.simulation.corrections if c.kind == "mail")
     save_card(
         conn,
         step.value,
@@ -234,10 +240,99 @@ def apply_step(
             lookups=output.lookups,
             changes=applied,
             dropped=dropped,
+            line_corrections=line_corr,
+            mail_corrections=mail_corr,
         )
     ref_count, total = progress(conn, step.value.thread_id, step.value)
     reasons = tuple(err.reason for err in output.simulation.errors)
-    return StepResult("saved", ref_count, total, output.lookups, applied, dropped, reasons)
+    return StepResult(
+        "saved",
+        ref_count,
+        total,
+        output.lookups,
+        applied,
+        dropped,
+        reasons,
+        line_corrections=line_corr,
+        mail_corrections=mail_corr,
+    )
+
+
+def _sim_trace(sim: Simulation, changes: tuple[Mapping[str, Any], ...]) -> dict[str, Any]:
+    dropped_rows: list[dict[str, Any]] = []
+    for err in sim.errors:
+        change = changes[err.index] if 0 <= err.index < len(changes) else None
+        op = change.get("op") if isinstance(change, Mapping) else None
+        dropped_rows.append(
+            {
+                "index": err.index,
+                "op": op,
+                "reason": err.reason,
+                "mail": err.mail,
+                "quote": err.quote,
+                "cause_index": err.cause_index,
+            }
+        )
+    return {"applied": sim.applied, "dropped": dropped_rows}
+
+
+def _corr_trace(sim: Simulation | None) -> dict[str, Any]:
+    if sim is None:
+        return {"line": 0, "mail": 0, "items": []}
+    return {
+        "line": sum(1 for c in sim.corrections if c.kind == "line"),
+        "mail": sum(1 for c in sim.corrections if c.kind == "mail"),
+        "items": [{"index": c.index, "kind": c.kind} for c in sim.corrections],
+    }
+
+
+def build_trace_record(
+    batch_no: int,
+    step: Step,
+    output: StepOutput,
+    result: StepResult,
+) -> dict[str, Any]:
+    """조정용 JSONL 추적 파일에 남길 묶음 한 줄을 만든다(원문 출력·도구 호출·시험 적용·보정)."""
+    calls: list[dict[str, Any]] = []
+    for idx, detached in enumerate(output.runs):
+        res = detached.result
+        calls.append(
+            {
+                "index": idx,
+                "status": res.status if res is not None else "error",
+                "model": res.model if res is not None else None,
+                "endpoint": res.endpoint if res is not None else None,
+                "attempts": res.attempts if res is not None else len(detached.rows),
+                "text": res.text if res is not None else "",
+                "tool_calls": [
+                    {"name": tc.name, "args": dict(tc.args)}
+                    for tc in (res.tool_calls if res is not None else ())
+                ],
+                "error": type(detached.error).__name__ if detached.error is not None else None,
+            }
+        )
+    final_changes = output.payload.changes if output.payload is not None else ()
+    record: dict[str, Any] = {
+        "batch": batch_no,
+        "thread_id": step.value.thread_id,
+        "first_n": step.batch[0].n,
+        "last_n": step.batch[-1].n,
+        "use_tools": step.input.use_tools,
+        "status": result.status,
+        "lookups": output.lookups,
+        "returned": output.returned,
+        "calls": calls,
+        "simulation": (
+            _sim_trace(output.simulation, final_changes) if output.simulation is not None else None
+        ),
+        "corrections": _corr_trace(output.simulation),
+    }
+    if output.returned and output.first_simulation is not None:
+        record["first_simulation"] = {
+            **_sim_trace(output.first_simulation, output.first_changes),
+            "corrections": _corr_trace(output.first_simulation),
+        }
+    return record
 
 
 def build_thread(
@@ -250,6 +345,7 @@ def build_thread(
     reset: bool = False,
     max_batches: int | None = None,
     on_step: Callable[[StepResult], None] | None = None,
+    on_trace: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[StepResult]:
     """한 스레드의 묶음을 차례로 처리한다. 묶음마다 읽기 → 모델(트랜잭션 밖) → 쓰기를 반복한다."""
     results: list[StepResult] = []
@@ -269,6 +365,8 @@ def build_thread(
         with store.batch() as wconn:
             res = apply_step(wconn, step, output, state)
         results.append(res)
+        if on_trace is not None:
+            on_trace(build_trace_record(len(results), step, output, res))
         if on_step is not None:
             on_step(res)
         if res.status in ("failed", "stale", "done"):
