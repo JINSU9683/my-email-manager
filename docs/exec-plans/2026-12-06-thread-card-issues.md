@@ -2,8 +2,8 @@
 type: Execution Plan
 title: 이슈 단위 스레드 카드 — 조정 기간 구현
 description: 새 표·도메인 규칙·자료 예산 묶음·LangGraph 갱신 에이전트·조정용 명령·카드 탭 이슈 화면과 근거 맥락 팝업. 기존 카드는 그대로 두고 고른 스레드만 사본에서 새 방식으로 만든다
-status: active
-last_updated: 2026-12-06
+status: completed
+last_updated: 2026-12-07
 ---
 
 # 이슈 단위 스레드 카드 — 조정 기간 구현
@@ -78,16 +78,16 @@ last_updated: 2026-12-06
 - Consumes: 설계 문서 전체.
 - Produces: 이후 작업이 가리킬 문서 위치(새 표 이름, 단계 이름, API 경로).
 
-- [ ] **Step 1: ADR-0016 작성.** 제목 "스레드 카드를 이슈 목록으로 두고 첫 카드 뒤에는 고친다". 상태 accepted, 2026-12-06. ADR-0014의 "새 회신이 오면 카드를 다시 만든다"를 대체한다(근거 원칙은 유지). 맥락(126 실패, 구간 종합의 시간 가중 문제), 결정(이슈 목록, 변경 목록 방식 C, 자료 예산 묶음, LangGraph), 결과(조정 기간의 혼합 화면, 전체 다시 만들기는 사용자 결정)를 적는다. ADR 색인과 ADR-0014 머리에 "일부 대체: 0016"을 단다.
-- [ ] **Step 2: 다른 문서에 반영.** 각 문서에는 같은 사실을 다시 쓰지 말고 설계 문서로 연결하는 짧은 절만 넣는다.
+- [x] **Step 1: ADR-0016 작성.** 제목 "스레드 카드를 이슈 목록으로 두고 첫 카드 뒤에는 고친다". 상태 accepted, 2026-12-06. ADR-0014의 "새 회신이 오면 카드를 다시 만든다"를 대체한다(근거 원칙은 유지). 맥락(126 실패, 구간 종합의 시간 가중 문제), 결정(이슈 목록, 변경 목록 방식 C, 자료 예산 묶음, LangGraph), 결과(조정 기간의 혼합 화면, 전체 다시 만들기는 사용자 결정)를 적는다. ADR 색인과 ADR-0014 머리에 "일부 대체: 0016"을 단다.
+- [x] **Step 2: 다른 문서에 반영.** 각 문서에는 같은 사실을 다시 쓰지 말고 설계 문서로 연결하는 짧은 절만 넣는다.
   - 데이터 모델: AI층에 `thread_card_issue`·`thread_card_issue_history`·`thread_card_issue_item`·`thread_card_issue_link`와 `thread_card_mail.file_hash`(Task 3의 칸)를 넣는다.
   - 적재 단계 구조화: 단계 2 머리에 "조정 기간 뒤 이슈 카드로 대체(설계 문서)" 한 줄. 보류=미결은 전체 다시 만들기 때 적용한다고 적는다.
   - 메일 뷰어 설계·명세: 카드 탭은 이슈가 있는 카드를 새 화면(Task 10)으로 보인다. 근거 맥락 팝업(`GET /api/cards/{thread_id}/evidence/{ref}`)과 수용 기준(마우스·키보드·모바일, 보이지 않는 메일 404, 앞뒤 2문장)을 넣는다.
   - LLM 설정 명세: 새 단계와 기본값, 도구 호출 방식 칸.
   - 보안 정책: 근거 맥락 API가 메일 글자를 주소·서버 기록에 남기지 않는 규칙.
   - 용어집: 이슈, 이슈 상태, 대체, 자료 예산, 묶음.
-- [ ] **Step 3: 링크 확인.** 실행: `uv run python -I -X utf8 -c "import pathlib,re,sys; bad=[(p,l) for p in pathlib.Path('docs').rglob('*.md') for l in re.findall(r'\]\(([^)#:]+\.md)', p.read_text(encoding='utf-8')) if not (p.parent/l).resolve().exists()]; print(bad); sys.exit(bool(bad))"`. 기대: `[]`.
-- [ ] **Step 4: 커밋.** `git commit -m "docs: 이슈 카드 ADR-0016과 데이터 모델·뷰어·설정·보안·용어 반영"`
+- [x] **Step 3: 링크 확인.** 실행: `uv run python -I -X utf8 -c "import pathlib,re,sys; bad=[(p,l) for p in pathlib.Path('docs').rglob('*.md') for l in re.findall(r'\]\(([^)#:]+\.md)', p.read_text(encoding='utf-8')) if not (p.parent/l).resolve().exists()]; print(bad); sys.exit(bool(bad))"`. 기대: `[]`.
+- [x] **Step 4: 커밋.** `git commit -m "docs: 이슈 카드 ADR-0016과 데이터 모델·뷰어·설정·보안·용어 반영"`
 
 ### Task 2: 인용 대조·위치·문장 나누기 공용 함수
 
@@ -102,7 +102,7 @@ last_updated: 2026-12-06
   - `split_sentences(text: str) -> list[tuple[int, int]]`: 문장 위치. 경계는 `.!?。！？` 뒤 공백, 줄바꿈, 목록·표 행 시작이다.
   - `excerpt_context(source: str, quote: str, *, sentences: int = 2, limit: int = 600) -> tuple[str, str, str] | None`: (앞, 인용 부분, 뒤). 세 부분 합계는 `limit` 이내이고, 넘으면 앞뒤를 바깥쪽부터 줄인다.
 
-- [ ] **Step 1: 실패하는 시험 작성**
+- [x] **Step 1: 실패하는 시험 작성**
 
 ```python
 def test_short_reply_whole_body_counts():
@@ -128,10 +128,10 @@ def test_excerpt_context_two_sentences_each_side_within_limit():
     assert len(before + hit + after) <= 600
 ```
 
-- [ ] **Step 2: 실행해 실패 확인.** `uv run pytest tests/core/test_excerpt_context.py -q` → ImportError.
-- [ ] **Step 3: 네 함수를 `excerpt.py`에 구현한다.** 위치 찾기는 정규화 문자열과 원문 위치의 대응표로 한다.
-- [ ] **Step 4: 통과 확인.** 같은 명령으로 PASS를 보고, `uv run pytest tests/core -q -k excerpt`도 PASS인지 본다.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(core): 짧은 회신 인용 예외와 인용 위치·문장 나누기·앞뒤 맥락"`
+- [x] **Step 2: 실행해 실패 확인.** `uv run pytest tests/core/test_excerpt_context.py -q` → ImportError.
+- [x] **Step 3: 네 함수를 `excerpt.py`에 구현한다.** 위치 찾기는 정규화 문자열과 원문 위치의 대응표로 한다.
+- [x] **Step 4: 통과 확인.** 같은 명령으로 PASS를 보고, `uv run pytest tests/core -q -k excerpt`도 PASS인지 본다.
+- [x] **Step 5: 커밋.** `git commit -m "feat(core): 짧은 회신 인용 예외와 인용 위치·문장 나누기·앞뒤 맥락"`
 
 ### Task 3: 이슈 표 마이그레이션과 옛 작업 보호
 
@@ -176,7 +176,7 @@ ALTER TABLE thread_card_mail ADD COLUMN file_hash TEXT NOT NULL DEFAULT '';
 
 대체한 항목 칸에는 외래 키를 두지 않는다. 항목은 카드째로만 지워져 가리키는 쪽과 함께 사라지기 때문이다(설계 문서의 `SET NULL`은 이 이유로 필요 없음).
 
-- [ ] **Step 1: 실패하는 시험 작성**
+- [x] **Step 1: 실패하는 시험 작성**
 
 ```python
 def test_issue_tables_cascade_on_purge(store_with_issue_card):
@@ -194,13 +194,13 @@ def test_old_card_job_skips_issue_cards(env):  # 형식 판 2 행이 있는 스�
 
 `store_with_issue_card`와 `env`의 형식 판 2 카드는 SQL로 직접 넣는다(이슈 1·이력 1·항목 1·관계 1, `thread_card_mail` 1행).
 
-- [ ] **Step 2: 실행해 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_schema.py -q`
-- [ ] **Step 3: 구현.**
+- [x] **Step 2: 실행해 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_schema.py -q`
+- [x] **Step 3: 구현.**
   - 마이그레이션 8을 추가한다.
   - `pending_threads`·`is_pending`은 `thread_card.format>=2`인 스레드를 대상에서 뺀다. `ThreadCardsJob`의 `retry_failed` 후보 질의와 `RecentJob`이 `thread_card`를 지우는 경로(`recent.py`의 `DELETE FROM thread_card`)도 같은 조건으로 막는다.
   - `reset.py`의 표 분류에 새 표 4개를 `thread_card`와 같은 묶음으로 넣는다.
-- [ ] **Step 4: 통과 확인.** 같은 시험과 `uv run pytest tests/test_reset.py tests/features/interpretation -q`.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 표(마이그레이션 8)와 옛 카드 작업의 형식 판 2 건너뛰기"`
+- [x] **Step 4: 통과 확인.** 같은 시험과 `uv run pytest tests/test_reset.py tests/features/interpretation -q`.
+- [x] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 표(마이그레이션 8)와 옛 카드 작업의 형식 판 2 건너뛰기"`
 
 ### Task 4: 이슈 카드 모델과 변경 시험 적용
 
@@ -235,7 +235,7 @@ def thread_state(card: IssueCard) -> str                                  # 'ope
 - 새 이슈 번호는 기존 최대 번호 + 1부터, 새 항목 번호는 그 이슈의 최대 번호 + 1부터 붙인다.
 - 글은 기존 `sanitize`로 다듬고 길이를 자른다(제목 80자, 판단·이유 300자, 항목 200자, 요약 200자).
 
-- [ ] **Step 1: 실패하는 시험 작성** — 아래 이름과 단언을 넣는다(카드·메일은 시험 안의 작은 도우미로 만든다).
+- [x] **Step 1: 실패하는 시험 작성** — 아래 이름과 단언을 넣는다(카드·메일은 시험 안의 작은 도우미로 만든다).
   - `test_add_issue_with_nested_items_and_temp_refs`: `add_issue(ref new_1, items=[ref new_2])` 뒤 `link_issues(a="I1", b="new_1")` → 이슈 2개(`I2`), 항목 `I2-1`, links `{(1,2)}`, errors `()`.
   - `test_change_citing_future_mail_is_rejected`: `allowed={1,2}`인데 `mail: 3` → errors `[ChangeError(0, …)]`, 카드 그대로.
   - `test_dependent_change_fails_with_parent`: 0번 `add_issue`의 인용이 틀림 → 1번 `add_item(issue="new_1")`도 error, reason에 "앞 변경 실패".
@@ -246,10 +246,10 @@ def thread_state(card: IssueCard) -> str                                  # 'ope
   - `test_thread_state_deferred_counts_open`: deferred만 있음 → "open". resolved·cancelled만 → "resolved". 이슈 없음 → "unknown".
   - `test_parse_payload_requires_every_new_mail_line`: 새 번호 {3,4} 중 4 누락 → ValueError.
   - `test_history_time_is_evidence_mail_time`: 이력 `at` == 근거 메일 `Member.at`.
-- [ ] **Step 2: 실행해 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_card_domain.py -q`
-- [ ] **Step 3: 구현한다.** 메모리 사본에 순서대로 적용하며 검증하고, 실패한 `ref`와 그것에 기대는 뒤 변경을 함께 errors로 모은다.
-- [ ] **Step 4: 통과 확인.**
-- [ ] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 모델과 변경 목록 시험 적용"`
+- [x] **Step 2: 실행해 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_card_domain.py -q`
+- [x] **Step 3: 구현한다.** 메모리 사본에 순서대로 적용하며 검증하고, 실패한 `ref`와 그것에 기대는 뒤 변경을 함께 errors로 모은다.
+- [x] **Step 4: 통과 확인.**
+- [x] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 모델과 변경 목록 시험 적용"`
 
 ### Task 5: 자료 예산·묶음·다시 쌓기 판단·입력 조립
 
@@ -282,17 +282,17 @@ def render_new(members: Sequence[Member], share: int) -> str                    
   - `reflected`가 비었으면 처음 만들기다(`rebuild=True`).
 - `render_card`의 줄이는 순서는 설계 문서 '갱신 에이전트의 입력'의 1→2→3이다. `keep_ns`(열린·보류 이슈 근거 메일) 줄은 남긴다.
 
-- [ ] **Step 1: 실패하는 시험 작성**
+- [x] **Step 1: 실패하는 시험 작성**
   - `test_split_batch_cuts_at_latest_12h_gap_only_when_limit_hit`: 11통이 2시간 간격이고 4번째 뒤에 15시간, 8번째 뒤에 13시간 간격 → `(8, False)`. 같은 메일 5통(한도 아래) → `(5, False)`.
   - `test_split_batch_daily_mails_not_split_one_by_one`: 하루 한 통 10통, 몫 충분 → `(10, False)`.
   - `test_split_batch_single_long_mail_is_kept_and_cut`: 첫 메일 본문이 몫의 2배 → `(1, True)`. `render_new` 결과 길이 ≤ 몫, '(잘림)' 포함.
   - `test_plan_rebuilds_when_reflected_mail_not_indexed`, `test_plan_rebuilds_on_earlier_mail`, `test_plan_rebuilds_on_file_hash_change`, `test_plan_rebuilds_for_rule_card_and_cleared_hash`, `test_plan_continues_with_new_tail`: 각각 `UpdatePlan` 값을 단언한다.
   - `test_render_card_shrinks_in_order`: 한 줄 많음 → 오래된 한 줄부터 빠지고 `keep_ns` 줄은 남음. 그래도 넘으면 닫힌 이슈 결정이 빠지고, 그다음 열린 이슈의 완료 항목이 번호·종류만 남는다. 결과 길이 ≤ 몫.
   - `test_mail_block_matches_old_assemble`: 기존 `assemble` 출력 안에 `mail_block` 결과가 그대로 들어 있다(옛 카드 입력 불변).
-- [ ] **Step 2: 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_input.py -q`
-- [ ] **Step 3: 구현.** `assemble`은 `mail_block`을 부르도록만 바꾼다(출력 동일).
-- [ ] **Step 4: 통과 확인.** 이 시험과 `uv run pytest tests/features/interpretation/test_thread_cards.py tests/features/interpretation/test_input_budget.py -q`.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(interpretation): 자료 예산 묶음·다시 쌓기 판단·이슈 카드 입력 조립"`
+- [x] **Step 2: 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_input.py -q`
+- [x] **Step 3: 구현.** `assemble`은 `mail_block`을 부르도록만 바꾼다(출력 동일).
+- [x] **Step 4: 통과 확인.** 이 시험과 `uv run pytest tests/features/interpretation/test_thread_cards.py tests/features/interpretation/test_input_budget.py -q`.
+- [x] **Step 5: 커밋.** `git commit -m "feat(interpretation): 자료 예산 묶음·다시 쌓기 판단·이슈 카드 입력 조립"`
 
 ### Task 6: 이슈 카드 저장과 부분 지문
 
@@ -321,16 +321,16 @@ def progress(conn, thread_id: int, value: ThreadInput) -> tuple[int, int]       
 - 한 줄은 지금 `_save`처럼 고정한다. 본문 지문이 같은 반영 메일의 한 줄은 새 값으로 바꾸지 않는다.
 - 이슈 표는 지우고 다시 넣는다(그 스레드 행만). 손대지 않은 이슈의 글이 바뀌지 않는 것은 시험 적용이 보장한다.
 
-- [ ] **Step 1: 실패하는 시험 작성**
+- [x] **Step 1: 실패하는 시험 작성**
   - `test_save_and_load_roundtrip`: 이슈 2·이력·항목(대체 포함)·관계를 저장 → `load_card`가 같은 `IssueCard`를 돌려준다.
   - `test_partial_hash_equals_full_when_all_reflected`: `partial_hash(value, last_n) == issue_fingerprint(value.parts)`, 중간 번호면 다름.
   - `test_failure_keeps_card_and_sets_full_failed_hash`: 기존 카드가 있을 때 실패 → 이슈 표 그대로, `failed_hash == value.input_hash`.
   - `test_reflected_ignores_blank_failure_rows`: 첫 카드 실패의 빈 행은 `reflected()`에 없음.
   - `test_frozen_lines_kept_on_save`.
-- [ ] **Step 2: 실패 확인.**
-- [ ] **Step 3: 구현.**
-- [ ] **Step 4: 통과 확인.** 이 시험과 `uv run pytest tests/features/interpretation -q`.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 저장·부분 지문·진행 수"`
+- [x] **Step 2: 실패 확인.**
+- [x] **Step 3: 구현.**
+- [x] **Step 4: 통과 확인.** 이 시험과 `uv run pytest tests/features/interpretation -q`.
+- [x] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 저장·부분 지문·진행 수"`
 
 ### Task 7: 새 단계 `thread_card_issues`와 프롬프트
 
@@ -342,7 +342,7 @@ def progress(conn, thread_id: int, value: ThreadInput) -> tuple[int, int]       
 **Interfaces:**
 - Produces: 단계 `thread_card_issues`. 기본값은 `ollama`, `gemma4:e4b`, `max_tokens=3072`, `num_ctx=16384`, `thinking=False`, `retry_thinking=False`, `response_format=None`(도구 없는 경로는 Task 8이 `response_format="json"`으로 따로 부른다). `for_endpoint`는 원격(CLI·로컬 Ollama 아님)이면 `max_tokens=8192`, `num_ctx=65536`, `thinking=False`로 바꾼다.
 
-- [ ] **Step 1: 실패하는 시험 작성**
+- [x] **Step 1: 실패하는 시험 작성**
 
 ```python
 def test_issue_stage_follows_thread_card_endpoint(config_with_nvidia_thread_card):
@@ -361,14 +361,14 @@ def test_issue_stage_is_tool_stage_in_settings_api(client):
 
 (설정 API 경로·응답 꼴은 `llm_api.py`의 기존 시험을 따른다.)
 
-- [ ] **Step 2: 실패 확인.** `uv run pytest tests/core/test_llm_issue_stage.py -q`
-- [ ] **Step 3: 구현과 프롬프트.**
+- [x] **Step 2: 실패 확인.** `uv run pytest tests/core/test_llm_issue_stage.py -q`
+- [x] **Step 3: 구현과 프롬프트.**
   - 지시문(한국어)에 넣을 것: 역할, 입력 꼴(현재 카드·한 줄·새 메일), 항목 종류와 판정 기준(설계 문서 '항목 종류'), 항목 글은 주어·대상·동작이 다 들어간 한 문장, 같은 요청 재수신은 새 할 일 금지, 애매하면 새 이슈와 관련 이슈, 인용은 원문 그대로 8~200자, 열거 값, 출력 JSON 꼴(설계 문서의 예), 도구가 있으면 `submit_changes`로 끝냄.
   - 예시는 샘플과 무관한 업무 장면(사무용품 구매, 교육장 대관 등) 하나만 쓴다.
   - 재시도 지시문에는 형식 오류 때 JSON만 다시 내라는 안내를 쓴다.
   - 화면 이름은 '스레드 카드(이슈)'이고, 단계별 모델 목록의 'AI 정리' 묶음에 넣는다.
-- [ ] **Step 4: 통과 확인.** 이 시험과 `uv run pytest tests/core -q -k "llm and (stage or default)"`, `cd web && npm run typecheck`.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(llm): 이슈 카드 단계 thread_card_issues와 지시문"`
+- [x] **Step 4: 통과 확인.** 이 시험과 `uv run pytest tests/core -q -k "llm and (stage or default)"`, `cd web && npm run typecheck`.
+- [x] **Step 5: 커밋.** `git commit -m "feat(llm): 이슈 카드 단계 thread_card_issues와 지시문"`
 
 ### Task 8: 모델 호출 — 도구 없는 한 번과 LangGraph 갱신 에이전트
 
@@ -403,7 +403,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput          # Lan
 - **되돌림**: `HumanMessage`로 틀린 변경의 위치·이유를 보내고 `summary`와 고친 `changes`만 받는다. 1차의 맞는 변경 뒤에 붙여 다시 `simulate`한다. 되돌림 응답이 깨지면 1차의 맞는 변경과 1차 요약만 쓴다.
 - 이 모듈은 DB를 만지지 않는다. 실행 기록은 `runs`로 돌려주고 Task 9가 저장한다.
 
-- [ ] **Step 1: 실패하는 시험 작성** — 가짜 모델은 기존 `test_thread_cards.py`의 `Env.models`처럼 `LlmGateway(MemoryCredentialStore(), factory)`에 넣고, 차례마다 정해 둔 `AIMessage`(도구 호출은 `tool_calls=[{"name":…, "args":…, "id":…}]`)를 돌려준다.
+- [x] **Step 1: 실패하는 시험 작성** — 가짜 모델은 기존 `test_thread_cards.py`의 `Env.models`처럼 `LlmGateway(MemoryCredentialStore(), factory)`에 넣고, 차례마다 정해 둔 `AIMessage`(도구 호출은 `tool_calls=[{"name":…, "args":…, "id":…}]`)를 돌려준다.
   - `test_run_once_returns_simulated_card`: 짧은 스레드 3통, 이슈 하나 추가 응답 → `simulation.errors == ()`, 호출 1회.
   - `test_agent_lookup_limit_forces_submit_only`: 모델이 계속 `read_mail` → 9번째 호출의 tools 이름이 `["submit_changes"]`.
   - `test_agent_context_stop_forces_submit_only`: `data_budget`을 작게 → 75% 넘은 뒤 tools가 제출만.
@@ -413,10 +413,10 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput          # Lan
   - `test_return_once_then_drop`: 1차 제출에 틀린 변경 1 → 되돌림 1회 → 또 틀림 → 그 변경만 빠지고 `returned=True`, 모델 호출은 제출 2회.
   - `test_broken_return_keeps_first_valid_changes`.
   - `test_agent_runs_outside_transaction`: 가짜 모델 안에서 `assert not conn.in_transaction`(Task 9와 같이 쓰는 저장소의 쓰기 연결).
-- [ ] **Step 2: 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_agent.py -q`
-- [ ] **Step 3: 구현.**
-- [ ] **Step 4: 통과 확인.** 이 시험과 `uv run lint-imports`.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 갱신 에이전트(LangGraph)와 도구 없는 한 번 호출"`
+- [x] **Step 2: 실패 확인.** `uv run pytest tests/features/interpretation/test_issue_agent.py -q`
+- [x] **Step 3: 구현.**
+- [x] **Step 4: 통과 확인.** 이 시험과 `uv run lint-imports`.
+- [x] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 갱신 에이전트(LangGraph)와 도구 없는 한 번 호출"`
 
 ### Task 9: 묶음 한 번 처리와 조정용 명령
 
@@ -454,7 +454,7 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
   - 로컬 Ollama 단계면 기존 명령처럼 GPU 자리를 잡는다.
   - 끝나면 그 스레드의 OKF 문서는 만들지 않는다(조정 기간).
 
-- [ ] **Step 1: 실패하는 시험 작성** — 가짜 모델이 묶음마다 들어온 새 메일 번호에 맞는 응답을 만든다.
+- [x] **Step 1: 실패하는 시험 작성** — 가짜 모델이 묶음마다 들어온 새 메일 번호에 맞는 응답을 만든다.
   - `test_build_long_thread_in_batches_saves_each`: 23통(2시간 간격, 9통·8통 뒤에 15시간 간격), 짧은 본문 → 묶음 3번, 매 묶음 뒤 `progress`가 늘고, 마지막 `input_hash == issue_fingerprint(value.parts)`.
   - `test_build_resumes_after_interruption`: `max_batches=1` 뒤 다시 `build_thread` → 이어서 남은 묶음만 호출(이미 반영된 메일 번호는 새 메일로 다시 보내지 않음).
   - `test_stale_result_discarded_when_member_changes`: 가짜 모델 안에서 다른 연결로 구성원 하나를 `excluded`로 → `stale`, 이슈 표 그대로.
@@ -463,10 +463,10 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
   - `test_first_card_failure_keeps_delete_trigger_rows`: 응답이 계속 깨짐 → `thread_card.status='failed'`, `failed_hash`, 빈 `thread_card_mail` 행.
   - `test_run_counts_recorded_without_body`: 마지막 `ai_run`의 계수에 `lookups`·`dropped`가 있고 본문 글자가 없다.
   - `test_cli_prints_progress` (`tests/test_issue_card_cli.py`): 합성 데이터 폴더, 가짜 게이트웨이 주입 → 종료 코드 0, 출력에 "통 반영".
-- [ ] **Step 2: 실패 확인.**
-- [ ] **Step 3: 구현.**
-- [ ] **Step 4: 통과 확인.** 이 시험들과 `uv run pytest tests/features/interpretation -q`.
-- [ ] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 묶음 처리와 mailmgr debug issue-card"`
+- [x] **Step 2: 실패 확인.**
+- [x] **Step 3: 구현.**
+- [x] **Step 4: 통과 확인.** 이 시험들과 `uv run pytest tests/features/interpretation -q`.
+- [x] **Step 5: 커밋.** `git commit -m "feat(interpretation): 이슈 카드 묶음 처리와 mailmgr debug issue-card"`
 
 ### Task 10: 카드 탭 이슈 화면과 근거 맥락 팝업
 
@@ -485,7 +485,7 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
   - 보이지 않는 메일을 근거로 한 판단·이력·항목은 읽기 모델에서 뺀다(지금 `visible` 방식).
   - 형식 판 2 카드의 상태 배지는 `thread_card.state`(계산값)다.
 
-- [ ] **Step 1: 실패하는 시험 작성**
+- [x] **Step 1: 실패하는 시험 작성**
   - `test_detail_returns_issues_without_quotes`: 형식 판 2 카드 → `issues[0]["items"][0]`에 `quote` 키 없음, `reflected`·`total` 값.
   - `test_evidence_returns_context`: 앞뒤 2문장과 `quote`.
   - `test_evidence_404_for_hidden_mail_and_bad_ref`: 제외 메일 근거 → 404, `ref="x"` → 404(또는 400). 서버 기록에 인용 글자가 없음(`caplog`).
@@ -495,8 +495,8 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
     - ⓘ에 키보드 포커스를 두고 Enter를 누르면 팝업이 열린다.
     - 항목을 누르면 메일 보기가 열리고 주소에 `#find=`가 붙는다.
     - 해결 이슈는 접혀 있다.
-- [ ] **Step 2: 실패 확인.** `uv run pytest tests/features/viewer/test_cards.py -q`
-- [ ] **Step 3: 구현.**
+- [x] **Step 2: 실패 확인.** `uv run pytest tests/features/viewer/test_cards.py -q`
+- [x] **Step 3: 구현.**
   - `card-issues.tsx`는 설계 문서 '화면 (카드 탭)'의 배치를 따른다.
     - 열린·보류 이슈는 위에 펼치고, 해결·취소 이슈는 아래에 접는다.
     - 이슈 머리는 제목, `[미결·보류·해결·취소 · AI 판단]`이다. 판단 줄과 항목 줄 끝에 ⓘ를 둔다.
@@ -506,34 +506,48 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
   - `cards.tsx`의 `CardReading`은 `card.format >= 2`이면 '진행 상태'와 옛 항목 절 대신 `IssueList`를 보인다.
   - 머리에는 `reflected < total`이면 "N통 중 M통 반영"을, `truncated`면 "본문 일부만 본 메일이 있음"을 보인다.
   - 메일 한 줄 목록은 그대로 둔다.
-- [ ] **Step 4: 통과 확인.**
+- [x] **Step 4: 통과 확인.**
   - `uv run pytest tests/features/viewer -q`
   - `cd web && npm run lint && npm run typecheck && npm run build`
   - `MAILMGR_TEST_BROWSER=1 uv run pytest tests/features/viewer/test_cards_browser.py -n 0 -q -k issue`
-- [ ] **Step 5: 커밋.** `git commit -m "feat(viewer): 카드 탭 이슈 목록과 근거 맥락 팝업"`
+- [x] **Step 5: 커밋.** `git commit -m "feat(viewer): 카드 탭 이슈 목록과 근거 맥락 팝업"`
 
 ### Task 11: 전체 검증, 수동 확인 한 번, 문서 동기화
 
 **Files:**
 - Modify: `docs/ARCHITECTURE.md`, `overview/index.html`(OVERVIEW_GUIDE 규칙), 이 계획(진행 기록)
 
-- [ ] **Step 1: 검증 명령.** 모두 통과해야 한다. 실패하면 고친 뒤 다시 돌린다.
-  - `uv run pytest`
-  - `uv run pytest -m "slow and not timing"`
-  - `uv run pytest -m timing -n 0`
-  - `uv run ruff check .`
-  - `uv run ruff format --check .`
-  - `uv run lint-imports`
-  - `uv run mypy`
-  - `cd web && npm run lint && npm run typecheck && npm run build`
-- [ ] **Step 2: 수동 확인 한 번(실제 모델).**
+- [x] **Step 1: 검증 명령.** 모두 통과해야 한다. 실패하면 고친 뒤 다시 돌린다.
+  - `uv run pytest` (Windows `-n auto` 20워커에서 `kiwipiepy` C++ 초기화 충돌 2건 → `uv run pytest -n 8`으로 3991 passed, 178 skipped; `pst_sample` 미설치로 샘플 PST 시험 생략)
+  - `uv run pytest -m "slow and not timing"` (`-n 4`: 18 passed, 36 skipped)
+  - `uv run pytest -m timing -n 0` (57 passed, 10 skipped)
+  - `MAILMGR_TEST_BROWSER=1 uv run pytest -m "slow or not slow" tests/features/viewer/test_cards_browser.py -n 0` (2 passed)
+  - `uv run ruff check .` (통과)
+  - `uv run ruff format --check .` (602 파일 통과)
+  - `uv run lint-imports` (계약 3/3 유지, 0 위반)
+  - `uv run mypy` (288 소스 파일 오류 0)
+  - `cd web && npm run lint && npm run typecheck && npm run build` (oxlint 0경고·0오류, tsc·vite 빌드 통과)
+- [x] **Step 2: 수동 확인 한 번(실제 모델).**
   - 측정 폴더 `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206`의 `data`를 새 사본 폴더 `data-issue`로 복사한다. 원본 `data`·`data-imported`·`data-view`는 건드리지 않는다.
-  - `uv run mailmgr debug issue-card --thread 123 --data-dir <사본> --config-dir C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\config`를 한 번 돌린다.
+  - `uv run mailmgr debug issue-card --thread 123 --data-dir <사본> --config-dir C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\config`를 실행했다(일반 버그 수정 `8fd1b0e` 전 1회 + 수정 뒤 `--reset` 1회, 총 2회).
   - 표로 보고할 것: 묶음 수, 묶음별 반영 수·조회 수·변경 수·버린 변경 수, 호출 수, 시간, 마지막 `thread_card.state`, 이슈 수.
   - 내용 품질은 판정하지 않는다. 조정은 사용자가 한다. thread:227·505는 돌리지 않는다.
-- [ ] **Step 3: 화면 확인.** 8765는 다른 확인용 서버가 쓸 수 있으므로 `cd web && npm run build` 뒤 `uv run mailmgr serve --port 8775 --data-dir <사본> --config-dir …`로 띄운다. 카드 탭에서 thread:123 이슈 목록과 팝업을 캡처하고, 끝나면 서버를 끈다. 못 띄우면 그 사실과 이유를 보고한다.
-- [ ] **Step 4: 문서 동기화.** `docs/ARCHITECTURE.md`에 이슈 카드(조정 기간, 명령, 표, 단계, 화면)를 현재 구조로 쓰고, `overview/`를 맞춘다. 이 계획의 단계에 체크와 측정 표를 남긴다. `graphify update .`을 실행한다.
-- [ ] **Step 5: 마무리.** `git diff --stat`으로 시크릿·회사 메일 글이 없는지 확인하고 커밋한다(`docs: 이슈 카드 조정 기간 구조와 수동 확인 기록`). worker_done에는 아래를 넣는다.
+- [x] **Step 3: 화면 확인.** 8765는 다른 확인용 서버가 쓸 수 있으므로 `cd web && npm run build` 뒤 `uv run mailmgr serve --port 8775 --data-dir <사본> --config-dir …`로 띄워 `#cards/123`의 이슈 목록·접힘/펼침·근거 맥락 팝업·Escape 닫기·이력 토글을 Playwright로 확인하고 서버를 껐다.
+- [x] **Step 4: 문서 동기화.** `docs/ARCHITECTURE.md`에 이슈 카드(조정 기간, 명령, 표, 단계, 화면)를 현재 구조로 쓰고, `overview/`를 맞춘다. 이 계획의 단계에 체크와 측정 표를 남긴다. `graphify update .`을 실행한다.
+- [x] **Step 5: 마무리.** `git diff --stat`으로 시크릿·회사 메일 글이 없는지 확인하고 커밋한다(`docs: 이슈 카드 조정 기간 구조와 수동 확인 기록`). worker_done에는 아래를 넣는다.
   - 검증 명령 결과
   - 수동 확인 표
   - 확인하지 못한 항목
+
+## Task 11 수동 확인 기록 (2026-12-07)
+
+대상: `v1.3.3-bl1206` 사본 `data-issue`, `thread:123` (등재 16통, 모델 `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, 원격 65,536/8,192, 생각 끔). `thread:227`·`thread:505` 미실행.
+
+| 실행 | 비고 | 묶음 수 | 호출 수 | 조회 수 | 묶음별 반영·변경·버림 | 버림 이유(`ChangeError`) | 이슈 수·상태 분포 | `thread_card.state` | 시간 | 저장 여부 |
+|---|---|---:|---:|---:|---|---|---|---:|---:|---|
+| 1차 | `8fd1b0e` 전 | 2 | 4 (`ai_run` 20191~20194) | 0 | 묶음 1: 9/16 · 변경 0 · 버림 2<br>묶음 2: 16/16 · 변경 0 · 버림 4 | (수정 전 미출력; 선택 칸 JSON `null` 거부 포함) | 0 | `unknown` | 36.98s | 저장(`format=2`) |
+| 2차 | `8fd1b0e` 뒤 `--reset` | 2 | 4 (`ai_run` 20195~20198) | 0 | 묶음 1: 9/16 · 변경 0 · 버림 6<br>묶음 2: 16/16 · 변경 7 · 버림 4 | 묶음 1: 근거 인용 불일치 1, 앞 변경 실패(참조 항목 미생성) 5<br>묶음 2: 없는 항목 번호 1, 잘못된 항목 번호 2, 닫힌 이슈 항목 추가 금지 1 | 1 (`resolved`: 1; 항목 `action` open 2·`decision` 1·`fact` 2, 이력 2) | `resolved` | 51.51s | 저장(`format=2`) |
+
+### 화면 확인 (`--port 8775`, `#cards/123`)
+- API: `GET /api/cards/123` (`200`, `format=2`, `issues=1`), `GET /api/cards/123/evidence/{I1|I1-1|I1h1}` (`200`, 앞뒤 맥락·`quote`·`mail_id` 정상).
+- 브라우저(Playwright): 닫힌 이슈(`resolved`) 초기 접힘 → 클릭 펼침, 항목 5·이력 2·근거 단추 8개 렌더, 판단·항목·이력 근거 팝업 `<mark>` 강조 및 `/mail/{id}#find=` 링크 확인, `Escape`로 팝업만 닫히고 카드 상세 패널 유지(`deab87c`로 수정), 콘솔·페이지 오류 0건. 확인 뒤 8775 서버 종료 확인.
