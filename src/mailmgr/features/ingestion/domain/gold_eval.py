@@ -13,6 +13,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import pairwise
 from typing import Any
 
 from mailmgr.features.ingestion.domain.quotes import normalize_subject, similarity
@@ -27,6 +28,7 @@ GOLD_SECTIONS = frozenset(
         "resends",
         "thread_merge_cases",
         "parser_cases",
+        "complex_threads",
     }
 )
 SIGNATURE_MIN = 0.9
@@ -141,6 +143,10 @@ def parse_time(value: str | None) -> datetime | None:
 
 def _depth_bucket(depth: int) -> str:
     return "1" if depth <= 1 else "2-4" if depth <= 4 else "5+"
+
+
+def _source_thread(mail: AppMail) -> int | None:
+    return mail.source_thread_id if mail.source_thread_id is not None else mail.thread_id
 
 
 @dataclass
@@ -274,6 +280,91 @@ class _Scorer:
             return "wrong_send_count"
         if {mail.id for mail in self.mails.values() if mail.thread_id in managed} != actual:
             return "wrong_member_count"
+        return ""
+
+    def complex_threads(self) -> Item:
+        item = Item()
+        by_message: dict[str, list[AppMail]] = defaultdict(list)
+        source_members: dict[int | None, set[int]] = defaultdict(set)
+        for mail in self.mails.values():
+            if not mail.is_restored:
+                if mail.message_id:
+                    by_message[message_key(mail.message_id)].append(mail)
+                source_members[_source_thread(mail)].add(mail.id)
+        for case in self.gold.get("complex_threads", []):
+            kind = self._complex_failure(case, by_message, source_members)
+            structure = "derived" if case.get("derived") else "main"
+            item.add(not kind, oid=case["id"], mail_id=None, kind=kind, structure=structure)
+        return item
+
+    def _complex_failure(
+        self,
+        case: Mapping[str, Any],
+        by_message: Mapping[str, list[AppMail]],
+        source_members: Mapping[int | None, set[int]],
+    ) -> str:
+        by_oid: dict[str, AppMail] = {}
+        for member in case["messages"]:
+            matches = by_message.get(message_key(member["message_id"]), [])
+            if len(matches) != 1:
+                return "missing_member"
+            by_oid[member["oid"]] = matches[0]
+
+        groups = {"main": case}
+        if derived := case.get("derived"):
+            groups["derived"] = derived
+        expected_oids = [oid for group in groups.values() for oid in group["members"]]
+        if any(oid not in by_oid for oid in expected_oids):
+            return "missing_member"
+        members = {name: [by_oid[oid] for oid in group["members"]] for name, group in groups.items()}
+        origins = [{_source_thread(mail) for mail in mails} for mails in members.values()]
+        if any(len(ids) != 1 or None in ids for ids in origins):
+            return "split"
+        if len(set().union(*origins)) != len(groups):
+            return "merged"
+
+        final = case["steps"][-1]
+        if (
+            len(expected_oids) != len({mail.id for mail in by_oid.values()})
+            or set(expected_oids) != by_oid.keys()
+            or final["derived"] != len(members.get("derived", []))
+        ):
+            return "wrong_member_count"
+        for name, mails in members.items():
+            ids = {mail.id for mail in mails}
+            if len(mails) != final[name] or ids != source_members[_source_thread(mails[0])]:
+                return "wrong_member_count"
+        for name, mails in members.items():
+            ids = {mail.id for mail in mails}
+            root = by_oid.get(groups[name]["root"])
+            if root is None or [mail.id for mail in mails if mail.parent_id not in ids] != [root.id]:
+                return "wrong_root"
+
+        if any(mail.derived_from_mail_id is not None for mail in members["main"]):
+            return "missing_derivation"
+        if derived:
+            parent = by_oid.get(derived["parent"])
+            if (
+                parent is None
+                or parent not in members["main"]
+                or any(mail.derived_from_mail_id != parent.id for mail in members["derived"])
+            ):
+                return "missing_derivation"
+            if by_oid[derived["root"]].parent_id != parent.id:
+                return "missing_derivation"
+        for member in case["messages"]:
+            mail = by_oid[member["oid"]]
+            expected = message_key(member["parent_message_id"])
+            if mail.parent_id is None:
+                if expected:
+                    return "wrong_parent"
+            else:
+                actual_parent = self.mails.get(mail.parent_id)
+                if not expected or actual_parent is None or message_key(actual_parent.message_id) != expected:
+                    return "wrong_parent"
+        for mails in members.values():
+            if any(a is None or b is None or a > b for a, b in pairwise(m.sent_at for m in mails)):
+                return "wrong_order"
         return ""
 
     # --- 짝짓기 -------------------------------------------------------------
@@ -693,6 +784,8 @@ def evaluate(gold: Mapping[str, Any], mails: Sequence[AppMail]) -> dict[str, Any
     }
     if "thread_merge_cases" in gold:
         items["thread_merge_cases"] = scorer.thread_merge_cases()
+    if "complex_threads" in gold:
+        items["complex_threads"] = scorer.complex_threads()
     if "parser_cases" in gold:
         # 파서 사례 채점은 이 모듈의 자료형을 쓰므로 순환 import를 피해 여기서 읽는다.
         from mailmgr.features.ingestion.domain.gold_parser_eval import score_parser_cases
@@ -716,7 +809,7 @@ def compare(base: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
     한쪽에서만 판정된 번호(짝을 잃거나 새로 얻은 메일)는 `only_one_side`로 따로 센다.
     """
     out: dict[str, Any] = {}
-    names = (*ITEMS, "thread_merge_cases", "parser_cases")
+    names = (*ITEMS, "thread_merge_cases", "parser_cases", "complex_threads")
     for name in names:
         if name not in base.get("items", {}) and name not in new.get("items", {}) and name not in ITEMS:
             continue

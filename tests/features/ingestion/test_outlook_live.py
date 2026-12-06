@@ -10,17 +10,20 @@ import os
 import shutil
 import sys
 import time
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from mailmgr.core.jobs import JobRunner, JobState
-from mailmgr.core.store import CORE_MIGRATIONS, Store
+from mailmgr.core.store import Store
+from mailmgr.features.attachments.schema import ATTACHMENTS_MIGRATIONS
+from mailmgr.features.ingestion.domain.gold_eval import message_key
+from mailmgr.features.ingestion.gold_read import read_app_mails
 from mailmgr.features.ingestion.normalize import NORMALIZE, NormalizeJob
-from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
-from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
-from .ground_truth import check_ground_truth
+from .sample_gold import GOLD_RELEASE, assert_matches_baseline, copy_release, ingest_pst
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "win32" or os.environ.get("MAILMGR_TEST_OUTLOOK") != "1",
@@ -29,15 +32,23 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.timing
-def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
+def test_com_capture_merges_with_pst(store: Store, tmp_path: Path) -> None:
     from mailmgr.core.outlook import OutlookSession, com_retry, outlook_running
     from mailmgr.features.ingestion.adapters.outlook_com import ComFolder, OutlookMailbox
     from mailmgr.features.ingestion.com_job import COM_CAPTURE, ComCaptureJob, register_outlook
 
+    gold, psts = copy_release(GOLD_RELEASE, tmp_path)
+    inbox_name = "받은 편지함"
+    expected_copies = Counter(
+        message_key(original["message_id"])
+        for original in gold["originals"]
+        if original["in_pst"]
+        for copy in original["copies"]
+        if copy["pst"] == "recent" and copy["folder"] == inbox_name
+    )
+    assert expected_copies
     work = tmp_path / "attached.pst"
-    shutil.copyfile(sample_pst, work)
-    store = Store(tmp_path / "data")
-    store.migrate([*CORE_MIGRATIONS, *INGESTION_MIGRATIONS])
+    shutil.copyfile(psts[-1], work)
 
     session = OutlookSession.launch()
     started_by_us = session.started_by_us
@@ -45,7 +56,7 @@ def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
     com_retry(lambda: ns.AddStore(str(work)))
     try:
         st = next(s for s in ns.Stores if (s.FilePath or "").lower() == str(work).lower())
-        inbox = st.GetRootFolder().Folders["받은 편지함"]
+        inbox = st.GetRootFolder().Folders[inbox_name]
         folder = ComFolder(str(inbox.EntryID), str(st.StoreID), str(inbox.FolderPath))
         mailbox = OutlookMailbox(session)
         # 임시로 연결한 사본 PST의 항목만 수정한다. GetTable의 범주 열과 UTC 받은 시각을 확인한다.
@@ -63,7 +74,10 @@ def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
         handler = ComCaptureJob(store.blobs, lambda: (mailbox, lambda: None), pause=0)
         runner = JobRunner(store, {COM_CAPTURE: handler, NORMALIZE: NormalizeJob(store.blobs)})
         started = time.perf_counter()
-        job = runner.submit(COM_CAPTURE, {"source_id": source_id, "mode": "full", "fetch_limit": 500})
+        job = runner.submit(
+            COM_CAPTURE,
+            {"source_id": source_id, "mode": "full", "fetch_limit": sum(expected_copies.values()) + 1},
+        )
         assert runner.run(job) == JobState.DONE
         assert (
             store.writer.execute(
@@ -83,49 +97,49 @@ def test_com_capture_merges_with_pst(sample_pst: Path, tmp_path: Path) -> None:
 
     q = store.writer.execute
     assert q("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
-    assert q("SELECT COUNT(*) FROM mail").fetchone()[0] == 201
-    assert q("SELECT COUNT(*) FROM raw_object WHERE format = 'msg'").fetchone()[0] == 201
+    assert q("SELECT COUNT(*) FROM mail").fetchone()[0] == len(expected_copies)
+    assert q("SELECT COUNT(*) FROM mail_copy").fetchone()[0] == sum(expected_copies.values())
+    assert q("SELECT COUNT(*) FROM raw_object WHERE format = 'msg'").fetchone()[0] == sum(
+        expected_copies.values()
+    )
     assert (
         q("SELECT COUNT(*) FROM mail WHERE search_key IS NULL OR conversation_index IS NULL").fetchone()[0]
         == 0
     )
-    # 같은 메일을 PST로도 읽으면 메일은 그대로이고 사본만 는다
-    with store.batch() as conn:
-        pst_source = register_pst(conn, sample_pst)
-    pst = PstCaptureJob(store.blobs)
-    runner2 = JobRunner(store, {PST_CAPTURE: pst, NORMALIZE: NormalizeJob(store.blobs)})
-    assert runner2.run(runner2.submit(PST_CAPTURE, {"source_id": pst_source})) == JobState.DONE
-    pst.close()
-    assert q("SELECT COUNT(*) FROM mail").fetchone()[0] == 296
-    assert (
+    for pst in psts:
+        ingest_pst(store, pst)
+    assert q("SELECT COUNT(*) FROM job_failure").fetchone()[0] == 0
+    store.migrate(ATTACHMENTS_MIGRATIONS)
+    # 같은 발송의 COM·PST 사본은 합쳐지고 .msg가 대표 원본으로 남는다.
+    app_copies = dict(
         q(
-            "SELECT COUNT(*) FROM mail m WHERE (SELECT COUNT(*) FROM mail_copy c WHERE c.mail_id = m.id) = 2"
-        ).fetchone()[0]
-        == 201
+            "SELECT mail_id, COUNT(*) FROM mail_copy WHERE source_id = ? AND status = 'present'"
+            " GROUP BY mail_id",
+            (source_id,),
+        )
     )
-    assert runner2.run(runner2.submit(NORMALIZE)) == JobState.DONE
-    failures = [tuple(r) for r in q("SELECT stage, item_ref, error FROM job_failure")]
-    assert failures == []
-    assert (
-        q(
-            "SELECT COUNT(*) FROM thread_member tm JOIN mail m ON m.id = tm.mail_id"
-            " WHERE m.is_restored = 0 AND tm.parent_mail_id IS NOT NULL"
-        ).fetchone()[0]
-        == 200
+    mails = read_app_mails(store.writer)
+    wanted_ids = {
+        mail.id: expected_copies[key]
+        for mail in mails
+        if (key := message_key(mail.message_id)) in expected_copies
+    }
+    assert len(wanted_ids) == len(expected_copies)
+    assert app_copies == wanted_ids
+    msg_ids = {
+        mid
+        for (mid,) in q(
+            "SELECT m.id FROM mail m JOIN raw_object r ON r.id = m.canonical_raw_id WHERE r.format = 'msg'"
+        )
+    }
+    assert msg_ids == set(wanted_ids)
+    # 기준선은 PST 사본만 센다. COM 사본 수는 위에서 대조했다.
+    assert_matches_baseline(
+        gold, [replace(mail, copies=mail.copies - app_copies.get(mail.id, 0)) for mail in mails]
     )
-    # 받은 편지함 201통은 COM .msg가 대표 원본이다. .msg 본문으로도 ground truth와 맞아야 한다.
-    assert (
-        q(
-            "SELECT COUNT(*) FROM mail m JOIN raw_object r ON r.id = m.canonical_raw_id"
-            " WHERE r.format = 'msg'"
-        ).fetchone()[0]
-        == 201
-    )
-    check_ground_truth(store)
-    print(f"\nCOM 전체 목록+.msg 저장 201통: {seconds:.1f}초")
+    print(f"\nCOM 전체 목록+.msg 저장 {len(expected_copies)}통: {seconds:.1f}초")
     if started_by_us:  # 시험 전부터 켜져 있던 Outlook은 그대로 둔다
         deadline = time.time() + 30
         while outlook_running() and time.time() < deadline:
             time.sleep(1)
         assert not outlook_running(), "앱이 띄운 Outlook이 남아 있다"
-    store.close()

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
+from dataclasses import replace
 from datetime import UTC, datetime
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from mailmgr.app.ingest_eval_cli import ingest_eval_command
 from mailmgr.core.store import Store
@@ -17,6 +22,7 @@ from mailmgr.features.ingestion.domain.gold_eval import (
     evaluate,
     markdown_tables,
 )
+from mailmgr.features.ingestion.gold_read import read_app_mails
 
 SIG = "김하나 드림\n가상전자 설계팀"
 ROOT_TEXT = "다음 주 화요일 시험 일정을 공유드립니다. 시료는 두 개를 준비해 주세요."
@@ -284,11 +290,86 @@ def test_thread_merge_scores_management_and_source_classification() -> None:
 
 def test_v3_sections_are_listed_as_unscored() -> None:
     report = evaluate(
-        _gold(schema_version="ingest_gold_v3", thread_merge_cases=[], parser_cases=[], complex_threads=[]),
+        _gold(schema_version="ingest_gold_v3", complex_threads=[], parser_commit_matrix=[]),
         _perfect(),
     )
 
-    assert report["unscored_sections"] == ["complex_threads"]
+    assert report["unscored_sections"] == ["parser_commit_matrix"]
+
+
+def _complex_case() -> tuple[dict[str, Any], list[AppMail]]:
+    case = {
+        "id": "C01",
+        "root": "M1",
+        "members": ["M1", "M2", "M3"],
+        "derived": {"root": "M4", "parent": "M3", "members": ["M4"]},
+        "messages": [
+            {
+                "oid": f"M{i}",
+                "message_id": f"<M{i}@example.test>",
+                "parent_message_id": f"<M{i - 1}@example.test>" if i > 1 else None,
+                "pst": "base" if i < 3 else "recent",
+            }
+            for i in range(1, 5)
+        ],
+        "steps": [{"main": 2, "derived": 0}, {"main": 3, "derived": 1}],
+    }
+    mails = [
+        _mail(
+            i,
+            message_id=f"<m{i}@example.test>",
+            parent_id=i - 1 if i > 1 else None,
+            sent_at=datetime(2026, 8, 1, i, tzinfo=UTC),
+            source_thread_id=2 if i == 4 else 1,
+            derived_from_mail_id=3 if i == 4 else None,
+        )
+        for i in range(1, 5)
+    ]
+    return case, mails
+
+
+def test_complex_thread_matches_original_groups_even_after_management_merge() -> None:
+    case, mails = _complex_case()
+    report = evaluate(_gold(complex_threads=[case]), mails)
+
+    item = report["items"]["complex_threads"]
+    assert item["correct"] == item["total"] == 1
+    assert item["by_structure"] == {"derived": {"total": 1, "correct": 1, "rate": 1.0}}
+    baseline = evaluate(_gold(), mails)
+    assert compare(baseline, report)["complex_threads"]["only_one_side"] == ["C01"]
+
+
+@pytest.mark.parametrize(
+    ("index", "change", "kind"),
+    [
+        (0, {"message_id": None}, "missing_member"),
+        (1, {"source_thread_id": 3}, "split"),
+        (3, {"source_thread_id": 1}, "merged"),
+        (0, {"parent_id": 2}, "wrong_root"),
+        (3, {"derived_from_mail_id": 2}, "missing_derivation"),
+        (2, {"parent_id": 1}, "wrong_parent"),
+        (2, {"sent_at": datetime(2026, 8, 1, 0, tzinfo=UTC)}, "wrong_order"),
+    ],
+)
+def test_complex_thread_reports_first_failed_check(index: int, change: dict[str, Any], kind: str) -> None:
+    case, mails = _complex_case()
+    gold = _gold(complex_threads=[case])
+    baseline = evaluate(gold, mails)
+    mails[index] = replace(mails[index], **change)
+
+    report = evaluate(gold, mails)
+
+    assert report["items"]["complex_threads"]["failures"] == [{"oid": "C01", "mail_id": None, "kind": kind}]
+    assert compare(baseline, report)["complex_threads"]["broken"] == ["C01"]
+
+
+def test_complex_thread_rejects_extra_members_in_source_group() -> None:
+    case, mails = _complex_case()
+    mails.append(_mail(5, message_id="<extra@example.test>"))
+
+    report = evaluate(_gold(complex_threads=[case]), mails)
+
+    assert report["items"]["complex_threads"]["failure_kinds"] == {"wrong_member_count": 1}
 
 
 def test_compare_names_fixed_and_broken_ids() -> None:
@@ -362,7 +443,22 @@ def _insert(store: Store) -> None:
     q("INSERT INTO body_image(mail_id, seq, blob_hash, origin) VALUES (2, 0, 'logo', 'cid')")
 
 
-def test_command_reads_database_and_writes_report(store: Store, tmp_path: Path) -> None:
+def test_gold_reader_preserves_origin_without_derivation_after_merge(store: Store) -> None:
+    _insert(store)
+    q = store.writer.execute
+    q("INSERT INTO thread(id, conversation_key) VALUES (2, 'derived')")
+    q("UPDATE thread SET derived_from_mail_id = 2 WHERE id = 1")
+    q("INSERT INTO thread_origin VALUES (2, 2, NULL)")
+
+    mail = next(mail for mail in read_app_mails(store.writer) if mail.id == 2)
+
+    assert mail.source_thread_id == 2
+    assert mail.derived_from_mail_id is None
+
+
+def test_command_reads_database_and_writes_report(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _insert(store)
     release = tmp_path / "release"
     release.mkdir()
@@ -390,7 +486,10 @@ def test_command_reads_database_and_writes_report(store: Store, tmp_path: Path) 
         ],
         1.0,
     )
-    assert ingest_eval_command(store.data_dir, release, None, report_path) == 0
+    # Windows 콘솔의 CP949 출력에서도 비교까지 끝난다.
+    with TextIOWrapper(BytesIO(), encoding="cp949") as output, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", output)
+        assert ingest_eval_command(store.data_dir, release, None, report_path) == 0
 
 
 def test_command_without_gold_stops(store: Store, tmp_path: Path) -> None:

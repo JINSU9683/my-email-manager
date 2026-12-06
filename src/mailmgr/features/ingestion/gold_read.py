@@ -37,7 +37,8 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_origin'"
     ).fetchone()
     origin_columns = (
-        "COALESCE(o.thread_id, tm.thread_id), COALESCE(o.derived_from_mail_id, t.derived_from_mail_id)"
+        "COALESCE(o.thread_id, tm.thread_id),"
+        " CASE WHEN o.mail_id IS NULL THEN t.derived_from_mail_id ELSE o.derived_from_mail_id END"
         if has_origins
         else "tm.thread_id, t.derived_from_mail_id"
     )
