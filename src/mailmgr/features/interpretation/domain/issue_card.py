@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -113,6 +113,7 @@ class Simulation:
     applied: int
     corrections: tuple[Correction, ...] = ()
     temp_refs: tuple[tuple[str, str], ...] = ()
+    ignored: int = 0
 
 
 def parse_payload(data: Any, new_ns: Collection[int]) -> Payload:
@@ -392,6 +393,21 @@ def _collect_refs(change: Mapping[str, Any]) -> list[str]:
     return refs
 
 
+def _open_item_refs(ino: int, items: Iterable[IssueItem]) -> list[str]:
+    return [f"I{ino}-{it.no}" for it in items if it.kind in ("action", "open_point") and it.state == "open"]
+
+
+def missing_request_mails(card: IssueCard, mails: Sequence[Line]) -> tuple[int, ...]:
+    """이번 묶음에서 role='request'인 메일 중 action·open_point 근거로 쓰이지 않은 메일 번호."""
+    covered = {
+        item.evidence.n
+        for issue in card.issues
+        for item in issue.items
+        if item.kind in ("action", "open_point")
+    }
+    return tuple(sorted({line.n for line in mails if line.role == "request" and line.n not in covered}))
+
+
 def simulate(
     card: IssueCard,
     changes: Sequence[Mapping[str, Any]],
@@ -423,6 +439,7 @@ def simulate(
     errors: list[ChangeError] = []
     corrections: list[Correction] = []
     applied = 0
+    ignored = 0
 
     for idx, change in enumerate(changes):
         if not isinstance(change, Mapping):
@@ -492,6 +509,11 @@ def simulate(
                         if iref is not None:
                             local_temp_items[iref] = (ino, item.no)
 
+                if raw_status in ("resolved", "cancelled"):
+                    open_refs = _open_item_refs(ino, (item for item, _, _ in parsed_items))
+                    if open_refs:
+                        raise _OpError(f"열린 항목이 남아 있어 이슈를 닫을 수 없다: {', '.join(open_refs)}")
+
                 # 모두 통과했으므로 반영한다.
                 next_issue_no += 1
                 title = sanitize(raw_title, TITLE_CHARS)
@@ -530,13 +552,20 @@ def simulate(
                 raw_judgment = change.get("judgment")
                 if not isinstance(raw_status, str) or raw_status not in ISSUE_STATUSES:
                     raise _OpError("허용되지 않은 이슈 상태")
+                work = issues[ino]
+                if work.status == raw_status:
+                    ignored += 1
+                    continue
+                if raw_status in ("resolved", "cancelled"):
+                    open_refs = _open_item_refs(ino, (work.items[k] for k in sorted(work.items)))
+                    if open_refs:
+                        raise _OpError(f"열린 항목이 남아 있어 이슈를 닫을 수 없다: {', '.join(open_refs)}")
                 if not isinstance(raw_judgment, str) or not sanitize(raw_judgment, JUDGMENT_CHARS):
                     raise _OpError("판단 내용이 비어 있다")
                 ev, at = _check_evidence(
                     change, members, allowed_set, change_idx=idx, corrections=local_corrections
                 )
                 judgment = sanitize(raw_judgment, JUDGMENT_CHARS)
-                work = issues[ino]
                 work.status = raw_status
                 work.judgment = judgment
                 work.evidence = ev
@@ -615,9 +644,12 @@ def simulate(
                 item = work.items[item_no]
                 if item.kind not in ("action", "open_point"):
                     raise _OpError("상태를 바꿀 수 없는 항목 종류")
+                raw_status = change.get("status")
+                if isinstance(raw_status, str) and raw_status == item.state:
+                    ignored += 1
+                    continue
                 if item.state != "open":
                     raise _OpError("열린 상태가 아닌 항목은 다시 바꾸거나 열 수 없다")
-                raw_status = change.get("status")
                 allowed_end = ACTION_END_STATES if item.kind == "action" else OPEN_POINT_END_STATES
                 if not isinstance(raw_status, str) or raw_status not in allowed_end:
                     raise _OpError("허용되지 않은 항목 상태")
@@ -673,6 +705,7 @@ def simulate(
         applied,
         corrections=tuple(corrections),
         temp_refs=tuple(temp_refs_list),
+        ignored=ignored,
     )
 
 

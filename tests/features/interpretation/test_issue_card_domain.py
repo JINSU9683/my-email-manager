@@ -11,12 +11,13 @@ from mailmgr.features.interpretation.domain.issue_card import (
     Issue,
     IssueCard,
     IssueItem,
+    missing_request_mails,
     parse_payload,
     rename_duplicate_refs,
     simulate,
     thread_state,
 )
-from mailmgr.features.interpretation.domain.thread_card import Member
+from mailmgr.features.interpretation.domain.thread_card import Line, Member
 
 
 def _member(n: int, body: str, *, at: str = "") -> Member:
@@ -697,3 +698,184 @@ def test_rename_duplicate_refs_rewrites_redefined_and_keeps_inherited() -> None:
     assert sim.card.issues[0].items[0].state == "done"
     assert len(sim.card.issues[1].items) == 1
     assert sim.card.links == frozenset({(1, 2)})
+
+
+def test_same_status_item_and_issue_are_ignored_without_history() -> None:
+    m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
+    m2 = _member(2, "견적 검토가 완료되었습니다.")
+    done_action = IssueItem(
+        no=1,
+        kind="action",
+        text="담당자가 견적을 검토한다.",
+        evidence=Evidence(1, "교육장 대관 견적을 비교 검토합니다."),
+        state="done",
+        state_evidence=Evidence(2, "견적 검토가 완료되었습니다."),
+    )
+    issue1 = _issue_one(status="open", items=(done_action,))
+    card = IssueCard("요약", (issue1,), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "set_item_status",
+                "item": "I1-1",
+                "status": "done",
+                "mail": 2,
+                "quote": "견적 검토가 완료되었습니다.",
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "open",
+                "judgment": "여전히 열려 있다.",
+                "mail": 2,
+                "quote": "견적 검토가 완료되었습니다.",
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    assert sim.errors == ()
+    assert sim.applied == 0
+    assert sim.ignored == 2
+    assert len(sim.card.issues[0].history) == len(issue1.history)
+
+
+def test_resolve_issue_rejected_when_open_items_remain() -> None:
+    m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
+    m2 = _member(2, "대관 건을 마무리하거나 보류합니다.")
+    a1 = IssueItem(1, "action", "담당자가 견적을 제출한다.", Evidence(1, m1.source), state="open")
+    p2 = IssueItem(2, "open_point", "주차 지원 여부가 미정이다.", Evidence(1, m1.source), state="open")
+    card = IssueCard("요약", (_issue_one(status="open", items=(a1, p2)),), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "resolved",
+                "judgment": "해결 처리",
+                "mail": 2,
+                "quote": m2.source,
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "cancelled",
+                "judgment": "취소 처리",
+                "mail": 2,
+                "quote": m2.source,
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "deferred",
+                "judgment": "일단 보류",
+                "mail": 2,
+                "quote": m2.source,
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    assert len(sim.errors) == 2
+    assert "I1-1" in sim.errors[0].reason and "I1-2" in sim.errors[0].reason
+    assert "I1-1" in sim.errors[1].reason and "I1-2" in sim.errors[1].reason
+    assert sim.applied == 1
+    assert sim.card.issues[0].status == "deferred"
+
+
+def test_resolve_issue_passes_when_actions_closed_or_unknown() -> None:
+    m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
+    m2 = _member(2, "견적 제출을 완료했고 대관 건을 종결합니다.")
+    a1 = IssueItem(1, "action", "담당자가 견적을 제출한다.", Evidence(1, m1.source), state="open")
+    a2 = IssueItem(2, "action", "타 부서 확인 여부 불명.", Evidence(1, m1.source), state="unknown")
+    p3 = IssueItem(3, "open_point", "주차 여부가 확정되었다.", Evidence(1, m1.source), state="resolved")
+    card = IssueCard("요약", (_issue_one(status="open", items=(a1, a2, p3)),), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "set_item_status",
+                "item": "I1-1",
+                "status": "done",
+                "mail": 2,
+                "quote": m2.source,
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "resolved",
+                "judgment": "열린 항목을 모두 닫고 종결",
+                "mail": 2,
+                "quote": m2.source,
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    assert sim.errors == ()
+    assert sim.applied == 2
+    assert sim.card.issues[0].status == "resolved"
+
+
+def test_add_issue_resolved_with_open_item_rejected_and_cascades() -> None:
+    m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
+    card = IssueCard("요약", (_issue_one(status="open"),), frozenset())
+    sim = simulate(
+        card,
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "다과 주문",
+                "status": "resolved",
+                "judgment": "해결로 생성",
+                "mail": 1,
+                "quote": m1.source,
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "담당자가 다과를 주문한다.",
+                        "mail": 1,
+                        "quote": m1.source,
+                    }
+                ],
+            },
+            {"op": "link_issues", "a": "I1", "b": "new_1"},
+        ],
+        {1: m1},
+        {1},
+    )
+    assert len(sim.errors) == 2
+    assert "I2-1" in sim.errors[0].reason
+    assert sim.errors[1].cause_index == 0
+    assert "앞 변경 실패" in sim.errors[1].reason
+
+
+def test_missing_request_mails_checks_action_and_open_point_only() -> None:
+    ev1 = Evidence(1, "요청 1 근거 문장입니다.")
+    ev2 = Evidence(2, "요청 2 근거 문장입니다.")
+    ev3 = Evidence(3, "요청 3 근거 문장입니다.")
+    issue = Issue(
+        no=1,
+        title="안건",
+        status="open",
+        judgment="진행 중",
+        evidence=ev1,
+        opened_n=1,
+        history=(History("open", "진행 중", ev1, "2026-09-01T09:00:00Z"),),
+        items=(
+            IssueItem(1, "action", "요청 1 할 일", ev1, state="done"),
+            IssueItem(2, "open_point", "요청 2 미결", ev2, state="open"),
+            IssueItem(3, "fact", "요청 3 사실만 기록", ev3),
+        ),
+    )
+    mails = (
+        Line(1, "첫 요청", "request"),
+        Line(2, "둘째 요청", "request"),
+        Line(3, "셋째 요청", "request"),
+        Line(4, "일반 보고", "report"),
+    )
+    assert missing_request_mails(IssueCard("요약", (issue,), frozenset()), mails) == (3,)
