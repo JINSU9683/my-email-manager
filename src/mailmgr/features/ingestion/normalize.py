@@ -105,10 +105,11 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 25: 두 갈래(23·24와 master 23)를 합침. 어느 쪽 데이터든 한 번 다시 정규화한다
 # 26: 서명 경계의 머리 없는 인용에 원본에 머리 없음 표시(body_block.header_absent)
 # 27: 시간대 없는 인용 머리에 인용한 사람의 알려진 시간대(전송 헤더 Date, 그 사람이 쓴 머리) 후보(quoter_tz)
+# 28: 인용한 사람의 시간대 근거에 그 사람이 쓴 시간대 있는 머리, 복원 메일 시각도 전송 헤더 Date 시간대로
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 27
+NORMALIZER_VERSION = 28
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -221,6 +222,7 @@ class Normalizer:
         self._new_text_cache: dict[int, str] = {}
         # 주소별 시간대 근거(인용한 사람의 시간대 후보)
         self._offset_cache: dict[str, frozenset[int]] = {}
+        self._transport_cache: dict[str, frozenset[int]] = {}
         self.lookup = lookup
         self.signature_anchors = signature_anchors
         self.timing = NormalizeTiming()
@@ -413,7 +415,8 @@ class Normalizer:
             if original is None:
                 # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
                 restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
-                restored = self._restored_mail(seg, mail["subject"]) if restorable else None
+                offset = self._restore_offset(seg.header, writer, frozenset(in_mail.get(writer or "", ())))
+                restored = self._restored_mail(seg, mail["subject"], offset) if restorable else None
                 blocks.append(Block("quote", seg.text, restored, seg.header, seg.header_absent))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
@@ -560,18 +563,18 @@ class Normalizer:
         self._new_text_cache[mail_id] = text
         return text
 
-    def _restored_mail(self, seg: Segment, parent_subject: str | None = None) -> int:
+    def _restored_mail(
+        self, seg: Segment, parent_subject: str | None = None, quoter_offset: int | None = None
+    ) -> int:
+        """인용에서 메일을 복원한다. `quoter_offset`은 머리를 쓴 사람의 시간대(수집 설계 "복원 시각")다."""
         h = seg.header or QuoteHeader(raw="")
-        sent = self._to_utc(h.sent_local, h.sent_offset) if h.sent_local else None
-        key_src = "\x1f".join(
-            [
-                (h.sender_address or h.sender_name or ""),
-                sent or "",
-                normalize_subject(h.subject),
-                seg.text.strip(),
-            ]
-        )
-        key = hashlib.sha256(key_src.encode()).hexdigest()
+        offset = quoter_offset if quoter_offset is not None else h.sent_offset
+        sent = self._to_utc(h.sent_local, offset) if h.sent_local else None
+        key = self._restored_key(h, sent, seg.text)
+        # 스레드 합치기 별칭은 바뀌기 전 키(PC 시간대로 읽은 시각)로 저장돼 있을 수 있다
+        aliases = [key]
+        if quoter_offset is not None and h.sent_local is not None:
+            aliases.append(self._restored_key(h, self._to_utc(h.sent_local, h.sent_offset), seg.text))
         row = self.conn.execute("SELECT id FROM mail WHERE restored_key = ?", (key,)).fetchone()
         if row is None:
             # 제목 보정 전의 키도 유지한다. 같은 머리글·본문이면 뒤에 같은 인용을 읽어도 복제하지 않는다.
@@ -593,8 +596,9 @@ class Normalizer:
             return int(row["id"])
         alias = self.conn.execute(
             "SELECT m.id FROM merged_restoration r JOIN mail m ON m.id=r.replacement_id"
-            " JOIN thread_merge d ON d.id=r.merge_id WHERE d.state='approved' AND r.restored_key=?",
-            (key,),
+            " JOIN thread_merge d ON d.id=r.merge_id WHERE d.state='approved' AND r.restored_key IN (?, ?)"
+            " ORDER BY r.restored_key = ? DESC LIMIT 1",
+            (aliases[0], aliases[-1], key),
         ).fetchone()
         if alias is not None:
             return int(alias[0])
@@ -628,6 +632,16 @@ class Normalizer:
         refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
         return mail_id
+
+    @staticmethod
+    def _restored_key(h: QuoteHeader, sent: str | None, text: str) -> str:
+        parts = [
+            (h.sender_address or h.sender_name or ""),
+            sent or "",
+            normalize_subject(h.subject),
+            text.strip(),
+        ]
+        return hashlib.sha256(chr(0x1F).join(parts).encode()).hexdigest()
 
     def _restored_recipients(self, mail_id: int, header: QuoteHeader) -> bool:
         if self.conn.execute("SELECT 1 FROM recipient WHERE mail_id=? LIMIT 1", (mail_id,)).fetchone():
@@ -1009,9 +1023,15 @@ class Normalizer:
         저장된 인용 조각 가운데 이 사람이 쓴 머리에 적힌 시간대.
         """
         key = address.casefold()
-        if key in self._offset_cache:
-            return self._offset_cache[key]
-        seen: set[int] = self._written_offsets(key)
+        if key not in self._offset_cache:
+            self._offset_cache[key] = self._transport_offsets(key) | self._written_offsets(key)
+        return self._offset_cache[key]
+
+    def _transport_offsets(self, key: str) -> frozenset[int]:
+        """이 주소가 보낸 메일함 메일(최근 5통)의 전송 헤더 Date 시간대."""
+        if key in self._transport_cache:
+            return self._transport_cache[key]
+        seen: set[int] = set()
         rows = self.conn.execute(
             "SELECT * FROM mail WHERE is_restored = 0 AND lower(sender_address) = ?"
             " ORDER BY sent_at DESC, id DESC LIMIT 5",
@@ -1026,8 +1046,21 @@ class Normalizer:
             if (offset := transport_offset(headers)) is not None:
                 seen.add(offset)
         found = frozenset(seen)
-        self._offset_cache[key] = found
+        self._transport_cache[key] = found
         return found
+
+    def _restore_offset(
+        self, h: QuoteHeader | None, quoter: str | None, in_mail: frozenset[int]
+    ) -> int | None:
+        """복원 메일 시각을 읽을 인용한 사람의 시간대. 전송 헤더 Date 근거가 하나로 모이고 다른 근거도 같으며
+        PC 시간대와 다를 때만(2026-12-06 사용자 결정, 수집 설계 "복원 시각"). 아니면 None(머리대로)."""
+        if h is None or h.sent_local is None or h.sent_offset is not None or not quoter:
+            return None
+        transport = self._transport_offsets(quoter.casefold())
+        if len(transport) != 1 or (self._known_offsets(quoter) | in_mail) != transport:
+            return None
+        offset = next(iter(transport))
+        return None if offset == self._pc_offset(h.sent_local) else offset
 
     def _written_offsets(self, key: str) -> set[int]:
         """저장된 인용 조각에서 이 사람이 쓴 머리에 적힌 시간대.

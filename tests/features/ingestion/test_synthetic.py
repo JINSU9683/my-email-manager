@@ -928,3 +928,121 @@ def test_quoter_offset_from_another_header_in_the_same_mail(env: tuple[Store, Ca
     )
     _norm(store, orig, fwd)
     assert _quoted(store, fwd)[1] == (orig, 0)
+
+
+# ── 복원 시각에도 인용한 사람의 시간대(2026-12-06 사용자 결정, 판 28) ─────────────────────
+def _restored_times(store: Store, mail_id: int) -> list[str]:
+    rows = store.writer.execute(
+        "SELECT m.sent_at FROM body_block b JOIN mail m ON m.id = b.quoted_mail_id"
+        " WHERE b.mail_id = ? AND b.kind = 'quote' AND m.is_restored = 1 ORDER BY b.seq",
+        (mail_id,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+@pytest.mark.parametrize(
+    ("transport", "header_evidence", "sent"),
+    [
+        ("Mon, 2 Mar 2026 18:00:00 +0100", False, "2026-03-02T01:00:00Z"),  # 근거: 전송 헤더 +01:00
+        (None, False, "2026-03-01T17:00:00Z"),  # 근거 없음: PC 시간대(KST)
+        (None, True, "2026-03-01T17:00:00Z"),  # 인용 머리 근거만으로는 복원 시각을 바꾸지 않는다
+    ],
+    ids=["transport-offset", "no-evidence", "header-evidence-only"],
+)
+def test_restored_mail_time_uses_quoter_transport_offset(
+    env: tuple[Store, Capturer, Scan, int], transport: str | None, header_evidence: bool, sent: str
+) -> None:
+    store, cap, scan, f = env
+    ids = []
+    if header_evidence:
+        ids.append(
+            put(
+                cap,
+                scan,
+                f,
+                mail(
+                    "r-ev",
+                    subject="FW: 부품 목록",
+                    sender=MARTIN,
+                    to=[LEE],
+                    minutes=3,
+                    html=_tz_header_html(
+                        "FYI",
+                        "Anna Keller",
+                        "anna@example.test",
+                        "February 20, 2026 at 9:00:00 AM GMT+1",
+                        "부품",
+                        "목록",
+                    ),
+                ),
+            )
+        )
+    reply = _martin_reply(cap, scan, f, transport)  # 원본(박지훈의 메일)은 메일함에 없다
+    _norm(store, *ids, reply)
+    assert _restored_times(store, reply) == [sent]
+
+
+def test_same_send_quoted_in_two_time_zones_is_restored_once(env: tuple[Store, Capturer, Scan, int]) -> None:
+    # 같은 발송을 Martin(+01:00, 근거 있음)과 이수연(PC 시간대)이 각자 시간대로 인용했다 → 복원 메일 하나
+    store, cap, scan, f = env
+    martin = _martin_reply(cap, scan, f, "Mon, 2 Mar 2026 18:00:00 +0100")
+    lee = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "r-lee",
+            subject="RE: 시험 일정",
+            sender=LEE,
+            to=[PARK],
+            minutes=1100,
+            html=html_reply(
+                "확인했습니다.",
+                [
+                    (
+                        "박지훈",
+                        "park@example.test",
+                        "2026년 3월 2일 월요일 오전 10:00",
+                        f"시험 일정\n{_SCHEDULE}",
+                    )
+                ],
+            ),
+        ),
+    )
+    _norm(store, martin, lee)
+    restored = {
+        r[0]
+        for r in store.writer.execute(
+            "SELECT quoted_mail_id FROM body_block WHERE mail_id IN (?, ?) AND kind = 'quote'", (martin, lee)
+        )
+    }
+    assert len(restored) == 1
+    assert _restored_times(store, martin) == _restored_times(store, lee) == ["2026-03-02T01:00:00Z"]
+
+
+def test_quoter_tz_restoration_still_finds_merge_alias_by_old_key(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    # 스레드 합치기로 승인된 복원 별칭은 판 28 전 키(PC 시간대 시각)로 저장돼 있다
+    import hashlib
+
+    store, cap, scan, f = env
+    keeper = put(
+        cap,
+        scan,
+        f,
+        mail("r-keep", subject="시험 일정", sender=PARK, to=[MARTIN], minutes=7, html="<p>대표</p>"),
+    )
+    _norm(store, keeper)
+    old_key = hashlib.sha256(
+        "\x1f".join(["park@example.test", "2026-03-01T17:00:00Z", "시험 일정", _SCHEDULE]).encode()
+    ).hexdigest()
+    conn = store.writer
+    conn.execute(
+        "INSERT INTO thread_merge (id, source_id, representative_id, state, basis, changed_at)"
+        " VALUES (1, 900, 901, 'approved', 'same_send', '2026-03-03T00:00:00Z')"
+    )
+    conn.execute("INSERT INTO merged_restoration VALUES (950, 1, ?, ?, '{}')", (keeper, old_key))
+    reply = _martin_reply(cap, scan, f, "Mon, 2 Mar 2026 18:00:00 +0100")
+    _norm(store, reply)
+    assert _quoted(store, reply) == [(keeper, 0)]
