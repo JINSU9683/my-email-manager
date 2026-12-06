@@ -3,7 +3,7 @@ type: Design
 title: 메일 뷰어
 description: 메일함 목록(2단 화면, 스레드 접기, 필터, 커서 불러오기)과 원본 본문(HTML·RTF·텍스트)을 Outlook과 같은 모양으로 보여 주는 방법, 본문 이미지·첨부 미리보기, 외부 이미지 표시 설정과 스크립트 격리, 근거 위치 강조, 스레드 카드 탭
 status: accepted
-last_updated: 2026-11-22
+last_updated: 2026-12-06
 ---
 
 # 메일 뷰어
@@ -92,8 +92,8 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 | `features.viewer.cards` | 목록 줄·상세·거르기·커서 정의와 `CardQueryPort` |
 | `features.interpretation` 읽기 함수(`card_read.py`) | 카드 목록 후보(상태·실패·요약 글자 거르기, 항목 종류별 수)와 상세(요약, 상태와 근거, 메일 한 줄·역할, 항목 전체, 방식·모델·만든 시각·`mail_count`·`truncated`)를 읽는다. 질문용 `qa_read.thread_card`(상태를 읽지 않음)와 따로 둔다 |
 | `app/cards.py` | 대상 메일과 스레드 정보, interpretation의 카드 읽기 함수, 메일 저장소의 즐겨찾기를 합친다 |
-| `app/viewer_api.py` | `GET /api/cards`로 목록, `GET /api/cards/{thread_id}`로 상세, `PUT /api/cards/{thread_id}/favorite`로 즐겨찾기를 저장한다. 앱의 Host·Origin 검사를 거친다 |
-| `web/src/cards.tsx` | 보드와 목록에 검색·정렬·상세를 연결한다. 목록은 `mail-list.tsx`의 행을 재사용한다 |
+| `app/viewer_api.py` | `GET /api/cards`로 목록, `GET /api/cards/{thread_id}`로 상세, `GET /api/cards/{thread_id}/evidence/{ref}`로 이슈 근거 맥락(앞뒤 2문장), `PUT /api/cards/{thread_id}/favorite`로 즐겨찾기를 저장한다. 앱의 Host·Origin 검사를 거친다 |
+| `web/src/cards.tsx` | 보드와 목록에 검색·정렬·상세를 연결한다. 목록은 `mail-list.tsx`의 행을 재사용한다. 이슈가 있는 카드(`format>=2`)는 `card-issues.tsx`의 이슈 화면과 근거 맥락 팝업으로 보인다([이슈 카드 설계](thread-card-issues-design.md#화면-카드-탭)) |
 
 ### 질의
 
@@ -110,6 +110,7 @@ viewer는 ingestion을 import하지 않는다. 조립 계층이 `MailReadPort` �
 - 2단·1단 전환, ↑/↓ 이동, 주소(`#cards/{스레드 번호}` + 거르기 쿼리) 유지는 메일함과 같다.
 - 메일 줄을 누르면 그 메일을 뷰어로 연다(`#mail/{번호}`). 근거 문장을 누르면 질문 탭의 출처 열기와 같은 방법(`/mail/{번호}#…` 근거 매개변수)으로 열어 근거 문장을 강조한다.
 - 진행 상태·완료 여부에는 "AI 판단" 표시를 붙이고, 상세 맨 위에 "AI가 만든 카드입니다. 원문과 다를 수 있습니다"를 늘 보인다.
+- **이슈 카드 화면(조정 기간 혼합)**: `format>=2` 카드는 상세 JSON에 `format`, `issues`, `reflected`, `total`을 싣고 원문 인용은 보내지 않는다. 열린·보류 이슈를 위에 펼치고 해결·취소 이슈는 아래에 접는다. 근거 맥락은 `GET /api/cards/{thread_id}/evidence/{ref}`로 메일 글자를 주소·로그에 남기지 않고 앞뒤 2문장(600자 이내)을 가져와 팝업으로 보이며, 보이지 않는 메일이면 404를 돌려준다. 자세한 배치와 규칙은 [이슈 단위 스레드 카드 설계](thread-card-issues-design.md#화면-카드-탭)를 따른다.
 
 #### 대시보드
 

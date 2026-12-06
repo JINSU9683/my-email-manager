@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-12-02
+last_updated: 2026-12-06
 ---
 
 # 데이터 모델
@@ -115,8 +115,12 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `scan_reading` | interpretation | 스캔 PDF를 비전 모델로 읽은 중간 결과(해시 단위). 해석 시간대가 끝나 첨부 설명 전에 멈춰도 다음 날 쪽을 다시 읽지 않게 한다 | `blob_hash`, `status`(done·refused·failed), `scan_text`, `model`, `ai_run_id`, `attempts` |
 | `mail_interpretation` | interpretation | 메일 요약과 해석 상태(메일 단위) | `mail_id`, `status`(done·failed), `summary`(100자 이내), `summary_method`(llm·body·record_only), `input_hash`(입력 지문), `model`, `ai_run_id` |
 | `thread_card` | interpretation | 스레드 카드(P3, 해석 마이그레이션 4) | `thread_id` PK → `thread` ON DELETE CASCADE, `status`(done·failed), `method`(llm·rule), `summary`, `state`(open·resolved·unknown), `state_mail_id`, `state_quote`, `input_hash`, `failed_hash`(다시 만들기에 실패한 입력의 지문), `format`, `mail_count`, `truncated`, `dropped`, `model`, `ai_run_id`, `created_at` |
-| `thread_card_mail` | interpretation | 카드의 메일별 한 줄 | `thread_id` → `thread_card` ON DELETE CASCADE, `mail_id`(메일 참조 없음: 삭제 이벤트 때 스레드를 찾으려고), `line`, `role`, `body_hash` |
-| `thread_card_item` | interpretation | 결정·변경·결과·액션 아이템 후보 | `thread_id` → `thread_card` ON DELETE CASCADE, `seq`, `kind`, `text`, `owner`, `due`, `mail_id`, `quote`(새 본문에서 확인된 근거 문장), `item_state`, `state_mail_id`, `state_quote` |
+| `thread_card_mail` | interpretation | 카드의 메일별 한 줄 | `thread_id` → `thread_card` ON DELETE CASCADE, `mail_id`(메일 참조 없음: 삭제 이벤트 때 스레드를 찾으려고), `line`, `role`, `body_hash`, `file_hash`(해석 마이그레이션 8) |
+| `thread_card_item` | interpretation | 결정·변경·결과·액션 아이템 후보(형식 판 1) | `thread_id` → `thread_card` ON DELETE CASCADE, `seq`, `kind`, `text`, `owner`, `due`, `mail_id`, `quote`(새 본문에서 확인된 근거 문장), `item_state`, `state_mail_id`, `state_quote` |
+| `thread_card_issue` | interpretation | 스레드 카드의 이슈 목록(형식 판 2, 해석 마이그레이션 8, [이슈 카드 설계](thread-card-issues-design.md)) | `thread_id` → `thread_card` ON DELETE CASCADE, `no`, `title`, `status`(open·resolved·deferred·cancelled), `judgment`, `mail_id`, `quote`, `opened_mail_id`, `updated_at` |
+| `thread_card_issue_history` | interpretation | 이슈 상태 변경 이력(해석 마이그레이션 8) | `thread_id`, `issue_no` → `thread_card_issue` ON DELETE CASCADE, `seq`, `status`, `reason`, `mail_id`, `quote`, `at` |
+| `thread_card_issue_item` | interpretation | 이슈의 결정·할 일·미결/향후·사실 항목(해석 마이그레이션 8) | `thread_id`, `issue_no` → `thread_card_issue` ON DELETE CASCADE, `item_no`, `kind`, `text`, `mail_id`, `quote`, `owner`, `due`, `direction`, `item_state`, `state_mail_id`, `state_quote`, `replaces_issue_no`, `replaces_item_no` |
+| `thread_card_issue_link` | interpretation | 관련 이슈 연결(해석 마이그레이션 8) | `thread_id`, `a`, `b`(양쪽 → `thread_card_issue` ON DELETE CASCADE, `a < b`) |
 | `signature_fields` | interpretation | 서명 칸(서명 해시 단위, 해석 마이그레이션 7). 없으면 읽는 쪽이 규칙으로 나눈다 | `sig_hash` PK, `org`, `dept`, `title`, `method`(llm·rule), `status`(done·failed), `model`, `ai_run_id`, `prompt_version`, `updated_at` |
 | `file_relation` | interpretation | 이미지·첨부와 본문의 관계(메일 × 해시) | `mail_id`, `blob_hash`, `kind`(image·attachment), `seq`, `relation`, `status`(done·failed), `method`(llm·rule. 규칙은 인용 부분에만 있는 이미지, P3 해석 마이그레이션 5) |
 | `index_source` | search | 색인한 소유와 입력 지문 | `owner_kind`(mail·attachment·image·이후 thread_summary 등), `owner_key`(메일 번호 또는 파일 해시), `input_hash`, `raw_input_hash`(형태소 분석 전 입력 요약값, 훑기 거르기용), `triage_state`, `embed_model`, `indexed_at` |
