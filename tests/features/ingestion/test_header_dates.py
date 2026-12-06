@@ -6,12 +6,12 @@ from datetime import UTC, datetime
 
 import pytest
 
+from mailmgr.features.ingestion.domain.quote_boundary import split_text
 from mailmgr.features.ingestion.domain.quotes import (
     Segment,
     parse_date,
     parse_datetime,
     parse_header,
-    split_text,
 )
 from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION, Normalizer
 
@@ -270,7 +270,8 @@ def test_long_gap_after_date_does_not_stall(head: str, tail: str) -> None:
 
     script = (
         "import sys, time\n"
-        "from mailmgr.features.ingestion.domain.quotes import parse_date, split_text\n"
+        "from mailmgr.features.ingestion.domain.quote_boundary import split_text\n"
+        "from mailmgr.features.ingestion.domain.quotes import parse_date\n"
         "line = sys.argv[1] + ' ' * 20000 + sys.argv[2]\n"
         "started = time.perf_counter()\n"
         "parse_date(line)\n"

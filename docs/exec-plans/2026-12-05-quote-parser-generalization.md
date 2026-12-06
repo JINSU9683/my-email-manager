@@ -262,7 +262,7 @@ RTF·평문 ─┘          ▲                       │
 ### 3단계: 날짜·사람 해석기 (2026-12-05 완료)
 
 - [x] `domain/when.py`의 `parse_when(text, lost=, whole=) -> When(local, offset, alternatives)`가 보낸 날짜 항목, 발신 줄 괄호(`_SENDER_DATE_RE` 없앰, 괄호 글 전체가 날짜일 때 `whole=True`), 깨진 날짜(`_lost_date` 없앰, `lost=True`), 한 줄 머리글, Lotus 전달 줄을 모두 읽는다. 범위 시각은 앞 시각, 둘째 시각 뒤 시간대도 읽는다. 후보는 `day_month`(`/` 날짜의 두 수가 모두 12 이하이고 다를 때)와 `hour_lost`(기존 12시간 규칙)다. `QuoteHeader.sent_hour_ambiguous`는 `sent_alternatives`로 바꿨다.
-- [x] `domain/people.py`의 `parse_person`·`parse_people`·`parse_sender`: `[mailto:주소]`·`<mailto:주소>`·`< 주소 >`, `]` 뒤 쉼표 나누기, `On Behalf Of`(`QuoteHeader.sender_representing`), 발신 줄 괄호 시각. `quotes.py`는 `Person`·`parse_people`을 다시 내보낸다.
+- [x] `domain/people.py`의 `parse_person`·`parse_people`·`parse_sender`: `[mailto:주소]`·`<mailto:주소>`·`< 주소 >`, `]` 뒤 쉼표 나누기, `On Behalf Of`(`QuoteHeader.sender_representing`), 발신 줄 괄호 시각. 이 단계에서는 `quotes.py`가 `Person`·`parse_people`을 다시 내보냈다.
 - [x] 원본 찾기(`Normalizer._original_by_header`): 보낸 사람(주소, 없으면 이름) → 담당자 순서. 일/월 후보가 있으면 제목이 있어야 하고 한 해석에서만 원본이 나와야 잇는다(설계 문서 12-04 후속 과제 해결). 12시간 후보는 기존대로 앞 시각부터 찾는다.
 - [x] 시험: `test_when.py`, `test_people.py`, `test_lookup_candidates.py`(일/월 오연결 막기, 담당자 이름 찾기, 대리인 우선), `test_header_matrix.py` 값 축(날짜 11종 × 보낸 사람 8종 × 그릇 10종).
 - [x] 합성 기준선(v1.2.0 사본 1,135통, 읽기만) 대비 인용 결과 변화 없음. 회사 PC 실패 합성 재현 7번(On Behalf Of)은 보낸 사람이 대리인 이름만 남는다.
@@ -399,7 +399,18 @@ RTF·평문 ─┘          ▲                       │
 - [x] `NORMALIZER_VERSION` 21 → 22. 판 주석의 21은 계획 전 커밋(f81de42) 내용으로 되돌리고, 1~4c단계 동작을 22에 적었다. 판이 22보다 낮은 메일은 기존 정규화 작업(`normalizer_version < 22`)이 저장된 원본으로 다시 정규화한다. master가 판 20이라 병합하면 기존 데이터는 한 번 다시 정규화된다.
 - [x] v1.3.1(master 판 20 사본 `data-v131-master`를 판 22로 다시 정규화한 `data-v131-v22`, 보고서 `v131-v22.json`, 기준 `v131-pw.json`): 틀리게 바뀐 항목 0. 서명 76.5%→99.8%, 새 본문 79.8%→99.8%, 인용 잇기 97.1% 그대로(맞게 1), 복원 88.2%→89.2%, 스레드 96.3%→96.5%. 파서 사례 23/23(`v131-parser-cases-v22.json`).
 - [x] v1.2.0(측정 저장소 사본 두 개를 master 소스 판 20과 이 브랜치 판 22로 각각 다시 정규화, `parser-gen/data-v120-m20`·`data-v120-v22`): 인용 1,299, 실제 메일 연결 1,198, 복원 메일 연결 99, 연결 못 함 2, 복원 메일 75가 모두 같다. 서명 있는 메일 751 → 1,033. 인용 스냅숏은 1,135통 조각이 그대로이고 파싱 실패 5 → 1(머리를 새로 읽음 3, 원본에 없음 1).
-- 수용 기준 점검(5절): 기존 시험 통과. 샘플 296통 ground truth 일치(`test_matches_ground_truth`, 샘플 PST를 잠시 두고 빠른 3,880·slow 50·timing 58 통과). v1.3.1 파서 몫 실패 0. v1.2.0 연결·복원 수가 줄지 않음. 변형 조합·시간 안전 시험 통과. 회사 PC 수치는 사용자 측정이 남았다. 코드 기준: 머리 블록은 `read_header`, 날짜는 `parse_when` 하나다. `quotes.py`에서 날짜(`when.py`)·사람(`people.py`)·항목 상태(`header_status.py`)를 떼었고, 줄 모델·항목 이름·경계의 모듈 분리는 남았다.
+- 수용 기준 점검(5절): 기존 시험 통과. 샘플 296통 ground truth 일치(`test_matches_ground_truth`, 샘플 PST를 잠시 두고 빠른 3,880·slow 50·timing 58 통과). v1.3.1 파서 몫 실패 0. v1.2.0 연결·복원 수가 줄지 않음. 변형 조합·시간 안전 시험 통과. 회사 PC 수치는 사용자 측정이 남았다. 코드 기준: 머리 블록은 `read_header`, 날짜는 `parse_when` 하나다. 날짜(`when.py`)·사람(`people.py`)·항목 상태(`header_status.py`)를 떼었고, 아래 후속 작업에서 줄 처리·항목 이름·글자 경계의 모듈 분리도 완료했다.
+
+#### 결과를 유지하는 모듈 분리 (2026-12-06)
+
+이 단계는 정규화 판 29의 코드를 위치만 바꾼다. 2-1절의 `LogicalLine` 자료형 도입은 입력·위치 표현을 바꾸는 별도 작업이므로 기존 문자열 줄과 줄 번호를 유지한다. 2-6절의 HTML 후보 판정은 DOM 탐색과 조각 이동 순서에 의존하므로 `html.py`에 두고, 같은 파일이 쓰는 글자 경계 규칙을 도메인에서 분리한다.
+
+- [x] 1. `domain/quote_lines.py`로 머리 줄 꾸밈 제거(`plain_line`), 머리 값 정리(`header_value`), 인용 표시 한 겹 제거(`unquote`), 본문 줄 비교 키(`normalize_line`)를 옮겼다. `quotes.py`와 `same_send.py`가 새 위치를 참조한다.
+- [x] 2. `domain/quote_labels.py`로 `Label`, `read_label`, `header_field`, `header_starts`와 깨진 이름 읽기를 옮겼다. 머리 블록과 끼워 넣은 답변 판정은 각각 `line_key`, `lost_parts`를 새 위치에서 사용한다. `html.py`, `header_status.py`와 시험의 호출 경로를 바꾸고 기존 `Person`·`parse_people` 재수출을 제거했다.
+- [x] 3. `domain/quote_boundary.py`로 글자 경계 후보와 판정, 중첩 조각 분리·병합을 옮겼다. 공개 함수 `split_text`, `split_nested`, `attach_wrote_lines`는 `html.py`와 시험에서 새 위치로 가져온다. `quotes.py`에는 `QuoteHeader`·`Segment`, 머리 블록 읽기와 값 해석, 원본 찾기용 비교·시간대 근거 함수가 남는다.
+- [x] 4. `ARCHITECTURE.md`의 정규화 설명을 갱신한 뒤 `overview/index.html`에 반영했다. v1.3.3 사본을 master와 분리 브랜치에서 각각 읽은 인용 스냅숏을 비교해 메일 1,306통과 인용 2,832개에 차이 0을 확인했다. 같은 사본을 다시 정규화한 뒤 판 29 기준과 비교해 채점 12항목의 비율이 같고 틀리게 바뀐 항목이 0건임을 확인했다.
+
+의존 방향은 `html.py` → `quote_boundary.py` → `quotes.py` → `quote_labels.py` → `quote_lines.py`다. 경계 코드도 줄 처리를 직접 쓰고, 항목 이름에서 깨진 날짜 값은 `when.py`에 맡긴다. 머리 블록은 경계 모듈에 의존하지 않고 세 새 모듈은 도메인 안에 둔다. `lint-imports`의 계층·기능 독립·도메인 순수성 계약을 유지한다. 1~3은 한 모듈씩 커밋하고 각 커밋 직후 `uv run pytest`를 실행한다.
 
 ### v1.3.2 남은 파서 실패 (2026-12-06, 조정자 지시)
 

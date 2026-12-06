@@ -6,7 +6,8 @@ from datetime import datetime
 
 import pytest
 
-from mailmgr.features.ingestion.domain.quotes import parse_header, split_text
+from mailmgr.features.ingestion.domain.quote_boundary import split_text
+from mailmgr.features.ingestion.domain.quotes import parse_header
 from mailmgr.features.ingestion.html import markdown_of, split_html
 
 MEETING = (

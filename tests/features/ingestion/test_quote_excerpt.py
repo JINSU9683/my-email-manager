@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from mailmgr.features.ingestion.body import Body
-from mailmgr.features.ingestion.domain.quotes import Segment, split_text
+from mailmgr.features.ingestion.domain.quote_boundary import split_text
+from mailmgr.features.ingestion.domain.quotes import Segment
 from mailmgr.features.ingestion.excerpt import quote_excerpt
 from mailmgr.features.ingestion.html import markdown_of, marker_offsets, split_html
 

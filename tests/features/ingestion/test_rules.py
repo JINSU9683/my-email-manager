@@ -4,12 +4,12 @@ from datetime import datetime
 
 import pytest
 
+from mailmgr.features.ingestion.domain.quote_boundary import split_text
 from mailmgr.features.ingestion.domain.quotes import (
     interleaved_lines,
     normalize_subject,
     parse_date,
     parse_header,
-    split_text,
 )
 from mailmgr.features.ingestion.domain.threads import (
     conversation_key,
@@ -270,7 +270,8 @@ def test_html_plain_blockquote_after_wrote_line_is_split_from_new_body() -> None
 
 
 def test_headerless_quote_starting_with_wrote_line_uses_it() -> None:
-    from mailmgr.features.ingestion.domain.quotes import QuoteHeader, Segment, split_nested
+    from mailmgr.features.ingestion.domain.quote_boundary import split_nested
+    from mailmgr.features.ingestion.domain.quotes import QuoteHeader, Segment
 
     text = "2026. 8. 18. 오전 9:10, 최가상 <minjae@x.example> 작성:\n\n고견본 님, 공유합니다."
     segs = split_nested([Segment("new", "새 본문"), Segment("quote", text, QuoteHeader(raw=""))])

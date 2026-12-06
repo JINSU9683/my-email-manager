@@ -38,9 +38,9 @@ from mailmgr.features.ingestion.adapters.msg_file import parse_msg
 from mailmgr.features.ingestion.body import PICT_TOKEN_RE, Body, extract_body
 from mailmgr.features.ingestion.contacts import backfill_contacts, refresh_contacts
 from mailmgr.features.ingestion.domain.headers import auto_markers
+from mailmgr.features.ingestion.domain.people import Person
 from mailmgr.features.ingestion.domain.props import PR_TRANSPORT_HEADERS, MessageBag, iso_utc
 from mailmgr.features.ingestion.domain.quotes import (
-    Person,
     QuoteHeader,
     Segment,
     header_writers,
