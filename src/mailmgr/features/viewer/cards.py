@@ -91,6 +91,49 @@ class CardItem:
 
 
 @dataclass(frozen=True)
+class CardIssueItem:
+    no: str
+    kind: str
+    text: str
+    mail_id: int
+    owner: str
+    due: str
+    direction: str
+    state: str
+    replaces: str | None
+    superseded_by: str | None
+
+
+@dataclass(frozen=True)
+class CardHistory:
+    seq: int
+    status: str
+    reason: str
+    mail_id: int
+    at: str
+
+
+@dataclass(frozen=True)
+class CardIssue:
+    no: str
+    title: str
+    status: str
+    judgment: str
+    mail_id: int
+    history: tuple[CardHistory, ...]
+    items: tuple[CardIssueItem, ...]
+    links: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EvidenceContext:
+    mail_id: int
+    before: str
+    quote: str
+    after: str
+
+
+@dataclass(frozen=True)
 class CardDetail:
     line: CardLine
     detail: str
@@ -105,6 +148,10 @@ class CardDetail:
     state_quote: str
     mails: tuple[CardMail, ...]
     items: tuple[CardItem, ...]
+    format: int = 1
+    issues: tuple[CardIssue, ...] = ()
+    reflected: int = 0
+    total: int = 0
 
 
 @dataclass(frozen=True)
@@ -118,3 +165,5 @@ class CardQueryPort(Protocol):
     def page(self, filters: CardFilter, cursor: CardCursor | None, limit: int = 50) -> CardPage: ...
 
     def detail(self, thread_id: int) -> CardDetail | None: ...
+
+    def evidence(self, thread_id: int, ref: str) -> EvidenceContext | None: ...

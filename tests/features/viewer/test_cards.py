@@ -45,7 +45,8 @@ def add_card(
         ),
     )
     store.writer.executemany(
-        "INSERT INTO thread_card_mail VALUES (?, ?, ?, 'request', 'hash')",
+        "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+        " VALUES (?, ?, ?, 'request', 'hash')",
         [(thread_id, mid, f"메일 {mid} 한 줄") for mid in members],
     )
 
@@ -212,6 +213,10 @@ def test_targets_hide_excluded_and_purged_content_and_count_new_mail(cards: tupl
                 "quote": "근거 문장",
             },
         ],
+        "format": 1,
+        "issues": [],
+        "reflected": 1,
+        "total": 2,
     }
     conn.execute("UPDATE thread_card SET state_mail_id=99 WHERE thread_id=1")
     assert client.get("/api/cards/1").json()["state_quote"] == ""
@@ -338,3 +343,114 @@ def test_cards_require_local_host_and_origin(cards: tuple, path: str) -> None:
     _, client = cards
     assert client.get(path, headers={"Origin": "https://remote.test"}).status_code == 403
     assert client.get(path, headers={"Host": "remote.test"}).status_code == 400
+
+
+def _seed_issue_card_for_viewer(store: Store, thread_id: int = 1) -> tuple[str, str]:
+    body1 = "문장1입니다. 문장2입니다. 교육장 대관 견적을 비교해 팀에 공유했습니다. 문장4입니다. 문장5입니다."
+    body2 = "교육장 대관 승인 회신을 기다리고 있습니다. 숨겨진 메일 근거입니다."
+    add_mail(store, 1, thread=thread_id, body=body1, date="2026-11-10T09:00:00Z")
+    add_mail(store, 2, thread=thread_id, body=body2, date="2026-11-11T09:00:00Z", state="excluded")
+    add_mail(
+        store, 3, thread=thread_id, body="아직 반영되지 않은 새 메일입니다.", date="2026-11-12T09:00:00Z"
+    )
+    conn = store.writer
+    conn.execute(
+        "INSERT INTO thread_card(thread_id,status,method,summary,state,input_hash,format,mail_count,"
+        "truncated,model,created_at) VALUES (?,'done','llm','이슈 카드 요약입니다.','open','h2',2,1,0,"
+        "'fake','2026-11-10T11:00:00Z')",
+        (thread_id,),
+    )
+    conn.execute(
+        "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash,file_hash)"
+        " VALUES (?,1,'대관 견적 공유','report','bh1','fh1')",
+        (thread_id,),
+    )
+    quote1 = "교육장 대관 견적을 비교해 팀에 공유했습니다."
+    quote2 = "숨겨진 메일 근거입니다."
+    conn.execute(
+        "INSERT INTO thread_card_issue(thread_id,no,title,status,judgment,mail_id,quote,opened_mail_id,"
+        "updated_at) VALUES (?,1,'교육장 대관 업체 선정','open','재무팀 승인을 기다린다.',1,?,1,"
+        "'2026-11-10T09:00:00Z')",
+        (thread_id, quote1),
+    )
+    conn.execute(
+        "INSERT INTO thread_card_issue(thread_id,no,title,status,judgment,mail_id,quote,opened_mail_id,"
+        "updated_at) VALUES (?,2,'참석자 명단 취합','resolved','명단 취합이 끝났다.',1,?,1,"
+        "'2026-11-10T09:00:00Z')",
+        (thread_id, quote1),
+    )
+    conn.execute(
+        "INSERT INTO thread_card_issue_history(thread_id,issue_no,seq,status,reason,mail_id,quote,at)"
+        " VALUES (?,1,1,'open','견적 비교가 시작되었다.',1,?,'2026-11-10T09:00:00Z')",
+        (thread_id, quote1),
+    )
+    conn.execute(
+        "INSERT INTO thread_card_issue_item(thread_id,issue_no,item_no,kind,text,mail_id,quote,"
+        "owner,due,direction,item_state) VALUES (?,1,1,'action','재무팀이 견적을 승인한다.',1,?,'재무팀',"
+        "'11월 15일','waiting','open')",
+        (thread_id, quote1),
+    )
+    conn.execute(
+        "INSERT INTO thread_card_issue_item(thread_id,issue_no,item_no,kind,text,mail_id,quote)"
+        " VALUES (?,1,2,'fact','제외 메일의 숨겨진 사실이다.',2,?)",
+        (thread_id, quote2),
+    )
+    conn.execute("INSERT INTO thread_card_issue_link(thread_id,a,b) VALUES (?,1,2)", (thread_id,))
+    return quote1, quote2
+
+
+def test_detail_returns_issues_without_quotes(cards: tuple) -> None:
+    store, client = cards
+    _seed_issue_card_for_viewer(store)
+    res = client.get("/api/cards/1")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["format"] == 2
+    assert (body["reflected"], body["total"]) == (1, 2)
+    assert len(body["issues"]) == 2
+    issue1 = body["issues"][0]
+    assert issue1["no"] == "I1"
+    assert "quote" not in issue1
+    assert len(issue1["items"]) == 1  # 제외 메일(2번) 근거 항목은 빠진다.
+    assert issue1["items"][0]["no"] == "I1-1"
+    assert "quote" not in issue1["items"][0]
+    assert "quote" not in issue1["history"][0]
+    assert issue1["links"] == ["I2"]
+
+
+def test_evidence_returns_context(cards: tuple) -> None:
+    store, client = cards
+    quote1, _ = _seed_issue_card_for_viewer(store)
+    res = client.get("/api/cards/1/evidence/I1-1")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["mail_id"] == 1
+    assert data["quote"] == quote1
+    assert "문장1입니다." in data["before"] and "문장2입니다." in data["before"]
+    assert "문장4입니다." in data["after"] and "문장5입니다." in data["after"]
+    assert client.get("/api/cards/1/evidence/I1").status_code == 200
+    assert client.get("/api/cards/1/evidence/I1h1").status_code == 200
+
+
+def test_evidence_404_for_hidden_mail_and_bad_ref(cards: tuple, caplog: pytest.LogCaptureFixture) -> None:
+    store, client = cards
+    quote1, quote2 = _seed_issue_card_for_viewer(store)
+    with caplog.at_level("DEBUG"):
+        assert client.get("/api/cards/1/evidence/I1-2").status_code == 404
+        assert client.get("/api/cards/1/evidence/x").status_code in (400, 404)
+        assert client.get("/api/cards/1/evidence/I1-1").status_code == 200
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert quote1 not in logs and quote2 not in logs
+
+
+def test_old_format_card_detail_unchanged(cards: tuple) -> None:
+    store, client = cards
+    add_mail(store, 1, thread=1)
+    add_card(store, 1, members=(1,), summary="옛 형식 카드")
+    add_item(store, 1, 1, 1)
+    res = client.get("/api/cards/1")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["format"] == 1
+    assert data["issues"] == []
+    assert len(data["items"]) == 1

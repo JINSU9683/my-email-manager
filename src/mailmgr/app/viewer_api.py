@@ -210,6 +210,16 @@ def cards_router(get_store: Callable[[], Store], factory: CardFactory) -> APIRou
         result = asdict(card)
         return {**result.pop("line"), **result}
 
+    @router.get("/{thread_id}/evidence/{ref}")
+    def evidence(thread_id: int, ref: str) -> dict[str, Any]:
+        if not 0 < thread_id < 2**63 or not re.fullmatch(r"I[1-9]\d*(?:-[1-9]\d*s?|h[1-9]\d*)?", ref):
+            raise HTTPException(404, "근거를 찾을 수 없습니다")
+        with session() as query:
+            ctx = query.evidence(thread_id, ref)
+        if ctx is None:
+            raise HTTPException(404, "근거를 찾을 수 없습니다")
+        return asdict(ctx)
+
     @router.put("/{thread_id}/favorite")
     def favorite(thread_id: int, value: CardFavorite) -> dict[str, bool]:
         if not 0 < thread_id < 2**63 or not set_card_favorite(get_store(), thread_id, value.favorite):

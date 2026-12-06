@@ -40,6 +40,8 @@ class Member:
     body: str
     source: str
     files: tuple[tuple[str, str], ...]
+    at: str = ""
+    file_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,25 @@ def wrap(material: str, reminder: str = REMINDER) -> str:
     return f"<자료>\n{material}\n</자료>\n{reminder}"
 
 
+def mail_block(member: Member, body: str) -> str:
+    """메일 한 통의 머리말·본문·파일 설명 덩어리."""
+    to = member.recipients[0] if member.recipients else ""
+    if len(member.recipients) == 2:
+        to = ", ".join(member.recipients)
+    elif len(member.recipients) > 2:
+        to += f" 외 {len(member.recipients) - 1}명"
+    line = f"[{member.n}] {member.when} {member.sender} → {to}"
+    if member.mine:
+        line += " (내가 보냄)"
+    if member.parent_n is not None:
+        line += f" ([{member.parent_n}]에 회신)"
+    if member.restored:
+        line += " (복원된 메일)"
+    return "\n".join(
+        [line, body] + [f"파일: {name} - {desc[:FILE_CHARS]}" for name, desc in member.files[:MAX_FILES]]
+    )
+
+
 def assemble(title: str, people: Sequence[str], members: Sequence[Member], budget: int) -> tuple[str, bool]:
     """기본 한도 → 가운데 200자 → 첫 메일 1000자 → 오래된 가운데 생략 순서."""
     header = f"스레드 제목: {title}\n참여자: {', '.join(people[:MAX_PEOPLE])}"
@@ -125,24 +146,7 @@ def assemble(title: str, people: Sequence[str], members: Sequence[Member], budge
             if skipped:
                 parts.append(f"(메일 {skipped}통 생략)")
                 skipped = 0
-            to = m.recipients[0] if m.recipients else ""
-            if len(m.recipients) == 2:
-                to = ", ".join(m.recipients)
-            elif len(m.recipients) > 2:
-                to += f" 외 {len(m.recipients) - 1}명"
-            line = f"[{m.n}] {m.when} {m.sender} → {to}"
-            if m.mine:
-                line += " (내가 보냄)"
-            if m.parent_n is not None:
-                line += f" ([{m.parent_n}]에 회신)"
-            if m.restored:
-                line += " (복원된 메일)"
-            parts.append(
-                "\n".join(
-                    [line, bodies[i]]
-                    + [f"파일: {name} - {desc[:FILE_CHARS]}" for name, desc in m.files[:MAX_FILES]]
-                )
-            )
+            parts.append(mail_block(m, bodies[i]))
         return "\n\n".join(parts)
 
     budget = max(0, budget)

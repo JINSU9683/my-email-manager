@@ -233,6 +233,12 @@ def main(argv: list[str] | None = None) -> None:
     quote_diff.add_argument("new", type=Path, help="새 요약")
     quote_diff.add_argument("--json", type=Path, help="비교 결과 파일")
     quote_diff.add_argument("--show", type=int, default=20, help="모양마다 보일 메일 키 수")
+    issue_card = debug.add_parser("issue-card", help="고른 스레드 하나를 이슈 단위 카드로 만들기(조정 기간)")
+    issue_card.add_argument("--thread", type=int, required=True, help="대상 스레드 번호")
+    issue_card.add_argument("--data-dir", type=Path, help="데이터 폴더")
+    issue_card.add_argument("--reset", action="store_true", help="기존 카드를 지우고 처음부터 다시 쌓기")
+    issue_card.add_argument("--batches", type=int, help="이번 실행에서 처리할 최대 묶음 수")
+    issue_card.add_argument("--endpoints", help=_QA_ENDPOINTS_HELP)
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
@@ -254,6 +260,7 @@ def main(argv: list[str] | None = None) -> None:
         notify,
         restored,
         snapshot,
+        issue_card,
         subjects,
         redecode,
         images,
@@ -341,6 +348,24 @@ def main(argv: list[str] | None = None) -> None:
 
         directory = args.data_dir.resolve() if args.data_dir else Settings.from_env().data_dir
         if code := redecode_command(directory, dry_run=args.dry_run):
+            sys.exit(code)
+        return
+
+    if args.command == "debug" and args.debug_cmd == "issue-card":
+        from mailmgr.app.issue_card_cli import issue_card_command
+
+        settings = Settings.from_env()
+        if args.data_dir:
+            settings = replace(settings, data_dir=args.data_dir.resolve())
+        if args.config_dir:
+            settings = replace(settings, config_dir=args.config_dir.resolve())
+        if code := issue_card_command(
+            settings,
+            thread_id=args.thread,
+            reset=args.reset,
+            max_batches=args.batches,
+            endpoints=args.endpoints,
+        ):
             sys.exit(code)
         return
 

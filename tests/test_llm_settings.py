@@ -135,6 +135,7 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "attachment_description",
             "mail_interpretation",
             "thread_card",
+            "thread_card_issues",
             "thread_card_detail",
             "signature_fields",
             "query_rewrite",
@@ -169,12 +170,13 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
             "qa_compact",
             "qa_coverage",
             "qa_route",
+            "thread_card_issues",
         }
         assert all(row["group"] == ("agent" if name in agent else "general") for name, row in stages.items())
         # 답변 판정(기본·대체)은 평가용 일반 단계다.
-        # 에이전트 묶음은 여덟 단계다(2026-11-29 qa_digest_rank 삭제, 2026-12-02 qa_route 추가).
+        # 에이전트 묶음은 아홉 단계다(2026-12-02 qa_route, 2026-12-06 thread_card_issues 추가).
         judge = stages["qa_eval_judge"]
-        assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 8
+        assert judge["group"] == "general" and sum(r["group"] == "agent" for r in stages.values()) == 9
         assert (judge["endpoint"], judge["model"], judge["max_tokens"], judge["num_ctx"]) == (
             "ollama",
             "gemma4:e4b",

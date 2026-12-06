@@ -1,0 +1,110 @@
+"""조정 기간용 이슈 단위 스레드 카드 생성 명령(`mailmgr debug issue-card`)."""
+
+from __future__ import annotations
+
+import sys
+from contextlib import ExitStack, closing
+
+from mailmgr.app.assembly import gateway, open_store
+from mailmgr.app.cli import _expand_qa_endpoints
+from mailmgr.app.config import Settings
+from mailmgr.app.search_runtime import SearchRuntime
+from mailmgr.core.jobs import AlreadyRunningError, RunLock
+from mailmgr.core.llm import LlmGateway, load_endpoint, load_stage
+from mailmgr.core.llm.config import is_local_ollama, list_endpoints, swapped_endpoints
+from mailmgr.features.interpretation.issue_agent import ISSUE_STAGE
+from mailmgr.features.interpretation.issue_cards import StepResult, build_thread
+from mailmgr.features.interpretation.thread_cards import thread_input
+from mailmgr.features.triage.mailbox import owner_identity
+from mailmgr.features.triage.service import current_state
+
+
+def issue_card_command(
+    settings: Settings,
+    *,
+    thread_id: int,
+    reset: bool = False,
+    max_batches: int | None = None,
+    endpoints: str | None = None,
+    gateway_override: LlmGateway | None = None,
+) -> int:
+    if not (settings.data_dir / "mail.db").is_file():
+        print("데이터베이스를 찾을 수 없습니다", file=sys.stderr)
+        return 1
+    if max_batches is not None and max_batches < 1:
+        print("--batches는 1 이상이어야 합니다", file=sys.stderr)
+        return 1
+    try:
+        with ExitStack() as cleanup:
+            cleanup.enter_context(RunLock(settings.data_dir))
+            store = open_store(settings.data_dir, settings.config_dir)
+            cleanup.callback(store.close)
+            llm = gateway_override if gateway_override is not None else gateway(settings)
+
+            if endpoints is not None:
+                try:
+                    selected = _expand_qa_endpoints(
+                        endpoints, {ep.name for ep in list_endpoints(store.config)}
+                    )
+                except ValueError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
+                base_stage = load_stage(store.config, ISSUE_STAGE)
+                cleanup.enter_context(
+                    swapped_endpoints({base_stage.endpoint: selected[0]}, stages=(ISSUE_STAGE,))
+                )
+
+            with closing(store.reader()) as rconn:
+                owners = owner_identity(rconn, store.config).addresses
+                initial_value = thread_input(rconn, thread_id, current_state, owners)
+            if initial_value is None:
+                print(
+                    f"스레드 {thread_id}을(를) 찾을 수 없거나 등재 메일·파일 해석이 준비되지 않았습니다",
+                    file=sys.stderr,
+                )
+                return 1
+
+            stage = load_stage(store.config, ISSUE_STAGE)
+            ep = load_endpoint(store.config, stage.endpoint)
+            if gateway_override is None and is_local_ollama(ep):
+                runtime = SearchRuntime(settings)
+                cleanup.callback(runtime.close)
+                runtime.lease.acquire("ollama", stage.model)
+                cleanup.callback(runtime.lease.release, "ollama")
+
+            batch_no = 0
+
+            def on_step(res: StepResult) -> None:
+                nonlocal batch_no
+                batch_no += 1
+                suffix = f" ({res.status})" if res.status != "saved" else ""
+                if res.drop_reasons:
+                    suffix += f" [버림 이유: {', '.join(res.drop_reasons)}]"
+                print(
+                    f"묶음 {batch_no}: {res.total}통 중 {res.reflected}통 반영"
+                    f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}{suffix}"
+                )
+
+            results = build_thread(
+                store,
+                llm,
+                thread_id,
+                current_state,
+                owners,
+                reset=reset,
+                max_batches=max_batches,
+                on_step=on_step,
+            )
+            if not results:
+                print(f"스레드 {thread_id}: 이미 모든 등재 메일이 반영되었습니다")
+                return 0
+            last = results[-1]
+            if last.status in ("failed", "stale"):
+                print(f"스레드 {thread_id}: 묶음 처리가 끝나지 않았습니다({last.status})", file=sys.stderr)
+                return 1
+            return 0
+    except AlreadyRunningError:
+        print("서버 또는 다른 작업이 실행 중이어서 이슈 카드를 만들지 않았습니다", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError):
+        print("이슈 카드 생성 작업을 끝내지 못했습니다. 설정과 실행 기록을 확인하세요", file=sys.stderr)
+    return 1

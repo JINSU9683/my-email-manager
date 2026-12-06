@@ -1058,7 +1058,9 @@ def _insert_card(conn, tid, mail_ids):
     )
     for seq, mid in enumerate(mail_ids):
         conn.execute(
-            "INSERT INTO thread_card_mail VALUES (?,?,?,'request','hash')", (tid, mid, f"안내 글 {mid}")
+            "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash)"
+            " VALUES (?,?,?,'request','hash')",
+            (tid, mid, f"안내 글 {mid}"),
         )
         conn.execute(
             "INSERT INTO thread_card_item(thread_id,seq,kind,text,mail_id,quote,"

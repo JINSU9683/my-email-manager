@@ -7,6 +7,7 @@ import { Sheet, SheetContent, SheetTitle } from './components/ui/sheet.tsx'
 import { SidebarProvider, SidebarTrigger } from './components/ui/sidebar.tsx'
 import { CardsGraph } from './cards-graph.tsx'
 import { CardsSidebar } from './cards-sidebar.tsx'
+import { IssueList, type CardIssue } from './card-issues.tsx'
 import { FilterChip } from './filter-chip.tsx'
 import { useIsMobile } from './hooks/use-mobile.ts'
 import { request } from './http.ts'
@@ -34,6 +35,7 @@ type CardDetail = CardLine & {
   detail: string; participants: Person[]; first_at: string; method: 'llm' | 'rule'; model: string | null
   created_at: string; truncated: boolean; new_mails: number; state_mail_id: number | null
   state_quote: string; mails: CardMail[]; items: Item[]
+  format: number; issues: CardIssue[]; reflected: number; total: number
 }
 type Page = { items: CardLine[]; next_cursor: string | null; has_cards: boolean }
 type ListResult = { query: string; page?: Page; error?: string }
@@ -199,20 +201,27 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
         {/* 만든 모델은 마우스를 올릴 때만 보인다(2026-11-26 e2e: 모델 전체 이름과 초 단위 시각이 늘 보였다). */}
         <p className="muted" title={card.model ? `만든 모델: ${card.model}` : undefined}>{card.method === 'llm' ? 'AI' : '규칙'} · <time dateTime={card.created_at}>{new Date(card.created_at).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}</time>에 만듦</p>
         {card.status === 'failed' && <p><span className="cards-state cards-failed">카드 실패</span></p>}
-        {card.new_mails > 0 && <p className="hint">카드 이후 새 메일 {card.new_mails}통</p>}
-        {card.truncated && <p className="hint">일부 메일만 보고 만든 카드</p>}
+        {card.format >= 2 && card.reflected < card.total && <p className="hint">{card.total}통 중 {card.reflected}통 반영</p>}
+        {card.format < 2 && card.new_mails > 0 && <p className="hint">카드 이후 새 메일 {card.new_mails}통</p>}
+        {card.truncated && <p className="hint">{card.format >= 2 ? '본문 일부만 본 메일이 있음' : '일부 메일만 보고 만든 카드'}</p>}
       </header>
       {card.summary && <section><h4>요약</h4><p>{card.summary}</p></section>}
-      {card.detail && <section>
-        <h4>상세</h4>
-        <p className="cards-judgment">AI 판단</p>
-        <p>{card.detail}</p>
-      </section>}
-      <section>
-        <h4>진행 상태</h4>
-        <p><StateBadge state={card.state} /> <span className="cards-judgment">AI 판단</span></p>
-        {card.state_mail_id !== null && card.state_quote && <EvidenceLink mid={card.state_mail_id} quote={card.state_quote} />}
-      </section>
+      {card.format >= 2 ? (
+        <IssueList key={card.thread_id} threadId={card.thread_id} issues={card.issues} />
+      ) : (
+        <>
+          {card.detail && <section>
+            <h4>상세</h4>
+            <p className="cards-judgment">AI 판단</p>
+            <p>{card.detail}</p>
+          </section>}
+          <section>
+            <h4>진행 상태</h4>
+            <p><StateBadge state={card.state} /> <span className="cards-judgment">AI 판단</span></p>
+            {card.state_mail_id !== null && card.state_quote && <EvidenceLink mid={card.state_mail_id} quote={card.state_quote} />}
+          </section>
+        </>
+      )}
       <section>
         <h4>메일</h4>
         <ul className="cards-mails">{card.mails.map(mail => <li key={mail.mail_id}>
@@ -227,7 +236,7 @@ function CardReading({ selected, onBack, onOpenMail }: { selected: number; onBac
           </a>
         </li>)}</ul>
       </section>
-      {(Object.keys(KINDS) as Kind[]).map(kind => {
+      {card.format < 2 && (Object.keys(KINDS) as Kind[]).map(kind => {
         const items = card.items.filter(item => item.kind === kind)
         return items.length > 0 && <section key={kind}>
           <h4>{KINDS[kind]}</h4>

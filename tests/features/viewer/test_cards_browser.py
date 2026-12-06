@@ -373,3 +373,105 @@ def test_cards_tab_navigation_paging_evidence_and_empty_states(env: tuple) -> No
         page.wait_for_load_state("networkidle")
         assert external == []
         browser.close()
+
+
+def test_issue_card_popup_and_open_mail(env: tuple) -> None:
+    store, cap, scan, folder = env
+    quote = "교육장 대관 견적을 비교해 팀에 공유했습니다."
+    mid = put(
+        cap,
+        scan,
+        folder,
+        synthetic(f"<p>앞 문장입니다. {quote} 뒤 문장입니다.</p>"),
+    )
+    Normalizer(store.writer, store.blobs).normalize(mid)
+    store.writer.execute("INSERT INTO triage_override VALUES (?,'indexed','now')", (mid,))
+    tid = store.writer.execute("SELECT thread_id FROM thread_member WHERE mail_id=?", (mid,)).fetchone()[0]
+    store.writer.execute("UPDATE thread SET title='이슈 카드 합성 스레드' WHERE id=?", (tid,))
+    store.writer.execute("UPDATE mail SET received_at='2026-11-21T23:30:00Z' WHERE id=?", (mid,))
+    store.writer.execute(
+        "INSERT INTO thread_card(thread_id,status,method,summary,state,input_hash,format,mail_count,"
+        "truncated,model,created_at) VALUES (?,'done','llm','교육장 대관 이슈 요약','open','h2',2,1,0,"
+        "'fake','2026-11-21T23:30:00Z')",
+        (tid,),
+    )
+    store.writer.execute(
+        "INSERT INTO thread_card_mail(thread_id,mail_id,line,role,body_hash,file_hash)"
+        " VALUES (?,?,'견적 공유','report','bh','fh')",
+        (tid, mid),
+    )
+    store.writer.execute(
+        "INSERT INTO thread_card_issue(thread_id,no,title,status,judgment,mail_id,quote,opened_mail_id,"
+        "updated_at) VALUES (?,1,'교육장 대관 선정','open','재무팀 승인을 기다린다.',?,?,?,"
+        "'2026-11-21T23:30:00Z')",
+        (tid, mid, quote, mid),
+    )
+    store.writer.execute(
+        "INSERT INTO thread_card_issue(thread_id,no,title,status,judgment,mail_id,quote,opened_mail_id,"
+        "updated_at) VALUES (?,2,'참석자 명단 취합','resolved','명단 취합이 끝났다.',?,?,?,"
+        "'2026-11-21T23:30:00Z')",
+        (tid, mid, quote, mid),
+    )
+    store.writer.execute(
+        "INSERT INTO thread_card_issue_item(thread_id,issue_no,item_no,kind,text,mail_id,quote,"
+        "owner,due,direction,item_state) VALUES (?,1,1,'action','재무팀이 견적을 승인한다.',?,?,'재무팀',"
+        "'11월 25일','waiting','open')",
+        (tid, mid, quote),
+    )
+
+    def configure(app: FastAPI) -> None:
+        from mailmgr.app.cards import card_services
+        from mailmgr.app.mailbox import mailbox_services
+        from mailmgr.app.viewer_api import cards_router, mailbox_router
+
+        app.include_router(cards_router(lambda: store, card_services))
+        app.include_router(mailbox_router(lambda: store, mailbox_services))
+
+        @app.get("/api/setup")
+        async def setup() -> dict:
+            return {"completed": True}
+
+        @app.get("/api/health")
+        async def health() -> dict:
+            return {"status": "ok", "version": "test"}
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with serve_viewer(store, configure=configure) as origin, sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 1000}, timezone_id="Asia/Seoul")
+        page = context.new_page()
+        page.goto(f"{origin}/#cards/{tid}")
+
+        open_issue = page.locator("details[data-issue='I1']")
+        closed_issue = page.locator("details[data-issue='I2']")
+        sync_api.expect(open_issue).to_have_attribute("open", "")
+        sync_api.expect(closed_issue).not_to_have_attribute("open", "")
+
+        # 1. 마우스를 올리면 팝업에 강조된 인용이 보인다.
+        item_row = open_issue.locator("li[data-item='I1-1']")
+        item_row.hover()
+        tooltip = item_row.get_by_role("tooltip")
+        sync_api.expect(tooltip.locator("mark")).to_have_text(quote)
+
+        # 마우스를 치우고 ⓘ에 키보드 포커스 후 Enter로 팝업을 연다.
+        page.mouse.move(0, 0)
+        info_btn = open_issue.get_by_role("button", name="I1-1 근거 보기", exact=True)
+        info_btn.focus()
+        info_btn.press("Enter")
+        sync_api.expect(tooltip.locator("mark")).to_have_text(quote)
+
+        # Escape로 팝업만 닫히고 카드 상세 패널은 유지된다.
+        info_btn.press("Escape")
+        sync_api.expect(tooltip).to_have_count(0)
+        sync_api.expect(open_issue).to_be_visible()
+
+        # 2. 항목을 누르면 메일 보기가 열리고 주소에 #find=가 붙는다.
+        with page.expect_popup() as opened:
+            item_row.locator("button.issue-row-main").click()
+        viewer = opened.value
+        viewer.wait_for_load_state("domcontentloaded")
+        assert parse_qs(urlsplit(viewer.url).fragment) == {"find": [quote]}
+        body = viewer.frame_locator('iframe[title="메일 본문"]')
+        sync_api.expect(body.locator("mark[data-evidence]")).to_have_text(quote)
+        viewer.close()
+        browser.close()
