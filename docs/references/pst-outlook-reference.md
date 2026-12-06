@@ -130,7 +130,7 @@ last_verified: 2026-12-02
 
 ## 샘플 배포본 2026-11-08_v1.0.0
 
-`pst_sample/2026-11-08_v1.0.0/`(Git 추적 제외)에 PST, 메일별 ground truth, QA 96개, 원본 EML·RTF·첨부가 있다. 테스트가 이 판을 쓴다(`tests/features/ingestion/conftest.py`). 판이 바뀌면 새 날짜·버전 폴더가 생긴다. 다음 판(v1.1.0)에 더할 메일과 정답은 [샘플 배포본 v1.1.0 추가 명세](../exec-plans/2026-11-18-sample-v1-1.md)에 있다.
+`pst_sample/2026-11-08_v1.0.0/`(Git 추적 제외)에 PST, 메일별 ground truth, QA 96개, 원본 EML·RTF·첨부가 있다. 첨부·OKF 등 고정 샘플 시험은 이 v1.0.0 배포본을 쓴다(`tests/features/ingestion/conftest.py`). 가져오기 정답 대조 시험은 2026-12-06부터 v1.3 이상 배포본의 `ingest_gold_v3.json`을 쓰며, 기본 배포본은 v1.3.3이다(`tests/features/ingestion/sample_gold.py`). 판이 바뀌면 새 날짜·버전 폴더가 생긴다. 다음 판(v1.1.0)에 더할 메일과 정답은 [샘플 배포본 v1.1.0 추가 명세](../exec-plans/2026-11-18-sample-v1-1.md)에 있다.
 
 | 항목 | 내용 |
 |---|---|
