@@ -792,7 +792,7 @@ class TriageJob:
         ]
         return list(dict.fromkeys(found))[:lanes]
 
-    def _prepare_ahead(self, ctx: BatchContext, t: Triager, upcoming: list[int], lanes: int) -> None:
+    def _prepare_ahead(self, ctx: BatchContext, t: Triager, upcoming: list[int]) -> None:
         if self.classify is None:
             return
         if self._pool is None:
@@ -831,7 +831,7 @@ class TriageJob:
         lanes = self._lanes()
         if lanes > 1 and (upcoming := self._upcoming(ctx, lanes)) is not None:
             if upcoming:
-                self._prepare_ahead(ctx, t, upcoming, lanes)
+                self._prepare_ahead(ctx, t, upcoming)
             return
         picked = self._pick(ctx, cursor)
         if picked is None:

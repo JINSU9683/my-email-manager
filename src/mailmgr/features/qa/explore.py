@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, json_instruction
 from mailmgr.features.qa.agents import EXPLORE
+from mailmgr.features.qa.compact import message_chars
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.refs import mail_ref, parse_ref
@@ -356,14 +357,8 @@ def _tool_reserve(tools: Sequence[ToolSpec]) -> int:
     return max(len(json_instruction(tools, cli=cli)) for cli in (False, True))
 
 
-def _chars(message: BaseMessage) -> int:
-    return len(message.text) + (
-        len(json.dumps(message.tool_calls, ensure_ascii=False)) if isinstance(message, AIMessage) else 0
-    )
-
-
 def _size(messages: Sequence[BaseMessage]) -> int:
-    return sum(_chars(message) for message in messages)
+    return sum(message_chars(message) for message in messages)
 
 
 def _latest_call(messages: Sequence[BaseMessage]) -> int:
@@ -446,13 +441,13 @@ def _interim_view(
     messages: Sequence[BaseMessage], summary: Callable[[], HumanMessage], limit: int
 ) -> tuple[list[BaseMessage], dict[str, int]]:
     instruction = HumanMessage(INTERIM_REPORT)
-    before = _size(messages) + _chars(instruction)
+    before = _size(messages) + message_chars(instruction)
     starts = [i for i, message in enumerate(messages) if isinstance(message, AIMessage)]
     if before <= limit:
         return [*messages, instruction], {"before": before, "after": before, "batches": len(starts)}
 
     prefix = [messages[0], summary()]
-    room = limit - _size(prefix) - _chars(instruction)
+    room = limit - _size(prefix) - message_chars(instruction)
     batches: list[list[BaseMessage]] = []
     end = len(messages)
     for start in reversed(starts):
@@ -465,7 +460,7 @@ def _interim_view(
                 excess = _trim_recent(batch, 1, size - room, keep_sources=True)
                 if excess > 0:
                     # 최신 묶음의 표지를 보존하고 정리 메시지의 뒷부분을 줄인다.
-                    keep = max(0, _chars(prefix[1]) - excess)
+                    keep = max(0, message_chars(prefix[1]) - excess)
                     prefix[1] = HumanMessage(_shorten(prefix[1].text, keep))
                 batches.append(batch)
             break
@@ -502,7 +497,7 @@ def _fit(
                 {**c, "args": {k: _short_arg(v) for k, v in c["args"].items()}} for c in message.tool_calls
             ]
             trimmed = message.model_copy(update={"tool_calls": calls})
-            if (saved := _chars(message) - _chars(trimmed)) > 0:
+            if (saved := message_chars(message) - message_chars(trimmed)) > 0:
                 result[index] = trimmed
                 size -= saved
     if size > limit:

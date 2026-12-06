@@ -120,7 +120,7 @@ def test_company_input_is_cut_to_context_before_sending(conn: sqlite3.Connection
     result = gw.invoke(conn, "describe", [HumanMessage(document)], DataClass.COMPANY_MAIL, fit=_fit(document))
     assert result.status == "done" and result.attempts == 1
     assert model.sent[0] * 1.5 <= 8192 - 1024
-    assert input_limit(COMPANY, StageConfig("describe", "company", "m", max_tokens=1024)) < 12000
+    assert input_limit(StageConfig("describe", "company", "m", max_tokens=1024)) < 12000
 
 
 def test_overflow_reply_shrinks_by_reported_ratio_and_retries(

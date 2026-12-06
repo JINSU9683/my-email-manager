@@ -130,7 +130,7 @@ def _cell_text(rows: Iterable[Iterable[str]]) -> str:
     return visible(" ".join(c for row in rows for c in row))
 
 
-def _parse_time(value: str | None) -> datetime | None:
+def parse_time(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
@@ -317,7 +317,7 @@ class _Scorer:
         mine.discard("")
         if not names & mine:
             failed.add("sender")
-        want, got = _parse_time(o.get("sent_at")), m.sent_at
+        want, got = parse_time(o.get("sent_at")), m.sent_at
         if want is None or got is None or abs((want - got).total_seconds()) > RESTORE_SECONDS:
             failed.add("time")
         # 머리에 제목이 없는 인용이면 앱은 부모 제목을 쓴다. 그때는 제목을 조건으로 보지 않는다.

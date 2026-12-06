@@ -194,15 +194,12 @@ def _chat_template(ep: Endpoint) -> bool:
     """생각 모드를 chat_template_kwargs로 켜고 끄는 사내·외부 OpenAI 호환 연결."""
     return (
         ep.kind == EndpointKind.OPENAI
-        and not _is_local_ollama(ep)
+        and not is_local_ollama(ep)
         and urlparse(ep.base_url).hostname != "api.openai.com"
     )
 
 
-_is_local_ollama = is_local_ollama
-
-
-def input_limit(ep: Endpoint, st: StageConfig, *, ratio: float = TOKENS_PER_CHAR) -> int:
+def input_limit(st: StageConfig, *, ratio: float = TOKENS_PER_CHAR) -> int:
     """연결 종류에 관계없이 변하는 내용에 쓸 수 있는 글자 수."""
     system = len(st.system_prompt or "") + len(st.retry_prompt or "")
     tokens = st.num_ctx - st.max_tokens - CONTEXT_MARGIN_TOKENS - system * ratio
@@ -237,7 +234,7 @@ def default_model_lister(ep: Endpoint, api_key: str | None) -> list[str]:
     import openai
 
     base = ep.base_url.rstrip("/")
-    if _is_local_ollama(ep) and not base.endswith("/v1"):
+    if is_local_ollama(ep) and not base.endswith("/v1"):
         base += "/v1"
     oa = openai.OpenAI(base_url=base, api_key=api_key or NO_KEY, timeout=20, max_retries=0)
     return sorted(m.id for m in oa.models.list())
@@ -317,7 +314,7 @@ def default_chat_factory(ep: Endpoint, st: StageConfig, api_key: str | None) -> 
     if ep.kind == EndpointKind.GEMINI:
         return _gemini_chat(st, api_key)
     if ep.kind == EndpointKind.OPENAI:
-        if _is_local_ollama(ep):
+        if is_local_ollama(ep):
             from langchain_ollama import ChatOllama
 
             try:
@@ -808,7 +805,7 @@ class LlmCall:
         system: list[BaseMessage] = [SystemMessage(st.system_prompt)] if st.system_prompt else []
         if self.tools and (self.cli or st.tool_mode == "json"):
             system = json_system(st.system_prompt, self.tools, cli=self.cli)
-        limit = input_limit(ep, st, ratio=self.input_ratio) if fit is not None else NO_LIMIT
+        limit = input_limit(st, ratio=self.input_ratio) if fit is not None else NO_LIMIT
         body = list(fit(limit)) if fit is not None else list(self.messages)
         full = [*system, *body]
         attempts = st.retries + 1
@@ -914,7 +911,7 @@ class LlmCall:
                     tools_error = exc
                 overflow = None if isinstance(exc, InvalidResponse) else context_overflow(str(exc))
                 if overflow is not None and self.report_overflow:
-                    safe = input_limit(ep, st)
+                    safe = input_limit(st)
                     stop = ContextOverflow(
                         "context_full", retry_chars=_shrunk(safe, _chars(body), overflow, st)
                     )
@@ -1014,7 +1011,7 @@ class LlmCall:
         # 임의의 호환 API에는 기능 조회 규약이 없다. 명시적으로 확인할 수 있는 모델만 바꾼다.
         if st.retry_thinking and st.thinking is False and isinstance(model, ChatOllama):
             try:
-                if _is_local_ollama(self.ep) and _ollama_supports_thinking(self.ep.base_url, st.model):
+                if is_local_ollama(self.ep) and _ollama_supports_thinking(self.ep.base_url, st.model):
                     return replace(st, thinking=True, max_tokens=max(st.max_tokens, 2048))
             except (OSError, ValueError):
                 pass
@@ -1043,7 +1040,7 @@ class LlmCall:
 
     def _invoke(self, chat: Any, messages: Sequence[BaseMessage], *, wrapped: bool = False) -> BaseMessage:
         streams = not self._stream_disabled and self.ep.kind in {EndpointKind.OPENAI, EndpointKind.ANTHROPIC}
-        local = _is_local_ollama(self.ep)
+        local = is_local_ollama(self.ep)
         # 로컬 Ollama 표준 도구는 도구 호출이 끝에 한 조각으로 와서 초안을 흘리지 않는다.
         callback = self.on_delta if streams and not (local and not wrapped) else None
         # 로컬 Ollama는 생각을 켠 모델 객체일 때만 스트리밍한다(꺼져 있으면 지금처럼 한 번에 받는다).

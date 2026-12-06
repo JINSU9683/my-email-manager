@@ -32,7 +32,8 @@ from mailmgr.core.llm import (
     save_endpoint,
     save_stage,
 )
-from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable, _is_local_ollama
+from mailmgr.core.llm.config import is_local_ollama
+from mailmgr.core.llm.gateway import DetachedResult, LlmResult, LlmUnavailable
 from mailmgr.core.store import Store
 from mailmgr.features.qa import runner as runner_module
 from mailmgr.features.qa.domain.answer import Answer
@@ -365,8 +366,8 @@ def test_parallel_evaluation_keeps_each_turn_clock_and_http_deadline_separate(
 def test_nvidia_loopback_proxy_is_not_local_ollama():
     ollama = load_endpoint(default_config_store(), "ollama")
     proxy = replace(ollama, name="nvidia", base_url="http://127.0.0.1:8767/v1")
-    assert _is_local_ollama(ollama) and is_local_qa_endpoint(ollama)
-    assert not _is_local_ollama(proxy) and not is_local_qa_endpoint(proxy)
+    assert is_local_ollama(ollama) and is_local_qa_endpoint(ollama)
+    assert not is_local_ollama(proxy) and not is_local_qa_endpoint(proxy)
 
 
 QA_SUBAGENT_STAGES = ("qa_main", "qa_semantic_search", "qa_explore")

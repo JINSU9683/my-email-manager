@@ -1106,7 +1106,7 @@ class IndexJob:
             raise ModelMismatch("기존 색인의 임베딩 모델이 다르다. 색인을 처음부터 다시 만들어야 한다")
         raw_column = _has_raw_input_column(conn)
         if previous and raw_column:
-            snapshot = self._raw_snapshot(conn, previous)
+            snapshot = self._raw_snapshot(conn)
             if snapshot is not None:
                 changed_mail = {
                     int(key)
@@ -1164,9 +1164,7 @@ class IndexJob:
         changes.extend((owner, None, old) for owner, old in previous.items() if owner not in sources)
         return changes
 
-    def _raw_snapshot(
-        self, conn: sqlite3.Connection, previous: dict[tuple[str, str], sqlite3.Row]
-    ) -> dict[tuple[str, str], tuple[str, str]] | None:
+    def _raw_snapshot(self, conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, str]] | None:
         names = _file_names(conn)
         quotes_by_mail = quote_blocks(conn)
         result: dict[tuple[str, str], tuple[str, str]] = {}

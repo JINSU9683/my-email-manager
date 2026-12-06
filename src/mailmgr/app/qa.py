@@ -21,6 +21,7 @@ from mailmgr.core.jobs.gpu import GpuLease
 from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, WindowsCredentialStore
 from mailmgr.core.llm.config import (
     Endpoint,
+    is_local_ollama,
     is_qa_gpu_endpoint,
     list_stages,
     load_endpoint,
@@ -28,7 +29,6 @@ from mailmgr.core.llm.config import (
     swapped_endpoints,
 )
 from mailmgr.core.llm.defaults import package_prompt
-from mailmgr.core.llm.gateway import _is_local_ollama
 from mailmgr.core.llm.prompts import prompt_version, remember_prompt
 from mailmgr.core.llm.runs import insert_run
 from mailmgr.core.store import Store
@@ -116,7 +116,7 @@ JUDGE_STAGES = frozenset({JUDGE_STAGE, JUDGE_EXTERNAL_STAGE, JUDGE_BACKUP_STAGE}
 
 
 def is_local_qa_endpoint(endpoint: Endpoint) -> bool:
-    return _is_local_ollama(endpoint) or is_qa_gpu_endpoint(endpoint)
+    return is_local_ollama(endpoint) or is_qa_gpu_endpoint(endpoint)
 
 
 def subagents_external(config: ConfigStore) -> bool:
@@ -139,7 +139,7 @@ def release_qa_models(store: Store) -> None:
     for stage in list_stages(store.config):
         if not stage.stage.startswith("qa_") or stage.stage in JUDGE_STAGES:
             continue
-        if _is_local_ollama(load_endpoint(store.config, stage.endpoint)):
+        if is_local_ollama(load_endpoint(store.config, stage.endpoint)):
             release_model(store.writer, stage.stage, store.config)
 
 

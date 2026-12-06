@@ -11,8 +11,8 @@ from mailmgr.core.llm.defaults import default_stages, package_prompt
 from mailmgr.core.llm.gateway import ContextOverflow
 from mailmgr.core.llm.tools import ToolSpec, without_args
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.explore import DATA_BANNER
 from mailmgr.features.qa.ports import DEFAULT_RATIO, MainContext, QaLlm, TokenUsage
+from mailmgr.features.qa.shell_run import DATA_BANNER
 from mailmgr.features.qa.skills import SKILL_MESSAGE_KEY, Skill, reinject
 
 SUMMARY_KEY = "qa_compaction_summary"

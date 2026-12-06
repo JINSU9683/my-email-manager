@@ -69,13 +69,13 @@ class QaLlm:
             self._on_usage(added)
 
     def input_chars(self, stage: str, *, body_only: bool = False, ratio: float | None = None) -> int:
-        st, ep = qa_route(self.gateway.config, stage)
+        st, _ = qa_route(self.gateway.config, stage)
         with self._usage_lock:
             ratio = self._ratios.get((stage, st.endpoint, st.model), ratio or TOKENS_PER_CHAR)
         total = input_chars(st, ratio=ratio)
         if not body_only:
             return total
-        return min(total - len(st.system_prompt or ""), input_limit(ep, st, ratio=ratio))
+        return min(total - len(st.system_prompt or ""), input_limit(st, ratio=ratio))
 
     def context_config(self) -> ContextConfig:
         st, ep = qa_route(self.gateway.config, "qa_main")
