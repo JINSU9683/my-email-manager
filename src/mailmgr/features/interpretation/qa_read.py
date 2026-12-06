@@ -69,25 +69,3 @@ def file_interpretation(conn: sqlite3.Connection, digest: str, *, image: bool) -
         "SELECT scan_text FROM scan_reading WHERE blob_hash=? AND status='done'", (digest,)
     ).fetchone()
     return str(row[0]) if row else "", str(scan[0]) if scan else str(row[1]) if row else ""
-
-
-def blobs_with_interpretation(conn: sqlite3.Connection, pattern: str) -> set[str]:
-    """완료된 이미지 해석·이미지 요약·첨부 설명·스캔 글이 공백을 지운 채 LIKE 무늬(ESCAPE '!')에
-    맞는 파일 해시."""
-
-    def like(column: str) -> str:
-        return (
-            f"REPLACE(REPLACE(REPLACE(REPLACE({column},' ',''),char(10),''),char(13),''),char(9),'')"
-            " LIKE :p ESCAPE '!'"
-        )
-
-    rows = conn.execute(
-        "SELECT blob_hash FROM image_text WHERE status='done'"  # noqa: S608 - 고정 열 식
-        f" AND ({like('text_md')} OR {like('description')})"
-        f" UNION SELECT blob_hash FROM image_summary WHERE status='done' AND {like('summary')}"
-        " UNION SELECT blob_hash FROM attachment_interpretation WHERE status='done'"
-        f" AND ({like('description')} OR {like('scan_text')})"
-        f" UNION SELECT blob_hash FROM scan_reading WHERE status='done' AND {like('scan_text')}",
-        {"p": pattern},
-    )
-    return {str(r[0]) for r in rows}

@@ -61,14 +61,6 @@ class OutlookMailbox:
                 return str(store.StoreID), str(store.DisplayName)
         return folder.store_id, folder.path.strip("\\").split("\\")[0]
 
-    def default_folders(self) -> list[ComFolder]:
-        """초기 구축 기본 감시 폴더: 받은 편지함과 보낸 편지함."""
-        out = []
-        for kind in (OL_FOLDER_INBOX, OL_FOLDER_SENT):
-            f = com_retry(partial(self.ns.GetDefaultFolder, kind))
-            out.append(ComFolder(str(f.EntryID), str(f.StoreID), str(f.FolderPath)))
-        return out
-
     def folder_tree(self) -> list[dict[str, Any]]:
         """폴더 메타데이터만 읽는다. 항목 본문과 첨부에는 접근하지 않는다."""
         result: list[dict[str, Any]] = []

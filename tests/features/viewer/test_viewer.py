@@ -42,7 +42,6 @@ from mailmgr.features.ingestion.domain.props import (
 from mailmgr.features.ingestion.normalize import Normalizer
 from mailmgr.features.ingestion.pst_job import PST_CAPTURE, PstCaptureJob, register_pst
 from mailmgr.features.ingestion.read import MailReader
-from mailmgr.features.viewer.domain.evidence import find_evidence
 from mailmgr.features.viewer.render import render_body
 from mailmgr.features.viewer.service import Viewer
 
@@ -259,16 +258,6 @@ def test_rtf_picture_is_available_in_metadata(env: tuple[Store, Capturer, Scan, 
     assert meta["attachments"][0]["filename"] == "본문 그림 1"
     client = TestClient(viewer_app(store))
     assert client.get(f"/api/mails/{mid}").status_code == 200
-
-
-def test_evidence_whitespace_table_and_fallback() -> None:
-    text = "앞. 한 글\n문장\t입니다. 뒤."
-    match = find_evidence(text, "한글 문장입니다.")
-    assert match is not None and text[slice(*match)] == "한 글\n문장\t입니다."
-    body = "표 안\n첫 번째 값. 두 번째 값입니다."
-    found = find_evidence(body, "없는 문장입니다.\n두 번째 값입니다.")
-    assert found is not None and body[slice(*found)] == "두 번째 값입니다."
-    assert find_evidence(body, "존재하지 않는 문장") is None
 
 
 def test_api_body_files_permissions_and_restored(env: tuple[Store, Capturer, Scan, int]) -> None:

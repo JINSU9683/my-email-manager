@@ -356,7 +356,7 @@ def segments_of_text(text: str) -> list[Segment]:
     return split_text(text)
 
 
-def _split_at(part: BeautifulSoup, node: Tag) -> BeautifulSoup:
+def _split_at(node: Tag) -> BeautifulSoup:
     """part를 node 앞(part에 남김)과 node부터 뒤(새 문서)로 나눈다.
 
     앞쪽은 node와 그 뒤 형제(조상마다)를 지운 것, 뒤쪽은 node 앞 형제를 지운 것과 같다. 조상은 속성만
@@ -401,7 +401,7 @@ def split_html(html: str, to_markdown: Callable[[Tag | BeautifulSoup], str]) -> 
     for k in range(len(markers) + 1):
         rest = None
         if k < len(markers):
-            rest = _split_at(part, senders[k] or markers[k])
+            rest = _split_at(senders[k] or markers[k])
         if k == 0:
             parts.append(_Part(to_markdown(part)))
         else:

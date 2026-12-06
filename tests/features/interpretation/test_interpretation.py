@@ -81,7 +81,7 @@ def pipeline(store: Store, fake: FakeModels) -> tuple[JobRunner, Path]:
     root = store.data_dir / "okf"
     with store.batch():
         pass  # Defaults no longer need database registration.
-    gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+    gw = LlmGateway(MemoryCredentialStore(), fake)
     runner = JobRunner(
         store,
         {
@@ -128,7 +128,7 @@ def _add_mail_with_quoted_image(store: Store, body: str) -> None:
 
 
 def _mail_runner(store: Store, fake: FakeModels, state: str = "indexed") -> JobRunner:
-    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+    gateway = LlmGateway(MemoryCredentialStore(), fake)
     job = MailsJob(store.data_dir / "okf", lambda _c, _mid: state, gateway)
     return JobRunner(store, {MAILS: job})
 
@@ -447,7 +447,7 @@ def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> Non
     fake = FakeModels(vision="no image")
     with extracted_store.batch():
         pass  # Defaults no longer need database registration.
-    gw = LlmGateway(MemoryCredentialStore(), extracted_store.data_dir / "logs", fake)
+    gw = LlmGateway(MemoryCredentialStore(), fake)
     job = FilesJob(extracted_store.blobs, current_state, gw)
     runner = JobRunner(extracted_store, {FILES: job})
     assert runner.run(runner.submit(FILES)) == JobState.DONE
@@ -480,7 +480,7 @@ def test_excluded_mail_not_processed(extracted_store: Store) -> None:
     fake = FakeModels()
     with extracted_store.batch():
         pass  # Defaults no longer need database registration.
-    gw = LlmGateway(MemoryCredentialStore(), extracted_store.data_dir / "logs", fake)
+    gw = LlmGateway(MemoryCredentialStore(), fake)
     job = FilesJob(extracted_store.blobs, lambda c, m: "excluded", gw)
     assert not job.pending(extracted_store.writer, 100)
     runner = JobRunner(

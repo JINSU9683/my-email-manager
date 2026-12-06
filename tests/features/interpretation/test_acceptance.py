@@ -11,7 +11,6 @@ from mailmgr.app.assembly import open_store
 from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -39,7 +38,7 @@ def test_company_file_content_uses_selected_provider(
         with store.batch() as conn:
             save_endpoint(
                 default_config_store(),
-                Endpoint("external", kind, "https://example.invalid", frozenset({DataClass.PUBLIC})),
+                Endpoint("external", kind, "https://example.invalid"),
             )
             stage = VISION_STAGE if file_kind == "image" else DESCRIPTION_STAGE
             save_stage(default_config_store(), StageConfig(stage, "external", "synthetic-model"))
@@ -66,7 +65,7 @@ def test_company_file_content_uses_selected_provider(
 
         logs = tmp_path / "logs"
         recorder = Recorder("설명: 합성 파일 내용")
-        gateway = LlmGateway(MemoryCredentialStore(), logs, recorder)
+        gateway = LlmGateway(MemoryCredentialStore(), recorder)
         runner = JobRunner(store, {FILES: FilesJob(store.blobs, lambda *_: "indexed", gateway)})
         assert runner.run(runner.submit(FILES)) == JobState.DONE
         assert recorder.calls and recorder.calls[0][0].kind == kind

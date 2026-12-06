@@ -8,7 +8,7 @@ import pytest
 from features.qa.fakes import setup
 from mailmgr.app import cli, qa, search_runtime
 from mailmgr.app.assembly import open_eval_store, open_store
-from mailmgr.core.llm import DataClass, LlmResult
+from mailmgr.core.llm import LlmResult
 from mailmgr.core.llm.config import Endpoint, EndpointKind, load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.features.qa import evaluation
@@ -22,9 +22,7 @@ def test_bench_explore_runs_all_repeats_before_judging_and_does_not_save_eval(tm
     store = open_store(data, config)
     runner = QaRunner(data, lambda _: setup(), config=store.config)
     for name in ("first", "second"):
-        save_endpoint(
-            store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid", frozenset(DataClass))
-        )
+        save_endpoint(store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid"))
     save_stage(store.config, replace(load_stage(store.config, "qa_explore"), endpoint="first"))
     save_stage(store.config, replace(load_stage(store.config, "qa_eval_judge"), endpoint="second"))
     store.close()
@@ -115,12 +113,12 @@ def test_explore_judge_uses_configured_stages_with_packaged_prompt(tmp_path, mon
         def __init__(self, *args, **kwargs):
             pass
 
-        def prepare(self, stage, messages, classification, *, validate, fit, server_wait):
+        def prepare(self, stage, messages, *, validate, fit, server_wait):
             prepared = SimpleNamespace(st=load_stage(config, stage))
 
             def run_detached():
                 assert prepared.st.system_prompt == package_prompt("qa_eval_reader_judge")
-                assert fit(1000) == messages and classification is DataClass.COMPANY_MAIL and server_wait
+                assert fit(1000) == messages and server_wait
                 seen.append(stage)
                 result = LlmResult('{"verdict":"clean","reason":"합성 이유"}', 1, "fake", "fake")
                 validate(result.text)
@@ -182,9 +180,7 @@ def test_bench_explore_rejudge_keeps_originals_and_distributes_judge_calls(
     data, config = tmp_path / "data", tmp_path / "config"
     store = open_store(data, config)
     for name in ("lane-a", "lane-b"):
-        save_endpoint(
-            store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid", frozenset(DataClass))
-        )
+        save_endpoint(store.config, Endpoint(name, EndpointKind.OPENAI, f"http://{name}.invalid"))
     save_stage(store.config, replace(load_stage(store.config, stage), endpoint="lane-a"))
     store.close()
     monkeypatch.setenv("MAILMGR_CONFIG_DIR", str(config))

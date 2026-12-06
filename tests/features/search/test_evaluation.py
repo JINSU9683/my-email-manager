@@ -35,7 +35,7 @@ def test_evaluation_candidates_use_database_prompt(store: Store) -> None:
         )
     run_index(indexer(store, FakeEmbedding())[0])
     recorder = Recorder('{"questions":[{"question":"프로젝트 검토 결과는?","mail_id":1,"type":"body"}]}')
-    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", recorder)
+    gateway = LlmGateway(MemoryCredentialStore(), recorder)
     assert generate_candidates(store.writer, gateway)[0]["answer_mail_ids"] == [1]
     assert recorder.sent[0][0].content == "custom eval instruction"
     assert len(recorder.sent[0]) == 2

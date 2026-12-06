@@ -28,7 +28,6 @@ from mailmgr.core.config import config_store
 from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.jobs import GpuLease, JobInterrupted
 from mailmgr.core.llm import (
-    DataClass,
     LlmGateway,
     LlmResult,
     WindowsCredentialStore,
@@ -281,7 +280,7 @@ class SearchRuntime:
         started = monotonic()
         store = Store(self.settings.data_dir)
         try:
-            llm = LlmGateway(WindowsCredentialStore(), self.settings.data_dir / "logs", config=self.config)
+            llm = LlmGateway(WindowsCredentialStore(), config=self.config)
             stage = load_stage(self.config, QUERY_REWRITE_STAGE)
             deadline = started + self.rewrite_limit()
 
@@ -290,7 +289,6 @@ class SearchRuntime:
                     store.writer,
                     QUERY_REWRITE_STAGE,
                     [HumanMessage(rewrite_context(today, question)), HumanMessage(question)],
-                    DataClass.COMPANY_MAIL,
                     wait_limit=max(0.0, deadline - monotonic()),
                 )
 

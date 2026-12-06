@@ -241,7 +241,6 @@ def test_settings_survive_data_directory_reset(tmp_path: Path) -> None:
     from mailmgr.app.assembly import open_store
     from mailmgr.core.config import ConfigStore
     from mailmgr.core.llm import (
-        DataClass,
         Endpoint,
         EndpointKind,
         LlmGateway,
@@ -264,7 +263,6 @@ def test_settings_survive_data_directory_reset(tmp_path: Path) -> None:
             "company",
             EndpointKind.OPENAI,
             "http://127.0.0.1:9999",
-            frozenset({DataClass.COMPANY_MAIL}),
             "credential-reference",
         ),
     )
@@ -285,8 +283,8 @@ def test_settings_survive_data_directory_reset(tmp_path: Path) -> None:
         assert load_stage(reopened, "triage").system_prompt == "보존할 지시문"
         assert load_rules(reopened)[0].id == ident
         recorder = Recorder("ok")
-        gateway = LlmGateway(credentials, tmp_path / "logs", recorder, config=reopened)
-        gateway.invoke(db.writer, "triage", [HumanMessage("합성 메일")], DataClass.COMPANY_MAIL)
+        gateway = LlmGateway(credentials, recorder, config=reopened)
+        gateway.invoke(db.writer, "triage", [HumanMessage("합성 메일")])
         assert recorder.calls[0][2] == "synthetic-key"
         assert "synthetic-key" not in reopened.path("settings.yaml").read_text(encoding="utf-8")
     finally:
@@ -298,18 +296,18 @@ def test_gateway_editor_change_records_retrievable_hash(tmp_path: Path) -> None:
 
     from core.test_llm import Recorder
     from mailmgr.app.assembly import open_store
-    from mailmgr.core.llm import DataClass, LlmGateway, MemoryCredentialStore
+    from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
     from mailmgr.core.llm.prompts import history
 
     db = open_store(tmp_path / "data")
     recorder = Recorder("ok")
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder, config=db.config)
+    gateway = LlmGateway(MemoryCredentialStore(), recorder, config=db.config)
     try:
-        first = gateway.invoke(db.writer, "triage", [HumanMessage("合成")], DataClass.COMPANY_MAIL)
+        first = gateway.invoke(db.writer, "triage", [HumanMessage("合成")])
         path = db.config.path("prompts/triage.md")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("편집기에서 변경", encoding="utf-8")
-        second = gateway.invoke(db.writer, "triage", [HumanMessage("合成")], DataClass.COMPANY_MAIL)
+        second = gateway.invoke(db.writer, "triage", [HumanMessage("合成")])
         versions = [
             db.writer.execute("SELECT prompt_version FROM ai_run WHERE id=?", (r.ai_run_id,)).fetchone()[0]
             for r in (first, second)
@@ -558,3 +556,26 @@ def test_get_returns_copy_without_copying_whole_document(tmp_path: Path, monkeyp
     assert len(copied) == 1 and "block_external_images" in copied[0] and "mailbox" not in copied[0]
     viewer["block_external_images"] = False
     assert config.get("viewer.block_external_images") is True
+
+
+def test_legacy_endpoint_allowed_key_is_ignored_without_error(tmp_path: Path) -> None:
+    """기존 settings.yaml에 남은 llm.endpoints[].allowed 키는 오류 없이 무시하고 읽는다."""
+    from mailmgr.core.config import ConfigStore
+    from mailmgr.core.llm import Endpoint, EndpointKind, load_endpoint
+
+    (tmp_path / "settings.yaml").write_text(
+        "version: 1\n"
+        "llm:\n"
+        "  endpoints:\n"
+        "    - name: company\n"
+        "      kind: openai\n"
+        "      base_url: https://llm.company.invalid/v1\n"
+        "      allowed: [public, company_mail]\n"
+        "      credential_name: company\n",
+        encoding="utf-8",
+    )
+    config = ConfigStore(tmp_path)
+    assert config.errors() == []
+    assert load_endpoint(config, "company") == Endpoint(
+        "company", EndpointKind.OPENAI, "https://llm.company.invalid/v1", "company"
+    )

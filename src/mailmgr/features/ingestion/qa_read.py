@@ -118,11 +118,6 @@ def replied_after(conn: sqlite3.Connection, mid: int, owners: tuple[str, ...]) -
     )
 
 
-def like_pattern(text: str) -> str:
-    """LIKE ... ESCAPE '!'에 쓰는 부분 일치 무늬."""
-    return "%" + re.sub(r"([!%_])", r"!\1", text) + "%"
-
-
 def thread_parents(conn: sqlite3.Connection, thread_id: int) -> dict[int, int | None]:
     """{메일 번호: 회신한 메일 번호}. 대상 여부는 호출자가 거른다."""
     return {
@@ -170,27 +165,6 @@ def threads_with_blob(conn: sqlite3.Connection, digest: str) -> list[int]:
     ]
 
 
-def without_spaces(column: str) -> str:
-    """공백·줄바꿈·탭을 지운 열 식. 글자 찾기의 사전 거르기는 공백을 무시한다."""
-    return f"REPLACE(REPLACE(REPLACE(REPLACE({column},' ',''),char(10),''),char(13),''),char(9),'')"
-
-
-def mails_with_text(conn: sqlite3.Connection, pattern: str) -> set[int]:
-    """공백을 지운 새 본문이나 첨부 이름(본문 이미지 제외)이 LIKE 무늬에 맞는 메일.
-
-    LIKE는 ASCII 대소문자만 무시한다.
-    """
-    rows = conn.execute(
-        "SELECT mail_id FROM mail_body WHERE "  # noqa: S608 - 고정 열 식
-        + without_spaces("new_body_md")
-        + " LIKE ? ESCAPE '!' UNION SELECT mail_id FROM attachment WHERE is_inline=0 AND "
-        + without_spaces("filename")
-        + " LIKE ? ESCAPE '!'",
-        (pattern, pattern),
-    )
-    return {int(r[0]) for r in rows}
-
-
 def mails_with_blob(conn: sqlite3.Connection, digest: str) -> set[int]:
     """그 파일이 첨부나 본문 이미지로 들어간 메일."""
     rows = conn.execute(
@@ -199,18 +173,6 @@ def mails_with_blob(conn: sqlite3.Connection, digest: str) -> set[int]:
         (digest, digest),
     )
     return {int(r[0]) for r in rows}
-
-
-def attachment_names(conn: sqlite3.Connection, mid: int) -> list[tuple[int, str, str | None]]:
-    """(첨부 번호, 이름, 해시). 본문 이미지와 이름 없는 첨부는 뺀다."""
-    return [
-        (int(r[0]), str(r[1]), r[2])
-        for r in conn.execute(
-            "SELECT id,filename,blob_hash FROM attachment WHERE mail_id=? AND is_inline=0"
-            " AND filename IS NOT NULL AND filename!='' ORDER BY ordinal",
-            (mid,),
-        )
-    ]
 
 
 def attachment_hashes(conn: sqlite3.Connection, mid: int) -> list[tuple[str, str]]:

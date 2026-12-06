@@ -124,7 +124,6 @@ class Block:
     lo: int
     hi: int
     matched_lines: tuple[int, ...]
-    line_offset: int
 
 
 @dataclass(frozen=True)
@@ -145,22 +144,6 @@ def _lines(text: str) -> list[tuple[int, int]]:
     if not result:
         result.append((0, 0))
     return result
-
-
-def line_start(text: str, line: int) -> int | None:
-    """줄 번호(1부터)의 시작 글자 위치. 없는 줄이면 None."""
-    lines = _lines(text)
-    return lines[line - 1][0] if 1 <= line <= len(lines) else None
-
-
-def line_at(text: str, offset: int) -> int:
-    """글자 위치가 든 줄 번호(1부터)."""
-    line = 1
-    for n, (lo, _) in enumerate(_lines(text), 1):
-        if lo > offset:
-            break
-        line = n
-    return line
 
 
 def grep_text(
@@ -227,11 +210,11 @@ def grep_text(
         # 앞 덩어리와 줄바꿈만 사이에 두고 붙으면 합친다.
         if j != previous + 1 or end != lines[previous][1] or lo != lines[j][0]:
             if first >= 0:
-                blocks.append(Block(first + 1, start, end, tuple(matched_lines), lines[first][0]))
+                blocks.append(Block(first + 1, start, end, tuple(matched_lines)))
             first, start, matched_lines = j, lo, []
         if j in matched:
             matched_lines.append(j + 1)
         end, previous = hi, j
     if first >= 0:
-        blocks.append(Block(first + 1, start, end, tuple(matched_lines), lines[first][0]))
+        blocks.append(Block(first + 1, start, end, tuple(matched_lines)))
     return GrepResult(total, tuple(blocks))

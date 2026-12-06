@@ -1,6 +1,7 @@
 """설정 파일의 형식. 기능별 도메인 정책은 각 기능의 어댑터가 검사한다."""
 
-from typing import Annotated, Literal
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
@@ -45,9 +46,16 @@ class EndpointDocument(ConfigModel):
     name: str = Field(min_length=1, max_length=64, pattern=r"^[\w-]+$")
     kind: Literal["openai", "anthropic", "codex_exec", "claude_cli", "gemini"]
     base_url: str = Field(min_length=1)
-    allowed: list[Literal["public", "company_mail"]] = Field(default_factory=list)
     credential_name: str | None = None
     rpm: int | None = Field(default=None, ge=1, le=10000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_allowed(cls, value: Any) -> Any:
+        # 이전 설정 파일에 남아 있는 allowed 키는 오류 없이 무시한다(2026-12-06 사용자 결정).
+        if isinstance(value, Mapping):
+            return {k: v for k, v in value.items() if k != "allowed"}
+        return value
 
 
 class StageDocument(ConfigModel):

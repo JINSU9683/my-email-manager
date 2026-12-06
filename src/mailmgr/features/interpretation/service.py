@@ -17,7 +17,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 
 from mailmgr.core.events import MAIL_INTERPRETED, publish
 from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, NeedsPreparation, OutsideWork
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, LlmUnavailable
+from mailmgr.core.llm import LlmGateway, LlmResult, LlmUnavailable
 from mailmgr.core.llm.gateway import NO_LIMIT, InvalidResponse
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.interpretation.adapters.images import scan_pages, to_png
@@ -61,12 +61,6 @@ def vision_messages(png: bytes) -> list[BaseMessage]:
             ]
         )
     ]
-
-
-def gateway_vision(gateway: LlmGateway, conn: sqlite3.Connection, png: bytes) -> LlmResult:
-    return gateway.invoke(
-        conn, VISION_STAGE, vision_messages(png), DataClass.COMPANY_MAIL, validate=_validate_vision
-    )
 
 
 def save_image_reading(conn: sqlite3.Connection, h: str, result: LlmResult) -> None:
@@ -125,7 +119,7 @@ class _OutsideCalls:
     ) -> LlmResult:
         if self.gateway is None:
             raise RuntimeError("LLM 연결이 없다")
-        call = self.gateway.prepare(stage, messages, DataClass.COMPANY_MAIL, validate, None, fit)
+        call = self.gateway.prepare(stage, messages, validate, None, fit)
         return self.outside.get(("llm", stage, _digest(messages)), call.run_detached).save(conn)
 
     def _vision(self, conn: sqlite3.Connection, png: bytes) -> LlmResult:

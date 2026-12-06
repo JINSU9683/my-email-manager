@@ -7,7 +7,7 @@ import pytest
 from langchain_core.messages import HumanMessage
 
 from mailmgr.core.config import default_config_store
-from mailmgr.core.llm import DataClass, LlmGateway, MemoryCredentialStore, load_stage, save_stage
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_stage, save_stage
 from mailmgr.core.llm.config import EndpointKind, load_endpoint
 from mailmgr.core.llm.gateway import default_chat_factory
 from mailmgr.features.qa.tools import SUBMIT
@@ -28,7 +28,7 @@ def test_local_ollama_native_submission_has_no_deltas(tmp_path):
     def factory(ep, st, key):
         return default_chat_factory(ep, st, key).model_copy(update={"temperature": 0})
 
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", factory, config=config)
+    gateway = LlmGateway(MemoryCredentialStore(), factory, config=config)
     deltas = []
     detached = gateway.prepare(
         "qa_main",
@@ -38,7 +38,6 @@ def test_local_ollama_native_submission_has_no_deltas(tmp_path):
                 '{"answer":"synthetic","not_found":[]}. Do not reply with text.'
             )
         ],
-        DataClass.COMPANY_MAIL,
         tools=[SUBMIT],
         on_delta=deltas.append,
     ).run_detached()

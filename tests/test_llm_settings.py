@@ -23,10 +23,10 @@ from mailmgr.core.llm import (
     save_endpoint,
     save_stage,
 )
-from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind
+from mailmgr.core.llm.config import Endpoint, EndpointKind
 from mailmgr.core.llm.prompts import prompt_version
 from mailmgr.core.store import Store
-from mailmgr.features.interpretation.service import gateway_vision
+from mailmgr.features.interpretation.service import VISION_STAGE, vision_messages
 
 
 def test_removed_digest_stage_row_is_hidden_and_left_in_the_file(tmp_path: Path) -> None:
@@ -213,9 +213,9 @@ def test_stage_edit_reset_history_and_execution_version(tmp_path: Path) -> None:
         store = open_store(tmp_path)
         try:
             recorder = Recorder("설명: 그림")
-            gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
+            gw = LlmGateway(MemoryCredentialStore(), recorder)
             with store.batch() as conn:
-                result = gateway_vision(gw, conn, b"synthetic-image")
+                result = gw.invoke(conn, VISION_STAGE, vision_messages(b"synthetic-image"))
                 run = conn.execute("SELECT * FROM ai_run WHERE id=?", (result.ai_run_id,)).fetchone()
                 assert (run["model"], run["prompt_version"]) == ("small-model", version)
                 assert recorder.sent[0][0].content == "사용자 이미지 지시"
@@ -239,7 +239,7 @@ def test_draft_connection_test_does_not_save_and_redacts_keys(
     recorder = Recorder("pong test-secret")
     credentials = MemoryCredentialStore()
     monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
-    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", recorder))
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, recorder))
     app = create_app(Settings(data_dir=tmp_path, web_dist=tmp_path / "no-web"))
     draft = {
         "name": "trial",
@@ -266,10 +266,10 @@ def test_draft_connection_test_does_not_save_and_redacts_keys(
         )
         store = open_store(tmp_path)
         try:
-            gw = LlmGateway(credentials, tmp_path / "logs", recorder)
+            gw = LlmGateway(credentials, recorder)
             calls = len(recorder.calls)
             with store.batch() as conn:
-                result = gw.invoke(conn, "image_summary", [HumanMessage("합성 자료")], DataClass.COMPANY_MAIL)
+                result = gw.invoke(conn, "image_summary", [HumanMessage("합성 자료")])
             assert result.status == "done" and len(recorder.calls) == calls + 1
             assert not (tmp_path / "logs/llm-blocked.jsonl").exists()
             assert load_stage(default_config_store(), "image_summary").endpoint == "trial"
@@ -288,7 +288,7 @@ def test_gemini_connection_save_discover_and_stage_selection(
     monkeypatch.setattr(
         api,
         "gateway",
-        lambda _: LlmGateway(credentials, tmp_path / "logs", recorder, lambda ep, key: ["gemini-test"]),
+        lambda _: LlmGateway(credentials, recorder, lambda ep, key: ["gemini-test"]),
     )
     draft = dict(
         name="gemini",
@@ -394,7 +394,7 @@ def test_saved_connection_error_reports_elapsed_without_exposing_key(
 
     credentials = UnreadableCredentials()
     monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
-    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder()))
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, Recorder()))
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         assert (
             client.post(
@@ -437,7 +437,7 @@ def test_query_rewrite_uses_database_prompt_and_question_specific_date(
                 ),
             )
         recorder = Recorder('{"query":"measurement","variants":[],"filters":{}}')
-        gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
+        gateway = LlmGateway(MemoryCredentialStore(), recorder)
         monkeypatch.setattr(runtime_module, "LlmGateway", lambda *_, **__: gateway)
         runtime = runtime_module.SearchRuntime(Settings(data_dir=tmp_path))
         assert runtime.rewrite(question, date(2026, 11, 12))
@@ -486,9 +486,7 @@ def test_paused_build_allows_connection_model_and_stage_changes(
 
     credentials = MemoryCredentialStore()
     monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
-    monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("pong"))
-    )
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, Recorder("pong")))
     settings = Settings(data_dir=tmp_path / "data")
     store = open_store(settings.data_dir)
     with store.batch() as conn:
@@ -543,9 +541,7 @@ def test_discover_lists_models_and_save_keeps_only_successful_models(
         return ["model-b", "model-a"]
 
     monkeypatch.setattr(api, "WindowsCredentialStore", lambda: credentials)
-    monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("pong"), lister)
-    )
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, Recorder("pong"), lister))
     draft = {
         "name": "company",
         "kind": "openai",
@@ -577,9 +573,7 @@ def test_discover_failure_reports_reason_without_key(tmp_path: Path, monkeypatch
     def lister(ep: object, key: str | None) -> list[str]:
         raise PermissionError(f"401 invalid key {key}")
 
-    monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(MemoryCredentialStore(), tmp_path / "logs", Recorder(), lister)
-    )
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(MemoryCredentialStore(), Recorder(), lister))
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         result = client.post(
             "/api/llm/endpoints/discover",
@@ -654,9 +648,7 @@ def test_blank_key_reuses_this_apps_saved_key_for_same_name(
         keys.append(key)
         return ["remote-model"]
 
-    monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", recorder, lister)
-    )
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, recorder, lister))
     draft = {"name": "nvidia", "kind": "openai", "base_url": "http://127.0.0.1:9999/v1"}
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         found = client.post("/api/llm/endpoints/discover", json=draft).json()
@@ -677,9 +669,7 @@ def test_auth_failure_tells_to_check_api_key(tmp_path: Path, monkeypatch: pytest
     def lister(ep: Any, key: str | None) -> list[str]:
         raise RuntimeError("Error code: 401 - Unauthorized")
 
-    monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(credentials, tmp_path / "logs", Recorder("x"), lister)
-    )
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(credentials, Recorder("x"), lister))
     draft = {"name": "nvidia", "kind": "openai", "base_url": "http://127.0.0.1:9999/v1"}
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         found = client.post("/api/llm/endpoints/discover", json=draft).json()

@@ -77,10 +77,6 @@ def remote_routes(config: ConfigStore) -> QaRoutes | None:
         return None
 
 
-def is_remote_only(config: ConfigStore) -> bool:
-    return remote_routes(config) is not None
-
-
 @contextmanager
 def use_remote_routes(routes: QaRoutes | None) -> Iterator[None]:
     token = _remote_routes.set(routes)
@@ -143,10 +139,6 @@ class ToolChoice:
 
     tools_off: Mapping[str, frozenset[str]] = field(default_factory=dict)
     skills_off: frozenset[str] = frozenset()
-
-    @classmethod
-    def empty(cls) -> ToolChoice:
-        return cls()
 
     def off(self, stage: str) -> frozenset[str]:
         return self.tools_off.get(stage, frozenset())

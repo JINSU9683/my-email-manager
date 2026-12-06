@@ -3,7 +3,6 @@
 import json
 import os
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +10,6 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -167,10 +165,10 @@ def test_claude_factory_and_kind_round_trip(tmp_path):
     from mailmgr.core.llm.codex import ChatCodexExec
 
     store = open_store(tmp_path / "data", tmp_path / "config")
-    ep = Endpoint("claude-x", EndpointKind.CLAUDE_CLI, "claude", frozenset({DataClass.PUBLIC}))
+    ep = Endpoint("claude-x", EndpointKind.CLAUDE_CLI, "claude")
     try:
         save_endpoint(store.config, ep)
-        assert load_endpoint(store.config, "claude-x") == replace(ep, allowed=frozenset(DataClass))
+        assert load_endpoint(store.config, "claude-x") == ep
     finally:
         store.close()
     model = default_chat_factory(
@@ -193,7 +191,7 @@ def test_claude_factory_and_kind_round_trip(tmp_path):
 
 
 def test_claude_cli_has_no_model_listing(tmp_path):
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs")
+    gateway = LlmGateway(MemoryCredentialStore())
     with pytest.raises(NotImplementedError):
         gateway.list_models(Endpoint("claude-code", EndpointKind.CLAUDE_CLI, "claude"))
 
@@ -207,9 +205,9 @@ def test_gateway_records_claude_tokens_in_ai_run(fake_claude, tmp_path):
             store.config,
             StageConfig("qa_eval_judge_backup", "claude-code", "claude-haiku-5-5", timeout=120, retries=0),
         )
-        gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", config=store.config)
+        gateway = LlmGateway(MemoryCredentialStore(), config=store.config)
         with store.batch() as conn:
-            result = gateway.invoke(conn, "qa_eval_judge_backup", [HumanMessage("자료")], DataClass.PUBLIC)
+            result = gateway.invoke(conn, "qa_eval_judge_backup", [HumanMessage("자료")])
         assert result.text == '{"items":[],"correct":true}'
         row = store.writer.execute(
             "SELECT endpoint,model,input_tokens,cached_input_tokens,output_tokens,status FROM ai_run"

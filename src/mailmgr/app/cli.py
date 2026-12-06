@@ -31,7 +31,6 @@ from mailmgr.app.reset import RESTART_EXIT
 from mailmgr.app.server import create_app
 from mailmgr.core.llm import (
     CredentialStore,
-    DataClass,
     Endpoint,
     EndpointKind,
     EnvCredentialStore,
@@ -1456,10 +1455,9 @@ def _llm(args: argparse.Namespace) -> int:
         name=cred_name or "test",
         kind=EndpointKind(args.kind),
         base_url=args.base_url or ("claude" if args.kind == EndpointKind.CLAUDE_CLI else "codex"),
-        allowed=frozenset({DataClass.PUBLIC}),
         credential_name=cred_name,
     )
-    gw = LlmGateway(creds, Settings.from_env().data_dir / "logs")
+    gw = LlmGateway(creds)
     ok, seconds, detail = gw.test_endpoint(ep, args.model, effort=args.effort)
     print(f"{'성공' if ok else '실패'} ({seconds}초): {detail}")
     return 0 if ok else 1

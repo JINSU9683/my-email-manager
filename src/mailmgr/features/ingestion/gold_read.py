@@ -4,18 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from datetime import datetime
 
-from mailmgr.features.ingestion.domain.gold_eval import AppMail, AppQuote
-
-
-def _time(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+from mailmgr.features.ingestion.domain.gold_eval import AppMail, AppQuote, parse_time
 
 
 def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
@@ -71,7 +61,7 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
                 subject=row[3],
                 sender_name=row[4],
                 sender_address=row[5],
-                sent_at=_time(row[6]),
+                sent_at=parse_time(row[6]),
                 new_body_md=row[7] or "",
                 signature_md=row[8] or "",
                 quotes=tuple(quotes.get(mid, ())),

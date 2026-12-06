@@ -19,7 +19,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from mailmgr.core.config import default_config_store
 from mailmgr.core.llm import (
     LLM_MIGRATIONS,
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -38,13 +37,11 @@ LOCAL = Endpoint(
     name="ollama",
     kind=EndpointKind.OPENAI,
     base_url="http://127.0.0.1:11434/v1",
-    allowed=frozenset({DataClass.PUBLIC, DataClass.COMPANY_MAIL}),
 )
 EXTERNAL = Endpoint(
     name="claude-public",
     kind=EndpointKind.ANTHROPIC,
     base_url="https://api.anthropic.com",
-    allowed=frozenset({DataClass.PUBLIC}),
     credential_name="claude-public",
 )
 
@@ -101,9 +98,7 @@ def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
 
 def test_config_round_trip(conn: sqlite3.Connection) -> None:
     assert load_endpoint(default_config_store(), "ollama") == LOCAL
-    assert load_endpoint(default_config_store(), "claude-public") == replace(
-        EXTERNAL, allowed=frozenset(DataClass)
-    )
+    assert load_endpoint(default_config_store(), "claude-public") == EXTERNAL
     assert "allowed:" not in default_config_store().path("settings.yaml").read_text(encoding="utf-8")
     st = load_stage(default_config_store(), "triage")
     assert (st.endpoint, st.model, st.effort, st.system_prompt) == ("ollama", "qwen3:8b", "low", "분류하라")
@@ -118,7 +113,7 @@ def test_connection_reply_redacts_secret_before_truncation(tmp_path: Path) -> No
     credentials = MemoryCredentialStore()
     credentials.set("key", secret)
     recorder = Recorder("reply: " + secret)
-    gateway = LlmGateway(credentials, tmp_path / "logs", recorder)
+    gateway = LlmGateway(credentials, recorder)
     endpoint = replace(LOCAL, credential_name="key")
     ok, _, detail = gateway.test_endpoint(endpoint, "fake")
     assert ok and "private-key" not in detail
@@ -138,15 +133,15 @@ def test_company_mail_uses_selected_connection(
     save_endpoint(default_config_store(), endpoint)
     save_stage(default_config_store(), StageConfig("selected", endpoint.name, "fake"))
     recorder = Recorder()
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", recorder)
-    result = gateway.invoke(conn, "selected", [HumanMessage("company mail")], DataClass.COMPANY_MAIL)
+    gateway = LlmGateway(MemoryCredentialStore(), recorder)
+    result = gateway.invoke(conn, "selected", [HumanMessage("company mail")])
     assert result.status == "done" and len(recorder.calls) == 1
 
 
 def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connection, tmp_path: Path) -> None:
     rec = Recorder("indexed")
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
-    result = gw.invoke(conn, "triage", [HumanMessage("메일 본문")], DataClass.COMPANY_MAIL)
+    gw = LlmGateway(MemoryCredentialStore(), rec)
+    result = gw.invoke(conn, "triage", [HumanMessage("메일 본문")])
 
     assert result.text == "indexed"
     assert rec.sent[0] == [SystemMessage("분류하라"), HumanMessage("메일 본문")]
@@ -171,10 +166,10 @@ def test_invoke_records_ai_run_and_prepends_system_prompt(conn: sqlite3.Connecti
 
 def test_stage_change_applies_to_next_call(conn: sqlite3.Connection, tmp_path: Path) -> None:
     rec = Recorder()
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
-    gw.invoke(conn, "triage", [HumanMessage("a")], DataClass.COMPANY_MAIL)
+    gw = LlmGateway(MemoryCredentialStore(), rec)
+    gw.invoke(conn, "triage", [HumanMessage("a")])
     save_stage(default_config_store(), StageConfig("triage", "ollama", "gemma4:e4b", effort="medium"))
-    gw.invoke(conn, "triage", [HumanMessage("b")], DataClass.COMPANY_MAIL)
+    gw.invoke(conn, "triage", [HumanMessage("b")])
     assert [c[1].model for c in rec.calls] == ["qwen3:8b", "gemma4:e4b"]
 
 
@@ -210,15 +205,15 @@ def test_timeout_and_json_factory_follow_config_without_stage_name(conn: sqlite3
     model = default_chat_factory(LOCAL, st, None)
     assert model.reasoning is False and model.format == "json"  # type: ignore[attr-defined]
     assert model.client_kwargs["timeout"] == 7  # type: ignore[attr-defined]
-    remote = default_chat_factory(Endpoint("local_api", LOCAL.kind, LOCAL.base_url, LOCAL.allowed), st, None)
+    remote = default_chat_factory(Endpoint("local_api", LOCAL.kind, LOCAL.base_url), st, None)
     assert remote.request_timeout == 7 and remote.max_retries == 0  # type: ignore[attr-defined]
 
 
 def test_zero_retry_uses_one_attempt_for_any_stage(conn: sqlite3.Connection, tmp_path: Path) -> None:
     save_stage(default_config_store(), StageConfig("synthetic_fast", "ollama", "fake", retries=0))
     rec = Recorder("")
-    result = LlmGateway(MemoryCredentialStore(), tmp_path, rec).invoke(
-        conn, "synthetic_fast", [HumanMessage("synthetic")], DataClass.PUBLIC
+    result = LlmGateway(MemoryCredentialStore(), rec).invoke(
+        conn, "synthetic_fast", [HumanMessage("synthetic")]
     )
     assert result.status == "failed" and result.attempts == 1 and len(rec.sent) == 1
 
@@ -352,8 +347,8 @@ def test_company_mail_to_external_ignores_legacy_allowed(conn: sqlite3.Connectio
         ),
     )
     rec = Recorder()
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
-    result = gw.invoke(conn, "summary_external", [HumanMessage("합성 메일 본문")], DataClass.COMPANY_MAIL)
+    gw = LlmGateway(MemoryCredentialStore(), rec)
+    result = gw.invoke(conn, "summary_external", [HumanMessage("합성 메일 본문")])
     assert result.status == "done" and len(rec.calls) == 1
     assert conn.execute("SELECT COUNT(*) FROM ai_run").fetchone()[0] == 1
     assert not (tmp_path / "logs" / "llm-blocked.jsonl").exists()
@@ -363,8 +358,8 @@ def test_public_request_to_external_uses_stored_credential(conn: sqlite3.Connect
     creds = MemoryCredentialStore()
     creds.set("claude-public", "sk-test")
     rec = Recorder()
-    gw = LlmGateway(creds, tmp_path / "logs", rec)
-    gw.invoke(conn, "summary_external", [HumanMessage("hello")], DataClass.PUBLIC)
+    gw = LlmGateway(creds, rec)
+    gw.invoke(conn, "summary_external", [HumanMessage("hello")])
     assert rec.calls[0][2] == "sk-test"
     stored = default_config_store().path("settings.yaml").read_text(encoding="utf-8")
     assert "sk-test" not in stored  # 키 값은 DB에 없다
@@ -378,7 +373,7 @@ def test_connection_test_reports_failure_instead_of_raising(tmp_path: Path) -> N
 
         return Broken(messages=iter([]))
 
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", broken)
+    gw = LlmGateway(MemoryCredentialStore(), broken)
     ok, _, detail = gw.test_endpoint(LOCAL, "qwen3:8b")
     assert not ok
     assert "refused" in detail
@@ -387,9 +382,9 @@ def test_connection_test_reports_failure_instead_of_raising(tmp_path: Path) -> N
 @pytest.mark.parametrize("kind", list(EndpointKind))
 def test_connection_paths_use_synthetic_probe_with_fake_provider(tmp_path: Path, kind: EndpointKind) -> None:
     """LLM 연결 수용 기준: 세 연결 경로를 가짜로 시험하고 실제 외부 API·codex exec는 실행하지 않는다."""
-    endpoint = Endpoint("synthetic", kind, "https://example.invalid", frozenset({DataClass.PUBLIC}))
+    endpoint = Endpoint("synthetic", kind, "https://example.invalid")
     rec = Recorder("ok")
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", rec)
+    gateway = LlmGateway(MemoryCredentialStore(), rec)
     ok, seconds, detail = gateway.test_endpoint(endpoint, "synthetic-model")
     assert ok, detail
     assert seconds >= 0
@@ -402,7 +397,6 @@ GEMINI = Endpoint(
     "gemini",
     EndpointKind.GEMINI,
     "https://generativelanguage.googleapis.com/v1beta/openai",
-    frozenset({DataClass.PUBLIC}),
     credential_name="gemini",
 )
 
@@ -498,13 +492,11 @@ def test_gemini_tool_call_round_trip_keeps_signature_and_cached_tokens(
     save_stage(default_config_store(), StageConfig("gemini_tools", "gemini", "gemini-3-flash-preview"))
     creds = MemoryCredentialStore()
     creds.set("gemini", "synthetic-key")
-    gateway = LlmGateway(creds, tmp_path / "logs")
+    gateway = LlmGateway(creds)
     spec = ToolSpec(
         "count_mails", "메일 수", {"type": "object", "properties": {"sender": {"type": "string"}}}
     )
-    first = gateway.invoke(
-        conn, "gemini_tools", [HumanMessage("몇 통?")], DataClass.COMPANY_MAIL, tools=[spec]
-    )
+    first = gateway.invoke(conn, "gemini_tools", [HumanMessage("몇 통?")], tools=[spec])
     assert [(c.name, c.args) for c in first.tool_calls] == [("count_mails", {"sender": "kim"})]
     row = conn.execute(
         "SELECT input_tokens, output_tokens, cached_input_tokens FROM ai_run WHERE id=?", (first.ai_run_id,)
@@ -515,7 +507,6 @@ def test_gemini_tool_call_round_trip_keeps_signature_and_cached_tokens(
         conn,
         "gemini_tools",
         [HumanMessage("몇 통?"), ai, ToolMessage("17통", tool_call_id="main-1-0", name="count_mails")],
-        DataClass.COMPANY_MAIL,
         tools=[spec],
     )
     model_turn = next(c for c in sent[1]["contents"] if c.role == "model")
@@ -556,8 +547,8 @@ def test_gemini_upper_case_max_tokens_is_invalid(conn: sqlite3.Connection, tmp_p
         def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
             return AIMessage("잘린 답", response_metadata={"finish_reason": "MAX_TOKENS"})
 
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: Cut(messages=iter([])))
-    result = gateway.invoke(conn, "triage", [HumanMessage("x")], DataClass.COMPANY_MAIL)
+    gateway = LlmGateway(MemoryCredentialStore(), lambda *_: Cut(messages=iter([])))
+    result = gateway.invoke(conn, "triage", [HumanMessage("x")])
     assert result.status == "failed" and result.cut is True
 
 
@@ -569,8 +560,8 @@ def test_sdk_length_error_marks_result_cut(conn: sqlite3.Connection, tmp_path: P
         def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
             raise LengthFinishReasonError()
 
-    gateway = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: Cut(messages=iter([])))
-    result = gateway.invoke(conn, "triage", [HumanMessage("x")], DataClass.COMPANY_MAIL)
+    gateway = LlmGateway(MemoryCredentialStore(), lambda *_: Cut(messages=iter([])))
+    result = gateway.invoke(conn, "triage", [HumanMessage("x")])
     assert result.status == "failed" and result.cut is True
     error = conn.execute("SELECT error FROM ai_run ORDER BY id DESC").fetchone()[0]
     assert error == "LengthFinishReasonError"
@@ -623,14 +614,13 @@ def test_gemini_model_listing_uses_authenticated_openai_api(monkeypatch: pytest.
             "gemini",
             EndpointKind.GEMINI,
             "https://generativelanguage.googleapis.com/v1beta/openai",
-            frozenset({DataClass.PUBLIC}),
         )
         assert default_model_lister(endpoint, "synthetic-key") == ["gemini-a", "gemini-b"]
 
 
 def test_openai_factory_passes_base_url_and_effort() -> None:
     st = StageConfig("triage", "ollama", "qwen3:8b", effort="low", max_tokens=512)
-    model = default_chat_factory(Endpoint("llamacpp", LOCAL.kind, LOCAL.base_url, LOCAL.allowed), st, None)
+    model = default_chat_factory(Endpoint("llamacpp", LOCAL.kind, LOCAL.base_url), st, None)
     payload = model._get_request_payload([HumanMessage("hi")])  # type: ignore[attr-defined]
     assert payload["model"] == "qwen3:8b"
     assert payload["reasoning_effort"] == "low"
@@ -707,7 +697,7 @@ def _ollama_model() -> str | None:
 def test_ollama_connection(tmp_path: Path) -> None:
     model = _ollama_model()
     assert model is not None
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs")
+    gw = LlmGateway(MemoryCredentialStore())
     ok, seconds, detail = gw.test_endpoint(LOCAL, model)
     assert ok, detail
     assert seconds > 0
@@ -787,9 +777,9 @@ def test_codex_command_is_sandboxed(tmp_path: Path) -> None:
 def test_codex_factory_and_kind_round_trip(conn: sqlite3.Connection) -> None:
     from mailmgr.core.llm.codex import ChatCodexExec
 
-    ep = Endpoint("codex", EndpointKind.CODEX_EXEC, "codex", frozenset({DataClass.PUBLIC}))
+    ep = Endpoint("codex", EndpointKind.CODEX_EXEC, "codex")
     save_endpoint(default_config_store(), ep)
-    assert load_endpoint(default_config_store(), "codex") == replace(ep, allowed=frozenset(DataClass))
+    assert load_endpoint(default_config_store(), "codex") == ep
     model = default_chat_factory(ep, StageConfig("s", "codex", "gpt-5.6-luna", effort="low"), None)
     assert isinstance(model, ChatCodexExec)
     assert (model.executable, model.model, model.effort) == ("codex", "gpt-5.6-luna", "low")

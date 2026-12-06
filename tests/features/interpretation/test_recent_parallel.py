@@ -20,7 +20,6 @@ from mailmgr.app.assembly import open_store
 from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import (
-    DataClass,
     Endpoint,
     EndpointKind,
     LlmGateway,
@@ -84,9 +83,7 @@ class SlowModels:
 def use_endpoint(name: str) -> None:
     config = default_config_store()
     if name != "ollama":
-        save_endpoint(
-            config, Endpoint(name, EndpointKind.OPENAI, "http://127.0.0.1:9/v1", frozenset(DataClass))
-        )
+        save_endpoint(config, Endpoint(name, EndpointKind.OPENAI, "http://127.0.0.1:9/v1"))
     for stage in STAGES:
         save_stage(config, replace(load_stage(config, stage), endpoint=name, model="fake"))
 
@@ -100,7 +97,7 @@ def run(
         for mid in range(1, mails + 1):
             add_mail(store, mid, f"2026-11-{mid:02d}", file=True)
         fake = fake or SlowModels()
-        gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+        gw = LlmGateway(MemoryCredentialStore(), fake)
         job = RecentJob(
             store.blobs,
             store.data_dir / "okf",
@@ -198,7 +195,7 @@ def test_stop_during_concurrent_calls_pauses_and_resume_finishes(tmp_path: Path)
         for mid in range(1, 7):
             add_mail(store, mid, f"2026-11-{mid:02d}", file=True)
         fake = SlowModels()
-        gw = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", fake)
+        gw = LlmGateway(MemoryCredentialStore(), fake)
         job = RecentJob(
             store.blobs,
             store.data_dir / "okf",

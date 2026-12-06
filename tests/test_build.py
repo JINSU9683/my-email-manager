@@ -682,9 +682,7 @@ def test_stopping_a_trial_returns_the_model_test_at_once(
             raise AssertionError("끊기지 않았다")
 
     chat = SlowChat(messages=iter([]))
-    monkeypatch.setattr(
-        api, "gateway", lambda _: LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: chat)
-    )
+    monkeypatch.setattr(api, "gateway", lambda _: LlmGateway(MemoryCredentialStore(), lambda *_: chat))
     with TestClient(create_app(Settings(data_dir=tmp_path)), base_url="http://127.0.0.1:8765") as client:
         result: dict[str, object] = {}
 

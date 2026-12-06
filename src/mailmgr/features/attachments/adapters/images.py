@@ -1,10 +1,8 @@
-"""이미지 크기 읽기와 비전 모델 입력 준비(Pillow)."""
+"""이미지 크기 읽기(Pillow)."""
 
 from __future__ import annotations
 
 import io
-
-MAX_SIDE = 1600  # 비전 모델 입력의 긴 변. 샘플 내용 이미지는 800px 안팎이다
 
 
 def image_size(data: bytes) -> tuple[int, int] | None:

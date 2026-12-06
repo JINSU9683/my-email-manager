@@ -76,9 +76,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
     monkeypatch.setattr(
         api,
         "gateway",
-        lambda _: LlmGateway(
-            credentials, tmp_path / "logs", Recorder("pong"), lambda ep, key: ["tiny-fake", "other-fake"]
-        ),
+        lambda _: LlmGateway(credentials, Recorder("pong"), lambda ep, key: ["tiny-fake", "other-fake"]),
     )
     data = tmp_path / "data"
     store = open_store(data)
@@ -334,7 +332,7 @@ def test_connection_rpm_wait_countdown_stop_and_build_wait_display(
 
     monkeypatch.setattr(server_module.SearchRuntime, "start_warmup", lambda _: None)
     monkeypatch.setattr(BuildWorker, "run_next", lambda *_: False)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, models, rate_limiter=limiter)
+    gw = LlmGateway(MemoryCredentialStore(), factory, models, rate_limiter=limiter)
     monkeypatch.setattr(api, "gateway", lambda _: gw)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

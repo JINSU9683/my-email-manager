@@ -16,7 +16,6 @@ from mailmgr.app.assembly import LOCAL_ENDPOINT, open_store
 from mailmgr.core.config import default_config_store
 from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
 from mailmgr.core.llm import (
-    DataClass,
     LlmGateway,
     LlmUnavailable,
     MemoryCredentialStore,
@@ -54,12 +53,11 @@ def test_retries_validate_and_record_each_attempt(tmp_path: Path, bad: AIMessage
     store = open_store(tmp_path)
     replies = iter([bad, AIMessage('{"summary":"요약","relations":[]}')])
     model = GenericFakeChatModel(messages=replies)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: model)
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: model)
     result = gw.invoke(
         store.writer,
         "mail_interpretation",
         [HumanMessage("data")],
-        DataClass.COMPANY_MAIL,
         validate=lambda text: parse_mail_reply(text, set()),
     )
     assert result.status == "done" and result.attempts == 2
@@ -74,10 +72,8 @@ def test_retries_validate_and_record_each_attempt(tmp_path: Path, bad: AIMessage
 def test_three_failures_stop_and_preserve_runs(tmp_path: Path, reply: str, status: str) -> None:
     store = open_store(tmp_path)
     model = GenericFakeChatModel(messages=iter([AIMessage(reply)] * 3))
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: model)
-    result = gw.invoke(
-        store.writer, "image_text", [HumanMessage("data")], DataClass.COMPANY_MAIL, validate=_validate_vision
-    )
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: model)
+    result = gw.invoke(store.writer, "image_text", [HumanMessage("data")], validate=_validate_vision)
     assert (result.status, result.attempts) == (status, 3)
     assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 3
     store.close()
@@ -89,8 +85,8 @@ def test_item_errors_are_recorded_without_sensitive_error(tmp_path: Path) -> Non
             raise RuntimeError("secret mail or API key")
 
     store = open_store(tmp_path)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Broken(messages=iter([])))
-    result = gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: Broken(messages=iter([])))
+    result = gw.invoke(store.writer, "triage", [HumanMessage("data")])
     assert result.status == "failed" and result.attempts == 3
     rows = store.writer.execute("SELECT error FROM ai_run").fetchall()
     assert [r[0] for r in rows] == ["RuntimeError"] * 3
@@ -114,9 +110,9 @@ def test_connection_errors_stop_the_job_instead_of_failing_items(tmp_path: Path,
             raise exc
 
     store = open_store(tmp_path)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Down(messages=iter([])))
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: Down(messages=iter([])))
     with pytest.raises(LlmUnavailable) as caught:
-        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+        gw.invoke(store.writer, "triage", [HumanMessage("data")])
     assert "secret" not in str(caught.value)
     store.close()
 
@@ -137,8 +133,8 @@ def test_token_repeat_limit_500_is_item_failure_not_unavailable(tmp_path: Path, 
     try:
         config = default_config_store()
         save_stage(config, replace(load_stage(config, "triage"), retries=retries))
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(exc))
-        result = gw.invoke(store.writer, "triage", [HumanMessage("secret mail")], DataClass.COMPANY_MAIL)
+        gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: _down(exc))
+        result = gw.invoke(store.writer, "triage", [HumanMessage("secret mail")])
         assert (result.status, result.attempts, result.text) == ("failed", retries + 1, "")
         rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
         assert [tuple(row) for row in rows] == [
@@ -154,11 +150,10 @@ def test_other_500_still_unavailable(tmp_path: Path, code: int) -> None:
     try:
         gw = LlmGateway(
             MemoryCredentialStore(),
-            tmp_path / "logs",
             lambda ep, st, key: _down(ResponseError("internal server error: secret", status_code=code)),
         )
         with pytest.raises(LlmUnavailable):
-            gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+            gw.invoke(store.writer, "triage", [HumanMessage("data")])
         rows = store.writer.execute("SELECT status, error, attempt FROM ai_run").fetchall()
         assert [tuple(row) for row in rows] == [("failed", "ResponseError", 1)] * 3
     finally:
@@ -203,9 +198,9 @@ def test_unavailable_call_is_recorded_before_stopping(tmp_path: Path, exc: Excep
             raise exc
 
     store = open_store(tmp_path)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: Model(messages=iter([])))
     with pytest.raises(LlmUnavailable):
-        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL)
+        gw.invoke(store.writer, "triage", [HumanMessage("data")])
     rows = store.writer.execute("SELECT status, error, attempt FROM ai_run ORDER BY id").fetchall()
     assert [tuple(r) for r in rows] == [("failed", "InvalidResponse", 1), *[("failed", error, 2)] * 3]
     store.close()
@@ -215,12 +210,11 @@ def test_interactive_rate_limit_after_429_is_recorded(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     gw = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         lambda ep, st, key: _down(_StatusError(429)),
         rate_limiter=RateLimiter(),
     )
     with pytest.raises(RateLimited):
-        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL, wait_limit=5)
+        gw.invoke(store.writer, "triage", [HumanMessage("data")], wait_limit=5)
     row = store.writer.execute("SELECT status, error, params FROM ai_run").fetchone()
     assert (row["status"], row["error"]) == ("failed", "RateLimited")
     assert json.loads(row["params"])["http_429_count"] == 1
@@ -231,12 +225,11 @@ def test_rate_limit_without_sending_is_not_recorded(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     gw = LlmGateway(
         MemoryCredentialStore(),
-        tmp_path / "logs",
         lambda ep, st, key: _down(AssertionError("보내면 안 된다")),
         rate_limiter=RateLimiter(),
     )
     with pytest.raises(RateLimited):
-        gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL, wait_limit=0)
+        gw.invoke(store.writer, "triage", [HumanMessage("data")], wait_limit=0)
     assert store.writer.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 0
     store.close()
 
@@ -245,7 +238,7 @@ def test_rate_limit_without_sending_is_not_recorded(tmp_path: Path) -> None:
 def test_unavailable_runs_survive_job_rollback(tmp_path: Path, detached: bool) -> None:
     """작업 묶음이 되돌려져도 실패한 호출 기록은 남는다."""
     store = open_store(tmp_path)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(TimeoutError()))
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: _down(TimeoutError()))
 
     class Handler:
         kind = "llm"
@@ -253,9 +246,9 @@ def test_unavailable_runs_survive_job_rollback(tmp_path: Path, detached: bool) -
         def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
             messages = [HumanMessage("data")]
             if detached:
-                gw.prepare("triage", messages, DataClass.COMPANY_MAIL).run_detached().save(ctx.conn)
+                gw.prepare("triage", messages).run_detached().save(ctx.conn)
             else:
-                gw.invoke(ctx.conn, "triage", messages, DataClass.COMPANY_MAIL)
+                gw.invoke(ctx.conn, "triage", messages)
             raise AssertionError("도달하지 않는다")
 
     runner = JobRunner(store, {"llm": Handler()})
@@ -267,15 +260,13 @@ def test_unavailable_runs_survive_job_rollback(tmp_path: Path, detached: bool) -
 
 def test_unavailable_runs_survive_item_isolation(tmp_path: Path) -> None:
     store = open_store(tmp_path)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: _down(TimeoutError()))
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: _down(TimeoutError()))
 
     class Handler:
         kind = "llm"
 
         def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
-            ctx.isolate(
-                "llm", "x", lambda: gw.invoke(ctx.conn, "triage", [HumanMessage("d")], DataClass.COMPANY_MAIL)
-            )
+            ctx.isolate("llm", "x", lambda: gw.invoke(ctx.conn, "triage", [HumanMessage("d")]))
             return BatchResult(cursor=1, processed=1, done=True)
 
     runner = JobRunner(store, {"llm": Handler()})
@@ -297,8 +288,8 @@ def test_ollama_uses_native_context_thinking_and_body_only(
     fake = GenericFakeChatModel(
         messages=iter([AIMessage("본문", additional_kwargs={"reasoning_content": "생각"})])
     )
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: fake)
-    assert gw.invoke(store.writer, "triage", [HumanMessage("data")], DataClass.COMPANY_MAIL).text == "본문"
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: fake)
+    assert gw.invoke(store.writer, "triage", [HumanMessage("data")]).text == "본문"
     store.close()
 
 
@@ -335,10 +326,8 @@ def test_ollama_capabilities_cached_per_model(monkeypatch: pytest.MonkeyPatch) -
 def test_vision_refusal_retry_then_success(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     model = GenericFakeChatModel(messages=iter([AIMessage("no image"), AIMessage("없음\n설명: 사진")]))
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: model)
-    result = gw.invoke(
-        store.writer, "image_text", [HumanMessage("data")], DataClass.COMPANY_MAIL, validate=_validate_vision
-    )
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: model)
+    result = gw.invoke(store.writer, "image_text", [HumanMessage("data")], validate=_validate_vision)
     assert result.status == "done" and result.attempts == 2
     assert isinstance(InvalidResponse("refused", refused=True), ValueError)
     store.close()
@@ -353,7 +342,7 @@ def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path
             return AIMessage("" if len(seen) == 1 else "ok")
 
     store = open_store(tmp_path)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: Model(messages=iter([])))
     save_stage(
         default_config_store(),
         replace(
@@ -364,7 +353,6 @@ def test_retry_instruction_is_used_after_first_validation_failure(tmp_path: Path
         store.writer,
         "mail_interpretation",
         [HumanMessage("source")],
-        DataClass.COMPANY_MAIL,
         retry_instruction="short JSON only",
     )
     assert result.status == "done" and result.attempts == 2
@@ -386,8 +374,8 @@ def test_explore_retry_after_cut_reply_asks_for_a_short_call(tmp_path: Path) -> 
             seen.append([str(m.content) for m in input])
             return next(replies)
 
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda ep, st, key: Model(messages=iter([])))
-    result = gw.invoke(store.writer, "qa_explore", [HumanMessage("요청")], DataClass.COMPANY_MAIL)
+    gw = LlmGateway(MemoryCredentialStore(), lambda ep, st, key: Model(messages=iter([])))
+    result = gw.invoke(store.writer, "qa_explore", [HumanMessage("요청")])
     assert result.attempts == 2
     retry = seen[1][-1]
     assert "출력 한도" in retry and "경로" in retry

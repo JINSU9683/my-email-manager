@@ -29,7 +29,7 @@ from mailmgr.core.events import (
     unfinished_ids,
 )
 from mailmgr.core.jobs import STOP_GRACE_SECONDS, BatchContext, BatchResult, call_with_stop
-from mailmgr.core.llm import DataClass, LlmGateway, LlmResult, load_stage
+from mailmgr.core.llm import LlmGateway, LlmResult, load_stage
 from mailmgr.core.store import now_utc
 from mailmgr.features.triage.domain.rules import (
     REUSE_CONFIDENCE,
@@ -82,7 +82,6 @@ class GatewayClassifier:
             conn,
             LLM_STAGE,
             [HumanMessage(llm_prompt(facts))],
-            DataClass.COMPANY_MAIL,
             validate=parse_llm_reply,
             fit=lambda limit: [HumanMessage(llm_prompt(facts, limit))],
         )
@@ -95,7 +94,6 @@ class GatewayClassifier:
         call = self.gateway.prepare(
             LLM_STAGE,
             [HumanMessage(llm_prompt(facts))],
-            DataClass.COMPANY_MAIL,
             validate=parse_llm_reply,
             fit=lambda limit: [HumanMessage(llm_prompt(facts, limit))],
         )
@@ -327,7 +325,6 @@ class Triager:
         if rule:
             return Decision(rule.state, "rule", f"user_rule:{rule.id}", reason=rule.name)
         return rule_decision(
-            sender_rule=None,
             from_owner=self._from_owner(mail),
             markers=self._markers(mail["id"]),
             noreply=is_noreply(mail["sender_address"]),
@@ -793,7 +790,7 @@ class TriageJob:
         ]
         return list(dict.fromkeys(found))[:lanes]
 
-    def _prepare_ahead(self, ctx: BatchContext, t: Triager, upcoming: list[int], lanes: int) -> None:
+    def _prepare_ahead(self, ctx: BatchContext, t: Triager, upcoming: list[int]) -> None:
         if self.classify is None:
             return
         if self._pool is None:
@@ -832,7 +829,7 @@ class TriageJob:
         lanes = self._lanes()
         if lanes > 1 and (upcoming := self._upcoming(ctx, lanes)) is not None:
             if upcoming:
-                self._prepare_ahead(ctx, t, upcoming, lanes)
+                self._prepare_ahead(ctx, t, upcoming)
             return
         picked = self._pick(ctx, cursor)
         if picked is None:

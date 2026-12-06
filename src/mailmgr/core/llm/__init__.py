@@ -2,7 +2,6 @@
 
 from mailmgr.core.llm.config import (
     LLM_MIGRATIONS,
-    DataClass,
     Endpoint,
     EndpointKind,
     ModelEntry,
@@ -34,7 +33,6 @@ from mailmgr.core.llm.tools import ToolCall, ToolSpec, ToolsUnsupported
 __all__ = [
     "LLM_MIGRATIONS",
     "CredentialStore",
-    "DataClass",
     "Endpoint",
     "EndpointKind",
     "EnvCredentialStore",

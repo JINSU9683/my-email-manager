@@ -211,7 +211,7 @@ function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onCom
 }
 
 const RECOMMENDED_MODEL = 'nlpai-lab/KURE-v3'
-export function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: boolean; onReady: (model: string) => void }) {
+function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: boolean; onReady: (model: string) => void }) {
   const { data, error } = useRemote<{ items: Candidate[] }>('/embedding/candidates')
   const { data: download } = useRemote<Download>('/embedding/download')
   const [selected, setSelected] = useState(RECOMMENDED_MODEL)

@@ -25,7 +25,7 @@ def test_file_retry_resolves_failures_and_leaves_successful_files_untouched(tmp_
         conn.execute("INSERT INTO image VALUES (?,'ok',100,100,0)", (blob,))
     replies = iter([AIMessage("no image")] * 3 + [AIMessage("그림 속 글자\n설명: 파란 그림")])
     model = GenericFakeChatModel(messages=replies)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: model)
+    gw = LlmGateway(MemoryCredentialStore(), lambda *_: model)
     job = FilesJob(store.blobs, lambda *_: "indexed", gw)
     runner = JobRunner(store, {FILES: job})
     assert runner.run(runner.submit(FILES)) == JobState.DONE
@@ -51,7 +51,7 @@ def test_mail_retry_failed_again_terminates_and_can_later_succeed(tmp_path: Path
         )
     replies = iter([AIMessage("invalid")] * 6 + [AIMessage('{"summary":"요약","relations":[]}')])
     model = GenericFakeChatModel(messages=replies)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", lambda *_: model)
+    gw = LlmGateway(MemoryCredentialStore(), lambda *_: model)
     runner = JobRunner(store, {MAILS: MailsJob(tmp_path / "okf", lambda *_: "indexed", gw)})
     first = runner.submit(MAILS)
     assert runner.run(first) == JobState.DONE

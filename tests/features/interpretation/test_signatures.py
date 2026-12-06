@@ -69,7 +69,7 @@ def _add_mail(store: Store, mid: int, address: str, name: str) -> None:
 
 
 def _runner(store: Store, models: Models | None, clock: Clock | None = None) -> JobRunner:
-    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", models) if models else None
+    gateway = LlmGateway(MemoryCredentialStore(), models) if models else None
     job = SignaturesJob(gateway, window=InterpretationWindow(), clock=clock or Clock())
     return JobRunner(store, {SIGNATURES: job})
 

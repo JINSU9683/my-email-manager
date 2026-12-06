@@ -16,7 +16,6 @@ from mailmgr.features.search.domain.query import (
     recall_at_k,
     reciprocal_rank,
     rewrite_context,
-    rewrite_prompt,
     rrf,
 )
 
@@ -38,19 +37,11 @@ def test_rewrite_validates_each_field_independently() -> None:
 
 
 def test_relative_dates_are_anchored_in_the_prompt() -> None:
-    assert "2026-11-09" in rewrite_prompt(
-        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or "", "예산 검토"
-    )
-    assert "추측하지" in rewrite_prompt(
-        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or "", "예산 검토"
-    )
-    assert "2026-11-02~2026-11-08" in rewrite_prompt(
-        date(2026, 11, 9), default_stages()["query_rewrite"].system_prompt or "", "지난주 예산 검토"
-    )
-    assert "2025-12-29~2026-01-04" in rewrite_prompt(
-        date(2026, 1, 5), default_stages()["query_rewrite"].system_prompt or "", "last week budget"
-    )
-    assert "2026-11-02~2026-11-08" not in rewrite_prompt(date(2026, 11, 9), "custom instruction", "예산 검토")
+    assert "2026-11-09" in rewrite_context(date(2026, 11, 9), "예산 검토")
+    assert "추측하지" in (default_stages()["query_rewrite"].system_prompt or "")
+    assert "2026-11-02~2026-11-08" in rewrite_context(date(2026, 11, 9), "지난주 예산 검토")
+    assert "2025-12-29~2026-01-04" in rewrite_context(date(2026, 1, 5), "last week budget")
+    assert "2026-11-02~2026-11-08" not in rewrite_context(date(2026, 11, 9), "예산 검토")
 
 
 @pytest.mark.parametrize(

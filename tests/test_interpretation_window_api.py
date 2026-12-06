@@ -136,7 +136,7 @@ def test_build_recent_deferred_still_renders_and_indexes(tmp_path: Path, kind: s
                 finish()
 
     def factory(*_: Any) -> Any:
-        gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", fake)
+        gw = LlmGateway(MemoryCredentialStore(), fake)
         jobs = {k: Handler(job) for k, job in wave_factory(store, Settings(data_dir=tmp_path)).items()}
         jobs[RECENT] = RecentJob(store.blobs, tmp_path / "okf", lambda *_: "indexed", gw, clock=clock)
         return jobs
@@ -186,7 +186,7 @@ def test_retry_build_runs_files_then_cards_then_mails_outside_window(
     def broken(*_: Any) -> Any:
         raise RuntimeError("시험 항목 실패")
 
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", broken)
+    gw = LlmGateway(MemoryCredentialStore(), broken)
     job = RecentJob(store.blobs, tmp_path / "okf", lambda *_: "indexed", gw, clock=Clock())
     runner = JobRunner(store, {RECENT: job})
     jid = runner.submit(RECENT)
@@ -219,7 +219,7 @@ def test_retry_build_runs_files_then_cards_then_mails_outside_window(
     fake = CardModels(Clock())
 
     def factory(store: Any, settings: Settings) -> Any:
-        good = LlmGateway(MemoryCredentialStore(), tmp_path / "logs", fake)
+        good = LlmGateway(MemoryCredentialStore(), fake)
         return {
             FILES: FilesJob(store.blobs, lambda *_: "indexed", good),
             CARDS: ThreadCardsJob(tmp_path / "okf", lambda *_: "indexed", good),

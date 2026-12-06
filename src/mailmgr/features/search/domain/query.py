@@ -197,11 +197,6 @@ def rewrite_context(today: date, original: str) -> str:
     return context
 
 
-def rewrite_prompt(today: date, system_prompt: str, original: str) -> str:
-    """직접 호출하는 도메인 시험과 도구용 기본 지시문."""
-    return f"{rewrite_context(today, original)} {system_prompt}"
-
-
 def rrf(
     lists: Sequence[tuple[Sequence[int], float]], tuning: SearchTuning = TUNING
 ) -> list[tuple[int, float]]:

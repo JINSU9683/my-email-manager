@@ -1,7 +1,7 @@
 import pytest
 
 from mailmgr.core.config import ConfigStore
-from mailmgr.core.llm.config import DataClass, Endpoint, EndpointKind, StageConfig, load_stage
+from mailmgr.core.llm.config import Endpoint, EndpointKind, StageConfig, load_stage
 from mailmgr.core.llm.gateway import default_chat_factory
 
 SUB_STAGES = (
@@ -24,8 +24,8 @@ def test_main_stage_keeps_model_default_temperature(tmp_path):
 
 
 def test_openai_compatible_and_ollama_clients_receive_temperature():
-    remote = Endpoint("nv", EndpointKind.OPENAI, "https://example.test/v1", frozenset(DataClass))
-    local = Endpoint("ollama", EndpointKind.OPENAI, "http://127.0.0.1:11434/v1", frozenset(DataClass))
+    remote = Endpoint("nv", EndpointKind.OPENAI, "https://example.test/v1")
+    local = Endpoint("ollama", EndpointKind.OPENAI, "http://127.0.0.1:11434/v1")
     stage = StageConfig("s", "nv", "m", temperature=0.0, thinking=False)
     assert default_chat_factory(remote, stage, "key").temperature == 0.0
     assert default_chat_factory(local, stage, None).temperature == 0.0

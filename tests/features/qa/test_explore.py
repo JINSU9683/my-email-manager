@@ -1049,7 +1049,7 @@ def test_explore_find_attachment_rejects_invalid_args_without_search(args):
 
 def _explore_limit(limit):
     # FakeLlm subtracts 500 characters of system prompt for its body-only limit.
-    return limit + explore_agent._tool_reserve(explore_agent.EXPLORE_TOOLS) + explore_agent.FIT_MARGIN + 500
+    return limit + explore_agent._tool_reserve(explore_agent.explore_specs()) + explore_agent.FIT_MARGIN + 500
 
 
 def _strict_gateway(deps):
@@ -1125,10 +1125,10 @@ def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
         "중간 보고다. 오래된 결과를 접기 전에 답에 필요한 인용을 report로 남겨라. "
         "탐색은 이어진다. 남길 것이 없으면 quotes를 비운다."
     )
-    assert sum(explore_agent._chars(m) for m in small[1]) <= 0.7 * 1600
-    assert sum(explore_agent._chars(m) for m in interim[1][:-1]) > 0.7 * 1600
+    assert sum(explore_agent.message_chars(m) for m in small[1]) <= 0.7 * 1600
+    assert sum(explore_agent.message_chars(m) for m in interim[1][:-1]) > 0.7 * 1600
     view = next(e["interim_view"] for e in result.history if "interim_view" in e)
-    assert view["before"] == view["after"] == sum(explore_agent._chars(m) for m in interim[1])
+    assert view["before"] == view["after"] == sum(explore_agent.message_chars(m) for m in interim[1])
     assert view["batches"] == 2
     initial, summary, call, response = rebuilt[1]
     assert initial == first[1][0] and isinstance(summary, HumanMessage)
@@ -1152,7 +1152,7 @@ def test_interim_report_rebuilds_and_keeps_the_new_prefix_append_only():
         dict(bad, registered=None, reason="원천 99를 읽은 적이 없습니다."),
     ]
     rebuild = next(e["rebuild"] for e in result.history if "rebuild" in e)
-    assert rebuild["before"] > rebuild["after"] == sum(explore_agent._chars(m) for m in rebuilt[1])
+    assert rebuild["before"] > rebuild["after"] == sum(explore_agent.message_chars(m) for m in rebuilt[1])
 
 
 def test_interim_and_final_reports_share_limits_but_not_the_step_cap(monkeypatch):
@@ -1266,7 +1266,7 @@ def test_unusable_interim_report_keeps_recent_pairs_and_reduces_all_outputs(inte
     assert ai == request[1][1] and [m.tool_call_id for m in after] == ["g0", "g1"]
     assert all(explore_agent.DATA_BANNER in m.text for m in after)
     assert all(0 < len(m.text) < len(old.text) for m, old in zip(after, before, strict=True))
-    assert sum(explore_agent._chars(m) for m in rebuilt[1]) <= 0.4 * 1300
+    assert sum(explore_agent.message_chars(m) for m in rebuilt[1]) <= 0.4 * 1300
 
 
 def test_final_safety_folds_old_results_and_arguments_before_recent_batch():
@@ -1288,7 +1288,7 @@ def test_final_safety_folds_old_results_and_arguments_before_recent_batch():
 
     fitted = explore_agent._fit(before, 1250, events)
 
-    assert sum(explore_agent._chars(m) for m in fitted) <= 1250 and fitted[3:] == before[3:]
+    assert sum(explore_agent.message_chars(m) for m in fitted) <= 1250 and fitted[3:] == before[3:]
     assert fitted[1].tool_calls[0]["args"] == {"command": ("cat " + "가" * 600)[:80] + "…"}
     assert fitted[1].additional_kwargs == old.additional_kwargs
     assert fitted[2].tool_call_id == "g0" and "이전에 읽은 자료" in fitted[2].text
@@ -1339,7 +1339,7 @@ def test_oversized_latest_batch_is_reported_and_rebuild_guides_the_next_read():
     sizes = [len(m.text) for m in recent]
     assert max(sizes) - min(sizes) <= 1
     view = next(event["interim_view"] for event in result.history if "interim_view" in event)
-    assert view["before"] > view["after"] == sum(explore_agent._chars(m) for m in interim[1])
+    assert view["before"] > view["after"] == sum(explore_agent.message_chars(m) for m in interim[1])
     assert view["batches"] == 1
     assert all("interim_skipped" not in event for event in result.history)
 
@@ -1378,7 +1378,7 @@ def test_interim_view_packs_the_latest_whole_batches_in_conversation_order():
     originals = [event["output"] for event in result.history if event.get("tool") == "sh"]
     assert [m.text for m in recent if isinstance(m, ToolMessage)] == originals[1:]
     view = next(event["interim_view"] for event in result.history if "interim_view" in event)
-    assert view["before"] > view["after"] == sum(explore_agent._chars(m) for m in interim[1])
+    assert view["before"] > view["after"] == sum(explore_agent.message_chars(m) for m in interim[1])
     assert view["batches"] == 3
     assert result.trace["rebuild_count"] == 1 and "이미 읽은 경로" in rebuilt[1][1].text
 

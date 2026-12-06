@@ -11,8 +11,8 @@ from mailmgr.core.llm.defaults import default_stages, package_prompt
 from mailmgr.core.llm.gateway import ContextOverflow
 from mailmgr.core.llm.tools import ToolSpec, without_args
 from mailmgr.features.qa.domain.limits import Budget
-from mailmgr.features.qa.explore import DATA_BANNER
 from mailmgr.features.qa.ports import DEFAULT_RATIO, MainContext, QaLlm, TokenUsage
+from mailmgr.features.qa.shell_run import DATA_BANNER
 from mailmgr.features.qa.skills import SKILL_MESSAGE_KEY, Skill, reinject
 
 SUMMARY_KEY = "qa_compaction_summary"
@@ -39,8 +39,6 @@ class Measurement:
 # 압축 방식: native는 메인 모델에 직전 메인 호출과 같은 앞부분을 보내 요약을 받는다(Claude Code 방식),
 # text는 대화를 글로 풀어 qa_compact 단계로 나눠 요약한다(대비책).
 NATIVE, TEXT = "native", "text"
-# 대비책으로 넘어간 이유. length는 출력 한도에서 끊김(생각 토큰이 상한을 다 쓴 경우 포함).
-FALLBACK_REASONS = ("too_large", "tool_call", "empty", "length", "overflow", "error")
 NATIVE_CORRECTION = (
     "앞 응답은 도구 호출이었거나 비어 있었거나 끊겼다. 도구를 부르지 말고 submit_answer도 하지 말고, "
     "지금까지의 대화를 요약한 글만 답하라."

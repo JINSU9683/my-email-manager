@@ -19,7 +19,7 @@ def test_local_model_answers_synthetic_question_with_correct_citation(tmp_path, 
     for stage in ("qa_main", "qa_explore"):
         save_stage(store.config, replace(load_stage(store.config, stage), tool_mode=mode))
     read = FakeRead()
-    llm = QaLlm(store, LlmGateway(MemoryCredentialStore(), tmp_path / "logs", config=store.config))
+    llm = QaLlm(store, LlmGateway(MemoryCredentialStore(), config=store.config))
     try:
         result = run(
             "납품일은 언제인가요? semantic_search로 납품 일정을 찾고 답하세요.",

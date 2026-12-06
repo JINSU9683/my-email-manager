@@ -9,7 +9,7 @@ from mailmgr.core.llm.gateway import LlmUnavailable, _evaluation_thread
 from mailmgr.core.llm.tools import ToolsUnsupported
 from mailmgr.features.qa import store as qa_store_module
 from mailmgr.features.qa.runner import Busy, QaRunner
-from mailmgr.features.qa.settings import AGENT_STAGES, Limits, is_remote_only, qa_route, save_limits
+from mailmgr.features.qa.settings import AGENT_STAGES, Limits, qa_route, remote_routes, save_limits
 from mailmgr.features.qa.skills import load_skills
 from mailmgr.features.qa.verify import VerifyFailed
 
@@ -81,7 +81,7 @@ def remote_stages(config):
     save_endpoint(config, endpoint)
     for name in AGENT_STAGES:
         save_stage(config, replace(load_stage(config, name), endpoint=endpoint.name))
-    assert is_remote_only(config)
+    assert remote_routes(config) is not None
 
 
 @pytest.fixture
@@ -158,7 +158,7 @@ def test_local_stage_runs_exclusively(qa_store, controlled_questions):
     )
     save_endpoint(config, endpoint)
     save_stage(config, replace(load_stage(config, "qa_inquiry"), endpoint=endpoint.name))
-    assert not is_remote_only(config)
+    assert remote_routes(config) is None
     runner, entered, release, activity, routes = controlled_questions
     _, first = runner.start(None, "first")
     assert entered["first"].wait(3)

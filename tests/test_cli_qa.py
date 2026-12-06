@@ -12,7 +12,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from mailmgr.app.assembly import open_store
-from mailmgr.core.llm import DataClass, Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore, StageConfig
+from mailmgr.core.llm import Endpoint, EndpointKind, LlmGateway, MemoryCredentialStore, StageConfig
 from mailmgr.core.llm.config import load_stage, save_endpoint, save_stage
 from mailmgr.core.llm.tools import ToolSpec
 
@@ -119,7 +119,7 @@ def records(root):
 def setup_gateway(store, kind, **config):
     save_endpoint(store.config, Endpoint("fake", kind, "fake-cli"))
     save_stage(store.config, StageConfig("fake_stage", "fake", "fake-model", **config))
-    return LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", config=store.config)
+    return LlmGateway(MemoryCredentialStore(), config=store.config)
 
 
 @pytest.mark.parametrize("kind", [EndpointKind.CODEX_EXEC, EndpointKind.CLAUDE_CLI])
@@ -137,7 +137,7 @@ def test_cli_tools_use_schema_and_json_history(fake_cli, tmp_path, kind, tool_mo
 
         def invoke(messages):
             with store.batch() as conn:
-                return gateway.invoke(conn, "fake_stage", messages, DataClass.PUBLIC, tools=[TOOL])
+                return gateway.invoke(conn, "fake_stage", messages, tools=[TOOL])
 
         first = invoke([HumanMessage("질문")])
         assert first.status == "done" and first.message is None
@@ -182,9 +182,7 @@ def test_cli_invalid_call_retries_without_storing_content(fake_cli, tmp_path, ki
     try:
         gateway = setup_gateway(store, kind, retries=3, retry_prompt="다시 시도")
         with store.batch() as conn:
-            result = gateway.invoke(
-                conn, "fake_stage", [HumanMessage("합성")], DataClass.PUBLIC, tools=[TOOL]
-            )
+            result = gateway.invoke(conn, "fake_stage", [HumanMessage("합성")], tools=[TOOL])
             assert result.status == "done" and result.attempts == 4 and len(result.tool_calls) == 2
             assert [tuple(row) for row in conn.execute("SELECT status,error FROM ai_run ORDER BY id")] == [
                 *[("failed", "InvalidResponse")] * 3,
@@ -203,7 +201,7 @@ def test_cli_json_image_transport_and_cleanup(fake_cli, tmp_path, kind, mode):
     try:
         gateway = setup_gateway(store, kind, response_format="json", retries=0)
         with store.batch() as conn:
-            result = gateway.invoke(conn, "fake_stage", [IMAGE], DataClass.PUBLIC, validate=json.loads)
+            result = gateway.invoke(conn, "fake_stage", [IMAGE], validate=json.loads)
             if mode == "reply":
                 assert json.loads(result.text) == {"correct": True}
             else:
@@ -243,7 +241,7 @@ def test_cli_json_object_retries_and_missing_usage_stays_empty(fake_cli, tmp_pat
     try:
         gateway = setup_gateway(store, kind, response_format="json", retries=1)
         with store.batch() as conn:
-            result = gateway.invoke(conn, "fake_stage", [HumanMessage("합성 질문")], DataClass.PUBLIC)
+            result = gateway.invoke(conn, "fake_stage", [HumanMessage("합성 질문")])
             assert result.status == "done" and result.attempts == 2
             assert json.loads(result.text) == {"correct": True}
             assert [
@@ -294,7 +292,6 @@ def test_cli_stops_process_tree_and_cleans_images_within_two_seconds(fake_cli, t
         call = gateway.prepare(
             "fake_stage",
             [IMAGE],
-            DataClass.PUBLIC,
             wait_limit=0.5 if by == "question" else None,
             cancelled=cancel.is_set,
         )
@@ -352,7 +349,7 @@ def make_runner(tmp_path, kind):
             read.mails[1], files=(FileRef("diagram", 7, "합성 그림", "image", True, "합성 납품 도면"),)
         )
         candidates(read, 1)
-        gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", config=config)
+        gateway = LlmGateway(MemoryCredentialStore(), config=config)
         return Deps(read, FakeSearch(read), QaLlm(store, gateway))
 
     return QaRunner(tmp_path / "data", deps, config=config)

@@ -12,7 +12,7 @@ from ollama import ResponseError
 from mailmgr.app.assembly import open_store
 from mailmgr.core.jobs import JobInterrupted
 from mailmgr.core.jobs.interrupt import background_work
-from mailmgr.core.llm import DataClass, LlmUnavailable, load_stage, save_stage
+from mailmgr.core.llm import LlmUnavailable, load_stage, save_stage
 from mailmgr.core.llm import gateway as gateway_module
 
 from .test_llm_rate_limit import Clock, Factory, TooMany, gateway
@@ -23,7 +23,7 @@ def test_transient_failure_retries_then_succeeds(tmp_path: Path) -> None:
     factory = Factory(clock, [TimeoutError(), AIMessage("ok")])
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        result = gw.invoke(store.writer, "triage", [])
         assert result.status == "done" and result.attempts == 1
         rows = store.writer.execute(
             "SELECT status, error, attempt, params FROM ai_run ORDER BY id"
@@ -41,7 +41,7 @@ def test_three_transient_failures_raise_unavailable_with_runs(tmp_path: Path) ->
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store:
         with pytest.raises(LlmUnavailable) as caught:
-            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+            gw.invoke(store.writer, "triage", [])
         assert len(caught.value.runs) == 3
         assert store.writer.execute("SELECT count(*) FROM ai_run WHERE status='failed'").fetchone()[0] == 3
     assert factory.sent == pytest.approx([0, 5, 20])
@@ -53,7 +53,7 @@ def test_input_aborted_5xx_is_not_retried(tmp_path: Path) -> None:
     gw = gateway(tmp_path, clock, None, factory)
     save_stage(gw.config, replace(load_stage(gw.config, "triage"), retries=0))
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        result = gw.invoke(store.writer, "triage", [])
         assert result.status == "failed"
     assert factory.sent == [0] and clock.sleeps == []
 
@@ -63,7 +63,7 @@ def test_interactive_skips_retry_when_budget_too_short(tmp_path: Path) -> None:
     factory = Factory(clock, [ConnectionError()])
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store, pytest.raises(LlmUnavailable):
-        gw.invoke(store.writer, "triage", [], DataClass.PUBLIC, wait_limit=9)
+        gw.invoke(store.writer, "triage", [], wait_limit=9)
     assert factory.sent == [0] and clock.sleeps == []
 
 
@@ -73,7 +73,7 @@ def test_clipped_timeout_raises_budget_exhausted(tmp_path: Path) -> None:
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store:
         with pytest.raises(LlmUnavailable) as caught:
-            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC, wait_limit=20)
+            gw.invoke(store.writer, "triage", [], wait_limit=20)
         assert type(caught.value).__name__ == "BudgetExhausted"
         assert len(caught.value.runs) == 1
     assert factory.timeouts == [20] and factory.sent == [0] and clock.sleeps == []
@@ -84,7 +84,7 @@ def test_validation_retries_counted_separately_from_transient(tmp_path: Path) ->
     factory = Factory(clock, [TimeoutError(), AIMessage(""), AIMessage(""), AIMessage("ok")])
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store:
-        result = gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        result = gw.invoke(store.writer, "triage", [])
         assert (result.status, result.attempts) == ("done", 3)
         assert [r[0] for r in store.writer.execute("SELECT attempt FROM ai_run ORDER BY id")] == [1, 1, 2, 3]
     assert factory.sent == pytest.approx([0, 5, 5, 5])
@@ -99,7 +99,7 @@ def test_transient_wait_obeys_stop_grace(tmp_path: Path) -> None:
         background_work(lambda: bool(factory.sent)),
         pytest.raises(JobInterrupted),
     ):
-        gw.invoke(store.writer, "triage", [], DataClass.PUBLIC)
+        gw.invoke(store.writer, "triage", [])
     assert len(factory.sent) == 1 and clock.now < 5
 
 
@@ -108,10 +108,7 @@ def test_transient_retry_uses_deadline_shifted_by_server_wait(tmp_path: Path) ->
     factory = Factory(clock, [TooMany("60"), ConnectionError(), AIMessage("ok")])
     gw = gateway(tmp_path, clock, None, factory)
     with closing(open_store(tmp_path)) as store:
-        assert (
-            gw.invoke(store.writer, "triage", [], DataClass.PUBLIC, wait_limit=12, server_wait=True).status
-            == "done"
-        )
+        assert gw.invoke(store.writer, "triage", [], wait_limit=12, server_wait=True).status == "done"
     assert factory.sent == pytest.approx([0, 60, 65])
     assert factory.timeouts == pytest.approx([12, 12, 7])
 

@@ -18,7 +18,6 @@ CARD_ROLES = {
     "forward": "전달",
 }
 CARD_ITEM_LABELS = {"decision": "결정", "change": "변경", "result": "결과", "action": "요청"}
-MAX_PARTICIPANTS = 10
 
 
 def day(value: str | None) -> str:
@@ -92,10 +91,3 @@ def card_items(deps: Deps, status: ThreadStatus, check_cancel: Callable[[], None
             display = f'{label}(안내용): {" ".join(item.text.split())[:120]} — 원문: "{quote}"{guidance}'
             verified.append(VerifiedCardItem(mail.row, body, quote, display, item.kind))
     return verified
-
-
-def participants_text(people: tuple[str, ...]) -> str:
-    shown = ", ".join(people[:MAX_PARTICIPANTS])
-    if len(people) > MAX_PARTICIPANTS:
-        shown += f" 외 {len(people) - MAX_PARTICIPANTS}명"
-    return shown or "없음"

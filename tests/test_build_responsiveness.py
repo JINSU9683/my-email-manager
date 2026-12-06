@@ -483,7 +483,7 @@ def interpretation_handlers(store: Store, models: SlowModels) -> dict[str, Any]:
     from mailmgr.features.interpretation.recent import RECENT, RecentJob
     from mailmgr.features.triage.service import current_state
 
-    gateway = LlmGateway(MemoryCredentialStore(), store.data_dir / "logs", models)
+    gateway = LlmGateway(MemoryCredentialStore(), models)
     return {
         RECENT: RecentJob(
             store.blobs,

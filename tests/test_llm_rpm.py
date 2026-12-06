@@ -21,7 +21,7 @@ from mailmgr.app.config import Settings
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.jobs import BatchContext, BatchResult, OutsideWork
 from mailmgr.core.jobs.wait import rate_waits
-from mailmgr.core.llm import DataClass, LlmGateway, MemoryCredentialStore, load_endpoint, save_endpoint
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore, load_endpoint, save_endpoint
 from mailmgr.core.llm.rate_limit import RateLimiter
 
 
@@ -93,7 +93,7 @@ def test_model_discovery_and_three_model_trials_obey_two_rpm(
         calls.append(clock.now)
         return ["fake-a", "fake-b", "fake-c"]
 
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, listing, rate_limiter=clock.limiter())
+    gw = LlmGateway(MemoryCredentialStore(), factory, listing, rate_limiter=clock.limiter())
     monkeypatch.setattr(api, "gateway", lambda _: gw)
     # 키를 넣은 저장 전 시험도 같은 limiter와 폼 rpm을 보존해야 한다.
     body = dict(name="trial", base_url="https://llm.example.invalid/v1", rpm=2, test_id="three-models")
@@ -123,7 +123,7 @@ def test_trial_wait_status_and_stop_prevent_pending_or_later_send(
     import mailmgr.app.build.api as api
 
     factory = Factory(Clock())
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, rate_limiter=RateLimiter())
+    gw = LlmGateway(MemoryCredentialStore(), factory, rate_limiter=RateLimiter())
     monkeypatch.setattr(api, "gateway", lambda _: gw)
     body = dict(
         name="trial", base_url="https://llm.example.invalid/v1", model="fake-a", rpm=1, test_id="stop-trial"
@@ -161,7 +161,7 @@ def test_background_build_wait_progress_pause_response_and_actual_stop(tmp_path:
     config = default_config_store()
     save_endpoint(config, replace(load_endpoint(config, "ollama"), rpm=1))
     factory = Factory(Clock())
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, rate_limiter=RateLimiter())
+    gw = LlmGateway(MemoryCredentialStore(), factory, rate_limiter=RateLimiter())
     assert gw.test_endpoint(load_endpoint(config, "ollama"), "fake")[0]
     outside = OutsideWork()
 
@@ -170,7 +170,7 @@ def test_background_build_wait_progress_pause_response_and_actual_stop(tmp_path:
 
         def run_batch(self, ctx: BatchContext, cursor: object) -> BatchResult:
             with outside.attempt():
-                call = gw.prepare("triage", [], DataClass.PUBLIC)
+                call = gw.prepare("triage", [])
                 outside.get("call", call.run_detached).save(ctx.conn)
                 return BatchResult(1, 1, True)
 

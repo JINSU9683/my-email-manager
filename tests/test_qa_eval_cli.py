@@ -89,7 +89,6 @@ def test_cli_before_judge_closes_runtime_and_unloads_qa_models(repeat_cli, monke
 @pytest.fixture
 def eval_endpoints(repeat_cli):
     from mailmgr.core.llm.config import (
-        DataClass,
         Endpoint,
         EndpointKind,
         load_stage,
@@ -104,7 +103,7 @@ def eval_endpoints(repeat_cli):
         ("loopback", "http://[::1]:11434"),
         ("nvidia", "http://127.0.0.1:8767/v1"),
     ):
-        save_endpoint(runner.config, Endpoint(name, EndpointKind.OPENAI, url, frozenset(DataClass)))
+        save_endpoint(runner.config, Endpoint(name, EndpointKind.OPENAI, url))
     save_stage(runner.config, replace(load_stage(runner.config, "qa_main"), endpoint="first"))
 
 

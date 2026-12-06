@@ -225,7 +225,7 @@ def test_rate_limited_runtime_rewrite_skips_immediately_preserving_first_results
     save_stage(config, replace(load_stage(config, "query_rewrite"), endpoint=ep.name))
     clock = Clock()
     factory = Factory(clock)
-    gw = LlmGateway(MemoryCredentialStore(), tmp_path, factory, rate_limiter=clock.limiter())
+    gw = LlmGateway(MemoryCredentialStore(), factory, rate_limiter=clock.limiter())
     assert gw.test_endpoint(ep, "fake")[0]
     monkeypatch.setattr(runtime_module, "LlmGateway", lambda *_, **__: gw)
     runtime = runtime_module.SearchRuntime(Settings(data_dir=store.data_dir))

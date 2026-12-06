@@ -135,7 +135,6 @@ def test_summary_bounded_by_compact_max_tokens(qa_store):
         qa_store,
         LlmGateway(
             MemoryCredentialStore(),
-            qa_store.data_dir / "logs",
             chat_factory=chat_factory,
             config=qa_store.config,
         ),
