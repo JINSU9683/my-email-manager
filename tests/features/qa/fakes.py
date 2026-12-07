@@ -238,6 +238,20 @@ class FakeRead:
         tid = self.mails[mail_id].row.thread_id
         return [m.row for m in self.mails.values() if m.row.thread_id == tid]
 
+    def thread_parents(self, thread_id):
+        self.thread_parents_calls = [*getattr(self, "thread_parents_calls", []), thread_id]
+        parents = getattr(self, "parents", {})
+        parent_threads = getattr(self, "parent_threads", {})
+        return {
+            mid: parent
+            for mid, parent in parents.items()
+            if (
+                self.mails[mid].row.thread_id == thread_id
+                if mid in self.mails
+                else parent_threads.get(mid, thread_id) == thread_id
+            )
+        }
+
     def thread_card(self, thread_id):
         return self.cards.get(thread_id)
 

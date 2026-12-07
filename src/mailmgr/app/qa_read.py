@@ -643,6 +643,9 @@ class QaReader:
             for r in self._select("m.thread_id=?", (thread_id,), " ORDER BY COALESCE(m.sent_at,m.time),m.id")
         ]
 
+    def thread_parents(self, thread_id: int) -> dict[int, int | None]:
+        return thread_parents(self.conn, representative(self.conn, thread_id))
+
     def thread_card(self, thread_id: int) -> ThreadCard | None:
         thread_id = representative(self.conn, thread_id)
         return self._thread_card(thread_id, self._thread_rows(thread_id))
