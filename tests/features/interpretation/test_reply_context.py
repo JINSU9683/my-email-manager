@@ -9,16 +9,20 @@ from pathlib import Path
 
 import pytest
 
+from features.interpretation.test_interpretation import FakeModels
 from mailmgr.app.assembly import MIGRATIONS
+from mailmgr.core.jobs import JobRunner, JobState
+from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.domain.rules import (
     REPLY_BODY_CHARS,
     ReplyContext,
     clip_words,
+    fit_mail_message,
     summary_rule,
 )
 from mailmgr.features.interpretation.mailbox import mailbox_summary
-from mailmgr.features.interpretation.service import mail_input, reply_context
+from mailmgr.features.interpretation.service import MAILS, MailsJob, mail_input, reply_context
 
 
 @pytest.fixture
@@ -229,3 +233,75 @@ def test_short_reply_rule_is_llm(store: Store) -> None:
     value = mail_input(store.writer, 2, "indexed")
     assert value is not None
     assert value.rule() == ("llm", "")
+
+
+def test_reply_to_sent_to_model_for_short_reply(store: Store) -> None:
+    _add_mail(store, 1, subject="견적 검토", sender_name="김가상", body="견적서 검토 부탁드립니다.")
+    _add_mail(store, 2, subject="Re: 견적 검토", sender_name="이가상", body="확인했습니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+    fake = FakeModels()
+    gw = LlmGateway(MemoryCredentialStore(), fake)
+    runner = JobRunner(store, {MAILS: MailsJob(store.data_dir / "okf", lambda _c, _m: "indexed", gw)})
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert len(fake.mail_inputs) == 1
+    assert fake.mail_inputs[-1]["reply_to"]["sender"] == "김가상"
+    assert fake.mail_inputs[-1]["reply_to"]["body"] == "견적서 검토 부탁드립니다."
+    row = store.writer.execute("SELECT summary_method FROM mail_interpretation WHERE mail_id = 2").fetchone()
+    assert row is not None and row[0] == "llm"
+
+
+def test_no_reply_to_key_without_context(store: Store) -> None:
+    _add_mail(store, 1, subject="공지", sender_name="김가상", body="긴 공지 본문 " * 40)
+    fake = FakeModels()
+    gw = LlmGateway(MemoryCredentialStore(), fake)
+    runner = JobRunner(store, {MAILS: MailsJob(store.data_dir / "okf", lambda _c, _m: "indexed", gw)})
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert len(fake.mail_inputs) == 1
+    assert "reply_to" not in fake.mail_inputs[-1]
+
+
+def test_budget_shrinks_reply_before_body() -> None:
+    reply = {
+        "source": "parent",
+        "sender": "김가상",
+        "body": "앞 " * 750,
+        "attachments": ["표.xlsx"],
+    }
+    out = fit_mail_message({"title": "t", "files": []}, "본" * 3000, reply, limit=3800)
+    assert out["body"] == "본" * 3000
+    assert 0 < len(out["reply_to"]["body"]) < 1500
+    assert out["reply_to"]["body"].endswith("…")
+    assert len(json.dumps(out, ensure_ascii=False)) <= 3800
+
+
+def test_budget_drops_reply_body_when_little_room() -> None:
+    reply = {
+        "source": "parent",
+        "sender": "김가상",
+        "body": "앞 " * 750,
+        "attachments": ["표.xlsx"],
+    }
+    out = fit_mail_message({"title": "t", "files": []}, "본" * 3000, reply, limit=3200)
+    assert out["body"] == "본" * 3000
+    assert out["reply_to"]["body"] == ""
+    assert out["reply_to"]["sender"] == "김가상"
+    assert out["reply_to"]["attachments"] == ["표.xlsx"]
+
+
+def test_without_gateway_short_reply_waits_and_plain_short_mail_saved(store: Store) -> None:
+    _add_mail(store, 1, subject="요청", sender_name="김가상", body="검토 요청합니다.")
+    _add_mail(store, 2, subject="Re: 요청", sender_name="이가상", body="확인했습니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+    runner = JobRunner(store, {MAILS: MailsJob(store.data_dir / "okf", lambda _c, _m: "indexed", None)})
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    rows = {
+        int(r[0]): r[1]
+        for r in store.writer.execute("SELECT mail_id, summary_method FROM mail_interpretation").fetchall()
+    }
+    assert rows == {1: "body"}

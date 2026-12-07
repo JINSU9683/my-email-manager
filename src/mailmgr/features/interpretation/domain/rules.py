@@ -11,6 +11,9 @@ from mailmgr.core.markdown.text import plain_text
 
 QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"
 REPLY_BODY_CHARS = 1500
+MAIL_BODY_CHARS = 6000  # 메일 해석에 넣는 본문 최대 글자 수
+MIN_BODY_CHARS = 300  # 문맥이 아주 짧아도 본문 앞부분은 넣는다
+MIN_REPLY_BODY_CHARS = 200  # 남은 예산이 이보다 작으면 회신 대상 본문은 비운다
 
 _REFUSAL = re.compile(r"이미지가?\s*(없|보이지|제공되지)|볼 수 없|cannot see|no image|unable to view", re.I)
 
@@ -134,3 +137,28 @@ DESCRIPTION_CHARS = 12000
 def description_prompt(text: str, limit: int = DESCRIPTION_CHARS) -> str:
     """첨부 설명 입력. limit은 모델 문맥 길이에 맞춘 글자 수(게이트웨이가 정한다)."""
     return f"<문서>\n{text[: min(DESCRIPTION_CHARS, limit)]}\n</문서>"
+
+
+def fit_mail_message(
+    data: dict[str, Any],
+    body: str,
+    reply: dict[str, Any] | None,
+    limit: int,
+) -> dict[str, Any]:
+    """제목·첨부 설명·이 메일 본문을 먼저 넣고, 남는 예산에 회신 대상 본문을 맞춘다."""
+    base = {**data, "body": ""}
+    if reply is None:
+        room = max(MIN_BODY_CHARS, limit - len(json.dumps(base, ensure_ascii=False)))
+        return {**base, "body": body[: min(MAIL_BODY_CHARS, room)]}
+    reply_shell = {**reply, "body": ""}
+    shell = {**base, "reply_to": reply_shell}
+    room = max(MIN_BODY_CHARS, limit - len(json.dumps(shell, ensure_ascii=False)))
+    fitted_body = body[: min(MAIL_BODY_CHARS, room)]
+    with_body = {**base, "body": fitted_body, "reply_to": reply_shell}
+    reply_room = limit - len(json.dumps(with_body, ensure_ascii=False))
+    reply_body = (
+        ""
+        if reply_room < MIN_REPLY_BODY_CHARS
+        else clip_words(str(reply.get("body", "")), min(REPLY_BODY_CHARS, reply_room))
+    )
+    return {**base, "body": fitted_body, "reply_to": {**reply_shell, "body": reply_body}}

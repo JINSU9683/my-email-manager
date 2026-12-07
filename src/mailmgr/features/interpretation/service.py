@@ -28,6 +28,7 @@ from mailmgr.features.interpretation.domain.rules import (
     VisionRefused,
     clip_words,
     description_prompt,
+    fit_mail_message,
     parse_mail_reply,
     parse_vision_reply,
     summary_rule,
@@ -39,8 +40,6 @@ VISION_STAGE = "image_text"
 IMAGE_SUMMARY_STAGE = "image_summary"
 DESCRIPTION_STAGE = "attachment_description"
 MAIL_STAGE = "mail_interpretation"
-MAIL_BODY_CHARS = 6000  # 메일 해석에 넣는 본문 최대 글자 수
-MIN_BODY_CHARS = 300  # 문맥이 아주 짧아도 본문 앞부분은 넣는다
 QUOTED_IMAGE_CONTEXT = "인용 부분의 이미지"
 ELIGIBLE = frozenset({"indexed", "record_only"})
 MailState = Callable[[sqlite3.Connection, int], str | None]
@@ -866,12 +865,12 @@ class MailsJob(_OutsideCalls):
                 ],
             }
             ids = {ref.id for ref, _ in model_files}
+            reply_payload = value.reply.payload() if value.reply is not None else None
 
             def mail_input(limit: int) -> list[BaseMessage]:
-                # 제목·첨부 설명을 먼저 두고 본문은 남는 길이만큼(최대 6,000자) 넣는다.
-                room = max(MIN_BODY_CHARS, limit - len(json.dumps(data, ensure_ascii=False)))
-                body = value.body[: min(MAIL_BODY_CHARS, room)]
-                return [HumanMessage(json.dumps({**data, "body": body}, ensure_ascii=False))]
+                # 제목·첨부 설명·이 메일 본문을 먼저 두고 남는 길이에 회신 대상 본문을 맞춘다.
+                fitted = fit_mail_message(data, value.body, reply_payload, limit)
+                return [HumanMessage(json.dumps(fitted, ensure_ascii=False))]
 
             result = self._invoke(
                 conn,
