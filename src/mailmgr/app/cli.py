@@ -239,6 +239,7 @@ def main(argv: list[str] | None = None) -> None:
     issue_card.add_argument("--reset", action="store_true", help="기존 카드를 지우고 처음부터 다시 쌓기")
     issue_card.add_argument("--batches", type=int, help="이번 실행에서 처리할 최대 묶음 수")
     issue_card.add_argument("--endpoints", help=_QA_ENDPOINTS_HELP)
+    issue_card.add_argument("--trace", type=Path, help="묶음별 실행 기록 파일(JSONL, 저장소 밖 경로만 허용)")
     repair = sub.add_parser("repair", help="기존 자료 보정").add_subparsers(dest="repair_cmd", required=True)
     subjects = repair.add_parser("restored-subjects", help="재정규화 없이 복원 메일 제목 보정")
     subjects.add_argument("--data-dir", type=Path, help="데이터 폴더")
@@ -365,6 +366,7 @@ def main(argv: list[str] | None = None) -> None:
             reset=args.reset,
             max_batches=args.batches,
             endpoints=args.endpoints,
+            trace_path=args.trace,
         ):
             sys.exit(code)
         return

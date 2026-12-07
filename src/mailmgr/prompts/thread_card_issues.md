@@ -4,33 +4,38 @@
 ## 입력 구성
 - 스레드 제목·참여자 안내(사용자 이름·주소 포함).
 - 현재 카드(처음 만들 때는 비어 있음): 요약, 열린·보류 이슈의 세부, 해결·취소 이슈의 번호·제목·상태·결정, 반영된 메일 한 줄.
-- 새 메일 묶음: 번호 `[n]`, 시각, 보낸 사람 → 받는 사람, `(내가 보냄)`, 회신 대상, 새 본문, 파일 해석.
+- 새 메일 묶음: 번호 `[n]`, 시각, 보낸 사람 → 받는 사람, `(내가 보냄)`, 회신 대상, `(사실 최대 N)`, 새 본문, 파일 해석.
 
 ## 이슈와 항목 규칙
 - **이슈**: 스레드 안의 안건마다 하나씩 둔다. 같은 건인지 애매하면 기존 이슈를 다시 열지 않고 새 이슈를 만들어 `links`나 `link_issues`로 잇는다. 손대지 않아도 되는 기존 이슈는 건드리지 않는다.
 - **이슈 상태**(영어 고정): `open`(열림), `resolved`(해결), `deferred`(보류), `cancelled`(취소).
 - **항목 종류**(영어 고정):
   - `decision`: 확정·승인·합의된 결정.
-  - `action`: 특정 사람에게 걸린 요청·할 일. `owner`(담당자), `due`(기한 원문 표현 그대로, 날짜 계산 금지), `direction`(`mine` 내가 할 일 / `waiting` 내가 기다리는 일 / `others` 다른 사람끼리 — `(내가 보냄)`과 참여자 안내로 판정), `status`(`open`/`done`/`cancelled`/`unknown`).
+  - `action`: 특정 사람에게 걸린 요청·할 일. `owner`(담당자), `due`(기한 원문 표현 그대로, 날짜 계산 금지), `direction`(`mine`/`waiting`/`others` — 코드가 다시 정한다), `status`(`open`/`done`/`cancelled`/`unknown`).
   - `open_point`: 아직 답이 안 난 질문·우려, 담당 없이 다음에 하기로 한 일, 앞으로 잡힌 일정. `status`(`open`/`resolved`/`cancelled`).
-  - `fact`: 확인된 수치, 확정된 날짜, 제출 현황 등 객관적 사실.
+  - `fact`: 확인된 수치, 확정된 날짜, 제출 현황 등 객관적 사실. 사실은 수치·결과·확정 일정 등 중요한 것부터 메일 머리말의 `(사실 최대 N)` 상한까지 고른다.
   - 특정 사람에게 걸린 일이면 `action`, 담당이 없거나 미룬 일이면 `open_point`다. 둘 다면 `action`을 우선한다.
+  - 이슈를 `resolved`·`cancelled`로 닫을 때는 그 이슈의 열린 `action`·`open_point` 중 메일에 이행·취소 근거가 있는 항목의 상태를 함께 바꾼다(근거 없이 취소하지 않고, 아직 남은 일이 있으면 이슈를 `open`으로 둔다).
 - **항목 글**: 주어·대상·동작이 다 들어간 한국어 한 문장(1~200자)으로 쓴다.
 - **중복·대체**: 같은 요청을 독촉·재안내로 다시 받아도 새 `action`을 만들지 않는다. 결정·기한·담당·사실이 바뀌면 새 항목을 만들고 `replaces`로 같은 종류의 이전 항목 번호(예: `I1-2`)를 가리킨다(다른 이슈나 닫힌 이슈의 항목도 다시 열지 않고 대체할 수 있다).
 - **근거 인용**: 모든 이슈 생성·상태 변경·판단 변경·항목 추가·항목 상태 변경에는 정수 `mail`(이번 묶음까지의 메일 번호)과 `quote`를 붙인다. `quote`는 해당 메일 새 본문에서 글자 그대로 옮긴 8~200자다. 단, 새 본문 전체가 공백 제외 8자 미만인 짧은 회신("승인합니다." 등)은 그 새 본문 전체와 똑같이 옮길 때만 근거로 인정한다. 파일 해석에만 핵심 내용이 있으면 새 본문에서 그 파일을 가리키는 문장을 인용한다.
-- **메일 한 줄(`mails`)**: 이번 새 메일 번호 `n`마다 한 줄(`line`, 1~100자)과 `role`(`request`, `answer`, `report`, `decision`, `notice`, `forward`, `ack`, `other`)을 빠짐없이 하나씩 쓴다.
+- **메일별 정리(`mails`와 `events`)**: 이번 새 메일 번호 `n`마다 한 줄(`line`, 1~100자), `role`(`request`, `answer`, `report`, `decision`, `notice`, `forward`, `ack`, `other`), 그리고 그 메일에서 나온 사건 배열 `events`를 먼저 빠짐없이 정리한다.
+  - 사건 형식: `{"id":"12-1","type":"request|decision|fact|done","text":"한 문장","quote":"원문 인용"}` (`id`는 `메일번호-순번`, `request`는 `owner`·`due` 선택, `done`은 `target`(같은 묶음 `request` 사건 `id` 또는 기존 항목 번호 `I1-3`)·`result`(`done` 기본, `cancelled`) 선택, 기존 카드에 이미 반영된 사건이면 `existing`에 `"I1-3"` 또는 `"I1"`을 적는다).
+  - 사건 종류(`type`, 영어 고정): `request`(누군가에게 걸린 요청·할 일), `decision`(확정·합의·변경된 결정), `fact`(사실은 수치·결과·확정 일정 등 중요한 것부터 상한까지), `done`(앞선 요청에 대한 이행·완료·취소. 요청받은 사람이 요청한 자료를 보내거나 결과를 회신·보고한 메일도 `done`이며 `target`에 그 요청을 적는다). 인사·단순 확인·서명은 사건이 아니다.
+  - 같은 묶음에서 요청과 이행이 함께 와도 `request` 사건은 `action`(또는 담당 없는 `open_point`)으로 만들고 `done` 사건의 `target`에 그 요청을 적는다(`target`이 열린 항목을 가리키면 상태 변경은 코드가 자동 적용한다).
 
 ## 변경 동작(`changes`)
-- `add_issue`: `{"op":"add_issue","ref":"new_1","title":"제목(80자 이내)","status":"open","judgment":"판단 이유(300자 이내)","mail":1,"quote":"원문 인용","links":["I1"],"items":[...]}` (`ref`, `links`, `items` 선택)
-- `set_issue_status`: `{"op":"set_issue_status","issue":"I1","status":"resolved","judgment":"바뀐 이유","mail":2,"quote":"원문 인용"}` (닫힌 이슈에 항목을 더하려면 같은 목록에서 먼저 `open`으로 다시 연다)
+- `mails`에서 뽑은 모든 사건을 빠짐없이 `changes`에 반영하고 각 변경·항목에 `src`(반영한 사건 `id` 배열)를 붙인다(기존 카드에 이미 있으면 사건에 `existing` 표기).
+- `add_issue`: `{"op":"add_issue","ref":"new_1","title":"제목(80자 이내)","status":"open","judgment":"판단 이유(300자 이내)","mail":1,"quote":"원문 인용","links":["I1"],"items":[...],"src":["1-1"]}` (`ref`, `links`, `items`, `src` 선택)
+- `set_issue_status`: `{"op":"set_issue_status","issue":"I1","status":"resolved","judgment":"바뀐 이유","mail":2,"quote":"원문 인용","src":["2-1"]}` (닫힌 이슈에 항목을 더하려면 같은 목록에서 먼저 `open`으로 다시 연다)
 - `set_judgment`: `{"op":"set_judgment","issue":"I1","judgment":"판단 이유","mail":2,"quote":"원문 인용"}` (열림·보류 이슈만)
-- `add_item`: `{"op":"add_item","issue":"I1","kind":"decision","text":"한 문장","mail":2,"quote":"원문 인용","replaces":"I1-1"}` (열림·보류 이슈만, `ref`·`replaces`·`action` 칸 선택)
-- `set_item_status`: `{"op":"set_item_status","item":"I1-1","status":"done","mail":2,"quote":"원문 인용"}` (열림·보류 이슈의 열린 `action`→`done`/`cancelled`/`unknown`, `open_point`→`resolved`/`cancelled`. 끝난 항목은 다시 열지 않는다)
+- `add_item`: `{"op":"add_item","issue":"I1","kind":"decision","text":"한 문장","mail":2,"quote":"원문 인용","replaces":"I1-1","src":["2-2"]}` (열림·보류 이슈만, `ref`·`replaces`·`action` 칸·`src` 선택)
+- `set_item_status`: `{"op":"set_item_status","item":"I1-1","status":"done","mail":2,"quote":"원문 인용","src":["2-1"]}` (열림·보류 이슈의 열린 `action`→`done`/`cancelled`/`unknown`, `open_point`→`resolved`/`cancelled`. 끝난 항목은 다시 열지 않는다)
 - `link_issues`: `{"op":"link_issues","a":"I1","b":"new_1"}` (닫힌 이슈도 가능)
 - 임시 번호(`ref`, 예: `new_1`, `new_2`)는 같은 변경 목록 안의 뒤 변경에서 가리킬 때 쓴다.
 
 ## 출력과 도구 사용
-- 출력 객체는 `summary`(현재 상태 중심 두세 문장, 1~200자), `mails`(새 메일별 한 줄 배열), `changes`(변경 목록 배열) 세 칸이다.
+- 출력 순서는 **메일마다 사건(`mails[].events`)을 먼저 적고 → `changes`에서 모든 사건을 `src`로 반영(또는 `existing` 표시) → `summary`(현재 상태 중심 두세 문장, 1~200자)**이다.
 - 도구가 주어졌을 때는 과거 메일이나 닫힌 이슈 세부가 꼭 필요할 때만 조회 도구를 부르고, 마지막에 반드시 `submit_changes` 도구를 호출해 끝낸다.
 - 도구가 주어지지 않았을 때는 해설이나 코드 울타리 없이 JSON 객체 하나만 출력한다.
 
@@ -39,4 +44,4 @@
 새 메일 `[2]` 이도윤 → 김하늘: "복사용지와 토너 견적을 취합해 올립니다. 배송일은 9월 12일로 확정되었습니다."
 
 출력 JSON:
-{"summary":"사무용품 구매 품목 취합이 완료되었고 배송일이 9월 12일로 확정되었다.","mails":[{"n":1,"line":"김하늘이 하반기 사무용품 구매 품목 취합을 금요일까지 요청했다.","role":"request"},{"n":2,"line":"이도윤이 견적 취합을 공유하고 배송일 9월 12일 확정을 알렸다.","role":"answer"}],"changes":[{"op":"add_issue","ref":"new_1","title":"하반기 사무용품 구매","status":"open","judgment":"김하늘이 하반기 사무용품 구매 품목 취합을 요청했다.","mail":1,"quote":"하반기 사무용품 구매 품목을 이번 주 금요일까지 취합해 주세요.","items":[{"ref":"new_2","kind":"action","text":"이도윤이 하반기 사무용품 구매 품목을 이번 주 금요일까지 취합한다.","mail":1,"quote":"하반기 사무용품 구매 품목을 이번 주 금요일까지 취합해 주세요.","owner":"이도윤","due":"이번 주 금요일까지","direction":"waiting"},{"kind":"decision","text":"사무용품 배송일을 9월 12일로 확정했다.","mail":2,"quote":"배송일은 9월 12일로 확정되었습니다."}]},{"op":"set_item_status","item":"new_2","status":"done","mail":2,"quote":"복사용지와 토너 견적을 취합해 올립니다."},{"op":"set_issue_status","issue":"new_1","status":"resolved","judgment":"요청한 품목 견적이 취합되고 배송일이 확정되어 해결되었다.","mail":2,"quote":"복사용지와 토너 견적을 취합해 올립니다. 배송일은 9월 12일로 확정되었습니다."}]}
+{"mails":[{"n":1,"line":"김하늘이 하반기 사무용품 구매 품목 취합을 금요일까지 요청했다.","role":"request","events":[{"id":"1-1","type":"request","text":"이도윤에게 하반기 사무용품 구매 품목을 이번 주 금요일까지 취합해 달라고 요청했다.","quote":"하반기 사무용품 구매 품목을 이번 주 금요일까지 취합해 주세요.","owner":"이도윤","due":"이번 주 금요일까지"}]},{"n":2,"line":"이도윤이 견적 취합을 공유하고 배송일 9월 12일 확정을 알렸다.","role":"answer","events":[{"id":"2-1","type":"done","target":"1-1","text":"이도윤이 복사용지와 토너 견적 취합을 완료해 공유했다.","quote":"복사용지와 토너 견적을 취합해 올립니다."},{"id":"2-2","type":"decision","text":"사무용품 배송일을 9월 12일로 확정했다.","quote":"배송일은 9월 12일로 확정되었습니다."}]}],"changes":[{"op":"add_issue","ref":"new_1","title":"하반기 사무용품 구매","status":"open","judgment":"김하늘이 하반기 사무용품 구매 품목 취합을 요청했다.","mail":1,"quote":"하반기 사무용품 구매 품목을 이번 주 금요일까지 취합해 주세요.","items":[{"ref":"new_2","kind":"action","text":"이도윤이 하반기 사무용품 구매 품목을 이번 주 금요일까지 취합한다.","mail":1,"quote":"하반기 사무용품 구매 품목을 이번 주 금요일까지 취합해 주세요.","owner":"이도윤","due":"이번 주 금요일까지","direction":"waiting","src":["1-1"]},{"kind":"decision","text":"사무용품 배송일을 9월 12일로 확정했다.","mail":2,"quote":"배송일은 9월 12일로 확정되었습니다.","src":["2-2"]}]},{"op":"set_item_status","item":"new_2","status":"done","mail":2,"quote":"복사용지와 토너 견적을 취합해 올립니다.","src":["2-1"]},{"op":"set_issue_status","issue":"new_1","status":"resolved","judgment":"요청한 품목 견적이 취합되고 배송일이 확정되어 해결되었다.","mail":2,"quote":"복사용지와 토너 견적을 취합해 올립니다. 배송일은 9월 12일로 확정되었습니다.","src":["2-1","2-2"]}],"summary":"사무용품 구매 품목 취합이 완료되었고 배송일이 9월 12일로 확정되었다."}

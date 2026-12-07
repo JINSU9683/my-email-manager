@@ -224,3 +224,12 @@ def test_mail_block_matches_old_assemble() -> None:
     assembled, _ = assemble("테스트 제목", ("이하늘 <sky@example.test>",), [m1, m2], budget=10_000)
     assert mail_block(m1, m1.body) in assembled
     assert mail_block(m2, m2.body) in assembled
+
+
+def test_render_new_includes_per_mail_fact_cap_without_affecting_mail_block() -> None:
+    m1 = _member(1, body="짧은 본문입니다.")
+    m2 = _member(2, body="가" * 350)
+    rendered = render_new([m1, m2], share=10_000)
+    assert "(사실 최대 1)" in rendered
+    assert "(사실 최대 2)" in rendered
+    assert "(사실 최대" not in mail_block(m1, m1.body)

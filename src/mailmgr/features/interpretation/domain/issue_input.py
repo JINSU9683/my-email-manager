@@ -13,6 +13,7 @@ from mailmgr.features.interpretation.domain.issue_card import (
     Issue,
     IssueCard,
     IssueItem,
+    fact_cap,
 )
 from mailmgr.features.interpretation.domain.thread_card import Member, mail_block
 
@@ -44,6 +45,13 @@ def _body_hash(source: str) -> str:
 
 def _clean_body(member: Member) -> str:
     return _IMAGE_LINK.sub("", member.body).strip()
+
+
+def _issue_mail_block(member: Member, body: str) -> str:
+    """새 메일 묶음용 메일 덩어리(머리말에 메일별 사실 상한 표시 포함)."""
+    block = mail_block(member, body)
+    head, sep, rest = block.partition("\n")
+    return f"{head} (사실 최대 {fact_cap(member)}){sep}{rest}"
 
 
 def _parse_at(at: str) -> datetime | None:
@@ -88,7 +96,7 @@ def split_batch(
     """첫 묶음 통수와 한 통이 몫을 넘어 잘라야 하는지 여부를 돌려준다."""
     if not new:
         return 0, False
-    blocks = [mail_block(m, _clean_body(m)) for m in new]
+    blocks = [_issue_mail_block(m, _clean_body(m)) for m in new]
     if len(blocks[0]) > share:
         return 1, True
     count = 0
@@ -120,7 +128,7 @@ def is_short(members: Sequence[Member], data_budget: int) -> bool:
     """전체 메일이 자료 예산의 50% 안이고 10통 이하이면 참."""
     if len(members) > SHORT_MAX_MAILS:
         return False
-    rendered = "\n\n".join(mail_block(m, _clean_body(m)) for m in members)
+    rendered = "\n\n".join(_issue_mail_block(m, _clean_body(m)) for m in members)
     return len(rendered) <= int(data_budget * SHORT_RATIO)
 
 
@@ -129,17 +137,17 @@ def render_new(members: Sequence[Member], share: int) -> str:
     limit = max(0, share)
     if not members:
         return ""
-    blocks = [mail_block(m, _clean_body(m)) for m in members]
+    blocks = [_issue_mail_block(m, _clean_body(m)) for m in members]
     full = "\n\n".join(blocks)
     if len(full) <= limit:
         return full
     if len(members) == 1:
         member = members[0]
         body = _clean_body(member)
-        overhead = len(mail_block(member, "")) + len(_CUT_MARKER)
+        overhead = len(_issue_mail_block(member, "")) + len(_CUT_MARKER)
         if overhead <= limit:
             keep = limit - overhead
-            return mail_block(member, body[:keep] + _CUT_MARKER)
+            return _issue_mail_block(member, body[:keep] + _CUT_MARKER)
     marker = "(잘림)"
     if limit <= len(marker):
         return marker[:limit]
