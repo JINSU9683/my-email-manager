@@ -640,3 +640,25 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
 
 - 추적 파일: `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\data-issue\reports\trace4-{1,2,3,4,5}.jsonl` (저장소 밖).
 - 5회 모두 이슈 1개 생성, 1차 묶음은 2~5회차 모두 사건 미반영 0건 달성, 되돌림에서 미반영 사건이 크게 줄었다(합계 93 → 30).
+
+## 조정 5차 (2026-12-07): 완료 자동 연결·방향 코드 판정·메일별 사실 상한
+
+세 가지 일반 규칙을 설계 문서·지시문·도메인·에이전트·배치·CLI에 반영했다.
+- **1. 완료 사건 대상 연결과 코드 자동 완료**: `done` 사건에 `target`(같은 묶음 `request` 사건 id 또는 기존 항목 번호 `I1-3`)·`result`(`done` 기본, `cancelled`)를 추가하고, 시험 적용 뒤 `target`이 열린 `action`·`open_point`를 가리키고 모델이 상태를 바꾸지 않았으면 코드(`auto_complete_done_events`)가 `done` 사건의 `mail`·`quote`로 `set_item_status`를 자동 적용한다(조정 3차의 닫힌 이슈 예외 유지, `target`이 없거나 찾지 못하면 기존 미반영 대조·되돌림으로 폴백). 지시문의 `done` 정의를 자료 회신·결과 보고까지 넓히고 지어낸 사무용품 예시의 `2-1`에만 `target`을 더했다(예시 장면 유지).
+- **2. `direction` 코드 판정**: `owner_identity`(주소·이름)와 스레드 메일의 `(내가 보냄)` 보낸 사람 및 사용자 주소에 붙은 표시 이름에서 사용자 식별 정보를 모으고, 공백·직급(책임·과장·부장·팀장·님 등)·부서 괄호 표기를 떼고 비교해 `action.direction`을 코드가 덮어쓴다(`owner`가 사용자면 `mine`, 아니고 `member.mine`이면 `waiting`, 아니고 `owner`가 있으면 `others`, `owner`가 비거나 사용자 식별 정보가 없으면 모델 값 유지). 덮어쓴 수(`direction_overrides`)를 `Simulation`·`StepResult`·CLI·`--trace`에 남기고 지시문 설명은 '코드가 다시 정한다'로 줄였다.
+- **3. 메일 분량 비례 `fact` 상한(사용자 결정 2026-12-07)**: 메일별 상한 `min(FACT_CAP_MAX, max(1, ceil(chars / FACT_CAP_CHARS)))`(`FACT_CAP_CHARS = 300`, `FACT_CAP_MAX = 5`, `chars`는 서명·이미지 마크다운 링크·공백 제외 새 본문 글자 수)를 도입했다. `render_new` 메일 머리말에 `(사실 최대 N)`을 함께 보이고, 코드는 메일별 상한 초과 `fact` 사건을 미반영 대조에서 제외(`fact_capped_events`)하고 초과 `fact` 항목 생성을 오류 대신 무시(`fact_cap_ignored`)로 세어 `StepResult`·CLI·`--trace`에 따로 남긴다.
+
+### thread:123 성능 평가 (조정 5차, 5회, 기본 config·생각 끔)
+
+대상: `v1.3.3-bl1206` 사본 `data-issue`, `thread:123` (등재 16통, `--reset --config-dir ...\config --trace <data-issue\reports\trace5-N.jsonl>`). `thread:227`·`thread:505` 미실행, `gold/` 미열람.
+
+| 회차 | 묶음 | 호출 | 적용 / 버림 / 무시(중복·사실상한) | 사건 수(request/decision/fact/done, 상한제외·인용제외) | 미반영(전→후) | 자동 완료 | 방향 보정 | 이슈 수·상태 | 항목 수(decision/action/open_point/fact) | 열린 항목 | `state` | 출력 토큰 | 시간 |
+|---|---:|---:|---|---|---|---:|---:|---|---|---:|---|---:|---:|
+| 1회 | 2 | 4 | 36 / 9 / 6 (0·1) | 31 (4/6/19/2, 상한 5·인용 1) | 18 → 0 | 2 | 5 | 1 (`resolved`: 1) | 31 (5/6/1/19) | 0 | `resolved` | 17,370 | 79.00s |
+| 2회 | 2 | 4 | 25 / 3 / 7 (0·5) | 28 (3/5/18/2, 상한 8·인용 1) | 19 → 1 | 2 | 2 | 1 (`resolved`: 1) | 25 (4/3/0/18) | 0 | `resolved` | 12,447 | 85.47s |
+| 3회 | 2 | 4 | 20 / 8 / 4 (1·3) | 30 (7/6/15/2, 상한 4·인용 0) | 10 → 8 | 2 | 1 | 2 (`resolved`: 2) | 21 (5/2/4/10) | 0 | `resolved` | 8,185 | 50.94s |
+| 4회 | 2 | 5 | 17 / 7 / 5 (0·4) | 32 (5/5/20/2, 상한 2·인용 1) | 23 → 7 | 0 | 2 | 4 (`resolved`: 2, `open`: 2) | 25 (3/4/2/16) | 1 | `open` | 9,602 | 58.83s |
+| 5회 | 2 | 4 | 5 / 14 / 1 (0·0) | 30 (4/6/18/2, 상한 14·인용 3) | 28 → 14 | 0 | 0 | 1 (`resolved`: 1) | 15 (3/1/0/11) | 0 | `resolved` | 10,411 | 66.44s |
+
+- 추적 파일: `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\data-issue\reports\trace5-{1,2,3,4,5}.jsonl` (저장소 밖).
+- 규칙 작동 요약: 5회 합계 자동 완료 6건(1~3회 각 2건), 방향 보정 10건, 사실 상한 항목 무시 13건·사건 상한 제외 33건. 열린 항목 합계가 조정 4차 9개 → 1개(1·2·3·5회 모두 0개)로 줄었고, 닫힌 이슈 열린 항목은 최종 전 회차 0건이었다.
