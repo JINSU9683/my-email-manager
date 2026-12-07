@@ -1,0 +1,219 @@
+---
+type: ExecPlan
+title: 회신 대상을 참고한 메일 요약 구현 계획
+description: 메일 요약 입력에 회신 대상 메일(또는 첫 인용 조각)을 참고 자료로 넣고, 짧은 회신도 모델로 요약하며, 완전 삭제 시 그 회신 요약을 지우는 구현 계획과 측정 절차
+status: active
+last_updated: 2026-12-07
+---
+
+# 회신 대상을 참고한 메일 요약 구현 계획
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 회신 메일의 요약이 "무엇에 대한 회신인지"를 드러내도록, 메일 요약 입력에 회신 대상 한 통을 참고 자료로 넣는다.
+
+**Architecture:** 순수 규칙(잘라내기·주소 지우기·요약 방법 판정·모델 입력 예산)은 `features/interpretation/domain/rules.py`에, DB에서 회신 대상을 읽는 일은 `features/interpretation/service.py`의 `mail_input`에 둔다. 지문은 회신 대상 블록이 있을 때만 바뀌어 회신 메일만 다시 요약된다. 완전 삭제는 새 열 `context_mail_id`와 `mail.purged` 트리거로 같은 트랜잭션에서 처리한다.
+
+**Tech Stack:** Python 3.12, SQLite(마이그레이션 `interpretation` 9판), LangChain 가짜 모델 시험, pytest.
+
+**Spec:** [첨부와 메일 해석 — 회신 대상을 참고한 요약](../design-docs/attachments-design.md#회신-대상을-참고한-요약-2026-12-07-사용자-결정)
+
+## Global Constraints
+
+- 회신 대상 = `thread_member.parent_mail_id`, 그 메일 행과 `mail_body`가 있으면 쓴다. 분류 상태는 보지 않는다.
+- 회신 대상에서 넣는 것: 보낸 사람 표시 이름(`mail.sender_name`, 주소 없음), 서명·이미지 표식을 뗀 새 본문 앞 1,500자(단어 경계, 넘으면 `…`), 첨부 파일 이름(본문 이미지·장식 이미지 제외). 넣지 않는 것: 회신 대상 안의 인용, 회신 대상의 첨부·이미지 해석, 회신 대상의 AI 요약.
+- 대체: 회신 대상이 없으면 이 메일의 첫 `body_block.kind='quote'` 조각. 인용 머리 원문은 메일 주소를 지운 앞 200자, 조각은 앞 1,500자.
+- 요약 길이 한도는 그대로 100자. `record_only` 규칙은 바뀌지 않는다.
+- 회신 대상 블록이 없으면 지문 입력(payload)에 키를 넣지 않는다(기존 지문 유지).
+- 기능 독립 계약: `features/interpretation`은 `features/ingestion`을 import하지 않는다. `domain`은 `sqlite3`를 import하지 않는다.
+- 시험은 가짜 모델만, 시험 자료는 지어낸 내용. 실제 메일 글·이름·주소를 시험·커밋·문서·로그에 넣지 않는다.
+- 측정 문항·샘플 메일을 겨냥한 프롬프트 규칙·예시 금지.
+- 커밋 메시지는 한국어. 푸시·병합 금지.
+
+## Review Focus
+
+1. 회신 대상 본문이 서명만 있거나 빈 메일 → 회신 대상 블록을 만들지 않고 인용 조각으로 대체한다(빈 `body`를 모델에 보내지 않는다). Task 2 시험.
+2. 회신 대상이 나중에 들어와 연결이 새로 생긴 회신 → 지문이 바뀌어 대기로 보인다(`mailbox_summary`의 대기 표시 포함). Task 2 시험.
+3. 입력 예산이 모자란 회신 → 회신 대상 본문이 먼저 줄고 이 메일 본문은 줄지 않는다. Task 3 시험.
+4. 완전 삭제된 메일을 회신 대상으로 쓴 요약 → 같은 트랜잭션에서 지워지고, 다른 메일의 요약은 남는다. Task 4 시험.
+5. 회신 대상이 있는 짧은 회신과 없는 짧은 메일이 섞인 묶음에서 모델 없음(`gateway=None`) → 회신은 건너뛰고(모델 필요), 회신 아닌 짧은 메일은 지금처럼 `body`로 저장된다. Task 3 시험.
+
+---
+
+### Task 1: 순수 규칙 — 잘라내기, 주소 지우기, 요약 방법
+
+**Files:**
+- Modify: `src/mailmgr/features/interpretation/domain/rules.py`
+- Test: `tests/features/interpretation/test_reply_context.py`(새 파일)
+
+**Interfaces:**
+- Produces:
+  - `REPLY_BODY_CHARS = 1500`, `REPLY_HEADER_CHARS = 200`
+  - `clip_words(text: str, limit: int) -> str` — `limit` 이하면 그대로, 넘으면 `limit-1`자 안의 마지막 단어 경계에서 자르고 `…`를 붙인다(`record_only` 규칙과 같은 방식. 그 코드도 이 함수를 쓰게 바꾼다).
+  - `strip_addresses(text: str) -> str` — `<a@b.c>`와 맨 주소를 지우고 공백을 정리한다.
+  - `@dataclass(frozen=True) class ReplyContext: source: str  # "parent" | "quote"; mail_id: int | None; sender: str | None; header: str | None; body: str; attachments: tuple[str, ...]` 와 `payload(self) -> dict[str, Any]`(지문·모델 입력에 쓰는 사전. `mail_id`는 넣지 않는다).
+  - `summary_rule(body: str, state: str, has_reply: bool = False) -> tuple[str, str]` — `state != "record_only"`이고 `has_reply`이면 길이와 상관없이 `("llm", "")`.
+
+- [ ] **Step 1: 실패 시험 작성**
+
+```python
+def test_short_reply_goes_to_model():
+    assert summary_rule("네, 그렇게 진행하겠습니다.", "indexed", has_reply=True) == ("llm", "")
+    assert summary_rule("네, 그렇게 진행하겠습니다.", "indexed") == ("body", "네, 그렇게 진행하겠습니다.")
+    assert summary_rule("짧은 기록", "record_only", has_reply=True)[0] == "record_only"
+
+def test_clip_words_cuts_at_word_boundary():
+    assert clip_words("가나 다라 마바", 100) == "가나 다라 마바"
+    out = clip_words("가나다 " * 600, 1500)
+    assert len(out) <= 1500 and out.endswith("…") and not out[:-1].endswith(" ")
+
+def test_strip_addresses():
+    assert strip_addresses("From: 홍길동 <gil@example.com>\n보낸 날짜: 2026-01-02") == "From: 홍길동\n보낸 날짜: 2026-01-02"
+    assert "@" not in strip_addresses("작성자 a.b@x.co.kr 님")
+
+def test_reply_payload_excludes_mail_id():
+    ctx = ReplyContext("parent", 7, "김가상", None, "검토 요청", ("표.xlsx",))
+    assert ctx.payload() == {"source": "parent", "sender": "김가상", "header": None,
+                             "body": "검토 요청", "attachments": ["표.xlsx"]}
+```
+
+- [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/interpretation/test_reply_context.py -v` → ImportError/FAIL.
+- [ ] **Step 3: 구현** — 위 Interfaces대로 `rules.py`에 더한다. 기존 `test_summary_rules`가 계속 통과해야 한다.
+- [ ] **Step 4: 통과 확인** — 같은 명령과 `uv run pytest tests/features/interpretation/test_interpretation.py -k summary_rules` → PASS.
+- [ ] **Step 5: 커밋** — `feat: 메일 요약 회신 대상 규칙(잘라내기·주소 지우기·짧은 회신 판정)`
+
+### Task 2: 회신 대상 읽기와 지문
+
+**Files:**
+- Modify: `src/mailmgr/features/interpretation/service.py:578-641`(`MailInput`, `mail_input`)
+- Modify: `src/mailmgr/features/interpretation/service.py:710,764`, `src/mailmgr/features/interpretation/recent.py:502,663` — `summary_rule(value.body, value.state)` 네 곳을 `value.rule()`로
+- Test: `tests/features/interpretation/test_reply_context.py`
+
+**Interfaces:**
+- Consumes: Task 1의 `ReplyContext`, `clip_words`, `strip_addresses`, `REPLY_*`, `summary_rule`.
+- Produces:
+  - `reply_context(conn: sqlite3.Connection, mid: int) -> ReplyContext | None` (service.py)
+  - `MailInput.reply: ReplyContext | None = None`(마지막 필드), `MailInput.rule(self) -> tuple[str, str]` = `summary_rule(self.body, self.state, self.reply is not None)`
+  - `mail_input` payload에 `reply`가 있을 때만 `"reply": ctx.payload()`를 더한다.
+
+`reply_context` 규칙: 부모 본문은 `mail_input`과 같은 방식(서명 떼기 → 이미지 표식 지우기 → strip)으로 만든다. 그 결과가 비면 부모를 쓰지 않고 인용 조각으로 넘어간다. 인용 조각도 본문이 비면 `None`. 첨부 이름은 `listed_attachments(conn, parent)`에서 장식 이미지(`image.is_decorative`)를 뺀 `filename`.
+
+- [ ] **Step 1: 실패 시험 작성**(지어낸 메일로. `test_interpretation.py`의 `relation_store` 방식으로 표에 직접 넣는다)
+
+```python
+def test_parent_context_uses_sender_name_body_and_attachment_names(store): ...
+    # 부모(id 1, sender_name '김가상', 본문+서명, 첨부 '견적.xlsx') ← 회신(id 2, parent_mail_id=1)
+    ctx = reply_context(conn, 2)
+    assert ctx.source == "parent" and ctx.mail_id == 1 and ctx.sender == "김가상"
+    assert "서명줄" not in ctx.body and ctx.attachments == ("견적.xlsx",)
+
+def test_parent_body_clipped_to_1500(store): ...  # 부모 본문 3,000자 → len(ctx.body) <= 1500, '…'로 끝남
+
+def test_quote_fallback_when_no_parent(store): ...
+    # parent_mail_id NULL, body_block(kind='quote', quote_header='From: 박가상 <p@example.com>')
+    assert ctx.source == "quote" and ctx.mail_id is None and "@" not in ctx.header
+
+def test_empty_parent_body_falls_back_to_quote(store): ...  # 부모 본문이 서명뿐 → source == "quote"
+
+def test_no_reply_keeps_old_fingerprint(store): ...
+    # 회신 대상·인용 없는 메일의 input_hash가 이 변경 전 payload(5개 키)의 sha256과 같다
+
+def test_new_parent_link_changes_fingerprint_and_mailbox_pending(store): ...
+    # 연결 전 저장한 done 요약 → parent_mail_id 설정 후 mail_input 지문이 바뀌고
+    # mailbox_summary(...)[1] is True
+
+def test_short_reply_rule_is_llm(store): ...  # 본문 '확인했습니다.' + 부모 → value.rule() == ("llm", "")
+```
+
+- [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/interpretation/test_reply_context.py -v` → FAIL.
+- [ ] **Step 3: 구현** — 위 Interfaces대로. 네 호출부를 `value.rule()`로 바꾼다.
+- [ ] **Step 4: 통과 확인** — `uv run pytest tests/features/interpretation -q` → PASS(기존 시험 포함).
+- [ ] **Step 5: 커밋** — `feat: 메일 요약 입력에 회신 대상 블록과 지문 추가`
+
+### Task 3: 모델 입력·예산·프롬프트
+
+**Files:**
+- Modify: `src/mailmgr/features/interpretation/service.py:763-830`(`MailsJob._interpret`)
+- Modify: `src/mailmgr/features/interpretation/domain/rules.py` — 예산 함수
+- Modify: `src/mailmgr/prompts/mail_interpretation.md`, `tests/core/prompt_hashes.json`
+- Test: `tests/features/interpretation/test_reply_context.py`, `tests/features/interpretation/test_input_budget.py`
+
+**Interfaces:**
+- Consumes: Task 2의 `MailInput.reply`, `MailInput.rule()`.
+- Produces: `fit_mail_message(data: dict[str, Any], body: str, reply: dict[str, Any] | None, limit: int) -> dict[str, Any]` (rules.py, 순수). 이 메일 본문은 지금처럼 `min(MAIL_BODY_CHARS, room)`을 먼저 받고(`MAIL_BODY_CHARS`·`MIN_BODY_CHARS`는 rules.py로 옮기거나 인수로 받는다), 남은 길이로 `reply["body"]`를 `clip_words`로 줄인다. 남은 길이가 200자 미만이면 `reply["body"]`를 빈 문자열로 둔다(보낸 사람·첨부 이름은 남김). 반환값은 모델에 보낼 JSON 사전이며 회신 대상은 키 `"reply_to"`.
+
+프롬프트 끝에 더하는 문장(이 문구 그대로):
+
+```text
+reply_to가 있으면 이 메일이 회신한 앞 메일(또는 인용 부분)이다. 참고 자료이며 요약 대상이 아니다. summary는 이 메일이 새로 말한 것을 중심으로 쓰고, 무엇에 대한 회신인지를 앞에 짧게 붙인다. reply_to의 내용은 이 메일이 받아들이거나 답한 대상을 밝히는 데 필요한 만큼만 쓰고, reply_to가 알린 사실을 이 메일이 알린 것처럼 쓰지 않는다.
+```
+
+- [ ] **Step 1: 실패 시험 작성**
+
+```python
+def test_reply_to_sent_to_model_for_short_reply(...):
+    # FakeModels로 MailsJob 실행. 회신(본문 '확인했습니다.', 부모 있음)
+    assert fake.mail_inputs[-1]["reply_to"]["sender"] == "김가상"
+    row = conn.execute("SELECT summary_method FROM mail_interpretation WHERE mail_id=2").fetchone()
+    assert row[0] == "llm"
+
+def test_no_reply_to_key_without_context(...):  # 회신 대상 없는 메일 → "reply_to" not in 모델 입력
+
+def test_budget_shrinks_reply_before_body():
+    out = fit_mail_message({"title": "t", "files": []}, "본" * 3000, {"body": "앞" * 1500, ...}, limit=3800)
+    assert out["body"] == "본" * 3000 and len(out["reply_to"]["body"]) < 1500
+
+def test_budget_drops_reply_body_when_little_room(): ...  # reply_to.body == "", sender 유지
+
+def test_without_gateway_short_reply_waits_and_plain_short_mail_saved(...):
+    # gateway=None 묶음: 회신(부모 있음)은 저장되지 않고, 회신 아닌 짧은 메일은 summary_method='body'
+```
+
+- [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/interpretation/test_reply_context.py tests/features/interpretation/test_input_budget.py -v` → FAIL.
+- [ ] **Step 3: 구현** — `_interpret`의 `mail_input(limit)` 내부 함수가 `fit_mail_message`를 쓰게 하고, 프롬프트에 위 문장을 더한 뒤 `prompt_hashes.json`을 갱신한다.
+- [ ] **Step 4: 통과 확인** — `uv run pytest tests/features/interpretation tests/core/test_config_folder.py -q` → PASS.
+- [ ] **Step 5: 커밋** — `feat: 메일 요약 모델 입력에 회신 대상과 예산 규칙, 프롬프트 갱신`
+
+### Task 4: 회신 대상 번호 저장과 완전 삭제
+
+**Files:**
+- Modify: `src/mailmgr/features/interpretation/schema.py` — `Migration(namespace="interpretation", version=9, ...)`
+- Modify: `src/mailmgr/features/interpretation/service.py` — `_interpret`의 INSERT에 `context_mail_id`
+- Test: `tests/features/interpretation/test_migration.py`
+
+**Interfaces:**
+- Consumes: Task 2의 `MailInput.reply.mail_id`.
+- Produces: 열 `mail_interpretation.context_mail_id INTEGER`(외래 키 없음: 삭제 시점에 부모 행이 먼저 지워진다), 색인 `mail_interpretation_context(context_mail_id)`, 트리거 `interpretation_purge_reply_summary AFTER INSERT ON event WHEN NEW.type='mail.purged'` — 먼저 `file_relation`에서, 다음 `mail_interpretation`에서 `context_mail_id = json_extract(NEW.payload,'$.mail_id')`인 메일 행을 지운다.
+
+- [ ] **Step 1: 실패 시험 작성**(`test_purged_member_deletes_card_in_same_transaction` 방식)
+
+```python
+def test_purged_parent_deletes_reply_summary_in_same_transaction(tmp_path):
+    # mail_interpretation: (2, context_mail_id=99), (3, context_mail_id=NULL); file_relation for 2
+    c.execute("BEGIN"); publish(c, MAIL_PURGED, {"mail_id": 99})
+    assert ids_left == [3] and relations_for_2 == 0
+    c.rollback(); assert ids_left == [2, 3]
+
+def test_saved_summary_records_context_mail_id(...):  # MailsJob 실행 뒤 회신의 context_mail_id == 부모 id, 인용 대체면 NULL
+```
+
+- [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/interpretation/test_migration.py tests/features/interpretation/test_reply_context.py -v` → FAIL.
+- [ ] **Step 3: 구현**.
+- [ ] **Step 4: 통과 확인** — 같은 명령 → PASS. 이어서 `uv run pytest tests/features/interpretation tests/features/ingestion -q`.
+- [ ] **Step 5: 커밋** — `feat: 회신 대상 완전 삭제 시 회신 요약을 같은 트랜잭션에서 삭제`
+
+### Task 5: 검증·문서
+
+- [ ] `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run lint-imports`, `uv run mypy` 모두 통과. 이어서 `uv run pytest -m "slow and not timing"`, `uv run pytest -m timing -n 0`. 샘플 PST가 작업 폴더에 없어 샘플 시험이 건너뛰면 그렇다고 보고한다(연결을 만들었다면 제거는 `cmd /c rmdir`만).
+- [ ] `graphify update .`
+- [ ] `docs/ARCHITECTURE.md`의 메일 해석 입력 설명이 있으면 "회신 대상 한 통 참고"를 한 줄로 맞춘다. `docs/design-docs/data-model-design.md`의 `mail_interpretation` 열 목록에 `context_mail_id`를 더한다.
+- [ ] 커밋 — `docs: 회신 대상 참고 요약 구조 반영`
+
+### Task 6: 측정(실제 모델, 구현 워커)
+
+- 데이터: `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\data-sumlist`를 같은 폴더 `data-reply`로 복사해 사본만 쓴다. `data`·`data-*` 원본과 `gold` 폴더는 열거나 바꾸지 않는다.
+- 설정: `--config-dir C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\config`, 환경 변수는 같은 폴더 `run.sh` 앞부분과 같게. 기존 요약은 `nvidia/nemotron-3.5-super-vl-120b-a12b`로 만들었으므로 새 요약도 같은 메일 해석 연결로 만든다. 설정 폴더에 `prompts/mail_interpretation.md` 덮어쓰기가 있으면 멈추고 묻는다. 8765·8767 서버는 건드리지 않는다.
+- 다시 요약: 사본에 해석 단계만 돌려 지문이 바뀐 메일(약 633통)을 다시 만든다. 해석 시간대 등으로 돌지 않으면 혼자 우회하지 말고 묻는다. 걸린 시간과 모델 호출 수, 실패 수를 남긴다.
+- 비교 자료(판정하지 않음): 시드 1로 회신 대상이 있는 메일 30통(바꾸기 전 `body` 15통, `llm` 15통)을 고르고, 메일 번호·바꾸기 전 요약·새 요약을 A/B 순서를 시드로 섞어 `reports\reply-pairs.jsonl`(메일 번호, A, B)과 `reports\reply-pairs-key.jsonl`(어느 쪽이 새 것인지)로 쓴다. 판정은 조정자가 한다.
+- 읽기·탐색: `reports\sumlist-select.txt` 그대로, `--data-dir <data-reply> --mode bare --repeat 2 --judge local --endpoints "nvidia:9" --report reports\reply-new.jsonl`(나머지 인수는 지난 `sumlist-new` 측정과 같게). 기준은 기존 `reports\sumlist-new*.jsonl`. 측정 결과를 보고 코드·프롬프트를 다시 고치지 않는다.
+- 결과는 `docs/exec-plans/2026-12-07-mail-summary-reply-context.md` 끝 "측정 결과" 절에 숫자만(메일 글·이름·주소 없이) 적고 커밋한다.
