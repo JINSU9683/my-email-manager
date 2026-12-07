@@ -619,3 +619,24 @@ def build_thread(store: Store, gateway: LlmGateway, thread_id: int, state: MailS
 
 - 추적 파일: `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\data-issue\reports\trace3-{1,2,3,4,5}.jsonl` (저장소 밖).
 - 5회 모두 최종 버림 0건(합계 49 적용 / 0 버림 / 12 무시), 빈 첫 카드 0회. 3회차에서 닫힌 이슈의 열린 항목 2→1건으로 되돌림 종료 예외가 실제 작동함.
+
+## 조정 4차 (2026-12-07): 한 호출 안에서 메일별 사건(`events`) 정리 후 반영·코드 대조
+
+묶음 나누기·방향 판정·생각 설정 등 다른 조건은 그대로 두고, 메일별 사건 정리(`events`) → `changes` 반영(`src`/`existing`) → 코드 대조만 추가해 효과를 분리 측정했다.
+- **출력 형식과 프롬프트**: `mails[]`마다 `events` 배열(`id`, `type`: `request|decision|fact|done`, `text`, `quote`, 선택 `owner`·`due`·`existing`)을 먼저 적고, `changes`의 각 변경·항목에 `src`(반영한 사건 `id` 배열)를 붙인다. 지어낸 사무용품 예시의 장면은 유지하고 새 칸 형식에만 맞췄다. `parse_payload`는 `events`·`src`·`existing`이 없는 기존 응답과 호환된다.
+- **사건 인용 대조와 종류별 반영 검사**: 사건 `quote`는 `quote_matches`·줄 보정으로 검사해 틀린 사건만 대조 대상에서 제외하고 `bad_event_quotes`로 기록한다(버림 수에는 미포함). 시험 적용 뒤 유효 사건이 `existing`(실제 카드 이슈·항목) 또는 적용된 변경의 `src`(종류 맞춤: `request`→`action`·`open_point` 생성 및 미매칭 `done` 존재 시 상태 변경, `decision`→`decision` 생성·이슈 상태 변경, `fact`→항목 생성, `done`→`set_item_status`·`set_issue_status`)로 반영되지 않으면 되돌림 사유(1회 한도 공유)로 올리고 빠진 사건의 `id`·`type`·`text`·`quote`만 안내한다. 기존 `role="request"` 단독 대조는 이 대조로 대체했다.
+
+### thread:123 성능 평가 (조정 4차, 5회, 기본 config·생각 끔)
+
+대상: `v1.3.3-bl1206` 사본 `data-issue`, `thread:123` (등재 16통, `--reset --config-dir ...\config --trace <data-issue\reports\trace4-N.jsonl>`). `thread:227`·`thread:505` 미실행, `gold/` 미열람.
+
+| 회차 | 묶음 | 호출 | 적용 / 버림 / 무시(중복) | 사건 수(request/decision/fact/done, 인용 제외) | 미반영(전→후) | 이슈 수·상태 | 열린 항목 | `state` | 출력 토큰(글자) | 시간 |
+|---|---:|---:|---|---|---|---|---:|---|---:|---:|
+| 1회 | 2 | 4 | 22 / 8 / 6 (4) | 34 (7/8/17/2, 제외 3) | 24 → 9 | 1 (`open`: 1) | 4 | `open` | 10,777 (21,829) | 62.40s |
+| 2회 | 2 | 4 | 39 / 3 / 0 (0) | 39 (5/7/25/2, 제외 2) | 32 → 4 | 1 (`resolved`: 1) | 2 | `resolved` | 10,728 (21,237) | 106.24s |
+| 3회 | 2 | 4 | 25 / 6 / 1 (1) | 34 (7/4/20/3, 제외 6) | 15 → 11 | 1 (`resolved`: 1) | 1 | `resolved` | 9,166 (17,491) | 57.85s |
+| 4회 | 2 | 4 | 19 / 5 / 10 (8) | 34 (3/6/23/2, 제외 2) | 10 → 2 | 1 (`resolved`: 1) | 0 | `resolved` | 12,459 (18,051) | 92.32s |
+| 5회 | 2 | 3 | 24 / 3 / 2 (0) | 27 (4/4/16/3, 제외 0) | 12 → 4 | 1 (`resolved`: 1) | 2 | `resolved` | 8,498 (13,337) | 57.83s |
+
+- 추적 파일: `C:\Users\jinsu\mailmgr-eval\v1.3.3-bl1206\data-issue\reports\trace4-{1,2,3,4,5}.jsonl` (저장소 밖).
+- 5회 모두 이슈 1개 생성, 1차 묶음은 2~5회차 모두 사건 미반영 0건 달성, 되돌림에서 미반영 사건이 크게 줄었다(합계 93 → 30).
