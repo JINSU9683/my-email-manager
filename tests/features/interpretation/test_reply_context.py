@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -386,3 +387,65 @@ def test_130_char_summary_saved_on_first_try_and_151_char_retried(store: Store) 
         assert viewer.summary is not None and viewer.summary(1) == s130
     finally:
         close()
+
+
+def test_reply_mail_thinks_on_first_call_while_plain_mail_keeps_thinking_off(store: Store) -> None:
+    from dataclasses import replace
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from mailmgr.core.llm import Endpoint, EndpointKind, StageConfig, load_stage, save_endpoint, save_stage
+    from mailmgr.core.llm.gateway import THINKING_RETRY_TOKENS
+
+    save_endpoint(
+        store.config, Endpoint("nvidia", EndpointKind.OPENAI, "https://integrate.api.nvidia.com/v1")
+    )
+    save_stage(
+        store.config,
+        replace(
+            load_stage(store.config, "mail_interpretation"),
+            endpoint="nvidia",
+            model="nemotron",
+            thinking=False,
+            max_tokens=2048,
+            num_ctx=16384,
+        ),
+    )
+    _add_mail(store, 1, subject="원본 안건", sender_name="김가상", body="긴 원본 본문 " * 40)
+    _add_mail(store, 2, subject="Re: 원본 안건", sender_name="이가상", body="회신 본문 " * 200)
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+
+    sent: list[tuple[StageConfig, dict[str, object]]] = []
+
+    def models(ep: object, st: StageConfig, key: object) -> GenericFakeChatModel:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                payload = json.loads(str(input[-1].content))
+                sent.append((st, payload))
+                return AIMessage('{"summary":"요약 완료","relations":[]}')
+
+        return Model(messages=iter([]))
+
+    gw = LlmGateway(MemoryCredentialStore(), models, config=store.config)
+    runner = JobRunner(store, {MAILS: MailsJob(store.data_dir / "okf", lambda _c, _m: "indexed", gw)})
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert len(sent) == 2
+    plain_st, plain_payload = sent[0]
+    reply_st, reply_payload = sent[1]
+    assert "reply_to" not in plain_payload
+    assert "reply_to" in reply_payload
+    # 생각 모드 출력 한도 가산(+12,288)이 입력 예산을 500자로 줄이지 않는다.
+    assert len(str(reply_payload["body"])) == len(("회신 본문 " * 200).strip())
+    assert (plain_st.thinking, plain_st.max_tokens) == (False, 2048)
+    assert (reply_st.thinking, reply_st.max_tokens) == (True, 2048 + THINKING_RETRY_TOKENS)
+    run_params = [
+        json.loads(r[0]) for r in store.writer.execute("SELECT params FROM ai_run ORDER BY id").fetchall()
+    ]
+    assert [(p["thinking"], p["max_tokens"]) for p in run_params] == [
+        (False, 2048),
+        (True, 2048 + THINKING_RETRY_TOKENS),
+    ]

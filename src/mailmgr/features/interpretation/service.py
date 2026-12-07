@@ -118,10 +118,11 @@ class _OutsideCalls:
         *,
         validate: Callable[[str], object] | None = None,
         fit: Callable[[int], Sequence[BaseMessage]] | None = None,
+        think_first: bool = False,
     ) -> LlmResult:
         if self.gateway is None:
             raise RuntimeError("LLM 연결이 없다")
-        call = self.gateway.prepare(stage, messages, validate, None, fit)
+        call = self.gateway.prepare(stage, messages, validate, None, fit, think_first=think_first)
         return self.outside.get(("llm", stage, _digest(messages)), call.run_detached).save(conn)
 
     def _vision(self, conn: sqlite3.Connection, png: bytes) -> LlmResult:
@@ -878,6 +879,7 @@ class MailsJob(_OutsideCalls):
                 mail_input(NO_LIMIT),
                 validate=lambda text: parse_mail_reply(text, ids),
                 fit=mail_input,
+                think_first=value.reply is not None,
             )
             status = "done" if result.status == "done" else "failed"
             model, run_id = result.model, result.ai_run_id

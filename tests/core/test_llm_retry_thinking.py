@@ -182,3 +182,87 @@ def test_official_openai_and_unflagged_stage_keep_settings(tmp_path: Path) -> No
     with closing(open_store(tmp_path)) as store:
         assert gw.invoke(store.writer, "thread_card", [], validate=json.loads).status == "done"
     assert [s.thinking for s in factory.sent] == [None, None]
+
+
+def test_think_first_enables_thinking_on_first_call_without_shrinking_input_limit(
+    tmp_path: Path,
+) -> None:
+    gw, factory = external(
+        tmp_path,
+        [AIMessage('{"summary":"요약","relations":[]}')],
+        thinking=False,
+        max_tokens=2048,
+        num_ctx=16384,
+    )
+    save_stage(
+        gw.config,
+        replace(
+            load_stage(gw.config, "mail_interpretation"),
+            endpoint="nvidia",
+            model="nemotron",
+            thinking=False,
+            max_tokens=2048,
+            num_ctx=16384,
+        ),
+    )
+    limits: list[int] = []
+
+    def fit(limit: int) -> list[Any]:
+        limits.append(limit)
+        return []
+
+    with closing(open_store(tmp_path)) as store:
+        call = gw.prepare("mail_interpretation", [], fit=fit, think_first=True)
+        res = call.run_detached().save(store.writer)
+        assert res.status == "done"
+        params = [json.loads(r[0]) for r in store.writer.execute("SELECT params FROM ai_run ORDER BY id")]
+    assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(True, 2048 + 12288)]
+    assert [(p["thinking"], p["max_tokens"]) for p in params] == [(True, 2048 + 12288)]
+    from mailmgr.core.llm.gateway import input_limit
+
+    assert limits == [input_limit(load_stage(gw.config, "mail_interpretation"))]
+
+
+def test_think_first_respects_retry_thinking_off_and_already_thinking_true(tmp_path: Path) -> None:
+    gw, factory = external(
+        tmp_path,
+        [AIMessage("ok"), AIMessage("ok")],
+        thinking=False,
+        max_tokens=2048,
+        num_ctx=16384,
+    )
+    save_stage(
+        gw.config,
+        replace(
+            load_stage(gw.config, "triage"),
+            endpoint="nvidia",
+            model="nemotron",
+            thinking=False,
+            max_tokens=256,
+        ),
+    )
+    save_stage(
+        gw.config,
+        replace(
+            load_stage(gw.config, "mail_interpretation"),
+            endpoint="nvidia",
+            model="nemotron",
+            thinking=True,
+            max_tokens=2048,
+        ),
+    )
+    with closing(open_store(tmp_path)) as store:
+        # triage는 retry_thinking=False라 think_first=True여도 생각 끔.
+        gw.prepare("triage", [], think_first=True).run_detached().save(store.writer)
+        # 이미 thinking=True인 단계는 max_tokens를 이중 가산하지 않는다.
+        gw.prepare("mail_interpretation", [], think_first=True).run_detached().save(store.writer)
+    assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(False, 256), (True, 2048)]
+
+
+def test_think_first_on_ollama_checks_model_support(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gw, factory = prepare(tmp_path, monkeypatch, [AIMessage("ok"), AIMessage("ok")])
+    with closing(open_store(tmp_path)) as store:
+        gw.prepare("mail_interpretation", [], think_first=True).run_detached().save(store.writer)
+        monkeypatch.setattr("mailmgr.core.llm.gateway._ollama_supports_thinking", lambda *_: False)
+        gw.prepare("mail_interpretation", [], think_first=True).run_detached().save(store.writer)
+    assert [(s.thinking, s.max_tokens) for s in factory.sent] == [(True, 2048), (False, 256)]
