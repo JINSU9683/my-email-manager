@@ -501,11 +501,12 @@ def test_excluded_mail_not_processed(extracted_store: Store) -> None:
 def test_signature_and_input_change(extracted_store: Store) -> None:
     runner, root = pipeline(extracted_store, FakeModels())
     conn = extracted_store.writer
-    mid = conn.execute(
-        "SELECT mail_id FROM mail_interpretation WHERE summary_method='body' LIMIT 1"
-    ).fetchone()[0]
-    value = mail_input(conn, mid, "indexed")
-    assert value is not None
+    # 짧은 회신도 회신 대상이 있으면 모델 요약이므로, 회신 대상이 없는 메일을 골라 본문을 줄인다.
+    candidates = (
+        (row[0], mail_input(conn, row[0], "indexed"))
+        for row in conn.execute("SELECT mail_id FROM mail_interpretation ORDER BY mail_id")
+    )
+    mid, value = next((m, v) for m, v in candidates if v is not None and v.reply is None)
     conn.execute(
         "UPDATE mail_body SET new_body_md=?, signature_md=? WHERE mail_id=?",
         ("짧은 본문\n\n홍길동 드림", "홍길동 드림", mid),
