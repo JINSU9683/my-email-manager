@@ -15,10 +15,12 @@ from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 from mailmgr.core.store import Store
 from mailmgr.features.interpretation.domain.rules import (
+    MAIL_SUMMARY_MAX_CHARS,
     REPLY_BODY_CHARS,
     ReplyContext,
     clip_words,
     fit_mail_message,
+    parse_mail_reply,
     summary_rule,
 )
 from mailmgr.features.interpretation.mailbox import mailbox_summary
@@ -328,3 +330,59 @@ def test_saved_summary_records_context_mail_id(store: Store) -> None:
         for r in store.writer.execute("SELECT mail_id, context_mail_id FROM mail_interpretation").fetchall()
     }
     assert rows == {1: None, 2: 1, 3: None}
+
+
+def test_parse_mail_reply_limit_is_150() -> None:
+    assert MAIL_SUMMARY_MAX_CHARS == 150
+    s150 = "가" * 150
+    assert parse_mail_reply(json.dumps({"summary": s150, "relations": []}), set()).summary == s150
+    with pytest.raises(ValueError, match="150"):
+        parse_mail_reply(json.dumps({"summary": "가" * 151, "relations": []}), set())
+
+
+def test_130_char_summary_saved_on_first_try_and_151_char_retried(store: Store) -> None:
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from mailmgr.app.assembly import viewer_services
+
+    s130 = "요약내용" * 32 + "끝!"  # 130자
+    s151 = "가" * 151
+    s120 = "수정요약" * 30  # 120자
+    assert len(s130) == 130 and len(s151) == 151 and len(s120) == 120
+
+    _add_mail(store, 1, subject="안건1", sender_name="김가상", body="긴 본문 " * 40)
+    _add_mail(store, 2, subject="안건2", sender_name="이가상", body="긴 본문 " * 40)
+
+    responses = iter(
+        [
+            json.dumps({"summary": s130, "relations": []}, ensure_ascii=False),
+            json.dumps({"summary": s151, "relations": []}, ensure_ascii=False),
+            json.dumps({"summary": s120, "relations": []}, ensure_ascii=False),
+        ]
+    )
+    calls: list[int] = []
+
+    def models(ep: object, st: object, key: object) -> GenericFakeChatModel:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: object, *args: object, **kwargs: object) -> AIMessage:
+                calls.append(1)
+                return AIMessage(next(responses))
+
+        return Model(messages=iter([]))
+
+    gw = LlmGateway(MemoryCredentialStore(), models)
+    runner = JobRunner(store, {MAILS: MailsJob(store.data_dir / "okf", lambda _c, _m: "indexed", gw)})
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    assert len(calls) == 3  # 메일 1은 1회(130자), 메일 2는 2회(151자 거부 -> 120자)
+    saved = {
+        int(r[0]): r[1]
+        for r in store.writer.execute("SELECT mail_id, summary FROM mail_interpretation").fetchall()
+    }
+    assert saved == {1: s130, 2: s120}
+    assert mailbox_summary(store.writer, 1, "indexed", False)[0] == s130
+    viewer, _, close = viewer_services(store)
+    try:
+        assert viewer.summary is not None and viewer.summary(1) == s130
+    finally:
+        close()

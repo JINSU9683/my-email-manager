@@ -10,6 +10,7 @@ from typing import Any
 from mailmgr.core.markdown.text import plain_text
 
 QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"
+MAIL_SUMMARY_MAX_CHARS = 150  # 프롬프트 목표는 100자 이내, 검증·저장 상한은 150자(2026-12-07)
 REPLY_BODY_CHARS = 1500
 MAIL_BODY_CHARS = 6000  # 메일 해석에 넣는 본문 최대 글자 수
 MIN_BODY_CHARS = 300  # 문맥이 아주 짧아도 본문 앞부분은 넣는다
@@ -103,7 +104,7 @@ class MailReading:
 
 
 def parse_mail_reply(reply: str, ids: set[str]) -> MailReading:
-    """JSON 하나, 100자 한도, 누락·중복·모르는 관계 ID를 검증한다."""
+    """JSON 하나, 150자 한도, 누락·중복·모르는 관계 ID를 검증한다."""
     text = reply.strip()
     if text.startswith("```json") and text.endswith("```"):
         text = text[7:-3].strip()
@@ -111,8 +112,8 @@ def parse_mail_reply(reply: str, ids: set[str]) -> MailReading:
     if not isinstance(data, dict) or not isinstance(data.get("summary"), str):
         raise ValueError("summary 문자열이 없다")
     summary = data["summary"].strip()
-    if not summary or len(summary) > 100:
-        raise ValueError("요약은 1~100자여야 한다")
+    if not summary or len(summary) > MAIL_SUMMARY_MAX_CHARS:
+        raise ValueError(f"요약은 1~{MAIL_SUMMARY_MAX_CHARS}자여야 한다")
     relations = data.get("relations")
     if not isinstance(relations, list):
         raise ValueError("relations 배열이 없다")

@@ -109,7 +109,7 @@ def viewer_services(
         row = conn.execute(
             "SELECT summary FROM mail_interpretation WHERE mail_id=? AND status='done'", (mid,)
         ).fetchone()
-        return str(row[0])[:100] if row else None
+        return str(row[0]) if row else None
 
     def file_summary(blob_hash: str) -> str | None:
         row = conn.execute(

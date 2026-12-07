@@ -213,3 +213,18 @@ def test_received_time_fallback_literal_filters_and_validation(mailbox: tuple) -
     assert (
         client.post("/api/settings/mailbox", json={"show_interpretation_pending": "false"}).status_code == 422
     )
+
+
+def test_mailbox_summary_up_to_150_not_truncated(mailbox: tuple) -> None:
+    store, client = mailbox
+    add_mail(store, 1, thread=1)
+    long_summary = "가" * 140
+    store.writer.execute(
+        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+        " VALUES (1,'done',?,'llm','h1')",
+        (long_summary,),
+    )
+    row = page(client)["items"][0]
+    assert row["summary"] == long_summary and not row["summary_fallback"]
+    mail_row = page(client, view="mail")["items"][0]
+    assert mail_row["summary"] == long_summary

@@ -46,7 +46,7 @@ def fake_retry_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         AIMessage("ok", response_metadata={"finish_reason": "length"}),
         AIMessage("ok", response_metadata={"stop_reason": "max_tokens"}),
         AIMessage("invalid json"),
-        AIMessage(json.dumps({"summary": "x" * 101, "relations": []})),
+        AIMessage(json.dumps({"summary": "x" * 151, "relations": []})),
     ],
 )
 def test_retries_validate_and_record_each_attempt(tmp_path: Path, bad: AIMessage) -> None:

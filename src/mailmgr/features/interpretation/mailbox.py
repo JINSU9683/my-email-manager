@@ -15,4 +15,4 @@ def mailbox_summary(
     done = bool(
         row and row["status"] == "done" and (restored or (value and value.input_hash == row["input_hash"]))
     )
-    return (str(row["summary"])[:100] if row and row["status"] == "done" else None, not restored and not done)
+    return (str(row["summary"]) if row and row["status"] == "done" else None, not restored and not done)
