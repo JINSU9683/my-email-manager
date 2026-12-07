@@ -269,6 +269,18 @@ def test_saved_summary_records_context_mail_id(...):  # MailsJob 실행 뒤 회�
 - 파일 수별 1시도 실패 / 최종 실패: 0개 266/521(51.1%) / 37(7.1%), 1개 81/94(86.2%) / 31(33.0%), 2개 12/12(100.0%) / 5(41.7%), 3개+ 5/6(83.3%) / 5(83.3%).
 - 30쌍 비교 자료(시드 2, 동일 30통, A=새것 16 / B=새것 14, 최종 실패 2통 포함: `mail:55`, `mail:432`, 미판정): `reports\reply-think-pairs.jsonl`, `reports\reply-think-pairs-key.jsonl`.
 
+### 3b. 추가 측정: 생각 켬 출력 한도 상향 (`data-reply-think2`, `thinking: true`, `max_tokens: 14336`, `num_ctx: 28672`)
+
+- 설정: `config-reply-think`를 `config-reply-think2`로 복사하고 `mail_interpretation`의 `max_tokens: 2048 → 14336`(2,048 + 기본 생각 한도 12,288)과 `num_ctx: 16384 → 28672`(입력 한도 `input_limit=8,578`자를 `data-reply`와 동일하게 유지) 두 값만 변경.
+- 대상 메일: 657통(등재 633통, 기록 전용 24통). 걸린 시간: 1,439.6초(24분 0초).
+- 모델 호출(`mail_interpretation`): 652회(성공 633, 실패 19). 입력 513,072 / 출력 1,917,038토큰. 별도 기존 누락 `thread_card_detail` 1회(성공 1, 입력 4,606 / 출력 255토큰).
+  - 1시도(633통): 성공 614(97.0%), 실패 19(3.0%, 전원 `ValueError`, `LengthFinishReasonError` 0건).
+  - 2시도(19통): 성공 19, 실패 0.
+- 최종 실패: 0통(전체 1,300통 모두 `done`: `llm` 1,039, `body` 84, `record_only` 177).
+- 1시도 실패 분포: `reply_to` 있음 19/633(3.0% — `parent` 19/589=3.2%, `quote` 0/44=0.0%; 짧은 회신≤100자 0/288=0.0%, 긴 회신>100자 19/345=5.5%; 파일 수별 0개 12/521=2.3%, 1개 6/94=6.4%, 2개 1/12=8.3%, 3개+ 0/6=0.0%) vs `reply_to` 없음(기준선 유지) 54/463(11.7%).
+- 1시도 실패 19통 단건 재현(`thinking: true`, `max_tokens: 14336`): 19/19 통과(재현 실패 0건, 파일 수별 `relations` 오류 0건).
+- 30쌍 비교 자료(시드 3, 동일 30통, A=새것 15 / B=새것 15, 실패 0통, 미판정): `reports\reply-think2-pairs.jsonl`, `reports\reply-think2-pairs-key.jsonl`.
+
 ### 4. 추가 분석: 첫 시도 실패 원인 분류
 
 - `reply_to` 유무별 1시도 실패율(`thinking: false`):
