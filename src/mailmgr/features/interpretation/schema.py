@@ -206,3 +206,64 @@ ALTER TABLE thread_card_mail ADD COLUMN file_hash TEXT NOT NULL DEFAULT '';
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=9,
+        sql="""
+-- 회신 대상 메일 번호와 완전 삭제 시 회신 요약·관계 연쇄 삭제(2026-12-07).
+ALTER TABLE mail_interpretation ADD COLUMN context_mail_id INTEGER;
+CREATE INDEX mail_interpretation_context ON mail_interpretation(context_mail_id);
+CREATE TRIGGER interpretation_purge_reply_summary AFTER INSERT ON event
+WHEN NEW.type='mail.purged'
+BEGIN
+ DELETE FROM file_relation WHERE mail_id IN (
+  SELECT mail_id FROM mail_interpretation
+  WHERE context_mail_id = json_extract(NEW.payload,'$.mail_id')
+ );
+ DELETE FROM mail_interpretation
+ WHERE context_mail_id = json_extract(NEW.payload,'$.mail_id');
+END;
+""",
+    )
+)
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=10,
+        sql="""
+-- 메일 요약 저장 상한 100자 -> 150자(2026-12-07 사용자 결정). 기존 행·외래 키·색인·완전 삭제 트리거 보존.
+CREATE TABLE mail_interpretation_new (
+ mail_id INTEGER PRIMARY KEY REFERENCES mail(id) ON DELETE CASCADE,
+ status TEXT NOT NULL CHECK (status IN ('done', 'failed')),
+ summary TEXT NOT NULL CHECK (length(summary) <= 150),
+ summary_method TEXT NOT NULL CHECK (summary_method IN ('llm', 'body', 'record_only')),
+ input_hash TEXT NOT NULL,
+ model TEXT,
+ ai_run_id INTEGER REFERENCES ai_run(id),
+ context_mail_id INTEGER
+);
+INSERT INTO mail_interpretation_new (
+ mail_id, status, summary, summary_method, input_hash, model, ai_run_id, context_mail_id
+)
+SELECT mail_id, status, summary, summary_method, input_hash, model, ai_run_id, context_mail_id
+FROM mail_interpretation;
+DROP TRIGGER IF EXISTS interpretation_purge_reply_summary;
+DROP TABLE mail_interpretation;
+ALTER TABLE mail_interpretation_new RENAME TO mail_interpretation;
+CREATE INDEX mail_interpretation_context ON mail_interpretation(context_mail_id);
+CREATE TRIGGER interpretation_purge_reply_summary AFTER INSERT ON event
+WHEN NEW.type='mail.purged'
+BEGIN
+ DELETE FROM file_relation WHERE mail_id IN (
+  SELECT mail_id FROM mail_interpretation
+  WHERE context_mail_id = json_extract(NEW.payload,'$.mail_id')
+ );
+ DELETE FROM mail_interpretation
+ WHERE context_mail_id = json_extract(NEW.payload,'$.mail_id');
+END;
+""",
+    )
+)

@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from mailmgr.core.markdown.text import plain_text
 
 QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"
+MAIL_SUMMARY_MAX_CHARS = 150  # 프롬프트 목표는 100자 이내, 검증·저장 상한은 150자(2026-12-07)
+REPLY_BODY_CHARS = 1500
+MAIL_BODY_CHARS = 6000  # 메일 해석에 넣는 본문 최대 글자 수
+MIN_BODY_CHARS = 300  # 문맥이 아주 짧아도 본문 앞부분은 넣는다
+MIN_REPLY_BODY_CHARS = 200  # 남은 예산이 이보다 작으면 회신 대상 본문은 비운다
 
 _REFUSAL = re.compile(r"이미지가?\s*(없|보이지|제공되지)|볼 수 없|cannot see|no image|unable to view", re.I)
 
@@ -47,17 +53,45 @@ def parse_vision_reply(reply: str) -> VisionReading:
     return VisionReading(body, " ".join(match.group(1).split()))
 
 
-def summary_rule(body: str, state: str) -> tuple[str, str]:
+def clip_words(text: str, limit: int) -> str:
+    """limit 이하면 그대로 두고, 넘으면 limit-1자 안의 마지막 단어 경계에서 잘라 …를 붙인다."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    prefix = text[: limit - 1]
+    boundary = re.search(r"\s+\S*$", prefix)
+    if boundary and boundary.start() > 0:
+        prefix = prefix[: boundary.start()]
+    return prefix.rstrip() + "…"
+
+
+@dataclass(frozen=True)
+class ReplyContext:
+    source: str  # "parent" | "quote"
+    mail_id: int | None
+    sender: str | None
+    body: str
+    attachments: tuple[str, ...] = ()
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "sender": self.sender,
+            "body": self.body,
+            "attachments": list(self.attachments),
+        }
+
+
+def summary_rule(body: str, state: str, has_reply: bool = False) -> tuple[str, str]:
     """서명이 제거된 본문으로 방법과 규칙 요약을 정한다. llm의 요약은 모델이 만든다."""
     body = plain_text(body)
     if state == "record_only":
-        if len(body) <= 100:
-            return "record_only", body
-        prefix = body[:99]
-        boundary = re.search(r"\s+\S*$", prefix)
-        if boundary and boundary.start() > 0:
-            prefix = prefix[: boundary.start()]
-        return "record_only", prefix.rstrip() + "…"
+        return "record_only", clip_words(body, 100)
+    if has_reply:
+        return "llm", ""
     if len(body) <= 100:
         return "body", body
     return "llm", ""
@@ -70,7 +104,7 @@ class MailReading:
 
 
 def parse_mail_reply(reply: str, ids: set[str]) -> MailReading:
-    """JSON 하나, 100자 한도, 누락·중복·모르는 관계 ID를 검증한다."""
+    """JSON 하나, 150자 한도, 누락·중복·모르는 관계 ID를 검증한다."""
     text = reply.strip()
     if text.startswith("```json") and text.endswith("```"):
         text = text[7:-3].strip()
@@ -78,8 +112,8 @@ def parse_mail_reply(reply: str, ids: set[str]) -> MailReading:
     if not isinstance(data, dict) or not isinstance(data.get("summary"), str):
         raise ValueError("summary 문자열이 없다")
     summary = data["summary"].strip()
-    if not summary or len(summary) > 100:
-        raise ValueError("요약은 1~100자여야 한다")
+    if not summary or len(summary) > MAIL_SUMMARY_MAX_CHARS:
+        raise ValueError(f"요약은 1~{MAIL_SUMMARY_MAX_CHARS}자여야 한다")
     relations = data.get("relations")
     if not isinstance(relations, list):
         raise ValueError("relations 배열이 없다")
@@ -104,3 +138,28 @@ DESCRIPTION_CHARS = 12000
 def description_prompt(text: str, limit: int = DESCRIPTION_CHARS) -> str:
     """첨부 설명 입력. limit은 모델 문맥 길이에 맞춘 글자 수(게이트웨이가 정한다)."""
     return f"<문서>\n{text[: min(DESCRIPTION_CHARS, limit)]}\n</문서>"
+
+
+def fit_mail_message(
+    data: dict[str, Any],
+    body: str,
+    reply: dict[str, Any] | None,
+    limit: int,
+) -> dict[str, Any]:
+    """제목·첨부 설명·이 메일 본문을 먼저 넣고, 남는 예산에 회신 대상 본문을 맞춘다."""
+    base = {**data, "body": ""}
+    if reply is None:
+        room = max(MIN_BODY_CHARS, limit - len(json.dumps(base, ensure_ascii=False)))
+        return {**base, "body": body[: min(MAIL_BODY_CHARS, room)]}
+    reply_shell = {**reply, "body": ""}
+    shell = {**base, "reply_to": reply_shell}
+    room = max(MIN_BODY_CHARS, limit - len(json.dumps(shell, ensure_ascii=False)))
+    fitted_body = body[: min(MAIL_BODY_CHARS, room)]
+    with_body = {**base, "body": fitted_body, "reply_to": reply_shell}
+    reply_room = limit - len(json.dumps(with_body, ensure_ascii=False))
+    reply_body = (
+        ""
+        if reply_room < MIN_REPLY_BODY_CHARS
+        else clip_words(str(reply.get("body", "")), min(REPLY_BODY_CHARS, reply_room))
+    )
+    return {**base, "body": fitted_body, "reply_to": {**reply_shell, "body": reply_body}}

@@ -30,7 +30,11 @@ class Models:
                 owner.sent.append((ep, st, list(input)))
                 if st.stage == "attachment_description":
                     return AIMessage("문서 설명")
-                return AIMessage('{"summary":"메일 요약","relations":[{"id":"att1","relation":"검토 자료"}]}')
+                payload = json.loads(str(input[-1].content))
+                relations = [{"id": f["id"], "relation": "검토 자료"} for f in payload["files"]]
+                return AIMessage(
+                    json.dumps({"summary": "메일 요약", "relations": relations}, ensure_ascii=False)
+                )
 
         return Model(messages=iter([]))
 
@@ -126,3 +130,32 @@ def test_already_interpreted_files_not_reinterpreted_after_upgrade(store: Store)
     got = c.execute("SELECT summary,input_hash FROM mail_interpretation").fetchone()
     assert tuple(got) == ("기존 요약", value.input_hash)
     assert c.execute("SELECT count(*) FROM ai_run").fetchone()[0] == 0
+
+
+def test_local_reply_input_never_exceeds_stage_budget(store: Store) -> None:
+    with store.batch() as c:
+        c.execute(
+            "INSERT INTO mail(id,subject,sender_name,created_at) VALUES(2,'원본 요청','김가상','2026-11-16')"
+        )
+        c.execute(
+            "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version) VALUES(2,'plain',?,1)",
+            ("부모 본문 " * 600,),
+        )
+        c.execute("INSERT INTO thread(id) VALUES(1)")
+        c.execute("INSERT INTO thread_member VALUES(2,1,NULL,'root',0)")
+        c.execute("INSERT INTO thread_member VALUES(1,1,2,'in_reply_to',1)")
+    config = default_config_store()
+    for name in ("attachment_description", "mail_interpretation"):
+        save_stage(config, replace(load_stage(config, name), num_ctx=8192, thinking=False))
+    models = Models()
+    jobs = runner(store, models)
+    for kind in (FILES, MAILS):
+        assert jobs.run(jobs.submit(kind)) == JobState.DONE
+    mail_calls = [(st, msgs) for _, st, msgs in models.sent if st.stage == "mail_interpretation"]
+    assert len(mail_calls) == 2
+    for st, messages in mail_calls:
+        assert sum(len(str(m.content)) for m in messages) * 1.5 + st.max_tokens <= st.num_ctx
+    replied = [
+        json.loads(str(msgs[-1].content)) for _, msgs in mail_calls if "reply_to" in str(msgs[-1].content)
+    ]
+    assert len(replied) == 1 and replied[0]["reply_to"]["sender"] == "김가상"

@@ -457,6 +457,7 @@ class LlmGateway:
         allow_extra_output: bool = True,
         route: tuple[StageConfig, Endpoint] | None = None,
         free_text: bool = False,
+        think_first: bool = False,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
@@ -507,6 +508,7 @@ class LlmGateway:
             input_ratio=input_ratio,
             report_overflow=report_overflow,
             free_text=free_text,
+            think_first=think_first,
         )
 
     def input_chars(self, stage: str, *, ratio: float = TOKENS_PER_CHAR) -> int:
@@ -748,6 +750,7 @@ class LlmCall:
         input_ratio: float = TOKENS_PER_CHAR,
         report_overflow: bool = False,
         free_text: bool = False,
+        think_first: bool = False,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -768,6 +771,7 @@ class LlmCall:
         self.input_ratio = input_ratio
         self.report_overflow = report_overflow
         self.free_text = free_text
+        self.think_first = think_first
         self._stream_sends = 0
         self._stream_disabled = False
 
@@ -813,8 +817,9 @@ class LlmCall:
         def send(messages: Sequence[BaseMessage], remaining: float | None) -> BaseMessage:
             nonlocal clipped, actual, chat, sends
             clipped = remaining is not None and remaining < st.timeout
-            # 연결·429 재전송은 원래 설정. 형식 검증 직후의 첫 전송에만 생각 모드를 올린다.
-            actual = self._retry_stage(model, st) if format_retry and resend == 0 and sends == 0 else st
+            # 연결·429 재전송은 원래 설정. think_first이거나 형식 검증 직후의 첫 전송은 생각 모드를 올린다.
+            use_thinking = self.think_first or (format_retry and resend == 0 and sends == 0)
+            actual = self._retry_stage(model, st) if use_thinking else st
             chat = self.model(actual, remaining) if remaining is not None or actual != st else model
             sends += 1
             return self._send(chat, messages)

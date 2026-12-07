@@ -214,3 +214,103 @@ def test_unsupported_image_is_failed_instead_of_waiting_forever(tmp_path: Path) 
     text = (tmp_path / "okf/ai/mails/2026-01/m-000001.md").read_text("utf-8")
     assert "(해석 대기)" not in text and text.count("(해석 실패)") == 2
     store.close()
+
+
+def test_purged_parent_deletes_reply_summary_in_same_transaction(tmp_path: Path) -> None:
+    from mailmgr.core.events import MAIL_PURGED, publish
+
+    store = Store(tmp_path)
+    store.migrate(MIGRATIONS)
+    c = store.writer
+    try:
+        c.execute("INSERT INTO mail(id,created_at) VALUES (2,'2026-01-01'), (3,'2026-01-01')")
+        c.execute(
+            "INSERT INTO mail_interpretation"
+            "(mail_id,status,summary,summary_method,input_hash,context_mail_id)"
+            " VALUES (2,'done','회신 요약','llm','h2',99),"
+            " (3,'done','단독 요약','llm','h3',NULL)"
+        )
+        c.execute(
+            "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status)"
+            " VALUES (2,?,'attachment',1,'첨부 관계','done')",
+            ("f" * 64,),
+        )
+        c.execute("BEGIN")
+        publish(c, MAIL_PURGED, {"mail_id": 99})
+        ids_left = [int(r[0]) for r in c.execute("SELECT mail_id FROM mail_interpretation ORDER BY mail_id")]
+        relations_for_2 = c.execute("SELECT COUNT(*) FROM file_relation WHERE mail_id=2").fetchone()[0]
+        assert ids_left == [3] and relations_for_2 == 0
+        c.rollback()
+        ids_after_rollback = [
+            int(r[0]) for r in c.execute("SELECT mail_id FROM mail_interpretation ORDER BY mail_id")
+        ]
+        assert ids_after_rollback == [2, 3]
+        assert c.execute("SELECT COUNT(*) FROM file_relation WHERE mail_id=2").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_migration_10_raises_summary_limit_to_150_and_preserves_rows_and_trigger(tmp_path: Path) -> None:
+    from mailmgr.core.events import MAIL_PURGED, publish
+
+    store = Store(tmp_path)
+    try:
+        store.migrate([m for m in MIGRATIONS if m.namespace != "interpretation" or m.version <= 9])
+        c = store.writer
+        c.execute("INSERT INTO mail(id,created_at) VALUES (2,'2026-01-01'), (3,'2026-01-01')")
+        c.execute(
+            "INSERT INTO mail_interpretation"
+            "(mail_id,status,summary,summary_method,input_hash,context_mail_id)"
+            " VALUES (2,'done','기존 회신 요약','llm','h2',99)"
+        )
+        c.execute(
+            "INSERT INTO file_relation(mail_id,blob_hash,kind,seq,relation,status)"
+            " VALUES (2,?,'attachment',1,'첨부 관계','done')",
+            ("e" * 64,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute(
+                "INSERT INTO mail_interpretation"
+                "(mail_id,status,summary,summary_method,input_hash)"
+                " VALUES (3,'done',?,'llm','h3')",
+                ("가" * 120,),
+            )
+
+        assert store.migrate(MIGRATIONS) == [("interpretation", 10)]
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert tuple(
+            c.execute(
+                "SELECT mail_id,summary,context_mail_id FROM mail_interpretation WHERE mail_id=2"
+            ).fetchone()
+        ) == (2, "기존 회신 요약", 99)
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='mail_interpretation_context'"
+        ).fetchone()
+
+        s150 = "가" * 150
+        c.execute(
+            "INSERT INTO mail_interpretation"
+            "(mail_id,status,summary,summary_method,input_hash)"
+            " VALUES (3,'done',?,'llm','h3')",
+            (s150,),
+        )
+        assert c.execute("SELECT summary FROM mail_interpretation WHERE mail_id=3").fetchone()[0] == s150
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute("UPDATE mail_interpretation SET summary=? WHERE mail_id=3", ("가" * 151,))
+
+        # 완전 삭제 트리거가 마이그레이션 뒤에도 같은 트랜잭션에서 동작한다.
+        c.execute("BEGIN")
+        publish(c, MAIL_PURGED, {"mail_id": 99})
+        assert [int(r[0]) for r in c.execute("SELECT mail_id FROM mail_interpretation ORDER BY mail_id")] == [
+            3
+        ]
+        assert c.execute("SELECT COUNT(*) FROM file_relation WHERE mail_id=2").fetchone()[0] == 0
+        c.rollback()
+
+        # ON DELETE CASCADE 외래 키가 유지된다.
+        c.execute("DELETE FROM mail WHERE id=3")
+        assert [int(r[0]) for r in c.execute("SELECT mail_id FROM mail_interpretation ORDER BY mail_id")] == [
+            2
+        ]
+    finally:
+        store.close()

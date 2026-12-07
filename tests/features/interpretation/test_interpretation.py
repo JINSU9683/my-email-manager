@@ -232,6 +232,8 @@ def test_upgrade_does_not_reinterpret_existing_mails(relation_store: Store) -> N
         ("interpretation", 6),
         ("interpretation", 7),
         ("interpretation", 8),
+        ("interpretation", 9),
+        ("interpretation", 10),
     ]
     value = mail_input(c, 1, "indexed")
     assert value is not None and value.input_hash == previous_hash
@@ -286,7 +288,7 @@ def test_summary_rules(state: str, body: str, method: str, expected: str) -> Non
         "{}",
         "[]",
         '{"summary":1,"relations":[]}',
-        json.dumps({"summary": "s" * 101, "relations": []}),
+        json.dumps({"summary": "s" * 151, "relations": []}),
         '{"summary":"s","relations":[{"id":"unknown","relation":"r"}]}',
         '{"summary":"s","relations":[{"id":"img1","relation":""}]}',
         '{"summary":"s","relations":[]}',
@@ -469,7 +471,7 @@ def test_failed_vision_stays_failed_and_retryable(extracted_store: Store) -> Non
 
 @pytest.mark.slow
 def test_failed_mail_is_not_selected_again(extracted_store: Store) -> None:
-    fake = FakeModels(mail='{"summary":"' + "x" * 101 + '","relations":[]}')
+    fake = FakeModels(mail='{"summary":"' + "x" * 151 + '","relations":[]}')
     runner, _ = pipeline(extracted_store, fake)
     conn = extracted_store.writer
     failed = [r[0] for r in conn.execute("SELECT mail_id FROM mail_interpretation WHERE status='failed'")]
