@@ -13,6 +13,7 @@ from mailmgr.app.assembly import open_store
 from mailmgr.app.config import Settings
 from mailmgr.app.issue_card_cli import issue_card_command
 from mailmgr.core.config import ConfigStore
+from mailmgr.core.config.profile import Profile, save_profile
 from mailmgr.core.llm import LlmGateway, MemoryCredentialStore
 
 
@@ -397,3 +398,157 @@ def test_cli_reports_closed_open_items_and_duplicate_ignored_in_trace(tmp_path: 
     assert row["closed_open_count"] == 1
     assert row["first_simulation"]["closed_open_count"] == 1
     assert row["empty_first_card"] is False
+
+
+def test_cli_reports_auto_complete_direction_override_and_fact_cap_in_stdout_and_trace(
+    tmp_path: Path, capsys: Any
+) -> None:
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    store = open_store(data_dir, config_dir)
+    try:
+        with store.batch() as conn:
+            conn.execute("INSERT INTO thread(id,title) VALUES (1, '합성 사무용품 취합')")
+            conn.execute(
+                "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+                " VALUES (10,'합성 사무용품 취합','2026-09-01T09:00:00Z','박지훈','jh.park@example.test',0,"
+                "'2026-09-01T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+                " VALUES (11,'Re: 합성 사무용품 취합','2026-09-02T09:00:00Z','김하늘','sky@example.test',0,"
+                "'2026-09-02T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                " VALUES (10,'plain',?,1)",
+                ("김하늘님 품목 취합 부탁드립니다. 예산은 100만원이고 수량은 20박스입니다.",),
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                " VALUES (11,'plain','품목 취합 완료해 회신드립니다.',1)"
+            )
+            conn.execute("INSERT INTO thread_member VALUES (10,1,NULL,'root',0)")
+            conn.execute("INSERT INTO thread_member VALUES (11,1,10,'in_reply_to',0)")
+            conn.execute("INSERT INTO triage_override VALUES (10,'indexed','2026-09-01T09:00:00Z')")
+            conn.execute("INSERT INTO triage_override VALUES (11,'indexed','2026-09-02T09:00:00Z')")
+    finally:
+        store.close()
+
+    cfg = ConfigStore(config_dir)
+    save_profile(cfg, Profile(names=("박지훈",), addresses=("jh.park@example.test",)))
+
+    reply = AIMessage(
+        json.dumps(
+            {
+                "mails": [
+                    {
+                        "n": 1,
+                        "line": "품목 취합 요청",
+                        "role": "request",
+                        "events": [
+                            {
+                                "id": "1-1",
+                                "type": "request",
+                                "text": "김하늘에게 품목 취합을 요청했다.",
+                                "quote": "김하늘님 품목 취합 부탁드립니다.",
+                                "owner": "김하늘",
+                            },
+                            {
+                                "id": "1-2",
+                                "type": "fact",
+                                "text": "예산은 100만원이다.",
+                                "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                            },
+                            {
+                                "id": "1-3",
+                                "type": "fact",
+                                "text": "수량은 20박스이다.",
+                                "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                            },
+                        ],
+                    },
+                    {
+                        "n": 2,
+                        "line": "품목 취합 완료 회신",
+                        "role": "answer",
+                        "events": [
+                            {
+                                "id": "2-1",
+                                "type": "done",
+                                "target": "1-1",
+                                "text": "김하늘이 품목 취합을 완료해 회신했다.",
+                                "quote": "품목 취합 완료해 회신드립니다.",
+                            }
+                        ],
+                    },
+                ],
+                "changes": [
+                    {
+                        "op": "add_issue",
+                        "ref": "new_1",
+                        "title": "사무용품 취합",
+                        "status": "resolved",
+                        "judgment": "취합 회신이 완료되었다.",
+                        "mail": 2,
+                        "quote": "품목 취합 완료해 회신드립니다.",
+                        "items": [
+                            {
+                                "kind": "action",
+                                "text": "김하늘이 품목을 취합한다.",
+                                "mail": 1,
+                                "quote": "김하늘님 품목 취합 부탁드립니다.",
+                                "owner": "김하늘",
+                                "direction": "others",
+                                "src": ["1-1"],
+                            },
+                            {
+                                "kind": "fact",
+                                "text": "예산은 100만원이다.",
+                                "mail": 1,
+                                "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                                "src": ["1-2"],
+                            },
+                            {
+                                "kind": "fact",
+                                "text": "수량은 20박스이다.",
+                                "mail": 1,
+                                "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                                "src": ["1-3"],
+                            },
+                        ],
+                    }
+                ],
+                "summary": "사무용품 품목 취합이 완료되었다.",
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    def factory(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                return reply
+
+        return Model(messages=iter([]))
+
+    trace_file = tmp_path / "traces" / "trace5.jsonl"
+    settings = Settings(data_dir=data_dir, config_dir=config_dir)
+    gw = LlmGateway(MemoryCredentialStore(), factory, config=ConfigStore(config_dir))
+    code = issue_card_command(settings, thread_id=1, trace_path=trace_file, gateway_override=gw)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "자동 완료 1" in out
+    assert "방향 보정 1" in out
+    assert "무시 1(사실 상한 1)" in out
+
+    rows = [json.loads(raw) for raw in trace_file.read_text(encoding="utf-8").splitlines() if raw.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["auto_completed"] == 1
+    assert row["direction_overrides"] == 1
+    assert row["fact_cap_ignored"] == 1
+    assert row["simulation"]["auto_completed"] == 1
+    assert row["simulation"]["direction_overrides"] == 1
+    assert row["simulation"]["fact_cap_ignored"] == 1
+    assert row["events"]["fact_capped"] == 1

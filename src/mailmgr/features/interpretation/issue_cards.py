@@ -74,12 +74,16 @@ class StepResult:
     mail_corrections: int = 0
     ignored: int = 0
     duplicate_ignored: int = 0
+    fact_cap_ignored: int = 0
+    direction_overrides: int = 0
+    auto_completed: int = 0
     closed_open_items: int = 0
     first_closed_open_items: int = 0
     empty_first_card: bool = False
     first_empty_first_card: bool = False
     events_total: int = 0
     bad_event_quotes: int = 0
+    fact_capped_events: int = 0
     unreflected_events: int = 0
     first_unreflected_events: int = 0
 
@@ -92,6 +96,7 @@ def prepare_step(
     gateway: LlmGateway,
     *,
     reset: bool = False,
+    owner_names: Collection[str] = (),
 ) -> Step | None:
     """다음 묶음 한 번의 입력을 준비한다. 할 일이 없으면 None."""
     value = thread_input(conn, thread_id, state, owners)
@@ -167,6 +172,8 @@ def prepare_step(
         new=batch,
         use_tools=use_tools,
         data_budget=budget,
+        owners=tuple(owners),
+        owner_names=tuple(owner_names),
     )
     return Step(value, stored, plan.rebuild, batch, cut, step_input, card_hash)
 
@@ -228,6 +235,9 @@ def apply_step(
     applied = output.simulation.applied
     ignored = output.simulation.ignored
     dup_ignored = output.simulation.duplicate_ignored
+    fact_cap_ignored = output.simulation.fact_cap_ignored
+    dir_overrides = output.simulation.direction_overrides
+    auto_completed = output.simulation.auto_completed
     closed_open_cnt = sum(len(entry.items) for entry in output.closed_open_items)
     first_closed_open_cnt = sum(len(entry.items) for entry in output.first_closed_open_items)
     line_corr = sum(1 for c in output.simulation.corrections if c.kind == "line")
@@ -256,10 +266,14 @@ def apply_step(
             dropped=dropped,
             ignored=ignored,
             duplicate_ignored=dup_ignored,
+            fact_cap_ignored=fact_cap_ignored,
+            direction_overrides=dir_overrides,
+            auto_completed=auto_completed,
             line_corrections=line_corr,
             mail_corrections=mail_corr,
             events_total=output.events_total,
             bad_event_quotes=output.bad_event_quotes,
+            fact_capped_events=output.fact_capped_events,
             unreflected_events=len(output.unreflected_events),
             closed_open_items=closed_open_cnt,
             empty_first_card=int(output.empty_first_card),
@@ -278,12 +292,16 @@ def apply_step(
         mail_corrections=mail_corr,
         ignored=ignored,
         duplicate_ignored=dup_ignored,
+        fact_cap_ignored=fact_cap_ignored,
+        direction_overrides=dir_overrides,
+        auto_completed=auto_completed,
         closed_open_items=closed_open_cnt,
         first_closed_open_items=first_closed_open_cnt,
         empty_first_card=output.empty_first_card,
         first_empty_first_card=output.first_empty_first_card,
         events_total=output.events_total,
         bad_event_quotes=output.bad_event_quotes,
+        fact_capped_events=output.fact_capped_events,
         unreflected_events=len(output.unreflected_events),
         first_unreflected_events=len(output.first_unreflected_events),
     )
@@ -315,6 +333,9 @@ def _sim_trace(sim: Simulation, changes: tuple[Mapping[str, Any], ...]) -> dict[
         "applied": sim.applied,
         "ignored": sim.ignored,
         "duplicate_ignored": sim.duplicate_ignored,
+        "fact_cap_ignored": sim.fact_cap_ignored,
+        "direction_overrides": sim.direction_overrides,
+        "auto_completed": sim.auto_completed,
         "dropped": dropped_rows,
     }
 
@@ -379,12 +400,16 @@ def build_trace_record(
             "total": output.events_total,
             "by_type": dict(output.event_type_counts),
             "bad_quotes": output.bad_event_quotes,
+            "fact_capped": output.fact_capped_events,
             "unreflected": [
                 {"id": u.event.id, "type": u.event.type, "reason": u.reason}
                 for u in output.unreflected_events
             ],
             "unreflected_count": len(output.unreflected_events),
         },
+        "auto_completed": output.simulation.auto_completed if output.simulation is not None else 0,
+        "direction_overrides": output.simulation.direction_overrides if output.simulation is not None else 0,
+        "fact_cap_ignored": output.simulation.fact_cap_ignored if output.simulation is not None else 0,
         "closed_open_items": [
             {"issue": f"I{entry.issue_no}", "status": entry.status, "items": list(entry.items)}
             for entry in output.closed_open_items
@@ -418,6 +443,7 @@ def build_thread(
     state: MailState,
     owners: Collection[str],
     *,
+    owner_names: Collection[str] = (),
     reset: bool = False,
     max_batches: int | None = None,
     on_step: Callable[[StepResult], None] | None = None,
@@ -434,6 +460,7 @@ def build_thread(
                 owners,
                 gateway,
                 reset=reset and not results,
+                owner_names=owner_names,
             )
         if step is None:
             break

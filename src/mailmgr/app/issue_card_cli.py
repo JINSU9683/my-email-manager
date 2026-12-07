@@ -79,7 +79,9 @@ def issue_card_command(
                 )
 
             with closing(store.reader()) as rconn:
-                owners = owner_identity(rconn, store.config).addresses
+                identity = owner_identity(rconn, store.config)
+                owners = identity.addresses
+                owner_names = identity.names
                 initial_value = thread_input(rconn, thread_id, current_state, owners)
             if initial_value is None:
                 print(
@@ -119,11 +121,18 @@ def issue_card_command(
                     if total_corr
                     else " · 보정 0"
                 )
+                ignore_details: list[str] = []
+                if res.duplicate_ignored:
+                    ignore_details.append(f"중복 {res.duplicate_ignored}")
+                if res.fact_cap_ignored:
+                    ignore_details.append(f"사실 상한 {res.fact_cap_ignored}")
                 ignore_part = (
-                    f" · 무시 {res.ignored}(중복 {res.duplicate_ignored})"
-                    if res.duplicate_ignored
+                    f" · 무시 {res.ignored}({', '.join(ignore_details)})"
+                    if ignore_details
                     else f" · 무시 {res.ignored}"
                 )
+                auto_part = f" · 자동 완료 {res.auto_completed}" if res.auto_completed else ""
+                dir_part = f" · 방향 보정 {res.direction_overrides}" if res.direction_overrides else ""
                 events_part = (
                     f" · 사건 {res.events_total}(미반영 {res.unreflected_events})" if res.events_total else ""
                 )
@@ -138,7 +147,8 @@ def issue_card_command(
                 print(
                     f"묶음 {batch_no}: {res.total}통 중 {res.reflected}통 반영"
                     f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}"
-                    f"{ignore_part}{corr_part}{events_part}{bad_ev_part}{closed_part}{empty_part}{suffix}"
+                    f"{ignore_part}{auto_part}{dir_part}{corr_part}{events_part}{bad_ev_part}{closed_part}"
+                    f"{empty_part}{suffix}"
                 )
 
             results = build_thread(
@@ -147,6 +157,7 @@ def issue_card_command(
                 thread_id,
                 current_state,
                 owners,
+                owner_names=owner_names,
                 reset=reset,
                 max_batches=max_batches,
                 on_step=on_step,

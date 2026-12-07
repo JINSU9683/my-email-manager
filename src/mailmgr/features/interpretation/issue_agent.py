@@ -28,6 +28,8 @@ from mailmgr.features.interpretation.domain.issue_card import (
     Payload,
     Simulation,
     UnreflectedEvent,
+    auto_complete_done_events,
+    cap_fact_events,
     check_events,
     closed_issues_with_open_items,
     filter_valid_changes,
@@ -117,6 +119,8 @@ class StepInput:
     new: tuple[Member, ...]
     use_tools: bool
     data_budget: int
+    owners: tuple[str, ...] = ()
+    owner_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,7 @@ class StepOutput:
     events_total: int = 0
     event_type_counts: tuple[tuple[str, int], ...] = ()
     bad_event_quotes: int = 0
+    fact_capped_events: int = 0
     unreflected_events: tuple[UnreflectedEvent, ...] = ()
     first_unreflected_events: tuple[UnreflectedEvent, ...] = ()
 
@@ -306,7 +311,8 @@ def _retry_prompt(
         lines.append("사건 미반영 확인:")
         for u in unreflected_events:
             ev = u.event
-            lines.append(f'- [{ev.id}] ({ev.type}) {ev.text} | quote="{ev.quote}" ({u.reason})')
+            target_part = f" target={ev.target}" if ev.target else ""
+            lines.append(f'- [{ev.id}] ({ev.type}{target_part}) {ev.text} | quote="{ev.quote}" ({u.reason})')
         lines.append(
             "이 사건을 반영하는 변경을 src와 함께 내거나, 기존 카드에 이미 있으면 existing을 알려라"
             '(예: "existing": {"12-1": "I1-3"}). '
@@ -471,9 +477,18 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
         return StepOutput(None, None, (detached1,), lookups=0, returned=False)
 
     payload1 = parse_payload(detached1.result.text, new_ns)
-    sim1 = simulate(step.card, payload1.changes, members_map, allowed)
-    sim1_final = replace(sim1, card=replace(sim1.card, summary=payload1.summary))
-    valid_events, bad_events = filter_valid_events(payload1.events, members_map)
+    sim1 = simulate(
+        step.card,
+        payload1.changes,
+        members_map,
+        allowed,
+        owner_names=step.owner_names,
+        owner_addresses=step.owners,
+    )
+    raw_valid_events, bad_events = filter_valid_events(payload1.events, members_map)
+    valid_events, capped_fact_events = cap_fact_events(raw_valid_events, members_map)
+    sim1_auto = auto_complete_done_events(sim1, valid_events)
+    sim1_final = replace(sim1_auto, card=replace(sim1_auto.card, summary=payload1.summary))
     ev_counts = _event_type_counts(valid_events)
     unref1 = check_events(sim1_final.card, valid_events, sim1_final.applied_srcs)
     closed_open1 = closed_issues_with_open_items(sim1_final.card, sim1_final.closed_issues)
@@ -488,6 +503,7 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
             events_total=len(valid_events),
             event_type_counts=ev_counts,
             bad_event_quotes=len(bad_events),
+            fact_capped_events=len(capped_fact_events),
         )
 
     valid1 = filter_valid_changes(payload1.changes, sim1.errors)
@@ -524,6 +540,7 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
             events_total=len(valid_events),
             event_type_counts=ev_counts,
             bad_event_quotes=len(bad_events),
+            fact_capped_events=len(capped_fact_events),
             unreflected_events=unref1,
             first_unreflected_events=unref1,
         )
@@ -531,11 +548,20 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
     payload2 = parse_payload(detached2.result.text, ())
     rewritten2 = rename_duplicate_refs(payload2.changes, {tmp for tmp, _ in sim1_final.temp_refs})
     combined = (*valid1, *rewritten2)
-    sim2 = simulate(step.card, combined, members_map, allowed, dedup_from=len(valid1))
+    sim2 = simulate(
+        step.card,
+        combined,
+        members_map,
+        allowed,
+        dedup_from=len(valid1),
+        owner_names=step.owner_names,
+        owner_addresses=step.owners,
+    )
+    sim2_auto = auto_complete_done_events(sim2, valid_events)
     final_payload = Payload(
         payload2.summary, payload1.mails, combined, payload1.events, payload2.existing_updates
     )
-    final_sim = replace(sim2, card=replace(sim2.card, summary=payload2.summary))
+    final_sim = replace(sim2_auto, card=replace(sim2_auto.card, summary=payload2.summary))
     overrides = dict(payload2.existing_updates)
     unref2 = check_events(final_sim.card, valid_events, final_sim.applied_srcs, overrides)
     closed_open2 = closed_issues_with_open_items(final_sim.card, final_sim.closed_issues)
@@ -555,6 +581,7 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
         events_total=len(valid_events),
         event_type_counts=ev_counts,
         bad_event_quotes=len(bad_events),
+        fact_capped_events=len(capped_fact_events),
         unreflected_events=unref2,
         first_unreflected_events=unref1,
     )
@@ -569,6 +596,7 @@ class _AgentState(TypedDict):
     first_simulation: Simulation | None
     valid_events: tuple[MailEvent, ...]
     bad_event_quotes: int
+    fact_capped_events: int
     first_unreflected_events: tuple[UnreflectedEvent, ...]
     unreflected_events: tuple[UnreflectedEvent, ...]
     first_closed_open_items: tuple[ClosedOpenItems, ...]
@@ -744,9 +772,18 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         if payload is None:
             return {"next_action": "end"}
         if not state["returned"]:
-            sim1 = simulate(step.card, payload.changes, members_map, allowed)
-            sim1_final = replace(sim1, card=replace(sim1.card, summary=payload.summary))
-            valid_events, bad_events = filter_valid_events(payload.events, members_map)
+            sim1 = simulate(
+                step.card,
+                payload.changes,
+                members_map,
+                allowed,
+                owner_names=step.owner_names,
+                owner_addresses=step.owners,
+            )
+            raw_valid_events, bad_events = filter_valid_events(payload.events, members_map)
+            valid_events, capped_fact_events = cap_fact_events(raw_valid_events, members_map)
+            sim1_auto = auto_complete_done_events(sim1, valid_events)
+            sim1_final = replace(sim1_auto, card=replace(sim1_auto.card, summary=payload.summary))
             unref1 = check_events(sim1_final.card, valid_events, sim1_final.applied_srcs)
             closed_open1 = closed_issues_with_open_items(sim1_final.card, sim1_final.closed_issues)
             empty_first1 = _is_empty_first(step, sim1_final)
@@ -758,6 +795,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                 "first_simulation": sim1_final,
                 "valid_events": valid_events,
                 "bad_event_quotes": len(bad_events),
+                "fact_capped_events": len(capped_fact_events),
                 "first_unreflected_events": unref1,
                 "unreflected_events": unref1,
                 "first_closed_open_items": closed_open1,
@@ -775,11 +813,20 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         rewritten2 = rename_duplicate_refs(payload.changes, taken)
         valid1 = state["first_valid_changes"]
         combined = (*valid1, *rewritten2)
-        sim2 = simulate(step.card, combined, members_map, allowed, dedup_from=len(valid1))
+        sim2 = simulate(
+            step.card,
+            combined,
+            members_map,
+            allowed,
+            dedup_from=len(valid1),
+            owner_names=step.owner_names,
+            owner_addresses=step.owners,
+        )
+        sim2_auto = auto_complete_done_events(sim2, state["valid_events"])
         final_payload = Payload(
             payload.summary, first_payload.mails, combined, first_payload.events, payload.existing_updates
         )
-        final_sim = replace(sim2, card=replace(sim2.card, summary=payload.summary))
+        final_sim = replace(sim2_auto, card=replace(sim2_auto.card, summary=payload.summary))
         overrides = dict(payload.existing_updates)
         unref2 = check_events(final_sim.card, state["valid_events"], final_sim.applied_srcs, overrides)
         closed_open2 = closed_issues_with_open_items(final_sim.card, final_sim.closed_issues)
@@ -847,6 +894,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         "first_simulation": None,
         "valid_events": (),
         "bad_event_quotes": 0,
+        "fact_capped_events": 0,
         "first_unreflected_events": (),
         "unreflected_events": (),
         "first_closed_open_items": (),
@@ -877,6 +925,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         events_total=len(valid_events),
         event_type_counts=_event_type_counts(valid_events),
         bad_event_quotes=final["bad_event_quotes"],
+        fact_capped_events=final["fact_capped_events"],
         unreflected_events=final["unreflected_events"],
         first_unreflected_events=final["first_unreflected_events"] if final["returned"] else (),
     )

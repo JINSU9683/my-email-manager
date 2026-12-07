@@ -1179,3 +1179,160 @@ def test_nested_item_error_survives_parent_and_retry_deduplicates(tmp_path: Path
     assert len(out.simulation.card.issues) == 1
     assert len(out.simulation.card.issues[0].items) == 2
     assert out.simulation.card.issues[0].items[1].state == "done"
+
+
+def test_auto_complete_direction_override_and_fact_cap_in_once_and_agent(tmp_path: Path) -> None:
+    m1 = Member(
+        n=1,
+        mail_id=10,
+        when="2026-09-01(화) 09:00",
+        sender="박지훈(개발1팀) <jh.park@example.test>",
+        recipients=("김하늘 <sky@example.test>",),
+        mine=True,
+        parent_n=None,
+        restored=False,
+        body="김하늘님 사무용품 품목을 금요일까지 취합해 주세요. 예산은 100만원이고 수량은 20박스입니다.",
+        source="김하늘님 사무용품 품목을 금요일까지 취합해 주세요. 예산은 100만원이고 수량은 20박스입니다.",
+        files=(),
+        at="2026-09-01T09:00:00+09:00",
+    )
+    m2 = Member(
+        n=2,
+        mail_id=20,
+        when="2026-09-02(수) 09:00",
+        sender="김하늘 <sky@example.test>",
+        recipients=("박지훈(개발1팀) <jh.park@example.test>",),
+        mine=False,
+        parent_n=1,
+        restored=False,
+        body="요청하신 품목 견적을 취합해 회신드립니다.",
+        source="요청하신 품목 견적을 취합해 회신드립니다.",
+        files=(),
+        at="2026-09-02T09:00:00+09:00",
+    )
+    # 1번 메일은 짧아 fact 상한 1: fact 사건 2건 중 1건 제외, fact 항목 2건 중 1건 무시
+    # 2번 메일의 done 사건(target=1-1)은 모델이 set_item_status를 빼도 코드가 자동 완료 → 되돌림 없음!
+    # action의 direction("others")은 코드가 "waiting"으로 덮어씀
+    first_args = {
+        "mails": [
+            {
+                "n": 1,
+                "line": "품목 취합 요청과 예산 안내",
+                "role": "request",
+                "events": [
+                    {
+                        "id": "1-1",
+                        "type": "request",
+                        "text": "김하늘에게 사무용품 품목 취합을 요청했다.",
+                        "quote": "김하늘님 사무용품 품목을 금요일까지 취합해 주세요.",
+                        "owner": "김하늘",
+                    },
+                    {
+                        "id": "1-2",
+                        "type": "fact",
+                        "text": "예산은 100만원이다.",
+                        "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                    },
+                    {
+                        "id": "1-3",
+                        "type": "fact",
+                        "text": "수량은 20박스이다.",
+                        "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                    },
+                ],
+            },
+            {
+                "n": 2,
+                "line": "견적 취합 회신",
+                "role": "answer",
+                "events": [
+                    {
+                        "id": "2-1",
+                        "type": "done",
+                        "target": "1-1",
+                        "text": "김하늘이 품목 견적을 취합해 회신했다.",
+                        "quote": "요청하신 품목 견적을 취합해 회신드립니다.",
+                    }
+                ],
+            },
+        ],
+        "changes": [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사무용품 품목 취합",
+                "status": "resolved",
+                "judgment": "요청한 품목 견적이 회신되어 완료되었다.",
+                "mail": 2,
+                "quote": "요청하신 품목 견적을 취합해 회신드립니다.",
+                "items": [
+                    {
+                        "kind": "action",
+                        "text": "김하늘이 사무용품 품목을 금요일까지 취합한다.",
+                        "mail": 1,
+                        "quote": "김하늘님 사무용품 품목을 금요일까지 취합해 주세요.",
+                        "owner": "김하늘",
+                        "direction": "others",
+                        "src": ["1-1"],
+                    },
+                    {
+                        "kind": "fact",
+                        "text": "예산은 100만원이다.",
+                        "mail": 1,
+                        "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                        "src": ["1-2"],
+                    },
+                    {
+                        "kind": "fact",
+                        "text": "수량은 20박스이다.",
+                        "mail": 1,
+                        "quote": "예산은 100만원이고 수량은 20박스입니다.",
+                        "src": ["1-3"],
+                    },
+                ],
+            }
+        ],
+        "summary": "사무용품 품목 취합이 완료되었다.",
+    }
+
+    for use_tools in (False, True):
+        reply = (
+            AIMessage(content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}])
+            if use_tools
+            else AIMessage(json.dumps(first_args, ensure_ascii=False))
+        )
+        scripted = ScriptedChat([reply])
+        gw = _gateway(tmp_path, scripted)
+        step = StepInput(
+            thread_id=1,
+            title="사무용품 품목 취합",
+            people=("박지훈", "김하늘"),
+            card=IssueCard("", (), frozenset()),
+            lines=(),
+            visible=(m1, m2),
+            new=(m1, m2),
+            use_tools=use_tools,
+            data_budget=20_000,
+            owners=("jh.park@example.test",),
+            owner_names=("박지훈",),
+        )
+        out = run_agent(gw, step) if use_tools else run_once(gw, step)
+        assert out.returned is False
+        assert len(scripted.calls) == 1
+        assert "(사실 최대 1)" in str(scripted.calls[0][-1].content)
+        assert out.simulation is not None
+        assert out.simulation.errors == ()
+        assert out.simulation.auto_completed == 1
+        assert out.simulation.direction_overrides == 1
+        assert out.simulation.fact_cap_ignored == 1
+        assert out.simulation.ignored == 1
+        assert out.fact_capped_events == 1
+        assert out.unreflected_events == ()
+        assert out.closed_open_items == ()
+        items = out.simulation.card.issues[0].items
+        assert len(items) == 2
+        assert items[0].kind == "action"
+        assert items[0].direction == "waiting"
+        assert items[0].state == "done"
+        assert items[0].state_evidence == Evidence(2, "요청하신 품목 견적을 취합해 회신드립니다.")
+        assert items[1].kind == "fact"
