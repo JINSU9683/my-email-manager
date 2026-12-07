@@ -15,6 +15,7 @@ from mailmgr.features.qa.report import header_line, mail_header_fields
 _MAIL_FILE = re.compile(r"m-(\d+)(\.[ai][1-9]\d*)?\.md", re.ASCII)
 _MONTH = re.compile(r"\d{4}-\d{2}", re.ASCII)
 _HEADER_FIELDS = 4  # 제목·보낸 사람·받는 사람·날짜만 인용할 수 있다.
+_MAX_REPLIES = 10
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
@@ -43,7 +44,9 @@ class MailShellTree:
         self._mail = lru_cache(maxsize=8)(read.mail_text)
         self._docs: dict[str, Entry] = {}
         self._mails: dict[int, Entry] = {}
+        self._mail_dates: dict[int, str] = {}
         self._rows: dict[int, MailRow] = {}
+        self._parents: dict[int, dict[int, int | None]] = {}
         self._existing_assets: dict[int, list[str]] = defaultdict(list)
         self._assets: dict[int, tuple[Entry, ...]] = {}
         self._asset_refs: dict[str, tuple[int, FileRef]] = {}
@@ -54,6 +57,7 @@ class MailShellTree:
             return
         docs: dict[str, Entry] = {}
         mails: dict[int, Entry] = {}
+        mail_dates: dict[int, str] = {}
         groups: dict[str, list[OkfName]] = defaultdict(list)
         assets: dict[int, list[str]] = defaultdict(list)
         names = sorted(
@@ -78,6 +82,7 @@ class MailShellTree:
             docs[doc.path] = entry
             if doc.type == "mail" and mid is not None:
                 mails[mid] = entry
+                mail_dates[mid] = doc.date or ""
                 if doc.thread_path and safe_okf_path(doc.thread_path):
                     groups[doc.thread_path].append(doc)
         for path, members in groups.items():
@@ -95,7 +100,7 @@ class MailShellTree:
                 docs.setdefault(str(parent), Entry(str(parent), directory=True))
         for path in (".", "mails", "threads"):
             docs.setdefault(path, Entry(path, directory=True))
-        self._docs, self._mails, self._existing_assets = docs, mails, assets
+        self._docs, self._mails, self._mail_dates, self._existing_assets = docs, mails, mail_dates, assets
 
     def _files(self, mid: int, check: Callable[[], None]) -> tuple[Entry, ...]:
         if mid in self._assets:
@@ -241,6 +246,44 @@ class MailShellTree:
             lines.append(Line(line, entry.path, len(header) + index + 1, origin, mail_id=mid))
         return lines
 
+    def _thread_parents(self, thread_id: int) -> dict[int, int | None]:
+        if thread_id not in self._parents:
+            self._parents[thread_id] = self.port.thread_parents(thread_id)
+        return self._parents[thread_id]
+
+    def _reply_lines(self, row: MailRow) -> list[str]:
+        if row.thread_id is None:
+            return []
+        parents = self._thread_parents(row.thread_id)
+        if not parents:
+            return []
+        visible = self._mails
+
+        def visible_parent(mid: int) -> int | None:
+            parent = parents.get(mid)
+            seen = {mid}
+            while parent is not None and parent not in seen:
+                if parent in visible:
+                    return parent
+                seen.add(parent)
+                parent = parents.get(parent)
+            return None
+
+        lines: list[str] = []
+        parent = visible_parent(row.mail_id)
+        if parent is not None:
+            lines.append(f"앞 메일: {visible[parent].path}")
+        replies = sorted(
+            (mid for mid in parents if mid in visible and visible_parent(mid) == row.mail_id),
+            key=lambda mid: (self._mail_dates.get(mid, ""), mid),
+        )
+        if replies:
+            shown = ", ".join(visible[mid].path for mid in replies[:_MAX_REPLIES])
+            if len(replies) > _MAX_REPLIES:
+                shown += f" 외 {len(replies) - _MAX_REPLIES}통"
+            lines.append(f"답장: {shown}")
+        return lines
+
     def _header(self, mail: MailText) -> list[str]:
         row = mail.row
         thread = thread_path(row.thread_id)
@@ -257,6 +300,7 @@ class MailShellTree:
                     folder,
                 ]
             ).rstrip(),
+            *self._reply_lines(row),
             f"첨부: {files}",
             "",
         ]
