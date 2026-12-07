@@ -12,7 +12,7 @@ last_updated: 2026-12-07
 
 **Goal:** 회신 메일의 요약이 "무엇에 대한 회신인지"를 드러내도록, 메일 요약 입력에 회신 대상 한 통을 참고 자료로 넣는다.
 
-**Architecture:** 순수 규칙(잘라내기·주소 지우기·요약 방법 판정·모델 입력 예산)은 `features/interpretation/domain/rules.py`에, DB에서 회신 대상을 읽는 일은 `features/interpretation/service.py`의 `mail_input`에 둔다. 지문은 회신 대상 블록이 있을 때만 바뀌어 회신 메일만 다시 요약된다. 완전 삭제는 새 열 `context_mail_id`와 `mail.purged` 트리거로 같은 트랜잭션에서 처리한다.
+**Architecture:** 순수 규칙(잘라내기·요약 방법 판정·모델 입력 예산)은 `features/interpretation/domain/rules.py`에, DB에서 회신 대상을 읽는 일은 `features/interpretation/service.py`의 `mail_input`에 둔다. 지문은 회신 대상 블록이 있을 때만 바뀌어 회신 메일만 다시 요약된다. 완전 삭제는 새 열 `context_mail_id`와 `mail.purged` 트리거로 같은 트랜잭션에서 처리한다.
 
 **Tech Stack:** Python 3.12, SQLite(마이그레이션 `interpretation` 9판), LangChain 가짜 모델 시험, pytest.
 
@@ -22,7 +22,7 @@ last_updated: 2026-12-07
 
 - 회신 대상 = `thread_member.parent_mail_id`, 그 메일 행과 `mail_body`가 있으면 쓴다. 분류 상태는 보지 않는다.
 - 회신 대상에서 넣는 것: 보낸 사람 표시 이름(`mail.sender_name`, 주소 없음), 서명·이미지 표식을 뗀 새 본문 앞 1,500자(단어 경계, 넘으면 `…`), 첨부 파일 이름(본문 이미지·장식 이미지 제외). 넣지 않는 것: 회신 대상 안의 인용, 회신 대상의 첨부·이미지 해석, 회신 대상의 AI 요약.
-- 대체: 회신 대상이 없으면 이 메일의 첫 `body_block.kind='quote'` 조각. 인용 머리 원문은 메일 주소를 지운 앞 200자, 조각은 앞 1,500자.
+- 대체: 회신 대상이 없으면 이 메일의 첫 `body_block.kind='quote'` 조각. 보낸 사람은 `body_block.quoted_mail_id`가 가리키는 메일의 `sender_name`(연결이 없으면 None), 본문은 조각 앞 1,500자. 인용 머리 원문은 넣지 않는다.
 - 요약 길이 한도는 그대로 100자. `record_only` 규칙은 바뀌지 않는다.
 - 회신 대상 블록이 없으면 지문 입력(payload)에 키를 넣지 않는다(기존 지문 유지).
 - 기능 독립 계약: `features/interpretation`은 `features/ingestion`을 import하지 않는다. `domain`은 `sqlite3`를 import하지 않는다.
@@ -40,7 +40,7 @@ last_updated: 2026-12-07
 
 ---
 
-### Task 1: 순수 규칙 — 잘라내기, 주소 지우기, 요약 방법
+### Task 1: 순수 규칙 — 잘라내기, 요약 방법
 
 **Files:**
 - Modify: `src/mailmgr/features/interpretation/domain/rules.py`
@@ -48,10 +48,9 @@ last_updated: 2026-12-07
 
 **Interfaces:**
 - Produces:
-  - `REPLY_BODY_CHARS = 1500`, `REPLY_HEADER_CHARS = 200`
+  - `REPLY_BODY_CHARS = 1500`
   - `clip_words(text: str, limit: int) -> str` — `limit` 이하면 그대로, 넘으면 `limit-1`자 안의 마지막 단어 경계에서 자르고 `…`를 붙인다(`record_only` 규칙과 같은 방식. 그 코드도 이 함수를 쓰게 바꾼다).
-  - `strip_addresses(text: str) -> str` — `<a@b.c>`와 맨 주소를 지우고 공백을 정리한다.
-  - `@dataclass(frozen=True) class ReplyContext: source: str  # "parent" | "quote"; mail_id: int | None; sender: str | None; header: str | None; body: str; attachments: tuple[str, ...]` 와 `payload(self) -> dict[str, Any]`(지문·모델 입력에 쓰는 사전. `mail_id`는 넣지 않는다).
+  - `@dataclass(frozen=True) class ReplyContext: source: str  # "parent" | "quote"; mail_id: int | None; sender: str | None; body: str; attachments: tuple[str, ...]` 와 `payload(self) -> dict[str, Any]`(지문·모델 입력에 쓰는 사전. `mail_id`는 넣지 않는다).
   - `summary_rule(body: str, state: str, has_reply: bool = False) -> tuple[str, str]` — `state != "record_only"`이고 `has_reply`이면 길이와 상관없이 `("llm", "")`.
 
 - [ ] **Step 1: 실패 시험 작성**
@@ -67,20 +66,16 @@ def test_clip_words_cuts_at_word_boundary():
     out = clip_words("가나다 " * 600, 1500)
     assert len(out) <= 1500 and out.endswith("…") and not out[:-1].endswith(" ")
 
-def test_strip_addresses():
-    assert strip_addresses("From: 홍길동 <gil@example.com>\n보낸 날짜: 2026-01-02") == "From: 홍길동\n보낸 날짜: 2026-01-02"
-    assert "@" not in strip_addresses("작성자 a.b@x.co.kr 님")
-
 def test_reply_payload_excludes_mail_id():
-    ctx = ReplyContext("parent", 7, "김가상", None, "검토 요청", ("표.xlsx",))
-    assert ctx.payload() == {"source": "parent", "sender": "김가상", "header": None,
+    ctx = ReplyContext("parent", 7, "김가상", "검토 요청", ("표.xlsx",))
+    assert ctx.payload() == {"source": "parent", "sender": "김가상",
                              "body": "검토 요청", "attachments": ["표.xlsx"]}
 ```
 
 - [ ] **Step 2: 실패 확인** — `uv run pytest tests/features/interpretation/test_reply_context.py -v` → ImportError/FAIL.
 - [ ] **Step 3: 구현** — 위 Interfaces대로 `rules.py`에 더한다. 기존 `test_summary_rules`가 계속 통과해야 한다.
 - [ ] **Step 4: 통과 확인** — 같은 명령과 `uv run pytest tests/features/interpretation/test_interpretation.py -k summary_rules` → PASS.
-- [ ] **Step 5: 커밋** — `feat: 메일 요약 회신 대상 규칙(잘라내기·주소 지우기·짧은 회신 판정)`
+- [ ] **Step 5: 커밋** — `feat: 메일 요약 회신 대상 규칙(잘라내기·짧은 회신 판정)`
 
 ### Task 2: 회신 대상 읽기와 지문
 
@@ -90,7 +85,7 @@ def test_reply_payload_excludes_mail_id():
 - Test: `tests/features/interpretation/test_reply_context.py`
 
 **Interfaces:**
-- Consumes: Task 1의 `ReplyContext`, `clip_words`, `strip_addresses`, `REPLY_*`, `summary_rule`.
+- Consumes: Task 1의 `ReplyContext`, `clip_words`, `REPLY_BODY_CHARS`, `summary_rule`.
 - Produces:
   - `reply_context(conn: sqlite3.Connection, mid: int) -> ReplyContext | None` (service.py)
   - `MailInput.reply: ReplyContext | None = None`(마지막 필드), `MailInput.rule(self) -> tuple[str, str]` = `summary_rule(self.body, self.state, self.reply is not None)`
@@ -110,8 +105,10 @@ def test_parent_context_uses_sender_name_body_and_attachment_names(store): ...
 def test_parent_body_clipped_to_1500(store): ...  # 부모 본문 3,000자 → len(ctx.body) <= 1500, '…'로 끝남
 
 def test_quote_fallback_when_no_parent(store): ...
-    # parent_mail_id NULL, body_block(kind='quote', quote_header='From: 박가상 <p@example.com>')
-    assert ctx.source == "quote" and ctx.mail_id is None and "@" not in ctx.header
+    # parent_mail_id NULL, body_block(kind='quote', quoted_mail_id=5) → mail 5(sender_name '박가상', is_restored=1)
+    assert ctx.source == "quote" and ctx.mail_id is None and ctx.sender == "박가상"
+
+def test_quote_fallback_without_link_has_no_sender(store): ...  # quoted_mail_id NULL → ctx.sender is None
 
 def test_empty_parent_body_falls_back_to_quote(store): ...  # 부모 본문이 서명뿐 → source == "quote"
 
