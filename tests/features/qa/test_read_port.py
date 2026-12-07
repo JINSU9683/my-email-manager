@@ -1262,3 +1262,18 @@ def test_mail_ids_and_thread_ids_select_either(qa_store: Store) -> None:
     rows = port.list_mails(MailQuery(mail_ids=(1,), thread_ids=(2,)))
     assert sorted(r.mail_id for r in rows) == [1, 2, 3]
     assert port.count_mails(MailQuery(thread_ids=(3,))) == 1
+
+
+def test_thread_parents_returns_all_members_unfiltered(qa_store: Store) -> None:
+    conn = qa_store.writer
+    add_mail(conn, 1, thread=7, state="indexed")
+    add_mail(conn, 2, thread=7, state="indexed")
+    add_mail(conn, 3, thread=7, state="record_only")
+    conn.execute("UPDATE thread_member SET parent_mail_id=1 WHERE mail_id=2")
+    conn.execute("UPDATE thread_member SET parent_mail_id=2 WHERE mail_id=3")
+    port: QaReadPort = reader(qa_store)
+    assert port.thread_parents(7) == {1: None, 2: 1, 3: 2}
+    assert port.thread_parents(999) == {}
+    add_mail(conn, 4, thread=7, state="excluded")
+    conn.execute("UPDATE thread_member SET parent_mail_id=3 WHERE mail_id=4")
+    assert port.thread_parents(7) == {1: None, 2: 1, 3: 2, 4: 3}
