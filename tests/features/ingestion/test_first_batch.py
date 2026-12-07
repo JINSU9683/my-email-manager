@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 import pytest
 
+from mailmgr.core.config.start_date import load_cutoff, save_start_date
 from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.ingestion.adapters.pst import PstLockedError
@@ -115,6 +117,25 @@ def test_outlook_first_batch_takes_newest_in_range(store: Store) -> None:
     runner = JobRunner(store, {COM_CAPTURE: handler})
     assert runner.run(runner.submit(COM_CAPTURE, {"source_id": sid, "mode": "full"})) == JobState.DONE
     assert box.fetched == ["EID-newest", "EID-newer", "EID-new"]
+
+
+def test_first_batch_rechecks_saved_start_date_after_candidate_selection(store: Store) -> None:
+    box = FakeMailbox({"old": 1, "new": 20, "undated": None})
+    with store.batch() as conn:
+        register_outlook(conn, box, [INBOX])
+    handler = FirstBatchJob(
+        store.blobs, lambda: (box, lambda: None), cutoff=lambda: load_cutoff(store.config)
+    )
+    runner = JobRunner(store, {FIRST_BATCH: handler})
+    jid = runner.submit(FIRST_BATCH, {"size": 200})
+    assert runner.run(jid, max_batches=1) == JobState.RUNNING
+    assert box.fetched == []
+
+    save_start_date(store.config, date(2026, 3, 12))
+
+    assert runner.run(jid) == JobState.DONE
+    assert box.fetched == ["EID-new"]
+    assert store.writer.execute("SELECT COUNT(*) FROM raw_object").fetchone()[0] == 1
 
 
 def test_mixed_sources_pick_global_newest(tmp_path: Path, sample_pst: Path) -> None:

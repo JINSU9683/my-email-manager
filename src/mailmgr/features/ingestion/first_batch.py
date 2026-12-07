@@ -243,11 +243,13 @@ class FirstBatchJob:
         index = int(cursor["pi"])
         if index < len(picked):
             candidate = picked[index]
-            ctx.isolate(
-                "capture",
-                f"first:{candidate['s']}:{candidate['ref']['copy_key']}",
-                partial(self._one, ctx, cap, candidate),
-            )
+            # 후보를 고른 뒤 설정이 바뀌거나 작업을 재개할 수 있다.
+            if in_range(candidate["at"], self.cutoff()):
+                ctx.isolate(
+                    "capture",
+                    f"first:{candidate['s']}:{candidate['ref']['copy_key']}",
+                    partial(self._one, ctx, cap, candidate),
+                )
             index += 1
         cursor = {**cursor, "pi": index}
         return BatchResult(cursor, 1, index >= len(picked), remaining=len(picked) - index)

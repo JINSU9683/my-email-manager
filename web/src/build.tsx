@@ -445,17 +445,18 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
   const [tested, setTested] = useState(setup.ollama_tested)
   const [llmRevision, setLlmRevision] = useState(0)
   const [hasSources, setHasSources] = useState(false)
+  const [startDateReady, setStartDateReady] = useState(false)
   const [done, setDone] = useState(setup.current_step === 6)
   const [started, setStarted] = useState(setup.current_step >= 5)
   const [message, setMessage] = useState('')
   const loaded = useCallback(() => setDone(true), [])
   const began = useCallback(() => setStarted(true), [])
-  const nextAllowed = step === 1 || step === 2 && (!!ready || setup.model_locked) || step === 3 && tested || step === 4 && hasSources || step === 5 && done
+  const nextAllowed = step === 1 || step === 2 && (!!ready || setup.model_locked) || step === 3 && tested || step === 4 && hasSources && startDateReady || step === 5 && done
   const conditions: Record<number, Condition[]> = {
     1: [],
     2: [{ label: '임베딩 모델 준비("선택한 모델 준비 / 내려받기" 또는 로컬 폴더 사용)', done: !!ready || setup.model_locked, target: 'wizard-model' }],
     3: [{ label: `ollama "연결 시험"에서 ${REQUIRED_OLLAMA_MODELS.join(', ')} 성공(나머지는 선택 사항)`, done: tested, target: 'wizard-ollama' }],
-    4: [{ label: 'PST 또는 Outlook 폴더 하나 이상 등록(시작일은 선택 사항)', done: hasSources, target: 'wizard-pst' }],
+    4: [{ label: 'PST 또는 Outlook 폴더 하나 이상 등록', done: hasSources, target: 'wizard-pst' }, { label: '가져오기 시작일 설정 확인', done: startDateReady }],
     5: [{ label: '처음 가져오기 시작', done: started, target: 'build-progress' }, { label: '첫 배치 검색 준비', done, target: 'build-progress' }],
   }
   const finish = async () => {
@@ -465,7 +466,7 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
     {step === 1 && <><Environment /><OfficeSettings inWizard /></>}
     {step === 2 && (setup.model_locked ? <p className="hint">고정된 모델: {setup.embedding_model}</p> : <ModelPicker onReady={setReady} />)}
     {step === 3 && <><Connections onTested={setTested} onSaved={() => setLlmRevision(r => r + 1)} /><QaStageModels revision={llmRevision} title="질문 단계 모델" intro="질문 탭이 쓸 모델을 고릅니다(선택 사항). 사내·외부 연결을 등록하고 시험에 성공한 모델을 고르면 질문 단계 여덟 개가 모두 그 모델을 씁니다. 고르지 않으면 로컬 기본 모델을 씁니다." /><StageGroupModels revision={llmRevision} /></>}
-    {step === 4 && <><SourcesView showBuilds={false} onHasSources={setHasSources} /><StartDatePanel inWizard /></>}
+    {step === 4 && <><SourcesView showBuilds={false} onHasSources={setHasSources} /><StartDatePanel inWizard onReadyChange={setStartDateReady} /></>}
     {step === 5 && <BuildProgress initial onDone={loaded} onStarted={began} />}
     {step === 5 && started && !done && <details className="card"><summary>정기 실행 먼저 등록</summary><p className="hint">처음 가져오기가 끝나기 전에 등록해도 됩니다. 정기 실행은 진행 중인 가져오기와 겹치지 않게 차례를 기다립니다.</p><SchedulePanel manage /></details>}
     {step === 6 && <SchedulePanel manage onComplete={finish} />}
