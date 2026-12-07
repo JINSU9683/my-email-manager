@@ -23,7 +23,10 @@ from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.interpretation.adapters.images import scan_pages, to_png
 from mailmgr.features.interpretation.domain.rules import (
     QUOTED_IMAGE_RELATION,
+    REPLY_BODY_CHARS,
+    ReplyContext,
     VisionRefused,
+    clip_words,
     description_prompt,
     parse_mail_reply,
     parse_vision_reply,
@@ -576,6 +579,75 @@ class FilesJob(_OutsideCalls):
         )
 
 
+_IMG_MARKER = re.compile(r"!\[[^\]]*\]\(img:[a-f0-9]{64}\)")
+
+
+def _strip_signature(new_body_md: str, signature_md: str) -> str:
+    text = new_body_md.strip()
+    signature = signature_md.strip()
+    if signature and text.endswith(signature):
+        text = text[: -len(signature)].rstrip()
+    return text
+
+
+def _strip_images(text: str) -> str:
+    return _IMG_MARKER.sub("", text).strip()
+
+
+def _reply_attachments(conn: sqlite3.Connection, mid: int) -> tuple[str, ...]:
+    names: list[str] = []
+    for r in listed_attachments(conn, mid):
+        if r["blob_hash"]:
+            image = conn.execute(
+                "SELECT is_decorative FROM image WHERE blob_hash = ?", (r["blob_hash"],)
+            ).fetchone()
+            if image and image[0]:
+                continue
+        if r["filename"]:
+            names.append(str(r["filename"]))
+    return tuple(names)
+
+
+def reply_context(conn: sqlite3.Connection, mid: int) -> ReplyContext | None:
+    """회신 대상 메일 한 통(또는 첫 인용 조각)을 요약 참고 자료로 읽는다."""
+    link = conn.execute("SELECT parent_mail_id FROM thread_member WHERE mail_id = ?", (mid,)).fetchone()
+    if link and link["parent_mail_id"] is not None:
+        parent_id = int(link["parent_mail_id"])
+        parent = conn.execute("SELECT sender_name FROM mail WHERE id = ?", (parent_id,)).fetchone()
+        pbody = conn.execute(
+            "SELECT new_body_md, signature_md FROM mail_body WHERE mail_id = ?", (parent_id,)
+        ).fetchone()
+        if parent is not None and pbody is not None:
+            text = _strip_images(_strip_signature(pbody["new_body_md"], pbody["signature_md"]))
+            if text:
+                sender = (parent["sender_name"] or "").strip() or None
+                return ReplyContext(
+                    "parent",
+                    parent_id,
+                    sender,
+                    clip_words(text, REPLY_BODY_CHARS),
+                    _reply_attachments(conn, parent_id),
+                )
+    quote = conn.execute(
+        "SELECT text_md, quoted_mail_id FROM body_block WHERE mail_id = ? AND kind = 'quote'"
+        " ORDER BY seq LIMIT 1",
+        (mid,),
+    ).fetchone()
+    if quote is None:
+        return None
+    qtext = _strip_images(quote["text_md"].strip())
+    if not qtext:
+        return None
+    qsender: str | None = None
+    if quote["quoted_mail_id"] is not None:
+        qmail = conn.execute(
+            "SELECT sender_name FROM mail WHERE id = ?", (int(quote["quoted_mail_id"]),)
+        ).fetchone()
+        if qmail is not None:
+            qsender = (qmail["sender_name"] or "").strip() or None
+    return ReplyContext("quote", None, qsender, clip_words(qtext, REPLY_BODY_CHARS), ())
+
+
 @dataclass(frozen=True)
 class MailInput:
     mid: int
@@ -585,6 +657,10 @@ class MailInput:
     files: list[FileRef]
     readings: list[dict[str, Any]]
     input_hash: str
+    reply: ReplyContext | None = None
+
+    def rule(self) -> tuple[str, str]:
+        return summary_rule(self.body, self.state, self.reply is not None)
 
 
 def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | None:
@@ -592,13 +668,10 @@ def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | No
     body = conn.execute("SELECT * FROM mail_body WHERE mail_id = ?", (mid,)).fetchone()
     if mail is None or body is None:
         return None
-    text = body["new_body_md"].strip()
-    signature = body["signature_md"].strip()
-    if signature and text.endswith(signature):
-        text = text[: -len(signature)].rstrip()
+    text = _strip_signature(body["new_body_md"], body["signature_md"])
     # 원본 이미지 표시는 요약 본문 길이·짧은 메일의 body 결과에 포함하지 않는다.
     refs = mail_files(conn, mid, text)
-    text = re.sub(r"!\[[^\]]*\]\(img:[a-f0-9]{64}\)", "", text).strip()
+    text = _strip_images(text)
     readings: list[dict[str, Any]] = []
     for ref in refs:
         image = conn.execute("SELECT * FROM image WHERE blob_hash = ?", (ref.blob_hash,)).fetchone()
@@ -629,16 +702,19 @@ def mail_input(conn: sqlite3.Connection, mid: int, state: str) -> MailInput | No
         readings.append(
             {key: dict(got)[key] for key in dict(got) if key not in {"created_at", "ai_run_id", "attempts"}}
         )
+    reply = reply_context(conn, mid)
     subject = mail["subject"] or "(제목 없음)"
-    payload = {
+    payload: dict[str, Any] = {
         "state": state,
         "subject": subject,
         "body": text,
         "files": [asdict(ref) for ref in refs],
         "readings": readings,
     }
+    if reply is not None:
+        payload["reply"] = reply.payload()
     fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    return MailInput(mid, state, subject, text, refs, readings, fingerprint)
+    return MailInput(mid, state, subject, text, refs, readings, fingerprint, reply)
 
 
 class MailsJob(_OutsideCalls):
@@ -707,7 +783,7 @@ class MailsJob(_OutsideCalls):
                     writer.render(mid)
                     publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
                 continue
-            method, _ = summary_rule(value.body, value.state)
+            method, _ = value.rule()
             if self.gateway is None and (method == "llm" or value.files):
                 continue
             inputs.append(value)
@@ -761,7 +837,7 @@ class MailsJob(_OutsideCalls):
             ctx.record_failure(MAILS, f"mail:{value.mid}", "메일 요약 실패")
 
     def _interpret(self, conn: sqlite3.Connection, value: MailInput) -> None:
-        method, summary = summary_rule(value.body, value.state)
+        method, summary = value.rule()
         # 파일과 읽기 결과를 그대로 지문에 남기고, 모델에 보낼 목록만 줄인다.
         model_files = [
             (ref, reading)

@@ -25,7 +25,6 @@ from mailmgr.core.jobs import (
 )
 from mailmgr.core.llm import LlmGateway, load_stage
 from mailmgr.core.store import BlobStore
-from mailmgr.features.interpretation.domain.rules import summary_rule
 from mailmgr.features.interpretation.domain.thread_card import rule_card
 from mailmgr.features.interpretation.domain.window import (
     InterpretationSchedule,
@@ -499,7 +498,7 @@ class RecentJob:
         value = self._input(ctx.conn, mid)
         if value is None:
             return
-        method, _ = summary_rule(value.body, value.state)
+        method, _ = value.rule()
         if self.mails.gateway is None and (method == "llm" or value.files):
             return
         self.mails.process_item(ctx, value)
@@ -660,7 +659,7 @@ class RecentJob:
                             if value is None:
                                 next_work[index] = replace(next_work[index], blocked=True)
                                 continue
-                            method, _ = summary_rule(value.body, value.state)
+                            method, _ = value.rule()
                             if self.mails.gateway is None and (method == "llm" or value.files):
                                 next_work[index] = replace(next_work[index], blocked=True)
                                 continue

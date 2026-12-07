@@ -2,12 +2,56 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from mailmgr.app.assembly import MIGRATIONS
+from mailmgr.core.store import Store
 from mailmgr.features.interpretation.domain.rules import (
     REPLY_BODY_CHARS,
     ReplyContext,
     clip_words,
     summary_rule,
 )
+from mailmgr.features.interpretation.mailbox import mailbox_summary
+from mailmgr.features.interpretation.service import mail_input, reply_context
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[Store]:
+    st = Store(tmp_path)
+    st.migrate(MIGRATIONS)
+    try:
+        yield st
+    finally:
+        st.close()
+
+
+def _add_mail(
+    store: Store,
+    mid: int,
+    *,
+    subject: str = "안건",
+    sender_name: str | None = None,
+    body: str = "",
+    signature: str = "",
+    is_restored: int = 0,
+) -> None:
+    with store.batch() as c:
+        c.execute(
+            "INSERT INTO mail(id, subject, sender_name, is_restored, created_at)"
+            " VALUES (?, ?, ?, ?, '2026-01-01T00:00:00Z')",
+            (mid, subject, sender_name, is_restored),
+        )
+        c.execute(
+            "INSERT INTO mail_body(mail_id, body_source, new_body_md, signature_md, normalizer_version)"
+            " VALUES (?, 'plain', ?, ?, 2)",
+            (mid, body, signature),
+        )
 
 
 def test_short_reply_goes_to_model() -> None:
@@ -31,3 +75,157 @@ def test_reply_payload_excludes_mail_id() -> None:
         "body": "검토 요청",
         "attachments": ["표.xlsx"],
     }
+
+
+def test_parent_context_uses_sender_name_body_and_attachment_names(store: Store) -> None:
+    img_hash = "b" * 64
+    logo_hash = "c" * 64
+    inline_hash = "d" * 64
+    _add_mail(
+        store,
+        1,
+        subject="견적 검토 요청",
+        sender_name="김가상",
+        body=f"견적 검토 부탁드립니다.\n![표](img:{img_hash})\n\n서명줄",
+        signature="서명줄",
+    )
+    _add_mail(store, 2, subject="Re: 견적 검토 요청", sender_name="이가상", body="확인했습니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute(
+            "INSERT INTO thread_member(mail_id, thread_id, parent_mail_id, link_basis)"
+            " VALUES (1, 10, NULL, 'root')"
+        )
+        c.execute(
+            "INSERT INTO thread_member(mail_id, thread_id, parent_mail_id, link_basis)"
+            " VALUES (2, 10, 1, 'in_reply_to')"
+        )
+        c.execute(
+            "INSERT INTO attachment(mail_id, ordinal, filename, blob_hash, method, is_inline)"
+            " VALUES (1, 0, '견적.xlsx', 'e', 'file', 0)"
+        )
+        c.execute(
+            "INSERT INTO attachment(mail_id, ordinal, filename, blob_hash, method, is_inline)"
+            " VALUES (1, 1, '로고.png', ?, 'file', 0)",
+            (logo_hash,),
+        )
+        c.execute("INSERT INTO image(blob_hash, status, is_decorative) VALUES (?, 'ok', 1)", (logo_hash,))
+        c.execute(
+            "INSERT INTO attachment(mail_id, ordinal, filename, content_id, blob_hash, method, is_inline)"
+            " VALUES (1, 2, '본문그림.png', 'cid1', ?, 'file', 0)",
+            (inline_hash,),
+        )
+        c.execute(
+            "INSERT INTO body_image(mail_id, seq, blob_hash, origin) VALUES (1, 0, ?, 'cid')", (inline_hash,)
+        )
+    ctx = reply_context(store.writer, 2)
+    assert ctx is not None
+    assert ctx.source == "parent" and ctx.mail_id == 1 and ctx.sender == "김가상"
+    assert "서명줄" not in ctx.body and "img:" not in ctx.body
+    assert "견적 검토 부탁드립니다." in ctx.body
+    assert ctx.attachments == ("견적.xlsx",)
+
+
+def test_parent_body_clipped_to_1500(store: Store) -> None:
+    _add_mail(store, 1, sender_name="김가상", body="가나다라 " * 600)
+    _add_mail(store, 2, sender_name="이가상", body="확인했습니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+    ctx = reply_context(store.writer, 2)
+    assert ctx is not None
+    assert len(ctx.body) <= 1500 and ctx.body.endswith("…")
+
+
+def test_quote_fallback_when_no_parent(store: Store) -> None:
+    _add_mail(store, 5, sender_name="박가상", body="", is_restored=1)
+    _add_mail(store, 2, sender_name="이가상", body="승인합니다.")
+    with store.batch() as c:
+        c.execute(
+            "INSERT INTO body_block(mail_id, seq, kind, text_md, quoted_mail_id)"
+            " VALUES (2, 1, 'quote', '일정 조정 검토 부탁드립니다.', 5)"
+        )
+    ctx = reply_context(store.writer, 2)
+    assert ctx is not None
+    assert ctx.source == "quote" and ctx.mail_id is None and ctx.sender == "박가상"
+    assert ctx.body == "일정 조정 검토 부탁드립니다." and ctx.attachments == ()
+
+
+def test_quote_fallback_without_link_has_no_sender(store: Store) -> None:
+    _add_mail(store, 2, sender_name="이가상", body="승인합니다.")
+    with store.batch() as c:
+        c.execute(
+            "INSERT INTO body_block(mail_id, seq, kind, text_md, quoted_mail_id)"
+            " VALUES (2, 1, 'quote', '초안 검토 바랍니다.', NULL)"
+        )
+    ctx = reply_context(store.writer, 2)
+    assert ctx is not None
+    assert ctx.source == "quote" and ctx.mail_id is None and ctx.sender is None
+    assert ctx.body == "초안 검토 바랍니다."
+
+
+def test_empty_parent_body_falls_back_to_quote(store: Store) -> None:
+    _add_mail(store, 1, sender_name="김가상", body="서명만 있음", signature="서명만 있음")
+    _add_mail(store, 2, sender_name="이가상", body="확인했습니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+        c.execute(
+            "INSERT INTO body_block(mail_id, seq, kind, text_md, quoted_mail_id)"
+            " VALUES (2, 1, 'quote', '인용된 원문 내용', NULL)"
+        )
+    ctx = reply_context(store.writer, 2)
+    assert ctx is not None
+    assert ctx.source == "quote" and ctx.body == "인용된 원문 내용"
+
+
+def test_no_reply_keeps_old_fingerprint(store: Store) -> None:
+    _add_mail(store, 1, subject="공지", sender_name="김가상", body="단독 메일 본문")
+    value = mail_input(store.writer, 1, "indexed")
+    assert value is not None
+    old_payload = {
+        "state": "indexed",
+        "subject": "공지",
+        "body": "단독 메일 본문",
+        "files": [],
+        "readings": [],
+    }
+    expected = hashlib.sha256(
+        json.dumps(old_payload, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+    assert value.input_hash == expected and value.reply is None
+
+
+def test_new_parent_link_changes_fingerprint_and_mailbox_pending(store: Store) -> None:
+    _add_mail(store, 1, subject="요청", sender_name="김가상", body="자료 검토 요청드립니다.")
+    _add_mail(store, 2, subject="Re: 요청", sender_name="이가상", body="확인했습니다.")
+    before = mail_input(store.writer, 2, "indexed")
+    assert before is not None
+    with store.batch() as c:
+        c.execute(
+            "INSERT INTO mail_interpretation(mail_id, status, summary, summary_method, input_hash)"
+            " VALUES (2, 'done', '확인했습니다.', 'body', ?)",
+            (before.input_hash,),
+        )
+    assert mailbox_summary(store.writer, 2, "indexed", False) == ("확인했습니다.", False)
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+    after = mail_input(store.writer, 2, "indexed")
+    assert after is not None and after.input_hash != before.input_hash
+    assert mailbox_summary(store.writer, 2, "indexed", False)[1] is True
+
+
+def test_short_reply_rule_is_llm(store: Store) -> None:
+    _add_mail(store, 1, sender_name="김가상", body="안건 검토 바랍니다.")
+    _add_mail(store, 2, sender_name="이가상", body="확인했습니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+    value = mail_input(store.writer, 2, "indexed")
+    assert value is not None
+    assert value.rule() == ("llm", "")
