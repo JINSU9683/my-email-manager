@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from mailmgr.core.markdown.text import plain_text
 
 QUOTED_IMAGE_RELATION = "인용 부분에 다시 실린 이미지"
+REPLY_BODY_CHARS = 1500
 
 _REFUSAL = re.compile(r"이미지가?\s*(없|보이지|제공되지)|볼 수 없|cannot see|no image|unable to view", re.I)
 
@@ -47,17 +49,45 @@ def parse_vision_reply(reply: str) -> VisionReading:
     return VisionReading(body, " ".join(match.group(1).split()))
 
 
-def summary_rule(body: str, state: str) -> tuple[str, str]:
+def clip_words(text: str, limit: int) -> str:
+    """limit 이하면 그대로 두고, 넘으면 limit-1자 안의 마지막 단어 경계에서 잘라 …를 붙인다."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    prefix = text[: limit - 1]
+    boundary = re.search(r"\s+\S*$", prefix)
+    if boundary and boundary.start() > 0:
+        prefix = prefix[: boundary.start()]
+    return prefix.rstrip() + "…"
+
+
+@dataclass(frozen=True)
+class ReplyContext:
+    source: str  # "parent" | "quote"
+    mail_id: int | None
+    sender: str | None
+    body: str
+    attachments: tuple[str, ...] = ()
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "sender": self.sender,
+            "body": self.body,
+            "attachments": list(self.attachments),
+        }
+
+
+def summary_rule(body: str, state: str, has_reply: bool = False) -> tuple[str, str]:
     """서명이 제거된 본문으로 방법과 규칙 요약을 정한다. llm의 요약은 모델이 만든다."""
     body = plain_text(body)
     if state == "record_only":
-        if len(body) <= 100:
-            return "record_only", body
-        prefix = body[:99]
-        boundary = re.search(r"\s+\S*$", prefix)
-        if boundary and boundary.start() > 0:
-            prefix = prefix[: boundary.start()]
-        return "record_only", prefix.rstrip() + "…"
+        return "record_only", clip_words(body, 100)
+    if has_reply:
+        return "llm", ""
     if len(body) <= 100:
         return "body", body
     return "llm", ""
