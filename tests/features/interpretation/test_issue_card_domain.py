@@ -13,8 +13,11 @@ from mailmgr.features.interpretation.domain.issue_card import (
     IssueCard,
     IssueItem,
     MailEvent,
+    auto_complete_done_events,
+    cap_fact_events,
     check_events,
     closed_issues_with_open_items,
+    fact_cap,
     filter_valid_changes,
     filter_valid_events,
     missing_request_mails,
@@ -1252,3 +1255,344 @@ def test_check_events_type_matching_and_existing_validation() -> None:
     )
     unref2 = check_events(sim_ok.card, events[:5], sim_ok.applied_srcs)
     assert unref2 == ()
+
+
+def test_parse_payload_parses_done_target_and_result() -> None:
+    raw = {
+        "mails": [
+            {
+                "n": 1,
+                "line": "견적 회신 및 취소 안내",
+                "role": "answer",
+                "events": [
+                    {
+                        "id": "1-1",
+                        "type": "done",
+                        "target": "I1-3",
+                        "text": "견적을 회신했다.",
+                        "quote": "견적서를 첨부해 회신드립니다.",
+                    },
+                    {
+                        "id": "1-2",
+                        "type": "done",
+                        "target": "I1-4",
+                        "result": "cancelled",
+                        "text": "출장 예약을 취소했다.",
+                        "quote": "출장 일정은 취소되었습니다.",
+                    },
+                ],
+            }
+        ],
+        "changes": [],
+        "summary": "견적 회신과 일정 취소 안내다.",
+    }
+    payload = parse_payload(raw, [1])
+    assert len(payload.events) == 2
+    assert payload.events[0].target == "I1-3"
+    assert payload.events[0].result == "done"
+    assert payload.events[1].target == "I1-4"
+    assert payload.events[1].result == "cancelled"
+
+
+def test_auto_complete_done_events_resolves_request_id_and_existing_item() -> None:
+    m1 = _member(1, "품목 견적을 금요일까지 취합해 주세요.")
+    m2 = _member(2, "견적을 취합해 올립니다. 기존 주차 확인은 취소되었습니다.")
+    existing_open = IssueItem(
+        no=1,
+        kind="open_point",
+        text="주차 가능 여부를 확인한다.",
+        evidence=Evidence(1, "품목 견적을 금요일까지 취합해 주세요."),
+        state="open",
+    )
+    card = IssueCard("요약", (_issue_one(items=(existing_open,)),), frozenset())
+    changes = [
+        {
+            "op": "add_item",
+            "issue": "I1",
+            "kind": "action",
+            "text": "이도윤이 품목 견적을 취합한다.",
+            "mail": 1,
+            "quote": "품목 견적을 금요일까지 취합해 주세요.",
+            "owner": "이도윤",
+            "src": ["1-1"],
+        }
+    ]
+    sim = simulate(card, changes, {1: m1, 2: m2}, {1, 2})
+    events = (
+        MailEvent("1-1", 1, "request", "견적 취합 요청", "품목 견적을 금요일까지 취합해 주세요."),
+        MailEvent(
+            "2-1",
+            2,
+            "done",
+            "견적 취합 완료",
+            "견적을 취합해 올립니다.",
+            target="1-1",
+            result="done",
+        ),
+        MailEvent(
+            "2-2",
+            2,
+            "done",
+            "주차 확인 취소",
+            "기존 주차 확인은 취소되었습니다.",
+            target="I1-1",
+            result="cancelled",
+        ),
+    )
+    auto_sim = auto_complete_done_events(sim, events)
+    assert auto_sim.auto_completed == 2
+    assert auto_sim.applied == sim.applied + 2
+    items = {it.no: it for it in auto_sim.card.issues[0].items}
+    assert items[1].state == "cancelled"
+    assert items[1].state_evidence == Evidence(2, "기존 주차 확인은 취소되었습니다.")
+    assert items[2].state == "done"
+    assert items[2].state_evidence == Evidence(2, "견적을 취합해 올립니다.")
+    assert check_events(auto_sim.card, events, auto_sim.applied_srcs) == ()
+
+
+def test_auto_complete_skips_already_changed_and_respects_closed_issue_exception() -> None:
+    m1 = _member(1, "품목 취합 요청합니다.")
+    m2 = _member(2, "취합 완료해 공유합니다.")
+    # 1) 이번 목록에서 닫힌 이슈의 열린 항목은 자동 완료 허용 (조정 3차 예외 유지)
+    sim_closed_now = simulate(
+        IssueCard("요약", (), frozenset()),
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "품목 취합",
+                "status": "resolved",
+                "judgment": "취합 완료",
+                "mail": 2,
+                "quote": "취합 완료해 공유합니다.",
+                "items": [
+                    {
+                        "kind": "open_point",
+                        "text": "품목 취합을 마친다.",
+                        "mail": 1,
+                        "quote": "품목 취합 요청합니다.",
+                        "src": ["1-1"],
+                    }
+                ],
+            }
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    ev_done = MailEvent("2-1", 2, "done", "완료", "취합 완료해 공유합니다.", target="1-1", result="done")
+    auto_now = auto_complete_done_events(sim_closed_now, (ev_done,))
+    assert auto_now.auto_completed == 1
+    assert auto_now.card.issues[0].items[0].state == "resolved"
+    assert closed_issues_with_open_items(auto_now.card, auto_now.closed_issues) == ()
+
+    # 2) 이미 이전 묶음에서 닫힌 이슈의 항목은 자동 완료하지 않고 미반영 대조로 폴백
+    prev_closed = _issue_one(
+        status="resolved",
+        items=(
+            IssueItem(
+                no=1,
+                kind="action",
+                text="이전 항목",
+                evidence=Evidence(1, "품목 취합 요청합니다."),
+                state="open",
+            ),
+        ),
+    )
+    sim_prev = simulate(IssueCard("요약", (prev_closed,), frozenset()), [], {1: m1, 2: m2}, {1, 2})
+    ev_prev = MailEvent("2-1", 2, "done", "완료", "취합 완료해 공유합니다.", target="I1-1", result="done")
+    auto_prev = auto_complete_done_events(sim_prev, (ev_prev,))
+    assert auto_prev.auto_completed == 0
+    assert auto_prev.card.issues[0].items[0].state == "open"
+    assert [u.event.id for u in check_events(auto_prev.card, (ev_prev,), auto_prev.applied_srcs)] == ["2-1"]
+
+    # 3) 모델이 이미 done으로 바꾼 항목은 자동 완료로 중복 적용하지 않는다
+    sim_manual = simulate(
+        IssueCard("요약", (), frozenset()),
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "품목 취합",
+                "status": "open",
+                "judgment": "진행",
+                "mail": 1,
+                "quote": "품목 취합 요청합니다.",
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "품목 취합",
+                        "mail": 1,
+                        "quote": "품목 취합 요청합니다.",
+                        "src": ["1-1"],
+                    }
+                ],
+            },
+            {
+                "op": "set_item_status",
+                "item": "new_2",
+                "status": "done",
+                "mail": 2,
+                "quote": "취합 완료해 공유합니다.",
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    auto_manual = auto_complete_done_events(sim_manual, (ev_done,))
+    assert auto_manual.auto_completed == 0
+    assert check_events(auto_manual.card, (ev_done,), auto_manual.applied_srcs) == ()
+
+
+def test_direction_overridden_by_code_with_name_normalization() -> None:
+    m1 = Member(
+        n=1,
+        mail_id=10,
+        when="2026-09-01(화) 09:00",
+        sender="박지훈(개발1팀) <jh.park@example.test>",
+        recipients=("김하늘 <sky@example.test>", "이도윤 <dy@example.test>"),
+        mine=True,
+        parent_n=None,
+        restored=False,
+        body="김하늘님 견적 공유 부탁드립니다. 이도윤님은 일정 확인 부탁드립니다.",
+        source="김하늘님 견적 공유 부탁드립니다. 이도윤님은 일정 확인 부탁드립니다.",
+        files=(),
+        at="2026-09-01T09:00:00+09:00",
+    )
+    m2 = Member(
+        n=2,
+        mail_id=20,
+        when="2026-09-02(수) 09:00",
+        sender="김하늘 <sky@example.test>",
+        recipients=("박지훈(개발1팀) <jh.park@example.test>", "이도윤 <dy@example.test>"),
+        mine=False,
+        parent_n=1,
+        restored=False,
+        body="박지훈 책임님 승인 검토 부탁드립니다. 이도윤 과장님은 회신 부탁드립니다.",
+        source="박지훈 책임님 승인 검토 부탁드립니다. 이도윤 과장님은 회신 부탁드립니다.",
+        files=(),
+        at="2026-09-02T09:00:00+09:00",
+    )
+    changes = [
+        {
+            "op": "add_issue",
+            "title": "견적 검토",
+            "status": "open",
+            "judgment": "요청이 오갔다.",
+            "mail": 1,
+            "quote": "김하늘님 견적 공유 부탁드립니다.",
+            "items": [
+                {
+                    "kind": "action",
+                    "text": "박지훈이 승인 검토를 진행한다.",
+                    "mail": 2,
+                    "quote": "박지훈 책임님 승인 검토 부탁드립니다.",
+                    "owner": "박지훈 책임",
+                    "direction": "others",
+                },
+                {
+                    "kind": "action",
+                    "text": "김하늘이 견적을 공유한다.",
+                    "mail": 1,
+                    "quote": "김하늘님 견적 공유 부탁드립니다.",
+                    "owner": "김하늘",
+                    "direction": "others",
+                },
+                {
+                    "kind": "action",
+                    "text": "이도윤이 회신한다.",
+                    "mail": 2,
+                    "quote": "이도윤 과장님은 회신 부탁드립니다.",
+                    "owner": "이도윤 과장",
+                    "direction": "waiting",
+                },
+                {
+                    "kind": "action",
+                    "text": "담당 미정 업무를 확인한다.",
+                    "mail": 2,
+                    "quote": "이도윤 과장님은 회신 부탁드립니다.",
+                    "owner": "",
+                    "direction": "waiting",
+                },
+            ],
+        }
+    ]
+    sim = simulate(
+        IssueCard("요약", (), frozenset()),
+        changes,
+        {1: m1, 2: m2},
+        {1, 2},
+        owner_names=("박지훈",),
+        owner_addresses=("jh.park@example.test",),
+    )
+    assert sim.errors == ()
+    items = sim.card.issues[0].items
+    assert [it.direction for it in items] == ["mine", "waiting", "others", "waiting"]
+    assert sim.direction_overrides == 3
+
+
+def test_fact_cap_calculation_and_enforcement_in_events_and_simulate() -> None:
+    short_m = _member(1, "짧은 본문입니다.\n![표](img:abc123)\n공백   포함")
+    medium_m = _member(2, ("가" * 301) + "\n![그림](https://example.test/a.png)")
+    huge_m = _member(3, "나" * 2000)
+    assert fact_cap(short_m) == 1
+    assert fact_cap(medium_m) == 2
+    assert fact_cap(huge_m) == 5
+
+    # 사건 상한: 짧은 메일(cap=1)에서 fact 2건이면 1건만 대조 대상에 남기고 1건 제외
+    events = (
+        MailEvent("1-1", 1, "fact", "사실1", "짧은 본문입니다."),
+        MailEvent("1-2", 1, "fact", "사실2", "짧은 본문입니다."),
+        MailEvent("1-3", 1, "request", "요청1", "짧은 본문입니다."),
+    )
+    kept, capped = cap_fact_events(events, {1: short_m})
+    assert [ev.id for ev in kept] == ["1-1", "1-3"]
+    assert [ev.id for ev in capped] == ["1-2"]
+
+    # simulate: 짧은 메일(cap=1)에서 fact 2건 생성 시 두 번째는 오류가 아니라 fact_cap_ignored로 무시
+    sim = simulate(
+        IssueCard("요약", (), frozenset()),
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사실 확인",
+                "status": "open",
+                "judgment": "사실이 보고되었다.",
+                "mail": 1,
+                "quote": "짧은 본문입니다.",
+                "items": [
+                    {
+                        "kind": "fact",
+                        "text": "첫 번째 사실이다.",
+                        "mail": 1,
+                        "quote": "짧은 본문입니다.",
+                        "src": ["1-1"],
+                    },
+                    {
+                        "kind": "fact",
+                        "text": "두 번째 사실은 상한 초과다.",
+                        "mail": 1,
+                        "quote": "짧은 본문입니다.",
+                        "src": ["1-2"],
+                    },
+                ],
+            },
+            {
+                "op": "add_item",
+                "issue": "new_1",
+                "kind": "fact",
+                "text": "세 번째 사실도 상한 초과다.",
+                "mail": 1,
+                "quote": "짧은 본문입니다.",
+            },
+        ],
+        {1: short_m},
+        {1},
+    )
+    assert sim.errors == ()
+    assert len(sim.card.issues[0].items) == 1
+    assert sim.card.issues[0].items[0].text == "첫 번째 사실이다."
+    assert sim.fact_cap_ignored == 2
+    assert sim.ignored == 2
+    assert check_events(sim.card, kept[:1], sim.applied_srcs) == ()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -23,6 +24,8 @@ TITLE_CHARS = 80
 JUDGMENT_CHARS = 300
 ITEM_TEXT_CHARS = 200
 QUOTE_MAX = 200
+FACT_CAP_CHARS = 300
+FACT_CAP_MAX = 5
 
 ISSUE_STATUSES = ("open", "resolved", "deferred", "cancelled")
 ACTIVE_ISSUE_STATUSES = ("open", "deferred")
@@ -33,9 +36,152 @@ OPEN_POINT_STATES = ("open", "resolved", "cancelled")
 OPEN_POINT_END_STATES = ("resolved", "cancelled")
 DIRECTIONS = ("mine", "waiting", "others")
 EVENT_TYPES = ("request", "decision", "fact", "done")
+DONE_RESULTS = ("done", "cancelled")
 
 _ISSUE_REF = re.compile(r"^I([1-9]\d*)$")
 _ITEM_REF = re.compile(r"^I([1-9]\d*)-([1-9]\d*)$")
+_IMAGE_LINK = re.compile(r"!\[[^\]]*\]\([^\n]*?\)")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_BRACKETED_TAG = re.compile(r"\([^)]*\)|\[[^\]]*\]|（[^）]*）|<[^>]*>")
+_OWNER_SPLIT = re.compile(r"[,;/·&]+|\s+및\s+")
+_KR_HONORIFICS = ("님", "씨")
+_KR_TITLES = (
+    "책임연구원",
+    "선임연구원",
+    "수석연구원",
+    "전임연구원",
+    "부사장",
+    "담당자",
+    "연구원",
+    "본부장",
+    "센터장",
+    "그룹장",
+    "파트장",
+    "매니저",
+    "팀장",
+    "실장",
+    "책임",
+    "선임",
+    "수석",
+    "전임",
+    "주임",
+    "사원",
+    "대리",
+    "과장",
+    "차장",
+    "부장",
+    "상무",
+    "전무",
+    "이사",
+    "사장",
+    "대표",
+    "위원",
+    "박사",
+    "교수",
+    "선생",
+    "프로",
+    "담당",
+)
+_EN_TITLES = frozenset({"mr", "mrs", "ms", "dr", "prof", "manager", "lead", "director"})
+
+
+def fact_cap(member: Member) -> int:
+    """새 본문(서명·이미지 링크·공백 제외) 글자 수에 비례하는 메일별 fact 상한."""
+    cleaned = _IMAGE_LINK.sub("", member.body)
+    chars = len("".join(cleaned.split()))
+    if chars <= 0:
+        return 1
+    return min(FACT_CAP_MAX, max(1, math.ceil(chars / FACT_CAP_CHARS)))
+
+
+def _extract_emails(text: str) -> tuple[str, ...]:
+    return tuple(m.group(0).casefold() for m in _EMAIL_RE.finditer(text))
+
+
+def _normalize_person_name(raw: str) -> str:
+    """이름 대조용 정규화: 이메일·부서 괄호·직급·호칭·공백을 떼고 소문자화한다."""
+    s = _BRACKETED_TAG.sub(" ", raw)
+    s = _EMAIL_RE.sub(" ", s)
+    s = s.split("/", 1)[0]
+    tokens = [t for t in re.split(r"[\s.]+", s.strip()) if t]
+    while tokens and tokens[0].casefold() in _EN_TITLES:
+        tokens.pop(0)
+    while tokens and tokens[-1].casefold() in _EN_TITLES:
+        tokens.pop()
+    joined = "".join(tokens).casefold()
+    changed = True
+    while changed and len(joined) > 2:
+        changed = False
+        for suf in _KR_HONORIFICS:
+            if joined.endswith(suf) and len(joined) - len(suf) >= 2:
+                joined = joined[: -len(suf)]
+                changed = True
+                break
+        if changed:
+            continue
+        for title in _KR_TITLES:
+            if joined.endswith(title) and len(joined) - len(title) >= 2:
+                joined = joined[: -len(title)]
+                changed = True
+                break
+    return joined
+
+
+def _collect_owner_identity(
+    members: Mapping[int, Member],
+    owner_names: Collection[str],
+    owner_addresses: Collection[str],
+) -> tuple[set[str], set[str]]:
+    known_addrs = {a.strip().casefold() for a in owner_addresses if a and a.strip()}
+    known_names = {n for raw in owner_names if (n := _normalize_person_name(raw))}
+    for member in members.values():
+        if member.mine and member.sender:
+            known_addrs.update(_extract_emails(member.sender))
+            norm = _normalize_person_name(member.sender)
+            if norm:
+                known_names.add(norm)
+    for member in members.values():
+        for person in (member.sender, *member.recipients):
+            if not person:
+                continue
+            if any(addr in known_addrs for addr in _extract_emails(person)):
+                norm = _normalize_person_name(person)
+                if norm:
+                    known_names.add(norm)
+    return known_names, known_addrs
+
+
+def _owner_matches_user(owner: str, known_names: set[str], known_addrs: set[str]) -> bool:
+    if any(addr in known_addrs for addr in _extract_emails(owner)):
+        return True
+    if not known_names:
+        return False
+    whole = _normalize_person_name(owner)
+    if whole and whole in known_names:
+        return True
+    for part in _OWNER_SPLIT.split(owner):
+        norm = _normalize_person_name(part)
+        if norm and norm in known_names:
+            return True
+    return False
+
+
+def _resolve_direction(
+    owner: str,
+    model_direction: str,
+    ev_member: Member,
+    known_names: set[str],
+    known_addrs: set[str],
+) -> str:
+    if not owner:
+        return model_direction
+    if not known_names and not known_addrs and not ev_member.mine:
+        return model_direction
+    if _owner_matches_user(owner, known_names, known_addrs):
+        return "mine"
+    if ev_member.mine:
+        return "waiting"
+    return "others"
 
 
 @dataclass(frozen=True)
@@ -95,6 +241,8 @@ class MailEvent:
     owner: str = ""
     due: str = ""
     existing: str = ""
+    target: str = ""
+    result: str = ""
 
 
 @dataclass(frozen=True)
@@ -160,6 +308,9 @@ class Simulation:
     temp_refs: tuple[tuple[str, str], ...] = ()
     ignored: int = 0
     duplicate_ignored: int = 0
+    fact_cap_ignored: int = 0
+    direction_overrides: int = 0
+    auto_completed: int = 0
     closed_issues: tuple[int, ...] = ()
     applied_srcs: tuple[AppliedSrc, ...] = ()
 
@@ -191,7 +342,31 @@ def _parse_mail_events(raw_events: Any, mail_n: int, seen_ids: set[str]) -> list
         due = sanitize(raw_due, ITEM_TEXT_CHARS) if isinstance(raw_due, str) else ""
         raw_existing = row.get("existing")
         existing = raw_existing.strip() if isinstance(raw_existing, str) else ""
-        out.append(MailEvent(ev_id, mail_n, raw_type, text, quote, owner=owner, due=due, existing=existing))
+        raw_target = row.get("target")
+        target = raw_target.strip() if isinstance(raw_target, str) else ""
+        raw_result = row.get("result")
+        if raw_type == "done":
+            result = (
+                raw_result.strip()
+                if isinstance(raw_result, str) and raw_result.strip() in DONE_RESULTS
+                else "done"
+            )
+        else:
+            result = ""
+        out.append(
+            MailEvent(
+                ev_id,
+                mail_n,
+                raw_type,
+                text,
+                quote,
+                owner=owner,
+                due=due,
+                existing=existing,
+                target=target,
+                result=result,
+            )
+        )
     return out
 
 
@@ -443,7 +618,9 @@ def _parse_item_spec(
     *,
     change_idx: int,
     corrections: list[Correction],
-) -> tuple[IssueItem, tuple[int, int] | None]:
+    known_names: set[str],
+    known_addrs: set[str],
+) -> tuple[IssueItem, tuple[int, int] | None, bool]:
     kind = row.get("kind")
     if not isinstance(kind, str) or kind not in ITEM_KINDS:
         raise _OpError("허용되지 않은 항목 종류")
@@ -457,6 +634,7 @@ def _parse_item_spec(
 
     owner = due = direction = state = ""
     state_ev: Evidence | None = None
+    dir_overridden = False
     if kind == "action":
         raw_owner = "" if row.get("owner") is None else row.get("owner")
         raw_due = "" if row.get("due") is None else row.get("due")
@@ -467,7 +645,8 @@ def _parse_item_spec(
             raise _OpError("허용되지 않은 할 일 방향")
         owner = sanitize(raw_owner, ITEM_TEXT_CHARS)
         due = sanitize(raw_due, ITEM_TEXT_CHARS)
-        direction = raw_dir
+        direction = _resolve_direction(owner, raw_dir, members[ev.n], known_names, known_addrs)
+        dir_overridden = direction != raw_dir
         raw_state_val = row.get("status") if row.get("status") is not None else row.get("state")
         raw_state = "open" if raw_state_val is None or raw_state_val == "" else raw_state_val
         if not isinstance(raw_state, str) or raw_state not in ACTION_STATES:
@@ -505,7 +684,7 @@ def _parse_item_spec(
         state_evidence=state_ev,
         replaces=replaces,
     )
-    return item, replaces
+    return item, replaces, dir_overridden
 
 
 def _collect_refs(change: Mapping[str, Any]) -> list[str]:
@@ -627,6 +806,154 @@ def filter_valid_events(
     return tuple(valid), tuple(bad)
 
 
+def cap_fact_events(
+    events: Sequence[MailEvent], members: Mapping[int, Member]
+) -> tuple[tuple[MailEvent, ...], tuple[MailEvent, ...]]:
+    """메일별 fact 상한을 넘는 fact 사건을 대조 대상에서 제외한다."""
+    kept: list[MailEvent] = []
+    capped: list[MailEvent] = []
+    counts: dict[int, int] = {}
+    for ev in events:
+        if ev.type != "fact":
+            kept.append(ev)
+            continue
+        member = members.get(ev.mail_n)
+        limit = fact_cap(member) if member is not None else FACT_CAP_MAX
+        cur = counts.get(ev.mail_n, 0)
+        if cur >= limit:
+            capped.append(ev)
+            continue
+        counts[ev.mail_n] = cur + 1
+        kept.append(ev)
+    return tuple(kept), tuple(capped)
+
+
+def _resolve_done_targets(
+    target: str,
+    issues: Mapping[int, _WorkIssue],
+    temp_map: Mapping[str, str],
+    applied_srcs: Sequence[AppliedSrc],
+) -> list[tuple[int, int]]:
+    if not target:
+        return []
+    mapped = temp_map.get(target, target)
+    match = _ITEM_REF.match(mapped)
+    if match:
+        ino, item_no = int(match.group(1)), int(match.group(2))
+        if ino in issues and item_no in issues[ino].items:
+            return [(ino, item_no)]
+        return []
+    keys: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for src in applied_srcs:
+        if (
+            src.event_id == target
+            and src.op == "add_item"
+            and src.item_kind in ("action", "open_point")
+            and src.item_key is not None
+            and src.item_key not in seen
+        ):
+            ino, item_no = src.item_key
+            if ino in issues and item_no in issues[ino].items:
+                seen.add(src.item_key)
+                keys.append(src.item_key)
+    return keys
+
+
+def auto_complete_done_events(sim: Simulation, events: Sequence[MailEvent]) -> Simulation:
+    """target이 있는 done 사건이 열린 action·open_point를 가리키면 코드가 set_item_status를 적용한다."""
+    done_events = [ev for ev in events if ev.type == "done" and ev.target and ev.quote]
+    if not done_events:
+        return sim
+    issues: dict[int, _WorkIssue] = {
+        issue.no: _WorkIssue(
+            no=issue.no,
+            title=issue.title,
+            status=issue.status,
+            judgment=issue.judgment,
+            evidence=issue.evidence,
+            opened_n=issue.opened_n,
+            history=list(issue.history),
+            items={item.no: item for item in issue.items},
+        )
+        for issue in sim.card.issues
+    }
+    temp_map = dict(sim.temp_refs)
+    closed_this_list = set(sim.closed_issues)
+    applied_srcs = list(sim.applied_srcs)
+    existing_done_srcs = {(src.event_id, src.item_key) for src in applied_srcs if src.op == "set_item_status"}
+    auto_completed = 0
+
+    for ev in done_events:
+        target_keys = _resolve_done_targets(ev.target, issues, temp_map, applied_srcs)
+        if not target_keys:
+            continue
+        for ino, item_no in target_keys:
+            work = issues[ino]
+            item = work.items[item_no]
+            if item.kind not in ("action", "open_point"):
+                continue
+            desired = (
+                "cancelled" if ev.result == "cancelled" else ("done" if item.kind == "action" else "resolved")
+            )
+            if item.state == desired:
+                if (ev.id, (ino, item_no)) not in existing_done_srcs:
+                    applied_srcs.append(
+                        AppliedSrc(
+                            ev.id,
+                            "set_item_status",
+                            item_kind=item.kind,
+                            item_key=(ino, item_no),
+                            item_state=desired,
+                        )
+                    )
+                    existing_done_srcs.add((ev.id, (ino, item_no)))
+                continue
+            if item.state != "open":
+                continue
+            if work.status not in ACTIVE_ISSUE_STATUSES and ino not in closed_this_list:
+                continue
+            work.items[item_no] = replace(
+                item,
+                state=desired,
+                state_evidence=Evidence(ev.mail_n, ev.quote),
+            )
+            applied_srcs.append(
+                AppliedSrc(
+                    ev.id,
+                    "set_item_status",
+                    item_kind=item.kind,
+                    item_key=(ino, item_no),
+                    item_state=desired,
+                )
+            )
+            existing_done_srcs.add((ev.id, (ino, item_no)))
+            auto_completed += 1
+
+    if auto_completed == 0 and len(applied_srcs) == len(sim.applied_srcs):
+        return sim
+    result_issues = tuple(
+        Issue(
+            no=w.no,
+            title=w.title,
+            status=w.status,
+            judgment=w.judgment,
+            evidence=w.evidence,
+            opened_n=w.opened_n,
+            history=tuple(w.history),
+            items=tuple(w.items[k] for k in sorted(w.items)),
+        )
+        for w in (issues[k] for k in sorted(issues))
+    )
+    return replace(
+        sim,
+        card=IssueCard(sim.card.summary, result_issues, sim.card.links),
+        applied=sim.applied + auto_completed,
+        applied_srcs=tuple(applied_srcs),
+        auto_completed=sim.auto_completed + auto_completed,
+    )
+
+
 def _existing_ref_valid(card: IssueCard, ref: str) -> bool:
     issue_nos = {issue.no for issue in card.issues}
     match_issue = _ISSUE_REF.match(ref)
@@ -733,9 +1060,12 @@ def simulate(
     allowed: Collection[int],
     *,
     dedup_from: int | None = None,
+    owner_names: Collection[str] = (),
+    owner_addresses: Collection[str] = (),
 ) -> Simulation:
     """현재 카드 사본에 변경 목록을 순서대로 시험 적용한다."""
     allowed_set = set(allowed)
+    known_names, known_addrs = _collect_owner_identity(members, owner_names, owner_addresses)
     issues: dict[int, _WorkIssue] = {
         issue.no: _WorkIssue(
             no=issue.no,
@@ -749,6 +1079,35 @@ def simulate(
         )
         for issue in card.issues
     }
+    fact_counts: dict[int, int] = {}
+    for work_issue in issues.values():
+        for card_item in work_issue.items.values():
+            if card_item.kind == "fact" and card_item.state != "superseded":
+                fact_counts[card_item.evidence.n] = fact_counts.get(card_item.evidence.n, 0) + 1
+
+    def _fact_over_cap(
+        item: IssueItem,
+        rep: tuple[int, int] | None,
+        counts: Mapping[int, int],
+        local_items: Mapping[tuple[int, int], IssueItem],
+    ) -> bool:
+        if item.kind != "fact":
+            return False
+        member = members.get(item.evidence.n)
+        if member is None:
+            return False
+        limit = fact_cap(member)
+        cur = counts.get(item.evidence.n, 0)
+        if rep is not None:
+            rep_item = local_items.get(rep) or issues[rep[0]].items[rep[1]]
+            if (
+                rep_item.kind == "fact"
+                and rep_item.state != "superseded"
+                and rep_item.evidence.n == item.evidence.n
+            ):
+                cur = max(0, cur - 1)
+        return cur >= limit
+
     links: set[tuple[int, int]] = set(card.links)
     next_issue_no = max(issues, default=0) + 1
     temp_issues: dict[str, int] = {}
@@ -764,6 +1123,8 @@ def simulate(
     applied = 0
     ignored = 0
     duplicate_ignored = 0
+    fact_cap_ignored = 0
+    direction_overrides = 0
 
     for idx, change in enumerate(changes):
         if not isinstance(change, Mapping):
@@ -828,7 +1189,7 @@ def simulate(
                                 if iref is not None:
                                     used_local.add(iref)
                                 next_no = max(dup_issue.items, default=0) + 1
-                                item, rep = _parse_item_spec(
+                                item, rep, dir_overridden = _parse_item_spec(
                                     row,
                                     next_no,
                                     members,
@@ -839,6 +1200,8 @@ def simulate(
                                     {},
                                     change_idx=idx,
                                     corrections=item_corrs,
+                                    known_names=known_names,
+                                    known_addrs=known_addrs,
                                 )
                                 existing_item = _find_duplicate_item(dup_issue.items.values(), item)
                                 if existing_item is not None:
@@ -860,7 +1223,13 @@ def simulate(
                                     continue
                                 if dup_issue.status not in ACTIVE_ISSUE_STATUSES:
                                     raise _OpError("닫힌 이슈에는 항목을 추가할 수 없다(먼저 다시 열어야 함)")
+                                if _fact_over_cap(item, rep, fact_counts, {}):
+                                    ignored += 1
+                                    fact_cap_ignored += 1
+                                    continue
                                 dup_issue.items[item.no] = item
+                                if dir_overridden:
+                                    direction_overrides += 1
                                 for eid in _parse_src(row):
                                     applied_srcs.append(
                                         AppliedSrc(
@@ -876,9 +1245,14 @@ def simulate(
                                     temp_refs_list.append((iref, f"I{dup_issue.no}-{item.no}"))
                                 if rep is not None:
                                     rep_issue = issues[rep[0]]
-                                    rep_issue.items[rep[1]] = replace(
-                                        rep_issue.items[rep[1]], state="superseded"
-                                    )
+                                    old_rep = rep_issue.items[rep[1]]
+                                    if old_rep.kind == "fact" and old_rep.state != "superseded":
+                                        fact_counts[old_rep.evidence.n] = max(
+                                            0, fact_counts.get(old_rep.evidence.n, 0) - 1
+                                        )
+                                    rep_issue.items[rep[1]] = replace(old_rep, state="superseded")
+                                if item.kind == "fact":
+                                    fact_counts[item.evidence.n] = fact_counts.get(item.evidence.n, 0) + 1
                                 corrections.extend(item_corrs)
                             except _OpError as item_exc:
                                 err_mail = (
@@ -913,9 +1287,12 @@ def simulate(
                                         failed_refs.setdefault(raw_iref.strip(), root_c)
                     continue
 
-                parsed_items: list[tuple[IssueItem, str | None, tuple[int, int] | None, tuple[str, ...]]] = []
+                parsed_items: list[
+                    tuple[IssueItem, str | None, tuple[int, int] | None, tuple[str, ...], bool]
+                ] = []
                 local_temp_items = dict(temp_items)
                 local_items: dict[tuple[int, int], IssueItem] = {}
+                local_fact_counts = dict(fact_counts)
                 local_failed_refs: dict[str, tuple[int, int | None]] = {}
                 nested_errors: list[ChangeError] = []
                 ino = next_issue_no
@@ -932,7 +1309,7 @@ def simulate(
                             )
                             if iref is not None:
                                 used_local.add(iref)
-                            item, rep = _parse_item_spec(
+                            item, rep, dir_overridden = _parse_item_spec(
                                 row,
                                 next_item_no,
                                 members,
@@ -943,6 +1320,8 @@ def simulate(
                                 local_items,
                                 change_idx=idx,
                                 corrections=item_corrs,
+                                known_names=known_names,
+                                known_addrs=known_addrs,
                             )
                             item_srcs = _parse_src(row)
                             if in_retry:
@@ -963,8 +1342,22 @@ def simulate(
                                     if iref is not None:
                                         local_temp_items[iref] = (ino, dup_local.no)
                                     continue
-                            parsed_items.append((item, iref, rep, item_srcs))
+                            if _fact_over_cap(item, rep, local_fact_counts, local_items):
+                                ignored += 1
+                                fact_cap_ignored += 1
+                                continue
+                            parsed_items.append((item, iref, rep, item_srcs, dir_overridden))
                             local_items[(ino, item.no)] = item
+                            if rep is not None:
+                                rep_item = local_items.get(rep) or issues[rep[0]].items[rep[1]]
+                                if rep_item.kind == "fact" and rep_item.state != "superseded":
+                                    local_fact_counts[rep_item.evidence.n] = max(
+                                        0, local_fact_counts.get(rep_item.evidence.n, 0) - 1
+                                    )
+                            if item.kind == "fact":
+                                local_fact_counts[item.evidence.n] = (
+                                    local_fact_counts.get(item.evidence.n, 0) + 1
+                                )
                             if iref is not None:
                                 local_temp_items[iref] = (ino, item.no)
                             local_corrections.extend(item_corrs)
@@ -1023,8 +1416,10 @@ def simulate(
                     temp_refs_list.append((issue_ref, f"I{ino}"))
                 for eid in _parse_src(change):
                     applied_srcs.append(AppliedSrc(eid, "add_issue", item_state=raw_status))
-                for item, iref, rep, item_srcs in parsed_items:
+                for item, iref, rep, item_srcs, dir_overridden in parsed_items:
                     work.items[item.no] = item
+                    if dir_overridden:
+                        direction_overrides += 1
                     for eid in item_srcs:
                         applied_srcs.append(
                             AppliedSrc(
@@ -1041,6 +1436,7 @@ def simulate(
                     if rep is not None:
                         rep_issue = issues[rep[0]]
                         rep_issue.items[rep[1]] = replace(rep_issue.items[rep[1]], state="superseded")
+                fact_counts = local_fact_counts
                 for lref, lval in local_temp_items.items():
                     if lref not in temp_items:
                         temp_items[lref] = lval
@@ -1120,7 +1516,7 @@ def simulate(
                             iref_dup = _check_temp_ref(
                                 change.get("ref"), temp_issues, temp_items, failed_refs, used_local
                             )
-                            item_dup, _ = _parse_item_spec(
+                            item_dup, _, _ = _parse_item_spec(
                                 change,
                                 max(work.items, default=0) + 1,
                                 members,
@@ -1131,6 +1527,8 @@ def simulate(
                                 {},
                                 change_idx=idx,
                                 corrections=[],
+                                known_names=known_names,
+                                known_addrs=known_addrs,
                             )
                             existing_dup = _find_duplicate_item(work.items.values(), item_dup)
                         except _OpError:
@@ -1163,7 +1561,7 @@ def simulate(
                     raise _OpError("닫힌 이슈에는 항목을 추가할 수 없다(먼저 다시 열어야 함)")
                 iref = _check_temp_ref(change.get("ref"), temp_issues, temp_items, failed_refs, used_local)
                 item_no = max(work.items, default=0) + 1
-                item, rep = _parse_item_spec(
+                item, rep, dir_overridden = _parse_item_spec(
                     change,
                     item_no,
                     members,
@@ -1174,6 +1572,8 @@ def simulate(
                     {},
                     change_idx=idx,
                     corrections=local_corrections,
+                    known_names=known_names,
+                    known_addrs=known_addrs,
                 )
                 if in_retry:
                     existing_item = _find_duplicate_item(work.items.values(), item)
@@ -1194,7 +1594,13 @@ def simulate(
                             temp_items[iref] = (ino, existing_item.no)
                             temp_refs_list.append((iref, f"I{ino}-{existing_item.no}"))
                         continue
+                if _fact_over_cap(item, rep, fact_counts, {}):
+                    ignored += 1
+                    fact_cap_ignored += 1
+                    continue
                 work.items[item_no] = item
+                if dir_overridden:
+                    direction_overrides += 1
                 for eid in _parse_src(change):
                     applied_srcs.append(
                         AppliedSrc(
@@ -1210,7 +1616,12 @@ def simulate(
                     temp_refs_list.append((iref, f"I{ino}-{item_no}"))
                 if rep is not None:
                     rep_issue = issues[rep[0]]
-                    rep_issue.items[rep[1]] = replace(rep_issue.items[rep[1]], state="superseded")
+                    old_rep = rep_issue.items[rep[1]]
+                    if old_rep.kind == "fact" and old_rep.state != "superseded":
+                        fact_counts[old_rep.evidence.n] = max(0, fact_counts.get(old_rep.evidence.n, 0) - 1)
+                    rep_issue.items[rep[1]] = replace(old_rep, state="superseded")
+                if item.kind == "fact":
+                    fact_counts[item.evidence.n] = fact_counts.get(item.evidence.n, 0) + 1
                 corrections.extend(local_corrections)
                 applied += 1
 
@@ -1363,6 +1774,8 @@ def simulate(
         temp_refs=tuple(temp_refs_list),
         ignored=ignored,
         duplicate_ignored=duplicate_ignored,
+        fact_cap_ignored=fact_cap_ignored,
+        direction_overrides=direction_overrides,
         closed_issues=tuple(sorted(closed_in_this_list)),
         applied_srcs=tuple(applied_srcs),
     )
