@@ -56,3 +56,4 @@ class OkfName:
     date: str | None
     mail_id: int | None = None
     thread_path: str | None = None
+    summary: str | None = None

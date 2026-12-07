@@ -44,6 +44,7 @@ class Entry:
     directory: bool = False
     mail_id: int | None = None
     target: str | None = None
+    summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class Line:
     numbered: bool = False
     mail_id: int | None = None
     derived_mails: tuple[int, ...] = ()
+    summary: str = ""
 
 
 def source_mails(lines: Iterable[Line]) -> tuple[int, ...]:
@@ -448,22 +450,33 @@ def _find_expression(args: tuple[str, ...]) -> tuple[tuple[str, ...], Callable[[
     return roots, accepts
 
 
+def _listing_text(entry: Entry, *, with_title: bool) -> str:
+    path = entry.path + "/" if entry.directory and entry.path != "." else entry.path
+    title = "  " + " ".join(entry.title.split())[:300] if entry.title and with_title else ""
+    return path + title
+
+
+def _entry_summary(entry: Entry) -> str:
+    return " ".join(entry.summary.split())
+
+
 def _listing(command: Command, tree: Tree, check: Callable[[], None]) -> list[Line]:
     find = command.name == "find"
+    detailed = find or command.has("-l")
     paths, accepts = _find_expression(command.args) if find else (command.args, lambda _: True)
     roots = tuple(map(virtual_path, paths)) or (".",)
     entries = tree.entries(roots, recursive=find, check=check)
     result = []
     for entry in entries:
         if accepts(entry):
-            path = entry.path + "/" if entry.directory and entry.path != "." else entry.path
-            title = (
-                "  " + " ".join(entry.title.split())[:300]
-                if entry.title and (find or command.has("-l"))
-                else ""
-            )
             related = (entry.mail_id,) if entry.mail_id is not None else ()
-            result.append(Line(path + title, derived_mails=related))
+            result.append(
+                Line(
+                    _listing_text(entry, with_title=detailed),
+                    derived_mails=related,
+                    summary=_entry_summary(entry) if detailed else "",
+                )
+            )
     return result
 
 
@@ -521,7 +534,7 @@ def _filter(
         return [
             line
             if preserve_sorted_sources and line.source
-            else Line(line.text, derived_mails=source_mails((line,)))
+            else Line(line.text, derived_mails=source_mails((line,)), summary=line.summary)
             for line in ordered
         ]
     result: list[Line] = []
@@ -545,7 +558,13 @@ def _filter(
 
 
 def _grep_result(
-    lines: Sequence[Line], search: Search, options: GrepOptions, timeout: float, label: str
+    lines: Sequence[Line],
+    search: Search,
+    options: GrepOptions,
+    timeout: float,
+    label: str,
+    *,
+    entry: Entry | None = None,
 ) -> tuple[list[Line], int]:
     if search.maximum == 0 or not lines:
         return [], 0
@@ -554,7 +573,17 @@ def _grep_result(
     result = grep_text(text + "\n", options, timeout=timeout, clamp_output=False)
     hits = min(result.total, search.maximum) if search.maximum is not None else result.total
     if "l" in search.flags:
-        return [Line(label or "(표준 입력)", derived_mails=source_mails(lines))] if hits else [], hits
+        if not hits:
+            return [], 0
+        if entry is not None:
+            return [
+                Line(
+                    _listing_text(entry, with_title=True),
+                    derived_mails=source_mails(lines),
+                    summary=_entry_summary(entry),
+                )
+            ], hits
+        return [Line(label or "(표준 입력)", derived_mails=source_mails(lines))], hits
     if "c" in search.flags:
         return [Line(f"{label}: {hits}" if label else str(hits), derived_mails=source_mails(lines))], hits
     if "o" in search.flags:
@@ -632,7 +661,7 @@ def _grep(
                 if entry.mail_id is not None and not latest_path:
                     latest_path = entry.path
                 doc = tree.read(entry, describe=False)
-                result, count = _grep_result(doc, search, options, remaining(), entry.path)
+                result, count = _grep_result(doc, search, options, remaining(), entry.path, entry=entry)
                 out.extend(result)
                 hits += count
                 targets += 1

@@ -46,10 +46,10 @@ def test_search_then_read_same_text_and_surrounding_lines():
     "command, output, count",
     [
         (f"grep -c '검수' {PATH}", f"{PATH}: 1", 1),
-        (f"grep -l '검수' {PATH}", PATH, 1),
+        (f"grep -l '검수' {PATH}", f"{PATH}  납품 일정 1 요약(안내용): 안내용 요약", 1),
         (f"grep -o '검수' {PATH}", "검수", 1),
         ("ls mails/2026-11", PATH, 1),
-        ("find mails -name 'm-000001.md'", f"{PATH}  납품 일정 1", 1),
+        ("find mails -name 'm-000001.md'", f"{PATH}  납품 일정 1 요약(안내용): 안내용 요약", 1),
         (f"cat {PATH} | wc -l", "8", 1),
     ],
 )
@@ -160,5 +160,5 @@ def test_file_list_counts_returned_paths_and_keeps_the_displayed_mail():
     ledger = Ledger()
     executor(deps, ledger).execute(tool("sh", command="grep -l '합성 결과' mails"))
     assert ledger.get(1).count == 1
-    assert ledger.get(1).text == PATH
+    assert ledger.get(1).text == f"{PATH}  납품 일정 1 요약(안내용): 안내용 요약"
     assert ledger.mail_ids == {1}

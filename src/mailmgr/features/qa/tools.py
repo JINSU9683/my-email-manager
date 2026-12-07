@@ -49,6 +49,7 @@ from mailmgr.features.qa.report import localize_dates, mail_line
 from mailmgr.features.qa.semantic_search import semantic_search
 from mailmgr.features.qa.settings import EvidenceMode
 from mailmgr.features.qa.shell_run import DATA_BANNER, REPEATED_ZERO_HITS
+from mailmgr.features.qa.shell_run import SUMMARY_CUTS as SUMMARY_CUTS
 from mailmgr.features.qa.shell_run import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
 from mailmgr.features.qa.skills import SKILL_BANNER, Skill, model_skills, read_skill_spec, skill_result
 from mailmgr.features.qa.thread_view import (
@@ -66,8 +67,6 @@ batch_call_id: ContextVar[str | None] = ContextVar("qa_batch_call_id", default=N
 SHOW_ITEMS = 10
 # list_mails 한 번에 보이는 최대 통 수. 짧은 줄 20개가 요약 없이 결과 한도에 든다.
 LIST_LIMIT = 20
-# 목록이 넘치면 요약을 이 길이로 줄여 보고, 그래도 넘치면 뺀다.
-SUMMARY_CUTS = (300, 100, 0)
 _GROUP_TITLES = {"sender": "보낸 사람별", "sender_domain": "보낸 사람 도메인별", "date": "날짜별"}
 
 

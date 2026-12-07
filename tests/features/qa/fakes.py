@@ -11,7 +11,13 @@ from langchain_core.messages import AIMessage
 from mailmgr.core.llm.defaults import package_prompt
 from mailmgr.core.llm.gateway import LlmResult
 from mailmgr.core.llm.tools import ToolCall
-from mailmgr.features.qa.domain.okf import OkfName, mail_document, safe_okf_path, thread_path
+from mailmgr.features.qa.domain.okf import (
+    THREAD_DOCUMENT,
+    OkfName,
+    mail_document,
+    safe_okf_path,
+    thread_path,
+)
 from mailmgr.features.qa.ports import (
     AttachmentFile,
     AttachmentMatches,
@@ -287,13 +293,32 @@ class FakeRead:
                 m.row.date,
                 m.row.mail_id,
                 thread_path(m.row.thread_id),
+                summary=m.row.summary,
             )
             for m in self.mails.values()
         ]
         if include_virtual:
-            names.extend(
-                OkfName(path, "navigation", "", None) for path in self.docs if mail_document(path) is None
-            )
+            for path in self.docs:
+                if mail_document(path) is not None:
+                    continue
+                folder, _, name = path.rpartition("/")
+                if folder == "threads" and (match := THREAD_DOCUMENT.fullmatch(name)):
+                    tid = int(match[1])
+                    members = [m.row for m in self.mails.values() if m.row.thread_id == tid]
+                    card = self.cards.get(tid)
+                    first = members[0] if members else None
+                    names.append(
+                        OkfName(
+                            path,
+                            "thread",
+                            first.subject if first else "",
+                            first.date if first else None,
+                            first.mail_id if first else None,
+                            summary=card.summary if card else None,
+                        )
+                    )
+                else:
+                    names.append(OkfName(path, "navigation", "", None))
         return names
 
     def okf_mail_path(self, mail_id, blob_hash=None):
