@@ -77,6 +77,7 @@ class StepResult:
     fact_cap_ignored: int = 0
     direction_overrides: int = 0
     auto_completed: int = 0
+    close_reordered: int = 0
     closed_open_items: int = 0
     first_closed_open_items: int = 0
     empty_first_card: bool = False
@@ -238,6 +239,7 @@ def apply_step(
     fact_cap_ignored = output.simulation.fact_cap_ignored
     dir_overrides = output.simulation.direction_overrides
     auto_completed = output.simulation.auto_completed
+    close_reordered = output.simulation.close_reordered
     closed_open_cnt = sum(len(entry.items) for entry in output.closed_open_items)
     first_closed_open_cnt = sum(len(entry.items) for entry in output.first_closed_open_items)
     line_corr = sum(1 for c in output.simulation.corrections if c.kind == "line")
@@ -269,6 +271,7 @@ def apply_step(
             fact_cap_ignored=fact_cap_ignored,
             direction_overrides=dir_overrides,
             auto_completed=auto_completed,
+            close_reordered=close_reordered,
             line_corrections=line_corr,
             mail_corrections=mail_corr,
             events_total=output.events_total,
@@ -295,6 +298,7 @@ def apply_step(
         fact_cap_ignored=fact_cap_ignored,
         direction_overrides=dir_overrides,
         auto_completed=auto_completed,
+        close_reordered=close_reordered,
         closed_open_items=closed_open_cnt,
         first_closed_open_items=first_closed_open_cnt,
         empty_first_card=output.empty_first_card,
@@ -336,6 +340,7 @@ def _sim_trace(sim: Simulation, changes: tuple[Mapping[str, Any], ...]) -> dict[
         "fact_cap_ignored": sim.fact_cap_ignored,
         "direction_overrides": sim.direction_overrides,
         "auto_completed": sim.auto_completed,
+        "close_reordered": sim.close_reordered,
         "dropped": dropped_rows,
     }
 
@@ -410,6 +415,7 @@ def build_trace_record(
         "auto_completed": output.simulation.auto_completed if output.simulation is not None else 0,
         "direction_overrides": output.simulation.direction_overrides if output.simulation is not None else 0,
         "fact_cap_ignored": output.simulation.fact_cap_ignored if output.simulation is not None else 0,
+        "close_reordered": output.simulation.close_reordered if output.simulation is not None else 0,
         "closed_open_items": [
             {"issue": f"I{entry.issue_no}", "status": entry.status, "items": list(entry.items)}
             for entry in output.closed_open_items

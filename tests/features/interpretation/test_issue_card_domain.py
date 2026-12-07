@@ -23,6 +23,7 @@ from mailmgr.features.interpretation.domain.issue_card import (
     missing_request_mails,
     parse_payload,
     rename_duplicate_refs,
+    reorder_issue_closes,
     simulate,
     thread_state,
 )
@@ -794,7 +795,6 @@ def test_close_with_open_items_applies_and_reports_closed_open_items() -> None:
 def test_closed_in_same_list_allows_finishing_open_items_only() -> None:
     m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
     m2 = _member(2, "견적 제출을 완료했고 대관 건을 종결합니다.")
-    a1 = IssueItem(1, "action", "담당자가 견적을 제출한다.", Evidence(1, m1.source), state="open")
     pre_closed = Issue(
         no=2,
         title="이전 닫힌 안건",
@@ -805,28 +805,38 @@ def test_closed_in_same_list_allows_finishing_open_items_only() -> None:
         history=(History("resolved", "이미 닫힘", Evidence(1, m1.source), m1.at),),
         items=(IssueItem(1, "action", "옛 열린 할 일", Evidence(1, m1.source), state="open"),),
     )
-    card = IssueCard("요약", (_issue_one(status="open", items=(a1,)), pre_closed), frozenset())
+    card = IssueCard("요약", (pre_closed,), frozenset())
     sim = simulate(
         card,
         [
             {
-                "op": "set_issue_status",
-                "issue": "I1",
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "교육장 대관 선정",
                 "status": "resolved",
                 "judgment": "종결",
                 "mail": 2,
                 "quote": m2.source,
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "담당자가 견적을 제출한다.",
+                        "mail": 1,
+                        "quote": m1.source,
+                    }
+                ],
             },
             {
                 "op": "set_item_status",
-                "item": "I1-1",
+                "item": "new_2",
                 "status": "done",
                 "mail": 2,
                 "quote": m2.source,
             },
             {
                 "op": "add_item",
-                "issue": "I1",
+                "issue": "new_1",
                 "kind": "fact",
                 "text": "닫힌 이슈에 새 항목 추가는 여전히 금지",
                 "mail": 2,
@@ -844,8 +854,9 @@ def test_closed_in_same_list_allows_finishing_open_items_only() -> None:
         {1, 2},
     )
     assert sim.applied == 2
-    assert sim.card.issues[0].status == "resolved"
-    assert sim.card.issues[0].items[0].state == "done"
+    created = next(i for i in sim.card.issues if i.no == 3)
+    assert created.status == "resolved"
+    assert created.items[0].state == "done"
     assert closed_issues_with_open_items(sim.card, sim.closed_issues) == ()
     assert [e.index for e in sim.errors] == [2, 3]
     assert "닫힌 이슈에는 항목을 추가할 수 없다" in sim.errors[0].reason
@@ -1596,3 +1607,203 @@ def test_fact_cap_calculation_and_enforcement_in_events_and_simulate() -> None:
     assert sim.fact_cap_ignored == 2
     assert sim.ignored == 2
     assert check_events(sim.card, kept[:1], sim.applied_srcs) == ()
+
+
+def test_reorder_issue_closes_defers_close_and_keeps_other_issues_order() -> None:
+    m1 = _member(1, "교육장 대관 견적을 비교 검토합니다.")
+    m2 = _member(2, "견적을 확정하고 대관과 주차 일정을 마무리했습니다. A안과 B안을 순서대로 기록합니다.")
+    i1 = _issue_one(
+        items=(
+            IssueItem(
+                no=1,
+                kind="action",
+                text="담당자가 견적을 확정한다.",
+                evidence=Evidence(1, "교육장 대관 견적을 비교 검토합니다."),
+                state="open",
+            ),
+        )
+    )
+    i2 = Issue(
+        no=2,
+        title="주차 안내",
+        status="open",
+        judgment="안내 준비 중",
+        evidence=Evidence(1, "교육장 대관 견적을 비교 검토합니다."),
+        opened_n=1,
+        history=(History("open", "안내 준비 중", Evidence(1, "교육장 대관 견적을 비교 검토합니다."), m1.at),),
+        items=(),
+    )
+    card = IssueCard("요약", (i1, i2), frozenset())
+    changes = [
+        {
+            "op": "set_issue_status",
+            "issue": "I1",
+            "status": "resolved",
+            "judgment": "견적 확정 완료",
+            "mail": 2,
+            "quote": "견적을 확정하고 대관과 주차 일정을 마무리했습니다.",
+        },
+        {
+            "op": "add_item",
+            "issue": "I2",
+            "kind": "decision",
+            "text": "주차 A안을 먼저 기록한다.",
+            "mail": 2,
+            "quote": "A안과 B안을 순서대로 기록합니다.",
+        },
+        {
+            "op": "add_item",
+            "issue": "I1",
+            "kind": "decision",
+            "text": "교육장 견적을 확정했다.",
+            "mail": 2,
+            "quote": "견적을 확정하고 대관과 주차 일정을 마무리했습니다.",
+        },
+        {
+            "op": "set_item_status",
+            "item": "I1-1",
+            "status": "done",
+            "mail": 2,
+            "quote": "견적을 확정하고 대관과 주차 일정을 마무리했습니다.",
+        },
+        {
+            "op": "add_item",
+            "issue": "I2",
+            "kind": "decision",
+            "text": "주차 B안을 뒤에 기록한다.",
+            "mail": 2,
+            "quote": "A안과 B안을 순서대로 기록합니다.",
+        },
+    ]
+    sim = simulate(card, changes, {1: m1, 2: m2}, {1, 2})
+    assert sim.errors == ()
+    assert sim.applied == 5
+    assert sim.close_reordered == 1
+    out_i1, out_i2 = sim.card.issues
+    assert out_i1.status == "resolved"
+    assert [it.kind for it in out_i1.items] == ["action", "decision"]
+    assert out_i1.items[0].state == "done"
+    assert [it.text for it in out_i2.items] == [
+        "주차 A안을 먼저 기록한다.",
+        "주차 B안을 뒤에 기록한다.",
+    ]
+
+
+def test_reorder_issue_closes_handles_temp_ref_and_reopen_guard_and_error_indices() -> None:
+    m1 = _member(1, "품목 구매를 요청합니다. 이후 진행은 취소되었습니다.")
+    m2 = _member(2, "다시 검토하기로 하여 이슈를 열었습니다. 수정 견적을 추가합니다.")
+
+    # 1) temp ref(new_1) 이슈 닫기 뒤에 같은 이슈 add_item·set_item_status가 오면 모두 적용
+    sim_temp = simulate(
+        IssueCard("요약", (), frozenset()),
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "품목 구매",
+                "status": "open",
+                "judgment": "요청 접수",
+                "mail": 1,
+                "quote": "품목 구매를 요청합니다.",
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "new_1",
+                "status": "cancelled",
+                "judgment": "구매 취소",
+                "mail": 1,
+                "quote": "이후 진행은 취소되었습니다.",
+            },
+            {
+                "op": "add_item",
+                "issue": "new_1",
+                "ref": "new_2",
+                "kind": "action",
+                "text": "담당자가 품목 구매를 진행한다.",
+                "mail": 1,
+                "quote": "품목 구매를 요청합니다.",
+            },
+            {
+                "op": "set_item_status",
+                "item": "new_2",
+                "status": "cancelled",
+                "mail": 1,
+                "quote": "이후 진행은 취소되었습니다.",
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    assert sim_temp.errors == ()
+    assert sim_temp.close_reordered == 1
+    assert sim_temp.card.issues[0].status == "cancelled"
+    assert sim_temp.card.issues[0].items[0].state == "cancelled"
+
+    # 2) 닫기 뒤에 같은 이슈를 다시 open으로 바꾸는 변경이 있으면 옮기지 않는다
+    card_open = IssueCard("요약", (_issue_one(),), frozenset())
+    changes_reopen = [
+        {
+            "op": "set_issue_status",
+            "issue": "I1",
+            "status": "cancelled",
+            "judgment": "일단 취소",
+            "mail": 1,
+            "quote": "이후 진행은 취소되었습니다.",
+        },
+        {
+            "op": "set_issue_status",
+            "issue": "I1",
+            "status": "open",
+            "judgment": "재검토로 다시 열림",
+            "mail": 2,
+            "quote": "다시 검토하기로 하여 이슈를 열었습니다.",
+        },
+        {
+            "op": "add_item",
+            "issue": "I1",
+            "kind": "fact",
+            "text": "수정 견적을 추가했다.",
+            "mail": 2,
+            "quote": "수정 견적을 추가합니다.",
+        },
+    ]
+    ordered, moved = reorder_issue_closes(changes_reopen, existing_issue_nos={1})
+    assert moved == 0
+    assert [idx for idx, _ in ordered] == [0, 1, 2]
+    sim_reopen = simulate(card_open, changes_reopen, {1: m1, 2: m2}, {1, 2})
+    assert sim_reopen.errors == ()
+    assert sim_reopen.close_reordered == 0
+    assert sim_reopen.card.issues[0].status == "open"
+    assert len(sim_reopen.card.issues[0].items) == 1
+
+    # 3) 순서를 바꾼 뒤 오류가 나도 ChangeError.index는 모델의 원래 번호(0, 2)를 유지한다
+    changes_err = [
+        {
+            "op": "set_issue_status",
+            "issue": "I1",
+            "status": "resolved",
+            "judgment": "거짓 인용으로 닫기",
+            "mail": 1,
+            "quote": "원문에 전혀 없는 거짓 닫기 인용입니다.",
+        },
+        {
+            "op": "add_item",
+            "issue": "I1",
+            "kind": "fact",
+            "text": "정상 추가 항목이다.",
+            "mail": 2,
+            "quote": "수정 견적을 추가합니다.",
+        },
+        {
+            "op": "add_item",
+            "issue": "I1",
+            "kind": "fact",
+            "text": "틀린 인용 항목이다.",
+            "mail": 2,
+            "quote": "원문에 전혀 없는 거짓 항목 인용입니다.",
+        },
+    ]
+    sim_err = simulate(card_open, changes_err, {1: m1, 2: m2}, {1, 2})
+    assert sim_err.close_reordered == 1
+    assert sim_err.applied == 1
+    assert [err.index for err in sim_err.errors] == [0, 2]

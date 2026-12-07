@@ -133,6 +133,7 @@ def issue_card_command(
                 )
                 auto_part = f" · 자동 완료 {res.auto_completed}" if res.auto_completed else ""
                 dir_part = f" · 방향 보정 {res.direction_overrides}" if res.direction_overrides else ""
+                close_order_part = f" · 닫기 순서 보정 {res.close_reordered}" if res.close_reordered else ""
                 events_part = (
                     f" · 사건 {res.events_total}(미반영 {res.unreflected_events})" if res.events_total else ""
                 )
@@ -147,8 +148,8 @@ def issue_card_command(
                 print(
                     f"묶음 {batch_no}: {res.total}통 중 {res.reflected}통 반영"
                     f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}"
-                    f"{ignore_part}{auto_part}{dir_part}{corr_part}{events_part}{bad_ev_part}{closed_part}"
-                    f"{empty_part}{suffix}"
+                    f"{ignore_part}{auto_part}{dir_part}{close_order_part}{corr_part}{events_part}"
+                    f"{bad_ev_part}{closed_part}{empty_part}{suffix}"
                 )
 
             results = build_thread(

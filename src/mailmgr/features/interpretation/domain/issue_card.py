@@ -29,6 +29,7 @@ FACT_CAP_MAX = 5
 
 ISSUE_STATUSES = ("open", "resolved", "deferred", "cancelled")
 ACTIVE_ISSUE_STATUSES = ("open", "deferred")
+CLOSING_ISSUE_STATUSES = ("resolved", "cancelled", "deferred")
 ITEM_KINDS = ("decision", "action", "open_point", "fact")
 ACTION_STATES = ("open", "done", "cancelled", "unknown")
 ACTION_END_STATES = ("done", "cancelled", "unknown")
@@ -311,6 +312,7 @@ class Simulation:
     fact_cap_ignored: int = 0
     direction_overrides: int = 0
     auto_completed: int = 0
+    close_reordered: int = 0
     closed_issues: tuple[int, ...] = ()
     applied_srcs: tuple[AppliedSrc, ...] = ()
 
@@ -1053,6 +1055,151 @@ def missing_request_mails(card: IssueCard, mails: Sequence[Line]) -> tuple[int, 
     return tuple(sorted({line.n for line in mails if line.role == "request" and line.n not in covered}))
 
 
+def _canon_issue_ref(raw: Any, issue_ref_canon: Mapping[str, str]) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    ref = raw.strip()
+    if ref in issue_ref_canon:
+        return issue_ref_canon[ref]
+    if _ISSUE_REF.match(ref):
+        return ref
+    return f"@{ref}"
+
+
+def _change_target_issues(
+    change: Mapping[str, Any],
+    issue_ref_canon: Mapping[str, str],
+    item_ref_issue: Mapping[str, str],
+) -> set[str]:
+    op = change.get("op")
+    targets: set[str] = set()
+    if op == "add_issue":
+        raw_ref = change.get("ref")
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            canon = _canon_issue_ref(raw_ref, issue_ref_canon)
+            if canon is not None:
+                targets.add(canon)
+        raw_links = change.get("links")
+        if isinstance(raw_links, list):
+            for lref in raw_links:
+                canon = _canon_issue_ref(lref, issue_ref_canon)
+                if canon is not None:
+                    targets.add(canon)
+    elif op in ("set_issue_status", "set_judgment", "add_item"):
+        canon = _canon_issue_ref(change.get("issue"), issue_ref_canon)
+        if canon is not None:
+            targets.add(canon)
+    elif op == "set_item_status":
+        raw_item = change.get("item")
+        if isinstance(raw_item, str) and raw_item.strip():
+            iref = raw_item.strip()
+            if iref in item_ref_issue:
+                targets.add(item_ref_issue[iref])
+            else:
+                match = _ITEM_REF.match(iref)
+                if match:
+                    targets.add(f"I{match.group(1)}")
+    elif op == "link_issues":
+        for key in ("a", "b"):
+            canon = _canon_issue_ref(change.get(key), issue_ref_canon)
+            if canon is not None:
+                targets.add(canon)
+    return targets
+
+
+def reorder_issue_closes(
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    existing_issue_nos: Collection[int] = (),
+    dedup_from: int | None = None,
+) -> tuple[list[tuple[int, Mapping[str, Any]]], int]:
+    """닫기 set_issue_status(resolved·cancelled·deferred)를 같은 이슈의 뒤 변경들 이후로 안정 이동한다.
+
+    같은 이슈를 다시 open으로 바꾸는 변경이 그 뒤에 있으면 옮기지 않는다.
+    각 원소는 (모델의 원래 인덱스, 변경) 쌍으로 돌려줘 오류 위치를 유지한다.
+    """
+    indexed: list[tuple[int, Mapping[str, Any]]] = list(enumerate(changes))
+    if len(indexed) < 2:
+        return indexed, 0
+
+    pred_issue_no = max(existing_issue_nos, default=0) + 1
+    issue_ref_canon: dict[str, str] = {}
+    item_ref_issue: dict[str, str] = {}
+    for orig_idx, ch in indexed:
+        if not isinstance(ch, Mapping):
+            continue
+        op = ch.get("op")
+        if op == "add_issue":
+            in_retry = dedup_from is not None and orig_idx >= dedup_from
+            raw_ref = ch.get("ref")
+            iref = raw_ref.strip() if isinstance(raw_ref, str) and raw_ref.strip() else None
+            if not in_retry:
+                canon = f"I{pred_issue_no}"
+                pred_issue_no += 1
+                if iref:
+                    issue_ref_canon[iref] = canon
+            else:
+                canon = f"@{iref}" if iref else f"@idx{orig_idx}"
+                if iref:
+                    issue_ref_canon.setdefault(iref, canon)
+            raw_items = ch.get("items")
+            if isinstance(raw_items, list):
+                for item in raw_items:
+                    if isinstance(item, Mapping):
+                        raw_it_ref = item.get("ref")
+                        if isinstance(raw_it_ref, str) and raw_it_ref.strip():
+                            item_ref_issue[raw_it_ref.strip()] = canon
+        elif op == "add_item":
+            canon_issue = _canon_issue_ref(ch.get("issue"), issue_ref_canon)
+            raw_it_ref = ch.get("ref")
+            if canon_issue and isinstance(raw_it_ref, str) and raw_it_ref.strip():
+                item_ref_issue[raw_it_ref.strip()] = canon_issue
+
+    targets_by_pos: list[set[str]] = [
+        _change_target_issues(ch, issue_ref_canon, item_ref_issue) if isinstance(ch, Mapping) else set()
+        for _, ch in indexed
+    ]
+    closing_issue_by_pos: list[str | None] = []
+    reopen_issue_by_pos: list[str | None] = []
+    for _, ch in indexed:
+        if isinstance(ch, Mapping) and ch.get("op") == "set_issue_status":
+            status = ch.get("status")
+            status_canon = _canon_issue_ref(ch.get("issue"), issue_ref_canon)
+            closing_issue_by_pos.append(status_canon if status in CLOSING_ISSUE_STATUSES else None)
+            reopen_issue_by_pos.append(status_canon if status == "open" else None)
+        else:
+            closing_issue_by_pos.append(None)
+            reopen_issue_by_pos.append(None)
+
+    moved_positions: set[int] = set()
+    after_map: dict[int, list[tuple[int, Mapping[str, Any]]]] = {}
+    for pos, pair in enumerate(indexed):
+        target_issue = closing_issue_by_pos[pos]
+        if target_issue is None:
+            continue
+        if any(reopen_issue_by_pos[k] == target_issue for k in range(pos + 1, len(indexed))):
+            continue
+        last_other: int | None = None
+        for k in range(pos + 1, len(indexed)):
+            if target_issue in targets_by_pos[k] and closing_issue_by_pos[k] != target_issue:
+                last_other = k
+        if last_other is not None:
+            moved_positions.add(pos)
+            after_map.setdefault(last_other, []).append(pair)
+
+    if not moved_positions:
+        return indexed, 0
+
+    ordered: list[tuple[int, Mapping[str, Any]]] = []
+    for pos, pair in enumerate(indexed):
+        if pos in moved_positions:
+            continue
+        ordered.append(pair)
+        if pos in after_map:
+            ordered.extend(after_map[pos])
+    return ordered, len(moved_positions)
+
+
 def simulate(
     card: IssueCard,
     changes: Sequence[Mapping[str, Any]],
@@ -1126,7 +1273,10 @@ def simulate(
     fact_cap_ignored = 0
     direction_overrides = 0
 
-    for idx, change in enumerate(changes):
+    ordered_changes, close_reordered = reorder_issue_closes(
+        changes, existing_issue_nos=issues.keys(), dedup_from=dedup_from
+    )
+    for idx, change in ordered_changes:
         if not isinstance(change, Mapping):
             errors.append(ChangeError(idx, "변경 항목은 객체여야 한다"))
             continue
@@ -1753,6 +1903,9 @@ def simulate(
                     if m and int(m.group(1)) in issues:
                         failed_reopen.setdefault(int(m.group(1)), root_cause)
 
+    if close_reordered:
+        errors.sort(key=lambda err: (err.index, -1 if err.item_index is None else err.item_index))
+        corrections.sort(key=lambda corr: corr.index)
     result_issues = tuple(
         Issue(
             no=w.no,
@@ -1776,6 +1929,7 @@ def simulate(
         duplicate_ignored=duplicate_ignored,
         fact_cap_ignored=fact_cap_ignored,
         direction_overrides=direction_overrides,
+        close_reordered=close_reordered,
         closed_issues=tuple(sorted(closed_in_this_list)),
         applied_srcs=tuple(applied_srcs),
     )

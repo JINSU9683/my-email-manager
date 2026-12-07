@@ -552,3 +552,85 @@ def test_cli_reports_auto_complete_direction_override_and_fact_cap_in_stdout_and
     assert row["simulation"]["direction_overrides"] == 1
     assert row["simulation"]["fact_cap_ignored"] == 1
     assert row["events"]["fact_capped"] == 1
+
+
+def test_cli_reports_close_reordered_in_stdout_and_trace(tmp_path: Path, capsys: Any) -> None:
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    store = open_store(data_dir, config_dir)
+    try:
+        with store.batch() as conn:
+            conn.execute("INSERT INTO thread(id,title) VALUES (1, '합성 일정 확정')")
+            conn.execute(
+                "INSERT INTO mail(id,subject,sent_at,sender_name,sender_address,is_restored,created_at)"
+                " VALUES (10,'합성 일정 확정','2026-09-01T09:00:00Z','이하늘','sky@example.test',0,"
+                "'2026-09-01T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version)"
+                " VALUES (10,'plain','교육장 대관을 9월 15일로 확정하고 마무리합니다.',1)"
+            )
+            conn.execute("INSERT INTO thread_member VALUES (10,1,NULL,'root',0)")
+            conn.execute("INSERT INTO triage_override VALUES (10,'indexed','2026-09-01T09:00:00Z')")
+    finally:
+        store.close()
+
+    reply = AIMessage(
+        json.dumps(
+            {
+                "mails": [{"n": 1, "line": "일정 확정 및 마무리", "role": "decision"}],
+                "changes": [
+                    {
+                        "op": "add_issue",
+                        "ref": "new_1",
+                        "title": "교육장 대관",
+                        "status": "open",
+                        "judgment": "확정 접수",
+                        "mail": 1,
+                        "quote": "교육장 대관을 9월 15일로 확정하고 마무리합니다.",
+                    },
+                    {
+                        "op": "set_issue_status",
+                        "issue": "new_1",
+                        "status": "resolved",
+                        "judgment": "확정 완료",
+                        "mail": 1,
+                        "quote": "교육장 대관을 9월 15일로 확정하고 마무리합니다.",
+                    },
+                    {
+                        "op": "add_item",
+                        "issue": "new_1",
+                        "kind": "decision",
+                        "text": "교육장 대관을 9월 15일로 확정했다.",
+                        "mail": 1,
+                        "quote": "교육장 대관을 9월 15일로 확정하고 마무리합니다.",
+                    },
+                ],
+                "summary": "교육장 대관이 9월 15일로 확정되어 마무리되었다.",
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    def factory(ep: Any, st: Any, key: Any) -> Any:
+        class Model(GenericFakeChatModel):
+            def invoke(self, input: Any, *args: Any, **kwargs: Any) -> AIMessage:
+                return reply
+
+        return Model(messages=iter([]))
+
+    trace_file = tmp_path / "traces" / "trace6.jsonl"
+    settings = Settings(data_dir=data_dir, config_dir=config_dir)
+    gw = LlmGateway(MemoryCredentialStore(), factory, config=ConfigStore(config_dir))
+    code = issue_card_command(settings, thread_id=1, trace_path=trace_file, gateway_override=gw)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "닫기 순서 보정 1" in out
+
+    rows = [json.loads(raw) for raw in trace_file.read_text(encoding="utf-8").splitlines() if raw.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["close_reordered"] == 1
+    assert row["simulation"]["close_reordered"] == 1
+    assert row["simulation"]["applied"] == 3
+    assert row["simulation"]["dropped"] == []

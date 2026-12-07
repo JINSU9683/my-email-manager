@@ -1336,3 +1336,103 @@ def test_auto_complete_direction_override_and_fact_cap_in_once_and_agent(tmp_pat
         assert items[0].state == "done"
         assert items[0].state_evidence == Evidence(2, "요청하신 품목 견적을 취합해 회신드립니다.")
         assert items[1].kind == "fact"
+
+
+def test_close_reordering_works_across_retry_and_keeps_original_error_index(tmp_path: Path) -> None:
+    ev1 = Evidence(1, "교육장 대관 견적을 요청합니다.")
+    open_issue = Issue(
+        no=1,
+        title="교육장 대관",
+        status="open",
+        judgment="견적 요청 단계",
+        evidence=ev1,
+        opened_n=1,
+        history=(History("open", "견적 요청 단계", ev1, "2026-09-01T09:00:00Z"),),
+        items=(),
+    )
+    members = (
+        _member(1, "교육장 대관 견적을 요청합니다."),
+        _member(2, "강남 교육장으로 최종 확정되었고 대관을 마무리합니다."),
+    )
+    # 1차에서 I1을 먼저 닫고 decision 사건(2-1) 반영을 누락 + 거짓 인용 닫기를 0번으로 넣지 않고
+    # 1차 통과한 set_issue_status(resolved) 뒤에 2차 되돌림이 add_item(I1)을 붙이는 시나리오
+    first_args = {
+        "mails": [
+            {
+                "n": 2,
+                "line": "강남 교육장 확정 및 마무리",
+                "role": "decision",
+                "events": [
+                    {
+                        "id": "2-1",
+                        "type": "decision",
+                        "text": "강남 교육장으로 최종 확정했다.",
+                        "quote": "강남 교육장으로 최종 확정되었고 대관을 마무리합니다.",
+                    }
+                ],
+            }
+        ],
+        "changes": [
+            {
+                "op": "set_issue_status",
+                "issue": "I1",
+                "status": "resolved",
+                "judgment": "대관 마무리",
+                "mail": 2,
+                "quote": "강남 교육장으로 최종 확정되었고 대관을 마무리합니다.",
+            }
+        ],
+        "summary": "강남 교육장으로 확정되어 마무리되었다.",
+    }
+    second_args = {
+        "summary": "강남 교육장으로 확정되어 마무리되었다.",
+        "changes": [
+            {
+                "op": "add_item",
+                "issue": "I1",
+                "kind": "decision",
+                "text": "강남 교육장으로 최종 확정했다.",
+                "mail": 2,
+                "quote": "강남 교육장으로 최종 확정되었고 대관을 마무리합니다.",
+                "src": ["2-1"],
+            }
+        ],
+    }
+
+    for use_tools in (False, True):
+        replies = (
+            [
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]
+                ),
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": second_args, "id": "s2"}]
+                ),
+            ]
+            if use_tools
+            else [
+                AIMessage(json.dumps(first_args, ensure_ascii=False)),
+                AIMessage(json.dumps(second_args, ensure_ascii=False)),
+            ]
+        )
+        scripted = ScriptedChat(replies)
+        gw = _gateway(tmp_path, scripted)
+        step = StepInput(
+            thread_id=1,
+            title="교육장 대관",
+            people=("이하늘",),
+            card=IssueCard("기존 요약", (open_issue,), frozenset()),
+            lines=((1, "견적 요청", "request"),),
+            visible=members,
+            new=(members[1],),
+            use_tools=use_tools,
+            data_budget=20_000,
+        )
+        out = run_agent(gw, step) if use_tools else run_once(gw, step)
+        assert out.returned is True
+        assert out.simulation is not None
+        assert out.simulation.errors == ()
+        assert out.simulation.close_reordered == 1
+        assert out.simulation.card.issues[0].status == "resolved"
+        assert len(out.simulation.card.issues[0].items) == 1
+        assert out.unreflected_events == ()
