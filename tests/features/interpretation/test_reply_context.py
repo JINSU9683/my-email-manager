@@ -305,3 +305,26 @@ def test_without_gateway_short_reply_waits_and_plain_short_mail_saved(store: Sto
         for r in store.writer.execute("SELECT mail_id, summary_method FROM mail_interpretation").fetchall()
     }
     assert rows == {1: "body"}
+
+
+def test_saved_summary_records_context_mail_id(store: Store) -> None:
+    _add_mail(store, 1, subject="원본", sender_name="김가상", body="검토 요청드립니다.")
+    _add_mail(store, 2, subject="Re: 원본", sender_name="이가상", body="확인했습니다.")
+    _add_mail(store, 3, subject="Re: 인용만", sender_name="박가상", body="동의합니다.")
+    with store.batch() as c:
+        c.execute("INSERT INTO thread(id) VALUES (10)")
+        c.execute("INSERT INTO thread_member VALUES (1, 10, NULL, 'root', 0)")
+        c.execute("INSERT INTO thread_member VALUES (2, 10, 1, 'in_reply_to', 1)")
+        c.execute(
+            "INSERT INTO body_block(mail_id, seq, kind, text_md, quoted_mail_id)"
+            " VALUES (3, 1, 'quote', '인용 원문 내용입니다.', NULL)"
+        )
+    fake = FakeModels()
+    gw = LlmGateway(MemoryCredentialStore(), fake)
+    runner = JobRunner(store, {MAILS: MailsJob(store.data_dir / "okf", lambda _c, _m: "indexed", gw)})
+    assert runner.run(runner.submit(MAILS)) == JobState.DONE
+    rows = {
+        int(r[0]): r[1]
+        for r in store.writer.execute("SELECT mail_id, context_mail_id FROM mail_interpretation").fetchall()
+    }
+    assert rows == {1: None, 2: 1, 3: None}

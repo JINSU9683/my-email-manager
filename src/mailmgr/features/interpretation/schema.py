@@ -206,3 +206,25 @@ ALTER TABLE thread_card_mail ADD COLUMN file_hash TEXT NOT NULL DEFAULT '';
 """,
     )
 )
+
+INTERPRETATION_MIGRATIONS.append(
+    Migration(
+        namespace="interpretation",
+        version=9,
+        sql="""
+-- 회신 대상 메일 번호와 완전 삭제 시 회신 요약·관계 연쇄 삭제(2026-12-07).
+ALTER TABLE mail_interpretation ADD COLUMN context_mail_id INTEGER;
+CREATE INDEX mail_interpretation_context ON mail_interpretation(context_mail_id);
+CREATE TRIGGER interpretation_purge_reply_summary AFTER INSERT ON event
+WHEN NEW.type='mail.purged'
+BEGIN
+ DELETE FROM file_relation WHERE mail_id IN (
+  SELECT mail_id FROM mail_interpretation
+  WHERE context_mail_id = json_extract(NEW.payload,'$.mail_id')
+ );
+ DELETE FROM mail_interpretation
+ WHERE context_mail_id = json_extract(NEW.payload,'$.mail_id');
+END;
+""",
+    )
+)

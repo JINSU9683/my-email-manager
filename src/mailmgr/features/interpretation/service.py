@@ -888,14 +888,16 @@ class MailsJob(_OutsideCalls):
                 relations = got.relations
         if method == "llm" and status == "failed":
             summary = "(해석 실패)"
+        context_mail_id = value.reply.mail_id if value.reply is not None else None
         conn.execute(
             "INSERT INTO mail_interpretation (mail_id, status, summary, summary_method, input_hash, model,"
-            " ai_run_id) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(mail_id) DO UPDATE SET"
+            " ai_run_id, context_mail_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(mail_id) DO UPDATE SET"
             " status=excluded.status,"
             " summary=excluded.summary, summary_method=excluded.summary_method,"
             " input_hash=excluded.input_hash,"
-            " model=excluded.model, ai_run_id=excluded.ai_run_id",
-            (value.mid, status, summary, method, value.input_hash, model, run_id),
+            " model=excluded.model, ai_run_id=excluded.ai_run_id,"
+            " context_mail_id=excluded.context_mail_id",
+            (value.mid, status, summary, method, value.input_hash, model, run_id, context_mail_id),
         )
         conn.execute("DELETE FROM file_relation WHERE mail_id = ?", (value.mid,))
         for ref in value.files:
