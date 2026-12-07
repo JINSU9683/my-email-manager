@@ -12,8 +12,11 @@ from mailmgr.features.interpretation.domain.issue_card import (
     Issue,
     IssueCard,
     IssueItem,
+    MailEvent,
+    check_events,
     closed_issues_with_open_items,
     filter_valid_changes,
+    filter_valid_events,
     missing_request_mails,
     parse_payload,
     rename_duplicate_refs,
@@ -1070,3 +1073,182 @@ def test_missing_request_mails_checks_action_and_open_point_only() -> None:
         Line(4, "일반 보고", "report"),
     )
     assert missing_request_mails(IssueCard("요약", (issue,), frozenset()), mails) == (3,)
+
+
+def test_parse_payload_reads_events_and_existing_with_backwards_compat() -> None:
+    plain = parse_payload(
+        {
+            "summary": "기존 형식 요약입니다.",
+            "mails": [{"n": 1, "line": "요청 한 줄", "role": "request"}],
+            "changes": [],
+        },
+        {1},
+    )
+    assert plain.events == ()
+    assert plain.existing_updates == ()
+
+    with_events = parse_payload(
+        {
+            "mails": [
+                {
+                    "n": 1,
+                    "line": "품목 취합 요청",
+                    "role": "request",
+                    "events": [
+                        {
+                            "id": "1-1",
+                            "type": "request",
+                            "text": "이도윤이 품목을 취합한다.",
+                            "quote": "품목을 금요일까지 취합해 주세요.",
+                            "owner": "이도윤",
+                            "due": "금요일까지",
+                        },
+                        {
+                            "id": "1-2",
+                            "type": "fact",
+                            "text": "이미 반영된 사실",
+                            "quote": "예산은 100만원입니다.",
+                            "existing": "I1-1",
+                        },
+                    ],
+                }
+            ],
+            "changes": [],
+            "summary": "요약입니다.",
+        },
+        {1},
+    )
+    assert len(with_events.events) == 2
+    assert with_events.events[0] == MailEvent(
+        id="1-1",
+        mail_n=1,
+        type="request",
+        text="이도윤이 품목을 취합한다.",
+        quote="품목을 금요일까지 취합해 주세요.",
+        owner="이도윤",
+        due="금요일까지",
+    )
+    assert with_events.events[1].existing == "I1-1"
+
+    retry_payload = parse_payload(
+        {"summary": "되돌림 요약", "changes": [], "existing": {"1-1": "I1-2"}},
+        (),
+    )
+    assert retry_payload.existing_updates == (("1-1", "I1-2"),)
+
+
+def test_filter_valid_events_uses_quote_matches_and_line_correction() -> None:
+    line = "| 1차 | 9월 10일 | 강남 교육장 | 120만원 | 확정 |"
+    m1 = _member(1, f"교육장 대관 견적을 요청합니다.\n{line}")
+    events = (
+        MailEvent("1-1", 1, "request", "견적 요청", "교육장 대관 견적을 요청합니다."),
+        MailEvent("1-2", 1, "fact", "표 보정 사실", "1차 9월 10일 120만원 확정"),
+        MailEvent("1-3", 1, "decision", "거짓 인용 사건", "본문에 전혀 없는 거짓 문장입니다."),
+    )
+    valid, bad = filter_valid_events(events, {1: m1})
+    assert [e.id for e in valid] == ["1-1", "1-2"]
+    assert valid[1].quote == line
+    assert [e.id for e in bad] == ["1-3"]
+
+
+def test_check_events_type_matching_and_existing_validation() -> None:
+    m1 = _member(1, "하반기 사무용품 구매 품목을 금요일까지 취합해 주세요.")
+    m2 = _member(2, "견적을 취합해 올립니다. 배송일은 9월 12일, 수량은 50박스입니다.")
+    events = (
+        MailEvent("1-1", 1, "request", "품목 취합 요청", m1.source),
+        MailEvent("2-1", 2, "done", "견적 취합 완료", "견적을 취합해 올립니다."),
+        MailEvent("2-2", 2, "decision", "배송일 확정", "배송일은 9월 12일, 수량은 50박스입니다."),
+        MailEvent("2-3", 2, "fact", "수량 50박스", "배송일은 9월 12일, 수량은 50박스입니다."),
+        MailEvent("2-4", 2, "fact", "기존 항목", "견적을 취합해 올립니다.", existing="I1-1"),
+        MailEvent("2-5", 2, "fact", "없는 기존 번호", "견적을 취합해 올립니다.", existing="I9-9"),
+    )
+    # 1) done을 set_issue_status에만 붙이고 set_item_status·decision·existing 누락
+    sim_missing = simulate(
+        IssueCard("요약", (), frozenset()),
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사무용품 구매",
+                "status": "open",
+                "judgment": "요청 접수",
+                "mail": 1,
+                "quote": m1.source,
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "품목을 취합한다.",
+                        "mail": 1,
+                        "quote": m1.source,
+                        "src": ["1-1"],
+                    },
+                    {
+                        "kind": "fact",
+                        "text": "배송일과 수량 50박스가 안내되었다.",
+                        "mail": 2,
+                        "quote": "배송일은 9월 12일, 수량은 50박스입니다.",
+                        "src": ["2-3"],
+                    },
+                ],
+            },
+            {
+                "op": "set_issue_status",
+                "issue": "new_1",
+                "status": "resolved",
+                "judgment": "취합 완료",
+                "mail": 2,
+                "quote": "견적을 취합해 올립니다.",
+                "src": ["2-1"],
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    unref1 = check_events(sim_missing.card, events, sim_missing.applied_srcs)
+    assert [u.event.id for u in unref1] == ["1-1", "2-2", "2-5"]
+
+    # 2) request의 action을 set_item_status로 닫고, decision 생성에 fact(2-3) src를 함께 포함하면 모두 통과
+    sim_ok = simulate(
+        IssueCard("요약", (), frozenset()),
+        [
+            {
+                "op": "add_issue",
+                "ref": "new_1",
+                "title": "사무용품 구매",
+                "status": "open",
+                "judgment": "요청 접수",
+                "mail": 1,
+                "quote": m1.source,
+                "items": [
+                    {
+                        "ref": "new_2",
+                        "kind": "action",
+                        "text": "품목을 취합한다.",
+                        "mail": 1,
+                        "quote": m1.source,
+                        "src": ["1-1"],
+                    },
+                    {
+                        "kind": "decision",
+                        "text": "배송일 9월 12일과 수량 50박스를 확정했다.",
+                        "mail": 2,
+                        "quote": "배송일은 9월 12일, 수량은 50박스입니다.",
+                        "src": ["2-2", "2-3"],
+                    },
+                ],
+            },
+            {
+                "op": "set_item_status",
+                "item": "new_2",
+                "status": "done",
+                "mail": 2,
+                "quote": "견적을 취합해 올립니다.",
+                "src": ["2-1"],
+            },
+        ],
+        {1: m1, 2: m2},
+        {1, 2},
+    )
+    unref2 = check_events(sim_ok.card, events[:5], sim_ok.applied_srcs)
+    assert unref2 == ()
