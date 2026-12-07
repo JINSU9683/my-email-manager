@@ -198,7 +198,7 @@ def test_cli_trace_rejects_path_inside_repo(tmp_path: Path, capsys: Any) -> None
     assert not inside.exists()
 
 
-def test_cli_reports_ignored_and_missing_requests_in_stdout_and_trace(tmp_path: Path, capsys: Any) -> None:
+def test_cli_reports_ignored_and_unreflected_events_in_stdout_and_trace(tmp_path: Path, capsys: Any) -> None:
     data_dir = tmp_path / "data"
     config_dir = tmp_path / "config"
     store = open_store(data_dir, config_dir)
@@ -223,8 +223,21 @@ def test_cli_reports_ignored_and_missing_requests_in_stdout_and_trace(tmp_path: 
         AIMessage(
             json.dumps(
                 {
-                    "summary": "사무용품 발주 품목 확인을 요청했다.",
-                    "mails": [{"n": 1, "line": "품목 확인 재요청", "role": "request"}],
+                    "mails": [
+                        {
+                            "n": 1,
+                            "line": "품목 확인 재요청",
+                            "role": "request",
+                            "events": [
+                                {
+                                    "id": "1-1",
+                                    "type": "request",
+                                    "text": "품목 확인을 다시 요청했다.",
+                                    "quote": "사무용품 발주 품목 확인을 다시 요청드립니다.",
+                                }
+                            ],
+                        }
+                    ],
                     "changes": [
                         {
                             "op": "add_issue",
@@ -244,6 +257,7 @@ def test_cli_reports_ignored_and_missing_requests_in_stdout_and_trace(tmp_path: 
                             "quote": "사무용품 발주 품목 확인을 다시 요청드립니다.",
                         },
                     ],
+                    "summary": "사무용품 발주 품목 확인을 요청했다.",
                 },
                 ensure_ascii=False,
             )
@@ -267,21 +281,23 @@ def test_cli_reports_ignored_and_missing_requests_in_stdout_and_trace(tmp_path: 
 
         return Model(messages=iter([]))
 
-    trace_file = tmp_path / "traces" / "trace2.jsonl"
+    trace_file = tmp_path / "traces" / "trace4.jsonl"
     settings = Settings(data_dir=data_dir, config_dir=config_dir)
     gw = LlmGateway(MemoryCredentialStore(), factory, config=ConfigStore(config_dir))
     code = issue_card_command(settings, thread_id=1, trace_path=trace_file, gateway_override=gw)
     out = capsys.readouterr().out
     assert code == 0
     assert "무시 1" in out
-    assert "요청 누락 1개" in out
+    assert "사건 1(미반영 1)" in out
 
     rows = [json.loads(raw) for raw in trace_file.read_text(encoding="utf-8").splitlines() if raw.strip()]
     assert len(rows) == 1
     row = rows[0]
     assert row["simulation"]["ignored"] == 1
-    assert row["missing_requests"] == [1]
-    assert row["first_simulation"]["missing_requests"] == [1]
+    assert row["events"]["total"] == 1
+    assert row["events"]["by_type"] == {"request": 1}
+    assert row["events"]["unreflected_count"] == 1
+    assert row["first_simulation"]["unreflected_count"] == 1
 
 
 def test_cli_reports_closed_open_items_and_duplicate_ignored_in_trace(tmp_path: Path, capsys: Any) -> None:

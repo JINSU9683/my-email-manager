@@ -124,7 +124,10 @@ def issue_card_command(
                     if res.duplicate_ignored
                     else f" · 무시 {res.ignored}"
                 )
-                missing_part = f" · 요청 누락 {len(res.missing_requests)}개" if res.missing_requests else ""
+                events_part = (
+                    f" · 사건 {res.events_total}(미반영 {res.unreflected_events})" if res.events_total else ""
+                )
+                bad_ev_part = f" · 사건 인용 제외 {res.bad_event_quotes}" if res.bad_event_quotes else ""
                 closed_part = (
                     f" · 닫힌 이슈 열린 항목 {res.closed_open_items}개" if res.closed_open_items else ""
                 )
@@ -135,7 +138,7 @@ def issue_card_command(
                 print(
                     f"묶음 {batch_no}: {res.total}통 중 {res.reflected}통 반영"
                     f" · 조회 {res.lookups} · 변경 {res.changes} · 버림 {res.dropped}"
-                    f"{ignore_part}{corr_part}{missing_part}{closed_part}{empty_part}{suffix}"
+                    f"{ignore_part}{corr_part}{events_part}{bad_ev_part}{closed_part}{empty_part}{suffix}"
                 )
 
             results = build_thread(

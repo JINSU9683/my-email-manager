@@ -19,15 +19,19 @@ from mailmgr.core.llm.tools import ToolCall, ToolSpec, history_message, json_ins
 from mailmgr.core.markdown.excerpt import split_sentences
 from mailmgr.features.interpretation.domain.issue_card import (
     ACTIVE_ISSUE_STATUSES,
+    EVENT_TYPES,
     ChangeError,
     ClosedOpenItems,
     Issue,
     IssueCard,
+    MailEvent,
     Payload,
     Simulation,
+    UnreflectedEvent,
+    check_events,
     closed_issues_with_open_items,
     filter_valid_changes,
-    missing_request_mails,
+    filter_valid_events,
     parse_payload,
     rename_duplicate_refs,
     simulate,
@@ -47,7 +51,8 @@ LOOKUP_LIMIT, CONTEXT_STOP = 8, 0.75
 TOOL_LIMITS = {"read_mail": 3000, "search_thread": 2000, "closed_issue": 2500}
 
 _REMINDER_JSON = (
-    "JSON 객체 하나만 답한다. summary(1~200자), mails(이번 새 메일 번호마다 한 줄), changes를 쓴다."
+    "JSON 객체 하나만 답한다. mails(이번 새 메일 번호마다 한 줄·role·events), "
+    "changes(사건 src 반영), summary(1~200자) 순서로 쓴다."
 )
 _REMINDER_TOOLS = "필요할 때만 조회 도구를 부르고, 정리가 끝나면 반드시 submit_changes 도구를 호출해 끝낸다."
 _ISSUE_REF = re.compile(r"^I([1-9]\d*)$")
@@ -85,13 +90,14 @@ CLOSED_ISSUE_TOOL = ToolSpec(
 )
 SUBMIT_TOOL = ToolSpec(
     name="submit_changes",
-    description="요약(summary), 새 메일 한 줄(mails), 변경 목록(changes)을 제출하고 갱신을 끝낸다.",
+    description="새 메일 한 줄·사건(mails), 변경 목록(changes), 요약(summary)을 제출하고 갱신을 끝낸다.",
     parameters={
         "type": "object",
         "properties": {
-            "summary": {"type": "string"},
             "mails": {"type": "array", "items": {"type": "object"}},
             "changes": {"type": "array", "items": {"type": "object"}},
+            "summary": {"type": "string"},
+            "existing": {"type": "object"},
         },
         "required": ["summary", "changes"],
     },
@@ -122,12 +128,15 @@ class StepOutput:
     returned: bool
     first_simulation: Simulation | None = None
     first_changes: tuple[Mapping[str, Any], ...] = ()
-    missing_requests: tuple[int, ...] = ()
-    first_missing_requests: tuple[int, ...] = ()
     closed_open_items: tuple[ClosedOpenItems, ...] = ()
     first_closed_open_items: tuple[ClosedOpenItems, ...] = ()
     empty_first_card: bool = False
     first_empty_first_card: bool = False
+    events_total: int = 0
+    event_type_counts: tuple[tuple[str, int], ...] = ()
+    bad_event_quotes: int = 0
+    unreflected_events: tuple[UnreflectedEvent, ...] = ()
+    first_unreflected_events: tuple[UnreflectedEvent, ...] = ()
 
 
 def data_budget(gateway: LlmGateway, *, tools: bool) -> int:
@@ -254,7 +263,7 @@ def _retry_prompt(
     changes: Sequence[Mapping[str, Any]],
     sim: Simulation,
     *,
-    missing_requests: tuple[int, ...] = (),
+    unreflected_events: tuple[UnreflectedEvent, ...] = (),
     closed_open_items: tuple[ClosedOpenItems, ...] = (),
     empty_first_card: bool = False,
     tools: bool,
@@ -293,21 +302,23 @@ def _retry_prompt(
                 "메일에 이행·취소 근거가 있으면 그 항목의 상태를 바꾸고, "
                 "정말 아직 남은 일이면 이슈를 open으로 되돌린다."
             )
-    if missing_requests:
-        lines.append("요청 메일 대조 확인:")
-        for n in missing_requests:
-            lines.append(
-                f"- 메일 [{n}]을 request로 분류했지만 그 메일을 근거로 한 action·open_point가 없다. "
-                "요청이면 항목을 추가하고, 이미 이행됐으면 이어서 상태도 바꾼다. "
-                "기존 항목의 독촉이면 새로 만들지 않아도 된다."
-            )
+    if unreflected_events:
+        lines.append("사건 미반영 확인:")
+        for u in unreflected_events:
+            ev = u.event
+            lines.append(f'- [{ev.id}] ({ev.type}) {ev.text} | quote="{ev.quote}" ({u.reason})')
+        lines.append(
+            "이 사건을 반영하는 변경을 src와 함께 내거나, 기존 카드에 이미 있으면 existing을 알려라"
+            '(예: "existing": {"12-1": "I1-3"}). '
+            "이미 이행된 요청도 action을 만들고 이행 사건으로 상태를 바꾼다."
+        )
     if empty_first_card:
         lines.append("빈 첫 카드 확인:")
         lines.append("- 기존 카드가 비어 있다. 이번 메일들에서 안건을 add_issue로 만든다.")
     if sim.temp_refs:
         mapping = ", ".join(f"{tmp}={official}" for tmp, official in sim.temp_refs)
         lines.append(f"이미 통과한 임시 번호 대응(정식 번호를 쓰세요): {mapping}")
-    has_guidance = bool(missing_requests or closed_open_items or empty_first_card)
+    has_guidance = bool(unreflected_events or closed_open_items or empty_first_card)
     if roots and has_guidance:
         lines.append(
             "이미 통과한 변경은 다시 쓰지 말고, 위 실패 항목 수정과 확인 사항 반영만 담아 "
@@ -328,6 +339,14 @@ def _retry_prompt(
     else:
         lines.append("JSON 객체 하나만 출력하세요.")
     return "\n".join(lines)
+
+
+def _event_type_counts(events: Sequence[MailEvent]) -> tuple[tuple[str, int], ...]:
+    return tuple(
+        (t, sum(1 for ev in events if ev.type == t))
+        for t in EVENT_TYPES
+        if any(ev.type == t for ev in events)
+    )
 
 
 def _is_empty_first(step: StepInput, sim: Simulation) -> bool:
@@ -454,18 +473,29 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
     payload1 = parse_payload(detached1.result.text, new_ns)
     sim1 = simulate(step.card, payload1.changes, members_map, allowed)
     sim1_final = replace(sim1, card=replace(sim1.card, summary=payload1.summary))
-    missing1 = missing_request_mails(sim1_final.card, payload1.mails)
+    valid_events, bad_events = filter_valid_events(payload1.events, members_map)
+    ev_counts = _event_type_counts(valid_events)
+    unref1 = check_events(sim1_final.card, valid_events, sim1_final.applied_srcs)
     closed_open1 = closed_issues_with_open_items(sim1_final.card, sim1_final.closed_issues)
     empty_first1 = _is_empty_first(step, sim1_final)
-    if not sim1.errors and not missing1 and not closed_open1 and not empty_first1:
-        return StepOutput(payload1, sim1_final, (detached1,), lookups=0, returned=False)
+    if not sim1.errors and not unref1 and not closed_open1 and not empty_first1:
+        return StepOutput(
+            payload1,
+            sim1_final,
+            (detached1,),
+            lookups=0,
+            returned=False,
+            events_total=len(valid_events),
+            event_type_counts=ev_counts,
+            bad_event_quotes=len(bad_events),
+        )
 
     valid1 = filter_valid_changes(payload1.changes, sim1.errors)
     retry_msg = HumanMessage(
         _retry_prompt(
             payload1.changes,
             sim1_final,
-            missing_requests=missing1,
+            unreflected_events=unref1,
             closed_open_items=closed_open1,
             empty_first_card=empty_first1,
             tools=False,
@@ -487,21 +517,27 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
             returned=True,
             first_simulation=sim1_final,
             first_changes=payload1.changes,
-            missing_requests=missing1,
-            first_missing_requests=missing1,
             closed_open_items=closed_open1,
             first_closed_open_items=closed_open1,
             empty_first_card=empty_first1,
             first_empty_first_card=empty_first1,
+            events_total=len(valid_events),
+            event_type_counts=ev_counts,
+            bad_event_quotes=len(bad_events),
+            unreflected_events=unref1,
+            first_unreflected_events=unref1,
         )
 
     payload2 = parse_payload(detached2.result.text, ())
     rewritten2 = rename_duplicate_refs(payload2.changes, {tmp for tmp, _ in sim1_final.temp_refs})
     combined = (*valid1, *rewritten2)
     sim2 = simulate(step.card, combined, members_map, allowed, dedup_from=len(valid1))
-    final_payload = Payload(payload2.summary, payload1.mails, combined)
+    final_payload = Payload(
+        payload2.summary, payload1.mails, combined, payload1.events, payload2.existing_updates
+    )
     final_sim = replace(sim2, card=replace(sim2.card, summary=payload2.summary))
-    missing2 = missing_request_mails(final_sim.card, payload1.mails)
+    overrides = dict(payload2.existing_updates)
+    unref2 = check_events(final_sim.card, valid_events, final_sim.applied_srcs, overrides)
     closed_open2 = closed_issues_with_open_items(final_sim.card, final_sim.closed_issues)
     empty_first2 = _is_empty_first(step, final_sim)
     return StepOutput(
@@ -512,12 +548,15 @@ def run_once(gateway: LlmGateway, step: StepInput) -> StepOutput:
         returned=True,
         first_simulation=sim1_final,
         first_changes=payload1.changes,
-        missing_requests=missing2,
-        first_missing_requests=missing1,
         closed_open_items=closed_open2,
         first_closed_open_items=closed_open1,
         empty_first_card=empty_first2,
         first_empty_first_card=empty_first1,
+        events_total=len(valid_events),
+        event_type_counts=ev_counts,
+        bad_event_quotes=len(bad_events),
+        unreflected_events=unref2,
+        first_unreflected_events=unref1,
     )
 
 
@@ -528,8 +567,10 @@ class _AgentState(TypedDict):
     first_payload: Payload | None
     first_valid_changes: tuple[Mapping[str, Any], ...]
     first_simulation: Simulation | None
-    first_missing_requests: tuple[int, ...]
-    missing_requests: tuple[int, ...]
+    valid_events: tuple[MailEvent, ...]
+    bad_event_quotes: int
+    first_unreflected_events: tuple[UnreflectedEvent, ...]
+    unreflected_events: tuple[UnreflectedEvent, ...]
     first_closed_open_items: tuple[ClosedOpenItems, ...]
     closed_open_items: tuple[ClosedOpenItems, ...]
     first_empty_first_card: bool
@@ -565,7 +606,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                     "runs": runs,
                     "submitted": state["first_payload"],
                     "simulation": state["first_simulation"],
-                    "missing_requests": state["first_missing_requests"],
+                    "unreflected_events": state["first_unreflected_events"],
                     "closed_open_items": state["first_closed_open_items"],
                     "empty_first_card": state["first_empty_first_card"],
                     "last_tool_calls": (),
@@ -592,7 +633,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                         "runs": runs,
                         "submitted": state["first_payload"],
                         "simulation": state["first_simulation"],
-                        "missing_requests": state["first_missing_requests"],
+                        "unreflected_events": state["first_unreflected_events"],
                         "closed_open_items": state["first_closed_open_items"],
                         "empty_first_card": state["first_empty_first_card"],
                         "last_tool_calls": (),
@@ -651,7 +692,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                     "runs": runs,
                     "submitted": state["first_payload"],
                     "simulation": state["first_simulation"],
-                    "missing_requests": state["first_missing_requests"],
+                    "unreflected_events": state["first_unreflected_events"],
                     "closed_open_items": state["first_closed_open_items"],
                     "empty_first_card": state["first_empty_first_card"],
                     "last_tool_calls": (),
@@ -705,17 +746,20 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         if not state["returned"]:
             sim1 = simulate(step.card, payload.changes, members_map, allowed)
             sim1_final = replace(sim1, card=replace(sim1.card, summary=payload.summary))
-            missing1 = missing_request_mails(sim1_final.card, payload.mails)
+            valid_events, bad_events = filter_valid_events(payload.events, members_map)
+            unref1 = check_events(sim1_final.card, valid_events, sim1_final.applied_srcs)
             closed_open1 = closed_issues_with_open_items(sim1_final.card, sim1_final.closed_issues)
             empty_first1 = _is_empty_first(step, sim1_final)
             valid1 = filter_valid_changes(payload.changes, sim1.errors)
-            need_retry = bool(sim1.errors or missing1 or closed_open1 or empty_first1)
+            need_retry = bool(sim1.errors or unref1 or closed_open1 or empty_first1)
             return {
                 "first_payload": payload,
                 "first_valid_changes": valid1,
                 "first_simulation": sim1_final,
-                "first_missing_requests": missing1,
-                "missing_requests": missing1,
+                "valid_events": valid_events,
+                "bad_event_quotes": len(bad_events),
+                "first_unreflected_events": unref1,
+                "unreflected_events": unref1,
                 "first_closed_open_items": closed_open1,
                 "closed_open_items": closed_open1,
                 "first_empty_first_card": empty_first1,
@@ -732,15 +776,18 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         valid1 = state["first_valid_changes"]
         combined = (*valid1, *rewritten2)
         sim2 = simulate(step.card, combined, members_map, allowed, dedup_from=len(valid1))
-        final_payload = Payload(payload.summary, first_payload.mails, combined)
+        final_payload = Payload(
+            payload.summary, first_payload.mails, combined, first_payload.events, payload.existing_updates
+        )
         final_sim = replace(sim2, card=replace(sim2.card, summary=payload.summary))
-        missing2 = missing_request_mails(final_sim.card, first_payload.mails)
+        overrides = dict(payload.existing_updates)
+        unref2 = check_events(final_sim.card, state["valid_events"], final_sim.applied_srcs, overrides)
         closed_open2 = closed_issues_with_open_items(final_sim.card, final_sim.closed_issues)
         empty_first2 = _is_empty_first(step, final_sim)
         return {
             "submitted": final_payload,
             "simulation": final_sim,
-            "missing_requests": missing2,
+            "unreflected_events": unref2,
             "closed_open_items": closed_open2,
             "empty_first_card": empty_first2,
             "next_action": "end",
@@ -757,7 +804,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
                     _retry_prompt(
                         changes,
                         sim,
-                        missing_requests=state["first_missing_requests"],
+                        unreflected_events=state["first_unreflected_events"],
                         closed_open_items=state["first_closed_open_items"],
                         empty_first_card=state["first_empty_first_card"],
                         tools=True,
@@ -798,8 +845,10 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         "first_payload": None,
         "first_valid_changes": (),
         "first_simulation": None,
-        "first_missing_requests": (),
-        "missing_requests": (),
+        "valid_events": (),
+        "bad_event_quotes": 0,
+        "first_unreflected_events": (),
+        "unreflected_events": (),
         "first_closed_open_items": (),
         "closed_open_items": (),
         "first_empty_first_card": False,
@@ -812,6 +861,7 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
     }
     final = graph.invoke(initial, {"recursion_limit": 64})
     first_payload = final["first_payload"]
+    valid_events = final["valid_events"]
     return StepOutput(
         payload=final["submitted"],
         simulation=final["simulation"],
@@ -820,10 +870,13 @@ def run_agent(gateway: LlmGateway, step: StepInput) -> StepOutput:
         returned=final["returned"],
         first_simulation=final["first_simulation"] if final["returned"] else None,
         first_changes=first_payload.changes if final["returned"] and first_payload is not None else (),
-        missing_requests=final["missing_requests"],
-        first_missing_requests=final["first_missing_requests"] if final["returned"] else (),
         closed_open_items=final["closed_open_items"],
         first_closed_open_items=final["first_closed_open_items"] if final["returned"] else (),
         empty_first_card=final["empty_first_card"],
         first_empty_first_card=final["first_empty_first_card"] if final["returned"] else False,
+        events_total=len(valid_events),
+        event_type_counts=_event_type_counts(valid_events),
+        bad_event_quotes=final["bad_event_quotes"],
+        unreflected_events=final["unreflected_events"],
+        first_unreflected_events=final["first_unreflected_events"] if final["returned"] else (),
     )

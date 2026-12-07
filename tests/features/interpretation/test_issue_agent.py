@@ -721,11 +721,36 @@ def test_retry_temp_ref_mapping_and_redefinition_in_both_paths(tmp_path: Path) -
         assert len(out.simulation.card.issues[1].items) == 1
 
 
-def test_missing_request_triggers_single_retry_with_guidance_in_both_paths(tmp_path: Path) -> None:
-    members = (_member(1, "사무용품 발주 품목을 금요일까지 제출해 주세요."),)
+def test_unreflected_events_trigger_single_retry_with_guidance_in_both_paths(tmp_path: Path) -> None:
+    members = (_member(1, "사무용품 발주 품목을 금요일까지 제출해 주세요. 예산은 100만원입니다."),)
     first_args = {
-        "summary": "사무용품 발주 요청이 들어왔다.",
-        "mails": [{"n": 1, "line": "발주 품목 제출 요청", "role": "request"}],
+        "mails": [
+            {
+                "n": 1,
+                "line": "발주 품목 제출 요청과 예산 공유",
+                "role": "request",
+                "events": [
+                    {
+                        "id": "1-1",
+                        "type": "fact",
+                        "text": "사무용품 발주 예산은 100만원이다.",
+                        "quote": "예산은 100만원입니다.",
+                    },
+                    {
+                        "id": "1-2",
+                        "type": "request",
+                        "text": "담당자가 발주 품목을 금요일까지 제출한다.",
+                        "quote": "사무용품 발주 품목을 금요일까지 제출해 주세요.",
+                    },
+                    {
+                        "id": "1-3",
+                        "type": "decision",
+                        "text": "원문에 없는 거짓 사건이다.",
+                        "quote": "본문에 전혀 없는 거짓 문장입니다.",
+                    },
+                ],
+            }
+        ],
         "changes": [
             {
                 "op": "add_issue",
@@ -735,8 +760,18 @@ def test_missing_request_triggers_single_retry_with_guidance_in_both_paths(tmp_p
                 "judgment": "발주 요청이 접수되었다.",
                 "mail": 1,
                 "quote": "사무용품 발주 품목을 금요일까지 제출해 주세요.",
+                "items": [
+                    {
+                        "kind": "fact",
+                        "text": "사무용품 발주 예산은 100만원이다.",
+                        "mail": 1,
+                        "quote": "예산은 100만원입니다.",
+                        "src": ["1-1"],
+                    }
+                ],
             }
         ],
+        "summary": "사무용품 발주 요청이 들어왔다.",
     }
     add_action_second = {
         "summary": "사무용품 발주 요청이 들어왔다.",
@@ -748,13 +783,19 @@ def test_missing_request_triggers_single_retry_with_guidance_in_both_paths(tmp_p
                 "text": "담당자가 사무용품 발주 품목을 금요일까지 제출한다.",
                 "mail": 1,
                 "quote": "사무용품 발주 품목을 금요일까지 제출해 주세요.",
+                "src": ["1-2"],
             }
         ],
+    }
+    existing_second = {
+        "summary": "기존 항목으로 이미 반영되어 있다.",
+        "changes": [],
+        "existing": {"1-2": "I1-1"},
     }
     empty_second = {"summary": "기존 항목 독촉 메일이다.", "changes": []}
 
     for use_tools in (False, True):
-        # 1) 2차 응답이 누락 요청 항목을 추가하면 missing_requests가 비워진다.
+        # 1) 2차 응답이 src로 반영하면 미반영 0, 거짓 인용 사건(1-3)은 대조 제외·버림 0
         replies_fill = (
             [
                 AIMessage(
@@ -787,16 +828,43 @@ def test_missing_request_triggers_single_retry_with_guidance_in_both_paths(tmp_p
         assert out_fill.returned is True
         assert len(scripted_fill.calls) == 2
         retry_text = str(scripted_fill.calls[1][-1].content)
+        # 이미 반영된 1-1과 거짓 인용 1-3은 안내에 나오지 않고, 빠진 1-2만 나온다.
+        assert "[1-2]" in retry_text
+        assert "사무용품 발주 품목을 금요일까지 제출해 주세요." in retry_text
+        assert "[1-1]" not in retry_text
+        assert "[1-3]" not in retry_text
         assert (
-            "메일 [1]을 request로 분류했지만 그 메일을 근거로 한 action·open_point가 없다."
-            " 요청이면 항목을 추가하고, 이미 이행됐으면 이어서 상태도 바꾼다."
-            " 기존 항목의 독촉이면 새로 만들지 않아도 된다."
+            "이 사건을 반영하는 변경을 src와 함께 내거나, 기존 카드에 이미 있으면 existing을 알려라"
         ) in retry_text
-        assert out_fill.first_missing_requests == (1,)
-        assert out_fill.missing_requests == ()
+        assert "이미 이행된 요청도 action을 만들고 이행 사건으로 상태를 바꾼다" in retry_text
+        assert out_fill.events_total == 2
+        assert out_fill.bad_event_quotes == 1
+        assert [u.event.id for u in out_fill.first_unreflected_events] == ["1-2"]
+        assert out_fill.unreflected_events == ()
         assert out_fill.simulation is not None and out_fill.simulation.errors == ()
 
-        # 2) 독촉이라 2차 응답이 빈 changes를 내면 버리지 않고 기록만 남긴다(추가 호출 없음).
+        # 2) 2차 응답이 existing으로 기존 항목을 가리켜도 해소된다.
+        replies_existing = (
+            [
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": first_args, "id": "s1"}]
+                ),
+                AIMessage(
+                    content="", tool_calls=[{"name": "submit_changes", "args": existing_second, "id": "s2"}]
+                ),
+            ]
+            if use_tools
+            else [
+                AIMessage(json.dumps(first_args, ensure_ascii=False)),
+                AIMessage(json.dumps(existing_second, ensure_ascii=False)),
+            ]
+        )
+        scripted_ex = ScriptedChat(replies_existing)
+        gw_ex = _gateway(tmp_path, scripted_ex)
+        out_ex = run_agent(gw_ex, step) if use_tools else run_once(gw_ex, step)
+        assert out_ex.unreflected_events == ()
+
+        # 3) 2차 응답이 빈 changes를 내면 버리지 않고 미반영만 기록한다(추가 호출 없음).
         replies_keep = (
             [
                 AIMessage(
@@ -818,11 +886,11 @@ def test_missing_request_triggers_single_retry_with_guidance_in_both_paths(tmp_p
         assert out_keep.returned is True
         assert len(scripted_keep.calls) == 2
         assert out_keep.simulation is not None and out_keep.simulation.errors == ()
-        assert out_keep.first_missing_requests == (1,)
-        assert out_keep.missing_requests == (1,)
+        assert [u.event.id for u in out_keep.first_unreflected_events] == ["1-2"]
+        assert [u.event.id for u in out_keep.unreflected_events] == ["1-2"]
 
 
-def test_missing_request_shares_single_retry_with_closed_open_items_guidance(tmp_path: Path) -> None:
+def test_unreflected_event_shares_single_retry_with_closed_open_items_guidance(tmp_path: Path) -> None:
     ev1 = Evidence(1, "교육장 대관 견적을 요청했습니다.")
     open_issue = Issue(
         no=1,
@@ -839,8 +907,21 @@ def test_missing_request_shares_single_retry_with_closed_open_items_guidance(tmp
         _member(2, "견적을 보내드렸으며 안건은 마무리하겠습니다."),
     )
     first_args = {
-        "summary": "견적을 보내고 안건을 마무리했다.",
-        "mails": [{"n": 2, "line": "견적 발송 및 확인 요청", "role": "request"}],
+        "mails": [
+            {
+                "n": 2,
+                "line": "견적 발송 및 확인 요청",
+                "role": "request",
+                "events": [
+                    {
+                        "id": "2-1",
+                        "type": "decision",
+                        "text": "교육장 대관 안건을 마무리하기로 했다.",
+                        "quote": "견적을 보내드렸으며 안건은 마무리하겠습니다.",
+                    }
+                ],
+            }
+        ],
         "changes": [
             {
                 "op": "set_issue_status",
@@ -851,6 +932,7 @@ def test_missing_request_shares_single_retry_with_closed_open_items_guidance(tmp
                 "quote": "견적을 보내드렸으며 안건은 마무리하겠습니다.",
             }
         ],
+        "summary": "견적을 보내고 안건을 마무리했다.",
     }
     second_args = {
         "summary": "견적을 보내고 안건을 마무리했다.",
@@ -891,14 +973,14 @@ def test_missing_request_shares_single_retry_with_closed_open_items_guidance(tmp
         " 메일에 이행·취소 근거가 있으면 그 항목의 상태를 바꾸고,"
         " 정말 아직 남은 일이면 이슈를 open으로 되돌린다."
     ) in retry_text
-    assert "메일 [2]을 request로 분류했지만 그 메일을 근거로 한 action·open_point가 없다." in retry_text
+    assert "[2-1]" in retry_text
     assert out.simulation is not None and out.simulation.errors == ()
     assert out.simulation.card.issues[0].status == "resolved"
     assert out.simulation.card.issues[0].items[0].state == "done"
     assert len(out.first_closed_open_items) == 1
     assert out.closed_open_items == ()
-    assert out.first_missing_requests == (2,)
-    assert out.missing_requests == (2,)
+    assert [u.event.id for u in out.first_unreflected_events] == ["2-1"]
+    assert [u.event.id for u in out.unreflected_events] == ["2-1"]
 
 
 def test_empty_first_card_triggers_retry_but_non_empty_card_does_not(tmp_path: Path) -> None:

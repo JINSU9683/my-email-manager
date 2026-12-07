@@ -73,13 +73,15 @@ class StepResult:
     line_corrections: int = 0
     mail_corrections: int = 0
     ignored: int = 0
-    missing_requests: tuple[int, ...] = ()
-    first_missing_requests: tuple[int, ...] = ()
     duplicate_ignored: int = 0
     closed_open_items: int = 0
     first_closed_open_items: int = 0
     empty_first_card: bool = False
     first_empty_first_card: bool = False
+    events_total: int = 0
+    bad_event_quotes: int = 0
+    unreflected_events: int = 0
+    first_unreflected_events: int = 0
 
 
 def prepare_step(
@@ -256,7 +258,9 @@ def apply_step(
             duplicate_ignored=dup_ignored,
             line_corrections=line_corr,
             mail_corrections=mail_corr,
-            missing_requests=len(output.missing_requests),
+            events_total=output.events_total,
+            bad_event_quotes=output.bad_event_quotes,
+            unreflected_events=len(output.unreflected_events),
             closed_open_items=closed_open_cnt,
             empty_first_card=int(output.empty_first_card),
         )
@@ -273,13 +277,15 @@ def apply_step(
         line_corrections=line_corr,
         mail_corrections=mail_corr,
         ignored=ignored,
-        missing_requests=output.missing_requests,
-        first_missing_requests=output.first_missing_requests,
         duplicate_ignored=dup_ignored,
         closed_open_items=closed_open_cnt,
         first_closed_open_items=first_closed_open_cnt,
         empty_first_card=output.empty_first_card,
         first_empty_first_card=output.first_empty_first_card,
+        events_total=output.events_total,
+        bad_event_quotes=output.bad_event_quotes,
+        unreflected_events=len(output.unreflected_events),
+        first_unreflected_events=len(output.first_unreflected_events),
     )
 
 
@@ -333,6 +339,9 @@ def build_trace_record(
     calls: list[dict[str, Any]] = []
     for idx, detached in enumerate(output.runs):
         res = detached.result
+        in_tok = sum(int(r[7]) for r in detached.rows if len(r) > 8 and isinstance(r[7], int))
+        out_tok = sum(int(r[8]) for r in detached.rows if len(r) > 8 and isinstance(r[8], int))
+        text_val = res.text if res is not None else ""
         calls.append(
             {
                 "index": idx,
@@ -340,7 +349,10 @@ def build_trace_record(
                 "model": res.model if res is not None else None,
                 "endpoint": res.endpoint if res is not None else None,
                 "attempts": res.attempts if res is not None else len(detached.rows),
-                "text": res.text if res is not None else "",
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "text_len": len(text_val),
+                "text": text_val,
                 "tool_calls": [
                     {"name": tc.name, "args": dict(tc.args)}
                     for tc in (res.tool_calls if res is not None else ())
@@ -363,7 +375,16 @@ def build_trace_record(
             _sim_trace(output.simulation, final_changes) if output.simulation is not None else None
         ),
         "corrections": _corr_trace(output.simulation),
-        "missing_requests": list(output.missing_requests),
+        "events": {
+            "total": output.events_total,
+            "by_type": dict(output.event_type_counts),
+            "bad_quotes": output.bad_event_quotes,
+            "unreflected": [
+                {"id": u.event.id, "type": u.event.type, "reason": u.reason}
+                for u in output.unreflected_events
+            ],
+            "unreflected_count": len(output.unreflected_events),
+        },
         "closed_open_items": [
             {"issue": f"I{entry.issue_no}", "status": entry.status, "items": list(entry.items)}
             for entry in output.closed_open_items
@@ -375,7 +396,11 @@ def build_trace_record(
         record["first_simulation"] = {
             **_sim_trace(output.first_simulation, output.first_changes),
             "corrections": _corr_trace(output.first_simulation),
-            "missing_requests": list(output.first_missing_requests),
+            "unreflected": [
+                {"id": u.event.id, "type": u.event.type, "reason": u.reason}
+                for u in output.first_unreflected_events
+            ],
+            "unreflected_count": len(output.first_unreflected_events),
             "closed_open_items": [
                 {"issue": f"I{entry.issue_no}", "status": entry.status, "items": list(entry.items)}
                 for entry in output.first_closed_open_items
