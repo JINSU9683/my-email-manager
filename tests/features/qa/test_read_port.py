@@ -120,6 +120,41 @@ def test_okf_names_refresh_metadata_and_recheck_visibility(qa_store: Store) -> N
     assert port.okf_read(thread) is None
 
 
+def test_okf_names_loads_mail_and_thread_summaries_in_batch(qa_store: Store) -> None:
+    conn = qa_store.writer
+    for mid in range(1, 21):
+        tid = 1 if mid <= 10 else 2
+        add_mail(conn, mid, date=f"2026-11-{mid:02d}T00:00:00Z", thread=tid)
+    conn.execute(
+        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+        " VALUES (1,'done','첫 메일 요약','llm','h1'),"
+        "        (2,'failed','실패한 요약','llm','h2')"
+    )
+    _insert_card(conn, 1, [1])
+    _write_okf(qa_store, "mails/2026-11/m-000001.md", "type: Mail\ntitle: 첫 메일\nmail_id: 1")
+    _write_okf(
+        qa_store, "mails/2026-11/m-000001.a1.md", "type: AttachmentText\ntitle: 첨부.pdf\nmail: m-000001.md"
+    )
+    _write_okf(qa_store, "threads/t-000001.md", "type: Thread\ntitle: 첫 스레드\nthread_id: 1")
+    _write_okf(qa_store, "threads/t-000002.md", "type: Thread\ntitle: 둘째 스레드\nthread_id: 2")
+
+    queries: list[str] = []
+    conn.set_trace_callback(queries.append)
+    try:
+        names = {d.path: d for d in reader(qa_store).okf_names(include_virtual=True)}
+    finally:
+        conn.set_trace_callback(None)
+
+    assert names["mails/2026-11/m-000001.md"].summary == "첫 메일 요약"
+    assert names["mails/2026-11/m-000002.md"].summary is None
+    assert names["mails/2026-11/m-000003.md"].summary is None
+    assert names["mails/2026-11/m-000001.a1.md"].summary is None
+    assert names["threads/t-000001.md"].summary == "합성 카드 요약"
+    assert names["threads/t-000002.md"].summary is None
+    # 메일 20통·스레드 2개여도 N+1 없이 소수의 일괄 조회만 실행한다.
+    assert len(queries) <= 6
+
+
 def test_dci_resolves_attachment_document(qa_store: Store) -> None:
     conn = qa_store.writer
     add_mail(conn, 1, sender="alpha@x", date="2026-11-10T00:00:00Z")

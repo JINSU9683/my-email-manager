@@ -66,7 +66,12 @@ class MailShellTree:
             if not safe_okf_path(doc.path):
                 continue
             mid = doc.mail_id
-            entry = Entry(doc.path, doc.title, mail_id=mid if doc.type in {"mail", "attachment"} else None)
+            entry = Entry(
+                doc.path,
+                doc.title,
+                mail_id=mid if doc.type in {"mail", "attachment"} else None,
+                summary=doc.summary or "" if doc.type in {"mail", "thread"} else "",
+            )
             if doc.type == "attachment" and mid is not None:
                 assets[mid].append(doc.path)
                 continue
@@ -82,7 +87,9 @@ class MailShellTree:
             for number, doc in enumerate(reversed(members), 1):
                 name = PurePosixPath(doc.path).name
                 alias = f"{folder}/{number:02d}-{name}"
-                docs[alias] = Entry(alias, doc.title, mail_id=doc.mail_id, target=doc.path)
+                docs[alias] = Entry(
+                    alias, doc.title, mail_id=doc.mail_id, target=doc.path, summary=doc.summary or ""
+                )
         for path in tuple(docs):
             for parent in PurePosixPath(path).parents:
                 docs.setdefault(str(parent), Entry(str(parent), directory=True))

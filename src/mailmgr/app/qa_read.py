@@ -48,8 +48,10 @@ from mailmgr.features.ingestion.qa_read import (
 from mailmgr.features.interpretation.adapters.images import to_png
 from mailmgr.features.interpretation.qa_read import (
     file_interpretation,
+    mail_summaries,
     summary,
     thread_card,
+    thread_card_summaries,
     thread_card_summary,
 )
 from mailmgr.features.qa.domain.okf import (
@@ -948,6 +950,8 @@ class QaReader:
         )
         rows = visible.fetchall()
         dated = {row["id"]: (row["date"], row["thread_id"]) for row in rows}
+        summaries = mail_summaries(self.conn)
+        cards = thread_card_summaries(self.conn)
         latest: dict[int, tuple[str, int]] = {}
         for mid, (date_value, tid) in dated.items():
             if tid is not None:
@@ -973,10 +977,14 @@ class QaReader:
                 tid = info.get("thread_id")
                 if type(tid) is int and tid in latest:
                     date_value, mid = latest[tid]
-                    names.append(OkfName(relative, "thread", title, date_hint or date_value, mid))
+                    names.append(
+                        OkfName(
+                            relative, "thread", title, date_hint or date_value, mid, summary=cards.get(tid)
+                        )
+                    )
             elif kind in ("Mail", "AttachmentText") and relative.startswith("mails/"):
                 mid = self._okf_owner(relative, info)
-                if mid not in dated:
+                if mid is None or mid not in dated:
                     continue
                 date_value, tid = dated[mid]
                 link = info.get("thread")
@@ -989,6 +997,7 @@ class QaReader:
                         date_hint or date_value,
                         mid,
                         thread or thread_path(tid),
+                        summary=summaries.get(mid) if kind == "Mail" else None,
                     )
                 )
         with _OKF_HEADERS_LOCK:
@@ -1011,6 +1020,7 @@ class QaReader:
                     row["date"],
                     row["id"],
                     thread_path(row["thread_id"]),
+                    summary=summaries.get(row["id"]),
                 )
                 for row in rows
                 if row["id"] not in mail_ids

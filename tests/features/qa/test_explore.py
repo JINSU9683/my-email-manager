@@ -510,7 +510,11 @@ def test_shell_paging_and_pipeline_text_commands():
 @pytest.mark.parametrize(
     ("command", "output", "hits"),
     [
-        ("grep -rliw -e alpha --include '*.md' mails", "mails/2026-11/m-000001.md", 2),
+        (
+            "grep -rliw -e alpha --include '*.md' mails",
+            "mails/2026-11/m-000001.md  납품 일정 1 요약(안내용): 안내용 요약",
+            2,
+        ),
         ("grep -ci -m1 alpha mails", "mails/2026-11/m-000001.md: 1", 1),
         ("grep -noF '[x]' mails", "mails/2026-11/m-000001.md:8: [x]", 1),
         ("sed -n '8,11p' mails/2026-11/m-000001.md | grep -vEc -e alpha -e ALPHA", "1", 1),
@@ -587,7 +591,7 @@ def test_shell_globs_match_path_segments_and_find_types():
     )
     explore(deps)
     ls, folders, files, thread = _results(deps)
-    assert ls["output"] == "mails/2026-11/m-000001.md  납품 일정 1"
+    assert ls["output"] == "mails/2026-11/m-000001.md  납품 일정 1 요약(안내용): 안내용 요약"
     assert folders["output"] == "mails/2026-11/"
     assert BODY in files["output"] and "[원천 1]" in files["output"]
     assert "threads/t-000001/" in thread["output"]
@@ -603,7 +607,7 @@ def test_shell_ls_ignores_hidden_file_flag():
     )
     explore(deps)
     long_list, hidden, plain = _results(deps)
-    assert long_list["output"] == "mails/2026-11/m-000001.md  납품 일정 1"
+    assert long_list["output"] == "mails/2026-11/m-000001.md  납품 일정 1 요약(안내용): 안내용 요약"
     assert "error" not in hidden and hidden["output"] == plain["output"]
 
 

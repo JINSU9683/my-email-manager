@@ -20,6 +20,28 @@ def thread_card_summary(conn: sqlite3.Connection, thread_id: int) -> str | None:
     return str(row[0]) if row else None
 
 
+def thread_card_summaries(conn: sqlite3.Connection) -> dict[int, str]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='thread_card'").fetchone():
+        return {}
+    return {
+        int(tid): str(text)
+        for tid, text in conn.execute(
+            "SELECT thread_id,summary FROM thread_card"
+            " WHERE status='done' AND summary IS NOT NULL AND trim(summary)!=''"
+        )
+    }
+
+
+def mail_summaries(conn: sqlite3.Connection) -> dict[int, str]:
+    return {
+        int(mid): str(text)
+        for mid, text in conn.execute(
+            "SELECT mail_id,summary FROM mail_interpretation"
+            " WHERE status='done' AND summary IS NOT NULL AND trim(summary)!=''"
+        )
+    }
+
+
 def thread_card(conn: sqlite3.Connection, thread_id: int) -> ThreadCardRecord | None:
     """조회용 카드에서 진행 상태와 항목 완료 여부는 읽지 않는다."""
     summary_text = thread_card_summary(conn, thread_id)
