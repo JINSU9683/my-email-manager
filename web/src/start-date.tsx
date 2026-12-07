@@ -27,18 +27,22 @@ const count = (days: Days, from: string | null, before = false) =>
   Object.entries(days).reduce((sum, [day, n]) => sum + ((from === null ? !before : before ? day < from : day >= from) ? n : 0), 0)
 const number = (n: number) => n.toLocaleString('ko-KR')
 
-export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
+export function StartDatePanel({ inWizard = false, onReadyChange }: { inWizard?: boolean; onReadyChange?: (ready: boolean) => void }) {
   const [data, setData] = useState<StartDate | null>(null)
   const [input, setInput] = useState<string | null>(null)
   const [scan, setScan] = useState<ScanStatus | null>(null)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
+  const [dateConfirmed, setDateConfirmed] = useState(true)
   const load = useCallback(async () => { try { setData(await request<StartDate>('/settings/start-date')) } catch (e) { setMessage(String(e)) } }, [])
   const [today] = useState(() => localDate(new Date()))
   useEffect(() => {
     void request<StartDate>('/settings/start-date').then(setData).catch((e: unknown) => setMessage(String(e)))
     void request<ScanStatus>('/sources/scan').then(setScan).catch(() => {})
   }, [])
+  useEffect(() => {
+    onReadyChange?.(data !== null && dateConfirmed)
+  }, [data, dateConfirmed, onReadyChange])
   const running = scan?.state === 'running'
   useEffect(() => {
     if (!running) return
@@ -52,15 +56,21 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
   const value = input ?? saved ?? ''
   const from = value || null
   const save = async (next: string | null) => {
-    setPending(true); setMessage('')
+    if (inWizard) {
+      onReadyChange?.(false)
+      setDateConfirmed(false)
+    }
+    setPending(true); setMessage(inWizard ? '가져오기 시작일을 저장하는 중입니다.' : '')
     try {
       const result = await request<{ date: string | null; build: number | null }>('/settings/start-date', { date: next })
+      setData(current => current && { ...current, date: result.date })
+      setDateConfirmed(true)
       setInput(null); await load()
       const later = saved === null ? next !== null : next !== null && next > saved
       setMessage(result.build ? `지금 가져오기(#${result.build})를 시작했습니다. 빠졌던 메일을 가져오며 진행은 가져오기 탭에서 볼 수 있습니다.`
         : inWizard ? (next ? `${next}부터 가져옵니다.` : '모든 메일을 가져옵니다.')
           : later ? '저장했습니다. 이미 가져온 메일은 지우지 않고 검색·질문·메일함에서 숨깁니다.' : '저장했습니다.')
-    } catch (e) { setMessage(String(e)) }
+    } catch (e) { setMessage(inWizard ? `${e} 시작일 또는 전체를 다시 선택해 저장하세요.` : String(e)) }
     finally { setPending(false) }
   }
   // 마법사에서는 고르면 바로 저장한다(저장 버튼을 놓쳐 전부 가져오는 일을 막는다). 설정에서는 저장을 눌러야 적용한다.
@@ -94,6 +104,7 @@ export function StartDatePanel({ inWizard = false }: { inWizard?: boolean }) {
     <p>모든 PST와 Outlook에 같은 날짜를 씁니다. 그날부터 지금까지의 메일(받은 날짜, 없으면 보낸 날짜)을 가져옵니다. 비워 두면 전부 가져옵니다.</p></Titled>
     <div className="actions" role="group" aria-label="바로가기">{SHORTCUTS.map(([label, months]) => <button key={label} disabled={pending || !data} onClick={() => choose(monthsAgo(months))}>{label}</button>)}<button disabled={pending || !data} onClick={() => choose(null)}>전체</button></div>
     <label>시작일<input type="date" value={value} max={today} disabled={pending || !data} onChange={(e) => choose(e.target.value || null)} />{!inWizard && <FieldHint className="hint">시작일을 앞당기거나 비우면 저장할 때 빠졌던 메일을 바로 가져옵니다.</FieldHint>}</label>
+    {inWizard && !data && message && <button onClick={() => { setMessage(''); void load() }}>시작일 다시 불러오기</button>}
     <p role="status">{from ? `${from}부터 가져옵니다` : '전체 기간을 가져옵니다'}
       {toImport !== null && ` · 가져올 원본 메일 약 ${number(toImport)}통`}
       {estimate && ` · 검색 시작까지 ${duration(estimate.ready)} · 전체 처리 ${duration(estimate.total)}`}
