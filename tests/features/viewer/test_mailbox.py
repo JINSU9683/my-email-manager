@@ -75,7 +75,8 @@ def test_targets_counts_recent_real_mail_and_summary(mailbox: tuple) -> None:
     add_mail(store, 5, body=None)
     add_mail(store, 6)
     store.writer.execute(
-        "INSERT INTO mail_interpretation VALUES (2,'done','완료 요약','body','hash',NULL,NULL)"
+        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+        " VALUES (2,'done','완료 요약','body','hash')"
     )
     threads = page(client)
     mails = page(client, view="mail")
@@ -179,7 +180,8 @@ def test_index_hash_interpretation_completion_and_staleness(mailbox: tuple) -> N
     value = mail_input(conn, 1, "indexed")
     assert value is not None
     conn.execute(
-        "INSERT INTO mail_interpretation VALUES (1,'done','최종 요약','body',?,NULL,NULL)",
+        "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+        " VALUES (1,'done','최종 요약','body',?)",
         (value.input_hash,),
     )
     raw = _mail_raw_hash(conn, 1, {}, "")

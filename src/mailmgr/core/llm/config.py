@@ -132,6 +132,14 @@ _MAIL_INTERPRETATION_V10 = replace(
     "고유 식별자·날짜·기한·수치는 원문 표기 그대로 두고 다른 설명을 줄인다. "
     "relations는 처음 제공된 모든 파일 ID마다 하나씩 쓰고, 파일이 없으면 []로 쓴다.",
 )
+_MAIL_INTERPRETATION_V11 = replace(
+    _MAIL_INTERPRETATION_V10,
+    system_prompt=(_MAIL_INTERPRETATION_V10.system_prompt or "")
+    + " reply_to가 있으면 이 메일이 회신한 앞 메일(또는 인용 부분)이다. 참고 자료이며 요약 대상이 아니다. "
+    "summary는 이 메일이 새로 말한 것을 중심으로 쓰고, 무엇에 대한 회신인지를 앞에 짧게 붙인다. "
+    "reply_to의 내용은 이 메일이 받아들이거나 답한 대상을 밝히는 데 필요한 만큼만 쓰고, "
+    "reply_to가 알린 사실을 이 메일이 알린 것처럼 쓰지 않는다.",
+)
 
 
 LLM_MIGRATIONS = [
@@ -519,9 +527,10 @@ def load_stage(config: ConfigStore, stage: str) -> StageConfig:
     if row and stage in _INTERPRETATION_V8 and value.num_ctx == 8192:
         value = _upgrade_default_num_ctx(config, value, _INTERPRETATION_V8[stage])
     if row and stage == "mail_interpretation":
-        if value.num_ctx == 8192:
-            value = _upgrade_default_num_ctx(config, value, replace(_MAIL_INTERPRETATION_V10, num_ctx=8192))
-        for snapshot in (_MAIL_INTERPRETATION_V9, _MAIL_INTERPRETATION_V10):
+        for snapshot in (_MAIL_INTERPRETATION_V10, _MAIL_INTERPRETATION_V11):
+            if value.num_ctx == 8192:
+                value = _upgrade_default_num_ctx(config, value, replace(snapshot, num_ctx=8192))
+        for snapshot in (_MAIL_INTERPRETATION_V9, _MAIL_INTERPRETATION_V10, _MAIL_INTERPRETATION_V11):
             value = _upgrade_fields(config, value, snapshot, {"thinking": False, "response_format": "json"})
     swap = _endpoint_swap.get()
     if swap is not None:
