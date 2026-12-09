@@ -511,12 +511,3 @@ def header_writers(sender: str | None, segments: list[Segment]) -> list[str | No
         address = seg.header.sender_address if seg.header is not None else None
         writer = address.casefold() if address else None
     return out
-
-
-def written_offsets(sender: str | None, segments: list[Segment]) -> dict[str, set[int]]:
-    """사람(주소)마다 그 사람이 쓴 인용 머리에 적힌 시간대(UTC에서 동쪽으로 분)."""
-    out: dict[str, set[int]] = {}
-    for seg, writer in zip(segments, header_writers(sender, segments), strict=True):
-        if writer and seg.header is not None and seg.header.sent_offset is not None:
-            out.setdefault(writer, set()).add(seg.header.sent_offset)
-    return out
