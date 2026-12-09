@@ -34,6 +34,7 @@ from mailmgr.core.events import (
     unfinished_ids,
 )
 from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.markdown import tab_tables
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.ingestion.adapters.msg_file import parse_msg
 from mailmgr.features.ingestion.body import PICT_TOKEN_RE, Body, extract_body
@@ -402,6 +403,9 @@ class Normalizer:
             return split_html(body.html, to_md)
 
         segments = segments_of_text(body.text or "")
+        if body.source == "plain":
+            # 평문 회신이 인용한 HTML 표는 탭 줄로 남는다. 조각마다 Markdown 표로 바꾼다.
+            segments = [replace(s, text=tab_tables(s.text)) for s in segments]
         if not body.picts:
             return segments
         hashes = [self.blobs.put(p) if persist_images else hashlib.sha256(p).hexdigest() for p in body.picts]

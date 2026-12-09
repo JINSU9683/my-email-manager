@@ -11,7 +11,7 @@ import pytest
 from mailmgr.core.jobs import BatchContext, JobRunner, JobState
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.ingestion.capture import Capturer, Scan
-from mailmgr.features.ingestion.domain.props import PR_ATTACH_CONTENT_ID, AttachmentBag
+from mailmgr.features.ingestion.domain.props import PR_ATTACH_CONTENT_ID, PR_BODY, PR_HTML, AttachmentBag
 from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
@@ -99,6 +99,138 @@ def test_normalization_keeps_signature_images_in_raw_body_and_marks_their_use(en
             r[0]
             for r in conn.execute("SELECT blob_hash FROM body_image WHERE mail_id=? ORDER BY seq", (mid,))
         ] == [mixed, own, mixed, quoted]
+
+
+def _signoff_mail(cap, scan, folder, key, sender, minutes, text, cids, html_body=None) -> int:
+    images = "".join(f'<img src="cid:{cid}">' for cid in cids)
+    html = html_body or f"<html><body><p>{text}</p><p>감사합니다.</p><p>{images}</p></body></html>"
+    return put(
+        cap,
+        scan,
+        folder,
+        mail(
+            key,
+            subject=key,
+            sender=sender,
+            to=[LEE],
+            minutes=minutes,
+            html=html,
+            attachments=[
+                AttachmentBag({PR_ATTACH_CONTENT_ID: u(cid)}, blob_hash=d) for cid, d in cids.items()
+            ],
+        ),
+    )
+
+
+def test_image_after_closing_in_different_mails_of_one_sender_is_signature_image(env) -> None:
+    """글자 서명 없이 맺음말 뒤에 배너 그림만 두는 그림 서명(같은 사람, 서로 다른 글에서 반복)."""
+    store, cap, scan, folder = env
+    banner = store.blobs.put(b"large banner signature")
+    chart = store.blobs.put(b"content chart")
+    first = _signoff_mail(
+        cap,
+        scan,
+        folder,
+        "banner-1",
+        KIM,
+        10,
+        "시료 접수를 확인했습니다. 접수번호는 따로 안내드립니다.",
+        {"banner": banner},
+    )
+    resend = _signoff_mail(
+        cap,
+        scan,
+        folder,
+        "chart-1",
+        PARK,
+        20,
+        "이번 주 측정 결과 그래프를 아래에 붙입니다.",
+        {"chart": chart},
+    )
+    resend_again = _signoff_mail(
+        cap,
+        scan,
+        folder,
+        "chart-2",
+        PARK,
+        30,
+        "[재송부] 이번 주 측정 결과 그래프를 아래에 붙입니다.",
+        {"chart": chart},
+    )
+    second = _signoff_mail(
+        cap,
+        scan,
+        folder,
+        "banner-2",
+        KIM,
+        40,
+        "성적서가 발급되었습니다. 원본은 우편으로 보내드립니다.",
+        {"banner": banner},
+    )
+    quoting = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "banner-quote",
+            subject="RE: banner-1",
+            sender=LEE,
+            to=[KIM],
+            minutes=50,
+            html=html_reply(
+                "확인했습니다.",
+                [
+                    (
+                        KIM[0],
+                        KIM[1],
+                        "2026년 3월 2일 오전 9:10",
+                        'banner-1\n시료 접수를 확인했습니다.\n<img src="cid:b">',
+                    )
+                ],
+            ),
+            attachments=[AttachmentBag({PR_ATTACH_CONTENT_ID: u("b")}, blob_hash=banner)],
+        ),
+    )
+    conn = store.writer
+    with store.batch():
+        _norm(store, first, resend, resend_again, second, quoting)
+
+    marked = {(r[0], r[1]) for r in conn.execute("SELECT mail_id, blob_hash FROM signature_image")}
+    assert marked == {(first, banner), (second, banner), (quoting, banner)}
+
+
+def test_plain_reply_turns_quoted_tab_table_into_markdown_table(env) -> None:
+    """HTML 메일에 평문으로 회신하면 인용한 표가 탭 줄로 남는다(Outlook 평문 변환)."""
+    store, cap, scan, folder = env
+    bag = mail(
+        "plain-tab-table",
+        subject="RE: 볼륨 경고",
+        sender=KIM,
+        to=[PARK],
+        minutes=30,
+        html="",
+    )
+    del bag.props[PR_HTML]
+    bag.props[PR_BODY] = u(
+        "정리 마쳤습니다.\n\n"
+        "-----Original Message-----\n"
+        "From: 박지훈 <park@example.test>\n"
+        "Sent: Monday, March 2, 2026 9:06 AM\n"
+        "To: 김도윤 <kim@example.test>\n"
+        "Subject: 볼륨 경고\n\n"
+        "임계치를 넘은 볼륨입니다.\n"
+        "항목\t내용\n"
+        "장비명\tNAS-01\n"
+        "사용량\t91%\n"
+    )
+    mid = put(cap, scan, folder, bag)
+    with store.batch():
+        _norm(store, mid)
+
+    quoted = store.writer.execute(
+        "SELECT text_md FROM body_block WHERE mail_id=? AND kind='quote'", (mid,)
+    ).fetchone()[0]
+    assert "| 항목 | 내용 |\n|---|---|\n| 장비명 | NAS-01 |\n| 사용량 | 91% |" in quoted
 
 
 def test_late_original_merges_in_a_new_wave_and_can_be_undone(env) -> None:

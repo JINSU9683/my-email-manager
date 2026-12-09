@@ -170,6 +170,17 @@ def _block_line(line: str) -> bool:
     return text == "--" or _is_info(text)
 
 
+def is_closing_line(line: str) -> bool:
+    """맺음말("감사합니다", "Best regards,")이나 맺음 서명("이름 드림") 줄인가."""
+    text = _plain(line)
+    return bool(_CLOSING.search(text) or _SIGNOFF.match(text))
+
+
+def is_images_only(line: str) -> bool:
+    """그림 자리표시자만 있는 줄인가."""
+    return bool(line.strip()) and bool(_IMAGES_ONLY.fullmatch(line))
+
+
 def is_signature_block_line(line: str) -> bool:
     """서명 블록에 들 수 있는 줄(이름·연락처·조직·면책 문구·그림·표 행, `--`)인가."""
     return _block_line(line)

@@ -588,6 +588,21 @@ def test_gold_reader_preserves_origin_without_derivation_after_merge(store: Stor
     assert mail.derived_from_mail_id is None
 
 
+def test_gold_reader_counts_mail_signature_images_as_decorative(store: Store) -> None:
+    """크기로는 내용 그림이어도 그 메일의 서명 그림이면 앱은 장식처럼 해석·검색에서 뺀다."""
+    _insert(store)
+    q = store.writer.execute
+    q("INSERT INTO image(blob_hash, status, is_decorative) VALUES ('banner', 'ok', 0)")
+    q("INSERT INTO body_image(mail_id, seq, blob_hash, origin) VALUES (1, 0, 'banner', 'cid')")
+    q("INSERT INTO body_image(mail_id, seq, blob_hash, origin) VALUES (2, 1, 'banner', 'cid')")
+    q("INSERT INTO signature_image(mail_id, blob_hash) VALUES (1, 'banner')")
+
+    images = {mail.id: dict(mail.images) for mail in read_app_mails(store.writer)}
+
+    assert images[1]["banner"] is True
+    assert images[2] == {"logo": True, "banner": False}
+
+
 def test_command_reads_database_and_writes_report(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
