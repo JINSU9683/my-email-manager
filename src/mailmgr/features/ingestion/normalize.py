@@ -299,15 +299,17 @@ class Normalizer:
             "INSERT INTO mail_marker (mail_id, marker) VALUES (?, ?)",
             [(mail_id, m) for m in auto_markers(bag.text(PR_TRANSPORT_HEADERS))],
         )
-        self._place_restored(mail_id, blocks)
-        self._adopt_restored(mail)
-        if first:
-            self._late_tz_evidence(mail, bag.text(PR_TRANSPORT_HEADERS))
+        # 더는 인용되지 않는 옛 복원 메일을 먼저 지운다. 그 메일을 부모로 두던 복원 메일의 부모가 비면
+        # 아래 자리 잡기가 이번 인용 사슬로 다시 잇는다(다시 정규화가 처음 가져오기와 같은 사슬을 내게).
         for rid in previous_restored:
             if not self.conn.execute(
                 "SELECT 1 FROM body_block WHERE quoted_mail_id=? LIMIT 1", (rid,)
             ).fetchone():
                 self._delete_restored(rid, "restored_orphaned")
+        self._place_restored(mail_id, blocks)
+        self._adopt_restored(mail)
+        if first:
+            self._late_tz_evidence(mail, bag.text(PR_TRANSPORT_HEADERS))
         refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
         end = perf_counter()
@@ -782,7 +784,7 @@ class Normalizer:
         """복원된 메일을 스레드의 조상 자리에 둔다: 인용 순서상 다음(더 오래된) 인용의 메일이 부모다."""
         member = self._member(mail_id)
         chain = [b.quoted_mail_id for b in blocks if b.kind == "quote" and b.quoted_mail_id is not None]
-        placed = False
+        placed: set[int] = set()
         for i, qid in enumerate(chain):
             if not self.conn.execute("SELECT is_restored FROM mail WHERE id = ?", (qid,)).fetchone()[0]:
                 continue
@@ -790,9 +792,36 @@ class Normalizer:
                 continue
             parent = chain[i + 1] if i + 1 < len(chain) else None
             self._insert_member(qid, int(member["thread_id"]), parent, "quote")  # type: ignore[index]
-            placed = True
-        if placed and member is not None:
-            self._recompute_thread(int(member["thread_id"]))
+            placed.add(int(member["thread_id"]))  # type: ignore[index]
+        # 이미 자리 잡은 복원 메일의 부모가 비었으면(부모였던 복원 메일이 지워졌거나 더 짧은 인용에서 먼저
+        # 자리 잡음) 이 인용 사슬의 다음 인용으로 잇는다. 같은 스레드 안에서만 잇는다.
+        for i, qid in enumerate(chain[:-1]):
+            row = self._member(qid)
+            if row is None or row["parent_mail_id"] is not None or row["link_basis"] != "quote":
+                continue
+            parent_row = self._member(chain[i + 1])
+            if parent_row is None or parent_row["thread_id"] != row["thread_id"]:
+                continue
+            if qid in self._ancestors(chain[i + 1]):
+                continue  # 다른 메일이 반대 순서로 인용한 이상 자료: 순환을 만들지 않는다
+            self.conn.execute(
+                "UPDATE thread_member SET parent_mail_id=? WHERE mail_id=?", (chain[i + 1], qid)
+            )
+            placed.add(int(row["thread_id"]))
+        for tid in sorted(placed):
+            self._recompute_thread(tid)
+
+    def _ancestors(self, mail_id: int) -> set[int]:
+        """스레드 부모를 따라 올라간 메일(자기 포함)."""
+        seen: set[int] = set()
+        cur: int | None = mail_id
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            row = self._member(cur)
+            cur = (
+                int(row["parent_mail_id"]) if row is not None and row["parent_mail_id"] is not None else None
+            )
+        return seen
 
     def _adopt_restored(self, mail: sqlite3.Row) -> None:
         """늦게 들어온 원본: 이 메일과 머리가 맞는 복원된 메일을 이 메일로 바꾼다."""
