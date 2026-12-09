@@ -400,3 +400,62 @@ def test_a_late_root_keeps_the_thread_number_its_replies_already_had(store: Stor
         (reply, root),
     ).fetchall()
     assert {(r[0], r[1], r[2]) for r in rows} == {(reply, before, before), (root, before, before)}
+
+
+JEON = ("전혜수", "hyesu@example.test")
+_ORIGINAL_TEXT = "법인 차량 다섯 대에서 충전이 중간에 끊기는 현상이 반복됩니다. 점검 일정을 알려 주세요."
+
+
+@pytest.mark.parametrize("original_first", [True, False], ids=["original-first", "original-late"])
+def test_late_original_replaces_a_restoration_from_a_header_without_subject(
+    store: Store, original_first: bool
+) -> None:
+    """제목 없는 인용 머리(Gmail "…님이 작성:")로 복원한 메일은 인용한 메일의 제목을 빌려 쓴다. 원본이 늦게
+    들어와도 제목이 아니라 머리가 가진 보낸 사람·시각으로 원본을 알아보고 복원 메일을 원본으로 바꾼다. 원본이
+    먼저 있을 때와 같은 결과여야 한다(2026-12-10 v1.4.0 다시 가져오기 V12-I04-M05)."""
+    cap = Capturer(store.writer, store.blobs)
+    folder = cap.folder_id(1, "inbox", "받은 편지함")
+    scan = Scan(id=1, source_id=1, full=False)
+    norm = Normalizer(store.writer, store.blobs, local_tz=KST)
+
+    def original() -> int:
+        bag = mail(
+            "jeon-original",
+            subject="[긴급] 법인 차량 충전 끊김 현상 문의",
+            sender=JEON,
+            to=[PARK],
+            minutes=60,  # 2026-03-02 01:00Z = 3월 2일 (월) 오전 10:00 KST
+            html=f"<p>{_ORIGINAL_TEXT}</p>",
+        )
+        return put(cap, scan, folder, bag)
+
+    first = original() if original_first else None
+    reply = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "park-reply",
+            subject="충전 중단 차량 추가 발생 (완충 실패 7대)",
+            sender=PARK,
+            to=[JEON],
+            minutes=2000,
+            html=(
+                "<div>추가로 일곱 대가 완충에 실패했습니다.</div><div class=gmail_quote>"
+                "<div class=gmail_attr>2026년 3월 2일 (월) 오전 10:00, "
+                "전혜수 &lt;hyesu@example.test&gt;님이 작성:"
+                f"<br></div><blockquote class=gmail_quote><div>{_ORIGINAL_TEXT}</div></blockquote></div>"
+            ),
+        ),
+    )
+    if first is not None:
+        norm.normalize(first)
+    norm.normalize(reply)
+    late = first if first is not None else original()
+    if first is None:
+        norm.normalize(late)
+    quoted = store.writer.execute(
+        "SELECT quoted_mail_id FROM body_block WHERE mail_id=? AND kind='quote'", (reply,)
+    ).fetchall()
+    assert [r[0] for r in quoted] == [late]
+    assert store.writer.execute("SELECT COUNT(*) FROM mail WHERE is_restored=1").fetchone()[0] == 0

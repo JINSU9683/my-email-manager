@@ -865,9 +865,12 @@ class Normalizer:
             (mail["sent_at"], QUOTE_TIME_WINDOW_S, mail["sender_address"], mail["sender_name"]),
         ).fetchall()
         for r in rows:
-            if normalize_subject(r["subject"]) != normalize_subject(mail["subject"]):
-                continue
             rid = int(r["id"])
+            # 제목은 인용 머리에 제목이 있을 때만 맞춘다(원본 찾기 `_header_hits`와 같은 규칙). 제목 없는
+            # 머리로 복원한 메일은 인용한 메일의 제목을 빌려 써서, 원본과 제목이 달라도 같은 발송이다.
+            said = self._header_subjects(rid)
+            if said and normalize_subject(mail["subject"]) not in said:
+                continue
             quoting = [
                 int(x["mail_id"])
                 for x in self.conn.execute(
@@ -883,6 +886,17 @@ class Normalizer:
             self._delete_restored(rid, "restored_replaced", by=mail["id"])
             for q in quoting:
                 publish(self.conn, MAIL_NORMALIZED, {"mail_id": q})
+
+    def _header_subjects(self, rid: int) -> set[str]:
+        """이 복원 메일을 인용한 머리들이 적은 제목(정규화). 제목 없는 머리만 있으면 빈 집합."""
+        subjects = set()
+        for row in self.conn.execute(
+            "SELECT quote_header FROM body_block WHERE quoted_mail_id = ? AND quote_header IS NOT NULL",
+            (rid,),
+        ):
+            if subject := normalize_subject(parse_header(row[0]).subject):
+                subjects.add(subject)
+        return subjects
 
     def _delete_restored(self, rid: int, reason: str, **extra: Any) -> None:
         row = self._mail(rid)
