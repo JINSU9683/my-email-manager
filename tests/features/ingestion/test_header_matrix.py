@@ -44,6 +44,10 @@ NAMES = {
     "groupware": Names("보낸이(From)", "날 짜", "받는이", "참 조", "제 목", "2026-11-09 오후 3:38"),
     "zh": Names("发件人", "发送时间", "收件人", "抄送", "主题", "2026年11月9日 15:38"),
     "ja": Names("差出人", "送信日時", "宛先", "CC", "件名", "2026年11月9日 15:38"),
+    # 유럽 로캘 Outlook(2026-12-09): 로캘마다 항목 이름과 월·요일 이름이 다르다
+    "de": Names("Von", "Gesendet", "An", "Cc", "Betreff", "Montag, 9. November 2026 15:38"),
+    "fr": Names("De", "Envoyé", "À", "Cc", "Objet", "lundi 9 novembre 2026 15:38"),
+    "es": Names("De", "Enviado el", "Para", "CC", "Asunto", "lunes, 9 de noviembre de 2026 15:38"),
 }
 EXTRAS: dict[str, tuple[str, ...]] = {
     "none": (),
@@ -293,6 +297,11 @@ DATES = (
     "2026년 11월 9일 (월) 오후 3시 38분",
     "Monday, November 9, 2026 3:38 PM-4:00 PM",
     "2026년 11월 9일 월요일 오후 3:38~오후 4:00",
+    "Montag, 9. November 2026 15:38",
+    "Mo., 9. Nov. 2026 um 15:38",
+    "lundi 9 novembre 2026 15:38",
+    "9 nov. 2026 à 15:38",
+    "lunes, 9 de noviembre de 2026 15:38",
 )
 # (값, 보낸 사람 (이름, 주소), 담당자 이름)
 SENDERS = (
@@ -343,3 +352,9 @@ def test_header_value_matrix(container: str) -> None:
             if found:
                 failures.append(f"{date} / {value}: {'; '.join(found)}")
     assert not failures, "\n".join(failures)
+
+
+def test_french_outlook_space_before_colon() -> None:
+    # 프랑스어 Outlook은 콜론 앞에 공백을 둔다("De :")
+    rows = [f"{name}\u00a0: {html_lib.escape(value)}" for name, value in fields(NAMES["fr"])]
+    assert problems(split(html_border_paragraphs(rows))) == []

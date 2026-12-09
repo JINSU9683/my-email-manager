@@ -380,3 +380,29 @@ def test_header_with_deeper_quoted_body_keeps_the_body() -> None:
     assert len(quotes) == 1
     assert quotes[0].header is not None and quotes[0].header.sender_address == "lena@x.example"
     assert quotes[0].text.strip() == "Anna, Q3 is 40%."
+
+
+def test_bare_gt_line_inside_header_quote_stays_quoted_body() -> None:
+    # Outlook식 머리 블록 인용 안의 머리 없는 `>` 줄(메뉴 경로)은 인용된 사람이 쓴 글이다(2026-12-09).
+    # 전에는 그 줄이 머리 없는 인용으로 잘리고 뒤 글이 새 본문 조각으로 나왔다.
+    text = (
+        "확인했습니다.\n\n"
+        "보낸 사람: 가상인 <sender@example.test>\n"
+        "보낸 날짜: 2026년 11월 9일 월요일 오후 3:38\n"
+        "받는 사람: 독자 <reader@example.test>\n"
+        "제목: 점검 안내\n\n"
+        "점검표를 내 주세요.\n"
+        "> 포털 > 보안 > 점검표\n"
+        "예외 목록은 따로 냅니다."
+    )
+    segs = split_text(text)
+    assert [s.kind for s in segs] == ["new", "quote"]
+    assert segs[1].text.endswith("예외 목록은 따로 냅니다.")
+    assert "> 포털 > 보안 > 점검표" in segs[1].text
+
+
+def test_deeper_gt_level_inside_gt_quote_is_still_split() -> None:
+    # `>` 겹으로 표시된 인용 안의 더 깊은 겹은 지금처럼 인용으로 나눈다
+    text = "답장\n\nOn Mon, Nov 9, 2026 at 3:38 PM 가상인 <sender@example.test> wrote:\n> 첫 겹\n> > 둘째 겹"
+    segs = split_text(text)
+    assert [s.kind for s in segs] == ["new", "quote", "quote"]
