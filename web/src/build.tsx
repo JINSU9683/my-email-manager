@@ -189,7 +189,7 @@ function InterpretationParallelPanel() {
   }
   return <section className="card setup-form"><Titled title="외부 API 동시 처리 수">
     <p>AI 정리 단계(이미지·첨부 설명·스레드 카드·메일 요약)가 모두 사내·외부 API 연결을 쓰면 여러 항목을 동시에 정리합니다. 로컬 Ollama를 쓰는 단계가 하나라도 있으면 한 항목씩 합니다. 등재 판정도 사내·외부 API 연결을 쓰면 다음 메일 여러 통을 동시에 판정합니다. 요청 수는 연결의 분당 요청 수 한도를 넘지 않습니다.</p></Titled>
-    <label>동시 처리 수(1~16)<input type="number" min={1} max={16} step={1} value={value} disabled={pending || !data} onChange={(e) => setInput(e.target.value)} /></label>
+    <label>동시 처리 수(1~32)<input type="number" min={1} max={32} step={1} value={value} disabled={pending || !data} onChange={(e) => setInput(e.target.value)} /></label>
     <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>동시 처리 수 저장</button></div>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>

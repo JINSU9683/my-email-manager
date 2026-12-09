@@ -34,6 +34,7 @@ from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import PARALLEL_KEY, WINDOW_KEY, backlog, load_parallel, load_schedule
 from mailmgr.app.llm_trials import Trials
+from mailmgr.core.config.models import MAX_LANES
 from mailmgr.core.config.start_date import load_cutoff, load_start_date, save_start_date
 from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.jobs.wait import rate_waits
@@ -229,7 +230,7 @@ class StartDateIn(BaseModel):
 
 
 class ParallelIn(BaseModel):
-    parallel: int = Field(ge=1, le=16, strict=True)
+    parallel: int = Field(ge=1, le=MAX_LANES, strict=True)
 
 
 class WindowIn(BaseModel):

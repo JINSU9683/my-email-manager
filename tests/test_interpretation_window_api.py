@@ -286,7 +286,11 @@ def test_parallel_setting_defaults_to_sixteen_and_rejects_out_of_range(tmp_path:
         }
         assert client.get("/api/settings/interpretation-parallel").json() == {"parallel": 9}
         assert load_parallel(default_config_store()) == 9
-        for bad in (0, 17, "4"):
+        assert client.post("/api/settings/interpretation-parallel", json={"parallel": 32}).json() == {
+            "parallel": 32
+        }
+        assert load_parallel(default_config_store()) == 32
+        for bad in (0, 33, "4"):
             assert (
                 client.post("/api/settings/interpretation-parallel", json={"parallel": bad}).status_code
                 == 422

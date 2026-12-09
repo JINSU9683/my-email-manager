@@ -34,10 +34,14 @@ class WeeklyWindow(ConfigModel):
     weekend: Window
 
 
+# 외부 API 해석의 최대 동시 처리 칸 수(첨부 설계 "동시 처리 수", 2026-12-09 16 → 32)
+MAX_LANES = 32
+
+
 class Interpretation(ConfigModel):
     window: Window | WeeklyWindow = Field(default_factory=Window)
     # 해석 단계가 모두 사내·외부 API일 때 동시에 해석할 항목 수(첨부 설계 "외부 API 동시 해석").
-    parallel: int = Field(default=16, ge=1, le=16, strict=True)
+    parallel: int = Field(default=16, ge=1, le=MAX_LANES, strict=True)
 
 
 class Attachments(ConfigModel):

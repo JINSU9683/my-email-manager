@@ -26,7 +26,7 @@ function errorMessage(status: number, detail: unknown, url = ''): string {
       }
       if (key === 'rpm') return '분당 요청 수: 1~10000 사이의 정수를 입력하거나 비워 두세요'
       // 칸마다 허용 범위를 알린다(2026-11-26 e2e: "입력 형식을 확인하세요"만 보였다).
-      if (key === 'parallel') return '동시 처리 수: 1~16 사이의 정수를 입력하세요'
+      if (key === 'parallel') return '동시 처리 수: 1~32 사이의 정수를 입력하세요'
       if (key === 'required_gb') return '필요 GB: 0~128 사이의 수를 입력하세요'
       if (key === 'thinking_budget') return '생각 한도: 128~131072 사이의 정수를 입력하거나 비워 두세요'
       if (url === '/settings/interpretation-window' || url === '/settings/interpretation-schedule') {

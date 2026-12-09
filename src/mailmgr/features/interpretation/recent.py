@@ -13,6 +13,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
+from mailmgr.core.config.models import MAX_LANES
 from mailmgr.core.config.start_date import in_range
 from mailmgr.core.events import MAIL_INTERPRETED, THREAD_INTERPRETED, publish
 from mailmgr.core.jobs import (
@@ -274,7 +275,7 @@ class RecentJob:
         gateway = self.mails.gateway
         if gateway is None:
             return 1
-        lanes = max(1, min(16, int(self.parallel())))
+        lanes = max(1, min(MAX_LANES, int(self.parallel())))
         if lanes > 1 and any(
             load_stage(gateway.config, stage).endpoint == LOCAL_ENDPOINT for stage in PARALLEL_STAGES
         ):
@@ -295,7 +296,7 @@ class RecentJob:
             for key, need in queue:
                 if need.thread:
                     if self._pool is None:
-                        self._pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="interpret")
+                        self._pool = ThreadPoolExecutor(max_workers=MAX_LANES, thread_name_prefix="interpret")
                     # 멈춤 확인은 작업 스레드의 DB 연결을 쓰므로 여기서만 부르고 칸에는 신호만 준다.
                     # 칸이 직접 부르면 SQLite가 거부해 모든 항목이 실패로 기록됐다(2026-11-26 e2e).
                     self._running[key] = self._pool.submit(need.work, self._stopped.is_set)

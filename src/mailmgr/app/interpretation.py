@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from mailmgr.core.config import ConfigStore, default_config_store
+from mailmgr.core.config.models import MAX_LANES
 from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.features.interpretation.domain.window import InterpretationSchedule, InterpretationWindow
 from mailmgr.features.interpretation.recent import pending_work
@@ -43,7 +44,7 @@ def load_parallel(config: ConfigStore) -> int:
     value = config.get(PARALLEL_KEY, DEFAULT_PARALLEL)
     return (
         value
-        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 16
+        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_LANES
         else DEFAULT_PARALLEL
     )
 
