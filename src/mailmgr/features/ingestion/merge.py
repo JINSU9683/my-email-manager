@@ -13,7 +13,7 @@ from itertools import combinations
 from mailmgr.core.events import MAIL_NORMALIZED, THREAD_INTERPRETED, publish
 from mailmgr.core.store import now_utc
 from mailmgr.features.ingestion.domain.quotes import is_forward_subject, normalize_subject
-from mailmgr.features.ingestion.domain.same_send import Send, body_key, unique_send
+from mailmgr.features.ingestion.domain.same_send import Send, body_key, body_keys, unique_send
 
 _RESTORATION_TABLES = (
     "mail",
@@ -25,6 +25,8 @@ _RESTORATION_TABLES = (
     "thread_member",
     "thread_origin",
 )
+# 자동 합치기는 두 스레드의 가장 가까운 원본 메일끼리 이 시간 안이어야 한다(설계 2026-12-09 결정 2).
+AUTOMATIC_MERGE_GAP = timedelta(hours=72)
 
 
 def next_mail_id(conn: sqlite3.Connection) -> int:
@@ -81,6 +83,15 @@ class _Thread:
     def start(self) -> Send:
         return min(self.originals.values(), key=lambda send: send.sent_at)
 
+    @property
+    def end(self) -> Send:
+        return max(self.originals.values(), key=lambda send: send.sent_at)
+
+
+def _gap(left: _Thread, right: _Thread) -> timedelta:
+    """Time between the closest originals of two threads; zero when their periods overlap."""
+    return max(left.start.sent_at - right.end.sent_at, right.start.sent_at - left.end.sent_at, timedelta(0))
+
 
 def _read_threads(conn: sqlite3.Connection) -> dict[int, _Thread]:
     threads: dict[int, _Thread] = {}
@@ -88,15 +99,15 @@ def _read_threads(conn: sqlite3.Connection) -> dict[int, _Thread]:
     origin: dict[int, int] = {}
     for row in conn.execute(
         "SELECT m.id, m.subject, m.sender_name, m.sender_address, m.sent_at,"
-        " b.new_body_md, m.is_restored, COALESCE(o.thread_id, tm.thread_id),"
+        " b.new_body_md, b.signature_md, m.is_restored, COALESCE(o.thread_id, tm.thread_id),"
         " EXISTS(SELECT 1 FROM mail_marker mm WHERE mm.mail_id=m.id)"
         " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
         " LEFT JOIN thread_member tm ON tm.mail_id=m.id"
         " LEFT JOIN thread_origin o ON o.mail_id=m.id"
         " WHERE m.sent_at IS NOT NULL AND m.embedded_in_attachment_id IS NULL"
     ):
-        mid, subject, name, address, sent, body, restored, tid, automatic = row
-        send = Send(subject, name, address, datetime.fromisoformat(sent), body)
+        mid, subject, name, address, sent, body, signature, restored, tid, automatic = row
+        send = Send(subject, name, address, datetime.fromisoformat(sent), body, signature or "")
         send_by_id[mid] = send
         if not restored and tid is not None:
             branch = threads.setdefault(tid, _Thread(tid))
@@ -118,7 +129,8 @@ def _read_threads(conn: sqlite3.Connection) -> dict[int, _Thread]:
         if owner not in origin or target not in send_by_id:
             continue
         branch = threads[origin[owner]]
-        if body_key(text) != body_key(send_by_id[target].body):
+        # 인용한 프로그램이 서명을 뺐어도 같은 원본 인용이다(설계 2026-12-09 결정 3).
+        if body_key(text) not in body_keys(send_by_id[target]):
             continue
         branch.quotes[target] = send_by_id[target]
         if first and branch.originals[owner] is branch.start:
@@ -336,7 +348,7 @@ def reconcile(
                     and degrees[left.id] == degrees[right.id] == 1
                     and bool(union)
                     and len(left.people & right.people) / len(union) >= 0.5
-                    and abs(left.start.sent_at - right.start.sent_at) <= timedelta(hours=48)
+                    and _gap(left, right) <= AUTOMATIC_MERGE_GAP
                     and not (left.marked_automatic or right.marked_automatic)
                     and representative(conn, left.id) == left.id
                     and representative(conn, right.id) == right.id

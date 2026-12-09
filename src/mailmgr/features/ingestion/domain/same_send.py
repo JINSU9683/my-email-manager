@@ -19,6 +19,7 @@ class Send:
     address: str | None
     sent_at: datetime
     body: str
+    signature: str = ""
 
 
 def body_key(text: str) -> str:
@@ -29,17 +30,33 @@ def body_key(text: str) -> str:
     return "\x1f".join(["".join(normalize_line(line) for line in text.splitlines()), *literals])
 
 
+def body_keys(send: Send) -> frozenset[str]:
+    """Keys of the whole new body and, when its signature is known, of the body without it.
+
+    A quoting program may drop the sender's signature, so either form identifies the send.
+    """
+    keys = {body_key(send.body)}
+    text, signature = send.body.strip(), send.signature.strip()
+    if signature and text.endswith(signature) and (bare := body_key(text[: -len(signature)])):
+        keys.add(bare)
+    return frozenset(keys)
+
+
+def _meaningful(keys: frozenset[str]) -> frozenset[str]:
+    return frozenset(key for key in keys if sum(c.isalnum() for c in key) >= 12)
+
+
 def unique_send(send: Send, candidates: Iterable[tuple[int, Send]]) -> int | None:
-    """Match title and full body within the time limit, with a unique compatible identity."""
-    title, body = normalize_subject(send.subject), body_key(send.body)
-    if not title or sum(c.isalnum() for c in body) < 12:
+    """Match title and full body (with or without signature) within the time limit, uniquely."""
+    title, bodies = normalize_subject(send.subject), _meaningful(body_keys(send))
+    if not title or not bodies:
         return None
     compatible = [
         (ident, other)
         for ident, other in candidates
         if abs((send.sent_at - other.sent_at).total_seconds()) <= SAME_SEND_SECONDS
         and normalize_subject(other.subject) == title
-        and body_key(other.body) == body
+        and bodies & _meaningful(body_keys(other))
     ]
     matches = [
         ident
