@@ -217,3 +217,55 @@ def test_custom_anchor_literal_case_and_horizontal_space() -> None:
 def test_custom_anchor_does_not_match_an_email_address() -> None:
     body = "자료입니다.\n\n@홍길동 <mailto:contact@sub.example.test>"
     assert strip_signature(body, ("example.test",)) == body
+
+
+# ── 서명 블록 끝의 한국어 면책 문구, 여러 사람 연락처 명단(2026-12-09) ─────────────
+NAME_BLOCK = (
+    "**가상인 대리**\n\n예시계전㈜ | 교정사업부\n\nsender@example.test\n\nwww.example.test\n\n"
+    "![이미지](img:" + "b" * 64 + ")"
+)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "본 메일은 예시계전㈜의 업무 연락용이며, 수신 대상이 아닌 경우 발신자에게 알려 주시기 바랍니다.",
+        "이 메일이 잘못 전송된 경우 즉시 삭제해 주시기 바랍니다.",
+        "If you have received this email in error, please notify the sender and delete it.",
+    ],
+    ids=["not-intended-recipient", "sent-in-error-ko", "received-in-error-en"],
+)
+def test_sentence_shaped_disclaimer_closes_the_signature_block(notice: str) -> None:
+    # 면책 문구는 "…바랍니다."처럼 문장으로 끝나도 서명 블록의 끝 줄이다
+    body = f"자료 확인했습니다. 일정은 다음 주에 맞추겠습니다.\n\n{NAME_BLOCK}\n\n{notice}"
+    assert signature_of(body) == f"{NAME_BLOCK}\n\n{notice}"
+
+
+def test_closing_request_sentence_is_not_a_disclaimer() -> None:
+    # 발신자 안내가 아니라 본문 끝의 요청 문장은 그대로 본문이다
+    body = (
+        "자료 확인 부탁드립니다.\n\n**가상인 대리**\n\n예시계전㈜ | 교정사업부\n\n"
+        "검토 후 회신 주시기 바랍니다."
+    )
+    assert signature_of(body) == ""
+
+
+ROSTER = (
+    "--\n\n예시 사내 동호회 운영진\n\n"
+    "회장 가상일 과장 | 설계팀 | T. 031-000-0001 | one@example.test\n\n"
+    "총무 가상이 연구원 | 시험팀 | T. 031-000-0002 | two@example.test\n\n"
+    "장비 가상삼 선임연구원 | 생산팀 | T. 031-000-0003 | three@example.test"
+)
+
+
+def test_contact_roster_of_several_people_is_body_not_signature() -> None:
+    # 여러 사람의 주소를 줄마다 적은 명단은 보낸 사람 서명이 아니라 본문 안내다("--" 뒤라도)
+    body = f"행사 안내드립니다. 문의는 아래 연락처로 해 주세요.\n\n{ROSTER}"
+    assert signature_of(body) == ""
+    anchored = ROSTER.replace("T. 031-000-0001", "T +82-31-000-0001")
+    assert signature_of(f"행사 안내드립니다.\n\n{anchored}") == ""
+
+
+def test_one_persons_signature_with_the_same_address_twice_is_kept() -> None:
+    sig = "--\n\n가상인 과장\n\n예시모빌리티㈜ 설계팀\n\nsender@example.test\n\n<mailto:SENDER@example.test>"
+    assert signature_of(f"확인했습니다.\n\n{sig}") == sig

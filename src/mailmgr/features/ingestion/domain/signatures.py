@@ -120,9 +120,12 @@ _CONTACT = re.compile(
     r"(?:\b|$|\s)",
     re.I,
 )
+# 면책 문구: 기밀·수신 대상 아님·잘못 받은 경우 발신자에게 알림·삭제 요청. "…바랍니다."처럼 문장으로 끝나도
+# 서명 블록 끝 줄이다(2026-12-09: "수신 대상"·"발신자에게"·"잘못 전송" 꼴과 영어 "received … in error" 추가).
 _NOTICE = re.compile(
-    r"기밀|수신인|수신자|무단|법적|보호되는 정보|confidential|intended (?:solely|only)|privileged|disclaimer"
-    r"|unauthori[sz]ed",
+    r"기밀|수신인|수신자|수신\s*대상|발신자에게|잘못\s*(?:전달|전송|발송|송신|수신)|무단|법적|보호되는 정보"
+    r"|confidential|intended (?:solely|only)|privileged|disclaimer|unauthori[sz]ed"
+    r"|received this (?:e-?mail|message|communication) in error",
     re.I,
 )
 _IMAGES_ONLY = re.compile(r"(?:\s*!\[[^\]]*\]\([^)]*\))+\s*")
@@ -213,10 +216,32 @@ def _signature_block(body_md: str) -> str:
     return "\n".join(lines[start:]).strip()
 
 
+_ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def _is_roster(block: str) -> bool:
+    """여러 사람의 주소를 줄마다 적은 연락처 명단인가(2026-12-09).
+
+    서명은 보낸 사람 한 사람의 연락처다. 서로 다른 주소가 두 줄 이상에 나뉘어 있으면 행사 운영진·담당자
+    안내처럼 본문이 소개하는 명단으로 보고 서명으로 떼지 않는다(`--` 구분자 뒤라도). 같은 주소를
+    `mailto:`로 한 번 더 적은 한 사람 서명은 그대로 서명이다.
+    """
+    seen: set[str] = set()
+    lines_with_new = 0
+    for line in block.split("\n"):
+        found = {a.casefold() for a in _ADDRESS.findall(line)} - seen
+        if found:
+            lines_with_new += 1
+            seen |= found
+    return len(seen) >= 2 and lines_with_new >= 2
+
+
 def signature_of(body_md: str, anchors: tuple[str, ...] = ()) -> str:
-    """새 본문 끝의 서명 접미부. 앵커 규칙이 먼저고, 앵커가 없으면 서명 블록 규칙을 쓴다."""
+    """새 본문 끝의 서명 접미부. 앵커 규칙이 먼저고, 앵커가 없으면 서명 블록 규칙을 쓴다.
+
+    찾은 블록이 여러 사람 연락처 명단이면 서명이 아니다(`_is_roster`).
+    """
     body_md = body_md.replace("\r\n", "\n")
     start = _anchored_start(body_md, anchors)
-    if start is not None:
-        return body_md[start:].strip()
-    return _signature_block(body_md)
+    sig = body_md[start:].strip() if start is not None else _signature_block(body_md)
+    return "" if sig and _is_roster(sig) else sig

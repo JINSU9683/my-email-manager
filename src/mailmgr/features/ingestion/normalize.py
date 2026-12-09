@@ -57,7 +57,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     written_offsets,
 )
 from mailmgr.features.ingestion.domain.same_send import Send, same_restorations
-from mailmgr.features.ingestion.domain.signature_boundary import split_signed_tails
+from mailmgr.features.ingestion.domain.signature_boundary import merge_pasted_headers, split_signed_tails
 from mailmgr.features.ingestion.domain.signatures import signature_of
 from mailmgr.features.ingestion.domain.threads import (
     conversation_key,
@@ -372,6 +372,7 @@ class Normalizer:
         segments = self._split_body(mail_id, body, images, persist_images=persist_images)
         mail = self._mail(mail_id)
         sender = Person(mail["sender_name"], mail["sender_address"]) if mail is not None else None
+        segments = merge_pasted_headers(segments, sender, self.signature_anchors)
         return split_signed_tails(segments, sender, self.signature_anchors)
 
     def _split_body(

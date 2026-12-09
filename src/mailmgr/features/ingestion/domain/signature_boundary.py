@@ -5,6 +5,11 @@
 이 조각의 본문·서명으로 섞이던 것을 막는다(v1.3.2 QO-0043·0061·0075). 세 조건(쓴 사람 서명, 뒤 글, 다른
 사람 서명)이 모두 있을 때만 나눈다. 나뉜 인용은 원본에도 머리가 없어 `header_absent`로 표시한다(2026-12-06
 사용자 결정: 파싱 실패가 아니라 원본에 없음).
+
+반대 방향(2026-12-09, `merge_pasted_headers`): 안쪽 인용 머리 아래 글이 머리 보낸 사람이 아니라 바깥 조각을 쓴
+사람의 서명으로 끝나고 바깥 조각에는 서명이 없으면, 그 머리는 쓴 사람이 다른 메일의 머리와 글을 자기 본문에
+붙여 넣은 것이다. 이때는 안쪽 조각을 머리 글째 바깥 조각에 다시 합친다. 진짜 인용이면 머리 아래 글은 머리
+보낸 사람의 서명으로 끝나거나 서명이 없고, 바깥 쓴 사람의 서명은 머리보다 위에 온다.
 """
 
 from __future__ import annotations
@@ -86,4 +91,36 @@ def split_signed_tails(
         out.append(
             Segment("quote", "\n".join(lines[cut:]).strip("\n"), None, seg.raw_html, header_absent=True)
         )
+    return out
+
+
+def _pasted(outer: Segment, inner: Segment, mail_sender: Person | None, anchors: tuple[str, ...]) -> bool:
+    """inner 머리가 outer 쓴 사람이 붙여 넣은 글인가: 서명 소유자 근거가 분명할 때만 참."""
+    if inner.kind != "quote" or inner.header is None:
+        return False
+    author = _author(outer, mail_sender)
+    mine = _marks(author) if author is not None else ()
+    theirs = _marks(Person(inner.header.sender_name, inner.header.sender_address))
+    if not mine or not theirs or set(mine) & set(theirs):
+        return False  # 쓴 사람이나 머리 보낸 사람을 모르거나 같은 사람이면 서명으로 가를 수 없다
+    if signature_of(outer.text, anchors):
+        return False  # 바깥 쓴 사람의 서명이 이미 머리 위에 있다: 진짜 인용
+    sig = signature_of(inner.text, anchors)
+    return bool(sig) and _names_any(sig, mine) and not _names_any(sig, theirs)
+
+
+def merge_pasted_headers(
+    segments: list[Segment], mail_sender: Person | None, anchors: tuple[str, ...] = ()
+) -> list[Segment]:
+    """바깥 쓴 사람의 서명으로 끝나는 안쪽 인용 조각을 머리 글째 바로 앞 조각에 합친다."""
+    out: list[Segment] = []
+    for seg in segments:
+        if out and seg.header is not None and _pasted(out[-1], seg, mail_sender, anchors):
+            outer = out.pop()
+            text = "\n\n".join(
+                part.strip("\n") for part in (outer.text, seg.header.raw, seg.text) if part.strip()
+            )
+            out.append(Segment(outer.kind, text, outer.header, outer.raw_html, outer.header_absent))
+            continue
+        out.append(seg)
     return out
