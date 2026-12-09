@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
@@ -956,6 +957,16 @@ class Normalizer:
             if t is not None and t not in claimed:
                 tid[s] = t
                 claimed.add(t)
+        # 늦게 들어온 뿌리처럼 시작 메일에 예전 번호가 없으면 구성원이 가장 많이 속했던 번호를 이어 쓴다.
+        # 번호가 바뀌면 그 번호를 대표로 둔 스레드 합치기가 빈 번호를 가리켜 대표가 갈린다.
+        for s in starts:
+            if s in tid:
+                continue
+            counts = Counter(old[m] for m, start in start_of.items() if start == s and m in old)
+            free = [t for t, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if t not in claimed]
+            if free:
+                tid[s] = free[0]
+                claimed.add(free[0])
         for s in starts:
             if s not in tid:
                 cur = self.conn.execute("INSERT INTO thread (conversation_key) VALUES (NULL)")

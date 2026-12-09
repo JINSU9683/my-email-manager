@@ -151,7 +151,10 @@ def test_ai_index_links_card_list_and_is_stable_across_runs(env: Env) -> None:
     assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in cards.root.rglob("*.md")}
 
 
-def test_new_start_mail_changes_thread_id_and_card_is_made_again(env: Env) -> None:
+def test_late_start_mail_keeps_thread_id_and_card(env: Env) -> None:
+    """회신이 먼저 스레드와 카드를 받은 뒤 뿌리 메일이 늦게 들어와도 스레드 번호와 카드는 그대로다.
+    카드는 구성원 변화로 다시 만들 대상이 될 뿐 옛 번호로 지워지지 않는다(스레드 병합 설계 "원래 소속과
+    관리용 소속", 2026-12-09 v1.4.0 G2: 번호가 바뀌면 그 번호를 대표로 둔 병합이 갈린다)."""
     from mailmgr.features.ingestion.normalize import Normalizer
 
     env.add(1)
@@ -168,14 +171,12 @@ def test_new_start_mail_changes_thread_id_and_card_is_made_again(env: Env) -> No
     Normalizer(env.c, env.store.blobs).rebuild_threads(
         env.c.execute("SELECT * FROM mail WHERE id=2").fetchone()
     )
-    tid = env.c.execute("SELECT thread_id FROM thread_member WHERE mail_id=1").fetchone()[0]
-    assert tid != 1
-    assert env.card(1) is None
-    env.make(tid)
+    members = env.c.execute("SELECT mail_id, thread_id FROM thread_member ORDER BY mail_id").fetchall()
+    assert [tuple(r) for r in members] == [(1, 1), (2, 1)]
+    assert env.card(1) is not None
     cards = writer(env)
-    assert cards.prune() == [1]
-    cards.render(tid)
-    assert cards.exists(tid) and not (cards.root / cards.relative(1)).exists()
+    assert cards.prune() == []
+    assert cards.exists(1)
 
 
 def test_renormalize_with_same_start_mail_keeps_thread_id_and_card(env: Env) -> None:

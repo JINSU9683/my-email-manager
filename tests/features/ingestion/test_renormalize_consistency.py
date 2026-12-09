@@ -350,3 +350,53 @@ def test_renormalizing_a_quoter_whose_old_thread_is_dropped_keeps_its_restored_c
     }
     assert threads == {shared}
     assert store.writer.execute("SELECT 1 FROM thread WHERE id=?", (apart,)).fetchone() is None
+
+
+def test_a_late_root_keeps_the_thread_number_its_replies_already_had(store: Store) -> None:
+    """회신이 먼저 들어와 스레드를 받은 뒤 그 대화의 원본(뿌리)이 늦게 들어와도 스레드 번호는 그대로다.
+    시작 메일에 예전 번호가 없으면 구성원이 속했던 번호를 이어 쓴다. 번호가 바뀌면 그 번호를 대표로 둔
+    스레드 합치기가 빈 번호를 가리켜 갈린다(설계 "원래 소속과 관리용 소속", 2026-12-09 v1.4.0 G2)."""
+    cap = Capturer(store.writer, store.blobs)
+    folder = cap.folder_id(1, "inbox", "받은 편지함")
+    scan = Scan(id=1, source_id=1, full=False)
+    norm = Normalizer(store.writer, store.blobs, local_tz=KST)
+    reply = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "reply",
+            subject=f"RE: {SUBJECT}",
+            sender=PARK,
+            to=[CHOI],
+            minutes=1500,
+            html="<p>권선 공급은 8월 셋째 주에 가능합니다.</p>",
+            ci=ci_child(ci_root("late"), 1),
+        ),
+    )
+    norm.normalize(reply)
+    before = store.writer.execute("SELECT thread_id FROM thread_member WHERE mail_id=?", (reply,)).fetchone()[
+        0
+    ]
+
+    root = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "root",
+            subject=SUBJECT,
+            sender=CHOI,
+            to=[PARK],
+            minutes=1000,
+            html="<p>권선 공급 일정을 확인 부탁드립니다.</p>",
+            ci=ci_root("late"),
+        ),
+    )
+    norm.normalize(root)
+    rows = store.writer.execute(
+        "SELECT tm.mail_id, tm.thread_id, o.thread_id FROM thread_member tm"
+        " JOIN thread_origin o ON o.mail_id = tm.mail_id WHERE tm.mail_id IN (?, ?)",
+        (reply, root),
+    ).fetchall()
+    assert {(r[0], r[1], r[2]) for r in rows} == {(reply, before, before), (root, before, before)}
