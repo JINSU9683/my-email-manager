@@ -54,36 +54,39 @@ _ISO_DATE_RE = re.compile(
     r"(?P<before>오전|오후|AM|PM)?\s*+" + _TIME + r"\s*+(?P<after>AM|PM|오전|오후)?",
     re.I,
 )
-_MONTHS = {
-    name: n
-    for n, names in enumerate(
-        (
-            ("jan", "january"),
-            ("feb", "february"),
-            ("mar", "march"),
-            ("apr", "april"),
-            ("may",),
-            ("jun", "june"),
-            ("jul", "july"),
-            ("aug", "august"),
-            ("sep", "sept", "september"),
-            ("oct", "october"),
-            ("nov", "november"),
-            ("dec", "december"),
-        ),
-        1,
-    )
-    for name in names
-}
+# 월 이름: 영어와 유럽 로캘 Outlook·메일 프로그램(독일어·프랑스어·스페인어, 2026-12-09). 약칭 뒤 마침표는
+# 낱말과 따로 건너뛴다. 다른 뜻과 겹치는 낱말(스페인어 화요일 약칭 "mar" 등)은 넣지 않는다.
+_MONTH_NAMES = (
+    ("jan", "january", "januar", "jänner", "janv", "janvier", "ene", "enero"),
+    ("feb", "february", "februar", "févr", "fevr", "février", "fevrier", "febrero"),
+    ("mar", "march", "mär", "märz", "maerz", "mars", "marzo"),
+    ("apr", "april", "avr", "avril", "abr", "abril"),
+    ("may", "mai", "mayo"),
+    ("jun", "june", "juni", "juin", "junio"),
+    ("jul", "july", "juli", "juil", "juillet", "julio"),
+    ("aug", "august", "août", "aout", "ago", "agosto"),
+    ("sep", "sept", "september", "septembre", "septiembre", "setiembre"),
+    ("oct", "october", "okt", "oktober", "octobre", "octubre"),
+    ("nov", "november", "novembre", "noviembre"),
+    ("dec", "december", "dez", "dezember", "déc", "décembre", "decembre", "dic", "diciembre"),
+)
+_MONTHS = {name: n for n, names in enumerate(_MONTH_NAMES, 1) for name in names}
 # 영어 날짜는 형식 목록 대신 구성 요소로 읽는다(2026-12-02: 형식마다 하나씩 더하다 미국식 24시간제가 빠졌다).
 # 요일·월 이름·일·네 자리 연도는 순서와 상관없고, 시각(12·24시간제)과 그 뒤 시간대를 따로 찾는다.
+# 유럽 로캘 날짜("Mittwoch, 22. Oktober 2025 09:25", "mercredi 22 octobre 2025 09:25",
+# "miércoles, 22 de octubre de 2025 9:25")도 같은 규칙에 낱말만 더해 읽는다(2026-12-09).
 _WEEKDAYS = frozenset(
     {
         *("mon", "monday", "tue", "tues", "tuesday", "wed", "weds", "wednesday"),
         *("thu", "thur", "thurs", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday"),
+        *("montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonnabend", "sonntag"),
+        *("mo", "di", "mi", "do", "fr", "sa", "so"),
+        *("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"),
+        *("lun", "mer", "jeu", "ven", "sam", "dim"),
+        *("lunes", "martes", "miércoles", "miercoles", "jueves", "viernes", "sábado", "sabado", "domingo"),
     }
 )
-_DATE_FILLERS = frozenset({"at", "on", "the", "of"})
+_DATE_FILLERS = frozenset({"at", "on", "the", "of", "um", "uhr", "le", "à", "de", "del", "el"})
 _EN_TIME_RE = re.compile(
     r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])(?:\s*+([ap])\.?\s?m\b\.?)?", re.I
 )
@@ -100,7 +103,7 @@ _TZ_RE = re.compile(
     re.I,
 )
 _TZ_NAMES = {"gmt": 0, "utc": 0, "z": 0, "kst": 540, "jst": 540}
-_DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[A-Za-z]+|\S", re.I)
+_DATE_TOKEN_RE = re.compile(r"\d+(?:st|nd|rd|th)?(?![A-Za-z])|[^\W\d_]+|\S", re.I)
 # 숫자 날짜: '/'는 미국식 월/일/연, '.'은 유럽식 일.월.연. 연-월-일은 _ISO_DATE_RE가 먼저 읽는다.
 _NUM_DATE_RE = re.compile(r"(?<![\d./])(\d{1,2})([/.])(\d{1,2})\2(\d{4})(?![\d./])")
 # 깨진 머리의 날짜: 등록된 모양이 아니면 네 자리 연도·월·일·시:분을 차례로 찾는다.

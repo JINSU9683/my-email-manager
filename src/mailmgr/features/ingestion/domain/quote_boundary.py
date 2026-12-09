@@ -101,7 +101,9 @@ def split_nested(segments: list[Segment], *, bare_gt_quotes: bool = True) -> lis
     """
     out: list[Segment] = []
     for seg in segments:
+        gt_marked = False  # 이 인용 자신이 `>` 겹으로 표시됐다
         while seg.kind == "quote" and (body := quote_lines.unquote(seg.text)) != seg.text:
+            gt_marked = True
             # HTML blockquote 변환처럼 조각 전체가 `>`로 시작하면 그 겹은 이 인용 자신의 표시다.
             # 바깥 blockquote 안의 인용 표시 요소로 자른 조각은 겹이 여럿이다(머리 없는 `>` 묶음을
             # HTML에서 본문으로 두면서 남은 겹이 다시 잘리지 않게 됐다, 2026-12-02).
@@ -113,7 +115,11 @@ def split_nested(segments: list[Segment], *, bare_gt_quotes: bool = True) -> lis
                 # 머리 없는 인용이 한 줄 머리글로 시작하면 그 줄이 이 인용의 머리다
                 rest = "\n".join(lines[first + 1 :]).strip("\n")
                 seg = Segment("quote", rest, quotes.parse_wrote(lines[first].strip()), seg.raw_html)
-        inner = _split_flat(seg.text, bare_gt_quotes) if seg.kind == "quote" else [seg]
+        # 머리 블록으로 잘린 인용(Outlook식, 줄 앞 `>` 없음) 안의 머리 없는 `>` 줄 묶음은 인용된 사람이 쓴 글
+        # (메뉴 경로 "> 사내 포털 > 정보보안" 등)이다. `>` 겹으로 표시된 인용 안의 더 깊은 `>` 겹만 인용으로
+        # 본다(2026-12-09, 순수 텍스트 본문에서 그 줄이 인용으로 잘리고 뒤 글이 새 본문이 됐다).
+        nested_bare = bare_gt_quotes and (gt_marked or not (seg.header and seg.header.raw))
+        inner = _split_flat(seg.text, nested_bare) if seg.kind == "quote" else [seg]
         if seg.kind != "quote" or (len(inner) == 1 and inner[0].kind == "new"):
             out.append(seg)
             continue

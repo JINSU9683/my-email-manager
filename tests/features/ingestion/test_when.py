@@ -121,3 +121,40 @@ def test_whole_rejects_annotations(value: str) -> None:
 )
 def test_transport_offset(headers: str, offset: int | None) -> None:
     assert transport_offset(headers) == offset
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # 유럽 로캘 Outlook·메일 프로그램의 보낸 날짜(2026-12-09): 월·요일 이름만 다르고 규칙은 같다
+        "Mittwoch, 22. Oktober 2025 09:25",
+        "Mi., 22. Okt. 2025 um 09:25",
+        "22. Oktober 2025 09:25 Uhr",
+        "mercredi 22 octobre 2025 09:25",
+        "22 oct. 2025 à 09:25",
+        "miércoles, 22 de octubre de 2025 9:25",
+        "22 de octubre de 2025 09:25",
+    ],
+)
+def test_european_locale_dates(value: str) -> None:
+    when = parse_when(value)
+    assert when is not None and when.local == datetime(2025, 10, 22, 9, 25)
+
+
+@pytest.mark.parametrize(
+    ("value", "month"),
+    [
+        ("3. März 2026 10:00", 3),
+        ("1 févr. 2026 10:00", 2),
+        ("5 août 2026 10:00", 8),
+        ("1 dic 2026 10:00", 12),
+    ],
+)
+def test_european_month_names_with_accents(value: str, month: int) -> None:
+    when = parse_when(value)
+    assert when is not None and when.local.month == month
+
+
+def test_unknown_foreign_word_still_rejects_date() -> None:
+    # 모르는 낱말이 섞이면 지금처럼 날짜로 보지 않는다(잘못 읽어 엉뚱한 원본과 잇지 않게)
+    assert parse_when("Projekt 22. Oktober 2025 09:25") is None

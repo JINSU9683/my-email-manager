@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from mailmgr.features.ingestion.domain import quote_lines
 from mailmgr.features.ingestion.domain.when import parse_when
 
-# 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램)
+# 머리 블록 항목 이름(한국어·영어 Outlook, 국내 그룹웨어, 중국어·일본어 메일 프로그램,
+# 독일어·프랑스어·스페인어 로캘 Outlook·메일 프로그램(2026-12-09))
 _FIELD = {
     "from": (
         "보낸 사람",
@@ -24,6 +25,8 @@ _FIELD = {
         "发件人",
         "寄件者",
         "差出人",
+        "Von",
+        "De",
     ),
     "sent": (
         "보낸 날짜",
@@ -36,6 +39,12 @@ _FIELD = {
         "寄件日期",
         "送信日時",
         "日期",
+        "Gesendet",
+        "Datum",
+        "Envoyé",
+        "Enviado",
+        "Enviado el",
+        "Fecha",
     ),
     "to": (
         "받는 사람",
@@ -50,9 +59,15 @@ _FIELD = {
         "收件人",
         "收件者",
         "宛先",
+        "An",
+        "À",
+        "Para",
     ),
-    "cc": ("참조", "참 조", "Cc", "CC", "抄送", "副本"),
-    "subject": ("제목", "제 목", "메일 제목", "주제", "Subject", "主题", "主旨", "件名"),
+    "cc": ("참조", "참 조", "Cc", "CC", "抄送", "副本", "Kopie"),
+    "subject": (
+        *("제목", "제 목", "메일 제목", "주제", "Subject", "主题", "主旨", "件名"),
+        *("Betreff", "Objet", "Asunto"),
+    ),
     "ignored": (
         "숨은참조",
         "숨은 참조",
@@ -68,6 +83,9 @@ _FIELD = {
         "중요도",
         "Importance",
         "Organization",
+        *("Anlagen", "Wichtigkeit", "Antwort an"),
+        "Pièces jointes",
+        *("Datos adjuntos", "Importancia"),
     ),
 }
 _FIELD_SUFFIX = {"from": "From", "sent": "Sent|Date", "to": "To", "cc": "Cc", "subject": "Subject"}
