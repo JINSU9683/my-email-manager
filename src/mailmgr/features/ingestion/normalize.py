@@ -109,7 +109,8 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 27: 시간대 없는 인용 머리에 인용한 사람의 알려진 시간대(전송 헤더 Date, 그 사람이 쓴 머리) 후보(quoter_tz)
 # 28: 인용한 사람의 시간대 근거에 그 사람이 쓴 시간대 있는 머리, 복원 메일 시각도 전송 헤더 Date 시간대로
 # 29: 늦게 들어온 시간대 근거(처음 정규화한 메일의 전송 헤더)로 그 사람이 쓴 머리를 담은 메일을 다시 정규화
-# 30: 같은 대화 키의 전달을 따로 나누지 않음, 서명 없는 인용도 합치기 근거, 자동 합치기는 가장 가까운 원본끼리 3일,
+# 30: 같은 대화 키의 전달을 따로 나누지 않음, 서명 없는 인용도 합치기 근거,
+#     자동 합치기는 가장 가까운 원본끼리 3일,
 #     인용 모양만 다른 같은 발송은 복원 메일 하나로(v1.4.0 진단 결정 2026-12-09)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.signature_images import save_signature_images
