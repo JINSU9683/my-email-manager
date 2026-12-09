@@ -28,11 +28,14 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
     ):
         attachments[mail_id].append((filename or "", blob))
     images: dict[int, dict[str, bool | None]] = defaultdict(dict)
-    for mail_id, blob, decorative in conn.execute(
-        "SELECT b.mail_id, b.blob_hash, i.is_decorative FROM body_image b"
-        " LEFT JOIN image i ON i.blob_hash = b.blob_hash"
+    # 앱의 장식 판정: 크기 기준 장식(해시 단위)이거나 그 메일의 서명 그림(메일·해시 단위).
+    # 둘 다 해석·검색·질문 도구에서 빠진다.
+    for mail_id, blob, decorative, signature in conn.execute(
+        "SELECT b.mail_id, b.blob_hash, i.is_decorative,"
+        " EXISTS(SELECT 1 FROM signature_image s WHERE s.mail_id=b.mail_id AND s.blob_hash=b.blob_hash)"
+        " FROM body_image b LEFT JOIN image i ON i.blob_hash = b.blob_hash"
     ):
-        images[mail_id][blob] = None if decorative is None else bool(decorative)
+        images[mail_id][blob] = True if signature else None if decorative is None else bool(decorative)
     out: list[AppMail] = []
     has_origins = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_origin'"
