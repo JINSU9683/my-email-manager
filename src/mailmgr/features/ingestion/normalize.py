@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import sqlite3
 from collections.abc import Iterable
@@ -55,6 +56,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     strip_reply_prefix,
     written_offsets,
 )
+from mailmgr.features.ingestion.domain.same_send import Send, same_restorations
 from mailmgr.features.ingestion.domain.signature_boundary import split_signed_tails
 from mailmgr.features.ingestion.domain.signatures import signature_of
 from mailmgr.features.ingestion.domain.threads import (
@@ -423,7 +425,7 @@ class Normalizer:
                 # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
                 restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
                 offset = self._restore_offset(seg.header, writer, frozenset(in_mail.get(writer or "", ())))
-                restored = self._restored_mail(seg, mail["subject"], offset) if restorable else None
+                restored = self._restored_mail(seg, mail["subject"], offset, mail) if restorable else None
                 blocks.append(Block("quote", seg.text, restored, seg.header, seg.header_absent))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
@@ -571,57 +573,62 @@ class Normalizer:
         return text
 
     def _restored_mail(
-        self, seg: Segment, parent_subject: str | None = None, quoter_offset: int | None = None
+        self,
+        seg: Segment,
+        parent_subject: str | None = None,
+        quoter_offset: int | None = None,
+        quoter: sqlite3.Row | None = None,
     ) -> int:
-        """인용에서 메일을 복원한다. `quoter_offset`은 머리를 쓴 사람의 시간대(수집 설계 "복원 시각")다."""
+        """인용에서 메일을 복원한다. `quoter_offset`은 머리를 쓴 사람의 시간대(수집 설계 "복원 시각")다.
+
+        같은 발송의 복원 메일은 인용 모양(빈 줄·서명 표/줄글·머리 굵게)이 달라도 하나다. 발신자·시각·정규화
+        제목·정규화 본문(서명 유무 허용)이 같은 복원 메일을 쓰고, 여럿이면 대표를 고른다(스레드 합치기 설계
+        "v1.4.0 진단 뒤 사용자 결정" 4). `restored_key`는 인용 원문으로 만든 옛 키를 그대로 쓴다. 이미 저장된
+        키와 스레드 합치기 별칭을 그대로 찾기 위해서다.
+        """
         h = seg.header or QuoteHeader(raw="")
         offset = quoter_offset if quoter_offset is not None else h.sent_offset
         sent = self._to_utc(h.sent_local, offset) if h.sent_local else None
         key = self._restored_key(h, sent, seg.text)
+        subject = restored_subject(h.subject, parent_subject)
         # 스레드 합치기 별칭은 바뀌기 전 키(PC 시간대로 읽은 시각)로 저장돼 있을 수 있다
         aliases = [key]
         if quoter_offset is not None and h.sent_local is not None:
             aliases.append(self._restored_key(h, self._to_utc(h.sent_local, h.sent_offset), seg.text))
-        row = self.conn.execute("SELECT id FROM mail WHERE restored_key = ?", (key,)).fetchone()
-        if row is None:
-            # 제목 보정 전의 키도 유지한다. 같은 머리글·본문이면 뒤에 같은 인용을 읽어도 복제하지 않는다.
-            row = self.conn.execute(
-                "SELECT m.id FROM mail m JOIN mail_body b ON b.mail_id=m.id"
-                " WHERE m.is_restored=1 AND m.subject IS ? AND m.sender_name IS ?"
-                " AND m.sender_address IS ? AND m.sent_at IS ? AND b.new_body_md=? ORDER BY m.id LIMIT 1",
-                (
-                    restored_subject(h.subject, parent_subject),
-                    h.sender_name,
-                    h.sender_address,
-                    sent,
-                    seg.text,
-                ),
+        exact = self.conn.execute("SELECT id FROM mail WHERE restored_key = ?", (key,)).fetchone()
+        send = (
+            Send(subject, h.sender_name, h.sender_address, datetime.fromisoformat(sent), seg.text)
+            if sent
+            else None
+        )
+        signature = signature_of(seg.text, self.signature_anchors)
+        found = {int(exact["id"])} if exact is not None else set()
+        if send is not None:
+            found.update(self._same_send_restorations(send, signature))
+        if exact is None:
+            alias = self.conn.execute(
+                "SELECT m.id FROM merged_restoration r JOIN mail m ON m.id=r.replacement_id"
+                " JOIN thread_merge d ON d.id=r.merge_id"
+                " WHERE d.state='approved' AND r.restored_key IN (?, ?)"
+                " ORDER BY r.restored_key = ? DESC LIMIT 1",
+                (aliases[0], aliases[-1], key),
             ).fetchone()
-        if row is not None:
-            if self._restored_recipients(int(row["id"]), h):
-                publish(self.conn, MAIL_NORMALIZED, {"mail_id": int(row["id"])})
-            return int(row["id"])
-        alias = self.conn.execute(
-            "SELECT m.id FROM merged_restoration r JOIN mail m ON m.id=r.replacement_id"
-            " JOIN thread_merge d ON d.id=r.merge_id WHERE d.state='approved' AND r.restored_key IN (?, ?)"
-            " ORDER BY r.restored_key = ? DESC LIMIT 1",
-            (aliases[0], aliases[-1], key),
-        ).fetchone()
-        if alias is not None:
-            return int(alias[0])
+            if alias is not None:
+                return int(alias[0])
+        if found:
+            rid = self._restoration_representative(found)
+            if self._restored_recipients(rid, h):
+                publish(self.conn, MAIL_NORMALIZED, {"mail_id": rid})
+            if quoter is not None:
+                self._prefer_earliest_quote(rid, quoter, h, seg.text, signature, key)
+            return rid
+        if send is not None and (alias_id := self._same_send_alias(send, signature)) is not None:
+            return alias_id
         cur = self.conn.execute(
             "INSERT INTO mail (id, subject, sender_name, sender_address, sent_at, is_restored, restored_key, "
             "created_at)"
             " VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-            (
-                next_mail_id(self.conn),
-                restored_subject(h.subject, parent_subject),
-                h.sender_name,
-                h.sender_address,
-                sent,
-                key,
-                now_utc(),
-            ),
+            (next_mail_id(self.conn), subject, h.sender_name, h.sender_address, sent, key, now_utc()),
         )
         mail_id = _rowid(cur)
         self._restored_recipients(mail_id, h)
@@ -630,7 +637,7 @@ class Normalizer:
         self.conn.execute(
             "INSERT INTO mail_body (mail_id, body_source, new_body_md, signature_md, normalizer_version)"
             " VALUES (?, 'quote', ?, ?, ?)",
-            (mail_id, seg.text, signature_of(seg.text, self.signature_anchors), NORMALIZER_VERSION),
+            (mail_id, seg.text, signature, NORMALIZER_VERSION),
         )
         self.conn.execute(
             "INSERT INTO body_block (mail_id, seq, kind, text_md) VALUES (?, 0, 'new', ?)",
@@ -639,6 +646,110 @@ class Normalizer:
         refresh_contacts(self.conn, mail_id)
         publish(self.conn, MAIL_NORMALIZED, {"mail_id": mail_id})
         return mail_id
+
+    def _same_send_restorations(self, send: Send, signature: str) -> list[int]:
+        """같은 발송으로 볼 복원 메일들. 복원 메일은 받은 시각이 없어 `mail_recent` 색인으로 시각을 찾는다."""
+        sent = iso_utc(send.sent_at)
+        rows = self.conn.execute(
+            "SELECT m.id, m.subject, m.sender_name, m.sender_address, b.new_body_md, b.signature_md"
+            " FROM mail m JOIN mail_body b ON b.mail_id=m.id"
+            " WHERE COALESCE(m.received_at,m.sent_at)=? AND m.sent_at=? AND m.is_restored=1",
+            (sent, sent),
+        ).fetchall()
+        return same_restorations(
+            send,
+            signature,
+            (
+                (
+                    int(r["id"]),
+                    Send(r["subject"], r["sender_name"], r["sender_address"], send.sent_at, r["new_body_md"]),
+                    r["signature_md"] or "",
+                )
+                for r in rows
+            ),
+        )
+
+    def _same_send_alias(self, send: Send, signature: str) -> int | None:
+        """스레드 합치기로 치환된 다른 모양의 복원본 별칭. 치환 때 남긴 메일·본문 사본으로 비교한다."""
+        sent = iso_utc(send.sent_at)
+        rows = self.conn.execute(
+            "SELECT r.replacement_id, r.snapshot FROM merged_restoration r"
+            " JOIN mail m ON m.id=r.replacement_id JOIN thread_merge d ON d.id=r.merge_id"
+            " WHERE d.state='approved'"
+            " AND json_extract(r.snapshot, '$.mail[0].sent_at')=? ORDER BY r.mail_id",
+            (sent,),
+        ).fetchall()
+        candidates = []
+        for replacement, raw in rows:
+            snapshot = json.loads(raw)
+            row, body = snapshot["mail"][0], (snapshot.get("mail_body") or [{}])[0]
+            candidates.append(
+                (
+                    int(replacement),
+                    Send(
+                        row["subject"],
+                        row["sender_name"],
+                        row["sender_address"],
+                        send.sent_at,
+                        body.get("new_body_md") or "",
+                    ),
+                    body.get("signature_md") or "",
+                )
+            )
+        matches = same_restorations(send, signature, candidates)
+        return matches[0] if matches else None
+
+    def _restoration_representative(self, ids: set[int]) -> int:
+        """같은 발송의 복원 메일 가운데 대표: 신뢰할 필드(주소·받는 사람)가 많은 쪽, 같으면 작은 ID."""
+        marks = ",".join("?" * len(ids))
+        rows = self.conn.execute(
+            "SELECT m.id, (m.sender_address IS NOT NULL)"  # noqa: S608
+            " + EXISTS(SELECT 1 FROM recipient r WHERE r.mail_id=m.id) AS trusted"
+            f" FROM mail m WHERE m.id IN ({marks})",
+            sorted(ids),
+        ).fetchall()
+        return min((-int(r["trusted"]), int(r["id"])) for r in rows)[1]
+
+    def _prefer_earliest_quote(
+        self, rid: int, quoter: sqlite3.Row, h: QuoteHeader, text: str, signature: str, key: str
+    ) -> None:
+        """대표 복원 메일의 본문은 가장 이른 인용(인용한 메일의 시각, 같으면 작은 ID)의 모양을 쓴다.
+
+        처리 순서와 무관하게 같은 본문이 남고, 같은 자료를 다시 읽으면 바뀌지 않는다. 키는 다른 복원
+        메일이 아직 쓰지 않을 때만 새 본문의 키로 바꾼다. 대표에 빠진 발신 주소는 어느 인용에서든 채운다.
+        """
+        earlier = self.conn.execute(
+            "SELECT 1 FROM body_block b JOIN mail q ON q.id=b.mail_id"
+            " WHERE b.quoted_mail_id=? AND b.mail_id<>?"
+            " AND (COALESCE(q.sent_at,'') < COALESCE(?,'')"
+            " OR (COALESCE(q.sent_at,'') = COALESCE(?,'') AND q.id < ?)) LIMIT 1",
+            (rid, quoter["id"], quoter["sent_at"], quoter["sent_at"], quoter["id"]),
+        ).fetchone()
+        changed = False
+        if h.sender_address:  # 빠진 주소는 어느 인용에서 왔든 채운다(신뢰할 필드가 많은 쪽)
+            changed = (
+                self.conn.execute(
+                    "UPDATE mail SET sender_address=? WHERE id=? AND sender_address IS NULL",
+                    (h.sender_address, rid),
+                ).rowcount
+                > 0
+            )
+        current = self.conn.execute("SELECT new_body_md FROM mail_body WHERE mail_id=?", (rid,)).fetchone()
+        if earlier is None and current is not None and current[0] != text:
+            self.conn.execute(
+                "UPDATE mail_body SET new_body_md=?, signature_md=? WHERE mail_id=?", (text, signature, rid)
+            )
+            self.conn.execute("UPDATE body_block SET text_md=? WHERE mail_id=? AND seq=0", (text, rid))
+            self.conn.execute(
+                "UPDATE mail SET restored_key=? WHERE id=?"
+                " AND NOT EXISTS (SELECT 1 FROM mail o WHERE o.restored_key=? AND o.id<>?)",
+                (key, rid, key, rid),
+            )
+            self._new_text_cache.pop(rid, None)
+            changed = True
+        if changed:
+            refresh_contacts(self.conn, rid)
+            publish(self.conn, MAIL_NORMALIZED, {"mail_id": rid})
 
     @staticmethod
     def _restored_key(h: QuoteHeader, sent: str | None, text: str) -> str:

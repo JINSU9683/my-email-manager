@@ -46,6 +46,42 @@ def _meaningful(keys: frozenset[str]) -> frozenset[str]:
     return frozenset(key for key in keys if sum(c.isalnum() for c in key) >= 12)
 
 
+def restored_body_keys(body: str, signature: str = "") -> frozenset[str]:
+    """Body keys of a restored copy: the whole body and, if it ends with one, the body without its signature.
+
+    Different mail programs quote one send with or without the sender's signature, so two restored
+    copies of the same send agree when any of their keys agree. Keys without letters or digits are not
+    evidence.
+    """
+    body = body.replace("\r\n", "\n").strip()
+    signature = signature.replace("\r\n", "\n").strip()
+    texts = [body]
+    if signature and body.endswith(signature):
+        texts.append(body[: -len(signature)])
+    return frozenset(key for key in map(body_key, texts) if any(c.isalnum() for c in key))
+
+
+def same_restorations(send: Send, signature: str, candidates: Iterable[tuple[int, Send, str]]) -> list[int]:
+    """Restored copies of one send: same time and normalized title, a shared body key, an agreeing sender.
+
+    Unlike `unique_send`, the quote header time must be equal, because both copies were read from quote
+    headers of the same send. Every compatible copy is returned so that the caller can pick its
+    representative.
+    """
+    title, keys = normalize_subject(send.subject), restored_body_keys(send.body, signature)
+    if not keys:
+        return []
+    compatible = [
+        (ident, other)
+        for ident, other, other_signature in candidates
+        if other.sent_at == send.sent_at
+        and normalize_subject(other.subject) == title
+        and keys & restored_body_keys(other.body, other_signature)
+    ]
+    others = [other for _, other in compatible]
+    return [ident for ident, other in compatible if sender_agrees(send, other, others)]
+
+
 def unique_send(send: Send, candidates: Iterable[tuple[int, Send]]) -> int | None:
     """Match title and full body (with or without signature) within the time limit, uniquely."""
     title, bodies = normalize_subject(send.subject), _meaningful(body_keys(send))
@@ -61,12 +97,12 @@ def unique_send(send: Send, candidates: Iterable[tuple[int, Send]]) -> int | Non
     matches = [
         ident
         for ident, other in compatible
-        if _sender_agrees(send, other, [candidate for _, candidate in compatible])
+        if sender_agrees(send, other, [candidate for _, candidate in compatible])
     ]
     return matches[0] if len(matches) == 1 else None
 
 
-def _sender_agrees(send: Send, other: Send, candidates: Sequence[Send]) -> bool:
+def sender_agrees(send: Send, other: Send, candidates: Sequence[Send]) -> bool:
     address = (send.address or "").strip().casefold()
     remote = (other.address or "").strip().casefold()
     if address and remote:
