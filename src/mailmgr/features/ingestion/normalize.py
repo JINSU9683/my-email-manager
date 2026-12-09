@@ -982,17 +982,26 @@ class Normalizer:
             )
 
         # 복원된 메일은 자기를 인용한 메일의 스레드를 따른다. 비게 된 예전 스레드는 지운다.
+        # 따라갈 인용 메일이 없는 복원 메일(다시 정규화하는 이 메일만 인용했고 그 인용 조각은 위에서 지웠다)은
+        # 스레드에서 뺀다. 인용 조각을 다시 읽은 뒤 `_place_restored`가 이 메일의 스레드에 다시 자리 잡는다.
+        quoter_thread = (
+            "SELECT tm.thread_id FROM body_block b JOIN thread_member tm ON tm.mail_id = b.mail_id"
+            " WHERE b.quoted_mail_id = thread_member.mail_id AND tm.thread_id != ?"
+            " ORDER BY b.mail_id LIMIT 1"
+        )
         new_threads = set(tid.values())
         for t in set(old.values()) - new_threads:
             self.conn.execute(
-                "UPDATE thread_member SET thread_id = (SELECT tm.thread_id FROM body_block b"
-                " JOIN thread_member tm ON tm.mail_id = b.mail_id WHERE b.quoted_mail_id = "
-                "thread_member.mail_id"
-                " AND tm.thread_id != ? ORDER BY b.mail_id LIMIT 1)"
-                " WHERE thread_id = ? AND link_basis = 'quote'",
-                (t, t),
+                f"UPDATE thread_member SET thread_id = ({quoter_thread})"  # noqa: S608
+                f" WHERE thread_id = ? AND link_basis = 'quote' AND EXISTS ({quoter_thread})",
+                (t, t, t),
             )
-            self.conn.execute("DELETE FROM thread_member WHERE thread_id IS NULL")
+            self.conn.execute(
+                "DELETE FROM thread_member WHERE thread_id = ? AND link_basis = 'quote' AND NOT EXISTS"
+                " (SELECT 1 FROM body_block b JOIN thread_member tm ON tm.mail_id = b.mail_id"
+                " WHERE b.quoted_mail_id = thread_member.mail_id)",
+                (t,),
+            )
         for t in sorted(set(old.values()) | new_threads):
             self._recompute_thread(t)
 

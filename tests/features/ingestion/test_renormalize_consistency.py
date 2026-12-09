@@ -282,3 +282,71 @@ def test_late_quoter_evidence_matches_renormalization(
     )
     _run(store)
     assert first_import == _restored_time(store, reply) == sent
+
+
+def test_renormalizing_a_quoter_whose_old_thread_is_dropped_keeps_its_restored_chain(store: Store) -> None:
+    """다시 정규화하는 메일의 예전 스레드가 이번 계산에서 쓰이지 않게 되면, 그 스레드의 복원 메일은
+    (이 메일의 인용 조각을 지운 채라) 따라갈 인용 메일을 찾지 못한다. 그래도 실패하지 않고, 인용 조각을
+    다시 읽은 뒤 처음 가져오기와 같은 사슬로 이 메일의 스레드에 다시 자리 잡는다(2026-12-09 v1.4.0
+    다시 가져오기 메일 11 `thread_member.thread_id` NOT NULL 실패)."""
+    cap = Capturer(store.writer, store.blobs)
+    folder = cap.folder_id(1, "inbox", "받은 편지함")
+    scan = Scan(id=1, source_id=1, full=False)
+    root = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "root",
+            subject=SUBJECT,
+            sender=LEE,
+            to=[CHOI],
+            minutes=220_000,
+            html="<p>일정 공유합니다.</p>",
+            ci=ci_root("conv"),
+        ),
+    )
+    fwd = put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "fwd",
+            subject=f"FW: {SUBJECT}",
+            sender=LEE,
+            to=[CHOI],
+            minutes=230_000,
+            html=_forward_html(),
+            ci=ci_child(ci_root("conv"), 1),
+        ),
+    )
+    norm = Normalizer(store.writer, store.blobs, local_tz=KST)
+    norm.normalize(root)
+    norm.normalize(fwd)
+    first = _chain(store, fwd)
+    assert first == [(KIM[1], PARK[1]), (PARK[1], CHOI[1]), (CHOI[1], None)]
+    shared = store.writer.execute("SELECT thread_id FROM thread_member WHERE mail_id=?", (root,)).fetchone()[
+        0
+    ]
+
+    # 예전 판이 이 메일과 그 복원 메일을 따로 스레드로 두었다고 친다
+    apart = store.writer.execute("INSERT INTO thread (conversation_key) VALUES (NULL)").lastrowid
+    store.writer.execute(
+        "UPDATE thread_member SET thread_id=? WHERE mail_id=? OR mail_id IN"
+        " (SELECT quoted_mail_id FROM body_block WHERE mail_id=? AND quoted_mail_id IS NOT NULL)",
+        (apart, fwd, fwd),
+    )
+    store.writer.execute("UPDATE thread_origin SET thread_id=? WHERE mail_id=?", (apart, fwd))
+
+    Normalizer(store.writer, store.blobs, local_tz=KST).normalize(fwd)
+    assert _chain(store, fwd) == first
+    threads = {
+        r[0]
+        for r in store.writer.execute(
+            "SELECT tm.thread_id FROM thread_member tm WHERE tm.mail_id=? OR tm.mail_id IN"
+            " (SELECT quoted_mail_id FROM body_block WHERE mail_id=?)",
+            (fwd, fwd),
+        )
+    }
+    assert threads == {shared}
+    assert store.writer.execute("SELECT 1 FROM thread WHERE id=?", (apart,)).fetchone() is None
