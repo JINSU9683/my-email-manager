@@ -252,40 +252,89 @@ def test_resend_merged_into_one_app_mail_is_wrong() -> None:
     assert report["items"]["duplicate"]["failure_kinds"] == {"merged": 1}
 
 
-def test_thread_merge_scores_management_and_source_classification() -> None:
-    case = {
-        "id": "M10",
+def _forward_case(fmt: str, guid2: str = "same") -> dict[str, Any]:
+    """M10·G5 모양의 전달 사례. old: 파생 그룹(derived_from_message_id)과 expected_threads 2(옛 해석),
+    new: 정답지를 설계 결정 1로 다시 만든 모양(한 그룹, 한 스레드)."""
+    member = [{"oid": "M1", "message_id": "<M1@example.test>"}]
+    fw = [{"oid": "M2", "message_id": "<M2@example.test>"}]
+    threads: list[dict[str, Any]]
+    if fmt == "old":
+        threads = [
+            {"members": member, "conversation_guid": "same", "root_message_id": "<M1@example.test>"},
+            {
+                "members": fw,
+                "root_message_id": "<M2@example.test>",
+                "derived_from_message_id": "<M1@example.test>",
+                "conversation_guid": guid2,
+            },
+        ]
+    else:
+        threads = [
+            {"members": member + fw, "conversation_guid": "same", "root_message_id": "<M1@example.test>"}
+        ]
+    return {
+        "id": "G5",
         "kind": "forward",
         "expected_thread_action": "keep_separate",
-        "threads": [
-            {"members": [{"oid": "M1", "message_id": "<M1@example.test>"}], "conversation_guid": "same"},
-            {
-                "members": [{"oid": "M2", "message_id": "<M2@example.test>"}],
-                "derived_from_message_id": "<M1@example.test>",
-                "conversation_guid": "same",
-            },
-        ],
+        "threads": threads,
         "steps": [
             {
                 "comparison_available": True,
-                "expected_threads": 2,
+                "expected_threads": 2 if fmt == "old" else 1,
                 "expected_sends": 2,
                 "quote_targets": [{"message_id": "<M2@example.test>", "depth": 1, "send_id": "M1"}],
             }
         ],
     }
+
+
+def _forward_mails(**change: Any) -> list[AppMail]:
     original = _mail(1, message_id="<M1@example.test>", source_thread_id=1)
     forwarded = _mail(
         2,
         message_id="<M2@example.test>",
-        source_thread_id=2,
-        derived_from_mail_id=1,
+        source_thread_id=1,
+        parent_id=1,
         quotes=(AppQuote(ROOT_TEXT, 1),),
     )
+    return [original, replace(forwarded, **change)]
 
-    report = evaluate(_gold(thread_merge_cases=[case]), [original, forwarded])
 
-    assert report["items"]["thread_merge_cases"]["correct"] == 1
+@pytest.mark.parametrize("fmt", ["old", "new"])
+@pytest.mark.parametrize(
+    ("change", "kind"),
+    [
+        ({}, ""),
+        ({"thread_id": 2}, "split"),
+        ({"source_thread_id": 2, "derived_from_mail_id": 1}, "missing_source_group"),
+    ],
+)
+def test_same_key_forward_case_is_one_source_and_one_managed_thread(
+    fmt: str, change: dict[str, Any], kind: str
+) -> None:
+    # 설계 결정 1(2026-12-09): 같은 대화 키의 전달은 원래 분류 1·관리 1. 옛 형식과 새 형식이 같은 판정
+    report = evaluate(_gold(thread_merge_cases=[_forward_case(fmt)]), _forward_mails(**change))
+
+    item = report["items"]["thread_merge_cases"]
+    assert item["failure_kinds"] == ({kind: 1} if kind else {})
+
+
+def test_same_key_forward_case_checks_mail_parent_of_forward() -> None:
+    report = evaluate(_gold(thread_merge_cases=[_forward_case("old")]), _forward_mails(parent_id=None))
+
+    assert report["items"]["thread_merge_cases"]["failure_kinds"] == {"missing_derivation": 1}
+
+
+def test_forward_case_with_different_keys_keeps_expected_threads() -> None:
+    case = _forward_case("old", guid2="other")
+    separate = [
+        _mail(1, message_id="<M1@example.test>"),
+        *_forward_mails(thread_id=2, source_thread_id=2)[1:],
+    ]
+
+    assert evaluate(_gold(thread_merge_cases=[case]), separate)["items"]["thread_merge_cases"]["correct"] == 1
+    joined = evaluate(_gold(thread_merge_cases=[case]), _forward_mails())
+    assert joined["items"]["thread_merge_cases"]["failure_kinds"] == {"merged": 1}
 
 
 def test_v3_sections_are_listed_as_unscored() -> None:
@@ -370,6 +419,89 @@ def test_complex_thread_rejects_extra_members_in_source_group() -> None:
     report = evaluate(_gold(complex_threads=[case]), mails)
 
     assert report["items"]["complex_threads"]["failure_kinds"] == {"wrong_member_count": 1}
+
+
+def _long_case(fmt: str) -> tuple[dict[str, Any], list[AppMail]]:
+    """L1 모양: 부모 없는 구성원이 둘(M1, M3: 대화를 다시 연 메일)이고, M4는 같은 대화 키로 M2를 전달했다.
+    old: 옛 형식(derived에 M4·M5), new: 결정 1로 다시 만든 형식(derived 빈 객체, main에 시각 순).
+    M3은 전달 가지보다 늦게 보냈다: 옛 형식의 두 목록을 이어 붙이면 시각 순서가 아니다."""
+    parents = {1: None, 2: 1, 3: None, 4: 2, 5: 4}
+    hours = {1: 1, 2: 2, 3: 9, 4: 3, 5: 4}
+    case: dict[str, Any] = {
+        "id": "L1",
+        "root": "M1",
+        "messages": [
+            {
+                "oid": f"M{i}",
+                "message_id": f"<M{i}@example.test>",
+                "parent_message_id": f"<M{p}@example.test>" if p else None,
+                "pst": "base",
+            }
+            for i, p in parents.items()
+        ],
+    }
+    if fmt == "old":
+        case |= {
+            "members": ["M1", "M2", "M3"],
+            "derived": {"root": "M4", "parent": "M2", "members": ["M4", "M5"]},
+            "steps": [{"main": 3, "derived": 2}],
+        }
+    else:
+        case |= {
+            "members": ["M1", "M2", "M4", "M5", "M3"],
+            "derived": {"root": None, "parent": None, "members": []},
+            "steps": [{"main": 5, "derived": 0}],
+        }
+    mails = [
+        _mail(
+            i,
+            message_id=f"<M{i}@example.test>",
+            parent_id=p,
+            sent_at=datetime(2026, 8, 1, hours[i], tzinfo=UTC),
+            source_thread_id=1,
+            conversation_key="k1",
+        )
+        for i, p in parents.items()
+    ]
+    return case, mails
+
+
+@pytest.mark.parametrize("fmt", ["old", "new"])
+@pytest.mark.parametrize(
+    ("index", "change", "kind"),
+    [
+        (None, {}, ""),
+        (2, {"parent_id": 1}, "wrong_root"),
+        (0, {"parent_id": 3}, "wrong_root"),
+        (3, {"source_thread_id": 2, "derived_from_mail_id": 2}, "split"),
+        (4, {"derived_from_mail_id": 2}, "missing_derivation"),
+        (3, {"parent_id": 1}, "wrong_parent"),
+        (4, {"sent_at": datetime(2026, 8, 1, 0, tzinfo=UTC)}, "wrong_order"),
+    ],
+)
+def test_complex_thread_with_several_heads_and_same_key_forward(
+    fmt: str, index: int | None, change: dict[str, Any], kind: str
+) -> None:
+    case, mails = _long_case(fmt)
+    if index is not None:
+        mails[index] = replace(mails[index], **change)
+
+    item = evaluate(_gold(complex_threads=[case]), mails)["items"]["complex_threads"]
+
+    assert item["failure_kinds"] == ({kind: 1} if kind else {})
+    assert item["by_structure"] == {"main": {"total": 1, "correct": int(not kind), "rate": float(not kind)}}
+
+
+def test_complex_thread_empty_derived_object_is_no_branch() -> None:
+    case, mails = _complex_case()
+    case["members"] = ["M1", "M2", "M3", "M4"]
+    case["derived"] = {"root": None, "parent": None, "members": []}
+    case["steps"] = [{"main": 4, "derived": 0}]
+    mails = [replace(m, source_thread_id=1, derived_from_mail_id=None) for m in mails]
+
+    item = evaluate(_gold(complex_threads=[case]), mails)["items"]["complex_threads"]
+
+    assert item["correct"] == item["total"] == 1
 
 
 def test_compare_names_fixed_and_broken_ids() -> None:

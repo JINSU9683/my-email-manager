@@ -6,6 +6,7 @@ import sqlite3
 from collections import defaultdict
 
 from mailmgr.features.ingestion.domain.gold_eval import AppMail, AppQuote, parse_time
+from mailmgr.features.ingestion.domain.threads import conversation_key
 
 
 def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
@@ -47,7 +48,7 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
         "SELECT m.id, m.internet_message_id, m.is_restored, m.subject, m.sender_name, m.sender_address,"  # noqa: S608
         " m.sent_at, b.new_body_md, b.signature_md, tm.thread_id, tm.parent_mail_id, "
         + origin_columns
-        + " FROM mail m LEFT JOIN mail_body b ON b.mail_id = m.id"
+        + ", m.conversation_index FROM mail m LEFT JOIN mail_body b ON b.mail_id = m.id"
         " LEFT JOIN thread_member tm ON tm.mail_id = m.id"
         " LEFT JOIN thread t ON t.id=tm.thread_id"
         + origin_join
@@ -73,6 +74,7 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
                 images=tuple(images.get(mid, {}).items()),
                 source_thread_id=row[11],
                 derived_from_mail_id=row[12],
+                conversation_key=conversation_key(row[13]),
             )
         )
     return out

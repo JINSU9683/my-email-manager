@@ -367,9 +367,11 @@ def test_in_reply_to_without_conversation_index(env: tuple[Store, Capturer, Scan
     assert _thread(store, b)[1:] == (a, "in_reply_to")
 
 
-def test_forward_to_new_person_starts_derived_thread(env: tuple[Store, Capturer, Scan, int]) -> None:
-    store, cap, scan, f = env
+def _forward_chain(env: tuple[Store, Capturer, Scan, int], *, same_key: bool) -> tuple[int, int, int]:
+    """설계 검토 → 새 사람(이수연)에게 전달 → 그 전달의 회신. 같은 키이거나 새 대화 키(회신 헤더만 이어짐)."""
+    _store, cap, scan, f = env
     root = ci_root("d")
+    fw_ci = ci_child(root, 1) if same_key else ci_root("d-fw")
     a = put(
         cap,
         scan,
@@ -387,7 +389,8 @@ def test_forward_to_new_person_starts_derived_thread(env: tuple[Store, Capturer,
             to=[LEE],
             minutes=10,
             html="<p>참고</p>",
-            ci=ci_child(root, 1),
+            ci=fw_ci,
+            in_reply_to="d1",
         ),
     )
     re_fw = put(
@@ -401,16 +404,107 @@ def test_forward_to_new_person_starts_derived_thread(env: tuple[Store, Capturer,
             to=[PARK],
             minutes=20,
             html="<p>확인</p>",
-            ci=ci_child(ci_child(root, 1), 2),
+            ci=ci_child(fw_ci, 2),
+            in_reply_to="d2",
         ),
     )
-    _norm(store, a, fw, re_fw)
+    return a, fw, re_fw
+
+
+def test_same_key_forward_and_its_reply_stay_in_one_thread(env: tuple[Store, Capturer, Scan, int]) -> None:
+    # 설계 결정 1(2026-12-09): 같은 대화 키의 전달은 따로 분류하지 않고 메일 단위 부모로 방향만 남긴다
+    store = env[0]
+    a, fw, re_fw = _forward_chain(env, same_key=True)
+    _norm(store, a, fw, re_fw).reconcile_merges()
+    t_a, t_fw, t_re = (_thread(store, m)[0] for m in (a, fw, re_fw))
+    assert t_a == t_fw == t_re
+    assert (_thread(store, fw)[1], _thread(store, re_fw)[1]) == (a, fw)
+    conn = store.writer
+    assert conn.execute("SELECT COUNT(*) FROM thread").fetchone()[0] == 1
+    assert tuple(
+        conn.execute("SELECT derived_from_thread_id, derived_from_mail_id FROM thread").fetchone()
+    ) == (None, None)
+    assert {r[0] for r in conn.execute("SELECT thread_id FROM thread_origin")} == {t_a}
+    assert (
+        conn.execute("SELECT COUNT(*) FROM thread_origin WHERE derived_from_mail_id IS NOT NULL").fetchone()[
+            0
+        ]
+        == 0
+    )
+    assert conn.execute("SELECT COUNT(*) FROM thread_merge").fetchone()[0] == 0
+
+
+def test_forward_with_a_new_conversation_key_starts_derived_thread(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    store = env[0]
+    a, fw, re_fw = _forward_chain(env, same_key=False)
+    _norm(store, a, fw, re_fw).reconcile_merges()
     t_a, t_fw, t_re = (_thread(store, m)[0] for m in (a, fw, re_fw))
     assert t_fw != t_a and t_re == t_fw
     row = store.writer.execute(
         "SELECT derived_from_thread_id, derived_from_mail_id FROM thread WHERE id = ?", (t_fw,)
     ).fetchone()
     assert tuple(row) == (t_a, a)
+    assert _thread(store, fw)[1] == a
+    # 다른 키의 전달은 자동 병합 근거가 아니다
+    assert store.writer.execute("SELECT COUNT(*) FROM thread_merge").fetchone()[0] == 0
+
+
+def test_renormalizing_old_same_key_derivation_restores_one_thread(
+    env: tuple[Store, Capturer, Scan, int],
+) -> None:
+    store = env[0]
+    a, fw, re_fw = _forward_chain(env, same_key=True)
+    _norm(store, a, fw, re_fw)
+    conn = store.writer
+    t_a = _thread(store, a)[0]
+    # 예전 판의 결과를 만든다: 같은 키 전달이 파생 스레드로 갈리고(원래 분류) 관리 스레드로 묶여 있었다
+    derived = int(conn.execute("INSERT INTO thread (conversation_key) VALUES (NULL)").lastrowid or 0)
+    conn.execute(
+        "UPDATE thread SET conversation_key=(SELECT conversation_key FROM thread WHERE id=?),"
+        " derived_from_thread_id=?, derived_from_mail_id=? WHERE id=?",
+        (t_a, t_a, a, derived),
+    )
+    conn.execute(
+        "UPDATE thread_origin SET thread_id=?, derived_from_mail_id=? WHERE mail_id IN (?,?)",
+        (derived, a, fw, re_fw),
+    )
+    conn.execute(
+        "INSERT INTO thread_merge (source_id, representative_id, state, basis, changed_at)"
+        " VALUES (?, ?, 'approved', 'derived', '2026-12-01T00:00:00Z')",
+        (derived, t_a),
+    )
+    other = int(conn.execute("INSERT INTO thread (conversation_key) VALUES (NULL)").lastrowid or 0)
+    conn.execute(
+        "INSERT INTO thread_merge (source_id, representative_id, state, basis, changed_at)"
+        " VALUES (?, ?, 'pending', 'quotes', '2026-12-01T00:00:00Z')",
+        (other, derived),
+    )
+    normalizer = Normalizer(conn, store.blobs, local_tz=KST)
+    normalizer.reconcile_merges()  # 재정규화 전: 예전 분류가 남아 있는 동안은 기록대로 한 관리 스레드
+    assert {_thread(store, m)[0] for m in (a, fw, re_fw)} == {t_a}
+    assert conn.execute("SELECT COUNT(*) FROM thread_merge WHERE basis='derived'").fetchone()[0] == 1
+
+    for mid in (a, fw, re_fw):
+        normalizer.normalize(mid)
+    normalizer.reconcile_merges()
+    assert {_thread(store, m)[0] for m in (a, fw, re_fw)} == {t_a}
+    assert (_thread(store, fw)[1], _thread(store, re_fw)[1]) == (a, fw)
+    assert {r[0] for r in conn.execute("SELECT thread_id FROM thread_origin")} == {t_a}
+    assert (
+        conn.execute("SELECT COUNT(*) FROM thread_origin WHERE derived_from_mail_id IS NOT NULL").fetchone()[
+            0
+        ]
+        == 0
+    )
+    assert conn.execute("SELECT COUNT(*) FROM thread_merge WHERE basis='derived'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM thread WHERE id=?", (derived,)).fetchone()[0] == 0
+    assert (
+        conn.execute("SELECT representative_id FROM thread_merge WHERE source_id=?", (other,)).fetchone()[0]
+        == t_a
+    )
+    assert conn.execute("SELECT COUNT(*) FROM mail WHERE id IN (?,?,?)", (a, fw, re_fw)).fetchone()[0] == 3
 
 
 def test_interleaved_answer_moves_to_new_body(env: tuple[Store, Capturer, Scan, int]) -> None:

@@ -81,6 +81,7 @@ class AppMail:
     images: tuple[tuple[str, bool | None], ...] = ()
     source_thread_id: int | None = None
     derived_from_mail_id: int | None = None
+    conversation_key: str | None = None  # Conversation Index의 대화 키(원본 속성, 앱 판정 아님)
 
 
 def visible(text: str | None) -> str:
@@ -143,6 +144,28 @@ def parse_time(value: str | None) -> datetime | None:
 
 def _depth_bucket(depth: int) -> str:
     return "1" if depth <= 1 else "2-4" if depth <= 4 else "5+"
+
+
+def _derived_group(
+    case: Mapping[str, Any], by_message: Mapping[str, list[AppMail]]
+) -> Mapping[str, Any] | None:
+    """따로 채점할 파생 가지.
+
+    빈 객체(`members` 없음)와 같은 대화 키의 전달(설계 결정 1)은 파생 가지가 아니다.
+    """
+    derived = case.get("derived")
+    if not derived or not derived.get("members"):
+        return None
+    ids = {m["oid"]: m["message_id"] for m in case["messages"]}
+
+    def key(oid: str | None) -> str | None:
+        matches = by_message.get(message_key(ids.get(oid or "")), [])
+        return matches[0].conversation_key if len(matches) == 1 else None
+
+    parent_key, root_key = key(derived.get("parent")), key(derived.get("root"))
+    if parent_key is not None and parent_key == root_key:
+        return None
+    return dict(derived)
 
 
 def _source_thread(mail: AppMail) -> int | None:
@@ -224,33 +247,34 @@ class _Scorer:
         group_ids: list[set[int | None]] = []
         groups = case["threads"]
         keys = {group.get("conversation_guid") for group in groups}
-        derived = (
-            case["kind"] == "forward"
-            and len(keys) == 1
-            and None not in keys
-            and any(group.get("derived_from_message_id") for group in groups)
-        )
+        # 같은 대화 키의 전달은 설계 결정 1(2026-12-09)에 따라 원래 분류 1·관리 1로 읽는다. 옛 형식의 파생
+        # 그룹(derived_from_message_id)이 있으면 그 시작 메일의 메일 단위 부모가 전달한 메일인지도 본다.
+        # 옛 형식의 expected_threads(2)는 옛 해석이라 쓰지 않는다. 다시 만든 정답 형식도 같은 판정이다.
+        derived = case["kind"] == "forward" and len(keys) == 1 and None not in keys
         source_groups: set[int | None] = set()
         for group in groups:
             group_ids.append(set())
-            parent = by_key.get(message_key(group.get("derived_from_message_id")))
             for member in group["members"]:
                 mail = by_key.get(message_key(member["message_id"]))
                 if mail is None:
                     return "missing_member"
                 sends[member["oid"]].add(mail.id)
                 group_ids[-1].add(mail.thread_id)
-                if derived:
-                    source_groups.add(mail.source_thread_id)
-                    if parent and mail.derived_from_mail_id != parent.id:
-                        return "missing_derivation"
+                source_groups.add(_source_thread(mail))
+            if derived and (parent_key := message_key(group.get("derived_from_message_id"))):
+                parent = by_key.get(parent_key)
+                start = by_key.get(
+                    message_key(group.get("root_message_id") or group["members"][0]["message_id"])
+                )
+                if parent is None or start is None or start.parent_id != parent.id:
+                    return "missing_derivation"
         if any(len(ids) != 1 or None in ids for ids in group_ids):
             return "split"
         expected = 1 if derived else step["expected_threads"]
         managed = set().union(*group_ids)
         if len(managed) != expected:
             return "split" if len(managed) > expected else "merged"
-        if derived and (None in source_groups or len(source_groups) != step["expected_threads"]):
+        if derived and (None in source_groups or len(source_groups) != 1):
             return "missing_source_group"
         for reference in step["quote_targets"]:
             owner = by_key.get(message_key(reference["message_id"]))
@@ -293,7 +317,7 @@ class _Scorer:
                 source_members[_source_thread(mail)].add(mail.id)
         for case in self.gold.get("complex_threads", []):
             kind = self._complex_failure(case, by_message, source_members)
-            structure = "derived" if case.get("derived") else "main"
+            structure = "derived" if _derived_group(case, by_message) else "main"
             item.add(not kind, oid=case["id"], mail_id=None, kind=kind, structure=structure)
         return item
 
@@ -310,34 +334,58 @@ class _Scorer:
                 return "missing_member"
             by_oid[member["oid"]] = matches[0]
 
-        groups = {"main": case}
-        if derived := case.get("derived"):
+        groups: dict[str, Mapping[str, Any]] = {"main": case}
+        final = dict(case["steps"][-1])
+        main_oids = list(case["members"])
+        ordered = [list(case["members"])]  # 보낸 시각 순서는 정답이 준 목록마다 확인한다
+        if derived := _derived_group(case, by_message):
             groups["derived"] = derived
-        expected_oids = [oid for group in groups.values() for oid in group["members"]]
+            ordered.append(list(derived["members"]))
+        elif (old := case.get("derived")) and old.get("members"):
+            # 옛 형식의 같은 대화 키 파생 가지(설계 결정 1): 원래 분류에서도 한 스레드로 읽는다
+            main_oids += [oid for oid in old["members"] if oid not in main_oids]
+            ordered.append(list(old["members"]))
+            final["main"] = final.get("main", 0) + final.get("derived", 0)
+            final["derived"] = 0
+        expected_oids = [*main_oids, *(oid for oid in groups.get("derived", {}).get("members", []))]
         if any(oid not in by_oid for oid in expected_oids):
             return "missing_member"
-        members = {name: [by_oid[oid] for oid in group["members"]] for name, group in groups.items()}
+        member_oids = {"main": main_oids, **({"derived": list(derived["members"])} if derived else {})}
+        members = {name: [by_oid[oid] for oid in oids] for name, oids in member_oids.items()}
         origins = [{_source_thread(mail) for mail in mails} for mails in members.values()]
         if any(len(ids) != 1 or None in ids for ids in origins):
             return "split"
         if len(set().union(*origins)) != len(groups):
             return "merged"
 
-        final = case["steps"][-1]
         if (
             len(expected_oids) != len({mail.id for mail in by_oid.values()})
             or set(expected_oids) != by_oid.keys()
-            or final["derived"] != len(members.get("derived", []))
+            or final.get("derived", 0) != len(members.get("derived", []))
         ):
             return "wrong_member_count"
         for name, mails in members.items():
             ids = {mail.id for mail in mails}
             if len(mails) != final[name] or ids != source_members[_source_thread(mails[0])]:
                 return "wrong_member_count"
+        # 정답의 부모 없는 구성원은 여럿일 수 있다(대화를 다시 연 메일). 그룹 밖을 부모로 둔 메일 집합이
+        # 정답의 부모 없는 구성원 집합과 같고 정답 root가 그 안에 있어야 한다. 파생 가지의 시작은 root 하나다.
+        parentless = {m["oid"] for m in case["messages"] if not message_key(m.get("parent_message_id"))}
         for name, mails in members.items():
             ids = {mail.id for mail in mails}
             root = by_oid.get(groups[name]["root"])
-            if root is None or [mail.id for mail in mails if mail.parent_id not in ids] != [root.id]:
+            heads = (
+                {by_oid[oid].id for oid in member_oids[name] if oid in parentless}
+                if name == "main"
+                else {root.id}
+                if root
+                else set()
+            )
+            if (
+                root is None
+                or root.id not in heads
+                or {m.id for m in mails if m.parent_id not in ids} != heads
+            ):
                 return "wrong_root"
 
         if any(mail.derived_from_mail_id is not None for mail in members["main"]):
@@ -362,8 +410,8 @@ class _Scorer:
                 actual_parent = self.mails.get(mail.parent_id)
                 if not expected or actual_parent is None or message_key(actual_parent.message_id) != expected:
                     return "wrong_parent"
-        for mails in members.values():
-            if any(a is None or b is None or a > b for a, b in pairwise(m.sent_at for m in mails)):
+        for oids in ordered:
+            if any(a is None or b is None or a > b for a, b in pairwise(by_oid[o].sent_at for o in oids)):
                 return "wrong_order"
         return ""
 
