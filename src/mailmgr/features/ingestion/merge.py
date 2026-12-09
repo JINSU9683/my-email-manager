@@ -287,6 +287,30 @@ def _archive(
     delete(old, new)
 
 
+def _retire_same_key_derivations(conn: sqlite3.Connection) -> set[int]:
+    """같은 대화 키의 전달 파생 스레드를 관리 스레드로 묶던 예전 기록(basis='derived')을 정리한다.
+
+    지금 정규화는 같은 키의 전달을 원래 분류에서도 한 스레드로 두므로 이런 기록을 새로 만들지 않는다.
+    예전 판으로 정규화된 파생 스레드는 아직 원래 분류(`thread_origin`)가 남아 있는 동안 기록대로 묶어 두고,
+    재정규화로 구성원이 원래 스레드로 돌아와 비게 되면 남은 소속을 대표로 옮긴 뒤 기록을 지운다.
+    그 스레드를 대표로 삼던 다른 병합은 같은 대표를 가리키게 한다.
+    """
+    changed: set[int] = set()
+    for merge_id, source, target in conn.execute(
+        "SELECT id,source_id,representative_id FROM thread_merge d WHERE basis='derived'"
+        " AND NOT EXISTS(SELECT 1 FROM thread_origin o WHERE o.thread_id=d.source_id) ORDER BY id"
+    ).fetchall():
+        conn.execute(
+            "UPDATE OR IGNORE thread_merge SET representative_id=? WHERE representative_id=?",
+            (target, source),
+        )
+        changed |= _move(conn, source, target)
+        conn.execute("DELETE FROM thread_merge_history WHERE merge_id=?", (merge_id,))
+        conn.execute("DELETE FROM thread_merge WHERE id=?", (merge_id,))
+        changed.add(source)
+    return changed
+
+
 def reconcile(
     conn: sqlite3.Connection,
     recompute: Callable[[int], None],
@@ -296,16 +320,7 @@ def reconcile(
         "INSERT OR IGNORE INTO thread_origin SELECT tm.mail_id,tm.thread_id,t.derived_from_mail_id"
         " FROM thread_member tm JOIN thread t ON t.id=tm.thread_id"
     )
-    changed: set[int] = set()
-    for source, target in conn.execute(
-        "SELECT child.id,parent.id FROM thread child"
-        " JOIN thread parent ON parent.id=child.derived_from_thread_id"
-        " WHERE child.conversation_key=parent.conversation_key ORDER BY child.id"
-    ).fetchall():
-        target = representative(conn, target)
-        active = representative(conn, source)
-        if active == source and source != target and _record(conn, source, target, "approved", "derived"):
-            changed |= _move(conn, source, target)
+    changed = _retire_same_key_derivations(conn)
     threads = _read_threads(conn)
     originals = {mid: send for branch in threads.values() for mid, send in branch.originals.items()}
     titles: dict[str, list[_Thread]] = defaultdict(list)

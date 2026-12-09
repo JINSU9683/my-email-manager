@@ -83,8 +83,8 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | 표 | 내용 | 주요 열 |
 |---|---|---|
 | `thread` | 스레드 | `conversation_key`(Conversation Index 머리 22바이트 중 GUID 16바이트), `title`, `first_at`, `last_at`, `derived_from_thread_id`, `derived_from_mail_id` |
-| `thread_origin` | 메일의 회신 헤더 기준 스레드 | 관리용 소속을 옮겨도 원래 스레드 번호와 전달 부모 메일을 보존 |
-| `thread_merge`·`thread_merge_history` | 병합 판단과 변경 이력 | 원래 번호, 대표 번호, 판단 상태와 근거 종류·변경 시각 |
+| `thread_origin` | 메일의 회신 헤더 기준 스레드 | 관리용 소속을 옮겨도 원래 스레드 번호와 전달 부모 메일을 보존. 전달 부모는 다른 대화 키의 파생 스레드에만 둔다(같은 키의 전달은 한 스레드) |
+| `thread_merge`·`thread_merge_history` | 병합 판단과 변경 이력 | 원래 번호, 대표 번호, 판단 상태와 근거 종류·변경 시각. 예전 판의 같은 키 전달 기록(`basis='derived'`)은 재정규화로 원래 분류가 합쳐지면 지운다 |
 | `merged_restoration` | 병합에서 치환한 복원본 | 이전·대표 메일 번호, 복원 키, 인용 연결과 취소에 필요한 정규화 자료 |
 | `thread_member` | 스레드 안 메일의 위치 | `mail_id`, `thread_id`, `parent_mail_id`, `link_basis`(new·conversation_index·in_reply_to·references·root·quote), `depth` |
 | `mail_body` | 정규화한 본문 | `mail_id`, `body_source`(html·rtf_html·rtf_text·rtf_pure·plain·none·quote), `new_body_md`, `signature_md`(새 본문 끝에서 서명으로 본 부분, 새 본문에도 그대로 있음), `normalizer_version` |

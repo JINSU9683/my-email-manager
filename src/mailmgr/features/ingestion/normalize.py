@@ -865,7 +865,8 @@ class Normalizer:
         }
         parent, basis = self._parents(rows)
 
-        # 스레드 나누기: 뿌리와, 새 사람에게 간 전달 메일(파생 스레드)이 스레드를 시작한다
+        # 스레드 나누기: 뿌리와, 다른 대화 키로 새 사람에게 간 전달 메일(파생 스레드)이 스레드를 시작한다.
+        # 같은 대화 키의 전달과 그 회신은 원래 분류에서도 한 스레드다(메일 단위 부모로 전달 방향을 남긴다).
         children: dict[int | None, list[int]] = {}
         for mid in sorted(rows):
             children.setdefault(parent[mid], []).append(mid)
@@ -879,6 +880,7 @@ class Normalizer:
             if (
                 p is not None
                 and is_forward_subject(rows[mid]["subject"])
+                and not _same_conversation(rows[mid], rows[p])
                 and self._forward_to_new_people(mid, [m for m, s in start_of.items() if s == start])
             ):
                 derived[mid] = (start, p)
@@ -1257,6 +1259,12 @@ class Normalizer:
         else:
             aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()
         return iso_utc(aware.astimezone(UTC)) or ""
+
+
+def _same_conversation(a: sqlite3.Row, b: sqlite3.Row) -> bool:
+    """두 메일이 같은 Conversation Index 대화 키를 가지는가(키가 없으면 같다고 보지 않는다)."""
+    key = conversation_key(a["conversation_index"])
+    return key is not None and key == conversation_key(b["conversation_index"])
 
 
 def _co_root(mid: int, roots: list[int], rows: dict[int, sqlite3.Row]) -> int:
