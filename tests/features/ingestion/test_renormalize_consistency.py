@@ -8,12 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from mailmgr.core.jobs import JobRunner, JobState
 from mailmgr.core.store import CORE_MIGRATIONS, Store
 from mailmgr.features.ingestion.capture import Capturer, Scan
-from mailmgr.features.ingestion.normalize import Normalizer
+from mailmgr.features.ingestion.domain.props import PR_TRANSPORT_HEADERS, MessageBag, Prop
+from mailmgr.features.ingestion.normalize import NORMALIZE, NORMALIZER_VERSION, NormalizeJob, Normalizer
 from mailmgr.features.ingestion.schema import INGESTION_MIGRATIONS
 
-from .synth import ci_child, ci_root, mail, put
+from .synth import ci_child, ci_root, html_reply, mail, put
 
 KST = timezone(timedelta(hours=9))
 CHOI = ("최민재", "minjae@example.test")
@@ -144,3 +146,139 @@ def test_restored_chain_does_not_depend_on_which_quote_came_first(store: Store, 
     for mid in [short, long] if short_first else [long, short]:
         norm.normalize(mid)
     assert _chain(store, long) == [(KIM[1], PARK[1]), (PARK[1], CHOI[1]), (CHOI[1], None)]
+
+
+# ── 인용한 사람의 시간대: 머리 시각 앞뒤 근거(2026-12-09 사용자 결정) ─────────────────────────
+MARTIN = ("Martin Vogel", "martin@example.test")
+_SCHEDULE = "열충격 시험 일정을 3월 9일로 확정했습니다. 시료는 다음 주에 보내겠습니다."
+PC_TIME = "2026-03-01T17:00:00Z"  # 머리 "3월 2일 오전 2:00"을 PC 시간대(KST)로
+CET_TIME = "2026-03-02T01:00:00Z"  # 같은 머리를 Martin의 +01:00으로
+
+
+def _with_date(bag: MessageBag, date: str) -> MessageBag:
+    bag.props[PR_TRANSPORT_HEADERS] = Prop(
+        0x001F, f"Received: from relay\r\nDate: {date}\r\n".encode("utf-16-le")
+    )
+    return bag
+
+
+# Martin이 메일함에 남긴 메일(전송 헤더 Date): 머리(3월 2일) 앞 2월 25일, 뒤 3월 4일, 한참 뒤 3월 20일
+EVIDENCE = {
+    "feb25": (-5 * 1440, "Wed, 25 Feb 2026 10:00:00"),
+    "mar04": (2 * 1440, "Wed, 4 Mar 2026 10:00:00"),
+    "mar20": (18 * 1440, "Fri, 20 Mar 2026 10:00:00"),
+}
+
+
+def _evidence(cap: Capturer, scan: Scan, folder: int, name: str, offset: str) -> int:
+    minutes, date = EVIDENCE[name]
+    bag = mail(
+        f"ev-{name}", subject=f"건 {name}", sender=MARTIN, to=[LEE], minutes=minutes, html="<p>다른 건</p>"
+    )
+    return put(cap, scan, folder, _with_date(bag, f"{date} {offset}"))
+
+
+def _reply(cap: Capturer, scan: Scan, folder: int) -> int:
+    """Martin의 회신(전송 헤더 없음): 박지훈의 메일(메일함에 없음)을 Martin 프로그램 시간대로 인용했다."""
+    return put(
+        cap,
+        scan,
+        folder,
+        mail(
+            "reply",
+            subject="RE: 시험 일정",
+            sender=MARTIN,
+            to=[PARK],
+            minutes=1020,
+            html=html_reply(
+                "Thanks, noted.",
+                [
+                    (
+                        "박지훈",
+                        "park@example.test",
+                        "2026년 3월 2일 월요일 오전 2:00",
+                        f"시험 일정\n{_SCHEDULE}",
+                    )
+                ],
+            ),
+        ),
+    )
+
+
+def _restored_time(store: Store, mail_id: int) -> str:
+    row = store.writer.execute(
+        "SELECT m.sent_at FROM body_block b JOIN mail m ON m.id = b.quoted_mail_id"
+        " WHERE b.mail_id = ? AND b.kind = 'quote' AND m.is_restored = 1",
+        (mail_id,),
+    ).fetchone()
+    return str(row[0])
+
+
+@pytest.mark.parametrize(
+    ("evidence", "sent"),
+    [
+        # 출장: 머리 앞뒤(2/25·3/4)는 +01:00, 한참 뒤(3/20)는 한국 출장 중 +09:00 → 앞뒤 근거로 +01:00
+        ({"feb25": "+0100", "mar04": "+0100", "mar20": "+0900"}, CET_TIME),
+        ({"feb25": "+0100", "mar04": "+0900"}, PC_TIME),  # 바로 앞뒤가 엇갈리면 PC 시간대
+        ({"feb25": "+0100"}, CET_TIME),  # 앞에만 근거: 가장 가까운 앞 근거로
+        ({"mar04": "+0100", "mar20": "+0900"}, CET_TIME),  # 뒤에만 근거: 가장 가까운 뒤 근거로
+    ],
+    ids=["travel-later", "bracket-conflict", "before-only", "after-only"],
+)
+def test_restored_time_uses_quoter_evidence_nearest_the_header(
+    store: Store, evidence: dict[str, str], sent: str
+) -> None:
+    cap = Capturer(store.writer, store.blobs)
+    folder = cap.folder_id(1, "inbox", "받은 편지함")
+    scan = Scan(id=1, source_id=1, full=False)
+    ids = [_evidence(cap, scan, folder, name, offset) for name, offset in evidence.items()]
+    reply = _reply(cap, scan, folder)
+    norm = Normalizer(store.writer, store.blobs, local_tz=KST)
+    for mid in [*ids, reply]:
+        norm.normalize(mid)
+    assert _restored_time(store, reply) == sent
+
+
+def _run(store: Store) -> None:
+    store.writer.commit()
+    runner = JobRunner(store, {NORMALIZE: NormalizeJob(store.blobs, local_tz=KST)})
+    assert runner.run(runner.submit(NORMALIZE)) == JobState.DONE
+
+
+@pytest.mark.parametrize(
+    ("early", "late", "sent"),
+    [
+        # 李伟 꼴: 처음엔 앞뒤 +01:00만, 뒤 PST로 한참 뒤 +09:00이 들어와도 판단은 그대로
+        ({"feb25": "+0100", "mar04": "+0100"}, {"mar20": "+0900"}, CET_TIME),
+        # 늦게 들어온 근거가 바로 뒤 근거가 되어 앞뒤가 엇갈림 → PC 시간대로 바뀐다
+        ({"feb25": "+0100"}, {"mar04": "+0900"}, PC_TIME),
+        # 늦게 들어온 근거가 처음 근거
+        ({}, {"mar04": "+0100"}, CET_TIME),
+        # 처음 근거 두 통이 함께 늦게 들어온다(서로를 이미 있던 근거로 보면 둘 다 표시를 건너뛴다)
+        ({}, {"mar04": "+0100", "mar20": "+0100"}, CET_TIME),
+    ],
+    ids=["late-far-evidence", "late-conflicting-evidence", "late-first-evidence", "late-two-together"],
+)
+def test_late_quoter_evidence_matches_renormalization(
+    store: Store, early: dict[str, str], late: dict[str, str], sent: str
+) -> None:
+    """여러 PST로 나눠 가져와 근거가 늦게 들어와도, 처음 가져오기 결과가 다시 정규화 결과와 같다."""
+    cap = Capturer(store.writer, store.blobs)
+    folder = cap.folder_id(1, "inbox", "받은 편지함")
+    scan = Scan(id=1, source_id=1, full=False)
+    for name, offset in early.items():
+        _evidence(cap, scan, folder, name, offset)
+    reply = _reply(cap, scan, folder)
+    _run(store)
+    for name, offset in late.items():
+        _evidence(cap, scan, folder, name, offset)
+    _run(store)
+    first_import = _restored_time(store, reply)
+
+    store.writer.execute(
+        "UPDATE mail_body SET normalizer_version = ?"
+        " WHERE mail_id IN (SELECT id FROM mail WHERE is_restored = 0)",
+        (NORMALIZER_VERSION - 1,),
+    )
+    _run(store)
+    assert first_import == _restored_time(store, reply) == sent
