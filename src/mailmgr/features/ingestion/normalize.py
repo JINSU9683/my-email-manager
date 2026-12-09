@@ -121,11 +121,14 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 30: 같은 대화 키의 전달을 따로 나누지 않음, 서명 없는 인용도 합치기 근거,
 #     자동 합치기는 가장 가까운 원본끼리 3일,
 #     인용 모양만 다른 같은 발송은 복원 메일 하나로(v1.4.0 진단 결정 2026-12-09)
+# 31: 독·불·서 로캘 인용 머리, 문장꼴 면책 문구·연락처 명단·붙여넣은 머리(서명 소유),
+#     서명 그림(맺음말 뒤 반복 그림)·평문 탭 표, 인용한 사람 시간대는 머리 시각 앞뒤 근거,
+#     재정규화 때 고아 복원과 끊긴 부모 정리(2026-12-09)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.signature_images import save_signature_images
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 30
+NORMALIZER_VERSION = 31
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
