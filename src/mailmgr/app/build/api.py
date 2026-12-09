@@ -1287,6 +1287,10 @@ def make_router(
                 (step["job_id"],),
             ).fetchone():
                 params = json.loads(step["params"])
+                # 재시도는 원래 작업의 실패 항목만 다시 한다. 원래 단계의 물결 인자를 가져오면 재시도 빌드가
+                # 새 물결을 고르려다 시작하지 못한다(물결 크기는 초기 구축·동기화 빌드에만 있다).
+                for key in ("wave", "wave_limit", "mail_ids"):
+                    params.pop(key, None)
                 params.update(retry_failed=True, retry_job_id=step["job_id"])
                 if step["kind"] == RECENT:
                     # 합친 단계의 실패 재시도는 파일 → 카드 → 메일 순서이며 시간대를 무시한다.
