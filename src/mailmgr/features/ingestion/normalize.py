@@ -68,7 +68,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     strip_reply_prefix,
 )
 from mailmgr.features.ingestion.domain.same_send import Send, same_restorations
-from mailmgr.features.ingestion.domain.signature_boundary import merge_pasted_headers, split_signed_tails
+from mailmgr.features.ingestion.domain.signature_boundary import return_writer_signatures, split_signed_tails
 from mailmgr.features.ingestion.domain.signatures import signature_of
 from mailmgr.features.ingestion.domain.threads import (
     conversation_key,
@@ -128,11 +128,12 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 #     재정규화 때 고아 복원과 끊긴 부모 정리(2026-12-09)
 # 32: 인용한 사람의 시간대 후보는 원본의 발췌(인용 글이 원본 새 본문 안에 그대로)도 잇는다,
 #     제목 없는 머리로 만든 복원 메일도 늦게 들어온 원본으로 바꾼다(2026-12-10)
+# 33: 본문 안 다른 메일의 머리는 인용 경계로 따르고, 그 아래 글 끝의 쓴 사람 서명만 돌려보낸다(2026-12-10)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.signature_images import save_signature_images
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 32
+NORMALIZER_VERSION = 33
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -399,7 +400,7 @@ class Normalizer:
         segments = self._split_body(mail_id, body, images, persist_images=persist_images)
         mail = self._mail(mail_id)
         sender = Person(mail["sender_name"], mail["sender_address"]) if mail is not None else None
-        segments = merge_pasted_headers(segments, sender, self.signature_anchors)
+        segments = return_writer_signatures(segments, sender, self.signature_anchors)
         return split_signed_tails(segments, sender, self.signature_anchors)
 
     def _split_body(
@@ -532,6 +533,12 @@ class Normalizer:
                 return None  # 두 해석 모두에서 원본이 나왔다: 어느 쪽인지 머리로는 알 수 없다
         return None
 
+    def _unsigned(self, text: str) -> str:
+        """끝의 서명 블록을 뺀 글. 서명뿐이면 원문 그대로."""
+        sig = signature_of(text, self.signature_anchors)
+        at = text.rfind(sig) if sig else -1
+        return text[:at].rstrip() if at > 0 and text[:at].strip() else text
+
     def _same_body(self, text: str, original: int) -> bool:
         """인용 본문이 원본의 새 본문과 비슷하거나, 원본의 일부를 그대로 옮긴 발췌다."""
         body = self._new_text(original)
@@ -566,6 +573,8 @@ class Normalizer:
         if key is None or not seg.text.strip():
             return None
         best_id, best_score = None, 0.0
+        # 같은 사람의 메일은 서명이 같아 서명까지 비교하면 짧은 다른 메일도 같은 메일로 보인다(2026-12-10)
+        quoted = self._unsigned(seg.text)
         candidates = (
             self.lookup.conversations.get(key, [])
             if self.lookup is not None
@@ -586,7 +595,7 @@ class Normalizer:
                 cand = self._mail(mid)
                 if cand is None or not same_sender(h, cand["sender_name"], cand["sender_address"]):
                     continue
-            score = similarity(seg.text, self._new_text(mid))
+            score = similarity(quoted, self._unsigned(self._new_text(mid)))
             self.timing.compares += 1
             if score > best_score:
                 best_id, best_score = mid, score

@@ -1370,3 +1370,78 @@ def test_quoter_evidence_arriving_later_renormalizes_the_quoting_mail(
         ]
         == NORMALIZER_VERSION
     )
+
+
+# ── 같은 대화 키 본문 유사도는 서명을 빼고 본다(2026-12-10) ─────────────────────────────
+_MARTIN_SIG = (
+    "<p>Martin Vogel</p><p>Project Coordinator</p><p>Sample GmbH | Project Management</p>"
+    "<p>martin@example.test</p><p>Sample GmbH, Industriestrasse 14, 70565 Stuttgart, Germany</p>"
+    "<p>This e-mail and any attachments are confidential and may be legally privileged. If you are not the "
+    "intended recipient, please notify the sender and delete it.</p>"
+)
+_MARTIN_SIG_TEXT = (
+    "Martin Vogel\nProject Coordinator\nSample GmbH | Project Management\nmartin@example.test\n"
+    "Sample GmbH, Industriestrasse 14, 70565 Stuttgart, Germany\n"
+    "This e-mail and any attachments are confidential and may be legally privileged. If you are not the "
+    "intended recipient, please notify the sender and delete it."
+)
+
+
+@pytest.mark.parametrize(
+    ("quoted_body", "linked"),
+    [
+        ("We received the files and will start the review on Monday.", True),
+        ("The call is confirmed for 8 September at 09:30 Berlin.", False),
+    ],
+    ids=["same-body", "other-body-same-signature"],
+)
+def test_conversation_similarity_ignores_the_shared_signature(
+    env: tuple[Store, Capturer, Scan, int], quoted_body: str, linked: bool
+) -> None:
+    # 머리 시각이 맞지 않아 머리로는 원본을 못 찾고 같은 대화 키의 본문 유사도로 찾는다. 같은 사람의 메일은
+    # 서명이 같으므로 서명까지 비교하면 짧은 다른 메일도 같은 메일로 이어 버린다
+    # (v1.4.0 QO-0110 → Brandt의 다른 메일).
+    store, cap, scan, f = env
+    root = ci_root("sig-sim")
+    other = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "s0",
+            subject="RE: 사전 심사",
+            sender=MARTIN,
+            to=[PARK],
+            minutes=60,
+            ci=ci_child(root, 1),
+            html="<p>We received the files and will start the review on Monday.</p>" + _MARTIN_SIG,
+        ),
+    )
+    reply = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "s1",
+            subject="FW: 사전 심사",
+            sender=PARK,
+            to=[LEE],
+            minutes=3000,
+            ci=ci_child(root, 2),
+            html=html_reply(
+                "공유드립니다.",
+                [
+                    (
+                        "Martin Vogel",
+                        "martin@example.test",
+                        "2026년 3월 3일 화요일 오후 5:00",
+                        f"RE: 사전 심사\n{quoted_body}\n{_MARTIN_SIG_TEXT}",
+                    )
+                ],
+            ),
+        ),
+    )
+    _norm(store, other, reply)
+    quoted = _quoted(store, reply)
+    assert len(quoted) == 1
+    assert (quoted[0] == (other, 0)) is linked
