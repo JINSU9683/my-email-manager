@@ -38,7 +38,8 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
         images[mail_id][blob] = True if signature else None if decorative is None else bool(decorative)
     # 분류에서 제외된 메일: 설계상 첨부·그림을 분석하지 않는다(분류 기능이 없는 DB면 없음)
     excluded: set[int] = set()
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_status'").fetchone():
+    status = "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name='mail_status'"
+    if conn.execute(status).fetchone():
         excluded = {int(r[0]) for r in conn.execute("SELECT mail_id FROM mail_status WHERE state='excluded'")}
     out: list[AppMail] = []
     has_origins = conn.execute(
