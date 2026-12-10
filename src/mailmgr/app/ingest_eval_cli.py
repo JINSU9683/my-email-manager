@@ -46,6 +46,7 @@ _EXTRA_LABELS = {
     "recall": "재현율",
     "role_rate": "역할 정확",
     "content_as_decorative": "내용을 장식으로",
+    "excluded_mail_images": "제외된 메일의 그림(채점 안 함)",
     "cell_pass_rate": "칸 글자 통과",
 }
 

@@ -20,6 +20,7 @@ from mailmgr.features.ingestion.domain.gold_eval import (
     AppQuote,
     compare,
     evaluate,
+    gold_cells,
     markdown_tables,
 )
 from mailmgr.features.ingestion.gold_read import read_app_mails
@@ -161,6 +162,17 @@ def test_matching_app_scores_every_item_fully() -> None:
     assert report["items"]["restore"]["total"] == 1
     assert report["items"]["thread"]["parent_rate"] == 1.0
     assert report["unscored_sections"] == []
+
+
+def test_images_of_excluded_mails_are_counted_apart() -> None:
+    # 분류에서 제외된 메일은 설계상 그림을 분석하지 않는다. 역할 판정 실패로 세지 않는다.
+    mails = _perfect()
+    mails[1] = replace(mails[1], images=(("logo", None),), excluded=True)
+
+    image = evaluate(_gold(), mails)["items"]["image"]
+
+    assert image["total"] == 0
+    assert image["excluded_mail_images"] == 1
 
 
 def test_failures_keep_numbers_and_kinds_only() -> None:
@@ -534,6 +546,27 @@ def test_markdown_tables_reads_cells_without_separator() -> None:
     text = "앞 글\n| 항목 | 값 |\n|:--|--:|\n| 온도 | 85 |\n\n뒤 글\n| 하나 |\n"
 
     assert markdown_tables(text) == [[["항목", "값"], ["온도", "85"]], [["하나"]]]
+
+
+def test_gold_cells_fill_merged_cells_like_the_app() -> None:
+    # 앱은 Markdown 표에 병합을 못 쓰므로 병합된 모든 칸에 같은 값을 넣는다(수집 설계 "병합 칸 채우기").
+    table = {
+        "cells": [["항목", "구분", "금액"], ["RE", "수직", "800"], ["", "수평", "800"], ["합계", "", "1600"]],
+        "merged": [
+            {"row": 1, "col": 0, "rowspan": 2, "colspan": 1},
+            {"row": 3, "col": 0, "rowspan": 1, "colspan": 2},
+        ],
+    }
+
+    assert gold_cells(table) == [
+        ["항목", "구분", "금액"],
+        ["RE", "수직", "800"],
+        ["RE", "수평", "800"],
+        ["합계", "합계", "1600"],
+    ]
+    assert gold_cells({"cells": [["a"]], "merged": [{"row": 5, "col": 0, "rowspan": 2, "colspan": 1}]}) == [
+        ["a"]
+    ]
 
 
 def _insert(store: Store) -> None:

@@ -36,6 +36,10 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
         " FROM body_image b LEFT JOIN image i ON i.blob_hash = b.blob_hash"
     ):
         images[mail_id][blob] = True if signature else None if decorative is None else bool(decorative)
+    # 분류에서 제외된 메일: 설계상 첨부·그림을 분석하지 않는다(분류 기능이 없는 DB면 없음)
+    excluded: set[int] = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_status'").fetchone():
+        excluded = {int(r[0]) for r in conn.execute("SELECT mail_id FROM mail_status WHERE state='excluded'")}
     out: list[AppMail] = []
     has_origins = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_origin'"
@@ -78,6 +82,7 @@ def read_app_mails(conn: sqlite3.Connection) -> list[AppMail]:
                 source_thread_id=row[11],
                 derived_from_mail_id=row[12],
                 conversation_key=conversation_key(row[13]),
+                excluded=mid in excluded,
             )
         )
     return out

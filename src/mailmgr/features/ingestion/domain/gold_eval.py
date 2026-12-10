@@ -82,6 +82,7 @@ class AppMail:
     source_thread_id: int | None = None
     derived_from_mail_id: int | None = None
     conversation_key: str | None = None  # Conversation Index의 대화 키(원본 속성, 앱 판정 아님)
+    excluded: bool = False  # 분류에서 제외된 메일(설계상 첨부·그림을 분석하지 않는다)
 
 
 def visible(text: str | None) -> str:
@@ -131,6 +132,21 @@ def markdown_tables(text: str | None) -> list[list[list[str]]]:
 
 def _cell_text(rows: Iterable[Iterable[str]]) -> str:
     return visible(" ".join(c for row in rows for c in row))
+
+
+def gold_cells(table: Mapping[str, Any]) -> list[list[str]]:
+    """정답 표의 칸. 병합 칸(`merged`)은 앱의 병합 칸 채우기처럼 병합된 모든 칸에 첫 칸 값을 넣는다."""
+    cells = [list(row) for row in table.get("cells") or []]
+    for span in table.get("merged") or []:
+        top, left = int(span["row"]), int(span["col"])
+        if top >= len(cells) or left >= len(cells[top]):
+            continue
+        value = cells[top][left]
+        for r in range(top, min(top + int(span.get("rowspan") or 1), len(cells))):
+            for c in range(left, min(left + int(span.get("colspan") or 1), len(cells[r]))):
+                if (r, c) != (top, left) and not cells[r][c].strip():
+                    cells[r][c] = value
+    return cells
 
 
 def parse_time(value: str | None) -> datetime | None:
@@ -749,10 +765,14 @@ class _Scorer:
 
     def image(self) -> Item:
         item = Item()
-        present = role_ok = content_as_decorative = 0
+        present = role_ok = content_as_decorative = excluded = 0
         for oid, mid in self.match.items():
             o = self.originals[oid]
             mail = self.mails[mid]
+            if mail.excluded:
+                # 제외된 메일은 설계상 그림을 분석하지 않는다. 역할 판정 실패로 세지 않고 따로 센다.
+                excluded += sum(1 for img in o.get("images", []) if not img.get("external"))
+                continue
             for img in o.get("images", []):
                 if img.get("external"):
                     continue
@@ -787,6 +807,7 @@ class _Scorer:
             recall=round(present / item.total, 4) if item.total else None,
             role_rate=round(role_ok / present, 4) if present else None,
             content_as_decorative=content_as_decorative,
+            excluded_mail_images=excluded,
         )
         return item
 
@@ -810,7 +831,7 @@ class _Scorer:
                 item.add(len(got) == len(tables), oid=oid, mail_id=mid, kind="count", section=section)
                 for want, have in zip(tables, got, strict=False):
                     cells_total += 1
-                    cells_ok += ratio(_cell_text(want.get("cells") or []), _cell_text(have)) >= TABLE_MIN
+                    cells_ok += ratio(_cell_text(gold_cells(want)), _cell_text(have)) >= TABLE_MIN
         item.extra["cell_pass_rate"] = round(cells_ok / cells_total, 4) if cells_total else None
         return item
 
