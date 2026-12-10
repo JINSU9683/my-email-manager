@@ -15,7 +15,7 @@ from mailmgr.features.ingestion.domain.quotes import (
     parse_header,
     parse_wrote,
 )
-from mailmgr.features.ingestion.domain.signature_boundary import merge_pasted_headers, split_signed_tails
+from mailmgr.features.ingestion.domain.signature_boundary import return_writer_signatures, split_signed_tails
 from mailmgr.features.ingestion.html import markdown_of, split_html
 
 
@@ -200,9 +200,9 @@ def test_forward_intro_line_after_body_is_dropped_from_the_body() -> None:
     assert [s.text for s in segs] == ["고연수 드림", "둘째 본문입니다."]
 
 
-# ── 서명 소유자로 본 붙여넣은 머리(2026-12-09) ───────────────────────────
-# 쓴 사람이 다른 사람 메일의 머리와 글을 자기 본문에 붙여 넣고 그 아래에 자기 서명을 단 경우.
-# 진짜 인용이면 머리 아래 글은 머리 보낸 사람의 서명으로 끝나거나 서명이 없다.
+# ── 인용 머리를 따르고 쓴 사람 서명만 돌려보냄(2026-12-10 사용자 결정) ─────────────
+# 쓴 사람이 다른 사람 메일의 머리와 글을 자기 본문에 넣고 그 아래에 자기 서명을 단 경우에도 머리를 인용 경계로
+# 따른다. 머리 아래 글 끝의 바깥 쓴 사람 서명만 바깥 조각으로 옮긴다.
 PASTED_HEADER = "제목: 점검 일정 이관\n발신: 다른이 (8/24/2026, 1:52:24 PM GMT+9)\n수신: 가상수\n참조: 가상인"
 AUTHOR_TEXT_SIG = "**가상인 대리**\n\n예시계전㈜ | 교정사업부\n\nsender@example.test\n\nwww.example.test"
 OTHER_TEXT_SIG = "**다른이 과장**\n\n예시계전㈜ | 교정사업부\n\nother@example.test\n\nwww.example.test"
@@ -215,14 +215,15 @@ def _inner(text: str) -> Segment:
 
 
 @pytest.mark.parametrize("outer_kind", ["quote", "new"])
-def test_header_followed_by_the_outer_authors_signature_is_pasted_text(outer_kind: str) -> None:
+def test_header_stays_a_quote_and_the_outer_authors_signature_moves_back(outer_kind: str) -> None:
     outer = _quote(OUTER) if outer_kind == "quote" else Segment("new", OUTER)
     inner = _inner(f"{INNER}\n\n{AUTHOR_TEXT_SIG}")
     tail = _quote("더 깊은 인용입니다.")
-    segs = merge_pasted_headers([outer, inner, tail], AUTHOR)
-    assert len(segs) == 2 and segs[1] == tail
+    segs = return_writer_signatures([outer, inner, tail], AUTHOR)
+    assert len(segs) == 3 and segs[2] == tail
     assert segs[0].kind == outer.kind and segs[0].header == outer.header
-    assert segs[0].text == f"{OUTER}\n\n{PASTED_HEADER}\n\n{INNER}\n\n{AUTHOR_TEXT_SIG}"
+    assert segs[0].text == f"{OUTER}\n\n{AUTHOR_TEXT_SIG}"
+    assert segs[1].header == inner.header and segs[1].text == INNER
 
 
 @pytest.mark.parametrize(
@@ -237,9 +238,9 @@ def test_header_followed_by_the_outer_authors_signature_is_pasted_text(outer_kin
     ],
     ids=["inner-senders-signature", "inner-without-signature", "outer-already-signed"],
 )
-def test_real_nested_quotes_are_kept(outer_text: str, inner_text: str) -> None:
+def test_real_nested_quotes_keep_their_signatures(outer_text: str, inner_text: str) -> None:
     segs = [_quote(outer_text), _inner(inner_text)]
-    assert merge_pasted_headers(segs, None) == segs
+    assert return_writer_signatures(segs, None) == segs
 
 
 def test_header_sent_by_the_outer_author_is_kept() -> None:
@@ -248,7 +249,7 @@ def test_header_sent_by_the_outer_author_is_kept() -> None:
         "quote", f"{INNER}\n\n{AUTHOR_TEXT_SIG}", parse_header(PASTED_HEADER.replace("다른이", "가상인"))
     )
     segs = [_quote(OUTER), inner]
-    assert merge_pasted_headers(segs, None) == segs
+    assert return_writer_signatures(segs, None) == segs
 
 
 GERMAN_PASTED = QuoteHeader(
@@ -270,12 +271,13 @@ def _partner_quote(text: str) -> Segment:
     )
 
 
-def test_pasted_outlook_header_with_the_outer_authors_english_signature_is_merged() -> None:
+def test_outlook_header_keeps_its_quote_and_the_english_signature_moves_back() -> None:
     outer = _partner_quote("Hi,\n\nWe confirm the baseline for the follow-up.\n\nThank you.")
     inner = Segment("quote", f"Please use the review folder.\n\n{PARTNER_SIG}", GERMAN_PASTED)
-    segs = merge_pasted_headers([outer, inner], None)
-    assert len(segs) == 1 and segs[0].header == outer.header
-    assert segs[0].text.endswith(f"{GERMAN_PASTED.raw}\n\nPlease use the review folder.\n\n{PARTNER_SIG}")
+    segs = return_writer_signatures([outer, inner], None)
+    assert [s.header for s in segs] == [outer.header, GERMAN_PASTED]
+    assert segs[0].text.endswith(f"Thank you.\n\n{PARTNER_SIG}")
+    assert segs[1].text == "Please use the review folder."
 
 
 def test_image_only_signature_gives_no_owner_evidence() -> None:
@@ -284,4 +286,4 @@ def test_image_only_signature_gives_no_owner_evidence() -> None:
     inner = Segment(
         "quote", "Please use the review folder.\n\n![이미지](img:" + "c" * 64 + ")", GERMAN_PASTED
     )
-    assert merge_pasted_headers([outer, inner], None) == [outer, inner]
+    assert return_writer_signatures([outer, inner], None) == [outer, inner]

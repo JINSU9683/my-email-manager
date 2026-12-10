@@ -6,10 +6,11 @@
 사람 서명)이 모두 있을 때만 나눈다. 나뉜 인용은 원본에도 머리가 없어 `header_absent`로 표시한다(2026-12-06
 사용자 결정: 파싱 실패가 아니라 원본에 없음).
 
-반대 방향(2026-12-09, `merge_pasted_headers`): 안쪽 인용 머리 아래 글이 머리 보낸 사람이 아니라 바깥 조각을 쓴
-사람의 서명으로 끝나고 바깥 조각에는 서명이 없으면, 그 머리는 쓴 사람이 다른 메일의 머리와 글을 자기 본문에
-붙여 넣은 것이다. 이때는 안쪽 조각을 머리 글째 바깥 조각에 다시 합친다. 진짜 인용이면 머리 아래 글은 머리
-보낸 사람의 서명으로 끝나거나 서명이 없고, 바깥 쓴 사람의 서명은 머리보다 위에 온다.
+쓴 사람 서명 돌려보내기(2026-12-10 사용자 결정 "인용 머리를 따른다", `return_writer_signatures`):
+안쪽 인용 머리 아래 글이 머리 보낸 사람이 아니라 바깥 조각을 쓴 사람의 서명으로 끝나고 바깥 조각에는 서명이
+없으면, 쓴 사람이 다른 메일의 머리와 글을 자기 본문에 넣고 그 아래에 자기 서명을 단 것이다. 머리는 인용
+경계로 그대로 따르고, 그 서명만 바깥 조각 끝으로 옮긴다(2026-12-09의 머리째 합치기를 대체: 서명이 글자인지
+그림인지에 따라 경계가 갈렸다).
 """
 
 from __future__ import annotations
@@ -94,33 +95,36 @@ def split_signed_tails(
     return out
 
 
-def _pasted(outer: Segment, inner: Segment, mail_sender: Person | None, anchors: tuple[str, ...]) -> bool:
-    """inner 머리가 outer 쓴 사람이 붙여 넣은 글인가: 서명 소유자 근거가 분명할 때만 참."""
+def _writer_signed(
+    outer: Segment, inner: Segment, mail_sender: Person | None, anchors: tuple[str, ...]
+) -> str:
+    """inner 글 끝의 서명이 outer 쓴 사람의 것이면 그 서명(접미부), 아니면 빈 글. 근거가 분명할 때만."""
     if inner.kind != "quote" or inner.header is None:
-        return False
+        return ""
     author = _author(outer, mail_sender)
     mine = _marks(author) if author is not None else ()
     theirs = _marks(Person(inner.header.sender_name, inner.header.sender_address))
     if not mine or not theirs or set(mine) & set(theirs):
-        return False  # 쓴 사람이나 머리 보낸 사람을 모르거나 같은 사람이면 서명으로 가를 수 없다
+        return ""  # 쓴 사람이나 머리 보낸 사람을 모르거나 같은 사람이면 서명으로 가를 수 없다
     if signature_of(outer.text, anchors):
-        return False  # 바깥 쓴 사람의 서명이 이미 머리 위에 있다: 진짜 인용
+        return ""  # 바깥 쓴 사람의 서명이 이미 머리 위에 있다
     sig = signature_of(inner.text, anchors)
-    return bool(sig) and _names_any(sig, mine) and not _names_any(sig, theirs)
+    return sig if sig and _names_any(sig, mine) and not _names_any(sig, theirs) else ""
 
 
-def merge_pasted_headers(
+def return_writer_signatures(
     segments: list[Segment], mail_sender: Person | None, anchors: tuple[str, ...] = ()
 ) -> list[Segment]:
-    """바깥 쓴 사람의 서명으로 끝나는 안쪽 인용 조각을 머리 글째 바로 앞 조각에 합친다."""
+    """안쪽 인용 글 끝의 바깥 쓴 사람 서명을 바로 앞 조각 끝으로 옮긴다. 인용 경계(머리)는 그대로다."""
     out: list[Segment] = []
     for seg in segments:
-        if out and seg.header is not None and _pasted(out[-1], seg, mail_sender, anchors):
-            outer = out.pop()
-            text = "\n\n".join(
-                part.strip("\n") for part in (outer.text, seg.header.raw, seg.text) if part.strip()
-            )
-            out.append(Segment(outer.kind, text, outer.header, outer.raw_html, outer.header_absent))
+        sig = _writer_signed(out[-1], seg, mail_sender, anchors) if out and seg.header is not None else ""
+        body = seg.text.replace("\r\n", "\n").rstrip()
+        if not sig or not body.endswith(sig):
+            out.append(seg)
             continue
-        out.append(seg)
+        outer = out.pop()
+        text = "\n\n".join(part.strip("\n") for part in (outer.text, sig) if part.strip())
+        out.append(Segment(outer.kind, text, outer.header, outer.raw_html, outer.header_absent))
+        out.append(Segment(seg.kind, body[: -len(sig)].rstrip(), seg.header, seg.raw_html, seg.header_absent))
     return out
