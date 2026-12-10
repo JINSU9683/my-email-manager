@@ -1033,8 +1033,10 @@ def _quoted(store: Store, mail_id: int) -> list[tuple[int | None, int]]:
         ("Mon, 2 Mar 2026 18:00:00 +0100", _SCHEDULE, True),
         (None, _SCHEDULE, False),  # 시간대 근거가 없으면 임의 시간대를 시도하지 않는다
         ("Mon, 2 Mar 2026 18:00:00 +0100", "전혀 다른 내용의 글입니다. 회의실 예약을 바꿨습니다.", False),
+        # 원본의 한 문장만 옮긴 발췌: 전체 유사도는 낮지만 인용 글이 원본 안에 그대로 있다(v1.4.0 QO-0105)
+        ("Mon, 2 Mar 2026 18:00:00 +0100", "시료는 다음 주에 보내겠습니다.", True),
     ],
-    ids=["quoter-offset-known", "no-evidence", "body-differs"],
+    ids=["quoter-offset-known", "no-evidence", "body-differs", "excerpt"],
 )
 def test_quote_header_in_quoters_time_zone_links_by_quoter_offset(
     env: tuple[Store, Capturer, Scan, int], date: str | None, body: str, linked: bool
@@ -1062,6 +1064,17 @@ def test_quote_header_in_quoters_time_zone_links_by_quoter_offset(
     assert (quoted[0] == (orig, 0)) is linked
     if not linked:
         assert quoted[0][1] == 1  # 원본을 못 찾아 복원(시각은 머리 시각을 PC 시간대로)
+
+
+def test_excerpt_containment_ignores_image_markers() -> None:
+    from mailmgr.features.ingestion.domain.quotes import contained, similarity
+
+    whole = "자료 두 개를 첨부합니다. 문서 교환은 검토 폴더를 써 주세요. 13일 사전 회의에 참석하겠습니다."
+    excerpt = "문서 교환은 검토 폴더를 써 주세요.\n\n![이미지](img:8d269942dfe48bf6)"
+    assert similarity(excerpt, whole) < 0.6
+    assert contained(excerpt, whole) == 1.0  # 인용 아래 붙은 그림은 글이 아니다
+    assert contained("회의실 예약을 바꿨습니다.", whole) < 0.5
+    assert contained("![이미지](img:ab)", whole) == 0.0
 
 
 def test_nested_quote_uses_the_outer_quote_senders_offset(env: tuple[Store, Capturer, Scan, int]) -> None:

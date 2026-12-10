@@ -495,6 +495,20 @@ def similarity(a: str, b: str) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
+_IMAGE_MD = re.compile(r"!\[[^\]]*\]\(img:[0-9a-f]+\)")
+
+
+def contained(part: str, whole: str) -> float:
+    """`part`의 문자 n-gram 가운데 `whole`에도 있는 비율. 그림 표시(`![…](img:…)`)는 글이 아니라 뺀다.
+
+    인용이 원본의 한두 문장만 옮긴 발췌이면 전체 유사도(`similarity`)는 낮아도 이 비율은 1에 가깝다.
+    """
+    sa, sb = shingles(_IMAGE_MD.sub("", part)), shingles(_IMAGE_MD.sub("", whole))
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa)
+
+
 def header_writers(sender: str | None, segments: list[Segment]) -> list[str | None]:
     """조각마다 그 인용 머리를 쓴 사람의 주소(소문자). 새 본문 조각은 None.
 

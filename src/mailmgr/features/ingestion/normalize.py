@@ -55,6 +55,7 @@ from mailmgr.features.ingestion.domain.quoter_tz import (
 from mailmgr.features.ingestion.domain.quotes import (
     QuoteHeader,
     Segment,
+    contained,
     header_writers,
     interleaved_lines,
     is_forward_subject,
@@ -125,11 +126,13 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 31: 독·불·서 로캘 인용 머리, 문장꼴 면책 문구·연락처 명단·붙여넣은 머리(서명 소유),
 #     서명 그림(맺음말 뒤 반복 그림)·평문 탭 표, 인용한 사람 시간대는 머리 시각 앞뒤 근거,
 #     재정규화 때 고아 복원과 끊긴 부모 정리(2026-12-09)
+# 32: 인용한 사람의 시간대 후보는 원본의 발췌(인용 글이 원본 새 본문 안에 그대로)도 잇는다,
+#     제목 없는 머리로 만든 복원 메일도 늦게 들어온 원본으로 바꾼다(2026-12-10)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.signature_images import save_signature_images
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 31
+NORMALIZER_VERSION = 32
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -137,6 +140,9 @@ QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이�
 # 전송 헤더가 없는 메일이 많은 주소에서 원본을 끝없이 읽지 않게 한다.
 TZ_SCAN_LIMIT = 20
 SIMILARITY_THRESHOLD = 0.6
+EXCERPT_THRESHOLD = (
+    0.9  # 인용 글의 이 비율 이상이 원본 새 본문에 있으면 발췌로 본다(인용한 사람의 시간대 후보)
+)
 
 logger = logging.getLogger(__name__)
 
@@ -485,8 +491,8 @@ class Normalizer:
 
         보낸 사람(주소, 없으면 이름) 다음에 대리 발송의 담당자로 찾는다. 일/월 순서가 모호한 날짜는 제목이
         같은 원본만 보고, 한 해석에서만 원본이 나올 때 잇는다. 깨진 머리의 12시간 후보는 앞 시각부터 찾는다.
-        인용한 사람의 시간대 후보(quoter_tz)는 인용 본문(`text`)과 새 본문이 비슷한 원본이 하나뿐일 때만
-        잇는다.
+        인용한 사람의 시간대 후보(quoter_tz)는 인용 본문(`text`)과 새 본문이 비슷하거나 인용 본문이 새 본문
+        안에 거의 그대로 있는(발췌) 원본이 하나뿐일 때만 잇는다.
         """
         people = [p for p in (Person(h.sender_name, h.sender_address), h.sender_representing) if p]
         keys = [
@@ -511,11 +517,7 @@ class Normalizer:
                 sent = self._to_utc(at, offset)
                 hits = self._header_hits(mail, sql, value, sent, want)
                 if reason == "quoter_tz":
-                    hits = [
-                        r
-                        for r in hits
-                        if similarity(text, self._new_text(int(r["id"]))) >= SIMILARITY_THRESHOLD
-                    ]
+                    hits = [r for r in hits if self._same_body(text, int(r["id"]))]
                     if len(hits) != 1:
                         continue  # 보낸 사람·제목·본문까지 맞는 원본이 하나뿐일 때만 이 후보로 잇는다
                 if not hits:
@@ -529,6 +531,11 @@ class Normalizer:
             if found:
                 return None  # 두 해석 모두에서 원본이 나왔다: 어느 쪽인지 머리로는 알 수 없다
         return None
+
+    def _same_body(self, text: str, original: int) -> bool:
+        """인용 본문이 원본의 새 본문과 비슷하거나, 원본의 일부를 그대로 옮긴 발췌다."""
+        body = self._new_text(original)
+        return similarity(text, body) >= SIMILARITY_THRESHOLD or contained(text, body) >= EXCERPT_THRESHOLD
 
     def _header_hits(
         self, mail: sqlite3.Row, sql: str, value: str | None, sent: str, want: str
