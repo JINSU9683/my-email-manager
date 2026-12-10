@@ -129,11 +129,13 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 32: 인용한 사람의 시간대 후보는 원본의 발췌(인용 글이 원본 새 본문 안에 그대로)도 잇는다,
 #     제목 없는 머리로 만든 복원 메일도 늦게 들어온 원본으로 바꾼다(2026-12-10)
 # 33: 본문 안 다른 메일의 머리는 인용 경계로 따르고, 그 아래 글 끝의 쓴 사람 서명만 돌려보낸다(2026-12-10)
+# 34: 시각 없는 머리의 인용을 같은 대화의 발췌 복원 메일에 잇고,
+#     복원 본문은 이어진 전체 인용으로 채운다(2026-12-10)
 from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
 from mailmgr.features.ingestion.signature_images import save_signature_images
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
-NORMALIZER_VERSION = 33
+NORMALIZER_VERSION = 34
 NORMALIZE = "ingestion.normalize"
 SUBSCRIBER = "ingestion.normalize"
 QUOTE_TIME_WINDOW_S = 120  # 머리 블록 시각은 분 단위라 2분 안이면 같은 메일로 본다
@@ -330,6 +332,9 @@ class Normalizer:
             ).fetchone():
                 self._delete_restored(rid, "restored_orphaned")
         self._place_restored(mail_id, blocks)
+        restored_here = self._join_timeless_quotes(mail, blocks)
+        for rid in sorted(restored_here):
+            self._fill_from_quotes(rid)
         self._adopt_restored(mail)
         # 이 메일의 머리를 쓴 사람의 근거 기억은 이 메일의 새 머리로 다시 읽는다
         for writer in {w for w in header_writers(mail["sender_address"], segments) if w}:
@@ -466,7 +471,11 @@ class Normalizer:
                 # 받는 사람은 복원 조건이 아니다. Gmail 한 줄 머리글에는 원래 없다(2026-11-26 사용자 결정).
                 restorable = not set(missing_fields(seg.header)) & {"sender", "sent"}
                 offset = self._restore_offset(seg.header, writer, mine)
-                restored = self._restored_mail(seg, mail["subject"], offset, mail) if restorable else None
+                restored = (
+                    self._restored_mail(seg, mail["subject"], offset, mail)
+                    if restorable
+                    else self._timeless_restoration(mail, seg.header, seg.text)
+                )
                 blocks.append(Block("quote", seg.text, restored, seg.header, seg.header_absent))
                 continue
             # 원본을 찾았으면 원본에 없는 줄(끼워 넣은 답변)을 새 본문으로 옮긴다
@@ -785,7 +794,13 @@ class Normalizer:
                 > 0
             )
         current = self.conn.execute("SELECT new_body_md FROM mail_body WHERE mail_id=?", (rid,)).fetchone()
-        if earlier is None and current is not None and current[0] != text:
+        # 발췌 인용은 이어진 전체 인용으로 채운 더 긴 본문을 덮지 않는다(판 34)
+        if (
+            earlier is None
+            and current is not None
+            and current[0] != text
+            and not _is_excerpt(text, current[0])
+        ):
             self.conn.execute(
                 "UPDATE mail_body SET new_body_md=?, signature_md=? WHERE mail_id=?", (text, signature, rid)
             )
@@ -800,6 +815,117 @@ class Normalizer:
         if changed:
             refresh_contacts(self.conn, rid)
             publish(self.conn, MAIL_NORMALIZED, {"mail_id": rid})
+
+    def _conversation_mails(self, mail: sqlite3.Row) -> list[int]:
+        """같은 대화 키의 원본 메일(자기 포함)."""
+        key = conversation_key(mail["conversation_index"])
+        if key is None:
+            return []
+        if self.lookup is not None:
+            ids = set(self.lookup.conversations.get(key, ()))
+        else:
+            ids = {
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT id FROM mail WHERE is_restored = 0 AND substr(conversation_index, 13, 32) = ?",
+                    (key,),
+                )
+            }
+        return sorted(ids | {int(mail["id"])})
+
+    def _timeless_restoration(self, mail: sqlite3.Row, h: QuoteHeader | None, text: str) -> int | None:
+        """시각 없는 머리의 인용이 이을 복원 메일(수집 설계 "시각 없는 인용과 발췌로 만든 복원 메일 잇기").
+
+        같은 대화 키의 메일이 인용한 복원 메일 가운데 보낸 사람(머리에 제목이 있으면 제목도)이 같고 복원
+        본문이 이 인용 글 안에 거의 그대로 있는 것이 하나뿐일 때만 잇는다.
+        """
+        missing = missing_fields(h)
+        if h is None or "sender" in missing or "sent" not in missing or not text.strip():
+            return None
+        ids = self._conversation_mails(mail)
+        if not ids:
+            return None
+        marks = ",".join("?" * len(ids))
+        rows = self.conn.execute(
+            "SELECT DISTINCT r.id, r.subject, r.sender_name, r.sender_address, mb.new_body_md"  # noqa: S608
+            " FROM body_block b JOIN mail r ON r.id=b.quoted_mail_id JOIN mail_body mb ON mb.mail_id=r.id"
+            f" WHERE r.is_restored=1 AND b.mail_id IN ({marks})",
+            ids,
+        ).fetchall()
+        want = normalize_subject(h.subject)
+        hits = {
+            int(r["id"])
+            for r in rows
+            if same_sender(h, r["sender_name"], r["sender_address"])
+            and (not want or normalize_subject(r["subject"]) == want)
+            and contained(r["new_body_md"] or "", text) >= EXCERPT_THRESHOLD
+        }
+        return hits.pop() if len(hits) == 1 else None
+
+    def _join_timeless_quotes(self, mail: sqlite3.Row, blocks: list[Block]) -> set[int]:
+        """이 메일이 인용한 복원 메일에, 같은 대화의 먼저 정규화된 시각 없는 인용을 잇는다(처리 순서 무관).
+
+        이 메일이 인용한 복원 메일 ID들을 돌려준다(본문 채우기 대상).
+        """
+        quoted = {b.quoted_mail_id for b in blocks if b.kind == "quote" and b.quoted_mail_id is not None}
+        restored = {rid for rid in quoted if (row := self._mail(rid)) is not None and row["is_restored"]}
+        others = [m for m in self._conversation_mails(mail) if m != mail["id"]] if restored else []
+        if not others:
+            return restored
+        marks = ",".join("?" * len(others))
+        rows = self.conn.execute(
+            "SELECT mail_id, seq, text_md, quote_header FROM body_block"  # noqa: S608
+            " WHERE kind='quote' AND quoted_mail_id IS NULL AND quote_header IS NOT NULL"
+            f" AND mail_id IN ({marks}) ORDER BY mail_id, seq",
+            others,
+        ).fetchall()
+        joined: set[int] = set()
+        for r in rows:
+            quoter = self._mail(int(r["mail_id"]))
+            if quoter is None:
+                continue
+            rid = self._timeless_restoration(quoter, parse_header(r["quote_header"]), r["text_md"] or "")
+            if rid is None or rid not in restored:
+                continue
+            self.conn.execute(
+                "UPDATE body_block SET quoted_mail_id=? WHERE mail_id=? AND seq=?",
+                (rid, r["mail_id"], r["seq"]),
+            )
+            joined.add(int(r["mail_id"]))
+        for qid in sorted(joined):
+            chain = [
+                Block(row["kind"], row["text_md"] or "", row["quoted_mail_id"])
+                for row in self.conn.execute(
+                    "SELECT kind, text_md, quoted_mail_id FROM body_block WHERE mail_id=? ORDER BY seq",
+                    (qid,),
+                )
+            ]
+            self._place_restored(qid, chain)
+            publish(self.conn, MAIL_NORMALIZED, {"mail_id": qid})
+        return restored
+
+    def _fill_from_quotes(self, rid: int) -> None:
+        """복원 본문이 이어진 인용 글의 발췌이면 그 글(가장 이른 인용)로 채운다. 복원 키는 그대로 둔다."""
+        current = self.conn.execute("SELECT new_body_md FROM mail_body WHERE mail_id=?", (rid,)).fetchone()
+        if current is None:
+            return
+        body = current[0] or ""
+        for (text,) in self.conn.execute(
+            "SELECT b.text_md FROM body_block b JOIN mail q ON q.id=b.mail_id"
+            " WHERE b.quoted_mail_id=? AND b.kind='quote' ORDER BY COALESCE(q.sent_at,''), q.id, b.seq",
+            (rid,),
+        ).fetchall():
+            if text and text != body and _is_excerpt(body, text):
+                signature = signature_of(text, self.signature_anchors)
+                self.conn.execute(
+                    "UPDATE mail_body SET new_body_md=?, signature_md=? WHERE mail_id=?",
+                    (text, signature, rid),
+                )
+                self.conn.execute("UPDATE body_block SET text_md=? WHERE mail_id=? AND seq=0", (text, rid))
+                self._new_text_cache.pop(rid, None)
+                refresh_contacts(self.conn, rid)
+                publish(self.conn, MAIL_NORMALIZED, {"mail_id": rid})
+                return
 
     @staticmethod
     def _restored_key(h: QuoteHeader, sent: str | None, text: str) -> str:
@@ -1386,6 +1512,12 @@ class Normalizer:
         else:
             aware = local.replace(tzinfo=self.local_tz) if self.local_tz else local.astimezone()
         return iso_utc(aware.astimezone(UTC)) or ""
+
+
+def _is_excerpt(part: str, whole: str) -> bool:
+    """`part`가 `whole`의 발췌다: 거의 다 들어 있지만(포함 90% 이상) 같은 글의 다른 모양은
+    아니다(유사도 0.6 미만)."""
+    return contained(part, whole) >= EXCERPT_THRESHOLD and similarity(part, whole) < SIMILARITY_THRESHOLD
 
 
 def _same_conversation(a: sqlite3.Row, b: sqlite3.Row) -> bool:

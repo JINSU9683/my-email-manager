@@ -1445,3 +1445,87 @@ def test_conversation_similarity_ignores_the_shared_signature(
     quoted = _quoted(store, reply)
     assert len(quoted) == 1
     assert (quoted[0] == (other, 0)) is linked
+
+
+_HANDOVER_FULL = (
+    "송은지 매니저님, 8/21에 대조한 장비별 시간은 계약 기록에도 확정으로 표시했습니다."
+    " 온도 지시계는 9/2 10:00, 차압 지시계는 9/3 14:00입니다."
+    " 전환일은 9/1이고 류하온 대리에게 같은 계약 기록을 넘깁니다. 감사합니다."
+)
+_HANDOVER_EXCERPT = "8/21에 대조한 장비별 시간은 계약 기록에도 확정으로 표시했습니다."
+
+
+def _timeless_quote_html(new: str, sender: tuple[str, str], body: str) -> str:
+    """보낸 사람만 있고 보낸 시각이 없는 Outlook 인용 머리."""
+    return (
+        f"<html><body><div class=WordSection1><p>{new}</p>"
+        '<div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm">'
+        f"<p><b>보낸 사람:</b> {sender[0]} &lt;{sender[1]}&gt;</p></div><p>{body}</p></div></body></html>"
+    )
+
+
+@pytest.mark.parametrize("timeless_first", [True, False])
+@pytest.mark.parametrize(("quoted_sender", "joined"), [(("백여운", "baek@example.test"), True), (KIM, False)])
+def test_timeless_full_quote_joins_the_excerpt_restoration(
+    env: tuple[Store, Capturer, Scan, int], timeless_first: bool, quoted_sender: tuple[str, str], joined: bool
+) -> None:
+    # 시각 없는 머리로 통째 인용한 메일과, 다른 메일이 시각 있는 머리로 그 한 줄만 옮긴 발췌는 같은 발송이다.
+    # 발췌로 만든 복원 메일에 전체 인용을 잇고 복원 본문은 전체 글로 채운다(처리 순서 무관, v1.4.0 V14-M04).
+    store, cap, scan, f = env
+    root = ci_root("timeless")
+    full = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "t1",
+            subject="FW: 이관",
+            sender=PARK,
+            to=[LEE],
+            minutes=60,
+            ci=ci_child(root, 1),
+            html=_timeless_quote_html("공유드립니다.", quoted_sender, _HANDOVER_FULL),
+        ),
+    )
+    excerpt = put(
+        cap,
+        scan,
+        f,
+        mail(
+            "t2",
+            subject="FW: 이관",
+            sender=PARK,
+            to=[LEE],
+            minutes=3000,
+            ci=ci_child(root, 2),
+            html=html_reply(
+                "다시 공유드립니다.",
+                [
+                    (
+                        "백여운",
+                        "baek@example.test",
+                        "2026년 3월 1일 일요일 오후 1:52",
+                        f"이관\n{_HANDOVER_EXCERPT}",
+                    )
+                ],
+            ),
+        ),
+    )
+    norm = _norm(store, *((full, excerpt) if timeless_first else (excerpt, full)))
+    conn = store.writer
+    restored = [r[0] for r in conn.execute("SELECT id FROM mail WHERE is_restored=1")]
+    assert len(restored) == 1
+    rid = restored[0]
+    link = conn.execute(
+        "SELECT quoted_mail_id FROM body_block WHERE mail_id=? AND kind='quote'", (full,)
+    ).fetchone()
+    body = conn.execute("SELECT new_body_md FROM mail_body WHERE mail_id=?", (rid,)).fetchone()[0]
+    if joined:
+        assert link[0] == rid
+        assert "전환일은 9/1" in body
+        assert _thread(store, rid)[0] == _thread(store, full)[0]
+        norm.normalize(excerpt)  # 발췌 인용을 다시 정규화해도 더 긴 본문을 덮지 않는다
+        assert conn.execute("SELECT new_body_md FROM mail_body WHERE mail_id=?", (rid,)).fetchone()[0] == body
+    else:
+        assert link[0] is None  # 보낸 사람이 다른 시각 없는 인용은 잇지 않는다
+        assert "전환일은" not in body
