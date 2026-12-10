@@ -356,33 +356,90 @@ MAIN_TOOLS = main_specs("grader", ())
 DIRECT_TOOLS = main_specs("direct", ())
 
 
-def _validate(value: Any, schema: dict[str, Any]) -> None:
+class ArgumentError(ValueError):
+    """인자 검사에 걸린 이유. 모델에게 돌려줄 문구이며 받은 값은 담지 않는다."""
+
+
+_TYPES: dict[str, type] = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}
+_TYPE_NAMES = {
+    str: "글자",
+    int: "정수",
+    float: "실수",
+    bool: "참거짓",
+    dict: "객체",
+    list: "배열",
+    type(None): "null",
+}
+_KIND_NAMES = {
+    "string": "글자여야",
+    "integer": "정수여야",
+    "boolean": "참거짓이어야",
+    "object": "객체여야",
+    "array": "배열이어야",
+}
+
+
+def _array_example(path: str, schema: dict[str, Any]) -> str:
+    items = schema["items"]
+    if "enum" in items:
+        sample: list[Any] = list(items["enum"])
+    elif items["type"] in ("string", "integer"):
+        sample = ["값"] if items["type"] == "string" else [1]
+    else:
+        return ""
+    return f". 예) {json.dumps(path)}: {json.dumps(sample, ensure_ascii=False)}"
+
+
+def _validate(value: Any, schema: dict[str, Any], path: str = "", tool: str = "") -> None:
+    def fail(reason: str) -> ArgumentError:
+        return ArgumentError(f"{path}: {reason}")
+
     kind = schema["type"]
-    expected: Any = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}[kind]
+    expected: Any = _TYPES[kind]
     if type(value) is not expected:
-        raise ValueError("invalid_argument")
+        got = _TYPE_NAMES.get(type(value), "다른 형식")
+        example = _array_example(path, schema) if kind == "array" else ""
+        raise fail(f"{_KIND_NAMES[kind]} 합니다(받은 형식: {got}){example}")
     if "enum" in schema and value not in schema["enum"]:
-        raise ValueError("invalid_argument")
+        raise fail(f"{'·'.join(map(str, schema['enum']))} 중 하나여야 합니다")
     if kind == "string":
         if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", 10000):
-            raise ValueError("invalid_argument")
-        if schema.get("format") == "date" and date.fromisoformat(value).isoformat() != value:
-            raise ValueError("invalid_argument")
+            raise fail(f"{schema.get('minLength', 0)}~{schema.get('maxLength', 10000)}자여야 합니다")
+        if schema.get("format") == "date":
+            try:
+                valid = date.fromisoformat(value).isoformat() == value
+            except ValueError:
+                valid = False
+            if not valid:
+                raise fail("YYYY-MM-DD 날짜여야 합니다")
         if schema.get("pattern") and (not value.isascii() or not value.isdecimal() or int(value) < 1):
-            raise ValueError("invalid_argument")
+            raise fail("1 이상의 숫자 글자여야 합니다")
     if kind == "integer" and not schema.get("minimum", 0) <= value <= schema.get("maximum", 2**63 - 1):
-        raise ValueError("invalid_argument")
+        low = schema.get("minimum", 0)
+        raise fail(
+            f"{low}~{schema['maximum']} 사이여야 합니다"
+            if "maximum" in schema
+            else f"{low} 이상이어야 합니다"
+        )
     if kind == "array":
         if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 100):
-            raise ValueError("invalid_argument")
-        for item in value:
-            _validate(item, schema["items"])
+            raise fail(f"{schema.get('minItems', 0)}~{schema.get('maxItems', 100)}개여야 합니다")
+        for i, item in enumerate(value):
+            _validate(item, schema["items"], f"{path}[{i}]")
     if kind == "object":
         properties = schema["properties"]
-        if set(value) - set(properties) or any(key not in value for key in schema["required"]):
-            raise ValueError("invalid_argument")
+        prefix = f"{path}." if path else ""
+        for key in value:
+            if key not in properties:
+                owner = f"{tool}에 " if tool else ""
+                raise ArgumentError(
+                    f"{prefix}{key}: {owner}없는 인자입니다. 쓸 수 있는 인자: {', '.join(properties)}"
+                )
+        for key in schema["required"]:
+            if key not in value:
+                raise ArgumentError(f"{prefix}{key}: 필수 인자가 없습니다")
         for key, item in value.items():
-            _validate(item, properties[key])
+            _validate(item, properties[key], prefix + key)
 
 
 # 메일·스레드 번호를 받는 인자. 숫자·`#번호`도 받아 `mail:번호`로 고친 뒤 검사한다(예전 꼴 대비).
@@ -396,7 +453,10 @@ def canonical_refs(call: ToolCall) -> ToolCall:
         return call
 
     def one(value: object) -> str:
-        ref = parse_ref(value)
+        try:
+            ref = parse_ref(value)
+        except ValueError:
+            raise ArgumentError(f"{key}: mail:번호 또는 thread:번호여야 합니다") from None
         return f"{ref.kind}:{ref.id}"
 
     value = call.args[key]
@@ -408,7 +468,7 @@ def validate_call(call: ToolCall, specs: Iterable[ToolSpec] = MAIN_TOOLS) -> Too
     spec = next((s for s in specs if s.name == call.name), None)
     if spec is None:
         raise ValueError("invalid_tool")
-    _validate(canonical_refs(call).args, spec.parameters)
+    _validate(canonical_refs(call).args, spec.parameters, tool=call.name)
     return spec
 
 
@@ -930,6 +990,8 @@ class Executor:
         try:
             call = canonical_refs(call)
             spec = validate_call(call, self.specs)
+        except ArgumentError as error:
+            return bounded(f"도구 인자가 올바르지 않습니다: {error}")
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args

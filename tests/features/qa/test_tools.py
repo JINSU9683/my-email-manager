@@ -210,6 +210,57 @@ def test_semantic_search_rejects_variants(evidence_mode, old_arg):
     assert not deps.search.calls
 
 
+@pytest.mark.parametrize(
+    ("name", "args", "reason"),
+    [
+        (
+            "list_mails",
+            {"show": "recipients, attachments"},
+            'show: 배열이어야 합니다(받은 형식: 글자). 예) "show": ["recipients", "attachments"]',
+        ),
+        ("list_mails", {"show": ["body"]}, "show[0]: recipients·attachments 중 하나여야 합니다"),
+        ("list_mails", {"order": "latest"}, "order: newest·oldest 중 하나여야 합니다"),
+        ("list_mails", {"subject": []}, "subject: 1~5개여야 합니다"),
+        ("list_mails", {"subject": [""]}, "subject[0]: 1~100자여야 합니다"),
+        ("list_mails", {"offset": -1}, "offset: 0~100000 사이여야 합니다"),
+        ("list_mails", {"has_attachment": "true"}, "has_attachment: 참거짓이어야 합니다(받은 형식: 글자)"),
+        (
+            "list_mails",
+            {"subject": "TFT"},
+            'subject: 배열이어야 합니다(받은 형식: 글자). 예) "subject": ["값"]',
+        ),
+        ("semantic_search", {}, "query: 필수 인자가 없습니다"),
+        (
+            "explore",
+            {"task": "회의", "start_from": ["회의"]},
+            "start_from: mail:번호 또는 thread:번호여야 합니다",
+        ),
+    ],
+)
+def test_bad_arguments_say_what_is_wrong(name, args, reason):
+    deps = setup()
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool(name, **args))
+    assert text == DATA_BANNER + "\n도구 인자가 올바르지 않습니다: " + reason
+    assert not getattr(deps.read, "queries", []) and not deps.search.calls
+
+
+def test_unknown_argument_lists_allowed_names():
+    text = Executor(setup(), Ledger(), Budget(), lambda: None).execute(
+        tool("list_mails", periods="this_week")
+    )
+    names = MAIN_TOOLS[[t.name for t in MAIN_TOOLS].index("list_mails")].parameters["properties"]
+    assert text == (
+        DATA_BANNER + "\n도구 인자가 올바르지 않습니다: periods: list_mails에 없는 인자입니다. "
+        "쓸 수 있는 인자: " + ", ".join(names)
+    )
+
+
+def test_bad_argument_reason_does_not_repeat_the_value():
+    content = "비밀 견적 금액 1억"
+    text = Executor(setup(), Ledger(), Budget(), lambda: None).execute(tool("list_mails", show=content))
+    assert content not in text
+
+
 def test_semantic_search_takes_period(monkeypatch):
     seen = {}
 
