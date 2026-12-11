@@ -49,11 +49,46 @@ export function HealthBadge({ onNavigate }: { onNavigate: (target?: string) => v
         }
       } finally { window.clearTimeout(timeout) }
     }
-    void poll()
-    const timer = window.setInterval(() => void poll(), 5000)
-    const now = () => void poll()
+    let timer: number | null = null
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    const startTimer = () => {
+      stopTimer()
+      timer = window.setInterval(() => {
+        if (!document.hidden) void poll()
+      }, 5000)
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimer()
+        const prev = pending
+        pending = null
+        prev?.abort()
+      } else {
+        void poll()
+        startTimer()
+      }
+    }
+    if (!document.hidden) {
+      void poll()
+      startTimer()
+    }
+    const now = () => { if (!document.hidden) void poll() }
     window.addEventListener(HEALTH_REFRESH_EVENT, now)
-    return () => { disposed = true; window.clearInterval(timer); window.removeEventListener(HEALTH_REFRESH_EVENT, now); pending?.abort() }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      disposed = true
+      stopTimer()
+      window.removeEventListener(HEALTH_REFRESH_EVENT, now)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      const prev = pending
+      pending = null
+      prev?.abort()
+    }
   }, [revision])
   const build = health?.build
   const autoPaused = build?.state === 'paused' && build.pause_reason === 'user_active'
