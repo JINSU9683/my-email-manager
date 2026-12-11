@@ -346,11 +346,12 @@ class BuildWorker:
         self.wake()
 
     def _active(self) -> bool:
-        return (
-            not self._resume_override
-            and self._last_activity is not None
-            and self._clock() - self._last_activity < 600
-        )
+        with self._guard:
+            return (
+                not self._resume_override
+                and self._last_activity is not None
+                and self._clock() - self._last_activity < 600
+            )
 
     def user_started(self) -> None:
         """사용자가 방금 직접 적재를 시작했다(PST 추가·적재 시작). 그 전의 사용 기록으로 멈추지 않는다.
@@ -381,8 +382,13 @@ class BuildWorker:
             }
 
     def gpu_waiting(self, bid: int) -> dict[str, float | str] | None:
-        lease = self._gpu_lease
-        return lease.waiting if lease is not None and self._gpu_bid == bid else None
+        with self._guard:
+            lease = self._gpu_lease
+            matched = lease is not None and self._gpu_bid == bid
+        if not matched or lease is None:
+            return None
+        waiting = lease.waiting
+        return dict(waiting) if waiting is not None else None
 
     def write_now(self, action: Callable[[Store], T]) -> T:
         """요청 쪽 스레드에서 자기 연결의 짧은 트랜잭션으로 바로 쓰고 적재 스레드를 깨운다.
@@ -583,7 +589,8 @@ class BuildWorker:
             runner = JobRunner(store, jobs)
             lease = getattr(jobs.get("search.index"), "lease", None)
             if isinstance(lease, GpuLease):
-                self._gpu_lease, self._gpu_bid = lease, bid
+                with self._guard:
+                    self._gpu_lease, self._gpu_bid = lease, bid
                 lease.configure_wait(
                     timeout=600 if row["kind"] == "hourly" else 1800,
                     # GPU 자리 대기 중에도 대기열을 비운다(쓰기 트랜잭션 안이면 비우지 않는다).
@@ -702,7 +709,8 @@ class BuildWorker:
             )
             self._failed(store, bid, "빌드를 시작하지 못했습니다. 설정과 가져올 곳을 확인하세요.")
         finally:
-            self._gpu_lease, self._gpu_bid = None, None
+            with self._guard:
+                self._gpu_lease, self._gpu_bid = None, None
             for handler in jobs.values():
                 close = getattr(handler, "close", None)
                 if close:
