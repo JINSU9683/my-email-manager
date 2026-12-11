@@ -842,8 +842,8 @@ def test_live_source_gone_stream_publishes_only_redacted_failure(api, monkeypatc
     published = []
     end = EventBuffer.end
 
-    def record_end(buffer, status, error=None):
-        end(buffer, status, error)
+    def record_end(buffer, status, error=None, detail=None):
+        end(buffer, status, error, detail)
         published.append(buffer.snapshot()["events"])
 
     monkeypatch.setattr(EventBuffer, "end", record_end)

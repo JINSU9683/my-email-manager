@@ -290,6 +290,44 @@ def test_text_only_reply_gets_correction_and_counts():
     assert "submit_answer" in without_route(deps.llm.calls)[1][1][-1].text
 
 
+def test_rejected_tool_calls_return_reasons_to_the_model():
+    reason = "steal_mail: 없는 도구입니다. 쓸 수 있는 도구: semantic_search, submit_answer"
+    deps = setup(
+        LlmResult("", 1, "fake", "fake", rejected=(reason,)),
+        tool("submit_answer", answer="", not_found=[]),
+    )
+    result = run("질문", deps=deps)
+    assert result.main_calls == 2
+    feedback = without_route(deps.llm.calls)[1][1][-1].text
+    assert feedback == f"도구 호출을 받아들이지 않았습니다: {reason}. 이유를 고쳐 다시 부르세요."
+
+
+def test_serial_tool_exception_fails_only_that_call(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(tools, "semantic_search", broken)
+    deps = setup(tool("semantic_search", query="납품"), tool("submit_answer", answer="", not_found=[]))
+    events = []
+    result = run("납품일?", deps=deps, event=events.append)
+    assert result.main_calls == 2
+    (reply,) = [m for m in without_route(deps.llm.calls)[1][1] if isinstance(m, ToolMessage)]
+    assert "도구 실행에 실패했습니다(찾지 못한 것이 아님)" in reply.text
+    assert "private detail" not in reply.text
+    # 둘째는 근거 없이 낸 답에 대한 자동 검색(규칙 11)이며, 같은 고장으로 실패한다.
+    assert [e["status"] for e in events if e["type"] == "tool_end"] == ["failed", "failed"]
+
+
+def test_serial_tool_stop_still_stops_the_question(monkeypatch):
+    def stopped(*args, **kwargs):
+        raise InterruptedError("stopped")
+
+    monkeypatch.setattr(tools, "semantic_search", stopped)
+    deps = setup(tool("semantic_search", query="납품"), tool("submit_answer", answer="", not_found=[]))
+    with pytest.raises(InterruptedError):
+        run("납품일?", deps=deps)
+
+
 def test_tool_call_written_as_text_is_taken_as_call():
     responses = search_responses()
     deps = setup(LlmResult('semantic_search(query="납품")', 1, "fake", "fake"), *responses[1:])

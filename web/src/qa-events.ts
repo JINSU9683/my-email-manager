@@ -5,6 +5,7 @@ export type QaEvent = {
   summary?: Record<string, number>; attempt?: number; text?: string; reset?: boolean; outcome?: string
   unsourced_count?: number; missing?: string[]; removed_count?: number; kept?: number
   removed?: { text: string; reason: string }[]; truncated?: boolean
+  error?: string; detail?: string
   input?: number; cached_input?: number; output?: number
   tokens?: number | { input?: number; cached_input?: number; output?: number }; limit?: number
   threshold?: number; estimated?: boolean; trigger?: string; before?: number; after?: number | null; code?: string

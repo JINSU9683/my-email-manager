@@ -33,6 +33,7 @@ class SafeFormatter(logging.Formatter):
             "exception_type",
             "causes",
             "stack_summary",
+            "detail",  # 실패 이유 코드(예: 근거 확인 실패의 connection), 메시지 없음
         ):
             if hasattr(record, name):
                 value[name] = getattr(record, name)

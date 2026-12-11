@@ -394,3 +394,54 @@ def test_local_model_native_tool_call(runtime, tmp_path):
 @pytest.mark.skipif(os.environ.get("MAILMGR_TEST_LLM") != "1", reason="로컬 LLM 옵트인")
 def test_local_model_json_tool_call(runtime, tmp_path):
     local_model_tool_call(runtime, tmp_path, "json")
+
+
+def rejecting(gw: LlmGateway, tools: Any = (COUNT,)):
+    detached = gw.prepare("qa_main", [HumanMessage("몇 통?")], tools=tools, reject_calls=True).run_detached()
+    assert detached.error is None
+    return detached.result
+
+
+@pytest.mark.parametrize("mode", ["native", "json"])
+def test_reject_calls_returns_unknown_tool_reason_without_retry(tmp_path, mode):
+    save_stage(default_config_store(), replace(load_stage(default_config_store(), "qa_main"), tool_mode=mode))
+    reply = (
+        AIMessage(content='{"tool":"steal_mail","args":{}}')
+        if mode == "json"
+        else AIMessage(content="", tool_calls=[{"name": "steal_mail", "args": {}, "id": "bad"}])
+    )
+    model = FakeModel(messages=iter([]), replies=[reply])
+    result = rejecting(gateway(tmp_path, model))
+    assert len(model.sent) == 1
+    assert result.status == "done" and result.tool_calls == () and result.message is None
+    assert result.rejected == ("steal_mail: 없는 도구입니다. 쓸 수 있는 도구: count_mails",)
+
+
+def test_reject_calls_reports_broken_native_arguments_without_values(tmp_path):
+    reply = AIMessage(
+        content="",
+        invalid_tool_calls=[
+            {"name": "count_mails", "args": '{"sender": "private-value"', "id": "c1", "error": "bad json"}
+        ],
+    )
+    model = FakeModel(messages=iter([]), replies=[reply])
+    result = rejecting(gateway(tmp_path, model))
+    assert len(model.sent) == 1 and result.tool_calls == ()
+    assert result.rejected == ("count_mails: 인자가 JSON 객체 형식이 아닙니다",)
+    assert "private-value" not in "".join(result.rejected)
+
+
+def test_reject_calls_reports_broken_json_mode_call(tmp_path):
+    json_mode()
+    model = FakeModel(messages=iter([]), replies=[AIMessage(content="private-answer {")])
+    result = rejecting(gateway(tmp_path, model))
+    assert len(model.sent) == 1 and result.tool_calls == ()
+    assert result.rejected == ('도구 호출 형식이 잘못되었습니다. 형식: {"tool":"이름","args":{…}}',)
+
+
+def test_reject_calls_keeps_valid_calls_and_text_replies(tmp_path):
+    valid = AIMessage(content="", tool_calls=[{"name": "count_mails", "args": {"sender": "kim"}, "id": "c1"}])
+    result = rejecting(gateway(tmp_path, FakeModel(messages=iter([]), replies=[valid])))
+    assert result.rejected == () and [c.name for c in result.tool_calls] == ["count_mails"]
+    text = rejecting(gateway(tmp_path, FakeModel(messages=iter([]), replies=[AIMessage(content="글 답")])))
+    assert text.rejected == () and text.text == "글 답"

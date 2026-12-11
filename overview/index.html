@@ -552,7 +552,7 @@
             <text x="54" y="152">② 원천 줄 만들기</text>
             <text class="svg-sub" x="54" y="170">메일마다 조각 ≤ 3 · [원천 N] 한 줄씩</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="채점 · 인용 고르기 (qa_semantic_search)" data-desc="채점 모델이 관련 원천에서 답이 적힌 문장을 원천 번호로 인용해 JSON 하나로 답합니다: quotes(원천 번호·원문 그대로), note(메모), new_query(새 검색어). 원천당 5개, 응답당 40개까지 받고 출력 한도는 4,096토큰입니다. 출력 한도에서 잘린 채점은 output_limit로 기록합니다. 이 단계의 모델에는 도구를 주지 않습니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="채점 · 인용 고르기 (qa_semantic_search)" data-desc="채점 모델이 관련 원천에서 답이 적힌 문장을 원천 번호로 인용해 JSON 하나로 답합니다: quotes(원천 번호·원문 그대로), note(메모), new_query(새 검색어). 원천당 5개, 응답당 40개까지 받고 출력 한도는 4,096토큰입니다. 출력 한도에서 잘린 채점은 output_limit로 기록합니다. 채점이 실패하면 메인에 근거 없음이 아니라 근거 찾기 실패(찾지 못한 것이 아님)로 알립니다. 이 단계의 모델에는 도구를 주지 않습니다.">
             <rect x="40" y="196" width="430" height="50" rx="10"/>
             <text x="54" y="218">③ 채점 qa_semantic_search</text>
             <text class="svg-sub" x="54" y="236">JSON {quotes, note, new_query} · 원천당 5 · 응답당 40</text>

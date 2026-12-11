@@ -216,6 +216,39 @@ def without_args(message: AIMessage, *, drop_text: bool = False) -> AIMessage:
     return message.model_copy(update=update)
 
 
+def _call_name(name: object) -> str:
+    text = " ".join(str(name or "").split())[:64]
+    return text or "(이름 없음)"
+
+
+def call_problems(
+    reply: BaseMessage, text: str, tools: Sequence[ToolSpec], *, cli: bool, json_mode: bool
+) -> tuple[str, ...]:
+    """받지 못한 도구 호출의 이유(모델에 돌려줄 문구). 인자 값은 담지 않는다. 문제가 없으면 빈 튜플."""
+    names = [t.name for t in tools]
+    try:
+        if cli:
+            calls = parse_cli_calls(text)
+        elif json_mode:
+            calls = parse_json_call(text)
+        else:
+            calls = native_calls(reply)
+    except ValueError:
+        if not cli and not json_mode and isinstance(reply, AIMessage) and reply.invalid_tool_calls:
+            return tuple(
+                f"{_call_name(c.get('name'))}: 인자가 JSON 객체 형식이 아닙니다"
+                for c in reply.invalid_tool_calls
+            )
+        shape = '{"calls":[{"tool":"이름","args":"{…}"}]}' if cli else '{"tool":"이름","args":{…}}'
+        return (f"도구 호출 형식이 잘못되었습니다. 형식: {shape}",)
+    allowed = ", ".join(names)
+    return tuple(
+        f"{_call_name(c.name)}: 없는 도구입니다. 쓸 수 있는 도구: {allowed}"
+        for c in calls
+        if c.name not in names
+    )
+
+
 def native_calls(reply: BaseMessage) -> tuple[ToolCall, ...]:
     if not isinstance(reply, AIMessage):
         return ()

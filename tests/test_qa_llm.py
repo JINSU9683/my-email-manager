@@ -3,7 +3,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -766,3 +766,37 @@ def test_runner_deps_carry_package_and_config_skills(tmp_path):
     finally:
         runner.close()
         store.close()
+
+
+def test_main_and_explore_tool_calls_return_rejections_instead_of_resending(tmp_path, monkeypatch):
+    from mailmgr.core.llm.tools import ToolSpec, ToolsUnsupported
+
+    store = open_store(tmp_path / "data", tmp_path / "config")
+    gateway = LlmGateway(
+        MemoryCredentialStore(),
+        chat_factory=lambda *args: Chat(callback=lambda: None),
+        config=store.config,
+    )
+    spec = ToolSpec("count_mails", "센다", {"type": "object", "properties": {}})
+    seen = {}
+    original = gateway.prepare
+
+    def prepare(stage, *args, **kwargs):
+        seen.setdefault(stage, []).append(kwargs["reject_calls"])
+        return original(stage, *args, **kwargs)
+
+    monkeypatch.setattr(gateway, "prepare", prepare)
+    llm = QaLlm(store, gateway, Lease())
+    try:
+        # 가짜 모델은 도구를 묶지 못한다. 게이트웨이에 넘긴 옵션만 본다.
+        for stage, kwargs in (
+            ("qa_main", dict(tools=[spec])),
+            ("qa_main", dict(tools=[spec], max_tokens=256)),
+            ("qa_explore", dict(tools=[spec])),
+            ("qa_semantic_search", {}),
+        ):
+            with suppress(ToolsUnsupported):
+                llm.call(stage, [HumanMessage("질문")], time_left=5, **kwargs)
+    finally:
+        store.close()
+    assert seen == {"qa_main": [True, False], "qa_explore": [True], "qa_semantic_search": [False]}

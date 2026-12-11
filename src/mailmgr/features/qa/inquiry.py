@@ -36,6 +36,7 @@ def unreplied(
     candidates = deps.read.unreplied_candidates(days=days, limit=60)[:60]
     selected: list[MailRow] = []
     notices: list[str] = []
+    unchecked = 0
     start = 0
     while start < len(candidates):
         check_cancel()
@@ -67,9 +68,11 @@ def unreplied(
             )
             check_cancel()
             if result.status != "done":
+                unchecked += len(batch)
                 continue
             parsed = _parse(result.text)
         except (ValueError, TypeError):
+            unchecked += len(batch)
             continue
         decisions: dict[int, bool] = {}
         for item in parsed["mails"]:
@@ -82,4 +85,4 @@ def unreplied(
         "list_unreplied", {"days": days, "limit": limit}, len(rows), mail_ids=[r.mail_id for r in rows]
     )
     numbers = (query, *(ledger.add_meta(r.mail_id, row_header(r)) for r in rows))
-    return InquiryResult(rows, numbers, tuple(notices))
+    return InquiryResult(rows, numbers, tuple(notices), unchecked)

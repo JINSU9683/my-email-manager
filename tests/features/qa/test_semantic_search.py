@@ -814,3 +814,31 @@ def test_grader_cut_at_output_limit_is_recorded_as_output_limit():
     grade = next(e for e in result.history if "grade" in e)
     assert grade["error"] == "output_limit"
     assert result.history[-1] == {"end": "output_limit"}
+
+
+FAILED_SEARCH = "근거 찾기에 실패했습니다(찾지 못한 것이 아님)"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        LlmResult('{"quotes":[{"source":1,"quote":"잘린', 1, "fake", "fake"),
+        LlmResult("", 1, "fake", "fake", status="failed"),
+    ],
+)
+def test_grader_failure_is_reported_as_failure_not_as_no_evidence(response):
+    assert find(setup(response)).failed == "grade"
+    text = Executor(setup(response), Ledger(), Budget(), lambda: None).execute(
+        tool("semantic_search", query="납품")
+    )
+    assert FAILED_SEARCH in text and "근거 채점 모델의 응답을 받지 못했습니다" in text
+    assert "근거 없음" not in text and "not_found라고 답하지 마세요" in text
+
+
+def test_no_relevant_candidates_still_say_no_evidence():
+    bad = {"quotes": [{"source": 1, "quote": "납품은 11월 21일로 확정되었습니다."}]}
+    deps = setup(bad, {"quotes": []})
+    result = find(deps, explore_fallback=False, in_attachments=True)
+    assert result.failed == "" and result.evidence == ()
+    executor = Executor(setup(bad, {"quotes": []}), Ledger(), Budget(), lambda: None)
+    assert "근거 없음" in executor._evidence(result)

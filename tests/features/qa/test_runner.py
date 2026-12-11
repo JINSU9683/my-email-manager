@@ -476,6 +476,32 @@ def test_failure_logs_type_and_location_without_message(qa_store, caplog):
     assert "비밀" not in caplog.text
 
 
+def test_verify_failure_reason_reaches_end_event_and_log(qa_store, caplog):
+    import json
+
+    from mailmgr.app.log_formatter import SafeFormatter
+
+    runner = make_runner(qa_store, setup(VerifyFailed("connection")))
+    with caplog.at_level("WARNING", logger="mailmgr.features.qa.runner"):
+        _, tid = runner.start(None, "질문")
+        result = wait_done(runner, tid)
+    runner.close()
+    assert result["error"] == "verify_failed"
+    (end,) = [e for e in result["process"]["events"] if e["type"] == "end"]
+    assert end == {**end, "status": "failed", "error": "verify_failed", "detail": "connection"}
+    records = [r for r in caplog.records if getattr(r, "safe_event", None) == "qa_turn_failed"]
+    assert json.loads(SafeFormatter().format(records[0]))["detail"] == "connection"
+
+
+def test_failure_without_reason_has_no_detail(qa_store):
+    runner = make_runner(qa_store, setup(RuntimeError("비밀")))
+    _, tid = runner.start(None, "질문")
+    result = wait_done(runner, tid)
+    runner.close()
+    (end,) = [e for e in result["process"]["events"] if e["type"] == "end"]
+    assert "detail" not in end
+
+
 def test_failure_traceback_goes_to_trace_only_when_enabled(qa_store, monkeypatch):
     from mailmgr.features.qa import trace
 

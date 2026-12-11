@@ -282,6 +282,7 @@ def ask_image(
         return ImageAnswers("내용 이미지 없음")
     content: list[str | dict[str, Any]] = [{"type": "text", "text": question}]
     sent: dict[int, int] = {}
+    unreadable: set[int] = set()
     for index, ref in enumerate(refs):
         check_cancel()
         try:
@@ -290,7 +291,9 @@ def ask_image(
             raise
         except Exception:
             png = None
-        if png is not None:
+        if png is None:
+            unreadable.add(index)
+        else:
             number = len(sent) + 1
             sent[index] = number
             url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
@@ -298,16 +301,19 @@ def ask_image(
             content.append({"type": "image_url", "image_url": {"url": url}})
 
     answers: dict[int, str] = {}
+    model_failed = False
     if sent:
         check_cancel()
         try:
             result = deps.llm.call("qa_image", [HumanMessage(content=content)], time_left=budget.time_left())
             if result.status == "done":
                 answers = _numbered_image_answers(result.text, len(sent))
+            else:
+                model_failed = True
         except InterruptedError:
             raise
         except Exception:
-            answers = {}
+            answers, model_failed = {}, True
 
     header: dict[str, object] | None = None
     lines: list[str] = []
@@ -318,7 +324,13 @@ def ask_image(
         name = (ref.name or "본문 이미지")[:100]
         answer = answers.get(sent.get(index, 0))
         if not answer:
-            lines.append(f"{name}: 확인하지 못함")
+            # 실패는 "이미지에 없음"과 구별한다(설계 규칙 14).
+            if index in unreadable:
+                lines.append(f"{name}: 이미지를 열지 못해 확인하지 못함")
+            elif model_failed:
+                lines.append(f"{name}: 이미지 모델의 응답을 받지 못해 확인하지 못함(내용이 없는 것이 아님)")
+            else:
+                lines.append(f"{name}: 확인하지 못함")
             continue
         if answer.lstrip("'\"‘“").startswith(_NOT_IN_IMAGE):
             lines.append(f"{name}: {_NOT_IN_IMAGE}")
@@ -882,6 +894,13 @@ def explore(
             return {"calls": calls, "done": True, "pending": ()}
         if retry or last:
             return stop("invalid_retry" if retry else "cap", calls=calls)
+        if result.rejected:
+            # 게이트웨이가 받지 않은 호출(없는 도구·깨진 형식)은 이유를 알려 다시 부르게 한다(규칙 14).
+            reasons = "; ".join(result.rejected)
+            rejection = HumanMessage(
+                f"도구 호출을 받아들이지 않았습니다: {reasons}. 이유를 고쳐 다시 부르세요."
+            )
+            return {"messages": [*messages, rejection], "calls": calls, "pending": ()}
         if not pending:
             return {
                 "messages": [*messages, HumanMessage("읽기 도구 또는 report 도구로만 답하세요")],
@@ -977,6 +996,8 @@ def explore(
         tuple(numbers),
         (*image_numbers, *register_images(deps, ledger, quoted_mails, check_cancel)),
         note=note,
+        # 모델 응답 실패로 끝난 탐색은 근거 없음이 아니다(규칙 14).
+        failed="explore" if trace["end"] == "failed" else "",
         trace=trace,
         history=events,
     )

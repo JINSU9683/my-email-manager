@@ -643,9 +643,10 @@ def semantic_search(
                     round_number,
                 )
                 if grade is None:
-                    return finish(
-                        error, None if error == "too_long" else EvidenceResult(notices=tuple(notices))
-                    )
+                    # 채점 실패는 근거 없음이 아니다(규칙 14). 메인이 실패로 알 수 있게 표시한다.
+                    failed = "grade_too_long" if error == "too_long" else "grade"
+                    kept = tuple(version_numbers) if error == "too_long" else ()
+                    return finish(error, EvidenceResult(kept, notices=tuple(notices), failed=failed))
                 if grade.get("note", "").strip():
                     note = grade["note"][:300]
                 if numbers:

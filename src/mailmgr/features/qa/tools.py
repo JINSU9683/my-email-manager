@@ -81,6 +81,14 @@ def _capped(items: list[str], unit: str) -> list[str]:
     return items if len(items) <= SHOW_ITEMS else [*items[:SHOW_ITEMS], f"외 {len(items) - SHOW_ITEMS}{unit}"]
 
 
+# 도구 실패(규칙 14). 찾지 못한 것과 구별하고 다음 행동을 적는다.
+RETRY_HINT = "한 번 더 부르거나 다른 도구로 찾고, 이 결과만으로 not_found라고 답하지 마세요"
+TOOL_FAILED = f"도구 실행에 실패했습니다(찾지 못한 것이 아님). {RETRY_HINT}"
+_SEARCH_FAILURES = {
+    "grade": "근거 채점 모델의 응답을 받지 못했습니다",
+    "grade_too_long": "후보 글이 근거 채점 모델의 입력 한도보다 길어 채점하지 못했습니다",
+    "explore": "읽기·탐색 모델의 응답을 받지 못했습니다",
+}
 NO_NEW_CHUNKS = "새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요"
 
 
@@ -356,33 +364,90 @@ MAIN_TOOLS = main_specs("grader", ())
 DIRECT_TOOLS = main_specs("direct", ())
 
 
-def _validate(value: Any, schema: dict[str, Any]) -> None:
+class ArgumentError(ValueError):
+    """인자 검사에 걸린 이유. 모델에게 돌려줄 문구이며 받은 값은 담지 않는다."""
+
+
+_TYPES: dict[str, type] = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}
+_TYPE_NAMES = {
+    str: "글자",
+    int: "정수",
+    float: "실수",
+    bool: "참거짓",
+    dict: "객체",
+    list: "배열",
+    type(None): "null",
+}
+_KIND_NAMES = {
+    "string": "글자여야",
+    "integer": "정수여야",
+    "boolean": "참거짓이어야",
+    "object": "객체여야",
+    "array": "배열이어야",
+}
+
+
+def _array_example(path: str, schema: dict[str, Any]) -> str:
+    items = schema["items"]
+    if "enum" in items:
+        sample: list[Any] = list(items["enum"])
+    elif items["type"] in ("string", "integer"):
+        sample = ["값"] if items["type"] == "string" else [1]
+    else:
+        return ""
+    return f". 예) {json.dumps(path)}: {json.dumps(sample, ensure_ascii=False)}"
+
+
+def _validate(value: Any, schema: dict[str, Any], path: str = "", tool: str = "") -> None:
+    def fail(reason: str) -> ArgumentError:
+        return ArgumentError(f"{path}: {reason}")
+
     kind = schema["type"]
-    expected: Any = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}[kind]
+    expected: Any = _TYPES[kind]
     if type(value) is not expected:
-        raise ValueError("invalid_argument")
+        got = _TYPE_NAMES.get(type(value), "다른 형식")
+        example = _array_example(path, schema) if kind == "array" else ""
+        raise fail(f"{_KIND_NAMES[kind]} 합니다(받은 형식: {got}){example}")
     if "enum" in schema and value not in schema["enum"]:
-        raise ValueError("invalid_argument")
+        raise fail(f"{'·'.join(map(str, schema['enum']))} 중 하나여야 합니다")
     if kind == "string":
         if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", 10000):
-            raise ValueError("invalid_argument")
-        if schema.get("format") == "date" and date.fromisoformat(value).isoformat() != value:
-            raise ValueError("invalid_argument")
+            raise fail(f"{schema.get('minLength', 0)}~{schema.get('maxLength', 10000)}자여야 합니다")
+        if schema.get("format") == "date":
+            try:
+                valid = date.fromisoformat(value).isoformat() == value
+            except ValueError:
+                valid = False
+            if not valid:
+                raise fail("YYYY-MM-DD 날짜여야 합니다")
         if schema.get("pattern") and (not value.isascii() or not value.isdecimal() or int(value) < 1):
-            raise ValueError("invalid_argument")
+            raise fail("1 이상의 숫자 글자여야 합니다")
     if kind == "integer" and not schema.get("minimum", 0) <= value <= schema.get("maximum", 2**63 - 1):
-        raise ValueError("invalid_argument")
+        low = schema.get("minimum", 0)
+        raise fail(
+            f"{low}~{schema['maximum']} 사이여야 합니다"
+            if "maximum" in schema
+            else f"{low} 이상이어야 합니다"
+        )
     if kind == "array":
         if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 100):
-            raise ValueError("invalid_argument")
-        for item in value:
-            _validate(item, schema["items"])
+            raise fail(f"{schema.get('minItems', 0)}~{schema.get('maxItems', 100)}개여야 합니다")
+        for i, item in enumerate(value):
+            _validate(item, schema["items"], f"{path}[{i}]")
     if kind == "object":
         properties = schema["properties"]
-        if set(value) - set(properties) or any(key not in value for key in schema["required"]):
-            raise ValueError("invalid_argument")
+        prefix = f"{path}." if path else ""
+        for key in value:
+            if key not in properties:
+                owner = f"{tool}에 " if tool else ""
+                raise ArgumentError(
+                    f"{prefix}{key}: {owner}없는 인자입니다. 쓸 수 있는 인자: {', '.join(properties)}"
+                )
+        for key in schema["required"]:
+            if key not in value:
+                raise ArgumentError(f"{prefix}{key}: 필수 인자가 없습니다")
         for key, item in value.items():
-            _validate(item, properties[key])
+            _validate(item, properties[key], prefix + key)
 
 
 # 메일·스레드 번호를 받는 인자. 숫자·`#번호`도 받아 `mail:번호`로 고친 뒤 검사한다(예전 꼴 대비).
@@ -396,7 +461,10 @@ def canonical_refs(call: ToolCall) -> ToolCall:
         return call
 
     def one(value: object) -> str:
-        ref = parse_ref(value)
+        try:
+            ref = parse_ref(value)
+        except ValueError:
+            raise ArgumentError(f"{key}: mail:번호 또는 thread:번호여야 합니다") from None
         return f"{ref.kind}:{ref.id}"
 
     value = call.args[key]
@@ -408,7 +476,7 @@ def validate_call(call: ToolCall, specs: Iterable[ToolSpec] = MAIN_TOOLS) -> Too
     spec = next((s for s in specs if s.name == call.name), None)
     if spec is None:
         raise ValueError("invalid_tool")
-    _validate(canonical_refs(call).args, spec.parameters)
+    _validate(canonical_refs(call).args, spec.parameters, tool=call.name)
     return spec
 
 
@@ -789,6 +857,11 @@ class Executor:
         for n in result.images:
             image = self.ledger.image(n)
             lines.append(f"이미지 {n}: mail:{image.mail_id} {image.description}")
+        failure = _SEARCH_FAILURES.get(result.failed)
+        if failure and not lines:
+            lines.append(f"근거 찾기에 실패했습니다(찾지 못한 것이 아님): {failure}. {RETRY_HINT}")
+        elif failure:
+            lines.append(f"주의: {failure}. 위 근거까지만 찾았고 나머지는 찾지 못한 것이 아님")
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         text = "\n".join(lines)
@@ -885,8 +958,12 @@ class Executor:
         offset: int = 0,
         extras: dict[int, dict[str, list[str]]] | None = None,
         scope: str = "",
+        note: str = "",
     ) -> str:
-        """메일 줄 목록. total을 주면 쪽 목록이며 보인 줄 기준 범위와 다음 쪽 offset을 알려 준다."""
+        """메일 줄 목록. total을 주면 쪽 목록이며 보인 줄 기준 범위와 다음 쪽 offset을 알려 준다.
+
+        note는 목록 끝에 붙는 안내 한 줄이며 줄을 줄일 때도 남는다.
+        """
         if not rows and total is not None:
             return bounded(f"조회 조건 [{query_number}], {scope}전체 {total}통 중 보일 메일 없음")
         heads = []
@@ -912,6 +989,7 @@ class Executor:
                     f"조회 조건 [{query_number}], {len(rows)}통\n"
                     + "\n".join(lines)
                     + (f"\n외 {rest}통" if rest else "")
+                    + (f"\n{note}" if note else "")
                 )
             rest = total - offset - count
             page = f"전체 {total}통 중 {offset + 1}~{offset + count}번째" if count else f"전체 {total}통"
@@ -930,6 +1008,8 @@ class Executor:
         try:
             call = canonical_refs(call)
             spec = validate_call(call, self.specs)
+        except ArgumentError as error:
+            return bounded(f"도구 인자가 올바르지 않습니다: {error}")
         except (ValueError, TypeError, OverflowError):
             return bounded("도구 인자가 올바르지 않습니다")
         args = call.args
@@ -1106,8 +1186,14 @@ class Executor:
         elif call.name == "list_unreplied":
             result = unreplied(**args, **shared)
             self.notices.extend(result.notices)
+            warning = (
+                f"주의: 후보 {result.unchecked}통은 문의 판정 모델의 응답을 받지 못해 확인하지 못했습니다. "
+                "목록이 전부가 아닐 수 있습니다(빠진 메일이 문의가 아닌 것이 아님)"
+                if result.unchecked
+                else ""
+            )
             text = (
-                self._rows(list(result.rows), result.evidence[0])
+                self._rows(list(result.rows), result.evidence[0], note=warning)
                 if result.evidence
                 else bounded("내 주소가 없습니다")
             )
@@ -1246,10 +1332,11 @@ class Executor:
             )
         )
 
-    def _failure_text(self, error: Exception) -> str:
+    def failure_text(self, error: Exception) -> str:
+        """실행 중 예외가 난 호출의 결과. 예외 내용은 담지 않는다."""
         if isinstance(error, TimeoutError) and self.budget.time_left() <= 0:
             return bounded("실행 시간 한도에 도달했습니다")
-        return bounded("도구 실행에 실패했습니다")
+        return bounded(TOOL_FAILED)
 
     def _run_subagent(self, prepared: _Prepared, ledger: Ledger) -> _SubagentRun:
         started = self.budget.elapsed
@@ -1262,7 +1349,7 @@ class Executor:
         except InterruptedError:
             raise
         except Exception as error:
-            return _SubagentRun(ledger, None, started, self.budget.elapsed, self._failure_text(error))
+            return _SubagentRun(ledger, None, started, self.budget.elapsed, self.failure_text(error))
         return _SubagentRun(ledger, result, started, self.budget.elapsed)
 
     def _execute_outcome(self, call: ToolCall) -> CallOutcome:
@@ -1289,7 +1376,7 @@ class Executor:
             raise
         except Exception as error:
             entry.outcome = CallOutcome(
-                self._failure_text(error), None, "failed", started, self.budget.elapsed
+                self.failure_text(error), None, "failed", started, self.budget.elapsed
             )
         finally:
             batch_call_id.reset(token)
