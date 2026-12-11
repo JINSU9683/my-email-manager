@@ -6,6 +6,8 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage
 
+from mailmgr.core.llm.gateway import BudgetExhausted, LlmUnavailable
+from mailmgr.core.llm.rate_limit import RateLimited
 from mailmgr.features.qa.domain.answer import Draft, Unit
 from mailmgr.features.qa.domain.ledger import Evidence, Ledger
 from mailmgr.features.qa.domain.limits import Budget
@@ -17,8 +19,25 @@ SOURCE_CHARS = 300  # 계산 근거의 입력 근거 글 길이
 
 
 class VerifyFailed(RuntimeError):
-    def __init__(self) -> None:
+    """근거 확인 호출 실패. 질문은 verify_failed로 멈춘다(규칙 6).
+
+    reason은 화면·로그가 원인을 구분하는 이유 코드다: connection(연결 실패·요청 한도),
+    model_failed(응답 실패·형식 오류), timeout(시간 한도), too_long(입력 한도 초과), 빈 글(알 수 없음).
+    """
+
+    def __init__(self, reason: str = "") -> None:
         super().__init__("verify_failed")
+        self.reason = reason
+
+
+def _failure_reason(error: Exception) -> str:
+    if isinstance(error, (BudgetExhausted, TimeoutError)):
+        return "timeout"
+    if isinstance(error, (LlmUnavailable, RateLimited)):
+        return "connection"
+    if isinstance(error, (ValueError, TypeError)):
+        return "model_failed"
+    return ""
 
 
 def _parse(text: str) -> dict[str, Any]:
@@ -154,14 +173,14 @@ def verify(
     while start < len(unchecked):
         check_cancel()
         if budget.time_left(final=True) <= 0:
-            raise VerifyFailed()
+            raise VerifyFailed("timeout")
         units = unchecked[start : start + 12]
         while True:
             message = _batch_message(units, deps, names, ledger)
             if len(message) <= limit:
                 break
             if len(units) <= 1:
-                raise VerifyFailed()
+                raise VerifyFailed("too_long")
             units = units[:-1]
         try:
             result = deps.llm.call(
@@ -171,16 +190,17 @@ def verify(
                 time_left=budget.time_left(final=True),
             )
             if result.status != "done":
-                raise VerifyFailed()
+                raise VerifyFailed("model_failed")
             parsed = _parse(result.text)
-        except InterruptedError:
+        except (InterruptedError, VerifyFailed):
             raise
-        except Exception:
+        except Exception as error:
             check_cancel()
-            raise VerifyFailed() from None
+            # 원래 예외 종류는 서버 로그의 causes에 남는다(메시지는 남기지 않는다).
+            raise VerifyFailed(_failure_reason(error)) from error
         check_cancel()
         if budget.time_left(final=True) <= 0:
-            raise VerifyFailed()
+            raise VerifyFailed("timeout")
         decisions: dict[int, bool] = {}
         for item in parsed["units"]:
             if isinstance(item, dict) and type(item.get("n")) is int:

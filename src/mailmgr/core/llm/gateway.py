@@ -59,6 +59,7 @@ from mailmgr.core.llm.tools import (
     ToolCall,
     ToolSpec,
     ToolsUnsupported,
+    call_problems,
     cli_tool_schema,
     json_messages,
     json_system,
@@ -104,6 +105,8 @@ class LlmResult:
     message: BaseMessage | None = None
     # 마지막 시도가 출력 한도에서 잘려 실패했는가(공급사 오류 포함).
     cut: bool = False
+    # reject_calls로 받지 않은 도구 호출의 이유(모델에 돌려줄 문구). 있으면 tool_calls는 비어 있다.
+    rejected: tuple[str, ...] = ()
 
 
 class InvalidResponse(ValueError):
@@ -458,11 +461,15 @@ class LlmGateway:
         route: tuple[StageConfig, Endpoint] | None = None,
         free_text: bool = False,
         think_first: bool = False,
+        reject_calls: bool = False,
     ) -> LlmCall:
         """단계 설정을 읽고 호출을 만든다. 모델 호출은 돌려준 객체가 한다.
 
         free_text면 도구 정의는 그대로 보내되(앞부분이 같아 캐시가 맞게) 응답을 JSON으로 강제하지 않고,
         도구 호출 꼴이 아닌 글이나 빈 글도 실패로 보지 않는다(대화 요약 호출).
+
+        reject_calls면 도구 호출 형식 오류(없는 도구 이름, 깨진 인자·호출 JSON)를 다시 보내지 않고
+        `LlmResult.rejected`에 이유를 담아 돌려준다. 호출하는 쪽이 모델에게 이유를 알려 다시 부르게 한다.
 
         쓰기 트랜잭션 밖에서 `LlmCall.run_detached()`로 부르고, 트랜잭션 안에서 `save(conn)`으로 실행 기록을
         남기면 LLM 응답을 기다리는 동안 DB 쓰기 잠금을 잡지 않는다.
@@ -509,6 +516,7 @@ class LlmGateway:
             report_overflow=report_overflow,
             free_text=free_text,
             think_first=think_first,
+            reject_calls=reject_calls,
         )
 
     def input_chars(self, stage: str, *, ratio: float = TOKENS_PER_CHAR) -> int:
@@ -751,6 +759,7 @@ class LlmCall:
         report_overflow: bool = False,
         free_text: bool = False,
         think_first: bool = False,
+        reject_calls: bool = False,
     ) -> None:
         """server_wait이면 서버 429를 기다리고 그 시간을 wait_limit에서 빼 준다(질문 에이전트)."""
         self.stage, self.st, self.ep, self.model = stage, st, ep, model
@@ -772,6 +781,7 @@ class LlmCall:
         self.report_overflow = report_overflow
         self.free_text = free_text
         self.think_first = think_first
+        self.reject_calls = reject_calls
         self._stream_sends = 0
         self._stream_disabled = False
 
@@ -828,6 +838,7 @@ class LlmCall:
             started, text, status, error = now_utc(), "", "done", None
             usage: dict[str, Any] = {}
             tool_calls: tuple[ToolCall, ...] = ()
+            rejected: tuple[str, ...] = ()
             original: BaseMessage | None = None
             tools_error: ToolsUnsupported | None = None
             stats = RateStats()
@@ -876,11 +887,17 @@ class LlmCall:
                         if any(c.name not in {t.name for t in self.tools} for c in tool_calls):
                             raise ValueError("등록되지 않은 도구")
                     except ValueError:
-                        if not self.free_text:
+                        if self.reject_calls:
+                            json_mode = st.tool_mode == "json"
+                            rejected = call_problems(
+                                reply, text, self.tools, cli=self.cli, json_mode=json_mode
+                            )
+                            tool_calls, original = (), None
+                        elif not self.free_text:
                             raise InvalidResponse("도구 호출 형식 오류") from None
                         # 글로 받는 호출: 도구 호출 꼴이 아니면 글 답이다.
                         tool_calls, original = (), None
-                if not text and not tool_calls and not self.free_text:
+                if not text and not tool_calls and not rejected and not self.free_text:
                     raise InvalidResponse("빈 응답")
                 if self.cli and not self.tools and st.response_format == "json":
                     try:
@@ -987,6 +1004,7 @@ class LlmCall:
                     tool_calls if done else (),
                     original if done else None,
                     cut=cut and not done,
+                    rejected=rejected if done else (),
                 )
             attempt += 1
             resend = 0

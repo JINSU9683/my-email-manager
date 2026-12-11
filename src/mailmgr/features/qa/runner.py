@@ -1052,6 +1052,7 @@ class QaRunner:
             pass
         except Exception as exc:
             code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
+            detail = exc.reason if isinstance(exc, VerifyFailed) and exc.reason else None
             # 메시지에는 질문·메일 내용이 섞일 수 있어 종류와 위치만 남긴다(SECURITY.md).
             # server.log의 SafeFormatter는 메시지를 버리고 정해진 항목만 쓰므로 항목으로 넘긴다.
             failure = {
@@ -1060,10 +1061,11 @@ class QaRunner:
                 "exception_type": type(exc).__name__,
                 "causes": _failure_causes(exc),
                 "stack_summary": _failure_location(exc),
+                "detail": detail or "-",
             }
             logger.warning(
                 "qa_turn_failed turn_id=%(turn_id)d error=%(category)s exception=%(exception_type)s "
-                "causes=%(causes)s at=%(stack_summary)s",
+                "causes=%(causes)s at=%(stack_summary)s detail=%(detail)s",
                 failure,
                 extra={"safe_event": "qa_turn_failed", **failure},
             )
@@ -1075,7 +1077,7 @@ class QaRunner:
                 logger.warning("qa_trace_not_saved turn_id=%d", tid)
             with store.batch() as conn:
                 persistence.fail_turn(conn, tid, code, tokens=execution.tokens())
-                self._save_events(conn, execution, "failed", code)
+                self._save_events(conn, execution, "failed", code, detail=detail)
         finally:
             try:
                 with self.lock, store.batch() as conn:
@@ -1225,6 +1227,7 @@ class QaRunner:
         error: str | None = None,
         *,
         process: dict[str, Any] | None = None,
+        detail: str | None = None,
     ) -> None:
         observed_mails = execution.events.stop_recording()
         missing_sources = False
@@ -1242,7 +1245,7 @@ class QaRunner:
                 status, error = "failed", "source_gone"
                 persistence.invalidate_source(conn, execution.turn_id)
                 execution.events.redact()
-        execution.events.end(status, error)
+        execution.events.end(status, error, detail)
         if execution.turn_id is not None:
             if process is None:
                 turn = persistence.get_turn(conn, execution.turn_id)

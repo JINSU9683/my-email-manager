@@ -140,12 +140,14 @@ class EventBuffer:
                 elif event["type"] == "end":
                     event.update(status="failed", error="source_gone")
 
-    def end(self, status: str, error: str | None = None) -> None:
+    def end(self, status: str, error: str | None = None, detail: str | None = None) -> None:
+        """detail은 실패 이유 코드(예: 근거 확인 실패의 connection)이며 메시지는 담지 않는다."""
         with self.lock:
             if self.finished:
                 return
             self._recording = False
-            self._append(dict(type="end", status=status, **({"error": error} if error else {})))
+            extra = {**({"error": error} if error else {}), **({"detail": detail} if detail else {})}
+            self._append(dict(type="end", status=status, **extra))
             self.finished = True
 
     def snapshot(self, after: int = 0) -> dict[str, Any]:

@@ -1237,8 +1237,8 @@ def test_ask_image_call_failure_marks_all_images(failure):
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
         tool("ask_image", mail_id=1, question="눈금은?")
     )
-    assert "그림1.png: 확인하지 못함" in text and "그림2.png: 확인하지 못함" in text
-    assert "그림3.png: 확인하지 못함" in text
+    failed = "이미지 모델의 응답을 받지 못해 확인하지 못함(내용이 없는 것이 아님)"
+    assert all(f"그림{i}.png: {failed}" in text for i in (1, 2, 3))
     assert len(deps.llm.calls) == 1 and not ledger.numbers
 
 
@@ -1253,7 +1253,7 @@ def test_ask_image_skips_broken_image_and_keeps_evidence_on_correct_file(monkeyp
     text = Executor(deps, ledger, Budget(), lambda: None).execute(
         tool("ask_image", mail_id=1, question="눈금은?")
     )
-    assert "그림1.png: 확인하지 못함" in text and "그림3.png: 확인하지 못함" in text
+    assert "그림1.png: 이미지를 열지 못해 확인하지 못함" in text and "그림3.png: 확인하지 못함" in text
     assert "[1] 그림2.png: 눈금은 5 단위다." in text
     assert ledger.numbers == {1} and ledger.get(1).blob_hash == "h2"
     assert len(deps.llm.calls[0][1][0].content) == 5

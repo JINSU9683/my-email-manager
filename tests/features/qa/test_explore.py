@@ -1402,3 +1402,40 @@ def test_start_mail_without_document_is_named_in_hint(monkeypatch):
     (message,) = deps.llm.calls[0][1][-1:]
     assert "sh의 find나 grep으로 시작하세요" in message.text
     assert "탐색 문서 없음: mail:1" in message.text
+
+
+def test_explore_model_failure_is_marked_and_reported_as_failure():
+    deps = setup(LlmResult("", 1, "fake", "fake", status="failed"))
+    assert explore(deps).failed == "explore"
+    executor = Executor(
+        setup(LlmResult("", 1, "fake", "fake", status="failed")), Ledger(), Budget(), lambda: None
+    )
+    text = executor.execute(tool("explore", task="납품일"))
+    assert "근거 찾기에 실패했습니다(찾지 못한 것이 아님): 읽기·탐색 모델의 응답을 받지 못했습니다" in text
+    assert "근거 없음" not in text
+
+
+def test_failure_after_some_evidence_keeps_evidence_with_warning():
+    from mailmgr.features.qa.ports import EvidenceResult
+
+    executor = Executor(setup(), Ledger(), Budget(), lambda: None)
+    n = executor.ledger.add_meta(1, explore_agent.row_header(row()))
+    text = executor._evidence(EvidenceResult((n,), failed="explore"))
+    assert f"[{n}]" in text and "근거 없음" not in text
+    assert (
+        "주의: 읽기·탐색 모델의 응답을 받지 못했습니다. 위 근거까지만 찾았고 나머지는 찾지 못한 것이 아님"
+        in text
+    )
+
+
+def test_explore_rejected_calls_get_reasons_and_continue():
+    reason = "read_mail: 없는 도구입니다. 쓸 수 있는 도구: sh, ask_image, find_attachment, report"
+    deps = setup(
+        LlmResult("", 1, "fake", "fake", rejected=(reason,)),
+        sh("grep '검수' mails/2026-11/m-000001.md"),
+        tool("report", quotes=[{"source": 1, "quote": BODY}], note="확인"),
+    )
+    result = explore(deps)
+    assert result.evidence == (1,) and result.failed == ""
+    second = deps.llm.calls[1][1]
+    assert second[-1].text == f"도구 호출을 받아들이지 않았습니다: {reason}. 이유를 고쳐 다시 부르세요."

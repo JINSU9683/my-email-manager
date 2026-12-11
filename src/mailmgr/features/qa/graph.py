@@ -1093,7 +1093,10 @@ def build_graph(
                     return {"final": final, "pending": (), "messages": raw}
             raise
         pending = result.tool_calls if result.status == "done" else ()
-        if result.status == "done" and not pending:
+        # 게이트웨이가 받지 않은 도구 호출(없는 도구·깨진 형식)의 이유.
+        # 있으면 글 답·글로 쓴 호출로 보지 않는다.
+        rejected = result.rejected if result.status == "done" else ()
+        if result.status == "done" and not pending and not rejected:
             # 로컬 모델이 도구 호출을 글로 쓴 경우: 인자 검사를 통과하는 한 개만 호출로 받는다.
             written = text_call(result.text, (s.name for s in specs))
             pending = (written,) if written else ()
@@ -1114,7 +1117,7 @@ def build_graph(
         # 질문 분류가 근거 없는 답을 받는 종류면 not_found 없는 제출로 받는다.
         # 대응하는 도구 호출이 없어 id는 비운다.
         written_answer: ToolCall | None = None
-        if result.status == "done" and not pending and result.text.strip():
+        if result.status == "done" and not pending and not rejected and result.text.strip():
             if task is not None:
                 accept_kind()
             cited = bool(parse_draft(result.text, known=ledger.numbers).units)
@@ -1308,6 +1311,10 @@ def build_graph(
                 "attributed": (),
                 "attribute_step": None,
             }
+        if rejected:
+            trace(dict(kind="rejected_calls", reasons=list(rejected)))
+            feedback(f"도구 호출을 받아들이지 않았습니다: {'; '.join(rejected)}. 이유를 고쳐 다시 부르세요.")
+            return {"messages": raw, "pending": (), **({"verified": retry_from} if retry_from else {})}
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
             feedback(
@@ -1388,6 +1395,7 @@ def build_graph(
             tool_start(call)
             status = "failed"
             try:
+                failed = False
                 if budget.time_left() <= 0:
                     text = bounded("실행 시간 한도에 도달했습니다")
                 else:
@@ -1395,12 +1403,13 @@ def build_graph(
                         with _tool_scope(call.id):
                             text = executor.execute(call)
                         search_summary = executor.search_summary
-                    except TimeoutError:
+                    except InterruptedError:
+                        raise
+                    except Exception as error:
+                        # 동시 실행처럼 그 호출만 실패로 돌려주고 질문은 이어 간다(규칙 14).
                         guard()
-                        if budget.time_left() > 0:
-                            raise
-                        text = bounded("실행 시간 한도에 도달했습니다")
-                status = "done"
+                        text, failed = executor.failure_text(error), True
+                status = "failed" if failed else "done"
             finally:
                 tool_end(call, start, offset, status)
             append_result(call, text, search_summary, ledger.mails_since(marker))

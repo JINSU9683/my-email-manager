@@ -101,3 +101,38 @@ def test_local_inquiry_separates_question_from_notice(tmp_path):
     )
     result = run(deps, Budget(time_limit_s=180))
     assert [r.mail_id for r in result.rows] == [1]
+
+
+@pytest.mark.parametrize("failure", ["failed", "invalid"])
+def test_failed_batch_is_counted_as_unchecked(failure):
+    from mailmgr.core.llm.gateway import LlmResult
+    from mailmgr.features.qa.tools import Executor
+
+    from .fakes import tool
+
+    def responses():
+        bad = (
+            LlmResult("", 1, "fake", "fake", status="failed")
+            if failure == "failed"
+            else LlmResult("형식 오류", 1, "fake", "fake")
+        )
+        return bad, {"mails": [{"n": 11, "inquiry": True}]}
+
+    deps = setup(*responses())
+    candidates(deps.read, 11)
+    result = run(deps)
+    assert len(result.rows) == 1 and result.unchecked == 10
+
+    deps = setup(*responses())
+    candidates(deps.read, 11)
+    text = Executor(deps, Ledger(), Budget(), lambda: None).execute(tool("list_unreplied"))
+    assert (
+        "주의: 후보 10통은 문의 판정 모델의 응답을 받지 못해 확인하지 못했습니다. "
+        "목록이 전부가 아닐 수 있습니다(빠진 메일이 문의가 아닌 것이 아님)"
+    ) in text
+
+
+def test_all_batches_judged_leave_nothing_unchecked():
+    deps = setup({"mails": [{"n": 1, "inquiry": True}]})
+    candidates(deps.read, 3)
+    assert run(deps).unchecked == 0

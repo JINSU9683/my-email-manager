@@ -47,6 +47,14 @@ type Selection = { turnId: number; number: number; mail: Mail | null; excerpt?: 
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약 중', agent: '질문 검토 중', tools: '근거 찾는 중', fallback: '찾은 근거 정리 중', verify: '근거 확인 중', finalize: '답변 정리 중', compose: '답변 정리 중', qa_main: '메인 에이전트', ...SUBAGENT_STAGE_LABELS, qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류' }
 const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.', compact_failed: '대화를 압축하지 못해 줄인 문맥으로 이어 갔습니다.', general_answer: '메일 자료가 아닌 일반 지식으로 답했습니다.' }
 const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.', context_full: '문맥이 가득 차 더 진행할 수 없습니다. 새 대화를 시작하세요.' }
+// 근거 확인 실패 이유(end 사건의 detail, 설계 "근거 확인" 호출 실패 이유 구분). 실패 코드는 verify_failed 하나다.
+const VERIFY_ERRORS: Record<string, string> = { connection: '근거 확인 모델에 연결하지 못했습니다. 설정 → 연결을 확인한 뒤 다시 시도하세요.', model_failed: '근거 확인 모델의 응답을 받지 못했습니다(형식 오류·출력 한도). 다시 시도하거나 근거 확인 모델을 바꾸세요.', timeout: '근거 확인 중 실행 시간이 다 됐습니다. 다시 시도하세요.', too_long: '근거 확인 모델의 입력 한도보다 긴 답 문장이 있습니다. 근거 확인 모델의 문맥 길이를 늘리세요.' }
+function failureText(turn: Turn): string {
+  const error = turn.error ?? 'internal'
+  const detail = (turn.events ?? turn.process.events ?? []).find(event => event.type === 'end')?.detail
+  if (error === 'verify_failed' && detail && VERIFY_ERRORS[detail]) return `${VERIFY_ERRORS[detail]} 확인하지 않은 답변은 표시하지 않습니다.`
+  return ERRORS[error] ?? '질문 실행에 실패했습니다.'
+}
 const routeId = () => Number(/^#ask\/(\d+)$/.exec(window.location.hash)?.[1]) || null
 // 질문 API와 같은 유니코드 문자 단위로 한도 초과를 검사한다.
 const QUESTION_TOO_LONG = /^.{2001}/su
@@ -628,7 +636,7 @@ function AskContent() {
                   <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
                   <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setAgentSelection(null); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
-                </> : turn.status !== 'running' && <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : ERRORS[turn.error ?? 'internal'] ?? '질문 실행에 실패했습니다.'}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
+                </> : turn.status !== 'running' && <div role="status"><p>{turn.status === 'stopped' ? '중지됨' : failureText(turn)}</p>{i === conversation.turns.length - 1 && <Button variant="outline" disabled={busy} onClick={() => void control(turn, 'retry')}>다시 시도</Button>}</div>}
               </article>{placed(i)}</Fragment>
               })}</>}
               {compacting && compacting.cid === id && <CompactingLine started={compacting.started} />}

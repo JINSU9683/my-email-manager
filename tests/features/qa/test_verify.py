@@ -3,6 +3,7 @@ import json
 import pytest
 
 from mailmgr.core.llm.gateway import LlmResult, LlmUnavailable
+from mailmgr.core.llm.rate_limit import RateLimited
 from mailmgr.features.qa import verify
 from mailmgr.features.qa.domain.answer import compose, parse_draft
 from mailmgr.features.qa.domain.ledger import Ledger
@@ -250,3 +251,47 @@ def test_verify_input_has_calculation_with_sources():
     assert ledger.get(calc).kind == "calculation"
     with pytest.raises(KeyError):
         ledger.add_calculation("1 + 1", "2", [99])
+
+
+@pytest.mark.parametrize(
+    "response,reason",
+    [
+        (LlmUnavailable("private error"), "connection"),
+        (RateLimited("private"), "connection"),
+        (TimeoutError("timeout"), "timeout"),
+        (LlmResult("깨진 JSON", 1, "fake", "fake"), "model_failed"),
+        (LlmResult("", 1, "fake", "fake", status="failed"), "model_failed"),
+        (RuntimeError("bug"), ""),
+    ],
+)
+def test_call_failure_keeps_reason(response, reason):
+    ledger = Ledger()
+    ledger.add_meta(1, {})
+    with pytest.raises(verify.VerifyFailed) as caught:
+        check(setup(response), "내용 [1]", ledger)
+    assert caught.value.reason == reason and str(caught.value) == "verify_failed"
+
+
+def test_oversized_unit_reason_is_too_long():
+    ledger = Ledger()
+    ledger.add_meta(1, {"subject": "원" * 5000})
+    with pytest.raises(verify.VerifyFailed) as caught:
+        check(setup({"units": []}, input_chars=1000), "주장 [1]", ledger)
+    assert caught.value.reason == "too_long"
+
+
+def test_time_limit_reason_is_timeout():
+    ledger = Ledger()
+    ledger.add_meta(1, {})
+    now = [0.0]
+    budget = Budget(time_limit_s=10, clock=lambda: now[0])
+    now[0] = 1000
+    with pytest.raises(verify.VerifyFailed) as caught:
+        verify.verify(
+            parse_draft("내용 [1]", known=ledger.numbers),
+            deps=setup(),
+            ledger=ledger,
+            budget=budget,
+            check_cancel=lambda: None,
+        )
+    assert caught.value.reason == "timeout"

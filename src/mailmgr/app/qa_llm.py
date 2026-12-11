@@ -29,6 +29,8 @@ from mailmgr.features.qa.runner import question_cancelled
 from mailmgr.features.qa.settings import qa_route
 
 _ESTIMATED_STAGES = {"qa_semantic_search", "qa_explore"}
+# 받지 못한 도구 호출의 이유를 모델에 돌려주는 단계(설계 규칙 14).
+_REJECT_CALL_STAGES = {"qa_main", "qa_explore"}
 
 
 class QaLlm:
@@ -164,6 +166,8 @@ class QaLlm:
                 on_delta=on_delta,
                 on_thinking=on_thinking,
                 free_text=summarizing,
+                # 형식이 깨진 도구 호출은 같은 요청을 다시 보내지 않고 이유를 모델에 돌려준다(규칙 14).
+                reject_calls=bool(tools) and not summarizing and stage in _REJECT_CALL_STAGES,
             )
             if addendum:
                 # JSON 도구 모드와 기본 호출 모두 게이트웨이에서 시스템 메시지 하나를 조립한다.

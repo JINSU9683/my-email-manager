@@ -81,6 +81,14 @@ def _capped(items: list[str], unit: str) -> list[str]:
     return items if len(items) <= SHOW_ITEMS else [*items[:SHOW_ITEMS], f"외 {len(items) - SHOW_ITEMS}{unit}"]
 
 
+# 도구 실패(규칙 14). 찾지 못한 것과 구별하고 다음 행동을 적는다.
+RETRY_HINT = "한 번 더 부르거나 다른 도구로 찾고, 이 결과만으로 not_found라고 답하지 마세요"
+TOOL_FAILED = f"도구 실행에 실패했습니다(찾지 못한 것이 아님). {RETRY_HINT}"
+_SEARCH_FAILURES = {
+    "grade": "근거 채점 모델의 응답을 받지 못했습니다",
+    "grade_too_long": "후보 글이 근거 채점 모델의 입력 한도보다 길어 채점하지 못했습니다",
+    "explore": "읽기·탐색 모델의 응답을 받지 못했습니다",
+}
 NO_NEW_CHUNKS = "새 조각 없음. 이미 받은 조각으로 답하거나, 정말 없으면 not_found로 내세요"
 
 
@@ -849,6 +857,11 @@ class Executor:
         for n in result.images:
             image = self.ledger.image(n)
             lines.append(f"이미지 {n}: mail:{image.mail_id} {image.description}")
+        failure = _SEARCH_FAILURES.get(result.failed)
+        if failure and not lines:
+            lines.append(f"근거 찾기에 실패했습니다(찾지 못한 것이 아님): {failure}. {RETRY_HINT}")
+        elif failure:
+            lines.append(f"주의: {failure}. 위 근거까지만 찾았고 나머지는 찾지 못한 것이 아님")
         if not lines:
             lines.append("근거 없음. 찾아본 조건: " + json.dumps(self.ledger.searched, ensure_ascii=False))
         text = "\n".join(lines)
@@ -945,8 +958,12 @@ class Executor:
         offset: int = 0,
         extras: dict[int, dict[str, list[str]]] | None = None,
         scope: str = "",
+        note: str = "",
     ) -> str:
-        """메일 줄 목록. total을 주면 쪽 목록이며 보인 줄 기준 범위와 다음 쪽 offset을 알려 준다."""
+        """메일 줄 목록. total을 주면 쪽 목록이며 보인 줄 기준 범위와 다음 쪽 offset을 알려 준다.
+
+        note는 목록 끝에 붙는 안내 한 줄이며 줄을 줄일 때도 남는다.
+        """
         if not rows and total is not None:
             return bounded(f"조회 조건 [{query_number}], {scope}전체 {total}통 중 보일 메일 없음")
         heads = []
@@ -972,6 +989,7 @@ class Executor:
                     f"조회 조건 [{query_number}], {len(rows)}통\n"
                     + "\n".join(lines)
                     + (f"\n외 {rest}통" if rest else "")
+                    + (f"\n{note}" if note else "")
                 )
             rest = total - offset - count
             page = f"전체 {total}통 중 {offset + 1}~{offset + count}번째" if count else f"전체 {total}통"
@@ -1168,8 +1186,14 @@ class Executor:
         elif call.name == "list_unreplied":
             result = unreplied(**args, **shared)
             self.notices.extend(result.notices)
+            warning = (
+                f"주의: 후보 {result.unchecked}통은 문의 판정 모델의 응답을 받지 못해 확인하지 못했습니다. "
+                "목록이 전부가 아닐 수 있습니다(빠진 메일이 문의가 아닌 것이 아님)"
+                if result.unchecked
+                else ""
+            )
             text = (
-                self._rows(list(result.rows), result.evidence[0])
+                self._rows(list(result.rows), result.evidence[0], note=warning)
                 if result.evidence
                 else bounded("내 주소가 없습니다")
             )
@@ -1308,10 +1332,11 @@ class Executor:
             )
         )
 
-    def _failure_text(self, error: Exception) -> str:
+    def failure_text(self, error: Exception) -> str:
+        """실행 중 예외가 난 호출의 결과. 예외 내용은 담지 않는다."""
         if isinstance(error, TimeoutError) and self.budget.time_left() <= 0:
             return bounded("실행 시간 한도에 도달했습니다")
-        return bounded("도구 실행에 실패했습니다")
+        return bounded(TOOL_FAILED)
 
     def _run_subagent(self, prepared: _Prepared, ledger: Ledger) -> _SubagentRun:
         started = self.budget.elapsed
@@ -1324,7 +1349,7 @@ class Executor:
         except InterruptedError:
             raise
         except Exception as error:
-            return _SubagentRun(ledger, None, started, self.budget.elapsed, self._failure_text(error))
+            return _SubagentRun(ledger, None, started, self.budget.elapsed, self.failure_text(error))
         return _SubagentRun(ledger, result, started, self.budget.elapsed)
 
     def _execute_outcome(self, call: ToolCall) -> CallOutcome:
@@ -1351,7 +1376,7 @@ class Executor:
             raise
         except Exception as error:
             entry.outcome = CallOutcome(
-                self._failure_text(error), None, "failed", started, self.budget.elapsed
+                self.failure_text(error), None, "failed", started, self.budget.elapsed
             )
         finally:
             batch_call_id.reset(token)

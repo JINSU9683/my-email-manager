@@ -421,6 +421,9 @@ class EvidenceResult:
     images: tuple[int, ...] = ()
     notices: tuple[str, ...] = ()
     note: str = ""
+    # 도구 안의 모델이 실패해 끝까지 찾지 못했으면 그 종류("grade"·"grade_too_long"·"explore", 설계 규칙 14).
+    # 빈 글이면 실패가 아니다. 근거가 없을 때 "근거 없음"과 구별해 알리는 데 쓴다.
+    failed: str = ""
     # 읽기·탐색 서브 에이전트 진단 기록(호출 수·끝난 이유·도구 호출·보고 근거). 메일 글은 넣지 않는다.
     trace: Mapping[str, Any] | None = None
     # 벤치마크에서만 요청하는 원문 포함 동작 이력.
@@ -432,3 +435,5 @@ class InquiryResult:
     rows: tuple[MailRow, ...] = ()
     evidence: tuple[int, ...] = ()
     notices: tuple[str, ...] = ()
+    # 판정 모델이 실패해 확인하지 못한 후보 수(설계 규칙 14). 0이 아니면 목록이 전부가 아닐 수 있다.
+    unchecked: int = 0
