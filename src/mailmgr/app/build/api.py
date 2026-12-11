@@ -7,17 +7,20 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import date as LocalDate
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
+from mailmgr.app.build.cache import DEFAULT_SUMMARY_CACHE_TTL, SummaryCache
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
 from mailmgr.app.build.estimate import speeds, stored_days
@@ -34,7 +37,9 @@ from mailmgr.app.config_export import SETTING_KEYS
 from mailmgr.app.gpu import REQUIRED_PREFIX, required_gb
 from mailmgr.app.interpretation import PARALLEL_KEY, WINDOW_KEY, backlog, load_parallel, load_schedule
 from mailmgr.app.llm_trials import Trials
+from mailmgr.core.config import ConfigStore
 from mailmgr.core.config.models import MAX_LANES
+from mailmgr.core.config.profile import load_profile
 from mailmgr.core.config.start_date import load_cutoff, load_start_date, save_start_date
 from mailmgr.core.jobs.gpu import GpuUser
 from mailmgr.core.jobs.wait import rate_waits
@@ -62,9 +67,62 @@ from mailmgr.features.interpretation.service import FILES, MAILS
 from mailmgr.features.interpretation.thread_cards import CARDS
 
 T = TypeVar("T")
+PendingCounter = Callable[[Sequence[int] | None, str | None], int]
 
 
-def get_setting(store: Store, key: str) -> Any:
+class ReadStore(Protocol):
+    """조회 함수가 공통으로 쓰는 최소 읽기 저장소 모양(Store와 요청 스레드 읽기 연결 둘 다 만족)."""
+
+    @property
+    def writer(self) -> sqlite3.Connection: ...
+
+    @property
+    def config(self) -> ConfigStore: ...
+
+    @property
+    def data_dir(self) -> Path: ...
+
+
+@dataclass(frozen=True)
+class _ReadOnlyStore:
+    """요청 스레드에서 연 읽기 전용 연결을 기존 조회 함수에 넘기는 얇은 묶음."""
+
+    writer: sqlite3.Connection
+    config: ConfigStore
+    data_dir: Path
+
+
+def _read_snapshot[R](data_dir: Path, config: ConfigStore, action: Callable[[_ReadOnlyStore], R]) -> R:
+    """요청 스레드에서 새 읽기 전용 연결을 열고 BEGIN 스냅샷으로 읽은 뒤 같은 스레드에서 닫는다."""
+    store = Store(data_dir, config=config)
+    try:
+        with closing(store.reader()) as conn:
+            conn.execute("BEGIN")
+            try:
+                return action(_ReadOnlyStore(writer=conn, config=config, data_dir=data_dir))
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+    finally:
+        store.close()
+
+
+def _build_stamp(
+    conn: sqlite3.Connection,
+) -> tuple[tuple[tuple[int, str], ...], tuple[int, str] | None]:
+    """진행 중 빌드의 (id, state) 묶음과 최신 빌드 상태. 바뀌면 집계 캐시를 바로 비운다."""
+    active = tuple(
+        (int(row[0]), str(row[1]))
+        for row in conn.execute(
+            "SELECT id, state FROM build WHERE state IN ('running','queued','paused') ORDER BY id"
+        )
+    )
+    latest_row = conn.execute("SELECT id, state FROM build ORDER BY id DESC LIMIT 1").fetchone()
+    latest = (int(latest_row[0]), str(latest_row[1])) if latest_row else None
+    return active, latest
+
+
+def get_setting(store: ReadStore, key: str) -> Any:
     if key in SETTING_KEYS:
         return store.config.get(key)
     row = store.writer.execute("SELECT value FROM setting WHERE key=?", (key,)).fetchone()
@@ -265,9 +323,16 @@ def _gpu_settings_items(data_dir: Path, names: dict[str, GpuUser]) -> list[dict[
 
 
 def _waves(
-    store: Store, kind: str, state: str, options: dict[str, Any], steps: list[dict[str, Any]], pending: int
+    store: ReadStore,
+    kind: str,
+    state: str,
+    options: dict[str, Any],
+    steps: list[dict[str, Any]],
+    pending: int,
+    *,
+    count_pending: PendingCounter | None = None,
 ) -> dict[str, Any] | None:
-    waves = _wave_counts(store, kind, state, options, steps, pending)
+    waves = _wave_counts(store, kind, state, options, steps, pending, count_pending=count_pending)
     limit = options.get("max_waves")
     if waves is None or limit is None:
         return waves
@@ -281,7 +346,14 @@ def _waves(
 
 
 def _wave_counts(
-    store: Store, kind: str, state: str, options: dict[str, Any], steps: list[dict[str, Any]], pending: int
+    store: ReadStore,
+    kind: str,
+    state: str,
+    options: dict[str, Any],
+    steps: list[dict[str, Any]],
+    pending: int,
+    *,
+    count_pending: PendingCounter | None = None,
 ) -> dict[str, Any] | None:
     if not options.get("wave_mode"):
         return None
@@ -313,7 +385,13 @@ def _wave_counts(
         # 정규화를 끝낸 현재 배치도 후속 단계가 남아 있다. 고정 대상을 별도 한 배치로 세어
         # 정규화 도중 전체 배치 수가 줄거나 새 메일이 현재 배치에 끼어들지 않게 한다.
         # 공용 COUNT 뒤 새 원본이 커밋되어도 다음 폴링 전까지 음수 배치 수를 보이지 않는다.
-        pending = max(0, pending - pending_pipeline_count(store.writer, ids, load_cutoff(store.config)))
+        cutoff = load_cutoff(store.config)
+        wave_pending = (
+            count_pending(ids, cutoff)
+            if count_pending is not None
+            else pending_pipeline_count(store.writer, ids, cutoff)
+        )
+        pending = max(0, pending - wave_pending)
         total = current + (pending + size - 1) // size
         if ids:
             query = "SELECT COALESCE(received_at,sent_at) FROM mail WHERE id IN ("
@@ -330,7 +408,13 @@ def _wave_counts(
     return {"current": current, "total": total, "remaining": total - current, "size": size, "period": period}
 
 
-def build_status(store: Store, bid: int, *, pending_total: int | None = None) -> dict[str, Any]:
+def build_status(
+    store: ReadStore,
+    bid: int,
+    *,
+    pending_total: int | None = None,
+    count_pending: PendingCounter | None = None,
+) -> dict[str, Any]:
     row = store.writer.execute("SELECT * FROM build WHERE id=?", (bid,)).fetchone()
     if row is None:
         raise HTTPException(404, "빌드를 찾을 수 없습니다")
@@ -368,11 +452,15 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
         ).fetchone()[0]
     )
     if options.get("wave_mode"):
-        remaining = (
-            pending_pipeline_count(store.writer, cutoff=load_cutoff(store.config))
-            if pending_total is None
-            else pending_total
-        )
+        if pending_total is not None:
+            remaining = pending_total
+        else:
+            cutoff = load_cutoff(store.config)
+            remaining = (
+                count_pending(None, cutoff)
+                if count_pending is not None
+                else pending_pipeline_count(store.writer, cutoff=cutoff)
+            )
     totals: dict[str, int] = {}
     for step in steps:
         totals[step["kind"]] = totals.get(step["kind"], 0) + int(step["progress_done"] or 0)
@@ -412,7 +500,9 @@ def build_status(store: Store, bid: int, *, pending_total: int | None = None) ->
         "remaining_mails": remaining,
         "stage_totals": totals,
         "office_pending": office_pending(store),
-        "waves": _waves(store, row["kind"], row["state"], options, steps, remaining),
+        "waves": _waves(
+            store, row["kind"], row["state"], options, steps, remaining, count_pending=count_pending
+        ),
         "phase": phase,
         "now": now,
         "ready_eta_seconds": ready,
@@ -544,7 +634,7 @@ def recent_build_errors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     ]
 
 
-def office_pending(store: Store) -> int:
+def office_pending(store: ReadStore) -> int:
     return int(
         store.writer.execute("SELECT COUNT(*) FROM attachment_text WHERE status='needs_office'").fetchone()[0]
     )
@@ -569,10 +659,14 @@ def make_router(
     get_worker: Callable[[], BuildWorker],
     downloads: ModelDownloads,
     settings: Settings,
+    *,
+    summary_cache_ttl: float = DEFAULT_SUMMARY_CACHE_TTL,
+    summary_cache_clock: Callable[[], float] = time.monotonic,
 ) -> APIRouter:
     r = APIRouter(prefix="/api", tags=["build"])
     trials = Trials()
     scans = ScanRunner(settings.data_dir)
+    summary_cache = SummaryCache(ttl=summary_cache_ttl, clock=summary_cache_clock)
 
     @r.get("/llm/tests/{test_id}")
     async def trial_status(test_id: str) -> dict[str, int | bool | None]:
@@ -873,20 +967,48 @@ def make_router(
 
     @r.get("/sources")
     async def sources() -> dict[str, Any]:
-        fallback = get_setting(get_store(), "sync.fallback_pst") or []
-        return {
-            "interpretation": backlog(get_store().writer, get_store().config),
-            "office_pending": office_pending(get_store()),
-            "items": [
-                dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
-                for row in get_store().writer.execute(
-                    "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
-                    " WHERE c.source_id=s.id) AS mail_count,"
-                    " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1) AS folder_count"
-                    " FROM source s ORDER BY s.id"
-                )
-            ],
-        }
+        base = get_store()
+        data_dir, config = base.data_dir, base.config
+
+        def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
+            conn = read_store.writer
+            stamp = _build_stamp(conn)
+            cutoff = load_cutoff(config)
+            schedule = load_schedule(config)
+            profile_addresses = load_profile(config).addresses
+            backlog_key = (
+                "backlog",
+                cutoff,
+                (
+                    schedule.weekday.start,
+                    schedule.weekday.end,
+                    schedule.weekend.start,
+                    schedule.weekend.end,
+                ),
+                profile_addresses,
+            )
+            interpretation = summary_cache.get_or_compute(
+                stamp,
+                backlog_key,
+                lambda: backlog(conn, config),
+            )
+            fallback = get_setting(read_store, "sync.fallback_pst") or []
+            return {
+                "interpretation": interpretation,
+                "office_pending": office_pending(read_store),
+                "items": [
+                    dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
+                    for row in conn.execute(
+                        "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
+                        " WHERE c.source_id=s.id) AS mail_count,"
+                        " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1)"
+                        " AS folder_count"
+                        " FROM source s ORDER BY s.id"
+                    )
+                ],
+            }
+
+        return await asyncio.to_thread(_read_snapshot, data_dir, config, load)
 
     @r.get("/settings/office")
     async def office_settings() -> dict[str, Any]:
@@ -1157,31 +1279,56 @@ def make_router(
 
     @r.get("/builds/current")
     async def current() -> dict[str, Any]:
-        store = get_store()
-        rows = store.writer.execute(
-            "SELECT id FROM build ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1"
-            " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
-        ).fetchall()
-        # 미처리 수는 모든 빌드가 같은 저장소를 보므로 한 응답에서 한 번만 센다.
-        pending_total = pending_pipeline_count(store.writer, cutoff=load_cutoff(store.config)) if rows else 0
-        items = [build_status(store, row[0], pending_total=pending_total) for row in rows]
-        for item in items:
-            # 멈춤 요청 뒤 묶음 경계까지는 아직 running이다. 화면이 "일시정지하는 중"을 보이게 한다.
-            item["pausing"] = item["state"] in {"queued", "running"} and get_worker().pausing(item["id"])
-            item["cancelling"] = item["state"] in {"queued", "running"} and get_worker().cancelling(
-                item["id"]
-            )
-            item["gpu_waiting"] = get_worker().gpu_waiting(item["id"])
-        return {
-            "current": items[0] if items else None,
-            "items": items,
-            "stages": stage_progress(
-                store.writer, items[0]["id"] if items else None, rate_waits(store.data_dir)
-            ),
-            "recent_errors": recent_build_errors(store.writer),
-            "hourly_skipped": get_setting(store, "schedule.hourly_skipped"),
-            "activity": get_worker().activity_status(),
-        }
+        base = get_store()
+        data_dir, config = base.data_dir, base.config
+        worker = get_worker()
+
+        def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
+            conn = read_store.writer
+            stamp = _build_stamp(conn)
+            rows = conn.execute(
+                "SELECT id FROM build ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1"
+                " WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, id DESC LIMIT 20"
+            ).fetchall()
+
+            def count_pending(mail_ids: Sequence[int] | None, cutoff: str | None) -> int:
+                scope = tuple(mail_ids) if mail_ids is not None else None
+                return summary_cache.get_or_compute(
+                    stamp,
+                    ("pending_pipeline_count", cutoff, scope),
+                    lambda: (
+                        pending_pipeline_count(conn, cutoff=cutoff)
+                        if mail_ids is None
+                        else pending_pipeline_count(conn, mail_ids, cutoff)
+                    ),
+                )
+
+            # 미처리 수는 모든 빌드가 같은 저장소를 보므로 한 응답에서 한 번만 센다.
+            pending_total = count_pending(None, load_cutoff(config)) if rows else 0
+            items = [
+                build_status(
+                    read_store,
+                    row[0],
+                    pending_total=pending_total,
+                    count_pending=count_pending,
+                )
+                for row in rows
+            ]
+            for item in items:
+                # 멈춤 요청 뒤 묶음 경계까지는 아직 running이다. 화면이 "일시정지하는 중"을 보이게 한다.
+                item["pausing"] = item["state"] in {"queued", "running"} and worker.pausing(item["id"])
+                item["cancelling"] = item["state"] in {"queued", "running"} and worker.cancelling(item["id"])
+                item["gpu_waiting"] = worker.gpu_waiting(item["id"])
+            return {
+                "current": items[0] if items else None,
+                "items": items,
+                "stages": stage_progress(conn, items[0]["id"] if items else None, rate_waits(data_dir)),
+                "recent_errors": recent_build_errors(conn),
+                "hourly_skipped": get_setting(read_store, "schedule.hourly_skipped"),
+                "activity": worker.activity_status(),
+            }
+
+        return await asyncio.to_thread(_read_snapshot, data_dir, config, load)
 
     @r.post("/builds/resume-now")
     async def resume_now() -> dict[str, str]:

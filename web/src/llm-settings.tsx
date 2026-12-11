@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { cachedRequest, request } from './http.ts'
+import { usePoll } from './hooks/use-poll.ts'
 import { REQUIRED_OLLAMA_MODELS } from './lib/ollama.ts'
 import { FieldHint, Titled } from './info.tsx'
 import { useHint } from './hint.tsx'
@@ -18,15 +19,21 @@ function useConnectionTrial() {
   const trial = useRef('')
   const [activeTest, setActiveTest] = useState<string | null>(null)
   const [waitSeconds, setWaitSeconds] = useState<number | null>(null)
+  usePoll(
+    async (signal) => {
+      if (!activeTest) return
+      try {
+        const value = await request<{ wait_seconds: number | null }>(`/llm/tests/${activeTest}`, undefined, signal)
+        if (!signal.aborted) setWaitSeconds(value.wait_seconds)
+      } catch {
+        // 일시적 폴링 오류는 무시한다.
+      }
+    },
+    { enabled: Boolean(activeTest), intervalMs: 500, resetKey: activeTest },
+  )
   useEffect(() => {
     if (!activeTest) return
-    let cancelled = false
-    const poll = () => void request<{ wait_seconds: number | null }>(`/llm/tests/${activeTest}`)
-      .then(value => { if (!cancelled) setWaitSeconds(value.wait_seconds) }).catch(() => {})
-    poll()
-    const timer = window.setInterval(poll, 500)
     return () => {
-      cancelled = true; window.clearInterval(timer)
       void request(`/llm/tests/${activeTest}`, undefined, undefined, 'DELETE').catch(() => {})
     }
   }, [activeTest])

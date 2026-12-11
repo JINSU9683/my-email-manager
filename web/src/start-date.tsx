@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { request } from './http.ts'
+import { usePoll } from './hooks/use-poll.ts'
 import { duration } from './lib/duration.ts'
 import { FieldHint, Titled } from './info.tsx'
 
@@ -44,13 +45,19 @@ export function StartDatePanel({ inWizard = false, onReadyChange }: { inWizard?:
     onReadyChange?.(data !== null && dateConfirmed)
   }, [data, dateConfirmed, onReadyChange])
   const running = scan?.state === 'running'
-  useEffect(() => {
-    if (!running) return
-    const timer = window.setInterval(() => {
-      void request<ScanStatus>('/sources/scan').then((status) => { setScan(status); if (status.state !== 'running') void load() }).catch(() => {})
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [running, load])
+  usePoll(
+    async (signal) => {
+      try {
+        const status = await request<ScanStatus>('/sources/scan', undefined, signal)
+        if (signal.aborted) return
+        setScan(status)
+        if (status.state !== 'running') void load()
+      } catch {
+        // 일시적 폴링 오류는 무시한다.
+      }
+    },
+    { enabled: running, intervalMs: 1000, immediate: false },
+  )
 
   const saved = data?.date ?? null
   const value = input ?? saved ?? ''

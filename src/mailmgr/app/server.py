@@ -8,7 +8,7 @@ import logging
 import os
 import signal
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from mailmgr import __version__
 from mailmgr.app.assembly import open_store, viewer_services
 from mailmgr.app.build.api import make_router as build_router
+from mailmgr.app.build.cache import DEFAULT_SUMMARY_CACHE_TTL
 from mailmgr.app.build.models import ModelDownloads
 from mailmgr.app.build.worker import BuildWorker, enqueue
 from mailmgr.app.cards import card_services
@@ -96,7 +97,12 @@ class WebFiles(StaticFiles):
         return response
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(
+    settings: Settings,
+    *,
+    build_cache_ttl: float = DEFAULT_SUMMARY_CACHE_TTL,
+    build_cache_clock: Callable[[], float] = time.monotonic,
+) -> FastAPI:
     # 제어 API의 연결은 루프 소유, 무거운 조회는 요청 스레드에서 별도 연결을 연다.
     holder: dict[str, Store] = {}
     search_runtime = SearchRuntime(settings)
@@ -252,7 +258,16 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(triage_router(lambda: holder["store"]))
     app.include_router(thread_merge_router(lambda: holder["store"]))
     app.include_router(reset_router(lambda: holder["store"], settings, lambda: app.state.request_restart()))
-    app.include_router(build_router(lambda: holder["store"], lambda: worker, downloads, settings))
+    app.include_router(
+        build_router(
+            lambda: holder["store"],
+            lambda: worker,
+            downloads,
+            settings,
+            summary_cache_ttl=build_cache_ttl,
+            summary_cache_clock=build_cache_clock,
+        )
+    )
     app.include_router(llm_router(lambda: holder["store"]))
     app.include_router(profile_router(lambda: holder["store"]))
     app.include_router(qa_router(lambda: holder["store"], lambda: app.state.qa_runner))

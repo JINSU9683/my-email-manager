@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { cachedRequest, request } from './http.ts'
+import { usePoll } from './hooks/use-poll.ts'
 import { refreshHealth } from './lib/health-refresh.ts'
 import { SearchQuality } from './search-quality.tsx'
 import { MailboxSettings } from './mailbox.tsx'
@@ -369,21 +370,58 @@ function expanded(build: Build, index: number) {
 
 const STAGE_STATE: Record<string, string> = { queued: '대기', running: '진행', partial: '일부 완료', done: '완료', failed: '오류' }
 
+const SOURCES_REFRESH_MAX_MS = 30_000
+
+type BuildCurrent = {
+  items: Build[]
+  stages?: StageProgress[]
+  recent_errors?: { time: string; summary: string; stage?: string | null }[]
+  hourly_skipped: { count: number; last_at: string; build_id: number } | null
+}
+
 export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
   const { data: slot } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
-  const { data, error, refresh } = useRemote<{ items: Build[]; stages?: StageProgress[]; recent_errors?: { time: string; summary: string; stage?: string | null }[]; hourly_skipped: { count: number; last_at: string; build_id: number } | null }>('/builds/current')
+  const [data, setData] = useState<BuildCurrent | null>(null)
+  const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const pollingMs = data?.items.some(build => ['queued', 'running'].includes(build.state)) ? 1000 : 5000
   const [cancelId, setCancelId] = useState<number | null>(null)
   const older = data?.items.filter((build, index) => !expanded(build, index)) ?? []
-  useEffect(() => {
-    const timer = window.setInterval(() => void refresh(), pollingMs)
-    return () => window.clearInterval(timer)
-  }, [refresh, pollingMs])
+  const refresh = usePoll(
+    async (signal) => {
+      try {
+        const value = await request<BuildCurrent>('/builds/current', undefined, signal)
+        if (!signal.aborted) {
+          setData(value)
+          setError('')
+        }
+      } catch (e) {
+        if (!signal.aborted) setError(String(e))
+      }
+    },
+    { intervalMs: pollingMs },
+  )
   useEffect(() => { if (data?.items.some((b) => b.kind === 'initial' && (b.state === 'done' || b.usable))) onDone?.() }, [data, onDone])
   useEffect(() => { if (data?.items.some((b) => b.kind === 'initial')) onStarted?.() }, [data, onStarted])
-  useEffect(() => { if (data) void onUpdate?.() }, [data, onUpdate])
+  // /sources는 응답마다 부르지 않고 빌드 상태 묶음(id:state)이 바뀌었거나 30초가 지났을 때만 다시 읽는다.
+  const buildStates = data?.items.map(build => `${build.id}:${build.state}`).join(',')
+  const lastBuildStates = useRef<string | undefined>(undefined)
+  const lastSourcesUpdateAt = useRef(0)
+  useEffect(() => {
+    if (!data || buildStates === undefined) return
+    const now = Date.now()
+    if (lastBuildStates.current === undefined) {
+      lastBuildStates.current = buildStates
+      lastSourcesUpdateAt.current = now
+      return
+    }
+    if (buildStates !== lastBuildStates.current || now - lastSourcesUpdateAt.current >= SOURCES_REFRESH_MAX_MS) {
+      lastBuildStates.current = buildStates
+      lastSourcesUpdateAt.current = now
+      void onUpdate?.()
+    }
+  }, [data, buildStates, onUpdate])
   // 빌드가 시작·종료되면 위쪽 상태 표시가 5초 주기를 기다리지 않고 바로 다시 읽는다.
   const activeIds = data?.items.filter(build => ['queued', 'running', 'paused'].includes(build.state)).map(build => `${build.id}:${build.state}`).join(',')
   useEffect(() => { if (activeIds !== undefined) refreshHealth() }, [activeIds])
