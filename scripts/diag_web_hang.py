@@ -246,14 +246,17 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
     say(f"  → 응답 시간 약 {current:.0f}ms · 캐시가 없으면 약 {current + (pending_ms or 0):.0f}ms")
 
     say(" /api/sources (가져오기 화면: 처음·빌드 상태가 바뀔 때·30초마다)")
-    backlog_ms = measure("backlog(AI 정리 대기 수, 캐시가 없을 때)", lambda: backlog(conn, store.config))
+    backlog_ms = measure(
+        "backlog(AI 정리 대기 수, 뒤에서 다시 세는 시간)", lambda: backlog(conn, store.config)
+    )
     parts = [
         measure("출처별 메일 수", lambda: conn.execute(SOURCES_SQL).fetchall()),
         measure("office_pending", lambda: office_pending(store)),
     ]
     sources = sum(p for p in parts if p is not None)
-    say(f"  → 응답 시간 약 {sources:.0f}ms · 캐시가 없으면 약 {sources + (backlog_ms or 0):.0f}ms")
-    say("  backlog 캐시는 DB에 커밋이 있으면 버린다. 가져오는 동안에는 거의 매번 다시 센다")
+    say(f"  → 응답 시간 약 {sources:.0f}ms · 직전 값이 없으면 약 {sources + (backlog_ms or 0):.0f}ms")
+    say("  직전 값이 없는 때는 서버를 막 켰거나 시작일·AI 정리 시간대·프로필 주소를 바꾼 직후뿐이다")
+    say("  DB에 커밋이 있으면 직전 값을 먼저 답하고 뒤 스레드에서 다시 센다")
     # 화면은 앞 응답을 받은 뒤 다음 요청을 보내고 같은 집계는 한 번만 계산하므로 느려도 요청이 쌓이지 않는다.
     verdict = "예" if current >= 1000 else "아니오"
     say(f" ⇒ 가져오기 화면 1초 갱신의 응답이 1초를 넘는가: {verdict} (캐시가 있을 때 {current:.0f}ms)")

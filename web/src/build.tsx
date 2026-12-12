@@ -94,6 +94,9 @@ function bytes(n: number) { return `${(n / 1024 ** 3).toFixed(2)} GB` }
 function date(value: string | null) { return value ? new Date(value).toLocaleString('ko-KR') : '아직 읽지 않음' }
 
 type InterpretationBacklog = { remaining_mails: number; estimated_days: number | null }
+// stale: 직전 대기 수를 먼저 보이는 중. 서버가 뒤에서 다시 세고 다음 요청부터 새 값을 준다.
+type BacklogInfo = { interpretation: InterpretationBacklog; interpretation_stale: boolean }
+const RECOUNT_MS = 5_000
 type InterpretationWindow = { start: string; end: string }
 type InterpretationSchedule = { weekday: InterpretationWindow; weekend: InterpretationWindow }
 const INTERPRETATION_SCHEDULE_URL = '/settings/interpretation-schedule'
@@ -138,7 +141,14 @@ function InterpretationWindowPanel() {
     const { start, end } = value[key]
     return start && end && start !== end
   })
-  const { data: backlog } = useRemote<{ interpretation: InterpretationBacklog }>('/sources')
+  const { data: backlog, refresh: refreshBacklog } = useRemote<BacklogInfo>('/sources')
+  // 이 화면은 되풀이해 읽지 않으므로, 직전 값을 받았으면 다시 세기가 끝날 즈음 한 번만 더 읽는다.
+  const recounting = !!backlog?.interpretation_stale
+  useEffect(() => {
+    if (!recounting) return
+    const timer = window.setTimeout(() => void refreshBacklog(), RECOUNT_MS)
+    return () => window.clearTimeout(timer)
+  }, [recounting, refreshBacklog])
   const save = async () => {
     if (!valid) return
     setPending(true); setMessage('')
@@ -304,7 +314,7 @@ function Environment() {
 }
 
 export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?: (has: boolean) => void; showBuilds?: boolean }) {
-  const { data, error, refresh } = useRemote<{ items: Source[]; interpretation: InterpretationBacklog; office_pending: number }>('/sources')
+  const { data, error, refresh } = useRemote<BacklogInfo & { items: Source[]; office_pending: number }>('/sources')
   const { data: slot } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
   const [paths, setPaths] = useState('')
   const [message, setMessage] = useState('')
@@ -330,7 +340,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
   })
   return <>
     {showBuilds && !!data?.office_pending && <p role="status">Office로 열 문서 {data.office_pending.toLocaleString('ko-KR')}개</p>}
-    {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">AI 정리 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
+    {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">AI 정리 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation_stale && <small className="muted"> (다시 세는 중)</small>}{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
     {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. AI 정리는 AI 정리 시간대 안에서 하고, "지금 AI 정리"로 바로 할 수도 있습니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일반에서 등록하고 확인합니다.</p></section></>}
     <section id="wizard-pst" className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복으로 가져오지 않습니다.</p>{showBuilds && <StartDateNote />}
       <label>파일 경로(한 줄에 하나)<textarea value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="C:\mail\archive.pst" /></label>
@@ -345,7 +355,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
       {tree.length > 0 && <p className="muted" role="status">선택한 폴더 {checked.length}개 · 메일 {tree.filter((f) => checked.includes(f.entry_id)).reduce((sum, f) => sum + f.count, 0)}통</p>}
       {tree.length > 0 && <div className="actions"><button disabled={pending || !checked.length} onClick={() => void act(async () => { await request('/sources/outlook', { folders: tree.filter((f) => checked.includes(f.entry_id)) }); setMessage('감시 폴더를 등록했습니다.') })}>선택한 폴더 등록</button></div>}
     </section>
-    {showBuilds && <BuildProgress key={buildRevision} onUpdate={refresh} />}
+    {showBuilds && <BuildProgress key={buildRevision} onUpdate={refresh} recounting={!!data?.interpretation_stale} />}
   </>
 }
 
@@ -379,7 +389,7 @@ type BuildCurrent = {
   hourly_skipped: { count: number; last_at: string; build_id: number } | null
 }
 
-export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; initial?: boolean }) {
+export function BuildProgress({ onDone, onStarted, onUpdate, recounting = false, initial = false }: { onDone?: () => void; onStarted?: () => void; onUpdate?: () => Promise<void>; recounting?: boolean; initial?: boolean }) {
   const { data: slot } = useRemote<InterpretationSchedule>(INTERPRETATION_SCHEDULE_URL, true)
   const [data, setData] = useState<BuildCurrent | null>(null)
   const [error, setError] = useState('')
@@ -406,6 +416,8 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
   useEffect(() => { if (data?.items.some((b) => b.kind === 'initial')) onStarted?.() }, [data, onStarted])
   // /sources는 응답마다 부르지 않고 빌드 상태 묶음(id:state)이 바뀌었거나 30초가 지났을 때만 다시 읽는다.
   const buildStates = data?.items.map(build => `${build.id}:${build.state}`).join(',')
+  // 직전 대기 수를 받았으면 다시 세기가 끝날 즈음 다시 읽는다. 실행 중에는 커밋이 이어져 늘 직전 값이므로 그대로 30초.
+  const sourcesMaxMs = recounting && pollingMs === 5000 ? RECOUNT_MS : SOURCES_REFRESH_MAX_MS
   const lastBuildStates = useRef<string | undefined>(undefined)
   const lastSourcesUpdateAt = useRef(0)
   useEffect(() => {
@@ -416,12 +428,12 @@ export function BuildProgress({ onDone, onStarted, onUpdate, initial = false }: 
       lastSourcesUpdateAt.current = now
       return
     }
-    if (buildStates !== lastBuildStates.current || now - lastSourcesUpdateAt.current >= SOURCES_REFRESH_MAX_MS) {
+    if (buildStates !== lastBuildStates.current || now - lastSourcesUpdateAt.current >= sourcesMaxMs) {
       lastBuildStates.current = buildStates
       lastSourcesUpdateAt.current = now
       void onUpdate?.()
     }
-  }, [data, buildStates, onUpdate])
+  }, [data, buildStates, onUpdate, sourcesMaxMs])
   // 빌드가 시작·종료되면 위쪽 상태 표시가 5초 주기를 기다리지 않고 바로 다시 읽는다.
   const activeIds = data?.items.filter(build => ['queued', 'running', 'paused'].includes(build.state)).map(build => `${build.id}:${build.state}`).join(',')
   useEffect(() => { if (activeIds !== undefined) refreshHealth() }, [activeIds])

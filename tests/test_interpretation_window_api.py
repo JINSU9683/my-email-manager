@@ -56,7 +56,12 @@ def test_window_settings_and_numeric_backlog(tmp_path: Path) -> None:
                 ),
             )
         store.close()
-        result = client.get("/api/sources").json()["interpretation"]
+        # 커밋 뒤에는 직전 값을 먼저 보이고 뒤에서 다시 센다.
+        deadline = time.monotonic() + 10
+        while (body := client.get("/api/sources").json())["interpretation_stale"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        result = body["interpretation"]
         assert result["remaining_mails"] == 1
         assert result["estimated_days"] == 1
         assert result["seconds_per_mail"] == 2520

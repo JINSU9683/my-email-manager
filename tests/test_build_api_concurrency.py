@@ -21,6 +21,18 @@ from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
 
 
+def _settled_sources(client: TestClient) -> Any:
+    """커밋 뒤에는 직전 대기 수를 먼저 보인다. 뒤에서 다시 센 값이 나온 응답을 기다려 돌려준다."""
+    deadline = time.monotonic() + 10.0
+    while True:
+        response = client.get("/api/sources")
+        assert response.status_code == 200
+        if not response.json()["interpretation_stale"]:
+            return response
+        assert time.monotonic() < deadline, "대기 수를 다시 세지 않았습니다"
+        time.sleep(0.02)
+
+
 def _seed_running_wave_build(data_dir: Path) -> tuple[int, int]:
     store = open_store(data_dir)
     try:
@@ -355,11 +367,12 @@ def test_aggregates_cached_within_ttl_and_invalidated_on_build_state_change(
         assert second.json()["items"][0]["steps"][0]["progress_done"] == 5
         assert (counts["whole"], counts["wave"]) == (1, 1)
 
-        assert client.get("/api/sources").status_code == 200
-        assert counts["backlog"] == 1
+        # 서버를 켤 때 미리 센 1회와 위 커밋 뒤 다시 센 1회가 들어 있으므로 지금 횟수를 기준으로 본다.
+        _settled_sources(client)
+        counted = counts["backlog"]
         now[0] += 10.0
         assert client.get("/api/sources").status_code == 200
-        assert counts["backlog"] == 1
+        assert counts["backlog"] == counted
 
         # 진행 중 빌드 상태가 바뀌면 기억 시간이 남아 있어도 바로 다시 계산한다.
         store = open_store(data_dir)
@@ -371,8 +384,8 @@ def test_aggregates_cached_within_ttl_and_invalidated_on_build_state_change(
 
         assert client.get("/api/builds/current").status_code == 200
         assert (counts["whole"], counts["wave"]) == (2, 2)
-        assert client.get("/api/sources").status_code == 200
-        assert counts["backlog"] == 2
+        _settled_sources(client)
+        assert counts["backlog"] == counted + 1
 
         # 기억 시간(30초)이 지나면 pending_pipeline_count는 다시 계산하지만,
         # backlog는 DB 커밋(PRAGMA data_version)이 없으므로 다시 계산하지 않는다.
@@ -380,7 +393,7 @@ def test_aggregates_cached_within_ttl_and_invalidated_on_build_state_change(
         assert client.get("/api/builds/current").status_code == 200
         assert (counts["whole"], counts["wave"]) == (3, 3)
         assert client.get("/api/sources").status_code == 200
-        assert counts["backlog"] == 2
+        assert counts["backlog"] == counted + 1
 
 
 def test_build_cache_can_be_disabled_via_ttl_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -622,7 +635,7 @@ def test_sources_backlog_invalidated_by_db_commits_and_config_not_ttl(
                 "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
                 " VALUES (1,'done','요약','body','h1')"
             )
-        assert client.get("/api/sources").status_code == 200
+        _settled_sources(client)
         assert pending_work_calls == baseline + 1
 
         # (b-2) 다른 연결이 스레드 카드를 커밋하면 다음 호출은 다시 센다.
@@ -632,7 +645,7 @@ def test_sources_backlog_invalidated_by_db_commits_and_config_not_ttl(
                 "input_hash,format,mail_count,truncated,dropped,created_at,detail,detail_hash)"
                 " VALUES (1,'done','rule','요약','resolved','','hc',1,1,0,0,'2026-11-09T09:00:00Z','','')"
             )
-        assert client.get("/api/sources").status_code == 200
+        _settled_sources(client)
         assert pending_work_calls == baseline + 2
 
         # (b-3) 다른 연결이 새 메일을 커밋하면 다음 호출은 다시 센다.
@@ -650,8 +663,7 @@ def test_sources_backlog_invalidated_by_db_commits_and_config_not_ttl(
                 "INSERT INTO triage_result(mail_id,state,decided_by,decided_at)"
                 " VALUES (2,'indexed','rule','2026-11-10T09:00:00Z')"
             )
-        r_new = client.get("/api/sources")
-        assert r_new.status_code == 200
+        r_new = _settled_sources(client)
         assert pending_work_calls == baseline + 3
         assert r_new.json()["interpretation"]["remaining_mails"] == 2
 
@@ -661,8 +673,7 @@ def test_sources_backlog_invalidated_by_db_commits_and_config_not_ttl(
                 "INSERT INTO triage_override(mail_id,state,created_at)"
                 " VALUES (2,'excluded','2026-11-10T09:01:00Z')"
             )
-        r_excl = client.get("/api/sources")
-        assert r_excl.status_code == 200
+        r_excl = _settled_sources(client)
         assert pending_work_calls == baseline + 4
         assert r_excl.json()["interpretation"]["remaining_mails"] == 1
 

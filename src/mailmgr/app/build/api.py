@@ -8,8 +8,8 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Sequence
-from contextlib import closing
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import date as LocalDate
 from datetime import datetime
@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
-from mailmgr.app.build.cache import DEFAULT_SUMMARY_CACHE_TTL, DataVersionProbe, SummaryCache
+from mailmgr.app.build.cache import DEFAULT_SUMMARY_CACHE_TTL, DataVersionProbe, StaleCache, SummaryCache
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
 from mailmgr.app.build.estimate import speeds, stored_days
@@ -121,6 +121,16 @@ def _build_stamp(
     latest_row = conn.execute("SELECT id, state FROM build ORDER BY id DESC LIMIT 1").fetchone()
     latest = (int(latest_row[0]), str(latest_row[1])) if latest_row else None
     return active, latest
+
+
+def _backlog_key(config: ConfigStore) -> tuple[object, ...]:
+    """AI 정리 대기 수의 뜻을 정하는 설정(시작일·AI 정리 시간대·프로필 주소)."""
+    schedule = load_schedule(config)
+    return (
+        load_cutoff(config),
+        (schedule.weekday.start, schedule.weekday.end, schedule.weekend.start, schedule.weekend.end),
+        load_profile(config).addresses,
+    )
 
 
 def get_setting(store: ReadStore, key: str) -> Any:
@@ -664,15 +674,10 @@ def make_router(
     summary_cache_ttl: float = DEFAULT_SUMMARY_CACHE_TTL,
     summary_cache_clock: Callable[[], float] = time.monotonic,
 ) -> APIRouter:
-    r = APIRouter(prefix="/api", tags=["build"])
-    trials = Trials()
-    scans = ScanRunner(settings.data_dir)
     summary_cache = SummaryCache(ttl=summary_cache_ttl, clock=summary_cache_clock)
-    # backlog는 시간 만료 대신 PRAGMA data_version과 설정 키로 무효화한다(ttl<=0이면 비활성).
-    backlog_cache = SummaryCache(
-        ttl=None if summary_cache_ttl > 0 else 0.0,
-        clock=summary_cache_clock,
-    )
+    # AI 정리 대기 수는 계산이 수 초 걸리고 가져오는 동안 커밋마다 무효가 되므로, 직전 값을 먼저 보이고
+    # 뒤에서 다시 센다. 시간으로는 만료하지 않는다(ttl<=0이면 캐시 없이 매번 센다).
+    backlog_cache = StaleCache()
     probe_lock = threading.Lock()
     probe_state: list[tuple[Store, int, DataVersionProbe] | None] = [None]
     probe_gen = [0]
@@ -690,6 +695,43 @@ def make_router(
                 probe_state[0] = current
             gen, probe = current[1], current[2]
         return gen, probe.version()
+
+    def backlog_request(store: Store) -> tuple[object, int, Callable[[], dict[str, Any]]]:
+        """대기 수 캐시의 (범위, 버전, 계산). 범위는 저장소 세대와 설정이라 바뀌면 옛 값을 쓰지 않는다.
+
+        버전을 계산의 스냅샷보다 먼저 읽는다: 그 사이 새 커밋이 생기면 스냅샷은 더 최신 값을 세고, 다음
+        요청은 올라간 버전으로 다시 세므로 옛 값이 새 버전으로 남지 않는다.
+        """
+        data_dir, config = store.data_dir, store.config
+        gen, version = db_data_version(store)
+
+        def count(read_store: _ReadOnlyStore) -> dict[str, Any]:
+            # 서버를 끄면 SQL을 멈춰(sqlite3의 "interrupted") 옛 데이터 폴더의 연결을 바로 닫는다.
+            read_store.writer.set_progress_handler(backlog_cache.closing.is_set, 1000)
+            return backlog(read_store.writer, config)
+
+        return (gen, _backlog_key(config)), version, lambda: _read_snapshot(data_dir, config, count)
+
+    @asynccontextmanager
+    async def lifespan(_: object) -> AsyncIterator[None]:
+        """앱의 저장소가 열린 뒤 대기 수를 뒤에서 미리 세고, 저장소를 닫기 전에 멈춘다."""
+        backlog_cache.open()
+        if summary_cache_ttl > 0:
+            try:
+                backlog_cache.prepare(*backlog_request(get_store()))
+            except Exception:
+                # 설정 파일이 깨져 있어도 서버는 켠다. 첫 요청이 다시 센다.
+                logging.getLogger(__name__).warning(
+                    "", exc_info=True, extra={"safe_event": "backlog_prepare_failed"}
+                )
+        try:
+            yield
+        finally:
+            backlog_cache.close()
+
+    r = APIRouter(prefix="/api", tags=["build"], lifespan=lifespan)
+    trials = Trials()
+    scans = ScanRunner(settings.data_dir)
 
     @r.get("/llm/tests/{test_id}")
     async def trial_status(test_id: str) -> dict[str, int | bool | None]:
@@ -994,34 +1036,19 @@ def make_router(
         data_dir, config = base.data_dir, base.config
 
         def fetch() -> dict[str, Any]:
-            # BEGIN 스냅샷 전에 data_version을 읽는다: 그 사이 새 커밋이 생기면 스냅샷은 더 최신 값을
-            # 계산하고, 다음 요청은 올라간 data_version으로 다시 계산하므로 옛 값이 새 버전에 저장되지 않는다.
-            stamp = db_data_version(base)
+            scope, version, count = backlog_request(base)
+            # 값이 없을 때(막 켰거나 설정을 바꾼 직후)만 기다린다. 기다리는 동안 목록 스냅샷은 열지 않는다.
+            interpretation, stale = (
+                backlog_cache.get(scope, version, count) if summary_cache_ttl > 0 else (count(), False)
+            )
 
             def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
                 conn = read_store.writer
-                cutoff = load_cutoff(config)
-                schedule = load_schedule(config)
-                profile_addresses = load_profile(config).addresses
-                backlog_key = (
-                    "backlog",
-                    cutoff,
-                    (
-                        schedule.weekday.start,
-                        schedule.weekday.end,
-                        schedule.weekend.start,
-                        schedule.weekend.end,
-                    ),
-                    profile_addresses,
-                )
-                interpretation = backlog_cache.get_or_compute(
-                    stamp,
-                    backlog_key,
-                    lambda: backlog(conn, config),
-                )
                 fallback = get_setting(read_store, "sync.fallback_pst") or []
                 return {
                     "interpretation": interpretation,
+                    # 직전 값을 먼저 보이는 중(뒤에서 다시 세고 다음 요청부터 새 값)
+                    "interpretation_stale": stale,
                     "office_pending": office_pending(read_store),
                     "items": [
                         dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
