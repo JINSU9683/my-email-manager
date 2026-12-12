@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { Inbox, Layers, Search, Sparkles, ListChecks, Archive, ListFilter, FileWarning, Import, Settings, Mail } from 'lucide-react'
 import { DecisionsView, ExcludedView } from './triage.tsx'
 import { SettingsView, SetupWizard, SourcesView, type Setup } from './build.tsx'
 import { request } from './http.ts'
@@ -13,9 +14,9 @@ import { QuoteFailuresView } from './quote-failures.tsx'
 const AskView = lazy(() => import('./ask.tsx').then(module => ({ default: module.AskView })))
 const CardsView = lazy(() => import('./cards.tsx').then(module => ({ default: module.CardsView })))
 
-// 화면 골격: 상단 탭과 서버 연결 상태만 보여 준다. 기능 화면은 각 단계에서 채운다.
 const TABS = ['메일함', '스레드 카드', '검색', '질문', '판단함', '제외함', '등재 규칙', '파싱 실패', '초기 구축', '설정'] as const
 type Tab = (typeof TABS)[number]
+const icons = { 메일함: Inbox, '스레드 카드': Layers, 검색: Search, 질문: Sparkles, 판단함: ListChecks, 제외함: Archive, '등재 규칙': ListFilter, '파싱 실패': FileWarning, '초기 구축': Import, 설정: Settings }
 // 아침 알림은 #decisions로 연다
 const HASH: Record<string, Tab> = { '#mail': '메일함', '#cards': '스레드 카드', '#sources': '초기 구축', '#decisions': '판단함', '#excluded': '제외함', '#search': '검색', '#settings': '설정', '#rules': '등재 규칙', '#quote-failures': '파싱 실패' }
 const HASH_OF: Partial<Record<Tab, string>> = { 메일함: '#mail', '스레드 카드': '#cards', '초기 구축': '#sources', 판단함: '#decisions', 제외함: '#excluded', 검색: '#search', 설정: '#settings', '등재 규칙': '#rules', '파싱 실패': '#quote-failures' }
@@ -74,20 +75,32 @@ function HomeApp() {
   }, [])
 
   return (
-    <div className="shell">
+    <div className={`shell workspace${tab === '질문' || tab === '스레드 카드' ? ' compact' : ''}`}>
       <header className="topbar">
-        <h1>이메일 매니저</h1>
-        <nav>
-          {TABS.filter((name) => !['메일함', '스레드 카드', '검색', '질문', '파싱 실패'].includes(name) || setup?.completed).map((name) => (
-            <button
-              key={name}
-              type="button"
-              className={name === tab ? 'tab active' : 'tab'}
-              onClick={() => choose(name)}
-            >
-              {name === '초기 구축' && setup?.completed ? '가져오기' : name}
-            </button>
-          ))}
+        <h1><span className="app-logo"><Mail size={21} /></span><span>이메일 매니저</span></h1>
+        <nav aria-label="주요 메뉴">
+          {TABS.filter((name) => !['메일함', '스레드 카드', '검색', '질문', '파싱 실패'].includes(name) || setup?.completed).map((name) => {
+            const Icon = icons[name]
+            const label = name === '초기 구축' && setup?.completed ? '가져오기' : name
+            return (
+              <button
+                key={name}
+                aria-current={name === tab ? 'page' : undefined}
+                title={label}
+                ref={node => {
+                  const menu = node?.parentElement
+                  if (node && menu && name === tab && menu.scrollWidth > menu.clientWidth) {
+                    menu.scrollLeft = node.offsetLeft - (menu.clientWidth - node.offsetWidth) / 2
+                  }
+                }}
+                type="button"
+                className={name === tab ? 'tab active' : 'tab'}
+                onClick={() => choose(name)}
+              >
+                <Icon size={18} /><span>{label}</span>
+              </button>
+            )
+          })}
         </nav>
         <HealthBadge onNavigate={(target) => { choose(target === 'config-errors' ? '설정' : '초기 구축'); window.setTimeout(() => document.getElementById(target ?? 'build-progress')?.scrollIntoView({ behavior: 'smooth' }), 0) }} />
       </header>

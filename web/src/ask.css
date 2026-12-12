@@ -1,5 +1,4 @@
 @layer legacy {
-  .shell:has(.qa-screen) { height: 100dvh; display: flex; flex-direction: column; }
   .shell:has(.qa-screen) > .topbar { flex-shrink: 0; }
   .shell:has(.qa-root) .topbar nav { min-width: 0; overflow-x: auto; }
   .qa-main { margin: 0; width: 100%; max-width: none; padding: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -121,7 +120,23 @@
   .qa-answer-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
   .qa-input { width: 100%; max-width: 780px; align-self: center; padding: 12px 24px max(16px, env(safe-area-inset-bottom)); }
   .qa-input textarea { overflow-y: auto; line-height: 24px; }
-  .qa-empty { margin: 20vh auto; color: var(--muted-foreground); }
+  .qa-empty { margin: clamp(8px, 13vh, 160px) auto 0; text-align: center; }
+  .qa-empty > svg { margin: auto; color: var(--primary); }
+  .qa-empty h3 { font-size: clamp(21px, 3vw, 30px); font-weight: 700; letter-spacing: -.045em; margin: 14px 0 26px; }
+  .qa-examples { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .qa-examples button {
+    text-align: left; background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; font-size: 14px; word-break: keep-all; padding: 16px;
+  }
+  .qa-examples button:enabled:hover { background: var(--secondary); border-color: var(--ring); cursor: pointer; }
+  .qa-examples svg { color: var(--primary); margin-bottom: 14px; flex-shrink: 0; }
+  .qa-input > div > div:has(> div > textarea) { border-radius: 20px; box-shadow: 0 5px 26px #1637360c; }
+  @media (max-width: 720px), (max-height: 670px) {
+    .qa-empty { margin-top: 0; }
+    .qa-examples { grid-template-columns: 1fr; }
+    .qa-examples button { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+    .qa-examples svg { margin: 0; }
+  }
   .qa-scroll-bottom { position: absolute; right: 24px; bottom: 16px; z-index: 2; }
   .qa-error { padding: 8px 16px; color: var(--muted-foreground); font-size: 13px; }
   .qa-sources { display: flex; flex-direction: column; min-width: 0; height: 100%; min-height: 0; background: var(--background); }

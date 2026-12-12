@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FilterChip } from './filter-chip.tsx'
+import { MailOpen, Search, Sparkles, SlidersHorizontal } from 'lucide-react'
 import { cachedRequest, request } from './http.ts'
 import { MailViewer } from './viewer.tsx'
 import { MailListContent } from './mail-list.tsx'
@@ -139,7 +140,7 @@ export function MailboxView() {
   return <section className={`mailbox-layout${selected ? ' reading' : ''}`}>
     <section className="mailbox-left" aria-label="메일함 탐색">
       <div className="mailbox-toolbar">
-        <label>빠른 거르기<input maxLength={200} value={params.get('q') ?? ''} onChange={e => change('q', e.target.value)} placeholder="제목·보낸 사람" /></label>
+        <label className="quick-search"><Search size={18} /><input aria-label="빠른 거르기" maxLength={200} value={params.get('q') ?? ''} onChange={e => change('q', e.target.value)} placeholder="제목·보낸 사람" /></label>
         <div className="actions"><label>보기 단위<select value={view} onChange={e => change('view', e.target.value)}><option value="thread">스레드</option><option value="mail">메일</option></select></label><a href={`?q=${encodeURIComponent(params.get('q') ?? '')}#search`}>검색 탭에서 찾기</a></div>
         <div className="filter-chips" aria-label="메일함 필터">{activeFilters.map(([key, value]) => {
           const title = key === 'folder' ? `폴더 ${facets.folders.find(f => String(f.id) === value)?.path ?? value}`
@@ -148,7 +149,7 @@ export function MailboxView() {
           return <FilterChip key={`${key}/${value}`} label={title} onRemove={() => change(key, params.getAll(key).filter(v => v !== value))}>{title}</FilterChip>
         })}</div>
         <div className="actions mailbox-quick"><button aria-pressed={params.get('recipient') === 'to_me'} onClick={() => change('recipient', params.get('recipient') === 'to_me' ? '' : 'to_me')}>나에게 직접 온 메일</button><button aria-pressed={params.get('recipient') === 'cc_me'} onClick={() => change('recipient', params.get('recipient') === 'cc_me' ? '' : 'cc_me')}>참조로 받은 메일</button></div>
-        <details className="mailbox-filters"><summary>폴더·기간·사람·상태 필터</summary>
+        <details className="mailbox-filters"><summary><SlidersHorizontal size={15} />폴더·기간·사람·상태 필터</summary>
           <label>Outlook 폴더(여러 개 선택)<select multiple value={params.getAll('folder')} onChange={e => change('folder', [...e.target.selectedOptions].map(o => o.value))}>{facets.folders.map(f => <option key={f.id} value={f.id}>{f.path} · {f.mail_count}통</option>)}</select></label>
           <div className="actions"><button onClick={() => period(1)}>오늘</button><button onClick={() => period(7)}>7일</button><button onClick={() => period(30)}>30일</button></div>
           <div className="filter-dates"><label>시작 날짜<input type="date" value={params.get('from') ?? ''} onChange={e => change('from', e.target.value)} /></label><label>끝 날짜<input type="date" value={params.get('to') ?? ''} onChange={e => change('to', e.target.value)} /></label></div>
@@ -182,7 +183,14 @@ export function MailboxView() {
         {result?.next_cursor && <button disabled={busy} onClick={() => void next()}>50통 더 보기</button>}
       </div>
     </section>
-    <section className="mailbox-reading" aria-label="메일 읽기 창">{selected ? <MailViewer mailId={selected} embedded onSelect={open} onBack={() => open(null)} /> : <p className="muted mailbox-placeholder">목록에서 메일을 선택하면 여기에서 읽을 수 있습니다.</p>}</section>
+    <section className="mailbox-reading" aria-label="메일 읽기 창">{selected ? <MailViewer mailId={selected} embedded onSelect={open} onBack={() => open(null)} /> :
+      <div className="mail-welcome">
+        <div className="letter-art" aria-hidden="true"><MailOpen size={46} strokeWidth={1.5} /><Sparkles size={26} /></div>
+        <h3>읽을 메일을 선택하세요</h3>
+        <p>목록에서 메일을 선택하면 여기에서 읽을 수 있습니다.</p>
+        <a href="#ask"><Sparkles size={16} />메일에 대해 질문하기</a>
+      </div>}
+    </section>
   </section>
 }
 

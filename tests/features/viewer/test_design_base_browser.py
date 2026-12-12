@@ -80,6 +80,31 @@ def design_screen(env):
         thread.join(timeout=15)
 
 
+@pytest.mark.parametrize("width", [390, 1024, 1440])
+def test_workspace_and_question_examples(design_screen, width):
+    from playwright.sync_api import expect
+
+    page, origin, _ = design_screen
+    page.set_viewport_size({"width": width, "height": 820})
+    page.goto(origin + "/#mail")
+    nav = page.get_by_role("navigation", name="주요 메뉴")
+    expect(nav.get_by_role("button", name="메일함")).to_have_attribute("aria-current", "page")
+    expect(page.locator(".quick-search")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    nav.get_by_role("button", name="질문", exact=True).click()
+    example = page.locator(".qa-examples button").first
+    expect(example).to_be_visible()
+    text = example.inner_text()
+    example.click()
+    field = page.locator("#qa-question")
+    expect(field).to_be_focused()
+    expect(field).to_have_value(text)
+    expect(example).to_be_disabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    field.clear()
+    expect(example).to_be_enabled()
+
+
 def test_legacy_screen_pixels(design_screen):
     from PIL import Image, ImageChops
 

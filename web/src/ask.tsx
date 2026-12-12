@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { ChevronDown } from 'lucide-react'
+import { CalendarDays, ListChecks, Sparkles, ChevronDown, MessagesSquare } from 'lucide-react'
 import remarkGfm from 'remark-gfm'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
@@ -608,7 +608,23 @@ function AskContent() {
         <ResizablePanelGroup orientation="horizontal" className="qa-layout">
           <ResizablePanel id="chat" defaultSize="55%" minSize="30%"><section className="qa-conversation" aria-label="현재 대화">
             <ChatContainerRoot className="qa-history" key={id ?? 'new'}><ChatContainerContent className="qa-chat-content">
-              {loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? <p className="qa-empty">메일에 대해 질문해 보세요.</p> : <>{placed(-1)}{conversation.turns.map((turn, i) => {
+              {loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? (
+                <div className="qa-empty">
+                  <Sparkles size={34} />
+                  <h3>메일에 대해 질문해 보세요.</h3>
+                  <div className="qa-examples">
+                    {[
+                      { icon: CalendarDays, text: '이번 주 회의 일정을 정리해 줘' },
+                      { icon: ListChecks, text: '최근 메일에서 내가 할 일을 찾아줘' },
+                      { icon: MessagesSquare, text: '오늘 오간 메일의 핵심을 요약해 줘' },
+                    ].map(({ icon: Icon, text }) => (
+                      <button key={text} disabled={!!question || busy} onClick={() => { changeDraft(text); focusComposer() }}>
+                        <Icon size={18} />{text}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : <>{placed(-1)}{conversation.turns.map((turn, i) => {
                 const segments = answerSegments(turn.answer_md ?? '', turn.answer_units ?? [])
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
