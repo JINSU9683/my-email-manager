@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -42,18 +43,19 @@ def reset_router(
     r = APIRouter(prefix="/api/reset")
 
     @r.get("")
-    async def status() -> dict[str, Any]:
-        store = get_store()
-        mails = int(store.writer.execute("SELECT COUNT(*) FROM mail").fetchone()[0])
-        row = store.writer.execute("SELECT value FROM setting WHERE key='reset.last'").fetchone()
+    def status() -> dict[str, Any]:
+        # 데이터 폴더를 모두 훑어 크기를 잰다. 요청 스레드에서 따로 연 읽기 연결만 쓴다.
+        with closing(get_store().reader()) as conn:
+            mails = int(conn.execute("SELECT COUNT(*) FROM mail").fetchone()[0])
+            row = conn.execute("SELECT value FROM setting WHERE key='reset.last'").fetchone()
         error = settings.data_dir / ERROR_FILE
         blocked = json.loads(error.read_text(encoding="utf-8"))["message"] if error.exists() else None
-        found = await asyncio.to_thread(backups, settings.data_dir)
+        found = backups(settings.data_dir)
         return {
             "pending": pending_reset(settings.data_dir),
             "restartable": restartable(),
             "data_dir": str(settings.data_dir),
-            "data_bytes": await asyncio.to_thread(_size, settings.data_dir),
+            "data_bytes": _size(settings.data_dir),
             "mails": mails,
             "backups": [{"name": name, "bytes": size} for name, size in found],
             "last": json.loads(row[0]) if row else None,

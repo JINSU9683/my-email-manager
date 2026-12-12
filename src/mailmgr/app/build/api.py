@@ -151,7 +151,7 @@ def set_setting(store: Store, key: str, value: Any) -> None:
         )
 
 
-def locked(store: Store) -> bool:
+def locked(store: ReadStore) -> bool:
     return get_setting(store, "embedding.dim") is not None
 
 
@@ -750,11 +750,21 @@ def make_router(
         get_worker().user_started()
         return {"id": bid}
 
-    @r.get("/setup")
-    async def setup() -> dict[str, Any]:
+    # 아래 `def` 경로는 FastAPI가 요청 스레드에서 실행한다. 설정 파일·DB·자격 증명을 읽는 화면 요청을
+    # `async def`로 두면 파일 접근이 느린 PC에서 서버 전체가 멈춘다(2026-12-12 회사 PC, 설정 화면 0.6~0.8초).
+    def read(action: Callable[[_ReadOnlyStore], T]) -> T:
+        """요청 스레드의 읽기 스냅샷에서 실행한다. 루프가 쓰는 연결(`store.writer`)은 건드리지 않는다."""
         store = get_store()
-        model = get_setting(store, "embedding.model")
-        model_ready = bool(model) and await asyncio.to_thread(cached_model, model)
+        return _read_snapshot(store.data_dir, store.config, action)
+
+    @r.get("/setup")
+    def setup() -> dict[str, Any]:
+        model = read(lambda store: get_setting(store, "embedding.model"))
+        # 모델 파일 확인은 오래 걸릴 수 있어 읽기 스냅샷을 열어 두지 않고 한다.
+        model_ready = bool(model) and cached_model(model)
+        return read(lambda store: _setup(store, model, model_ready))
+
+    def _setup(store: _ReadOnlyStore, model: Any, model_ready: bool) -> dict[str, Any]:
         done = store.writer.execute(
             "SELECT 1 FROM build WHERE kind='initial' AND (state='done' OR json_extract(params,'$.usable')=1)"
         ).fetchone()
@@ -807,18 +817,16 @@ def make_router(
         return result
 
     @r.get("/embedding/download")
-    async def download_status() -> dict[str, Any]:
+    def download_status() -> dict[str, Any]:
         result = downloads.status()
         if result["state"] == "idle":
-            model = get_setting(get_store(), "embedding.model")
+            model = read(lambda store: get_setting(store, "embedding.model"))
             if model:
-                result.update(
-                    model=model, state="ready" if await asyncio.to_thread(cached_model, model) else "idle"
-                )
+                result.update(model=model, state="ready" if cached_model(model) else "idle")
         return result
 
     @r.get("/llm/endpoints")
-    async def endpoints() -> dict[str, Any]:
+    def endpoints() -> dict[str, Any]:
         return {
             "items": [
                 dict(
@@ -834,7 +842,7 @@ def make_router(
         }
 
     @r.post("/llm/endpoints")
-    async def endpoint_save(body: EndpointIn) -> dict[str, str]:
+    def endpoint_save(body: EndpointIn) -> dict[str, str]:
         validate_endpoint(body)
         store = get_store()
         # 연결도 LLM 호출마다 다시 읽으므로 적재 중에도 저장하고 다음 호출부터 쓴다.
@@ -862,7 +870,7 @@ def make_router(
         return {"status": "ok"}
 
     @r.get("/llm/endpoints/{name}/key")
-    async def endpoint_key(name: str, response: Response) -> dict[str, str | None]:
+    def endpoint_key(name: str, response: Response) -> dict[str, str | None]:
         response.headers["Cache-Control"] = "no-store"
         try:
             ep = load_endpoint(get_store().config, name)
@@ -994,7 +1002,7 @@ def make_router(
         return await perform_discover(saved_endpoint(name), test_id=body.test_id if body else None)
 
     @r.delete("/llm/endpoints/{name}")
-    async def endpoint_delete(name: str) -> dict[str, str]:
+    def endpoint_delete(name: str) -> dict[str, str]:
         if name == "ollama":
             raise HTTPException(400, "기본 로컬 연결(ollama)은 초기 구축에 필요해 지울 수 없습니다")
         ep = saved_endpoint(name)
@@ -1067,22 +1075,25 @@ def make_router(
         return await asyncio.to_thread(fetch)
 
     @r.get("/settings/office")
-    async def office_settings() -> dict[str, Any]:
-        store = get_store()
-        return {
-            "enabled": office_enabled(store.config),
-            "available": office_installed(),
-            "pending": office_pending(store),
-            "detected_types": dict(
-                store.writer.execute(
-                    "SELECT detected_type,COUNT(*) FROM attachment_text GROUP BY detected_type"
-                ).fetchall()
-            ),
-        }
+    def office_settings() -> dict[str, Any]:
+        return read(
+            lambda store: {
+                "enabled": office_enabled(store.config),
+                "available": office_installed(),
+                "pending": office_pending(store),
+                "detected_types": dict(
+                    store.writer.execute(
+                        "SELECT detected_type,COUNT(*) FROM attachment_text GROUP BY detected_type"
+                    ).fetchall()
+                ),
+            }
+        )
 
     @r.get("/settings/gpu")
-    async def gpu_settings() -> dict[str, Any]:
-        store = get_store()
+    def gpu_settings() -> dict[str, Any]:
+        return {"items": _gpu_settings_items(settings.data_dir, read(_gpu_models))}
+
+    def _gpu_models(store: _ReadOnlyStore) -> dict[str, GpuUser]:
         embedding = get_setting(store, "embedding.model") or "nlpai-lab/KURE-v3"
         # GPU를 쓰는 이 PC의 모델만 보인다. 사내·외부 API·CLI 연결 모델은 필요량을 정할 일이 없다.
         names: dict[str, GpuUser] = {
@@ -1099,9 +1110,7 @@ def make_router(
                 if row[0][len(REQUIRED_PREFIX) :] not in names
             }
         )
-        # /api/tags는 로컬 네트워크 조회이므로 HTTP 이벤트 루프 밖에서 읽는다.
-        items = await asyncio.to_thread(lambda: _gpu_settings_items(settings.data_dir, names))
-        return {"items": items}
+        return names
 
     @r.post("/settings/gpu")
     async def save_gpu_settings(body: GpuRequiredIn) -> dict[str, str]:
@@ -1109,22 +1118,22 @@ def make_router(
         return {"status": "ok"}
 
     @r.post("/settings/office")
-    async def save_office_settings(body: FallbackIn) -> dict[str, bool]:
+    def save_office_settings(body: FallbackIn) -> dict[str, bool]:
         get_store().config.set(OFFICE_SETTING, body.enabled)
         return {"enabled": body.enabled}
 
     @r.get("/settings/interpretation-window")
-    async def interpretation_window() -> dict[str, str]:
+    def interpretation_window() -> dict[str, str]:
         window = load_schedule(get_store().config).weekday
         return {"start": window.start, "end": window.end}
 
     @r.post("/settings/interpretation-window")
-    async def save_interpretation_window(body: WindowIn) -> dict[str, str]:
+    def save_interpretation_window(body: WindowIn) -> dict[str, str]:
         get_store().config.set(WINDOW_KEY, body.model_dump())
         return body.model_dump()
 
     @r.get("/settings/interpretation-schedule")
-    async def interpretation_schedule() -> WeeklyWindowIn:
+    def interpretation_schedule() -> WeeklyWindowIn:
         schedule = load_schedule(get_store().config)
         return WeeklyWindowIn(
             weekday=WindowIn(start=schedule.weekday.start, end=schedule.weekday.end),
@@ -1132,54 +1141,60 @@ def make_router(
         )
 
     @r.post("/settings/interpretation-schedule")
-    async def save_interpretation_schedule(body: WeeklyWindowIn) -> WeeklyWindowIn:
+    def save_interpretation_schedule(body: WeeklyWindowIn) -> WeeklyWindowIn:
         get_store().config.set(WINDOW_KEY, body.model_dump())
         return body
 
     @r.get("/settings/interpretation-parallel")
-    async def interpretation_parallel() -> dict[str, int]:
+    def interpretation_parallel() -> dict[str, int]:
         return {"parallel": load_parallel(get_store().config)}
 
     @r.post("/settings/interpretation-parallel")
-    async def save_interpretation_parallel(body: ParallelIn) -> dict[str, int]:
+    def save_interpretation_parallel(body: ParallelIn) -> dict[str, int]:
         # 해석 작업은 묶음마다 이 값을 읽으므로 진행 중인 해석도 다음 묶음부터 쓴다.
         get_store().config.set(PARALLEL_KEY, body.parallel)
         return {"parallel": body.parallel}
 
     @r.get("/settings/start-date")
-    async def start_date() -> dict[str, Any]:
-        store = get_store()
-        value = load_start_date(store.config)
-        return {
-            "date": value.isoformat() if value else None,
-            "scan": get_setting(store, SCAN_KEY),
-            "stored": stored_days(store.writer),
-            "speeds": speeds(store.writer),
-            "first_batch": WAVE_SIZES["initial"],
-        }
+    def start_date() -> dict[str, Any]:
+        value = load_start_date(get_store().config)
+        return read(
+            lambda store: {
+                "date": value.isoformat() if value else None,
+                "scan": get_setting(store, SCAN_KEY),
+                "stored": stored_days(store.writer),
+                "speeds": speeds(store.writer),
+                "first_batch": WAVE_SIZES["initial"],
+            }
+        )
 
     @r.post("/settings/start-date")
     async def save_start(body: StartDateIn) -> dict[str, Any]:
-        store = get_store()
-        old = load_start_date(store.config)
-        save_start_date(store.config, body.date)
-        build = None
-        # 앞당기거나 비우면 빠졌던 메일을 지금 가져온다. 늦추면 저장만 하고 기간 밖 메일은 숨긴다.
-        earlier = old is not None and (body.date is None or body.date < old)
-        if earlier and get_setting(store, "setup.completed_at"):
+        def refetch(store: _ReadOnlyStore) -> list[int] | None:
+            """다시 가져올 PST. 가져올 곳이 없으면 None(Outlook 폴더만 있으면 빈 목록)."""
+            if not get_setting(store, "setup.completed_at"):
+                return None
             ids = [
                 int(row[0])
                 for row in store.writer.execute(
                     "SELECT id FROM source WHERE kind='pst' AND status!='unregistered' ORDER BY id"
                 )
             ]
-            if (
-                ids
-                or store.writer.execute(
-                    "SELECT 1 FROM source WHERE kind='outlook' AND status='active'"
-                ).fetchone()
-            ):
-                build = (await submit("pst_add", ids))["id"]
+            outlook = store.writer.execute(
+                "SELECT 1 FROM source WHERE kind='outlook' AND status='active'"
+            ).fetchone()
+            return ids if ids or outlook else None
+
+        def save() -> list[int] | None:
+            config = get_store().config
+            old = load_start_date(config)
+            save_start_date(config, body.date)
+            # 앞당기거나 비우면 빠졌던 메일을 지금 가져온다. 늦추면 저장만 하고 기간 밖 메일은 숨긴다.
+            earlier = old is not None and (body.date is None or body.date < old)
+            return read(refetch) if earlier else None
+
+        ids = await asyncio.to_thread(save)
+        build = None if ids is None else (await submit("pst_add", ids))["id"]
         return {"date": body.date.isoformat() if body.date else None, "build": build}
 
     @r.post("/sources/scan")
@@ -1187,10 +1202,10 @@ def make_router(
         return scans.start()
 
     @r.get("/sources/scan")
-    async def scan_status() -> dict[str, Any]:
+    def scan_status() -> dict[str, Any]:
         status = scans.status()
         if status["state"] != "running":
-            status["result"] = get_setting(get_store(), SCAN_KEY)
+            status["result"] = read(lambda store: get_setting(store, SCAN_KEY))
         return status
 
     @r.post("/sources/scan/stop")
@@ -1235,10 +1250,10 @@ def make_router(
         return {"status": "ok"}
 
     @r.get("/schedule")
-    async def schedule_status() -> dict[str, Any]:
+    def schedule_status() -> dict[str, Any]:
         return {
-            "items": await asyncio.to_thread(TaskScheduler(settings).status),
-            "morning": get_setting(get_store(), "schedule.morning") or "08:30",
+            "items": TaskScheduler(settings).status(),
+            "morning": read(lambda store: get_setting(store, "schedule.morning")) or "08:30",
         }
 
     @r.post("/schedule/register")
