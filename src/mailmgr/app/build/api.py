@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -20,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from mailmgr.app.assembly import gateway, notify_decisions, office_enabled
-from mailmgr.app.build.cache import DEFAULT_SUMMARY_CACHE_TTL, SummaryCache
+from mailmgr.app.build.cache import DEFAULT_SUMMARY_CACHE_TTL, DataVersionProbe, SummaryCache
 from mailmgr.app.build.dialogs import browse_pst
 from mailmgr.app.build.env import inspect_environment
 from mailmgr.app.build.estimate import speeds, stored_days
@@ -667,6 +668,28 @@ def make_router(
     trials = Trials()
     scans = ScanRunner(settings.data_dir)
     summary_cache = SummaryCache(ttl=summary_cache_ttl, clock=summary_cache_clock)
+    # backlog는 시간 만료 대신 PRAGMA data_version과 설정 키로 무효화한다(ttl<=0이면 비활성).
+    backlog_cache = SummaryCache(
+        ttl=None if summary_cache_ttl > 0 else 0.0,
+        clock=summary_cache_clock,
+    )
+    probe_lock = threading.Lock()
+    probe_state: list[tuple[Store, int, DataVersionProbe] | None] = [None]
+    probe_gen = [0]
+
+    def db_data_version(store: Store) -> tuple[int, int]:
+        with probe_lock:
+            current = probe_state[0]
+            if current is None or current[0] is not store:
+                if current is not None:
+                    current[2].close()
+                probe_gen[0] += 1
+                probe = DataVersionProbe(store.db_path)
+                store.on_close(probe.close)
+                current = (store, probe_gen[0], probe)
+                probe_state[0] = current
+            gen, probe = current[1], current[2]
+        return gen, probe.version()
 
     @r.get("/llm/tests/{test_id}")
     async def trial_status(test_id: str) -> dict[str, int | bool | None]:
@@ -970,45 +993,51 @@ def make_router(
         base = get_store()
         data_dir, config = base.data_dir, base.config
 
-        def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
-            conn = read_store.writer
-            stamp = _build_stamp(conn)
-            cutoff = load_cutoff(config)
-            schedule = load_schedule(config)
-            profile_addresses = load_profile(config).addresses
-            backlog_key = (
-                "backlog",
-                cutoff,
-                (
-                    schedule.weekday.start,
-                    schedule.weekday.end,
-                    schedule.weekend.start,
-                    schedule.weekend.end,
-                ),
-                profile_addresses,
-            )
-            interpretation = summary_cache.get_or_compute(
-                stamp,
-                backlog_key,
-                lambda: backlog(conn, config),
-            )
-            fallback = get_setting(read_store, "sync.fallback_pst") or []
-            return {
-                "interpretation": interpretation,
-                "office_pending": office_pending(read_store),
-                "items": [
-                    dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
-                    for row in conn.execute(
-                        "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
-                        " WHERE c.source_id=s.id) AS mail_count,"
-                        " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1)"
-                        " AS folder_count"
-                        " FROM source s ORDER BY s.id"
-                    )
-                ],
-            }
+        def fetch() -> dict[str, Any]:
+            # BEGIN 스냅샷 전에 data_version을 읽는다: 그 사이 새 커밋이 생기면 스냅샷은 더 최신 값을
+            # 계산하고, 다음 요청은 올라간 data_version으로 다시 계산하므로 옛 값이 새 버전에 저장되지 않는다.
+            stamp = db_data_version(base)
 
-        return await asyncio.to_thread(_read_snapshot, data_dir, config, load)
+            def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
+                conn = read_store.writer
+                cutoff = load_cutoff(config)
+                schedule = load_schedule(config)
+                profile_addresses = load_profile(config).addresses
+                backlog_key = (
+                    "backlog",
+                    cutoff,
+                    (
+                        schedule.weekday.start,
+                        schedule.weekday.end,
+                        schedule.weekend.start,
+                        schedule.weekend.end,
+                    ),
+                    profile_addresses,
+                )
+                interpretation = backlog_cache.get_or_compute(
+                    stamp,
+                    backlog_key,
+                    lambda: backlog(conn, config),
+                )
+                fallback = get_setting(read_store, "sync.fallback_pst") or []
+                return {
+                    "interpretation": interpretation,
+                    "office_pending": office_pending(read_store),
+                    "items": [
+                        dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
+                        for row in conn.execute(
+                            "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
+                            " WHERE c.source_id=s.id) AS mail_count,"
+                            " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1)"
+                            " AS folder_count"
+                            " FROM source s ORDER BY s.id"
+                        )
+                    ],
+                }
+
+            return _read_snapshot(data_dir, config, load)
+
+        return await asyncio.to_thread(fetch)
 
     @r.get("/settings/office")
     async def office_settings() -> dict[str, Any]:
