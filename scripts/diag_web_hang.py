@@ -29,6 +29,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -36,13 +37,24 @@ from typing import Any
 from mailmgr import __version__
 from mailmgr.app.assembly import MIGRATIONS
 from mailmgr.app.build.api import build_status, office_pending, recent_build_errors, stage_progress
-from mailmgr.app.build.waves import pending_pipeline_count
+from mailmgr.app.build.waves import _scope, pending_pipeline_count
 from mailmgr.app.config import Settings
 from mailmgr.app.interpretation import backlog
 from mailmgr.app.mailbox import MailboxQuery
 from mailmgr.core.config import config_store
 from mailmgr.core.config.start_date import load_cutoff
 from mailmgr.core.store.db import DB_FILE, connect
+from mailmgr.core.store.quote_links import eligible_since
+from mailmgr.features.attachments.office import office_pending as waves_office_pending
+from mailmgr.features.attachments.service import extraction_pending
+from mailmgr.features.ingestion.normalize import normalization_pending
+from mailmgr.features.ingestion.okf import rendering_cleanup, rendering_pending
+from mailmgr.features.interpretation.recent import pending_mails
+from mailmgr.features.interpretation.service import mail_input
+from mailmgr.features.interpretation.thread_cards import pending_threads, thread_input
+from mailmgr.features.search.service import indexing_cleanup, indexing_pending
+from mailmgr.features.triage.mailbox import owner_identity
+from mailmgr.features.triage.service import current_state, triage_pending
 from mailmgr.features.viewer.mailbox import MailboxFilter
 
 LINES: list[str] = []
@@ -248,6 +260,113 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
     measure("/api/mailbox 첫 쪽(메일 보기)", lambda: query.page(MailboxFilter(view="mail"), None))
 
 
+# ---------------------------------------------------------------- 3-2. 느린 집계 쪼개 재기
+
+
+def timed(name: str, action: Callable[[], object]) -> object:
+    """한 번만 재고 결과 숫자(개수)도 함께 남긴다. 결과가 숫자·길이가 아니면 시간만 남긴다."""
+    started = time.perf_counter()
+    try:
+        value = action()
+    except sqlite3.Error as exc:
+        say(f"  {name}: 실패({type(exc).__name__}: {str(exc)[:80]})")
+        return None
+    except Exception as exc:  # 다른 예외 문구는 메일 내용을 담을 수 있어 종류만 남긴다.
+        say(f"  {name}: 실패({type(exc).__name__})")
+        return None
+    elapsed = (time.perf_counter() - started) * 1000
+    shown = value if isinstance(value, int) else len(value) if isinstance(value, list | set | tuple) else None
+    say(f"  {name}: {elapsed:.0f}ms" + (f" · {shown}건" if shown is not None else ""))
+    return value
+
+
+def breakdown(conn: sqlite3.Connection, store: Any) -> None:
+    say("[3-2] 느린 집계 쪼개 재기(각 1회, 개수만 표시)")
+    cutoff = load_cutoff(store.config)
+    say(" pending_pipeline_count(남은 메일 수)를 조건별로")
+    base = (
+        " FROM mail m LEFT JOIN mail_status s ON s.mail_id=m.id"
+        " WHERE (m.is_restored=0 OR s.state IN ('indexed','record_only'))"
+    )
+
+    def count(sql: str, args: tuple[Any, ...] = ()) -> int:
+        return int(conn.execute(sql, args).fetchone()[0])
+
+    timed("mail_status 뷰 전체", lambda: count("SELECT COUNT(state) FROM mail_status"))
+    timed("대상 메일(조건 없이)", lambda: count("SELECT COUNT(*)" + base))
+    named = {
+        "정규화": normalization_pending,
+        "등재 판정": triage_pending,
+        "첨부 추출": extraction_pending,
+        "Office 추출": waves_office_pending,
+        "Markdown": rendering_pending,
+        "검색 색인": indexing_pending,
+        "제외 메일 Markdown 정리": rendering_cleanup,
+        "제외 메일 색인 정리": indexing_cleanup,
+    }
+    for label, predicate in named.items():
+        sql, args = predicate()
+        full = "SELECT COUNT(*)" + base + f" AND ({sql})"
+        timed(f"조건 {label}", partial(count, full, tuple(args)))
+    scope_sql, scope_args = _scope()
+    timed("전체(시작일 조건 없이)", lambda: count("SELECT COUNT(*)" + scope_sql, scope_args))
+    if cutoff is not None:
+        timed(
+            "시작일 조건의 복원 메일 목록(eligible_since)",
+            lambda: count("SELECT COUNT(*) FROM (" + eligible_since("?") + ")", (cutoff,)),
+        )
+    timed("전체(서버와 같음)", lambda: pending_pipeline_count(conn, cutoff=cutoff))
+
+    say(" backlog(AI 정리 대기 수)를 단계별로")
+    owners = owner_identity(conn, store.config).addresses
+    timed(
+        "실제 메일의 현재 등재 상태 읽기",
+        lambda: [
+            current_state(conn, int(r[0])) for r in conn.execute("SELECT id FROM mail WHERE is_restored=0")
+        ],
+    )
+    timed("pending_mails(메일마다 해석 입력 재조립)", lambda: pending_mails(conn, current_state))
+    timed(
+        "pending_threads(스레드마다 카드 입력 재조립)",
+        lambda: pending_threads(conn, current_state, owners, include_details=True),
+    )
+    interpreted = [
+        int(r[0])
+        for r in conn.execute(
+            "SELECT i.mail_id FROM mail_interpretation i JOIN mail m ON m.id=i.mail_id"
+            " WHERE m.is_restored=0 AND i.input_hash IS NOT NULL ORDER BY i.mail_id DESC LIMIT 100"
+        )
+    ]
+    if not interpreted:
+        say("  mail_input 한 통 평균: 표본 없음(해석한 메일 없음)")
+    else:
+        started = time.perf_counter()
+        try:
+            for mid in interpreted:
+                mail_input(conn, mid, str(current_state(conn, mid)))
+            each = (time.perf_counter() - started) * 1000 / len(interpreted)
+            say(f"  mail_input 한 통 평균: {each:.1f}ms ({len(interpreted)}통 표본)")
+        except sqlite3.Error as exc:
+            say(f"  mail_input 한 통 평균: 실패({type(exc).__name__}: {str(exc)[:80]})")
+        except Exception as exc:
+            say(f"  mail_input 한 통 평균: 실패({type(exc).__name__})")
+    threads = [int(r[0]) for r in conn.execute("SELECT id FROM thread ORDER BY id DESC LIMIT 100")]
+    if not threads:
+        say("  thread_input 한 스레드 평균: 표본 없음(스레드 없음)")
+    else:
+        started = time.perf_counter()
+        try:
+            for tid in threads:
+                thread_input(conn, tid, current_state, owners)
+            each = (time.perf_counter() - started) * 1000 / len(threads)
+            say(f"  thread_input 한 스레드 평균: {each:.1f}ms ({len(threads)}개 표본)")
+        except sqlite3.Error as exc:
+            say(f"  thread_input 한 스레드 평균: 실패({type(exc).__name__}: {str(exc)[:80]})")
+        except Exception as exc:
+            say(f"  thread_input 한 스레드 평균: 실패({type(exc).__name__})")
+    timed("backlog 전체(서버와 같음)", lambda: backlog(conn, store.config))
+
+
 # ---------------------------------------------------------------- 4. 실제 서버 응답
 
 
@@ -426,6 +545,8 @@ def main() -> None:
         table_sizes(conn)
         say()
         compute_times(conn, store)
+        say()
+        breakdown(conn, store)
     finally:
         conn.close()
     say()
