@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 import textwrap
@@ -193,3 +194,20 @@ def test_run_lock_released_when_process_dies(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-c", script], check=True)
     with RunLock(tmp_path) as lock:
         assert lock.held
+
+
+def test_job_writes_are_labelled_with_the_job_kind(
+    store: Store, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mailmgr.core.store import db
+
+    monkeypatch.setattr(db, "SLOW_WRITE_S", 0.0)
+    caplog.set_level(logging.WARNING, logger="mailmgr.core.store.db")
+    background = Store(store.data_dir, background=True)
+    runner = JobRunner(background, {"count": CountHandler(total=3, size=3)})
+    job = runner.submit("count")
+    caplog.clear()
+    assert runner.run(job) == JobState.DONE
+    background.close()
+    labels = {r.category for r in caplog.records if getattr(r, "safe_event", None) == "slow_write"}  # type: ignore[attr-defined]
+    assert labels == {"count"}

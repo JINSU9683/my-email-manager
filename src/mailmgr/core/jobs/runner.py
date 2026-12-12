@@ -20,7 +20,7 @@ from typing import Any, Protocol, TypeVar
 from mailmgr.core.jobs.gpu import GpuInterrupted
 from mailmgr.core.jobs.interrupt import JobInterrupted, NeedsPreparation, background_work
 from mailmgr.core.jobs.wait import job_wait
-from mailmgr.core.store.db import Store, now_utc, savepoint
+from mailmgr.core.store.db import Store, now_utc, savepoint, write_label
 
 T = TypeVar("T")
 
@@ -204,7 +204,11 @@ class JobRunner:
             return JobState.FAILED
         handler = self.handlers[job["kind"]]
         try:
-            with background_work(stop_requested), job_wait(self.store.data_dir, job_id):
+            with (
+                background_work(stop_requested),
+                job_wait(self.store.data_dir, job_id),
+                write_label(str(job["kind"])),
+            ):
                 return self._run(job_id, handler, max_batches, stop_requested)
         finally:
             finish = getattr(handler, "finish", None)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import sqlite3
 import threading
 import time
@@ -187,3 +188,60 @@ def test_request_write_gives_up_like_sqlite_when_background_holds_too_long(
     # 포기한 뒤 대기자 표시가 남지 않아 적재가 막히지 않는다.
     with background.batch() as conn:
         conn.execute("SELECT 1")
+
+
+def _write_events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "safe_event", None) == event]
+
+
+def test_long_background_write_is_logged_with_its_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mailmgr.core.store import db
+
+    monkeypatch.setattr(db, "SLOW_WRITE_S", 0.0)
+    background = Store(tmp_path, background=True)
+    caplog.set_level(logging.WARNING, logger="mailmgr.core.store.db")
+    with db.write_label("ingestion.normalize"), background.batch() as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+    with background.batch() as conn:
+        conn.execute("INSERT INTO t VALUES (1)")
+    background.close()
+    records = _write_events(caplog, "slow_write")
+    assert [(r.category, r.detail) for r in records] == [  # type: ignore[attr-defined]
+        ("ingestion.normalize", "commit"),
+        ("test_store:test_long_background_write_is_logged_with_its_label", "commit"),
+    ]
+    assert all(r.seconds >= 0 for r in records)  # type: ignore[attr-defined]
+
+
+def test_short_writes_and_request_writes_are_not_logged_as_slow(
+    store: Store, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="mailmgr.core.store.db")
+    background = Store(tmp_path, background=True)
+    with background.batch() as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+    background.close()
+    with store.batch() as conn:
+        conn.execute("INSERT INTO t VALUES (1)")
+    assert not _write_events(caplog, "slow_write")
+    assert not _write_events(caplog, "write_wait")
+
+
+@pytest.mark.timing
+def test_request_write_timeout_is_logged_with_caller(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mailmgr.core.store import db
+
+    monkeypatch.setattr(db, "WRITE_WAIT_S", 0.2)
+    caplog.set_level(logging.WARNING, logger="mailmgr.core.store.db")
+    background = Store(tmp_path, background=True)
+    with background.batch(), pytest.raises(sqlite3.OperationalError, match="locked"), store.batch():
+        pass
+    background.close()
+    (record,) = _write_events(caplog, "write_wait")
+    assert record.category == "test_store:test_request_write_timeout_is_logged_with_caller"  # type: ignore[attr-defined]
+    assert record.detail == "timeout"  # type: ignore[attr-defined]
+    assert record.waited_seconds >= 0.2  # type: ignore[attr-defined]

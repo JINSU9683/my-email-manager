@@ -471,7 +471,11 @@ def logs(data_dir: Path) -> None:
             key = f"{record.get('method', '')} {record.get('route', '')}"
             slow[key].append(float(record.get("seconds", 0)) * 1000)
             last[key].append(str(record.get("time", ""))[:19])
-        if record.get("level") in {"WARNING", "ERROR", "CRITICAL"} and event != "slow_request":
+        if record.get("level") in {"WARNING", "ERROR", "CRITICAL"} and event not in {
+            "slow_request",
+            "slow_write",
+            "write_wait",
+        }:
             levels[f"{record.get('level')} {event}"] += 1
         if event in RARE:
             last["@" + event].append(str(record.get("time", ""))[:19])
@@ -485,12 +489,35 @@ def logs(data_dir: Path) -> None:
     if not regular:
         say("  느린 일반 요청 기록 없음")
 
+    held: defaultdict[str, list[float]] = defaultdict(list)
+    waits: defaultdict[str, list[float]] = defaultdict(list)
+    timeouts: Counter[str] = Counter()
+    for record in records:
+        event = str(record.get("event", ""))
+        if event == "slow_write":
+            held[str(record.get("category", ""))].append(float(record.get("seconds", 0)) * 1000)
+        elif event == "write_wait":
+            key = str(record.get("category", ""))
+            waits[key].append(float(record.get("waited_seconds", 0)) * 1000)
+            if record.get("detail") == "timeout":
+                timeouts[key] += 1
+    say(" 적재가 쓰기를 2초 넘게 잡은 트랜잭션(slow_write, 작업 종류별)")
+    for key, values in sorted(held.items(), key=lambda kv: -max(kv[1]))[:12]:
+        say(f"  {len(values)}회 {key}: {ms(values)}")
+    if not held:
+        say("  기록 없음(이 판 이후 기록됨)")
+    say(" 요청 쪽 쓰기가 차례를 1초 넘게 기다림(write_wait, 호출 위치별 · 5초 초과는 오류)")
+    for key, values in sorted(waits.items(), key=lambda kv: -len(kv[1]))[:12]:
+        say(f"  {len(values)}회 {key}: {ms(values)} · 시간 초과 {timeouts[key]}회")
+    if not waits:
+        say("  기록 없음(이 판 이후 기록됨)")
+
     say(" 주요 사건(건수 · 최근 시각 5개)")
     for event in sorted(RARE):
         stamps = sorted(last["@" + event])
         if stamps:
             say(f"  {event} {len(stamps)}회 · {', '.join(stamps[-5:])}")
-    say(" 경고·오류 이벤트 상위(slow_request 제외)")
+    say(" 경고·오류 이벤트 상위(slow_request·slow_write·write_wait 제외)")
     for key, value in levels.most_common(12):
         say(f"  {value}회 {key}")
 

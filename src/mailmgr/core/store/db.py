@@ -11,9 +11,13 @@
 
 from __future__ import annotations
 
+import contextvars
+import logging
 import os
 import sqlite3
+import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -28,6 +32,37 @@ from mailmgr.core.store.blobs import BlobStore
 DB_FILE = "mail.db"
 BLOB_DIR = "blobs"
 WRITE_WAIT_S = 5.0  # 쓰기 순서 대기 한도. 연결의 잠금 대기 시간(busy_timeout)과 같다.
+# 적재 쪽 쓰기 트랜잭션이 이보다 오래 잠금을 잡으면 기록한다. 그동안 요청 쪽 쓰기는 WRITE_WAIT_S까지 기다린다.
+SLOW_WRITE_S = 2.0
+# 요청 쪽 쓰기가 차례를 이보다 오래 기다리면 기록한다.
+SLOW_WAIT_S = 1.0
+
+_logger = logging.getLogger(__name__)
+_write_label: contextvars.ContextVar[str | None] = contextvars.ContextVar("write_label", default=None)
+
+
+@contextmanager
+def write_label(label: str) -> Iterator[None]:
+    """이 블록에서 여는 쓰기 트랜잭션의 이름(예: 작업 종류). 느린 쓰기 기록에만 쓴다."""
+    token = _write_label.set(label)
+    try:
+        yield
+    finally:
+        _write_label.reset(token)
+
+
+def _caller() -> str:
+    """이름이 없는 쓰기의 호출 위치(파일:함수). 메일 내용은 담지 않는다."""
+    frame = sys._getframe(1)
+    while frame is not None and Path(frame.f_code.co_filename).name in {"db.py", "contextlib.py"}:
+        frame = frame.f_back  # type: ignore[assignment]
+    if frame is None:
+        return "unknown"
+    return f"{Path(frame.f_code.co_filename).stem}:{frame.f_code.co_name}"
+
+
+def _label() -> str:
+    return _write_label.get() or _caller()
 
 
 def now_utc() -> str:
@@ -148,23 +183,53 @@ class Store:
                 gate.cond.wait_for(lambda: gate.waiting == 0, timeout=WRITE_WAIT_S)
                 gate.background += 1
         else:
+            started = time.monotonic()
             with gate.cond:
                 gate.waiting += 1
                 ready = gate.cond.wait_for(lambda: gate.background == 0, timeout=WRITE_WAIT_S)
+            waited = time.monotonic() - started
+            if waited >= SLOW_WAIT_S or not ready:
+                # 어느 요청 쪽 쓰기가 적재의 긴 트랜잭션 뒤에서 얼마나 기다렸는지 남긴다.
+                _logger.warning(
+                    "",
+                    extra={
+                        "safe_event": "write_wait",
+                        "category": _label(),
+                        "waited_seconds": round(waited, 2),
+                        "detail": "ok" if ready else "timeout",
+                    },
+                )
             if not ready:
                 self._leave()
                 raise sqlite3.OperationalError("database is locked")
+        held_from = None
+        outcome = "rollback"
         try:
             conn = self.writer
             conn.execute("BEGIN IMMEDIATE")
+            held_from = time.monotonic()
             try:
                 yield conn
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
+            outcome = "commit"
         finally:
             self._leave()
+            if held_from is not None and self.background:
+                held = time.monotonic() - held_from
+                if held >= SLOW_WRITE_S:
+                    # 이 시간 동안 같은 프로세스의 요청 쪽 쓰기(판단 응답 등)는 기다린다.
+                    _logger.warning(
+                        "",
+                        extra={
+                            "safe_event": "slow_write",
+                            "category": _label(),
+                            "seconds": round(held, 2),
+                            "detail": outcome,
+                        },
+                    )
         for callback in self._commit_callbacks:
             callback(conn)
 
