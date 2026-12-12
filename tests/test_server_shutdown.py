@@ -59,3 +59,37 @@ def test_serve_ctrl_c_exits_quietly(tmp_path: Path, monkeypatch) -> None:  # typ
 
     monkeypatch.setattr(uvicorn.Server, "run", interrupted)
     cli.main(["serve", "--data-dir", str(tmp_path)])  # 예외 없이 끝난다(종료 코드 0)
+
+
+def test_server_stops_even_if_asyncio_lost_count_of_a_closed_connection() -> None:
+    """브라우저가 끊은 연결을 asyncio가 열린 것으로 세고 있어도 끝난다(Windows, WinError 10054)."""
+    import socket
+    import threading
+    import time
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    from mailmgr.app import cli
+
+    closed = threading.Event()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+        closed.set()
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = cli._server(FastAPI(lifespan=lifespan), port)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    until = time.monotonic() + 15
+    while not server.started and time.monotonic() < until:
+        time.sleep(0.01)
+    server.servers[0]._attach()  # type: ignore[attr-defined]
+    server.should_exit = True
+    thread.join(timeout=12)
+    assert not thread.is_alive() and closed.is_set()  # 작업 스레드·DB를 닫는 정리도 거친다

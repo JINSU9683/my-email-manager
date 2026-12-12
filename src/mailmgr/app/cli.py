@@ -40,6 +40,8 @@ from mailmgr.core.llm import (
 from mailmgr.core.llm.config import CLI_KINDS, GEMINI_BASE_URL, list_endpoints, list_stages
 
 if TYPE_CHECKING:
+    from fastapi import FastAPI
+
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.config import ConfigStore
     from mailmgr.features.qa.evaluation import AnswerLanes
@@ -420,12 +422,23 @@ def main(argv: list[str] | None = None) -> None:
             )
         _apply_reset(settings)
         app = create_app(settings)
-        server = uvicorn.Server(uvicorn.Config(app, host=BIND_HOST, port=settings.port, log_level="info"))
+        server = _server(app, settings.port)
         app.state.server = server
         with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C: uvicorn.run처럼 조용히 끝낸다
             server.run()
         if getattr(app.state, "restart_requested", False):
             sys.exit(RESTART_EXIT)
+
+
+def _server(app: FastAPI, port: int) -> uvicorn.Server:
+    """종료할 때 남은 연결은 5초까지만 기다린다(`scripts/stop-server.ps1`의 15초보다 짧게).
+
+    Windows에서 브라우저가 연결을 거칠게 끊으면 asyncio가 정리 도중 WinError 10054를 내고 열린 연결 수를
+    줄이지 못한다(Python 3.12). 한도가 없으면 서버는 이미 없는 연결을 끝없이 기다린다.
+    """
+    return uvicorn.Server(
+        uvicorn.Config(app, host=BIND_HOST, port=port, log_level="info", timeout_graceful_shutdown=5)
+    )
 
 
 def _apply_reset(settings: Settings) -> None:

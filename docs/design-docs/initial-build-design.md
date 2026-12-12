@@ -97,6 +97,7 @@ last_updated: 2026-12-12
   - 찾기: 명령줄에 이 저장소의 `.venv\Scripts\mailmgr.exe`와 ` serve`가 함께 있는 프로세스. `uv run`이 띄우면 `uv.exe → mailmgr.exe → .venv python.exe → 기본 python.exe`가 모두 이 명령줄을 갖는다. 다른 저장소·`run`·`qa eval` 등은 끄지 않는다.
   - 끄기: 명령줄의 `--port`(없으면 `MAILMGR_PORT`, 그다음 8765)로 `POST /api/server/shutdown`을 보내고 15초 기다린다. 남아 있으면 가장 바깥 `mailmgr.exe`부터 `taskkill /T /F`로 묶음째 끈다. 강제 종료는 이미 강제 종료 이어하기 시험을 통과한 경로다.
   - `POST /api/server/shutdown`은 기존 Host·Origin 검사를 그대로 받고, 응답을 보낸 뒤 uvicorn의 정상 종료(작업 스레드 멈춤·연결 닫기)를 탄다. `mailmgr serve`가 띄운 서버는 서버 객체의 종료 표시(`should_exit`)로 끝낸다. SIGINT로 끝내면 종료 코드가 Ctrl+C가 되어 cmd가 "일괄 작업을 끝내시겠습니까"를 묻기 때문이다(2026-11-30 수동 확인). 같은 PC의 프로그램은 어차피 프로세스를 끌 수 있으므로 별도 토큰은 두지 않는다.
+  - 정상 종료는 남은 연결을 **5초까지만** 기다린다(`timeout_graceful_shutdown`, 2026-12-13). Windows에서 브라우저가 연결을 거칠게 끊으면 asyncio가 정리 도중 WinError 10054를 내고 열린 연결 수를 줄이지 못해(Python 3.12), 한도가 없으면 없는 연결을 끝없이 기다린다. `serve.cmd`로 다시 켤 때는 15초 뒤 강제 종료가 있지만 종료 코드 75로 스스로 다시 켜는 경우와 Ctrl+C에는 그런 장치가 없다. 한도가 지나도 작업 스레드 멈춤과 DB 닫기는 그대로 한다.
   - 다시 켜기 루프: 서버가 스스로 다시 켜져야 할 때(가져오기 초기화) 종료 코드 75로 끝난다. `serve.cmd`는 `MAILMGR_RESTARTABLE=1`을 넘기고, 종료 코드가 75면 `uv run mailmgr serve %*`를 다시 실행한다. 다른 종료 코드는 그대로 끝낸다([가져오기 초기화](import-reset-design.md)).
 - 단계가 실패로 끝나면(묶음 전체 실패, 예: Ollama 연결 실패) 빌드는 failed가 되고, 화면의 "다시 시도"가 그 단계부터 이어 한다.
 - GPU 임대는 한 작업 스레드 안에서 쓰므로 빌드 동안 하나의 임대 객체를 함께 쓴다.
