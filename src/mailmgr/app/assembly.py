@@ -305,7 +305,10 @@ def handlers(
             lease.acquire("ollama", st.model)
 
     def release_checked(conn: sqlite3.Connection, stage: str) -> None:
-        remember_ollama(conn, load_stage(store.config, stage).model, config=store.config)
+        st = load_stage(store.config, stage)
+        if st.endpoint == "ollama":
+            # 외부 연결의 단계는 Ollama에 물을 것이 없다. 꺼진 Ollama에 물으면 요청마다 2초를 기다린다.
+            remember_ollama(conn, st.model, config=store.config)
         release_model(conn, stage, store.config)
         lease.forget_model("ollama")
 

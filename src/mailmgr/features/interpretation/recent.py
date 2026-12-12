@@ -44,6 +44,7 @@ from mailmgr.features.interpretation.service import (
     MailsJob,
     MailState,
     Release,
+    _Writes,
     mail_files,
     mail_input,
 )
@@ -260,8 +261,14 @@ class RecentJob:
         self._prepared_seconds = 0.0
         self._pool: ThreadPoolExecutor | None = None
         self._stopped = threading.Event()
+        self._unload: list[str] = []  # 이번 묶음에서 다 쓴 모델의 단계. 커밋한 뒤 트랜잭션 밖에서 내린다
+        self._unload_writes = _Writes()
 
     def finish(self) -> None:
+        # 일시정지·실패로 끝나도 다 쓴 모델은 내린다. 여기서는 저장할 트랜잭션이 없어 모델 크기 기록은 버린다
+        # (다음에 그 모델을 쓸 때 다시 잰다).
+        self._release_models()
+        self._unload_writes.calls.clear()
         self._pending = self._closing = None
         self.outside.clear()
         # 일시정지·실패로 끝날 때 칸에서 도는 호출은 멈춤 신호를 받아 유예 시간 안에 버려진다.
@@ -284,7 +291,27 @@ class RecentJob:
     def _window_open(self) -> bool:
         return self._ignore_window or can_start(self.window, self.clock(), self._stop_at)
 
+    def _release_later(self, *stages: str) -> None:
+        """다 쓴 모델 내리기를 쓰기 잠금 밖으로 미룬다. 로컬 모델 서버가 꺼졌거나 바쁘면 수 초 걸린다."""
+        if self.files.loaded:
+            self._unload.append(self.files.loaded)
+            self.files.loaded = None
+        self._unload += stages
+
+    def _release_models(self) -> None:
+        stages, self._unload = self._unload, []
+        if self.files.release is not None:
+            for stage in stages:
+                self.files.release(self._unload_writes, stage)  # type: ignore[arg-type]
+
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        for sql, params in self._unload_writes.calls:
+            ctx.conn.execute(sql, params)
+        result = self._run_open_batch(ctx, cursor)
+        self._unload_writes.calls.clear()  # 밖의 계산이 필요해 되돌린 묶음은 다음 시도에서 다시 쓴다
+        return result
+
+    def _run_open_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         if self._closing is not None:
             return self._close_batch(ctx, cursor, self._closing)
         self._ignore_window = bool(ctx.params.get("ignore_window"))
@@ -313,6 +340,7 @@ class RecentJob:
         동시 해석은 지난 묶음이 모은 모델 호출을 빈 칸에 넣는다. 결과는 항목별 OutsideWork에 남아 다음
         묶음에서 그 항목이 쓴다. 다른 칸은 그동안 계속 돈다.
         """
+        self._release_models()
         if self._closing is not None:
             self._prepare_closing(ctx.conn, self._closing)
             return
@@ -424,7 +452,7 @@ class RecentJob:
         for key in [k for k, f in self._running.items() if f.done() and k not in visited]:
             self._running.pop(key).result()
             self._items.pop(key, None)
-        self.files._switch(conn, None)
+        self._release_later()
         if finished:
             # 끝난 스레드는 위치와 상관없이 뺀다. 커서는 앞에서부터 이어서 끝난 스레드까지만 옮긴다.
             for work in self._pending:
@@ -619,7 +647,7 @@ class RecentJob:
                             return result(partial=True)
                     if deferred:
                         break
-                self.files._switch(ctx.conn, None)
+                self._release_later()  # 실제 작업(batch_size=1)에서는 파일 묶음이 끝날 때 이미 내렸다
                 if not deferred:
                     for index, work in enumerate(selected):
                         if not work.check_card or work.key < 0:
@@ -705,14 +733,14 @@ class RecentJob:
             raise
         finally:
             if not preparing:
-                self.files._switch(ctx.conn, None)
-                if self.mails.release and self.mails.gateway:
+                self._release_later()
+                if self.mails.gateway:
                     if attempted_mail:
-                        self.mails.release(ctx.conn, MAIL_STAGE)
+                        self._release_later(MAIL_STAGE)
                     if attempted_detail:
-                        self.mails.release(ctx.conn, DETAIL_STAGE)
+                        self._release_later(DETAIL_STAGE)
                     if attempted_card:
-                        self.mails.release(ctx.conn, THREAD_STAGE)
+                        self._release_later(THREAD_STAGE)
         return result()
 
     def _load_pending(self, conn: sqlite3.Connection, cursor: Any | None) -> list[ThreadWork]:

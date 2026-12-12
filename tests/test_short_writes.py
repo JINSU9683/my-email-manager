@@ -378,3 +378,31 @@ def test_background_write_transactions_stay_short_on_many_mails(
     assert {kind for _, kind in held} >= {NORMALIZE, OKF_RENDER, RECENT, "build"}
     longest = sorted(held, reverse=True)[:5]
     assert longest[0][0] < limit, longest
+
+
+# --- 모델 내리기 ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_recent_unloads_models_outside_and_still_saves_the_measurement(
+    store: Store, monkeypatch: pytest.MonkeyPatch, lanes: int
+) -> None:
+    """꺼지거나 바쁜 로컬 모델 서버를 기다리는 동안 쓰기 잠금을 잡지 않는다."""
+    with store.batch() as conn:
+        add_mail(conn, 1)
+    released: list[str] = []
+
+    def release(conn: sqlite3.Connection, stage: str) -> None:
+        assert not store.writer.in_transaction
+        released.append(stage)
+        conn.execute("INSERT OR REPLACE INTO setting VALUES ('gpu.test',?)", (json.dumps(stage),))
+
+    job = recent_job(store)
+    job.files.release = job.mails.release = release
+    monkeypatch.setattr(job, "_lanes", lambda: lanes)
+    job.files.loaded = "image_text"  # 앞 묶음이 이미지를 읽어 모델을 올려 둔 상태
+    run(store, job)
+    assert released == ["image_text"]
+    assert job.files.loaded is None
+    saved = store.writer.execute("SELECT value FROM setting WHERE key='gpu.test'").fetchone()
+    assert json.loads(saved[0]) == "image_text"
