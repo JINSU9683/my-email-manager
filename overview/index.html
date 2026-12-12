@@ -12,7 +12,7 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>이메일 매니저 개요서</h1>
-        <p class="sub">출처: <a href="../docs/ARCHITECTURE.md"><code>docs/ARCHITECTURE.md</code></a> · Last Updated: 2026-12-06</p>
+        <p class="sub">출처: <a href="../docs/ARCHITECTURE.md"><code>docs/ARCHITECTURE.md</code></a> · Last Updated: 2026-12-13</p>
       </div>
     </div>
     <nav class="tabs" aria-label="섹션 이동">
@@ -649,7 +649,7 @@
         <thead><tr><th>기능 / 모듈</th><th>상태</th><th>설명</th></tr></thead>
         <tbody>
           <tr><td>문서(요구사항, ADR, 참고 자료, P0 실행 계획, PoC 결과, P0 설계 문서)</td><td><span class="badge badge-done">완료</span></td><td>설계 확정</td></tr>
-          <tr><td>서버 안정성과 검색 첫 결과</td><td><span class="badge badge-done">구현</span></td><td>요청 스레드·한 항목 커밋·사용 중 자동 중지·두 단계 검색·로컬 예열·Office 재시도·정규화 시간 요약. 회사 PC 실측 남음</td></tr>
+          <tr><td>서버 안정성과 검색 첫 결과</td><td><span class="badge badge-done">구현</span></td><td>요청 스레드·한 항목 커밋·사용 중 자동 중지·두 단계 검색·로컬 예열·Office 재시도·정규화 시간 요약, 모든 API의 DB·설정 접근을 이벤트 루프 밖으로 이동, 쓰기 잠금 단축, 멈춤 위치 기록과 진단 스크립트, 종료 대기 5초 한도. 회사 PC에서 마지막 수정의 효과 확인 남음</td></tr>
           <tr><td>상태 표시와 검색 화면</td><td><span class="badge badge-done">구현</span></td><td>5초 헬스 배지·설정 파일 오류 위치·지금 재개·설정 이동, 서명 정리를 포함해 물결을 합친 9단계 표(이번/누적 처리 수·종료 뒤 대기, 이력이 있으면 앞에 PST 가져오기·Outlook 전체 읽기 줄)와 최근 오류 20줄, 검색 중지·자동 취소·재요청 없는 정렬 5종</td></tr>
           <tr><td>프로젝트 골격(패키지 구조, 로컬 웹 서버, 화면 셸, 검사 도구)</td><td><span class="badge badge-done">완료</span></td><td>P0 2단계</td></tr>
           <tr><td>공용 핵심(메일 저장소, LLM 게이트웨이, 스케줄러·이벤트, 임베딩)</td><td><span class="badge badge-done">구현</span></td><td>P0 3단계 저장소·게이트웨이·이벤트, 7단계 임베딩·GPU 임대, 9단계 작업 스케줄러 정기 실행. LLM 단계 설정·연결별 RPM·Gemini API·설정 폴더 분리·모델 프로세스 분리. 회사 PC 하룻밤 실행 확인 남음</td></tr>
