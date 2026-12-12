@@ -304,11 +304,14 @@ def handlers(
         if st.endpoint == "ollama":
             lease.acquire("ollama", st.model)
 
-    def release_checked(conn: sqlite3.Connection, stage: str) -> None:
+    def remember_loaded(conn: sqlite3.Connection, stage: str) -> None:
         st = load_stage(store.config, stage)
+        # 외부 연결의 단계는 Ollama에 물을 것이 없다. 꺼진 Ollama에 물으면 요청마다 2초를 기다린다.
         if st.endpoint == "ollama":
-            # 외부 연결의 단계는 Ollama에 물을 것이 없다. 꺼진 Ollama에 물으면 요청마다 2초를 기다린다.
             remember_ollama(conn, st.model, config=store.config)
+
+    def release_checked(conn: sqlite3.Connection, stage: str) -> None:
+        remember_loaded(conn, stage)
         release_model(conn, stage, store.config)
         lease.forget_model("ollama")
 
@@ -323,9 +326,7 @@ def handlers(
             gateway_classifier(
                 llm,
                 acquire_ollama,
-                loaded=lambda conn: remember_ollama(
-                    conn, load_stage(store.config, LLM_STAGE).model, config=store.config
-                ),
+                loaded=lambda conn: remember_loaded(conn, LLM_STAGE),
             )
             if llm is not None
             else None,

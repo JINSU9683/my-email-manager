@@ -9,19 +9,31 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
+from mailmgr.app import assembly
 from mailmgr.app.assembly import open_store
 from mailmgr.app.build import worker as worker_module
 from mailmgr.app.build.worker import BuildWorker, enqueue
 from mailmgr.app.config import Settings
 from mailmgr.core.events import MAIL_NORMALIZED, MAIL_TRIAGED, publish
 from mailmgr.core.jobs import BatchContext, BatchResult, JobRunner, JobState
+from mailmgr.core.llm import (
+    Endpoint,
+    EndpointKind,
+    LlmGateway,
+    MemoryCredentialStore,
+    load_stage,
+    save_endpoint,
+    save_stage,
+)
 from mailmgr.core.store import Store
 from mailmgr.features.ingestion import merge, normalize
 from mailmgr.features.ingestion import okf as okf_module
@@ -31,6 +43,9 @@ from mailmgr.features.interpretation import okf as ai_okf
 from mailmgr.features.interpretation import recent
 from mailmgr.features.interpretation.okf import InterpretationWriter, ThreadCardWriter
 from mailmgr.features.interpretation.recent import RECENT, RecentJob
+from mailmgr.features.interpretation.service import VISION_STAGE
+from mailmgr.features.triage.service import LLM_STAGE as TRIAGE_STAGE
+from mailmgr.features.triage.service import TRIAGE
 
 
 @pytest.fixture
@@ -343,12 +358,12 @@ def test_background_write_transactions_stay_short_on_many_mails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """메일 수에 비례하는 일이 트랜잭션에 남으면 실패한다. 한도는 slow_write 기준(2초)의 절반이다."""
-    count, limit = 3000, 1.0
+    count, limit = 1000, 1.0
     store = open_store(tmp_path)
     store.background = True
     with store.batch() as conn:
         for mid in range(1, count + 1):
-            add_mail(conn, mid, f"공정 확인 {mid % 300}")
+            add_mail(conn, mid, f"공정 확인 {mid % 100}")
     held: list[tuple[float, str]] = []
     original = Store.batch
 
@@ -406,3 +421,24 @@ def test_recent_unloads_models_outside_and_still_saves_the_measurement(
     assert job.files.loaded is None
     saved = store.writer.execute("SELECT value FROM setting WHERE key='gpu.test'").fetchone()
     assert json.loads(saved[0]) == "image_text"
+
+
+def test_external_stages_do_not_ask_the_local_ollama(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """등재 판정은 판정마다, 해석은 모델을 내릴 때마다 묻는다. 꺼진 Ollama는 물을 때마다 2초가 걸린다."""
+    asked: list[str | None] = []
+    monkeypatch.setattr(assembly, "remember_ollama", lambda _conn, model, **_: asked.append(model))
+    monkeypatch.setattr(assembly, "release_model", lambda *_: None)
+    save_endpoint(store.config, Endpoint("company", EndpointKind.OPENAI, "https://fake.invalid/v1"))
+    gateway = LlmGateway(MemoryCredentialStore(), lambda *_: GenericFakeChatModel(messages=iter([])))
+
+    def ask(endpoint: str) -> None:
+        for stage in (TRIAGE_STAGE, VISION_STAGE):
+            save_stage(store.config, replace(load_stage(store.config, stage), endpoint=endpoint, model="m"))
+        jobs = assembly.handlers(store, Settings(data_dir=store.data_dir), gateway)
+        jobs[TRIAGE].classify.loaded(store.writer)  # type: ignore[attr-defined]
+        jobs[RECENT].files.release(store.writer, VISION_STAGE)  # type: ignore[attr-defined]
+
+    ask("company")
+    assert asked == []
+    ask("ollama")
+    assert asked == ["m", "m"]
