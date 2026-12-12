@@ -12,6 +12,7 @@ status: stable
 
 ## [Unreleased]
 
+- 고침: 빌드 실패 항목(`/api/builds/{id}/failures`)·실패 재시도(`/api/builds/{id}/retry`)와 판단함(`/api/decisions`, `/api/decisions/{id}/answer`) API가 이벤트 루프를 막던 문제. 실패 항목·재시도 API가 `build_status`(물결 빌드의 `pending_pipeline_count` 재집계)를 부르지 않고 `build` 표에서 상태만 직접 읽도록 바꾸고 조회를 요청 스레드(`asyncio.to_thread`, 요청별 읽기 전용 연결 `BEGIN` 스냅샷)로 옮겼다. 판단함 목록·응답도 요청 스레드의 별도 `Store` 연결로 옮겨 적재 쓰기 대기 동안 이벤트 루프가 멈추지 않게 하고, 판단함 목록의 `surface_requests`가 쓰기 대기 시간 초과로 실패하면 경고 로그(`decisions_surface_skipped`)만 남기고 건너뛴 뒤 500 없이 기존 목록을 돌려준다.
 - 고침: 가져오기 진행(`/api/builds/current`)과 가져올 곳(`/api/sources`) API가 이벤트 루프에서 동기 SQLite 조회를 실행하고 화면 폴링이 겹쳐 웹 화면 전체가 멈추던 문제. 두 API를 요청 스레드(`asyncio.to_thread`, 요청별 읽기 전용 연결 `BEGIN` 스냅샷)로 옮기고 `pending_pipeline_count`·`backlog`를 기본 30초 기억·동시 계산 1회 합치기(single-flight, 빌드 상태 변경 시 즉시 무효화)로 바꿨으며, 화면 폴링(`BuildProgress`·시작일 확인·연결 시험·상단 배지)이 앞 응답이 끝난 뒤 다음 요청을 예약하고 `document.hidden` 동안 멈추며 `/api/sources`는 빌드 상태가 바뀌었거나 최대 30초에 한 번만 다시 읽게 고쳤다.
 - 더함: 웹 화면 지연·먹통 진단 도구 `scripts/diag_web_hang.py`(`uv run python scripts/diag_web_hang.py [--watch 초]`). DB를 읽기 전용으로 열어 표 크기, 화면 폴링 API(`/api/builds/current`·`/api/sources`)를 이루는 함수의 실행 시간, 실제 서버 응답과 이벤트 루프 멈춤, 로그의 느린 요청·모델 프로세스 사건을 숫자로만 남긴다(메일 내용·주소 없음). 서버를 켠 채로 돌려도 되고 적재를 멈추게 하는 요청은 보내지 않는다.
 - 고침: 근거 확인(`qa_verify`) 호출이 실패해 질문이 멈출 때 이유를 구분한다(2026-12-10 사용자 결정). 연결 실패·요청 한도, 응답 실패·형식 오류, 시간 한도, 입력 한도 초과마다 화면 문구가 다르고(설정 → 연결 확인, 모델 바꾸기, 문맥 길이 늘리기 등), 서버 로그 `qa_turn_failed`의 `detail`과 원래 예외 종류(`causes`)에도 남는다. 실패 코드는 그대로 `verify_failed`다. 전에는 원인과 상관없이 "근거 확인에 실패했습니다" 하나였다.

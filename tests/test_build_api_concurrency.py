@@ -1,4 +1,4 @@
-"""가져오기 진행·가져올 곳 API의 이벤트 루프 비차단과 집계 캐시·단일 계산(single-flight) 시험."""
+"""가져오기 진행·가져올 곳·실패 항목 API의 이벤트 루프 비차단과 집계 캐시·단일 계산(single-flight) 시험."""
 
 from __future__ import annotations
 
@@ -140,6 +140,169 @@ def test_sources_does_not_block_event_loop(tmp_path: Path, monkeypatch: pytest.M
         finally:
             thread.join(timeout=10.0)
         assert result["response"].status_code == 200
+
+
+@pytest.mark.timing
+def test_failures_does_not_block_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """pending_pipeline_count가 1초 걸려도 물결 빌드의 /failures 동안 다른 async API는 0.3초 안에 답한다."""
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    bid, _ = _seed_running_wave_build(data_dir)
+
+    ready = threading.Event()
+    real_pending = build_api.pending_pipeline_count
+
+    def slow_pending(*args: Any, **kwargs: Any) -> int:
+        mail_ids = args[1] if len(args) >= 2 else kwargs.get("mail_ids")
+        if mail_ids is None:
+            ready.set()
+            time.sleep(1.0)
+        return real_pending(*args, **kwargs)
+
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
+    monkeypatch.setattr(BuildWorker, "start", lambda self: None)
+    monkeypatch.setattr(build_api, "pending_pipeline_count", slow_pending)
+
+    settings = Settings(data_dir=data_dir, config_dir=config_dir, web_dist=tmp_path / "no-web")
+    with TestClient(server.create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        result: dict[str, Any] = {}
+
+        def call_failures() -> None:
+            try:
+                result["response"] = client.get(f"/api/builds/{bid}/failures")
+            finally:
+                ready.set()
+
+        thread = threading.Thread(target=call_failures)
+        thread.start()
+        try:
+            assert ready.wait(timeout=5.0), "/failures 요청이 진행되지 않았습니다"
+            started = time.perf_counter()
+            probe = client.get("/api/settings/interpretation-parallel")
+            elapsed = time.perf_counter() - started
+            assert probe.status_code == 200
+            assert elapsed < 0.3, f"이벤트 루프가 {elapsed:.3f}초 막혔습니다"
+        finally:
+            thread.join(timeout=10.0)
+        assert result["response"].status_code == 200
+        assert result["response"].json() == {"items": []}
+
+
+@pytest.mark.timing
+def test_failures_read_runs_off_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """/failures의 스냅샷 조회 자체가 1초 걸려도 요청 스레드에서 돌아 다른 async API는 0.3초 안에 답한다."""
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    bid, _ = _seed_running_wave_build(data_dir)
+
+    entered = threading.Event()
+    real_snapshot = build_api._read_snapshot
+
+    def slow_snapshot(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        time.sleep(1.0)
+        return real_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
+    monkeypatch.setattr(BuildWorker, "start", lambda self: None)
+    monkeypatch.setattr(build_api, "_read_snapshot", slow_snapshot)
+
+    settings = Settings(data_dir=data_dir, config_dir=config_dir, web_dist=tmp_path / "no-web")
+    with TestClient(server.create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        result: dict[str, Any] = {}
+
+        def call_failures() -> None:
+            result["response"] = client.get(f"/api/builds/{bid}/failures")
+
+        thread = threading.Thread(target=call_failures)
+        thread.start()
+        try:
+            assert entered.wait(timeout=5.0), "_read_snapshot이 호출되지 않았습니다"
+            started = time.perf_counter()
+            probe = client.get("/api/settings/interpretation-parallel")
+            elapsed = time.perf_counter() - started
+            assert probe.status_code == 200
+            assert elapsed < 0.3, f"이벤트 루프가 {elapsed:.3f}초 막혔습니다"
+        finally:
+            thread.join(timeout=10.0)
+        assert result["response"].status_code == 200
+        assert result["response"].json() == {"items": []}
+
+
+def test_failures_and_retry_do_not_call_pending_pipeline_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """실패 항목 조회와 재시도는 build_status와 pending_pipeline_count를 부르지 않는다."""
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    bid, jid = _seed_running_wave_build(data_dir)
+    store = open_store(data_dir)
+    try:
+        with store.batch() as conn:
+            conn.execute(
+                "INSERT INTO job_failure(job_id,stage,item_ref,error,last_at)"
+                " VALUES (?,'normalize','mail:1','err','2026-11-09T09:05:00Z')",
+                (jid,),
+            )
+    finally:
+        store.close()
+
+    calls = {"pending": 0, "status": 0}
+    real_pending = build_api.pending_pipeline_count
+    real_status = build_api.build_status
+
+    def counted_pending(*args: Any, **kwargs: Any) -> int:
+        calls["pending"] += 1
+        return real_pending(*args, **kwargs)
+
+    def counted_status(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls["status"] += 1
+        return real_status(*args, **kwargs)
+
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
+    monkeypatch.setattr(BuildWorker, "start", lambda self: None)
+    monkeypatch.setattr(build_api, "pending_pipeline_count", counted_pending)
+    monkeypatch.setattr(build_api, "build_status", counted_status)
+
+    settings = Settings(data_dir=data_dir, config_dir=config_dir, web_dist=tmp_path / "no-web")
+    with TestClient(server.create_app(settings), base_url="http://127.0.0.1:8765") as client:
+        res = client.get(f"/api/builds/{bid}/failures")
+        assert res.status_code == 200
+        items = res.json()["items"]
+        assert len(items) == 1
+        assert items[0]["item_ref"] == "mail:1"
+        assert items[0]["label"] == "시험 메일"
+        assert items[0]["kind"] == "ingestion.normalize"
+        assert items[0]["error"] == "항목을 처리하지 못했습니다. 다시 시도하세요."
+
+        assert client.get("/api/builds/9999/failures").status_code == 404
+        assert client.post(f"/api/builds/{bid}/retry", json={}).status_code == 409
+        assert client.post("/api/builds/9999/retry", json={}).status_code == 404
+
+        store = open_store(data_dir)
+        try:
+            with store.batch() as conn:
+                conn.execute("UPDATE build SET state='done' WHERE id=?", (bid,))
+        finally:
+            store.close()
+
+        retried = client.post(f"/api/builds/{bid}/retry", json={})
+        assert retried.status_code == 200
+        assert retried.json()["id"] != bid
+
+        store = open_store(data_dir)
+        try:
+            with store.batch() as conn:
+                conn.execute("UPDATE build SET state='cancelled' WHERE id=?", (bid,))
+        finally:
+            store.close()
+
+        cancelled = client.get(f"/api/builds/{bid}/failures")
+        assert cancelled.status_code == 200
+        assert cancelled.json() == {"items": []}
+        assert client.post(f"/api/builds/{bid}/retry", json={}).status_code == 409
+
+    assert calls == {"pending": 0, "status": 0}
 
 
 def test_aggregates_cached_within_ttl_and_invalidated_on_build_state_change(

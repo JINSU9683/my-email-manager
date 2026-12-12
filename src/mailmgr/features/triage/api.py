@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -35,6 +39,7 @@ from mailmgr.features.triage.user_rules import (
 
 SAMPLE_MAILS = 5
 LAST_NOTICE_KEY = "last_notified_at"  # app.assembly.LAST_NOTICE와 같은 키
+logger = logging.getLogger(__name__)
 
 
 def _days_ago(days: int) -> str:
@@ -146,62 +151,89 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
 
     @r.get("/decisions")
     async def decisions() -> dict[str, Any]:
-        store = get_store()
-        with store.batch() as conn:
-            surface_requests(conn, datetime.now(UTC))
-        conn = store.writer
-        # 가져오기 시작일보다 이른·날짜 없는 메일은 판단함에서도 숨긴다(검색 설계 "② 필터").
-        cutoff = load_cutoff(store.config)
-        items = []
-        for q in conn.execute(
-            "SELECT * FROM decision_request WHERE status = 'open' AND shown_at IS NOT NULL"
-            " ORDER BY shown_at, id"
-        ).fetchall():
-            mails = conn.execute(
-                "SELECT m.id, m.subject, m.sent_at, rm.reason, t.rule_id, t.reason AS triage_reason"
-                " FROM decision_request_mail rm"
-                " JOIN mail m ON m.id = rm.mail_id"
-                " LEFT JOIN triage_result t ON t.id=(SELECT MAX(id) FROM triage_result WHERE mail_id=m.id)"
-                " WHERE rm.request_id = ? AND (? IS NULL OR COALESCE(m.received_at, m.sent_at) >= ?)"
-                " ORDER BY m.sent_at DESC",
-                (q["id"], cutoff, cutoff),
-            ).fetchall()
-            if not mails:
-                continue
-            items.append(
-                {
-                    "id": q["id"],
-                    "title": q["title"],
-                    "sender": q["group_key"],
-                    "default_state": q["default_state"],
-                    "expires_at": q["expires_at"],
-                    "mail_count": len(mails),
-                    "mails": [
-                        dict(m, rule_name=rule_name(get_store().config, m["rule_id"], m["triage_reason"]))
-                        for m in mails[:SAMPLE_MAILS]
-                    ],
-                    "suggested": suggested_choice(conn, q["group_key"]),
-                }
-            )
-        recent_excluded = len(auto_excluded_since(conn, _days_ago(7)))
-        waiting = conn.execute(
-            "SELECT COUNT(*) FROM decision_request WHERE status = 'open' AND shown_at IS NULL"
-        ).fetchone()[0]
-        return {"items": items, "waiting": waiting, "recent_excluded": recent_excluded}
+        base = get_store()
+        data_dir, config = base.data_dir, base.config
+
+        def load() -> dict[str, Any]:
+            with closing(Store(data_dir, config=config)) as own:
+                try:
+                    with own.batch() as conn:
+                        surface_requests(conn, datetime.now(UTC))
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) and "busy" not in str(exc):
+                        raise
+                    logger.warning("", extra={"safe_event": "decisions_surface_skipped"})
+                with closing(own.reader()) as conn:
+                    conn.execute("BEGIN")
+                    try:
+                        # 가져오기 시작일보다 이른·날짜 없는 메일은 판단함에서도 숨긴다(검색 설계 "② 필터").
+                        cutoff = load_cutoff(config)
+                        items = []
+                        for q in conn.execute(
+                            "SELECT * FROM decision_request WHERE status = 'open' AND shown_at IS NOT NULL"
+                            " ORDER BY shown_at, id"
+                        ).fetchall():
+                            mails = conn.execute(
+                                "SELECT m.id, m.subject, m.sent_at, rm.reason, t.rule_id,"
+                                " t.reason AS triage_reason"
+                                " FROM decision_request_mail rm"
+                                " JOIN mail m ON m.id = rm.mail_id"
+                                " LEFT JOIN triage_result t"
+                                " ON t.id=(SELECT MAX(id) FROM triage_result WHERE mail_id=m.id)"
+                                " WHERE rm.request_id = ?"
+                                " AND (? IS NULL OR COALESCE(m.received_at, m.sent_at) >= ?)"
+                                " ORDER BY m.sent_at DESC",
+                                (q["id"], cutoff, cutoff),
+                            ).fetchall()
+                            if not mails:
+                                continue
+                            items.append(
+                                {
+                                    "id": q["id"],
+                                    "title": q["title"],
+                                    "sender": q["group_key"],
+                                    "default_state": q["default_state"],
+                                    "expires_at": q["expires_at"],
+                                    "mail_count": len(mails),
+                                    "mails": [
+                                        dict(
+                                            m,
+                                            rule_name=rule_name(config, m["rule_id"], m["triage_reason"]),
+                                        )
+                                        for m in mails[:SAMPLE_MAILS]
+                                    ],
+                                    "suggested": suggested_choice(conn, q["group_key"]),
+                                }
+                            )
+                        recent_excluded = len(auto_excluded_since(conn, _days_ago(7)))
+                        waiting = conn.execute(
+                            "SELECT COUNT(*) FROM decision_request WHERE status = 'open' AND shown_at IS NULL"
+                        ).fetchone()[0]
+                        return {"items": items, "waiting": waiting, "recent_excluded": recent_excluded}
+                    finally:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+
+        return await asyncio.to_thread(load)
 
     @r.post("/decisions/{request_id}/answer")
     async def answer(request_id: int, body: AnswerIn) -> dict[str, str]:
-        store = get_store()
-        try:
-            with store.batch() as conn:
+        base = get_store()
+        data_dir, config = base.data_dir, base.config
+
+        def save() -> None:
+            with closing(Store(data_dir, config=config)) as own, own.batch() as conn:
                 answer_request(
                     conn,
                     request_id,
                     body.choice,
                     note=body.note,
                     make_rule=body.make_rule,
-                    config=store.config,
+                    config=config,
                 )
+
+        try:
+            await asyncio.to_thread(save)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"status": "ok"}

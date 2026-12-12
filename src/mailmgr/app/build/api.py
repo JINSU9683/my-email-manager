@@ -1375,77 +1375,97 @@ def make_router(
 
     @r.get("/builds/{bid}/failures")
     async def failures(bid: int) -> dict[str, Any]:
-        store = get_store()
-        build = build_status(store, bid)
-        if build["state"] == "cancelled":
-            return {"items": []}
-        items = []
-        for row in store.writer.execute(
-            "SELECT f.id,f.item_ref,f.stage,f.attempts,s.id AS step_id,s.kind FROM build_step s"
-            " JOIN job_failure f ON f.job_id=s.job_id WHERE s.build_id=? AND f.resolved=0"
-            " AND COALESCE((SELECT json_extract(params,'$.cancelled') FROM job WHERE id=s.job_id),0)=0"
-            " ORDER BY s.seq,f.id",
-            (bid,),
-        ):
-            item = dict(row)
-            ref = row["item_ref"]
-            title = None
-            if ref.startswith("mail:") and ref[5:].isdigit():
-                got = store.writer.execute("SELECT subject FROM mail WHERE id=?", (int(ref[5:]),)).fetchone()
-                title = got[0] if got else None
-            elif ref.startswith("thread:") and ref[7:].isdigit():
-                got = store.writer.execute("SELECT title FROM thread WHERE id=?", (int(ref[7:]),)).fetchone()
-                title = got[0] if got else "제목 없는 스레드"
-            elif ref.startswith("pst:"):
-                parts = ref.split(":")
-                src = store.writer.execute(
-                    "SELECT display_name FROM source WHERE id=?", (parts[1],)
-                ).fetchone()
-                folder = store.writer.execute(
-                    "SELECT path FROM folder WHERE source_id=? AND folder_key=?", (parts[1], parts[2])
-                ).fetchone()
-                title = (
-                    f"{src[0] if src else 'PST'} · {folder[0] if folder else parts[2]}"
-                    f" · 메일 {int(parts[3]) + 1}"
+        base = get_store()
+        data_dir, config = base.data_dir, base.config
+
+        def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
+            conn = read_store.writer
+            build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+            if build is None:
+                raise HTTPException(404, "빌드를 찾을 수 없습니다")
+            if build["state"] == "cancelled":
+                return {"items": []}
+            items = []
+            for row in conn.execute(
+                "SELECT f.id,f.item_ref,f.stage,f.attempts,s.id AS step_id,s.kind FROM build_step s"
+                " JOIN job_failure f ON f.job_id=s.job_id WHERE s.build_id=? AND f.resolved=0"
+                " AND COALESCE((SELECT json_extract(params,'$.cancelled') FROM job WHERE id=s.job_id),0)=0"
+                " ORDER BY s.seq,f.id",
+                (bid,),
+            ):
+                item = dict(row)
+                ref = row["item_ref"]
+                title = None
+                if ref.startswith("mail:") and ref[5:].isdigit():
+                    got = conn.execute("SELECT subject FROM mail WHERE id=?", (int(ref[5:]),)).fetchone()
+                    title = got[0] if got else None
+                elif ref.startswith("thread:") and ref[7:].isdigit():
+                    got = conn.execute("SELECT title FROM thread WHERE id=?", (int(ref[7:]),)).fetchone()
+                    title = got[0] if got else "제목 없는 스레드"
+                elif ref.startswith("pst:"):
+                    parts = ref.split(":")
+                    src = conn.execute("SELECT display_name FROM source WHERE id=?", (parts[1],)).fetchone()
+                    folder = conn.execute(
+                        "SELECT path FROM folder WHERE source_id=? AND folder_key=?", (parts[1], parts[2])
+                    ).fetchone()
+                    title = (
+                        f"{src[0] if src else 'PST'} · {folder[0] if folder else parts[2]}"
+                        f" · 메일 {int(parts[3]) + 1}"
+                    )
+                else:
+                    h = ref.rsplit(":", 1)[-1]
+                    got = conn.execute(
+                        "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY id LIMIT 1", (h,)
+                    ).fetchone()
+                    title = got[0] if got else "본문 이미지"
+                item.update(
+                    label=title or "제목 없는 메일",
+                    error="항목을 처리하지 못했습니다. 다시 시도하세요.",
                 )
-            else:
-                h = ref.rsplit(":", 1)[-1]
-                got = store.writer.execute(
-                    "SELECT filename FROM attachment WHERE blob_hash=? ORDER BY id LIMIT 1", (h,)
-                ).fetchone()
-                title = got[0] if got else "본문 이미지"
-            item.update(label=title or "제목 없는 메일", error="항목을 처리하지 못했습니다. 다시 시도하세요.")
-            items.append(item)
-        return {"items": items}
+                items.append(item)
+            return {"items": items}
+
+        return await asyncio.to_thread(_read_snapshot, data_dir, config, load)
 
     @r.post("/builds/{bid}/retry")
     async def retry_build(bid: int, body: RetryIn) -> dict[str, Any]:
-        store = get_store()
-        build = build_status(store, bid)
-        if build["state"] not in {"done", "failed"}:
-            raise HTTPException(409, "빌드가 끝난 뒤 다시 시도하세요")
-        steps: list[tuple[str, dict[str, Any]]] = []
-        for step in store.writer.execute("SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)):
-            if body.step_id is not None and step["id"] != body.step_id:
-                continue
-            if store.writer.execute(
-                "SELECT 1 FROM job_failure f JOIN job j ON j.id=f.job_id"
-                " WHERE f.job_id=? AND f.resolved=0 AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0",
-                (step["job_id"],),
-            ).fetchone():
-                params = json.loads(step["params"])
-                # 재시도는 원래 작업의 실패 항목만 다시 한다. 원래 단계의 물결 인자를 가져오면 재시도 빌드가
-                # 새 물결을 고르려다 시작하지 못한다(물결 크기는 초기 구축·동기화 빌드에만 있다).
-                for key in ("wave", "wave_limit", "mail_ids"):
-                    params.pop(key, None)
-                params.update(retry_failed=True, retry_job_id=step["job_id"])
-                if step["kind"] == RECENT:
-                    # 합친 단계의 실패 재시도는 파일 → 카드 → 메일 순서이며 시간대를 무시한다.
-                    steps.extend((kind, params) for kind in (FILES, CARDS, MAILS))
-                else:
-                    steps.append((step["kind"], params))
+        base = get_store()
+        data_dir, config = base.data_dir, base.config
+
+        def load(read_store: _ReadOnlyStore) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
+            conn = read_store.writer
+            build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+            if build is None:
+                raise HTTPException(404, "빌드를 찾을 수 없습니다")
+            state = str(build["state"])
+            if state not in {"done", "failed"}:
+                raise HTTPException(409, "빌드가 끝난 뒤 다시 시도하세요")
+            steps: list[tuple[str, dict[str, Any]]] = []
+            for step in conn.execute("SELECT * FROM build_step WHERE build_id=? ORDER BY seq", (bid,)):
+                if body.step_id is not None and step["id"] != body.step_id:
+                    continue
+                if conn.execute(
+                    "SELECT 1 FROM job_failure f JOIN job j ON j.id=f.job_id"
+                    " WHERE f.job_id=? AND f.resolved=0"
+                    " AND COALESCE(json_extract(j.params,'$.cancelled'),0)=0",
+                    (step["job_id"],),
+                ).fetchone():
+                    params = json.loads(step["params"])
+                    # 재시도는 원래 작업의 실패 항목만 다시 한다. 원래 단계의 물결 인자를 가져오면
+                    # 재시도 빌드가 새 물결을 고르려다 시작하지 못한다(물결 크기는 초기 구축·동기화에만 있음).
+                    for key in ("wave", "wave_limit", "mail_ids"):
+                        params.pop(key, None)
+                    params.update(retry_failed=True, retry_job_id=step["job_id"])
+                    if step["kind"] == RECENT:
+                        # 합친 단계의 실패 재시도는 파일 → 카드 → 메일 순서이며 시간대를 무시한다.
+                        steps.extend((kind, params) for kind in (FILES, CARDS, MAILS))
+                    else:
+                        steps.append((step["kind"], params))
+            return state, steps
+
+        state, steps = await asyncio.to_thread(_read_snapshot, data_dir, config, load)
         if not steps:
-            if build["state"] == "failed":
+            if state == "failed":
                 worker = get_worker()
                 await write(lambda own: worker.request_resume(own, bid))
                 return {"id": bid}
