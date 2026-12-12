@@ -3,11 +3,16 @@
 
 DB는 읽기 전용(mode=ro)으로만 열고 마이그레이션·쓰기를 하지 않는다. 서버에는 부작용 없는 GET만 보낸다
 (메일함·검색처럼 적재를 자동 일시중지시키는 요청과 쓰기를 하는 판단함 요청은 보내지 않는다).
+--scenario만 화면과 똑같이 판단함 열기(대기 중 판단 요청을 보이게 표시하는 쓰기)와 메일함 요청(--browse 동안,
+가져오기가 10분 쉼)을 보낸다. 판단 응답·다시 시도·취소·설정 저장·질문은 어느 경우에도 보내지 않는다.
 출력에는 숫자·시각·API 경로·이벤트 이름만 담고 메일 제목·본문·주소·이름·예외 문구는 담지 않는다.
 
   uv run python scripts/diag_web_hang.py
   uv run python scripts/diag_web_hang.py --watch 300      (5분 동안 서버 응답 멈춤을 지켜본다)
   uv run python scripts/diag_web_hang.py --data-dir D:\\MailData --no-http
+  uv run python scripts/diag_web_hang.py --scenario --watch 300 --wait-build
+      (가져오기가 시작되기를 기다렸다가 5분 동안 화면 요청을 흉내 내며 멈춤과 그때 겹친 요청을 기록한다.
+       마지막 60초는 메일함도 흉내 내므로 가져오기가 10분 쉰다. --browse 0이면 메일함은 뺀다)
 
 결과는 화면에 찍고 같은 내용을 데이터 폴더의 logs\\diag_web_hang_<시각>.txt로 저장한다.
 """
@@ -23,11 +28,14 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -385,7 +393,7 @@ def fetch(base: str, path: str, timeout: float) -> float | str:
     return (time.perf_counter() - started) * 1000
 
 
-def live(port: int, watch: int) -> None:
+def live(port: int, watch: int, scenario: ScenarioOptions | None = None) -> None:
     say(f"[4] 실제 서버 응답(127.0.0.1:{port})")
     base = f"http://127.0.0.1:{port}"
     first = fetch(base, "/api/health", 10)
@@ -406,6 +414,9 @@ def live(port: int, watch: int) -> None:
         failed = f" · 실패 {dict(failures)}" if failures else ""
         say(f"  {path} 5회: {ms(values)}{failed}")
     if watch <= 0:
+        return
+    if scenario is not None:
+        run_scenario(base, watch, scenario)
         return
     say(f" 루프 응답성 관찰 {watch}초: {LOOP_PROBE}를 0.25초마다 부른다(DB를 읽지 않는 요청)")
     say("  이 동안 평소처럼 화면을 쓰면(메일함·질문·가져오기 탭) 멈춤이 기록된다.")
@@ -431,6 +442,219 @@ def live(port: int, watch: int) -> None:
         say(f"    {line}")
     if len(stalls) > 15:
         say(f"    … 외 {len(stalls) - 15}회")
+
+
+# ---------------------------------------------------------------- 4-2. 화면 흉내 시나리오
+
+
+@dataclass(frozen=True)
+class ScenarioOptions:
+    browse: int  # 마지막 몇 초 동안 메일함도 흉내 낼지(0이면 안 함)
+    wait_build: int  # 가져오기가 시작될 때까지 기다릴 최대 초(0이면 바로 시작)
+
+
+def fetch_json(base: str, path: str, timeout: float) -> tuple[float | str, Any]:
+    """시간(ms) 또는 실패 문구와 JSON 본문. 본문은 다음 요청을 고르는 데만 쓰고 출력하지 않는다."""
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(base + path, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        return f"HTTP {exc.code}", None
+    except TimeoutError:
+        return "시간 초과", None
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return ("시간 초과" if isinstance(reason, TimeoutError) else "연결 실패"), None
+    elapsed = (time.perf_counter() - started) * 1000
+    try:
+        return elapsed, json.loads(body)
+    except ValueError:
+        return elapsed, None
+
+
+def route_of(path: str) -> str:
+    """기록용 경로 틀: 숫자·질의 문자열을 지운다(메일·스레드 번호도 남기지 않는다)."""
+    route = path.split("?", 1)[0]
+    return "/".join("{n}" if part.isdigit() else part for part in route.split("/"))
+
+
+class Scenario:
+    """화면이 보내는 요청을 같은 주기로 흉내 내며, 요청별 시간과 그때 진행 중이던 요청을 기록한다."""
+
+    def __init__(self, base: str, until: float, browse_from: float | None) -> None:
+        self.base, self.until, self.browse_from = base, until, browse_from
+        self.lock = threading.Lock()
+        self.inflight: dict[int, tuple[str, float]] = {}
+        self.times: defaultdict[str, list[float]] = defaultdict(list)
+        self.errors: defaultdict[str, Counter[str]] = defaultdict(Counter)
+        self.done: list[tuple[str, float, float]] = []  # (경로 틀, 시작, 끝) — 멈춤과 겹친 요청을 찾는다
+        self.next_id = 0
+
+    def get(self, path: str, timeout: float = 60) -> Any:
+        route = route_of(path)
+        with self.lock:
+            self.next_id += 1
+            key = self.next_id
+            self.inflight[key] = (route, time.monotonic())
+        try:
+            result, body = fetch_json(self.base, path, timeout)
+        finally:
+            with self.lock:
+                route, started = self.inflight.pop(key)
+                self.done.append((route, started, time.monotonic()))
+        with self.lock:
+            if isinstance(result, str):
+                self.errors[route][result] += 1
+            else:
+                self.times[route].append(result)
+        return body
+
+    def overlapping(self, start: float, end: float) -> list[str]:
+        """[start, end]와 겹친 시나리오 요청(진행 중 포함). 오래 걸린 순, 경로마다 한 번."""
+        now = time.monotonic()
+        with self.lock:
+            spans = [*self.done, *((route, began, now) for route, began in self.inflight.values())]
+        longest: dict[str, float] = {}
+        for route, began, finished in spans:
+            if began < end and finished > start:
+                longest[route] = max(longest.get(route, 0.0), finished - began)
+        ranked = sorted(longest.items(), key=lambda kv: -kv[1])
+        return [f"{route}({seconds:.1f}초)" for route, seconds in ranked]
+
+    def alive(self) -> bool:
+        return time.monotonic() < self.until
+
+    def pause(self, seconds: float) -> None:
+        time.sleep(max(0.0, min(seconds, self.until - time.monotonic())))
+
+    def health(self) -> None:
+        # 상단 상태 표시: 5초마다.
+        while self.alive():
+            self.get("/api/health", 10)
+            self.pause(5)
+
+    def build_tab(self) -> None:
+        # 가져오기 탭(web/src/build.tsx): 앞 응답이 끝난 뒤 실행 중 1초·평소 5초. /sources는 처음·빌드
+        # 상태 묶음이 바뀔 때·30초마다. 실패가 있는 빌드는 카드가 뜰 때와 실패 수가 바뀔 때
+        # 실패 목록을 읽는다.
+        self.get("/api/sources")
+        states, sources_at = None, time.monotonic()
+        failures_seen: dict[int, int] = {}
+        while self.alive():
+            body = self.get("/api/builds/current")
+            items = body.get("items", []) if isinstance(body, dict) else []
+            running = any(item.get("state") in {"queued", "running"} for item in items)
+            key = ",".join(f"{item.get('id')}:{item.get('state')}" for item in items)
+            if states is not None and (key != states or time.monotonic() - sources_at >= 30):
+                self.get("/api/sources")
+                sources_at = time.monotonic()
+            states = key
+            for item in items:
+                count = sum(int(step.get("failures") or 0) for step in item.get("steps", []))
+                bid = int(item.get("id", 0))
+                if count > 0 and failures_seen.get(bid) != count:
+                    failures_seen[bid] = count
+                    self.get(f"/api/builds/{bid}/failures")
+            self.pause(1 if running else 5)
+
+    def decisions(self) -> None:
+        # 판단함 열기(목록만, 응답 버튼은 누르지 않는다): 30초마다.
+        while self.alive():
+            self.get("/api/decisions")
+            self.pause(30)
+
+    def browse(self) -> None:
+        # 메일함: 스레드 보기 첫 쪽·다음 쪽, 스레드 펼치기, 메일 하나 열기, 메일 보기 첫 쪽. 5초 간격.
+        if self.browse_from is None:
+            return
+        self.pause(self.browse_from - time.monotonic())
+        while self.alive():
+            page = self.get("/api/mailbox?view=thread")
+            items = page.get("items", []) if isinstance(page, dict) else []
+            cursor = page.get("next_cursor") if isinstance(page, dict) else None
+            if cursor:
+                self.get("/api/mailbox?view=thread&cursor=" + urllib.parse.quote(str(cursor)))
+            thread = next((i.get("thread_id") for i in items if i.get("thread_id")), None)
+            if thread is not None and self.alive():
+                self.get(f"/api/mailbox/threads/{int(thread)}")
+            mail = next((i.get("mail_id") for i in items if i.get("mail_id")), None)
+            if mail is not None and self.alive():
+                self.get(f"/api/mails/{int(mail)}")
+            if self.alive():
+                self.get("/api/mailbox?view=mail")
+            self.pause(5)
+
+
+def wait_for_build(base: str, limit: int) -> bool:
+    shown = f"{limit // 60}분" if limit >= 120 else f"{limit}초"
+    say(f" 가져오기가 시작되기를 최대 {shown} 기다린다(10초마다 /api/health 확인)")
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        _, body = fetch_json(base, "/api/health", 30)
+        build = body.get("build") if isinstance(body, dict) else None
+        if isinstance(build, dict) and build.get("state") == "running":
+            say(f"  {datetime.now():%H:%M:%S} 가져오기 실행 중 확인 → 시나리오 시작")
+            return True
+        time.sleep(10)
+    say("  기다리는 동안 가져오기가 시작되지 않아 그대로 시작한다(쓰기 잠금 겹침은 재지 못할 수 있다)")
+    return False
+
+
+def run_scenario(base: str, watch: int, options: ScenarioOptions) -> None:
+    if options.wait_build > 0:
+        wait_for_build(base, options.wait_build)
+    start = time.monotonic()
+    until = start + watch
+    browse = min(options.browse, watch)
+    browse_from = until - browse if browse > 0 else None
+    say(f" 화면 흉내 시나리오 {watch}초 · {datetime.now():%H:%M:%S} 시작")
+    say("  상단 상태 5초 · 가져오기 탭(실행 중 1초/평소 5초, 가져올 곳·실패 목록) · 판단함 30초")
+    if browse_from is not None:
+        say(f"  마지막 {browse}초는 메일함도 흉내 낸다(가져오기가 사용 중 자동 멈춤으로 10분 쉰다)")
+    say("  판단 응답·다시 시도·취소·설정 저장·질문은 보내지 않는다")
+    scenario = Scenario(base, until, browse_from)
+    workers = [
+        threading.Thread(target=target, daemon=True)
+        for target in (scenario.health, scenario.build_tab, scenario.decisions, scenario.browse)
+    ]
+    for worker in workers:
+        worker.start()
+    values: list[float] = []
+    stalls: list[str] = []
+    failures: Counter[str] = Counter()
+    browse_noted = False
+    while time.monotonic() < until:
+        started = time.monotonic()
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if browse_from is not None and not browse_noted and started >= browse_from:
+            browse_noted = True
+            stalls.append(f"{stamp} ── 여기부터 메일함 흉내 ──")
+        result = fetch(base, LOOP_PROBE, 30)
+        if isinstance(result, str) or result >= STALL_MS:
+            shown = result if isinstance(result, str) else f"{result / 1000:.1f}초"
+            if isinstance(result, str):
+                failures[result] += 1
+            busy = scenario.overlapping(started, time.monotonic())
+            stalls.append(f"{stamp} {shown} · 겹친 화면 요청: {', '.join(busy) or '없음'}")
+        if not isinstance(result, str):
+            values.append(result)
+        time.sleep(max(0.0, 0.25 - (time.monotonic() - started)))
+    for worker in workers:
+        worker.join(timeout=60)
+    say(f"  루프 관찰 {len(values) + sum(failures.values())}회: {ms(values)}")
+    count = sum(1 for line in stalls if "──" not in line)
+    say(f"  {STALL_MS}ms 넘은 멈춤 {count}회" + (f" · 실패 {dict(failures)}" if failures else ""))
+    for line in stalls[:25]:
+        say(f"    {line}")
+    if len(stalls) > 25:
+        say(f"    … 외 {len(stalls) - 25}줄")
+    say("  시나리오 요청별 응답 시간")
+    for route in sorted(set(scenario.times) | set(scenario.errors)):
+        errors = scenario.errors.get(route)
+        failed = f" · 실패 {dict(errors)}" if errors else ""
+        total = len(scenario.times.get(route, [])) + (sum(errors.values()) if errors else 0)
+        say(f"   {total}회 {route}: {ms(scenario.times.get(route, []))}{failed}")
 
 
 # ---------------------------------------------------------------- 5. 로그 요약
@@ -549,6 +773,22 @@ def main() -> None:
     parser.add_argument("--watch", type=int, default=30, help="서버 응답 멈춤을 지켜볼 초(0이면 안 본다)")
     parser.add_argument("--no-http", action="store_true", help="서버에 요청을 보내지 않는다")
     parser.add_argument("--out", type=Path, help="결과 파일(기본: 데이터 폴더의 logs)")
+    parser.add_argument(
+        "--scenario",
+        action="store_true",
+        help="--watch 동안 화면(상단 상태·가져오기 탭·판단함·메일함)이 보내는 요청을 흉내 낸다",
+    )
+    parser.add_argument(
+        "--browse", type=int, default=60, help="시나리오 마지막 몇 초 동안 메일함도 흉내 낼지(0이면 안 함)"
+    )
+    parser.add_argument(
+        "--wait-build",
+        type=int,
+        nargs="?",
+        const=3600,
+        default=0,
+        help="시나리오 전에 가져오기가 시작되기를 기다릴 최대 초(값 없이 주면 3600)",
+    )
     args = parser.parse_args()
 
     data_dir: Path = args.data_dir
@@ -580,7 +820,8 @@ def main() -> None:
     if args.no_http:
         say("[4] 실제 서버 응답: --no-http로 건너뜀")
     else:
-        live(args.port, args.watch)
+        options = ScenarioOptions(args.browse, args.wait_build) if args.scenario else None
+        live(args.port, args.watch, options)
     say()
     logs(data_dir)
 
