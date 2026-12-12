@@ -61,6 +61,9 @@ build-backend = "uv_build"
 [tool.uv]
 # 의존성은 uv.lock의 해시로 고정한다(PyPI 공급망 사고 대비, SECURITY.md).
 required-version = ">=0.9"
+# python.org 설치본만 쓴다. 같은 3.12.10이라도 uv가 받는 판은 SQLite가 달라(3.47.1, 설치본 3.49.1)
+# 회사 PC와 실행 계획이 달라지고, 회사 PC에서 uv가 인터넷으로 Python을 받으려 하는 일도 막는다.
+python-preference = "only-system"
 
 [tool.ruff]
 line-length = 110

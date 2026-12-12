@@ -12,7 +12,7 @@ last_updated: 2026-11-21
 
 | 영역 | 채택 | 이유 | 교체 |
 |---|---|---|---|
-| 언어·환경 | Python 3.12 + uv, 의존성 해시 고정 lock, 세부 버전 `.python-version`(3.12.10) | 주요 라이브러리가 3.12 이상을 요구한다. PyPI 공급망 사고에 대비해 해시로 고정한다. SQLite는 Python에 함께 들어 있어 Python 세부 버전마다 SQLite 버전과 실행 계획이 달라지므로(3.12.0의 SQLite 3.42.0에서는 빠른 조회가 3.12.10의 3.47.1에서 수십 배 느렸다), 개발 PC를 회사 PC의 세부 버전에 맞춘다. | 어려움 |
+| 언어·환경 | Python 3.12 + uv, 의존성 해시 고정 lock, 세부 버전 `.python-version`(3.12.10), python.org 설치본만 사용(`python-preference = "only-system"`) | 주요 라이브러리가 3.12 이상을 요구한다. PyPI 공급망 사고에 대비해 해시로 고정한다. SQLite는 Python에 함께 들어 있어 Python 세부 버전마다 SQLite 버전과 실행 계획이 달라지므로(3.12.0의 SQLite 3.42.0에서는 빠른 조회가 3.47.1·3.49.1에서 수십 배 느렸다), 개발 PC를 회사 PC의 세부 버전에 맞춘다. 같은 3.12.10이라도 uv가 받는 판(SQLite 3.47.1)과 python.org 설치본(3.49.1)이 달라 설치본만 쓴다. | 어려움 |
 | PST 파서 | libpff-python(pypff) | Windows 휠이 있고 활발히 관리되며 모든 MAPI 속성에 접근한다. | 수집 어댑터 안 |
 | 본문 변환 | 자체 빠른 경로(압축 RTF·캡슐화 HTML), compressed-rtf·RTFDE(빠른 경로가 모르는 구조와 캡슐화 텍스트), striprtf, olefile(`.msg`), BeautifulSoup4 + lxml, markdownify | 압축 RTF·캡슐화 HTML·순수 RTF·`.msg`를 모두 같은 속성 묶음으로 읽고 Markdown으로 바꾼다([본문 참고 자료](../references/mail-content-reference.md)). | 정규화 안 |
 | 첨부 문서·이미지 | python-docx, openpyxl(값 모드), pypdfium2, Pillow, 로컬 비전 모델(`qwen3-vl:8b-instruct`) | 형식별 가벼운 추출기로 샘플 정답 텍스트와 맞는다. docling은 CPU판 torch를 끌어와 임베딩의 GPU판 고정과 충돌한다([첨부와 이미지 텍스트화](attachments-design.md)). | 첨부 처리 어댑터 안 |
