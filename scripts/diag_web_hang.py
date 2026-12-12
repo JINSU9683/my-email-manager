@@ -3,8 +3,9 @@
 
 DB는 읽기 전용(mode=ro)으로만 열고 마이그레이션·쓰기를 하지 않는다. 서버에는 부작용 없는 GET만 보낸다
 (메일함·검색처럼 적재를 자동 일시중지시키는 요청과 쓰기를 하는 판단함 요청은 보내지 않는다).
---scenario만 화면과 똑같이 판단함 열기(대기 중 판단 요청을 보이게 표시하는 쓰기)와 메일함 요청(--browse 동안,
-가져오기가 10분 쉼)을 보낸다. 판단 응답·다시 시도·취소·설정 저장·질문은 어느 경우에도 보내지 않는다.
+--scenario만 화면과 똑같이 판단함 열기(대기 중 판단 요청을 보이게 표시하는 쓰기)·질문 탭 읽기·메일함 요청
+(--browse 동안, 가져오기가 10분 쉼)을 보낸다. --ask를 함께 주면 실제 질문 하나를 보내고(LLM 호출) 끝나면 그
+대화를 지운다. 판단 응답·다시 시도·취소·설정 저장은 어느 경우에도 보내지 않는다.
 출력에는 숫자·시각·API 경로·이벤트 이름만 담고 메일 제목·본문·주소·이름·예외 문구는 담지 않는다.
 
   uv run python scripts/diag_web_hang.py
@@ -13,6 +14,8 @@ DB는 읽기 전용(mode=ro)으로만 열고 마이그레이션·쓰기를 하�
   uv run python scripts/diag_web_hang.py --scenario --watch 300 --wait-build
       (가져오기가 시작되기를 기다렸다가 5분 동안 화면 요청을 흉내 내며 멈춤과 그때 겹친 요청을 기록한다.
        마지막 60초는 메일함도 흉내 내므로 가져오기가 10분 쉰다. --browse 0이면 메일함은 뺀다)
+  uv run python scripts/diag_web_hang.py --scenario --watch 300 --wait-build --ask
+      (위와 같고, 처음에 실제 질문 하나를 보내 답이 도는 동안의 멈춤도 잰다)
 
 결과는 화면에 찍고 같은 내용을 데이터 폴더의 logs\\diag_web_hang_<시각>.txt로 저장한다.
 """
@@ -451,6 +454,50 @@ def live(port: int, watch: int, scenario: ScenarioOptions | None = None) -> None
 class ScenarioOptions:
     browse: int  # 마지막 몇 초 동안 메일함도 흉내 낼지(0이면 안 함)
     wait_build: int  # 가져오기가 시작될 때까지 기다릴 최대 초(0이면 바로 시작)
+    question: str | None = None  # 시나리오 시작 때 실제로 보낼 질문(None이면 보내지 않음)
+
+
+DEFAULT_QUESTION = "지난주에 받은 메일 중 내가 회신해야 하는 것은?"
+
+
+def send_json(base: str, method: str, path: str, payload: Any, timeout: float) -> tuple[float | str, Any]:
+    """POST·DELETE 한 번. 질문 보내기(--ask)와 그 대화 지우기에만 쓴다."""
+    data = None if payload is None else json.dumps(payload).encode()
+    request = urllib.request.Request(base + path, data=data, method=method)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        return f"HTTP {exc.code}", None
+    except (urllib.error.URLError, OSError):
+        return "연결 실패", None
+    elapsed = (time.perf_counter() - started) * 1000
+    try:
+        return elapsed, json.loads(body)
+    except ValueError:
+        return elapsed, None
+
+
+def follow_events(base: str, path: str, until: float, on_event: Callable[[], None]) -> str:
+    """SSE를 끝(서버가 닫음)이나 until까지 읽는다. 사건 내용은 버리고 개수만 on_event로 알린다."""
+    try:
+        with urllib.request.urlopen(base + path, timeout=30) as response:
+            for raw in response:
+                if raw.startswith(b"data:"):
+                    on_event()
+                if time.monotonic() >= until:
+                    return "시나리오 끝"
+    except urllib.error.HTTPError as exc:
+        return f"HTTP {exc.code}"
+    except TimeoutError:
+        return "30초 동안 아무것도 오지 않음"
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return "30초 동안 아무것도 오지 않음" if isinstance(reason, TimeoutError) else "연결 끊김"
+    return "서버가 닫음"
 
 
 def fetch_json(base: str, path: str, timeout: float) -> tuple[float | str, Any]:
@@ -490,6 +537,9 @@ class Scenario:
         self.errors: defaultdict[str, Counter[str]] = defaultdict(Counter)
         self.done: list[tuple[str, float, float]] = []  # (경로 틀, 시작, 끝) — 멈춤과 겹친 요청을 찾는다
         self.next_id = 0
+        self.asking = False  # --ask 질문이 도는 중(멈춤 줄에 표시)
+        self.ask_report: list[str] = []
+        self.watched_turns: set[int] = set()
 
     def get(self, path: str, timeout: float = 60) -> Any:
         route = route_of(path)
@@ -564,6 +614,70 @@ class Scenario:
             self.get("/api/decisions")
             self.pause(30)
 
+    def ask_tab(self) -> None:
+        # 질문 탭 열기(읽기만, web/src/ask.tsx): 도구 목록(한 번)·설정·대화 목록·최근 대화와 문맥. 30초마다
+        # 다시 연다. 다른 질문이 실행 중이면 화면처럼 그 진행 스트림에 붙는다(내용은 읽고 버린다).
+        self.get("/api/qa/tools")
+        while self.alive():
+            settings = self.get("/api/qa/settings")
+            listed = self.get("/api/qa/conversations")
+            items = listed.get("items", []) if isinstance(listed, dict) else []
+            if items and self.alive():
+                cid = int(items[0].get("id", 0))
+                self.get(f"/api/qa/conversations/{cid}")
+                self.get(f"/api/qa/conversations/{cid}/context")
+            running = settings.get("running_turn_id") if isinstance(settings, dict) else None
+            if running and int(running) not in self.watched_turns and not self.asking:
+                self.watched_turns.add(int(running))
+                follow_events(
+                    self.base, f"/api/qa/turns/{int(running)}/events?after=0", self.until, lambda: None
+                )
+            self.pause(30)
+
+    def ask(self, question: str) -> None:
+        # 실제 질문 하나(--ask): 보내고 끝날 때까지 진행 스트림을 받은 뒤 만든 대화를 지운다.
+        # 질문·답변 글은 남기지 않고 시간·사건 수·상태만 적는다.
+        report = self.ask_report
+        posted, body = send_json(self.base, "POST", "/api/qa/ask", {"question": question}, 60)
+        if isinstance(posted, str) or not isinstance(body, dict):
+            report.append(
+                f"질문 보내기 실패: {posted}" + (" (다른 질문이 실행 중)" if posted == "HTTP 409" else "")
+            )
+            return
+        cid, tid = int(body["conversation_id"]), int(body["turn_id"])
+        self.watched_turns.add(tid)
+        report.append(f"질문 접수 {posted:.0f}ms")
+        started = time.monotonic()
+        first: list[float] = []
+        count = [0]
+
+        def on_event() -> None:
+            count[0] += 1
+            if not first:
+                first.append(time.monotonic() - started)
+
+        self.asking = True
+        try:
+            ended = follow_events(self.base, f"/api/qa/turns/{tid}/events?after=0", self.until, on_event)
+        finally:
+            self.asking = False
+        elapsed = time.monotonic() - started
+        first_text = f"{first[0]:.1f}초" if first else "없음"
+        report.append(
+            f"진행 사건 {count[0]}개 · 첫 사건까지 {first_text} · 스트림 {elapsed:.1f}초 뒤 {ended}"
+        )
+        _, turn = fetch_json(self.base, f"/api/qa/turns/{tid}", 30)
+        status = turn.get("status") if isinstance(turn, dict) else None
+        if status == "running":
+            send_json(self.base, "POST", f"/api/qa/turns/{tid}/stop", None, 30)
+            report.append("시나리오가 끝날 때까지 답이 끝나지 않아 중지했다")
+        else:
+            report.append(f"질문 상태: {status}")
+        removed, _ = send_json(self.base, "DELETE", f"/api/qa/conversations/{cid}", None, 60)
+        report.append(
+            "만든 대화 지움" if not isinstance(removed, str) else f"만든 대화 지우기 실패: {removed}"
+        )
+
     def browse(self) -> None:
         # 메일함: 스레드 보기 첫 쪽·다음 쪽, 스레드 펼치기, 메일 하나 열기, 메일 보기 첫 쪽. 5초 간격.
         if self.browse_from is None:
@@ -612,12 +726,21 @@ def run_scenario(base: str, watch: int, options: ScenarioOptions) -> None:
     say("  상단 상태 5초 · 가져오기 탭(실행 중 1초/평소 5초, 가져올 곳·실패 목록) · 판단함 30초")
     if browse_from is not None:
         say(f"  마지막 {browse}초는 메일함도 흉내 낸다(가져오기가 사용 중 자동 멈춤으로 10분 쉰다)")
-    say("  판단 응답·다시 시도·취소·설정 저장·질문은 보내지 않는다")
+    say("  질문 탭은 30초마다 열어 대화 목록·최근 대화·문맥을 읽는다")
+    if options.question is not None:
+        say("  처음에 실제 질문 하나를 보내고 끝까지 진행을 받은 뒤 만든 대화를 지운다(--ask)")
+    say("  판단 응답·다시 시도·취소·설정 저장은 보내지 않는다")
     scenario = Scenario(base, until, browse_from)
-    workers = [
-        threading.Thread(target=target, daemon=True)
-        for target in (scenario.health, scenario.build_tab, scenario.decisions, scenario.browse)
+    targets: list[Callable[[], None]] = [
+        scenario.health,
+        scenario.build_tab,
+        scenario.decisions,
+        scenario.ask_tab,
+        scenario.browse,
     ]
+    if options.question is not None:
+        targets.append(partial(scenario.ask, options.question))
+    workers = [threading.Thread(target=target, daemon=True) for target in targets]
     for worker in workers:
         worker.start()
     values: list[float] = []
@@ -636,12 +759,13 @@ def run_scenario(base: str, watch: int, options: ScenarioOptions) -> None:
             if isinstance(result, str):
                 failures[result] += 1
             busy = scenario.overlapping(started, time.monotonic())
-            stalls.append(f"{stamp} {shown} · 겹친 화면 요청: {', '.join(busy) or '없음'}")
+            note = " · 질문 실행 중" if scenario.asking else ""
+            stalls.append(f"{stamp} {shown}{note} · 겹친 화면 요청: {', '.join(busy) or '없음'}")
         if not isinstance(result, str):
             values.append(result)
         time.sleep(max(0.0, 0.25 - (time.monotonic() - started)))
     for worker in workers:
-        worker.join(timeout=60)
+        worker.join(timeout=120)
     say(f"  루프 관찰 {len(values) + sum(failures.values())}회: {ms(values)}")
     count = sum(1 for line in stalls if "──" not in line)
     say(f"  {STALL_MS}ms 넘은 멈춤 {count}회" + (f" · 실패 {dict(failures)}" if failures else ""))
@@ -649,6 +773,10 @@ def run_scenario(base: str, watch: int, options: ScenarioOptions) -> None:
         say(f"    {line}")
     if len(stalls) > 25:
         say(f"    … 외 {len(stalls) - 25}줄")
+    if scenario.ask_report:
+        say("  질문 보내기(--ask)")
+        for line in scenario.ask_report:
+            say(f"   {line}")
     say("  시나리오 요청별 응답 시간")
     for route in sorted(set(scenario.times) | set(scenario.errors)):
         errors = scenario.errors.get(route)
@@ -789,6 +917,13 @@ def main() -> None:
         default=0,
         help="시나리오 전에 가져오기가 시작되기를 기다릴 최대 초(값 없이 주면 3600)",
     )
+    parser.add_argument(
+        "--ask",
+        nargs="?",
+        const=DEFAULT_QUESTION,
+        default=None,
+        help="시나리오 처음에 실제 질문 하나를 보낸다(LLM 호출, 끝나면 대화를 지움). 값을 주면 그 질문",
+    )
     args = parser.parse_args()
 
     data_dir: Path = args.data_dir
@@ -820,7 +955,7 @@ def main() -> None:
     if args.no_http:
         say("[4] 실제 서버 응답: --no-http로 건너뜀")
     else:
-        options = ScenarioOptions(args.browse, args.wait_build) if args.scenario else None
+        options = ScenarioOptions(args.browse, args.wait_build, args.ask) if args.scenario else None
         live(args.port, args.watch, options)
     say()
     logs(data_dir)
