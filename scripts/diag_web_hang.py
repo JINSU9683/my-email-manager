@@ -457,7 +457,7 @@ class ScenarioOptions:
     question: str | None = None  # 시나리오 시작 때 실제로 보낼 질문(None이면 보내지 않음)
 
 
-DEFAULT_QUESTION = "지난주에 받은 메일 중 내가 회신해야 하는 것은?"
+DEFAULT_QUESTION = "지난달에 받은 메일 중 내가 회신해야 하는 것은?"
 
 
 def send_json(base: str, method: str, path: str, payload: Any, timeout: float) -> tuple[float | str, Any]:
