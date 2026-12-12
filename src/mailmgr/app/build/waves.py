@@ -35,33 +35,78 @@ def _scope(mail_ids: Sequence[int] | None = None, cutoff: str | None = None) -> 
         " FROM mail m LEFT JOIN mail_status s ON s.mail_id=m.id"
         " WHERE (m.is_restored=0 OR s.state IN ('indexed','record_only')) AND (" + condition + ")"
     )
-    args = (*normalize[1], *triage[1], *(arg for _, values in [*downstream, *cleanup] for arg in values))
+    args: tuple[Any, ...] = (
+        *normalize[1],
+        *triage[1],
+        *(arg for _, values in [*downstream, *cleanup] for arg in values),
+    )
     if cutoff is not None:
-        # 가져오기 시작일을 통과한 실제 메일과 실려 온 복원 메일을 대상으로 삼는다.
+        # 실제 메일은 시작일 조건을 바로 적용하고, 복원 메일은 미완료 후보가 있을 때만
+        # eligible_since를 본 조회 밖에서 한 번만 계산해 거른다(중첩 IN 하위 조회 회피).
         sql += (
-            " AND ((m.is_restored=0 AND COALESCE(NULLIF(m.received_at,''),m.sent_at)>=?)"
-            " OR (m.is_restored=1 AND m.id IN (" + eligible_since("?") + ")))"
+            " AND ((m.is_restored=0 AND COALESCE(NULLIF(m.received_at,''),m.sent_at)>=?) OR m.is_restored=1)"
         )
-        args = (*args, cutoff, cutoff)
+        args = (*args, cutoff)
     if mail_ids is not None:
         sql += " AND m.id IN (" + ",".join("?" for _ in mail_ids) + ")"
         args = (*args, *mail_ids)
     return sql, args
 
 
+def _eligible_restored_ids(conn: sqlite3.Connection, cutoff: str) -> set[int]:
+    return {int(row[0]) for row in conn.execute(eligible_since("?"), (cutoff,))}
+
+
 def pending_pipeline(conn: sqlite3.Connection, limit: int, cutoff: str | None = None) -> list[int]:
+    if limit <= 0:
+        return []
     scope, args = _scope(cutoff=cutoff)
-    return [
-        int(r[0])
-        for r in conn.execute(
-            "SELECT m.id" + scope + " ORDER BY COALESCE(m.received_at,m.sent_at) DESC,m.id DESC LIMIT ?",
-            (*args, limit),
-        )
-    ]
+    if cutoff is None:
+        return [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT m.id" + scope + " ORDER BY COALESCE(m.received_at,m.sent_at) DESC,m.id DESC LIMIT ?",
+                (*args, limit),
+            )
+        ]
+    result: list[int] = []
+    eligible: set[int] | None = None
+    cursor = conn.execute(
+        "SELECT m.id,m.is_restored" + scope + " ORDER BY COALESCE(m.received_at,m.sent_at) DESC,m.id DESC",
+        args,
+    )
+    try:
+        for mid, is_restored in cursor:
+            mail_id = int(mid)
+            if is_restored:
+                if eligible is None:
+                    eligible = _eligible_restored_ids(conn, cutoff)
+                if mail_id not in eligible:
+                    continue
+            result.append(mail_id)
+            if len(result) >= limit:
+                break
+    finally:
+        cursor.close()
+    return result
 
 
 def pending_pipeline_count(
     conn: sqlite3.Connection, mail_ids: Sequence[int] | None = None, cutoff: str | None = None
 ) -> int:
+    if mail_ids is not None and not mail_ids:
+        return 0
     scope, args = _scope(mail_ids, cutoff)
-    return int(conn.execute("SELECT COUNT(*)" + scope, args).fetchone()[0])
+    if cutoff is None:
+        return int(conn.execute("SELECT COUNT(*)" + scope, args).fetchone()[0])
+    real_count = 0
+    restored_ids: list[int] = []
+    for mid, is_restored in conn.execute("SELECT m.id,m.is_restored" + scope, args):
+        if is_restored:
+            restored_ids.append(int(mid))
+        else:
+            real_count += 1
+    if not restored_ids:
+        return real_count
+    eligible = _eligible_restored_ids(conn, cutoff)
+    return real_count + sum(1 for mid in restored_ids if mid in eligible)

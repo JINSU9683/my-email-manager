@@ -133,7 +133,10 @@ class _Memory(ctypes.Structure):
 
 def environment(data_dir: Path) -> None:
     say("[1] 환경")
-    say(f"  mailmgr {__version__} · Python {platform.python_version()} · {platform.platform(terse=True)}")
+    say(
+        f"  mailmgr {__version__} · Python {platform.python_version()}"
+        f" · SQLite {sqlite3.sqlite_version} · {platform.platform(terse=True)}"
+    )
     say(f"  CPU 논리 코어 {os.cpu_count()}")
     if sys.platform == "win32":
         memory = _Memory()
@@ -327,6 +330,21 @@ def breakdown(conn: sqlite3.Connection, store: Any) -> None:
             lambda: count("SELECT COUNT(*) FROM (" + eligible_since("?") + ")", (cutoff,)),
         )
     timed("전체(서버와 같음)", lambda: pending_pipeline_count(conn, cutoff=cutoff))
+    plan_scope, plan_args = _scope(cutoff=cutoff)
+    plan_sql = ("SELECT COUNT(*)" if cutoff is None else "SELECT m.id,m.is_restored") + plan_scope
+    say("  전체 조회 EXPLAIN QUERY PLAN(계획 글만)")
+    try:
+        for row in conn.execute("EXPLAIN QUERY PLAN " + plan_sql, plan_args):
+            say(f"    [{row['id']}/{row['parent']}] {row['detail']}")
+    except sqlite3.Error as exc:
+        say(f"    실패({type(exc).__name__}: {str(exc)[:80]})")
+    if cutoff is not None:
+        say("  eligible_since 단독 EXPLAIN QUERY PLAN(계획 글만)")
+        try:
+            for row in conn.execute("EXPLAIN QUERY PLAN " + eligible_since("?"), (cutoff,)):
+                say(f"    [{row['id']}/{row['parent']}] {row['detail']}")
+        except sqlite3.Error as exc:
+            say(f"    실패({type(exc).__name__}: {str(exc)[:80]})")
 
     say(" backlog(AI 정리 대기 수)를 단계별로")
     owners = owner_identity(conn, store.config).addresses
