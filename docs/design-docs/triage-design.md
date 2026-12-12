@@ -70,7 +70,7 @@ API `/api/rules`의 CRUD·`/reorder`·`/preview`는 검증 후 메일 DB와 독�
 | `schema.py` | 판정·사용자 입력 표와 뷰 `mail_status` |
 | `service.py` | 판정 작업(`mail.normalized` 구독), 스레드 승격, 판단 요청 묶기·하루 한도·만료·응답, 직접 지정 |
 | `adapters/toast.py` | Windows 알림(PowerShell) |
-| `api.py` | 판단함·제외함 API. 저장소 연결을 연 이벤트 루프 스레드에서 돌도록 async다 |
+| `api.py` | 판단함·제외함 API. 요청 스레드에서 요청마다 새로 연 연결로 돈다([응답성 지침](../responsiveness-policy.md)). 판단함 목록·응답은 옮겼고 나머지 경로는 아직 이벤트 루프에서 돈다 |
 
 ## LLM 입력
 

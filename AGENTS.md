@@ -17,6 +17,7 @@ Outlook 메일(COM·PST)을 로컬에서 수집·정규화해 하이브리드 RA
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 현재 시스템 구조와 구현 상태 |
 | [OVERVIEW_GUIDE.md](overview/OVERVIEW_GUIDE.md) | HTML 개요서 작성 규칙 |
 | [overview/index.html](overview/index.html) | 사용자용 시각적 개요서 |
+| [responsiveness-policy.md](docs/responsiveness-policy.md) | 응답성 지침. API·DB 조회·가져오기 작업·화면 폴링을 만들거나 고치기 전, 느림·멈춤을 고치기 전에 읽는다 |
 | [SECURITY.md](docs/SECURITY.md) | 보안 정책 |
 | [CHANGELOG.md](docs/CHANGELOG.md) | 릴리스 이력 |
 | [GLOSSARY.md](docs/GLOSSARY.md) | 도메인 용어집 |

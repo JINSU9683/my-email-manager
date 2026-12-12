@@ -106,6 +106,11 @@ status: stable
 - 프로젝트 고유 개념만 다루고 구현 세부·일반 프로그래밍 개념은 적지 않는다.
 - OKF type은 `Glossary`를 사용한다.
 
+## responsiveness-policy.md 업데이트 규칙
+
+- 느림·멈춤을 고치며 새 원인 부류나 한도·본보기 시험이 생겼을 때 갱신한다. 기존 부류의 사례는 더하지 않고 CHANGELOG에 둔다.
+- OKF type은 `Policy`를 사용한다.
+
 ## SECURITY.md 업데이트 규칙
 
 - 인증·권한·시크릿·시스템 제어·신뢰 경계 변경 시 즉시 갱신한다.

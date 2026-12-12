@@ -98,7 +98,11 @@ class OrderIn(BaseModel):
 
 
 def make_router(get_store: Callable[[], Store]) -> APIRouter:
-    """엔드포인트는 async다: 저장소 연결을 연 이벤트 루프 스레드에서 돌아야 한다."""
+    """판단함·제외함·등재 규칙 API.
+
+    `to_thread` 없이 `async def`인 경로는 아직 이벤트 루프에서 돈다. 새 경로는 `def`와 요청마다 연 연결로
+    쓴다(docs/responsiveness-policy.md).
+    """
     r = APIRouter(prefix="/api", tags=["triage"])
 
     @r.get("/rules")

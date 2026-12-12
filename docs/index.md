@@ -12,6 +12,7 @@ okf_version: "0.2"
 
 - [문서 관리 정책](documentation-policy.md) - 문서 생성·수정·삭제·갱신 규칙
 - [현재 시스템 구조](ARCHITECTURE.md) - 아키텍처, 모듈 역할, 데이터 흐름 및 구현 상태
+- [응답성 지침](responsiveness-policy.md) - 서버 멈춤·긴 쓰기 잠금·느린 조회를 막는 코드·시험 규칙과 고치는 순서
 - [보안 정책](SECURITY.md) - 보안 원칙과 위협 모델
 - [릴리스 이력](CHANGELOG.md) - 버전별 주요 변경 사항
 - [용어집](GLOSSARY.md) - 도메인 공식 용어와 피해야 할 표현
