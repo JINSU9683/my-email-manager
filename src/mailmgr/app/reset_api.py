@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from collections.abc import Callable
@@ -74,9 +73,9 @@ def reset_router(
         return {"restarting": again}
 
     @r.post("/backups/delete")
-    async def delete(body: BackupIn) -> dict[str, str]:
+    def delete(body: BackupIn) -> dict[str, str]:
         try:
-            await asyncio.to_thread(delete_backup, settings.data_dir, body.name)
+            delete_backup(settings.data_dir, body.name)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"status": "ok"}

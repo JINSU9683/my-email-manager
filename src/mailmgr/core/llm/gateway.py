@@ -600,7 +600,10 @@ class LlmGateway:
             timeout=timeout,
         )
         started = time.perf_counter()
-        secret = self.credentials.get(ep.credential_name) if ep.credential_name else None
+        # 자격 증명 읽기와 모델 만들기(첫 호출은 import 포함)는 이벤트 루프 밖에서 한다(응답성 지침).
+        secret = (
+            await asyncio.to_thread(self.credentials.get, ep.credential_name) if ep.credential_name else None
+        )
 
         def finish(ok: bool, text: str) -> tuple[bool, float, str]:
             text = text.replace(secret, "[키 제거됨]") if secret else text
@@ -608,7 +611,7 @@ class LlmGateway:
 
         stopped = cancelled or (lambda: False)
         try:
-            chat = self._model(ep, st)
+            chat = await asyncio.to_thread(self._model, ep, st)
             # 요청 한도 자리만 먼저 받는다(대기 중 중지도 여기서 걸린다). 보내기는 아래 비동기 작업이 한다.
             await asyncio.to_thread(
                 self.rate_limiter.call,

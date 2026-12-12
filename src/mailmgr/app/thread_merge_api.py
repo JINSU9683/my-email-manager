@@ -40,10 +40,10 @@ def make_router(get_store: Callable[[], Store]) -> APIRouter:
         return {"items": [dict(row) for row in rows]}
 
     @router.post("/{merge_id}")
-    async def decide_merge(merge_id: int, decision: Decision) -> dict[str, str]:
-        store = get_store()
+    def decide_merge(merge_id: int, decision: Decision) -> dict[str, str]:
+        base = get_store()
         try:
-            with store.batch() as conn:
+            with closing(Store(base.data_dir, config=base.config)) as store, store.batch() as conn:
                 Normalizer(conn, store.blobs).decide_merge(merge_id, decision.action)
                 if decision.action != "rejected":
                     enqueue_steps(

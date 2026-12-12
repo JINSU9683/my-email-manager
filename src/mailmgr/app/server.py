@@ -9,6 +9,7 @@ import os
 import signal
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -104,7 +105,7 @@ def create_app(
     build_cache_ttl: float = DEFAULT_SUMMARY_CACHE_TTL,
     build_cache_clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
-    # 제어 API의 연결은 루프 소유, 무거운 조회는 요청 스레드에서 별도 연결을 연다.
+    # 이 저장소의 연결은 시작·종료만 쓴다. 요청은 요청 스레드에서 따로 연 연결을 쓴다(응답성 지침).
     holder: dict[str, Store] = {}
     search_runtime = SearchRuntime(settings)
     worker = BuildWorker(settings)
@@ -140,9 +141,12 @@ def create_app(
             holder["store"] = app.state.store = open_store(settings.data_dir, settings.config_dir)
             cleanup.callback(holder["store"].close)
             _start_after_reset(holder["store"])
-            # 상태 확인은 이벤트 루프의 같은 스레드에서 짧은 읽기 연결을 계속 쓴다.
-            app.state.health_reader = holder["store"].reader()
-            cleanup.callback(app.state.health_reader.close)
+            # 상태 확인은 5초마다 오므로 연결 하나를 계속 쓴다. SQLite 연결은 연 스레드에서만 쓸 수 있어
+            # 전용 스레드 하나에 둔다(이벤트 루프를 막지 않고, 요청 스레드가 모두 바빠도 답한다).
+            health_thread = app.state.health_thread = ThreadPoolExecutor(1, "mailmgr-health")
+            cleanup.callback(health_thread.shutdown)
+            app.state.health_reader = health_thread.submit(holder["store"].reader).result()
+            cleanup.callback(lambda: health_thread.submit(app.state.health_reader.close).result())
             cleanup.callback(search_runtime.close)
             app.state.worker = worker
             worker.start()
@@ -193,6 +197,9 @@ def create_app(
 
     @api.get("/health")
     async def health() -> dict[str, object]:
+        return await asyncio.get_running_loop().run_in_executor(app.state.health_thread, read_health)
+
+    def read_health() -> dict[str, object]:
         with app.state.health_reader as conn:
             row = conn.execute(
                 "SELECT id,state,pause_reason FROM build"
@@ -227,8 +234,7 @@ def create_app(
         recent_error = errors.latest()
         if failure and (recent_error is None or failure[0] > recent_error["time"]):
             recent_error = {"time": failure[0], "summary": "가져오기 실행 실패"}
-        # 설정이 바뀐 직후의 검사는 무거워 이벤트 루프를 막지 않게 스레드에서 한다.
-        config_errors, config_version = await asyncio.to_thread(health_config_errors)
+        config_errors, config_version = health_config_errors()
         return {
             "config_errors": config_errors,
             # 설정 폴더(.yaml·.md)가 바뀌면 달라진다. 화면은 이 값으로 기억한 설정 읽기를 버린다.
@@ -309,7 +315,7 @@ def create_app(
 
         @app.get("/mail/{mid:int}")
         @app.get("/mail/{mid:int}/attachment/{aid:int}")
-        async def mail_page(mid: int, aid: int | None = None) -> FileResponse:
+        def mail_page(mid: int, aid: int | None = None) -> FileResponse:
             return FileResponse(settings.web_dist / "index.html", headers={"Cache-Control": NO_CACHE})
 
         app.mount("/", WebFiles(directory=settings.web_dist, html=True), name="web")

@@ -155,7 +155,7 @@ def locked(store: ReadStore) -> bool:
     return get_setting(store, "embedding.dim") is not None
 
 
-def busy(store: Store) -> bool:
+def busy(store: ReadStore) -> bool:
     return (
         store.writer.execute("SELECT 1 FROM build WHERE state IN ('running','queued','paused')").fetchone()
         is not None
@@ -194,7 +194,7 @@ STAGE_LABELS = {
 }
 
 
-def require_idle(store: Store) -> None:
+def require_idle(store: ReadStore) -> None:
     if busy(store):
         raise HTTPException(409, BUSY_MESSAGE)
 
@@ -734,11 +734,11 @@ def make_router(
     scans = ScanRunner(settings.data_dir)
 
     @r.get("/llm/tests/{test_id}")
-    async def trial_status(test_id: str) -> dict[str, int | bool | None]:
+    def trial_status(test_id: str) -> dict[str, int | bool | None]:
         return trials.get(test_id).status()
 
     @r.delete("/llm/tests/{test_id}")
-    async def trial_stop(test_id: str) -> dict[str, str]:
+    def trial_stop(test_id: str) -> dict[str, str]:
         trials.get(test_id).stopped.set()
         return {"status": "ok"}
 
@@ -750,10 +750,10 @@ def make_router(
         get_worker().user_started()
         return {"id": bid}
 
-    # 아래 `def` 경로는 FastAPI가 요청 스레드에서 실행한다. 설정 파일·DB·자격 증명을 읽는 화면 요청을
-    # `async def`로 두면 파일 접근이 느린 PC에서 서버 전체가 멈춘다(2026-12-12 회사 PC, 설정 화면 0.6~0.8초).
+    # 경로는 `def`가 기본이고 FastAPI가 요청 스레드에서 실행한다. `write`·`submit`을 기다리는 경로만
+    # `async def`이며, 그 안의 설정 파일·DB·자격 증명 접근은 스레드로 넘긴다(docs/responsiveness-policy.md).
     def read(action: Callable[[_ReadOnlyStore], T]) -> T:
-        """요청 스레드의 읽기 스냅샷에서 실행한다. 루프가 쓰는 연결(`store.writer`)은 건드리지 않는다."""
+        """요청 스레드의 읽기 스냅샷에서 실행한다. 서버 시작 때 연 연결(`store.writer`)은 쓰지 않는다."""
         store = get_store()
         return _read_snapshot(store.data_dir, store.config, action)
 
@@ -788,30 +788,38 @@ def make_router(
         }
 
     @r.get("/setup/env")
-    async def environment() -> dict[str, Any]:
+    def environment() -> dict[str, Any]:
         ep = load_endpoint(get_store().config, "ollama")
-        return await asyncio.to_thread(inspect_environment, settings.data_dir, ep.base_url)
+        return inspect_environment(settings.data_dir, ep.base_url)
 
     @r.get("/embedding/candidates")
-    async def embedding_candidates() -> dict[str, Any]:
-        return {"items": await asyncio.to_thread(candidates)}
+    def embedding_candidates() -> dict[str, Any]:
+        return {"items": candidates()}
 
     @r.post("/embedding/select")
     async def select_model(body: ModelIn) -> dict[str, Any]:
-        store = get_store()
-        if not body.for_rebuild:
+        def check(store: _ReadOnlyStore) -> None:
             if locked(store):
                 raise HTTPException(409, "임베딩 모델이 고정되었습니다. 검색 색인 다시 만들기를 사용하세요")
             require_idle(store)
-        try:
-            result = await asyncio.to_thread(downloads.select, body.model)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        if not body.for_rebuild:
+
+        def select() -> dict[str, Any]:
+            if not body.for_rebuild:
+                read(check)
+            return downloads.select(body.model)
+
+        def save(store: Store) -> None:
             require_idle(store)
             if locked(store):
                 raise HTTPException(409, "임베딩 모델이 고정되었습니다")
             set_setting(store, "embedding.model", result["model"])
+
+        try:
+            result = await asyncio.to_thread(select)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not body.for_rebuild:
+            await write(save)
             if (runtime := get_worker().runtime) is not None:
                 runtime.warm_query()
         return result
@@ -932,14 +940,14 @@ def make_router(
     async def perform_test(
         ep: Endpoint, model: str, api_key: str | None = None, test_id: str | None = None
     ) -> dict[str, Any]:
-        gw, ep = scoped(ep, api_key)
+        gw, ep = await asyncio.to_thread(scoped, ep, api_key)
         started = time.perf_counter()
         try:
             # 비동기 시험: 중지를 누르면 진행 중인 요청을 끊고, 모델 하나는 30초를 넘기지 않는다.
             ok, seconds, detail = await gw.atest_endpoint(ep, model, **trials.callbacks(test_id))
         except Exception as exc:
             ok, seconds, detail = False, round(time.perf_counter() - started, 2), type(exc).__name__
-        ok, detail = redact(gw, ep, api_key, ok, detail)
+        ok, detail = await asyncio.to_thread(redact, gw, ep, api_key, ok, detail)
         return {
             "ok": ok,
             "seconds": seconds,
@@ -947,7 +955,7 @@ def make_router(
             "test_supported": True,
         }
 
-    async def perform_discover(
+    def perform_discover(
         ep: Endpoint, api_key: str | None = None, test_id: str | None = None
     ) -> dict[str, Any]:
         """모델 이름 없이 접속을 확인하고 연결이 제공하는 모델 목록을 받는다."""
@@ -956,7 +964,7 @@ def make_router(
         models: list[str] = []
         supported = True
         try:
-            models = await asyncio.to_thread(gw.list_models, ep, **trials.callbacks(test_id))
+            models = gw.list_models(ep, **trials.callbacks(test_id))
             ok, detail = True, f"연결 성공 · 모델 {len(models)}개"
         except NotImplementedError:
             ok, supported = True, False
@@ -991,15 +999,13 @@ def make_router(
             raise HTTPException(404, "연결을 찾을 수 없습니다") from exc
 
     @r.post("/llm/endpoints/discover")
-    async def draft_discover(body: EndpointIn) -> dict[str, Any]:
+    def draft_discover(body: EndpointIn) -> dict[str, Any]:
         ep = draft_endpoint(body)
-        return await perform_discover(
-            ep, body.api_key.get_secret_value() if body.api_key else None, body.test_id
-        )
+        return perform_discover(ep, body.api_key.get_secret_value() if body.api_key else None, body.test_id)
 
     @r.post("/llm/endpoints/{name}/discover")
-    async def endpoint_discover(name: str, body: TrialIn | None = None) -> dict[str, Any]:
-        return await perform_discover(saved_endpoint(name), test_id=body.test_id if body else None)
+    def endpoint_discover(name: str, body: TrialIn | None = None) -> dict[str, Any]:
+        return perform_discover(saved_endpoint(name), test_id=body.test_id if body else None)
 
     @r.delete("/llm/endpoints/{name}")
     def endpoint_delete(name: str) -> dict[str, str]:
@@ -1023,56 +1029,51 @@ def make_router(
     @r.post("/llm/endpoints/test")
     async def draft_test(body: DraftTestIn) -> dict[str, Any]:
         # 연결 시험은 설정을 바꾸지 않으므로 적재 중에도 한다.
-        ep = draft_endpoint(body)
+        ep = await asyncio.to_thread(draft_endpoint, body)
         return await perform_test(
             ep, body.model, body.api_key.get_secret_value() if body.api_key else None, body.test_id
         )
 
     @r.post("/llm/endpoints/{name}/test")
     async def endpoint_test(name: str, body: TestIn) -> dict[str, Any]:
-        result = await perform_test(saved_endpoint(name), body.model, test_id=body.test_id)
+        ep = await asyncio.to_thread(saved_endpoint, name)
+        result = await perform_test(ep, body.model, test_id=body.test_id)
         # 여러 모델을 차례로 시험하므로 성공만 기록한다(실패한 다른 모델이 지우지 않게).
         if name == "ollama" and result["ok"]:
-            set_setting(get_store(), "setup.ollama_tested", True)
+            await write(lambda store: set_setting(store, "setup.ollama_tested", True))
             if (runtime := get_worker().runtime) is not None:
                 runtime.warm_rewrite()
         return result
 
     @r.get("/sources")
-    async def sources() -> dict[str, Any]:
-        base = get_store()
-        data_dir, config = base.data_dir, base.config
+    def sources() -> dict[str, Any]:
+        scope, version, count = backlog_request(get_store())
+        # 값이 없을 때(막 켰거나 설정을 바꾼 직후)만 기다린다. 기다리는 동안 목록 스냅샷은 열지 않는다.
+        interpretation, stale = (
+            backlog_cache.get(scope, version, count) if summary_cache_ttl > 0 else (count(), False)
+        )
 
-        def fetch() -> dict[str, Any]:
-            scope, version, count = backlog_request(base)
-            # 값이 없을 때(막 켰거나 설정을 바꾼 직후)만 기다린다. 기다리는 동안 목록 스냅샷은 열지 않는다.
-            interpretation, stale = (
-                backlog_cache.get(scope, version, count) if summary_cache_ttl > 0 else (count(), False)
-            )
+        def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
+            conn = read_store.writer
+            fallback = get_setting(read_store, "sync.fallback_pst") or []
+            return {
+                "interpretation": interpretation,
+                # 직전 값을 먼저 보이는 중(뒤에서 다시 세고 다음 요청부터 새 값)
+                "interpretation_stale": stale,
+                "office_pending": office_pending(read_store),
+                "items": [
+                    dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
+                    for row in conn.execute(
+                        "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
+                        " WHERE c.source_id=s.id) AS mail_count,"
+                        " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1)"
+                        " AS folder_count"
+                        " FROM source s ORDER BY s.id"
+                    )
+                ],
+            }
 
-            def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
-                conn = read_store.writer
-                fallback = get_setting(read_store, "sync.fallback_pst") or []
-                return {
-                    "interpretation": interpretation,
-                    # 직전 값을 먼저 보이는 중(뒤에서 다시 세고 다음 요청부터 새 값)
-                    "interpretation_stale": stale,
-                    "office_pending": office_pending(read_store),
-                    "items": [
-                        dict(row, fallback=row["id"] in fallback and row["status"] != "unregistered")
-                        for row in conn.execute(
-                            "SELECT s.*, (SELECT COUNT(DISTINCT mail_id) FROM mail_copy c"
-                            " WHERE c.source_id=s.id) AS mail_count,"
-                            " (SELECT COUNT(*) FROM folder f WHERE f.source_id=s.id AND watched=1)"
-                            " AS folder_count"
-                            " FROM source s ORDER BY s.id"
-                        )
-                    ],
-                }
-
-            return _read_snapshot(data_dir, config, load)
-
-        return await asyncio.to_thread(fetch)
+        return read(load)
 
     @r.get("/settings/office")
     def office_settings() -> dict[str, Any]:
@@ -1198,7 +1199,7 @@ def make_router(
         return {"date": body.date.isoformat() if body.date else None, "build": build}
 
     @r.post("/sources/scan")
-    async def scan_start() -> dict[str, Any]:
+    def scan_start() -> dict[str, Any]:
         return scans.start()
 
     @r.get("/sources/scan")
@@ -1209,7 +1210,7 @@ def make_router(
         return status
 
     @r.post("/sources/scan/stop")
-    async def scan_stop() -> dict[str, str]:
+    def scan_stop() -> dict[str, str]:
         scans.stop()
         return {"status": "ok"}
 
@@ -1240,7 +1241,7 @@ def make_router(
             raise HTTPException(400, "지금 AI 정리는 지금 동기화로만 요청할 수 있습니다")
         result = await submit(kind, params={"ai_now": True}) if ai_now else await submit(kind)
         if result["id"] is None:
-            log_run(settings, kind, "skipped")
+            await asyncio.to_thread(log_run, settings, kind, "skipped")
         result["status"] = "accepted" if result["id"] else "skipped"
         return result
 
@@ -1264,8 +1265,8 @@ def make_router(
         return {"items": items}
 
     @r.post("/schedule/unregister")
-    async def schedule_unregister() -> dict[str, Any]:
-        return {"items": await asyncio.to_thread(TaskScheduler(settings).unregister)}
+    def schedule_unregister() -> dict[str, Any]:
+        return {"items": TaskScheduler(settings).unregister()}
 
     @r.post("/sources/pst")
     async def pst_add(body: PstsIn) -> dict[str, Any]:
@@ -1284,74 +1285,78 @@ def make_router(
         return added
 
     @r.post("/sources/pst/browse")
-    async def pst_browse() -> dict[str, Any]:
+    def pst_browse() -> dict[str, Any]:
         try:
-            return {"paths": await asyncio.to_thread(browse_pst)}
+            return {"paths": browse_pst()}
         except Exception as exc:
             raise HTTPException(400, "파일 열기 창을 띄우지 못했습니다. 경로를 직접 입력하세요") from exc
 
     @r.post("/sources/{source_id}/unregister")
     async def unregister(source_id: int) -> dict[str, str]:
-        store = get_store()
-        require_idle(store)
-        try:
+        def remove(store: Store) -> None:
+            require_idle(store)
             with store.batch() as conn:
                 unregister_source(conn, source_id)
+
+        try:
+            await write(remove)
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"status": "ok"}
 
     @r.post("/outlook/folders")
-    async def folders() -> dict[str, Any]:
+    def folders() -> dict[str, Any]:
         try:
-            return {"items": await asyncio.to_thread(outlook_folders)}
+            return {"items": outlook_folders()}
         except Exception as exc:
             raise HTTPException(
                 400, "Outlook 폴더를 읽지 못했습니다. Outlook 설치와 프로필을 확인하세요"
             ) from exc
 
     @r.post("/sources/outlook")
-    async def outlook_add(body: OutlookIn) -> dict[str, Any]:
-        require_idle(get_store())
+    def outlook_add(body: OutlookIn) -> dict[str, Any]:
+        read(require_idle)
         try:
-            ids = await asyncio.to_thread(
-                add_outlook, settings.data_dir, [f.model_dump() for f in body.folders]
-            )
+            ids = add_outlook(settings.data_dir, [f.model_dump() for f in body.folders])
         except Exception as exc:
             raise HTTPException(400, "Outlook 감시 폴더를 등록하지 못했습니다") from exc
         return {"source_ids": ids}
 
     @r.post("/builds")
     async def build_start(body: BuildIn) -> dict[str, Any]:
-        store = get_store()
-        if body.kind == "pst_add" and not get_setting(store, "setup.completed_at"):
-            raise HTTPException(409, "초기 구축을 먼저 완료하세요")
-        if body.kind == "initial":
-            require_idle(store)
-            if get_setting(store, "setup.completed_at"):
-                raise HTTPException(409, "이미 구축을 완료했습니다")
-            model = get_setting(store, "embedding.model")
-            if not model or not await asyncio.to_thread(cached_model, model):
-                raise HTTPException(409, "임베딩 모델을 먼저 준비하세요")
-            if not get_setting(store, "setup.ollama_tested"):
+        def check_state(store: _ReadOnlyStore) -> Any:
+            """가져오기를 시작할 수 있는 상태인지 보고 임베딩 모델 이름을 돌려준다."""
+            if body.kind == "pst_add" and not get_setting(store, "setup.completed_at"):
+                raise HTTPException(409, "초기 구축을 먼저 완료하세요")
+            if body.kind == "initial":
+                require_idle(store)
+                if get_setting(store, "setup.completed_at"):
+                    raise HTTPException(409, "이미 구축을 완료했습니다")
+            return get_setting(store, "embedding.model")
+
+        def check_sources(store: _ReadOnlyStore) -> None:
+            if body.kind == "initial" and not get_setting(store, "setup.ollama_tested"):
                 raise HTTPException(409, "로컬 Ollama 연결 시험에 먼저 성공해야 합니다")
-        if (
-            body.kind != "rules"
-            and not store.writer.execute("SELECT 1 FROM source WHERE status!='unregistered'").fetchone()
-        ):
-            raise HTTPException(409, "가져올 곳(PST·Outlook 폴더)을 먼저 등록하세요")
-        if body.source_ids:
-            for sid in body.source_ids:
-                if not store.writer.execute(
-                    "SELECT 1 FROM source WHERE id=? AND status!='unregistered'", (sid,)
-                ).fetchone():
-                    raise HTTPException(400, "등록된 가져올 곳을 선택하세요")
+            registered = {
+                row[0] for row in store.writer.execute("SELECT id FROM source WHERE status!='unregistered'")
+            }
+            if body.kind != "rules" and not registered:
+                raise HTTPException(409, "가져올 곳(PST·Outlook 폴더)을 먼저 등록하세요")
+            if not registered.issuperset(body.source_ids or ()):
+                raise HTTPException(400, "등록된 가져올 곳을 선택하세요")
+
+        def check() -> None:
+            model = read(check_state)
+            # 모델 파일 확인은 오래 걸릴 수 있어 읽기 스냅샷을 열어 두지 않고 한다.
+            if body.kind == "initial" and not (model and cached_model(model)):
+                raise HTTPException(409, "임베딩 모델을 먼저 준비하세요")
+            read(check_sources)
+
+        await asyncio.to_thread(check)
         return await submit(body.kind, body.source_ids)
 
     @r.get("/builds/current")
-    async def current() -> dict[str, Any]:
-        base = get_store()
-        data_dir, config = base.data_dir, base.config
+    def current() -> dict[str, Any]:
         worker = get_worker()
 
         def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
@@ -1375,7 +1380,7 @@ def make_router(
                 )
 
             # 미처리 수는 모든 빌드가 같은 저장소를 보므로 한 응답에서 한 번만 센다.
-            pending_total = count_pending(None, load_cutoff(config)) if rows else 0
+            pending_total = count_pending(None, load_cutoff(read_store.config)) if rows else 0
             items = [
                 build_status(
                     read_store,
@@ -1393,13 +1398,15 @@ def make_router(
             return {
                 "current": items[0] if items else None,
                 "items": items,
-                "stages": stage_progress(conn, items[0]["id"] if items else None, rate_waits(data_dir)),
+                "stages": stage_progress(
+                    conn, items[0]["id"] if items else None, rate_waits(read_store.data_dir)
+                ),
                 "recent_errors": recent_build_errors(conn),
                 "hourly_skipped": get_setting(read_store, "schedule.hourly_skipped"),
                 "activity": worker.activity_status(),
             }
 
-        return await asyncio.to_thread(_read_snapshot, data_dir, config, load)
+        return read(load)
 
     @r.post("/builds/resume-now")
     async def resume_now() -> dict[str, str]:
@@ -1407,9 +1414,10 @@ def make_router(
         return {"status": "ok"}
 
     @r.post("/builds/{bid}/pause")
-    async def pause(bid: int) -> dict[str, str]:
-        store = get_store()
-        row = store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+    def pause(bid: int) -> dict[str, str]:
+        row = read(
+            lambda store: store.writer.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
+        )
         if row is None:
             raise HTTPException(404, "빌드를 찾을 수 없습니다")
         if row[0] not in {"queued", "running"}:
@@ -1435,7 +1443,7 @@ def make_router(
     async def cancel(bid: int) -> dict[str, str]:
         worker = get_worker()
         try:
-            state = worker.request_cancel(get_store(), bid)
+            state = await write(lambda store: worker.request_cancel(store, bid))
             if state != "running":
                 await write(lambda store: worker.finish_cancel(store, bid))
         except LookupError as exc:
@@ -1445,10 +1453,7 @@ def make_router(
         return {"status": "requested"}
 
     @r.get("/builds/{bid}/failures")
-    async def failures(bid: int) -> dict[str, Any]:
-        base = get_store()
-        data_dir, config = base.data_dir, base.config
-
+    def failures(bid: int) -> dict[str, Any]:
         def load(read_store: _ReadOnlyStore) -> dict[str, Any]:
             conn = read_store.writer
             build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
@@ -1496,13 +1501,10 @@ def make_router(
                 items.append(item)
             return {"items": items}
 
-        return await asyncio.to_thread(_read_snapshot, data_dir, config, load)
+        return read(load)
 
     @r.post("/builds/{bid}/retry")
     async def retry_build(bid: int, body: RetryIn) -> dict[str, Any]:
-        base = get_store()
-        data_dir, config = base.data_dir, base.config
-
         def load(read_store: _ReadOnlyStore) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
             conn = read_store.writer
             build = conn.execute("SELECT state FROM build WHERE id=?", (bid,)).fetchone()
@@ -1534,7 +1536,7 @@ def make_router(
                         steps.append((step["kind"], params))
             return state, steps
 
-        state, steps = await asyncio.to_thread(_read_snapshot, data_dir, config, load)
+        state, steps = await asyncio.to_thread(read, load)
         if not steps:
             if state == "failed":
                 worker = get_worker()
@@ -1545,25 +1547,31 @@ def make_router(
 
     @r.post("/setup/complete")
     async def complete() -> dict[str, str]:
-        store = get_store()
-        if not store.writer.execute(
-            "SELECT 1 FROM build WHERE kind='initial' AND (state='done' OR json_extract(params,'$.usable')=1)"
-        ).fetchone():
-            raise HTTPException(409, "첫 물결의 검색 색인을 먼저 완료하세요")
-        await write(lambda own: set_setting(own, "setup.completed_at", now_utc()))
+        def save(store: Store) -> None:
+            if not store.writer.execute(
+                "SELECT 1 FROM build WHERE kind='initial'"
+                " AND (state='done' OR json_extract(params,'$.usable')=1)"
+            ).fetchone():
+                raise HTTPException(409, "첫 물결의 검색 색인을 먼저 완료하세요")
+            set_setting(store, "setup.completed_at", now_utc())
+
+        await write(save)
         return {"status": "ok"}
 
     @r.post("/index/rebuild")
     async def rebuild(body: RebuildIn) -> dict[str, Any]:
-        store = get_store()
-        require_idle(store)
-        try:
-            model = await asyncio.to_thread(validate_model, body.model)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        if not await asyncio.to_thread(cached_model, model):
-            raise HTTPException(409, "새 임베딩 모델을 먼저 준비하세요")
-        require_idle(store)
+        def check() -> str:
+            read(require_idle)
+            try:
+                model = validate_model(body.model)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if not cached_model(model):
+                raise HTTPException(409, "새 임베딩 모델을 먼저 준비하세요")
+            read(require_idle)
+            return model
+
+        model = await asyncio.to_thread(check)
         return await submit("rebuild_index", params={"model": model})
 
     return r

@@ -345,7 +345,11 @@ class BuildWorker:
         self._wake = threading.Event()
         self._pauses: set[int] = set()
         self._cancels: set[int] = set()
+        # 빌드 상태 저장과 멈춤·취소·재개의 순서를 맞춘다. DB에 쓰는 동안 쥐므로 몇 초씩 걸릴 수 있다.
         self._guard = threading.RLock()
+        # 메모리 값만 다루는 짧은 잠금. 이벤트 루프가 부르는 것(사용 기록·상태 확인)은 이것만 쓴다
+        # (응답성 지침). 이 잠금을 쥔 채 `_guard`를 잡거나 DB·파일을 쓰지 않는다.
+        self._memory = threading.RLock()
         self._thread: threading.Thread | None = None
         self._commands: queue.Queue[Callable[[Store], None]] = queue.Queue()
         self._gpu_lease: GpuLease | None = None
@@ -355,13 +359,13 @@ class BuildWorker:
         self._resume_override = False
 
     def activity(self) -> None:
-        with self._guard:
+        with self._memory:
             self._last_activity = self._clock()
             self._resume_override = False
         self.wake()
 
     def _active(self) -> bool:
-        with self._guard:
+        with self._memory:
             return (
                 not self._resume_override
                 and self._last_activity is not None
@@ -373,13 +377,15 @@ class BuildWorker:
 
         다음 사용(메일함·검색·질문)이 오면 지금처럼 다시 자동 일시중지한다(v1.2 파일럿 e2e, 2026-11-26).
         """
-        with self._guard:
-            self._resume_override = True
+        self._override_activity()
         self.wake()
 
-    def resume_now(self, store: Store) -> None:
-        with self._guard:
+    def _override_activity(self) -> None:
+        with self._memory:
             self._resume_override = True
+
+    def resume_now(self, store: Store) -> None:
+        self._override_activity()
         with store.batch() as conn:
             conn.execute(
                 "UPDATE build SET state='queued',pause_reason=NULL WHERE state='paused'"
@@ -388,7 +394,7 @@ class BuildWorker:
         self.wake()
 
     def activity_status(self) -> dict[str, Any]:
-        with self._guard:
+        with self._memory:
             return {
                 "active": self._active(),
                 "resume_in_seconds": max(0, int(600 - (self._clock() - self._last_activity)))
@@ -397,7 +403,7 @@ class BuildWorker:
             }
 
     def gpu_waiting(self, bid: int) -> dict[str, float | str] | None:
-        with self._guard:
+        with self._memory:
             lease = self._gpu_lease
             matched = lease is not None and self._gpu_bid == bid
         if not matched or lease is None:
@@ -435,7 +441,7 @@ class BuildWorker:
             if withdrawn and not (bid in self._pauses or self._active()):
                 raise ValueError("일시정지 또는 실패한 빌드만 재개할 수 있습니다")
             self._pauses.discard(bid)
-            self._resume_override = True
+            self._override_activity()
         if withdrawn:
             self.wake()
             return "withdrawn"
@@ -484,8 +490,8 @@ class BuildWorker:
         self.wake()
 
     def pausing(self, bid: int) -> bool:
-        with self._guard:
-            return bid not in self._cancels and (bid in self._pauses or self._active())
+        # 화면 표시용이라 `_guard`를 기다리지 않는다(집합 포함 확인은 그 자체로 원자적이다).
+        return bid not in self._cancels and (bid in self._pauses or self._active())
 
     def cancel(self, bid: int) -> None:
         with self._guard:
@@ -509,8 +515,8 @@ class BuildWorker:
             return str(row["state"])
 
     def cancelling(self, bid: int) -> bool:
-        with self._guard:
-            return bid in self._cancels
+        # 화면 표시용이라 `_guard`를 기다리지 않는다. 바꾸는 쪽(request_*)이 잠금 안에서 다시 확인한다.
+        return bid in self._cancels
 
     def finish_cancel(self, store: Store, bid: int) -> None:
         try:
@@ -523,7 +529,7 @@ class BuildWorker:
     def clear_pause(self, bid: int) -> None:
         with self._guard:
             self._pauses.discard(bid)
-            self._resume_override = True
+            self._override_activity()
 
     def close(self) -> None:
         self._stop.set()
@@ -604,7 +610,7 @@ class BuildWorker:
             runner = JobRunner(store, jobs)
             lease = getattr(jobs.get("search.index"), "lease", None)
             if isinstance(lease, GpuLease):
-                with self._guard:
+                with self._memory:
                     self._gpu_lease, self._gpu_bid = lease, bid
                 lease.configure_wait(
                     timeout=600 if row["kind"] == "hourly" else 1800,
@@ -725,7 +731,7 @@ class BuildWorker:
             )
             self._failed(store, bid, "빌드를 시작하지 못했습니다. 설정과 가져올 곳을 확인하세요.")
         finally:
-            with self._guard:
+            with self._memory:
                 self._gpu_lease, self._gpu_bid = None, None
             for handler in jobs.values():
                 close = getattr(handler, "close", None)
@@ -858,10 +864,12 @@ class BuildWorker:
                 == "cancelled"
             ):
                 return
-            if reason is None and not self._requested(bid):
+            # 사용 기록은 `_guard` 밖에서도 바뀌므로 한 번만 읽어 판단과 사유가 어긋나지 않게 한다.
+            active = self._active()
+            if reason is None and not (self._stop.is_set() or bid in self._pauses or active):
                 # 멈추는 사이 재개로 멈춤 요청이 철회됐다. running을 유지해 다음 차례에 이어 한다.
                 return
-            reason = "user" if bid in self._pauses else "user_active" if self._active() else reason
+            reason = "user" if bid in self._pauses else "user_active" if active else reason
             # 정상 서버 종료도 재기동 때 자동으로 이어 하도록 running을 유지한다.
             with store.batch() as conn:
                 conn.execute(

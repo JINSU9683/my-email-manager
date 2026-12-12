@@ -158,24 +158,21 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
         return {"reranker": body.reranker}
 
     @router.post("/search/evaluation/run")
-    async def evaluate(body: EvaluationInput) -> dict[str, Any]:
-        def execute() -> dict[str, Any]:
-            with closing(session_store()) as store, closing(eval_store()) as evaluation:
-                try:
-                    return run_evaluation(
-                        store.writer,
-                        runtime.service(store.writer),
-                        eval_conn=evaluation.writer,
-                        mode=body.mode,
-                        rewrite=body.rewrite,
-                        rerank=body.rerank,
-                        source=body.source,
-                        settings={"configuration": runtime.configuration(store.writer)},
-                    )
-                except ValueError as exc:
-                    raise HTTPException(422, "평가 세트와 검색 설정을 확인하세요") from exc
-
-        return await asyncio.to_thread(execute)
+    def evaluate(body: EvaluationInput) -> dict[str, Any]:
+        with closing(session_store()) as store, closing(eval_store()) as evaluation:
+            try:
+                return run_evaluation(
+                    store.writer,
+                    runtime.service(store.writer),
+                    eval_conn=evaluation.writer,
+                    mode=body.mode,
+                    rewrite=body.rewrite,
+                    rerank=body.rerank,
+                    source=body.source,
+                    settings={"configuration": runtime.configuration(store.writer)},
+                )
+            except ValueError as exc:
+                raise HTTPException(422, "평가 세트와 검색 설정을 확인하세요") from exc
 
     @router.get("/search/evaluation/recent")
     def recent() -> dict[str, Any]:
@@ -183,23 +180,18 @@ def make_router(get_store: Callable[[], Store], runtime: SearchRuntime) -> APIRo
             return {"items": recent_results(store.writer)}
 
     @router.post("/search/evaluation/candidates")
-    async def candidates(body: CandidateInput) -> dict[str, Any]:
-        data_dir = get_store().data_dir
-
-        def execute() -> dict[str, Any]:
-            store = Store(data_dir, config=get_store().config)
-            try:
-                gateway = LlmGateway(WindowsCredentialStore(), config=store.config)
-                return {"items": generate_candidates(store.writer, gateway, count=body.count)}
-            except CandidateError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            except Exception as exc:
-                # 예외에 모델 응답이나 메일이 들어 있을 수 있어 응답·로그에 복제하지 않는다.
-                raise HTTPException(422, LLM_FAILED) from exc
-            finally:
-                store.close()
-
-        return await asyncio.to_thread(execute)
+    def candidates(body: CandidateInput) -> dict[str, Any]:
+        store = session_store()
+        try:
+            gateway = LlmGateway(WindowsCredentialStore(), config=store.config)
+            return {"items": generate_candidates(store.writer, gateway, count=body.count)}
+        except CandidateError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            # 예외에 모델 응답이나 메일이 들어 있을 수 있어 응답·로그에 복제하지 않는다.
+            raise HTTPException(422, LLM_FAILED) from exc
+        finally:
+            store.close()
 
     @router.get("/search/evaluation/questions")
     def questions(source: Literal["sample", "user"] | None = None) -> dict[str, Any]:
