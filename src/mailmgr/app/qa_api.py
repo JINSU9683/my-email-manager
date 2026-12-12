@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import closing
 from dataclasses import asdict
@@ -91,8 +90,7 @@ def _missing() -> HTTPException:
     return HTTPException(404, "질문 대화 또는 턴을 찾을 수 없습니다")
 
 
-def _describe_turn(store: Store, conn: sqlite3.Connection, turn: dict[str, Any]) -> dict[str, Any]:
-    reader = QaReader(conn, store.data_dir, store.config)
+def _describe_turn(reader: QaReader, turn: dict[str, Any]) -> dict[str, Any]:
     citations = turn["citations"]
     mail_ids = list(
         dict.fromkeys(
@@ -138,7 +136,7 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             raise _missing()
         store = get_store()
         with closing(store.reader()) as conn:
-            return _describe_turn(store, conn, turn)
+            return _describe_turn(QaReader(conn, store.data_dir, store.config), turn)
 
     @router.get("/conversations")
     def conversations() -> dict[str, Any]:
@@ -153,7 +151,8 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             if value is None:
                 raise _missing()
         with closing(store.reader()) as mail:
-            value["turns"] = [_describe_turn(store, mail, turn) for turn in value["turns"]]
+            reader = QaReader(mail, store.data_dir, store.config)
+            value["turns"] = [_describe_turn(reader, turn) for turn in value["turns"]]
         return value
 
     @router.patch("/conversations/{conversation_id}")

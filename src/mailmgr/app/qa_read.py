@@ -19,11 +19,11 @@ from ruamel.yaml.error import YAMLError
 from mailmgr.core.config import ConfigStore, default_config_store
 from mailmgr.core.config.profile import load_profile
 from mailmgr.core.config.start_date import cutoff_literal, load_cutoff
-from mailmgr.core.contacts import contact_fields, field_changes, is_department
+from mailmgr.core.contacts import SignatureFields, contact_fields, field_changes, is_department
 from mailmgr.core.markdown.documents import label
 from mailmgr.core.store import BlobStore
 from mailmgr.core.store.db import BLOB_DIR
-from mailmgr.core.store.quote_links import eligible_since
+from mailmgr.core.store.quote_links import MAIL_STAMP, restored_carried_since
 from mailmgr.features.attachments.qa_read import doc_versions, extracted_text, image_info
 from mailmgr.features.ingestion.mailbox import mailbox_filter
 from mailmgr.features.ingestion.merge import representative, representative_mail
@@ -208,20 +208,44 @@ class QaReader:
         self.now = now
         self.config = config or default_config_store()
         self._okf_root = (data_dir / "okf").resolve()
-        self.cte = (
-            "WITH target AS NOT MATERIALIZED (SELECT i.*,s.state FROM ("  # noqa: S608 - 기능별 고정 SQL
+        self._cutoff = load_cutoff(self.config)
+        self._carried: tuple[tuple[int, int], str] | None = None
+        # 검색에서 시작일을 통과한 복원 근거는 번호로 다시 읽어 검증할 수 있어야 한다. 그 복원 메일 번호는
+        # _scope_args가 따로 계산해 첫 바인딩 값(JSON 배열)으로 준다. 재귀 조회를 여기에 중첩하면 조회마다
+        # 인용 사슬 전체를 다시 훑는다.
+        self._cte = (
+            "WITH target AS NOT MATERIALIZED (SELECT m.*,s.state FROM ("  # noqa: S608 - 기능별 고정 SQL
             + mail_relation()
-            + ") i JOIN ("
+            + ") m JOIN ("
             + mailbox_states()
-            + ") s ON s.mail_id=i.id"
-            # 검색에서 시작일을 통과한 복원 근거는 번호로 다시 읽어 검증할 수 있어야 한다.
+            + ") s ON s.mail_id=m.id"
             + (
-                " WHERE i.id IN (" + eligible_since(cutoff_literal(cutoff)) + ")"
-                if (cutoff := load_cutoff(self.config))
+                f" WHERE ({MAIL_STAMP})>={cutoff_literal(self._cutoff)}"  # noqa: S608
+                " OR (m.is_restored=1 AND m.id IN (SELECT value FROM json_each(?)))"
+                if self._cutoff
                 else ""
             )
             + ") "
         )
+
+    def _scope_args(self) -> tuple[str, ...]:
+        """`_cte`의 바인딩 값. 시작일이 있으면 기간 안 실제 메일이 실은 복원 메일 번호다.
+
+        질문 하나가 몇 분 동안 이 리더를 쓰므로, 그 사이 다른 연결이 커밋했거나 이 연결이 썼으면
+        다시 계산한다.
+        """
+        if self._cutoff is None:
+            return ()
+        # 계산 전에 읽는다: 그 사이 커밋이 생기면 다음 조회가 다시 계산한다.
+        revision = (int(self.conn.execute("PRAGMA data_version").fetchone()[0]), self.conn.total_changes)
+        if self._carried is None or self._carried[0] != revision:
+            rows = self.conn.execute(restored_carried_since("?"), (self._cutoff,))
+            self._carried = revision, json.dumps([int(row[0]) for row in rows])
+        return (self._carried[1],)
+
+    def _query(self, sql: str, args: Sequence[Any] = ()) -> sqlite3.Cursor:
+        """질문 대상 메일(`target`)에 대한 조회."""
+        return self.conn.execute(self._cte + sql, (*self._scope_args(), *args))
 
     def identity(self) -> Identity:
         value = owner_identity(self.conn, self.config)
@@ -295,19 +319,11 @@ class QaReader:
         )
 
     def _select(self, where: str, args: Sequence[Any], tail: str = "") -> list[sqlite3.Row]:
-        return self.conn.execute(
-            self.cte + "SELECT m.* FROM target m WHERE " + where + tail,  # noqa: S608 - 고정 SQL, 값 바인딩
-            args,
-        ).fetchall()
+        return self._query("SELECT m.* FROM target m WHERE " + where + tail, args).fetchall()  # noqa: S608
 
     def count_mails(self, query: MailQuery) -> int:
         where, args = self._where(query)
-        return int(
-            self.conn.execute(
-                self.cte + "SELECT COUNT(*) FROM target m WHERE " + where,  # noqa: S608 - 고정 SQL, 값 바인딩
-                args,
-            ).fetchone()[0]
-        )
+        return int(self._query("SELECT COUNT(*) FROM target m WHERE " + where, args).fetchone()[0])  # noqa: S608
 
     def list_mails(
         self, query: MailQuery, *, newest_first: bool = True, limit: int = 20, offset: int = 0
@@ -324,10 +340,7 @@ class QaReader:
         where, args = self._where(query)
         return frozenset(
             row[0]
-            for row in self.conn.execute(
-                self.cte + "SELECT m.id FROM target m WHERE " + where,  # noqa: S608 - 고정 SQL, 값 바인딩
-                args,
-            )
+            for row in self._query("SELECT m.id FROM target m WHERE " + where, args)  # noqa: S608 - 값 바인딩
         )
 
     def mail_details(self, mail_ids: Sequence[int]) -> dict[int, MailDetails]:
@@ -361,15 +374,15 @@ class QaReader:
         }[by]
         if by != "sender":
             order = "key" if by == "date" else "n DESC,key"
-            rows = self.conn.execute(
-                self.cte + f"SELECT {key} AS key,COUNT(*) AS n FROM target m"  # noqa: S608 - 고정 SQL, 값 바인딩
+            rows = self._query(
+                f"SELECT {key} AS key,COUNT(*) AS n FROM target m"  # noqa: S608 - 고정 SQL, 값 바인딩
                 f" WHERE {where} GROUP BY key ORDER BY {order}",
                 args,
             ).fetchall()
             return [MailGroup(r["key"] or "", int(r["n"])) for r in rows]
         # 보낸 사람별이면 그 주소로 가장 많이 쓴 이름을 함께 보인다.
-        rows = self.conn.execute(
-            self.cte + f"SELECT {key} AS key,m.sender_name AS name,COUNT(*) AS n FROM target m"  # noqa: S608
+        rows = self._query(
+            f"SELECT {key} AS key,m.sender_name AS name,COUNT(*) AS n FROM target m"  # noqa: S608
             f" WHERE {where} GROUP BY key,m.sender_name",
             args,
         ).fetchall()
@@ -514,9 +527,8 @@ class QaReader:
         values = [k for k in keys for _ in range(2)]
         skip = {d.lower() for d in exclude}
         counts: dict[str, set[int]] = {}
-        rows = self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL, 값 바인딩
-            + "SELECT m.id,m.sender_address AS address FROM target m JOIN mail_body b ON b.mail_id=m.id"
+        rows = self._query(
+            "SELECT m.id,m.sender_address AS address FROM target m JOIN mail_body b ON b.mail_id=m.id"  # noqa: S608
             " WHERE " + clause + " UNION ALL SELECT m.id,r.address FROM target m"
             " JOIN mail_body b ON b.mail_id=m.id JOIN recipient r ON r.mail_id=m.id AND r.kind IN ('to','cc')"
             " WHERE " + clause,
@@ -558,8 +570,7 @@ class QaReader:
             keyword, vector = self.people.keyword(text), self.people.similar(text)
         else:
             # 주소록 색인이 아직 없으면 이름·주소·서명 칸의 글자 포함으로 찾고, 맞은 낱말이 많은 순으로 둔다.
-            scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
-            entries = signature_entries(self.conn, scope, prefix=self.cte)
+            entries = self._signatures()
             texts = {
                 # 예전 칸 값도 넣어 "과장"으로 물어도 지금은 책임매니저인 사람을 찾는다.
                 address: " ".join(
@@ -573,11 +584,16 @@ class QaReader:
         ranked = [a for a in merge_candidates(keyword, vector, exact) if a not in skip and self._in_scope(a)]
         return [r for a in ranked[:limit] if (r := self.contact(a)) is not None], len(ranked)
 
+    def _signatures(
+        self, addresses: Sequence[str] | None = None
+    ) -> dict[str, list[tuple[SignatureFields, str | None, int]]]:
+        scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
+        return signature_entries(self.conn, scope, self._scope_args(), prefix=self._cte, addresses=addresses)
+
     def _in_scope(self, address: str) -> bool:
         return (
-            self.conn.execute(
-                self.cte  # noqa: S608 - 고정 SQL
-                + "SELECT 1 FROM target m WHERE lower(m.sender_address)=?"
+            self._query(
+                "SELECT 1 FROM target m WHERE lower(m.sender_address)=?"
                 " UNION ALL SELECT 1 FROM recipient r JOIN target m ON m.id=r.mail_id"
                 " WHERE r.kind IN ('to','cc') AND lower(r.address)=? LIMIT 1",
                 (address, address),
@@ -591,12 +607,10 @@ class QaReader:
         if row is None or not self._in_scope(address):
             return None
         names = tuple(json.loads(row[0] or "[]"))
-        scope = "EXISTS (SELECT 1 FROM target t WHERE t.id={})"
-        entries = signature_entries(self.conn, scope, prefix=self.cte, addresses=[address])
+        entries = self._signatures([address])
         fields, evidence = contact_fields(entries.get(address, []), names)
-        threads = self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL
-            + "SELECT m.thread_id,COALESCE(t.title,''),COUNT(*) AS n,MAX(COALESCE(m.time,'')) AS at"
+        threads = self._query(
+            "SELECT m.thread_id,COALESCE(t.title,''),COUNT(*) AS n,MAX(COALESCE(m.time,'')) AS at"
             " FROM target m JOIN thread t ON t.id=m.thread_id"
             " WHERE lower(m.sender_address)=?"
             # 카드가 있는 스레드만(2026-12-05 사용자 결정): 답의 thread:번호가 카드 화면으로 열려야 한다.
@@ -668,9 +682,8 @@ class QaReader:
         card_summary = thread_card_summary(self.conn, thread_id)
         if card_summary is None:
             return None
-        row = self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL
-            + "SELECT m.*,t.title,COUNT(*) OVER () AS mail_count,"
+        row = self._query(
+            "SELECT m.*,t.title,COUNT(*) OVER () AS mail_count,"
             " FIRST_VALUE(m.time) OVER (ORDER BY COALESCE(m.sent_at,m.time),m.id) AS first_date"
             " FROM target m JOIN thread t ON t.id=m.thread_id WHERE m.thread_id=?"
             " ORDER BY COALESCE(m.sent_at,m.time) DESC,m.id DESC LIMIT 1",
@@ -712,9 +725,8 @@ class QaReader:
     def _related(self, tid: int, rows: Sequence[MailRow]) -> tuple[RelatedThread, ...]:
         """대상 메일이 있는 다른 스레드 중 대화 키·첨부·제목 낱말로 이어진 것(최대 5개)."""
         threads: dict[int, list[sqlite3.Row]] = {}
-        for r in self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL
-            + "SELECT m.id,m.thread_id,m.subject,m.time,COALESCE(m.sent_at,m.time) AS sent FROM target m"
+        for r in self._query(
+            "SELECT m.id,m.thread_id,m.subject,m.time,COALESCE(m.sent_at,m.time) AS sent FROM target m"
             " WHERE m.thread_id IS NOT NULL AND m.thread_id!=? ORDER BY sent,m.id",
             (tid,),
         ):
@@ -947,9 +959,8 @@ class QaReader:
         return mid, item["blob_hash"]
 
     def okf_names(self, *, include_virtual: bool = False) -> tuple[OkfName, ...]:
-        visible = self.conn.execute(
-            self.cte  # noqa: S608 - 고정 SQL
-            + "SELECT id,thread_id,subject,COALESCE(sent_at,time,created_at) AS date FROM target"
+        visible = self._query(
+            "SELECT id,thread_id,subject,COALESCE(sent_at,time,created_at) AS date FROM target ORDER BY id"
         )
         rows = visible.fetchall()
         dated = {row["id"]: (row["date"], row["thread_id"]) for row in rows}
