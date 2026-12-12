@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from mailmgr.app import reset
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.reset import REQUEST_FILE, RESTART_EXIT, apply_pending_reset, request_reset
@@ -74,6 +75,32 @@ def test_reset_rejects_foreign_origin(tmp_path: Path) -> None:
         )
         assert response.status_code == 403
     assert not (tmp_path / REQUEST_FILE).exists()
+
+
+def test_folder_sizes_are_measured_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """설정 → 일반을 열 때마다 폴더 전체를 훑지 않는다(회사 PC에서 매번 6~16초, 2026-12-13)."""
+    data = tmp_path / "MailManager"
+    _seed(data)
+    request_reset(data, now="t")
+    apply_pending_reset(data, None, stamp=STAMP)
+    backup = f"MailManager.before-reset-{STAMP}"
+    measured: list[str] = []
+    real = reset.folder_size
+
+    def counted(path: Path) -> int:
+        measured.append(path.name)
+        return real(path)
+
+    monkeypatch.setattr(reset, "folder_size", counted)
+    app, _ = _app(data)
+    with TestClient(app, base_url=BASE) as client:
+        first, second = (client.get("/api/reset").json() for _ in range(2))
+        assert sorted(measured) == sorted(["MailManager", backup])
+        assert first["data_bytes"] == second["data_bytes"] > 0
+        assert first["backups"] == second["backups"] == [{"name": backup, "bytes": real(tmp_path / backup)}]
+        # 지운 폴더는 기억한 크기가 있어도 바로 사라진다.
+        assert client.post("/api/reset/backups/delete", json={"name": backup}).status_code == 200
+        assert client.get("/api/reset").json()["backups"] == []
 
 
 def test_start_initial_after_swap(tmp_path: Path) -> None:

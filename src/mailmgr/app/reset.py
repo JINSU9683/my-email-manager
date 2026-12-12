@@ -14,9 +14,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -330,18 +332,39 @@ def _carry(conn: sqlite3.Connection) -> int:
     return int(row[0])
 
 
-def _size(path: Path) -> int:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+def folder_size(path: Path) -> int:
+    """폴더 안 파일 크기의 합. 세는 동안 지워진 파일은 건너뛴다.
+
+    하위 폴더(첨부·메일 Markdown)는 폴더 목록에 적힌 크기를 쓴다. 파일마다 따로 물으면 실사용 PC에서
+    6~16초 걸린다. 맨 위에 있는 DB는 서버가 열어 두어 목록의 크기가 늦게 바뀌므로 파일에 직접 묻는다.
+    """
+    total, folders = 0, [path]
+    while folders:
+        folder = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            folders.append(Path(entry.path))
+                        elif entry.is_file():
+                            exact = folder == path
+                            total += (Path(entry.path).stat() if exact else entry.stat()).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
 
 
-def backups(data_dir: Path) -> list[tuple[str, int]]:
+def backups(data_dir: Path, size: Callable[[Path], int] = folder_size) -> list[tuple[str, int]]:
     """초기화 전 데이터 폴더들(이름, 바이트), 오래된 것부터."""
     folder, _ = _paths(data_dir)
     pattern = _backup_pattern(folder)
     if not folder.parent.exists():
         return []
     found = sorted(p for p in folder.parent.iterdir() if p.is_dir() and pattern.fullmatch(p.name))
-    return [(p.name, _size(p)) for p in found]
+    return [(p.name, size(p)) for p in found]
 
 
 def delete_backup(data_dir: Path, name: str) -> None:

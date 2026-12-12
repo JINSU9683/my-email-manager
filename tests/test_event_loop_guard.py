@@ -1,11 +1,13 @@
 """API가 이벤트 루프에서 설정 파일·DB·자격 증명을 읽거나 쓰지 않는지 확인한다(응답성 지침).
 
 회사 PC에서 화면 하나를 열 때마다 서버 전체가 멈췄다(2026-12-12 진단). 시간은 PC마다 달라 시험으로 잡히지
-않으므로 두 가지를 직접 본다. `async def` 경로는 아래 목록에 있는 것뿐이고, 그 경로도 루프에서 읽지 않는다.
+않으므로 두 가지를 직접 본다. 루프에서 도는 코드(`async def` 경로와 그 밖의
+`async def`)는 아래 두 목록에 있는 것뿐이고, 그 코드도 루프에서 읽지 않는다.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
 import threading
@@ -21,6 +23,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
+import mailmgr
 from mailmgr.app import server
 from mailmgr.app.build import api as build_api
 from mailmgr.app.build.models import ModelDownloads
@@ -32,6 +35,7 @@ from mailmgr.core.config.store import ConfigStore
 from mailmgr.core.llm import LlmGateway, WindowsCredentialStore
 from mailmgr.core.store import Store
 from mailmgr.core.store import db as store_db
+from mailmgr.features.qa.runner import QaRunner
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,28 @@ ASYNC_ROUTES: dict[tuple[str, str], Call] = {
     ("POST", "/api/index/rebuild"): Call({"confirmed": True, "model": "nlpai-lab/KURE-v3"}),
     ("POST", "/api/quote-failures/reparse"): Call({"mail_ids": [1]}, sql=QUOTE),
 }
+
+# 경로가 아니면서 루프에서 도는 `async def`. 경로 함수가 `def`여도 그 안의 스트림 본문은 루프에서 돈다
+# (질문 진행 스트림이 0.1초마다 DB를 열어 회사 PC에서 서버 전체가 0.6초 멈췄다, 2026-12-13).
+# 파일·DB·설정·자격 증명은 스레드로 넘긴 것을 확인하고 더한다.
+COROUTINES = {
+    "app/build/api.py:make_router.lifespan",
+    "app/build/api.py:make_router.perform_test",
+    "app/build/api.py:make_router.submit",
+    "app/build/api.py:make_router.write",
+    "app/build/api.py:write_via",
+    "app/observability.py:ActivityMiddleware.__call__",
+    "app/observability.py:ActivityMiddleware.__call__.counted",
+    "app/qa_api.py:make_router.event_stream.stream",
+    "app/search_api.py:make_router.execute_search",
+    "app/search_api.py:make_router.execute_search.disconnected",
+    "app/security.py:LocalOnlyMiddleware.__call__",
+    "app/server.py:create_app.broken_config",
+    "app/server.py:create_app.lifespan",
+    "app/server.py:create_app.validation_error",
+    "core/llm/gateway.py:LlmGateway.atest_endpoint",
+}
+ROUTE_METHODS = {"get", "post", "put", "patch", "delete"}
 
 
 class LoopReads:
@@ -189,6 +215,60 @@ def test_only_listed_routes_are_async(app: FastAPI) -> None:
         "(docs/responsiveness-policy.md). `await`가 꼭 필요하면 ASYNC_ROUTES에 확인용 요청과 함께 더한다."
     )
     assert ASYNC_ROUTES.keys() - found == set(), "이제 `async def`가 아닌 경로는 목록에서 뺀다."
+
+
+def coroutines(node: ast.AST, names: tuple[str, ...] = ()) -> Iterator[str]:
+    """경로로 등록하지 않은 `async def`의 이름(감싼 함수·클래스 포함)."""
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            yield from coroutines(child, names)
+            continue
+        inner = (*names, child.name)
+        if isinstance(child, ast.AsyncFunctionDef) and not any(
+            isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in ROUTE_METHODS
+            for d in child.decorator_list
+        ):
+            yield ".".join(inner)
+        yield from coroutines(child, inner)
+
+
+def test_only_listed_coroutines_run_on_the_event_loop() -> None:
+    root = Path(mailmgr.__file__).parent
+    found = {
+        f"{path.relative_to(root).as_posix()}:{name}"
+        for path in root.rglob("*.py")
+        for name in coroutines(ast.parse(path.read_text(encoding="utf-8")))
+    }
+    assert found - COROUTINES == set(), (
+        "이 `async def`는 이벤트 루프에서 돈다. 파일·DB·설정 접근을 `asyncio.to_thread`로 넘겼는지 확인하고"
+        " COROUTINES에 더한다(docs/responsiveness-policy.md)."
+    )
+    assert COROUTINES - found == set(), "없어진 `async def`는 목록에서 뺀다."
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("status", "/api/qa/turns/1/events"),
+        ("compaction_status", "/api/qa/conversations/1/compact/events"),
+    ],
+)
+def test_progress_streams_do_not_read_on_the_event_loop(
+    client: TestClient, reads: LoopReads, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
+    """실행 상태는 DB를 열거나, DB를 쓰는 동안 쥐는 실행기 잠금을 기다린다. 스트림이 되풀이해 부른다."""
+    states = iter(
+        [
+            {"status": "running", "events": []},
+            {"status": "running", "events": [{"seq": 1, "type": "stage"}]},
+            {"status": "done", "events": [{"seq": 1, "type": "stage"}, {"seq": 2, "type": "end"}]},
+        ]
+    )
+    monkeypatch.setattr(QaRunner, method, reads.watch(lambda self, _id: next(states), "실행 상태"))
+    response = client.get(path)
+    assert response.status_code == 200, response.text
+    assert [line for line in response.text.splitlines() if line.startswith("id:")] == ["id: 1", "id: 2"]
+    assert reads.found == []
 
 
 @pytest.mark.parametrize(

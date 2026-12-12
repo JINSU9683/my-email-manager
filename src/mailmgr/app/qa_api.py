@@ -270,7 +270,8 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             cursor, heartbeat = after, monotonic()
             try:
                 while not await request.is_disconnected():
-                    turn = status()
+                    # 스트림 본문은 이벤트 루프에서 돈다. 상태 읽기는 DB를 열고 실행기 잠금을 기다린다.
+                    turn = await asyncio.to_thread(status)
                     if turn is None:
                         return
                     for value in turn["events"]:

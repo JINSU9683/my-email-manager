@@ -20,6 +20,7 @@ from mailmgr.app.reset import (
     apply_pending_reset,
     backups,
     delete_backup,
+    folder_size,
     pending_reset,
     request_reset,
 )
@@ -405,6 +406,18 @@ def test_sibling_paths_for_trailing_separator(old: Path) -> None:
     outcome = apply_pending_reset(Path(str(old) + "\\"), None, stamp=STAMP)
     assert outcome is not None and outcome.backup.parent == old.parent
     _final_state(old)
+
+
+def test_folder_size_counts_nested_files_and_open_files(tmp_path: Path) -> None:
+    (tmp_path / "blobs" / "ab").mkdir(parents=True)
+    (tmp_path / "blobs" / "ab" / "x").write_bytes(b"1" * 1000)
+    (tmp_path / "blobs" / "y").write_bytes(b"1" * 200)
+    # 서버가 열어 둔 DB는 폴더 목록에 적힌 크기가 늦게 바뀐다. 파일에 직접 물어야 맞다.
+    with (tmp_path / "mail.db").open("wb") as db:
+        db.write(b"1" * 30)
+        db.flush()
+        assert folder_size(tmp_path) == 1230
+    assert folder_size(tmp_path / "none") == 0
 
 
 def test_backups_listing_and_delete(old: Path) -> None:

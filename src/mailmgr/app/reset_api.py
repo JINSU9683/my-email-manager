@@ -6,17 +6,22 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 
+from mailmgr.app import reset
+from mailmgr.app.build.cache import SummaryCache
 from mailmgr.app.config import Settings
 from mailmgr.app.reset import backups, delete_backup, pending_reset, request_reset
 from mailmgr.core.store import Store
 from mailmgr.core.store.db import now_utc
 
 ERROR_FILE = "reset-error.json"
+# 폴더 크기는 어림값이면 되고 재는 데 폴더 전체를 훑는다. 한 번 잰 값을 이 시간 동안 쓴다.
+SIZE_TTL_S = 3600.0
 
 
 class ResetIn(BaseModel):
@@ -32,31 +37,30 @@ def restartable() -> bool:
     return os.environ.get("MAILMGR_RESTARTABLE") == "1"
 
 
-def _size(path: Any) -> int:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-
-
 def reset_router(
     get_store: Callable[[], Store], settings: Settings, request_restart: Callable[[], None]
 ) -> APIRouter:
     r = APIRouter(prefix="/api/reset")
+    sizes = SummaryCache(SIZE_TTL_S)
+
+    def size(path: Path) -> int:
+        return sizes.get_or_compute(None, path, lambda: reset.folder_size(path))
 
     @r.get("")
     def status() -> dict[str, Any]:
-        # 데이터 폴더를 모두 훑어 크기를 잰다. 요청 스레드에서 따로 연 읽기 연결만 쓴다.
         with closing(get_store().reader()) as conn:
             mails = int(conn.execute("SELECT COUNT(*) FROM mail").fetchone()[0])
             row = conn.execute("SELECT value FROM setting WHERE key='reset.last'").fetchone()
         error = settings.data_dir / ERROR_FILE
         blocked = json.loads(error.read_text(encoding="utf-8"))["message"] if error.exists() else None
-        found = backups(settings.data_dir)
+        found = backups(settings.data_dir, size)
         return {
             "pending": pending_reset(settings.data_dir),
             "restartable": restartable(),
             "data_dir": str(settings.data_dir),
-            "data_bytes": _size(settings.data_dir),
+            "data_bytes": size(settings.data_dir),
             "mails": mails,
-            "backups": [{"name": name, "bytes": size} for name, size in found],
+            "backups": [{"name": name, "bytes": bytes_} for name, bytes_ in found],
             "last": json.loads(row[0]) if row else None,
             "blocked": blocked,
         }
