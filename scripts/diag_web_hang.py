@@ -254,6 +254,11 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
     sources = sum(p for p in parts if p is not None)
     say(f"  → 응답 시간 약 {sources:.0f}ms · 캐시가 없으면 약 {sources + (backlog_ms or 0):.0f}ms")
     say("  backlog 캐시는 DB에 커밋이 있으면 버린다. 가져오는 동안에는 거의 매번 다시 센다")
+    # 화면은 앞 응답을 받은 뒤 다음 요청을 보내고 같은 집계는 한 번만 계산하므로 느려도 요청이 쌓이지 않는다.
+    verdict = "예" if current >= 1000 else "아니오"
+    say(f" ⇒ 가져오기 화면 1초 갱신의 응답이 1초를 넘는가: {verdict} (캐시가 있을 때 {current:.0f}ms)")
+
+    say(" 판단함·메일함")
 
     def decisions() -> None:
         for request in conn.execute(
@@ -262,10 +267,6 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
             conn.execute(DECISIONS_SQL, (request[0], cutoff, cutoff)).fetchall()
 
     measure("/api/decisions 읽기 부분(쓰기 대기 제외)", decisions)
-    # 화면은 앞 응답을 받은 뒤 다음 요청을 보내고 같은 집계는 한 번만 계산하므로 느려도 요청이 쌓이지 않는다.
-    verdict = "예" if current >= 1000 else "아니오"
-    say(f" ⇒ 가져오기 화면 1초 갱신의 응답이 1초를 넘는가: {verdict} (캐시가 있을 때 {current:.0f}ms)")
-
     query = MailboxQuery(conn, store.config)
     measure("/api/mailbox 첫 쪽(스레드 보기)", lambda: query.page(MailboxFilter(view="thread"), None))
     measure("/api/mailbox 첫 쪽(메일 보기)", lambda: query.page(MailboxFilter(view="mail"), None))
