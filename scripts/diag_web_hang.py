@@ -224,7 +224,7 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
     say("[3] 서버 내부 계산 시간(이 PC에서 같은 함수를 직접 실행, 3회)")
     cutoff = load_cutoff(store.config)
     ids = [int(row[0]) for row in conn.execute(CURRENT_SQL)]
-    say(f" 이벤트 루프에서 도는 API(이 시간 동안 서버 전체가 다른 요청을 못 받는다) · 빌드 {len(ids)}건 기준")
+    say(f" 요청 스레드에서 도는 API(읽기 연결을 따로 열어 그 요청만 느리다) · 빌드 {len(ids)}건 기준")
 
     say(" /api/builds/current (가져오기 화면이 실행 중 1초, 평소 5초마다)")
     parts: list[float | None] = []
@@ -233,7 +233,7 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
     def count() -> None:
         pending[0] = pending_pipeline_count(conn, cutoff=cutoff)
 
-    parts.append(measure("pending_pipeline_count", count))
+    pending_ms = measure("pending_pipeline_count(30초 캐시가 없을 때)", count)
     parts.append(
         measure(
             f"build_status x{len(ids)}",
@@ -243,19 +243,17 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
     parts.append(measure("stage_progress", lambda: stage_progress(conn, ids[0] if ids else None, {})))
     parts.append(measure("recent_build_errors", lambda: recent_build_errors(conn)))
     current = sum(p for p in parts if p is not None)
-    say(f"  → 합계 약 {current:.0f}ms")
+    say(f"  → 응답 시간 약 {current:.0f}ms · 캐시가 없으면 약 {current + (pending_ms or 0):.0f}ms")
 
-    say(" /api/sources (가져오기 화면: builds/current 응답이 올 때마다 함께 부른다)")
+    say(" /api/sources (가져오기 화면: 처음·빌드 상태가 바뀔 때·30초마다)")
+    backlog_ms = measure("backlog(AI 정리 대기 수, 캐시가 없을 때)", lambda: backlog(conn, store.config))
     parts = [
-        measure("backlog(AI 정리 대기 수)", lambda: backlog(conn, store.config)),
         measure("출처별 메일 수", lambda: conn.execute(SOURCES_SQL).fetchall()),
         measure("office_pending", lambda: office_pending(store)),
     ]
     sources = sum(p for p in parts if p is not None)
-    say(f"  → 합계 약 {sources:.0f}ms")
-
-    say(" 기타 루프 API")
-    measure("/api/health 조회", lambda: conn.execute(HEALTH_SQL).fetchall())
+    say(f"  → 응답 시간 약 {sources:.0f}ms · 캐시가 없으면 약 {sources + (backlog_ms or 0):.0f}ms")
+    say("  backlog 캐시는 DB에 커밋이 있으면 버린다. 가져오는 동안에는 거의 매번 다시 센다")
 
     def decisions() -> None:
         for request in conn.execute(
@@ -264,14 +262,19 @@ def compute_times(conn: sqlite3.Connection, store: Any) -> None:
             conn.execute(DECISIONS_SQL, (request[0], cutoff, cutoff)).fetchall()
 
     measure("/api/decisions 읽기 부분(쓰기 대기 제외)", decisions)
-    loop = current + sources
-    verdict = "넘음 → 요청이 쌓이기 시작한다" if loop >= 1000 else "안 넘음"
-    say(f" ⇒ 가져오기 화면 1초 폴링 한 번의 루프 점유 약 {loop:.0f}ms (1000ms 기준 {verdict})")
+    # 화면은 앞 응답을 받은 뒤 다음 요청을 보내고 같은 집계는 한 번만 계산하므로 느려도 요청이 쌓이지 않는다.
+    verdict = "예" if current >= 1000 else "아니오"
+    say(f" ⇒ 가져오기 화면 1초 갱신의 응답이 1초를 넘는가: {verdict} (캐시가 있을 때 {current:.0f}ms)")
 
-    say(" 스레드풀에서 도는 API(그 요청만 느리다)")
     query = MailboxQuery(conn, store.config)
     measure("/api/mailbox 첫 쪽(스레드 보기)", lambda: query.page(MailboxFilter(view="thread"), None))
     measure("/api/mailbox 첫 쪽(메일 보기)", lambda: query.page(MailboxFilter(view="mail"), None))
+
+    say(" 이벤트 루프에서 도는 API(이 시간 동안 서버 전체가 다른 요청을 못 받는다)")
+    health = measure("/api/health 조회", lambda: conn.execute(HEALTH_SQL).fetchall())
+    if health is not None:
+        verdict = "예" if health >= STALL_MS else "아니오"
+        say(f" ⇒ 상태 확인 한 번이 루프를 {STALL_MS}ms 넘게 잡는가: {verdict}")
 
 
 # ---------------------------------------------------------------- 3-2. 느린 집계 쪼개 재기
@@ -820,6 +823,47 @@ def read_json_lines(paths: list[Path]) -> list[dict[str, Any]]:
     return items
 
 
+def timings(records: list[dict[str, Any]]) -> None:
+    """느린 요청(slow_request)·적재의 긴 쓰기(slow_write)·요청 쪽 쓰기 대기(write_wait) 집계."""
+    slow: defaultdict[str, list[float]] = defaultdict(list)
+    recent: defaultdict[str, list[str]] = defaultdict(list)
+    held: defaultdict[str, list[float]] = defaultdict(list)
+    waits: defaultdict[str, list[float]] = defaultdict(list)
+    timeouts: Counter[str] = Counter()
+    for record in records:
+        event = str(record.get("event", ""))
+        if event == "slow_request":
+            key = f"{record.get('method', '')} {record.get('route', '')}"
+            slow[key].append(float(record.get("seconds", 0)) * 1000)
+            recent[key].append(str(record.get("time", ""))[:19])
+        elif event == "slow_write":
+            held[str(record.get("category", ""))].append(float(record.get("seconds", 0)) * 1000)
+        elif event == "write_wait":
+            key = str(record.get("category", ""))
+            waits[key].append(float(record.get("waited_seconds", 0)) * 1000)
+            if record.get("detail") == "timeout":
+                timeouts[key] += 1
+
+    say(" 느린 요청(slow_request, 1초 넘음) · SSE(/events)는 원래 오래 열려 있어 따로 센다")
+    regular = {k: v for k, v in slow.items() if not k.endswith("/events")}
+    for key, values in sorted(regular.items(), key=lambda kv: -len(kv[1]))[:15]:
+        say(f"  {len(values)}회 {key}: {ms(values)} · 최근 {', '.join(sorted(recent[key])[-3:])}")
+    streams = sum(len(v) for k, v in slow.items() if k.endswith("/events"))
+    say(f"  (SSE 연결 {streams}회는 제외)" if streams else "  (SSE 기록 없음)")
+    if not regular:
+        say("  느린 일반 요청 기록 없음")
+    say(" 적재가 쓰기를 2초 넘게 잡은 트랜잭션(slow_write, 작업 종류별)")
+    for key, values in sorted(held.items(), key=lambda kv: -max(kv[1]))[:12]:
+        say(f"  {len(values)}회 {key}: {ms(values)}")
+    if not held:
+        say("  기록 없음")
+    say(" 요청 쪽 쓰기가 차례를 1초 넘게 기다림(write_wait, 호출 위치별 · 5초 초과는 오류)")
+    for key, values in sorted(waits.items(), key=lambda kv: -len(kv[1]))[:12]:
+        say(f"  {len(values)}회 {key}: {ms(values)} · 시간 초과 {timeouts[key]}회")
+    if not waits:
+        say("  기록 없음")
+
+
 def logs(data_dir: Path) -> None:
     say("[5] 로그 요약")
     folder = data_dir / "logs"
@@ -832,15 +876,10 @@ def logs(data_dir: Path) -> None:
     if times:
         say(f"  server.log {len(server)}개 · {len(records)}줄 · {times[0][:16]} ~ {times[-1][:16]}")
 
-    slow: defaultdict[str, list[float]] = defaultdict(list)
     last: defaultdict[str, list[str]] = defaultdict(list)
     levels: Counter[str] = Counter()
     for record in records:
         event = str(record.get("event", ""))
-        if event == "slow_request":
-            key = f"{record.get('method', '')} {record.get('route', '')}"
-            slow[key].append(float(record.get("seconds", 0)) * 1000)
-            last[key].append(str(record.get("time", ""))[:19])
         if record.get("level") in {"WARNING", "ERROR", "CRITICAL"} and event not in {
             "slow_request",
             "slow_write",
@@ -850,37 +889,16 @@ def logs(data_dir: Path) -> None:
         if event in RARE:
             last["@" + event].append(str(record.get("time", ""))[:19])
 
-    say(" 느린 요청(slow_request, 1초 넘음) · SSE(/events)는 원래 오래 열려 있어 따로 센다")
-    regular = {k: v for k, v in slow.items() if not k.endswith("/events")}
-    for key, values in sorted(regular.items(), key=lambda kv: -len(kv[1]))[:15]:
-        say(f"  {len(values)}회 {key}: {ms(values)} · 최근 {', '.join(sorted(last[key])[-3:])}")
-    streams = sum(len(v) for k, v in slow.items() if k.endswith("/events"))
-    say(f"  (SSE 연결 {streams}회는 제외)" if streams else "  (SSE 기록 없음)")
-    if not regular:
-        say("  느린 일반 요청 기록 없음")
-
-    held: defaultdict[str, list[float]] = defaultdict(list)
-    waits: defaultdict[str, list[float]] = defaultdict(list)
-    timeouts: Counter[str] = Counter()
-    for record in records:
-        event = str(record.get("event", ""))
-        if event == "slow_write":
-            held[str(record.get("category", ""))].append(float(record.get("seconds", 0)) * 1000)
-        elif event == "write_wait":
-            key = str(record.get("category", ""))
-            waits[key].append(float(record.get("waited_seconds", 0)) * 1000)
-            if record.get("detail") == "timeout":
-                timeouts[key] += 1
-    say(" 적재가 쓰기를 2초 넘게 잡은 트랜잭션(slow_write, 작업 종류별)")
-    for key, values in sorted(held.items(), key=lambda kv: -max(kv[1]))[:12]:
-        say(f"  {len(values)}회 {key}: {ms(values)}")
-    if not held:
-        say("  기록 없음(이 판 이후 기록됨)")
-    say(" 요청 쪽 쓰기가 차례를 1초 넘게 기다림(write_wait, 호출 위치별 · 5초 초과는 오류)")
-    for key, values in sorted(waits.items(), key=lambda kv: -len(kv[1]))[:12]:
-        say(f"  {len(values)}회 {key}: {ms(values)} · 시간 초과 {timeouts[key]}회")
-    if not waits:
-        say("  기록 없음(이 판 이후 기록됨)")
+    started = last["@server_starting"]
+    if started:
+        # 고친 판의 수치에 옛 판의 기록이 섞이지 않게 지금 떠 있는(마지막으로 켠) 서버만 먼저 센다.
+        since = max(started)
+        say(f" ── 마지막 서버 시작({since}) 이후만 ──")
+        timings([r for r in records if str(r.get("time", ""))[:19] >= since])
+    else:
+        say(" 서버 시작 기록(server_starting)이 없어 마지막 시작 이후는 따로 세지 못한다")
+    say(" ── 로그 전체 ──")
+    timings(records)
 
     say(" 주요 사건(건수 · 최근 시각 5개)")
     for event in sorted(RARE):
