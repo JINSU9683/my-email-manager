@@ -70,7 +70,7 @@ from mailmgr.features.viewer.mailbox import MailboxFilter
 
 LINES: list[str] = []
 STALL_MS = 500  # 이보다 오래 걸린 응답은 "멈춤"으로 센다
-LOOP_PROBE = "/api/settings/interpretation-parallel"  # DB를 읽지 않는 async 라우트: 이벤트 루프 응답성만 본다
+LOOP_PROBE = "/api/ping"  # 파일·DB·요청 스레드를 쓰지 않는 라우트: 이벤트 루프 응답성만 본다
 RARE = {
     "model_process_lost",
     "model_start_failed",
@@ -446,7 +446,7 @@ def live(port: int, watch: int, scenario: ScenarioOptions | None = None) -> None
     if scenario is not None:
         run_scenario(base, watch, scenario)
         return
-    say(f" 루프 응답성 관찰 {watch}초: {LOOP_PROBE}를 0.25초마다 부른다(DB를 읽지 않는 요청)")
+    say(f" 루프 응답성 관찰 {watch}초: {LOOP_PROBE}를 0.25초마다 부른다(파일·DB를 읽지 않는 요청)")
     say("  이 동안 평소처럼 화면을 쓰면(메일함·질문·가져오기 탭) 멈춤이 기록된다.")
     values = []
     stalls: list[str] = []
@@ -827,19 +827,46 @@ def read_json_lines(paths: list[Path]) -> list[dict[str, Any]]:
     return items
 
 
+STALL_KIND = {"frozen": "프로세스 전체가 멈춤", "ongoing": "끝나기 전 기록"}
+
+
+def loop_stalls(records: list[dict[str, Any]]) -> None:
+    """서버가 스스로 남긴 멈춤(loop_stall). 코드 위치(모듈:함수:줄)만 있고 값은 없다."""
+    say(" 서버 전체가 0.5초 넘게 멈춘 순간(loop_stall, 루프가 있던 코드 위치별)")
+    if not records:
+        say("  기록 없음")
+        return
+    groups: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        kind = STALL_KIND.get(str(record.get("detail", "")))
+        place = str(record.get("category", "")) or "위치 모름"
+        groups[f"{place} ({kind})" if kind else place].append(record)
+    for key, items in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:12]:
+        values = [float(item.get("seconds", 0)) * 1000 for item in items]
+        stamps = ", ".join(str(item.get("time", ""))[:19] for item in items[-3:])
+        say(f"  {len(items)}회 {key}: {ms(values)} · 최근 {stamps}")
+        # 루프가 쉬는 자리에서 늦었다면 함께 일하던 스레드가 원인 후보다.
+        busy = Counter(str(place) for item in items for place in item.get("threads") or [])
+        for place, count in busy.most_common(4):
+            say(f"     함께 일하던 스레드 {count}회: {place}")
+
+
 def timings(records: list[dict[str, Any]]) -> None:
-    """느린 요청(slow_request)·적재의 긴 쓰기(slow_write)·요청 쪽 쓰기 대기(write_wait) 집계."""
+    """느린 요청(slow_request)·루프 멈춤(loop_stall)·긴 쓰기(slow_write)·쓰기 대기(write_wait) 집계."""
     slow: defaultdict[str, list[float]] = defaultdict(list)
     recent: defaultdict[str, list[str]] = defaultdict(list)
     held: defaultdict[str, list[float]] = defaultdict(list)
     waits: defaultdict[str, list[float]] = defaultdict(list)
     timeouts: Counter[str] = Counter()
+    stalls: list[dict[str, Any]] = []
     for record in records:
         event = str(record.get("event", ""))
         if event == "slow_request":
             key = f"{record.get('method', '')} {record.get('route', '')}"
             slow[key].append(float(record.get("seconds", 0)) * 1000)
             recent[key].append(str(record.get("time", ""))[:19])
+        elif event == "loop_stall":
+            stalls.append(record)
         elif event == "slow_write":
             held[str(record.get("category", ""))].append(float(record.get("seconds", 0)) * 1000)
         elif event == "write_wait":
@@ -856,6 +883,7 @@ def timings(records: list[dict[str, Any]]) -> None:
     say(f"  (SSE 연결 {streams}회는 제외)" if streams else "  (SSE 기록 없음)")
     if not regular:
         say("  느린 일반 요청 기록 없음")
+    loop_stalls(stalls)
     say(" 적재가 쓰기를 2초 넘게 잡은 트랜잭션(slow_write, 작업 종류별)")
     for key, values in sorted(held.items(), key=lambda kv: -max(kv[1]))[:12]:
         say(f"  {len(values)}회 {key}: {ms(values)}")
@@ -886,6 +914,7 @@ def logs(data_dir: Path) -> None:
         event = str(record.get("event", ""))
         if record.get("level") in {"WARNING", "ERROR", "CRITICAL"} and event not in {
             "slow_request",
+            "loop_stall",
             "slow_write",
             "write_wait",
         }:
@@ -909,7 +938,7 @@ def logs(data_dir: Path) -> None:
         stamps = sorted(last["@" + event])
         if stamps:
             say(f"  {event} {len(stamps)}회 · {', '.join(stamps[-5:])}")
-    say(" 경고·오류 이벤트 상위(slow_request·slow_write·write_wait 제외)")
+    say(" 경고·오류 이벤트 상위(slow_request·loop_stall·slow_write·write_wait 제외)")
     for key, value in levels.most_common(12):
         say(f"  {value}회 {key}")
 

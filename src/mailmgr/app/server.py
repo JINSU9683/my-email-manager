@@ -29,6 +29,7 @@ from mailmgr.app.build.worker import BuildWorker, enqueue
 from mailmgr.app.cards import card_services
 from mailmgr.app.config import Settings
 from mailmgr.app.llm_api import make_router as llm_router
+from mailmgr.app.loop_watch import watch_loop
 from mailmgr.app.mailbox import mailbox_services
 from mailmgr.app.observability import ActivityMiddleware, RecentErrors, log_server
 from mailmgr.app.profile_api import make_router as profile_router
@@ -152,7 +153,8 @@ def create_app(
             cleanup.callback(app.state.qa_runner.close)
             search_runtime.start_warmup()
             try:
-                yield
+                with watch_loop():
+                    yield
             finally:
                 holder.pop("store")
 
@@ -183,6 +185,11 @@ def create_app(
     app.state.request_restart = request_restart
 
     api = APIRouter(prefix="/api")
+
+    @api.get("/ping")
+    async def ping() -> dict[str, bool]:
+        """파일·DB·요청 스레드를 쓰지 않는 답. 진단이 이벤트 루프의 응답성만 잴 때 부른다."""
+        return {"ok": True}
 
     @api.get("/health")
     async def health() -> dict[str, object]:
