@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from fastapi.testclient import TestClient
 from mailmgr.app import server
 from mailmgr.app.assembly import open_store
 from mailmgr.app.build import api as build_api
-from mailmgr.app.build.cache import SummaryCache
+from mailmgr.app.build.cache import DataVersionProbe, SummaryCache
 from mailmgr.app.build.worker import BuildWorker
 from mailmgr.app.config import Settings
 from mailmgr.app.search_runtime import SearchRuntime
@@ -373,12 +374,13 @@ def test_aggregates_cached_within_ttl_and_invalidated_on_build_state_change(
         assert client.get("/api/sources").status_code == 200
         assert counts["backlog"] == 2
 
-        # 기억 시간(30초)이 지나면 상태가 같아도 다시 계산한다.
+        # 기억 시간(30초)이 지나면 pending_pipeline_count는 다시 계산하지만,
+        # backlog는 DB 커밋(PRAGMA data_version)이 없으므로 다시 계산하지 않는다.
         now[0] += 30.1
         assert client.get("/api/builds/current").status_code == 200
         assert (counts["whole"], counts["wave"]) == (3, 3)
         assert client.get("/api/sources").status_code == 200
-        assert counts["backlog"] == 3
+        assert counts["backlog"] == 2
 
 
 def test_build_cache_can_be_disabled_via_ttl_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -532,3 +534,183 @@ def test_summary_cache_single_flight_and_stamp_isolation() -> None:
     assert results == [{"n": 1}, {"n": 1}]
     # 옛 계산이 끝난 뒤에도 새 스탬프 캐시는 덮어쓰이지 않는다.
     assert cache.get_or_compute("s2", "k", lambda: {"n": 999}) == {"n": 2}
+
+
+def test_sources_backlog_invalidated_by_db_commits_and_config_not_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """backlog는 DB 커밋(PRAGMA data_version)이나 설정 변경 때만 다시 세고, 변경 없으면 재계산하지 않는다."""
+    from datetime import date
+
+    from mailmgr.app import interpretation as interp_app
+    from mailmgr.core.config.profile import Profile, save_profile
+    from mailmgr.core.config.start_date import save_start_date
+    from mailmgr.features.ingestion.normalize import NORMALIZER_VERSION
+
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    with closing(open_store(data_dir, config_dir)) as store, store.batch() as conn:
+        conn.execute(
+            "INSERT INTO mail(id,subject,received_at,created_at)"
+            " VALUES (1,'시험 1','2026-11-09T09:00:00Z','2026-11-09T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version,signature_md)"
+            " VALUES (1,'html','본문 내용입니다.',?,'')",
+            (NORMALIZER_VERSION,),
+        )
+        conn.execute(
+            "INSERT INTO thread(id,conversation_key,title,first_at,last_at)"
+            " VALUES (1,'k1','스레드 1','2026-11-09T09:00:00Z','2026-11-09T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO thread_member(mail_id,thread_id,parent_mail_id,link_basis,depth)"
+            " VALUES (1,1,NULL,'root',0)"
+        )
+        conn.execute(
+            "INSERT INTO triage_result(mail_id,state,decided_by,decided_at)"
+            " VALUES (1,'indexed','rule','2026-11-09T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO build(kind,state,params,created_at)"
+            " VALUES ('nightly','done','{}','2026-11-09T09:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO build_step(build_id,seq,kind,params,result)"
+            " VALUES (1,0,'interpretation.recent','{}',?)",
+            (json.dumps({"processed_mails": 10, "elapsed_seconds": 60.0}),),
+        )
+
+    now = [100.0]
+    pending_work_calls = 0
+    real_pending_work = interp_app.pending_work
+
+    def counted_pending_work(*args: Any, **kwargs: Any) -> Any:
+        nonlocal pending_work_calls
+        pending_work_calls += 1
+        return real_pending_work(*args, **kwargs)
+
+    monkeypatch.setattr(SearchRuntime, "start_warmup", lambda self: None)
+    monkeypatch.setattr(BuildWorker, "start", lambda self: None)
+    monkeypatch.setattr(interp_app, "pending_work", counted_pending_work)
+
+    settings = Settings(data_dir=data_dir, config_dir=config_dir, web_dist=tmp_path / "no-web")
+    app = server.create_app(settings, build_cache_ttl=30.0, build_cache_clock=lambda: now[0])
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        # (a) 변경 없이 두 번(심지어 30초 TTL을 훌쩍 넘겨서도) 부르면 두 번째는 pending_work를 부르지 않는다.
+        r1 = client.get("/api/sources")
+        assert r1.status_code == 200
+        assert pending_work_calls == 1
+        assert r1.json()["interpretation"]["remaining_mails"] == 1
+
+        now[0] += 300.0
+        r2 = client.get("/api/sources")
+        assert r2.status_code == 200
+        assert r2.json() == r1.json()
+        assert pending_work_calls == 1
+
+        # (d) 응답 값은 직접 backlog()를 부른 것과 같다.
+        with closing(open_store(data_dir, config_dir)) as check_store:
+            direct = interp_app.backlog(check_store.writer, check_store.config)
+        assert r2.json()["interpretation"] == direct
+        # 직접 호출이 늘린 1회는 기준선에서 뺀다.
+        baseline = pending_work_calls
+
+        # (b-1) 다른 연결이 메일 해석을 커밋하면 다음 호출은 다시 센다.
+        with closing(open_store(data_dir, config_dir)) as ext, ext.batch() as conn:
+            conn.execute(
+                "INSERT INTO mail_interpretation(mail_id,status,summary,summary_method,input_hash)"
+                " VALUES (1,'done','요약','body','h1')"
+            )
+        assert client.get("/api/sources").status_code == 200
+        assert pending_work_calls == baseline + 1
+
+        # (b-2) 다른 연결이 스레드 카드를 커밋하면 다음 호출은 다시 센다.
+        with closing(open_store(data_dir, config_dir)) as ext, ext.batch() as conn:
+            conn.execute(
+                "INSERT INTO thread_card(thread_id,status,method,summary,state,state_quote,"
+                "input_hash,format,mail_count,truncated,dropped,created_at,detail,detail_hash)"
+                " VALUES (1,'done','rule','요약','resolved','','hc',1,1,0,0,'2026-11-09T09:00:00Z','','')"
+            )
+        assert client.get("/api/sources").status_code == 200
+        assert pending_work_calls == baseline + 2
+
+        # (b-3) 다른 연결이 새 메일을 커밋하면 다음 호출은 다시 센다.
+        with closing(open_store(data_dir, config_dir)) as ext, ext.batch() as conn:
+            conn.execute(
+                "INSERT INTO mail(id,subject,received_at,created_at)"
+                " VALUES (2,'시험 2','2026-11-10T09:00:00Z','2026-11-10T09:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO mail_body(mail_id,body_source,new_body_md,normalizer_version,signature_md)"
+                " VALUES (2,'html','둘째 메일 본문',?,'')",
+                (NORMALIZER_VERSION,),
+            )
+            conn.execute(
+                "INSERT INTO triage_result(mail_id,state,decided_by,decided_at)"
+                " VALUES (2,'indexed','rule','2026-11-10T09:00:00Z')"
+            )
+        r_new = client.get("/api/sources")
+        assert r_new.status_code == 200
+        assert pending_work_calls == baseline + 3
+        assert r_new.json()["interpretation"]["remaining_mails"] == 2
+
+        # (b-4) 다른 연결이 등재 상태를 커밋하면 다음 호출은 다시 센다.
+        with closing(open_store(data_dir, config_dir)) as ext, ext.batch() as conn:
+            conn.execute(
+                "INSERT INTO triage_override(mail_id,state,created_at)"
+                " VALUES (2,'excluded','2026-11-10T09:01:00Z')"
+            )
+        r_excl = client.get("/api/sources")
+        assert r_excl.status_code == 200
+        assert pending_work_calls == baseline + 4
+        assert r_excl.json()["interpretation"]["remaining_mails"] == 1
+
+        # (c-1) 시작일(cutoff) 변경 -> 다시 센다.
+        save_start_date(app.state.store.config, date(2026, 12, 1))
+        r_cut = client.get("/api/sources")
+        assert r_cut.status_code == 200
+        assert pending_work_calls == baseline + 5
+        assert r_cut.json()["interpretation"]["remaining_mails"] == 0
+
+        # (c-2) 정리 시간대(schedule) 변경 -> 다시 센다.
+        app.state.store.config.set(
+            build_api.WINDOW_KEY,
+            {"weekday": {"start": "18:00", "end": "08:00"}, "weekend": {"start": "09:00", "end": "18:00"}},
+        )
+        assert client.get("/api/sources").status_code == 200
+        assert pending_work_calls == baseline + 6
+
+        # (c-3) 사용자 프로필 주소 변경 -> 다시 센다.
+        save_profile(app.state.store.config, Profile(names=("홍길동",), addresses=("me@co.kr",)))
+        r_prof = client.get("/api/sources")
+        assert r_prof.status_code == 200
+        assert pending_work_calls == baseline + 7
+
+        # (d) 마지막 상태에서도 응답 값이 직접 backlog()와 똑같다.
+        with closing(open_store(data_dir, config_dir)) as check_store:
+            direct_final = interp_app.backlog(check_store.writer, check_store.config)
+        assert r_prof.json()["interpretation"] == direct_final
+        # 변경 없이 다시 부르면 또 캐시 적중.
+        now[0] += 600.0
+        assert client.get("/api/sources").status_code == 200
+        assert pending_work_calls == baseline + 8  # direct_final 호출 1회만 증가, /api/sources는 0회 증가
+
+
+def test_data_version_probe_detects_external_commits_and_closes_cleanly(tmp_path: Path) -> None:
+    """DataVersionProbe는 쓰기 없는 동안 같은 값을 유지하고 다른 연결의 커밋마다 값이 바뀐다."""
+    with closing(open_store(tmp_path)) as store:
+        probe = DataVersionProbe(store.db_path)
+        try:
+            v0 = probe.version()
+            assert probe.version() == v0
+            with store.batch() as conn:
+                conn.execute(
+                    "INSERT INTO mail(id,subject,received_at,created_at)"
+                    " VALUES (1,'시험','2026-11-09T09:00:00Z','2026-11-09T09:00:00Z')"
+                )
+            v1 = probe.version()
+            assert v1 != v0
+            assert probe.version() == v1
+        finally:
+            probe.close()
