@@ -72,6 +72,7 @@ class BatchResult:
     remaining: int | None = None  # 이번 묶음 뒤 이 작업이 처리할 항목 수
     # 항목은 모두 저장했고 끝 정리만 남았다(done=False와 함께). 실행기는 묶음 수에 넣지 않고 이어 돈다.
     # 끝 정리의 긴 조회·파일 일을 prepare_batch에서 하려면 먼저 이 묶음을 커밋해야 하기 때문이다.
+    # 항목을 다루지 않는 준비 묶음(검색 색인의 키워드 행 채우기)도 이렇게 알린다.
     closing: bool = False
 
 

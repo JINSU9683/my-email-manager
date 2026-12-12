@@ -3,7 +3,7 @@ type: Design
 title: 데이터 모델
 description: 4계층과 사용자 입력의 저장 구조, 메일·사본·스레드·인용·첨부·AI 산출물·작업 표와 원본 파일 보관 방식
 status: accepted
-last_updated: 2026-12-06
+last_updated: 2026-12-12
 ---
 
 # 데이터 모델
@@ -130,7 +130,7 @@ config.lock             # 메일 DB와 독립적인 짧은 프로세스 간 쓰�
 | `person_index` | search | 주소록 색인 대상(검색 마이그레이션 11) | `id`, `address` UNIQUE, `input_hash`, `embed_model`, `indexed_at`. 키워드 `person_fts`(FTS5 `content=''`, `words`·`grams`), 벡터 `person_vec`(`person_id`, `embedding float[1024] cosine`, 입력은 `이름 · 기관 · 부서 · 직함`) |
 | `chunk_vec` | search | 벡터(sqlite-vec `vec0`) | `chunk_id`, `embedding float[1024] cosine`, 메타데이터 열 `owner_kind`, `triage_state` |
 | `mail_fts` | search | 키워드 색인(FTS5, Kiwi 토큰, 원문 저장 안 함 `content=''`) | `rowid = fts_doc.docid`, `subject`, `body`, `attachments`, `grams`(제목·본문의 3글자 이상 한글 명사의 2글자 조각), `file_grams`(첨부에만 있는 명사의 조각) |
-| `search_keyword_rebuild` | search | 키워드 색인만 다시 채우라는 예약(행 하나). 다음 색인 실행 끝에 비운다 | `id = 1` |
+| `search_keyword_rebuild` | search | 키워드 색인만 다시 채우라는 예약(행 하나). `fts_doc`를 비우면서 남긴다. 다음 색인 실행이 키워드 행이 없는 메일을 채운 뒤 지운다 | `id = 1` |
 | `fts_doc` | search | 키워드 행과 메일 연결 | `docid`, `mail_id`, `live` |
 
 - 판정이 바뀌어도 이전 행을 지우지 않고 새 행을 더한다. 메일의 현재 상태는 아래 "현재 등재 상태" 뷰가 고른다.

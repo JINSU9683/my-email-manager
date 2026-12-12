@@ -6,9 +6,9 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import batched
+from itertools import batched, groupby
 from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
@@ -58,6 +58,9 @@ ELIGIBLE = frozenset({"indexed", "record_only"})
 MailState = Callable[[sqlite3.Connection, int], str | None]
 PinModel = Callable[[sqlite3.Connection, str, int], None]
 INDEX_TYPES = frozenset({MAIL_NORMALIZED, MAIL_TRIAGED, MAIL_INTERPRETED, ATTACHMENT_TEXT_READY, MAIL_PURGED})
+KEYWORD_COLUMNS = ("subject", "body", "attachments", "grams", "file_grams")
+# 키워드 행이 없는 메일을 원천에서 다시 만들 때 한 트랜잭션에 넣는 메일 수. 묶음 사이마다 멈출 수 있다.
+KEYWORD_FILL = 64
 
 
 def _raw_hash(*parts: Any) -> str:
@@ -127,6 +130,11 @@ def _has_person_index(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE name='person_index'").fetchone() is not None
 
 
+def _has_file_grams(conn: sqlite3.Connection) -> bool:
+    """검색 마이그레이션 v6 전 저장소는 지금 칸 구성의 키워드 표가 없어 다시 채우지 않는다."""
+    return any(row[1] == "file_grams" for row in conn.execute("PRAGMA table_info(mail_fts)"))
+
+
 def _has_thread_index(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE name='thread_index'").fetchone() is not None
 
@@ -154,6 +162,23 @@ class _PreparedThreads:
     inputs: dict[int, list[str]]
     existing: dict[int, str]
     fresh: dict[int, tuple[str, list[float]]]
+
+
+KeywordRow = tuple[str, ...]  # KEYWORD_COLUMNS 순서의 토큰 글
+
+
+@dataclass(frozen=True)
+class _KeywordState:
+    live: dict[int, int]  # 메일 번호 → 살아 있는 키워드 행 번호. 다시 색인한 메일은 번호가 바뀐다.
+    dead: int
+    rebuild: bool
+
+
+@dataclass(frozen=True)
+class _PreparedKeywords:
+    state: _KeywordState | None  # 준비할 때 본 키워드 표. 저장할 때 달라졌으면 다시 준비한다.
+    fill: dict[int, KeywordRow] = field(default_factory=dict)  # 먼저 채울, 키워드 행이 없는 메일
+    rows: dict[int, KeywordRow] | None = None  # 이번 묶음 뒤 키워드 표 전체. None이면 다시 채우지 않는다.
 
 
 @dataclass(frozen=True)
@@ -511,6 +536,11 @@ def _file_source(value: FileInput, state: str, count: TokenCounter) -> Source:
     )
 
 
+def _unchanged(conn: sqlite3.Connection, source: Source | None, old: sqlite3.Row | None) -> bool:
+    """벡터와 키워드 행을 그대로 두고 상태만 고치면 되는 소유인지."""
+    return source is not None and old is not None and _matches_index(conn, source, old["input_hash"])
+
+
 def _matches_index(conn: sqlite3.Connection, source: Source, fingerprint: str) -> bool:
     if source.fingerprint != fingerprint:
         return False
@@ -613,6 +643,10 @@ class IndexJob:
         self._prepared_names: dict[str, list[float]] | None = None
         self._prepared_people: dict[str, list[float]] | None = None
         self._prepared_threads: _PreparedThreads | None = None
+        self._prepared_keywords: _PreparedKeywords | None = None
+        # 여러 메일이 함께 쓰는 첨부를 채우기 묶음마다 다시 분석하지 않게 이어 쓴다.
+        self._keyword_files: FileCache = {}
+        self._revision = 0  # 실행 목록을 만들 때 본 마지막 메일 사건
 
     def finish(self) -> None:
         self._plan = None
@@ -620,6 +654,8 @@ class IndexJob:
         self._prepared_names = None
         self._prepared_people = None
         self._prepared_threads = None
+        self._prepared_keywords = None
+        self._keyword_files = {}
         self.lease.release("embedding")
 
     def sources(
@@ -754,6 +790,9 @@ class IndexJob:
         if self._plan is None:
             # 실행 목록을 만들며 토큰을 세므로 토크나이저를 먼저 불러온다.
             self._preload(weights=False)
+            self._revision = int(
+                ctx.conn.execute("SELECT COALESCE(MAX(event_id),0) FROM event_mail_revision").fetchone()[0]
+            )
             self._plan = (
                 self._scoped_changes(ctx.conn, set(ctx.params["mail_ids"]))
                 if "mail_ids" in ctx.params
@@ -763,11 +802,14 @@ class IndexJob:
             writes = [
                 source
                 for _, source, old in self._plan[: self.batch_size]
-                if source is not None
-                and (old is None or not _matches_index(ctx.conn, source, old["input_hash"]))
+                if source is not None and not _unchanged(ctx.conn, source, old)
             ]
             self._prepared_vectors = self._embed([text for source in writes for text in source.texts])
         if len(self._plan) > self.batch_size:
+            return
+        if self._prepared_keywords is None:
+            self._prepared_keywords = self._prepare_keywords(ctx.conn, self._plan)
+        if self._prepared_keywords.fill:
             return
         if self._prepared_names is None and _has_filename_index(ctx.conn):
             # 마지막 묶음이면 실행 끝에 맞출 첨부 이름 벡터도 쓰기 트랜잭션 밖에서 미리 만든다.
@@ -975,11 +1017,21 @@ class IndexJob:
         if self._plan is None:
             raise RuntimeError("색인 실행 목록을 준비하지 못했습니다")
         selected, rest = self._plan[: self.batch_size], self._plan[self.batch_size :]
+        keywords = self._prepared_keywords
         if not rest:
+            if keywords is None or keywords.state != self._keyword_state(ctx.conn):
+                # 읽기와 쓰기 사이에 키워드 표가 바뀌면 새 상태를 읽고 트랜잭션 밖에서 다시 준비한다.
+                self._prepared_keywords = None
+                raise NeedsPreparation(lambda _stop_requested: None)
+            if keywords.fill:
+                for mid, row in keywords.fill.items():
+                    self._insert_keywords(ctx.conn, mid, row)
+                self._prepared_keywords = None
+                return BatchResult(None, 0, False, remaining=len(selected), closing=True)
             self._sync_threads(ctx.conn)
         writes: list[Source] = []
         for owner, source, old in selected:
-            if source is not None and old is not None and _matches_index(ctx.conn, source, old["input_hash"]):
+            if source is not None and _unchanged(ctx.conn, source, old):
                 ctx.conn.execute(
                     "UPDATE chunk_vec SET triage_state=? WHERE chunk_id IN"
                     " (SELECT id FROM index_chunk WHERE owner_kind=? AND owner_key=?)",
@@ -1001,7 +1053,9 @@ class IndexJob:
         self._write(ctx.conn, writes, self._prepared_vectors)
         self._prepared_vectors = None
         if not rest:
-            self._compact_keywords(ctx.conn)
+            if keywords is not None and keywords.rows is not None:
+                self._compact_keywords(ctx.conn, keywords.rows)
+            self._prepared_keywords = None
             self._sync_filenames(ctx.conn)
             self._sync_people(ctx.conn)
             ids = (
@@ -1009,7 +1063,8 @@ class IndexJob:
                 if "mail_ids" in ctx.params
                 else [int(r[0]) for r in ctx.conn.execute("SELECT mail_id FROM mail_body")]
             )
-            mark_done(ctx.conn, INDEX, ids, INDEX_TYPES, _raw_hash("pipeline"))
+            # 실행 목록을 만든 뒤 온 사건(제외 등)은 반영하지 않았으므로 완료로 넘기지 않는다.
+            mark_done(ctx.conn, INDEX, ids, INDEX_TYPES, _raw_hash("pipeline"), revision_limit=self._revision)
         self._plan = rest
         # 입력 지문 비교로 만든 실행 계획을 재사용한다. 다시 전체를 조립하거나 세지 않는다.
         return BatchResult(None, len(selected), not rest, remaining=len(rest))
@@ -1216,49 +1271,114 @@ class IndexJob:
         if owner[0] == "mail":
             conn.execute("UPDATE fts_doc SET live=0 WHERE mail_id=? AND live=1", (int(owner[1]),))
 
+    def _keyword_row(self, keywords: tuple[str, str, str], grams: str, file_grams: str) -> KeywordRow:
+        return self.tokenize(keywords[0]), self.tokenize(keywords[1]), keywords[2], grams, file_grams
+
     def _write_keywords(
         self, conn: sqlite3.Connection, mid: int, keywords: tuple[str, str, str], grams: str, file_grams: str
     ) -> None:
+        self._insert_keywords(conn, mid, self._keyword_row(keywords, grams, file_grams))
+
+    @staticmethod
+    def _insert_keywords(conn: sqlite3.Connection, mid: int, row: KeywordRow) -> None:
         doc = conn.execute("INSERT INTO fts_doc(mail_id,live) VALUES (?,1)", (mid,))
         conn.execute(
             "INSERT INTO mail_fts(rowid, subject, body, attachments, grams, file_grams) VALUES (?,?,?,?,?,?)",
-            (
-                doc.lastrowid,
-                self.tokenize(keywords[0]),
-                self.tokenize(keywords[1]),
-                keywords[2],
-                grams,
-                file_grams,
-            ),
+            (doc.lastrowid, *row),
         )
 
-    def _compact_keywords(self, conn: sqlite3.Connection) -> None:
-        rebuild = conn.execute("SELECT 1 FROM search_keyword_rebuild").fetchone() is not None
-        live, dead = conn.execute(
-            "SELECT COALESCE(sum(live),0), COALESCE(sum(1-live),0) FROM fts_doc"
-        ).fetchone()
-        if not rebuild and dead * 5 <= live:
-            return
-        mids = [
-            int(r[0])
-            for r in conn.execute(
-                "SELECT owner_key FROM index_source WHERE owner_kind='mail'"
-                " ORDER BY CAST(owner_key AS INTEGER)"
-                if rebuild
-                else "SELECT mail_id FROM fts_doc WHERE live=1 ORDER BY mail_id"
-            )
-        ]
-        conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
-        conn.execute("DELETE FROM fts_doc")
-        cache: FileCache = {}
+    @staticmethod
+    def _keyword_state(conn: sqlite3.Connection) -> _KeywordState | None:
+        if not _has_file_grams(conn):
+            return None
+        return _KeywordState(
+            {int(r[0]): int(r[1]) for r in conn.execute("SELECT mail_id,docid FROM fts_doc WHERE live=1")},
+            int(conn.execute("SELECT COUNT(*) FROM fts_doc WHERE live=0").fetchone()[0]),
+            conn.execute("SELECT 1 FROM search_keyword_rebuild").fetchone() is not None,
+        )
+
+    def _prepare_keywords(
+        self, conn: sqlite3.Connection, batch: list[tuple[tuple[str, str], Source | None, sqlite3.Row | None]]
+    ) -> _PreparedKeywords:
+        """마지막 묶음을 쓴 뒤의 키워드 표를 트랜잭션 밖에서 만든다. 다시 채울 때만 전체를 읽는다.
+
+        이미 색인된 메일은 색인에 든 토큰을 그대로 옮긴다. 원천을 다시 분석하면 메일 수에 비례해 수십 초가
+        걸린다. 다시 만들기 예약이 있고 키워드 행이 없는 메일(칸·조각 규칙을 바꾼 마이그레이션 뒤)만 원천에서
+        만든다. 그 메일은 키워드 검색에 없던 것이라 묶음마다 바로 저장하고, 멈추면 남은 메일부터 이어 한다.
+        """
+        state = self._keyword_state(conn)
+        if state is None:
+            return _PreparedKeywords(None)
+        changed = {
+            int(key): source
+            for (kind, key), source, old in batch
+            if kind == "mail" and not _unchanged(conn, source, old)
+        }
+        if state.rebuild:
+            missing = [
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT b.mail_id FROM index_source i"
+                    " JOIN mail_body b ON b.mail_id=CAST(i.owner_key AS INTEGER)"
+                    " WHERE i.owner_kind='mail' ORDER BY b.mail_id"
+                )
+                if int(r[0]) not in state.live and int(r[0]) not in changed
+            ]
+            if missing:
+                return _PreparedKeywords(state, fill=self._source_keywords(conn, missing[:KEYWORD_FILL]))
+        kept = state.live.keys() - changed.keys()
+        written = {mid: source for mid, source in changed.items() if source is not None}
+        dead = state.dead + len(state.live) - len(kept)
+        if not state.rebuild and dead * 5 <= len(kept) + len(written):
+            return _PreparedKeywords(state)
+        rows = self._indexed_keywords(conn, kept)
+        for mid, source in written.items():
+            if source.keywords is not None:
+                rows[mid] = self._keyword_row(source.keywords, source.grams, source.file_grams)
+        return _PreparedKeywords(state, rows=dict(sorted(rows.items())))
+
+    def _source_keywords(self, conn: sqlite3.Connection, mids: list[int]) -> dict[int, KeywordRow]:
         names = _file_names(conn)
         quotes_by_mail = quote_blocks(conn)
+        self._prime_source_inputs(conn, mids, quotes_by_mail)
+        rows: dict[int, KeywordRow] = {}
         for mid in mids:
             source, _ = _mail_source(
-                conn, mid, "", self.embedding.count_tokens, cache, names, tuple(quotes_by_mail.get(mid, ()))
+                conn,
+                mid,
+                "",
+                self.embedding.count_tokens,
+                self._keyword_files,
+                names,
+                tuple(quotes_by_mail.get(mid, ())),
             )
             if source is not None and source.keywords is not None:
-                self._write_keywords(conn, mid, source.keywords, source.grams, source.file_grams)
+                rows[mid] = self._keyword_row(source.keywords, source.grams, source.file_grams)
+        return rows
+
+    @staticmethod
+    def _indexed_keywords(conn: sqlite3.Connection, mids: Collection[int]) -> dict[int, KeywordRow]:
+        """색인에 든 토큰을 메일·칸마다 위치 순서로 이어 붙인다. 다시 넣으면 같은 토큰·위치가 된다."""
+        columns: dict[int, dict[str, str]] = {mid: {} for mid in mids}
+        # 내용 없는(contentless) FTS라 원래 글은 없고 역색인만 있다. temp라 읽기 전용 연결에서도 만든다.
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.mail_fts_token USING fts5vocab(main,mail_fts,instance)"
+        )
+        tokens = conn.execute(
+            "SELECT d.mail_id,t.col,t.term FROM temp.mail_fts_token t JOIN fts_doc d ON d.docid=t.doc"
+            " WHERE d.live=1 ORDER BY t.doc,t.col,t.offset"
+        )
+        for (mid, column), group in groupby(tokens, key=lambda r: (int(r[0]), str(r[1]))):
+            if mid in columns:
+                columns[mid][column] = " ".join(r[2] for r in group)
+        return {mid: tuple(text.get(c, "") for c in KEYWORD_COLUMNS) for mid, text in columns.items()}
+
+    def _compact_keywords(self, conn: sqlite3.Connection, rows: dict[int, KeywordRow]) -> None:
+        """준비한 행으로 키워드 표를 한 트랜잭션에서 바꾼다. 다른 연결은 옛 표나 새 표만 본다."""
+        conn.execute("INSERT INTO mail_fts(mail_fts) VALUES ('delete-all')")
+        conn.execute("DELETE FROM fts_doc")
+        for mid, row in rows.items():
+            self._insert_keywords(conn, mid, row)
         conn.execute("DELETE FROM search_keyword_rebuild")
 
     def _write(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -226,7 +227,9 @@ def test_shared_unnamed_image_uses_first_mail_name_even_when_excluded(store: Sto
     assert chunk_text(store.writer, cid, count_tokens=fake.count_tokens) == fake.calls[0][-1]
 
 
-def test_failed_keyword_compaction_rolls_back_entire_batch(store: Store) -> None:
+def test_failed_keyword_compaction_rolls_back_entire_batch(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with store.batch() as c:
         for mid in range(1, 7):
             add_mail(c, mid, body=f"oldtoken{mid}")
@@ -237,19 +240,22 @@ def test_failed_keyword_compaction_rolls_back_entire_batch(store: Store) -> None
     with store.batch() as c:
         c.execute("UPDATE mail_body SET new_body_md='newtoken' WHERE mail_id IN (1,2)")
 
-    def fail_on_unchanged_mail(text: str) -> str:
-        if text == "oldtoken6":
-            raise ValueError("재구성 실패")
-        return text
+    # 다시 채우기는 고치지 않은 메일을 다시 분석하지 않으므로 그 메일을 옮겨 넣다가 실패시킨다.
+    insert = job._insert_keywords
 
-    job.tokenize = fail_on_unchanged_mail
+    def fail_on_unchanged_mail(conn: sqlite3.Connection, mid: int, row: tuple[str, ...]) -> None:
+        if mid == 6:
+            raise ValueError("재구성 실패")
+        insert(conn, mid, row)
+
+    monkeypatch.setattr(job, "_insert_keywords", fail_on_unchanged_mail)
     jid = runner.submit(job.kind)
     assert runner.run(jid) == JobState.FAILED
     assert [tuple(r) for r in store.writer.execute("SELECT * FROM fts_doc")] == before
     assert matches(store, "oldtoken1") == [1]
     assert matches(store, "oldtoken6") == [6]
     assert matches(store, "newtoken") == []
-    job.tokenize = lambda x: x
+    monkeypatch.undo()
     assert runner.run(jid) == JobState.DONE
     assert matches(store, "oldtoken1") == []
     assert matches(store, "newtoken") == [1, 2]
