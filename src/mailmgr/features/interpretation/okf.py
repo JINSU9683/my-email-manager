@@ -226,13 +226,22 @@ class ThreadCardWriter:
     def exists(self, thread_id: int) -> bool:
         return self._active(thread_id) and (self.root / self.relative(thread_id)).is_file()
 
+    def missing(self, thread_id: int) -> bool:
+        """문서를 두어야 하는 카드인데 파일이 없다."""
+        return self._active(thread_id) and not (self.root / self.relative(thread_id)).is_file()
+
+    def stale_documents(self) -> list[int]:
+        """더는 문서를 두지 않는 카드의 남은 파일(스레드 번호)."""
+        return [
+            int(match[1])
+            for path in sorted(self.root.glob("ai/threads/t-*.md"))
+            if (match := re.fullmatch(r"t-(\d+)", path.stem)) and not self._active(int(match[1]))
+        ]
+
     def prune(self) -> list[int]:
-        removed = []
-        for path in sorted(self.root.glob("ai/threads/t-*.md")):
-            match = re.fullmatch(r"t-(\d+)", path.stem)
-            if match and not self._active(int(match[1])):
-                path.unlink()
-                removed.append(int(match[1]))
+        removed = self.stale_documents()
+        for thread_id in removed:
+            (self.root / self.relative(thread_id)).unlink(missing_ok=True)
         return removed
 
     def _mail_link(self, mid: int | None) -> str:

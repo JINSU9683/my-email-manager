@@ -242,6 +242,7 @@ derived_from: null
 
 - 같은 입력이면 같은 파일이 나와야 한다(멱등). 목록 정렬과 frontmatter 키 순서를 고정하고, 생성 시각을 파일에 쓰지 않는다.
 - 파일은 임시 파일에 쓴 뒤 이름 바꾸기로 바꾼다.
+- 렌더와 파일 일(목록·고아 파일 정리 포함)은 쓰기 트랜잭션 밖의 읽기 스냅샷에서 하고, 그 뒤 완료 표시와 커서만 저장한다([쓰기 트랜잭션은 짧게](initial-build-design.md)). 저장 전에 멈추면 같은 파일을 다시 쓴다(멱등). 스냅샷 뒤에 바뀐 메일은 완료로 표시하지 않는다.
 - 메일 Markdown·첨부 텍스트 문서를 다시 만드는 계기: `mail.normalized`, `mail.triaged`, `attachment.text_ready`, `mail.interpreted`(해석 문서 링크), `copy.changed`, `mail.purged`.
 - 메일 해석 문서를 다시 만드는 계기: 그 메일의 요약·이미지 설명·첨부 설명·관계가 바뀔 때와 `mail.triaged`(등재가 아니게 되면 지운다). 바뀌면 `mail.interpreted`를 발행한다.
 - 형식이 바뀌면 형식 버전을 올리고 전체를 다시 만든다(5천 통 기준 수 분).

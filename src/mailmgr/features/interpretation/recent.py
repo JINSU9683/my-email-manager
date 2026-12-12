@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable, Collection
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cache, partial
 from pathlib import Path
@@ -84,6 +84,28 @@ class ThreadWork:
     pending_mails: tuple[int, ...]
     check_card: bool
     blocked: bool = False
+
+
+@dataclass
+class _Closing:
+    """작업 끝 정리. 처리할 항목이 없어진 뒤 두 묶음으로 나눠, 전체를 훑는 조회와 파일 일을 밖에서 한다.
+
+    1. 준비(읽기)에서 남은 메일 수와 바꿀 것을 찾고, 쓰기 트랜잭션에서는 카드 폐기·이벤트만 저장한다.
+    2. 준비에서 문서를 지우고 다시 쓰고, 쓰기 트랜잭션에서는 작업 완료만 저장한다.
+
+    이벤트를 파일보다 먼저 저장한다. 그 사이 멈춰도 문서가 여전히 빠져 있으므로 다음 정리가 같은 이벤트를 다시
+    낸다(구독 처리는 멱등). 파일을 먼저 쓰면 빠진 문서가 보이지 않아 이벤트를 잃을 수 있다.
+    """
+
+    planned: bool = False  # 1의 준비를 마쳤다
+    saved: bool = False  # 1을 저장했다
+    written: bool = False  # 2의 준비(파일)를 마쳤다
+    seconds: float = 0.0
+    remaining: int = 0
+    missing_mails: list[int] = field(default_factory=list)  # 해석 문서를 다시 쓸 메일
+    retired: list[int] = field(default_factory=list)  # 등재 구성원이 없어 폐기할 카드
+    threads: list[int] = field(default_factory=list)  # 카드 문서가 생기거나 없어질 스레드
+    changed: set[int] = field(default_factory=set)  # 2에서 실제로 문서가 생기거나 없어진 스레드
 
 
 def pending_work(
@@ -224,6 +246,7 @@ class RecentJob:
         self.cards = CardMaker(gateway, outside=self.outside, acquire=acquire, acquire_model=acquire_model)
         self.owners = owners
         self._pending: list[ThreadWork] | None = None
+        self._closing: _Closing | None = None
         self.batch_size = batch_size
         # 동시 해석(첨부 설계 "외부 API 동시 해석"): 항목별 밖 계산 결과, 다음 묶음 전에 할 호출,
         # 이번 작업에서 이미 처리한 항목(실패해도 다시 고르지 않는다).
@@ -239,7 +262,7 @@ class RecentJob:
         self._stopped = threading.Event()
 
     def finish(self) -> None:
-        self._pending = None
+        self._pending = self._closing = None
         self.outside.clear()
         # 일시정지·실패로 끝날 때 칸에서 도는 호출은 멈춤 신호를 받아 유예 시간 안에 버려진다.
         self._stopped.set()
@@ -262,6 +285,8 @@ class RecentJob:
         return self._ignore_window or can_start(self.window, self.clock(), self._stop_at)
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if self._closing is not None:
+            return self._close_batch(ctx, cursor, self._closing)
         self._ignore_window = bool(ctx.params.get("ignore_window"))
         self._stop_at = ctx.params.get("stop_at")
         lanes = self._lanes()
@@ -283,10 +308,18 @@ class RecentJob:
         return lanes
 
     def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
-        """지난 묶음이 모은 모델 호출을 빈 칸에 넣고, 칸의 호출 하나가 끝날 때까지 기다린다.
+        """전체를 훑는 조회·끝 정리의 파일 일을 하고, 동시 해석이면 칸의 호출 하나가 끝날 때까지 기다린다.
 
-        결과는 항목별 OutsideWork에 남아 다음 묶음에서 그 항목이 쓴다. 다른 칸은 그동안 계속 돈다.
+        동시 해석은 지난 묶음이 모은 모델 호출을 빈 칸에 넣는다. 결과는 항목별 OutsideWork에 남아 다음
+        묶음에서 그 항목이 쓴다. 다른 칸은 그동안 계속 돈다.
         """
+        if self._closing is not None:
+            self._prepare_closing(ctx.conn, self._closing)
+            return
+        if self._pending is None:
+            started = self.timer()
+            self._pending = self._load_pending(ctx.conn, cursor)
+            self._prepared_seconds += self.timer() - started
         queue, self._queue = self._queue, []
         if not queue and not self._running:
             return
@@ -331,11 +364,7 @@ class RecentJob:
         tried = self._tried[1]
         after = previous.get("after_thread")
         if self._pending is None:
-            self._pending = [
-                w
-                for w in pending_work(conn, self.mails.mail_state, self.owners(conn), self.cutoff())
-                if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
-            ]
+            self._pending = self._load_pending(conn, cursor)
         owners = self.owners(conn)
         counts = {"mails": 0, "files": 0, "cards": 0, "details": 0, "empty_details": 0}
         writer = InterpretationWriter(conn, self.mails.root, self.mails.mail_state)
@@ -407,10 +436,7 @@ class RecentJob:
         done = idle and (deferred or not self._pending)
         remaining = sum(len(w.mail_ids) for w in self._pending)
         if done:
-            remaining = sum(
-                len(w.mail_ids) for w in pending_work(conn, self.mails.mail_state, owners, self.cutoff())
-            )
-            self._maintenance(ctx, writer)
+            self._closing = _Closing()
         elapsed = self.timer() - started + self._prepared_seconds
         self._prepared_seconds = 0.0
         value = {
@@ -424,7 +450,7 @@ class RecentJob:
             "deferred": deferred,
             "after_thread": after,
         }
-        return BatchResult(value, counts["mails"], done, remaining=remaining)
+        return BatchResult(value, counts["mails"], False, remaining=remaining, closing=done)
 
     def _thread_items(
         self,
@@ -514,10 +540,7 @@ class RecentJob:
         deferred = not self._open("start")
         after = previous.get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
         if self._pending is None:
-            all_work = pending_work(ctx.conn, self.mails.mail_state, self.owners(ctx.conn), self.cutoff())
-            self._pending = [
-                w for w in all_work if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
-            ]
+            self._pending = self._load_pending(ctx.conn, cursor)
         pending = self._pending
         selected: list[ThreadWork] = []
         size = 0
@@ -551,13 +574,7 @@ class RecentJob:
             done = deferred or (not partial and not self._pending)
             remaining = sum(len(w.mail_ids) for w in self._pending)
             if done:
-                remaining = sum(
-                    len(w.mail_ids)
-                    for w in pending_work(
-                        ctx.conn, self.mails.mail_state, self.owners(ctx.conn), self.cutoff()
-                    )
-                )
-                self._maintenance(ctx, writer)
+                self._closing = _Closing()
             value = {
                 "processed_mails": previous.get("processed_mails", 0) + processed,
                 "processed_files": previous.get("processed_files", 0) + file_count,
@@ -567,12 +584,14 @@ class RecentJob:
                 "elapsed_seconds": previous.get("elapsed_seconds", 0.0)
                 + self.timer()
                 - started
+                + self._prepared_seconds
                 + self.outside.seconds,
                 "remaining_mails": remaining,
                 "deferred": deferred,
                 "after_thread": after,
             }
-            return BatchResult(value, processed, done, remaining=remaining)
+            self._prepared_seconds = 0.0
+            return BatchResult(value, processed, False, remaining=remaining, closing=done)
 
         try:
             if not deferred:
@@ -696,29 +715,90 @@ class RecentJob:
                         self.mails.release(ctx.conn, THREAD_STAGE)
         return result()
 
-    def _maintenance(self, ctx: BatchContext, writer: InterpretationWriter) -> None:
-        writer.prune()
-        for row in ctx.conn.execute("SELECT mail_id FROM mail_interpretation"):
-            mid = int(row[0])
-            if self.mails.mail_state(ctx.conn, mid) in ELIGIBLE and not writer.exists(mid):
-                writer.render(mid)
-                publish(ctx.conn, MAIL_INTERPRETED, {"mail_id": mid})
+    def _load_pending(self, conn: sqlite3.Connection, cursor: Any | None) -> list[ThreadWork]:
+        """저장한 위치 뒤의 해석 대상. 모든 메일·스레드의 입력을 조립하므로 작업마다 한 번만 부른다."""
+        after = (cursor or {}).get("after_thread")  # 옛 메일 커서는 스레드 순서에 쓸 수 없다.
+        return [
+            w
+            for w in pending_work(conn, self.mails.mail_state, self.owners(conn), self.cutoff())
+            if after is None or (w.stamp, abs(w.key)) < (after[0], abs(after[1]))
+        ]
+
+    def _prepare_closing(self, conn: sqlite3.Connection, closing: _Closing) -> None:
+        started = self.timer()
+        if not closing.saved:
+            self._plan_closing(conn, closing)
+        else:
+            self._write_closing(conn, closing)
+        closing.seconds += self.timer() - started
+
+    def _plan_closing(self, conn: sqlite3.Connection, closing: _Closing) -> None:
+        state = self.mails.mail_state
+        closing.remaining = sum(
+            len(w.mail_ids) for w in pending_work(conn, state, self.owners(conn), self.cutoff())
+        )
+        writer = InterpretationWriter(conn, self.mails.root, state)
+        closing.missing_mails = [
+            int(row[0])
+            for row in conn.execute("SELECT mail_id FROM mail_interpretation")
+            if state(conn, int(row[0])) in ELIGIBLE and not writer.exists(int(row[0]))
+        ]
         # 구성원이 모두 등재 대상에서 빠진 카드는 모델 호출 없이 폐기한다(조정 기간 형식 판 2는 보호).
-        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE format<2").fetchall():
+        closing.retired = [
+            int(row[0])
+            for row in conn.execute("SELECT thread_id FROM thread_card WHERE format<2")
+            if not self._has_indexed_member(conn, int(row[0]))
+        ]
+        cards = ThreadCardWriter(conn, self.mails.root, state)
+        closing.threads = cards.stale_documents() + [
+            int(row[0])
+            for row in conn.execute("SELECT thread_id FROM thread_card WHERE status='done' AND format<2")
+            if cards.missing(int(row[0]))
+        ]
+        closing.planned = True
+
+    def _write_closing(self, conn: sqlite3.Connection, closing: _Closing) -> None:
+        writer = InterpretationWriter(conn, self.mails.root, self.mails.mail_state)
+        writer.prune()
+        for mid in closing.missing_mails:
+            writer.render(mid)
+        cards = ThreadCardWriter(conn, self.mails.root, self.mails.mail_state)
+        closing.changed = set(cards.prune())
+        for row in conn.execute("SELECT thread_id FROM thread_card WHERE status='done' AND format<2"):
             tid = int(row[0])
-            if not any(
-                self.mails.mail_state(ctx.conn, int(m[0])) == "indexed"
-                for m in ctx.conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (tid,))
-            ):
-                ctx.conn.execute("DELETE FROM thread_card WHERE thread_id=?", (tid,))
-                publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
-        cards = ThreadCardWriter(ctx.conn, self.mails.root, self.mails.mail_state)
-        for tid in cards.prune():
-            publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
-        for row in ctx.conn.execute("SELECT thread_id FROM thread_card WHERE status='done' AND format<2"):
-            tid = int(row[0])
-            missing = not cards.exists(tid)
+            if cards.missing(tid):
+                closing.changed.add(tid)
             cards.render(tid)
-            if missing and cards.exists(tid):
-                publish(ctx.conn, THREAD_INTERPRETED, {"thread_id": tid})
         writer.indexes()
+        closing.written = True
+
+    def _close_batch(self, ctx: BatchContext, cursor: Any | None, closing: _Closing) -> BatchResult:
+        conn = ctx.conn
+        if not (closing.written if closing.saved else closing.planned):
+            self._prepare_closing(conn, closing)
+        value = dict(cursor or {})
+        value["remaining_mails"] = closing.remaining
+        value["elapsed_seconds"] = value.get("elapsed_seconds", 0.0) + closing.seconds
+        closing.seconds = 0.0
+        if closing.saved:
+            # 이벤트를 저장한 뒤 판정이 바뀌어 더 생기거나 없어진 카드 문서가 있으면 마저 알린다.
+            for tid in sorted(closing.changed - set(closing.threads)):
+                publish(conn, THREAD_INTERPRETED, {"thread_id": tid})
+            return BatchResult(value, 0, True, remaining=closing.remaining)
+        for mid in closing.missing_mails:
+            publish(conn, MAIL_INTERPRETED, {"mail_id": mid})
+        for tid in closing.retired:
+            # 찾은 뒤 화면에서 판정을 되돌렸을 수 있어 지우기 직전에 다시 본다.
+            if not self._has_indexed_member(conn, tid):
+                conn.execute("DELETE FROM thread_card WHERE thread_id=?", (tid,))
+                publish(conn, THREAD_INTERPRETED, {"thread_id": tid})
+        for tid in closing.threads:
+            publish(conn, THREAD_INTERPRETED, {"thread_id": tid})
+        closing.saved = True
+        return BatchResult(value, 0, False, remaining=closing.remaining, closing=True)
+
+    def _has_indexed_member(self, conn: sqlite3.Connection, thread_id: int) -> bool:
+        return any(
+            self.mails.mail_state(conn, int(m[0])) == "indexed"
+            for m in conn.execute("SELECT mail_id FROM thread_member WHERE thread_id=?", (thread_id,))
+        )

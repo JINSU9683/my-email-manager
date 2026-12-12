@@ -299,8 +299,9 @@ def test_okf_rerenders_mail_changed_after_job_started(
     def document(writer, mid, rel, written):
         rendered.append(mid)
         if rendered == [1, 2]:
-            # 첫 묶음 처리 중 다른 쓰기가 메일 1을 바꿨다
-            publish(writer.conn, MAIL_NORMALIZED, {"mail_id": 1})
+            # 첫 묶음 처리 중 다른 쓰기가 메일 1을 바꿨다(렌더는 쓰기 트랜잭션 밖이라 바로 쓸 수 있다)
+            with store.batch() as other:
+                publish(other, MAIL_NORMALIZED, {"mail_id": 1})
         return original_doc(writer, mid, rel, written)
 
     monkeypatch.setattr(OkfWriter, "_mail_doc", document)

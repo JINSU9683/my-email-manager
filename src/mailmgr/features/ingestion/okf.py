@@ -212,6 +212,9 @@ class OkfWriter:
             ):
                 self._quoting.setdefault(int(row[1]), set()).add(int(row[0]))
 
+    def has_rendered(self, mail_id: int) -> bool:
+        return mail_id in self._rendered_mails
+
     def forget_rendered(self, mail_ids: Iterable[int]) -> None:
         """이 메일들의 렌더 기억을 지운다. 스레드는 어느 메일이 바뀌어도 달라질 수 있어 모두 지운다.
 
@@ -813,6 +816,15 @@ def rendering_cleanup() -> tuple[str, tuple[Any, ...]]:
     )
 
 
+@dataclass(frozen=True)
+class _RenderedBatch:
+    """파일까지 쓴 묶음. 저장할 것은 완료 표시(`ids`를 `revision_limit`까지)와 진행 위치뿐이다."""
+
+    ids: list[int]
+    revision_limit: int
+    result: BatchResult
+
+
 class OkfRenderJob:
     """정규화·등재·첨부 텍스트·사본·삭제 이벤트를 받아 해당 메일 문서와 목록을 다시 만든다."""
 
@@ -847,12 +859,20 @@ class OkfRenderJob:
         self._writer: OkfWriter | None = None
         self._start_event = 0
         self._version: str | None = None
+        self._rendered: _RenderedBatch | None = None
 
     def finish(self) -> None:
         self._writer = None
         self._version = None
+        self._rendered = None
 
-    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
+        """문서를 읽기 스냅샷으로 만들고 파일까지 쓴다. 쓰기 트랜잭션에는 완료 표시와 커서만 남는다.
+
+        파일 쓰기는 같은 입력이면 같은 바이트라 저장 전에 멈춰도 다시 하면 된다. 스냅샷 뒤에 생긴 이벤트는
+        `revision_limit`보다 커서 완료로 표시되지 않고 커서도 넘지 않는다. 다음 묶음이나 작업이 다시 렌더한다.
+        """
+        self._rendered = None
         revision_limit = int(ctx.conn.execute("SELECT COALESCE(MAX(id),0) FROM event").fetchone()[0])
         if self._version is None:
             canonical = Path(ctx.conn.execute("PRAGMA database_list").fetchone()["file"]).parent / "okf"
@@ -862,19 +882,19 @@ class OkfRenderJob:
         before = cursor_of(ctx.conn, SUBSCRIBER)
         page = fetch(ctx.conn, SUBSCRIBER, self.TYPES, limit=self.batch_size)
         scoped = "mail_ids" in ctx.params
+        pending = rendering_pending(self._version)
+        unfinished_scope = unfinished_ids(ctx.conn, pending, ctx.params["mail_ids"]) if scoped else []
         ids = (
-            unfinished_ids(
-                ctx.conn, rendering_pending(self._version), ctx.params["mail_ids"], self.batch_size
-            )
+            unfinished_scope[: self.batch_size]
             if scoped
             else [int(e.payload["mail_id"]) for e in page.events if "mail_id" in e.payload]
         )
         if not scoped:
-            ids = unfinished_ids(ctx.conn, rendering_pending(self._version), ids)
+            ids = unfinished_ids(ctx.conn, pending, ids)
             # 완전 삭제된 ID는 mail 기반 미완료 조회에 없다. 문서 삭제 경로에는 전달해야 한다.
             ids.extend(int(e.payload["mail_id"]) for e in page.events if e.type == MAIL_PURGED)
         if self._writer is None:
-            self._start_event = int(ctx.conn.execute("SELECT COALESCE(MAX(id), 0) FROM event").fetchone()[0])
+            self._start_event = revision_limit
             self._writer = OkfWriter(
                 ctx.conn,
                 self.root,
@@ -885,6 +905,7 @@ class OkfRenderJob:
                 thread_card_exists=self.thread_card_exists,
             )
         writer = self._writer
+        writer.conn = ctx.conn  # 읽기 연결은 묶음마다 새로 연다
         if not scoped:
             for event in page.events:
                 if event.type == THREAD_INTERPRETED:
@@ -899,26 +920,49 @@ class OkfRenderJob:
             for e in page.events
             if e.id > self._start_event and "mail_id" in e.payload
         ]
+        if scoped:
+            # 물결은 이벤트 커서를 옮기지 않아 page에 새 이벤트가 안 보일 수 있다. 이미 렌더한 메일이 다시
+            # 미완료로 잡혔다면 렌더한 스냅샷 뒤에 바뀐 것이다.
+            late += [mid for mid in ids if writer.has_rendered(mid)]
         if late:
             writer.forget_rendered(late)
         if ids:
             writer.render(ids, defer_indexes=True, expand_related=not scoped)
-            mark_done(ctx.conn, OKF_RENDER, ids, self.TYPES, self._version, revision_limit=revision_limit)
+        # 스냅샷의 미완료는 이번 묶음이 완료로 표시할 메일을 빼고 센다.
         remaining = (
-            len(unfinished_ids(ctx.conn, rendering_pending(self._version), ctx.params["mail_ids"]))
-            if scoped
-            else pending_count(ctx.conn, SUBSCRIBER, self.TYPES)
+            len(unfinished_scope) - len(ids) if scoped else pending_count(ctx.conn, SUBSCRIBER, self.TYPES)
         )
         done = remaining == 0 if scoped else page.scanned_to <= before
         if done and (scoped or cursor is not None):
             # 매 묶음마다 전체 Markdown을 읽고 목록을 다시 쓰면 초기 구축이 제곱으로 느려진다.
             # 파일·커서는 계속 묶음마다 저장하고 목록·고아 파일 정리는 마지막에 한 번 한다.
             writer.render(())
-        if page.scanned_to and not scoped:
-            advance(ctx.conn, SUBSCRIBER, page.scanned_to)
-        return BatchResult(
-            cursor=page.scanned_to,
-            processed=len(ids) if scoped else len(page.events),
-            done=done,
-            remaining=remaining,
+        self._rendered = _RenderedBatch(
+            ids,
+            revision_limit,
+            BatchResult(
+                cursor=page.scanned_to,
+                processed=len(ids) if scoped else len(page.events),
+                done=done,
+                remaining=remaining,
+            ),
         )
+
+    def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
+        if self._rendered is None:
+            self.prepare_batch(ctx, cursor)
+        rendered, self._rendered = self._rendered, None
+        if rendered is None or self._version is None:
+            raise RuntimeError("메일 문서 묶음을 준비하지 못했습니다")
+        if rendered.ids:
+            mark_done(
+                ctx.conn,
+                OKF_RENDER,
+                rendered.ids,
+                self.TYPES,
+                self._version,
+                revision_limit=rendered.revision_limit,
+            )
+        if rendered.result.cursor and "mail_ids" not in ctx.params:
+            advance(ctx.conn, SUBSCRIBER, rendered.result.cursor)
+        return rendered.result

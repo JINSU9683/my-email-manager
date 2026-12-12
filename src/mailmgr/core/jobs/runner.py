@@ -70,6 +70,9 @@ class BatchResult:
     done: bool
     total: int | None = None  # 알면 전체 항목 수
     remaining: int | None = None  # 이번 묶음 뒤 이 작업이 처리할 항목 수
+    # 항목은 모두 저장했고 끝 정리만 남았다(done=False와 함께). 실행기는 묶음 수에 넣지 않고 이어 돈다.
+    # 끝 정리의 긴 조회·파일 일을 prepare_batch에서 하려면 먼저 이 묶음을 커밋해야 하기 때문이다.
+    closing: bool = False
 
 
 class BatchContext:
@@ -282,7 +285,8 @@ class JobRunner:
                         (JobState.FAILED, "".join(traceback.format_exception_only(exc)).strip(), job_id),
                     )
                 return JobState.FAILED
-            batches += 1
+            if not result.closing:
+                batches += 1
             if result.done:
                 return JobState.DONE
 

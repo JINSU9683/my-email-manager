@@ -34,7 +34,7 @@ from mailmgr.core.events import (
     publish,
     unfinished_ids,
 )
-from mailmgr.core.jobs import BatchContext, BatchResult
+from mailmgr.core.jobs import BatchContext, BatchResult, NeedsPreparation
 from mailmgr.core.markdown import tab_tables
 from mailmgr.core.store import BlobStore, now_utc
 from mailmgr.features.ingestion.adapters.msg_file import parse_msg
@@ -131,7 +131,14 @@ from mailmgr.features.ingestion.html import markdown_of, segments_of_text, split
 # 33: 본문 안 다른 메일의 머리는 인용 경계로 따르고, 그 아래 글 끝의 쓴 사람 서명만 돌려보낸다(2026-12-10)
 # 34: 시각 없는 머리의 인용을 같은 대화의 발췌 복원 메일에 잇고,
 #     복원 본문은 이어진 전체 인용으로 채운다(2026-12-10)
-from mailmgr.features.ingestion.merge import change_merge, next_mail_id, reconcile
+from mailmgr.features.ingestion.merge import (
+    MergeEvidence,
+    change_merge,
+    evidence_stamp,
+    find_evidence,
+    next_mail_id,
+    reconcile,
+)
 from mailmgr.features.ingestion.signature_images import save_signature_images
 from mailmgr.features.ingestion.timing import NormalizeTiming
 
@@ -352,8 +359,8 @@ class Normalizer:
         phases["저장"] += (cleared - parsed) + (end - quoted)
         timing.mail_done(mail_id, end - start)
 
-    def reconcile_merges(self) -> None:
-        reconcile(self.conn, self._recompute_thread, self._replace_restored)
+    def reconcile_merges(self, evidence: MergeEvidence | None = None) -> None:
+        reconcile(self.conn, self._recompute_thread, self._replace_restored, evidence)
 
     def decide_merge(self, merge_id: int, action: str) -> None:
         change_merge(self.conn, merge_id, action, self._recompute_thread, self._replace_restored)
@@ -1609,14 +1616,21 @@ class NormalizeJob:
         self.signature_anchors = signature_anchors
         self._normalizer: Normalizer | None = None
         self._contacts_checked = False
+        self._merging = False  # 메일을 모두 정규화했고 스레드 합치기만 남았다
+        self._evidence: MergeEvidence | None = None
 
     def finish(self) -> None:
+        self._merging, self._evidence = False, None
         # 작업 한 번(물결 하나)에 한 줄. 일시정지하면 그때까지의 몫을 남긴다.
         if self._normalizer is not None and self._normalizer.timing.mails:
             logger.info(
                 "", extra={"safe_event": "normalize_timing", "timing": self._normalizer.timing.line()}
             )
         self._normalizer = None
+
+    def prepare_batch(self, ctx: BatchContext, cursor: Any | None) -> None:
+        """마지막 합치기의 근거를 읽기 스냅샷에서 찾는다. 모든 스레드를 견주므로 메일이 많으면 오래 걸린다."""
+        self._evidence = find_evidence(ctx.conn) if self._merging else None
 
     def run_batch(self, ctx: BatchContext, cursor: Any | None) -> BatchResult:
         before = cursor_of(ctx.conn, SUBSCRIBER)
@@ -1633,9 +1647,19 @@ class NormalizeJob:
                 signature_anchors=self.signature_anchors,
             )
         norm = self._normalizer
+        evidence, self._evidence = self._evidence, None
         result = self._normalize_batch(ctx, cursor, norm, before)
-        if result.done:
-            norm.reconcile_merges()
+        if not result.done:
+            return result
+        if not self._merging:
+            # 남은 메일이 없으면 합치기는 다음 묶음에서 한다. 이 묶음의 정규화 결과를 커밋해야 근거를
+            # 쓰기 트랜잭션 밖에서 찾을 수 있다. 여기서 멈춰도 이어 하면 빈 묶음부터 다시 온다.
+            self._merging = True
+            return replace(result, done=False, closing=True)
+        if evidence is not None and evidence.stamp != evidence_stamp(ctx.conn):
+            # 근거를 찾는 사이 다른 쓰기(합치기 승인·되돌리기 등)가 입력을 바꿨다. 밖에서 다시 찾는다.
+            raise NeedsPreparation(lambda _stop: None)
+        norm.reconcile_merges(evidence)
         return result
 
     def _normalize_batch(

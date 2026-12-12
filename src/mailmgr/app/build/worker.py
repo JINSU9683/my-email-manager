@@ -7,9 +7,9 @@ import logging
 import queue
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from functools import partial
 from time import monotonic
@@ -268,6 +268,21 @@ def enqueue_steps(
             (bid, seq, name, json.dumps(arguments)),
         )
     return bid
+
+
+def _build_options(conn: sqlite3.Connection, bid: int) -> dict[str, Any]:
+    options: dict[str, Any] = json.loads(
+        conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
+    )
+    return options
+
+
+@contextmanager
+def _snapshot(store: Store) -> Iterator[sqlite3.Connection]:
+    """오래 걸리는 조회를 위한 읽기 스냅샷. 쓰기 잠금을 잡지 않아 요청 쪽 쓰기가 기다리지 않는다."""
+    with closing(store.reader()) as reader:
+        reader.execute("BEGIN")
+        yield reader
 
 
 def _locked(store: Store, step: sqlite3.Row) -> bool:
@@ -611,18 +626,20 @@ class BuildWorker:
                 else:
                     arguments = json.loads(step["params"])
                     if "wave" in arguments:
+                        key = str(arguments["wave"])
+                        # 남은 메일을 모두 훑는 조회라 쓰기 트랜잭션 전에 한다. 빌드 설정은 요청 쪽도 고치므로
+                        # (지금 AI 정리) 트랜잭션 안에서 다시 읽어 고른 메일만 더한다.
+                        picked: list[int] = []
+                        options = _build_options(store.writer, bid)
+                        if key not in options.get("wave_mail_ids", {}):
+                            size = int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
+                            with _snapshot(store) as reader:
+                                picked = pending_pipeline(reader, size, load_cutoff(store.config))
                         with store.batch() as conn:
-                            options = json.loads(
-                                conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
-                            )
+                            options = _build_options(conn, bid)
                             selected = options.setdefault("wave_mail_ids", {})
-                            key = str(arguments["wave"])
                             if key not in selected:
-                                selected[key] = pending_pipeline(
-                                    conn,
-                                    int(options.get("wave_size", WAVE_SIZES[row["kind"]])),
-                                    load_cutoff(store.config),
-                                )
+                                selected[key] = picked
                                 conn.execute(
                                     "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
                                 )
@@ -635,18 +652,17 @@ class BuildWorker:
                                 "SELECT * FROM build_step WHERE id=?", (step["id"],)
                             ).fetchone()
                     if jid is None:
-                        if "wave_limit" in json.loads(step["params"]):
+                        if "wave_limit" in json.loads(
+                            step["params"]
+                        ) and "wave_total_mails" not in _build_options(store.writer, bid):
+                            with _snapshot(store) as reader:
+                                total = pending_pipeline_count(reader, cutoff=load_cutoff(store.config))
                             with store.batch() as conn:
-                                options = json.loads(
-                                    conn.execute("SELECT params FROM build WHERE id=?", (bid,)).fetchone()[0]
+                                options = _build_options(conn, bid)
+                                options["wave_total_mails"] = total
+                                conn.execute(
+                                    "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
                                 )
-                                if "wave_total_mails" not in options:
-                                    options["wave_total_mails"] = pending_pipeline_count(
-                                        conn, cutoff=load_cutoff(store.config)
-                                    )
-                                    conn.execute(
-                                        "UPDATE build SET params=? WHERE id=?", (json.dumps(options), bid)
-                                    )
                         jid = runner.submit(step["kind"], json.loads(step["params"]))
                         with store.batch() as conn:
                             conn.execute("UPDATE build_step SET job_id=? WHERE id=?", (jid, step["id"]))
@@ -737,7 +753,19 @@ class BuildWorker:
 
     @staticmethod
     def _next_wave(store: Store, bid: int) -> bool:
-        """완료한 물결과 다음 단계 목록을 함께 저장한다. 중단해도 같은 물결을 두 번 만들지 않는다."""
+        """완료한 물결과 다음 단계 목록을 함께 저장한다. 중단해도 같은 물결을 두 번 만들지 않는다.
+
+        남은 메일 수는 모든 메일을 훑어 세므로 쓰기 트랜잭션 전에 읽는다. 처리 완료 표시는 이 스레드만 쓰고,
+        그 사이 요청 쪽이 바꾼 판정은 트랜잭션 직후에 바꾼 것과 같이 다음 실행이 이어 받는다.
+        """
+        options = _build_options(store.writer, bid)
+        if not options.get("wave_mode") or options.get("waves_done"):
+            return False
+        cutoff = load_cutoff(store.config)
+        with _snapshot(store) as reader:
+            pending = (
+                pending_pipeline_count(reader, cutoff=cutoff) if pending_pipeline(reader, 1, cutoff) else 0
+            )
         with store.batch() as conn:
             row = conn.execute("SELECT kind,params,created_at FROM build WHERE id=?", (bid,)).fetchone()
             options = json.loads(row["params"])
@@ -755,8 +783,6 @@ class BuildWorker:
                 )
             options["completed_mails"] = sum(len(ids) for ids in options.get("wave_mail_ids", {}).values())
             size = int(options.get("wave_size", WAVE_SIZES[row["kind"]]))
-            cutoff = load_cutoff(store.config)
-            pending = pending_pipeline_count(conn, cutoff=cutoff) if pending_pipeline(conn, 1, cutoff) else 0
             # 정한 배치 수를 다 써도, 적재 중 새로 생긴 메일(인용 복원 메일 등)이 첫 배치 한도 안에 들면
             # 같은 빌드에서 이어 처리한다. 그렇지 않으면 "다음 정기 실행"까지 검색되지 않는다
             # (2026-11-26 파일럿 e2e).

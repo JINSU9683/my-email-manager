@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import combinations
 
-from mailmgr.core.events import MAIL_NORMALIZED, THREAD_INTERPRETED, publish
+from mailmgr.core.events import MAIL_CAPTURED, MAIL_NORMALIZED, MAIL_PURGED, THREAD_INTERPRETED, publish
 from mailmgr.core.store import now_utc
 from mailmgr.features.ingestion.domain.quotes import is_forward_subject, normalize_subject
 from mailmgr.features.ingestion.domain.same_send import Send, body_key, body_keys, unique_send
@@ -311,16 +311,39 @@ def _retire_same_key_derivations(conn: sqlite3.Connection) -> set[int]:
     return changed
 
 
-def reconcile(
-    conn: sqlite3.Connection,
-    recompute: Callable[[int], None],
-    delete: Callable[[int, int], None],
-) -> None:
-    conn.execute(
-        "INSERT OR IGNORE INTO thread_origin SELECT tm.mail_id,tm.thread_id,t.derived_from_mail_id"
-        " FROM thread_member tm JOIN thread t ON t.id=tm.thread_id"
-    )
-    changed = _retire_same_key_derivations(conn)
+@dataclass(frozen=True)
+class _TitleGroup:
+    """같은 제목의 스레드(번호 순)와, 근거가 있는 짝의 `_links` 결과."""
+
+    ordered: list[_Thread]
+    by_pair: dict[tuple[int, int], tuple[dict[int, int], int, bool]]
+    degrees: Counter[int]
+
+
+@dataclass(frozen=True)
+class MergeEvidence:
+    """합치기 근거. `stamp`가 그대로면 근거를 읽은 뒤 본문·인용·구성원이 바뀌지 않았다."""
+
+    stamp: int
+    groups: list[_TitleGroup]
+
+
+def evidence_stamp(conn: sqlite3.Connection) -> int:
+    """근거의 입력이 마지막으로 바뀐 사건. 정규화·합치기·되돌리기는 모두 이 사건을 함께 저장한다."""
+    row = conn.execute(
+        "SELECT id FROM event WHERE type IN (?,?,?) ORDER BY id DESC LIMIT 1",
+        (MAIL_CAPTURED, MAIL_NORMALIZED, MAIL_PURGED),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def find_evidence(conn: sqlite3.Connection) -> MergeEvidence:
+    """모든 스레드를 읽어 합칠 근거를 찾는다. 읽기만 하므로 쓰기 트랜잭션 밖에서 부를 수 있다.
+
+    근거는 원래 분류(`thread_origin`, 없으면 지금 구성원)로 읽는다. `reconcile`이 근거를 쓰기 전에 하는 분류
+    기록과 옛 파생 기록 정리는 이 값을 바꾸지 않으므로 미리 찾아도 결과가 같다.
+    """
+    stamp = evidence_stamp(conn)
     threads = _read_threads(conn)
     originals = {mid: send for branch in threads.values() for mid, send in branch.originals.items()}
     titles: dict[str, list[_Thread]] = defaultdict(list)
@@ -328,20 +351,40 @@ def reconcile(
         title = normalize_subject(branch.start.subject)
         if title:
             titles[title].append(branch)
+    groups = []
     for group in titles.values():
         ordered = sorted(group, key=lambda branch: branch.id)
-        evidence_by_pair = {}
+        by_pair = {}
         degrees: Counter[int] = Counter()
         for left, right in combinations(ordered, 2):
             if not (left.quotes or right.quotes):
                 continue
             candidate_evidence = _links(left, right, originals)
             if candidate_evidence[1] or _shared_text(left, right):
-                evidence_by_pair[left.id, right.id] = candidate_evidence
+                by_pair[left.id, right.id] = candidate_evidence
                 degrees.update((left.id, right.id))
+        if by_pair:
+            groups.append(_TitleGroup(ordered, by_pair, degrees))
+    return MergeEvidence(stamp, groups)
+
+
+def reconcile(
+    conn: sqlite3.Connection,
+    recompute: Callable[[int], None],
+    delete: Callable[[int, int], None],
+    evidence: MergeEvidence | None = None,
+) -> None:
+    """근거대로 합치기를 기록·적용한다. 미리 찾은 `evidence`는 `stamp`가 그대로일 때만 넘긴다."""
+    conn.execute(
+        "INSERT OR IGNORE INTO thread_origin SELECT tm.mail_id,tm.thread_id,t.derived_from_mail_id"
+        " FROM thread_member tm JOIN thread t ON t.id=tm.thread_id"
+    )
+    changed = _retire_same_key_derivations(conn)
+    for group in (evidence or find_evidence(conn)).groups:
+        ordered, evidence_by_pair, degrees = group.ordered, group.by_pair, group.degrees
         for index, left in enumerate(ordered):
             for right in ordered[index + 1 :]:
-                if (evidence := evidence_by_pair.get((left.id, right.id))) is None:
+                if (links := evidence_by_pair.get((left.id, right.id))) is None:
                     continue
                 if representative(conn, left.id) == representative(conn, right.id):
                     current = conn.execute(
@@ -350,11 +393,11 @@ def reconcile(
                         (right.id, left.id),
                     ).fetchone()
                     if current:
-                        replacements, _, _ = evidence
+                        replacements, _, _ = links
                         for old, new in replacements.items():
                             _archive(conn, current[0], old, new, delete)
                     continue
-                replacements, count, continuation = evidence
+                replacements, count, continuation = links
                 if any(is_forward_subject(branch.start.subject) for branch in (left, right)):
                     continue
                 union = left.people | right.people
