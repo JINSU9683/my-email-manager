@@ -26,7 +26,14 @@ def test_create_preview_save_rule(sample_store: Store, tmp_path: Path) -> None:
     settings = Settings(port=port, data_dir=sample_store.data_dir)
     app = create_app(settings)
     server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical", access_log=False)
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="critical",
+            access_log=False,
+            timeout_graceful_shutdown=5,
+        )
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

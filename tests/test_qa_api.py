@@ -232,6 +232,7 @@ def test_api_evaluation_releases_qa_models_but_keeps_search_runtime(api, monkeyp
     monkeypatch.setattr(evaluation, "evaluate", evaluate)
     monkeypatch.setattr(server, "build_judge", lambda *a: None)
     monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: events.append(stage))
+    monkeypatch.setattr("mailmgr.features.interpretation.adapters.ollama.is_off", lambda url: False)
     with api.connect() as (client, _app):
         monkeypatch.setattr(SearchRuntime, "close", lambda self: pytest.fail("서버 검색 런타임을 닫음"))
         source = open_eval_store(api.settings.data_dir, api.settings.config_dir)

@@ -135,11 +135,19 @@ def subagents_external(config: ConfigStore) -> bool:
 def release_qa_models(store: Store) -> None:
     """답변 문맥을 내린다. 채점과 모델 이름이 같아도 답변 문맥은 해제해야 한다."""
     from mailmgr.app.assembly import release_model
+    from mailmgr.features.interpretation.adapters.ollama import is_off
 
+    # 꺼진 Ollama에는 내릴 모델이 없다. 단계마다 물으면 그때마다 2초쯤 기다리므로 주소마다 한 번만 본다.
+    off: dict[str, bool] = {}
     for stage in list_stages(store.config):
         if not stage.stage.startswith("qa_") or stage.stage in JUDGE_STAGES:
             continue
-        if is_local_ollama(load_endpoint(store.config, stage.endpoint)):
+        endpoint = load_endpoint(store.config, stage.endpoint)
+        if not is_local_ollama(endpoint):
+            continue
+        if endpoint.base_url not in off:
+            off[endpoint.base_url] = is_off(endpoint.base_url)
+        if not off[endpoint.base_url]:
             release_model(store.writer, stage.stage, store.config)
 
 

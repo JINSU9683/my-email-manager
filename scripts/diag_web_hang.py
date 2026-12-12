@@ -3,9 +3,9 @@
 
 DB는 읽기 전용(mode=ro)으로만 열고 마이그레이션·쓰기를 하지 않는다. 서버에는 부작용 없는 GET만 보낸다
 (메일함·검색처럼 적재를 자동 일시중지시키는 요청과 쓰기를 하는 판단함 요청은 보내지 않는다).
---scenario만 화면과 똑같이 판단함 열기(대기 중 판단 요청을 보이게 표시하는 쓰기)·질문 탭 읽기·메일함 요청
-(--browse 동안, 가져오기가 10분 쉼)을 보낸다. --ask를 함께 주면 실제 질문 하나를 보내고(LLM 호출) 끝나면 그
-대화를 지운다. 판단 응답·다시 시도·취소·설정 저장은 어느 경우에도 보내지 않는다.
+--scenario만 화면과 똑같이 판단함 열기(대기 중 판단 요청을 보이게 표시하는 쓰기)·질문 탭·설정 탭 읽기·메일함
+요청(--browse 동안, 가져오기가 10분 쉼)을 보낸다. --ask를 함께 주면 실제 질문 하나를 보내고(LLM 호출)
+끝나면 그 대화를 지운다. 판단 응답·다시 시도·취소·설정 저장은 어느 경우에도 보내지 않는다.
 출력에는 숫자·시각·API 경로·이벤트 이름만 담고 메일 제목·본문·주소·이름·예외 문구는 담지 않는다.
 
   uv run python scripts/diag_web_hang.py
@@ -38,6 +38,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -70,6 +71,35 @@ from mailmgr.features.viewer.mailbox import MailboxFilter
 
 LINES: list[str] = []
 STALL_MS = 500  # 이보다 오래 걸린 응답은 "멈춤"으로 센다
+RECOUNT_SECONDS = 5  # 대기 수가 직전 값일 때 화면이 다시 읽는 간격(web/src/build.tsx RECOUNT_MS)
+# 설정 화면이 탭을 열 때 함께 보내는 읽기(web/src/build.tsx SettingsView와 그 안의 카드). 접힌 "고급" 안도
+# 탭을 열 때 읽는다. 경로가 없어지면 tests/test_diag_web_hang.py가 실패한다.
+SETTINGS_TABS = {
+    "일반": (
+        "/api/settings/config",
+        "/api/settings/profile",
+        "/api/settings/start-date",
+        "/api/sources/scan",
+        "/api/settings/interpretation-schedule",
+        "/api/sources",
+        "/api/schedule",
+        "/api/settings/mailbox",
+        "/api/settings/viewer",
+        "/api/settings/office",
+        "/api/settings/interpretation-parallel",
+        "/api/settings/gpu",
+        "/api/search/evaluation/recent",
+        "/api/search/evaluation/questions",
+        "/api/search/settings",
+        "/api/reset",
+        "/api/embedding/candidates",
+        "/api/embedding/download",
+    ),
+    "LLM 단계": ("/api/llm/models", "/api/llm/endpoints", "/api/llm/stages"),
+    "에이전트": ("/api/qa/settings", "/api/qa/eval", "/api/llm/endpoints"),
+    "도구": ("/api/qa/tools",),
+}
+BROWSER_CONNECTIONS = 6  # 브라우저가 한 서버에 동시에 여는 연결 수
 LOOP_PROBE = "/api/ping"  # 파일·DB·요청 스레드를 쓰지 않는 라우트: 이벤트 루프 응답성만 본다
 RARE = {
     "model_process_lost",
@@ -611,9 +641,9 @@ class Scenario:
 
     def build_tab(self) -> None:
         # 가져오기 탭(web/src/build.tsx): 앞 응답이 끝난 뒤 실행 중 1초·평소 5초. /sources는 처음·빌드
-        # 상태 묶음이 바뀔 때·30초마다. 실패가 있는 빌드는 카드가 뜰 때와 실패 수가 바뀔 때
-        # 실패 목록을 읽는다.
-        self.get("/api/sources")
+        # 상태 묶음이 바뀔 때·30초마다(쉬는 동안 대기 수가 직전 값이면 5초 뒤). 실패가 있는 빌드는
+        # 카드가 뜰 때와 실패 수가 바뀔 때 실패 목록을 읽는다.
+        stale = self.recounting(self.get("/api/sources"))
         states, sources_at = None, time.monotonic()
         failures_seen: dict[int, int] = {}
         while self.alive():
@@ -621,8 +651,9 @@ class Scenario:
             items = body.get("items", []) if isinstance(body, dict) else []
             running = any(item.get("state") in {"queued", "running"} for item in items)
             key = ",".join(f"{item.get('id')}:{item.get('state')}" for item in items)
-            if states is not None and (key != states or time.monotonic() - sources_at >= 30):
-                self.get("/api/sources")
+            wait = RECOUNT_SECONDS if stale and not running else 30
+            if states is not None and (key != states or time.monotonic() - sources_at >= wait):
+                stale = self.recounting(self.get("/api/sources"))
                 sources_at = time.monotonic()
             states = key
             for item in items:
@@ -632,6 +663,23 @@ class Scenario:
                     failures_seen[bid] = count
                     self.get(f"/api/builds/{bid}/failures")
             self.pause(1 if running else 5)
+
+    @staticmethod
+    def recounting(sources: Any) -> bool:
+        return bool(sources.get("interpretation_stale")) if isinstance(sources, dict) else False
+
+    def settings_tab(self) -> None:
+        # 설정 탭: 하위 탭을 차례로 연다. 한 탭의 읽기는 브라우저처럼 한꺼번에 보낸다(읽기만).
+        # 화면이 받아 두고 다시 쓰는 설정 읽기도 매번 보내 탭을 처음 연 때를 잰다.
+        self.pause(10)  # 가져오기·질문 탭의 첫 읽기와 떼어 겹친 요청을 구별하기 쉽게 한다
+        while self.alive():
+            for paths in SETTINGS_TABS.values():
+                with ThreadPoolExecutor(max_workers=BROWSER_CONNECTIONS) as pool:
+                    list(pool.map(self.get, paths))
+                if not self.alive():
+                    return
+                self.pause(3)
+            self.pause(30)
 
     def decisions(self) -> None:
         # 판단함 열기(목록만, 응답 버튼은 누르지 않는다): 30초마다.
@@ -752,6 +800,7 @@ def run_scenario(base: str, watch: int, options: ScenarioOptions) -> None:
     if browse_from is not None:
         say(f"  마지막 {browse}초는 메일함도 흉내 낸다(가져오기가 사용 중 자동 멈춤으로 10분 쉰다)")
     say("  질문 탭은 30초마다 열어 대화 목록·최근 대화·문맥을 읽는다")
+    say("  설정 탭은 하위 탭 4개를 차례로 열고 30초 쉰다(읽기만)")
     if options.question is not None:
         say("  처음에 실제 질문 하나를 보내고 끝까지 진행을 받은 뒤 만든 대화를 지운다(--ask)")
     say("  판단 응답·다시 시도·취소·설정 저장은 보내지 않는다")
@@ -761,6 +810,7 @@ def run_scenario(base: str, watch: int, options: ScenarioOptions) -> None:
         scenario.build_tab,
         scenario.decisions,
         scenario.ask_tab,
+        scenario.settings_tab,
         scenario.browse,
     ]
     if options.question is not None:

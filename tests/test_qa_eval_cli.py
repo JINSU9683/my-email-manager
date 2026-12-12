@@ -23,6 +23,7 @@ def fake_model_release(monkeypatch):
     from mailmgr.app import assembly
 
     monkeypatch.setattr(assembly, "release_model", lambda *a, **kw: None)
+    monkeypatch.setattr("mailmgr.features.interpretation.adapters.ollama.is_off", lambda url: False)
 
 
 def test_repeat_answers_all_runs_before_any_judging(repeat_cli, eval_endpoints, tmp_path, monkeypatch):

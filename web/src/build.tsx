@@ -253,14 +253,17 @@ function ModelPicker({ forRebuild = false, onReady }: { forRebuild?: boolean; on
   useEffect(() => {
     if (progress?.state === 'ready' && progress.model) onReady(progress.model)
   }, [progress, onReady])
-  useEffect(() => {
-    if (progress?.state === 'downloading') {
-      const timer = window.setInterval(() => {
-        void request<Download>('/embedding/download').then(setResult).catch((e: unknown) => setMessage(String(e)))
-      }, 1000)
-      return () => window.clearInterval(timer)
-    }
-  }, [progress?.state])
+  usePoll(
+    async (signal) => {
+      try {
+        const value = await request<Download>('/embedding/download', undefined, signal)
+        if (!signal.aborted) setResult(value)
+      } catch (e) {
+        if (!signal.aborted) setMessage(String(e))
+      }
+    },
+    { enabled: progress?.state === 'downloading', intervalMs: 1000, immediate: false },
+  )
   const select = async (model: string) => {
     setPending(true); setMessage(''); onReady('')
     try { setResult(await request<Download>('/embedding/select', { model, for_rebuild: forRebuild })) }

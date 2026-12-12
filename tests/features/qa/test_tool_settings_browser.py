@@ -26,7 +26,12 @@ def screen(tmp_path: Path):
     settings = Settings(data_dir=tmp_path / "data", config_dir=tmp_path / "config", port=port)
     server = uvicorn.Server(
         uvicorn.Config(
-            create_app(settings), host="127.0.0.1", port=port, access_log=False, log_level="critical"
+            create_app(settings),
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            log_level="critical",
+            timeout_graceful_shutdown=5,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)

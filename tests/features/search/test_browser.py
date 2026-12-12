@@ -453,7 +453,9 @@ def test_setup_next_is_enabled_after_first_searchable_wave(
         usable = True
         sync_api.expect(
             page.get_by_text(
-                "바로 쓸 수 있음 · 메일 3통 검색 가능 · 나머지 처리는 배경에서 진행 중", exact=True
+                "바로 쓸 수 있음 · 메일 3통 검색 가능(인용에서 되살린 이전 메일 포함)"
+                " · 나머지 처리는 배경에서 진행 중",
+                exact=True,
             )
         ).to_be_visible()
         sync_api.expect(page.get_by_role("button", name="다음", exact=True)).to_be_enabled()
@@ -509,7 +511,14 @@ def search_server(store: Store, service: SearchService, monkeypatch: pytest.Monk
         allowed_origins=frozenset({origin}),
     )
     server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical", access_log=False)
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="critical",
+            access_log=False,
+            timeout_graceful_shutdown=5,
+        )
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -652,6 +661,7 @@ def test_quality_candidates_adoption_run_and_disable(
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(origin + "/#settings")
+        page.get_by_text("고급", exact=True).click()
         quality = page.locator(".search-quality")
         quality.get_by_role("button", name="질문 후보 만들기").click()
         sync_api.expect(quality.get_by_role("button", name="채택", exact=True)).to_be_visible()

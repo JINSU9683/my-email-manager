@@ -34,6 +34,7 @@ def test_llm_tab_lists_thread_card_stage(tmp_path: Path) -> None:
             port=port,
             access_log=False,
             log_level="critical",
+            timeout_graceful_shutdown=5,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)
@@ -94,6 +95,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             port=port,
             access_log=False,
             log_level="critical",
+            timeout_graceful_shutdown=5,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)
@@ -110,7 +112,7 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             page.get_by_role("tab", name="LLM 단계", exact=True).click()
             stages = page.request.get(f"http://127.0.0.1:{port}/api/llm/stages").json()["items"]
             agents = [s for s in stages if s["group"] == "agent"]
-            assert len(agents) == 8 and all(s["tool_mode"] == "native" for s in agents)
+            assert len(agents) == 9 and all(s["tool_mode"] == "native" for s in agents)
             options = page.get_by_label("단계 선택").locator("option")
             assert {s["stage"] for s in agents}.isdisjoint(
                 options.evaluate_all("els => els.map(e => e.value)")
@@ -290,7 +292,8 @@ def test_llm_settings_draft_prompt_history_and_shared_wizard(
             expect(badge).to_be_visible(timeout=10000)
             badge.click()
             errors = page.get_by_role("region", name="설정 파일 상태")
-            expect(errors).to_contain_text("settings.yaml")
+            # 이 칸은 5초마다 다시 읽으므로 배지보다 최대 5초 늦다.
+            expect(errors).to_contain_text("settings.yaml", timeout=10000)
             expect(errors).to_contain_text("3줄")
             response = page.request.post(
                 f"http://127.0.0.1:{port}/api/settings/viewer", data={"block_external_images": True}
@@ -349,6 +352,7 @@ def test_connection_rpm_wait_countdown_stop_and_build_wait_display(
             port=port,
             access_log=False,
             log_level="critical",
+            timeout_graceful_shutdown=5,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)

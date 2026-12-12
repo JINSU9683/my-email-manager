@@ -58,6 +58,9 @@ AGENTS = [
     "qa_route",
 ]
 
+# 에이전트 탭에는 질문 여덟 단계와 이슈 카드 단계가 나온다. "여덟 단계에 적용"은 질문 단계만 바꾼다.
+AGENT_TAB = [*AGENTS, "thread_card_issues"]
+
 
 @pytest.fixture
 def screen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
@@ -77,6 +80,8 @@ def screen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fixt
         return RunResult(Answer("", (), (), "unknown", 0), Ledger(), {}, 1, 1, 0)
 
     monkeypatch.setattr(QaRunner, "run_once", fake_run)
+    # 이 PC의 Ollama가 켜져 있으면 실제로 모델을 내리므로 부르지 않는다.
+    monkeypatch.setattr("mailmgr.app.qa_eval_api.release_qa_models", lambda store: None)
     store = open_eval_store(tmp_path / "data")
     with store.batch() as conn:
         for i in range(3):
@@ -96,6 +101,7 @@ def screen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fixt
             port=port,
             access_log=False,
             log_level="critical",
+            timeout_graceful_shutdown=5,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)
@@ -139,14 +145,14 @@ def long_config_path(screen):
     return screen
 
 
-def test_agent_tab_lists_eight_stages_and_llm_tab_hides_them(screen):
+def test_agent_tab_lists_its_stages_and_llm_tab_hides_them(screen):
     page, _ = screen
     agent(page)
     assert (
         page.get_by_label("단계 선택").locator("option").evaluate_all("els => els.map(e => e.value)")
-        == AGENTS
+        == AGENT_TAB
     )
-    for stage in AGENTS:
+    for stage in AGENT_TAB:
         page.get_by_label("단계 선택").select_option(stage)
         page.get_by_label("시스템 프롬프트", exact=True).wait_for()
     page.get_by_role("tab", name="LLM 단계", exact=True).click()
@@ -154,8 +160,8 @@ def test_agent_tab_lists_eight_stages_and_llm_tab_hides_them(screen):
     page.get_by_role("region", name="LLM 단계 설정", exact=True).get_by_label(
         "시스템 프롬프트", exact=True
     ).wait_for()
-    # qa_image·qa_eval_judge는 일반 단계다. 에이전트 여덟 단계만 분리한다.
-    assert set(AGENTS).isdisjoint(
+    # qa_image·qa_eval_judge는 일반 단계다. 에이전트 묶음(AGENT_TAB)만 분리한다.
+    assert set(AGENT_TAB).isdisjoint(
         page.get_by_label("단계 선택").locator("option").evaluate_all("els => els.map(e => e.value)")
     )
 

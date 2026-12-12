@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -46,6 +47,23 @@ def unload_all(base_url: str, timeout: float = 10) -> bool:
         results = [unload(base_url, model["name"], timeout) for model in models]
         return all(results)
     except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def is_off(base_url: str, timeout: float = 3) -> bool:
+    """로컬 Ollama 주소에 연결이 거절되는지 본다. 여러 모델을 내리기 전에 한 번만 묻는 데 쓴다.
+
+    꺼진 주소는 요청마다 2초쯤 기다린 뒤 거절된다. 바빠서 늦는 것은 꺼진 것으로 보지 않는다.
+    """
+    parts = urlsplit(base_url)
+    if parts.hostname not in LOCAL_HOSTS:
+        return False
+    try:
+        with socket.create_connection((parts.hostname, parts.port or 80), timeout=timeout):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except (OSError, ValueError):
         return False
 
 

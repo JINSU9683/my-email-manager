@@ -248,8 +248,42 @@ def test_release_skips_all_judge_stages(store, monkeypatch):
         )
     released = []
     monkeypatch.setattr(assembly, "release_model", lambda conn, stage, config: released.append(stage))
+    monkeypatch.setattr("mailmgr.features.interpretation.adapters.ollama.is_off", lambda url: False)
     qa.release_qa_models(store)
     assert released and not names & set(released)
+
+
+def test_release_asks_a_stopped_ollama_only_once(store, monkeypatch):
+    """꺼진 Ollama에 단계마다 물으면 평가가 끝나기까지 2초씩 늘어난다(2026-12-12)."""
+    from dataclasses import replace
+
+    from mailmgr.app import assembly, qa
+
+    for name in ("qa_main", "qa_explore", "qa_verify"):
+        save_stage(
+            store.config, replace(load_stage(store.config, name), endpoint="ollama", model="gemma4:e4b")
+        )
+    asked = []
+    monkeypatch.setattr(assembly, "release_model", lambda *_: pytest.fail("꺼진 서버에 내리기를 보냄"))
+    monkeypatch.setattr(
+        "mailmgr.features.interpretation.adapters.ollama.is_off", lambda url: asked.append(url) or True
+    )
+    qa.release_qa_models(store)
+    assert len(asked) == 1
+
+
+def test_is_off_means_only_a_refused_local_address():
+    import socket
+
+    from mailmgr.features.interpretation.adapters.ollama import is_off
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
+        assert not is_off(url)  # 받기만 하고 답하지 않는 바쁜 서버도 켜진 것이다
+    assert is_off(url)
+    assert not is_off("https://llm.example.test/v1")
 
 
 def rejudge_rows():

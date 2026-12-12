@@ -46,13 +46,13 @@ status: stable
 
 ### 되풀이되는 요청은 값싸게 한다
 
-- 화면 폴링은 `web/src/hooks/use-poll.ts`로 한다(앞 응답 뒤 다음 요청, 숨은 탭은 멈춤).
+- 화면 폴링은 `web/src/hooks/use-poll.ts`로 한다(앞 응답 뒤 다음 요청, 숨은 탭은 멈춤). `setInterval`로 요청을 보내면 서버가 느릴 때 요청이 쌓인다.
 - 폴링되는 API에 전체를 세는 집계를 넣을 때는 `app/build/cache.py`를 쓴다. 새로 세기를 기다려도 되면 `SummaryCache`, 세는 데 1초를 넘어 직전 값을 먼저 보여야 하면 `StaleCache`다. DB 값은 시간이 아니라 `PRAGMA data_version`으로 무효화한다.
 - API는 화면이 쓰는 값만 계산한다. 상태 하나가 필요해서 집계가 딸린 함수를 부르지 않는다.
 
 ### 꺼져 있을 수 있는 것은 쓸 때만 묻는다
 
-Ollama·Outlook·Office·GPU 조회는 꺼져 있으면 시간 초과까지 기다린다. 그 단계가 실제로 쓰는 연결일 때만 묻는다.
+Ollama·Outlook·Office·GPU 조회는 꺼져 있으면 시간 초과까지 기다린다. 그 단계가 실제로 쓰는 연결일 때만 묻는다. 같은 곳에 여러 번 물을 일이면 켜져 있는지 한 번만 확인하고 꺼져 있으면 나머지를 건너뛴다(`release_qa_models`).
 
 ## 시험 규칙
 
@@ -65,9 +65,12 @@ Ollama·Outlook·Office·GPU 조회는 꺼져 있으면 시간 초과까지 기�
 | 막으려는 것 | 본보기 |
 |---|---|
 | 루프에서 설정·DB 읽기, 루프의 긴 잠금 대기 | `tests/test_event_loop_guard.py` |
+| 폴링 겹침, 숨은 탭의 요청, 직전 값 표시 | `tests/test_polling_browser.py`(브라우저 시험) |
 | 쓰기 트랜잭션 안의 파일·전체 조회 | `tests/test_short_writes.py` |
 | 재귀 조회 중첩·되풀이 계산 | `tests/test_waves_speed.py`, `tests/test_qa_read_speed.py` |
 
+- **브라우저 시험**: 평소에는 건너뛰므로 화면 문구나 단계를 바꿔도 기본 시험이 알려 주지 않는다. `web/`이나 화면이 부르는 API를 바꾸면 병합 전에 모두 돌린다(명령은 `AGENTS.md`). 2026-12-12에 돌렸을 때 11-30부터 쌓인 낡은 기대값 7건이 나왔다.
+- **화면 흉내**: 설정 화면이 여는 읽기를 바꾸면 `scripts/diag_web_hang.py`의 `SETTINGS_TABS`도 고친다. 실제 화면이 보내는 요청과 다르면 `tests/test_polling_browser.py`가 실패한다.
 - **동치**: 조회를 빠르게 고치면 옛 SQL과 결과·순서가 같은지 여러 자료로 견준다.
 
 ## 느림·멈춤을 고치는 순서

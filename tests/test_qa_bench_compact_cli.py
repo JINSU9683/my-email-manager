@@ -25,6 +25,7 @@ def fake_model_release(monkeypatch):
     from mailmgr.app import assembly
 
     monkeypatch.setattr(assembly, "release_model", lambda *a, **kw: None)
+    monkeypatch.setattr("mailmgr.features.interpretation.adapters.ollama.is_off", lambda url: False)
 
 
 @pytest.fixture

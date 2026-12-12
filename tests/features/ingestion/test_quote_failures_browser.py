@@ -48,7 +48,7 @@ def test_diagnostics_and_escaped_html(env: tuple, tmp_path: Path) -> None:
         page.goto(origin + "/#quote-failures")
         sync_api.expect(page.get_by_role("button", name="파싱 실패", exact=True)).to_have_class("tab active")
         sync_api.expect(page.get_by_role("button", name="전체 1", exact=True)).to_be_visible()
-        page.get_by_role("button", name="받는 사람 없음 1", exact=True).click()
+        page.get_by_role("button", name="보낸 시각 없음 1", exact=True).click()
         row = page.locator(".quote-diagnostic-row")
         sync_api.expect(row).to_have_count(1)
         row.click()
@@ -124,7 +124,8 @@ def test_reparse_button_progress_result_and_refresh(
             sender=("부모", "parent@test"),
             to=[],
             minutes=5,
-            html='<p>새 본문</p><div id="divRplyFwdMsg">From: other@test<br>Subject: 남는 제목</div>'
+            html='<p>새 본문</p><div id="divRplyFwdMsg">From: other@test<br>'
+            "Sent: 알 수 없는 시각<br>Subject: 남는 제목</div>"
             "<p>인용</p>",
         ),
     )

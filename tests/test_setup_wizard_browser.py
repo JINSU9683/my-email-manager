@@ -42,6 +42,7 @@ def test_wizard_reloads_step_when_returning_to_tab(tmp_path: Path) -> None:
             host="127.0.0.1",
             port=port,
             log_level="critical",
+            timeout_graceful_shutdown=5,
             access_log=False,
         )
     )
@@ -84,6 +85,7 @@ def _serve(data: Path) -> tuple[uvicorn.Server, threading.Thread, int]:
             host="127.0.0.1",
             port=port,
             log_level="critical",
+            timeout_graceful_shutdown=5,
             access_log=False,
         )
     )
