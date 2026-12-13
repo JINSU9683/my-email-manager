@@ -23,7 +23,7 @@ import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache, partial
 from threading import Lock, Thread, current_thread
 from typing import Any, Literal, cast
@@ -87,6 +87,67 @@ def parallel_evaluation_calls() -> Iterator[Thread]:
         yield owner
     finally:
         _evaluation_thread.reset(token)
+
+
+REQUEST_TAG_HEADER = "X-Request-Tag"
+REQUEST_TAG_MAX = 128
+_TAG_DROP = re.compile(r"[^A-Za-z0-9._-]")
+
+
+@dataclass
+class _RequestTag:
+    prefix: str
+    sends: int = 0
+    lock: Lock = field(default_factory=Lock)
+
+    def next(self) -> str | None:
+        with self.lock:
+            self.sends += 1
+            n = self.sends
+        suffix = f"-a{n}"
+        return clean_request_tag(self.prefix[: REQUEST_TAG_MAX - len(suffix)] + suffix)
+
+
+_request_tag: ContextVar[_RequestTag | None] = ContextVar("request_tag", default=None)
+
+
+_TYPE_DROP = re.compile(r"[^A-Za-z0-9_.]")
+CAUSE_TYPES_MAX = 3
+
+
+def cause_types(exc: BaseException) -> list[str]:
+    """감싼 원인 예외의 `최상위모듈.클래스` 이름(최대 3개). 메시지는 담지 않는다(키·메일 글 섞임)."""
+    names: list[str] = []
+    seen = {id(exc)}
+    item = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    while item is not None and id(item) not in seen and len(names) < CAUSE_TYPES_MAX:
+        seen.add(id(item))
+        kind = type(item)
+        # httpx·httpcore처럼 같은 이름을 쓰는 라이브러리를 가르려고 최상위 모듈 이름을 붙인다.
+        if name := _TYPE_DROP.sub("", f"{kind.__module__.split('.')[0]}.{kind.__name__}"):
+            names.append(name)
+        item = item.__cause__ or (None if item.__suppress_context__ else item.__context__)
+    return names
+
+
+def clean_request_tag(value: str) -> str | None:
+    """허용 글자([A-Za-z0-9._-])만 남기고 128자로 자른다. 남는 글자가 없으면 None."""
+    tag = _TAG_DROP.sub("", value)[:REQUEST_TAG_MAX]
+    return tag or None
+
+
+@contextmanager
+def request_tag_scope(prefix: str) -> Iterator[None]:
+    """평가 실행의 문항 하나. 그 안의 요청마다 `<prefix>-a<보낸 순번>` 꼬리표를 붙인다.
+
+    꼬리표를 켠 연결(`request_tag`)에만 붙고, 값에는 실행·회차·문항 번호와 순번만 들어간다.
+    route·도구 스레드는 copy_context로 이 값을 물려받아 같은 순번을 함께 센다.
+    """
+    token = _request_tag.set(_RequestTag(_TAG_DROP.sub("", prefix)))
+    try:
+        yield
+    finally:
+        _request_tag.reset(token)
 
 
 # 연결 시험에서 모델 하나에 주는 시간(초). 큰 모델 하나에 전체 시험이 묶이지 않게 한다.
@@ -1021,23 +1082,26 @@ class LlmCall:
                 status = "refused" if isinstance(exc, InvalidResponse) and exc.refused else "failed"
                 # 모델 응답·메일·연결 키가 실행 기록의 오류 메시지로 흘러가지 않게 한다.
                 error = type(exc).__name__
+            params: dict[str, Any] = {
+                "effort": st.effort,
+                "max_tokens": actual.max_tokens,
+                "num_ctx": st.num_ctx,
+                "thinking": getattr(chat, "reasoning", None) is True or actual.thinking is True,
+                "waited_seconds": round(stats.waited_seconds, 3),
+                "http_429_count": stats.http_429_count,
+                "resend": resend,
+            }
+            if stats.events_429:
+                # 429마다 정해진 숫자 칸만(헤더 원문은 남기지 않는다).
+                params["rate_429"] = stats.events_429
+            if caught is not None and (causes := cause_types(caught)):
+                params["cause_types"] = causes
             row: RunRow = (
                 self.stage,
                 ep.name,
                 st.model,
                 st.prompt_version,
-                json.dumps(
-                    {
-                        "effort": st.effort,
-                        "max_tokens": actual.max_tokens,
-                        "num_ctx": st.num_ctx,
-                        "thinking": getattr(chat, "reasoning", None) is True or actual.thinking is True,
-                        "waited_seconds": round(stats.waited_seconds, 3),
-                        "http_429_count": stats.http_429_count,
-                        "resend": resend,
-                    },
-                    sort_keys=True,
-                ),
+                json.dumps(params, sort_keys=True),
                 started,
                 now_utc(),
                 usage.get("input_tokens"),
@@ -1144,6 +1208,14 @@ class LlmCall:
                 raise
         return self._invoke(chat, messages)
 
+    def _tag_kwargs(self) -> dict[str, Any]:
+        """평가 실행이고 꼬리표를 켠 OpenAI 호환 연결이면 이번 전송의 꼬리표 헤더를 준다."""
+        state = _request_tag.get()
+        if state is None or not self.ep.request_tag or self.ep.kind != EndpointKind.OPENAI:
+            return {}
+        tag = state.next()
+        return {"extra_headers": {REQUEST_TAG_HEADER: tag}} if tag else {}
+
     def _invoke(self, chat: Any, messages: Sequence[BaseMessage], *, wrapped: bool = False) -> BaseMessage:
         streams = not self._stream_disabled and self.ep.kind in {EndpointKind.OPENAI, EndpointKind.ANTHROPIC}
         local = is_local_ollama(self.ep)
@@ -1155,8 +1227,9 @@ class LlmCall:
             if streams and (not local or getattr(getattr(chat, "bound", chat), "reasoning", None) is True)
             else None
         )
+        extra = self._tag_kwargs()
         if callback is None and thinking is None:
-            return cast(BaseMessage, chat.invoke(messages))
+            return cast(BaseMessage, chat.invoke(messages, **extra))
         if callback is not None:
             if self._stream_sends:
                 # Empty delta is an out-of-band reset; answer characters are never empty.
@@ -1166,7 +1239,7 @@ class LlmCall:
         tools: dict[int, dict[str, Any]] = {}
         total: AIMessageChunk | None = None
         try:
-            for chunk in chat.stream(messages):
+            for chunk in chat.stream(messages, **extra):
                 if not isinstance(chunk, AIMessageChunk):
                     # BaseChatModel's non-streaming fallback yields a complete message.
                     if isinstance(chunk, AIMessage):

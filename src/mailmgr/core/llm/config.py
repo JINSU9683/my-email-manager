@@ -40,6 +40,8 @@ class Endpoint:
     base_url: str
     credential_name: str | None = None  # Windows 자격 증명 관리자의 이름. 키 값은 저장하지 않는다
     rpm: int | None = None
+    # 평가 실행의 요청에 꼬리표 헤더(X-Request-Tag)를 붙일지. 제품 질문 실행에는 붙이지 않는다.
+    request_tag: bool = False
 
 
 @dataclass(frozen=True)
@@ -364,6 +366,7 @@ def list_endpoints(config: ConfigStore) -> list[Endpoint]:
             row["base_url"],
             row.get("credential_name"),
             row.get("rpm"),
+            bool(row.get("request_tag", False)),
         )
     return sorted(endpoints.values(), key=lambda ep: ep.name)
 
@@ -378,12 +381,17 @@ def load_endpoint(config: ConfigStore, name: str) -> Endpoint:
 def save_endpoint(config: ConfigStore, ep: Endpoint) -> None:
     row = asdict(ep)
     row["kind"] = str(ep.kind)
+    # 꺼진 꼬리표는 적지 않는다(이 칸을 모르는 이전 판도 같은 설정 파일을 읽게).
+    if not ep.request_tag:
+        del row["request_tag"]
 
     def update(doc: dict[str, Any]) -> None:
         rows = doc.setdefault("llm", {}).setdefault("endpoints", [])
         for i, existing in enumerate(rows):
             if existing["name"] == ep.name:
                 existing.pop("allowed", None)
+                if not ep.request_tag:
+                    existing.pop("request_tag", None)
                 rows[i].update(row)
                 break
         else:

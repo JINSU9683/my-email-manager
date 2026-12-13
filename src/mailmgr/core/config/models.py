@@ -57,6 +57,8 @@ class EndpointDocument(ConfigModel):
     base_url: str = Field(min_length=1)
     credential_name: str | None = None
     rpm: int | None = Field(default=None, ge=1, le=10000)
+    # 평가 실행(qa eval·벤치마크) 요청에 X-Request-Tag를 붙인다. 기본 꺼짐, 측정 설정의 프록시 연결에만 켠다.
+    request_tag: bool = False
 
     @model_validator(mode="before")
     @classmethod

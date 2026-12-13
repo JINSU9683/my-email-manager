@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 from mailmgr.core.evidence import EvidenceAliases, matched_ids
 from mailmgr.core.llm.config import swapped_endpoints
-from mailmgr.core.llm.gateway import observe_calls
+from mailmgr.core.llm.gateway import observe_calls, request_tag_scope
 from mailmgr.core.store import now_utc
 from mailmgr.core.store.quote_links import restored_carriers
 from mailmgr.features.qa.adaptive_lanes import AdaptiveLanes
@@ -1172,7 +1172,9 @@ def collect_answers(
         else:
             if adaptive is not None:
                 adaptive.started()
-            result = answer(q, stopping)
+            # 꼬리표를 켠 연결이면 요청마다 `<보고서 이름>-<문항>-a<순번>`을 붙인다(프록시 기록과 맞추기용).
+            with request_tag_scope(f"{report.stem if report is not None else 'eval'}-{q.id}"):
+                result = answer(q, stopping)
             if result is None:
                 return False
             row = result

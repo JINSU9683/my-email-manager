@@ -33,10 +33,16 @@ class TestStopped(RuntimeError):
     """연결 시험 대기 중 중지됨."""
 
 
+# 429 한 번마다 남기는 숫자 칸의 최대 개수(재전송 상한 + 여유). 헤더 원문은 남기지 않는다.
+MAX_429_EVENTS = 8
+
+
 @dataclass
 class RateStats:
     waited_seconds: float = 0.0
     http_429_count: int = 0
+    # 받은 429마다 {retry_after_s, retry_after_ms, keys_available, waited_s, next_status}. 숫자로 읽히는 값만.
+    events_429: list[dict[str, Any]] = field(default_factory=list)
 
 
 class _StopCheck:
@@ -86,14 +92,47 @@ def http_status(exc: BaseException) -> int | None:
     return None
 
 
-def retry_after(exc: Exception, wall_time: float) -> float | None:
-    headers: Any = {}
+def _headers(exc: BaseException) -> Any:
     for item in _with_cause(exc):
         response = getattr(item, "response", None)
         headers = getattr(response, "headers", None) or getattr(item, "headers", None) or {}
         if headers:
-            break
-    raw = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+            return headers
+    return {}
+
+
+def _header(headers: Any, name: str) -> Any:
+    try:
+        return next((v for k, v in headers.items() if str(k).lower() == name), None)
+    except (AttributeError, TypeError):
+        return None
+
+
+def _number(raw: Any) -> float | None:
+    """헤더 값이 유한한 0 이상 숫자면 그 값, 아니면 버린다(글자는 남기지 않는다)."""
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def rate_limit_fields(exc: BaseException) -> dict[str, Any]:
+    """429 응답에서 정해진 숫자 칸만 읽는다(Retry-After 초·밀리초, 프록시의 남은 키 수)."""
+    headers = _headers(exc)
+    keys = _number(_header(headers, "x-proxy-keys-available"))
+    return {
+        "retry_after_s": _number(_header(headers, "retry-after")),
+        "retry_after_ms": _number(_header(headers, "retry-after-ms")),
+        "keys_available": int(keys) if keys is not None and keys.is_integer() else None,
+    }
+
+
+def retry_after(exc: Exception, wall_time: float) -> float | None:
+    headers = _headers(exc)
+    raw = _header(headers, "retry-after")
     if raw is None:
         return None
     try:
@@ -220,6 +259,8 @@ class RateLimiter:
 
         retries = 0
         stopped = _StopCheck(self.clock, cancelled)
+        # 앞 전송이 받은 429 기록과 받은 시각. 다음 전송의 대기·결과를 채운다.
+        pending: tuple[dict[str, Any], float] | None = None
 
         def report(seconds: float | None) -> None:
             report_rate_wait(seconds)
@@ -253,12 +294,22 @@ class RateLimiter:
                 end = limit()
                 remaining = max(0.0, end - self.clock()) if end is not None else None
                 sent_at = self.clock()
+                if pending is not None:
+                    pending[0]["waited_s"] = round(max(0.0, sent_at - pending[1]), 3)
                 try:
-                    return send(remaining)
+                    result = send(remaining)
                 except Exception as exc:
-                    if http_status(exc) != 429:
+                    status = http_status(exc)
+                    if pending is not None:
+                        pending[0]["next_status"] = status if status is not None else "error"
+                        pending = None
+                    if status != 429:
                         raise
                     stats.http_429_count += 1
+                    event: dict[str, Any] = {**rate_limit_fields(exc), "waited_s": None, "next_status": None}
+                    if len(stats.events_429) < MAX_429_EVENTS:
+                        stats.events_429.append(event)
+                    pending = (event, self.clock())
                     waiting = server_wait and deadline is not None
                     self._block(
                         key, exc, sent_at=sent_at if waiting else None, server_wait_thread=server_wait_thread
@@ -266,7 +317,14 @@ class RateLimiter:
                     if deadline is not None and retries >= (SERVER_WAIT_RETRIES if waiting else 1):
                         raise RateLimited("요청 한도") from None
                     retries += 1
+                else:
+                    if pending is not None:
+                        pending[0]["next_status"] = "ok"
+                    return result
         finally:
+            if pending is not None and pending[0]["next_status"] is None:
+                # 다시 보내지 못하고 끝났다(재전송 상한·마감·중지).
+                pending[0]["next_status"] = "gave_up"
             report(None)
             if stats.waited_seconds > 0 or stats.http_429_count:
                 logging.getLogger(__name__).info(

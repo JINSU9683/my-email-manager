@@ -870,6 +870,8 @@ def make_router(
                 body.base_url.rstrip("/"),
                 credential,
                 body.rpm,
+                # 화면에 없는 측정용 설정이라 저장할 때 그대로 둔다.
+                old.request_tag if old is not None else False,
             ),
         )
         for model in dict.fromkeys(m.strip() for m in body.models):
