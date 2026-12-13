@@ -159,6 +159,12 @@ class Ledger:
         ledger._inherited_observed = tuple(data.get("observed", ()))
         return ledger
 
+    def item_mails(self, numbers: Iterable[int]) -> set[int]:
+        """인용한 메일 단위 근거의 메일. 조회 근거(목록·스레드 전체)는 고른 메일이 아니라 뺀다."""
+        return self.evidence_mails(
+            n for n in numbers if (entry := self._evidence.get(n)) is not None and entry.kind != "query"
+        )
+
     def evidence_mails(self, numbers: Iterable[int]) -> set[int]:
         ids: set[int] = set()
         pending = list(numbers)

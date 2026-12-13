@@ -224,6 +224,7 @@ def test_graph_truncates_forced_query_to_2000_chars():
         attribute_step=None,
         checked=False,
         plan_checked=False,
+        list_checked=False,
         forced_search_attempted=False,
         final=False,
         keep=(),

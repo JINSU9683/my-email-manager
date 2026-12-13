@@ -461,9 +461,9 @@
             <text x="344" y="343">② 근거 도구 0회</text>
             <text class="svg-sub" x="344" y="358">자동 semantic_search · 규칙 11</text>
           </g>
-          <g class="svg-module svg-source" tabindex="0" role="button" data-title="③ 하위 질문 확인 · ④ 답 점검 (qa_coverage)" data-desc="③ plan에 끝나지 않은 항목이 있으면 한 번 되돌립니다. ④ qa_coverage가 질문에 답변이 빠진 항목을 확인해 한 번 되돌릴 수 있습니다. ②~④는 메인 호출이 남고 시간이 30초 이상 남았을 때만 하며, 그렇지 않으면 바로 받습니다.">
+          <g class="svg-module svg-source" tabindex="0" role="button" data-title="③ 하위 질문 확인 · 목록 대조 · ④ 답 점검 (qa_coverage)" data-desc="③ plan에 끝나지 않은 항목이 있으면 한 번 되돌립니다. 이어서 잘린 메일 목록에서 본 메일을 2통 이상 인용했는데 본 수가 전체 수보다 적으면 남은 쪽을 보거나 고른 기준을 밝히게 한 번 되돌립니다(목록 대조, 모델 호출 없음). ④ qa_coverage가 질문에 답변이 빠진 항목을 확인해 한 번 되돌릴 수 있습니다. ②~④는 메인 호출이 남고 시간이 30초 이상 남았을 때만 하며, 그렇지 않으면 바로 받습니다.">
             <rect x="332" y="372" width="196" height="40" rx="8"/>
-            <text x="344" y="389">③ 끝나지 않은 하위 질문</text>
+            <text x="344" y="389">③ 하위 질문 · 목록 대조</text>
             <text class="svg-sub" x="344" y="404">④ 답 점검 qa_coverage</text>
           </g>
           <g class="svg-module svg-core" tabindex="0" role="button" data-title="근거 장부 (Ledger)" data-desc="대화에서 모델에게 준 근거(메일 글 passage, 머리글 meta, 조회 조건 query, 이미지 답, 계산)를 1부터 번호로 등록합니다. 근거 문장은 원문과 대조합니다(공백·줄바꿈·말줄임 차이는 허용). 동시에 실행한 서브 에이전트는 임시 장부를 쓰고, 모두 끝나면 호출 순서대로 합쳐 근거 번호를 매깁니다. 같은 조각은 기존 번호를 재사용합니다. 메인은 이 번호로 인용하고 근거 확인과 답변 조립에 장부를 씁니다. 메일 해석 요약은 안내용입니다.">

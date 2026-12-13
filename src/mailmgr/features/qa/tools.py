@@ -5,11 +5,11 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from contextvars import ContextVar, copy_context
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from typing import Any, Literal
 
@@ -658,6 +658,20 @@ def _renumber(result: EvidenceResult, numbers: LedgerMap) -> EvidenceResult:
     )
 
 
+# 잘린 목록에서 본 메일을 이만큼 인용하면 목록을 답의 근거로 쓴 것으로 본다(목록 대조 A2).
+LIST_CITED_MIN = 2
+
+
+@dataclass
+class ListView:
+    """조건 하나의 list_mails 쪽 목록: 첫 조회 근거 번호, 전체 수, 화면에 보인 메일, 다음 쪽 offset."""
+
+    number: int
+    total: int = 0
+    shown: set[int] = field(default_factory=set)
+    next_offset: int = 0
+
+
 class Executor:
     def __init__(
         self,
@@ -683,6 +697,29 @@ class Executor:
         self._shell = MainShell(deps.read, ledger, budget, check_cancel)
         # 마지막 하위 질문 목록 (항목 글, 다 찾았는가). 답 점검이 참고한다.
         self.plan: tuple[tuple[str, bool], ...] = ()
+        # 이번 턴 list_mails 쪽 목록을 offset 뺀 조건별로 모은 것. 제출 전 목록 대조가 쓴다.
+        self.list_views: dict[str, ListView] = {}
+        # 마지막 _rows가 화면에 보인 줄 수(줄여서 못 보인 줄은 빼고).
+        self.last_shown = 0
+
+    def _note_list_view(
+        self, conditions: Mapping[str, object], number: int, total: int, offset: int, mail_ids: list[int]
+    ) -> None:
+        key = json.dumps(
+            {k: v for k, v in conditions.items() if k != "offset"},
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
+        view = self.list_views.setdefault(key, ListView(number))
+        view.total = total
+        view.shown.update(mail_ids[: self.last_shown])
+        view.next_offset = max(view.next_offset, offset + self.last_shown)
+
+    def short_lists(self, cited: set[int]) -> tuple[int, list[ListView]]:
+        """잘린 목록 수와, 그중 본 메일이 답에 2통 이상 인용된 목록(목록 대조 A2, 2026-12-14)."""
+        cut = [v for v in self.list_views.values() if len(v.shown) < v.total]
+        return len(cut), [v for v in cut if len(cited & v.shown) >= LIST_CITED_MIN]
 
     def _fits(self, text: str) -> bool:
         return len(DATA_BANNER) + 1 + len(text) <= TOOL_RESULT_CHARS
@@ -774,6 +811,12 @@ class Executor:
 
         def render(keep: list[int], *, summaries: bool) -> str:
             lines = [title]
+            if len(keep) < len(rows) and (tid := rows[-1].thread_id) is not None:
+                # 이 보기는 쪽 넘기기가 없으므로 원문이 다 있는 곳을 알린다(목록 대조 A1, 2026-12-14).
+                lines.append(
+                    f"전체 {len(rows)}통 중 {len(keep)}통만 보임({len(rows) - len(keep)}통 생략)"
+                    f" — 모든 메일은 threads/t-{tid:06d}.md에 있다"
+                )
             numbers = {rows[index].mail_id: n for n, index in enumerate(keep, start)}
             next_index = 0
             for index in keep:
@@ -964,6 +1007,7 @@ class Executor:
 
         note는 목록 끝에 붙는 안내 한 줄이며 줄을 줄일 때도 남는다.
         """
+        self.last_shown = 0
         if not rows and total is not None:
             return bounded(f"조회 조건 [{query_number}], {scope}전체 {total}통 중 보일 메일 없음")
         heads = []
@@ -993,15 +1037,21 @@ class Executor:
                 )
             rest = total - offset - count
             page = f"전체 {total}통 중 {offset + 1}~{offset + count}번째" if count else f"전체 {total}통"
-            more = f"\n외 {rest}통 — 다음 쪽은 offset {offset + count}" if rest > 0 else ""
+            more = ""
+            if rest > 0:
+                # 잘렸으면 머리에도 알린다. 줄이 많으면 모델이 끝 줄을 놓쳤다(목록 대조 A1, 2026-12-14).
+                page += f"(다음 쪽 있음: offset {offset + count}, 남은 {rest}통)"
+                more = f"\n외 {rest}통 — 다음 쪽은 offset {offset + count}"
             return f"조회 조건 [{query_number}], {scope}{page}\n" + "\n".join(lines) + more
 
         for summary_chars in SUMMARY_CUTS:
             if self._fits(text := render(len(rows), summary_chars)):
+                self.last_shown = len(rows)
                 return bounded(text)
         count = len(rows) - 1
         while count > 0 and not self._fits(render(count, 0)):
             count -= 1
+        self.last_shown = count
         return bounded(render(count, 0))
 
     def _prepare(self, call: ToolCall) -> _Prepared | str:
@@ -1283,6 +1333,7 @@ class Executor:
                 show = set(args.get("show", ()))
                 extras = self._details([r.mail_id for r in rows], show) if show and rows else None
                 text = self._rows(rows, n, total=total, offset=offset, extras=extras, scope=_scope(query))
+                self._note_list_view(query_conditions, n, total, offset, [r.mail_id for r in rows])
         else:
             text = bounded("submit_answer는 단독으로 호출하세요")
         self.check_cancel()

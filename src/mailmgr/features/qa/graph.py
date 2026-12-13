@@ -43,6 +43,7 @@ from mailmgr.features.qa.coverage import (
     MAX_LISTED,
     PART_CHARS,
     coverage_correction,
+    list_correction,
     plan_correction,
     previous_submission,
     uncovered_parts,
@@ -165,6 +166,8 @@ class _State(TypedDict):
     checked: bool
     # 이번 질문에서 하위 질문 목록 확인(규칙 12)을 했는지. 한 번이다.
     plan_checked: bool
+    # 이번 턴에 목록 대조(잘린 목록 인용)를 했는지. 한 번이다(2026-12-14).
+    list_checked: bool
     forced_search_attempted: bool
     # 질문 분류로 받은 근거 없는 답이면 그 종류(2026-12-02).
     unsourced: RouteKind | None
@@ -1478,6 +1481,38 @@ def build_graph(
                         "plan_checked": True,
                         "forced_search_attempted": forced_search_attempted,
                     }
+            # 목록 대조: 잘린 목록에서 본 메일로 답하면 한 번 되돌린다(답 점검 전, 2026-12-14).
+            list_checked = state["list_checked"]
+            if retry_from is None and not list_checked and can_send_back(final):
+                cut, short = executor.short_lists(
+                    ledger.item_mails(int(n) for n in re.findall(r"\[(\d+)\]", args["answer"]))
+                )
+                if cut:
+                    list_checked = True
+                    executor.steps.append(
+                        dict(
+                            tool="check_coverage_list",
+                            lists=cut,
+                            short=len(short),
+                            sent_back=bool(short),
+                            seconds=0,
+                        )
+                    )
+                if short:
+                    lists = [(v.number, v.total, len(v.shown), v.next_offset) for v in short]
+                    draft_event(
+                        args["answer"],
+                        "coverage_list",
+                        missing=[f"조회 [{n}] 전체 {total}통 중 {seen}통" for n, total, seen, _ in lists],
+                    )
+                    feedback(list_correction(lists, args["answer"], not_found), check="coverage_list")
+                    return {
+                        "messages": raw,
+                        "pending": (),
+                        "list_checked": True,
+                        "plan_checked": plan_checked,
+                        "forced_search_attempted": forced_search_attempted,
+                    }
             # 자동 검색이 실패한 경우에도 다시 낼 호출·시간을 확인한 뒤 점검한다.
             if retry_from is None and not state["checked"] and can_send_back(final):
                 missing = check_coverage(args["answer"], not_found)
@@ -1489,6 +1524,7 @@ def build_graph(
                         "pending": (),
                         "checked": True,
                         "plan_checked": plan_checked,
+                        "list_checked": list_checked,
                         "forced_search_attempted": forced_search_attempted,
                     }
             draft_event(args["answer"], "final" if final else "accepted")
@@ -1503,6 +1539,7 @@ def build_graph(
                 "final": final,
                 "checked": True,
                 "plan_checked": plan_checked,
+                "list_checked": list_checked,
                 "forced_search_attempted": forced_search_attempted,
                 "attributed": tuple(attributed),
                 "attribute_step": attribute_step,
@@ -1927,6 +1964,7 @@ def run(
         attribute_step=None,
         checked=False,
         plan_checked=False,
+        list_checked=False,
         forced_search_attempted=False,
         unsourced=None,
         final=False,

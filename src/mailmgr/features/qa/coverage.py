@@ -68,6 +68,10 @@ def uncovered_parts(
     ]
 
 
+# 목록 대조 되돌림 글에 적는 목록 수.
+MAX_LISTS = 3
+
+
 def previous_submission(answer: str, not_found: Sequence[str]) -> str:
     missing = ", ".join(not_found) or "없음"
     return f"이전에 제출한 답:\n{answer}\n이전 not_found: {missing}"
@@ -80,6 +84,24 @@ def plan_correction(items: Sequence[tuple[int, str]], answer: str, not_found: Se
         f"하위 질문 목록에 끝나지 않은 항목이 있습니다: {listed}\n"
         "항목을 찾아 답에 근거 번호와 함께 쓰거나, 찾을 수 없으면 submit_answer의 not_found에 넣고, "
         "plan에서 done으로 고친 뒤 다시 내세요.\n" + previous_submission(answer, not_found)
+    )
+
+
+def list_correction(lists: Sequence[tuple[int, int, int, int]], answer: str, not_found: Sequence[str]) -> str:
+    """잘린 목록에서 본 메일만으로 답한 제출을 되돌릴 때(목록 대조 A2, 2026-12-14).
+
+    lists는 (조회 근거 번호, 전체 수, 본 수, 다음 쪽 offset)이다.
+    """
+    listed = "\n".join(
+        f"조회 [{n}]: 전체 {total}통 중 {seen}통만 봤습니다(다음 쪽 offset {after})."
+        for n, total, seen, after in lists[:MAX_LISTS]
+    )
+    return (
+        f"{listed}\n"
+        "질문이 이 조건의 메일 전부를 묻는다면 남은 쪽을 보거나 조건을 좁혀 다시 조회해 답을 고치세요. "
+        "질문이 일부만 묻는다면 고른 기준을 답에 밝히세요. "
+        "이미 쓴 답은 그대로 두고 고쳐 submit_answer로 다시 내세요.\n"
+        + previous_submission(answer, not_found)
     )
 
 

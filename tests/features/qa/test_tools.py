@@ -51,6 +51,8 @@ def test_list_mails_has_no_limit_and_shows_at_most_twenty_with_the_total(monkeyp
     text = Executor(deps, ledger, Budget(), lambda: None).execute(tool("list_mails", sender="kim"))
     assert text.startswith(DATA_BANNER + "\n조회 조건 [1], 전체 25통 중 1~20번째")
     assert "외 5통 — 다음 쪽은 offset 20" in text
+    # 잘린 목록은 머리에도 다음 쪽을 알린다(목록 대조 A1, 2026-12-14).
+    assert text.splitlines()[1].endswith("1~20번째(다음 쪽 있음: offset 20, 남은 5통)")
     evidence = ledger.get(1)
     assert (evidence.tool, evidence.label, evidence.count) == ("list_mails", "메일 목록", 25)
     assert len(evidence.mail_ids) == 20 and evidence.conditions["sender"] == "kim"
@@ -365,6 +367,7 @@ def test_list_mails_cut_list_says_the_next_offset_and_shown_range(monkeypatch):
     assert 0 < shown < 20 and len(text) <= 900
     assert f"전체 20통 중 1~{shown}번째" in text
     assert f"외 {20 - shown}통 — 다음 쪽은 offset {shown}" in text
+    assert f"1~{shown}번째(다음 쪽 있음: offset {shown}, 남은 {20 - shown}통)" in text.splitlines()[1]
 
 
 def test_list_mails_shortens_summaries_before_dropping_them(monkeypatch):
@@ -829,6 +832,9 @@ def test_thread_mails_drops_all_summaries_before_dropping_middle_mails(monkeypat
     monkeypatch.setattr(tools, "TOOL_RESULT_CHARS", limit)
     text, ledger = _thread_result(deps, view="mails")
     assert len(text) <= limit and "외 4통" in text
+    # 가운데를 줄였으면 제목 다음 줄에 본 수와 스레드 파일을 알린다(목록 대조 A1, 2026-12-14).
+    assert text.splitlines()[2] == "전체 9통 중 5통만 보임(4통 생략) — 모든 메일은 threads/t-000001.md에 있다"
+    assert "통만 보임" not in no_summaries
     assert "mail:5 " not in text and "회신 대상" not in text and "메일 안내" not in text
     assert ledger.get(1).mail_ids == tuple(range(1, 10))
     assert [ledger.get(n).mail_id for n in sorted(ledger.numbers - {1})] == [1, 2, 7, 8, 9]
