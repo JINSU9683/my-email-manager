@@ -19,20 +19,24 @@ export function ConversationSidebar({ titles, current, traceEnabled, navigate, r
 }) {
   const { state, isMobile, toggleSidebar, setOpenMobile } = useSidebar()
   const portalContainer = usePortalContainer()
+  const [query, setQuery] = useState('')
+  const filtered = titles.filter(t => t.title.toLowerCase().includes(query.trim().toLowerCase()))
   const [editing, setEditing] = useState<number | null>(null)
   const [name, setName] = useState('')
   const [deleting, setDeleting] = useState<number | null>(null)
   const [saving, setSaving] = useState(false)
-  const go = (id: number | null) => { navigate(id); setOpenMobile(false); setDeleting(null); setEditing(null) }
+  const go = (id: number | null) => { navigate(id); setQuery(''); setOpenMobile(false); setDeleting(null); setEditing(null) }
   const save = async (id: number) => { if (!name.trim() || name.trim().length > 100 || saving) return; setSaving(true); try { await rename(id, name.trim()); setEditing(null) } catch { /* The caller displays the API error; keep the edit available. */ } finally { setSaving(false) } }
   const collapsed = state === 'collapsed' && !isMobile
   return <Sidebar collapsible="icon" className="qa-sidebar"><SidebarHeader>
     <Button variant="ghost" size="icon" aria-label={collapsed ? '대화 목록 펼치기' : '대화 목록 접기'} onClick={toggleSidebar}>{collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}</Button>
     <Button variant="ghost" onClick={() => go(null)} aria-label="새 대화"><Plus />{!collapsed && '새 대화'}</Button>
+    {!collapsed && <Input type="search" aria-label="대화 제목 검색" placeholder="대화 제목 검색" value={query} onChange={e => setQuery(e.target.value)} />}
   </SidebarHeader><SidebarContent aria-label="대화 목록">
+    {!collapsed && !!titles.length && !filtered.length && <p className="p-3 text-sm text-muted-foreground">일치하는 대화가 없습니다.</p>}
     {!titles.length && !collapsed && <p className="p-3 text-sm text-muted-foreground">이전 대화가 없습니다.</p>}
     {['오늘', '어제', '지난 7일', '지난 30일', '그 이전'].map(group => {
-      const items = titles.filter(t => groupDate(t.updated_at) === group)
+      const items = (collapsed ? titles : filtered).filter(t => groupDate(t.updated_at) === group)
       return !!items.length && <SidebarGroup key={group}><SidebarGroupLabel>{group}</SidebarGroupLabel><SidebarMenu>{items.map(t => <SidebarMenuItem key={t.id}>
         {editing === t.id ? <Input autoFocus aria-label="대화 이름" value={name} maxLength={100} disabled={saving} onChange={e => setName(e.target.value)} onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') { e.preventDefault(); void save(t.id) } if (e.key === 'Escape') { e.preventDefault(); setEditing(null) } }} /> : <>
           <SidebarMenuButton isActive={current === t.id} onClick={() => go(t.id)} title={t.title}><MessageSquare /><span>{t.title}{t.running && ' · 실행 중'}</span></SidebarMenuButton>

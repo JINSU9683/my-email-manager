@@ -250,6 +250,12 @@ def screen(qa_store, monkeypatch):
         thread.join(timeout=10)
 
 
+@pytest.fixture
+def developer_mode(screen):
+    """실행 내역과 토큰 상세 화면의 기본 펼침 동작을 검사한다."""
+    screen.page.add_init_script("localStorage.setItem('mailmgr.qa.developer', 'on')")
+
+
 def submit(s, *, finish=True):
     s.page.goto(s.origin + "/#ask")
     s.page.get_by_role("textbox", name="질문 입력").fill("납품 일정은?")
@@ -259,6 +265,96 @@ def submit(s, *, finish=True):
     if finish:
         s.release.set()
         s.expect(s.page.get_by_role("button", name="출처 1 열기").first).to_be_visible()
+
+
+def test_reader_and_developer_switch_during_stream(screen):
+    s = screen
+    page = s.page
+    page.set_viewport_size({"width": 1366, "height": 768})
+    dest = Path(".pytest_cache/qa-modes")
+    dest.mkdir(parents=True, exist_ok=True)
+    submit(s, finish=False)
+    mode = page.get_by_role("button", name="개발자 모드", exact=True)
+    s.expect(mode).to_have_attribute("aria-pressed", "false")
+    s.expect(page.locator(".qa-process-trigger")).to_have_attribute("aria-expanded", "false")
+    s.event(dict(type="model_start", stage="qa_main", call=1))
+    s.event(dict(type="tool_start", id="read", name="read_mail", args={"mail_id": 1}))
+    s.event(dict(type="tool_end", id="read", status="done", seconds=0.2, summary={"mail_count": 1}))
+    s.event(dict(type="draft_delta", attempt=1, text="**납품 일정**은 확정되었습니다. [1]"))
+    preview = page.locator(".qa-preview")
+    s.expect(preview.locator("strong")).to_have_text("납품 일정")
+    s.event(dict(type="draft_delta", attempt=1, text="\n\n|항목|예정일|\n|---|---|\n|납품|11월 20일|"))
+    s.expect(preview.locator("table")).to_be_visible()
+    page.screenshot(path=dest / "draft.png")
+    s.event(
+        dict(
+            type="draft_delta",
+            attempt=1,
+            text="\n\n[x](/mail/1) ![y](https://external.invalid/a.png) <b>z</b>",
+        )
+    )
+    s.expect(preview.get_by_text("x", exact=False).last).to_be_visible()
+    assert preview.locator("img, a, button, b").count() == 0
+    mode.click()
+    inspector = page.get_by_role("region", name="실행 진단")
+    s.expect(inspector).to_contain_text("12,345")
+    s.expect(inspector).to_contain_text("SSE 연결됨")
+    inspector.locator("summary").click()
+    inspector.get_by_role("button", name="도구", exact=True).click()
+    s.expect(inspector.locator("tbody tr")).to_have_count(2)
+    s.expect(inspector).to_contain_text("read_mail")
+    page.screenshot(path=dest / "developer.png")
+    mode.click()
+    s.expect(inspector).to_have_count(0)
+    s.event(dict(type="draft_delta", attempt=1, reset=True, text="새 초안"))
+    s.expect(preview).to_contain_text("새 초안")
+    s.expect(preview.locator("table")).to_have_count(0)
+    s.event(dict(type="draft", attempt=1, outcome="unsourced", text="새 초안"))
+    s.expect(preview).to_have_count(0)
+    s.release.set()
+    s.expect(page.locator(".qa-final")).to_be_visible()
+    page.mouse.move(0, 0)
+    page.screenshot(path=dest / "reader.png")
+    open_source(s)
+    s.expect(page.get_by_role("button", name="대화 목록 펼치기")).to_be_visible()
+    page.keyboard.press("Escape")
+    s.expect(page.get_by_role("button", name="대화 목록 접기")).to_be_visible()
+    assert s.asks == 1
+
+
+def test_reader_commands_context_and_title_search(screen):
+    s = screen
+    submit(s)
+    s.page.get_by_role("button", name="명령과 스킬").click()
+    s.expect(s.page.get_by_role("listbox")).to_be_visible()
+    s.page.keyboard.press("Escape")
+    s.page.locator(".qa-context").click()
+    s.page.get_by_role("dialog", name="문맥 내역").get_by_role("button", name="압축").click()
+    s.expect(s.page.get_by_role("dialog", name="대화 압축")).to_be_visible()
+    s.page.keyboard.press("Escape")
+    s.expect(s.page.get_by_role("dialog")).to_have_count(0)
+    search = s.page.get_by_role("searchbox", name="대화 제목 검색")
+    search.fill("존재하지 않는 제목")
+    s.expect(s.page.get_by_text("일치하는 대화가 없습니다.")).to_be_visible()
+    search.fill("납품")
+    s.expect(s.page.locator(".qa-sidebar").get_by_text("납품 일정은?", exact=True)).to_be_visible()
+    assert s.asks == 1
+
+
+def test_settings_toggle_persists_for_chat(screen):
+    s = screen
+    s.page.goto(s.origin + "/#settings")
+    setting = s.page.get_by_role("switch", name="개발자 모드", exact=True)
+    s.expect(setting).not_to_be_checked()
+    setting.click()
+    s.page.reload()
+    s.expect(setting).to_be_checked()
+    submit(s)
+    s.expect(s.page.locator(".qa-inspector")).to_be_visible()
+    s.expect(s.page.get_by_role("button", name="상세 기록 불러오기")).to_have_count(0)
+    s.page.get_by_role("button", name="개발자 모드", exact=True).click()
+    s.page.goto(s.origin + "/#settings")
+    s.expect(setting).not_to_be_checked()
 
 
 def slash_screen(s):
@@ -538,6 +634,7 @@ def context_value(tokens=37000, *, enabled=True):
     }
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_context_indicator_breakdown_warnings_and_reload(screen):
     s = screen
     value = context_value()
@@ -586,6 +683,7 @@ def test_context_indicator_breakdown_warnings_and_reload(screen):
     s.expect(context).to_have_count(0)
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_manual_compaction_instructions_progress_and_marker(screen):
     s = screen
     release = threading.Event()
@@ -622,6 +720,7 @@ def test_manual_compaction_instructions_progress_and_marker(screen):
     s.expect(marker).to_be_visible()
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_auto_compaction_inside_turn_flow(screen):
     s = screen
     submit(s, finish=False)
@@ -642,6 +741,7 @@ def test_auto_compaction_inside_turn_flow(screen):
         (400, "too_small", "압축할 만큼 대화가 길지 않습니다."),
     ],
 )
+@pytest.mark.usefixtures("developer_mode")
 def test_manual_compaction_errors_are_explained(screen, status, detail, text):
     s = screen
     submit(s)
@@ -656,6 +756,7 @@ def test_manual_compaction_errors_are_explained(screen, status, detail, text):
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.usefixtures("developer_mode")
 def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, disconnect):
     s = screen
     if disconnect:
@@ -692,6 +793,7 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
         settled_screenshot(s, root / "assistant-text-light.png")
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
     s = screen
     submit(s, finish=False)
@@ -737,6 +839,7 @@ def test_turn_process_can_fold_while_running_and_reopen_after_answer(screen):
     s.expect(answer).to_be_visible()
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_subagent_details_update_in_place_and_survive_reload(screen):
     s = screen
     submit(s, finish=False)
@@ -1227,6 +1330,7 @@ def test_gone_source_card(screen):
 
 
 @pytest.mark.parametrize("fallback", [False, "429", "disconnect"])
+@pytest.mark.usefixtures("developer_mode")
 def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback):
     s = screen
     s.events = True
@@ -1242,6 +1346,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
             ),
         )
     submit(s, finish=False)
+    s.expect(s.page.locator(".qa-transport")).to_contain_text("폴링" if fallback else "SSE 연결됨")
     s.expect(s.page.locator(".qa-process")).to_contain_text("합성 검색", timeout=2000)
     s.expect(s.page.locator(".qa-process")).to_contain_text("실행 중")
     started = time.monotonic()
@@ -1279,6 +1384,7 @@ def test_stream_events_rejections_plain_text_reload_and_polling(screen, fallback
         assert any("/turns/1?after=" in url for url in requests)
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_verify_failure_keeps_draft_without_confirmed_answer(screen):
     from mailmgr.features.qa.verify import VerifyFailed
 
@@ -1295,6 +1401,7 @@ def test_verify_failure_keeps_draft_without_confirmed_answer(screen):
     s.expect(s.page.locator(".qa-process")).to_contain_text("근거 확인 전 초안 1")
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_trace_only_when_enabled_and_plain_text(screen):
     s = screen
     s.page.route(
@@ -1360,6 +1467,7 @@ def test_narrow_sheets_and_theme_portal_and_screenshots(screen):
     assert s.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_scroll_does_not_follow_while_reading_and_go_bottom(screen):
     s = screen
     s.events = True
@@ -1414,6 +1522,7 @@ def test_pwa_manifest_icons_and_no_service_worker(screen):
     assert s.page.evaluate("navigator.serviceWorker.getRegistrations().then(r => r.length)") == 0
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s = screen
     submit(s)
@@ -1452,6 +1561,7 @@ def test_legacy_process_prior_turns_expanded_and_trace_hidden(screen):
     s.expect(s.page.get_by_role("button", name=re.compile(r"^과정 · "))).to_have_count(0)
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_process_shows_disabled_tools_and_skills_after_stop(screen):
     s = screen
     s.store.config.set(
@@ -1467,6 +1577,7 @@ def test_process_shows_disabled_tools_and_skills_after_stop(screen):
     )
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_sse_retries_after_ten_seconds_and_deduplicates(screen):
     s = screen
     attempts = []
@@ -1585,12 +1696,16 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
     s.release.set()
     selected = s.page.get_by_role("button", name="메인 에이전트 모델: 합성-모델-1 · 사내")
     s.expect(selected).to_be_enabled()
-    s.expect(s.page.get_by_role("button", name="문맥 37k.0 / 100k.0토큰", exact=True)).to_be_visible()
+    context = s.page.locator(".qa-context")
+    s.expect(context).to_have_text("문맥 37%")
+    s.expect(context).to_have_attribute("title", "문맥 37k.0 / 100k.0토큰")
     selected.click()
     s.page.get_by_role("menuitemradio", name="gemma4:e4b").click()
-    s.expect(s.page.get_by_role("button", name="문맥 37k.0 / 65k.5토큰", exact=True)).to_be_visible()
+    s.expect(context).to_have_text("문맥 56%")
+    s.expect(context).to_have_attribute("title", "문맥 37k.0 / 65k.5토큰")
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s = screen
     submit(s, finish=False)
@@ -1607,6 +1722,7 @@ def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s.release.set()
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s = screen
     submit(s, finish=False)
@@ -1636,6 +1752,7 @@ def test_stream_reset_long_draft_model_wait_and_truncation(screen):
     s.expect(s.page.locator(".qa-answer")).to_be_visible()
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_thinking_streams_open_then_collapses_and_reopens(screen):
     s = screen
     submit(s, finish=False)
@@ -1663,6 +1780,7 @@ def test_thinking_streams_open_then_collapses_and_reopens(screen):
     s.expect(s.page.locator(".qa-answer")).to_be_visible()
 
 
+@pytest.mark.usefixtures("developer_mode")
 def test_rejection_event_optional_details_and_legacy_fallback(screen):
     s = screen
     submit(s, finish=False)

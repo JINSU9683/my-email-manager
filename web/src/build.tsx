@@ -10,6 +10,7 @@ import { QaStageModels, StageGroupModels } from './qa-stage-models.tsx'
 import { AgentSettings } from './agent-settings.tsx'
 import { ToolSettings } from './tool-settings.tsx'
 import { ProfileCard } from './profile.tsx'
+import { QaModeSwitch } from './qa-mode'
 import { StartDateNote, StartDatePanel } from './start-date.tsx'
 import { duration } from './lib/duration.ts'
 import { ResetPanel } from './reset.tsx'
@@ -568,7 +569,7 @@ export function SettingsView() {
       <div id="settings-content" className="settings-content" role="tabpanel" aria-label={tab}>
         <SettingsIntro tab={tab} />
         <ConfigErrors showPath={tab === '데이터 관리'} />
-        {tab === '일반' && <><MailboxSettings /><StartDatePanel /><OfficeSettings /></>}
+        {tab === '일반' && <><MailboxSettings /><QaModeSwitch /><StartDatePanel /><OfficeSettings /></>}
         {profileOpened && <div hidden={tab !== '프로필'}><ProfileCard /></div>}
         {tab === '일정' && <><InterpretationWindowPanel /><SchedulePanel manage /></>}
         {tab === 'LLM 단계' && <LlmSettings />}

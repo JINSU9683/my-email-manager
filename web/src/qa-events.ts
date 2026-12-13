@@ -31,6 +31,18 @@ const SUMMARY: Record<string, [string, string]> = {
   missing_count: ['빠진 항목', '개'], count: ['결과', '개'],
 }
 
+export function latestDraft(events: QaEvent[]) {
+  const last = events.findLast(e => e.type === 'draft' || e.type === 'draft_delta')
+  if (!last) return ''
+  if (last.type === 'draft') return !last.outcome || ['accepted', 'final'].includes(last.outcome) ? last.text ?? '' : ''
+  let text = ''
+  for (const event of events) {
+    if (event.type !== 'draft_delta' || (event.attempt ?? 1) !== (last.attempt ?? 1)) continue
+    text = (event.reset ? '' : text) + (event.text ?? '')
+  }
+  return text
+}
+
 export function toolLabel(name?: string): string {
   if (!name) return '도구'
   return Object.hasOwn(TOOLS, name) ? `${name}(${TOOLS[name]})` : name

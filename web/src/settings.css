@@ -125,3 +125,7 @@
 @media (max-width: 365px) {
   .settings-nav button svg { display: none; }
 }
+.qa-mode-setting { display: flex; align-items: center; gap: 20px; justify-content: space-between; }
+.qa-mode-setting label { font-weight: 600; cursor: pointer; }
+.qa-mode-setting p { margin: 4px 0 0; font-size: 14px; }
+.qa-mode-setting .switch[aria-checked=true] { background: var(--brand); }

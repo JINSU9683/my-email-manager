@@ -1,4 +1,5 @@
 import { Source } from './components/prompt-kit/source'
+import { memo } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -8,6 +9,18 @@ const CITE = /^#cite-(\d+)(?:-(\d+))?$/
 const mailImage = (url: string) => /^\/api\/mails\/(\d+)\/images\/[a-f0-9]{64}$/.exec(url)
 // 서버가 답의 mail:번호 표기를 바꾼 메일 뷰어 링크(장부에 있는 메일만).
 const MAIL_LINK = /^\/mail\/\d+$/
+
+// 검증 전에는 읽기용 서식만 허용한다. 출처와 원문 열기는 확정 답변에서만 가능하다.
+const PREVIEW_ELEMENTS = ELEMENTS.filter(tag => tag !== 'a' && tag !== 'img')
+export const DraftPreview = memo(function DraftPreview({ text }: { text: string }) {
+  return <section className="qa-preview" aria-label="확인 전 답변">
+    <span>초안 · 근거 확인 전</span>
+    <div className="qa-answer"><Markdown remarkPlugins={[remarkGfm]} allowedElements={PREVIEW_ELEMENTS}
+      unwrapDisallowed skipHtml components={{
+        table: ({ children }) => <div className="qa-table"><table>{children}</table></div>,
+      }}>{text}</Markdown></div>
+  </section>
+})
 
 type Props = {
   text: string

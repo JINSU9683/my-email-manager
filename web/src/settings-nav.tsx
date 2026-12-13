@@ -3,7 +3,7 @@ import { Bot, CalendarClock, Cpu, Database, Mail, Search, SlidersHorizontal, Use
 import './settings.css'
 
 const sections = [
-  { name: '일반', group: '내 메일', icon: Mail, title: '메일 표시와 가져오기', hint: '메일함 표시 옵션은 바꾸면 바로 저장됩니다.', terms: '외부 이미지 차단 배지 시작일 날짜 기간 Office 워드 엑셀 보안 문서 첨부' },
+  { name: '일반', group: '내 메일', icon: Mail, title: '메일 표시와 가져오기', hint: '메일함 표시 옵션은 바꾸면 바로 저장됩니다.', terms: '개발자 모드 디버그 질문 화면 실행 진단 외부 이미지 차단 배지 시작일 날짜 기간 Office 워드 엑셀 보안 문서 첨부' },
   { name: '프로필', group: '내 메일', icon: UserRound, title: '내 이름과 업무', hint: '자동 감지한 정보에 빠진 이름이나 주소만 추가하세요.', terms: '사용자 별칭 이메일 계정 주요 업무' },
   { name: '일정', group: '내 메일', icon: CalendarClock, title: '자동 실행 일정', hint: 'AI가 메일을 정리할 시간대와 PC에서 작업을 실행할 일정을 정합니다.', terms: '야간 주말 아침 예약 동기화 스케줄 정기 실행 등록 해제' },
   { name: 'LLM 단계', group: 'AI 설정', icon: Workflow, title: 'AI 연결과 모델', hint: '연결을 등록하고 시험한 뒤 작업별로 사용할 모델을 선택하세요.', terms: 'API 키 서버 주소 인증 Ollama 토큰 공급자 엔드포인트' },

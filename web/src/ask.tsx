@@ -1,11 +1,15 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { CalendarDays, ListChecks, Sparkles, ChevronDown, MessagesSquare } from 'lucide-react'
+import { CalendarDays, ListChecks, Slash, ArrowUp, Square, Sparkles, ChevronDown, MessagesSquare } from 'lucide-react'
 import remarkGfm from 'remark-gfm'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
 import { HttpError, cachedRequest, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
-import { AnswerMarkdown } from './markdown.tsx'
+import { QaModeSwitch } from './qa-mode'
+import { useDeveloperMode } from './hooks/use-developer-mode'
+import { TurnInspector } from './qa-inspector'
+import { latestDraft } from './qa-events'
+import { AnswerMarkdown, DraftPreview } from './markdown.tsx'
 import { ViewerContent } from './viewer.tsx'
 import './ask.css'
 import { QaRoot } from './components/qa-root'
@@ -135,6 +139,7 @@ function QuestionText({ text, items }: { text: string; items: CommandItem[] }) {
 }
 
 function AskContent() {
+  const developer = useDeveloperMode()
   const [id, setId] = useState(routeId)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [titles, setTitles] = useState<Title[]>([])
@@ -156,6 +161,7 @@ function AskContent() {
   const [sending, setSending] = useState(false)
   const submitting = useRef(false)
   const resumeOnMount = useRef(true)
+  const [transport, setTransport] = useState<{ id: number; label: string } | null>(null)
   const [runningId, setRunningId] = useState<number | null>(null)
   const [traceEnabled, setTraceEnabled] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
@@ -295,7 +301,11 @@ function AskContent() {
       if (finished || abort.signal.aborted) return
       stream?.close()
       stream = new EventSource(`/api/qa/turns/${tid}/events?after=${seq}`)
-      stream.onopen = () => { polling = false; clearTimeout(pollTimer); clearTimeout(retryTimer) }
+      stream.onopen = () => {
+        if (finished || abort.signal.aborted) return
+        setTransport({ id: tid, label: 'SSE 연결됨' })
+        polling = false; clearTimeout(pollTimer); clearTimeout(retryTimer)
+      }
       stream.onmessage = message => {
         if (abort.signal.aborted) return
         let event: QaEvent
@@ -308,6 +318,7 @@ function AskContent() {
       stream.onerror = () => {
         stream?.close()
         if (finished || abort.signal.aborted) return
+        setTransport({ id: tid, label: '폴링 · SSE 재연결 대기' })
         if (!polling) { polling = true; void poll() }
         clearTimeout(retryTimer)
         retryTimer = window.setTimeout(connect, 10000)
@@ -598,12 +609,14 @@ function AskContent() {
     onClose={closeAgent} restoreFocus={restoreAgentFocus} />
   const between = (conversation?.compactions ?? []).filter(c => c.turn_id === null && c.after !== null)
   const placed = (index: number) => between.filter(c => turns.findLastIndex(t => Date.parse(t.started_at) <= Date.parse(c.created_at)) === index).map(c => <CompactionMarker key={`c${c.id}`} trigger={c.trigger} before={c.before} after={c.after ?? 0} summary={c.summary} />)
-  const changeSidebar = (open: boolean) => { setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
-  return <section className="qa-screen" aria-label="질문 대화">
-    <SidebarProvider open={sidebarOpen} onOpenChange={changeSidebar} className="qa-sidebar-provider min-h-0">
-      <ConversationSidebar titles={titles} current={id} traceEnabled={traceEnabled} navigate={changeConversation} rename={rename} remove={remove} />
+  const changeSidebar = (open: boolean) => {
+    if (open && !developer && !isMobile) { setSourcesOpen(false); setAgentSelection(null) }
+    setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
+  return <section className="qa-screen" data-mode={developer ? 'developer' : 'reader'} aria-label="질문 대화">
+    <SidebarProvider open={sidebarOpen && (developer || isMobile || (!sourcesOpen && !agentPanel))} onOpenChange={changeSidebar} className="qa-sidebar-provider min-h-0">
+      <ConversationSidebar titles={titles} current={id} traceEnabled={developer && traceEnabled} navigate={changeConversation} rename={rename} remove={remove} />
       <div className="qa-workspace">
-        <header className="qa-toolbar"><SidebarTrigger aria-label="이전 대화" /><h3>{conversation?.title ?? '새 대화'}</h3></header>
+        <header className="qa-toolbar"><SidebarTrigger aria-label="이전 대화" /><h3>{conversation?.title ?? '새 대화'}</h3><QaModeSwitch compact /></header>
         {error && <p className="qa-error" role="alert">{error}</p>}
         <ResizablePanelGroup orientation="horizontal" className="qa-layout">
           <ResizablePanel id="chat" defaultSize="55%" minSize="30%"><section className="qa-conversation" aria-label="현재 대화">
@@ -626,23 +639,30 @@ function AskContent() {
                 </div>
               ) : <>{placed(-1)}{conversation.turns.map((turn, i) => {
                 const segments = answerSegments(turn.answer_md ?? '', turn.answer_units ?? [])
+                const events = turn.events ?? turn.process.events ?? []
+                const preview = !developer && turn.status === 'running' ? latestDraft(events) : ''
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
                 <Message className="justify-end"><MessageContent className="qa-question"><QuestionText text={turn.question} items={commands} /></MessageContent></Message>
-                <Collapsible defaultOpen className="qa-process-collapse" onOpenChange={open => {
+                <Collapsible key={developer ? 'debug' : 'reader'} defaultOpen={developer} className="qa-process-collapse" onOpenChange={open => {
                   if (!open && agentSelection?.turnId === turn.id) setAgentSelection(null)
                 }}>
                   <CollapsibleTrigger className="group qa-process-trigger">
                     <ChevronDown className="size-3.5 transition-transform group-data-[state=closed]:-rotate-90" aria-hidden />
                     실행 과정
+                    {!developer && turn.status === 'done' && <span className="qa-summary"> · {seconds(turn)}초 · 출처 {turn.citations.length}개</span>}
                   </CollapsibleTrigger>
-                  <CollapsibleContent forceMount className="qa-process-content">
-                    <ProcessView turn={turn} traceEnabled={traceEnabled} answer={turn.answer_md}
+                  <CollapsibleContent forceMount={developer || undefined} className="qa-process-content">
+                    {developer && <TurnInspector id={turn.id} events={events}
+                      connection={turn.status === 'running' ? (transport?.id === turn.id ? transport.label : '연결 중') : undefined}
+                      truncated={turn.truncated || turn.process.truncated} />}
+                    <ProcessView turn={turn} traceEnabled={developer && traceEnabled} answer={turn.answer_md}
                       compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
                       onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
                   </CollapsibleContent>
                   {turn.status === 'running' && <RunningLine turn={turn} />}
                 </Collapsible>
+                {preview && <DraftPreview text={preview} />}
                 {turn.status === 'done' ? <>
                   {/* 근거 확인을 통과하지 못한 문장은 흐린 회색 글자로 표시한다. */}
                   <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
@@ -673,15 +693,19 @@ function AskContent() {
                     startAdornment={chip && <CommandChip item={chip} onRemove={() => { removeChip(); focusComposer() }} />} />
                   <PromptInputActions className="justify-between gap-2 px-2 pb-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      {!question && !busy && <Button variant="ghost" size="icon" aria-label="명령과 스킬" title="명령과 스킬 (/)" onClick={() => {
+                        if (menuOpen) dismissMenu()
+                        else { setHelpOpen(true); focusComposer() }
+                      }}><Slash /></Button>}
                       <MainModelPicker disabled={busy} onError={setError} open={modelOpen} onOpenChange={setModelOpen} onSaved={refreshAfterModelChange} />
-                      {!!conversation?.turns.length && shownContext && <ContextBar value={shownContext} disabled={busy}
+                      {!!conversation?.turns.length && shownContext && <ContextBar developer={developer} value={shownContext} disabled={busy}
                         open={contextOpen} onOpenChange={setContextOpen} onCompact={instructions => void compact(instructions)} />}
                       {tooLong && <small id="qa-question-limit" className="text-destructive" role="alert">질문은 2,000자까지 보낼 수 있습니다.</small>}
-                      {busy && <small className="text-muted-foreground">실행 중에는 다음 질문을 보낼 수 없습니다.</small>}
+                      {developer && busy && <small className="text-muted-foreground">실행 중에는 다음 질문을 보낼 수 없습니다.</small>}
                     </div>
                     {busy
-                      ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>중지</Button>
-                      : <Button aria-label="보내기" disabled={loading || tooLong || !question.trim()} onClick={() => void submit()}>보내기</Button>}
+                      ? <Button aria-label="중지" disabled={!running && compacting?.cid !== id} onClick={() => { if (running) void control(running, 'stop'); else if (compacting) void stopCompaction(compacting.cid) }}>{developer ? '중지' : <Square fill="currentColor" />}</Button>
+                      : <Button aria-label="보내기" disabled={loading || tooLong || !question.trim()} onClick={() => void submit()}>{developer ? '보내기' : <ArrowUp />}</Button>}
                   </PromptInputActions>
                 </PromptInput>
               </div>

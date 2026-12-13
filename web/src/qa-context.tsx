@@ -42,7 +42,8 @@ function Details({ value }: { value: ContextValue }) {
 }
 
 // 채팅 바(입력창 아래 줄, 모델 고르기 옆)의 문맥 표시와 [압축].
-export function ContextBar({ value, disabled, onCompact, open, onOpenChange }: {
+export function ContextBar({ developer, value, disabled, onCompact, open, onOpenChange }: {
+  developer: boolean
   value: ContextValue
   disabled: boolean
   onCompact: (instructions: string) => void
@@ -52,17 +53,23 @@ export function ContextBar({ value, disabled, onCompact, open, onOpenChange }: {
   const [asking, setAsking] = useState(false)
   const [instructions, setInstructions] = useState('')
   const label = contextLabel(value)
+  const percent = Math.round(100 * value.tokens / Math.max(1, value.limit))
+  const compactButton = <Button variant="ghost" size="sm" disabled={disabled} onClick={() => { onOpenChange(false); setAsking(true) }}>압축</Button>
   return <>
-    <Button variant="ghost" size="sm" className={`qa-context qa-context-${label.level} h-auto min-h-8 max-w-full whitespace-normal text-left tabular-nums`} onClick={() => onOpenChange(true)}>{label.text}</Button>
-    <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setAsking(true)}>압축</Button>
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="qa-context-details" aria-describedby={undefined}>
+    <Button variant="ghost" size="sm" className={`qa-context qa-context-${label.level} h-auto min-h-8 max-w-full whitespace-normal text-left tabular-nums`} title={label.text} onClick={() => onOpenChange(true)}>
+      {developer ? label.text : `문맥 ${percent}%`}
+    </Button>
+    {developer && compactButton}
+    <Dialog open={open || asking} onOpenChange={visible => {
+      if (!visible) { onOpenChange(false); setAsking(false) }
+    }}>
+      <DialogContent className={asking ? undefined : 'qa-context-details'} aria-describedby={undefined}>
+        {!asking ? <>
         <DialogTitle>문맥 내역</DialogTitle>
+        {!developer && <p>{label.text}</p>}
         <Details value={value} />
-      </DialogContent>
-    </Dialog>
-    <Dialog open={asking} onOpenChange={setAsking}>
-      <DialogContent>
+        {!developer && compactButton}
+        </> : <>
         <DialogTitle>대화 압축</DialogTitle>
         <DialogDescription>지금까지의 대화를 요약으로 바꿔 문맥을 줄입니다. 지시문은 요약할 때 함께 전합니다.</DialogDescription>
         <label htmlFor="qa-compact-instructions" className="text-sm">지시문(선택)</label>
@@ -72,6 +79,7 @@ export function ContextBar({ value, disabled, onCompact, open, onOpenChange }: {
           <Button variant="outline" onClick={() => setAsking(false)}>취소</Button>
           <Button disabled={disabled} onClick={() => { setAsking(false); onCompact(instructions); setInstructions('') }}>압축</Button>
         </DialogFooter>
+        </>}
       </DialogContent>
     </Dialog>
   </>
