@@ -1915,6 +1915,8 @@ def test_rejection_event_optional_details_and_legacy_fallback(screen):
         ("forced_search", {}),
         ("coverage", {"missing": ["항목 <b>가</b>", "항목 나"]}),
         ("coverage", {}),
+        ("coverage_list", {"missing": ["조회 [1] 전체 40통 중 20통"]}),
+        ("coverage_list", {}),
         ("verify", {"removed_count": 3}),
         ("invalid", {}),
     ):
@@ -1925,6 +1927,9 @@ def test_rejection_event_optional_details_and_legacy_fallback(screen):
     s.expect(process).to_contain_text("되돌림 · 근거를 찾지 않아 자동 검색")
     s.expect(process).to_contain_text("되돌림 · 빠진 항목 2개")
     s.expect(process).to_contain_text("되돌림 · 빠진 항목")
+    s.expect(process).to_contain_text("되돌림 · 목록 대조 · 다 보지 않은 목록 1개")
+    s.expect(process).to_contain_text("조회 [1] 전체 40통 중 20통")
+    s.expect(process).to_contain_text("되돌림 · 잘린 목록의 일부만 보고 답함")
     s.expect(process).to_contain_text("되돌림 · 근거 확인 뒤 다시 쓰기 · 뺀 단위 3개")
     s.expect(process).to_contain_text("되돌림 · 형식 오류(도구 호출 교정)")
     assert process.locator("b").count() == 0

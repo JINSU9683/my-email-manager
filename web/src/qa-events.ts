@@ -28,7 +28,7 @@ const TOOLS: Record<string, string> = {
   find_attachment: '첨부 파일로 메일 찾기', ask_image: '이미지에 묻기', get_thread: '스레드 읽기',
   thread_status: '스레드 상태 보기', grep_mail: '글자 찾기', plan: '하위 질문 목록',
   check_plan: '하위 질문 확인', calculate: '계산', read_thread: '스레드 읽기', read_wiki: '위키 읽기',
-  research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검',
+  research: '다시 검색', submit_answer: '답변 작성', check_coverage: '답 점검', check_coverage_list: '목록 대조',
   read_skill: '스킬 읽기', recall: '근거 다시 읽기',
   grade_evidence: '후보 근거 검토', explore_model: '탐색 계획 검토', report: '근거 보고',
 }

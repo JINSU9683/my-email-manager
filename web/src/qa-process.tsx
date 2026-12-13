@@ -9,7 +9,7 @@ import { ToolActivity } from './qa-activity'
 import { coreArgument, activityStatus, activitySummary, indexToolActivity, mainTexts, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
 
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
-const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
+const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', coverage_list: '잘린 목록의 일부만 보고 답함', invalid: '형식 오류 · 도구 호출 교정' }
 // 모델 대기 줄의 이름. 서브 에이전트 호출도 model_start를 내므로 단계별로 부른다.
 const MODELS: Record<string, string> = { qa_main: '메인 에이전트', ...SUBAGENT_STAGE_LABELS, qa_verify: '근거 확인', qa_inquiry: '문의 판정', qa_digest_rank: '기간 정리 고르기', qa_compact: '대화 요약', qa_coverage: '답 점검', qa_route: '질문 분류', qa_image: '이미지 모델' }
 // Stored events may predate the stage rename.
@@ -137,13 +137,15 @@ export function ProcessView({ turn, onInspect, traceEnabled, answer, compactions
       } else if (event.status === 'failed') rows.push({ key: event.seq, content: <p>대화 압축 실패 · 줄인 문맥으로 이어 감</p> })
     }
     if (event.type === 'draft' && event.outcome && !['accepted', 'final'].includes(event.outcome)) {
-      const missing = ['coverage', 'plan'].includes(event.outcome) && Array.isArray(event.missing) ? event.missing : null
+      const missing = ['coverage', 'plan', 'coverage_list'].includes(event.outcome) && Array.isArray(event.missing) ? event.missing : null
       const detail = event.outcome === 'unsourced' && typeof event.unsourced_count === 'number'
         ? `출처 없는 문장 ${event.unsourced_count}개`
         : event.outcome === 'coverage' && missing
           ? `빠진 항목 ${missing.length}개`
           : event.outcome === 'plan' && missing
             ? `하위 질문 목록에 남은 항목 ${missing.length}개`
+            : event.outcome === 'coverage_list' && missing
+              ? `목록 대조 · 다 보지 않은 목록 ${missing.length}개`
             : event.outcome === 'coverage'
               ? '빠진 항목'
               : event.outcome === 'verify'
