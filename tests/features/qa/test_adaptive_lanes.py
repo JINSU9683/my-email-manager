@@ -97,7 +97,7 @@ def test_never_below_minimum():
 def test_steady_successes_add_one_lane_up_to_maximum():
     lanes, clock, lines = make(high=5)
     oks(lanes, clock)
-    assert lanes.limit == 5 and lines[-1].startswith("2026-12-13T20:00:00 nvidia 4→5 성공 20회")
+    assert lanes.limit == 5 and lines[-1].startswith("2026-12-13T20:00:00 nvidia 4→5 성공 60회")
     oks(lanes, clock)
     assert lanes.limit == 5
 
@@ -218,13 +218,13 @@ def test_one_retried_429_does_not_drop_a_lane():
     assert lanes.limit == 4 and lines == []
 
 
-def test_five_retried_429_in_recent_twenty_drop_one_lane():
+def test_fifteen_retried_429_in_recent_sixty_drop_one_lane():
     lanes, clock, lines = make()
     for n in range(al.RETRIED_WINDOW):
         clock.now += 1
         lanes.observe(signal(clock, "retried_429" if n % 4 == 0 else "ok"))
     assert lanes.limit == 3
-    assert lines == ["2026-12-13T20:00:00 nvidia 4→3 재시도 429 5/17"]
+    assert lines == ["2026-12-13T20:00:00 nvidia 4→3 재시도 429 15/57"]
 
 
 def test_retried_429_spread_wider_than_window_does_not_drop():

@@ -21,7 +21,7 @@ from mailmgr.core.llm.gateway import CallSignal
 MAX_LANES = 16
 DEFAULT_START = 4
 # 늘림: 마지막 변경 뒤 보낸 호출 중 성공 이만큼이 실패 없이 모이면 판단한다.
-INCREASE_AFTER = 20
+INCREASE_AFTER = 60
 # 늘림: 그 묶음의 지연 중앙값이 지금까지 가장 좋았던 묶음의 이 배 이하일 때만.
 SLOW_RATIO = 1.5
 # 줄인 뒤 이 초 동안은 늘리지 않는다.
@@ -30,8 +30,8 @@ HOLD_AFTER_DECREASE = 300.0
 LATENCY_FLOOR_TOKENS = 64
 FAILURES = frozenset({"rate_limited", "timeout", "server_error"})
 # 줄임: 마지막 변경 뒤 보낸 최근 호출 이만큼 중 다시 보내 성공한 429가 RETRIED_LIMIT개 이상이면.
-RETRIED_WINDOW = 20
-RETRIED_LIMIT = 5
+RETRIED_WINDOW = 60
+RETRIED_LIMIT = 15
 
 _AUTO = re.compile(r"auto(?:\((\d+)-(\d+)\))?")
 
