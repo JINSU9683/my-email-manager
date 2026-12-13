@@ -661,7 +661,7 @@ def test_quality_candidates_adoption_run_and_disable(
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(origin + "/#settings")
-        page.get_by_text("고급", exact=True).click()
+        page.get_by_role("tab", name="검색 품질", exact=True).click()
         quality = page.locator(".search-quality")
         quality.get_by_role("button", name="질문 후보 만들기").click()
         sync_api.expect(quality.get_by_role("button", name="채택", exact=True)).to_be_visible()

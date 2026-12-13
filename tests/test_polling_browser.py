@@ -212,7 +212,7 @@ def test_model_download_poll_waits_for_the_previous_answer(screen: tuple[Any, st
     page, origin = screen
     progress = {"state": "downloading", "model": "synthetic/model", "received_bytes": 1, "total_bytes": 10}
     api = opened(page, origin + "/#settings", {DOWNLOAD: progress})
-    page.get_by_text("고급", exact=True).click()
+    page.get_by_role("tab", name="데이터 관리", exact=True).click()
     expect(page.get_by_text("synthetic/model · 내려받는 중")).to_be_visible()
     api.hold.add(DOWNLOAD)
     before = api.seen[DOWNLOAD]

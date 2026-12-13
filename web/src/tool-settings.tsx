@@ -165,7 +165,7 @@ export function ToolSettings() {
   const saveError = lastSave && 'error' in lastSave ? lastSave.error : ''
   const saveMessage = pending ? '저장 중…' : saveError ? `저장하지 못했습니다. ${saveError}` : lastSave ? '저장했습니다' : ''
   return <section className="card tool-settings" aria-label="도구와 스킬"><h3>도구와 스킬</h3>
-    <p className="muted">에이전트마다 쓸 수 있는 도구와 스킬입니다. 이름을 누르면 설명과 인자를 봅니다. 바꾸면 바로 저장되고 다음 질문부터 적용됩니다.</p>
+    <p className="muted">에이전트마다 쓸 수 있는 도구와 스킬입니다. 이름을 누르면 설명과 인자를 봅니다.</p>
     {agents && <div ref={tabList} className="actions" role="tablist" aria-label="에이전트 고르기">{agents.map((agent, index) => <button key={agent.stage} type="button" className="tab" id={`tool-tab-${agent.stage}`} role="tab" aria-selected={agent.stage === stage} aria-controls="agent-tool-panel" tabIndex={agent.stage === stage ? 0 : -1} onClick={() => selectAgent(agent)} onKeyDown={event => moveAgent(event, index)}>{agent.label}</button>)}</div>}
     <p className={`tool-save-status ${saveError && !pending ? 'error' : 'muted'}`} role="status">{saveMessage}</p>
     {loadError && <p className="error" role="alert">{loadError}</p>}

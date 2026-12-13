@@ -25,6 +25,7 @@ def test_weekday_and_weekend_ai_windows_save_independently(screen):
     from playwright.sync_api import expect
 
     page, _ = screen
+    page.get_by_role("tab", name="일정", exact=True).click()
     weekday = page.get_by_role("group", name="평일 (월~금)")
     weekend = page.get_by_role("group", name="주말 (토·일)")
     weekday_start = weekday.get_by_label("시작 시각")
@@ -41,6 +42,7 @@ def test_weekday_and_weekend_ai_windows_save_independently(screen):
     expect(page.get_by_text("AI 정리 시간대를 저장했습니다.", exact=False)).to_be_visible()
 
     page.reload()
+    page.get_by_role("tab", name="일정", exact=True).click()
     expect(weekday_start).to_have_value("22:00")
     expect(weekday.get_by_label("끝 시각")).to_have_value("07:00")
     expect(weekend_start).to_have_value("09:00")
@@ -141,6 +143,7 @@ def long_config_path(screen):
         "**/api/settings/config", lambda route: route.fulfill(json={"config_dir": config_dir, "errors": []})
     )
     page.reload()
+    page.get_by_role("tab", name="데이터 관리", exact=True).click()
     page.locator("#config-errors code").get_by_text(config_dir, exact=True).wait_for()
     return screen
 
@@ -358,8 +361,17 @@ def test_profile_card_add_remove_and_detected_read_only(long_config_path):
     from playwright.sync_api import expect
 
     page, base = long_config_path
+    page.get_by_role("tab", name="프로필", exact=True).click()
     profile = page.get_by_role("region", name="사용자 프로필")
-    page.get_by_label("추가할 사용자 이름").fill("홍길동")
+    name = page.get_by_label("추가할 사용자 이름")
+    name.fill("임시 이름")
+    page.get_by_role("tab", name="일반", exact=True).click()
+    page.get_by_role("tab", name="프로필", exact=True).click()
+    expect(name).to_have_value("임시 이름")
+    profile.get_by_role("button", name="변경 취소").click()
+    expect(name).to_have_value("")
+    expect(profile.get_by_role("button", name="프로필 저장")).to_be_disabled()
+    name.fill("홍길동")
     page.get_by_role("button", name="이름 추가", exact=True).click()
     page.get_by_label("추가할 이메일 주소").fill("ME@X")
     page.get_by_role("button", name="주소 추가", exact=True).click()
@@ -398,6 +410,7 @@ def test_profile_card_add_remove_and_detected_read_only(long_config_path):
 )
 def test_profile_bad_address_shows_field_and_reason(screen, field, values, expected):
     page, _ = screen
+    page.get_by_role("tab", name="프로필", exact=True).click()
     for value in values:
         page.get_by_label("추가할 이메일 주소" if field == "주소" else "추가할 사용자 이름").fill(value)
         page.get_by_role("button", name=f"{field} 추가", exact=True).click()

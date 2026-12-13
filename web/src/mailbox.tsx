@@ -196,6 +196,7 @@ export function MailboxView() {
 
 export function MailboxSettings() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [saved, setSaved] = useState('')
   const [blockImages, setBlockImages] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -206,18 +207,18 @@ export function MailboxSettings() {
     return () => { live = false }
   }, [])
   const save = async (checked: boolean) => {
-    setBusy(true); setError('')
-    try { await request('/settings/mailbox', { show_interpretation_pending: checked }); setEnabled(checked) }
+    setBusy(true); setError(''); setSaved('')
+    try { await request('/settings/mailbox', { show_interpretation_pending: checked }); setEnabled(checked); setSaved('배지 표시 설정을 저장했습니다.') }
     catch (e) { setError(String(e)) }
     finally { setBusy(false) }
   }
   const saveImages = async (checked: boolean) => {
     const previous = blockImages
     setBlockImages(checked)
-    setBusy(true); setError('')
-    try { await request('/settings/viewer', { block_external_images: checked }) }
+    setBusy(true); setError(''); setSaved('')
+    try { await request('/settings/viewer', { block_external_images: checked }); setSaved('이미지 표시 설정을 저장했습니다.') }
     catch (e) { setBlockImages(previous); setError(String(e)) }
     finally { setBusy(false) }
   }
-  return <section className="card checkbox-stack"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />AI 정리 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단<FieldHint className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</FieldHint></label>{error && <p role="alert" className="error">{error}</p>}</section>
+  return <section className="card checkbox-stack mailbox-options"><h3>메일함 표시</h3><label><input type="checkbox" checked={enabled ?? false} disabled={enabled === null || busy} onChange={e => void save(e.target.checked)} />AI 정리 대기 배지 표시</label><label><input type="checkbox" checked={blockImages ?? false} disabled={blockImages === null || busy} onChange={e => void saveImages(e.target.checked)} />외부 이미지 차단<FieldHint className="hint">기본으로 https 이미지를 표시합니다. 차단하면 메일마다 표시를 눌러 불러옵니다.</FieldHint></label>{(busy || saved) && <p role="status">{busy ? '저장 중…' : saved}</p>}{error && <p role="alert" className="error">{error}</p>}</section>
 }

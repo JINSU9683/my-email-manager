@@ -51,7 +51,7 @@ ${disabled ? '실행 중에는 바꿀 수 없습니다' : '다음 질문부터 �
     </DropdownMenuTrigger>
     <DropdownMenuContent portalContainer={portalContainer} align="start" className="max-h-80 overflow-y-auto">
       <DropdownMenuLabel>메인 에이전트 모델 · 다음 질문부터</DropdownMenuLabel>
-      {!models.length && <p className="px-2 py-1.5 text-sm text-muted-foreground">설정 → LLM 연결에서 모델을 추가하세요</p>}
+      {!models.length && <p className="px-2 py-1.5 text-sm text-muted-foreground">설정 → LLM 단계에서 모델을 추가하세요</p>}
       {endpoints.map((endpoint, i) => <DropdownMenuGroup key={endpoint}>
         {i > 0 && <DropdownMenuSeparator />}
         <DropdownMenuLabel className="text-xs text-muted-foreground">{endpoint}</DropdownMenuLabel>

@@ -105,6 +105,32 @@ def test_workspace_and_question_examples(design_screen, width):
     expect(example).to_be_enabled()
 
 
+@pytest.mark.parametrize("width", [390, 1280])
+def test_settings_search_opens_only_selected_section(design_screen, width):
+    from playwright.sync_api import expect
+
+    page, origin, _ = design_screen
+    page.set_viewport_size({"width": width, "height": 860})
+    requests = []
+    page.on("request", lambda req: requests.append(req.url))
+    page.goto(origin + "/#settings")
+    expect(page.get_by_role("checkbox", name="외부 이미지 차단")).to_be_enabled()
+    assert not any(url.endswith(("/api/reset", "/api/embedding/download")) for url in requests)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=f".pytest_cache/settings-{width}.png")
+    search = page.get_by_role("searchbox", name="설정 검색")
+    search.fill("백업")
+    expect(page.get_by_role("tab", name="데이터 관리")).to_be_visible()
+    expect(page.get_by_role("tabpanel", name="일반")).to_be_visible()
+    search.press("Enter")
+    expect(page.get_by_role("button", name="가져온 메일 초기화")).to_be_disabled()
+    expect(search).to_have_value("")
+    search.fill("없는설정")
+    expect(page.get_by_text("일치하는 설정이 없습니다.", exact=False)).to_be_visible()
+    search.press("Escape")
+    expect(search).to_have_value("")
+
+
 def test_legacy_screen_pixels(design_screen):
     from PIL import Image, ImageChops
 

@@ -72,29 +72,25 @@ from mailmgr.features.viewer.mailbox import MailboxFilter
 LINES: list[str] = []
 STALL_MS = 500  # 이보다 오래 걸린 응답은 "멈춤"으로 센다
 RECOUNT_SECONDS = 5  # 대기 수가 직전 값일 때 화면이 다시 읽는 간격(web/src/build.tsx RECOUNT_MS)
-# 설정 화면이 탭을 열 때 함께 보내는 읽기(web/src/build.tsx SettingsView와 그 안의 카드). 접힌 "고급" 안도
-# 탭을 열 때 읽는다. 경로가 없어지면 tests/test_diag_web_hang.py가 실패한다.
+# 설정 메뉴마다 처음 여는 화면의 요청. 설정 파일 상태는 모든 메뉴가 공유한다.
 SETTINGS_TABS = {
     "일반": (
         "/api/settings/config",
-        "/api/settings/profile",
-        "/api/settings/start-date",
-        "/api/sources/scan",
-        "/api/settings/interpretation-schedule",
-        "/api/sources",
-        "/api/schedule",
         "/api/settings/mailbox",
         "/api/settings/viewer",
+        "/api/settings/start-date",
+        "/api/sources/scan",
         "/api/settings/office",
-        "/api/settings/interpretation-parallel",
-        "/api/settings/gpu",
+    ),
+    "프로필": ("/api/settings/profile",),
+    "일정": ("/api/settings/interpretation-schedule", "/api/sources", "/api/schedule"),
+    "성능": ("/api/settings/interpretation-parallel", "/api/settings/gpu"),
+    "검색 품질": (
         "/api/search/evaluation/recent",
         "/api/search/evaluation/questions",
         "/api/search/settings",
-        "/api/reset",
-        "/api/embedding/candidates",
-        "/api/embedding/download",
     ),
+    "데이터 관리": ("/api/reset", "/api/embedding/candidates", "/api/embedding/download"),
     "LLM 단계": ("/api/llm/models", "/api/llm/endpoints", "/api/llm/stages"),
     "에이전트": ("/api/qa/settings", "/api/qa/eval", "/api/llm/endpoints"),
     "도구": ("/api/qa/tools",),

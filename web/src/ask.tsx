@@ -48,7 +48,7 @@ const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 
 const NOTICES: Record<string, string> = { keyword_only: '의미 검색이 준비되지 않아 키워드 검색만 사용했습니다.', no_identity: '내 주소가 없어 나에게 온 메일과 미회신 여부를 확인할 수 없습니다.', limit_reached: '실행 한도에 도달해 지금까지 찾은 근거로 답했습니다.', inquiry_partial: '일부 메일의 문의 여부를 확인하지 못했습니다.', compact_failed: '대화를 압축하지 못해 줄인 문맥으로 이어 갔습니다.', general_answer: '메일 자료가 아닌 일반 지식으로 답했습니다.' }
 const ERRORS: Record<string, string> = { interrupted: '서버가 다시 시작되어 실행이 끊겼습니다.', tools_unsupported: '이 모델은 표준 도구 호출을 지원하지 않습니다. 설정에서 도구 호출 방식을 JSON으로 바꾸세요.', verify_failed: '근거 확인에 실패했습니다. 확인하지 않은 답변은 표시하지 않습니다.', internal: '질문 실행에 실패했습니다.', llm_unavailable: '모델 연결을 사용할 수 없습니다.', timeout: '실행 시간이 초과되었습니다.', rate_limited: '모델 요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.', source_gone: '실행 중 출처 메일에 접근할 수 없게 되었습니다.', context_full: '문맥이 가득 차 더 진행할 수 없습니다. 새 대화를 시작하세요.' }
 // 근거 확인 실패 이유(end 사건의 detail, 설계 "근거 확인" 호출 실패 이유 구분). 실패 코드는 verify_failed 하나다.
-const VERIFY_ERRORS: Record<string, string> = { connection: '근거 확인 모델에 연결하지 못했습니다. 설정 → 연결을 확인한 뒤 다시 시도하세요.', model_failed: '근거 확인 모델의 응답을 받지 못했습니다(형식 오류·출력 한도). 다시 시도하거나 근거 확인 모델을 바꾸세요.', timeout: '근거 확인 중 실행 시간이 다 됐습니다. 다시 시도하세요.', too_long: '근거 확인 모델의 입력 한도보다 긴 답 문장이 있습니다. 근거 확인 모델의 문맥 길이를 늘리세요.' }
+const VERIFY_ERRORS: Record<string, string> = { connection: '근거 확인 모델에 연결하지 못했습니다. 설정 → LLM 단계에서 연결을 확인한 뒤 다시 시도하세요.', model_failed: '근거 확인 모델의 응답을 받지 못했습니다(형식 오류·출력 한도). 다시 시도하거나 근거 확인 모델을 바꾸세요.', timeout: '근거 확인 중 실행 시간이 다 됐습니다. 다시 시도하세요.', too_long: '근거 확인 모델의 입력 한도보다 긴 답 문장이 있습니다. 근거 확인 모델의 문맥 길이를 늘리세요.' }
 function failureText(turn: Turn): string {
   const error = turn.error ?? 'internal'
   const detail = (turn.events ?? turn.process.events ?? []).find(event => event.type === 'end')?.detail

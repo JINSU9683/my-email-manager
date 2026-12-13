@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { cachedRequest, request } from './http.ts'
 import { usePoll } from './hooks/use-poll.ts'
 import { refreshHealth } from './lib/health-refresh.ts'
+import { SettingsIntro, SettingsNav, type SettingsTab } from './settings-nav.tsx'
 import { SearchQuality } from './search-quality.tsx'
 import { MailboxSettings } from './mailbox.tsx'
 import { Connections, LlmSettings } from './llm-settings.tsx'
@@ -112,7 +113,7 @@ function windowText(schedule: InterpretationSchedule | null) {
 }
 // 해석이 왜 아직인지와 바꾸는 곳을 함께 알린다(2026-11-26 e2e: "대기 · 아직 실행하지 않음"만 보였다).
 function WindowHint({ window }: { window: InterpretationSchedule | null }) {
-  return <>AI 정리 시간대({windowText(window)})에 진행합니다 · 설정 → 일반 → AI 정리 시간대에서 바꿀 수 있습니다 · "지금 AI 정리"로 바로 시작할 수 있습니다</>
+  return <>AI 정리 시간대({windowText(window)})에 진행합니다 · 설정 → 일정 → AI 정리 시간대에서 바꿀 수 있습니다 · "지금 AI 정리"로 바로 시작할 수 있습니다</>
 }
 
 // 시간대와 상관없이 남은 메일을 모두 AI 정리한다(가져오기 초기화 설계 2절 "지금 AI 정리").
@@ -176,7 +177,7 @@ function InterpretationWindowPanel() {
         </fieldset>
       })}
     </div>
-    <div className="actions"><button disabled={pending || !data || !valid} onClick={() => void save()}>AI 정리 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
+    <div className="actions"><button className="settings-primary" disabled={pending || !data || !valid} onClick={() => void save()}>AI 정리 시간대 저장</button><AiNowButton remaining={backlog?.interpretation.remaining_mails ?? 0} onMessage={setMessage} /></div>
     {(message || error) && <p role="status">{message || error}</p>}
   </section>
 }
@@ -235,7 +236,7 @@ function SchedulePanel({ manage = false, onComplete }: { manage?: boolean; onCom
     {manage && <label>아침 알림 시각<input type="time" value={morning} disabled={pending} onChange={(e) => setMorning(e.target.value)} /></label>}
     <div className="table-scroll"><table className="list"><thead><tr><th>작업</th><th>등록 상태</th><th>다음 실행</th><th>마지막 실행</th><th>마지막 결과</th></tr></thead><tbody>{data?.items.map((task) => <tr key={task.kind}><td title={task.name}>{TASK_NAME[task.kind] ?? task.name}</td><td>{task.registered ? '등록됨' : task.detail ?? '미등록'}</td><td>{task.next_run || '—'}</td><td>{task.last_run || '—'}</td><td>{task.last_result ?? '—'}</td></tr>)}</tbody></table></div>
     <div className="actions">{manage && <><button disabled={pending || !morning} onClick={() => void act('register')}>{registered ? '다시 등록' : '등록'}</button>{!onComplete && <button disabled={pending} onClick={() => void act('unregister')}>해제</button>}</>}<button disabled={pending} onClick={() => void refresh()}>작업 상태 새로고침</button></div>
-    {onComplete && <><p className="hint">마치면 메일함으로 이동합니다.{!registered && ' 일정이 없으면 남은 메일은 가져오기 탭의 "지금 동기화"를 눌러야 처리됩니다. 일정은 나중에 설정 → 일반에서도 등록할 수 있습니다.'}</p><div className="actions"><button disabled={pending} onClick={() => void onComplete()}>{registered ? '마치고 메일함으로' : '일정 없이 마치기'}</button></div></>}
+    {onComplete && <><p className="hint">마치면 메일함으로 이동합니다.{!registered && ' 일정이 없으면 남은 메일은 가져오기 탭의 "지금 동기화"를 눌러야 처리됩니다. 일정은 나중에 설정 → 일정에서도 등록할 수 있습니다.'}</p><div className="actions"><button disabled={pending} onClick={() => void onComplete()}>{registered ? '마치고 메일함으로' : '일정 없이 마치기'}</button></div></>}
     {(message || error) && <p className="result-message" role="status">{message || error}</p>}
   </section>
 }
@@ -344,7 +345,7 @@ export function SourcesView({ onHasSources, showBuilds = true }: { onHasSources?
   return <>
     {showBuilds && !!data?.office_pending && <p role="status">Office로 열 문서 {data.office_pending.toLocaleString('ko-KR')}개</p>}
     {showBuilds && !!data?.interpretation?.remaining_mails && <div className="actions"><p role="status">AI 정리 대기 {data.interpretation.remaining_mails.toLocaleString('ko-KR')}통{data.interpretation_stale && <small className="muted"> (다시 세는 중)</small>}{data.interpretation.estimated_days != null && ` · 지금 속도로 약 ${data.interpretation.estimated_days}일`} · <WindowHint window={slot} /></p><AiNowButton remaining={data.interpretation.remaining_mails} onMessage={(text) => { setMessage(text); setBuildRevision((value) => value + 1) }} /></div>}
-    {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. AI 정리는 AI 정리 시간대 안에서 하고, "지금 AI 정리"로 바로 할 수도 있습니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일반에서 등록하고 확인합니다.</p></section></>}
+    {showBuilds && <><section className="card"><h3>메일 동기화</h3><p>Outlook을 필요하면 창 없이 실행해 감시 폴더를 동기화하고 검색 색인을 갱신합니다. AI 정리는 AI 정리 시간대 안에서 하고, "지금 AI 정리"로 바로 할 수도 있습니다.</p><div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ id: number | null }>('/runs/sync', {}); setMessage(result.id ? `동기화 #${result.id}를 요청했습니다. 진행 중인 같은 요청은 한 번만 처리합니다.` : '이번 요청은 건너뛰었습니다.') })}>지금 동기화</button></div><p className="hint">정기 실행 일정은 설정 → 일정에서 등록하고 확인합니다.</p></section></>}
     <section id="wizard-pst" className="card setup-form"><h3>PST 파일 추가</h3><p className="muted">원본 PST는 읽기만 합니다. Outlook이 사용하는 파일은 대기하며, 같은 PST는 경로가 달라도 중복으로 가져오지 않습니다.</p>{showBuilds && <StartDateNote />}
       <label>파일 경로(한 줄에 하나)<textarea value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="C:\mail\archive.pst" /></label>
       <div className="actions"><button disabled={pending} onClick={() => void act(async () => { const result = await request<{ paths: string[] }>('/sources/pst/browse', {}); setPaths(result.paths.join('\n')) })}>찾아보기…</button><button disabled={pending || !paths.trim()} onClick={() => void add(paths.split(/\r?\n/).map((p) => p.trim().replace(/^"|"$/g, '')).filter(Boolean))}>PST 추가</button><button disabled={pending} onClick={() => void refresh()}>목록 새로고침</button></div>
@@ -527,21 +528,61 @@ export function SetupWizard({ setup, onCompleted }: { setup: Setup; onCompleted:
   </>
 }
 
-function ConfigErrors() {
+function ConfigErrors({ showPath }: { showPath: boolean }) {
   const [status, setStatus] = useState<{ config_dir: string; errors: { file: string; line: number; message: string }[] } | null>(null)
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
     let disposed = false
     // 설정 버전이 바뀔 때만 서버에 다시 묻는다(5초마다 부르지만 그 사이에는 기억한 값).
-    const refresh = () => cachedRequest<{ config_dir: string; errors: { file: string; line: number; message: string }[] }>('/settings/config').then(data => { if (!disposed) setStatus(data) }).catch(() => {})
+    const refresh = () => cachedRequest<{ config_dir: string; errors: { file: string; line: number; message: string }[] }>('/settings/config').then(data => {
+      if (!disposed) { setStatus(data); setFailed(false) }
+    }).catch(() => { if (!disposed) setFailed(true) })
     void refresh()
     const timer = window.setInterval(() => void refresh(), 5000)
     return () => { disposed = true; window.clearInterval(timer) }
   }, [])
-  return <section id="config-errors" className="card" aria-label="설정 파일 상태"><h3>설정 파일</h3><p>설정 폴더: <code>{status?.config_dir}</code></p>{status?.errors.length ? <><p role="alert">설정 파일 오류 · 마지막 정상값 또는 기본값으로 동작합니다. 파일을 고친 뒤 다시 저장하세요.</p><ul>{status.errors.map(error => <li key={error.file}><code>{error.file}</code> · {error.line}줄 · {error.message}</li>)}</ul></> : <p className="muted">설정 파일 오류가 없습니다.</p>}</section>
+  if (!status?.errors.length && !showPath && !failed) return null
+  return <section id="config-errors" className="card" aria-label="설정 파일 상태">
+    <h3>설정 파일</h3>
+    {failed && <p role="alert">설정 파일 상태를 읽지 못했습니다. 잠시 후 자동으로 다시 확인합니다.</p>}
+    {!status && !failed && <p>설정 파일 상태를 확인하고 있습니다.</p>}
+    {status && <p>설정 폴더: <code>{status.config_dir}</code></p>}
+    {status && (status.errors.length ? <>
+      <p role="alert">설정 파일 오류 · 마지막 정상값 또는 기본값으로 동작합니다. 파일을 고친 뒤 다시 저장하세요.</p>
+      <ul>{status.errors.map(error => <li key={error.file}><code>{error.file}</code> · {error.line}줄 · {error.message}</li>)}</ul>
+    </> : !failed && <p className="muted">설정 파일 오류가 없습니다.</p>)}
+  </section>
 }
 
 export function SettingsView() {
-  const [tab, setTab] = useState('일반')
+  const [tab, setTab] = useState<SettingsTab>('일반')
+  const [profileOpened, setProfileOpened] = useState(false)
+  const select = (next: SettingsTab) => {
+    // 설정 안에서 다른 항목을 확인해도 프로필 입력은 남긴다.
+    if (next === '프로필') setProfileOpened(true)
+    setTab(next)
+  }
+  return <FoldedHints>
+    <div className="settings-layout">
+      <SettingsNav tab={tab} onSelect={select} />
+      <div id="settings-content" className="settings-content" role="tabpanel" aria-label={tab}>
+        <SettingsIntro tab={tab} />
+        <ConfigErrors showPath={tab === '데이터 관리'} />
+        {tab === '일반' && <><MailboxSettings /><StartDatePanel /><OfficeSettings /></>}
+        {profileOpened && <div hidden={tab !== '프로필'}><ProfileCard /></div>}
+        {tab === '일정' && <><InterpretationWindowPanel /><SchedulePanel manage /></>}
+        {tab === 'LLM 단계' && <LlmSettings />}
+        {tab === '에이전트' && <AgentSettings />}
+        {tab === '도구' && <ToolSettings />}
+        {tab === '성능' && <><div className="card"><InterpretationParallelPanel /></div><div className="card"><GpuSettings /></div></>}
+        {tab === '검색 품질' && <div className="card"><SearchQuality /></div>}
+        {tab === '데이터 관리' && <><RebuildSettings /><div className="card reset-zone"><ResetPanel /></div></>}
+      </div>
+    </div>
+  </FoldedHints>
+}
+
+function RebuildSettings() {
   const [confirmed, setConfirmed] = useState(false)
   const [model, setModel] = useState('')
   const [message, setMessage] = useState('')
@@ -552,7 +593,7 @@ export function SettingsView() {
     catch (e) { setMessage(String(e)) }
     finally { setPending(false) }
   }
-  return <FoldedHints><ConfigErrors /><div className="actions" role="tablist" aria-label="설정 하위 탭">{['일반', 'LLM 단계', '에이전트', '도구'].map(item => <button type="button" className="tab" role="tab" aria-selected={tab === item} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{tab === '도구' ? <ToolSettings /> : tab === '에이전트' ? <AgentSettings /> : tab === 'LLM 단계' ? <LlmSettings /> : <><ProfileCard /><StartDatePanel /><InterpretationWindowPanel /><SchedulePanel manage /><MailboxSettings /><OfficeSettings /><details className="card"><summary>고급</summary><InterpretationParallelPanel /><GpuSettings /><SearchQuality /><ResetPanel /><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</details></>}</FoldedHints>
+  return <section className="card setup-form"><h3>검색 색인 처음부터 다시 만들기</h3><p className="hint">모든 검색 색인을 지우고 새 모델로 다시 만듭니다. 시간이 오래 걸리며 그동안 의미 검색이 중지됩니다. 메일 원문·정규화·AI 요약·위키·사용자 입력은 유지합니다.</p><ModelPicker forRebuild onReady={setModel} /><label><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />경고를 읽었으며 검색 색인을 처음부터 다시 만드는 데 동의합니다.</label><div className="actions"><button disabled={!confirmed || !model || pending} onClick={() => void rebuild()}>검색 색인 처음부터 다시 만들기</button></div>{message && <p role="status">{message}</p>}</section>
 }
 
 function GpuSettings() {
