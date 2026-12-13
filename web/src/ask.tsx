@@ -8,7 +8,7 @@ import { MailListContent } from './mail-list.tsx'
 import { QaModeSwitch } from './qa-mode'
 import { useDeveloperMode } from './hooks/use-developer-mode'
 import { TurnInspector } from './qa-inspector'
-import { latestDraft } from './qa-events'
+import { latestDraft, readerActivity } from './qa-events'
 import { AnswerMarkdown, DraftPreview } from './markdown.tsx'
 import { ViewerContent } from './viewer.tsx'
 import './ask.css'
@@ -42,6 +42,19 @@ const imageAnswer = (excerpt?: Excerpt) => excerpt?.part === 'image_answer'
 // 원문 글자가 아닌 근거(이미지 모델의 답, 첨부 이름)는 뷰어에서 글을 찾아 강조하지 않는다.
 const noFind = (excerpt?: Excerpt) => imageAnswer(excerpt) || excerpt?.part === 'file_name'
 type Citation = { number: number; kind: string; mail: Mail | null; excerpts: Excerpt[]; query: { tool?: string; expression?: string; result?: string; sources?: number[]; label?: string; count?: number; conditions?: Record<string, unknown>; mailbox_filter?: Record<string, string | string[] | number | boolean> | null; mails: Mail[] } | null }
+function citationInfo(citation?: Citation, seq?: number) {
+  const mail = citation?.mail
+  const excerpt = citation?.excerpts.find(item => item.seq === seq) ?? citation?.excerpts[0]
+  return {
+    title: mail?.subject || citation?.query?.label || '출처',
+    sender: mail?.sender_name || mail?.sender_address || '',
+    date: mail?.date?.slice(0, 10),
+    kind: citation?.query ? '조회 조건' : imageAnswer(excerpt) ? '이미지 해석' : excerpt?.attachment_id ? '첨부 파일' : '메일',
+    description: excerpt?.text || excerpt?.fallback || '',
+    gone: mail?.gone,
+  }
+}
+
 type Process = QaProcess
 type AnswerUnit = { text: string; verified: boolean; citations: number[] }
 type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; answer_units?: AnswerUnit[]; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; events?: QaEvent[]; truncated?: boolean; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null }
@@ -65,12 +78,21 @@ const QUESTION_TOO_LONG = /^.{2001}/su
 // 진행 중인 턴은 처음 받은 elapsed_s가 아니라 시작 시각에서 센다(2026-11-26 e2e: "0초"에 멈춰 보였다).
 const seconds = (turn: Turn, now = Date.now()) => Math.floor(turn.status === 'running' ? Math.max(0, (now - Date.parse(turn.started_at)) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? new Date(now).toISOString()) - Date.parse(turn.started_at)) / 1000))
 // 진행 줄은 새 사건이 없어도 1초마다 다시 그린다.
-function RunningLine({ turn }: { turn: Turn }) {
+const SOURCE_WIDTH_KEY = 'mailmgr.qa.sourcePercent'
+function sourcePercent() {
+  try {
+    const value = Number(localStorage.getItem(SOURCE_WIDTH_KEY))
+    if (value > 0 && value < 100) return value
+  } catch { /* 저장소를 쓸 수 없으면 기본 너비를 쓴다. */ }
+  return 45
+}
+
+function RunningLine({ turn, activity }: { turn: Turn; activity?: string }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer) }, [])
   // 동시 실행 상한이나 로컬 실행 때문에 기다리는 턴(문맥 관리 설계 "동시 실행").
   if (turn.stage === 'queued') return <p className="qa-progress" role="status">대기 중</p>
-  return <p className="qa-progress" role="status">{STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn, now)}초</p>
+  return <p className="qa-progress" role="status">{activity ?? STAGES[turn.stage ?? 'prepare'] ?? '실행 중'} · {seconds(turn, now)}초</p>
 }
 const mails = (citation: Citation) => citation.mail ? [citation.mail] : citation.query?.mails ?? []
 // 같은 메일은 출처 목록에 한 행만 보인다(질문 탭 설계 "출처"). 자기 번호가 있는 메일은 조회 조건 출처 아래에서 뺀다.
@@ -164,6 +186,7 @@ function AskContent() {
   const [transport, setTransport] = useState<{ id: number; label: string } | null>(null)
   const [runningId, setRunningId] = useState<number | null>(null)
   const [traceEnabled, setTraceEnabled] = useState(false)
+  const [sourceWidth, setSourceWidth] = useState(sourcePercent)
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [agentSelection, setAgentSelection] = useState<{ turnId: number; seq: number } | null>(null)
   const agentTrigger = useRef<HTMLButtonElement>(null)
@@ -618,9 +641,13 @@ function AskContent() {
       <div className="qa-workspace">
         <header className="qa-toolbar"><SidebarTrigger aria-label="이전 대화" /><h3>{conversation?.title ?? '새 대화'}</h3><QaModeSwitch compact /></header>
         {error && <p className="qa-error" role="alert">{error}</p>}
-        <ResizablePanelGroup orientation="horizontal" className="qa-layout">
-          <ResizablePanel id="chat" defaultSize="55%" minSize="30%"><section className="qa-conversation" aria-label="현재 대화">
-            <ChatContainerRoot className="qa-history" key={id ?? 'new'}><ChatContainerContent className="qa-chat-content">
+        <ResizablePanelGroup orientation="horizontal" className="qa-layout" onLayoutChanged={(layout, meta) => {
+          if (!meta.isUserInteraction || !layout.sources) return
+          setSourceWidth(layout.sources)
+          try { localStorage.setItem(SOURCE_WIDTH_KEY, String(layout.sources)) } catch { /* 현재 화면에서만 유지 */ }
+        }}>
+          <ResizablePanel id="chat" defaultSize={sourcesOpen ? (100 - sourceWidth) + '%' : '55%'} minSize={!developer && sourcesOpen && !isMobile ? '480px' : '30%'}><section className="qa-conversation" aria-label="현재 대화">
+            <ChatContainerRoot followInstantly={!developer} className="qa-history" key={id ?? 'new'}><ChatContainerContent className="qa-chat-content">
               {loading ? <p>대화를 읽고 있습니다.</p> : !conversation?.turns.length ? (
                 <div className="qa-empty">
                   <Sparkles size={34} />
@@ -640,7 +667,7 @@ function AskContent() {
               ) : <>{placed(-1)}{conversation.turns.map((turn, i) => {
                 const segments = answerSegments(turn.answer_md ?? '', turn.answer_units ?? [])
                 const events = turn.events ?? turn.process.events ?? []
-                const preview = !developer && turn.status === 'running' ? latestDraft(events) : ''
+                const preview = !developer && turn.status === 'running' ? latestDraft(events) : undefined
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
                 <Message className="justify-end"><MessageContent className="qa-question"><QuestionText text={turn.question} items={commands} /></MessageContent></Message>
@@ -660,15 +687,16 @@ function AskContent() {
                       compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
                       onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
                   </CollapsibleContent>
-                  {turn.status === 'running' && <RunningLine turn={turn} />}
+                  {turn.status === 'running' && <RunningLine turn={turn} activity={developer ? undefined : readerActivity(events)} />}
                 </Collapsible>
-                {preview && <DraftPreview text={preview} />}
-                {turn.status === 'done' ? <>
-                  {/* 근거 확인을 통과하지 못한 문장은 흐린 회색 글자로 표시한다. */}
-                  <section className="qa-final" aria-labelledby={`qa-final-${turn.id}`}><h4 id={`qa-final-${turn.id}`} className="qa-final-title">최종 답변</h4>
-                    {segments.map((segment, n) => segment.verified ? <AnswerMarkdown key={n} text={segment.text} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return { title: c?.mail?.subject ?? c?.query?.label ?? '출처', sender: c?.mail?.sender_name || c?.mail?.sender_address || '', description: (c?.excerpts.find(e => e.seq === seq) ?? c?.excerpts[0])?.text ?? '' } }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
+                {(preview || turn.status === 'done') && <section className={preview ? 'qa-preview' : 'qa-final'} aria-labelledby={!preview || preview.isDraft ? `qa-final-${turn.id}` : undefined}>
+                  {(!preview || preview.isDraft) && <h4 id={`qa-final-${turn.id}`} className="qa-final-title">{preview ? '초안 · 근거 확인 전' : '최종 답변'}</h4>}
+                  {preview ? preview.isDraft ? <DraftPreview text={preview.text} /> : <div className="qa-assistant-text">{preview.text}</div> : <>
+                    {segments.map((segment, n) => segment.verified ? <AnswerMarkdown key={n} text={segment.text} imageMailIds={turn.citations.flatMap(c => mails(c).filter(m => !m.gone).map(m => m.mail_id))} selected={selection?.turnId === turn.id ? selection.number : undefined} citationPreview={(n, seq) => { const c = turn.citations.find(c => c.number === n); return citationInfo(c, seq) }} onCitation={(number, seq) => { const citation = turn.citations.find(c => c.number === number); if (citation) select(turn, citation, undefined, true, seq) }} onImage={(url, alt, mid) => openImage(turn, url, alt, mid)} />
                       : <p key={n} className="qa-unverified">{segment.text}</p>)}
-                  </section>
+                  </>}
+                </section>}
+                {turn.status === 'done' ? <>
                   <div className="qa-notices">{turn.outcome === 'unknown' && <p>메일에서 근거를 찾지 못했습니다</p>}{turn.outcome === 'unknown' && searchedBeforeStart(turn.process.searched, startDate) && <p>가져오기 시작일({startDate}) 이전 메일은 숨겨져 있어 근거로 쓰지 않습니다. 설정 → 일반에서 시작일을 앞당기면 다시 찾을 수 있습니다.</p>}{turn.removed_count > 0 && !shownInPlace && <p>근거를 확인하지 못해 뺀 내용 {turn.removed_count}건</p>}{turn.not_found.map((text, n) => <p key={n}>확인하지 못한 것: {text}</p>)}{turn.notices.map((notice, n) => <p key={n}>{NOTICES[notice] ?? '일부 내용을 확인하지 못했습니다.'}</p>)}{turn.outcome === 'unknown' && !!turn.process.searched?.length && <div>찾아본 조건<ul>{turn.process.searched.map((c, n) => <li key={n}>{searchedText(c)}</li>)}</ul></div>}</div>
                   {/* 복사는 근거 확인을 통과한 문장(answer_md)만 넣는다. */}
                   <div className="qa-answer-actions"><Button variant="ghost" size="sm" onClick={() => { void navigator.clipboard.writeText((turn.answer_md ?? '').replace(/\[[^\]]*\]\(#cite-(\d+)(?:-\d+)?\)/g, '[$1]')).then(() => setError('답변을 복사했습니다.')).catch(() => setError('답변을 복사하지 못했습니다.')) }}>복사</Button><Button variant="ghost" size="sm" onClick={() => { setSelection(initialSelection(turn)); setAgentSelection(null); setSourcesOpen(true) }}>이 답변의 출처 {turn.citations.length}개</Button></div>
@@ -676,7 +704,7 @@ function AskContent() {
               </article>{placed(i)}</Fragment>
               })}</>}
               {compacting && compacting.cid === id && <CompactingLine started={compacting.started} />}
-            </ChatContainerContent><ScrollButton aria-label="아래로" className="qa-scroll-bottom" /></ChatContainerRoot>
+            </ChatContainerContent><ScrollButton aria-label="아래로" className={developer ? 'qa-scroll-bottom' : 'qa-scroll-bottom w-auto h-9 px-3'} /></ChatContainerRoot>
             <div className="qa-input">
               <div ref={composer} className="relative" onBlur={event => {
                 if (menuOpen && !event.currentTarget.contains(event.relatedTarget)) dismissMenu()
@@ -711,7 +739,7 @@ function AskContent() {
               </div>
             </div>
           </section></ResizablePanel>
-          {sourcesOpen && !isMobile && <><ResizableHandle withHandle aria-label="출처 패널 너비 조절" /><ResizablePanel id="sources" defaultSize="45%" minSize="25%">{sourcePanel}</ResizablePanel></>}
+          {sourcesOpen && !isMobile && <><ResizableHandle withHandle aria-label="출처 패널 너비 조절" /><ResizablePanel id="sources" defaultSize={sourceWidth + '%'} minSize={developer ? '25%' : '260px'}>{sourcePanel}</ResizablePanel></>}
           {agentPanel && !isMobile && <><ResizableHandle withHandle aria-label="서브에이전트 패널 너비 조절" /><ResizablePanel id="agent" defaultSize="40%" minSize="25%">{agentPanel}</ResizablePanel></>}
         </ResizablePanelGroup>
       </div>

@@ -8,7 +8,9 @@ from typing import Any
 from uuid import uuid4
 
 # 메일을 인용할 수 있는 모델 글. 합계 글자 상한과 출처 삭제 비우기를 함께 받는다.
-TEXT_EVENTS = frozenset({"draft", "draft_delta", "thinking_delta", "assistant_text", "subagent_text"})
+TEXT_EVENTS = frozenset(
+    {"draft", "draft_delta", "assistant_delta", "thinking_delta", "assistant_text", "subagent_text"}
+)
 
 
 @contextmanager
@@ -106,7 +108,7 @@ class EventBuffer:
             {"subagent_text"},
             {"subagent_step"},
             {"thinking_delta"},
-            {"draft_delta"},
+            {"draft_delta", "assistant_delta"},
             {"model_start", "model_end"},
             {"tokens"},
             {"stage"},

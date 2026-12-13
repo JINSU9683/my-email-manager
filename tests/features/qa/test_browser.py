@@ -766,15 +766,23 @@ def test_main_text_shows_in_flow_around_tool_rows_and_survives_reload(screen, di
     first = "<b>먼저</b> 발신자별로 [세어](https://external.invalid) 본다"
     s.event(dict(type="model_start", stage="qa_main", call=1))
     s.event(dict(type="model_end", stage="qa_main", call=1, status="ok"))
+    # 옛 저장 형식에서는 설명도 먼저 초안 조각으로 왔다.
+    s.event(dict(type="draft_delta", attempt=1, text=first))
     s.event(dict(type="assistant_text", call=1, attempt=1, text=first))
     s.event(dict(type="tool_start", id="t1", name="count_mails", args={}, forced=False))
     s.event(dict(type="tool_end", id="t1", status="done", seconds=0.2, summary={"count": 2}))
     s.event(dict(type="model_start", stage="qa_main", call=2))
     s.event(dict(type="model_end", stage="qa_main", call=2, status="ok"))
     s.event(dict(type="assistant_text", call=2, attempt=2, text="두 통이므로\n답을 낸다"))
+    s.event(dict(type="draft_delta", attempt=3, text="옛 답옛 답"))
+    s.event(dict(type="assistant_text", call=3, attempt=3, text="옛 답"))
+    s.event(dict(type="draft", attempt=3, text="옛 답", outcome="accepted"))
     process = s.page.locator(".qa-process")
 
     def order():
+        s.expect(process.locator(".qa-draft p")).to_have_text("근거 확인 전 초안")
+        s.expect(process.locator(".qa-draft-body")).to_have_text("옛 답")
+        s.expect(process.locator(".qa-assistant-text")).to_have_count(2)
         s.expect(process.get_by_text(first, exact=True)).to_be_visible()
         s.expect(process.locator(".qa-assistant-text").nth(1)).to_have_text("두 통이므로\n답을 낸다")
         text = process.inner_text()
@@ -1034,6 +1042,47 @@ def test_chunk_preview_visible_in_source_panel(screen):
     s.expect(s.page.locator(".qa-viewer").get_by_text(preview, exact=True)).to_be_visible()
 
 
+def test_reader_stream_keeps_position_and_updates_in_place(screen):
+    s = screen
+    page = s.page
+    submit(s, finish=False)
+    s.event(dict(type="tool_start", id="read", name="read_mail", args={}))
+    s.expect(page.locator(".qa-progress")).to_contain_text("메일 읽기 중")
+    s.event(dict(type="tool_end", id="read", status="done"))
+    body = "\n\n".join(f"{i}. 검수 일정과 납품일을 확인합니다." for i in range(65))
+    s.event(dict(type="draft_delta", attempt=1, text=body))
+    s.expect(page.locator(".qa-progress")).to_contain_text("답변 작성 중")
+    preview = page.locator(".qa-preview")
+    s.expect(preview).to_be_visible()
+    preview.evaluate("el => window.previewNode = el")
+    history = page.locator(".qa-history > div").first
+    page.wait_for_function(
+        "() => {const e = document.querySelector('.qa-history > div');"
+        " return e.scrollTop > 100 && e.scrollHeight - e.scrollTop - e.clientHeight < 6}"
+    )
+    history.hover()
+    page.mouse.wheel(0, -500)
+    jump = page.get_by_role("button", name="아래로")
+    s.expect(jump).to_be_enabled()
+    assert jump.evaluate("el => el.scrollWidth <= el.clientWidth")
+    before = history.evaluate("e => e.scrollTop")
+    s.event(dict(type="draft_delta", attempt=1, text="\n\n추가된 내용"))
+    s.expect(preview).to_contain_text("추가된 내용")
+    s.answer = body + "\n\n추가된 내용 [1](#cite-1-0)"
+    s.release.set()
+    final = page.locator(".qa-final")
+    s.expect(final).to_be_visible()
+    assert final.evaluate("el => el === window.previewNode")
+    page.wait_for_timeout(350)
+    assert abs(history.evaluate("e => e.scrollTop") - before) < 5
+    jump.click()
+    page.wait_for_function(
+        "() => {const e = document.querySelector('.qa-history > div');"
+        " return e.scrollHeight - e.scrollTop - e.clientHeight < 6}"
+    )
+    s.expect(jump).to_have_css("opacity", "0")
+
+
 def test_chat_layout_source_resize_and_escape(screen):
     s = screen
     submit(s)
@@ -1051,7 +1100,21 @@ def test_chat_layout_source_resize_and_escape(screen):
     s.page.mouse.down()
     s.page.mouse.move(box["x"] - 80, box["y"] + 100, steps=10)
     s.page.mouse.up()
-    assert panel.bounding_box()["width"] > before + 40
+    resized = panel.bounding_box()["width"]
+    assert resized > before + 40
+    s.page.keyboard.press("Escape")
+    s.expect(panel).to_have_count(0)
+    s.page.reload()
+    open_source(s)
+    s.page.wait_for_timeout(400)
+    assert panel.bounding_box()["width"] == pytest.approx(resized, abs=4)
+    s.page.set_viewport_size({"width": 1024, "height": 768})
+    s.page.wait_for_timeout(400)
+    assert s.page.locator(".qa-conversation").bounding_box()["width"] >= 479
+    assert panel.bounding_box()["width"] >= 259
+    dest = Path(".pytest_cache/qa-modes")
+    dest.mkdir(parents=True, exist_ok=True)
+    settled_screenshot(s, dest / "sources.png")
     s.page.keyboard.press("Escape")
     s.expect(panel).to_have_count(0)
     assert s.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -1062,8 +1125,15 @@ def test_citation_hover_and_evidence_highlight(screen):
     submit(s)
     chip = s.page.get_by_role("button", name="출처 1 열기").first
     chip.hover()
-    s.expect(s.page.locator('[data-slot="hover-card-content"]')).to_contain_text("제목 1")
-    chip.click()
+    card = s.page.locator('[data-slot="hover-card-content"]')
+    s.expect(card).to_contain_text("제목 1")
+    s.expect(card).to_contain_text("보낸 사람")
+    s.expect(card.locator("time")).to_be_visible()
+    s.expect(card.locator("blockquote")).to_contain_text(BODY)
+    dest = Path(".pytest_cache/qa-modes")
+    dest.mkdir(parents=True, exist_ok=True)
+    settled_screenshot(s, dest / "preview.png")
+    card.get_by_role("button", name="출처 확인하기").click()
     s.expect(
         s.page.frame_locator('iframe[title="메일 본문"]').locator("mark[data-evidence]").first
     ).to_be_visible()
@@ -1705,6 +1775,34 @@ def test_main_model_picker_saves_only_main_stage_and_locks_while_running(screen)
     s.expect(context).to_have_attribute("title", "문맥 37k.0 / 65k.5토큰")
 
 
+@pytest.mark.parametrize("developer", [False, True])
+def test_body_then_tool_or_submission_without_duplicate(screen, developer):
+    s = screen
+    submit(s, finish=False)
+    if developer:
+        s.page.get_by_role("button", name="개발자 모드", exact=True).click()
+    view = s.page.locator(".qa-process" if developer else ".qa-preview")
+    s.event(dict(type="assistant_delta", call=1, attempt=1, text="메일을 읽겠습니다"))
+    s.expect(view.locator(".qa-assistant-text")).to_have_text("메일을 읽겠습니다")
+    s.expect(view).not_to_contain_text("초안")
+    s.event(dict(type="assistant_text", call=1, attempt=1, text="메일을 읽겠습니다"))
+    s.event(dict(type="tool_start", id="read", name="read_mail", args={"mail_id": 1}))
+    if developer:
+        s.expect(view.get_by_text("메일을 읽겠습니다", exact=True)).to_have_count(1)
+        s.expect(view.locator(".qa-draft")).to_have_count(0)
+    else:
+        s.expect(view).to_have_count(0)
+    s.event(dict(type="tool_end", id="read", status="done", seconds=0.2, summary={}))
+    s.event(dict(type="assistant_delta", call=3, attempt=2, text="일정은 금요일"))
+    s.expect(view).to_contain_text("일정은 금요일")
+    s.event(dict(type="draft_delta", attempt=2, text="일정은 금요일입니다"))
+    s.expect(view).to_contain_text("일정은 금요일입니다")
+    assert view.inner_text().count("일정은 금요일") == 1
+    s.event(dict(type="draft", attempt=2, text="일정은 금요일입니다", outcome="accepted"))
+    s.expect(view).to_contain_text("근거 확인 전")
+    s.release.set()
+
+
 @pytest.mark.usefixtures("developer_mode")
 def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s = screen
@@ -1717,9 +1815,31 @@ def test_draft_numbered_by_order_and_running_tool_label_once(screen):
     s.event(dict(type="tool_end", id="t1", status="done", seconds=0.1, repeated=False, summary={"count": 2}))
     # 첫 메인 호출이 도구를 불렀으므로 첫 초안은 메인 호출 2번째에서 나온다.
     s.event(dict(type="draft", attempt=2, text="합성 초안", outcome="unsourced", unsourced_count=1))
-    s.expect(s.page.locator(".qa-process")).to_contain_text("근거 확인 전 초안 1")
-    s.expect(s.page.locator(".qa-process")).not_to_contain_text("근거 확인 전 초안 2")
+    labels = s.page.locator(".qa-process .qa-draft p")
+    s.expect(labels).to_have_text(["근거 확인 전 초안"])
+    s.event(dict(type="draft_delta", attempt=4, text="보완한"))
+    s.expect(labels).to_have_text(["근거 확인 전 초안 1", "근거 확인 전 초안 2"])
+    s.event(dict(type="draft", attempt=4, text="보완한 답", outcome="accepted"))
+    s.expect(s.page.locator(".qa-draft-body").last).to_have_text("보완한 답")
+    s.expect(labels).to_have_text(["근거 확인 전 초안 1", "근거 확인 전 초안 2"])
     s.release.set()
+
+
+@pytest.mark.usefixtures("developer_mode")
+def test_empty_final_draft_does_not_add_a_row_or_number(screen):
+    s = screen
+    submit(s, finish=False)
+    s.event(dict(type="draft", attempt=1, text="처음 낸 답", outcome="unsourced"))
+    s.event(dict(type="draft_delta", attempt=2, text="중단된 제출"))
+    labels = s.page.locator(".qa-process .qa-draft p")
+    s.expect(labels).to_have_count(2)
+    s.event(dict(type="draft", attempt=2, text="", outcome="final"))
+    s.expect(labels).to_have_text(["근거 확인 전 초안"])
+    s.expect(s.page.locator(".qa-draft-body")).to_have_text("처음 낸 답")
+    s.release.set()
+    s.expect(s.page.locator(".qa-final")).to_be_visible()
+    s.page.reload()
+    s.expect(labels).to_have_text(["근거 확인 전 초안"])
 
 
 @pytest.mark.usefixtures("developer_mode")

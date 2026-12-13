@@ -31,16 +31,75 @@ const SUMMARY: Record<string, [string, string]> = {
   missing_count: ['빠진 항목', '개'], count: ['결과', '개'],
 }
 
-export function latestDraft(events: QaEvent[]) {
-  const last = events.findLast(e => e.type === 'draft' || e.type === 'draft_delta')
-  if (!last) return ''
-  if (last.type === 'draft') return !last.outcome || ['accepted', 'final'].includes(last.outcome) ? last.text ?? '' : ''
-  let text = ''
-  for (const event of events) {
-    if (event.type !== 'draft_delta' || (event.attempt ?? 1) !== (last.attempt ?? 1)) continue
-    text = (event.reset ? '' : text) + (event.text ?? '')
+// 실제로 끝난 호출은 제외한다. 같은 도구가 반복돼도 진행 줄은 한 줄로 유지한다.
+export function readerActivity(events: QaEvent[]) {
+  const calls = indexToolActivity(events)
+  const active = events.findLast(e => e.type === 'tool_start' && !calls.get(e.seq)?.end)
+  if (active) {
+    const label = active.name && Object.hasOwn(TOOLS, active.name) ? TOOLS[active.name] : '자료 확인'
+    return label + ' 중'
   }
-  return text
+  const latest = events.findLast(e => ['assistant_delta', 'assistant_text', 'draft_delta', 'draft', 'verify', 'stage', 'tool_end'].includes(e.type))
+  if (latest?.type === 'draft_delta' && !latest.reset) return '답변 작성 중'
+  if (latest?.type === 'draft') return ['accepted', 'final'].includes(latest.outcome ?? '') ? '근거 확인 중' : '답변 보완 중'
+  if (latest?.type === 'verify') return '답변 정리 중'
+  if (latest?.type === 'tool_end') return '자료 검토 중'
+}
+
+type MainText = {
+  seq: number
+  body: string
+  answer: string
+  spoken?: string
+  draft?: QaEvent
+  order?: number
+}
+
+// 옛 기록은 설명과 제출 답이 모두 draft_delta였다. 같은 호출의 확정 사건을 우선한다.
+export function mainTexts(events: QaEvent[], running = false) {
+  const calls = new Map<string, MainText>()
+  const rows = new Map<number, MainText>()
+  let count = 0
+  let latest: MainText | undefined
+  for (const e of events) {
+    if (!['assistant_delta', 'assistant_text', 'draft_delta', 'draft'].includes(e.type)) continue
+    const key = e.attempt != null ? String(e.attempt) : 'call-' + (e.call ?? 0)
+    let item = calls.get(key)
+    if (!item) {
+      item = { seq: e.seq, body: '', answer: '' }
+      calls.set(key, item)
+      rows.set(e.seq, item)
+    }
+    latest = item
+    if (e.reset) {
+      item.body = ''
+      item.answer = ''
+    }
+    if (e.type === 'assistant_delta') item.body += e.text ?? ''
+    if (e.type === 'draft_delta') item.answer += e.text ?? ''
+    if (e.type === 'assistant_text') item.spoken = (item.spoken ?? '') + (e.text ?? '')
+    if (e.type === 'draft') item.draft = e
+  }
+  for (const item of calls.values()) {
+    // 빈 종료 사건은 앞선 조각을 닫되, 초안 행과 번호를 만들지 않는다.
+    if (item.draft && !item.draft.text?.trim()) {
+      rows.delete(item.seq)
+      continue
+    }
+    const streaming = running && item === latest && item.spoken == null && item.answer.trim()
+    if (item.draft || streaming) item.order = ++count
+  }
+  return { rows, count, latest }
+}
+
+export function latestDraft(events: QaEvent[]) {
+  const { latest } = mainTexts(events)
+  if (!latest) return
+  const { draft, spoken, answer, body } = latest
+  if (draft?.outcome && !['accepted', 'final'].includes(draft.outcome)) return
+  if (!draft && spoken != null) return
+  const text = draft ? draft.text : (answer || body)
+  if (text?.trim()) return { text, isDraft: !!draft || !!answer }
 }
 
 export function toolLabel(name?: string): string {

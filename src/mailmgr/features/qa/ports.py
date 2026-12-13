@@ -374,6 +374,7 @@ class QaLlm(Protocol):
         validate: Callable[[str], object] | None = None,
         time_left: float | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_body_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
         max_tokens: int | None = None,
     ) -> LlmResult:

@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils"
 import { StickToBottom } from "use-stick-to-bottom"
 
 export type ChatContainerRootProps = {
+  followInstantly?: boolean
   children: React.ReactNode
   className?: string
 } & React.HTMLAttributes<HTMLDivElement>
@@ -21,6 +22,7 @@ export type ChatContainerScrollAnchorProps = {
 } & React.HTMLAttributes<HTMLDivElement>
 
 function ChatContainerRoot({
+  followInstantly,
   children,
   className,
   ...props
@@ -28,7 +30,7 @@ function ChatContainerRoot({
   return (
     <StickToBottom
       className={cn("flex overflow-y-auto", className)}
-      resize="smooth"
+      resize={followInstantly ? "instant" : "smooth"}
       initial="instant"
       role="log"
       {...props}

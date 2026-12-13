@@ -111,6 +111,7 @@ class QaLlm:
         validate: Callable[[str], object] | None = None,
         time_left: float | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_body_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
         max_tokens: int | None = None,
     ) -> LlmResult:
@@ -164,6 +165,7 @@ class QaLlm:
                 # 서버 429는 기다려 다시 보내고 그 시간은 질문 실행 시간에서 뺀다.
                 server_wait=True,
                 on_delta=on_delta,
+                on_body_delta=on_body_delta,
                 on_thinking=on_thinking,
                 free_text=summarizing,
                 # 형식이 깨진 도구 호출은 같은 요청을 다시 보내지 않고 이유를 모델에 돌려준다(규칙 14).

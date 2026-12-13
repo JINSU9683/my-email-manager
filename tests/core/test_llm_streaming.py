@@ -75,7 +75,9 @@ def test_gateway_stream_reassembles_tools_and_usage():
     assert result.message is not None and result.status == "done"
 
 
-def stream_call(model, *, endpoint=None, deltas=None, json_mode=False, retries=0, limiter=None):
+def stream_call(
+    model, *, endpoint=None, deltas=None, bodies=None, tools=None, json_mode=False, retries=0, limiter=None
+):
     ep = endpoint or Endpoint("fake", EndpointKind.OPENAI, "http://fake/v1")
     return LlmCall(
         "qa_main",
@@ -96,7 +98,8 @@ def stream_call(model, *, endpoint=None, deltas=None, json_mode=False, retries=0
         limiter or RateLimiter(),
         ("test", ep.name),
         None if limiter else 1.0,
-        [SUBMIT],
+        tools or [SUBMIT],
+        on_body_delta=bodies.append if bodies is not None else None,
         on_delta=deltas.append if deltas is not None else None,
     )
 
@@ -297,6 +300,39 @@ def test_real_provider_sse_transport(monkeypatch, tmp_path, kind):
         assert tuple(rows[0]) == tuple(rows[1]) == (12, None, 7)
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    ("body", "name"),
+    [
+        ("메일을 읽겠습니다", "read_mail"),
+        ("답입니다", "submit_answer"),
+        ("", "submit_answer"),
+        ("글로 쓴 답", None),
+    ],
+)
+def test_native_body_and_submission_stream_separately(body, name):
+    class Model(StreamModel):
+        def stream(self, *a, **kw):
+            if body:
+                yield AIMessageChunk(content=body)
+            if name:
+                args = {"answer": "답입니다"} if name == "submit_answer" else {}
+                yield AIMessageChunk(
+                    content="", tool_call_chunks=[dict(index=0, id="c", name=name, args=json.dumps(args))]
+                )
+
+    bodies, answers = [], []
+    result = stream_call(
+        Model(messages=iter([])),
+        bodies=bodies,
+        deltas=answers,
+        tools=[SUBMIT, ToolSpec("read_mail", "read", {"type": "object", "properties": {}})],
+    ).run(lambda _: 1)
+    assert result.status == "done"
+    assert "".join(bodies) == body
+    assert answers == (["답입니다"] if name == "submit_answer" else [])
+    assert [c.name for c in result.tool_calls] == ([name] if name else [])
 
 
 def test_no_callback_keeps_invoke_path():

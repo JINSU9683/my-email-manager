@@ -124,6 +124,7 @@ class FakeLlm:
         validate=None,
         time_left=None,
         on_delta=None,
+        on_body_delta=None,
         on_thinking=None,
         max_tokens=None,
     ):
@@ -433,6 +434,7 @@ class RoutedLlm(FakeLlm):
         validate=None,
         time_left=None,
         on_delta=None,
+        on_body_delta=None,
         on_thinking=None,
         max_tokens=None,
     ):
@@ -463,6 +465,7 @@ class RoutedLlm(FakeLlm):
             validate=validate,
             time_left=time_left,
             on_delta=on_delta,
+            on_body_delta=on_body_delta,
             on_thinking=on_thinking,
         )
 
@@ -503,6 +506,7 @@ class LocalLlm:
         validate=None,
         time_left=None,
         on_delta=None,
+        on_body_delta=None,
         on_thinking=None,
         max_tokens=None,
     ):

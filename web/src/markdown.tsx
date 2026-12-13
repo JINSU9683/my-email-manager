@@ -13,18 +13,15 @@ const MAIL_LINK = /^\/mail\/\d+$/
 // 검증 전에는 읽기용 서식만 허용한다. 출처와 원문 열기는 확정 답변에서만 가능하다.
 const PREVIEW_ELEMENTS = ELEMENTS.filter(tag => tag !== 'a' && tag !== 'img')
 export const DraftPreview = memo(function DraftPreview({ text }: { text: string }) {
-  return <section className="qa-preview" aria-label="확인 전 답변">
-    <span>초안 · 근거 확인 전</span>
-    <div className="qa-answer"><Markdown remarkPlugins={[remarkGfm]} allowedElements={PREVIEW_ELEMENTS}
+  return <div className="qa-answer"><Markdown remarkPlugins={[remarkGfm]} allowedElements={PREVIEW_ELEMENTS}
       unwrapDisallowed skipHtml components={{
         table: ({ children }) => <div className="qa-table"><table>{children}</table></div>,
       }}>{text}</Markdown></div>
-  </section>
 })
 
 type Props = {
   text: string
-  citationPreview?: (number: number, seq?: number) => { title: string; sender: string; description: string }
+  citationPreview?: (number: number, seq?: number) => { title: string; sender: string; description: string; date?: string; kind?: string; gone?: boolean }
   selected?: number
   imageMailIds: number[]
   onCitation: (number: number, seq?: number) => void

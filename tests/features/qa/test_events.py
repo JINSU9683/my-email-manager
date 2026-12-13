@@ -300,12 +300,13 @@ def test_observed_thinking_coalesces_and_flushes_in_order():
 def test_buffer_drops_thinking_first_and_redacts_it():
     buffer = EventBuffer(clock=lambda: 1)
     buffer.emit(dict(type="draft_delta", attempt=1, text="초안"))
+    buffer.emit(dict(type="assistant_delta", attempt=2, text="설명"))
     for _ in range(600):
         buffer.emit(dict(type="thinking_delta", call=1, attempt=1, text="생각"))
     events = buffer.snapshot()["events"]
     assert len(events) <= 500 and events[0]["type"] == "draft_delta"
     buffer.redact()
-    assert all(e["text"] == "" for e in buffer.snapshot()["events"] if e["type"] == "thinking_delta")
+    assert all(e["text"] == "" for e in buffer.snapshot()["events"])
 
 
 def test_observation_keeps_rejected_draft_sources_without_changing_answer():
@@ -325,6 +326,44 @@ def test_observation_keeps_rejected_draft_sources_without_changing_answer():
     assert observed[0].mail_ids == frozenset({1})
     [rejected] = [e for e in events if e.get("outcome") == "verify"]
     assert rejected["unsourced_count"] == rejected["removed_count"] == 1
+
+
+def test_observed_separates_body_and_submission_events():
+    from langchain_core.messages import HumanMessage
+
+    from mailmgr.features.qa.graph import ObservedLlm
+
+    from .fakes import FakeLlm
+
+    class Model(FakeLlm):
+        def call(self, stage, messages, *, on_body_delta, on_delta, **kwargs):
+            result = super().call(stage, messages, **kwargs)
+            if result.text:
+                on_body_delta(result.text)
+            for c in result.tool_calls:
+                if c.name == "submit_answer":
+                    on_delta(c.args["answer"])
+            return result
+
+    def native(text, *calls):
+        return LlmResult(text, 1, "fake", "fake", tool_calls=calls, message=AIMessage(content=text))
+
+    answer = tool("submit_answer", answer="답", not_found=[])
+    model = Model(
+        native("읽겠습니다", tool("list_mails")), native("답", answer), native("", answer), native("글 답")
+    )
+    events = []
+    observed = ObservedLlm(model, lambda _: None, events.append, lambda _: None)
+    for _ in range(4):
+        observed.call("qa_main", [HumanMessage("synthetic")])
+    assert [(e["attempt"], e["type"], e["text"]) for e in events if "text" in e] == [
+        (1, "assistant_delta", "읽겠습니다"),
+        (1, "assistant_text", "읽겠습니다"),
+        (2, "assistant_delta", "답"),
+        (2, "draft_delta", "답"),
+        (3, "draft_delta", "답"),
+        (4, "assistant_delta", "글 답"),
+    ]
 
 
 def test_main_text_beside_native_tool_call_is_an_event_before_the_tool():

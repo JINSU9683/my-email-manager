@@ -6,7 +6,7 @@ import { TextShimmer } from './components/prompt-kit/text-shimmer'
 import { formatCompactTokens } from './lib/format-tokens'
 import { CompactingLine, CompactionMarker, type Compaction } from './qa-context'
 import { ToolActivity } from './qa-activity'
-import { activityStatus, activitySummary, indexToolActivity, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
+import { activityStatus, activitySummary, indexToolActivity, mainTexts, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
 
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
@@ -17,8 +17,8 @@ MODELS.qa_reader = MODELS.qa_explore
 MODELS.qa_evidence = MODELS.qa_semantic_search
 
 // 실행 과정을 펼치면 초안 본문을 전부 보인다.
-function Draft({ attempt, text, live }: { attempt: number; text: string; live: boolean }) {
-  return <div className="qa-draft" data-live={live || undefined}><p>근거 확인 전 초안 {attempt}</p>
+function Draft({ attempt, text, live }: { attempt?: number; text: string; live: boolean }) {
+  return <div className="qa-draft" data-live={live || undefined}><p>근거 확인 전 초안{attempt && ' ' + attempt}</p>
     <div className="qa-draft-body">{text}</div>
   </div>
 }
@@ -71,9 +71,8 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
   const started = Date.parse(turn.started_at)
   const elapsed = Math.floor(turn.status === 'running' ? Math.max(0, (now - started) / 1000) : turn.elapsed_s ?? Math.max(0, (Date.parse(turn.finished_at ?? turn.started_at) - started) / 1000))
   const rows: { key: number; content: React.ReactNode }[] = []
-  const attempts = new Set<number>()
+  const { rows: texts, count } = mainTexts(events, turn.status === 'running')
   const thoughts = new Set<number>()
-  const spoken = new Set<number>()
   // 턴 중간 압축의 요약은 대화의 압축 기록에서 순서대로 짝짓는다.
   let compacted = 0
   for (const event of events) {
@@ -87,12 +86,18 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       const seconds = Math.max(0, Math.round((end?.t ?? parts.at(-1)?.t ?? event.t) - event.t))
       if (text) rows.push({ key: event.seq, content: <Thinking text={text} live={live} seconds={seconds} /> })
     }
-    // 메인이 도구 호출과 함께 쓴 글은 Markdown으로 그리지 않는다.
-    if (event.type === 'assistant_text' && !spoken.has(event.call ?? 0)) {
-      const call = event.call ?? 0
-      spoken.add(call)
-      const text = events.filter(e => e.type === 'assistant_text' && (e.call ?? 0) === call).map(e => e.text ?? '').join('')
-      if (text.trim()) rows.push({ key: event.seq, content: <div className="qa-assistant-text">{text}</div> })
+    const item = texts.get(event.seq)
+    if (item) {
+      const { draft, answer: streamed, body, spoken, order } = item
+      const live = turn.status === 'running' && !draft && spoken == null
+      if (order != null) {
+        const text = draft?.text ?? streamed
+        const repeated = turn.status !== 'running' && order === count && answer && plain(text) === plain(answer)
+        if (!repeated) rows.push({ key: event.seq, content: <Draft attempt={count > 1 ? order : undefined} text={text} live={live} /> })
+      } else {
+        const text = spoken ?? (live ? body : '')
+        if (text.trim()) rows.push({ key: event.seq, content: <div className="qa-assistant-text">{text}</div> })
+      }
     }
     if (event.type === 'stage') {
       rows.push({ key: event.seq, content: <p>{STAGES[event.node ?? ''] ?? event.node} · {event.t.toFixed(1)}초</p> })
@@ -128,17 +133,6 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
         const record = compactions[compacted++]
         rows.push({ key: event.seq, content: <CompactionMarker trigger={event.trigger ?? 'auto'} before={event.before ?? 0} after={event.after} summary={record?.summary} /> })
       } else if (event.status === 'failed') rows.push({ key: event.seq, content: <p>대화 압축 실패 · 줄인 문맥으로 이어 감</p> })
-    }
-    if ((event.type === 'draft' || event.type === 'draft_delta') && !attempts.has(event.attempt ?? 1)) {
-      const attempt = event.attempt ?? 1
-      attempts.add(attempt)
-      const full = events.find(e => e.type === 'draft' && e.attempt === attempt)
-      let text = ''
-      for (const delta of events.filter(e => e.type === 'draft_delta' && e.attempt === attempt)) text = delta.reset ? delta.text ?? '' : text + (delta.text ?? '')
-      // 번호는 메인 호출 번호가 아니라 이 턴에서 몇 번째 초안인지다.
-      const body = full?.text ?? text
-      if (turn.status !== 'running' && answer && plain(body) === plain(answer)) continue
-      rows.push({ key: event.seq, content: <Draft attempt={attempts.size} text={body} live={turn.status === 'running' && !full && !!body} /> })
     }
     if (event.type === 'draft' && event.outcome && !['accepted', 'final'].includes(event.outcome)) {
       const missing = ['coverage', 'plan'].includes(event.outcome) && Array.isArray(event.missing) ? event.missing : null

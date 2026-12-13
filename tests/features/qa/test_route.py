@@ -114,7 +114,11 @@ def test_assistant_question_is_answered_without_search_or_checks():
 
 def test_general_question_text_answer_is_accepted_with_notice():
     deps = setup(text("**정렬**은 `sorted()`로 합니다. ![x](img:1)"), routed("general"))
-    result = run("파이썬 리스트 정렬은 어떻게 해?", deps=deps)
+    events = []
+    result = run("파이썬 리스트 정렬은 어떻게 해?", deps=deps, event=events.append)
+    assert [(e["type"], e.get("outcome")) for e in events if e["type"] in {"draft", "assistant_text"}] == [
+        ("draft", "accepted")
+    ]
     assert result.main_calls == 1
     assert result.answer.answer_md == "**정렬**은 `sorted()`로 합니다."
     assert result.answer.notices == ("general_answer",)

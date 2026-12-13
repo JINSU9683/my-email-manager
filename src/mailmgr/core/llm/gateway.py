@@ -421,6 +421,7 @@ class LlmGateway:
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_body_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
     ) -> LlmResult:
         """단계 모델을 부른다.
@@ -438,6 +439,7 @@ class LlmGateway:
             server_wait=server_wait,
             cancelled=cancelled,
             on_delta=on_delta,
+            on_body_delta=on_body_delta,
             on_thinking=on_thinking,
         ).run(partial(insert_run, conn))
 
@@ -454,6 +456,7 @@ class LlmGateway:
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_body_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
         input_ratio: float = TOKENS_PER_CHAR,
         report_overflow: bool = False,
@@ -511,6 +514,7 @@ class LlmGateway:
             server_wait=server_wait,
             cancelled=cancelled,
             on_delta=on_delta,
+            on_body_delta=on_body_delta,
             on_thinking=on_thinking,
             input_ratio=input_ratio,
             report_overflow=report_overflow,
@@ -757,6 +761,7 @@ class LlmCall:
         server_wait: bool = False,
         cancelled: Callable[[], bool] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_body_delta: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
         input_ratio: float = TOKENS_PER_CHAR,
         report_overflow: bool = False,
@@ -779,6 +784,7 @@ class LlmCall:
         self.server_wait_thread = _evaluation_thread.get()
         self.cancelled = cancelled if self.cli or self.server_wait_thread is not None else None
         self.on_delta = on_delta
+        self.on_body_delta = on_body_delta
         self.on_thinking = on_thinking
         self.input_ratio = input_ratio
         self.report_overflow = report_overflow
@@ -1099,9 +1105,11 @@ class LlmCall:
                     continue
                 text = chunk.text
                 if text:
-                    delta = parser.feed(text) if wrapped else text
-                    if delta:
-                        callback(delta)
+                    if wrapped:
+                        if delta := parser.feed(text):
+                            callback(delta)
+                    elif self.on_body_delta is not None:
+                        self.on_body_delta(text)
                 if not wrapped:
                     for part in chunk.tool_call_chunks:
                         state = tools.setdefault(part["index"] or 0, dict(name="", args="", parser=None))

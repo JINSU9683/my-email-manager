@@ -338,12 +338,13 @@ class ObservedLlm:
                 )
                 kwargs["on_thinking"] = stream.feed
 
-                def delta(text: str) -> None:
-                    # 초안 조각 앞의 생각을 먼저 내 순서를 지킨다.
+                def delta(text: str, kind: str = "draft_delta") -> None:
+                    # 재시도의 빈 조각은 본문과 제출 답을 함께 초기화한다.
                     stream.flush()
                     event(
                         dict(
-                            type="draft_delta",
+                            type=kind,
+                            call=call,
                             attempt=attempt,
                             text=text,
                             **({"reset": True} if text == "" else {}),
@@ -351,6 +352,7 @@ class ObservedLlm:
                     )
 
                 kwargs["on_delta"] = delta
+                kwargs["on_body_delta"] = lambda text: delta(text, "assistant_delta")
         tools = kwargs.get("tools") or ()
         details = dict(
             kind="model",
@@ -401,6 +403,7 @@ class ObservedLlm:
             event is not None
             and main
             and result.tool_calls
+            and not any(c.name == "submit_answer" for c in result.tool_calls)
             and result.message is not None
             and (text := result.text.strip())
         ):
