@@ -127,8 +127,14 @@ def observe_calls(observer: Callable[[CallSignal], None]) -> Iterator[None]:
             _call_observers.remove(observer)
 
 
-def _call_outcome(status: str, exc: BaseException | None, http_429_count: int) -> CallOutcome:
-    """retried_429: 429가 있었지만 다시 보내 성공. rate_limited: 429로 다시 보내기를 다 쓰고 실패."""
+def _call_outcome(
+    status: str, exc: BaseException | None, http_429_count: int, *, clipped: bool = False
+) -> CallOutcome:
+    """retried_429: 429가 있었지만 다시 보내 성공. rate_limited: 429로 다시 보내기를 다 쓰고 실패.
+
+    clipped: 남은 실행 예산으로 줄인 timeout. 그 시간 초과는 서버 부하가 아니라
+    문항 시간이 다 된 것이라 other다.
+    """
     if isinstance(exc, RateLimited):
         return "rate_limited"
     if status == "done":
@@ -136,7 +142,7 @@ def _call_outcome(status: str, exc: BaseException | None, http_429_count: int) -
     if exc is None:
         return "rate_limited" if http_429_count else "other"
     if _timeout(exc) or any(_timeout(cause) for cause in (exc.__cause__, exc.__context__) if cause):
-        return "timeout"
+        return "other" if clipped else "timeout"
     code = http_status(exc)
     return "server_error" if code is not None and code >= 500 else "other"
 
@@ -1048,7 +1054,7 @@ class LlmCall:
                 _notify_call(
                     CallSignal(
                         ep.name,
-                        _call_outcome(status, caught, stats.http_429_count),
+                        _call_outcome(status, caught, stats.http_429_count, clipped=clipped),
                         sent_at,
                         max(0.0, time.monotonic() - sent_at),
                         usage.get("output_tokens"),

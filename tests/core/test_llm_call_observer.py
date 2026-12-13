@@ -115,3 +115,13 @@ def test_observer_failure_does_not_break_the_call(conn):
     with gw.observe_calls(broken):
         result = _gateway("답").invoke(conn, "probe", [HumanMessage("질문")])
     assert result.text == "답"
+
+
+def test_timeout_clipped_by_remaining_budget_is_not_a_server_timeout(conn):
+    """문항의 남은 시간으로 줄인 한도가 끝난 것은 서버 부하 신호가 아니다(칸을 줄이지 않는다)."""
+    seen: list[gw.CallSignal] = []
+    with gw.observe_calls(seen.append), contextlib.suppress(Exception):
+        _gateway(httpx.ReadTimeout("x")).invoke(conn, "probe", [HumanMessage("질문")], wait_limit=1.0)
+    assert [s.outcome for s in seen] == ["other"]
+    assert gw._call_outcome("failed", httpx.ReadTimeout("x"), 0, clipped=True) == "other"
+    assert gw._call_outcome("failed", httpx.ReadTimeout("x"), 0) == "timeout"
