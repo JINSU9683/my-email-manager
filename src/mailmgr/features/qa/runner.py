@@ -75,6 +75,8 @@ from mailmgr.features.qa.transcript import (
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
+# 턴 기록을 마칠 때 상세 기록 폴더를 다시 정리하는 간격(초). 그 사이에는 쓴 크기만 더해 상한을 본다.
+TRACE_PRUNE_EVERY = 600.0
 question_cancelled: ContextVar[Callable[[], bool] | None] = ContextVar("question_cancelled", default=None)
 
 
@@ -210,6 +212,11 @@ class QaRunner:
         self.config = config or default_config_store()
         self.activity, self.lock = activity, RLock()
         self.parallel_allowed = parallel_allowed
+        self.trace_max_total = trace.MAX_TOTAL_BYTES
+        self.trace_prune_every = TRACE_PRUNE_EVERY
+        self._trace_lock = RLock()
+        self._trace_total = 0
+        self._trace_pruned_at = monotonic()
         self._requests: dict[int, _Execution] = {}
         self._manual: dict[int, _Execution] = {}
         self._evaluation: _Evaluation | None = None
@@ -242,9 +249,36 @@ class QaRunner:
     def _prune(self, store: Store) -> None:
         conn = store.reader()
         try:
-            trace.prune(self.data_dir, {r[0] for r in conn.execute("SELECT id FROM qa_turn")})
+            live = {r[0] for r in conn.execute("SELECT id FROM qa_turn")}
         finally:
             conn.close()
+        total = trace.prune(self.data_dir, live, max_total=self.trace_max_total)
+        with self._trace_lock:
+            self._trace_total, self._trace_pruned_at = total, monotonic()
+
+    def _note_trace(self, written: int) -> None:
+        """기록을 마친 턴·문항 뒤(실행 스레드)에 상한을 본다. 서버를 며칠 켜 두어도 상한을 지킨다.
+
+        매번 폴더를 훑지 않도록 마지막 정리 뒤 간격이 지났거나, 마지막 정리 크기에 그 뒤 쓴 크기를 더해
+        상한을 넘을 때만 정리한다. 정리 실패는 질문을 멈추지 않는다.
+        """
+        with self._trace_lock:
+            self._trace_total += written
+            due = (
+                self._trace_total > self.trace_max_total
+                or monotonic() - self._trace_pruned_at >= self.trace_prune_every
+            )
+            if not due:
+                return
+            self._trace_pruned_at = monotonic()  # 같은 때 끝난 다른 턴이 겹쳐 정리하지 않게
+        try:
+            store = self._store()
+            try:
+                self._prune(store)
+            finally:
+                store.close()
+        except Exception as error:
+            logger.warning("qa_trace_prune_failed exception=%s", type(error).__name__)
 
     def busy(self) -> bool:
         with self.lock:
@@ -774,6 +808,8 @@ class QaRunner:
             path = trace.turn_path(self.data_dir, execution.turn_id)
         elif isinstance(key := getattr(history, "trace_key", None), str):
             path = trace.eval_path(self.data_dir, key)
+            # 평가 실행은 문항이 수백 개라 설정과 상관없이 실패한 문항만 남긴다(환경 변수가 있으면 그 값).
+            mode = trace.env_mode() or "failed"
         secrets = getattr(deps.llm, "secret_values", None)
         return trace.Recorder(path, mode, secrets=secrets() if callable(secrets) else ())
 
@@ -1008,11 +1044,14 @@ class QaRunner:
             process = {**result.process, "disabled": disabled} if disabled else result.process
             done = replace(result, process=process, tokens=execution.tokens())
             if execution.turn_id is None and execution.recorder is not None:
-                execution.recorder.finish(self._end_entry(execution, "done", result=done), failed=False)
+                end = self._end_entry(execution, "done", result=done)
+                kept = execution.recorder.finish(end, failed=False)
+                self._note_trace(execution.recorder.size if kept is not None else 0)
             return done
         except InterruptedError:
             if execution.turn_id is None and execution.recorder is not None:
-                execution.recorder.finish(self._end_entry(execution, "stopped"), failed=False)
+                kept = execution.recorder.finish(self._end_entry(execution, "stopped"), failed=False)
+                self._note_trace(execution.recorder.size if kept is not None else 0)
             raise
         except Exception as exc:
             code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
@@ -1036,6 +1075,7 @@ class QaRunner:
                     )
                     if path is not None:
                         exc.qa_trace = str(path)  # type: ignore[attr-defined]
+                    self._note_trace(failed_recorder.size if path is not None else 0)
             raise
         finally:
             question_cancelled.reset(cancel_token)
@@ -1417,11 +1457,14 @@ class QaRunner:
                     model_calls=turn.get("llm_calls"),
                     answer_chars=len(turn.get("answer_md") or ""),
                 )
-            recorder.finish(entry, failed=status == "failed")
+            kept = recorder.finish(entry, failed=status == "failed")
             if turn is None or error == "source_gone":
                 trace.remove(self.data_dir, [tid])
+                kept = None
         except Exception:
             logger.warning("qa_trace_not_saved turn_id=%d", tid)
+            return
+        self._note_trace(recorder.size if kept is not None else 0)
 
     def _save_events(
         self,

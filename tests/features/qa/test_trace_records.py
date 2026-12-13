@@ -250,3 +250,50 @@ def test_trace_write_failure_does_not_stop_question(qa_store, monkeypatch):
     assert turn["status"] == "done" and turn["failure"] is None
     assert turn["events"][-1]["type"] == "end"
     assert trace.read_index(qa_store.data_dir, tid) is None
+
+
+def _trace_bytes(data_dir):
+    return sum(p.stat().st_size for p in trace.directory(data_dir).glob("*/turn-*.jsonl"))
+
+
+def test_long_running_server_keeps_trace_folder_under_cap(qa_store, monkeypatch):
+    """서버를 다시 켜지 않고 턴을 이어 기록해도 폴더가 상한을 넘지 않는다(10분 정리 간격과 별개로)."""
+    monkeypatch.delenv("MAILMGR_QA_TRACE", raising=False)
+    turns = 6
+    runner = make_runner(qa_store, setup(*[tool("submit_answer", answer="", not_found=[])] * turns))
+    runner.trace_prune_every = 3600.0
+    _, first = runner.start(None, "질문 0")
+    wait_done(runner, first)
+    one = _trace_bytes(qa_store.data_dir)
+    assert one > 0
+    runner.trace_max_total = int(one * 2.5)
+    last = first
+    for n in range(1, turns):
+        _, last = runner.start(None, f"질문 {n}")
+        wait_done(runner, last)
+        assert _trace_bytes(qa_store.data_dir) <= runner.trace_max_total
+    runner.close()
+    assert trace.read_index(qa_store.data_dir, last) is not None
+    assert trace.read_index(qa_store.data_dir, first) is None
+
+
+def test_eval_without_env_keeps_only_failed_trace(qa_store, monkeypatch):
+    """설정이 기본 켜짐이어도 평가 경로는 환경 변수가 없으면 실패한 문항 기록만 남긴다."""
+    from mailmgr.features.qa.runner import trace_path_of
+    from mailmgr.features.qa.transcript import EvaluationHistory
+
+    monkeypatch.delenv("MAILMGR_QA_TRACE", raising=False)
+    runner = make_runner(qa_store, setup(tool("submit_answer", answer="", not_found=[])))
+    ok = EvaluationHistory()
+    ok.trace_key = "Q-01-t1"
+    runner.run_once("첫 질문", ok)
+    runner.close()
+    runner = make_runner(qa_store, setup(KeyError("x")))
+    failed = EvaluationHistory()
+    failed.trace_key = "Q-02-t1"
+    with pytest.raises(KeyError) as caught:
+        runner.run_once("둘째 질문", failed)
+    runner.close()
+    files = list(trace.directory(qa_store.data_dir).glob("eval/*/*.jsonl"))
+    assert len(files) == 1 and files[0].stem.startswith("Q-02-t1")
+    assert trace_path_of(caught.value) == str(files[0])

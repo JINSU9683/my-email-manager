@@ -115,8 +115,11 @@ def remove(data_dir: Path, turn_ids: Iterable[int]) -> None:
             path.unlink(missing_ok=True)
 
 
-def prune(data_dir: Path, live_turn_ids: Iterable[int], *, max_total: int = MAX_TOTAL_BYTES) -> None:
-    """7일 지난 파일, 턴이 없는 파일을 지우고, 전체가 상한을 넘으면 오래된 날짜부터 지운다."""
+def prune(data_dir: Path, live_turn_ids: Iterable[int], *, max_total: int = MAX_TOTAL_BYTES) -> int:
+    """7일 지난 파일, 턴이 없는 파일을 지우고, 전체가 상한을 넘으면 오래된 날짜부터 지운다.
+
+    남은 파일 크기의 합을 돌려준다.
+    """
     live = set(live_turn_ids)
     cutoff = datetime.now(UTC).date() - timedelta(days=RETENTION_DAYS)
     root = directory(data_dir)
@@ -138,6 +141,7 @@ def prune(data_dir: Path, live_turn_ids: Iterable[int], *, max_total: int = MAX_
             break
         path.unlink(missing_ok=True)
         total -= size
+    return total
 
 
 def _shorten(text: str, path: str, truncated: dict[str, int]) -> str:
