@@ -154,6 +154,8 @@ CREATE TABLE qa_observed_mail (
 );
 """,
     ),
+    # 실패 원인(2026-12-13): 코드·단계·span·짧은 원인. 메일 글과 예외 메시지는 넣지 않는다.
+    Migration("qa", 7, "ALTER TABLE qa_turn ADD COLUMN failure TEXT;"),
 ]
 
 QA_EVAL_MIGRATIONS = [

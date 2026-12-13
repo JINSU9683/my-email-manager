@@ -17,6 +17,7 @@ from mailmgr.core.store import Store, now_utc, savepoint
 from mailmgr.features.qa.compact import Compaction, Measurement
 from mailmgr.features.qa.domain.answer import Answer
 from mailmgr.features.qa.events import EventBuffer, upgrade_explore_trace
+from mailmgr.features.qa.failure import FAILURE_CODES
 from mailmgr.features.qa.ports import MainContext, TokenUsage
 from mailmgr.features.qa.transcript import Transcript
 
@@ -292,19 +293,39 @@ def finish_turn(
     return True
 
 
+def _failure_json(failure: Mapping[str, Any] | None) -> str | None:
+    if failure is None:
+        return None
+    if failure.get("code") not in FAILURE_CODES:
+        raise ValueError("invalid_failure_code")
+    return json.dumps(dict(failure), ensure_ascii=False)
+
+
+def save_failure(conn: sqlite3.Connection, turn_id: int, failure: Mapping[str, Any]) -> None:
+    conn.execute("UPDATE qa_turn SET failure=? WHERE id=?", (_failure_json(failure), turn_id))
+
+
 def fail_turn(
-    conn: sqlite3.Connection, turn_id: int, error: str, *, tokens: TokenUsage | None = None
+    conn: sqlite3.Connection,
+    turn_id: int,
+    error: str,
+    *,
+    tokens: TokenUsage | None = None,
+    failure: Mapping[str, Any] | None = None,
 ) -> bool:
     """실패 코드는 허용 목록만 받는다. 이미 끝난 턴의 상태를 덮어쓰지 않는다.
 
     tokens를 주면 그때까지의 토큰 누적을 함께 저장하고, 없으면 저장된 값을 그대로 둔다.
+    failure는 실패 원인 객체(`failure.py`)이며 코드도 허용 목록만 받는다.
     """
     if error not in ERROR_CODES:
         raise ValueError("invalid_error_code")
+    encoded = _failure_json(failure)
     with savepoint(conn, "qa_fail"):
         cur = conn.execute(
-            "UPDATE qa_turn SET status='failed',error=?,finished_at=? WHERE id=? AND status='running'",
-            (error, now_utc(), turn_id),
+            "UPDATE qa_turn SET status='failed',error=?,finished_at=?,failure=?"
+            " WHERE id=? AND status='running'",
+            (error, now_utc(), encoded, turn_id),
         )
         if cur.rowcount and tokens is not None:
             save_tokens(conn, turn_id, tokens)
@@ -441,16 +462,35 @@ def retry_turn(conn: sqlite3.Connection, turn_id: int) -> bool:
     return True
 
 
-def fail_interrupted(conn: sqlite3.Connection) -> int:
-    """서버 시작 시 남아 있는 running 턴을 interrupted로 바꾸고 개수를 반환한다."""
+def fail_interrupted(conn: sqlite3.Connection, last_ok: Mapping[int, str | None] | None = None) -> int:
+    """서버 시작 시 남아 있는 running 턴을 interrupted로 바꾸고 개수를 반환한다.
+
+    last_ok는 턴별로 상세 기록에서 찾은 마지막으로 끝난 호출이다(실패 원인에 남긴다).
+    """
     with savepoint(conn, "qa_interrupted"):
         rows = conn.execute("SELECT id FROM qa_turn WHERE status='running'").fetchall()
         for row in rows:
             turn = get_turn(conn, row[0])
             process = turn["process"] if turn else {}
-            save_process(conn, row[0], EventBuffer.interrupted(process))
-            fail_turn(conn, row[0], "interrupted")
+            failure = dict(
+                code="turn.interrupted",
+                error="interrupted",
+                stage=None,
+                span=None,
+                last_ok_span=(last_ok or {}).get(row[0]),
+                cause="서버 다시 시작",
+                exception="-",
+                causes="-",
+                http_status=None,
+                at="-",
+            )
+            save_process(conn, row[0], EventBuffer.interrupted(process, failure))
+            fail_turn(conn, row[0], "interrupted", failure=failure)
     return len(rows)
+
+
+def running_turn_ids(conn: sqlite3.Connection) -> list[int]:
+    return [row[0] for row in conn.execute("SELECT id FROM qa_turn WHERE status='running'")]
 
 
 def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
@@ -461,6 +501,7 @@ def get_turn(conn: sqlite3.Connection, turn_id: int) -> dict[str, Any] | None:
     result = dict(row)
     for key in ("not_found", "notices", "process", "answer_units"):
         result[key] = json.loads(result[key])
+    result["failure"] = json.loads(result["failure"]) if result.get("failure") else None
     upgrade_explore_trace(result["process"])
     result["tokens"] = TokenUsage(
         result.pop("input_tokens"), result.pop("cached_input_tokens"), result.pop("output_tokens")

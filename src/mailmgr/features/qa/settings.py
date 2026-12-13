@@ -88,7 +88,21 @@ def use_remote_routes(routes: QaRoutes | None) -> Iterator[None]:
 
 def load_limits(config: ConfigStore) -> Limits:
     value = QaDocument.model_validate(config.get("qa", {}))
-    return Limits(**value.model_dump(exclude={"agents"}))
+    return Limits(**value.model_dump(exclude={"agents", "trace"}))
+
+
+def load_trace_enabled(config: ConfigStore) -> bool:
+    return QaDocument.model_validate(config.get("qa", {})).trace.enabled
+
+
+def save_trace_enabled(config: ConfigStore, enabled: bool) -> None:
+    def update(doc: dict[str, Any]) -> None:
+        qa = dict(doc.get("qa", {}))
+        qa["trace"] = {"enabled": enabled}
+        QaDocument.model_validate(qa)
+        doc["qa"] = qa
+
+    config.update_yaml("settings.yaml", update)
 
 
 def save_limits(
@@ -104,10 +118,11 @@ def save_limits(
     value = QaDocument.model_validate(asdict(limits))
 
     def update(doc: dict[str, Any]) -> None:
-        data = value.model_dump(exclude={"agents"})
-        # 도구·스킬 설정은 실행 한도와 따로 저장한다(save_agent_tools).
-        if "agents" in doc.get("qa", {}):
-            data["agents"] = doc["qa"]["agents"]
+        data = value.model_dump(exclude={"agents", "trace"})
+        # 도구·스킬 설정과 상세 기록 설정은 실행 한도와 따로 저장한다(save_agent_tools·save_trace_enabled).
+        for key in ("agents", "trace"):
+            if key in doc.get("qa", {}):
+                data[key] = doc["qa"][key]
         if any(
             (
                 preserve_mode,

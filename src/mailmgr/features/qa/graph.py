@@ -1,7 +1,6 @@
 """메인의 제출·한도·검증 경로를 코드로 강제하는 StateGraph."""
 
 import hashlib
-import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -11,9 +10,11 @@ from concurrent.futures import wait as wait_futures
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import partial
 from threading import Lock, Thread
 from time import monotonic
+from traceback import format_exception
 from typing import Any, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -63,7 +64,9 @@ from mailmgr.features.qa.domain.context import Turn, history_text
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.route import CONTINUE, INTERACTIVE, MAIL, RouteKind
+from mailmgr.features.qa.events import span_scope, trace_span
 from mailmgr.features.qa.explore import DATA_BANNER, row_header
+from mailmgr.features.qa.failure import model_code
 from mailmgr.features.qa.ports import (
     DEFAULT_RATIO,
     AttemptUsage,
@@ -194,9 +197,23 @@ tool_call_id: ContextVar[str | None] = ContextVar("qa_tool_call_id", default=Non
 def _tool_scope(call_id: str) -> Iterator[None]:
     token = tool_call_id.set(call_id)
     try:
-        yield
+        with span_scope(f"t:{call_id}"):
+            yield
     finally:
         tool_call_id.reset(token)
+
+
+def current_parent() -> str:
+    """상세 기록의 parent: 지금 단계·도구·제출 뒤 처리 span, 동시 실행 묶음이면 그 도구, 없으면 턴."""
+    if (span := trace_span.get()) is not None:
+        return span
+    if (call_id := batch_call_id.get()) is not None:
+        return f"t:{call_id}"
+    return "turn"
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 class _ThinkingStream:
@@ -240,6 +257,9 @@ class ObservedLlm:
         self.observe_context = observe_context
         self.auto_compact_pct = auto_compact_pct
         self.stage_calls: dict[str, int] = {}
+        # 상세 기록: 도구 호출 id → 그 호출을 낸 모델 호출 span.
+        self.tool_parents: dict[str, str] = {}
+        self.last_main_span = "turn"
         self._tool_usage: dict[str, TokenUsage] = {}
         self._calls_lock = Lock()
         self._worker_llm: ContextVar[QaLlm | None] = ContextVar("qa_worker_llm", default=None)
@@ -249,7 +269,7 @@ class ObservedLlm:
         with scope() as deps:
             token = self._worker_llm.set(deps.llm)
             try:
-                yield replace(deps, llm=self)
+                yield replace(deps, llm=self, trace=self.trace)
             finally:
                 self._worker_llm.reset(token)
 
@@ -328,6 +348,13 @@ class ObservedLlm:
             attempt = self.main_calls
         event = self.event
         thoughts: _ThinkingStream | None = None
+        span, parent = f"m{call}", current_parent()
+        started_at = _utc_now()
+        started = monotonic()
+        thinking: list[str] = []
+        self.trace(
+            dict(kind="model", phase="start", span=span, parent=parent, stage=stage, started_at=started_at)
+        )
         if event is not None:
             if compacting:
                 self.progress("compact")
@@ -336,7 +363,12 @@ class ObservedLlm:
                 stream = thoughts = _ThinkingStream(
                     lambda text: event(dict(type="thinking_delta", call=call, attempt=attempt, text=text))
                 )
-                kwargs["on_thinking"] = stream.feed
+
+                def think(text: str) -> None:
+                    thinking.append(text)
+                    stream.feed(text)
+
+                kwargs["on_thinking"] = think
 
                 def delta(text: str, kind: str = "draft_delta") -> None:
                     # 재시도의 빈 조각은 본문과 제출 답을 함께 초기화한다.
@@ -354,12 +386,30 @@ class ObservedLlm:
                 kwargs["on_delta"] = delta
                 kwargs["on_body_delta"] = lambda text: delta(text, "assistant_delta")
         tools = kwargs.get("tools") or ()
-        details = dict(
+        details: dict[str, Any] = dict(
             kind="model",
+            phase="end",
+            span=span,
+            parent=parent,
             stage=stage,
-            messages=[_without_images(m.model_dump()) for m in messages],
-            tools=[t.native() for t in tools],
+            started_at=started_at,
+            input=dict(
+                messages=[_without_images(m.model_dump()) for m in messages],
+                tools=[t.native() for t in tools],
+                max_tokens=kwargs.get("max_tokens"),
+            ),
         )
+
+        def finished() -> dict[str, Any]:
+            first = next((a.detail for a in attempts if a.detail), {})
+            return dict(
+                ended_at=_utc_now(),
+                seconds=round(monotonic() - started, 3),
+                endpoint=first.get("endpoint"),
+                model=first.get("model"),
+                attempts=[a.detail for a in attempts if a.detail],
+            )
+
         attempts: list[AttemptUsage] = []
         main_request = None
         status = "failed"
@@ -378,17 +428,46 @@ class ObservedLlm:
                 result = (self._worker_llm.get() or self.llm).call(stage, messages, **kwargs)
             finally:
                 usage_sink.reset(token)
-        except Exception:
-            self.trace(dict(**details, status="failed"))
-            raise
-        else:
-            status = result.status
+        except Exception as error:
+            stopped = isinstance(error, InterruptedError)
+            code, cause, http = model_code(error)
             self.trace(
                 dict(
                     **details,
+                    **finished(),
+                    status="stopped" if stopped else "failed",
+                    output=dict(thinking="".join(thinking)) if thinking else None,
+                    error=dict(
+                        code=None if stopped else code,
+                        cause=cause,
+                        http_status=http,
+                        exception=type(error).__name__,
+                        message=str(error)[:2000],
+                    ),
+                    _exception=error,
+                )
+            )
+            raise
+        else:
+            status = result.status
+            calls = [dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls]
+            with self._calls_lock:
+                for item in result.tool_calls:
+                    self.tool_parents[item.id] = span
+                if main:
+                    self.last_main_span = span
+            self.trace(
+                dict(
+                    **details,
+                    **finished(),
                     status=status,
-                    response=result.text,
-                    tool_calls=[dict(id=c.id, name=c.name, args=c.args) for c in result.tool_calls],
+                    output=dict(
+                        text=result.text,
+                        thinking="".join(thinking) or None,
+                        tool_calls=calls,
+                        rejected=list(result.rejected) or None,
+                    ),
+                    raw=_without_images(result.message.model_dump()) if result.message is not None else None,
                 )
             )
         finally:
@@ -573,7 +652,7 @@ def build_graph(
     )
     emit = event or (lambda _: None)
     scope = partial(observed.worker_scope, deps.subagent_scope) if deps.subagent_scope is not None else None
-    deps = replace(deps, llm=observed, subagent_scope=scope)
+    deps = replace(deps, llm=observed, subagent_scope=scope, trace=model_trace if parallel else trace)
     if parallel:
         executor = Executor(deps, ledger, budget, check_cancel, evidence_mode=evidence_mode, parallel=True)
     elif evidence_mode == "direct":
@@ -622,7 +701,15 @@ def build_graph(
             except (InterruptedError, TimeoutError):
                 raise
             except Exception as error:
-                trace(dict(kind="attribute_read", part="mail_body", error=type(error).__name__))
+                trace(
+                    dict(
+                        kind="error",
+                        span=trace_span.get() or "turn",
+                        part="mail_body",
+                        exception=type(error).__name__,
+                        recovered=True,
+                    )
+                )
                 continue
             if mail is None:
                 continue
@@ -642,7 +729,15 @@ def build_graph(
                 except (InterruptedError, TimeoutError):
                     raise
                 except Exception as error:
-                    trace(dict(kind="attribute_read", part="attachment_text", error=type(error).__name__))
+                    trace(
+                        dict(
+                            kind="error",
+                            span=trace_span.get() or "turn",
+                            part="attachment_text",
+                            exception=type(error).__name__,
+                            recovered=True,
+                        )
+                    )
                     continue
                 if text:
                     text = text[:room]
@@ -730,17 +825,105 @@ def build_graph(
             route = future.result()
         return route.record() if route is not None else dict(status="pending" if future else "skipped")
 
+    tool_started: dict[str, tuple[str, float]] = {}
+    check_count = 0
+    check_lock = Lock()
+
     def tool_start(call: ToolCall, forced: bool = False) -> None:
         emit(dict(type="tool_start", id=call.id, name=call.name, args=call.args, forced=forced))
+        tool_started[call.id] = (_utc_now(), monotonic())
+        trace(
+            dict(
+                kind="tool",
+                phase="start",
+                span=f"t:{call.id}",
+                parent=observed.tool_parents.get(call.id, "turn"),
+                name=call.name,
+                args=call.args,
+                forced=forced,
+                started_at=tool_started[call.id][0],
+            )
+        )
 
-    def tool_end(call: ToolCall, start: float, offset: int, status: str = "done") -> None:
+    def tool_end(
+        call: ToolCall, start: float, offset: int, status: str = "done", result: str | None = None
+    ) -> None:
         steps = executor.steps[offset:]
         step = steps[-1] if steps else {}
-        emit_tool_end(call, start, budget.elapsed, step, status)
+        emit_tool_end(call, start, budget.elapsed, step, status, result)
+
+    def tool_record(
+        call: ToolCall,
+        step: Mapping[str, object],
+        status: str,
+        result: str | None,
+        numbers: Sequence[int] = (),
+    ) -> None:
+        started_at, started = tool_started.pop(call.id, (_utc_now(), monotonic()))
+        repeated = bool(step.get("repeated"))
+        trace(
+            dict(
+                kind="tool",
+                phase="end",
+                span=f"t:{call.id}",
+                parent=observed.tool_parents.get(call.id, "turn"),
+                name=call.name,
+                args=call.args,
+                forced=call.id == "forced-search",
+                repeated=repeated,
+                started_at=started_at,
+                ended_at=_utc_now(),
+                seconds=round(monotonic() - started, 3),
+                status="repeated" if repeated and status == "done" else status,
+                result=result,
+                evidence=sorted({int(n) for n in re.findall(r"\[(\d+)\]", result or "")} | set(numbers)),
+            )
+        )
+
+    @contextmanager
+    def check_scope(name: str) -> Iterator[dict[str, Any]]:
+        """제출 뒤 처리 하나(x:n)의 시작·끝 줄. 안에서 부른 모델 호출의 parent가 된다."""
+        nonlocal check_count
+        with check_lock:
+            check_count += 1
+            span = f"x:{check_count}"
+        started_at, started = _utc_now(), monotonic()
+        base = dict(kind="check", span=span, parent="turn", name=name, started_at=started_at)
+        trace(dict(**base, phase="start"))
+        info: dict[str, Any] = {}
+        status = "failed"
+        try:
+            with span_scope(span):
+                yield info
+            status = info.pop("status", "done")
+        except InterruptedError:
+            status = "stopped"
+            raise
+        finally:
+            trace(
+                dict(
+                    **base,
+                    phase="end",
+                    ended_at=_utc_now(),
+                    seconds=round(monotonic() - started, 3),
+                    status=status,
+                    **info,
+                )
+            )
+
+    def check_note(name: str, **info: Any) -> None:
+        with check_scope(name) as values:
+            values.update(info)
 
     def emit_tool_end(
-        call: ToolCall, start: float, end: float, step: Mapping[str, object], status: str
+        call: ToolCall,
+        start: float,
+        end: float,
+        step: Mapping[str, object],
+        status: str,
+        result: str | None = None,
     ) -> None:
+        tool_record(call, step, status, result)
         summary = {
             k: v
             for k, v in step.items()
@@ -765,11 +948,11 @@ def build_graph(
 
     def force_search() -> tuple[str, list[int]] | None:
         call = ToolCall("forced-search", "semantic_search", {"query": question[:2000]})
-        event = dict(kind="tool", name=call.name, args=call.args, forced=True)
         start, offset = budget.elapsed, len(executor.steps)
         tool_start(call, True)
         status = "failed"
         marker = ledger.mark()
+        text: str | None = None
         try:
             with _tool_scope(call.id):
                 text = executor.execute(call, forced=True)
@@ -777,27 +960,39 @@ def build_graph(
             status = "done"
         except InterruptedError:
             raise
-        except Exception:
+        except Exception as error:
             guard()
-            trace(dict(**event, status="failed"))
+            trace(
+                dict(
+                    kind="error",
+                    span=f"t:{call.id}",
+                    exception=type(error).__name__,
+                    message=str(error)[:2000],
+                    recovered=True,
+                )
+            )
             return None
         finally:
-            tool_end(call, start, offset, status)
-        trace(dict(**event, result=text))
-        return text, ledger.mails_since(marker, (int(n) for n in re.findall(r"\[(\d+)\]", text)))
+            tool_end(call, start, offset, status, text)
+        found = text or ""
+        return found, ledger.mails_since(marker, (int(n) for n in re.findall(r"\[(\d+)\]", found)))
 
     def check_coverage(answer: str, not_found: tuple[str, ...], *, after_verify: bool = False) -> list[str]:
         started = budget.elapsed
-        missing = uncovered_parts(
-            question,
-            answer,
-            not_found,
-            llm=observed,
-            budget=budget,
-            check_cancel=guard,
-            plan=[text for text, _ in executor.plan],
-        )
-        sent_back = bool(missing) and (not after_verify or can_send_back(False))
+        with check_scope("coverage") as info:
+            missing = uncovered_parts(
+                question,
+                answer,
+                not_found,
+                llm=observed,
+                budget=budget,
+                check_cancel=guard,
+                plan=[text for text, _ in executor.plan],
+            )
+            sent_back = bool(missing) and (not after_verify or can_send_back(False))
+            info.update(
+                outcome="skipped" if missing is None else "checked", missing=missing, sent_back=sent_back
+            )
         executor.steps.append(
             dict(
                 tool="check_coverage",
@@ -805,9 +1000,6 @@ def build_graph(
                 sent_back=sent_back,
                 seconds=round(budget.elapsed - started, 3),
             )
-        )
-        trace(
-            dict(kind="tool", name="check_coverage", args={}, result=json.dumps(missing, ensure_ascii=False))
         )
         return missing if sent_back and missing else []
 
@@ -947,17 +1139,19 @@ def build_graph(
                     fits=not config.limit or needed <= config.limit - CONTEXT_MARGIN_TOKENS,
                 )
                 started, used = monotonic(), observed.usage()
-                compacted = compact_messages(
-                    source,
-                    llm=observed,
-                    budget=budget,
-                    check_cancel=guard,
-                    today=deps.now().date().isoformat(),
-                    skills=deps.skills,
-                    names=read_skills,
-                    ratio=ratio,
-                    native=native,
-                )
+                with check_scope("compact") as info:
+                    info.update(trigger=trigger, before=before)
+                    compacted = compact_messages(
+                        source,
+                        llm=observed,
+                        budget=budget,
+                        check_cancel=guard,
+                        today=deps.now().date().isoformat(),
+                        skills=deps.skills,
+                        names=read_skills,
+                        ratio=ratio,
+                        native=native,
+                    )
                 summary, replacement = compacted.summary, compacted.messages
             except InterruptedError:
                 emit(dict(type="compact_end", trigger=trigger, before=before, after=None, status="stopped"))
@@ -1106,6 +1300,9 @@ def build_graph(
         pending = tuple(
             replace(call, id=f"{prefix}main-{budget.calls}-{i}") for i, call in enumerate(pending[:3])
         )
+        # 상세 기록: 이름을 바꾼 도구 호출의 parent는 방금 끝난 메인 호출이다.
+        for call in pending:
+            observed.tool_parents[call.id] = observed.last_main_span
         if pending:
             ai = history_message(result.message if result.tool_calls else None, pending)
             if not result.tool_calls and result.text:
@@ -1127,7 +1324,9 @@ def build_graph(
             if mode is not None or cited or (not final and retry_from is None and accept_kind().unsourced_ok):
                 written_answer = ToolCall("", "submit_answer", {"answer": result.text, "not_found": []})
 
-        def feedback(text: str, mails: Sequence[int] = ()) -> None:
+        def feedback(text: str, mails: Sequence[int] = (), *, check: str | None = None) -> None:
+            if check is not None:
+                check_note(check, outcome="sent_back", sent_back=True, message=text)
             for call in pending:
                 append(
                     raw, ToolMessage("호출을 받아들이지 않았습니다.", tool_call_id=call.id, name=call.name)
@@ -1143,8 +1342,7 @@ def build_graph(
                     start, offset = budget.elapsed, len(executor.steps)
                     tool_start(call)
                     text = executor.execute(call)
-                    tool_end(call, start, offset)
-                    trace(dict(kind="tool", name=call.name, args=call.args, result=text))
+                    tool_end(call, start, offset, result=text)
                     append(raw, ToolMessage(text, tool_call_id=call.id, name=call.name))
             pending = tuple(c for c in pending if c.name == "submit_answer")
         submitted = len(pending) == 1 and pending[0].name == "submit_answer"
@@ -1176,7 +1374,7 @@ def build_graph(
             args = submission.args
             executor.steps.append(dict(tool="accept_unsourced", kind=unsourced.name, seconds=0))
             draft_event(args["answer"], "accepted")
-            trace(dict(kind="tool", name="submit_answer", args=args, result="accepted_unsourced"))
+            check_note("submit", outcome="accepted_unsourced", args=args)
             return {
                 "draft": accepted,
                 "draft_text": args["answer"],
@@ -1196,7 +1394,14 @@ def build_graph(
             if accepted.unsourced or accepted.dropped_lines:
                 started = budget.elapsed
                 known = ledger.numbers
-                attribution = attribute(accepted, ledger, mail_sources)
+                with check_scope("attribution") as info:
+                    attribution = attribute(accepted, ledger, mail_sources)
+                    info.update(
+                        sentences=len(accepted.unsourced),
+                        ledger=attribution.ledger,
+                        mail=attribution.mail,
+                        unmatched=attribution.unmatched,
+                    )
                 guard()
                 inserted: list[int] = []
                 annotated = annotate(
@@ -1242,7 +1447,7 @@ def build_graph(
                     evidence, mails = forced
                     draft_event(args["answer"], "forced_search")
                     previous = previous_submission(args["answer"], not_found)
-                    feedback(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}", mails)
+                    feedback(f"{FORCED_SEARCH_NOTICE}\n{evidence}\n{previous}", mails, check="forced_search")
                     if evidence_mode == "direct":
                         index = len(raw) - 1
                         search_responses.append([index])
@@ -1266,7 +1471,7 @@ def build_graph(
                 )
                 if unfinished:
                     draft_event(args["answer"], "plan", missing=[text for _, text in unfinished])
-                    feedback(plan_correction(unfinished, args["answer"], not_found))
+                    feedback(plan_correction(unfinished, args["answer"], not_found), check="plan")
                     return {
                         "messages": raw,
                         "pending": (),
@@ -1278,7 +1483,7 @@ def build_graph(
                 missing = check_coverage(args["answer"], not_found)
                 if missing:
                     draft_event(args["answer"], "coverage", missing=list(missing))
-                    feedback(coverage_correction(missing, args["answer"], not_found))
+                    feedback(coverage_correction(missing, args["answer"], not_found), check="coverage")
                     return {
                         "messages": raw,
                         "pending": (),
@@ -1287,7 +1492,7 @@ def build_graph(
                         "forced_search_attempted": forced_search_attempted,
                     }
             draft_event(args["answer"], "final" if final else "accepted")
-            trace(dict(kind="tool", name="submit_answer", args=args, result="accepted"))
+            check_note("submit", outcome="accepted", args=args)
             return {
                 "draft": accepted,
                 "draft_text": args["answer"],
@@ -1305,7 +1510,7 @@ def build_graph(
         if final:
             draft_event(result.text, "final")
             if pending:
-                feedback("답변을 제출하지 못했습니다.")
+                feedback("답변을 제출하지 못했습니다.", check="final")
             return {
                 "final": True,
                 "pending": (),
@@ -1315,15 +1520,18 @@ def build_graph(
                 "attribute_step": None,
             }
         if rejected:
-            trace(dict(kind="rejected_calls", reasons=list(rejected)))
-            feedback(f"도구 호출을 받아들이지 않았습니다: {'; '.join(rejected)}. 이유를 고쳐 다시 부르세요.")
+            feedback(
+                f"도구 호출을 받아들이지 않았습니다: {'; '.join(rejected)}. 이유를 고쳐 다시 부르세요.",
+                check="rejected_calls",
+            )
             return {"messages": raw, "pending": (), **({"verified": retry_from} if retry_from else {})}
         if not pending or any(c.name == "submit_answer" for c in pending):
             draft_event(pending[0].args.get("answer", "") if submitted else result.text, "invalid")
             feedback(
-                "도구는 글로 쓰지 말고 도구 호출로 부르세요. "
+                check="invalid",
+                text="도구는 글로 쓰지 말고 도구 호출로 부르세요. "
                 "근거가 더 필요하면 semantic_search 같은 도구를 호출하고, "
-                "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요."
+                "답은 submit_answer 도구의 단독 호출로 내세요. 도구 인자를 확인하세요.",
             )
             return {"messages": raw, "pending": (), **({"verified": retry_from} if retry_from else {})}
         return {"messages": raw, "pending": pending}
@@ -1347,7 +1555,6 @@ def build_graph(
             search_summary: str | None,
             mails: Sequence[int] = (),
         ) -> None:
-            trace(dict(kind="tool", name=call.name, args=call.args, result=text))
             if evidence_mode == "direct" and call.name == "semantic_search":
                 index = len(messages)
                 search_summaries[index] = f"{DATA_BANNER}\n{search_summary}" if search_summary else None
@@ -1384,7 +1591,7 @@ def build_graph(
             for call, outcome, step in zip(pending, outcomes, executor.steps[offset:], strict=True):
                 for entry in batch_traces.pop(call.id, ()):
                     trace(entry)
-                emit_tool_end(call, outcome.started, outcome.ended, step, outcome.status)
+                emit_tool_end(call, outcome.started, outcome.ended, step, outcome.status, outcome.text)
                 append_result(call, outcome.text, outcome.search_summary, outcome.mail_ids)
             if group:
                 search_responses.append(group)
@@ -1397,6 +1604,7 @@ def build_graph(
             search_summary = None
             tool_start(call)
             status = "failed"
+            text = ""
             try:
                 failed = False
                 if budget.time_left() <= 0:
@@ -1411,10 +1619,20 @@ def build_graph(
                     except Exception as error:
                         # 동시 실행처럼 그 호출만 실패로 돌려주고 질문은 이어 간다(규칙 14).
                         guard()
+                        trace(
+                            dict(
+                                kind="error",
+                                span=f"t:{call.id}",
+                                exception=type(error).__name__,
+                                message=str(error)[:2000],
+                                traceback="".join(format_exception(error)),
+                                recovered=True,
+                            )
+                        )
                         text, failed = executor.failure_text(error), True
                 status = "failed" if failed else "done"
             finally:
-                tool_end(call, start, offset, status)
+                tool_end(call, start, offset, status, text)
             append_result(call, text, search_summary, ledger.mails_since(marker))
         if group:
             search_responses.append(group)
@@ -1439,7 +1657,18 @@ def build_graph(
             for i, unit in enumerate(first.draft.units):
                 key = verification_key(unit)
                 prior[key] = prior.get(key, True) and i in kept_before
-        kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard, prior=prior)
+        with check_scope("verify") as info:
+            kept = verify(draft, deps=deps, ledger=ledger, budget=budget, check_cancel=guard, prior=prior)
+            info.update(
+                units=len(draft.units),
+                kept=len(kept),
+                removed=[
+                    dict(text=u.text, reason="unsupported")
+                    for i, u in enumerate(draft.units)
+                    if i not in set(kept)
+                ]
+                + [dict(text=t, reason="unsourced") for t in draft.unsourced],
+            )
         guard()
         attributed = dict(state["attributed"])
         current = _Verified(draft, kept, state["not_found"], ledger.numbers, attributed=attributed)
@@ -1482,6 +1711,7 @@ def build_graph(
             correction = _evidence_correction(
                 unsupported, missing, answer, current.not_found, draft.unsourced, sorted(ledger.numbers)
             )
+            check_note("unsourced", outcome="sent_back", sent_back=True, message=correction)
             messages = list(state["messages"])
             if submit_id := state["submit_id"]:
                 append(

@@ -134,6 +134,11 @@ class AgentToolsDocument(ConfigModel):
     disabled_skills: list[str] = Field(default_factory=list)
 
 
+class QaTraceDocument(ConfigModel):
+    # 질문 상세 기록(2026-12-13 사용자 결정: 기본 켬). 환경 변수 MAILMGR_QA_TRACE가 앞선다.
+    enabled: bool = True
+
+
 class QaDocument(ConfigModel):
     max_calls: int = Field(default=20, ge=2, le=20)  # 2026-11-29 사용자 결정 8 → 20
     time_limit_s: int = Field(default=300, ge=20, le=600)
@@ -143,6 +148,7 @@ class QaDocument(ConfigModel):
     auto_compact_pct: int = Field(default=100, ge=1, le=100)
     max_concurrent: int = Field(default=3, ge=1, le=8)
     agents: dict[str, AgentToolsDocument] = Field(default_factory=dict)
+    trace: QaTraceDocument = Field(default_factory=QaTraceDocument)
 
 
 class Capture(ConfigModel):

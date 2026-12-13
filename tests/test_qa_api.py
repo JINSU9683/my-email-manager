@@ -574,21 +574,65 @@ def test_trace_status_reflects_env(api, monkeypatch, enabled):
         settings = client.get("/api/qa/settings").json()
         assert settings["trace"] == {
             "enabled": enabled,
+            "mode": "on" if enabled else "off",
+            "source": "env",
             "directory": str(trace.directory(api.settings.data_dir)),
+            "retention_days": 7,
+            "max_total_mb": 500,
         }
+        # 환경 변수가 우선하면 저장은 하되 실제 상태와 출처를 그대로 돌려준다.
+        put = client.put("/api/qa/settings/trace", json={"enabled": not enabled})
+        assert put.status_code == 200 and put.json()["source"] == "env" and put.json()["enabled"] is enabled
         ids = ask(client)
         assert client.get("/api/qa/settings").json()["running_turn_id"] == ids["turn_id"]
 
 
-def test_turn_trace_and_delete_conversation_removes_trace_files(api, monkeypatch):
-    monkeypatch.setenv("MAILMGR_QA_TRACE", "1")
+def test_trace_setting_defaults_on_and_put_roundtrip(api, monkeypatch):
+    monkeypatch.delenv("MAILMGR_QA_TRACE", raising=False)
+    with api.connect() as (client, _):
+        assert client.get("/api/qa/settings").json()["trace"]["enabled"] is True
+        put = client.put("/api/qa/settings/trace", json={"enabled": False})
+        assert put.status_code == 200 and put.json()["enabled"] is False and put.json()["source"] == "setting"
+        assert client.get("/api/qa/settings").json()["trace"] == put.json()
+        assert client.put("/api/qa/settings/trace", json={"enabled": "yes"}).status_code == 422
+        assert client.put("/api/qa/settings/trace", json={"enabled": True, "x": 1}).status_code == 422
+        # 한도 저장이 상세 기록 설정을 지우지 않는다.
+        limits = client.get("/api/qa/settings").json()["limits"]
+        assert client.put("/api/qa/settings/limits", json=limits).status_code == 200
+        assert client.get("/api/qa/settings").json()["trace"]["enabled"] is False
+
+
+def test_turn_trace_span_and_delete_conversation_removes_trace_files(api):
     with api.connect() as (client, _):
         cid, tid = seed_answer(api)
         url = f"/api/qa/turns/{tid}/trace"
-        assert client.get(url).status_code == 404
-        trace.Writer(api.settings.data_dir, tid).write({"kind": "tool", "text": "일반 글자 <script>"})
-        lines = client.get(url).json()["lines"]
-        assert json.loads(lines[0])["text"] == "일반 글자 <script>"
+        missing = client.get(url)
+        assert missing.status_code == 404 and missing.json()["detail"] == "trace_missing"
+        assert client.get(f"{url}/span", params={"id": "m1"}).json()["detail"] == "trace_missing"
+        recorder = trace.Recorder(trace.turn_path(api.settings.data_dir, tid), "on")
+        recorder.record(dict(kind="tool", phase="start", span="t:a", parent="m1", name="explore"))
+        recorder.record(
+            dict(
+                kind="tool",
+                phase="end",
+                span="t:a",
+                parent="m1",
+                name="explore",
+                status="done",
+                result="일반 글자 <script>",
+            )
+        )
+        recorder.finish({"status": "done"}, failed=False)
+        index = client.get(url).json()
+        assert index["version"] == 2 and index["status"] == "done"
+        assert index["records"][1]["result"] == {"chars": len("일반 글자 <script>")}
+        span = client.get(f"{url}/span", params={"id": "t:a"}).json()
+        assert span["turn_id"] == tid and span["span"] == "t:a"
+        assert [r["phase"] for r in span["records"]] == ["start", "end"]
+        assert span["records"][1]["result"] == "일반 글자 <script>"
+        gone = client.get(f"{url}/span", params={"id": "t:none"})
+        assert gone.status_code == 404 and gone.json()["detail"] == "span_missing"
+        assert client.get(f"{url}/span").status_code == 422
         assert client.delete(f"/api/qa/conversations/{cid}").status_code == 200
         assert trace.read(api.settings.data_dir, tid) == []
         assert client.get(url).status_code == 404
@@ -843,8 +887,8 @@ def test_live_source_gone_stream_publishes_only_redacted_failure(api, monkeypatc
     published = []
     end = EventBuffer.end
 
-    def record_end(buffer, status, error=None, detail=None):
-        end(buffer, status, error, detail)
+    def record_end(buffer, status, error=None, detail=None, failure=None):
+        end(buffer, status, error, detail, failure)
         published.append(buffer.snapshot()["events"])
 
     monkeypatch.setattr(EventBuffer, "end", record_end)
@@ -882,6 +926,33 @@ def test_live_source_gone_stream_publishes_only_redacted_failure(api, monkeypatc
         (events,) = published
         assert (events[-1]["status"], events[-1].get("error")) == ("failed", "source_gone")
         assert "subagent_private" not in json.dumps(events)
+
+
+def test_stream_ends_even_when_end_recording_fails(api, monkeypatch):
+    """end 기록이 예외를 내도 최소 end 사건이 나가고 턴이 실패로 닫혀 스트림이 끝난다."""
+
+    def broken_end(buffer, *args, **kwargs):
+        raise RuntimeError("end 기록 실패")
+
+    monkeypatch.setattr(EventBuffer, "end", broken_end)
+    with api.connect() as (client, app):
+        tid = ask(client)["turn_id"]
+        assert api.entered.wait(2)
+        with ThreadPoolExecutor(max_workers=1) as receiver:
+            stream = receiver.submit(client.get, f"/api/qa/turns/{tid}/events")
+            api.release.set()
+            response = stream.result(timeout=10)
+        data = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert (data[-1]["type"], data[-1]["status"], data[-1]["error"]) == ("end", "failed", "internal")
+        assert data[-1]["failure"]["code"] == "internal.exception"
+        wait_idle(app.state.qa_runner)
+        turn = client.get(f"/api/qa/turns/{tid}").json()
+        assert (turn["status"], turn["error"], turn["failure"]["code"]) == (
+            "failed",
+            "internal",
+            "internal.exception",
+        )
+        assert turn["events"][-1]["type"] == "end"
 
 
 def test_observed_draft_source_replacement_follows_committed_purge_event(api):

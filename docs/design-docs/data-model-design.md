@@ -20,7 +20,7 @@ chat.db                 # SQLite(WAL): 질문 대화·턴·출처·메시지·�
 eval.db                 # SQLite(WAL): 답변·검색 평가 결과와 검색 평가 문항
 blobs/ab/abcdef…        # 원본 파일 보관소(SHA-256 이름, 앞 2글자 하위 폴더)
 okf/                    # 메일별 Markdown(정규화층, 다시 만들 수 있음)
-logs/                   # 앱 로그(메일 본문을 쓰지 않는다). qa-trace/는 질문 탭 상세 기록을 켰을 때만 생긴다
+logs/                   # 앱 로그(메일 본문을 쓰지 않는다). qa-trace/는 질문 탭 상세 기록(기본 켬, 7일·500MB)
 run.lock                # 작업 실행권 잠금 파일
 ```
 
@@ -168,7 +168,7 @@ AI층·위키층을 지우고 다시 만들어도 남아야 하는 것들이다.
 | 표 | 소유 | 내용 |
 |---|---|---|
 | `qa_conversation` | qa | 질문 대화(제목, 오래된 턴의 요약) |
-| `qa_turn` | qa | 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적, 문맥 사용량·한도 |
+| `qa_turn` | qa | 질문, 실행 상태, 답변 Markdown, 결과·안내, 실행 과정, 모델 토큰 누적, 문맥 사용량·한도, 실패 원인(`failure` JSON, [실패 코드](agent-qa-design.md#실패-코드)) |
 | `qa_citation`·`qa_citation_excerpt`·`qa_citation_mail` | qa | 턴의 출처(메일 또는 조회 조건), 근거 문장, 조회 조건 출처가 보여 줄 메일 |
 | `qa_turn_mail` | qa | 턴의 답변·실행 과정이나 본 메일 목록에 남은 메일(완전 삭제 반영용) |
 | `qa_message` | qa | 대화와 턴의 사용자·모델·도구 메시지, 보인 메일 번호, 생성 시 연결 종류와 도구 호출 방식 |

@@ -28,8 +28,10 @@ from mailmgr.features.qa.settings import (
     Limits,
     load_limits,
     load_tool_choice,
+    load_trace_enabled,
     save_agent_tools,
     save_limits,
+    save_trace_enabled,
 )
 from mailmgr.features.qa.skills import load_skills
 from mailmgr.features.qa.tool_catalog import catalog
@@ -48,6 +50,11 @@ class AskIn(BaseModel):
         if not value.strip():
             raise ValueError("질문을 입력하세요")
         return value
+
+
+class TraceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
 
 
 class TitleIn(BaseModel):
@@ -320,31 +327,55 @@ def make_router(get_store: Callable[[], Store], get_runner: Callable[[], QaRunne
             raise _missing() from exc
         return {"conversation_id": cid, "turn_id": tid}
 
-    @router.get("/turns/{turn_id}/trace")
-    def turn_trace(turn_id: Id) -> dict[str, Any]:
+    def _trace_turn(turn_id: int) -> Any:
         store = get_store()
         with closing(chat_store()) as chat, closing(chat.reader()) as conn:
             if persistence.get_turn(conn, turn_id) is None:
                 raise _missing()
-        lines = trace.read(store.data_dir, turn_id)
-        if not lines:
-            raise HTTPException(404, "상세 기록이 없습니다")
-        return {"lines": lines}
+        return store
+
+    # 파일을 읽으므로 def 경로다(응답성 지침). 큰 칸은 줄 단위로 줄여 읽는다.
+    @router.get("/turns/{turn_id}/trace")
+    def turn_trace(turn_id: Id) -> dict[str, Any]:
+        store = _trace_turn(turn_id)
+        found = trace.read_index(store.data_dir, turn_id)
+        if found is None:
+            raise HTTPException(404, "trace_missing")
+        return found
+
+    @router.get("/turns/{turn_id}/trace/span")
+    def turn_trace_span(turn_id: Id, id: str = Query(min_length=1, max_length=300)) -> dict[str, Any]:
+        store = _trace_turn(turn_id)
+        found = trace.read_span(store.data_dir, turn_id, id)
+        if found is None:
+            raise HTTPException(404, "trace_missing")
+        if not found["records"]:
+            raise HTTPException(404, "span_missing")
+        return found
+
+    def _trace_status() -> dict[str, Any]:
+        store = get_store()
+        return trace.status(store.data_dir, load_trace_enabled(store.config))
 
     @router.get("/settings")
     def settings() -> dict[str, Any]:
         store = get_store()
         return dict(
             limits=asdict(load_limits(store.config)),
-            trace=dict(enabled=trace.enabled(), directory=str(trace.directory(store.data_dir))),
+            trace=_trace_status(),
             running_turn_id=get_runner().running_turn_id,
         )
+
+    @router.put("/settings/trace")
+    def trace_settings(value: TraceBody) -> dict[str, Any]:
+        save_trace_enabled(get_store().config, value.enabled)
+        return _trace_status()
 
     @router.put("/settings/limits")
     def limits(value: QaDocument) -> dict[str, Any]:
         save_limits(
             get_store().config,
-            Limits(**value.model_dump(exclude={"agents"})),
+            Limits(**value.model_dump(exclude={"agents", "trace"})),
             preserve_mode="evidence_mode" not in value.model_fields_set,
             preserve_parallel="parallel_subagents" not in value.model_fields_set,
             preserve_auto_compact="auto_compact" not in value.model_fields_set,

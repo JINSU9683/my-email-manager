@@ -108,7 +108,7 @@ def test_qa_migration_keeps_old_transcript_without_observed_mails(tmp_path):
         database.migrate([migration for migration in CHAT_MIGRATIONS if migration.version <= 5])
         conn = database.writer
         cid, _ = store.create_turn(conn, "옛 질문")
-        assert database.migrate(CHAT_MIGRATIONS) == [("qa", 6)]
+        assert database.migrate(CHAT_MIGRATIONS) == [("qa", 6), ("qa", 7)]
         dialogue = Transcript().dialogue(conn, cid)
         assert dialogue.ledger_state["observed"] == []
         assert Ledger.load(dialogue.ledger_state).seen_mails(50) == ()

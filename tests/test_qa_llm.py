@@ -655,12 +655,16 @@ def test_app_runner_assembly_privacy_and_trace(tmp_path, monkeypatch, caplog, tr
             assert "비밀질문" in "".join(lines)
             # 질문 분류는 작업 스레드에서 먼저 끝날 수 있어 메인 호출 기록만 본다.
             models = [
-                json.loads(line)
-                for line in lines
-                if json.loads(line).get("kind") == "model" and json.loads(line).get("stage") == "qa_main"
+                record
+                for record in map(json.loads, lines)
+                if record.get("kind") == "model"
+                and record.get("stage") == "qa_main"
+                and record.get("phase") == "end"
             ]
-            assert models and models[0]["messages"][0]["type"] == "system"
-            assert models[0]["tools"]
+            assert models and models[0]["input"]["messages"][0]["type"] == "system"
+            assert models[0]["input"]["tools"]
+            # 실제 게이트웨이 시도 기록이 연결·모델·시각으로 남는다(메시지 원문 없이).
+            assert models[0]["attempts"] and models[0]["attempts"][0]["model"]
         else:
             assert not lines
     finally:

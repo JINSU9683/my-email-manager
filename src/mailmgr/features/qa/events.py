@@ -2,6 +2,8 @@
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from threading import RLock
 from time import monotonic
 from typing import Any
@@ -13,16 +15,92 @@ TEXT_EVENTS = frozenset(
 )
 
 
+# 상세 기록의 지금 span(도구 t:…, 서브 에이전트 단계 s:…, 제출 뒤 처리 x:…). 모델 호출의 parent가 된다.
+trace_span: ContextVar[str | None] = ContextVar("qa_trace_span", default=None)
+
+
+@contextmanager
+def span_scope(span: str) -> Iterator[None]:
+    token = trace_span.set(span)
+    try:
+        yield
+    finally:
+        trace_span.reset(token)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def trace_note(trace: Callable[[dict[str, Any]], None] | None, agent: str, name: str, **output: Any) -> None:
+    """시간이 들지 않는 서브 에이전트 단계(다시 검색 방법 고르기 등)를 시작·끝 줄로 남긴다."""
+    if trace is None:
+        return
+    base = dict(
+        kind="step", span=f"s:{uuid4().hex}", parent=trace_span.get() or "turn", agent=agent, name=name
+    )
+    now = _now()
+    trace(dict(**base, phase="start", started_at=now))
+    trace(dict(**base, phase="end", started_at=now, ended_at=now, seconds=0, status="done", output=output))
+
+
 @contextmanager
 def activity_step(
-    emit: Callable[[dict[str, Any]], None] | None, name: str, args: dict[str, Any] | None = None
+    emit: Callable[[dict[str, Any]], None] | None,
+    name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    trace: Callable[[dict[str, Any]], None] | None = None,
+    agent: str = "",
 ) -> Iterator[dict[str, Any]]:
-    """브라우저에 작업의 시작과 종료를 알린다. 원문 대신 상태와 건수를 전달한다."""
+    """브라우저에 작업의 시작과 종료를 알린다. 원문 대신 상태와 건수를 전달한다.
+
+    trace를 주면 상세 기록에 같은 id의 단계(s:id) 시작·끝 줄을 쓴다. 단계 안에서 결과의
+    `trace_output`에 넣은 값이 끝 줄의 output이 되며 실행 사건에는 나가지 않는다.
+    """
     result: dict[str, Any] = {}
+    step_id = uuid4().hex
+    base = dict(kind="step", span=f"s:{step_id}", parent=trace_span.get() or "turn", agent=agent, name=name)
+    started_at, started = _now(), monotonic()
+    if trace is not None:
+        trace(dict(**base, phase="start", started_at=started_at, input=args))
+    status = "failed"
+    try:
+        with _activity(emit, step_id, name, args, result), span_scope(f"s:{step_id}"):
+            yield result
+        status = result.get("status", "done")
+    except InterruptedError:
+        status = "stopped"
+        raise
+    finally:
+        output = result.pop("trace_output", None)
+        if trace is not None:
+            trace(
+                dict(
+                    **base,
+                    phase="end",
+                    started_at=started_at,
+                    ended_at=_now(),
+                    seconds=round(monotonic() - started, 3),
+                    status=status,
+                    input=args,
+                    output=output,
+                )
+            )
+
+
+@contextmanager
+def _activity(
+    emit: Callable[[dict[str, Any]], None] | None,
+    step_id: str,
+    name: str,
+    args: dict[str, Any] | None,
+    result: dict[str, Any],
+) -> Iterator[None]:
     if emit is None:
-        yield result
+        yield
         return
-    key = dict(type="subagent_step", id=uuid4().hex, name=name)
+    key = dict(type="subagent_step", id=step_id, name=name)
     preview = {
         key: value[:600] if isinstance(value, str) else value
         for key, value in (args or {}).items()
@@ -31,13 +109,14 @@ def activity_step(
     emit(dict(**key, status="running", args=preview))
     status = "failed"
     try:
-        yield result
-        status = result.pop("status", "done")
+        yield
+        status = result.get("status", "done")
     except InterruptedError:
         status = "stopped"
         raise
     finally:
-        emit(dict(**key, status=status, summary=result))
+        summary = {k: v for k, v in result.items() if k not in {"status", "trace_output"}}
+        emit(dict(**key, status=status, summary=summary))
 
 
 def activity_text(emit: Callable[[dict[str, Any]], None] | None, text: str) -> None:
@@ -80,14 +159,14 @@ class EventBuffer:
             return frozenset(self._mail_ids)
 
     @classmethod
-    def interrupted(cls, process: dict[str, Any]) -> dict[str, Any]:
+    def interrupted(cls, process: dict[str, Any], failure: dict[str, Any] | None = None) -> dict[str, Any]:
         buffer = cls()
         buffer.events = list(process.get("events", []))
         buffer.seq = max((e["seq"] for e in buffer.events), default=0)
         buffer.truncated = bool(process.get("truncated"))
         if buffer.events:
             buffer.started -= buffer.events[-1]["t"]
-        buffer.end("failed", "interrupted")
+        buffer.end("failed", "interrupted", failure=failure)
         return {**process, **buffer.snapshot()}
 
     def emit(self, value: dict[str, Any]) -> None:
@@ -142,14 +221,39 @@ class EventBuffer:
                 elif event["type"] == "end":
                     event.update(status="failed", error="source_gone")
 
-    def end(self, status: str, error: str | None = None, detail: str | None = None) -> None:
-        """detail은 실패 이유 코드(예: 근거 확인 실패의 connection)이며 메시지는 담지 않는다."""
+    def end(
+        self,
+        status: str,
+        error: str | None = None,
+        detail: str | None = None,
+        failure: dict[str, Any] | None = None,
+    ) -> None:
+        """detail은 실패 이유 코드(예: 근거 확인 실패의 connection)이며 메시지는 담지 않는다.
+
+        failure는 실패 원인 객체(코드·단계·span·짧은 원인, 메일 글 없음)다.
+        """
         with self.lock:
             if self.finished:
                 return
             self._recording = False
-            extra = {**({"error": error} if error else {}), **({"detail": detail} if detail else {})}
+            extra = {
+                **({"error": error} if error else {}),
+                **({"detail": detail} if detail else {}),
+                **({"failure": failure} if failure else {}),
+            }
             self._append(dict(type="end", status=status, **extra))
+            self.finished = True
+
+    def close_failed(self, failure: dict[str, Any]) -> None:
+        """끝 기록(end·DB 저장)이 실패했을 때의 최소 end 사건.
+
+        스트림이 반드시 끝나도록 end()를 거치지 않고 남긴다.
+        """
+        with self.lock:
+            if self.finished:
+                return
+            self._recording = False
+            self._append(dict(type="end", status="failed", error="internal", failure=failure))
             self.finished = True
 
     def snapshot(self, after: int = 0) -> dict[str, Any]:

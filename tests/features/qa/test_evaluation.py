@@ -417,6 +417,25 @@ def test_resume_includes_failed_report_rows(tmp_path):
     assert "예외 원문" not in str(row)
 
 
+def test_failed_row_carries_failure_code_and_trace_path(tmp_path):
+    report = tmp_path / "failed.jsonl"
+    keys = []
+
+    def fail(q, h):
+        keys.append(h.trace_key)
+        exc = RuntimeError("저장하면 안 되는 예외 원문")
+        exc.qa_failure = {"code": "model.http_5xx", "cause": "HTTP 502"}
+        exc.qa_trace = "logs/qa-trace/eval/2026-12-13/q-t1-0011aabb.jsonl"
+        raise exc
+
+    evaluation.evaluate([question()], fail, report=report)
+    row = json.loads(report.read_text(encoding="utf-8"))
+    assert keys == ["q-t1"]
+    assert row["failure"] == {"code": "model.http_5xx", "cause": "HTTP 502"}
+    assert row["trace"].endswith("q-t1-0011aabb.jsonl")
+    assert "예외 원문" not in str(row)
+
+
 def test_without_qa_file_uses_search_eval_questions(eval_db, qa_store):
     add_mail(qa_store.writer, 1)
     eval_db.writer.execute(

@@ -1438,8 +1438,9 @@ qa:
 | `GET /api/qa/turns/{id}?after={seq}` | 실행 중이면 진행 단계·지난 시간·토큰 누적, 끝났으면 턴 전체. 둘 다 `tokens: {input, cached_input, output}`과 `seq` 뒤의 실행 사건 `events`를 준다(SSE가 막혔을 때의 폴링) |
 | `GET /api/qa/turns/{id}/events?after={seq}` | 실행 사건 SSE([채팅 UI 개편](qa-chat-ui-design.md#실행-사건과-전달)) |
 | `POST /api/qa/turns/{id}/stop`, `/retry` | 중지, 다시 시도 |
-| `GET /api/qa/turns/{id}/trace` | 그 턴의 상세 기록 줄들. 파일이 없으면 404 |
-| `GET /api/qa/settings` | 실행 한도, 상세 기록 상태(켜짐 여부, 폴더), 실행 중인 턴 |
+| `GET /api/qa/turns/{id}/trace`, `GET /api/qa/turns/{id}/trace/span?id=` | 그 턴의 상세 기록 목록(큰 칸 줄임)과 한 span의 전체 줄. 파일이 없으면 404 ([형식](#턴-상세-기록과-실패-코드-2026-12-13-사용자-결정)) |
+| `GET /api/qa/settings` | 실행 한도, 상세 기록 상태(켜짐 여부, 출처, 폴더, 보존 일수, 상한), 실행 중인 턴 |
+| `PUT /api/qa/settings/trace` | `{enabled}` → 상세 기록 상태. 환경 변수가 있으면 그 값이 앞선다 |
 | `PUT /api/qa/settings/limits` | `{max_calls, time_limit_s, evidence_mode, parallel_subagents, auto_compact, auto_compact_pct, max_concurrent}`. 선택 필드를 생략하면 기존 값 사용 |
 | `PUT /api/qa/settings/stages` | `{endpoint, model}` → 여덟 단계를 한꺼번에 바꿈 |
 | `POST /api/qa/eval`, `GET /api/qa/eval`, `POST /api/qa/eval/stop` | 답변 평가 시작, 진행·마지막 결과, 중지 |
@@ -1469,16 +1470,66 @@ qa:
 
 - 설정에서 프로필, LLM 단계, 에이전트, 도구를 각각 선택한다.
 - **도구 탭**(`tool-settings.tsx`, 2026-12-03): 에이전트별 도구·스킬 목록, 설명·인자 팝업, 켜고 끄기. 목록 순서·필수 표시는 `features/qa/agents.py` 한 곳에 있다([에이전트 도구·스킬 설정](agent-tools-settings-design.md)).
-- **에이전트 탭**(`agent-settings.tsx`): 단계 8개(LLM 단계 탭의 단계 편집 컴포넌트를 함께 쓰고 "도구 호출 방식" 선택을 더함), 한꺼번에 바꾸기, 실행 한도와 근거 방식("근거 찾기 서브 에이전트" · "메인이 직접"), 상세 기록 상태(읽기 전용), 답변 평가(실행·중지 버튼, 진행, 마지막 결과와 유형별 숫자).
+- **에이전트 탭**(`agent-settings.tsx`): 단계 8개(LLM 단계 탭의 단계 편집 컴포넌트를 함께 쓰고 "도구 호출 방식" 선택을 더함), 한꺼번에 바꾸기, 실행 한도와 근거 방식("근거 찾기 서브 에이전트" · "메인이 직접"), 상세 기록 상태와 켜기·끄기, 답변 평가(실행·중지 버튼, 진행, 마지막 결과와 유형별 숫자).
 - **프로필 탭**(`profile.tsx`): 사용자 프로필 카드. 이름·주소를 여러 개 넣고 지우며, 자동 감지 값은 읽기 전용으로 구분해 보인다.
 
 ## 실행 과정과 상세 기록
 
 - **실행 과정**은 턴과 함께 `chat.db`에 저장해 과정 영역에서 보인다. 2026-11-21부터 실행 사건 목록(`process.events`)도 함께 저장한다([채팅 UI 개편](qa-chat-ui-design.md#사건)). 로그 파일에는 남기지 않는다.
-- **상세 기록**(`trace.py`)은 환경 변수 `MAILMGR_QA_TRACE=1`일 때만 쓴다. `<data>/logs/qa-trace/<UTC 날짜>/turn-<턴 번호>.jsonl`에 모델 호출(단계, 보낸 메시지, 응답)과 도구 호출(이름, 인자, 결과)을 한 줄씩 남긴다.
-- 상세 기록 파일이 있는 턴은 과정 영역에서 그 줄들을 펼쳐 볼 수 있다(`GET /api/qa/turns/{id}/trace`). 환경 변수를 끈 뒤에도 남아 있는 파일은 읽을 수 있다.
-- 서버 시작과 턴 시작 때 7일 지난 파일과, 턴이 더 이상 없는(질문 대화가 지워진) 파일을 지운다. 질문 대화를 지우는 API는 그 턴들의 파일을 바로 지운다. 메일 삭제 사건으로 지운 질문 대화의 파일은 다음 정리 때 지워진다.
+- **상세 기록**(`trace.py`)은 질문마다 답을 낸 과정 전체를 `<data>/logs/qa-trace/<UTC 날짜>/turn-<턴 번호>.jsonl`에 시간순으로 남긴다. 형식은 아래 [턴 상세 기록과 실패 코드](#턴-상세-기록과-실패-코드-2026-12-13-사용자-결정)를 따른다. 2026-12-13 전 파일(형식 v1: 모델·도구 호출 줄만)도 읽는다.
+- 상세 기록 파일이 있는 턴은 개발자 화면에서 펼쳐 볼 수 있다(`GET /api/qa/turns/{id}/trace`). 기록을 끈 뒤에도 남아 있는 파일은 읽을 수 있다.
+- 서버 시작과 턴 시작 때 7일 지난 파일, 턴이 더 이상 없는(질문 대화가 지워진) 파일, 폴더 전체가 500MB를 넘으면 오래된 날짜부터 파일을 지운다. 질문 대화를 지우는 API는 그 턴들의 파일을 바로 지운다. 메일 삭제 사건으로 지운 질문 대화의 파일은 다음 정리 때 지워진다. 출처 메일이 사라져 `source_gone`으로 끝난 턴의 파일은 그 자리에서 지운다(사라진 메일의 글이 남지 않게).
 - Arize Phoenix는 쓰지 않는다([기술 스택](tech-stack-design.md)).
+
+### 턴 상세 기록과 실패 코드 (2026-12-13 사용자 결정)
+
+- **왜**: 질문이 답까지 가지 못하고 실패해도 화면에는 "질문 실행에 실패했습니다" 한 줄, 평가 보고서에는 `internal` 같은 코드 하나만 남아 개발자가 어느 단계·호출에서 왜 멈췄는지 알 수 없었다. 측정 실패 줄(`internal`·`verify_failed`·`rate_limited`)도 원인을 가르지 못했다. 사용자 지시: 실패 종류와 이유를 바로 알 수 있게 하고, 질문마다 답을 도출하는 전 과정을 기록한다.
+- **켜기**: 기본으로 켠다. 설정 `qa.trace.enabled`(`settings.yaml`, 기본 참)로 끄고, 환경 변수 `MAILMGR_QA_TRACE`가 있으면 설정보다 앞선다: `1` 켬, `0` 끔, `failed` 실패한 턴만 남김(기록하다가 턴이 성공하면 파일을 지운다. 측정 실패 줄 원인 찾기용). 답변 평가 CLI(`run.sh`)는 지금처럼 `0`을 준다. 기록 쓰기는 질문 실행 스레드에서만 하고 줄마다 flush한다.
+- **기록하지 않는 것**: HTTP 헤더, API 키, 인증 토큰과 연결 비밀. 모델 입력·응답은 게이트웨이에 넘기는 메시지와 돌려받은 메시지만 쓰고 연결 설정은 끝점 이름·모델 이름만 쓴다. 쓰기 직전에 설정의 자격 값과 같은 글자를 `***`로 바꾼다. 이미지 바이트는 빼고 자리만 남긴다.
+- **크기**: 한 칸 글이 200,000자를 넘으면 앞뒤를 남기고 자르고 `truncated: {칸: 원래 글자 수}`를 단다. 턴 파일이 20MB를 넘으면 그 뒤 줄은 큰 칸(`input`·`output`·`raw`·`result`)을 빼고 쓴다(`end` 줄은 늘 쓴다). 같은 에이전트(단계)의 앞 호출과 앞부분이 같은 `input.messages`는 `{"same_as": "m3", "count": 12}` 한 항목과 새 메시지로 줄인다(메인은 호출마다 전체 대화를 보내 턴 하나가 수십 MB가 된다).
+
+#### 줄 형식 (v2)
+
+모든 줄의 공통 칸: `v`(2), `seq`(턴 안 순서), `at`(UTC), `t`(턴 시작부터 초), `kind`, `span`, `parent`, 시작·끝이 있는 호출은 `phase`(`start`·`end`). 시작할 때 짧은 줄(`kind`·`phase:"start"`·`span`·`parent`·`stage` 또는 `name`·`started_at`)을 먼저 쓰고 끝날 때 전체 줄을 쓴다. `end` 줄이 없는 span이 끝나지 않은 호출이다.
+
+span 번호는 실행 사건과 같은 키를 쓴다.
+
+| span | 뜻 | 실행 사건과 잇기 |
+|---|---|---|
+| `turn` | 턴 전체 | 턴 번호 |
+| `m{n}` | 모델 호출(메인·서브 에이전트·근거 확인·점검·압축·분류) | `model_start`·`model_end`의 `call` |
+| `t:{도구 호출 id}` | 메인 도구 호출(코드가 대신 부른 검색은 `t:forced-search`) | `tool_start`·`tool_end`의 `id` |
+| `s:{id}` | 서브 에이전트 안 단계(읽기·탐색의 `sh` 등, 근거 찾기의 검색·채점·다시 검색) | `subagent_step`의 `id` |
+| `x:{n}` | 제출 뒤 처리(짝짓기·강제 검색·plan 확인·답 점검·근거 확인·압축) | 없음(턴 안 순번) |
+
+`parent`: 메인 모델 호출은 `turn`, 도구 호출은 그 도구를 낸 모델 호출, 서브 에이전트 안 모델 호출과 단계는 감싼 도구 또는 단계, 제출 뒤 처리 안의 모델 호출은 그 `x:` span.
+
+| kind | 칸 |
+|---|---|
+| `turn_start` | `conversation_id`, `turn_id`, `question`, `followup`, `limits`, `stages`(단계별 끝점·모델·`num_ctx`·생각·도구 방식), `mode`(`on`·`failed`) |
+| `model` | `stage`, `endpoint`, `model`, `started_at`, `ended_at`, `seconds`, `status`(`done`·`failed`·`cut`·`refused`·`stopped`), `attempts`(시도마다 `n`·`status`·`error` 예외 종류·`input_tokens`·`output_tokens`·`cached_input`·`waited_s`·`started_at`·`ended_at`), `input`(`messages`·`tools`·`max_tokens`), `output`(`text`·`thinking`·`tool_calls`), `raw`(받은 메시지 원본), 실패면 `error` |
+| `tool` | `name`, `args`, `forced`, `repeated`, `started_at`, `ended_at`, `seconds`, `status`(`done`·`failed`·`rejected`·`repeated`), `result`(모델이 본 글 그대로), `evidence`(등록한 근거 번호), 실패면 `error` |
+| `step` | `agent`(`explore`·`semantic_search`), `name`, `input`, `output`, `status`, `seconds`. 읽기·탐색 도구는 `input`이 명령이나 인자, `output`이 `text`(모델에 준 결과 그대로)·`exit_status`(`sh`: 0 성공·1 맞는 것 없음·2 오류)·`total_lines`·`sources`. 근거 찾기는 `search`(검색어·조건·후보 메일 번호), `score`(관련 번호), `research`(방법·새 검색어) |
+| `check` | `name`(`attribution`·`forced_search`·`plan`·`coverage`·`verify`·`unsourced`·`rejected_calls`·`compact`), `outcome`, `sent_back`, `message`(메인에 돌려준 글), `removed`(근거 확인에서 뺀 문장) |
+| `error` | `span`, `exception`, `message`, `traceback`, `recovered`(잡혀서 이어 갔는가) |
+| `end` | `status`(`done`·`failed`·`stopped`), `error`, `failure`(성공이면 null), `seconds`, `main_calls`, `model_calls`, `tool_calls`, `tokens`, `answer_chars` |
+
+- 실패한 턴은 `end` 줄 하나만 읽어도 무엇이·어디서·왜 멈췄는지 알 수 있다. 서버가 다시 시작되어 끊긴 턴(`interrupted`)은 다음 시작 때 그 파일 끝에 `end` 줄(`failure.code: turn.interrupted`, `last_ok_span`)을 덧붙인다.
+- 기록은 질문을 멈추지 않는다. 기록 파일 쓰기가 실패하면(디스크·직렬화) 그 턴의 기록만 멈추고 서버 로그에 `qa_trace_write_failed`와 예외 종류만 남긴다. 턴 끝 기록(end 사건·실패 저장)이 예외를 내도 실행기는 최소 end 사건(`status: failed`, `error: internal`, `failure.code: internal.exception`, `cause: 종료 기록 실패`)을 남기고 별도 트랜잭션으로 턴을 실패로 닫는다. 화면 스트림은 end 사건이나 끝난 상태를 보고 닫히므로, 둘 다 없으면 실행이 끝나도 스트림이 영원히 기다린다(2026-12-13 qa-diagnostics 시험 멈춤에서 확인).
+
+#### 실패 코드
+
+- 턴의 `error`(일반 화면 한 줄 문구의 열쇠)는 지금 9개 그대로다. 실패 원인은 새 `failure` 객체에 둔다: `{code, error, stage, span, last_ok_span, cause, exception, causes, http_status, at}`.
+  - `code`(고정 목록, 예외 클래스 이름은 코드에 넣지 않는다): `model.connection`(전송·소켓·연결 시간 초과), `model.http_5xx`, `model.http_4xx`(429 제외), `model.rate_limited`, `model.call_timeout`(남은 예산으로 줄인 호출 시간이 끝남), `model.invalid_response`(형식 오류·빈 응답·스트림 끊김), `model.output_limit`, `model.context_overflow`, `model.tools_unsupported`, `verify.connection`, `verify.model_failed`, `verify.timeout`, `verify.too_long`, `verify.unknown`, `turn.time_limit`(전체 실행 시간 한도), `turn.source_gone`, `turn.interrupted`, `compact.failed`, `tool.exception`(도구 실행 예외가 턴까지 올라옴), `internal.exception`.
+  - `stage`: 실패한 모델 호출의 단계(없으면 null). `span`: 실패한 호출, `last_ok_span`: 마지막으로 끝난 호출. `cause`: 짧은 고정 문구(`HTTP 504`, 예외 종류, 게이트웨이의 정해진 형식 오류 문구). 질문·메일 글과 예외 메시지는 넣지 않는다. `at`: 지금 서버 로그와 같은 파일:줄 함수 요약.
+- 남는 곳: `qa_turn.failure`(JSON), 실행 사건 `end`의 `failure`, 턴 응답의 `failure`, 답변 평가 보고서 실패 줄의 `failure`(기록을 남겼으면 `trace` 파일 경로), 서버 로그 `qa_turn_failed` 줄의 `code`·`stage`·`span`.
+
+#### API
+
+- `GET /api/qa/turns/{id}/trace` → `{turn_id, version, status, failure, truncated, records}`. v2는 `records`가 줄 목록이며 큰 칸(`input`·`output`·`raw`·`result`·`traceback`)을 `{"chars": n}`으로 바꿔 준다. 파일을 한 줄씩 읽어 줄이므로 큰 파일도 한꺼번에 메모리에 올리지 않는다. v1 파일은 `version: 1`과 `lines`(지금 모양). 기록 없는 턴은 404 `trace_missing`.
+- `GET /api/qa/turns/{id}/trace/span?id=<span>` → `{turn_id, span, records}`: 그 span의 줄 전부(seq 순, 시작·끝 줄, 큰 칸 그대로, `same_as`는 이어 붙여 전체 메시지로 복원). 없는 span은 404.
+- `GET /api/qa/settings`의 `trace` → `{enabled, source(setting·env), directory, retention_days, max_total_mb}`. `PUT /api/qa/settings/trace` `{enabled}` → 같은 객체. 환경 변수가 앞서 바뀌지 않으면 `source: "env"`와 실제 값을 그대로 돌려준다.
+- 읽기 경로는 `def`다([응답성 지침](../responsiveness-policy.md)). 설정 화면의 켜기·끄기와 기록 화면은 [질문 화면 설계](qa-chat-ui-design.md)가 맡는다.
 
 ## 답변 평가 (`evaluation.py`)
 
@@ -1682,4 +1733,4 @@ qa:
 - 응답 원본 보존: 서명을 `additional_kwargs`에 담은 가짜 응답을 메인·읽기 루프가 다음 호출 이력에 그대로 넘김(ID 교체·잘라내기 포함).
 - 로컬 모델 옵트인(`MAILMGR_TEST_LLM=1`): 표준·JSON 방식 각각 실제 도구 호출 한 번, 합성 메일 질문 하나의 전체 실행.
 - 화면(Playwright, 합성 서버와 가짜 모델): 질문 → 진행 → 답변, 출처 번호 클릭 → 뷰어 강조, 새로 고침 뒤 이어 보기, 중지, 다시 시도, 외부 요청 0건, 좁은 화면.
-- 로그: 실행 뒤 `server.log`와 `ai_run`에 질문·답변 글자가 없음. 상세 기록은 환경 변수가 있을 때만 생김.
+- 로그: 실행 뒤 `server.log`와 `ai_run`에 질문·답변 글자가 없음. 상세 기록은 켰을 때만 데이터 폴더 안에 생기고 연결 비밀이 없음. 실패 턴의 기록 끝 줄에 `failure`가 있음.
