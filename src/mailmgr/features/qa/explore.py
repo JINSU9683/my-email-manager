@@ -759,7 +759,7 @@ def explore(
     ) -> LlmResult:
         check_cancel()
         baseline = deps.llm.usage() if events is not None else None
-        with activity_step(deps.activity, "explore_model") as activity:
+        with activity_step(deps.activity, "explore_model", trace=deps.trace, agent="explore") as activity:
             result = deps.llm.call("qa_explore", messages, tools=tools, time_left=budget.time_left())
             check_cancel()
             activity["status"] = result.status
@@ -881,7 +881,7 @@ def explore(
         if result.status != "done":
             return stop("failed", calls=calls)
         if len(pending) == 1 and pending[0].name == "report":
-            with activity_step(deps.activity, "report"):
+            with activity_step(deps.activity, "report", trace=deps.trace, agent="explore"):
                 feedback = record_quotes(pending[0], retry=retry)
             if not retry:
                 trace["end"] = "report_after_cap" if last else "report"
@@ -920,17 +920,29 @@ def explore(
                 trace["end"] = "time"
                 return {"done": True, "pending": (), "messages": messages}
             first = len(sources) + 1
-            with activity_step(deps.activity, call.name, call.args) as activity:
+            with activity_step(
+                deps.activity, call.name, call.args, trace=deps.trace, agent="explore"
+            ) as activity:
                 payload = execute(call)
                 made = list(range(first, len(sources) + 1))
                 entry = _trace_call(call, payload, made)
                 trace["tools"].append(entry)
+                commands = payload.get("commands")
                 payload = {key: value for key, value in payload.items() if key != "commands"}
                 check_cancel()
                 activity["status"] = "failed" if entry["error"] else "done"
                 if isinstance(hits := entry.get("hits"), int):
                     activity["count"] = hits
-            output = DATA_BANNER + "\n" + json.dumps(localize_dates(payload), ensure_ascii=False)
+                output = DATA_BANNER + "\n" + json.dumps(localize_dates(payload), ensure_ascii=False)
+                if deps.trace is not None:
+                    activity["trace_output"] = dict(
+                        text=output,
+                        exit_status=payload.get("status"),
+                        total_lines=payload.get("total"),
+                        commands=commands,
+                        sources=made,
+                        error=payload.get("error"),
+                    )
             messages.append(ToolMessage(output, tool_call_id=call.id, name=call.name))
             if events is not None:
                 events.append(

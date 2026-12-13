@@ -21,7 +21,7 @@ from mailmgr.features.qa.domain.limits import Budget
 from mailmgr.features.qa.domain.period import PERIOD_HELP, PeriodError, resolve_period
 from mailmgr.features.qa.domain.person_filter import parse_person
 from mailmgr.features.qa.domain.refs import Ref, parse_ref, thread_ref
-from mailmgr.features.qa.events import activity_text
+from mailmgr.features.qa.events import activity_text, trace_span
 from mailmgr.features.qa.explore import (
     ASK_IMAGE,
     FIND_ATTACHMENT,
@@ -1368,6 +1368,7 @@ class Executor:
     def _execute_batch_main(self, entry: _BatchCall) -> None:
         offset, started = len(self.steps), self.budget.elapsed
         token = batch_call_id.set(entry.call.id)
+        span_token = trace_span.set(f"t:{entry.call.id}")
         try:
             if self.budget.time_left() <= 0:
                 raise TimeoutError("qa_budget")
@@ -1379,6 +1380,7 @@ class Executor:
                 self.failure_text(error), None, "failed", started, self.budget.elapsed
             )
         finally:
+            trace_span.reset(span_token)
             batch_call_id.reset(token)
         # 메인 장부는 즉시 갱신하고, 단계는 나중에 원래 호출 위치에 넣는다.
         if len(self.steps) > offset:
@@ -1459,6 +1461,7 @@ class Executor:
                 else:
                     context = copy_context()
                     context.run(batch_call_id.set, entry.call.id)
+                    context.run(trace_span.set, f"t:{entry.call.id}")
                     futures[i] = pool.submit(context.run, self._run_subagent, prepared, self.ledger.child())
             for entry in entries:
                 if entry.call.name not in SUBAGENT_TOOLS:

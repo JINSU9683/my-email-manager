@@ -67,7 +67,8 @@ def test_searches_after_unknown_and_checks_resubmission():
     assert step["tool"] == "semantic_search"
     assert step["conditions"] == {"query": QUESTION, "in_attachments": False}
     assert step["evidence_count"] == 1
-    (event,) = [e for e in events if e.get("name") == "semantic_search"]
+    (event,) = [e for e in events if e.get("name") == "semantic_search" and e.get("phase") == "end"]
+    assert event["kind"] == "tool" and event["span"] == "t:forced-search" and event["forced"]
     correction = deps.llm.calls[2][1][-1]
     assert isinstance(correction, HumanMessage)
     assert event["args"] == {"query": QUESTION} and BODY in event["result"]

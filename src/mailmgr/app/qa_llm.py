@@ -26,7 +26,7 @@ from mailmgr.features.qa.ports import (
     usage_sink,
 )
 from mailmgr.features.qa.runner import question_cancelled
-from mailmgr.features.qa.settings import qa_route
+from mailmgr.features.qa.settings import AGENT_STAGES, qa_route
 
 _ESTIMATED_STAGES = {"qa_semantic_search", "qa_explore"}
 # 받지 못한 도구 호출의 이유를 모델에 돌려주는 단계(설계 규칙 14).
@@ -52,6 +52,23 @@ class QaLlm:
         with self._usage_lock:
             return self._usage
 
+    def secret_values(self) -> list[str]:
+        """질문 단계 연결의 자격 값. 상세 기록이 같은 글자를 가리는 데만 쓴다(기록에 남기지 않는다)."""
+        values: list[str] = []
+        for stage in AGENT_STAGES:
+            try:
+                _, endpoint = qa_route(self.gateway.config, stage)
+                secret = (
+                    self.gateway.credentials.get(endpoint.credential_name)
+                    if endpoint.credential_name
+                    else None
+                )
+            except Exception:  # noqa: S112 - 가리기는 기록 보조이며 실패해도 질문은 이어 간다
+                continue
+            if secret and secret not in values:
+                values.append(secret)
+        return values
+
     def _count(self, rows: Sequence[RunRow]) -> None:
         # insert_run 열 순서: input_tokens(7), output_tokens(8), cached_input_tokens(12). 값이 없으면 0.
         sink = usage_sink.get()
@@ -60,7 +77,22 @@ class QaLlm:
             tokens = TokenUsage(int(row[7] or 0), int(row[12] or 0), int(row[8] or 0))
             if sink is not None:
                 params = json.loads(row[4])
-                sink.append(AttemptUsage(tokens, int(params.get("num_ctx") or 0)))
+                detail = dict(
+                    n=row[11],
+                    endpoint=row[1],
+                    model=row[2],
+                    status=row[9],
+                    error=row[10],
+                    started_at=row[5],
+                    ended_at=row[6],
+                    input_tokens=tokens.input,
+                    output_tokens=tokens.output,
+                    cached_input=tokens.cached_input,
+                    waited_s=params.get("waited_seconds"),
+                    http_429_count=params.get("http_429_count"),
+                    max_tokens=params.get("max_tokens"),
+                )
+                sink.append(AttemptUsage(tokens, int(params.get("num_ctx") or 0), detail))
             total += tokens
         self.add_usage(total)
 

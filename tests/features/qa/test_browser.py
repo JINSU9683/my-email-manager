@@ -31,6 +31,7 @@ from mailmgr.features.qa.domain.answer import Answer, Citation, Excerpt
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import Deps, TokenUsage
+from mailmgr.features.qa.settings import save_trace_enabled
 
 from .conftest import add_mail
 from .fakes import BODY, FakeLlm, FakeSearch
@@ -48,6 +49,9 @@ def screen(qa_store, monkeypatch):
     with qa_store.batch() as conn:
         add_mail(conn, 1, body=BODY, restored=True)
         add_mail(conn, 2, body="다른 합성 근거입니다.", restored=True)
+    # 상세 기록은 기본 켜짐이다. 화면 시험은 꺼진 상태를 기준으로 쓰고, 켜진 화면은 따로 본다.
+    monkeypatch.delenv("MAILMGR_QA_TRACE", raising=False)
+    save_trace_enabled(qa_store.config, False)
     state = SimpleNamespace(
         release=threading.Event(),
         script_ready=threading.Event(),

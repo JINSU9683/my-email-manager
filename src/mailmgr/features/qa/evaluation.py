@@ -8,7 +8,7 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import partial
@@ -31,7 +31,7 @@ from mailmgr.features.qa.evaluation_text import judge_json, normalize, strip_cit
 from mailmgr.features.qa.events import upgrade_explore_trace
 from mailmgr.features.qa.graph import RunResult
 from mailmgr.features.qa.ports import TokenUsage
-from mailmgr.features.qa.runner import error_code, tokens_of
+from mailmgr.features.qa.runner import error_code, failure_of, tokens_of, trace_path_of
 from mailmgr.features.qa.summary_scoring import (
     ANSWER_KINDS,
     SUMMARY_KINDS,
@@ -1250,6 +1250,9 @@ def answer_question(
                 return None
             turn_started = monotonic()
             try:
+                # 실패만 남기는 상세 기록(MAILMGR_QA_TRACE=failed)의 파일 이름. 실패 줄에 경로가 남는다.
+                with suppress(AttributeError):
+                    history.trace_key = f"{q.id}-t{index + 1}"  # type: ignore[attr-defined]
                 result = run_once(turn.question, history)
             except Exception as exc:
                 tokens += tokens_of(exc)
@@ -1300,6 +1303,10 @@ def answer_question(
             **_token_score(tokens),
         )
         row = dict(id=q.id, type=q.type, turns=turns, error=error_code(exc), score=score)
+        if (failure := failure_of(exc)) is not None:
+            row["failure"] = failure
+        if (path := trace_path_of(exc)) is not None:
+            row["trace"] = path
         judged = False
     if q.per_turn:
         score["judge_failed"] = False

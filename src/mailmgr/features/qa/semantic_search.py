@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import Budget, next_strategy
-from mailmgr.features.qa.events import activity_step
+from mailmgr.features.qa.events import activity_step, trace_note
 from mailmgr.features.qa.explore import DATA_BANNER, explore, register_images
 from mailmgr.features.qa.ports import (
     DEFAULT_RATIO,
@@ -428,10 +428,14 @@ def _grade_round(
     ) -> tuple[dict[str, Any] | None, str, str]:
         if events is not None:
             events.append(event)
-        with activity_step(deps.activity, "grade_evidence") as activity:
+        with activity_step(
+            deps.activity, "grade_evidence", trace=deps.trace, agent="semantic_search"
+        ) as activity:
             grade, error, output = _grade_candidates(
                 deps.llm, messages, budget, check_cancel, event if events is not None else None
             )
+            if deps.trace is not None:
+                activity["trace_output"] = dict(grade=grade, error=error or None)
             if grade is None:
                 activity["status"] = "failed"
             elif deps.observe_activity_mails is not None and (grade.get("note") or grade.get("new_query")):
@@ -575,7 +579,9 @@ def semantic_search(
                     search=round_number, conditions=conditions, keyword_only=None, candidates=records
                 )
                 events.append(search_event)
-            with activity_step(deps.activity, "search_evidence", conditions) as activity:
+            with activity_step(
+                deps.activity, "search_evidence", conditions, trace=deps.trace, agent="semantic_search"
+            ) as activity:
                 mail_ids = (
                     deps.read.mail_ids_matching(MailQuery(sender=sender, recipient=recipient, to=to))
                     if has_people
@@ -598,6 +604,12 @@ def semantic_search(
                     )
                 check_cancel()
                 activity["count"] = len(outcome.candidates)
+                if deps.trace is not None:
+                    activity["trace_output"] = dict(
+                        keyword_only=outcome.keyword_only,
+                        candidates=[c.row.mail_id for c in outcome.candidates],
+                        people_filter=None if mail_ids is None else len(mail_ids),
+                    )
             if search_event is not None:
                 search_event["keyword_only"] = outcome.keyword_only
                 for rank, candidate in enumerate(outcome.candidates[:8], 1):
@@ -666,6 +678,7 @@ def semantic_search(
             if budget.time_left() <= 0:
                 return finish("time")
             ledger.use_research()
+            trace_note(deps.trace, "semantic_search", "research", strategy=strategy, new_query=new_query)
             if events is not None:
                 events.append(
                     dict(

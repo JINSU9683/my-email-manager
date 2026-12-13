@@ -338,6 +338,8 @@ class TokenUsage:
 class AttemptUsage:
     tokens: TokenUsage
     context_limit: int
+    # 상세 기록용 시도 정보(실행 기록 한 줄). 메일 글은 없다.
+    detail: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 usage_sink: ContextVar[list[AttemptUsage] | None] = ContextVar("qa_usage_sink", default=None)
@@ -412,6 +414,8 @@ class Deps:
     """질문 화면의 실행 내역. 서브에이전트에는 상위 호출을 연결해 전달한다."""
     observe_activity_mails: Callable[[Iterable[int]], None] | None = None
     """하위 에이전트가 본 메일을 병렬 장부의 결과와 별개로 턴에 연결한다."""
+    trace: Callable[[dict[str, Any]], None] | None = None
+    """턴 상세 기록(서브 에이전트 단계 줄). 메인 그래프가 채운다. 기록을 끄면 러너가 쓰지 않는다."""
 
 
 @dataclass(frozen=True)

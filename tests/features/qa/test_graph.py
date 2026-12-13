@@ -635,7 +635,8 @@ def test_trace_omits_image_bytes():
     observed = ObservedLlm(setup(LlmResult("빨간색", 1, "fake", "fake")).llm, events.append)
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
     observed.call("qa_image", [HumanMessage(content=[{"type": "text", "text": "색은?"}, image])])
-    content = events[0]["messages"][0]["content"]
+    (end,) = [e for e in events if e.get("phase") == "end"]
+    content = end["input"]["messages"][0]["content"]
     assert content[0] == {"type": "text", "text": "색은?"}
     assert "base64" not in json.dumps(events, ensure_ascii=False)
 
@@ -1061,9 +1062,11 @@ def test_parallel_two_searches_end_to_end(monkeypatch):
     assert result.process["stage_calls"]["qa_semantic_search"] == 2
     assert result.answer.outcome == "answered"
     assert "[1]" in result.answer.answer_md and "[2]" in result.answer.answer_md
-    model_trace = [entry for entry in trace if entry.get("stage") == "qa_semantic_search"]
-    assert "질문: 납품" in model_trace[0]["messages"][0]["content"]
-    assert "질문: 단가" in model_trace[1]["messages"][0]["content"]
+    model_trace = [
+        entry for entry in trace if entry.get("stage") == "qa_semantic_search" and entry.get("phase") == "end"
+    ]
+    assert "질문: 납품" in model_trace[0]["input"]["messages"][0]["content"]
+    assert "질문: 단가" in model_trace[1]["input"]["messages"][0]["content"]
 
 
 def test_parallel_one_failure_preserves_message_pairs():

@@ -6,7 +6,7 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from threading import Event, RLock, Thread, Timer, current_thread, get_ident
@@ -48,14 +48,17 @@ from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.domain.ledger import Ledger
 from mailmgr.features.qa.domain.limits import FINAL_GRACE_S, Budget
 from mailmgr.features.qa.events import EventBuffer
+from mailmgr.features.qa.failure import Failure, classify
 from mailmgr.features.qa.graph import ObservedLlm, RunResult, main_addendum, run
 from mailmgr.features.qa.ports import DEFAULT_RATIO, ContextConfig, Deps, MainContext, QaReadPort, TokenUsage
 from mailmgr.features.qa.route import PREVIOUS_ANSWER_CHARS
 from mailmgr.features.qa.schema import CHAT_DB_FILE
 from mailmgr.features.qa.settings import (
+    AGENT_STAGES,
     Limits,
     QaRoutes,
     load_limits,
+    load_trace_enabled,
     qa_route,
     remote_routes,
     use_remote_routes,
@@ -72,6 +75,8 @@ from mailmgr.features.qa.transcript import (
 from mailmgr.features.qa.verify import VerifyFailed
 
 logger = logging.getLogger(__name__)
+# 턴 기록을 마칠 때 상세 기록 폴더를 다시 정리하는 간격(초). 그 사이에는 쓴 크기만 더해 상한을 본다.
+TRACE_PRUNE_EVERY = 600.0
 question_cancelled: ContextVar[Callable[[], bool] | None] = ContextVar("question_cancelled", default=None)
 
 
@@ -92,6 +97,9 @@ class _Execution:
     events: EventBuffer = field(default_factory=EventBuffer)
     ledger: Ledger | None = None
     context: MainContext | None = None
+    # 상세 기록과 실패 진단(기록을 꺼도 진단은 센다). 실패 원인은 끝낸 쪽이 남긴다.
+    recorder: trace.Recorder | None = None
+    failure: dict[str, Any] | None = None
     # 이 실행의 LLM 누적을 읽는 함수와 시작 시점 기준값. 같은 LLM 객체를 여러 실행이 써도 차이만 센다.
     usage: Callable[[], TokenUsage] | None = None
     baseline: TokenUsage = field(default_factory=TokenUsage)
@@ -138,6 +146,32 @@ def error_code(exc: Exception) -> str:
     if isinstance(exc, VerifyFailed):
         return "verify_failed"
     return "internal"
+
+
+def failure_of(exc: BaseException) -> dict[str, Any] | None:
+    """run_once가 실패한 실행에 붙여 둔 실패 원인. 없으면 None이다."""
+    value = getattr(exc, "qa_failure", None)
+    return value if isinstance(value, dict) else None
+
+
+def trace_path_of(exc: BaseException) -> str | None:
+    value = getattr(exc, "qa_trace", None)
+    return value if isinstance(value, str) else None
+
+
+def _failure(execution: "_Execution", exc: BaseException, code: str) -> dict[str, Any]:
+    recorder = execution.recorder
+    stage, span, span_exception = recorder.context() if recorder is not None else (None, None, None)
+    return classify(
+        exc,
+        code,
+        stage=stage,
+        span=span,
+        last_ok_span=recorder.last_ok_span if recorder is not None else None,
+        span_exception=span_exception,
+        causes=_failure_causes(exc),
+        at=_failure_location(exc),
+    ).as_dict()
 
 
 def _failure_location(exc: BaseException, frames: int = 6) -> str:
@@ -187,6 +221,11 @@ class QaRunner:
         self.config = config or default_config_store()
         self.activity, self.lock = activity, RLock()
         self.parallel_allowed = parallel_allowed
+        self.trace_max_total = trace.MAX_TOTAL_BYTES
+        self.trace_prune_every = TRACE_PRUNE_EVERY
+        self._trace_lock = RLock()
+        self._trace_total = 0
+        self._trace_pruned_at = monotonic()
         self._requests: dict[int, _Execution] = {}
         self._manual: dict[int, _Execution] = {}
         self._evaluation: _Evaluation | None = None
@@ -196,8 +235,12 @@ class QaRunner:
         self.compact_prompt: str | None = None
         store = self._store()
         try:
+            with closing(store.reader()) as conn:
+                running = persistence.running_turn_ids(conn)
+            # 파일 일은 쓰기 트랜잭션 밖에서 한다(응답성 지침).
+            last_ok = {tid: trace.close_interrupted(self.data_dir, tid) for tid in running}
             with store.batch() as conn:
-                persistence.fail_interrupted(conn)
+                persistence.fail_interrupted(conn, last_ok)
             self._prune(store)
         finally:
             store.close()
@@ -215,9 +258,36 @@ class QaRunner:
     def _prune(self, store: Store) -> None:
         conn = store.reader()
         try:
-            trace.prune(self.data_dir, {r[0] for r in conn.execute("SELECT id FROM qa_turn")})
+            live = {r[0] for r in conn.execute("SELECT id FROM qa_turn")}
         finally:
             conn.close()
+        total = trace.prune(self.data_dir, live, max_total=self.trace_max_total)
+        with self._trace_lock:
+            self._trace_total, self._trace_pruned_at = total, monotonic()
+
+    def _note_trace(self, written: int) -> None:
+        """기록을 마친 턴·문항 뒤(실행 스레드)에 상한을 본다. 서버를 며칠 켜 두어도 상한을 지킨다.
+
+        매번 폴더를 훑지 않도록 마지막 정리 뒤 간격이 지났거나, 마지막 정리 크기에 그 뒤 쓴 크기를 더해
+        상한을 넘을 때만 정리한다. 정리 실패는 질문을 멈추지 않는다.
+        """
+        with self._trace_lock:
+            self._trace_total += written
+            due = (
+                self._trace_total > self.trace_max_total
+                or monotonic() - self._trace_pruned_at >= self.trace_prune_every
+            )
+            if not due:
+                return
+            self._trace_pruned_at = monotonic()  # 같은 때 끝난 다른 턴이 겹쳐 정리하지 않게
+        try:
+            store = self._store()
+            try:
+                self._prune(store)
+            finally:
+                store.close()
+        except Exception as error:
+            logger.warning("qa_trace_prune_failed exception=%s", type(error).__name__)
 
     def busy(self) -> bool:
         with self.lock:
@@ -727,13 +797,71 @@ class QaRunner:
             execution.cancel.set()
             if execution.turn_id is None:
                 return
+            failure = _failure(execution, TimeoutError("timeout"), "timeout")
+            failure.update(exception="-", at="-")
+            execution.failure = failure
             store = self._store()
             try:
                 with store.batch() as conn:
-                    persistence.fail_turn(conn, execution.turn_id, "timeout", tokens=execution.tokens())
-                    self._save_events(conn, execution, "failed", "timeout")
+                    persistence.fail_turn(
+                        conn, execution.turn_id, "timeout", tokens=execution.tokens(), failure=failure
+                    )
+                    self._save_events(conn, execution, "failed", "timeout", failure=failure)
             finally:
                 store.close()
+
+    def _recorder(self, execution: _Execution, deps: Deps, history: Sequence[Turn]) -> trace.Recorder:
+        mode = trace.mode(load_trace_enabled(self.config))
+        path: Path | None = None
+        if execution.turn_id is not None:
+            path = trace.turn_path(self.data_dir, execution.turn_id)
+        elif isinstance(key := getattr(history, "trace_key", None), str):
+            path = trace.eval_path(self.data_dir, key)
+            # 평가 실행은 문항이 수백 개라 설정과 상관없이 실패한 문항만 남긴다(환경 변수가 있으면 그 값).
+            mode = trace.env_mode() or "failed"
+        secrets = getattr(deps.llm, "secret_values", None)
+        return trace.Recorder(path, mode, secrets=secrets() if callable(secrets) else ())
+
+    def _stage_summary(self) -> dict[str, Any]:
+        stages: dict[str, Any] = {}
+        for stage in AGENT_STAGES:
+            try:
+                value, endpoint = qa_route(self.config, stage)
+            except (KeyError, OSError, TypeError, ValueError):
+                continue
+            stages[stage] = dict(
+                endpoint=endpoint.name,
+                model=value.model,
+                num_ctx=value.num_ctx,
+                thinking=value.thinking,
+                tool_mode=value.tool_mode,
+            )
+        return stages
+
+    @staticmethod
+    def _end_entry(
+        execution: _Execution,
+        status: str,
+        *,
+        error: str | None = None,
+        failure: dict[str, Any] | None = None,
+        result: RunResult | None = None,
+    ) -> dict[str, Any]:
+        tokens = execution.tokens().as_dict()
+        entry: dict[str, Any] = dict(
+            status=status,
+            error=error,
+            failure=failure,
+            seconds=round(monotonic() - execution.started, 3),
+            tokens=tokens,
+        )
+        if result is not None:
+            entry.update(
+                main_calls=result.main_calls,
+                model_calls=result.llm_calls,
+                answer_chars=len(result.answer.answer_md),
+            )
+        return entry
 
     def _execute(
         self,
@@ -810,23 +938,36 @@ class QaRunner:
                     with closing(self._store()) as chat, chat.batch() as conn:
                         persistence.save_process(conn, execution.turn_id, {"disabled": disabled})
                 execution.usage, execution.baseline = deps.llm.usage, deps.llm.usage()
-            writer = trace.Writer(self.data_dir, execution.turn_id) if execution.turn_id is not None else None
+            recorder = execution.recorder = self._recorder(execution, deps, history)
+            recorder.record(
+                dict(
+                    kind="turn_start",
+                    span="turn",
+                    parent=None,
+                    turn_id=execution.turn_id,
+                    question=question,
+                    followup=bool(history) or bool(dialogue is not None and dialogue.messages),
+                    limits=asdict(limits),
+                    stages=self._stage_summary(),
+                    mode=recorder.mode,
+                )
+            )
 
             def detail(value: dict[str, Any]) -> None:
-                if writer is None or not trace.enabled() or execution.cancel.is_set():
-                    return
-                if value.get("kind") == "model":
+                if recorder.writing and value.get("kind") == "model" and value.get("phase") == "end":
+                    # 게이트웨이가 붙이는 단계 시스템 프롬프트도 보낸 그대로 보이게 앞에 둔다.
+                    source = value["input"]
                     prompt = qa_route(self.config, value["stage"])[0].system_prompt
-                    messages = value["messages"]
+                    messages = source["messages"]
                     if value["stage"] == "qa_main" and messages and messages[0]["type"] == "system":
                         prompt = "\n\n".join(filter(None, (prompt, messages[0]["content"])))
                         messages = messages[1:]
                     if prompt:
                         value = {
                             **value,
-                            "messages": [SystemMessage(prompt).model_dump(), *messages],
+                            "input": {**source, "messages": [SystemMessage(prompt).model_dump(), *messages]},
                         }
-                writer.write(value)
+                recorder.record(value)
 
             def observe_context(ctx: MainContext) -> None:
                 with self.lock:
@@ -910,7 +1051,41 @@ class QaRunner:
             if set(result.answer.mail_ids) - {r.mail_id for r in deps.read.rows(result.answer.mail_ids)}:
                 raise SourceGone()
             process = {**result.process, "disabled": disabled} if disabled else result.process
-            return replace(result, process=process, tokens=execution.tokens())
+            done = replace(result, process=process, tokens=execution.tokens())
+            if execution.turn_id is None and execution.recorder is not None:
+                end = self._end_entry(execution, "done", result=done)
+                kept = execution.recorder.finish(end, failed=False)
+                self._note_trace(execution.recorder.size if kept is not None else 0)
+            return done
+        except InterruptedError:
+            if execution.turn_id is None and execution.recorder is not None:
+                kept = execution.recorder.finish(self._end_entry(execution, "stopped"), failed=False)
+                self._note_trace(execution.recorder.size if kept is not None else 0)
+            raise
+        except Exception as exc:
+            code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
+            failure = _failure(execution, exc, code)
+            exc.qa_failure = failure  # type: ignore[attr-defined]
+            failed_recorder = execution.recorder
+            if failed_recorder is not None:
+                failed_recorder.record(
+                    dict(
+                        kind="error",
+                        span=failure["span"] or "turn",
+                        exception=type(exc).__name__,
+                        message=str(exc)[:2000],
+                        traceback="".join(traceback.format_exception(exc)),
+                        recovered=False,
+                    )
+                )
+                if execution.turn_id is None:
+                    path = failed_recorder.finish(
+                        self._end_entry(execution, "failed", error=code, failure=failure), failed=True
+                    )
+                    if path is not None:
+                        exc.qa_trace = str(path)  # type: ignore[attr-defined]
+                    self._note_trace(failed_recorder.size if path is not None else 0)
+            raise
         finally:
             question_cancelled.reset(cancel_token)
             with self.lock:
@@ -1041,8 +1216,13 @@ class QaRunner:
                     if not persistence.save_observed_sources(
                         conn, tid, execution.events.mail_ids.union(sources), mail_exists=exists
                     ):
-                        persistence.fail_turn(conn, tid, "source_gone", tokens=execution.tokens())
-                        self._save_events(conn, execution, "failed", "source_gone")
+                        execution.failure = Failure(
+                            "turn.source_gone", "source_gone", cause="출처 메일 없음"
+                        ).as_dict()
+                        persistence.fail_turn(
+                            conn, tid, "source_gone", tokens=execution.tokens(), failure=execution.failure
+                        )
+                        self._save_events(conn, execution, "failed", "source_gone", failure=execution.failure)
                     else:
                         saved = persistence.finish_turn(
                             conn,
@@ -1062,38 +1242,57 @@ class QaRunner:
         except Exception as exc:
             code = "source_gone" if isinstance(exc, SourceGone) else error_code(exc)
             detail = exc.reason if isinstance(exc, VerifyFailed) and exc.reason else None
+            failed = failure_of(exc) or _failure(execution, exc, code)
+            execution.failure = failed
             # 메시지에는 질문·메일 내용이 섞일 수 있어 종류와 위치만 남긴다(SECURITY.md).
             # server.log의 SafeFormatter는 메시지를 버리고 정해진 항목만 쓰므로 항목으로 넘긴다.
             failure = {
                 "turn_id": tid,
                 "category": code,
+                "code": failed["code"],
+                "stage": failed["stage"] or "-",
+                "span": failed["span"] or "-",
                 "exception_type": type(exc).__name__,
                 "causes": _failure_causes(exc),
                 "stack_summary": _failure_location(exc),
                 "detail": detail or "-",
             }
             logger.warning(
-                "qa_turn_failed turn_id=%(turn_id)d error=%(category)s exception=%(exception_type)s "
-                "causes=%(causes)s at=%(stack_summary)s detail=%(detail)s",
+                "qa_turn_failed turn_id=%(turn_id)d error=%(category)s code=%(code)s stage=%(stage)s "
+                "span=%(span)s exception=%(exception_type)s causes=%(causes)s at=%(stack_summary)s "
+                "detail=%(detail)s",
                 failure,
                 extra={"safe_event": "qa_turn_failed", **failure},
             )
+            if execution.recorder is not None and failure_of(exc) is None:
+                try:
+                    execution.recorder.record(
+                        dict(
+                            kind="error",
+                            span="turn",
+                            exception=type(exc).__name__,
+                            message=str(exc)[:2000],
+                            traceback="".join(traceback.format_exception(exc)),
+                            recovered=False,
+                        )
+                    )
+                except OSError:
+                    logger.warning("qa_trace_not_saved turn_id=%d", tid)
             try:
-                trace.Writer(self.data_dir, tid).write(
-                    {"kind": "error", "error": code, "traceback": "".join(traceback.format_exception(exc))}
-                )
-            except OSError:
-                logger.warning("qa_trace_not_saved turn_id=%d", tid)
-            with store.batch() as conn:
-                persistence.fail_turn(conn, tid, code, tokens=execution.tokens())
-                self._save_events(conn, execution, "failed", code, detail=detail)
+                with store.batch() as conn:
+                    persistence.fail_turn(conn, tid, code, tokens=execution.tokens(), failure=failed)
+                    self._save_events(conn, execution, "failed", code, detail=detail, failure=failed)
+            except Exception as error:  # 끝 기록 실패도 턴을 끝내야 스트림이 닫힌다
+                logger.warning("qa_turn_end_not_saved turn_id=%d exception=%s", tid, type(error).__name__)
         finally:
             try:
                 with self.lock, store.batch() as conn:
                     turn = persistence.get_turn(conn, tid)
                     if turn is not None and turn["status"] != "running":
                         if not execution.events.finished:
-                            self._save_events(conn, execution, turn["status"], turn.get("error"))
+                            self._save_events(
+                                conn, execution, turn["status"], turn.get("error"), failure=execution.failure
+                            )
                         # 중지·시간 초과 뒤에 끝난 호출의 토큰과 문맥까지 끝난 턴에 맞춘다.
                         if execution.usage is not None:
                             persistence.save_tokens(conn, tid, execution.tokens())
@@ -1101,6 +1300,9 @@ class QaRunner:
                             persistence.save_context(conn, tid, execution.context)
             except Exception:
                 logger.warning("qa_turn_tokens_not_saved turn_id=%d", tid)
+            if not execution.events.finished:
+                self._close_failed(execution, tid, store)
+            self._finish_trace(execution, tid, store)
             store.close()
             mail_store.close()
             # 내용·예외 메시지·도구 인자를 로그에 전달하지 않는다.
@@ -1228,6 +1430,51 @@ class QaRunner:
                 self._reap_evaluation()
                 self._dispatch()
 
+    def _close_failed(self, execution: _Execution, tid: int, store: Store) -> None:
+        """끝 기록이 실패해 end 사건이 없을 때: 최소 end 사건을 남기고 턴을 실패로 닫는다.
+
+        화면 스트림은 end 사건이나 끝난 상태를 보고 닫힌다. 둘 다 없으면 실행이 끝나도
+        스트림이 영원히 기다린다.
+        """
+        failure = Failure("internal.exception", "internal", cause="종료 기록 실패").as_dict()
+        execution.failure = failure
+        execution.events.close_failed(failure)
+        try:
+            with store.batch() as conn:
+                persistence.fail_turn(conn, tid, "internal", tokens=execution.tokens(), failure=failure)
+                turn = persistence.get_turn(conn, tid)
+                process = turn["process"] if turn else {}
+                persistence.save_process(conn, tid, {**process, **execution.events.snapshot()})
+        except Exception as error:  # DB까지 막히면 다음 서버 시작의 중단 처리가 닫는다
+            logger.warning("qa_turn_close_not_saved turn_id=%d exception=%s", tid, type(error).__name__)
+
+    def _finish_trace(self, execution: _Execution, tid: int, store: Store) -> None:
+        """턴 기록의 끝 줄. 출처 메일이 사라진 턴은 기록을 지운다(사라진 메일의 글이 남지 않게)."""
+        recorder = execution.recorder
+        if recorder is None:
+            return
+        try:
+            with closing(store.reader()) as conn:
+                turn = persistence.get_turn(conn, tid)
+            status = turn["status"] if turn is not None else "failed"
+            error = turn.get("error") if turn is not None else None
+            failure = (turn.get("failure") if turn is not None else None) or execution.failure
+            entry = self._end_entry(execution, status, error=error, failure=failure)
+            if turn is not None:
+                entry.update(
+                    main_calls=turn.get("main_calls"),
+                    model_calls=turn.get("llm_calls"),
+                    answer_chars=len(turn.get("answer_md") or ""),
+                )
+            kept = recorder.finish(entry, failed=status == "failed")
+            if turn is None or error == "source_gone":
+                trace.remove(self.data_dir, [tid])
+                kept = None
+        except Exception:
+            logger.warning("qa_trace_not_saved turn_id=%d", tid)
+            return
+        self._note_trace(recorder.size if kept is not None else 0)
+
     def _save_events(
         self,
         conn: Any,
@@ -1237,6 +1484,7 @@ class QaRunner:
         *,
         process: dict[str, Any] | None = None,
         detail: str | None = None,
+        failure: dict[str, Any] | None = None,
     ) -> None:
         observed_mails = execution.events.stop_recording()
         missing_sources = False
@@ -1254,7 +1502,12 @@ class QaRunner:
                 status, error = "failed", "source_gone"
                 persistence.invalidate_source(conn, execution.turn_id)
                 execution.events.redact()
-        execution.events.end(status, error, detail)
+        if error == "source_gone" and (failure is None or failure.get("code") != "turn.source_gone"):
+            failure = Failure("turn.source_gone", "source_gone", cause="출처 메일 없음").as_dict()
+            execution.failure = failure
+            if execution.turn_id is not None:
+                persistence.save_failure(conn, execution.turn_id, failure)
+        execution.events.end(status, error, detail, failure)
         if execution.turn_id is not None:
             if process is None:
                 turn = persistence.get_turn(conn, execution.turn_id)
