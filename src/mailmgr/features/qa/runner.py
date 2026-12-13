@@ -146,6 +146,15 @@ def _failure_location(exc: BaseException, frames: int = 6) -> str:
     return " < ".join(f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in reversed(stack))
 
 
+def failure_summary(exc: BaseException) -> dict[str, str]:
+    """예외 메시지 없이 종류·감싼 예외 종류·위치만 돌려준다(메시지에 질문·메일 내용이 섞일 수 있다)."""
+    return {
+        "exception_type": type(exc).__name__,
+        "causes": _failure_causes(exc),
+        "stack_summary": _failure_location(exc),
+    }
+
+
 def _failure_causes(exc: BaseException) -> str:
     """감싼 예외의 종류만 바깥에서 안쪽 순서로 잇는다."""
     names: list[str] = []

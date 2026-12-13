@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import logging
 import os
 import sys
 import time
@@ -1023,8 +1024,21 @@ def _qa_eval(args: argparse.Namespace) -> int:
     except evaluation.QaFileError as exc:
         print(f"답변 평가에 실패했습니다: {exc}", file=sys.stderr)
         return 1
-    except Exception:
-        print("답변 평가에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요", file=sys.stderr)
+    except Exception as exc:
+        from mailmgr.features.qa.runner import failure_summary
+
+        # 메시지는 남기지 않고 종류·위치만 남긴다. 예전에는 문구만 남아 원인을 알 수 없었다(2026-12-13).
+        failure = failure_summary(exc)
+        logging.getLogger(__name__).error(
+            "qa_eval_failed exception=%(exception_type)s causes=%(causes)s at=%(stack_summary)s",
+            failure,
+            extra={"safe_event": "qa_eval_failed", **failure},
+        )
+        print(
+            "답변 평가에 실패했습니다. 문항·보고서 파일과 설정을 확인하세요"
+            f" ({failure['exception_type']} [{failure['causes']}] {failure['stack_summary']})",
+            file=sys.stderr,
+        )
         return 1
 
 

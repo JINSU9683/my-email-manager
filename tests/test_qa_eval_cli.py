@@ -1071,3 +1071,22 @@ def test_auto_lanes_log_changes_beside_report_and_judge_on_start_lanes(
 def test_auto_lanes_are_only_for_qa_eval(eval_store):
     with pytest.raises(cli._QaEndpointSelectionError, match="qa eval"):
         cli._qa_answer_lanes("first:auto", eval_store.config)
+
+
+def test_unexpected_failure_reports_exception_type_and_location_without_message(
+    repeat_cli, tmp_path, monkeypatch, capsys
+):
+    from mailmgr.features.qa import evaluation
+
+    invoke, _, _ = repeat_cli
+
+    def broken(*args, **kwargs):
+        raise KeyError("비밀 메일 본문")
+
+    monkeypatch.setattr(evaluation, "finish", broken)
+    with pytest.raises(SystemExit):
+        invoke("--report", tmp_path / "R.jsonl")
+    err = capsys.readouterr().err
+    line = next(x for x in err.splitlines() if x.startswith("답변 평가에 실패했습니다"))
+    assert "KeyError" in line and "test_qa_eval_cli.py" in line and "broken" in line
+    assert "비밀 메일 본문" not in err
