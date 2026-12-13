@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -24,8 +25,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache, partial
-from threading import Thread, current_thread
-from typing import Any, cast
+from threading import Lock, Thread, current_thread
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -90,6 +91,63 @@ def parallel_evaluation_calls() -> Iterator[Thread]:
 
 # 연결 시험에서 모델 하나에 주는 시간(초). 큰 모델 하나에 전체 시험이 묶이지 않게 한다.
 CONNECTION_TEST_TIMEOUT = 30.0
+
+
+type CallOutcome = Literal["ok", "rate_limited", "timeout", "server_error", "other"]
+
+
+@dataclass(frozen=True)
+class CallSignal:
+    """모델 호출 시도 하나의 결과(평가 칸 자동 조정용). 메시지·응답 글은 담지 않는다."""
+
+    endpoint: str
+    outcome: CallOutcome
+    # 보낸 시각(time.monotonic, 우리 쪽 분당 한도 대기를 뺀 값)과 보낸 뒤 걸린 초.
+    started: float
+    seconds: float
+    output_tokens: int | None
+
+
+_call_observers: list[Callable[[CallSignal], None]] = []
+_observers_lock = Lock()
+
+
+@contextmanager
+def observe_calls(observer: Callable[[CallSignal], None]) -> Iterator[None]:
+    """이 블록 동안 모든 스레드의 모델 호출 시도 결과를 observer에 넘긴다.
+
+    관찰자가 없으면 아무것도 하지 않는다(호출 동작은 바뀌지 않는다).
+    """
+    with _observers_lock:
+        _call_observers.append(observer)
+    try:
+        yield
+    finally:
+        with _observers_lock:
+            _call_observers.remove(observer)
+
+
+def _call_outcome(status: str, exc: BaseException | None, http_429_count: int) -> CallOutcome:
+    if http_429_count or isinstance(exc, RateLimited):
+        return "rate_limited"
+    if status == "done":
+        return "ok"
+    if exc is None:
+        return "other"
+    if _timeout(exc) or any(_timeout(cause) for cause in (exc.__cause__, exc.__context__) if cause):
+        return "timeout"
+    code = http_status(exc)
+    return "server_error" if code is not None and code >= 500 else "other"
+
+
+def _notify_call(signal: CallSignal) -> None:
+    with _observers_lock:
+        observers = list(_call_observers)
+    for observer in observers:
+        try:
+            observer(signal)
+        except Exception as error:  # 관찰자 실패가 모델 호출로 번지지 않게 한다
+            logging.getLogger(__name__).warning("llm_call_observer_failed exception=%s", type(error).__name__)
 
 
 @dataclass(frozen=True)
@@ -845,6 +903,8 @@ class LlmCall:
 
         while attempt <= attempts:
             started, text, status, error = now_utc(), "", "done", None
+            sent_clock = time.monotonic()
+            caught: BaseException | None = None
             usage: dict[str, Any] = {}
             tool_calls: tuple[ToolCall, ...] = ()
             rejected: tuple[str, ...] = ()
@@ -928,7 +988,9 @@ class LlmCall:
                     exc.runs = sent
                     raise
                 stop, status, error = exc, "failed", "RateLimited"
+                caught = exc
             except Exception as exc:
+                caught = exc
                 streaming_fallback = isinstance(exc, _StreamingUnsupported)
                 # OpenAI 호환 SDK는 출력 한도에서 잘린 응답을 예외로 알린다.
                 cut = cut or type(exc).__name__ == "LengthFinishReasonError"
@@ -980,6 +1042,17 @@ class LlmCall:
             )
             run_id = record(row)
             sent.append(row)
+            if _call_observers:
+                sent_at = sent_clock + stats.waited_seconds
+                _notify_call(
+                    CallSignal(
+                        ep.name,
+                        _call_outcome(status, caught, stats.http_429_count),
+                        sent_at,
+                        max(0.0, time.monotonic() - sent_at),
+                        usage.get("output_tokens"),
+                    )
+                )
             if streaming_fallback:
                 continue
             if interrupted:

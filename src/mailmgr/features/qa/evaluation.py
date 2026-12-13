@@ -21,8 +21,10 @@ from typing import Any, Literal
 
 from mailmgr.core.evidence import EvidenceAliases, matched_ids
 from mailmgr.core.llm.config import swapped_endpoints
+from mailmgr.core.llm.gateway import observe_calls
 from mailmgr.core.store import now_utc
 from mailmgr.core.store.quote_links import restored_carriers
+from mailmgr.features.qa.adaptive_lanes import AdaptiveLanes
 from mailmgr.features.qa.domain.answer import Citation, parse_draft
 from mailmgr.features.qa.domain.context import Turn
 from mailmgr.features.qa.evaluation_text import judge_json, normalize, strip_citations
@@ -964,11 +966,15 @@ class AnswerBatch:
 
 @dataclass(frozen=True)
 class AnswerLanes:
-    """연결 이름은 실제 실행 칸 수만큼 반복한다."""
+    """연결 이름은 실제 실행 칸 수만큼 반복한다.
+
+    자동 칸이면 최대 칸 수만큼 반복하고 adaptive가 동시에 도는 문항 수를 정한다.
+    """
 
     endpoints: tuple[str, ...]
     source: str
     stages: frozenset[str]
+    adaptive: AdaptiveLanes | None = None
 
 
 SLOW_LANE_PROGRESS = 0.8
@@ -1124,58 +1130,78 @@ def collect_answers(
             cancelled.set()
             raise
 
+    adaptive = lanes.adaptive if lanes is not None else None
+
     def drain(endpoint: str | None) -> None:
-        nonlocal done, report_upgraded
         while True:
-            with guard:
-                if stopping():
+            # 자동 칸: 돌고 있는 문항이 지금 칸 수보다 적을 때만 새 문항을 가져간다(돌던 문항은 끊지 않는다).
+            if adaptive is not None and not adaptive.acquire(stopping):
+                return
+            try:
+                if not take(endpoint):
                     return
-                if endpoint is not None and len(set(endpoints)) > 1:
-                    slow = speed.slow(endpoint, done, len(selected))
-                    if slow is not None:
-                        if endpoint not in speed.blocked:
-                            speed.blocked.add(endpoint)
-                            print(
-                                f"느린 연결 {endpoint}(분당 {slow[0]:.1f}회, 중위 {slow[1]:.1f}회)은 "
-                                "남은 문항을 받지 않습니다",
-                                file=sys.stderr,
-                            )
-                        return
-                    speed.start(endpoint)
-                q = next(pending, None)
-                if q is None:
-                    return
-                restored = rows.get(q.id)
-            if restored is not None:
-                row = restored
-                upgraded = restore(q, row)
-            else:
-                result = answer(q, stopping)
-                if result is None:
-                    return
-                row = result
+            finally:
+                if adaptive is not None:
+                    adaptive.release()
+
+    def take(endpoint: str | None) -> bool:
+        """문항 하나를 맡아 끝낸다. 더 맡을 문항이 없거나 멈춰야 하면 False."""
+        nonlocal done, report_upgraded
+        with guard:
+            if stopping():
+                return False
+            if endpoint is not None and len(set(endpoints)) > 1:
+                slow = speed.slow(endpoint, done, len(selected))
+                if slow is not None:
+                    if endpoint not in speed.blocked:
+                        speed.blocked.add(endpoint)
+                        print(
+                            f"느린 연결 {endpoint}(분당 {slow[0]:.1f}회, 중위 {slow[1]:.1f}회)은 "
+                            "남은 문항을 받지 않습니다",
+                            file=sys.stderr,
+                        )
+                    return False
+                speed.start(endpoint)
+            q = next(pending, None)
+            if q is None:
+                return False
+            restored = rows.get(q.id)
+        if restored is not None:
+            row = restored
+            upgraded = restore(q, row)
+        else:
+            if adaptive is not None:
+                adaptive.started()
+            result = answer(q, stopping)
+            if result is None:
+                return False
+            row = result
+            if endpoint is not None:
+                row["endpoint"] = endpoint
+            upgraded = False
+        with guard:
+            if stopping():
+                return False
+            report_upgraded |= upgraded
+            if restored is None:
                 if endpoint is not None:
-                    row["endpoint"] = endpoint
-                upgraded = False
-            with guard:
-                if stopping():
-                    return
-                report_upgraded |= upgraded
-                if restored is None:
-                    if endpoint is not None:
-                        speed.record(endpoint, row_calls(row))
-                    rows[q.id] = row
-                    if output:
-                        prepare_report(q, row)
-                        output.write(json.dumps(row, ensure_ascii=False) + "\n")
-                        output.flush()
-                done += 1
-                progress(dict(done=done, total=len(selected)))
+                    speed.record(endpoint, row_calls(row))
+                rows[q.id] = row
+                if output:
+                    prepare_report(q, row)
+                    output.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    output.flush()
+            done += 1
+            progress(dict(done=done, total=len(selected)))
+        return True
 
     output = report.open("a" if resume else "w", encoding="utf-8") if report else None
     try:
         if len(endpoints) > 1:
-            with ThreadPoolExecutor(max_workers=len(endpoints), thread_name_prefix="qa-answer") as pool:
+            with (
+                observe_calls(adaptive.observe) if adaptive is not None else nullcontext(),
+                ThreadPoolExecutor(max_workers=len(endpoints), thread_name_prefix="qa-answer") as pool,
+            ):
                 try:
                     running = {pool.submit(work, endpoint) for endpoint in endpoints}
                     while running:

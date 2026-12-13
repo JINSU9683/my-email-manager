@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
     from mailmgr.app.search_runtime import SearchRuntime
     from mailmgr.core.config import ConfigStore
+    from mailmgr.features.qa.adaptive_lanes import AdaptiveLanes
     from mailmgr.features.qa.evaluation import AnswerLanes
 
 SEARCH_WARMUP_WAIT_S = 120
@@ -761,14 +762,59 @@ def _qa_selected_endpoints(value: str, known: dict[str, Endpoint]) -> tuple[str,
     return endpoints
 
 
-def _qa_answer_lanes(value: str | None, config: ConfigStore) -> AnswerLanes | None:
+def _qa_auto_lanes(value: str) -> tuple[str, int, int] | None:
+    """`이름:auto` 또는 `이름:auto(a-b)` 한 항목이면 (이름·패턴, 최소, 최대)."""
+    from mailmgr.features.qa.adaptive_lanes import parse_auto
+
+    items = [item.strip() for item in value.split(",")]
+    found = []
+    for item in items:
+        pattern, _, count = item.partition(":")
+        try:
+            bounds = parse_auto(count)
+        except ValueError as exc:
+            raise _QaEndpointSelectionError(str(exc)) from None
+        if bounds is not None:
+            found.append((pattern, *bounds))
+    if not found:
+        return None
+    if len(items) > 1:
+        raise _QaEndpointSelectionError("자동 칸(auto)은 연결 하나에만 씁니다. 다른 항목과 섞지 마세요")
+    return found[0]
+
+
+def _qa_answer_lanes(
+    value: str | None, config: ConfigStore, *, auto_log: Path | None = None, allow_auto: bool = False
+) -> AnswerLanes | None:
+    """평가 칸. allow_auto면 `이름:auto`로 칸 수를 자동 조정하고 바뀐 칸을 auto_log와 표준 오류에 남긴다."""
     from mailmgr.app.qa import JUDGE_STAGES, is_local_qa_endpoint
+    from mailmgr.features.qa.adaptive_lanes import AdaptiveLanes
     from mailmgr.features.qa.evaluation import AnswerLanes
 
     if value is None:
         return None
     known = {ep.name: ep for ep in list_endpoints(config)}
-    endpoints = _qa_selected_endpoints(value, known)
+    adaptive: AdaptiveLanes | None = None
+    auto = _qa_auto_lanes(value)
+    if auto is not None:
+        if not allow_auto:
+            raise _QaEndpointSelectionError("자동 칸(auto)은 qa eval에서만 쓸 수 있습니다")
+        pattern, low, high = auto
+        names = set(_qa_selected_endpoints(pattern, known))
+        if len(names) != 1:
+            raise _QaEndpointSelectionError("자동 칸(auto)은 연결 하나에만 쓸 수 있습니다")
+        name = names.pop()
+
+        def log(line: str) -> None:
+            print(f"평가 칸 변경: {line}", file=sys.stderr)
+            if auto_log is not None:
+                with auto_log.open("a", encoding="utf-8") as stream:
+                    stream.write(line + "\n")
+
+        adaptive = AdaptiveLanes(name, low, high, log=log)
+        endpoints: tuple[str, ...] = (name,) * high
+    else:
+        endpoints = _qa_selected_endpoints(value, known)
     remote_stages = {
         stage.stage: stage.endpoint
         for stage in list_stages(config)
@@ -784,7 +830,16 @@ def _qa_answer_lanes(value: str | None, config: ConfigStore) -> AnswerLanes | No
         )
     if len(sources) > 1:
         raise _QaEndpointSelectionError("질문 단계가 서로 다른 원격 연결을 사용합니다. 하나로 설정하세요")
-    return AnswerLanes(endpoints, sources.pop(), frozenset(remote_stages))
+    return AnswerLanes(endpoints, sources.pop(), frozenset(remote_stages), adaptive)
+
+
+def _judge_lanes(lanes: AnswerLanes | None) -> tuple[str, ...]:
+    """외부 채점 칸. 자동 칸이면 최대 칸 수가 아니라 시작 칸 수로 채점한다."""
+    if lanes is None:
+        return ()
+    if lanes.adaptive is not None:
+        return lanes.endpoints[: lanes.adaptive.limit]
+    return lanes.endpoints
 
 
 def _warmup_qa_search(runtime: SearchRuntime) -> None:
@@ -839,7 +894,20 @@ def _qa_eval(args: argparse.Namespace) -> int:
             cleanup.callback(store.close)
             eval_store = open_eval_store(settings.data_dir, settings.config_dir)
             cleanup.callback(eval_store.close)
-            lanes = _qa_answer_lanes(args.endpoints, store.config)
+            auto_log = args.report.with_name(f"{args.report.stem}.lanes.log") if args.report else None
+            lanes = _qa_answer_lanes(args.endpoints, store.config, auto_log=auto_log, allow_auto=True)
+            if lanes is not None and (adaptive := lanes.adaptive) is not None:
+                begun = datetime.now().astimezone().isoformat(timespec="seconds")
+                adaptive.log(f"{begun} {adaptive.endpoint} 시작 {adaptive.limit}칸")
+
+                def lane_summary(lanes_used: AdaptiveLanes = adaptive) -> None:
+                    lanes_used.close()
+                    print(lanes_used.summary())
+                    if auto_log is not None:
+                        with auto_log.open("a", encoding="utf-8") as stream:
+                            stream.write(lanes_used.summary() + "\n")
+
+                cleanup.callback(lane_summary)
             conn = store.reader()
             try:
                 questions = evaluation.load_questions(
@@ -878,7 +946,7 @@ def _qa_eval(args: argparse.Namespace) -> int:
             # 채점 단계는 `--rejudge`처럼 GPU 임대 없이 채점한다. 채점 전에 런타임을 닫고 답변 모델을 내리므로
             # 다툴 사용자가 없고, 임대의 메모리 검사는 다른 프로그램의 사용량 때문에 채점을 막을 수 있다.
             judge = build_judge(
-                settings.data_dir, store.config, mode=args.judge, endpoints=lanes.endpoints if lanes else ()
+                settings.data_dir, store.config, mode=args.judge, endpoints=_judge_lanes(lanes)
             )
             batches: list[evaluation.AnswerBatch] = []
 

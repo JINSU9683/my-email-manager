@@ -1026,3 +1026,48 @@ def test_eval_api_rejects_while_turn_running_and_hides_errors(mail_db, eval_stor
     finally:
         release.set()
         runner.close()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("nvidia:9", None), ("nvidia:auto", ("nvidia", 1, 16)), (" nv*:auto(2-8) ", ("nv*", 2, 8))],
+)
+def test_auto_lane_option_parses_name_and_range(value, expected):
+    assert cli._qa_auto_lanes(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [("nvidia:auto,first", "하나에만"), ("nvidia:auto(0-4)", "1~16"), ("nvidia:auto(8-2)", "1~16")],
+)
+def test_auto_lane_option_rejects_mixing_and_bad_range(value, message):
+    with pytest.raises(cli._QaEndpointSelectionError, match=message):
+        cli._qa_auto_lanes(value)
+
+
+def test_auto_lanes_log_changes_beside_report_and_judge_on_start_lanes(
+    repeat_cli, eval_endpoints, tmp_path, monkeypatch, capsys
+):
+    from mailmgr.app import qa
+
+    invoke, calls, _ = repeat_cli
+    judged_on = []
+
+    def judge(*args, **kwargs):
+        judged_on.append(kwargs.get("endpoints"))
+
+    monkeypatch.setattr(qa, "build_judge", judge)
+    report = tmp_path / "R.jsonl"
+    invoke("--endpoints", "first:auto(2-6)", "--report", report)
+    assert len(calls) == 1
+    assert judged_on == [("first",) * 4]
+    log = (tmp_path / "R.lanes.log").read_text(encoding="utf-8").splitlines()
+    assert log[0].endswith("first 시작 4칸")
+    assert log[-1].startswith("칸 구간(first, 자동 2~6): 4칸 ") and log[-1].endswith("문항 1")
+    assert "칸 구간(first, 자동 2~6)" in capsys.readouterr().out
+    assert json.loads(report.read_text(encoding="utf-8"))["endpoint"] == "first"
+
+
+def test_auto_lanes_are_only_for_qa_eval(eval_store):
+    with pytest.raises(cli._QaEndpointSelectionError, match="qa eval"):
+        cli._qa_answer_lanes("first:auto", eval_store.config)
