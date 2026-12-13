@@ -7,6 +7,8 @@ import { HttpError, cachedRequest, request } from './http.ts'
 import { MailListContent } from './mail-list.tsx'
 import { QaModeSwitch } from './qa-mode'
 import { useDeveloperMode } from './hooks/use-developer-mode'
+import { CallPanel } from './qa-call-panel'
+import type { QaFailure } from './qa-events'
 import { TurnInspector } from './qa-inspector'
 import { latestDraft, readerActivity } from './qa-events'
 import { AnswerMarkdown, DraftPreview } from './markdown.tsx'
@@ -57,7 +59,7 @@ function citationInfo(citation?: Citation, seq?: number) {
 
 type Process = QaProcess
 type AnswerUnit = { text: string; verified: boolean; citations: number[] }
-type Turn = { id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; answer_units?: AnswerUnit[]; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; events?: QaEvent[]; truncated?: boolean; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null }
+type Turn = { failure?: QaFailure | null; id: number; conversation_id: number; question: string; status: string; outcome: string | null; answer_md: string | null; answer_units?: AnswerUnit[]; citations: Citation[]; removed_count: number; not_found: string[]; notices: string[]; process: Process; events?: QaEvent[]; truncated?: boolean; stage?: string; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; error: string | null }
 type Conversation = { id: number; title: string; turns: Turn[]; compactions?: Compaction[] }
 type Title = { id: number; title: string; running: boolean; updated_at: string }
 type Selection = { turnId: number; number: number; mail: Mail | null; excerpt?: Excerpt }
@@ -162,6 +164,8 @@ function QuestionText({ text, items }: { text: string; items: CommandItem[] }) {
 
 function AskContent() {
   const developer = useDeveloperMode()
+  const [inspection, setInspection] = useState<{ id: number; seq?: number; trigger: HTMLElement }>()
+  useEffect(() => { if (!developer) setInspection(undefined) }, [developer])
   const [id, setId] = useState(routeId)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [titles, setTitles] = useState<Title[]>([])
@@ -471,7 +475,7 @@ function AskContent() {
         setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === value.id ? value : t) }))
       } else {
         const ids = await request<{ turn_id: number }>(`/qa/turns/${turn.id}/retry`, {})
-        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === turn.id ? { ...t, status: 'running', stage: 'queued', answer_md: null, answer_units: [], citations: [], events: [], process: {} } : t) }))
+        setConversation(current => current && ({ ...current, turns: current.turns.map(t => t.id === turn.id ? { ...t, status: 'running', stage: 'queued', failure: null, error: null, answer_md: null, answer_units: [], citations: [], events: [], process: {} } : t) }))
         setRunningId(ids.turn_id)
       }
       void refreshTitles().catch(() => {})
@@ -619,6 +623,7 @@ function AskContent() {
   }
   // 사이 압축(수동)은 압축 시각 직전에 시작한 턴 뒤에 둔다. 턴 중간 압축은 그 턴의 과정 안에 둔다.
   const turns = conversation?.turns ?? []
+  const inspected = turns.find(t => t.id === inspection?.id)
   const agentTurn = turns.find(turn => turn.id === agentSelection?.turnId)
   const activity = agentTurn && agentSelection
     ? agentActivity(agentSelection.seq, agentTurn.status, agentTurn.process, agentTurn.events)
@@ -636,6 +641,8 @@ function AskContent() {
     if (open && !developer && !isMobile) { setSourcesOpen(false); setAgentSelection(null) }
     setSidebarOpen(open); try { localStorage.setItem('mailmgr.qa.sidebar', open ? 'open' : 'closed') } catch { /* restricted storage */ } }
   return <section className="qa-screen" data-mode={developer ? 'developer' : 'reader'} aria-label="질문 대화">
+    {developer && inspection && inspected && <CallPanel key={inspected.id} id={inspected.id} events={inspected.events ?? inspected.process.events ?? []}
+      running={inspected.status === 'running'} sourceGone={inspected.error === 'source_gone'} failure={inspected.failure} seq={inspection.seq} trigger={inspection.trigger} onClose={() => setInspection(undefined)} />}
     <SidebarProvider open={sidebarOpen && (developer || isMobile || (!sourcesOpen && !agentPanel))} onOpenChange={changeSidebar} className="qa-sidebar-provider min-h-0">
       <ConversationSidebar titles={titles} current={id} traceEnabled={developer && traceEnabled} navigate={changeConversation} rename={rename} remove={remove} />
       <div className="qa-workspace">
@@ -667,6 +674,7 @@ function AskContent() {
               ) : <>{placed(-1)}{conversation.turns.map((turn, i) => {
                 const segments = answerSegments(turn.answer_md ?? '', turn.answer_units ?? [])
                 const events = turn.events ?? turn.process.events ?? []
+                const inspect = (trigger: HTMLElement, seq?: number) => setInspection({ id: turn.id, trigger, seq })
                 const preview = !developer && turn.status === 'running' ? latestDraft(events) : undefined
                 const shownInPlace = segments.some(s => !s.verified)
                 return <Fragment key={turn.id}><article className="qa-turn">
@@ -680,10 +688,10 @@ function AskContent() {
                     {!developer && turn.status === 'done' && <span className="qa-summary"> · {seconds(turn)}초 · 출처 {turn.citations.length}개</span>}
                   </CollapsibleTrigger>
                   <CollapsibleContent forceMount={developer || undefined} className="qa-process-content">
-                    {developer && <TurnInspector id={turn.id} events={events}
+                    {developer && <TurnInspector id={turn.id} events={events} onInspect={inspect} failure={turn.failure}
                       connection={turn.status === 'running' ? (transport?.id === turn.id ? transport.label : '연결 중') : undefined}
                       truncated={turn.truncated || turn.process.truncated} />}
-                    <ProcessView turn={turn} traceEnabled={developer && traceEnabled} answer={turn.answer_md}
+                    <ProcessView turn={turn} onInspect={developer ? inspect : undefined} traceEnabled={developer && traceEnabled} answer={turn.answer_md}
                       compactions={(conversation.compactions ?? []).filter(c => c.turn_id === turn.id)}
                       onOpenAgent={(seq, trigger) => { agentTrigger.current = trigger; setSourcesOpen(false); setAgentSelection({ turnId: turn.id, seq }) }} />
                   </CollapsibleContent>

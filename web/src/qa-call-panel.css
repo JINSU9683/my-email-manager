@@ -1,0 +1,64 @@
+@layer components {
+  .qa-tool-line { display: flex; align-items: flex-start; gap: 6px; }
+  .qa-tool-line > :first-child { flex: 1; min-width: 0; }
+  .qa-open-calls, .qa-call-link { font-weight: 600; color: var(--primary); background: var(--secondary); font-size: 12px; padding: 5px 10px; border-radius: 7px; }
+  .qa-open-calls:hover, .qa-call-link:hover { background: var(--accent); }
+  .qa-inspector header { align-items: center; }
+  .qa-calls { font-size: 14px; color: var(--foreground); font-variant-numeric: tabular-nums; }
+  .qa-calls button { cursor: pointer; }
+  .qa-calls button:disabled { cursor: default; opacity: .5; }
+  .qa-calls button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  .qa-calls > header, .qa-call-title, .qa-call-tabs, .qa-call-list label, .qa-calls button { display: flex; align-items: center; gap: 8px; }
+  .qa-calls > header { padding: 14px 20px; border-bottom: 1px solid var(--border); }
+  .qa-calls > header p { margin-right: auto; }
+  .qa-calls > header button { padding: 8px; border-radius: 8px; }
+  .qa-calls button:hover { background: var(--accent); }
+  .qa-call-layout { display: grid; grid-template-columns: 258px minmax(0,1fr); grid-template-rows: minmax(0,1fr); flex: 1; min-height: 0; }
+  .qa-call-list, .qa-call-view { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .qa-call-list { background: var(--sidebar); border-right: 1px solid var(--border); padding: 14px 10px; gap: 10px; }
+  .qa-call-list label, .qa-call-list select { background: var(--background); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; color: var(--muted-foreground); font-size: 13px; }
+  .qa-call-list label:focus-within { border-color: var(--ring); }
+  .qa-call-list input { flex: 1; min-width: 0; outline: none; }
+  .qa-call-items { overflow: auto; overscroll-behavior: contain; }
+  .qa-call-items button { width: 100%; border-radius: 9px; padding: 10px; text-align: left; margin-bottom: 3px; gap: 10px; }
+  .qa-call-items button[aria-pressed=true] { background: var(--secondary); color: var(--primary); box-shadow: inset 3px 0 var(--primary); }
+  .qa-call-items button[data-depth="1"] { padding-left: 24px; }
+  .qa-call-items button[data-depth="2"] { padding-left: 38px; }
+  .qa-call-argument { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font: 12px/1.5 var(--font-mono); }
+  .qa-call-items span { flex: 1; min-width: 0; }
+  .qa-call-items strong { display: block; font: 600 13px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+  .qa-call-items small { font-size: 12px; color: var(--muted-foreground); }
+  .qa-call-items i { width: 7px; height: 7px; border-radius: 50%; background: var(--border); }
+  .qa-call-items i:is([data-status=done],[data-status=ok]) { background: var(--primary); }
+  .qa-call-items i[data-status=running] { background: #d69627; }
+  .qa-call-items i:is([data-status=failed],[data-status=error]) { background: var(--destructive); }
+  .qa-call-list select { display: none; }
+  .qa-call-view { padding: 24px; gap: 12px; overflow: auto; }
+  .qa-call-title { font-size: 17px; overflow-wrap: anywhere; }
+  .qa-call-title svg { flex: none; }
+  .qa-call-title span { margin-left: auto; font-size: 12px; color: var(--primary); white-space: nowrap; }
+  .qa-call-title span:is([data-state-label=failed],[data-state-label=error],[data-state-label=timeout],[data-state-label=interrupted]) { color: var(--destructive); }
+  .qa-call-meta, .qa-call-hint, .qa-calls footer, .qa-call-placeholder { font-size: 13px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+  .qa-call-tabs { gap: 4px; border-bottom: 1px solid var(--border); }
+  .qa-call-tabs button { color: var(--muted-foreground); padding: 10px; font-size: 13px; }
+  .qa-call-tabs button[aria-pressed=true] { color: var(--primary); font-weight: 650; box-shadow: inset 0 -2px var(--primary); }
+  .qa-call-copy { margin-left: auto; }
+  .qa-calls pre { font: 13px/1.75 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--muted); padding: 16px; border-radius: 10px; overflow: auto; overscroll-behavior: contain; }
+  .qa-call-view > pre { min-height: 140px; flex: 1; }
+  .qa-call-time { overflow: auto; }
+  .qa-call-time dl div { display: flex; justify-content: space-between; padding: 12px; border-bottom: 1px solid var(--border); }
+  .qa-call-time pre { margin-top: 14px; }
+  .qa-call-placeholder { padding: 32px; text-align: center; }
+  .qa-calls footer { padding: 12px 20px; border-top: 1px solid var(--border); }
+  .qa-call-error, .qa-call-failure { color: var(--destructive); overflow-wrap: anywhere; font-size: 13px; }
+  .qa-call-failure { padding: 12px 20px; border-bottom: 1px solid var(--border); max-height: 35vh; overflow: auto; }
+  .qa-call-failure summary { cursor: pointer; }
+  .qa-call-failure pre { margin-top: 10px; color: var(--foreground); }
+  @media (max-width: 700px) {
+    .qa-call-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr); }
+    .qa-call-items, .qa-calls .qa-call-expand { display: none; }
+    .qa-call-list select { display: block; width: 100%; color: var(--foreground); }
+    .qa-call-list, .qa-call-view, .qa-calls > header { padding: 12px; }
+    .qa-call-tabs button { padding-inline: 7px; }
+  }
+}

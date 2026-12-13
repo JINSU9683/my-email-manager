@@ -1932,3 +1932,183 @@ def test_rejection_event_optional_details_and_legacy_fallback(screen):
     s.expect(process).to_contain_text("항목 <b>가</b>")
     assert process.locator("b").count() == 0
     s.release.set()
+
+
+@pytest.mark.usefixtures("developer_mode")
+def test_call_panel_lazy_span_and_failure(screen):
+    from urllib.parse import parse_qs, urlsplit
+
+    s = screen
+    page = s.page
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    requested = []
+    records = [
+        dict(seq=1, kind="model", span="m1", phase="start", stage="qa_main", t=0.1),
+        dict(
+            seq=2,
+            kind="model",
+            span="m1",
+            phase="end",
+            stage="qa_main",
+            seconds=1.2,
+            input={"messages": ["복원된 대화"]},
+            output={"text": "모델의 응답"},
+            raw={"data": "합성 원본"},
+            attempts=[{"input_tokens": 123}],
+            status="done",
+        ),
+        dict(seq=3, kind="tool", span="t:a/b&c", parent="m1", phase="start", name="explore", t=1.4),
+        dict(seq=4, kind="step", span="s:cmd", parent="t:a/b&c", phase="start", name="sh", t=1.5),
+        dict(
+            seq=5,
+            kind="step",
+            span="s:cmd",
+            parent="t:a/b&c",
+            phase="end",
+            name="sh",
+            input={"command": "합성 명령"},
+            output={"text": "<img src=x>결과", "exit_status": 2},
+            status="failed",
+        ),
+        dict(
+            seq=6,
+            kind="tool",
+            span="t:a/b&c",
+            parent="m1",
+            phase="end",
+            name="explore",
+            args={"task": "합성 입력"},
+            result="도구의 실제 반환값",
+            seconds=0.72,
+            status="done",
+        ),
+    ]
+    failure = dict(code="tool.exception", span="s:cmd", last_ok_span="m1", cause="합성 오류")
+
+    def trace(route):
+        index = [
+            {k: {"chars": 10} if k in ("input", "result", "raw", "output") else v for k, v in r.items()}
+            for r in records
+        ]
+        route.fulfill(json={"version": 2, "records": index, "failure": failure})
+
+    def detail(route):
+        span = parse_qs(urlsplit(route.request.url).query)["id"][0]
+        requested.append(span)
+        route.fulfill(json={"span": span, "records": [r for r in records if r["span"] == span]})
+
+    page.route("**/api/qa/turns/*/trace", trace)
+    page.route("**/api/qa/turns/*/trace/span?*", detail)
+    submit(s, finish=False)
+    s.event(dict(type="model_start", stage="qa_main", call=1))
+    s.event(dict(type="model_end", stage="qa_main", call=1, status="done"))
+    s.event(dict(type="tool_start", id="a/b&c", name="explore", args={"task": "합성 입력"}))
+    s.event(
+        dict(
+            type="subagent_step",
+            id="cmd",
+            parent_id="a/b&c",
+            name="sh",
+            status="running",
+            args={"command": "합성 명령"},
+        )
+    )
+    s.event(dict(type="subagent_step", id="cmd", parent_id="a/b&c", name="sh", status="failed"))
+    s.event(dict(type="tool_end", id="a/b&c", status="done", seconds=0.72, summary={"count": 1}))
+    s.release.set()
+    s.expect(page.locator(".qa-final")).to_be_visible()
+    assert not requested
+    trigger = page.get_by_role("button", name="explore 입출력 보기")
+    trigger.click()
+    panel = page.get_by_role("dialog", name="호출 상세")
+    view = panel.locator(".qa-call-view")
+    s.expect(view).to_contain_text("합성 입력")
+    panel.get_by_role("button", name="출력", exact=True).click()
+    s.expect(view).to_contain_text("도구의 실제 반환값")
+    assert requested == ["t:a/b&c"]
+    panel.get_by_role("button", name="현재 내용 복사").click()
+    s.expect(panel).to_contain_text("복사됨")
+    assert page.evaluate("navigator.clipboard.readText()") == "도구의 실제 반환값"
+    panel.get_by_role("button", name="전체 화면").click()
+    s.expect(panel.get_by_role("button", name="원래 크기")).to_be_visible()
+    panel.locator(".qa-call-items").get_by_text("qa_main").click()
+    s.expect(view).to_contain_text("복원된 대화")
+    panel.get_by_role("button", name="원본", exact=True).click()
+    s.expect(view).to_contain_text("합성 원본")
+    panel.get_by_role("button", name="시간", exact=True).click()
+    s.expect(view).to_contain_text("1.200초")
+    s.expect(view).to_contain_text("input_tokens")
+    items = panel.locator(".qa-call-items button")
+    s.expect(items.locator("strong")).to_have_text(["qa_main", "explore", "sh"])
+    s.expect(items.nth(1)).to_contain_text("합성 입력")
+    s.expect(items.nth(2)).to_contain_text("합성 명령")
+    positions = items.locator("strong").evaluate_all("els => els.map(e => e.getBoundingClientRect().left)")
+    assert positions[0] < positions[1] < positions[2]
+    panel.get_by_role("searchbox").fill("합성 입력")
+    s.expect(items).to_have_count(1)
+    s.expect(items).to_contain_text("explore")
+    panel.get_by_role("searchbox").fill("합성 명령")
+    s.expect(items).to_have_count(1)
+    s.expect(items).to_contain_text("sh")
+    s.expect(view).to_contain_text("합성 명령")
+    panel.get_by_role("button", name="출력", exact=True).click()
+    s.expect(view).to_contain_text("<img src=x>결과")
+    assert not view.locator("img").count()
+    s.expect(panel).to_contain_text("tool.exception")
+    root = Path(".pytest_cache/qa-modes")
+    root.mkdir(exist_ok=True, parents=True)
+    panel.get_by_role("searchbox").fill("")
+    panel.get_by_role("button", name="원래 크기").click()
+    settled_screenshot(s, root / "calls.png")
+    page.set_viewport_size({"width": 390, "height": 800})
+    s.expect(panel.get_by_role("combobox")).to_be_visible()
+    assert panel.evaluate("e => e.scrollWidth <= e.clientWidth")
+    settled_screenshot(s, root / "calls-mobile.png")
+    page.keyboard.press("Escape")
+    s.expect(panel).to_have_count(0)
+    s.expect(trigger).to_be_focused()
+
+
+def test_call_panel_missing_trace_limits_data_to_events(screen):
+    s = screen
+    requests = []
+
+    def missing(route):
+        requests.append(route.request.url)
+        route.fulfill(status=404, json={"detail": "trace_missing"})
+
+    s.page.route("**/api/qa/turns/*/trace", missing)
+    submit(s, finish=False)
+    s.event(dict(type="tool_start", id="one", name="count_mails", args={"query": "검색어"}))
+    s.event(dict(type="tool_end", id="one", status="done", seconds=0.1, summary={"count": 3}))
+    s.release.set()
+    s.expect(s.page.locator(".qa-final")).to_be_visible()
+    s.expect(s.page.get_by_role("button", name="호출 상세")).to_have_count(0)
+    assert not requests
+    s.page.get_by_role("button", name="개발자 모드", exact=True).click()
+    s.page.get_by_role("button", name="호출 상세", exact=True).click()
+    dialog = s.page.get_by_role("dialog", name="호출 상세")
+    s.expect(dialog).to_contain_text("상세 기록이 없어")
+    s.expect(dialog).to_contain_text("검색어")
+    dialog.get_by_role("button", name="출력", exact=True).click()
+    s.expect(dialog).to_contain_text("결과 요약만")
+    assert len(requests) == 1
+
+
+@pytest.mark.usefixtures("developer_mode")
+def test_call_panel_legacy_records_keep_independent_outputs(screen):
+    s = screen
+    lines = [
+        json.dumps(dict(kind="tool", name="read_mail", args={"mail_id": i}, result=f"반환 {i}"))
+        for i in (7, 8)
+    ]
+    s.page.route("**/api/qa/turns/*/trace", lambda r: r.fulfill(json={"lines": lines}))
+    submit(s)
+    s.page.get_by_role("button", name="호출 상세", exact=True).click()
+    dialog = s.page.get_by_role("dialog", name="호출 상세")
+    s.expect(dialog).to_contain_text("이전 형식")
+    dialog.get_by_role("button", name="출력", exact=True).click()
+    s.expect(dialog.locator(".qa-call-view")).to_contain_text("반환 7")
+    dialog.locator(".qa-call-items button").last.click()
+    dialog.get_by_role("button", name="출력", exact=True).click()
+    s.expect(dialog.locator(".qa-call-view")).to_contain_text("반환 8")

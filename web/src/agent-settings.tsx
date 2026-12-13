@@ -6,7 +6,7 @@ import { FieldHint, Titled } from './info.tsx'
 
 type EvidenceMode = 'grader' | 'direct'
 type ParallelMode = 'auto' | 'off'
-type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode; parallel_subagents: ParallelMode; auto_compact: boolean; auto_compact_pct: number; max_concurrent: number }; trace: { enabled: boolean; directory: string }; running_turn_id: number | null }
+type Settings = { limits: { max_calls: number; time_limit_s: number; evidence_mode: EvidenceMode; parallel_subagents: ParallelMode; auto_compact: boolean; auto_compact_pct: number; max_concurrent: number }; trace: { enabled: boolean; directory: string; source?: 'setting' | 'env'; retention_days?: number; max_total_mb?: number }; running_turn_id: number | null }
 type Metrics = { questions: number; citation_accuracy: number | null; unknown_rate: number | null; answer_accuracy: number | null; judged_accuracy?: number | null; judge_failed?: number; judge_backup?: number; unknown_accuracy: number | null; avg_seconds: number; max_seconds: number; avg_calls: number; max_calls: number; unsourced_units: number; failed: number }
 type Result = Metrics & { started_at: string; finished_at: string; by_type: Record<string, Metrics> }
 type Evaluation = { status: 'idle' | 'starting' | 'running' | 'done' | 'stopped' | 'failed'; done: number; total: number; result: Result | null; error: string | null }
@@ -93,6 +93,18 @@ export function AgentSettings() {
     }).catch(e => { if (!cancelled) setMessage(errorText(e)) })
     return () => { cancelled = true }
   }, [])
+  const [traceMessage, setTraceMessage] = useState('')
+  const saveTrace = async () => {
+    if (!settings || pending) return
+    setPending(true)
+    setTraceMessage('')
+    try {
+      const trace = await request<Settings['trace']>('/qa/settings/trace', { enabled: !settings.trace.enabled }, undefined, 'PUT')
+      setSettings({ ...settings, trace })
+      if (trace.source === 'setting') setTraceMessage('상세 기록 설정을 저장했습니다.')
+    } catch (e) { setTraceMessage(errorText(e)) }
+    finally { setPending(false) }
+  }
   const saveLimits = async () => {
     setPending(true); setMessage('')
     try {
@@ -132,6 +144,20 @@ export function AgentSettings() {
       {usesCli && <p className="muted">CLI 연결은 호출마다 프로그램을 띄워 느립니다. 시간 한도를 넉넉히 두세요</p>}
       <div className="actions"><button disabled={!settings || pending} onClick={() => void saveLimits()}>실행 한도 저장</button></div>{message && <p role="status">{message}</p>}
     </section>
-    <section className="card setup-form" aria-label="상세 기록"><Titled title="상세 기록"><p className="muted">서버를 실행할 때 환경 변수 <code>MAILMGR_QA_TRACE=1</code>로만 켤 수 있습니다. 기록에는 질문·응답·메일 내용이 포함될 수 있으며 7일 뒤 자동 삭제됩니다.</p></Titled>{settings && <><p>상세 기록 {settings.trace.enabled ? '켜짐' : '꺼짐'}</p><p>기록 폴더: <code>{settings.trace.directory}</code></p></>}</section>
+    <section className="card setup-form" aria-label="상세 기록">
+      <Titled title="상세 기록"><p className="muted">개발자 모드의 ‘호출 상세’에서 입력과 출력을 확인합니다. {settings?.trace.source
+        ? <>서버 환경 변수 <code>MAILMGR_QA_TRACE=1</code> 또는 <code>0</code>이 설정보다 우선합니다.</>
+        : <>이 서버는 실행할 때 환경 변수 <code>MAILMGR_QA_TRACE=1</code>로만 켤 수 있습니다.</>}</p></Titled>
+      {settings && <>
+        <div className="actions"><span>상세 기록 {settings.trace.enabled ? '켜짐' : '꺼짐'}</span>
+          {settings.trace.source === 'setting' && <button className="switch" role="switch" aria-label="질문 상세 기록" aria-checked={settings.trace.enabled}
+            disabled={pending} onClick={() => void saveTrace()} />}
+        </div>
+        <p className="muted">질문·메일 본문·명령어와 실행 결과가 이 PC에 저장될 수 있습니다. 보관 기간 {settings.trace.retention_days ?? 7}일{settings.trace.max_total_mb && ` · 최대 ${settings.trace.max_total_mb}MB`}</p>
+        {settings.trace.source === 'env' && <p className="muted">서버 환경 변수로 관리 중입니다.</p>}
+        <p>기록 폴더: <code>{settings.trace.directory}</code></p>
+        {traceMessage && <p role="status">{traceMessage}</p>}
+      </>}
+    </section>
   </div><Stages key={revision} revision={revision} group="agent" onCliUseChanged={setUsesCli} /></div><AnswerEvaluation /></div>
 }

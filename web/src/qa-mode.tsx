@@ -10,7 +10,7 @@ export function QaModeSwitch({ compact = false }: { compact?: boolean }) {
   return <section className="card qa-mode-setting">
     <div><h3>질문 화면</h3>
       <label htmlFor="qa-developer">개발자 모드</label>
-      <p className="muted" id="qa-mode-help">질문마다 실행 과정, 모델과 도구 호출, 토큰 사용량을 펼쳐 봅니다. 이 브라우저에 바로 적용되며 서버의 상세 기록 설정은 바뀌지 않습니다.</p>
+      <p className="muted" id="qa-mode-help">질문마다 실행 과정, 모델·도구 입출력과 토큰 사용량을 펼쳐 봅니다. 이 브라우저에 바로 적용되며 기록 저장은 설정 → 에이전트 → 상세 기록에서 관리합니다.</p>
     </div>
     <button type="button" id="qa-developer" className="switch" role="switch" aria-checked={active}
       aria-describedby="qa-mode-help" onClick={toggleDeveloperMode} />

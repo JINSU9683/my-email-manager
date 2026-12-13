@@ -6,7 +6,7 @@ import { TextShimmer } from './components/prompt-kit/text-shimmer'
 import { formatCompactTokens } from './lib/format-tokens'
 import { CompactingLine, CompactionMarker, type Compaction } from './qa-context'
 import { ToolActivity } from './qa-activity'
-import { activityStatus, activitySummary, indexToolActivity, mainTexts, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
+import { coreArgument, activityStatus, activitySummary, indexToolActivity, mainTexts, isSubagent, recordedAgentSummary, SUBAGENT_STAGE_LABELS, toolLabel, type QaEvent, type QaProcess } from './qa-events'
 
 const STAGES: Record<string, string> = { queued: '대기 중', prepare: '질문 준비 중', compact: '이전 대화 요약', agent: '질문 검토 중', tools: '근거 찾는 중', verify: '근거 확인 중', finalize: '마무리 · 한도 도달', compose: '근거 확인 끝 · 답변 정리' }
 const REASONS: Record<string, string> = { unsupported: '근거가 뒷받침하지 않음', unsourced: '출처가 없음', forced_search: '근거를 찾지 않아 자동 검색', coverage: '빠진 항목이 있어 다시 찾기', plan: '하위 질문 목록에 남은 항목', invalid: '형식 오류 · 도구 호출 교정' }
@@ -54,8 +54,9 @@ function subagentTokens(tokens?: QaEvent['tokens']) {
   return input + output > 0 ? `입력 ${formatCompactTokens(input)} · 출력 ${formatCompactTokens(output)}` : ''
 }
 
-export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOpenAgent }: {
+export function ProcessView({ turn, onInspect, traceEnabled, answer, compactions = [], onOpenAgent }: {
   turn: { id: number; status: string; process: QaProcess; events?: QaEvent[]; elapsed_s?: number; started_at: string; finished_at: string | null; research_count: number; truncated?: boolean }
+  onInspect?: (trigger: HTMLElement, seq: number) => void
   traceEnabled: boolean; answer?: string | null; compactions?: Compaction[]
   onOpenAgent: (seq: number, trigger: HTMLButtonElement) => void
 }) {
@@ -111,8 +112,8 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       const args = event.args ?? {}
       const agent = isSubagent(event.name)
       const skill = event.name === 'read_skill'
-      const core = Object.values(args).find(value => typeof value === 'string' || typeof value === 'number')
-      const preview = typeof core === 'string' && core.length > 80 ? core.slice(0, 80) + '…' : core
+      const core = coreArgument(event.name, args)
+      const preview = core.length > 80 ? core.slice(0, 80) + '…' : core
       const meta = [
         skill ? '자동 로딩' : event.forced ? '자동' : '', end?.repeated ? '같은 조건 재호출' : '',
         skill && typeof args.name === 'string' ? `/${args.name}` : preview,
@@ -120,9 +121,10 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
       ].filter(Boolean).join(' · ')
       const status = skill && end?.status === 'done' && !call?.skill ? 'unknown' : activityStatus(turn.status, call?.skill ?? end ?? call?.result)
       const summary = agent && !call?.result ? recordedAgentSummary(end?.summary) : activitySummary((call?.result ?? end)?.summary, !!call?.result)
-      rows.push({ key: event.seq, content: <ToolActivity name={toolLabel(event.name)} status={status} args={args}
+      rows.push({ key: event.seq, content: <div className="qa-tool-line"><ToolActivity name={toolLabel(event.name)} status={status} args={args}
         summary={summary} meta={meta}
-        onOpen={agent ? click => onOpenAgent(event.seq, click.currentTarget) : undefined} /> })
+        onOpen={agent ? click => onOpenAgent(event.seq, click.currentTarget) : undefined} />
+        {onInspect && <button className="qa-call-link" aria-label={`${event.name} 입출력 보기`} onClick={click => onInspect(click.currentTarget, event.seq)}>입출력</button>}</div> })
     }
     if (event.type === 'compact_start') {
       const end = events.find(e => e.type === 'compact_end' && e.seq > event.seq)
@@ -158,7 +160,13 @@ export function ProcessView({ turn, traceEnabled, answer, compactions = [], onOp
   const leftover = compactions.slice(compacted).filter(c => c.after !== null)
   const model = events.filter(e => e.type === 'model_start').at(-1)
   const waiting = turn.status === 'running' && !!model && !events.some(e => e.type === 'model_end' && e.call === model.call && e.stage === model.stage && e.seq > model.seq)
-  const loadTrace = async () => { try { setTrace((await request<{ lines: string[] }>(`/qa/turns/${turn.id}/trace`)).lines) } catch { setError('이 턴에는 상세 기록이 없습니다.') } }
+  const loadTrace = async () => {
+    try {
+      const value = await request<{ lines?: string[]; records?: unknown[] }>(`/qa/turns/${turn.id}/trace`)
+      setTrace(value.lines ?? value.records?.map(r => JSON.stringify(r, null, 2)) ?? [])
+      setError('')
+    } catch { setError('이 턴에는 상세 기록이 없습니다.') }
+  }
   return <div className="qa-process">
     {disabledText && <p>이 질문에서 끈 {disabledText}</p>}
     {events.length ? rows.map(r => <div className="qa-process-row" key={r.key}>{r.content}</div>) : <>

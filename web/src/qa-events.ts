@@ -1,4 +1,10 @@
+export type QaFailure = {
+  code: string; error?: string; stage?: string; span?: string; last_ok_span?: string
+  cause?: string; exception?: string; causes?: string[]; http_status?: number; at?: string
+}
+
 export type QaEvent = {
+  failure?: QaFailure | null
   seq: number; t: number; type: string; node?: string; stage?: string; call?: number
   status?: string; id?: string; name?: string; args?: Record<string, unknown>; parent_id?: string
   invocation?: 'manual' | 'automatic'; forced?: boolean; seconds?: number; repeated?: boolean
@@ -100,6 +106,14 @@ export function latestDraft(events: QaEvent[]) {
   if (!draft && spoken != null) return
   const text = draft ? draft.text : (answer || body)
   if (text?.trim()) return { text, isDraft: !!draft || !!answer }
+}
+
+export function coreArgument(name: string | undefined, input: unknown): string {
+  if (!input || typeof input !== 'object') return ''
+  const args = input as Record<string, unknown>
+  const value = name === 'sh' ? args.command : name === 'read_skill' ? args.name
+    : Object.values(args).find(v => typeof v === 'string' || typeof v === 'number')
+  return typeof value === 'string' || typeof value === 'number' ? String(value).replace(/\s+/g, ' ').trim() : ''
 }
 
 export function toolLabel(name?: string): string {

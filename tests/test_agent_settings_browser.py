@@ -271,6 +271,22 @@ def test_trace_status_is_read_only(screen):
     assert "MAILMGR_QA_TRACE=1" in section.inner_text()
 
 
+def test_legacy_trace_settings_describe_environment_only_switch(screen):
+    from playwright.sync_api import expect
+
+    page, base = screen
+    settings = page.request.get(base + "/api/qa/settings").json()
+    settings["trace"] = {"enabled": False, "directory": "legacy-dir"}
+    page.route("**/api/qa/settings", lambda r: r.fulfill(json=settings))
+    agent(page)
+    section = page.get_by_role("region", name="상세 기록")
+    expect(section).to_contain_text("legacy-dir")
+    expect(section.get_by_role("switch")).to_have_count(0)
+    expect(section).not_to_contain_text("서버 환경 변수로 관리 중입니다")
+    section.get_by_role("button", name="설명").click()
+    expect(section).to_contain_text("MAILMGR_QA_TRACE=1로만 켤 수 있습니다")
+
+
 def test_settings_descriptions_fold_behind_info_toggles(screen):
     from playwright.sync_api import expect
 
@@ -416,3 +432,36 @@ def test_profile_bad_address_shows_field_and_reason(screen, field, values, expec
         page.get_by_role("button", name=f"{field} 추가", exact=True).click()
     page.get_by_role("button", name="프로필 저장", exact=True).click()
     page.get_by_text(expected, exact=False).wait_for()
+
+
+def test_trace_toggle_immediate_save_and_env_override(screen):
+    from playwright.sync_api import expect
+
+    page, base = screen
+    data = page.request.get(base + "/api/qa/settings").json()
+    trace = dict(enabled=False, source="setting", directory="test-dir", retention_days=7, max_total_mb=500)
+    updates = []
+
+    def save(route):
+        assert route.request.method == "PUT"
+        updates.append(route.request.post_data_json)
+        if len(updates) == 1:
+            trace.update(enabled=True)
+        else:
+            trace.update(source="env")
+        route.fulfill(json=trace)
+
+    page.route("**/api/qa/settings", lambda r: r.fulfill(json={**data, "trace": trace}))
+    page.route("**/api/qa/settings/trace", save)
+    agent(page)
+    section = page.get_by_role("region", name="상세 기록")
+    toggle = section.get_by_role("switch", name="질문 상세 기록")
+    expect(toggle).not_to_be_checked()
+    toggle.click()
+    expect(toggle).to_be_checked()
+    expect(section).to_contain_text("500MB")
+    toggle.click()
+    expect(section).to_contain_text("서버 환경 변수로 관리")
+    expect(toggle).to_have_count(0)
+    expect(section).to_contain_text("상세 기록 켜짐")
+    assert updates == [{"enabled": True}, {"enabled": False}]
